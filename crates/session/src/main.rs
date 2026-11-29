@@ -97,6 +97,7 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
     app.title = format!("{host} - Remote Desktop Connection");
     app.host = shown.clone();
     app.bar_enabled = cfg.display.connection_bar;
+    app.dynamic_resolution = cfg.display.dynamic_resolution && !cfg.display.smart_sizing;
     app.bar_pinned = cfg.display.pin_connection_bar;
     app.start_fullscreen = fullscreen;
 

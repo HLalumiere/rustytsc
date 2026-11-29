@@ -10,6 +10,7 @@
 //! signals events, which is thread-safe in WinPR.
 
 mod clipboard;
+mod display;
 mod error;
 mod ffi_util;
 mod handler;

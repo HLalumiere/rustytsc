@@ -57,6 +57,7 @@ pub enum InputEvent {
 enum Command {
     Input(InputEvent),
     Clip(ClipCommand),
+    Resize(u32, u32),
     Disconnect,
 }
 
@@ -126,6 +127,19 @@ impl SessionHandle {
     /// Answer the server's [`ClipboardEvent::DataRequest`] (`None` reports failure).
     pub fn clipboard_respond(&self, data: Option<Vec<u8>>) -> bool {
         self.clip(ClipCommand::Respond(data))
+    }
+
+    /// Ask the server to resize the desktop to `width`×`height` pixels (dynamic
+    /// resolution). Sent once the Display Control channel is ready; a newer request
+    /// replaces one not sent yet. Sizes are kept in the protocol's range (200..=8192, even
+    /// width). The desktop then changes size like any server-side resize. Returns false
+    /// if the session has ended.
+    pub fn resize_desktop(&self, width: u32, height: u32) -> bool {
+        let ok = self.tx.send(Command::Resize(width, height)).is_ok();
+        if ok {
+            unsafe { sys::SetEvent(self.shared.wake.0) };
+        }
+        ok
     }
 
     /// Current connection statistics. Cheap; meant to be read about once a second.
@@ -201,6 +215,8 @@ pub(crate) struct State {
     /// The clipboard channel, while connected.
     pub(crate) cliprdr: crate::clipboard::Channel,
     disconnect_requested: AtomicBool,
+    /// Dynamic resolution (Display Control channel).
+    pub(crate) display: crate::display::Display,
     /// Connection statistics (shared with the handle).
     pub(crate) stats: Arc<crate::stats::Counters>,
 }
@@ -253,6 +269,7 @@ fn run(settings: Settings, handler: Box<dyn Handler>, rx: Receiver<Command>, sha
         damage: Mutex::new(Vec::new()),
         cliprdr: crate::clipboard::Channel::new(),
         disconnect_requested: AtomicBool::new(false),
+        display: crate::display::Display::new(shared.wake.0),
         stats: shared.stats.clone(),
     }));
     let reason = unsafe { run_inner(settings, state, &rx, &shared) };
@@ -351,6 +368,7 @@ unsafe fn session_loop(
             match rx.try_recv() {
                 Ok(Command::Input(ev)) => send_input(ctx, ev),
                 Ok(Command::Clip(c)) => crate::clipboard::send(ctx, c),
+                Ok(Command::Resize(w, h)) => state(ctx).display.request(w, h),
                 Ok(Command::Disconnect) | Err(TryRecvError::Disconnected) => {
                     state(ctx).request_disconnect();
                     return DisconnectReason::Local;
@@ -366,6 +384,7 @@ unsafe fn session_loop(
             break;
         }
         state(ctx).stats.sample(ctx);
+        state(ctx).display.flush();
     }
 
     if state(ctx).disconnect_requested() {
@@ -506,6 +525,9 @@ unsafe extern "C" fn on_channel_connected(context: *mut c_void, e: *const sys::C
     sys::freerdp_client_OnChannelConnectedEventHandler(context, e);
     if is_cliprdr(e) {
         crate::clipboard::connected(context as *mut sys::rdpContext, (*e).pInterface as *mut _);
+    } else if is_channel(e, sys::DISP_DVC_CHANNEL_NAME) {
+        let ctx = context as *mut sys::rdpContext;
+        crate::display::connected(&state(ctx).display, (*e).pInterface as *mut sys::DispClientContext);
     } else if is_channel(e, sys::RDPGFX_DVC_CHANNEL_NAME) {
         // GDI has just set its SurfaceCommand; count commands in front of it.
         let ctx = context as *mut sys::rdpContext;
@@ -517,6 +539,8 @@ unsafe extern "C" fn on_channel_connected(context: *mut c_void, e: *const sys::C
 unsafe extern "C" fn on_channel_disconnected(context: *mut c_void, e: *const sys::ChannelDisconnectedEventArgs) {
     if is_cliprdr(e as *const sys::ChannelConnectedEventArgs) {
         crate::clipboard::disconnected(context as *mut sys::rdpContext, (*e).pInterface as *mut _);
+    } else if is_channel(e as *const sys::ChannelConnectedEventArgs, sys::DISP_DVC_CHANNEL_NAME) {
+        crate::display::disconnected(&state(context as *mut sys::rdpContext).display);
     }
     sys::freerdp_client_OnChannelDisconnectedEventHandler(context, e);
 }

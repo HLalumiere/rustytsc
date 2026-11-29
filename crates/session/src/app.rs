@@ -63,6 +63,7 @@ mod clip;
 mod bar;
 mod frame;
 mod overlay;
+mod resize;
 
 /// evdev codes used for local shortcuts and pointer buttons.
 const KEY_ENTER: u32 = 28;
@@ -138,6 +139,12 @@ pub struct App {
     /// Connection bar, while fullscreen.
     bar: Option<bar::Bar>,
     /// Show the bar in fullscreen (`displayconnectionbar`).
+    /// Keep the remote desktop the window's size (`dynamic resolution`, no smart sizing).
+    pub dynamic_resolution: bool,
+    /// Pending dynamic-resolution request (see `resize.rs`).
+    resize_timer: Option<smithay_client_toolkit::reexports::calloop::RegistrationToken>,
+    /// The last desktop size asked of the server.
+    resize_sent: Option<(u32, u32)>,
     pub bar_enabled: bool,
     /// The bar stays put instead of hiding (`pinconnectionbar`; the pin button toggles it).
     pub bar_pinned: bool,
@@ -214,6 +221,9 @@ impl App {
             win: None,
             overlay: None,
             bar: None,
+            dynamic_resolution: true,
+            resize_timer: None,
+            resize_sent: None,
             bar_enabled: true,
             bar_pinned: true,
             host: String::new(),
@@ -663,6 +673,8 @@ impl WindowHandler for App {
         }
         // Fullscreen state or width may have changed.
         self.update_bar();
+        // And the desktop follows the window, once it settles.
+        self.follow_window_size();
     }
 }
 
@@ -879,6 +891,7 @@ impl Dispatch<WpFractionalScaleV1, wl_surface::WlSurface> for App {
                 win.scale = scale.max(1) as f64 / 120.0;
             }
             app.apply_size();
+            app.follow_window_size();
             if let Some(win) = &app.win {
                 if win.configured {
                     win.window.commit();
