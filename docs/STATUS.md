@@ -85,3 +85,10 @@ Live dashboard: https://claude.ai/artifact/JcJ2NCDY4DX95hNCzr5acA
 3. Writers to local paste targets had no deadline: now 10 s, at most 8 in flight. 4. A panic in a FreeRDP callback poisoned the desktop lock and crashed the Wayland thread: the lock now tolerates poison. 5. With every shm buffer held by the compositor, the last update could stay unshown: a 4 ms retry timer. 6. The server cursor cache is capped at 512.
 - Every function has a doc comment; rustdoc is clean; MSRV raised to 1.87. Live re-test passed (prompts, clipboard both ways, cursors).
 - By design: with clipboard redirection on, the server can read local clipboard text whenever text has been copied (as with mstsc).
+
+## M2 review (2026-11-29), since 4599c1a
+Reviewed every change since the M1 review (stats hook, Display Control, system-FreeRDP support, overlay, connection bar, decorations, dynamic resolution, GPU scaling). Checked the FFI assumptions against both FreeRDP 3.32.2 and 3.33.1: GDI owns `gfx->custom` and clears it and `SurfaceCommand` on teardown; the disp interface and its `custom` pointer outlive the session loop; every callback is behind `guard`. Buffer copies (bar, overlay, cursor) stay within the shm slot and keep buffer sizes multiples of the buffer scale.
+- Fixed: the window title used the `.rdp` file's host uncleaned (bidi or control characters could make the title bar and taskbar show another name); it now uses the cleaned name, as the bar and terminal already did.
+- Fixed: if the client-side frame can't be created, the error was reported on every configure; it is now tried once.
+- Accepted: FreeRDP's `com.freerdp.crypto` log is cut to fatal messages, which also hides detail of genuine TLS failures (the connection still fails with its own error; `WLOG_LEVEL`/`WLOG_FILTER` restore everything).
+- Accepted: a dynamic-resolution request the server refuses isn't retried until the window size changes again.

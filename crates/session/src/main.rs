@@ -94,7 +94,9 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
     }
     let shown = prompt::clean(&host, false);
     eprintln!("connecting to {shown} ({width}x{height}{})", if fullscreen { ", fullscreen" } else { "" });
-    app.title = format!("{host} - Remote Desktop Connection");
+    // The cleaned name: the host comes from a possibly untrusted file, and the title is
+    // shown by the compositor and our own title bar.
+    app.title = format!("{shown} - Remote Desktop Connection");
     app.host = shown.clone();
     app.bar_enabled = cfg.display.connection_bar;
     app.dynamic_resolution = cfg.display.dynamic_resolution && !cfg.display.smart_sizing;

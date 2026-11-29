@@ -91,6 +91,8 @@ struct Win {
     /// Our own decorations, when the compositor doesn't draw them (dropped before the
     /// window, like the renderer).
     frame: Option<frame::Frame>,
+    /// Creating the frame failed once; don't retry (or re-report) on every configure.
+    frame_failed: bool,
     window: Window,
     viewport: Option<WpViewport>,
     _fractional: Option<WpFractionalScaleV1>,
@@ -315,6 +317,7 @@ impl App {
         self.win = Some(Win {
             gl: None,
             frame: None,
+            frame_failed: false,
             window,
             viewport,
             _fractional: fractional,

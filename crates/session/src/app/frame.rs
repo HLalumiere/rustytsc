@@ -42,6 +42,9 @@ impl App {
             }
             return suggested.map(|(w, h)| (w.get(), h.get()));
         }
+        if win.frame.is_none() && win.frame_failed {
+            return suggested.map(|(w, h)| (w.get(), h.get()));
+        }
         if win.frame.is_none() {
             match AdwaitaFrame::new(&win.window, &self.shm, self.compositor.clone(), sc.clone(), self.qh.clone(), FrameConfig::auto()) {
                 Ok(mut f) => {
@@ -50,6 +53,7 @@ impl App {
                 }
                 Err(e) => {
                     eprintln!("window decorations unavailable: {e}");
+                    win.frame_failed = true;
                     return suggested.map(|(w, h)| (w.get(), h.get()));
                 }
             }
