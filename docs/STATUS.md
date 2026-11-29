@@ -16,12 +16,15 @@ Live dashboard: https://claude.ai/artifact/JcJ2NCDY4DX95hNCzr5acA
   - `Session::start(settings, handler)` runs the connection on its own thread. The `Handler` trait gets auth requests, certificate checks, BGRA frames with damage rects, desktop resize, keyboard LEDs and a final `disconnected(reason)`.
   - `SessionHandle` queues `InputEvent`s (scancodes, Unicode, mouse, X buttons, hi-res wheel, focus) from any thread, and `disconnect()` also aborts a connect that's still in progress.
   - FreeRDP's common channel handler wires rdpgfx/video/geometry to GDI.
-  - Example `crates/freerdp/examples/connect.rs` connects headless, saves the desktop as a PPM and reports the disconnect reason. Credentials come from the `MSTSC_USER`/`MSTSC_PASSWORD` environment variables.
-- 30 tests passing (`bash scripts/cargo.sh test --workspace`).
+  - For an IP-literal target, Negotiate skips Kerberos and U2U (`!kerberos,!u2u`), as Windows does. Otherwise every connect waits about 30 s for KDC discovery.
+  - Example `crates/freerdp/examples/connect.rs` connects headless, saves the desktop as a PPM (`scripts/ppm2png.py` converts it) and reports the disconnect reason. Credentials come from `MSTSC_USER`/`MSTSC_PASSWORD`, or from a no-echo prompt on the terminal.
+- **First real connection (2026-11-29):** a Windows 11 host on the LAN (`192.168.0.104`), from WSL, using a user-supplied `.rdp` file (kept untracked; root-level `*.rdp` files are git-ignored). TLS with a self-signed certificate (accepted for that session), NLA via NTLM, all channels loaded (GFX, disp, rdpsnd, rdpdr with smartcard and printer, rdpewa), a 2560×1440 desktop captured correctly after 55 frame updates, and a clean local disconnect.
+  `bash scripts/cargo.sh run -p freerdp --example connect -- file.rdp --accept-cert --out local/desktop.ppm`
+- 31 tests passing (`bash scripts/cargo.sh test --workspace`).
 
 ## Not verified yet
-- **No connection to a real RDP server yet.** RDP is off on this Windows PC (`fDenyTSConnections=1`). To test, either enable Remote Desktop here (then connect from WSL to the host's IP) or use a Hyper-V Windows VM, then run:
-  `MSTSC_USER='DOMAIN\user' MSTSC_PASSWORD=... bash scripts/cargo.sh run -p freerdp --example connect -- <host> --accept-cert`
+- Kerberos against a real KDC: from WSL, DNS can't find the `ecsdomain.com` KDC. It needs a host-name target plus krb5.conf or DNS SRV records.
+- FreeRDP reported "host key has changed" for this host because `~/.config/freerdp/server/192.168.0.104_3389.pem` already existed. Our callback gets the new-certificate path, not the changed-certificate one. Check how the changed/mismatch flags reach `CertificateInfo` before building the prompt UI.
 - The `system` feature of freerdp-sys (linking against distro FreeRDP through pkg-config) hasn't been tested.
 
 ## Not done yet
