@@ -11,6 +11,8 @@ Built in Rust on top of [FreeRDP 3](https://github.com/FreeRDP/FreeRDP).
 
 **Status:** early development (milestone M0). See [docs/PLAN.md](docs/PLAN.md) and [docs/STATUS.md](docs/STATUS.md).
 
+<https://claude.ai/artifact/JcJ2NCDY4DX95hNCzr5acA>
+
 ## Development
 
 Ubuntu 24.04 (WSL2 or bare metal):
