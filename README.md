@@ -5,6 +5,16 @@ A Wayland-native Remote Desktop (RDP) client for Linux. The goal is to match Win
 files, and every feature that can work on Linux. It is written in Rust on top of
 [FreeRDP 3](https://github.com/FreeRDP/FreeRDP).
 
+## Why
+
+RDP has been around for more than 25 years and is fully documented, yet Linux still
+has no open-source client that is feature-complete and as good as mstsc. The existing
+clients either lack true multi-monitor fullscreen on Wayland, render on the CPU, or
+support only part of the `.rdp` format. As far as I can tell the reason is mostly
+ideological ("Microsoft bad"), not technical. For me it is the number one reason I
+can't switch to Linux for good: I remote into Windows servers all day, every day. This
+project is my attempt to fix that.
+
 ## A note on how this is made
 
 **This project is entirely vibe coded with [Claude](https://claude.com/claude-code).**
@@ -112,6 +122,44 @@ bash scripts/freerdp-features.sh        # show which FreeRDP features/channels w
 The first build compiles FreeRDP from `vendor/FreeRDP`, which takes several minutes. Use
 `cargo build -p freerdp-sys --no-default-features --features system` to link against a
 system FreeRDP 3 instead.
+
+## Dependencies and credits
+
+This project stands on the work of many others. Thank you to everyone who built these.
+
+### Protocol
+- [FreeRDP](https://github.com/FreeRDP/FreeRDP) 3.33.1 (Apache-2.0), vendored in
+  `vendor/FreeRDP`, including WinPR. It implements the RDP protocol, codecs and channels.
+
+### Rust crates
+| Crate | Used for | License |
+|---|---|---|
+| [smithay-client-toolkit](https://github.com/Smithay/client-toolkit) | Wayland windows, input, outputs, clipboard, event loop (calloop) | MIT |
+| [wayland-client](https://github.com/Smithay/wayland-rs), [wayland-backend](https://github.com/Smithay/wayland-rs), [wayland-protocols](https://github.com/Smithay/wayland-rs), [wayland-egl](https://github.com/Smithay/wayland-rs) | Wayland protocol bindings, viewporter, fractional scale, EGL windows | MIT |
+| [khronos-egl](https://github.com/timothee-haudebourg/khronos-egl) | EGL bindings | MIT OR Apache-2.0 |
+| [glow](https://github.com/grovesNL/glow) | OpenGL ES bindings | MIT OR Apache-2.0 OR Zlib |
+| [bindgen](https://github.com/rust-lang/rust-bindgen) | Generating the FreeRDP bindings | BSD-3-Clause |
+| [cmake](https://github.com/rust-lang/cmake-rs), [pkg-config](https://github.com/rust-lang/pkg-config-rs) | Building and finding FreeRDP | MIT OR Apache-2.0 |
+| [libc](https://github.com/rust-lang/libc) | System calls (poll, pipes) | MIT OR Apache-2.0 |
+| [libloading](https://github.com/nagisa/rust_libloading) | Loading libEGL at run time | ISC |
+| [thiserror](https://github.com/dtolnay/thiserror) | Error types | MIT OR Apache-2.0 |
+| [zeroize](https://github.com/RustCrypto/utils) | Wiping passwords from memory | MIT OR Apache-2.0 |
+
+These crates pull in further crates of their own; `Cargo.lock` has the complete list.
+
+### System libraries
+Linked by FreeRDP or by this client, or installed by `scripts/setup-wsl.sh` for later
+milestones:
+
+- **Graphics and display:** Wayland, wayland-protocols, libxkbcommon, Mesa (EGL, GLES), libdrm,
+  libva (VA-API)
+- **Video and audio:** FFmpeg (libavcodec, libavutil, libswscale, libswresample), Opus,
+  PipeWire, PulseAudio, ALSA
+- **Security:** OpenSSL, MIT Kerberos, pcsc-lite (smart cards), libfido2 and libcbor
+- **Devices:** libusb, CUPS, FUSE 3, libv4l
+- **UI and storage (M6):** GTK 4, libadwaita, libsecret
+- **Other:** uriparser, cJSON, json-c, zlib
+- **Testing:** sway and grim, for headless multi-monitor tests
 
 ## License
 
