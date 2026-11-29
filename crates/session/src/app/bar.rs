@@ -367,11 +367,7 @@ impl App {
                     win.window.set_minimized();
                 }
             }
-            BarButton::Restore => {
-                if let Some(win) = &self.win {
-                    win.window.unset_fullscreen();
-                }
-            }
+            BarButton::Restore => self.leave_fullscreen(),
             BarButton::Close => match &self.session {
                 Some(s) => s.disconnect(),
                 None => self.ended = Some(freerdp::DisconnectReason::Local),

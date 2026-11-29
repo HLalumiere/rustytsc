@@ -672,13 +672,42 @@ impl App {
     fn toggle_fullscreen(&mut self) {
         if let Some(win) = &self.win {
             if win.fullscreen {
-                win.window.unset_fullscreen();
+                self.leave_fullscreen();
             } else {
                 // In multi-monitor mode, fullscreen starts on the primary monitor.
                 let on = self.plan.as_ref().and_then(|p| p.output(p.primary));
                 win.window.set_fullscreen(on);
             }
         }
+    }
+
+    /// Leave fullscreen by replacing the window with a new windowed one. Wayland clients
+    /// can't position windows, and a window that just leaves fullscreen keeps the
+    /// fullscreen spot (on WSLg its title bar ends up off-screen), while a new window is
+    /// placed by the compositor's own rules (centred on GNOME and sway, for example).
+    /// Everything hanging off the old window goes with it: the overlay, the bar, the
+    /// extra monitor windows; the new one gets its own on its first configure.
+    pub(super) fn leave_fullscreen(&mut self) {
+        if !self.win.as_ref().is_some_and(|w| w.fullscreen) {
+            return;
+        }
+        if self.overlay.is_some() {
+            self.toggle_overlay();
+        }
+        if let Some(win) = self.win.as_mut() {
+            win.fullscreen = false;
+        }
+        self.update_bar(); // not fullscreen: removes the bar
+        self.extras.clear();
+        self.win = None; // renderer, frame and toplevel, in that order
+        self.pointer_serial = None;
+        let qh = self.qh();
+        let mut win = self.new_win(&qh, None);
+        win.view = self.plan.as_ref().and_then(|p| p.rect(self.shown_monitor.unwrap_or(p.primary)));
+        let d = self.shared.desktop();
+        win.damage = vec![Rect { x: 0, y: 0, width: d.width as i32, height: d.height as i32 }];
+        drop(d);
+        self.win = Some(win);
     }
 }
 
