@@ -123,10 +123,16 @@ bash scripts/setup-wsl.sh               # build deps + Rust
 bash scripts/cargo.sh test --workspace  # cargo with the target dir on the Linux filesystem
 bash scripts/freerdp-features.sh        # show which FreeRDP features/channels were built
 ```
+The first build compiles FreeRDP from `vendor/FreeRDP`, which takes several minutes. To
+use the distribution's FreeRDP 3 instead (tested with Ubuntu 24.04's 3.32.2, from
+`sudo apt install freerdp3-dev libwinpr3-dev`):
 
-The first build compiles FreeRDP from `vendor/FreeRDP`, which takes several minutes. Use
-`cargo build -p freerdp-sys --no-default-features --features system` to link against a
-system FreeRDP 3 instead.
+```sh
+bash scripts/cargo.sh build --workspace --features freerdp-sys/system
+```
+
+Distribution builds may leave out optional channels; Ubuntu's has no camera (rdpecam) or
+WebAuthn (rdpewa) redirection.
 
 ## Dependencies and credits
 

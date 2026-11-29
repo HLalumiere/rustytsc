@@ -54,7 +54,7 @@ Live dashboard: https://claude.ai/artifact/JcJ2NCDY4DX95hNCzr5acA
 ## Not verified yet
 - Framebuffer origin with monitors left of or above the primary: it follows xfreerdp's convention, but hasn't been checked against a live server.
 - Kerberos against a real KDC: from WSL, DNS can't find the `ecsdomain.com` KDC. It needs a host-name target plus krb5.conf or DNS SRV records.
-- The `system` feature of freerdp-sys (linking against distro FreeRDP through pkg-config) hasn't been tested.
+- Linking against a distro FreeRDP (`--features freerdp-sys/system`) builds and passes all tests with Ubuntu 24.04's 3.32.2, but hasn't been run live against a server. Before 3.33 the connect callbacks go on the instance (cfg `freerdp_client_hooks`, from `DEP_FREERDP3_VERSION_MINOR`). Ubuntu's build lacks rdpecam and rdpewa.
 
 ## Known problems
 - Remote audio crackles ([issue #1](https://github.com/HLalumiere/rustytsc/issues/1)). Playback is still FreeRDP's rdpsnd with the PulseAudio backend at 100 ms (on WSLg, a second hop back to Windows). Fix planned for M4: our own rdpsnd device on PipeWire with a jitter buffer and drift correction (`docs/PLAN.md`, "Audio playback").

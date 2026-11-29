@@ -450,17 +450,27 @@ unsafe fn send_input(ctx: *mut sys::rdpContext, ev: InputEvent) {
 /// # Safety
 /// `ctx` must be a fresh client context (an `rdpClientContext`) and `instance` its instance.
 unsafe fn install_callbacks(ctx: *mut sys::rdpContext, instance: *mut sys::freerdp) {
-    // FreeRDP's client layer puts its own wrappers in instance->PreConnect/PostConnect/
-    // PostDisconnect (for /kbd:pipe and friends) and calls the client's versions from
-    // rdpClientContext, so ours go there.
-    let cctx = &mut *(ctx as *mut sys::rdpClientContext);
-    cctx.PreConnect = Some(pre_connect);
-    cctx.PostConnect = Some(post_connect);
-    cctx.PostDisconnect = Some(post_disconnect);
+    let i = &mut *instance;
+    // Since 3.33, FreeRDP's client layer puts its own wrappers in instance->PreConnect/
+    // PostConnect/PostDisconnect (for /kbd:pipe) and calls the client's versions from
+    // rdpClientContext, so ours go there. Older 3.x calls the instance's directly.
+    #[cfg(freerdp_client_hooks)]
+    {
+        let cctx = &mut *(ctx as *mut sys::rdpClientContext);
+        cctx.PreConnect = Some(pre_connect);
+        cctx.PostConnect = Some(post_connect);
+        cctx.PostDisconnect = Some(post_disconnect);
+    }
+    #[cfg(not(freerdp_client_hooks))]
+    {
+        let _ = ctx;
+        i.PreConnect = Some(pre_connect);
+        i.PostConnect = Some(post_connect);
+        i.PostDisconnect = Some(post_disconnect);
+    }
 
     // Replace every interactive default. FreeRDP's are terminal prompts on stdin, which
     // would bypass the Handler.
-    let i = &mut *instance;
     i.AuthenticateEx = Some(authenticate_ex);
     i.VerifyCertificateEx = Some(verify_certificate_ex);
     i.VerifyChangedCertificateEx = Some(verify_changed_certificate_ex);

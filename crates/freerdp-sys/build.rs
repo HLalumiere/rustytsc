@@ -21,7 +21,26 @@ fn main() {
         vendored()
     };
 
+    export_version(&include_dirs);
     generate_bindings(&include_dirs);
+}
+
+/// Export FreeRDP's minor version (from `freerdp/version.h`) as `DEP_FREERDP3_VERSION_MINOR`,
+/// so dependents can adapt to API added in later 3.x releases. Panics if the header is
+/// missing or unreadable.
+fn export_version(include_dirs: &[PathBuf]) {
+    let header = include_dirs
+        .iter()
+        .map(|d| d.join("freerdp/version.h"))
+        .find(|p| p.exists())
+        .unwrap_or_else(|| panic!("freerdp/version.h not found in {include_dirs:?}"));
+    let text = std::fs::read_to_string(&header).expect("read freerdp/version.h");
+    let minor = text
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("#define FREERDP_VERSION_MINOR"))
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .expect("FREERDP_VERSION_MINOR in freerdp/version.h");
+    println!("cargo:version_minor={minor}");
 }
 
 /// Use the system FreeRDP via pkg-config (≥ 3.10) and return its include dirs. Panics

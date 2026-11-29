@@ -56,15 +56,28 @@ mod tests {
         }
     }
 
+    /// True if libfreerdp-client3 has the named channel compiled in.
+    fn has_channel(name: &str) -> bool {
+        let n = CString::new(name).unwrap();
+        unsafe { freerdp_channels_load_static_addin_entry(n.as_ptr(), std::ptr::null(), std::ptr::null(), 0) }
+            .is_some()
+    }
+
+    /// The channels every build needs. Our vendored build also has the optional ones
+    /// (USB, camera, WebAuthn); a distro FreeRDP may leave them out (Ubuntu 24.04's has
+    /// no rdpecam), so system builds only list what is missing.
     #[test]
     fn builtin_client_channels_present() {
-        // Channels are compiled into libfreerdp-client3; look a few up by name.
-        for name in ["rdpgfx", "disp", "cliprdr", "rdpsnd", "rdpdr", "urbdrc", "rdpecam", "rdpewa"] {
-            let n = CString::new(name).unwrap();
-            let entry = unsafe {
-                freerdp_channels_load_static_addin_entry(n.as_ptr(), std::ptr::null(), std::ptr::null(), 0)
-            };
-            assert!(entry.is_some(), "channel {name} is not built in");
+        for name in ["rdpgfx", "disp", "cliprdr", "rdpsnd", "rdpdr"] {
+            assert!(has_channel(name), "channel {name} is not built in");
+        }
+        let missing: Vec<_> = ["urbdrc", "rdpecam", "rdpewa"].into_iter().filter(|n| !has_channel(n)).collect();
+        if cfg!(feature = "system") {
+            if !missing.is_empty() {
+                eprintln!("system FreeRDP lacks optional channels: {missing:?}");
+            }
+        } else {
+            assert!(missing.is_empty(), "vendored build lacks {missing:?}");
         }
     }
 }
