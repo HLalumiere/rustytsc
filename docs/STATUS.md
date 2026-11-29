@@ -35,6 +35,16 @@ Live dashboard: https://claude.ai/artifact/JcJ2NCDY4DX95hNCzr5acA
 - Checked and fine: certificate decisions fail closed (also on panic), no unwinding into C, abort-during-connect can't use a freed context, no secrets or captures in git history.
 - Correction: FreeRDP's "host key has changed" banner on the first connection is printed by its *new*-certificate path (`tls.c`, `match == 1`). Our callback correctly got `VerifyCertificateEx`, with the mismatch flag set.
 
+## M1 progress
+- `crates/session` (`mstsc-session` binary): one xdg_toplevel showing the desktop through wl_shm buffers.
+  - Presentation: damage-tracked copies into up to 4 shm buffers, paced by frame callbacks. wp_viewporter and wp_fractional_scale keep the desktop 1:1 with physical pixels; a compositor-chosen size (maximized, tiled) scales it for now.
+  - Input: evdev keys to RDP scancodes (`keymap.rs`, layout-independent), client-side repeat sent as RDP repeats, Num/Caps Lock sync on focus, held keys released on focus loss, Pause/Ctrl+Break, pointer with X1/X2, vertical and horizontal wheel. Ctrl+Alt+Enter toggles fullscreen.
+  - Terminal prompts for credentials and certificates ("always" goes to FreeRDP's known_hosts; not offered with `/public`).
+  - mstsc command line: `file.rdp`, `/v: /g: /f /w: /h: /admin /public /prompt /restrictedAdmin /remoteGuard /multimon /span`, plus `--trust-file`.
+- **Verified 2026-11-29** against the same Windows 11 host from WSLg: window at 1600×900, NTLM logon, picture, keyboard and mouse all working.
+  `bash scripts/cargo.sh run -p mstsc-session -- file.rdp /w:1600 /h:900`
+- Still to do in M1: server pointer shapes, text clipboard, EGL presentation. Multi-monitor files fall back to one window until M2.
+
 ## Not verified yet
 - Framebuffer origin with monitors left of or above the primary: it follows xfreerdp's convention, but hasn't been checked against a live server.
 - Kerberos against a real KDC: from WSL, DNS can't find the `ecsdomain.com` KDC. It needs a host-name target plus krb5.conf or DNS SRV records.
@@ -48,6 +58,6 @@ Live dashboard: https://claude.ai/artifact/JcJ2NCDY4DX95hNCzr5acA
 - Crates stay `publish = false`: the short names (`layout`, `freerdp`) are taken or too generic for crates.io, so publishing waits for a naming pass.
 
 ## Next steps (M1)
-1. `mstsc-session` binary: Wayland connection, a single xdg_toplevel, wl_shm presentation of `Frame`s (EGL comes next), keyboard via xkbcommon to scancodes, mouse.
-2. Certificate and credential prompts (terminal first, GTK later).
-3. mstsc-style command line (`/v:`, `.rdp` file, `/f`, `/w:`, `/h:`).
+1. Server pointer shapes as Wayland cursors.
+2. Text clipboard (CLIPRDR to wl_data_device).
+3. EGL/GLES presentation in place of wl_shm.
