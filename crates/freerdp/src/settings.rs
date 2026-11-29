@@ -1,0 +1,262 @@
+//! Typed access to `rdpSettings`.
+
+use crate::ffi_util::{cstr_opt, cstring};
+use crate::sys::{self, FreeRDP_Settings_Keys_Bool as B, FreeRDP_Settings_Keys_String as S,
+    FreeRDP_Settings_Keys_UInt32 as U};
+use crate::Error;
+
+/// Borrowed settings (for example those of a live context). Doesn't free on drop.
+pub struct SettingsRef {
+    ptr: *mut sys::rdpSettings,
+}
+
+/// Owned settings, freed on drop.
+pub struct Settings {
+    inner: SettingsRef,
+}
+
+// rdpSettings is a plain data struct; access is serialized by &mut.
+unsafe impl Send for Settings {}
+
+impl Settings {
+    pub fn new() -> Result<Self, Error> {
+        let ptr = unsafe { sys::freerdp_settings_new(0) };
+        if ptr.is_null() {
+            return Err(Error::Context);
+        }
+        Ok(Self { inner: SettingsRef { ptr } })
+    }
+
+    pub(crate) fn into_raw(self) -> *mut sys::rdpSettings {
+        let p = self.inner.ptr;
+        std::mem::forget(self);
+        p
+    }
+}
+
+impl Drop for Settings {
+    fn drop(&mut self) {
+        unsafe { sys::freerdp_settings_free(self.inner.ptr) }
+    }
+}
+
+impl std::ops::Deref for Settings {
+    type Target = SettingsRef;
+    fn deref(&self) -> &SettingsRef {
+        &self.inner
+    }
+}
+
+impl std::ops::DerefMut for Settings {
+    fn deref_mut(&mut self) -> &mut SettingsRef {
+        &mut self.inner
+    }
+}
+
+macro_rules! check {
+    ($e:expr, $what:expr) => {
+        if unsafe { $e } == 0 {
+            return Err(Error::Setting($what));
+        }
+    };
+}
+
+impl SettingsRef {
+    /// # Safety
+    /// `ptr` must be a valid `rdpSettings*` that outlives the returned value.
+    pub(crate) unsafe fn from_raw(ptr: *mut sys::rdpSettings) -> Self {
+        Self { ptr }
+    }
+
+    pub fn as_ptr(&self) -> *mut sys::rdpSettings {
+        self.ptr
+    }
+
+    pub fn get_bool(&self, key: sys::FreeRDP_Settings_Keys_Bool::Type) -> bool {
+        unsafe { sys::freerdp_settings_get_bool(self.ptr, key) != 0 }
+    }
+
+    pub fn set_bool(&mut self, key: sys::FreeRDP_Settings_Keys_Bool::Type, v: bool) -> Result<(), Error> {
+        check!(sys::freerdp_settings_set_bool(self.ptr, key, v as i32), "bool");
+        Ok(())
+    }
+
+    pub fn get_u32(&self, key: sys::FreeRDP_Settings_Keys_UInt32::Type) -> u32 {
+        unsafe { sys::freerdp_settings_get_uint32(self.ptr, key) }
+    }
+
+    pub fn set_u32(&mut self, key: sys::FreeRDP_Settings_Keys_UInt32::Type, v: u32) -> Result<(), Error> {
+        check!(sys::freerdp_settings_set_uint32(self.ptr, key, v), "uint32");
+        Ok(())
+    }
+
+    pub fn get_string(&self, key: sys::FreeRDP_Settings_Keys_String::Type) -> Option<String> {
+        unsafe { cstr_opt(sys::freerdp_settings_get_string(self.ptr, key)) }
+    }
+
+    /// Set (or clear with `None`) a string setting.
+    pub fn set_string(&mut self, key: sys::FreeRDP_Settings_Keys_String::Type, v: Option<&str>) -> Result<(), Error> {
+        match v {
+            Some(s) => {
+                let c = cstring(s);
+                check!(sys::freerdp_settings_set_string(self.ptr, key, c.as_ptr()), "string");
+            }
+            None => check!(sys::freerdp_settings_set_string(self.ptr, key, std::ptr::null()), "string"),
+        }
+        Ok(())
+    }
+
+    /// Apply an `.rdp` file using FreeRDP's own parser, which knows how every key maps to
+    /// settings (gateway, redirection, RemoteApp, ...). Our [`rdpfile::RdpFile`] stays the
+    /// source of truth for editing and saving.
+    pub fn apply_rdp_file(&mut self, file: &rdpfile::RdpFile) -> Result<(), Error> {
+        let text = file.to_text();
+        unsafe {
+            let f = sys::freerdp_client_rdp_file_new();
+            if f.is_null() {
+                return Err(Error::RdpFile);
+            }
+            let ok = sys::freerdp_client_parse_rdp_file_buffer(f, text.as_ptr(), text.len()) != 0
+                && sys::freerdp_client_populate_settings_from_rdp_file(f, self.ptr) != 0;
+            sys::freerdp_client_rdp_file_free(f);
+            if !ok {
+                return Err(Error::RdpFile);
+            }
+        }
+        Ok(())
+    }
+
+    /// Set the monitor layout: one RDP monitor per entry, primary first.
+    pub fn set_layout(&mut self, l: &layout::Layout) -> Result<(), Error> {
+        let monitors: Vec<sys::rdpMonitor> = l
+            .monitors
+            .iter()
+            .enumerate()
+            .map(|(i, m)| sys::rdpMonitor {
+                x: m.left,
+                y: m.top,
+                width: m.width(),
+                height: m.height(),
+                is_primary: m.primary as u32,
+                orig_screen: i as u32,
+                attributes: sys::MONITOR_ATTRIBUTES {
+                    physicalWidth: m.physical_width_mm,
+                    physicalHeight: m.physical_height_mm,
+                    orientation: m.orientation as u32,
+                    desktopScaleFactor: m.desktop_scale_factor,
+                    deviceScaleFactor: m.device_scale_factor,
+                },
+            })
+            .collect();
+        let multi = monitors.len() > 1;
+        self.set_bool(B::FreeRDP_UseMultimon, multi)?;
+        self.set_bool(B::FreeRDP_ForceMultimon, multi)?;
+        check!(
+            sys::freerdp_settings_set_monitor_def_array_sorted(self.ptr, monitors.as_ptr(), monitors.len()),
+            "monitor layout"
+        );
+        self.set_u32(U::FreeRDP_DesktopWidth, l.desktop_width as u32)?;
+        self.set_u32(U::FreeRDP_DesktopHeight, l.desktop_height as u32)?;
+        if let Some(p) = l.monitors.iter().find(|m| m.primary) {
+            self.set_u32(U::FreeRDP_DesktopScaleFactor, p.desktop_scale_factor)?;
+            self.set_u32(U::FreeRDP_DeviceScaleFactor, p.device_scale_factor)?;
+        }
+        Ok(())
+    }
+
+    /// Defaults this client always wants: GFX with H.264/AVC444, dynamic resize, sane identity.
+    pub fn apply_client_defaults(&mut self) -> Result<(), Error> {
+        self.set_bool(B::FreeRDP_SupportGraphicsPipeline, true)?;
+        self.set_bool(B::FreeRDP_GfxH264, true)?;
+        self.set_bool(B::FreeRDP_GfxAVC444, true)?;
+        self.set_bool(B::FreeRDP_GfxAVC444v2, true)?;
+        self.set_bool(B::FreeRDP_GfxProgressive, true)?;
+        self.set_bool(B::FreeRDP_GfxProgressiveV2, true)?;
+        self.set_bool(B::FreeRDP_RemoteFxCodec, true)?;
+        self.set_bool(B::FreeRDP_SupportDisplayControl, true)?;
+        self.set_bool(B::FreeRDP_DynamicResolutionUpdate, true)?;
+        self.set_bool(B::FreeRDP_HasExtendedMouseEvent, true)?;
+        self.set_bool(B::FreeRDP_HasHorizontalWheel, true)?;
+        self.set_bool(B::FreeRDP_HasRelativeMouseEvent, true)?;
+        self.set_bool(B::FreeRDP_CertificateCallbackPreferPEM, false)?;
+        self.set_u32(U::FreeRDP_OsMajorType, sys::OSMAJORTYPE_UNIX)?;
+        self.set_string(S::FreeRDP_ClientProductId, Some("mstsc-linux"))?;
+        Ok(())
+    }
+
+    pub fn server_hostname(&self) -> Option<String> {
+        self.get_string(S::FreeRDP_ServerHostname)
+    }
+
+    pub fn set_server(&mut self, host: &str, port: u16) -> Result<(), Error> {
+        self.set_string(S::FreeRDP_ServerHostname, Some(host))?;
+        self.set_u32(U::FreeRDP_ServerPort, port as u32)
+    }
+
+    pub fn set_credentials(&mut self, c: &crate::Credentials) -> Result<(), Error> {
+        self.set_string(S::FreeRDP_Username, c.username.as_deref())?;
+        self.set_string(S::FreeRDP_Domain, c.domain.as_deref())?;
+        self.set_string(S::FreeRDP_Password, c.password.as_deref())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rdp_file_populates_settings() {
+        let file = rdpfile::RdpFile::parse_str(
+            "full address:s:pc.corp.local:3390\nusername:s:CORP\\alice\nuse multimon:i:1\n\
+gatewayhostname:s:gw.corp.com\ngatewayusagemethod:i:1\nredirectclipboard:i:1\n\
+desktopwidth:i:1600\ndesktopheight:i:900\n",
+        );
+        let mut s = Settings::new().unwrap();
+        s.apply_rdp_file(&file).unwrap();
+        assert_eq!(s.server_hostname().as_deref(), Some("pc.corp.local"));
+        assert_eq!(s.get_u32(U::FreeRDP_ServerPort), 3390);
+        assert!(s.get_bool(B::FreeRDP_UseMultimon));
+        assert_eq!(s.get_string(S::FreeRDP_GatewayHostname).as_deref(), Some("gw.corp.com"));
+        assert!(s.get_bool(B::FreeRDP_GatewayEnabled));
+        assert!(s.get_bool(B::FreeRDP_RedirectClipboard));
+        assert_eq!(s.get_u32(U::FreeRDP_DesktopWidth), 1600);
+        let user = s.get_string(S::FreeRDP_Username).unwrap_or_default();
+        assert!(user.contains("alice"), "username was {user:?}");
+    }
+
+    #[test]
+    fn layout_becomes_monitor_array() {
+        use layout::{build, Mode, Orientation, Output};
+        let out = |id, x, w| Output {
+            id,
+            name: format!("O{id}"),
+            logical_x: x,
+            logical_y: 0,
+            logical_width: w,
+            logical_height: 1080,
+            pixel_width: w,
+            pixel_height: 1080,
+            scale: 1.0,
+            physical_width_mm: 530,
+            physical_height_mm: 300,
+            orientation: Orientation::Landscape,
+        };
+        let l = build(&[out(0, 0, 1920), out(1, 1920, 2560)], 0, &Mode::Multimon { selected: vec![] }).unwrap();
+        let mut s = Settings::new().unwrap();
+        s.set_layout(&l).unwrap();
+        assert_eq!(s.get_u32(U::FreeRDP_MonitorCount), 2);
+        assert!(s.get_bool(B::FreeRDP_UseMultimon));
+        assert_eq!(s.get_u32(U::FreeRDP_DesktopWidth), 4480);
+    }
+
+    #[test]
+    fn client_defaults_and_strings() {
+        let mut s = Settings::new().unwrap();
+        s.apply_client_defaults().unwrap();
+        assert!(s.get_bool(B::FreeRDP_SupportGraphicsPipeline));
+        assert!(s.get_bool(B::FreeRDP_GfxAVC444v2));
+        s.set_server("h", 3389).unwrap();
+        s.set_string(S::FreeRDP_Domain, None).unwrap();
+        assert_eq!(s.get_string(S::FreeRDP_Domain), None);
+    }
+}

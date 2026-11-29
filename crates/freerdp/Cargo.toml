@@ -1,0 +1,14 @@
+[package]
+name = "freerdp"
+description = "Safe wrapper over FreeRDP 3: settings, session thread, callbacks, input"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+freerdp-sys = { path = "../freerdp-sys" }
+rdpfile = { path = "../rdpfile" }
+layout = { path = "../layout" }
+thiserror.workspace = true

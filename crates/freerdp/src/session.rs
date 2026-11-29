@@ -1,0 +1,655 @@
+//! One RDP connection running on a dedicated thread.
+//!
+//! Layout of our context: FreeRDP allocates `ContextSize` bytes, and the client part
+//! (`rdpClientContext`, which itself starts with `rdpContext`) must come first. We add
+//! one pointer to Rust state after it, so any `rdpContext*` FreeRDP hands to a callback
+//! can be cast to `*mut Ctx`.
+
+use std::ffi::{c_char, c_void};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+
+use crate::ffi_util::{cstr_opt, replace_c_string, wipe_c_string};
+use crate::handler::*;
+use crate::settings::{Settings, SettingsRef};
+use crate::sys;
+use crate::Error;
+
+const PIXEL_FORMAT_BGRA32: u32 = (32 << 24) | (4 << 16) | (8 << 12) | (8 << 8) | (8 << 4) | 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+    /// Back
+    X1,
+    /// Forward
+    X2,
+}
+
+/// Input for the remote session. Coordinates are in remote desktop pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputEvent {
+    /// RDP scancode (with the 0x100 extended bit, as FreeRDP's `RDP_SCANCODE_*`).
+    Key { scancode: u32, down: bool, repeat: bool },
+    /// A UTF-16 code unit, for IME/compose input that has no scancode.
+    Unicode { code: u16, down: bool },
+    MouseMove { x: i32, y: i32 },
+    MouseButton { button: MouseButton, down: bool, x: i32, y: i32 },
+    /// Wheel steps in 1/120 units. Positive means up (vertical) or right (horizontal).
+    Wheel { delta: i16, horizontal: bool },
+    /// Window gained focus. Lock-key state: bit0 scroll, bit1 num, bit2 caps, bit3 kana.
+    FocusIn { toggle_states: u16 },
+}
+
+enum Command {
+    Input(InputEvent),
+    Disconnect,
+}
+
+#[derive(Clone, Copy)]
+struct Handle(*mut c_void);
+unsafe impl Send for Handle {}
+unsafe impl Sync for Handle {}
+
+#[derive(Clone, Copy)]
+struct CtxPtr(*mut sys::rdpContext);
+unsafe impl Send for CtxPtr {}
+
+struct Shared {
+    /// Wakes the session loop when commands are queued.
+    wake: Handle,
+    /// Live context while the session thread owns one; used to abort a blocking connect.
+    ctx: Mutex<Option<CtxPtr>>,
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        unsafe { sys::CloseHandle(self.wake.0) };
+    }
+}
+
+/// Control a running session from any thread. Dropping it disconnects and joins.
+pub struct SessionHandle {
+    tx: Sender<Command>,
+    shared: Arc<Shared>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl SessionHandle {
+    /// Queue an input event. Returns false if the session has ended.
+    pub fn send(&self, ev: InputEvent) -> bool {
+        let ok = self.tx.send(Command::Input(ev)).is_ok();
+        if ok {
+            unsafe { sys::SetEvent(self.shared.wake.0) };
+        }
+        ok
+    }
+
+    /// Ask the session to end (also interrupts a connect in progress). Doesn't wait.
+    pub fn disconnect(&self) {
+        let _ = self.tx.send(Command::Disconnect);
+        unsafe { sys::SetEvent(self.shared.wake.0) };
+        if let Some(CtxPtr(ctx)) = *self.shared.ctx.lock().unwrap() {
+            unsafe { sys::SetEvent(sys::freerdp_abort_event(ctx)) };
+        }
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.thread.as_ref().is_none_or(|t| t.is_finished())
+    }
+
+    /// Wait for the session thread to end. `Handler::disconnected` has run by then.
+    pub fn join(mut self) {
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for SessionHandle {
+    fn drop(&mut self) {
+        if let Some(t) = self.thread.take() {
+            self.disconnect();
+            let _ = t.join();
+        }
+    }
+}
+
+pub struct Session;
+
+impl Session {
+    /// Start connecting on a new thread. `settings` must at least have a server set.
+    pub fn start<H: Handler>(settings: Settings, handler: H) -> Result<SessionHandle, Error> {
+        let wake = unsafe { sys::CreateEventA(std::ptr::null_mut(), 0, 0, std::ptr::null()) };
+        if wake.is_null() {
+            return Err(Error::Context);
+        }
+        let shared = Arc::new(Shared { wake: Handle(wake), ctx: Mutex::new(None) });
+        let (tx, rx) = mpsc::channel();
+        let thread_shared = shared.clone();
+        let thread = std::thread::Builder::new()
+            .name("rdp-session".into())
+            .spawn(move || run(settings, Box::new(handler), rx, thread_shared))
+            .map_err(|e| Error::Thread(e.to_string()))?;
+        Ok(SessionHandle { tx, shared, thread: Some(thread) })
+    }
+}
+
+/// Rust state reachable from every callback.
+struct State {
+    handler: Box<dyn Handler>,
+    damage: Vec<Rect>,
+    disconnect_requested: bool,
+}
+
+#[repr(C)]
+struct Ctx {
+    common: sys::rdpClientContext,
+    state: *mut State,
+}
+
+unsafe fn state<'a>(ctx: *mut sys::rdpContext) -> &'a mut State {
+    &mut *(*(ctx as *mut Ctx)).state
+}
+
+unsafe fn state_of<'a>(instance: *mut sys::freerdp) -> &'a mut State {
+    state((*instance).context)
+}
+
+fn run(settings: Settings, handler: Box<dyn Handler>, rx: Receiver<Command>, shared: Arc<Shared>) {
+    let state = Box::into_raw(Box::new(State { handler, damage: Vec::new(), disconnect_requested: false }));
+    let reason = unsafe { run_inner(settings, state, &rx, &shared) };
+    // Context is gone; the handler is ours again.
+    let mut state = unsafe { Box::from_raw(state) };
+    state.handler.disconnected(reason);
+}
+
+unsafe fn run_inner(
+    settings: Settings,
+    state: *mut State,
+    rx: &Receiver<Command>,
+    shared: &Shared,
+) -> DisconnectReason {
+    let mut ep = sys::RDP_CLIENT_ENTRY_POINTS {
+        Size: std::mem::size_of::<sys::RDP_CLIENT_ENTRY_POINTS>() as u32,
+        Version: 1, // RDP_CLIENT_INTERFACE_VERSION
+        ContextSize: std::mem::size_of::<Ctx>() as u32,
+        ..Default::default()
+    };
+    // Ownership of the settings passes to the context.
+    ep.settings = settings.into_raw();
+    let ctx = sys::freerdp_client_context_new(&ep);
+    if ctx.is_null() {
+        return DisconnectReason::Error(Error::Context);
+    }
+    (*(ctx as *mut Ctx)).state = state;
+    let instance = (*ctx).instance;
+    install_callbacks(instance);
+    *shared.ctx.lock().unwrap() = Some(CtxPtr(ctx));
+
+    let reason = session_loop(ctx, instance, rx, shared);
+
+    *shared.ctx.lock().unwrap() = None;
+    sys::freerdp_disconnect(instance);
+    sys::freerdp_client_context_free(ctx);
+    reason
+}
+
+unsafe fn last_error(ctx: *mut sys::rdpContext) -> Error {
+    let code = sys::freerdp_get_last_error(ctx);
+    Error::from_code(code, sys::freerdp_error_info((*ctx).instance))
+}
+
+unsafe fn session_loop(
+    ctx: *mut sys::rdpContext,
+    instance: *mut sys::freerdp,
+    rx: &Receiver<Command>,
+    shared: &Shared,
+) -> DisconnectReason {
+    if sys::freerdp_connect(instance) == 0 {
+        return if state(ctx).disconnect_requested {
+            DisconnectReason::Local
+        } else {
+            DisconnectReason::Error(last_error(ctx))
+        };
+    }
+
+    let mut handles = [std::ptr::null_mut::<c_void>(); sys::MAXIMUM_WAIT_OBJECTS as usize];
+    loop {
+        if sys::freerdp_shall_disconnect_context(ctx) != 0 {
+            break;
+        }
+        if sys::freerdp_focus_required(instance) != 0 {
+            sys::freerdp_input_send_focus_in_event((*ctx).input, 0);
+        }
+        let n = sys::freerdp_get_event_handles(ctx, handles.as_mut_ptr(), (handles.len() - 1) as u32);
+        if n == 0 {
+            return DisconnectReason::Error(last_error(ctx));
+        }
+        handles[n as usize] = shared.wake.0;
+        if sys::WaitForMultipleObjects(n + 1, handles.as_ptr(), 0, sys::INFINITE) == sys::WAIT_FAILED {
+            return DisconnectReason::Error(last_error(ctx));
+        }
+
+        loop {
+            match rx.try_recv() {
+                Ok(Command::Input(ev)) => send_input(ctx, ev),
+                Ok(Command::Disconnect) | Err(TryRecvError::Disconnected) => {
+                    state(ctx).disconnect_requested = true;
+                    return DisconnectReason::Local;
+                }
+                Err(TryRecvError::Empty) => break,
+            }
+        }
+
+        if sys::freerdp_check_event_handles(ctx) == 0 {
+            if sys::client_auto_reconnect(instance) != 0 {
+                continue;
+            }
+            break;
+        }
+    }
+
+    if state(ctx).disconnect_requested {
+        return DisconnectReason::Local;
+    }
+    let code = sys::freerdp_get_last_error(ctx);
+    if code == 0 {
+        DisconnectReason::Server { error_info: sys::freerdp_error_info(instance) }
+    } else {
+        DisconnectReason::Error(last_error(ctx))
+    }
+}
+
+unsafe fn send_input(ctx: *mut sys::rdpContext, ev: InputEvent) {
+    let cctx = ctx as *mut sys::rdpClientContext;
+    let input = (*ctx).input;
+    let clamp = |v: i32| v.clamp(0, u16::MAX as i32);
+    match ev {
+        InputEvent::Key { scancode, down, repeat } => {
+            sys::freerdp_input_send_keyboard_event_ex(input, down as i32, repeat as i32, scancode);
+        }
+        InputEvent::Unicode { code, down } => {
+            let flags = if down { 0 } else { sys::KBD_FLAGS_RELEASE as u16 };
+            sys::freerdp_input_send_unicode_keyboard_event(input, flags, code);
+        }
+        InputEvent::MouseMove { x, y } => {
+            sys::freerdp_client_send_button_event(cctx, 0, sys::PTR_FLAGS_MOVE as u16, clamp(x), clamp(y));
+        }
+        InputEvent::MouseButton { button, down, x, y } => {
+            let (x, y) = (clamp(x), clamp(y));
+            match button {
+                MouseButton::Left | MouseButton::Right | MouseButton::Middle => {
+                    let mut f = match button {
+                        MouseButton::Left => sys::PTR_FLAGS_BUTTON1,
+                        MouseButton::Right => sys::PTR_FLAGS_BUTTON2,
+                        _ => sys::PTR_FLAGS_BUTTON3,
+                    };
+                    if down {
+                        f |= sys::PTR_FLAGS_DOWN;
+                    }
+                    sys::freerdp_client_send_button_event(cctx, 0, f as u16, x, y);
+                }
+                MouseButton::X1 | MouseButton::X2 => {
+                    let mut f = if button == MouseButton::X1 {
+                        sys::PTR_XFLAGS_BUTTON1
+                    } else {
+                        sys::PTR_XFLAGS_BUTTON2
+                    };
+                    if down {
+                        f |= sys::PTR_XFLAGS_DOWN;
+                    }
+                    sys::freerdp_client_send_extended_button_event(cctx, 0, f as u16, x, y);
+                }
+            }
+        }
+        InputEvent::Wheel { delta, horizontal } => {
+            // RDP carries a 9-bit two's-complement rotation; positive is up/right. Large
+            // deltas go out as several events.
+            let mut remaining = delta as i32;
+            while remaining != 0 {
+                let step = remaining.clamp(-255, 255);
+                remaining -= step;
+                let mut f = if horizontal { sys::PTR_FLAGS_HWHEEL } else { sys::PTR_FLAGS_WHEEL };
+                if step < 0 {
+                    f |= sys::PTR_FLAGS_WHEEL_NEGATIVE | ((step + 0x200) as u32 & sys::WheelRotationMask);
+                } else {
+                    f |= step as u32 & sys::WheelRotationMask;
+                }
+                sys::freerdp_client_send_wheel_event(cctx, f as u16);
+            }
+        }
+        InputEvent::FocusIn { toggle_states } => {
+            sys::freerdp_input_send_focus_in_event(input, toggle_states);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Callbacks
+
+unsafe fn install_callbacks(instance: *mut sys::freerdp) {
+    let i = &mut *instance;
+    i.PreConnect = Some(pre_connect);
+    i.PostConnect = Some(post_connect);
+    i.PostDisconnect = Some(post_disconnect);
+    i.AuthenticateEx = Some(authenticate_ex);
+    i.VerifyCertificateEx = Some(verify_certificate_ex);
+    i.VerifyChangedCertificateEx = Some(verify_changed_certificate_ex);
+}
+
+/// Panics must not unwind into C.
+fn guard<T>(fallback: T, f: impl FnOnce() -> T) -> T {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(fallback)
+}
+
+unsafe extern "C" fn on_channel_connected(context: *mut c_void, e: *const sys::ChannelConnectedEventArgs) {
+    // FreeRDP's common handler wires rdpgfx/video/geometry to GDI, plus rdpei/ainput/encomsp.
+    sys::freerdp_client_OnChannelConnectedEventHandler(context, e);
+}
+
+unsafe extern "C" fn on_channel_disconnected(context: *mut c_void, e: *const sys::ChannelDisconnectedEventArgs) {
+    sys::freerdp_client_OnChannelDisconnectedEventHandler(context, e);
+}
+
+unsafe extern "C" fn pre_connect(instance: *mut sys::freerdp) -> sys::BOOL {
+    guard(0, || {
+        let ctx = (*instance).context;
+        let ps = (*ctx).pubSub;
+        let connected: sys::pChannelConnectedEventHandler = Some(on_channel_connected);
+        let disconnected: sys::pChannelDisconnectedEventHandler = Some(on_channel_disconnected);
+        if sys::PubSub_Subscribe(ps, c"ChannelConnected".as_ptr(), connected) < 0
+            || sys::PubSub_Subscribe(ps, c"ChannelDisconnected".as_ptr(), disconnected) < 0
+        {
+            return 0;
+        }
+        let mut s = SettingsRef::from_raw((*ctx).settings);
+        if s.set_u32(sys::FreeRDP_Settings_Keys_UInt32::FreeRDP_OsMajorType, sys::OSMAJORTYPE_UNIX).is_err() {
+            return 0;
+        }
+        1
+    })
+}
+
+unsafe extern "C" fn post_connect(instance: *mut sys::freerdp) -> sys::BOOL {
+    guard(0, || {
+        let ctx = (*instance).context;
+        if sys::gdi_init(instance, PIXEL_FORMAT_BGRA32) == 0 {
+            return 0;
+        }
+        let update = &mut *(*ctx).update;
+        update.BeginPaint = Some(begin_paint);
+        update.EndPaint = Some(end_paint);
+        update.DesktopResize = Some(desktop_resize);
+        update.SetKeyboardIndicators = Some(keyboard_indicators);
+        let gdi = &*(*ctx).gdi;
+        state(ctx).handler.connected(gdi.width as u32, gdi.height as u32);
+        1
+    })
+}
+
+unsafe extern "C" fn post_disconnect(instance: *mut sys::freerdp) {
+    guard((), || {
+        let ctx = (*instance).context;
+        if !ctx.is_null() && !(*ctx).gdi.is_null() {
+            sys::gdi_free(instance);
+        }
+    })
+}
+
+unsafe fn invalid_region(ctx: *mut sys::rdpContext) -> Option<*mut sys::GDI_WND> {
+    let gdi = (*ctx).gdi;
+    if gdi.is_null() || (*gdi).primary.is_null() {
+        return None;
+    }
+    let hdc = (*(*gdi).primary).hdc;
+    if hdc.is_null() || (*hdc).hwnd.is_null() || (*(*hdc).hwnd).invalid.is_null() {
+        return None;
+    }
+    Some((*hdc).hwnd)
+}
+
+unsafe extern "C" fn begin_paint(ctx: *mut sys::rdpContext) -> sys::BOOL {
+    guard(0, || {
+        if let Some(hwnd) = invalid_region(ctx) {
+            (*(*hwnd).invalid).null = 1;
+            (*hwnd).ninvalid = 0;
+        }
+        1
+    })
+}
+
+unsafe extern "C" fn end_paint(ctx: *mut sys::rdpContext) -> sys::BOOL {
+    guard(0, || {
+        let Some(hwnd) = invalid_region(ctx) else { return 1 };
+        let gdi = &*(*ctx).gdi;
+        if gdi.suppressOutput != 0 || (*(*hwnd).invalid).null != 0 || (*hwnd).ninvalid < 1 {
+            return 1;
+        }
+        let st = state(ctx);
+        st.damage.clear();
+        let rects = std::slice::from_raw_parts((*hwnd).cinvalid, (*hwnd).ninvalid as usize);
+        st.damage.extend(rects.iter().map(|r| Rect { x: r.x, y: r.y, width: r.w, height: r.h }));
+        let len = gdi.stride as usize * gdi.height as usize;
+        let frame = Frame {
+            data: std::slice::from_raw_parts(gdi.primary_buffer, len),
+            stride: gdi.stride as usize,
+            width: gdi.width as u32,
+            height: gdi.height as u32,
+            damage: &st.damage,
+        };
+        st.handler.frame(&frame);
+        1
+    })
+}
+
+unsafe extern "C" fn desktop_resize(ctx: *mut sys::rdpContext) -> sys::BOOL {
+    guard(0, || {
+        let s = SettingsRef::from_raw((*ctx).settings);
+        let w = s.get_u32(sys::FreeRDP_Settings_Keys_UInt32::FreeRDP_DesktopWidth);
+        let h = s.get_u32(sys::FreeRDP_Settings_Keys_UInt32::FreeRDP_DesktopHeight);
+        if sys::gdi_resize((*ctx).gdi, w, h) == 0 {
+            return 0;
+        }
+        state(ctx).handler.desktop_resized(w, h);
+        1
+    })
+}
+
+unsafe extern "C" fn keyboard_indicators(ctx: *mut sys::rdpContext, flags: u16) -> sys::BOOL {
+    guard(0, || {
+        state(ctx).handler.keyboard_indicators(flags);
+        1
+    })
+}
+
+fn auth_reason(r: sys::rdp_auth_reason::Type) -> AuthReason {
+    use sys::rdp_auth_reason::*;
+    match r {
+        AUTH_NLA => AuthReason::Nla,
+        AUTH_TLS => AuthReason::Tls,
+        AUTH_RDP => AuthReason::Rdp,
+        GW_AUTH_HTTP | GW_AUTH_RDG | GW_AUTH_RPC => AuthReason::Gateway,
+        AUTH_SMARTCARD_PIN => AuthReason::SmartcardPin,
+        AUTH_RDSTLS => AuthReason::Rdstls,
+        AUTH_FIDO_PIN => AuthReason::FidoPin,
+        other => AuthReason::Other(other),
+    }
+}
+
+unsafe extern "C" fn authenticate_ex(
+    instance: *mut sys::freerdp,
+    username: *mut *mut c_char,
+    password: *mut *mut c_char,
+    domain: *mut *mut c_char,
+    reason: sys::rdp_auth_reason::Type,
+) -> sys::BOOL {
+    guard(0, || {
+        let read = |p: *mut *mut c_char| if p.is_null() { None } else { cstr_opt(*p) };
+        let req = AuthRequest {
+            reason: auth_reason(reason),
+            username: read(username),
+            domain: read(domain),
+            has_password: !password.is_null() && !(*password).is_null(),
+        };
+        let st = state_of(instance);
+        match st.handler.authenticate(&req) {
+            Some(c) => {
+                if !password.is_null() {
+                    wipe_c_string(*password);
+                }
+                replace_c_string(username, c.username.as_deref());
+                replace_c_string(domain, c.domain.as_deref());
+                replace_c_string(password, c.password.as_deref());
+                1
+            }
+            None => {
+                st.disconnect_requested = true;
+                0
+            }
+        }
+    })
+}
+
+fn decision_code(d: CertificateDecision) -> u32 {
+    match d {
+        CertificateDecision::Reject => 0,
+        CertificateDecision::AcceptPermanently => 1,
+        CertificateDecision::AcceptThisSession => 2,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn cert_info(
+    host: *const c_char,
+    port: u16,
+    common_name: *const c_char,
+    subject: *const c_char,
+    issuer: *const c_char,
+    fingerprint: *const c_char,
+    flags: u32,
+) -> CertificateInfo {
+    let s = |p| cstr_opt(p).unwrap_or_default();
+    CertificateInfo {
+        host: s(host),
+        port,
+        common_name: s(common_name),
+        subject: s(subject),
+        issuer: s(issuer),
+        fingerprint: s(fingerprint),
+        fingerprint_is_pem: flags & sys::VERIFY_CERT_FLAG_FP_IS_PEM != 0,
+        changed: flags & sys::VERIFY_CERT_FLAG_CHANGED != 0,
+        old_subject: None,
+        old_issuer: None,
+        old_fingerprint: None,
+        mismatch: flags & sys::VERIFY_CERT_FLAG_MISMATCH != 0,
+        gateway: flags & sys::VERIFY_CERT_FLAG_GATEWAY != 0,
+        redirect: flags & sys::VERIFY_CERT_FLAG_REDIRECT != 0,
+    }
+}
+
+unsafe extern "C" fn verify_certificate_ex(
+    instance: *mut sys::freerdp,
+    host: *const c_char,
+    port: u16,
+    common_name: *const c_char,
+    subject: *const c_char,
+    issuer: *const c_char,
+    fingerprint: *const c_char,
+    flags: u32,
+) -> u32 {
+    guard(0, || {
+        let info = cert_info(host, port, common_name, subject, issuer, fingerprint, flags);
+        decision_code(state_of(instance).handler.verify_certificate(&info))
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn verify_changed_certificate_ex(
+    instance: *mut sys::freerdp,
+    host: *const c_char,
+    port: u16,
+    common_name: *const c_char,
+    subject: *const c_char,
+    issuer: *const c_char,
+    new_fingerprint: *const c_char,
+    old_subject: *const c_char,
+    old_issuer: *const c_char,
+    old_fingerprint: *const c_char,
+    flags: u32,
+) -> u32 {
+    guard(0, || {
+        let mut info = cert_info(host, port, common_name, subject, issuer, new_fingerprint, flags);
+        info.changed = true;
+        info.old_subject = cstr_opt(old_subject);
+        info.old_issuer = cstr_opt(old_issuer);
+        info.old_fingerprint = cstr_opt(old_fingerprint);
+        decision_code(state_of(instance).handler.verify_certificate(&info))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    struct Recorder(Sender<DisconnectReason>);
+    impl Handler for Recorder {
+        fn disconnected(&mut self, reason: DisconnectReason) {
+            let _ = self.0.send(reason);
+        }
+    }
+
+    fn settings_for(host: &str, port: u16) -> Settings {
+        let mut s = Settings::new().unwrap();
+        s.apply_client_defaults().unwrap();
+        s.set_server(host, port).unwrap();
+        s.set_u32(sys::FreeRDP_Settings_Keys_UInt32::FreeRDP_TcpConnectTimeout, 2000).unwrap();
+        s
+    }
+
+    #[test]
+    fn refused_connection_reports_error() {
+        // Port 1 on loopback is closed, so the connection is refused at once.
+        let (tx, rx) = channel();
+        let h = Session::start(settings_for("127.0.0.1", 1), Recorder(tx)).unwrap();
+        let reason = rx.recv_timeout(Duration::from_secs(20)).expect("no disconnect callback");
+        assert!(matches!(reason, DisconnectReason::Error(Error::FreeRdp { .. })), "{reason:?}");
+        h.join();
+    }
+
+    #[test]
+    fn disconnect_interrupts_connect() {
+        // A TCP listener that accepts and then says nothing: freerdp_connect blocks in
+        // negotiation until it's aborted.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _accept = std::thread::spawn(move || {
+            let conn = listener.accept();
+            std::thread::sleep(Duration::from_secs(30));
+            drop(conn);
+        });
+        let (tx, rx) = channel();
+        let h = Session::start(settings_for("127.0.0.1", port), Recorder(tx)).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        h.disconnect();
+        let reason = rx.recv_timeout(Duration::from_secs(10)).expect("abort did not end the session");
+        assert!(
+            matches!(reason, DisconnectReason::Local | DisconnectReason::Error(_)),
+            "{reason:?}"
+        );
+        h.join();
+    }
+
+    #[test]
+    fn wheel_encoding() {
+        // Mirrors the encoding in send_input: -120 is NEGATIVE | (0x200 - 120).
+        let step = -120i32;
+        let f = sys::PTR_FLAGS_WHEEL | sys::PTR_FLAGS_WHEEL_NEGATIVE | ((step + 0x200) as u32 & sys::WheelRotationMask);
+        assert_eq!(f & sys::WheelRotationMask, 0x188);
+    }
+}
