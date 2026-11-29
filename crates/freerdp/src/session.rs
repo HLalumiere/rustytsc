@@ -72,6 +72,8 @@ unsafe impl Send for CtxPtr {}
 struct Shared {
     /// Wakes the session loop when commands are queued.
     wake: Handle,
+    /// Connection statistics, also reachable from the callbacks through `State`.
+    stats: Arc<crate::stats::Counters>,
     /// Live context while the session thread owns one; used to abort a blocking connect.
     ctx: Mutex<Option<CtxPtr>>,
 }
@@ -126,6 +128,11 @@ impl SessionHandle {
         self.clip(ClipCommand::Respond(data))
     }
 
+    /// Current connection statistics. Cheap; meant to be read about once a second.
+    pub fn stats(&self) -> crate::Stats {
+        self.shared.stats.snapshot()
+    }
+
     /// Ask the session to end (also interrupts a connect in progress). Doesn't wait.
     pub fn disconnect(&self) {
         let _ = self.tx.send(Command::Disconnect);
@@ -173,7 +180,7 @@ impl Session {
         if wake.is_null() {
             return Err(Error::Context);
         }
-        let shared = Arc::new(Shared { wake: Handle(wake), ctx: Mutex::new(None) });
+        let shared = Arc::new(Shared { wake: Handle(wake), stats: Arc::new(crate::stats::Counters::new()), ctx: Mutex::new(None) });
         let (tx, rx) = mpsc::channel();
         let thread_shared = shared.clone();
         let thread = std::thread::Builder::new()
@@ -194,6 +201,8 @@ pub(crate) struct State {
     /// The clipboard channel, while connected.
     pub(crate) cliprdr: crate::clipboard::Channel,
     disconnect_requested: AtomicBool,
+    /// Connection statistics (shared with the handle).
+    pub(crate) stats: Arc<crate::stats::Counters>,
 }
 
 impl State {
@@ -244,6 +253,7 @@ fn run(settings: Settings, handler: Box<dyn Handler>, rx: Receiver<Command>, sha
         damage: Mutex::new(Vec::new()),
         cliprdr: crate::clipboard::Channel::new(),
         disconnect_requested: AtomicBool::new(false),
+        stats: shared.stats.clone(),
     }));
     let reason = unsafe { run_inner(settings, state, &rx, &shared) };
     // The context and every FreeRDP thread are gone, so the state is ours alone again.
@@ -355,6 +365,7 @@ unsafe fn session_loop(
             }
             break;
         }
+        state(ctx).stats.sample(ctx);
     }
 
     if state(ctx).disconnect_requested() {
@@ -495,6 +506,10 @@ unsafe extern "C" fn on_channel_connected(context: *mut c_void, e: *const sys::C
     sys::freerdp_client_OnChannelConnectedEventHandler(context, e);
     if is_cliprdr(e) {
         crate::clipboard::connected(context as *mut sys::rdpContext, (*e).pInterface as *mut _);
+    } else if is_channel(e, sys::RDPGFX_DVC_CHANNEL_NAME) {
+        // GDI has just set its SurfaceCommand; count commands in front of it.
+        let ctx = context as *mut sys::rdpContext;
+        crate::stats::hook_gfx(&state(ctx).stats, (*e).pInterface as *mut sys::RdpgfxClientContext);
     }
 }
 
@@ -509,10 +524,14 @@ unsafe extern "C" fn on_channel_disconnected(context: *mut c_void, e: *const sys
 /// True if a channel event is for cliprdr with an interface attached. Both event
 /// structs start with the same `e`, `name`, `pInterface` fields.
 unsafe fn is_cliprdr(e: *const sys::ChannelConnectedEventArgs) -> bool {
+    is_channel(e, sys::CLIPRDR_SVC_CHANNEL_NAME)
+}
+
+/// True if a channel event is for the channel `name` (NUL-terminated, as bindgen gives
+/// channel-name constants) and has an interface attached.
+unsafe fn is_channel(e: *const sys::ChannelConnectedEventArgs, name: &[u8]) -> bool {
     let e = &*e;
-    !e.name.is_null()
-        && !e.pInterface.is_null()
-        && std::ffi::CStr::from_ptr(e.name).to_bytes_with_nul() == sys::CLIPRDR_SVC_CHANNEL_NAME
+    !e.name.is_null() && !e.pInterface.is_null() && std::ffi::CStr::from_ptr(e.name).to_bytes_with_nul() == name
 }
 
 /// Before connecting (session thread): subscribe to channel events and adjust settings.

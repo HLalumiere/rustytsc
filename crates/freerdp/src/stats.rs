@@ -1,0 +1,166 @@
+//! Connection statistics for the statistics overlay: bytes received, graphics commands
+//! by codec, and the server's network measurements.
+//!
+//! Counters are atomics written from FreeRDP's threads (the session thread samples the
+//! transport and autodetect figures; the dynamic-channel thread counts graphics
+//! commands) and read from any thread through [`SessionHandle::stats`]. They only ever
+//! grow, so readers compute rates over whatever window they like.
+//!
+//! [`SessionHandle::stats`]: crate::SessionHandle::stats
+
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::Mutex;
+
+use crate::sys;
+
+/// "No codec seen yet" in [`Counters::last_codec`].
+const NO_CODEC: u32 = u32::MAX;
+
+/// A copy of the counters at one moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Stats {
+    /// Bytes received on the connection so far (all channels, after TLS).
+    pub bytes_in: u64,
+    /// Graphics pipeline (RDPGFX) surface commands decoded so far.
+    pub gfx_commands: u64,
+    /// Encoded bytes in those commands.
+    pub gfx_bytes: u64,
+    /// RDPGFX codec id of the latest command, if any (see [`codec_name`]).
+    pub codec: Option<u32>,
+    /// Average round-trip time the server measured, in ms (0 if not reported).
+    pub rtt_ms: u32,
+    /// Bandwidth the server measured, in kbit/s (0 if not reported).
+    pub bandwidth_kbps: u32,
+}
+
+/// Name of an RDPGFX codec id, as the spec names them.
+pub fn codec_name(id: u32) -> &'static str {
+    use sys::RDPGFX_CODECID as C;
+    match id {
+        C::RDPGFX_CODECID_UNCOMPRESSED => "Uncompressed",
+        C::RDPGFX_CODECID_CAVIDEO => "RemoteFX",
+        C::RDPGFX_CODECID_CLEARCODEC => "ClearCodec",
+        C::RDPGFX_CODECID_CAPROGRESSIVE => "Progressive",
+        C::RDPGFX_CODECID_CAPROGRESSIVE_V2 => "Progressive v2",
+        C::RDPGFX_CODECID_PLANAR => "Planar",
+        C::RDPGFX_CODECID_AVC420 => "H.264 AVC420",
+        C::RDPGFX_CODECID_AVC444 => "H.264 AVC444",
+        C::RDPGFX_CODECID_AVC444v2 => "H.264 AVC444v2",
+        C::RDPGFX_CODECID_ALPHA => "Alpha",
+        _ => "other",
+    }
+}
+
+/// The live counters, shared by the session's callbacks and its handle.
+pub(crate) struct Counters {
+    bytes_in: AtomicU64,
+    gfx_commands: AtomicU64,
+    gfx_bytes: AtomicU64,
+    last_codec: AtomicU32,
+    rtt_ms: AtomicU32,
+    bandwidth_kbps: AtomicU32,
+    /// GDI's own SurfaceCommand, which [`surface_command`] calls after counting.
+    gdi_surface_command: Mutex<sys::pcRdpgfxSurfaceCommand>,
+}
+
+impl Counters {
+    /// All zero, no codec seen.
+    pub(crate) fn new() -> Self {
+        Self {
+            bytes_in: AtomicU64::new(0),
+            gfx_commands: AtomicU64::new(0),
+            gfx_bytes: AtomicU64::new(0),
+            last_codec: AtomicU32::new(NO_CODEC),
+            rtt_ms: AtomicU32::new(0),
+            bandwidth_kbps: AtomicU32::new(0),
+            gdi_surface_command: Mutex::new(None),
+        }
+    }
+
+    /// Current values.
+    pub(crate) fn snapshot(&self) -> Stats {
+        let codec = self.last_codec.load(Relaxed);
+        Stats {
+            bytes_in: self.bytes_in.load(Relaxed),
+            gfx_commands: self.gfx_commands.load(Relaxed),
+            gfx_bytes: self.gfx_bytes.load(Relaxed),
+            codec: (codec != NO_CODEC).then_some(codec),
+            rtt_ms: self.rtt_ms.load(Relaxed),
+            bandwidth_kbps: self.bandwidth_kbps.load(Relaxed),
+        }
+    }
+
+    /// Copy the transport byte count and the server's network measurements. Session
+    /// thread only: FreeRDP updates these fields there without locking.
+    ///
+    /// # Safety
+    /// `ctx` must be the live context of this session, on its session thread.
+    pub(crate) unsafe fn sample(&self, ctx: *mut sys::rdpContext) {
+        let (mut inb, mut outb, mut inp, mut outp) = (0u64, 0u64, 0u64, 0u64);
+        if !(*ctx).rdp.is_null() && sys::freerdp_get_stats((*ctx).rdp, &mut inb, &mut outb, &mut inp, &mut outp) != 0 {
+            self.bytes_in.store(inb, Relaxed);
+        }
+        let ad = (*ctx).autodetect;
+        if !ad.is_null() {
+            self.rtt_ms.store((*ad).netCharAverageRTT, Relaxed);
+            self.bandwidth_kbps.store((*ad).netCharBandwidth, Relaxed);
+        }
+    }
+}
+
+/// After GDI took over the graphics channel: put [`surface_command`] in front of its
+/// SurfaceCommand. Called again if the channel reconnects (GDI's is set anew each time).
+///
+/// # Safety
+/// `gfx` must be the connected RdpgfxClientContext of the session behind `counters`,
+/// already initialized by `gdi_graphics_pipeline_init` (which sets `custom` to the GDI).
+pub(crate) unsafe fn hook_gfx(counters: &Counters, gfx: *mut sys::RdpgfxClientContext) {
+    let current = (*gfx).SurfaceCommand;
+    if current.map(|f| f as *const ()) == Some(surface_command as *const ()) {
+        return;
+    }
+    *counters.gdi_surface_command.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = current;
+    (*gfx).SurfaceCommand = Some(surface_command);
+}
+
+/// Count one graphics command (codec and size), then let GDI decode it. Runs on the
+/// dynamic-channel thread; never fails on its own.
+unsafe extern "C" fn surface_command(gfx: *mut sys::RdpgfxClientContext, cmd: *const sys::RDPGFX_SURFACE_COMMAND) -> u32 {
+    let next = crate::session::guard(None, || {
+        let gdi = (*gfx).custom as *mut sys::rdpGdi;
+        if gdi.is_null() || (*gdi).context.is_null() {
+            return None;
+        }
+        let c = &crate::session::state((*gdi).context).stats;
+        if !cmd.is_null() {
+            c.gfx_commands.fetch_add(1, Relaxed);
+            c.gfx_bytes.fetch_add(u64::from((*cmd).length), Relaxed);
+            c.last_codec.store((*cmd).codecId, Relaxed);
+        }
+        *c.gdi_surface_command.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    });
+    match next {
+        Some(f) => f(gfx, cmd),
+        // CHANNEL_RC_OK: nothing to hand on to (shouldn't happen once hooked).
+        None => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codec_names() {
+        assert_eq!(codec_name(sys::RDPGFX_CODECID::RDPGFX_CODECID_AVC444v2), "H.264 AVC444v2");
+        assert_eq!(codec_name(sys::RDPGFX_CODECID::RDPGFX_CODECID_PLANAR), "Planar");
+        assert_eq!(codec_name(0x7777), "other");
+    }
+
+    #[test]
+    fn snapshot_starts_empty() {
+        let s = Counters::new().snapshot();
+        assert_eq!(s, Stats::default());
+        assert_eq!(s.codec, None);
+    }
+}

@@ -1,10 +1,11 @@
 //! Statistics overlay: a panel in the window's top-left corner, on a subsurface of the
 //! session window, toggled with Ctrl+Alt+F12 and redrawn once a second while shown.
 //!
-//! It takes no input (empty input region), so clicks and pointer motion pass through to
-//! the desktop below. Shows what the client knows today; codec, bitrate and round-trip
-//! figures join it as the session starts counting them.
+//! Rates are averages over the last [`WINDOW`] (or since the overlay opened, if that is
+//! shorter), so the figures don't jump around from one second to the next. The panel
+//! takes no input (empty input region): clicks and pointer motion reach the desktop.
 
+use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -22,6 +23,70 @@ use crate::ui;
 const MARGIN: i32 = 8;
 /// How often the figures refresh.
 const PERIOD: Duration = Duration::from_secs(1);
+/// Span the rates are averaged over.
+const WINDOW: Duration = Duration::from_secs(5);
+
+/// Counter values at one moment. All counters only grow.
+#[derive(Clone, Copy)]
+struct Sample {
+    at: Instant,
+    /// Desktop updates from the server (each FreeRDP paint batch).
+    updates: u64,
+    /// Frames committed to the compositor.
+    presented: u64,
+    bytes_in: u64,
+    gfx_commands: u64,
+    gfx_bytes: u64,
+}
+
+/// Averages over the samples kept in [`Samples`].
+#[derive(Debug, Default, PartialEq)]
+struct Rates {
+    updates: f64,
+    presented: f64,
+    /// Received bits per second.
+    bits: f64,
+    /// Encoded bytes per graphics command (0 when there were none).
+    bytes_per_command: f64,
+    /// Seconds the rates cover.
+    span: f64,
+}
+
+/// The last [`WINDOW`] of samples, oldest first.
+#[derive(Default)]
+struct Samples(VecDeque<Sample>);
+
+impl Samples {
+    /// Add a sample and drop those older than [`WINDOW`], keeping at least two.
+    fn push(&mut self, s: Sample) {
+        self.0.push_back(s);
+        while self.0.len() > 2 && s.at.duration_since(self.0[1].at) >= WINDOW {
+            self.0.pop_front();
+        }
+    }
+
+    /// Rates between the oldest and newest sample; all zero with fewer than two.
+    fn rates(&self) -> Rates {
+        let (Some(a), Some(b)) = (self.0.front(), self.0.back()) else { return Rates::default() };
+        let span = b.at.duration_since(a.at).as_secs_f64();
+        if span <= 0.0 {
+            return Rates::default();
+        }
+        let per_s = |x: u64, y: u64| y.saturating_sub(x) as f64 / span;
+        let commands = b.gfx_commands.saturating_sub(a.gfx_commands);
+        Rates {
+            updates: per_s(a.updates, b.updates),
+            presented: per_s(a.presented, b.presented),
+            bits: per_s(a.bytes_in, b.bytes_in) * 8.0,
+            bytes_per_command: if commands == 0 {
+                0.0
+            } else {
+                b.gfx_bytes.saturating_sub(a.gfx_bytes) as f64 / commands as f64
+            },
+            span,
+        }
+    }
+}
 
 /// The overlay while it is shown.
 pub struct Overlay {
@@ -30,10 +95,7 @@ pub struct Overlay {
     /// The buffer on screen; replaced on each redraw (sctk frees it once released).
     buffer: Option<Buffer>,
     timer: Option<RegistrationToken>,
-    /// Counter values at the last redraw, for per-second rates.
-    last: Instant,
-    frames_at: u64,
-    presented_at: u64,
+    samples: Samples,
 }
 
 impl Drop for Overlay {
@@ -41,6 +103,24 @@ impl Drop for Overlay {
     fn drop(&mut self) {
         self.sub.destroy();
         self.surface.destroy();
+    }
+}
+
+/// "12.3 Mbit/s", "850 kbit/s".
+fn bitrate(bits: f64) -> String {
+    if bits >= 1e6 {
+        format!("{:.1} Mbit/s", bits / 1e6)
+    } else {
+        format!("{:.0} kbit/s", bits / 1e3)
+    }
+}
+
+/// "14.2 KB", "830 B".
+fn size(bytes: f64) -> String {
+    if bytes >= 1024.0 {
+        format!("{:.1} KB", bytes / 1024.0)
+    } else {
+        format!("{bytes:.0} B")
     }
 }
 
@@ -74,38 +154,53 @@ impl App {
                 TimeoutAction::ToDuration(PERIOD)
             })
             .ok();
-        self.overlay = Some(Overlay {
-            sub,
-            surface,
-            buffer: None,
-            timer,
-            last: Instant::now(),
-            frames_at: self.shared.frames.load(Ordering::Relaxed),
-            presented_at: self.win.as_ref().map_or(0, |w| w.presented),
-        });
+        self.overlay = Some(Overlay { sub, surface, buffer: None, timer, samples: Samples::default() });
     }
 
-    /// Lines the overlay shows, updating the rate counters. Rates are per second since
-    /// the previous redraw.
+    /// The counters now.
+    fn sample(&self) -> Sample {
+        let net = self.session.as_ref().map(|s| s.stats()).unwrap_or_default();
+        Sample {
+            at: Instant::now(),
+            updates: self.shared.frames.load(Ordering::Relaxed),
+            presented: self.win.as_ref().map_or(0, |w| w.presented),
+            bytes_in: net.bytes_in,
+            gfx_commands: net.gfx_commands,
+            gfx_bytes: net.gfx_bytes,
+        }
+    }
+
+    /// Lines the overlay shows, after recording a new sample.
     fn overlay_lines(&mut self) -> Option<Vec<String>> {
+        let sample = self.sample();
+        let net = self.session.as_ref().map(|s| s.stats()).unwrap_or_default();
         let (dw, dh) = {
             let d = self.shared.desktop();
             (d.width, d.height)
         };
-        let frames = self.shared.frames.load(Ordering::Relaxed);
-        let win = self.win.as_ref()?;
         let o = self.overlay.as_mut()?;
-        let now = Instant::now();
-        let dt = now.duration_since(o.last).as_secs_f64().max(1e-3);
-        let updates = frames.saturating_sub(o.frames_at) as f64 / dt;
-        let presented = win.presented.saturating_sub(o.presented_at) as f64 / dt;
-        (o.last, o.frames_at, o.presented_at) = (now, frames, win.presented);
+        o.samples.push(sample);
+        let r = o.samples.rates();
+        let win = self.win.as_ref()?;
+
         let renderer = match &win.gl {
             Some(gl) => format!("EGL/GLES · {}", crate::prompt::clean(&gl.renderer_name(), false)),
             None => "shm (CPU copy)".into(),
         };
+        let codec = match net.codec {
+            Some(c) => format!("{} (graphics pipeline)", freerdp::codec_name(c)),
+            None if net.gfx_commands == 0 => "legacy bitmaps (no graphics pipeline)".into(),
+            None => "unknown".into(),
+        };
+        let per_update = if r.bytes_per_command > 0.0 { format!(", {} per update", size(r.bytes_per_command)) } else { String::new() };
+        let rtt = if net.rtt_ms > 0 { format!("{} ms", net.rtt_ms) } else { "not measured".into() };
+        let bw = if net.bandwidth_kbps > 0 { format!(", link {}", bitrate(f64::from(net.bandwidth_kbps) * 1e3)) } else { String::new() };
         Some(vec![
             format!("Renderer   {renderer}"),
+            format!("Codec      {codec}"),
+            format!("Updates    {:.1}/s from the server, {:.1}/s presented", r.updates, r.presented),
+            format!("Bitrate    {}{per_update}", bitrate(r.bits)),
+            format!("Network    round trip {rtt}{bw}"),
             format!("Desktop    {dw}×{dh}"),
             format!(
                 "Window     {}×{} at scale {:.2}{}",
@@ -114,9 +209,7 @@ impl App {
                 win.scale,
                 if win.fullscreen { ", fullscreen" } else { "" }
             ),
-            format!("Updates    {updates:.0}/s from the server"),
-            format!("Presented  {presented:.0}/s"),
-            "Ctrl+Alt+F12 hides this".into(),
+            format!("Averaged over {:.0} s · Ctrl+Alt+F12 hides this", r.span.max(1.0).min(WINDOW.as_secs_f64())),
         ])
     }
 
@@ -138,5 +231,50 @@ impl App {
         o.surface.damage_buffer(0, 0, w, h);
         o.surface.commit();
         o.buffer = Some(buffer);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A sample `secs` after `t0` with every counter at `n`.
+    fn at(t0: Instant, secs: u64, n: u64) -> Sample {
+        Sample {
+            at: t0 + Duration::from_secs(secs),
+            updates: n,
+            presented: n,
+            bytes_in: n * 1000,
+            gfx_commands: n,
+            gfx_bytes: n * 500,
+        }
+    }
+
+    #[test]
+    fn rates_average_over_the_window() {
+        let t0 = Instant::now();
+        let mut s = Samples::default();
+        assert_eq!(s.rates(), Rates::default());
+        s.push(at(t0, 0, 0));
+        assert_eq!(s.rates(), Rates::default());
+        // 30 per second for 10 s, then a burst: the 5 s window still averages it out.
+        for i in 1..=10 {
+            s.push(at(t0, i, i * 30));
+        }
+        let r = s.rates();
+        assert!((r.span - 5.0).abs() < 1e-9, "span {}", r.span);
+        assert!((r.updates - 30.0).abs() < 1e-9);
+        assert!((r.bits - 30.0 * 1000.0 * 8.0).abs() < 1e-6);
+        assert!((r.bytes_per_command - 500.0).abs() < 1e-9);
+        s.push(at(t0, 11, 300 + 100));
+        assert!((s.rates().updates - (400.0 - 180.0) / 5.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn units() {
+        assert_eq!(bitrate(12_340_000.0), "12.3 Mbit/s");
+        assert_eq!(bitrate(850_000.0), "850 kbit/s");
+        assert_eq!(size(14_540.0), "14.2 KB");
+        assert_eq!(size(830.0), "830 B");
     }
 }
