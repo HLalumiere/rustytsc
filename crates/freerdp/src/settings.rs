@@ -151,6 +151,9 @@ impl SettingsRef {
         let multi = monitors.len() > 1;
         self.set_bool(B::FreeRDP_UseMultimon, multi)?;
         self.set_bool(B::FreeRDP_ForceMultimon, multi)?;
+        // Without this FreeRDP leaves out TS_UD_CS_MONITOR_EX, so the server never sees the
+        // per-monitor scale, physical size or orientation.
+        self.set_bool(B::FreeRDP_HasMonitorAttributes, true)?;
         check!(
             sys::freerdp_settings_set_monitor_def_array_sorted(self.ptr, monitors.as_ptr(), monitors.len()),
             "monitor layout"
@@ -246,6 +249,7 @@ desktopwidth:i:1600\ndesktopheight:i:900\n",
         s.set_layout(&l).unwrap();
         assert_eq!(s.get_u32(U::FreeRDP_MonitorCount), 2);
         assert!(s.get_bool(B::FreeRDP_UseMultimon));
+        assert!(s.get_bool(B::FreeRDP_HasMonitorAttributes), "per-monitor scale would not be sent");
         assert_eq!(s.get_u32(U::FreeRDP_DesktopWidth), 4480);
     }
 
