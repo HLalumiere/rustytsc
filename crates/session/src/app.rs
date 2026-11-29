@@ -219,6 +219,11 @@ impl App {
         self.qh.clone()
     }
 
+    /// The local outputs with their monitor IDs (see [`crate::outputs`]).
+    pub fn outputs(&self) -> Vec<crate::outputs::LocalOutput> {
+        crate::outputs::local_outputs(&self.output_state)
+    }
+
     /// Handle a message from the session threads.
     pub fn on_event(&mut self, ev: Event, qh: &QueueHandle<Self>) {
         match ev {

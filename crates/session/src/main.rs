@@ -11,6 +11,7 @@ mod cliptext;
 mod cursor;
 mod desktop;
 mod keymap;
+mod outputs;
 mod pipe;
 mod prompt;
 mod render;
@@ -74,6 +75,10 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
     // Two roundtrips: one for the globals' initial events, one for the outputs' details.
     for _ in 0..2 {
         queue.roundtrip(&mut app).map_err(|e| format!("Wayland: {e}"))?;
+    }
+    if opts.list {
+        print!("{}", outputs::listing(&app.outputs()));
+        return Ok(ExitCode::SUCCESS);
     }
 
     let fullscreen = opts.fullscreen || (opts.width.is_none() && cfg.display.screen_mode == ScreenMode::Fullscreen);

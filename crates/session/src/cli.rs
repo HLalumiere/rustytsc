@@ -2,7 +2,7 @@
 //!
 //! `mstsc-session [file.rdp] [/v:host[:port]] [/g:gateway] [/admin] [/f] [/w:N /h:N]
 //! [/public] [/span] [/multimon] [/prompt] [/restrictedAdmin] [/remoteGuard]
-//! [/allow:clipboard,...] [--trust-file]`
+//! [/allow:clipboard,...] [--trust-file] [/l]`
 //!
 //! Switches are case-insensitive and may start with `/` or `-`, as mstsc accepts. Values
 //! follow a colon (`/v:host`). `--trust-file` is ours: it applies the file's
@@ -53,11 +53,13 @@ pub struct Options {
     /// Redirections to keep from an untrusted file (`/allow:clipboard,drives`).
     pub allow: Vec<Redirection>,
     pub help: bool,
+    /// `/l`: list the local monitors and their IDs, then exit.
+    pub list: bool,
 }
 
 /// Usage text printed for `/?` or a bad command line.
 pub const USAGE: &str = "usage: mstsc-session [file.rdp] [/v:host[:port]] [/g:gateway] [/admin] [/f] \
-[/w:width /h:height] [/public] [/span] [/multimon] [/prompt] [/restrictedAdmin] [/remoteGuard] [/allow:clipboard,drives,...] [--trust-file]";
+[/w:width /h:height] [/public] [/span] [/multimon] [/prompt] [/restrictedAdmin] [/remoteGuard] [/allow:clipboard,drives,...] [--trust-file] [/l]";
 
 /// Parse arguments (without the program name). Errors name the bad argument. Needs a
 /// file or `/v:` unless help was asked for; `/w` and `/h` must come together and be in
@@ -113,10 +115,11 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Options, String>
             ("remoteguard", None) => o.remote_guard = true,
             ("trust-file", None) => o.trust_file = true,
             ("?" | "help", None) => o.help = true,
+            ("l", None) => o.list = true,
             _ => return Err(format!("unknown option: {arg}")),
         }
     }
-    if o.help {
+    if o.help || o.list {
         return Ok(o);
     }
     if o.width.is_some() != o.height.is_some() {
