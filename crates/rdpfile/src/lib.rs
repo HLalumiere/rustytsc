@@ -40,6 +40,7 @@ pub enum ValueType {
 }
 
 impl ValueType {
+    /// Parse the type field. Accepts `s`/`i`/`b` in either case; anything else is `None`.
     fn from_char(c: &str) -> Option<Self> {
         match c {
             "s" | "S" => Some(Self::Str),
@@ -48,6 +49,7 @@ impl ValueType {
             _ => None,
         }
     }
+    /// The canonical (lowercase) type letter written to files.
     fn as_char(self) -> char {
         match self {
             Self::Str => 's',
@@ -66,6 +68,7 @@ pub enum Value {
 }
 
 impl Value {
+    /// The type letter this value is written with.
     pub fn value_type(&self) -> ValueType {
         match self {
             Value::Str(_) => ValueType::Str,
@@ -76,6 +79,7 @@ impl Value {
 }
 
 impl fmt::Display for Value {
+    /// The value field as written to a file: text as-is, decimal integer, or uppercase hex.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Value::Str(s) => f.write_str(s),
@@ -103,7 +107,8 @@ pub struct Entry {
 }
 
 impl Entry {
-    /// Parse the value according to its declared type.
+    /// Parse the value according to its declared type. `Err` (with a reason) for an
+    /// integer outside [`int_value`](Self::int_value)'s syntax or malformed hex; never panics.
     pub fn value(&self) -> Result<Value, String> {
         match self.ty {
             ValueType::Str => Ok(Value::Str(self.str_value().to_string())),
@@ -136,6 +141,7 @@ impl Entry {
         self.raw_value.trim()
     }
 
+    /// The line text without terminator: the original bytes if unmodified, otherwise rebuilt.
     fn render(&self) -> String {
         match &self.raw {
             Some(r) => r.clone(),
@@ -176,20 +182,25 @@ impl Default for RdpFile {
 }
 
 impl RdpFile {
+    /// An empty file in mstsc's format (UTF-16LE with BOM, CRLF).
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Read and parse a file. Fails on I/O errors or invalid UTF-16; anything else parses
+    /// (unrecognized lines are kept as-is).
     pub fn read(path: impl AsRef<std::path::Path>) -> Result<Self, Error> {
         Self::parse_bytes(&std::fs::read(path)?)
     }
 
+    /// Write the file in its original encoding, replacing `path`. Fails only on I/O errors.
     pub fn write(&self, path: impl AsRef<std::path::Path>) -> Result<(), Error> {
         std::fs::write(path, self.to_bytes())?;
         Ok(())
     }
 
-    /// Parse raw file bytes, detecting the encoding.
+    /// Parse raw file bytes, detecting the encoding (UTF-16LE/UTF-8 BOM, BOM-less UTF-16LE,
+    /// UTF-8, else Latin-1). Only invalid UTF-16 fails.
     pub fn parse_bytes(bytes: &[u8]) -> Result<Self, Error> {
         let (encoding, text) = encoding::decode(bytes)?;
         let mut f = Self::parse_str(&text);
@@ -197,8 +208,8 @@ impl RdpFile {
         Ok(f)
     }
 
-    /// Parse already-decoded text. The file is written back as UTF-8 without BOM
-    /// unless [`set_encoding`](Self::set_encoding) is called.
+    /// Parse already-decoded text; never fails. The file is written back as UTF-8 without
+    /// BOM unless [`set_encoding`](Self::set_encoding) is called.
     pub fn parse_str(text: &str) -> Self {
         let line_ending = if text.contains("\r\n") { "\r\n" } else { "\n" };
         let rows = text
@@ -217,10 +228,12 @@ impl RdpFile {
         Self { encoding: Encoding::Utf8 { bom: false }, line_ending, rows }
     }
 
+    /// The encoding detected on read (or set), used by [`to_bytes`](Self::to_bytes).
     pub fn encoding(&self) -> Encoding {
         self.encoding
     }
 
+    /// Change the encoding used when writing. Characters Latin-1 can't hold become `?`.
     pub fn set_encoding(&mut self, encoding: Encoding) {
         self.encoding = encoding;
     }
@@ -296,6 +309,7 @@ impl RdpFile {
         self.get(key).and_then(Entry::int_value)
     }
 
+    /// [`get_int`](Self::get_int) as a flag: any nonzero value is `true`.
     pub fn get_bool(&self, key: &str) -> Option<bool> {
         self.get_int(key).map(|v| v != 0)
     }
@@ -334,10 +348,13 @@ impl RdpFile {
         }
     }
 
+    /// [`set`](Self::set) with a string value. `v` must not contain line breaks.
     pub fn set_str(&mut self, key: &str, v: impl Into<String>) {
         self.set(key, Value::Str(v.into()));
     }
 
+    /// [`set`](Self::set) with an integer value. Values outside i32 are written but read back
+    /// as absent by [`get_int`](Self::get_int), matching FreeRDP.
     pub fn set_int(&mut self, key: &str, v: i64) {
         self.set(key, Value::Int(v));
     }
@@ -362,6 +379,8 @@ impl RdpFile {
     }
 }
 
+/// Classify one line (without terminator). A line is an entry only if it has a non-empty
+/// key, a valid one-letter type and no NUL; everything else is kept verbatim as `Other`.
 fn parse_line(line: &str) -> Line {
     // C parsers stop at NUL, so a line containing one could mean different things to
     // different readers. It isn't treated as an entry at all.
@@ -384,6 +403,8 @@ fn parse_line(line: &str) -> Line {
     }
 }
 
+/// Decode a hex string (either case, even length, no separators). Never panics; any
+/// other input is an `Err` describing the problem.
 fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
     // Work on bytes: slicing a &str at odd offsets panics on multi-byte characters.
     let b = s.as_bytes();

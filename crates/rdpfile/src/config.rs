@@ -45,6 +45,7 @@ pub struct Address {
 
 impl Address {
     /// Parse `host`, `host:port`, `[v6]`, `[v6]:port`. A bare IPv6 address (several colons, no brackets) is kept whole.
+    /// `None` for blank input, a non-numeric or out-of-range port, or junk after `]`.
     pub fn parse(s: &str, default_port: u16) -> Option<Self> {
         let s = s.trim();
         if s.is_empty() {
@@ -177,15 +178,18 @@ pub struct RdpConfig {
 }
 
 impl Default for RdpConfig {
+    /// What mstsc uses for an empty file.
     fn default() -> Self {
         Self::from_file(&RdpFile::new())
     }
 }
 
+/// Trimmed string, or `None` when absent or blank.
 fn non_empty(s: Option<&str>) -> Option<String> {
     s.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
 }
 
+/// Split a `;`-separated list (as in `drivestoredirect`), dropping blank items.
 fn list(s: Option<&str>) -> Vec<String> {
     s.map(|s| {
         s.split(';')
@@ -198,6 +202,8 @@ fn list(s: Option<&str>) -> Vec<String> {
 }
 
 impl RdpConfig {
+    /// Build the typed view of `f`. Never fails: absent, mistyped or out-of-range values
+    /// fall back to mstsc defaults (for example `session bpp` outside 8/15/16/24/32 → 32).
     pub fn from_file(f: &RdpFile) -> Self {
         let b = |k: &str, d: bool| f.get_bool(k).unwrap_or(d);
         let i = |k: &str, d: i64| f.get_int(k).unwrap_or(d);

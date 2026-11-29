@@ -25,6 +25,7 @@ pub struct KeyInfo {
     pub doc: &'static str,
 }
 
+/// Shorthand constructor for the table below.
 const fn k(name: &'static str, ty: ValueType, category: Category, doc: &'static str) -> KeyInfo {
     KeyInfo { name, ty, category, doc }
 }

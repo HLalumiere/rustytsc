@@ -48,6 +48,7 @@ impl Redirection {
         Self::Location,
     ];
 
+    /// Human-readable name for prompts, in mstsc's wording.
     pub fn label(self) -> &'static str {
         match self {
             Self::Clipboard => "Clipboard",
@@ -121,6 +122,8 @@ pub struct Assessment {
     pub redirections: Vec<Redirection>,
 }
 
+/// Summarize what `file` would do. Never fails. Absent keys count with mstsc defaults,
+/// so a file that says nothing about the clipboard still lists it.
 pub fn assess(file: &RdpFile) -> Assessment {
     let c = file.config();
     Assessment {
@@ -151,6 +154,7 @@ pub fn restrict(file: &RdpFile, allowed: &[Redirection]) -> RdpFile {
 }
 
 impl std::fmt::Display for Assessment {
+    /// Multi-line plain-text summary for terminal prompts (no trailing newline).
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.target {
             Some(a) if a.port == DEFAULT_PORT => writeln!(f, "Remote computer: {}", a.host)?,

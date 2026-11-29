@@ -9,6 +9,9 @@ pub enum Encoding {
     Latin1,
 }
 
+/// Detect the encoding and decode. Order: UTF-16LE BOM, UTF-8 BOM, BOM-less UTF-16LE
+/// (heuristic), valid UTF-8, else Latin-1. Fails only on invalid UTF-16 (odd length or
+/// unpaired surrogates); invalid UTF-8 after a UTF-8 BOM is replaced, not rejected.
 pub(crate) fn decode(bytes: &[u8]) -> Result<(Encoding, String), Error> {
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
         return Ok((Encoding::Utf16Le { bom: true }, decode_utf16le(rest)?));
@@ -25,6 +28,8 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<(Encoding, String), Error> {
     }
 }
 
+/// Encode `text` (adding the BOM when the encoding has one). Never fails; characters
+/// above U+00FF become `?` in Latin-1.
 pub(crate) fn encode(enc: Encoding, text: &str) -> Vec<u8> {
     match enc {
         Encoding::Utf16Le { bom } => {
@@ -52,6 +57,7 @@ pub(crate) fn encode(enc: Encoding, text: &str) -> Vec<u8> {
     }
 }
 
+/// Strict UTF-16LE decode (no BOM expected). Odd byte counts and unpaired surrogates fail.
 fn decode_utf16le(bytes: &[u8]) -> Result<String, Error> {
     if bytes.len() % 2 != 0 {
         return Err(Error::InvalidUtf16);
