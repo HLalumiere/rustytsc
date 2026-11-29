@@ -8,7 +8,8 @@ sudo apt-get install -y --no-install-recommends \
   build-essential pkg-config cmake ninja-build git curl ca-certificates clang libclang-dev \
   libssl-dev libkrb5-dev libpcsclite-dev libusb-1.0-0-dev libcups2-dev libfuse3-dev \
   libwayland-dev wayland-protocols libxkbcommon-dev libegl-dev libgles-dev libdrm-dev \
-  libva-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev \
+  libva-dev libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev \
+  libv4l-dev libfido2-dev libcbor-dev liburiparser-dev libopus-dev \
   libpipewire-0.3-dev libpulse-dev libasound2-dev \
   libgtk-4-dev libadwaita-1-dev libsecret-1-dev libcjson-dev libjson-c-dev zlib1g-dev \
   sway grim
