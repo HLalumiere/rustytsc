@@ -1,0 +1,11 @@
+[package]
+name = "layout"
+description = "Maps Wayland outputs to the RDP monitor layout (multimon, span, selectedmonitors)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+thiserror.workspace = true

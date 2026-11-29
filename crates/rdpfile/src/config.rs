@@ -1,0 +1,388 @@
+//! Typed view of an `.rdp` file. Defaults match what mstsc uses when a key is absent.
+
+use crate::RdpFile;
+
+pub const DEFAULT_PORT: u16 = 3389;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScreenMode {
+    Windowed,
+    #[default]
+    Fullscreen,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KeyboardHook {
+    Local,
+    Remote,
+    #[default]
+    FullscreenOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AudioMode {
+    #[default]
+    PlayLocally,
+    PlayOnServer,
+    DoNotPlay,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GatewayUsage {
+    #[default]
+    Never,
+    Always,
+    IfDirectFails,
+    Default,
+    NeverAndBypassLocal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Address {
+    pub host: String,
+    pub port: u16,
+}
+
+impl Address {
+    /// Parse `host`, `host:port`, `[v6]`, `[v6]:port`. A bare IPv6 address (several colons, no brackets) is kept whole.
+    pub fn parse(s: &str, default_port: u16) -> Option<Self> {
+        let s = s.trim();
+        if s.is_empty() {
+            return None;
+        }
+        if let Some(rest) = s.strip_prefix('[') {
+            let (host, after) = rest.split_once(']')?;
+            let port = match after.strip_prefix(':') {
+                Some(p) => p.parse().ok()?,
+                None if after.is_empty() => default_port,
+                None => return None,
+            };
+            return Some(Self { host: host.to_string(), port });
+        }
+        match s.matches(':').count() {
+            0 => Some(Self { host: s.to_string(), port: default_port }),
+            1 => {
+                let (h, p) = s.split_once(':')?;
+                Some(Self { host: h.to_string(), port: p.parse().ok()? })
+            }
+            _ => Some(Self { host: s.to_string(), port: default_port }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisplayConfig {
+    pub screen_mode: ScreenMode,
+    pub use_multimon: bool,
+    /// Monitor IDs from `selectedmonitors`, in file order. Empty means all monitors.
+    pub selected_monitors: Vec<u32>,
+    pub span: bool,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub bpp: u32,
+    pub smart_sizing: bool,
+    pub dynamic_resolution: bool,
+    pub desktop_scale_factor: Option<u32>,
+    pub device_scale_factor: Option<u32>,
+    pub connection_bar: bool,
+    pub pin_connection_bar: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatewayConfig {
+    pub hostname: Option<String>,
+    pub usage: GatewayUsage,
+    pub credentials_source: i64,
+    pub use_explicit_settings: bool,
+    pub access_token: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RemoteAppConfig {
+    pub program: String,
+    pub name: Option<String>,
+    pub cmdline: Option<String>,
+    pub file: Option<String>,
+    pub icon: Option<String>,
+    pub expand_cmdline: bool,
+    pub expand_working_dir: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedirectionConfig {
+    pub clipboard: bool,
+    pub printers: bool,
+    pub com_ports: bool,
+    pub smartcards: bool,
+    pub webauthn: bool,
+    pub location: bool,
+    pub audio: AudioMode,
+    pub audio_capture: bool,
+    /// Raw `drivestoredirect` items (`*`, `DynamicDrives`, or names/paths).
+    pub drives: Vec<String>,
+    pub usb_devices: Vec<String>,
+    pub cameras: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExperienceConfig {
+    pub connection_type: i64,
+    pub network_autodetect: bool,
+    pub bandwidth_autodetect: bool,
+    pub compression: bool,
+    pub persistent_bitmap_cache: bool,
+    pub disable_wallpaper: bool,
+    pub font_smoothing: bool,
+    pub desktop_composition: bool,
+    pub disable_full_window_drag: bool,
+    pub disable_menu_anims: bool,
+    pub disable_themes: bool,
+    pub disable_cursor_setting: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecurityConfig {
+    pub authentication_level: i64,
+    pub credssp: bool,
+    pub negotiate_security_layer: bool,
+    pub prompt_for_credentials: bool,
+    pub admin_session: bool,
+    pub restricted_admin: bool,
+    pub remote_credential_guard: bool,
+    pub public_mode: bool,
+    pub aad_auth: bool,
+    /// Present when the file has `signature` and `signscope` (verification happens elsewhere).
+    pub signed_scope: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RdpConfig {
+    pub address: Option<Address>,
+    pub alternate_address: Option<Address>,
+    pub username: Option<String>,
+    pub domain: Option<String>,
+    pub load_balance_info: Option<String>,
+    pub kdc_proxy: Option<String>,
+    pub alternate_shell: Option<String>,
+    pub shell_working_directory: Option<String>,
+    pub keyboard_hook: KeyboardHook,
+    pub auto_reconnect: bool,
+    pub auto_reconnect_max_retries: u32,
+    pub display: DisplayConfig,
+    pub gateway: GatewayConfig,
+    pub remote_app: Option<RemoteAppConfig>,
+    pub redirection: RedirectionConfig,
+    pub experience: ExperienceConfig,
+    pub security: SecurityConfig,
+}
+
+impl Default for RdpConfig {
+    fn default() -> Self {
+        Self::from_file(&RdpFile::new())
+    }
+}
+
+fn non_empty(s: Option<&str>) -> Option<String> {
+    s.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+}
+
+fn list(s: Option<&str>) -> Vec<String> {
+    s.map(|s| {
+        s.split(';')
+            .map(str::trim)
+            .filter(|x| !x.is_empty())
+            .map(str::to_string)
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+impl RdpConfig {
+    pub fn from_file(f: &RdpFile) -> Self {
+        let b = |k: &str, d: bool| f.get_bool(k).unwrap_or(d);
+        let i = |k: &str, d: i64| f.get_int(k).unwrap_or(d);
+        let pos = |k: &str| f.get_int(k).filter(|v| *v > 0).map(|v| v as u32);
+
+        let port = f
+            .get_int("server port")
+            .and_then(|p| u16::try_from(p).ok())
+            .unwrap_or(DEFAULT_PORT);
+
+        let selected_monitors = f
+            .get_str("selectedmonitors")
+            .map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+            .unwrap_or_default();
+
+        let remote_app = (i("remoteapplicationmode", 0) != 0).then(|| RemoteAppConfig {
+            program: f.get_str("remoteapplicationprogram").unwrap_or_default().to_string(),
+            name: non_empty(f.get_str("remoteapplicationname")),
+            cmdline: non_empty(f.get_str("remoteapplicationcmdline")),
+            file: non_empty(f.get_str("remoteapplicationfile")),
+            icon: non_empty(f.get_str("remoteapplicationicon")),
+            expand_cmdline: b("remoteapplicationexpandcmdline", true),
+            expand_working_dir: b("remoteapplicationexpandworkingdir", true),
+        });
+
+        let signed_scope = match (f.get_str("signature"), f.get_str("signscope")) {
+            (Some(sig), Some(scope)) if !sig.trim().is_empty() => {
+                Some(scope.split(',').map(|s| s.trim().to_string()).collect())
+            }
+            _ => None,
+        };
+
+        Self {
+            address: f.get_str("full address").and_then(|a| Address::parse(a, port)),
+            alternate_address: f
+                .get_str("alternate full address")
+                .and_then(|a| Address::parse(a, port)),
+            username: non_empty(f.get_str("username")),
+            domain: non_empty(f.get_str("domain")),
+            load_balance_info: non_empty(f.get_str("loadbalanceinfo")),
+            kdc_proxy: non_empty(f.get_str("kdcproxyname")),
+            alternate_shell: non_empty(f.get_str("alternate shell")),
+            shell_working_directory: non_empty(f.get_str("shell working directory")),
+            keyboard_hook: match i("keyboardhook", 2) {
+                0 => KeyboardHook::Local,
+                1 => KeyboardHook::Remote,
+                _ => KeyboardHook::FullscreenOnly,
+            },
+            auto_reconnect: b("autoreconnection enabled", true),
+            auto_reconnect_max_retries: pos("autoreconnect max retries").unwrap_or(20),
+            display: DisplayConfig {
+                screen_mode: if i("screen mode id", 2) == 1 {
+                    ScreenMode::Windowed
+                } else {
+                    ScreenMode::Fullscreen
+                },
+                use_multimon: b("use multimon", false),
+                selected_monitors,
+                span: b("span monitors", false),
+                width: pos("desktopwidth"),
+                height: pos("desktopheight"),
+                bpp: match i("session bpp", 32) {
+                    v @ (8 | 15 | 16 | 24 | 32) => v as u32,
+                    _ => 32,
+                },
+                smart_sizing: b("smart sizing", false),
+                dynamic_resolution: b("dynamic resolution", true),
+                desktop_scale_factor: pos("desktopscalefactor"),
+                device_scale_factor: pos("devicescalefactor"),
+                connection_bar: b("displayconnectionbar", true),
+                pin_connection_bar: b("pinconnectionbar", true),
+            },
+            gateway: GatewayConfig {
+                hostname: non_empty(f.get_str("gatewayhostname")),
+                usage: match i("gatewayusagemethod", 0) {
+                    1 => GatewayUsage::Always,
+                    2 => GatewayUsage::IfDirectFails,
+                    3 => GatewayUsage::Default,
+                    4 => GatewayUsage::NeverAndBypassLocal,
+                    _ => GatewayUsage::Never,
+                },
+                credentials_source: i("gatewaycredentialssource", 4),
+                use_explicit_settings: i("gatewayprofileusagemethod", 0) == 1,
+                access_token: non_empty(f.get_str("gatewayaccesstoken")),
+            },
+            remote_app,
+            redirection: RedirectionConfig {
+                clipboard: b("redirectclipboard", true),
+                printers: b("redirectprinters", true),
+                com_ports: b("redirectcomports", false),
+                smartcards: b("redirectsmartcards", true),
+                webauthn: b("redirectwebauthn", true),
+                location: b("redirectlocation", false),
+                audio: match i("audiomode", 0) {
+                    1 => AudioMode::PlayOnServer,
+                    2 => AudioMode::DoNotPlay,
+                    _ => AudioMode::PlayLocally,
+                },
+                audio_capture: b("audiocapturemode", false),
+                drives: {
+                    let mut d = list(f.get_str("drivestoredirect"));
+                    if d.is_empty() && b("redirectdrives", false) {
+                        d.push("*".into());
+                    }
+                    d
+                },
+                usb_devices: list(f.get_str("usbdevicestoredirect")),
+                cameras: list(f.get_str("camerastoredirect")),
+            },
+            experience: ExperienceConfig {
+                connection_type: i("connection type", 7),
+                network_autodetect: b("networkautodetect", true),
+                bandwidth_autodetect: b("bandwidthautodetect", true),
+                compression: b("compression", true),
+                persistent_bitmap_cache: b("bitmapcachepersistenable", true),
+                disable_wallpaper: b("disable wallpaper", false),
+                font_smoothing: b("allow font smoothing", true),
+                desktop_composition: b("allow desktop composition", true),
+                disable_full_window_drag: b("disable full window drag", false),
+                disable_menu_anims: b("disable menu anims", false),
+                disable_themes: b("disable themes", false),
+                disable_cursor_setting: b("disable cursor setting", false),
+            },
+            security: SecurityConfig {
+                authentication_level: i("authentication level", 2),
+                credssp: b("enablecredsspsupport", true),
+                negotiate_security_layer: b("negotiate security layer", true),
+                prompt_for_credentials: b("prompt for credentials", false),
+                admin_session: b("administrative session", false),
+                restricted_admin: b("restricted administrative mode", false),
+                remote_credential_guard: b("redirectedauthentication", false),
+                public_mode: b("public mode", false),
+                aad_auth: b("enablerdsaadauth", false),
+                signed_scope,
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn address_forms() {
+        let p = |s| Address::parse(s, 3389);
+        assert_eq!(p("srv"), Some(Address { host: "srv".into(), port: 3389 }));
+        assert_eq!(p("srv:3390"), Some(Address { host: "srv".into(), port: 3390 }));
+        assert_eq!(p("[fe80::1]:4000"), Some(Address { host: "fe80::1".into(), port: 4000 }));
+        assert_eq!(p("[fe80::1]"), Some(Address { host: "fe80::1".into(), port: 3389 }));
+        assert_eq!(p("fe80::1"), Some(Address { host: "fe80::1".into(), port: 3389 }));
+        assert_eq!(p("srv:notaport"), None);
+        assert_eq!(p("  "), None);
+    }
+
+    #[test]
+    fn defaults_match_mstsc() {
+        let c = RdpConfig::default();
+        assert_eq!(c.display.screen_mode, ScreenMode::Fullscreen);
+        assert!(!c.display.use_multimon);
+        assert_eq!(c.display.bpp, 32);
+        assert!(c.redirection.clipboard);
+        assert_eq!(c.keyboard_hook, KeyboardHook::FullscreenOnly);
+        assert!(c.remote_app.is_none());
+        assert!(c.security.signed_scope.is_none());
+    }
+
+    #[test]
+    fn typical_file() {
+        let f = RdpFile::parse_str(
+            "full address:s:pc.corp.local\nserver port:i:3390\nuse multimon:i:1\n\
+selectedmonitors:s:2,0\nscreen mode id:i:2\nsession bpp:i:24\ndrivestoredirect:s:*;DynamicDrives\n\
+gatewayhostname:s:gw.corp.com\ngatewayusagemethod:i:1\nremoteapplicationmode:i:1\n\
+remoteapplicationprogram:s:||excel\nsignscope:s:Full Address,Server Port\nsignature:s:AAAA\n",
+        );
+        let c = f.config();
+        assert_eq!(c.address, Some(Address { host: "pc.corp.local".into(), port: 3390 }));
+        assert_eq!(c.display.selected_monitors, vec![2, 0]);
+        assert_eq!(c.display.bpp, 24);
+        assert_eq!(c.redirection.drives, vec!["*", "DynamicDrives"]);
+        assert_eq!(c.gateway.usage, GatewayUsage::Always);
+        assert_eq!(c.remote_app.unwrap().program, "||excel");
+        assert_eq!(
+            c.security.signed_scope,
+            Some(vec!["Full Address".to_string(), "Server Port".to_string()])
+        );
+    }
+}
