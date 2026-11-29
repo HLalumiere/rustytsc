@@ -16,6 +16,7 @@ use freerdp::{
 };
 
 enum Msg {
+    Connected,
     Frame { width: u32, height: u32, bgra: Vec<u8> },
     Done(DisconnectReason),
 }
@@ -34,12 +35,16 @@ impl Handler for Headless {
             return None;
         }
         self.asked = true;
-        let user = std::env::var("MSTSC_USER").ok().or(req.username.clone());
+        let user = std::env::var("MSTSC_USER")
+            .ok()
+            .or(req.username.clone())
+            .or_else(|| prompt("Username (DOMAIN\\user): ", true));
+        let password = std::env::var("MSTSC_PASSWORD").ok().or_else(|| prompt("Password: ", false));
         let (domain, username) = match user.as_deref().and_then(|u| u.split_once('\\')) {
             Some((d, u)) => (Some(d.to_string()), Some(u.to_string())),
             None => (std::env::var("MSTSC_DOMAIN").ok().or(req.domain.clone()), user),
         };
-        Some(Credentials { username, domain, password: std::env::var("MSTSC_PASSWORD").ok() })
+        Some(Credentials { username, domain, password })
     }
 
     fn verify_certificate(&mut self, cert: &CertificateInfo) -> CertificateDecision {
@@ -62,6 +67,7 @@ impl Handler for Headless {
 
     fn connected(&mut self, width: u32, height: u32) {
         eprintln!("connected, desktop {width}x{height}");
+        let _ = self.tx.send(Msg::Connected);
     }
 
     fn frame(&mut self, f: &Frame<'_>) {
@@ -76,6 +82,30 @@ impl Handler for Headless {
     fn disconnected(&mut self, reason: DisconnectReason) {
         let _ = self.tx.send(Msg::Done(reason));
     }
+}
+
+/// Read a line from the controlling terminal. With `echo` false the typed text isn't shown.
+fn prompt(label: &str, echo: bool) -> Option<String> {
+    use std::io::{BufRead, Write};
+    let tty = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").ok()?;
+    let stty = |arg: &str| {
+        let _ = std::process::Command::new("stty").arg(arg).stdin(tty.try_clone().unwrap()).status();
+    };
+    let mut out = tty.try_clone().ok()?;
+    write!(out, "{label}").ok()?;
+    out.flush().ok()?;
+    if !echo {
+        stty("-echo");
+    }
+    let mut line = String::new();
+    let res = std::io::BufReader::new(tty.try_clone().ok()?).read_line(&mut line);
+    if !echo {
+        stty("echo");
+        let _ = writeln!(out);
+    }
+    res.ok()?;
+    let line = line.trim_end_matches(['\r', '\n']).to_string();
+    (!line.is_empty()).then_some(line)
 }
 
 fn write_ppm(path: &str, w: u32, h: u32, bgra: &[u8]) -> std::io::Result<()> {
@@ -116,22 +146,36 @@ fn main() {
         let addr = rdpfile::Address::parse(&target, 3389).expect("bad address");
         settings.set_server(&addr.host, addr.port).unwrap();
     }
-    use freerdp::sys::FreeRDP_Settings_Keys_UInt32 as U;
-    let (w, h) = size.unwrap_or((1920, 1080));
+    use freerdp::sys::{FreeRDP_Settings_Keys_Bool as B, FreeRDP_Settings_Keys_UInt32 as U};
+    // Headless: there are no local monitors, so ignore the file's multimon/span choices.
+    for k in [B::FreeRDP_UseMultimon, B::FreeRDP_ForceMultimon, B::FreeRDP_SpanMonitors, B::FreeRDP_SmartSizing] {
+        settings.set_bool(k, false).unwrap();
+    }
+    let file_size = (settings.get_u32(U::FreeRDP_DesktopWidth), settings.get_u32(U::FreeRDP_DesktopHeight));
+    let (w, h) = size.unwrap_or(if file_size.0 > 0 && file_size.1 > 0 { file_size } else { (1920, 1080) });
     settings.set_u32(U::FreeRDP_DesktopWidth, w).unwrap();
     settings.set_u32(U::FreeRDP_DesktopHeight, h).unwrap();
+    eprintln!("connecting to {} at {w}x{h}", settings.server_hostname().unwrap_or_default());
 
     let (tx, rx) = mpsc::channel();
     let handle = Session::start(settings, Headless { tx, accept_cert, asked: false }).expect("start session");
 
-    let deadline = Instant::now() + Duration::from_secs(seconds);
+    // The capture window starts once connected, so time spent in prompts doesn't count.
+    let mut deadline: Option<Instant> = None;
     let (mut last, mut frames) = (None, 0u32);
     let reason = loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            handle.disconnect();
-        }
-        match rx.recv_timeout(left.max(Duration::from_millis(50))) {
+        let wait = match deadline {
+            Some(d) => {
+                let left = d.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    handle.disconnect();
+                }
+                left.max(Duration::from_millis(50))
+            }
+            None => Duration::from_millis(500),
+        };
+        match rx.recv_timeout(wait) {
+            Ok(Msg::Connected) => deadline = Some(Instant::now() + Duration::from_secs(seconds)),
             Ok(Msg::Frame { width, height, bgra }) => {
                 frames += 1;
                 last = Some((width, height, bgra));
