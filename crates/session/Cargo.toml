@@ -12,6 +12,10 @@ publish = false
 name = "rustytsc-session"
 path = "src/main.rs"
 
+[features]
+# Link against the system FreeRDP 3 (pkg-config) instead of building vendor/FreeRDP.
+system = ["freerdp/system"]
+
 [dependencies]
 freerdp = { path = "../freerdp" }
 rdpfile = { path = "../rdpfile" }

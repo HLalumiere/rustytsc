@@ -128,7 +128,8 @@ use the distribution's FreeRDP 3 instead (tested with Ubuntu 24.04's 3.32.2, fro
 `sudo apt install freerdp3-dev libwinpr3-dev`):
 
 ```sh
-bash scripts/cargo.sh build --workspace --features freerdp-sys/system
+bash scripts/cargo.sh run -p rustytsc-session --features system -- myhost.rdp
+bash scripts/cargo.sh test --workspace --features freerdp-sys/system
 ```
 
 Distribution builds may leave out optional channels; Ubuntu's has no camera (rdpecam) or
