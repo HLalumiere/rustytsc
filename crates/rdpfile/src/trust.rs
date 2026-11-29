@@ -1,0 +1,225 @@
+//! Handling `.rdp` files that came from somewhere else (email, a web page, a share).
+//!
+//! An `.rdp` file decides what a connection exposes: local drives, smart cards and
+//! security keys, clipboard, printers, USB devices, cameras, the microphone. With
+//! `authentication level:i:0` it also turns off server certificate checks. Rogue `.rdp`
+//! attachments that connect a victim's drives to an attacker's server are a known
+//! phishing technique, so mstsc warns about unsigned files and lists the resources
+//! they request.
+//!
+//! [`assess`] gives a front end what it needs for that prompt. [`restrict`] returns a
+//! copy of the file in which every redirection the user didn't allow is explicitly off
+//! (absent keys would fall back to defaults, several of which are *on*) and the
+//! certificate check can't be disabled.
+
+use crate::{Address, RdpFile, DEFAULT_PORT};
+
+/// A local resource an `.rdp` file can hand to the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Redirection {
+    Clipboard,
+    Printers,
+    Drives,
+    SmartCards,
+    /// FIDO2 / Windows Hello security keys (WebAuthn redirection).
+    WebAuthn,
+    SerialPorts,
+    PointOfService,
+    PlugAndPlay,
+    Usb,
+    Cameras,
+    Microphone,
+    Location,
+}
+
+impl Redirection {
+    pub const ALL: [Redirection; 12] = [
+        Self::Clipboard,
+        Self::Printers,
+        Self::Drives,
+        Self::SmartCards,
+        Self::WebAuthn,
+        Self::SerialPorts,
+        Self::PointOfService,
+        Self::PlugAndPlay,
+        Self::Usb,
+        Self::Cameras,
+        Self::Microphone,
+        Self::Location,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Clipboard => "Clipboard",
+            Self::Printers => "Printers",
+            Self::Drives => "Drives",
+            Self::SmartCards => "Smart cards",
+            Self::WebAuthn => "Security keys (WebAuthn)",
+            Self::SerialPorts => "Serial ports",
+            Self::PointOfService => "Point of Service devices",
+            Self::PlugAndPlay => "Plug and Play devices",
+            Self::Usb => "USB devices",
+            Self::Cameras => "Cameras",
+            Self::Microphone => "Microphone",
+            Self::Location => "Location",
+        }
+    }
+
+    /// Whether `file` turns this redirection on, using mstsc defaults for absent keys.
+    pub fn requested_by(self, file: &RdpFile) -> bool {
+        let flag = |k: &str, default: bool| file.get_int(k).map_or(default, |v| v != 0);
+        let list = |k: &str| file.get_str(k).is_some_and(|v| v.split(';').any(|x| !x.trim().is_empty()));
+        match self {
+            Self::Clipboard => flag("redirectclipboard", true),
+            Self::Printers => flag("redirectprinters", true),
+            Self::Drives => list("drivestoredirect") || flag("redirectdrives", false),
+            Self::SmartCards => flag("redirectsmartcards", true),
+            Self::WebAuthn => flag("redirectwebauthn", true),
+            Self::SerialPorts => flag("redirectcomports", false),
+            Self::PointOfService => flag("redirectposdevices", false),
+            Self::PlugAndPlay => list("devicestoredirect"),
+            Self::Usb => list("usbdevicestoredirect"),
+            Self::Cameras => list("camerastoredirect"),
+            Self::Microphone => flag("audiocapturemode", false),
+            Self::Location => flag("redirectlocation", false),
+        }
+    }
+
+    /// Rewrite `file` so this redirection is off.
+    fn disable(self, file: &mut RdpFile) {
+        match self {
+            Self::Clipboard => file.set_int("redirectclipboard", 0),
+            Self::Printers => file.set_int("redirectprinters", 0),
+            Self::Drives => {
+                file.set_str("drivestoredirect", "");
+                file.set_int("redirectdrives", 0);
+            }
+            Self::SmartCards => file.set_int("redirectsmartcards", 0),
+            Self::WebAuthn => file.set_int("redirectwebauthn", 0),
+            Self::SerialPorts => file.set_int("redirectcomports", 0),
+            Self::PointOfService => file.set_int("redirectposdevices", 0),
+            Self::PlugAndPlay => file.set_str("devicestoredirect", ""),
+            Self::Usb => file.set_str("usbdevicestoredirect", ""),
+            Self::Cameras => file.set_str("camerastoredirect", ""),
+            Self::Microphone => file.set_int("audiocapturemode", 0),
+            Self::Location => file.set_int("redirectlocation", 0),
+        }
+    }
+}
+
+/// What an `.rdp` file would do, for showing to the user before connecting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Assessment {
+    pub target: Option<Address>,
+    pub gateway: Option<String>,
+    pub kdc_proxy: Option<String>,
+    pub remote_app: Option<String>,
+    /// The file has a signature. It has **not** been verified; treat the file as unsigned.
+    pub has_signature: bool,
+    /// `authentication level:i:0`: connect without checking the server certificate.
+    pub disables_certificate_check: bool,
+    pub redirections: Vec<Redirection>,
+}
+
+pub fn assess(file: &RdpFile) -> Assessment {
+    let c = file.config();
+    Assessment {
+        target: c.address.clone(),
+        gateway: c.gateway.hostname.clone(),
+        kdc_proxy: c.kdc_proxy.clone(),
+        remote_app: c.remote_app.as_ref().map(|r| r.name.clone().unwrap_or_else(|| r.program.clone())),
+        has_signature: c.security.signed_scope.is_some(),
+        disables_certificate_check: c.security.authentication_level == 0,
+        redirections: Redirection::ALL.into_iter().filter(|r| r.requested_by(file)).collect(),
+    }
+}
+
+/// A copy of `file` that redirects only what's in `allowed`, with every other resource
+/// explicitly off, and that never skips the server certificate check (level 0 becomes 2,
+/// "warn"). Everything else, including unknown keys and formatting, is kept.
+pub fn restrict(file: &RdpFile, allowed: &[Redirection]) -> RdpFile {
+    let mut out = file.clone();
+    for r in Redirection::ALL {
+        if !allowed.contains(&r) {
+            r.disable(&mut out);
+        }
+    }
+    if out.get_int("authentication level").unwrap_or(2) == 0 {
+        out.set_int("authentication level", 2);
+    }
+    out
+}
+
+impl std::fmt::Display for Assessment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.target {
+            Some(a) if a.port == DEFAULT_PORT => writeln!(f, "Remote computer: {}", a.host)?,
+            Some(a) => writeln!(f, "Remote computer: {}:{}", a.host, a.port)?,
+            None => writeln!(f, "Remote computer: (none)")?,
+        }
+        if let Some(g) = &self.gateway {
+            writeln!(f, "Gateway: {g}")?;
+        }
+        if let Some(k) = &self.kdc_proxy {
+            writeln!(f, "KDC proxy: {k}")?;
+        }
+        if let Some(a) = &self.remote_app {
+            writeln!(f, "RemoteApp: {a}")?;
+        }
+        writeln!(f, "Publisher: {}", if self.has_signature { "signed (not verified)" } else { "unknown" })?;
+        if self.disables_certificate_check {
+            writeln!(f, "WARNING: the file disables server certificate checks")?;
+        }
+        let r: Vec<_> = self.redirections.iter().map(|r| r.label()).collect();
+        write!(f, "Requests access to: {}", if r.is_empty() { "nothing".into() } else { r.join(", ") })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ROGUE: &str = "full address:s:attacker.example\nauthentication level:i:0\n\
+drivestoredirect:s:*\nredirectwebauthn:i:1\nusbdevicestoredirect:s:*\nalternate shell:s:x\n";
+
+    #[test]
+    fn assess_lists_what_a_rogue_file_wants() {
+        let a = assess(&RdpFile::parse_str(ROGUE));
+        assert_eq!(a.target.unwrap().host, "attacker.example");
+        assert!(a.disables_certificate_check);
+        assert!(!a.has_signature);
+        // Clipboard, printers, smart cards and WebAuthn default to on when absent.
+        for r in [
+            Redirection::Drives,
+            Redirection::WebAuthn,
+            Redirection::Usb,
+            Redirection::Clipboard,
+            Redirection::Printers,
+            Redirection::SmartCards,
+        ] {
+            assert!(a.redirections.contains(&r), "{r:?} missing");
+        }
+        assert!(!a.redirections.contains(&Redirection::Microphone));
+    }
+
+    #[test]
+    fn restrict_turns_off_everything_not_allowed() {
+        let f = restrict(&RdpFile::parse_str(ROGUE), &[Redirection::Clipboard]);
+        assert_eq!(assess(&f).redirections, vec![Redirection::Clipboard]);
+        assert_eq!(f.get_int("authentication level"), Some(2));
+        assert_eq!(f.get_int("redirectsmartcards"), Some(0));
+        assert_eq!(f.get_str("drivestoredirect"), Some(""));
+        assert_eq!(f.get_str("alternate shell"), Some("x")); // unrelated keys untouched
+        // The canonical text FreeRDP receives carries the explicit "off" values.
+        let canon = f.canonical_text();
+        assert!(canon.contains("redirectwebauthn:i:0\r\n") && canon.contains("redirectprinters:i:0\r\n"));
+    }
+
+    #[test]
+    fn restrict_with_everything_allowed_only_fixes_auth_level() {
+        let src = RdpFile::parse_str(ROGUE);
+        let f = restrict(&src, &Redirection::ALL);
+        assert_eq!(assess(&f).redirections, assess(&src).redirections);
+        assert!(!assess(&f).disables_certificate_check);
+    }
+}
