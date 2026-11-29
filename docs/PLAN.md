@@ -1,0 +1,89 @@
+# mstsc-linux — Wayland-native RDP client with full mstsc parity
+
+## Context
+Linux RDP clients (xfreerdp, sdl-freerdp, Remmina, GNOME Connections) don't match mstsc.exe on the things power users depend on. They have no true multi-monitor fullscreen on Wayland (one fullscreen surface per output, monitor layout sent to the server). They render mostly on the CPU. And their .rdp file support is partial. The goal is a client that opens any standard `.rdp` file, spans or selects monitors like `/multimon` and `/span`, renders on the GPU with low latency, and supports every RDP feature that can work on Linux.
+
+`D:\Code\mstsc-linux` is empty, so this is a new project. Decisions already made:
+- **Protocol:** FreeRDP 3 (libfreerdp3/libwinpr3) used as a library.
+- **Client language:** Rust. Session windows use raw `wayland-client` plus EGL/GLES. GTK4/libadwaita is used only for the connection dialog.
+- **Dev environment:** WSL2 (WSLg) for building and basic runs. Real multi-monitor and GPU checks happen on bare-metal Linux later.
+
+## Architecture
+
+### Process model (same as mstsc)
+- `mstsc` launcher: parses the command line, shows the GTK4 dialog, then starts one **session process per connection**. A crash in one session doesn't affect the others, and each session gets its own clean `wl_display`.
+- `mstsc-session`: connects, renders and handles input. It talks to the launcher over a small IPC socket for credential and cert prompts. The prompts appear in GTK, but the session itself has no GTK dependency.
+
+### Cargo workspace layout
+```
+crates/
+  freerdp-sys/    bindgen over freerdp3 + winpr3 + freerdp-client3; build.rs builds a vendored FreeRDP (git submodule, pinned 3.x tag) via the cmake crate with chosen CHANNEL_*/WITH_* flags
+  freerdp/        safe wrapper: instance lifecycle, rdpSettings typed setters, callback trampolines, channel hooks
+  rdpfile/        .rdp parser/writer (UTF-16LE/UTF-8, BOM, every known key, round-trips unknown keys, signed .rdp verification)
+  layout/         Wayland outputs → RDP monitor array (pure logic, heavily unit-tested)
+  wl/             Wayland integration: registry, outputs, per-output fullscreen toplevels, input, clipboard, cursors
+  render/         EGL + GLES3 renderer, damage-tracked uploads, dmabuf import, frame pacing
+  media/          VA-API H.264 (AVC420/AVC444) decode to dmabuf
+  audio/          PipeWire playback/capture backends (rdpsnd / audin)
+  devices/        glue for FreeRDP drive/printer/smartcard/usb/camera channels + config
+  ui/             GTK4 + libadwaita connection dialog (mstsc tabs), prompts, connection bar settings
+bin/mstsc, bin/mstsc-session
+```
+
+### Multi-monitor fullscreen
+1. Enumerate `wl_output` using `xdg-output` (logical position and size), `wl_output` mode (physical pixels), and the scale. `layout` builds the RDP monitor list (TS_MONITOR_DEF plus MONITOR_ATTRIBUTES: physical size in mm, orientation, desktop and device scale factors). Primary goes at (0,0). Gaps and overlaps that fractional scaling creates are normalized into a contiguous layout in physical-pixel space.
+2. Honor the `.rdp` keys `use multimon`, `selectedmonitors`, `span monitors`, `screen mode id`, `desktopwidth/height`, `smart sizing`, `dynamic resolution` and `desktopscalefactor`.
+3. Create one `xdg_toplevel` per selected output and call `set_fullscreen(output)` on it. All of them share one EGL context. Each surface shows its sub-rect of the remote desktop. With GFX, the surfaces are mapped through `MapSurfaceToOutput`/`ScaledOutput`. `wp_viewporter` and `wp_fractional_scale_v1` give pixel-exact output. Surface size is never resampled unless smart sizing is on.
+4. Input coordinates are translated as surface-local plus monitor origin, giving desktop coordinates. The compositor moves the pointer across outputs, and enter/leave events track which surface has it.
+5. Output hotplug or mode change triggers a new layout, sent over the DISPLAYCONTROL channel (dynamic, no reconnect). If the server lacks DISPLAYCONTROL, the client reconnects.
+6. The connection bar (pin, minimize, restore, close, connection quality) is a `wl_subsurface` overlay on the primary output, drawn by our renderer.
+
+### Rendering pipeline (two stages)
+- **Stage A (correctness first):** FreeRDP GDI plus the GFX pipeline (`gdi_graphics_pipeline_init`) decodes every codec (Planar, ClearCodec, Progressive/RemoteFX, AVC via FFmpeg/OpenH264) into the GDI primary buffer. On `EndPaint`/`UpdateSurfaces`, only the damaged rects go to GL textures (PBO uploads), then each output is presented.
+- **Stage B (accelerated):** hook `RdpgfxClientContext` surface commands. AVC420/AVC444 go to `media` (VA-API, then dmabuf, then `EGL_EXT_image_dma_buf_import`). The YUV444 recombination for AVC444 happens in a shader. Other codecs keep using CPU decode into per-surface textures. Surfaces are composited on the GPU using GFX surface-to-output mappings. Frame pacing uses `wl_surface.frame` and `wp_presentation`, with RDPGFX FrameAcknowledge queue depth tuned for latency. The fallback chain is VA-API, then FFmpeg software, then OpenH264.
+- **Codecs are the server's choice.** The only video codecs in the public MS-RDPEGFX spec are H.264 (AVC420/AVC444), and both FreeRDP and Windows servers negotiate those. HEVC (and possibly AV1 later) appears only in Azure Virtual Desktop GPU hosts with Microsoft's own clients, and FreeRDP doesn't implement it. So `media` gets a codec-agnostic API: VA-API decodes into dmabuf, and the renderer takes NV12/P010 surfaces. When a documented HEVC or AV1 codec ID ships in the spec or in FreeRDP, adding it is a decoder-profile change, not a redesign.
+- Pointer: server cursor bitmaps become `wl_surface` cursors (scaled per output). `wp_cursor_shape_v1` is used for system cursors.
+
+### Input
+- Keyboard: `wl_keyboard` evdev keycodes map to RDP scancodes (FreeRDP's evdev table). Lock keys are synced. Unicode input mode is the IME fallback. `keyboardhook` uses `zwp_keyboard_shortcuts_inhibit_v1` so Win, Alt+Tab and similar keys go to the remote session. Ctrl+Alt+Home releases the grab, as in mstsc.
+- Mouse: absolute positions, high-res wheel (`axis_value120`), horizontal wheel, extended buttons. The relative mouse extension uses `zwp_relative_pointer_v1` and `zwp_pointer_constraints_v1`.
+- Touch and pen: `wl_touch` and `zwp_tablet_v2` feed RDPEI (multitouch and pen, with pressure and tilt).
+
+### Feature matrix (everything FreeRDP exposes, wired to .rdp keys)
+| Area | Implementation |
+|---|---|
+| Auth | NLA/CredSSP (NTLM, Kerberos via MIT krb5), TLS, RDSTLS, smartcard logon (PC/SC), Entra ID/AAD (`enablerdsaadauth`, browser OAuth flow), restricted admin, Remote Credential Guard (where FreeRDP supports it), auto-reconnect, cert validation UI with a trust store |
+| Credentials | Secret Service/libsecret storage, `prompt for credentials`, `username`, `domain` |
+| Gateway | RD Gateway over HTTP/WebSocket and RPC; `gatewayhostname`, `gatewayusagemethod`, `gatewaycredentialssource`, separate gateway credentials |
+| Graphics | GFX AVC444/AVC420/Progressive, `compression`, `session bpp`, `connection type`/auto-detect, bandwidth autodetect, `disable wallpaper/themes/...` |
+| Audio | rdpsnd out and audin in via PipeWire; `audiomode`, `audiocapturemode`, `audioqualitymode` |
+| Clipboard | CLIPRDR ↔ `wl_data_device`: text, HTML, RTF, images, files (FreeRDP's FUSE file-contents helper) |
+| Devices | drives (`drivestoredirect`, including dynamic drives), printers (CUPS), smartcards, USB (urbdrc/libusb, `usbdevicestoredirect`), serial/parallel ports, cameras (RDPECAM/V4L2, `camerastoredirect`), location |
+| RemoteApp | RAIL: each remote window is its own xdg_toplevel with app_id, title and icon; `remoteapplicationprogram/args/cmdline` |
+| Session | `/admin` (console), `alternate shell`, `shell working directory`, `loadbalanceinfo`, `kdcproxyname`, `negotiate security layer`, `enablecredsspsupport` |
+| Files | signed .rdp (`signature`/`signscope`) verification with publisher prompt, RD Web feed subscription (.wcx/webfeed) later |
+
+**Can't match on Linux (documented, not attempted):** absolute RemoteApp window placement (Wayland compositors own window positions); keyboard shortcut capture on compositors without shortcuts-inhibit; Teams/AV redirection (proprietary); WebAuthn redirection (not in FreeRDP yet, possible later with libfido2).
+
+### .rdp files and CLI compatibility
+- `rdpfile` has a full key table (type `s`/`i`/`b`) and keeps unknown keys and their order when round-tripping. Its typed `RdpConfig` is applied to `rdpSettings` through `freerdp`.
+- CLI mirrors mstsc: `mstsc [file.rdp] [/v:host[:port]] [/g:gw] [/admin] [/f] [/w: /h:] [/public] [/span] [/multimon] [/l] [/edit file] [/prompt] [/remoteGuard] [/restrictedAdmin]`. `/l` lists monitors with the IDs `selectedmonitors` uses.
+- Desktop integration: `.desktop` file plus the `application/x-rdp` MIME association, so double-clicking a file connects.
+
+## Repository
+The empty clone of `https://github.com/HLalumiere/mstsc-linux.git` sits at `D:\Code\mstsc-linux\mstsc-linux` (nested, branch `main`, no commits yet). First step: move its `.git` up to `D:\Code\mstsc-linux` and delete the empty nested folder, so the repo root is the session folder. Then add this plan as `docs/PLAN.md` and add `README.md`, `.gitignore` (Rust/target) and the license choice. Commits and pushes happen only on request.
+
+## Milestones
+- **M0 — Foundation:** workspace, vendored FreeRDP build in WSL2, `freerdp-sys` bindgen, `rdpfile` with a test corpus of real-world .rdp files (UTF-16 with BOM, signed, RemoteApp, gateway), and `layout` with its unit tests.
+- **M1 — First pixels:** single window (xdg_toplevel), NLA connection, Stage A rendering, keyboard and mouse, text clipboard, cert prompt, CLI `/v:`.
+- **M2 — mstsc fullscreen:** per-output fullscreen surfaces, multimon/span/selectedmonitors, HiDPI and fractional scaling, hotplug through DISPLAYCONTROL, shortcut inhibit, connection bar, `/l`.
+- **M3 — Acceleration:** Stage B with VA-API zero-copy AVC444, GPU compositing, frame pacing and latency tuning, relative mouse.
+- **M4 — Redirection:** PipeWire audio in and out, rich clipboard and files, drives, printers, smartcard, USB, cameras, touch and pen.
+- **M5 — Enterprise:** RD Gateway, Kerberos/KDC proxy, AAD, RemoteApp, signed .rdp, libsecret, auto-reconnect.
+- **M6 — App and packaging:** GTK4 dialog matching mstsc's tabs (General/Display/Local Resources/Experience/Advanced), Save As .rdp, Flatpak (the main target, since it bundles FreeRDP) plus deb/rpm, CI.
+
+## Verification
+- Unit tests: `cargo test` for `rdpfile` (parse, round-trip byte equality, signature checks) and `layout` (mixed scales, gaps, negative coordinates, portrait outputs, selectedmonitors subsets).
+- Multi-monitor without hardware: headless sway (`WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=3`, per-output scale and mode set with swaymsg) inside WSL2 or CI. Assert that the client creates one fullscreen surface per output and sends the expected monitor PDU (logged through FreeRDP's WLog). Check rendering by comparing screenshots from `grim`.
+- Target servers: a Hyper-V Windows 11/Server 2022 VM (with GFX/AVC444 enabled through group policy) and an RD Gateway lab. gnome-remote-desktop and xrdp add interop coverage.
+- Bare-metal pass (each milestone from M2 on): real 2–3 monitor setups on GNOME/Mutter, KDE/KWin and sway, Intel and AMD VA-API. Measure input-to-photon latency and CPU use against xfreerdp and mstsc on the same host.
