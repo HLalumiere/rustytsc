@@ -108,6 +108,11 @@ fn prompt(label: &str, echo: bool) -> Option<String> {
     (!line.is_empty()).then_some(line)
 }
 
+fn parse_size(s: &str) -> (u32, u32) {
+    let (w, h) = s.trim().split_once('x').expect("size must be WxH");
+    (w.parse().expect("width"), h.parse().expect("height"))
+}
+
 fn write_ppm(path: &str, w: u32, h: u32, bgra: &[u8]) -> std::io::Result<()> {
     let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
     out.reserve((w * h * 3) as usize);
@@ -121,16 +126,18 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let mut target = None;
     let (mut accept_cert, mut seconds, mut out, mut size) = (false, 8u64, "desktop.ppm".to_string(), None);
+    let mut monitors_arg: Option<Vec<(u32, u32)>> = None;
     while let Some(a) = args.next() {
         match a.as_str() {
+            // Virtual monitors left to right, e.g. --monitors 2560x1440,1920x1080
+            "--monitors" => {
+                let s = args.next().expect("--monitors WxH[,WxH...]");
+                monitors_arg = Some(s.split(',').map(parse_size).collect());
+            }
             "--accept-cert" => accept_cert = true,
             "--seconds" => seconds = args.next().and_then(|s| s.parse().ok()).expect("--seconds N"),
             "--out" => out = args.next().expect("--out FILE"),
-            "--size" => {
-                let s = args.next().expect("--size WxH");
-                let (w, h) = s.split_once('x').expect("--size WxH");
-                size = Some((w.parse::<u32>().unwrap(), h.parse::<u32>().unwrap()));
-            }
+            "--size" => size = Some(parse_size(&args.next().expect("--size WxH"))),
             _ => target = Some(a),
         }
     }
@@ -139,23 +146,90 @@ fn main() {
     eprintln!("FreeRDP {}", freerdp::version());
     let mut settings = Settings::new().unwrap();
     settings.apply_client_defaults().unwrap();
+    let mut display = rdpfile::RdpConfig::default().display;
     if target.ends_with(".rdp") {
         let file = rdpfile::RdpFile::read(&target).expect("read .rdp file");
         settings.apply_rdp_file(&file).expect("apply .rdp file");
+        display = file.config().display;
     } else {
         let addr = rdpfile::Address::parse(&target, 3389).expect("bad address");
         settings.set_server(&addr.host, addr.port).unwrap();
     }
     use freerdp::sys::{FreeRDP_Settings_Keys_Bool as B, FreeRDP_Settings_Keys_UInt32 as U};
-    // Headless: there are no local monitors, so ignore the file's multimon/span choices.
+    // No window here, so smart sizing doesn't apply. The monitor layout is virtual.
     for k in [B::FreeRDP_UseMultimon, B::FreeRDP_ForceMultimon, B::FreeRDP_SpanMonitors, B::FreeRDP_SmartSizing] {
         settings.set_bool(k, false).unwrap();
     }
     let file_size = (settings.get_u32(U::FreeRDP_DesktopWidth), settings.get_u32(U::FreeRDP_DesktopHeight));
-    let (w, h) = size.unwrap_or(if file_size.0 > 0 && file_size.1 > 0 { file_size } else { (1920, 1080) });
-    settings.set_u32(U::FreeRDP_DesktopWidth, w).unwrap();
-    settings.set_u32(U::FreeRDP_DesktopHeight, h).unwrap();
-    eprintln!("connecting to {} at {w}x{h}", settings.server_hostname().unwrap_or_default());
+    let one = size.unwrap_or(if file_size.0 > 0 && file_size.1 > 0 { file_size } else { (1920, 1080) });
+
+    // Virtual monitors: --monitors, or for a `use multimon` file one monitor per
+    // selectedmonitors entry (two if none are listed), each at the file's desktop size.
+    let monitors = monitors_arg.unwrap_or_else(|| {
+        if display.use_multimon && size.is_none() {
+            vec![one; display.selected_monitors.len().max(2)]
+        } else {
+            vec![one]
+        }
+    });
+    if monitors.len() > 1 {
+        // IDs follow selectedmonitors (the first listed one is primary, as in mstsc).
+        let ids: Vec<u32> = if display.selected_monitors.len() == monitors.len() {
+            display.selected_monitors.clone()
+        } else {
+            (0..monitors.len() as u32).collect()
+        };
+        let mut x = 0;
+        let outputs: Vec<layout::Output> = monitors
+            .iter()
+            .zip(&ids)
+            .map(|(&(w, h), &id)| {
+                let o = layout::Output {
+                    id,
+                    name: format!("virtual-{id}"),
+                    logical_x: x,
+                    logical_y: 0,
+                    logical_width: w as i32,
+                    logical_height: h as i32,
+                    pixel_width: w as i32,
+                    pixel_height: h as i32,
+                    scale: 1.0,
+                    physical_width_mm: 0,
+                    physical_height_mm: 0,
+                    orientation: layout::Orientation::Landscape,
+                };
+                x += w as i32;
+                o
+            })
+            .collect();
+        let mode = if display.span {
+            layout::Mode::Span { selected: ids.clone() }
+        } else {
+            layout::Mode::Multimon { selected: ids.clone() }
+        };
+        let l = layout::build(&outputs, ids[0], &mode).expect("monitor layout");
+        for m in &l.monitors {
+            eprintln!(
+                "monitor {}: {}x{} at ({},{}){}",
+                m.output_id,
+                m.width(),
+                m.height(),
+                m.left,
+                m.top,
+                if m.primary { " primary" } else { "" }
+            );
+        }
+        settings.set_layout(&l).expect("apply monitor layout");
+    } else {
+        settings.set_u32(U::FreeRDP_DesktopWidth, one.0).unwrap();
+        settings.set_u32(U::FreeRDP_DesktopHeight, one.1).unwrap();
+    }
+    eprintln!(
+        "connecting to {} with a {}x{} desktop",
+        settings.server_hostname().unwrap_or_default(),
+        settings.get_u32(U::FreeRDP_DesktopWidth),
+        settings.get_u32(U::FreeRDP_DesktopHeight)
+    );
 
     let (tx, rx) = mpsc::channel();
     let handle = Session::start(settings, Headless { tx, accept_cert, asked: false }).expect("start session");
