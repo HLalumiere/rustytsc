@@ -6,11 +6,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use freerdp::{
-    AuthRequest, CertificateDecision, CertificateInfo, Credentials, DisconnectReason, Frame, Handler,
+    AuthRequest, CertificateDecision, CertificateInfo, ClipFormat, ClipboardEvent, Credentials, DisconnectReason,
+    Frame, Handler,
     LogonError, PointerUpdate,
 };
 use smithay_client_toolkit::reexports::calloop::channel::Sender;
 
+use crate::cliptext::MAX_TEXT;
 use crate::cursor::{CursorImage, CursorShape};
 use crate::desktop::Desktop;
 use crate::prompt;
@@ -23,8 +25,23 @@ pub enum Event {
     Paint,
     /// The server changed the pointer shape.
     Cursor(CursorShape),
+    Clip(ClipEvent),
     /// The session is over; the process should exit.
     Ended(DisconnectReason),
+}
+
+/// Clipboard messages for the Wayland thread (owned copies of the channel's data).
+pub enum ClipEvent {
+    /// The clipboard channel is up.
+    Ready,
+    /// The remote clipboard now offers these formats.
+    Formats(Vec<ClipFormat>),
+    /// Remote data we asked for (`None`: the server failed the request).
+    Data { format: u32, data: Option<Vec<u8>> },
+    /// The server pastes our clipboard in this format.
+    Request(u32),
+    /// A helper thread finished reading the local selection for a `Request`.
+    LocalText { format: u32, text: Option<String> },
 }
 
 /// State shared by the handler and the Wayland thread.
@@ -98,6 +115,21 @@ impl Handler for Bridge {
             PointerUpdate::Position { .. } => return,
         };
         let _ = self.tx.send(Event::Cursor(shape));
+    }
+
+    /// Copy clipboard traffic out of FreeRDP's buffers and forward it. Remote data over
+    /// the size limit is treated as a failed request.
+    fn clipboard(&mut self, ev: ClipboardEvent<'_>) {
+        let ev = match ev {
+            ClipboardEvent::Ready => ClipEvent::Ready,
+            ClipboardEvent::RemoteFormats(f) => ClipEvent::Formats(f.to_vec()),
+            ClipboardEvent::RemoteData { format, data } => ClipEvent::Data {
+                format,
+                data: data.filter(|d| d.len() <= 2 * MAX_TEXT).map(<[u8]>::to_vec),
+            },
+            ClipboardEvent::DataRequest { format } => ClipEvent::Request(format),
+        };
+        let _ = self.tx.send(Event::Clip(ev));
     }
 
     /// Server logon notices are informational; print them.

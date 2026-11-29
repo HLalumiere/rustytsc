@@ -7,6 +7,7 @@
 mod app;
 mod bridge;
 mod cli;
+mod cliptext;
 mod cursor;
 mod desktop;
 mod keymap;
@@ -85,6 +86,7 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
     app.start_fullscreen = fullscreen;
 
     let (tx, rx) = channel::channel();
+    app.tx = Some(tx.clone());
     let bridge = Bridge { shared, tx, allow_store: !opts.public, auth_count: 0, cursors: Default::default() };
     app.session = Some(Session::start(settings, bridge).map_err(|e| format!("session: {e}"))?);
 
@@ -153,8 +155,12 @@ fn build_settings(opts: &cli::Options, file: Option<&RdpFile>, width: u32, heigh
         } else {
             let a = rdpfile::trust::assess(f);
             eprintln!("{a}");
-            eprintln!("redirections from this file are off (pass --trust-file if you made it yourself)");
-            FileTrust::Untrusted { allow: &[] }
+            if opts.allow.is_empty() {
+                eprintln!("redirections from this file are off (allow some with /allow:clipboard,...)");
+            } else {
+                eprintln!("allowed from this file: {:?}", opts.allow);
+            }
+            FileTrust::Untrusted { allow: &opts.allow }
         };
         s.apply_rdp_file(f, trust)?;
     }

@@ -48,9 +48,13 @@ use wayland_protocols::wp::fractional_scale::v1::client::{
 use wayland_protocols::wp::viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter};
 
 use crate::bridge::{Event, Shared};
+use smithay_client_toolkit::reexports::calloop::channel::Sender;
+use smithay_client_toolkit::data_device_manager::DataDeviceManagerState;
 use crate::cursor::CursorShape;
 use crate::desktop::add_damage;
 use crate::keymap;
+
+mod clip;
 
 /// evdev codes used for local shortcuts and pointer buttons.
 const KEY_ENTER: u32 = 28;
@@ -129,6 +133,11 @@ pub struct App {
     cursor_surface: Option<(wl_surface::WlSurface, Option<WpViewport>)>,
     /// Keeps the shown cursor's shm buffer alive.
     cursor_buf: Option<Buffer>,
+    clip: clip::Clip,
+    /// Sends events to our own loop (clipboard helper threads use it).
+    pub tx: Option<Sender<Event>>,
+    /// Serial of the latest key press, button press or enter; needed to set the selection.
+    last_serial: u32,
 }
 
 impl App {
@@ -174,6 +183,9 @@ impl App {
             pointer_serial: None,
             cursor_surface: None,
             cursor_buf: None,
+            clip: clip::Clip::new(DataDeviceManagerState::bind(globals, qh).ok()),
+            tx: None,
+            last_serial: 0,
         })
     }
 
@@ -204,6 +216,7 @@ impl App {
                 self.create_window(qh);
             }
             Event::Paint => self.present(qh),
+            Event::Clip(c) => self.clip_event(c),
             Event::Cursor(shape) => {
                 self.cursor = shape;
                 self.apply_cursor(qh);
@@ -520,6 +533,9 @@ impl SeatHandler for App {
 
     /// Bind the keyboard (with client-side repeat, sent as RDP repeats) and a themed pointer.
     fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat, cap: Capability) {
+        if cap == Capability::Keyboard && self.clip.device.is_none() {
+            self.clip.device = self.clip.manager.as_ref().map(|m| m.get_data_device(qh, &seat));
+        }
         if cap == Capability::Keyboard && self.keyboard.is_none() {
             let kb = self.seat_state.get_keyboard_with_repeat(
                 qh,
@@ -561,7 +577,8 @@ impl SeatHandler for App {
 
 impl KeyboardHandler for App {
     /// Focus gained: the lock-key state goes out with the modifiers event that follows.
-    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32, _: &[u32], _: &[Keysym]) {
+    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, serial: u32, _: &[u32], _: &[Keysym]) {
+        self.last_serial = serial;
         self.sync_locks = true;
     }
 
@@ -573,7 +590,8 @@ impl KeyboardHandler for App {
         self.swallowed.clear();
     }
 
-    fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, ev: KeyEvent) {
+    fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, serial: u32, ev: KeyEvent) {
+        self.last_serial = serial;
         self.key(ev.raw_code, true, false);
     }
 
@@ -600,12 +618,16 @@ impl PointerHandler for App {
             match e.kind {
                 PointerEventKind::Enter { serial } => {
                     self.pointer_serial = Some(serial);
+                    self.last_serial = serial;
                     self.apply_cursor(qh);
                     self.send(InputEvent::MouseMove { x, y });
                 }
                 PointerEventKind::Leave { .. } => self.pointer_serial = None,
                 PointerEventKind::Motion { .. } => self.send(InputEvent::MouseMove { x, y }),
                 PointerEventKind::Press { button, .. } | PointerEventKind::Release { button, .. } => {
+                    if let PointerEventKind::Press { serial, .. } = e.kind {
+                        self.last_serial = serial;
+                    }
                     let down = matches!(e.kind, PointerEventKind::Press { .. });
                     let button = match button {
                         BTN_LEFT => MouseButton::Left,

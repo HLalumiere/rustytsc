@@ -165,6 +165,28 @@ pub enum PointerUpdate<'a> {
     Position { x: u32, y: u32 },
 }
 
+/// A clipboard format: a standard Windows id (`CF_UNICODETEXT` = 13, ...) or a
+/// registered one, which the sender numbers itself and identifies by name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipFormat {
+    pub id: u32,
+    pub name: Option<String>,
+}
+
+/// Clipboard traffic from the server (cliprdr's channel thread). Data slices are only
+/// valid during the call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardEvent<'a> {
+    /// The channel is up: offer the local formats now with `SessionHandle::clipboard_offer`.
+    Ready,
+    /// Something was copied on the remote side; these formats are available.
+    RemoteFormats(&'a [ClipFormat]),
+    /// The answer to `SessionHandle::clipboard_request`; `None` if the server failed it.
+    RemoteData { format: u32, data: Option<&'a [u8]> },
+    /// The remote side pastes our clipboard: answer with `SessionHandle::clipboard_respond`.
+    DataRequest { format: u32 },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DisconnectReason {
     /// The local side asked to disconnect.
@@ -207,6 +229,12 @@ pub trait Handler: Send + 'static {
     /// the call. The default ignores them, leaving the local cursor as is.
     fn pointer(&mut self, update: PointerUpdate<'_>) {
         let _ = update;
+    }
+
+    /// Clipboard redirection (only when the clipboard is redirected). The default ignores
+    /// it: nothing local is offered, so the server never asks for data.
+    fn clipboard(&mut self, ev: ClipboardEvent<'_>) {
+        let _ = ev;
     }
 
     /// Keyboard LEDs from the server (scroll/num/caps/kana lock bits).

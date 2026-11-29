@@ -1,0 +1,87 @@
+//! Text conversion between the Wayland clipboard (UTF-8, LF line ends) and Windows
+//! clipboard formats (CF_UNICODETEXT: UTF-16LE; CF_TEXT: 8-bit; both CRLF, NUL-terminated).
+
+/// MIME types we read from or offer to other Wayland clients, best first.
+pub const TEXT_MIMES: [&str; 5] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "TEXT", "STRING"];
+
+/// Marks a selection as our own (offered on behalf of the remote side).
+pub const OWNER_MIME: &str = "application/x-mstsc-linux-remote";
+
+/// Largest clipboard text moved in either direction (bytes of UTF-8).
+pub const MAX_TEXT: usize = 32 << 20;
+
+/// The best text MIME type in `mimes`, if any.
+pub fn pick_mime(mimes: &[String]) -> Option<&'static str> {
+    TEXT_MIMES.iter().copied().find(|t| mimes.iter().any(|m| m == t))
+}
+
+/// LF (or CRLF) line ends to CRLF.
+fn to_crlf(s: &str) -> String {
+    s.replace("\r\n", "\n").replace('\n', "\r\n")
+}
+
+/// UTF-8 text to CF_UNICODETEXT bytes, NUL-terminated.
+pub fn to_unicode_text(s: &str) -> Vec<u8> {
+    let mut out: Vec<u8> = to_crlf(s).encode_utf16().flat_map(u16::to_le_bytes).collect();
+    out.extend_from_slice(&[0, 0]);
+    out
+}
+
+/// UTF-8 text to CF_TEXT bytes, NUL-terminated. Characters beyond Latin-1 become `?`
+/// (Windows converts CF_UNICODETEXT itself when that matters).
+pub fn to_ansi_text(s: &str) -> Vec<u8> {
+    let mut out: Vec<u8> = to_crlf(s).chars().map(|c| if (c as u32) < 256 { c as u8 } else { b'?' }).collect();
+    out.push(0);
+    out
+}
+
+/// CF_UNICODETEXT bytes to UTF-8 with LF line ends. Stops at the first NUL; an odd
+/// trailing byte and invalid surrogates are replaced, never rejected.
+pub fn from_unicode_text(b: &[u8]) -> String {
+    let units: Vec<u16> =
+        b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
+    String::from_utf16_lossy(&units).replace("\r\n", "\n")
+}
+
+/// CF_TEXT bytes (read as Latin-1) to UTF-8 with LF line ends. Stops at the first NUL.
+pub fn from_ansi_text(b: &[u8]) -> String {
+    b.iter().take_while(|&&c| c != 0).map(|&c| c as char).collect::<String>().replace("\r\n", "\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unicode_round_trip_with_line_ends() {
+        let s = "héllo\nwörld 🎉\r\nend";
+        let w = to_unicode_text(s);
+        assert_eq!(&w[w.len() - 2..], &[0, 0]);
+        assert_eq!(&w[..4], &[b'h', 0, 0xE9, 0]);
+        assert_eq!(from_unicode_text(&w), "héllo\nwörld 🎉\nend");
+        // "\r\n" inside: one CRLF, not CRCRLF.
+        let crlf: Vec<u16> = to_unicode_text("a\r\nb").chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        assert_eq!(crlf, [b'a' as u16, 13, 10, b'b' as u16, 0]);
+    }
+
+    #[test]
+    fn unicode_stops_at_nul_and_tolerates_junk() {
+        assert_eq!(from_unicode_text(&[b'a', 0, 0, 0, b'b', 0]), "a");
+        assert_eq!(from_unicode_text(&[b'a', 0, b'b']), "a");
+        assert_eq!(from_unicode_text(&[0x00, 0xD8, b'x', 0]), "\u{FFFD}x");
+        assert_eq!(from_unicode_text(&[]), "");
+    }
+
+    #[test]
+    fn ansi() {
+        assert_eq!(to_ansi_text("é\n€"), vec![0xE9, b'\r', b'\n', b'?', 0]);
+        assert_eq!(from_ansi_text(&[0xE9, b'\r', b'\n', b'x', 0, b'y']), "é\nx");
+    }
+
+    #[test]
+    fn mime_preference() {
+        let m = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(pick_mime(&m(&["STRING", "text/plain;charset=utf-8"])), Some("text/plain;charset=utf-8"));
+        assert_eq!(pick_mime(&m(&["image/png"])), None);
+    }
+}

@@ -2,13 +2,32 @@
 //!
 //! `mstsc-session [file.rdp] [/v:host[:port]] [/g:gateway] [/admin] [/f] [/w:N /h:N]
 //! [/public] [/span] [/multimon] [/prompt] [/restrictedAdmin] [/remoteGuard]
-//! [--trust-file]`
+//! [/allow:clipboard,...] [--trust-file]`
 //!
 //! Switches are case-insensitive and may start with `/` or `-`, as mstsc accepts. Values
 //! follow a colon (`/v:host`). `--trust-file` is ours: it applies the file's
-//! redirections as written (only for files you made yourself).
+//! redirections as written (only for files you made yourself); `/allow:` keeps only the
+//! listed ones from an untrusted file.
 
 use std::path::PathBuf;
+
+use rdpfile::trust::Redirection;
+
+/// `/allow:` names, as mstsc's Local Resources tab lists them.
+const ALLOW_NAMES: [(&str, Redirection); 12] = [
+    ("clipboard", Redirection::Clipboard),
+    ("printers", Redirection::Printers),
+    ("drives", Redirection::Drives),
+    ("smartcards", Redirection::SmartCards),
+    ("webauthn", Redirection::WebAuthn),
+    ("ports", Redirection::SerialPorts),
+    ("pos", Redirection::PointOfService),
+    ("pnp", Redirection::PlugAndPlay),
+    ("usb", Redirection::Usb),
+    ("cameras", Redirection::Cameras),
+    ("microphone", Redirection::Microphone),
+    ("location", Redirection::Location),
+];
 
 /// What the command line asked for. Every field is "not given" by default, so the
 /// `.rdp` file (or mstsc's defaults) decide.
@@ -31,12 +50,14 @@ pub struct Options {
     pub restricted_admin: bool,
     pub remote_guard: bool,
     pub trust_file: bool,
+    /// Redirections to keep from an untrusted file (`/allow:clipboard,drives`).
+    pub allow: Vec<Redirection>,
     pub help: bool,
 }
 
 /// Usage text printed for `/?` or a bad command line.
 pub const USAGE: &str = "usage: mstsc-session [file.rdp] [/v:host[:port]] [/g:gateway] [/admin] [/f] \
-[/w:width /h:height] [/public] [/span] [/multimon] [/prompt] [/restrictedAdmin] [/remoteGuard] [--trust-file]";
+[/w:width /h:height] [/public] [/span] [/multimon] [/prompt] [/restrictedAdmin] [/remoteGuard] [/allow:clipboard,drives,...] [--trust-file]";
 
 /// Parse arguments (without the program name). Errors name the bad argument. Needs a
 /// file or `/v:` unless help was asked for; `/w` and `/h` must come together and be in
@@ -75,6 +96,13 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Options, String>
             ("g", v) => o.gateway = Some(need(v)?),
             ("w", v) => o.width = Some(size(v)?),
             ("h", v) => o.height = Some(size(v)?),
+            ("allow", v) => {
+                for name in need(v)?.split(',') {
+                    let name = name.trim().to_ascii_lowercase();
+                    let r = ALLOW_NAMES.iter().find(|(n, _)| *n == name).map(|(_, r)| *r);
+                    o.allow.push(r.ok_or_else(|| format!("/allow: unknown redirection {name}"))?);
+                }
+            }
             ("admin", None) => o.admin = true,
             ("f" | "fullscreen", None) => o.fullscreen = true,
             ("public", None) => o.public = true,
@@ -141,5 +169,13 @@ mod tests {
     fn long_options() {
         let o = p("a.rdp --trust-file --multimon /SPAN /remoteGuard /restrictedAdmin").unwrap();
         assert!(o.trust_file && o.multimon && o.span && o.remote_guard && o.restricted_admin);
+    }
+
+    #[test]
+    fn allow_list() {
+        let o = p("a.rdp /allow:Clipboard,drives").unwrap();
+        assert_eq!(o.allow, vec![Redirection::Clipboard, Redirection::Drives]);
+        assert!(p("a.rdp /allow:clipboard,teleport").is_err());
+        assert!(p("a.rdp /allow:").is_err());
     }
 }

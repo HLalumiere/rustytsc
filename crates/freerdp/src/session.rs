@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
 use crate::ffi_util::{cstr_opt, cstr_static, replace_c_string, wide_to_string, wipe_c_string};
+use crate::clipboard::ClipCommand;
 use crate::handler::*;
 use crate::settings::{Settings, SettingsRef};
 use crate::sys;
@@ -55,6 +56,7 @@ pub enum InputEvent {
 
 enum Command {
     Input(InputEvent),
+    Clip(ClipCommand),
     Disconnect,
 }
 
@@ -96,6 +98,32 @@ impl SessionHandle {
             unsafe { sys::SetEvent(self.shared.wake.0) };
         }
         ok
+    }
+
+    /// Queue a clipboard message; dropped if the channel isn't up. Returns false if the
+    /// session has ended.
+    fn clip(&self, c: ClipCommand) -> bool {
+        let ok = self.tx.send(Command::Clip(c)).is_ok();
+        if ok {
+            unsafe { sys::SetEvent(self.shared.wake.0) };
+        }
+        ok
+    }
+
+    /// The local clipboard changed: offer these formats to the server (empty clears it).
+    pub fn clipboard_offer(&self, formats: Vec<ClipFormat>) -> bool {
+        self.clip(ClipCommand::Offer(formats))
+    }
+
+    /// Ask for the remote clipboard in `format`. The answer comes as
+    /// [`ClipboardEvent::RemoteData`]. One request at a time.
+    pub fn clipboard_request(&self, format: u32) -> bool {
+        self.clip(ClipCommand::Request(format))
+    }
+
+    /// Answer the server's [`ClipboardEvent::DataRequest`] (`None` reports failure).
+    pub fn clipboard_respond(&self, data: Option<Vec<u8>>) -> bool {
+        self.clip(ClipCommand::Respond(data))
     }
 
     /// Ask the session to end (also interrupts a connect in progress). Doesn't wait.
@@ -163,6 +191,8 @@ impl Session {
 pub(crate) struct State {
     handler: Mutex<Box<dyn Handler>>,
     damage: Mutex<Vec<Rect>>,
+    /// The clipboard channel, while connected.
+    pub(crate) cliprdr: crate::clipboard::Channel,
     disconnect_requested: AtomicBool,
 }
 
@@ -212,6 +242,7 @@ fn run(settings: Settings, handler: Box<dyn Handler>, rx: Receiver<Command>, sha
     let state = Box::into_raw(Box::new(State {
         handler: Mutex::new(handler),
         damage: Mutex::new(Vec::new()),
+        cliprdr: crate::clipboard::Channel::new(),
         disconnect_requested: AtomicBool::new(false),
     }));
     let reason = unsafe { run_inner(settings, state, &rx, &shared) };
@@ -309,6 +340,7 @@ unsafe fn session_loop(
         loop {
             match rx.try_recv() {
                 Ok(Command::Input(ev)) => send_input(ctx, ev),
+                Ok(Command::Clip(c)) => crate::clipboard::send(ctx, c),
                 Ok(Command::Disconnect) | Err(TryRecvError::Disconnected) => {
                     state(ctx).request_disconnect();
                     return DisconnectReason::Local;
@@ -451,11 +483,26 @@ pub(crate) fn guard<T>(fallback: T, f: impl FnOnce() -> T) -> T {
 unsafe extern "C" fn on_channel_connected(context: *mut c_void, e: *const sys::ChannelConnectedEventArgs) {
     // FreeRDP's common handler wires rdpgfx/video/geometry to GDI, plus rdpei/ainput/encomsp.
     sys::freerdp_client_OnChannelConnectedEventHandler(context, e);
+    if is_cliprdr(e) {
+        crate::clipboard::connected(context as *mut sys::rdpContext, (*e).pInterface as *mut _);
+    }
 }
 
 /// PubSub `ChannelDisconnected`: counterpart of [`on_channel_connected`].
 unsafe extern "C" fn on_channel_disconnected(context: *mut c_void, e: *const sys::ChannelDisconnectedEventArgs) {
+    if is_cliprdr(e as *const sys::ChannelConnectedEventArgs) {
+        crate::clipboard::disconnected(context as *mut sys::rdpContext, (*e).pInterface as *mut _);
+    }
     sys::freerdp_client_OnChannelDisconnectedEventHandler(context, e);
+}
+
+/// True if a channel event is for cliprdr with an interface attached. Both event
+/// structs start with the same `e`, `name`, `pInterface` fields.
+unsafe fn is_cliprdr(e: *const sys::ChannelConnectedEventArgs) -> bool {
+    let e = &*e;
+    !e.name.is_null()
+        && !e.pInterface.is_null()
+        && std::ffi::CStr::from_ptr(e.name).to_bytes_with_nul() == sys::CLIPRDR_SVC_CHANNEL_NAME
 }
 
 /// Before connecting (session thread): subscribe to channel events and adjust settings.

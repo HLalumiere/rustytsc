@@ -44,7 +44,8 @@ Live dashboard: https://claude.ai/artifact/JcJ2NCDY4DX95hNCzr5acA
 - **Verified 2026-11-29** against the same Windows 11 host from WSLg: window at 1600×900, NTLM logon, picture, keyboard and mouse all working.
   `bash scripts/cargo.sh run -p mstsc-session -- file.rdp /w:1600 /h:900`
 - Server pointer shapes (`freerdp::PointerUpdate`, `cursor.rs`): decoded by FreeRDP, premultiplied, shown as a cursor surface scaled like the desktop; hidden and default pointers too. Verified live 2026-11-29 (I-beam, resize, hand shapes).
-- Still to do in M1: text clipboard, EGL presentation. Multi-monitor files fall back to one window until M2.
+- Text clipboard (`freerdp::ClipboardEvent`, `app/clip.rs`, `cliptext.rs`): Wayland selection to CF_UNICODETEXT and back, CRLF/LF conversion, delayed rendering with a cache, our own selection marked so its echo is ignored. `/allow:clipboard,...` keeps chosen redirections from an untrusted file. Verified live 2026-11-29 in both directions, multi-line.
+- Still to do in M1: EGL presentation; localization (the server's culture and keyboard layout govern input: check the KeyboardLayout sent at connect, non-US layouts, AltGr/dead keys, IME/Unicode input). Multi-monitor files fall back to one window until M2.
 
 ## Not verified yet
 - Framebuffer origin with monitors left of or above the primary: it follows xfreerdp's convention, but hasn't been checked against a live server.
@@ -59,5 +60,5 @@ Live dashboard: https://claude.ai/artifact/JcJ2NCDY4DX95hNCzr5acA
 - Crates stay `publish = false`: the short names (`layout`, `freerdp`) are taken or too generic for crates.io, so publishing waits for a naming pass.
 
 ## Next steps (M1)
-1. Text clipboard (CLIPRDR to wl_data_device).
+1. Localization: verify input against non-US server layouts and IME.
 2. EGL/GLES presentation in place of wl_shm.
