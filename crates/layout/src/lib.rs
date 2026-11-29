@@ -6,8 +6,11 @@
 //! monitor in a single desktop space, with the primary monitor's top-left corner at
 //! (0,0). With mixed scales you can't just multiply logical positions by a scale, so
 //! [`build`] places each output to the right of (or below) every output that comes
-//! before it logically. That guarantees no overlaps and keeps simple side-by-side or
-//! stacked setups contiguous.
+//! before it logically, which guarantees no overlaps. On an axis where nothing comes
+//! before an output, it keeps its offset from the neighbour it touches: top, bottom
+//! and centre alignment are exact in pixels, and other offsets are scaled. A smaller
+//! monitor that is bottom-aligned or centred next to a larger one therefore stays that
+//! way, so the pointer crosses between screens at the same place as it does locally.
 
 use std::collections::BTreeMap;
 
@@ -168,34 +171,96 @@ fn sanitize_mm(w: u32, h: u32, o: Orientation) -> (u32, u32) {
     }
 }
 
+/// Two outputs touch if their logical edges are within one logical pixel.
+const TOL: i32 = 1;
+
+/// One axis of an output: logical start/length, pixel length, and the same for the cross axis.
+#[derive(Clone, Copy)]
+struct Span {
+    id: u32,
+    start: i32,
+    len: i32,
+    px: i32,
+    cross_start: i32,
+    cross_len: i32,
+    scale: f64,
+}
+
+fn spans(outputs: &[&Output], vertical: bool) -> Vec<Span> {
+    outputs
+        .iter()
+        .map(|o| {
+            let (s, l, p, cs, cl) = if vertical {
+                (o.logical_y, o.logical_height, o.pixel_height, o.logical_x, o.logical_width)
+            } else {
+                (o.logical_x, o.logical_width, o.pixel_width, o.logical_y, o.logical_height)
+            };
+            Span { id: o.id, start: s, len: l, px: p, cross_start: cs, cross_len: cl, scale: o.scale }
+        })
+        .collect()
+}
+
+/// Where `o` starts on this axis when it's aligned to neighbour `n` (placed at `n_pos`).
+/// Matching start or end edges, or centres, are kept exactly in pixels even when the
+/// scales differ. Any other offset is converted with `n`'s scale.
+fn align(n: &Span, n_pos: i32, o: &Span) -> i32 {
+    let d_start = o.start - n.start;
+    let d_end = (o.start + o.len) - (n.start + n.len);
+    if d_start.abs() <= TOL {
+        n_pos
+    } else if d_end.abs() <= TOL {
+        n_pos + n.px - o.px
+    } else if (d_start + d_end).abs() <= TOL {
+        n_pos + (n.px - o.px) / 2
+    } else {
+        n_pos + (d_start as f64 * n.scale).round() as i32
+    }
+}
+
+/// Place one axis. `main` holds that axis for every output and `cross` the other axis.
+///
+/// * If something lies entirely before `o` on this axis, `o` starts right after the
+///   furthest of them. Logically separated outputs therefore never overlap.
+/// * Otherwise `o` sits beside a neighbour on the cross axis (one touching it above or
+///   below for x, left or right for y) and takes its offset from it via [`align`].
+///   Without such a neighbour it starts at 0.
+fn place_axis(main: &[Span], cross: &[Span]) -> BTreeMap<u32, i32> {
+    let mut order: Vec<&Span> = main.iter().collect();
+    order.sort_by_key(|s| (s.start, s.cross_start, s.id));
+    let mut pos: BTreeMap<u32, i32> = BTreeMap::new();
+    for o in &order {
+        let after = order
+            .iter()
+            .filter(|p| p.id != o.id && p.start + p.len <= o.start + TOL && pos.contains_key(&p.id))
+            .map(|p| pos[&p.id] + p.px)
+            .max();
+        let v = after.unwrap_or_else(|| {
+            let oc = cross.iter().find(|c| c.id == o.id).unwrap();
+            order
+                .iter()
+                .filter(|n| n.id != o.id && pos.contains_key(&n.id))
+                .filter(|n| {
+                    let nc = cross.iter().find(|c| c.id == n.id).unwrap();
+                    // touching edges on the cross axis, overlapping on this one
+                    let touches = (nc.start + nc.len - oc.start).abs() <= TOL
+                        || (oc.start + oc.len - nc.start).abs() <= TOL;
+                    let overlaps = n.start < o.start + o.len && o.start < n.start + n.len;
+                    touches && overlaps
+                })
+                .map(|n| align(n, pos[&n.id], o))
+                .next()
+                .unwrap_or(0)
+        });
+        pos.insert(o.id, v);
+    }
+    pos
+}
+
 /// Place outputs in physical pixel space (see the module docs). Returns id → (x, y).
 fn physical_positions(outputs: &[&Output]) -> BTreeMap<u32, (i32, i32)> {
-    // Two outputs touch if their logical rectangles share an edge within one logical pixel.
-    const TOL: i32 = 1;
-    let mut by_x: Vec<&Output> = outputs.to_vec();
-    by_x.sort_by_key(|o| (o.logical_x, o.logical_y, o.id));
-    let mut xs: BTreeMap<u32, i32> = BTreeMap::new();
-    for o in &by_x {
-        let x = by_x
-            .iter()
-            .filter(|p| p.id != o.id && p.logical_x + p.logical_width <= o.logical_x + TOL)
-            .map(|p| xs.get(&p.id).copied().unwrap_or(0) + p.pixel_width)
-            .max()
-            .unwrap_or(0);
-        xs.insert(o.id, x);
-    }
-    let mut by_y: Vec<&Output> = outputs.to_vec();
-    by_y.sort_by_key(|o| (o.logical_y, o.logical_x, o.id));
-    let mut ys: BTreeMap<u32, i32> = BTreeMap::new();
-    for o in &by_y {
-        let y = by_y
-            .iter()
-            .filter(|p| p.id != o.id && p.logical_y + p.logical_height <= o.logical_y + TOL)
-            .map(|p| ys.get(&p.id).copied().unwrap_or(0) + p.pixel_height)
-            .max()
-            .unwrap_or(0);
-        ys.insert(o.id, y);
-    }
+    let (h, v) = (spans(outputs, false), spans(outputs, true));
+    let xs = place_axis(&h, &v);
+    let ys = place_axis(&v, &h);
     outputs.iter().map(|o| (o.id, (xs[&o.id], ys[&o.id]))).collect()
 }
 
@@ -394,6 +459,95 @@ mod tests {
         assert_eq!(l.monitors[0].device_scale_factor, 140);
         assert_eq!(l.monitors[1].desktop_scale_factor, 100);
         assert_no_overlap(&l);
+    }
+
+    #[test]
+    fn bottom_aligned_mixed_scales() {
+        // 4K at 150% (logical 2560x1440), 1080p at 100% bottom-aligned on its right.
+        let o = [out(0, 0, 0, 3840, 2160, 1.5), out(1, 2560, 360, 1920, 1080, 1.0)];
+        let l = build(&o, 0, &Mode::Multimon { selected: vec![] }).unwrap();
+        assert_eq!(rects(&l), vec![(0, 0, 0, 3840, 2160), (1, 3840, 1080, 5760, 2160)]);
+    }
+
+    #[test]
+    fn centred_smaller_monitor() {
+        let o = [out(0, 0, 0, 2560, 1440, 1.0), out(1, 2560, 180, 1920, 1080, 1.0)];
+        let l = build(&o, 0, &Mode::Multimon { selected: vec![] }).unwrap();
+        assert_eq!(rects(&l), vec![(0, 0, 0, 2560, 1440), (1, 2560, 180, 4480, 1260)]);
+    }
+
+    #[test]
+    fn laptop_centred_below_monitor() {
+        // Laptop 1920x1200 at 125% (logical 1536x960) centred under a 1440p monitor.
+        let o = [out(0, 0, 0, 2560, 1440, 1.0), out(1, 512, 1440, 1920, 1200, 1.25)];
+        let l = build(&o, 0, &Mode::Multimon { selected: vec![] }).unwrap();
+        assert_eq!(rects(&l), vec![(0, 0, 0, 2560, 1440), (1, 320, 1440, 2240, 2640)]);
+    }
+
+    #[test]
+    fn arbitrary_offset_uses_neighbour_scale() {
+        // 200 logical px down beside a 200% monitor is 400 of its pixels.
+        let o = [out(0, 0, 0, 3840, 2160, 2.0), out(1, 1920, 200, 1920, 1080, 1.0)];
+        let l = build(&o, 0, &Mode::Multimon { selected: vec![] }).unwrap();
+        assert_eq!(rects(&l), vec![(0, 0, 0, 3840, 2160), (1, 3840, 400, 5760, 1480)]);
+        assert_no_overlap(&l);
+    }
+
+    #[test]
+    fn bottom_aligned_left_of_taller_primary() {
+        let o = [out(0, 0, 360, 1920, 1080, 1.0), out(1, 1920, 0, 2560, 1440, 1.0)];
+        let l = build(&o, 1, &Mode::Multimon { selected: vec![] }).unwrap();
+        assert_eq!(rects(&l), vec![(1, 0, 0, 2560, 1440), (0, -1920, 360, 0, 1440)]);
+    }
+
+    #[test]
+    fn random_layouts_never_overlap() {
+        // Small LCG so the test is deterministic and needs no extra crates.
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 33) % n) as i32
+        };
+        let sizes = [(1920, 1080), (2560, 1440), (3840, 2160), (1080, 1920), (1920, 1200), (3440, 1440)];
+        let scales = [1.0, 1.25, 1.5, 1.75, 2.0];
+        let mut checked = 0;
+        for _ in 0..4000 {
+            let n = 2 + rnd(3) as u32;
+            let mut outs: Vec<Output> = Vec::new();
+            for id in 0..n {
+                let (pw, ph) = sizes[rnd(sizes.len() as u64) as usize];
+                let s = scales[rnd(scales.len() as u64) as usize];
+                let mut o = out(id, rnd(6000) - 1000, rnd(4000) - 1000, pw, ph, s);
+                // Snap next to an existing output half the time (the common case).
+                if let (Some(prev), true) = (outs.last(), rnd(2) == 0) {
+                    o.logical_x = prev.logical_x + prev.logical_width;
+                    o.logical_y = prev.logical_y + rnd(prev.logical_height as u64) - o.logical_height / 2;
+                }
+                outs.push(o);
+            }
+            let logical_overlap = outs.iter().enumerate().any(|(i, a)| {
+                outs[i + 1..].iter().any(|b| {
+                    a.logical_x < b.logical_x + b.logical_width
+                        && b.logical_x < a.logical_x + a.logical_width
+                        && a.logical_y < b.logical_y + b.logical_height
+                        && b.logical_y < a.logical_y + a.logical_height
+                })
+            });
+            if logical_overlap {
+                continue;
+            }
+            match build(&outs, 0, &Mode::Multimon { selected: vec![] }) {
+                Ok(l) => {
+                    assert_no_overlap(&l);
+                    let p = l.monitors.iter().find(|m| m.primary).unwrap();
+                    assert_eq!((p.left, p.top), (0, 0));
+                    checked += 1;
+                }
+                Err(LayoutError::DesktopTooLarge(..)) => {}
+                Err(e) => panic!("{e:?} for {outs:?}"),
+            }
+        }
+        assert!(checked > 1000, "only {checked} layouts checked");
     }
 
     #[test]
