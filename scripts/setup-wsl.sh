@@ -11,7 +11,7 @@ sudo apt-get install -y --no-install-recommends \
   libva-dev libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev \
   libv4l-dev libfido2-dev libcbor-dev liburiparser-dev libopus-dev \
   libpipewire-0.3-dev libpulse-dev libasound2-dev \
-  libgtk-4-dev libadwaita-1-dev libsecret-1-dev libcjson-dev libjson-c-dev zlib1g-dev \
+  libcairo2-dev libpango1.0-dev libgtk-4-dev libadwaita-1-dev libsecret-1-dev libcjson-dev libjson-c-dev zlib1g-dev \
   sway grim
 
 if ! command -v cargo >/dev/null 2>&1 && [ ! -x "$HOME/.cargo/bin/cargo" ]; then

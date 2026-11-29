@@ -15,6 +15,7 @@ mod outputs;
 mod pipe;
 mod prompt;
 mod render;
+mod ui;
 
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
