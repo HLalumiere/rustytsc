@@ -63,7 +63,7 @@ Live dashboard: https://claude.ai/artifact/JcJ2NCDY4DX95hNCzr5acA
 - Consent prompt for untrusted `.rdp` files (UI on top of `rdpfile::trust::assess`).
 - Crates stay `publish = false`: the short names (`layout`, `freerdp`) are taken or too generic for crates.io, so publishing waits for a naming pass.
 
-## Next steps (M1)
+## Next steps (M2)
 1. M2: one fullscreen surface per selected output, multimon/span/selectedmonitors from the file.
 2. Dynamic resolution: resize the remote desktop to the window through DISPLAYCONTROL.
 3. Keyboard shortcut inhibit (keyboardhook), so Win and Alt+Tab reach the session.
