@@ -11,7 +11,6 @@ use wayland_client::protocol::wl_output::WlOutput;
 /// One output and the Wayland object it came from.
 pub struct LocalOutput {
     pub info: Output,
-    #[allow(dead_code, reason = "used by per-output fullscreen, next step")]
     pub wl: WlOutput,
 }
 

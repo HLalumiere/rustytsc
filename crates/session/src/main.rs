@@ -4,7 +4,7 @@
 //! thread, and shows the desktop in an xdg_toplevel. Exit status: 0 for a normal end
 //! (local close or server logoff), 1 for a connection error, 2 for bad usage or setup.
 
-mod app;
+pub(crate) mod app;
 mod bridge;
 mod cli;
 mod cliptext;
@@ -84,22 +84,42 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
 
     let fullscreen = opts.fullscreen || (opts.width.is_none() && cfg.display.screen_mode == ScreenMode::Fullscreen);
     let (width, height) = desktop_size(&opts, &cfg, fullscreen, app.output_pixels());
-    let settings = build_settings(&opts, file.as_ref(), width, height).map_err(|e| format!("settings: {e}"))?;
+    let mut settings = build_settings(&opts, file.as_ref(), width, height).map_err(|e| format!("settings: {e}"))?;
     let host = settings.server_hostname().unwrap_or_default();
     if host.is_empty() {
         return Err("no remote computer given (full address or /v:)".into());
     }
-    if cfg.display.use_multimon || opts.multimon || opts.span || cfg.display.span {
-        eprintln!("note: multi-monitor and span come in a later version; using one window");
+    let multi = cfg.display.use_multimon || opts.multimon;
+    let span = cfg.display.span || opts.span;
+    let mut size = (width, height);
+    if multi || span {
+        match plan(&app, fullscreen, span, &cfg.display.selected_monitors) {
+            Ok(p) => {
+                settings.set_layout(&p.layout).map_err(|e| format!("monitor layout: {e}"))?;
+                size = (p.layout.desktop_width as u32, p.layout.desktop_height as u32);
+                eprintln!("{} across {} monitors", if span { "spanning" } else { "multi-monitor" }, p.layout.outputs.len());
+                app.plan = Some(p);
+            }
+            Err(why) => eprintln!("note: {why}; using one window"),
+        }
     }
     let shown = prompt::clean(&host, false);
-    eprintln!("connecting to {shown} ({width}x{height}{})", if fullscreen { ", fullscreen" } else { "" });
+    eprintln!("connecting to {shown} ({}x{}{})", size.0, size.1, if fullscreen { ", fullscreen" } else { "" });
     // The cleaned name: the host comes from a possibly untrusted file, and the title is
     // shown by the compositor and our own title bar.
     app.title = format!("{shown} - Remote Desktop Connection");
     app.host = shown.clone();
     app.bar_enabled = cfg.display.connection_bar;
-    app.dynamic_resolution = cfg.display.dynamic_resolution && !cfg.display.smart_sizing;
+    // The layout fixes each monitor's size; resizing to one window would undo it.
+    // A window the compositor doesn't size stays within 85% of the (primary) screen,
+    // so leaving fullscreen leaves its title bar reachable.
+    let outs = app.outputs();
+    let screen = app.plan.as_ref().map_or_else(|| outputs::primary(&outs), |p| p.primary);
+    app.screen_max = outs.iter().find(|o| o.info.id == screen).map(|o| {
+        let k = 0.85;
+        ((o.info.logical_width as f64 * k) as u32, (o.info.logical_height as f64 * k) as u32)
+    });
+    app.dynamic_resolution = cfg.display.dynamic_resolution && !cfg.display.smart_sizing && app.plan.is_none();
     app.bar_pinned = cfg.display.pin_connection_bar;
     app.start_fullscreen = fullscreen;
 
@@ -144,6 +164,33 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
             ExitCode::from(1)
         }
     })
+}
+
+/// The monitor layout for `use multimon` / `span monitors`: the local outputs (only the
+/// `selected` IDs, if any, as `/l` lists them), one RDP monitor each or one spanning
+/// them. Needs fullscreen and the GPU renderer (the extra windows draw only through it).
+/// The error says why the session uses one window instead.
+fn plan(app: &App, fullscreen: bool, span: bool, selected: &[u32]) -> Result<app::multi::Plan, String> {
+    if !fullscreen {
+        return Err("multi-monitor needs fullscreen".into());
+    }
+    if std::env::var("RUSTYTSC_RENDERER").is_ok_and(|v| v == "shm") {
+        return Err("multi-monitor needs the GPU renderer".into());
+    }
+    let outs = app.outputs();
+    let infos: Vec<layout::Output> = outs.iter().map(|o| o.info.clone()).collect();
+    let primary = outputs::primary(&outs);
+    let mode = if span {
+        layout::Mode::Span { selected: selected.to_vec() }
+    } else {
+        layout::Mode::Multimon { selected: selected.to_vec() }
+    };
+    let layout = layout::build(&infos, primary, &mode).map_err(|e| e.to_string())?;
+    // `build` may pick another primary if ours isn't selected.
+    let primary = layout.monitors.iter().find(|m| m.primary).map_or(primary, |m| m.output_id);
+    let primary = if layout.outputs.iter().any(|p| p.output_id == primary) { primary } else { layout.outputs[0].output_id };
+    let outputs = outs.into_iter().filter(|o| layout.outputs.iter().any(|p| p.output_id == o.info.id)).map(|o| (o.info.id, o.wl)).collect();
+    Ok(app::multi::Plan { layout, primary, outputs })
 }
 
 /// Desktop size in pixels: the output's size when fullscreen, else `/w`/`/h`, the file's

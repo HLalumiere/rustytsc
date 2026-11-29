@@ -62,12 +62,15 @@ use crate::render::Renderer;
 mod clip;
 mod bar;
 mod frame;
+pub mod multi;
 mod overlay;
 mod resize;
 
 /// evdev codes used for local shortcuts and pointer buttons.
 const KEY_ENTER: u32 = 28;
 const KEY_F12: u32 = 88;
+const KEY_PAGEUP: u32 = 104;
+const KEY_PAGEDOWN: u32 = 109;
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
 const BTN_MIDDLE: u32 = 0x112;
@@ -113,6 +116,11 @@ struct Win {
     retry_pending: bool,
     /// Frames committed so far (for the statistics overlay).
     presented: u64,
+    /// The part of the desktop this window shows; `None` is all of it (a normal window).
+    /// In multi-monitor fullscreen, each window shows its monitor's area.
+    view: Option<Rect>,
+    /// Desktop damage not drawn into this window yet.
+    damage: Vec<Rect>,
     /// Regions to report with the next commit.
     commit_damage: Vec<Rect>,
 }
@@ -138,6 +146,14 @@ pub struct App {
     /// Try EGL/GLES presentation (off with RUSTYTSC_RENDERER=shm or after a failure).
     use_gl: bool,
     win: Option<Win>,
+    /// Fullscreen windows on the other monitors (multi-monitor fullscreen).
+    extras: Vec<Win>,
+    /// Logical size a window the compositor doesn't size may take: 85% of the screen.
+    pub screen_max: Option<(u32, u32)>,
+    /// The remote monitor a windowed multi-monitor session shows (`None`: the primary).
+    shown_monitor: Option<u32>,
+    /// The monitor layout, when the session spans several monitors.
+    pub plan: Option<multi::Plan>,
     /// Connection bar, while fullscreen.
     bar: Option<bar::Bar>,
     /// Show the bar in fullscreen (`displayconnectionbar`).
@@ -222,6 +238,10 @@ impl App {
             use_gl: std::env::var("RUSTYTSC_RENDERER").map_or(true, |v| v != "shm"),
             win: None,
             overlay: None,
+            extras: Vec::new(),
+            plan: None,
+            screen_max: None,
+            shown_monitor: None,
             bar: None,
             dynamic_resolution: true,
             resize_timer: None,
@@ -300,6 +320,19 @@ impl App {
         if self.win.is_some() {
             return;
         }
+        // In multi-monitor fullscreen the main window goes on the primary monitor.
+        let on = self.plan.as_ref().and_then(|p| p.output(p.primary)).cloned();
+        let mut win = self.new_win(qh, self.start_fullscreen.then_some(on.as_ref()));
+        if self.start_fullscreen {
+            win.view = self.plan.as_ref().and_then(|p| p.rect(p.primary));
+        }
+        self.win = Some(win);
+    }
+
+    /// A new toplevel with its viewport and fractional scale, fullscreen on the given
+    /// output (`Some(None)`: wherever the compositor likes) or windowed (`None`).
+    /// Committed; it maps on its first configure, when the first buffer is attached.
+    fn new_win(&self, qh: &QueueHandle<Self>, fullscreen: Option<Option<&wl_output::WlOutput>>) -> Win {
         let surface = self.compositor.create_surface(qh);
         let viewport = self.viewporter.as_ref().and_then(|v| v.get().ok()).map(|v| v.get_viewport(&surface, qh, ()));
         let fractional = self
@@ -310,11 +343,11 @@ impl App {
         let window = self.xdg_shell.create_window(surface, WindowDecorations::RequestServer, qh);
         window.set_title(self.title.clone());
         window.set_app_id("io.github.hlalumiere.rustytsc");
-        if self.start_fullscreen {
-            window.set_fullscreen(None);
+        if let Some(output) = fullscreen {
+            window.set_fullscreen(output);
         }
         window.commit();
-        self.win = Some(Win {
+        Win {
             gl: None,
             frame: None,
             frame_failed: false,
@@ -325,14 +358,16 @@ impl App {
             suggested: None,
             size: (0, 0),
             configured: false,
-            fullscreen: self.start_fullscreen,
+            fullscreen: fullscreen.is_some(),
             frame_pending: false,
             bufs: Vec::new(),
             buf_size: (0, 0),
             commit_damage: Vec::new(),
             retry_pending: false,
             presented: 0,
-        });
+            view: None,
+            damage: Vec::new(),
+        }
     }
 
     /// Recompute the surface size: the compositor's suggestion if it made one, else the
@@ -343,16 +378,10 @@ impl App {
             let d = self.shared.desktop();
             (d.width, d.height)
         };
-        let Some(win) = self.win.as_mut() else { return };
-        match &win.viewport {
-            Some(vp) => {
-                let natural = ((dw as f64 / win.scale).round() as u32, (dh as f64 / win.scale).round() as u32);
-                win.size = win.suggested.unwrap_or(natural);
-                if win.size.0 > 0 && win.size.1 > 0 {
-                    vp.set_destination(win.size.0 as i32, win.size.1 as i32);
-                }
-            }
-            None => win.size = (dw, dh),
+        // Only a window the compositor doesn't size is limited (fullscreen ones get a size).
+        let max = self.screen_max;
+        for win in self.win.iter_mut().chain(self.extras.iter_mut()) {
+            size_win(win, dw, dh, max);
         }
     }
 
@@ -360,19 +389,34 @@ impl App {
     /// while one is outstanding this only records damage, and the callback draws again.
     /// If every buffer is still held by the compositor, a short timer retries.
     fn present(&mut self, qh: &QueueHandle<Self>) {
+        self.shared.paint_queued.store(false, Ordering::Release);
+        // Every window needs the new damage; each draws it when its frame is due.
+        let fresh = self.shared.desktop().take_damage();
+        for win in self.win.iter_mut().chain(self.extras.iter_mut()) {
+            for r in &fresh {
+                add_damage(&mut win.damage, *r);
+            }
+        }
+        self.present_main(qh);
+        for i in 0..self.extras.len() {
+            self.present_extra(i, qh);
+        }
+    }
+
+    /// Draw the main window: its damage, scaled from its view to its size.
+    fn present_main(&mut self, qh: &QueueHandle<Self>) {
         let Self { win, pool, shared, conn, use_gl, loop_handle, .. } = self;
         let Some(win) = win.as_mut() else { return };
         if !win.configured || win.frame_pending {
             return;
         }
-        shared.paint_queued.store(false, Ordering::Release);
-        let mut desk = shared.desktop();
+        let desk = shared.desktop();
         let (w, h) = (desk.width, desk.height);
         if w == 0 || h == 0 {
             return;
         }
         let full = Rect { x: 0, y: 0, width: w as i32, height: h as i32 };
-        let mut damage = desk.take_damage();
+        let mut damage = std::mem::take(&mut win.damage);
         if win.buf_size != (w, h) {
             win.bufs.clear();
             win.buf_size = (w, h);
@@ -411,7 +455,7 @@ impl App {
                 }
                 let surface = win.window.wl_surface();
                 surface.frame(qh, surface.clone());
-                match r.present(&desk, &damage, out) {
+                match r.present(&desk, &damage, win.view.unwrap_or(full), out) {
                     Ok(()) => {
                         win.frame_pending = true;
                         win.presented += 1;
@@ -548,13 +592,17 @@ impl App {
 
     /// Surface-local logical coordinates to framebuffer pixels (the surface may be
     /// scaled), clamped to the desktop.
-    fn to_desktop(&self, (x, y): (f64, f64)) -> (i32, i32) {
+    fn to_desktop(&self, surface: &wl_surface::WlSurface, (x, y): (f64, f64)) -> (i32, i32) {
         let d = self.shared.desktop();
         let (dw, dh) = (d.width as f64, d.height as f64);
-        let Some(win) = &self.win else { return (0, 0) };
+        let win = self.win.iter().chain(self.extras.iter()).find(|w| w.window.wl_surface() == surface);
+        let Some(win) = win.or(self.win.as_ref()) else { return (0, 0) };
+        // The window shows its view (all of the desktop, or one monitor's area) scaled to
+        // its size.
+        let v = win.view.unwrap_or(Rect { x: 0, y: 0, width: dw as i32, height: dh as i32 });
         let (sw, sh) = (win.size.0.max(1) as f64, win.size.1.max(1) as f64);
-        let cx = (x * dw / sw).floor().clamp(0.0, (dw - 1.0).max(0.0));
-        let cy = (y * dh / sh).floor().clamp(0.0, (dh - 1.0).max(0.0));
+        let cx = (v.x as f64 + x * v.width as f64 / sw).floor().clamp(0.0, (dw - 1.0).max(0.0));
+        let cy = (v.y as f64 + y * v.height as f64 / sh).floor().clamp(0.0, (dh - 1.0).max(0.0));
         (cx as i32, cy as i32)
     }
 
@@ -582,6 +630,13 @@ impl App {
             self.swallowed.insert(evdev);
             self.toggle_overlay();
             self.draw_bar(); // its statistics button shows whether the overlay is open
+            return;
+        }
+        if down && self.mods.ctrl && self.mods.alt && (evdev == KEY_PAGEUP || evdev == KEY_PAGEDOWN) && self.plan.is_some() {
+            // Windowed multi-monitor: step through the remote monitors.
+            self.swallowed.insert(evdev);
+            let qh = self.qh();
+            self.switch_monitor(if evdev == KEY_PAGEDOWN { 1 } else { -1 }, &qh);
             return;
         }
         if self.swallowed.contains(&evdev) {
@@ -619,7 +674,9 @@ impl App {
             if win.fullscreen {
                 win.window.unset_fullscreen();
             } else {
-                win.window.set_fullscreen(None);
+                // In multi-monitor mode, fullscreen starts on the primary monitor.
+                let on = self.plan.as_ref().and_then(|p| p.output(p.primary));
+                win.window.set_fullscreen(on);
             }
         }
     }
@@ -644,8 +701,9 @@ impl CompositorHandler for App {
     fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
 
     /// The compositor showed the last frame: draw again if more damage arrived meanwhile.
-    fn frame(&mut self, _: &Connection, qh: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
-        if let Some(win) = self.win.as_mut() {
+    fn frame(&mut self, _: &Connection, qh: &QueueHandle<Self>, surface: &wl_surface::WlSurface, _: u32) {
+        let win = self.win.iter_mut().chain(self.extras.iter_mut()).find(|w| w.window.wl_surface() == surface);
+        if let Some(win) = win {
             win.frame_pending = false;
         }
         self.present(qh);
@@ -667,13 +725,20 @@ impl WindowHandler for App {
     }
 
     /// Track fullscreen state and size, then draw (the first configure maps the window).
-    fn configure(&mut self, _: &Connection, qh: &QueueHandle<Self>, _: &Window, c: WindowConfigure, _: u32) {
+    fn configure(&mut self, _: &Connection, qh: &QueueHandle<Self>, window: &Window, c: WindowConfigure, _: u32) {
+        if let Some(i) = self.extras.iter().position(|w| w.window.wl_surface() == window.wl_surface()) {
+            self.extra_configure(i, &c, qh);
+            return;
+        }
         // Shows or hides our own decorations; the suggestion is then for the content.
         let suggested = self.frame_configure(&c);
         let Some(win) = self.win.as_mut() else { return };
         win.fullscreen = c.is_fullscreen();
         win.suggested = suggested;
         let first = !win.configured;
+        // A configure (for example leaving fullscreen) can come with the compositor dropping
+        // the frame callback we wait for; never stay blocked on it.
+        win.frame_pending = false;
         win.configured = true;
         self.apply_size();
         self.frame_place();
@@ -694,6 +759,8 @@ impl WindowHandler for App {
         self.update_bar();
         // And the desktop follows the window, once it settles.
         self.follow_window_size();
+        // Multi-monitor: one window per monitor while fullscreen, one window otherwise.
+        self.sync_extras(qh);
     }
 }
 
@@ -798,7 +865,7 @@ impl PointerHandler for App {
             if matches!(e.kind, PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. }) {
                 self.bar_reveal_check(e);
             }
-            let (x, y) = self.to_desktop(e.position);
+            let (x, y) = self.to_desktop(&e.surface, e.position);
             match e.kind {
                 PointerEventKind::Enter { serial } => {
                     self.pointer_serial = Some(serial);
@@ -901,12 +968,13 @@ impl Dispatch<WpFractionalScaleV1, wl_surface::WlSurface> for App {
         app: &mut Self,
         _: &WpFractionalScaleV1,
         ev: wp_fractional_scale_v1::Event,
-        _: &wl_surface::WlSurface,
+        surface: &wl_surface::WlSurface,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         if let wp_fractional_scale_v1::Event::PreferredScale { scale } = ev {
-            if let Some(win) = app.win.as_mut() {
+            let win = app.win.iter_mut().chain(app.extras.iter_mut()).find(|w| w.window.wl_surface() == surface);
+            if let Some(win) = win {
                 win.scale = scale.max(1) as f64 / 120.0;
             }
             app.apply_size();
@@ -932,3 +1000,47 @@ delegate_xdg_window!(App);
 delegate_registry!(App);
 delegate_simple!(App, WpViewporter, 1);
 delegate_simple!(App, WpFractionalScaleManagerV1, 1);
+
+/// Size one window: the compositor's suggestion if it made one, else its view of the
+/// desktop (all of it, `dw`×`dh`, unless it shows one monitor's area) at 1:1 device
+/// pixels, shrunk (keeping its shape) to fit `max` (logical) if given, so a window that
+/// leaves fullscreen keeps its title bar on screen. Without a viewport the surface can
+/// only be the buffer size.
+fn size_win(win: &mut Win, dw: u32, dh: u32, max: Option<(u32, u32)>) {
+    let (vw, vh) = win.view.map_or((dw, dh), |v| (v.width.max(1) as u32, v.height.max(1) as u32));
+    match &win.viewport {
+        Some(vp) => {
+            let natural = fit(((vw as f64 / win.scale).round() as u32, (vh as f64 / win.scale).round() as u32), max);
+            win.size = win.suggested.unwrap_or(natural);
+            if win.size.0 > 0 && win.size.1 > 0 {
+                vp.set_destination(win.size.0 as i32, win.size.1 as i32);
+            }
+        }
+        None => win.size = (dw, dh),
+    }
+}
+
+/// `size` scaled down, keeping its shape, to fit within `max`; unchanged if it fits or
+/// there is no limit.
+fn fit(size: (u32, u32), max: Option<(u32, u32)>) -> (u32, u32) {
+    let Some((mw, mh)) = max.filter(|&(w, h)| w > 0 && h > 0) else { return size };
+    let (w, h) = (size.0.max(1) as f64, size.1.max(1) as f64);
+    let k = (mw as f64 / w).min(mh as f64 / h);
+    if k >= 1.0 {
+        return size;
+    }
+    (((w * k).round() as u32).max(1), ((h * k).round() as u32).max(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fit;
+
+    #[test]
+    fn windows_fit_the_screen() {
+        assert_eq!(fit((1600, 900), Some((2176, 1224))), (1600, 900));
+        assert_eq!(fit((2560, 1440), Some((2176, 1224))), (2176, 1224));
+        assert_eq!(fit((4480, 1440), Some((2176, 1224))), (2176, 699));
+        assert_eq!(fit((4480, 1440), None), (4480, 1440));
+    }
+}

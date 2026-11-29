@@ -72,6 +72,8 @@ pub struct Renderer {
     size: (u32, u32),
     /// EGL surface size: the window in device pixels.
     out: (u32, u32),
+    /// The desktop region the texture holds.
+    src: Rect,
     /// Mipmaps are kept up to date (the output is smaller than the desktop).
     mipmaps: bool,
 }
@@ -132,6 +134,7 @@ impl Renderer {
             size: (0, 0),
             out: (width, height),
             mipmaps: false,
+            src: Rect { x: 0, y: 0, width: 0, height: 0 },
         })
     }
 
@@ -149,8 +152,15 @@ impl Renderer {
     /// change), draw it scaled to `out` (the window in device pixels; the surface is
     /// resized to it first), and swap. The caller requests the frame callback first,
     /// since the swap commits the surface.
-    pub fn present(&mut self, desk: &Desktop, damage: &[Rect], out: (u32, u32)) -> Result<(), String> {
-        let (w, h) = (desk.width, desk.height);
+    pub fn present(&mut self, desk: &Desktop, damage: &[Rect], src: Rect, out: (u32, u32)) -> Result<(), String> {
+        // `src` is the part of the desktop this surface shows (all of it for a window,
+        // one monitor's area for a fullscreen output), clipped to the desktop.
+        let src = clip_rect(src, desk.width, desk.height);
+        // Each window has its own context (several in multi-monitor mode).
+        self.egl
+            .make_current(self.display, Some(self.surface), Some(self.surface), Some(self.context))
+            .map_err(|e| format!("eglMakeCurrent: {e}"))?;
+        let (w, h) = (src.width.max(1) as u32, src.height.max(1) as u32);
         let out = (out.0.max(1), out.1.max(1));
         if out != self.out {
             if let Some(win) = &self.window {
@@ -158,12 +168,13 @@ impl Renderer {
             }
             self.out = out;
         }
+        let at = |x: i32, y: i32| (y as usize * desk.width as usize + x as usize) * 4;
         let gl = &self.gl;
         unsafe {
             gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
-            gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, w as i32);
-            if self.size != (w, h) {
+            gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, desk.width as i32);
+            if self.size != (w, h) || self.src != src {
                 gl.tex_image_2d(
                     glow::TEXTURE_2D,
                     0,
@@ -173,22 +184,28 @@ impl Renderer {
                     0,
                     glow::RGBA,
                     glow::UNSIGNED_BYTE,
-                    Some(&desk.pixels),
+                    Some(&desk.pixels[at(src.x, src.y)..]),
                 );
                 self.size = (w, h);
+                self.src = src;
             } else {
                 for r in damage {
-                    let start = (r.y as usize * w as usize + r.x as usize) * 4;
+                    // The part of the damage inside `src`, in texture coordinates.
+                    let (x0, y0) = (r.x.max(src.x), r.y.max(src.y));
+                    let (x1, y1) = ((r.x + r.width).min(src.x + src.width), (r.y + r.height).min(src.y + src.height));
+                    if x1 <= x0 || y1 <= y0 {
+                        continue;
+                    }
                     gl.tex_sub_image_2d(
                         glow::TEXTURE_2D,
                         0,
-                        r.x,
-                        r.y,
-                        r.width,
-                        r.height,
+                        x0 - src.x,
+                        y0 - src.y,
+                        x1 - x0,
+                        y1 - y0,
                         glow::RGBA,
                         glow::UNSIGNED_BYTE,
-                        glow::PixelUnpackData::Slice(&desk.pixels[start..]),
+                        glow::PixelUnpackData::Slice(&desk.pixels[at(x0, y0)..]),
                     );
                 }
             }
@@ -260,5 +277,25 @@ impl Drop for Renderer {
         let _ = self.egl.destroy_surface(self.display, self.surface);
         let _ = self.egl.destroy_context(self.display, self.context);
         self.window.take();
+    }
+}
+
+/// `r` clipped to a `w`×`h` desktop (empty rectangles stay empty, at the origin).
+fn clip_rect(r: Rect, w: u32, h: u32) -> Rect {
+    let (x0, y0) = (r.x.clamp(0, w as i32), r.y.clamp(0, h as i32));
+    let (x1, y1) = ((r.x + r.width).clamp(x0, w as i32), (r.y + r.height).clamp(y0, h as i32));
+    Rect { x: x0, y: y0, width: x1 - x0, height: y1 - y0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clip_keeps_regions_inside() {
+        let r = |x, y, width, height| Rect { x, y, width, height };
+        assert_eq!(clip_rect(r(0, 0, 100, 50), 80, 40), r(0, 0, 80, 40));
+        assert_eq!(clip_rect(r(-10, 5, 30, 10), 80, 40), r(0, 5, 20, 10));
+        assert_eq!(clip_rect(r(90, 50, 10, 10), 80, 40), r(80, 40, 0, 0));
     }
 }
