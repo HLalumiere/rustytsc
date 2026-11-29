@@ -4,6 +4,7 @@ Live dashboard: https://claude.ai/artifact/JcJ2NCDY4DX95hNCzr5acA
 
 ## Done (M0)
 - Plan approved: [PLAN.md](PLAN.md).
+- License: dual `MIT OR Apache-2.0` (`LICENSE-MIT`, `LICENSE-APACHE`), set once in the workspace `Cargo.toml`.
 - Repo root is `D:\Code\mstsc-linux` (`origin` = `https://github.com/HLalumiere/mstsc-linux.git`, branch `main`).
 - WSL2 Ubuntu 24.04 dev environment: `scripts/setup-wsl.sh` installs Rust 1.100, cmake and all build dependencies. `scripts/cargo.sh` runs cargo with the target dir on the Linux filesystem.
 - `crates/rdpfile`: lossless .rdp reader/writer (UTF-16LE/UTF-8/Latin-1, BOM, CRLF/LF, unknown keys, duplicates where the last one wins), a table of known keys, and the typed `RdpConfig` with mstsc defaults.
@@ -27,7 +28,7 @@ Live dashboard: https://claude.ai/artifact/JcJ2NCDY4DX95hNCzr5acA
 - MS-RDPEMSC (mouse cursor channel): FreeRDP only implements the server side, so we'll need our own client DVC plugin.
 - Signed .rdp verification: the signed scope is parsed, but the PKCS#7 signature isn't checked yet.
 - Pointer (cursor shape) callbacks, gateway messages, smartcard choice and the AAD access-token callback aren't wired into `Handler` yet.
-- LICENSE isn't chosen yet. Crates are marked `publish = false` until it is.
+- Crates stay `publish = false`: the short names (`layout`, `freerdp`) are taken or too generic for crates.io, so publishing waits for a naming pass.
 
 ## Next steps (M1)
 1. `mstsc-session` binary: Wayland connection, a single xdg_toplevel, wl_shm presentation of `Frame`s (EGL comes next), keyboard via xkbcommon to scancodes, mouse.

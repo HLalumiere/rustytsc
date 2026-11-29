@@ -80,7 +80,7 @@ The empty clone of `https://github.com/HLalumiere/mstsc-linux.git` sits at `D:\C
 - **M3 — Acceleration:** Stage B with VA-API zero-copy AVC444, GPU compositing, frame pacing and latency tuning, relative mouse.
 - **M4 — Redirection:** PipeWire audio in and out, rich clipboard and files, drives, printers, smartcard, USB, cameras, touch and pen.
 - **M5 — Enterprise:** RD Gateway, Kerberos/KDC proxy, AAD, RemoteApp, signed .rdp, libsecret, auto-reconnect.
-- **M6 — App and packaging:** GTK4 dialog matching mstsc's tabs (General/Display/Local Resources/Experience/Advanced), Save As .rdp, Flatpak (the main target, since it bundles FreeRDP) plus deb/rpm, CI.
+- **M6 — App and packaging:** GTK4 dialog matching mstsc's tabs (General/Display/Local Resources/Experience/Advanced), Save As .rdp, Flatpak (the main target, since it bundles FreeRDP) plus deb/rpm, CI. Licensing for releases: bundle an LGPL-only FFmpeg (no `--enable-gpl`; we only decode), keep LGPL libraries dynamically linked, and ship a third-party notices file (FreeRDP/OpenSSL Apache NOTICEs, `cargo-about` output for Rust crates, LGPL texts plus source for bundled libraries).
 
 ## Verification
 - Unit tests: `cargo test` for `rdpfile` (parse, round-trip byte equality, signature checks) and `layout` (mixed scales, gaps, negative coordinates, portrait outputs, selectedmonitors subsets).
