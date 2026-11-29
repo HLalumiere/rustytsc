@@ -152,6 +152,7 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let mut target = None;
     let (mut accept_cert, mut seconds, mut out, mut size) = (false, 8u64, "desktop.ppm".to_string(), None);
+    let mut trusted_file = false;
     let mut monitors_arg: Option<Vec<VMon>> = None;
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -162,6 +163,8 @@ fn main() {
                 monitors_arg = Some(s.split(',').map(parse_vmon).collect());
             }
             "--accept-cert" => accept_cert = true,
+            // Apply the file's redirections as written (only for files you made yourself).
+            "--trusted-file" => trusted_file = true,
             "--seconds" => seconds = args.next().and_then(|s| s.parse().ok()).expect("--seconds N"),
             "--out" => out = args.next().expect("--out FILE"),
             "--size" => size = Some(parse_size(&args.next().expect("--size WxH"))),
@@ -176,7 +179,14 @@ fn main() {
     let mut display = rdpfile::RdpConfig::default().display;
     if target.ends_with(".rdp") {
         let file = rdpfile::RdpFile::read(&target).expect("read .rdp file");
-        settings.apply_rdp_file(&file).expect("apply .rdp file");
+        eprintln!("{}", rdpfile::trust::assess(&file));
+        let trust = if trusted_file {
+            freerdp::FileTrust::Trusted
+        } else {
+            eprintln!("untrusted file: redirections off (pass --trusted-file to apply them)");
+            freerdp::FileTrust::Untrusted { allow: &[] }
+        };
+        settings.apply_rdp_file(&file, trust).expect("apply .rdp file");
         display = file.config().display;
     } else {
         let addr = rdpfile::Address::parse(&target, 3389).expect("bad address");

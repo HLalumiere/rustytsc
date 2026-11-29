@@ -18,7 +18,7 @@ mod settings;
 pub use error::Error;
 pub use handler::*;
 pub use session::{InputEvent, MouseButton, Session, SessionHandle};
-pub use settings::{Settings, SettingsRef};
+pub use settings::{FileTrust, Settings, SettingsRef};
 
 pub use freerdp_sys as sys;
 

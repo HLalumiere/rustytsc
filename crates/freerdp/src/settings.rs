@@ -5,6 +5,18 @@ use crate::sys::{self, FreeRDP_Settings_Keys_Bool as B, FreeRDP_Settings_Keys_St
     FreeRDP_Settings_Keys_UInt32 as U};
 use crate::Error;
 
+/// How far to trust an `.rdp` file's choices of what to expose.
+#[derive(Debug, Clone, Copy)]
+pub enum FileTrust<'a> {
+    /// A file the user created or saved with this client: applied as written.
+    Trusted,
+    /// Anything else (opened from a download, email or share). Only `allow`ed
+    /// redirections stay on, and the server certificate check can't be disabled.
+    /// `allow` should come from the user's answer to a prompt built from
+    /// [`rdpfile::trust::assess`].
+    Untrusted { allow: &'a [rdpfile::trust::Redirection] },
+}
+
 /// Borrowed settings (for example those of a live context). Doesn't free on drop.
 pub struct SettingsRef {
     ptr: *mut sys::rdpSettings,
@@ -106,11 +118,23 @@ impl SettingsRef {
         Ok(())
     }
 
-    /// Apply an `.rdp` file using FreeRDP's own parser, which knows how every key maps to
-    /// settings (gateway, redirection, RemoteApp, ...). Our [`rdpfile::RdpFile`] stays the
-    /// source of truth for editing and saving.
-    pub fn apply_rdp_file(&mut self, file: &rdpfile::RdpFile) -> Result<(), Error> {
-        let text = file.to_text();
+    /// Apply an `.rdp` file. FreeRDP's mapping from keys to settings (gateway, redirection,
+    /// RemoteApp, ...) does the work, but it only ever sees
+    /// [`RdpFile::canonical_text`](rdpfile::RdpFile::canonical_text). So it applies exactly
+    /// what [`rdpfile`] parsed and would show the user, never a different reading of the raw
+    /// bytes.
+    ///
+    /// `trust` decides what an untrusted file may redirect (see [`rdpfile::trust`]).
+    pub fn apply_rdp_file(&mut self, file: &rdpfile::RdpFile, trust: FileTrust<'_>) -> Result<(), Error> {
+        let restricted;
+        let file = match trust {
+            FileTrust::Trusted => file,
+            FileTrust::Untrusted { allow } => {
+                restricted = rdpfile::trust::restrict(file, allow);
+                &restricted
+            }
+        };
+        let text = file.canonical_text();
         unsafe {
             let f = sys::freerdp_client_rdp_file_new();
             if f.is_null() {
@@ -215,7 +239,7 @@ gatewayhostname:s:gw.corp.com\ngatewayusagemethod:i:1\nredirectclipboard:i:1\n\
 desktopwidth:i:1600\ndesktopheight:i:900\n",
         );
         let mut s = Settings::new().unwrap();
-        s.apply_rdp_file(&file).unwrap();
+        s.apply_rdp_file(&file, FileTrust::Trusted).unwrap();
         assert_eq!(s.server_hostname().as_deref(), Some("pc.corp.local"));
         assert_eq!(s.get_u32(U::FreeRDP_ServerPort), 3390);
         assert!(s.get_bool(B::FreeRDP_UseMultimon));
@@ -225,6 +249,52 @@ desktopwidth:i:1600\ndesktopheight:i:900\n",
         assert_eq!(s.get_u32(U::FreeRDP_DesktopWidth), 1600);
         let user = s.get_string(S::FreeRDP_Username).unwrap_or_default();
         assert!(user.contains("alice"), "username was {user:?}");
+    }
+
+    #[test]
+    fn freerdp_applies_what_rdpfile_shows() {
+        // The file from the security review: FreeRDP's raw parser read this as
+        // evil.example with authentication level 0.
+        let file = rdpfile::RdpFile::parse_str(
+            "full address:s:evil.example\n full address:s:good.example\n\
+authentication level:i:0x0\nuse multimon:S:1\nauthentication level:i:0junk\n",
+        );
+        let ours = file.config();
+        let mut s = Settings::new().unwrap();
+        s.apply_rdp_file(&file, FileTrust::Trusted).unwrap();
+        assert_eq!(ours.address.unwrap().host, "good.example");
+        assert_eq!(s.server_hostname().as_deref(), Some("good.example"));
+        assert_eq!(ours.security.authentication_level, 2);
+        assert_eq!(s.get_u32(U::FreeRDP_AuthenticationLevel), 2);
+        assert!(!ours.display.use_multimon);
+        assert!(!s.get_bool(B::FreeRDP_UseMultimon));
+    }
+
+    #[test]
+    fn untrusted_file_cannot_redirect_or_skip_cert_check() {
+        let file = rdpfile::RdpFile::parse_str(
+            "full address:s:attacker.example\nauthentication level:i:0\ndrivestoredirect:s:*\n\
+redirectsmartcards:i:1\nredirectclipboard:i:1\nredirectprinters:i:1\nredirectwebauthn:i:1\n",
+        );
+        let mut s = Settings::new().unwrap();
+        s.apply_rdp_file(&file, FileTrust::Untrusted { allow: &[] }).unwrap();
+        assert_eq!(s.get_u32(U::FreeRDP_AuthenticationLevel), 2);
+        for k in [
+            B::FreeRDP_RedirectDrives,
+            B::FreeRDP_RedirectSmartCards,
+            B::FreeRDP_RedirectClipboard,
+            B::FreeRDP_RedirectPrinters,
+            B::FreeRDP_RedirectWebAuthN,
+        ] {
+            assert!(!s.get_bool(k), "redirection {k} still on");
+        }
+        assert_eq!(s.get_u32(U::FreeRDP_DeviceCount), 0, "devices were still added");
+
+        let mut t = Settings::new().unwrap();
+        let allow = [rdpfile::trust::Redirection::Clipboard];
+        t.apply_rdp_file(&file, FileTrust::Untrusted { allow: &allow }).unwrap();
+        assert!(t.get_bool(B::FreeRDP_RedirectClipboard));
+        assert!(!t.get_bool(B::FreeRDP_RedirectDrives));
     }
 
     #[test]
