@@ -182,7 +182,6 @@ struct Span {
     len: i32,
     px: i32,
     cross_start: i32,
-    cross_len: i32,
     scale: f64,
 }
 
@@ -190,12 +189,12 @@ fn spans(outputs: &[&Output], vertical: bool) -> Vec<Span> {
     outputs
         .iter()
         .map(|o| {
-            let (s, l, p, cs, cl) = if vertical {
-                (o.logical_y, o.logical_height, o.pixel_height, o.logical_x, o.logical_width)
+            let (s, l, p, cs) = if vertical {
+                (o.logical_y, o.logical_height, o.pixel_height, o.logical_x)
             } else {
-                (o.logical_x, o.logical_width, o.pixel_width, o.logical_y, o.logical_height)
+                (o.logical_x, o.logical_width, o.pixel_width, o.logical_y)
             };
-            Span { id: o.id, start: s, len: l, px: p, cross_start: cs, cross_len: cl, scale: o.scale }
+            Span { id: o.id, start: s, len: l, px: p, cross_start: cs, scale: o.scale }
         })
         .collect()
 }

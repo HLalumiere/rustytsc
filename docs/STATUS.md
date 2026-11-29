@@ -21,7 +21,9 @@ Live dashboard: https://claude.ai/artifact/JcJ2NCDY4DX95hNCzr5acA
 - **First real connection (2026-11-29):** a Windows 11 host on the LAN (`192.168.0.104`), from WSL, using a user-supplied `.rdp` file (kept untracked; root-level `*.rdp` files are git-ignored). TLS with a self-signed certificate (accepted for that session), NLA via NTLM, all channels loaded (GFX, disp, rdpsnd, rdpdr with smartcard and printer, rdpewa), a 2560×1440 desktop captured correctly after 55 frame updates, and a clean local disconnect.
   `bash scripts/cargo.sh run -p freerdp --example connect -- file.rdp --accept-cert --out local/desktop.ppm`
 - **Multi-monitor over the wire:** for a `use multimon` file (or `--monitors WxH,...`), the example builds virtual outputs, runs them through `layout::build` and sends the result with `Settings::set_layout`. With the same host and two 2560×1440 monitors (`selectedmonitors:s:0,1`), the server returned a 5120×1440 desktop with a taskbar on each monitor (true multimon, not a stretched span).
-- 32 tests passing (`bash scripts/cargo.sh test --workspace`).
+- **Mixed resolutions and scales, verified on the same host:** `--monitors 2560x1440,1920x1080@1.25+2560+576` (`WxH[@scale][+X+Y]`, logical coordinates as Wayland reports them) sent monitor 1 bottom-aligned at (2560,360) on a 4480×1440 desktop. Windows drew its taskbar at 60 px against 48 px on monitor 0, so the 125% per-monitor scale was applied.
+  - Two bugs found and fixed along the way. `layout` pushed offset monitors to the top/left edge; now start/end/centre alignment is kept, with a randomized no-overlap test. `set_layout` never set `HasMonitorAttributes`, so FreeRDP left out TS_UD_CS_MONITOR_EX and the per-monitor scales never reached the server.
+- 38 tests passing (`bash scripts/cargo.sh test --workspace`).
 
 ## Not verified yet
 - Kerberos against a real KDC: from WSL, DNS can't find the `ecsdomain.com` KDC. It needs a host-name target plus krb5.conf or DNS SRV records.
