@@ -83,9 +83,6 @@ Verification: a 5-minute music clip and system sounds with no audible crackle on
 - CLI mirrors mstsc: `rustytsc [file.rdp] [/v:host[:port]] [/g:gw] [/admin] [/f] [/w: /h:] [/public] [/span] [/multimon] [/l] [/edit file] [/prompt] [/remoteGuard] [/restrictedAdmin]`. `/l` lists monitors with the IDs `selectedmonitors` uses.
 - Desktop integration: `.desktop` file plus the `application/x-rdp` MIME association, so double-clicking a file connects.
 
-## Repository
-The empty clone of `https://github.com/HLalumiere/mstsc-linux.git` sits at `D:\Code\mstsc-linux\mstsc-linux` (nested, branch `main`, no commits yet). First step: move its `.git` up to `D:\Code\mstsc-linux` and delete the empty nested folder, so the repo root is the session folder. Then add this plan as `docs/PLAN.md` and add `README.md`, `.gitignore` (Rust/target) and the license choice. Commits and pushes happen only on request.
-
 ## Milestones
 - **M0 — Foundation:** workspace, vendored FreeRDP build in WSL2, `freerdp-sys` bindgen, `rdpfile` with a test corpus of real-world .rdp files (UTF-16 with BOM, signed, RemoteApp, gateway), and `layout` with its unit tests.
 - **M1 — First pixels:** single window (xdg_toplevel), NLA connection, Stage A rendering, keyboard and mouse, text clipboard, cert prompt, CLI `/v:`.
