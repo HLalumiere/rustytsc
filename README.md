@@ -60,7 +60,8 @@ Details: [docs/PLAN.md](docs/PLAN.md) (design) and [docs/STATUS.md](docs/STATUS.
   bitrate, round-trip time, dropped frames, desktop size and monitor layout.
 
 ### Rendering
-- GPU presentation through EGL/GLES, with a software fallback.
+- GPU presentation through EGL/GLES, with a software fallback; smooth GPU scaling for
+  smart sizing (bilinear up, trilinear down).
 - RDPGFX with H.264 AVC420/AVC444 decoded by VA-API straight to GPU memory, and GPU
   compositing of the server's surfaces.
 - Low-latency frame pacing driven by the compositor.

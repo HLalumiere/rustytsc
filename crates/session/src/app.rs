@@ -379,8 +379,18 @@ impl App {
         // GPU path: upload the damage and swap (which commits). Falls back to shm for
         // good if EGL can't be set up or a swap fails.
         if *use_gl {
+            // Drawn at the window's device-pixel size, so the GPU does any scaling (the
+            // viewport then maps it 1:1, or by the fractional scale). Without a viewport
+            // the surface can only be the desktop's size.
+            let out = match win.viewport {
+                Some(_) if win.size.0 > 0 && win.size.1 > 0 => (
+                    ((win.size.0 as f64 * win.scale).round() as u32).max(1),
+                    ((win.size.1 as f64 * win.scale).round() as u32).max(1),
+                ),
+                _ => (w, h),
+            };
             if win.gl.is_none() {
-                match Renderer::new(conn, win.window.wl_surface(), w, h) {
+                match Renderer::new(conn, win.window.wl_surface(), out.0, out.1) {
                     Ok(r) => {
                         eprintln!("rendering with EGL/GLES on {}", r.renderer_name());
                         win.gl = Some(r);
@@ -392,12 +402,13 @@ impl App {
                 }
             }
             if let Some(r) = win.gl.as_mut() {
-                if damage.is_empty() {
+                // A new window size needs a new frame even if the desktop didn't change.
+                if damage.is_empty() && r.output_size() == out {
                     return;
                 }
                 let surface = win.window.wl_surface();
                 surface.frame(qh, surface.clone());
-                match r.present(&desk, &damage) {
+                match r.present(&desk, &damage, out) {
                     Ok(()) => {
                         win.frame_pending = true;
                         win.presented += 1;
@@ -670,6 +681,11 @@ impl WindowHandler for App {
         } else {
             // Applies the new viewport size; the buffer stays attached.
             win.window.commit();
+            // On the GPU path the picture is drawn at the window's size: redraw it (or
+            // the pending frame callback will, as the size no longer matches).
+            if win.gl.is_some() {
+                self.present(qh);
+            }
         }
         // Fullscreen state or width may have changed.
         self.update_bar();

@@ -1,6 +1,8 @@
 //! GPU presentation: the desktop lives in one GLES texture, damaged regions are
-//! uploaded with `glTexSubImage2D`, and a full-surface quad draws it. The EGL surface
-//! is desktop-sized; the window's viewport scales it, as with shm buffers.
+//! uploaded with `glTexSubImage2D`, and a full-surface quad draws it into an EGL surface
+//! the size of the window in device pixels. Scaling (smart sizing, or until the server
+//! follows a resize) happens here: bilinear when enlarging, trilinear from mipmaps when
+//! shrinking, so text stays smooth. At 1:1 it is an exact copy.
 //!
 //! libEGL is loaded at run time, so a system without it falls back to shm.
 
@@ -66,7 +68,12 @@ pub struct Renderer {
     program: glow::Program,
     vao: glow::VertexArray,
     texture: glow::Texture,
+    /// Desktop (texture) size.
     size: (u32, u32),
+    /// EGL surface size: the window in device pixels.
+    out: (u32, u32),
+    /// Mipmaps are kept up to date (the output is smaller than the desktop).
+    mipmaps: bool,
 }
 
 impl Renderer {
@@ -112,7 +119,20 @@ impl Renderer {
             })
         };
         let (program, vao, texture) = unsafe { setup_gl(&gl)? };
-        Ok(Self { egl, display, context, surface: esurface, window: Some(window), gl, program, vao, texture, size: (0, 0) })
+        Ok(Self {
+            egl,
+            display,
+            context,
+            surface: esurface,
+            window: Some(window),
+            gl,
+            program,
+            vao,
+            texture,
+            size: (0, 0),
+            out: (width, height),
+            mipmaps: false,
+        })
     }
 
     /// The GL driver's name, e.g. "D3D12 (NVIDIA ...)" on WSLg or "llvmpipe" for software.
@@ -120,20 +140,30 @@ impl Renderer {
         unsafe { self.gl.get_parameter_string(glow::RENDERER) }
     }
 
-    /// Copy `damage` from the desktop into the texture (all of it after a size change,
-    /// which also resizes the surface), draw, and swap. The caller requests the frame
-    /// callback first, since the swap commits the surface.
-    pub fn present(&mut self, desk: &Desktop, damage: &[Rect]) -> Result<(), String> {
+    /// The EGL surface size the last frame was drawn at.
+    pub fn output_size(&self) -> (u32, u32) {
+        self.out
+    }
+
+    /// Copy `damage` from the desktop into the texture (all of it after a desktop size
+    /// change), draw it scaled to `out` (the window in device pixels; the surface is
+    /// resized to it first), and swap. The caller requests the frame callback first,
+    /// since the swap commits the surface.
+    pub fn present(&mut self, desk: &Desktop, damage: &[Rect], out: (u32, u32)) -> Result<(), String> {
         let (w, h) = (desk.width, desk.height);
+        let out = (out.0.max(1), out.1.max(1));
+        if out != self.out {
+            if let Some(win) = &self.window {
+                win.resize(out.0 as i32, out.1 as i32, 0, 0);
+            }
+            self.out = out;
+        }
         let gl = &self.gl;
         unsafe {
             gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
             gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, w as i32);
             if self.size != (w, h) {
-                if let Some(win) = &self.window {
-                    win.resize(w as i32, h as i32, 0, 0);
-                }
                 gl.tex_image_2d(
                     glow::TEXTURE_2D,
                     0,
@@ -162,7 +192,18 @@ impl Renderer {
                     );
                 }
             }
-            gl.viewport(0, 0, w as i32, h as i32);
+            // Shrinking samples from mipmaps (trilinear), or fine detail such as text
+            // aliases; they are rebuilt after every upload while shrinking.
+            let shrink = out.0 < w || out.1 < h;
+            if shrink {
+                gl.generate_mipmap(glow::TEXTURE_2D);
+            }
+            if shrink != self.mipmaps {
+                let min = if shrink { glow::LINEAR_MIPMAP_LINEAR } else { glow::LINEAR };
+                gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, min as i32);
+                self.mipmaps = shrink;
+            }
+            gl.viewport(0, 0, out.0 as i32, out.1 as i32);
             gl.use_program(Some(self.program));
             gl.bind_vertex_array(Some(self.vao));
             gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
