@@ -454,14 +454,14 @@ unsafe fn install_callbacks(ctx: *mut sys::rdpContext, instance: *mut sys::freer
     // Since 3.33, FreeRDP's client layer puts its own wrappers in instance->PreConnect/
     // PostConnect/PostDisconnect (for /kbd:pipe) and calls the client's versions from
     // rdpClientContext, so ours go there. Older 3.x calls the instance's directly.
-    #[cfg(freerdp_client_hooks)]
+    #[cfg(freerdp_3_33)]
     {
         let cctx = &mut *(ctx as *mut sys::rdpClientContext);
         cctx.PreConnect = Some(pre_connect);
         cctx.PostConnect = Some(post_connect);
         cctx.PostDisconnect = Some(post_disconnect);
     }
-    #[cfg(not(freerdp_client_hooks))]
+    #[cfg(not(freerdp_3_33))]
     {
         let _ = ctx;
         i.PreConnect = Some(pre_connect);
@@ -542,8 +542,39 @@ unsafe extern "C" fn pre_connect(instance: *mut sys::freerdp) -> sys::BOOL {
         {
             return 0;
         }
+        // Before 3.33 the geometry channel takes one instance only, but the server opens
+        // one per redirected video, so the second video fails (and logs errors). Without
+        // video redirection, video stays in the desktop's own graphics stream.
+        #[cfg(not(freerdp_3_33))]
+        {
+            use sys::FreeRDP_Settings_Keys_Bool as B;
+            if s.set_bool(B::FreeRDP_SupportGeometryTracking, false).is_err()
+                || s.set_bool(B::FreeRDP_SupportVideoOptimized, false).is_err()
+            {
+                return 0;
+            }
+        }
+        quiet_certificate_banners();
         1
     })
+}
+
+/// For a certificate that isn't stored yet, FreeRDP logs "CERTIFICATE NAME MISMATCH" and
+/// "REMOTE HOST IDENTIFICATION HAS CHANGED" banners (the latter even when nothing was
+/// stored) before asking. The certificate callback, and so the user's prompt, gets all
+/// of it, so FreeRDP's certificate logging is cut to fatal messages. A connection that
+/// fails over TLS still ends with its own error. Left alone when the user set
+/// `WLOG_LEVEL` or `WLOG_FILTER`.
+fn quiet_certificate_banners() {
+    if std::env::var_os("WLOG_LEVEL").is_some() || std::env::var_os("WLOG_FILTER").is_some() {
+        return;
+    }
+    unsafe {
+        let log = sys::WLog_Get(c"com.freerdp.crypto".as_ptr());
+        if !log.is_null() {
+            sys::WLog_SetLogLevel(log, sys::wLogLevel::WLOG_FATAL);
+        }
+    }
 }
 
 /// True for an IPv4 or IPv6 literal, with or without brackets (no port).
