@@ -210,6 +210,13 @@ pub trait Handler: Send + 'static {
         CertificateDecision::Reject
     }
 
+    /// The connection is up and signed in as `username` (as given at logon, without the
+    /// domain; may be `user@realm`). Comes just before [`connected`](Self::connected).
+    /// Not called when no username is known.
+    fn signed_in(&mut self, username: &str) {
+        let _ = username;
+    }
+
     /// The session is up. Initial desktop size in pixels.
     fn connected(&mut self, width: u32, height: u32) {
         let _ = (width, height);

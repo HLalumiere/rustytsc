@@ -616,7 +616,14 @@ unsafe extern "C" fn post_connect(instance: *mut sys::freerdp) -> sys::BOOL {
         update.SetKeyboardIndicators = Some(keyboard_indicators);
         crate::pointer::register(ctx);
         let gdi = &*(*ctx).gdi;
-        state(ctx).handler().connected(gdi.width as u32, gdi.height as u32);
+        let user = SettingsRef::from_raw((*ctx).settings)
+            .get_string(sys::FreeRDP_Settings_Keys_String::FreeRDP_Username)
+            .filter(|u| !u.is_empty());
+        let mut h = state(ctx).handler();
+        if let Some(u) = user {
+            h.signed_in(&u);
+        }
+        h.connected(gdi.width as u32, gdi.height as u32);
         1
     })
 }

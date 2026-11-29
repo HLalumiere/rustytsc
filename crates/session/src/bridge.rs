@@ -19,6 +19,8 @@ use crate::prompt;
 
 /// What the session tells the Wayland thread.
 pub enum Event {
+    /// Signed in as this user (as typed at logon, untrusted until cleaned).
+    SignedIn(String),
     /// Connected with this desktop size.
     Connected(u32, u32),
     /// New pixels in the shared desktop.
@@ -92,6 +94,11 @@ impl Handler for Bridge {
     /// Prompt on the terminal; rejects without one.
     fn verify_certificate(&mut self, cert: &CertificateInfo) -> CertificateDecision {
         prompt::certificate(cert, self.allow_store)
+    }
+
+    /// Pass the signed-in user on (the bar shows it).
+    fn signed_in(&mut self, username: &str) {
+        let _ = self.tx.send(Event::SignedIn(username.to_string()));
     }
 
     /// Tell the Wayland thread to create the window.

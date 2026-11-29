@@ -68,6 +68,7 @@ Live dashboard: https://claude.ai/artifact/JcJ2NCDY4DX95hNCzr5acA
 
 ## M2 progress
 - `/l` lists monitors with the IDs `selectedmonitors` uses (`outputs.rs`), verified on WSLg.
+- Connection bar (`app/bar.rs`, `ui.rs`): mstsc-style strip at the top of fullscreen sessions showing "user @ server" with pin, statistics, minimize, restore and close buttons; follows `displayconnectionbar` / `pinconnectionbar`. Unpinned it slides up after 1.5 s (0.5 s animation) and slides back down from the top edge; the title area drags it sideways. It is a full-width transparent subsurface whose input region is only the bar (moving a subsurface mid-drag made it oscillate, and unmapping one left a stale image on WSLg). Verified live.
 - Statistics overlay (`app/overlay.rs`, `ui.rs`, `freerdp/src/stats.rs`): Ctrl+Alt+F12 shows a Cairo + Pango panel on a desync subsurface with an empty input region, redrawn every second with rates averaged over the last 5 s: renderer, codec (from a wrapper on RDPGFX SurfaceCommand), server updates/s and presented/s, bitrate (freerdp_get_stats) and bytes per update, the server's RTT and bandwidth (autodetect), desktop/window size and scale. Verified live. Next: the connection bar.
 
 ## Next steps (M2)

@@ -60,6 +60,7 @@ use crate::keymap;
 use crate::render::Renderer;
 
 mod clip;
+mod bar;
 mod overlay;
 
 /// evdev codes used for local shortcuts and pointer buttons.
@@ -130,6 +131,19 @@ pub struct App {
     /// Try EGL/GLES presentation (off with RUSTYTSC_RENDERER=shm or after a failure).
     use_gl: bool,
     win: Option<Win>,
+    /// Connection bar, while fullscreen.
+    bar: Option<bar::Bar>,
+    /// Show the bar in fullscreen (`displayconnectionbar`).
+    pub bar_enabled: bool,
+    /// The bar stays put instead of hiding (`pinconnectionbar`; the pin button toggles it).
+    pub bar_pinned: bool,
+    /// Signed-in user, shown on the bar as "user @ host".
+    user: Option<String>,
+    /// Remote computer name, shown on the bar.
+    pub host: String,
+    /// Where the user dragged the bar (logical x of its left edge); `None` keeps it
+    /// centred. Kept for the session, across fullscreen toggles.
+    bar_x: Option<i32>,
     /// Statistics overlay, while shown.
     overlay: Option<overlay::Overlay>,
     /// For overlays; `None` if the compositor lacks wl_subcompositor.
@@ -194,6 +208,12 @@ impl App {
             use_gl: std::env::var("RUSTYTSC_RENDERER").map_or(true, |v| v != "shm"),
             win: None,
             overlay: None,
+            bar: None,
+            bar_enabled: true,
+            bar_pinned: true,
+            host: String::new(),
+            user: None,
+            bar_x: None,
             subcompositor,
             keyboard: None,
             pointer: None,
@@ -242,6 +262,10 @@ impl App {
             Event::Connected(w, h) => {
                 self.shared.desktop().reset(w, h);
                 self.create_window(qh);
+            }
+            Event::SignedIn(user) => {
+                self.user = Some(crate::prompt::clean(&user, false));
+                self.draw_bar();
             }
             Event::Paint => self.present(qh),
             Event::Clip(c) => self.clip_event(c),
@@ -527,6 +551,7 @@ impl App {
         if down && !repeat && evdev == KEY_F12 && self.mods.ctrl && self.mods.alt {
             self.swallowed.insert(evdev);
             self.toggle_overlay();
+            self.draw_bar(); // its statistics button shows whether the overlay is open
             return;
         }
         if self.swallowed.contains(&evdev) {
@@ -630,6 +655,8 @@ impl WindowHandler for App {
             // Applies the new viewport size; the buffer stays attached.
             win.window.commit();
         }
+        // Fullscreen state or width may have changed.
+        self.update_bar();
     }
 }
 
@@ -728,6 +755,12 @@ impl PointerHandler for App {
     /// arrow until server pointer shapes are wired up.
     fn pointer_frame(&mut self, _: &Connection, qh: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
         for e in events {
+            if self.bar_pointer(e) {
+                continue;
+            }
+            if matches!(e.kind, PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. }) {
+                self.bar_reveal_check(e);
+            }
             let (x, y) = self.to_desktop(e.position);
             match e.kind {
                 PointerEventKind::Enter { serial } => {

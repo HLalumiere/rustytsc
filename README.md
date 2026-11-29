@@ -33,7 +33,7 @@ Multi-monitor fullscreen is next.
 |---|---|---|
 | **M0: Foundation** | Cargo workspace, vendored FreeRDP build, `freerdp-sys` bindings, safe `freerdp` wrapper, `.rdp` parser/writer, monitor layout logic | ✅ Done |
 | **M1: First pixels** | Wayland window, NLA logon, EGL/GLES rendering (shm fallback), keyboard and mouse, server cursors, text clipboard, certificate and credential prompts, mstsc-style CLI | ✅ Done |
-| **M2: mstsc fullscreen** | One fullscreen surface per monitor, `multimon`/`span`/`selectedmonitors`, HiDPI and fractional scaling, hotplug through DISPLAYCONTROL, shortcut capture, connection bar with statistics overlay, `/l` | 🚧 In progress (`/l` and the statistics overlay done) |
+| **M2: mstsc fullscreen** | One fullscreen surface per monitor, `multimon`/`span`/`selectedmonitors`, HiDPI and fractional scaling, hotplug through DISPLAYCONTROL, shortcut capture, connection bar with statistics overlay, `/l` | 🚧 In progress (`/l`, statistics overlay and connection bar done) |
 | **M3: Acceleration** | VA-API zero-copy H.264 (AVC420/AVC444), GPU compositing, frame pacing, latency tuning, relative mouse | ⏳ Planned |
 | **M4: Redirection** | PipeWire audio in/out, rich clipboard and file copy, drives, printers, smart cards, USB, cameras, touch and pen | ⏳ Planned |
 | **M5: Enterprise** | RD Gateway, Kerberos/KDC proxy, Entra ID (AAD) sign-in, RemoteApp, signed `.rdp` files, libsecret credential storage, auto-reconnect | ⏳ Planned |
@@ -52,7 +52,8 @@ Details: [docs/PLAN.md](docs/PLAN.md) (design) and [docs/STATUS.md](docs/STATUS.
   smart sizing is on).
 - Dynamic resolution: resizing the window, or plugging in and removing monitors, updates
   the remote desktop without reconnecting.
-- Connection bar (pin, minimize, restore, close) on the primary monitor, with a statistics
+- Connection bar in fullscreen (user @ server; pin, minimize, restore, close; slides away
+  when unpinned and can be dragged sideways), with a statistics
   button that shows a debug overlay: codec, GPU acceleration and decode path, frame rate,
   bitrate, round-trip time, dropped frames, desktop size and monitor layout.
 

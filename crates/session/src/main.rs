@@ -95,6 +95,9 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
     let shown = prompt::clean(&host, false);
     eprintln!("connecting to {shown} ({width}x{height}{})", if fullscreen { ", fullscreen" } else { "" });
     app.title = format!("{host} - Remote Desktop Connection");
+    app.host = shown.clone();
+    app.bar_enabled = cfg.display.connection_bar;
+    app.bar_pinned = cfg.display.pin_connection_bar;
     app.start_fullscreen = fullscreen;
 
     let (tx, rx) = channel::channel();
