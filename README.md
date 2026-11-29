@@ -25,3 +25,16 @@ bash scripts/freerdp-features.sh        # show which FreeRDP features/channels w
 The first build compiles FreeRDP from `vendor/FreeRDP`, which takes several minutes. Use
 `cargo build -p freerdp-sys --no-default-features --features system` to link against a
 system FreeRDP 3 instead.
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or <http://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or <http://opensource.org/licenses/MIT>)
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this project by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
+
+FreeRDP (`vendor/FreeRDP`) is a separate project under the Apache License 2.0.
