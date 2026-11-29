@@ -53,6 +53,7 @@ use smithay_client_toolkit::data_device_manager::DataDeviceManagerState;
 use crate::cursor::CursorShape;
 use crate::desktop::add_damage;
 use crate::keymap;
+use crate::render::Renderer;
 
 mod clip;
 
@@ -76,6 +77,8 @@ struct Buf {
 
 /// The session window and its presentation state.
 struct Win {
+    /// GPU renderer, when EGL works; dropped before the window it draws into.
+    gl: Option<Renderer>,
     window: Window,
     viewport: Option<WpViewport>,
     _fractional: Option<WpFractionalScaleV1>,
@@ -114,6 +117,8 @@ pub struct App {
     pub ended: Option<DisconnectReason>,
     pub title: String,
     pub start_fullscreen: bool,
+    /// Try EGL/GLES presentation (off with MSTSC_RENDERER=shm or after a failure).
+    use_gl: bool,
     win: Option<Win>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<ThemedPointer<PointerData>>,
@@ -171,6 +176,7 @@ impl App {
             ended: None,
             title: "Remote Desktop".into(),
             start_fullscreen: false,
+            use_gl: std::env::var("MSTSC_RENDERER").map_or(true, |v| v != "shm"),
             win: None,
             keyboard: None,
             pointer: None,
@@ -246,6 +252,7 @@ impl App {
         }
         window.commit();
         self.win = Some(Win {
+            gl: None,
             window,
             viewport,
             _fractional: fractional,
@@ -286,7 +293,7 @@ impl App {
     /// while one is outstanding this only records damage, and the callback draws again.
     /// Skips silently if no buffer is free (the next paint retries).
     fn present(&mut self, qh: &QueueHandle<Self>) {
-        let Self { win, pool, shared, .. } = self;
+        let Self { win, pool, shared, conn, use_gl, .. } = self;
         let Some(win) = win.as_mut() else { return };
         if !win.configured || win.frame_pending {
             return;
@@ -303,6 +310,42 @@ impl App {
             win.bufs.clear();
             win.buf_size = (w, h);
             damage = vec![full];
+        }
+
+        // GPU path: upload the damage and swap (which commits). Falls back to shm for
+        // good if EGL can't be set up or a swap fails.
+        if *use_gl {
+            if win.gl.is_none() {
+                match Renderer::new(conn, win.window.wl_surface(), w, h) {
+                    Ok(r) => {
+                        eprintln!("rendering with EGL/GLES on {}", r.renderer_name());
+                        win.gl = Some(r);
+                    }
+                    Err(e) => {
+                        eprintln!("EGL unavailable ({e}); using shm buffers");
+                        *use_gl = false;
+                    }
+                }
+            }
+            if let Some(r) = win.gl.as_mut() {
+                if damage.is_empty() {
+                    return;
+                }
+                let surface = win.window.wl_surface();
+                surface.frame(qh, surface.clone());
+                match r.present(&desk, &damage) {
+                    Ok(()) => {
+                        win.frame_pending = true;
+                        return;
+                    }
+                    Err(e) => {
+                        eprintln!("{e}; switching to shm buffers");
+                        win.gl = None;
+                        *use_gl = false;
+                        damage = vec![full];
+                    }
+                }
+            }
         }
         for b in &mut win.bufs {
             for r in &damage {

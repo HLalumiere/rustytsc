@@ -1,0 +1,203 @@
+//! GPU presentation: the desktop lives in one GLES texture, damaged regions are
+//! uploaded with `glTexSubImage2D`, and a full-surface quad draws it. The EGL surface
+//! is desktop-sized; the window's viewport scales it, as with shm buffers.
+//!
+//! libEGL is loaded at run time, so a system without it falls back to shm.
+
+use std::ffi::c_void;
+
+use freerdp::Rect;
+use glow::HasContext;
+use khronos_egl as egl;
+use wayland_client::{protocol::wl_surface::WlSurface, Connection, Proxy};
+use wayland_egl::WlEglSurface;
+
+use crate::desktop::Desktop;
+
+type Egl = egl::DynamicInstance<egl::EGL1_4>;
+
+const VERTEX: &str = "#version 300 es
+out vec2 uv;
+void main() {
+    vec2 p = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1));
+    uv = p;
+    gl_Position = vec4(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0);
+}";
+
+// The texture holds BGRA bytes uploaded as RGBA, so swap red and blue here.
+const FRAGMENT: &str = "#version 300 es
+precision mediump float;
+in vec2 uv;
+uniform sampler2D tex;
+out vec4 color;
+void main() {
+    color = vec4(texture(tex, uv).bgr, 1.0);
+}";
+
+/// An EGL context bound to one window surface.
+pub struct Renderer {
+    egl: Egl,
+    display: egl::Display,
+    context: egl::Context,
+    surface: egl::Surface,
+    // Dropped after the EGL surface that uses it (see Drop).
+    window: Option<WlEglSurface>,
+    gl: glow::Context,
+    program: glow::Program,
+    vao: glow::VertexArray,
+    texture: glow::Texture,
+    size: (u32, u32),
+}
+
+impl Renderer {
+    /// Set up EGL on the Wayland connection, a GLES 3 context and a `width`×`height`
+    /// window surface for `surface`. Errors say which step failed; the caller falls
+    /// back to shm.
+    pub fn new(conn: &Connection, surface: &WlSurface, width: u32, height: u32) -> Result<Self, String> {
+        let egl = unsafe { Egl::load_required() }.map_err(|e| format!("libEGL: {e}"))?;
+        let native = conn.backend().display_ptr() as *mut c_void;
+        let display = unsafe { egl.get_display(native) }.ok_or("no EGL display")?;
+        egl.initialize(display).map_err(|e| format!("eglInitialize: {e}"))?;
+        let attrs = [
+            egl::SURFACE_TYPE,
+            egl::WINDOW_BIT,
+            egl::RENDERABLE_TYPE,
+            egl::OPENGL_ES3_BIT,
+            egl::RED_SIZE,
+            8,
+            egl::GREEN_SIZE,
+            8,
+            egl::BLUE_SIZE,
+            8,
+            egl::NONE,
+        ];
+        let config = egl
+            .choose_first_config(display, &attrs)
+            .map_err(|e| format!("eglChooseConfig: {e}"))?
+            .ok_or("no GLES 3 EGL config")?;
+        egl.bind_api(egl::OPENGL_ES_API).map_err(|e| format!("eglBindAPI: {e}"))?;
+        let context = egl
+            .create_context(display, config, None, &[egl::CONTEXT_CLIENT_VERSION, 3, egl::NONE])
+            .map_err(|e| format!("eglCreateContext: {e}"))?;
+        let window = WlEglSurface::new(surface.id(), width as i32, height as i32).map_err(|e| format!("wl_egl_window: {e}"))?;
+        let esurface = unsafe { egl.create_window_surface(display, config, window.ptr() as egl::NativeWindowType, None) }
+            .map_err(|e| format!("eglCreateWindowSurface: {e}"))?;
+        egl.make_current(display, Some(esurface), Some(esurface), Some(context))
+            .map_err(|e| format!("eglMakeCurrent: {e}"))?;
+        // Pacing comes from our own frame callbacks; never block in eglSwapBuffers.
+        let _ = egl.swap_interval(display, 0);
+        let gl = unsafe {
+            glow::Context::from_loader_function(|name| {
+                egl.get_proc_address(name).map_or(std::ptr::null(), |p| p as *const c_void)
+            })
+        };
+        let (program, vao, texture) = unsafe { setup_gl(&gl)? };
+        Ok(Self { egl, display, context, surface: esurface, window: Some(window), gl, program, vao, texture, size: (0, 0) })
+    }
+
+    /// The GL driver's name, e.g. "D3D12 (NVIDIA ...)" on WSLg or "llvmpipe" for software.
+    pub fn renderer_name(&self) -> String {
+        unsafe { self.gl.get_parameter_string(glow::RENDERER) }
+    }
+
+    /// Copy `damage` from the desktop into the texture (all of it after a size change,
+    /// which also resizes the surface), draw, and swap. The caller requests the frame
+    /// callback first, since the swap commits the surface.
+    pub fn present(&mut self, desk: &Desktop, damage: &[Rect]) -> Result<(), String> {
+        let (w, h) = (desk.width, desk.height);
+        let gl = &self.gl;
+        unsafe {
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+            gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, w as i32);
+            if self.size != (w, h) {
+                if let Some(win) = &self.window {
+                    win.resize(w as i32, h as i32, 0, 0);
+                }
+                gl.tex_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    glow::RGBA8 as i32,
+                    w as i32,
+                    h as i32,
+                    0,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    Some(&desk.pixels),
+                );
+                self.size = (w, h);
+            } else {
+                for r in damage {
+                    let start = (r.y as usize * w as usize + r.x as usize) * 4;
+                    gl.tex_sub_image_2d(
+                        glow::TEXTURE_2D,
+                        0,
+                        r.x,
+                        r.y,
+                        r.width,
+                        r.height,
+                        glow::RGBA,
+                        glow::UNSIGNED_BYTE,
+                        glow::PixelUnpackData::Slice(&desk.pixels[start..]),
+                    );
+                }
+            }
+            gl.viewport(0, 0, w as i32, h as i32);
+            gl.use_program(Some(self.program));
+            gl.bind_vertex_array(Some(self.vao));
+            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+        }
+        self.egl.swap_buffers(self.display, self.surface).map_err(|e| format!("eglSwapBuffers: {e}"))
+    }
+}
+
+/// Compile the shaders and create the vertex array and the (empty) desktop texture.
+unsafe fn setup_gl(gl: &glow::Context) -> Result<(glow::Program, glow::VertexArray, glow::Texture), String> {
+    let program = gl.create_program()?;
+    for (kind, src) in [(glow::VERTEX_SHADER, VERTEX), (glow::FRAGMENT_SHADER, FRAGMENT)] {
+        let s = gl.create_shader(kind)?;
+        gl.shader_source(s, src);
+        gl.compile_shader(s);
+        if !gl.get_shader_compile_status(s) {
+            return Err(format!("shader: {}", gl.get_shader_info_log(s)));
+        }
+        gl.attach_shader(program, s);
+        gl.delete_shader(s);
+    }
+    gl.link_program(program);
+    if !gl.get_program_link_status(program) {
+        return Err(format!("link: {}", gl.get_program_info_log(program)));
+    }
+    gl.use_program(Some(program));
+    if let Some(loc) = gl.get_uniform_location(program, "tex") {
+        gl.uniform_1_i32(Some(&loc), 0);
+    }
+    let vao = gl.create_vertex_array()?;
+    let texture = gl.create_texture()?;
+    gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+    for (p, v) in [
+        (glow::TEXTURE_MIN_FILTER, glow::LINEAR),
+        (glow::TEXTURE_MAG_FILTER, glow::LINEAR),
+        (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
+        (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
+    ] {
+        gl.tex_parameter_i32(glow::TEXTURE_2D, p, v as i32);
+    }
+    Ok((program, vao, texture))
+}
+
+impl Drop for Renderer {
+    /// Free GL objects, then the EGL surface, context and the wl_egl_window, in that
+    /// order (the Wayland surface itself belongs to the window and outlives this).
+    fn drop(&mut self) {
+        unsafe {
+            self.gl.delete_texture(self.texture);
+            self.gl.delete_vertex_array(self.vao);
+            self.gl.delete_program(self.program);
+        }
+        let _ = self.egl.make_current(self.display, None, None, None);
+        let _ = self.egl.destroy_surface(self.display, self.surface);
+        let _ = self.egl.destroy_context(self.display, self.context);
+        self.window.take();
+    }
+}

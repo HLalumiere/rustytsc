@@ -12,6 +12,7 @@ mod cursor;
 mod desktop;
 mod keymap;
 mod prompt;
+mod render;
 
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;

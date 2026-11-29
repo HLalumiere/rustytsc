@@ -48,7 +48,8 @@ Live dashboard: https://claude.ai/artifact/JcJ2NCDY4DX95hNCzr5acA
 - Localization: the client sends keyboard layout 0, so the session keeps the remote user's own input languages and the server's culture decides how keys are read (regression test in `settings.rs`). Keys travel as scancodes; the remote layout and IME do the rest, and no local IME is involved. Keys without a scancode that still produce text are sent as Unicode. Verified live 2026-11-29: switching the remote session to French gave AZERTY letters, AltGr+E gave €, and the ^ dead key gave ê.
   - Not handled: Japanese 106/109 and Korean physical keyboards need keyboard type 7/8 at connect; that means detecting the local keyboard model.
   - Fixed during the test: odd-sized server cursors panicked, because shm slots are padded to 64 bytes.
-- Still to do in M1: EGL presentation. Multi-monitor files fall back to one window until M2.
+- EGL/GLES presentation (`render.rs`): the desktop is one GLES texture, damaged rects uploaded with glTexSubImage2D, drawn as one quad; libEGL loaded at run time; falls back to shm on any failure (`MSTSC_RENDERER=shm` forces it). Verified live 2026-11-29 on WSLg. Mesa prints driver-probing warnings there (no DRM fd, zink has no Vulkan device) before settling; the log line now names the GL driver actually used.
+- **M1 is complete.** Next: M2 (per-output fullscreen, multimon/span, dynamic resolution, shortcut inhibit, connection bar). Multi-monitor files fall back to one window until M2.
 
 ## Not verified yet
 - Framebuffer origin with monitors left of or above the primary: it follows xfreerdp's convention, but hasn't been checked against a live server.
@@ -63,4 +64,6 @@ Live dashboard: https://claude.ai/artifact/JcJ2NCDY4DX95hNCzr5acA
 - Crates stay `publish = false`: the short names (`layout`, `freerdp`) are taken or too generic for crates.io, so publishing waits for a naming pass.
 
 ## Next steps (M1)
-1. EGL/GLES presentation in place of wl_shm.
+1. M2: one fullscreen surface per selected output, multimon/span/selectedmonitors from the file.
+2. Dynamic resolution: resize the remote desktop to the window through DISPLAYCONTROL.
+3. Keyboard shortcut inhibit (keyboardhook), so Win and Alt+Tab reach the session.
