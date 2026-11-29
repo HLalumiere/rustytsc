@@ -179,7 +179,7 @@ impl App {
         for y in 0..h as usize {
             canvas[y * row + left..y * row + left + img_row].copy_from_slice(&img.pixels[y * img_row..(y + 1) * img_row]);
         }
-        if let Ok(region) = Region::new(&*compositor) {
+        if let Ok(region) = Region::new(&**compositor) {
             if bar.shown {
                 region.add(bar.x, 0, bar.width as i32, ui::BAR_HEIGHT as i32);
             }

@@ -61,6 +61,7 @@ use crate::render::Renderer;
 
 mod clip;
 mod bar;
+mod frame;
 mod overlay;
 
 /// evdev codes used for local shortcuts and pointer buttons.
@@ -86,6 +87,9 @@ struct Buf {
 struct Win {
     /// GPU renderer, when EGL works; dropped before the window it draws into.
     gl: Option<Renderer>,
+    /// Our own decorations, when the compositor doesn't draw them (dropped before the
+    /// window, like the renderer).
+    frame: Option<frame::Frame>,
     window: Window,
     viewport: Option<WpViewport>,
     _fractional: Option<WpFractionalScaleV1>,
@@ -115,7 +119,7 @@ pub struct App {
     registry_state: RegistryState,
     seat_state: SeatState,
     output_state: OutputState,
-    compositor: CompositorState,
+    compositor: Arc<CompositorState>,
     xdg_shell: XdgShell,
     shm: Shm,
     viewporter: Option<SimpleGlobal<WpViewporter, 1>>,
@@ -147,7 +151,7 @@ pub struct App {
     /// Statistics overlay, while shown.
     overlay: Option<overlay::Overlay>,
     /// For overlays; `None` if the compositor lacks wl_subcompositor.
-    subcompositor: Option<SubcompositorState>,
+    subcompositor: Option<Arc<SubcompositorState>>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<ThemedPointer<PointerData>>,
     mods: Modifiers,
@@ -187,7 +191,8 @@ impl App {
         let xdg_shell = XdgShell::bind(globals, qh).map_err(|e| format!("xdg_wm_base: {e}"))?;
         let shm = Shm::bind(globals, qh).map_err(|e| format!("wl_shm: {e}"))?;
         let pool = SlotPool::new(1 << 22, &shm).map_err(|e| format!("shm pool: {e}"))?;
-        let subcompositor = SubcompositorState::bind(compositor.wl_compositor().clone(), globals, qh).ok();
+        let subcompositor = SubcompositorState::bind(compositor.wl_compositor().clone(), globals, qh).ok().map(Arc::new);
+        let compositor = Arc::new(compositor);
         Ok(Self {
             qh: qh.clone(),
             registry_state: RegistryState::new(globals),
@@ -299,6 +304,7 @@ impl App {
         window.commit();
         self.win = Some(Win {
             gl: None,
+            frame: None,
             window,
             viewport,
             _fractional: fractional,
@@ -638,15 +644,15 @@ impl WindowHandler for App {
 
     /// Track fullscreen state and size, then draw (the first configure maps the window).
     fn configure(&mut self, _: &Connection, qh: &QueueHandle<Self>, _: &Window, c: WindowConfigure, _: u32) {
+        // Shows or hides our own decorations; the suggestion is then for the content.
+        let suggested = self.frame_configure(&c);
         let Some(win) = self.win.as_mut() else { return };
         win.fullscreen = c.is_fullscreen();
-        win.suggested = match c.new_size {
-            (Some(w), Some(h)) => Some((w.get(), h.get())),
-            _ => None,
-        };
+        win.suggested = suggested;
         let first = !win.configured;
         win.configured = true;
         self.apply_size();
+        self.frame_place();
         let Some(win) = self.win.as_mut() else { return };
         if first {
             // The first commit must carry a buffer; present() makes a full one.
@@ -755,7 +761,7 @@ impl PointerHandler for App {
     /// arrow until server pointer shapes are wired up.
     fn pointer_frame(&mut self, _: &Connection, qh: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
         for e in events {
-            if self.bar_pointer(e) {
+            if self.bar_pointer(e) || self.frame_pointer(e) {
                 continue;
             }
             if matches!(e.kind, PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. }) {

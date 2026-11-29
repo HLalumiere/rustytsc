@@ -142,7 +142,7 @@ impl App {
         let (sub, surface) = sc.create_subsurface(win.window.wl_surface().clone(), &self.qh);
         sub.set_position(MARGIN, MARGIN);
         sub.set_desync();
-        if let Ok(region) = Region::new(&self.compositor) {
+        if let Ok(region) = Region::new(&*self.compositor) {
             surface.set_input_region(Some(region.wl_region()));
         }
         // The position is parent state: it applies with the parent's next commit.

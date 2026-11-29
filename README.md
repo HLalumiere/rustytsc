@@ -52,6 +52,8 @@ Details: [docs/PLAN.md](docs/PLAN.md) (design) and [docs/STATUS.md](docs/STATUS.
   smart sizing is on).
 - Dynamic resolution: resizing the window, or plugging in and removing monitors, updates
   the remote desktop without reconnecting.
+- Standard window borders and title bar in windowed mode (drawn by the compositor where
+  it can, otherwise by us, GNOME style).
 - Connection bar in fullscreen (user @ server; pin, minimize, restore, close; slides away
   when unpinned and can be dragged sideways), with a statistics
   button that shows a debug overlay: codec, GPU acceleration and decode path, frame rate,
@@ -155,6 +157,7 @@ This project stands on the work of many others. Thank you to everyone who built 
 | [cmake](https://github.com/rust-lang/cmake-rs), [pkg-config](https://github.com/rust-lang/pkg-config-rs) | Building and finding FreeRDP | MIT OR Apache-2.0 |
 | [libc](https://github.com/rust-lang/libc) | System calls (poll, pipes) | MIT OR Apache-2.0 |
 | [libloading](https://github.com/nagisa/rust_libloading) | Loading libEGL at run time | ISC |
+| [sctk-adwaita](https://github.com/PolyMeilex/sctk-adwaita) | Window title bar and borders where the compositor draws none (GNOME, WSLg) | MIT |
 | [cairo-rs](https://github.com/gtk-rs/gtk-rs-core), [pango](https://github.com/gtk-rs/gtk-rs-core), [pangocairo](https://github.com/gtk-rs/gtk-rs-core) | Drawing the connection bar and statistics overlay (text and shapes) | MIT |
 | [thiserror](https://github.com/dtolnay/thiserror) | Error types | MIT OR Apache-2.0 |
 | [zeroize](https://github.com/RustCrypto/utils) | Wiping passwords from memory | MIT OR Apache-2.0 |
