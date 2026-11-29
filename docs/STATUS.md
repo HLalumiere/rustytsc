@@ -31,11 +31,11 @@ Live dashboard: https://claude.ai/artifact/JcJ2NCDY4DX95hNCzr5acA
 3. **Untrusted `.rdp` files (medium):** `rdpfile::trust::{assess, restrict}` and `FileTrust` in `apply_rdp_file`. An untrusted file only gets the redirections the user allows, every other one is explicitly off, and level 0 becomes 2. The consent UI itself is M6 work. Signatures are still not verified, so signed files are treated as unsigned.
 4. **FreeRDP CLI prompts (medium):** gateway consent, smart card choice and logon errors go through new `Handler` methods, with defaults that fail closed. `GetAccessToken` is unset (it's variadic in C, and FreeRDP's versions prompt on stdin), so AAD sign-in fails cleanly until M5.
 5. Hex decoding panicked on non-ASCII `b:` values. 6. Passwords weren't wiped: `Credentials` now zeroizes on drop and redacts `Debug`, and temporary C copies are zeroed. 7. Framebuffer vs desktop coordinates: documented on `InputEvent`, plus `Layout::to_framebuffer` / `framebuffer_rect`. 8. Connect hooks now go through `rdpClientContext`, so FreeRDP's common wrappers run. 9. Mixed line endings round-trip exactly. 10. `layout::build` rejects duplicate output ids.
+- Live re-test after the fixes, against the same host: the assessment listed Clipboard, Printers, Smart cards and Security keys, all kept off (untrusted). The session connected, 106 frame updates arrived on a 5120×1440 two-monitor desktop, and it disconnected cleanly.
 - Checked and fine: certificate decisions fail closed (also on panic), no unwinding into C, abort-during-connect can't use a freed context, no secrets or captures in git history.
 - Correction: FreeRDP's "host key has changed" banner on the first connection is printed by its *new*-certificate path (`tls.c`, `match == 1`). Our callback correctly got `VerifyCertificateEx`, with the mismatch flag set.
 
 ## Not verified yet
-- **After the security fixes, no live connection yet.** The connect hooks moved to `rdpClientContext`; run the connect example once to confirm `post_connect` and frames still work.
 - Framebuffer origin with monitors left of or above the primary: it follows xfreerdp's convention, but hasn't been checked against a live server.
 - Kerberos against a real KDC: from WSL, DNS can't find the `ecsdomain.com` KDC. It needs a host-name target plus krb5.conf or DNS SRV records.
 - The `system` feature of freerdp-sys (linking against distro FreeRDP through pkg-config) hasn't been tested.
