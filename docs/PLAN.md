@@ -49,6 +49,19 @@ bin/rustytsc, bin/rustytsc-session
 - Mouse: absolute positions, high-res wheel (`axis_value120`), horizontal wheel, extended buttons. The relative mouse extension uses `zwp_relative_pointer_v1` and `zwp_pointer_constraints_v1`.
 - Touch and pen: `wl_touch` and `zwp_tablet_v2` feed RDPEI (multitouch and pen, with pressure and tilt).
 
+### Audio playback (M4; fixes issue #1, crackling)
+Until M4, playback is FreeRDP's `rdpsnd` with its PulseAudio backend at the default 100 ms buffer and every format offered. On WSLg that audio also goes back to Windows over WSLg's own RDP link. Playback crackles ([issue #1](https://github.com/HLalumiere/rustytsc/issues/1)). M4 replaces the backend with our own:
+1. **Diagnose first.** Capture a WSLg baseline (`paplay` / `speaker-test`). Collect an rdpsnd debug log (`WLOG_FILTER=com.freerdp.channels.rdpsnd*:DEBUG`) with the chosen format, quality mode, Wave Confirm latency and underruns. Run the same test on bare-metal PipeWire. This tells us whether WSLg, buffer size, compressed formats or clock drift cause it.
+2. **Our own rdpsnd device plugin** (`audio` crate), registered through FreeRDP's device-plugin entry point so FreeRDP still negotiates formats and decodes them. It plays through PipeWire (`pipewire` crate), with PulseAudio as fallback.
+3. **Jitter buffer:** blocks are queued by the server's `wTimeStamp`, with a target fill level (default 150 ms, `/audio-latency:<ms>` to tune). Playback starts only once the buffer reaches the target.
+4. **Drift correction:** the fill level is measured against the target, and the resampling ratio is nudged by up to ±0.5% (inaudible), so the buffer neither runs dry nor grows during long sessions. Dropping or repeating samples is not used.
+5. **Underruns:** when the buffer runs dry, play silence with a short fade instead of pops, then refill to the target before resuming. Underruns are counted.
+6. **Wave Confirm:** report the time each block is actually played, so the server's audio/video sync and its bitrate adaptation see real latency.
+7. **Formats and quality:** prefer PCM on LAN and Opus/AAC on slow links, following `audioqualitymode` and the connection type. Sample rate conversion uses a proper resampler, never nearest-sample.
+8. **Statistics overlay:** an audio line with format, buffer fill, drift correction and underruns.
+
+Verification: a 5-minute music clip and system sounds with no audible crackle on WSLg and on bare-metal PipeWire, zero underruns in steady state, and buffer fill stable over a 1-hour session.
+
 ### Feature matrix (everything FreeRDP exposes, wired to .rdp keys)
 | Area | Implementation |
 |---|---|
@@ -78,7 +91,7 @@ The empty clone of `https://github.com/HLalumiere/mstsc-linux.git` sits at `D:\C
 - **M1 — First pixels:** single window (xdg_toplevel), NLA connection, Stage A rendering, keyboard and mouse, text clipboard, cert prompt, CLI `/v:`.
 - **M2 — mstsc fullscreen:** per-output fullscreen surfaces, multimon/span/selectedmonitors, HiDPI and fractional scaling, hotplug through DISPLAYCONTROL, shortcut inhibit, connection bar with a debug statistics overlay, `/l`.
 - **M3 — Acceleration:** Stage B with VA-API zero-copy AVC444, GPU compositing, frame pacing and latency tuning, relative mouse.
-- **M4 — Redirection:** PipeWire audio in and out, rich clipboard and files, drives, printers, smartcard, USB, cameras, touch and pen.
+- **M4 — Redirection:** PipeWire audio in and out (own rdpsnd device with jitter buffer and drift correction, fixing issue #1), rich clipboard and files, drives, printers, smartcard, USB, cameras, touch and pen.
 - **M5 — Enterprise:** RD Gateway, Kerberos/KDC proxy, AAD, RemoteApp, signed .rdp, libsecret, auto-reconnect.
 - **M6 — App and packaging:** GTK4 dialog matching mstsc's tabs (General/Display/Local Resources/Experience/Advanced), Save As .rdp, Flatpak (the main target, since it bundles FreeRDP) plus deb/rpm, CI. Licensing for releases: bundle an LGPL-only FFmpeg (no `--enable-gpl`; we only decode), keep LGPL libraries dynamically linked, and ship a third-party notices file (FreeRDP/OpenSSL Apache NOTICEs, `cargo-about` output for Rust crates, LGPL texts plus source for bundled libraries).
 

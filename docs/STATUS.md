@@ -56,6 +56,9 @@ Live dashboard: https://claude.ai/artifact/JcJ2NCDY4DX95hNCzr5acA
 - Kerberos against a real KDC: from WSL, DNS can't find the `ecsdomain.com` KDC. It needs a host-name target plus krb5.conf or DNS SRV records.
 - The `system` feature of freerdp-sys (linking against distro FreeRDP through pkg-config) hasn't been tested.
 
+## Known problems
+- Remote audio crackles ([issue #1](https://github.com/HLalumiere/rustytsc/issues/1)). Playback is still FreeRDP's rdpsnd with the PulseAudio backend at 100 ms (on WSLg, a second hop back to Windows). Fix planned for M4: our own rdpsnd device on PipeWire with a jitter buffer and drift correction (`docs/PLAN.md`, "Audio playback").
+
 ## Not done yet
 - MS-RDPEMSC (mouse cursor channel): FreeRDP only implements the server side, so we'll need our own client DVC plugin.
 - Signed .rdp verification: the signed scope is parsed, but the PKCS#7 signature isn't checked yet.

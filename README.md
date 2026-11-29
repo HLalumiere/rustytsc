@@ -79,7 +79,9 @@ Details: [docs/PLAN.md](docs/PLAN.md) (design) and [docs/STATUS.md](docs/STATUS.
 
 ### Redirection
 - Clipboard: text today; HTML, RTF, images and files later.
-- Audio playback and microphone through PipeWire.
+- Audio playback and microphone through PipeWire, with a jitter buffer and clock-drift
+  correction. Today audio plays through FreeRDP's PulseAudio backend and crackles
+  ([#1](https://github.com/HLalumiere/rustytsc/issues/1)); M4 fixes it.
 - Drives, printers (CUPS), smart cards, USB devices, serial ports, cameras and location.
 
 ### Files and command line
