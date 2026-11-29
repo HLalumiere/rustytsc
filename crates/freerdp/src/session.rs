@@ -123,7 +123,9 @@ pub struct Session;
 impl Session {
     /// Start connecting on a new thread. `settings` must at least have a server set.
     pub fn start<H: Handler>(settings: Settings, handler: H) -> Result<SessionHandle, Error> {
-        let wake = unsafe { sys::CreateEventA(std::ptr::null_mut(), 0, 0, std::ptr::null()) };
+        // Manual reset: WinPR doesn't implement auto-reset events (it logs an error and
+        // creates a manual-reset one anyway). The loop resets it before draining the queue.
+        let wake = unsafe { sys::CreateEventA(std::ptr::null_mut(), 1, 0, std::ptr::null()) };
         if wake.is_null() {
             return Err(Error::Context);
         }
@@ -234,6 +236,8 @@ unsafe fn session_loop(
             return DisconnectReason::Error(last_error(ctx));
         }
 
+        // Reset first, then drain: a command sent after the reset sets the event again.
+        sys::ResetEvent(shared.wake.0);
         loop {
             match rx.try_recv() {
                 Ok(Command::Input(ev)) => send_input(ctx, ev),
@@ -657,6 +661,22 @@ mod tests {
             "{reason:?}"
         );
         h.join();
+    }
+
+    #[test]
+    fn wake_event_stays_set_until_reset() {
+        // The session loop depends on this: manual-reset, so a wait doesn't clear it.
+        unsafe {
+            let ev = sys::CreateEventA(std::ptr::null_mut(), 1, 0, std::ptr::null());
+            assert!(!ev.is_null());
+            assert_eq!(sys::WaitForMultipleObjects(1, &ev, 0, 0), sys::WAIT_TIMEOUT);
+            sys::SetEvent(ev);
+            assert_eq!(sys::WaitForMultipleObjects(1, &ev, 0, 0), sys::WAIT_OBJECT_0);
+            assert_eq!(sys::WaitForMultipleObjects(1, &ev, 0, 0), sys::WAIT_OBJECT_0);
+            sys::ResetEvent(ev);
+            assert_eq!(sys::WaitForMultipleObjects(1, &ev, 0, 0), sys::WAIT_TIMEOUT);
+            sys::CloseHandle(ev);
+        }
     }
 
     #[test]
