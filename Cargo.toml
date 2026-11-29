@@ -6,7 +6,7 @@ members = ["crates/rdpfile", "crates/layout", "crates/freerdp-sys", "crates/free
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.87"
-repository = "https://github.com/HLalumiere/mstsc-linux"
+repository = "https://github.com/HLalumiere/rustytsc"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
