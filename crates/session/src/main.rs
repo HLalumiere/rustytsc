@@ -31,7 +31,9 @@ use crate::app::App;
 use crate::bridge::{Bridge, Shared};
 
 fn main() -> ExitCode {
-    let opts = match cli::parse(std::env::args().skip(1)) {
+    // First thing, while this is the only thread.
+    render::quiet_driver_probing();
+    let opts =match cli::parse(std::env::args().skip(1)) {
         Ok(o) if o.help => {
             println!("{}", cli::USAGE);
             return ExitCode::SUCCESS;

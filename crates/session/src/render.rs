@@ -34,6 +34,26 @@ void main() {
     color = vec4(texture(tex, uv).bgr, 1.0);
 }";
 
+/// Keep Mesa's driver probing quiet. While choosing a driver Mesa logs every attempt
+/// that doesn't apply ("failed to get driver name for fd -1" when the compositor gives
+/// no DRM device, a zink error without Vulkan), which reads like a failure but isn't:
+/// a real failure is reported by [`Renderer::new`] and we fall back to shm.
+///
+/// * `EGL_LOG_LEVEL=fatal` hides libEGL's probing warnings.
+/// * On WSL (`/dev/dxg` present), `GALLIUM_DRIVER=d3d12` goes straight to the
+///   GPU-backed driver instead of trying zink first.
+///
+/// Variables the user already set are left alone, so `EGL_LOG_LEVEL=debug` still works.
+/// Must run before any other thread starts (it changes the environment).
+pub fn quiet_driver_probing() {
+    if std::env::var_os("EGL_LOG_LEVEL").is_none() {
+        std::env::set_var("EGL_LOG_LEVEL", "fatal");
+    }
+    if std::env::var_os("GALLIUM_DRIVER").is_none() && std::path::Path::new("/dev/dxg").exists() {
+        std::env::set_var("GALLIUM_DRIVER", "d3d12");
+    }
+}
+
 /// An EGL context bound to one window surface.
 pub struct Renderer {
     egl: Egl,
