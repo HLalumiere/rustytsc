@@ -36,7 +36,7 @@ bin/rustytsc, bin/rustytsc-session
 3. Create one `xdg_toplevel` per selected output and call `set_fullscreen(output)` on it. All of them share one EGL context. Each surface shows its sub-rect of the remote desktop. With GFX, the surfaces are mapped through `MapSurfaceToOutput`/`ScaledOutput`. `wp_viewporter` and `wp_fractional_scale_v1` give pixel-exact output. Surface size is never resampled unless smart sizing is on.
 4. Input coordinates are translated as surface-local plus monitor origin, giving desktop coordinates. The compositor moves the pointer across outputs, and enter/leave events track which surface has it.
 5. Output hotplug or mode change triggers a new layout, sent over the DISPLAYCONTROL channel (dynamic, no reconnect). If the server lacks DISPLAYCONTROL, the client reconnects.
-6. The connection bar (pin, minimize, restore, close, connection quality) is a `wl_subsurface` overlay on the primary output, drawn by our renderer.
+6. The connection bar (pin, minimize, restore, close, connection quality, statistics) is a `wl_subsurface` overlay on the primary output, drawn by our renderer. Its **statistics** button toggles a debug overlay showing: negotiated codec (AVC444/AVC420/Progressive/Planar/...) and color format, decode path (VA-API zero-copy, FFmpeg software, CPU), renderer (EGL/GLES with GL vendor and renderer, or shm), frame rate (server frames received and frames presented), incoming bitrate and bytes per frame, round-trip time and bandwidth from network autodetect, frame-acknowledge queue depth and dropped frames, desktop size, monitor layout and scale, and active channels (clipboard, audio, drives, ...). Hotkey: Ctrl+Alt+F12 (configurable). Counters are kept cheaply in the session at all times; the overlay only reads them once per second.
 
 ### Rendering pipeline (two stages)
 - **Stage A (correctness first):** FreeRDP GDI plus the GFX pipeline (`gdi_graphics_pipeline_init`) decodes every codec (Planar, ClearCodec, Progressive/RemoteFX, AVC via FFmpeg/OpenH264) into the GDI primary buffer. On `EndPaint`/`UpdateSurfaces`, only the damaged rects go to GL textures (PBO uploads), then each output is presented.
@@ -76,7 +76,7 @@ The empty clone of `https://github.com/HLalumiere/mstsc-linux.git` sits at `D:\C
 ## Milestones
 - **M0 — Foundation:** workspace, vendored FreeRDP build in WSL2, `freerdp-sys` bindgen, `rdpfile` with a test corpus of real-world .rdp files (UTF-16 with BOM, signed, RemoteApp, gateway), and `layout` with its unit tests.
 - **M1 — First pixels:** single window (xdg_toplevel), NLA connection, Stage A rendering, keyboard and mouse, text clipboard, cert prompt, CLI `/v:`.
-- **M2 — mstsc fullscreen:** per-output fullscreen surfaces, multimon/span/selectedmonitors, HiDPI and fractional scaling, hotplug through DISPLAYCONTROL, shortcut inhibit, connection bar, `/l`.
+- **M2 — mstsc fullscreen:** per-output fullscreen surfaces, multimon/span/selectedmonitors, HiDPI and fractional scaling, hotplug through DISPLAYCONTROL, shortcut inhibit, connection bar with a debug statistics overlay, `/l`.
 - **M3 — Acceleration:** Stage B with VA-API zero-copy AVC444, GPU compositing, frame pacing and latency tuning, relative mouse.
 - **M4 — Redirection:** PipeWire audio in and out, rich clipboard and files, drives, printers, smartcard, USB, cameras, touch and pen.
 - **M5 — Enterprise:** RD Gateway, Kerberos/KDC proxy, AAD, RemoteApp, signed .rdp, libsecret, auto-reconnect.
