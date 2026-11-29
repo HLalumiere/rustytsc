@@ -1,4 +1,4 @@
-//! `mstsc-session`: one RDP connection in a Wayland window.
+//! `rustytsc-session`: one RDP connection in a Wayland window.
 //!
 //! Reads an `.rdp` file and/or mstsc-style switches, connects with FreeRDP on its own
 //! thread, and shows the desktop in an xdg_toplevel. Exit status: 0 for a normal end
@@ -43,14 +43,14 @@ fn main() -> ExitCode {
         }
         Ok(o) => o,
         Err(e) => {
-            eprintln!("mstsc-session: {e}\n{}", cli::USAGE);
+            eprintln!("rustytsc-session: {e}\n{}", cli::USAGE);
             return ExitCode::from(2);
         }
     };
     match run(opts) {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("mstsc-session: {e}");
+            eprintln!("rustytsc-session: {e}");
             ExitCode::from(2)
         }
     }

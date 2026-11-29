@@ -234,7 +234,7 @@ impl SettingsRef {
         // user's profile instead of adding ours, so the server's culture decides how keys
         // are interpreted. Keys are sent as scancodes, which carry no layout.
         self.set_u32(U::FreeRDP_KeyboardLayout, 0)?;
-        self.set_string(S::FreeRDP_ClientProductId, Some("mstsc-linux"))?;
+        self.set_string(S::FreeRDP_ClientProductId, Some("rustytsc"))?;
         Ok(())
     }
 

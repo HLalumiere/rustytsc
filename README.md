@@ -1,9 +1,9 @@
-# mstsc-linux
+# rustytsc
 
-A Wayland-native Remote Desktop (RDP) client for Linux. The goal is to match Windows
-`mstsc.exe`: true multi-monitor fullscreen, GPU-accelerated rendering, standard `.rdp`
-files, and every feature that can work on Linux. It is written in Rust on top of
-[FreeRDP 3](https://github.com/FreeRDP/FreeRDP).
+A Wayland-native Remote Desktop (RDP) client for Linux. The name is a nod to Windows'
+`mstsc.exe`, which it aims to match: true multi-monitor fullscreen, GPU-accelerated
+rendering, standard `.rdp` files, and every feature that can work on Linux. It is
+written in Rust on top of [FreeRDP 3](https://github.com/FreeRDP/FreeRDP).
 
 ## Why
 
@@ -84,7 +84,7 @@ Details: [docs/PLAN.md](docs/PLAN.md) (design) and [docs/STATUS.md](docs/STATUS.
 - Reads and writes standard `.rdp` files (UTF-16 or UTF-8), keeping unknown settings.
 - Signed `.rdp` file verification.
 - RemoteApp: each remote application gets its own window.
-- mstsc command line: `mstsc [file.rdp] [/v:host[:port]] [/g:gateway] [/admin] [/f]
+- mstsc-compatible command line: `rustytsc [file.rdp] [/v:host[:port]] [/g:gateway] [/admin] [/f]
   [/w: /h:] [/public] [/span] [/multimon] [/l] [/prompt] [/restrictedAdmin] [/remoteGuard]`.
 - Opens `.rdp` files from the file manager.
 
@@ -96,13 +96,13 @@ Details: [docs/PLAN.md](docs/PLAN.md) (design) and [docs/STATUS.md](docs/STATUS.
 
 ## Trying it
 
-The session binary is `mstsc-session`. A connection dialog comes later (M6).
+The session binary is `rustytsc-session`. A connection dialog comes later (M6).
 
 ```sh
-bash scripts/cargo.sh run -p mstsc-session -- myhost.rdp
-bash scripts/cargo.sh run -p mstsc-session -- /v:myhost /w:1600 /h:900
-bash scripts/cargo.sh run -p mstsc-session -- myhost.rdp /allow:clipboard   # keep chosen redirections from an untrusted file
-bash scripts/cargo.sh run -p mstsc-session -- /l                            # list monitors
+bash scripts/cargo.sh run -p rustytsc-session -- myhost.rdp
+bash scripts/cargo.sh run -p rustytsc-session -- /v:myhost /w:1600 /h:900
+bash scripts/cargo.sh run -p rustytsc-session -- myhost.rdp /allow:clipboard   # keep chosen redirections from an untrusted file
+bash scripts/cargo.sh run -p rustytsc-session -- /l                            # list monitors
 ```
 
 Credentials and certificate questions are asked in the terminal for now.

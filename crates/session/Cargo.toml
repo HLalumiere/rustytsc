@@ -1,5 +1,5 @@
 [package]
-name = "mstsc-session"
+name = "rustytsc-session"
 description = "Session process: one RDP connection shown in Wayland windows"
 version.workspace = true
 edition.workspace = true
@@ -9,7 +9,7 @@ license.workspace = true
 publish = false
 
 [[bin]]
-name = "mstsc-session"
+name = "rustytsc-session"
 path = "src/main.rs"
 
 [dependencies]

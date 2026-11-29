@@ -1,7 +1,7 @@
 //! Headless connection test: connect, wait, save the desktop as a PPM image, disconnect.
 //!
 //! ```sh
-//! MSTSC_USER='CORP\alice' MSTSC_PASSWORD=... \
+//! RUSTYTSC_USER='CORP\alice' RUSTYTSC_PASSWORD=... \
 //!   scripts/cargo.sh run -p freerdp --example connect -- host[:port] | file.rdp \
 //!   [--accept-cert] [--seconds 8] [--out desktop.ppm] [--size 1920x1080]
 //! ```
@@ -30,7 +30,7 @@ struct Headless {
 }
 
 impl Handler for Headless {
-    /// First request: `MSTSC_USER`/`MSTSC_PASSWORD`, else a tty prompt. A second request
+    /// First request: `RUSTYTSC_USER`/`RUSTYTSC_PASSWORD`, else a tty prompt. A second request
     /// means the credentials were rejected, so cancel instead of looping.
     fn authenticate(&mut self, req: &AuthRequest) -> Option<Credentials> {
         eprintln!("auth requested: {:?} (user {:?})", req.reason, req.username);
@@ -39,14 +39,14 @@ impl Handler for Headless {
             return None;
         }
         self.asked = true;
-        let user = std::env::var("MSTSC_USER")
+        let user = std::env::var("RUSTYTSC_USER")
             .ok()
             .or(req.username.clone())
             .or_else(|| prompt("Username (DOMAIN\\user): ", true));
-        let password = std::env::var("MSTSC_PASSWORD").ok().or_else(|| prompt("Password: ", false));
+        let password = std::env::var("RUSTYTSC_PASSWORD").ok().or_else(|| prompt("Password: ", false));
         let (domain, username) = match user.as_deref().and_then(|u| u.split_once('\\')) {
             Some((d, u)) => (Some(d.to_string()), Some(u.to_string())),
-            None => (std::env::var("MSTSC_DOMAIN").ok().or(req.domain.clone()), user),
+            None => (std::env::var("RUSTYTSC_DOMAIN").ok().or(req.domain.clone()), user),
         };
         Some(Credentials { username, domain, password })
     }

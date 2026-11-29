@@ -122,7 +122,7 @@ pub struct App {
     pub ended: Option<DisconnectReason>,
     pub title: String,
     pub start_fullscreen: bool,
-    /// Try EGL/GLES presentation (off with MSTSC_RENDERER=shm or after a failure).
+    /// Try EGL/GLES presentation (off with RUSTYTSC_RENDERER=shm or after a failure).
     use_gl: bool,
     win: Option<Win>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
@@ -181,7 +181,7 @@ impl App {
             ended: None,
             title: "Remote Desktop".into(),
             start_fullscreen: false,
-            use_gl: std::env::var("MSTSC_RENDERER").map_or(true, |v| v != "shm"),
+            use_gl: std::env::var("RUSTYTSC_RENDERER").map_or(true, |v| v != "shm"),
             win: None,
             keyboard: None,
             pointer: None,
@@ -256,7 +256,7 @@ impl App {
             .map(|f| f.get_fractional_scale(&surface, qh, surface.clone()));
         let window = self.xdg_shell.create_window(surface, WindowDecorations::RequestServer, qh);
         window.set_title(self.title.clone());
-        window.set_app_id("io.github.hlalumiere.mstsc");
+        window.set_app_id("io.github.hlalumiere.rustytsc");
         if self.start_fullscreen {
             window.set_fullscreen(None);
         }

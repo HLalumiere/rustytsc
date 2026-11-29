@@ -1,6 +1,6 @@
 //! mstsc-style command line.
 //!
-//! `mstsc-session [file.rdp] [/v:host[:port]] [/g:gateway] [/admin] [/f] [/w:N /h:N]
+//! `rustytsc-session [file.rdp] [/v:host[:port]] [/g:gateway] [/admin] [/f] [/w:N /h:N]
 //! [/public] [/span] [/multimon] [/prompt] [/restrictedAdmin] [/remoteGuard]
 //! [/allow:clipboard,...] [--trust-file] [/l]`
 //!
@@ -58,7 +58,7 @@ pub struct Options {
 }
 
 /// Usage text printed for `/?` or a bad command line.
-pub const USAGE: &str = "usage: mstsc-session [file.rdp] [/v:host[:port]] [/g:gateway] [/admin] [/f] \
+pub const USAGE: &str = "usage: rustytsc-session [file.rdp] [/v:host[:port]] [/g:gateway] [/admin] [/f] \
 [/w:width /h:height] [/public] [/span] [/multimon] [/prompt] [/restrictedAdmin] [/remoteGuard] [/allow:clipboard,drives,...] [--trust-file] [/l]";
 
 /// Parse arguments (without the program name). Errors name the bad argument. Needs a

@@ -1,4 +1,4 @@
-# mstsc-linux — Wayland-native RDP client with full mstsc parity
+# rustytsc — Wayland-native RDP client with full mstsc parity
 
 ## Context
 Linux RDP clients (xfreerdp, sdl-freerdp, Remmina, GNOME Connections) don't match mstsc.exe on the things power users depend on. They have no true multi-monitor fullscreen on Wayland (one fullscreen surface per output, monitor layout sent to the server). They render mostly on the CPU. And their .rdp file support is partial. The goal is a client that opens any standard `.rdp` file, spans or selects monitors like `/multimon` and `/span`, renders on the GPU with low latency, and supports every RDP feature that can work on Linux.
@@ -11,8 +11,8 @@ Linux RDP clients (xfreerdp, sdl-freerdp, Remmina, GNOME Connections) don't matc
 ## Architecture
 
 ### Process model (same as mstsc)
-- `mstsc` launcher: parses the command line, shows the GTK4 dialog, then starts one **session process per connection**. A crash in one session doesn't affect the others, and each session gets its own clean `wl_display`.
-- `mstsc-session`: connects, renders and handles input. It talks to the launcher over a small IPC socket for credential and cert prompts. The prompts appear in GTK, but the session itself has no GTK dependency.
+- `rustytsc` launcher: parses the command line, shows the GTK4 dialog, then starts one **session process per connection**. A crash in one session doesn't affect the others, and each session gets its own clean `wl_display`.
+- `rustytsc-session`: connects, renders and handles input. It talks to the launcher over a small IPC socket for credential and cert prompts. The prompts appear in GTK, but the session itself has no GTK dependency.
 
 ### Cargo workspace layout
 ```
@@ -27,7 +27,7 @@ crates/
   audio/          PipeWire playback/capture backends (rdpsnd / audin)
   devices/        glue for FreeRDP drive/printer/smartcard/usb/camera channels + config
   ui/             GTK4 + libadwaita connection dialog (mstsc tabs), prompts, connection bar settings
-bin/mstsc, bin/mstsc-session
+bin/rustytsc, bin/rustytsc-session
 ```
 
 ### Multi-monitor fullscreen
@@ -67,7 +67,7 @@ bin/mstsc, bin/mstsc-session
 
 ### .rdp files and CLI compatibility
 - `rdpfile` has a full key table (type `s`/`i`/`b`) and keeps unknown keys and their order when round-tripping. Its typed `RdpConfig` is applied to `rdpSettings` through `freerdp`.
-- CLI mirrors mstsc: `mstsc [file.rdp] [/v:host[:port]] [/g:gw] [/admin] [/f] [/w: /h:] [/public] [/span] [/multimon] [/l] [/edit file] [/prompt] [/remoteGuard] [/restrictedAdmin]`. `/l` lists monitors with the IDs `selectedmonitors` uses.
+- CLI mirrors mstsc: `rustytsc [file.rdp] [/v:host[:port]] [/g:gw] [/admin] [/f] [/w: /h:] [/public] [/span] [/multimon] [/l] [/edit file] [/prompt] [/remoteGuard] [/restrictedAdmin]`. `/l` lists monitors with the IDs `selectedmonitors` uses.
 - Desktop integration: `.desktop` file plus the `application/x-rdp` MIME association, so double-clicking a file connects.
 
 ## Repository

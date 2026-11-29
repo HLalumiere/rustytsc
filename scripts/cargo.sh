@@ -3,6 +3,6 @@
 # /mnt/d (9p) is several times slower. Usage: scripts/cargo.sh test --workspace
 set -euo pipefail
 source "$HOME/.cargo/env"
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/mstsc-linux/target}"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/rustytsc/target}"
 cd "$(dirname "$0")/.."
 exec cargo "$@"

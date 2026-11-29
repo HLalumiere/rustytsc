@@ -17,7 +17,7 @@ Live dashboard: https://claude.ai/artifact/JcJ2NCDY4DX95hNCzr5acA
   - `SessionHandle` queues `InputEvent`s (scancodes, Unicode, mouse, X buttons, hi-res wheel, focus) from any thread, and `disconnect()` also aborts a connect that's still in progress.
   - FreeRDP's common channel handler wires rdpgfx/video/geometry to GDI.
   - For an IP-literal target, Negotiate skips Kerberos and U2U (`!kerberos,!u2u`), as Windows does. Otherwise every connect waits about 30 s for KDC discovery.
-  - Example `crates/freerdp/examples/connect.rs` connects headless, saves the desktop as a PPM (`scripts/ppm2png.py` converts it) and reports the disconnect reason. Credentials come from `MSTSC_USER`/`MSTSC_PASSWORD`, or from a no-echo prompt on the terminal.
+  - Example `crates/freerdp/examples/connect.rs` connects headless, saves the desktop as a PPM (`scripts/ppm2png.py` converts it) and reports the disconnect reason. Credentials come from `RUSTYTSC_USER`/`RUSTYTSC_PASSWORD`, or from a no-echo prompt on the terminal.
 - **First real connection (2026-11-29):** a Windows 11 host on the LAN (`192.168.0.104`), from WSL, using a user-supplied `.rdp` file (kept untracked; root-level `*.rdp` files are git-ignored). TLS with a self-signed certificate (accepted for that session), NLA via NTLM, all channels loaded (GFX, disp, rdpsnd, rdpdr with smartcard and printer, rdpewa), a 2560×1440 desktop captured correctly after 55 frame updates, and a clean local disconnect.
   `bash scripts/cargo.sh run -p freerdp --example connect -- file.rdp --accept-cert --out local/desktop.ppm`
 - **Multi-monitor over the wire:** for a `use multimon` file (or `--monitors WxH,...`), the example builds virtual outputs, runs them through `layout::build` and sends the result with `Settings::set_layout`. With the same host and two 2560×1440 monitors (`selectedmonitors:s:0,1`), the server returned a 5120×1440 desktop with a taskbar on each monitor (true multimon, not a stretched span).
@@ -36,19 +36,19 @@ Live dashboard: https://claude.ai/artifact/JcJ2NCDY4DX95hNCzr5acA
 - Correction: FreeRDP's "host key has changed" banner on the first connection is printed by its *new*-certificate path (`tls.c`, `match == 1`). Our callback correctly got `VerifyCertificateEx`, with the mismatch flag set.
 
 ## M1 progress
-- `crates/session` (`mstsc-session` binary): one xdg_toplevel showing the desktop through wl_shm buffers.
+- `crates/session` (`rustytsc-session` binary): one xdg_toplevel showing the desktop through wl_shm buffers.
   - Presentation: damage-tracked copies into up to 4 shm buffers, paced by frame callbacks. wp_viewporter and wp_fractional_scale keep the desktop 1:1 with physical pixels; a compositor-chosen size (maximized, tiled) scales it for now.
   - Input: evdev keys to RDP scancodes (`keymap.rs`, layout-independent), client-side repeat sent as RDP repeats, Num/Caps Lock sync on focus, held keys released on focus loss, Pause/Ctrl+Break, pointer with X1/X2, vertical and horizontal wheel. Ctrl+Alt+Enter toggles fullscreen.
   - Terminal prompts for credentials and certificates ("always" goes to FreeRDP's known_hosts; not offered with `/public`).
   - mstsc command line: `file.rdp`, `/v: /g: /f /w: /h: /admin /public /prompt /restrictedAdmin /remoteGuard /multimon /span`, plus `--trust-file`.
 - **Verified 2026-11-29** against the same Windows 11 host from WSLg: window at 1600×900, NTLM logon, picture, keyboard and mouse all working.
-  `bash scripts/cargo.sh run -p mstsc-session -- file.rdp /w:1600 /h:900`
+  `bash scripts/cargo.sh run -p rustytsc-session -- file.rdp /w:1600 /h:900`
 - Server pointer shapes (`freerdp::PointerUpdate`, `cursor.rs`): decoded by FreeRDP, premultiplied, shown as a cursor surface scaled like the desktop; hidden and default pointers too. Verified live 2026-11-29 (I-beam, resize, hand shapes).
 - Text clipboard (`freerdp::ClipboardEvent`, `app/clip.rs`, `cliptext.rs`): Wayland selection to CF_UNICODETEXT and back, CRLF/LF conversion, delayed rendering with a cache, our own selection marked so its echo is ignored. `/allow:clipboard,...` keeps chosen redirections from an untrusted file. Verified live 2026-11-29 in both directions, multi-line.
 - Localization: the client sends keyboard layout 0, so the session keeps the remote user's own input languages and the server's culture decides how keys are read (regression test in `settings.rs`). Keys travel as scancodes; the remote layout and IME do the rest, and no local IME is involved. Keys without a scancode that still produce text are sent as Unicode. Verified live 2026-11-29: switching the remote session to French gave AZERTY letters, AltGr+E gave €, and the ^ dead key gave ê.
   - Not handled: Japanese 106/109 and Korean physical keyboards need keyboard type 7/8 at connect; that means detecting the local keyboard model.
   - Fixed during the test: odd-sized server cursors panicked, because shm slots are padded to 64 bytes.
-- EGL/GLES presentation (`render.rs`): the desktop is one GLES texture, damaged rects uploaded with glTexSubImage2D, drawn as one quad; libEGL loaded at run time; falls back to shm on any failure (`MSTSC_RENDERER=shm` forces it). Verified live 2026-11-29 on WSLg. At startup the client sets `EGL_LOG_LEVEL=fatal` (Mesa's harmless driver-probing warnings) and, on WSL, `GALLIUM_DRIVER=d3d12` (GPU driver, no zink attempt), each only if unset. The log line names the GL driver; on WSLg it is D3D12 on the GPU.
+- EGL/GLES presentation (`render.rs`): the desktop is one GLES texture, damaged rects uploaded with glTexSubImage2D, drawn as one quad; libEGL loaded at run time; falls back to shm on any failure (`RUSTYTSC_RENDERER=shm` forces it). Verified live 2026-11-29 on WSLg. At startup the client sets `EGL_LOG_LEVEL=fatal` (Mesa's harmless driver-probing warnings) and, on WSL, `GALLIUM_DRIVER=d3d12` (GPU driver, no zink attempt), each only if unset. The log line names the GL driver; on WSLg it is D3D12 on the GPU.
 - **M1 is complete.** Next: M2 (per-output fullscreen, multimon/span, dynamic resolution, shortcut inhibit, connection bar). Multi-monitor files fall back to one window until M2.
 
 ## Not verified yet
