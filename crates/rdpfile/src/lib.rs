@@ -408,7 +408,7 @@ fn parse_line(line: &str) -> Line {
 fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
     // Work on bytes: slicing a &str at odd offsets panics on multi-byte characters.
     let b = s.as_bytes();
-    if b.len() % 2 != 0 {
+    if !b.len().is_multiple_of(2) {
         return Err("odd number of hex digits".into());
     }
     let nibble = |c: u8| match c {

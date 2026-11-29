@@ -59,7 +59,7 @@ pub(crate) fn encode(enc: Encoding, text: &str) -> Vec<u8> {
 
 /// Strict UTF-16LE decode (no BOM expected). Odd byte counts and unpaired surrogates fail.
 fn decode_utf16le(bytes: &[u8]) -> Result<String, Error> {
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         return Err(Error::InvalidUtf16);
     }
     let units = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]));
@@ -70,7 +70,7 @@ fn decode_utf16le(bytes: &[u8]) -> Result<String, Error> {
 
 /// BOM-less UTF-16LE: even length, and most odd-index bytes are NUL (ASCII-range text).
 fn looks_like_utf16le(bytes: &[u8]) -> bool {
-    if bytes.len() < 4 || bytes.len() % 2 != 0 {
+    if bytes.len() < 4 || !bytes.len().is_multiple_of(2) {
         return false;
     }
     let sample = &bytes[..bytes.len().min(512)];
