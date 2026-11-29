@@ -23,17 +23,28 @@ Live dashboard: https://claude.ai/artifact/JcJ2NCDY4DX95hNCzr5acA
 - **Multi-monitor over the wire:** for a `use multimon` file (or `--monitors WxH,...`), the example builds virtual outputs, runs them through `layout::build` and sends the result with `Settings::set_layout`. With the same host and two 2560×1440 monitors (`selectedmonitors:s:0,1`), the server returned a 5120×1440 desktop with a taskbar on each monitor (true multimon, not a stretched span).
 - **Mixed resolutions and scales, verified on the same host:** `--monitors 2560x1440,1920x1080@1.25+2560+576` (`WxH[@scale][+X+Y]`, logical coordinates as Wayland reports them) sent monitor 1 bottom-aligned at (2560,360) on a 4480×1440 desktop. Windows drew its taskbar at 60 px against 48 px on monitor 0, so the 125% per-monitor scale was applied.
   - Two bugs found and fixed along the way. `layout` pushed offset monitors to the top/left edge; now start/end/centre alignment is kept, with a randomized no-overlap test. `set_layout` never set `HasMonitorAttributes`, so FreeRDP left out TS_UD_CS_MONITOR_EX and the per-monitor scales never reached the server.
-- 38 tests passing (`bash scripts/cargo.sh test --workspace`).
+- 51 tests passing (`bash scripts/cargo.sh test --workspace`).
+
+## Security review (2026-11-30), all findings fixed
+1. **Parser differential (high):** FreeRDP's raw `.rdp` parser read keys, types and integers differently from `rdpfile` (leading spaces, `S:`, `0x0`/`0junk`). A crafted file showed `good.example` at authentication level 2 but connected to `evil.example` at level 0 (no certificate check). Now FreeRDP only gets `RdpFile::canonical_text()`, and `rdpfile` parses integers strictly (decimal i32, `i` entries only). There is a regression test with the exact file.
+2. **Callback data race (high):** FreeRDP calls `EndPaint`/`DesktopResize` from its dynamic-channel thread and `SetKeyboardIndicators` from the session thread, at the same time. The handler and damage list are now behind mutexes and the disconnect flag is atomic. The `Handler` docs say which thread calls what.
+3. **Untrusted `.rdp` files (medium):** `rdpfile::trust::{assess, restrict}` and `FileTrust` in `apply_rdp_file`. An untrusted file only gets the redirections the user allows, every other one is explicitly off, and level 0 becomes 2. The consent UI itself is M6 work. Signatures are still not verified, so signed files are treated as unsigned.
+4. **FreeRDP CLI prompts (medium):** gateway consent, smart card choice and logon errors go through new `Handler` methods, with defaults that fail closed. `GetAccessToken` is unset (it's variadic in C, and FreeRDP's versions prompt on stdin), so AAD sign-in fails cleanly until M5.
+5. Hex decoding panicked on non-ASCII `b:` values. 6. Passwords weren't wiped: `Credentials` now zeroizes on drop and redacts `Debug`, and temporary C copies are zeroed. 7. Framebuffer vs desktop coordinates: documented on `InputEvent`, plus `Layout::to_framebuffer` / `framebuffer_rect`. 8. Connect hooks now go through `rdpClientContext`, so FreeRDP's common wrappers run. 9. Mixed line endings round-trip exactly. 10. `layout::build` rejects duplicate output ids.
+- Checked and fine: certificate decisions fail closed (also on panic), no unwinding into C, abort-during-connect can't use a freed context, no secrets or captures in git history.
+- Correction: FreeRDP's "host key has changed" banner on the first connection is printed by its *new*-certificate path (`tls.c`, `match == 1`). Our callback correctly got `VerifyCertificateEx`, with the mismatch flag set.
 
 ## Not verified yet
+- **After the security fixes, no live connection yet.** The connect hooks moved to `rdpClientContext`; run the connect example once to confirm `post_connect` and frames still work.
+- Framebuffer origin with monitors left of or above the primary: it follows xfreerdp's convention, but hasn't been checked against a live server.
 - Kerberos against a real KDC: from WSL, DNS can't find the `ecsdomain.com` KDC. It needs a host-name target plus krb5.conf or DNS SRV records.
-- FreeRDP reported "host key has changed" for this host because `~/.config/freerdp/server/192.168.0.104_3389.pem` already existed. Our callback gets the new-certificate path, not the changed-certificate one. Check how the changed/mismatch flags reach `CertificateInfo` before building the prompt UI.
 - The `system` feature of freerdp-sys (linking against distro FreeRDP through pkg-config) hasn't been tested.
 
 ## Not done yet
 - MS-RDPEMSC (mouse cursor channel): FreeRDP only implements the server side, so we'll need our own client DVC plugin.
 - Signed .rdp verification: the signed scope is parsed, but the PKCS#7 signature isn't checked yet.
-- Pointer (cursor shape) callbacks, gateway messages, smartcard choice and the AAD access-token callback aren't wired into `Handler` yet.
+- Pointer (cursor shape) callbacks and the AAD access-token callback aren't wired into `Handler` yet. AAD needs a small C shim, because the callback is variadic.
+- Consent prompt for untrusted `.rdp` files (UI on top of `rdpfile::trust::assess`).
 - Crates stay `publish = false`: the short names (`layout`, `freerdp`) are taken or too generic for crates.io, so publishing waits for a naming pass.
 
 ## Next steps (M1)
