@@ -16,6 +16,12 @@ Built in Rust on top of [FreeRDP 3](https://github.com/FreeRDP/FreeRDP).
 Ubuntu 24.04 (WSL2 or bare metal):
 
 ```sh
-bash scripts/setup-wsl.sh
-cargo test --workspace
+git submodule update --init --depth 1   # vendor/FreeRDP, pinned to 3.33.1
+bash scripts/setup-wsl.sh               # build deps + Rust
+bash scripts/cargo.sh test --workspace  # cargo with the target dir on the Linux filesystem
+bash scripts/freerdp-features.sh        # show which FreeRDP features/channels were built
 ```
+
+The first build compiles FreeRDP from `vendor/FreeRDP`, which takes several minutes. Use
+`cargo build -p freerdp-sys --no-default-features --features system` to link against a
+system FreeRDP 3 instead.

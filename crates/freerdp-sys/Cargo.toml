@@ -1,0 +1,22 @@
+[package]
+name = "freerdp-sys"
+description = "Raw FFI bindings to FreeRDP 3 (libfreerdp3, libfreerdp-client3, libwinpr3)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+links = "freerdp3"
+build = "build.rs"
+
+[features]
+default = ["vendored"]
+# Build the pinned FreeRDP from vendor/FreeRDP with our channel selection.
+vendored = ["dep:cmake"]
+# Link against the system FreeRDP 3 found through pkg-config instead.
+system = []
+
+[build-dependencies]
+bindgen = "0.71"
+cmake = { version = "0.1", optional = true }
+pkg-config = "0.3"

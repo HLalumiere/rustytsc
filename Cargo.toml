@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/rdpfile", "crates/layout"]
+members = ["crates/rdpfile", "crates/layout", "crates/freerdp-sys"]
 
 [workspace.package]
 version = "0.1.0"

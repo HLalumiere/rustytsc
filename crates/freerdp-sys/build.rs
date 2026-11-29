@@ -1,0 +1,178 @@
+//! Builds (or finds) FreeRDP 3 and generates bindings.
+//!
+//! Vendored mode builds `vendor/FreeRDP` as shared libraries into `OUT_DIR`, with the
+//! client channel set this project needs and none of FreeRDP's own clients or servers.
+//! The library directory is exported as `DEP_FREERDP3_LIBDIR` so binaries can embed an
+//! rpath (see `crates/freerdp/build.rs`).
+
+use std::env;
+use std::path::PathBuf;
+
+fn main() {
+    println!("cargo:rerun-if-changed=wrapper.h");
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=FREERDP_SYS_JOBS");
+
+    // `--features system` wins over the default `vendored` feature.
+    let include_dirs = if env::var_os("CARGO_FEATURE_SYSTEM").is_some() {
+        system()
+    } else {
+        vendored()
+    };
+
+    generate_bindings(&include_dirs);
+}
+
+fn system() -> Vec<PathBuf> {
+    let mut includes = Vec::new();
+    for lib in ["freerdp-client3", "freerdp3", "winpr3"] {
+        let l = pkg_config::Config::new()
+            .atleast_version("3.10")
+            .probe(lib)
+            .unwrap_or_else(|e| panic!("pkg-config could not find {lib}: {e}"));
+        includes.extend(l.include_paths);
+    }
+    includes
+}
+
+#[cfg(feature = "vendored")]
+fn vendored() -> Vec<PathBuf> {
+    let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let src = manifest.join("../../vendor/FreeRDP");
+    assert!(
+        src.join("CMakeLists.txt").exists(),
+        "vendor/FreeRDP is missing: run `git submodule update --init`"
+    );
+    // Rebuild only when the pinned submodule commit changes, not on every source file.
+    let git_head = manifest.join("../../.git/modules/vendor/FreeRDP/HEAD");
+    if git_head.exists() {
+        println!("cargo:rerun-if-changed={}", git_head.display());
+    }
+
+    let mut cfg = cmake::Config::new(&src);
+    cfg.generator("Ninja").profile("RelWithDebInfo");
+    if let Ok(jobs) = env::var("FREERDP_SYS_JOBS") {
+        cfg.build_arg(format!("-j{jobs}"));
+    }
+
+    let on = |c: &mut cmake::Config, keys: &[&str]| {
+        for k in keys {
+            c.define(k, "ON");
+        }
+    };
+    let off = |c: &mut cmake::Config, keys: &[&str]| {
+        for k in keys {
+            c.define(k, "OFF");
+        }
+    };
+
+    on(
+        &mut cfg,
+        &[
+            "BUILD_SHARED_LIBS",
+            "WITH_CLIENT",
+            "WITH_CLIENT_COMMON",
+            "WITH_CLIENT_CHANNELS",
+            "WITH_CHANNELS",
+            "WITH_SIMD",
+            // codecs
+            "WITH_FFMPEG",
+            "WITH_FFMPEG_HWACCEL", // VA-API H.264 decode inside FreeRDP (Stage A)
+            "WITH_SWSCALE",
+            "WITH_DSP_FFMPEG",
+            "WITH_VIDEO_FFMPEG",
+            "WITH_JPEG",
+            "WITH_OPUS",
+            // auth / security
+            "WITH_KRB5",
+            "WITH_AAD",
+            "WITH_SMARTCARD_PCSC",
+            // devices
+            "WITH_PULSE",
+            "WITH_CUPS",
+            "WITH_FUSE",
+            "WITH_URIPARSER",
+            "CHANNEL_URBDRC",
+            "CHANNEL_URBDRC_CLIENT",
+            "CHANNEL_RDPECAM",
+            "CHANNEL_RDPECAM_CLIENT",
+            "CHANNEL_RDPEWA",
+            "CHANNEL_RDPEWA_CLIENT",
+            // CHANNEL_RDPEMSC has no client implementation in FreeRDP 3.33 (server only).
+        ],
+    );
+    off(
+        &mut cfg,
+        &[
+            "BUILD_TESTING",
+            "WITH_CLIENT_SDL",
+            "WITH_X11",
+            "WITH_WAYLAND",
+            "WITH_SERVER",
+            "WITH_SERVER_CHANNELS",
+            "WITH_SHADOW",
+            "WITH_PROXY",
+            "WITH_PLATFORM_SERVER",
+            "WITH_SAMPLE",
+            "WITH_MANPAGES",
+            "WITH_WINPR_TOOLS",
+            "WITH_INSTALL_CLIENT_DESKTOP_FILES",
+            "WITH_WEBVIEW",
+            "WITH_ALSA",
+            "WITH_OSS",
+            "WITH_OPENH264",
+            "WITH_CCACHE",
+            "WITH_CLANG_FORMAT",
+            // FreeRDP-only extensions with unstable ABI; not used by Windows servers.
+            "WITH_GFX_AV1",
+            "WITH_GFX_AZURE",
+        ],
+    );
+    // Keep our install self-contained.
+    cfg.define("CMAKE_INSTALL_LIBDIR", "lib");
+
+    let dst = cfg.build();
+    let libdir = dst.join("lib");
+    println!("cargo:rustc-link-search=native={}", libdir.display());
+    for lib in ["freerdp-client3", "freerdp3", "winpr3"] {
+        println!("cargo:rustc-link-lib=dylib={lib}");
+    }
+    // Lets this crate's own tests find the libraries at run time.
+    println!("cargo:rustc-link-arg=-Wl,-rpath,{}", libdir.display());
+    // Exposed to dependents as DEP_FREERDP3_LIBDIR / DEP_FREERDP3_ROOT.
+    println!("cargo:libdir={}", libdir.display());
+    println!("cargo:root={}", dst.display());
+
+    let inc = dst.join("include");
+    vec![inc.join("freerdp3"), inc.join("winpr3")]
+}
+
+#[cfg(not(feature = "vendored"))]
+fn vendored() -> Vec<PathBuf> {
+    panic!("enable either the `vendored` (default) or `system` feature of freerdp-sys");
+}
+
+fn generate_bindings(include_dirs: &[PathBuf]) {
+    let mut b = bindgen::Builder::default()
+        .header("wrapper.h")
+        .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()))
+        // Only FreeRDP/WinPR declarations, not libc and system headers.
+        .allowlist_file(r".*/(freerdp3|winpr3)/.*")
+        .allowlist_recursively(true)
+        .default_enum_style(bindgen::EnumVariation::ModuleConsts)
+        .derive_default(true)
+        .derive_debug(true)
+        .layout_tests(false)
+        .generate_comments(false)
+        .size_t_is_usize(true)
+        // Inline helpers that bindgen can't link against.
+        .blocklist_function(".*_inline$");
+    for dir in include_dirs {
+        b = b.clang_arg(format!("-I{}", dir.display()));
+    }
+    let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join("bindings.rs");
+    b.generate()
+        .expect("bindgen failed on FreeRDP headers")
+        .write_to_file(&out)
+        .expect("could not write bindings");
+}
