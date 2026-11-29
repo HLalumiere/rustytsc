@@ -8,6 +8,7 @@
 use std::env;
 use std::path::PathBuf;
 
+/// Locate or build FreeRDP, emit link flags, then generate `bindings.rs`.
 fn main() {
     println!("cargo:rerun-if-changed=wrapper.h");
     println!("cargo:rerun-if-changed=build.rs");
@@ -23,6 +24,8 @@ fn main() {
     generate_bindings(&include_dirs);
 }
 
+/// Use the system FreeRDP via pkg-config (≥ 3.10) and return its include dirs. Panics
+/// (failing the build) if any of the three libraries is missing.
 fn system() -> Vec<PathBuf> {
     let mut includes = Vec::new();
     for lib in ["freerdp-client3", "freerdp3", "winpr3"] {
@@ -35,6 +38,9 @@ fn system() -> Vec<PathBuf> {
     includes
 }
 
+/// Build `vendor/FreeRDP` with CMake into `OUT_DIR` (shared libs, client channels only),
+/// emit link and rpath flags, and return the installed include dirs. Panics if the
+/// submodule is missing or the CMake build fails.
 #[cfg(feature = "vendored")]
 fn vendored() -> Vec<PathBuf> {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
@@ -147,11 +153,14 @@ fn vendored() -> Vec<PathBuf> {
     vec![inc.join("freerdp3"), inc.join("winpr3")]
 }
 
+/// Neither feature enabled: fail the build with a clear message.
 #[cfg(not(feature = "vendored"))]
 fn vendored() -> Vec<PathBuf> {
     panic!("enable either the `vendored` (default) or `system` feature of freerdp-sys");
 }
 
+/// Run bindgen over `wrapper.h`, restricted to FreeRDP/WinPR headers, and write
+/// `OUT_DIR/bindings.rs`. Panics if libclang can't parse the headers.
 fn generate_bindings(include_dirs: &[PathBuf]) {
     let mut b = bindgen::Builder::default()
         .header("wrapper.h")

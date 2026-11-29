@@ -36,12 +36,14 @@ pub struct Credentials {
 }
 
 impl Drop for Credentials {
+    /// Overwrites the password bytes before the memory is released.
     fn drop(&mut self) {
         self.password.zeroize();
     }
 }
 
 impl std::fmt::Debug for Credentials {
+    /// Shows username and domain; the password only as `<redacted>` (or `None`).
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Credentials")
             .field("username", &self.username)

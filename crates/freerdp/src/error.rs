@@ -23,6 +23,8 @@ pub enum Error {
 }
 
 impl Error {
+    /// Build from a `freerdp_get_last_error` code and the server's ERRINFO code (0 if none).
+    /// Unknown codes still work; FreeRDP returns placeholder names for them.
     pub(crate) fn from_code(code: u32, error_info: u32) -> Self {
         unsafe {
             Error::FreeRdp {

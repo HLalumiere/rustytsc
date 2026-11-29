@@ -72,6 +72,7 @@ struct Shared {
 }
 
 impl Drop for Shared {
+    /// Closes the wake event once both the handle and the session thread are done with it.
     fn drop(&mut self) {
         unsafe { sys::CloseHandle(self.wake.0) };
     }
@@ -103,6 +104,7 @@ impl SessionHandle {
         }
     }
 
+    /// True once the session thread has exited (after `Handler::disconnected`). Doesn't block.
     pub fn is_finished(&self) -> bool {
         self.thread.as_ref().is_none_or(|t| t.is_finished())
     }
@@ -116,6 +118,8 @@ impl SessionHandle {
 }
 
 impl Drop for SessionHandle {
+    /// Disconnects and waits for the thread. Must not run inside a `Handler` callback
+    /// (the thread would wait for itself).
     fn drop(&mut self) {
         if let Some(t) = self.thread.take() {
             self.disconnect();
@@ -124,10 +128,13 @@ impl Drop for SessionHandle {
     }
 }
 
+/// Entry point for starting connections (see [`Session::start`]).
 pub struct Session;
 
 impl Session {
     /// Start connecting on a new thread. `settings` must at least have a server set.
+    /// Returns at once. Errors only if the wake event or the thread can't be created;
+    /// connection failures arrive later through `Handler::disconnected`.
     pub fn start<H: Handler>(settings: Settings, handler: H) -> Result<SessionHandle, Error> {
         // Manual reset: WinPR doesn't implement auto-reset events (it logs an error and
         // creates a manual-reset one anyway). The loop resets it before draining the queue.
@@ -162,10 +169,12 @@ impl State {
         self.handler.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Note that the local side ended the session (so it isn't reported as an error).
     fn request_disconnect(&self) {
         self.disconnect_requested.store(true, Ordering::SeqCst);
     }
 
+    /// Whether [`request_disconnect`](Self::request_disconnect) was called.
     fn disconnect_requested(&self) -> bool {
         self.disconnect_requested.load(Ordering::SeqCst)
     }
@@ -177,14 +186,25 @@ struct Ctx {
     state: *const State,
 }
 
+/// The Rust state behind a FreeRDP context.
+///
+/// # Safety
+/// `ctx` must be a context created by [`run_inner`] whose state pointer is set, and the
+/// returned reference must not outlive it (it lives until the context is freed).
 unsafe fn state<'a>(ctx: *mut sys::rdpContext) -> &'a State {
     &*(*(ctx as *mut Ctx)).state
 }
 
+/// [`state`] for callbacks that receive the instance instead of the context.
+///
+/// # Safety
+/// As for [`state`]; `instance` must belong to such a context.
 unsafe fn state_of<'a>(instance: *mut sys::freerdp) -> &'a State {
     state((*instance).context)
 }
 
+/// Session thread body: owns the state, runs the connection, then reports the reason to
+/// `Handler::disconnected` exactly once.
 fn run(settings: Settings, handler: Box<dyn Handler>, rx: Receiver<Command>, shared: Arc<Shared>) {
     let state = Box::into_raw(Box::new(State {
         handler: Mutex::new(handler),
@@ -198,6 +218,11 @@ fn run(settings: Settings, handler: Box<dyn Handler>, rx: Receiver<Command>, sha
     handler.disconnected(reason);
 }
 
+/// Create the context (taking ownership of `settings`), run [`session_loop`], then
+/// disconnect and free everything. `shared.ctx` is set only while the context is alive.
+///
+/// # Safety
+/// `state` must stay valid until this returns; nothing else may free it meanwhile.
 unsafe fn run_inner(
     settings: Settings,
     state: *const State,
@@ -229,11 +254,22 @@ unsafe fn run_inner(
     reason
 }
 
+/// The context's last FreeRDP error plus the server's ERRINFO code.
+///
+/// # Safety
+/// `ctx` must be a live context.
 unsafe fn last_error(ctx: *mut sys::rdpContext) -> Error {
     let code = sys::freerdp_get_last_error(ctx);
     Error::from_code(code, sys::freerdp_error_info((*ctx).instance))
 }
 
+/// Connect (blocking), then pump FreeRDP's event handles and our command queue until
+/// the session ends. Returns `Local` for our own disconnects, `Server` for a clean
+/// server-side end, otherwise `Error`. Tries FreeRDP's auto-reconnect when the
+/// connection breaks.
+///
+/// # Safety
+/// `ctx`/`instance` must be a live context and its instance, used only on this thread.
 unsafe fn session_loop(
     ctx: *mut sys::rdpContext,
     instance: *mut sys::freerdp,
@@ -297,6 +333,12 @@ unsafe fn session_loop(
     }
 }
 
+/// Translate one [`InputEvent`] into FreeRDP input calls. Coordinates are clamped to
+/// 0..=65535; wheel deltas beyond ±255 are split into several events. Send failures are
+/// ignored (the connection error surfaces through the event loop).
+///
+/// # Safety
+/// `ctx` must be a live, connected context, used on the session thread.
 unsafe fn send_input(ctx: *mut sys::rdpContext, ev: InputEvent) {
     let cctx = ctx as *mut sys::rdpClientContext;
     let input = (*ctx).input;
@@ -364,6 +406,11 @@ unsafe fn send_input(ctx: *mut sys::rdpContext, ev: InputEvent) {
 // ---------------------------------------------------------------------------
 // Callbacks
 
+/// Point FreeRDP's callbacks at ours. Must run right after the context is created,
+/// before `freerdp_connect`.
+///
+/// # Safety
+/// `ctx` must be a fresh client context (an `rdpClientContext`) and `instance` its instance.
 unsafe fn install_callbacks(ctx: *mut sys::rdpContext, instance: *mut sys::freerdp) {
     // FreeRDP's client layer puts its own wrappers in instance->PreConnect/PostConnect/
     // PostDisconnect (for /kbd:pipe and friends) and calls the client's versions from
@@ -393,15 +440,20 @@ fn guard<T>(fallback: T, f: impl FnOnce() -> T) -> T {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(fallback)
 }
 
+/// PubSub `ChannelConnected`: hand the channel to FreeRDP's common client handler.
+/// Runs on whichever thread opens the channel.
 unsafe extern "C" fn on_channel_connected(context: *mut c_void, e: *const sys::ChannelConnectedEventArgs) {
     // FreeRDP's common handler wires rdpgfx/video/geometry to GDI, plus rdpei/ainput/encomsp.
     sys::freerdp_client_OnChannelConnectedEventHandler(context, e);
 }
 
+/// PubSub `ChannelDisconnected`: counterpart of [`on_channel_connected`].
 unsafe extern "C" fn on_channel_disconnected(context: *mut c_void, e: *const sys::ChannelDisconnectedEventArgs) {
     sys::freerdp_client_OnChannelDisconnectedEventHandler(context, e);
 }
 
+/// Before connecting (session thread): subscribe to channel events and adjust settings.
+/// Returning 0 (also after a panic) aborts the connection.
 unsafe extern "C" fn pre_connect(instance: *mut sys::freerdp) -> sys::BOOL {
     guard(0, || {
         let ctx = (*instance).context;
@@ -431,10 +483,13 @@ unsafe extern "C" fn pre_connect(instance: *mut sys::freerdp) -> sys::BOOL {
     })
 }
 
+/// True for an IPv4 or IPv6 literal, with or without brackets (no port).
 fn is_ip_literal(host: &str) -> bool {
     host.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>().is_ok()
 }
 
+/// After the connection is up (session thread): create the BGRA32 GDI surface, hook the
+/// paint callbacks and tell the handler. Returning 0 disconnects.
 unsafe extern "C" fn post_connect(instance: *mut sys::freerdp) -> sys::BOOL {
     guard(0, || {
         let ctx = (*instance).context;
@@ -452,6 +507,7 @@ unsafe extern "C" fn post_connect(instance: *mut sys::freerdp) -> sys::BOOL {
     })
 }
 
+/// After disconnecting (session thread): free the GDI surface if one was created.
 unsafe extern "C" fn post_disconnect(instance: *mut sys::freerdp) {
     guard((), || {
         let ctx = (*instance).context;
@@ -461,6 +517,11 @@ unsafe extern "C" fn post_disconnect(instance: *mut sys::freerdp) {
     })
 }
 
+/// The primary surface's invalid-region tracker, or `None` before `gdi_init` or after free.
+///
+/// # Safety
+/// `ctx` must be a live context; call only while holding FreeRDP's update lock (inside
+/// Begin/EndPaint).
 unsafe fn invalid_region(ctx: *mut sys::rdpContext) -> Option<*mut sys::GDI_WND> {
     let gdi = (*ctx).gdi;
     if gdi.is_null() || (*gdi).primary.is_null() {
@@ -473,6 +534,7 @@ unsafe fn invalid_region(ctx: *mut sys::rdpContext) -> Option<*mut sys::GDI_WND>
     Some((*hdc).hwnd)
 }
 
+/// Start of a paint batch (update lock held; session or channel thread): clear damage.
 unsafe extern "C" fn begin_paint(ctx: *mut sys::rdpContext) -> sys::BOOL {
     guard(0, || {
         if let Some(hwnd) = invalid_region(ctx) {
@@ -483,6 +545,8 @@ unsafe extern "C" fn begin_paint(ctx: *mut sys::rdpContext) -> sys::BOOL {
     })
 }
 
+/// End of a paint batch (update lock held; session or channel thread): pass the frame and
+/// its damage rectangles to the handler. Skipped when nothing changed or output is suppressed.
 unsafe extern "C" fn end_paint(ctx: *mut sys::rdpContext) -> sys::BOOL {
     guard(0, || {
         let Some(hwnd) = invalid_region(ctx) else { return 1 };
@@ -509,6 +573,8 @@ unsafe extern "C" fn end_paint(ctx: *mut sys::rdpContext) -> sys::BOOL {
     })
 }
 
+/// The server changed the desktop size (update lock held): resize the GDI surface to the
+/// new settings and tell the handler. Returning 0 ends the session.
 unsafe extern "C" fn desktop_resize(ctx: *mut sys::rdpContext) -> sys::BOOL {
     guard(0, || {
         let s = SettingsRef::from_raw((*ctx).settings);
@@ -522,6 +588,7 @@ unsafe extern "C" fn desktop_resize(ctx: *mut sys::rdpContext) -> sys::BOOL {
     })
 }
 
+/// Keyboard LED state from the server (session thread, no update lock).
 unsafe extern "C" fn keyboard_indicators(ctx: *mut sys::rdpContext, flags: u16) -> sys::BOOL {
     guard(0, || {
         state(ctx).handler().keyboard_indicators(flags);
@@ -529,6 +596,8 @@ unsafe extern "C" fn keyboard_indicators(ctx: *mut sys::rdpContext, flags: u16) 
     })
 }
 
+/// RD Gateway consent or service message (session thread). Returns 1 to continue, 0 to
+/// refuse; a panic refuses.
 unsafe extern "C" fn present_gateway_message(
     instance: *mut sys::freerdp,
     kind: u32,
@@ -555,6 +624,8 @@ unsafe extern "C" fn present_gateway_message(
     })
 }
 
+/// Pick a smart card certificate (session thread). Writes `*choice` and returns 1, or
+/// returns 0 to cancel (also for an out-of-range index or a panic).
 unsafe extern "C" fn choose_smartcard(
     instance: *mut sys::freerdp,
     cert_list: *mut *mut sys::SmartcardCertInfo,
@@ -591,6 +662,7 @@ unsafe extern "C" fn choose_smartcard(
     })
 }
 
+/// Logon notification (session thread). Informational only; always returns 1.
 unsafe extern "C" fn logon_error_info(instance: *mut sys::freerdp, data: u32, kind: u32) -> c_int {
     guard(1, || {
         let err = LogonError {
@@ -604,6 +676,7 @@ unsafe extern "C" fn logon_error_info(instance: *mut sys::freerdp, data: u32, ki
     })
 }
 
+/// Map FreeRDP's auth reason; unknown values are kept as `Other`.
 fn auth_reason(r: sys::rdp_auth_reason::Type) -> AuthReason {
     use sys::rdp_auth_reason::*;
     match r {
@@ -618,6 +691,9 @@ fn auth_reason(r: sys::rdp_auth_reason::Type) -> AuthReason {
     }
 }
 
+/// Credentials request (session thread). Replaces FreeRDP's malloc'ed strings with the
+/// handler's answer (the old password is wiped first) and returns 1. Returns 0 to cancel
+/// when the handler says no or panics.
 unsafe extern "C" fn authenticate_ex(
     instance: *mut sys::freerdp,
     username: *mut *mut c_char,
@@ -653,6 +729,7 @@ unsafe extern "C" fn authenticate_ex(
     })
 }
 
+/// FreeRDP's certificate answer codes: 0 reject, 1 accept and store, 2 accept once.
 fn decision_code(d: CertificateDecision) -> u32 {
     match d {
         CertificateDecision::Reject => 0,
@@ -661,6 +738,10 @@ fn decision_code(d: CertificateDecision) -> u32 {
     }
 }
 
+/// Collect certificate callback arguments into a [`CertificateInfo`]; null strings become "".
+///
+/// # Safety
+/// Each pointer must be null or a valid NUL-terminated string.
 #[allow(clippy::too_many_arguments)]
 unsafe fn cert_info(
     host: *const c_char,
@@ -690,6 +771,8 @@ unsafe fn cert_info(
     }
 }
 
+/// Unknown server or gateway certificate (session thread). Returns a [`decision_code`];
+/// a panic rejects.
 unsafe extern "C" fn verify_certificate_ex(
     instance: *mut sys::freerdp,
     host: *const c_char,
@@ -706,6 +789,8 @@ unsafe extern "C" fn verify_certificate_ex(
     })
 }
 
+/// Certificate differs from the stored one for this host (session thread). Same contract
+/// as [`verify_certificate_ex`], with the old certificate's details filled in.
 #[allow(clippy::too_many_arguments)]
 unsafe extern "C" fn verify_changed_certificate_ex(
     instance: *mut sys::freerdp,

@@ -7,6 +7,8 @@ import zlib
 
 
 def read_ppm(path):
+    """Return (width, height, rgb_bytes) of a binary P6 PPM with maxval 255.
+    Comments in the header aren't supported; other formats fail the assert."""
     data = open(path, "rb").read()
     fields, pos = [], 0
     while len(fields) < 4:
@@ -22,6 +24,7 @@ def read_ppm(path):
 
 
 def downscale(w, h, px, max_w):
+    """Shrink by an integer factor (nearest pixel) until width <= max_w; unchanged if it fits."""
     if w <= max_w:
         return w, h, px
     f = -(-w // max_w)
@@ -36,6 +39,7 @@ def downscale(w, h, px, max_w):
 
 
 def write_png(path, w, h, px):
+    """Write w*h RGB bytes as an 8-bit truecolour PNG (no filtering, zlib level 6)."""
     raw = b"".join(b"\x00" + px[y * w * 3:(y + 1) * w * 3] for y in range(h))
 
     def chunk(tag, body):
@@ -47,6 +51,7 @@ def write_png(path, w, h, px):
 
 
 def crop(w, px, x, y, cw, ch):
+    """Cut a cw*ch rectangle at (x, y) from an image w pixels wide. The box must fit."""
     return b"".join(px[((y + r) * w + x) * 3:((y + r) * w + x + cw) * 3] for r in range(ch))
 
 

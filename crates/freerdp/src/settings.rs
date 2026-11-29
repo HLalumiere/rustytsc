@@ -31,6 +31,7 @@ pub struct Settings {
 unsafe impl Send for Settings {}
 
 impl Settings {
+    /// Fresh client settings with FreeRDP's defaults. Fails only if allocation fails.
     pub fn new() -> Result<Self, Error> {
         let ptr = unsafe { sys::freerdp_settings_new(0) };
         if ptr.is_null() {
@@ -39,6 +40,7 @@ impl Settings {
         Ok(Self { inner: SettingsRef { ptr } })
     }
 
+    /// Give up ownership; the caller (a FreeRDP context) must free the pointer.
     pub(crate) fn into_raw(self) -> *mut sys::rdpSettings {
         let p = self.inner.ptr;
         std::mem::forget(self);
@@ -47,6 +49,7 @@ impl Settings {
 }
 
 impl Drop for Settings {
+    /// Frees the settings (skipped once ownership has passed to a session).
     fn drop(&mut self) {
         unsafe { sys::freerdp_settings_free(self.inner.ptr) }
     }
@@ -54,17 +57,20 @@ impl Drop for Settings {
 
 impl std::ops::Deref for Settings {
     type Target = SettingsRef;
+    /// All accessors live on [`SettingsRef`].
     fn deref(&self) -> &SettingsRef {
         &self.inner
     }
 }
 
 impl std::ops::DerefMut for Settings {
+    /// All mutators live on [`SettingsRef`].
     fn deref_mut(&mut self) -> &mut SettingsRef {
         &mut self.inner
     }
 }
 
+/// Turn a FreeRDP `BOOL` result into `Err(Error::Setting(what))` on failure.
 macro_rules! check {
     ($e:expr, $what:expr) => {
         if unsafe { $e } == 0 {
@@ -74,39 +80,48 @@ macro_rules! check {
 }
 
 impl SettingsRef {
+    /// Wrap a settings pointer without taking ownership.
+    ///
     /// # Safety
     /// `ptr` must be a valid `rdpSettings*` that outlives the returned value.
     pub(crate) unsafe fn from_raw(ptr: *mut sys::rdpSettings) -> Self {
         Self { ptr }
     }
 
+    /// The raw pointer, for FreeRDP calls not wrapped here. Valid while `self` is.
     pub fn as_ptr(&self) -> *mut sys::rdpSettings {
         self.ptr
     }
 
+    /// Read a boolean setting (false for an unknown key).
     pub fn get_bool(&self, key: sys::FreeRDP_Settings_Keys_Bool::Type) -> bool {
         unsafe { sys::freerdp_settings_get_bool(self.ptr, key) != 0 }
     }
 
+    /// Write a boolean setting. Fails if FreeRDP rejects the key.
     pub fn set_bool(&mut self, key: sys::FreeRDP_Settings_Keys_Bool::Type, v: bool) -> Result<(), Error> {
         check!(sys::freerdp_settings_set_bool(self.ptr, key, v as i32), "bool");
         Ok(())
     }
 
+    /// Read a 32-bit setting (0 for an unknown key).
     pub fn get_u32(&self, key: sys::FreeRDP_Settings_Keys_UInt32::Type) -> u32 {
         unsafe { sys::freerdp_settings_get_uint32(self.ptr, key) }
     }
 
+    /// Write a 32-bit setting. Fails if FreeRDP rejects the key; values aren't range-checked.
     pub fn set_u32(&mut self, key: sys::FreeRDP_Settings_Keys_UInt32::Type, v: u32) -> Result<(), Error> {
         check!(sys::freerdp_settings_set_uint32(self.ptr, key, v), "uint32");
         Ok(())
     }
 
+    /// Read a string setting as an owned copy; `None` if unset. Invalid UTF-8 is replaced.
     pub fn get_string(&self, key: sys::FreeRDP_Settings_Keys_String::Type) -> Option<String> {
         unsafe { cstr_opt(sys::freerdp_settings_get_string(self.ptr, key)) }
     }
 
-    /// Set (or clear with `None`) a string setting.
+    /// Set (or clear with `None`) a string setting. Interior NULs are stripped; the
+    /// temporary C copy is wiped afterwards. Fails if FreeRDP rejects the key.
     pub fn set_string(&mut self, key: sys::FreeRDP_Settings_Keys_String::Type, v: Option<&str>) -> Result<(), Error> {
         match v {
             Some(s) => {
@@ -155,7 +170,9 @@ impl SettingsRef {
         Ok(())
     }
 
-    /// Set the monitor layout: one RDP monitor per entry, primary first.
+    /// Set the monitor layout: one RDP monitor per entry, primary first, including per-monitor
+    /// scale, size and orientation. Also sets the desktop size to the bounding box. Fails if
+    /// FreeRDP rejects the array (for example when no monitor is primary).
     pub fn set_layout(&mut self, l: &layout::Layout) -> Result<(), Error> {
         let monitors: Vec<sys::rdpMonitor> = l
             .monitors
@@ -196,7 +213,8 @@ impl SettingsRef {
         Ok(())
     }
 
-    /// Defaults this client always wants: GFX with H.264/AVC444, dynamic resize, sane identity.
+    /// Defaults this client always wants: GFX with H.264/AVC444, dynamic resize, extended
+    /// mouse, client identity. Call before applying a file so the file can override them.
     pub fn apply_client_defaults(&mut self) -> Result<(), Error> {
         self.set_bool(B::FreeRDP_SupportGraphicsPipeline, true)?;
         self.set_bool(B::FreeRDP_GfxH264, true)?;
@@ -216,15 +234,19 @@ impl SettingsRef {
         Ok(())
     }
 
+    /// The target host (not the gateway), if set.
     pub fn server_hostname(&self) -> Option<String> {
         self.get_string(S::FreeRDP_ServerHostname)
     }
 
+    /// Set the target host and port (host is a name or IP literal, no brackets or port).
     pub fn set_server(&mut self, host: &str, port: u16) -> Result<(), Error> {
         self.set_string(S::FreeRDP_ServerHostname, Some(host))?;
         self.set_u32(U::FreeRDP_ServerPort, port as u32)
     }
 
+    /// Set username, domain and password; `None` fields are cleared. FreeRDP keeps its own
+    /// copy of the password until the session ends.
     pub fn set_credentials(&mut self, c: &crate::Credentials) -> Result<(), Error> {
         self.set_string(S::FreeRDP_Username, c.username.as_deref())?;
         self.set_string(S::FreeRDP_Domain, c.domain.as_deref())?;

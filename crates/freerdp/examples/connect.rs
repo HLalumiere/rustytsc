@@ -15,12 +15,14 @@ use freerdp::{
     Session, Settings,
 };
 
+/// Events forwarded from the session thread to `main`.
 enum Msg {
     Connected,
     Frame { width: u32, height: u32, bgra: Vec<u8> },
     Done(DisconnectReason),
 }
 
+/// Handler that answers prompts from the terminal/environment and forwards frames.
 struct Headless {
     tx: mpsc::Sender<Msg>,
     accept_cert: bool,
@@ -28,6 +30,8 @@ struct Headless {
 }
 
 impl Handler for Headless {
+    /// First request: `MSTSC_USER`/`MSTSC_PASSWORD`, else a tty prompt. A second request
+    /// means the credentials were rejected, so cancel instead of looping.
     fn authenticate(&mut self, req: &AuthRequest) -> Option<Credentials> {
         eprintln!("auth requested: {:?} (user {:?})", req.reason, req.username);
         if self.asked {
@@ -47,6 +51,7 @@ impl Handler for Headless {
         Some(Credentials { username, domain, password })
     }
 
+    /// Print the certificate; accept it for this run only with `--accept-cert`.
     fn verify_certificate(&mut self, cert: &CertificateInfo) -> CertificateDecision {
         eprintln!(
             "certificate for {}:{}\n  subject: {}\n  issuer:  {}\n  sha256:  {}{}",
@@ -65,11 +70,13 @@ impl Handler for Headless {
         }
     }
 
+    /// Start the capture timer in `main`.
     fn connected(&mut self, width: u32, height: u32) {
         eprintln!("connected, desktop {width}x{height}");
         let _ = self.tx.send(Msg::Connected);
     }
 
+    /// Copy the whole frame without stride padding (simple, not fast) and send it to `main`.
     fn frame(&mut self, f: &Frame<'_>) {
         let mut bgra = Vec::with_capacity((f.width * f.height * 4) as usize);
         for row in 0..f.height as usize {
@@ -79,12 +86,14 @@ impl Handler for Headless {
         let _ = self.tx.send(Msg::Frame { width: f.width, height: f.height, bgra });
     }
 
+    /// Tell `main` the session is over.
     fn disconnected(&mut self, reason: DisconnectReason) {
         let _ = self.tx.send(Msg::Done(reason));
     }
 }
 
 /// Read a line from the controlling terminal. With `echo` false the typed text isn't shown.
+/// `None` without a terminal, on read errors, or for an empty answer.
 fn prompt(label: &str, echo: bool) -> Option<String> {
     use std::io::{BufRead, Write};
     let tty = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").ok()?;
@@ -135,11 +144,13 @@ fn parse_vmon(s: &str) -> VMon {
     VMon { width, height, scale, pos }
 }
 
+/// Parse `WxH`. Panics with a usage message on bad input (this is a CLI tool).
 fn parse_size(s: &str) -> (u32, u32) {
     let (w, h) = s.trim().split_once('x').expect("size must be WxH");
     (w.parse().expect("width"), h.parse().expect("height"))
 }
 
+/// Write tightly packed BGRA pixels (`w*h*4` bytes) as a binary PPM (P6, RGB).
 fn write_ppm(path: &str, w: u32, h: u32, bgra: &[u8]) -> std::io::Result<()> {
     let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
     out.reserve((w * h * 3) as usize);
@@ -149,6 +160,8 @@ fn write_ppm(path: &str, w: u32, h: u32, bgra: &[u8]) -> std::io::Result<()> {
     std::fs::write(path, out)
 }
 
+/// Parse arguments, connect, capture for `--seconds` after connecting, save the last
+/// frame. Exits with status 1 if no frame arrived.
 fn main() {
     let mut args = std::env::args().skip(1);
     let mut target = None;
