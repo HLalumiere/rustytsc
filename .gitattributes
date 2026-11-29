@@ -1,0 +1,4 @@
+# Keep LF in the repo and working tree so shell scripts and sources work in WSL/Linux
+* text=auto eol=lf
+# .rdp test fixtures are UTF-16/CRLF byte-exact samples; never convert them
+*.rdp binary
