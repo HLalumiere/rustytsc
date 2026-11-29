@@ -38,6 +38,8 @@ impl Orientation {
             _ => Self::Landscape,
         }
     }
+
+    /// True for 90° and 270°, where width and height swap.
     fn is_rotated(self) -> bool {
         matches!(self, Self::Portrait | Self::PortraitFlipped)
     }
@@ -97,9 +99,12 @@ pub struct Monitor {
 }
 
 impl Monitor {
+    /// Width in pixels (`right` is exclusive).
     pub fn width(&self) -> i32 {
         self.right - self.left
     }
+
+    /// Height in pixels (`bottom` is exclusive).
     pub fn height(&self) -> i32 {
         self.bottom - self.top
     }
@@ -161,12 +166,14 @@ pub enum LayoutError {
     DuplicateOutput(u32),
 }
 
-/// Desktop scale factor in percent, as RDP expects (100..=500).
+/// Desktop scale factor in percent, as RDP expects. Rounded and clamped to 100..=500,
+/// so scales below 1.0 are sent as 100.
 pub fn desktop_scale_factor(scale: f64) -> u32 {
     ((scale * 100.0).round() as i64).clamp(100, 500) as u32
 }
 
-/// Device scale factor: only 100, 140 and 180 are valid.
+/// Device scale factor: only 100, 140 and 180 are valid. Below 1.2 → 100, below 1.6 → 140,
+/// otherwise 180.
 pub fn device_scale_factor(scale: f64) -> u32 {
     if scale < 1.2 {
         100
@@ -204,6 +211,7 @@ struct Span {
     scale: f64,
 }
 
+/// Project every output onto one axis: x (`vertical` false) or y (`vertical` true).
 fn spans(outputs: &[&Output], vertical: bool) -> Vec<Span> {
     outputs
         .iter()
@@ -274,7 +282,9 @@ fn place_axis(main: &[Span], cross: &[Span]) -> BTreeMap<u32, i32> {
     pos
 }
 
-/// Place outputs in physical pixel space (see the module docs). Returns id → (x, y).
+/// Place outputs in physical pixel space (see the module docs). Returns id → (x, y) with
+/// the first-placed output near 0; [`build`] shifts so the primary is at (0,0). Output ids
+/// must be unique.
 fn physical_positions(outputs: &[&Output]) -> BTreeMap<u32, (i32, i32)> {
     let (h, v) = (spans(outputs, false), spans(outputs, true));
     let xs = place_axis(&h, &v);
@@ -287,6 +297,10 @@ fn physical_positions(outputs: &[&Output]) -> BTreeMap<u32, (i32, i32)> {
 /// `primary` is the output the user treats as primary (Wayland has no such concept,
 /// so the caller chooses, e.g. from config or the output under the pointer). If the
 /// primary output isn't in the selection, the first selected ID is used, as mstsc does.
+///
+/// Errors: no outputs, a zero or negative size, a duplicate id, a selected id that doesn't
+/// exist, more than [`MAX_MONITORS`], or a desktop wider or taller than [`MAX_DESKTOP_DIM`].
+/// Logically non-overlapping outputs never overlap in the result.
 pub fn build(outputs: &[Output], primary: u32, mode: &Mode) -> Result<Layout, LayoutError> {
     if outputs.is_empty() {
         return Err(LayoutError::NoOutputs);
