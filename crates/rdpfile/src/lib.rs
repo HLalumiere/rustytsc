@@ -14,6 +14,7 @@
 mod config;
 mod encoding;
 pub mod keys;
+pub mod trust;
 
 pub use config::*;
 pub use encoding::Encoding;
@@ -105,15 +106,34 @@ impl Entry {
     /// Parse the value according to its declared type.
     pub fn value(&self) -> Result<Value, String> {
         match self.ty {
-            ValueType::Str => Ok(Value::Str(self.raw_value.clone())),
+            ValueType::Str => Ok(Value::Str(self.str_value().to_string())),
             ValueType::Int => self
-                .raw_value
-                .trim()
-                .parse::<i64>()
+                .int_value()
                 .map(Value::Int)
-                .map_err(|e| e.to_string()),
+                .ok_or_else(|| format!("not a 32-bit decimal integer: {:?}", self.raw_value)),
             ValueType::Binary => decode_hex(self.raw_value.trim()).map(Value::Binary),
         }
+    }
+
+    /// The integer value of an `i` entry: optional sign and decimal digits, within i32
+    /// (FreeRDP's range), surrounding whitespace allowed. Anything else, including hex,
+    /// octal or trailing junk, gives `None`. This crate and FreeRDP never have to agree
+    /// on lenient forms, because FreeRDP only ever sees [`RdpFile::canonical_text`].
+    pub fn int_value(&self) -> Option<i64> {
+        if self.ty != ValueType::Int {
+            return None;
+        }
+        let t = self.raw_value.trim();
+        let digits = t.strip_prefix(['-', '+']).unwrap_or(t);
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        t.parse::<i32>().ok().map(i64::from)
+    }
+
+    /// A string value with surrounding whitespace removed.
+    pub fn str_value(&self) -> &str {
+        self.raw_value.trim()
     }
 
     fn render(&self) -> String {
@@ -131,24 +151,27 @@ enum Line {
     Other(String),
 }
 
+/// One line plus its own terminator ("\r\n", "\n", or "" for an unterminated last line),
+/// so files with mixed line endings round-trip byte for byte.
+#[derive(Debug, Clone)]
+struct Row {
+    line: Line,
+    end: &'static str,
+}
+
 /// A parsed `.rdp` file that can be written back losslessly.
 #[derive(Debug, Clone)]
 pub struct RdpFile {
     encoding: Encoding,
+    /// Terminator for lines added by [`RdpFile::set`].
     line_ending: &'static str,
-    trailing_newline: bool,
-    lines: Vec<Line>,
+    rows: Vec<Row>,
 }
 
 impl Default for RdpFile {
     /// An empty file in mstsc's native format (UTF-16LE + BOM, CRLF).
     fn default() -> Self {
-        Self {
-            encoding: Encoding::Utf16Le { bom: true },
-            line_ending: "\r\n",
-            trailing_newline: true,
-            lines: Vec::new(),
-        }
+        Self { encoding: Encoding::Utf16Le { bom: true }, line_ending: "\r\n", rows: Vec::new() }
     }
 }
 
@@ -178,24 +201,20 @@ impl RdpFile {
     /// unless [`set_encoding`](Self::set_encoding) is called.
     pub fn parse_str(text: &str) -> Self {
         let line_ending = if text.contains("\r\n") { "\r\n" } else { "\n" };
-        let trailing_newline = text.ends_with('\n');
-        let body = text
-            .strip_suffix(line_ending)
-            .or_else(|| text.strip_suffix('\n'))
-            .unwrap_or(text);
-        let lines = if text.is_empty() {
-            Vec::new()
-        } else {
-            body.split('\n')
-                .map(|l| parse_line(l.strip_suffix('\r').unwrap_or(l)))
-                .collect()
-        };
-        Self {
-            encoding: Encoding::Utf8 { bom: false },
-            line_ending,
-            trailing_newline,
-            lines,
-        }
+        let rows = text
+            .split_inclusive('\n')
+            .map(|piece| {
+                let (content, end) = if let Some(c) = piece.strip_suffix("\r\n") {
+                    (c, "\r\n")
+                } else if let Some(c) = piece.strip_suffix('\n') {
+                    (c, "\n")
+                } else {
+                    (piece, "")
+                };
+                Row { line: parse_line(content), end }
+            })
+            .collect();
+        Self { encoding: Encoding::Utf8 { bom: false }, line_ending, rows }
     }
 
     pub fn encoding(&self) -> Encoding {
@@ -209,17 +228,40 @@ impl RdpFile {
     /// Serialize to text (without BOM).
     pub fn to_text(&self) -> String {
         let mut out = String::new();
-        for (i, line) in self.lines.iter().enumerate() {
-            if i > 0 {
-                out.push_str(self.line_ending);
-            }
-            match line {
+        for row in &self.rows {
+            match &row.line {
                 Line::Entry(e) => out.push_str(&e.render()),
                 Line::Other(s) => out.push_str(s),
             }
+            out.push_str(row.end);
         }
-        if self.trailing_newline && !self.lines.is_empty() {
-            out.push_str(self.line_ending);
+        out
+    }
+
+    /// The file as FreeRDP's parser must see it: one normalized `key:t:value` line per
+    /// entry this crate accepts, in file order. Keys are trimmed and lowercased, integers
+    /// are re-rendered in decimal, strings are trimmed, and binary entries, entries this
+    /// crate rejects and junk lines are left out.
+    ///
+    /// Handing FreeRDP the raw text would let the two parsers disagree. For example,
+    /// FreeRDP ignores a key with a leading space and reads `0x0` or `0junk` as 0, so a
+    /// crafted file could show one host or security level and connect with another.
+    pub fn canonical_text(&self) -> String {
+        let mut out = String::new();
+        for e in self.entries() {
+            // FreeRDP can treat lines starting with '/' as command-line options.
+            if e.key.starts_with('/') {
+                continue;
+            }
+            let key = e.key.to_ascii_lowercase();
+            match e.ty {
+                ValueType::Int => match e.int_value() {
+                    Some(v) => out.push_str(&format!("{key}:i:{v}\r\n")),
+                    None => continue,
+                },
+                ValueType::Str => out.push_str(&format!("{key}:s:{}\r\n", e.str_value())),
+                ValueType::Binary => continue,
+            }
         }
         out
     }
@@ -231,7 +273,7 @@ impl RdpFile {
 
     /// Iterate over all entries in file order.
     pub fn entries(&self) -> impl Iterator<Item = &Entry> {
-        self.lines.iter().filter_map(|l| match l {
+        self.rows.iter().filter_map(|r| match &r.line {
             Line::Entry(e) => Some(e),
             Line::Other(_) => None,
         })
@@ -242,13 +284,16 @@ impl RdpFile {
         self.entries().filter(|e| e.key.eq_ignore_ascii_case(key)).last()
     }
 
+    /// Value of the last `s` entry with this key, trimmed.
     pub fn get_str(&self, key: &str) -> Option<&str> {
-        self.get(key).map(|e| e.raw_value.as_str())
+        self.get(key).filter(|e| e.ty == ValueType::Str).map(Entry::str_value)
     }
 
-    /// Integer value. A string-typed entry that holds a number is accepted too, as mstsc does.
+    /// Value of the last `i` entry with this key (see [`Entry::int_value`] for the
+    /// accepted syntax). A wrong type or bad value counts as absent, exactly as FreeRDP
+    /// sees it through [`canonical_text`](Self::canonical_text).
     pub fn get_int(&self, key: &str) -> Option<i64> {
-        self.get(key).and_then(|e| e.raw_value.trim().parse().ok())
+        self.get(key).and_then(Entry::int_value)
     }
 
     pub fn get_bool(&self, key: &str) -> Option<bool> {
@@ -260,7 +305,7 @@ impl RdpFile {
     pub fn set(&mut self, key: &str, value: Value) {
         let ty = value.value_type();
         let raw_value = value.to_string();
-        let existing = self.lines.iter_mut().rev().find_map(|l| match l {
+        let existing = self.rows.iter_mut().rev().find_map(|r| match &mut r.line {
             Line::Entry(e) if e.key.eq_ignore_ascii_case(key) => Some(e),
             _ => None,
         });
@@ -272,12 +317,20 @@ impl RdpFile {
                     e.raw = None;
                 }
             }
-            None => self.lines.push(Line::Entry(Entry {
-                key: key.to_string(),
-                ty,
-                raw_value,
-                raw: None,
-            })),
+            None => {
+                // Keep whether the file ends with a newline: terminate the old last line
+                // and give the new one the old last line's (possibly empty) ending.
+                let le = self.line_ending;
+                let end = match self.rows.last_mut() {
+                    Some(last) if last.end.is_empty() => {
+                        last.end = le;
+                        ""
+                    }
+                    _ => le,
+                };
+                let entry = Entry { key: key.to_string(), ty, raw_value, raw: None };
+                self.rows.push(Row { line: Line::Entry(entry), end });
+            }
         }
     }
 
@@ -291,10 +344,16 @@ impl RdpFile {
 
     /// Remove every entry with this key. Returns how many were removed.
     pub fn remove(&mut self, key: &str) -> usize {
-        let before = self.lines.len();
-        self.lines
-            .retain(|l| !matches!(l, Line::Entry(e) if e.key.eq_ignore_ascii_case(key)));
-        before - self.lines.len()
+        let before = self.rows.len();
+        let had_final_newline = self.rows.last().is_none_or(|r| !r.end.is_empty());
+        self.rows
+            .retain(|r| !matches!(&r.line, Line::Entry(e) if e.key.eq_ignore_ascii_case(key)));
+        if !had_final_newline {
+            if let Some(last) = self.rows.last_mut() {
+                last.end = "";
+            }
+        }
+        before - self.rows.len()
     }
 
     /// Parse the whole file into the typed configuration.
@@ -304,6 +363,11 @@ impl RdpFile {
 }
 
 fn parse_line(line: &str) -> Line {
+    // C parsers stop at NUL, so a line containing one could mean different things to
+    // different readers. It isn't treated as an entry at all.
+    if line.contains('\0') {
+        return Line::Other(line.to_string());
+    }
     let mut parts = line.splitn(3, ':');
     let (Some(key), Some(ty), Some(value)) = (parts.next(), parts.next(), parts.next()) else {
         return Line::Other(line.to_string());
@@ -321,13 +385,18 @@ fn parse_line(line: &str) -> Line {
 }
 
 fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
-    if s.len() % 2 != 0 {
+    // Work on bytes: slicing a &str at odd offsets panics on multi-byte characters.
+    let b = s.as_bytes();
+    if b.len() % 2 != 0 {
         return Err("odd number of hex digits".into());
     }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|e| e.to_string()))
-        .collect()
+    let nibble = |c: u8| match c {
+        b'0'..=b'9' => Ok(c - b'0'),
+        b'a'..=b'f' => Ok(c - b'a' + 10),
+        b'A'..=b'F' => Ok(c - b'A' + 10),
+        _ => Err(format!("invalid hex digit {:?}", c as char)),
+    };
+    b.chunks_exact(2).map(|p| Ok(nibble(p[0])? << 4 | nibble(p[1])?)).collect()
 }
 
 #[cfg(test)]
@@ -401,6 +470,60 @@ some future key:s:a:b:c\r\nnot an entry\r\n\r\nhexdata:b:0A0BFF\r\n";
         assert_eq!(g.to_text(), "Use Multimon:i:1\n");
         assert_eq!(f.remove("a"), 2);
         assert_eq!(f.to_text(), "b:i:2\nc:s:x\n");
+    }
+
+    #[test]
+    fn mixed_line_endings_roundtrip_exactly() {
+        for text in ["a:i:1\r\nb:i:2\nc:i:3", "a:i:1\nb:i:2\r\n", "\r\n\n", "x"] {
+            let f = RdpFile::parse_str(text);
+            assert_eq!(f.to_text(), text);
+        }
+        let mut f = RdpFile::parse_str("a:i:1\r\nb:i:2");
+        f.set_int("c", 3);
+        assert_eq!(f.to_text(), "a:i:1\r\nb:i:2\r\nc:i:3");
+        f.remove("c");
+        assert_eq!(f.to_text(), "a:i:1\r\nb:i:2");
+    }
+
+    #[test]
+    fn integers_are_strict_decimal_i32() {
+        let f = RdpFile::parse_str(
+            "a:i: 42 \nb:i:-7\nc:i:0x10\nd:i:0junk\ne:i:010\nf:i:99999999999\ng:s:1\nh:i:\n",
+        );
+        assert_eq!(f.get_int("a"), Some(42));
+        assert_eq!(f.get_int("b"), Some(-7));
+        assert_eq!(f.get_int("c"), None);
+        assert_eq!(f.get_int("d"), None);
+        assert_eq!(f.get_int("e"), Some(10)); // decimal, never octal
+        assert_eq!(f.get_int("f"), None);
+        assert_eq!(f.get_int("g"), None); // string-typed
+        assert_eq!(f.get_int("h"), None);
+    }
+
+    #[test]
+    fn canonical_text_matches_our_reading() {
+        // The spoofing file from the security review.
+        let f = RdpFile::parse_str(
+            "full address:s:evil.example\n full address:s:good.example\n\
+authentication level:i:0x0\nuse multimon:S:1\nblob:b:00\nnul:s:a\0b\n/v:x:y\nUsername:s: bob \n",
+        );
+        assert_eq!(
+            f.canonical_text(),
+            "full address:s:evil.example\r\nfull address:s:good.example\r\n\
+use multimon:s:1\r\nusername:s:bob\r\n"
+        );
+        assert_eq!(f.get_str("full address"), Some("good.example"));
+        assert_eq!(f.get_int("authentication level"), None);
+    }
+
+    #[test]
+    fn hex_decoding_never_panics() {
+        for v in ["a\u{e9}1", "\u{e9}\u{e9}", "zz", "0A0", "0a0B"] {
+            let f = RdpFile::parse_str(&format!("blob:b:{v}\n"));
+            let _ = f.get("blob").unwrap().value();
+        }
+        let f = RdpFile::parse_str("blob:b:0a0B\n");
+        assert_eq!(f.get("blob").unwrap().value(), Ok(Value::Binary(vec![0x0a, 0x0b])));
     }
 
     #[test]
