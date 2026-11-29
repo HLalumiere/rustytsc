@@ -230,6 +230,10 @@ impl SettingsRef {
         self.set_bool(B::FreeRDP_HasRelativeMouseEvent, true)?;
         self.set_bool(B::FreeRDP_CertificateCallbackPreferPEM, false)?;
         self.set_u32(U::FreeRDP_OsMajorType, sys::OSMAJORTYPE_UNIX)?;
+        // Keyboard layout 0 ("none"): the session keeps the input languages of the remote
+        // user's profile instead of adding ours, so the server's culture decides how keys
+        // are interpreted. Keys are sent as scancodes, which carry no layout.
+        self.set_u32(U::FreeRDP_KeyboardLayout, 0)?;
         self.set_string(S::FreeRDP_ClientProductId, Some("mstsc-linux"))?;
         Ok(())
     }
@@ -359,5 +363,16 @@ redirectsmartcards:i:1\nredirectclipboard:i:1\nredirectprinters:i:1\nredirectweb
         s.set_server("h", 3389).unwrap();
         s.set_string(S::FreeRDP_Domain, None).unwrap();
         assert_eq!(s.get_string(S::FreeRDP_Domain), None);
+    }
+
+    #[test]
+    fn server_profile_decides_keyboard_layout() {
+        let mut s = Settings::new().unwrap();
+        s.set_u32(U::FreeRDP_KeyboardLayout, 0x40C).unwrap(); // French, as if detected locally
+        s.apply_client_defaults().unwrap();
+        let file = rdpfile::RdpFile::parse_str("full address:s:h\nkeyboardhook:i:1\n");
+        s.apply_rdp_file(&file, FileTrust::Trusted).unwrap();
+        assert_eq!(s.get_u32(U::FreeRDP_KeyboardLayout), 0);
+        assert_eq!(s.get_u32(U::FreeRDP_KeyboardType), 4, "IBM enhanced (101/102 keys)");
     }
 }

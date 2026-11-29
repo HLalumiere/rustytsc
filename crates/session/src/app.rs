@@ -374,10 +374,13 @@ impl App {
         };
         let (w, h) = (img.width as i32, img.height as i32);
         let buffer = match self.pool.create_buffer(w, h, w * 4, wl_shm::Format::Argb8888) {
-            Ok((buffer, canvas)) => {
-                canvas.copy_from_slice(&img.argb);
+            // The pool rounds slots up (to 64 bytes), so the canvas can be longer than
+            // the image; fill only the front.
+            Ok((buffer, canvas)) if canvas.len() >= img.argb.len() => {
+                canvas[..img.argb.len()].copy_from_slice(&img.argb);
                 buffer
             }
+            Ok(_) => return,
             Err(e) => {
                 eprintln!("cursor buffer: {e}");
                 return;
@@ -424,8 +427,13 @@ impl App {
     }
 
     /// One key press, release or repeat (evdev code). Ctrl+Alt+Enter toggles fullscreen
-    /// locally, as in mstsc. Pause without Ctrl uses FreeRDP's pause sequence.
-    fn key(&mut self, evdev: u32, down: bool, repeat: bool) {
+    /// locally, as in mstsc. Pause without Ctrl uses FreeRDP's pause sequence. A key with no
+    /// scancode that still produced `text` (keyboard-specific symbol keys) is sent as Unicode.
+    ///
+    /// Keys go to the server as physical positions, so the remote session's own keyboard
+    /// layout and IME turn them into characters; the local layout and any local IME
+    /// (this client doesn't use text-input) play no part.
+    fn key(&mut self, evdev: u32, text: Option<&str>, down: bool, repeat: bool) {
         if down && !repeat && evdev == KEY_ENTER && self.mods.ctrl && self.mods.alt {
             self.swallowed.insert(evdev);
             self.toggle_fullscreen();
@@ -437,7 +445,15 @@ impl App {
             }
             return;
         }
-        let Some(sc) = keymap::scancode(evdev) else { return };
+        let Some(sc) = keymap::scancode(evdev) else {
+            if let (true, Some(t)) = (down, text) {
+                for code in t.encode_utf16() {
+                    self.send(InputEvent::Unicode { code, down: true });
+                    self.send(InputEvent::Unicode { code, down: false });
+                }
+            }
+            return;
+        };
         if keymap::is_pause(sc) && !self.mods.ctrl {
             if down && !repeat {
                 self.send(InputEvent::Pause);
@@ -542,7 +558,7 @@ impl SeatHandler for App {
                 &seat,
                 None,
                 self.loop_handle.clone(),
-                Box::new(|app: &mut App, _, ev: KeyEvent| app.key(ev.raw_code, true, true)),
+                Box::new(|app: &mut App, _, ev: KeyEvent| app.key(ev.raw_code, ev.utf8.as_deref(), true, true)),
             );
             match kb {
                 Ok(kb) => self.keyboard = Some(kb),
@@ -592,11 +608,11 @@ impl KeyboardHandler for App {
 
     fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, serial: u32, ev: KeyEvent) {
         self.last_serial = serial;
-        self.key(ev.raw_code, true, false);
+        self.key(ev.raw_code, ev.utf8.as_deref(), true, false);
     }
 
     fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, ev: KeyEvent) {
-        self.key(ev.raw_code, false, false);
+        self.key(ev.raw_code, None, false, false);
     }
 
     /// Remember modifiers for shortcuts; after focus-in, sync Num/Caps Lock to the server.

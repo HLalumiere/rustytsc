@@ -45,7 +45,10 @@ Live dashboard: https://claude.ai/artifact/JcJ2NCDY4DX95hNCzr5acA
   `bash scripts/cargo.sh run -p mstsc-session -- file.rdp /w:1600 /h:900`
 - Server pointer shapes (`freerdp::PointerUpdate`, `cursor.rs`): decoded by FreeRDP, premultiplied, shown as a cursor surface scaled like the desktop; hidden and default pointers too. Verified live 2026-11-29 (I-beam, resize, hand shapes).
 - Text clipboard (`freerdp::ClipboardEvent`, `app/clip.rs`, `cliptext.rs`): Wayland selection to CF_UNICODETEXT and back, CRLF/LF conversion, delayed rendering with a cache, our own selection marked so its echo is ignored. `/allow:clipboard,...` keeps chosen redirections from an untrusted file. Verified live 2026-11-29 in both directions, multi-line.
-- Still to do in M1: EGL presentation; localization (the server's culture and keyboard layout govern input: check the KeyboardLayout sent at connect, non-US layouts, AltGr/dead keys, IME/Unicode input). Multi-monitor files fall back to one window until M2.
+- Localization: the client sends keyboard layout 0, so the session keeps the remote user's own input languages and the server's culture decides how keys are read (regression test in `settings.rs`). Keys travel as scancodes; the remote layout and IME do the rest, and no local IME is involved. Keys without a scancode that still produce text are sent as Unicode. Verified live 2026-11-29: switching the remote session to French gave AZERTY letters, AltGr+E gave €, and the ^ dead key gave ê.
+  - Not handled: Japanese 106/109 and Korean physical keyboards need keyboard type 7/8 at connect; that means detecting the local keyboard model.
+  - Fixed during the test: odd-sized server cursors panicked, because shm slots are padded to 64 bytes.
+- Still to do in M1: EGL presentation. Multi-monitor files fall back to one window until M2.
 
 ## Not verified yet
 - Framebuffer origin with monitors left of or above the primary: it follows xfreerdp's convention, but hasn't been checked against a live server.
@@ -60,5 +63,4 @@ Live dashboard: https://claude.ai/artifact/JcJ2NCDY4DX95hNCzr5acA
 - Crates stay `publish = false`: the short names (`layout`, `freerdp`) are taken or too generic for crates.io, so publishing waits for a naming pass.
 
 ## Next steps (M1)
-1. Localization: verify input against non-US server layouts and IME.
-2. EGL/GLES presentation in place of wl_shm.
+1. EGL/GLES presentation in place of wl_shm.
