@@ -140,6 +140,31 @@ pub struct Frame<'a> {
     pub damage: &'a [Rect],
 }
 
+/// A decoded server pointer shape: BGRA32 with straight (not premultiplied) alpha,
+/// `width * height * 4` bytes, rows tightly packed. Empty (0×0) if the shape couldn't
+/// be decoded. The hotspot lies inside the image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PointerImage<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub hotspot_x: u32,
+    pub hotspot_y: u32,
+    pub bgra: &'a [u8],
+}
+
+/// Pointer changes from the server. Shapes are created once (`New`) and then shown by
+/// id (`Set`) any number of times until `Free`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointerUpdate<'a> {
+    New { id: u64, image: PointerImage<'a> },
+    Free { id: u64 },
+    Set { id: u64 },
+    Hidden,
+    Default,
+    /// The server moved the pointer (framebuffer pixels).
+    Position { x: u32, y: u32 },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DisconnectReason {
     /// The local side asked to disconnect.
@@ -176,6 +201,12 @@ pub trait Handler: Send + 'static {
     /// The server changed the desktop size. The next frame covers the new size.
     fn desktop_resized(&mut self, width: u32, height: u32) {
         let _ = (width, height);
+    }
+
+    /// Server pointer shape changes (session thread). The image data is only valid during
+    /// the call. The default ignores them, leaving the local cursor as is.
+    fn pointer(&mut self, update: PointerUpdate<'_>) {
+        let _ = update;
     }
 
     /// Keyboard LEDs from the server (scroll/num/caps/kana lock bits).

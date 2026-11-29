@@ -7,6 +7,7 @@
 mod app;
 mod bridge;
 mod cli;
+mod cursor;
 mod desktop;
 mod keymap;
 mod prompt;
@@ -63,7 +64,7 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
     let qh = queue.handle();
     let mut event_loop: EventLoop<App> = EventLoop::try_new().map_err(|e| format!("event loop: {e}"))?;
     let shared = Arc::new(Shared { desktop: Mutex::new(Default::default()), paint_queued: AtomicBool::new(false) });
-    let mut app = App::new(&globals, &qh, event_loop.handle(), shared.clone())?;
+    let mut app = App::new(&conn, &globals, &qh, event_loop.handle(), shared.clone())?;
     // Two roundtrips: one for the globals' initial events, one for the outputs' details.
     for _ in 0..2 {
         queue.roundtrip(&mut app).map_err(|e| format!("Wayland: {e}"))?;
@@ -84,7 +85,7 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
     app.start_fullscreen = fullscreen;
 
     let (tx, rx) = channel::channel();
-    let bridge = Bridge { shared, tx, allow_store: !opts.public, auth_count: 0 };
+    let bridge = Bridge { shared, tx, allow_store: !opts.public, auth_count: 0, cursors: Default::default() };
     app.session = Some(Session::start(settings, bridge).map_err(|e| format!("session: {e}"))?);
 
     WaylandSource::new(conn, queue).insert(event_loop.handle()).map_err(|e| format!("event loop: {e}"))?;

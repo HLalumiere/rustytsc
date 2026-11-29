@@ -43,7 +43,8 @@ Live dashboard: https://claude.ai/artifact/JcJ2NCDY4DX95hNCzr5acA
   - mstsc command line: `file.rdp`, `/v: /g: /f /w: /h: /admin /public /prompt /restrictedAdmin /remoteGuard /multimon /span`, plus `--trust-file`.
 - **Verified 2026-11-29** against the same Windows 11 host from WSLg: window at 1600×900, NTLM logon, picture, keyboard and mouse all working.
   `bash scripts/cargo.sh run -p mstsc-session -- file.rdp /w:1600 /h:900`
-- Still to do in M1: server pointer shapes, text clipboard, EGL presentation. Multi-monitor files fall back to one window until M2.
+- Server pointer shapes (`freerdp::PointerUpdate`, `cursor.rs`): decoded by FreeRDP, premultiplied, shown as a cursor surface scaled like the desktop; hidden and default pointers too. Verified live 2026-11-29 (I-beam, resize, hand shapes).
+- Still to do in M1: text clipboard, EGL presentation. Multi-monitor files fall back to one window until M2.
 
 ## Not verified yet
 - Framebuffer origin with monitors left of or above the primary: it follows xfreerdp's convention, but hasn't been checked against a live server.
@@ -53,11 +54,10 @@ Live dashboard: https://claude.ai/artifact/JcJ2NCDY4DX95hNCzr5acA
 ## Not done yet
 - MS-RDPEMSC (mouse cursor channel): FreeRDP only implements the server side, so we'll need our own client DVC plugin.
 - Signed .rdp verification: the signed scope is parsed, but the PKCS#7 signature isn't checked yet.
-- Pointer (cursor shape) callbacks and the AAD access-token callback aren't wired into `Handler` yet. AAD needs a small C shim, because the callback is variadic.
+- The AAD access-token callback isn't wired into `Handler` yet. It needs a small C shim, because the callback is variadic.
 - Consent prompt for untrusted `.rdp` files (UI on top of `rdpfile::trust::assess`).
 - Crates stay `publish = false`: the short names (`layout`, `freerdp`) are taken or too generic for crates.io, so publishing waits for a naming pass.
 
 ## Next steps (M1)
-1. Server pointer shapes as Wayland cursors.
-2. Text clipboard (CLIPRDR to wl_data_device).
-3. EGL/GLES presentation in place of wl_shm.
+1. Text clipboard (CLIPRDR to wl_data_device).
+2. EGL/GLES presentation in place of wl_shm.

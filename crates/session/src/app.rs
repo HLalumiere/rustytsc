@@ -48,6 +48,7 @@ use wayland_protocols::wp::fractional_scale::v1::client::{
 use wayland_protocols::wp::viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter};
 
 use crate::bridge::{Event, Shared};
+use crate::cursor::CursorShape;
 use crate::desktop::add_damage;
 use crate::keymap;
 
@@ -119,12 +120,22 @@ pub struct App {
     swallowed: HashSet<u32>,
     /// Send the lock-key state with the next modifiers event (after keyboard enter).
     sync_locks: bool,
+    conn: Connection,
+    /// The shape the server wants; applied whenever the pointer enters the window.
+    cursor: CursorShape,
+    /// Serial of the last pointer enter on our window; `None` while the pointer is elsewhere.
+    pointer_serial: Option<u32>,
+    /// Surface (and viewport) for server cursor images, made on first use.
+    cursor_surface: Option<(wl_surface::WlSurface, Option<WpViewport>)>,
+    /// Keeps the shown cursor's shm buffer alive.
+    cursor_buf: Option<Buffer>,
 }
 
 impl App {
     /// Bind the globals this client needs. Fails if the compositor lacks wl_compositor,
     /// xdg_wm_base or wl_shm; viewporter and fractional scale are optional.
     pub fn new(
+        conn: &Connection,
         globals: &GlobalList,
         qh: &QueueHandle<Self>,
         loop_handle: LoopHandle<'static, App>,
@@ -158,6 +169,11 @@ impl App {
             pressed: HashSet::new(),
             swallowed: HashSet::new(),
             sync_locks: false,
+            conn: conn.clone(),
+            cursor: CursorShape::Default,
+            pointer_serial: None,
+            cursor_surface: None,
+            cursor_buf: None,
         })
     }
 
@@ -188,6 +204,10 @@ impl App {
                 self.create_window(qh);
             }
             Event::Paint => self.present(qh),
+            Event::Cursor(shape) => {
+                self.cursor = shape;
+                self.apply_cursor(qh);
+            }
             Event::Ended(reason) => self.ended = Some(reason),
         }
     }
@@ -315,6 +335,62 @@ impl App {
         win.frame_pending = true;
     }
 
+    /// Show the server's current pointer shape, if the pointer is over our window. Images
+    /// are drawn at the desktop's scale (a 32 px remote cursor covers 32 desktop pixels),
+    /// via the cursor surface's viewport; without one they show at buffer size.
+    fn apply_cursor(&mut self, qh: &QueueHandle<Self>) {
+        let (Some(serial), Some(p)) = (self.pointer_serial, &self.pointer) else { return };
+        let img = match &self.cursor {
+            CursorShape::Default => {
+                let _ = p.set_cursor(&self.conn, CursorIcon::Default);
+                return;
+            }
+            CursorShape::Hidden => {
+                p.pointer().set_cursor(serial, None, 0, 0);
+                return;
+            }
+            CursorShape::Image(img) => img.clone(),
+        };
+        // Logical pixels per desktop pixel.
+        let ratio = {
+            let d = self.shared.desktop.lock().unwrap();
+            match &self.win {
+                Some(w) if d.width > 0 && w.size.0 > 0 => w.size.0 as f64 / d.width as f64,
+                _ => 1.0,
+            }
+        };
+        let (w, h) = (img.width as i32, img.height as i32);
+        let buffer = match self.pool.create_buffer(w, h, w * 4, wl_shm::Format::Argb8888) {
+            Ok((buffer, canvas)) => {
+                canvas.copy_from_slice(&img.argb);
+                buffer
+            }
+            Err(e) => {
+                eprintln!("cursor buffer: {e}");
+                return;
+            }
+        };
+        let (surface, viewport) = self.cursor_surface.get_or_insert_with(|| {
+            let s = self.compositor.create_surface(qh);
+            let vp = self.viewporter.as_ref().and_then(|v| v.get().ok()).map(|v| v.get_viewport(&s, qh, ()));
+            (s, vp)
+        });
+        let scale = if viewport.is_some() { ratio } else { 1.0 };
+        let px = |v: u32| ((v as f64 * scale).round() as i32).max(1);
+        if let Some(vp) = viewport {
+            vp.set_destination(px(img.width), px(img.height));
+        }
+        if buffer.attach_to(surface).is_err() {
+            return;
+        }
+        surface.damage_buffer(0, 0, w, h);
+        surface.commit();
+        let hx = (img.hotspot_x as f64 * scale).round() as i32;
+        let hy = (img.hotspot_y as f64 * scale).round() as i32;
+        p.pointer().set_cursor(serial, Some(surface), hx, hy);
+        self.cursor_buf = Some(buffer);
+    }
+
     /// Surface-local logical coordinates to framebuffer pixels (the surface may be
     /// scaled), clamped to the desktop.
     fn to_desktop(&self, (x, y): (f64, f64)) -> (i32, i32) {
@@ -377,8 +453,9 @@ impl App {
 
 impl CompositorHandler for App {
     /// Integer scale; used only when fractional scale isn't available.
-    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, factor: i32) {
-        if self.fractional.is_none() {
+    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, surface: &wl_surface::WlSurface, factor: i32) {
+        let ours = self.win.as_ref().is_some_and(|w| w.window.wl_surface() == surface);
+        if ours && self.fractional.is_none() {
             if let Some(win) = self.win.as_mut() {
                 win.scale = factor.max(1) as f64;
             }
@@ -517,17 +594,16 @@ impl KeyboardHandler for App {
 impl PointerHandler for App {
     /// Motion, buttons and wheel, in desktop pixels. The local cursor stays the default
     /// arrow until server pointer shapes are wired up.
-    fn pointer_frame(&mut self, conn: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+    fn pointer_frame(&mut self, _: &Connection, qh: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
         for e in events {
             let (x, y) = self.to_desktop(e.position);
             match e.kind {
-                PointerEventKind::Enter { .. } => {
-                    if let Some(p) = &self.pointer {
-                        let _ = p.set_cursor(conn, CursorIcon::Default);
-                    }
+                PointerEventKind::Enter { serial } => {
+                    self.pointer_serial = Some(serial);
+                    self.apply_cursor(qh);
                     self.send(InputEvent::MouseMove { x, y });
                 }
-                PointerEventKind::Leave { .. } => {}
+                PointerEventKind::Leave { .. } => self.pointer_serial = None,
                 PointerEventKind::Motion { .. } => self.send(InputEvent::MouseMove { x, y }),
                 PointerEventKind::Press { button, .. } | PointerEventKind::Release { button, .. } => {
                     let down = matches!(e.kind, PointerEventKind::Press { .. });

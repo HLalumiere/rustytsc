@@ -13,6 +13,7 @@ mod error;
 mod ffi_util;
 mod handler;
 mod session;
+mod pointer;
 mod settings;
 
 pub use error::Error;

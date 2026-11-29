@@ -1,15 +1,17 @@
 //! The FreeRDP [`Handler`]: runs on FreeRDP's threads, answers prompts on the terminal,
 //! copies paints into the shared [`Desktop`] and wakes the Wayland thread.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use freerdp::{
     AuthRequest, CertificateDecision, CertificateInfo, Credentials, DisconnectReason, Frame, Handler,
-    LogonError,
+    LogonError, PointerUpdate,
 };
 use smithay_client_toolkit::reexports::calloop::channel::Sender;
 
+use crate::cursor::{CursorImage, CursorShape};
 use crate::desktop::Desktop;
 use crate::prompt;
 
@@ -19,6 +21,8 @@ pub enum Event {
     Connected(u32, u32),
     /// New pixels in the shared desktop.
     Paint,
+    /// The server changed the pointer shape.
+    Cursor(CursorShape),
     /// The session is over; the process should exit.
     Ended(DisconnectReason),
 }
@@ -35,8 +39,10 @@ pub struct Bridge {
     pub tx: Sender<Event>,
     /// Offer "always trust" for certificates (false in `/public` mode).
     pub allow_store: bool,
-    /// Authentication requests answered so far; the third one gives up.
+    /// Authentication requests answered so far; the fourth one gives up.
     pub auth_count: u32,
+    /// Server pointer shapes by FreeRDP id, ready to show.
+    pub cursors: HashMap<u64, Arc<CursorImage>>,
 }
 
 impl Handler for Bridge {
@@ -66,6 +72,32 @@ impl Handler for Bridge {
         if changed && !self.shared.paint_queued.swap(true, Ordering::AcqRel) {
             let _ = self.tx.send(Event::Paint);
         }
+    }
+
+    /// Cache new shapes and forward the one to show. A shape that failed to decode shows
+    /// the default arrow rather than nothing. Server-side moves are ignored: Wayland
+    /// clients can't warp the pointer.
+    fn pointer(&mut self, update: PointerUpdate<'_>) {
+        let shape = match update {
+            PointerUpdate::New { id, image } => {
+                if let Some(c) = CursorImage::from_pointer(&image) {
+                    self.cursors.insert(id, Arc::new(c));
+                }
+                return;
+            }
+            PointerUpdate::Free { id } => {
+                self.cursors.remove(&id);
+                return;
+            }
+            PointerUpdate::Set { id } => match self.cursors.get(&id) {
+                Some(c) => CursorShape::Image(c.clone()),
+                None => CursorShape::Default,
+            },
+            PointerUpdate::Hidden => CursorShape::Hidden,
+            PointerUpdate::Default => CursorShape::Default,
+            PointerUpdate::Position { .. } => return,
+        };
+        let _ = self.tx.send(Event::Cursor(shape));
     }
 
     /// Server logon notices are informational; print them.

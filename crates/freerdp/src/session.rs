@@ -17,7 +17,7 @@ use crate::settings::{Settings, SettingsRef};
 use crate::sys;
 use crate::Error;
 
-const PIXEL_FORMAT_BGRA32: u32 = (32 << 24) | (4 << 16) | (8 << 12) | (8 << 8) | (8 << 4) | 8;
+pub(crate) const PIXEL_FORMAT_BGRA32: u32 = (32 << 24) | (4 << 16) | (8 << 12) | (8 << 8) | (8 << 4) | 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MouseButton {
@@ -160,7 +160,7 @@ impl Session {
 /// thread (the session thread and the dynamic-channel thread that runs the graphics
 /// pipeline), so callbacks only ever get `&State`, and everything mutable is behind a
 /// lock or atomic.
-struct State {
+pub(crate) struct State {
     handler: Mutex<Box<dyn Handler>>,
     damage: Mutex<Vec<Rect>>,
     disconnect_requested: AtomicBool,
@@ -168,7 +168,7 @@ struct State {
 
 impl State {
     /// Lock the handler. A panic in an earlier callback must not wedge the session.
-    fn handler(&self) -> MutexGuard<'_, Box<dyn Handler>> {
+    pub(crate) fn handler(&self) -> MutexGuard<'_, Box<dyn Handler>> {
         self.handler.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -194,7 +194,7 @@ struct Ctx {
 /// # Safety
 /// `ctx` must be a context created by [`run_inner`] whose state pointer is set, and the
 /// returned reference must not outlive it (it lives until the context is freed).
-unsafe fn state<'a>(ctx: *mut sys::rdpContext) -> &'a State {
+pub(crate) unsafe fn state<'a>(ctx: *mut sys::rdpContext) -> &'a State {
     &*(*(ctx as *mut Ctx)).state
 }
 
@@ -442,7 +442,7 @@ unsafe fn install_callbacks(ctx: *mut sys::rdpContext, instance: *mut sys::freer
 }
 
 /// Panics must not unwind into C.
-fn guard<T>(fallback: T, f: impl FnOnce() -> T) -> T {
+pub(crate) fn guard<T>(fallback: T, f: impl FnOnce() -> T) -> T {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(fallback)
 }
 
@@ -507,6 +507,7 @@ unsafe extern "C" fn post_connect(instance: *mut sys::freerdp) -> sys::BOOL {
         update.EndPaint = Some(end_paint);
         update.DesktopResize = Some(desktop_resize);
         update.SetKeyboardIndicators = Some(keyboard_indicators);
+        crate::pointer::register(ctx);
         let gdi = &*(*ctx).gdi;
         state(ctx).handler().connected(gdi.width as u32, gdi.height as u32);
         1
