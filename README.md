@@ -1,15 +1,102 @@
 # mstsc-linux
 
-A Wayland-native Remote Desktop (RDP) client for Linux that aims for feature parity with Windows `mstsc.exe`:
+A Wayland-native Remote Desktop (RDP) client for Linux. The goal is to match Windows
+`mstsc.exe`: true multi-monitor fullscreen, GPU-accelerated rendering, standard `.rdp`
+files, and every feature that can work on Linux. It is written in Rust on top of
+[FreeRDP 3](https://github.com/FreeRDP/FreeRDP).
 
-- multi-monitor fullscreen (`/multimon`, `/span`, `selectedmonitors`), with one fullscreen surface per output
-- GPU-accelerated rendering (RDPGFX, H.264 AVC420/AVC444 through VA-API zero-copy)
-- full support for standard `.rdp` files and an mstsc-compatible command line
-- every redirection and auth feature that can work on Linux (gateway, NLA/Kerberos, smartcard, audio, clipboard, drives, printers, USB, cameras, RemoteApp)
+## A note on how this is made
 
-Built in Rust on top of [FreeRDP 3](https://github.com/FreeRDP/FreeRDP).
+**This project is entirely vibe coded with [Claude](https://claude.com/claude-code).**
+I'm a C# developer and have never written anything in Rust myself. Claude writes the
+code, the tests and the docs. I decide what to build, test every feature live against
+real Windows hosts, and report what works and what doesn't. Read the code with that in
+mind, and please report bugs, especially security ones.
 
-**Status:** early development (milestone M0). See [docs/PLAN.md](docs/PLAN.md) and [docs/STATUS.md](docs/STATUS.md).
+## Status
+
+Early development. **M0 and M1 are done; M2 is in progress.** You can connect to a
+Windows host in a window today, with keyboard, mouse, cursors and text clipboard.
+Multi-monitor fullscreen is next.
+
+| Milestone | Scope | Status |
+|---|---|---|
+| **M0: Foundation** | Cargo workspace, vendored FreeRDP build, `freerdp-sys` bindings, safe `freerdp` wrapper, `.rdp` parser/writer, monitor layout logic | ✅ Done |
+| **M1: First pixels** | Wayland window, NLA logon, EGL/GLES rendering (shm fallback), keyboard and mouse, server cursors, text clipboard, certificate and credential prompts, mstsc-style CLI | ✅ Done |
+| **M2: mstsc fullscreen** | One fullscreen surface per monitor, `multimon`/`span`/`selectedmonitors`, HiDPI and fractional scaling, hotplug through DISPLAYCONTROL, shortcut capture, connection bar, `/l` | 🚧 In progress (`/l` done) |
+| **M3: Acceleration** | VA-API zero-copy H.264 (AVC420/AVC444), GPU compositing, frame pacing, latency tuning, relative mouse | ⏳ Planned |
+| **M4: Redirection** | PipeWire audio in/out, rich clipboard and file copy, drives, printers, smart cards, USB, cameras, touch and pen | ⏳ Planned |
+| **M5: Enterprise** | RD Gateway, Kerberos/KDC proxy, Entra ID (AAD) sign-in, RemoteApp, signed `.rdp` files, libsecret credential storage, auto-reconnect | ⏳ Planned |
+| **M6: App and packaging** | GTK4 connection dialog with mstsc's tabs, Save As `.rdp`, Flatpak, deb/rpm, CI | ⏳ Planned |
+
+Details: [docs/PLAN.md](docs/PLAN.md) (design) and [docs/STATUS.md](docs/STATUS.md)
+(what is done and verified).
+
+## Features we are working towards
+
+### Display
+- **Multi-monitor fullscreen like mstsc:** one fullscreen window per selected monitor, with
+  the monitor layout sent to the server so Windows sees real separate screens.
+- `use multimon`, `span monitors` and `selectedmonitors`, with `/l` to list monitor IDs.
+- Pixel-exact output on HiDPI and fractionally scaled screens (no blurry resampling unless
+  smart sizing is on).
+- Dynamic resolution: resizing the window, or plugging in and removing monitors, updates
+  the remote desktop without reconnecting.
+- Connection bar (pin, minimize, restore, close) on the primary monitor.
+
+### Rendering
+- GPU presentation through EGL/GLES, with a software fallback.
+- RDPGFX with H.264 AVC420/AVC444 decoded by VA-API straight to GPU memory, and GPU
+  compositing of the server's surfaces.
+- Low-latency frame pacing driven by the compositor.
+
+### Input
+- Keyboard input that follows the **remote** session's language and layout, as mstsc does.
+- Windows shortcuts (Win, Alt+Tab) go to the remote session when the compositor allows
+  it; Ctrl+Alt+Home releases them.
+- High-resolution and horizontal wheel, extra mouse buttons, relative mouse mode, touch and
+  pen (pressure and tilt).
+
+### Connection and security
+- NLA/CredSSP (NTLM, Kerberos), TLS, smart card logon, Entra ID (AAD), Restricted Admin and
+  Remote Credential Guard.
+- RD Gateway (HTTP, WebSocket, RPC), with its own credentials.
+- Certificate checks with a trust store, and credentials kept in the system keyring.
+- Untrusted `.rdp` files can't turn on redirections silently. You approve them, as with
+  mstsc's security warning.
+
+### Redirection
+- Clipboard: text today; HTML, RTF, images and files later.
+- Audio playback and microphone through PipeWire.
+- Drives, printers (CUPS), smart cards, USB devices, serial ports, cameras and location.
+
+### Files and command line
+- Reads and writes standard `.rdp` files (UTF-16 or UTF-8), keeping unknown settings.
+- Signed `.rdp` file verification.
+- RemoteApp: each remote application gets its own window.
+- mstsc command line: `mstsc [file.rdp] [/v:host[:port]] [/g:gateway] [/admin] [/f]
+  [/w: /h:] [/public] [/span] [/multimon] [/l] [/prompt] [/restrictedAdmin] [/remoteGuard]`.
+- Opens `.rdp` files from the file manager.
+
+### Not possible on Linux
+- Placing RemoteApp windows at exact screen positions: Wayland compositors decide where
+  windows go.
+- Capturing system shortcuts on compositors without the shortcuts-inhibit protocol.
+- Teams/AV redirection, which is proprietary.
+
+## Trying it
+
+The session binary is `mstsc-session`. A connection dialog comes later (M6).
+
+```sh
+bash scripts/cargo.sh run -p mstsc-session -- myhost.rdp
+bash scripts/cargo.sh run -p mstsc-session -- /v:myhost /w:1600 /h:900
+bash scripts/cargo.sh run -p mstsc-session -- myhost.rdp /allow:clipboard   # keep chosen redirections from an untrusted file
+bash scripts/cargo.sh run -p mstsc-session -- /l                            # list monitors
+```
+
+Credentials and certificate questions are asked in the terminal for now.
+Ctrl+Alt+Enter toggles fullscreen.
 
 ## Development
 
