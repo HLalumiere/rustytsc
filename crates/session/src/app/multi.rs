@@ -77,7 +77,20 @@ impl App {
         }
         self.update_title();
         if wanted.is_empty() {
-            self.extras.clear();
+            if !self.extras.is_empty() {
+                self.extras.clear();
+                // Destroying the other windows' EGL surfaces leaves the main window's
+                // swaps showing nothing (Mesa on WSLg; no error is reported), so its
+                // renderer starts over too, and redraws everything.
+                if let Some(win) = self.win.as_mut() {
+                    win.gl = None;
+                    let d = self.shared.desktop();
+                    win.damage = vec![Rect { x: 0, y: 0, width: d.width as i32, height: d.height as i32 }];
+                    drop(d);
+                    win.frame_pending = false;
+                }
+                self.present(qh);
+            }
             return;
         }
         if self.extras.is_empty() {
