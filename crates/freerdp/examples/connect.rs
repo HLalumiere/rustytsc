@@ -108,6 +108,32 @@ fn prompt(label: &str, echo: bool) -> Option<String> {
     (!line.is_empty()).then_some(line)
 }
 
+#[derive(Clone, Copy)]
+struct VMon {
+    width: u32,
+    height: u32,
+    scale: f64,
+    /// Logical position; None = right of the previous monitor, top-aligned.
+    pos: Option<(i32, i32)>,
+}
+
+/// `WxH[@scale][+X+Y]` (X/Y may be negative: `+-1920+0`).
+fn parse_vmon(s: &str) -> VMon {
+    let (head, pos) = match s.split_once('+') {
+        Some((h, rest)) => {
+            let (x, y) = rest.split_once('+').expect("position must be +X+Y");
+            (h, Some((x.parse().expect("X"), y.parse().expect("Y"))))
+        }
+        None => (s, None),
+    };
+    let (size, scale) = match head.split_once('@') {
+        Some((sz, sc)) => (sz, sc.parse().expect("scale")),
+        None => (head, 1.0),
+    };
+    let (width, height) = parse_size(size);
+    VMon { width, height, scale, pos }
+}
+
 fn parse_size(s: &str) -> (u32, u32) {
     let (w, h) = s.trim().split_once('x').expect("size must be WxH");
     (w.parse().expect("width"), h.parse().expect("height"))
@@ -126,13 +152,14 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let mut target = None;
     let (mut accept_cert, mut seconds, mut out, mut size) = (false, 8u64, "desktop.ppm".to_string(), None);
-    let mut monitors_arg: Option<Vec<(u32, u32)>> = None;
+    let mut monitors_arg: Option<Vec<VMon>> = None;
     while let Some(a) = args.next() {
         match a.as_str() {
-            // Virtual monitors left to right, e.g. --monitors 2560x1440,1920x1080
+            // Virtual monitors: WxH[@scale][+X+Y] with X/Y in logical coordinates, e.g.
+            // --monitors 2560x1440,1920x1080@1.25+2560+576   (second one bottom-aligned)
             "--monitors" => {
-                let s = args.next().expect("--monitors WxH[,WxH...]");
-                monitors_arg = Some(s.split(',').map(parse_size).collect());
+                let s = args.next().expect("--monitors WxH[@S][+X+Y],...");
+                monitors_arg = Some(s.split(',').map(parse_vmon).collect());
             }
             "--accept-cert" => accept_cert = true,
             "--seconds" => seconds = args.next().and_then(|s| s.parse().ok()).expect("--seconds N"),
@@ -165,43 +192,51 @@ fn main() {
 
     // Virtual monitors: --monitors, or for a `use multimon` file one monitor per
     // selectedmonitors entry (two if none are listed), each at the file's desktop size.
+    let explicit = monitors_arg.is_some();
     let monitors = monitors_arg.unwrap_or_else(|| {
-        if display.use_multimon && size.is_none() {
-            vec![one; display.selected_monitors.len().max(2)]
-        } else {
-            vec![one]
-        }
+        let n = if display.use_multimon && size.is_none() { display.selected_monitors.len().max(2) } else { 1 };
+        vec![VMon { width: one.0, height: one.1, scale: 1.0, pos: None }; n]
     });
-    if monitors.len() > 1 {
+    if monitors.len() > 1 || explicit {
         // IDs follow selectedmonitors (the first listed one is primary, as in mstsc).
         let ids: Vec<u32> = if display.selected_monitors.len() == monitors.len() {
             display.selected_monitors.clone()
         } else {
             (0..monitors.len() as u32).collect()
         };
-        let mut x = 0;
+        // Logical (compositor) coordinates, as Wayland would report them: size is pixels
+        // divided by scale. Without +X+Y a monitor goes right of the previous one, top-aligned.
+        let mut next_x = 0;
         let outputs: Vec<layout::Output> = monitors
             .iter()
             .zip(&ids)
-            .map(|(&(w, h), &id)| {
-                let o = layout::Output {
+            .map(|(m, &id)| {
+                let lw = (m.width as f64 / m.scale).round() as i32;
+                let lh = (m.height as f64 / m.scale).round() as i32;
+                let (lx, ly) = m.pos.unwrap_or((next_x, 0));
+                next_x = lx + lw;
+                layout::Output {
                     id,
                     name: format!("virtual-{id}"),
-                    logical_x: x,
-                    logical_y: 0,
-                    logical_width: w as i32,
-                    logical_height: h as i32,
-                    pixel_width: w as i32,
-                    pixel_height: h as i32,
-                    scale: 1.0,
+                    logical_x: lx,
+                    logical_y: ly,
+                    logical_width: lw,
+                    logical_height: lh,
+                    pixel_width: m.width as i32,
+                    pixel_height: m.height as i32,
+                    scale: m.scale,
                     physical_width_mm: 0,
                     physical_height_mm: 0,
                     orientation: layout::Orientation::Landscape,
-                };
-                x += w as i32;
-                o
+                }
             })
             .collect();
+        for o in &outputs {
+            eprintln!(
+                "virtual output {}: {}x{} px @{} at logical ({},{}) size {}x{}",
+                o.id, o.pixel_width, o.pixel_height, o.scale, o.logical_x, o.logical_y, o.logical_width, o.logical_height
+            );
+        }
         let mode = if display.span {
             layout::Mode::Span { selected: ids.clone() }
         } else {
@@ -210,12 +245,14 @@ fn main() {
         let l = layout::build(&outputs, ids[0], &mode).expect("monitor layout");
         for m in &l.monitors {
             eprintln!(
-                "monitor {}: {}x{} at ({},{}){}",
+                "RDP monitor {}: {}x{} at ({},{}) scale {}%/{}%{}",
                 m.output_id,
                 m.width(),
                 m.height(),
                 m.left,
                 m.top,
+                m.desktop_scale_factor,
+                m.device_scale_factor,
                 if m.primary { " primary" } else { "" }
             );
         }

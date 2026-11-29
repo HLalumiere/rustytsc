@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Convert a binary PPM (P6) to PNG with only the standard library.
-Usage: python3 scripts/ppm2png.py in.ppm out.png [max_width]"""
+Usage: python3 scripts/ppm2png.py in.ppm out.png [max_width] [--crop X,Y,W,H]"""
 import struct
 import sys
 import zlib
@@ -46,9 +46,22 @@ def write_png(path, w, h, px):
     open(path, "wb").write(png)
 
 
+def crop(w, px, x, y, cw, ch):
+    return b"".join(px[((y + r) * w + x) * 3:((y + r) * w + x + cw) * 3] for r in range(ch))
+
+
 if __name__ == "__main__":
-    w, h, px = read_ppm(sys.argv[1])
-    if len(sys.argv) > 3:
-        w, h, px = downscale(w, h, px, int(sys.argv[3]))
-    write_png(sys.argv[2], w, h, px)
-    print(f"{sys.argv[2]}: {w}x{h}")
+    args = sys.argv[1:]
+    box = None
+    if "--crop" in args:
+        i = args.index("--crop")
+        box = [int(v) for v in args[i + 1].split(",")]
+        del args[i:i + 2]
+    w, h, px = read_ppm(args[0])
+    if box:
+        x, y, cw, ch = box
+        px, w, h = crop(w, px, x, y, cw, ch), cw, ch
+    if len(args) > 2:
+        w, h, px = downscale(w, h, px, int(args[2]))
+    write_png(args[1], w, h, px)
+    print(f"{args[1]}: {w}x{h}")
