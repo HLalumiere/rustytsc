@@ -9,6 +9,9 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use freerdp::{DisconnectReason, InputEvent, MouseButton, Rect, SessionHandle};
+use std::time::Duration;
+
+use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay_client_toolkit::reexports::calloop::LoopHandle;
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
@@ -95,6 +98,8 @@ struct Win {
     bufs: Vec<Buf>,
     /// Desktop size the buffers were made for.
     buf_size: (u32, u32),
+    /// A retry timer is armed because no shm buffer was free.
+    retry_pending: bool,
     /// Regions to report with the next commit.
     commit_damage: Vec<Rect>,
 }
@@ -218,7 +223,7 @@ impl App {
     pub fn on_event(&mut self, ev: Event, qh: &QueueHandle<Self>) {
         match ev {
             Event::Connected(w, h) => {
-                self.shared.desktop.lock().unwrap().reset(w, h);
+                self.shared.desktop().reset(w, h);
                 self.create_window(qh);
             }
             Event::Paint => self.present(qh),
@@ -265,6 +270,7 @@ impl App {
             bufs: Vec::new(),
             buf_size: (0, 0),
             commit_damage: Vec::new(),
+            retry_pending: false,
         });
     }
 
@@ -273,7 +279,7 @@ impl App {
     /// buffer size. Doesn't commit.
     fn apply_size(&mut self) {
         let (dw, dh) = {
-            let d = self.shared.desktop.lock().unwrap();
+            let d = self.shared.desktop();
             (d.width, d.height)
         };
         let Some(win) = self.win.as_mut() else { return };
@@ -291,15 +297,15 @@ impl App {
 
     /// Copy what changed into a free shm buffer and commit it. Paced by frame callbacks:
     /// while one is outstanding this only records damage, and the callback draws again.
-    /// Skips silently if no buffer is free (the next paint retries).
+    /// If every buffer is still held by the compositor, a short timer retries.
     fn present(&mut self, qh: &QueueHandle<Self>) {
-        let Self { win, pool, shared, conn, use_gl, .. } = self;
+        let Self { win, pool, shared, conn, use_gl, loop_handle, .. } = self;
         let Some(win) = win.as_mut() else { return };
         if !win.configured || win.frame_pending {
             return;
         }
         shared.paint_queued.store(false, Ordering::Release);
-        let mut desk = shared.desktop.lock().unwrap();
+        let mut desk = shared.desktop();
         let (w, h) = (desk.width, desk.height);
         if w == 0 || h == 0 {
             return;
@@ -370,7 +376,23 @@ impl App {
                 }
                 win.bufs.len() - 1
             }
-            None => return,
+            None => {
+                // The compositor holds every buffer. The damage is recorded, so try
+                // again shortly instead of waiting for the next paint, which may not come.
+                if !win.retry_pending {
+                    win.retry_pending = true;
+                    let timer = Timer::from_duration(Duration::from_millis(4));
+                    let _ = loop_handle.insert_source(timer, |_, _, app: &mut App| {
+                        if let Some(w) = app.win.as_mut() {
+                            w.retry_pending = false;
+                        }
+                        let qh = app.qh();
+                        app.present(&qh);
+                        TimeoutAction::Drop
+                    });
+                }
+                return;
+            }
         };
         let b = &mut win.bufs[idx];
         let Some(canvas) = b.buffer.canvas(pool) else { return };
@@ -409,7 +431,7 @@ impl App {
         };
         // Logical pixels per desktop pixel.
         let ratio = {
-            let d = self.shared.desktop.lock().unwrap();
+            let d = self.shared.desktop();
             match &self.win {
                 Some(w) if d.width > 0 && w.size.0 > 0 => w.size.0 as f64 / d.width as f64,
                 _ => 1.0,
@@ -453,7 +475,7 @@ impl App {
     /// Surface-local logical coordinates to framebuffer pixels (the surface may be
     /// scaled), clamped to the desktop.
     fn to_desktop(&self, (x, y): (f64, f64)) -> (i32, i32) {
-        let d = self.shared.desktop.lock().unwrap();
+        let d = self.shared.desktop();
         let (dw, dh) = (d.width as f64, d.height as f64);
         let Some(win) = &self.win else { return (0, 0) };
         let (sw, sh) = (win.size.0.max(1) as f64, win.size.1.max(1) as f64);
@@ -538,6 +560,7 @@ impl CompositorHandler for App {
         }
     }
 
+    /// Output rotation: the compositor transforms our surface itself; nothing to do.
     fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
 
     /// The compositor showed the last frame: draw again if more damage arrived meanwhile.
@@ -548,7 +571,9 @@ impl CompositorHandler for App {
         self.present(qh);
     }
 
+    /// Which output the window is on doesn't matter with one window (M2 uses it).
     fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+    /// See `surface_enter`.
     fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
 }
 
@@ -584,10 +609,12 @@ impl WindowHandler for App {
 }
 
 impl SeatHandler for App {
+    /// Seat bookkeeping for the toolkit.
     fn seat_state(&mut self) -> &mut SeatState {
         &mut self.seat_state
     }
 
+    /// Devices are bound in `new_capability` instead.
     fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
 
     /// Bind the keyboard (with client-side repeat, sent as RDP repeats) and a themed pointer.
@@ -631,6 +658,7 @@ impl SeatHandler for App {
         }
     }
 
+    /// Devices are released in `remove_capability`.
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
 }
 
@@ -649,11 +677,13 @@ impl KeyboardHandler for App {
         self.swallowed.clear();
     }
 
+    /// Key down: remember the serial (needed to set the selection), then forward.
     fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, serial: u32, ev: KeyEvent) {
         self.last_serial = serial;
         self.key(ev.raw_code, ev.utf8.as_deref(), true, false);
     }
 
+    /// Key up: forward.
     fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, ev: KeyEvent) {
         self.key(ev.raw_code, None, false, false);
     }
@@ -723,21 +753,27 @@ impl PointerHandler for App {
 }
 
 impl OutputHandler for App {
+    /// Output bookkeeping for the toolkit.
     fn output_state(&mut self) -> &mut OutputState {
         &mut self.output_state
     }
+    /// Outputs are read on demand (`output_pixels`); M2 reacts to hotplug.
     fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    /// See `new_output`.
     fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    /// See `new_output`.
     fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
 }
 
 impl ShmHandler for App {
+    /// wl_shm for the toolkit's buffer pools.
     fn shm_state(&mut self) -> &mut Shm {
         &mut self.shm
     }
 }
 
 impl ProvidesRegistryState for App {
+    /// Registry bookkeeping for the toolkit.
     fn registry(&mut self) -> &mut RegistryState {
         &mut self.registry_state
     }

@@ -9,7 +9,8 @@
 //!
 //! Our own selection carries [`OWNER_MIME`] so its echo isn't mistaken for a local copy.
 
-use std::io::{Read, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use freerdp::{ClipFormat, CF_OEMTEXT, CF_TEXT, CF_UNICODETEXT};
 use smithay_client_toolkit::data_device_manager::{
@@ -25,6 +26,7 @@ use wayland_client::{Connection, QueueHandle};
 use super::App;
 use crate::bridge::{ClipEvent, Event};
 use crate::cliptext::{self, OWNER_MIME, TEXT_MIMES};
+use crate::pipe;
 
 /// Clipboard state on the Wayland thread.
 #[derive(Default)]
@@ -47,6 +49,8 @@ pub struct Clip {
     local: Option<(SelectionOffer, &'static str)>,
     /// We last offered text to the server (so a cleared selection is worth reporting).
     offered_text: bool,
+    /// A helper thread is reading the local selection for the server.
+    reading: bool,
 }
 
 impl Clip {
@@ -73,6 +77,7 @@ impl App {
             ClipEvent::Data { format, data } => self.on_remote_data(format, data),
             ClipEvent::Request(format) => self.on_data_request(format),
             ClipEvent::LocalText { format, text } => {
+                self.clip.reading = false;
                 let data = text.map(|t| {
                     if format == CF_UNICODETEXT {
                         cliptext::to_unicode_text(&t)
@@ -165,10 +170,15 @@ impl App {
     }
 
     /// The server pastes our local selection: read it on a helper thread, which posts
-    /// the text back as [`ClipEvent::LocalText`]. Fails at once for non-text formats.
+    /// the text back as [`ClipEvent::LocalText`]. Only one read runs at a time and it
+    /// gives up after [`READ_TIMEOUT`], so a server spamming requests or a local app
+    /// that never writes can't pile up threads. Fails at once for non-text formats or
+    /// while a read is still running.
     fn on_data_request(&mut self, format: u32) {
         let pipe = match (&self.clip.local, &self.tx) {
-            (Some((offer, mime)), Some(_)) if is_text_format(format) => offer.receive(mime.to_string()).ok(),
+            (Some((offer, mime)), Some(_)) if is_text_format(format) && !self.clip.reading => {
+                offer.receive(mime.to_string()).ok()
+            }
             _ => None,
         };
         let (Some(mut pipe), Some(tx)) = (pipe, self.tx.clone()) else {
@@ -177,25 +187,45 @@ impl App {
             }
             return;
         };
+        self.clip.reading = true;
         std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let ok = (&mut pipe).take(cliptext::MAX_TEXT as u64).read_to_end(&mut buf).is_ok();
-            let text = ok.then(|| String::from_utf8_lossy(&buf).into_owned());
+            let text = pipe::read_all(&mut pipe, cliptext::MAX_TEXT, READ_TIMEOUT)
+                .ok()
+                .map(|b| String::from_utf8_lossy(&b).into_owned());
             let _ = tx.send(Event::Clip(ClipEvent::LocalText { format, text }));
         });
     }
 }
 
-/// Write `text` to a paste target on a helper thread (it may read slowly), then close it.
+/// How long the source app gets to hand over the local selection.
+const READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a pasting app gets to take the remote text.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Most paste writes in flight; further pastes get nothing until one finishes.
+const MAX_WRITERS: usize = 8;
+
+/// Paste writes currently running.
+static WRITERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Write `text` to a paste target on a helper thread (it may read slowly), then close
+/// it. Gives up after [`WRITE_TIMEOUT`]; beyond [`MAX_WRITERS`] the paste is dropped.
 fn write_async(mut fd: WritePipe, text: String) {
+    if WRITERS.fetch_add(1, Ordering::AcqRel) >= MAX_WRITERS {
+        WRITERS.fetch_sub(1, Ordering::AcqRel);
+        return;
+    }
     std::thread::spawn(move || {
-        let _ = fd.write_all(text.as_bytes());
+        let _ = pipe::write_all(&mut fd, text.as_bytes(), WRITE_TIMEOUT);
+        WRITERS.fetch_sub(1, Ordering::AcqRel);
     });
 }
 
 impl DataDeviceHandler for App {
+    /// Drag-and-drop isn't supported yet (M4); drags over the window are ignored.
     fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice, _: f64, _: f64, _: &wayland_client::protocol::wl_surface::WlSurface) {}
+    /// Drag-and-drop: ignored (see `enter`).
     fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {}
+    /// Drag-and-drop: ignored (see `enter`).
     fn motion(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice, _: f64, _: f64) {}
 
     /// The Wayland selection changed (or we gained focus): re-offer it to the server.
@@ -203,15 +233,19 @@ impl DataDeviceHandler for App {
         self.offer_local();
     }
 
+    /// Drag-and-drop: ignored (see `enter`).
     fn drop_performed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {}
 }
 
 impl DataOfferHandler for App {
+    /// Drag-and-drop offers: ignored (no drag-and-drop yet).
     fn source_actions(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &mut DragOffer, _: DndAction) {}
+    /// Drag-and-drop offers: ignored (no drag-and-drop yet).
     fn selected_action(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &mut DragOffer, _: DndAction) {}
 }
 
 impl DataSourceHandler for App {
+    /// Only relevant for drag-and-drop sources; ours are selection sources.
     fn accept_mime(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource, _: Option<String>) {}
 
     /// Someone pastes what was copied remotely.
@@ -226,8 +260,11 @@ impl DataSourceHandler for App {
         }
     }
 
+    /// Drag-and-drop source event: never happens for selection sources.
     fn dnd_dropped(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource) {}
+    /// Drag-and-drop source event: never happens for selection sources.
     fn dnd_finished(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource) {}
+    /// Drag-and-drop source event: never happens for selection sources.
     fn action(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource, _: DndAction) {}
 }
 

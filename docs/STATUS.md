@@ -67,3 +67,10 @@ Live dashboard: https://claude.ai/artifact/JcJ2NCDY4DX95hNCzr5acA
 1. M2: one fullscreen surface per selected output, multimon/span/selectedmonitors from the file.
 2. Dynamic resolution: resize the remote desktop to the window through DISPLAYCONTROL.
 3. Keyboard shortcut inhibit (keyboardhook), so Win and Alt+Tab reach the session.
+
+## M1 review (2026-11-29), all findings fixed
+1. **Terminal escape injection (medium):** certificate fields, the host and username from an untrusted file and the file summary were printed raw, so a server could repaint the "Connect anyway?" prompt with escape sequences. `prompt::clean` now replaces control characters and bidi overrides.
+2. **Thread/fd exhaustion from paste requests (medium):** every server data request started a reader thread with no timeout. Now one read runs at a time with a 5 s deadline (`pipe.rs`, poll-based).
+3. Writers to local paste targets had no deadline: now 10 s, at most 8 in flight. 4. A panic in a FreeRDP callback poisoned the desktop lock and crashed the Wayland thread: the lock now tolerates poison. 5. With every shm buffer held by the compositor, the last update could stay unshown: a 4 ms retry timer. 6. The server cursor cache is capped at 512.
+- Every function has a doc comment; rustdoc is clean; MSRV raised to 1.87. Live re-test passed (prompts, clipboard both ways, cursors).
+- By design: with clipboard redirection on, the server can read local clipboard text whenever text has been copied (as with mstsc).

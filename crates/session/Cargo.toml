@@ -24,4 +24,5 @@ wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-egl = "0.32"
 khronos-egl = { version = "6", features = ["dynamic"] }
 glow = "0.14"
+libc = "0.2"
 libloading = "0.8"

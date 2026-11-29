@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use freerdp::{
     AuthRequest, CertificateDecision, CertificateInfo, ClipFormat, ClipboardEvent, Credentials, DisconnectReason,
@@ -51,6 +51,20 @@ pub struct Shared {
     pub paint_queued: AtomicBool,
 }
 
+impl Shared {
+    /// Lock the desktop. A panic while it was held (caught at the FFI boundary) leaves
+    /// at worst a partly copied frame, so a poisoned lock is used anyway rather than
+    /// turning that panic into a crash of the Wayland thread.
+    pub fn desktop(&self) -> MutexGuard<'_, Desktop> {
+        self.desktop.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Most server cursor shapes kept. FreeRDP's pointer cache already bounds them; this
+/// only guards against a server that never frees.
+const MAX_CURSORS: usize = 512;
+
+/// The handler behind the session: state for prompts, cursors and the shared desktop.
 pub struct Bridge {
     pub shared: Arc<Shared>,
     pub tx: Sender<Event>,
@@ -85,7 +99,7 @@ impl Handler for Bridge {
 
     /// Copy the damage into the shared desktop and queue one `Paint` if none is pending.
     fn frame(&mut self, frame: &Frame<'_>) {
-        let changed = self.shared.desktop.lock().unwrap().update(frame);
+        let changed = self.shared.desktop().update(frame);
         if changed && !self.shared.paint_queued.swap(true, Ordering::AcqRel) {
             let _ = self.tx.send(Event::Paint);
         }
@@ -97,7 +111,8 @@ impl Handler for Bridge {
     fn pointer(&mut self, update: PointerUpdate<'_>) {
         let shape = match update {
             PointerUpdate::New { id, image } => {
-                if let Some(c) = CursorImage::from_pointer(&image) {
+                let room = self.cursors.len() < MAX_CURSORS;
+                if let Some(c) = CursorImage::from_pointer(&image).filter(|_| room) {
                     self.cursors.insert(id, Arc::new(c));
                 }
                 return;
@@ -134,7 +149,7 @@ impl Handler for Bridge {
 
     /// Server logon notices are informational; print them.
     fn logon_error(&mut self, err: &LogonError) {
-        eprintln!("server: {} / {}", err.kind_name, err.data_name);
+        eprintln!("server: {} / {}", prompt::clean(&err.kind_name, false), prompt::clean(&err.data_name, false));
     }
 
     /// Forward the reason; the Wayland loop exits on it.

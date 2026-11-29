@@ -11,6 +11,7 @@ mod cliptext;
 mod cursor;
 mod desktop;
 mod keymap;
+mod pipe;
 mod prompt;
 mod render;
 
@@ -30,6 +31,7 @@ use wayland_client::{globals::registry_queue_init, Connection};
 use crate::app::App;
 use crate::bridge::{Bridge, Shared};
 
+/// Parse the command line, then [`run`] the session; prints usage on bad arguments.
 fn main() -> ExitCode {
     // First thing, while this is the only thread.
     render::quiet_driver_probing();
@@ -84,7 +86,8 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
     if cfg.display.use_multimon || opts.multimon || opts.span || cfg.display.span {
         eprintln!("note: multi-monitor and span come in a later version; using one window");
     }
-    eprintln!("connecting to {host} ({width}x{height}{})", if fullscreen { ", fullscreen" } else { "" });
+    let shown = prompt::clean(&host, false);
+    eprintln!("connecting to {shown} ({width}x{height}{})", if fullscreen { ", fullscreen" } else { "" });
     app.title = format!("{host} - Remote Desktop Connection");
     app.start_fullscreen = fullscreen;
 
@@ -157,7 +160,7 @@ fn build_settings(opts: &cli::Options, file: Option<&RdpFile>, width: u32, heigh
             FileTrust::Trusted
         } else {
             let a = rdpfile::trust::assess(f);
-            eprintln!("{a}");
+            eprintln!("{}", prompt::clean(&a.to_string(), true));
             if opts.allow.is_empty() {
                 eprintln!("redirections from this file are off (allow some with /allow:clipboard,...)");
             } else {

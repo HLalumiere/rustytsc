@@ -42,6 +42,7 @@ pub(crate) struct Channel {
 }
 
 impl Channel {
+    /// No channel yet.
     pub(crate) const fn new() -> Self {
         Self { ptr: AtomicPtr::new(std::ptr::null_mut()), requested: AtomicU32::new(0) }
     }

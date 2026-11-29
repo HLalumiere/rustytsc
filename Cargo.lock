@@ -369,6 +369,7 @@ dependencies = [
  "glow",
  "khronos-egl",
  "layout",
+ "libc",
  "libloading",
  "rdpfile",
  "smithay-client-toolkit",
