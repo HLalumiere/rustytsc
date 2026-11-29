@@ -128,6 +128,23 @@ pub struct Layout {
     pub desktop_height: i32,
 }
 
+impl Layout {
+    /// Convert desktop coordinates (primary monitor at (0,0), others possibly negative, as
+    /// in [`Monitor`] and [`OutputPlacement`]) to framebuffer coordinates, where (0,0) is
+    /// the top-left of the desktop bounding box. Remote frames and input use framebuffer
+    /// coordinates.
+    pub fn to_framebuffer(&self, x: i32, y: i32) -> (i32, i32) {
+        (x - self.desktop_left, y - self.desktop_top)
+    }
+
+    /// The framebuffer rectangle `(x, y, width, height)` that output `id` shows.
+    pub fn framebuffer_rect(&self, id: u32) -> Option<(i32, i32, i32, i32)> {
+        let p = self.outputs.iter().find(|p| p.output_id == id)?;
+        let (x, y) = self.to_framebuffer(p.left, p.top);
+        Some((x, y, p.right - p.left, p.bottom - p.top))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum LayoutError {
     #[error("no outputs available")]
@@ -140,6 +157,8 @@ pub enum LayoutError {
     DesktopTooLarge(i32, i32),
     #[error("output {0} has an invalid size")]
     InvalidOutput(u32),
+    #[error("output id {0} is used more than once")]
+    DuplicateOutput(u32),
 }
 
 /// Desktop scale factor in percent, as RDP expects (100..=500).
@@ -272,9 +291,13 @@ pub fn build(outputs: &[Output], primary: u32, mode: &Mode) -> Result<Layout, La
     if outputs.is_empty() {
         return Err(LayoutError::NoOutputs);
     }
-    for o in outputs {
+    for (i, o) in outputs.iter().enumerate() {
         if o.pixel_width <= 0 || o.pixel_height <= 0 || o.logical_width <= 0 || o.logical_height <= 0 {
             return Err(LayoutError::InvalidOutput(o.id));
+        }
+        // Placement is keyed by id; duplicates would silently merge two outputs.
+        if outputs[..i].iter().any(|p| p.id == o.id) {
+            return Err(LayoutError::DuplicateOutput(o.id));
         }
     }
     let find = |id: u32| outputs.iter().find(|o| o.id == id).ok_or(LayoutError::UnknownMonitor(id));
@@ -458,6 +481,25 @@ mod tests {
         assert_eq!(l.monitors[0].device_scale_factor, 140);
         assert_eq!(l.monitors[1].desktop_scale_factor, 100);
         assert_no_overlap(&l);
+    }
+
+    #[test]
+    fn framebuffer_coordinates_start_at_bounding_box() {
+        // Primary on the right: the left monitor has negative desktop coordinates but
+        // starts at framebuffer x = 0.
+        let o = [out(0, 0, 360, 1920, 1080, 1.0), out(1, 1920, 0, 2560, 1440, 1.0)];
+        let l = build(&o, 1, &Mode::Multimon { selected: vec![] }).unwrap();
+        assert_eq!((l.desktop_left, l.desktop_top), (-1920, 0));
+        assert_eq!(l.framebuffer_rect(0), Some((0, 360, 1920, 1080)));
+        assert_eq!(l.framebuffer_rect(1), Some((1920, 0, 2560, 1440)));
+        assert_eq!(l.to_framebuffer(-1, 400), (1919, 400));
+        assert_eq!(l.framebuffer_rect(9), None);
+    }
+
+    #[test]
+    fn duplicate_ids_are_rejected() {
+        let o = [out(0, 0, 0, 1920, 1080, 1.0), out(0, 1920, 0, 1920, 1080, 1.0)];
+        assert_eq!(build(&o, 0, &Mode::Multimon { selected: vec![] }), Err(LayoutError::DuplicateOutput(0)));
     }
 
     #[test]
