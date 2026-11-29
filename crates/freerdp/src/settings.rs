@@ -1,6 +1,6 @@
 //! Typed access to `rdpSettings`.
 
-use crate::ffi_util::{cstr_opt, cstring};
+use crate::ffi_util::{cstr_opt, cstring, wipe_cstring};
 use crate::sys::{self, FreeRDP_Settings_Keys_Bool as B, FreeRDP_Settings_Keys_String as S,
     FreeRDP_Settings_Keys_UInt32 as U};
 use crate::Error;
@@ -110,8 +110,13 @@ impl SettingsRef {
     pub fn set_string(&mut self, key: sys::FreeRDP_Settings_Keys_String::Type, v: Option<&str>) -> Result<(), Error> {
         match v {
             Some(s) => {
+                // FreeRDP copies the value. Wipe our temporary copy, since it may be a password.
                 let c = cstring(s);
-                check!(sys::freerdp_settings_set_string(self.ptr, key, c.as_ptr()), "string");
+                let ok = unsafe { sys::freerdp_settings_set_string(self.ptr, key, c.as_ptr()) };
+                wipe_cstring(c);
+                if ok == 0 {
+                    return Err(Error::Setting("string"));
+                }
             }
             None => check!(sys::freerdp_settings_set_string(self.ptr, key, std::ptr::null()), "string"),
         }

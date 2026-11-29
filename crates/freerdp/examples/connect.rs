@@ -103,9 +103,10 @@ fn prompt(label: &str, echo: bool) -> Option<String> {
         stty("echo");
         let _ = writeln!(out);
     }
+    let value = line.trim_end_matches(['\r', '\n']).to_string();
+    zeroize::Zeroize::zeroize(&mut line); // may be a password
     res.ok()?;
-    let line = line.trim_end_matches(['\r', '\n']).to_string();
-    (!line.is_empty()).then_some(line)
+    (!value.is_empty()).then_some(value)
 }
 
 #[derive(Clone, Copy)]

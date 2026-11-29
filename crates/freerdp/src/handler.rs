@@ -1,7 +1,15 @@
-//! Callbacks a front-end implements. Every method runs on the session thread, so a
-//! UI must hand the work off to its own thread (and block for prompt answers).
+//! Callbacks a front end implements.
+//!
+//! **Threads:** methods are called on FreeRDP's threads, not the caller's. Connection
+//! events, prompts and keyboard LEDs come from the session thread. `frame` and
+//! `desktop_resized` usually come from FreeRDP's dynamic-channel thread, which runs the
+//! graphics pipeline. The session serializes all calls behind one lock, so two methods
+//! never run at the same time and `&mut self` holds. A UI must still pass the work to
+//! its own thread (and block for prompt answers). A method must not block on something
+//! that waits for another callback.
 
 use crate::Error;
+use zeroize::Zeroize;
 
 /// Why credentials are being requested.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,11 +26,58 @@ pub enum AuthReason {
     Other(u32),
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Credentials for a prompt answer. The password is wiped from memory when the value is
+/// dropped and never appears in `Debug` output.
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Credentials {
     pub username: Option<String>,
     pub domain: Option<String>,
     pub password: Option<String>,
+}
+
+impl Drop for Credentials {
+    fn drop(&mut self) {
+        self.password.zeroize();
+    }
+}
+
+impl std::fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credentials")
+            .field("username", &self.username)
+            .field("domain", &self.domain)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+/// A message an RD Gateway wants shown, possibly with a consent decision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatewayMessage {
+    /// A consent (terms of use) message; otherwise a service message.
+    pub is_consent: bool,
+    pub text: String,
+    pub display_mandatory: bool,
+    pub consent_mandatory: bool,
+}
+
+/// A certificate on a smart card, for picking which one to log on with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SmartcardCert {
+    pub reader: String,
+    pub subject: String,
+    pub issuer: String,
+    pub upn: String,
+}
+
+/// Logon notification from the server (MS-RDPBCGR 2.2.10.1.1.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogonError {
+    pub data: u32,
+    pub kind: u32,
+    /// FreeRDP's names for the codes, for display.
+    pub data_name: String,
+    pub kind_name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,8 +181,80 @@ pub trait Handler: Send + 'static {
         let _ = flags;
     }
 
+    /// Show an RD Gateway message. Return `true` to continue. When `consent_mandatory`
+    /// is set, `true` means the user accepted the terms. The default accepts only
+    /// messages that need no consent.
+    fn gateway_message(&mut self, msg: &GatewayMessage) -> bool {
+        !msg.consent_mandatory
+    }
+
+    /// Pick the smart card certificate to log on with, or `None` to cancel. The default
+    /// takes the only certificate when there is exactly one.
+    fn choose_smartcard(&mut self, certs: &[SmartcardCert], gateway: bool) -> Option<usize> {
+        let _ = gateway;
+        (certs.len() == 1).then_some(0)
+    }
+
+    /// Logon progress or error reported by the server.
+    fn logon_error(&mut self, err: &LogonError) {
+        let _ = err;
+    }
+
     /// The session ended. Called once, last.
     fn disconnected(&mut self, reason: DisconnectReason) {
         let _ = reason;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Defaults;
+    impl Handler for Defaults {}
+
+    #[test]
+    fn debug_never_shows_the_password() {
+        let c = Credentials {
+            username: Some("alice".into()),
+            domain: None,
+            password: Some("hunter2".into()),
+        };
+        let s = format!("{c:?}");
+        assert!(s.contains("alice") && s.contains("<redacted>") && !s.contains("hunter2"), "{s}");
+    }
+
+    #[test]
+    fn defaults_fail_closed() {
+        let mut h = Defaults;
+        let consent = GatewayMessage {
+            is_consent: true,
+            text: "terms".into(),
+            display_mandatory: true,
+            consent_mandatory: true,
+        };
+        assert!(!h.gateway_message(&consent));
+        assert!(h.gateway_message(&GatewayMessage { consent_mandatory: false, ..consent }));
+        let cert = |r: &str| SmartcardCert { reader: r.into(), subject: String::new(), issuer: String::new(), upn: String::new() };
+        assert_eq!(h.choose_smartcard(&[cert("a")], false), Some(0));
+        assert_eq!(h.choose_smartcard(&[cert("a"), cert("b")], false), None);
+        let info = CertificateInfo {
+            host: "h".into(),
+            port: 3389,
+            common_name: String::new(),
+            subject: String::new(),
+            issuer: String::new(),
+            fingerprint: String::new(),
+            fingerprint_is_pem: false,
+            changed: false,
+            old_subject: None,
+            old_issuer: None,
+            old_fingerprint: None,
+            mismatch: false,
+            gateway: false,
+            redirect: false,
+        };
+        assert_eq!(h.verify_certificate(&info), CertificateDecision::Reject);
+        assert!(h.authenticate(&AuthRequest { reason: AuthReason::Nla, username: None, domain: None, has_password: false }).is_none());
     }
 }

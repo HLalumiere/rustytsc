@@ -48,7 +48,29 @@ pub(crate) unsafe fn replace_c_string(slot: *mut *mut c_char, value: Option<&str
     if let Some(v) = value {
         let c = cstring(v);
         *slot = strdup(c.as_ptr());
+        wipe_cstring(c);
     }
+}
+
+/// Zero a temporary C copy of a possibly secret string before freeing it.
+pub(crate) fn wipe_cstring(c: CString) {
+    use zeroize::Zeroize;
+    c.into_bytes().zeroize();
+}
+
+/// Copy a NUL-terminated UTF-16 string (`WCHAR*`) into a Rust string (lossy). Null gives "".
+///
+/// # Safety
+/// `p` must be null or point to a NUL-terminated UTF-16 string.
+pub(crate) unsafe fn wide_to_string(p: *const u16) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    let mut len = 0;
+    while *p.add(len) != 0 {
+        len += 1;
+    }
+    String::from_utf16_lossy(std::slice::from_raw_parts(p, len))
 }
 
 /// Zero the memory of a C string in place before it gets freed (passwords).

@@ -11,3 +11,4 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 thiserror = "1"
+zeroize = "1"

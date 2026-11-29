@@ -5,12 +5,13 @@
 //! one pointer to Rust state after it, so any `rdpContext*` FreeRDP hands to a callback
 //! can be cast to `*mut Ctx`.
 
-use std::ffi::{c_char, c_void};
+use std::ffi::{c_char, c_int, c_void};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
-use crate::ffi_util::{cstr_opt, replace_c_string, wipe_c_string};
+use crate::ffi_util::{cstr_opt, cstr_static, replace_c_string, wide_to_string, wipe_c_string};
 use crate::handler::*;
 use crate::settings::{Settings, SettingsRef};
 use crate::sys;
@@ -29,7 +30,12 @@ pub enum MouseButton {
     X2,
 }
 
-/// Input for the remote session. Coordinates are in remote desktop pixels.
+/// Input for the remote session.
+///
+/// Coordinates are **framebuffer** pixels: (0,0) is the top-left corner of the whole
+/// remote desktop, the same origin as [`Frame`] data. With several monitors that differs
+/// from monitor coordinates, which put the primary at (0,0) and can be negative. Convert
+/// with [`layout::Layout::to_framebuffer`]. Values outside 0..=65535 are clamped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputEvent {
     /// RDP scancode (with the 0x100 extended bit, as FreeRDP's `RDP_SCANCODE_*`).
@@ -140,38 +146,61 @@ impl Session {
     }
 }
 
-/// Rust state reachable from every callback.
+/// Rust state reachable from every callback. FreeRDP calls back from more than one
+/// thread (the session thread and the dynamic-channel thread that runs the graphics
+/// pipeline), so callbacks only ever get `&State`, and everything mutable is behind a
+/// lock or atomic.
 struct State {
-    handler: Box<dyn Handler>,
-    damage: Vec<Rect>,
-    disconnect_requested: bool,
+    handler: Mutex<Box<dyn Handler>>,
+    damage: Mutex<Vec<Rect>>,
+    disconnect_requested: AtomicBool,
+}
+
+impl State {
+    /// Lock the handler. A panic in an earlier callback must not wedge the session.
+    fn handler(&self) -> MutexGuard<'_, Box<dyn Handler>> {
+        self.handler.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn request_disconnect(&self) {
+        self.disconnect_requested.store(true, Ordering::SeqCst);
+    }
+
+    fn disconnect_requested(&self) -> bool {
+        self.disconnect_requested.load(Ordering::SeqCst)
+    }
 }
 
 #[repr(C)]
 struct Ctx {
     common: sys::rdpClientContext,
-    state: *mut State,
+    state: *const State,
 }
 
-unsafe fn state<'a>(ctx: *mut sys::rdpContext) -> &'a mut State {
-    &mut *(*(ctx as *mut Ctx)).state
+unsafe fn state<'a>(ctx: *mut sys::rdpContext) -> &'a State {
+    &*(*(ctx as *mut Ctx)).state
 }
 
-unsafe fn state_of<'a>(instance: *mut sys::freerdp) -> &'a mut State {
+unsafe fn state_of<'a>(instance: *mut sys::freerdp) -> &'a State {
     state((*instance).context)
 }
 
 fn run(settings: Settings, handler: Box<dyn Handler>, rx: Receiver<Command>, shared: Arc<Shared>) {
-    let state = Box::into_raw(Box::new(State { handler, damage: Vec::new(), disconnect_requested: false }));
+    let state = Box::into_raw(Box::new(State {
+        handler: Mutex::new(handler),
+        damage: Mutex::new(Vec::new()),
+        disconnect_requested: AtomicBool::new(false),
+    }));
     let reason = unsafe { run_inner(settings, state, &rx, &shared) };
-    // Context is gone; the handler is ours again.
-    let mut state = unsafe { Box::from_raw(state) };
-    state.handler.disconnected(reason);
+    // The context and every FreeRDP thread are gone, so the state is ours alone again.
+    let state = unsafe { Box::from_raw(state) };
+    let mut handler = state.handler.into_inner().unwrap_or_else(PoisonError::into_inner);
+    handler.disconnected(reason);
 }
 
 unsafe fn run_inner(
     settings: Settings,
-    state: *mut State,
+    state: *const State,
     rx: &Receiver<Command>,
     shared: &Shared,
 ) -> DisconnectReason {
@@ -189,7 +218,7 @@ unsafe fn run_inner(
     }
     (*(ctx as *mut Ctx)).state = state;
     let instance = (*ctx).instance;
-    install_callbacks(instance);
+    install_callbacks(ctx, instance);
     *shared.ctx.lock().unwrap() = Some(CtxPtr(ctx));
 
     let reason = session_loop(ctx, instance, rx, shared);
@@ -212,7 +241,7 @@ unsafe fn session_loop(
     shared: &Shared,
 ) -> DisconnectReason {
     if sys::freerdp_connect(instance) == 0 {
-        return if state(ctx).disconnect_requested {
+        return if state(ctx).disconnect_requested() {
             DisconnectReason::Local
         } else {
             DisconnectReason::Error(last_error(ctx))
@@ -242,7 +271,7 @@ unsafe fn session_loop(
             match rx.try_recv() {
                 Ok(Command::Input(ev)) => send_input(ctx, ev),
                 Ok(Command::Disconnect) | Err(TryRecvError::Disconnected) => {
-                    state(ctx).disconnect_requested = true;
+                    state(ctx).request_disconnect();
                     return DisconnectReason::Local;
                 }
                 Err(TryRecvError::Empty) => break,
@@ -257,7 +286,7 @@ unsafe fn session_loop(
         }
     }
 
-    if state(ctx).disconnect_requested {
+    if state(ctx).disconnect_requested() {
         return DisconnectReason::Local;
     }
     let code = sys::freerdp_get_last_error(ctx);
@@ -335,14 +364,28 @@ unsafe fn send_input(ctx: *mut sys::rdpContext, ev: InputEvent) {
 // ---------------------------------------------------------------------------
 // Callbacks
 
-unsafe fn install_callbacks(instance: *mut sys::freerdp) {
+unsafe fn install_callbacks(ctx: *mut sys::rdpContext, instance: *mut sys::freerdp) {
+    // FreeRDP's client layer puts its own wrappers in instance->PreConnect/PostConnect/
+    // PostDisconnect (for /kbd:pipe and friends) and calls the client's versions from
+    // rdpClientContext, so ours go there.
+    let cctx = &mut *(ctx as *mut sys::rdpClientContext);
+    cctx.PreConnect = Some(pre_connect);
+    cctx.PostConnect = Some(post_connect);
+    cctx.PostDisconnect = Some(post_disconnect);
+
+    // Replace every interactive default. FreeRDP's are terminal prompts on stdin, which
+    // would bypass the Handler.
     let i = &mut *instance;
-    i.PreConnect = Some(pre_connect);
-    i.PostConnect = Some(post_connect);
-    i.PostDisconnect = Some(post_disconnect);
     i.AuthenticateEx = Some(authenticate_ex);
     i.VerifyCertificateEx = Some(verify_certificate_ex);
     i.VerifyChangedCertificateEx = Some(verify_changed_certificate_ex);
+    i.PresentGatewayMessage = Some(present_gateway_message);
+    i.ChooseSmartcard = Some(choose_smartcard);
+    i.LogonErrorInfo = Some(logon_error_info);
+    // The token callback is variadic, which stable Rust can't define, and both of
+    // FreeRDP's versions fall back to a stdin prompt. Leaving it unset makes Entra ID
+    // (AAD) sign-in fail cleanly until the browser flow exists (milestone M5).
+    i.GetAccessToken = None;
 }
 
 /// Panics must not unwind into C.
@@ -404,7 +447,7 @@ unsafe extern "C" fn post_connect(instance: *mut sys::freerdp) -> sys::BOOL {
         update.DesktopResize = Some(desktop_resize);
         update.SetKeyboardIndicators = Some(keyboard_indicators);
         let gdi = &*(*ctx).gdi;
-        state(ctx).handler.connected(gdi.width as u32, gdi.height as u32);
+        state(ctx).handler().connected(gdi.width as u32, gdi.height as u32);
         1
     })
 }
@@ -448,18 +491,20 @@ unsafe extern "C" fn end_paint(ctx: *mut sys::rdpContext) -> sys::BOOL {
             return 1;
         }
         let st = state(ctx);
-        st.damage.clear();
+        // Lock order is always damage, then handler.
+        let mut damage = st.damage.lock().unwrap_or_else(PoisonError::into_inner);
+        damage.clear();
         let rects = std::slice::from_raw_parts((*hwnd).cinvalid, (*hwnd).ninvalid as usize);
-        st.damage.extend(rects.iter().map(|r| Rect { x: r.x, y: r.y, width: r.w, height: r.h }));
+        damage.extend(rects.iter().map(|r| Rect { x: r.x, y: r.y, width: r.w, height: r.h }));
         let len = gdi.stride as usize * gdi.height as usize;
         let frame = Frame {
             data: std::slice::from_raw_parts(gdi.primary_buffer, len),
             stride: gdi.stride as usize,
             width: gdi.width as u32,
             height: gdi.height as u32,
-            damage: &st.damage,
+            damage: &damage,
         };
-        st.handler.frame(&frame);
+        st.handler().frame(&frame);
         1
     })
 }
@@ -472,14 +517,89 @@ unsafe extern "C" fn desktop_resize(ctx: *mut sys::rdpContext) -> sys::BOOL {
         if sys::gdi_resize((*ctx).gdi, w, h) == 0 {
             return 0;
         }
-        state(ctx).handler.desktop_resized(w, h);
+        state(ctx).handler().desktop_resized(w, h);
         1
     })
 }
 
 unsafe extern "C" fn keyboard_indicators(ctx: *mut sys::rdpContext, flags: u16) -> sys::BOOL {
     guard(0, || {
-        state(ctx).handler.keyboard_indicators(flags);
+        state(ctx).handler().keyboard_indicators(flags);
+        1
+    })
+}
+
+unsafe extern "C" fn present_gateway_message(
+    instance: *mut sys::freerdp,
+    kind: u32,
+    display_mandatory: sys::BOOL,
+    consent_mandatory: sys::BOOL,
+    length: usize,
+    message: *const sys::WCHAR,
+) -> sys::BOOL {
+    // Fail closed: a panic or bad data never counts as consent.
+    guard(0, || {
+        // `length` is in bytes.
+        let text = if message.is_null() {
+            String::new()
+        } else {
+            String::from_utf16_lossy(std::slice::from_raw_parts(message, length / 2))
+        };
+        let msg = GatewayMessage {
+            is_consent: kind == sys::GATEWAY_MESSAGE_CONSENT,
+            text: text.trim_end_matches('\0').to_string(),
+            display_mandatory: display_mandatory != 0,
+            consent_mandatory: consent_mandatory != 0,
+        };
+        state_of(instance).handler().gateway_message(&msg) as sys::BOOL
+    })
+}
+
+unsafe extern "C" fn choose_smartcard(
+    instance: *mut sys::freerdp,
+    cert_list: *mut *mut sys::SmartcardCertInfo,
+    count: u32,
+    choice: *mut u32,
+    gateway: sys::BOOL,
+) -> sys::BOOL {
+    guard(0, || {
+        if cert_list.is_null() || choice.is_null() {
+            return 0;
+        }
+        let certs: Vec<SmartcardCert> = std::slice::from_raw_parts(cert_list, count as usize)
+            .iter()
+            .map(|&c| {
+                if c.is_null() {
+                    return SmartcardCert { reader: String::new(), subject: String::new(), issuer: String::new(), upn: String::new() };
+                }
+                let c = &*c;
+                SmartcardCert {
+                    reader: wide_to_string(c.reader),
+                    subject: cstr_opt(c.subject).unwrap_or_default(),
+                    issuer: cstr_opt(c.issuer).unwrap_or_default(),
+                    upn: cstr_opt(c.upn).unwrap_or_default(),
+                }
+            })
+            .collect();
+        match state_of(instance).handler().choose_smartcard(&certs, gateway != 0) {
+            Some(i) if i < certs.len() => {
+                *choice = i as u32;
+                1
+            }
+            _ => 0,
+        }
+    })
+}
+
+unsafe extern "C" fn logon_error_info(instance: *mut sys::freerdp, data: u32, kind: u32) -> c_int {
+    guard(1, || {
+        let err = LogonError {
+            data,
+            kind,
+            data_name: cstr_static(sys::freerdp_get_logon_error_info_data(data)).to_string(),
+            kind_name: cstr_static(sys::freerdp_get_logon_error_info_type(kind)).to_string(),
+        };
+        state_of(instance).handler().logon_error(&err);
         1
     })
 }
@@ -514,7 +634,8 @@ unsafe extern "C" fn authenticate_ex(
             has_password: !password.is_null() && !(*password).is_null(),
         };
         let st = state_of(instance);
-        match st.handler.authenticate(&req) {
+        let answer = st.handler().authenticate(&req);
+        match answer {
             Some(c) => {
                 if !password.is_null() {
                     wipe_c_string(*password);
@@ -525,7 +646,7 @@ unsafe extern "C" fn authenticate_ex(
                 1
             }
             None => {
-                st.disconnect_requested = true;
+                st.request_disconnect();
                 0
             }
         }
@@ -581,7 +702,7 @@ unsafe extern "C" fn verify_certificate_ex(
 ) -> u32 {
     guard(0, || {
         let info = cert_info(host, port, common_name, subject, issuer, fingerprint, flags);
-        decision_code(state_of(instance).handler.verify_certificate(&info))
+        decision_code(state_of(instance).handler().verify_certificate(&info))
     })
 }
 
@@ -605,7 +726,7 @@ unsafe extern "C" fn verify_changed_certificate_ex(
         info.old_subject = cstr_opt(old_subject);
         info.old_issuer = cstr_opt(old_issuer);
         info.old_fingerprint = cstr_opt(old_fingerprint);
-        decision_code(state_of(instance).handler.verify_certificate(&info))
+        decision_code(state_of(instance).handler().verify_certificate(&info))
     })
 }
 
