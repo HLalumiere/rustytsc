@@ -370,8 +370,22 @@ unsafe extern "C" fn pre_connect(instance: *mut sys::freerdp) -> sys::BOOL {
         if s.set_u32(sys::FreeRDP_Settings_Keys_UInt32::FreeRDP_OsMajorType, sys::OSMAJORTYPE_UNIX).is_err() {
             return 0;
         }
+        // Like Windows: Kerberos needs a host name for the TERMSRV/<host> SPN, so for an IP
+        // literal Negotiate goes straight to NTLM. Otherwise every attempt waits out KDC
+        // discovery (around 30 s) before falling back.
+        use sys::FreeRDP_Settings_Keys_String as S;
+        if s.get_string(S::FreeRDP_AuthenticationPackageList).is_none()
+            && s.server_hostname().is_some_and(|h| is_ip_literal(&h))
+            && s.set_string(S::FreeRDP_AuthenticationPackageList, Some("!kerberos,!u2u")).is_err()
+        {
+            return 0;
+        }
         1
     })
+}
+
+fn is_ip_literal(host: &str) -> bool {
+    host.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>().is_ok()
 }
 
 unsafe extern "C" fn post_connect(instance: *mut sys::freerdp) -> sys::BOOL {
@@ -643,6 +657,15 @@ mod tests {
             "{reason:?}"
         );
         h.join();
+    }
+
+    #[test]
+    fn ip_literals_skip_kerberos() {
+        assert!(is_ip_literal("192.168.0.104"));
+        assert!(is_ip_literal("[fe80::1]"));
+        assert!(is_ip_literal("::1"));
+        assert!(!is_ip_literal("dev-pc.corp.com"));
+        assert!(!is_ip_literal("dev-pc"));
     }
 
     #[test]
