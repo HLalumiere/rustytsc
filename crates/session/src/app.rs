@@ -16,7 +16,8 @@ use smithay_client_toolkit::reexports::calloop::LoopHandle;
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
     delegate_compositor, delegate_keyboard, delegate_output, delegate_pointer, delegate_registry,
-    delegate_seat, delegate_shm, delegate_simple, delegate_xdg_shell, delegate_xdg_window,
+    delegate_seat, delegate_shm, delegate_simple, delegate_subcompositor, delegate_xdg_shell, delegate_xdg_window,
+    subcompositor::SubcompositorState,
     output::{OutputHandler, OutputState},
     registry::{ProvidesRegistryState, RegistryState, SimpleGlobal},
     registry_handlers,
@@ -59,9 +60,11 @@ use crate::keymap;
 use crate::render::Renderer;
 
 mod clip;
+mod overlay;
 
 /// evdev codes used for local shortcuts and pointer buttons.
 const KEY_ENTER: u32 = 28;
+const KEY_F12: u32 = 88;
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
 const BTN_MIDDLE: u32 = 0x112;
@@ -100,6 +103,8 @@ struct Win {
     buf_size: (u32, u32),
     /// A retry timer is armed because no shm buffer was free.
     retry_pending: bool,
+    /// Frames committed so far (for the statistics overlay).
+    presented: u64,
     /// Regions to report with the next commit.
     commit_damage: Vec<Rect>,
 }
@@ -125,6 +130,10 @@ pub struct App {
     /// Try EGL/GLES presentation (off with RUSTYTSC_RENDERER=shm or after a failure).
     use_gl: bool,
     win: Option<Win>,
+    /// Statistics overlay, while shown.
+    overlay: Option<overlay::Overlay>,
+    /// For overlays; `None` if the compositor lacks wl_subcompositor.
+    subcompositor: Option<SubcompositorState>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<ThemedPointer<PointerData>>,
     mods: Modifiers,
@@ -164,6 +173,7 @@ impl App {
         let xdg_shell = XdgShell::bind(globals, qh).map_err(|e| format!("xdg_wm_base: {e}"))?;
         let shm = Shm::bind(globals, qh).map_err(|e| format!("wl_shm: {e}"))?;
         let pool = SlotPool::new(1 << 22, &shm).map_err(|e| format!("shm pool: {e}"))?;
+        let subcompositor = SubcompositorState::bind(compositor.wl_compositor().clone(), globals, qh).ok();
         Ok(Self {
             qh: qh.clone(),
             registry_state: RegistryState::new(globals),
@@ -183,6 +193,8 @@ impl App {
             start_fullscreen: false,
             use_gl: std::env::var("RUSTYTSC_RENDERER").map_or(true, |v| v != "shm"),
             win: None,
+            overlay: None,
+            subcompositor,
             keyboard: None,
             pointer: None,
             mods: Modifiers::default(),
@@ -276,6 +288,7 @@ impl App {
             buf_size: (0, 0),
             commit_damage: Vec::new(),
             retry_pending: false,
+            presented: 0,
         });
     }
 
@@ -347,6 +360,7 @@ impl App {
                 match r.present(&desk, &damage) {
                     Ok(()) => {
                         win.frame_pending = true;
+                        win.presented += 1;
                         return;
                     }
                     Err(e) => {
@@ -416,6 +430,7 @@ impl App {
         }
         win.window.commit();
         win.frame_pending = true;
+        win.presented += 1;
     }
 
     /// Show the server's current pointer shape, if the pointer is over our window. Images
@@ -507,6 +522,11 @@ impl App {
         if down && !repeat && evdev == KEY_ENTER && self.mods.ctrl && self.mods.alt {
             self.swallowed.insert(evdev);
             self.toggle_fullscreen();
+            return;
+        }
+        if down && !repeat && evdev == KEY_F12 && self.mods.ctrl && self.mods.alt {
+            self.swallowed.insert(evdev);
+            self.toggle_overlay();
             return;
         }
         if self.swallowed.contains(&evdev) {
@@ -830,6 +850,7 @@ impl Dispatch<WpFractionalScaleV1, wl_surface::WlSurface> for App {
 }
 
 delegate_compositor!(App);
+delegate_subcompositor!(App);
 delegate_output!(App);
 delegate_shm!(App);
 delegate_seat!(App);

@@ -33,7 +33,7 @@ Multi-monitor fullscreen is next.
 |---|---|---|
 | **M0: Foundation** | Cargo workspace, vendored FreeRDP build, `freerdp-sys` bindings, safe `freerdp` wrapper, `.rdp` parser/writer, monitor layout logic | ✅ Done |
 | **M1: First pixels** | Wayland window, NLA logon, EGL/GLES rendering (shm fallback), keyboard and mouse, server cursors, text clipboard, certificate and credential prompts, mstsc-style CLI | ✅ Done |
-| **M2: mstsc fullscreen** | One fullscreen surface per monitor, `multimon`/`span`/`selectedmonitors`, HiDPI and fractional scaling, hotplug through DISPLAYCONTROL, shortcut capture, connection bar with statistics overlay, `/l` | 🚧 In progress (`/l` done) |
+| **M2: mstsc fullscreen** | One fullscreen surface per monitor, `multimon`/`span`/`selectedmonitors`, HiDPI and fractional scaling, hotplug through DISPLAYCONTROL, shortcut capture, connection bar with statistics overlay, `/l` | 🚧 In progress (`/l` and a basic statistics overlay done) |
 | **M3: Acceleration** | VA-API zero-copy H.264 (AVC420/AVC444), GPU compositing, frame pacing, latency tuning, relative mouse | ⏳ Planned |
 | **M4: Redirection** | PipeWire audio in/out, rich clipboard and file copy, drives, printers, smart cards, USB, cameras, touch and pen | ⏳ Planned |
 | **M5: Enterprise** | RD Gateway, Kerberos/KDC proxy, Entra ID (AAD) sign-in, RemoteApp, signed `.rdp` files, libsecret credential storage, auto-reconnect | ⏳ Planned |
@@ -108,7 +108,8 @@ bash scripts/cargo.sh run -p rustytsc-session -- /l                            #
 ```
 
 Credentials and certificate questions are asked in the terminal for now.
-Ctrl+Alt+Enter toggles fullscreen.
+Ctrl+Alt+Enter toggles fullscreen; Ctrl+Alt+F12 shows statistics (renderer, sizes, update
+and present rates).
 
 ## Development
 

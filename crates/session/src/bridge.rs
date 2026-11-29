@@ -2,7 +2,7 @@
 //! copies paints into the shared [`Desktop`] and wakes the Wayland thread.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use freerdp::{
@@ -49,6 +49,8 @@ pub struct Shared {
     pub desktop: Mutex<Desktop>,
     /// A `Paint` is queued and not yet handled, so further paints needn't send another.
     pub paint_queued: AtomicBool,
+    /// Server frames received so far (for the statistics overlay).
+    pub frames: AtomicU64,
 }
 
 impl Shared {
@@ -99,6 +101,7 @@ impl Handler for Bridge {
 
     /// Copy the damage into the shared desktop and queue one `Paint` if none is pending.
     fn frame(&mut self, frame: &Frame<'_>) {
+        self.shared.frames.fetch_add(1, Ordering::Relaxed);
         let changed = self.shared.desktop().update(frame);
         if changed && !self.shared.paint_queued.swap(true, Ordering::AcqRel) {
             let _ = self.tx.send(Event::Paint);

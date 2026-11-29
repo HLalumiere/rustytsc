@@ -63,6 +63,10 @@ Live dashboard: https://claude.ai/artifact/JcJ2NCDY4DX95hNCzr5acA
 - Consent prompt for untrusted `.rdp` files (UI on top of `rdpfile::trust::assess`).
 - Crates stay `publish = false`: the short names (`layout`, `freerdp`) are taken or too generic for crates.io, so publishing waits for a naming pass.
 
+## M2 progress
+- `/l` lists monitors with the IDs `selectedmonitors` uses (`outputs.rs`), verified on WSLg.
+- Statistics overlay (`app/overlay.rs`, `ui.rs`): Ctrl+Alt+F12 shows a Cairo + Pango panel on a desync subsurface with an empty input region, redrawn every second: renderer, desktop/window size and scale, server updates/s and presented/s. Verified live. Codec, bitrate and RTT need counters in the GFX pipeline (next), then the connection bar.
+
 ## Next steps (M2)
 1. M2: one fullscreen surface per selected output, multimon/span/selectedmonitors from the file.
 2. Dynamic resolution: resize the remote desktop to the window through DISPLAYCONTROL.
