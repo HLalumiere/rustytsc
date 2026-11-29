@@ -3,7 +3,7 @@
 ## Context
 Linux RDP clients (xfreerdp, sdl-freerdp, Remmina, GNOME Connections) don't match mstsc.exe on the things power users depend on. They have no true multi-monitor fullscreen on Wayland (one fullscreen surface per output, monitor layout sent to the server). They render mostly on the CPU. And their .rdp file support is partial. The goal is a client that opens any standard `.rdp` file, spans or selects monitors like `/multimon` and `/span`, renders on the GPU with low latency, and supports every RDP feature that can work on Linux.
 
-`D:\Code\mstsc-linux` is empty, so this is a new project. Decisions already made:
+Decisions already made:
 - **Protocol:** FreeRDP 3 (libfreerdp3/libwinpr3) used as a library.
 - **Client language:** Rust. Session windows use raw `wayland-client` plus EGL/GLES. GTK4/libadwaita is used only for the connection dialog.
 - **Dev environment:** WSL2 (WSLg) for building and basic runs. Real multi-monitor and GPU checks happen on bare-metal Linux later.
