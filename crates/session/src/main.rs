@@ -1,0 +1,202 @@
+//! `mstsc-session`: one RDP connection in a Wayland window.
+//!
+//! Reads an `.rdp` file and/or mstsc-style switches, connects with FreeRDP on its own
+//! thread, and shows the desktop in an xdg_toplevel. Exit status: 0 for a normal end
+//! (local close or server logoff), 1 for a connection error, 2 for bad usage or setup.
+
+mod app;
+mod bridge;
+mod cli;
+mod desktop;
+mod keymap;
+mod prompt;
+
+use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+
+use freerdp::sys::{
+    FreeRDP_Settings_Keys_Bool as B, FreeRDP_Settings_Keys_String as S, FreeRDP_Settings_Keys_UInt32 as U,
+};
+use freerdp::{DisconnectReason, FileTrust, Session, Settings};
+use rdpfile::{RdpConfig, RdpFile, ScreenMode};
+use smithay_client_toolkit::reexports::calloop::{channel, EventLoop};
+use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
+use wayland_client::{globals::registry_queue_init, Connection};
+
+use crate::app::App;
+use crate::bridge::{Bridge, Shared};
+
+fn main() -> ExitCode {
+    let opts = match cli::parse(std::env::args().skip(1)) {
+        Ok(o) if o.help => {
+            println!("{}", cli::USAGE);
+            return ExitCode::SUCCESS;
+        }
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("mstsc-session: {e}\n{}", cli::USAGE);
+            return ExitCode::from(2);
+        }
+    };
+    match run(opts) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("mstsc-session: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// Connect to Wayland, build the settings, start the session and run the event loop
+/// until the session ends. Errors are setup failures; connection failures are reported
+/// and turned into the exit status.
+fn run(opts: cli::Options) -> Result<ExitCode, String> {
+    let file = match &opts.file {
+        Some(p) => Some(RdpFile::read(p).map_err(|e| format!("{}: {e}", p.display()))?),
+        None => None,
+    };
+    let cfg = file.as_ref().map(RdpFile::config).unwrap_or_default();
+
+    let conn = Connection::connect_to_env().map_err(|e| format!("no Wayland display: {e}"))?;
+    let (globals, mut queue) = registry_queue_init::<App>(&conn).map_err(|e| format!("Wayland registry: {e}"))?;
+    let qh = queue.handle();
+    let mut event_loop: EventLoop<App> = EventLoop::try_new().map_err(|e| format!("event loop: {e}"))?;
+    let shared = Arc::new(Shared { desktop: Mutex::new(Default::default()), paint_queued: AtomicBool::new(false) });
+    let mut app = App::new(&globals, &qh, event_loop.handle(), shared.clone())?;
+    // Two roundtrips: one for the globals' initial events, one for the outputs' details.
+    for _ in 0..2 {
+        queue.roundtrip(&mut app).map_err(|e| format!("Wayland: {e}"))?;
+    }
+
+    let fullscreen = opts.fullscreen || (opts.width.is_none() && cfg.display.screen_mode == ScreenMode::Fullscreen);
+    let (width, height) = desktop_size(&opts, &cfg, fullscreen, app.output_pixels());
+    let settings = build_settings(&opts, file.as_ref(), width, height).map_err(|e| format!("settings: {e}"))?;
+    let host = settings.server_hostname().unwrap_or_default();
+    if host.is_empty() {
+        return Err("no remote computer given (full address or /v:)".into());
+    }
+    if cfg.display.use_multimon || opts.multimon || opts.span || cfg.display.span {
+        eprintln!("note: multi-monitor and span come in a later version; using one window");
+    }
+    eprintln!("connecting to {host} ({width}x{height}{})", if fullscreen { ", fullscreen" } else { "" });
+    app.title = format!("{host} - Remote Desktop Connection");
+    app.start_fullscreen = fullscreen;
+
+    let (tx, rx) = channel::channel();
+    let bridge = Bridge { shared, tx, allow_store: !opts.public, auth_count: 0 };
+    app.session = Some(Session::start(settings, bridge).map_err(|e| format!("session: {e}"))?);
+
+    WaylandSource::new(conn, queue).insert(event_loop.handle()).map_err(|e| format!("event loop: {e}"))?;
+    event_loop
+        .handle()
+        .insert_source(rx, |ev, _, app: &mut App| {
+            if let channel::Event::Msg(m) = ev {
+                let qh = app.qh();
+                app.on_event(m, &qh);
+            }
+        })
+        .map_err(|e| format!("event loop: {e}"))?;
+
+    while app.ended.is_none() {
+        if let Err(e) = event_loop.dispatch(None, &mut app) {
+            eprintln!("Wayland connection lost: {e}");
+            if let Some(s) = &app.session {
+                s.disconnect();
+            }
+            break;
+        }
+    }
+    if let Some(s) = app.session.take() {
+        s.join();
+    }
+    Ok(match app.ended.take().unwrap_or(DisconnectReason::Local) {
+        DisconnectReason::Local => ExitCode::SUCCESS,
+        DisconnectReason::Server { error_info } => {
+            if error_info != 0 {
+                eprintln!("The remote session ended (error info {error_info:#x}).");
+            }
+            ExitCode::SUCCESS
+        }
+        DisconnectReason::Error(e) => {
+            eprintln!("Connection failed: {e}");
+            ExitCode::from(1)
+        }
+    })
+}
+
+/// Desktop size in pixels: the output's size when fullscreen, else `/w`/`/h`, the file's
+/// `desktopwidth`/`desktopheight`, or 80% of the output (1280×800 if it's unknown).
+/// Widths are rounded down to even, as some servers require.
+fn desktop_size(opts: &cli::Options, cfg: &RdpConfig, fullscreen: bool, output: Option<(u32, u32)>) -> (u32, u32) {
+    let (w, h) = if fullscreen {
+        output.unwrap_or((1920, 1080))
+    } else {
+        opts.width
+            .zip(opts.height)
+            .or(cfg.display.width.zip(cfg.display.height))
+            .or(output.map(|(w, h)| (w * 4 / 5, h * 4 / 5)))
+            .unwrap_or((1280, 800))
+    };
+    (w.clamp(200, 8192) & !1, h.clamp(200, 8192))
+}
+
+/// FreeRDP settings from the file (redirections only if trusted) and the switches, which
+/// win over the file. One window for now: multi-monitor settings are turned off.
+fn build_settings(opts: &cli::Options, file: Option<&RdpFile>, width: u32, height: u32) -> Result<Settings, freerdp::Error> {
+    let mut s = Settings::new()?;
+    s.apply_client_defaults()?;
+    if let Some(f) = file {
+        let trust = if opts.trust_file {
+            FileTrust::Trusted
+        } else {
+            let a = rdpfile::trust::assess(f);
+            eprintln!("{a}");
+            eprintln!("redirections from this file are off (pass --trust-file if you made it yourself)");
+            FileTrust::Untrusted { allow: &[] }
+        };
+        s.apply_rdp_file(f, trust)?;
+    }
+    if let Some(v) = &opts.server {
+        let a = rdpfile::Address::parse(v, 3389).ok_or(freerdp::Error::Setting("/v: address"))?;
+        s.set_server(&a.host, a.port)?;
+    }
+    if let Some(g) = &opts.gateway {
+        s.set_string(S::FreeRDP_GatewayHostname, Some(g))?;
+        s.set_bool(B::FreeRDP_GatewayEnabled, true)?;
+    }
+    if opts.admin {
+        s.set_bool(B::FreeRDP_ConsoleSession, true)?;
+    }
+    if opts.restricted_admin {
+        s.set_bool(B::FreeRDP_RestrictedAdminModeRequired, true)?;
+    }
+    if opts.remote_guard {
+        s.set_bool(B::FreeRDP_RemoteCredentialGuard, true)?;
+    }
+    if opts.prompt {
+        s.set_string(S::FreeRDP_Password, None)?;
+    }
+    for k in [B::FreeRDP_UseMultimon, B::FreeRDP_ForceMultimon, B::FreeRDP_SpanMonitors, B::FreeRDP_SmartSizing] {
+        s.set_bool(k, false)?;
+    }
+    s.set_u32(U::FreeRDP_DesktopWidth, width)?;
+    s.set_u32(U::FreeRDP_DesktopHeight, height)?;
+    Ok(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn size_rules() {
+        let cfg = RdpConfig::default();
+        let o = cli::parse(["/v:h".to_string()]).unwrap();
+        assert_eq!(desktop_size(&o, &cfg, true, Some((2560, 1440))), (2560, 1440));
+        assert_eq!(desktop_size(&o, &cfg, false, Some((2560, 1440))), (2048, 1152));
+        assert_eq!(desktop_size(&o, &cfg, false, None), (1280, 800));
+        let o = cli::parse(["/v:h", "/w:1023", "/h:700"].map(String::from)).unwrap();
+        assert_eq!(desktop_size(&o, &cfg, false, None), (1022, 700));
+    }
+}

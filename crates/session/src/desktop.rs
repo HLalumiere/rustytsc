@@ -1,0 +1,163 @@
+//! The local copy of the remote desktop, shared between FreeRDP's paint thread (which
+//! writes damaged regions) and the Wayland thread (which copies them into shm buffers).
+
+use freerdp::{Frame, Rect};
+
+/// Above this many pending rectangles they collapse into their bounding box: copying a
+/// few extra pixels is cheaper than tracking hundreds of tiny rects.
+const MAX_RECTS: usize = 64;
+
+/// Tightly packed BGRA pixels (stride = width * 4) plus the regions changed since the
+/// Wayland side last took them.
+#[derive(Default)]
+pub struct Desktop {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+    damage: Vec<Rect>,
+}
+
+impl Desktop {
+    /// Copy a FreeRDP frame's damaged regions in. A size change reallocates and marks
+    /// everything damaged. Rects are clipped to the frame; an empty damage list copies
+    /// nothing. Returns true if anything is now pending.
+    pub fn update(&mut self, f: &Frame<'_>) -> bool {
+        let full = Rect { x: 0, y: 0, width: f.width as i32, height: f.height as i32 };
+        if (f.width, f.height) != (self.width, self.height) {
+            self.width = f.width;
+            self.height = f.height;
+            self.pixels = vec![0; f.width as usize * f.height as usize * 4];
+            self.damage.clear();
+            copy_rect(f.data, f.stride, &mut self.pixels, f.width as usize * 4, full);
+            add_damage(&mut self.damage, full);
+            return true;
+        }
+        for r in f.damage {
+            if let Some(r) = clip(*r, f.width, f.height) {
+                copy_rect(f.data, f.stride, &mut self.pixels, f.width as usize * 4, r);
+                add_damage(&mut self.damage, r);
+            }
+        }
+        !self.damage.is_empty()
+    }
+
+    /// Before the first paint: make a black `width`×`height` desktop, all damaged, so a
+    /// window can map at the right size. Does nothing once a frame has arrived.
+    pub fn reset(&mut self, width: u32, height: u32) {
+        if self.width == 0 || self.height == 0 {
+            self.width = width;
+            self.height = height;
+            self.pixels = vec![0; width as usize * height as usize * 4];
+            self.damage = vec![Rect { x: 0, y: 0, width: width as i32, height: height as i32 }];
+        }
+    }
+
+    /// Take the regions changed since the last call.
+    pub fn take_damage(&mut self) -> Vec<Rect> {
+        std::mem::take(&mut self.damage)
+    }
+
+    /// Copy `r` (already clipped to this desktop) into `dst`, which has the same size
+    /// and stride `dst_stride`.
+    pub fn copy_to(&self, dst: &mut [u8], dst_stride: usize, r: Rect) {
+        copy_rect(&self.pixels, self.width as usize * 4, dst, dst_stride, r);
+    }
+}
+
+/// Add `r` to a damage list, collapsing to the bounding box past [`MAX_RECTS`].
+pub fn add_damage(list: &mut Vec<Rect>, r: Rect) {
+    if list.len() >= MAX_RECTS {
+        let b = list.iter().copied().fold(r, union);
+        list.clear();
+        list.push(b);
+    } else {
+        list.push(r);
+    }
+}
+
+/// Smallest rect containing both.
+fn union(a: Rect, b: Rect) -> Rect {
+    let x = a.x.min(b.x);
+    let y = a.y.min(b.y);
+    let r = (a.x + a.width).max(b.x + b.width);
+    let bt = (a.y + a.height).max(b.y + b.height);
+    Rect { x, y, width: r - x, height: bt - y }
+}
+
+/// Intersect `r` with a `w`×`h` area; `None` if nothing is left.
+pub fn clip(r: Rect, w: u32, h: u32) -> Option<Rect> {
+    let x0 = r.x.max(0);
+    let y0 = r.y.max(0);
+    let x1 = r.x.saturating_add(r.width).min(w as i32);
+    let y1 = r.y.saturating_add(r.height).min(h as i32);
+    (x1 > x0 && y1 > y0).then(|| Rect { x: x0, y: y0, width: x1 - x0, height: y1 - y0 })
+}
+
+/// Copy a 32-bit-pixel rectangle between two buffers. `r` must lie inside both, which
+/// the callers ensure by clipping; out-of-range rows panic rather than corrupt memory.
+fn copy_rect(src: &[u8], src_stride: usize, dst: &mut [u8], dst_stride: usize, r: Rect) {
+    let (x, w) = (r.x as usize * 4, r.width as usize * 4);
+    for row in r.y as usize..(r.y + r.height) as usize {
+        let s = row * src_stride + x;
+        let d = row * dst_stride + x;
+        dst[d..d + w].copy_from_slice(&src[s..s + w]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(x: i32, y: i32, width: i32, height: i32) -> Rect {
+        Rect { x, y, width, height }
+    }
+
+    /// A 4×3 frame whose pixel (x, y) has all bytes equal to 10*y + x, with stride padding.
+    fn source(stride: usize) -> Vec<u8> {
+        let mut v = vec![0xEE; stride * 3];
+        for y in 0..3 {
+            for x in 0..4 {
+                v[y * stride + x * 4..][..4].fill((10 * y + x) as u8);
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn first_frame_copies_everything_then_only_damage() {
+        let src = source(20);
+        let mut d = Desktop::default();
+        let f = Frame { data: &src, stride: 20, width: 4, height: 3, damage: &[] };
+        assert!(d.update(&f));
+        assert_eq!(d.take_damage(), vec![rect(0, 0, 4, 3)]);
+        assert_eq!(d.pixels[(2 * 4 + 3) * 4], 23);
+
+        let mut src2 = src.clone();
+        src2[20 + 4] = 99; // pixel (1,1)
+        src2[0] = 77; // pixel (0,0), not damaged
+        let dmg = [rect(1, 1, 1, 1), rect(-5, -5, 2, 2), rect(3, 2, 10, 10)];
+        let f = Frame { data: &src2, stride: 20, width: 4, height: 3, damage: &dmg };
+        assert!(d.update(&f));
+        assert_eq!(d.take_damage(), vec![rect(1, 1, 1, 1), rect(3, 2, 1, 1)]);
+        assert_eq!(d.pixels[(4 + 1) * 4], 99);
+        assert_eq!(d.pixels[0], 0, "undamaged pixels stay");
+        assert!(!d.update(&Frame { data: &src2, stride: 20, width: 4, height: 3, damage: &[] }));
+    }
+
+    #[test]
+    fn many_rects_collapse() {
+        let mut l = Vec::new();
+        for i in 0..MAX_RECTS as i32 + 1 {
+            add_damage(&mut l, rect(i, 0, 1, 1));
+        }
+        assert_eq!(l, vec![rect(0, 0, MAX_RECTS as i32 + 1, 1)]);
+    }
+
+    #[test]
+    fn clip_edges() {
+        assert_eq!(clip(rect(0, 0, 0, 5), 10, 10), None);
+        assert_eq!(clip(rect(9, 9, 5, 5), 10, 10), Some(rect(9, 9, 1, 1)));
+        assert_eq!(clip(rect(10, 0, 5, 5), 10, 10), None);
+        assert_eq!(clip(rect(i32::MAX - 1, 0, i32::MAX, 1), 10, 10), None);
+    }
+}

@@ -1,0 +1,644 @@
+//! The Wayland side: one xdg_toplevel showing the remote desktop through wl_shm buffers,
+//! plus keyboard and pointer input forwarded to the session.
+//!
+//! Everything here runs on the main thread inside a calloop event loop. FreeRDP's
+//! threads only touch [`Shared`] and send [`Event`]s.
+
+use std::collections::HashSet;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+use freerdp::{DisconnectReason, InputEvent, MouseButton, Rect, SessionHandle};
+use smithay_client_toolkit::reexports::calloop::LoopHandle;
+use smithay_client_toolkit::{
+    compositor::{CompositorHandler, CompositorState},
+    delegate_compositor, delegate_keyboard, delegate_output, delegate_pointer, delegate_registry,
+    delegate_seat, delegate_shm, delegate_simple, delegate_xdg_shell, delegate_xdg_window,
+    output::{OutputHandler, OutputState},
+    registry::{ProvidesRegistryState, RegistryState, SimpleGlobal},
+    registry_handlers,
+    seat::{
+        keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers},
+        pointer::{
+            CursorIcon, PointerData, PointerEvent, PointerEventKind, PointerHandler, ThemeSpec, ThemedPointer,
+        },
+        Capability, SeatHandler, SeatState,
+    },
+    shell::{
+        xdg::{
+            window::{Window, WindowConfigure, WindowDecorations, WindowHandler},
+            XdgShell,
+        },
+        WaylandSurface,
+    },
+    shm::{
+        slot::{Buffer, SlotPool},
+        Shm, ShmHandler,
+    },
+};
+use wayland_client::{
+    globals::GlobalList,
+    protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
+    Connection, Dispatch, Proxy, QueueHandle,
+};
+use wayland_protocols::wp::fractional_scale::v1::client::{
+    wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
+    wp_fractional_scale_v1::{self, WpFractionalScaleV1},
+};
+use wayland_protocols::wp::viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter};
+
+use crate::bridge::{Event, Shared};
+use crate::desktop::add_damage;
+use crate::keymap;
+
+/// evdev codes used for local shortcuts and pointer buttons.
+const KEY_ENTER: u32 = 28;
+const BTN_LEFT: u32 = 0x110;
+const BTN_RIGHT: u32 = 0x111;
+const BTN_MIDDLE: u32 = 0x112;
+const BTN_SIDE: u32 = 0x113;
+const BTN_EXTRA: u32 = 0x114;
+
+/// shm buffers kept per window. Three cover the usual case (one shown, one queued, one
+/// being filled); a fourth is made only if the compositor holds on to all of them.
+const MAX_BUFFERS: usize = 4;
+
+/// One shm buffer and the regions it is missing compared to the shared desktop.
+struct Buf {
+    buffer: Buffer,
+    pending: Vec<Rect>,
+}
+
+/// The session window and its presentation state.
+struct Win {
+    window: Window,
+    viewport: Option<WpViewport>,
+    _fractional: Option<WpFractionalScaleV1>,
+    /// Preferred scale (fractional if the compositor supports it, else integer).
+    scale: f64,
+    /// Size the compositor asked for, if any (maximized, tiled, fullscreen).
+    suggested: Option<(u32, u32)>,
+    /// Current surface size in logical (compositor) pixels.
+    size: (u32, u32),
+    configured: bool,
+    fullscreen: bool,
+    /// A frame callback is outstanding; wait for it before drawing again.
+    frame_pending: bool,
+    bufs: Vec<Buf>,
+    /// Desktop size the buffers were made for.
+    buf_size: (u32, u32),
+    /// Regions to report with the next commit.
+    commit_damage: Vec<Rect>,
+}
+
+pub struct App {
+    qh: QueueHandle<App>,
+    registry_state: RegistryState,
+    seat_state: SeatState,
+    output_state: OutputState,
+    compositor: CompositorState,
+    xdg_shell: XdgShell,
+    shm: Shm,
+    viewporter: Option<SimpleGlobal<WpViewporter, 1>>,
+    fractional: Option<SimpleGlobal<WpFractionalScaleManagerV1, 1>>,
+    pool: SlotPool,
+    loop_handle: LoopHandle<'static, App>,
+    shared: Arc<Shared>,
+    pub session: Option<SessionHandle>,
+    /// Set once the session has ended; the main loop exits on it.
+    pub ended: Option<DisconnectReason>,
+    pub title: String,
+    pub start_fullscreen: bool,
+    win: Option<Win>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    pointer: Option<ThemedPointer<PointerData>>,
+    mods: Modifiers,
+    /// Scancodes currently held down on the server, released if focus is lost.
+    pressed: HashSet<u32>,
+    /// evdev keys consumed by a local shortcut, whose release mustn't reach the server.
+    swallowed: HashSet<u32>,
+    /// Send the lock-key state with the next modifiers event (after keyboard enter).
+    sync_locks: bool,
+}
+
+impl App {
+    /// Bind the globals this client needs. Fails if the compositor lacks wl_compositor,
+    /// xdg_wm_base or wl_shm; viewporter and fractional scale are optional.
+    pub fn new(
+        globals: &GlobalList,
+        qh: &QueueHandle<Self>,
+        loop_handle: LoopHandle<'static, App>,
+        shared: Arc<Shared>,
+    ) -> Result<Self, String> {
+        let compositor = CompositorState::bind(globals, qh).map_err(|e| format!("wl_compositor: {e}"))?;
+        let xdg_shell = XdgShell::bind(globals, qh).map_err(|e| format!("xdg_wm_base: {e}"))?;
+        let shm = Shm::bind(globals, qh).map_err(|e| format!("wl_shm: {e}"))?;
+        let pool = SlotPool::new(1 << 22, &shm).map_err(|e| format!("shm pool: {e}"))?;
+        Ok(Self {
+            qh: qh.clone(),
+            registry_state: RegistryState::new(globals),
+            seat_state: SeatState::new(globals, qh),
+            output_state: OutputState::new(globals, qh),
+            compositor,
+            xdg_shell,
+            shm,
+            viewporter: SimpleGlobal::bind(globals, qh).ok(),
+            fractional: SimpleGlobal::bind(globals, qh).ok(),
+            pool,
+            loop_handle,
+            shared,
+            session: None,
+            ended: None,
+            title: "Remote Desktop".into(),
+            start_fullscreen: false,
+            win: None,
+            keyboard: None,
+            pointer: None,
+            mods: Modifiers::default(),
+            pressed: HashSet::new(),
+            swallowed: HashSet::new(),
+            sync_locks: false,
+        })
+    }
+
+    /// Pixel size of the first output's current mode (rotated if the output is), for
+    /// sizing a fullscreen desktop before any window exists. `None` before outputs are
+    /// known.
+    pub fn output_pixels(&self) -> Option<(u32, u32)> {
+        let info = self.output_state.outputs().find_map(|o| self.output_state.info(&o))?;
+        let mode = info.modes.iter().find(|m| m.current).or(info.modes.first())?;
+        let (w, h) = (mode.dimensions.0.max(0) as u32, mode.dimensions.1.max(0) as u32);
+        use wl_output::Transform as T;
+        Some(match info.transform {
+            T::_90 | T::_270 | T::Flipped90 | T::Flipped270 => (h, w),
+            _ => (w, h),
+        })
+    }
+
+    /// The queue handle, for code outside Wayland callbacks.
+    pub fn qh(&self) -> QueueHandle<Self> {
+        self.qh.clone()
+    }
+
+    /// Handle a message from the session threads.
+    pub fn on_event(&mut self, ev: Event, qh: &QueueHandle<Self>) {
+        match ev {
+            Event::Connected(w, h) => {
+                self.shared.desktop.lock().unwrap().reset(w, h);
+                self.create_window(qh);
+            }
+            Event::Paint => self.present(qh),
+            Event::Ended(reason) => self.ended = Some(reason),
+        }
+    }
+
+    /// Create the toplevel (fullscreen if asked) and its viewport. It maps on the first
+    /// configure, when the first buffer is attached.
+    fn create_window(&mut self, qh: &QueueHandle<Self>) {
+        if self.win.is_some() {
+            return;
+        }
+        let surface = self.compositor.create_surface(qh);
+        let viewport = self.viewporter.as_ref().and_then(|v| v.get().ok()).map(|v| v.get_viewport(&surface, qh, ()));
+        let fractional = self
+            .fractional
+            .as_ref()
+            .and_then(|f| f.get().ok())
+            .map(|f| f.get_fractional_scale(&surface, qh, surface.clone()));
+        let window = self.xdg_shell.create_window(surface, WindowDecorations::RequestServer, qh);
+        window.set_title(self.title.clone());
+        window.set_app_id("io.github.hlalumiere.mstsc");
+        if self.start_fullscreen {
+            window.set_fullscreen(None);
+        }
+        window.commit();
+        self.win = Some(Win {
+            window,
+            viewport,
+            _fractional: fractional,
+            scale: 1.0,
+            suggested: None,
+            size: (0, 0),
+            configured: false,
+            fullscreen: self.start_fullscreen,
+            frame_pending: false,
+            bufs: Vec::new(),
+            buf_size: (0, 0),
+            commit_damage: Vec::new(),
+        });
+    }
+
+    /// Recompute the surface size: the compositor's suggestion if it made one, else the
+    /// desktop at 1:1 physical pixels. Without a viewport the surface can only be the
+    /// buffer size. Doesn't commit.
+    fn apply_size(&mut self) {
+        let (dw, dh) = {
+            let d = self.shared.desktop.lock().unwrap();
+            (d.width, d.height)
+        };
+        let Some(win) = self.win.as_mut() else { return };
+        match &win.viewport {
+            Some(vp) => {
+                let natural = ((dw as f64 / win.scale).round() as u32, (dh as f64 / win.scale).round() as u32);
+                win.size = win.suggested.unwrap_or(natural);
+                if win.size.0 > 0 && win.size.1 > 0 {
+                    vp.set_destination(win.size.0 as i32, win.size.1 as i32);
+                }
+            }
+            None => win.size = (dw, dh),
+        }
+    }
+
+    /// Copy what changed into a free shm buffer and commit it. Paced by frame callbacks:
+    /// while one is outstanding this only records damage, and the callback draws again.
+    /// Skips silently if no buffer is free (the next paint retries).
+    fn present(&mut self, qh: &QueueHandle<Self>) {
+        let Self { win, pool, shared, .. } = self;
+        let Some(win) = win.as_mut() else { return };
+        if !win.configured || win.frame_pending {
+            return;
+        }
+        shared.paint_queued.store(false, Ordering::Release);
+        let mut desk = shared.desktop.lock().unwrap();
+        let (w, h) = (desk.width, desk.height);
+        if w == 0 || h == 0 {
+            return;
+        }
+        let full = Rect { x: 0, y: 0, width: w as i32, height: h as i32 };
+        let mut damage = desk.take_damage();
+        if win.buf_size != (w, h) {
+            win.bufs.clear();
+            win.buf_size = (w, h);
+            damage = vec![full];
+        }
+        for b in &mut win.bufs {
+            for r in &damage {
+                add_damage(&mut b.pending, *r);
+            }
+        }
+        for r in &damage {
+            add_damage(&mut win.commit_damage, *r);
+        }
+        if win.commit_damage.is_empty() {
+            return;
+        }
+        let idx = match win.bufs.iter().position(|b| b.buffer.canvas(pool).is_some()) {
+            Some(i) => i,
+            None if win.bufs.len() < MAX_BUFFERS => {
+                match pool.create_buffer(w as i32, h as i32, w as i32 * 4, wl_shm::Format::Xrgb8888) {
+                    Ok((buffer, _)) => win.bufs.push(Buf { buffer, pending: vec![full] }),
+                    Err(e) => {
+                        eprintln!("shm buffer: {e}");
+                        return;
+                    }
+                }
+                win.bufs.len() - 1
+            }
+            None => return,
+        };
+        let b = &mut win.bufs[idx];
+        let Some(canvas) = b.buffer.canvas(pool) else { return };
+        for r in b.pending.drain(..) {
+            desk.copy_to(canvas, w as usize * 4, r);
+        }
+        drop(desk);
+        let surface = win.window.wl_surface();
+        for r in win.commit_damage.drain(..) {
+            surface.damage_buffer(r.x, r.y, r.width, r.height);
+        }
+        surface.frame(qh, surface.clone());
+        if let Err(e) = b.buffer.attach_to(surface) {
+            eprintln!("attach: {e}");
+            return;
+        }
+        win.window.commit();
+        win.frame_pending = true;
+    }
+
+    /// Surface-local logical coordinates to framebuffer pixels (the surface may be
+    /// scaled), clamped to the desktop.
+    fn to_desktop(&self, (x, y): (f64, f64)) -> (i32, i32) {
+        let d = self.shared.desktop.lock().unwrap();
+        let (dw, dh) = (d.width as f64, d.height as f64);
+        let Some(win) = &self.win else { return (0, 0) };
+        let (sw, sh) = (win.size.0.max(1) as f64, win.size.1.max(1) as f64);
+        let cx = (x * dw / sw).floor().clamp(0.0, (dw - 1.0).max(0.0));
+        let cy = (y * dh / sh).floor().clamp(0.0, (dh - 1.0).max(0.0));
+        (cx as i32, cy as i32)
+    }
+
+    /// Queue input for the session (dropped if it has ended).
+    fn send(&self, ev: InputEvent) {
+        if let Some(s) = &self.session {
+            s.send(ev);
+        }
+    }
+
+    /// One key press, release or repeat (evdev code). Ctrl+Alt+Enter toggles fullscreen
+    /// locally, as in mstsc. Pause without Ctrl uses FreeRDP's pause sequence.
+    fn key(&mut self, evdev: u32, down: bool, repeat: bool) {
+        if down && !repeat && evdev == KEY_ENTER && self.mods.ctrl && self.mods.alt {
+            self.swallowed.insert(evdev);
+            self.toggle_fullscreen();
+            return;
+        }
+        if self.swallowed.contains(&evdev) {
+            if !down {
+                self.swallowed.remove(&evdev);
+            }
+            return;
+        }
+        let Some(sc) = keymap::scancode(evdev) else { return };
+        if keymap::is_pause(sc) && !self.mods.ctrl {
+            if down && !repeat {
+                self.send(InputEvent::Pause);
+            }
+            return;
+        }
+        if down {
+            self.pressed.insert(sc);
+        } else {
+            self.pressed.remove(&sc);
+        }
+        self.send(InputEvent::Key { scancode: sc, down, repeat });
+    }
+
+    /// Switch between fullscreen and windowed.
+    fn toggle_fullscreen(&mut self) {
+        if let Some(win) = &self.win {
+            if win.fullscreen {
+                win.window.unset_fullscreen();
+            } else {
+                win.window.set_fullscreen(None);
+            }
+        }
+    }
+}
+
+impl CompositorHandler for App {
+    /// Integer scale; used only when fractional scale isn't available.
+    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, factor: i32) {
+        if self.fractional.is_none() {
+            if let Some(win) = self.win.as_mut() {
+                win.scale = factor.max(1) as f64;
+            }
+            self.apply_size();
+            if let Some(win) = &self.win {
+                win.window.commit();
+            }
+        }
+    }
+
+    fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
+
+    /// The compositor showed the last frame: draw again if more damage arrived meanwhile.
+    fn frame(&mut self, _: &Connection, qh: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
+        if let Some(win) = self.win.as_mut() {
+            win.frame_pending = false;
+        }
+        self.present(qh);
+    }
+
+    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+    fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+}
+
+impl WindowHandler for App {
+    /// Closing the window disconnects; the loop exits when the session reports it ended.
+    fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {
+        match &self.session {
+            Some(s) => s.disconnect(),
+            None => self.ended = Some(DisconnectReason::Local),
+        }
+    }
+
+    /// Track fullscreen state and size, then draw (the first configure maps the window).
+    fn configure(&mut self, _: &Connection, qh: &QueueHandle<Self>, _: &Window, c: WindowConfigure, _: u32) {
+        let Some(win) = self.win.as_mut() else { return };
+        win.fullscreen = c.is_fullscreen();
+        win.suggested = match c.new_size {
+            (Some(w), Some(h)) => Some((w.get(), h.get())),
+            _ => None,
+        };
+        let first = !win.configured;
+        win.configured = true;
+        self.apply_size();
+        let Some(win) = self.win.as_mut() else { return };
+        if first {
+            // The first commit must carry a buffer; present() makes a full one.
+            self.present(qh);
+        } else {
+            // Applies the new viewport size; the buffer stays attached.
+            win.window.commit();
+        }
+    }
+}
+
+impl SeatHandler for App {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seat_state
+    }
+
+    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+
+    /// Bind the keyboard (with client-side repeat, sent as RDP repeats) and a themed pointer.
+    fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat, cap: Capability) {
+        if cap == Capability::Keyboard && self.keyboard.is_none() {
+            let kb = self.seat_state.get_keyboard_with_repeat(
+                qh,
+                &seat,
+                None,
+                self.loop_handle.clone(),
+                Box::new(|app: &mut App, _, ev: KeyEvent| app.key(ev.raw_code, true, true)),
+            );
+            match kb {
+                Ok(kb) => self.keyboard = Some(kb),
+                Err(e) => eprintln!("keyboard: {e}"),
+            }
+        }
+        if cap == Capability::Pointer && self.pointer.is_none() {
+            let surface = self.compositor.create_surface(qh);
+            match self.seat_state.get_pointer_with_theme(qh, &seat, self.shm.wl_shm(), surface, ThemeSpec::default()) {
+                Ok(p) => self.pointer = Some(p),
+                Err(e) => eprintln!("pointer: {e}"),
+            }
+        }
+    }
+
+    /// Drop the device when the seat loses it.
+    fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, cap: Capability) {
+        if cap == Capability::Keyboard {
+            if let Some(kb) = self.keyboard.take() {
+                kb.release();
+            }
+        }
+        if cap == Capability::Pointer {
+            if let Some(p) = self.pointer.take() {
+                p.pointer().release();
+            }
+        }
+    }
+
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+}
+
+impl KeyboardHandler for App {
+    /// Focus gained: the lock-key state goes out with the modifiers event that follows.
+    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32, _: &[u32], _: &[Keysym]) {
+        self.sync_locks = true;
+    }
+
+    /// Focus lost: release every key the server thinks is down, so none stays stuck.
+    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {
+        for sc in std::mem::take(&mut self.pressed) {
+            self.send(InputEvent::Key { scancode: sc, down: false, repeat: false });
+        }
+        self.swallowed.clear();
+    }
+
+    fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, ev: KeyEvent) {
+        self.key(ev.raw_code, true, false);
+    }
+
+    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, ev: KeyEvent) {
+        self.key(ev.raw_code, false, false);
+    }
+
+    /// Remember modifiers for shortcuts; after focus-in, sync Num/Caps Lock to the server.
+    fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, m: Modifiers, _: u32) {
+        self.mods = m;
+        if std::mem::take(&mut self.sync_locks) {
+            let toggle_states = (m.num_lock as u16) << 1 | (m.caps_lock as u16) << 2;
+            self.send(InputEvent::FocusIn { toggle_states });
+        }
+    }
+}
+
+impl PointerHandler for App {
+    /// Motion, buttons and wheel, in desktop pixels. The local cursor stays the default
+    /// arrow until server pointer shapes are wired up.
+    fn pointer_frame(&mut self, conn: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+        for e in events {
+            let (x, y) = self.to_desktop(e.position);
+            match e.kind {
+                PointerEventKind::Enter { .. } => {
+                    if let Some(p) = &self.pointer {
+                        let _ = p.set_cursor(conn, CursorIcon::Default);
+                    }
+                    self.send(InputEvent::MouseMove { x, y });
+                }
+                PointerEventKind::Leave { .. } => {}
+                PointerEventKind::Motion { .. } => self.send(InputEvent::MouseMove { x, y }),
+                PointerEventKind::Press { button, .. } | PointerEventKind::Release { button, .. } => {
+                    let down = matches!(e.kind, PointerEventKind::Press { .. });
+                    let button = match button {
+                        BTN_LEFT => MouseButton::Left,
+                        BTN_RIGHT => MouseButton::Right,
+                        BTN_MIDDLE => MouseButton::Middle,
+                        BTN_SIDE => MouseButton::X1,
+                        BTN_EXTRA => MouseButton::X2,
+                        _ => continue,
+                    };
+                    self.send(InputEvent::MouseButton { button, down, x, y });
+                }
+                PointerEventKind::Axis { horizontal, vertical, .. } => {
+                    // Wayland: positive = down/right. RDP: positive = up/right. Without
+                    // discrete steps (touchpads), 15 px of scrolling count as one notch.
+                    let steps = |a: &smithay_client_toolkit::seat::pointer::AxisScroll| -> i32 {
+                        if a.discrete != 0 {
+                            a.discrete * 120
+                        } else {
+                            (a.absolute * 8.0).round() as i32
+                        }
+                    };
+                    let v = -steps(&vertical);
+                    let h = steps(&horizontal);
+                    if v != 0 {
+                        self.send(InputEvent::Wheel { delta: v.clamp(-32768, 32767) as i16, horizontal: false });
+                    }
+                    if h != 0 {
+                        self.send(InputEvent::Wheel { delta: h.clamp(-32768, 32767) as i16, horizontal: true });
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl OutputHandler for App {
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.output_state
+    }
+    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+}
+
+impl ShmHandler for App {
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
+}
+
+impl ProvidesRegistryState for App {
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry_state
+    }
+    registry_handlers![OutputState, SeatState];
+}
+
+impl AsMut<SimpleGlobal<WpViewporter, 1>> for App {
+    /// Required by `delegate_simple!`; the global is always bound when this is called.
+    fn as_mut(&mut self) -> &mut SimpleGlobal<WpViewporter, 1> {
+        self.viewporter.as_mut().expect("viewporter bound")
+    }
+}
+
+impl AsMut<SimpleGlobal<WpFractionalScaleManagerV1, 1>> for App {
+    /// Required by `delegate_simple!`; the global is always bound when this is called.
+    fn as_mut(&mut self) -> &mut SimpleGlobal<WpFractionalScaleManagerV1, 1> {
+        self.fractional.as_mut().expect("fractional scale bound")
+    }
+}
+
+impl Dispatch<WpViewport, ()> for App {
+    /// wp_viewport has no events.
+    fn event(_: &mut Self, _: &WpViewport, _: <WpViewport as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<WpFractionalScaleV1, wl_surface::WlSurface> for App {
+    /// The preferred scale (in 120ths) changed: resize a window that isn't sized by the
+    /// compositor so the desktop stays 1:1 with physical pixels.
+    fn event(
+        app: &mut Self,
+        _: &WpFractionalScaleV1,
+        ev: wp_fractional_scale_v1::Event,
+        _: &wl_surface::WlSurface,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = ev {
+            if let Some(win) = app.win.as_mut() {
+                win.scale = scale.max(1) as f64 / 120.0;
+            }
+            app.apply_size();
+            if let Some(win) = &app.win {
+                if win.configured {
+                    win.window.commit();
+                }
+            }
+        }
+    }
+}
+
+delegate_compositor!(App);
+delegate_output!(App);
+delegate_shm!(App);
+delegate_seat!(App);
+delegate_keyboard!(App);
+delegate_pointer!(App);
+delegate_xdg_shell!(App);
+delegate_xdg_window!(App);
+delegate_registry!(App);
+delegate_simple!(App, WpViewporter, 1);
+delegate_simple!(App, WpFractionalScaleManagerV1, 1);

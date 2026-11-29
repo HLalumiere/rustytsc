@@ -40,6 +40,9 @@ pub enum MouseButton {
 pub enum InputEvent {
     /// RDP scancode (with the 0x100 extended bit, as FreeRDP's `RDP_SCANCODE_*`).
     Key { scancode: u32, down: bool, repeat: bool },
+    /// The Pause key (press only), sent as its special E1-prefixed sequence. Ctrl+Pause
+    /// is Ctrl+Break: send that as an ordinary `Key` with `RDP_SCANCODE_PAUSE` instead.
+    Pause,
     /// A UTF-16 code unit, for IME/compose input that has no scancode.
     Unicode { code: u16, down: bool },
     MouseMove { x: i32, y: i32 },
@@ -346,6 +349,9 @@ unsafe fn send_input(ctx: *mut sys::rdpContext, ev: InputEvent) {
     match ev {
         InputEvent::Key { scancode, down, repeat } => {
             sys::freerdp_input_send_keyboard_event_ex(input, down as i32, repeat as i32, scancode);
+        }
+        InputEvent::Pause => {
+            sys::freerdp_input_send_keyboard_pause_event(input);
         }
         InputEvent::Unicode { code, down } => {
             let flags = if down { 0 } else { sys::KBD_FLAGS_RELEASE as u16 };
