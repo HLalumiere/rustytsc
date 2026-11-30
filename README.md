@@ -128,6 +128,7 @@ git submodule update --init --depth 1   # vendor/FreeRDP, pinned to 3.33.1
 bash scripts/setup-wsl.sh               # build deps + Rust
 bash scripts/cargo.sh test --workspace  # cargo with the target dir on the Linux filesystem
 bash scripts/freerdp-features.sh        # show which FreeRDP features/channels were built
+bash tests/live/run.sh                  # live test suite against a real host (docs/LIVE-TESTS.md)
 ```
 The first build compiles FreeRDP from `vendor/FreeRDP`, which takes several minutes. To
 use the distribution's FreeRDP 3 instead (tested with Ubuntu 24.04's 3.32.2, from
@@ -164,6 +165,8 @@ This project stands on the work of many others. Thank you to everyone who built 
 | [cairo-rs](https://github.com/gtk-rs/gtk-rs-core), [pango](https://github.com/gtk-rs/gtk-rs-core), [pangocairo](https://github.com/gtk-rs/gtk-rs-core) | Drawing the connection bar and statistics overlay (text and shapes) | MIT |
 | [thiserror](https://github.com/dtolnay/thiserror) | Error types | MIT OR Apache-2.0 |
 | [zeroize](https://github.com/RustCrypto/utils) | Wiping passwords from memory | MIT OR Apache-2.0 |
+| [serde](https://serde.rs) and [serde_json](https://github.com/serde-rs/json) | Live test catalogue and results | MIT OR Apache-2.0 |
+| [toml](https://github.com/toml-rs/toml) | Live test catalogue | MIT OR Apache-2.0 |
 
 These crates pull in further crates of their own; `Cargo.lock` has the complete list.
 

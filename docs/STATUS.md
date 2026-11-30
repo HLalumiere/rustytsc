@@ -149,6 +149,14 @@ Reviewed every change since the M1 review (stats hook, Display Control, system-F
   - `Microsoft::Windows::RDS::Notify`;
   - `Microsoft::Windows::RDS::CoreInput`.
 
+## Live test suite
+- Built (2026-11-30), see `docs/LIVE-TESTS.md`.
+  - `bash tests/live/run.sh` asks for the host, gateway and account once, probes the machine (`rustytsc-session --capabilities`) and asks which monitors to use.
+  - It writes 53 cases' `.rdp` files from scratch (`tests/live/cases.toml`), runs each with its log checked automatically, and asks for a verdict.
+  - Cases this machine can't run are skipped with the reason.
+  - Results are sanitised into `docs/live-results/<date>_<time>`, with no host or account.
+- Credentials reach each session through a pipe (`RUSTYTSC_CREDENTIALS_FD`), never in argv, the environment or files.
+
 ## M3 review (2026-11-30), since e40119f
 - **Fixed, over-read on GPU-decoded AVC444v2:** NV12 chroma was split into planes exactly half the width wide. AVC444v2's combine (FreeRDP's `ChromaV2ToYUV444`) reads chroma at an offset of a quarter of the aligned width, so it could read a few bytes past each row, and past the buffer on the last one. The split planes now get half the luma stride plus margin. The combine call also skips any rectangle whose v2 reads would leave the decoded planes, whatever the decoder's layout.
 - **Fixed, ack lock contention:** acknowledgements took the pipeline lock, which is held while bitmaps decode, so the session thread (which also carries input) could wait on a decode. Acks now have their own lock, which channel close also takes, so none is in flight on a closing channel.

@@ -9,7 +9,7 @@ A repeatable full live test of everything rustytsc supports, against a real Wind
 
 For each case it shows what to do and what counts as a pass, checks the session log automatically where it can, and asks you to approve each case. Cases that can't work here are marked **skipped, with the reason**, without launching anything. At the end Claude reads the results and reports, then files issues for failures if you want.
 
-Status: **plan only**. Nothing below is built yet.
+Status: **built** (2026-11-30): `crates/livetest` (generator, runner, sanitiser), `tests/live/cases.toml` (the catalogue) and `tests/live/run.sh`; the session has `RUSTYTSC_CREDENTIALS_FD` and `--capabilities`. The runner is Rust rather than bash (hidden password input, the credentials pipe, logging while showing, CPU sampling); `run.sh` calls it. If you enter a gateway, every case connects through it.
 
 ## Design
 
@@ -193,3 +193,24 @@ You can stop and resume (`run.sh --resume`), or rerun the failures only (`run.sh
 6. **Claude's procedure:** a short section here, plus a note in my project memory, so "full live test" always runs the same way.
 7. **Dry run** with a few cases (A1, C2 with one monitor chosen to check the skip, D2, E6 to check the WSLg skip, F1), then the full run.
 
+
+## Procedure for Claude ("full live test")
+1. Check usage, and offer a subset (`--area`, `--only`) if the run won't fit.
+2. Build:
+   - `scripts/cargo.sh build -p rustytsc-session` and `--release -p rustytsc-session` (D5);
+   - the system build if it applies (`CARGO_TARGET_DIR=~/.cache/rustytsc/target-system scripts/cargo.sh build -p rustytsc-session --features system`, for H4);
+   - `scripts/cargo.sh test -p livetest` (the catalogue still generates).
+3. Start the runner in a new Terminal tab:
+
+   `wsl -d Ubuntu-24.04 --cd /mnt/d/Code/mstsc-linux -- bash tests/live/run.sh`
+
+   Tell the user to switch to it. It asks there for the host, gateway, account, password and monitors; never ask for or handle these in chat.
+4. When the user says it's finished:
+   - read `docs/live-results/<stamp>.md` (sanitised) and, for failures, `local/livetest/logs/<id>.log`;
+   - summarise passes, failures and skips with their reasons;
+   - check the sanitised files hold no host or account (`grep` for what the logs show), then commit and push them;
+   - update the results artifact (create it on the first run, from the Dashboard type; link it below), `docs/STATUS.md` and the progress dashboard;
+   - offer issues for the failures.
+5. Interrupted: `bash tests/live/run.sh --resume` continues with the verdicts so far (it asks for the host and credentials again).
+
+New features add their cases to `tests/live/cases.toml` and the catalogue above, in the same change.

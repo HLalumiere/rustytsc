@@ -1,0 +1,518 @@
+# rustytsc live test catalogue (docs/LIVE-TESTS.md). One [[case]] per test.
+#
+# Every file starts with `full address` (the host the runner asked for) and, when one was
+# entered, the gateway; `rdp` adds keys ("name" = "type:value"), `raw` adds lines as they
+# are. Values may use {host}, {gateway}, {monitors} and {monitors_subset}.
+# `requires` names capabilities (rustytsc-session --capabilities, plus the runner's
+# gpu-decode, release-build, system-freerdp, gateway, monitors2, monitors3, not-built);
+# a missing one skips the case with the reason.
+#
+# Every new feature adds its cases here (and to docs/LIVE-TESTS.md).
+
+# --- A. Connection and sign-in -------------------------------------------------------
+
+[[case]]
+id = "A1"
+area = "connection"
+title = "Basic connection"
+args = ["/w:1600", "/h:900"]
+requires = ["gpu"]
+steps = "Answer 'a' (always) at the certificate question. Look at the desktop, then close the window."
+pass = "The desktop shows; the title is \"<host> - Remote Desktop Connection\"; no connection bar in a window."
+require_log = ["rendering with EGL/GLES", "graphics: GPU pipeline"]
+
+[[case]]
+id = "A2"
+area = "connection"
+title = "Wrong password, then the right one"
+args = ["/w:1600", "/h:900"]
+credentials = "wrong-first"
+steps = "The runner sends a wrong password first. At the new prompt, type your username and the right password."
+pass = "A second prompt appears saying the credentials weren't accepted, then the session connects."
+allow_errors = ["LOGON_FAILURE", "logon", "ERRCONNECT_LOGON_FAILURE", "nla_recv", "transport"]
+
+[[case]]
+id = "A3"
+area = "connection"
+title = "/prompt asks even with a username in the file"
+rdp = { "username" = "s:someone-else" }
+args = ["/prompt", "/w:1600", "/h:900"]
+credentials = "prompt"
+steps = "Type your own username and password at the prompts."
+pass = "It asks for both, although the file names another user, and connects as you."
+
+[[case]]
+id = "A4"
+area = "connection"
+title = "/v: overrides the file's address"
+no_address = true
+rdp = { "full address" = "s:unreachable.invalid" }
+args = ["/v:{host}", "/w:1600", "/h:900"]
+steps = "Just close the window once the desktop shows."
+pass = "It connects to the host you typed, not unreachable.invalid."
+require_log = ["connecting to"]
+
+[[case]]
+id = "A5"
+area = "connection"
+title = "/public: no saved trust"
+args = ["/public", "/w:1600", "/h:900"]
+steps = "Answer the certificate question (if one comes) with 'y'. Close the window."
+pass = "No 'always' choice is offered; nothing new is saved (run it twice: it asks again)."
+
+[[case]]
+id = "A6"
+area = "connection"
+title = "/admin (console session)"
+args = ["/admin", "/w:1600", "/h:900"]
+steps = "Close the window once connected (or read the refusal)."
+pass = "It connects to the console/admin session, or the server refuses with a clear reason."
+exit = "any"
+
+[[case]]
+id = "A7"
+area = "connection"
+title = "/restrictedAdmin"
+args = ["/restrictedAdmin", "/w:1600", "/h:900"]
+steps = "Close the window once connected (or read the refusal)."
+pass = "It connects, or fails with the server's reason (host policy); no crash."
+exit = "any"
+allow_errors = ["RESTRICTED", "restricted", "ERRCONNECT", "nla"]
+
+[[case]]
+id = "A8"
+area = "connection"
+title = "/remoteGuard"
+args = ["/remoteGuard", "/w:1600", "/h:900"]
+steps = "Close the window once connected (or read the refusal)."
+pass = "It connects, or fails with the server's reason (host policy); no crash."
+exit = "any"
+allow_errors = ["ERRCONNECT", "nla", "kerberos", "Kerberos"]
+
+[[case]]
+id = "A9"
+area = "connection"
+title = "Untrusted file: redirections off"
+rdp = { "drivestoredirect" = "s:*", "redirectprinters" = "i:1", "redirectclipboard" = "i:1" }
+args = ["/w:1600", "/h:900"]
+steps = "Read the trust summary in the terminal; in the session, check This PC for redirected drives and the clipboard."
+pass = "The summary lists the redirections and says they are off; no drive appears, the clipboard doesn't cross."
+require_log = ["Requests access to:", "redirections from this file are off"]
+
+[[case]]
+id = "A10"
+area = "connection"
+title = "/allow:clipboard keeps only the clipboard"
+rdp = { "redirectprinters" = "i:1", "redirectclipboard" = "i:1" }
+args = ["/allow:clipboard", "/w:1600", "/h:900"]
+steps = "Copy text both ways; check that no redirected printer appears."
+pass = "The clipboard works; no redirected printer."
+require_log = ["allowed from this file"]
+
+[[case]]
+id = "A11"
+area = "connection"
+title = "--trust-file applies the file as written"
+rdp = { "redirectclipboard" = "i:1" }
+args = ["--trust-file", "/w:1600", "/h:900"]
+steps = "Copy text both ways."
+pass = "The clipboard works without /allow; no 'redirections are off' message."
+forbid_log = ["redirections from this file are off"]
+
+[[case]]
+id = "A12"
+area = "connection"
+title = "Through the RD Gateway"
+args = ["/w:1600", "/h:900"]
+requires = ["gateway"]
+steps = "Close the window once connected."
+pass = "It connects through the gateway you entered."
+
+[[case]]
+id = "A13"
+area = "connection"
+title = "Disconnect from the connection bar"
+rdp = { "screen mode id" = "i:2", "displayconnectionbar" = "i:1", "pinconnectionbar" = "i:1" }
+steps = "Click the bar's × (close)."
+pass = "The client exits at once, no error."
+
+[[case]]
+id = "A14"
+area = "connection"
+title = "The server ends the session"
+args = ["/w:1600", "/h:900"]
+steps = "On the remote, Start → your account → Sign out."
+pass = "The client exits with a readable reason for the sign-out."
+exit = "any"
+
+# --- B. Display and window ------------------------------------------------------------
+
+[[case]]
+id = "B1"
+area = "display"
+title = "Size from the file"
+rdp = { "desktopwidth" = "i:1280", "desktopheight" = "i:720", "screen mode id" = "i:1", "dynamic resolution" = "i:0" }
+steps = "Open the overlay (Ctrl+Alt+F12) and read the Desktop line, then close."
+pass = "Window and desktop are 1280×720."
+
+[[case]]
+id = "B2"
+area = "display"
+title = "Dynamic resolution follows the window"
+rdp = { "dynamic resolution" = "i:1", "smart sizing" = "i:0", "screen mode id" = "i:1" }
+args = ["/w:1280", "/h:720"]
+steps = "Resize the window by dragging an edge; maximize; restore."
+pass = "Each time the remote desktop takes the window's size within about a second (no lasting stretching)."
+
+[[case]]
+id = "B3"
+area = "display"
+title = "Smart sizing scales the desktop"
+rdp = { "smart sizing" = "i:1", "dynamic resolution" = "i:0", "screen mode id" = "i:1" }
+args = ["/w:1600", "/h:900"]
+steps = "Resize the window to about half, then larger."
+pass = "The desktop scales smoothly (text readable, not blocky); the remote size stays the same."
+
+[[case]]
+id = "B4"
+area = "display"
+title = "Fullscreen and back"
+rdp = { "screen mode id" = "i:2" }
+steps = "Ctrl+Alt+Enter to a window, move it by its title bar, Ctrl+Alt+Enter again."
+pass = "Window with a reachable title bar, then fullscreen again; the desktop never goes black."
+
+[[case]]
+id = "B5"
+area = "display"
+title = "Connection bar"
+rdp = { "screen mode id" = "i:2", "displayconnectionbar" = "i:1", "pinconnectionbar" = "i:0" }
+steps = "Wait 2 s; hover the top edge; drag the bar sideways; try pin, minimize and restore; finally close with ×."
+pass = "It hides after about 1.5 s with a slide, comes back on hover, drags sideways, every button works, it shows 'user @ host'."
+
+[[case]]
+id = "B6"
+area = "display"
+title = "No connection bar when the file says so"
+rdp = { "screen mode id" = "i:2", "displayconnectionbar" = "i:0" }
+steps = "Hover the top edge; leave with Ctrl+Alt+Enter and close."
+pass = "No bar appears in fullscreen."
+
+[[case]]
+id = "B7"
+area = "display"
+title = "Statistics overlay"
+args = ["/w:1600", "/h:900"]
+steps = "Ctrl+Alt+F12; move a window around on the remote; Ctrl+Alt+F12 again."
+pass = "Every line is filled (renderer, codec, decode, frames, updates, bitrate, network, desktop, window) and updates; it hides again."
+
+[[case]]
+id = "B8"
+area = "display"
+title = "Window decorations"
+args = ["/w:1600", "/h:900"]
+steps = "Move the window, resize from edges and corners, use minimize, maximize and the window menu, then close with ×."
+pass = "All work; the title is right."
+
+[[case]]
+id = "B9"
+area = "display"
+title = "HiDPI / fractional scale"
+args = ["/w:1600", "/h:900"]
+requires = ["fractional-scale"]
+steps = "On the fractionally scaled monitor: windowed, then Ctrl+Alt+Enter."
+pass = "Sharp 1:1 pixels, right size, the remote's scale factor matches the monitor."
+
+# --- C. Multi-monitor (the monitors you chose) ------------------------------------------
+
+[[case]]
+id = "C1"
+area = "multimon"
+title = "Monitor list (/l)"
+no_connect = true
+credentials = "none"
+args = ["/l"]
+steps = "Compare the printed list with your screens (no session opens)."
+pass = "Ids, sizes, positions and scales match your setup."
+require_log = ["0:"]
+
+[[case]]
+id = "C2"
+area = "multimon"
+title = "Multi-monitor fullscreen"
+rdp = { "use multimon" = "i:1", "selectedmonitors" = "s:{monitors}", "screen mode id" = "i:2" }
+requires = ["monitors2"]
+steps = "Drag a remote window from one monitor to another."
+pass = "One fullscreen window per chosen monitor, a remote taskbar on each, the drag is seamless."
+require_log = ["multi-monitor across"]
+
+[[case]]
+id = "C3"
+area = "multimon"
+title = "selectedmonitors subset"
+rdp = { "use multimon" = "i:1", "selectedmonitors" = "s:{monitors_subset}", "screen mode id" = "i:2" }
+requires = ["monitors3"]
+steps = "Look at which monitors the session uses."
+pass = "Only the first two chosen monitors are used."
+require_log = ["multi-monitor across 2 monitors"]
+
+[[case]]
+id = "C4"
+area = "multimon"
+title = "Span"
+rdp = { "span monitors" = "i:1", "selectedmonitors" = "s:{monitors}", "screen mode id" = "i:2" }
+requires = ["monitors2"]
+steps = "Look at the taskbar."
+pass = "One remote monitor stretched over the chosen ones; a single taskbar."
+require_log = ["spanning across"]
+
+[[case]]
+id = "C5"
+area = "multimon"
+title = "Windowed multi-monitor"
+rdp = { "use multimon" = "i:1", "selectedmonitors" = "s:{monitors}", "screen mode id" = "i:2" }
+requires = ["monitors2"]
+steps = "Ctrl+Alt+Enter; Ctrl+Alt+PgDn and PgUp; Ctrl+Alt+Enter again."
+pass = "The window shows one remote monitor, PgUp/PgDn switch it and the title says which; fullscreen restores all."
+
+[[case]]
+id = "C6"
+area = "multimon"
+title = "Monitor hotplug"
+rdp = { "use multimon" = "i:1", "selectedmonitors" = "s:{monitors}", "screen mode id" = "i:2" }
+requires = ["monitors2"]
+steps = "In your display settings, disconnect one of the chosen monitors, then bring it back."
+pass = "The session drops to the remaining monitors and comes back; the remote desktop resizes each time."
+require_log = ["monitors changed:"]
+
+# --- D. Graphics and video -----------------------------------------------------------
+
+[[case]]
+id = "D1"
+area = "graphics"
+title = "Desktop drawing"
+args = ["/w:1600", "/h:900"]
+requires = ["gpu"]
+steps = "Use the desktop: Start menu, right-click menus, tooltips, drag windows, scroll a long page, type."
+pass = "Everything draws correctly: no garbage, black or stale areas."
+require_log = ["graphics: GPU pipeline"]
+
+[[case]]
+id = "D2"
+area = "graphics"
+title = "AVC444 video, GPU decoding"
+args = ["/w:1600", "/h:900"]
+requires = ["gpu", "gpu-decode"]
+steps = "Play a YouTube video fullscreen on the remote for 30 s; open the overlay."
+pass = "Smooth, right colours; Codec is H.264 AVC444v2 (needs the host's AVC444 policy), Decode is on the GPU."
+forbid_log = ["decoding in software"]
+
+[[case]]
+id = "D3"
+area = "graphics"
+title = "Software H.264 decoding"
+args = ["/w:1600", "/h:900"]
+env = { RUSTYTSC_DECODER = "software" }
+requires = ["gpu"]
+steps = "Same video; open the overlay."
+pass = "Same picture; Decode says software."
+
+[[case]]
+id = "D4"
+area = "graphics"
+title = "shm fallback (no GPU)"
+args = ["/w:1600", "/h:900"]
+env = { RUSTYTSC_RENDERER = "shm" }
+steps = "Use the desktop and play the video; open the overlay."
+pass = "Everything still correct (FreeRDP's CPU drawing); Renderer says shm."
+forbid_log = ["graphics: GPU pipeline"]
+
+[[case]]
+id = "D5"
+area = "graphics"
+title = "CPU use with fullscreen video"
+args = ["/w:1600", "/h:900"]
+build = "release"
+requires = ["gpu", "release-build"]
+max_cpu = 15.0
+steps = "Play the video fullscreen on the remote, then press Enter in the runner; it samples 15 s. Close afterwards."
+pass = "At most 15% of one core (11.5% on the development machine)."
+
+[[case]]
+id = "D6"
+area = "graphics"
+title = "Frame pacing"
+args = ["/w:1600", "/h:900"]
+requires = ["gpu"]
+steps = "With the video playing, open the overlay, minimize the window for 5 s, restore it."
+pass = "It catches up at once; the overlay's Frames counts stay near 0."
+
+[[case]]
+id = "D7"
+area = "graphics"
+title = "Hidden cursor over idle video"
+args = ["/w:1600", "/h:900"]
+steps = "Play a YouTube video and keep still until its controls hide."
+pass = "The cursor disappears, no black square."
+
+[[case]]
+id = "D8"
+area = "graphics"
+title = "Zero-copy H.264 (issue #2)"
+args = ["/w:1600", "/h:900"]
+requires = ["bare-metal", "not-built"]
+steps = "Play the video; open the overlay."
+pass = "Decode shows zero-copy; no copy back in the profile."
+
+# --- E. Input ----------------------------------------------------------------------------
+
+[[case]]
+id = "E1"
+area = "input"
+title = "Keyboard"
+args = ["/w:1600", "/h:900"]
+steps = "In remote Notepad: letters, digits, symbols, AltGr characters, dead keys (é, ü), arrows, Home/End, F-keys; click outside and back."
+pass = "The remote's keyboard layout gives the right characters; no key sticks after switching focus."
+
+[[case]]
+id = "E2"
+area = "input"
+title = "Lock keys"
+args = ["/w:1600", "/h:900"]
+steps = "Outside the window toggle Caps Lock and Num Lock, then click into the session and type."
+pass = "The remote's lock state matches yours."
+
+[[case]]
+id = "E3"
+area = "input"
+title = "Mouse"
+args = ["/w:1600", "/h:900"]
+steps = "Left, right, middle click; wheel up and down; horizontal wheel; back and forward buttons in Explorer."
+pass = "All work on the remote."
+
+[[case]]
+id = "E4"
+area = "input"
+title = "Shortcuts stay local (keyboardhook 0)"
+rdp = { "keyboardhook" = "i:0", "screen mode id" = "i:2" }
+steps = "Press Alt+Tab."
+pass = "Alt+Tab switches local windows."
+
+[[case]]
+id = "E5"
+area = "input"
+title = "Shortcuts go to the remote (keyboardhook 1 and 2)"
+rdp = { "keyboardhook" = "i:2", "screen mode id" = "i:2" }
+requires = ["shortcut-inhibit"]
+steps = "In fullscreen press Alt+Tab and the Windows key; Ctrl+Alt+Enter and try again in the window."
+pass = "Fullscreen: they reach the remote. Window: they stay local (mode 2)."
+
+[[case]]
+id = "E6"
+area = "input"
+title = "Relative mouse mode"
+args = ["/w:1600", "/h:900"]
+requires = ["pointer-lock"]
+steps = "Pointer over the window: Ctrl+Alt+M, move the mouse, click, Ctrl+Alt+M."
+pass = "The pointer locks, the remote cursor moves by deltas, the local cursor hides; Ctrl+Alt+M releases it."
+require_log = ["relative mouse on"]
+
+# --- F. Clipboard ------------------------------------------------------------------------
+
+[[case]]
+id = "F1"
+area = "clipboard"
+title = "Text both ways"
+rdp = { "redirectclipboard" = "i:1" }
+args = ["/allow:clipboard", "/w:1600", "/h:900"]
+steps = "Copy local text with accents and an emoji into remote Notepad, then remote text into a local editor."
+pass = "Both arrive exactly."
+
+[[case]]
+id = "F2"
+area = "clipboard"
+title = "Large text"
+rdp = { "redirectclipboard" = "i:1" }
+args = ["/allow:clipboard", "/w:1600", "/h:900"]
+steps = "Copy about 1 MB of text each way."
+pass = "It arrives, or is refused cleanly at the size limit; nothing hangs."
+
+[[case]]
+id = "F3"
+area = "clipboard"
+title = "Clipboard off without /allow"
+rdp = { "redirectclipboard" = "i:1" }
+args = ["/w:1600", "/h:900"]
+steps = "Try copying both ways."
+pass = "Nothing crosses."
+
+# --- G. Audio ------------------------------------------------------------------------------
+
+[[case]]
+id = "G1"
+area = "audio"
+title = "Audio playback"
+rdp = { "audiomode" = "i:0" }
+args = ["/w:1600", "/h:900"]
+steps = "Play sound on the remote."
+pass = "You hear it (crackling is known, issue #1: note it, don't fail on it until M4)."
+require_log = ["Loaded pulse backend"]
+
+[[case]]
+id = "G2"
+area = "audio"
+title = "Audio off"
+rdp = { "audiomode" = "i:2" }
+args = ["/w:1600", "/h:900"]
+steps = "Play sound on the remote."
+pass = "Nothing plays locally."
+forbid_log = ["Loaded pulse backend"]
+
+# --- H. Files and robustness ---------------------------------------------------------------
+
+[[case]]
+id = "H1"
+area = "files"
+title = "UTF-8 file"
+encoding = "utf8"
+rdp = { "screen mode id" = "i:1" }
+args = ["/w:1600", "/h:900"]
+steps = "Close once the desktop shows."
+pass = "Same as A1."
+
+[[case]]
+id = "H2"
+area = "files"
+title = "Unknown and duplicate keys"
+raw = ["some future key:s:whatever", "not a setting line", "screen mode id:i:1", "screen mode id:i:1"]
+args = ["/w:1600", "/h:900"]
+steps = "Close once the desktop shows."
+pass = "Connects; the odd lines are ignored."
+
+[[case]]
+id = "H3"
+area = "files"
+title = "Hostile values"
+rdp = { "desktopwidth" = "i:99999", "desktopheight" = "i:-5", "screen mode id" = "i:7", "audiomode" = "i:42", "keyboardhook" = "i:-1" }
+raw = ["selectedmonitors:s:9999,-1,abc"]
+steps = "Close once it connects (or read the message)."
+pass = "Values are clamped or rejected with a message; never a crash."
+exit = "any"
+
+[[case]]
+id = "H4"
+area = "files"
+title = "System FreeRDP build"
+args = ["/w:1600", "/h:900"]
+build = "system"
+requires = ["system-freerdp"]
+steps = "Use the desktop briefly; close."
+pass = "Same as A1 and D1."
+
+[[case]]
+id = "H5"
+area = "files"
+title = "Reliable UDP transport (issue #4)"
+args = ["/w:1600", "/h:900"]
+requires = ["not-built"]
+steps = "Use the desktop; open the overlay."
+pass = "The UDP tunnel is up; the overlay shows TCP+UDP."
