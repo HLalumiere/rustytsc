@@ -188,3 +188,15 @@ Reviewed every change since the M1 review (stats hook, Display Control, system-F
   - certificate text cleaning;
   - the credentials pipe;
   - `/` command lines in .rdp files (off in our FreeRDP build, and stripped anyway).
+
+## M4 audio diagnosis (2026-11-30, issue #1)
+Two logged sessions, WSLg, music and video with sound: one on the GPU pipeline, one on the CPU renderer (`RUSTYTSC_RENDERER=shm`).
+- **The crackle and the large audio/video desync from Nov 29 no longer reproduce on either renderer.** Both are gone since Stage B and frame pacing; the likely cause was the old free-running frame acknowledgements piling up video, plus the CPU load at the time. All that is left is a very occasional, barely audible skip.
+- **What FreeRDP's rdpsnd logs:**
+  - format: AAC, quality mode 2;
+  - blocks: one every 20–24 ms (about 2,000 over 45 s), none missing;
+  - arrival gaps: 99.7% under 40 ms, the worst 47 ms;
+  - no underrun or overrun messages.
+- **Format renegotiation:** the server renegotiates formats when a new stream starts, which leaves a 2 s gap.
+- **What the log can't show:** FreeRDP doesn't log PulseAudio underflows. So the remaining skip, which fits the 100 ms buffer on WSLg's two audio hops, can only be measured by our own playback device (M4 step 2), which counts underruns.
+- **WSLg has no PipeWire daemon**, only a PulseAudio server at `/mnt/wslg/PulseServer`. Our device therefore needs its PulseAudio backend for WSLg and PipeWire for bare metal. The development libraries for both are installed (`libpipewire-0.3` 1.0.5, `libpulse` 16.1).
