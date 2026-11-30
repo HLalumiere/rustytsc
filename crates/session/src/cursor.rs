@@ -33,6 +33,13 @@ impl CursorImage {
         }
         Some(Self { width: img.width, height: img.height, hotspot_x: img.hotspot_x, hotspot_y: img.hotspot_y, argb })
     }
+
+    /// Every pixel is fully transparent (web pages hide the cursor this way, e.g. a
+    /// video player when idle). Shown as no cursor: WSLg turns a fully transparent cursor
+    /// into a black square.
+    pub fn is_invisible(&self) -> bool {
+        self.argb.chunks_exact(4).all(|px| px[3] == 0)
+    }
 }
 
 /// What the local pointer should look like over the session window.
@@ -60,5 +67,8 @@ mod tests {
         assert_eq!((c.hotspot_x, c.hotspot_y), (1, 0));
         assert!(CursorImage::from_pointer(&PointerImage { width: 3, ..img }).is_none());
         assert!(CursorImage::from_pointer(&PointerImage { width: 0, height: 0, bgra: &[], ..img }).is_none());
+        assert!(!c.is_invisible());
+        let clear = [0u8; 16];
+        assert!(CursorImage::from_pointer(&PointerImage { bgra: &clear, ..img }).unwrap().is_invisible());
     }
 }

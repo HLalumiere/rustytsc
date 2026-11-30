@@ -130,7 +130,8 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
 
     let (tx, rx) = channel::channel();
     app.tx = Some(tx.clone());
-    let bridge = Bridge { shared, tx, allow_store: !opts.public, auth_count: 0, cursors: Default::default() };
+    let gpu_pipeline = app.gpu.is_some();
+    let bridge = Bridge { shared, tx, allow_store: !opts.public, auth_count: 0, cursors: Default::default(), gpu_pipeline };
     app.session = Some(Session::start(settings, bridge).map_err(|e| format!("session: {e}"))?);
 
     WaylandSource::new(conn, queue).insert(event_loop.handle()).map_err(|e| format!("event loop: {e}"))?;

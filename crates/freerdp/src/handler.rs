@@ -227,6 +227,19 @@ pub trait Handler: Send + 'static {
         let _ = frame;
     }
 
+    /// True to get the graphics pipeline as [`GfxFrame`](crate::GfxFrame)s for the GPU
+    /// instead of drawn frames (asked once, when the channel connects; video
+    /// redirection is then off, since it draws through GDI). Default: no.
+    fn gpu_pipeline(&self) -> bool {
+        false
+    }
+
+    /// One frame of graphics-pipeline ops (dynamic-channel thread), when
+    /// [`gpu_pipeline`](Self::gpu_pipeline) is on. The default drops them.
+    fn gfx_frame(&mut self, frame: crate::GfxFrame) {
+        let _ = frame;
+    }
+
     /// The server changed the desktop size. The next frame covers the new size.
     fn desktop_resized(&mut self, width: u32, height: u32) {
         let _ = (width, height);

@@ -54,7 +54,7 @@ use wayland_protocols::wp::viewporter::client::{wp_viewport::WpViewport, wp_view
 use crate::bridge::{Event, Shared};
 use smithay_client_toolkit::reexports::calloop::channel::Sender;
 use smithay_client_toolkit::data_device_manager::DataDeviceManagerState;
-use crate::cursor::CursorShape;
+use crate::cursor::{CursorImage, CursorShape};
 use crate::desktop::add_damage;
 use crate::keymap;
 use crate::render::{Gpu, Target};
@@ -333,6 +333,7 @@ impl App {
                 self.user = Some(crate::prompt::clean(&user, false));
                 self.draw_bar();
             }
+            Event::Gfx(frame) => self.gfx_frame(&frame, qh),
             Event::Paint => self.present(qh),
             Event::Clip(c) => self.clip_event(c),
             Event::Cursor(shape) => {
@@ -440,9 +441,43 @@ impl App {
         }
     }
 
+    /// One frame of the graphics pipeline: run it on the GPU, then redraw what changed
+    /// in every window.
+    fn gfx_frame(&mut self, frame: &freerdp::GfxFrame, qh: &QueueHandle<Self>) {
+        for op in &frame.ops {
+            if let freerdp::GfxOp::Reset { width, height } = op {
+                self.shared.desktop().set_size(*width, *height);
+            }
+        }
+        let Some(g) = self.gpu.as_mut() else { return };
+        match g.run_gfx(frame) {
+            Ok(damage) => {
+                for win in self.win.iter_mut().chain(self.extras.iter_mut()) {
+                    for r in &damage {
+                        add_damage(&mut win.damage, *r);
+                    }
+                }
+                self.present(qh);
+            }
+            Err(e) => self.lose_gpu(&format!("graphics pipeline: {e}")),
+        }
+    }
+
     /// The GPU failed: say why, drop every window's target and then the context, and
-    /// draw with shm from now on (everything again).
+    /// draw with shm from now on (everything again). With the graphics pipeline on the
+    /// GPU there are no CPU pixels to fall back to, so the session ends instead.
     fn lose_gpu(&mut self, why: &str) {
+        if self.gpu.as_ref().is_some_and(|g| g.pipeline_active()) {
+            eprintln!("{why}; the session can't go on without the GPU");
+            if let Some(s) = &self.session {
+                s.disconnect();
+            }
+            for win in self.win.iter_mut().chain(self.extras.iter_mut()) {
+                win.gl = None;
+            }
+            self.gpu = None;
+            return;
+        }
         eprintln!("{why}; switching to shm buffers");
         let d = self.shared.desktop();
         let full = Rect { x: 0, y: 0, width: d.width as i32, height: d.height as i32 };
@@ -588,6 +623,15 @@ impl App {
                 let _ = p.set_cursor(&self.conn, CursorIcon::Default);
                 return;
             }
+            // WSLg ignores "no cursor" (the last one stays) and shows a transparent one
+            // as a black square of its size: there, hide behind a single transparent pixel.
+            CursorShape::Hidden if std::path::Path::new("/dev/dxg").exists() => Arc::new(CursorImage {
+                width: 1,
+                height: 1,
+                hotspot_x: 0,
+                hotspot_y: 0,
+                argb: vec![0; 4],
+            }),
             CursorShape::Hidden => {
                 p.pointer().set_cursor(serial, None, 0, 0);
                 return;

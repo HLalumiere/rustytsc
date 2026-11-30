@@ -58,7 +58,6 @@ Live dashboard: https://claude.ai/artifact/JcJ2NCDY4DX95hNCzr5acA
 
 ## Known problems
 - Remote audio crackles ([issue #1](https://github.com/HLalumiere/rustytsc/issues/1)). Playback is still FreeRDP's rdpsnd with the PulseAudio backend at 100 ms (on WSLg, a second hop back to Windows). Fix planned for M4: our own rdpsnd device on PipeWire with a jitter buffer and drift correction (`docs/PLAN.md`, "Audio playback").
-- Seen once on WSLg during video playback, not reproduced: the cursor showed briefly as a black square of its own size. Our cursors are premultiplied ARGB and FreeRDP makes masked pixels transparent, so WSLg's conversion of Wayland cursors to Windows cursors is the likelier cause. Watch for it on bare metal.
 
 ## Not done yet
 - MS-RDPEMSC (mouse cursor channel): FreeRDP only implements the server side, so we'll need our own client DVC plugin.
@@ -76,6 +75,21 @@ Live dashboard: https://claude.ai/artifact/JcJ2NCDY4DX95hNCzr5acA
 - Connection bar (`app/bar.rs`, `ui.rs`): mstsc-style strip at the top of fullscreen sessions showing "user @ server" with pin, statistics, minimize, restore and close buttons; follows `displayconnectionbar` / `pinconnectionbar`. Unpinned it slides up after 1.5 s (0.5 s animation) and slides back down from the top edge; the title area drags it sideways. It is a full-width transparent subsurface whose input region is only the bar (moving a subsurface mid-drag made it oscillate, and unmapping one left a stale image on WSLg). Verified live.
 - One EGL context for every window (`render.rs`: `Gpu` holds the context and the desktop texture, uploaded once per change; each window has a `Target`, its EGL surface; the context is made current without a surface for uploads). Verified live with multi-monitor fullscreen, leaving and re-entering it, and monitor switching.
 - Statistics overlay (`app/overlay.rs`, `ui.rs`, `freerdp/src/stats.rs`): Ctrl+Alt+F12 shows a Cairo + Pango panel on a desync subsurface with an empty input region, redrawn every second with rates averaged over the last 5 s: renderer, codec (from a wrapper on RDPGFX SurfaceCommand), server updates/s and presented/s, bitrate (freerdp_get_stats) and bytes per update, the server's RTT and bandwidth (autodetect), desktop/window size and scale. Verified live. Next: the connection bar.
+
+## M3 progress
+- **Stage B Phase 1, the GPU graphics pipeline, works live:** windowed, dynamic resolution, multi-monitor fullscreen and switching.
+  - `crates/freerdp/src/gfx.rs` replaces GDI's rdpgfx callbacks once GDI has set up the channel.
+    - PDUs are validated, with caps of 8192 per side, 3×8192² surface pixels and 64M cache pixels.
+    - Bitmaps are decoded with FreeRDP's codecs into a per-surface staging buffer laid out like GDI's.
+    - Each PDU becomes a `GfxOp`, batched per frame.
+  - `crates/session/src/render/compositor.rs` runs the ops on GL: surfaces and cache slots are textures, fills are scissored clears, copies are blits. Mapped surfaces are composited into the shared desktop texture.
+  - Video redirection is off on this path.
+  - The shm and GDI path is unchanged.
+  - CPU with fullscreen AVC444v2 video is 47% of one core (45% before), as expected while FreeRDP still converts H.264 to RGB on the CPU (36% of samples). memcpy fell from about 19% to 15%.
+  - Next is Phase 2: our own libavcodec decode and a YUV-to-RGB shader.
+- **Hidden cursors on WSLg:**
+  - The problem: when a page hides the cursor (YouTube when idle), Windows sends an all-transparent cursor. WSLg draws that as a black square, and it ignores Wayland's "no cursor".
+  - The fix: all-transparent cursors count as hidden. On WSL a hidden cursor is a single transparent pixel; elsewhere it is "no cursor". Verified live.
 
 ## M3 findings (2026-11-29)
 - **VA-API on WSLg doesn't work:** Ubuntu 24.04's `mesa-va-drivers` (Mesa 25.2.8) has `d3d12_drv_video.so`, but `vaInitialize` fails ("MESA-LOADER: failed to retrieve device information", before libd3d12 is loaded) on both `/dev/dri/card0` and `renderD128`, with the user in the `render` group. Ubuntu also builds Mesa's video drivers without H.264/HEVC (patents). VA-API stays the target for Intel/AMD on bare metal.

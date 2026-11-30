@@ -231,6 +231,8 @@ pub(crate) struct State {
     pub(crate) display: crate::display::Display,
     /// Connection statistics (shared with the handle).
     pub(crate) stats: Arc<crate::stats::Counters>,
+    /// Our graphics pipeline's batching state (when the handler asks for it).
+    pub(crate) gfx: Mutex<crate::gfx::Pipeline>,
 }
 
 impl State {
@@ -282,6 +284,7 @@ fn run(settings: Settings, handler: Box<dyn Handler>, rx: Receiver<Command>, sha
         cliprdr: crate::clipboard::Channel::new(),
         disconnect_requested: AtomicBool::new(false),
         display: crate::display::Display::new(shared.wake.0),
+        gfx: crate::gfx::new_pipeline(),
         stats: shared.stats.clone(),
     }));
     let reason = unsafe { run_inner(settings, state, &rx, &shared) };
@@ -544,6 +547,10 @@ unsafe extern "C" fn on_channel_connected(context: *mut c_void, e: *const sys::C
     } else if is_channel(e, sys::RDPGFX_DVC_CHANNEL_NAME) {
         // GDI has just set its SurfaceCommand; count commands in front of it.
         let ctx = context as *mut sys::rdpContext;
+        // GDI has set the channel up; on the GPU path our callbacks replace its drawing.
+        if state(ctx).handler().gpu_pipeline() {
+            crate::gfx::install((*e).pInterface as *mut sys::RdpgfxClientContext);
+        }
         crate::stats::hook_gfx(&state(ctx).stats, (*e).pInterface as *mut sys::RdpgfxClientContext);
     }
 }
@@ -603,6 +610,16 @@ unsafe extern "C" fn pre_connect(instance: *mut sys::freerdp) -> sys::BOOL {
         // video redirection, video stays in the desktop's own graphics stream.
         #[cfg(not(freerdp_3_33))]
         {
+            use sys::FreeRDP_Settings_Keys_Bool as B;
+            if s.set_bool(B::FreeRDP_SupportGeometryTracking, false).is_err()
+                || s.set_bool(B::FreeRDP_SupportVideoOptimized, false).is_err()
+            {
+                return 0;
+            }
+        }
+        // Video redirection draws through GDI, which our GPU pipeline replaces; video
+        // then comes in the desktop's own graphics stream.
+        if state(ctx).handler().gpu_pipeline() {
             use sys::FreeRDP_Settings_Keys_Bool as B;
             if s.set_bool(B::FreeRDP_SupportGeometryTracking, false).is_err()
                 || s.set_bool(B::FreeRDP_SupportVideoOptimized, false).is_err()

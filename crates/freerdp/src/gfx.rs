@@ -1,0 +1,800 @@
+//! Our own graphics pipeline (MS-RDPEGFX) for GPU presentation: instead of FreeRDP's GDI
+//! drawing every surface on the CPU, each PDU becomes a [`GfxOp`] that the client runs
+//! on the GPU (surfaces and cache slots as textures, the desktop composited from them).
+//!
+//! GDI still sets the channel up (codec contexts, the lock) and tears it down; we then
+//! replace its callbacks ([`install`]). The callbacks run on the dynamic-channel thread.
+//! They validate everything the server sends (surface ids and sizes, rectangles, cache
+//! slots), decode bitmaps with FreeRDP's codecs into a per-surface staging buffer laid
+//! out like GDI's surface (so the codecs work exactly as they do for GDI), and copy each
+//! updated rectangle out into an [`GfxOp::Upload`]. Ops are batched from StartFrame to
+//! EndFrame and handed to [`Handler::gfx_frame`](crate::Handler::gfx_frame) as one
+//! [`GfxFrame`]; ops outside a frame go out at once.
+//!
+//! Surfaces and cache entries are kept in rdpgfx's own tables (Set/GetSurfaceData,
+//! Set/GetCacheSlotData), as GDI does: rdpgfx checks cache slots against the negotiated
+//! limit and frees what is left when the channel closes.
+
+use std::ffi::c_void;
+use std::sync::Mutex;
+
+use crate::session::{guard, state, PIXEL_FORMAT_BGRA32 as BGRA32};
+use crate::sys;
+use crate::Rect;
+
+/// Largest surface side we accept (the protocol allows 65535).
+const MAX_SIDE: u32 = 8192;
+/// Largest total of surface pixels (staging buffers are 4 bytes per pixel, and the GPU
+/// keeps a texture per surface): enough for a few 8K desktops.
+const MAX_PIXELS: u64 = 3 * 8192 * 8192;
+/// Largest total of cached pixels (each slot is a GPU texture): 256 MB.
+const MAX_CACHE_PIXELS: u64 = 64 * 1024 * 1024;
+
+/// Win32 error codes rdpgfx expects.
+const OK: u32 = 0;
+const ERROR_NOT_FOUND: u32 = 1168;
+const ERROR_INVALID_DATA: u32 = 13;
+const ERROR_INTERNAL_ERROR: u32 = 1359;
+const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
+
+/// One step for the GPU, in the order the server sent them. Rectangles are in surface
+/// coordinates and already checked against the surface.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GfxOp {
+    /// The desktop is now `width`×`height`; every surface is filled white (as GDI does).
+    Reset { width: u32, height: u32 },
+    /// A new surface (white), `width`×`height` (rounded up to 16, as GDI does).
+    Create { id: u16, width: u32, height: u32 },
+    Delete { id: u16 },
+    /// Show the surface's top-left `width`×`height` at (`x`, `y`) on the desktop, scaled
+    /// to `target` (the same size unless the server asked for scaling).
+    Map { id: u16, x: i32, y: i32, width: u32, height: u32, target: (u32, u32) },
+    /// New pixels: `bgra` holds `rect.width`×`rect.height` BGRA pixels, rows packed.
+    Upload { id: u16, rect: Rect, bgra: Vec<u8> },
+    /// Fill `rects` with one colour (B, G, R).
+    Fill { id: u16, rects: Vec<Rect>, bgr: [u8; 3] },
+    /// Copy `rect` of surface `src` to each point of surface `dst` (may be the same).
+    Copy { src: u16, dst: u16, rect: Rect, to: Vec<(i32, i32)> },
+    /// Keep `rect` of surface `id` in cache slot `slot`.
+    ToCache { id: u16, rect: Rect, slot: u16 },
+    /// Draw cache slot `slot` (`width`×`height`) at each point of surface `id`.
+    FromCache { slot: u16, id: u16, width: u32, height: u32, to: Vec<(i32, i32)> },
+    Evict { slot: u16 },
+}
+
+/// The ops of one server frame (or of updates outside any frame).
+#[derive(Debug, Default)]
+pub struct GfxFrame {
+    pub ops: Vec<GfxOp>,
+}
+
+/// Batching state for the channel (dynamic-channel thread only, behind a mutex for safety).
+#[derive(Default)]
+pub(crate) struct Pipeline {
+    in_frame: bool,
+    frame_id: u32,
+    ops: Vec<GfxOp>,
+    /// Pixels in all live surfaces (for [`MAX_PIXELS`]).
+    pixels: u64,
+    /// Pixels in all cache slots (for [`MAX_CACHE_PIXELS`]).
+    cache_pixels: u64,
+}
+
+/// What we keep per surface, in rdpgfx's surface table.
+struct Surface {
+    id: u16,
+    /// Rounded up to 16, as GDI does (codecs may write up to that).
+    width: u32,
+    height: u32,
+    /// The size the server created, which is what gets mapped to the desktop.
+    mapped: (u32, u32),
+    /// BGRA, GDI's layout: `stride` = width·4 rounded to 16, plus 16 for SIMD over-reads.
+    staging: Vec<u8>,
+    stride: u32,
+    h264: *mut sys::H264_CONTEXT,
+    progressive: bool,
+}
+
+/// A cache slot's contents size, in rdpgfx's cache table.
+struct CacheEntry {
+    width: u32,
+    height: u32,
+}
+
+/// Replace GDI's graphics callbacks with ours (after GDI's pipeline is initialised, on
+/// the rdpgfx channel's ChannelConnected). `gfx->custom` stays GDI's, which leads back to
+/// the session context.
+///
+/// # Safety
+/// `gfx` must be the live rdpgfx client context GDI was just attached to.
+pub(crate) unsafe fn install(gfx: *mut sys::RdpgfxClientContext) {
+    let g = &mut *gfx;
+    g.ResetGraphics = Some(reset_graphics);
+    g.StartFrame = Some(start_frame);
+    g.EndFrame = Some(end_frame);
+    g.SurfaceCommand = Some(surface_command);
+    g.CreateSurface = Some(create_surface);
+    g.DeleteSurface = Some(delete_surface);
+    g.SolidFill = Some(solid_fill);
+    g.SurfaceToSurface = Some(surface_to_surface);
+    g.SurfaceToCache = Some(surface_to_cache);
+    g.CacheToSurface = Some(cache_to_surface);
+    g.EvictCacheEntry = Some(evict_cache_entry);
+    g.CacheImportReply = Some(cache_import_reply);
+    g.MapSurfaceToOutput = Some(map_surface_to_output);
+    g.MapSurfaceToScaledOutput = Some(map_surface_to_scaled_output);
+    // Windows (RemoteApp) come in M5; GDI's output path is no longer used.
+    g.MapSurfaceToWindow = None;
+    g.MapSurfaceToScaledWindow = None;
+    g.UpdateSurfaces = None;
+    g.UpdateSurfaceArea = None;
+}
+
+/// The session context behind an rdpgfx context (GDI's, which we keep as `custom`).
+unsafe fn context(gfx: *mut sys::RdpgfxClientContext) -> Option<*mut sys::rdpContext> {
+    let gdi = (*gfx).custom as *mut sys::rdpGdi;
+    if gdi.is_null() || (*gdi).context.is_null() {
+        None
+    } else {
+        Some((*gdi).context)
+    }
+}
+
+/// Run `f` with the pipeline state; errors (and panics) become `ERROR_INTERNAL_ERROR`.
+unsafe fn with_pipeline(gfx: *mut sys::RdpgfxClientContext, f: impl FnOnce(&mut Pipeline) -> u32) -> u32 {
+    guard(ERROR_INTERNAL_ERROR, || {
+        let Some(ctx) = context(gfx) else { return ERROR_INTERNAL_ERROR };
+        let mut p = state(ctx).gfx.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rc = f(&mut p);
+        // Outside a frame, updates go out at once (as GDI's inter-frame update).
+        if !p.in_frame && !p.ops.is_empty() {
+            let ops = std::mem::take(&mut p.ops);
+            drop(p);
+            state(ctx).handler().gfx_frame(GfxFrame { ops });
+        }
+        rc
+    })
+}
+
+/// Our surface `id`, from rdpgfx's table.
+unsafe fn surface<'a>(gfx: *mut sys::RdpgfxClientContext, id: u16) -> Option<&'a mut Surface> {
+    let get = (*gfx).GetSurfaceData?;
+    (get(gfx, id) as *mut Surface).as_mut()
+}
+
+/// Surface `id`'s size (rounded up to 16).
+unsafe fn size(gfx: *mut sys::RdpgfxClientContext, id: u16) -> Option<(u32, u32)> {
+    surface(gfx, id).map(|s| (s.width, s.height))
+}
+
+/// A rectangle (left, top, right, bottom; right/bottom exclusive) inside a `w`×`h`
+/// surface, as a [`Rect`]. `None` if it isn't (GDI's `is_rect_valid`).
+fn checked(left: u32, top: u32, right: u32, bottom: u32, w: u32, h: u32) -> Option<Rect> {
+    if left > right || right > w || top > bottom || bottom > h {
+        return None;
+    }
+    Some(Rect { x: left as i32, y: top as i32, width: (right - left) as i32, height: (bottom - top) as i32 })
+}
+
+impl Surface {
+    /// The staging buffer, allocated on first use (white, as GDI's surfaces start).
+    fn staging(&mut self) -> &mut Vec<u8> {
+        if self.staging.is_empty() {
+            self.staging = vec![0xFF; self.stride as usize * self.height as usize];
+        }
+        &mut self.staging
+    }
+
+    /// Copy `r` (inside the surface) out of the staging buffer as an upload.
+    fn upload(&mut self, r: Rect) -> Option<GfxOp> {
+        if r.width <= 0 || r.height <= 0 {
+            return None;
+        }
+        let stride = self.stride as usize;
+        let row = r.width as usize * 4;
+        let s = self.staging();
+        let mut bgra = Vec::with_capacity(row * r.height as usize);
+        for y in r.y as usize..(r.y + r.height) as usize {
+            let at = y * stride + r.x as usize * 4;
+            bgra.extend_from_slice(&s[at..at + row]);
+        }
+        Some(GfxOp::Upload { id: self.id, rect: r, bgra })
+    }
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        if !self.h264.is_null() {
+            unsafe { sys::h264_context_free(self.h264) };
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Frames and the desktop
+
+unsafe extern "C" fn reset_graphics(gfx: *mut sys::RdpgfxClientContext, pdu: *const sys::RDPGFX_RESET_GRAPHICS_PDU) -> u32 {
+    let (w, h) = ((*pdu).width, (*pdu).height);
+    if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE {
+        return ERROR_INVALID_DATA;
+    }
+    with_pipeline(gfx, |p| {
+        let Some(ctx) = context(gfx) else { return ERROR_INTERNAL_ERROR };
+        let settings = (*ctx).settings;
+        use sys::FreeRDP_Settings_Keys_UInt32 as U;
+        if sys::freerdp_settings_set_uint32(settings, U::FreeRDP_DesktopWidth, w) == 0
+            || sys::freerdp_settings_set_uint32(settings, U::FreeRDP_DesktopHeight, h) == 0
+        {
+            return ERROR_INTERNAL_ERROR;
+        }
+        // Staging buffers start over white, like the GPU surfaces.
+        if let (Some(ids), Some(get)) = ((*gfx).GetSurfaceIds, (*gfx).GetSurfaceData) {
+            let mut list: *mut u16 = std::ptr::null_mut();
+            let mut count = 0u16;
+            if ids(gfx, &mut list, &mut count) == OK && !list.is_null() {
+                for &id in std::slice::from_raw_parts(list, count as usize) {
+                    if let Some(s) = (get(gfx, id) as *mut Surface).as_mut() {
+                        s.staging.fill(0xFF);
+                    }
+                }
+                libc_free(list as *mut c_void);
+            }
+        }
+        if !(*gfx).codecs.is_null() {
+            let flags = sys::freerdp_settings_get_codecs_flags(settings);
+            if sys::freerdp_client_codecs_reset((*gfx).codecs, flags, w, h) == 0 {
+                return ERROR_INTERNAL_ERROR;
+            }
+        }
+        p.ops.push(GfxOp::Reset { width: w, height: h });
+        OK
+    })
+}
+
+unsafe extern "C" fn start_frame(gfx: *mut sys::RdpgfxClientContext, pdu: *const sys::RDPGFX_START_FRAME_PDU) -> u32 {
+    with_pipeline(gfx, |p| {
+        p.in_frame = true;
+        p.frame_id = (*pdu).frameId;
+        OK
+    })
+}
+
+unsafe extern "C" fn end_frame(gfx: *mut sys::RdpgfxClientContext, _pdu: *const sys::RDPGFX_END_FRAME_PDU) -> u32 {
+    // Leaving the frame makes `with_pipeline` hand the batch on.
+    with_pipeline(gfx, |p| {
+        p.in_frame = false;
+        OK
+    })
+}
+
+// ---------------------------------------------------------------------------------------
+// Surfaces
+
+unsafe extern "C" fn create_surface(gfx: *mut sys::RdpgfxClientContext, pdu: *const sys::RDPGFX_CREATE_SURFACE_PDU) -> u32 {
+    let pdu = &*pdu;
+    with_pipeline(gfx, |p| {
+        let align = |v: u32| v.div_ceil(16) * 16;
+        let (w, h) = (align(u32::from(pdu.width)), align(u32::from(pdu.height)));
+        if pdu.width == 0 || pdu.height == 0 || w > MAX_SIDE || h > MAX_SIDE {
+            return ERROR_INVALID_DATA;
+        }
+        // A surface with this id already exists: drop it first.
+        if let Some(old) = surface(gfx, pdu.surfaceId) {
+            p.pixels -= u64::from(old.width) * u64::from(old.height);
+            drop_surface(gfx, pdu.surfaceId);
+            p.ops.push(GfxOp::Delete { id: pdu.surfaceId });
+        }
+        let px = u64::from(w) * u64::from(h);
+        if p.pixels + px > MAX_PIXELS {
+            return ERROR_NOT_ENOUGH_MEMORY;
+        }
+        let stride = (w * 4).div_ceil(16) * 16 + 16;
+        let s = Box::new(Surface { id: pdu.surfaceId, width: w, height: h, mapped: (pdu.width.into(), pdu.height.into()), staging: Vec::new(), stride, h264: std::ptr::null_mut(), progressive: false });
+        let Some(set) = (*gfx).SetSurfaceData else { return ERROR_INTERNAL_ERROR };
+        let raw = Box::into_raw(s);
+        let rc = set(gfx, pdu.surfaceId, raw as *mut c_void);
+        if rc != OK {
+            drop(Box::from_raw(raw));
+            return rc;
+        }
+        p.pixels += px;
+        p.ops.push(GfxOp::Create { id: pdu.surfaceId, width: w, height: h });
+        OK
+    })
+}
+
+/// Take surface `id` out of rdpgfx's table and free it (and its progressive context).
+unsafe fn drop_surface(gfx: *mut sys::RdpgfxClientContext, id: u16) {
+    let (Some(get), Some(set)) = ((*gfx).GetSurfaceData, (*gfx).SetSurfaceData) else { return };
+    let raw = get(gfx, id) as *mut Surface;
+    let _ = set(gfx, id, std::ptr::null_mut());
+    if raw.is_null() {
+        return;
+    }
+    let s = Box::from_raw(raw);
+    let codecs = (*gfx).codecs;
+    if s.progressive && !codecs.is_null() && !(*codecs).progressive.is_null() {
+        sys::progressive_delete_surface_context((*codecs).progressive, id);
+    }
+}
+
+unsafe extern "C" fn delete_surface(gfx: *mut sys::RdpgfxClientContext, pdu: *const sys::RDPGFX_DELETE_SURFACE_PDU) -> u32 {
+    let id = (*pdu).surfaceId;
+    with_pipeline(gfx, |p| {
+        if let Some(s) = surface(gfx, id) {
+            p.pixels -= u64::from(s.width) * u64::from(s.height);
+            drop_surface(gfx, id);
+            p.ops.push(GfxOp::Delete { id });
+        }
+        OK
+    })
+}
+
+unsafe extern "C" fn map_surface_to_output(gfx: *mut sys::RdpgfxClientContext, pdu: *const sys::RDPGFX_MAP_SURFACE_TO_OUTPUT_PDU) -> u32 {
+    let pdu = &*pdu;
+    map(gfx, pdu.surfaceId, pdu.outputOriginX, pdu.outputOriginY, None)
+}
+
+unsafe extern "C" fn map_surface_to_scaled_output(
+    gfx: *mut sys::RdpgfxClientContext,
+    pdu: *const sys::RDPGFX_MAP_SURFACE_TO_SCALED_OUTPUT_PDU,
+) -> u32 {
+    let pdu = &*pdu;
+    map(gfx, pdu.surfaceId, pdu.outputOriginX, pdu.outputOriginY, Some((pdu.targetWidth, pdu.targetHeight)))
+}
+
+/// Map surface `id` to the desktop at (`x`, `y`), optionally scaled to `target`.
+unsafe fn map(gfx: *mut sys::RdpgfxClientContext, id: u16, x: u32, y: u32, target: Option<(u32, u32)>) -> u32 {
+    with_pipeline(gfx, |p| {
+        let Some(s) = surface(gfx, id) else { return ERROR_NOT_FOUND };
+        if x > MAX_SIDE || y > MAX_SIDE {
+            return ERROR_INVALID_DATA;
+        }
+        // The mapped size is what the server created (before rounding up to 16).
+        let (w, h) = s.mapped;
+        let target = target.unwrap_or((w, h));
+        if target.0 == 0 || target.1 == 0 || target.0 > MAX_SIDE || target.1 > MAX_SIDE {
+            return ERROR_INVALID_DATA;
+        }
+        p.ops.push(GfxOp::Map { id, x: x as i32, y: y as i32, width: w, height: h, target });
+        OK
+    })
+}
+
+// ---------------------------------------------------------------------------------------
+// Fills, copies and the cache
+
+unsafe extern "C" fn solid_fill(gfx: *mut sys::RdpgfxClientContext, pdu: *const sys::RDPGFX_SOLID_FILL_PDU) -> u32 {
+    let pdu = &*pdu;
+    with_pipeline(gfx, |p| {
+        let Some(s) = surface(gfx, pdu.surfaceId) else { return ERROR_NOT_FOUND };
+        let rects = slice(pdu.fillRects, pdu.fillRectCount);
+        let mut out = Vec::with_capacity(rects.len());
+        for r in rects {
+            // Clipped to the surface, as GDI's `intersect_rect` does.
+            let right = u32::from(r.right).min(s.width);
+            let bottom = u32::from(r.bottom).min(s.height);
+            let Some(c) = checked(u32::from(r.left), u32::from(r.top), right, bottom, s.width, s.height) else {
+                return ERROR_INVALID_DATA;
+            };
+            if c.width > 0 && c.height > 0 {
+                out.push(c);
+            }
+        }
+        let c = pdu.fillPixel;
+        p.ops.push(GfxOp::Fill { id: pdu.surfaceId, rects: out, bgr: [c.B, c.G, c.R] });
+        OK
+    })
+}
+
+unsafe extern "C" fn surface_to_surface(gfx: *mut sys::RdpgfxClientContext, pdu: *const sys::RDPGFX_SURFACE_TO_SURFACE_PDU) -> u32 {
+    let pdu = &*pdu;
+    with_pipeline(gfx, |p| {
+        // Sizes only: source and destination may be the same surface.
+        let Some((sw, sh)) = size(gfx, pdu.surfaceIdSrc) else { return ERROR_NOT_FOUND };
+        let Some((dw, dh)) = size(gfx, pdu.surfaceIdDest) else { return ERROR_NOT_FOUND };
+        let r = pdu.rectSrc;
+        let Some(rect) = checked(r.left.into(), r.top.into(), r.right.into(), r.bottom.into(), sw, sh) else {
+            return ERROR_INVALID_DATA;
+        };
+        let mut to = Vec::new();
+        for pt in slice(pdu.destPts, pdu.destPtsCount) {
+            let (x, y) = (u32::from(pt.x), u32::from(pt.y));
+            if checked(x, y, x + rect.width as u32, y + rect.height as u32, dw, dh).is_none() {
+                return ERROR_INVALID_DATA;
+            }
+            to.push((x as i32, y as i32));
+        }
+        p.ops.push(GfxOp::Copy { src: pdu.surfaceIdSrc, dst: pdu.surfaceIdDest, rect, to });
+        OK
+    })
+}
+
+unsafe extern "C" fn surface_to_cache(gfx: *mut sys::RdpgfxClientContext, pdu: *const sys::RDPGFX_SURFACE_TO_CACHE_PDU) -> u32 {
+    let pdu = &*pdu;
+    with_pipeline(gfx, |p| {
+        let Some(s) = surface(gfx, pdu.surfaceId) else { return ERROR_NOT_FOUND };
+        let r = pdu.rectSrc;
+        let Some(rect) = checked(r.left.into(), r.top.into(), r.right.into(), r.bottom.into(), s.width, s.height) else {
+            return ERROR_INVALID_DATA;
+        };
+        if rect.width == 0 || rect.height == 0 {
+            return ERROR_INVALID_DATA;
+        }
+        // Replaces whatever the slot held. rdpgfx checks the slot number.
+        free_cache_slot(gfx, p, pdu.cacheSlot);
+        let px = rect.width as u64 * rect.height as u64;
+        if p.cache_pixels + px > MAX_CACHE_PIXELS {
+            return ERROR_NOT_ENOUGH_MEMORY;
+        }
+        let (Some(set), entry) = ((*gfx).SetCacheSlotData, Box::new(CacheEntry { width: rect.width as u32, height: rect.height as u32 })) else {
+            return ERROR_INTERNAL_ERROR;
+        };
+        let raw = Box::into_raw(entry);
+        let rc = set(gfx, pdu.cacheSlot, raw as *mut c_void);
+        if rc != OK {
+            drop(Box::from_raw(raw));
+            return rc;
+        }
+        p.cache_pixels += px;
+        p.ops.push(GfxOp::ToCache { id: pdu.surfaceId, rect, slot: pdu.cacheSlot });
+        OK
+    })
+}
+
+unsafe extern "C" fn cache_to_surface(gfx: *mut sys::RdpgfxClientContext, pdu: *const sys::RDPGFX_CACHE_TO_SURFACE_PDU) -> u32 {
+    let pdu = &*pdu;
+    with_pipeline(gfx, |p| {
+        let Some(s) = surface(gfx, pdu.surfaceId) else { return ERROR_NOT_FOUND };
+        let (sw, sh) = (s.width, s.height);
+        let Some(get) = (*gfx).GetCacheSlotData else { return ERROR_INTERNAL_ERROR };
+        let Some(e) = (get(gfx, pdu.cacheSlot) as *const CacheEntry).as_ref() else { return ERROR_NOT_FOUND };
+        let mut to = Vec::new();
+        for pt in slice(pdu.destPts, pdu.destPtsCount) {
+            let (x, y) = (u32::from(pt.x), u32::from(pt.y));
+            if checked(x, y, x + e.width, y + e.height, sw, sh).is_none() {
+                return ERROR_INVALID_DATA;
+            }
+            to.push((x as i32, y as i32));
+        }
+        p.ops.push(GfxOp::FromCache { slot: pdu.cacheSlot, id: pdu.surfaceId, width: e.width, height: e.height, to });
+        OK
+    })
+}
+
+/// Free cache slot `slot`'s entry, if any (rdpgfx keeps the pointer).
+unsafe fn free_cache_slot(gfx: *mut sys::RdpgfxClientContext, p: &mut Pipeline, slot: u16) -> bool {
+    let (Some(get), Some(set)) = ((*gfx).GetCacheSlotData, (*gfx).SetCacheSlotData) else { return false };
+    let raw = get(gfx, slot) as *mut CacheEntry;
+    if raw.is_null() {
+        return false;
+    }
+    let _ = set(gfx, slot, std::ptr::null_mut());
+    let e = Box::from_raw(raw);
+    p.cache_pixels = p.cache_pixels.saturating_sub(u64::from(e.width) * u64::from(e.height));
+    true
+}
+
+unsafe extern "C" fn evict_cache_entry(gfx: *mut sys::RdpgfxClientContext, pdu: *const sys::RDPGFX_EVICT_CACHE_ENTRY_PDU) -> u32 {
+    let slot = (*pdu).cacheSlot;
+    with_pipeline(gfx, |p| {
+        if free_cache_slot(gfx, p, slot) {
+            p.ops.push(GfxOp::Evict { slot });
+        }
+        OK
+    })
+}
+
+/// Persistent bitmap caching isn't offered, so the server sends no import reply worth
+/// acting on.
+unsafe extern "C" fn cache_import_reply(_gfx: *mut sys::RdpgfxClientContext, _pdu: *const sys::RDPGFX_CACHE_IMPORT_REPLY_PDU) -> u32 {
+    OK
+}
+
+// ---------------------------------------------------------------------------------------
+// Bitmaps
+
+unsafe extern "C" fn surface_command(gfx: *mut sys::RdpgfxClientContext, cmd: *const sys::RDPGFX_SURFACE_COMMAND) -> u32 {
+    if cmd.is_null() {
+        return ERROR_INVALID_DATA;
+    }
+    let cmd = &*cmd;
+    with_pipeline(gfx, |p| {
+        let Ok(id) = u16::try_from(cmd.surfaceId) else { return ERROR_NOT_FOUND };
+        let Some(s) = surface(gfx, id) else { return ERROR_NOT_FOUND };
+        let codecs = (*gfx).codecs;
+        if codecs.is_null() {
+            return ERROR_INTERNAL_ERROR;
+        }
+        let Some(rect) = checked(cmd.left, cmd.top, cmd.right, cmd.bottom, s.width, s.height) else {
+            return ERROR_INVALID_DATA;
+        };
+        let data = (cmd.data, cmd.length);
+        use sys::RDPGFX_CODECID as C;
+        let updated: Result<Vec<Rect>, u32> = match cmd.codecId {
+            C::RDPGFX_CODECID_UNCOMPRESSED => uncompressed(s, cmd, rect),
+            C::RDPGFX_CODECID_PLANAR => {
+                let stride = s.stride;
+                let ok = sys::freerdp_bitmap_decompress_planar(
+                    (*codecs).planar,
+                    data.0,
+                    data.1,
+                    cmd.width,
+                    cmd.height,
+                    s.staging().as_mut_ptr(),
+                    BGRA32,
+                    stride,
+                    cmd.left,
+                    cmd.top,
+                    cmd.width,
+                    cmd.height,
+                    0,
+                );
+                if ok == 0 { Err(ERROR_INTERNAL_ERROR) } else { Ok(vec![rect]) }
+            }
+            C::RDPGFX_CODECID_CLEARCODEC => {
+                let (w, h, stride) = (s.width, s.height, s.stride);
+                let Some(ctx) = context(gfx) else { return ERROR_INTERNAL_ERROR };
+                let rc = sys::clear_decompress(
+                    (*codecs).clear,
+                    data.0,
+                    data.1,
+                    cmd.width,
+                    cmd.height,
+                    s.staging().as_mut_ptr(),
+                    BGRA32,
+                    stride,
+                    cmd.left,
+                    cmd.top,
+                    w,
+                    h,
+                    &(*(*ctx).gdi).palette,
+                );
+                if rc < 0 { Err(ERROR_INTERNAL_ERROR) } else { Ok(vec![rect]) }
+            }
+            C::RDPGFX_CODECID_CAVIDEO => remotefx(s, (*codecs).rfx, cmd),
+            C::RDPGFX_CODECID_CAPROGRESSIVE => progressive(s, (*codecs).progressive, cmd, p.frame_id),
+            C::RDPGFX_CODECID_AVC420 => avc420(s, cmd),
+            C::RDPGFX_CODECID_AVC444 | C::RDPGFX_CODECID_AVC444v2 => avc444(s, cmd),
+            // The alpha channel only matters for RemoteApp windows (M5): the desktop is
+            // opaque.
+            C::RDPGFX_CODECID_ALPHA => Ok(Vec::new()),
+            _ => Ok(Vec::new()),
+        };
+        match updated {
+            Ok(rects) => {
+                for r in rects {
+                    if let Some(op) = s.upload(r) {
+                        p.ops.push(op);
+                    }
+                }
+                OK
+            }
+            // A bitmap that fails to decode is skipped, as GDI does for H.264; the
+            // session goes on.
+            Err(_) => OK,
+        }
+    })
+}
+
+/// Raw pixels in the command's format, converted into the staging buffer.
+unsafe fn uncompressed(s: &mut Surface, cmd: &sys::RDPGFX_SURFACE_COMMAND, rect: Rect) -> Result<Vec<Rect>, u32> {
+    let bpp = bytes_per_pixel(cmd.format);
+    let need = u64::from(bpp) * u64::from(cmd.width) * u64::from(cmd.height);
+    if bpp == 0 || u64::from(cmd.length) < need || cmd.width != rect.width as u32 || cmd.height != rect.height as u32 {
+        return Err(ERROR_INVALID_DATA);
+    }
+    let stride = s.stride;
+    let ok = sys::freerdp_image_copy_no_overlap(
+        s.staging().as_mut_ptr(),
+        BGRA32,
+        stride,
+        cmd.left,
+        cmd.top,
+        cmd.width,
+        cmd.height,
+        cmd.data,
+        cmd.format,
+        0,
+        0,
+        0,
+        std::ptr::null(),
+        0,
+    );
+    if ok == 0 { Err(ERROR_INTERNAL_ERROR) } else { Ok(vec![rect]) }
+}
+
+/// RemoteFX (CAVIDEO): tiles land in the staging buffer; the updated region comes back.
+unsafe fn remotefx(s: &mut Surface, rfx: *mut sys::RFX_CONTEXT, cmd: &sys::RDPGFX_SURFACE_COMMAND) -> Result<Vec<Rect>, u32> {
+    if rfx.is_null() {
+        return Err(ERROR_INTERNAL_ERROR);
+    }
+    let (stride, h) = (s.stride, s.height);
+    sys::rfx_context_set_pixel_format(rfx, BGRA32);
+    let mut region: sys::REGION16 = std::mem::zeroed();
+    sys::region16_init(&mut region);
+    let ok = sys::rfx_process_message(rfx, cmd.data, cmd.length, cmd.left, cmd.top, s.staging().as_mut_ptr(), BGRA32, stride, h, &mut region);
+    let rects = region_rects(&region, s.width, s.height);
+    sys::region16_uninit(&mut region);
+    if ok == 0 { Err(ERROR_INTERNAL_ERROR) } else { Ok(rects) }
+}
+
+/// Progressive RemoteFX: a per-surface tile context; tiles land in the staging buffer.
+unsafe fn progressive(s: &mut Surface, prog: *mut sys::PROGRESSIVE_CONTEXT, cmd: &sys::RDPGFX_SURFACE_COMMAND, frame_id: u32) -> Result<Vec<Rect>, u32> {
+    if prog.is_null() {
+        return Err(ERROR_INTERNAL_ERROR);
+    }
+    if sys::progressive_create_surface_context(prog, s.id, s.width, s.height) < 0 {
+        return Err(ERROR_INTERNAL_ERROR);
+    }
+    s.progressive = true;
+    let stride = s.stride;
+    let mut region: sys::REGION16 = std::mem::zeroed();
+    sys::region16_init(&mut region);
+    let rc = sys::progressive_decompress(
+        prog,
+        cmd.data,
+        cmd.length,
+        s.staging().as_mut_ptr(),
+        BGRA32,
+        stride,
+        cmd.left,
+        cmd.top,
+        &mut region,
+        s.id,
+        frame_id,
+    );
+    let rects = region_rects(&region, s.width, s.height);
+    sys::region16_uninit(&mut region);
+    if rc < 0 { Err(ERROR_INTERNAL_ERROR) } else { Ok(rects) }
+}
+
+/// The surface's H.264 decoder, made on first use.
+unsafe fn h264(s: &mut Surface) -> Result<*mut sys::H264_CONTEXT, u32> {
+    if s.h264.is_null() {
+        let h = sys::h264_context_new(0);
+        if h.is_null() {
+            return Err(ERROR_NOT_ENOUGH_MEMORY);
+        }
+        if sys::h264_context_reset(h, s.width, s.height) == 0 {
+            sys::h264_context_free(h);
+            return Err(ERROR_INTERNAL_ERROR);
+        }
+        s.h264 = h;
+    }
+    Ok(s.h264)
+}
+
+/// AVC420 (Phase 1: FreeRDP decodes and converts to BGRA on the CPU).
+unsafe fn avc420(s: &mut Surface, cmd: &sys::RDPGFX_SURFACE_COMMAND) -> Result<Vec<Rect>, u32> {
+    let bs = cmd.extra as *const sys::RDPGFX_AVC420_BITMAP_STREAM;
+    if bs.is_null() {
+        return Err(ERROR_INTERNAL_ERROR);
+    }
+    let h = h264(s)?;
+    let (w, ht, stride) = (s.width, s.height, s.stride);
+    let meta = &(*bs).meta;
+    let rc = sys::avc420_decompress(h, (*bs).data, (*bs).length, s.staging().as_mut_ptr(), BGRA32, stride, w, ht, meta.regionRects, meta.numRegionRects);
+    if rc < 0 {
+        return Err(ERROR_INTERNAL_ERROR);
+    }
+    Ok(rects16(meta.regionRects, meta.numRegionRects, w, ht))
+}
+
+/// AVC444 and AVC444v2 (Phase 1: FreeRDP decodes, combines and converts on the CPU).
+unsafe fn avc444(s: &mut Surface, cmd: &sys::RDPGFX_SURFACE_COMMAND) -> Result<Vec<Rect>, u32> {
+    let bs = cmd.extra as *const sys::RDPGFX_AVC444_BITMAP_STREAM;
+    if bs.is_null() {
+        return Err(ERROR_INTERNAL_ERROR);
+    }
+    let h = h264(s)?;
+    let (w, ht, stride) = (s.width, s.height, s.stride);
+    let (a, b) = (&(*bs).bitstream[0], &(*bs).bitstream[1]);
+    let rc = sys::avc444_decompress(
+        h,
+        (*bs).LC,
+        a.meta.regionRects,
+        a.meta.numRegionRects,
+        a.data,
+        a.length,
+        b.meta.regionRects,
+        b.meta.numRegionRects,
+        b.data,
+        b.length,
+        s.staging().as_mut_ptr(),
+        BGRA32,
+        stride,
+        w,
+        ht,
+        cmd.codecId,
+    );
+    if rc < 0 {
+        return Err(ERROR_INTERNAL_ERROR);
+    }
+    let mut rects = rects16(a.meta.regionRects, a.meta.numRegionRects, w, ht);
+    rects.extend(rects16(b.meta.regionRects, b.meta.numRegionRects, w, ht));
+    Ok(rects)
+}
+
+// ---------------------------------------------------------------------------------------
+// Helpers
+
+/// Bytes per pixel of a FreeRDP pixel format (FreeRDPGetBytesPerPixel, an inline).
+fn bytes_per_pixel(format: u32) -> u32 {
+    (((format >> 24) & 0x3F) + 7) / 8
+}
+
+/// A C array as a slice (empty for null or zero).
+unsafe fn slice<'a, T>(ptr: *const T, len: u16) -> &'a [T] {
+    if ptr.is_null() || len == 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts(ptr, len as usize)
+    }
+}
+
+/// `RECTANGLE_16`s as rects clipped to a `w`×`h` surface (empty ones dropped).
+unsafe fn rects16(ptr: *const sys::RECTANGLE_16, n: u32, w: u32, h: u32) -> Vec<Rect> {
+    if ptr.is_null() || n == 0 {
+        return Vec::new();
+    }
+    std::slice::from_raw_parts(ptr, n as usize).iter().filter_map(|r| clip16(r, w, h)).collect()
+}
+
+/// A region's rectangles, clipped to a `w`×`h` surface.
+unsafe fn region_rects(region: &sys::REGION16, w: u32, h: u32) -> Vec<Rect> {
+    let mut n = 0u32;
+    let p = sys::region16_rects(region, &mut n);
+    rects16(p, n, w, h)
+}
+
+/// `r` clipped to a `w`×`h` surface; `None` if nothing is left.
+fn clip16(r: &sys::RECTANGLE_16, w: u32, h: u32) -> Option<Rect> {
+    let (l, t) = (u32::from(r.left).min(w), u32::from(r.top).min(h));
+    let (rt, b) = (u32::from(r.right).min(w), u32::from(r.bottom).min(h));
+    (rt > l && b > t).then(|| Rect { x: l as i32, y: t as i32, width: (rt - l) as i32, height: (b - t) as i32 })
+}
+
+extern "C" {
+    #[link_name = "free"]
+    fn libc_free(p: *mut c_void);
+}
+
+/// The pipeline state a session keeps (see [`crate::session::State`]).
+pub(crate) fn new_pipeline() -> Mutex<Pipeline> {
+    Mutex::new(Pipeline::default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rectangles_must_lie_inside() {
+        assert_eq!(checked(0, 0, 16, 16, 16, 16), Some(Rect { x: 0, y: 0, width: 16, height: 16 }));
+        assert_eq!(checked(4, 2, 4, 2, 16, 16), Some(Rect { x: 4, y: 2, width: 0, height: 0 }));
+        assert_eq!(checked(0, 0, 17, 16, 16, 16), None);
+        assert_eq!(checked(8, 0, 4, 16, 16, 16), None);
+        assert_eq!(checked(0, 9, 16, 8, 16, 16), None);
+    }
+
+    #[test]
+    fn clipping_drops_empty_rects() {
+        let r = |left, top, right, bottom| sys::RECTANGLE_16 { left, top, right, bottom };
+        assert_eq!(clip16(&r(0, 0, 32, 32), 16, 16), Some(Rect { x: 0, y: 0, width: 16, height: 16 }));
+        assert_eq!(clip16(&r(20, 0, 30, 10), 16, 16), None);
+        assert_eq!(clip16(&r(5, 5, 5, 9), 16, 16), None);
+    }
+
+    #[test]
+    fn uploads_copy_the_rect_out_of_staging() {
+        let mut s = Surface { id: 3, width: 16, height: 16, mapped: (16, 16), staging: Vec::new(), stride: 16 * 4 + 16, h264: std::ptr::null_mut(), progressive: false };
+        let stride = s.stride as usize;
+        let buf = s.staging();
+        buf[stride * 2 + 4 * 4] = 7; // pixel (4, 2), blue
+        let Some(GfxOp::Upload { id, rect, bgra }) = s.upload(Rect { x: 4, y: 2, width: 2, height: 1 }) else { panic!() };
+        assert_eq!((id, rect.width, rect.height), (3, 2, 1));
+        assert_eq!(&bgra, &[7, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+        assert!(s.upload(Rect { x: 0, y: 0, width: 0, height: 4 }).is_none());
+    }
+}

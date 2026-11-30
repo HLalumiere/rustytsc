@@ -18,6 +18,7 @@ mod session;
 mod pointer;
 mod settings;
 mod stats;
+mod gfx;
 
 pub use error::Error;
 pub use handler::*;
@@ -25,6 +26,7 @@ pub use session::{InputEvent, MouseButton, Session, SessionHandle};
 pub use clipboard::{CF_OEMTEXT, CF_TEXT, CF_UNICODETEXT};
 pub use settings::{FileTrust, Settings, SettingsRef};
 pub use stats::{codec_name, Stats};
+pub use gfx::{GfxFrame, GfxOp};
 
 pub use freerdp_sys as sys;
 

@@ -23,7 +23,7 @@ impl Desktop {
     /// nothing. Returns true if anything is now pending.
     pub fn update(&mut self, f: &Frame<'_>) -> bool {
         let full = Rect { x: 0, y: 0, width: f.width as i32, height: f.height as i32 };
-        if (f.width, f.height) != (self.width, self.height) {
+        if (f.width, f.height) != (self.width, self.height) || self.pixels.len() != f.width as usize * f.height as usize * 4 {
             self.width = f.width;
             self.height = f.height;
             self.pixels = vec![0; f.width as usize * f.height as usize * 4];
@@ -50,6 +50,15 @@ impl Desktop {
             self.pixels = vec![0; width as usize * height as usize * 4];
             self.damage = vec![Rect { x: 0, y: 0, width: width as i32, height: height as i32 }];
         }
+    }
+
+    /// The graphics pipeline draws the desktop on the GPU: only its size is kept here
+    /// (no pixels), for input mapping and window sizing.
+    pub fn set_size(&mut self, width: u32, height: u32) {
+        self.width = width;
+        self.height = height;
+        self.pixels = Vec::new();
+        self.damage.clear();
     }
 
     /// Take the regions changed since the last call.

@@ -25,6 +25,8 @@ pub enum Event {
     Connected(u32, u32),
     /// New pixels in the shared desktop.
     Paint,
+    /// One frame of graphics-pipeline ops for the GPU.
+    Gfx(freerdp::GfxFrame),
     /// The server changed the pointer shape.
     Cursor(CursorShape),
     Clip(ClipEvent),
@@ -78,9 +80,21 @@ pub struct Bridge {
     pub auth_count: u32,
     /// Server pointer shapes by FreeRDP id, ready to show.
     pub cursors: HashMap<u64, Arc<CursorImage>>,
+    /// Ask for the graphics pipeline as GPU ops (the client has a GPU).
+    pub gpu_pipeline: bool,
 }
 
 impl Handler for Bridge {
+    /// Graphics as GPU ops when the client draws with EGL.
+    fn gpu_pipeline(&self) -> bool {
+        self.gpu_pipeline
+    }
+
+    /// Hand the frame to the Wayland thread.
+    fn gfx_frame(&mut self, frame: freerdp::GfxFrame) {
+        let _ = self.tx.send(Event::Gfx(frame));
+    }
+
     /// Prompt on the terminal; give up after two rejected attempts.
     fn authenticate(&mut self, req: &AuthRequest) -> Option<Credentials> {
         self.auth_count += 1;
@@ -132,6 +146,7 @@ impl Handler for Bridge {
                 return;
             }
             PointerUpdate::Set { id } => match self.cursors.get(&id) {
+                Some(c) if c.is_invisible() => CursorShape::Hidden,
                 Some(c) => CursorShape::Image(c.clone()),
                 None => CursorShape::Default,
             },

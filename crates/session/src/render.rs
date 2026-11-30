@@ -22,6 +22,8 @@ use wayland_egl::WlEglSurface;
 
 use crate::desktop::Desktop;
 
+mod compositor;
+
 type Egl = egl::DynamicInstance<egl::EGL1_4>;
 
 /// EGL_KHR_surfaceless_context: no surface needed to make the context current.
@@ -81,6 +83,9 @@ pub struct Gpu {
     size: (u32, u32),
     /// Uploads since mipmaps were last built.
     mips_stale: bool,
+    /// Our graphics pipeline, once the server uses it (then the desktop texture is
+    /// composited from GFX surfaces, not uploaded from the CPU desktop).
+    compositor: Option<compositor::Compositor>,
 }
 
 /// One window's EGL surface. Dropped before its Wayland surface.
@@ -138,7 +143,7 @@ impl Gpu {
         };
         let (program, vao, texture) = unsafe { setup_gl(&gl)? };
         let src_loc = unsafe { gl.get_uniform_location(program, "src") };
-        Ok(Self { egl, display, config, context, gl, program, src_loc, vao, texture, size: (0, 0), mips_stale: true })
+        Ok(Self { egl, display, config, context, gl, program, src_loc, vao, texture, size: (0, 0), mips_stale: true, compositor: None })
     }
 
     /// The GL driver's name, e.g. "D3D12 (NVIDIA ...)" on WSLg or "llvmpipe" for software.
@@ -151,6 +156,11 @@ impl Gpu {
         self.egl
             .make_current(self.display, NO_SURFACE, NO_SURFACE, Some(self.context))
             .map_err(|e| format!("eglMakeCurrent: {e}"))
+    }
+
+    /// True once the graphics pipeline draws the desktop on the GPU.
+    pub fn pipeline_active(&self) -> bool {
+        self.compositor.is_some()
     }
 
     /// An EGL surface for `surface`, `width`×`height` device pixels.
@@ -170,7 +180,11 @@ impl Gpu {
     }
 
     /// Copy `damage` from the desktop into the texture (all of it after a size change).
+    /// Does nothing once the graphics pipeline draws the desktop.
     pub fn upload(&mut self, desk: &Desktop, damage: &[Rect]) -> Result<(), String> {
+        if self.compositor.is_some() {
+            return Ok(()); // the desktop comes from the graphics pipeline
+        }
         let (w, h) = (desk.width, desk.height);
         if w == 0 || h == 0 {
             return Ok(());
@@ -330,6 +344,9 @@ impl Drop for Gpu {
     fn drop(&mut self) {
         let _ = self.make_current();
         unsafe {
+            if let Some(mut c) = self.compositor.take() {
+                c.destroy(&self.gl);
+            }
             self.gl.delete_texture(self.texture);
             self.gl.delete_vertex_array(self.vao);
             self.gl.delete_program(self.program);
