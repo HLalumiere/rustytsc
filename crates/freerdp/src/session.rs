@@ -251,6 +251,8 @@ pub(crate) struct State {
     pub(crate) stats: Arc<crate::stats::Counters>,
     /// Our graphics pipeline's batching state (when the handler asks for it).
     pub(crate) gfx: Mutex<crate::gfx::Pipeline>,
+    /// Frame acknowledgements (their own lock, see `gfx::Acks`).
+    pub(crate) gfx_acks: Mutex<crate::gfx::Acks>,
 }
 
 impl State {
@@ -303,6 +305,7 @@ fn run(settings: Settings, handler: Box<dyn Handler>, rx: Receiver<Command>, sha
         disconnect_requested: AtomicBool::new(false),
         display: crate::display::Display::new(shared.wake.0),
         gfx: crate::gfx::new_pipeline(),
+        gfx_acks: Mutex::new(Default::default()),
         stats: shared.stats.clone(),
     }));
     let reason = unsafe { run_inner(settings, state, &rx, &shared) };
@@ -402,7 +405,7 @@ unsafe fn session_loop(
                 Ok(Command::Input(ev)) => send_input(ctx, ev),
                 Ok(Command::Clip(c)) => crate::clipboard::send(ctx, c),
                 Ok(Command::Resize(w, h)) => state(ctx).display.request(w, h),
-                Ok(Command::GfxAck(id)) => crate::gfx::ack(&state(ctx).gfx, id),
+                Ok(Command::GfxAck(id)) => crate::gfx::ack(&state(ctx).gfx_acks, id),
                 Ok(Command::Layout(l)) => state(ctx).display.request_layout(&l),
                 Ok(Command::Disconnect) | Err(TryRecvError::Disconnected) => {
                     state(ctx).request_disconnect();
@@ -623,7 +626,8 @@ unsafe extern "C" fn on_channel_disconnected(context: *mut c_void, e: *const sys
     } else if is_channel(e as *const sys::ChannelConnectedEventArgs, sys::DISP_DVC_CHANNEL_NAME) {
         crate::display::disconnected(&state(context as *mut sys::rdpContext).display);
     } else if is_channel(e as *const sys::ChannelConnectedEventArgs, sys::RDPGFX_DVC_CHANNEL_NAME) {
-        crate::gfx::disconnected(&state(context as *mut sys::rdpContext).gfx);
+        let st = state(context as *mut sys::rdpContext);
+        crate::gfx::disconnected(&st.gfx, &st.gfx_acks);
     }
     sys::freerdp_client_OnChannelDisconnectedEventHandler(context, e);
 }

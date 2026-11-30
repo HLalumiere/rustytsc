@@ -275,23 +275,27 @@ impl H264Decoder {
         if fmt != P::AV_PIX_FMT_NV12 as i32 || f.linesize[1] < (2 * cw) as i32 {
             return Err(format!("unexpected pixel format {fmt}"));
         }
-        // NV12: split the interleaved chroma.
+        // NV12: split the interleaved chroma. The planes get half the luma stride (as
+        // libavcodec's own 4:2:0 planes do), not just half the width: AVC444v2's combine
+        // reads chroma at an offset of a quarter of the (stride-capped) aligned width.
         let uv = plane(1, ch);
         let stride = f.linesize[1] as usize;
-        self.u.resize(cw * ch, 0);
-        self.v.resize(cw * ch, 0);
+        let cs = cw.max((f.linesize[0] as usize).div_ceil(2)) + 16;
+        // Plus a little: the combine may read a byte past the last row.
+        self.u.resize(cs * ch + 16, 0);
+        self.v.resize(cs * ch + 16, 0);
         for y in 0..ch {
             let row = &uv[y * stride..y * stride + 2 * cw];
             for (x, pair) in row.chunks_exact(2).enumerate() {
-                self.u[y * cw + x] = pair[0];
-                self.v[y * cw + x] = pair[1];
+                self.u[y * cs + x] = pair[0];
+                self.v[y * cs + x] = pair[1];
             }
         }
         Ok(Picture {
             width: w as u32,
             height: h as u32,
             planes: [plane(0, h), &self.u, &self.v],
-            strides: [f.linesize[0] as u32, cw as u32, cw as u32],
+            strides: [f.linesize[0] as u32, cs as u32, cs as u32],
         })
     }
 }

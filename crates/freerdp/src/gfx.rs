@@ -88,16 +88,23 @@ pub(crate) struct Pipeline {
     cache_pixels: u64,
     /// A frame just ended: hand its ops on with this id, even if there are none.
     ended: Option<u32>,
-    /// The rdpgfx context, while the channel is up (to send acknowledgements).
+}
+
+/// What acknowledging frames needs, behind its own lock: the pipeline's is held while
+/// bitmaps decode, and the session thread (which also carries input) mustn't wait for
+/// that just to send an acknowledgement.
+#[derive(Default)]
+pub(crate) struct Acks {
+    /// The rdpgfx context, while the channel is up.
     channel: Channel,
     /// Frames acknowledged so far on this channel (`totalFramesDecoded`).
     acked: u32,
 }
 
-/// The rdpgfx context pointer; only used under the pipeline lock.
+/// The rdpgfx context pointer; only used under the [`Acks`] lock.
 struct Channel(*mut sys::RdpgfxClientContext);
 
-// Only dereferenced under the pipeline mutex, while the channel is connected.
+// Only dereferenced under the Acks mutex, while the channel is connected.
 unsafe impl Send for Channel {}
 
 impl Default for Channel {
@@ -321,23 +328,25 @@ unsafe extern "C" fn on_open(gfx: *mut sys::RdpgfxClientContext, caps: *mut sys:
         *acks = 0;
     }
     eprintln!("graphics: GPU pipeline, frames acknowledged once shown");
-    with_pipeline(gfx, |p| {
-        p.channel = Channel(gfx);
-        p.acked = 0;
+    guard(ERROR_INTERNAL_ERROR, || {
+        let Some(ctx) = context(gfx) else { return ERROR_INTERNAL_ERROR };
+        let mut a = state(ctx).gfx_acks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        a.channel = Channel(gfx);
+        a.acked = 0;
         OK
     })
 }
 
 /// Acknowledge frame `frame_id` (session thread). Nothing if the channel is gone.
-pub(crate) fn ack(pipeline: &Mutex<Pipeline>, frame_id: u32) {
-    let mut p = pipeline.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let gfx = p.channel.0;
+pub(crate) fn ack(acks: &Mutex<Acks>, frame_id: u32) {
+    let mut a = acks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let gfx = a.channel.0;
     if gfx.is_null() {
         return;
     }
-    p.acked = p.acked.wrapping_add(1);
+    a.acked = a.acked.wrapping_add(1);
     // QUEUE_DEPTH_UNAVAILABLE: we don't report a queue (frames are paced instead).
-    let pdu = sys::RDPGFX_FRAME_ACKNOWLEDGE_PDU { queueDepth: 0, frameId: frame_id, totalFramesDecoded: p.acked };
+    let pdu = sys::RDPGFX_FRAME_ACKNOWLEDGE_PDU { queueDepth: 0, frameId: frame_id, totalFramesDecoded: a.acked };
     unsafe {
         if let Some(f) = (*gfx).FrameAcknowledge {
             let _ = f(gfx, &pdu);
@@ -345,10 +354,11 @@ pub(crate) fn ack(pipeline: &Mutex<Pipeline>, frame_id: u32) {
     }
 }
 
-/// The channel closed: forget it.
-pub(crate) fn disconnected(pipeline: &Mutex<Pipeline>) {
+/// The channel closed: forget it (under the Acks lock first, so no acknowledgement is
+/// in flight on a closing channel).
+pub(crate) fn disconnected(pipeline: &Mutex<Pipeline>, acks: &Mutex<Acks>) {
+    acks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).channel = Channel::default();
     let mut p = pipeline.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    p.channel = Channel::default();
     p.in_frame = false;
     p.ops.clear();
     p.ended = None;
@@ -808,6 +818,14 @@ unsafe fn avc(s: &mut Surface, cmd: &sys::RDPGFX_SURFACE_COMMAND) -> Result<Vec<
             // Only what the decoded picture covers (a server may send a smaller one).
             if (r.x + r.width) as u32 > pic.width || (r.y + r.height) as u32 > pic.height {
                 continue;
+            }
+            // AVC444v2 reads chroma at an offset of a quarter of the aligned width (and
+            // luma at half of it): keep those reads inside the decoded planes.
+            if ty == T::AVC444_CHROMAv2 {
+                let right = (r.x + r.width) as u32;
+                if aligned_w / 4 + right.div_ceil(4) + 1 > pic.strides[1].min(pic.strides[2]) || aligned_w / 2 + right.div_ceil(2) > pic.strides[0] {
+                    continue;
+                }
             }
             let roi = sys::RECTANGLE_16 { left: r.x as u16, top: r.y as u16, right: (r.x + r.width) as u16, bottom: (r.y + r.height) as u16 };
             if combine(ty, src.as_mut_ptr(), pic.strides.as_ptr(), aligned_w, aligned_h, dst.as_mut_ptr(), dst_step.as_ptr(), &roi) == 0 {

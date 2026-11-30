@@ -136,3 +136,17 @@ Reviewed every change since the M1 review (stats hook, Display Control, system-F
 - Fixed: if the client-side frame can't be created, the error was reported on every configure; it is now tried once.
 - Accepted: FreeRDP's `com.freerdp.crypto` log is cut to fatal messages, which also hides detail of genuine TLS failures (the connection still fails with its own error; `WLOG_LEVEL`/`WLOG_FILTER` restore everything).
 - Accepted: a dynamic-resolution request the server refuses isn't retried until the window size changes again.
+
+## M3 review (2026-11-30), since e40119f
+- **Fixed, over-read on GPU-decoded AVC444v2:** NV12 chroma was split into planes exactly half the width wide. AVC444v2's combine (FreeRDP's `ChromaV2ToYUV444`) reads chroma at an offset of a quarter of the aligned width, so it could read a few bytes past each row, and past the buffer on the last one. The split planes now get half the luma stride plus margin. The combine call also skips any rectangle whose v2 reads would leave the decoded planes, whatever the decoder's layout.
+- **Fixed, ack lock contention:** acknowledgements took the pipeline lock, which is held while bitmaps decode, so the session thread (which also carries input) could wait on a decode. Acks now have their own lock, which channel close also takes, so none is in flight on a closing channel.
+- **Checked, no change:**
+  - surface and cache bounds and memory caps (8192 per side, 3×8192² surface pixels, 64M cache pixels);
+  - rectangle validation before staging and the GPU, and the GPU's own clipping;
+  - duplicate surface ids;
+  - cache-entry and surface lifetimes (rdpgfx's tables, freed on evict and close);
+  - the queue cap (32 frames);
+  - Display Control layouts (sizes clamped, monitor count capped at the server's limit);
+  - relative-mouse deltas (clamped to i16);
+  - transparent-cursor handling;
+  - the hidden-frame click fix.
