@@ -86,7 +86,12 @@ Live dashboard: https://claude.ai/artifact/JcJ2NCDY4DX95hNCzr5acA
   - Video redirection is off on this path.
   - The shm and GDI path is unchanged.
   - CPU with fullscreen AVC444v2 video is 47% of one core (45% before), as expected while FreeRDP still converts H.264 to RGB on the CPU (36% of samples). memcpy fell from about 19% to 15%.
-  - Next is Phase 2: our own libavcodec decode and a YUV-to-RGB shader.
+- **Stage B Phase 2: our own H.264 decode and YUV to RGB on the GPU.**
+  - `crates/media` binds libavcodec through bindgen and provides `H264Decoder`.
+  - The surface's stream(s) go through FreeRDP's own `YUV420CombineToYUV444` into per-surface YUV 4:4:4 planes, with FreeRDP's alignment and LC handling. AVC420 uses the luma combine.
+  - Region rects are uploaded as `UploadYuv`, and a shader converts them with FreeRDP's integer formula. For AVC444 it also applies FreeRDP's reverse chroma filter: in each 2×2 block, the top-left chroma becomes 4c minus the other three, when that differs by 30 or more. A test matches FreeRDP's SIMD conversion to within ±1.
+  - Fullscreen AVC444v2 video: **17% of one core, down from 47%**. libavcodec decode is now 53% of samples, the combine 4%, memcpy about 18%, the GPU driver about 10%.
+  - Next is Phase 3: GPU decode.
 - **Hidden cursors on WSLg:**
   - The problem: when a page hides the cursor (YouTube when idle), Windows sends an all-transparent cursor. WSLg draws that as a black square, and it ignores Wayland's "no cursor".
   - The fix: all-transparent cursors count as hidden. On WSL a hidden cursor is a single transparent pixel; elsewhere it is "no cursor". Verified live.

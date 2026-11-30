@@ -40,8 +40,66 @@ struct Slot {
     tex: glow::Texture,
 }
 
+/// Full-viewport quad for the YUV pass.
+const YUV_VERTEX: &str = "#version 300 es
+void main() {
+    vec2 p = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1));
+    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}";
+
+/// YUV 4:4:4 to RGB with FreeRDP's integer formula (prim_internal.h YUV2R/G/B):
+/// 256·Y + 403·(V−128) and so on, shifted right by 8 (floor) and clipped, so the result
+/// matches its CPU conversion. With `filter` (AVC444), FreeRDP's reverse chroma filter
+/// first: in each 2×2 block from the rectangle's corner, the top-left U and V become
+/// 4·c − (the other three) when that differs from c by 30 or more. Written as BGRA
+/// bytes, like every surface.
+const YUV_FRAGMENT: &str = "#version 300 es
+precision highp float;
+precision highp int;
+uniform sampler2D ytex;
+uniform sampler2D utex;
+uniform sampler2D vtex;
+uniform ivec2 origin;
+uniform ivec2 size;
+uniform int chroma_filter;
+out vec4 color;
+float at(sampler2D t, ivec2 p) {
+    return floor(texelFetch(t, p, 0).r * 255.0 + 0.5);
+}
+float unfilter(sampler2D t, ivec2 p, float c) {
+    float avg = clamp(4.0 * c - at(t, p + ivec2(1, 0)) - at(t, p + ivec2(0, 1)) - at(t, p + ivec2(1, 1)), 0.0, 255.0);
+    return abs(avg - c) < 30.0 ? c : avg;
+}
+void main() {
+    ivec2 p = ivec2(gl_FragCoord.xy) - origin;
+    float y = at(ytex, p);
+    float u = at(utex, p);
+    float v = at(vtex, p);
+    if (chroma_filter == 1 && (p.x & 1) == 0 && (p.y & 1) == 0 && p.x + 1 < size.x && p.y + 1 < size.y) {
+        u = unfilter(utex, p, u);
+        v = unfilter(vtex, p, v);
+    }
+    float d = u - 128.0;
+    float e = v - 128.0;
+    float r = clamp(floor((256.0 * y + 403.0 * e) / 256.0), 0.0, 255.0);
+    float g = clamp(floor((256.0 * y - 48.0 * d - 120.0 * e) / 256.0), 0.0, 255.0);
+    float b = clamp(floor((256.0 * y + 475.0 * d) / 256.0), 0.0, 255.0);
+    color = vec4(b, g, r, 255.0) / 255.0;
+}";
+
+/// The YUV pass: its program and three single-channel scratch textures for the planes.
+struct Yuv {
+    program: glow::Program,
+    origin: Option<glow::UniformLocation>,
+    size_loc: Option<glow::UniformLocation>,
+    filter: Option<glow::UniformLocation>,
+    planes: [glow::Texture; 3],
+    size: (u32, u32),
+}
+
 /// Surfaces, cache slots and the framebuffers used to blit between them.
 pub struct Compositor {
+    yuv: Option<Yuv>,
     surfaces: HashMap<u16, Surface>,
     cache: HashMap<u16, Slot>,
     /// Scratch framebuffers: textures are attached as needed.
@@ -69,7 +127,7 @@ unsafe fn texture(gl: &glow::Context, w: u32, h: u32) -> Result<glow::Texture, S
 
 impl Compositor {
     pub(super) unsafe fn new(gl: &glow::Context) -> Result<Self, String> {
-        Ok(Self { surfaces: HashMap::new(), cache: HashMap::new(), read: gl.create_framebuffer()?, draw: gl.create_framebuffer()?, temp: None })
+        Ok(Self { surfaces: HashMap::new(), cache: HashMap::new(), read: gl.create_framebuffer()?, draw: gl.create_framebuffer()?, temp: None, yuv: None })
     }
 
     /// Free every GL object.
@@ -82,6 +140,12 @@ impl Compositor {
         }
         if let Some((t, _)) = self.temp.take() {
             gl.delete_texture(t);
+        }
+        if let Some(y) = self.yuv.take() {
+            gl.delete_program(y.program);
+            for t in y.planes {
+                gl.delete_texture(t);
+            }
         }
         gl.delete_framebuffer(self.read);
         gl.delete_framebuffer(self.draw);
@@ -106,6 +170,68 @@ impl Compositor {
         let c = |v: u8| f32::from(v) / 255.0;
         gl.clear_color(c(bgra[0]), c(bgra[1]), c(bgra[2]), c(bgra[3]));
         gl.clear(glow::COLOR_BUFFER_BIT);
+    }
+
+    /// Convert YUV 4:4:4 planes (`yuv`: Y, U, V of `r`, rows packed) into `r` of `dst`.
+    unsafe fn draw_yuv(&mut self, gl: &glow::Context, vao: glow::VertexArray, dst: glow::Texture, r: Rect, yuv: &[u8], filter: bool) -> Result<(), String> {
+        let (w, h) = (r.width as u32, r.height as u32);
+        if self.yuv.is_none() {
+            let program = super::program(gl, YUV_VERTEX, YUV_FRAGMENT)?;
+            gl.use_program(Some(program));
+            for (i, name) in ["ytex", "utex", "vtex"].iter().enumerate() {
+                if let Some(loc) = gl.get_uniform_location(program, name) {
+                    gl.uniform_1_i32(Some(&loc), i as i32);
+                }
+            }
+            let origin = gl.get_uniform_location(program, "origin");
+            let size_loc = gl.get_uniform_location(program, "size");
+            let filter = gl.get_uniform_location(program, "chroma_filter");
+            let planes = [gl.create_texture()?, gl.create_texture()?, gl.create_texture()?];
+            self.yuv = Some(Yuv { program, origin, size_loc, filter, planes, size: (0, 0) });
+        }
+        let y = self.yuv.as_mut().expect("just set");
+        // Scratch planes big enough for this rectangle (they only grow).
+        if y.size.0 < w || y.size.1 < h {
+            let size = (w.max(y.size.0).max(256), h.max(y.size.1).max(256));
+            for t in y.planes {
+                gl.bind_texture(glow::TEXTURE_2D, Some(t));
+                gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::R8 as i32, size.0 as i32, size.1 as i32, 0, glow::RED, glow::UNSIGNED_BYTE, None);
+                for (p, v) in [(glow::TEXTURE_MIN_FILTER, glow::NEAREST), (glow::TEXTURE_MAG_FILTER, glow::NEAREST)] {
+                    gl.tex_parameter_i32(glow::TEXTURE_2D, p, v as i32);
+                }
+            }
+            y.size = size;
+        }
+        let plane = w as usize * h as usize;
+        gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+        gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
+        for (i, t) in y.planes.iter().enumerate() {
+            gl.active_texture(glow::TEXTURE0 + i as u32);
+            gl.bind_texture(glow::TEXTURE_2D, Some(*t));
+            gl.tex_sub_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                0,
+                0,
+                w as i32,
+                h as i32,
+                glow::RED,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(&yuv[i * plane..(i + 1) * plane]),
+            );
+        }
+        gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+        let (program, origin, size_loc, filter_loc) = (y.program, y.origin.clone(), y.size_loc.clone(), y.filter.clone());
+        self.bind_draw(gl, dst);
+        gl.viewport(r.x, r.y, r.width, r.height);
+        gl.use_program(Some(program));
+        gl.uniform_2_i32(origin.as_ref(), r.x, r.y);
+        gl.uniform_2_i32(size_loc.as_ref(), r.width, r.height);
+        gl.uniform_1_i32(filter_loc.as_ref(), i32::from(filter));
+        gl.bind_vertex_array(Some(vao));
+        gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+        gl.active_texture(glow::TEXTURE0);
+        Ok(())
     }
 
     /// Copy `r` of `src` to (`x`, `y`) of `dst`, 1:1.
@@ -175,6 +301,18 @@ impl Gpu {
                         gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
                         gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, r.x, r.y, r.width, r.height, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(bgra));
                         s.damage.push(r);
+                    }
+                    GfxOp::UploadYuv { id, rect, yuv, filter } => {
+                        let Some(s) = c.surfaces.get(id) else { continue };
+                        let r = clip_rect(*rect, s.size.0, s.size.1);
+                        if r != *rect || r.width == 0 || yuv.len() != r.width as usize * r.height as usize * 3 {
+                            continue;
+                        }
+                        let tex = s.tex;
+                        c.draw_yuv(gl, self.vao, tex, r, yuv, *filter)?;
+                        if let Some(s) = c.surfaces.get_mut(id) {
+                            s.damage.push(r);
+                        }
                     }
                     GfxOp::Fill { id, rects, bgr } => {
                         let Some(s) = c.surfaces.get(id) else { continue };
@@ -313,5 +451,68 @@ impl Gpu {
             self.mips_stale = true;
         }
         Ok(desktop_damage)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use freerdp::sys;
+
+    /// The YUV shader's arithmetic in Rust (it must stay the same as `YUV_FRAGMENT`),
+    /// for pixel (`x`, `y`) of `w`×`h` planes, with the chroma filter.
+    fn shader(p: &[Vec<u8>; 3], w: usize, h: usize, x: usize, y: usize) -> [u8; 3] {
+        let at = |t: usize, x: usize, y: usize| f32::from(p[t][y * w + x]);
+        let unfilter = |t: usize, c: f32| {
+            let avg = (4.0 * c - at(t, x + 1, y) - at(t, x, y + 1) - at(t, x + 1, y + 1)).clamp(0.0, 255.0);
+            if (avg - c).abs() < 30.0 { c } else { avg }
+        };
+        let (yy, mut u, mut v) = (at(0, x, y), at(1, x, y), at(2, x, y));
+        if x % 2 == 0 && y % 2 == 0 && x + 1 < w && y + 1 < h {
+            u = unfilter(1, u);
+            v = unfilter(2, v);
+        }
+        let (d, e) = (u - 128.0, v - 128.0);
+        let c = |x: f32| (x / 256.0).floor().clamp(0.0, 255.0) as u8;
+        [c(256.0 * yy + 475.0 * d), c(256.0 * yy - 48.0 * d - 120.0 * e), c(256.0 * yy + 403.0 * e)]
+    }
+
+    #[test]
+    fn shader_formula_matches_freerdp() {
+        // Every Y with a spread of U and V (smooth and noisy, so the filter both does and
+        // doesn't kick in), through FreeRDP's own (SIMD) conversion.
+        let (w, h) = (256usize, 64usize);
+        let mut planes = [vec![0u8; w * h], vec![0u8; w * h], vec![0u8; w * h]];
+        let mut seed = 0x1234_5678u32;
+        for i in 0..w * h {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            planes[0][i] = (i % 256) as u8;
+            let noisy = (i / w) % 4 < 2;
+            planes[1][i] = if noisy { (seed >> 8) as u8 } else { 100 + ((i % w) / 8) as u8 };
+            planes[2][i] = if noisy { (seed >> 16) as u8 } else { 160 - ((i % w) / 16) as u8 };
+        }
+        let mut out = vec![0u8; w * h * 4];
+        let bgra32 = (32 << 24) | (4 << 16) | (8 << 12) | (8 << 8) | (8 << 4) | 8;
+        unsafe {
+            let p = sys::primitives_get();
+            let f = (*p).YUV444ToRGB_8u_P3AC4R.expect("primitive");
+            let mut src = [planes[0].as_ptr(), planes[1].as_ptr(), planes[2].as_ptr()];
+            let step = [w as u32; 3];
+            let roi = sys::prim_size_t { width: w as u32, height: h as u32 };
+            assert_eq!(f(src.as_mut_ptr(), step.as_ptr(), out.as_mut_ptr(), (w * 4) as u32, bgra32, &roi), 0);
+        }
+        let mut worst = (0i32, 0usize);
+        for y in 0..h {
+            for x in 0..w {
+                let want = shader(&planes, w, h, x, y);
+                for c in 0..3 {
+                    let d = (i32::from(out[(y * w + x) * 4 + c]) - i32::from(want[c])).abs();
+                    if d > worst.0 {
+                        worst = (d, y * w + x);
+                    }
+                }
+            }
+        }
+        let i = worst.1;
+        assert!(worst.0 <= 1, "shader differs from FreeRDP by {} at pixel {i}: yuv {:?}, freerdp {:?}", worst.0, (planes[0][i], planes[1][i], planes[2][i]), &out[i * 4..i * 4 + 3]);
     }
 }

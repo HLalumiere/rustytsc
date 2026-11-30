@@ -1,0 +1,14 @@
+[package]
+name = "media"
+description = "Video decoding for rustytsc: H.264 through libavcodec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+build = "build.rs"
+
+[build-dependencies]
+bindgen = "0.71"
+pkg-config = "0.3"

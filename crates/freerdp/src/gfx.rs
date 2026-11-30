@@ -51,6 +51,10 @@ pub enum GfxOp {
     Map { id: u16, x: i32, y: i32, width: u32, height: u32, target: (u32, u32) },
     /// New pixels: `bgra` holds `rect.width`×`rect.height` BGRA pixels, rows packed.
     Upload { id: u16, rect: Rect, bgra: Vec<u8> },
+    /// New pixels as YUV 4:4:4: `yuv` holds the Y, U and V planes of `rect`, one after
+    /// the other, rows packed; the GPU converts them (FreeRDP's YUV to RGB formula).
+    /// `filter`: undo AVC444's chroma averaging as FreeRDP does (not for AVC420).
+    UploadYuv { id: u16, rect: Rect, yuv: Vec<u8>, filter: bool },
     /// Fill `rects` with one colour (B, G, R).
     Fill { id: u16, rects: Vec<Rect>, bgr: [u8; 3] },
     /// Copy `rect` of surface `src` to each point of surface `dst` (may be the same).
@@ -91,7 +95,10 @@ struct Surface {
     /// BGRA, GDI's layout: `stride` = width·4 rounded to 16, plus 16 for SIMD over-reads.
     staging: Vec<u8>,
     stride: u32,
-    h264: *mut sys::H264_CONTEXT,
+    /// H.264 decoder and the YUV 4:4:4 planes it combines into (Y, U, V, each
+    /// [`yuv_layout`]), made on first use.
+    h264: Option<media::H264Decoder>,
+    yuv: Vec<u8>,
     progressive: bool,
 }
 
@@ -200,15 +207,25 @@ impl Surface {
         }
         Some(GfxOp::Upload { id: self.id, rect: r, bgra })
     }
-}
 
-impl Drop for Surface {
-    fn drop(&mut self) {
-        if !self.h264.is_null() {
-            unsafe { sys::h264_context_free(self.h264) };
+    /// Copy `r` out of the YUV 4:4:4 planes as an upload (Y, then U, then V rows).
+    fn upload_yuv(&self, r: Rect, filter: bool) -> Option<GfxOp> {
+        if r.width <= 0 || r.height <= 0 || self.yuv.is_empty() {
+            return None;
         }
+        let (stride, rows) = yuv_layout(self.width, self.height);
+        let mut yuv = Vec::with_capacity(r.width as usize * r.height as usize * 3);
+        for p in 0..3 {
+            let plane = &self.yuv[p * stride * rows..(p + 1) * stride * rows];
+            for y in r.y as usize..(r.y + r.height) as usize {
+                let at = y * stride + r.x as usize;
+                yuv.extend_from_slice(&plane[at..at + r.width as usize]);
+            }
+        }
+        Some(GfxOp::UploadYuv { id: self.id, rect: r, yuv, filter })
     }
 }
+
 
 // ---------------------------------------------------------------------------------------
 // Frames and the desktop
@@ -289,7 +306,7 @@ unsafe extern "C" fn create_surface(gfx: *mut sys::RdpgfxClientContext, pdu: *co
             return ERROR_NOT_ENOUGH_MEMORY;
         }
         let stride = (w * 4).div_ceil(16) * 16 + 16;
-        let s = Box::new(Surface { id: pdu.surfaceId, width: w, height: h, mapped: (pdu.width.into(), pdu.height.into()), staging: Vec::new(), stride, h264: std::ptr::null_mut(), progressive: false });
+        let s = Box::new(Surface { id: pdu.surfaceId, width: w, height: h, mapped: (pdu.width.into(), pdu.height.into()), staging: Vec::new(), stride, h264: None, yuv: Vec::new(), progressive: false });
         let Some(set) = (*gfx).SetSurfaceData else { return ERROR_INTERNAL_ERROR };
         let raw = Box::into_raw(s);
         let rc = set(gfx, pdu.surfaceId, raw as *mut c_void);
@@ -554,8 +571,15 @@ unsafe extern "C" fn surface_command(gfx: *mut sys::RdpgfxClientContext, cmd: *c
             }
             C::RDPGFX_CODECID_CAVIDEO => remotefx(s, (*codecs).rfx, cmd),
             C::RDPGFX_CODECID_CAPROGRESSIVE => progressive(s, (*codecs).progressive, cmd, p.frame_id),
-            C::RDPGFX_CODECID_AVC420 => avc420(s, cmd),
-            C::RDPGFX_CODECID_AVC444 | C::RDPGFX_CODECID_AVC444v2 => avc444(s, cmd),
+            C::RDPGFX_CODECID_AVC420 | C::RDPGFX_CODECID_AVC444 | C::RDPGFX_CODECID_AVC444v2 => {
+                // YUV goes to the GPU as is; a failed update is skipped (see below).
+                // FreeRDP converts AVC444 with its reverse chroma filter, AVC420 without.
+                let filter = cmd.codecId != C::RDPGFX_CODECID_AVC420;
+                if let Ok(rects) = avc(s, cmd) {
+                    p.ops.extend(rects.into_iter().filter_map(|r| s.upload_yuv(r, filter)));
+                }
+                return OK;
+            }
             // The alpha channel only matters for RemoteApp windows (M5): the desktop is
             // opaque.
             C::RDPGFX_CODECID_ALPHA => Ok(Vec::new()),
@@ -649,71 +673,85 @@ unsafe fn progressive(s: &mut Surface, prog: *mut sys::PROGRESSIVE_CONTEXT, cmd:
     if rc < 0 { Err(ERROR_INTERNAL_ERROR) } else { Ok(rects) }
 }
 
-/// The surface's H.264 decoder, made on first use.
-unsafe fn h264(s: &mut Surface) -> Result<*mut sys::H264_CONTEXT, u32> {
-    if s.h264.is_null() {
-        let h = sys::h264_context_new(0);
-        if h.is_null() {
-            return Err(ERROR_NOT_ENOUGH_MEMORY);
+/// H.264 (AVC420, AVC444, AVC444v2): our own decoder, then FreeRDP's combine into the
+/// surface's YUV 4:4:4 planes, over each stream's region rectangles (as FreeRDP's
+/// `avc444_decompress` does). The GPU converts to RGB. Returns the updated rectangles.
+unsafe fn avc(s: &mut Surface, cmd: &sys::RDPGFX_SURFACE_COMMAND) -> Result<Vec<Rect>, u32> {
+    use sys::avc444_frame_type as T;
+    use sys::RDPGFX_CODECID as C;
+    // (data, length, rects, count, how to combine) per stream, as FreeRDP orders them.
+    let mut streams = Vec::with_capacity(2);
+    if cmd.codecId == C::RDPGFX_CODECID_AVC420 {
+        let bs = cmd.extra as *const sys::RDPGFX_AVC420_BITMAP_STREAM;
+        let bs = bs.as_ref().ok_or(ERROR_INTERNAL_ERROR)?;
+        streams.push((bs.data, bs.length, bs.meta.regionRects, bs.meta.numRegionRects, T::AVC444_LUMA));
+    } else {
+        let bs = cmd.extra as *const sys::RDPGFX_AVC444_BITMAP_STREAM;
+        let bs = bs.as_ref().ok_or(ERROR_INTERNAL_ERROR)?;
+        let chroma = if cmd.codecId == C::RDPGFX_CODECID_AVC444 { T::AVC444_CHROMAv1 } else { T::AVC444_CHROMAv2 };
+        let (a, b) = (&bs.bitstream[0], &bs.bitstream[1]);
+        let one = |st: &sys::RDPGFX_AVC420_BITMAP_STREAM, t| (st.data, st.length, st.meta.regionRects, st.meta.numRegionRects, t);
+        match bs.LC {
+            0 => streams.extend([one(a, T::AVC444_LUMA), one(b, chroma)]),
+            1 => streams.push(one(a, T::AVC444_LUMA)),
+            2 => streams.push(one(a, chroma)),
+            _ => return Err(ERROR_INVALID_DATA),
         }
-        if sys::h264_context_reset(h, s.width, s.height) == 0 {
-            sys::h264_context_free(h);
-            return Err(ERROR_INTERNAL_ERROR);
-        }
-        s.h264 = h;
     }
-    Ok(s.h264)
+    let (w, h) = (s.width, s.height);
+    if s.h264.is_none() {
+        s.h264 = Some(media::H264Decoder::new().map_err(|e| {
+            eprintln!("H.264: {e}");
+            ERROR_INTERNAL_ERROR
+        })?);
+    }
+    let (ystride, rows) = yuv_layout(w, h);
+    if s.yuv.is_empty() {
+        s.yuv = vec![0; ystride * rows * 3];
+    }
+    let prims = sys::primitives_get();
+    let combine = prims.as_ref().and_then(|p| p.YUV420CombineToYUV444).ok_or(ERROR_INTERNAL_ERROR)?;
+    let mut updated = Vec::new();
+    for (data, len, rects, n, ty) in streams {
+        if data.is_null() || len == 0 {
+            continue;
+        }
+        let rects = rects16(rects, n, w, h);
+        let Surface { h264, yuv, .. } = &mut *s;
+        let dec = h264.as_mut().expect("made above");
+        let pic = match dec.decode(std::slice::from_raw_parts(data, len as usize)) {
+            Ok(Some(p)) => p,
+            Ok(None) => continue,
+            // Skipped like GDI skips an undecodable update; the next one recovers.
+            Err(_) => return Err(ERROR_INTERNAL_ERROR),
+        };
+        // FreeRDP's alignment for the combine: width to 32 (but within the decoded
+        // stride), height to 16.
+        let aligned_w = w.div_ceil(32).saturating_mul(32).min(pic.strides[0]);
+        let aligned_h = h.div_ceil(16) * 16;
+        let mut src = [pic.planes[0].as_ptr(), pic.planes[1].as_ptr(), pic.planes[2].as_ptr()];
+        let plane = ystride * rows;
+        let base = yuv.as_mut_ptr();
+        let mut dst = [base, base.add(plane), base.add(2 * plane)];
+        let dst_step = [ystride as u32; 3];
+        for r in rects {
+            // Only what the decoded picture covers (a server may send a smaller one).
+            if (r.x + r.width) as u32 > pic.width || (r.y + r.height) as u32 > pic.height {
+                continue;
+            }
+            let roi = sys::RECTANGLE_16 { left: r.x as u16, top: r.y as u16, right: (r.x + r.width) as u16, bottom: (r.y + r.height) as u16 };
+            if combine(ty, src.as_mut_ptr(), pic.strides.as_ptr(), aligned_w, aligned_h, dst.as_mut_ptr(), dst_step.as_ptr(), &roi) == 0 {
+                updated.push(r);
+            }
+        }
+    }
+    Ok(updated)
 }
 
-/// AVC420 (Phase 1: FreeRDP decodes and converts to BGRA on the CPU).
-unsafe fn avc420(s: &mut Surface, cmd: &sys::RDPGFX_SURFACE_COMMAND) -> Result<Vec<Rect>, u32> {
-    let bs = cmd.extra as *const sys::RDPGFX_AVC420_BITMAP_STREAM;
-    if bs.is_null() {
-        return Err(ERROR_INTERNAL_ERROR);
-    }
-    let h = h264(s)?;
-    let (w, ht, stride) = (s.width, s.height, s.stride);
-    let meta = &(*bs).meta;
-    let rc = sys::avc420_decompress(h, (*bs).data, (*bs).length, s.staging().as_mut_ptr(), BGRA32, stride, w, ht, meta.regionRects, meta.numRegionRects);
-    if rc < 0 {
-        return Err(ERROR_INTERNAL_ERROR);
-    }
-    Ok(rects16(meta.regionRects, meta.numRegionRects, w, ht))
-}
-
-/// AVC444 and AVC444v2 (Phase 1: FreeRDP decodes, combines and converts on the CPU).
-unsafe fn avc444(s: &mut Surface, cmd: &sys::RDPGFX_SURFACE_COMMAND) -> Result<Vec<Rect>, u32> {
-    let bs = cmd.extra as *const sys::RDPGFX_AVC444_BITMAP_STREAM;
-    if bs.is_null() {
-        return Err(ERROR_INTERNAL_ERROR);
-    }
-    let h = h264(s)?;
-    let (w, ht, stride) = (s.width, s.height, s.stride);
-    let (a, b) = (&(*bs).bitstream[0], &(*bs).bitstream[1]);
-    let rc = sys::avc444_decompress(
-        h,
-        (*bs).LC,
-        a.meta.regionRects,
-        a.meta.numRegionRects,
-        a.data,
-        a.length,
-        b.meta.regionRects,
-        b.meta.numRegionRects,
-        b.data,
-        b.length,
-        s.staging().as_mut_ptr(),
-        BGRA32,
-        stride,
-        w,
-        ht,
-        cmd.codecId,
-    );
-    if rc < 0 {
-        return Err(ERROR_INTERNAL_ERROR);
-    }
-    let mut rects = rects16(a.meta.regionRects, a.meta.numRegionRects, w, ht);
-    rects.extend(rects16(b.meta.regionRects, b.meta.numRegionRects, w, ht));
-    Ok(rects)
+/// Stride and rows of each YUV 4:4:4 plane for a `w`×`h` surface, with room for the
+/// combine's writes just past a rectangle's edge.
+fn yuv_layout(w: u32, h: u32) -> (usize, usize) {
+    (w as usize + 32, h as usize + 16)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -788,7 +826,7 @@ mod tests {
 
     #[test]
     fn uploads_copy_the_rect_out_of_staging() {
-        let mut s = Surface { id: 3, width: 16, height: 16, mapped: (16, 16), staging: Vec::new(), stride: 16 * 4 + 16, h264: std::ptr::null_mut(), progressive: false };
+        let mut s = Surface { id: 3, width: 16, height: 16, mapped: (16, 16), staging: Vec::new(), stride: 16 * 4 + 16, h264: None, yuv: Vec::new(), progressive: false };
         let stride = s.stride as usize;
         let buf = s.staging();
         buf[stride * 2 + 4 * 4] = 7; // pixel (4, 2), blue

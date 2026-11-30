@@ -34,7 +34,7 @@ Multi-monitor fullscreen is next.
 | **M0: Foundation** | Cargo workspace, vendored FreeRDP build, `freerdp-sys` bindings, safe `freerdp` wrapper, `.rdp` parser/writer, monitor layout logic | ✅ Done |
 | **M1: First pixels** | Wayland window, NLA logon, EGL/GLES rendering (shm fallback), keyboard and mouse, server cursors, text clipboard, certificate and credential prompts, mstsc-style CLI | ✅ Done |
 | **M2: mstsc fullscreen** | One fullscreen surface per monitor, `multimon`/`span`/`selectedmonitors`, HiDPI and fractional scaling, hotplug through DISPLAYCONTROL, shortcut capture, connection bar with statistics overlay, `/l` | 🚧 In progress (`/l`, statistics overlay, connection bar, dynamic resolution, multi-monitor and span fullscreen, monitor hotplug and shortcut capture done; HiDPI and shortcut capture still need a bare-metal check) |
-| **M3: Acceleration** | VA-API zero-copy H.264 (AVC420/AVC444), GPU compositing, frame pacing, latency tuning, relative mouse | 🚧 In progress (GPU graphics pipeline done; next, H.264 color conversion in a shader) |
+| **M3: Acceleration** | VA-API zero-copy H.264 (AVC420/AVC444), GPU compositing, frame pacing, latency tuning, relative mouse | 🚧 In progress (GPU graphics pipeline and H.264 color conversion on the GPU done: video CPU 47% → 17%; next, GPU decode) |
 | **M4: Redirection** | PipeWire audio in/out, rich clipboard and file copy, drives, printers, smart cards, USB, cameras, touch and pen | ⏳ Planned |
 | **M5: Enterprise** | RD Gateway, Kerberos/KDC proxy, Entra ID (AAD) sign-in, RemoteApp, signed `.rdp` files, libsecret credential storage, auto-reconnect | ⏳ Planned |
 | **M6: App and packaging** | GTK4 connection dialog with mstsc's tabs, Save As `.rdp`, Flatpak, deb/rpm, CI | ⏳ Planned |
@@ -154,7 +154,7 @@ This project stands on the work of many others. Thank you to everyone who built 
 | [wayland-client](https://github.com/Smithay/wayland-rs), [wayland-backend](https://github.com/Smithay/wayland-rs), [wayland-protocols](https://github.com/Smithay/wayland-rs), [wayland-egl](https://github.com/Smithay/wayland-rs) | Wayland protocol bindings, viewporter, fractional scale, EGL windows | MIT |
 | [khronos-egl](https://github.com/timothee-haudebourg/khronos-egl) | EGL bindings | MIT OR Apache-2.0 |
 | [glow](https://github.com/grovesNL/glow) | OpenGL ES bindings | MIT OR Apache-2.0 OR Zlib |
-| [bindgen](https://github.com/rust-lang/rust-bindgen) | Generating the FreeRDP bindings | BSD-3-Clause |
+| [bindgen](https://github.com/rust-lang/rust-bindgen) | Generating the FreeRDP and FFmpeg bindings | BSD-3-Clause |
 | [cmake](https://github.com/rust-lang/cmake-rs), [pkg-config](https://github.com/rust-lang/pkg-config-rs) | Building and finding FreeRDP | MIT OR Apache-2.0 |
 | [libc](https://github.com/rust-lang/libc) | System calls (poll, pipes) | MIT OR Apache-2.0 |
 | [libloading](https://github.com/nagisa/rust_libloading) | Loading libEGL at run time | ISC |
@@ -171,7 +171,7 @@ milestones:
 
 - **Graphics and display:** Wayland, wayland-protocols, libxkbcommon, Mesa (EGL, GLES), libdrm,
   libva (VA-API)
-- **Video and audio:** FFmpeg (libavcodec, libavutil, libswscale, libswresample), Opus,
+- **Video and audio:** FFmpeg (libavcodec and libavutil, also used directly by `crates/media` for H.264 decoding; libswscale, libswresample), Opus,
   PipeWire, PulseAudio, ALSA
 - **Security:** OpenSSL, MIT Kerberos, pcsc-lite (smart cards), libfido2 and libcbor
 - **Devices:** libusb, CUPS, FUSE 3, libv4l
