@@ -150,7 +150,7 @@ Reviewed every change since the M1 review (stats hook, Display Control, system-F
   - `Microsoft::Windows::RDS::CoreInput`.
 
 ## Live test suite
-- Built (2026-11-30), see `docs/LIVE-TESTS.md`.
+- Built (2026-11-30), see `docs/LIVE-TESTS.md`. First dry run 2026-11-30 16:25: 4 passed, 1 skipped (E6, no pointer lock on WSLg). Results page: [rustytsc Live Tests](https://claude.ai/artifact/XwZLzX8HocWcmeC6AMbrbc).
   - `bash tests/live/run.sh` asks for the host, gateway and account once, probes the machine (`rustytsc-session --capabilities`) and asks which monitors to use.
   - It writes 53 cases' `.rdp` files from scratch (`tests/live/cases.toml`), runs each with its log checked automatically, and asks for a verdict.
   - Cases this machine can't run are skipped with the reason.

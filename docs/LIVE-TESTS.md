@@ -94,7 +94,8 @@ You can stop and resume (`run.sh --resume`), or rerun the failures only (`run.sh
 4. When it finishes:
    - read the local results, and commit and push the sanitised `docs/live-results/<YYYY-MM-DD_HHMM>` files;
    - summarise passes, failures and skips with their reasons, with log excerpts for the failures;
-   - update the results artifact (creating it on the first run), `docs/STATUS.md` ("Live test <date and time>") and the progress dashboard;
+   - update the results artifact, [rustytsc Live Tests](https://claude.ai/artifact/XwZLzX8HocWcmeC6AMbrbc): run `livetest export local/live-cases.json`, upload that file as an asset, and point `datasets/cases` at its new `/_blob/` URL with a new `updated`;
+   - update `docs/STATUS.md` ("Live test <date and time>") and the progress dashboard;
    - offer to open issues for the failures.
 
 ## Test catalogue
@@ -209,7 +210,8 @@ You can stop and resume (`run.sh --resume`), or rerun the failures only (`run.sh
    - read `docs/live-results/<stamp>.md` (sanitised) and, for failures, `local/livetest/logs/<id>.log`;
    - summarise passes, failures and skips with their reasons;
    - check the sanitised files hold no host or account (`grep` for what the logs show), then commit and push them;
-   - update the results artifact (create it on the first run, from the Dashboard type; link it below), `docs/STATUS.md` and the progress dashboard;
+   - update the results artifact, [rustytsc Live Tests](https://claude.ai/artifact/XwZLzX8HocWcmeC6AMbrbc): run `livetest export local/live-cases.json`, upload that file as an asset, and point `datasets/cases` at its new `/_blob/` URL with a new `updated`;
+   - update `docs/STATUS.md` ("Live test <date and time>") and the progress dashboard;
    - offer issues for the failures.
 5. Interrupted: `bash tests/live/run.sh --resume` continues with the verdicts so far (it asks for the host and credentials again).
 

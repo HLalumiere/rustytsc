@@ -78,6 +78,16 @@ fn main() {
                 1
             }
         },
+        Some("export") => match export(args.get(1).map(String::as_str).unwrap_or("local/live-cases.json")) {
+            Ok(n) => {
+                println!("{n} rows");
+                0
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        },
         Some("run") => match run(&args[1..]) {
             Ok(()) => 0,
             Err(e) => {
@@ -461,6 +471,33 @@ fn run(args: &[String]) -> Result<(), String> {
         run.stamp
     ));
     Ok(())
+}
+
+/// Every published (sanitised) run as one row per case, oldest run first, for the results
+/// artifact: `run`, `commit`, `case`, `area`, `title`, `status`, `reason`, `note`, `cpu`.
+fn export(out: &str) -> Result<usize, String> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(PUBLISHED)
+        .map_err(|e| format!("{PUBLISHED}: {e}"))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .collect();
+    files.sort();
+    let mut rows = Vec::new();
+    for f in files {
+        let run: Run = serde_json::from_str(&std::fs::read_to_string(&f).map_err(|e| e.to_string())?).map_err(|e| format!("{}: {e}", f.display()))?;
+        let when = run.stamp.replacen('_', " ", 1);
+        let when = if when.len() == 15 { format!("{}:{}", &when[..13], &when[13..]) } else { when };
+        for r in &run.results {
+            rows.push(serde_json::json!({
+                "run": when, "commit": run.commit, "case": r.id, "area": r.area, "title": r.title,
+                "status": r.status, "reason": r.reason.clone().unwrap_or_default(),
+                "note": r.note.clone().unwrap_or_default(), "cpu": r.cpu_percent,
+            }));
+        }
+    }
+    let n = rows.len();
+    std::fs::write(out, serde_json::to_string(&rows).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    Ok(n)
 }
 
 /// Write the verdicts so far (for `--resume`).
