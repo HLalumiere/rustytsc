@@ -25,8 +25,8 @@ mind, and please report bugs, especially security ones.
 
 ## Status
 
-Early development. **M0 to M3 are done; M4 (redirection) is next.**
-- **Today:** you can connect to a Windows host in a window or fullscreen, on one or several monitors, with GPU rendering and H.264 video, keyboard, mouse, cursors and the text clipboard.
+Early development. **M0 to M3 are done; M4 (redirection) is in progress.**
+- **Today:** you can connect to a Windows host in a window or fullscreen, on one or several monitors, with GPU rendering and H.264 video, keyboard, mouse and cursors, remote audio and the microphone, shared drives, and a clipboard for text, HTML, RTF, images and files.
 - **Still needed:** a few features are built but still need a check on a Linux desktop without WSL (see "To do").
 
 | Milestone | Scope | Status |
@@ -35,7 +35,7 @@ Early development. **M0 to M3 are done; M4 (redirection) is next.**
 | **M1: First pixels** | Wayland window, NLA logon, EGL/GLES rendering (shm fallback), keyboard and mouse, server cursors, text clipboard, certificate and credential prompts, mstsc-style CLI | ✅ Done |
 | **M2: mstsc fullscreen** | One fullscreen surface per monitor, `multimon`/`span`/`selectedmonitors`, HiDPI and fractional scaling, hotplug through DISPLAYCONTROL, shortcut capture, connection bar with statistics overlay, `/l` | ✅ Done (HiDPI and shortcut capture still need a bare-metal check) |
 | **M3: Acceleration** | GPU graphics pipeline, H.264 color conversion and decoding on the GPU, frame pacing, relative mouse | ✅ Done (video CPU 47% → 12%; zero-copy and relative mouse still need bare metal) |
-| **M4: Redirection** | PipeWire audio in/out, rich clipboard and file copy, drives, printers, smart cards, USB, cameras, touch and pen | 🚧 In progress |
+| **M4: Redirection** | Audio playback and microphone, rich clipboard and file copy, drives, printers, smart cards, USB, cameras, touch and pen | 🚧 In progress (audio, microphone, clipboard and drives done) |
 | **M5: Enterprise** | RD Gateway, Kerberos/KDC proxy, Entra ID (AAD) sign-in, RemoteApp, signed `.rdp` files, libsecret credential storage, auto-reconnect | ⏳ Planned |
 | **M6: App and packaging** | GTK4 connection dialog with mstsc's tabs, Save As `.rdp`, Flatpak, deb/rpm, CI | ⏳ Planned |
 
@@ -61,7 +61,7 @@ Everything here was tested live against a Windows 11 host on WSLg, unless it say
   - `/l` lists the monitor IDs.
 - **Windowed multi-monitor:** one remote monitor at a time, switched with Ctrl+Alt+PgUp/PgDn.
 - **Monitor hotplug:** plugging in, removing or changing a monitor updates the remote layout live.
-- **Statistics overlay (Ctrl+Alt+F12):** renderer, codec, decode path, queued frames, update and present rates, bitrate, round-trip time, desktop and window size.
+- **Statistics overlay (Ctrl+Alt+F12):** renderer, codec, decode path, queued frames, update and present rates, bitrate, round-trip time, audio (format, buffer, drift, underruns), desktop and window size.
 
 ### Rendering
 - **GPU presentation** through EGL/GLES, with one context shared by every window. There is a CPU (shm) fallback.
@@ -99,7 +99,7 @@ Everything here was tested live against a Windows 11 host on WSLg, unless it say
 ### Files and testing
 - **`.rdp` files:** reads and writes standard files (UTF-16 or UTF-8) and keeps settings it doesn't know.
 - **mstsc-compatible command line** (see below).
-- **Live test suite:** `bash tests/live/run.sh` runs about 50 cases against a real host. It skips, with the reason, what the machine can't do, and commits the results without host or account details.
+- **Live test suite:** `bash tests/live/run.sh` runs 64 cases against a real host. It skips, with the reason, what the machine can't do, and commits the results without host or account details.
 
 ## Features: to do
 
@@ -170,7 +170,7 @@ Credentials and certificate questions are asked in the terminal for now.
 |---|---|
 | `RUSTYTSC_RENDERER=shm` | Draw on the CPU instead of the GPU (FreeRDP's own drawing) |
 | `RUSTYTSC_AUDIO=freerdp` | Play remote audio through FreeRDP's own PulseAudio backend instead of ours (to compare) |
-| `RUSTYTSC_DEBUG=clip` | Log what the clipboard does: the formats each side offers, paste requests, and the data that arrives 
+| `RUSTYTSC_DEBUG=clip` | Log what the clipboard does: the formats each side offers, paste requests, and the data that arrives |
 | `RUSTYTSC_DECODER=software\|cuda\|vaapi` | Choose the H.264 decoder (default: the first of NVDEC, VA-API and software that works) |
 | `WLOG_LEVEL`, `WLOG_FILTER` | FreeRDP's log level and filter, e.g. `WLOG_FILTER=com.freerdp.channels.drdynvc.client:DEBUG` |
 | `RUSTYTSC_CREDENTIALS_FD` | Used by the live test runner: the first sign-in reads the account and password from this file descriptor |
@@ -233,6 +233,7 @@ This project stands on the work of many others. Thank you to everyone who built 
 | [zeroize](https://github.com/RustCrypto/utils) | Wiping passwords from memory | MIT OR Apache-2.0 |
 | [serde](https://serde.rs) and [serde_json](https://github.com/serde-rs/json) | Live test catalogue and results | MIT OR Apache-2.0 |
 | [toml](https://github.com/toml-rs/toml) | Live test catalogue | MIT OR Apache-2.0 |
+| [png](https://github.com/image-rs/image-png) | Clipboard images (PNG to and from Windows bitmaps) | MIT OR Apache-2.0 |
 
 These crates pull in further crates of their own; `Cargo.lock` has the complete list.
 
@@ -243,9 +244,9 @@ milestones:
 - **Graphics and display:** Wayland, wayland-protocols, libxkbcommon, Mesa (EGL, GLES), libdrm,
   libva (VA-API)
 - **Video and audio:** FFmpeg (libavcodec and libavutil, also used directly by `crates/media` for H.264 decoding; libswscale, libswresample), Opus,
-  PipeWire, PulseAudio, ALSA
+  PulseAudio (libpulse-simple, also used directly by `crates/audio` for playback), PipeWire, ALSA
 - **Security:** OpenSSL, MIT Kerberos, pcsc-lite (smart cards), libfido2 and libcbor
-- **Devices:** libusb, CUPS, FUSE 3, libv4l
+- **Devices:** libusb, CUPS, FUSE 3 (clipboard file copy), libv4l
 - **Drawing:** Cairo and Pango (connection bar and statistics overlay)
 - **UI and storage (M6):** GTK 4, libadwaita, libsecret
 - **Other:** uriparser, cJSON, json-c, zlib
