@@ -91,7 +91,7 @@ Everything here was tested live against a Windows 11 host on WSLg, unless it say
 - **Passwords** are asked in the terminal for now, and wiped from memory after use.
 
 ### Redirection
-- **Clipboard text** in both directions.
+- **Clipboard** in both directions: text, HTML (Windows' "HTML Format" ↔ `text/html`), RTF (↔ `text/rtf`) and images (PNG, and Windows bitmaps converted to and from PNG). The host's "Restrict clipboard transfer" policies decide which of these the server lets through.
 - **Audio playback**, on by default as in mstsc, through our own player: a jitter buffer (150 ms by default, `/audio-latency`), clock-drift correction of at most ±0.5%, fades instead of clicks when the buffer runs dry, and the server's volume. It plays through PulseAudio (WSLg, or PipeWire's PulseAudio service). The statistics overlay shows its format, buffer, drift and underruns.
 - **Microphone** (`audiocapturemode:i:1`; from an untrusted file only with `/allow:microphone`), through FreeRDP's audin channel and PulseAudio; the server picks the format (AAC on Windows 11).
 - **Drives** (`drivestoredirect`; from an untrusted file only with `/allow:drives`), in Linux terms: `*` shares your home folder and removable media as they appear (never `/`), Windows drive letters are skipped, and a Linux folder (`/data` or `name(/data)`) is shared if it exists. The session prints what it shares.
@@ -111,7 +111,7 @@ Everything here was tested live against a Windows 11 host on WSLg, unless it say
 ### Planned
 - **Transport:** reliable UDP, as mstsc uses ([#4](https://github.com/HLalumiere/rustytsc/issues/4)).
 - **Audio:** a native PipeWire output (playback goes through PulseAudio today, which PipeWire desktops also serve), and a choice of audio formats by link speed.
-- **Clipboard:** HTML, RTF, images and file copy.
+- **Clipboard:** file copy (FreeRDP's file-contents helper), and drag and drop.
 - **Devices:** printers (CUPS), smart cards, USB devices, serial ports, cameras and location.
 - **Touch and pen**, with pressure and tilt.
 - **RD Gateway:** HTTP, WebSocket and RPC, with its own credentials. The `/g:` switch exists but isn't tested yet.
@@ -170,6 +170,7 @@ Credentials and certificate questions are asked in the terminal for now.
 |---|---|
 | `RUSTYTSC_RENDERER=shm` | Draw on the CPU instead of the GPU (FreeRDP's own drawing) |
 | `RUSTYTSC_AUDIO=freerdp` | Play remote audio through FreeRDP's own PulseAudio backend instead of ours (to compare) |
+| `RUSTYTSC_DEBUG=clip` | Log what the clipboard does: the formats each side offers, paste requests, and the data that arrives 
 | `RUSTYTSC_DECODER=software\|cuda\|vaapi` | Choose the H.264 decoder (default: the first of NVDEC, VA-API and software that works) |
 | `WLOG_LEVEL`, `WLOG_FILTER` | FreeRDP's log level and filter, e.g. `WLOG_FILTER=com.freerdp.channels.drdynvc.client:DEBUG` |
 | `RUSTYTSC_CREDENTIALS_FD` | Used by the live test runner: the first sign-in reads the account and password from this file descriptor |

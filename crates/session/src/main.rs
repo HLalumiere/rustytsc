@@ -7,6 +7,7 @@
 pub(crate) mod app;
 mod bridge;
 mod cli;
+mod clipformat;
 mod cliptext;
 mod cursor;
 mod desktop;

@@ -1,19 +1,22 @@
-//! Text clipboard between the Wayland selection and the remote session.
+//! Clipboard between the Wayland selection and the remote session: text, HTML and
+//! images (see [`crate::clipformat`] for the conversions).
 //!
-//! * Local copy: when the selection changes to something with text, the server is
-//!   offered CF_UNICODETEXT. Its paste requests are answered by reading the selection
-//!   on a helper thread (the source app may take a while to write).
-//! * Remote copy: we become the selection owner, offering text MIME types. A local paste
-//!   fetches the text from the server once and serves it from a cache until the remote
-//!   clipboard changes again.
+//! * Local copy: when the selection changes, the server is offered what it holds (text
+//!   as CF_UNICODETEXT, HTML as "HTML Format", images as "PNG" and CF_DIB). Its paste
+//!   requests are answered by reading the selection on a helper thread (the source app
+//!   may take a while to write, and images convert there).
+//! * Remote copy: we become the selection owner, offering the MIME types of what the
+//!   server has. A local paste fetches that kind from the server once and serves it from
+//!   a cache until the remote clipboard changes again; one request is in flight at a
+//!   time (responses don't name their format), others wait their turn.
 //!
 //! Our own selection carries [`OWNER_MIME`] so its echo isn't mistaken for a local copy.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use freerdp::{ClipFormat, CF_OEMTEXT, CF_TEXT, CF_UNICODETEXT};
+use freerdp::ClipFormat;
 use smithay_client_toolkit::data_device_manager::{
     data_device::{DataDevice, DataDeviceHandler},
     data_offer::{DataOfferHandler, DragOffer, SelectionOffer},
@@ -26,7 +29,8 @@ use wayland_client::{Connection, QueueHandle};
 
 use super::App;
 use crate::bridge::{ClipEvent, Event};
-use crate::cliptext::{self, OWNER_MIME, TEXT_MIMES};
+use crate::clipformat::{self, Kind, Remote, MAX_DATA};
+use crate::cliptext::OWNER_MIME;
 use crate::pipe;
 
 /// Clipboard state on the Wayland thread.
@@ -38,18 +42,19 @@ pub struct Clip {
     source: Option<CopyPasteSource>,
     /// The channel is up (MonitorReady seen).
     ready: bool,
-    /// Text format the server offers (CF_UNICODETEXT preferred), if it offers text.
-    remote_format: Option<u32>,
-    /// Remote text already fetched for the current remote clipboard.
-    remote_text: Option<String>,
-    /// A data request to the server is outstanding.
-    requested: bool,
+    /// What the remote clipboard offers, one format per kind.
+    remote: Vec<Remote>,
+    /// Remote data already fetched (and converted) for the current remote clipboard;
+    /// `None` if the server failed it or it didn't convert.
+    cache: HashMap<Kind, Option<Vec<u8>>>,
+    /// The kind of the data request in flight to the server.
+    fetching: Option<Kind>,
     /// Local pastes waiting for the server's data.
-    waiting: Vec<WritePipe>,
-    /// The local selection and the MIME type to read it as, when it has text.
-    local: Option<(SelectionOffer, &'static str)>,
-    /// We last offered text to the server (so a cleared selection is worth reporting).
-    offered_text: bool,
+    waiting: Vec<(Kind, WritePipe)>,
+    /// The local selection and the MIME type to read each kind it holds as.
+    local: Option<(SelectionOffer, Vec<(Kind, &'static str)>)>,
+    /// We last offered the server something (so a cleared selection is worth reporting).
+    offered: bool,
     /// A helper thread is reading the local selection for the server.
     reading: bool,
     /// Server data requests that came in during that read, in order (`None`: answer
@@ -68,11 +73,6 @@ impl Clip {
     }
 }
 
-/// True for the Windows formats we can produce from text.
-fn is_text_format(f: u32) -> bool {
-    matches!(f, CF_UNICODETEXT | CF_TEXT | CF_OEMTEXT)
-}
-
 impl App {
     /// Handle a clipboard message from the session or a helper thread.
     pub(super) fn clip_event(&mut self, ev: ClipEvent) {
@@ -84,16 +84,10 @@ impl App {
             }
             ClipEvent::Formats(f) => self.on_remote_formats(&f),
             ClipEvent::Data { format, data } => self.on_remote_data(format, data),
+            ClipEvent::Converted { kind, data } => self.serve_remote(kind, data),
             ClipEvent::Request(format) => self.on_data_request(format),
-            ClipEvent::LocalText { format, text } => {
+            ClipEvent::LocalData(data) => {
                 self.clip.reading = false;
-                let data = text.map(|t| {
-                    if format == CF_UNICODETEXT {
-                        cliptext::to_unicode_text(&t)
-                    } else {
-                        cliptext::to_ansi_text(&t)
-                    }
-                });
                 if let Some(s) = &self.session {
                     s.clipboard_respond(data);
                 }
@@ -114,7 +108,8 @@ impl App {
     }
 
     /// Look at the current Wayland selection and tell the server what it offers. Our own
-    /// selection is ignored; a selection without text clears the remote clipboard (once).
+    /// selection is ignored; a selection with nothing we handle clears the remote
+    /// clipboard (once).
     fn offer_local(&mut self) {
         if !self.clip.ready {
             return;
@@ -124,90 +119,139 @@ impl App {
         if mimes.iter().any(|m| m == OWNER_MIME) {
             return;
         }
-        let text = cliptext::pick_mime(&mimes);
-        self.clip.local = offer.zip(text);
-        let formats = match text {
-            Some(_) => vec![ClipFormat { id: CF_UNICODETEXT, name: None }],
-            None if self.clip.offered_text => Vec::new(),
-            None => return,
-        };
-        self.clip.offered_text = text.is_some();
+        let kinds: Vec<(Kind, &'static str)> = Kind::ALL.into_iter().filter_map(|k| k.pick(&mimes).map(|m| (k, m))).collect();
+        let formats: Vec<ClipFormat> = clipformat::offer_for(&kinds.iter().map(|(k, _)| *k).collect::<Vec<_>>())
+            .into_iter()
+            .map(|(id, name)| ClipFormat { id, name: name.map(String::from) })
+            .collect();
+        let any = !kinds.is_empty();
+        debug(|| format!("local selection {mimes:?}; offering {kinds:?}"));
+        self.clip.local = offer.filter(|_| any).map(|o| (o, kinds));
+        if !any && !self.clip.offered {
+            return;
+        }
+        self.clip.offered = any;
         if let Some(s) = &self.session {
             s.clipboard_offer(formats);
         }
     }
 
-    /// Something was copied remotely: take the Wayland selection if it is text, else
-    /// give it up if we held it. Pending local pastes of the old content get nothing.
+    /// Something was copied remotely: take the Wayland selection if it holds anything we
+    /// handle, else give it up if we held it. Pending local pastes of the old content get
+    /// nothing.
     fn on_remote_formats(&mut self, formats: &[ClipFormat]) {
-        self.clip.remote_text = None;
-        self.clip.requested = false;
+        self.clip.cache.clear();
+        self.clip.fetching = None;
         self.clip.waiting.clear();
-        self.clip.offered_text = false;
-        let has = |id| formats.iter().any(|f| f.id == id);
-        self.clip.remote_format = [CF_UNICODETEXT, CF_TEXT, CF_OEMTEXT].into_iter().find(|&f| has(f));
+        self.clip.offered = false;
+        let list: Vec<(u32, Option<&str>)> = formats.iter().map(|f| (f.id, f.name.as_deref())).collect();
+        self.clip.remote = clipformat::remote_formats(&list);
+        debug(|| format!("remote offers {list:?}; using {:?}", self.clip.remote));
         let (Some(manager), Some(device)) = (&self.clip.manager, &self.clip.device) else { return };
-        if self.clip.remote_format.is_some() {
-            let mimes = TEXT_MIMES.iter().copied().chain([OWNER_MIME]);
-            let source = manager.create_copy_paste_source(&self.qh, mimes);
-            source.set_selection(device, self.last_serial);
-            self.clip.source = Some(source);
-        } else if self.clip.source.take().is_some() {
-            device.unset_selection(self.last_serial);
+        if self.clip.remote.is_empty() {
+            if self.clip.source.take().is_some() {
+                device.unset_selection(self.last_serial);
+            }
+            return;
+        }
+        let mimes: Vec<&str> = self.clip.remote.iter().flat_map(|r| r.kind().mimes().iter().copied()).chain([OWNER_MIME]).collect();
+        let source = manager.create_copy_paste_source(&self.qh, mimes);
+        source.set_selection(device, self.last_serial);
+        self.clip.source = Some(source);
+    }
+
+    /// The server's data for the request in flight. Text and HTML convert here; images
+    /// (a bitmap to PNG can take a moment) on a helper thread.
+    fn on_remote_data(&mut self, format: u32, data: Option<Vec<u8>>) {
+        let Some(kind) = self.clip.fetching else { return };
+        let Some(remote) = self.clip.remote.iter().copied().find(|r| r.kind() == kind && r.id() == format) else {
+            self.serve_remote(kind, None);
+            return;
+        };
+        match (remote, data, &self.tx) {
+            (Remote::Dib(_), Some(d), Some(tx)) => {
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    let data = remote.to_local(&d);
+                    let _ = tx.send(Event::Clip(ClipEvent::Converted { kind, data }));
+                });
+            }
+            (_, data, _) => self.serve_remote(kind, data.and_then(|d| remote.to_local(&d))),
         }
     }
 
-    /// The server's text arrived: cache it and serve every waiting paste.
-    fn on_remote_data(&mut self, format: u32, data: Option<Vec<u8>>) {
-        self.clip.requested = false;
-        let text = data.map(|d| match format {
-            CF_UNICODETEXT => cliptext::from_unicode_text(&d),
-            _ => cliptext::from_ansi_text(&d),
-        });
-        self.clip.remote_text = text.clone();
-        for fd in self.clip.waiting.drain(..) {
-            if let Some(t) = &text {
-                write_async(fd, t.clone());
+    /// Remote data of `kind` is ready: cache it, serve the pastes waiting for it, and
+    /// fetch the next kind someone waits for.
+    fn serve_remote(&mut self, kind: Kind, data: Option<Vec<u8>>) {
+        if self.clip.fetching != Some(kind) {
+            return; // the remote clipboard changed meanwhile
+        }
+        debug(|| format!("remote {kind:?} data: {}", data.as_ref().map_or("failed".to_string(), |d| format!("{} bytes", d.len()))));
+        self.clip.fetching = None;
+        let waiting = std::mem::take(&mut self.clip.waiting);
+        for (k, fd) in waiting {
+            if k != kind {
+                self.clip.waiting.push((k, fd));
+            } else if let Some(d) = &data {
+                write_async(fd, d.clone());
             }
         }
+        self.clip.cache.insert(kind, data);
+        self.fetch_next();
+    }
+
+    /// Ask the server for the first kind a paste waits for, unless a request is in flight.
+    fn fetch_next(&mut self) {
+        if self.clip.fetching.is_some() {
+            return;
+        }
+        let Some(&(kind, _)) = self.clip.waiting.first() else { return };
+        let Some(remote) = self.clip.remote.iter().copied().find(|r| r.kind() == kind) else {
+            self.clip.waiting.retain(|(k, _)| *k != kind);
+            return self.fetch_next();
+        };
+        if let Some(s) = &self.session {
+            if s.clipboard_request(remote.id()) {
+                self.clip.fetching = Some(kind);
+                return;
+            }
+        }
+        self.clip.waiting.retain(|(k, _)| *k != kind);
     }
 
     /// A local app pastes our (remote) selection.
     fn on_send_request(&mut self, mime: &str, fd: WritePipe) {
-        if mime == OWNER_MIME {
-            return;
-        }
-        if let Some(t) = &self.clip.remote_text {
-            write_async(fd, t.clone());
-            return;
-        }
-        let Some(format) = self.clip.remote_format else { return };
-        self.clip.waiting.push(fd);
-        if !self.clip.requested {
-            if let Some(s) = &self.session {
-                self.clip.requested = s.clipboard_request(format);
+        debug(|| format!("local paste asks for {mime}"));
+        let Some(kind) = Kind::of_mime(mime) else { return };
+        if let Some(cached) = self.clip.cache.get(&kind) {
+            if let Some(d) = cached {
+                write_async(fd, d.clone());
             }
+            return;
         }
+        self.clip.waiting.push((kind, fd));
+        self.fetch_next();
     }
 
-    /// The server pastes our local selection: read it on a helper thread, which posts
-    /// the text back as [`ClipEvent::LocalText`]. Only one read runs at a time and it
-    /// gives up after [`READ_TIMEOUT`], so a server spamming requests or a local app
-    /// that never writes can't pile up threads. A request during a read waits for it
-    /// (replies must keep the requests' order). Fails at once for non-text formats.
+    /// The server pastes our local selection in our format `format`: read the kind it
+    /// stands for on a helper thread, which converts it and posts it back as
+    /// [`ClipEvent::LocalData`]. Only one read runs at a time and it gives up after
+    /// [`READ_TIMEOUT`], so a server spamming requests or a local app that never writes
+    /// can't pile up threads. A request during a read waits for it (replies must keep the
+    /// requests' order). Fails at once for formats we didn't offer.
     fn on_data_request(&mut self, format: u32) {
+        debug(|| format!("server pastes format {format:#x}"));
         if self.clip.reading {
             let room = self.clip.queued.len() < MAX_QUEUED_REQUESTS;
             self.clip.queued.push_back(room.then_some(format));
             return;
         }
-        let pipe = match (&self.clip.local, &self.tx) {
-            (Some((offer, mime)), Some(_)) if is_text_format(format) => {
-                offer.receive(mime.to_string()).ok()
-            }
-            _ => None,
-        };
-        let (Some(mut pipe), Some(tx)) = (pipe, self.tx.clone()) else {
+        let read = clipformat::local_request(format).and_then(|(kind, convert)| {
+            let (offer, kinds) = self.clip.local.as_ref()?;
+            let mime = kinds.iter().find(|(k, _)| *k == kind)?.1;
+            Some((offer.receive(mime.to_string()).ok()?, convert))
+        });
+        let (Some((mut pipe, convert)), Some(tx)) = (read, self.tx.clone()) else {
             if let Some(s) = &self.session {
                 s.clipboard_respond(None);
             }
@@ -215,17 +259,23 @@ impl App {
         };
         self.clip.reading = true;
         std::thread::spawn(move || {
-            let text = pipe::read_all(&mut pipe, cliptext::MAX_TEXT, READ_TIMEOUT)
-                .ok()
-                .map(|b| String::from_utf8_lossy(&b).into_owned());
-            let _ = tx.send(Event::Clip(ClipEvent::LocalText { format, text }));
+            let data = pipe::read_all(&mut pipe, MAX_DATA, READ_TIMEOUT).ok().and_then(|b| convert(&b));
+            let _ = tx.send(Event::Clip(ClipEvent::LocalData(data)));
         });
+    }
+}
+
+/// With `RUSTYTSC_DEBUG=clip`, say what the clipboard does (format lists, requests).
+fn debug(msg: impl FnOnce() -> String) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var("RUSTYTSC_DEBUG").is_ok_and(|v| v.split(',').any(|p| p == "clip"))) {
+        eprintln!("clipboard: {}", crate::prompt::clean(&msg(), false));
     }
 }
 
 /// How long the source app gets to hand over the local selection.
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long a pasting app gets to take the remote text.
+/// How long a pasting app gets to take the remote data.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Most paste writes in flight; further pastes get nothing until one finishes.
 const MAX_WRITERS: usize = 8;
@@ -233,15 +283,15 @@ const MAX_WRITERS: usize = 8;
 /// Paste writes currently running.
 static WRITERS: AtomicUsize = AtomicUsize::new(0);
 
-/// Write `text` to a paste target on a helper thread (it may read slowly), then close
+/// Write `data` to a paste target on a helper thread (it may read slowly), then close
 /// it. Gives up after [`WRITE_TIMEOUT`]; beyond [`MAX_WRITERS`] the paste is dropped.
-fn write_async(mut fd: WritePipe, text: String) {
+fn write_async(mut fd: WritePipe, data: Vec<u8>) {
     if WRITERS.fetch_add(1, Ordering::AcqRel) >= MAX_WRITERS {
         WRITERS.fetch_sub(1, Ordering::AcqRel);
         return;
     }
     std::thread::spawn(move || {
-        let _ = pipe::write_all(&mut fd, text.as_bytes(), WRITE_TIMEOUT);
+        let _ = pipe::write_all(&mut fd, &data, WRITE_TIMEOUT);
         WRITERS.fetch_sub(1, Ordering::AcqRel);
     });
 }

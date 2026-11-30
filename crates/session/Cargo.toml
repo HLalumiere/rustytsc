@@ -24,6 +24,8 @@ rdpfile = { path = "../rdpfile" }
 layout = { path = "../layout" }
 media = { path = "../media" }
 audio = { path = "../audio" }
+# Clipboard images (PNG to and from Windows bitmaps).
+png = "0.17"
 zeroize.workspace = true
 smithay-client-toolkit = { version = "0.19", default-features = false, features = ["calloop", "xkbcommon"] }
 wayland-client = "0.31"

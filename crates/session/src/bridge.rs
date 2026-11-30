@@ -12,7 +12,7 @@ use freerdp::{
 };
 use smithay_client_toolkit::reexports::calloop::channel::Sender;
 
-use crate::cliptext::MAX_TEXT;
+use crate::clipformat::MAX_DATA;
 use crate::cursor::{CursorImage, CursorShape};
 use crate::desktop::Desktop;
 use crate::prompt;
@@ -45,7 +45,9 @@ pub enum ClipEvent {
     /// The server pastes our clipboard in this format.
     Request(u32),
     /// A helper thread finished reading the local selection for a `Request`.
-    LocalText { format: u32, text: Option<String> },
+    LocalData(Option<Vec<u8>>),
+    /// A helper thread converted remote data of this kind (`None`: it didn't convert).
+    Converted { kind: crate::clipformat::Kind, data: Option<Vec<u8>> },
 }
 
 /// State shared by the handler and the Wayland thread.
@@ -216,7 +218,7 @@ impl Handler for Bridge {
             ClipboardEvent::RemoteFormats(f) => ClipEvent::Formats(f.to_vec()),
             ClipboardEvent::RemoteData { format, data } => ClipEvent::Data {
                 format,
-                data: data.filter(|d| d.len() <= 2 * MAX_TEXT).map(<[u8]>::to_vec),
+                data: data.filter(|d| d.len() <= MAX_DATA).map(<[u8]>::to_vec),
             },
             ClipboardEvent::DataRequest { format } => ClipEvent::Request(format),
         };

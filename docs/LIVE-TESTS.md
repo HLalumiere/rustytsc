@@ -169,6 +169,8 @@ You can stop and resume (`run.sh --resume`), or rerun the failures only (`run.sh
 | F1 text both ways | `redirectclipboard:i:1`, `/allow:clipboard` | Copy local text to remote Notepad, and remote text to a local editor | Both arrive exactly (non-ASCII and emoji too) | | |
 | F2 large text | F1 setup | Copy about 1 MB of text each way | Arrives or is refused cleanly at the size limit; no hang | | |
 | F3 clipboard off | `redirectclipboard:i:1`, no `/allow` | Try to copy both ways | Nothing crosses | | |
+| F4 images both ways | F1 setup, `RUSTYTSC_DEBUG=clip` | Remote image to local (wl-paste -t image/png), local PNG into remote Paint | Both arrive whole, right colours and orientation | `remote Image data:`, `server pastes format 0xc0f1` | |
+| F5 rich text both ways | F1 setup, `RUSTYTSC_DEBUG=clip` | Word table to LibreOffice (RTF), local HTML into remote Word | Formatting survives (remote HTML only if the host policy allows HTML) | `remote Rtf data:`, `server pastes format 0xc0f0` | |
 
 ### G. Audio
 | Id | Setup | You do | Pass when | Auto | Requires |

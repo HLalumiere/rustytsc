@@ -215,3 +215,17 @@ Two logged sessions, WSLg, music and video with sound: one on the GPU pipeline, 
   - Windows letters and missing folders are skipped, with a note.
 - Verified live on WSLg: home, c, d, wsl and wslg are registered, and files copy both ways (live tests I1, I2).
 - **Fixed, audio off by default:** a file without `audiomode` got FreeRDP's default (no playback, the "fake" backend). mstsc's default is to play locally, and that is now our default too (live test G8).
+
+## M4 rich clipboard (2026-11-30)
+- **Text, HTML, RTF and images** cross both ways (crates/session/src/clipformat.rs, app/clip.rs):
+  - "HTML Format" ↔ `text/html`, converting the CF_HTML offset header;
+  - "Rich Text Format" ↔ `text/rtf`, passed through;
+  - images: "PNG" ↔ `image/png`, or CF_DIB/DIBV5 converted to and from PNG on a helper thread. A local image is offered as PNG and CF_DIB.
+  - One server request runs at a time; responses carry no format id, so they are checked against the request in flight. Data is capped at 64 MB, images at 64 megapixels.
+- **Verified live on WSLg:**
+  - remote RTF to local (52 KB, a Word table);
+  - remote PNG to local;
+  - local PNG and HTML pasted on the remote.
+- **Remote HTML never arrives from this host:** the server's list for a Word copy has RTF but no "HTML Format". That matches the "Restrict clipboard transfer from server to client" policy at its text, images and RTF level.
+- **`RUSTYTSC_DEBUG=clip`** logs the clipboard's format lists, requests and data sizes. Live tests F4 and F5 cover this.
+- **Next:** file copy through FreeRDP's file-contents helper.

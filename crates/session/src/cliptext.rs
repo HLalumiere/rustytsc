@@ -7,14 +7,6 @@ pub const TEXT_MIMES: [&str; 5] = ["text/plain;charset=utf-8", "UTF8_STRING", "t
 /// Marks a selection as our own (offered on behalf of the remote side).
 pub const OWNER_MIME: &str = "application/x-rustytsc-remote";
 
-/// Largest clipboard text moved in either direction (bytes of UTF-8).
-pub const MAX_TEXT: usize = 32 << 20;
-
-/// The best text MIME type in `mimes`, if any.
-pub fn pick_mime(mimes: &[String]) -> Option<&'static str> {
-    TEXT_MIMES.iter().copied().find(|t| mimes.iter().any(|m| m == t))
-}
-
 /// LF (or CRLF) line ends to CRLF.
 fn to_crlf(s: &str) -> String {
     s.replace("\r\n", "\n").replace('\n', "\r\n")
@@ -78,10 +70,4 @@ mod tests {
         assert_eq!(from_ansi_text(&[0xE9, b'\r', b'\n', b'x', 0, b'y']), "é\nx");
     }
 
-    #[test]
-    fn mime_preference() {
-        let m = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(pick_mime(&m(&["STRING", "text/plain;charset=utf-8"])), Some("text/plain;charset=utf-8"));
-        assert_eq!(pick_mime(&m(&["image/png"])), None);
-    }
 }

@@ -445,6 +445,28 @@ args = ["/w:1600", "/h:900"]
 steps = "Try copying both ways."
 pass = "Nothing crosses."
 
+[[case]]
+id = "F4"
+area = "clipboard"
+title = "Images both ways"
+rdp = { "redirectclipboard" = "i:1" }
+args = ["/allow:clipboard", "/w:1600", "/h:900"]
+env = { "RUSTYTSC_DEBUG" = "clip" }
+steps = "Copy an image on the remote (Win+Shift+S, or Copy image in a browser) and paste it locally (wl-paste -t image/png > /tmp/r.png, or an image editor). Then copy a local PNG (wl-copy -t image/png < some.png) and paste it into Paint on the remote."
+pass = "Both images arrive whole, with the right colours and orientation."
+require_log = ["remote Image data:", "server pastes format 0xc0f1"]
+
+[[case]]
+id = "F5"
+area = "clipboard"
+title = "Rich text both ways"
+rdp = { "redirectclipboard" = "i:1" }
+args = ["/allow:clipboard", "/w:1600", "/h:900"]
+env = { "RUSTYTSC_DEBUG" = "clip" }
+steps = "Copy a formatted table from Word on the remote and paste it into LibreOffice (or wl-paste -t text/rtf). Then copy HTML locally (wl-copy -t text/html '<b>bold</b> <i>italic</i>') and paste it into Word on the remote."
+pass = "The formatting survives both ways. (Remote HTML reaches us only if the host's \"Restrict clipboard transfer from server to client\" policy allows HTML; RTF comes through at its RTF level.)"
+require_log = ["remote Rtf data:", "server pastes format 0xc0f0"]
+
 # --- G. Audio ------------------------------------------------------------------------------
 
 [[case]]
