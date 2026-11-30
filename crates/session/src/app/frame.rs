@@ -100,15 +100,20 @@ impl App {
         }
     }
 
-    /// True if `e` is on one of the frame's surfaces (anything but the window's own
-    /// content surface and the bar); the frame then handles it: hover feedback and
-    /// cursors, button clicks, moving and resizing.
+    /// True if `e` is on one of the frame's surfaces (anything but our windows' own
+    /// content surfaces and the bar, while the frame is shown); the frame then handles
+    /// it: hover feedback and cursors, button clicks, moving and resizing.
     pub(super) fn frame_pointer(&mut self, e: &PointerEvent) -> bool {
-        let Some(win) = self.win.as_mut() else { return false };
-        if win.frame.is_none() || &e.surface == win.window.wl_surface() {
+        // The other monitors' windows (multi-monitor fullscreen) are content too; the
+        // main window keeps its hidden frame there, which must not take their input.
+        if self.extras.iter().any(|w| w.window.wl_surface() == &e.surface) {
             return false;
         }
-        let f = win.frame.as_mut().unwrap();
+        let Some(win) = self.win.as_mut() else { return false };
+        if &e.surface == win.window.wl_surface() {
+            return false;
+        }
+        let Some(f) = win.frame.as_mut().filter(|f| !f.is_hidden()) else { return false };
         let (x, y) = e.position;
         let mut cursor = None;
         let mut action = None;
