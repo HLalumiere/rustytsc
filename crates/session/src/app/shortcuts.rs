@@ -45,6 +45,11 @@ impl Shortcuts {
         }
     }
 
+    /// The compositor offers shortcut capture.
+    pub(super) fn available(&self) -> bool {
+        self.manager.is_some()
+    }
+
     /// Give the shortcuts back to the compositor.
     pub(super) fn release(&mut self) {
         if let Some((i, _)) = self.inhibitor.take() {

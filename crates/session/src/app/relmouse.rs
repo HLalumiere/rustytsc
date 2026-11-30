@@ -62,6 +62,11 @@ impl RelMouse {
         }
     }
 
+    /// The compositor offers both protocols.
+    pub(super) fn available(&self) -> bool {
+        self.available
+    }
+
     /// True while relative mode is on (asked for, even before the compositor confirms).
     pub(super) fn active(&self) -> bool {
         self.lock.is_some()

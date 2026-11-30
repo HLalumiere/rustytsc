@@ -55,6 +55,8 @@ pub struct Options {
     pub help: bool,
     /// `/l`: list the local monitors and their IDs, then exit.
     pub list: bool,
+    /// `--capabilities`: print what this machine offers (for the live test runner) and exit.
+    pub capabilities: bool,
 }
 
 /// Usage text printed for `/?` or a bad command line.
@@ -116,10 +118,11 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Options, String>
             ("trust-file", None) => o.trust_file = true,
             ("?" | "help", None) => o.help = true,
             ("l", None) => o.list = true,
+            ("capabilities", None) => o.capabilities = true,
             _ => return Err(format!("unknown option: {arg}")),
         }
     }
-    if o.help || o.list {
+    if o.help || o.list || o.capabilities {
         return Ok(o);
     }
     if o.width.is_some() != o.height.is_some() {

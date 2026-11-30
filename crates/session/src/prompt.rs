@@ -1,7 +1,7 @@
 //! Terminal prompts for credentials and certificates. They stand in until the launcher's
 //! GTK dialogs exist. Without a controlling terminal every prompt answers "cancel".
 
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 
 use freerdp::{AuthReason, AuthRequest, CertificateDecision, CertificateInfo, Credentials};
 use zeroize::Zeroize;
@@ -53,6 +53,12 @@ pub fn line(label: &str, echo: bool) -> Option<String> {
 /// Ask for credentials, pre-filled from the request. `DOMAIN\user` splits into domain
 /// and user; `user@realm` is passed whole. `None` if the user gives no password.
 pub fn credentials(req: &AuthRequest) -> Option<Credentials> {
+    let pin = matches!(req.reason, AuthReason::SmartcardPin | AuthReason::FidoPin);
+    if !pin {
+        if let Some(c) = from_runner() {
+            return Some(c);
+        }
+    }
     let what = match req.reason {
         AuthReason::Gateway => "gateway",
         AuthReason::SmartcardPin => "smart card",
@@ -66,7 +72,6 @@ pub fn credentials(req: &AuthRequest) -> Option<Credentials> {
         (Some(d), Some(u)) if !d.is_empty() => Some(format!("{d}\\{u}")),
         (_, u) => u.clone(),
     };
-    let pin = matches!(req.reason, AuthReason::SmartcardPin | AuthReason::FidoPin);
     let user = if pin {
         current
     } else {
@@ -80,6 +85,44 @@ pub fn credentials(req: &AuthRequest) -> Option<Credentials> {
     let (domain, username) = match user.as_deref().and_then(|u| u.split_once('\\')) {
         Some((d, u)) => (Some(d.to_string()), Some(u.to_string())),
         None => (req.domain.clone().filter(|_| user == req.username), user),
+    };
+    Some(Credentials { username, domain, password: Some(password) })
+}
+
+/// The live test runner's credentials (`tests/live/run.sh`): with
+/// `RUSTYTSC_CREDENTIALS_FD=N`, the first sign-in reads `DOMAIN\user` and the password
+/// (one line each) from descriptor N, a pipe the runner fills from a shell builtin, so
+/// they appear in no command line, environment value or file. Used once; later requests
+/// (a rejected password) prompt as usual.
+fn from_runner() -> Option<Credentials> {
+    use std::os::fd::FromRawFd;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static USED: AtomicBool = AtomicBool::new(false);
+    let fd: i32 = std::env::var("RUSTYTSC_CREDENTIALS_FD").ok()?.parse().ok().filter(|&fd| fd > 2)?;
+    if USED.swap(true, Ordering::SeqCst) {
+        return None;
+    }
+    // Safety: the descriptor is ours to consume (the runner opened it for us); it is read
+    // once and closed when the File drops.
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    read_credentials(std::io::BufReader::new(file).take(4096))
+}
+
+/// `DOMAIN\user` (or `user`, or `user@realm`) and the password, one line each.
+fn read_credentials(mut r: impl BufRead) -> Option<Credentials> {
+    let mut user = String::new();
+    let mut password = String::new();
+    let ok = r.read_line(&mut user).is_ok() && r.read_line(&mut password).is_ok();
+    let user = user.trim_end_matches(['\r', '\n']).to_string();
+    let len = password.trim_end_matches(['\r', '\n']).len();
+    password.truncate(len);
+    if !ok || user.is_empty() || password.is_empty() {
+        password.zeroize();
+        return None;
+    }
+    let (domain, username) = match user.split_once('\\') {
+        Some((d, u)) => (Some(d.to_string()), Some(u.to_string())),
+        None => (None, Some(user)),
     };
     Some(Credentials { username, domain, password: Some(password) })
 }
@@ -112,7 +155,17 @@ pub fn certificate(cert: &CertificateInfo, allow_store: bool) -> CertificateDeci
 
 #[cfg(test)]
 mod tests {
-    use super::clean;
+    use super::{clean, read_credentials};
+
+    #[test]
+    fn runner_credentials_split_domain_and_need_a_password() {
+        let c = read_credentials(&b"CORP\\alice\nsecret\n"[..]).unwrap();
+        assert_eq!((c.domain.as_deref(), c.username.as_deref(), c.password.as_deref()), (Some("CORP"), Some("alice"), Some("secret")));
+        let c = read_credentials(&b"bob@realm\r\npw"[..]).unwrap();
+        assert_eq!((c.domain.as_deref(), c.username.as_deref(), c.password.as_deref()), (None, Some("bob@realm"), Some("pw")));
+        assert!(read_credentials(&b"alice\n\n"[..]).is_none());
+        assert!(read_credentials(&b""[..]).is_none());
+    }
 
     #[test]
     fn clean_defuses_escapes_and_bidi() {

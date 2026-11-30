@@ -65,6 +65,7 @@ mod frame;
 pub mod multi;
 mod overlay;
 mod resize;
+mod caps;
 mod relmouse;
 mod shortcuts;
 

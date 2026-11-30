@@ -81,6 +81,12 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
         print!("{}", outputs::listing(&app.outputs()));
         return Ok(ExitCode::SUCCESS);
     }
+    if opts.capabilities {
+        for (name, ok, why) in app.capabilities() {
+            println!("capability {name}: {} ({why})", if ok { "yes" } else { "no" });
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
 
     let fullscreen = opts.fullscreen || (opts.width.is_none() && cfg.display.screen_mode == ScreenMode::Fullscreen);
     let (width, height) = desktop_size(&opts, &cfg, fullscreen, app.output_pixels());
