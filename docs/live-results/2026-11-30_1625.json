@@ -1,0 +1,226 @@
+{
+  "stamp": "2026-11-30_1625",
+  "commit": "3598a8a",
+  "capabilities": [
+    [
+      "gpu",
+      true,
+      "EGL/GLES on D3D12 (NVIDIA GeForce RTX 4070 Ti)"
+    ],
+    [
+      "decode-cuda",
+      true,
+      "GPU (NVDEC/CUDA)"
+    ],
+    [
+      "decode-vaapi",
+      false,
+      "GPU (VA-API): no device (Generic error in an external library)"
+    ],
+    [
+      "shortcut-inhibit",
+      false,
+      "the compositor lacks zwp_keyboard_shortcuts_inhibit_manager_v1"
+    ],
+    [
+      "pointer-lock",
+      false,
+      "WSLg accepts pointer locks but never applies them"
+    ],
+    [
+      "fractional-scale",
+      false,
+      "the compositor lacks wp_fractional_scale_manager_v1"
+    ],
+    [
+      "monitors",
+      true,
+      "3 monitor(s)"
+    ],
+    [
+      "bare-metal",
+      false,
+      "running under WSL (WSLg)"
+    ],
+    [
+      "gpu-decode",
+      true,
+      "NVDEC or VA-API"
+    ],
+    [
+      "release-build",
+      true,
+      "built"
+    ],
+    [
+      "system-freerdp",
+      true,
+      "the --features system build is there"
+    ],
+    [
+      "gateway",
+      false,
+      "no gateway entered"
+    ],
+    [
+      "monitors2",
+      true,
+      "2 monitor(s) selected"
+    ],
+    [
+      "monitors3",
+      false,
+      "2 monitor(s) selected"
+    ],
+    [
+      "not-built",
+      false,
+      "not built yet"
+    ]
+  ],
+  "monitors": [
+    "0: 2560x1440 at 640,0 (logical 2560x1440, scale 1.00) primary rdp-0",
+    "1: 1920x1080 at 3200,174 (logical 1920x1080, scale 1.00) rdp-4"
+  ],
+  "results": [
+    {
+      "id": "A1",
+      "area": "connection",
+      "title": "Basic connection",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"rendering with EGL/GLES\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"graphics: GPU pipeline\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 46,
+      "cpu_percent": null
+    },
+    {
+      "id": "C2",
+      "area": "multimon",
+      "title": "Multi-monitor fullscreen",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"multi-monitor across\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 99,
+      "cpu_percent": null
+    },
+    {
+      "id": "D2",
+      "area": "graphics",
+      "title": "AVC444 video, GPU decoding",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log lacks \"decoding in software\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 74,
+      "cpu_percent": null
+    },
+    {
+      "id": "E6",
+      "area": "input",
+      "title": "Relative mouse mode",
+      "status": "skip",
+      "reason": "needs pointer-lock (WSLg accepts pointer locks but never applies them)",
+      "note": null,
+      "checks": [],
+      "seconds": 0,
+      "cpu_percent": null
+    },
+    {
+      "id": "F1",
+      "area": "clipboard",
+      "title": "Text both ways",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 69,
+      "cpu_percent": null
+    }
+  ]
+}

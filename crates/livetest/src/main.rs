@@ -175,7 +175,7 @@ fn capabilities(monitors: usize, gateway: bool) -> Result<Vec<(String, bool, Str
             let rest = l.strip_prefix("capability ")?;
             let (name, rest) = rest.split_once(": ")?;
             let (yes, why) = rest.split_once(' ').unwrap_or((rest, ""));
-            Some((name.to_string(), yes == "yes", why.trim_matches(['(', ')']).to_string()))
+            Some((name.to_string(), yes == "yes", why.strip_prefix('(').and_then(|w| w.strip_suffix(')')).unwrap_or(why).to_string()))
         })
         .collect();
     let has = |name: &str| caps.iter().any(|(n, ok, _)| n == name && *ok);
