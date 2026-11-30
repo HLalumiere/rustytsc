@@ -1,0 +1,204 @@
+//! Our own rdpsnd playback device. FreeRDP's rdpsnd channel still negotiates formats,
+//! decodes them (AAC, MP3, ...) into PCM and answers the server; the device it plays
+//! through is ours, named `rustytsc`, and hands the PCM to the handler's
+//! [`AudioOutput`] (the session's jitter buffer and player).
+//!
+//! FreeRDP finds devices by name through its add-in provider; [`install`] puts ours in
+//! front of FreeRDP's static table (every other lookup goes through unchanged) and asks
+//! for `rdpsnd` with `sys:rustytsc`.
+
+use std::ffi::{c_char, CStr};
+
+use crate::session::{guard, state};
+use crate::sys;
+
+/// The device name rdpsnd is asked for.
+const DEVICE: &CStr = c"rustytsc";
+const WAVE_FORMAT_PCM: u16 = 1;
+const OK: u32 = 0;
+const ERROR_INTERNAL_ERROR: u32 = 1359;
+
+/// Where decoded remote audio goes (rdpsnd's thread).
+pub trait AudioOutput: Send {
+    /// Start (or restart) playback of 16-bit PCM at `rate` with `channels`.
+    fn open(&mut self, rate: u32, channels: u16) -> bool;
+    /// Queue interleaved samples; returns milliseconds until they are heard.
+    fn play(&mut self, samples: &[i16]) -> u32;
+    /// The server's volume, 0..=0xFFFF per side.
+    fn set_volume(&mut self, left: u16, right: u16);
+    /// The server stopped playing.
+    fn close(&mut self);
+}
+
+/// The device as rdpsnd sees it: FreeRDP's struct first, so its pointer is ours.
+#[repr(C)]
+struct Device {
+    base: sys::rdpsndDevicePlugin,
+    output: Box<dyn AudioOutput>,
+    /// The format playing (rate, channels), if open.
+    open: Option<(u32, u16)>,
+    volume: u32,
+}
+
+/// Before the channels load (pre-connect): with playback on, have rdpsnd (static and
+/// dynamic) play through our device with a `latency` of `target_ms`, unless the settings
+/// already name rdpsnd's arguments. Returns false if FreeRDP refuses.
+///
+/// # Safety
+/// `settings` must be the live settings of a context being connected.
+pub(crate) unsafe fn install(settings: *mut sys::rdpSettings, target_ms: u32) -> bool {
+    use sys::FreeRDP_Settings_Keys_Bool as B;
+    if sys::freerdp_settings_get_bool(settings, B::FreeRDP_AudioPlayback) == 0 {
+        return true;
+    }
+    sys::freerdp_register_addin_provider(Some(provider), 0);
+    let latency = std::ffi::CString::new(format!("latency:{target_ms}")).expect("no NUL");
+    let args = [c"rdpsnd".as_ptr(), c"sys:rustytsc".as_ptr(), latency.as_ptr()];
+    // Each adds only if no rdpsnd entry exists yet (so a user's own arguments win).
+    sys::freerdp_client_add_static_channel(settings, args.len(), args.as_ptr()) != 0
+        && sys::freerdp_client_add_dynamic_channel(settings, args.len(), args.as_ptr()) != 0
+}
+
+/// FreeRDP's add-in lookup with our rdpsnd device in front.
+unsafe extern "C" fn provider(name: *const c_char, subsystem: *const c_char, ty: *const c_char, flags: u32) -> sys::PVIRTUALCHANNELENTRY {
+    let is = |p: *const c_char, s: &CStr| !p.is_null() && CStr::from_ptr(p) == s;
+    if is(name, c"rdpsnd") && is(subsystem, DEVICE) {
+        // FreeRDP casts the generic entry back to the rdpsnd device entry type.
+        let entry: unsafe extern "C" fn(sys::PFREERDP_RDPSND_DEVICE_ENTRY_POINTS) -> u32 = device_entry;
+        return std::mem::transmute::<_, sys::PVIRTUALCHANNELENTRY>(Some(entry));
+    }
+    sys::freerdp_channels_load_static_addin_entry(name, subsystem, ty, flags)
+}
+
+/// rdpsnd loads the device: make one around the handler's output and register it.
+unsafe extern "C" fn device_entry(ep: sys::PFREERDP_RDPSND_DEVICE_ENTRY_POINTS) -> u32 {
+    guard(ERROR_INTERNAL_ERROR, || {
+        let Some(ep) = ep.as_ref() else { return ERROR_INTERNAL_ERROR };
+        let (Some(register), false) = (ep.pRegisterRdpsndDevice, ep.rdpsnd.is_null()) else { return ERROR_INTERNAL_ERROR };
+        let ctx = sys::freerdp_rdpsnd_get_context(ep.rdpsnd);
+        if ctx.is_null() {
+            return ERROR_INTERNAL_ERROR;
+        }
+        let Some(output) = state(ctx).handler().audio_output() else { return ERROR_INTERNAL_ERROR };
+        let mut base: sys::rdpsndDevicePlugin = std::mem::zeroed();
+        base.FormatSupported = Some(format_supported);
+        base.Open = Some(open);
+        base.GetVolume = Some(get_volume);
+        base.SetVolume = Some(set_volume);
+        base.PlayEx = Some(play_ex);
+        base.Close = Some(close);
+        base.Free = Some(free);
+        let dev = Box::into_raw(Box::new(Device { base, output, open: None, volume: u32::MAX }));
+        // rdpsnd owns it from here and calls Free.
+        register(ep.rdpsnd, dev.cast());
+        OK
+    })
+}
+
+unsafe fn device<'a>(d: *mut sys::rdpsndDevicePlugin) -> Option<&'a mut Device> {
+    (d as *mut Device).as_mut()
+}
+
+/// 16-bit PCM plays as is; anything else FreeRDP decodes to 16-bit PCM for us.
+fn is_pcm16(f: &sys::AUDIO_FORMAT) -> bool {
+    f.wFormatTag == WAVE_FORMAT_PCM && f.wBitsPerSample == 16 && (1..=8).contains(&f.nChannels) && (1..=384_000).contains(&f.nSamplesPerSec)
+}
+
+unsafe extern "C" fn format_supported(_d: *mut sys::rdpsndDevicePlugin, f: *const sys::AUDIO_FORMAT) -> sys::BOOL {
+    f.as_ref().is_some_and(is_pcm16) as sys::BOOL
+}
+
+/// Open for `f`'s rate and channels (PCM after decoding), unless already open for them.
+unsafe fn ensure_open(dev: &mut Device, f: &sys::AUDIO_FORMAT) -> bool {
+    let want = (f.nSamplesPerSec, f.nChannels);
+    if dev.open == Some(want) {
+        return true;
+    }
+    if want.0 == 0 || want.1 == 0 || want.1 > 8 {
+        return false;
+    }
+    let ok = dev.output.open(want.0, want.1);
+    dev.open = ok.then_some(want);
+    if ok && dev.volume != u32::MAX {
+        dev.output.set_volume(dev.volume as u16, (dev.volume >> 16) as u16);
+    }
+    ok
+}
+
+unsafe extern "C" fn open(d: *mut sys::rdpsndDevicePlugin, f: *const sys::AUDIO_FORMAT, _latency: u32) -> sys::BOOL {
+    guard(0, || match (device(d), f.as_ref()) {
+        (Some(dev), Some(f)) => ensure_open(dev, f) as sys::BOOL,
+        _ => 0,
+    })
+}
+
+unsafe extern "C" fn play_ex(d: *mut sys::rdpsndDevicePlugin, f: *const sys::AUDIO_FORMAT, data: *const u8, size: usize) -> u32 {
+    guard(0, || {
+        let (Some(dev), Some(f)) = (device(d), f.as_ref()) else { return 0 };
+        if data.is_null() || size < 2 || !ensure_open(dev, f) {
+            return 0;
+        }
+        // 16-bit little-endian samples; copied out, since FreeRDP's buffer needn't be
+        // aligned for i16.
+        let bytes = std::slice::from_raw_parts(data, size);
+        let samples: Vec<i16> = bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+        dev.output.play(&samples)
+    })
+}
+
+unsafe extern "C" fn get_volume(d: *mut sys::rdpsndDevicePlugin) -> u32 {
+    device(d).map_or(u32::MAX, |dev| dev.volume)
+}
+
+unsafe extern "C" fn set_volume(d: *mut sys::rdpsndDevicePlugin, value: u32) -> sys::BOOL {
+    guard(0, || {
+        let Some(dev) = device(d) else { return 0 };
+        dev.volume = value;
+        if dev.open.is_some() {
+            dev.output.set_volume(value as u16, (value >> 16) as u16);
+        }
+        1
+    })
+}
+
+unsafe extern "C" fn close(d: *mut sys::rdpsndDevicePlugin) {
+    guard((), || {
+        if let Some(dev) = device(d) {
+            dev.output.close();
+            dev.open = None;
+        }
+    })
+}
+
+unsafe extern "C" fn free(d: *mut sys::rdpsndDevicePlugin) {
+    guard((), || {
+        if !d.is_null() {
+            drop(Box::from_raw(d as *mut Device));
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_struct_starts_with_freerdps() {
+        assert_eq!(std::mem::offset_of!(Device, base), 0);
+    }
+
+    #[test]
+    fn only_16_bit_pcm_plays_undecoded() {
+        let mut f: sys::AUDIO_FORMAT = unsafe { std::mem::zeroed() };
+        f.wFormatTag = WAVE_FORMAT_PCM;
+        f.wBitsPerSample = 16;
+        f.nChannels = 2;
+        f.nSamplesPerSec = 48_000;
+        assert!(is_pcm16(&f));
+        f.wBitsPerSample = 8;
+        assert!(!is_pcm16(&f));
+        f.wBitsPerSample = 16;
+        f.wFormatTag = 0x1610; // AAC: FreeRDP decodes it first
+        assert!(!is_pcm16(&f));
+    }
+}

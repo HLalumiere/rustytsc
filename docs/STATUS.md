@@ -200,3 +200,7 @@ Two logged sessions, WSLg, music and video with sound: one on the GPU pipeline, 
 - **Format renegotiation:** the server renegotiates formats when a new stream starts, which leaves a 2 s gap.
 - **What the log can't show:** FreeRDP doesn't log PulseAudio underflows. So the remaining skip, which fits the 100 ms buffer on WSLg's two audio hops, can only be measured by our own playback device (M4 step 2), which counts underruns.
 - **WSLg has no PipeWire daemon**, only a PulseAudio server at `/mnt/wslg/PulseServer`. Our device therefore needs its PulseAudio backend for WSLg and PipeWire for bare metal. The development libraries for both are installed (`libpipewire-0.3` 1.0.5, `libpulse` 16.1).
+- **Our own playback device (2026-11-30):**
+  - FreeRDP loads it (`Loaded rustytsc backend for rdpsnd`), and live playback sounds good: AAC decoded to 44.1 kHz stereo, a 150 ms buffer, 1,830 blocks, no overruns or dropped blocks.
+  - Still to check: G5 (10 minutes, underruns stay at 0, drift within ±0.5%) and bare-metal PipeWire.
+  - Left in M4 audio: format preference (plan step 7) and microphone input.

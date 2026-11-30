@@ -105,6 +105,17 @@ impl Player {
         b.fill_ms() + self.shared.stats.device_ms.load(Ordering::Relaxed)
     }
 
+    /// The server closed the stream: what is queued plays out, and the silence after it
+    /// isn't an underrun.
+    pub fn end(&self) {
+        self.shared.buffer.lock().unwrap_or_else(PoisonError::into_inner).end();
+    }
+
+    /// The format this player was opened for.
+    pub fn config(&self) -> Config {
+        self.shared.buffer.lock().unwrap_or_else(PoisonError::into_inner).config()
+    }
+
     /// The server's volume: `left` and `right`, 0..=0xFFFF.
     pub fn set_volume(&self, left: u16, right: u16) {
         self.shared.volume.store(u32::from(left) | (u32::from(right) << 16), Ordering::Relaxed);

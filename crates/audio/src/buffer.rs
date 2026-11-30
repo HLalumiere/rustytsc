@@ -57,12 +57,20 @@ pub struct Buffer {
     /// Smoothed fill error (fill / target - 1).
     err: f64,
     counters: Counters,
+    /// The server closed the stream: running dry is then its end, not an underrun.
+    ended: bool,
+    /// Frames played since the last push, while priming (a sound shorter than the target
+    /// starts once this reaches the target).
+    idle: usize,
+    /// Ran dry this many frames ago and not refilled yet (an underrun if audio resumes
+    /// within a second and the stream was not closed).
+    dry: Option<usize>,
 }
 
 impl Buffer {
     pub fn new(cfg: Config) -> Self {
         assert!(cfg.rate > 0 && cfg.channels > 0, "audio format");
-        Self { cfg, q: VecDeque::new(), state: State::Priming, pos: 1.0, ratio: 1.0, err: 0.0, counters: Counters::default() }
+        Self { cfg, q: VecDeque::new(), state: State::Priming, pos: 1.0, ratio: 1.0, err: 0.0, counters: Counters::default(), ended: false, idle: 0, dry: None }
     }
 
     pub fn config(&self) -> Config {
@@ -118,6 +126,13 @@ impl Buffer {
     /// Add samples (interleaved; a trailing partial frame is ignored).
     pub fn push(&mut self, samples: &[i16]) {
         let whole = samples.len() - samples.len() % self.ch();
+        if let Some(ago) = self.dry.take() {
+            if !self.ended && ago < self.cfg.rate as usize {
+                self.counters.underruns += 1;
+            }
+        }
+        self.ended = false;
+        self.idle = 0;
         self.q.extend(&samples[..whole]);
         if self.frames() > self.max_frames() {
             // Back to the target, from the oldest end.
@@ -125,6 +140,12 @@ impl Buffer {
             self.q.drain(..drop.min(self.q.len()));
             self.counters.overflows += 1;
         }
+    }
+
+    /// The stream ended (the server closed it): play out what is left, and don't count
+    /// running dry afterwards as an underrun.
+    pub fn end(&mut self) {
+        self.ended = true;
     }
 
     /// Drop everything and prime again (the server stopped or changed format).
@@ -139,7 +160,12 @@ impl Buffer {
         let ch = self.ch();
         let frames = out.len() / ch;
         if self.state == State::Priming {
-            if self.frames() < self.target_frames() {
+            self.idle += frames;
+            if let Some(ago) = &mut self.dry {
+                *ago += frames;
+            }
+            let short_sound = self.frames() > 0 && self.idle >= self.target_frames();
+            if self.frames() < self.target_frames() && !short_sound {
                 out.fill(0);
                 return;
             }
@@ -197,12 +223,13 @@ impl Buffer {
             }
         }
         out[at * ch..].fill(0);
-        self.counters.underruns += 1;
-        // Keep what is left (fewer than three frames): it plays after priming.
-        let behind = (self.pos.floor() as usize).min(self.q.len() / ch) * ch;
-        self.q.drain(..behind);
+        // Counted when audio comes back soon (see `push`): a sound that simply ended
+        // is no underrun. The few frames left (fewer than three) are dropped.
+        self.dry = Some(0);
+        self.q.clear();
         self.state = State::Priming;
         self.pos = 1.0;
+        self.idle = 0;
     }
 
     /// Adjust the playback rate from the fill level, once per pull of `frames`. The
@@ -257,12 +284,48 @@ mod tests {
         b.push(&vec![10_000; 2 * 100]);
         let mut out = vec![0i16; 2 * 150];
         b.pull(&mut out);
-        assert_eq!(b.counters().underruns, 1);
         assert!(!b.is_playing());
         // Faded towards the end of what was played, silent after it.
         let last_played = out.iter().rposition(|&s| s != 0).unwrap();
         assert!(out[last_played].abs() < 10_000 / 2, "{}", out[last_played]);
         assert!(out[2 * 100..].iter().all(|&s| s == 0));
+        // Audio coming back within a second: that was an underrun.
+        assert_eq!(b.counters().underruns, 0);
+        b.pull(&mut out);
+        b.push(&[1, 1]);
+        assert_eq!(b.counters().underruns, 1);
+    }
+
+    #[test]
+    fn the_end_of_a_sound_is_no_underrun() {
+        // Closed by the server, or quiet for over a second, then a new sound.
+        let mut b = Buffer::new(cfg());
+        let mut out = vec![0i16; 2 * 150];
+        b.push(&vec![5; 2 * 100]);
+        b.end();
+        b.pull(&mut out);
+        b.push(&[1, 1]);
+        let mut b2 = Buffer::new(cfg());
+        b2.push(&vec![5; 2 * 100]);
+        b2.pull(&mut out);
+        for _ in 0..8 {
+            b2.pull(&mut out); // 1.2 s of silence
+        }
+        b2.push(&[1, 1]);
+        assert_eq!((b.counters().underruns, b2.counters().underruns), (0, 0));
+    }
+
+    #[test]
+    fn a_sound_shorter_than_the_target_still_plays() {
+        let mut b = Buffer::new(cfg());
+        b.push(&vec![7_000; 2 * 30]); // 30 ms, target 100 ms
+        let mut out = vec![0i16; 2 * 50];
+        let mut heard = false;
+        for _ in 0..4 {
+            b.pull(&mut out);
+            heard |= out.iter().any(|&s| s > 3_000);
+        }
+        assert!(heard);
     }
 
     #[test]

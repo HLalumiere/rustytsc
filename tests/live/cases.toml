@@ -454,8 +454,9 @@ title = "Audio playback"
 rdp = { "audiomode" = "i:0" }
 args = ["/w:1600", "/h:900"]
 steps = "Play sound on the remote."
-pass = "You hear it (crackling is known, issue #1: note it, don't fail on it until M4)."
-require_log = ["Loaded pulse backend"]
+pass = "You hear it, without crackle, in step with any video. The overlay (Ctrl+Alt+F12) Audio line shows the format, a buffer near 150 ms and 0 underruns."
+require_log = ["Loaded rustytsc backend", "audio: "]
+forbid_log = ["Loaded pulse backend"]
 
 [[case]]
 id = "G2"
@@ -465,7 +466,39 @@ rdp = { "audiomode" = "i:2" }
 args = ["/w:1600", "/h:900"]
 steps = "Play sound on the remote."
 pass = "Nothing plays locally."
-forbid_log = ["Loaded pulse backend"]
+forbid_log = ["Loaded pulse backend", "Loaded rustytsc backend"]
+
+[[case]]
+id = "G3"
+area = "audio"
+title = "Audio buffer size"
+rdp = { "audiomode" = "i:0" }
+args = ["/w:1600", "/h:900", "/audio-latency:400"]
+steps = "Play a video with sound and open the overlay (Ctrl+Alt+F12)."
+pass = "The Audio line shows a buffer near 400 ms; sound still plays in step with the video (the server delays video to match)."
+require_log = ["400 ms buffer"]
+
+[[case]]
+id = "G4"
+area = "audio"
+title = "FreeRDP's own audio backend"
+rdp = { "audiomode" = "i:0" }
+args = ["/w:1600", "/h:900"]
+env = { "RUSTYTSC_AUDIO" = "freerdp" }
+steps = "Play sound on the remote."
+pass = "You hear it; the overlay's Audio line says not playing (FreeRDP plays it)."
+require_log = ["Loaded pulse backend"]
+forbid_log = ["Loaded rustytsc backend"]
+
+[[case]]
+id = "G5"
+area = "audio"
+title = "Long playback stays steady"
+rdp = { "audiomode" = "i:0" }
+args = ["/w:1600", "/h:900"]
+steps = "Play music for 10 minutes with the overlay open; glance at the Audio line now and then."
+pass = "No skips or crackle; underruns stay at 0; the buffer stays near 150 ms and the drift stays within ±0.5%."
+require_log = ["Loaded rustytsc backend"]
 
 # --- H. Files and robustness ---------------------------------------------------------------
 

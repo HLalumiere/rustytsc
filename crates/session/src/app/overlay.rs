@@ -107,6 +107,27 @@ impl Drop for Overlay {
 }
 
 /// "12.3 Mbit/s", "850 kbit/s".
+/// The audio line: format, buffer fill against its target, drift correction, underruns.
+fn audio_line(a: &audio::Stats) -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !a.open.load(Relaxed) {
+        return "not playing".into();
+    }
+    let (rate, ch) = (a.rate.load(Relaxed), a.channels.load(Relaxed));
+    let overflows = a.overflows.load(Relaxed);
+    format!(
+        "{:.1} kHz {}, buffer {} of {} ms + {} ms device, drift {:+.2}%, {} underrun(s){}",
+        f64::from(rate) / 1000.0,
+        if ch == 2 { "stereo".to_string() } else { format!("{ch} ch") },
+        a.fill_ms.load(Relaxed),
+        a.target_ms.load(Relaxed),
+        a.device_ms.load(Relaxed),
+        f64::from(a.drift_ppm.load(Relaxed)) / 1e4,
+        a.underruns.load(Relaxed),
+        if overflows > 0 { format!(", {overflows} overflow(s)") } else { String::new() },
+    )
+}
+
 fn bitrate(bits: f64) -> String {
     if bits >= 1e6 {
         format!("{:.1} Mbit/s", bits / 1e6)
@@ -214,6 +235,7 @@ impl App {
             format!("Updates    {:.1}/s from the server, {:.1}/s presented", r.updates, r.presented),
             format!("Bitrate    {}{per_update}", bitrate(r.bits)),
             format!("Network    round trip {rtt}{bw}"),
+            format!("Audio      {}", audio_line(&self.shared.audio)),
             format!("Desktop    {dw}×{dh}"),
             format!(
                 "Window     {}×{} at scale {:.2}{}",

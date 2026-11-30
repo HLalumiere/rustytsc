@@ -23,6 +23,7 @@ freerdp-sys = { path = "../freerdp-sys", default-features = false }
 rdpfile = { path = "../rdpfile" }
 layout = { path = "../layout" }
 media = { path = "../media" }
+audio = { path = "../audio" }
 zeroize.workspace = true
 smithay-client-toolkit = { version = "0.19", default-features = false, features = ["calloop", "xkbcommon"] }
 wayland-client = "0.31"

@@ -35,7 +35,7 @@ Early development. **M0 to M3 are done; M4 (redirection) is next.**
 | **M1: First pixels** | Wayland window, NLA logon, EGL/GLES rendering (shm fallback), keyboard and mouse, server cursors, text clipboard, certificate and credential prompts, mstsc-style CLI | ✅ Done |
 | **M2: mstsc fullscreen** | One fullscreen surface per monitor, `multimon`/`span`/`selectedmonitors`, HiDPI and fractional scaling, hotplug through DISPLAYCONTROL, shortcut capture, connection bar with statistics overlay, `/l` | ✅ Done (HiDPI and shortcut capture still need a bare-metal check) |
 | **M3: Acceleration** | GPU graphics pipeline, H.264 color conversion and decoding on the GPU, frame pacing, relative mouse | ✅ Done (video CPU 47% → 12%; zero-copy and relative mouse still need bare metal) |
-| **M4: Redirection** | PipeWire audio in/out, rich clipboard and file copy, drives, printers, smart cards, USB, cameras, touch and pen | ⏳ Next |
+| **M4: Redirection** | PipeWire audio in/out, rich clipboard and file copy, drives, printers, smart cards, USB, cameras, touch and pen | 🚧 In progress |
 | **M5: Enterprise** | RD Gateway, Kerberos/KDC proxy, Entra ID (AAD) sign-in, RemoteApp, signed `.rdp` files, libsecret credential storage, auto-reconnect | ⏳ Planned |
 | **M6: App and packaging** | GTK4 connection dialog with mstsc's tabs, Save As `.rdp`, Flatpak, deb/rpm, CI | ⏳ Planned |
 
@@ -92,7 +92,7 @@ Everything here was tested live against a Windows 11 host on WSLg, unless it say
 
 ### Redirection
 - **Clipboard text** in both directions.
-- **Audio playback**, through FreeRDP's PulseAudio backend. It crackles today ([#1](https://github.com/HLalumiere/rustytsc/issues/1)); M4 fixes it.
+- **Audio playback** through our own player: a jitter buffer (150 ms by default, `/audio-latency`), clock-drift correction of at most ±0.5%, fades instead of clicks when the buffer runs dry, and the server's volume. It plays through PulseAudio (WSLg, or PipeWire's PulseAudio service). The statistics overlay shows its format, buffer, drift and underruns.
 
 ### Files and testing
 - **`.rdp` files:** reads and writes standard files (UTF-16 or UTF-8) and keeps settings it doesn't know.
@@ -108,7 +108,7 @@ Everything here was tested live against a Windows 11 host on WSLg, unless it say
 
 ### Planned
 - **Transport:** reliable UDP, as mstsc uses ([#4](https://github.com/HLalumiere/rustytsc/issues/4)).
-- **Audio:** playback and microphone through PipeWire, with a jitter buffer and clock-drift correction ([#1](https://github.com/HLalumiere/rustytsc/issues/1)).
+- **Audio:** microphone input, and a native PipeWire output (playback goes through PulseAudio today, which PipeWire desktops also serve).
 - **Clipboard:** HTML, RTF, images and file copy.
 - **Devices:** drives, printers (CUPS), smart cards, USB devices, serial ports, cameras and location.
 - **Touch and pen**, with pressure and tilt.
@@ -159,6 +159,7 @@ Credentials and certificate questions are asked in the terminal for now.
 | `/restrictedAdmin` | Restricted Admin mode (your credentials aren't sent to the server) |
 | `/remoteGuard` | Remote Credential Guard |
 | `/allow:clipboard,drives,...` | Keep these redirections from an untrusted file: `clipboard`, `printers`, `drives`, `smartcards`, `webauthn`, `ports`, `pos`, `pnp`, `usb`, `cameras`, `microphone`, `location` |
+| `/audio-latency:<ms>` | Remote audio buffer target, 20 to 1000 ms (default 150): larger rides out a jittery network, smaller lowers the delay |
 | `--trust-file` | Apply the file's redirections as written (only for files you made) |
 | `/?`, `/help` | Show the usage |
 
@@ -166,6 +167,7 @@ Credentials and certificate questions are asked in the terminal for now.
 | Variable | What it does |
 |---|---|
 | `RUSTYTSC_RENDERER=shm` | Draw on the CPU instead of the GPU (FreeRDP's own drawing) |
+| `RUSTYTSC_AUDIO=freerdp` | Play remote audio through FreeRDP's own PulseAudio backend instead of ours (to compare) |
 | `RUSTYTSC_DECODER=software\|cuda\|vaapi` | Choose the H.264 decoder (default: the first of NVDEC, VA-API and software that works) |
 | `WLOG_LEVEL`, `WLOG_FILTER` | FreeRDP's log level and filter, e.g. `WLOG_FILTER=com.freerdp.channels.drdynvc.client:DEBUG` |
 | `RUSTYTSC_CREDENTIALS_FD` | Used by the live test runner: the first sign-in reads the account and password from this file descriptor |

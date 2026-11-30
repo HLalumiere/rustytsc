@@ -63,6 +63,8 @@ pub struct Shared {
     /// not wait for room, or the channel thread (and so the session's teardown) would
     /// wait forever.
     pub closing: AtomicBool,
+    /// Remote audio playback, for the statistics overlay.
+    pub audio: Arc<audio::Stats>,
 }
 
 impl Shared {
@@ -98,12 +100,24 @@ pub struct Bridge {
     pub cursors: HashMap<u64, Arc<CursorImage>>,
     /// Ask for the graphics pipeline as GPU ops (the client has a GPU).
     pub gpu_pipeline: bool,
+    /// Play remote audio through our player: its jitter buffer target and the
+    /// statistics it fills (`None`: FreeRDP's own PulseAudio backend).
+    pub audio: Option<(u32, Arc<audio::Stats>)>,
 }
 
 impl Handler for Bridge {
     /// Graphics as GPU ops when the client draws with EGL.
     fn gpu_pipeline(&self) -> bool {
         self.gpu_pipeline
+    }
+
+    fn audio_target_ms(&self) -> Option<u32> {
+        self.audio.as_ref().map(|(ms, _)| *ms)
+    }
+
+    fn audio_output(&mut self) -> Option<Box<dyn freerdp::AudioOutput>> {
+        let (ms, stats) = self.audio.as_ref()?;
+        Some(Box::new(crate::sound::Output::new(*ms, stats.clone())))
     }
 
     /// Hand the frame to the Wayland thread.

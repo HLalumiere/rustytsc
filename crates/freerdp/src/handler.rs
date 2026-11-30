@@ -234,6 +234,21 @@ pub trait Handler: Send + 'static {
         false
     }
 
+    /// Play remote audio through [`audio_output`](Self::audio_output) instead of
+    /// FreeRDP's own PulseAudio backend: `Some(target_ms)`, the jitter buffer target
+    /// (asked once, before connecting; only when the settings turn playback on).
+    /// Default: no.
+    fn audio_target_ms(&self) -> Option<u32> {
+        None
+    }
+
+    /// A playback device for the sound channel, when
+    /// [`audio_target_ms`](Self::audio_target_ms) is set (once per channel instance,
+    /// on its thread). `None` fails the channel.
+    fn audio_output(&mut self) -> Option<Box<dyn crate::AudioOutput>> {
+        None
+    }
+
     /// One frame of graphics-pipeline ops (dynamic-channel thread), when
     /// [`gpu_pipeline`](Self::gpu_pipeline) is on. The default drops them.
     fn gfx_frame(&mut self, frame: crate::GfxFrame) {

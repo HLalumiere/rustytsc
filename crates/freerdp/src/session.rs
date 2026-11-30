@@ -694,6 +694,14 @@ unsafe extern "C" fn pre_connect(instance: *mut sys::freerdp) -> sys::BOOL {
                 return 0;
             }
         }
+        // Remote audio through the handler's player (jitter buffer) instead of FreeRDP's
+        // PulseAudio backend, when it has one.
+        let target = state(ctx).handler().audio_target_ms();
+        if let Some(ms) = target {
+            if !crate::audio::install((*ctx).settings, ms) {
+                return 0;
+            }
+        }
         quiet_certificate_banners();
         1
     })

@@ -2,7 +2,7 @@
 //!
 //! `rustytsc-session [file.rdp] [/v:host[:port]] [/g:gateway] [/admin] [/f] [/w:N /h:N]
 //! [/public] [/span] [/multimon] [/prompt] [/restrictedAdmin] [/remoteGuard]
-//! [/allow:clipboard,...] [--trust-file] [/l]`
+//! [/allow:clipboard,...] [/audio-latency:ms] [--trust-file] [/l]`
 //!
 //! Switches are case-insensitive and may start with `/` or `-`, as mstsc accepts. Values
 //! follow a colon (`/v:host`). `--trust-file` is ours: it applies the file's
@@ -57,11 +57,13 @@ pub struct Options {
     pub list: bool,
     /// `--capabilities`: print what this machine offers (for the live test runner) and exit.
     pub capabilities: bool,
+    /// `/audio-latency:<ms>`: the remote audio jitter buffer target (20..=1000).
+    pub audio_latency: Option<u32>,
 }
 
 /// Usage text printed for `/?` or a bad command line.
 pub const USAGE: &str = "usage: rustytsc-session [file.rdp] [/v:host[:port]] [/g:gateway] [/admin] [/f] \
-[/w:width /h:height] [/public] [/span] [/multimon] [/prompt] [/restrictedAdmin] [/remoteGuard] [/allow:clipboard,drives,...] [--trust-file] [/l]";
+[/w:width /h:height] [/public] [/span] [/multimon] [/prompt] [/restrictedAdmin] [/remoteGuard] [/allow:clipboard,drives,...] [/audio-latency:ms] [--trust-file] [/l]";
 
 /// Parse arguments (without the program name). Errors name the bad argument. Needs a
 /// file or `/v:` unless help was asked for; `/w` and `/h` must come together and be in
@@ -106,6 +108,13 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Options, String>
                     let r = ALLOW_NAMES.iter().find(|(n, _)| *n == name).map(|(_, r)| *r);
                     o.allow.push(r.ok_or_else(|| format!("/allow: unknown redirection {name}"))?);
                 }
+            }
+            ("audio-latency", v) => {
+                let ms: u32 = need(v)?.parse().map_err(|_| format!("{arg}: not a number"))?;
+                if !(20..=1000).contains(&ms) {
+                    return Err(format!("{arg}: must be between 20 and 1000"));
+                }
+                o.audio_latency = Some(ms);
             }
             ("admin", None) => o.admin = true,
             ("f" | "fullscreen", None) => o.fullscreen = true,
@@ -169,6 +178,14 @@ mod tests {
         assert!(p("/v:h /admin:yes").is_err(), "flag with a value");
         assert!(p("a.rdp b.rdp").is_err());
         assert!(p("/?").unwrap().help);
+    }
+
+    #[test]
+    fn audio_latency_is_bounded() {
+        assert_eq!(p("/v:h /audio-latency:250").unwrap().audio_latency, Some(250));
+        assert!(p("/v:h /audio-latency:5").is_err());
+        assert!(p("/v:h /audio-latency:5000").is_err());
+        assert!(p("/v:h /audio-latency").is_err());
     }
 
     #[test]

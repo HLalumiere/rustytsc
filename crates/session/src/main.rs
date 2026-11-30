@@ -15,6 +15,7 @@ mod outputs;
 mod pipe;
 mod prompt;
 mod render;
+mod sound;
 mod ui;
 
 use std::process::ExitCode;
@@ -72,7 +73,7 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
     let (globals, mut queue) = registry_queue_init::<App>(&conn).map_err(|e| format!("Wayland registry: {e}"))?;
     let qh = queue.handle();
     let mut event_loop: EventLoop<App> = EventLoop::try_new().map_err(|e| format!("event loop: {e}"))?;
-    let shared = Arc::new(Shared { desktop: Mutex::new(Default::default()), paint_queued: AtomicBool::new(false), frames: Default::default(), gfx_queued: Default::default(), gfx_bytes: Default::default(), closing: AtomicBool::new(false) });
+    let shared = Arc::new(Shared { desktop: Mutex::new(Default::default()), paint_queued: AtomicBool::new(false), frames: Default::default(), gfx_queued: Default::default(), gfx_bytes: Default::default(), closing: AtomicBool::new(false), audio: Default::default() });
     let mut app = App::new(&conn, &globals, &qh, event_loop.handle(), shared.clone())?;
     // Two roundtrips: one for the globals' initial events, one for the outputs' details.
     for _ in 0..2 {
@@ -138,7 +139,10 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
     let (tx, rx) = channel::channel();
     app.tx = Some(tx.clone());
     let gpu_pipeline = app.gpu.is_some();
-    let bridge = Bridge { shared: shared.clone(), tx, allow_store: !opts.public, auth_count: 0, cursors: Default::default(), gpu_pipeline };
+    // Our own player unless RUSTYTSC_AUDIO=freerdp (FreeRDP's PulseAudio backend, to compare).
+    let audio = (std::env::var("RUSTYTSC_AUDIO").as_deref() != Ok("freerdp"))
+        .then(|| (opts.audio_latency.unwrap_or(audio::DEFAULT_TARGET_MS), shared.audio.clone()));
+    let bridge = Bridge { shared: shared.clone(), tx, allow_store: !opts.public, auth_count: 0, cursors: Default::default(), gpu_pipeline, audio };
     app.session = Some(Session::start(settings, bridge).map_err(|e| format!("session: {e}"))?);
 
     WaylandSource::new(conn, queue).insert(event_loop.handle()).map_err(|e| format!("event loop: {e}"))?;

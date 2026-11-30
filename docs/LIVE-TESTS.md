@@ -173,8 +173,11 @@ You can stop and resume (`run.sh --resume`), or rerun the failures only (`run.sh
 ### G. Audio
 | Id | Setup | You do | Pass when | Auto | Requires |
 |---|---|---|---|---|---|
-| G1 playback | `audiomode:i:0` | Play sound on the remote | Audio plays (crackle is the known issue #1: note it, don't fail on it until M4) | `Loaded pulse backend` | |
-| G2 audio off | `audiomode:i:2` | | No sound; no audio channel | no `rdpsnd` | |
+| G1 playback | `audiomode:i:0` | Play sound on the remote | Audio plays without crackle, in step with video; overlay Audio line: buffer near 150 ms, 0 underruns | `Loaded rustytsc backend`, `audio: `; no `Loaded pulse backend` | |
+| G2 audio off | `audiomode:i:2` | | No sound; no audio channel | no `Loaded ... backend` | |
+| G3 buffer size | `/audio-latency:400` | Video with sound, overlay open | Buffer near 400 ms; still in step with video | `400 ms buffer` | |
+| G4 FreeRDP backend | `RUSTYTSC_AUDIO=freerdp` | Play sound | Plays; overlay says not playing | `Loaded pulse backend`, no `Loaded rustytsc backend` | |
+| G5 long playback | | 10 minutes of music, overlay open | No skips; 0 underruns; buffer near 150 ms; drift within ±0.5% | `Loaded rustytsc backend` | |
 
 ### H. Files and robustness
 | Id | Setup | You do | Pass when | Auto | Requires |

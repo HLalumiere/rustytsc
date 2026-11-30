@@ -36,6 +36,8 @@
 #include <freerdp/client/file.h>
 #include <freerdp/client/cliprdr.h>
 #include <freerdp/client/disp.h>
+#include <freerdp/client/rdpsnd.h>
+#include <freerdp/codec/audio.h>
 #include <freerdp/client/rdpgfx.h>
 #include <freerdp/client/rail.h>
 #include <freerdp/client/rdpei.h>
