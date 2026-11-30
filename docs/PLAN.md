@@ -41,6 +41,16 @@ bin/rustytsc, bin/rustytsc-session
 ### Rendering pipeline (two stages)
 - **Stage A (correctness first):** FreeRDP GDI plus the GFX pipeline (`gdi_graphics_pipeline_init`) decodes every codec (Planar, ClearCodec, Progressive/RemoteFX, AVC via FFmpeg/OpenH264) into the GDI primary buffer. On `EndPaint`/`UpdateSurfaces`, only the damaged rects go to GL textures (PBO uploads), then each output is presented.
 - **Stage B (accelerated):** hook `RdpgfxClientContext` surface commands. AVC420/AVC444 go to `media` (VA-API, then dmabuf, then `EGL_EXT_image_dma_buf_import`). The YUV444 recombination for AVC444 happens in a shader. Other codecs keep using CPU decode into per-surface textures. Surfaces are composited on the GPU using GFX surface-to-output mappings. Frame pacing uses `wl_surface.frame` and `wp_presentation`, with RDPGFX FrameAcknowledge queue depth tuned for latency. The fallback chain is VA-API, then FFmpeg software, then OpenH264.
+- **Stage B design (M3, from the profile in docs/STATUS.md):** our own `RdpgfxClientContext` callbacks replace `gdi_graphics_pipeline_init` when EGL works. GDI stays for shm and for sessions without GFX.
+  - The channel thread validates each PDU, decodes CPU codecs with FreeRDP's codec APIs into staging buffers, and batches `Op`s per frame. The ops are Reset, Create, Delete, Map, Upload, UploadYuv, Alpha, Fill, Copy, ToCache, FromCache and Evict.
+  - The main thread runs each batch on GL. Surfaces and cache slots are textures, and mapped surfaces are composited into one desktop-sized texture that every window draws through its view.
+  - There is one EGL context, made current on each window's surface in turn.
+  - Phases:
+    1. The pipeline itself, with CPU codecs (H.264 still through FreeRDP to BGRA).
+    2. Our own libavcodec decode (`crates/media`): the AVC444 combine runs on the CPU with `YUV420CombineToYUV444`, and YUV to RGB runs in a shader with FreeRDP's integer formula.
+    3. FFmpeg hwaccel decode (NVDEC/CUDA, VA-API), downloaded as NV12.
+    4. Frame pacing: acks after presentation.
+    5. Bare-metal VA-API zero-copy through dmabuf.
 - **Codecs are the server's choice.** The only video codecs in the public MS-RDPEGFX spec are H.264 (AVC420/AVC444), and both FreeRDP and Windows servers negotiate those. HEVC (and possibly AV1 later) appears only in Azure Virtual Desktop GPU hosts with Microsoft's own clients, and FreeRDP doesn't implement it. So `media` gets a codec-agnostic API: VA-API decodes into dmabuf, and the renderer takes NV12/P010 surfaces. When a documented HEVC or AV1 codec ID ships in the spec or in FreeRDP, adding it is a decoder-profile change, not a redesign. (Checked in FreeRDP 3.33.1: `WITH_GFX_AV1` exists, but it's a FreeRDP-only extension negotiated through a custom capability version that Windows servers don't send, and `WITH_GFX_AZURE` only adds undocumented capability versions. Both stay off.)
 - Pointer: server cursor bitmaps become `wl_surface` cursors (scaled per output). `wp_cursor_shape_v1` is used for system cursors.
 
