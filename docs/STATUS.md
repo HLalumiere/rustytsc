@@ -156,6 +156,9 @@ Reviewed every change since the M1 review (stats hook, Display Control, system-F
   - Cases this machine can't run are skipped with the reason.
   - Results are sanitised into `docs/live-results/<date>_<time>`, with no host or account.
 - Credentials reach each session through a pipe (`RUSTYTSC_CREDENTIALS_FD`), never in argv, the environment or files.
+- **Found by the first dry run:** the session binary had no rpath.
+  - Under `cargo run` it got the vendored FreeRDP. Run directly (the runner, an install), it loaded the system FreeRDP 3.32, which ignores the connect callbacks we install for 3.33, so pre-connect never ran: no NTLM-only for IP hosts (a 30 s Kerberos stall with a minimal file), no banner quieting, no channel hooks.
+  - Fixed with `crates/session/build.rs` (rpath from `DEP_FREERDP3_LIBDIR`), plus a startup check that the loaded FreeRDP matches the build (`freerdp::check_library`).
 
 ## M3 review (2026-11-30), since e40119f
 - **Fixed, over-read on GPU-decoded AVC444v2:** NV12 chroma was split into planes exactly half the width wide. AVC444v2's combine (FreeRDP's `ChromaV2ToYUV444`) reads chroma at an offset of a quarter of the aligned width, so it could read a few bytes past each row, and past the buffer on the last one. The split planes now get half the luma stride plus margin. The combine call also skips any rectangle whose v2 reads would leave the decoded planes, whatever the decoder's layout.

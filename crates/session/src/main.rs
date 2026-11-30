@@ -61,6 +61,7 @@ fn main() -> ExitCode {
 /// until the session ends. Errors are setup failures; connection failures are reported
 /// and turned into the exit status.
 fn run(opts: cli::Options) -> Result<ExitCode, String> {
+    freerdp::check_library()?;
     let file = match &opts.file {
         Some(p) => Some(RdpFile::read(p).map_err(|e| format!("{}: {e}", p.display()))?),
         None => None,

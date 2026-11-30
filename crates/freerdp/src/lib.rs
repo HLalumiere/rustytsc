@@ -34,3 +34,28 @@ pub use freerdp_sys as sys;
 pub fn version() -> &'static str {
     unsafe { ffi_util::cstr_static(sys::freerdp_get_version_string()) }
 }
+
+/// Check that the FreeRDP loaded at run time is the one this crate was built for. Built
+/// against 3.33 or later, the connect callbacks live in `rdpClientContext`; an older
+/// library ignores them there, so the session would connect without any of our
+/// pre-connect setup (seen when a binary without an rpath picked up a system 3.32).
+pub fn check_library() -> Result<(), String> {
+    let (mut major, mut minor, mut rev) = (0, 0, 0);
+    unsafe { sys::freerdp_get_version(&mut major, &mut minor, &mut rev) };
+    let built_for_3_33 = cfg!(freerdp_3_33);
+    if major != 3 || (built_for_3_33 && minor < 33) || (!built_for_3_33 && minor >= 33) {
+        return Err(format!(
+            "built for FreeRDP 3.{}, but FreeRDP {major}.{minor}.{rev} was loaded (check the binary's rpath or LD_LIBRARY_PATH)",
+            if built_for_3_33 { "33 or later" } else { "x before 33" }
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod version_tests {
+    #[test]
+    fn the_loaded_library_matches_the_build() {
+        super::check_library().unwrap();
+    }
+}
