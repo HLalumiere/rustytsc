@@ -65,6 +65,7 @@ mod frame;
 pub mod multi;
 mod overlay;
 mod resize;
+mod shortcuts;
 
 /// evdev codes used for local shortcuts and pointer buttons.
 const KEY_ENTER: u32 = 28;
@@ -200,6 +201,8 @@ pub struct App {
     /// Keeps the shown cursor's shm buffer alive.
     cursor_buf: Option<Buffer>,
     clip: clip::Clip,
+    /// Shortcut capture (`keyboardhook`).
+    shortcuts: shortcuts::Shortcuts,
     /// Sends events to our own loop (clipboard helper threads use it).
     pub tx: Option<Sender<Event>>,
     /// Serial of the latest key press, button press or enter; needed to set the selection.
@@ -270,6 +273,7 @@ impl App {
             cursor_surface: None,
             cursor_buf: None,
             clip: clip::Clip::new(DataDeviceManagerState::bind(globals, qh).ok()),
+            shortcuts: shortcuts::Shortcuts::new(globals, qh),
             tx: None,
             last_serial: 0,
         })
@@ -705,6 +709,8 @@ impl App {
         }
         self.update_bar(); // not fullscreen: removes the bar
         self.extras.clear();
+        self.shortcuts.release(); // its surface is going away
+        self.shortcuts.focus = None;
         self.win = None; // renderer, frame and toplevel, in that order
         self.pointer_serial = None;
         let qh = self.qh();
@@ -796,6 +802,7 @@ impl WindowHandler for App {
         self.follow_window_size();
         // Multi-monitor: one window per monitor while fullscreen, one window otherwise.
         self.sync_extras(qh);
+        self.update_shortcuts();
     }
 }
 
@@ -814,6 +821,7 @@ impl SeatHandler for App {
             self.clip.device = self.clip.manager.as_ref().map(|m| m.get_data_device(qh, &seat));
         }
         if cap == Capability::Keyboard && self.keyboard.is_none() {
+            self.shortcuts.seat = Some(seat.clone());
             let kb = self.seat_state.get_keyboard_with_repeat(
                 qh,
                 &seat,
@@ -855,9 +863,11 @@ impl SeatHandler for App {
 
 impl KeyboardHandler for App {
     /// Focus gained: the lock-key state goes out with the modifiers event that follows.
-    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, serial: u32, _: &[u32], _: &[Keysym]) {
+    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, surface: &wl_surface::WlSurface, serial: u32, _: &[u32], _: &[Keysym]) {
         self.last_serial = serial;
         self.sync_locks = true;
+        self.shortcuts.focus = Some(surface.clone());
+        self.update_shortcuts();
     }
 
     /// Focus lost: release every key the server thinks is down, so none stays stuck.
@@ -866,6 +876,8 @@ impl KeyboardHandler for App {
             self.send(InputEvent::Key { scancode: sc, down: false, repeat: false });
         }
         self.swallowed.clear();
+        self.shortcuts.focus = None;
+        self.update_shortcuts();
     }
 
     /// Key down: remember the serial (needed to set the selection), then forward.

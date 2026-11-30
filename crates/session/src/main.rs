@@ -125,6 +125,7 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
     });
     app.dynamic_resolution = cfg.display.dynamic_resolution && !cfg.display.smart_sizing && app.plan.is_none();
     app.bar_pinned = cfg.display.pin_connection_bar;
+    app.set_keyboard_hook(cfg.keyboard_hook);
     app.start_fullscreen = fullscreen;
 
     let (tx, rx) = channel::channel();
