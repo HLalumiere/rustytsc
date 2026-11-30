@@ -7,6 +7,9 @@
 #[derive(Debug, Default, Clone)]
 pub struct Secrets {
     pairs: Vec<(String, &'static str)>,
+    /// Values too short to remove wherever they appear (they would scrub ordinary
+    /// words): removed only as whole words.
+    words: Vec<(String, &'static str)>,
 }
 
 impl Secrets {
@@ -14,7 +17,7 @@ impl Secrets {
     /// `user@realm`. See [`with_addresses`](Self::with_addresses) for its IP addresses.
     pub fn new(host: &str, gateway: Option<&str>, account: &str) -> Self {
         let mut s = Self::default();
-        let name = host.rsplit_once(':').filter(|(_, p)| p.chars().all(|c| c.is_ascii_digit())).map_or(host, |(h, _)| h);
+        let name = host_name(host);
         s.add(host, "<host>");
         s.add(name, "<host>");
         // A dotted name's first label (DEV-HOST of DEV-HOST.corp.example) shows up in
@@ -26,7 +29,7 @@ impl Secrets {
         }
         if let Some(g) = gateway.filter(|g| !g.is_empty()) {
             s.add(g, "<gateway>");
-            if let Some((h, _)) = g.rsplit_once(':') {
+            if let Some(h) = Some(host_name(g)).filter(|h| *h != g) {
                 s.add(h, "<gateway>");
             }
         }
@@ -46,7 +49,7 @@ impl Secrets {
 
     /// Add the IP addresses `host` resolves to (the runner does; tests don't, to stay offline).
     pub fn with_addresses(mut self, host: &str) -> Self {
-        let name = host.rsplit_once(':').filter(|(_, p)| p.chars().all(|c| c.is_ascii_digit())).map_or(host, |(h, _)| h);
+        let name = host_name(host);
         if let Ok(addrs) = std::net::ToSocketAddrs::to_socket_addrs(&(name, 0)) {
             for a in addrs {
                 self.add(&a.ip().to_string(), "<host>");
@@ -56,11 +59,17 @@ impl Secrets {
         self
     }
 
-    /// Add a secret and its JSON-escaped form (backslashes doubled). Very short values
-    /// are kept out: they would scrub ordinary words.
+    /// Add a secret and its JSON-escaped form (backslashes doubled). Values under three
+    /// characters would scrub parts of ordinary words, so they go only as whole words.
     fn add(&mut self, v: &str, placeholder: &'static str) {
         let v = v.trim();
+        if v.is_empty() {
+            return;
+        }
         if v.chars().count() < 3 {
+            if !self.words.iter().any(|(s, _)| s.eq_ignore_ascii_case(v)) {
+                self.words.push((v.to_string(), placeholder));
+            }
             return;
         }
         for form in [v.to_string(), v.replace('\\', "\\\\")] {
@@ -78,13 +87,55 @@ impl Secrets {
         for (secret, placeholder) in &self.pairs {
             out = replace_ci(&out, secret, placeholder);
         }
+        for (word, placeholder) in &self.words {
+            out = replace_word_ci(&out, word, placeholder);
+        }
         for (secret, placeholder) in &self.pairs {
             if contains_ci(&out, secret) {
                 return Err(format!("a {placeholder} value is still in the results; not writing them"));
             }
         }
+        for (word, placeholder) in &self.words {
+            if replace_word_ci(&out, word, "") != out {
+                return Err(format!("a {placeholder} value is still in the results; not writing them"));
+            }
+        }
         Ok(out)
     }
+}
+
+/// The host part of `host`, `host:port`, `[v6]` or `[v6]:port` (a bare IPv6 address is
+/// kept whole: its last group is not a port).
+fn host_name(host: &str) -> &str {
+    if let Some(inner) = host.strip_prefix('[') {
+        return inner.split_once(']').map_or(inner, |(h, _)| h);
+    }
+    match host.split_once(':') {
+        Some((h, port)) if !port.contains(':') && port.chars().all(|c| c.is_ascii_digit()) => h,
+        _ => host,
+    }
+}
+
+/// Case-insensitive (ASCII) replacement of `word` in `hay` where it stands alone: not
+/// next to a letter or digit on either side.
+fn replace_word_ci(hay: &str, word: &str, with: &str) -> String {
+    let (lh, lw) = (hay.to_ascii_lowercase(), word.to_ascii_lowercase());
+    let alnum = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+    let mut out = String::with_capacity(hay.len());
+    let mut i = 0;
+    let mut from = 0;
+    while let Some(pos) = lh[from..].find(&lw) {
+        let at = from + pos;
+        let end = at + lw.len();
+        if !alnum(hay[..at].chars().next_back()) && !alnum(hay[end..].chars().next()) {
+            out.push_str(&hay[i..at]);
+            out.push_str(with);
+            i = end;
+        }
+        from = at + lw.chars().next().map_or(1, char::len_utf8);
+    }
+    out.push_str(&hay[i..]);
+    out
 }
 
 /// Every `CN = value` / `CN=value` with its value (up to a comma, quote, bracket or line
@@ -160,8 +211,23 @@ mod tests {
     }
 
     #[test]
-    fn short_values_dont_scrub_ordinary_text() {
+    fn short_values_go_only_as_whole_words() {
         let s = Secrets::new("ab", None, "x\\me");
-        assert_eq!(s.scrub("about me and ab").unwrap(), "about me and ab");
+        assert_eq!(s.scrub("about me and ab, mean").unwrap(), "about <user> and <host>, mean");
+        // A two-letter domain and user (found in the security review).
+        let s = Secrets::new("192.0.2.44", None, "EC\\hl");
+        let out = s.scrub("signed in as EC\\hl; user hl, domain ec; check echo").unwrap();
+        assert_eq!(out, "signed in as <account>; user <user>, domain <domain>; check echo");
+    }
+
+    #[test]
+    fn ipv6_hosts_lose_their_brackets_and_port() {
+        assert_eq!(host_name("[2001:db8::5]:3390"), "2001:db8::5");
+        assert_eq!(host_name("[2001:db8::5]"), "2001:db8::5");
+        assert_eq!(host_name("2001:db8::5"), "2001:db8::5");
+        assert_eq!(host_name("box.example:3390"), "box.example");
+        let s = Secrets::new("[2001:db8::5]:3390", None, "CORP\\alice");
+        let out = s.scrub("connecting to 2001:db8::5 port 3390").unwrap();
+        assert!(!out.contains("2001:db8::5"), "{out}");
     }
 }
