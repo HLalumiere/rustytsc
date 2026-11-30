@@ -137,6 +137,17 @@ Reviewed every change since the M1 review (stats hook, Display Control, system-F
 - Accepted: FreeRDP's `com.freerdp.crypto` log is cut to fatal messages, which also hides detail of genuine TLS failures (the connection still fails with its own error; `WLOG_LEVEL`/`WLOG_FILTER` restore everything).
 - Accepted: a dynamic-resolution request the server refuses isn't retried until the window size changes again.
 
+- **M3 closed (2026-11-30).** The MS-RDPEMSC cursor channel (m3-05) is skipped. The host does offer it, but it carries the same pointer updates the fast path already delivers and we already show. It only helps keep cursor updates apart from graphics when graphics travel over UDP, which we don't use. FreeRDP has no client side for it, so it would need our own DVC plugin. Revisit if UDP transport comes.
+  - Still to check on bare metal: zero-copy decoding (issue #2), relative mouse, shortcut capture and HiDPI.
+- **Other dynamic channels this host offers that we don't handle yet** (drdynvc debug log), for later milestones:
+  - `Microsoft::Windows::RDS::Input` (touch and pen; FreeRDP has the rdpei client, not loaded yet);
+  - `TextInput_ServerToClientDVC` (IME text input);
+  - `Microsoft::Windows::RDS::Location`;
+  - `RDCamera_Device_Enumerator` (webcam);
+  - `AUDIO_PLAYBACK_LOSSY_DVC` (see issue #1);
+  - `Microsoft::Windows::RDS::Notify`;
+  - `Microsoft::Windows::RDS::CoreInput`.
+
 ## M3 review (2026-11-30), since e40119f
 - **Fixed, over-read on GPU-decoded AVC444v2:** NV12 chroma was split into planes exactly half the width wide. AVC444v2's combine (FreeRDP's `ChromaV2ToYUV444`) reads chroma at an offset of a quarter of the aligned width, so it could read a few bytes past each row, and past the buffer on the last one. The split planes now get half the luma stride plus margin. The combine call also skips any rectangle whose v2 reads would leave the decoded planes, whatever the decoder's layout.
 - **Fixed, ack lock contention:** acknowledgements took the pipeline lock, which is held while bitmaps decode, so the session thread (which also carries input) could wait on a decode. Acks now have their own lock, which channel close also takes, so none is in flight on a closing channel.
