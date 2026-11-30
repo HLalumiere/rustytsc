@@ -92,7 +92,7 @@ You can stop and resume (`run.sh --resume`), or rerun the failures only (`run.sh
 2. Build: debug, plus release for the performance cases, and the system-FreeRDP build if it's available.
 3. Start `run.sh all` in a new Terminal tab and tell you to switch to it. The runner asks for everything it needs there.
 4. When it finishes:
-   - read the local results, and commit and push the sanitised `docs/live-results/<YYYY-MM-DD_HHMM>` files;
+   - read the local results, and commit and push the sanitised `docs/live-results/<YYYY-MM-DD_HHMM>` (local time) files;
    - summarise passes, failures and skips with their reasons, with log excerpts for the failures;
    - update the results artifact, [rustytsc Live Tests](https://claude.ai/artifact/XwZLzX8HocWcmeC6AMbrbc): run `livetest export local/live-cases.json`, upload that file as an asset, and point `datasets/cases` at its new `/_blob/` URL with a new `updated`;
    - update `docs/STATUS.md` ("Live test <date and time>") and the progress dashboard;

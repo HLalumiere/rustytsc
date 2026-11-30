@@ -56,8 +56,11 @@ struct Check {
 /// A whole run.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Run {
-    /// `YYYY-MM-DD_HHMM` (UTC).
+    /// `YYYY-MM-DD_HHMM`, local time.
     stamp: String,
+    /// The local time's offset from UTC when the run ended, e.g. `-05:00`.
+    #[serde(default)]
+    utc_offset: String,
     commit: String,
     capabilities: Vec<(String, bool, String)>,
     /// Chosen monitors, as `/l` lists them (sizes and positions only).
@@ -212,9 +215,19 @@ fn commit() -> String {
     Command::new("git").args(["rev-parse", "--short", "HEAD"]).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
 }
 
-/// UTC `YYYY-MM-DD_HHMM`.
+/// Local `YYYY-MM-DD_HHMM`.
 fn stamp() -> String {
-    let out = Command::new("date").args(["-u", "+%Y-%m-%d_%H%M"]).output().ok();
+    date("+%Y-%m-%d_%H%M")
+}
+
+/// The local offset from UTC, `-05:00`.
+fn utc_offset() -> String {
+    date("+%:z")
+}
+
+/// `date` with `format`, in the local time zone.
+fn date(format: &str) -> String {
+    let out = Command::new("date").arg(format).output().ok();
     out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_else(|| "unknown".into())
 }
 
@@ -449,7 +462,7 @@ fn run(args: &[String]) -> Result<(), String> {
         }
     }
 
-    let run = Run { stamp: stamp(), commit: commit(), capabilities: caps, monitors: chosen_lines, results: done };
+    let run = Run { stamp: stamp(), utc_offset: utc_offset(), commit: commit(), capabilities: caps, monitors: chosen_lines, results: done };
     let full = serde_json::to_string_pretty(&run).map_err(|e| e.to_string())?;
     std::fs::write(work.join(format!("results-{}.json", run.stamp)), &full).map_err(|e| e.to_string())?;
     std::fs::write(work.join(format!("results-{}.md", run.stamp)), markdown(&run)).map_err(|e| e.to_string())?;
@@ -485,8 +498,7 @@ fn export(out: &str) -> Result<usize, String> {
     let mut rows = Vec::new();
     for f in files {
         let run: Run = serde_json::from_str(&std::fs::read_to_string(&f).map_err(|e| e.to_string())?).map_err(|e| format!("{}: {e}", f.display()))?;
-        let when = run.stamp.replacen('_', " ", 1);
-        let when = if when.len() == 15 { format!("{}:{}", &when[..13], &when[13..]) } else { when };
+        let when = when(&run.stamp);
         for r in &run.results {
             rows.push(serde_json::json!({
                 "run": when, "commit": run.commit, "case": r.id, "area": r.area, "title": r.title,
@@ -510,7 +522,7 @@ fn markdown(run: &Run) -> String {
     let count = |s: &str| run.results.iter().filter(|r| r.status == s).count();
     let mut md = format!(
         "# Live test {}\n\nCommit `{}`. {} passed, {} failed, {} skipped.\n\n## Machine\n",
-        run.stamp.replace('_', " "),
+        when(&run.stamp) + &if run.utc_offset.is_empty() { String::new() } else { format!(" (UTC{})", run.utc_offset) },
         run.commit,
         count("pass"),
         count("fail"),
@@ -546,4 +558,21 @@ fn markdown(run: &Run) -> String {
         md.push_str(&format!("| {} {} | {} | {mark} | {} |\n", r.id, r.title, r.area, details.join("; ").replace('|', "/")));
     }
     md
+}
+
+/// `2026-11-30_1125` as `2026-11-30 11:25` (local time, as stamped).
+fn when(stamp: &str) -> String {
+    match stamp.split_once('_') {
+        Some((day, hm)) if hm.len() == 4 => format!("{day} {}:{}", &hm[..2], &hm[2..]),
+        _ => stamp.replace('_', " "),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn stamps_read_as_local_times() {
+        assert_eq!(super::when("2026-11-30_1125"), "2026-11-30 11:25");
+        assert_eq!(super::when("odd"), "odd");
+    }
 }
