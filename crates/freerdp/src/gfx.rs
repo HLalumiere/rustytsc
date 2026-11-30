@@ -30,6 +30,12 @@ const MAX_PIXELS: u64 = 3 * 8192 * 8192;
 /// Largest total of cached pixels (each slot is a GPU texture): 256 MB.
 const MAX_CACHE_PIXELS: u64 = 64 * 1024 * 1024;
 
+/// Most pixel bytes batched before they go out, even mid-frame. A frame's ops are held
+/// until EndFrame, and a server that never sends it (or packs a frame with updates that
+/// decompress to far more than they cost on the wire) would otherwise grow the batch
+/// without bound. Splitting a frame only shows it in two parts.
+pub const MAX_BATCH_BYTES: usize = 64 << 20;
+
 /// Win32 error codes rdpgfx expects.
 const OK: u32 = 0;
 const ERROR_NOT_FOUND: u32 = 1168;
@@ -66,7 +72,19 @@ pub enum GfxOp {
     Evict { slot: u16 },
 }
 
-/// The ops of one server frame (or of updates outside any frame).
+impl GfxOp {
+    /// Pixel bytes this op holds (what a queue of ops costs in memory).
+    pub fn bytes(&self) -> usize {
+        match self {
+            Self::Upload { bgra, .. } => bgra.len(),
+            Self::UploadYuv { yuv, .. } => yuv.len(),
+            _ => 0,
+        }
+    }
+}
+
+/// The ops of one server frame (or of updates outside any frame, or the first part of a
+/// frame past [`MAX_BATCH_BYTES`]).
 #[derive(Debug, Default)]
 pub struct GfxFrame {
     pub ops: Vec<GfxOp>,
@@ -76,12 +94,21 @@ pub struct GfxFrame {
     pub frame_id: Option<u32>,
 }
 
+impl GfxFrame {
+    /// Pixel bytes the frame holds.
+    pub fn bytes(&self) -> usize {
+        self.ops.iter().map(GfxOp::bytes).sum()
+    }
+}
+
 /// Batching state for the channel (dynamic-channel thread only, behind a mutex for safety).
 #[derive(Default)]
 pub(crate) struct Pipeline {
     in_frame: bool,
     frame_id: u32,
     ops: Vec<GfxOp>,
+    /// Pixel bytes in `ops` (for [`MAX_BATCH_BYTES`]).
+    bytes: usize,
     /// Pixels in all live surfaces (for [`MAX_PIXELS`]).
     pixels: u64,
     /// Pixels in all cache slots (for [`MAX_CACHE_PIXELS`]).
@@ -182,12 +209,16 @@ unsafe fn with_pipeline(gfx: *mut sys::RdpgfxClientContext, f: impl FnOnce(&mut 
     guard(ERROR_INTERNAL_ERROR, || {
         let Some(ctx) = context(gfx) else { return ERROR_INTERNAL_ERROR };
         let mut p = state(ctx).gfx.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = p.ops.len();
         let rc = f(&mut p);
+        p.bytes += p.ops.get(before..).map_or(0, |new| new.iter().map(GfxOp::bytes).sum());
         // A frame that ended goes out (to be acknowledged once shown), and updates
-        // outside a frame go out at once (as GDI's inter-frame update).
-        if !p.in_frame && (!p.ops.is_empty() || p.ended.is_some()) {
+        // outside a frame go out at once (as GDI's inter-frame update). A batch past
+        // MAX_BATCH_BYTES goes out mid-frame (unacknowledged; the frame's end will be).
+        if (!p.in_frame && (!p.ops.is_empty() || p.ended.is_some())) || p.bytes > MAX_BATCH_BYTES {
             let ops = std::mem::take(&mut p.ops);
-            let frame_id = p.ended.take();
+            p.bytes = 0;
+            let frame_id = if p.in_frame { None } else { p.ended.take() };
             drop(p);
             state(ctx).handler().gfx_frame(GfxFrame { ops, frame_id });
         }
@@ -361,6 +392,7 @@ pub(crate) fn disconnected(pipeline: &Mutex<Pipeline>, acks: &Mutex<Acks>) {
     let mut p = pipeline.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     p.in_frame = false;
     p.ops.clear();
+    p.bytes = 0;
     p.ended = None;
 }
 
@@ -655,7 +687,7 @@ unsafe extern "C" fn surface_command(gfx: *mut sys::RdpgfxClientContext, cmd: *c
                 // YUV goes to the GPU as is; a failed update is skipped (see below).
                 // FreeRDP converts AVC444 with its reverse chroma filter, AVC420 without.
                 let filter = cmd.codecId != C::RDPGFX_CODECID_AVC420;
-                if let Ok(rects) = avc(s, cmd) {
+                if let Ok(rects) = avc(s, cmd).map(|r| coalesce(r, s.width, s.height)) {
                     p.ops.extend(rects.into_iter().filter_map(|r| s.upload_yuv(r, filter)));
                 }
                 return OK;
@@ -667,7 +699,7 @@ unsafe extern "C" fn surface_command(gfx: *mut sys::RdpgfxClientContext, cmd: *c
         };
         match updated {
             Ok(rects) => {
-                for r in rects {
+                for r in coalesce(rects, s.width, s.height) {
                     if let Some(op) = s.upload(r) {
                         p.ops.push(op);
                     }
@@ -874,6 +906,19 @@ unsafe fn region_rects(region: &sys::REGION16, w: u32, h: u32) -> Vec<Rect> {
     rects16(p, n, w, h)
 }
 
+/// Updated rectangles to upload: as they are, unless together they cover more than the
+/// surface (overlapping region rectangles would copy the same pixels again and again),
+/// then their bounding box, so one command never uploads more than the surface holds.
+fn coalesce(rects: Vec<Rect>, w: u32, h: u32) -> Vec<Rect> {
+    let area: u64 = rects.iter().map(|r| r.width as u64 * r.height as u64).sum();
+    if area <= u64::from(w) * u64::from(h) || rects.is_empty() {
+        return rects;
+    }
+    let (x0, y0) = rects.iter().fold((i32::MAX, i32::MAX), |(x, y), r| (x.min(r.x), y.min(r.y)));
+    let (x1, y1) = rects.iter().fold((0, 0), |(x, y), r| (x.max(r.x + r.width), y.max(r.y + r.height)));
+    vec![Rect { x: x0, y: y0, width: x1 - x0, height: y1 - y0 }]
+}
+
 /// `r` clipped to a `w`×`h` surface; `None` if nothing is left.
 fn clip16(r: &sys::RECTANGLE_16, w: u32, h: u32) -> Option<Rect> {
     let (l, t) = (u32::from(r.left).min(w), u32::from(r.top).min(h));
@@ -910,6 +955,17 @@ mod tests {
         assert_eq!(clip16(&r(0, 0, 32, 32), 16, 16), Some(Rect { x: 0, y: 0, width: 16, height: 16 }));
         assert_eq!(clip16(&r(20, 0, 30, 10), 16, 16), None);
         assert_eq!(clip16(&r(5, 5, 5, 9), 16, 16), None);
+    }
+
+    #[test]
+    fn overlapping_updates_upload_at_most_the_surface() {
+        let r = |x, y, width, height| Rect { x, y, width, height };
+        let few = vec![r(0, 0, 4, 4), r(8, 8, 4, 4)];
+        assert_eq!(coalesce(few.clone(), 16, 16), few);
+        // A thousand copies of the whole surface become one rectangle.
+        let many = vec![r(2, 3, 10, 10); 1000];
+        assert_eq!(coalesce(many, 16, 16), vec![r(2, 3, 10, 10)]);
+        assert_eq!(coalesce(vec![r(0, 0, 16, 16), r(4, 4, 8, 12)], 16, 16), vec![r(0, 0, 16, 16)]);
     }
 
     #[test]

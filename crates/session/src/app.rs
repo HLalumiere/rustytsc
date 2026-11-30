@@ -470,6 +470,7 @@ impl App {
             }
         }
         self.shared.gfx_queued.fetch_sub(1, Ordering::AcqRel);
+        self.shared.gfx_bytes.fetch_sub(frame.bytes(), Ordering::AcqRel);
         if let Some(id) = frame.frame_id {
             self.pending_acks.push(id);
         }

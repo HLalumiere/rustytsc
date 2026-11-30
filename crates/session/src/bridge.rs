@@ -57,6 +57,12 @@ pub struct Shared {
     pub frames: AtomicU64,
     /// Graphics-pipeline frames sent to the Wayland thread and not yet run.
     pub gfx_queued: std::sync::atomic::AtomicUsize,
+    /// Pixel bytes in those frames.
+    pub gfx_bytes: std::sync::atomic::AtomicUsize,
+    /// The Wayland thread no longer runs frames (it is shutting down): queuing one must
+    /// not wait for room, or the channel thread (and so the session's teardown) would
+    /// wait forever.
+    pub closing: AtomicBool,
 }
 
 impl Shared {
@@ -75,6 +81,10 @@ const MAX_CURSORS: usize = 512;
 /// Graphics frames that may wait for the Wayland thread before the channel thread waits
 /// too (each holds the pixels of its updates).
 pub const MAX_QUEUED_FRAMES: usize = 32;
+
+/// Pixel bytes that may wait in queued frames before the channel thread waits too (a
+/// frame may be big: see [`freerdp::MAX_BATCH_BYTES`]).
+pub const MAX_QUEUED_BYTES: usize = 256 << 20;
 
 /// The handler behind the session: state for prompts, cursors and the shared desktop.
 pub struct Bridge {
@@ -99,14 +109,26 @@ impl Handler for Bridge {
     /// Hand the frame to the Wayland thread.
     /// Frames are acknowledged once shown, which paces a well-behaved server; one that
     /// sends regardless is held back here, so the queue (frames carry pixels) can't grow
-    /// without bound: past [`MAX_QUEUED_FRAMES`] the channel thread waits.
+    /// without bound: past [`MAX_QUEUED_FRAMES`] or [`MAX_QUEUED_BYTES`] the channel
+    /// thread waits. Once the Wayland thread is closing, frames are dropped instead.
     fn gfx_frame(&mut self, frame: freerdp::GfxFrame) {
-        while self.shared.gfx_queued.load(Ordering::Acquire) >= MAX_QUEUED_FRAMES {
+        let s = &self.shared;
+        loop {
+            if s.closing.load(Ordering::Acquire) {
+                return;
+            }
+            let queued = s.gfx_queued.load(Ordering::Acquire);
+            if queued < MAX_QUEUED_FRAMES && (queued == 0 || s.gfx_bytes.load(Ordering::Acquire) < MAX_QUEUED_BYTES) {
+                break;
+            }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        self.shared.gfx_queued.fetch_add(1, Ordering::AcqRel);
+        let bytes = frame.bytes();
+        s.gfx_queued.fetch_add(1, Ordering::AcqRel);
+        s.gfx_bytes.fetch_add(bytes, Ordering::AcqRel);
         if self.tx.send(Event::Gfx(frame)).is_err() {
-            self.shared.gfx_queued.fetch_sub(1, Ordering::AcqRel);
+            s.gfx_queued.fetch_sub(1, Ordering::AcqRel);
+            s.gfx_bytes.fetch_sub(bytes, Ordering::AcqRel);
         }
     }
 

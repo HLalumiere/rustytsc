@@ -18,7 +18,7 @@ mod render;
 mod ui;
 
 use std::process::ExitCode;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use freerdp::sys::{
@@ -72,7 +72,7 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
     let (globals, mut queue) = registry_queue_init::<App>(&conn).map_err(|e| format!("Wayland registry: {e}"))?;
     let qh = queue.handle();
     let mut event_loop: EventLoop<App> = EventLoop::try_new().map_err(|e| format!("event loop: {e}"))?;
-    let shared = Arc::new(Shared { desktop: Mutex::new(Default::default()), paint_queued: AtomicBool::new(false), frames: Default::default(), gfx_queued: Default::default() });
+    let shared = Arc::new(Shared { desktop: Mutex::new(Default::default()), paint_queued: AtomicBool::new(false), frames: Default::default(), gfx_queued: Default::default(), gfx_bytes: Default::default(), closing: AtomicBool::new(false) });
     let mut app = App::new(&conn, &globals, &qh, event_loop.handle(), shared.clone())?;
     // Two roundtrips: one for the globals' initial events, one for the outputs' details.
     for _ in 0..2 {
@@ -138,7 +138,7 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
     let (tx, rx) = channel::channel();
     app.tx = Some(tx.clone());
     let gpu_pipeline = app.gpu.is_some();
-    let bridge = Bridge { shared, tx, allow_store: !opts.public, auth_count: 0, cursors: Default::default(), gpu_pipeline };
+    let bridge = Bridge { shared: shared.clone(), tx, allow_store: !opts.public, auth_count: 0, cursors: Default::default(), gpu_pipeline };
     app.session = Some(Session::start(settings, bridge).map_err(|e| format!("session: {e}"))?);
 
     WaylandSource::new(conn, queue).insert(event_loop.handle()).map_err(|e| format!("event loop: {e}"))?;
@@ -155,13 +155,14 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
     while app.ended.is_none() {
         if let Err(e) = event_loop.dispatch(None, &mut app) {
             eprintln!("Wayland connection lost: {e}");
-            if let Some(s) = &app.session {
-                s.disconnect();
-            }
             break;
         }
     }
+    // No more frames run from here on: the channel thread must not wait for room in the
+    // queue (the session can't finish tearing down while it does).
+    shared.closing.store(true, Ordering::Release);
     if let Some(s) = app.session.take() {
+        s.disconnect();
         s.join();
     }
     Ok(match app.ended.take().unwrap_or(DisconnectReason::Local) {
