@@ -97,6 +97,11 @@ Live dashboard: https://claude.ai/artifact/JcJ2NCDY4DX95hNCzr5acA
   - Hardware pictures come back as NV12 with the chroma split, so the combine and shader path is unchanged. A decoder whose hardware fails switches to software and says so.
   - The overlay shows the decode path.
   - On WSLg (RTX 4070 Ti, NVDEC 2% busy), fullscreen AVC444v2 video is **about 12% of one core, down from 17%** (47% before Stage B). What remains is mostly copies: memcpy about 33% of samples, the GPU and CUDA drivers about 26%, the NV12 split 6%, the combine 6.5%. Zero-copy is what would remove them; it needs bare metal ([issue #2](https://github.com/HLalumiere/rustytsc/issues/2)).
+- **Stage B Phase 4: frame pacing.**
+  - The rdpgfx `OnOpen` callback turns off FreeRDP's automatic acknowledgements. Each `GfxFrame` carries its frame id, and the main thread acknowledges it (`SessionHandle::ack_gfx_frame`, sent from the session thread) once the main window swaps it onto the screen, or after 50 ms if nothing draws (a hidden or minimized window). The server, which waits for acknowledgements, is thereby paced to what is shown.
+  - A server that keeps sending is held back: past 32 queued frames the channel thread waits.
+  - The overlay shows queue depths.
+  - Verified live: "very smooth and responsive, almost like local".
 - **Hidden cursors on WSLg:**
   - The problem: when a page hides the cursor (YouTube when idle), Windows sends an all-transparent cursor. WSLg draws that as a black square, and it ignores Wayland's "no cursor".
   - The fix: all-transparent cursors count as hidden. On WSL a hidden cursor is a single transparent pixel; elsewhere it is "no cursor". Verified live.

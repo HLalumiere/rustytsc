@@ -82,6 +82,9 @@ const BTN_EXTRA: u32 = 0x114;
 /// being filled); a fourth is made only if the compositor holds on to all of them.
 const MAX_BUFFERS: usize = 4;
 
+/// Longest a shown graphics frame waits for a swap before it is acknowledged anyway.
+const ACK_AFTER: Duration = Duration::from_millis(50);
+
 /// One shm buffer and the regions it is missing compared to the shared desktop.
 struct Buf {
     buffer: Buffer,
@@ -208,6 +211,10 @@ pub struct App {
     /// The GPU (one EGL context for every window), unless shm is used (RUSTYTSC_RENDERER=shm,
     /// or EGL failed). Last, so it is dropped after every window's target.
     pub gpu: Option<Gpu>,
+    /// Graphics frames run but not yet on screen, to acknowledge after the next swap.
+    pub(super) pending_acks: Vec<u32>,
+    /// Fallback for [`pending_acks`](Self::pending_acks) when no window draws.
+    ack_timer: Option<smithay_client_toolkit::reexports::calloop::RegistrationToken>,
 }
 
 /// The GPU, unless RUSTYTSC_RENDERER=shm asks for shm or EGL can't be set up (then say
@@ -295,6 +302,8 @@ impl App {
             tx: None,
             last_serial: 0,
             gpu: gpu(conn),
+            pending_acks: Vec::new(),
+            ack_timer: None,
         })
     }
 
@@ -435,7 +444,12 @@ impl App {
                 self.lose_gpu(&e);
             }
         }
+        let shown = self.win.as_ref().map_or(0, |w| w.presented);
         self.present_main(qh);
+        // Frames that reached the screen with this swap are acknowledged now.
+        if self.win.as_ref().map_or(0, |w| w.presented) != shown && !self.pending_acks.is_empty() {
+            self.flush_acks();
+        }
         for i in 0..self.extras.len() {
             self.present_extra(i, qh);
         }
@@ -449,7 +463,14 @@ impl App {
                 self.shared.desktop().set_size(*width, *height);
             }
         }
-        let Some(g) = self.gpu.as_mut() else { return };
+        self.shared.gfx_queued.fetch_sub(1, Ordering::AcqRel);
+        if let Some(id) = frame.frame_id {
+            self.pending_acks.push(id);
+        }
+        let Some(g) = self.gpu.as_mut() else {
+            self.flush_acks();
+            return;
+        };
         match g.run_gfx(frame) {
             Ok(damage) => {
                 for win in self.win.iter_mut().chain(self.extras.iter_mut()) {
@@ -460,6 +481,32 @@ impl App {
                 self.present(qh);
             }
             Err(e) => self.lose_gpu(&format!("graphics pipeline: {e}")),
+        }
+        // Normally the main window's next swap acknowledges the frame; a hidden or
+        // minimized window may not draw, so don't let the server wait longer than this.
+        if !self.pending_acks.is_empty() && self.ack_timer.is_none() {
+            self.ack_timer = self
+                .loop_handle
+                .insert_source(Timer::from_duration(ACK_AFTER), |_, _, app: &mut App| {
+                    app.ack_timer = None;
+                    app.flush_acks();
+                    TimeoutAction::Drop
+                })
+                .ok();
+        }
+    }
+
+    /// Acknowledge the frames shown since the last call (they are on screen now).
+    fn flush_acks(&mut self) {
+        if let Some(t) = self.ack_timer.take() {
+            self.loop_handle.remove(t);
+        }
+        if let Some(s) = &self.session {
+            for id in self.pending_acks.drain(..) {
+                s.ack_gfx_frame(id);
+            }
+        } else {
+            self.pending_acks.clear();
         }
     }
 

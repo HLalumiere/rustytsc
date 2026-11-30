@@ -70,6 +70,10 @@ pub enum GfxOp {
 #[derive(Debug, Default)]
 pub struct GfxFrame {
     pub ops: Vec<GfxOp>,
+    /// The server frame these ops end; acknowledge it with
+    /// [`SessionHandle::ack_gfx_frame`](crate::SessionHandle::ack_gfx_frame) once it is on
+    /// screen. `None` for updates outside a frame.
+    pub frame_id: Option<u32>,
 }
 
 /// Batching state for the channel (dynamic-channel thread only, behind a mutex for safety).
@@ -82,6 +86,24 @@ pub(crate) struct Pipeline {
     pixels: u64,
     /// Pixels in all cache slots (for [`MAX_CACHE_PIXELS`]).
     cache_pixels: u64,
+    /// A frame just ended: hand its ops on with this id, even if there are none.
+    ended: Option<u32>,
+    /// The rdpgfx context, while the channel is up (to send acknowledgements).
+    channel: Channel,
+    /// Frames acknowledged so far on this channel (`totalFramesDecoded`).
+    acked: u32,
+}
+
+/// The rdpgfx context pointer; only used under the pipeline lock.
+struct Channel(*mut sys::RdpgfxClientContext);
+
+// Only dereferenced under the pipeline mutex, while the channel is connected.
+unsafe impl Send for Channel {}
+
+impl Default for Channel {
+    fn default() -> Self {
+        Self(std::ptr::null_mut())
+    }
 }
 
 /// What we keep per surface, in rdpgfx's surface table.
@@ -116,6 +138,7 @@ struct CacheEntry {
 /// `gfx` must be the live rdpgfx client context GDI was just attached to.
 pub(crate) unsafe fn install(gfx: *mut sys::RdpgfxClientContext) {
     let g = &mut *gfx;
+    g.OnOpen = Some(on_open);
     g.ResetGraphics = Some(reset_graphics);
     g.StartFrame = Some(start_frame);
     g.EndFrame = Some(end_frame);
@@ -153,11 +176,13 @@ unsafe fn with_pipeline(gfx: *mut sys::RdpgfxClientContext, f: impl FnOnce(&mut 
         let Some(ctx) = context(gfx) else { return ERROR_INTERNAL_ERROR };
         let mut p = state(ctx).gfx.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let rc = f(&mut p);
-        // Outside a frame, updates go out at once (as GDI's inter-frame update).
-        if !p.in_frame && !p.ops.is_empty() {
+        // A frame that ended goes out (to be acknowledged once shown), and updates
+        // outside a frame go out at once (as GDI's inter-frame update).
+        if !p.in_frame && (!p.ops.is_empty() || p.ended.is_some()) {
             let ops = std::mem::take(&mut p.ops);
+            let frame_id = p.ended.take();
             drop(p);
-            state(ctx).handler().gfx_frame(GfxFrame { ops });
+            state(ctx).handler().gfx_frame(GfxFrame { ops, frame_id });
         }
         rc
     })
@@ -277,11 +302,56 @@ unsafe extern "C" fn start_frame(gfx: *mut sys::RdpgfxClientContext, pdu: *const
 }
 
 unsafe extern "C" fn end_frame(gfx: *mut sys::RdpgfxClientContext, _pdu: *const sys::RDPGFX_END_FRAME_PDU) -> u32 {
-    // Leaving the frame makes `with_pipeline` hand the batch on.
+    // Leaving the frame makes `with_pipeline` hand the batch on, with its id.
     with_pipeline(gfx, |p| {
         p.in_frame = false;
+        p.ended = Some(p.frame_id);
         OK
     })
+}
+
+/// The channel opened: advertise our capabilities as usual, but leave frame
+/// acknowledgements to us ([`ack`]): a frame is acknowledged once it is on screen, so
+/// the server sends no faster than we show.
+unsafe extern "C" fn on_open(gfx: *mut sys::RdpgfxClientContext, caps: *mut sys::BOOL, acks: *mut sys::BOOL) -> u32 {
+    if !caps.is_null() {
+        *caps = 1;
+    }
+    if !acks.is_null() {
+        *acks = 0;
+    }
+    eprintln!("graphics: GPU pipeline, frames acknowledged once shown");
+    with_pipeline(gfx, |p| {
+        p.channel = Channel(gfx);
+        p.acked = 0;
+        OK
+    })
+}
+
+/// Acknowledge frame `frame_id` (session thread). Nothing if the channel is gone.
+pub(crate) fn ack(pipeline: &Mutex<Pipeline>, frame_id: u32) {
+    let mut p = pipeline.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let gfx = p.channel.0;
+    if gfx.is_null() {
+        return;
+    }
+    p.acked = p.acked.wrapping_add(1);
+    // QUEUE_DEPTH_UNAVAILABLE: we don't report a queue (frames are paced instead).
+    let pdu = sys::RDPGFX_FRAME_ACKNOWLEDGE_PDU { queueDepth: 0, frameId: frame_id, totalFramesDecoded: p.acked };
+    unsafe {
+        if let Some(f) = (*gfx).FrameAcknowledge {
+            let _ = f(gfx, &pdu);
+        }
+    }
+}
+
+/// The channel closed: forget it.
+pub(crate) fn disconnected(pipeline: &Mutex<Pipeline>) {
+    let mut p = pipeline.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    p.channel = Channel::default();
+    p.in_frame = false;
+    p.ops.clear();
+    p.ended = None;
 }
 
 // ---------------------------------------------------------------------------------------

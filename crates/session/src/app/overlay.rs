@@ -206,6 +206,11 @@ impl App {
             format!("Renderer   {renderer}"),
             format!("Codec      {codec}"),
             format!("Decode     {decode}"),
+            format!(
+                "Frames     {} waiting to be drawn, {} drawn awaiting the screen (acknowledged when shown)",
+                self.shared.gfx_queued.load(std::sync::atomic::Ordering::Relaxed),
+                self.pending_acks.len()
+            ),
             format!("Updates    {:.1}/s from the server, {:.1}/s presented", r.updates, r.presented),
             format!("Bitrate    {}{per_update}", bitrate(r.bits)),
             format!("Network    round trip {rtt}{bw}"),

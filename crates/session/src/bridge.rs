@@ -55,6 +55,8 @@ pub struct Shared {
     pub paint_queued: AtomicBool,
     /// Server frames received so far (for the statistics overlay).
     pub frames: AtomicU64,
+    /// Graphics-pipeline frames sent to the Wayland thread and not yet run.
+    pub gfx_queued: std::sync::atomic::AtomicUsize,
 }
 
 impl Shared {
@@ -69,6 +71,10 @@ impl Shared {
 /// Most server cursor shapes kept. FreeRDP's pointer cache already bounds them; this
 /// only guards against a server that never frees.
 const MAX_CURSORS: usize = 512;
+
+/// Graphics frames that may wait for the Wayland thread before the channel thread waits
+/// too (each holds the pixels of its updates).
+pub const MAX_QUEUED_FRAMES: usize = 32;
 
 /// The handler behind the session: state for prompts, cursors and the shared desktop.
 pub struct Bridge {
@@ -91,8 +97,17 @@ impl Handler for Bridge {
     }
 
     /// Hand the frame to the Wayland thread.
+    /// Frames are acknowledged once shown, which paces a well-behaved server; one that
+    /// sends regardless is held back here, so the queue (frames carry pixels) can't grow
+    /// without bound: past [`MAX_QUEUED_FRAMES`] the channel thread waits.
     fn gfx_frame(&mut self, frame: freerdp::GfxFrame) {
-        let _ = self.tx.send(Event::Gfx(frame));
+        while self.shared.gfx_queued.load(Ordering::Acquire) >= MAX_QUEUED_FRAMES {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        self.shared.gfx_queued.fetch_add(1, Ordering::AcqRel);
+        if self.tx.send(Event::Gfx(frame)).is_err() {
+            self.shared.gfx_queued.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 
     /// Prompt on the terminal; give up after two rejected attempts.

@@ -58,6 +58,7 @@ enum Command {
     Input(InputEvent),
     Clip(ClipCommand),
     Resize(u32, u32),
+    GfxAck(u32),
     Layout(layout::Layout),
     Disconnect,
 }
@@ -137,6 +138,18 @@ impl SessionHandle {
     /// if the session has ended.
     pub fn resize_desktop(&self, width: u32, height: u32) -> bool {
         let ok = self.tx.send(Command::Resize(width, height)).is_ok();
+        if ok {
+            unsafe { sys::SetEvent(self.shared.wake.0) };
+        }
+        ok
+    }
+
+    /// Acknowledge graphics frame `frame_id` (see [`GfxFrame`](crate::GfxFrame)): call
+    /// once the frame is on screen. The server sends no further ahead than its
+    /// unacknowledged-frame limit, so this paces it to what we show. Returns false if the
+    /// session has ended.
+    pub fn ack_gfx_frame(&self, frame_id: u32) -> bool {
+        let ok = self.tx.send(Command::GfxAck(frame_id)).is_ok();
         if ok {
             unsafe { sys::SetEvent(self.shared.wake.0) };
         }
@@ -384,6 +397,7 @@ unsafe fn session_loop(
                 Ok(Command::Input(ev)) => send_input(ctx, ev),
                 Ok(Command::Clip(c)) => crate::clipboard::send(ctx, c),
                 Ok(Command::Resize(w, h)) => state(ctx).display.request(w, h),
+                Ok(Command::GfxAck(id)) => crate::gfx::ack(&state(ctx).gfx, id),
                 Ok(Command::Layout(l)) => state(ctx).display.request_layout(&l),
                 Ok(Command::Disconnect) | Err(TryRecvError::Disconnected) => {
                     state(ctx).request_disconnect();
@@ -561,6 +575,8 @@ unsafe extern "C" fn on_channel_disconnected(context: *mut c_void, e: *const sys
         crate::clipboard::disconnected(context as *mut sys::rdpContext, (*e).pInterface as *mut _);
     } else if is_channel(e as *const sys::ChannelConnectedEventArgs, sys::DISP_DVC_CHANNEL_NAME) {
         crate::display::disconnected(&state(context as *mut sys::rdpContext).display);
+    } else if is_channel(e as *const sys::ChannelConnectedEventArgs, sys::RDPGFX_DVC_CHANNEL_NAME) {
+        crate::gfx::disconnected(&state(context as *mut sys::rdpContext).gfx);
     }
     sys::freerdp_client_OnChannelDisconnectedEventHandler(context, e);
 }
