@@ -154,6 +154,16 @@ impl SettingsRef {
                 &restricted
             }
         };
+        // Drives as Linux understands them (FreeRDP would share `/` for `*`).
+        let mapped;
+        let file = match drives_for_linux(file) {
+            Some((f, note)) => {
+                eprintln!("{note}");
+                mapped = f;
+                &mapped
+            }
+            None => file,
+        };
         let text = file.canonical_text();
         unsafe {
             let f = sys::freerdp_client_rdp_file_new();
@@ -229,6 +239,9 @@ impl SettingsRef {
         self.set_bool(B::FreeRDP_HasHorizontalWheel, true)?;
         self.set_bool(B::FreeRDP_HasRelativeMouseEvent, true)?;
         self.set_bool(B::FreeRDP_CertificateCallbackPreferPEM, false)?;
+        // mstsc plays remote audio here unless the file says otherwise (`audiomode` 0 is
+        // its default); FreeRDP's default is off.
+        self.set_bool(B::FreeRDP_AudioPlayback, true)?;
         self.set_u32(U::FreeRDP_OsMajorType, sys::OSMAJORTYPE_UNIX)?;
         // Keyboard layout 0 ("none"): the session keeps the input languages of the remote
         // user's profile instead of adding ours, so the server's culture decides how keys
@@ -258,9 +271,113 @@ impl SettingsRef {
     }
 }
 
+/// `drivestoredirect` (and `redirectdrives`) in Linux terms, or `None` if the file shares
+/// no drives. mstsc's values name Windows drives; FreeRDP passes them to its drive
+/// channel, which on Linux shares `/` (the whole file system) for `*`, and fails the
+/// connection for a path that doesn't exist. So, item by item:
+///
+/// * `*` (all drives, also `redirectdrives:i:1` without a list): the home folder and
+///   removable media as they appear (`%;DynamicDrives`), never `/`;
+/// * `DynamicDrives` and `%` (home): kept;
+/// * a Windows drive (`C:`, `C:\`, `D:\`...): skipped, there is none here;
+/// * a path, or FreeRDP's `name(path)` / `path(name)`: kept if the path exists.
+///
+/// Returns the rewritten file and a line saying what is shared and what was skipped.
+pub fn drives_for_linux(file: &rdpfile::RdpFile) -> Option<(rdpfile::RdpFile, String)> {
+    drives_mapped(file, |p| std::path::Path::new(p).exists())
+}
+
+fn drives_mapped(file: &rdpfile::RdpFile, exists: impl Fn(&str) -> bool) -> Option<(rdpfile::RdpFile, String)> {
+    let list = file.get_str("drivestoredirect").unwrap_or("").trim();
+    let all = file.get_int("redirectdrives").is_some_and(|v| v != 0);
+    if list.is_empty() && !all {
+        return None;
+    }
+    let source = if list.is_empty() { "*" } else { list };
+    let mut keep: Vec<String> = Vec::new();
+    let mut skipped: Vec<String> = Vec::new();
+    let mut add = |v: &str| {
+        if !keep.iter().any(|k| k == v) {
+            keep.push(v.to_string());
+        }
+    };
+    for item in source.split(';').map(str::trim).filter(|i| !i.is_empty()) {
+        let windows_drive = {
+            let b = item.as_bytes();
+            b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && item[2..].trim_matches(['\\', '/']).is_empty()
+        };
+        // FreeRDP's `name(path)` or `path(name)`: either side may be the path.
+        let path_of = |i: &str| -> Option<String> {
+            let (a, b) = i.split_once('(')?;
+            let b = b.strip_suffix(')')?;
+            [a, b].into_iter().find(|p| p.starts_with('/') && exists(p)).map(str::to_string)
+        };
+        match item {
+            "*" => {
+                add("%");
+                add("DynamicDrives");
+            }
+            "%" | "DynamicDrives" => add(item),
+            _ if windows_drive => skipped.push(format!("{item} (a Windows drive)")),
+            _ if item.contains('(') => match path_of(item) {
+                Some(_) => add(item),
+                None => skipped.push(format!("{item} (no such folder)")),
+            },
+            _ if item.starts_with('/') && exists(item) => add(item),
+            _ => skipped.push(format!("{item} (no such folder)")),
+        }
+    }
+    let mut out = file.clone();
+    out.set_str("drivestoredirect", keep.join(";"));
+    // FreeRDP's own meaning of redirectdrives:i:1 is "share /".
+    out.set_int("redirectdrives", 0);
+    let shared: Vec<&str> = keep
+        .iter()
+        .map(|k| match k.as_str() {
+            "%" => "your home folder",
+            "DynamicDrives" => "removable media",
+            other => other,
+        })
+        .collect();
+    let mut note = if shared.is_empty() { "drives: none shared".to_string() } else { format!("drives: sharing {}", shared.join(", ")) };
+    if !skipped.is_empty() {
+        note.push_str(&format!("; skipped {}", skipped.join(", ")));
+    }
+    Some((out, note))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_plays_locally_unless_the_file_turns_it_off() {
+        let with = |text: &str| {
+            let mut s = Settings::new().unwrap();
+            s.apply_client_defaults().unwrap();
+            s.apply_rdp_file(&rdpfile::RdpFile::parse_str(text), FileTrust::Trusted).unwrap();
+            s.get_bool(B::FreeRDP_AudioPlayback)
+        };
+        assert!(with("full address:s:h\n"), "mstsc's default");
+        assert!(with("full address:s:h\naudiomode:i:0\n"));
+        assert!(!with("full address:s:h\naudiomode:i:2\n"));
+    }
+
+    #[test]
+    fn mstsc_drive_values_never_share_the_root() {
+        let f = |s: &str| rdpfile::RdpFile::parse_str(s);
+        let exists = |p: &str| p == "/data" || p == "/home/me/work";
+        let map = |s: &str| drives_mapped(&f(s), exists).map(|(file, note)| (file.get_str("drivestoredirect").unwrap_or("").to_string(), note));
+        assert_eq!(map("full address:s:h\n"), None);
+        assert_eq!(map("drivestoredirect:s:*\n").unwrap(), ("%;DynamicDrives".into(), "drives: sharing your home folder, removable media".into()));
+        // redirectdrives alone means all drives too, and is turned off for FreeRDP.
+        let (file, _) = drives_mapped(&f("redirectdrives:i:1\n"), exists).unwrap();
+        assert_eq!((file.get_str("drivestoredirect"), file.get_int("redirectdrives")), (Some("%;DynamicDrives"), Some(0)));
+        let (list, note) = map("drivestoredirect:s:C:\\;D:;DynamicDrives;/data;/nope;work(/home/me/work);x(/gone)\n").unwrap();
+        assert_eq!(list, "DynamicDrives;/data;work(/home/me/work)");
+        assert_eq!(note, "drives: sharing removable media, /data, work(/home/me/work); skipped C:\\ (a Windows drive), D: (a Windows drive), /nope (no such folder), x(/gone) (no such folder)");
+        assert_eq!(map("drivestoredirect:s:C:\\\n").unwrap(), (String::new(), "drives: none shared; skipped C:\\ (a Windows drive)".into()));
+    }
 
     #[test]
     fn rdp_file_populates_settings() {

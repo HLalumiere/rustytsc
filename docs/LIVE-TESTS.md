@@ -180,6 +180,13 @@ You can stop and resume (`run.sh --resume`), or rerun the failures only (`run.sh
 | G5 long playback | | 10 minutes of music, overlay open | No skips; 0 underruns; buffer near 150 ms; drift within ±0.5% | `Loaded rustytsc backend` | |
 | G6 microphone | `audiocapturemode:i:1`, `/allow:microphone` | Speak, with Sound settings Input or Voice Recorder open | Remote Audio microphone listed, level moves | `Loaded pulse backend for audin` | |
 | G7 microphone not allowed | `audiocapturemode:i:1`, no `/allow` | Sound settings Input | No Remote Audio microphone | no `Loaded pulse backend for audin` | |
+| G8 audio by default | no `audiomode` key | Play sound | Plays locally (mstsc default) | `Loaded rustytsc backend`; no `Loaded fake backend` | |
+
+### I. Drives
+| Id | Setup | You do | Pass when | Auto | Requires |
+|---|---|---|---|---|---|
+| I1 all drives | `drivestoredirect:s:*;C:\`, `/allow:drives` | This PC; copy a file to the home drive | Home and removable media (on WSL the /mnt drives too), never `/`; the file arrives | `drives: sharing your home folder, removable media; skipped C:\ (a Windows drive)` | |
+| I2 one folder | `drivestoredirect:s:/tmp;/no/such/folder` | This PC | Only tmp; connects anyway | `drives: sharing /tmp; skipped /no/such/folder (no such folder)` | |
 
 ### H. Files and robustness
 | Id | Setup | You do | Pass when | Auto | Requires |

@@ -208,3 +208,10 @@ Two logged sessions, WSLg, music and video with sound: one on the GPU pipeline, 
   - The server offered 30 formats and picked AAC, in 10 ms packets.
   - No device of our own is needed: capture has no jitter problem on our side.
   - An untrusted file needs `/allow:microphone` (live tests G6, G7).
+
+## M4 drives (2026-11-30)
+- **Fixed before it could bite: FreeRDP would share `/` for mstsc's `drivestoredirect:s:*`.** WinPR's drive list on Linux is just `/`, and `redirectdrives:i:1` without a list means the same thing. A Windows letter or a missing folder failed the whole connection. `drives_for_linux` (crates/freerdp/src/settings.rs) now rewrites the value first:
+  - `*` becomes `%;DynamicDrives`: home, plus removable media from /run/media, /media and /mnt as they appear. On WSL that includes the Windows drives under /mnt.
+  - Windows letters and missing folders are skipped, with a note.
+- Verified live on WSLg: home, c, d, wsl and wslg are registered, and files copy both ways (live tests I1, I2).
+- **Fixed, audio off by default:** a file without `audiomode` got FreeRDP's default (no playback, the "fake" backend). mstsc's default is to play locally, and that is now our default too (live test G8).

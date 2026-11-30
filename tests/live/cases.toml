@@ -520,6 +520,38 @@ steps = "On the remote, open Sound settings, Input."
 pass = "No Remote Audio microphone: an untrusted file can't turn it on by itself."
 forbid_log = ["Loaded pulse backend for audin"]
 
+[[case]]
+id = "G8"
+area = "audio"
+title = "Audio plays by default"
+args = ["/w:1600", "/h:900"]
+steps = "The file says nothing about audio. Play sound on the remote."
+pass = "You hear it (mstsc's default is to play sound here)."
+require_log = ["Loaded rustytsc backend"]
+forbid_log = ["Loaded fake backend"]
+
+# --- I. Drives ----------------------------------------------------------------------------
+
+[[case]]
+id = "I1"
+area = "drives"
+title = "All drives, mstsc style"
+rdp = { "drivestoredirect" = "s:*;C:\\" }
+args = ["/w:1600", "/h:900", "/allow:drives"]
+steps = "In the session, open This PC; open the home drive, copy a file onto it, and check it appears in your Linux home folder."
+pass = "Your home folder and removable media show as drives (on WSL also the Windows drives under /mnt), never the whole file system; the copied file arrives."
+require_log = ["drives: sharing your home folder, removable media; skipped C:\\ (a Windows drive)", "registered [    drive] device #1:  home"]
+
+[[case]]
+id = "I2"
+area = "drives"
+title = "One folder by path"
+rdp = { "drivestoredirect" = "s:/tmp;/no/such/folder" }
+args = ["/w:1600", "/h:900", "/allow:drives"]
+steps = "In the session, open This PC."
+pass = "Only a tmp drive appears; the session connected although one folder doesn't exist."
+require_log = ["drives: sharing /tmp; skipped /no/such/folder (no such folder)"]
+
 # --- H. Files and robustness ---------------------------------------------------------------
 
 [[case]]
