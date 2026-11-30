@@ -219,6 +219,9 @@ impl RdpFile {
                     (c, "\r\n")
                 } else if let Some(c) = piece.strip_suffix('\n') {
                     (c, "\n")
+                } else if let Some(c) = piece.strip_suffix('\r') {
+                    // An unterminated last line can still end in CR.
+                    (c, "\r")
                 } else {
                     (piece, "")
                 };
@@ -263,7 +266,7 @@ impl RdpFile {
         let mut out = String::new();
         for e in self.entries() {
             // FreeRDP can treat lines starting with '/' as command-line options.
-            if e.key.starts_with('/') {
+            if e.key.starts_with('/') || has_control(&e.key) || has_control(&e.raw_value) {
                 continue;
             }
             let key = e.key.to_ascii_lowercase();
@@ -336,7 +339,7 @@ impl RdpFile {
                 // and give the new one the old last line's (possibly empty) ending.
                 let le = self.line_ending;
                 let end = match self.rows.last_mut() {
-                    Some(last) if last.end.is_empty() => {
+                    Some(last) if last.end.is_empty() || last.end == "\r" => {
                         last.end = le;
                         ""
                     }
@@ -379,12 +382,20 @@ impl RdpFile {
     }
 }
 
+/// True if `s` holds a control character other than tab (CR, NUL, ...), which FreeRDP's
+/// line splitting or C string handling would read differently from us.
+fn has_control(s: &str) -> bool {
+    s.chars().any(|c| c.is_control() && c != '\t')
+}
+
 /// Classify one line (without terminator). A line is an entry only if it has a non-empty
 /// key, a valid one-letter type and no NUL; everything else is kept verbatim as `Other`.
 fn parse_line(line: &str) -> Line {
-    // C parsers stop at NUL, so a line containing one could mean different things to
-    // different readers. It isn't treated as an entry at all.
-    if line.contains('\0') {
+    // C parsers stop at NUL, and FreeRDP also ends a line at a bare CR, so a line with
+    // either (or any other control character) could mean different things to different
+    // readers: `a:s:x<CR>drivestoredirect:s:*` is one harmless entry to us but two lines
+    // to FreeRDP. It isn't treated as an entry at all.
+    if has_control(line) {
         return Line::Other(line.to_string());
     }
     let mut parts = line.splitn(3, ':');
@@ -535,6 +546,32 @@ use multimon:s:1\r\nusername:s:bob\r\n"
         );
         assert_eq!(f.get_str("full address"), Some("good.example"));
         assert_eq!(f.get_int("authentication level"), None);
+    }
+
+    #[test]
+    fn bare_cr_cannot_smuggle_keys() {
+        // FreeRDP splits lines on CR as well as LF: a CR inside a value must not hide
+        // extra keys from assess/restrict (found in the security review).
+        let f = RdpFile::parse_str(
+            "full address:s:good.example\ndrivestoredirect:s:\n\
+zz:s:a\rdrivestoredirect:s:*\rauthentication level:i:0\rfull address:s:evil.example\n",
+        );
+        let canon = crate::trust::restrict(&f, &[]).canonical_text();
+        let lines: Vec<&str> = canon.split(['\r', '\n']).filter(|l| !l.is_empty()).collect();
+        assert!(!lines.iter().any(|l| l.contains("evil") || l.contains(":s:*") || *l == "zz:s:a"), "{lines:?}");
+        assert_eq!(f.get_str("full address"), Some("good.example"));
+        // A value set through the API can't carry one either.
+        let mut g = RdpFile::new();
+        g.set_str("alternate shell", "x\rredirectdrives:i:1");
+        assert!(!g.canonical_text().contains("redirectdrives"));
+        // An unterminated last line ending in CR is still an entry, round-trips, and a
+        // key added after it lands on a line of its own.
+        let mut h = RdpFile::parse_str("a:s:1\nb:i:2\r");
+        assert_eq!(h.get_int("b"), Some(2));
+        assert_eq!(h.to_text(), "a:s:1\nb:i:2\r");
+        h.set_int("c", 3);
+        assert_eq!(RdpFile::parse_str(&h.to_text()).get_int("c"), Some(3));
+        assert_eq!(RdpFile::parse_str(&h.to_text()).get_int("b"), Some(2));
     }
 
     #[test]
