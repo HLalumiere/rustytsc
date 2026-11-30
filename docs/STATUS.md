@@ -101,7 +101,7 @@ Live dashboard: https://claude.ai/artifact/JcJ2NCDY4DX95hNCzr5acA
   - The rdpgfx `OnOpen` callback turns off FreeRDP's automatic acknowledgements. Each `GfxFrame` carries its frame id, and the main thread acknowledges it (`SessionHandle::ack_gfx_frame`, sent from the session thread) once the main window swaps it onto the screen, or after 50 ms if nothing draws (a hidden or minimized window). The server, which waits for acknowledgements, is thereby paced to what is shown.
   - A server that keeps sending is held back: past 32 queued frames the channel thread waits.
   - The overlay shows queue depths.
-  - Verified live: "very smooth and responsive, almost like local".
+  - Verified live: "very smooth and responsive, almost like local". CPU is unchanged at about 11.5% of one core on fullscreen video: pacing changes timing, not the work per frame.
 - **Hidden cursors on WSLg:**
   - The problem: when a page hides the cursor (YouTube when idle), Windows sends an all-transparent cursor. WSLg draws that as a black square, and it ignores Wayland's "no cursor".
   - The fix: all-transparent cursors count as hidden. On WSL a hidden cursor is a single transparent pixel; elsewhere it is "no cursor". Verified live.
