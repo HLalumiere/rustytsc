@@ -139,6 +139,7 @@ Reviewed every change since the M1 review (stats hook, Display Control, system-F
 
 - **M3 closed (2026-11-30).** The MS-RDPEMSC cursor channel (m3-05) is skipped. The host does offer it, but it carries the same pointer updates the fast path already delivers and we already show. It only helps keep cursor updates apart from graphics when graphics travel over UDP, which we don't use. FreeRDP has no client side for it, so it would need our own DVC plugin. Revisit if UDP transport comes.
   - Still to check on bare metal: zero-copy decoding (issue #2), relative mouse, shortcut capture and HiDPI.
+  - Transport is TCP only: the server asks for UDP, and FreeRDP declines because our build leaves out its experimental reliable-UDP client (`WITH_RDPEUDP`). Lossy UDP isn't implemented in FreeRDP. Trying reliable UDP is [issue #4](https://github.com/HLalumiere/rustytsc/issues/4).
 - **Other dynamic channels this host offers that we don't handle yet** (drdynvc debug log), for later milestones:
   - `Microsoft::Windows::RDS::Input` (touch and pen; FreeRDP has the rdpei client, not loaded yet);
   - `TextInput_ServerToClientDVC` (IME text input);
