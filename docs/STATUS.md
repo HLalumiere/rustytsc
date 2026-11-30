@@ -204,3 +204,7 @@ Two logged sessions, WSLg, music and video with sound: one on the GPU pipeline, 
   - FreeRDP loads it (`Loaded rustytsc backend for rdpsnd`), and live playback sounds good: AAC decoded to 44.1 kHz stereo, a 150 ms buffer, 1,830 blocks, no overruns or dropped blocks.
   - Still to check: G5 (10 minutes, underruns stay at 0, drift within ±0.5%) and bare-metal PipeWire.
   - Left in M4 audio: format preference (plan step 7) and microphone input.
+- **Microphone (2026-11-30): works through FreeRDP's own audin channel and PulseAudio**, verified live on WSLg.
+  - The server offered 30 formats and picked AAC, in 10 ms packets.
+  - No device of our own is needed: capture has no jitter problem on our side.
+  - An untrusted file needs `/allow:microphone` (live tests G6, G7).

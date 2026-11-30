@@ -93,6 +93,7 @@ Everything here was tested live against a Windows 11 host on WSLg, unless it say
 ### Redirection
 - **Clipboard text** in both directions.
 - **Audio playback** through our own player: a jitter buffer (150 ms by default, `/audio-latency`), clock-drift correction of at most ±0.5%, fades instead of clicks when the buffer runs dry, and the server's volume. It plays through PulseAudio (WSLg, or PipeWire's PulseAudio service). The statistics overlay shows its format, buffer, drift and underruns.
+- **Microphone** (`audiocapturemode:i:1`; from an untrusted file only with `/allow:microphone`), through FreeRDP's audin channel and PulseAudio; the server picks the format (AAC on Windows 11).
 
 ### Files and testing
 - **`.rdp` files:** reads and writes standard files (UTF-16 or UTF-8) and keeps settings it doesn't know.
@@ -108,7 +109,7 @@ Everything here was tested live against a Windows 11 host on WSLg, unless it say
 
 ### Planned
 - **Transport:** reliable UDP, as mstsc uses ([#4](https://github.com/HLalumiere/rustytsc/issues/4)).
-- **Audio:** microphone input, and a native PipeWire output (playback goes through PulseAudio today, which PipeWire desktops also serve).
+- **Audio:** a native PipeWire output (playback goes through PulseAudio today, which PipeWire desktops also serve), and a choice of audio formats by link speed.
 - **Clipboard:** HTML, RTF, images and file copy.
 - **Devices:** drives, printers (CUPS), smart cards, USB devices, serial ports, cameras and location.
 - **Touch and pen**, with pressure and tilt.

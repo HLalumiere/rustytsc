@@ -500,6 +500,26 @@ steps = "Play music for 10 minutes with the overlay open; glance at the Audio li
 pass = "No skips or crackle; underruns stay at 0; the buffer stays near 150 ms and the drift stays within ±0.5%."
 require_log = ["Loaded rustytsc backend"]
 
+[[case]]
+id = "G6"
+area = "audio"
+title = "Microphone"
+rdp = { "audiocapturemode" = "i:1" }
+args = ["/w:1600", "/h:900", "/allow:microphone"]
+steps = "On the remote, open Sound settings, Input (or Voice Recorder) and speak."
+pass = "A Remote Audio microphone is listed and its level moves with your voice (or the recording plays back)."
+require_log = ["Loaded pulse backend for audin"]
+
+[[case]]
+id = "G7"
+area = "audio"
+title = "Microphone off without /allow"
+rdp = { "audiocapturemode" = "i:1" }
+args = ["/w:1600", "/h:900"]
+steps = "On the remote, open Sound settings, Input."
+pass = "No Remote Audio microphone: an untrusted file can't turn it on by itself."
+forbid_log = ["Loaded pulse backend for audin"]
+
 # --- H. Files and robustness ---------------------------------------------------------------
 
 [[case]]
