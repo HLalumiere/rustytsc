@@ -233,3 +233,6 @@ Two logged sessions, WSLg, music and video with sound: one on the GPU pipeline, 
   - **Remote to local:** the server's "FileGroupDescriptorW" list becomes files under FreeRDP's FUSE mount (`/tmp/FreeRDP.<pid>...`), offered as `text/uri-list` and `x-special/gnome-copied-files`; contents stream on read.
   - **Local to remote:** a local uri-list becomes the packed list, and the helper serves the file contents (`/etc/hostname` copied to the remote desktop).
 - **Our channel callbacks find their context through a table**, since the helper owns cliprdr's `custom`. The capability flags (stream file clipping, locking, huge files) go both ways. Live test F6.
+- **10-minute playback check (G5, 2026-11-30, WSLg): passed.** Final overlay reading: 44.1 kHz stereo, buffer 168 of 150 ms, 143 ms device, drift -0.35%, 0 underruns. Two things to watch:
+  - **Device latency:** WSLg's PulseAudio holds about 143 ms, not the 40 ms we ask for, so sound is heard about 310 ms after it arrives. Wave Confirm reports that, so the server keeps video in step.
+  - **Drift:** the correction settled at -0.35%, close to the ±0.5% limit. WSLg's audio clock runs slow against the server's; a larger mismatch would drain the buffer. Re-check on bare-metal PipeWire, which has a real sound card clock, before considering a wider limit.
