@@ -58,6 +58,7 @@ enum Command {
     Input(InputEvent),
     Clip(ClipCommand),
     Resize(u32, u32),
+    Layout(layout::Layout),
     Disconnect,
 }
 
@@ -136,6 +137,17 @@ impl SessionHandle {
     /// if the session has ended.
     pub fn resize_desktop(&self, width: u32, height: u32) -> bool {
         let ok = self.tx.send(Command::Resize(width, height)).is_ok();
+        if ok {
+            unsafe { sys::SetEvent(self.shared.wake.0) };
+        }
+        ok
+    }
+
+    /// Send a new monitor layout (monitors were added, removed or changed). Sent once
+    /// the Display Control channel is ready, like [`resize_desktop`](Self::resize_desktop);
+    /// the server then resizes the desktop. Returns false if the session has ended.
+    pub fn send_layout(&self, layout: &layout::Layout) -> bool {
+        let ok = self.tx.send(Command::Layout(layout.clone())).is_ok();
         if ok {
             unsafe { sys::SetEvent(self.shared.wake.0) };
         }
@@ -369,6 +381,7 @@ unsafe fn session_loop(
                 Ok(Command::Input(ev)) => send_input(ctx, ev),
                 Ok(Command::Clip(c)) => crate::clipboard::send(ctx, c),
                 Ok(Command::Resize(w, h)) => state(ctx).display.request(w, h),
+                Ok(Command::Layout(l)) => state(ctx).display.request_layout(&l),
                 Ok(Command::Disconnect) | Err(TryRecvError::Disconnected) => {
                     state(ctx).request_disconnect();
                     return DisconnectReason::Local;

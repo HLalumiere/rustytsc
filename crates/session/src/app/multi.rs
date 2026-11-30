@@ -9,14 +9,22 @@
 //!
 //! Extra windows draw only through the GPU renderer, so multi-monitor needs EGL; without
 //! it the session falls back to one window.
+//!
+//! Monitors plugged in, removed or changed while connected (with `dynamic resolution`
+//! on) give a new layout, sent over Display Control; the server resizes the desktop and
+//! the windows move to the new set of monitors.
+
+use std::time::Duration;
 
 use freerdp::Rect;
+use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay_client_toolkit::shell::xdg::window::WindowConfigure;
 use smithay_client_toolkit::shell::WaylandSurface;
 use wayland_client::protocol::wl_output::WlOutput;
 use wayland_client::QueueHandle;
 
 use super::{size_win, App};
+use crate::outputs::LocalOutput;
 use crate::render::Renderer;
 
 /// The monitor layout in use and the outputs it maps to.
@@ -56,7 +64,117 @@ impl Plan {
     }
 }
 
+/// How the session's layout was chosen, to choose it again when monitors change.
+pub struct Hotplug {
+    pub span: bool,
+    /// `selectedmonitors` (empty: all).
+    pub selected: Vec<u32>,
+}
+
+/// Quiet time after the last output event before re-laying out (a monitor coming or
+/// going sends several events, and the compositor may rearrange the others too).
+const SETTLE: Duration = Duration::from_millis(500);
+
+/// The layout for the local outputs: one RDP monitor per output (only the `selected`
+/// IDs, if any, as `/l` lists them), or one spanning them.
+pub fn build_plan(outs: Vec<LocalOutput>, span: bool, selected: &[u32]) -> Result<Plan, String> {
+    let infos: Vec<layout::Output> = outs.iter().map(|o| o.info.clone()).collect();
+    let primary = crate::outputs::primary(&outs);
+    let mode = if span {
+        layout::Mode::Span { selected: selected.to_vec() }
+    } else {
+        layout::Mode::Multimon { selected: selected.to_vec() }
+    };
+    let layout = layout::build(&infos, primary, &mode).map_err(|e| e.to_string())?;
+    // `build` may pick another primary if ours isn't selected.
+    let primary = layout.monitors.iter().find(|m| m.primary).map_or(primary, |m| m.output_id);
+    let primary = if layout.outputs.iter().any(|p| p.output_id == primary) { primary } else { layout.outputs[0].output_id };
+    let outputs = outs
+        .into_iter()
+        .filter(|o| layout.outputs.iter().any(|p| p.output_id == o.info.id))
+        .map(|o| (o.info.id, o.wl))
+        .collect();
+    Ok(Plan { layout, primary, outputs })
+}
+
 impl App {
+    /// An output appeared, changed or went away: in a multi-monitor session, lay the
+    /// session out again once things settle.
+    pub(super) fn outputs_changed(&mut self) {
+        if self.hotplug.is_none() || self.plan.is_none() || self.session.is_none() {
+            return;
+        }
+        if let Some(t) = self.hotplug_timer.take() {
+            self.loop_handle.remove(t);
+        }
+        self.hotplug_timer = self
+            .loop_handle
+            .insert_source(Timer::from_duration(SETTLE), |_, _, app: &mut App| {
+                app.hotplug_timer = None;
+                app.relayout();
+                TimeoutAction::Drop
+            })
+            .ok();
+    }
+
+    /// Build the layout from the outputs there are now; if it changed, send it to the
+    /// server (which resizes the desktop) and put the windows on the new outputs.
+    fn relayout(&mut self) {
+        let Some(h) = &self.hotplug else { return };
+        let outs = self.outputs();
+        if outs.is_empty() {
+            return; // all gone for now (a monitor switching modes); wait for them
+        }
+        let plan = build_plan(outs.clone(), h.span, &h.selected).or_else(|e| {
+            if h.selected.is_empty() {
+                return Err(e);
+            }
+            // A selected monitor went away: use the ones there are.
+            eprintln!("monitors changed: {e}; using all monitors");
+            build_plan(outs, h.span, &[])
+        });
+        let plan = match plan {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("monitors changed: {e}; keeping the old layout");
+                return;
+            }
+        };
+        let Some(old) = &self.plan else { return };
+        if old.layout == plan.layout && old.outputs == plan.outputs {
+            return;
+        }
+        let layout_changed = old.layout != plan.layout;
+        if layout_changed {
+            eprintln!(
+                "monitors changed: {} monitor(s), {}x{} desktop",
+                plan.layout.outputs.len(),
+                plan.layout.desktop_width,
+                plan.layout.desktop_height
+            );
+            if let Some(s) = &self.session {
+                s.send_layout(&plan.layout);
+            }
+        }
+        let primary = plan.output(plan.primary).cloned();
+        if self.shown_monitor.is_some_and(|id| plan.output(id).is_none()) {
+            self.shown_monitor = None;
+        }
+        self.plan = Some(plan);
+        let qh = self.qh();
+        let fullscreen = self.win.as_ref().is_some_and(|w| w.fullscreen);
+        if fullscreen {
+            // New windows for the new set of monitors; the main one moves to the primary.
+            if !self.extras.is_empty() {
+                self.drop_extras(&qh);
+            }
+            if let Some(win) = &self.win {
+                win.window.set_fullscreen(primary.as_ref());
+            }
+        }
+        self.sync_extras(&qh);
+    }
+
     /// After the main window's configure: in fullscreen, show the primary monitor's area
     /// in it and open a window on every other placed output; otherwise close those and
     /// show the whole desktop. Nothing to do without a multi-monitor plan.
@@ -94,18 +212,7 @@ impl App {
         self.update_title();
         if wanted.is_empty() {
             if !self.extras.is_empty() {
-                self.extras.clear();
-                // Destroying the other windows' EGL surfaces leaves the main window's
-                // swaps showing nothing (Mesa on WSLg; no error is reported), so its
-                // renderer starts over too, and redraws everything.
-                if let Some(win) = self.win.as_mut() {
-                    win.gl = None;
-                    let d = self.shared.desktop();
-                    win.damage = vec![Rect { x: 0, y: 0, width: d.width as i32, height: d.height as i32 }];
-                    drop(d);
-                    win.frame_pending = false;
-                }
-                self.present(qh);
+                self.drop_extras(qh);
             }
             return;
         }
@@ -116,6 +223,21 @@ impl App {
                 self.extras.push(w);
             }
         }
+    }
+
+    /// Close the extra windows. Destroying their EGL surfaces leaves the main window's
+    /// swaps showing nothing (Mesa on WSLg; no error is reported), so its renderer starts
+    /// over too, and redraws everything.
+    fn drop_extras(&mut self, qh: &QueueHandle<Self>) {
+        self.extras.clear();
+        if let Some(win) = self.win.as_mut() {
+            win.gl = None;
+            let d = self.shared.desktop();
+            win.damage = vec![Rect { x: 0, y: 0, width: d.width as i32, height: d.height as i32 }];
+            drop(d);
+            win.frame_pending = false;
+        }
+        self.present(qh);
     }
 
     /// A configure for extra window `i`: take the suggested size and scale, then draw.

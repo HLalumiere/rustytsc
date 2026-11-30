@@ -9,6 +9,7 @@ use smithay_client_toolkit::output::{OutputInfo, OutputState};
 use wayland_client::protocol::wl_output::WlOutput;
 
 /// One output and the Wayland object it came from.
+#[derive(Clone)]
 pub struct LocalOutput {
     pub info: Output,
     pub wl: WlOutput,

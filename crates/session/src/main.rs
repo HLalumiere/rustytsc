@@ -99,6 +99,10 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
                 size = (p.layout.desktop_width as u32, p.layout.desktop_height as u32);
                 eprintln!("{} across {} monitors", if span { "spanning" } else { "multi-monitor" }, p.layout.outputs.len());
                 app.plan = Some(p);
+                // Follow monitor changes, as dynamic resolution follows the window.
+                if cfg.display.dynamic_resolution {
+                    app.hotplug = Some(app::multi::Hotplug { span, selected: cfg.display.selected_monitors.clone() });
+                }
             }
             Err(why) => eprintln!("note: {why}; using one window"),
         }
@@ -177,20 +181,7 @@ fn plan(app: &App, fullscreen: bool, span: bool, selected: &[u32]) -> Result<app
     if std::env::var("RUSTYTSC_RENDERER").is_ok_and(|v| v == "shm") {
         return Err("multi-monitor needs the GPU renderer".into());
     }
-    let outs = app.outputs();
-    let infos: Vec<layout::Output> = outs.iter().map(|o| o.info.clone()).collect();
-    let primary = outputs::primary(&outs);
-    let mode = if span {
-        layout::Mode::Span { selected: selected.to_vec() }
-    } else {
-        layout::Mode::Multimon { selected: selected.to_vec() }
-    };
-    let layout = layout::build(&infos, primary, &mode).map_err(|e| e.to_string())?;
-    // `build` may pick another primary if ours isn't selected.
-    let primary = layout.monitors.iter().find(|m| m.primary).map_or(primary, |m| m.output_id);
-    let primary = if layout.outputs.iter().any(|p| p.output_id == primary) { primary } else { layout.outputs[0].output_id };
-    let outputs = outs.into_iter().filter(|o| layout.outputs.iter().any(|p| p.output_id == o.info.id)).map(|o| (o.info.id, o.wl)).collect();
-    Ok(app::multi::Plan { layout, primary, outputs })
+    app::multi::build_plan(app.outputs(), span, selected)
 }
 
 /// Desktop size in pixels: the output's size when fullscreen, else `/w`/`/h`, the file's

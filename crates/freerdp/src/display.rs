@@ -7,7 +7,7 @@
 //! Requests are only ever sent from the session thread.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use std::sync::Mutex;
 
 use crate::sys;
@@ -22,8 +22,10 @@ pub(crate) struct Display {
     disp: AtomicPtr<sys::DispClientContext>,
     /// The server sent its capabilities, so layouts may be sent.
     ready: AtomicBool,
-    /// A requested size not sent yet (newest wins).
-    pending: Mutex<Option<(u32, u32)>>,
+    /// Most monitors the server accepts in a layout (0 until its capabilities arrive).
+    max_monitors: AtomicU32,
+    /// A requested layout not sent yet (newest wins).
+    pending: Mutex<Option<Vec<sys::DISPLAY_CONTROL_MONITOR_LAYOUT>>>,
     /// Wakes the session thread (its command event).
     wake: AtomicPtr<c_void>,
 }
@@ -34,6 +36,7 @@ impl Display {
         Self {
             disp: AtomicPtr::new(std::ptr::null_mut()),
             ready: AtomicBool::new(false),
+            max_monitors: AtomicU32::new(0),
             pending: Mutex::new(None),
             wake: AtomicPtr::new(wake),
         }
@@ -41,7 +44,18 @@ impl Display {
 
     /// Queue a desktop size; [`flush`](Self::flush) sends it when the channel is ready.
     pub(crate) fn request(&self, width: u32, height: u32) {
-        *self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(clamp(width, height));
+        let (w, h) = clamp(width, height);
+        self.set_pending(vec![monitor(w, h)]);
+    }
+
+    /// Queue a whole monitor layout (monitors changed while connected); sent like
+    /// [`request`](Self::request).
+    pub(crate) fn request_layout(&self, l: &layout::Layout) {
+        self.set_pending(layout_monitors(l));
+    }
+
+    fn set_pending(&self, monitors: Vec<sys::DISPLAY_CONTROL_MONITOR_LAYOUT>) {
+        *self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(monitors);
     }
 
     /// Send the waiting request, if any and if the channel is ready. Session thread only.
@@ -56,15 +70,64 @@ impl Display {
         if disp.is_null() {
             return;
         }
-        let Some((width, height)) = self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() else {
+        let Some(mut monitors) = self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() else {
             return;
         };
         let Some(send) = (*disp).SendMonitorLayout else { return };
-        let mut layout = monitor(width, height);
-        let rc = send(disp, 1, &mut layout);
-        if rc != 0 {
-            eprintln!("display control: resize to {width}x{height} failed ({rc:#x})");
+        fit_max(&mut monitors, self.max_monitors.load(Ordering::Acquire));
+        if monitors.is_empty() {
+            return;
         }
+        let rc = send(disp, monitors.len() as u32, monitors.as_mut_ptr());
+        if rc != 0 {
+            let first = &monitors[0];
+            eprintln!(
+                "display control: layout of {} monitor(s), first {}x{}, failed ({rc:#x})",
+                monitors.len(),
+                first.Width,
+                first.Height
+            );
+        }
+    }
+}
+
+/// Keep at most `max` monitors (0: no limit known), the primary first.
+fn fit_max(monitors: &mut Vec<sys::DISPLAY_CONTROL_MONITOR_LAYOUT>, max: u32) {
+    if max == 0 || monitors.len() <= max as usize {
+        return;
+    }
+    monitors.sort_by_key(|m| m.Flags & sys::DISPLAY_CONTROL_MONITOR_PRIMARY == 0);
+    monitors.truncate(max as usize);
+}
+
+/// A layout's monitors as Display Control sends them: desktop coordinates with the
+/// primary at the origin, sizes kept in the protocol's range.
+fn layout_monitors(l: &layout::Layout) -> Vec<sys::DISPLAY_CONTROL_MONITOR_LAYOUT> {
+    l.monitors
+        .iter()
+        .map(|m| {
+            let (w, h) = clamp(m.width().max(0) as u32, m.height().max(0) as u32);
+            sys::DISPLAY_CONTROL_MONITOR_LAYOUT {
+                Flags: if m.primary { sys::DISPLAY_CONTROL_MONITOR_PRIMARY } else { 0 },
+                Left: m.left,
+                Top: m.top,
+                Width: w,
+                Height: h,
+                PhysicalWidth: m.physical_width_mm,
+                PhysicalHeight: m.physical_height_mm,
+                Orientation: m.orientation as u32,
+                DesktopScaleFactor: m.desktop_scale_factor,
+                DeviceScaleFactor: m.device_scale_factor,
+            }
+        })
+        .collect()
+}
+
+impl Display {
+    /// For tests: the layout waiting to be sent.
+    #[cfg(test)]
+    fn pending(&self) -> Option<Vec<sys::DISPLAY_CONTROL_MONITOR_LAYOUT>> {
+        self.pending.lock().unwrap().clone()
     }
 }
 
@@ -110,10 +173,11 @@ pub(crate) fn disconnected(display: &Display) {
 
 /// The server's capabilities (dynamic-channel thread): layouts may now be sent, so wake
 /// the session thread to send any waiting request.
-unsafe extern "C" fn caps(disp: *mut sys::DispClientContext, _max_monitors: u32, _a: u32, _b: u32) -> u32 {
+unsafe extern "C" fn caps(disp: *mut sys::DispClientContext, max_monitors: u32, _a: u32, _b: u32) -> u32 {
     crate::session::guard(0, || {
         let display = (*disp).custom as *const Display;
         if let Some(d) = display.as_ref() {
+            d.max_monitors.store(max_monitors, Ordering::Release);
             d.ready.store(true, Ordering::Release);
             let wake = d.wake.load(Ordering::Acquire);
             if !wake.is_null() {
@@ -143,8 +207,49 @@ mod tests {
         let d = Display::new(std::ptr::null_mut());
         d.request(1280, 720);
         unsafe { d.flush() }; // not ready: kept
-        assert_eq!(*d.pending.lock().unwrap(), Some((1280, 720)));
+        let size = |d: &Display| d.pending().map(|v| v.iter().map(|m| (m.Width, m.Height)).collect::<Vec<_>>());
+        assert_eq!(size(&d), Some(vec![(1280, 720)]));
         d.request(1920, 1080); // newest wins
-        assert_eq!(*d.pending.lock().unwrap(), Some((1920, 1080)));
+        assert_eq!(size(&d), Some(vec![(1920, 1080)]));
+    }
+
+    fn two_monitors() -> layout::Layout {
+        let out = |id, x, w| layout::Output {
+            id,
+            name: String::new(),
+            logical_x: x,
+            logical_y: 0,
+            logical_width: w,
+            logical_height: 1440,
+            pixel_width: w,
+            pixel_height: 1440,
+            scale: 1.0,
+            physical_width_mm: 600,
+            physical_height_mm: 340,
+            orientation: layout::Orientation::Landscape,
+        };
+        layout::build(&[out(1, 0, 2560), out(2, 2560, 1920)], 2, &layout::Mode::Multimon { selected: vec![] }).unwrap()
+    }
+
+    #[test]
+    fn layouts_keep_positions_and_primary() {
+        let ms = layout_monitors(&two_monitors());
+        assert_eq!(ms.len(), 2);
+        let primary: Vec<_> = ms.iter().filter(|m| m.Flags & sys::DISPLAY_CONTROL_MONITOR_PRIMARY != 0).collect();
+        assert_eq!(primary.len(), 1);
+        assert_eq!((primary[0].Left, primary[0].Top, primary[0].Width), (0, 0, 1920));
+        let other = ms.iter().find(|m| m.Flags == 0).unwrap();
+        assert_eq!((other.Left, other.Width, other.Height), (-2560, 2560, 1440));
+        assert_eq!((other.PhysicalWidth, other.DesktopScaleFactor), (600, 100));
+    }
+
+    #[test]
+    fn too_many_monitors_keep_the_primary() {
+        let mut ms = layout_monitors(&two_monitors());
+        fit_max(&mut ms, 0);
+        assert_eq!(ms.len(), 2);
+        fit_max(&mut ms, 1);
+        assert_eq!(ms.len(), 1);
+        assert_ne!(ms[0].Flags & sys::DISPLAY_CONTROL_MONITOR_PRIMARY, 0);
     }
 }

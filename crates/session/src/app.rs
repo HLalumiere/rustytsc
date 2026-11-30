@@ -163,6 +163,10 @@ pub struct App {
     resize_timer: Option<smithay_client_toolkit::reexports::calloop::RegistrationToken>,
     /// The last desktop size asked of the server.
     resize_sent: Option<(u32, u32)>,
+    /// Follow monitor changes in a multi-monitor session (see `multi.rs`).
+    pub hotplug: Option<multi::Hotplug>,
+    /// Pending re-layout after a monitor change.
+    hotplug_timer: Option<smithay_client_toolkit::reexports::calloop::RegistrationToken>,
     pub bar_enabled: bool,
     /// The bar stays put instead of hiding (`pinconnectionbar`; the pin button toggles it).
     pub bar_pinned: bool,
@@ -246,6 +250,8 @@ impl App {
             dynamic_resolution: true,
             resize_timer: None,
             resize_sent: None,
+            hotplug: None,
+            hotplug_timer: None,
             bar_enabled: true,
             bar_pinned: true,
             host: String::new(),
@@ -948,12 +954,18 @@ impl OutputHandler for App {
     fn output_state(&mut self) -> &mut OutputState {
         &mut self.output_state
     }
-    /// Outputs are read on demand (`output_pixels`); M2 reacts to hotplug.
-    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
-    /// See `new_output`.
-    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
-    /// See `new_output`.
-    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    /// A monitor was plugged in: a multi-monitor session re-lays itself out.
+    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {
+        self.outputs_changed();
+    }
+    /// A monitor changed (mode, scale, position): as for `new_output`.
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {
+        self.outputs_changed();
+    }
+    /// A monitor went away: as for `new_output`.
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {
+        self.outputs_changed();
+    }
 }
 
 impl ShmHandler for App {
