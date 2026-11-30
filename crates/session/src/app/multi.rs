@@ -25,7 +25,7 @@ use wayland_client::QueueHandle;
 
 use super::{size_win, App};
 use crate::outputs::LocalOutput;
-use crate::render::Renderer;
+
 
 /// The monitor layout in use and the outputs it maps to.
 pub struct Plan {
@@ -265,7 +265,8 @@ impl App {
     /// Draw extra window `i`'s damage through its own GPU renderer. A window whose
     /// renderer can't be set up stays black (and says so once).
     pub(super) fn present_extra(&mut self, i: usize, qh: &QueueHandle<Self>) {
-        let Self { extras, shared, conn, .. } = self;
+        let Self { extras, shared, gpu, .. } = self;
+        let Some(g) = gpu.as_mut() else { return };
         let Some(win) = extras.get_mut(i) else { return };
         if !win.configured || win.frame_pending || win.size.0 == 0 || win.size.1 == 0 {
             return;
@@ -279,24 +280,25 @@ impl App {
             ((win.size.1 as f64 * win.scale).round() as u32).max(1),
         );
         if win.gl.is_none() {
-            match Renderer::new(conn, win.window.wl_surface(), out.0, out.1) {
-                Ok(r) => win.gl = Some(r),
+            match g.target(win.window.wl_surface(), out.0, out.1) {
+                Ok(t) => win.gl = Some(t),
                 Err(e) => {
-                    eprintln!("monitor window: EGL unavailable ({e})");
+                    eprintln!("monitor window: EGL surface failed ({e})");
                     win.configured = false; // don't try again
                     return;
                 }
             }
         }
-        let Some(r) = win.gl.as_mut() else { return };
+        let Some(t) = win.gl.as_mut() else { return };
         let damage = std::mem::take(&mut win.damage);
-        if damage.is_empty() && r.output_size() == out {
+        if damage.is_empty() && t.output_size() == out {
             return;
         }
         let full = Rect { x: 0, y: 0, width: desk.width as i32, height: desk.height as i32 };
+        drop(desk);
         let surface = win.window.wl_surface();
         surface.frame(qh, surface.clone());
-        match r.present(&desk, &damage, win.view.unwrap_or(full), out) {
+        match g.draw(t, win.view.unwrap_or(full), out) {
             Ok(()) => win.frame_pending = true,
             Err(e) => eprintln!("monitor window: {e}"),
         }

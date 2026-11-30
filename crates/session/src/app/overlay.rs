@@ -183,8 +183,8 @@ impl App {
         let r = o.samples.rates();
         let win = self.win.as_ref()?;
 
-        let renderer = match &win.gl {
-            Some(gl) => format!("EGL/GLES · {}", crate::prompt::clean(&gl.renderer_name(), false)),
+        let renderer = match &self.gpu {
+            Some(g) => format!("EGL/GLES · {}", crate::prompt::clean(&g.renderer_name(), false)),
             None => "shm (CPU copy)".into(),
         };
         let codec = match net.codec {

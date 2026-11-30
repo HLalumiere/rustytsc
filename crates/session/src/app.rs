@@ -57,7 +57,7 @@ use smithay_client_toolkit::data_device_manager::DataDeviceManagerState;
 use crate::cursor::CursorShape;
 use crate::desktop::add_damage;
 use crate::keymap;
-use crate::render::Renderer;
+use crate::render::{Gpu, Target};
 
 mod clip;
 mod bar;
@@ -90,8 +90,8 @@ struct Buf {
 
 /// The session window and its presentation state.
 struct Win {
-    /// GPU renderer, when EGL works; dropped before the window it draws into.
-    gl: Option<Renderer>,
+    /// The window's EGL surface, when the GPU is used; dropped before the window.
+    gl: Option<Target>,
     /// Our own decorations, when the compositor doesn't draw them (dropped before the
     /// window, like the renderer).
     frame: Option<frame::Frame>,
@@ -144,8 +144,6 @@ pub struct App {
     pub ended: Option<DisconnectReason>,
     pub title: String,
     pub start_fullscreen: bool,
-    /// Try EGL/GLES presentation (off with RUSTYTSC_RENDERER=shm or after a failure).
-    use_gl: bool,
     win: Option<Win>,
     /// Fullscreen windows on the other monitors (multi-monitor fullscreen).
     extras: Vec<Win>,
@@ -207,6 +205,27 @@ pub struct App {
     pub tx: Option<Sender<Event>>,
     /// Serial of the latest key press, button press or enter; needed to set the selection.
     last_serial: u32,
+    /// The GPU (one EGL context for every window), unless shm is used (RUSTYTSC_RENDERER=shm,
+    /// or EGL failed). Last, so it is dropped after every window's target.
+    pub gpu: Option<Gpu>,
+}
+
+/// The GPU, unless RUSTYTSC_RENDERER=shm asks for shm or EGL can't be set up (then say
+/// why once).
+fn gpu(conn: &Connection) -> Option<Gpu> {
+    if std::env::var("RUSTYTSC_RENDERER").is_ok_and(|v| v == "shm") {
+        return None;
+    }
+    match Gpu::new(conn) {
+        Ok(g) => {
+            eprintln!("rendering with EGL/GLES on {}", g.renderer_name());
+            Some(g)
+        }
+        Err(e) => {
+            eprintln!("EGL unavailable ({e}); using shm buffers");
+            None
+        }
+    }
 }
 
 impl App {
@@ -242,7 +261,6 @@ impl App {
             ended: None,
             title: "Remote Desktop".into(),
             start_fullscreen: false,
-            use_gl: std::env::var("RUSTYTSC_RENDERER").map_or(true, |v| v != "shm"),
             win: None,
             overlay: None,
             extras: Vec::new(),
@@ -276,6 +294,7 @@ impl App {
             shortcuts: shortcuts::Shortcuts::new(globals, qh),
             tx: None,
             last_serial: 0,
+            gpu: gpu(conn),
         })
     }
 
@@ -407,15 +426,37 @@ impl App {
                 add_damage(&mut win.damage, *r);
             }
         }
+        // The GPU copy of the desktop is shared by every window: update it once.
+        if let Some(g) = self.gpu.as_mut() {
+            let desk = self.shared.desktop();
+            if let Err(e) = g.upload(&desk, &fresh) {
+                drop(desk);
+                self.lose_gpu(&e);
+            }
+        }
         self.present_main(qh);
         for i in 0..self.extras.len() {
             self.present_extra(i, qh);
         }
     }
 
+    /// The GPU failed: say why, drop every window's target and then the context, and
+    /// draw with shm from now on (everything again).
+    fn lose_gpu(&mut self, why: &str) {
+        eprintln!("{why}; switching to shm buffers");
+        let d = self.shared.desktop();
+        let full = Rect { x: 0, y: 0, width: d.width as i32, height: d.height as i32 };
+        drop(d);
+        for win in self.win.iter_mut().chain(self.extras.iter_mut()) {
+            win.gl = None;
+            win.damage = vec![full];
+        }
+        self.gpu = None;
+    }
+
     /// Draw the main window: its damage, scaled from its view to its size.
     fn present_main(&mut self, qh: &QueueHandle<Self>) {
-        let Self { win, pool, shared, conn, use_gl, loop_handle, .. } = self;
+        let Self { win, pool, shared, gpu, loop_handle, .. } = self;
         let Some(win) = win.as_mut() else { return };
         if !win.configured || win.frame_pending {
             return;
@@ -435,7 +476,8 @@ impl App {
 
         // GPU path: upload the damage and swap (which commits). Falls back to shm for
         // good if EGL can't be set up or a swap fails.
-        if *use_gl {
+        let mut gpu_failed = None;
+        if let Some(g) = gpu.as_mut() {
             // Drawn at the window's device-pixel size, so the GPU does any scaling (the
             // viewport then maps it 1:1, or by the fractional scale). Without a viewport
             // the surface can only be the desktop's size.
@@ -447,38 +489,33 @@ impl App {
                 _ => (w, h),
             };
             if win.gl.is_none() {
-                match Renderer::new(conn, win.window.wl_surface(), out.0, out.1) {
-                    Ok(r) => {
-                        eprintln!("rendering with EGL/GLES on {}", r.renderer_name());
-                        win.gl = Some(r);
-                    }
-                    Err(e) => {
-                        eprintln!("EGL unavailable ({e}); using shm buffers");
-                        *use_gl = false;
-                    }
+                match g.target(win.window.wl_surface(), out.0, out.1) {
+                    Ok(t) => win.gl = Some(t),
+                    Err(e) => gpu_failed = Some(e),
                 }
             }
-            if let Some(r) = win.gl.as_mut() {
+            if let Some(t) = win.gl.as_mut() {
                 // A new window size needs a new frame even if the desktop didn't change.
-                if damage.is_empty() && r.output_size() == out {
+                if damage.is_empty() && t.output_size() == out {
                     return;
                 }
                 let surface = win.window.wl_surface();
                 surface.frame(qh, surface.clone());
-                match r.present(&desk, &damage, win.view.unwrap_or(full), out) {
+                match g.draw(t, win.view.unwrap_or(full), out) {
                     Ok(()) => {
                         win.frame_pending = true;
                         win.presented += 1;
                         return;
                     }
-                    Err(e) => {
-                        eprintln!("{e}; switching to shm buffers");
-                        win.gl = None;
-                        *use_gl = false;
-                        damage = vec![full];
-                    }
+                    Err(e) => gpu_failed = Some(e),
                 }
             }
+        }
+        if let Some(e) = gpu_failed {
+            drop(desk);
+            self.lose_gpu(&e);
+            self.present_main(qh);
+            return;
         }
         for b in &mut win.bufs {
             for r in &damage {
