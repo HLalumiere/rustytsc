@@ -105,7 +105,11 @@ Live dashboard: https://claude.ai/artifact/JcJ2NCDY4DX95hNCzr5acA
 - **Hidden cursors on WSLg:**
   - The problem: when a page hides the cursor (YouTube when idle), Windows sends an all-transparent cursor. WSLg draws that as a black square, and it ignores Wayland's "no cursor".
   - The fix: all-transparent cursors count as hidden. On WSL a hidden cursor is a single transparent pixel; elsewhere it is "no cursor". Verified live.
-
+- **Relative mouse mode (m3-04)**, in `app/relmouse.rs`:
+  - Ctrl+Alt+M locks the pointer (`zwp_pointer_constraints_v1`, persistent) and sends unaccelerated `zwp_relative_pointer_v1` deltas as `InputEvent::RelMove`. Buttons go as `RelButton`, without a position. The local cursor is hidden while locked.
+  - Servers with RDP 10.12+ relative input get relative events. Older ones get absolute moves built from the deltas, without FreeRDP's warning on every event.
+  - Ctrl+Alt+M again, or losing keyboard focus, releases the pointer.
+  - WSLg offers both protocols and accepts the lock, but never locks (the real cursor is Windows'), so after a second the client says so and gives up. Needs a bare-metal check (GNOME, KDE, Sway).
 ## M3 findings (2026-11-29)
 - **VA-API on WSLg doesn't work:** Ubuntu 24.04's `mesa-va-drivers` (Mesa 25.2.8) has `d3d12_drv_video.so`, but `vaInitialize` fails ("MESA-LOADER: failed to retrieve device information", before libd3d12 is loaded) on both `/dev/dri/card0` and `renderD128`, with the user in the `render` group. Ubuntu also builds Mesa's video drivers without H.264/HEVC (patents). VA-API stays the target for Intel/AMD on bare metal.
 - **NVDEC works on WSLg:** WSL exposes `libnvcuvid`, and the system FFmpeg has `h264_nvdec`/CUDA. FreeRDP's FFmpeg decoder uses it with `FREERDP_HWCTX_TYPE=cuda FREERDP_HWCTX_DEVICE=0`, but only when `FreeRDP_SoftwareGdi` is off (it is on by default; with it on FreeRDP skips hardware decode without logging anything).

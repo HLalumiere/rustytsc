@@ -48,6 +48,11 @@ pub enum InputEvent {
     Unicode { code: u16, down: bool },
     MouseMove { x: i32, y: i32 },
     MouseButton { button: MouseButton, down: bool, x: i32, y: i32 },
+    /// Relative motion (pointer locked): sent as relative events when the server takes
+    /// them (RDP 10.12+), else added to the last position and sent as an absolute move.
+    RelMove { dx: i32, dy: i32 },
+    /// A button while the pointer is locked: no position, so the remote cursor stays put.
+    RelButton { button: MouseButton, down: bool },
     /// Wheel steps in 1/120 units. Positive means up (vertical) or right (horizontal).
     Wheel { delta: i16, horizontal: bool },
     /// Window gained focus. Lock-key state: bit0 scroll, bit1 num, bit2 caps, bit3 kana.
@@ -476,6 +481,48 @@ unsafe fn send_input(ctx: *mut sys::rdpContext, ev: InputEvent) {
                         f |= sys::PTR_XFLAGS_DOWN;
                     }
                     sys::freerdp_client_send_extended_button_event(cctx, 0, f as u16, x, y);
+                }
+            }
+        }
+        InputEvent::RelMove { dx, dy } => {
+            use sys::FreeRDP_Settings_Keys_Bool as B;
+            use sys::FreeRDP_Settings_Keys_UInt32 as U;
+            let s = (*ctx).settings;
+            if sys::freerdp_settings_get_bool(s, B::FreeRDP_HasRelativeMouseEvent) != 0 {
+                let d = |v: i32| v.clamp(i16::MIN as i32, i16::MAX as i32);
+                sys::freerdp_client_send_button_event(cctx, 1, sys::PTR_FLAGS_MOVE as u16, d(dx), d(dy));
+            } else {
+                // Absolute fallback: FreeRDP's own logs a warning per event.
+                let w = sys::freerdp_settings_get_uint32(s, U::FreeRDP_DesktopWidth).max(1) as i32;
+                let h = sys::freerdp_settings_get_uint32(s, U::FreeRDP_DesktopHeight).max(1) as i32;
+                let x = ((*cctx).lastX + dx).clamp(0, w - 1);
+                let y = ((*cctx).lastY + dy).clamp(0, h - 1);
+                sys::freerdp_client_send_button_event(cctx, 0, sys::PTR_FLAGS_MOVE as u16, x, y);
+            }
+        }
+        InputEvent::RelButton { button, down } => {
+            use sys::FreeRDP_Settings_Keys_Bool as B;
+            let rel = sys::freerdp_settings_get_bool((*ctx).settings, B::FreeRDP_HasRelativeMouseEvent) != 0;
+            // Relative: no motion; absolute: at the last position.
+            let (r, x, y) = if rel { (1, 0, 0) } else { (0, (*cctx).lastX, (*cctx).lastY) };
+            match button {
+                MouseButton::Left | MouseButton::Right | MouseButton::Middle => {
+                    let mut f = match button {
+                        MouseButton::Left => sys::PTR_FLAGS_BUTTON1,
+                        MouseButton::Right => sys::PTR_FLAGS_BUTTON2,
+                        _ => sys::PTR_FLAGS_BUTTON3,
+                    };
+                    if down {
+                        f |= sys::PTR_FLAGS_DOWN;
+                    }
+                    sys::freerdp_client_send_button_event(cctx, r, f as u16, x, y);
+                }
+                MouseButton::X1 | MouseButton::X2 => {
+                    let mut f = if button == MouseButton::X1 { sys::PTR_XFLAGS_BUTTON1 } else { sys::PTR_XFLAGS_BUTTON2 };
+                    if down {
+                        f |= sys::PTR_XFLAGS_DOWN;
+                    }
+                    sys::freerdp_client_send_extended_button_event(cctx, r, f as u16, x, y);
                 }
             }
         }

@@ -34,7 +34,7 @@ Multi-monitor fullscreen is next.
 | **M0: Foundation** | Cargo workspace, vendored FreeRDP build, `freerdp-sys` bindings, safe `freerdp` wrapper, `.rdp` parser/writer, monitor layout logic | ✅ Done |
 | **M1: First pixels** | Wayland window, NLA logon, EGL/GLES rendering (shm fallback), keyboard and mouse, server cursors, text clipboard, certificate and credential prompts, mstsc-style CLI | ✅ Done |
 | **M2: mstsc fullscreen** | One fullscreen surface per monitor, `multimon`/`span`/`selectedmonitors`, HiDPI and fractional scaling, hotplug through DISPLAYCONTROL, shortcut capture, connection bar with statistics overlay, `/l` | 🚧 In progress (`/l`, statistics overlay, connection bar, dynamic resolution, multi-monitor and span fullscreen, monitor hotplug and shortcut capture done; HiDPI and shortcut capture still need a bare-metal check) |
-| **M3: Acceleration** | VA-API zero-copy H.264 (AVC420/AVC444), GPU compositing, frame pacing, latency tuning, relative mouse | 🚧 In progress (GPU graphics pipeline, H.264 color conversion and decoding on the GPU done: video CPU 47% → 12%; frames paced to the display; next, relative mouse) |
+| **M3: Acceleration** | VA-API zero-copy H.264 (AVC420/AVC444), GPU compositing, frame pacing, latency tuning, relative mouse | 🚧 In progress (GPU graphics pipeline, H.264 color conversion and decoding on the GPU done: video CPU 47% → 12%; frames paced to the display; relative mouse built, needs a bare-metal check) |
 | **M4: Redirection** | PipeWire audio in/out, rich clipboard and file copy, drives, printers, smart cards, USB, cameras, touch and pen | ⏳ Planned |
 | **M5: Enterprise** | RD Gateway, Kerberos/KDC proxy, Entra ID (AAD) sign-in, RemoteApp, signed `.rdp` files, libsecret credential storage, auto-reconnect | ⏳ Planned |
 | **M6: App and packaging** | GTK4 connection dialog with mstsc's tabs, Save As `.rdp`, Flatpak, deb/rpm, CI | ⏳ Planned |
@@ -115,7 +115,9 @@ bash scripts/cargo.sh run -p rustytsc-session -- /l                            #
 
 Credentials and certificate questions are asked in the terminal for now.
 Ctrl+Alt+Enter toggles fullscreen; Ctrl+Alt+F12 shows statistics (renderer, codec, update
-and present rates, bitrate, round-trip time), averaged over 5 seconds.
+and present rates, decode path, bitrate, round-trip time), averaged over 5 seconds;
+Ctrl+Alt+PgUp/PgDn switches the remote monitor shown in a window; Ctrl+Alt+M locks the
+pointer for relative mouse input (games, 3D programs) and releases it again.
 
 ## Development
 

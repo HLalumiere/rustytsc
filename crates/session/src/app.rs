@@ -65,11 +65,13 @@ mod frame;
 pub mod multi;
 mod overlay;
 mod resize;
+mod relmouse;
 mod shortcuts;
 
 /// evdev codes used for local shortcuts and pointer buttons.
 const KEY_ENTER: u32 = 28;
 const KEY_F12: u32 = 88;
+const KEY_M: u32 = 50;
 const KEY_PAGEUP: u32 = 104;
 const KEY_PAGEDOWN: u32 = 109;
 const BTN_LEFT: u32 = 0x110;
@@ -204,6 +206,8 @@ pub struct App {
     clip: clip::Clip,
     /// Shortcut capture (`keyboardhook`).
     shortcuts: shortcuts::Shortcuts,
+    /// Relative mouse mode (Ctrl+Alt+M).
+    rel: relmouse::RelMouse,
     /// Sends events to our own loop (clipboard helper threads use it).
     pub tx: Option<Sender<Event>>,
     /// Serial of the latest key press, button press or enter; needed to set the selection.
@@ -299,6 +303,7 @@ impl App {
             cursor_buf: None,
             clip: clip::Clip::new(DataDeviceManagerState::bind(globals, qh).ok()),
             shortcuts: shortcuts::Shortcuts::new(globals, qh),
+            rel: relmouse::RelMouse::new(globals, qh),
             tx: None,
             last_serial: 0,
             gpu: gpu(conn),
@@ -665,7 +670,9 @@ impl App {
     /// via the cursor surface's viewport; without one they show at buffer size.
     fn apply_cursor(&mut self, qh: &QueueHandle<Self>) {
         let (Some(serial), Some(p)) = (self.pointer_serial, &self.pointer) else { return };
-        let img = match &self.cursor {
+        // Relative mouse mode hides the local cursor while the pointer is locked.
+        let shape = if self.rel.locked { CursorShape::Hidden } else { self.cursor.clone() };
+        let img = match &shape {
             CursorShape::Default => {
                 let _ = p.set_cursor(&self.conn, CursorIcon::Default);
                 return;
@@ -764,6 +771,12 @@ impl App {
             self.toggle_fullscreen();
             return;
         }
+        if down && !repeat && evdev == KEY_M && self.mods.ctrl && self.mods.alt {
+            self.swallowed.insert(evdev);
+            let qh = self.qh();
+            self.toggle_relative_mouse(&qh);
+            return;
+        }
         if down && !repeat && evdev == KEY_F12 && self.mods.ctrl && self.mods.alt {
             self.swallowed.insert(evdev);
             self.toggle_overlay();
@@ -838,6 +851,10 @@ impl App {
         self.update_bar(); // not fullscreen: removes the bar
         self.extras.clear();
         self.shortcuts.release(); // its surface is going away
+        if self.rel.active() {
+            self.release_pointer();
+        }
+        self.rel.focus = None;
         self.shortcuts.focus = None;
         self.win = None; // renderer, frame and toplevel, in that order
         self.pointer_serial = None;
@@ -1004,6 +1021,10 @@ impl KeyboardHandler for App {
             self.send(InputEvent::Key { scancode: sc, down: false, repeat: false });
         }
         self.swallowed.clear();
+        // Relative mode needs the keyboard too (Ctrl+Alt+M is how it ends).
+        if self.rel.active() {
+            self.release_pointer();
+        }
         self.shortcuts.focus = None;
         self.update_shortcuts();
     }
@@ -1045,10 +1066,18 @@ impl PointerHandler for App {
                 PointerEventKind::Enter { serial } => {
                     self.pointer_serial = Some(serial);
                     self.last_serial = serial;
+                    self.rel.focus = Some(e.surface.clone());
                     self.apply_cursor(qh);
-                    self.send(InputEvent::MouseMove { x, y });
+                    // Locked, the remote pointer belongs to the program, not to us.
+                    if !self.rel.locked {
+                        self.send(InputEvent::MouseMove { x, y });
+                    }
                 }
-                PointerEventKind::Leave { .. } => self.pointer_serial = None,
+                PointerEventKind::Leave { .. } => {
+                    self.pointer_serial = None;
+                    self.rel.focus = None;
+                }
+                PointerEventKind::Motion { .. } if self.rel.locked => {}
                 PointerEventKind::Motion { .. } => self.send(InputEvent::MouseMove { x, y }),
                 PointerEventKind::Press { button, .. } | PointerEventKind::Release { button, .. } => {
                     if let PointerEventKind::Press { serial, .. } = e.kind {
@@ -1063,7 +1092,11 @@ impl PointerHandler for App {
                         BTN_EXTRA => MouseButton::X2,
                         _ => continue,
                     };
-                    self.send(InputEvent::MouseButton { button, down, x, y });
+                    if self.rel.locked {
+                        self.relative_button(button, down);
+                    } else {
+                        self.send(InputEvent::MouseButton { button, down, x, y });
+                    }
                 }
                 PointerEventKind::Axis { horizontal, vertical, .. } => {
                     // Wayland: positive = down/right. RDP: positive = up/right. Without
