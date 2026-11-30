@@ -50,7 +50,7 @@ bin/rustytsc, bin/rustytsc-session
     2. Our own libavcodec decode (`crates/media`): the AVC444 combine runs on the CPU with `YUV420CombineToYUV444`, and YUV to RGB runs in a shader with FreeRDP's integer formula.
     3. FFmpeg hwaccel decode (NVDEC/CUDA, VA-API), downloaded as NV12.
     4. Frame pacing: acks after presentation.
-    5. Bare-metal VA-API zero-copy through dmabuf.
+    5. Bare-metal VA-API zero-copy through dmabuf ([issue #2](https://github.com/HLalumiere/rustytsc/issues/2)).
 - **Codecs are the server's choice.** The only video codecs in the public MS-RDPEGFX spec are H.264 (AVC420/AVC444), and both FreeRDP and Windows servers negotiate those. HEVC (and possibly AV1 later) appears only in Azure Virtual Desktop GPU hosts with Microsoft's own clients, and FreeRDP doesn't implement it. So `media` gets a codec-agnostic API: VA-API decodes into dmabuf, and the renderer takes NV12/P010 surfaces. When a documented HEVC or AV1 codec ID ships in the spec or in FreeRDP, adding it is a decoder-profile change, not a redesign. (Checked in FreeRDP 3.33.1: `WITH_GFX_AV1` exists, but it's a FreeRDP-only extension negotiated through a custom capability version that Windows servers don't send, and `WITH_GFX_AZURE` only adds undocumented capability versions. Both stay off.)
 - Pointer: server cursor bitmaps become `wl_surface` cursors (scaled per output). `wp_cursor_shape_v1` is used for system cursors.
 
