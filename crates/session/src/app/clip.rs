@@ -9,6 +9,7 @@
 //!
 //! Our own selection carries [`OWNER_MIME`] so its echo isn't mistaken for a local copy.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -51,7 +52,14 @@ pub struct Clip {
     offered_text: bool,
     /// A helper thread is reading the local selection for the server.
     reading: bool,
+    /// Server data requests that came in during that read, in order (`None`: answer
+    /// with a failure, past [`MAX_QUEUED_REQUESTS`]). CLIPRDR replies carry no request
+    /// id, so each must be answered in turn, never ahead of an earlier one.
+    queued: VecDeque<Option<u32>>,
 }
+
+/// Server requests that each get a read of the local selection while one is running.
+const MAX_QUEUED_REQUESTS: usize = 4;
 
 impl Clip {
     /// Empty state; `manager` is None when the compositor has no wl_data_device_manager.
@@ -71,6 +79,7 @@ impl App {
         match ev {
             ClipEvent::Ready => {
                 self.clip.ready = true;
+                self.clip.queued.clear();
                 self.offer_local();
             }
             ClipEvent::Formats(f) => self.on_remote_formats(&f),
@@ -87,6 +96,18 @@ impl App {
                 });
                 if let Some(s) = &self.session {
                     s.clipboard_respond(data);
+                }
+                // Then the requests that waited, in order, until one starts a new read.
+                while !self.clip.reading {
+                    match self.clip.queued.pop_front() {
+                        Some(Some(format)) => self.on_data_request(format),
+                        Some(None) => {
+                            if let Some(s) = &self.session {
+                                s.clipboard_respond(None);
+                            }
+                        }
+                        None => break,
+                    }
                 }
             }
         }
@@ -172,11 +193,16 @@ impl App {
     /// The server pastes our local selection: read it on a helper thread, which posts
     /// the text back as [`ClipEvent::LocalText`]. Only one read runs at a time and it
     /// gives up after [`READ_TIMEOUT`], so a server spamming requests or a local app
-    /// that never writes can't pile up threads. Fails at once for non-text formats or
-    /// while a read is still running.
+    /// that never writes can't pile up threads. A request during a read waits for it
+    /// (replies must keep the requests' order). Fails at once for non-text formats.
     fn on_data_request(&mut self, format: u32) {
+        if self.clip.reading {
+            let room = self.clip.queued.len() < MAX_QUEUED_REQUESTS;
+            self.clip.queued.push_back(room.then_some(format));
+            return;
+        }
         let pipe = match (&self.clip.local, &self.tx) {
-            (Some((offer, mime)), Some(_)) if is_text_format(format) && !self.clip.reading => {
+            (Some((offer, mime)), Some(_)) if is_text_format(format) => {
                 offer.receive(mime.to_string()).ok()
             }
             _ => None,
