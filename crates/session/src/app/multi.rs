@@ -34,6 +34,21 @@ impl Plan {
         self.outputs.iter().find(|(i, _)| *i == id).map(|(_, o)| o)
     }
 
+    /// `span monitors`: the server sees one monitor covering all the outputs.
+    pub fn is_span(&self) -> bool {
+        self.layout.monitors.len() == 1 && self.layout.outputs.len() > 1
+    }
+
+    /// What a windowed session shows: one remote monitor, or, spanning, the whole
+    /// desktop (`None`).
+    pub fn windowed_view(&self, shown: Option<u32>) -> Option<Rect> {
+        if self.is_span() {
+            None
+        } else {
+            self.rect(shown.unwrap_or(self.primary))
+        }
+    }
+
     /// The desktop area (framebuffer coordinates) that output `id` shows.
     pub fn rect(&self, id: u32) -> Option<Rect> {
         let (x, y, width, height) = self.layout.framebuffer_rect(id)?;
@@ -48,8 +63,9 @@ impl App {
     pub(super) fn sync_extras(&mut self, qh: &QueueHandle<Self>) {
         let Some(plan) = &self.plan else { return };
         let fullscreen = self.win.as_ref().is_some_and(|w| w.fullscreen);
-        // Windowed, the main window shows one remote monitor (Ctrl+Alt+PgUp/PgDn picks).
-        let main_view = if fullscreen { plan.rect(plan.primary) } else { plan.rect(self.shown_monitor.unwrap_or(plan.primary)) };
+        // Windowed, the main window shows one remote monitor (Ctrl+Alt+PgUp/PgDn picks),
+        // or, spanning, the whole desktop.
+        let main_view = if fullscreen { plan.rect(plan.primary) } else { plan.windowed_view(self.shown_monitor) };
         let max = self.screen_max;
         let wanted: Vec<(WlOutput, Rect)> = if fullscreen {
             plan.layout
@@ -167,11 +183,11 @@ impl App {
 
 impl App {
     /// Windowed multi-monitor: show the next (`step` 1) or previous (-1) remote monitor,
-    /// in layout order, and say which in the title. Does nothing in fullscreen or with
-    /// one monitor.
+    /// in layout order, and say which in the title. Does nothing in fullscreen, with
+    /// one monitor, or spanning.
     pub(super) fn switch_monitor(&mut self, step: i32, qh: &QueueHandle<Self>) {
         let Some(plan) = &self.plan else { return };
-        if self.win.as_ref().is_none_or(|w| w.fullscreen) || plan.layout.outputs.len() < 2 {
+        if self.win.as_ref().is_none_or(|w| w.fullscreen) || plan.layout.outputs.len() < 2 || plan.is_span() {
             return;
         }
         let ids: Vec<u32> = plan.layout.outputs.iter().map(|p| p.output_id).collect();
@@ -196,7 +212,7 @@ impl App {
             let fullscreen = self.win.as_ref().is_some_and(|w| w.fullscreen);
             let ids: Vec<u32> = plan.layout.outputs.iter().map(|p| p.output_id).collect();
             let current = self.shown_monitor.unwrap_or(plan.primary);
-            if !fullscreen && ids.len() > 1 {
+            if !fullscreen && ids.len() > 1 && !plan.is_span() {
                 let n = ids.iter().position(|&id| id == current).unwrap_or(0) + 1;
                 title = format!("{title} (monitor {n} of {})", ids.len());
             }

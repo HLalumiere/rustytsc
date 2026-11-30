@@ -703,7 +703,7 @@ impl App {
         self.pointer_serial = None;
         let qh = self.qh();
         let mut win = self.new_win(&qh, None);
-        win.view = self.plan.as_ref().and_then(|p| p.rect(self.shown_monitor.unwrap_or(p.primary)));
+        win.view = self.plan.as_ref().and_then(|p| p.windowed_view(self.shown_monitor));
         let d = self.shared.desktop();
         win.damage = vec![Rect { x: 0, y: 0, width: d.width as i32, height: d.height as i32 }];
         drop(d);
