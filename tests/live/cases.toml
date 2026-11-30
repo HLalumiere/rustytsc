@@ -467,6 +467,17 @@ steps = "Copy a formatted table from Word on the remote and paste it into LibreO
 pass = "The formatting survives both ways. (Remote HTML reaches us only if the host's \"Restrict clipboard transfer from server to client\" policy allows HTML; RTF comes through at its RTF level.)"
 require_log = ["remote Rtf data:", "server pastes format 0xc0f0"]
 
+[[case]]
+id = "F6"
+area = "clipboard"
+title = "Files both ways"
+rdp = { "redirectclipboard" = "i:1" }
+args = ["/allow:clipboard", "/w:1600", "/h:900"]
+env = { "RUSTYTSC_DEBUG" = "clip", "WLOG_FILTER" = "com.freerdp.client.common.cliprdr.file:DEBUG" }
+steps = "Copy two files in remote Explorer; paste them in a local file manager (or: wl-paste -t text/uri-list, then cp one of the paths). Then copy a local file (in a file manager, or wl-copy -t text/uri-list file:///etc/hostname) and paste it on the remote desktop."
+pass = "Both copies arrive whole, with their names; a large file copies too (it streams on demand)."
+require_log = ["remote Files data:", "Updated exposed path", "server pastes format 0xc0f3", "send contents response"]
+
 # --- G. Audio ------------------------------------------------------------------------------
 
 [[case]]

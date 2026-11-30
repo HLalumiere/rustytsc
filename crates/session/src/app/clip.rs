@@ -50,7 +50,7 @@ pub struct Clip {
     /// The kind of the data request in flight to the server.
     fetching: Option<Kind>,
     /// Local pastes waiting for the server's data.
-    waiting: Vec<(Kind, WritePipe)>,
+    waiting: Vec<(Kind, String, WritePipe)>,
     /// The local selection and the MIME type to read each kind it holds as.
     local: Option<(SelectionOffer, Vec<(Kind, &'static str)>)>,
     /// We last offered the server something (so a cleared selection is worth reporting).
@@ -146,6 +146,9 @@ impl App {
         self.clip.offered = false;
         let list: Vec<(u32, Option<&str>)> = formats.iter().map(|f| (f.id, f.name.as_deref())).collect();
         self.clip.remote = clipformat::remote_formats(&list);
+        // Remote files only where they can be pasted (FreeRDP's FUSE mount works).
+        let files_ok = self.session.as_ref().is_some_and(|s| s.clipboard_files().available());
+        self.clip.remote.retain(|r| files_ok || r.kind() != Kind::Files);
         debug(|| format!("remote offers {list:?}; using {:?}", self.clip.remote));
         let (Some(manager), Some(device)) = (&self.clip.manager, &self.clip.device) else { return };
         if self.clip.remote.is_empty() {
@@ -168,11 +171,15 @@ impl App {
             self.serve_remote(kind, None);
             return;
         };
+        let files = self.session.as_ref().map(|s| s.clipboard_files());
         match (remote, data, &self.tx) {
-            (Remote::Dib(_), Some(d), Some(tx)) => {
+            (Remote::Dib(_) | Remote::Files(_), Some(d), Some(tx)) => {
                 let tx = tx.clone();
                 std::thread::spawn(move || {
-                    let data = remote.to_local(&d);
+                    let data = match remote {
+                        Remote::Files(_) => files.and_then(|f| f.uris_from_server(&d)),
+                        _ => remote.to_local(&d),
+                    };
                     let _ = tx.send(Event::Clip(ClipEvent::Converted { kind, data }));
                 });
             }
@@ -189,11 +196,11 @@ impl App {
         debug(|| format!("remote {kind:?} data: {}", data.as_ref().map_or("failed".to_string(), |d| format!("{} bytes", d.len()))));
         self.clip.fetching = None;
         let waiting = std::mem::take(&mut self.clip.waiting);
-        for (k, fd) in waiting {
+        for (k, mime, fd) in waiting {
             if k != kind {
-                self.clip.waiting.push((k, fd));
+                self.clip.waiting.push((k, mime, fd));
             } else if let Some(d) = &data {
-                write_async(fd, d.clone());
+                write_async(fd, for_mime(&mime, d));
             }
         }
         self.clip.cache.insert(kind, data);
@@ -205,9 +212,9 @@ impl App {
         if self.clip.fetching.is_some() {
             return;
         }
-        let Some(&(kind, _)) = self.clip.waiting.first() else { return };
+        let Some(&(kind, _, _)) = self.clip.waiting.first() else { return };
         let Some(remote) = self.clip.remote.iter().copied().find(|r| r.kind() == kind) else {
-            self.clip.waiting.retain(|(k, _)| *k != kind);
+            self.clip.waiting.retain(|(k, _, _)| *k != kind);
             return self.fetch_next();
         };
         if let Some(s) = &self.session {
@@ -216,7 +223,7 @@ impl App {
                 return;
             }
         }
-        self.clip.waiting.retain(|(k, _)| *k != kind);
+        self.clip.waiting.retain(|(k, _, _)| *k != kind);
     }
 
     /// A local app pastes our (remote) selection.
@@ -225,11 +232,11 @@ impl App {
         let Some(kind) = Kind::of_mime(mime) else { return };
         if let Some(cached) = self.clip.cache.get(&kind) {
             if let Some(d) = cached {
-                write_async(fd, d.clone());
+                write_async(fd, for_mime(mime, d));
             }
             return;
         }
-        self.clip.waiting.push((kind, fd));
+        self.clip.waiting.push((kind, mime.to_string(), fd));
         self.fetch_next();
     }
 
@@ -258,8 +265,13 @@ impl App {
             return;
         };
         self.clip.reading = true;
+        let files = (format == clipformat::OUR_FILES).then(|| self.session.as_ref().map(|s| s.clipboard_files())).flatten();
         std::thread::spawn(move || {
-            let data = pipe::read_all(&mut pipe, MAX_DATA, READ_TIMEOUT).ok().and_then(|b| convert(&b));
+            let mut data = pipe::read_all(&mut pipe, MAX_DATA, READ_TIMEOUT).ok().and_then(|b| convert(&b));
+            // A file list: the server's packed descriptors (FreeRDP then serves the contents).
+            if let Some(f) = &files {
+                data = data.and_then(|uris| f.files_for_server(&uris));
+            }
             let _ = tx.send(Event::Clip(ClipEvent::LocalData(data)));
         });
     }
@@ -270,6 +282,15 @@ fn debug(msg: impl FnOnce() -> String) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *ON.get_or_init(|| std::env::var("RUSTYTSC_DEBUG").is_ok_and(|v| v.split(',').any(|p| p == "clip"))) {
         eprintln!("clipboard: {}", crate::prompt::clean(&msg(), false));
+    }
+}
+
+/// Cached remote data in the shape `mime` wants (GNOME's file list differs from a uri-list).
+fn for_mime(mime: &str, data: &[u8]) -> Vec<u8> {
+    if mime == "x-special/gnome-copied-files" {
+        clipformat::gnome_copied_files(data)
+    } else {
+        data.to_vec()
     }
 }
 

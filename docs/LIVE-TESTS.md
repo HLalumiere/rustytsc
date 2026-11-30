@@ -171,6 +171,7 @@ You can stop and resume (`run.sh --resume`), or rerun the failures only (`run.sh
 | F3 clipboard off | `redirectclipboard:i:1`, no `/allow` | Try to copy both ways | Nothing crosses | | |
 | F4 images both ways | F1 setup, `RUSTYTSC_DEBUG=clip` | Remote image to local (wl-paste -t image/png), local PNG into remote Paint | Both arrive whole, right colours and orientation | `remote Image data:`, `server pastes format 0xc0f1` | |
 | F5 rich text both ways | F1 setup, `RUSTYTSC_DEBUG=clip` | Word table to LibreOffice (RTF), local HTML into remote Word | Formatting survives (remote HTML only if the host policy allows HTML) | `remote Rtf data:`, `server pastes format 0xc0f0` | |
+| F6 files both ways | F1 setup, `RUSTYTSC_DEBUG=clip`, FreeRDP file-helper log | Remote Explorer files to a local file manager (or wl-paste uri-list + cp); a local file to the remote desktop | Both arrive whole with their names; large files stream | `remote Files data:`, `Updated exposed path`, `server pastes format 0xc0f3`, `send contents response` | |
 
 ### G. Audio
 | Id | Setup | You do | Pass when | Auto | Requires |

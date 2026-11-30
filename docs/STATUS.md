@@ -229,3 +229,7 @@ Two logged sessions, WSLg, music and video with sound: one on the GPU pipeline, 
 - **Remote HTML never arrives from this host:** the server's list for a Word copy has RTF but no "HTML Format". That matches the "Restrict clipboard transfer from server to client" policy at its text, images and RTF level.
 - **`RUSTYTSC_DEBUG=clip`** logs the clipboard's format lists, requests and data sizes. Live tests F4 and F5 cover this.
 - **Next:** file copy through FreeRDP's file-contents helper.
+- **File copy (2026-11-30), both ways, verified live on WSLg.** It goes through FreeRDP's file helper (crates/freerdp/src/clipfiles.rs):
+  - **Remote to local:** the server's "FileGroupDescriptorW" list becomes files under FreeRDP's FUSE mount (`/tmp/FreeRDP.<pid>...`), offered as `text/uri-list` and `x-special/gnome-copied-files`; contents stream on read.
+  - **Local to remote:** a local uri-list becomes the packed list, and the helper serves the file contents (`/etc/hostname` copied to the remote desktop).
+- **Our channel callbacks find their context through a table**, since the helper owns cliprdr's `custom`. The capability flags (stream file clipping, locking, huge files) go both ways. Live test F6.

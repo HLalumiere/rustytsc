@@ -30,6 +30,7 @@ pub const MAX_DATA: usize = 64 << 20;
 pub const OUR_HTML: u32 = 0xC0F0;
 pub const OUR_PNG: u32 = 0xC0F1;
 pub const OUR_RTF: u32 = 0xC0F2;
+pub const OUR_FILES: u32 = 0xC0F3;
 
 /// What a clipboard holds, as both sides understand it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -38,10 +39,12 @@ pub enum Kind {
     Html,
     Rtf,
     Image,
+    /// Files (a list of them; their contents move on demand, see `freerdp::ClipFiles`).
+    Files,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 4] = [Kind::Text, Kind::Html, Kind::Rtf, Kind::Image];
+    pub const ALL: [Kind; 5] = [Kind::Text, Kind::Html, Kind::Rtf, Kind::Image, Kind::Files];
 
     /// The MIME types offered to other Wayland clients for it, best first.
     pub fn mimes(self) -> &'static [&'static str] {
@@ -50,6 +53,8 @@ impl Kind {
             Kind::Html => &["text/html"],
             Kind::Rtf => &["text/rtf", "application/rtf"],
             Kind::Image => &["image/png"],
+            // File managers: the standard list, and GNOME's (Nautilus pastes only that).
+            Kind::Files => &["text/uri-list", "x-special/gnome-copied-files"],
         }
     }
 
@@ -73,13 +78,15 @@ pub enum Remote {
     Rtf(u32),
     Png(u32),
     Dib(u32),
+    /// "FileGroupDescriptorW": converted through `freerdp::ClipFiles`, not here.
+    Files(u32),
 }
 
 impl Remote {
     pub fn id(self) -> u32 {
         match self {
             Remote::Unicode => freerdp::CF_UNICODETEXT,
-            Remote::Ansi(id) | Remote::Html(id) | Remote::Rtf(id) | Remote::Png(id) | Remote::Dib(id) => id,
+            Remote::Ansi(id) | Remote::Html(id) | Remote::Rtf(id) | Remote::Png(id) | Remote::Dib(id) | Remote::Files(id) => id,
         }
     }
 
@@ -89,6 +96,7 @@ impl Remote {
             Remote::Html(_) => Kind::Html,
             Remote::Rtf(_) => Kind::Rtf,
             Remote::Png(_) | Remote::Dib(_) => Kind::Image,
+            Remote::Files(_) => Kind::Files,
         }
     }
 
@@ -102,6 +110,7 @@ impl Remote {
             Remote::Rtf(_) => Some(until_nul(data).to_vec()).filter(|d| d.starts_with(br"{\rtf")),
             Remote::Png(_) => data.starts_with(b"\x89PNG").then(|| data.to_vec()),
             Remote::Dib(_) => dib_to_png(data),
+            Remote::Files(_) => None,
         }
     }
 }
@@ -132,6 +141,9 @@ pub fn remote_formats(list: &[(u32, Option<&str>)]) -> Vec<Remote> {
         out.push(Remote::Png(id));
     } else if let Some(id) = [CF_DIB, CF_DIBV5].into_iter().find(|&f| has(f)) {
         out.push(Remote::Dib(id));
+    }
+    if let Some(id) = named(freerdp::FILE_LIST_FORMAT) {
+        out.push(Remote::Files(id));
     }
     out
 }
@@ -165,9 +177,30 @@ pub fn local_request(id: u32) -> Option<(Kind, fn(&[u8]) -> Option<Vec<u8>>)> {
         OUR_RTF => (Kind::Rtf, rtf),
         OUR_PNG => (Kind::Image, png),
         CF_DIB | CF_DIBV5 => (Kind::Image, png_to_dib),
+        // Normalised to a uri-list here; the app turns it into the server's file list.
+        OUR_FILES => (Kind::Files, to_uri_list),
         _ => return None,
     };
     Some(pick)
+}
+
+/// A local file list as `text/uri-list` (CRLF lines): a uri-list as is, or GNOME's
+/// `copy`/`cut` list. Only `file:` URIs count; `None` if there are none.
+pub fn to_uri_list(b: &[u8]) -> Option<Vec<u8>> {
+    let text = String::from_utf8_lossy(until_nul(b));
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).peekable();
+    if matches!(lines.peek(), Some(&"copy" | &"cut")) {
+        lines.next();
+    }
+    let uris: Vec<&str> = lines.filter(|l| l.starts_with("file://")).collect();
+    (!uris.is_empty()).then(|| uris.iter().map(|u| format!("{u}\r\n")).collect::<String>().into_bytes())
+}
+
+/// A uri-list as GNOME's `x-special/gnome-copied-files` (`copy`, then one URI a line).
+pub fn gnome_copied_files(uri_list: &[u8]) -> Vec<u8> {
+    let text = String::from_utf8_lossy(uri_list);
+    let uris: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).collect();
+    format!("copy\n{}", uris.join("\n")).into_bytes()
 }
 
 /// The formats to offer the server for the local kinds.
@@ -182,6 +215,7 @@ pub fn offer_for(kinds: &[Kind]) -> Vec<(u32, Option<&'static str>)> {
                 out.push((OUR_PNG, Some(PNG_FORMAT)));
                 out.push((CF_DIB, None));
             }
+            Kind::Files => out.push((OUR_FILES, Some(freerdp::FILE_LIST_FORMAT))),
         }
     }
     out
@@ -422,6 +456,18 @@ mod tests {
         assert_eq!(Kind::of_mime("text/rtf"), Some(Kind::Rtf));
         // A PNG that isn't one is refused both ways.
         assert_eq!(Remote::Png(1).to_local(b"GIF89a"), None);
+    }
+
+    #[test]
+    fn file_lists_in_both_shapes() {
+        assert_eq!(to_uri_list(b"file:///home/me/a.txt\r\n# comment\r\nfile:///tmp/b%20c\r\n").unwrap(), b"file:///home/me/a.txt\r\nfile:///tmp/b%20c\r\n");
+        // GNOME's list (what Nautilus copies), and non-file URIs dropped.
+        assert_eq!(to_uri_list(b"copy\nfile:///x\nhttps://example.com/\0").unwrap(), b"file:///x\r\n");
+        assert_eq!(to_uri_list(b"cut\n"), None);
+        assert_eq!(gnome_copied_files(b"file:///a\r\nfile:///b\r\n"), b"copy\nfile:///a\nfile:///b");
+        assert_eq!(Kind::of_mime("x-special/gnome-copied-files"), Some(Kind::Files));
+        assert_eq!(remote_formats(&[(0xC0A1, Some("FileGroupDescriptorW")), (0xC0A2, Some("FileContents"))]), vec![Remote::Files(0xC0A1)]);
+        assert_eq!(offer_for(&[Kind::Files]), vec![(OUR_FILES, Some("FileGroupDescriptorW"))]);
     }
 
     #[test]

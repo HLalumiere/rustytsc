@@ -84,6 +84,8 @@ struct Shared {
     stats: Arc<crate::stats::Counters>,
     /// Live context while the session thread owns one; used to abort a blocking connect.
     ctx: Mutex<Option<CtxPtr>>,
+    /// Clipboard file copy (also reachable from the callbacks through `State`).
+    files: Arc<crate::clipfiles::Files>,
 }
 
 impl Drop for Shared {
@@ -129,6 +131,11 @@ impl SessionHandle {
     /// [`ClipboardEvent::RemoteData`]. One request at a time.
     pub fn clipboard_request(&self, format: u32) -> bool {
         self.clip(ClipCommand::Request(format))
+    }
+
+    /// Clipboard file copy, for converting file lists on any thread.
+    pub fn clipboard_files(&self) -> crate::ClipFiles {
+        crate::ClipFiles(self.shared.files.clone())
     }
 
     /// Answer the server's [`ClipboardEvent::DataRequest`] (`None` reports failure).
@@ -224,7 +231,7 @@ impl Session {
         if wake.is_null() {
             return Err(Error::Context);
         }
-        let shared = Arc::new(Shared { wake: Handle(wake), stats: Arc::new(crate::stats::Counters::new()), ctx: Mutex::new(None) });
+        let shared = Arc::new(Shared { wake: Handle(wake), stats: Arc::new(crate::stats::Counters::new()), ctx: Mutex::new(None), files: Default::default() });
         let (tx, rx) = mpsc::channel();
         let thread_shared = shared.clone();
         let thread = std::thread::Builder::new()
@@ -253,6 +260,8 @@ pub(crate) struct State {
     pub(crate) gfx: Mutex<crate::gfx::Pipeline>,
     /// Frame acknowledgements (their own lock, see `gfx::Acks`).
     pub(crate) gfx_acks: Mutex<crate::gfx::Acks>,
+    /// Clipboard file copy (FreeRDP's file helper, while the channel is up).
+    pub(crate) files: Arc<crate::clipfiles::Files>,
 }
 
 impl State {
@@ -307,6 +316,7 @@ fn run(settings: Settings, handler: Box<dyn Handler>, rx: Receiver<Command>, sha
         gfx: crate::gfx::new_pipeline(),
         gfx_acks: Mutex::new(Default::default()),
         stats: shared.stats.clone(),
+        files: shared.files.clone(),
     }));
     let reason = unsafe { run_inner(settings, state, &rx, &shared) };
     // The context and every FreeRDP thread are gone, so the state is ours alone again.

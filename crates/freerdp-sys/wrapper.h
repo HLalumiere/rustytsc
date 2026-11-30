@@ -45,6 +45,8 @@
 #include <freerdp/client/geometry.h>
 #include <freerdp/client/video.h>
 #include <freerdp/client/client_cliprdr_file.h>
+#include <freerdp/utils/cliprdr_utils.h>
+#include <winpr/clipboard.h>
 
 #include <freerdp/channels/cliprdr.h>
 #include <freerdp/channels/disp.h>
