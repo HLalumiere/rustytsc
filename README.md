@@ -25,80 +25,103 @@ mind, and please report bugs, especially security ones.
 
 ## Status
 
-Early development. **M0 and M1 are done; M2 is in progress.** You can connect to a
-Windows host in a window today, with keyboard, mouse, cursors and text clipboard.
-Multi-monitor fullscreen is next.
+Early development. **M0 to M3 are done; M4 (redirection) is next.**
+- **Today:** you can connect to a Windows host in a window or fullscreen, on one or several monitors, with GPU rendering and H.264 video, keyboard, mouse, cursors and the text clipboard.
+- **Still needed:** a few features are built but still need a check on a Linux desktop without WSL (see "To do").
 
 | Milestone | Scope | Status |
 |---|---|---|
 | **M0: Foundation** | Cargo workspace, vendored FreeRDP build, `freerdp-sys` bindings, safe `freerdp` wrapper, `.rdp` parser/writer, monitor layout logic | ✅ Done |
 | **M1: First pixels** | Wayland window, NLA logon, EGL/GLES rendering (shm fallback), keyboard and mouse, server cursors, text clipboard, certificate and credential prompts, mstsc-style CLI | ✅ Done |
-| **M2: mstsc fullscreen** | One fullscreen surface per monitor, `multimon`/`span`/`selectedmonitors`, HiDPI and fractional scaling, hotplug through DISPLAYCONTROL, shortcut capture, connection bar with statistics overlay, `/l` | 🚧 In progress (`/l`, statistics overlay, connection bar, dynamic resolution, multi-monitor and span fullscreen, monitor hotplug and shortcut capture done; HiDPI and shortcut capture still need a bare-metal check) |
-| **M3: Acceleration** | VA-API zero-copy H.264 (AVC420/AVC444), GPU compositing, frame pacing, latency tuning, relative mouse | ✅ Done (GPU graphics pipeline, H.264 color conversion and decoding on the GPU: video CPU 47% → 12%; frames paced to the display; relative mouse. Zero-copy, relative mouse and shortcut capture still need a bare-metal check) |
-| **M4: Redirection** | PipeWire audio in/out, rich clipboard and file copy, drives, printers, smart cards, USB, cameras, touch and pen | ⏳ Planned |
+| **M2: mstsc fullscreen** | One fullscreen surface per monitor, `multimon`/`span`/`selectedmonitors`, HiDPI and fractional scaling, hotplug through DISPLAYCONTROL, shortcut capture, connection bar with statistics overlay, `/l` | ✅ Done (HiDPI and shortcut capture still need a bare-metal check) |
+| **M3: Acceleration** | GPU graphics pipeline, H.264 color conversion and decoding on the GPU, frame pacing, relative mouse | ✅ Done (video CPU 47% → 12%; zero-copy and relative mouse still need bare metal) |
+| **M4: Redirection** | PipeWire audio in/out, rich clipboard and file copy, drives, printers, smart cards, USB, cameras, touch and pen | ⏳ Next |
 | **M5: Enterprise** | RD Gateway, Kerberos/KDC proxy, Entra ID (AAD) sign-in, RemoteApp, signed `.rdp` files, libsecret credential storage, auto-reconnect | ⏳ Planned |
 | **M6: App and packaging** | GTK4 connection dialog with mstsc's tabs, Save As `.rdp`, Flatpak, deb/rpm, CI | ⏳ Planned |
 
-Details: [docs/PLAN.md](docs/PLAN.md) (design) and [docs/STATUS.md](docs/STATUS.md)
-(what is done and verified).
+Details: [docs/PLAN.md](docs/PLAN.md) (design), [docs/STATUS.md](docs/STATUS.md) (what is done and verified), and [docs/LIVE-TESTS.md](docs/LIVE-TESTS.md) (the live test suite, with results in [docs/live-results](docs/live-results)).
 
-## Features we are working towards
+## Features: working
+
+Everything here was tested live against a Windows 11 host on WSLg, unless it says otherwise.
 
 ### Display
-- **Multi-monitor fullscreen like mstsc:** one fullscreen window per selected monitor, with
-  the monitor layout sent to the server so Windows sees real separate screens.
-- `use multimon`, `span monitors` and `selectedmonitors`, with `/l` to list monitor IDs.
-- Pixel-exact output on HiDPI and fractionally scaled screens (no blurry resampling unless
-  smart sizing is on).
-- Dynamic resolution: resizing the window, or plugging in and removing monitors, updates
-  the remote desktop without reconnecting.
-- Standard window borders and title bar in windowed mode (drawn by the compositor where
-  it can, otherwise by us, GNOME style).
-- Connection bar in fullscreen (user @ server; pin, minimize, restore, close; slides away
-  when unpinned and can be dragged sideways), with a statistics
-  button that shows a debug overlay: codec, GPU acceleration and decode path, frame rate,
-  bitrate, round-trip time, dropped frames, desktop size and monitor layout.
+- **Windowed** sessions with standard borders and title bar. The compositor draws them where it can; otherwise we draw them, GNOME style.
+- **Fullscreen** with mstsc's connection bar:
+  - "user @ server";
+  - pin, minimize, restore and close;
+  - it slides away when unpinned, and can be dragged sideways.
+- **Ctrl+Alt+Enter** toggles fullscreen; the window comes back where the compositor places new windows.
+- **Dynamic resolution:** the remote desktop follows the window's size, in device pixels, without reconnecting.
+- **Smart sizing:** the desktop is scaled to the window on the GPU (bilinear when enlarging, trilinear when shrinking).
+- **Multi-monitor fullscreen like mstsc:**
+  - one fullscreen window per selected monitor;
+  - the layout goes to the server, so Windows sees separate screens (`use multimon`, `selectedmonitors`);
+  - or one stretched desktop (`span monitors`);
+  - `/l` lists the monitor IDs.
+- **Windowed multi-monitor:** one remote monitor at a time, switched with Ctrl+Alt+PgUp/PgDn.
+- **Monitor hotplug:** plugging in, removing or changing a monitor updates the remote layout live.
+- **Statistics overlay (Ctrl+Alt+F12):** renderer, codec, decode path, queued frames, update and present rates, bitrate, round-trip time, desktop and window size.
 
 ### Rendering
-- GPU presentation through EGL/GLES, with a software fallback; smooth GPU scaling for
-  smart sizing (bilinear up, trilinear down).
-- RDPGFX with H.264 AVC420/AVC444 decoded by VA-API straight to GPU memory, and GPU
-  compositing of the server's surfaces.
-- Low-latency frame pacing driven by the compositor.
+- **GPU presentation** through EGL/GLES, with one context shared by every window. There is a CPU (shm) fallback.
+- **Graphics pipeline on the GPU** (MS-RDPEGFX):
+  - surfaces, the cache, fills and copies are GPU textures and blits;
+  - Planar, ClearCodec, RemoteFX and Progressive are decoded on the CPU;
+  - H.264 AVC420, AVC444 and AVC444v2 are decoded by NVDEC (NVIDIA) or VA-API (Intel, AMD), with a software fallback, and converted to RGB in a shader.
+- **Fullscreen video** takes about 12% of one CPU core (it took 47% with FreeRDP's own CPU pipeline).
+- **Frame pacing:** a frame is acknowledged to the server only once it is on screen, so the server sends no faster than we can show.
 
 ### Input
-- Keyboard input that follows the **remote** session's language and layout, as mstsc does.
-- Windows shortcuts (Win, Alt+Tab) go to the remote session when the compositor allows
-  it; Ctrl+Alt+Home releases them.
-- High-resolution and horizontal wheel, extra mouse buttons, relative mouse mode, touch and
-  pen (pressure and tilt).
+- **Keyboard input** follows the **remote** session's language and layout, as mstsc does. Lock keys are synchronized, and input methods fall back to Unicode.
+- **Mouse:** all five buttons, plus high-resolution and horizontal wheels.
+- **Server cursors**, including hidden cursors.
+- Built, but needs a bare-metal check (WSLg can't do these):
+  - **Shortcut capture** (`keyboardhook`: Alt+Tab and the Windows key go to the remote session);
+  - **Relative mouse mode** (Ctrl+Alt+M) for games and 3D programs.
 
 ### Connection and security
-- NLA/CredSSP (NTLM, Kerberos), TLS, smart card logon, Entra ID (AAD), Restricted Admin and
-  Remote Credential Guard.
-- RD Gateway (HTTP, WebSocket, RPC), with its own credentials.
-- Certificate checks with a trust store, and credentials kept in the system keyring.
-- Untrusted `.rdp` files can't turn on redirections silently. You approve them, as with
-  mstsc's security warning.
+- **Sign-in:** NLA/CredSSP with NTLM, and Kerberos when connecting by host name. TLS is always used.
+- **Certificates:** checked with a trust store you answer once or always; `/public` saves nothing.
+- **Untrusted `.rdp` files** can't turn on redirections silently:
+  - a summary shows what the file asks for;
+  - `/allow:` keeps the ones you choose;
+  - `--trust-file` applies a file you wrote yourself.
+- **Admin and credential modes:** `/admin`, `/restrictedAdmin` and `/remoteGuard`.
+- **Passwords** are asked in the terminal for now, and wiped from memory after use.
 
 ### Redirection
-- Clipboard: text today; HTML, RTF, images and files later.
-- Audio playback and microphone through PipeWire, with a jitter buffer and clock-drift
-  correction. Today audio plays through FreeRDP's PulseAudio backend and crackles
-  ([#1](https://github.com/HLalumiere/rustytsc/issues/1)); M4 fixes it.
-- Drives, printers (CUPS), smart cards, USB devices, serial ports, cameras and location.
+- **Clipboard text** in both directions.
+- **Audio playback**, through FreeRDP's PulseAudio backend. It crackles today ([#1](https://github.com/HLalumiere/rustytsc/issues/1)); M4 fixes it.
 
-### Files and command line
-- Reads and writes standard `.rdp` files (UTF-16 or UTF-8), keeping unknown settings.
-- Signed `.rdp` file verification.
-- RemoteApp: each remote application gets its own window.
-- mstsc-compatible command line: `rustytsc [file.rdp] [/v:host[:port]] [/g:gateway] [/admin] [/f]
-  [/w: /h:] [/public] [/span] [/multimon] [/l] [/prompt] [/restrictedAdmin] [/remoteGuard]`.
-- Opens `.rdp` files from the file manager.
+### Files and testing
+- **`.rdp` files:** reads and writes standard files (UTF-16 or UTF-8) and keeps settings it doesn't know.
+- **mstsc-compatible command line** (see below).
+- **Live test suite:** `bash tests/live/run.sh` runs about 50 cases against a real host. It skips, with the reason, what the machine can't do, and commits the results without host or account details.
+
+## Features: to do
+
+### Needs a check on a Linux desktop (not WSL)
+- Pixel-exact output on HiDPI and fractionally scaled screens.
+- Shortcut capture and relative mouse mode (built, see above).
+- Zero-copy H.264: decoded frames stay on the GPU ([#2](https://github.com/HLalumiere/rustytsc/issues/2)).
+
+### Planned
+- **Transport:** reliable UDP, as mstsc uses ([#4](https://github.com/HLalumiere/rustytsc/issues/4)).
+- **Audio:** playback and microphone through PipeWire, with a jitter buffer and clock-drift correction ([#1](https://github.com/HLalumiere/rustytsc/issues/1)).
+- **Clipboard:** HTML, RTF, images and file copy.
+- **Devices:** drives, printers (CUPS), smart cards, USB devices, serial ports, cameras and location.
+- **Touch and pen**, with pressure and tilt.
+- **RD Gateway:** HTTP, WebSocket and RPC, with its own credentials. The `/g:` switch exists but isn't tested yet.
+- **Sign-in:** Kerberos KDC proxy, smart card logon and Entra ID (AAD).
+- **RemoteApp:** each remote application in its own window.
+- **Signed `.rdp` files:** verification of the file's signature.
+- **Credentials and reconnect:** credentials kept in the system keyring, and auto-reconnect.
+- **App:** a GTK4 connection dialog with mstsc's tabs, Save As `.rdp`, and opening `.rdp` files from the file manager.
+- **Packaging:** Flatpak, deb and rpm packages, and CI.
 
 ### Not possible on Linux
-- Placing RemoteApp windows at exact screen positions: Wayland compositors decide where
-  windows go.
+- Placing RemoteApp windows at exact screen positions: Wayland compositors decide where windows go.
 - Capturing system shortcuts on compositors without the shortcuts-inhibit protocol.
 - Teams/AV redirection, which is proprietary.
 
@@ -114,10 +137,48 @@ bash scripts/cargo.sh run -p rustytsc-session -- /l                            #
 ```
 
 Credentials and certificate questions are asked in the terminal for now.
-Ctrl+Alt+Enter toggles fullscreen; Ctrl+Alt+F12 shows statistics (renderer, codec, update
-and present rates, decode path, bitrate, round-trip time), averaged over 5 seconds;
-Ctrl+Alt+PgUp/PgDn switches the remote monitor shown in a window; Ctrl+Alt+M locks the
-pointer for relative mouse input (games, 3D programs) and releases it again.
+
+## Command line
+
+`rustytsc-session [file.rdp] [options]`. Switches are case-insensitive and start with `/` or `-`, as mstsc's do; values follow a colon. Switches win over the file.
+
+### Switches
+| Switch | What it does |
+|---|---|
+| `file.rdp` | The connection file to use (mstsc's format, UTF-16 or UTF-8) |
+| `/v:host[:port]` | The remote computer, instead of (or overriding) the file's address |
+| `/g:gateway` | Connect through this RD Gateway (not tested yet) |
+| `/f`, `/fullscreen` | Start fullscreen |
+| `/w:width /h:height` | Window and desktop size, both together, 200 to 8192 |
+| `/multimon` | Multi-monitor fullscreen: one remote monitor per local one (or `selectedmonitors` from the file) |
+| `/span` | One remote desktop stretched over all the monitors |
+| `/l` | List the local monitors with the IDs `selectedmonitors` uses, then exit |
+| `/admin` | Connect to the console (admin) session |
+| `/public` | Don't save trust or credentials (a public computer) |
+| `/prompt` | Ask for credentials even when the file names a user |
+| `/restrictedAdmin` | Restricted Admin mode (your credentials aren't sent to the server) |
+| `/remoteGuard` | Remote Credential Guard |
+| `/allow:clipboard,drives,...` | Keep these redirections from an untrusted file: `clipboard`, `printers`, `drives`, `smartcards`, `webauthn`, `ports`, `pos`, `pnp`, `usb`, `cameras`, `microphone`, `location` |
+| `--trust-file` | Apply the file's redirections as written (only for files you made) |
+| `/?`, `/help` | Show the usage |
+
+### Environment variables
+| Variable | What it does |
+|---|---|
+| `RUSTYTSC_RENDERER=shm` | Draw on the CPU instead of the GPU (FreeRDP's own drawing) |
+| `RUSTYTSC_DECODER=software\|cuda\|vaapi` | Choose the H.264 decoder (default: the first of NVDEC, VA-API and software that works) |
+| `WLOG_LEVEL`, `WLOG_FILTER` | FreeRDP's log level and filter, e.g. `WLOG_FILTER=com.freerdp.channels.drdynvc.client:DEBUG` |
+| `RUSTYTSC_CREDENTIALS_FD` | Used by the live test runner: the first sign-in reads the account and password from this file descriptor |
+
+The live test runner also uses `rustytsc-session --capabilities`. It prints what this machine offers (GPU, decoders, compositor protocols, monitors), one line each, then exits.
+
+### Keyboard shortcuts
+| Keys | What they do |
+|---|---|
+| Ctrl+Alt+Enter | Toggle fullscreen |
+| Ctrl+Alt+F12 | Show or hide the statistics overlay |
+| Ctrl+Alt+PgUp / PgDn | Windowed multi-monitor: show the previous or next remote monitor |
+| Ctrl+Alt+M | Lock the pointer for relative mouse input, and release it |
 
 ## Development
 
