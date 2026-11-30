@@ -102,7 +102,10 @@ fn vendored() -> Vec<PathBuf> {
             "WITH_SIMD",
             // codecs
             "WITH_FFMPEG",
-            "WITH_FFMPEG_HWACCEL", // VA-API H.264 decode inside FreeRDP (Stage A)
+            // Every WINPR_ASSERT checked (log and abort) in release builds too: with it off
+            // they become assert(), which NDEBUG compiles out. A broken invariant on a path
+            // that handles server data should abort, not run on. Costs no measurable time.
+            "WITH_VERBOSE_WINPR_ASSERT",
             "WITH_SWSCALE",
             "WITH_DSP_FFMPEG",
             "WITH_VIDEO_FFMPEG",
@@ -130,6 +133,9 @@ fn vendored() -> Vec<PathBuf> {
         &mut cfg,
         &[
             "BUILD_TESTING",
+            // FreeRDP's own GPU H.264 decode (experimental): our GPU pipeline decodes H.264
+            // itself (crates/media); GDI keeps FreeRDP's software decoder.
+            "WITH_FFMPEG_HWACCEL",
             "WITH_CLIENT_SDL",
             "WITH_X11",
             "WITH_WAYLAND",
