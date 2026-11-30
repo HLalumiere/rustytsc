@@ -173,3 +173,18 @@ Reviewed every change since the M1 review (stats hook, Display Control, system-F
   - relative-mouse deltas (clamped to i16);
   - transparent-cursor handling;
   - the hidden-frame click fix.
+
+## Full code review (2026-11-30), all of our code
+- **Fixed, .rdp trust bypass (confirmed):** FreeRDP's .rdp parser ends a line at a bare CR as well as LF, while ours split only on LF. A value holding a CR (`zz:s:a<CR>drivestoredirect:s:*<CR>full address:s:evil`) was one harmless entry to `assess`/`restrict` but several lines to FreeRDP. So an untrusted file could redirect every drive, turn off the certificate check and change the target while the prompt showed none of it. Lines with control characters are no longer entries, and `canonical_text` never passes one on.
+- **Fixed, unbounded graphics memory:** a frame's ops were held until EndFrame with no limit. A server that never ended a frame, or sent updates that decompress to far more than they cost on the wire, could exhaust memory. The fixes:
+  - batches now go out at 64 MB even mid-frame;
+  - one command never uploads more than its surface, because overlapping rectangles become their bounding box;
+  - the queue to the Wayland thread also stops at 256 MB.
+- **Fixed, hang on exit:** if the Wayland connection dropped while the frame queue was full, the channel thread waited for room forever and the session never finished tearing down. The queue is now marked closed before disconnecting.
+- **Fixed, live test results:** secrets under three characters (a two-letter domain or user) were not scrubbed; they are now removed as whole words. Bracketed IPv6 hosts are now scrubbed by their bare address too.
+- **Fixed, clipboard reply order:** a server request made during a local read was failed ahead of the earlier request's data. Requests now wait and are answered in order.
+- **Checked, no change:** AVC444 ChromaV1 row reads stay inside the rectangle in FreeRDP 3.33 (`y < nHeight`, C and SSE). Also checked:
+  - pointer, clipboard and prompt handling;
+  - certificate text cleaning;
+  - the credentials pipe;
+  - `/` command lines in .rdp files (off in our FreeRDP build, and stripped anyway).
