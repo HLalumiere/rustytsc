@@ -92,6 +92,11 @@ Live dashboard: https://claude.ai/artifact/JcJ2NCDY4DX95hNCzr5acA
   - Region rects are uploaded as `UploadYuv`, and a shader converts them with FreeRDP's integer formula. For AVC444 it also applies FreeRDP's reverse chroma filter: in each 2×2 block, the top-left chroma becomes 4c minus the other three, when that differs by 30 or more. A test matches FreeRDP's SIMD conversion to within ±1.
   - Fullscreen AVC444v2 video: **17% of one core, down from 47%**. libavcodec decode is now 53% of samples, the combine 4%, memcpy about 18%, the GPU driver about 10%.
   - Next is Phase 3: GPU decode.
+- **Stage B Phase 3: GPU decode.**
+  - `media::H264Decoder` tries NVDEC through CUDA first, then VA-API, then software. `RUSTYTSC_DECODER=software|cuda|vaapi` picks one. FFmpeg's probing logs are muted.
+  - Hardware pictures come back as NV12 with the chroma split, so the combine and shader path is unchanged. A decoder whose hardware fails switches to software and says so.
+  - The overlay shows the decode path.
+  - On WSLg (RTX 4070 Ti, NVDEC 2% busy), fullscreen AVC444v2 video is **about 12% of one core, down from 17%** (47% before Stage B). What remains is mostly copies: memcpy about 33% of samples, the GPU and CUDA drivers about 26%, the NV12 split 6%, the combine 6.5%. Zero-copy (bare metal) is what would remove them.
 - **Hidden cursors on WSLg:**
   - The problem: when a page hides the cursor (YouTube when idle), Windows sends an all-transparent cursor. WSLg draws that as a black square, and it ignores Wayland's "no cursor".
   - The fix: all-transparent cursors count as hidden. On WSL a hidden cursor is a single transparent pixel; elsewhere it is "no cursor". Verified live.

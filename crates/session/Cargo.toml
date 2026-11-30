@@ -20,6 +20,7 @@ system = ["freerdp/system"]
 freerdp = { path = "../freerdp" }
 rdpfile = { path = "../rdpfile" }
 layout = { path = "../layout" }
+media = { path = "../media" }
 zeroize.workspace = true
 smithay-client-toolkit = { version = "0.19", default-features = false, features = ["calloop", "xkbcommon"] }
 wayland-client = "0.31"

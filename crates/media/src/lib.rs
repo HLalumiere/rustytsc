@@ -1,15 +1,66 @@
-//! Video decoding for rustytsc. For now one thing: H.264 to YUV 4:2:0 planes through
-//! libavcodec (software), for the GPU graphics pipeline, which converts YUV to RGB in a
-//! shader. Hardware decoding (VA-API, NVDEC) comes later behind the same API.
+//! Video decoding for rustytsc: H.264 to YUV 4:2:0 planes through libavcodec, for the
+//! GPU graphics pipeline (which converts YUV to RGB in a shader).
+//!
+//! Decoding uses the GPU when it can: NVDEC through CUDA (NVIDIA, including WSLg), then
+//! VA-API (Intel, AMD), then software. A hardware picture is copied back as NV12 and its
+//! interleaved chroma split, so every backend hands out the same three planes.
+//! `RUSTYTSC_DECODER=software|cuda|vaapi` picks one (default: the first that works). A
+//! decoder whose hardware fails mid-stream switches to software for good.
 
 #![allow(non_camel_case_types, non_snake_case, non_upper_case_globals, dead_code)]
+
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Once;
 
 mod sys {
     include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 }
 
+use sys::AVPixelFormat as P;
+
 /// libavcodec reads up to this many bytes past a packet's end (AV_INPUT_BUFFER_PADDING_SIZE).
 const PADDING: usize = 64;
+
+/// Where decoding happens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    Software,
+    /// NVDEC through CUDA.
+    Cuda,
+    Vaapi,
+}
+
+impl Backend {
+    /// For the statistics overlay.
+    pub fn name(self) -> &'static str {
+        match self {
+            Backend::Software => "software (libavcodec)",
+            Backend::Cuda => "GPU (NVDEC/CUDA)",
+            Backend::Vaapi => "GPU (VA-API)",
+        }
+    }
+
+    fn device(self) -> Option<(sys::AVHWDeviceType, P)> {
+        match self {
+            Backend::Software => None,
+            Backend::Cuda => Some((sys::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA, P::AV_PIX_FMT_CUDA)),
+            Backend::Vaapi => Some((sys::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI, P::AV_PIX_FMT_VAAPI)),
+        }
+    }
+}
+
+/// The backend of the latest decoded picture (0: none yet), for the overlay.
+static ACTIVE: AtomicU8 = AtomicU8::new(0);
+
+/// The backend that decoded the latest picture, if any.
+pub fn active_backend() -> Option<Backend> {
+    match ACTIVE.load(Ordering::Relaxed) {
+        1 => Some(Backend::Software),
+        2 => Some(Backend::Cuda),
+        3 => Some(Backend::Vaapi),
+        _ => None,
+    }
+}
 
 /// One decoded picture: 4:2:0 planes Y, U, V. U and V are half size, rounded up. Valid
 /// until the next [`H264Decoder::decode`].
@@ -23,18 +74,66 @@ pub struct Picture<'a> {
 /// An H.264 decoder. One per stream (per GFX surface).
 pub struct H264Decoder {
     ctx: *mut sys::AVCodecContext,
+    /// The hardware device, when one is used.
+    device: *mut sys::AVBufferRef,
     frame: *mut sys::AVFrame,
+    /// A hardware picture copied back to memory.
+    sw: *mut sys::AVFrame,
     packet: *mut sys::AVPacket,
+    backend: Backend,
     /// The input copied with zeroed padding after it, as libavcodec requires.
     input: Vec<u8>,
+    /// NV12 chroma split into U and V.
+    u: Vec<u8>,
+    v: Vec<u8>,
 }
 
 // The decoder is used from one thread at a time (the graphics channel's).
 unsafe impl Send for H264Decoder {}
 
+/// The backends to try, in order (`RUSTYTSC_DECODER` narrows it to one).
+fn preference() -> Vec<Backend> {
+    match std::env::var("RUSTYTSC_DECODER").as_deref() {
+        Ok("software") => vec![Backend::Software],
+        Ok("cuda") => vec![Backend::Cuda, Backend::Software],
+        Ok("vaapi") => vec![Backend::Vaapi, Backend::Software],
+        _ => vec![Backend::Cuda, Backend::Vaapi, Backend::Software],
+    }
+}
+
+/// Let libavcodec pick the hardware format when it offers it, else its software one.
+unsafe extern "C" fn get_format(ctx: *mut sys::AVCodecContext, fmts: *const P) -> P {
+    let want = (*ctx).opaque as usize as i32;
+    let mut last = P::AV_PIX_FMT_NONE;
+    let mut p = fmts;
+    while !p.is_null() && *p != P::AV_PIX_FMT_NONE {
+        if *p as i32 == want {
+            return *p;
+        }
+        last = *p;
+        p = p.add(1);
+    }
+    last
+}
+
 impl H264Decoder {
-    /// A software H.264 decoder. Errors say which step failed.
+    /// A decoder on the first backend that opens (see the module docs).
     pub fn new() -> Result<Self, String> {
+        static QUIET: Once = Once::new();
+        // Probing a missing backend (no libcuda, no VA driver) is expected, not an error.
+        QUIET.call_once(|| unsafe { sys::av_log_set_level(sys::AV_LOG_FATAL as i32) });
+        let mut why = String::new();
+        for b in preference() {
+            match Self::open(b) {
+                Ok(d) => return Ok(d),
+                Err(e) => why = e,
+            }
+        }
+        Err(why)
+    }
+
+    /// A decoder on `backend`. Errors say which step failed.
+    pub fn open(backend: Backend) -> Result<Self, String> {
         unsafe {
             let codec = sys::avcodec_find_decoder(sys::AVCodecID::AV_CODEC_ID_H264);
             if codec.is_null() {
@@ -44,28 +143,77 @@ impl H264Decoder {
             if ctx.is_null() {
                 return Err("avcodec_alloc_context3 failed".into());
             }
+            let mut d = Self {
+                ctx,
+                device: std::ptr::null_mut(),
+                frame: sys::av_frame_alloc(),
+                sw: sys::av_frame_alloc(),
+                packet: sys::av_packet_alloc(),
+                backend,
+                input: Vec::with_capacity(64 * 1024),
+                u: Vec::new(),
+                v: Vec::new(),
+            };
+            if d.frame.is_null() || d.sw.is_null() || d.packet.is_null() {
+                return Err("out of memory".into());
+            }
             // One frame out per frame in: RDP sends no B-frames, and the server waits for
             // each frame's acknowledgement.
             (*ctx).flags |= sys::AV_CODEC_FLAG_LOW_DELAY as i32;
             (*ctx).thread_count = 1;
-            let mut d = Self { ctx, frame: sys::av_frame_alloc(), packet: sys::av_packet_alloc(), input: Vec::new() };
-            if d.frame.is_null() || d.packet.is_null() {
-                return Err("out of memory".into());
+            if let Some((kind, fmt)) = backend.device() {
+                let rc = sys::av_hwdevice_ctx_create(&mut d.device, kind, std::ptr::null(), std::ptr::null_mut(), 0);
+                if rc < 0 {
+                    return Err(format!("{}: no device ({})", backend.name(), error(rc)));
+                }
+                (*ctx).hw_device_ctx = sys::av_buffer_ref(d.device);
+                (*ctx).opaque = fmt as i32 as usize as *mut std::ffi::c_void;
+                (*ctx).get_format = Some(get_format);
             }
             let rc = sys::avcodec_open2(d.ctx, codec, std::ptr::null_mut());
             if rc < 0 {
                 return Err(format!("avcodec_open2: {}", error(rc)));
             }
-            d.input.reserve(64 * 1024);
             Ok(d)
         }
     }
 
-    /// Decode one access unit. `Ok(None)` if it produced no picture yet.
+    /// Where this decoder works.
+    pub fn backend(&self) -> Backend {
+        self.backend
+    }
+
+    /// Decode one access unit. `Ok(None)` if it produced no picture yet. If hardware
+    /// decoding fails, the decoder becomes a software one and tries the unit again.
     pub fn decode(&mut self, data: &[u8]) -> Result<Option<Picture<'_>>, String> {
         if data.is_empty() || data.len() > i32::MAX as usize - PADDING {
             return Err("bad H.264 packet size".into());
         }
+        let got = match self.receive(data) {
+            Err(e) if self.backend != Backend::Software => {
+                eprintln!("H.264 on the {} failed ({e}); decoding in software", self.backend.name());
+                *self = Self::open(Backend::Software)?;
+                self.receive(data)?
+            }
+            r => r?,
+        };
+        if !got {
+            return Ok(None);
+        }
+        ACTIVE.store(
+            match self.backend {
+                Backend::Software => 1,
+                Backend::Cuda => 2,
+                Backend::Vaapi => 3,
+            },
+            Ordering::Relaxed,
+        );
+        unsafe { self.picture().map(Some) }
+    }
+
+    /// Send `data` and take a picture into `frame` (or `sw` for a hardware picture).
+    /// True if a picture came out.
+    fn receive(&mut self, data: &[u8]) -> Result<bool, String> {
         self.input.clear();
         self.input.extend_from_slice(data);
         self.input.resize(data.len() + PADDING, 0);
@@ -80,29 +228,71 @@ impl H264Decoder {
             }
             sys::av_frame_unref(self.frame);
             let rc = sys::avcodec_receive_frame(self.ctx, self.frame);
+            if rc == -11 {
+                return Ok(false); // EAGAIN: needs more input
+            }
             if rc < 0 {
-                // EAGAIN: needs more input; anything else is a decode error.
-                return if rc == -11 { Ok(None) } else { Err(format!("avcodec_receive_frame: {}", error(rc))) };
+                return Err(format!("avcodec_receive_frame: {}", error(rc)));
             }
-            let f = &*self.frame;
-            use sys::AVPixelFormat as P;
-            let fmt = f.format;
-            if fmt != P::AV_PIX_FMT_YUV420P as i32 && fmt != P::AV_PIX_FMT_YUVJ420P as i32 {
-                return Err(format!("unexpected pixel format {fmt}"));
+            if let Some((_, fmt)) = self.backend.device() {
+                if (*self.frame).format == fmt as i32 {
+                    sys::av_frame_unref(self.sw);
+                    let rc = sys::av_hwframe_transfer_data(self.sw, self.frame, 0);
+                    if rc < 0 {
+                        return Err(format!("av_hwframe_transfer_data: {}", error(rc)));
+                    }
+                } else {
+                    // libavcodec fell back to software for this stream.
+                    sys::av_frame_unref(self.sw);
+                }
             }
-            if f.width <= 0 || f.height <= 0 || f.linesize[0] < f.width || f.linesize[1] < (f.width + 1) / 2 || f.linesize[2] < (f.width + 1) / 2 {
+            Ok(true)
+        }
+    }
+
+    /// The decoded picture as three planes (NV12 chroma split into U and V).
+    unsafe fn picture(&mut self) -> Result<Picture<'_>, String> {
+        let hw = !self.sw.is_null() && !(*self.sw).data[0].is_null();
+        let f = if hw { &*self.sw } else { &*self.frame };
+        if f.width <= 0 || f.height <= 0 || f.linesize[0] < f.width {
+            return Err("bad picture layout".into());
+        }
+        let (w, h) = (f.width as usize, f.height as usize);
+        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+        let plane = |i: usize, rows: usize| std::slice::from_raw_parts(f.data[i], f.linesize[i] as usize * rows);
+        let fmt = f.format;
+        if fmt == P::AV_PIX_FMT_YUV420P as i32 || fmt == P::AV_PIX_FMT_YUVJ420P as i32 {
+            if f.linesize[1] < cw as i32 || f.linesize[2] < cw as i32 {
                 return Err("bad picture layout".into());
             }
-            let (w, h) = (f.width as usize, f.height as usize);
-            let ch = h.div_ceil(2);
-            let plane = |i: usize, rows: usize| std::slice::from_raw_parts(f.data[i], f.linesize[i] as usize * rows);
-            Ok(Some(Picture {
+            return Ok(Picture {
                 width: w as u32,
                 height: h as u32,
                 planes: [plane(0, h), plane(1, ch), plane(2, ch)],
                 strides: [f.linesize[0] as u32, f.linesize[1] as u32, f.linesize[2] as u32],
-            }))
+            });
         }
+        if fmt != P::AV_PIX_FMT_NV12 as i32 || f.linesize[1] < (2 * cw) as i32 {
+            return Err(format!("unexpected pixel format {fmt}"));
+        }
+        // NV12: split the interleaved chroma.
+        let uv = plane(1, ch);
+        let stride = f.linesize[1] as usize;
+        self.u.resize(cw * ch, 0);
+        self.v.resize(cw * ch, 0);
+        for y in 0..ch {
+            let row = &uv[y * stride..y * stride + 2 * cw];
+            for (x, pair) in row.chunks_exact(2).enumerate() {
+                self.u[y * cw + x] = pair[0];
+                self.v[y * cw + x] = pair[1];
+            }
+        }
+        Ok(Picture {
+            width: w as u32,
+            height: h as u32,
+            planes: [plane(0, h), &self.u, &self.v],
+            strides: [f.linesize[0] as u32, cw as u32, cw as u32],
+        })
     }
 }
 
@@ -111,7 +301,11 @@ impl Drop for H264Decoder {
         unsafe {
             sys::av_packet_free(&mut self.packet);
             sys::av_frame_free(&mut self.frame);
+            sys::av_frame_free(&mut self.sw);
             sys::avcodec_free_context(&mut self.ctx);
+            if !self.device.is_null() {
+                sys::av_buffer_unref(&mut self.device);
+            }
         }
     }
 }
@@ -131,10 +325,16 @@ mod tests {
 
     #[test]
     fn decoder_opens_and_rejects_garbage() {
-        let mut d = H264Decoder::new().expect("H.264 decoder");
+        let mut d = H264Decoder::open(Backend::Software).expect("H.264 decoder");
         assert!(d.decode(&[]).is_err());
         // Not a valid stream: either an error or no picture, never a panic.
         let r = d.decode(&[0, 0, 0, 1, 0x65, 0xFF, 0x00, 0x12]);
         assert!(!matches!(r, Ok(Some(_))));
+    }
+
+    #[test]
+    fn automatic_choice_always_opens() {
+        // Some backend always works: software at worst.
+        assert!(H264Decoder::new().is_ok());
     }
 }

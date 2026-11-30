@@ -808,6 +808,7 @@ dependencies = [
  "layout",
  "libc",
  "libloading",
+ "media",
  "pango",
  "pangocairo",
  "rdpfile",

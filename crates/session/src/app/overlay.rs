@@ -192,12 +192,20 @@ impl App {
             None if net.gfx_commands == 0 => "legacy bitmaps (no graphics pipeline)".into(),
             None => "unknown".into(),
         };
+        // H.264 decoding: ours on the GPU path (once a picture came), else FreeRDP's.
+        let pipeline = self.gpu.as_ref().is_some_and(|g| g.pipeline_active());
+        let decode = match media::active_backend() {
+            Some(b) if pipeline => format!("H.264 {}, YUV to RGB on the GPU", b.name()),
+            _ if pipeline => "GPU graphics pipeline (no H.264 yet)".into(),
+            _ => "FreeRDP on the CPU (GDI)".into(),
+        };
         let per_update = if r.bytes_per_command > 0.0 { format!(", {} per update", size(r.bytes_per_command)) } else { String::new() };
         let rtt = if net.rtt_ms > 0 { format!("{} ms", net.rtt_ms) } else { "not measured".into() };
         let bw = if net.bandwidth_kbps > 0 { format!(", link {}", bitrate(f64::from(net.bandwidth_kbps) * 1e3)) } else { String::new() };
         Some(vec![
             format!("Renderer   {renderer}"),
             format!("Codec      {codec}"),
+            format!("Decode     {decode}"),
             format!("Updates    {:.1}/s from the server, {:.1}/s presented", r.updates, r.presented),
             format!("Bitrate    {}{per_update}", bitrate(r.bits)),
             format!("Network    round trip {rtt}{bw}"),
