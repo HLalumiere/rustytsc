@@ -114,6 +114,8 @@ struct Win {
     frame: Option<frame::Frame>,
     /// Creating the frame failed once; don't retry (or re-report) on every configure.
     frame_failed: bool,
+    /// The frame was last told the window is maximized (see `frame_configure`).
+    frame_maximized: bool,
     window: Window,
     viewport: Option<WpViewport>,
     _fractional: Option<WpFractionalScaleV1>,
@@ -429,6 +431,7 @@ impl App {
             gl: None,
             frame: None,
             frame_failed: false,
+            frame_maximized: false,
             window,
             viewport,
             _fractional: fractional,

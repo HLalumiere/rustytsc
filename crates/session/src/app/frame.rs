@@ -10,7 +10,7 @@ use std::num::NonZeroU32;
 use std::time::Duration;
 
 use sctk_adwaita::{AdwaitaFrame, FrameConfig};
-use smithay_client_toolkit::reexports::csd_frame::{DecorationsFrame, FrameAction, FrameClick, ResizeEdge};
+use smithay_client_toolkit::reexports::csd_frame::{DecorationsFrame, FrameAction, FrameClick, ResizeEdge, WindowState};
 use smithay_client_toolkit::seat::pointer::{PointerData, PointerEvent, PointerEventKind};
 use smithay_client_toolkit::shell::xdg::window::{DecorationMode, WindowConfigure};
 use smithay_client_toolkit::shell::xdg::XdgSurface;
@@ -59,6 +59,17 @@ impl App {
             }
         }
         let f = win.frame.as_mut()?;
+        // Maximized, the frame hides its borders by attaching no buffer to them, and
+        // WSLg's compositor then keeps their last image on screen: the old window's
+        // outline stayed over the maximized desktop (live test B3). Fresh border
+        // surfaces never had an image, so on the way into maximized the frame's surfaces
+        // are replaced first (hiding the frame destroys them; fullscreen does the same
+        // and leaves nothing behind).
+        let maximized = c.state.contains(WindowState::MAXIMIZED);
+        if maximized && !win.frame_maximized {
+            f.set_hidden(true);
+        }
+        win.frame_maximized = maximized;
         f.set_hidden(false);
         // State and capabilities before any resizing, as the frame requires.
         f.update_state(c.state);
