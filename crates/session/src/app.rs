@@ -619,7 +619,7 @@ impl App {
             }
             if let Some(t) = win.gl.as_mut() {
                 // A new window size needs a new frame even if the desktop didn't change.
-                if damage.is_empty() && t.output_size() == out {
+                if damage.is_empty() && t.output_size() == out && !t.settling() {
                     return;
                 }
                 let surface = win.window.wl_surface();
