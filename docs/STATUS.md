@@ -159,7 +159,7 @@ Reviewed every change since the M1 review (stats hook, Display Control, system-F
   - A8's allow-list missed the NTLM fallback errors Remote Guard produces.
 
   Real failures, still open:
-  - **E2:** lock keys out of step after toggling them outside the window;
+  - ~~**E2:** lock keys out of step after toggling them outside the window~~: fixed in 9815993 (resync on every lock change while focused), passed live 2026-11-30 23:04 along with I2;
   - **A2:** no second prompt after a wrong password (the NLA logon failure ends the connection; mstsc reconnects and asks again);
   - **B5:** no bar after minimizing from fullscreen and restoring;
   - **B3:** smart sizing leaves the old window's outline after maximizing;
