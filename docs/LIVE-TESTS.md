@@ -20,7 +20,7 @@ Status: **built** (2026-11-30): `crates/livetest` (generator, runner, sanitiser)
 | Generator | `crates/livetest` (a small Rust binary using `rdpfile`) | Writes `local/livetest/<id>.rdp` for every case from scratch: the host you typed, the monitor choice, and the case's own keys. mstsc's format (UTF-16LE, BOM, CRLF), except cases that test other encodings. Generated files stay in `local/` (ignored), because they carry your host |
 | Capability probe | `rustytsc-session --capabilities` (new) | Prints what this machine offers, one `name: yes/no (reason)` line each (see below), without connecting |
 | Runner | `tests/live/run.sh [all \| area \| ids…]` | Interactive, in a Terminal tab: host and credentials, probe, monitor choice, generation, then each case in turn |
-| Results | `local/livetest/` (full, with logs), plus a sanitised `docs/live-results/<YYYY-MM-DD_HHMM>.md` / `.json` that is committed, and a results artifact | Per case: pass, fail or skipped (with the reason), automatic checks, your note, duration; see "Results" below |
+| Results | `local/livetest/` (full, with logs), plus a sanitised `docs/live-results/<YYYY-MM-DD_HHMMSS>.md` / `.json` that is committed, and a results artifact | Per case: pass, fail or skipped (with the reason), automatic checks, your note, duration; see "Results" below |
 
 ### Host and credentials: typed once, never seen by Claude
 - **The runner asks** in the Terminal tab:
@@ -57,7 +57,7 @@ After the probe, the runner runs `rustytsc-session /l` and shows the list (id, s
 
 ### Results: committed without host or credentials, shown in an artifact
 - **Working copy:** during a run, the full results and the session logs stay in `local/livetest/`. They contain your host, so they are never committed.
-- **Committed copy:** at the end, the runner writes a sanitised copy to `docs/live-results/<YYYY-MM-DD_HHMM>.md` and `.json`, labelled with the date and time only. It contains:
+- **Committed copy:** at the end, the runner writes a sanitised copy to `docs/live-results/<YYYY-MM-DD_HHMMSS>.md` and `.json`, labelled with the date and time only. It contains:
   - each case's id, title, verdict, skip reason, automatic-check results, duration and your note;
   - the probe's capabilities;
   - the monitor layout (sizes and positions only);
@@ -119,7 +119,7 @@ You can stop and resume (`run.sh --resume`), or rerun the failures only (`run.sh
 2. Build: debug, plus release for the performance cases, and the system-FreeRDP build if it's available.
 3. Start `run.sh all` in a new Terminal tab and tell you to switch to it. The runner asks for everything it needs there.
 4. When it finishes:
-   - read the local results, and commit and push the sanitised `docs/live-results/<YYYY-MM-DD_HHMM>` (local time) files;
+   - read the local results, and commit and push the sanitised `docs/live-results/<YYYY-MM-DD_HHMMSS>` (local time) files;
    - summarise passes, failures and skips with their reasons, with log excerpts for the failures;
    - update the results artifact, [rustytsc Live Tests](https://claude.ai/artifact/XwZLzX8HocWcmeC6AMbrbc): run `livetest export local/live-cases.json`, upload that file as an asset, and point `datasets/cases` at its new `/_blob/` URL with a new `updated`;
    - update `docs/STATUS.md` ("Live test <date and time>") and the progress dashboard;

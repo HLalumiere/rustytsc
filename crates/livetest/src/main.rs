@@ -63,7 +63,7 @@ struct Check {
 /// A whole run.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Run {
-    /// `YYYY-MM-DD_HHMM`, local time.
+    /// `YYYY-MM-DD_HHMMSS`, local time (`_HHMM` in runs before 2026-12-01).
     stamp: String,
     /// The local time's offset from UTC when the run ended, e.g. `-05:00`.
     #[serde(default)]
@@ -227,9 +227,10 @@ fn commit() -> String {
     Command::new("git").args(["rev-parse", "--short", "HEAD"]).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
 }
 
-/// Local `YYYY-MM-DD_HHMM`.
+/// Local `YYYY-MM-DD_HHMMSS`: with seconds, so two short runs in the same minute don't
+/// write over each other's results.
 fn stamp() -> String {
-    date("+%Y-%m-%d_%H%M")
+    date("+%Y-%m-%d_%H%M%S")
 }
 
 /// The local offset from UTC, `-05:00`.
@@ -1021,6 +1022,7 @@ fn markdown(run: &Run) -> String {
 fn when(stamp: &str) -> String {
     match stamp.split_once('_') {
         Some((day, hm)) if hm.len() == 4 => format!("{day} {}:{}", &hm[..2], &hm[2..]),
+        Some((day, t)) if t.len() == 6 => format!("{day} {}:{}:{}", &t[..2], &t[2..4], &t[4..]),
         _ => stamp.replace('_', " "),
     }
 }
@@ -1030,6 +1032,7 @@ mod tests {
     #[test]
     fn stamps_read_as_local_times() {
         assert_eq!(super::when("2026-11-30_1125"), "2026-11-30 11:25");
+        assert_eq!(super::when("2026-11-30_112507"), "2026-11-30 11:25:07");
         assert_eq!(super::when("odd"), "odd");
     }
 }
