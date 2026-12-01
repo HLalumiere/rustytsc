@@ -35,10 +35,29 @@ use wayland_client::{globals::registry_queue_init, Connection};
 use crate::app::App;
 use crate::bridge::{Bridge, Shared};
 
+/// Make C's stdout line-buffered. FreeRDP writes its INFO and DEBUG lines there; into a
+/// pipe or file (the live test runner's log, `| tee`) the C library would otherwise hold
+/// them in a 4 KB block until it fills or the process exits, so a log read while the
+/// session runs misses them.
+fn line_buffered_stdout() {
+    extern "C" {
+        static mut stdout: *mut libc::FILE;
+    }
+    // Safety: called before any other thread exists or anything was written to stdout;
+    // setvbuf must come before the first output on the stream.
+    unsafe {
+        let out = stdout;
+        if !out.is_null() {
+            libc::setvbuf(out, std::ptr::null_mut(), libc::_IOLBF, 0);
+        }
+    }
+}
+
 /// Parse the command line, then [`run`] the session; prints usage on bad arguments.
 fn main() -> ExitCode {
     // First thing, while this is the only thread.
     render::quiet_driver_probing();
+    line_buffered_stdout();
     let opts =match cli::parse(std::env::args().skip(1)) {
         Ok(o) if o.help => {
             println!("{}", cli::USAGE);
