@@ -109,6 +109,10 @@ pub struct Case {
     /// then judges; as a group's last case it closes the session itself.
     #[serde(default)]
     pub auto: bool,
+    /// Judged in the runner's terminal rather than the session's test panel: a case that
+    /// tests how the session closes (its verdict comes after), or one without a window.
+    #[serde(default)]
+    pub terminal: bool,
     /// Log lines (substrings) that must appear, and that mustn't. In a session both are
     /// checked against the whole log so far, at the case's verdict.
     #[serde(default)]

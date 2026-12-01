@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use cases::{Case, Catalogue, Target};
+use panelproto::{ToRunner, ToSession};
 
 const CATALOGUE: &str = "tests/live/cases.toml";
 const WORK: &str = "local/livetest";
@@ -253,13 +254,99 @@ fn cpu_ticks(pid: u32) -> Option<u64> {
     Some(f.get(11)?.parse::<u64>().ok()? + f.get(12)?.parse::<u64>().ok()?)
 }
 
-/// A launched session: its process, and the threads copying its output to the log.
+/// A launched session: its process, the threads copying its output to the log, and the
+/// test panel's pipes (none for a case without a window, like `/l`).
 struct Running {
     child: std::process::Child,
     pumps: Vec<std::thread::JoinHandle<()>>,
+    /// To the panel ([`ToSession`] lines).
+    panel_out: Option<std::fs::File>,
+    /// From the panel ([`ToRunner`] lines), and what's been read of a line so far.
+    panel_in: Option<std::fs::File>,
+    panel_buf: Vec<u8>,
+}
+
+/// What came in while waiting on a case.
+enum Input {
+    Panel(ToRunner),
+    /// A line typed in the runner's terminal.
+    Line(String),
+    /// The session ended.
+    Ended(std::process::ExitStatus),
 }
 
 impl Running {
+    /// Tell the panel something (ignored if the session is gone).
+    fn tell(&mut self, m: &ToSession) {
+        if let Some(out) = self.panel_out.as_mut() {
+            let _ = out.write_all(m.encode().as_bytes());
+            let _ = out.flush();
+        }
+    }
+
+    /// Wait for a panel click, a line in the terminal, or the end of the session.
+    fn input(&mut self) -> Result<Input, String> {
+        use std::os::fd::AsRawFd;
+        let tty = tty()?;
+        unsafe { libc::tcflush(tty.as_raw_fd(), libc::TCIFLUSH) };
+        loop {
+            if let Some(m) = self.panel_line() {
+                return Ok(Input::Panel(m));
+            }
+            if let Some(status) = self.ended() {
+                return Ok(Input::Ended(status));
+            }
+            let mut fds = vec![libc::pollfd { fd: tty.as_raw_fd(), events: libc::POLLIN, revents: 0 }];
+            if let Some(p) = &self.panel_in {
+                fds.push(libc::pollfd { fd: p.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+            }
+            let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 200) };
+            if n <= 0 {
+                continue;
+            }
+            if fds[0].revents & libc::POLLIN != 0 {
+                let mut line = String::new();
+                std::io::BufReader::new(&tty).read_line(&mut line).map_err(|e| e.to_string())?;
+                return Ok(Input::Line(line.trim().to_string()));
+            }
+            if fds.len() > 1 && fds[1].revents & (libc::POLLIN | libc::POLLHUP) != 0 {
+                let mut chunk = [0u8; 512];
+                let got = self.panel_in.as_mut().map_or(0, |p| p.read(&mut chunk).unwrap_or(0));
+                if got == 0 {
+                    self.panel_in = None; // closed: the session is ending
+                } else {
+                    self.panel_buf.extend_from_slice(&chunk[..got]);
+                }
+            }
+        }
+    }
+
+    /// A whole message from the panel, if one has come in.
+    fn panel_line(&mut self) -> Option<ToRunner> {
+        while let Some(end) = self.panel_buf.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = self.panel_buf.drain(..=end).collect();
+            if let Some(m) = ToRunner::decode(&String::from_utf8_lossy(&line)) {
+                return Some(m);
+            }
+        }
+        None
+    }
+
+    /// Ask the session to disconnect (as closing its window does) and wait up to 15 s;
+    /// stop it if it doesn't go. Returns how it ended, unless it had to be stopped.
+    fn close(&mut self) -> Option<std::process::ExitStatus> {
+        self.tell(&ToSession::Close);
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(15) {
+            if let Some(s) = self.ended() {
+                return Some(s);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        self.stop();
+        None
+    }
+
     fn join(&mut self) {
         for p in self.pumps.drain(..) {
             let _ = p.join();
@@ -360,37 +447,68 @@ fn launch(case: &Case, target: &Target, file: &Path, log: &Path, account: &str, 
         cmd.arg(file).args(case.args(target));
     }
     cmd.envs(&case.env).stdout(Stdio::piped()).stderr(Stdio::piped());
-    // Credentials through a pipe on descriptor 3 (read once by the session).
-    let mut keep = None;
-    if case.credentials == "normal" || case.credentials == "wrong-first" {
+    // Descriptors for the child: (ours, the number it gets there). Ours are closed after
+    // the spawn; every pipe is close-on-exec, so only the dup'd copies reach the session.
+    let mut give: Vec<(i32, i32)> = Vec::new();
+    let pipe = || -> Result<(i32, i32), String> {
         let mut fds = [0i32; 2];
-        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
             return Err("pipe failed".into());
         }
+        Ok((fds[0], fds[1]))
+    };
+    // Credentials through a pipe on descriptor 3 (read once by the session).
+    if case.credentials == "normal" || case.credentials == "wrong-first" {
+        let (r, w) = pipe()?;
         let wrong = Zeroizing::new(format!("{password}-wrong"));
         let pw = if case.credentials == "wrong-first" { wrong.as_str() } else { password };
         let payload = Zeroizing::new(format!("{account}\n{pw}\n"));
-        let n = unsafe { libc::write(fds[1], payload.as_ptr().cast(), payload.len()) };
-        unsafe { libc::close(fds[1]) };
+        let n = unsafe { libc::write(w, payload.as_ptr().cast(), payload.len()) };
+        unsafe { libc::close(w) };
         if n != payload.len() as isize {
-            unsafe { libc::close(fds[0]) };
+            unsafe { libc::close(r) };
             return Err("writing the credentials pipe failed".into());
         }
-        let rfd = fds[0];
         cmd.env("RUSTYTSC_CREDENTIALS_FD", "3");
+        give.push((r, 3));
+    }
+    // The test panel: our commands on 4, its replies on 5.
+    let mut panel = None;
+    if !case.no_connect {
+        let (cmd_r, cmd_w) = pipe()?;
+        let (rep_r, rep_w) = pipe()?;
+        cmd.env(panelproto::ENV, "4,5");
+        give.push((cmd_r, 4));
+        give.push((rep_w, 5));
+        use std::os::fd::FromRawFd;
+        panel = Some(unsafe { (std::fs::File::from_raw_fd(cmd_w), std::fs::File::from_raw_fd(rep_r)) });
+    }
+    if !give.is_empty() {
+        let fds = give.clone();
         unsafe {
             use std::os::unix::process::CommandExt;
             cmd.pre_exec(move || {
-                if libc::dup2(rfd, 3) < 0 {
-                    return Err(std::io::Error::last_os_error());
+                // First out of the way (above 10), then into place: a source may already
+                // sit on another's target number.
+                let mut high = Vec::with_capacity(fds.len());
+                for &(src, dst) in &fds {
+                    let h = libc::fcntl(src, libc::F_DUPFD_CLOEXEC, 10);
+                    if h < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    high.push((h, dst));
+                }
+                for (h, dst) in high {
+                    if libc::dup2(h, dst) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
                 }
                 Ok(())
             });
         }
-        keep = Some(rfd);
     }
     let spawned = cmd.spawn();
-    if let Some(fd) = keep {
+    for (fd, _) in give {
         unsafe { libc::close(fd) };
     }
     let mut child = spawned.map_err(|e| format!("{}: {e}", binary(&case.build).display()))?;
@@ -410,20 +528,34 @@ fn launch(case: &Case, target: &Target, file: &Path, log: &Path, account: &str, 
             }
         }));
     }
-    Ok(Running { child, pumps })
+    let (panel_out, panel_in) = match panel {
+        Some((o, i)) => (Some(o), Some(i)),
+        None => (None, None),
+    };
+    Ok(Running { child, pumps, panel_out, panel_in, panel_buf: Vec::new() })
 }
 
-/// Sample `pid`'s CPU for 15 s once you press Enter, as a share of one core.
-fn sample_cpu(pid: u32, last: bool) -> Result<Option<f64>, String> {
-    let _ = ask("\n>>> When the video plays fullscreen on the remote, press Enter to sample CPU for 15 s… ", true)?;
+/// Sample `pid`'s CPU for 15 s, as a share of one core.
+fn sample_cpu(pid: u32) -> Result<Option<f64>, String> {
+    say("  Sampling CPU for 15 s…");
     let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
     let Some(t0) = cpu_ticks(pid) else { return Ok(None) };
     let s0 = Instant::now();
     std::thread::sleep(Duration::from_secs(15));
     let Some(t1) = cpu_ticks(pid) else { return Ok(None) };
     let cpu = (t1 - t0) as f64 / ticks / s0.elapsed().as_secs_f64() * 100.0;
-    say(&format!(">>> CPU: {cpu:.1}% of one core.{}", if last { " Close the session when done." } else { "" }));
+    say(&format!("  CPU: {cpu:.1}% of one core."));
     Ok(Some(cpu))
+}
+
+/// The exit check for `case`.
+fn exit_check(case: &Case, exit: Option<i32>) -> Check {
+    let ok = match case.exit.as_str() {
+        "zero" => exit == Some(0),
+        "nonzero" => exit.is_some_and(|c| c != 0),
+        _ => true,
+    };
+    Check { name: format!("exit {}", case.exit), ok, detail: format!("{exit:?}") }
 }
 
 /// The automatic checks on a case. `log` is the session's whole log so far (for the
@@ -451,14 +583,7 @@ fn checks(case: &Case, log: &str, window: &str, exit: Option<Option<i32>>, stopp
         .collect();
     out.push(Check { name: "no unexpected ERROR lines".into(), ok: errors.is_empty(), detail: errors.iter().take(3).copied().collect::<Vec<_>>().join(" | ") });
     match (exit, last) {
-        (Some(exit), true) => {
-            let exit_ok = match case.exit.as_str() {
-                "zero" => exit == Some(0),
-                "nonzero" => exit.is_some_and(|c| c != 0),
-                _ => true,
-            };
-            out.push(Check { name: format!("exit {}", case.exit), ok: exit_ok, detail: format!("{exit:?}") });
-        }
+        (Some(exit), true) => out.push(exit_check(case, exit)),
         (Some(exit), false) => out.push(Check { name: "session still open (not the group's last case)".into(), ok: false, detail: format!("it ended, exit {exit:?}") }),
         (None, true) if stopped => {} // the runner closed it: no exit status to judge
         (None, _) => {}
@@ -591,9 +716,15 @@ struct Ctx<'a> {
 }
 
 /// Run one group's cases (`todo`: number and case, in order) over as few connections as
-/// it takes: one, unless the session ends before its last case. An `auto` case asks
-/// nothing: the runner waits for its log lines and decides from the checks, closing the
-/// session itself when the case is the group's last.
+/// it takes: one, unless the session ends before its last case.
+///
+/// - A case that needs you shows in the session's test panel (and in the terminal): its
+///   button, or Enter here, says you're done; the checks follow, then the verdict buttons
+///   (or `p`/`f`/`s`/`r` here). As the group's last, the runner then closes the session.
+/// - A `terminal` case (one that tests closing the session, or has no window) is judged
+///   here only: the last one after the session ends.
+/// - An `auto` case asks nothing: the runner waits for its log lines and decides from the
+///   checks, closing the session when it's the group's last.
 fn run_group(ctx: &Ctx, unit: &cases::Unit, todo: &[(usize, &Case)], done: &mut Vec<CaseResult>) -> Result<(), String> {
     let logs = ctx.work.join("logs");
     let log = if unit.shared { logs.join(format!("session-{}.log", unit.id)) } else { logs.join(format!("{}.log", unit.id)) };
@@ -604,6 +735,7 @@ fn run_group(ctx: &Ctx, unit: &cases::Unit, todo: &[(usize, &Case)], done: &mut 
     while i < todo.len() {
         let (n, case) = todo[i];
         let last = i + 1 == todo.len();
+        let panel = !case.auto && !case.terminal && !case.no_connect;
         if case.auto {
             say(&format!("[{n}/{}] {} — {} ({}): automatic", ctx.total, case.id, case.title, case.area));
             if !case.steps.trim().is_empty() {
@@ -611,7 +743,13 @@ fn run_group(ctx: &Ctx, unit: &cases::Unit, todo: &[(usize, &Case)], done: &mut 
             }
         } else {
             say(&format!("[{n}/{}] {} — {} ({})\n  Do:   {}\n  Pass: {}", ctx.total, case.id, case.title, case.area, case.steps.trim(), case.pass.trim()));
-            if unit.shared {
+            if panel {
+                say(if last && unit.shared {
+                    "  (In the session's panel: click the button when done, then the verdict. Last case: the runner closes the session.)"
+                } else {
+                    "  (In the session's panel: click the button when done, then the verdict. Or press Enter here.)"
+                });
+            } else if unit.shared {
                 say(if last { "  (Last case of this group: close the session when you're done.)" } else { "  (The session stays open for the next case: don't close it.)" });
             }
         }
@@ -626,78 +764,168 @@ fn run_group(ctx: &Ctx, unit: &cases::Unit, todo: &[(usize, &Case)], done: &mut 
             launched = true;
         }
         let r = running.as_mut().expect("launched");
-        let cpu = if case.max_cpu.is_some() { sample_cpu(r.child.id(), last)? } else { None };
+        if panel {
+            let button = if case.max_cpu.is_some() { "Sample CPU (15 s)" } else { "Done" };
+            r.tell(&ToSession::Case {
+                id: case.id.clone(),
+                title: case.title.clone(),
+                steps: case.steps.trim().into(),
+                pass: case.pass.trim().into(),
+                progress: format!("{n}/{}", ctx.total),
+                button: button.into(),
+            });
+        } else {
+            r.tell(&ToSession::Hide);
+        }
+
+        // Until you're done (or the session ends, or the automatic case has its lines).
+        let mut cpu = None;
         let mut stopped = false;
-        let status = if case.auto {
+        let mut status = if case.auto {
             let ended = wait_for_lines(r, case, &log, Duration::from_secs(120));
             if ended.is_none() && last {
-                r.stop();
-                stopped = true;
+                let s = r.close();
+                stopped = s.is_none();
+                s
+            } else {
+                ended
             }
-            ended
+        } else if panel {
+            match r.input()? {
+                Input::Ended(s) => Some(s),
+                _ => {
+                    if case.max_cpu.is_some() {
+                        cpu = sample_cpu(r.child.id())?;
+                    }
+                    r.ended()
+                }
+            }
         } else if last {
+            if case.max_cpu.is_some() {
+                let _ = ask("\n>>> When the video plays fullscreen on the remote, press Enter to sample CPU for 15 s… ", true)?;
+                cpu = sample_cpu(r.child.id())?;
+            }
             r.wait()
         } else {
             let _ = ask("\n>>> Done with this case? Press Enter here for its checks and verdict… ", true)?;
             r.ended()
         };
+
+        let report = |status: &Option<std::process::ExitStatus>, window: &str| {
+            if let Some(st) = status {
+                say(&format!("  The session ended ({}).", describe(st)));
+                if !(last && st.success()) {
+                    for l in last_lines(window, 5) {
+                        say(&format!("    | {l}"));
+                    }
+                }
+            }
+        };
+        let read = |start: usize| {
+            let bytes = std::fs::read(&log).unwrap_or_default();
+            let window = String::from_utf8_lossy(&bytes[start.min(bytes.len())..]).into_owned();
+            (String::from_utf8_lossy(&bytes).into_owned(), window)
+        };
+        let (text, window) = read(start);
+        report(&status, &window);
+        let mut checks = checks(case, &text, &window, status.map(|s| s.code()), stopped, last, cpu);
+        let show = |checks: &[Check]| {
+            let failed: Vec<&Check> = checks.iter().filter(|c| !c.ok).collect();
+            if failed.is_empty() {
+                say("  Automatic checks: all passed.");
+            } else {
+                say("  Automatic checks FAILED:");
+                for c in &failed {
+                    say(&format!("    ✗ {}{}", c.name, if c.detail.is_empty() { String::new() } else { format!(": {}", c.detail) }));
+                }
+            }
+        };
+        show(&checks);
+
+        // The verdict: decided, from the panel, or typed here (only then is a note asked).
+        let mut by_panel = false;
+        let alive = status.is_none() && !stopped;
+        let verdict = if case.auto {
+            if checks.iter().all(|c| c.ok) { 'p' } else { 'f' }
+        } else {
+            say(&format!("  Pass criteria: {}", case.pass.trim()));
+            let mut from_panel = None;
+            let mut clicked = false;
+            if panel && alive {
+                let lines = checks.iter().map(|c| (c.ok, if c.detail.is_empty() { c.name.clone() } else { format!("{}: {}", c.name, c.detail) })).collect();
+                r.tell(&ToSession::Checks { checks: lines });
+                say("  Verdict — in the panel, or [p]ass, [f]ail, [s]kip, [r]etry here: ");
+                loop {
+                    match r.input()? {
+                        Input::Panel(ToRunner::Verdict(c)) => {
+                            clicked = true;
+                            break from_panel = Some(c);
+                        }
+                        Input::Line(l) => match l.to_ascii_lowercase().chars().next() {
+                            Some(c @ ('p' | 'f' | 's' | 'r')) => break from_panel = Some(c),
+                            _ => say("    (Type p, f, s or r, then Enter, or use the panel.)"),
+                        },
+                        Input::Panel(ToRunner::Done) => {}
+                        Input::Ended(s) => {
+                            report(&Some(s), &read(start).1);
+                            status = Some(s);
+                            break;
+                        }
+                    }
+                }
+            }
+            by_panel = clicked;
+            match from_panel {
+                Some(c) => c,
+                None => loop {
+                    let v = ask("  Verdict — [p]ass, [f]ail, [s]kip, [r]etry: ", true)?.to_ascii_lowercase();
+                    match v.trim().chars().next() {
+                        Some(c @ ('p' | 'f' | 's' | 'r')) => break c,
+                        _ => say("    (Type p, f, s or r, then Enter.)"),
+                    }
+                },
+            }
+        };
+        if verdict == 'r' {
+            if status.is_some() {
+                running = None;
+            }
+            continue; // this case again, reconnecting if the session ended
+        }
+        let status_s = match verdict {
+            'p' => "pass",
+            'f' => "fail",
+            _ => "skip",
+        };
+        if case.auto {
+            say(&format!("  Verdict: {status_s} (automatic)\n"));
+        }
+        // A panel case that was the group's last: close the session now, and judge its exit.
+        if panel && last && status.is_none() {
+            match r.close() {
+                Some(s) => {
+                    checks.retain(|c| !c.name.starts_with("exit "));
+                    checks.push(exit_check(case, s.code()));
+                    if !s.success() {
+                        report(&Some(s), &read(start).1);
+                    }
+                }
+                None => say("  (The session didn't close by itself within 15 s and was stopped.)"),
+            }
+            status = Some(std::process::ExitStatus::default());
+        }
         if status.is_some() || stopped {
             running = None;
         }
-        let bytes = std::fs::read(&log).unwrap_or_default();
-        let window = String::from_utf8_lossy(&bytes[start.min(bytes.len())..]).into_owned();
-        let text = String::from_utf8_lossy(&bytes);
-        if unit.shared {
-            let _ = std::fs::write(logs.join(format!("{}.log", case.id)), &window);
-        }
-        if let Some(st) = &status {
-            if !last || case.auto {
-                say(&format!("  The session ended ({}).", describe(st)));
-            } else {
-                say(&format!("\n  The session ended ({}).", describe(st)));
-            }
-            if !(last && st.success()) {
-                for l in last_lines(&window, 5) {
-                    say(&format!("    | {l}"));
-                }
-            }
-        }
-        let exit = status.map(|s| s.code());
-        let checks = checks(case, &text, &window, exit, stopped, last, cpu);
-        let failed: Vec<&Check> = checks.iter().filter(|c| !c.ok).collect();
-        if failed.is_empty() {
-            say("  Automatic checks: all passed.");
-        } else {
-            say("  Automatic checks FAILED:");
-            for c in &failed {
-                say(&format!("    ✗ {}{}", c.name, if c.detail.is_empty() { String::new() } else { format!(": {}", c.detail) }));
-            }
-        }
-        let (status, note) = if case.auto {
-            let v = if failed.is_empty() { "pass" } else { "fail" };
-            say(&format!("  Verdict: {v} (automatic)\n"));
-            (v, None)
-        } else {
-            say(&format!("  Pass criteria: {}", case.pass.trim()));
-            let v = loop {
-                let v = ask("  Verdict — [p]ass, [f]ail, [s]kip, [r]etry: ", true)?.to_ascii_lowercase();
-                match v.trim().chars().next() {
-                    Some(c @ ('p' | 'f' | 's' | 'r')) => break c,
-                    _ => say("    (Type p, f, s or r, then Enter.)"),
-                }
-            };
-            let status = match v {
-                'p' => "pass",
-                'f' => "fail",
-                's' => "skip",
-                _ => continue, // retry: this case again, reconnecting if the session ended
-            };
-            let note = Some(ask("  Note (Enter for none): ", true)?).filter(|s| !s.is_empty());
+        let note = if case.auto || by_panel { None } else { Some(ask("  Note (Enter for none): ", true)?).filter(|s| !s.is_empty()) };
+        if !case.auto {
             say("");
-            (status, note)
-        };
-        let reason = if status == "skip" { note.clone().or(Some("skipped by you".into())) } else { None };
-        done.push(CaseResult { id: case.id.clone(), area: case.area.clone(), title: case.title.clone(), session: case.session.clone(), status: status.into(), reason, note, checks, seconds: started.elapsed().as_secs(), cpu_percent: cpu });
+        }
+        if unit.shared {
+            let _ = std::fs::write(logs.join(format!("{}.log", case.id)), read(start).1);
+        }
+        let reason = if status_s == "skip" { note.clone().or(Some("skipped by you".into())) } else { None };
+        done.push(CaseResult { id: case.id.clone(), area: case.area.clone(), title: case.title.clone(), session: case.session.clone(), status: status_s.into(), reason, note, checks, seconds: started.elapsed().as_secs(), cpu_percent: cpu });
         save(ctx.state, done)?;
         i += 1;
     }

@@ -224,6 +224,195 @@ pub fn bar_panel(width: u32, look: &BarLook<'_>, scale: f64) -> Option<Image> {
     Some(Image { width: pw as u32, height: ph as u32, pixels })
 }
 
+/// Buttons on the live test panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelButton {
+    /// The case's own button ("Done", "Sample CPU").
+    Done,
+    Pass,
+    Fail,
+    Skip,
+    Retry,
+}
+
+impl PanelButton {
+    fn label(self) -> &'static str {
+        match self {
+            PanelButton::Done => "",
+            PanelButton::Pass => "Pass",
+            PanelButton::Fail => "Fail",
+            PanelButton::Skip => "Skip",
+            PanelButton::Retry => "Retry",
+        }
+    }
+}
+
+/// What the live test panel shows.
+pub struct PanelLook<'a> {
+    /// "F1 · Text both ways · 11/64".
+    pub heading: &'a str,
+    pub steps: &'a str,
+    pub pass: &'a str,
+    /// The case's own button label; shown until the checks come.
+    pub button: &'a str,
+    /// The automatic checks (ok, text), once the case's button was clicked; the verdict
+    /// buttons then replace the case's own.
+    pub checks: Option<&'a [(bool, String)]>,
+    /// Waiting for the runner (after a click): no buttons.
+    pub waiting: bool,
+    pub hover: Option<PanelButton>,
+}
+
+/// Width of the live test panel, logical pixels.
+pub const PANEL_WIDTH: u32 = 460;
+const PANEL_PAD: f64 = 12.0;
+const PANEL_BUTTON_H: f64 = 30.0;
+const PANEL_BUTTON_GAP: f64 = 8.0;
+
+/// A panel button and its logical rectangle `(x, y, w, h)`.
+pub type PanelRect = (PanelButton, (f64, f64, f64, f64));
+
+/// The live test panel: heading, steps, pass criteria, checks and buttons on a dark
+/// rounded box, `PANEL_WIDTH` logical pixels wide, at whole-number `scale`. Returns the
+/// image and each button's logical rectangle `(x, y, w, h)` for hit-testing. `None` only
+/// if Cairo fails to allocate.
+pub fn test_panel(look: &PanelLook<'_>, scale: f64) -> Option<(Image, Vec<PanelRect>)> {
+    let s = scale.ceil().clamp(1.0, 4.0);
+    let lw = PANEL_WIDTH as f64;
+    let inner = lw - 2.0 * PANEL_PAD;
+    let heading_font = pango::FontDescription::from_string("Sans Bold 11");
+    let body_font = pango::FontDescription::from_string("Sans 10");
+    let small_font = pango::FontDescription::from_string("Sans 8.5");
+    // Text, font, colour and the gap after it.
+    type Block<'f> = (String, &'f pango::FontDescription, (f64, f64, f64), f64);
+    let mut blocks: Vec<Block> = vec![
+        (look.heading.to_string(), &heading_font, (1.0, 1.0, 1.0), 8.0),
+        (format!("Do:  {}", look.steps), &body_font, (0.92, 0.94, 0.96), 6.0),
+        (format!("Pass:  {}", look.pass), &body_font, (0.75, 0.82, 0.90), 8.0),
+    ];
+    if let Some(checks) = look.checks {
+        for (ok, text) in checks {
+            let (mark, color) = if *ok { ("✓", (0.55, 0.85, 0.55)) } else { ("✗", (1.0, 0.55, 0.5)) };
+            blocks.push((format!("{mark} {text}"), &body_font, color, 2.0));
+        }
+        if let Some(last) = blocks.last_mut() {
+            last.3 = 8.0;
+        }
+    }
+    let hint = if look.waiting { "Waiting for the runner…" } else { "Ctrl+Alt+F11 moves or hides this panel" };
+
+    // Buttons: the verdicts once the checks are in, else the case's own.
+    let buttons: Vec<(PanelButton, String)> = if look.waiting {
+        Vec::new()
+    } else if look.checks.is_some() {
+        [PanelButton::Pass, PanelButton::Fail, PanelButton::Skip, PanelButton::Retry].into_iter().map(|b| (b, b.label().to_string())).collect()
+    } else {
+        vec![(PanelButton::Done, look.button.to_string())]
+    };
+
+    // Measure on a scratch surface.
+    let probe = cairo::ImageSurface::create(cairo::Format::ARgb32, 1, 1).ok()?;
+    let pcr = cairo::Context::new(&probe).ok()?;
+    let measure = |text: &str, font: &pango::FontDescription, width: Option<f64>| -> Option<(f64, f64)> {
+        let l = crisp_layout(&pcr)?;
+        l.set_font_description(Some(font));
+        if let Some(w) = width {
+            l.set_width((w * pango::SCALE as f64) as i32);
+            l.set_wrap(pango::WrapMode::WordChar);
+        }
+        l.set_text(text);
+        let (w, h) = l.pixel_size();
+        Some((w as f64, h as f64))
+    };
+    let mut height = PANEL_PAD;
+    for (text, font, _, gap) in &blocks {
+        height += measure(text, font, Some(inner))?.1 + gap;
+    }
+    let button_y = height;
+    if !buttons.is_empty() {
+        height += PANEL_BUTTON_H + 8.0;
+    }
+    let hint_h = measure(hint, &small_font, Some(inner))?.1;
+    height += hint_h + PANEL_PAD;
+    let lh = height.ceil();
+
+    // Button rectangles, left to right.
+    let mut rects = Vec::new();
+    let mut x = PANEL_PAD;
+    for (b, label) in &buttons {
+        let w = (measure(label, &body_font, None)?.0 + 28.0).max(72.0);
+        rects.push((*b, (x, button_y, w, PANEL_BUTTON_H)));
+        x += w + PANEL_BUTTON_GAP;
+    }
+
+    let (pw, ph) = ((lw * s) as i32, (lh * s) as i32);
+    let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, pw, ph).ok()?;
+    {
+        let cr = cairo::Context::new(&surface).ok()?;
+        cr.scale(s, s);
+        rounded_rect(&cr, lw, lh, 8.0);
+        cr.set_source_rgba(0.09, 0.10, 0.13, 0.94);
+        cr.fill().ok()?;
+        let mut y = PANEL_PAD;
+        for (text, font, (r, g, b), gap) in &blocks {
+            let l = crisp_layout(&cr)?;
+            l.set_font_description(Some(font));
+            l.set_width((inner * pango::SCALE as f64) as i32);
+            l.set_wrap(pango::WrapMode::WordChar);
+            l.set_text(text);
+            cr.move_to(PANEL_PAD, y);
+            cr.set_source_rgb(*r, *g, *b);
+            pangocairo::functions::show_layout(&cr, &l);
+            y += l.pixel_size().1 as f64 + gap;
+        }
+        for ((b, label), (_, (bx, by, bw, bh))) in buttons.iter().zip(&rects) {
+            let hover = look.hover == Some(*b);
+            let base = match b {
+                PanelButton::Pass => (0.20, 0.50, 0.28),
+                PanelButton::Fail => (0.62, 0.22, 0.22),
+                PanelButton::Done => (0.22, 0.40, 0.70),
+                _ => (0.26, 0.29, 0.35),
+            };
+            let k: f64 = if hover { 1.25 } else { 1.0 };
+            let base: (f64, f64, f64) = base;
+            cr.save().ok()?;
+            cr.translate(*bx, *by);
+            rounded_rect(&cr, *bw, *bh, 5.0);
+            cr.set_source_rgb((base.0 * k).min(1.0), (base.1 * k).min(1.0), (base.2 * k).min(1.0));
+            cr.fill().ok()?;
+            let l = crisp_layout(&cr)?;
+            l.set_font_description(Some(&body_font));
+            l.set_text(label);
+            let (tw, th) = l.pixel_size();
+            cr.move_to((bw - tw as f64) / 2.0, (bh - th as f64) / 2.0);
+            cr.set_source_rgb(1.0, 1.0, 1.0);
+            pangocairo::functions::show_layout(&cr, &l);
+            cr.restore().ok()?;
+        }
+        let l = crisp_layout(&cr)?;
+        l.set_font_description(Some(&small_font));
+        l.set_width((inner * pango::SCALE as f64) as i32);
+        l.set_text(hint);
+        cr.move_to(PANEL_PAD, lh - PANEL_PAD - hint_h);
+        cr.set_source_rgb(0.6, 0.64, 0.70);
+        pangocairo::functions::show_layout(&cr, &l);
+    }
+    surface.flush();
+    let stride = surface.stride() as usize;
+    let data = surface.data().ok()?;
+    let row = pw as usize * 4;
+    let mut pixels = Vec::with_capacity(row * ph as usize);
+    for y in 0..ph as usize {
+        pixels.extend_from_slice(&data[y * stride..y * stride + row]);
+    }
+    Some((Image { width: pw as u32, height: ph as u32, pixels }, rects))
+}
+
+/// The panel button at logical `(x, y)`, if any.
+pub fn panel_hit(rects: &[PanelRect], x: f64, y: f64) -> Option<PanelButton> {
+    rects.iter().find(|(_, (bx, by, bw, bh))| x >= *bx && x < bx + bw && y >= *by && y < by + bh).map(|(b, _)| *b)
+}
+
 /// A Pango layout for `cr` with greyscale antialiasing and slight hinting. Subpixel
 /// antialiasing (the default with some font configurations) leaves coloured fringes on
 /// a surface the compositor blends, and full hinting distorts small text. `None` only if
@@ -283,6 +472,39 @@ mod tests {
         assert_eq!(bar_hit(580, 560.0), Some(BarButton::Close));
         assert_eq!(bar_hit(580, 580.0), None);
         assert_eq!(bar_hit(580, -1.0), None);
+    }
+
+    /// The test panel grows with its text and checks, offers the case's button and then
+    /// the four verdicts, and its buttons can be hit.
+    #[test]
+    fn test_panel_lays_out_buttons() {
+        let mut look = PanelLook {
+            heading: "F1 · Text both ways · 11/64",
+            steps: "Copy local text with accents and an emoji into remote Notepad, then remote text into a local editor.",
+            pass: "Both arrive exactly.",
+            button: "Done",
+            checks: None,
+            waiting: false,
+            hover: None,
+        };
+        let (img, rects) = test_panel(&look, 1.0).unwrap();
+        assert_eq!(img.width, PANEL_WIDTH);
+        assert_eq!(rects.len(), 1);
+        assert_eq!(rects[0].0, PanelButton::Done);
+        let (x, y, w, h) = rects[0].1;
+        assert_eq!(panel_hit(&rects, x + w / 2.0, y + h / 2.0), Some(PanelButton::Done));
+        assert_eq!(panel_hit(&rects, x - 1.0, y), None);
+        let checks = vec![(true, "no panic".to_string()), (false, "log has \"x\": not found".to_string())];
+        look.checks = Some(&checks);
+        let (with, rects) = test_panel(&look, 1.0).unwrap();
+        assert!(with.height > img.height);
+        assert_eq!(rects.iter().map(|r| r.0).collect::<Vec<_>>(), [PanelButton::Pass, PanelButton::Fail, PanelButton::Skip, PanelButton::Retry]);
+        assert!(rects.windows(2).all(|w| w[0].1 .0 + w[0].1 .2 <= w[1].1 .0), "buttons overlap");
+        assert!(rects.iter().all(|r| r.1 .0 + r.1 .2 <= PANEL_WIDTH as f64), "a button sticks out");
+        look.waiting = true;
+        assert!(test_panel(&look, 1.0).unwrap().1.is_empty());
+        let (hidpi, _) = test_panel(&look, 2.0).unwrap();
+        assert_eq!(hidpi.width, 2 * PANEL_WIDTH);
     }
 
     /// The bar draws at its logical size times the scale.

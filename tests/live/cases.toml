@@ -13,6 +13,8 @@
 # runs alone with its own setup. `auto = true` marks a case the automatic checks decide
 # alone: no verdict is asked, the runner waits for its log lines (and for the session to
 # sign in, or end) and closes the session itself if it's the group's last case.
+# Cases that need you show in the session's test panel; `terminal = true` keeps one in the
+# runner's terminal instead (it tests how the session closes, or has no window).
 # docs/LIVE-TEST-GROUPS.md walks through every group in
 # run order; a unit test keeps it in step with this file.
 #
@@ -127,7 +129,7 @@ id = "A5"
 area = "connection"
 title = "/public: no saved trust"
 args = ["/public", "/w:1600", "/h:900"]
-steps = "Answer the certificate question (if one comes) with 'y'. Close the window."
+steps = "Answer the certificate question (if one comes) with 'y' in the terminal."
 pass = "No 'always' choice is offered; nothing new is saved (run it twice: it asks again)."
 
 [[case]]
@@ -207,6 +209,7 @@ pass = "It connects through the gateway you entered."
 id = "A13"
 area = "connection"
 title = "Disconnect from the connection bar"
+terminal = true
 steps = "Hover the top edge to show the bar and click its × (close)."
 pass = "The client exits at once, no error."
 
@@ -214,6 +217,7 @@ pass = "The client exits at once, no error."
 id = "A14"
 area = "connection"
 title = "The server ends the session"
+terminal = true
 steps = "On the remote, Start → your account → Sign out."
 pass = "The client exits with a readable reason for the sign-out."
 exit = "any"
@@ -265,6 +269,7 @@ pass = "It hides after about 1.5 s with a slide, comes back on hover, drags side
 id = "B6"
 area = "display"
 title = "No connection bar when the file says so"
+terminal = true
 steps = "Hover the top edge; leave with Ctrl+Alt+Enter and close the window."
 pass = "No bar appears in fullscreen."
 
@@ -299,6 +304,7 @@ title = "Monitor list (/l)"
 no_connect = true
 credentials = "none"
 args = ["/l"]
+terminal = true
 steps = "Compare the printed list with your screens (no session opens)."
 pass = "Ids, sizes, positions and scales match your setup."
 require_log = ["0:"]
@@ -347,7 +353,7 @@ id = "C6"
 area = "multimon"
 title = "Monitor hotplug"
 requires = ["monitors2"]
-steps = "In your display settings, disconnect one of the chosen monitors, then bring it back; then close the session."
+steps = "In your display settings, disconnect one of the chosen monitors, then bring it back."
 pass = "The session drops to the remaining monitors and comes back; the remote desktop resizes each time."
 require_log = ["monitors changed:"]
 
@@ -395,7 +401,7 @@ args = ["/w:1600", "/h:900"]
 build = "release"
 requires = ["gpu", "release-build"]
 max_cpu = 15.0
-steps = "Play the video fullscreen on the remote, then press Enter in the runner; it samples 15 s. Close afterwards."
+steps = "Play the video fullscreen on the remote, then click Sample CPU in the panel (or press Enter in the runner); it samples 15 s."
 pass = "At most 15% of one core (11.5% on the development machine)."
 
 [[case]]
@@ -540,7 +546,7 @@ forbid_log = ["Loaded pulse backend for rdpsnd", "Loaded rustytsc backend for rd
 id = "G3"
 area = "audio"
 title = "Audio buffer size"
-steps = "Play a video with sound and open the overlay (Ctrl+Alt+F12); then close the session."
+steps = "Play a video with sound and open the overlay (Ctrl+Alt+F12)."
 pass = "The Audio line shows a buffer near 400 ms; sound still plays in step with the video (the server delays video to match)."
 require_log = ["400 ms buffer"]
 
@@ -548,7 +554,7 @@ require_log = ["400 ms buffer"]
 id = "G4"
 area = "audio"
 title = "FreeRDP's own audio backend"
-steps = "Play sound on the remote; open the overlay; then close the session."
+steps = "Play sound on the remote; open the overlay."
 pass = "You hear it; the overlay's Audio line says not playing (FreeRDP plays it)."
 require_log = ["Loaded pulse backend for rdpsnd"]
 forbid_log = ["Loaded rustytsc backend for rdpsnd"]

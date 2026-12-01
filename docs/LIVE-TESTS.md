@@ -93,6 +93,12 @@ A case joins a session only if its checks hold in that setup. When a log check d
 
 **Quiet console:** the session's output goes only to the log. The certificate question, its details, and the sign-in prompts write to the terminal directly, so they still show. When a session ends unexpectedly, the runner prints how it ended (exit code or signal) and its last non-INFO log lines.
 
+**Test panel:** a case that needs you shows in the session window itself, so fullscreen and multi-monitor cases can be followed without the terminal. The runner passes `RUSTYTSC_TEST_FD=4,5` and talks to the session over those two pipes (messages in `crates/panelproto`). The session (`app/testpanel.rs`) shows a panel at the top right of its main window with:
+- the case's steps and pass criteria, and a **Done** button (D5: **Sample CPU**);
+- then the automatic checks and **Pass / Fail / Skip / Retry**.
+
+Ctrl+Alt+F11 moves it to the bottom right or hides it. After the verdict on a group's last case, the runner asks the session to disconnect, so its exit status is still checked. The terminal keeps working alongside: Enter for Done, `p`/`f`/`s`/`r` for the verdict, then a note. `terminal = true` keeps a case out of the panel: A13, A14 and B6 (they test how the session closes) and C1 (no window).
+
 ### Each group, as the runner runs it
 1. **Check `requires`** for each case against the probe; skip with the reason if one is missing. If every case is skipped, nothing connects.
 2. **Launch once:** `rustytsc-session local/livetest/<id>.rdp <switches>`, with the group's environment and the credentials pipe, output captured to `local/livetest/logs/session-<group>.log` (a case alone: `<id>.log`).

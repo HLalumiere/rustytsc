@@ -32,6 +32,8 @@ pub enum Event {
     Clip(ClipEvent),
     /// The session is over; the process should exit.
     Ended(DisconnectReason),
+    /// A message from the live test runner, for the test panel.
+    Test(panelproto::ToSession),
 }
 
 /// Clipboard messages for the Wayland thread (owned copies of the channel's data).

@@ -68,9 +68,11 @@ mod resize;
 mod caps;
 mod relmouse;
 mod shortcuts;
+mod testpanel;
 
 /// evdev codes used for local shortcuts and pointer buttons.
 const KEY_ENTER: u32 = 28;
+const KEY_F11: u32 = 87;
 const KEY_F12: u32 = 88;
 const KEY_M: u32 = 50;
 const KEY_PAGEUP: u32 = 104;
@@ -218,6 +220,8 @@ pub struct App {
     pub gpu: Option<Gpu>,
     /// Graphics frames run but not yet on screen, to acknowledge after the next swap.
     pub(super) pending_acks: Vec<u32>,
+    /// The live test runner's panel (inert unless the runner started us).
+    test: testpanel::TestPanel,
     /// Fallback for [`pending_acks`](Self::pending_acks) when no window draws.
     ack_timer: Option<smithay_client_toolkit::reexports::calloop::RegistrationToken>,
 }
@@ -310,6 +314,7 @@ impl App {
             gpu: gpu(conn),
             pending_acks: Vec::new(),
             ack_timer: None,
+            test: testpanel::TestPanel::default(),
         })
     }
 
@@ -325,6 +330,11 @@ impl App {
             T::_90 | T::_270 | T::Flipped90 | T::Flipped270 => (h, w),
             _ => (w, h),
         })
+    }
+
+    /// Start the live test panel if the runner asked for it (`RUSTYTSC_TEST_FD`).
+    pub fn start_test_panel(&mut self, tx: &Sender<Event>) {
+        self.test = testpanel::TestPanel::start(tx);
     }
 
     /// The queue handle, for code outside Wayland callbacks.
@@ -356,6 +366,7 @@ impl App {
                 self.apply_cursor(qh);
             }
             Event::Ended(reason) => self.ended = Some(reason),
+            Event::Test(m) => self.test_message(m),
         }
     }
 
@@ -785,6 +796,11 @@ impl App {
             self.draw_bar(); // its statistics button shows whether the overlay is open
             return;
         }
+        if down && !repeat && evdev == KEY_F11 && self.mods.ctrl && self.mods.alt && self.test.active() {
+            self.swallowed.insert(evdev);
+            self.cycle_test_panel();
+            return;
+        }
         if down && self.mods.ctrl && self.mods.alt && (evdev == KEY_PAGEUP || evdev == KEY_PAGEDOWN) && self.plan.is_some() {
             // Windowed multi-monitor: step through the remote monitors.
             self.swallowed.insert(evdev);
@@ -858,6 +874,7 @@ impl App {
         }
         self.rel.focus = None;
         self.shortcuts.focus = None;
+        self.drop_test_panel();
         self.win = None; // renderer, frame and toplevel, in that order
         self.pointer_serial = None;
         let qh = self.qh();
@@ -945,6 +962,7 @@ impl WindowHandler for App {
         }
         // Fullscreen state or width may have changed.
         self.update_bar();
+        self.update_test_panel();
         // And the desktop follows the window, once it settles.
         self.follow_window_size();
         // Multi-monitor: one window per monitor while fullscreen, one window otherwise.
@@ -1057,7 +1075,7 @@ impl PointerHandler for App {
     /// arrow until server pointer shapes are wired up.
     fn pointer_frame(&mut self, _: &Connection, qh: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
         for e in events {
-            if self.bar_pointer(e) || self.frame_pointer(e) {
+            if self.bar_pointer(e) || self.test_pointer(e) || self.frame_pointer(e) {
                 continue;
             }
             if matches!(e.kind, PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. }) {

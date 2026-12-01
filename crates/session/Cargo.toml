@@ -24,6 +24,8 @@ rdpfile = { path = "../rdpfile" }
 layout = { path = "../layout" }
 media = { path = "../media" }
 audio = { path = "../audio" }
+# The live test runner's panel messages (used only under RUSTYTSC_TEST_FD).
+panelproto = { path = "../panelproto" }
 # Clipboard images (PNG to and from Windows bitmaps).
 png = "0.17"
 zeroize.workspace = true

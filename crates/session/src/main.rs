@@ -139,6 +139,7 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
 
     let (tx, rx) = channel::channel();
     app.tx = Some(tx.clone());
+    app.start_test_panel(&tx);
     let gpu_pipeline = app.gpu.is_some();
     // Our own player unless RUSTYTSC_AUDIO=freerdp (FreeRDP's PulseAudio backend, to compare).
     let audio = (std::env::var("RUSTYTSC_AUDIO").as_deref() != Ok("freerdp"))
