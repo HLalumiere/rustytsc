@@ -611,8 +611,8 @@ area = "drives"
 title = "A folder by path, and one that doesn't exist"
 auto = true
 steps = ""
-pass = "/tmp is shared as the tmp drive; the missing folder is skipped and the session connects."
-require_log = ["removable media, /tmp;", "/no/such/folder (no such folder)", ":   tmp (type"]
+pass = "/tmp is shared (the remote names it _tmp); the missing folder is skipped and the session connects."
+require_log = ["removable media, /tmp;", "/no/such/folder (no such folder)", "_tmp (type"]
 
 # --- H. Files and robustness ---------------------------------------------------------------
 

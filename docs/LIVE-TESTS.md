@@ -216,7 +216,7 @@ You can stop and resume (`run.sh --resume`), or rerun the failures only (`run.sh
 | Id | Setup | You do | Pass when | Auto | Requires |
 |---|---|---|---|---|---|
 | I1 all drives | `drivestoredirect:s:*;C:\;/tmp;/no/such/folder`, `/allow:drives` (main) | This PC; copy a file to the home drive | Home and removable media (on WSL the /mnt drives too), never `/`; C:\ skipped; the file arrives | `drives: sharing your home folder, removable media`, `skipped C:\ (a Windows drive)` | |
-| I2 folder by path | the same list | This PC: the tmp drive | tmp shows /tmp; the missing folder doesn't stop the connection | `removable media, /tmp;`, `/no/such/folder (no such folder)` | |
+| I2 folder by path | the same list | This PC: the _tmp drive | _tmp shows /tmp; the missing folder doesn't stop the connection | `removable media, /tmp;`, `/no/such/folder (no such folder)`, `_tmp (type` | |
 
 ### H. Files and robustness
 | Id | Setup | You do | Pass when | Auto | Requires |
