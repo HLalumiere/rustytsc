@@ -162,7 +162,7 @@ auto = true
 steps = ""
 pass = "It connects, or fails with the server's reason (host policy); no crash."
 exit = "any"
-allow_errors = ["ERRCONNECT", "nla", "kerberos", "Kerberos"]
+allow_errors = ["ERRCONNECT", "nla", "NLA", "kerberos", "Kerberos", "SAM database", "SEC_E_NO_CREDENTIALS", "credssp"]
 
 [[case]]
 id = "A9"

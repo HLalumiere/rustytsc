@@ -152,6 +152,18 @@ Reviewed every change since the M1 review (stats hook, Display Control, system-F
 ## Live test suite
 - Built (2026-11-30), see `docs/LIVE-TESTS.md`. First dry run 2026-11-30 11:25 (local time): 4 passed, 1 skipped (E6, no pointer lock on WSLg). Results page: [rustytsc Live Tests](https://claude.ai/artifact/XwZLzX8HocWcmeC6AMbrbc).
 - Groups and test panel (2026-11-30): the 64 cases run in 26 groups, one connection each ([LIVE-TEST-GROUPS.md](LIVE-TEST-GROUPS.md)); 20 are judged from the log alone; the rest show in a panel inside the session window (Done, then Pass / Fail / Skip / Retry). Live test 2026-11-30 22:11 (local time), the multimon group on WSLg with two monitors: C2 and C5 passed through the panel, including across the window replacement on leaving and re-entering fullscreen; C6 (hotplug) skipped.
+- Full live test 2026-11-30 22:57 (local time), WSLg, two monitors, commit 7a2b927: 44 passed, 9 failed, 11 skipped. Found and fixed during the run:
+  - the automatic cases waited for FreeRDP's "Logon Info", which `main`'s WLOG_FILTER turned off; they now wait for the session's own sign-in line;
+  - C stdout was block-buffered into the pipe, so FreeRDP's INFO lines reached the log only at exit; it's now line-buffered;
+  - I2 looked for the drive name " tmp" where FreeRDP registers "_tmp";
+  - A8's allow-list missed the NTLM fallback errors Remote Guard produces.
+
+  Real failures, still open:
+  - **E2:** lock keys out of step after toggling them outside the window;
+  - **A2:** no second prompt after a wrong password (the NLA logon failure ends the connection; mstsc reconnects and asks again);
+  - **B5:** no bar after minimizing from fullscreen and restoring;
+  - **B3:** smart sizing leaves the old window's outline after maximizing;
+  - **audio:** G1 and G6 failed and G5 was skipped in `main`, and G3 grew to a 1 s buffer with underruns and overflows, while G4 (FreeRDP's backend) was fine. No errors were logged. Cause not yet found; the user suspects it started with the test panel.
   - `bash tests/live/run.sh` asks for the host, gateway and account once, probes the machine (`rustytsc-session --capabilities`) and asks which monitors to use.
   - It writes 53 cases' `.rdp` files from scratch (`tests/live/cases.toml`), runs each with its log checked automatically, and asks for a verdict.
   - Cases this machine can't run are skipped with the reason.

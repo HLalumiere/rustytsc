@@ -1,0 +1,1865 @@
+{
+  "stamp": "2026-11-30_2257",
+  "utc_offset": "-05:00",
+  "commit": "7a2b927",
+  "capabilities": [
+    [
+      "gpu",
+      true,
+      "EGL/GLES on D3D12 (NVIDIA GeForce RTX 4070 Ti)"
+    ],
+    [
+      "decode-cuda",
+      true,
+      "GPU (NVDEC/CUDA)"
+    ],
+    [
+      "decode-vaapi",
+      false,
+      "GPU (VA-API): no device (Generic error in an external library)"
+    ],
+    [
+      "shortcut-inhibit",
+      false,
+      "the compositor lacks zwp_keyboard_shortcuts_inhibit_manager_v1"
+    ],
+    [
+      "pointer-lock",
+      false,
+      "WSLg accepts pointer locks but never applies them"
+    ],
+    [
+      "fractional-scale",
+      false,
+      "the compositor lacks wp_fractional_scale_manager_v1"
+    ],
+    [
+      "monitors",
+      true,
+      "3 monitor(s)"
+    ],
+    [
+      "bare-metal",
+      false,
+      "running under WSL (WSLg)"
+    ],
+    [
+      "gpu-decode",
+      true,
+      "NVDEC or VA-API"
+    ],
+    [
+      "release-build",
+      true,
+      "built"
+    ],
+    [
+      "system-freerdp",
+      true,
+      "the --features system build is there"
+    ],
+    [
+      "gateway",
+      false,
+      "no gateway entered"
+    ],
+    [
+      "monitors2",
+      true,
+      "2 monitor(s) selected"
+    ],
+    [
+      "monitors3",
+      false,
+      "2 monitor(s) selected"
+    ],
+    [
+      "not-built",
+      false,
+      "not built yet"
+    ]
+  ],
+  "monitors": [
+    "0: 2560x1440 at 640,0 (logical 2560x1440, scale 1.00) primary rdp-0",
+    "1: 1920x1080 at 3200,174 (logical 1920x1080, scale 1.00) rdp-4"
+  ],
+  "results": [
+    {
+      "id": "B9",
+      "area": "display",
+      "title": "HiDPI / fractional scale",
+      "session": "main",
+      "status": "skip",
+      "reason": "needs fractional-scale (the compositor lacks wp_fractional_scale_manager_v1)",
+      "note": null,
+      "checks": [],
+      "seconds": 0,
+      "cpu_percent": null
+    },
+    {
+      "id": "E6",
+      "area": "input",
+      "title": "Relative mouse mode",
+      "session": "main",
+      "status": "skip",
+      "reason": "needs pointer-lock (WSLg accepts pointer locks but never applies them)",
+      "note": null,
+      "checks": [],
+      "seconds": 0,
+      "cpu_percent": null
+    },
+    {
+      "id": "D8",
+      "area": "graphics",
+      "title": "Zero-copy H.264 (issue #2)",
+      "session": "main",
+      "status": "skip",
+      "reason": "needs bare-metal (running under WSL (WSLg)); needs not-built (not built yet)",
+      "note": null,
+      "checks": [],
+      "seconds": 0,
+      "cpu_percent": null
+    },
+    {
+      "id": "A1",
+      "area": "connection",
+      "title": "Basic connection",
+      "session": "main",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"rendering with EGL/GLES\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"graphics: GPU pipeline\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 13,
+      "cpu_percent": null
+    },
+    {
+      "id": "B8",
+      "area": "display",
+      "title": "Window decorations",
+      "session": "main",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 22,
+      "cpu_percent": null
+    },
+    {
+      "id": "B7",
+      "area": "display",
+      "title": "Statistics overlay",
+      "session": "main",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 27,
+      "cpu_percent": null
+    },
+    {
+      "id": "H2",
+      "area": "files",
+      "title": "Unknown and duplicate keys",
+      "session": "main",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"signed in to the remote computer\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 3,
+      "cpu_percent": null
+    },
+    {
+      "id": "D1",
+      "area": "graphics",
+      "title": "Desktop drawing",
+      "session": "main",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"graphics: GPU pipeline\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 50,
+      "cpu_percent": null
+    },
+    {
+      "id": "E1",
+      "area": "input",
+      "title": "Keyboard",
+      "session": "main",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 55,
+      "cpu_percent": null
+    },
+    {
+      "id": "E2",
+      "area": "input",
+      "title": "Lock keys",
+      "session": "main",
+      "status": "fail",
+      "reason": null,
+      "note": "After changing the caps lock and num lock states on the client and clicking back in the session, they no longer matched",
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 114,
+      "cpu_percent": null
+    },
+    {
+      "id": "E3",
+      "area": "input",
+      "title": "Mouse",
+      "session": "main",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 32,
+      "cpu_percent": null
+    },
+    {
+      "id": "F1",
+      "area": "clipboard",
+      "title": "Text both ways",
+      "session": "main",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 62,
+      "cpu_percent": null
+    },
+    {
+      "id": "F2",
+      "area": "clipboard",
+      "title": "Large text",
+      "session": "main",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 180,
+      "cpu_percent": null
+    },
+    {
+      "id": "F4",
+      "area": "clipboard",
+      "title": "Images both ways",
+      "session": "main",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"remote Image data:\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"server pastes format 0xc0f1\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 170,
+      "cpu_percent": null
+    },
+    {
+      "id": "F5",
+      "area": "clipboard",
+      "title": "Rich text both ways",
+      "session": "main",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"remote Rtf data:\"",
+          "ok": false,
+          "detail": "not found"
+        },
+        {
+          "name": "log has \"server pastes format 0xc0f0\"",
+          "ok": false,
+          "detail": "not found"
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 16,
+      "cpu_percent": null
+    },
+    {
+      "id": "F6",
+      "area": "clipboard",
+      "title": "Files both ways",
+      "session": "main",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"remote Files data:\"",
+          "ok": false,
+          "detail": "not found"
+        },
+        {
+          "name": "log has \"server pastes format 0xc0f3\"",
+          "ok": false,
+          "detail": "not found"
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 4,
+      "cpu_percent": null
+    },
+    {
+      "id": "I1",
+      "area": "drives",
+      "title": "All drives, mstsc style",
+      "session": "main",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"drives: sharing your home folder, removable media\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"skipped C:\\ (a Windows drive)\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"registered [    drive] device #1:  home\"",
+          "ok": false,
+          "detail": "not found"
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 48,
+      "cpu_percent": null
+    },
+    {
+      "id": "A10",
+      "area": "connection",
+      "title": "/allow keeps only what it names",
+      "session": "main",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"allowed from this file\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"signed in to the remote computer\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log lacks \"registered [  printer]\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 3,
+      "cpu_percent": null
+    },
+    {
+      "id": "I2",
+      "area": "drives",
+      "title": "A folder by path, and one that doesn't exist",
+      "session": "main",
+      "status": "fail",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"removable media, /tmp;\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"/no/such/folder (no such folder)\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \":   tmp (type\"",
+          "ok": false,
+          "detail": "not found"
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 120,
+      "cpu_percent": null
+    },
+    {
+      "id": "G8",
+      "area": "audio",
+      "title": "Audio plays by default",
+      "session": "main",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"Loaded rustytsc backend for rdpsnd\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log lacks \"Loaded fake backend\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 3,
+      "cpu_percent": null
+    },
+    {
+      "id": "G1",
+      "area": "audio",
+      "title": "Audio playback quality",
+      "session": "main",
+      "status": "fail",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"Loaded rustytsc backend for rdpsnd\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"audio: \"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log lacks \"Loaded pulse backend for rdpsnd\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 52,
+      "cpu_percent": null
+    },
+    {
+      "id": "D2",
+      "area": "graphics",
+      "title": "AVC444 video, GPU decoding",
+      "session": "main",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log lacks \"decoding in software\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 47,
+      "cpu_percent": null
+    },
+    {
+      "id": "D6",
+      "area": "graphics",
+      "title": "Frame pacing",
+      "session": "main",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 43,
+      "cpu_percent": null
+    },
+    {
+      "id": "D7",
+      "area": "graphics",
+      "title": "Hidden cursor over idle video",
+      "session": "main",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 12,
+      "cpu_percent": null
+    },
+    {
+      "id": "G6",
+      "area": "audio",
+      "title": "Microphone",
+      "session": "main",
+      "status": "fail",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"Loaded pulse backend for audin\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 75,
+      "cpu_percent": null
+    },
+    {
+      "id": "G5",
+      "area": "audio",
+      "title": "Long playback stays steady",
+      "session": "main",
+      "status": "skip",
+      "reason": "the entire audio system seems to have failed at this point already",
+      "note": "the entire audio system seems to have failed at this point already",
+      "checks": [
+        {
+          "name": "log has \"Loaded rustytsc backend for rdpsnd\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 31,
+      "cpu_percent": null
+    },
+    {
+      "id": "A14",
+      "area": "connection",
+      "title": "The server ends the session",
+      "session": "main",
+      "status": "skip",
+      "reason": "skipped by you",
+      "note": null,
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit any",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 65,
+      "cpu_percent": null
+    },
+    {
+      "id": "A2",
+      "area": "connection",
+      "title": "Wrong password, then the right one",
+      "status": "fail",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"signed in to the remote computer\"",
+          "ok": false,
+          "detail": "not found"
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": false,
+          "detail": "[22:43:52:376] [2186:00000897] [ERROR][com.freerdp.core.rdp] - [rdp_recv_callback_int][0x7fd6b0001400]: CONNECTION_STATE_NLA status STATE_RUN_FAILED [-1]"
+        },
+        {
+          "name": "exit zero",
+          "ok": false,
+          "detail": "Some(1)"
+        }
+      ],
+      "seconds": 0,
+      "cpu_percent": null
+    },
+    {
+      "id": "A3",
+      "area": "connection",
+      "title": "/prompt asks even with a username in the file",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"signed in to the remote computer\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 33,
+      "cpu_percent": null
+    },
+    {
+      "id": "A4",
+      "area": "connection",
+      "title": "/v: overrides the file's address",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"connecting to\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"signed in to the remote computer\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 3,
+      "cpu_percent": null
+    },
+    {
+      "id": "A5",
+      "area": "connection",
+      "title": "/public: no saved trust",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 21,
+      "cpu_percent": null
+    },
+    {
+      "id": "A6",
+      "area": "connection",
+      "title": "/admin (console session)",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit any",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 3,
+      "cpu_percent": null
+    },
+    {
+      "id": "A7",
+      "area": "connection",
+      "title": "/restrictedAdmin",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit any",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 3,
+      "cpu_percent": null
+    },
+    {
+      "id": "A8",
+      "area": "connection",
+      "title": "/remoteGuard",
+      "status": "fail",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": false,
+          "detail": "[22:44:57:050] [2377:00000956] [ERROR][com.winpr.sspi.NTLM] - [ntlm_fetch_ntlm_v2_hash]: Error: Could not find user in SAM database | [22:44:57:050] [2377:00000956] [ERROR][com.freerdp.core.auth] - [credssp_auth_authenticate]: InitializeSecurityContext status SEC_E_NO_CREDENTIALS [0x8009030e] | [22:44:57:050] [2377:00000956] [ERROR][com.freerdp.core.rdp] - [rdp_recv_callback_int][0x703388001400]: CONNECTION_STATE_NLA status STATE_RUN_FAILED [-1]"
+        },
+        {
+          "name": "exit any",
+          "ok": true,
+          "detail": "Some(1)"
+        }
+      ],
+      "seconds": 0,
+      "cpu_percent": null
+    },
+    {
+      "id": "A9",
+      "area": "connection",
+      "title": "Untrusted file: redirections off",
+      "session": "untrusted",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"Requests access to:\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"redirections from this file are off\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"signed in to the remote computer\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log lacks \"registered [    drive]\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 3,
+      "cpu_percent": null
+    },
+    {
+      "id": "F3",
+      "area": "clipboard",
+      "title": "Clipboard off without /allow",
+      "session": "untrusted",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 23,
+      "cpu_percent": null
+    },
+    {
+      "id": "G7",
+      "area": "audio",
+      "title": "Microphone off without /allow",
+      "session": "untrusted",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"signed in to the remote computer\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log lacks \"Loaded pulse backend for audin\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 3,
+      "cpu_percent": null
+    },
+    {
+      "id": "G2",
+      "area": "audio",
+      "title": "Audio off",
+      "session": "untrusted",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"signed in to the remote computer\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log lacks \"Loaded pulse backend for rdpsnd\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log lacks \"Loaded rustytsc backend for rdpsnd\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 3,
+      "cpu_percent": null
+    },
+    {
+      "id": "A11",
+      "area": "connection",
+      "title": "--trust-file applies the file as written",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log lacks \"redirections from this file are off\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 23,
+      "cpu_percent": null
+    },
+    {
+      "id": "A12",
+      "area": "connection",
+      "title": "Through the RD Gateway",
+      "status": "skip",
+      "reason": "needs gateway (no gateway entered)",
+      "note": null,
+      "checks": [],
+      "seconds": 0,
+      "cpu_percent": null
+    },
+    {
+      "id": "E5",
+      "area": "input",
+      "title": "Shortcuts go to the remote (keyboardhook 1 and 2)",
+      "session": "fullscreen",
+      "status": "skip",
+      "reason": "needs shortcut-inhibit (the compositor lacks zwp_keyboard_shortcuts_inhibit_manager_v1)",
+      "note": null,
+      "checks": [],
+      "seconds": 0,
+      "cpu_percent": null
+    },
+    {
+      "id": "B4",
+      "area": "display",
+      "title": "Fullscreen and back",
+      "session": "fullscreen",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 34,
+      "cpu_percent": null
+    },
+    {
+      "id": "B5",
+      "area": "display",
+      "title": "Connection bar",
+      "session": "fullscreen",
+      "status": "fail",
+      "reason": null,
+      "note": "after minimizing from full screen and then restoring to full screen the bar was absent",
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 101,
+      "cpu_percent": null
+    },
+    {
+      "id": "A13",
+      "area": "connection",
+      "title": "Disconnect from the connection bar",
+      "session": "fullscreen",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 28,
+      "cpu_percent": null
+    },
+    {
+      "id": "H1",
+      "area": "files",
+      "title": "UTF-8 file",
+      "session": "sized-utf8",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"signed in to the remote computer\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 3,
+      "cpu_percent": null
+    },
+    {
+      "id": "B1",
+      "area": "display",
+      "title": "Size from the file",
+      "session": "sized-utf8",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"(1280x720)\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"signed in to the remote computer\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 3,
+      "cpu_percent": null
+    },
+    {
+      "id": "B2",
+      "area": "display",
+      "title": "Dynamic resolution follows the window",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 21,
+      "cpu_percent": null
+    },
+    {
+      "id": "B3",
+      "area": "display",
+      "title": "Smart sizing scales the desktop",
+      "status": "fail",
+      "reason": null,
+      "note": "when maximizing the window the border of the previous window size stays visible as 3 sides of a rectangle in the maximized desktop image",
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 168,
+      "cpu_percent": null
+    },
+    {
+      "id": "E4",
+      "area": "input",
+      "title": "Shortcuts stay local (keyboardhook 0)",
+      "session": "no-bar",
+      "status": "skip",
+      "reason": "skipped by you",
+      "note": null,
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 24,
+      "cpu_percent": null
+    },
+    {
+      "id": "B6",
+      "area": "display",
+      "title": "No connection bar when the file says so",
+      "session": "no-bar",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 33,
+      "cpu_percent": null
+    },
+    {
+      "id": "C1",
+      "area": "multimon",
+      "title": "Monitor list (/l)",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"0:\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 19,
+      "cpu_percent": null
+    },
+    {
+      "id": "C2",
+      "area": "multimon",
+      "title": "Multi-monitor fullscreen",
+      "session": "multimon",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"multi-monitor across\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 17,
+      "cpu_percent": null
+    },
+    {
+      "id": "C5",
+      "area": "multimon",
+      "title": "Windowed multi-monitor",
+      "session": "multimon",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 15,
+      "cpu_percent": null
+    },
+    {
+      "id": "C6",
+      "area": "multimon",
+      "title": "Monitor hotplug",
+      "session": "multimon",
+      "status": "skip",
+      "reason": "skipped by you",
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"monitors changed:\"",
+          "ok": false,
+          "detail": "not found"
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 5,
+      "cpu_percent": null
+    },
+    {
+      "id": "C3",
+      "area": "multimon",
+      "title": "selectedmonitors subset",
+      "status": "skip",
+      "reason": "needs monitors3 (2 monitor(s) selected)",
+      "note": null,
+      "checks": [],
+      "seconds": 0,
+      "cpu_percent": null
+    },
+    {
+      "id": "C4",
+      "area": "multimon",
+      "title": "Span",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"spanning across\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"signed in to the remote computer\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 3,
+      "cpu_percent": null
+    },
+    {
+      "id": "D3",
+      "area": "graphics",
+      "title": "Software H.264 decoding",
+      "session": "software",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 65,
+      "cpu_percent": null
+    },
+    {
+      "id": "G3",
+      "area": "audio",
+      "title": "Audio buffer size",
+      "session": "software",
+      "status": "fail",
+      "reason": null,
+      "note": "buffer went up to 1 second, getting underruns and many overflows, appears to be only since we added the test panel",
+      "checks": [
+        {
+          "name": "log has \"400 ms buffer\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 92,
+      "cpu_percent": null
+    },
+    {
+      "id": "D4",
+      "area": "graphics",
+      "title": "shm fallback (no GPU)",
+      "session": "shm",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log lacks \"graphics: GPU pipeline\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "session still open (not the group's last case)",
+          "ok": false,
+          "detail": "it ended, exit Some(0)"
+        }
+      ],
+      "seconds": 24,
+      "cpu_percent": null
+    },
+    {
+      "id": "G4",
+      "area": "audio",
+      "title": "FreeRDP's own audio backend",
+      "session": "shm",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"Loaded pulse backend for rdpsnd\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log lacks \"Loaded rustytsc backend for rdpsnd\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 23,
+      "cpu_percent": null
+    },
+    {
+      "id": "D5",
+      "area": "graphics",
+      "title": "CPU use with fullscreen video",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "CPU ≤ 15% of one core",
+          "ok": true,
+          "detail": "13.4%"
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 42,
+      "cpu_percent": 13.399691983960302
+    },
+    {
+      "id": "H3",
+      "area": "files",
+      "title": "Hostile values",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit any",
+          "ok": true,
+          "detail": "Some(2)"
+        }
+      ],
+      "seconds": 0,
+      "cpu_percent": null
+    },
+    {
+      "id": "H4",
+      "area": "files",
+      "title": "System FreeRDP build",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"graphics: GPU pipeline\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"signed in to the remote computer\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 3,
+      "cpu_percent": null
+    },
+    {
+      "id": "H5",
+      "area": "files",
+      "title": "Reliable UDP transport (issue #4)",
+      "status": "skip",
+      "reason": "needs not-built (not built yet)",
+      "note": null,
+      "checks": [],
+      "seconds": 0,
+      "cpu_percent": null
+    }
+  ]
+}
