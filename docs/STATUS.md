@@ -160,7 +160,7 @@ Reviewed every change since the M1 review (stats hook, Display Control, system-F
 
   Real failures, still open:
   - ~~**E2:** lock keys out of step after toggling them outside the window~~: fixed in 9815993 (resync on every lock change while focused), passed live 2026-11-30 23:04 along with I2;
-  - **A2:** no second prompt after a wrong password (the NLA logon failure ends the connection; mstsc reconnects and asks again);
+  - ~~**A2:** no second prompt after a wrong password~~: fixed in c9b3d23 (a rejected sign-in retries with a fresh context and the password cleared, up to three attempts); passed live 2026-11-30 23:41.
   - **B5:** no bar after minimizing from fullscreen and restoring. Cause: the window stays fullscreen and the bar exists, but on WSLg a restored window gets no pointer events until clicked, so hovering the top edge never reveals it. Fixed in 03f448a: the bar slides down for a moment whenever the fullscreen window becomes active again, as in mstsc; B4 then B5 passed live 2026-11-30;
   - ~~**B3:** smart sizing leaves the old window's outline after maximizing~~: the frame's border surfaces, which sctk-adwaita hides on maximize with a null buffer that WSLg keeps on screen. Fixed in 8793f24 (fresh frame surfaces on entering maximized); passed live 2026-11-30 23:24;
   - ~~**audio:** G1 and G6 failed and G5 was skipped in `main`, and G3 grew to a 1 s buffer with underruns and overflows~~: not our code. The 0a2a534 build (before that day's changes) failed the same way, and the device delay grew even with nothing playing: WSLg's PulseAudio sink to Windows had fallen behind. After `wsl --shutdown`, G1 and G3 passed (2026-11-30 23:37). If audio on WSLg turns laggy with a growing device delay, restart WSL first;
