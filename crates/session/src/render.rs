@@ -89,9 +89,6 @@ pub struct Gpu {
 }
 
 /// One window's EGL surface. Dropped before its Wayland surface.
-/// Frames drawn after a size change before a static picture stops redrawing.
-const SETTLE_FRAMES: u8 = 2;
-
 pub struct Target {
     egl: Rc<Egl>,
     display: egl::Display,
@@ -102,11 +99,6 @@ pub struct Target {
     out: (u32, u32),
     /// Swap interval set (on the first draw, with the surface current).
     interval_set: bool,
-    /// Frames still to draw after a size change, even with nothing new to show. The
-    /// resized buffer can come a swap late (Mesa on WSLg), so the one frame drawn at
-    /// the new size may still land in an old-size buffer; with smart sizing nothing
-    /// else redraws, and the old size's edges stayed on screen (live test B3).
-    settle: u8,
 }
 
 impl Gpu {
@@ -184,7 +176,6 @@ impl Gpu {
             window: Some(window),
             out: (width.max(1), height.max(1)),
             interval_set: false,
-            settle: 0,
         })
     }
 
@@ -269,9 +260,6 @@ impl Gpu {
                 win.resize(out.0 as i32, out.1 as i32, 0, 0);
             }
             target.out = out;
-            target.settle = SETTLE_FRAMES;
-        } else {
-            target.settle = target.settle.saturating_sub(1);
         }
         let (w, h) = (src.width.max(1) as u32, src.height.max(1) as u32);
         let gl = &self.gl;
@@ -307,11 +295,6 @@ impl Target {
     /// The EGL surface size the last frame was drawn at.
     pub fn output_size(&self) -> (u32, u32) {
         self.out
-    }
-
-    /// Still settling after a size change: draw again even without new damage.
-    pub fn settling(&self) -> bool {
-        self.settle > 0
     }
 }
 

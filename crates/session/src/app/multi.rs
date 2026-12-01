@@ -291,7 +291,7 @@ impl App {
         }
         let Some(t) = win.gl.as_mut() else { return };
         let damage = std::mem::take(&mut win.damage);
-        if damage.is_empty() && t.output_size() == out && !t.settling() {
+        if damage.is_empty() && t.output_size() == out {
             return;
         }
         let full = Rect { x: 0, y: 0, width: desk.width as i32, height: desk.height as i32 };
