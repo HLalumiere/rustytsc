@@ -156,7 +156,7 @@ Reviewed every change since the M1 review (stats hook, Display Control, system-F
   - the automatic cases waited for FreeRDP's "Logon Info", which `main`'s WLOG_FILTER turned off; they now wait for the session's own sign-in line;
   - C stdout was block-buffered into the pipe, so FreeRDP's INFO lines reached the log only at exit; it's now line-buffered;
   - I2 looked for the drive name " tmp" where FreeRDP registers "_tmp";
-  - A8's allow-list missed the NTLM fallback errors Remote Guard produces.
+  - A8's allow-list missed Remote Guard's refusal errors; it now accepts any ERROR line (refusing is a pass there), and A8 passed live 2026-11-30 23:44.
 
   Real failures, still open:
   - ~~**E2:** lock keys out of step after toggling them outside the window~~: fixed in 9815993 (resync on every lock change while focused), passed live 2026-11-30 23:04 along with I2;
@@ -164,6 +164,7 @@ Reviewed every change since the M1 review (stats hook, Display Control, system-F
   - **B5:** no bar after minimizing from fullscreen and restoring. Cause: the window stays fullscreen and the bar exists, but on WSLg a restored window gets no pointer events until clicked, so hovering the top edge never reveals it. Fixed in 03f448a: the bar slides down for a moment whenever the fullscreen window becomes active again, as in mstsc; B4 then B5 passed live 2026-11-30;
   - ~~**B3:** smart sizing leaves the old window's outline after maximizing~~: the frame's border surfaces, which sctk-adwaita hides on maximize with a null buffer that WSLg keeps on screen. Fixed in 8793f24 (fresh frame surfaces on entering maximized); passed live 2026-11-30 23:24;
   - ~~**audio:** G1 and G6 failed and G5 was skipped in `main`, and G3 grew to a 1 s buffer with underruns and overflows~~: not our code. The 0a2a534 build (before that day's changes) failed the same way, and the device delay grew even with nothing playing: WSLg's PulseAudio sink to Windows had fallen behind. After `wsl --shutdown`, G1 and G3 passed (2026-11-30 23:37). If audio on WSLg turns laggy with a growing device delay, restart WSL first;
+  - After the fixes: G6 marked passed by the user (not re-run by the runner), C6 (hotplug) skipped by the user; see docs/live-results/2026-11-30_2346.
   - `bash tests/live/run.sh` asks for the host, gateway and account once, probes the machine (`rustytsc-session --capabilities`) and asks which monitors to use.
   - It writes 53 cases' `.rdp` files from scratch (`tests/live/cases.toml`), runs each with its log checked automatically, and asks for a verdict.
   - Cases this machine can't run are skipped with the reason.

@@ -1,0 +1,33 @@
+{
+  "stamp": "2026-11-30_2346",
+  "utc_offset": "-05:00",
+  "commit": "65925af",
+  "capabilities": [],
+  "monitors": [],
+  "results": [
+    {
+      "id": "G6",
+      "area": "audio",
+      "title": "Microphone",
+      "session": "main",
+      "status": "pass",
+      "reason": null,
+      "note": "marked passed by the user after the WSL restart; not re-run by the runner",
+      "checks": [],
+      "seconds": 0,
+      "cpu_percent": null
+    },
+    {
+      "id": "C6",
+      "area": "multimon",
+      "title": "Monitor hotplug",
+      "session": "multimon",
+      "status": "skip",
+      "reason": "skipped by the user",
+      "note": null,
+      "checks": [],
+      "seconds": 0,
+      "cpu_percent": null
+    }
+  ]
+}
