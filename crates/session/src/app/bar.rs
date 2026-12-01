@@ -289,6 +289,20 @@ impl App {
         true
     }
 
+    /// The fullscreen window came back (restored, or focused again): show the bar for a
+    /// moment, as mstsc does. On WSLg the window then gets no pointer events until it is
+    /// clicked, so hovering the top edge alone wouldn't bring a hidden bar back.
+    pub(super) fn bar_on_return(&mut self) {
+        let Some(bar) = self.bar.as_ref() else { return };
+        super::debug_window(|| "bar shown: window came back".into());
+        if !bar.shown {
+            self.slide_bar(true);
+        }
+        if !self.bar_pinned {
+            self.schedule_hide();
+        }
+    }
+
     /// A pointer event on the desktop surface: reveal a hidden bar when it reaches the
     /// top edge.
     pub(super) fn bar_reveal_check(&mut self, e: &PointerEvent) {

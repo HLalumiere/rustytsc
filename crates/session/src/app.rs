@@ -125,6 +125,8 @@ struct Win {
     size: (u32, u32),
     configured: bool,
     fullscreen: bool,
+    /// The compositor says the window is active (has focus); false while minimized.
+    activated: bool,
     /// A frame callback is outstanding; wait for it before drawing again.
     frame_pending: bool,
     bufs: Vec<Buf>,
@@ -435,6 +437,7 @@ impl App {
             size: (0, 0),
             configured: false,
             fullscreen: fullscreen.is_some(),
+            activated: false,
             frame_pending: false,
             bufs: Vec::new(),
             buf_size: (0, 0),
@@ -960,6 +963,10 @@ impl WindowHandler for App {
         let Some(win) = self.win.as_mut() else { return };
         debug_window(|| format!("configure fullscreen={} state={:?} size={:?} (was fullscreen={}, {:?})", c.is_fullscreen(), c.state, c.new_size, win.fullscreen, win.size));
         win.fullscreen = c.is_fullscreen();
+        let activated = c.is_activated();
+        // Coming back (restored after a minimize, or focused again) in fullscreen.
+        let came_back = activated && !win.activated && win.configured && win.fullscreen;
+        win.activated = activated;
         win.suggested = suggested;
         let first = !win.configured;
         // A configure (for example leaving fullscreen) can come with the compositor dropping
@@ -983,6 +990,9 @@ impl WindowHandler for App {
         }
         // Fullscreen state or width may have changed.
         self.update_bar();
+        if came_back {
+            self.bar_on_return();
+        }
         self.update_test_panel();
         // And the desktop follows the window, once it settles.
         self.follow_window_size();

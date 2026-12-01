@@ -161,7 +161,7 @@ Reviewed every change since the M1 review (stats hook, Display Control, system-F
   Real failures, still open:
   - ~~**E2:** lock keys out of step after toggling them outside the window~~: fixed in 9815993 (resync on every lock change while focused), passed live 2026-11-30 23:04 along with I2;
   - **A2:** no second prompt after a wrong password (the NLA logon failure ends the connection; mstsc reconnects and asks again);
-  - **B5:** no bar after minimizing from fullscreen and restoring;
+  - **B5:** no bar after minimizing from fullscreen and restoring. Cause: the window stays fullscreen and the bar exists, but on WSLg a restored window gets no pointer events until clicked, so hovering the top edge never reveals it. Fix (pending its live check): the bar slides down for a moment whenever the fullscreen window becomes active again, as in mstsc;
   - **B3:** smart sizing leaves the old window's outline after maximizing;
   - **audio:** G1 and G6 failed and G5 was skipped in `main`, and G3 grew to a 1 s buffer with underruns and overflows, while G4 (FreeRDP's backend) was fine. No errors were logged. Cause not yet found; the user suspects it started with the test panel.
   - `bash tests/live/run.sh` asks for the host, gateway and account once, probes the machine (`rustytsc-session --capabilities`) and asks which monitors to use.
