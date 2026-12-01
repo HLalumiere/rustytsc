@@ -2,10 +2,13 @@
 //!
 //! `livetest run [--only A1,D2] [--area graphics] [--resume] [--force ID,...]`:
 //! interactive, in a terminal. It asks for the host and credentials once, probes the
-//! machine (`rustytsc-session --capabilities`), asks which monitors to use, generates
-//! every case's `.rdp` file from scratch, then runs the cases one by one. Each case shows
-//! its steps and pass criteria, launches the session with its log captured, checks the
-//! log, and asks for your verdict. Cases whose needs aren't met are skipped with the
+//! machine (`rustytsc-session --capabilities`), asks which monitors to use, then runs the
+//! catalogue group by group (`docs/LIVE-TEST-GROUPS.md`). A group is a `[[session]]`'s
+//! cases, which share one connection, or a case alone. It writes the group's `.rdp` file
+//! from scratch and connects once; each case shows its steps and pass criteria, checks the
+//! log, and asks for your verdict while the session keeps running. The last case of a
+//! group is judged after the session ends. If a session ends early, the runner connects
+//! again for the rest of its group. Cases whose needs aren't met are skipped with the
 //! reason. Full results and logs go to `local/livetest/`; a copy without host or account
 //! goes to `docs/live-results/<date>_<time>.md` and `.json`.
 //!
@@ -35,6 +38,9 @@ struct CaseResult {
     id: String,
     area: String,
     title: String,
+    /// The shared session it ran in, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session: Option<String>,
     /// `pass`, `fail` or `skip`.
     status: String,
     /// Why it was skipped (or your note).
@@ -242,9 +248,46 @@ fn cpu_ticks(pid: u32) -> Option<u64> {
     Some(f.get(11)?.parse::<u64>().ok()? + f.get(12)?.parse::<u64>().ok()?)
 }
 
-/// Launch `case`, capture its output (also shown) into `log`, wait for it to end.
-/// Returns the exit code and the CPU sample, if asked for.
-fn launch(case: &Case, target: &Target, file: &Path, log: &Path, account: &str, password: &str) -> Result<(Option<i32>, Option<f64>), String> {
+/// A launched session: its process, and the threads copying its output to the log.
+struct Running {
+    child: std::process::Child,
+    pumps: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl Running {
+    fn join(&mut self) {
+        for p in self.pumps.drain(..) {
+            let _ = p.join();
+        }
+    }
+
+    /// The exit code once the session has ended, without waiting.
+    fn ended(&mut self) -> Option<Option<i32>> {
+        let status = self.child.try_wait().ok().flatten()?;
+        self.join();
+        Some(status.code())
+    }
+
+    /// Wait for the session to end.
+    fn wait(&mut self) -> Option<i32> {
+        let status = self.child.wait().ok();
+        self.join();
+        status.and_then(|s| s.code())
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        self.join();
+    }
+}
+
+/// Launch `case`'s setup, its output shown and appended to `log`.
+fn launch(case: &Case, target: &Target, file: &Path, log: &Path, account: &str, password: &str) -> Result<Running, String> {
     let mut cmd = Command::new(binary(&case.build));
     if case.no_connect {
         cmd.args(case.args(target));
@@ -286,7 +329,8 @@ fn launch(case: &Case, target: &Target, file: &Path, log: &Path, account: &str, 
         unsafe { libc::close(fd) };
     }
     let mut child = spawned.map_err(|e| format!("{}: {e}", binary(&case.build).display()))?;
-    let file = Arc::new(Mutex::new(std::fs::File::create(log).map_err(|e| e.to_string())?));
+    let out = std::fs::OpenOptions::new().create(true).append(true).open(log).map_err(|e| format!("{}: {e}", log.display()))?;
+    let file = Arc::new(Mutex::new(out));
     let mut pumps = Vec::new();
     for stream in [child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>), child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>)].into_iter().flatten() {
         let file = file.clone();
@@ -302,29 +346,27 @@ fn launch(case: &Case, target: &Target, file: &Path, log: &Path, account: &str, 
             }
         }));
     }
-    let mut cpu = None;
-    if case.max_cpu.is_some() {
-        let _ = ask("\n>>> When the video plays fullscreen on the remote, press Enter to sample CPU for 15 s… ", true)?;
-        let pid = child.id();
-        let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
-        if let Some(t0) = cpu_ticks(pid) {
-            let s0 = Instant::now();
-            std::thread::sleep(Duration::from_secs(15));
-            if let Some(t1) = cpu_ticks(pid) {
-                cpu = Some((t1 - t0) as f64 / ticks / s0.elapsed().as_secs_f64() * 100.0);
-                say(&format!(">>> CPU: {:.1}% of one core. Close the session when done.", cpu.unwrap_or(0.0)));
-            }
-        }
-    }
-    let status = child.wait().map_err(|e| e.to_string())?;
-    for p in pumps {
-        let _ = p.join();
-    }
-    Ok((status.code(), cpu))
+    Ok(Running { child, pumps })
 }
 
-/// The automatic checks on a finished case.
-fn checks(case: &Case, log: &str, exit: Option<i32>, cpu: Option<f64>) -> Vec<Check> {
+/// Sample `pid`'s CPU for 15 s once you press Enter, as a share of one core.
+fn sample_cpu(pid: u32, last: bool) -> Result<Option<f64>, String> {
+    let _ = ask("\n>>> When the video plays fullscreen on the remote, press Enter to sample CPU for 15 s… ", true)?;
+    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
+    let Some(t0) = cpu_ticks(pid) else { return Ok(None) };
+    let s0 = Instant::now();
+    std::thread::sleep(Duration::from_secs(15));
+    let Some(t1) = cpu_ticks(pid) else { return Ok(None) };
+    let cpu = (t1 - t0) as f64 / ticks / s0.elapsed().as_secs_f64() * 100.0;
+    say(&format!(">>> CPU: {cpu:.1}% of one core.{}", if last { " Close the session when done." } else { "" }));
+    Ok(Some(cpu))
+}
+
+/// The automatic checks on a case. `log` is the session's whole log so far (for the
+/// required and forbidden lines), `window` the part written during this case (for panics
+/// and errors). `exit` is the session's exit code if it has ended; `last` says whether
+/// this is the group's last case, the only one whose exit counts.
+fn checks(case: &Case, log: &str, window: &str, exit: Option<Option<i32>>, last: bool, cpu: Option<f64>) -> Vec<Check> {
     let mut out = Vec::new();
     for want in &case.require_log {
         let ok = log.contains(want.as_str());
@@ -334,9 +376,9 @@ fn checks(case: &Case, log: &str, exit: Option<i32>, cpu: Option<f64>) -> Vec<Ch
         let hit = log.lines().find(|l| l.contains(bad.as_str()));
         out.push(Check { name: format!("log lacks \"{bad}\""), ok: hit.is_none(), detail: hit.unwrap_or_default().to_string() });
     }
-    let panic = log.lines().find(|l| l.contains("panicked"));
+    let panic = window.lines().find(|l| l.contains("panicked"));
     out.push(Check { name: "no panic".into(), ok: panic.is_none(), detail: panic.unwrap_or_default().to_string() });
-    let errors: Vec<&str> = log
+    let errors: Vec<&str> = window
         .lines()
         .filter(|l| l.contains("[ERROR]"))
         .filter(|l| !case.allow_errors.iter().any(|a| l.contains(a.as_str())))
@@ -344,12 +386,18 @@ fn checks(case: &Case, log: &str, exit: Option<i32>, cpu: Option<f64>) -> Vec<Ch
         .filter(|l| !l.contains("com.freerdp.crypto") && !l.contains("BIO_should_retry") && !l.contains("NLA begin failed") && !l.contains("ERRCONNECT_CONNECT_TRANSPORT_FAILED"))
         .collect();
     out.push(Check { name: "no unexpected ERROR lines".into(), ok: errors.is_empty(), detail: errors.iter().take(3).copied().collect::<Vec<_>>().join(" | ") });
-    let exit_ok = match case.exit.as_str() {
-        "zero" => exit == Some(0),
-        "nonzero" => exit.is_some_and(|c| c != 0),
-        _ => true,
-    };
-    out.push(Check { name: format!("exit {}", case.exit), ok: exit_ok, detail: format!("{exit:?}") });
+    match (exit, last) {
+        (Some(exit), true) => {
+            let exit_ok = match case.exit.as_str() {
+                "zero" => exit == Some(0),
+                "nonzero" => exit.is_some_and(|c| c != 0),
+                _ => true,
+            };
+            out.push(Check { name: format!("exit {}", case.exit), ok: exit_ok, detail: format!("{exit:?}") });
+        }
+        (Some(exit), false) => out.push(Check { name: "session still open (not the group's last case)".into(), ok: false, detail: format!("it ended, exit {exit:?}") }),
+        (None, _) => {}
+    }
     if let Some(max) = case.max_cpu {
         let ok = cpu.is_some_and(|c| c <= max);
         out.push(Check { name: format!("CPU ≤ {max}% of one core"), ok, detail: cpu.map_or("not sampled".into(), |c| format!("{c:.1}%")) });
@@ -398,68 +446,49 @@ fn run(args: &[String]) -> Result<(), String> {
     // Resume: keep the verdicts of the latest unfinished run.
     let state = work.join("state.json");
     let mut done: Vec<CaseResult> = if opts.resume { std::fs::read_to_string(&state).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default() } else { Vec::new() };
-    let selected: Vec<&Case> = catalogue
-        .cases
-        .iter()
-        .filter(|c| opts.only.is_empty() || opts.only.contains(&c.id.to_ascii_uppercase()))
-        .filter(|c| opts.area.as_ref().is_none_or(|a| &c.area == a))
-        .collect();
-    say(&format!("\n{} case(s) to run. Answer the first certificate question with 'a' (always).\n", selected.len()));
+    let chosen = |c: &Case| opts.only.is_empty() || opts.only.contains(&c.id.to_ascii_uppercase());
+    let in_area = |c: &Case| opts.area.as_ref().is_none_or(|a| &c.area == a);
+    let units = catalogue.units();
+    let total = units.iter().flat_map(|u| &u.cases).filter(|c| chosen(c) && in_area(c)).count();
+    say(&format!("\n{total} case(s) in {} group(s) (docs/LIVE-TEST-GROUPS.md). Answer the first certificate question with 'a' (always).\n", units.len()));
 
-    for (n, case) in selected.iter().enumerate() {
-        if done.iter().any(|r| r.id == case.id) {
-            continue;
-        }
-        let header = format!("[{}/{}] {} — {} ({})", n + 1, selected.len(), case.id, case.title, case.area);
-        let missing: Vec<(String, String)> = case
-            .requires
-            .iter()
-            .filter_map(|r| match caps.iter().find(|(n, _, _)| n == r) {
-                Some((_, true, _)) => None,
-                Some((n, false, why)) => Some((n.clone(), why.clone())),
-                None => Some((r.clone(), "unknown capability".into())),
-            })
-            .collect();
-        if !missing.is_empty() && !opts.force.contains(&case.id.to_ascii_uppercase()) {
-            let reason = missing.iter().map(|(n, why)| format!("needs {n} ({why})")).collect::<Vec<_>>().join("; ");
-            say(&format!("{header}\n    skipped: {reason}\n"));
-            done.push(CaseResult { id: case.id.clone(), area: case.area.clone(), title: case.title.clone(), status: "skip".into(), reason: Some(reason), note: None, checks: Vec::new(), seconds: 0, cpu_percent: None });
-            save(&state, &done)?;
-            continue;
-        }
-        loop {
-            say(&format!("{header}\n  Do:   {}\n  Pass: {}\n", case.steps.trim(), case.pass.trim()));
-            let file = case.write(&target, &work)?;
-            let log = work.join("logs").join(format!("{}.log", case.id));
-            let started = Instant::now();
-            let (exit, cpu) = launch(case, &target, &file, &log, &account, &password)?;
-            let text = std::fs::read_to_string(&log).unwrap_or_default();
-            let checks = checks(case, &text, exit, cpu);
-            let failed: Vec<&Check> = checks.iter().filter(|c| !c.ok).collect();
-            say("");
-            if failed.is_empty() {
-                say("  Automatic checks: all passed.");
-            } else {
-                say("  Automatic checks FAILED:");
-                for c in &failed {
-                    say(&format!("    ✗ {}{}", c.name, if c.detail.is_empty() { String::new() } else { format!(": {}", c.detail) }));
-                }
+    let ctx = Ctx { target: &target, work: &work, account: &account, password: &password, state: &state, total };
+    let mut n = 0;
+    for (g, unit) in units.iter().enumerate() {
+        let mut todo = Vec::new();
+        for case in unit.cases.iter().copied().filter(|c| chosen(c) && in_area(c)) {
+            n += 1;
+            if done.iter().any(|r| r.id == case.id) {
+                continue;
             }
-            say(&format!("  Pass criteria: {}", case.pass.trim()));
-            let v = ask("  Verdict — [p]ass, [f]ail, [s]kip, [r]etry: ", true)?.to_ascii_lowercase();
-            let status = match v.chars().next() {
-                Some('p') => "pass",
-                Some('f') => "fail",
-                Some('s') => "skip",
-                _ => continue, // retry (or anything else): run it again
-            };
-            let note = Some(ask("  Note (Enter for none): ", true)?).filter(|s| !s.is_empty());
-            let reason = if status == "skip" { note.clone().or(Some("skipped by you".into())) } else { None };
-            done.push(CaseResult { id: case.id.clone(), area: case.area.clone(), title: case.title.clone(), status: status.into(), reason, note, checks, seconds: started.elapsed().as_secs(), cpu_percent: cpu });
-            save(&state, &done)?;
-            say("");
-            break;
+            let missing: Vec<(String, String)> = case
+                .requires
+                .iter()
+                .filter_map(|r| match caps.iter().find(|(n, _, _)| n == r) {
+                    Some((_, true, _)) => None,
+                    Some((n, false, why)) => Some((n.clone(), why.clone())),
+                    None => Some((r.clone(), "unknown capability".into())),
+                })
+                .collect();
+            if !missing.is_empty() && !opts.force.contains(&case.id.to_ascii_uppercase()) {
+                let reason = missing.iter().map(|(n, why)| format!("needs {n} ({why})")).collect::<Vec<_>>().join("; ");
+                say(&format!("[{n}/{total}] {} — {} ({})\n    skipped: {reason}\n", case.id, case.title, case.area));
+                done.push(CaseResult { id: case.id.clone(), area: case.area.clone(), title: case.title.clone(), session: case.session.clone(), status: "skip".into(), reason: Some(reason), note: None, checks: Vec::new(), seconds: 0, cpu_percent: None });
+                save(&state, &done)?;
+                continue;
+            }
+            todo.push((n, case));
         }
+        if todo.is_empty() {
+            continue;
+        }
+        if unit.shared {
+            let ids = todo.iter().map(|(_, c)| c.id.as_str()).collect::<Vec<_>>().join(", ");
+            say(&format!("=== Group {}/{}: {} ({}): {ids}, one connection ===\n", g + 1, units.len(), unit.id, unit.title));
+        } else {
+            say(&format!("=== Group {}/{}: {} ===\n", g + 1, units.len(), unit.id));
+        }
+        run_group(&ctx, unit, &todo, &mut done)?;
     }
 
     let run = Run { stamp: stamp(), utc_offset: utc_offset(), commit: commit(), capabilities: caps, monitors: chosen_lines, results: done };
@@ -483,6 +512,93 @@ fn run(args: &[String]) -> Result<(), String> {
         run.stamp,
         run.stamp
     ));
+    Ok(())
+}
+
+/// What every group needs.
+struct Ctx<'a> {
+    target: &'a Target,
+    work: &'a Path,
+    account: &'a str,
+    password: &'a str,
+    state: &'a Path,
+    total: usize,
+}
+
+/// Run one group's cases (`todo`: number and case, in order) over as few connections as
+/// it takes: one, unless the session ends before its last case.
+fn run_group(ctx: &Ctx, unit: &cases::Unit, todo: &[(usize, &Case)], done: &mut Vec<CaseResult>) -> Result<(), String> {
+    let logs = ctx.work.join("logs");
+    let log = if unit.shared { logs.join(format!("session-{}.log", unit.id)) } else { logs.join(format!("{}.log", unit.id)) };
+    std::fs::write(&log, b"").map_err(|e| format!("{}: {e}", log.display()))?;
+    let mut running: Option<Running> = None;
+    let mut launched = false;
+    let mut i = 0;
+    while i < todo.len() {
+        let (n, case) = todo[i];
+        let last = i + 1 == todo.len();
+        say(&format!("[{n}/{}] {} — {} ({})\n  Do:   {}\n  Pass: {}", ctx.total, case.id, case.title, case.area, case.steps.trim(), case.pass.trim()));
+        if unit.shared {
+            say(if last { "  (Last case of this group: close the session when you're done.)\n" } else { "  (The session stays open for the next case: don't close it.)\n" });
+        } else {
+            say("");
+        }
+        let start = std::fs::metadata(&log).map(|m| m.len() as usize).unwrap_or(0);
+        let started = Instant::now();
+        if running.is_none() {
+            if launched {
+                say("  (The session had ended: connecting again for the rest of the group.)");
+            }
+            let file = case.write(ctx.target, ctx.work)?;
+            running = Some(launch(case, ctx.target, &file, &log, ctx.account, ctx.password)?);
+            launched = true;
+        }
+        let r = running.as_mut().expect("launched");
+        let cpu = if case.max_cpu.is_some() { sample_cpu(r.child.id(), last)? } else { None };
+        let exit = if last {
+            let code = r.wait();
+            running = None;
+            Some(code)
+        } else {
+            let _ = ask("\n>>> Done with this case? Press Enter here for its checks and verdict… ", true)?;
+            let e = r.ended();
+            if e.is_some() {
+                running = None;
+            }
+            e
+        };
+        let bytes = std::fs::read(&log).unwrap_or_default();
+        let window = String::from_utf8_lossy(&bytes[start.min(bytes.len())..]).into_owned();
+        let text = String::from_utf8_lossy(&bytes);
+        if unit.shared {
+            let _ = std::fs::write(logs.join(format!("{}.log", case.id)), &window);
+        }
+        let checks = checks(case, &text, &window, exit, last, cpu);
+        let failed: Vec<&Check> = checks.iter().filter(|c| !c.ok).collect();
+        say("");
+        if failed.is_empty() {
+            say("  Automatic checks: all passed.");
+        } else {
+            say("  Automatic checks FAILED:");
+            for c in &failed {
+                say(&format!("    ✗ {}{}", c.name, if c.detail.is_empty() { String::new() } else { format!(": {}", c.detail) }));
+            }
+        }
+        say(&format!("  Pass criteria: {}", case.pass.trim()));
+        let v = ask("  Verdict — [p]ass, [f]ail, [s]kip, [r]etry: ", true)?.to_ascii_lowercase();
+        let status = match v.chars().next() {
+            Some('p') => "pass",
+            Some('f') => "fail",
+            Some('s') => "skip",
+            _ => continue, // retry (or anything else): this case again, reconnecting if the session ended
+        };
+        let note = Some(ask("  Note (Enter for none): ", true)?).filter(|s| !s.is_empty());
+        let reason = if status == "skip" { note.clone().or(Some("skipped by you".into())) } else { None };
+        done.push(CaseResult { id: case.id.clone(), area: case.area.clone(), title: case.title.clone(), session: case.session.clone(), status: status.into(), reason, note, checks, seconds: started.elapsed().as_secs(), cpu_percent: cpu });
+        save(ctx.state, done)?;
+        say("");
+        i += 1;
+    }
     Ok(())
 }
 

@@ -4,12 +4,12 @@ A repeatable full live test of everything rustytsc supports, against a real Wind
 1. asks once for the **host and your credentials**;
 2. probes what this machine can do;
 3. asks which monitors to use;
-4. generates one `.rdp` file per test case from scratch;
-5. launches the cases one after the other.
+4. runs the catalogue in **26 groups**, one connection each: a group is a shared session's cases, or a case alone ([LIVE-TEST-GROUPS.md](LIVE-TEST-GROUPS.md) walks through them in order);
+5. writes each group's `.rdp` file from scratch and connects once for the whole group.
 
 For each case it shows what to do and what counts as a pass, checks the session log automatically where it can, and asks you to approve each case. Cases that can't work here are marked **skipped, with the reason**, without launching anything. At the end Claude reads the results and reports, then files issues for failures if you want.
 
-Status: **built** (2026-11-30): `crates/livetest` (generator, runner, sanitiser), `tests/live/cases.toml` (the catalogue) and `tests/live/run.sh`; the session has `RUSTYTSC_CREDENTIALS_FD` and `--capabilities`. The runner is Rust rather than bash (hidden password input, the credentials pipe, logging while showing, CPU sampling); `run.sh` calls it. If you enter a gateway, every case connects through it.
+Status: **built** (2026-11-30): `crates/livetest` (generator, runner, sanitiser), `tests/live/cases.toml` (the catalogue) and `tests/live/run.sh`; the session has `RUSTYTSC_CREDENTIALS_FD` and `--capabilities`. The runner is Rust rather than bash (hidden password input, the credentials pipe, logging while showing, CPU sampling); `run.sh` calls it. If you enter a gateway, every case connects through it. Since 2026-11-30 cases that can share a setup share one connection (`[[session]]` in the catalogue), so a full run connects at most 26 times instead of 64.
 
 ## Design
 
@@ -73,22 +73,39 @@ After the probe, the runner runs `rustytsc-session /l` and shows the list (id, s
 
   Its data is the sanitised results only, written by Claude after each run (runs and cases collections in the artifact's database, like the progress dashboard). Its link goes in `docs/LIVE-TESTS.md` and in my notes.
 
-### Each case, as the runner runs it
-1. **Check `requires`** against the probe; skip with the reason if one is missing.
-2. **Show the case:** its title, what you'll do, and the pass criteria.
-3. **Launch it:** `rustytsc-session local/livetest/<id>.rdp <switches>`, with the case's environment and the credentials pipe, output captured to `local/livetest/logs/<id>.log`.
-4. **You test, then close the session:** the bar's close button, the window's close, or Ctrl+C in the tab. A case can also end itself (a server disconnect, an expected failure).
-5. **Automatic checks** on the log:
-   - required lines, e.g. `graphics: GPU pipeline`;
-   - forbidden lines, e.g. `panicked`, `ERROR` outside an allow-list, `switching to shm`;
-   - the exit status.
-6. **Your verdict:** `[p]ass / [f]ail / [s]kip (with a reason) / [r]etry`, plus a one-line note. A failed automatic check doesn't decide the case: the runner shows which check failed and the matching log lines first, then still asks you.
-7. **Results** are written, then the next case starts.
+### Groups
+A `[[session]]` in the catalogue holds one setup (keys, switches, environment, credentials, build) and lists its cases in run order; those cases name no setup of their own. Every other case is a group of one. The runner runs a group where its first case appears in the file. The eight shared sessions:
+
+| Session | Setup | Cases |
+|---|---|---|
+| `main` | windowed, `/allow:clipboard,drives,microphone`, printer and drives `*;C:\;/tmp;/no/such/folder` asked for, odd lines, clipboard debug log | A1, B8, B7, B9, H2, D1, E1–E3, E6, F1, F2, F4–F6, A10, I1, I2, G8, G1, D2, D6–D8, G6, G5, A14 |
+| `untrusted` | every redirection asked for, none allowed, audio off | A9, F3, G7, G2 |
+| `fullscreen` | bar unpinned, keyboardhook 2 | B4, E5, B5, A13 |
+| `sized-utf8` | UTF-8 file, fixed 1280×720 | H1, B1 |
+| `no-bar` | fullscreen, no bar, keyboardhook 0 | E4, B6 |
+| `multimon` | the chosen monitors | C2, C5, C6 |
+| `software` | software decoding, `/audio-latency:400` | D3, G3 |
+| `shm` | shm renderer, FreeRDP's audio backend | D4, G4 |
+
+A case joins a session only if its checks hold in that setup. When a log check depends on the setup, it is worded for the shared one (I1 and I2 share one drive line).
+
+### Each group, as the runner runs it
+1. **Check `requires`** for each case against the probe; skip with the reason if one is missing. If every case is skipped, nothing connects.
+2. **Launch once:** `rustytsc-session local/livetest/<id>.rdp <switches>`, with the group's environment and the credentials pipe, output captured to `local/livetest/logs/session-<group>.log` (a case alone: `<id>.log`).
+3. **Each case in turn:** the runner shows its title, what you'll do and the pass criteria. You test, then:
+   - **not the last case:** press Enter in the runner, with the session still open;
+   - **the last case:** close the session (the bar's close button, the window's close, or Ctrl+C in the tab), or let it end itself (a server disconnect, an expected failure).
+4. **Automatic checks:**
+   - required and forbidden lines, against the whole log so far, e.g. `graphics: GPU pipeline`, no `Loaded pulse backend for rdpsnd`;
+   - `panicked` and `ERROR` outside an allow-list, in the case's own part of the log (also saved as `logs/<id>.log`);
+   - the exit status, for the group's last case; any earlier case fails "session still open" if the session ended during it.
+5. **Your verdict:** `[p]ass / [f]ail / [s]kip (with a reason) / [r]etry`, plus a one-line note. A failed automatic check doesn't decide the case: the runner shows which check failed and the matching log lines first, then still asks you.
+6. **Results** are written per case (with its `session`), then the next case starts. If the session ended before the group's last case, the runner connects again for the rest. `r` (retry) repeats the case in the same session, or reconnects.
 
 You can stop and resume (`run.sh --resume`), or rerun the failures only (`run.sh --failed`). Host and credentials are asked again on each run, since they are never stored.
 
 ### What Claude does on "full live test"
-1. Check usage. A full run is long: around 45 cases at 1 to 3 minutes each, so about an hour of your time. Claude can offer a subset by area.
+1. Check usage. A full run is long: 64 cases in 26 groups, about an hour of your time (G5 alone is 10 minutes). Claude can offer a subset by area.
 2. Build: debug, plus release for the performance cases, and the system-FreeRDP build if it's available.
 3. Start `run.sh all` in a new Terminal tab and tell you to switch to it. The runner asks for everything it needs there.
 4. When it finishes:
@@ -176,20 +193,20 @@ You can stop and resume (`run.sh --resume`), or rerun the failures only (`run.sh
 ### G. Audio
 | Id | Setup | You do | Pass when | Auto | Requires |
 |---|---|---|---|---|---|
-| G1 playback | `audiomode:i:0` | Play sound on the remote | Audio plays without crackle, in step with video; overlay Audio line: buffer near 150 ms, 0 underruns | `Loaded rustytsc backend`, `audio: `; no `Loaded pulse backend` | |
-| G2 audio off | `audiomode:i:2` | | No sound; no audio channel | no `Loaded ... backend` | |
+| G1 playback | no `audiomode` key (main) | Video with sound, overlay open | No crackle, in step with video; overlay Audio line: buffer near 150 ms, 0 underruns | `Loaded rustytsc backend for rdpsnd`, `audio: `; no `Loaded pulse backend for rdpsnd` | |
+| G2 audio off | `audiomode:i:2` | | No sound; no audio channel | no `Loaded ... backend for rdpsnd` | |
 | G3 buffer size | `/audio-latency:400` | Video with sound, overlay open | Buffer near 400 ms; still in step with video | `400 ms buffer` | |
-| G4 FreeRDP backend | `RUSTYTSC_AUDIO=freerdp` | Play sound | Plays; overlay says not playing | `Loaded pulse backend`, no `Loaded rustytsc backend` | |
-| G5 long playback | | 10 minutes of music, overlay open | No skips; 0 underruns; buffer near 150 ms; drift within ±0.5% | `Loaded rustytsc backend` | |
+| G4 FreeRDP backend | `RUSTYTSC_AUDIO=freerdp` | Play sound | Plays; overlay says not playing | `Loaded pulse backend for rdpsnd`, no `Loaded rustytsc backend for rdpsnd` | |
+| G5 long playback | | 10 minutes of music, overlay open | No skips; 0 underruns; buffer near 150 ms; drift within ±0.5% | `Loaded rustytsc backend for rdpsnd` | |
 | G6 microphone | `audiocapturemode:i:1`, `/allow:microphone` | Speak, with Sound settings Input or Voice Recorder open | Remote Audio microphone listed, level moves | `Loaded pulse backend for audin` | |
 | G7 microphone not allowed | `audiocapturemode:i:1`, no `/allow` | Sound settings Input | No Remote Audio microphone | no `Loaded pulse backend for audin` | |
-| G8 audio by default | no `audiomode` key | Play sound | Plays locally (mstsc default) | `Loaded rustytsc backend`; no `Loaded fake backend` | |
+| G8 audio by default | no `audiomode` key | Play sound | Plays locally (mstsc default) | `Loaded rustytsc backend for rdpsnd`; no `Loaded fake backend` | |
 
 ### I. Drives
 | Id | Setup | You do | Pass when | Auto | Requires |
 |---|---|---|---|---|---|
-| I1 all drives | `drivestoredirect:s:*;C:\`, `/allow:drives` | This PC; copy a file to the home drive | Home and removable media (on WSL the /mnt drives too), never `/`; the file arrives | `drives: sharing your home folder, removable media; skipped C:\ (a Windows drive)` | |
-| I2 one folder | `drivestoredirect:s:/tmp;/no/such/folder` | This PC | Only tmp; connects anyway | `drives: sharing /tmp; skipped /no/such/folder (no such folder)` | |
+| I1 all drives | `drivestoredirect:s:*;C:\;/tmp;/no/such/folder`, `/allow:drives` (main) | This PC; copy a file to the home drive | Home and removable media (on WSL the /mnt drives too), never `/`; C:\ skipped; the file arrives | `drives: sharing your home folder, removable media`, `skipped C:\ (a Windows drive)` | |
+| I2 folder by path | the same list | This PC: the tmp drive | tmp shows /tmp; the missing folder doesn't stop the connection | `removable media, /tmp;`, `/no/such/folder (no such folder)` | |
 
 ### H. Files and robustness
 | Id | Setup | You do | Pass when | Auto | Requires |
@@ -220,9 +237,9 @@ You can stop and resume (`run.sh --resume`), or rerun the failures only (`run.sh
 
    `wsl -d Ubuntu-24.04 --cd /mnt/d/Code/mstsc-linux -- bash tests/live/run.sh`
 
-   Tell the user to switch to it. It asks there for the host, gateway, account, password and monitors; never ask for or handle these in chat.
+   Tell the user to switch to it and to follow [LIVE-TEST-GROUPS.md](LIVE-TEST-GROUPS.md) (one connection per group; press Enter in the runner after each case but the group's last). It asks there for the host, gateway, account, password and monitors; never ask for or handle these in chat.
 4. When the user says it's finished:
-   - read `docs/live-results/<stamp>.md` (sanitised) and, for failures, `local/livetest/logs/<id>.log`;
+   - read `docs/live-results/<stamp>.md` (sanitised) and, for failures, `local/livetest/logs/<id>.log` (the case's part of the log) or `logs/session-<group>.log` (the whole connection);
    - summarise passes, failures and skips with their reasons;
    - check the sanitised files hold no host or account (`grep` for what the logs show), then commit and push them;
    - update the results artifact, [rustytsc Live Tests](https://claude.ai/artifact/XwZLzX8HocWcmeC6AMbrbc): run `livetest export local/live-cases.json`, upload that file as an asset, and point `datasets/cases` at its new `/_blob/` URL with a new `updated`;
@@ -230,4 +247,4 @@ You can stop and resume (`run.sh --resume`), or rerun the failures only (`run.sh
    - offer issues for the failures.
 5. Interrupted: `bash tests/live/run.sh --resume` continues with the verdicts so far (it asks for the host and credentials again).
 
-New features add their cases to `tests/live/cases.toml` and the catalogue above, in the same change.
+New features add their cases to `tests/live/cases.toml`, the catalogue above and [LIVE-TEST-GROUPS.md](LIVE-TEST-GROUPS.md), in the same change: into a shared session when its setup fits (the `livetest` tests check the guide against the catalogue).

@@ -99,7 +99,7 @@ Everything here was tested live against a Windows 11 host on WSLg, unless it say
 ### Files and testing
 - **`.rdp` files:** reads and writes standard files (UTF-16 or UTF-8) and keeps settings it doesn't know.
 - **mstsc-compatible command line** (see below).
-- **Live test suite:** `bash tests/live/run.sh` runs 64 cases against a real host. It skips, with the reason, what the machine can't do, and commits the results without host or account details.
+- **Live test suite:** `bash tests/live/run.sh` runs 64 cases against a real host in 26 groups, one connection each ([docs/LIVE-TEST-GROUPS.md](docs/LIVE-TEST-GROUPS.md) walks through them). It skips, with the reason, what the machine can't do, and commits the results without host or account details.
 
 ## Features: to do
 

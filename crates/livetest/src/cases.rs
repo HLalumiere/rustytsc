@@ -3,6 +3,10 @@
 //! Every file is written from scratch: the host (and gateway, and chosen monitors) the
 //! runner asked for, then the case's own keys. Values may use `{host}`, `{gateway}`,
 //! `{monitors}` (the chosen ids, comma-separated) and `{monitors_subset}` (the first two).
+//!
+//! A `[[session]]` holds one setup that several cases share: the runner connects once and
+//! steps through its `cases` in order. Its setup is copied into each member case, so a
+//! member names no setup of its own.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -12,8 +16,48 @@ use serde::Deserialize;
 /// The whole catalogue.
 #[derive(Debug, Deserialize)]
 pub struct Catalogue {
+    #[serde(rename = "session", default)]
+    pub sessions: Vec<Session>,
     #[serde(rename = "case")]
     pub cases: Vec<Case>,
+}
+
+/// One connection shared by several cases, in the order `cases` lists them.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Session {
+    pub id: String,
+    pub title: String,
+    pub cases: Vec<String>,
+    #[serde(default)]
+    pub rdp: BTreeMap<String, String>,
+    #[serde(default)]
+    pub raw: Vec<String>,
+    #[serde(default)]
+    pub no_address: bool,
+    #[serde(default = "utf16")]
+    pub encoding: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default = "normal")]
+    pub credentials: String,
+    #[serde(default = "debug")]
+    pub build: String,
+    /// Added to every member's own list.
+    #[serde(default)]
+    pub allow_errors: Vec<String>,
+}
+
+/// What the runner launches once: a session's cases, or one case alone.
+#[derive(Debug, Clone)]
+pub struct Unit<'a> {
+    /// The session's id, or the case's own.
+    pub id: String,
+    pub title: String,
+    pub cases: Vec<&'a Case>,
+    pub shared: bool,
 }
 
 /// One live test case.
@@ -23,6 +67,9 @@ pub struct Case {
     pub id: String,
     pub area: String,
     pub title: String,
+    /// The session it runs in (set from the catalogue's `[[session]]` lists).
+    #[serde(skip)]
+    pub session: Option<String>,
     /// `.rdp` keys: `"screen mode id" = "i:2"` (type and value, as in the file).
     #[serde(default)]
     pub rdp: BTreeMap<String, String>,
@@ -57,7 +104,8 @@ pub struct Case {
     pub no_connect: bool,
     pub steps: String,
     pub pass: String,
-    /// Log lines (substrings) that must appear, and that mustn't.
+    /// Log lines (substrings) that must appear, and that mustn't. In a session both are
+    /// checked against the whole log so far, at the case's verdict.
     #[serde(default)]
     pub require_log: Vec<String>,
     #[serde(default)]
@@ -65,7 +113,7 @@ pub struct Case {
     /// `ERROR` lines containing one of these don't fail the error check.
     #[serde(default)]
     pub allow_errors: Vec<String>,
-    /// `zero`, `nonzero` or `any`.
+    /// `zero`, `nonzero` or `any`. In a session only the last case's counts.
     #[serde(default = "zero")]
     pub exit: String,
     /// Sample the session's CPU for 15 s (after you press Enter) and fail above this
@@ -109,9 +157,11 @@ impl Target {
 }
 
 impl Catalogue {
-    /// Parse and check the catalogue: unique ids, known option values.
+    /// Parse and check the catalogue: unique ids, known option values, and sessions whose
+    /// members exist once each and carry no setup of their own.
     pub fn parse(text: &str) -> Result<Self, String> {
-        let c: Catalogue = toml::from_str(text).map_err(|e| e.to_string())?;
+        let mut c: Catalogue = toml::from_str(text).map_err(|e| e.to_string())?;
+        c.join_sessions()?;
         let mut seen = std::collections::BTreeSet::new();
         for case in &c.cases {
             if !seen.insert(case.id.as_str()) {
@@ -136,6 +186,69 @@ impl Catalogue {
             }
         }
         Ok(c)
+    }
+
+    /// Copy each session's setup into its members.
+    fn join_sessions(&mut self) -> Result<(), String> {
+        let mut ids = std::collections::BTreeSet::new();
+        for s in &self.sessions {
+            if !ids.insert(s.id.as_str()) {
+                return Err(format!("session {} appears twice", s.id));
+            }
+            if s.cases.is_empty() {
+                return Err(format!("session {} has no cases", s.id));
+            }
+            for id in &s.cases {
+                let case = self.cases.iter_mut().find(|c| &c.id == id).ok_or_else(|| format!("session {}: no case {id}", s.id))?;
+                if let Some(other) = &case.session {
+                    return Err(format!("case {id} is in sessions {other} and {}", s.id));
+                }
+                let own = !case.rdp.is_empty()
+                    || !case.raw.is_empty()
+                    || case.no_address
+                    || case.encoding != "utf16"
+                    || !case.args.is_empty()
+                    || !case.env.is_empty()
+                    || case.credentials != "normal"
+                    || case.build != "debug"
+                    || case.no_connect;
+                if own {
+                    return Err(format!("case {id} is in session {} but sets its own setup (rdp, raw, args, env, encoding, credentials, build or no_connect)", s.id));
+                }
+                case.session = Some(s.id.clone());
+                case.rdp = s.rdp.clone();
+                case.raw = s.raw.clone();
+                case.no_address = s.no_address;
+                case.encoding = s.encoding.clone();
+                case.args = s.args.clone();
+                case.env = s.env.clone();
+                case.credentials = s.credentials.clone();
+                case.build = s.build.clone();
+                case.allow_errors.extend(s.allow_errors.iter().cloned());
+            }
+        }
+        Ok(())
+    }
+
+    /// The run order: each session where its first member appears in the file, with its
+    /// cases in its own order; every other case alone, in file order.
+    pub fn units(&self) -> Vec<Unit<'_>> {
+        let mut out = Vec::new();
+        let mut started = std::collections::BTreeSet::new();
+        for case in &self.cases {
+            match &case.session {
+                None => out.push(Unit { id: case.id.clone(), title: case.title.clone(), cases: vec![case], shared: false }),
+                Some(sid) => {
+                    if !started.insert(sid.clone()) {
+                        continue;
+                    }
+                    let s = self.sessions.iter().find(|s| &s.id == sid).expect("joined");
+                    let cases = s.cases.iter().map(|id| self.cases.iter().find(|c| &c.id == id).expect("joined")).collect();
+                    out.push(Unit { id: s.id.clone(), title: s.title.clone(), cases, shared: true });
+                }
+            }
+        }
+        out
     }
 
     /// Read `path`.
@@ -227,5 +340,44 @@ mod tests {
         assert!(Catalogue::parse(&one.replace("steps", "build=\"fast\"\nsteps")).is_err());
         assert!(Catalogue::parse(&one.replace("steps", "rdp={k=\"x:1\"}\nsteps")).is_err());
         assert!(Catalogue::parse(&one.replace("steps", "colour=\"red\"\nsteps")).is_err(), "unknown field");
+        let session = "[[session]]\nid=\"s\"\ntitle=\"t\"\ncases=[\"X\"]\nargs=[\"/w:1\"]\n";
+        assert!(Catalogue::parse(&format!("{session}{one}")).is_ok());
+        assert!(Catalogue::parse(&format!("{}{one}", session.replace("\"X\"", "\"Y\""))).is_err(), "unknown member");
+        assert!(Catalogue::parse(&format!("{session}{}", one.replace("steps", "args=[\"/h:1\"]\nsteps"))).is_err(), "member with its own setup");
+        assert!(Catalogue::parse(&format!("{session}{}{one}", session.replace("id=\"s\"", "id=\"s2\""))).is_err(), "member twice");
+    }
+
+    #[test]
+    fn sessions_share_their_setup_and_run_in_order() {
+        let case = |id: &str| format!("[[case]]\nid=\"{id}\"\narea=\"a\"\ntitle=\"t\"\nsteps=\"s\"\npass=\"p\"\n");
+        let text = format!("[[session]]\nid=\"s\"\ntitle=\"t\"\ncases=[\"Z\",\"X\"]\nargs=[\"/w:1\"]\nallow_errors=[\"e\"]\n{}{}{}", case("X"), case("Y"), case("Z"));
+        let c = Catalogue::parse(&text).unwrap();
+        let units = c.units();
+        let order: Vec<Vec<&str>> = units.iter().map(|u| u.cases.iter().map(|c| c.id.as_str()).collect()).collect();
+        assert_eq!(order, vec![vec!["Z", "X"], vec!["Y"]]);
+        assert!(units[0].shared && !units[1].shared);
+        assert_eq!(units[0].cases[1].args, vec!["/w:1"]);
+        assert_eq!(units[0].cases[1].allow_errors, vec!["e"]);
+    }
+
+    #[test]
+    fn the_group_guide_covers_every_group_and_case() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/LIVE-TEST-GROUPS.md");
+        let guide = std::fs::read_to_string(&path).expect("docs/LIVE-TEST-GROUPS.md");
+        let c = catalogue();
+        let units = c.units();
+        for (n, u) in units.iter().enumerate() {
+            let heading = format!("\n## {}. ", n + 1);
+            let at = guide.find(&heading).unwrap_or_else(|| panic!("no heading {heading:?} for {}", u.id)) + 1;
+            let line = guide[at..].lines().next().unwrap();
+            assert!(line.contains(&format!("`{}`", u.id)), "group {} should be {:?}, the guide has {line:?}", n + 1, u.id);
+            let end = guide[at..].find("\n## ").map_or(guide.len(), |e| at + e);
+            let section = &guide[at..end];
+            // A case alone is named by its heading; a session lists its members.
+            for case in u.cases.iter().filter(|_| u.shared) {
+                assert!(section.contains(&format!("**{}**", case.id)), "group {} ({}) doesn't list case {}", n + 1, u.id, case.id);
+            }
+        }
+        assert!(!guide.contains(&format!("\n## {}. ", units.len() + 1)), "the guide has more groups than the catalogue ({})", units.len());
     }
 }
