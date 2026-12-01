@@ -10,7 +10,10 @@
 # A [[session]] is a group of cases that share one connection: it holds the setup, its
 # cases name none of their own and run in the order listed, and the runner asks each
 # verdict while the session runs (the last one after it ends). Every case not in a session
-# runs alone with its own setup. docs/LIVE-TEST-GROUPS.md walks through every group in
+# runs alone with its own setup. `auto = true` marks a case the automatic checks decide
+# alone: no verdict is asked, the runner waits for its log lines (and for the session to
+# sign in, or end) and closes the session itself if it's the group's last case.
+# docs/LIVE-TEST-GROUPS.md walks through every group in
 # run order; a unit test keeps it in step with this file.
 #
 # Every new feature adds its cases here, to docs/LIVE-TESTS.md and to the group guide.
@@ -89,7 +92,9 @@ area = "connection"
 title = "Wrong password, then the right one"
 args = ["/w:1600", "/h:900"]
 credentials = "wrong-first"
-steps = "The runner sends a wrong password first. At the new prompt, type your username and the right password."
+require_log = ["Logon Info"]
+auto = true
+steps = "At the second prompt (the runner sent a wrong password first), type your username and password."
 pass = "A second prompt appears saying the credentials weren't accepted, then the session connects."
 allow_errors = ["LOGON_FAILURE", "logon", "ERRCONNECT_LOGON_FAILURE", "nla_recv", "transport"]
 
@@ -100,6 +105,8 @@ title = "/prompt asks even with a username in the file"
 rdp = { "username" = "s:someone-else" }
 args = ["/prompt", "/w:1600", "/h:900"]
 credentials = "prompt"
+require_log = ["Logon Info"]
+auto = true
 steps = "Type your own username and password at the prompts."
 pass = "It asks for both, although the file names another user, and connects as you."
 
@@ -110,9 +117,10 @@ title = "/v: overrides the file's address"
 no_address = true
 rdp = { "full address" = "s:unreachable.invalid" }
 args = ["/v:{host}", "/w:1600", "/h:900"]
-steps = "Just close the window once the desktop shows."
+auto = true
+steps = ""
 pass = "It connects to the host you typed, not unreachable.invalid."
-require_log = ["connecting to"]
+require_log = ["connecting to", "Logon Info"]
 
 [[case]]
 id = "A5"
@@ -127,7 +135,8 @@ id = "A6"
 area = "connection"
 title = "/admin (console session)"
 args = ["/admin", "/w:1600", "/h:900"]
-steps = "Close the window once connected (or read the refusal)."
+auto = true
+steps = ""
 pass = "It connects to the console/admin session, or the server refuses with a clear reason."
 exit = "any"
 
@@ -136,7 +145,8 @@ id = "A7"
 area = "connection"
 title = "/restrictedAdmin"
 args = ["/restrictedAdmin", "/w:1600", "/h:900"]
-steps = "Close the window once connected (or read the refusal)."
+auto = true
+steps = ""
 pass = "It connects, or fails with the server's reason (host policy); no crash."
 exit = "any"
 allow_errors = ["RESTRICTED", "restricted", "ERRCONNECT", "nla"]
@@ -146,7 +156,8 @@ id = "A8"
 area = "connection"
 title = "/remoteGuard"
 args = ["/remoteGuard", "/w:1600", "/h:900"]
-steps = "Close the window once connected (or read the refusal)."
+auto = true
+steps = ""
 pass = "It connects, or fails with the server's reason (host policy); no crash."
 exit = "any"
 allow_errors = ["ERRCONNECT", "nla", "kerberos", "Kerberos"]
@@ -155,17 +166,21 @@ allow_errors = ["ERRCONNECT", "nla", "kerberos", "Kerberos"]
 id = "A9"
 area = "connection"
 title = "Untrusted file: redirections off"
-steps = "Read the trust summary in the terminal; in the session, check This PC for redirected drives and the clipboard."
-pass = "The summary lists the redirections and says they are off; no drive appears, the clipboard doesn't cross."
-require_log = ["Requests access to:", "redirections from this file are off"]
+forbid_log = ["registered [    drive]"]
+auto = true
+steps = ""
+pass = "The trust summary lists the redirections and says they are off; no drive is registered."
+require_log = ["Requests access to:", "redirections from this file are off", "Logon Info"]
 
 [[case]]
 id = "A10"
 area = "connection"
 title = "/allow keeps only what it names"
-steps = "On the remote, open Settings, Printers & scanners."
-pass = "No redirected printer: the file asks for one, and /allow doesn't name printers."
-require_log = ["allowed from this file"]
+forbid_log = ["registered [  printer]"]
+auto = true
+steps = ""
+pass = "/allow named clipboard, drives and microphone; no printer is registered."
+require_log = ["allowed from this file", "Logon Info"]
 
 [[case]]
 id = "A11"
@@ -183,7 +198,9 @@ area = "connection"
 title = "Through the RD Gateway"
 args = ["/w:1600", "/h:900"]
 requires = ["gateway"]
-steps = "Close the window once connected."
+require_log = ["Logon Info"]
+auto = true
+steps = ""
 pass = "It connects through the gateway you entered."
 
 [[case]]
@@ -207,8 +224,10 @@ exit = "any"
 id = "B1"
 area = "display"
 title = "Size from the file"
-steps = "Open the overlay (Ctrl+Alt+F12) and read the Desktop line, then close."
-pass = "Window and desktop are 1280×720."
+require_log = ["(1280x720)", "Logon Info"]
+auto = true
+steps = ""
+pass = "The session asks for the file's 1280×720 desktop."
 
 [[case]]
 id = "B2"
@@ -299,9 +318,10 @@ area = "multimon"
 title = "selectedmonitors subset"
 rdp = { "use multimon" = "i:1", "selectedmonitors" = "s:{monitors_subset}", "screen mode id" = "i:2" }
 requires = ["monitors3"]
-steps = "Look at which monitors the session uses."
+auto = true
+steps = ""
 pass = "Only the first two chosen monitors are used."
-require_log = ["multi-monitor across 2 monitors"]
+require_log = ["multi-monitor across 2 monitors", "Logon Info"]
 
 [[case]]
 id = "C4"
@@ -309,9 +329,10 @@ area = "multimon"
 title = "Span"
 rdp = { "span monitors" = "i:1", "selectedmonitors" = "s:{monitors}", "screen mode id" = "i:2" }
 requires = ["monitors2"]
-steps = "Look at the taskbar."
-pass = "One remote monitor stretched over the chosen ones; a single taskbar."
-require_log = ["spanning across"]
+auto = true
+steps = ""
+pass = "One remote monitor spans the chosen ones."
+require_log = ["spanning across", "Logon Info"]
 
 [[case]]
 id = "C5"
@@ -509,8 +530,10 @@ forbid_log = ["Loaded pulse backend for rdpsnd"]
 id = "G2"
 area = "audio"
 title = "Audio off"
-steps = "Play sound on the remote, then close the session."
-pass = "Nothing plays locally."
+require_log = ["Logon Info"]
+auto = true
+steps = ""
+pass = "No audio backend loads, so nothing plays locally."
 forbid_log = ["Loaded pulse backend for rdpsnd", "Loaded rustytsc backend for rdpsnd"]
 
 [[case]]
@@ -550,16 +573,19 @@ require_log = ["Loaded pulse backend for audin"]
 id = "G7"
 area = "audio"
 title = "Microphone off without /allow"
-steps = "On the remote, open Sound settings, Input."
-pass = "No Remote Audio microphone: an untrusted file can't turn it on by itself."
+require_log = ["Logon Info"]
+auto = true
+steps = ""
+pass = "No microphone backend loads: an untrusted file can't turn it on by itself."
 forbid_log = ["Loaded pulse backend for audin"]
 
 [[case]]
 id = "G8"
 area = "audio"
 title = "Audio plays by default"
-steps = "The file says nothing about audio. Play sound on the remote."
-pass = "You hear it (mstsc's default is to play sound here)."
+auto = true
+steps = ""
+pass = "Our audio backend loads although the file says nothing about audio (mstsc plays sound here by default)."
 require_log = ["Loaded rustytsc backend for rdpsnd"]
 forbid_log = ["Loaded fake backend"]
 
@@ -577,9 +603,10 @@ require_log = ["drives: sharing your home folder, removable media", "skipped C:\
 id = "I2"
 area = "drives"
 title = "A folder by path, and one that doesn't exist"
-steps = "In This PC, open the tmp drive."
-pass = "The tmp drive shows /tmp; the session connected although /no/such/folder doesn't exist."
-require_log = ["removable media, /tmp;", "/no/such/folder (no such folder)"]
+auto = true
+steps = ""
+pass = "/tmp is shared as the tmp drive; the missing folder is skipped and the session connects."
+require_log = ["removable media, /tmp;", "/no/such/folder (no such folder)", ":   tmp (type"]
 
 # --- H. Files and robustness ---------------------------------------------------------------
 
@@ -587,14 +614,18 @@ require_log = ["removable media, /tmp;", "/no/such/folder (no such folder)"]
 id = "H1"
 area = "files"
 title = "UTF-8 file"
-steps = "Nothing to do: the file is UTF-8 without a BOM."
+require_log = ["Logon Info"]
+auto = true
+steps = ""
 pass = "It connected, as with mstsc's UTF-16 files."
 
 [[case]]
 id = "H2"
 area = "files"
 title = "Unknown and duplicate keys"
-steps = "Nothing to do: the file has an unknown key, a line that isn't a setting and a duplicate key."
+require_log = ["Logon Info"]
+auto = true
+steps = ""
 pass = "It connected; the odd lines were ignored."
 
 [[case]]
@@ -603,7 +634,8 @@ area = "files"
 title = "Hostile values"
 rdp = { "desktopwidth" = "i:99999", "desktopheight" = "i:-5", "screen mode id" = "i:7", "audiomode" = "i:42", "keyboardhook" = "i:-1" }
 raw = ["selectedmonitors:s:9999,-1,abc"]
-steps = "Close once it connects (or read the message)."
+auto = true
+steps = ""
 pass = "Values are clamped or rejected with a message; never a crash."
 exit = "any"
 
@@ -614,7 +646,9 @@ title = "System FreeRDP build"
 args = ["/w:1600", "/h:900"]
 build = "system"
 requires = ["system-freerdp"]
-steps = "Use the desktop briefly; close."
+require_log = ["graphics: GPU pipeline", "Logon Info"]
+auto = true
+steps = ""
 pass = "Same as A1 and D1."
 
 [[case]]

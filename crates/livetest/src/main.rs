@@ -147,9 +147,14 @@ fn tty() -> Result<std::fs::File, String> {
     std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").map_err(|e| format!("no terminal: {e}"))
 }
 
-/// Ask a question; `echo` false hides the answer (passwords).
+/// Ask a question; `echo` false hides the answer (passwords). Anything typed before the
+/// question showed (a stray Enter while a session ran) is dropped first.
 fn ask(label: &str, echo: bool) -> Result<String, String> {
     let mut t = tty()?;
+    {
+        use std::os::fd::AsRawFd;
+        unsafe { libc::tcflush(t.as_raw_fd(), libc::TCIFLUSH) };
+    }
     let _ = write!(t, "{label}");
     let _ = t.flush();
     if !echo {
@@ -261,18 +266,77 @@ impl Running {
         }
     }
 
-    /// The exit code once the session has ended, without waiting.
-    fn ended(&mut self) -> Option<Option<i32>> {
+    /// How the session ended, once it has, without waiting.
+    fn ended(&mut self) -> Option<std::process::ExitStatus> {
         let status = self.child.try_wait().ok().flatten()?;
         self.join();
-        Some(status.code())
+        Some(status)
     }
 
     /// Wait for the session to end.
-    fn wait(&mut self) -> Option<i32> {
+    fn wait(&mut self) -> Option<std::process::ExitStatus> {
         let status = self.child.wait().ok();
         self.join();
-        status.and_then(|s| s.code())
+        status
+    }
+
+    /// End the session (Ctrl+C, then a kill if it doesn't go within 5 s).
+    fn stop(&mut self) {
+        let pid = self.child.id() as i32;
+        unsafe { libc::kill(pid, libc::SIGINT) };
+        let t0 = Instant::now();
+        while matches!(self.child.try_wait(), Ok(None)) && t0.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+        }
+        let _ = self.child.wait();
+        self.join();
+    }
+}
+
+/// "exit 0", "exit 1" or "killed by signal 11".
+fn describe(status: &std::process::ExitStatus) -> String {
+    use std::os::unix::process::ExitStatusExt;
+    match (status.code(), status.signal()) {
+        (Some(c), _) => format!("exit {c}"),
+        (None, Some(sig)) => format!("killed by signal {sig}"),
+        _ => "ended".into(),
+    }
+}
+
+/// The last few lines of `window` that aren't FreeRDP's INFO or DEBUG chatter.
+fn last_lines(window: &str, n: usize) -> Vec<&str> {
+    let mut v: Vec<&str> = window.lines().filter(|l| !l.trim().is_empty() && !l.contains("[INFO]") && !l.contains("[DEBUG]")).collect();
+    let skip = v.len().saturating_sub(n);
+    v.drain(..skip);
+    v
+}
+
+/// FreeRDP's line once the server has signed the session in.
+const SIGNED_IN: &str = "Logon Info";
+
+/// Wait until the session has signed in and every line `case` requires is in `log` (then
+/// 3 s more, for late lines), the session ends, or `limit` passes. Returns how it ended,
+/// if it did.
+fn wait_for_lines(r: &mut Running, case: &Case, log: &Path, limit: Duration) -> Option<std::process::ExitStatus> {
+    let t0 = Instant::now();
+    let mut seen: Option<Instant> = None;
+    loop {
+        if let Some(status) = r.ended() {
+            return Some(status);
+        }
+        if seen.is_none() {
+            let text = String::from_utf8_lossy(&std::fs::read(log).unwrap_or_default()).into_owned();
+            if text.contains(SIGNED_IN) && case.require_log.iter().all(|w| text.contains(w.as_str())) {
+                seen = Some(Instant::now());
+            }
+        }
+        if seen.is_some_and(|t| t.elapsed() >= Duration::from_secs(3)) || t0.elapsed() >= limit {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(250));
     }
 }
 
@@ -286,7 +350,8 @@ impl Drop for Running {
     }
 }
 
-/// Launch `case`'s setup, its output shown and appended to `log`.
+/// Launch `case`'s setup, its output appended to `log` (not shown: the session's prompts
+/// use the terminal directly).
 fn launch(case: &Case, target: &Target, file: &Path, log: &Path, account: &str, password: &str) -> Result<Running, String> {
     let mut cmd = Command::new(binary(&case.build));
     if case.no_connect {
@@ -338,7 +403,6 @@ fn launch(case: &Case, target: &Target, file: &Path, log: &Path, account: &str, 
             let mut r = std::io::BufReader::new(stream);
             let mut line = Vec::new();
             while r.read_until(b'\n', &mut line).unwrap_or(0) > 0 {
-                let _ = std::io::stderr().write_all(&line);
                 if let Ok(mut f) = file.lock() {
                     let _ = f.write_all(&line);
                 }
@@ -366,7 +430,7 @@ fn sample_cpu(pid: u32, last: bool) -> Result<Option<f64>, String> {
 /// required and forbidden lines), `window` the part written during this case (for panics
 /// and errors). `exit` is the session's exit code if it has ended; `last` says whether
 /// this is the group's last case, the only one whose exit counts.
-fn checks(case: &Case, log: &str, window: &str, exit: Option<Option<i32>>, last: bool, cpu: Option<f64>) -> Vec<Check> {
+fn checks(case: &Case, log: &str, window: &str, exit: Option<Option<i32>>, stopped: bool, last: bool, cpu: Option<f64>) -> Vec<Check> {
     let mut out = Vec::new();
     for want in &case.require_log {
         let ok = log.contains(want.as_str());
@@ -396,6 +460,7 @@ fn checks(case: &Case, log: &str, window: &str, exit: Option<Option<i32>>, last:
             out.push(Check { name: format!("exit {}", case.exit), ok: exit_ok, detail: format!("{exit:?}") });
         }
         (Some(exit), false) => out.push(Check { name: "session still open (not the group's last case)".into(), ok: false, detail: format!("it ended, exit {exit:?}") }),
+        (None, true) if stopped => {} // the runner closed it: no exit status to judge
         (None, _) => {}
     }
     if let Some(max) = case.max_cpu {
@@ -526,7 +591,9 @@ struct Ctx<'a> {
 }
 
 /// Run one group's cases (`todo`: number and case, in order) over as few connections as
-/// it takes: one, unless the session ends before its last case.
+/// it takes: one, unless the session ends before its last case. An `auto` case asks
+/// nothing: the runner waits for its log lines and decides from the checks, closing the
+/// session itself when the case is the group's last.
 fn run_group(ctx: &Ctx, unit: &cases::Unit, todo: &[(usize, &Case)], done: &mut Vec<CaseResult>) -> Result<(), String> {
     let logs = ctx.work.join("logs");
     let log = if unit.shared { logs.join(format!("session-{}.log", unit.id)) } else { logs.join(format!("{}.log", unit.id)) };
@@ -537,11 +604,16 @@ fn run_group(ctx: &Ctx, unit: &cases::Unit, todo: &[(usize, &Case)], done: &mut 
     while i < todo.len() {
         let (n, case) = todo[i];
         let last = i + 1 == todo.len();
-        say(&format!("[{n}/{}] {} — {} ({})\n  Do:   {}\n  Pass: {}", ctx.total, case.id, case.title, case.area, case.steps.trim(), case.pass.trim()));
-        if unit.shared {
-            say(if last { "  (Last case of this group: close the session when you're done.)\n" } else { "  (The session stays open for the next case: don't close it.)\n" });
+        if case.auto {
+            say(&format!("[{n}/{}] {} — {} ({}): automatic", ctx.total, case.id, case.title, case.area));
+            if !case.steps.trim().is_empty() {
+                say(&format!("  Do:   {}", case.steps.trim()));
+            }
         } else {
-            say("");
+            say(&format!("[{n}/{}] {} — {} ({})\n  Do:   {}\n  Pass: {}", ctx.total, case.id, case.title, case.area, case.steps.trim(), case.pass.trim()));
+            if unit.shared {
+                say(if last { "  (Last case of this group: close the session when you're done.)" } else { "  (The session stays open for the next case: don't close it.)" });
+            }
         }
         let start = std::fs::metadata(&log).map(|m| m.len() as usize).unwrap_or(0);
         let started = Instant::now();
@@ -555,27 +627,44 @@ fn run_group(ctx: &Ctx, unit: &cases::Unit, todo: &[(usize, &Case)], done: &mut 
         }
         let r = running.as_mut().expect("launched");
         let cpu = if case.max_cpu.is_some() { sample_cpu(r.child.id(), last)? } else { None };
-        let exit = if last {
-            let code = r.wait();
-            running = None;
-            Some(code)
+        let mut stopped = false;
+        let status = if case.auto {
+            let ended = wait_for_lines(r, case, &log, Duration::from_secs(120));
+            if ended.is_none() && last {
+                r.stop();
+                stopped = true;
+            }
+            ended
+        } else if last {
+            r.wait()
         } else {
             let _ = ask("\n>>> Done with this case? Press Enter here for its checks and verdict… ", true)?;
-            let e = r.ended();
-            if e.is_some() {
-                running = None;
-            }
-            e
+            r.ended()
         };
+        if status.is_some() || stopped {
+            running = None;
+        }
         let bytes = std::fs::read(&log).unwrap_or_default();
         let window = String::from_utf8_lossy(&bytes[start.min(bytes.len())..]).into_owned();
         let text = String::from_utf8_lossy(&bytes);
         if unit.shared {
             let _ = std::fs::write(logs.join(format!("{}.log", case.id)), &window);
         }
-        let checks = checks(case, &text, &window, exit, last, cpu);
+        if let Some(st) = &status {
+            if !last || case.auto {
+                say(&format!("  The session ended ({}).", describe(st)));
+            } else {
+                say(&format!("\n  The session ended ({}).", describe(st)));
+            }
+            if !(last && st.success()) {
+                for l in last_lines(&window, 5) {
+                    say(&format!("    | {l}"));
+                }
+            }
+        }
+        let exit = status.map(|s| s.code());
+        let checks = checks(case, &text, &window, exit, stopped, last, cpu);
         let failed: Vec<&Check> = checks.iter().filter(|c| !c.ok).collect();
-        say("");
         if failed.is_empty() {
             say("  Automatic checks: all passed.");
         } else {
@@ -584,19 +673,32 @@ fn run_group(ctx: &Ctx, unit: &cases::Unit, todo: &[(usize, &Case)], done: &mut 
                 say(&format!("    ✗ {}{}", c.name, if c.detail.is_empty() { String::new() } else { format!(": {}", c.detail) }));
             }
         }
-        say(&format!("  Pass criteria: {}", case.pass.trim()));
-        let v = ask("  Verdict — [p]ass, [f]ail, [s]kip, [r]etry: ", true)?.to_ascii_lowercase();
-        let status = match v.chars().next() {
-            Some('p') => "pass",
-            Some('f') => "fail",
-            Some('s') => "skip",
-            _ => continue, // retry (or anything else): this case again, reconnecting if the session ended
+        let (status, note) = if case.auto {
+            let v = if failed.is_empty() { "pass" } else { "fail" };
+            say(&format!("  Verdict: {v} (automatic)\n"));
+            (v, None)
+        } else {
+            say(&format!("  Pass criteria: {}", case.pass.trim()));
+            let v = loop {
+                let v = ask("  Verdict — [p]ass, [f]ail, [s]kip, [r]etry: ", true)?.to_ascii_lowercase();
+                match v.trim().chars().next() {
+                    Some(c @ ('p' | 'f' | 's' | 'r')) => break c,
+                    _ => say("    (Type p, f, s or r, then Enter.)"),
+                }
+            };
+            let status = match v {
+                'p' => "pass",
+                'f' => "fail",
+                's' => "skip",
+                _ => continue, // retry: this case again, reconnecting if the session ended
+            };
+            let note = Some(ask("  Note (Enter for none): ", true)?).filter(|s| !s.is_empty());
+            say("");
+            (status, note)
         };
-        let note = Some(ask("  Note (Enter for none): ", true)?).filter(|s| !s.is_empty());
         let reason = if status == "skip" { note.clone().or(Some("skipped by you".into())) } else { None };
         done.push(CaseResult { id: case.id.clone(), area: case.area.clone(), title: case.title.clone(), session: case.session.clone(), status: status.into(), reason, note, checks, seconds: started.elapsed().as_secs(), cpu_percent: cpu });
         save(ctx.state, done)?;
-        say("");
         i += 1;
     }
     Ok(())

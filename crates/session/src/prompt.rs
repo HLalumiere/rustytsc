@@ -50,6 +50,17 @@ pub fn line(label: &str, echo: bool) -> Option<String> {
     (!value.is_empty()).then_some(value)
 }
 
+/// Show `text` on the terminal the prompts use, so it stays with its question even when
+/// stderr goes to a log (the live test runner); stderr without a terminal.
+fn tell(text: &str) {
+    match std::fs::OpenOptions::new().write(true).open("/dev/tty") {
+        Ok(mut t) => {
+            let _ = writeln!(t, "{text}");
+        }
+        Err(_) => eprintln!("{text}"),
+    }
+}
+
 /// Ask for credentials, pre-filled from the request. `DOMAIN\user` splits into domain
 /// and user; `user@realm` is passed whole. `None` if the user gives no password.
 pub fn credentials(req: &AuthRequest) -> Option<Credentials> {
@@ -66,7 +77,7 @@ pub fn credentials(req: &AuthRequest) -> Option<Credentials> {
         _ => "remote computer",
     };
     if req.has_password {
-        eprintln!("The credentials were not accepted. Try again.");
+        tell("The credentials were not accepted. Try again.");
     }
     let current = match (&req.domain, &req.username) {
         (Some(d), Some(u)) if !d.is_empty() => Some(format!("{d}\\{u}")),
@@ -131,19 +142,19 @@ fn read_credentials(mut r: impl BufRead) -> Option<Credentials> {
 /// `allow_store` (not in `/public` mode). Anything but a clear yes rejects.
 pub fn certificate(cert: &CertificateInfo, allow_store: bool) -> CertificateDecision {
     let target = if cert.gateway { "RD Gateway" } else { "remote computer" };
-    eprintln!("\nThe identity of the {target} {}:{} cannot be verified.", clean(&cert.host, false), cert.port);
+    tell(&format!("\nThe identity of the {target} {}:{} cannot be verified.", clean(&cert.host, false), cert.port));
     if cert.changed {
-        eprintln!("WARNING: its certificate CHANGED since the last connection.");
+        tell("WARNING: its certificate CHANGED since the last connection.");
         if let Some(old) = &cert.old_fingerprint {
-            eprintln!("  previous sha256: {}", clean(old, false));
+            tell(&format!("  previous sha256: {}", clean(old, false)));
         }
     }
     if cert.mismatch {
-        eprintln!("The certificate name does not match the computer name.");
+        tell("The certificate name does not match the computer name.");
     }
-    eprintln!("  subject: {}\n  issuer:  {}", clean(&cert.subject, false), clean(&cert.issuer, false));
+    tell(&format!("  subject: {}\n  issuer:  {}", clean(&cert.subject, false), clean(&cert.issuer, false)));
     if !cert.fingerprint_is_pem {
-        eprintln!("  sha256:  {}", clean(&cert.fingerprint, false));
+        tell(&format!("  sha256:  {}", clean(&cert.fingerprint, false)));
     }
     let q = if allow_store { "Connect anyway? [y]es once, [a]lways, [N]o: " } else { "Connect anyway? [y]es, [N]o: " };
     match line(q, true).map(|s| s.to_ascii_lowercase()).as_deref() {

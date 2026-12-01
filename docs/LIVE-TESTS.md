@@ -89,6 +89,10 @@ A `[[session]]` in the catalogue holds one setup (keys, switches, environment, c
 
 A case joins a session only if its checks hold in that setup. When a log check depends on the setup, it is worded for the shared one (I1 and I2 share one drive line).
 
+**Automatic cases** (`auto = true`, 20 of the 64) are those the log decides alone: a sign-in, a log line, a backend that must or mustn't load, a skipped drive. The runner asks no verdict for them. It waits until the session signs in (FreeRDP's `Logon Info`) and the case's required lines appear, or the session ends, or 2 minutes pass, then judges from the checks. When the case is the group's last, it closes the session itself. They aren't in the group guide.
+
+**Quiet console:** the session's output goes only to the log. The certificate question, its details, and the sign-in prompts write to the terminal directly, so they still show. When a session ends unexpectedly, the runner prints how it ended (exit code or signal) and its last non-INFO log lines.
+
 ### Each group, as the runner runs it
 1. **Check `requires`** for each case against the probe; skip with the reason if one is missing. If every case is skipped, nothing connects.
 2. **Launch once:** `rustytsc-session local/livetest/<id>.rdp <switches>`, with the group's environment and the credentials pipe, output captured to `local/livetest/logs/session-<group>.log` (a case alone: `<id>.log`).

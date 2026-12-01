@@ -104,6 +104,11 @@ pub struct Case {
     pub no_connect: bool,
     pub steps: String,
     pub pass: String,
+    /// Decided by the automatic checks alone: no verdict is asked, and the case isn't in
+    /// the group guide. The runner waits for its `require_log` lines (up to 2 minutes),
+    /// then judges; as a group's last case it closes the session itself.
+    #[serde(default)]
+    pub auto: bool,
     /// Log lines (substrings) that must appear, and that mustn't. In a session both are
     /// checked against the whole log so far, at the case's verdict.
     #[serde(default)]
@@ -373,9 +378,18 @@ mod tests {
             assert!(line.contains(&format!("`{}`", u.id)), "group {} should be {:?}, the guide has {line:?}", n + 1, u.id);
             let end = guide[at..].find("\n## ").map_or(guide.len(), |e| at + e);
             let section = &guide[at..end];
-            // A case alone is named by its heading; a session lists its members.
+            // A case alone is named by its heading; a session lists its members, except the
+            // automatic ones, which ask nothing of you.
             for case in u.cases.iter().filter(|_| u.shared) {
-                assert!(section.contains(&format!("**{}**", case.id)), "group {} ({}) doesn't list case {}", n + 1, u.id, case.id);
+                let listed = section.contains(&format!("**{}**", case.id));
+                if case.auto {
+                    assert!(!listed, "group {} ({}) lists automatic case {}", n + 1, u.id, case.id);
+                } else {
+                    assert!(listed, "group {} ({}) doesn't list case {}", n + 1, u.id, case.id);
+                }
+            }
+            if !u.shared && u.cases[0].auto {
+                assert!(section.contains("Automatic"), "group {} ({}) is automatic; say so", n + 1, u.id);
             }
         }
         assert!(!guide.contains(&format!("\n## {}. ", units.len() + 1)), "the guide has more groups than the catalogue ({})", units.len());
