@@ -83,6 +83,15 @@ const BTN_MIDDLE: u32 = 0x112;
 const BTN_SIDE: u32 = 0x113;
 const BTN_EXTRA: u32 = 0x114;
 
+/// With `RUSTYTSC_DEBUG=window` (comma-separated topics), log window configures and the
+/// connection bar's comings and goings.
+pub(super) fn debug_window(msg: impl FnOnce() -> String) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var("RUSTYTSC_DEBUG").is_ok_and(|v| v.split(',').any(|p| p == "window"))) {
+        eprintln!("window: {}", msg());
+    }
+}
+
 /// shm buffers kept per window. Three cover the usual case (one shown, one queued, one
 /// being filled); a fourth is made only if the compositor holds on to all of them.
 const MAX_BUFFERS: usize = 4;
@@ -949,6 +958,7 @@ impl WindowHandler for App {
         // Shows or hides our own decorations; the suggestion is then for the content.
         let suggested = self.frame_configure(&c);
         let Some(win) = self.win.as_mut() else { return };
+        debug_window(|| format!("configure fullscreen={} state={:?} size={:?} (was fullscreen={}, {:?})", c.is_fullscreen(), c.state, c.new_size, win.fullscreen, win.size));
         win.fullscreen = c.is_fullscreen();
         win.suggested = suggested;
         let first = !win.configured;

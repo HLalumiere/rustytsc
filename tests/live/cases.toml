@@ -43,6 +43,7 @@ id = "fullscreen"
 title = "Fullscreen with the connection bar, shortcuts to the remote"
 cases = ["B4", "E5", "B5", "A13"]
 rdp = { "screen mode id" = "i:2", "displayconnectionbar" = "i:1", "pinconnectionbar" = "i:0", "keyboardhook" = "i:2" }
+env = { "RUSTYTSC_DEBUG" = "window" }
 
 [[session]]
 id = "sized-utf8"

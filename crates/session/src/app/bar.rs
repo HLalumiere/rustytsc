@@ -101,6 +101,7 @@ impl App {
         let want = self.bar_enabled && self.win.as_ref().is_some_and(|w| w.fullscreen && w.configured);
         if !want {
             if let Some(mut bar) = self.bar.take() {
+                super::debug_window(|| "bar removed (not fullscreen)".into());
                 self.cancel_hide(&mut bar);
                 if let Some(t) = bar.anim_timer.take() {
                     self.loop_handle.remove(t);
@@ -119,6 +120,7 @@ impl App {
         if self.bar.is_none() {
             let (sub, surface) = sc.create_subsurface(win.window.wl_surface().clone(), &self.qh);
             sub.set_desync();
+            super::debug_window(|| "bar created".into());
             self.bar = Some(Bar {
                 sub,
                 surface,
@@ -304,6 +306,7 @@ impl App {
     /// Input follows the target at once: a hiding bar stops taking clicks immediately.
     fn slide_bar(&mut self, show: bool) {
         let Some(bar) = self.bar.as_mut() else { return };
+        super::debug_window(|| format!("bar slides {}", if show { "down" } else { "up" }));
         bar.shown = show;
         let to = if show { 0.0 } else { 1.0 };
         let full = if show { SLIDE_DOWN } else { SLIDE_UP };
