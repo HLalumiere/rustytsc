@@ -265,6 +265,10 @@ pub(crate) struct State {
     pub(crate) gfx_acks: Mutex<crate::gfx::Acks>,
     /// Clipboard file copy (FreeRDP's file helper, while the channel is up).
     pub(crate) files: Arc<crate::clipfiles::Files>,
+    /// The previous attempt's sign-in was rejected; the next credentials prompt says so.
+    logon_retry: AtomicBool,
+    /// The connection got as far as post-connect at least once.
+    connected_once: AtomicBool,
 }
 
 impl State {
@@ -307,6 +311,10 @@ unsafe fn state_of<'a>(instance: *mut sys::freerdp) -> &'a State {
     state((*instance).context)
 }
 
+/// Sign-in attempts before a rejected password ends the session (mstsc allows retries
+/// too; three keeps a typo from locking an account with a strict lockout policy).
+const MAX_LOGON_ATTEMPTS: u32 = 3;
+
 /// Session thread body: owns the state, runs the connection, then reports the reason to
 /// `Handler::disconnected` exactly once.
 fn run(settings: Settings, handler: Box<dyn Handler>, rx: Receiver<Command>, shared: Arc<Shared>) {
@@ -320,8 +328,31 @@ fn run(settings: Settings, handler: Box<dyn Handler>, rx: Receiver<Command>, sha
         gfx_acks: Mutex::new(Default::default()),
         stats: shared.stats.clone(),
         files: shared.files.clone(),
+        logon_retry: AtomicBool::new(false),
+        connected_once: AtomicBool::new(false),
     }));
-    let reason = unsafe { run_inner(settings, state, &rx, &shared) };
+    // A rejected sign-in tries again with a fresh context, the password cleared so FreeRDP
+    // asks for credentials, as mstsc does (up to MAX_LOGON_ATTEMPTS in all). A fresh
+    // context, because pre-connect (channels, the audio device) runs once per context.
+    let mut settings = settings;
+    let mut attempt = 1;
+    let reason = loop {
+        let next = if attempt < MAX_LOGON_ATTEMPTS { settings.try_clone().ok() } else { None };
+        let reason = unsafe { run_inner(settings, state, &rx, &shared) };
+        let st = unsafe { &*state };
+        let retry = matches!(&reason, DisconnectReason::Error(e) if e.is_auth_failure())
+            && !st.disconnect_requested()
+            && !st.connected_once.load(Ordering::SeqCst);
+        match next {
+            Some(mut s) if retry => {
+                let _ = s.set_string(sys::FreeRDP_Settings_Keys_String::FreeRDP_Password, None);
+                st.logon_retry.store(true, Ordering::SeqCst);
+                settings = s;
+                attempt += 1;
+            }
+            _ => break reason,
+        }
+    };
     // The context and every FreeRDP thread are gone, so the state is ours alone again.
     let state = unsafe { Box::from_raw(state) };
     let mut handler = state.handler.into_inner().unwrap_or_else(PoisonError::into_inner);
@@ -764,6 +795,7 @@ unsafe extern "C" fn post_connect(instance: *mut sys::freerdp) -> sys::BOOL {
         let user = SettingsRef::from_raw((*ctx).settings)
             .get_string(sys::FreeRDP_Settings_Keys_String::FreeRDP_Username)
             .filter(|u| !u.is_empty());
+        state(ctx).connected_once.store(true, Ordering::SeqCst);
         let mut h = state(ctx).handler();
         if let Some(u) = user {
             h.signed_in(&u);
@@ -974,6 +1006,7 @@ unsafe extern "C" fn authenticate_ex(
             username: read(username),
             domain: read(domain),
             has_password: !password.is_null() && !(*password).is_null(),
+            retry: state_of(instance).logon_retry.swap(false, Ordering::SeqCst),
         };
         let st = state_of(instance);
         let answer = st.handler().authenticate(&req);

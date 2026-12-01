@@ -40,6 +40,15 @@ impl Settings {
         Ok(Self { inner: SettingsRef { ptr } })
     }
 
+    /// An independent copy (FreeRDP's `freerdp_settings_clone`).
+    pub fn try_clone(&self) -> Result<Self, Error> {
+        let ptr = unsafe { sys::freerdp_settings_clone(self.inner.ptr) };
+        if ptr.is_null() {
+            return Err(Error::Context);
+        }
+        Ok(Self { inner: SettingsRef { ptr } })
+    }
+
     /// Give up ownership; the caller (a FreeRDP context) must free the pointer.
     pub(crate) fn into_raw(self) -> *mut sys::rdpSettings {
         let p = self.inner.ptr;

@@ -90,6 +90,9 @@ pub struct AuthRequest {
     pub domain: Option<String>,
     /// True if a password is already set, i.e. this is a retry after a failure.
     pub has_password: bool,
+    /// The server rejected the previous sign-in and the connection is being tried again
+    /// (the password was cleared for it), as mstsc does after a wrong password.
+    pub retry: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -351,6 +354,6 @@ mod tests {
             redirect: false,
         };
         assert_eq!(h.verify_certificate(&info), CertificateDecision::Reject);
-        assert!(h.authenticate(&AuthRequest { reason: AuthReason::Nla, username: None, domain: None, has_password: false }).is_none());
+        assert!(h.authenticate(&AuthRequest { reason: AuthReason::Nla, username: None, domain: None, has_password: false, retry: false }).is_none());
     }
 }

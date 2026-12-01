@@ -99,7 +99,7 @@ require_log = ["signed in to the remote computer"]
 auto = true
 steps = "At the second prompt (the runner sent a wrong password first), type your username and password."
 pass = "A second prompt appears saying the credentials weren't accepted, then the session connects."
-allow_errors = ["LOGON_FAILURE", "logon", "ERRCONNECT_LOGON_FAILURE", "nla_recv", "transport"]
+allow_errors = ["LOGON_FAILURE", "logon", "ERRCONNECT_LOGON_FAILURE", "nla_recv", "transport", "CONNECTION_STATE_NLA"]
 
 [[case]]
 id = "A3"

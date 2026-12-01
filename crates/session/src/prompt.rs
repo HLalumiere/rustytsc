@@ -76,7 +76,7 @@ pub fn credentials(req: &AuthRequest) -> Option<Credentials> {
         AuthReason::FidoPin => "security key",
         _ => "remote computer",
     };
-    if req.has_password {
+    if req.has_password || req.retry {
         tell("The credentials were not accepted. Try again.");
     }
     let current = match (&req.domain, &req.username) {
