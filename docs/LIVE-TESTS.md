@@ -4,7 +4,7 @@ A repeatable full live test of everything rustytsc supports, against a real Wind
 1. asks once for the **host and your credentials**;
 2. probes what this machine can do;
 3. asks which monitors to use;
-4. runs the catalogue in **26 groups**, one connection each: a group is a shared session's cases, or a case alone ([LIVE-TEST-GROUPS.md](LIVE-TEST-GROUPS.md) walks through them in order);
+4. runs the catalogue in **28 groups**, one connection each: a group is a shared session's cases, or a case alone ([LIVE-TEST-GROUPS.md](LIVE-TEST-GROUPS.md) walks through them in order);
 5. writes each group's `.rdp` file from scratch and connects once for the whole group.
 
 For each case it shows what to do and what counts as a pass, checks the session log automatically where it can, and asks you to approve each case. Cases that can't work here are marked **skipped, with the reason**, without launching anything. At the end Claude reads the results and reports, then files issues for failures if you want.
@@ -90,7 +90,7 @@ A `[[session]]` in the catalogue holds one setup (keys, switches, environment, c
 
 A case joins a session only if its checks hold in that setup. When a log check depends on the setup, it is worded for the shared one (I1 and I2 share one drive line).
 
-**Automatic cases** (`auto = true`, 20 of the 65) are those the log decides alone: a sign-in, a log line, a backend that must or mustn't load, a skipped drive. The runner asks no verdict for them. It waits until the session signs in (its own `signed in to the remote computer` line, which shows whatever FreeRDP's log levels are) and the case's required lines appear, or the session ends, or 2 minutes pass, then judges from the checks. When the case is the group's last, it closes the session itself. They aren't in the group guide.
+**Automatic cases** (`auto = true`, 22 of the 67) are those the log decides alone: a sign-in, a log line, a backend that must or mustn't load, a skipped drive. The runner asks no verdict for them. It waits until the session signs in (its own `signed in to the remote computer` line, which shows whatever FreeRDP's log levels are) and the case's required lines appear, or the session ends, or 2 minutes pass, then judges from the checks. When the case is the group's last, it closes the session itself. They aren't in the group guide.
 
 **Quiet console:** the session's output goes only to the log. The certificate question, its details, and the sign-in prompts write to the terminal directly, so they still show. When a session ends unexpectedly, the runner prints how it ended (exit code or signal) and its last non-INFO log lines.
 
@@ -116,7 +116,7 @@ Ctrl+Alt+F11 moves it to the bottom right or hides it. After the verdict on a gr
 You can stop and resume (`run.sh --resume`), or rerun the failures only (`run.sh --failed`). Host and credentials are asked again on each run, since they are never stored.
 
 ### What Claude does on "full live test"
-1. Check usage. A full run is long: 65 cases in 26 groups, about an hour of your time (G5 alone is 10 minutes). Claude can offer a subset by area.
+1. Check usage. A full run is long: 67 cases in 28 groups, about an hour of your time (G5 alone is 10 minutes). Claude can offer a subset by area.
 2. Build: debug, plus release for the performance cases, and the system-FreeRDP build if it's available.
 3. Start `run.sh all` in a new Terminal tab and tell you to switch to it. The runner asks for everything it needs there.
 4. When it finishes:
@@ -232,6 +232,8 @@ You can stop and resume (`run.sh --resume`), or rerun the failures only (`run.sh
 | H3 hostile values | absurd sizes (`desktopwidth:i:99999`), negative and garbage values | | Clamped or rejected with a message; never a crash | | |
 | H4 system FreeRDP | A1 with the `--features system` build | Short desktop use | Same as A1 and D1, and the log shows the system library | | system-freerdp |
 | H5 reliable UDP | `/multitransport` (once issue #4 is built) | | Tunnel up, overlay shows TCP+UDP | | not built yet |
+| H6 signed file | the case's file signed by the run's throwaway certificate | | The summary names the signer as untrusted ("Publisher: unknown (signed by rustytsc live test, ...)"); it connects | that line, `signed in to the remote computer` | |
+| H7 tampered signed file | H6, then `drivestoredirect:s:*` added after signing | | "the file's signature is invalid"; it doesn't connect | that line, `drivestoredirect`; exit ≠ 0 | |
 
 ## Build steps (once approved)
 1. **Credentials switch:** `RUSTYTSC_CREDENTIALS_FD` in `crates/session/src/prompt.rs` and the bridge's `authenticate`. Read once from the descriptor; zeroize as today; unit test with a pipe.

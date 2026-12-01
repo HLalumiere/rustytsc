@@ -1,9 +1,9 @@
 # Live test groups
 
-The full live test in run order: 26 groups, one connection each. Only the cases that need you are listed. The other 20 are **automatic**: the runner decides them from the session log, asks no verdict, and closes the session itself when one is a group's last. Each group's setup is in [`tests/live/cases.toml`](../tests/live/cases.toml), and [LIVE-TESTS.md](LIVE-TESTS.md) has the design and the catalogue by area. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
+The full live test in run order: 28 groups, one connection each. Only the cases that need you are listed. The other 22 are **automatic**: the runner decides them from the session log, asks no verdict, and closes the session itself when one is a group's last. Each group's setup is in [`tests/live/cases.toml`](../tests/live/cases.toml), and [LIVE-TESTS.md](LIVE-TESTS.md) has the design and the catalogue by area. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
 
 ## How a group runs
-- The runner prints `=== Group N/26: <id> ... ===` and connects once. The session's own output goes to its log, not the terminal; only the certificate question and sign-in prompts show there.
+- The runner prints `=== Group N/28: <id> ... ===` and connects once. The session's own output goes to its log, not the terminal; only the certificate question and sign-in prompts show there.
 - **The test panel:** each case that needs you shows in a panel at the top right of the session window, with its steps and pass criteria:
   1. do the steps, then click **Done** (D5: **Sample CPU**);
   2. the automatic checks appear in the panel: click **Pass**, **Fail**, **Skip** or **Retry**;
@@ -134,3 +134,9 @@ Automatic. *(Needs the system build.)*
 
 ## 26. `H5`: reliable UDP
 *(Not built yet: skipped.)*
+
+## 27. `H6`: signed file
+Automatic. The runner signs the file with a throwaway certificate it makes for the run.
+
+## 28. `H7`: signed file changed after signing
+Automatic. Refused before connecting.

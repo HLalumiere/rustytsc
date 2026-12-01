@@ -14,6 +14,7 @@
 mod config;
 mod encoding;
 pub mod keys;
+pub mod sign;
 pub mod trust;
 
 pub use config::*;
@@ -139,6 +140,11 @@ impl Entry {
     /// A string value with surrounding whitespace removed.
     pub fn str_value(&self) -> &str {
         self.raw_value.trim()
+    }
+
+    /// The line as written (`key:type:value`, no terminator), or rebuilt if modified.
+    pub fn line(&self) -> String {
+        self.render()
     }
 
     /// The line text without terminator: the original bytes if unmodified, otherwise rebuilt.

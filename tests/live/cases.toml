@@ -681,3 +681,28 @@ args = ["/w:1600", "/h:900"]
 requires = ["not-built"]
 steps = "Use the desktop; open the overlay."
 pass = "The UDP tunnel is up; the overlay shows TCP+UDP."
+
+[[case]]
+id = "H6"
+area = "files"
+title = "Signed file"
+sign = "valid"
+args = ["/w:1600", "/h:900"]
+auto = true
+steps = ""
+pass = "The signature checks out: the summary names the signer (a throwaway certificate this run made, so not trusted) and the session connects."
+require_log = ["Publisher: unknown (signed by rustytsc live test, whose certificate this machine doesn't trust", "signed in to the remote computer"]
+forbid_log = ["signature is invalid"]
+
+[[case]]
+id = "H7"
+area = "files"
+title = "Signed file changed after signing"
+sign = "tampered"
+args = ["/w:1600", "/h:900"]
+auto = true
+steps = ""
+pass = "A drive was added after signing: the session says the signature is invalid and doesn't connect."
+require_log = ["the file's signature is invalid", "drivestoredirect"]
+forbid_log = ["signed in to the remote computer"]
+exit = "nonzero"

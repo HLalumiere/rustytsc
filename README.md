@@ -87,6 +87,7 @@ Everything here was tested live against a Windows 11 host on WSLg, unless it say
   - a summary shows what the file asks for;
   - `/allow:` keeps the ones you choose;
   - `--trust-file` applies a file you wrote yourself.
+- **Signed `.rdp` files** (`rdpsign.exe`) are checked as mstsc checks them: the summary names the publisher when the signature holds and the certificate chains to an authority this machine trusts, and says so when it doesn't. A file changed after signing, or with a secure setting outside its signature, is refused (`--trust-file` overrides). Redirections still need `/allow:`, as mstsc still asks.
 - **Admin and credential modes:** `/admin`, `/restrictedAdmin` and `/remoteGuard`.
 - **Passwords** are asked in the terminal for now, and wiped from memory after use.
 
@@ -100,7 +101,7 @@ Everything here was tested live against a Windows 11 host on WSLg, unless it say
 ### Files and testing
 - **`.rdp` files:** reads and writes standard files (UTF-16 or UTF-8) and keeps settings it doesn't know.
 - **mstsc-compatible command line** (see below).
-- **Live test suite:** `bash tests/live/run.sh` runs 65 cases against a real host in 26 groups, one connection each ([docs/LIVE-TEST-GROUPS.md](docs/LIVE-TEST-GROUPS.md) walks through them). Cases that need you show in a panel inside the session window, with Done and verdict buttons; 20 are judged automatically from the log. It skips, with the reason, what the machine can't do, and commits the results without host or account details.
+- **Live test suite:** `bash tests/live/run.sh` runs 67 cases against a real host in 28 groups, one connection each ([docs/LIVE-TEST-GROUPS.md](docs/LIVE-TEST-GROUPS.md) walks through them). Cases that need you show in a panel inside the session window, with Done and verdict buttons; 20 are judged automatically from the log. It skips, with the reason, what the machine can't do, and commits the results without host or account details.
 
 ## Features: to do
 

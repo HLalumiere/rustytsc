@@ -20,7 +20,7 @@ system = ["freerdp/system"]
 freerdp = { path = "../freerdp" }
 # Only for its DEP_FREERDP3_LIBDIR (build.rs: the rpath); features come through freerdp.
 freerdp-sys = { path = "../freerdp-sys", default-features = false }
-rdpfile = { path = "../rdpfile" }
+rdpfile = { path = "../rdpfile", features = ["verify"] }
 layout = { path = "../layout" }
 media = { path = "../media" }
 audio = { path = "../audio" }

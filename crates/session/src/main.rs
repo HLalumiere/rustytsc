@@ -88,6 +88,15 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
         None => None,
     };
     let cfg = file.as_ref().map(RdpFile::config).unwrap_or_default();
+    // Like mstsc, a signed file whose signature doesn't hold (changed after signing, or
+    // a setting slipped in outside the signature) isn't used, unless you vouch for it.
+    if let Some(rdpfile::sign::Signature::Invalid(why)) = file.as_ref().map(rdpfile::sign::check) {
+        let why = prompt::clean(&why, false);
+        if !opts.trust_file {
+            return Err(format!("the file's signature is invalid: {why}. Not connecting (--trust-file connects anyway, for a file you made yourself)"));
+        }
+        eprintln!("warning: the file's signature is invalid: {why}; connecting anyway (--trust-file)");
+    }
 
     let conn = Connection::connect_to_env().map_err(|e| format!("no Wayland display: {e}"))?;
     let (globals, mut queue) = registry_queue_init::<App>(&conn).map_err(|e| format!("Wayland registry: {e}"))?;

@@ -640,7 +640,9 @@ fn run(args: &[String]) -> Result<(), String> {
     for (n, ok, why) in &caps {
         say(&format!("  {n:<17} {} ({why})", if *ok { "yes" } else { "no " }));
     }
-    let target = Target { host: host.clone(), gateway: gateway.clone(), monitors: monitors.clone() };
+    // A throwaway certificate for the signed-file cases (made fresh each run, never stored).
+    let signer = Some(rdpfile::sign::self_signed("rustytsc live test")?);
+    let target = Target { host: host.clone(), gateway: gateway.clone(), monitors: monitors.clone(), signer };
 
     // Resume: keep the verdicts of the latest unfinished run.
     let state = work.join("state.json");

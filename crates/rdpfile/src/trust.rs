@@ -12,6 +12,7 @@
 //! (absent keys would fall back to defaults, several of which are *on*) and the
 //! certificate check can't be disabled.
 
+use crate::sign::Signature;
 use crate::{Address, RdpFile, DEFAULT_PORT};
 
 /// A local resource an `.rdp` file can hand to the server.
@@ -115,8 +116,10 @@ pub struct Assessment {
     pub gateway: Option<String>,
     pub kdc_proxy: Option<String>,
     pub remote_app: Option<String>,
-    /// The file has a signature. It has **not** been verified; treat the file as unsigned.
-    pub has_signature: bool,
+    /// What the file's signature says ([`crate::sign::check`]). Only a valid signature
+    /// from a trusted certificate names a publisher; redirections stay subject to the
+    /// user's choice either way, as in mstsc.
+    pub signature: Signature,
     /// `authentication level:i:0`: connect without checking the server certificate.
     pub disables_certificate_check: bool,
     pub redirections: Vec<Redirection>,
@@ -131,7 +134,7 @@ pub fn assess(file: &RdpFile) -> Assessment {
         gateway: c.gateway.hostname.clone(),
         kdc_proxy: c.kdc_proxy.clone(),
         remote_app: c.remote_app.as_ref().map(|r| r.name.clone().unwrap_or_else(|| r.program.clone())),
-        has_signature: c.security.signed_scope.is_some(),
+        signature: crate::sign::check(file),
         disables_certificate_check: c.security.authentication_level == 0,
         redirections: Redirection::ALL.into_iter().filter(|r| r.requested_by(file)).collect(),
     }
@@ -170,7 +173,15 @@ impl std::fmt::Display for Assessment {
         if let Some(a) = &self.remote_app {
             writeln!(f, "RemoteApp: {a}")?;
         }
-        writeln!(f, "Publisher: {}", if self.has_signature { "signed (not verified)" } else { "unknown" })?;
+        match &self.signature {
+            Signature::Unsigned => writeln!(f, "Publisher: unknown")?,
+            Signature::Unverified => writeln!(f, "Publisher: signed (not verified)")?,
+            Signature::Valid { signer, trusted: true, .. } => writeln!(f, "Publisher: {signer} (verified)")?,
+            Signature::Valid { signer, trusted: false, sha256 } => {
+                writeln!(f, "Publisher: unknown (signed by {signer}, whose certificate this machine doesn't trust; SHA-256 {sha256})")?
+            }
+            Signature::Invalid(why) => writeln!(f, "WARNING: the file's signature is invalid: {why}")?,
+        }
         if self.disables_certificate_check {
             writeln!(f, "WARNING: the file disables server certificate checks")?;
         }
@@ -191,7 +202,7 @@ drivestoredirect:s:*\nredirectwebauthn:i:1\nusbdevicestoredirect:s:*\nalternate 
         let a = assess(&RdpFile::parse_str(ROGUE));
         assert_eq!(a.target.unwrap().host, "attacker.example");
         assert!(a.disables_certificate_check);
-        assert!(!a.has_signature);
+        assert_eq!(a.signature, Signature::Unsigned);
         // Clipboard, printers, smart cards and WebAuthn default to on when absent.
         for r in [
             Redirection::Drives,

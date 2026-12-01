@@ -8,5 +8,10 @@ repository.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+# Check .rdp signatures (PKCS#7, through the system OpenSSL FreeRDP links too).
+verify = ["dep:openssl"]
+
 [dependencies]
 thiserror.workspace = true
+openssl = { version = "0.10", optional = true }

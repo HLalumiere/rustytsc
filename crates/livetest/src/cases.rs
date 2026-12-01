@@ -102,6 +102,10 @@ pub struct Case {
     /// Run this instead of connecting (e.g. `/l`); the file isn't used.
     #[serde(default)]
     pub no_connect: bool,
+    /// Sign the file with the run's throwaway certificate: `valid`, or `tampered` (signed,
+    /// then a drive added outside the signature).
+    #[serde(default)]
+    pub sign: Option<String>,
     pub steps: String,
     pub pass: String,
     /// Decided by the automatic checks alone: no verdict is asked, and the case isn't in
@@ -147,6 +151,8 @@ fn zero() -> String {
 /// What the runner asked for, filled into every case.
 #[derive(Debug, Clone, Default)]
 pub struct Target {
+    /// The run's throwaway signing certificate and key, for cases with `sign`.
+    pub signer: Option<(openssl::x509::X509, openssl::pkey::PKey<openssl::pkey::Private>)>,
     /// `host` or `host:port`.
     pub host: String,
     pub gateway: Option<String>,
@@ -187,6 +193,9 @@ impl Catalogue {
             check("credentials", &case.credentials, &["normal", "wrong-first", "prompt", "none"])?;
             check("build", &case.build, &["debug", "release", "system"])?;
             check("exit", &case.exit, &["zero", "nonzero", "any"])?;
+            if let Some(s) = &case.sign {
+                check("sign", s, &["valid", "tampered"])?;
+            }
             for v in case.rdp.values() {
                 let ty = v.split_once(':').map(|(t, _)| t);
                 if !matches!(ty, Some("s" | "i" | "b")) {
@@ -220,9 +229,10 @@ impl Catalogue {
                     || !case.env.is_empty()
                     || case.credentials != "normal"
                     || case.build != "debug"
-                    || case.no_connect;
+                    || case.no_connect
+                    || case.sign.is_some();
                 if own {
-                    return Err(format!("case {id} is in session {} but sets its own setup (rdp, raw, args, env, encoding, credentials, build or no_connect)", s.id));
+                    return Err(format!("case {id} is in session {} but sets its own setup (rdp, raw, args, env, encoding, credentials, build, no_connect or sign)", s.id));
                 }
                 case.session = Some(s.id.clone());
                 case.rdp = s.rdp.clone();
@@ -289,6 +299,13 @@ impl Case {
     /// Write the case's file into `dir` as `<id>.rdp`.
     pub fn write(&self, target: &Target, dir: &Path) -> Result<std::path::PathBuf, String> {
         let mut f = rdpfile::RdpFile::parse_str(&self.text(target));
+        if let Some(mode) = &self.sign {
+            let (cert, key) = target.signer.as_ref().ok_or("no signing certificate for this run")?;
+            f = rdpfile::sign::sign(&f, cert, key)?;
+            if mode == "tampered" {
+                f.set_str("drivestoredirect", "*");
+            }
+        }
         f.set_encoding(if self.encoding == "utf8" { rdpfile::Encoding::Utf8 { bom: false } } else { rdpfile::Encoding::Utf16Le { bom: true } });
         let path = dir.join(format!("{}.rdp", self.id));
         f.write(&path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -312,7 +329,8 @@ mod tests {
 
     #[test]
     fn every_case_generates_a_file_that_parses_back() {
-        let target = Target { host: "test-host.example:3390".into(), gateway: Some("gw.example".into()), monitors: vec![0, 1, 2] };
+        let signer = Some(rdpfile::sign::self_signed("rustytsc live test").unwrap());
+        let target = Target { host: "test-host.example:3390".into(), gateway: Some("gw.example".into()), monitors: vec![0, 1, 2], signer };
         let dir = std::env::temp_dir().join(format!("livetest-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let c = catalogue();
@@ -329,6 +347,11 @@ mod tests {
                 let got = f.get(k).map(|e| e.str_value().to_string());
                 assert_eq!(got.as_deref(), Some(want.as_str()), "case {} key {k}", case.id);
             }
+            match case.sign.as_deref() {
+                Some("valid") => assert!(matches!(rdpfile::sign::check(&f), rdpfile::sign::Signature::Valid { .. }), "case {} should verify", case.id),
+                Some("tampered") => assert!(matches!(rdpfile::sign::check(&f), rdpfile::sign::Signature::Invalid(_)), "case {} should fail", case.id),
+                _ => {}
+            }
             let utf8 = matches!(f.encoding(), rdpfile::Encoding::Utf8 { .. });
             assert_eq!(utf8, case.encoding == "utf8", "case {} encoding", case.id);
         }
@@ -337,7 +360,7 @@ mod tests {
 
     #[test]
     fn placeholders_fill_in() {
-        let t = Target { host: "h:1".into(), gateway: None, monitors: vec![2, 0, 1] };
+        let t = Target { host: "h:1".into(), gateway: None, monitors: vec![2, 0, 1], signer: None };
         assert_eq!(t.fill("/v:{host} {monitors} {monitors_subset}"), "/v:h:1 2,0,1 2,0");
     }
 

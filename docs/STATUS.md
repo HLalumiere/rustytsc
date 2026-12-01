@@ -61,7 +61,7 @@ Live dashboard: https://claude.ai/artifact/JcJ2NCDY4DX95hNCzr5acA
 
 ## Not done yet
 - MS-RDPEMSC (mouse cursor channel): FreeRDP only implements the server side, so we'll need our own client DVC plugin.
-- Signed .rdp verification: the signed scope is parsed, but the PKCS#7 signature isn't checked yet.
+- ~~Signed .rdp verification~~: done 2026-12-01 (`rdpfile::sign`, M5). The signed text is rebuilt from the scoped settings as rdpsign signs it (scope order, CRLF, the signscope line, a NUL, UTF-16LE), and the detached PKCS#7 signature inside rdpsign's 12-byte header is checked with the system OpenSSL; trusted means the signer chains to the system CA store. A secure setting outside the scope, or repeated more often than the scope names it, makes the file invalid, since the last occurrence of a key wins. Invalid files are refused unless `--trust-file`. Live tests H6 (signed) and H7 (tampered) sign with a throwaway certificate per run.
 - The AAD access-token callback isn't wired into `Handler` yet. It needs a small C shim, because the callback is variadic.
 - Consent prompt for untrusted `.rdp` files (UI on top of `rdpfile::trust::assess`).
 - Crates stay `publish = false`: the short names (`layout`, `freerdp`) are taken or too generic for crates.io, so publishing waits for a naming pass.
