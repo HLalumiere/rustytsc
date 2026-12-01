@@ -47,6 +47,7 @@ Before any case runs, the runner calls `rustytsc-session --capabilities` and che
 | `multi-monitor` | two or more monitors chosen (see below) | (depends on your choice) |
 | `system-freerdp` | `pkg-config freerdp3` finds FreeRDP 3 and the `--features system` build succeeds | (only if not installed) |
 | `bare-metal` | not WSL (no `/dev/dxg`) | WSL |
+| `printers` | `lpstat -e` lists at least one CUPS queue (the runner counts them; names stay out of the results) | (until CUPS and a printer are installed) |
 
 A case whose `requires` aren't met is recorded as **skipped** with the probe's reason, for example "skipped: needs pointer-lock (WSLg accepts locks but never applies them)". Nothing is launched and no verdict is asked. `run.sh --force <id>` runs it anyway.
 
@@ -84,12 +85,12 @@ A `[[session]]` in the catalogue holds one setup (keys, switches, environment, c
 | `sized-utf8` | UTF-8 file, fixed 1280×720 | H1, B1 |
 | `no-bar` | fullscreen, no bar, keyboardhook 0 | E4, B6 |
 | `multimon` | the chosen monitors | C2, C5, C6 |
-| `software` | software decoding, `/audio-latency:400` | D3, G3 |
+| `software` | software decoding, `/audio-latency:400`, printers allowed | D3, J1, G3 |
 | `shm` | shm renderer, FreeRDP's audio backend | D4, G4 |
 
 A case joins a session only if its checks hold in that setup. When a log check depends on the setup, it is worded for the shared one (I1 and I2 share one drive line).
 
-**Automatic cases** (`auto = true`, 20 of the 64) are those the log decides alone: a sign-in, a log line, a backend that must or mustn't load, a skipped drive. The runner asks no verdict for them. It waits until the session signs in (its own `signed in to the remote computer` line, which shows whatever FreeRDP's log levels are) and the case's required lines appear, or the session ends, or 2 minutes pass, then judges from the checks. When the case is the group's last, it closes the session itself. They aren't in the group guide.
+**Automatic cases** (`auto = true`, 20 of the 65) are those the log decides alone: a sign-in, a log line, a backend that must or mustn't load, a skipped drive. The runner asks no verdict for them. It waits until the session signs in (its own `signed in to the remote computer` line, which shows whatever FreeRDP's log levels are) and the case's required lines appear, or the session ends, or 2 minutes pass, then judges from the checks. When the case is the group's last, it closes the session itself. They aren't in the group guide.
 
 **Quiet console:** the session's output goes only to the log. The certificate question, its details, and the sign-in prompts write to the terminal directly, so they still show. When a session ends unexpectedly, the runner prints how it ended (exit code or signal) and its last non-INFO log lines.
 
@@ -115,7 +116,7 @@ Ctrl+Alt+F11 moves it to the bottom right or hides it. After the verdict on a gr
 You can stop and resume (`run.sh --resume`), or rerun the failures only (`run.sh --failed`). Host and credentials are asked again on each run, since they are never stored.
 
 ### What Claude does on "full live test"
-1. Check usage. A full run is long: 64 cases in 26 groups, about an hour of your time (G5 alone is 10 minutes). Claude can offer a subset by area.
+1. Check usage. A full run is long: 65 cases in 26 groups, about an hour of your time (G5 alone is 10 minutes). Claude can offer a subset by area.
 2. Build: debug, plus release for the performance cases, and the system-FreeRDP build if it's available.
 3. Start `run.sh all` in a new Terminal tab and tell you to switch to it. The runner asks for everything it needs there.
 4. When it finishes:
@@ -217,6 +218,11 @@ You can stop and resume (`run.sh --resume`), or rerun the failures only (`run.sh
 |---|---|---|---|---|---|
 | I1 all drives | `drivestoredirect:s:*;C:\;/tmp;/no/such/folder`, `/allow:drives` (main) | This PC; copy a file to the home drive | Home and removable media (on WSL the /mnt drives too), never `/`; C:\ skipped; the file arrives | `drives: sharing your home folder, removable media`, `skipped C:\ (a Windows drive)` | |
 | I2 folder by path | the same list | This PC: the _tmp drive | _tmp shows /tmp; the missing folder doesn't stop the connection | `removable media, /tmp;`, `/no/such/folder (no such folder)`, `_tmp (type` | |
+
+### J. Printers
+| Id | Setup | You do | Pass when | Auto | Requires |
+|---|---|---|---|---|---|
+| J1 print | `redirectprinters:i:1`, `/allow:printers` (software group) | Print from remote Notepad to the redirected default printer | Local printers listed, the default marked; the page comes out locally (cups-pdf: `~/PDF`) | `registered [  printer]` | printers |
 
 ### H. Files and robustness
 | Id | Setup | You do | Pass when | Auto | Requires |

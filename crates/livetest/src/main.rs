@@ -213,6 +213,13 @@ fn capabilities(monitors: usize, gateway: bool) -> Result<Vec<(String, bool, Str
     caps.push(("gateway".into(), gateway, if gateway { "a gateway was entered".into() } else { "no gateway entered".into() }));
     caps.push(("monitors2".into(), monitors >= 2, format!("{monitors} monitor(s) selected")));
     caps.push(("monitors3".into(), monitors >= 3, format!("{monitors} monitor(s) selected")));
+    // Local print queues (only how many: their names stay out of the results).
+    let queues = Command::new("lpstat").arg("-e").stderr(Stdio::null()).output().ok().map_or(0, |o| String::from_utf8_lossy(&o.stdout).lines().filter(|l| !l.trim().is_empty()).count());
+    caps.push((
+        "printers".into(),
+        queues > 0,
+        if queues > 0 { format!("{queues} CUPS printer(s)") } else { "no CUPS printer (install cups and printer-driver-cups-pdf)".into() },
+    ));
     caps.push(("not-built".into(), false, "not built yet".into()));
     Ok(caps)
 }

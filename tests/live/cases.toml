@@ -66,9 +66,10 @@ rdp = { "use multimon" = "i:1", "selectedmonitors" = "s:{monitors}", "screen mod
 
 [[session]]
 id = "software"
-title = "Software H.264 decoding, 400 ms audio buffer"
-cases = ["D3", "G3"]
-args = ["/w:1600", "/h:900", "/audio-latency:400"]
+title = "Software H.264 decoding, 400 ms audio buffer, printers allowed"
+cases = ["D3", "J1", "G3"]
+rdp = { "redirectprinters" = "i:1" }
+args = ["/w:1600", "/h:900", "/audio-latency:400", "/allow:printers"]
 env = { "RUSTYTSC_DECODER" = "software" }
 
 [[session]]
@@ -617,6 +618,17 @@ auto = true
 steps = ""
 pass = "/tmp is shared (the remote names it _tmp); the missing folder is skipped and the session connects."
 require_log = ["removable media, /tmp;", "/no/such/folder (no such folder)", "_tmp (type"]
+
+# --- J. Printers ----------------------------------------------------------------------------
+
+[[case]]
+id = "J1"
+area = "printers"
+title = "Print to a local printer"
+requires = ["printers"]
+steps = "On the remote, open Notepad, type a line, then File, Print: pick the redirected printer named after your default local printer (for example \"PDF (redirected 2)\") and print. Then look where that printer puts its output (cups-pdf: ~/PDF)."
+pass = "Your local printers are listed on the remote, the default one marked; the page comes out locally (with cups-pdf, a PDF in ~/PDF) with the text you typed."
+require_log = ["registered [  printer]"]
 
 # --- H. Files and robustness ---------------------------------------------------------------
 

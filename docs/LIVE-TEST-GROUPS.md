@@ -17,7 +17,7 @@ The full live test in run order: 26 groups, one connection each. Only the cases 
 - A case this machine can't do is skipped with the reason. A group whose cases are all skipped doesn't connect.
 - Skipped on WSLg: B9, D8, E6 (group 1), E5 (12), groups 18 and 19 with one monitor, A12 without a gateway, D5 without a release build, H4 without the system build, H5.
 
-**Have ready before you start:** on the remote, a YouTube video, music (for 10 minutes), Word with a formatted table, and two files in Explorer; locally, a PNG, about 1 MB of text, and a file manager or a terminal for `wl-copy` and `wl-paste`.
+**Have ready before you start:** a local CUPS printer for J1 (on WSL, `sudo apt-get install cups printer-driver-cups-pdf` gives a `PDF` printer writing to `~/PDF`); on the remote, a YouTube video, music (for 10 minutes), Word with a formatted table, and two files in Explorer; locally, a PNG, about 1 MB of text, and a file manager or a terminal for `wl-copy` and `wl-paste`.
 
 ## 1. `main`: windowed, clipboard, drives and microphone allowed
 Setup: 1600×900 window, `/allow:clipboard,drives,microphone`; the file also asks for a printer and the drives `*;C:\;/tmp;/no/such/folder`, and has odd lines. About 40 minutes with G5's 10 minutes of music. Automatic: H2, A10, I2, G8.
@@ -112,10 +112,11 @@ Automatic. *(Needs three monitors.)*
 ## 20. `C4`: span
 Automatic. *(Needs two monitors.)*
 
-## 21. `software`: software decoding, 400 ms audio buffer
-Setup: `RUSTYTSC_DECODER=software`, `/audio-latency:400`.
+## 21. `software`: software decoding, 400 ms audio buffer, printers allowed
+Setup: `RUSTYTSC_DECODER=software`, `/audio-latency:400`, `redirectprinters` with `/allow:printers`.
 1. **D3** Play a video; overlay. ✔ Same picture; Decode says software.
-2. **G3** Video with sound, overlay. ✔ Buffer near 400 ms; still in step.
+2. **J1** In remote Notepad, type a line, File, Print, pick the redirected printer named after your default local one ("PDF (redirected N)"). ✔ Local printers listed, default marked; the page comes out locally (cups-pdf: a PDF in `~/PDF`). *(Needs a CUPS printer.)*
+3. **G3** Video with sound, overlay. ✔ Buffer near 400 ms; still in step.
 
 ## 22. `shm`: shm renderer, FreeRDP's audio backend
 Setup: `RUSTYTSC_RENDERER=shm`, `RUSTYTSC_AUDIO=freerdp`.
