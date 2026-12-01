@@ -35,7 +35,7 @@ Early development. **M0 to M3 are done; M4 (redirection) is in progress.**
 | **M1: First pixels** | Wayland window, NLA logon, EGL/GLES rendering (shm fallback), keyboard and mouse, server cursors, text clipboard, certificate and credential prompts, mstsc-style CLI | ✅ Done |
 | **M2: mstsc fullscreen** | One fullscreen surface per monitor, `multimon`/`span`/`selectedmonitors`, HiDPI and fractional scaling, hotplug through DISPLAYCONTROL, shortcut capture, connection bar with statistics overlay, `/l` | ✅ Done (HiDPI and shortcut capture still need a bare-metal check) |
 | **M3: Acceleration** | GPU graphics pipeline, H.264 color conversion and decoding on the GPU, frame pacing, relative mouse | ✅ Done (video CPU 47% → 12%; zero-copy and relative mouse still need bare metal) |
-| **M4: Redirection** | Audio playback and microphone, rich clipboard and file copy, drives, printers, smart cards, USB, cameras, touch and pen | 🚧 In progress (audio, microphone, clipboard and drives done) |
+| **M4: Redirection** | Audio playback and microphone, rich clipboard and file copy, drives, printers, smart cards, USB, cameras, touch and pen | 🚧 In progress (audio, microphone, clipboard, drives and printers done) |
 | **M5: Enterprise** | RD Gateway, Kerberos/KDC proxy, Entra ID (AAD) sign-in, RemoteApp, signed `.rdp` files, libsecret credential storage, auto-reconnect | ⏳ Planned |
 | **M6: App and packaging** | GTK4 connection dialog with mstsc's tabs, Save As `.rdp`, Flatpak, deb/rpm, CI | ⏳ Planned |
 
@@ -95,6 +95,7 @@ Everything here was tested live against a Windows 11 host on WSLg, unless it say
 - **Audio playback**, on by default as in mstsc, through our own player: a jitter buffer (150 ms by default, `/audio-latency`), clock-drift correction of at most ±0.5%, fades instead of clicks when the buffer runs dry, and the server's volume. It plays through PulseAudio (WSLg, or PipeWire's PulseAudio service). The statistics overlay shows its format, buffer, drift and underruns.
 - **Microphone** (`audiocapturemode:i:1`; from an untrusted file only with `/allow:microphone`), through FreeRDP's audin channel and PulseAudio; the server picks the format (AAC on Windows 11).
 - **Drives** (`drivestoredirect`; from an untrusted file only with `/allow:drives`), in Linux terms: `*` shares your home folder and removable media as they appear (never `/`), Windows drive letters are skipped, and a Linux folder (`/data` or `name(/data)`) is shared if it exists. The session prints what it shares.
+- **Printers** (`redirectprinters`; from an untrusted file only with `/allow:printers`): every local CUPS printer shows on the remote, the default one marked, through FreeRDP's printer channel. On WSL, `sudo apt-get install cups printer-driver-cups-pdf` gives a PDF printer that writes to `~/PDF`.
 
 ### Files and testing
 - **`.rdp` files:** reads and writes standard files (UTF-16 or UTF-8) and keeps settings it doesn't know.
@@ -112,7 +113,7 @@ Everything here was tested live against a Windows 11 host on WSLg, unless it say
 - **Transport:** reliable UDP, as mstsc uses ([#4](https://github.com/HLalumiere/rustytsc/issues/4)).
 - **Audio:** a native PipeWire output (playback goes through PulseAudio today, which PipeWire desktops also serve), and a choice of audio formats by link speed.
 - **Clipboard:** drag and drop of files.
-- **Devices:** printers (CUPS), smart cards, USB devices, serial ports, cameras and location.
+- **Devices:** smart cards, USB devices, serial ports, cameras and location.
 - **Touch and pen**, with pressure and tilt.
 - **RD Gateway:** HTTP, WebSocket and RPC, with its own credentials. The `/g:` switch exists but isn't tested yet.
 - **Sign-in:** Kerberos KDC proxy, smart card logon and Entra ID (AAD).

@@ -1,7 +1,7 @@
 {
   "stamp": "2026-11-30_combined",
   "utc_offset": "-05:00",
-  "commit": "7a2b927..65925af",
+  "commit": "7a2b927..8044163",
   "capabilities": [
     [
       "gpu",
@@ -77,6 +77,11 @@
       "not-built",
       false,
       "not built yet"
+    ],
+    [
+      "printers",
+      true,
+      "1 CUPS printer(s)"
     ]
   ],
   "monitors": [
@@ -1837,6 +1842,39 @@
       "note": "[from the 22:57 run, commit 7a2b927]",
       "checks": [],
       "seconds": 0,
+      "cpu_percent": null
+    },
+    {
+      "id": "J1",
+      "area": "printers",
+      "title": "Print to a local printer",
+      "session": "software",
+      "status": "pass",
+      "reason": null,
+      "note": "[from the 23:59 run, commit 8044163]",
+      "checks": [
+        {
+          "name": "log has \"registered [  printer]\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 160,
       "cpu_percent": null
     }
   ]

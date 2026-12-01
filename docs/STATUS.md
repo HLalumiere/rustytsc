@@ -164,7 +164,7 @@ Reviewed every change since the M1 review (stats hook, Display Control, system-F
   - **B5:** no bar after minimizing from fullscreen and restoring. Cause: the window stays fullscreen and the bar exists, but on WSLg a restored window gets no pointer events until clicked, so hovering the top edge never reveals it. Fixed in 03f448a: the bar slides down for a moment whenever the fullscreen window becomes active again, as in mstsc; B4 then B5 passed live 2026-11-30;
   - ~~**B3:** smart sizing leaves the old window's outline after maximizing~~: the frame's border surfaces, which sctk-adwaita hides on maximize with a null buffer that WSLg keeps on screen. Fixed in 8793f24 (fresh frame surfaces on entering maximized); passed live 2026-11-30 23:24;
   - ~~**audio:** G1 and G6 failed and G5 was skipped in `main`, and G3 grew to a 1 s buffer with underruns and overflows~~: not our code. The 0a2a534 build (before that day's changes) failed the same way, and the device delay grew even with nothing playing: WSLg's PulseAudio sink to Windows had fallen behind. After `wsl --shutdown`, G1 and G3 passed (2026-11-30 23:37). If audio on WSLg turns laggy with a growing device delay, restart WSL first;
-  - After the fixes: G6 marked passed by the user (not re-run by the runner), C6 (hotplug) skipped by the user; see docs/live-results/2026-11-30_2346.
+  - After the fixes: G6 marked passed by the user (not re-run by the runner), C6 (hotplug) skipped by the user; see docs/live-results/2026-11-30_2346. All of the night's results, with J1 (printers) added: docs/live-results/2026-11-30_combined (65 cases: 54 passed, 0 failed, 11 skipped).
   - `bash tests/live/run.sh` asks for the host, gateway and account once, probes the machine (`rustytsc-session --capabilities`) and asks which monitors to use.
   - It writes 53 cases' `.rdp` files from scratch (`tests/live/cases.toml`), runs each with its log checked automatically, and asks for a verdict.
   - Cases this machine can't run are skipped with the reason.
@@ -229,6 +229,13 @@ Two logged sessions, WSLg, music and video with sound: one on the GPU pipeline, 
   - Windows letters and missing folders are skipped, with a note.
 - Verified live on WSLg: home, c, d, wsl and wslg are registered, and files copy both ways (live tests I1, I2).
 - **Fixed, audio off by default:** a file without `audiomode` got FreeRDP's default (no playback, the "fake" backend). mstsc's default is to play locally, and that is now our default too (live test G8).
+
+## M4 printers (2026-11-30)
+- **Nothing new in the client.** FreeRDP redirects every local CUPS printer for `redirectprinters:i:1`: one unnamed printer device, the default printer marked. Our trust rules keep it off for an untrusted file unless `/allow:printers` names it (live test A10 checks it stays off).
+- **On WSL:** `sudo apt-get install cups printer-driver-cups-pdf` gives a `PDF` printer, the default, writing to `~/PDF`.
+- **Verified live (J1, 2026-11-30 23:59):** the printer showed on the remote as a redirected printer, and a page printed from remote Notepad arrived as a PDF in `~/PDF`.
+- **A harmless warning:** FreeRDP's CUPS backend logs `cupsFinishDocument returned client-error-bad-request` when it closes the job. The document was already accepted, and it prints.
+- The runner's `printers` capability counts CUPS queues (`lpstat -e`); J1 is skipped without one.
 
 ## M4 rich clipboard (2026-11-30)
 - **Text, HTML, RTF and images** cross both ways (crates/session/src/clipformat.rs, app/clip.rs):
