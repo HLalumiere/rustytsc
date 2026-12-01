@@ -221,7 +221,11 @@ impl RdpFile {
         let rows = text
             .split_inclusive('\n')
             .map(|piece| {
-                let (content, end) = if let Some(c) = piece.strip_suffix("\r\n") {
+                // Windows' rdpsign.exe ends every line with CR CR LF; mstsc reads that.
+                // A CR anywhere else still disqualifies the line (see parse_line).
+                let (content, end) = if let Some(c) = piece.strip_suffix("\r\r\n") {
+                    (c, "\r\r\n")
+                } else if let Some(c) = piece.strip_suffix("\r\n") {
                     (c, "\r\n")
                 } else if let Some(c) = piece.strip_suffix('\n') {
                     (c, "\n")
@@ -570,6 +574,13 @@ zz:s:a\rdrivestoredirect:s:*\rauthentication level:i:0\rfull address:s:evil.exam
         let mut g = RdpFile::new();
         g.set_str("alternate shell", "x\rredirectdrives:i:1");
         assert!(!g.canonical_text().contains("redirectdrives"));
+        // rdpsign.exe's CR CR LF endings are line endings, and round-trip.
+        let w = RdpFile::parse_str("full address:s:a.example\r\r\nscreen mode id:i:2\r\r\n");
+        assert_eq!(w.get_str("full address"), Some("a.example"));
+        assert_eq!(w.get_int("screen mode id"), Some(2));
+        assert_eq!(w.to_text(), "full address:s:a.example\r\r\nscreen mode id:i:2\r\r\n");
+        // But not three CRs.
+        assert!(RdpFile::parse_str("full address:s:a.example\r\r\r\n").get("full address").is_none());
         // An unterminated last line ending in CR is still an entry, round-trips, and a
         // key added after it lands on a line of its own.
         let mut h = RdpFile::parse_str("a:s:1\nb:i:2\r");
