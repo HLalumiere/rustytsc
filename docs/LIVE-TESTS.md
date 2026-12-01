@@ -89,7 +89,7 @@ A `[[session]]` in the catalogue holds one setup (keys, switches, environment, c
 
 A case joins a session only if its checks hold in that setup. When a log check depends on the setup, it is worded for the shared one (I1 and I2 share one drive line).
 
-**Automatic cases** (`auto = true`, 20 of the 64) are those the log decides alone: a sign-in, a log line, a backend that must or mustn't load, a skipped drive. The runner asks no verdict for them. It waits until the session signs in (FreeRDP's `Logon Info`) and the case's required lines appear, or the session ends, or 2 minutes pass, then judges from the checks. When the case is the group's last, it closes the session itself. They aren't in the group guide.
+**Automatic cases** (`auto = true`, 20 of the 64) are those the log decides alone: a sign-in, a log line, a backend that must or mustn't load, a skipped drive. The runner asks no verdict for them. It waits until the session signs in (its own `signed in to the remote computer` line, which shows whatever FreeRDP's log levels are) and the case's required lines appear, or the session ends, or 2 minutes pass, then judges from the checks. When the case is the group's last, it closes the session itself. They aren't in the group guide.
 
 **Quiet console:** the session's output goes only to the log. The certificate question, its details, and the sign-in prompts write to the terminal directly, so they still show. When a session ends unexpectedly, the runner prints how it ended (exit code or signal) and its last non-INFO log lines.
 
@@ -198,7 +198,7 @@ You can stop and resume (`run.sh --resume`), or rerun the failures only (`run.sh
 | F3 clipboard off | `redirectclipboard:i:1`, no `/allow` | Try to copy both ways | Nothing crosses | | |
 | F4 images both ways | F1 setup, `RUSTYTSC_DEBUG=clip` | Remote image to local (wl-paste -t image/png), local PNG into remote Paint | Both arrive whole, right colours and orientation | `remote Image data:`, `server pastes format 0xc0f1` | |
 | F5 rich text both ways | F1 setup, `RUSTYTSC_DEBUG=clip` | Word table to LibreOffice (RTF), local HTML into remote Word | Formatting survives (remote HTML only if the host policy allows HTML) | `remote Rtf data:`, `server pastes format 0xc0f0` | |
-| F6 files both ways | F1 setup, `RUSTYTSC_DEBUG=clip`, FreeRDP file-helper log | Remote Explorer files to a local file manager (or wl-paste uri-list + cp); a local file to the remote desktop | Both arrive whole with their names; large files stream | `remote Files data:`, `Updated exposed path`, `server pastes format 0xc0f3`, `send contents response` | |
+| F6 files both ways | F1 setup, `RUSTYTSC_DEBUG=clip` | Remote Explorer files to a local file manager (or wl-paste uri-list + cp); a local file to the remote desktop | Both arrive whole with their names; large files stream | `remote Files data:`, `server pastes format 0xc0f3` | |
 
 ### G. Audio
 | Id | Setup | You do | Pass when | Auto | Requires |

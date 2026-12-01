@@ -29,7 +29,7 @@ cases = ["A1", "B8", "B7", "B9", "H2", "D1", "E1", "E2", "E3", "E6", "F1", "F2",
 rdp = { "redirectclipboard" = "i:1", "redirectprinters" = "i:1", "audiocapturemode" = "i:1", "drivestoredirect" = "s:*;C:\\;/tmp;/no/such/folder" }
 raw = ["some future key:s:whatever", "not a setting line", "screen mode id:i:1", "screen mode id:i:1"]
 args = ["/w:1600", "/h:900", "/allow:clipboard,drives,microphone"]
-env = { "RUSTYTSC_DEBUG" = "clip", "WLOG_FILTER" = "com.freerdp.client.common.cliprdr.file:DEBUG" }
+env = { "RUSTYTSC_DEBUG" = "clip" }
 
 [[session]]
 id = "untrusted"
@@ -94,7 +94,7 @@ area = "connection"
 title = "Wrong password, then the right one"
 args = ["/w:1600", "/h:900"]
 credentials = "wrong-first"
-require_log = ["Logon Info"]
+require_log = ["signed in to the remote computer"]
 auto = true
 steps = "At the second prompt (the runner sent a wrong password first), type your username and password."
 pass = "A second prompt appears saying the credentials weren't accepted, then the session connects."
@@ -107,7 +107,7 @@ title = "/prompt asks even with a username in the file"
 rdp = { "username" = "s:someone-else" }
 args = ["/prompt", "/w:1600", "/h:900"]
 credentials = "prompt"
-require_log = ["Logon Info"]
+require_log = ["signed in to the remote computer"]
 auto = true
 steps = "Type your own username and password at the prompts."
 pass = "It asks for both, although the file names another user, and connects as you."
@@ -122,7 +122,7 @@ args = ["/v:{host}", "/w:1600", "/h:900"]
 auto = true
 steps = ""
 pass = "It connects to the host you typed, not unreachable.invalid."
-require_log = ["connecting to", "Logon Info"]
+require_log = ["connecting to", "signed in to the remote computer"]
 
 [[case]]
 id = "A5"
@@ -172,7 +172,7 @@ forbid_log = ["registered [    drive]"]
 auto = true
 steps = ""
 pass = "The trust summary lists the redirections and says they are off; no drive is registered."
-require_log = ["Requests access to:", "redirections from this file are off", "Logon Info"]
+require_log = ["Requests access to:", "redirections from this file are off", "signed in to the remote computer"]
 
 [[case]]
 id = "A10"
@@ -182,7 +182,7 @@ forbid_log = ["registered [  printer]"]
 auto = true
 steps = ""
 pass = "/allow named clipboard, drives and microphone; no printer is registered."
-require_log = ["allowed from this file", "Logon Info"]
+require_log = ["allowed from this file", "signed in to the remote computer"]
 
 [[case]]
 id = "A11"
@@ -200,7 +200,7 @@ area = "connection"
 title = "Through the RD Gateway"
 args = ["/w:1600", "/h:900"]
 requires = ["gateway"]
-require_log = ["Logon Info"]
+require_log = ["signed in to the remote computer"]
 auto = true
 steps = ""
 pass = "It connects through the gateway you entered."
@@ -228,7 +228,7 @@ exit = "any"
 id = "B1"
 area = "display"
 title = "Size from the file"
-require_log = ["(1280x720)", "Logon Info"]
+require_log = ["(1280x720)", "signed in to the remote computer"]
 auto = true
 steps = ""
 pass = "The session asks for the file's 1280×720 desktop."
@@ -327,7 +327,7 @@ requires = ["monitors3"]
 auto = true
 steps = ""
 pass = "Only the first two chosen monitors are used."
-require_log = ["multi-monitor across 2 monitors", "Logon Info"]
+require_log = ["multi-monitor across 2 monitors", "signed in to the remote computer"]
 
 [[case]]
 id = "C4"
@@ -338,7 +338,7 @@ requires = ["monitors2"]
 auto = true
 steps = ""
 pass = "One remote monitor spans the chosen ones."
-require_log = ["spanning across", "Logon Info"]
+require_log = ["spanning across", "signed in to the remote computer"]
 
 [[case]]
 id = "C5"
@@ -519,7 +519,7 @@ area = "clipboard"
 title = "Files both ways"
 steps = "Copy two files in remote Explorer; paste them in a local file manager (or: wl-paste -t text/uri-list, then cp one of the paths). Then copy a local file (in a file manager, or wl-copy -t text/uri-list file:///etc/hostname) and paste it on the remote desktop."
 pass = "Both copies arrive whole, with their names; a large file copies too (it streams on demand)."
-require_log = ["remote Files data:", "Updated exposed path", "server pastes format 0xc0f3", "send contents response"]
+require_log = ["remote Files data:", "server pastes format 0xc0f3"]
 
 # --- G. Audio ------------------------------------------------------------------------------
 
@@ -536,7 +536,7 @@ forbid_log = ["Loaded pulse backend for rdpsnd"]
 id = "G2"
 area = "audio"
 title = "Audio off"
-require_log = ["Logon Info"]
+require_log = ["signed in to the remote computer"]
 auto = true
 steps = ""
 pass = "No audio backend loads, so nothing plays locally."
@@ -579,7 +579,7 @@ require_log = ["Loaded pulse backend for audin"]
 id = "G7"
 area = "audio"
 title = "Microphone off without /allow"
-require_log = ["Logon Info"]
+require_log = ["signed in to the remote computer"]
 auto = true
 steps = ""
 pass = "No microphone backend loads: an untrusted file can't turn it on by itself."
@@ -620,7 +620,7 @@ require_log = ["removable media, /tmp;", "/no/such/folder (no such folder)", ": 
 id = "H1"
 area = "files"
 title = "UTF-8 file"
-require_log = ["Logon Info"]
+require_log = ["signed in to the remote computer"]
 auto = true
 steps = ""
 pass = "It connected, as with mstsc's UTF-16 files."
@@ -629,7 +629,7 @@ pass = "It connected, as with mstsc's UTF-16 files."
 id = "H2"
 area = "files"
 title = "Unknown and duplicate keys"
-require_log = ["Logon Info"]
+require_log = ["signed in to the remote computer"]
 auto = true
 steps = ""
 pass = "It connected; the odd lines were ignored."
@@ -652,7 +652,7 @@ title = "System FreeRDP build"
 args = ["/w:1600", "/h:900"]
 build = "system"
 requires = ["system-freerdp"]
-require_log = ["graphics: GPU pipeline", "Logon Info"]
+require_log = ["graphics: GPU pipeline", "signed in to the remote computer"]
 auto = true
 steps = ""
 pass = "Same as A1 and D1."

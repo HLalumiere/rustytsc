@@ -401,8 +401,9 @@ fn last_lines(window: &str, n: usize) -> Vec<&str> {
     v
 }
 
-/// FreeRDP's line once the server has signed the session in.
-const SIGNED_IN: &str = "Logon Info";
+/// The session's line once the server has signed it in (our own, so it shows whatever
+/// FreeRDP's log levels are).
+const SIGNED_IN: &str = "signed in to the remote computer";
 
 /// Wait until the session has signed in and every line `case` requires is in `log` (then
 /// 3 s more, for late lines), the session ends, or `limit` passes. Returns how it ended,
@@ -773,6 +774,16 @@ fn run_group(ctx: &Ctx, unit: &cases::Unit, todo: &[(usize, &Case)], done: &mut 
                 pass: case.pass.trim().into(),
                 progress: format!("{n}/{}", ctx.total),
                 button: button.into(),
+            });
+        } else if case.auto {
+            let steps = if case.steps.trim().is_empty() { "Nothing to do: the runner checks the log." } else { case.steps.trim() };
+            r.tell(&ToSession::Case {
+                id: case.id.clone(),
+                title: format!("{} (automatic)", case.title),
+                steps: steps.into(),
+                pass: case.pass.trim().into(),
+                progress: format!("{n}/{}", ctx.total),
+                button: String::new(),
             });
         } else {
             r.tell(&ToSession::Hide);

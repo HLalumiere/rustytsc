@@ -222,6 +222,8 @@ pub struct App {
     pub(super) pending_acks: Vec<u32>,
     /// The live test runner's panel (inert unless the runner started us).
     test: testpanel::TestPanel,
+    /// "signed in" was printed (once per session).
+    signed_in_said: bool,
     /// Fallback for [`pending_acks`](Self::pending_acks) when no window draws.
     ack_timer: Option<smithay_client_toolkit::reexports::calloop::RegistrationToken>,
 }
@@ -315,6 +317,7 @@ impl App {
             pending_acks: Vec::new(),
             ack_timer: None,
             test: testpanel::TestPanel::default(),
+            signed_in_said: false,
         })
     }
 
@@ -351,6 +354,11 @@ impl App {
     pub fn on_event(&mut self, ev: Event, qh: &QueueHandle<Self>) {
         match ev {
             Event::Connected(w, h) => {
+                // Authenticated and connected. The live test runner waits for this line.
+                if !self.signed_in_said {
+                    self.signed_in_said = true;
+                    eprintln!("signed in to the remote computer");
+                }
                 self.shared.desktop().reset(w, h);
                 self.create_window(qh);
             }
