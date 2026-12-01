@@ -57,6 +57,9 @@ pub enum InputEvent {
     Wheel { delta: i16, horizontal: bool },
     /// Window gained focus. Lock-key state: bit0 scroll, bit1 num, bit2 caps, bit3 kana.
     FocusIn { toggle_states: u16 },
+    /// The local lock-key state changed while focused: set the server's to match (same
+    /// bits as [`InputEvent::FocusIn`]).
+    SyncLocks { toggle_states: u16 },
 }
 
 enum Command {
@@ -557,6 +560,9 @@ unsafe fn send_input(ctx: *mut sys::rdpContext, ev: InputEvent) {
         }
         InputEvent::FocusIn { toggle_states } => {
             sys::freerdp_input_send_focus_in_event(input, toggle_states);
+        }
+        InputEvent::SyncLocks { toggle_states } => {
+            sys::freerdp_input_send_synchronize_event(input, u32::from(toggle_states));
         }
     }
 }

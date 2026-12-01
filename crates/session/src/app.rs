@@ -197,6 +197,8 @@ pub struct App {
     swallowed: HashSet<u32>,
     /// Send the lock-key state with the next modifiers event (after keyboard enter).
     sync_locks: bool,
+    /// The lock state the server was last told (num, caps), while we have keyboard focus.
+    locks_sent: Option<(bool, bool)>,
     conn: Connection,
     /// The shape the server wants; applied whenever the pointer enters the window.
     cursor: CursorShape,
@@ -303,6 +305,7 @@ impl App {
             pressed: HashSet::new(),
             swallowed: HashSet::new(),
             sync_locks: false,
+            locks_sent: None,
             conn: conn.clone(),
             cursor: CursorShape::Default,
             pointer_serial: None,
@@ -1049,6 +1052,7 @@ impl KeyboardHandler for App {
             self.send(InputEvent::Key { scancode: sc, down: false, repeat: false });
         }
         self.swallowed.clear();
+        self.locks_sent = None;
         // Relative mode needs the keyboard too (Ctrl+Alt+M is how it ends).
         if self.rel.active() {
             self.release_pointer();
@@ -1068,12 +1072,22 @@ impl KeyboardHandler for App {
         self.key(ev.raw_code, None, false, false);
     }
 
-    /// Remember modifiers for shortcuts; after focus-in, sync Num/Caps Lock to the server.
+    /// Remember modifiers for shortcuts, and keep the server's Num/Caps Lock in step:
+    /// sent with the focus-in after keyboard enter, and again whenever the local state
+    /// changes while focused. A compositor may learn the real lock state only after
+    /// focus comes back (WSLg: Windows handles the lock keys while another app has
+    /// focus, then corrects the compositor), and the first modifiers event after enter
+    /// then carries a stale state.
     fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, m: Modifiers, _: u32) {
         self.mods = m;
+        let locks = (m.num_lock, m.caps_lock);
+        let toggle_states = (m.num_lock as u16) << 1 | (m.caps_lock as u16) << 2;
         if std::mem::take(&mut self.sync_locks) {
-            let toggle_states = (m.num_lock as u16) << 1 | (m.caps_lock as u16) << 2;
             self.send(InputEvent::FocusIn { toggle_states });
+            self.locks_sent = Some(locks);
+        } else if self.locks_sent.is_some_and(|sent| sent != locks) {
+            self.send(InputEvent::SyncLocks { toggle_states });
+            self.locks_sent = Some(locks);
         }
     }
 }
