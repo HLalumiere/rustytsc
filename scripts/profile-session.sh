@@ -35,7 +35,7 @@ scenarios=(
     "scroll|Scroll a long web page or document up and down continuously."
 )
 
-# utime+stime ticks of every thread: "tid comm ticks" per line.
+# User and kernel ticks of every thread: "tid comm user kernel" per line.
 ticks() {
     for t in /proc/"$1"/task/*; do
         [ -r "$t/stat" ] || continue
@@ -44,7 +44,9 @@ ticks() {
         s=$(cat "$t/stat" 2>/dev/null) || continue
         rest=${s##*) }
         set -- $rest
-        printf "%s %s %s\n" "${t##*/}" "$(cat "$t/comm")" "$((${12} + ${13}))"
+        local comm
+        comm=$(cat "$t/comm")
+        printf "%s %s %s %s\n" "${t##*/}" "${comm// /_}" "${12}" "${13}"
     done
 }
 
@@ -79,9 +81,12 @@ for s in "${scenarios[@]}"; do
     after=$(ticks "$pid")
     printf "\a  done recording %s\n" "$name"
     {
-        echo "== $name: CPU per thread over ${secs} s (100% = one core)"
+        echo "== $name: CPU per thread over ${secs} s (100% = one core; user + kernel)"
         join <(echo "$before" | sort) <(echo "$after" | sort) |
-            awk -v hz="$hz" -v secs="$secs" '{ d = $5 - $3; total += d; if (d > 0) printf "  %-20s %5.1f%%\n", $2, 100 * d / hz / secs } END { printf "  %-20s %5.1f%%\n", "total", 100 * total / hz / secs }'
+            awk -v hz="$hz" -v secs="$secs" 'function pc(t) { return 100 * t / hz / secs }
+                { du = $6 - $3; dk = $7 - $4; tu += du; tk += dk
+                  if (du + dk > 0) printf "  %-20s %5.1f%%  (%.1f + %.1f)\n", $2, pc(du + dk), pc(du), pc(dk) }
+                END { printf "  %-20s %5.1f%%  (%.1f + %.1f)\n", "total", pc(tu + tk), pc(tu), pc(tk) }'
         echo "== by library"
         "$perf" report -i "$data/$name.data" --stdio -q --sort dso 2>/dev/null | head -15
         echo "== by function"

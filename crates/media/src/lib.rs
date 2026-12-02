@@ -284,13 +284,7 @@ impl H264Decoder {
         // Plus a little: the combine may read a byte past the last row.
         self.u.resize(cs * ch + 16, 0);
         self.v.resize(cs * ch + 16, 0);
-        for y in 0..ch {
-            let row = &uv[y * stride..y * stride + 2 * cw];
-            for (x, pair) in row.chunks_exact(2).enumerate() {
-                self.u[y * cs + x] = pair[0];
-                self.v[y * cs + x] = pair[1];
-            }
-        }
+        split_nv12(uv, stride, cw, ch, &mut self.u, &mut self.v, cs);
         Ok(Picture {
             width: w as u32,
             height: h as u32,
@@ -314,6 +308,47 @@ impl Drop for H264Decoder {
     }
 }
 
+/// Split NV12's interleaved chroma (`ch` rows of `cw` U,V pairs, `stride` apart) into
+/// separate U and V planes (rows `cs` apart). This runs twice per AVC444 frame: the
+/// byte-indexed loop it replaced was about 7% of the decode thread's time during
+/// fullscreen video. On x86-64, SSE2 (always present) splits 16 pairs at a time.
+fn split_nv12(uv: &[u8], stride: usize, cw: usize, ch: usize, u: &mut [u8], v: &mut [u8], cs: usize) {
+    for y in 0..ch {
+        let row = &uv[y * stride..y * stride + 2 * cw];
+        let (us, vs) = (&mut u[y * cs..y * cs + cw], &mut v[y * cs..y * cs + cw]);
+        #[cfg(target_arch = "x86_64")]
+        let done = split_row_sse2(row, us, vs);
+        #[cfg(not(target_arch = "x86_64"))]
+        let done = 0;
+        for ((pair, a), b) in row[2 * done..].chunks_exact(2).zip(us[done..].iter_mut()).zip(vs[done..].iter_mut()) {
+            *a = pair[0];
+            *b = pair[1];
+        }
+    }
+}
+
+/// Split whole blocks of 16 U,V pairs of `row` into `u` and `v`; returns the pairs done.
+#[cfg(target_arch = "x86_64")]
+fn split_row_sse2(row: &[u8], u: &mut [u8], v: &mut [u8]) -> usize {
+    use std::arch::x86_64::*;
+    let blocks = (row.len() / 32).min(u.len() / 16).min(v.len() / 16);
+    // Safety: SSE2 is part of x86-64. Every load reads row[32·i .. 32·i + 32] and every
+    // store writes u or v[16·i .. 16·i + 16], inside the slices for i < blocks.
+    unsafe {
+        let low = _mm_set1_epi16(0x00FF);
+        for i in 0..blocks {
+            let a = _mm_loadu_si128(row.as_ptr().add(32 * i).cast());
+            let b = _mm_loadu_si128(row.as_ptr().add(32 * i + 16).cast());
+            // Each 16-bit lane is one pair: U in the low byte, V in the high byte.
+            let us = _mm_packus_epi16(_mm_and_si128(a, low), _mm_and_si128(b, low));
+            let vs = _mm_packus_epi16(_mm_srli_epi16(a, 8), _mm_srli_epi16(b, 8));
+            _mm_storeu_si128(u.as_mut_ptr().add(16 * i).cast(), us);
+            _mm_storeu_si128(v.as_mut_ptr().add(16 * i).cast(), vs);
+        }
+    }
+    blocks * 16
+}
+
 /// libavcodec's message for error `rc`.
 fn error(rc: i32) -> String {
     let mut buf = [0 as std::ffi::c_char; 128];
@@ -334,6 +369,49 @@ mod tests {
         // Not a valid stream: either an error or no picture, never a panic.
         let r = d.decode(&[0, 0, 0, 1, 0x65, 0xFF, 0x00, 0x12]);
         assert!(!matches!(r, Ok(Some(_))));
+    }
+
+    /// The byte-indexed split this replaced, kept as the reference.
+    fn split_reference(uv: &[u8], stride: usize, cw: usize, ch: usize, u: &mut [u8], v: &mut [u8], cs: usize) {
+        for y in 0..ch {
+            let row = &uv[y * stride..y * stride + 2 * cw];
+            for (x, pair) in row.chunks_exact(2).enumerate() {
+                u[y * cs + x] = pair[0];
+                v[y * cs + x] = pair[1];
+            }
+        }
+    }
+
+    #[test]
+    fn nv12_split_matches_the_reference() {
+        // Odd sizes, padding in both strides.
+        let (cw, ch, stride, cs) = (37, 5, 80, 41);
+        let uv: Vec<u8> = (0..stride * ch).map(|i| (i * 7 + 3) as u8).collect();
+        let (mut u1, mut v1) = (vec![0xAA; cs * ch], vec![0xAA; cs * ch]);
+        let (mut u2, mut v2) = (u1.clone(), v1.clone());
+        split_nv12(&uv, stride, cw, ch, &mut u1, &mut v1, cs);
+        split_reference(&uv, stride, cw, ch, &mut u2, &mut v2, cs);
+        assert_eq!((u1, v1), (u2, v2));
+    }
+
+    /// `cargo test --release -p media split_speed -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn split_speed() {
+        let (cw, ch) = (800, 450); // a 1600×900 picture
+        let (stride, cs) = (2 * cw + 64, cw + 48);
+        let uv = vec![7u8; stride * ch];
+        let (mut u, mut v) = (vec![0; cs * ch], vec![0; cs * ch]);
+        let time = |f: &mut dyn FnMut()| {
+            let t = std::time::Instant::now();
+            for _ in 0..500 {
+                f();
+            }
+            t.elapsed().as_secs_f64() * 1e3 / 500.0
+        };
+        let new = time(&mut || { split_nv12(std::hint::black_box(&uv), stride, cw, ch, &mut u, &mut v, cs); std::hint::black_box((&u, &v)); });
+        let old = time(&mut || { split_reference(std::hint::black_box(&uv), stride, cw, ch, &mut u, &mut v, cs); std::hint::black_box((&u, &v)); });
+        println!("split of a 1600x900 picture: {new:.3} ms (was {old:.3} ms)");
     }
 
     #[test]
