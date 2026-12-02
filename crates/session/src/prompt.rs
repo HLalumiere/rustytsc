@@ -25,29 +25,69 @@ pub fn clean(s: &str, multiline: bool) -> String {
 
 /// Read one line from `/dev/tty`. With `echo` false the typed text isn't shown (for
 /// passwords). `None` without a terminal, on read errors, or for an empty answer.
+/// A line that isn't valid UTF-8 (a character half erased) is asked again.
 pub fn line(label: &str, echo: bool) -> Option<String> {
+    use std::os::fd::AsRawFd;
     let tty = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").ok()?;
-    let stty = |arg: &str| {
-        if let Ok(t) = tty.try_clone() {
-            let _ = std::process::Command::new("stty").arg(arg).stdin(t).status();
-        }
-    };
     let mut out = tty.try_clone().ok()?;
-    write!(out, "{label}").ok()?;
-    out.flush().ok()?;
-    if !echo {
-        stty("-echo");
+    let mut reader = std::io::BufReader::new(tty.try_clone().ok()?);
+    loop {
+        write!(out, "{label}").ok()?;
+        out.flush().ok()?;
+        let mode = TtyMode::set(tty.as_raw_fd(), echo);
+        let mut buf = Vec::new();
+        let res = reader.read_until(b'\n', &mut buf);
+        drop(mode);
+        if !echo {
+            let _ = writeln!(out);
+        }
+        if !matches!(res, Ok(n) if n > 0) {
+            buf.zeroize();
+            return None;
+        }
+        match String::from_utf8(buf) {
+            Ok(mut s) => {
+                let value = s.trim_end_matches(['\r', '\n']).to_string();
+                s.zeroize(); // may be a password
+                return (!value.is_empty()).then_some(value);
+            }
+            Err(e) => {
+                e.into_bytes().zeroize();
+                let _ = writeln!(out, "That wasn't valid text (part of a character left after erasing?). Type it again.");
+            }
+        }
     }
-    let mut buf = String::new();
-    let res = std::io::BufReader::new(tty.try_clone().ok()?).read_line(&mut buf);
-    if !echo {
-        stty("echo");
-        let _ = writeln!(out);
+}
+
+/// Terminal settings for one prompt: IUTF8 on, so the line editor's Backspace erases a
+/// whole UTF-8 character rather than one byte of it (terminals under WSL start with it
+/// off), and echo off for passwords. Puts back what was there when dropped.
+struct TtyMode {
+    fd: std::os::fd::RawFd,
+    saved: libc::termios,
+}
+
+impl TtyMode {
+    fn set(fd: std::os::fd::RawFd, echo: bool) -> Option<Self> {
+        // Safety: termios is plain data, filled by tcgetattr before use.
+        let mut t: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(fd, &mut t) } != 0 {
+            return None;
+        }
+        let saved = t;
+        t.c_iflag |= libc::IUTF8;
+        if !echo {
+            t.c_lflag &= !libc::ECHO;
+        }
+        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &t) };
+        Some(Self { fd, saved })
     }
-    let value = buf.trim_end_matches(['\r', '\n']).to_string();
-    buf.zeroize(); // may be a password
-    res.ok()?;
-    (!value.is_empty()).then_some(value)
+}
+
+impl Drop for TtyMode {
+    fn drop(&mut self) {
+        unsafe { libc::tcsetattr(self.fd, libc::TCSANOW, &self.saved) };
+    }
 }
 
 /// Show `text` on the terminal the prompts use, so it stays with its question even when

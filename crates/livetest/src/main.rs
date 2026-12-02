@@ -150,25 +150,47 @@ fn tty() -> Result<std::fs::File, String> {
 
 /// Ask a question; `echo` false hides the answer (passwords). Anything typed before the
 /// question showed (a stray Enter while a session ran) is dropped first.
+/// While it reads, IUTF8 is on so Backspace erases a whole UTF-8 character (terminals
+/// under WSL start with it off and would erase one byte of an accented letter); a line
+/// that still isn't valid UTF-8 is asked again.
 fn ask(label: &str, echo: bool) -> Result<String, String> {
+    use std::os::fd::AsRawFd;
     let mut t = tty()?;
-    {
-        use std::os::fd::AsRawFd;
-        unsafe { libc::tcflush(t.as_raw_fd(), libc::TCIFLUSH) };
+    let fd = t.as_raw_fd();
+    unsafe { libc::tcflush(fd, libc::TCIFLUSH) };
+    let mut reader = std::io::BufReader::new(tty()?);
+    loop {
+        let _ = write!(t, "{label}");
+        let _ = t.flush();
+        // Safety: termios is plain data, filled by tcgetattr before use; the saved
+        // settings are put back right after the read.
+        let mut saved: libc::termios = unsafe { std::mem::zeroed() };
+        let have = unsafe { libc::tcgetattr(fd, &mut saved) } == 0;
+        if have {
+            let mut m = saved;
+            m.c_iflag |= libc::IUTF8;
+            if !echo {
+                m.c_lflag &= !libc::ECHO;
+            }
+            unsafe { libc::tcsetattr(fd, libc::TCSANOW, &m) };
+        }
+        let mut bytes = Vec::new();
+        let r = reader.read_until(b'\n', &mut bytes);
+        if have {
+            unsafe { libc::tcsetattr(fd, libc::TCSANOW, &saved) };
+        }
+        if !echo {
+            let _ = writeln!(t);
+        }
+        r.map_err(|e| e.to_string())?;
+        match String::from_utf8(bytes) {
+            Ok(line) => return Ok(line.trim_end_matches(['\r', '\n']).to_string()),
+            Err(e) => {
+                zeroize::Zeroize::zeroize(&mut e.into_bytes());
+                let _ = writeln!(t, "That wasn't valid text (part of a character left after erasing?). Type it again.");
+            }
+        }
     }
-    let _ = write!(t, "{label}");
-    let _ = t.flush();
-    if !echo {
-        let _ = Command::new("stty").arg("-echo").stdin(tty()?).status();
-    }
-    let mut line = String::new();
-    let r = std::io::BufReader::new(tty()?).read_line(&mut line);
-    if !echo {
-        let _ = Command::new("stty").arg("echo").stdin(tty()?).status();
-        let _ = writeln!(t);
-    }
-    r.map_err(|e| e.to_string())?;
-    Ok(line.trim_end_matches(['\r', '\n']).to_string())
 }
 
 fn say(text: &str) {
