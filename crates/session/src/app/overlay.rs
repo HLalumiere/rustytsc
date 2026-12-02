@@ -96,6 +96,8 @@ pub struct Overlay {
     buffer: Option<Buffer>,
     timer: Option<RegistrationToken>,
     samples: Samples,
+    /// When the figures last went to the log (`RUSTYTSC_DEBUG=stats`).
+    logged: Option<Instant>,
 }
 
 impl Drop for Overlay {
@@ -175,7 +177,25 @@ impl App {
                 TimeoutAction::ToDuration(PERIOD)
             })
             .ok();
-        self.overlay = Some(Overlay { sub, surface, buffer: None, timer, samples: Samples::default() });
+        self.overlay = Some(Overlay { sub, surface, buffer: None, timer, samples: Samples::default(), logged: None });
+    }
+
+    /// With `RUSTYTSC_DEBUG=stats`, copy the overlay's figures to the log every
+    /// [`WINDOW`] while it is open, to compare runs afterwards (TCP and UDP, say).
+    fn log_stats(&mut self, lines: &[String]) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("RUSTYTSC_DEBUG").is_ok_and(|v| v.split(',').any(|p| p == "stats"))) {
+            return;
+        }
+        let Some(o) = self.overlay.as_mut() else { return };
+        let now = Instant::now();
+        if o.logged.is_some_and(|t| now.duration_since(t) < WINDOW) {
+            return;
+        }
+        o.logged = Some(now);
+        for l in lines {
+            eprintln!("stats: {l}");
+        }
     }
 
     /// The counters now.
@@ -253,6 +273,7 @@ impl App {
     /// rounded up to a whole number (the compositor scales it down if fractional).
     fn draw_overlay(&mut self) {
         let Some(lines) = self.overlay_lines() else { return };
+        self.log_stats(&lines);
         let bscale = self.win.as_ref().map_or(1.0, |w| w.scale.ceil().max(1.0));
         let Some(img) = ui::text_panel(&lines, bscale) else { return };
         let Self { pool, overlay, .. } = self;

@@ -61,7 +61,7 @@ Everything here was tested live against a Windows 11 host on WSLg, unless it say
   - `/l` lists the monitor IDs.
 - **Windowed multi-monitor:** one remote monitor at a time, switched with Ctrl+Alt+PgUp/PgDn.
 - **Monitor hotplug:** plugging in, removing or changing a monitor updates the remote layout live.
-- **Statistics overlay (Ctrl+Alt+F12):** renderer, codec, decode path, queued frames, update and present rates, bitrate, round-trip time, audio (format, buffer, drift, underruns), desktop and window size.
+- **Statistics overlay (Ctrl+Alt+F12):** renderer, codec, decode path, queued frames, update and present rates, bitrate, round-trip time, transport (TCP or TCP + UDP), audio (format, buffer, drift, underruns), desktop and window size.
 
 ### Rendering
 - **GPU presentation** through EGL/GLES, with one context shared by every window. There is a CPU (shm) fallback.
@@ -88,6 +88,7 @@ Everything here was tested live against a Windows 11 host on WSLg, unless it say
   - `/allow:` keeps the ones you choose;
   - `--trust-file` applies a file you wrote yourself.
 - **Signed `.rdp` files** (`rdpsign.exe`) are checked as mstsc checks them: the summary names the publisher when the signature holds and the certificate chains to an authority this machine trusts, and says so when it doesn't. A file changed after signing, or with a secure setting outside its signature, is refused (`--trust-file` overrides). Redirections still need `/allow:`, as mstsc still asks.
+- **Reliable UDP transport** (MS-RDPEUDP, through FreeRDP's client, still marked experimental there): when the server offers it, the graphics, audio and other dynamic channels move to a UDP tunnel next to the TCP connection, as with mstsc. Not through a gateway or proxy; lossy UDP isn't implemented. `--tcp-only` keeps everything on TCP.
 - **Admin and credential modes:** `/admin`, `/restrictedAdmin` and `/remoteGuard`.
 - **Passwords** are asked in the terminal for now, and wiped from memory after use.
 
@@ -165,6 +166,7 @@ Credentials and certificate questions are asked in the terminal for now.
 | `/allow:clipboard,drives,...` | Keep these redirections from an untrusted file: `clipboard`, `printers`, `drives`, `smartcards`, `webauthn`, `ports`, `pos`, `pnp`, `usb`, `cameras`, `microphone`, `location` |
 | `/audio-latency:<ms>` | Remote audio buffer target, 20 to 1000 ms (default 150): larger rides out a jittery network, smaller lowers the delay |
 | `--trust-file` | Apply the file's redirections as written (only for files you made) |
+| `--tcp-only` | Decline the server's reliable UDP tunnel and keep everything on TCP |
 | `/?`, `/help` | Show the usage |
 
 ### Environment variables
@@ -173,6 +175,7 @@ Credentials and certificate questions are asked in the terminal for now.
 | `RUSTYTSC_RENDERER=shm` | Draw on the CPU instead of the GPU (FreeRDP's own drawing) |
 | `RUSTYTSC_AUDIO=freerdp` | Play remote audio through FreeRDP's own PulseAudio backend instead of ours (to compare) |
 | `RUSTYTSC_DEBUG=clip` | Log what the clipboard does: the formats each side offers, paste requests, and the data that arrives |
+| `RUSTYTSC_DEBUG=stats` | While the statistics overlay is open, copy its figures to the log every 5 s (`scripts/compare-transport.sh` uses it to compare UDP with TCP) |
 | `RUSTYTSC_DECODER=software\|cuda\|vaapi` | Choose the H.264 decoder (default: the first of NVDEC, VA-API and software that works) |
 | `WLOG_LEVEL`, `WLOG_FILTER` | FreeRDP's log level and filter, e.g. `WLOG_FILTER=com.freerdp.channels.drdynvc.client:DEBUG` |
 | `RUSTYTSC_CREDENTIALS_FD` | Used by the live test runner: the first sign-in reads the account and password from this file descriptor |
