@@ -1,0 +1,169 @@
+{
+  "stamp": "2026-12-02_184009",
+  "utc_offset": "-05:00",
+  "commit": "1808926",
+  "capabilities": [
+    [
+      "gpu",
+      true,
+      "EGL/GLES on D3D12 (NVIDIA GeForce RTX 4070 Ti)"
+    ],
+    [
+      "decode-cuda",
+      true,
+      "GPU (NVDEC/CUDA)"
+    ],
+    [
+      "decode-vaapi",
+      false,
+      "GPU (VA-API): no device (Generic error in an external library)"
+    ],
+    [
+      "shortcut-inhibit",
+      false,
+      "the compositor lacks zwp_keyboard_shortcuts_inhibit_manager_v1"
+    ],
+    [
+      "pointer-lock",
+      false,
+      "WSLg accepts pointer locks but never applies them"
+    ],
+    [
+      "fractional-scale",
+      false,
+      "the compositor lacks wp_fractional_scale_manager_v1"
+    ],
+    [
+      "monitors",
+      true,
+      "3 monitor(s)"
+    ],
+    [
+      "bare-metal",
+      false,
+      "running under WSL (WSLg)"
+    ],
+    [
+      "gpu-decode",
+      true,
+      "NVDEC or VA-API"
+    ],
+    [
+      "release-build",
+      true,
+      "built"
+    ],
+    [
+      "system-freerdp",
+      true,
+      "the --features system build is there"
+    ],
+    [
+      "gateway",
+      false,
+      "no gateway entered"
+    ],
+    [
+      "monitors2",
+      true,
+      "2 monitor(s) selected"
+    ],
+    [
+      "monitors3",
+      false,
+      "2 monitor(s) selected"
+    ],
+    [
+      "printers",
+      true,
+      "1 CUPS printer(s)"
+    ],
+    [
+      "not-built",
+      false,
+      "not built yet"
+    ]
+  ],
+  "monitors": [
+    "0: 2560x1440 at 640,0 (logical 2560x1440, scale 1.00) primary rdp-0",
+    "1: 1920x1080 at 3200,174 (logical 1920x1080, scale 1.00) rdp-4"
+  ],
+  "results": [
+    {
+      "id": "G1",
+      "area": "audio",
+      "title": "Audio playback quality",
+      "session": "main",
+      "status": "fail",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"Loaded rustytsc backend for rdpsnd\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"audio: \"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log lacks \"Loaded pulse backend for rdpsnd\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 79,
+      "cpu_percent": null
+    },
+    {
+      "id": "G9",
+      "area": "audio",
+      "title": "Sound device released when quiet",
+      "session": "main",
+      "status": "fail",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"audio: sound device released after 600 ms of silence\"",
+          "ok": false,
+          "detail": "not found"
+        },
+        {
+          "name": "log has \"audio: sound device reopened\"",
+          "ok": false,
+          "detail": "not found"
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 30,
+      "cpu_percent": null
+    }
+  ]
+}

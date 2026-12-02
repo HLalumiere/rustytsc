@@ -7,7 +7,8 @@
 # yourself), waits for the sign-in, then runs each scenario on a timer (10 s to set it up,
 # then 15 s recorded): CPU per thread (from /proc) and a perf profile (user space, all threads).
 # Results go to local/profile/<stamp>/ (not committed): one report per scenario and the
-# session's log. PERF= picks the perf binary.
+# session's log. PERF= picks the perf binary; RUSTYTSC_DEBUG adds log topics to the
+# stats one the script sets.
 # The perf data itself is kept in ~/.cache/rustytsc/profile/<stamp>/.
 set -u
 cd "$(dirname "$0")/.."
@@ -51,7 +52,7 @@ ticks() {
 }
 
 echo "Results: $out"
-RUSTYTSC_DEBUG=stats "$bin" "$file" --trust-file "$@" >"$out/session.log" 2>&1 &
+RUSTYTSC_DEBUG=${RUSTYTSC_DEBUG:+$RUSTYTSC_DEBUG,}stats "$bin" "$file" --trust-file "$@" >"$out/session.log" 2>&1 &
 pid=$!
 echo "Sign in when asked (the session's own prompts)."
 until grep -q "signed in to the remote computer" "$out/session.log" 2>/dev/null; do

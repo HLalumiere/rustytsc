@@ -121,13 +121,6 @@ fn audio_line(a: &audio::Stats) -> String {
     }
     let (rate, ch) = (a.rate.load(Relaxed), a.channels.load(Relaxed));
     let overflows = a.overflows.load(Relaxed);
-    if a.idle.load(Relaxed) {
-        return format!(
-            "quiet, sound device released after {} ms of silence; {} underrun(s)",
-            audio::idle_after_ms(a.target_ms.load(Relaxed)),
-            a.underruns.load(Relaxed)
-        );
-    }
     format!(
         "{:.1} kHz {}, buffer {} of {} ms + {} ms device, drift {:+.2}%, {} underrun(s){}",
         f64::from(rate) / 1000.0,
@@ -305,20 +298,6 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn audio_line_says_when_the_device_is_released() {
-        use std::sync::atomic::Ordering::Relaxed;
-        let a = audio::Stats::default();
-        assert_eq!(audio_line(&a), "not playing");
-        a.open.store(true, Relaxed);
-        a.rate.store(44_100, Relaxed);
-        a.channels.store(2, Relaxed);
-        a.target_ms.store(150, Relaxed);
-        assert!(audio_line(&a).starts_with("44.1 kHz stereo, buffer 0 of 150 ms"), "{}", audio_line(&a));
-        a.idle.store(true, Relaxed);
-        assert_eq!(audio_line(&a), "quiet, sound device released after 600 ms of silence; 0 underrun(s)");
-    }
 
     /// A sample `secs` after `t0` with every counter at `n`.
     fn at(t0: Instant, secs: u64, n: u64) -> Sample {

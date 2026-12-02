@@ -94,7 +94,8 @@ Everything here was tested live against a Windows 11 host on WSLg, unless it say
 
 ### Redirection
 - **Clipboard** in both directions: text, files (through FreeRDP's FUSE-backed helper: remote files appear in local file managers and copy on demand; local files are served to the server as it reads them), HTML (Windows' "HTML Format" ↔ `text/html`), RTF (↔ `text/rtf`) and images (PNG, and Windows bitmaps converted to and from PNG). The host's "Restrict clipboard transfer" policies decide which of these the server lets through.
-- **Audio playback**, on by default as in mstsc, through our own player: a jitter buffer (150 ms by default, `/audio-latency`), clock-drift correction of at most ±0.5%, fades instead of clicks when the buffer runs dry, and the server's volume. It plays through PulseAudio (WSLg, or PipeWire's PulseAudio service). The statistics overlay shows its format, buffer, drift and underruns. After four buffer lengths of silence (600 ms by default) the player lets go of the sound device and takes it back when sound returns. An idle sound server can then suspend its output, which also clears the delay WSLg's audio to Windows builds up over time.
+- **Audio playback**, on by default as in mstsc, through our own player: a jitter buffer (150 ms by default, `/audio-latency`), clock-drift correction of at most ±0.5%, fades instead of clicks when the buffer runs dry, and the server's volume. It plays through PulseAudio (WSLg, or PipeWire's PulseAudio service). The output delay told to the server, which times video by it, is the median of the last 10 s, so short swings don't throw the picture out of step. The statistics overlay shows its format, buffer, drift and underruns.
+  - **On WSLg, don't use an audio enhancer's virtual device as Windows' default output** (FxSound and the like): WSLg's sound then reaches Windows with a delay that swings between 100 and 500 ms and can keep growing, and sound and picture drift apart. With the real device as the default, the delay holds at 50 to 80 ms. Restart WSL (`wsl --shutdown`) after switching.
 - **Microphone** (`audiocapturemode:i:1`; from an untrusted file only with `/allow:microphone`), through FreeRDP's audin channel and PulseAudio; the server picks the format (AAC on Windows 11).
 - **Drives** (`drivestoredirect`; from an untrusted file only with `/allow:drives`), in Linux terms: `*` shares your home folder and removable media as they appear (never `/`), Windows drive letters are skipped, and a Linux folder (`/data` or `name(/data)`) is shared if it exists. The session prints what it shares.
 - **Printers** (`redirectprinters`; from an untrusted file only with `/allow:printers`): every local CUPS printer shows on the remote, the default one marked, through FreeRDP's printer channel. On WSL, `sudo apt-get install cups printer-driver-cups-pdf` gives a PDF printer that writes to `~/PDF`.
@@ -102,7 +103,7 @@ Everything here was tested live against a Windows 11 host on WSLg, unless it say
 ### Files and testing
 - **`.rdp` files:** reads and writes standard files (UTF-16 or UTF-8) and keeps settings it doesn't know.
 - **mstsc-compatible command line** (see below).
-- **Live test suite:** `bash tests/live/run.sh` runs 69 cases against a real host in 29 groups, one connection each ([docs/LIVE-TEST-GROUPS.md](docs/LIVE-TEST-GROUPS.md) walks through them). Cases that need you show in a panel inside the session window, with Done and verdict buttons; 24 are judged automatically from the log. It skips, with the reason, what the machine can't do, and commits the results without host or account details.
+- **Live test suite:** `bash tests/live/run.sh` runs 68 cases against a real host in 29 groups, one connection each ([docs/LIVE-TEST-GROUPS.md](docs/LIVE-TEST-GROUPS.md) walks through them). Cases that need you show in a panel inside the session window, with Done and verdict buttons; 24 are judged automatically from the log. It skips, with the reason, what the machine can't do, and commits the results without host or account details.
 
 ## Features: to do
 
@@ -175,7 +176,6 @@ Credentials and certificate questions are asked in the terminal for now.
 | `RUSTYTSC_RENDERER=shm` | Draw on the CPU instead of the GPU (FreeRDP's own drawing) |
 | `RUSTYTSC_AUDIO=freerdp` | Play remote audio through FreeRDP's own PulseAudio backend instead of ours (to compare) |
 | `RUSTYTSC_DEBUG=clip` | Log what the clipboard does: the formats each side offers, paste requests, and the data that arrives |
-| `RUSTYTSC_DEBUG=audio` | Log when the audio player releases the sound device after a silence, and when it takes it back |
 | `RUSTYTSC_DEBUG=stats` | While the statistics overlay is open, copy its figures to the log every 5 s (`scripts/compare-transport.sh` uses it to compare UDP with TCP) |
 | `RUSTYTSC_DECODER=software\|cuda\|vaapi` | Choose the H.264 decoder (default: the first of NVDEC, VA-API and software that works) |
 | `WLOG_LEVEL`, `WLOG_FILTER` | FreeRDP's log level and filter, e.g. `WLOG_FILTER=com.freerdp.channels.drdynvc.client:DEBUG` |
