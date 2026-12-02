@@ -43,7 +43,7 @@ impl Secrets {
             s.add(d, "<domain>");
         }
         // Longest first, so `DOMAIN\user` goes before `user`.
-        s.pairs.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        s.pairs.sort_by_key(|p| std::cmp::Reverse(p.0.len()));
         s
     }
 
@@ -55,7 +55,7 @@ impl Secrets {
                 self.add(&a.ip().to_string(), "<host>");
             }
         }
-        self.pairs.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        self.pairs.sort_by_key(|p| std::cmp::Reverse(p.0.len()));
         self
     }
 

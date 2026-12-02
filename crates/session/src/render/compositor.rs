@@ -221,7 +221,7 @@ impl Compositor {
             );
         }
         gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
-        let (program, origin, size_loc, filter_loc) = (y.program, y.origin.clone(), y.size_loc.clone(), y.filter.clone());
+        let (program, origin, size_loc, filter_loc) = (y.program, y.origin, y.size_loc, y.filter);
         self.bind_draw(gl, dst);
         gl.viewport(r.x, r.y, r.width, r.height);
         gl.use_program(Some(program));
@@ -467,7 +467,7 @@ mod tests {
             if (avg - c).abs() < 30.0 { c } else { avg }
         };
         let (yy, mut u, mut v) = (at(0, x, y), at(1, x, y), at(2, x, y));
-        if x % 2 == 0 && y % 2 == 0 && x + 1 < w && y + 1 < h {
+        if x.is_multiple_of(2) && y.is_multiple_of(2) && x + 1 < w && y + 1 < h {
             u = unfilter(1, u);
             v = unfilter(2, v);
         }

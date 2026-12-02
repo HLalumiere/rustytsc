@@ -64,8 +64,9 @@ unsafe extern "C" fn provider(name: *const c_char, subsystem: *const c_char, ty:
     let is = |p: *const c_char, s: &CStr| !p.is_null() && CStr::from_ptr(p) == s;
     if is(name, c"rdpsnd") && is(subsystem, DEVICE) {
         // FreeRDP casts the generic entry back to the rdpsnd device entry type.
-        let entry: unsafe extern "C" fn(sys::PFREERDP_RDPSND_DEVICE_ENTRY_POINTS) -> u32 = device_entry;
-        return std::mem::transmute::<_, sys::PVIRTUALCHANNELENTRY>(Some(entry));
+        type DeviceEntry = unsafe extern "C" fn(sys::PFREERDP_RDPSND_DEVICE_ENTRY_POINTS) -> u32;
+        let entry: DeviceEntry = device_entry;
+        return std::mem::transmute::<Option<DeviceEntry>, sys::PVIRTUALCHANNELENTRY>(Some(entry));
     }
     sys::freerdp_channels_load_static_addin_entry(name, subsystem, ty, flags)
 }

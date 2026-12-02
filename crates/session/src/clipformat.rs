@@ -148,11 +148,13 @@ pub fn remote_formats(list: &[(u32, Option<&str>)]) -> Vec<Remote> {
     out
 }
 
+/// Turns local data into what the server asked for (`None`: it can't be converted).
+pub type Convert = fn(&[u8]) -> Option<Vec<u8>>;
+
 /// What the server asks for when it pastes our format `id`: the kind to read locally
 /// and how to convert it. `None` for formats we didn't offer.
-pub fn local_request(id: u32) -> Option<(Kind, fn(&[u8]) -> Option<Vec<u8>>)> {
+pub fn local_request(id: u32) -> Option<(Kind, Convert)> {
     use freerdp::{CF_OEMTEXT, CF_TEXT, CF_UNICODETEXT};
-    type Convert = fn(&[u8]) -> Option<Vec<u8>>;
     fn unicode(b: &[u8]) -> Option<Vec<u8>> {
         Some(crate::cliptext::to_unicode_text(&String::from_utf8_lossy(b)))
     }

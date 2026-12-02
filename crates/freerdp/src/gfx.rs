@@ -879,7 +879,7 @@ fn yuv_layout(w: u32, h: u32) -> (usize, usize) {
 
 /// Bytes per pixel of a FreeRDP pixel format (FreeRDPGetBytesPerPixel, an inline).
 fn bytes_per_pixel(format: u32) -> u32 {
-    (((format >> 24) & 0x3F) + 7) / 8
+    ((format >> 24) & 0x3F).div_ceil(8)
 }
 
 /// A C array as a slice (empty for null or zero).

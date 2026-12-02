@@ -302,10 +302,8 @@ pub fn test_panel(look: &PanelLook<'_>, scale: f64) -> Option<(Image, Vec<PanelR
     let hint = if look.waiting { "Waiting for the runner…" } else { "Ctrl+Alt+F11 moves or hides this panel" };
 
     // Buttons: the verdicts once the checks are in, else the case's own.
-    let buttons: Vec<(PanelButton, String)> = if look.waiting {
-        Vec::new()
-    } else if look.button.is_empty() && look.checks.is_none() {
-        Vec::new() // an automatic case: nothing to click
+    let buttons: Vec<(PanelButton, String)> = if look.waiting || (look.button.is_empty() && look.checks.is_none()) {
+        Vec::new() // waiting, or an automatic case: nothing to click
     } else if look.checks.is_some() {
         [PanelButton::Pass, PanelButton::Fail, PanelButton::Skip, PanelButton::Retry].into_iter().map(|b| (b, b.label().to_string())).collect()
     } else {
