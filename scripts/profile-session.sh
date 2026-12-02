@@ -8,6 +8,7 @@
 # then 15 s recorded): CPU per thread (from /proc) and a perf profile (user space, all threads).
 # Results go to local/profile/<stamp>/ (not committed): one report per scenario and the
 # session's log. PERF= picks the perf binary.
+# The perf data itself is kept in ~/.cache/rustytsc/profile/<stamp>/.
 set -u
 cd "$(dirname "$0")/.."
 file=${1:?usage: scripts/profile-session.sh FILE.rdp [switches]}
@@ -16,10 +17,14 @@ bin=${RUSTYTSC_BIN:-$HOME/.cache/rustytsc/target/release/rustytsc-session}
 perf=${PERF:-$(ls /usr/lib/linux-tools/*/perf 2>/dev/null | tail -1)}
 [ -x "$bin" ] || { echo "no release build at $bin (scripts/cargo.sh build --release -p rustytsc-session)"; exit 1; }
 [ -x "$perf" ] || { echo "no perf (sudo apt-get install linux-tools-generic, or set PERF=)"; exit 1; }
-out=local/profile/$(date +%Y-%m-%d_%H%M%S)
-mkdir -p "$out"
-secs=15
-lead=10
+stamp=$(date +%Y-%m-%d_%H%M%S)
+out=local/profile/$stamp
+# perf data stays on the Linux file system: on the Windows drive (/mnt/...) perf cannot
+# finish its file and the profile comes out empty.
+data=$HOME/.cache/rustytsc/profile/$stamp
+mkdir -p "$out" "$data"
+secs=${PROFILE_SECS:-15}
+lead=${PROFILE_LEAD:-10}
 hz=$(getconf CLK_TCK)
 
 scenarios=(
@@ -70,7 +75,7 @@ for s in "${scenarios[@]}"; do
     printf "\r\a  RECORDING %s for %d s: keep going...        \n" "$name" "$secs"
     report="$out/$name.txt"
     before=$(ticks "$pid")
-    "$perf" record -q -F 999 -e cpu-clock --all-user -p "$pid" -o "$out/$name.data" -- sleep "$secs" 2>/dev/null
+    "$perf" record -q -F 999 -e cpu-clock --all-user -p "$pid" -o "$data/$name.data" -- sleep "$secs" 2>"$out/$name.perf-errors" || echo "  perf record failed: see $out/$name.perf-errors"
     after=$(ticks "$pid")
     printf "\a  done recording %s\n" "$name"
     {
@@ -78,9 +83,9 @@ for s in "${scenarios[@]}"; do
         join <(echo "$before" | sort) <(echo "$after" | sort) |
             awk -v hz="$hz" -v secs="$secs" '{ d = $5 - $3; total += d; if (d > 0) printf "  %-20s %5.1f%%\n", $2, 100 * d / hz / secs } END { printf "  %-20s %5.1f%%\n", "total", 100 * total / hz / secs }'
         echo "== by library"
-        "$perf" report -i "$out/$name.data" --stdio -q --sort dso 2>/dev/null | head -15
+        "$perf" report -i "$data/$name.data" --stdio -q --sort dso 2>/dev/null | head -15
         echo "== by function"
-        "$perf" report -i "$out/$name.data" --stdio -q --sort dso,sym 2>/dev/null | head -40
+        "$perf" report -i "$data/$name.data" --stdio -q --sort dso,sym 2>/dev/null | head -40
     } >"$report"
     sed -n '1,/^== by library/p' "$report" | head -n -1
 done
