@@ -4,8 +4,8 @@
 #   scripts/profile-session.sh FILE.rdp [rustytsc-session switches, e.g. /w:1600 /h:900]
 #
 # Starts the release build on the file (applied as written, --trust-file: use one you made
-# yourself), waits for the sign-in, then for each scenario asks you to start it, and
-# records 15 s: CPU per thread (from /proc) and a perf profile (user space, all threads).
+# yourself), waits for the sign-in, then runs each scenario on a timer (10 s to set it up,
+# then 15 s recorded): CPU per thread (from /proc) and a perf profile (user space, all threads).
 # Results go to local/profile/<stamp>/ (not committed): one report per scenario and the
 # session's log. PERF= picks the perf binary.
 set -u
@@ -19,6 +19,7 @@ perf=${PERF:-$(ls /usr/lib/linux-tools/*/perf 2>/dev/null | tail -1)}
 out=local/profile/$(date +%Y-%m-%d_%H%M%S)
 mkdir -p "$out"
 secs=15
+lead=10
 hz=$(getconf CLK_TCK)
 
 scenarios=(
@@ -52,21 +53,26 @@ until grep -q "signed in to the remote computer" "$out/session.log" 2>/dev/null;
 done
 sleep 2
 echo
-echo "Signed in. For each scenario: set it up, press Enter, and keep it going for ${secs} s."
+echo "Signed in. The scenarios run on a timer, nothing to press here (your keyboard stays"
+echo "with the session): each one gives you ${lead} s to get it going, then records ${secs} s."
+echo "A bell rings when recording starts and stops. Keep this terminal in view."
 
 for s in "${scenarios[@]}"; do
     name=${s%%|*}
     what=${s#*|}
     kill -0 "$pid" 2>/dev/null || { echo "The session ended."; break; }
     echo
-    echo "=== $name: $what"
-    read -rp "Enter to start (s to skip): " ans </dev/tty
-    [ "$ans" = s ] && continue
+    echo "=== NEXT: $name. $what"
+    for ((n = lead; n > 0; n--)); do
+        printf "\r  recording starts in %2d s " "$n"
+        sleep 1
+    done
+    printf "\r\a  RECORDING %s for %d s: keep going...        \n" "$name" "$secs"
     report="$out/$name.txt"
     before=$(ticks "$pid")
     "$perf" record -q -F 999 -e cpu-clock --all-user -p "$pid" -o "$out/$name.data" -- sleep "$secs" 2>/dev/null
     after=$(ticks "$pid")
-    echo "recorded; keep going a moment while the report is made"
+    printf "\a  done recording %s\n" "$name"
     {
         echo "== $name: CPU per thread over ${secs} s (100% = one core)"
         join <(echo "$before" | sort) <(echo "$after" | sort) |
