@@ -1,4 +1,4 @@
-# Status (2026-11-29)
+# Status (2026-12-02)
 
 Live dashboard: https://claude.ai/artifact/JcJ2NCDY4DX95hNCzr5acA
 
@@ -261,3 +261,18 @@ Two logged sessions, WSLg, music and video with sound: one on the GPU pipeline, 
 - **10-minute playback check (G5, 2026-11-30, WSLg): passed.** Final overlay reading: 44.1 kHz stereo, buffer 168 of 150 ms, 143 ms device, drift -0.35%, 0 underruns. Two things to watch:
   - **Device latency:** WSLg's PulseAudio holds about 143 ms, not the 40 ms we ask for, so sound is heard about 310 ms after it arrives. Wave Confirm reports that, so the server keeps video in step.
   - **Drift:** the correction settled at -0.35%, close to the ±0.5% limit. WSLg's audio clock runs slow against the server's; a larger mismatch would drain the buffer. Re-check on bare-metal PipeWire, which has a real sound card clock, before considering a wider limit.
+
+## Performance pass (2026-12-02)
+- **Profiled with `scripts/profile-session.sh`** (release build, WSLg, RTX 4070 Ti, 1600×900, reliable UDP). Each scenario is timed for 15 s, and perf records user space only. CPU is shown as user + kernel, where 100% is one core:
+  - idle: 0.2%;
+  - typing: 8.5 to 9.1%;
+  - window drag: 10.9 to 12.5%;
+  - fullscreen video: 10.2 to 12.3% (7.3 + 5.0). Of that, the window thread takes 5.0% and the decode thread 4.0%;
+  - scrolling a web page: 12.9 to 16.1%.
+
+  About 40% of the busy time is in the kernel. Most of that is the GPU, CUDA and dxg drivers (ioctls and their copies), not our code.
+- **Fixed: the NV12 chroma split now uses SSE2** (`crates/media`). It went from 0.140 ms to 0.012 ms per 1600×900 picture, 12 times faster, and is checked against the scalar version at odd sizes.
+- **Ruled out by measurement:**
+  - **Per-frame allocation churn.** A C test of the same pattern, 4.3 MB per frame allocated on one thread and freed on another, costs 7 page faults and about 0.02 ms of kernel time per frame. That is not where the kernel time goes.
+  - **Uploading through a persistent mapped pixel buffer** (`GL_EXT_buffer_storage`), filled by the decode thread. Benchmarked on this driver, Mesa D3D12, the window thread's CPU per 1600×900 4:4:4 frame went from 0.40 ms to 0.24 ms. That is about 0.5% of one core at 30 frames per second. Wall time went up, from 0.54 ms to 0.77 ms. It isn't worth a cross-thread ring with fences.
+- **The rest of the code isn't hot:** the .rdp parser, clipboard, prompts and live-test runner do not show in the profiles. What remains is copies between the decoder, CPU and GPU. Only zero-copy would remove them, and that needs bare metal ([issue #2](https://github.com/HLalumiere/rustytsc/issues/2)).

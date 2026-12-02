@@ -69,7 +69,7 @@ Everything here was tested live against a Windows 11 host on WSLg, unless it say
   - surfaces, the cache, fills and copies are GPU textures and blits;
   - Planar, ClearCodec, RemoteFX and Progressive are decoded on the CPU;
   - H.264 AVC420, AVC444 and AVC444v2 are decoded by NVDEC (NVIDIA) or VA-API (Intel, AMD), with a software fallback, and converted to RGB in a shader.
-- **Fullscreen video** takes about 12% of one CPU core (it took 47% with FreeRDP's own CPU pipeline).
+- **Fullscreen video** takes about 12% of one CPU core (it took 47% with FreeRDP's own CPU pipeline). Typing, dragging windows and scrolling take 9 to 16%, and an idle session 0.2%. `scripts/profile-session.sh FILE.rdp` profiles a release session through these scenarios.
 - **Frame pacing:** a frame is acknowledged to the server only once it is on screen, so the server sends no faster than we can show.
 
 ### Input
