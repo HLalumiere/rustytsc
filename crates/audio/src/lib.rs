@@ -23,6 +23,22 @@ const CHUNK_MS: u32 = 10;
 const IDLE_BUFFERS: u32 = 4;
 /// Never release it after less silence than this, in milliseconds.
 const MIN_IDLE_MS: u32 = 250;
+/// After a reopen, the device delay measured before the release is reported until the
+/// new stream's reaches it, or for this long at most, in milliseconds.
+const HOLD_MS: u64 = 250;
+
+/// The device delay to report: `measured`, unless a delay `held` from before a release
+/// is larger and the new stream is younger than [`HOLD_MS`]. Clears `held` once it no
+/// longer applies.
+fn device_delay(measured: u32, held: &mut Option<(u32, Instant)>, now: Instant) -> u32 {
+    match *held {
+        Some((ms, reopened)) if measured < ms && now < reopened + Duration::from_millis(HOLD_MS) => ms,
+        _ => {
+            *held = None;
+            measured
+        }
+    }
+}
 
 /// How long nothing has to play before the player releases its PulseAudio stream: a few
 /// jitter buffer lengths. A sound server with nothing to play can then suspend its sink,
@@ -103,6 +119,9 @@ impl Player {
                 let idle_ms = idle_after_ms(cfg.target_ms);
                 let mut silent_ms = 0u32;
                 let mut retry_at: Option<Instant> = None;
+                // The device delay before a release, and when the stream reopened: a fresh
+                // stream measures low until it fills, and the server times video by it.
+                let mut held: Option<(u32, Instant)> = None;
                 while !s.stop.load(Ordering::Acquire) {
                     // Nothing queued and nothing playing: silence.
                     let quiet = {
@@ -113,7 +132,6 @@ impl Player {
                     if stream.is_some() && silent_ms >= idle_ms {
                         stream = None;
                         s.stats.idle.store(true, Ordering::Relaxed);
-                        s.stats.device_ms.store(0, Ordering::Relaxed);
                         debug(|| format!("audio: sound device released after {idle_ms} ms of silence"));
                     } else if stream.is_none() && !quiet && retry_at.is_none_or(|t| Instant::now() >= t) {
                         // Opened outside the buffer's lock: the session keeps queueing meanwhile.
@@ -121,6 +139,7 @@ impl Player {
                             Ok(st) => {
                                 stream = Some(st);
                                 retry_at = None;
+                                held = Some((s.stats.device_ms.load(Ordering::Relaxed), Instant::now()));
                                 s.stats.idle.store(false, Ordering::Relaxed);
                                 debug(|| "audio: sound device reopened".into());
                             }
@@ -150,7 +169,8 @@ impl Player {
                         eprintln!("audio: {e}; playback stops");
                         break;
                     }
-                    s.stats.device_ms.store((stream.latency_us() / 1000) as u32, Ordering::Relaxed);
+                    let measured = (stream.latency_us() / 1000) as u32;
+                    s.stats.device_ms.store(device_delay(measured, &mut held, Instant::now()), Ordering::Relaxed);
                 }
                 s.stats.open.store(false, Ordering::Relaxed);
             })
@@ -232,6 +252,23 @@ mod tests {
     }
 
     #[test]
+    fn a_fresh_stream_reports_the_delay_from_before_the_release() {
+        let t = Instant::now();
+        let mut held = Some((140, t));
+        // Lower readings while the new stream fills: the old delay stands.
+        assert_eq!(device_delay(20, &mut held, t + Duration::from_millis(10)), 140);
+        assert!(held.is_some());
+        // The new stream reaches it: its own figure from then on.
+        assert_eq!(device_delay(150, &mut held, t + Duration::from_millis(60)), 150);
+        assert_eq!(held, None);
+        assert_eq!(device_delay(30, &mut held, t + Duration::from_millis(70)), 30);
+        // Or the hold runs out (the sink's delay really did drop, after a suspend).
+        let mut held = Some((1300, t));
+        assert_eq!(device_delay(140, &mut held, t + Duration::from_millis(HOLD_MS + 1)), 140);
+        assert_eq!(held, None);
+    }
+
+    #[test]
     fn idle_comes_after_a_few_buffer_lengths() {
         assert_eq!(idle_after_ms(150), 600);
         assert_eq!(idle_after_ms(400), 1600);
@@ -252,9 +289,11 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(10));
             }
         };
-        // Nothing queued: released after MIN_IDLE_MS (50 ms × 4 is less).
+        // Nothing queued: released after MIN_IDLE_MS (50 ms × 4 is less). The device
+        // delay measured while it played is kept, not reset.
         wait_for(true);
         assert!(stats.open.load(Ordering::Relaxed));
+        assert!(stats.device_ms.load(Ordering::Relaxed) > 0, "device delay dropped to 0");
         // 100 ms of sound: reopened, played, then released again.
         p.play(&vec![0i16; 2 * 4800]);
         wait_for(false);
