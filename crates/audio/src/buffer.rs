@@ -318,7 +318,7 @@ mod tests {
     #[test]
     fn a_sound_shorter_than_the_target_still_plays() {
         let mut b = Buffer::new(cfg());
-        b.push(&vec![7_000; 2 * 30]); // 30 ms, target 100 ms
+        b.push(&[7_000; 2 * 30]); // 30 ms, target 100 ms
         let mut out = vec![0i16; 2 * 50];
         let mut heard = false;
         for _ in 0..4 {
@@ -335,7 +335,7 @@ mod tests {
         let mut out = vec![0i16; 2 * 10];
         for _ in 0..200 {
             b.pull(&mut out);
-            b.push(&vec![0; 2 * 10]);
+            b.push(&[0; 2 * 10]);
         }
         // Far above the target: plays faster, at most 0.5%.
         assert!(b.drift_ppm() > 0 && b.drift_ppm() <= 5000, "{}", b.drift_ppm());
@@ -343,7 +343,7 @@ mod tests {
         b.push(&vec![0; 2 * 100]);
         for _ in 0..50 {
             b.pull(&mut out);
-            b.push(&vec![0; 2 * 9]); // the server sends 10% less than we play
+            b.push(&[0; 2 * 9]); // the server sends 10% less than we play
         }
         assert!(b.drift_ppm() < 0 && b.drift_ppm() >= -5000, "{}", b.drift_ppm());
     }

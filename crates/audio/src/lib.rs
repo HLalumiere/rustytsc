@@ -9,6 +9,7 @@ mod pulse;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 pub use buffer::{Buffer, Config};
 
@@ -18,12 +19,35 @@ pub const DEFAULT_TARGET_MS: u32 = 150;
 const DEVICE_MS: u32 = 40;
 /// Samples handed to PulseAudio per write, in milliseconds.
 const CHUNK_MS: u32 = 10;
+/// Silence, in jitter buffer lengths, after which the sound device is released.
+const IDLE_BUFFERS: u32 = 4;
+/// Never release it after less silence than this, in milliseconds.
+const MIN_IDLE_MS: u32 = 250;
+
+/// How long nothing has to play before the player releases its PulseAudio stream: a few
+/// jitter buffer lengths. A sound server with nothing to play can then suspend its sink,
+/// which is what resets WSLg's growing delay to Windows (its PulseAudio suspends an idle
+/// sink after 5 s). The stream reopens as soon as audio arrives; the buffer primes then
+/// anyway, so nothing is lost.
+pub fn idle_after_ms(target_ms: u32) -> u32 {
+    target_ms.saturating_mul(IDLE_BUFFERS).max(MIN_IDLE_MS)
+}
+
+/// With `RUSTYTSC_DEBUG=audio`, say when the sound device is released and reopened.
+fn debug(msg: impl FnOnce() -> String) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var("RUSTYTSC_DEBUG").is_ok_and(|v| v.split(',').any(|p| p == "audio"))) {
+        eprintln!("{}", msg());
+    }
+}
 
 /// What playback is doing, for the statistics overlay. Shared with the player.
 #[derive(Debug, Default)]
 pub struct Stats {
     /// A stream is open.
     pub open: AtomicBool,
+    /// Nothing has played for a while: the sound device is released until audio comes.
+    pub idle: AtomicBool,
     pub rate: AtomicU32,
     pub channels: AtomicU32,
     pub target_ms: AtomicU32,
@@ -57,11 +81,12 @@ impl Player {
         if cfg.rate == 0 || cfg.channels == 0 || cfg.rate > 384_000 || cfg.channels > 8 {
             return Err(format!("unsupported audio format: {} Hz, {} channels", cfg.rate, cfg.channels));
         }
-        let mut stream = pulse::Stream::open(cfg.rate, cfg.channels, DEVICE_MS)?;
+        let stream = pulse::Stream::open(cfg.rate, cfg.channels, DEVICE_MS)?;
         stats.rate.store(cfg.rate, Ordering::Relaxed);
         stats.channels.store(u32::from(cfg.channels), Ordering::Relaxed);
         stats.target_ms.store(cfg.target_ms, Ordering::Relaxed);
         stats.open.store(true, Ordering::Relaxed);
+        stats.idle.store(false, Ordering::Relaxed);
         let shared = Arc::new(Shared {
             buffer: Mutex::new(Buffer::new(cfg)),
             stop: AtomicBool::new(false),
@@ -74,8 +99,40 @@ impl Player {
             .spawn(move || {
                 let frames = (cfg.rate * CHUNK_MS / 1000).max(1) as usize;
                 let mut chunk = vec![0i16; frames * usize::from(cfg.channels)];
+                let mut stream = Some(stream);
+                let idle_ms = idle_after_ms(cfg.target_ms);
+                let mut silent_ms = 0u32;
+                let mut retry_at: Option<Instant> = None;
                 while !s.stop.load(Ordering::Acquire) {
+                    // Nothing queued and nothing playing: silence.
+                    let quiet = {
+                        let b = s.buffer.lock().unwrap_or_else(PoisonError::into_inner);
+                        !b.is_playing() && b.frames() == 0
+                    };
+                    silent_ms = if quiet { silent_ms.saturating_add(CHUNK_MS) } else { 0 };
+                    if stream.is_some() && silent_ms >= idle_ms {
+                        stream = None;
+                        s.stats.idle.store(true, Ordering::Relaxed);
+                        s.stats.device_ms.store(0, Ordering::Relaxed);
+                        debug(|| format!("audio: sound device released after {idle_ms} ms of silence"));
+                    } else if stream.is_none() && !quiet && retry_at.is_none_or(|t| Instant::now() >= t) {
+                        // Opened outside the buffer's lock: the session keeps queueing meanwhile.
+                        match pulse::Stream::open(cfg.rate, cfg.channels, DEVICE_MS) {
+                            Ok(st) => {
+                                stream = Some(st);
+                                retry_at = None;
+                                s.stats.idle.store(false, Ordering::Relaxed);
+                                debug(|| "audio: sound device reopened".into());
+                            }
+                            Err(e) => {
+                                eprintln!("audio: {e}; trying again in a second");
+                                retry_at = Some(Instant::now() + Duration::from_secs(1));
+                            }
+                        }
+                    }
                     {
+                        // Pulled even without a device, so the buffer keeps time (and drops
+                        // what can't be played).
                         let mut b = s.buffer.lock().unwrap_or_else(PoisonError::into_inner);
                         b.pull(&mut chunk);
                         let c = b.counters();
@@ -84,6 +141,10 @@ impl Player {
                         s.stats.underruns.store(c.underruns, Ordering::Relaxed);
                         s.stats.overflows.store(c.overflows, Ordering::Relaxed);
                     }
+                    let Some(stream) = &mut stream else {
+                        std::thread::sleep(Duration::from_millis(u64::from(CHUNK_MS)));
+                        continue;
+                    };
                     apply_volume(&mut chunk, cfg.channels, s.volume.load(Ordering::Relaxed));
                     if let Err(e) = stream.write(&chunk) {
                         eprintln!("audio: {e}; playback stops");
@@ -168,5 +229,35 @@ mod tests {
         assert!(latency >= 50, "{latency}");
         std::thread::sleep(std::time::Duration::from_millis(150));
         drop(p);
+    }
+
+    #[test]
+    fn idle_comes_after_a_few_buffer_lengths() {
+        assert_eq!(idle_after_ms(150), 600);
+        assert_eq!(idle_after_ms(400), 1600);
+        assert_eq!(idle_after_ms(20), MIN_IDLE_MS);
+    }
+
+    #[test]
+    fn releases_the_device_when_quiet_and_reopens_for_audio() {
+        let stats = Arc::new(Stats::default());
+        let Ok(p) = Player::open(Config { rate: 48_000, channels: 2, target_ms: 50 }, stats.clone()) else {
+            eprintln!("no PulseAudio server; skipped");
+            return;
+        };
+        let wait_for = |idle: bool| {
+            let start = Instant::now();
+            while stats.idle.load(Ordering::Relaxed) != idle {
+                assert!(start.elapsed() < Duration::from_secs(3), "idle never became {idle}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        // Nothing queued: released after MIN_IDLE_MS (50 ms × 4 is less).
+        wait_for(true);
+        assert!(stats.open.load(Ordering::Relaxed));
+        // 100 ms of sound: reopened, played, then released again.
+        p.play(&vec![0i16; 2 * 4800]);
+        wait_for(false);
+        wait_for(true);
     }
 }

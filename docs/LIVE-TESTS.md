@@ -79,7 +79,7 @@ A `[[session]]` in the catalogue holds one setup (keys, switches, environment, c
 
 | Session | Setup | Cases |
 |---|---|---|
-| `main` | windowed, `/allow:clipboard,drives,microphone`, printer and drives `*;C:\;/tmp;/no/such/folder` asked for, odd lines, clipboard debug log | A1, B8, B7, B9, H2, D1, E1–E3, E6, F1, F2, F4–F6, A10, I1, I2, G8, G1, D2, D6–D8, G6, G5, A14 |
+| `main` | windowed, `/allow:clipboard,drives,microphone`, printer and drives `*;C:\;/tmp;/no/such/folder` asked for, odd lines, clipboard and audio debug log | A1, B8, B7, B9, H2, D1, E1–E3, E6, F1, F2, F4–F6, A10, I1, I2, G8, G1, G9, D2, D6–D8, G6, G5, A14 |
 | `untrusted` | every redirection asked for, none allowed, audio off | A9, F3, G7, G2 |
 | `fullscreen` | bar unpinned, keyboardhook 2 | B4, E5, B5, A13 |
 | `sized-utf8` | UTF-8 file, fixed 1280×720 | H1, B1 |
@@ -116,7 +116,7 @@ Ctrl+Alt+F11 moves it to the bottom right or hides it. After the verdict on a gr
 You can stop and resume (`run.sh --resume`), or rerun the failures only (`run.sh --failed`). Host and credentials are asked again on each run, since they are never stored.
 
 ### What Claude does on "full live test"
-1. Check usage. A full run is long: 68 cases in 29 groups, about an hour of your time (G5 alone is 10 minutes). Claude can offer a subset by area.
+1. Check usage. A full run is long: 69 cases in 29 groups, about an hour of your time (G5 alone is 10 minutes). Claude can offer a subset by area.
 2. Build: debug, plus release for the performance cases, and the system-FreeRDP build if it's available.
 3. Start `run.sh all` in a new Terminal tab and tell you to switch to it. The runner asks for everything it needs there.
 4. When it finishes:
@@ -212,6 +212,7 @@ You can stop and resume (`run.sh --resume`), or rerun the failures only (`run.sh
 | G6 microphone | `audiocapturemode:i:1`, `/allow:microphone` | Speak, with Sound settings Input or Voice Recorder open | Remote Audio microphone listed, level moves | `Loaded pulse backend for audin` | |
 | G7 microphone not allowed | `audiocapturemode:i:1`, no `/allow` | Sound settings Input | No Remote Audio microphone | no `Loaded pulse backend for audin` | |
 | G8 audio by default | no `audiomode` key | Play sound | Plays locally (mstsc default) | `Loaded rustytsc backend for rdpsnd`; no `Loaded fake backend` | |
+| G9 device released when quiet | main, `RUSTYTSC_DEBUG=audio` | Overlay open: pause the video 10 s, play again | Audio line says the device is released during the pause; sound comes back at once, unclipped, in step | `audio: sound device released after 600 ms of silence`, `audio: sound device reopened` | |
 
 ### I. Drives
 | Id | Setup | You do | Pass when | Auto | Requires |

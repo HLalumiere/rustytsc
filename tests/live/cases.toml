@@ -25,11 +25,11 @@
 [[session]]
 id = "main"
 title = "Windowed, clipboard, drives and microphone allowed"
-cases = ["A1", "B8", "B7", "B9", "H2", "D1", "E1", "E2", "E3", "E6", "F1", "F2", "F4", "F5", "F6", "A10", "I1", "I2", "G8", "G1", "D2", "D6", "D7", "D8", "G6", "G5", "A14"]
+cases = ["A1", "B8", "B7", "B9", "H2", "D1", "E1", "E2", "E3", "E6", "F1", "F2", "F4", "F5", "F6", "A10", "I1", "I2", "G8", "G1", "G9", "D2", "D6", "D7", "D8", "G6", "G5", "A14"]
 rdp = { "redirectclipboard" = "i:1", "redirectprinters" = "i:1", "audiocapturemode" = "i:1", "drivestoredirect" = "s:*;C:\\;/tmp;/no/such/folder" }
 raw = ["some future key:s:whatever", "not a setting line", "screen mode id:i:1", "screen mode id:i:1"]
 args = ["/w:1600", "/h:900", "/allow:clipboard,drives,microphone"]
-env = { "RUSTYTSC_DEBUG" = "clip" }
+env = { "RUSTYTSC_DEBUG" = "clip,audio" }
 
 [[session]]
 id = "untrusted"
@@ -599,6 +599,14 @@ steps = ""
 pass = "Our audio backend loads although the file says nothing about audio (mstsc plays sound here by default)."
 require_log = ["Loaded rustytsc backend for rdpsnd"]
 forbid_log = ["Loaded fake backend"]
+
+[[case]]
+id = "G9"
+area = "audio"
+title = "Sound device released when quiet"
+steps = "With the overlay open, pause the video and wait 10 s, then play it again."
+pass = "During the pause the Audio line says quiet, sound device released after 600 ms of silence. When the video plays again its sound starts at once, with no clipped start, and stays in step."
+require_log = ["audio: sound device released after 600 ms of silence", "audio: sound device reopened"]
 
 # --- I. Drives ----------------------------------------------------------------------------
 

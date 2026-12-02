@@ -37,13 +37,14 @@ Setup: 1600×900 window, `/allow:clipboard,drives,microphone`; the file also ask
 14. **F6** Two files from remote Explorer → local file manager (or `wl-paste -t text/uri-list` + `cp`); a local file (`wl-copy -t text/uri-list file:///etc/hostname`) → remote desktop. ✔ Whole, with their names.
 15. **I1** This PC: open the home drive, copy a file onto it. ✔ Home and removable media (on WSL the /mnt drives), never `/`; the file is in your Linux home.
 16. **G1** Video with sound; overlay. ✔ No crackle, in step; Audio line near 150 ms, 0 underruns.
-17. **D2** YouTube fullscreen on the remote for 30 s; overlay. ✔ Smooth; Codec H.264 AVC444v2, Decode on the GPU.
-18. **D6** Video playing, overlay open: minimize 5 s, restore. ✔ Catches up at once; Frames near 0.
-19. **D7** Keep still until YouTube hides its controls. ✔ The cursor disappears, no black square.
-20. **D8** *(Not built yet: skipped.)*
-21. **G6** Remote Sound settings, Input (or Voice Recorder); speak. ✔ Remote Audio microphone, level moves.
-22. **G5** Music for 10 minutes, overlay open. ✔ No skips; 0 underruns; buffer near 150 ms; drift within ±0.5%.
-23. **A14** *(terminal, last)* Start → your account → Sign out. ✔ The client exits with a readable reason.
+17. **G9** Overlay open: pause the video 10 s, then play. ✔ "quiet, sound device released" during the pause; sound returns at once, unclipped.
+18. **D2** YouTube fullscreen on the remote for 30 s; overlay. ✔ Smooth; Codec H.264 AVC444v2, Decode on the GPU.
+19. **D6** Video playing, overlay open: minimize 5 s, restore. ✔ Catches up at once; Frames near 0.
+20. **D7** Keep still until YouTube hides its controls. ✔ The cursor disappears, no black square.
+21. **D8** *(Not built yet: skipped.)*
+22. **G6** Remote Sound settings, Input (or Voice Recorder); speak. ✔ Remote Audio microphone, level moves.
+23. **G5** Music for 10 minutes, overlay open. ✔ No skips; 0 underruns; buffer near 150 ms; drift within ±0.5%.
+24. **A14** *(terminal, last)* Start → your account → Sign out. ✔ The client exits with a readable reason.
 
 ## 2. `A2`: wrong password, then the right one
 Automatic, but sign in: the runner sends a wrong password, then you type your username and password at the new prompt.
