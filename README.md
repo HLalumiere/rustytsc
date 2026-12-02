@@ -61,7 +61,7 @@ Everything here was tested live against a Windows 11 host on WSLg, unless it say
   - `/l` lists the monitor IDs.
 - **Windowed multi-monitor:** one remote monitor at a time, switched with Ctrl+Alt+PgUp/PgDn.
 - **Monitor hotplug:** plugging in, removing or changing a monitor updates the remote layout live.
-- **Statistics overlay (Ctrl+Alt+F12):** renderer, codec, decode path, queued frames, update and present rates, bitrate, round-trip time, transport (TCP or TCP + UDP), audio (format, buffer, drift, underruns), desktop and window size.
+- **Statistics overlay (Ctrl+Alt+F12):** renderer, codec, decode path, queued frames, update and present rates, graphics bitrate (whatever the transport) and TCP bitrate, round-trip time, transport (TCP or TCP + UDP), audio (format, buffer, drift, underruns), desktop and window size.
 
 ### Rendering
 - **GPU presentation** through EGL/GLES, with one context shared by every window. There is a CPU (shm) fallback.

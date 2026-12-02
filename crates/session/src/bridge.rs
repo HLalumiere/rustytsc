@@ -131,6 +131,7 @@ impl Handler for Bridge {
     /// thread waits. Once the Wayland thread is closing, frames are dropped instead.
     fn gfx_frame(&mut self, frame: freerdp::GfxFrame) {
         let s = &self.shared;
+        s.frames.fetch_add(1, Ordering::Relaxed); // a desktop update, for the overlay
         loop {
             if s.closing.load(Ordering::Acquire) {
                 return;

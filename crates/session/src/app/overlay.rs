@@ -44,8 +44,11 @@ struct Sample {
 struct Rates {
     updates: f64,
     presented: f64,
-    /// Received bits per second.
+    /// Bits per second received on the main (TCP) connection. Once a UDP tunnel carries
+    /// the dynamic channels, graphics and audio no longer count here.
     bits: f64,
+    /// Encoded graphics bits per second, whatever the transport.
+    gfx_bits: f64,
     /// Encoded bytes per graphics command (0 when there were none).
     bytes_per_command: f64,
     /// Seconds the rates cover.
@@ -78,6 +81,7 @@ impl Samples {
             updates: per_s(a.updates, b.updates),
             presented: per_s(a.presented, b.presented),
             bits: per_s(a.bytes_in, b.bytes_in) * 8.0,
+            gfx_bits: per_s(a.gfx_bytes, b.gfx_bytes) * 8.0,
             bytes_per_command: if commands == 0 {
                 0.0
             } else {
@@ -253,7 +257,7 @@ impl App {
                 self.pending_acks.len()
             ),
             format!("Updates    {:.1}/s from the server, {:.1}/s presented", r.updates, r.presented),
-            format!("Bitrate    {}{per_update}", bitrate(r.bits)),
+            format!("Bitrate    graphics {}{per_update}; {} received on TCP", bitrate(r.gfx_bits), bitrate(r.bits)),
             format!("Transport  {}", net.transport.describe()),
             format!("Network    round trip {rtt}{bw}"),
             format!("Audio      {}", audio_line(&self.shared.audio)),
@@ -322,6 +326,7 @@ mod tests {
         assert!((r.span - 5.0).abs() < 1e-9, "span {}", r.span);
         assert!((r.updates - 30.0).abs() < 1e-9);
         assert!((r.bits - 30.0 * 1000.0 * 8.0).abs() < 1e-6);
+        assert!((r.gfx_bits - 30.0 * 500.0 * 8.0).abs() < 1e-6);
         assert!((r.bytes_per_command - 500.0).abs() < 1e-9);
         s.push(at(t0, 11, 300 + 100));
         assert!((s.rates().updates - (400.0 - 180.0) / 5.0).abs() < 1e-9);
