@@ -284,6 +284,10 @@ fn build_settings(opts: &cli::Options, file: Option<&RdpFile>, width: u32, heigh
     if opts.prompt {
         s.set_string(S::FreeRDP_Password, None)?;
     }
+    if opts.tcp_only {
+        s.set_bool(B::FreeRDP_SupportMultitransportUdp, false)?;
+        eprintln!("transport: TCP only (--tcp-only), a UDP tunnel will be declined");
+    }
     for k in [B::FreeRDP_UseMultimon, B::FreeRDP_ForceMultimon, B::FreeRDP_SpanMonitors, B::FreeRDP_SmartSizing] {
         s.set_bool(k, false)?;
     }

@@ -8,13 +8,17 @@
 //!
 //! [`SessionHandle::stats`]: crate::SessionHandle::stats
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering::Relaxed};
 use std::sync::Mutex;
 
 use crate::sys;
 
 /// "No codec seen yet" in [`Counters::last_codec`].
 const NO_CODEC: u32 = u32::MAX;
+
+/// TUNNELTYPE_UDPFECR ([MS-RDPEDYC] 2.2.5.1.1), the reliable UDP tunnel. An anonymous C
+/// enum, which bindgen tucks away under a generated name.
+const TUNNELTYPE_UDPFECR: u32 = 0x1;
 
 /// A copy of the counters at one moment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -31,6 +35,40 @@ pub struct Stats {
     pub rtt_ms: u32,
     /// Bandwidth the server measured, in kbit/s (0 if not reported).
     pub bandwidth_kbps: u32,
+    /// What carries the dynamic channels (graphics, input extensions, audio).
+    pub transport: Transport,
+}
+
+/// The connection's transport. The main connection is always TCP; the server may ask for
+/// a reliable UDP tunnel, and the dynamic channels move to it once it is up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Transport {
+    /// TCP only: no tunnel was asked for, it was declined, or it failed to come up.
+    #[default]
+    Tcp,
+    /// The reliable UDP tunnel is being set up; channels are still on TCP.
+    UdpPending,
+    /// The dynamic channels run over the reliable UDP tunnel.
+    Udp,
+}
+
+impl Transport {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::UdpPending,
+            2 => Self::Udp,
+            _ => Self::Tcp,
+        }
+    }
+
+    /// Short description for the statistics overlay.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::Tcp => "TCP",
+            Self::UdpPending => "TCP, reliable UDP being set up",
+            Self::Udp => "TCP + reliable UDP (dynamic channels on UDP)",
+        }
+    }
 }
 
 /// Name of an RDPGFX codec id, as the spec names them.
@@ -59,6 +97,8 @@ pub(crate) struct Counters {
     last_codec: AtomicU32,
     rtt_ms: AtomicU32,
     bandwidth_kbps: AtomicU32,
+    /// [`Transport`] as a u8 (session thread writes, anyone reads).
+    transport: AtomicU8,
     /// GDI's own SurfaceCommand, which [`surface_command`] calls after counting.
     gdi_surface_command: Mutex<sys::pcRdpgfxSurfaceCommand>,
 }
@@ -73,6 +113,7 @@ impl Counters {
             last_codec: AtomicU32::new(NO_CODEC),
             rtt_ms: AtomicU32::new(0),
             bandwidth_kbps: AtomicU32::new(0),
+            transport: AtomicU8::new(0),
             gdi_surface_command: Mutex::new(None),
         }
     }
@@ -87,6 +128,7 @@ impl Counters {
             codec: (codec != NO_CODEC).then_some(codec),
             rtt_ms: self.rtt_ms.load(Relaxed),
             bandwidth_kbps: self.bandwidth_kbps.load(Relaxed),
+            transport: Transport::from_u8(self.transport.load(Relaxed)),
         }
     }
 
@@ -104,6 +146,20 @@ impl Counters {
         if !ad.is_null() {
             self.rtt_ms.store((*ad).netCharAverageRTT, Relaxed);
             self.bandwidth_kbps.store((*ad).netCharBandwidth, Relaxed);
+        }
+        use sys::FreeRDP_MultitransportTunnelState as T;
+        let now = match sys::freerdp_multitransport_get_tunnel_state(ctx, TUNNELTYPE_UDPFECR) {
+            T::FREERDP_MULTITRANSPORT_TUNNEL_PENDING => Transport::UdpPending,
+            T::FREERDP_MULTITRANSPORT_TUNNEL_READY => Transport::Udp,
+            _ => Transport::Tcp,
+        };
+        let before = Transport::from_u8(self.transport.swap(now as u8, Relaxed));
+        // The live tests look for these lines.
+        match (before, now) {
+            (Transport::Udp, Transport::Udp) => {}
+            (_, Transport::Udp) => eprintln!("transport: reliable UDP tunnel ready, dynamic channels on UDP"),
+            (Transport::UdpPending, Transport::Tcp) => eprintln!("transport: reliable UDP tunnel failed, staying on TCP"),
+            _ => {}
         }
     }
 }

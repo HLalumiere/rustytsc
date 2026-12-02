@@ -4,7 +4,7 @@ A repeatable full live test of everything rustytsc supports, against a real Wind
 1. asks once for the **host and your credentials**;
 2. probes what this machine can do;
 3. asks which monitors to use;
-4. runs the catalogue in **28 groups**, one connection each: a group is a shared session's cases, or a case alone ([LIVE-TEST-GROUPS.md](LIVE-TEST-GROUPS.md) walks through them in order);
+4. runs the catalogue in **29 groups**, one connection each: a group is a shared session's cases, or a case alone ([LIVE-TEST-GROUPS.md](LIVE-TEST-GROUPS.md) walks through them in order);
 5. writes each group's `.rdp` file from scratch and connects once for the whole group.
 
 For each case it shows what to do and what counts as a pass, checks the session log automatically where it can, and asks you to approve each case. Cases that can't work here are marked **skipped, with the reason**, without launching anything. At the end Claude reads the results and reports, then files issues for failures if you want.
@@ -116,7 +116,7 @@ Ctrl+Alt+F11 moves it to the bottom right or hides it. After the verdict on a gr
 You can stop and resume (`run.sh --resume`), or rerun the failures only (`run.sh --failed`). Host and credentials are asked again on each run, since they are never stored.
 
 ### What Claude does on "full live test"
-1. Check usage. A full run is long: 67 cases in 28 groups, about an hour of your time (G5 alone is 10 minutes). Claude can offer a subset by area.
+1. Check usage. A full run is long: 68 cases in 29 groups, about an hour of your time (G5 alone is 10 minutes). Claude can offer a subset by area.
 2. Build: debug, plus release for the performance cases, and the system-FreeRDP build if it's available.
 3. Start `run.sh all` in a new Terminal tab and tell you to switch to it. The runner asks for everything it needs there.
 4. When it finishes:
@@ -231,9 +231,10 @@ You can stop and resume (`run.sh --resume`), or rerun the failures only (`run.sh
 | H2 unknown keys | A1 plus unknown and odd keys, and a duplicate key | | Connects; unknown keys ignored | | |
 | H3 hostile values | absurd sizes (`desktopwidth:i:99999`), negative and garbage values | | Clamped or rejected with a message; never a crash | | |
 | H4 system FreeRDP | A1 with the `--features system` build | Short desktop use | Same as A1 and D1, and the log shows the system library | | system-freerdp |
-| H5 reliable UDP | `/multitransport` (once issue #4 is built) | | Tunnel up, overlay shows TCP+UDP | | not built yet |
+| H5 reliable UDP | A1's setup; the server offers UDP | | The reliable UDP tunnel comes up; the overlay's Transport line says TCP + reliable UDP | `transport: reliable UDP tunnel ready` | |
 | H6 signed file | the case's file signed by the run's throwaway certificate | | The summary names the signer as untrusted ("Publisher: unknown (signed by rustytsc live test, ...)"); it connects | that line, `signed in to the remote computer` | |
 | H7 tampered signed file | H6, then `drivestoredirect:s:*` added after signing | | "the file's signature is invalid"; it doesn't connect | that line, `drivestoredirect`; exit ≠ 0 | |
+| H8 TCP only | `--tcp-only` | | Connects over TCP alone | `transport: TCP only`, `signed in`; never `tunnel ready` | |
 
 ## Build steps (once approved)
 1. **Credentials switch:** `RUSTYTSC_CREDENTIALS_FD` in `crates/session/src/prompt.rs` and the bridge's `authenticate`. Read once from the descriptor; zeroize as today; unit test with a pipe.

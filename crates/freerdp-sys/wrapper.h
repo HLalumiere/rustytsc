@@ -53,3 +53,4 @@
 #include <freerdp/channels/rdpgfx.h>
 #include <freerdp/channels/rail.h>
 #include <freerdp/channels/rdpei.h>
+#include <freerdp/multitransport.h>

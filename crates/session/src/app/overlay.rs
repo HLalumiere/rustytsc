@@ -234,6 +234,7 @@ impl App {
             ),
             format!("Updates    {:.1}/s from the server, {:.1}/s presented", r.updates, r.presented),
             format!("Bitrate    {}{per_update}", bitrate(r.bits)),
+            format!("Transport  {}", net.transport.describe()),
             format!("Network    round trip {rtt}{bw}"),
             format!("Audio      {}", audio_line(&self.shared.audio)),
             format!("Desktop    {dw}×{dh}"),

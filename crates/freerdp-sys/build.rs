@@ -120,6 +120,11 @@ fn vendored() -> Vec<PathBuf> {
             "WITH_CUPS",
             "WITH_FUSE",
             "WITH_URIPARSER",
+            // transport: FreeRDP's reliable UDP client (MS-RDPEUDP, RDPEUDP2, RDPEMT; marked
+            // experimental). Dynamic channels move to the UDP tunnel when the server offers
+            // it; /tcp-only (SupportMultitransportUdp off) declines it. Lossy UDP isn't in
+            // FreeRDP.
+            "WITH_RDPEUDP",
             "CHANNEL_URBDRC",
             "CHANNEL_URBDRC_CLIENT",
             "CHANNEL_RDPECAM",

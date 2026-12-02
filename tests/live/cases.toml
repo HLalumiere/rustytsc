@@ -678,9 +678,10 @@ id = "H5"
 area = "files"
 title = "Reliable UDP transport (issue #4)"
 args = ["/w:1600", "/h:900"]
-requires = ["not-built"]
-steps = "Use the desktop; open the overlay."
-pass = "The UDP tunnel is up; the overlay shows TCP+UDP."
+auto = true
+steps = ""
+pass = "The server offered a reliable UDP tunnel and the dynamic channels moved to it; the overlay's Transport line says TCP + reliable UDP."
+require_log = ["signed in to the remote computer", "transport: reliable UDP tunnel ready"]
 
 [[case]]
 id = "H6"
@@ -706,3 +707,14 @@ pass = "A drive was added after signing: the session says the signature is inval
 require_log = ["the file's signature is invalid", "drivestoredirect"]
 forbid_log = ["signed in to the remote computer"]
 exit = "nonzero"
+
+[[case]]
+id = "H8"
+area = "files"
+title = "--tcp-only declines the UDP tunnel"
+args = ["/w:1600", "/h:900", "--tcp-only"]
+auto = true
+steps = ""
+pass = "It connects over TCP alone: no UDP tunnel comes up."
+require_log = ["transport: TCP only (--tcp-only)", "signed in to the remote computer"]
+forbid_log = ["transport: reliable UDP tunnel ready"]
