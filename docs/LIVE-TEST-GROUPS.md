@@ -1,9 +1,9 @@
 # Live test groups
 
-The full live test in run order: 38 groups, one connection each. Only the cases that need you are listed. The other 31 are **automatic**: the runner decides them from the session log, asks no verdict, and closes the session itself when one is a group's last. Each group's setup is in [`tests/live/cases.toml`](../tests/live/cases.toml), and [LIVE-TESTS.md](LIVE-TESTS.md) has the design and the catalogue by area. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
+The full live test in run order: 39 groups, one connection each. Only the cases that need you are listed. The other 31 are **automatic**: the runner decides them from the session log, asks no verdict, and closes the session itself when one is a group's last. Each group's setup is in [`tests/live/cases.toml`](../tests/live/cases.toml), and [LIVE-TESTS.md](LIVE-TESTS.md) has the design and the catalogue by area. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
 
 ## How a group runs
-- The runner prints `=== Group N/38: <id> ... ===` and connects once. The session's own output goes to its log, not the terminal; only the certificate question and sign-in prompts show there.
+- The runner prints `=== Group N/39: <id> ... ===` and connects once. The session's own output goes to its log, not the terminal; only the certificate question and sign-in prompts show there.
 - **The test panel:** each case that needs you shows in a panel at the top right of the session window, with its steps and pass criteria:
   1. do the steps, then click **Done** (D5: **Sample CPU**);
   2. the automatic checks appear in the panel: click **Pass**, **Fail**, **Skip** or **Retry**;
@@ -171,3 +171,7 @@ Automatic. No session opens.
 
 ## 38. `A23`: --title and --stats
 1. **A23** Without pressing anything, look at the title bar and the window's top-left corner. ✔ The title reads "rustytsc live test" and the statistics overlay is already open.
+
+## 39. `A24`: sound, clipboard and drives after a reconnect
+Setup: the clipboard and drives allowed; `--test-drop=tcp:45` cuts the connection 45 s in.
+1. **A24** Before the cut, play a video with sound on the remote. Once the session is back, listen, copy text both ways and open This PC. ✔ The sound comes back by itself, the clipboard works both ways, and the home folder is still listed.
