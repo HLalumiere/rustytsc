@@ -70,7 +70,9 @@ Live dashboard: https://claude.ai/artifact/JcJ2NCDY4DX95hNCzr5acA
 - **UDP, upstream FreeRDP.** Out-of-order chunks are buffered whatever the datagram size: up to 32767 slots of up to 64 KB, about 2 GB, for up to 16 s.
   - Who can trigger it: the server, or someone on the path who spoofs the server's address and guesses our port. The injected data then fails TLS, which ends the tunnel anyway.
   - The fix: dropping datagrams larger than the negotiated MTU would cap it at about 40 MB. Reported to FreeRDP as a private security advisory (2026-12-02); waiting on the maintainers.
-- **No advisory scan of the Rust dependencies** (`cargo audit` isn't installed).
+- **Rust dependency advisories** (`cargo audit`, 2026-12-02, 176 crates): no vulnerabilities. The yanked `pin-project-lite` 0.2.18 (via glib) was updated to 0.2.19. Two warnings remain, both behind `sctk-adwaita` 0.10, which pins `smithay-client-toolkit` 0.19:
+  - `memmap2` 0.8.0 (RUSTSEC-2026-0186, unsound): an unchecked range in `advise_range` and `flush_range`. Its only user, `xkbcommon` 0.7, just maps the keymap and calls neither, so it isn't reachable. It goes away with an `smithay-client-toolkit` 0.20+ upgrade, which needs a newer `sctk-adwaita`.
+  - `ttf-parser` 0.25.1 (RUSTSEC-2026-0192, unmaintained): parses only the local font the title bar is drawn with, never server data. No maintained replacement yet.
 
 ## M1 progress
 - `crates/session` (`rustytsc-session` binary): one xdg_toplevel showing the desktop through wl_shm buffers.

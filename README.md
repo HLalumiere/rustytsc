@@ -93,7 +93,7 @@ Everything here was tested live against a Windows 11 host on WSLg, unless it say
 - **Auto-reconnect**, as mstsc: when the connection drops (a network break, or a broken UDP tunnel), the session tries again on its own, first at once, then every 3 s, up to 20 times (`autoreconnection enabled`, `autoreconnect max retries`). A notice over the desktop shows the attempt; closing the window stops it. Input typed while it is away isn't replayed. Passed live (A15 to A17), including a broken UDP tunnel.
 - **Admin and credential modes:** `/admin`, `/restrictedAdmin` and `/remoteGuard`.
 - **Passwords** are asked in the terminal for now, which names the computer or gateway they go to, and wiped from memory after use.
-- **Security audit (2026-12-02)** of all of our code and FreeRDP's UDP path: findings and what stays open are in [docs/STATUS.md](docs/STATUS.md#full-security-audit-2026-12-02).
+- **Security audit (2026-12-02)** of all of our code, FreeRDP's UDP path and the Rust dependencies (`cargo audit`: no vulnerabilities): findings and what stays open are in [docs/STATUS.md](docs/STATUS.md#full-security-audit-2026-12-02).
 
 ### Redirection
 - **Clipboard** in both directions: text, files (through FreeRDP's FUSE-backed helper: remote files appear in local file managers and copy on demand; local files are served to the server as it reads them), HTML (Windows' "HTML Format" ↔ `text/html`), RTF (↔ `text/rtf`) and images (PNG, and Windows bitmaps converted to and from PNG). The host's "Restrict clipboard transfer" policies decide which of these the server lets through.
