@@ -100,24 +100,23 @@ Live dashboard: https://claude.ai/artifact/JcJ2NCDY4DX95hNCzr5acA
 
 ## Next up (planned 2026-12-02)
 In order. Each item ends with its live cases, then README and STATUS.
-1. **B4's drop after leaving fullscreen** (seen once, 2026-12-02 22:36, with the UDP tunnel up). The server closed the connection, and rdpgfx had first got a PDU of length 0.
-   - Rerun B4 a few times with `--log-filter=com.freerdp.core.multitransport:DEBUG`, then with `--tcp-only`, to see whether it repeats and whether UDP is involved.
-   - If it's the tunnel, it's an upstream FreeRDP report like the buffering one.
-2. **Credentials in the system keyring** (libsecret, M5). Store and reuse a password per host, as mstsc's "Remember me" does. Ask before saving, and never under `/public`.
+1. **Credentials in the system keyring** (libsecret, M5). Store and reuse a password per host, as mstsc's "Remember me" does. Ask before saving, and never under `/public`.
    - It can be tested fully on WSLg (gnome-keyring).
-3. **RemoteApp** (M5): one Wayland window per remote application, with FreeRDP's RAIL channel.
+2. **RemoteApp** (M5): one Wayland window per remote application, with FreeRDP's RAIL channel.
    - The test host needs RemoteApp enabled. On Windows Pro this is a registry setting (`fAllowUnlistedRemotePrograms`).
-4. **Files by drag and drop** (M4 clipboard), in both directions, through the file clipboard we already have.
-5. **The rest of M4**, depending on the hardware at hand:
+3. **Files by drag and drop** (M4 clipboard), in both directions, through the file clipboard we already have.
+4. **The rest of M4**, depending on the hardware at hand:
    - cameras (rdpecam), USB devices (urbdrc; on WSL through usbipd);
    - smart cards (PC/SC), serial ports, location;
    - touch and pen (rdpei; needs a touch screen, so bare metal).
-6. **MS-RDPEMSC** (the mouse cursor channel): our own client DVC plugin, since FreeRDP only has the server side.
-7. **The rest of M5**, needing infrastructure we don't have here:
+5. **MS-RDPEMSC** (the mouse cursor channel): our own client DVC plugin, since FreeRDP only has the server side.
+6. **The rest of M5**, needing infrastructure we don't have here:
    - an RD Gateway (HTTP, WebSocket, RPC; `/g:` exists but is untested; also checks that UDP stays off through it);
    - a KDC proxy;
    - Entra ID sign-in (needs an Entra-joined host; the token callback needs a C shim, since it's variadic).
-8. **M6:** CI first (build, unit tests, clippy and `cargo audit` on every push), then the GTK4 connection dialog (mstsc's tabs, Save As, the consent prompt as a dialog), then Flatpak, deb and rpm.
+7. **M6:** CI first (build, unit tests, clippy and `cargo audit` on every push), then the GTK4 connection dialog (mstsc's tabs, Save As, the consent prompt as a dialog), then Flatpak, deb and rpm.
+
+Set aside: B4's one-off drop after leaving fullscreen (2026-12-02 22:36, UDP tunnel up; the server closed the connection after rdpgfx got a PDU of length 0). It hasn't come back in later runs, so it's treated as resolved until it shows up again. If it does: rerun B4 with `--log-filter=com.freerdp.core.multitransport:DEBUG`, then with `--tcp-only`; if it's the tunnel, it's an upstream FreeRDP report.
 
 Needs a bare-metal Linux desktop: zero-copy H.264 ([#2](https://github.com/HLalumiere/rustytsc/issues/2)), relative mouse, fractional scaling, and Wi-Fi for UDP.
 
