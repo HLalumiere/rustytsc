@@ -1,9 +1,9 @@
 # Live test groups
 
-The full live test in run order: 29 groups, one connection each. Only the cases that need you are listed. The other 24 are **automatic**: the runner decides them from the session log, asks no verdict, and closes the session itself when one is a group's last. Each group's setup is in [`tests/live/cases.toml`](../tests/live/cases.toml), and [LIVE-TESTS.md](LIVE-TESTS.md) has the design and the catalogue by area. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
+The full live test in run order: 32 groups, one connection each. Only the cases that need you are listed. The other 26 are **automatic**: the runner decides them from the session log, asks no verdict, and closes the session itself when one is a group's last. Each group's setup is in [`tests/live/cases.toml`](../tests/live/cases.toml), and [LIVE-TESTS.md](LIVE-TESTS.md) has the design and the catalogue by area. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
 
 ## How a group runs
-- The runner prints `=== Group N/29: <id> ... ===` and connects once. The session's own output goes to its log, not the terminal; only the certificate question and sign-in prompts show there.
+- The runner prints `=== Group N/32: <id> ... ===` and connects once. The session's own output goes to its log, not the terminal; only the certificate question and sign-in prompts show there.
 - **The test panel:** each case that needs you shows in a panel at the top right of the session window, with its steps and pass criteria:
   1. do the steps, then click **Done** (D5: **Sample CPU**);
   2. the automatic checks appear in the panel: click **Pass**, **Fail**, **Skip** or **Retry**;
@@ -143,3 +143,13 @@ Automatic. Refused before connecting.
 
 ## 29. `H8`: --tcp-only
 Automatic. Connects with no UDP tunnel.
+
+## 30. `A15`: auto-reconnect after the connection breaks
+Setup: `RUSTYTSC_TEST_DROP=tcp:20` cuts the TCP connection 20 s after it is up.
+1. **A15** Open Notepad and type a few words, then wait. ✔ "Reconnecting to … Attempt 1 of 20" shows in the middle of the window, then the session comes back by itself (no sign-in prompt), with Notepad and its text; typing and the mouse work.
+
+## 31. `A16`: auto-reconnect after the UDP tunnel breaks
+Automatic. Cuts the UDP tunnel's socket 20 s in; passes when the session comes back. Needs UDP 3389 to the host, as H5.
+
+## 32. `A17`: auto-reconnect turned off
+Automatic. `autoreconnection enabled:i:0`, then the connection is cut: the session ends with an error and doesn't try again.

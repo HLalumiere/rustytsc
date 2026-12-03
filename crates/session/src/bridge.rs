@@ -30,6 +30,10 @@ pub enum Event {
     /// The server changed the pointer shape.
     Cursor(CursorShape),
     Clip(ClipEvent),
+    /// The connection broke; auto-reconnect tries again (attempt, of at most).
+    Reconnecting(u32, u32),
+    /// Auto-reconnect brought the session back.
+    Reconnected,
     /// The session is over; the process should exit.
     Ended(DisconnectReason),
     /// A message from the live test runner, for the test panel.
@@ -231,6 +235,15 @@ impl Handler for Bridge {
     /// Server logon notices are informational; print them.
     fn logon_error(&mut self, err: &LogonError) {
         eprintln!("server: {} / {}", prompt::clean(&err.kind_name, false), prompt::clean(&err.data_name, false));
+    }
+
+    /// Tell the Wayland thread, which shows it over the desktop.
+    fn reconnecting(&mut self, attempt: u32, max: u32) {
+        let _ = self.tx.send(Event::Reconnecting(attempt, max));
+    }
+
+    fn reconnected(&mut self) {
+        let _ = self.tx.send(Event::Reconnected);
     }
 
     /// Forward the reason; the Wayland loop exits on it.

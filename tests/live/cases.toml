@@ -718,3 +718,41 @@ steps = ""
 pass = "It connects over TCP alone: no UDP tunnel comes up."
 require_log = ["transport: TCP only (--tcp-only)", "signed in to the remote computer"]
 forbid_log = ["transport: reliable UDP tunnel ready"]
+
+# --- Auto-reconnect (last, so the groups before keep their numbers) -----------------
+# RUSTYTSC_TEST_DROP cuts the connection on purpose (crates/session/src/testdrop.rs).
+
+[[case]]
+id = "A15"
+area = "connection"
+title = "Auto-reconnect after the connection breaks"
+args = ["/w:1600", "/h:900"]
+env = { "RUSTYTSC_TEST_DROP" = "tcp:20" }
+steps = "Open Notepad and type a few words. 20 s after connecting, the test cuts the connection to the server: watch the window."
+pass = "A notice 'Reconnecting to … Attempt 1 of 20' shows in the middle of the window, then the session comes back on its own, with no sign-in prompt, Notepad and its text still there. Typing and the mouse work again."
+require_log = ["test: cut 1 TCP socket", "reconnecting: attempt 1 of 20", "reconnected"]
+
+[[case]]
+id = "A16"
+area = "connection"
+title = "Auto-reconnect after the UDP tunnel breaks"
+args = ["/w:1600", "/h:900"]
+env = { "RUSTYTSC_TEST_DROP" = "udp:20" }
+auto = true
+steps = ""
+pass = "The UDP tunnel comes up; when its socket is cut, the connection ends and auto-reconnect brings the session back."
+require_log = ["transport: reliable UDP tunnel ready", "test: cut 1 UDP socket", "reconnecting: attempt 1 of", "reconnected"]
+
+[[case]]
+id = "A17"
+area = "connection"
+title = "Auto-reconnect turned off in the file"
+args = ["/w:1600", "/h:900"]
+rdp = { "autoreconnection enabled" = "i:0" }
+env = { "RUSTYTSC_TEST_DROP" = "tcp:15" }
+auto = true
+steps = ""
+pass = "When the connection is cut, the session ends with an error instead of reconnecting."
+require_log = ["test: cut 1 TCP socket", "Connection failed"]
+forbid_log = ["reconnecting: attempt"]
+exit = "nonzero"

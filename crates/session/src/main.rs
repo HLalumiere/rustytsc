@@ -17,6 +17,7 @@ mod pipe;
 mod prompt;
 mod render;
 mod sound;
+mod testdrop;
 mod ui;
 
 use std::process::ExitCode;
@@ -122,7 +123,7 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
 
     let fullscreen = opts.fullscreen || (opts.width.is_none() && cfg.display.screen_mode == ScreenMode::Fullscreen);
     let (width, height) = desktop_size(&opts, &cfg, fullscreen, app.output_pixels());
-    let mut settings = build_settings(&opts, file.as_ref(), width, height).map_err(|e| format!("settings: {e}"))?;
+    let mut settings = build_settings(&opts, file.as_ref(), &cfg, width, height).map_err(|e| format!("settings: {e}"))?;
     let host = settings.server_hostname().unwrap_or_default();
     if host.is_empty() {
         return Err("no remote computer given (full address or /v:)".into());
@@ -169,6 +170,10 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
     let (tx, rx) = channel::channel();
     app.tx = Some(tx.clone());
     app.start_test_panel(&tx);
+    if app.under_test() {
+        let port = settings.get_u32(U::FreeRDP_ServerPort);
+        app.test_drop = testdrop::from_env(u16::try_from(port).unwrap_or(3389));
+    }
     let gpu_pipeline = app.gpu.is_some();
     // Our own player unless RUSTYTSC_AUDIO=freerdp (FreeRDP's PulseAudio backend, to compare).
     let audio = (std::env::var("RUSTYTSC_AUDIO").as_deref() != Ok("freerdp"))
@@ -247,7 +252,7 @@ fn desktop_size(opts: &cli::Options, cfg: &RdpConfig, fullscreen: bool, output: 
 
 /// FreeRDP settings from the file (redirections only if trusted) and the switches, which
 /// win over the file. One window for now: multi-monitor settings are turned off.
-fn build_settings(opts: &cli::Options, file: Option<&RdpFile>, width: u32, height: u32) -> Result<Settings, freerdp::Error> {
+fn build_settings(opts: &cli::Options, file: Option<&RdpFile>, cfg: &RdpConfig, width: u32, height: u32) -> Result<Settings, freerdp::Error> {
     let mut s = Settings::new()?;
     s.apply_client_defaults()?;
     if let Some(f) = file {
@@ -289,6 +294,10 @@ fn build_settings(opts: &cli::Options, file: Option<&RdpFile>, width: u32, heigh
         s.set_bool(B::FreeRDP_SupportMultitransportUdp, false)?;
         eprintln!("transport: TCP only (--tcp-only), a UDP tunnel will be declined");
     }
+    // Auto-reconnect is on unless the file turns it off, as in mstsc (FreeRDP's default
+    // is off, and its file parser only sets it when the key is there).
+    s.set_bool(B::FreeRDP_AutoReconnectionEnabled, cfg.auto_reconnect)?;
+    s.set_u32(U::FreeRDP_AutoReconnectMaxRetries, cfg.auto_reconnect_max_retries.clamp(1, 1000))?;
     for k in [B::FreeRDP_UseMultimon, B::FreeRDP_ForceMultimon, B::FreeRDP_SpanMonitors, B::FreeRDP_SmartSizing] {
         s.set_bool(k, false)?;
     }

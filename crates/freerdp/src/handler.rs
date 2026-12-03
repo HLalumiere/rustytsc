@@ -303,6 +303,16 @@ pub trait Handler: Send + 'static {
         let _ = err;
     }
 
+    /// The connection broke and auto-reconnect is about to try again (session thread):
+    /// attempt `attempt` (from 1) of `max`. Frames and acknowledgements of the old
+    /// connection are void; the session's input is dropped until it is back.
+    fn reconnecting(&mut self, attempt: u32, max: u32) {
+        let _ = (attempt, max);
+    }
+
+    /// Auto-reconnect succeeded: the session is back on a new connection, same desktop.
+    fn reconnected(&mut self) {}
+
     /// The session ended. Called once, last.
     fn disconnected(&mut self, reason: DisconnectReason) {
         let _ = reason;

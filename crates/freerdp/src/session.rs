@@ -89,6 +89,9 @@ struct Shared {
     ctx: Mutex<Option<CtxPtr>>,
     /// Clipboard file copy (also reachable from the callbacks through `State`).
     files: Arc<crate::clipfiles::Files>,
+    /// The local side ended the session (also `State::disconnect_requested`). Unlike the
+    /// queued `Disconnect`, auto-reconnect sees it while it waits between attempts.
+    stop: Arc<AtomicBool>,
 }
 
 impl Drop for Shared {
@@ -189,10 +192,13 @@ impl SessionHandle {
 
     /// Ask the session to end (also interrupts a connect in progress). Doesn't wait.
     pub fn disconnect(&self) {
+        self.shared.stop.store(true, Ordering::SeqCst);
         let _ = self.tx.send(Command::Disconnect);
         unsafe { sys::SetEvent(self.shared.wake.0) };
         if let Some(CtxPtr(ctx)) = *self.shared.ctx.lock().unwrap() {
-            unsafe { sys::SetEvent(sys::freerdp_abort_event(ctx)) };
+            // Marks the connection cancelled too, which ends an auto-reconnect attempt
+            // (each attempt resets the abort event, but not a cancellation).
+            unsafe { sys::freerdp_abort_connect_context(ctx) };
         }
     }
 
@@ -234,7 +240,7 @@ impl Session {
         if wake.is_null() {
             return Err(Error::Context);
         }
-        let shared = Arc::new(Shared { wake: Handle(wake), stats: Arc::new(crate::stats::Counters::new()), ctx: Mutex::new(None), files: Default::default() });
+        let shared = Arc::new(Shared { wake: Handle(wake), stats: Arc::new(crate::stats::Counters::new()), ctx: Mutex::new(None), files: Default::default(), stop: Default::default() });
         let (tx, rx) = mpsc::channel();
         let thread_shared = shared.clone();
         let thread = std::thread::Builder::new()
@@ -254,7 +260,7 @@ pub(crate) struct State {
     damage: Mutex<Vec<Rect>>,
     /// The clipboard channel, while connected.
     pub(crate) cliprdr: crate::clipboard::Channel,
-    disconnect_requested: AtomicBool,
+    disconnect_requested: Arc<AtomicBool>,
     /// Dynamic resolution (Display Control channel).
     pub(crate) display: crate::display::Display,
     /// Connection statistics (shared with the handle).
@@ -322,7 +328,7 @@ fn run(settings: Settings, handler: Box<dyn Handler>, rx: Receiver<Command>, sha
         handler: Mutex::new(handler),
         damage: Mutex::new(Vec::new()),
         cliprdr: crate::clipboard::Channel::new(),
-        disconnect_requested: AtomicBool::new(false),
+        disconnect_requested: shared.stop.clone(),
         display: crate::display::Display::new(shared.wake.0),
         gfx: crate::gfx::new_pipeline(),
         gfx_acks: Mutex::new(Default::default()),
@@ -460,10 +466,17 @@ unsafe fn session_loop(
         }
 
         if sys::freerdp_check_event_handles(ctx) == 0 {
-            if sys::client_auto_reconnect(instance) != 0 {
-                continue;
+            // FreeRDP tries again only after a network break with auto-reconnect on (the
+            // file's `autoreconnection enabled`), calling `retry_dialog` before each try.
+            if state(ctx).disconnect_requested() || sys::client_auto_reconnect(instance) == 0 {
+                break;
             }
-            break;
+            eprintln!("reconnected");
+            match drop_stale_commands(ctx, rx) {
+                Some(reason) => return reason,
+                None => state(ctx).handler().reconnected(),
+            }
+            continue;
         }
         state(ctx).stats.sample(ctx);
         state(ctx).display.flush();
@@ -478,6 +491,66 @@ unsafe fn session_loop(
     } else {
         DisconnectReason::Error(last_error(ctx))
     }
+}
+
+/// After a reconnect: drop what was queued for the old connection. Input typed while
+/// the session was away isn't replayed into the new one (mstsc drops it too), frame
+/// acknowledgements and clipboard replies answer the old channels. The latest desktop
+/// size and layout still apply. `Some` if the local side ended the session meanwhile.
+///
+/// # Safety
+/// `ctx` must be the live context, on the session thread.
+unsafe fn drop_stale_commands(ctx: *mut sys::rdpContext, rx: &Receiver<Command>) -> Option<DisconnectReason> {
+    loop {
+        match rx.try_recv() {
+            Ok(Command::Input(_) | Command::Clip(_) | Command::GfxAck(_)) => {}
+            Ok(Command::Resize(w, h)) => state(ctx).display.request(w, h),
+            Ok(Command::Layout(l)) => state(ctx).display.request_layout(&l),
+            Ok(Command::Disconnect) | Err(TryRecvError::Disconnected) => {
+                state(ctx).request_disconnect();
+                return Some(DisconnectReason::Local);
+            }
+            Err(TryRecvError::Empty) => return None,
+        }
+    }
+}
+
+/// Pause between reconnect attempts (the first one goes at once).
+const RECONNECT_PAUSE: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// FreeRDP's `RetryDialog`, called before each reconnect attempt (`what` "connection",
+/// `current` from 0) and while an Azure VM starts (`what` "arm-transport", left to
+/// FreeRDP's own). Tells the handler, waits [`RECONNECT_PAUSE`] before every attempt but
+/// the first, and returns the pause FreeRDP adds after a failed attempt (none: we wait
+/// here, where a local disconnect can cut the wait short). -1 stops reconnecting.
+unsafe extern "C" fn retry_dialog(
+    instance: *mut sys::freerdp,
+    what: *const c_char,
+    current: usize,
+    userarg: *mut c_void,
+) -> sys::SSIZE_T {
+    guard(-1, || {
+        if what.is_null() || std::ffi::CStr::from_ptr(what).to_bytes() != b"connection" {
+            return sys::client_common_retry_dialog(instance, what, current, userarg);
+        }
+        let ctx = (*instance).context;
+        let st = state(ctx);
+        let max = SettingsRef::from_raw((*ctx).settings).get_u32(sys::FreeRDP_Settings_Keys_UInt32::FreeRDP_AutoReconnectMaxRetries);
+        if current > 0 {
+            let until = std::time::Instant::now() + RECONNECT_PAUSE;
+            while std::time::Instant::now() < until && !st.disconnect_requested() {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+        if st.disconnect_requested() {
+            return -1;
+        }
+        let attempt = u32::try_from(current).unwrap_or(u32::MAX).saturating_add(1);
+        // The live tests look for this line.
+        eprintln!("reconnecting: attempt {attempt} of {max}");
+        st.handler().reconnecting(attempt, max);
+        0
+    })
 }
 
 /// Translate one [`InputEvent`] into FreeRDP input calls. Coordinates are clamped to
@@ -634,6 +707,7 @@ unsafe fn install_callbacks(ctx: *mut sys::rdpContext, instance: *mut sys::freer
     i.PresentGatewayMessage = Some(present_gateway_message);
     i.ChooseSmartcard = Some(choose_smartcard);
     i.LogonErrorInfo = Some(logon_error_info);
+    i.RetryDialog = Some(retry_dialog);
     // The token callback is variadic, which stable Rust can't define, and both of
     // FreeRDP's versions fall back to a stdin prompt. Leaving it unset makes Entra ID
     // (AAD) sign-in fail cleanly until the browser flow exists (milestone M5).

@@ -89,6 +89,7 @@ Everything here was tested live against a Windows 11 host on WSLg, unless it say
   - `--trust-file` applies a file you wrote yourself.
 - **Signed `.rdp` files** (`rdpsign.exe`) are checked as mstsc checks them: the summary names the publisher when the signature holds and the certificate chains to an authority this machine trusts, and says so when it doesn't. A file changed after signing, or with a secure setting outside its signature, is refused (`--trust-file` overrides). Redirections still need `/allow:`, as mstsc still asks.
 - **Reliable UDP transport** (MS-RDPEUDP, through FreeRDP's client, still marked experimental there): when the server offers it, the graphics, audio and other dynamic channels move to a UDP tunnel next to the TCP connection, as with mstsc. Not through a gateway or proxy; lossy UDP isn't implemented. `--tcp-only` keeps everything on TCP.
+- **Auto-reconnect**, as mstsc: when the connection drops (a network break, or a broken UDP tunnel), the session tries again on its own, first at once, then every 3 s, up to 20 times (`autoreconnection enabled`, `autoreconnect max retries`). A notice over the desktop shows the attempt; closing the window stops it. Input typed while it is away isn't replayed. Unit-tested; live tests A15 to A17 are written but not run yet.
 - **Admin and credential modes:** `/admin`, `/restrictedAdmin` and `/remoteGuard`.
 - **Passwords** are asked in the terminal for now, which names the computer or gateway they go to, and wiped from memory after use.
 - **Security audit (2026-12-02)** of all of our code and FreeRDP's UDP path: findings and what stays open are in [docs/STATUS.md](docs/STATUS.md#full-security-audit-2026-12-02).
@@ -123,7 +124,7 @@ Everything here was tested live against a Windows 11 host on WSLg, unless it say
 - **Sign-in:** Kerberos KDC proxy, smart card logon and Entra ID (AAD).
 - **RemoteApp:** each remote application in its own window.
 - **Signed `.rdp` files:** verification of the file's signature.
-- **Credentials and reconnect:** credentials kept in the system keyring, and auto-reconnect.
+- **Credentials:** credentials kept in the system keyring.
 - **App:** a GTK4 connection dialog with mstsc's tabs, Save As `.rdp`, and opening `.rdp` files from the file manager.
 - **Packaging:** Flatpak, deb and rpm packages, and CI.
 
@@ -182,6 +183,7 @@ Credentials and certificate questions are asked in the terminal for now.
 | `RUSTYTSC_DECODER=software\|cuda\|vaapi` | Choose the H.264 decoder (default: the first of NVDEC, VA-API and software that works) |
 | `WLOG_LEVEL`, `WLOG_FILTER` | FreeRDP's log level and filter, e.g. `WLOG_FILTER=com.freerdp.channels.drdynvc.client:DEBUG` |
 | `RUSTYTSC_CREDENTIALS_FD` | Used by the live test runner: the first sign-in reads the account and password from this file descriptor |
+| `RUSTYTSC_TEST_DROP=tcp:20` | Used by the live test runner (ignored otherwise): cut the connection to the server 20 s after it is up (`udp:20`: the UDP tunnel), to test auto-reconnect |
 
 The live test runner also uses `rustytsc-session --capabilities`. It prints what this machine offers (GPU, decoders, compositor protocols, monitors), one line each, then exits.
 

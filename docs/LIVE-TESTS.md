@@ -90,7 +90,7 @@ A `[[session]]` in the catalogue holds one setup (keys, switches, environment, c
 
 A case joins a session only if its checks hold in that setup. When a log check depends on the setup, it is worded for the shared one (I1 and I2 share one drive line).
 
-**Automatic cases** (`auto = true`, 22 of the 67) are those the log decides alone: a sign-in, a log line, a backend that must or mustn't load, a skipped drive. The runner asks no verdict for them. It waits until the session signs in (its own `signed in to the remote computer` line, which shows whatever FreeRDP's log levels are) and the case's required lines appear, or the session ends, or 2 minutes pass, then judges from the checks. When the case is the group's last, it closes the session itself. They aren't in the group guide.
+**Automatic cases** (`auto = true`, 26 of the 71) are those the log decides alone: a sign-in, a log line, a backend that must or mustn't load, a skipped drive. The runner asks no verdict for them. It waits until the session signs in (its own `signed in to the remote computer` line, which shows whatever FreeRDP's log levels are) and the case's required lines appear, or the session ends, or 2 minutes pass, then judges from the checks. When the case is the group's last, it closes the session itself. They aren't in the group guide.
 
 **Quiet console:** the session's output goes only to the log. The certificate question, its details, and the sign-in prompts write to the terminal directly, so they still show. When a session ends unexpectedly, the runner prints how it ended (exit code or signal) and its last non-INFO log lines.
 
@@ -145,6 +145,9 @@ You can stop and resume (`run.sh --resume`), or rerun the failures only (`run.sh
 | A10 gateway | `gatewayhostname:s:<gateway>` | | Connects through the gateway | | a gateway entered |
 | A11 disconnect | | Close with the bar's × | Exits at once with status 0, no error | exit 0 | |
 | A12 server ends session | | Sign out on the remote (Start → Sign out) | Exits with the server's reason, readable | exit ≠ 0 with reason | |
+| A15 auto-reconnect | `RUSTYTSC_TEST_DROP=tcp:20` (shuts the TCP socket 20 s in; honoured only under the runner) | Type in Notepad, wait | "Reconnecting… Attempt 1 of 20" over the desktop, then the session is back with no prompt, Notepad intact | `test: cut 1 TCP socket`, `reconnecting: attempt 1 of 20`, `reconnected` | |
+| A16 reconnect after UDP breaks | `RUSTYTSC_TEST_DROP=udp:20` | | The UDP tunnel's socket is cut; the session comes back | `tunnel ready`, `test: cut 1 UDP socket`, `reconnected` (auto) | UDP to the host |
+| A17 reconnect off | `autoreconnection enabled:i:0`, `RUSTYTSC_TEST_DROP=tcp:15` | | The session ends with an error, no retry | `Connection failed`; never `reconnecting:`; exit ≠ 0 (auto) | |
 
 ### B. Display and window
 | Id | Setup | You do | Pass when | Auto | Requires |

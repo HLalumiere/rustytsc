@@ -63,6 +63,7 @@ mod clip;
 mod bar;
 mod frame;
 pub mod multi;
+mod notice;
 mod overlay;
 mod resize;
 mod caps;
@@ -237,6 +238,11 @@ pub struct App {
     pub(super) pending_acks: Vec<u32>,
     /// The live test runner's panel (inert unless the runner started us).
     test: testpanel::TestPanel,
+    /// Auto-reconnect is trying again: (attempt, of at most), shown by [`notice`].
+    reconnecting: Option<(u32, u32)>,
+    notice: Option<notice::Notice>,
+    /// Live tests: break the connection once it is up (see [`crate::testdrop`]).
+    pub test_drop: Option<crate::testdrop::Plan>,
     /// "signed in" was printed (once per session).
     signed_in_said: bool,
     /// Fallback for [`pending_acks`](Self::pending_acks) when no window draws.
@@ -333,6 +339,9 @@ impl App {
             pending_acks: Vec::new(),
             ack_timer: None,
             test: testpanel::TestPanel::default(),
+            reconnecting: None,
+            notice: None,
+            test_drop: None,
             signed_in_said: false,
         })
     }
@@ -356,6 +365,23 @@ impl App {
         self.test = testpanel::TestPanel::start(tx);
     }
 
+    /// Whether the live test runner started this session.
+    pub fn under_test(&self) -> bool {
+        self.test.active()
+    }
+
+    /// Live tests: break the connection once, [`test_drop`](Self::test_drop)'s delay
+    /// after it first came up.
+    fn schedule_test_drop(&mut self) {
+        use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
+        let Some(plan) = self.test_drop.take() else { return };
+        let _ = self.loop_handle.insert_source(Timer::from_duration(plan.after), move |_, _, _: &mut App| {
+            let n = crate::testdrop::cut(&plan);
+            eprintln!("test: cut {n} {} socket(s) to the server", if plan.udp { "UDP" } else { "TCP" });
+            TimeoutAction::Drop
+        });
+    }
+
     /// The queue handle, for code outside Wayland callbacks.
     pub fn qh(&self) -> QueueHandle<Self> {
         self.qh.clone()
@@ -377,6 +403,18 @@ impl App {
                 }
                 self.shared.desktop().reset(w, h);
                 self.create_window(qh);
+                self.schedule_test_drop();
+            }
+            Event::Reconnecting(attempt, max) => {
+                // Frames of the old connection are void: nothing of it is acknowledged.
+                self.pending_acks.clear();
+                self.reconnecting = Some((attempt, max));
+                self.update_notice();
+            }
+            Event::Reconnected => {
+                self.pending_acks.clear();
+                self.reconnecting = None;
+                self.update_notice();
             }
             Event::SignedIn(user) => {
                 self.user = Some(crate::prompt::clean(&user, false));
@@ -901,6 +939,7 @@ impl App {
         self.rel.focus = None;
         self.shortcuts.focus = None;
         self.drop_test_panel();
+        self.drop_notice();
         self.win = None; // renderer, frame and toplevel, in that order
         self.pointer_serial = None;
         let qh = self.qh();
@@ -997,6 +1036,7 @@ impl WindowHandler for App {
             self.bar_on_return();
         }
         self.update_test_panel();
+        self.update_notice();
         // And the desktop follows the window, once it settles.
         self.follow_window_size();
         // Multi-monitor: one window per monitor while fullscreen, one window otherwise.
