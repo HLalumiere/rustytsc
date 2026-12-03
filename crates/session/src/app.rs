@@ -423,6 +423,11 @@ impl App {
                 }
                 self.shared.desktop().reset(w, h);
                 self.create_window(qh);
+                // The first frames can be a one-colour placeholder too (red at logon):
+                // nothing shows until the server has drawn the desktop (2 s at most).
+                if self.gpu.is_some() && !self.shown_once {
+                    self.hold_picture("first picture");
+                }
                 self.schedule_test_drop();
                 if std::mem::take(&mut self.stats_at_start) {
                     self.toggle_overlay();
