@@ -88,8 +88,12 @@ impl Capture {
         self.data.len() as f64 / f64::from(self.rate) / f64::from(self.channels)
     }
 
+    /// A new file only (never through a link someone left at the name, in a shared
+    /// temporary directory), readable by us alone: it holds the session's sound.
     fn save(&self) -> std::io::Result<()> {
-        let mut f = std::io::BufWriter::new(std::fs::File::create(&self.path)?);
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&self.path)?;
+        let mut f = std::io::BufWriter::new(file);
         f.write_all(&wav_header(self.rate, self.channels, self.data.len()))?;
         for s in &self.data {
             f.write_all(&s.to_le_bytes())?;
@@ -158,6 +162,13 @@ mod tests {
         assert_eq!(bytes.len(), 44 + 2 * (10 + 2));
         assert_eq!(i16::from_le_bytes([bytes[44], bytes[45]]), 1);
         assert_eq!(i16::from_le_bytes([bytes[44 + 22], bytes[45 + 22]]), 3000);
+        // Ours alone, and never written over: a file already at the name stays as it was.
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        let mut c = Capture::new(path.clone(), 10, 2);
+        c.add(&[0, 0, 3000, 3000]);
+        drop(c);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
         std::fs::remove_file(&path).unwrap();
     }
 }
