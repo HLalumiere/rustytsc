@@ -245,6 +245,8 @@ pub struct App {
     /// screen keeps the last picture (the server deletes and recreates every surface,
     /// which would show black meanwhile).
     hold_frames: bool,
+    /// Pixels the new connection has drawn since it came back (see [`drawn_area`]).
+    held_area: u64,
     /// Live tests: break the connection once it is up (see [`crate::testdrop`]).
     pub test_drop: Option<crate::testdrop::Plan>,
     /// "signed in" was printed (once per session).
@@ -346,6 +348,7 @@ impl App {
             reconnecting: None,
             notice: None,
             hold_frames: false,
+            held_area: 0,
             test_drop: None,
             signed_in_said: false,
         })
@@ -419,6 +422,7 @@ impl App {
             }
             Event::Reconnected => {
                 self.pending_acks.clear();
+                self.held_area = 0;
                 self.reconnecting = None;
                 self.update_notice();
                 // Normally the new connection's first drawn frame releases the hold.
@@ -575,8 +579,17 @@ impl App {
                         add_damage(&mut win.damage, *r);
                     }
                 }
-                if self.hold_frames && self.reconnecting.is_none() && draws(frame) {
-                    self.hold_frames = false;
+                if self.hold_frames && self.reconnecting.is_none() {
+                    // Released once the new connection has drawn about the whole desktop,
+                    // not on its first small fill, which flashed.
+                    self.held_area += drawn_area(frame);
+                    let desk = {
+                        let d = self.shared.desktop();
+                        u64::from(d.width) * u64::from(d.height)
+                    };
+                    if self.held_area * 10 >= desk * 9 {
+                        self.hold_frames = false;
+                    }
                 }
                 if !self.hold_frames {
                     self.present(qh);
@@ -1375,15 +1388,45 @@ fn fit(size: (u32, u32), max: Option<(u32, u32)>) -> (u32, u32) {
 /// draws nothing.
 const HOLD_AFTER_RECONNECT: Duration = Duration::from_secs(2);
 
-/// Whether a graphics frame puts pixels on a surface (not only creates or maps them).
-fn draws(frame: &freerdp::GfxFrame) -> bool {
+/// Pixels a graphics frame draws on surfaces (overlaps counted twice; creating, mapping
+/// and caching draw nothing).
+fn drawn_area(frame: &freerdp::GfxFrame) -> u64 {
     use freerdp::GfxOp as O;
-    frame.ops.iter().any(|op| matches!(op, O::Upload { .. } | O::UploadYuv { .. } | O::Fill { .. } | O::Copy { .. } | O::FromCache { .. }))
+    let area = |w: i64, h: i64| (w.max(0) * h.max(0)) as u64;
+    let rect = |r: &freerdp::Rect| area(i64::from(r.width), i64::from(r.height));
+    frame
+        .ops
+        .iter()
+        .map(|op| match op {
+            O::Upload { rect: r, .. } | O::UploadYuv { rect: r, .. } => rect(r),
+            O::Fill { rects, .. } => rects.iter().map(rect).sum(),
+            O::Copy { rect: r, to, .. } => rect(r) * to.len() as u64,
+            O::FromCache { width, height, to, .. } => area(i64::from(*width), i64::from(*height)) * to.len() as u64,
+            _ => 0,
+        })
+        .sum()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::fit;
+
+    #[test]
+    fn drawn_area_counts_pixels_drawn() {
+        use freerdp::{GfxOp as O, Rect};
+        let r = Rect { x: 0, y: 0, width: 10, height: 20 };
+        let frame = freerdp::GfxFrame {
+            ops: vec![
+                O::Create { id: 1, width: 100, height: 100 },
+                O::Upload { id: 1, rect: r, bgra: vec![] },
+                O::Fill { id: 1, rects: vec![r, r], bgr: [0; 3] },
+                O::Copy { src: 1, dst: 1, rect: r, to: vec![(0, 0); 3] },
+                O::FromCache { slot: 0, id: 1, width: 5, height: 4, to: vec![(0, 0)] },
+            ],
+            frame_id: None,
+        };
+        assert_eq!(drawn_area(&frame), 200 + 400 + 600 + 20);
+    }
+    use super::{drawn_area, fit};
 
     #[test]
     fn windows_fit_the_screen() {
