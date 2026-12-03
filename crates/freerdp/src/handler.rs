@@ -85,6 +85,10 @@ pub struct LogonError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthRequest {
     pub reason: AuthReason,
+    /// Where the credentials go: the RD Gateway for [`AuthReason::Gateway`], else the
+    /// remote computer (which a server redirection may have changed since the start).
+    /// Comes from the file or the server, so it is untrusted text.
+    pub host: Option<String>,
     /// Current values, used to pre-fill a prompt.
     pub username: Option<String>,
     pub domain: Option<String>,
@@ -354,6 +358,6 @@ mod tests {
             redirect: false,
         };
         assert_eq!(h.verify_certificate(&info), CertificateDecision::Reject);
-        assert!(h.authenticate(&AuthRequest { reason: AuthReason::Nla, username: None, domain: None, has_password: false, retry: false }).is_none());
+        assert!(h.authenticate(&AuthRequest { reason: AuthReason::Nla, host: None, username: None, domain: None, has_password: false, retry: false }).is_none());
     }
 }

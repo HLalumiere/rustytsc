@@ -55,7 +55,8 @@ fn line_buffered_stdout() {
 
 /// Parse the command line, then [`run`] the session; prints usage on bad arguments.
 fn main() -> ExitCode {
-    // First thing, while this is the only thread.
+    // First thing, while this is the only thread and before any descriptor is opened.
+    pipe::claim_inherited();
     render::quiet_driver_probing();
     line_buffered_stdout();
     let opts =match cli::parse(std::env::args().skip(1)) {

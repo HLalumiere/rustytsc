@@ -1001,8 +1001,15 @@ unsafe extern "C" fn authenticate_ex(
 ) -> sys::BOOL {
     guard(0, || {
         let read = |p: *mut *mut c_char| if p.is_null() { None } else { cstr_opt(*p) };
+        let reason = auth_reason(reason);
+        use sys::FreeRDP_Settings_Keys_String as S;
+        let settings = SettingsRef::from_raw((*(*instance).context).settings);
+        let host = settings
+            .get_string(if reason == AuthReason::Gateway { S::FreeRDP_GatewayHostname } else { S::FreeRDP_ServerHostname })
+            .filter(|h| !h.is_empty());
         let req = AuthRequest {
-            reason: auth_reason(reason),
+            reason,
+            host,
             username: read(username),
             domain: read(domain),
             has_password: !password.is_null() && !(*password).is_null(),
@@ -1186,7 +1193,7 @@ mod tests {
 
     #[test]
     fn ip_literals_skip_kerberos() {
-        assert!(is_ip_literal("192.168.0.104"));
+        assert!(is_ip_literal("192.0.2.10"));
         assert!(is_ip_literal("[fe80::1]"));
         assert!(is_ip_literal("::1"));
         assert!(!is_ip_literal("dev-pc.corp.com"));

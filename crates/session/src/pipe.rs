@@ -5,6 +5,63 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd};
 use std::time::{Duration, Instant};
 
+/// Pipes the live test runner hands down, named in environment variables: credentials
+/// (`RUSTYTSC_CREDENTIALS_FD`) and the test panel's two pipes (`panelproto::ENV`).
+#[derive(Default)]
+pub struct Inherited {
+    pub credentials: Option<std::fs::File>,
+    pub test: Option<(std::fs::File, std::fs::File)>,
+}
+
+static INHERITED: std::sync::Mutex<Inherited> = std::sync::Mutex::new(Inherited { credentials: None, test: None });
+
+/// Claim the runner's pipes. Call first thing in `main`, while no other thread runs and
+/// before the process opens any descriptor of its own: a descriptor named by a variable
+/// is only taken if it is an open pipe, so a variable left set in a shell can't make us
+/// read and close something else. The variables are removed (nothing we start gets them).
+pub fn claim_inherited() {
+    let num = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<i32>().ok());
+    let credentials = num("RUSTYTSC_CREDENTIALS_FD").and_then(inherited);
+    let test = std::env::var(panelproto::ENV).ok().and_then(|v| {
+        let (a, b) = v.split_once(',')?;
+        let (a, b) = (a.trim().parse::<i32>().ok()?, b.trim().parse::<i32>().ok()?);
+        if a == b {
+            return None;
+        }
+        Some((inherited(a)?, inherited(b)?))
+    });
+    // Safety (edition 2024 would ask): single-threaded at this point.
+    std::env::remove_var("RUSTYTSC_CREDENTIALS_FD");
+    std::env::remove_var(panelproto::ENV);
+    *INHERITED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Inherited { credentials, test };
+}
+
+/// The runner's credentials pipe, once.
+pub fn take_credentials() -> Option<std::fs::File> {
+    INHERITED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).credentials.take()
+}
+
+/// The runner's test panel pipes (commands in, replies out), once.
+pub fn take_test_pipes() -> Option<(std::fs::File, std::fs::File)> {
+    INHERITED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).test.take()
+}
+
+/// Own descriptor `fd` if it is an open pipe other than stdin/stdout/stderr.
+fn inherited(fd: i32) -> Option<std::fs::File> {
+    use std::os::fd::FromRawFd;
+    if fd <= 2 {
+        return None;
+    }
+    // SAFETY: fstat only reads the descriptor's status into a zeroed struct.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 || st.st_mode & libc::S_IFMT != libc::S_IFIFO {
+        return None;
+    }
+    // SAFETY: called from `claim_inherited` before this process opened any descriptor of
+    // its own, so an open pipe here came from our parent and is ours to own and close.
+    Some(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
 /// Switch `fd` to non-blocking mode, so reads and writes return `WouldBlock` instead of
 /// waiting (the waiting happens in `poll`, which has a deadline).
 fn set_nonblocking(fd: &impl AsFd) -> io::Result<()> {
@@ -82,6 +139,23 @@ pub fn write_all<W: Write + AsFd>(w: &mut W, mut data: &[u8], timeout: Duration)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_pipes_are_taken_over() {
+        use std::os::fd::{AsRawFd, IntoRawFd};
+        let (r, mut w) = io::pipe().unwrap();
+        w.write_all(b"x").unwrap();
+        drop(w);
+        let mut f = inherited(r.into_raw_fd()).expect("a pipe is taken");
+        let mut s = String::new();
+        f.read_to_string(&mut s).unwrap();
+        assert_eq!(s, "x");
+        // A regular file, a closed descriptor and the standard streams are left alone.
+        let file = std::fs::File::open("/proc/self/stat").unwrap();
+        assert!(inherited(file.as_raw_fd()).is_none());
+        assert!(inherited(1_000_000).is_none());
+        assert!(inherited(0).is_none());
+    }
 
     #[test]
     fn reads_to_eof_within_limit() {

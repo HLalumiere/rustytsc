@@ -97,15 +97,10 @@ impl TestPanel {
     /// Under `RUSTYTSC_TEST_FD=<in>,<out>`, start reading the runner's messages (passed to
     /// the loop through `tx`) and keep `out` for replies. Inert otherwise.
     pub fn start(tx: &smithay_client_toolkit::reexports::calloop::channel::Sender<Event>) -> Self {
-        use std::os::fd::FromRawFd;
-        let Some((inp, out)) = std::env::var(panelproto::ENV).ok().and_then(|v| {
-            let (a, b) = v.split_once(',')?;
-            Some((a.trim().parse::<i32>().ok().filter(|&fd| fd > 2)?, b.trim().parse::<i32>().ok().filter(|&fd| fd > 2)?))
-        }) else {
+        // Claimed at start-up (see `pipe::claim_inherited`).
+        let Some((inp, out)) = crate::pipe::take_test_pipes() else {
             return Self::default();
         };
-        // Safety: the runner opened both descriptors for us; each is owned once, here.
-        let (inp, out) = unsafe { (std::fs::File::from_raw_fd(inp), std::fs::File::from_raw_fd(out)) };
         let tx = tx.clone();
         let _ = std::thread::Builder::new().name("test-panel".into()).spawn(move || {
             for line in std::io::BufReader::new(inp).lines() {

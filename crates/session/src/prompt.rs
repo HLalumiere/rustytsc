@@ -30,13 +30,12 @@ pub fn line(label: &str, echo: bool) -> Option<String> {
     use std::os::fd::AsRawFd;
     let tty = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").ok()?;
     let mut out = tty.try_clone().ok()?;
-    let mut reader = std::io::BufReader::new(tty.try_clone().ok()?);
     loop {
         write!(out, "{label}").ok()?;
         out.flush().ok()?;
         let mode = TtyMode::set(tty.as_raw_fd(), echo);
         let mut buf = Vec::new();
-        let res = reader.read_until(b'\n', &mut buf);
+        let res = read_line(&tty, &mut buf);
         drop(mode);
         if !echo {
             let _ = writeln!(out);
@@ -57,6 +56,32 @@ pub fn line(label: &str, echo: bool) -> Option<String> {
             }
         }
     }
+}
+
+/// Read up to and including a newline (or to end of input) into `out`, which is sized up
+/// front so it never reallocates and leaves a copy behind. No `BufReader`: its buffer
+/// would keep a password after it is freed, while this one is wiped. In canonical mode a
+/// terminal read returns at most one line, so nothing past the newline is consumed.
+fn read_line(mut tty: &std::fs::File, out: &mut Vec<u8>) -> std::io::Result<usize> {
+    const MAX: usize = 4096; // a terminal's line editor holds no more
+    out.reserve_exact(MAX);
+    let mut chunk = [0u8; 256];
+    let res = loop {
+        match tty.read(&mut chunk) {
+            Ok(0) => break Ok(out.len()),
+            Ok(n) => {
+                let room = MAX - out.len();
+                out.extend_from_slice(&chunk[..n.min(room)]);
+                if chunk[..n].contains(&b'\n') || out.len() == MAX {
+                    break Ok(out.len());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => break Err(e),
+        }
+    };
+    chunk.zeroize();
+    res
 }
 
 /// Terminal settings for one prompt: IUTF8 on, so the line editor's Backspace erases a
@@ -116,6 +141,10 @@ pub fn credentials(req: &AuthRequest) -> Option<Credentials> {
         AuthReason::FidoPin => "security key",
         _ => "remote computer",
     };
+    // Say where the password goes: the host comes from the file or a server redirection.
+    if let (false, Some(h)) = (pin, &req.host) {
+        tell(&format!("Signing in to the {what} {}", clean(h, false)));
+    }
     if req.has_password || req.retry {
         tell("The credentials were not accepted. Try again.");
     }
@@ -146,17 +175,21 @@ pub fn credentials(req: &AuthRequest) -> Option<Credentials> {
 /// they appear in no command line, environment value or file. Used once; later requests
 /// (a rejected password) prompt as usual.
 fn from_runner() -> Option<Credentials> {
-    use std::os::fd::FromRawFd;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static USED: AtomicBool = AtomicBool::new(false);
-    let fd: i32 = std::env::var("RUSTYTSC_CREDENTIALS_FD").ok()?.parse().ok().filter(|&fd| fd > 2)?;
-    if USED.swap(true, Ordering::SeqCst) {
-        return None;
+    // Claimed at start-up (only if it is a pipe), and taken once.
+    let mut file = crate::pipe::take_credentials()?;
+    // Two lines, read without a BufReader (whose buffer isn't wiped), then wiped.
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 256];
+    while buf.len() < 4096 && buf.iter().filter(|&&b| b == b'\n').count() < 2 {
+        match file.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n.min(4096 - buf.len())]),
+        }
     }
-    // Safety: the descriptor is ours to consume (the runner opened it for us); it is read
-    // once and closed when the File drops.
-    let file = unsafe { std::fs::File::from_raw_fd(fd) };
-    read_credentials(std::io::BufReader::new(file).take(4096))
+    chunk.zeroize();
+    let c = read_credentials(&buf[..]);
+    buf.zeroize();
+    c
 }
 
 /// `DOMAIN\user` (or `user`, or `user@realm`) and the password, one line each.
