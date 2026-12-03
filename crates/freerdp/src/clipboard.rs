@@ -193,21 +193,13 @@ unsafe extern "C" fn monitor_ready(c: *mut sys::CliprdrClientContext, _: *const 
 unsafe extern "C" fn server_capabilities(c: *mut sys::CliprdrClientContext, caps: *const sys::CLIPRDR_CAPABILITIES) -> u32 {
     guard(sys::ERROR_INTERNAL_ERROR, || {
         let (Some(ctx), Some(caps)) = (ctx_of(c), caps.as_ref()) else { return sys::CHANNEL_RC_OK };
+        // cliprdr reads the PDU itself and calls us once per general set, with a single
+        // set it built (a CLIPRDR_GENERAL_CAPABILITY_SET). Only that one is read: stepping
+        // to a next set by its length would walk past what cliprdr allocated.
         let mut flags = 0;
-        let mut at = caps.capabilitySets as *const u8;
-        // cliprdr has checked every set's length against the PDU.
-        for _ in 0..caps.cCapabilitiesSets.min(16) {
-            if at.is_null() {
-                break;
-            }
-            let set = &*(at as *const sys::CLIPRDR_CAPABILITY_SET);
-            if u32::from(set.capabilitySetType) == sys::CB_CAPSTYPE_GENERAL {
-                flags = (*(at as *const sys::CLIPRDR_GENERAL_CAPABILITY_SET)).generalFlags;
-            }
-            if set.capabilitySetLength == 0 {
-                break;
-            }
-            at = at.add(usize::from(set.capabilitySetLength));
+        let set = caps.capabilitySets as *const sys::CLIPRDR_GENERAL_CAPABILITY_SET;
+        if caps.cCapabilitiesSets >= 1 && !set.is_null() && u32::from((*set).capabilitySetType) == sys::CB_CAPSTYPE_GENERAL {
+            flags = (*set).generalFlags;
         }
         state(ctx).files.set_remote_flags(flags);
         sys::CHANNEL_RC_OK

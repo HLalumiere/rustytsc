@@ -162,6 +162,9 @@ fn vendored() -> Vec<PathBuf> {
             // FreeRDP-only extensions with unstable ABI; not used by Windows servers.
             "WITH_GFX_AV1",
             "WITH_GFX_AZURE",
+            // FreeRDP's default, made explicit: with it on, a `/option` line in an .rdp
+            // file is a command-line switch, which no trust check here would see.
+            "WITH_EMBEDDED_CLI_IN_RDP_FILES",
         ],
     );
     // Keep our install self-contained.
