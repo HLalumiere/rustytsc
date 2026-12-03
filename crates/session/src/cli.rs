@@ -2,12 +2,14 @@
 //!
 //! `rustytsc-session [file.rdp] [/v:host[:port]] [/g:gateway] [/admin] [/f] [/w:N /h:N]
 //! [/public] [/span] [/multimon] [/prompt] [/restrictedAdmin] [/remoteGuard]
-//! [/allow:clipboard,...] [/audio-latency:ms] [--tcp-only] [--trust-file] [/l]`
+//! [/allow:clipboard,...] [/audio-latency:ms] [--tcp-only] [--trust-file] [--connect-untrusted] [/l]`
 //!
 //! Switches are case-insensitive and may start with `/` or `-`, as mstsc accepts. Values
 //! follow a colon (`/v:host`). `--trust-file` is ours: it applies the file's
 //! redirections as written (only for files you made yourself); `/allow:` keeps only the
-//! listed ones from an untrusted file. `--tcp-only` is ours too: it declines the server's
+//! listed ones from an untrusted file. `--connect-untrusted` connects such a file without
+//! asking first (scripts and the live test runner; its redirections still stay off unless
+//! `/allow:`ed). `--tcp-only` is ours too: it declines the server's
 //! offer of a reliable UDP tunnel, which mstsc only lets a policy turn off.
 
 use std::path::PathBuf;
@@ -51,6 +53,8 @@ pub struct Options {
     pub restricted_admin: bool,
     pub remote_guard: bool,
     pub trust_file: bool,
+    /// Don't ask before connecting an untrusted file (it stays restricted).
+    pub connect_untrusted: bool,
     /// Redirections to keep from an untrusted file (`/allow:clipboard,drives`).
     pub allow: Vec<Redirection>,
     pub help: bool,
@@ -66,7 +70,7 @@ pub struct Options {
 
 /// Usage text printed for `/?` or a bad command line.
 pub const USAGE: &str = "usage: rustytsc-session [file.rdp] [/v:host[:port]] [/g:gateway] [/admin] [/f] \
-[/w:width /h:height] [/public] [/span] [/multimon] [/prompt] [/restrictedAdmin] [/remoteGuard] [/allow:clipboard,drives,...] [/audio-latency:ms] [--tcp-only] [--trust-file] [/l]";
+[/w:width /h:height] [/public] [/span] [/multimon] [/prompt] [/restrictedAdmin] [/remoteGuard] [/allow:clipboard,drives,...] [/audio-latency:ms] [--tcp-only] [--trust-file] [--connect-untrusted] [/l]";
 
 /// Parse arguments (without the program name). Errors name the bad argument. Needs a
 /// file or `/v:` unless help was asked for; `/w` and `/h` must come together and be in
@@ -128,6 +132,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Options, String>
             ("restrictedadmin", None) => o.restricted_admin = true,
             ("remoteguard", None) => o.remote_guard = true,
             ("trust-file", None) => o.trust_file = true,
+            ("connect-untrusted", None) => o.connect_untrusted = true,
             ("tcp-only", None) => o.tcp_only = true,
             ("?" | "help", None) => o.help = true,
             ("l", None) => o.list = true,
@@ -195,6 +200,7 @@ mod tests {
     #[test]
     fn long_options() {
         let o = p("a.rdp --trust-file --multimon /SPAN /remoteGuard /restrictedAdmin").unwrap();
+        assert!(p("a.rdp --connect-untrusted").unwrap().connect_untrusted);
         assert!(o.trust_file && o.multimon && o.span && o.remote_guard && o.restricted_admin);
         assert!(!o.tcp_only);
         assert!(p("/v:h --tcp-only").unwrap().tcp_only);

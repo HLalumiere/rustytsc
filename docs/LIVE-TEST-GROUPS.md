@@ -1,9 +1,9 @@
 # Live test groups
 
-The full live test in run order: 32 groups, one connection each. Only the cases that need you are listed. The other 26 are **automatic**: the runner decides them from the session log, asks no verdict, and closes the session itself when one is a group's last. Each group's setup is in [`tests/live/cases.toml`](../tests/live/cases.toml), and [LIVE-TESTS.md](LIVE-TESTS.md) has the design and the catalogue by area. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
+The full live test in run order: 34 groups, one connection each. Only the cases that need you are listed. The other 28 are **automatic**: the runner decides them from the session log, asks no verdict, and closes the session itself when one is a group's last. Each group's setup is in [`tests/live/cases.toml`](../tests/live/cases.toml), and [LIVE-TESTS.md](LIVE-TESTS.md) has the design and the catalogue by area. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
 
 ## How a group runs
-- The runner prints `=== Group N/32: <id> ... ===` and connects once. The session's own output goes to its log, not the terminal; only the certificate question and sign-in prompts show there.
+- The runner prints `=== Group N/34: <id> ... ===` and connects once. The session's own output goes to its log, not the terminal; only the certificate question and sign-in prompts show there.
 - **The test panel:** each case that needs you shows in a panel at the top right of the session window, with its steps and pass criteria:
   1. do the steps, then click **Done** (D5: **Sample CPU**);
   2. the automatic checks appear in the panel: click **Pass**, **Fail**, **Skip** or **Retry**;
@@ -11,7 +11,7 @@ The full live test in run order: 32 groups, one connection each. Only the cases 
 
   Ctrl+Alt+F11 moves the panel to the bottom right, hides it, and brings it back. The terminal still works too: Enter for Done, `p`, `f`, `s` or `r` for the verdict, and a note when you type the verdict there (Enter for none).
 - **In the terminal only** (*terminal* below): A13, A14 and B6, which test how the session closes, and C1, which has no window. Do the steps, close the session as they say, and give the verdict in the terminal.
-- **Automatic cases** print one line with their verdict. Nothing to do, except A2 and A3, which ask you to sign in.
+- **Automatic cases** print one line with their verdict. Nothing to do, except A2 and A3, which ask you to sign in, and A18 and A19, which ask you about the file in the terminal.
 - **Retry** repeats the case in the same session, or reconnects if it had ended. Anything typed in the terminal before a question shows is ignored.
 - If a session ends before its last case, the runner prints how it ended and its last log lines, fails that case's "session still open" check, and reconnects for the rest.
 - A case this machine can't do is skipped with the reason. A group whose cases are all skipped doesn't connect.
@@ -153,3 +153,9 @@ Automatic. Cuts the UDP tunnel's socket 20 s in; passes when the session comes b
 
 ## 32. `A17`: auto-reconnect turned off
 Automatic. `autoreconnection enabled:i:0`, then the connection is cut: the session ends with an error and doesn't try again.
+
+## 33. `A18`: untrusted file, say no
+Automatic, but answer in the terminal: Enter at "Allow which?", then `n`. It must not connect.
+
+## 34. `A19`: untrusted file, allow the clipboard only
+Automatic, but answer in the terminal: `1` (Clipboard) at "Allow which?", then `y`. It connects with the clipboard only.

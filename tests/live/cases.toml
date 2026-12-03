@@ -762,3 +762,32 @@ require_log = ["test: cut 1 TCP socket", "Connection failed"]
 allow_errors = ["Unsupported BIO_CTRL", "winpr_log_backtrace_ex", "BIO_read returned a system error", "ERRCONNECT_CONNECT_TRANSPORT_FAILED", "ERRINFO_RPC_INITIATED_DISCONNECT"]
 forbid_log = ["reconnecting: attempt"]
 exit = "nonzero"
+
+# --- Consent before an untrusted file connects (last, so earlier groups keep their numbers)
+# Every other case runs with --connect-untrusted; these let the session ask.
+
+[[case]]
+id = "A18"
+area = "connection"
+title = "Untrusted file: say no"
+args = ["/w:1600", "/h:900"]
+rdp = { "drivestoredirect" = "s:*" }
+consent = true
+auto = true
+steps = "In this terminal: read the summary, press Enter at \"Allow which?\", then answer n to \"Connect to …?\"."
+pass = "It doesn't connect: no window opens, and it says the file wasn't accepted."
+require_log = ["not connecting: the file wasn't accepted"]
+forbid_log = ["signed in to the remote computer"]
+exit = "nonzero"
+
+[[case]]
+id = "A19"
+area = "connection"
+title = "Untrusted file: allow the clipboard only, then connect"
+args = ["/w:1600", "/h:900"]
+rdp = { "drivestoredirect" = "s:*", "redirectclipboard" = "i:1", "redirectprinters" = "i:0", "redirectsmartcards" = "i:0", "redirectwebauthn" = "i:0" }
+consent = true
+auto = true
+steps = "In this terminal: the list shows 1. Clipboard and 2. Drives. Answer 1, then y."
+pass = "It connects with the clipboard allowed and the drives left off."
+require_log = ["allowed from this file: [Clipboard]", "signed in to the remote computer"]

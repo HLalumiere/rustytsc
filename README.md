@@ -83,10 +83,11 @@ Everything here was tested live against a Windows 11 host on WSLg, unless it say
 ### Connection and security
 - **Sign-in:** NLA/CredSSP with NTLM, and Kerberos when connecting by host name. TLS is always used.
 - **Certificates:** checked with a trust store you answer once or always; `/public` saves nothing.
-- **Untrusted `.rdp` files** can't turn on redirections silently:
-  - a summary shows what the file asks for;
-  - `/allow:` keeps the ones you choose;
-  - `--trust-file` applies a file you wrote yourself.
+- **Untrusted `.rdp` files** ask before connecting, as mstsc does (in the terminal until the connection dialog exists):
+  - a summary shows where the file connects and what it asks for;
+  - its redirections stay off unless you allow them, by number in the prompt or with `/allow:`;
+  - nothing connects without a yes, and with no terminal to ask on it doesn't connect;
+  - `--trust-file` applies a file you wrote yourself, and `--connect-untrusted` skips the question for scripts (the file stays restricted).
 - **Signed `.rdp` files** (`rdpsign.exe`) are checked as mstsc checks them: the summary names the publisher when the signature holds and the certificate chains to an authority this machine trusts, and says so when it doesn't. A file changed after signing, or with a secure setting outside its signature, is refused (`--trust-file` overrides). Redirections still need `/allow:`, as mstsc still asks.
 - **Reliable UDP transport** (MS-RDPEUDP, through FreeRDP's client, still marked experimental there): when the server offers it, the graphics, audio and other dynamic channels move to a UDP tunnel next to the TCP connection, as with mstsc. Not through a gateway or proxy; lossy UDP isn't implemented. `--tcp-only` keeps everything on TCP.
 - **Auto-reconnect**, as mstsc: when the connection drops (a network break, or a broken UDP tunnel), the session tries again on its own, first at once, then every 3 s, up to 20 times (`autoreconnection enabled`, `autoreconnect max retries`). A notice over the desktop shows the attempt; closing the window stops it. Input typed while it is away isn't replayed. Passed live (A15 to A17), including a broken UDP tunnel.
@@ -169,6 +170,7 @@ Credentials and certificate questions are asked in the terminal for now.
 | `/allow:clipboard,drives,...` | Keep these redirections from an untrusted file: `clipboard`, `printers`, `drives`, `smartcards`, `webauthn`, `ports`, `pos`, `pnp`, `usb`, `cameras`, `microphone`, `location` |
 | `/audio-latency:<ms>` | Remote audio buffer target, 20 to 1000 ms (default 150): larger rides out a jittery network, smaller lowers the delay |
 | `--trust-file` | Apply the file's redirections as written (only for files you made) |
+| `--connect-untrusted` | Connect an untrusted file without asking first (scripts, the live test runner); its redirections stay off unless `/allow:`ed |
 | `--tcp-only` | Decline the server's reliable UDP tunnel and keep everything on TCP |
 | `/?`, `/help` | Show the usage |
 

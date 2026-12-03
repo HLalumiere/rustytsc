@@ -102,6 +102,10 @@ pub struct Case {
     /// Run this instead of connecting (e.g. `/l`); the file isn't used.
     #[serde(default)]
     pub no_connect: bool,
+    /// Let the session ask before connecting the file, as for a user. Otherwise the
+    /// runner passes `--connect-untrusted` (the file stays restricted, but no question).
+    #[serde(default)]
+    pub consent: bool,
     /// Sign the file with the run's throwaway certificate: `valid`, or `tampered` (signed,
     /// then a drive added outside the signature).
     #[serde(default)]

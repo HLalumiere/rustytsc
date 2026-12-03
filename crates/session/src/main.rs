@@ -8,6 +8,7 @@ pub(crate) mod app;
 mod bridge;
 mod cli;
 mod clipformat;
+mod consent;
 mod cliptext;
 mod cursor;
 mod desktop;
@@ -28,6 +29,7 @@ use freerdp::sys::{
     FreeRDP_Settings_Keys_Bool as B, FreeRDP_Settings_Keys_String as S, FreeRDP_Settings_Keys_UInt32 as U,
 };
 use freerdp::{DisconnectReason, FileTrust, Session, Settings};
+use rdpfile::trust::Redirection;
 use rdpfile::{RdpConfig, RdpFile, ScreenMode};
 use smithay_client_toolkit::reexports::calloop::{channel, EventLoop};
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
@@ -99,6 +101,12 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
         }
         eprintln!("warning: the file's signature is invalid: {why}; connecting anyway (--trust-file)");
     }
+    // Ask before an untrusted file connects (see `consent`). `None`: the file is applied
+    // as written (--trust-file, or no file).
+    let allow = match &file {
+        Some(f) if !opts.trust_file && !opts.list && !opts.capabilities => Some(file_consent(&opts, f)?),
+        _ => None,
+    };
 
     let conn = Connection::connect_to_env().map_err(|e| format!("no Wayland display: {e}"))?;
     let (globals, mut queue) = registry_queue_init::<App>(&conn).map_err(|e| format!("Wayland registry: {e}"))?;
@@ -123,7 +131,7 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
 
     let fullscreen = opts.fullscreen || (opts.width.is_none() && cfg.display.screen_mode == ScreenMode::Fullscreen);
     let (width, height) = desktop_size(&opts, &cfg, fullscreen, app.output_pixels());
-    let mut settings = build_settings(&opts, file.as_ref(), &cfg, width, height).map_err(|e| format!("settings: {e}"))?;
+    let mut settings = build_settings(&opts, file.as_ref(), allow.as_deref(), &cfg, width, height).map_err(|e| format!("settings: {e}"))?;
     let host = settings.server_hostname().unwrap_or_default();
     if host.is_empty() {
         return Err("no remote computer given (full address or /v:)".into());
@@ -220,6 +228,31 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
     })
 }
 
+/// An untrusted file: print what it asks for, then ask the user (unless
+/// `--connect-untrusted`). The redirections allowed, or an error if the user said no.
+fn file_consent(opts: &cli::Options, f: &RdpFile) -> Result<Vec<Redirection>, String> {
+    let a = rdpfile::trust::assess(f);
+    let preset = (!opts.allow.is_empty()).then_some(opts.allow.as_slice());
+    let allowed = if opts.connect_untrusted {
+        // The live tests look for these lines.
+        eprintln!("{}", prompt::clean(&a.to_string(), true));
+        a.redirections.iter().copied().filter(|r| preset.is_some_and(|p| p.contains(r))).collect()
+    } else {
+        match consent::ask(&a, preset) {
+            consent::Consent::Connect(v) => v,
+            consent::Consent::Refuse => {
+                return Err("not connecting: the file wasn't accepted (it needs a yes on the terminal; --trust-file for a file you made yourself)".into());
+            }
+        }
+    };
+    if allowed.is_empty() {
+        eprintln!("redirections from this file are off (allow some with /allow:clipboard,...)");
+    } else {
+        eprintln!("allowed from this file: {:?}", allowed);
+    }
+    Ok(allowed)
+}
+
 /// The monitor layout for `use multimon` / `span monitors`: the local outputs (only the
 /// `selected` IDs, if any, as `/l` lists them), one RDP monitor each or one spanning
 /// them. Needs fullscreen and the GPU renderer (the extra windows draw only through it).
@@ -252,21 +285,15 @@ fn desktop_size(opts: &cli::Options, cfg: &RdpConfig, fullscreen: bool, output: 
 
 /// FreeRDP settings from the file (redirections only if trusted) and the switches, which
 /// win over the file. One window for now: multi-monitor settings are turned off.
-fn build_settings(opts: &cli::Options, file: Option<&RdpFile>, cfg: &RdpConfig, width: u32, height: u32) -> Result<Settings, freerdp::Error> {
+/// `allow`: the redirections the user allowed from an untrusted file (`None`: the file
+/// is applied as written).
+fn build_settings(opts: &cli::Options, file: Option<&RdpFile>, allow: Option<&[Redirection]>, cfg: &RdpConfig, width: u32, height: u32) -> Result<Settings, freerdp::Error> {
     let mut s = Settings::new()?;
     s.apply_client_defaults()?;
     if let Some(f) = file {
-        let trust = if opts.trust_file {
-            FileTrust::Trusted
-        } else {
-            let a = rdpfile::trust::assess(f);
-            eprintln!("{}", prompt::clean(&a.to_string(), true));
-            if opts.allow.is_empty() {
-                eprintln!("redirections from this file are off (allow some with /allow:clipboard,...)");
-            } else {
-                eprintln!("allowed from this file: {:?}", opts.allow);
-            }
-            FileTrust::Untrusted { allow: &opts.allow }
+        let trust = match allow {
+            None => FileTrust::Trusted,
+            Some(allow) => FileTrust::Untrusted { allow },
         };
         s.apply_rdp_file(f, trust)?;
     }

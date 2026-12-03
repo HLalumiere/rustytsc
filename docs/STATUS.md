@@ -63,7 +63,7 @@ Live dashboard: https://claude.ai/artifact/JcJ2NCDY4DX95hNCzr5acA
 - **Repository:** no credentials, keys or captures in the tree or in history.
 
 **Open (not fixed here):**
-- **Untrusted `.rdp` files still connect without asking.** The summary is printed and redirections stay off, but nothing asks before connecting (the consent dialog is M6). A rogue file can point at an attacker's host, gateway or KDC proxy. Signing in there hands over an NTLM response, though never the password itself (CredSSP).
+- ~~**Untrusted `.rdp` files still connect without asking.**~~ Fixed 2026-12-02: the session asks first (below, "Consent prompt").
 - **"Verified" publishers.** A file counts as verified when its certificate chains to a trusted authority under OpenSSL's S/MIME-signing purpose. That only changes the name shown: redirections still need `/allow:`.
 - **Server redirection** is followed, as mstsc follows it. The new host's certificate is checked, and the credentials prompt now names that host.
 - **Shared folders:** FreeRDP's drive channel follows symlinks inside a shared folder out of it, as Windows follows junctions.
@@ -110,7 +110,8 @@ Live dashboard: https://claude.ai/artifact/JcJ2NCDY4DX95hNCzr5acA
   - Live tests A15 (TCP cut, you check the notice), A16 (UDP tunnel cut) and A17 (turned off): the session cuts its own socket with `RUSTYTSC_TEST_DROP`, honoured only under the runner. For UDP it re-points the tunnel's socket at a black hole (192.0.2.1): shutting a UDP socket down only makes reads return nothing, which the tunnel never noticed.
   - Live 2026-12-02 21:25: A15 passed (the session came back with Notepad intact; attempt 1 was refused while Windows tore the old connection down, attempt 2 three seconds later got in), except a black second after reconnecting, since fixed. A17 behaved right. Both failed only on the transport's expected ERROR lines, now allowed. A16's first version of the cut did nothing (above). Second run (21:35): A15 and A16 passed (A15 with a small flash on reconnecting, now addressed); A17 failed only on FreeRDP's backtrace lines after the transport error, now allowed. Third run (21:44): A15 and A17 passed, so all three now pass live.
 - The AAD access-token callback isn't wired into `Handler` yet. It needs a small C shim, because the callback is variadic.
-- Consent prompt for untrusted `.rdp` files (UI on top of `rdpfile::trust::assess`).
+- ~~Consent prompt for untrusted `.rdp` files~~: done 2026-12-02 on the terminal (`consent.rs`), until M6's dialog. Before anything connects or opens, a file not opened with `--trust-file` shows its summary (computer, gateway, KDC proxy, publisher, what it asks for). Its redirections stay off; the user can allow some by number (`/allow:` answers that question), then must answer y to connect. No terminal, no answer or anything but y: it doesn't connect. `--connect-untrusted` skips the question (scripts, and the live runner for every case but A18 and A19, which test the prompt).
+  - The system-FreeRDP build (H4) no longer compiles: FreeRDP 3.32 has no `freerdp/multitransport.h`, which the stats code uses since the UDP work. To fix: guard that use by version.
 - Crates stay `publish = false`: the short names (`layout`, `freerdp`) are taken or too generic for crates.io, so publishing waits for a naming pass.
 
 ## M2 progress

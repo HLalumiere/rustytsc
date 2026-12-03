@@ -117,7 +117,7 @@ impl Drop for TtyMode {
 
 /// Show `text` on the terminal the prompts use, so it stays with its question even when
 /// stderr goes to a log (the live test runner); stderr without a terminal.
-fn tell(text: &str) {
+pub(crate) fn tell(text: &str) {
     match std::fs::OpenOptions::new().write(true).open("/dev/tty") {
         Ok(mut t) => {
             let _ = writeln!(t, "{text}");

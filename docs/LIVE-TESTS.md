@@ -90,7 +90,7 @@ A `[[session]]` in the catalogue holds one setup (keys, switches, environment, c
 
 A case joins a session only if its checks hold in that setup. When a log check depends on the setup, it is worded for the shared one (I1 and I2 share one drive line).
 
-**Automatic cases** (`auto = true`, 26 of the 71) are those the log decides alone: a sign-in, a log line, a backend that must or mustn't load, a skipped drive. The runner asks no verdict for them. It waits until the session signs in (its own `signed in to the remote computer` line, which shows whatever FreeRDP's log levels are) and the case's required lines appear, or the session ends, or 2 minutes pass, then judges from the checks. When the case is the group's last, it closes the session itself. They aren't in the group guide.
+**Automatic cases** (`auto = true`, 28 of the 73) are those the log decides alone: a sign-in, a log line, a backend that must or mustn't load, a skipped drive. The runner asks no verdict for them. It waits until the session signs in (its own `signed in to the remote computer` line, which shows whatever FreeRDP's log levels are) and the case's required lines appear, or the session ends, or 2 minutes pass, then judges from the checks. When the case is the group's last, it closes the session itself. They aren't in the group guide.
 
 **Quiet console:** the session's output goes only to the log. The certificate question, its details, and the sign-in prompts write to the terminal directly, so they still show. When a session ends unexpectedly, the runner prints how it ended (exit code or signal) and its last non-INFO log lines.
 
@@ -128,7 +128,7 @@ You can stop and resume (`run.sh --resume`), or rerun the failures only (`run.sh
 
 ## Test catalogue
 
-"Auto" lists log checks. Every case also requires: no panic, no `ERROR` outside its allow-list, and a clean exit. "Requires" lists capabilities beyond a working connection; a missing one makes the case skipped.
+"Auto" lists log checks. The runner passes `--connect-untrusted` to every session except the consent cases (A18, A19), so the others connect their file without the question (still restricted). Every case also requires: no panic, no `ERROR` outside its allow-list, and a clean exit. "Requires" lists capabilities beyond a working connection; a missing one makes the case skipped.
 
 ### A. Connection and sign-in
 | Id | Setup | You do | Pass when | Auto | Requires |
@@ -148,6 +148,8 @@ You can stop and resume (`run.sh --resume`), or rerun the failures only (`run.sh
 | A15 auto-reconnect | `RUSTYTSC_TEST_DROP=tcp:20` (shuts the TCP socket 20 s in; honoured only under the runner) | Type in Notepad, wait | "Reconnecting… Attempt 1 of 20" over the desktop, then the session is back with no prompt, Notepad intact | `test: cut 1 TCP socket`, `reconnecting: attempt 1 of 20`, `reconnected` | |
 | A16 reconnect after UDP breaks | `RUSTYTSC_TEST_DROP=udp:20` | | The UDP tunnel's socket is cut; the session comes back | `tunnel ready`, `test: cut 1 UDP socket`, `reconnected` (auto) | UDP to the host |
 | A17 reconnect off | `autoreconnection enabled:i:0`, `RUSTYTSC_TEST_DROP=tcp:15` | | The session ends with an error, no retry | `Connection failed`; never `reconnecting:`; exit ≠ 0 (auto) | |
+| A18 consent: no | `drivestoredirect:s:*`, no `--connect-untrusted` | Enter, then `n` in the terminal | Doesn't connect; says the file wasn't accepted | `not connecting: the file wasn't accepted`; never `signed in`; exit ≠ 0 (auto) | |
+| A19 consent: allow one | clipboard and drives asked for, no `--connect-untrusted` | `1`, then `y` | Connects with the clipboard only | `allowed from this file: [Clipboard]`, `signed in` (auto) | |
 
 ### B. Display and window
 | Id | Setup | You do | Pass when | Auto | Requires |

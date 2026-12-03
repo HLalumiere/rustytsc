@@ -476,6 +476,9 @@ fn launch(case: &Case, target: &Target, file: &Path, log: &Path, account: &str, 
         cmd.args(case.args(target));
     } else {
         cmd.arg(file).args(case.args(target));
+        if !case.consent {
+            cmd.arg("--connect-untrusted");
+        }
     }
     cmd.envs(&case.env).stdout(Stdio::piped()).stderr(Stdio::piped());
     // Descriptors for the child: (ours, the number it gets there). Ours are closed after
