@@ -18,6 +18,7 @@ const NO_CODEC: u32 = u32::MAX;
 
 /// TUNNELTYPE_UDPFECR ([MS-RDPEDYC] 2.2.5.1.1), the reliable UDP tunnel. An anonymous C
 /// enum, which bindgen tucks away under a generated name.
+#[cfg(freerdp_3_33)]
 const TUNNELTYPE_UDPFECR: u32 = 0x1;
 
 /// A copy of the counters at one moment.
@@ -147,12 +148,18 @@ impl Counters {
             self.rtt_ms.store((*ad).netCharAverageRTT, Relaxed);
             self.bandwidth_kbps.store((*ad).netCharBandwidth, Relaxed);
         }
-        use sys::FreeRDP_MultitransportTunnelState as T;
-        let now = match sys::freerdp_multitransport_get_tunnel_state(ctx, TUNNELTYPE_UDPFECR) {
-            T::FREERDP_MULTITRANSPORT_TUNNEL_PENDING => Transport::UdpPending,
-            T::FREERDP_MULTITRANSPORT_TUNNEL_READY => Transport::Udp,
-            _ => Transport::Tcp,
+        // FreeRDP before 3.33 has no UDP client: always TCP.
+        #[cfg(freerdp_3_33)]
+        let now = {
+            use sys::FreeRDP_MultitransportTunnelState as T;
+            match sys::freerdp_multitransport_get_tunnel_state(ctx, TUNNELTYPE_UDPFECR) {
+                T::FREERDP_MULTITRANSPORT_TUNNEL_PENDING => Transport::UdpPending,
+                T::FREERDP_MULTITRANSPORT_TUNNEL_READY => Transport::Udp,
+                _ => Transport::Tcp,
+            }
         };
+        #[cfg(not(freerdp_3_33))]
+        let now = Transport::Tcp;
         let before = Transport::from_u8(self.transport.swap(now as u8, Relaxed));
         // The live tests look for these lines.
         match (before, now) {

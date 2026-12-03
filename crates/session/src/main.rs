@@ -318,7 +318,7 @@ fn build_settings(opts: &cli::Options, file: Option<&RdpFile>, allow: Option<&[R
         s.set_string(S::FreeRDP_Password, None)?;
     }
     if opts.tcp_only {
-        s.set_bool(B::FreeRDP_SupportMultitransportUdp, false)?;
+        s.decline_udp()?;
         eprintln!("transport: TCP only (--tcp-only), a UDP tunnel will be declined");
     }
     // Auto-reconnect is on unless the file turns it off, as in mstsc (FreeRDP's default

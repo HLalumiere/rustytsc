@@ -260,6 +260,14 @@ impl SettingsRef {
         Ok(())
     }
 
+    /// Decline the server's offer of a reliable UDP tunnel (`--tcp-only`). FreeRDP before
+    /// 3.33 has no UDP client, so there it is already the case.
+    pub fn decline_udp(&mut self) -> Result<(), Error> {
+        #[cfg(freerdp_3_33)]
+        self.set_bool(B::FreeRDP_SupportMultitransportUdp, false)?;
+        Ok(())
+    }
+
     /// The target host (not the gateway), if set.
     pub fn server_hostname(&self) -> Option<String> {
         self.get_string(S::FreeRDP_ServerHostname)

@@ -53,4 +53,7 @@
 #include <freerdp/channels/rdpgfx.h>
 #include <freerdp/channels/rail.h>
 #include <freerdp/channels/rdpei.h>
+/* Since FreeRDP 3.33 (its UDP client); the system FreeRDP may be older. */
+#if __has_include(<freerdp/multitransport.h>)
 #include <freerdp/multitransport.h>
+#endif
