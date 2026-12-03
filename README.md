@@ -90,7 +90,8 @@ Everything here was tested live against a Windows 11 host on WSLg, unless it say
 - **Signed `.rdp` files** (`rdpsign.exe`) are checked as mstsc checks them: the summary names the publisher when the signature holds and the certificate chains to an authority this machine trusts, and says so when it doesn't. A file changed after signing, or with a secure setting outside its signature, is refused (`--trust-file` overrides). Redirections still need `/allow:`, as mstsc still asks.
 - **Reliable UDP transport** (MS-RDPEUDP, through FreeRDP's client, still marked experimental there): when the server offers it, the graphics, audio and other dynamic channels move to a UDP tunnel next to the TCP connection, as with mstsc. Not through a gateway or proxy; lossy UDP isn't implemented. `--tcp-only` keeps everything on TCP.
 - **Admin and credential modes:** `/admin`, `/restrictedAdmin` and `/remoteGuard`.
-- **Passwords** are asked in the terminal for now, and wiped from memory after use.
+- **Passwords** are asked in the terminal for now, which names the computer or gateway they go to, and wiped from memory after use.
+- **Security audit (2026-12-02)** of all of our code and FreeRDP's UDP path: findings and what stays open are in [docs/STATUS.md](docs/STATUS.md#full-security-audit-2026-12-02).
 
 ### Redirection
 - **Clipboard** in both directions: text, files (through FreeRDP's FUSE-backed helper: remote files appear in local file managers and copy on demand; local files are served to the server as it reads them), HTML (Windows' "HTML Format" ↔ `text/html`), RTF (↔ `text/rtf`) and images (PNG, and Windows bitmaps converted to and from PNG). The host's "Restrict clipboard transfer" policies decide which of these the server lets through.

@@ -35,6 +35,43 @@ Live dashboard: https://claude.ai/artifact/JcJ2NCDY4DX95hNCzr5acA
 - Checked and fine: certificate decisions fail closed (also on panic), no unwinding into C, abort-during-connect can't use a freed context, no secrets or captures in git history.
 - Correction: FreeRDP's "host key has changed" banner on the first connection is printed by its *new*-certificate path (`tls.c`, `match == 1`). Our callback correctly got `VerifyCertificateEx`, with the mismatch flag set.
 
+## Full security audit (2026-12-02)
+**Scope:**
+- All of our code, with every `unsafe` block and FFI callback.
+- What reaches FreeRDP from an `.rdp` file, including FreeRDP's own key list and its Azure (ARM) keys.
+- The server-fed paths: graphics pipeline, codecs into staging, H.264 combine, cursors, clipboard text, images and files, audio, drives.
+- The certificate and credential flow, signed-file verification, temporary files, and the descriptors the test runner hands down.
+- FreeRDP's reliable UDP client (`rdpudp.c`, `rdpemt.c`, `multitransport.c`), the build options, the scripts, and the tracked tree and git history.
+
+**Fixed:**
+1. **The credentials prompt didn't say where the password goes (medium).** The host comes from a possibly untrusted file, or from a server redirection, so a password could be typed for an unexpected host. `AuthRequest` now carries `host`: the gateway for gateway sign-in, else the remote computer. The prompt shows it, cleaned (67f3db1).
+2. **A password stayed in freed memory (low).** The terminal prompt and the runner's credentials pipe were read through a `BufReader`, whose buffer is freed without being wiped. Both now read into buffers that are wiped (67f3db1).
+3. **Inherited descriptors were taken on trust (low).** `RUSTYTSC_CREDENTIALS_FD` and `RUSTYTSC_TEST_FD` were turned into `File`s late, whatever they named. A variable left set in a shell could make the session read and close its own Wayland socket. Now both are claimed first thing in `main`, only if they name an open pipe, and the variables are removed (67f3db1).
+4. **Debug audio captures (low).** `RUSTYTSC_DEBUG=audio` wrote the session's sound to predictable names in `/tmp`. The files were world-readable and were written through any link left at the name. Now they are new files only, mode 0600 (ba12e7c).
+5. **Clipboard capabilities (hardening).** We stepped from one capability set to the next by a length taken from the wire. That was safe only because cliprdr hands us exactly one set it built itself. Now only that set is read (2dd6f09).
+6. **`WITH_EMBEDDED_CLI_IN_RDP_FILES` is now explicitly off (hardening).** This is FreeRDP's default. With it on, `/option` lines in a file would be command-line switches (2dd6f09).
+7. **The public repository named the AD domain and the test host's address.** Both are gone from the tree. They remain in git history; rewriting history is the owner's call (2dd6f09).
+
+**Checked and fine:**
+- **`.rdp` files:** FreeRDP only ever sees `canonical_text()`. FreeRDP's parser knows no key with a local effect beyond those `trust::restrict` turns off. Its ARM transport talks only to the gateway the summary shows, and needs a token we never supply.
+- **Graphics:** every surface id, size, rectangle, cache slot and copy point is checked before a codec writes to staging. Staging is GDI's layout or larger. The GPU side checks each upload's length against its rectangle again. Surfaces, cache and queued frames are bounded (`MAX_PIXELS`, `MAX_CACHE_PIXELS`, `MAX_QUEUED_*`).
+- **Clipboard:** DIB, PNG and HTML parsing checks every size and offset. Data is capped at 64 MB, and reads and writes have deadlines and thread caps. Remote files go through FreeRDP's FUSE helper, which rejects `..` names. Local files are served only from the list the user copied.
+- **Cursors** are capped at 384×384 and 512 shapes. **Audio** formats are capped (8 channels, 384 kHz) and the jitter buffer caps itself.
+- **Certificates and prompts:** both fail closed, also on a panic. No callback unwinds into C. Gateway consent defaults to refuse.
+- **Signatures:** the signed text is rebuilt from the same entries we apply, and a secure setting outside the scope makes the file invalid.
+- **The UDP tunnel** pins its TLS certificate to the main connection's public key (`emt_verify_peer`). Every header field of a datagram is length-checked before use, and a SYN+ACK must echo our random initial sequence number.
+- **Repository:** no credentials, keys or captures in the tree or in history.
+
+**Open (not fixed here):**
+- **Untrusted `.rdp` files still connect without asking.** The summary is printed and redirections stay off, but nothing asks before connecting (the consent dialog is M6). A rogue file can point at an attacker's host, gateway or KDC proxy. Signing in there hands over an NTLM response, though never the password itself (CredSSP).
+- **"Verified" publishers.** A file counts as verified when its certificate chains to a trusted authority under OpenSSL's S/MIME-signing purpose. That only changes the name shown: redirections still need `/allow:`.
+- **Server redirection** is followed, as mstsc follows it. The new host's certificate is checked, and the credentials prompt now names that host.
+- **Shared folders:** FreeRDP's drive channel follows symlinks inside a shared folder out of it, as Windows follows junctions.
+- **UDP, upstream FreeRDP.** Out-of-order chunks are buffered whatever the datagram size: up to 32767 slots of up to 64 KB, about 2 GB, for up to 16 s.
+  - Who can trigger it: the server, or someone on the path who spoofs the server's address and guesses our port. The injected data then fails TLS, which ends the tunnel anyway.
+  - The fix: dropping datagrams larger than the negotiated MTU would cap it at about 40 MB. To report to FreeRDP.
+- **No advisory scan of the Rust dependencies** (`cargo audit` isn't installed).
+
 ## M1 progress
 - `crates/session` (`rustytsc-session` binary): one xdg_toplevel showing the desktop through wl_shm buffers.
   - Presentation: damage-tracked copies into up to 4 shm buffers, paced by frame callbacks. wp_viewporter and wp_fractional_scale keep the desktop 1:1 with physical pixels; a compositor-chosen size (maximized, tiled) scales it for now.
