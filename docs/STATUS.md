@@ -287,3 +287,14 @@ Two logged sessions, WSLg, music and video with sound: one on the GPU pipeline, 
 - **Tried and removed: releasing the sound device after a silence** (9f0281c, 47dc297). The idea was to let WSLg's PulseAudio suspend `RDPSink` and reset its delay. Live test G9 showed it never triggered: the server streams silence while a video is paused instead of stopping. A suspend also didn't help, because the delay grew from the VM's clock, not from the sink's state.
 - **FxSound as Windows' default output:** measured at the same time, before the clock was found. The delay swung between 96 and 527 ms, against 47 to 79 ms on the real device, but the clock fight was going on during both runs. Whether FxSound adds swings by itself is unconfirmed: worth re-measuring with timesyncd off.
 - **Changed: the device delay told to the server is the median of the last 10 s** (read every 100 ms). The server times video by it, so swings in the raw figure would throw the picture out of step. Swings shorter than 5 s don't show, and a lasting change is followed within 5 s. The overlay shows the same figure.
+- **Profile after the audio changes** (2026-12-02, release build, timesyncd off, same five scenarios). Each figure is CPU in % of one core, against the last run before the changes:
+
+  | Scenario | Before | After |
+  |---|---|---|
+  | idle | 6.3 (0.2 the run before) | 0.3 |
+  | typing | 9.1 | 8.2 |
+  | drag | 12.5 | 12.6 |
+  | video | 12.3 | 10.5 |
+  | scroll | 16.1 | 17.0 |
+
+  The audio thread takes 0.3 to 0.5%, as before (0.3 to 0.4%). The 10 s median of the device delay doesn't show in the profile. `Buffer::pull`, the interpolation, is 0.9% of the video samples, about 0.1% of a core. Every difference is within run-to-run noise.
