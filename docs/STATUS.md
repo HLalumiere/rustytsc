@@ -69,7 +69,7 @@ Live dashboard: https://claude.ai/artifact/JcJ2NCDY4DX95hNCzr5acA
 - **Shared folders:** FreeRDP's drive channel follows symlinks inside a shared folder out of it, as Windows follows junctions.
 - **UDP, upstream FreeRDP.** Out-of-order chunks are buffered whatever the datagram size: up to 32767 slots of up to 64 KB, about 2 GB, for up to 16 s.
   - Who can trigger it: the server, or someone on the path who spoofs the server's address and guesses our port. The injected data then fails TLS, which ends the tunnel anyway.
-  - The fix: dropping datagrams larger than the negotiated MTU would cap it at about 40 MB. To report to FreeRDP.
+  - The fix: dropping datagrams larger than the negotiated MTU would cap it at about 40 MB. Reported to FreeRDP as a private security advisory (2026-12-02); waiting on the maintainers.
 - **No advisory scan of the Rust dependencies** (`cargo audit` isn't installed).
 
 ## M1 progress
