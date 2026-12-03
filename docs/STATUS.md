@@ -98,6 +98,29 @@ Live dashboard: https://claude.ai/artifact/JcJ2NCDY4DX95hNCzr5acA
 ## Known problems
 - Remote audio crackles ([issue #1](https://github.com/HLalumiere/rustytsc/issues/1)). Playback is still FreeRDP's rdpsnd with the PulseAudio backend at 100 ms (on WSLg, a second hop back to Windows). Fix planned for M4: our own rdpsnd device on PipeWire with a jitter buffer and drift correction (`docs/PLAN.md`, "Audio playback").
 
+## Next up (planned 2026-12-02)
+In order. Each item ends with its live cases, then README and STATUS.
+1. **B4's drop after leaving fullscreen** (seen once, 2026-12-02 22:36, with the UDP tunnel up). The server closed the connection, and rdpgfx had first got a PDU of length 0.
+   - Rerun B4 a few times with `--log-filter=com.freerdp.core.multitransport:DEBUG`, then with `--tcp-only`, to see whether it repeats and whether UDP is involved.
+   - If it's the tunnel, it's an upstream FreeRDP report like the buffering one.
+2. **Credentials in the system keyring** (libsecret, M5). Store and reuse a password per host, as mstsc's "Remember me" does. Ask before saving, and never under `/public`.
+   - It can be tested fully on WSLg (gnome-keyring).
+3. **RemoteApp** (M5): one Wayland window per remote application, with FreeRDP's RAIL channel.
+   - The test host needs RemoteApp enabled. On Windows Pro this is a registry setting (`fAllowUnlistedRemotePrograms`).
+4. **Files by drag and drop** (M4 clipboard), in both directions, through the file clipboard we already have.
+5. **The rest of M4**, depending on the hardware at hand:
+   - cameras (rdpecam), USB devices (urbdrc; on WSL through usbipd);
+   - smart cards (PC/SC), serial ports, location;
+   - touch and pen (rdpei; needs a touch screen, so bare metal).
+6. **MS-RDPEMSC** (the mouse cursor channel): our own client DVC plugin, since FreeRDP only has the server side.
+7. **The rest of M5**, needing infrastructure we don't have here:
+   - an RD Gateway (HTTP, WebSocket, RPC; `/g:` exists but is untested; also checks that UDP stays off through it);
+   - a KDC proxy;
+   - Entra ID sign-in (needs an Entra-joined host; the token callback needs a C shim, since it's variadic).
+8. **M6:** CI first (build, unit tests, clippy and `cargo audit` on every push), then the GTK4 connection dialog (mstsc's tabs, Save As, the consent prompt as a dialog), then Flatpak, deb and rpm.
+
+Needs a bare-metal Linux desktop: zero-copy H.264 ([#2](https://github.com/HLalumiere/rustytsc/issues/2)), relative mouse, fractional scaling, and Wi-Fi for UDP.
+
 ## Not done yet
 - MS-RDPEMSC (mouse cursor channel): FreeRDP only implements the server side, so we'll need our own client DVC plugin.
 - ~~Signed .rdp verification~~: done 2026-12-01 (`rdpfile::sign`, M5). The signed text is rebuilt from the scoped settings as rdpsign signs it (scope order, CRLF, the signscope line, a NUL, UTF-16LE), and the detached PKCS#7 signature inside rdpsign's 12-byte header is checked with the system OpenSSL; trusted means the signer chains to the system CA store. A secure setting outside the scope, or repeated more often than the scope names it, makes the file invalid, since the last occurrence of a key wins. Invalid files are refused unless `--trust-file`. Live tests H6 (signed) and H7 (tampered) sign with a throwaway certificate per run, and both passed live 2026-12-01 00:13. Checked against Windows' own rdpsign.exe too: it ends lines with CR CR LF (now read as a line ending, while any other CR still disqualifies a line), breaks the base64 with spaces, and orders the scope its own way; its file verifies, a changed signed setting fails, a changed unsigned one doesn't. That file is kept as a test fixture (crates/rdpfile/tests/data/rdpsign-exe.rdp; its throwaway certificate's key was deleted).
