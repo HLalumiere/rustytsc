@@ -244,6 +244,11 @@ pub struct App {
     /// screen keeps the last picture (the server deletes and recreates every surface,
     /// which would show black meanwhile).
     hold_frames: bool,
+    /// A picture of the session has reached the screen (a graphics reset before that
+    /// has nothing to hold).
+    shown_once: bool,
+    /// `--debug=frames`: graphics frames still to describe after a reset or reconnect.
+    frames_to_log: u32,
     /// Pixels the new connection has drawn since it came back (see [`drawn_area`]).
     held_area: u64,
     /// Live tests: break the connection once it is up (see [`crate::testdrop`]).
@@ -349,6 +354,8 @@ impl App {
             reconnecting: None,
             notice: None,
             hold_frames: false,
+            shown_once: false,
+            frames_to_log: 0,
             held_area: 0,
             test_drop: None,
             stats_at_start: false,
@@ -430,18 +437,9 @@ impl App {
             }
             Event::Reconnected => {
                 self.pending_acks.clear();
-                self.held_area = 0;
                 self.reconnecting = None;
                 self.update_notice();
-                // Normally the new connection's first drawn frame releases the hold.
-                let _ = self.loop_handle.insert_source(Timer::from_duration(HOLD_AFTER_RECONNECT), |_, _, app: &mut App| {
-                    if app.hold_frames {
-                        app.hold_frames = false;
-                        let qh = app.qh();
-                        app.present(&qh);
-                    }
-                    TimeoutAction::Drop
-                });
+                self.hold_picture("reconnected");
             }
             Event::SignedIn(user) => {
                 self.user = Some(crate::prompt::clean(&user, false));
@@ -563,13 +561,47 @@ impl App {
         }
     }
 
+    /// Keep the last picture on screen while the server redraws everything (after a
+    /// reconnect, or a graphics reset when the desktop size changes, which deletes and
+    /// recreates every surface): until about the whole desktop is drawn again, or for
+    /// [`HOLD_MAX`] at most.
+    fn hold_picture(&mut self, why: &str) {
+        self.hold_frames = true;
+        self.held_area = 0;
+        if crate::flags::debug("frames") {
+            self.frames_to_log = FRAMES_TO_LOG;
+            eprintln!("frames: holding the picture ({why})");
+        }
+        let _ = self.loop_handle.insert_source(Timer::from_duration(HOLD_MAX), |_, _, app: &mut App| {
+            if app.hold_frames && app.reconnecting.is_none() {
+                app.hold_frames = false;
+                if crate::flags::debug("frames") {
+                    eprintln!("frames: hold released after {} ms (time limit)", HOLD_MAX.as_millis());
+                }
+                let qh = app.qh();
+                app.present(&qh);
+            }
+            TimeoutAction::Drop
+        });
+    }
+
     /// One frame of the graphics pipeline: run it on the GPU, then redraw what changed
     /// in every window.
     fn gfx_frame(&mut self, frame: &freerdp::GfxFrame, qh: &QueueHandle<Self>) {
         for op in &frame.ops {
             if let freerdp::GfxOp::Reset { width, height } = op {
                 self.shared.desktop().set_size(*width, *height);
+                // A resize (fullscreen and back, a dynamic resolution change) resets
+                // the pipeline: the desktop would show black until it is redrawn.
+                if self.shown_once && !self.hold_frames {
+                    self.hold_picture(&format!("graphics reset to {width}x{height}"));
+                }
             }
+        }
+        if self.frames_to_log > 0 {
+            self.frames_to_log -= 1;
+            let line = format!("frames: {}{}\n", describe_frame(frame), if self.hold_frames { " (held)" } else { "" });
+            eprint!("{line}");
         }
         self.shared.gfx_queued.fetch_sub(1, Ordering::AcqRel);
         self.shared.gfx_bytes.fetch_sub(frame.bytes(), Ordering::AcqRel);
@@ -597,9 +629,13 @@ impl App {
                     };
                     if self.held_area * 10 >= desk * 9 {
                         self.hold_frames = false;
+                        if self.frames_to_log > 0 {
+                            eprintln!("frames: hold released, {} of {desk} pixels drawn", self.held_area);
+                        }
                     }
                 }
                 if !self.hold_frames {
+                    self.shown_once = true;
                     self.present(qh);
                 }
             }
@@ -1392,9 +1428,54 @@ fn fit(size: (u32, u32), max: Option<(u32, u32)>) -> (u32, u32) {
     (((w * k).round() as u32).max(1), ((h * k).round() as u32).max(1))
 }
 
-/// How long after a reconnect the last picture stays at most, if the new connection
-/// draws nothing.
-const HOLD_AFTER_RECONNECT: Duration = Duration::from_secs(2);
+/// How long the last picture stays at most after a reconnect or a graphics reset, if
+/// the server doesn't redraw the whole desktop.
+const HOLD_MAX: Duration = Duration::from_secs(2);
+
+/// `--debug=frames`: how many frames to describe after a reset or reconnect.
+const FRAMES_TO_LOG: u32 = 40;
+
+/// `--debug=frames`: one line per graphics frame, each op with its surface, size and
+/// colour (a fill's, or an upload's average), to see what the server draws when.
+fn describe_frame(frame: &freerdp::GfxFrame) -> String {
+    use freerdp::GfxOp as O;
+    let r = |r: &freerdp::Rect| format!("{}x{}+{}+{}", r.width, r.height, r.x, r.y);
+    // Every 16th sample of a plane (or of one BGRA channel), averaged.
+    let mean = |v: &[u8], start: usize, step: usize| -> u32 {
+        let (mut sum, mut n) = (0u64, 0u64);
+        let mut i = start;
+        while i < v.len() {
+            sum += u64::from(v[i]);
+            n += 1;
+            i += step * 16;
+        }
+        sum.checked_div(n).unwrap_or(0) as u32
+    };
+    let ops: Vec<String> = frame
+        .ops
+        .iter()
+        .map(|op| match op {
+            O::Reset { width, height } => format!("reset {width}x{height}"),
+            O::Create { id, width, height } => format!("create #{id} {width}x{height}"),
+            O::Delete { id } => format!("delete #{id}"),
+            O::Map { id, x, y, .. } => format!("map #{id} at {x},{y}"),
+            O::Upload { id, rect, bgra } => {
+                format!("upload #{id} {} rgb~{},{},{}", r(rect), mean(bgra, 2, 4), mean(bgra, 1, 4), mean(bgra, 0, 4))
+            }
+            O::UploadYuv { id, rect, yuv, .. } => {
+                let plane = yuv.len() / 3;
+                let p = |k: usize| mean(&yuv[k * plane..(k + 1) * plane], 0, 1);
+                format!("yuv #{id} {} yuv~{},{},{}", r(rect), p(0), p(1), p(2))
+            }
+            O::Fill { id, rects, bgr } => format!("fill #{id} {} rect(s) rgb {},{},{}", rects.len(), bgr[2], bgr[1], bgr[0]),
+            O::Copy { src, dst, to, .. } => format!("copy #{src}->#{dst} x{}", to.len()),
+            O::ToCache { id, slot, .. } => format!("to-cache #{id} slot {slot}"),
+            O::FromCache { slot, id, to, .. } => format!("from-cache slot {slot} -> #{id} x{}", to.len()),
+            O::Evict { slot } => format!("evict {slot}"),
+        })
+        .collect();
+    format!("frame {:?}: {}", frame.frame_id, if ops.is_empty() { "(empty)".into() } else { ops.join("; ") })
+}
 
 /// Pixels a graphics frame draws on surfaces (overlaps counted twice; creating, mapping
 /// and caching draw nothing).
@@ -1434,7 +1515,29 @@ mod tests {
         };
         assert_eq!(drawn_area(&frame), 200 + 400 + 600 + 20);
     }
-    use super::{drawn_area, fit};
+    use super::{describe_frame, drawn_area, fit};
+
+    #[test]
+    fn frame_descriptions_show_colours() {
+        use freerdp::{GfxOp as O, Rect};
+        let r = Rect { x: 0, y: 0, width: 4, height: 4 };
+        // 16 red BGRA pixels, and Y/U/V planes of 16 samples each.
+        let red: Vec<u8> = [0u8, 0, 255, 255].repeat(16);
+        let yuv: Vec<u8> = [vec![80u8; 16], vec![90u8; 16], vec![240u8; 16]].concat();
+        let frame = freerdp::GfxFrame {
+            ops: vec![
+                O::Reset { width: 1920, height: 1080 },
+                O::Fill { id: 1, rects: vec![r], bgr: [255, 0, 0] },
+                O::Upload { id: 1, rect: r, bgra: red },
+                O::UploadYuv { id: 1, rect: r, yuv, filter: false },
+            ],
+            frame_id: Some(7),
+        };
+        assert_eq!(
+            describe_frame(&frame),
+            "frame Some(7): reset 1920x1080; fill #1 1 rect(s) rgb 0,0,255; upload #1 4x4+0+0 rgb~255,0,0; yuv #1 4x4+0+0 yuv~80,90,240"
+        );
+    }
 
     #[test]
     fn windows_fit_the_screen() {

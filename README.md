@@ -208,7 +208,7 @@ mstsc's `/shadow`, `/control` and `/noConsentPrompt` aren't available. mstsc fir
 ### Diagnostics
 | Switch | What it does |
 |---|---|
-| `--debug=TOPICS` | Log details, comma-separated, repeatable. `clip`: the clipboard's format lists, paste requests and data sizes. `audio`: record the first 10 s of each audio stream to WAV files in the temporary directory, as sent and as played (`rustytsc-audio-<pid>-<n>-{in,out}.wav`), and log when playback starts, runs dry or overflows. `stats`: while the overlay is open, copy its figures to the log every 5 s (`scripts/compare-transport.sh` uses it). `window`: window configures and the connection bar |
+| `--debug=TOPICS` | Log details, comma-separated, repeatable. `clip`: the clipboard's format lists, paste requests and data sizes. `audio`: record the first 10 s of each audio stream to WAV files in the temporary directory, as sent and as played (`rustytsc-audio-<pid>-<n>-{in,out}.wav`), and log when playback starts, runs dry or overflows. `stats`: while the overlay is open, copy its figures to the log every 5 s (`scripts/compare-transport.sh` uses it). `window`: window configures and the connection bar. `frames`: after a reconnect or a graphics reset, what the server draws in each of the next 40 frames (each operation with its colour) and when the held picture is released |
 | `--log-level=LEVEL` | FreeRDP's log level: `trace`, `debug`, `info`, `warn`, `error`, `fatal`, `off` (FreeRDP's `WLOG_LEVEL` still works too) |
 | `--log-filter=FILTER` | FreeRDP's log filter, e.g. `com.freerdp.channels.drdynvc.client:DEBUG` (or `WLOG_FILTER`) |
 | `--log-file=PATH` | Write our log and FreeRDP's to this file (appended, readable only by you) instead of the terminal. Questions still come up in the terminal |

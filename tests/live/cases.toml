@@ -42,7 +42,7 @@ id = "fullscreen"
 title = "Fullscreen with the connection bar, shortcuts to the remote"
 cases = ["B4", "E5", "B5", "A13"]
 rdp = { "screen mode id" = "i:2", "displayconnectionbar" = "i:1", "pinconnectionbar" = "i:0", "keyboardhook" = "i:2" }
-args = ["--debug=window"]
+args = ["--debug=window,frames"]
 
 [[session]]
 id = "sized-utf8"
@@ -723,7 +723,7 @@ forbid_log = ["transport: reliable UDP tunnel ready"]
 id = "A15"
 area = "connection"
 title = "Auto-reconnect after the connection breaks"
-args = ["/w:1600", "/h:900", "--test-drop=tcp:20"]
+args = ["/w:1600", "/h:900", "--test-drop=tcp:20", "--debug=frames"]
 steps = "Open Notepad and type a few words. 20 s after connecting, the test cuts the connection to the server: watch the window."
 pass = "A notice 'Reconnecting to … Attempt 1 of 20' shows in the middle of the window, then the session comes back on its own, with no sign-in prompt, Notepad and its text still there. Typing and the mouse work again."
 require_log = ["test: cut 1 TCP socket", "reconnecting: attempt 1 of 20", "reconnected"]
