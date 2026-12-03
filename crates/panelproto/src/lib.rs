@@ -1,13 +1,13 @@
 //! Messages between the live test runner (`crates/livetest`) and the session's test panel
-//! (`crates/session/src/app/testpanel.rs`), one per line over two pipes. The runner sets
-//! `RUSTYTSC_TEST_FD=<in>,<out>`: the session reads [`ToSession`] lines from `in` and
+//! (`crates/session/src/app/testpanel.rs`), one per line over two pipes. The runner passes
+//! `--test-fd=<in>,<out>`: the session reads [`ToSession`] lines from `in` and
 //! writes [`ToRunner`] lines to `out`.
 //!
 //! A line is tab-separated fields; `\`, tab and newline inside a field are escaped as
 //! `\\`, `\t` and `\n`.
 
-/// The environment variable naming the two descriptors.
-pub const ENV: &str = "RUSTYTSC_TEST_FD";
+/// The session's option naming the two descriptors.
+pub const OPTION: &str = "--test-fd";
 
 /// What the runner tells the panel.
 #[derive(Debug, Clone, PartialEq, Eq)]

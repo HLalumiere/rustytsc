@@ -3,7 +3,7 @@
 #
 #   scripts/compare-transport.sh FILE.rdp [rustytsc-session switches, e.g. /w:1600 /h:900]
 #
-# Runs the release build twice with RUSTYTSC_DEBUG=stats: first as usual (TCP + UDP when the
+# Runs the release build twice with --debug=stats: first as usual (TCP + UDP when the
 # server offers it), then with --tcp-only. Each session's log, with the overlay's figures
 # every 5 s while the overlay is open, goes to local/compare/ (not committed). The
 # connection file is applied as written (--trust-file): use one you made yourself.
@@ -31,7 +31,7 @@ for mode in udp tcp; do
     echo "both sessions: about a minute of fullscreen video, dragging windows around, typing."
     echo "Close the window when done."
     read -rp "Enter to connect: " _
-    RUSTYTSC_DEBUG=stats "$bin" "$file" --trust-file "$@" "${extra[@]}" >"$log" 2>&1
+    "$bin" "$file" --trust-file --debug=stats "$@" "${extra[@]}" >"$log" 2>&1
     echo "Session ended (exit $?)."
     read -rp "How did it feel? One line, kept in the log (Enter to skip): " note
     [ -n "$note" ] && echo "note: $note" >>"$log"

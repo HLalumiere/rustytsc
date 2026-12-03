@@ -84,11 +84,10 @@ const BTN_MIDDLE: u32 = 0x112;
 const BTN_SIDE: u32 = 0x113;
 const BTN_EXTRA: u32 = 0x114;
 
-/// With `RUSTYTSC_DEBUG=window` (comma-separated topics), log window configures and the
+/// With `--debug=window`, log window configures and the
 /// connection bar's comings and goings.
 pub(super) fn debug_window(msg: impl FnOnce() -> String) {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *ON.get_or_init(|| std::env::var("RUSTYTSC_DEBUG").is_ok_and(|v| v.split(',').any(|p| p == "window"))) {
+    if crate::flags::debug("window") {
         eprintln!("window: {}", msg());
     }
 }
@@ -231,7 +230,7 @@ pub struct App {
     pub tx: Option<Sender<Event>>,
     /// Serial of the latest key press, button press or enter; needed to set the selection.
     last_serial: u32,
-    /// The GPU (one EGL context for every window), unless shm is used (RUSTYTSC_RENDERER=shm,
+    /// The GPU (one EGL context for every window), unless shm is used (--renderer=shm,
     /// or EGL failed). Last, so it is dropped after every window's target.
     pub gpu: Option<Gpu>,
     /// Graphics frames run but not yet on screen, to acknowledge after the next swap.
@@ -249,16 +248,18 @@ pub struct App {
     held_area: u64,
     /// Live tests: break the connection once it is up (see [`crate::testdrop`]).
     pub test_drop: Option<crate::testdrop::Plan>,
+    /// `--stats`: open the statistics overlay once the window exists.
+    pub stats_at_start: bool,
     /// "signed in" was printed (once per session).
     signed_in_said: bool,
     /// Fallback for [`pending_acks`](Self::pending_acks) when no window draws.
     ack_timer: Option<smithay_client_toolkit::reexports::calloop::RegistrationToken>,
 }
 
-/// The GPU, unless RUSTYTSC_RENDERER=shm asks for shm or EGL can't be set up (then say
-/// why once).
+/// The GPU, unless `--renderer=shm` asks for shm or EGL can't be set up (then say why
+/// once).
 fn gpu(conn: &Connection) -> Option<Gpu> {
-    if std::env::var("RUSTYTSC_RENDERER").is_ok_and(|v| v == "shm") {
+    if crate::flags::shm() {
         return None;
     }
     match Gpu::new(conn) {
@@ -350,6 +351,7 @@ impl App {
             hold_frames: false,
             held_area: 0,
             test_drop: None,
+            stats_at_start: false,
             signed_in_said: false,
         })
     }
@@ -368,7 +370,7 @@ impl App {
         })
     }
 
-    /// Start the live test panel if the runner asked for it (`RUSTYTSC_TEST_FD`).
+    /// Start the live test panel if the runner asked for it (`--test-fd`).
     pub fn start_test_panel(&mut self, tx: &Sender<Event>) {
         self.test = testpanel::TestPanel::start(tx);
     }
@@ -412,6 +414,9 @@ impl App {
                 self.shared.desktop().reset(w, h);
                 self.create_window(qh);
                 self.schedule_test_drop();
+                if std::mem::take(&mut self.stats_at_start) {
+                    self.toggle_overlay();
+                }
             }
             Event::Reconnecting(attempt, max) => {
                 // Frames of the old connection are void: nothing of it is acknowledged.

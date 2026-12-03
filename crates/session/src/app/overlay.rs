@@ -100,7 +100,7 @@ pub struct Overlay {
     buffer: Option<Buffer>,
     timer: Option<RegistrationToken>,
     samples: Samples,
-    /// When the figures last went to the log (`RUSTYTSC_DEBUG=stats`).
+    /// When the figures last went to the log (`--debug=stats`).
     logged: Option<Instant>,
 }
 
@@ -184,11 +184,10 @@ impl App {
         self.overlay = Some(Overlay { sub, surface, buffer: None, timer, samples: Samples::default(), logged: None });
     }
 
-    /// With `RUSTYTSC_DEBUG=stats`, copy the overlay's figures to the log every
+    /// With `--debug=stats`, copy the overlay's figures to the log every
     /// [`WINDOW`] while it is open, to compare runs afterwards (TCP and UDP, say).
     fn log_stats(&mut self, lines: &[String]) {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var("RUSTYTSC_DEBUG").is_ok_and(|v| v.split(',').any(|p| p == "stats"))) {
+        if !crate::flags::debug("stats") {
             return;
         }
         let Some(o) = self.overlay.as_mut() else { return };

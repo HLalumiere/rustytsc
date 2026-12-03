@@ -3,7 +3,7 @@
 //! answer the runner, on a subsurface in a corner of the main window. That way the case
 //! can be followed and judged without leaving a fullscreen session.
 //!
-//! Only active under `RUSTYTSC_TEST_FD=<in>,<out>` (set by the runner): a thread reads
+//! Only active under `--test-fd=<in>,<out>` (set by the runner): a thread reads
 //! [`ToSession`] lines from `in` and passes them to the loop as [`Event::Test`]; clicks
 //! write [`ToRunner`] lines to `out`. Ctrl+Alt+F11 moves the panel between the top-right
 //! and bottom-right corners, or hides it.
@@ -94,7 +94,7 @@ pub struct TestPanel {
 }
 
 impl TestPanel {
-    /// Under `RUSTYTSC_TEST_FD=<in>,<out>`, start reading the runner's messages (passed to
+    /// Under `--test-fd=<in>,<out>`, start reading the runner's messages (passed to
     /// the loop through `tx`) and keep `out` for replies. Inert otherwise.
     pub fn start(tx: &smithay_client_toolkit::reexports::calloop::channel::Sender<Event>) -> Self {
         // Claimed at start-up (see `pipe::claim_inherited`).

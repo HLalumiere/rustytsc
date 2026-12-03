@@ -277,10 +277,9 @@ impl App {
     }
 }
 
-/// With `RUSTYTSC_DEBUG=clip`, say what the clipboard does (format lists, requests).
+/// With `--debug=clip`, say what the clipboard does (format lists, requests).
 fn debug(msg: impl FnOnce() -> String) {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *ON.get_or_init(|| std::env::var("RUSTYTSC_DEBUG").is_ok_and(|v| v.split(',').any(|p| p == "clip"))) {
+    if crate::flags::debug("clip") {
         eprintln!("clipboard: {}", crate::prompt::clean(&msg(), false));
     }
 }

@@ -1,11 +1,10 @@
 //! Live tests only: break the connection on purpose, as a network failure would, to see
-//! auto-reconnect bring the session back. `RUSTYTSC_TEST_DROP=tcp:20` shuts down the
+//! auto-reconnect bring the session back. `--test-drop=tcp:20` shuts down the
 //! session's TCP connection to the server 20 s after it is up. `udp:20` points the UDP
 //! tunnel's socket at an unreachable address instead, so the server's datagrams stop
 //! arriving and the tunnel stalls, as in a UDP outage (shutting a UDP socket down only
 //! makes reads return nothing, which the tunnel never notices). Honoured only when the
-//! live test runner started the session (its panel pipes were handed over), so a stray
-//! environment variable does nothing.
+//! live test runner started the session (its panel pipes were handed over).
 
 use std::time::Duration;
 
@@ -18,12 +17,8 @@ pub struct Plan {
     pub port: u16,
 }
 
-/// The plan in `RUSTYTSC_TEST_DROP` (`tcp:<s>` or `udp:<s>`), if any and well formed.
-pub fn from_env(port: u16) -> Option<Plan> {
-    parse(&std::env::var("RUSTYTSC_TEST_DROP").ok()?, port)
-}
-
-fn parse(v: &str, port: u16) -> Option<Plan> {
+/// `tcp:<s>` or `udp:<s>` (`--test-drop`), for the socket connected to `port`.
+pub(crate) fn parse(v: &str, port: u16) -> Option<Plan> {
     let (kind, secs) = v.split_once(':')?;
     let udp = match kind {
         "tcp" => false,

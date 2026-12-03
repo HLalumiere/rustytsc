@@ -102,6 +102,9 @@ pub struct Bridge {
     pub tx: Sender<Event>,
     /// Offer "always trust" for certificates (false in `/public` mode).
     pub allow_store: bool,
+    /// `--cert-fingerprint` was given: FreeRDP accepts those certificates itself, and any
+    /// other that would need a question is refused without one.
+    pub pinned: bool,
     /// Authentication requests answered so far; the fourth one gives up.
     pub auth_count: u32,
     /// Server pointer shapes by FreeRDP id, ready to show.
@@ -167,6 +170,11 @@ impl Handler for Bridge {
 
     /// Prompt on the terminal; rejects without one.
     fn verify_certificate(&mut self, cert: &CertificateInfo) -> CertificateDecision {
+        if self.pinned {
+            let fp = if cert.fingerprint_is_pem { "(PEM)".into() } else { prompt::clean(&cert.fingerprint, false) };
+            eprintln!("certificate refused: {}'s certificate (sha256 {fp}) isn't one --cert-fingerprint names", prompt::clean(&cert.host, false));
+            return CertificateDecision::Reject;
+        }
         prompt::certificate(cert, self.allow_store)
     }
 

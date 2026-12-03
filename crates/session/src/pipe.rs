@@ -5,8 +5,8 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd};
 use std::time::{Duration, Instant};
 
-/// Pipes the live test runner hands down, named in environment variables: credentials
-/// (`RUSTYTSC_CREDENTIALS_FD`) and the test panel's two pipes (`panelproto::ENV`).
+/// Pipes the live test runner hands down, named on the command line: credentials
+/// (`--credentials-fd`) and the test panel's two pipes (`--test-fd`).
 #[derive(Default)]
 pub struct Inherited {
     pub credentials: Option<std::fs::File>,
@@ -16,23 +16,12 @@ pub struct Inherited {
 static INHERITED: std::sync::Mutex<Inherited> = std::sync::Mutex::new(Inherited { credentials: None, test: None });
 
 /// Claim the runner's pipes. Call first thing in `main`, while no other thread runs and
-/// before the process opens any descriptor of its own: a descriptor named by a variable
-/// is only taken if it is an open pipe, so a variable left set in a shell can't make us
-/// read and close something else. The variables are removed (nothing we start gets them).
-pub fn claim_inherited() {
-    let num = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<i32>().ok());
-    let credentials = num("RUSTYTSC_CREDENTIALS_FD").and_then(inherited);
-    let test = std::env::var(panelproto::ENV).ok().and_then(|v| {
-        let (a, b) = v.split_once(',')?;
-        let (a, b) = (a.trim().parse::<i32>().ok()?, b.trim().parse::<i32>().ok()?);
-        if a == b {
-            return None;
-        }
-        Some((inherited(a)?, inherited(b)?))
-    });
-    // Safety (edition 2024 would ask): single-threaded at this point.
-    std::env::remove_var("RUSTYTSC_CREDENTIALS_FD");
-    std::env::remove_var(panelproto::ENV);
+/// before the process opens any descriptor of its own: a descriptor named on the command line
+/// is only taken if it is an open pipe, so a mistyped number can't make us read and close
+/// something else.
+pub fn claim_inherited(credentials: Option<i32>, test: Option<(i32, i32)>) {
+    let credentials = credentials.and_then(inherited);
+    let test = test.filter(|(a, b)| a != b).and_then(|(a, b)| Some((inherited(a)?, inherited(b)?)));
     *INHERITED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Inherited { credentials, test };
 }
 

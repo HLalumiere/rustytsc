@@ -9,7 +9,7 @@ A repeatable full live test of everything rustytsc supports, against a real Wind
 
 For each case it shows what to do and what counts as a pass, checks the session log automatically where it can, and asks you to approve each case. Cases that can't work here are marked **skipped, with the reason**, without launching anything. At the end Claude reads the results and reports, then files issues for failures if you want.
 
-Status: **built** (2026-11-30): `crates/livetest` (generator, runner, sanitiser), `tests/live/cases.toml` (the catalogue) and `tests/live/run.sh`; the session has `RUSTYTSC_CREDENTIALS_FD` and `--capabilities`. The runner is Rust rather than bash (hidden password input, the credentials pipe, logging while showing, CPU sampling); `run.sh` calls it. If you enter a gateway, every case connects through it. Since 2026-11-30 cases that can share a setup share one connection (`[[session]]` in the catalogue), so a full run connects at most 26 times instead of 64.
+Status: **built** (2026-11-30): `crates/livetest` (generator, runner, sanitiser), `tests/live/cases.toml` (the catalogue) and `tests/live/run.sh`; the session has `--credentials-fd` and `--capabilities`. The runner is Rust rather than bash (hidden password input, the credentials pipe, logging while showing, CPU sampling); `run.sh` calls it. If you enter a gateway, every case connects through it. Since 2026-11-30 cases that can share a setup share one connection (`[[session]]` in the catalogue), so a full run connects at most 26 times instead of 64.
 
 ## Design
 
@@ -29,7 +29,7 @@ Status: **built** (2026-11-30): `crates/livetest` (generator, runner, sanitiser)
   - `DOMAIN\user` and the password (`read -s`).
 
   It keeps the answers in shell variables for the run only. Nothing is written to disk or to the log, except the host in the generated files under `local/`.
-- **How each session gets them:** a new test-only switch, `RUSTYTSC_CREDENTIALS_FD=3`. When it's set, the session's first authentication request reads `DOMAIN\user` and the password from that file descriptor instead of `/dev/tty`. Later requests, such as a wrong password, fall back to the normal terminal prompt.
+- **How each session gets them:** a new test-only switch, `--credentials-fd=3`. When it's set, the session's first authentication request reads `DOMAIN\user` and the password from that file descriptor instead of `/dev/tty`. Later requests, such as a wrong password, fall back to the normal terminal prompt.
 - **How the runner passes them:** it feeds the descriptor through a pipe from a shell builtin (`3< <(printf '%s\n%s\n' "$user" "$pass")`), so they never appear in a command line, the environment or a temporary file.
 - **Claude only starts the runner** and reads the results file. The credentials travel only inside the runner's shell and the session process, which the existing credential handling then zeroizes.
 - **Certificate:** the first case asks the usual certificate question. Answer `a` (always) once and later cases connect without asking.
@@ -79,22 +79,22 @@ A `[[session]]` in the catalogue holds one setup (keys, switches, environment, c
 
 | Session | Setup | Cases |
 |---|---|---|
-| `main` | windowed, `/allow:clipboard,drives,microphone`, printer and drives `*;C:\;/tmp;/no/such/folder` asked for, odd lines, clipboard debug log | A1, B8, B7, B9, H2, D1, E1–E3, E6, F1, F2, F4–F6, A10, I1, I2, G8, G1, D2, D6–D8, G6, G5, A14 |
+| `main` | windowed, `--allow=clipboard,drives,microphone`, printer and drives `*;C:\;/tmp;/no/such/folder` asked for, odd lines, clipboard debug log | A1, B8, B7, B9, H2, D1, E1–E3, E6, F1, F2, F4–F6, A10, I1, I2, G8, G1, D2, D6–D8, G6, G5, A14 |
 | `untrusted` | every redirection asked for, none allowed, audio off | A9, F3, G7, G2 |
 | `fullscreen` | bar unpinned, keyboardhook 2 | B4, E5, B5, A13 |
 | `sized-utf8` | UTF-8 file, fixed 1280×720 | H1, B1 |
 | `no-bar` | fullscreen, no bar, keyboardhook 0 | E4, B6 |
 | `multimon` | the chosen monitors | C2, C5, C6 |
-| `software` | software decoding, `/audio-latency:400`, printers allowed | D3, J1, G3 |
+| `software` | software decoding, `--audio-latency=400`, printers allowed | D3, J1, G3 |
 | `shm` | shm renderer, FreeRDP's audio backend | D4, G4 |
 
 A case joins a session only if its checks hold in that setup. When a log check depends on the setup, it is worded for the shared one (I1 and I2 share one drive line).
 
-**Automatic cases** (`auto = true`, 28 of the 73) are those the log decides alone: a sign-in, a log line, a backend that must or mustn't load, a skipped drive. The runner asks no verdict for them. It waits until the session signs in (its own `signed in to the remote computer` line, which shows whatever FreeRDP's log levels are) and the case's required lines appear, or the session ends, or 2 minutes pass, then judges from the checks. When the case is the group's last, it closes the session itself. They aren't in the group guide.
+**Automatic cases** (`auto = true`, 31 of the 77) are those the log decides alone: a sign-in, a log line, a backend that must or mustn't load, a skipped drive. The runner asks no verdict for them. It waits until the session signs in (its own `signed in to the remote computer` line, which shows whatever FreeRDP's log levels are) and the case's required lines appear, or the session ends, or 2 minutes pass, then judges from the checks. When the case is the group's last, it closes the session itself. They aren't in the group guide.
 
 **Quiet console:** the session's output goes only to the log. The certificate question, its details, and the sign-in prompts write to the terminal directly, so they still show. When a session ends unexpectedly, the runner prints how it ended (exit code or signal) and its last non-INFO log lines.
 
-**Test panel:** a case that needs you shows in the session window itself, so fullscreen and multi-monitor cases can be followed without the terminal. The runner passes `RUSTYTSC_TEST_FD=4,5` and talks to the session over those two pipes (messages in `crates/panelproto`). The session (`app/testpanel.rs`) shows a panel at the top right of its main window with:
+**Test panel:** a case that needs you shows in the session window itself, so fullscreen and multi-monitor cases can be followed without the terminal. The runner passes `--test-fd=4,5` and talks to the session over those two pipes (messages in `crates/panelproto`). The session (`app/testpanel.rs`) shows a panel at the top right of its main window with:
 - the case's steps and pass criteria, and a **Done** button (D5: **Sample CPU**);
 - then the automatic checks and **Pass / Fail / Skip / Retry**.
 
@@ -141,15 +141,19 @@ You can stop and resume (`run.sh --resume`), or rerun the failures only (`run.sh
 | A6 `/admin` | `/admin` | | Connects to the console session, or the server refuses clearly | | |
 | A7 restricted admin / Remote Guard | `/restrictedAdmin`, then `/remoteGuard` | | Connects, or fails with the server's reason (host policy); no crash | | |
 | A8 untrusted file | adds `drivestoredirect:s:*`, `redirectprinters:i:1` | | The trust summary lists them; "redirections from this file are off"; none reaches the server | `Requests access to:` | |
-| A9 `/allow:` and `--trust-file` | `redirectclipboard:i:1`, `redirectprinters:i:1`; `/allow:clipboard`, then `--trust-file` | | `/allow` keeps only the clipboard; `--trust-file` applies the file as written | `allowed from this file` | |
+| A9 `--allow=` and `--trust-file` | `redirectclipboard:i:1`, `redirectprinters:i:1`; `--allow=clipboard`, then `--trust-file` | | `--allow` keeps only the clipboard; `--trust-file` applies the file as written | `allowed from this file` | |
 | A10 gateway | `gatewayhostname:s:<gateway>` | | Connects through the gateway | | a gateway entered |
 | A11 disconnect | | Close with the bar's × | Exits at once with status 0, no error | exit 0 | |
 | A12 server ends session | | Sign out on the remote (Start → Sign out) | Exits with the server's reason, readable | exit ≠ 0 with reason | |
-| A15 auto-reconnect | `RUSTYTSC_TEST_DROP=tcp:20` (shuts the TCP socket 20 s in; honoured only under the runner) | Type in Notepad, wait | "Reconnecting… Attempt 1 of 20" over the desktop, then the session is back with no prompt, Notepad intact | `test: cut 1 TCP socket`, `reconnecting: attempt 1 of 20`, `reconnected` | |
-| A16 reconnect after UDP breaks | `RUSTYTSC_TEST_DROP=udp:20` | | The UDP tunnel's socket is cut; the session comes back | `tunnel ready`, `test: cut 1 UDP socket`, `reconnected` (auto) | UDP to the host |
-| A17 reconnect off | `autoreconnection enabled:i:0`, `RUSTYTSC_TEST_DROP=tcp:15` | | The session ends with an error, no retry | `Connection failed`; never `reconnecting:`; exit ≠ 0 (auto) | |
+| A15 auto-reconnect | `--test-drop=tcp:20` (shuts the TCP socket 20 s in; honoured only under the runner) | Type in Notepad, wait | "Reconnecting… Attempt 1 of 20" over the desktop, then the session is back with no prompt, Notepad intact | `test: cut 1 TCP socket`, `reconnecting: attempt 1 of 20`, `reconnected` | |
+| A16 reconnect after UDP breaks | `--test-drop=udp:20` | | The UDP tunnel's socket is cut; the session comes back | `tunnel ready`, `test: cut 1 UDP socket`, `reconnected` (auto) | UDP to the host |
+| A17 reconnect off | `autoreconnection enabled:i:0`, `--test-drop=tcp:15` | | The session ends with an error, no retry | `Connection failed`; never `reconnecting:`; exit ≠ 0 (auto) | |
 | A18 consent: no | `drivestoredirect:s:*`, no `--connect-untrusted` | Enter, then `n` in the terminal | Doesn't connect; says the file wasn't accepted | `not connecting: the file wasn't accepted`; never `signed in`; exit ≠ 0 (auto) | |
 | A19 consent: allow one | clipboard and drives asked for, no `--connect-untrusted` | `1`, then `y` | Connects with the clipboard only | `allowed from this file: [Clipboard]`, `signed in` (auto) | |
+| A20 `--check` | `redirectclipboard:i:1`, `drivestoredirect:s:*`; `--check --allow=clipboard --set=audiomode:i:2` | | Prints the summary and exits without connecting | `Requests access to: Clipboard`, `Untrusted: allowed with --allow: Clipboard.`, `Set: audiomode:i:2`, no `signed in` (auto) |
+| A21 `--set` | `--set="autoreconnection enabled:i:0"`, `--test-drop=tcp:15` | | As A17: the session ends with an error, no retry | `Connection failed`, no `reconnecting: attempt`, exit nonzero (auto) |
+| A22 `--version` | no connection | | Prints both versions | `rustytsc-session 0.`, `(FreeRDP 3.` (auto) |
+| A23 `--title`, `--stats` | `--title="rustytsc live test" --stats --debug=stats` | Look without pressing anything | The title reads "rustytsc live test"; the overlay is already open | `stats: ` |
 
 ### B. Display and window
 | Id | Setup | You do | Pass when | Auto | Requires |
@@ -179,8 +183,8 @@ You can stop and resume (`run.sh --resume`), or rerun the failures only (`run.sh
 |---|---|---|---|---|---|
 | D1 desktop codecs | windowed | Use the desktop normally: menus, text, dragging, scrolling | Correct, no garbage or stale regions (Progressive, Planar, ClearCodec, cache, copies) | `graphics: GPU pipeline` | gpu |
 | D2 AVC444 video, GPU decode | windowed | Play YouTube fullscreen on the remote for 30 s | Smooth, correct colours; overlay Codec "H.264 AVC444v2" (needs the host's AVC444 policy) and Decode on the GPU | no `failed; decoding in software` | gpu, decode-cuda or decode-vaapi |
-| D3 software decode | `RUSTYTSC_DECODER=software` | Same video | Same picture; overlay Decode "software" | | gpu |
-| D4 shm fallback | `RUSTYTSC_RENDERER=shm` | Desktop and video | Everything still correct (FreeRDP GDI path); overlay Renderer "shm" | no `graphics: GPU pipeline` | |
+| D3 software decode | `--decoder=software` | Same video | Same picture; overlay Decode "software" | | gpu |
+| D4 shm fallback | `--renderer=shm` | Desktop and video | Everything still correct (FreeRDP GDI path); overlay Renderer "shm" | no `graphics: GPU pipeline` | |
 | D5 performance | release build, D2 setup | Runner samples CPU for 15 s | ≤ 15% of one core here (baseline 11.5% on the dev machine); the figure is shown before your verdict | numeric | gpu |
 | D6 frame pacing | D2 setup | Minimise for 5 s, restore | Catches up at once; overlay Frames near 0 | | gpu |
 | D7 hidden cursor | D2 setup | Stay idle until YouTube hides its UI | Cursor vanishes, no black square | | |
@@ -199,35 +203,35 @@ You can stop and resume (`run.sh --resume`), or rerun the failures only (`run.sh
 ### F. Clipboard
 | Id | Setup | You do | Pass when | Auto | Requires |
 |---|---|---|---|---|---|
-| F1 text both ways | `redirectclipboard:i:1`, `/allow:clipboard` | Copy local text to remote Notepad, and remote text to a local editor | Both arrive exactly (non-ASCII and emoji too) | | |
+| F1 text both ways | `redirectclipboard:i:1`, `--allow=clipboard` | Copy local text to remote Notepad, and remote text to a local editor | Both arrive exactly (non-ASCII and emoji too) | | |
 | F2 large text | F1 setup | Copy about 1 MB of text each way | Arrives or is refused cleanly at the size limit; no hang | | |
-| F3 clipboard off | `redirectclipboard:i:1`, no `/allow` | Try to copy both ways | Nothing crosses | | |
-| F4 images both ways | F1 setup, `RUSTYTSC_DEBUG=clip` | Remote image to local (wl-paste -t image/png), local PNG into remote Paint | Both arrive whole, right colours and orientation | `remote Image data:`, `server pastes format 0xc0f1` | |
-| F5 rich text both ways | F1 setup, `RUSTYTSC_DEBUG=clip` | Word table to LibreOffice (RTF), local HTML into remote Word | Formatting survives (remote HTML only if the host policy allows HTML) | `remote Rtf data:`, `server pastes format 0xc0f0` | |
-| F6 files both ways | F1 setup, `RUSTYTSC_DEBUG=clip` | Remote Explorer files to a local file manager (or wl-paste uri-list + cp); a local file to the remote desktop | Both arrive whole with their names; large files stream | `remote Files data:`, `server pastes format 0xc0f3` | |
+| F3 clipboard off | `redirectclipboard:i:1`, no `--allow` | Try to copy both ways | Nothing crosses | | |
+| F4 images both ways | F1 setup, `--debug=clip` | Remote image to local (wl-paste -t image/png), local PNG into remote Paint | Both arrive whole, right colours and orientation | `remote Image data:`, `server pastes format 0xc0f1` | |
+| F5 rich text both ways | F1 setup, `--debug=clip` | Word table to LibreOffice (RTF), local HTML into remote Word | Formatting survives (remote HTML only if the host policy allows HTML) | `remote Rtf data:`, `server pastes format 0xc0f0` | |
+| F6 files both ways | F1 setup, `--debug=clip` | Remote Explorer files to a local file manager (or wl-paste uri-list + cp); a local file to the remote desktop | Both arrive whole with their names; large files stream | `remote Files data:`, `server pastes format 0xc0f3` | |
 
 ### G. Audio
 | Id | Setup | You do | Pass when | Auto | Requires |
 |---|---|---|---|---|---|
 | G1 playback | no `audiomode` key (main) | Video with sound, overlay open | No crackle, in step with video; overlay Audio line: buffer near 150 ms, 0 underruns | `Loaded rustytsc backend for rdpsnd`, `audio: `; no `Loaded pulse backend for rdpsnd` | |
 | G2 audio off | `audiomode:i:2` | | No sound; no audio channel | no `Loaded ... backend for rdpsnd` | |
-| G3 buffer size | `/audio-latency:400` | Video with sound, overlay open | Buffer near 400 ms; still in step with video | `400 ms buffer` | |
-| G4 FreeRDP backend | `RUSTYTSC_AUDIO=freerdp` | Play sound | Plays; overlay says not playing | `Loaded pulse backend for rdpsnd`, no `Loaded rustytsc backend for rdpsnd` | |
+| G3 buffer size | `--audio-latency=400` | Video with sound, overlay open | Buffer near 400 ms; still in step with video | `400 ms buffer` | |
+| G4 FreeRDP backend | `--audio-backend=freerdp` | Play sound | Plays; overlay says not playing | `Loaded pulse backend for rdpsnd`, no `Loaded rustytsc backend for rdpsnd` | |
 | G5 long playback | | 10 minutes of music, overlay open | No skips; 0 underruns; buffer near 150 ms; drift within ±0.5% | `Loaded rustytsc backend for rdpsnd` | |
-| G6 microphone | `audiocapturemode:i:1`, `/allow:microphone` | Speak, with Sound settings Input or Voice Recorder open | Remote Audio microphone listed, level moves | `Loaded pulse backend for audin` | |
-| G7 microphone not allowed | `audiocapturemode:i:1`, no `/allow` | Sound settings Input | No Remote Audio microphone | no `Loaded pulse backend for audin` | |
+| G6 microphone | `audiocapturemode:i:1`, `--allow=microphone` | Speak, with Sound settings Input or Voice Recorder open | Remote Audio microphone listed, level moves | `Loaded pulse backend for audin` | |
+| G7 microphone not allowed | `audiocapturemode:i:1`, no `--allow` | Sound settings Input | No Remote Audio microphone | no `Loaded pulse backend for audin` | |
 | G8 audio by default | no `audiomode` key | Play sound | Plays locally (mstsc default) | `Loaded rustytsc backend for rdpsnd`; no `Loaded fake backend` | |
 
 ### I. Drives
 | Id | Setup | You do | Pass when | Auto | Requires |
 |---|---|---|---|---|---|
-| I1 all drives | `drivestoredirect:s:*;C:\;/tmp;/no/such/folder`, `/allow:drives` (main) | This PC; copy a file to the home drive | Home and removable media (on WSL the /mnt drives too), never `/`; C:\ skipped; the file arrives | `drives: sharing your home folder, removable media`, `skipped C:\ (a Windows drive)` | |
+| I1 all drives | `drivestoredirect:s:*;C:\;/tmp;/no/such/folder`, `--allow=drives` (main) | This PC; copy a file to the home drive | Home and removable media (on WSL the /mnt drives too), never `/`; C:\ skipped; the file arrives | `drives: sharing your home folder, removable media`, `skipped C:\ (a Windows drive)` | |
 | I2 folder by path | the same list | This PC: the _tmp drive | _tmp shows /tmp; the missing folder doesn't stop the connection | `removable media, /tmp;`, `/no/such/folder (no such folder)`, `_tmp (type` | |
 
 ### J. Printers
 | Id | Setup | You do | Pass when | Auto | Requires |
 |---|---|---|---|---|---|
-| J1 print | `redirectprinters:i:1`, `/allow:printers` (software group) | Print from remote Notepad to the redirected default printer | Local printers listed, the default marked; the page comes out locally (cups-pdf: `~/PDF`) | `registered [  printer]` | printers |
+| J1 print | `redirectprinters:i:1`, `--allow=printers` (software group) | Print from remote Notepad to the redirected default printer | Local printers listed, the default marked; the page comes out locally (cups-pdf: `~/PDF`) | `registered [  printer]` | printers |
 
 ### H. Files and robustness
 | Id | Setup | You do | Pass when | Auto | Requires |
@@ -242,7 +246,7 @@ You can stop and resume (`run.sh --resume`), or rerun the failures only (`run.sh
 | H8 TCP only | `--tcp-only` | | Connects over TCP alone | `transport: TCP only`, `signed in`; never `tunnel ready` | |
 
 ## Build steps (once approved)
-1. **Credentials switch:** `RUSTYTSC_CREDENTIALS_FD` in `crates/session/src/prompt.rs` and the bridge's `authenticate`. Read once from the descriptor; zeroize as today; unit test with a pipe.
+1. **Credentials switch:** `--credentials-fd` in `crates/session/src/prompt.rs` and the bridge's `authenticate`. Read once from the descriptor; zeroize as today; unit test with a pipe.
 2. **Capability probe:** `rustytsc-session --capabilities`. Bind the globals, try EGL and each decoder, check for WSL, print one line per capability; no connection. Unit test the output format.
 3. **Catalogue and generator:** `tests/live/cases.toml` and `crates/livetest`, which takes the host, gateway and chosen monitors, writes every case file, and prints each case's `requires` for the runner. Unit test: every case generates a file that `rdpfile` parses back with its keys.
 4. **Runner:** `tests/live/run.sh`. It handles the prompts, the probe, the monitor choice, generation, launching, log capture, automatic checks, skips with reasons, verdicts, results, and `--resume`, `--failed` and `--force`.

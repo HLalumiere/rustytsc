@@ -1,22 +1,22 @@
-//! mstsc-style command line.
+//! The command line: mstsc's switches in mstsc's style, ours in GNU style.
 //!
-//! `rustytsc-session [file.rdp] [/v:host[:port]] [/g:gateway] [/admin] [/f] [/w:N /h:N]
-//! [/public] [/span] [/multimon] [/prompt] [/restrictedAdmin] [/remoteGuard]
-//! [/allow:clipboard,...] [/audio-latency:ms] [--tcp-only] [--trust-file] [--connect-untrusted] [/l]`
+//! - **mstsc's switches** (`/v:host`, `/f`, `/w:1600`, ...) are written as mstsc takes
+//!   them: a `/` (or `-`), a name in any case, and a value after a colon.
+//! - **Ours** (`--tcp-only`, `--allow=clipboard`, ...) are GNU long options: `--name`,
+//!   `--name=value` or `--name value`, names in lower case.
+//! - Anything else is the connection file. So is an argument that starts with `/` but is
+//!   a path (its name part has a `/` or `.`, which no switch has), and everything after
+//!   `--`.
 //!
-//! Switches are case-insensitive and may start with `/` or `-`, as mstsc accepts. Values
-//! follow a colon (`/v:host`). `--trust-file` is ours: it applies the file's
-//! redirections as written (only for files you made yourself); `/allow:` keeps only the
-//! listed ones from an untrusted file. `--connect-untrusted` connects such a file without
-//! asking first (scripts and the live test runner; its redirections still stay off unless
-//! `/allow:`ed). `--tcp-only` is ours too: it declines the server's
-//! offer of a reliable UDP tunnel, which mstsc only lets a policy turn off.
+//! These replace the environment variables earlier builds read (`RUSTYTSC_RENDERER`,
+//! `RUSTYTSC_DEBUG`, ...): a setting a stray shell variable could change is now always on
+//! the command line.
 
 use std::path::PathBuf;
 
 use rdpfile::trust::Redirection;
 
-/// `/allow:` names, as mstsc's Local Resources tab lists them.
+/// `--allow` names, as mstsc's Local Resources tab lists them.
 const ALLOW_NAMES: [(&str, Redirection); 12] = [
     ("clipboard", Redirection::Clipboard),
     ("printers", Redirection::Printers),
@@ -32,11 +32,38 @@ const ALLOW_NAMES: [(&str, Redirection); 12] = [
     ("location", Redirection::Location),
 ];
 
+/// `--debug` topics.
+pub const DEBUG_TOPICS: [&str; 4] = ["clip", "audio", "stats", "window"];
+
+/// FreeRDP's log levels, for `--log-level`.
+const LOG_LEVELS: [&str; 7] = ["trace", "debug", "info", "warn", "error", "fatal", "off"];
+
+/// `--renderer`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Renderer {
+    /// EGL/GLES, falling back to shm if it can't be set up.
+    #[default]
+    Gpu,
+    /// FreeRDP's own drawing into shm buffers, on the CPU.
+    Shm,
+}
+
+/// `--audio-backend`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AudioBackend {
+    /// Our player (`crates/audio`).
+    #[default]
+    Native,
+    /// FreeRDP's own PulseAudio backend, to compare.
+    Freerdp,
+}
+
 /// What the command line asked for. Every field is "not given" by default, so the
 /// `.rdp` file (or mstsc's defaults) decide.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Options {
     pub file: Option<PathBuf>,
+    // mstsc's switches.
     /// `/v:` target, overrides the file's `full address`.
     pub server: Option<String>,
     pub gateway: Option<String>,
@@ -52,104 +79,374 @@ pub struct Options {
     pub prompt: bool,
     pub restricted_admin: bool,
     pub remote_guard: bool,
+    /// `/l`: list the local monitors and their IDs, then exit.
+    pub list: bool,
+    pub help: bool,
+
+    // Ours: the file and trust.
     pub trust_file: bool,
     /// Don't ask before connecting an untrusted file (it stays restricted).
     pub connect_untrusted: bool,
-    /// Redirections to keep from an untrusted file (`/allow:clipboard,drives`).
+    /// Redirections to keep from an untrusted file (`--allow=clipboard,drives`).
     pub allow: Vec<Redirection>,
-    pub help: bool,
-    /// `/l`: list the local monitors and their IDs, then exit.
-    pub list: bool,
-    /// `--capabilities`: print what this machine offers (for the live test runner) and exit.
-    pub capabilities: bool,
-    /// `/audio-latency:<ms>`: the remote audio jitter buffer target (20..=1000).
-    pub audio_latency: Option<u32>,
+    /// `--set`: `.rdp` lines that override the file (or make one), in order.
+    pub set: Vec<String>,
+    /// `--check`: show what the file and switches would do, then exit.
+    pub check: bool,
+    // Ours: sign-in.
+    pub user: Option<String>,
+    pub domain: Option<String>,
+    /// `--cert-fingerprint`: certificates to accept without asking, `sha256:aa:bb:...`.
+    pub cert_fingerprints: Vec<String>,
+    // Ours: connection and media.
     /// `--tcp-only`: decline the server's reliable UDP tunnel.
     pub tcp_only: bool,
+    /// `--audio-latency=<ms>`: the remote audio jitter buffer target (20..=1000).
+    pub audio_latency: Option<u32>,
+    pub audio_backend: AudioBackend,
+    pub renderer: Renderer,
+    /// `--decoder`: `None` tries NVDEC, VA-API, then software.
+    pub decoder: Option<media::Backend>,
+    // Ours: the window.
+    pub title: Option<String>,
+    /// `--stats`: open the statistics overlay once connected.
+    pub stats: bool,
+    // Ours: diagnostics.
+    /// `--debug` topics, from [`DEBUG_TOPICS`].
+    pub debug: Vec<String>,
+    pub log_level: Option<String>,
+    pub log_filter: Option<String>,
+    pub log_file: Option<PathBuf>,
+    pub version: bool,
+    /// `--capabilities`: print what this machine offers (for the live test runner) and exit.
+    pub capabilities: bool,
+    // Ours: the live test runner's (not in the usage text).
+    pub credentials_fd: Option<i32>,
+    pub test_fd: Option<(i32, i32)>,
+    /// `--test-drop=tcp:20`, checked by [`crate::testdrop`].
+    pub test_drop: Option<String>,
 }
 
-/// Usage text printed for `/?` or a bad command line.
-pub const USAGE: &str = "usage: rustytsc-session [file.rdp] [/v:host[:port]] [/g:gateway] [/admin] [/f] \
-[/w:width /h:height] [/public] [/span] [/multimon] [/prompt] [/restrictedAdmin] [/remoteGuard] [/allow:clipboard,drives,...] [/audio-latency:ms] [--tcp-only] [--trust-file] [--connect-untrusted] [/l]";
+impl Options {
+    /// Is this `--debug` topic on?
+    pub fn debug(&self, topic: &str) -> bool {
+        self.debug.iter().any(|t| t == topic)
+    }
+
+    /// Prints something and exits without needing a target.
+    pub fn exits_early(&self) -> bool {
+        self.help || self.version || self.list || self.capabilities
+    }
+}
+
+/// Usage text printed for `/?`, `--help` or a bad command line.
+pub const USAGE: &str = "\
+usage: rustytsc-session [file.rdp] [/v:host[:port]] [switches]
+
+mstsc's switches:
+  /v:host[:port]       the remote computer (overrides the file's address)
+  /g:gateway           connect through this RD Gateway
+  /f                   start fullscreen
+  /w:width /h:height   window and desktop size, both together, 200 to 8192
+  /multimon            one remote monitor per local one (fullscreen)
+  /span                one remote desktop across all the monitors (fullscreen)
+  /l                   list the local monitors and their IDs, then exit
+  /admin               connect to the console session
+  /public              don't save credentials or certificate decisions
+  /prompt              ask for credentials even if the file names a user
+  /restrictedAdmin     Restricted Admin mode
+  /remoteGuard         Remote Credential Guard
+  /?                   this help
+
+The connection file:
+  --trust-file             apply the file as written (only for files you made yourself)
+  --allow=LIST             redirections to keep from an untrusted file: clipboard, printers,
+                           drives, smartcards, webauthn, ports, pos, pnp, usb, cameras,
+                           microphone, location
+  --connect-untrusted      connect an untrusted file without asking first
+  --set=KEY:TYPE:VALUE     override one of the file's settings, as an .rdp line
+                           (\"audiomode:i:2\"); repeatable
+  --check                  show what would be used and what the file asks for, then exit
+
+Sign-in:
+  --user=NAME              the account (DOMAIN\\NAME and NAME@DOMAIN work too)
+  --domain=DOMAIN          the account's domain
+  --cert-fingerprint=sha256:HEX
+                           accept this server certificate without asking; with it, any
+                           other certificate that would need a question is refused
+
+Connection, sound and picture:
+  --fullscreen             start fullscreen (as /f)
+  --tcp-only               decline the server's reliable UDP tunnel
+  --audio-latency=MS       remote audio buffer target, 20 to 1000 (default 150)
+  --audio-backend=native|freerdp
+  --renderer=gpu|shm       draw with the GPU (default) or on the CPU
+  --decoder=auto|cuda|vaapi|software
+                           H.264 decoder (auto: NVDEC, then VA-API, then software)
+
+Window:
+  --title=TEXT             the window title
+  --stats                  open the statistics overlay (Ctrl+Alt+F12) once connected
+
+Diagnostics:
+  --debug=TOPICS           log details: clip, audio, stats, window (comma-separated)
+  --log-level=LEVEL        FreeRDP's log level: trace, debug, info, warn, error, fatal, off
+  --log-filter=FILTER      FreeRDP's log filter (com.freerdp.channels.rdpsnd:DEBUG,...)
+  --log-file=PATH          write the log to this file instead of the terminal
+  --version                print the version and exit
+  --help                   this help";
+
+/// An option of ours, by whether it takes a value.
+fn takes_value(name: &str) -> Option<bool> {
+    Some(match name {
+        "trust-file" | "connect-untrusted" | "check" | "fullscreen" | "tcp-only" | "stats" | "version" | "help"
+        | "capabilities" => false,
+        "allow" | "set" | "user" | "domain" | "cert-fingerprint" | "audio-latency" | "audio-backend" | "renderer"
+        | "decoder" | "title" | "debug" | "log-level" | "log-filter" | "log-file" | "credentials-fd" | "test-fd"
+        | "test-drop" => true,
+        _ => return None,
+    })
+}
 
 /// Parse arguments (without the program name). Errors name the bad argument. Needs a
-/// file or `/v:` unless help was asked for; `/w` and `/h` must come together and be in
-/// 200..=8192 like mstsc's limits.
+/// file or `/v:` unless it only prints something; `/w` and `/h` must come together and be
+/// in 200..=8192 like mstsc's limits.
 pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Options, String> {
     let mut o = Options::default();
-    for arg in args {
-        let Some(switch) = arg.strip_prefix('/').or_else(|| arg.strip_prefix('-')) else {
-            if o.file.is_some() {
-                return Err(format!("more than one connection file: {arg}"));
+    let mut args = args.into_iter();
+    let mut only_files = false;
+    while let Some(arg) = args.next() {
+        if only_files {
+            file(&mut o, arg)?;
+        } else if arg == "--" {
+            only_files = true;
+        } else if let Some(long) = arg.strip_prefix("--") {
+            let (name, inline) = match long.split_once('=') {
+                Some((n, v)) => (n, Some(v.to_string())),
+                None => (long, None),
+            };
+            match takes_value(name) {
+                None => return Err(format!("unknown option: --{name}")),
+                Some(false) if inline.is_some() => return Err(format!("--{name} takes no value")),
+                Some(false) => ours_flag(&mut o, name),
+                Some(true) => {
+                    let value = match inline {
+                        Some(v) => v,
+                        None => args.next().ok_or_else(|| format!("--{name} needs a value"))?,
+                    };
+                    if value.is_empty() {
+                        return Err(format!("--{name} needs a value"));
+                    }
+                    ours_value(&mut o, name, &value)?;
+                }
             }
-            o.file = Some(PathBuf::from(arg));
-            continue;
-        };
-        let switch = switch.strip_prefix('-').unwrap_or(switch); // --long
-        let (name, value) = match switch.split_once(':') {
-            Some((n, v)) => (n.to_ascii_lowercase(), Some(v)),
-            None => (switch.to_ascii_lowercase(), None),
-        };
-        let need = |v: Option<&str>| -> Result<String, String> {
-            match v {
-                Some(v) if !v.is_empty() => Ok(v.to_string()),
-                _ => Err(format!("{arg} needs a value")),
-            }
-        };
-        let size = |v: Option<&str>| -> Result<u32, String> {
-            let n: u32 = need(v)?.parse().map_err(|_| format!("{arg}: not a number"))?;
-            if (200..=8192).contains(&n) {
-                Ok(n)
+        } else if let Some(switch) = arg.strip_prefix('/').or_else(|| arg.strip_prefix('-')) {
+            let (name, value) = match switch.split_once(':') {
+                Some((n, v)) => (n, Some(v)),
+                None => (switch, None),
+            };
+            if arg.starts_with('/') && (name.contains('/') || name.contains('.')) {
+                file(&mut o, arg)?; // an absolute path, not a switch
             } else {
-                Err(format!("{arg}: must be between 200 and 8192"))
+                mstsc(&mut o, &arg, &name.to_ascii_lowercase(), value)?;
             }
-        };
-        match (name.as_str(), value) {
-            ("v", v) => o.server = Some(need(v)?),
-            ("g", v) => o.gateway = Some(need(v)?),
-            ("w", v) => o.width = Some(size(v)?),
-            ("h", v) => o.height = Some(size(v)?),
-            ("allow", v) => {
-                for name in need(v)?.split(',') {
-                    let name = name.trim().to_ascii_lowercase();
-                    let r = ALLOW_NAMES.iter().find(|(n, _)| *n == name).map(|(_, r)| *r);
-                    o.allow.push(r.ok_or_else(|| format!("/allow: unknown redirection {name}"))?);
-                }
-            }
-            ("audio-latency", v) => {
-                let ms: u32 = need(v)?.parse().map_err(|_| format!("{arg}: not a number"))?;
-                if !(20..=1000).contains(&ms) {
-                    return Err(format!("{arg}: must be between 20 and 1000"));
-                }
-                o.audio_latency = Some(ms);
-            }
-            ("admin", None) => o.admin = true,
-            ("f" | "fullscreen", None) => o.fullscreen = true,
-            ("public", None) => o.public = true,
-            ("span", None) => o.span = true,
-            ("multimon", None) => o.multimon = true,
-            ("prompt", None) => o.prompt = true,
-            ("restrictedadmin", None) => o.restricted_admin = true,
-            ("remoteguard", None) => o.remote_guard = true,
-            ("trust-file", None) => o.trust_file = true,
-            ("connect-untrusted", None) => o.connect_untrusted = true,
-            ("tcp-only", None) => o.tcp_only = true,
-            ("?" | "help", None) => o.help = true,
-            ("l", None) => o.list = true,
-            ("capabilities", None) => o.capabilities = true,
-            _ => return Err(format!("unknown option: {arg}")),
+        } else {
+            file(&mut o, arg)?;
         }
     }
-    if o.help || o.list || o.capabilities {
+    if o.exits_early() {
         return Ok(o);
     }
     if o.width.is_some() != o.height.is_some() {
         return Err("/w and /h must be given together".into());
     }
-    if o.file.is_none() && o.server.is_none() {
+    if o.file.is_none() && o.server.is_none() && !o.set.iter().any(|l| l.to_ascii_lowercase().starts_with("full address:")) {
         return Err("give a .rdp file or /v:host".into());
     }
     Ok(o)
+}
+
+fn file(o: &mut Options, arg: String) -> Result<(), String> {
+    if o.file.is_some() {
+        return Err(format!("more than one connection file: {arg}"));
+    }
+    o.file = Some(PathBuf::from(arg));
+    Ok(())
+}
+
+/// One of mstsc's switches; `arg` is as typed, for messages.
+fn mstsc(o: &mut Options, arg: &str, name: &str, value: Option<&str>) -> Result<(), String> {
+    let need = || match value {
+        Some(v) if !v.is_empty() => Ok(v.to_string()),
+        _ if name == "h" => Err(format!("{arg} needs a value (for help: --help or /?)")),
+        _ => Err(format!("{arg} needs a value")),
+    };
+    let size = || -> Result<u32, String> {
+        let n: u32 = need()?.parse().map_err(|_| format!("{arg}: not a number"))?;
+        if (200..=8192).contains(&n) {
+            Ok(n)
+        } else {
+            Err(format!("{arg}: must be between 200 and 8192"))
+        }
+    };
+    let flag = |f: &mut bool| -> Result<(), String> {
+        if value.is_some() {
+            return Err(format!("{arg} takes no value"));
+        }
+        *f = true;
+        Ok(())
+    };
+    match name {
+        "v" => o.server = Some(need()?),
+        "g" => o.gateway = Some(need()?),
+        "w" => o.width = Some(size()?),
+        "h" => o.height = Some(size()?),
+        "admin" => flag(&mut o.admin)?,
+        "f" => flag(&mut o.fullscreen)?,
+        "public" => flag(&mut o.public)?,
+        "span" => flag(&mut o.span)?,
+        "multimon" => flag(&mut o.multimon)?,
+        "prompt" => flag(&mut o.prompt)?,
+        "restrictedadmin" => flag(&mut o.restricted_admin)?,
+        "remoteguard" => flag(&mut o.remote_guard)?,
+        "l" => flag(&mut o.list)?,
+        "?" => flag(&mut o.help)?,
+        "shadow" | "control" | "noconsentprompt" => {
+            return Err(format!("{arg}: shadowing another session isn't supported (FreeRDP has no client for it)"))
+        }
+        "edit" | "migrate" => return Err(format!("{arg} isn't supported")),
+        _ => {
+            let hint = takes_value(name).map_or(String::new(), |_| format!(" (did you mean --{name}?)"));
+            return Err(format!("unknown option: {arg}{hint}"));
+        }
+    }
+    Ok(())
+}
+
+/// One of our options that takes no value.
+fn ours_flag(o: &mut Options, name: &str) {
+    *match name {
+        "trust-file" => &mut o.trust_file,
+        "connect-untrusted" => &mut o.connect_untrusted,
+        "check" => &mut o.check,
+        "fullscreen" => &mut o.fullscreen,
+        "tcp-only" => &mut o.tcp_only,
+        "stats" => &mut o.stats,
+        "version" => &mut o.version,
+        "help" => &mut o.help,
+        "capabilities" => &mut o.capabilities,
+        _ => unreachable!("takes_value lists {name} as a flag"),
+    } = true;
+}
+
+/// One of our options with its (non-empty) value.
+fn ours_value(o: &mut Options, name: &str, v: &str) -> Result<(), String> {
+    let bad = |what: &str| format!("--{name}={v}: {what}");
+    let fd = |s: &str| -> Result<i32, String> {
+        s.trim().parse::<i32>().ok().filter(|n| *n >= 3).ok_or_else(|| bad("not a descriptor number (3 or more)"))
+    };
+    match name {
+        "allow" => {
+            for name in v.split(',') {
+                let name = name.trim().to_ascii_lowercase();
+                let r = ALLOW_NAMES.iter().find(|(n, _)| *n == name).map(|(_, r)| *r);
+                o.allow.push(r.ok_or_else(|| format!("--allow: unknown redirection {name}"))?);
+            }
+        }
+        "set" => o.set.push(rdp_line(v).map_err(|e| bad(&e))?),
+        "user" => o.user = Some(v.to_string()),
+        "domain" => o.domain = Some(v.to_string()),
+        "cert-fingerprint" => o.cert_fingerprints.push(fingerprint(v).ok_or_else(|| bad("expected sha256: and 64 hex digits"))?),
+        "audio-latency" => {
+            let ms: u32 = v.parse().map_err(|_| bad("not a number"))?;
+            if !(20..=1000).contains(&ms) {
+                return Err(bad("must be between 20 and 1000"));
+            }
+            o.audio_latency = Some(ms);
+        }
+        "audio-backend" => {
+            o.audio_backend = match v {
+                "native" => AudioBackend::Native,
+                "freerdp" => AudioBackend::Freerdp,
+                _ => return Err(bad("native or freerdp")),
+            }
+        }
+        "renderer" => {
+            o.renderer = match v {
+                "gpu" => Renderer::Gpu,
+                "shm" => Renderer::Shm,
+                _ => return Err(bad("gpu or shm")),
+            }
+        }
+        "decoder" => {
+            o.decoder = match v {
+                "auto" => None,
+                "cuda" => Some(media::Backend::Cuda),
+                "vaapi" => Some(media::Backend::Vaapi),
+                "software" => Some(media::Backend::Software),
+                _ => return Err(bad("auto, cuda, vaapi or software")),
+            }
+        }
+        "title" => o.title = Some(v.to_string()),
+        "debug" => {
+            for t in v.split(',').map(str::trim) {
+                if !DEBUG_TOPICS.contains(&t) {
+                    return Err(bad(&format!("unknown topic {t} ({})", DEBUG_TOPICS.join(", "))));
+                }
+                if !o.debug(t) {
+                    o.debug.push(t.to_string());
+                }
+            }
+        }
+        "log-level" => {
+            let l = v.to_ascii_lowercase();
+            if !LOG_LEVELS.contains(&l.as_str()) {
+                return Err(bad(&LOG_LEVELS.join(", ")));
+            }
+            o.log_level = Some(l);
+        }
+        "log-filter" => o.log_filter = Some(v.to_string()),
+        "log-file" => o.log_file = Some(PathBuf::from(v)),
+        "credentials-fd" => o.credentials_fd = Some(fd(v)?),
+        "test-fd" => {
+            let (a, b) = v.split_once(',').ok_or_else(|| bad("two descriptors, A,B"))?;
+            let (a, b) = (fd(a)?, fd(b)?);
+            if a == b {
+                return Err(bad("two different descriptors"));
+            }
+            o.test_fd = Some((a, b));
+        }
+        "test-drop" => {
+            if crate::testdrop::parse(v, 0).is_none() {
+                return Err(bad("tcp:SECONDS or udp:SECONDS, 1 to 3600"));
+            }
+            o.test_drop = Some(v.to_string());
+        }
+        _ => unreachable!("takes_value lists {name} with a value"),
+    }
+    Ok(())
+}
+
+/// A `--set` value: one well-formed `.rdp` line, returned as written.
+fn rdp_line(v: &str) -> Result<String, String> {
+    let f = rdpfile::RdpFile::parse_str(v);
+    let mut entries = f.entries();
+    match (entries.next(), entries.next()) {
+        (Some(e), None) => e.value().map(|_| v.to_string()),
+        _ => Err("expected one setting as KEY:TYPE:VALUE (s, i or b)".into()),
+    }
+}
+
+/// A SHA-256 fingerprint as FreeRDP compares them, `sha256:aa:bb:...`, from 64 hex digits
+/// with or without the prefix and colons.
+fn fingerprint(v: &str) -> Option<String> {
+    let hex = v.strip_prefix("sha256:").or_else(|| v.strip_prefix("SHA256:")).unwrap_or(v);
+    let digits: String = hex.chars().filter(|c| *c != ':').collect();
+    if digits.len() != 64 || !digits.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let pairs: Vec<String> = digits.to_ascii_lowercase().as_bytes().chunks(2).map(|p| String::from_utf8_lossy(p).into_owned()).collect();
+    Some(format!("sha256:{}", pairs.join(":")))
 }
 
 #[cfg(test)]
@@ -168,6 +465,8 @@ mod tests {
         assert_eq!(o.server.as_deref(), Some("host.example:3390"));
         assert!(o.fullscreen && o.admin && o.prompt && o.public);
         assert!(!o.multimon && !o.span && !o.trust_file);
+        let o = p("a.rdp /SPAN /multimon /remoteGuard /restrictedAdmin").unwrap();
+        assert!(o.multimon && o.span && o.remote_guard && o.restricted_admin);
     }
 
     #[test]
@@ -177,6 +476,7 @@ mod tests {
         assert!(p("/v:h /w:1920").is_err());
         assert!(p("/v:h /w:100 /h:100").is_err());
         assert!(p("/v:h /w:abc /h:1080").is_err());
+        assert!(p("/v:h -h").unwrap_err().contains("--help"));
     }
 
     #[test]
@@ -185,32 +485,109 @@ mod tests {
         assert!(p("/v:").is_err(), "empty value");
         assert!(p("/v:h /bogus").is_err());
         assert!(p("/v:h /admin:yes").is_err(), "flag with a value");
+        assert!(p("/v:h --tcp-only=yes").is_err(), "flag with a value");
         assert!(p("a.rdp b.rdp").is_err());
-        assert!(p("/?").unwrap().help);
+        assert!(p("/v:h --Tcp-Only").is_err(), "our names are lower case");
+        assert!(p("/v:h /shadow:3").unwrap_err().contains("shadowing"));
     }
 
     #[test]
-    fn audio_latency_is_bounded() {
-        assert_eq!(p("/v:h /audio-latency:250").unwrap().audio_latency, Some(250));
-        assert!(p("/v:h /audio-latency:5").is_err());
-        assert!(p("/v:h /audio-latency:5000").is_err());
-        assert!(p("/v:h /audio-latency").is_err());
+    fn old_spellings_point_to_the_new_ones() {
+        assert!(p("/v:h /allow:clipboard").unwrap_err().contains("--allow"));
+        assert!(p("/v:h /audio-latency:200").unwrap_err().contains("--audio-latency"));
+        assert!(p("/v:h /fullscreen").unwrap_err().contains("--fullscreen"));
+        assert!(p("/v:h /help").unwrap_err().contains("--help"));
     }
 
     #[test]
-    fn long_options() {
-        let o = p("a.rdp --trust-file --multimon /SPAN /remoteGuard /restrictedAdmin").unwrap();
-        assert!(p("a.rdp --connect-untrusted").unwrap().connect_untrusted);
-        assert!(o.trust_file && o.multimon && o.span && o.remote_guard && o.restricted_admin);
-        assert!(!o.tcp_only);
-        assert!(p("/v:h --tcp-only").unwrap().tcp_only);
+    fn only_printing_needs_no_target() {
+        for s in ["/?", "--help", "--version", "/l", "--capabilities"] {
+            assert!(p(s).unwrap().exits_early(), "{s}");
+        }
+        assert!(p("--check").is_err(), "--check needs something to check");
+        assert!(p("a.rdp --check").unwrap().check);
+    }
+
+    #[test]
+    fn paths_and_double_dash() {
+        assert_eq!(p("/home/u/work.rdp").unwrap().file, Some(PathBuf::from("/home/u/work.rdp")));
+        assert_eq!(p("/tmp/a.rdp /f").unwrap().file, Some(PathBuf::from("/tmp/a.rdp")));
+        assert_eq!(p("-- --odd.rdp").unwrap().file, Some(PathBuf::from("--odd.rdp")));
+    }
+
+    #[test]
+    fn gnu_values_inline_or_next() {
+        let o = p("/v:h --audio-latency=250 --title Work --renderer=shm --decoder software").unwrap();
+        assert_eq!(o.audio_latency, Some(250));
+        assert_eq!(o.title.as_deref(), Some("Work"));
+        assert_eq!(o.renderer, Renderer::Shm);
+        assert_eq!(o.decoder, Some(media::Backend::Software));
+        assert!(p("/v:h --audio-latency=5").is_err());
+        assert!(p("/v:h --audio-latency=5000").is_err());
+        assert!(p("/v:h --audio-latency").is_err(), "no value left");
+        assert!(p("/v:h --audio-latency=").is_err());
+        assert!(p("/v:h --renderer=vulkan").is_err());
+        assert_eq!(p("/v:h --decoder=auto").unwrap().decoder, None);
+        assert_eq!(p("/v:h --audio-backend=freerdp").unwrap().audio_backend, AudioBackend::Freerdp);
+    }
+
+    #[test]
+    fn flags() {
+        let o = p("a.rdp --trust-file --connect-untrusted --tcp-only --stats --fullscreen").unwrap();
+        assert!(o.trust_file && o.connect_untrusted && o.tcp_only && o.stats && o.fullscreen);
+        assert!(!p("/v:h").unwrap().tcp_only);
     }
 
     #[test]
     fn allow_list() {
-        let o = p("a.rdp /allow:Clipboard,drives").unwrap();
+        let o = p("a.rdp --allow=Clipboard,drives").unwrap();
         assert_eq!(o.allow, vec![Redirection::Clipboard, Redirection::Drives]);
-        assert!(p("a.rdp /allow:clipboard,teleport").is_err());
-        assert!(p("a.rdp /allow:").is_err());
+        assert!(p("a.rdp --allow=clipboard,teleport").is_err());
+        assert!(p("a.rdp --allow=").is_err());
+    }
+
+    #[test]
+    fn diagnostics() {
+        let o = p("/v:h --debug=clip,stats --debug=clip --log-level=DEBUG --log-filter=com.freerdp:WARN --log-file=/tmp/x.log").unwrap();
+        assert_eq!(o.debug, ["clip", "stats"]);
+        assert!(o.debug("stats") && !o.debug("audio"));
+        assert_eq!(o.log_level.as_deref(), Some("debug"));
+        assert_eq!(o.log_file, Some(PathBuf::from("/tmp/x.log")));
+        assert!(p("/v:h --debug=everything").is_err());
+        assert!(p("/v:h --log-level=loud").is_err());
+    }
+
+    #[test]
+    fn runner_options() {
+        let o = p("/v:h --credentials-fd=3 --test-fd=4,5 --test-drop=udp:20").unwrap();
+        assert_eq!((o.credentials_fd, o.test_fd, o.test_drop.as_deref()), (Some(3), Some((4, 5)), Some("udp:20")));
+        assert!(p("/v:h --credentials-fd=1").is_err(), "stdio isn't a pipe of the runner's");
+        assert!(p("/v:h --test-fd=4,4").is_err());
+        assert!(p("/v:h --test-fd=4").is_err());
+        assert!(p("/v:h --test-drop=tcp:0").is_err());
+    }
+
+    #[test]
+    fn set_takes_rdp_lines() {
+        let o = p("a.rdp --set=audiomode:i:2 --set=desktopwidth:i:1600").unwrap();
+        assert_eq!(o.set, ["audiomode:i:2", "desktopwidth:i:1600"]);
+        assert!(p("a.rdp --set=audiomode:i:loud").is_err());
+        assert!(p("a.rdp --set=audiomode").is_err());
+        // A full address in --set is a target.
+        assert!(p("--set=full\u{20}address:s:h").is_err(), "split on the space by the test helper");
+        assert!(parse(["--set".into(), "full address:s:h".into()]).is_ok());
+    }
+
+    #[test]
+    fn sign_in() {
+        let o = p("/v:h --user=alice --domain=CORP").unwrap();
+        assert_eq!((o.user.as_deref(), o.domain.as_deref()), (Some("alice"), Some("CORP")));
+        let hex = "AB".repeat(32);
+        let o = p(&format!("/v:h --cert-fingerprint=sha256:{hex}")).unwrap();
+        assert_eq!(o.cert_fingerprints, [format!("sha256:{}", ["ab"; 32].join(":"))]);
+        let colons = ["0f"; 32].join(":");
+        assert_eq!(fingerprint(&colons), Some(format!("sha256:{colons}")));
+        assert!(p("/v:h --cert-fingerprint=sha256:abcd").is_err());
+        assert!(p(&format!("/v:h --cert-fingerprint=sha1:{hex}")).is_err());
     }
 }

@@ -114,6 +114,11 @@ Live dashboard: https://claude.ai/artifact/JcJ2NCDY4DX95hNCzr5acA
 - The AAD access-token callback isn't wired into `Handler` yet. It needs a small C shim, because the callback is variadic.
 - ~~Consent prompt for untrusted `.rdp` files~~: done 2026-12-02 on the terminal (`consent.rs`), until M6's dialog. Before anything connects or opens, a file not opened with `--trust-file` shows its summary (computer, gateway, KDC proxy, publisher, what it asks for). Its redirections stay off; the user can allow some by number (`/allow:` answers that question), then must answer y to connect. No terminal, no answer or anything but y: it doesn't connect. `--connect-untrusted` skips the question (scripts, and the live runner for every case but A18 and A19, which test the prompt). Passed live 2026-12-02 21:51 and 21:52: A18 (no: it doesn't connect, exit 2), A19 (clipboard only, then yes), and A8 and A9 unchanged.
   - The system-FreeRDP build (H4) had stopped compiling: FreeRDP 3.32 has no `freerdp/multitransport.h`, used since the UDP work. Fixed: the header is included only when present, and the tunnel state and `--tcp-only` (`Settings::decline_udp`) are gated on `freerdp_3_33`; before 3.33 there is no UDP client, so it reports TCP. H4 passed live 2026-12-02 22:02.
+- Command line standardized (2026-12-02, `cli.rs`): mstsc's switches keep mstsc's style (`/v:host`, any case, `-` too), and ours are GNU long options (`--name`, `--name=value` or `--name value`). An absolute path such as `/home/me/a.rdp` is the file, not a switch, and so is everything after `--`. Old spellings are refused with a hint (`/allow:` asks "did you mean --allow?").
+  - The environment variables became switches: `--renderer`, `--decoder`, `--audio-backend`, `--debug`, and for the runner `--credentials-fd`, `--test-fd` and `--test-drop`. A variable left set in a shell no longer changes a session. `--log-level` and `--log-filter` set FreeRDP's `WLOG_LEVEL`/`WLOG_FILTER` (which still work).
+  - New: `--set=KEY:TYPE:VALUE` (any `.rdp` setting, applied after the file's trust restriction since the user typed it), `--check`, `--user`, `--domain`, `--cert-fingerprint` (FreeRDP's accepted-fingerprint list; with it, a certificate that would need a question is refused), `--title`, `--stats`, `--log-file`, `--version`, and `--fullscreen` (`/fullscreen` and `/help` weren't mstsc's).
+  - mstsc's `/shadow`, `/control` and `/noConsentPrompt` aren't possible: mstsc gets a shadow invitation from the server over RPC (MS-TSTS `RpcShadow2`), and FreeRDP has no client for it. They're refused with that reason.
+  - Live tests A20 (`--check`), A21 (`--set`), A22 (`--version`) and A23 (`--title`, `--stats`). `--cert-fingerprint` and `--log-file` are unit-tested and tried by hand only. A certificate already in FreeRDP's known_hosts is accepted before the pin is consulted, so a live mismatch test would need a host the runner hasn't stored.
 - Crates stay `publish = false`: the short names (`layout`, `freerdp`) are taken or too generic for crates.io, so publishing waits for a naming pass.
 
 ## M2 progress
@@ -143,7 +148,7 @@ Live dashboard: https://claude.ai/artifact/JcJ2NCDY4DX95hNCzr5acA
   - Fullscreen AVC444v2 video: **17% of one core, down from 47%**. libavcodec decode is now 53% of samples, the combine 4%, memcpy about 18%, the GPU driver about 10%.
   - Next is Phase 3: GPU decode.
 - **Stage B Phase 3: GPU decode.**
-  - `media::H264Decoder` tries NVDEC through CUDA first, then VA-API, then software. `RUSTYTSC_DECODER=software|cuda|vaapi` picks one. FFmpeg's probing logs are muted.
+  - `media::H264Decoder` tries NVDEC through CUDA first, then VA-API, then software. `--decoder=software|cuda|vaapi` picks one. FFmpeg's probing logs are muted.
   - Hardware pictures come back as NV12 with the chroma split, so the combine and shader path is unchanged. A decoder whose hardware fails switches to software and says so.
   - The overlay shows the decode path.
   - On WSLg (RTX 4070 Ti, NVDEC 2% busy), fullscreen AVC444v2 video is **about 12% of one core, down from 17%** (47% before Stage B). What remains is mostly copies: memcpy about 33% of samples, the GPU and CUDA drivers about 26%, the NV12 split 6%, the combine 6.5%. Zero-copy is what would remove them; it needs bare metal ([issue #2](https://github.com/HLalumiere/rustytsc/issues/2)).
@@ -219,7 +224,7 @@ Reviewed every change since the M1 review (stats hook, Display Control, system-F
   - It writes 53 cases' `.rdp` files from scratch (`tests/live/cases.toml`), runs each with its log checked automatically, and asks for a verdict.
   - Cases this machine can't run are skipped with the reason.
   - Results are sanitised into `docs/live-results/<date>_<time>`, with no host or account.
-- Credentials reach each session through a pipe (`RUSTYTSC_CREDENTIALS_FD`), never in argv, the environment or files.
+- Credentials reach each session through a pipe (`--credentials-fd`), never in argv, the environment or files.
 - **Found by the first dry run:** the session binary had no rpath.
   - Under `cargo run` it got the vendored FreeRDP. Run directly (the runner, an install), it loaded the system FreeRDP 3.32, which ignores the connect callbacks we install for 3.33, so pre-connect never ran: no NTLM-only for IP hosts (a 30 s Kerberos stall with a minimal file), no banner quieting, no channel hooks.
   - Fixed with `crates/session/build.rs` (rpath from `DEP_FREERDP3_LIBDIR`), plus a startup check that the loaded FreeRDP matches the build (`freerdp::check_library`).
@@ -271,7 +276,7 @@ Two logged sessions, WSLg, music and video with sound: one on the GPU pipeline, 
 - **Microphone (2026-11-30): works through FreeRDP's own audin channel and PulseAudio**, verified live on WSLg.
   - The server offered 30 formats and picked AAC, in 10 ms packets.
   - No device of our own is needed: capture has no jitter problem on our side.
-  - An untrusted file needs `/allow:microphone` (live tests G6, G7).
+  - An untrusted file needs `--allow=microphone` (live tests G6, G7).
 
 ## M4 drives (2026-11-30)
 - **Fixed before it could bite: FreeRDP would share `/` for mstsc's `drivestoredirect:s:*`.** WinPR's drive list on Linux is just `/`, and `redirectdrives:i:1` without a list means the same thing. A Windows letter or a missing folder failed the whole connection. `drives_for_linux` (crates/freerdp/src/settings.rs) now rewrites the value first:
@@ -298,7 +303,7 @@ Two logged sessions, WSLg, music and video with sound: one on the GPU pipeline, 
   - remote PNG to local;
   - local PNG and HTML pasted on the remote.
 - **Remote HTML never arrives from this host:** the server's list for a Word copy has RTF but no "HTML Format". That matches the "Restrict clipboard transfer from server to client" policy at its text, images and RTF level.
-- **`RUSTYTSC_DEBUG=clip`** logs the clipboard's format lists, requests and data sizes. Live tests F4 and F5 cover this.
+- **`--debug=clip`** logs the clipboard's format lists, requests and data sizes. Live tests F4 and F5 cover this.
 - **Next:** file copy through FreeRDP's file-contents helper.
 - **File copy (2026-11-30), both ways, verified live on WSLg.** It goes through FreeRDP's file helper (crates/freerdp/src/clipfiles.rs):
   - **Remote to local:** the server's "FileGroupDescriptorW" list becomes files under FreeRDP's FUSE mount (`/tmp/FreeRDP.<pid>...`), offered as `text/uri-list` and `x-special/gnome-copied-files`; contents stream on read.

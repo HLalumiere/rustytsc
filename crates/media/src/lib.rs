@@ -4,7 +4,7 @@
 //! Decoding uses the GPU when it can: NVDEC through CUDA (NVIDIA, including WSLg), then
 //! VA-API (Intel, AMD), then software. A hardware picture is copied back as NV12 and its
 //! interleaved chroma split, so every backend hands out the same three planes.
-//! `RUSTYTSC_DECODER=software|cuda|vaapi` picks one (default: the first that works). A
+//! `--decoder=software|cuda|vaapi` ([`prefer`]) picks one (default: the first that works). A
 //! decoder whose hardware fails mid-stream switches to software for good.
 
 #![allow(non_camel_case_types, non_snake_case, non_upper_case_globals, dead_code)]
@@ -93,13 +93,20 @@ pub struct H264Decoder {
 // The decoder is used from one thread at a time (the graphics channel's).
 unsafe impl Send for H264Decoder {}
 
-/// The backends to try, in order (`RUSTYTSC_DECODER` narrows it to one).
+static PREFERRED: std::sync::OnceLock<Backend> = std::sync::OnceLock::new();
+
+/// Use this decoder (falling back to software) instead of trying NVDEC, then VA-API,
+/// then software. Takes effect for decoders made afterwards; only the first call counts.
+pub fn prefer(backend: Backend) {
+    let _ = PREFERRED.set(backend);
+}
+
+/// The backends to try, in order.
 fn preference() -> Vec<Backend> {
-    match std::env::var("RUSTYTSC_DECODER").as_deref() {
-        Ok("software") => vec![Backend::Software],
-        Ok("cuda") => vec![Backend::Cuda, Backend::Software],
-        Ok("vaapi") => vec![Backend::Vaapi, Backend::Software],
-        _ => vec![Backend::Cuda, Backend::Vaapi, Backend::Software],
+    match PREFERRED.get() {
+        Some(Backend::Software) => vec![Backend::Software],
+        Some(b) => vec![*b, Backend::Software],
+        None => vec![Backend::Cuda, Backend::Vaapi, Backend::Software],
     }
 }
 

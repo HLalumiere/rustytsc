@@ -28,8 +28,7 @@ title = "Windowed, clipboard, drives and microphone allowed"
 cases = ["A1", "B8", "B7", "B9", "H2", "D1", "E1", "E2", "E3", "E6", "F1", "F2", "F4", "F5", "F6", "A10", "I1", "I2", "G8", "G1", "D2", "D6", "D7", "D8", "G6", "G5", "A14"]
 rdp = { "redirectclipboard" = "i:1", "redirectprinters" = "i:1", "audiocapturemode" = "i:1", "drivestoredirect" = "s:*;C:\\;/tmp;/no/such/folder" }
 raw = ["some future key:s:whatever", "not a setting line", "screen mode id:i:1", "screen mode id:i:1"]
-args = ["/w:1600", "/h:900", "/allow:clipboard,drives,microphone"]
-env = { "RUSTYTSC_DEBUG" = "clip" }
+args = ["/w:1600", "/h:900", "--allow=clipboard,drives,microphone", "--debug=clip"]
 
 [[session]]
 id = "untrusted"
@@ -43,7 +42,7 @@ id = "fullscreen"
 title = "Fullscreen with the connection bar, shortcuts to the remote"
 cases = ["B4", "E5", "B5", "A13"]
 rdp = { "screen mode id" = "i:2", "displayconnectionbar" = "i:1", "pinconnectionbar" = "i:0", "keyboardhook" = "i:2" }
-env = { "RUSTYTSC_DEBUG" = "window" }
+args = ["--debug=window"]
 
 [[session]]
 id = "sized-utf8"
@@ -69,15 +68,13 @@ id = "software"
 title = "Software H.264 decoding, 400 ms audio buffer, printers allowed"
 cases = ["D3", "J1", "G3"]
 rdp = { "redirectprinters" = "i:1" }
-args = ["/w:1600", "/h:900", "/audio-latency:400", "/allow:printers"]
-env = { "RUSTYTSC_DECODER" = "software" }
+args = ["/w:1600", "/h:900", "--audio-latency=400", "--allow=printers", "--decoder=software"]
 
 [[session]]
 id = "shm"
 title = "shm renderer, FreeRDP's audio backend"
 cases = ["D4", "G4"]
-args = ["/w:1600", "/h:900"]
-env = { "RUSTYTSC_RENDERER" = "shm", "RUSTYTSC_AUDIO" = "freerdp" }
+args = ["/w:1600", "/h:900", "--renderer=shm", "--audio-backend=freerdp"]
 
 # --- A. Connection and sign-in -------------------------------------------------------
 
@@ -182,11 +179,11 @@ require_log = ["Requests access to:", "redirections from this file are off", "si
 [[case]]
 id = "A10"
 area = "connection"
-title = "/allow keeps only what it names"
+title = "--allow keeps only what it names"
 forbid_log = ["registered [  printer]"]
 auto = true
 steps = ""
-pass = "/allow named clipboard, drives and microphone; no printer is registered."
+pass = "--allow named clipboard, drives and microphone; no printer is registered."
 require_log = ["allowed from this file", "signed in to the remote computer"]
 
 [[case]]
@@ -196,7 +193,7 @@ title = "--trust-file applies the file as written"
 rdp = { "redirectclipboard" = "i:1" }
 args = ["--trust-file", "/w:1600", "/h:900"]
 steps = "Copy text both ways."
-pass = "The clipboard works without /allow; no 'redirections are off' message."
+pass = "The clipboard works without --allow; no 'redirections are off' message."
 forbid_log = ["redirections from this file are off"]
 
 [[case]]
@@ -498,7 +495,7 @@ pass = "It arrives, or is refused cleanly at the size limit; nothing hangs."
 [[case]]
 id = "F3"
 area = "clipboard"
-title = "Clipboard off without /allow"
+title = "Clipboard off without --allow"
 steps = "Try copying both ways."
 pass = "Nothing crosses."
 
@@ -583,7 +580,7 @@ require_log = ["Loaded pulse backend for audin"]
 [[case]]
 id = "G7"
 area = "audio"
-title = "Microphone off without /allow"
+title = "Microphone off without --allow"
 require_log = ["signed in to the remote computer"]
 auto = true
 steps = ""
@@ -720,14 +717,13 @@ require_log = ["transport: TCP only (--tcp-only)", "signed in to the remote comp
 forbid_log = ["transport: reliable UDP tunnel ready"]
 
 # --- Auto-reconnect (last, so the groups before keep their numbers) -----------------
-# RUSTYTSC_TEST_DROP cuts the connection on purpose (crates/session/src/testdrop.rs).
+# --test-drop cuts the connection on purpose (crates/session/src/testdrop.rs).
 
 [[case]]
 id = "A15"
 area = "connection"
 title = "Auto-reconnect after the connection breaks"
-args = ["/w:1600", "/h:900"]
-env = { "RUSTYTSC_TEST_DROP" = "tcp:20" }
+args = ["/w:1600", "/h:900", "--test-drop=tcp:20"]
 steps = "Open Notepad and type a few words. 20 s after connecting, the test cuts the connection to the server: watch the window."
 pass = "A notice 'Reconnecting to … Attempt 1 of 20' shows in the middle of the window, then the session comes back on its own, with no sign-in prompt, Notepad and its text still there. Typing and the mouse work again."
 require_log = ["test: cut 1 TCP socket", "reconnecting: attempt 1 of 20", "reconnected"]
@@ -738,8 +734,7 @@ allow_errors = ["Unsupported BIO_CTRL", "winpr_log_backtrace_ex", "BIO_read retu
 id = "A16"
 area = "connection"
 title = "Auto-reconnect after the UDP tunnel breaks"
-args = ["/w:1600", "/h:900"]
-env = { "RUSTYTSC_TEST_DROP" = "udp:20" }
+args = ["/w:1600", "/h:900", "--test-drop=udp:20"]
 auto = true
 steps = ""
 pass = "The UDP tunnel comes up; when the server's datagrams stop arriving, the tunnel stalls, the connection ends and auto-reconnect brings the session back."
@@ -751,9 +746,8 @@ allow_errors = ["com.freerdp.core.multitransport", "com.freerdp.core.transport",
 id = "A17"
 area = "connection"
 title = "Auto-reconnect turned off in the file"
-args = ["/w:1600", "/h:900"]
+args = ["/w:1600", "/h:900", "--test-drop=tcp:15"]
 rdp = { "autoreconnection enabled" = "i:0" }
-env = { "RUSTYTSC_TEST_DROP" = "tcp:15" }
 auto = true
 steps = ""
 pass = "When the connection is cut, the session ends with an error instead of reconnecting."
@@ -791,3 +785,51 @@ auto = true
 steps = "In this terminal: the list shows 1. Clipboard and 2. Drives. Answer 1, then y."
 pass = "It connects with the clipboard allowed and the drives left off."
 require_log = ["allowed from this file: [Clipboard]", "signed in to the remote computer"]
+
+# --- The command line's GNU switches (last, so earlier groups keep their numbers)
+
+[[case]]
+id = "A20"
+area = "connection"
+title = "--check prints what would happen, without connecting"
+args = ["--check", "--allow=clipboard", "--set=audiomode:i:2"]
+rdp = { "redirectclipboard" = "i:1", "drivestoredirect" = "s:*" }
+auto = true
+steps = ""
+pass = "It prints the summary, what --allow keeps and the --set line, then exits without connecting."
+require_log = ["Requests access to: Clipboard", "Untrusted: allowed with --allow: Clipboard.", "Set: audiomode:i:2"]
+forbid_log = ["signed in to the remote computer"]
+
+[[case]]
+id = "A21"
+area = "connection"
+title = "--set overrides the file: auto-reconnect turned off"
+args = ["/w:1600", "/h:900", "--set=autoreconnection enabled:i:0", "--test-drop=tcp:15"]
+auto = true
+steps = ""
+pass = "When the connection is cut, the session ends with an error instead of reconnecting (as A17, but from --set)."
+require_log = ["test: cut 1 TCP socket", "Connection failed"]
+allow_errors = ["Unsupported BIO_CTRL", "winpr_log_backtrace_ex", "BIO_read returned a system error", "ERRCONNECT_CONNECT_TRANSPORT_FAILED", "ERRINFO_RPC_INITIATED_DISCONNECT"]
+forbid_log = ["reconnecting: attempt"]
+exit = "nonzero"
+
+[[case]]
+id = "A22"
+area = "connection"
+title = "--version"
+no_connect = true
+credentials = "none"
+args = ["--version"]
+auto = true
+steps = ""
+pass = "It prints its version and FreeRDP's."
+require_log = ["rustytsc-session 0.", "(FreeRDP 3."]
+
+[[case]]
+id = "A23"
+area = "connection"
+title = "--title and --stats"
+args = ["/w:1600", "/h:900", "--title=rustytsc live test", "--stats", "--debug=stats"]
+steps = "Look at the window's title bar and its top-left corner, without pressing anything."
+pass = "The title reads \"rustytsc live test\", and the statistics overlay is already open."
+require_log = ["stats: "]

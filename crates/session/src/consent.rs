@@ -1,7 +1,7 @@
 //! Asking before an `.rdp` file connects (milestone M6's dialog, on the terminal until
 //! then). A file from an email or a download decides where the session goes and what it
 //! can reach, so, as mstsc does, the user sees what it asks for and agrees first. Its
-//! redirections are off unless the user allows them (here, or with `/allow:`); files made
+//! redirections are off unless the user allows them (here, or with `--allow`); files made
 //! by the user themselves skip all this with `--trust-file`.
 
 use rdpfile::sign::Signature;
@@ -27,7 +27,7 @@ fn heading(a: &Assessment) -> &'static str {
     }
 }
 
-/// Ask on the terminal. `preset` is `/allow:` from the command line, which answers the
+/// Ask on the terminal. `preset` is `--allow` from the command line, which answers the
 /// question about redirections; the user still confirms the connection.
 pub fn ask(a: &Assessment, preset: Option<&[Redirection]>) -> Consent {
     tell(&format!("\n{}\n{}", heading(a), clean(&a.to_string(), true)));

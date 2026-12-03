@@ -1,9 +1,9 @@
 # Live test groups
 
-The full live test in run order: 34 groups, one connection each. Only the cases that need you are listed. The other 28 are **automatic**: the runner decides them from the session log, asks no verdict, and closes the session itself when one is a group's last. Each group's setup is in [`tests/live/cases.toml`](../tests/live/cases.toml), and [LIVE-TESTS.md](LIVE-TESTS.md) has the design and the catalogue by area. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
+The full live test in run order: 38 groups, one connection each. Only the cases that need you are listed. The other 31 are **automatic**: the runner decides them from the session log, asks no verdict, and closes the session itself when one is a group's last. Each group's setup is in [`tests/live/cases.toml`](../tests/live/cases.toml), and [LIVE-TESTS.md](LIVE-TESTS.md) has the design and the catalogue by area. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
 
 ## How a group runs
-- The runner prints `=== Group N/34: <id> ... ===` and connects once. The session's own output goes to its log, not the terminal; only the certificate question and sign-in prompts show there.
+- The runner prints `=== Group N/38: <id> ... ===` and connects once. The session's own output goes to its log, not the terminal; only the certificate question and sign-in prompts show there.
 - **The test panel:** each case that needs you shows in a panel at the top right of the session window, with its steps and pass criteria:
   1. do the steps, then click **Done** (D5: **Sample CPU**);
   2. the automatic checks appear in the panel: click **Pass**, **Fail**, **Skip** or **Retry**;
@@ -20,7 +20,7 @@ The full live test in run order: 34 groups, one connection each. Only the cases 
 **Have ready before you start:** a local CUPS printer for J1 (on WSL, `sudo apt-get install cups printer-driver-cups-pdf` gives a `PDF` printer writing to `~/PDF`); on the remote, a YouTube video, music (for 10 minutes), Word with a formatted table, and two files in Explorer; locally, a PNG, about 1 MB of text, and a file manager or a terminal for `wl-copy` and `wl-paste`.
 
 ## 1. `main`: windowed, clipboard, drives and microphone allowed
-Setup: 1600×900 window, `/allow:clipboard,drives,microphone`; the file also asks for a printer and the drives `*;C:\;/tmp;/no/such/folder`, and has odd lines. About 40 minutes with G5's 10 minutes of music. Automatic: H2, A10, I2, G8.
+Setup: 1600×900 window, `--allow=clipboard,drives,microphone`; the file also asks for a printer and the drives `*;C:\;/tmp;/no/such/folder`, and has odd lines. About 40 minutes with G5's 10 minutes of music. Automatic: H2, A10, I2, G8.
 1. **A1** Answer `a` at the certificate question. ✔ Desktop; title "<host> - Remote Desktop Connection"; no bar.
 2. **B8** Move, resize from edges and corners, minimize, maximize, window menu; restore. ✔ All work.
 3. **B7** Ctrl+Alt+F12, move a remote window, Ctrl+Alt+F12. ✔ Every overlay line filled and updating; it hides.
@@ -67,11 +67,11 @@ Automatic.
 Automatic.
 
 ## 9. `untrusted`: untrusted file, nothing allowed, audio off
-Setup: the file asks for every drive, a printer, the clipboard and the microphone, with audio off; no `/allow`. Automatic: A9, G7, G2 (the runner closes the session).
+Setup: the file asks for every drive, a printer, the clipboard and the microphone, with audio off; no `--allow`. Automatic: A9, G7, G2 (the runner closes the session).
 1. **F3** Copy text both ways. ✔ Nothing crosses.
 
 ## 10. `A11`: --trust-file
-Copy text both ways. ✔ The clipboard works without `/allow`.
+Copy text both ways. ✔ The clipboard works without `--allow`.
 
 ## 11. `A12`: through the RD Gateway
 Automatic.
@@ -113,13 +113,13 @@ Automatic. *(Needs three monitors.)*
 Automatic. *(Needs two monitors.)*
 
 ## 21. `software`: software decoding, 400 ms audio buffer, printers allowed
-Setup: `RUSTYTSC_DECODER=software`, `/audio-latency:400`, `redirectprinters` with `/allow:printers`.
+Setup: `--decoder=software`, `--audio-latency=400`, `redirectprinters` with `--allow=printers`.
 1. **D3** Play a video; overlay. ✔ Same picture; Decode says software.
 2. **J1** In remote Notepad, type a line, File, Print, pick the redirected printer named after your default local one ("PDF (redirected N)"). ✔ Local printers listed, default marked; the page comes out locally (cups-pdf: a PDF in `~/PDF`). *(Needs a CUPS printer.)*
 3. **G3** Video with sound, overlay. ✔ Buffer near 400 ms; still in step.
 
 ## 22. `shm`: shm renderer, FreeRDP's audio backend
-Setup: `RUSTYTSC_RENDERER=shm`, `RUSTYTSC_AUDIO=freerdp`.
+Setup: `--renderer=shm`, `--audio-backend=freerdp`.
 1. **D4** Use the desktop, play the video; overlay. ✔ Correct; Renderer says shm.
 2. **G4** Play sound; overlay. ✔ You hear it; the Audio line says not playing.
 
@@ -145,7 +145,7 @@ Automatic. Refused before connecting.
 Automatic. Connects with no UDP tunnel.
 
 ## 30. `A15`: auto-reconnect after the connection breaks
-Setup: `RUSTYTSC_TEST_DROP=tcp:20` cuts the TCP connection 20 s after it is up.
+Setup: `--test-drop=tcp:20` cuts the TCP connection 20 s after it is up.
 1. **A15** Open Notepad and type a few words, then wait. ✔ "Reconnecting to … Attempt 1 of 20" shows in the middle of the window, then the session comes back by itself (no sign-in prompt), with Notepad and its text; typing and the mouse work.
 
 ## 31. `A16`: auto-reconnect after the UDP tunnel breaks
@@ -159,3 +159,15 @@ Automatic, but answer in the terminal: Enter at "Allow which?", then `n`. It mus
 
 ## 34. `A19`: untrusted file, allow the clipboard only
 Automatic, but answer in the terminal: `1` (Clipboard) at "Allow which?", then `y`. It connects with the clipboard only.
+
+## 35. `A20`: --check
+Automatic. Prints what the file and switches would do, then exits without connecting.
+
+## 36. `A21`: --set turns auto-reconnect off
+Automatic. As A17, with `--set="autoreconnection enabled:i:0"` instead of the file's line.
+
+## 37. `A22`: --version
+Automatic. No session opens.
+
+## 38. `A23`: --title and --stats
+1. **A23** Without pressing anything, look at the title bar and the window's top-left corner. ✔ The title reads "rustytsc live test" and the statistics overlay is already open.

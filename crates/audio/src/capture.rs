@@ -1,4 +1,4 @@
-//! `RUSTYTSC_DEBUG=audio`: the first seconds of sound in each stream written to WAV files,
+//! `--debug=audio`: the first seconds of sound in each stream written to WAV files,
 //! once as the server sent it and once as it went to the sound server, to see (and hear)
 //! where a sound problem comes from. Recording starts at the first audible sample (the
 //! server may send silence for a long time first), with half a second before it.

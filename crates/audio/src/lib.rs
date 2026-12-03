@@ -60,11 +60,16 @@ impl DelayFilter {
     }
 }
 
-/// With `RUSTYTSC_DEBUG=audio`: capture each stream's first seconds ([`capture`]) and log
-/// when playback starts, runs dry or overflows.
+static DEBUG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turn on audio debugging (`--debug=audio`): capture each stream's first seconds
+/// ([`capture`]) and log when playback starts, runs dry or overflows.
+pub fn set_debug(on: bool) {
+    DEBUG.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 fn debug_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("RUSTYTSC_DEBUG").is_ok_and(|v| v.split(',').any(|p| p == "audio")))
+    DEBUG.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// What playback is doing, for the statistics overlay. Shared with the player.
@@ -91,7 +96,7 @@ struct Shared {
     /// Server volume, 0..=0xFFFF per channel (left, right).
     volume: AtomicU32,
     stats: Arc<Stats>,
-    /// `RUSTYTSC_DEBUG=audio`: the samples as they arrive.
+    /// `--debug=audio`: the samples as they arrive.
     input: Mutex<Option<Capture>>,
 }
 

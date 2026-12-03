@@ -170,7 +170,7 @@ pub fn credentials(req: &AuthRequest) -> Option<Credentials> {
 }
 
 /// The live test runner's credentials (`tests/live/run.sh`): with
-/// `RUSTYTSC_CREDENTIALS_FD=N`, the first sign-in reads `DOMAIN\user` and the password
+/// `--credentials-fd=N`, the first sign-in reads `DOMAIN\user` and the password
 /// (one line each) from descriptor N, a pipe the runner fills from a shell builtin, so
 /// they appear in no command line, environment value or file. Used once; later requests
 /// (a rejected password) prompt as usual.

@@ -12,6 +12,7 @@ mod consent;
 mod cliptext;
 mod cursor;
 mod desktop;
+mod flags;
 mod keymap;
 mod outputs;
 mod pipe;
@@ -58,21 +59,33 @@ fn line_buffered_stdout() {
 
 /// Parse the command line, then [`run`] the session; prints usage on bad arguments.
 fn main() -> ExitCode {
-    // First thing, while this is the only thread and before any descriptor is opened.
-    pipe::claim_inherited();
+    // Parsing opens nothing, so the runner's pipes are still the only descriptors we
+    // didn't open ourselves when they are claimed, first thing, on this only thread.
+    let parsed = cli::parse(std::env::args().skip(1));
+    if let Ok(o) = &parsed {
+        pipe::claim_inherited(o.credentials_fd, o.test_fd);
+    }
     render::quiet_driver_probing();
     line_buffered_stdout();
-    let opts =match cli::parse(std::env::args().skip(1)) {
+    let opts = match parsed {
         Ok(o) if o.help => {
             println!("{}", cli::USAGE);
             return ExitCode::SUCCESS;
         }
+        Ok(o) if o.version => {
+            println!("rustytsc-session {} (FreeRDP {})", env!("CARGO_PKG_VERSION"), freerdp::version());
+            return ExitCode::SUCCESS;
+        }
         Ok(o) => o,
         Err(e) => {
-            eprintln!("rustytsc-session: {e}\n{}", cli::USAGE);
+            eprintln!("rustytsc-session: {e}\n(--help lists the switches)");
             return ExitCode::from(2);
         }
     };
+    if let Err(e) = apply_process_options(&opts) {
+        eprintln!("rustytsc-session: {e}");
+        return ExitCode::from(2);
+    }
     match run(opts) {
         Ok(code) => code,
         Err(e) => {
@@ -80,6 +93,42 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// The options that act on the whole process: the log's destination and level, debug
+/// topics, the renderer and decoder. Called on the only thread, before FreeRDP starts.
+fn apply_process_options(o: &cli::Options) -> Result<(), String> {
+    if let Some(path) = &o.log_file {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| format!("--log-file: {}: {e}", path.display()))?;
+        // Both our messages (stderr) and FreeRDP's (stdout). Questions still go to the
+        // terminal (`prompt` uses /dev/tty).
+        for target in [libc::STDOUT_FILENO, libc::STDERR_FILENO] {
+            if unsafe { libc::dup2(f.as_raw_fd(), target) } < 0 {
+                return Err(format!("--log-file: {}: {}", path.display(), std::io::Error::last_os_error()));
+            }
+        }
+    }
+    // FreeRDP reads these when its log starts. Safety (edition 2024 would ask): no other
+    // thread exists yet.
+    if let Some(l) = &o.log_level {
+        std::env::set_var("WLOG_LEVEL", l.to_ascii_uppercase());
+    }
+    if let Some(f) = &o.log_filter {
+        std::env::set_var("WLOG_FILTER", f);
+    }
+    flags::set(o);
+    audio::set_debug(o.debug("audio"));
+    if let Some(b) = o.decoder {
+        media::prefer(b);
+    }
+    Ok(())
 }
 
 /// Connect to Wayland, build the settings, start the session and run the event loop
@@ -91,7 +140,6 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
         Some(p) => Some(RdpFile::read(p).map_err(|e| format!("{}: {e}", p.display()))?),
         None => None,
     };
-    let cfg = file.as_ref().map(RdpFile::config).unwrap_or_default();
     // Like mstsc, a signed file whose signature doesn't hold (changed after signing, or
     // a setting slipped in outside the signature) isn't used, unless you vouch for it.
     if let Some(rdpfile::sign::Signature::Invalid(why)) = file.as_ref().map(rdpfile::sign::check) {
@@ -101,12 +149,20 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
         }
         eprintln!("warning: the file's signature is invalid: {why}; connecting anyway (--trust-file)");
     }
+    if opts.check {
+        print!("{}", check(&opts, file.as_ref()));
+        return Ok(ExitCode::SUCCESS);
+    }
     // Ask before an untrusted file connects (see `consent`). `None`: the file is applied
     // as written (--trust-file, or no file).
     let allow = match &file {
         Some(f) if !opts.trust_file && !opts.list && !opts.capabilities => Some(file_consent(&opts, f)?),
         _ => None,
     };
+    // What FreeRDP gets: the file (restricted unless trusted), then `--set` on top, which
+    // the user typed and so isn't restricted.
+    let applied = applied_file(file.as_ref(), allow.as_deref(), &opts.set);
+    let cfg = applied.as_ref().map(RdpFile::config).unwrap_or_default();
 
     let conn = Connection::connect_to_env().map_err(|e| format!("no Wayland display: {e}"))?;
     let (globals, mut queue) = registry_queue_init::<App>(&conn).map_err(|e| format!("Wayland registry: {e}"))?;
@@ -131,7 +187,7 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
 
     let fullscreen = opts.fullscreen || (opts.width.is_none() && cfg.display.screen_mode == ScreenMode::Fullscreen);
     let (width, height) = desktop_size(&opts, &cfg, fullscreen, app.output_pixels());
-    let mut settings = build_settings(&opts, file.as_ref(), allow.as_deref(), &cfg, width, height).map_err(|e| format!("settings: {e}"))?;
+    let mut settings = build_settings(&opts, applied.as_ref(), &cfg, width, height).map_err(|e| format!("settings: {e}"))?;
     let host = settings.server_hostname().unwrap_or_default();
     if host.is_empty() {
         return Err("no remote computer given (full address or /v:)".into());
@@ -158,7 +214,11 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
     eprintln!("connecting to {shown} ({}x{}{})", size.0, size.1, if fullscreen { ", fullscreen" } else { "" });
     // The cleaned name: the host comes from a possibly untrusted file, and the title is
     // shown by the compositor and our own title bar.
-    app.title = format!("{shown} - Remote Desktop Connection");
+    app.title = match &opts.title {
+        Some(t) => prompt::clean(t, false),
+        None => format!("{shown} - Remote Desktop Connection"),
+    };
+    app.stats_at_start = opts.stats;
     app.host = shown.clone();
     app.bar_enabled = cfg.display.connection_bar;
     // The layout fixes each monitor's size; resizing to one window would undo it.
@@ -180,13 +240,14 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
     app.start_test_panel(&tx);
     if app.under_test() {
         let port = settings.get_u32(U::FreeRDP_ServerPort);
-        app.test_drop = testdrop::from_env(u16::try_from(port).unwrap_or(3389));
+        let port = u16::try_from(port).unwrap_or(3389);
+        app.test_drop = opts.test_drop.as_deref().and_then(|v| testdrop::parse(v, port));
     }
     let gpu_pipeline = app.gpu.is_some();
-    // Our own player unless RUSTYTSC_AUDIO=freerdp (FreeRDP's PulseAudio backend, to compare).
-    let audio = (std::env::var("RUSTYTSC_AUDIO").as_deref() != Ok("freerdp"))
+    // Our own player unless --audio-backend=freerdp (FreeRDP's PulseAudio backend, to compare).
+    let audio = (opts.audio_backend == cli::AudioBackend::Native)
         .then(|| (opts.audio_latency.unwrap_or(audio::DEFAULT_TARGET_MS), shared.audio.clone()));
-    let bridge = Bridge { shared: shared.clone(), tx, allow_store: !opts.public, auth_count: 0, cursors: Default::default(), gpu_pipeline, audio };
+    let bridge = Bridge { shared: shared.clone(), tx, allow_store: !opts.public, pinned: !opts.cert_fingerprints.is_empty(), auth_count: 0, cursors: Default::default(), gpu_pipeline, audio };
     app.session = Some(Session::start(settings, bridge).map_err(|e| format!("session: {e}"))?);
 
     WaylandSource::new(conn, queue).insert(event_loop.handle()).map_err(|e| format!("event loop: {e}"))?;
@@ -246,7 +307,7 @@ fn file_consent(opts: &cli::Options, f: &RdpFile) -> Result<Vec<Redirection>, St
         }
     };
     if allowed.is_empty() {
-        eprintln!("redirections from this file are off (allow some with /allow:clipboard,...)");
+        eprintln!("redirections from this file are off (allow some with --allow=clipboard,...)");
     } else {
         eprintln!("allowed from this file: {:?}", allowed);
     }
@@ -261,7 +322,7 @@ fn plan(app: &App, fullscreen: bool, span: bool, selected: &[u32]) -> Result<app
     if !fullscreen {
         return Err("multi-monitor needs fullscreen".into());
     }
-    if std::env::var("RUSTYTSC_RENDERER").is_ok_and(|v| v == "shm") {
+    if flags::shm() {
         return Err("multi-monitor needs the GPU renderer".into());
     }
     app::multi::build_plan(app.outputs(), span, selected)
@@ -283,19 +344,79 @@ fn desktop_size(opts: &cli::Options, cfg: &RdpConfig, fullscreen: bool, output: 
     (w.clamp(200, 8192) & !1, h.clamp(200, 8192))
 }
 
-/// FreeRDP settings from the file (redirections only if trusted) and the switches, which
-/// win over the file. One window for now: multi-monitor settings are turned off.
-/// `allow`: the redirections the user allowed from an untrusted file (`None`: the file
-/// is applied as written).
-fn build_settings(opts: &cli::Options, file: Option<&RdpFile>, allow: Option<&[Redirection]>, cfg: &RdpConfig, width: u32, height: u32) -> Result<Settings, freerdp::Error> {
+/// The file FreeRDP gets: `file` restricted to `allow` (unless `None`: trusted), with the
+/// `--set` lines on top. `None` without a file or `--set`.
+fn applied_file(file: Option<&RdpFile>, allow: Option<&[Redirection]>, set: &[String]) -> Option<RdpFile> {
+    let mut f = match (file, allow) {
+        (Some(f), Some(allow)) => rdpfile::trust::restrict(f, allow),
+        (Some(f), None) => f.clone(),
+        (None, _) if set.is_empty() => return None,
+        (None, _) => RdpFile::new(),
+    };
+    for line in set {
+        // Checked by the parser: one entry with a valid value.
+        for e in RdpFile::parse_str(line).entries() {
+            if let Ok(v) = e.value() {
+                f.set(&e.key, v);
+            }
+        }
+    }
+    Some(f)
+}
+
+/// `--check`: what the file and switches would do, without connecting.
+fn check(opts: &cli::Options, file: Option<&RdpFile>) -> String {
+    let mut f = file.cloned().unwrap_or_default();
+    for (key, v) in [("full address", &opts.server), ("gatewayhostname", &opts.gateway)] {
+        if let Some(v) = v {
+            f.set_str(key, v.as_str());
+        }
+    }
+    let mut eff = applied_file(Some(&f), None, &opts.set).unwrap_or_default();
+    if opts.gateway.is_some() {
+        eff.set_int("gatewayusagemethod", 1);
+    }
+    let mut a = rdpfile::trust::assess(&eff);
+    // The signature is the file's own; the switches aren't part of it.
+    a.signature = file.map_or(rdpfile::sign::Signature::Unsigned, rdpfile::sign::check);
+    let mut summary = prompt::clean(&a.to_string(), true);
+    if file.is_none() {
+        // What an empty file would request isn't what the client's defaults turn on.
+        if let Some(i) = summary.rfind("\nRequests access to:") {
+            summary.truncate(i);
+        }
+    }
+    let mut out = format!("{summary}\n");
+    if file.is_none() {
+        out += "No connection file: the client's defaults apply.\n";
+    } else if opts.trust_file {
+        out += "Trusted (--trust-file): the file is applied as written.\n";
+    } else {
+        let on: Vec<&str> = a.redirections.iter().filter(|r| opts.allow.contains(r)).map(|r| r.label()).collect();
+        let on = if on.is_empty() { "nothing".to_string() } else { on.join(", ") };
+        out += &format!("Untrusted: allowed with --allow: {on}. ");
+        out += if opts.connect_untrusted { "Connects without asking (--connect-untrusted).\n" } else { "Asks before connecting.\n" };
+    }
+    for line in &opts.set {
+        out += &format!("Set: {}\n", prompt::clean(line, false));
+    }
+    if opts.user.is_some() || opts.domain.is_some() {
+        let user = opts.user.as_deref().unwrap_or("(from the file or a prompt)");
+        out += &format!("Account: {}{}\n", opts.domain.as_deref().map_or(String::new(), |d| format!("{}\\", prompt::clean(d, false))), prompt::clean(user, false));
+    }
+    for fp in &opts.cert_fingerprints {
+        out += &format!("Certificate accepted without asking: {fp}\n");
+    }
+    out
+}
+
+/// FreeRDP settings from the file (see [`applied_file`]) and the switches, which win over
+/// the file. One window for now: multi-monitor settings are turned off.
+fn build_settings(opts: &cli::Options, file: Option<&RdpFile>, cfg: &RdpConfig, width: u32, height: u32) -> Result<Settings, freerdp::Error> {
     let mut s = Settings::new()?;
     s.apply_client_defaults()?;
     if let Some(f) = file {
-        let trust = match allow {
-            None => FileTrust::Trusted,
-            Some(allow) => FileTrust::Untrusted { allow },
-        };
-        s.apply_rdp_file(f, trust)?;
+        s.apply_rdp_file(f, FileTrust::Trusted)?;
     }
     if let Some(v) = &opts.server {
         let a = rdpfile::Address::parse(v, 3389).ok_or(freerdp::Error::Setting("/v: address"))?;
@@ -316,6 +437,23 @@ fn build_settings(opts: &cli::Options, file: Option<&RdpFile>, allow: Option<&[R
     }
     if opts.prompt {
         s.set_string(S::FreeRDP_Password, None)?;
+    }
+    if let Some(u) = &opts.user {
+        // DOMAIN\user and user@domain as mstsc takes them, unless --domain says otherwise.
+        let (domain, user) = match u.split_once('\\') {
+            Some((d, u)) => (Some(d), u),
+            None => (None, u.as_str()),
+        };
+        s.set_string(S::FreeRDP_Username, Some(user))?;
+        if let Some(d) = domain.filter(|_| opts.domain.is_none()) {
+            s.set_string(S::FreeRDP_Domain, Some(d))?;
+        }
+    }
+    if let Some(d) = &opts.domain {
+        s.set_string(S::FreeRDP_Domain, Some(d))?;
+    }
+    if !opts.cert_fingerprints.is_empty() {
+        s.set_string(S::FreeRDP_CertificateAcceptedFingerprints, Some(&opts.cert_fingerprints.join(",")))?;
     }
     if opts.tcp_only {
         s.decline_udp()?;

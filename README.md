@@ -85,7 +85,7 @@ Everything here was tested live against a Windows 11 host on WSLg, unless it say
 - **Certificates:** checked with a trust store you answer once or always; `/public` saves nothing.
 - **Untrusted `.rdp` files** ask before connecting, as mstsc does (in the terminal until the connection dialog exists):
   - a summary shows where the file connects and what it asks for;
-  - its redirections stay off unless you allow them, by number in the prompt or with `/allow:`;
+  - its redirections stay off unless you allow them, by number in the prompt or with `--allow`;
   - nothing connects without a yes, and with no terminal to ask on it doesn't connect;
   - `--trust-file` applies a file you wrote yourself, and `--connect-untrusted` skips the question for scripts (the file stays restricted).
 - **Signed `.rdp` files** (`rdpsign.exe`) are checked as mstsc checks them: the summary names the publisher when the signature holds and the certificate chains to an authority this machine trusts, and says so when it doesn't. A file changed after signing, or with a secure setting outside its signature, is refused (`--trust-file` overrides). Redirections still need `/allow:`, as mstsc still asks.
@@ -97,11 +97,11 @@ Everything here was tested live against a Windows 11 host on WSLg, unless it say
 
 ### Redirection
 - **Clipboard** in both directions: text, files (through FreeRDP's FUSE-backed helper: remote files appear in local file managers and copy on demand; local files are served to the server as it reads them), HTML (Windows' "HTML Format" ↔ `text/html`), RTF (↔ `text/rtf`) and images (PNG, and Windows bitmaps converted to and from PNG). The host's "Restrict clipboard transfer" policies decide which of these the server lets through.
-- **Audio playback**, on by default as in mstsc, through our own player: a jitter buffer (150 ms by default, `/audio-latency`), clock-drift correction of at most ±0.5%, fades instead of clicks when the buffer runs dry, and the server's volume. It plays through PulseAudio (WSLg, or PipeWire's PulseAudio service). The output delay told to the server, which times video by it, is the median of the last 10 s, so short swings don't throw the picture out of step. The statistics overlay shows its format, buffer, drift and underruns.
+- **Audio playback**, on by default as in mstsc, through our own player: a jitter buffer (150 ms by default, `--audio-latency`), clock-drift correction of at most ±0.5%, fades instead of clicks when the buffer runs dry, and the server's volume. It plays through PulseAudio (WSLg, or PipeWire's PulseAudio service). The output delay told to the server, which times video by it, is the median of the last 10 s, so short swings don't throw the picture out of step. The statistics overlay shows its format, buffer, drift and underruns.
   - **On WSL with systemd, turn off `systemd-timesyncd`:** `sudo systemctl disable --now systemd-timesyncd`. WSL keeps the clock in step with Windows by itself, and the two syncs fight. That left the VM's clock running about 2% fast, so WSLg's sound fell behind by up to 1.3 s and sound and picture drifted apart. With timesyncd off, the delay holds at 50 to 80 ms and the clock matches Windows. Reported as [microsoft/WSL#42426](https://github.com/microsoft/WSL/issues/42426).
-- **Microphone** (`audiocapturemode:i:1`; from an untrusted file only with `/allow:microphone`), through FreeRDP's audin channel and PulseAudio; the server picks the format (AAC on Windows 11).
-- **Drives** (`drivestoredirect`; from an untrusted file only with `/allow:drives`), in Linux terms: `*` shares your home folder and removable media as they appear (never `/`), Windows drive letters are skipped, and a Linux folder (`/data` or `name(/data)`) is shared if it exists. The session prints what it shares.
-- **Printers** (`redirectprinters`; from an untrusted file only with `/allow:printers`): every local CUPS printer shows on the remote, the default one marked, through FreeRDP's printer channel. On WSL, `sudo apt-get install cups printer-driver-cups-pdf` gives a PDF printer that writes to `~/PDF`.
+- **Microphone** (`audiocapturemode:i:1`; from an untrusted file only with `--allow=microphone`), through FreeRDP's audin channel and PulseAudio; the server picks the format (AAC on Windows 11).
+- **Drives** (`drivestoredirect`; from an untrusted file only with `--allow=drives`), in Linux terms: `*` shares your home folder and removable media as they appear (never `/`), Windows drive letters are skipped, and a Linux folder (`/data` or `name(/data)`) is shared if it exists. The session prints what it shares.
+- **Printers** (`redirectprinters`; from an untrusted file only with `--allow=printers`): every local CUPS printer shows on the remote, the default one marked, through FreeRDP's printer channel. On WSL, `sudo apt-get install cups printer-driver-cups-pdf` gives a PDF printer that writes to `~/PDF`.
 
 ### Files and testing
 - **`.rdp` files:** reads and writes standard files (UTF-16 or UTF-8) and keeps settings it doesn't know.
@@ -140,7 +140,7 @@ The session binary is `rustytsc-session`. A connection dialog comes later (M6).
 ```sh
 bash scripts/cargo.sh run -p rustytsc-session -- myhost.rdp
 bash scripts/cargo.sh run -p rustytsc-session -- /v:myhost /w:1600 /h:900
-bash scripts/cargo.sh run -p rustytsc-session -- myhost.rdp /allow:clipboard   # keep chosen redirections from an untrusted file
+bash scripts/cargo.sh run -p rustytsc-session -- myhost.rdp --allow=clipboard  # keep chosen redirections from an untrusted file
 bash scripts/cargo.sh run -p rustytsc-session -- /l                            # list monitors
 ```
 
@@ -148,15 +148,18 @@ Credentials and certificate questions are asked in the terminal for now.
 
 ## Command line
 
-`rustytsc-session [file.rdp] [options]`. Switches are case-insensitive and start with `/` or `-`, as mstsc's do; values follow a colon. Switches win over the file.
+`rustytsc-session [file.rdp] [switches]`. Switches win over the file. There are two styles:
+- **mstsc's switches** are written as mstsc takes them: `/name` or `/name:value`, any case. `-name` works too.
+- **Switches mstsc doesn't have** are GNU long options: `--name`, `--name=value` or `--name value`, in lower case.
 
-### Switches
+Anything else is the connection file, including an absolute path such as `/home/me/work.rdp`. Everything after `--` is a file name too. `--help` lists every switch.
+
+### mstsc's switches
 | Switch | What it does |
 |---|---|
-| `file.rdp` | The connection file to use (mstsc's format, UTF-16 or UTF-8) |
 | `/v:host[:port]` | The remote computer, instead of (or overriding) the file's address |
 | `/g:gateway` | Connect through this RD Gateway (not tested yet) |
-| `/f`, `/fullscreen` | Start fullscreen |
+| `/f` | Start fullscreen |
 | `/w:width /h:height` | Window and desktop size, both together, 200 to 8192 |
 | `/multimon` | Multi-monitor fullscreen: one remote monitor per local one (or `selectedmonitors` from the file) |
 | `/span` | One remote desktop stretched over all the monitors |
@@ -166,27 +169,59 @@ Credentials and certificate questions are asked in the terminal for now.
 | `/prompt` | Ask for credentials even when the file names a user |
 | `/restrictedAdmin` | Restricted Admin mode (your credentials aren't sent to the server) |
 | `/remoteGuard` | Remote Credential Guard |
-| `/allow:clipboard,drives,...` | Keep these redirections from an untrusted file: `clipboard`, `printers`, `drives`, `smartcards`, `webauthn`, `ports`, `pos`, `pnp`, `usb`, `cameras`, `microphone`, `location` |
-| `/audio-latency:<ms>` | Remote audio buffer target, 20 to 1000 ms (default 150): larger rides out a jittery network, smaller lowers the delay |
-| `--trust-file` | Apply the file's redirections as written (only for files you made) |
-| `--connect-untrusted` | Connect an untrusted file without asking first (scripts, the live test runner); its redirections stay off unless `/allow:`ed |
-| `--tcp-only` | Decline the server's reliable UDP tunnel and keep everything on TCP |
-| `/?`, `/help` | Show the usage |
+| `/?` | Show the usage |
 
-### Environment variables
-| Variable | What it does |
+mstsc's `/shadow`, `/control` and `/noConsentPrompt` aren't available. mstsc first asks the server over RPC for a shadowing invitation, and FreeRDP has no client for that. `/edit` and `/migrate` belong to mstsc's dialog and its old file format.
+
+### The connection file
+| Switch | What it does |
 |---|---|
-| `RUSTYTSC_RENDERER=shm` | Draw on the CPU instead of the GPU (FreeRDP's own drawing) |
-| `RUSTYTSC_AUDIO=freerdp` | Play remote audio through FreeRDP's own PulseAudio backend instead of ours (to compare) |
-| `RUSTYTSC_DEBUG=clip` | Log what the clipboard does: the formats each side offers, paste requests, and the data that arrives |
-| `RUSTYTSC_DEBUG=audio` | Record the first 10 s of sound of each audio stream to WAV files in the temporary directory, as the server sent it and as it was played (`rustytsc-audio-<pid>-<n>-{in,out}.wav`), and log when playback starts, runs dry or overflows |
-| `RUSTYTSC_DEBUG=stats` | While the statistics overlay is open, copy its figures to the log every 5 s (`scripts/compare-transport.sh` uses it to compare UDP with TCP) |
-| `RUSTYTSC_DECODER=software\|cuda\|vaapi` | Choose the H.264 decoder (default: the first of NVDEC, VA-API and software that works) |
-| `WLOG_LEVEL`, `WLOG_FILTER` | FreeRDP's log level and filter, e.g. `WLOG_FILTER=com.freerdp.channels.drdynvc.client:DEBUG` |
-| `RUSTYTSC_CREDENTIALS_FD` | Used by the live test runner: the first sign-in reads the account and password from this file descriptor |
-| `RUSTYTSC_TEST_DROP=tcp:20` | Used by the live test runner (ignored otherwise): cut the connection to the server 20 s after it is up (`udp:20`: the UDP tunnel), to test auto-reconnect |
+| `--trust-file` | Apply the file as written, redirections included (only for files you made) |
+| `--allow=clipboard,drives,...` | Keep these redirections from an untrusted file: `clipboard`, `printers`, `drives`, `smartcards`, `webauthn`, `ports`, `pos`, `pnp`, `usb`, `cameras`, `microphone`, `location` |
+| `--connect-untrusted` | Connect an untrusted file without asking first (scripts, the live test runner); its redirections stay off unless `--allow`ed |
+| `--set=KEY:TYPE:VALUE` | Override one setting of the file, written as an `.rdp` line, for example `--set "audiomode:i:2"` or `--set "autoreconnection enabled:i:0"`. Repeatable. Works without a file too, and isn't restricted (you typed it) |
+| `--check` | Print what the file and switches would do (computer, gateway, publisher, what the file asks for and what is allowed), then exit without connecting |
 
-The live test runner also uses `rustytsc-session --capabilities`. It prints what this machine offers (GPU, decoders, compositor protocols, monitors), one line each, then exits.
+### Sign-in
+| Switch | What it does |
+|---|---|
+| `--user=NAME` | The account, instead of the file's. `DOMAIN\NAME` and `NAME@DOMAIN` work too |
+| `--domain=DOMAIN` | The account's domain |
+| `--cert-fingerprint=sha256:HEX` | Accept this server certificate without asking. Repeatable. With it, a certificate that would otherwise need a question is refused instead (certificates your system already trusts still pass). Colons in the hex are optional |
+
+### Connection, sound and picture
+| Switch | What it does |
+|---|---|
+| `--fullscreen` | Start fullscreen (as `/f`) |
+| `--tcp-only` | Decline the server's reliable UDP tunnel and keep everything on TCP |
+| `--audio-latency=MS` | Remote audio buffer target, 20 to 1000 ms (default 150): larger rides out a jittery network, smaller lowers the delay |
+| `--audio-backend=native\|freerdp` | Play remote audio through our player (default) or FreeRDP's own PulseAudio backend (to compare) |
+| `--renderer=gpu\|shm` | Draw with the GPU (default) or on the CPU (FreeRDP's own drawing) |
+| `--decoder=auto\|cuda\|vaapi\|software` | The H.264 decoder (default `auto`: the first of NVDEC, VA-API and software that works) |
+
+### Window
+| Switch | What it does |
+|---|---|
+| `--title=TEXT` | The window title, instead of "host - Remote Desktop Connection" |
+| `--stats` | Open the statistics overlay (Ctrl+Alt+F12) as soon as the session connects |
+
+### Diagnostics
+| Switch | What it does |
+|---|---|
+| `--debug=TOPICS` | Log details, comma-separated, repeatable. `clip`: the clipboard's format lists, paste requests and data sizes. `audio`: record the first 10 s of each audio stream to WAV files in the temporary directory, as sent and as played (`rustytsc-audio-<pid>-<n>-{in,out}.wav`), and log when playback starts, runs dry or overflows. `stats`: while the overlay is open, copy its figures to the log every 5 s (`scripts/compare-transport.sh` uses it). `window`: window configures and the connection bar |
+| `--log-level=LEVEL` | FreeRDP's log level: `trace`, `debug`, `info`, `warn`, `error`, `fatal`, `off` (FreeRDP's `WLOG_LEVEL` still works too) |
+| `--log-filter=FILTER` | FreeRDP's log filter, e.g. `com.freerdp.channels.drdynvc.client:DEBUG` (or `WLOG_FILTER`) |
+| `--log-file=PATH` | Write our log and FreeRDP's to this file (appended, readable only by you) instead of the terminal. Questions still come up in the terminal |
+| `--version` | Print the version and the FreeRDP version, then exit |
+| `--help` | Show the usage |
+
+The live test runner also uses switches it keeps out of `--help`:
+- `--capabilities` prints what this machine offers (GPU, decoders, compositor protocols, monitors), one line each, then exits.
+- `--credentials-fd=N`: the first sign-in reads the account and password from that pipe.
+- `--test-fd=IN,OUT` are the test panel's pipes.
+- `--test-drop=tcp:20` cuts the connection to the server 20 s after it is up (`udp:20`: the UDP tunnel), to test auto-reconnect. It's honoured only with `--test-fd`.
+
+Earlier builds read environment variables instead (`RUSTYTSC_RENDERER`, `RUSTYTSC_DEBUG`, ...). They're gone, so a variable left over in a shell can't change a session.
 
 ### Keyboard shortcuts
 | Keys | What they do |

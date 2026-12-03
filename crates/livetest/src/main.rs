@@ -503,7 +503,7 @@ fn launch(case: &Case, target: &Target, file: &Path, log: &Path, account: &str, 
             unsafe { libc::close(r) };
             return Err("writing the credentials pipe failed".into());
         }
-        cmd.env("RUSTYTSC_CREDENTIALS_FD", "3");
+        cmd.arg("--credentials-fd=3");
         give.push((r, 3));
     }
     // The test panel: our commands on 4, its replies on 5.
@@ -511,7 +511,7 @@ fn launch(case: &Case, target: &Target, file: &Path, log: &Path, account: &str, 
     if !case.no_connect {
         let (cmd_r, cmd_w) = pipe()?;
         let (rep_r, rep_w) = pipe()?;
-        cmd.env(panelproto::ENV, "4,5");
+        cmd.arg(format!("{}=4,5", panelproto::OPTION));
         give.push((cmd_r, 4));
         give.push((rep_w, 5));
         use std::os::fd::FromRawFd;

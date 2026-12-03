@@ -16,7 +16,7 @@ impl App {
         let mut out = Vec::new();
         out.push(match &self.gpu {
             Some(g) => ("gpu", true, format!("EGL/GLES on {}", crate::prompt::clean(&g.renderer_name(), false))),
-            None => ("gpu", false, "no EGL/GLES (or RUSTYTSC_RENDERER=shm)".into()),
+            None => ("gpu", false, "no EGL/GLES (or --renderer=shm)".into()),
         });
         for (name, b) in [("decode-cuda", media::Backend::Cuda), ("decode-vaapi", media::Backend::Vaapi)] {
             out.push(match media::H264Decoder::open(b) {
