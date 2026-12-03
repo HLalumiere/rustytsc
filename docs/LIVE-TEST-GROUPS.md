@@ -174,4 +174,4 @@ Automatic. No session opens.
 
 ## 39. `A24`: sound, clipboard and drives after a reconnect
 Setup: the clipboard and drives allowed; `--test-drop=tcp:45` cuts the connection 45 s in.
-1. **A24** Before the cut, play a video with sound on the remote. Once the session is back, listen, copy text both ways and open This PC. ✔ The sound comes back by itself, the clipboard works both ways, and the home folder is still listed.
+1. **A24** Before the cut, play a video with sound on the remote. Once the session is back, listen, copy text both ways and open This PC. A browser keeps the audio device that went away with the old connection: if it stays silent, reload the page. ✔ Sound plays again (by itself, or after the reload), the clipboard works both ways, and the home folder is still listed.

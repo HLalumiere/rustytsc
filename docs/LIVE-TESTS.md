@@ -154,7 +154,7 @@ You can stop and resume (`run.sh --resume`), or rerun the failures only (`run.sh
 | A21 `--set` | `--set="autoreconnection enabled:i:0"`, `--test-drop=tcp:15` | | As A17: the session ends with an error, no retry | `Connection failed`, no `reconnecting: attempt`, exit nonzero (auto) |
 | A22 `--version` | no connection | | Prints both versions | `rustytsc-session 0.`, `(FreeRDP 3.` (auto) |
 | A23 `--title`, `--stats` | `--title="rustytsc live test" --stats --debug=stats` | Look without pressing anything | The title reads "rustytsc live test"; the overlay is already open | `stats: ` |
-| A24 channels after a reconnect | clipboard and drives allowed, `--debug=audio,clip`, `--test-drop=tcp:45` | Play sound before the cut; afterwards listen, copy both ways, open This PC | Sound resumes; clipboard both ways; the home drive is listed | `test: cut 1 TCP socket`, `reconnected` |
+| A24 channels after a reconnect | clipboard and drives allowed, `--debug=audio,clip`, `--test-drop=tcp:45` | Play sound before the cut; afterwards listen (reload the page if silent), copy both ways, open This PC | Sound plays again; clipboard both ways; the home drive is listed | `test: cut 1 TCP socket`, `reconnected` |
 
 ### B. Display and window
 | Id | Setup | You do | Pass when | Auto | Requires |

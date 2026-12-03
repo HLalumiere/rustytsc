@@ -842,7 +842,7 @@ area = "connection"
 title = "Sound, clipboard and drives after a reconnect"
 args = ["/w:1600", "/h:900", "--allow=clipboard,drives", "--debug=audio,clip", "--log-filter=com.freerdp.channels.rdpsnd.client:DEBUG", "--test-drop=tcp:45"]
 rdp = { "redirectclipboard" = "i:1", "drivestoredirect" = "s:*" }
-steps = "Within 45 s of connecting: play a video with sound on the remote (YouTube) and check you hear it. The test then cuts the connection. Once the session is back: listen; copy local text into remote Notepad and remote text into a local editor; open This PC on the remote."
-pass = "The sound comes back by itself, the clipboard works both ways, and the shared home folder is still listed under This PC."
+steps = "Within 45 s of connecting: play a video with sound on the remote (YouTube) and check you hear it. The test then cuts the connection. Once the session is back: listen (a browser keeps its old, gone audio device: if it stays silent, reload the page; stopping and playing again isn't enough); copy local text into remote Notepad and remote text into a local editor; open This PC on the remote."
+pass = "Sound plays again (by itself, or after reloading the page), the clipboard works both ways, and the shared home folder is still listed under This PC."
 require_log = ["test: cut 1 TCP socket", "reconnected"]
 allow_errors = ["Unsupported BIO_CTRL", "winpr_log_backtrace_ex", "BIO_read returned a system error", "ERRCONNECT_CONNECT_TRANSPORT_FAILED", "ERRINFO_RPC_INITIATED_DISCONNECT"]
