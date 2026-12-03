@@ -176,6 +176,7 @@ Credentials and certificate questions are asked in the terminal for now.
 | `RUSTYTSC_RENDERER=shm` | Draw on the CPU instead of the GPU (FreeRDP's own drawing) |
 | `RUSTYTSC_AUDIO=freerdp` | Play remote audio through FreeRDP's own PulseAudio backend instead of ours (to compare) |
 | `RUSTYTSC_DEBUG=clip` | Log what the clipboard does: the formats each side offers, paste requests, and the data that arrives |
+| `RUSTYTSC_DEBUG=audio` | Record the first 10 s of sound of each audio stream to WAV files in the temporary directory, as the server sent it and as it was played (`rustytsc-audio-<pid>-<n>-{in,out}.wav`), and log when playback starts, runs dry or overflows |
 | `RUSTYTSC_DEBUG=stats` | While the statistics overlay is open, copy its figures to the log every 5 s (`scripts/compare-transport.sh` uses it to compare UDP with TCP) |
 | `RUSTYTSC_DECODER=software\|cuda\|vaapi` | Choose the H.264 decoder (default: the first of NVDEC, VA-API and software that works) |
 | `WLOG_LEVEL`, `WLOG_FILTER` | FreeRDP's log level and filter, e.g. `WLOG_FILTER=com.freerdp.channels.drdynvc.client:DEBUG` |

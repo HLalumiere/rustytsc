@@ -4,12 +4,16 @@
 //! playback".
 
 pub mod buffer;
+mod capture;
 mod pulse;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
+use std::time::Instant;
+
+use capture::Capture;
 
 pub use buffer::{Buffer, Config};
 
@@ -28,10 +32,8 @@ const DELAY_WINDOW: usize = 100;
 ///
 /// The server times video by it, so a delay that jumps around throws the picture out of
 /// step. PulseAudio's figure includes everything behind the sound server, and some of that
-/// swings: WSLg's hop to Windows bumps to about 200 ms for a few seconds when sound starts
-/// (and with an audio enhancer such as FxSound in front of the Windows device, between
-/// 100 and 500 ms). The median ignores swings shorter than 5 s and follows a lasting
-/// change within 5 s.
+/// swings: WSLg's hop to Windows bumps to about 200 ms for a few seconds when sound starts.
+/// The median ignores swings shorter than 5 s and follows a lasting change within 5 s.
 #[derive(Debug, Default)]
 struct DelayFilter {
     readings: VecDeque<u32>,
@@ -58,6 +60,13 @@ impl DelayFilter {
     }
 }
 
+/// With `RUSTYTSC_DEBUG=audio`: capture each stream's first seconds ([`capture`]) and log
+/// when playback starts, runs dry or overflows.
+fn debug_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("RUSTYTSC_DEBUG").is_ok_and(|v| v.split(',').any(|p| p == "audio")))
+}
+
 /// What playback is doing, for the statistics overlay. Shared with the player.
 #[derive(Debug, Default)]
 pub struct Stats {
@@ -82,6 +91,8 @@ struct Shared {
     /// Server volume, 0..=0xFFFF per channel (left, right).
     volume: AtomicU32,
     stats: Arc<Stats>,
+    /// `RUSTYTSC_DEBUG=audio`: the samples as they arrive.
+    input: Mutex<Option<Capture>>,
 }
 
 /// One open playback stream. Dropping it stops playback.
@@ -101,11 +112,18 @@ impl Player {
         stats.channels.store(u32::from(cfg.channels), Ordering::Relaxed);
         stats.target_ms.store(cfg.target_ms, Ordering::Relaxed);
         stats.open.store(true, Ordering::Relaxed);
+        let (input, mut output) = if debug_on() {
+            let (i, o) = Capture::pair(cfg.rate, cfg.channels);
+            (Some(i), Some(o))
+        } else {
+            (None, None)
+        };
         let shared = Arc::new(Shared {
             buffer: Mutex::new(Buffer::new(cfg)),
             stop: AtomicBool::new(false),
             volume: AtomicU32::new(u32::MAX),
             stats,
+            input: Mutex::new(input),
         });
         let s = shared.clone();
         let thread = std::thread::Builder::new()
@@ -114,17 +132,34 @@ impl Player {
                 let frames = (cfg.rate * CHUNK_MS / 1000).max(1) as usize;
                 let mut chunk = vec![0i16; frames * usize::from(cfg.channels)];
                 let mut delay = DelayFilter::default();
+                let opened = Instant::now();
+                let (mut was_playing, mut last) = (false, buffer::Counters::default());
                 while !s.stop.load(Ordering::Acquire) {
                     {
                         let mut b = s.buffer.lock().unwrap_or_else(PoisonError::into_inner);
                         b.pull(&mut chunk);
                         let c = b.counters();
+                        if debug_on() && (b.is_playing() != was_playing || c != last) {
+                            eprintln!(
+                                "audio: {} ms: {}, buffer {} ms, {} underrun(s), {} overflow(s), device {} ms",
+                                opened.elapsed().as_millis(),
+                                if b.is_playing() { "playing" } else { "priming" },
+                                b.fill_ms(),
+                                c.underruns,
+                                c.overflows,
+                                s.stats.device_ms.load(Ordering::Relaxed)
+                            );
+                            (was_playing, last) = (b.is_playing(), c);
+                        }
                         s.stats.fill_ms.store(b.fill_ms(), Ordering::Relaxed);
                         s.stats.drift_ppm.store(b.drift_ppm(), Ordering::Relaxed);
                         s.stats.underruns.store(c.underruns, Ordering::Relaxed);
                         s.stats.overflows.store(c.overflows, Ordering::Relaxed);
                     }
                     apply_volume(&mut chunk, cfg.channels, s.volume.load(Ordering::Relaxed));
+                    if let Some(o) = &mut output {
+                        o.add(&chunk);
+                    }
                     if let Err(e) = stream.write(&chunk) {
                         eprintln!("audio: {e}; playback stops");
                         break;
@@ -141,6 +176,9 @@ impl Player {
     /// Queue decoded samples (interleaved 16-bit). Returns how long until they are heard,
     /// in milliseconds (for the server's audio/video sync).
     pub fn play(&self, samples: &[i16]) -> u32 {
+        if let Some(c) = self.shared.input.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
+            c.add(samples);
+        }
         let mut b = self.shared.buffer.lock().unwrap_or_else(PoisonError::into_inner);
         b.push(samples);
         b.fill_ms() + self.shared.stats.device_ms.load(Ordering::Relaxed)
