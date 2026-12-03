@@ -840,7 +840,7 @@ require_log = ["stats: "]
 id = "A24"
 area = "connection"
 title = "Sound, clipboard and drives after a reconnect"
-args = ["/w:1600", "/h:900", "--allow=clipboard,drives", "--debug=audio,clip", "--test-drop=tcp:45"]
+args = ["/w:1600", "/h:900", "--allow=clipboard,drives", "--debug=audio,clip", "--log-filter=com.freerdp.channels.rdpsnd.client:DEBUG", "--test-drop=tcp:45"]
 rdp = { "redirectclipboard" = "i:1", "drivestoredirect" = "s:*" }
 steps = "Within 45 s of connecting: play a video with sound on the remote (YouTube) and check you hear it. The test then cuts the connection. Once the session is back: listen; copy local text into remote Notepad and remote text into a local editor; open This PC on the remote."
 pass = "The sound comes back by itself, the clipboard works both ways, and the shared home folder is still listed under This PC."

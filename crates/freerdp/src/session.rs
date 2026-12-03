@@ -548,7 +548,9 @@ unsafe extern "C" fn retry_dialog(
         }
         let attempt = u32::try_from(current).unwrap_or(u32::MAX).saturating_add(1);
         // The live tests look for this line.
-        eprintln!("reconnecting: attempt {attempt} of {max}");
+        // One write, so FreeRDP's output can't split the line (stderr writes each piece).
+        let line = format!("reconnecting: attempt {attempt} of {max}\n");
+        eprint!("{line}");
         st.handler().reconnecting(attempt, max);
         0
     })

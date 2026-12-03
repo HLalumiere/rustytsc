@@ -387,7 +387,10 @@ impl App {
         let Some(plan) = self.test_drop.take() else { return };
         let _ = self.loop_handle.insert_source(Timer::from_duration(plan.after), move |_, _, _: &mut App| {
             let n = crate::testdrop::cut(&plan);
-            eprintln!("test: cut {n} {} socket(s) to the server", if plan.udp { "UDP" } else { "TCP" });
+            // One write: unbuffered stderr writes each piece of a formatted line, and
+            // FreeRDP's errors about the cut land in between.
+            let line = format!("test: cut {n} {} socket(s) to the server\n", if plan.udp { "UDP" } else { "TCP" });
+            eprint!("{line}");
             TimeoutAction::Drop
         });
     }
