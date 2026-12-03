@@ -622,11 +622,11 @@ impl App {
                 if self.hold_frames && self.reconnecting.is_none() {
                     // Released once the new connection has drawn about the whole desktop,
                     // not on its first small fill, which flashed.
-                    self.held_area += drawn_area(frame);
                     let desk = {
                         let d = self.shared.desktop();
                         u64::from(d.width) * u64::from(d.height)
                     };
+                    self.held_area += drawn_area(frame, desk);
                     if self.held_area * 10 >= desk * 9 {
                         self.hold_frames = false;
                         if self.frames_to_log > 0 {
@@ -1435,6 +1435,29 @@ const HOLD_MAX: Duration = Duration::from_secs(2);
 /// `--debug=frames`: how many frames to describe after a reset or reconnect.
 const FRAMES_TO_LOG: u32 = 40;
 
+/// Is `data` (`parts` interleaved channels, or for YUV 3 planes one after the other) one
+/// colour? Sampled: every 61st pixel, each channel within ±3 of the first sample's.
+fn uniform(data: &[u8], parts: usize) -> bool {
+    const STEP: usize = 61;
+    let near = |a: u8, b: u8| a.abs_diff(b) <= 3;
+    if parts == 3 {
+        let plane = data.len() / 3;
+        if plane == 0 {
+            return false;
+        }
+        (0..3).all(|k| {
+            let p = &data[k * plane..(k + 1) * plane];
+            p.iter().step_by(STEP).all(|&v| near(v, p[0]))
+        })
+    } else {
+        let first = match data.get(..parts) {
+            Some(f) => f.to_vec(),
+            None => return false,
+        };
+        data.chunks_exact(parts).step_by(STEP).all(|px| px.iter().zip(&first).all(|(&a, &b)| near(a, b)))
+    }
+}
+
 /// `--debug=frames`: one line per graphics frame, each op with its surface, size and
 /// colour (a fill's, or an upload's average), to see what the server draws when.
 fn describe_frame(frame: &freerdp::GfxFrame) -> String {
@@ -1465,7 +1488,7 @@ fn describe_frame(frame: &freerdp::GfxFrame) -> String {
             O::UploadYuv { id, rect, yuv, .. } => {
                 let plane = yuv.len() / 3;
                 let p = |k: usize| mean(&yuv[k * plane..(k + 1) * plane], 0, 1);
-                format!("yuv #{id} {} yuv~{},{},{}", r(rect), p(0), p(1), p(2))
+                format!("yuv #{id} {} yuv~{},{},{}{}", r(rect), p(0), p(1), p(2), if uniform(yuv, 3) { " uniform" } else { "" })
             }
             O::Fill { id, rects, bgr } => format!("fill #{id} {} rect(s) rgb {},{},{}", rects.len(), bgr[2], bgr[1], bgr[0]),
             O::Copy { src, dst, to, .. } => format!("copy #{src}->#{dst} x{}", to.len()),
@@ -1477,16 +1500,23 @@ fn describe_frame(frame: &freerdp::GfxFrame) -> String {
     format!("frame {:?}: {}", frame.frame_id, if ops.is_empty() { "(empty)".into() } else { ops.join("; ") })
 }
 
-/// Pixels a graphics frame draws on surfaces (overlaps counted twice; creating, mapping
-/// and caching draw nothing).
-fn drawn_area(frame: &freerdp::GfxFrame) -> u64 {
+/// Pixels a graphics frame draws on surfaces that count as the server redrawing the
+/// desktop (overlaps counted twice; creating, mapping and caching draw nothing). A
+/// one-colour update covering half of `desk` pixels or more doesn't count: after a reset
+/// or reconnect the server first sends such a placeholder, black, or once red just
+/// after a reconnect, then deletes the surface and draws the real picture.
+fn drawn_area(frame: &freerdp::GfxFrame, desk: u64) -> u64 {
     use freerdp::GfxOp as O;
     let area = |w: i64, h: i64| (w.max(0) * h.max(0)) as u64;
     let rect = |r: &freerdp::Rect| area(i64::from(r.width), i64::from(r.height));
+    let placeholder = |a: u64, uniform: bool| a * 2 >= desk && uniform;
     frame
         .ops
         .iter()
         .map(|op| match op {
+            O::Upload { rect: r, bgra, .. } if placeholder(rect(r), uniform(bgra, 4)) => 0,
+            O::UploadYuv { rect: r, yuv, .. } if placeholder(rect(r), uniform(yuv, 3)) => 0,
+            O::Fill { rects, .. } if placeholder(rects.iter().map(rect).sum(), true) => 0,
             O::Upload { rect: r, .. } | O::UploadYuv { rect: r, .. } => rect(r),
             O::Fill { rects, .. } => rects.iter().map(rect).sum(),
             O::Copy { rect: r, to, .. } => rect(r) * to.len() as u64,
@@ -1513,9 +1543,29 @@ mod tests {
             ],
             frame_id: None,
         };
-        assert_eq!(drawn_area(&frame), 200 + 400 + 600 + 20);
+        assert_eq!(drawn_area(&frame, 1_000_000), 200 + 400 + 600 + 20);
     }
-    use super::{describe_frame, drawn_area, fit};
+
+    #[test]
+    fn one_colour_placeholders_dont_count() {
+        use freerdp::{GfxOp as O, Rect};
+        let r = Rect { x: 0, y: 0, width: 100, height: 100 };
+        let n = 100 * 100;
+        let red: Vec<u8> = [vec![52u8; n], vec![99u8; n], vec![254u8; n]].concat();
+        let mut picture = red.clone();
+        picture[5 * 61] = 200; // a sampled pixel of another colour
+        let frame = |yuv: Vec<u8>| freerdp::GfxFrame { ops: vec![O::UploadYuv { id: 0, rect: r, yuv, filter: false }], frame_id: None };
+        // A one-colour update of the whole desktop is a placeholder; a picture counts.
+        assert_eq!(drawn_area(&frame(red.clone()), n as u64), 0);
+        assert_eq!(drawn_area(&frame(picture), n as u64), n as u64);
+        // On a desktop twice as large it's a quarter of it: counted, plain or not.
+        assert_eq!(drawn_area(&frame(red), 4 * n as u64), n as u64);
+        let fill = freerdp::GfxFrame { ops: vec![O::Fill { id: 0, rects: vec![r], bgr: [0; 3] }], frame_id: None };
+        assert_eq!(drawn_area(&fill, n as u64), 0);
+        assert!(uniform(&[1, 2, 3, 255].repeat(500), 4));
+        assert!(!uniform(&[[1u8, 2, 3, 255].repeat(500), [9, 9, 9, 255].repeat(500)].concat(), 4));
+    }
+    use super::{describe_frame, drawn_area, fit, uniform};
 
     #[test]
     fn frame_descriptions_show_colours() {
@@ -1535,7 +1585,7 @@ mod tests {
         };
         assert_eq!(
             describe_frame(&frame),
-            "frame Some(7): reset 1920x1080; fill #1 1 rect(s) rgb 0,0,255; upload #1 4x4+0+0 rgb~255,0,0; yuv #1 4x4+0+0 yuv~80,90,240"
+            "frame Some(7): reset 1920x1080; fill #1 1 rect(s) rgb 0,0,255; upload #1 4x4+0+0 rgb~255,0,0; yuv #1 4x4+0+0 yuv~80,90,240 uniform"
         );
     }
 
