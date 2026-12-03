@@ -89,7 +89,7 @@ Everything here was tested live against a Windows 11 host on WSLg, unless it say
   - nothing connects without a yes, and with no terminal to ask on it doesn't connect;
   - `--trust-file` applies a file you wrote yourself, and `--connect-untrusted` skips the question for scripts (the file stays restricted).
 - **Signed `.rdp` files** (`rdpsign.exe`) are checked as mstsc checks them: the summary names the publisher when the signature holds and the certificate chains to an authority this machine trusts, and says so when it doesn't. A file changed after signing, or with a secure setting outside its signature, is refused (`--trust-file` overrides). Redirections still need `/allow:`, as mstsc still asks.
-- **Reliable UDP transport** (MS-RDPEUDP, through FreeRDP's client, still marked experimental there): when the server offers it, the graphics, audio and other dynamic channels move to a UDP tunnel next to the TCP connection, as with mstsc. Not through a gateway or proxy; lossy UDP isn't implemented. `--tcp-only` keeps everything on TCP.
+- **Reliable UDP transport** (MS-RDPEUDP, through FreeRDP's client, still marked experimental there): when the server offers it, the graphics, audio and other dynamic channels move to a UDP tunnel next to the TCP connection, as with mstsc. Not through a gateway or proxy; lossy UDP isn't implemented. `--tcp-only` keeps everything on TCP. ([#4](https://github.com/HLalumiere/rustytsc/issues/4), closed: on a fast LAN it matches TCP; Wi-Fi and the RD Gateway path aren't tested yet.)
 - **Auto-reconnect**, as mstsc: when the connection drops (a network break, or a broken UDP tunnel), the session tries again on its own, first at once, then every 3 s, up to 20 times (`autoreconnection enabled`, `autoreconnect max retries`). A notice over the desktop shows the attempt; closing the window stops it. Input typed while it is away isn't replayed. Passed live (A15 to A17), including a broken UDP tunnel.
 - **Admin and credential modes:** `/admin`, `/restrictedAdmin` and `/remoteGuard`.
 - **Passwords** are asked in the terminal for now, which names the computer or gateway they go to, and wiped from memory after use.
@@ -116,7 +116,6 @@ Everything here was tested live against a Windows 11 host on WSLg, unless it say
 - Zero-copy H.264: decoded frames stay on the GPU ([#2](https://github.com/HLalumiere/rustytsc/issues/2)).
 
 ### Planned
-- **Transport:** reliable UDP, as mstsc uses ([#4](https://github.com/HLalumiere/rustytsc/issues/4)).
 - **Audio:** a native PipeWire output (playback goes through PulseAudio today, which PipeWire desktops also serve), and a choice of audio formats by link speed.
 - **Clipboard:** drag and drop of files.
 - **Devices:** smart cards, USB devices, serial ports, cameras and location.
