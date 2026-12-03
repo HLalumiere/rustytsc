@@ -1,0 +1,715 @@
+{
+  "stamp": "2026-12-02_224323",
+  "utc_offset": "-05:00",
+  "commit": "0ad6403",
+  "capabilities": [
+    [
+      "gpu",
+      true,
+      "EGL/GLES on D3D12 (NVIDIA GeForce RTX 4070 Ti)"
+    ],
+    [
+      "decode-cuda",
+      true,
+      "GPU (NVDEC/CUDA)"
+    ],
+    [
+      "decode-vaapi",
+      false,
+      "GPU (VA-API): no device (Generic error in an external library)"
+    ],
+    [
+      "shortcut-inhibit",
+      false,
+      "the compositor lacks zwp_keyboard_shortcuts_inhibit_manager_v1"
+    ],
+    [
+      "pointer-lock",
+      false,
+      "WSLg accepts pointer locks but never applies them"
+    ],
+    [
+      "fractional-scale",
+      false,
+      "the compositor lacks wp_fractional_scale_manager_v1"
+    ],
+    [
+      "monitors",
+      true,
+      "3 monitor(s)"
+    ],
+    [
+      "bare-metal",
+      false,
+      "running under WSL (WSLg)"
+    ],
+    [
+      "gpu-decode",
+      true,
+      "NVDEC or VA-API"
+    ],
+    [
+      "release-build",
+      true,
+      "built"
+    ],
+    [
+      "system-freerdp",
+      true,
+      "the --features system build is there"
+    ],
+    [
+      "gateway",
+      false,
+      "no gateway entered"
+    ],
+    [
+      "monitors2",
+      true,
+      "2 monitor(s) selected"
+    ],
+    [
+      "monitors3",
+      false,
+      "2 monitor(s) selected"
+    ],
+    [
+      "printers",
+      true,
+      "1 CUPS printer(s)"
+    ],
+    [
+      "not-built",
+      false,
+      "not built yet"
+    ]
+  ],
+  "monitors": [
+    "0: 2560x1440 at 640,0 (logical 2560x1440, scale 1.00) primary rdp-0",
+    "1: 1920x1080 at 3200,174 (logical 1920x1080, scale 1.00) rdp-4"
+  ],
+  "results": [
+    {
+      "id": "F1",
+      "area": "clipboard",
+      "title": "Text both ways",
+      "session": "main",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 41,
+      "cpu_percent": null
+    },
+    {
+      "id": "F4",
+      "area": "clipboard",
+      "title": "Images both ways",
+      "session": "main",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"remote Image data:\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"server pastes format 0xc0f1\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 144,
+      "cpu_percent": null
+    },
+    {
+      "id": "A9",
+      "area": "connection",
+      "title": "Untrusted file: redirections off",
+      "session": "untrusted",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"Requests access to:\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"redirections from this file are off\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"signed in to the remote computer\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log lacks \"registered [    drive]\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 4,
+      "cpu_percent": null
+    },
+    {
+      "id": "B4",
+      "area": "display",
+      "title": "Fullscreen and back",
+      "session": "fullscreen",
+      "status": "fail",
+      "reason": null,
+      "note": "unrelated to the error, but the black flashes on reconnection also happen when switching from windowed to fullscreen",
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": false,
+          "detail": "[22:36:32:842] [756:00000301] [ERROR][com.freerdp.core.transport] - [transport_layer_bio_ctrl]: Unsupported BIO_CTRL 2 | [22:36:32:843] [756:00000307] [ERROR][com.freerdp.channels.rdpgfx.client] - [rdpgfx_read_header]: header->pduLength 0 less than 8! | [22:36:32:843] [756:00000307] [ERROR][com.freerdp.channels.rdpgfx.client] - [rdpgfx_recv_pdu]: rdpgfx_read_header failed with error 13!"
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 84,
+      "cpu_percent": null
+    },
+    {
+      "id": "D3",
+      "area": "graphics",
+      "title": "Software H.264 decoding",
+      "session": "software",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 32,
+      "cpu_percent": null
+    },
+    {
+      "id": "G3",
+      "area": "audio",
+      "title": "Audio buffer size",
+      "session": "software",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"400 ms buffer\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 38,
+      "cpu_percent": null
+    },
+    {
+      "id": "D4",
+      "area": "graphics",
+      "title": "shm fallback (no GPU)",
+      "session": "shm",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log lacks \"graphics: GPU pipeline\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 49,
+      "cpu_percent": null
+    },
+    {
+      "id": "G4",
+      "area": "audio",
+      "title": "FreeRDP's own audio backend",
+      "session": "shm",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"Loaded pulse backend for rdpsnd\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log lacks \"Loaded rustytsc backend for rdpsnd\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 22,
+      "cpu_percent": null
+    },
+    {
+      "id": "H4",
+      "area": "files",
+      "title": "System FreeRDP build",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"graphics: GPU pipeline\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"signed in to the remote computer\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 3,
+      "cpu_percent": null
+    },
+    {
+      "id": "A15",
+      "area": "connection",
+      "title": "Auto-reconnect after the connection breaks",
+      "status": "pass",
+      "reason": null,
+      "note": "the test was ok but I noticed two things, the screen flashed red for a frame or o when reconnecting",
+      "checks": [
+        {
+          "name": "log has \"test: cut 1 TCP socket\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"reconnecting: attempt 1 of 20\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"reconnected\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 90,
+      "cpu_percent": null
+    },
+    {
+      "id": "A16",
+      "area": "connection",
+      "title": "Auto-reconnect after the UDP tunnel breaks",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"transport: reliable UDP tunnel ready\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"test: cut 1 UDP socket\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"reconnecting: attempt 1 of\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"reconnected\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 42,
+      "cpu_percent": null
+    },
+    {
+      "id": "A17",
+      "area": "connection",
+      "title": "Auto-reconnect turned off in the file",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"test: cut 1 TCP socket\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"Connection failed\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log lacks \"reconnecting: attempt\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit nonzero",
+          "ok": true,
+          "detail": "Some(1)"
+        }
+      ],
+      "seconds": 16,
+      "cpu_percent": null
+    },
+    {
+      "id": "A18",
+      "area": "connection",
+      "title": "Untrusted file: say no",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"not connecting: the file wasn't accepted\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log lacks \"signed in to the remote computer\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit nonzero",
+          "ok": true,
+          "detail": "Some(2)"
+        }
+      ],
+      "seconds": 12,
+      "cpu_percent": null
+    },
+    {
+      "id": "A20",
+      "area": "connection",
+      "title": "--check prints what would happen, without connecting",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"Requests access to: Clipboard\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"Untrusted: allowed with --allow: Clipboard.\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"Set: audiomode:i:2\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log lacks \"signed in to the remote computer\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 0,
+      "cpu_percent": null
+    },
+    {
+      "id": "A21",
+      "area": "connection",
+      "title": "--set overrides the file: auto-reconnect turned off",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"test: cut 1 TCP socket\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"Connection failed\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log lacks \"reconnecting: attempt\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit nonzero",
+          "ok": true,
+          "detail": "Some(1)"
+        }
+      ],
+      "seconds": 15,
+      "cpu_percent": null
+    },
+    {
+      "id": "A22",
+      "area": "connection",
+      "title": "--version",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"rustytsc-session 0.\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"(FreeRDP 3.\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 0,
+      "cpu_percent": null
+    },
+    {
+      "id": "A23",
+      "area": "connection",
+      "title": "--title and --stats",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"stats: \"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 12,
+      "cpu_percent": null
+    }
+  ]
+}
