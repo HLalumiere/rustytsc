@@ -731,6 +731,7 @@ env = { "RUSTYTSC_TEST_DROP" = "tcp:20" }
 steps = "Open Notepad and type a few words. 20 s after connecting, the test cuts the connection to the server: watch the window."
 pass = "A notice 'Reconnecting to … Attempt 1 of 20' shows in the middle of the window, then the session comes back on its own, with no sign-in prompt, Notepad and its text still there. Typing and the mouse work again."
 require_log = ["test: cut 1 TCP socket", "reconnecting: attempt 1 of 20", "reconnected"]
+allow_errors = ["Unsupported BIO_CTRL", "BIO_read returned a system error", "ERRCONNECT_CONNECT_TRANSPORT_FAILED", "ERRINFO_RPC_INITIATED_DISCONNECT"]
 
 [[case]]
 id = "A16"
@@ -740,8 +741,10 @@ args = ["/w:1600", "/h:900"]
 env = { "RUSTYTSC_TEST_DROP" = "udp:20" }
 auto = true
 steps = ""
-pass = "The UDP tunnel comes up; when its socket is cut, the connection ends and auto-reconnect brings the session back."
+pass = "The UDP tunnel comes up; when the server's datagrams stop arriving, the tunnel stalls, the connection ends and auto-reconnect brings the session back."
 require_log = ["transport: reliable UDP tunnel ready", "test: cut 1 UDP socket", "reconnecting: attempt 1 of", "reconnected"]
+# The UDP tunnel stalls (16 s without data), then FreeRDP ends the connection.
+allow_errors = ["com.freerdp.core.multitransport", "com.freerdp.core.transport", "ERRCONNECT_", "ERRINFO_RPC_INITIATED_DISCONNECT"]
 
 [[case]]
 id = "A17"
@@ -754,5 +757,6 @@ auto = true
 steps = ""
 pass = "When the connection is cut, the session ends with an error instead of reconnecting."
 require_log = ["test: cut 1 TCP socket", "Connection failed"]
+allow_errors = ["Unsupported BIO_CTRL", "BIO_read returned a system error", "ERRCONNECT_CONNECT_TRANSPORT_FAILED", "ERRINFO_RPC_INITIATED_DISCONNECT"]
 forbid_log = ["reconnecting: attempt"]
 exit = "nonzero"

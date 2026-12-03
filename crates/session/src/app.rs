@@ -241,6 +241,10 @@ pub struct App {
     /// Auto-reconnect is trying again: (attempt, of at most), shown by [`notice`].
     reconnecting: Option<(u32, u32)>,
     notice: Option<notice::Notice>,
+    /// From a broken connection until the new one draws: graphics frames run but the
+    /// screen keeps the last picture (the server deletes and recreates every surface,
+    /// which would show black meanwhile).
+    hold_frames: bool,
     /// Live tests: break the connection once it is up (see [`crate::testdrop`]).
     pub test_drop: Option<crate::testdrop::Plan>,
     /// "signed in" was printed (once per session).
@@ -341,6 +345,7 @@ impl App {
             test: testpanel::TestPanel::default(),
             reconnecting: None,
             notice: None,
+            hold_frames: false,
             test_drop: None,
             signed_in_said: false,
         })
@@ -408,6 +413,7 @@ impl App {
             Event::Reconnecting(attempt, max) => {
                 // Frames of the old connection are void: nothing of it is acknowledged.
                 self.pending_acks.clear();
+                self.hold_frames = true;
                 self.reconnecting = Some((attempt, max));
                 self.update_notice();
             }
@@ -415,6 +421,15 @@ impl App {
                 self.pending_acks.clear();
                 self.reconnecting = None;
                 self.update_notice();
+                // Normally the new connection's first drawn frame releases the hold.
+                let _ = self.loop_handle.insert_source(Timer::from_duration(HOLD_AFTER_RECONNECT), |_, _, app: &mut App| {
+                    if app.hold_frames {
+                        app.hold_frames = false;
+                        let qh = app.qh();
+                        app.present(&qh);
+                    }
+                    TimeoutAction::Drop
+                });
             }
             Event::SignedIn(user) => {
                 self.user = Some(crate::prompt::clean(&user, false));
@@ -560,7 +575,12 @@ impl App {
                         add_damage(&mut win.damage, *r);
                     }
                 }
-                self.present(qh);
+                if self.hold_frames && self.reconnecting.is_none() && draws(frame) {
+                    self.hold_frames = false;
+                }
+                if !self.hold_frames {
+                    self.present(qh);
+                }
             }
             Err(e) => self.lose_gpu(&format!("graphics pipeline: {e}")),
         }
@@ -1349,6 +1369,16 @@ fn fit(size: (u32, u32), max: Option<(u32, u32)>) -> (u32, u32) {
         return size;
     }
     (((w * k).round() as u32).max(1), ((h * k).round() as u32).max(1))
+}
+
+/// How long after a reconnect the last picture stays at most, if the new connection
+/// draws nothing.
+const HOLD_AFTER_RECONNECT: Duration = Duration::from_secs(2);
+
+/// Whether a graphics frame puts pixels on a surface (not only creates or maps them).
+fn draws(frame: &freerdp::GfxFrame) -> bool {
+    use freerdp::GfxOp as O;
+    frame.ops.iter().any(|op| matches!(op, O::Upload { .. } | O::UploadYuv { .. } | O::Fill { .. } | O::Copy { .. } | O::FromCache { .. }))
 }
 
 #[cfg(test)]

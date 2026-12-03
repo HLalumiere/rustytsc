@@ -196,9 +196,10 @@ impl SessionHandle {
         let _ = self.tx.send(Command::Disconnect);
         unsafe { sys::SetEvent(self.shared.wake.0) };
         if let Some(CtxPtr(ctx)) = *self.shared.ctx.lock().unwrap() {
-            // Marks the connection cancelled too, which ends an auto-reconnect attempt
-            // (each attempt resets the abort event, but not a cancellation).
-            unsafe { sys::freerdp_abort_connect_context(ctx) };
+            // Interrupts a connect, an auto-reconnect attempt's included; between attempts
+            // the reconnect sees `stop`. (Not freerdp_abort_connect_context: it logs every
+            // ordinary close as an error.)
+            unsafe { sys::SetEvent(sys::freerdp_abort_event(ctx)) };
         }
     }
 
