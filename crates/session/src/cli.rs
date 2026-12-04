@@ -93,6 +93,8 @@ pub struct Options {
     pub set: Vec<String>,
     /// `--check`: show what the file and switches would do, then exit.
     pub check: bool,
+    /// `--forget`: remove the saved credentials for the target (and its gateway), then exit.
+    pub forget: bool,
     // Ours: sign-in.
     pub user: Option<String>,
     pub domain: Option<String>,
@@ -171,6 +173,8 @@ The connection file:
 Sign-in:
   --user=NAME              the account (DOMAIN\\NAME and NAME@DOMAIN work too)
   --domain=DOMAIN          the account's domain
+  --forget                 remove the credentials saved in the keyring for the computer
+                           (and its gateway), then exit
   --cert-fingerprint=sha256:HEX
                            accept this server certificate without asking; with it, any
                            other certificate that would need a question is refused
@@ -199,7 +203,7 @@ Diagnostics:
 /// An option of ours, by whether it takes a value.
 fn takes_value(name: &str) -> Option<bool> {
     Some(match name {
-        "trust-file" | "connect-untrusted" | "check" | "fullscreen" | "tcp-only" | "stats" | "version" | "help"
+        "trust-file" | "connect-untrusted" | "check" | "forget" | "fullscreen" | "tcp-only" | "stats" | "version" | "help"
         | "capabilities" => false,
         "allow" | "set" | "user" | "domain" | "cert-fingerprint" | "audio-latency" | "audio-backend" | "renderer"
         | "decoder" | "title" | "debug" | "log-level" | "log-filter" | "log-file" | "credentials-fd" | "test-fd"
@@ -329,6 +333,7 @@ fn ours_flag(o: &mut Options, name: &str) {
         "trust-file" => &mut o.trust_file,
         "connect-untrusted" => &mut o.connect_untrusted,
         "check" => &mut o.check,
+        "forget" => &mut o.forget,
         "fullscreen" => &mut o.fullscreen,
         "tcp-only" => &mut o.tcp_only,
         "stats" => &mut o.stats,
@@ -506,6 +511,8 @@ mod tests {
         }
         assert!(p("--check").is_err(), "--check needs something to check");
         assert!(p("a.rdp --check").unwrap().check);
+        assert!(p("--forget").is_err(), "--forget needs a computer");
+        assert!(p("/v:h --forget").unwrap().forget);
     }
 
     #[test]

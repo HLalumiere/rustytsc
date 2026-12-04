@@ -36,7 +36,7 @@ Early development. **M0 to M3 are done; M4 (redirection) is in progress.**
 | **M2: mstsc fullscreen** | One fullscreen surface per monitor, `multimon`/`span`/`selectedmonitors`, HiDPI and fractional scaling, hotplug through DISPLAYCONTROL, shortcut capture, connection bar with statistics overlay, `/l` | ✅ Done (HiDPI and shortcut capture still need a bare-metal check) |
 | **M3: Acceleration** | GPU graphics pipeline, H.264 color conversion and decoding on the GPU, frame pacing, relative mouse | ✅ Done (video CPU 47% → 12%; zero-copy and relative mouse still need bare metal) |
 | **M4: Redirection** | Audio playback and microphone, rich clipboard and file copy, drives, printers, smart cards, USB, cameras, touch and pen | 🚧 In progress (audio, microphone, clipboard, drives and printers done) |
-| **M5: Enterprise** | RD Gateway, Kerberos/KDC proxy, Entra ID (AAD) sign-in, RemoteApp, signed `.rdp` files, libsecret credential storage, auto-reconnect | ⏳ Planned |
+| **M5: Enterprise** | RD Gateway, Kerberos/KDC proxy, Entra ID (AAD) sign-in, RemoteApp, signed `.rdp` files, libsecret credential storage, auto-reconnect | 🚧 In progress (signed files, auto-reconnect and saved credentials done) |
 | **M6: App and packaging** | GTK4 connection dialog with mstsc's tabs, Save As `.rdp`, Flatpak, deb/rpm, CI | ⏳ Planned |
 
 Details: [docs/PLAN.md](docs/PLAN.md) (design), [docs/STATUS.md](docs/STATUS.md) (what is done and verified), and [docs/LIVE-TESTS.md](docs/LIVE-TESTS.md) (the live test suite, with results in [docs/live-results](docs/live-results)).
@@ -93,6 +93,7 @@ Everything here was tested live against a Windows 11 host on WSLg, unless it say
 - **Auto-reconnect**, as mstsc: when the connection drops (a network break, or a broken UDP tunnel), the session tries again on its own, first at once, then every 3 s, up to 20 times (`autoreconnection enabled`, `autoreconnect max retries`). A notice over the desktop shows the attempt; closing the window stops it. Input typed while it is away isn't replayed. Passed live (A15 to A17), including a broken UDP tunnel.
 - **Admin and credential modes:** `/admin`, `/restrictedAdmin` and `/remoteGuard`.
 - **Passwords** are asked in the terminal for now, which names the computer or gateway they go to, and wiped from memory after use.
+- **Saved credentials**, as mstsc's "Remember me": after you type them, it offers to keep them in the desktop keyring (GNOME Keyring, KWallet, KeePassXC: any Secret Service, through libsecret), one account per computer or gateway, saved only once the sign-in works. Next time it signs in with them without asking; if they are rejected, it asks. `/prompt` asks anyway, `/public` never reads or saves them, and `--forget` removes them. Without a keyring it just doesn't offer.
 - **Security audit (2026-12-02)** of all of our code, FreeRDP's UDP path and the Rust dependencies (`cargo audit`: no vulnerabilities): findings and what stays open are in [docs/STATUS.md](docs/STATUS.md#full-security-audit-2026-12-02).
 
 ### Redirection
@@ -106,7 +107,7 @@ Everything here was tested live against a Windows 11 host on WSLg, unless it say
 ### Files and testing
 - **`.rdp` files:** reads and writes standard files (UTF-16 or UTF-8) and keeps settings it doesn't know.
 - **mstsc-compatible command line** (see below).
-- **Live test suite:** `bash tests/live/run.sh` runs 68 cases against a real host in 29 groups, one connection each ([docs/LIVE-TEST-GROUPS.md](docs/LIVE-TEST-GROUPS.md) walks through them). Cases that need you show in a panel inside the session window, with Done and verdict buttons; 24 are judged automatically from the log. It skips, with the reason, what the machine can't do, and commits the results without host or account details.
+- **Live test suite:** `bash tests/live/run.sh` runs 82 cases against a real host in 43 groups, one connection each ([docs/LIVE-TEST-GROUPS.md](docs/LIVE-TEST-GROUPS.md) walks through them). Cases that need you show in a panel inside the session window, with Done and verdict buttons; 34 are judged automatically from the log. It skips, with the reason, what the machine can't do, and commits the results without host or account details.
 
 ## Features: to do
 
@@ -123,8 +124,6 @@ Everything here was tested live against a Windows 11 host on WSLg, unless it say
 - **RD Gateway:** HTTP, WebSocket and RPC, with its own credentials. The `/g:` switch exists but isn't tested yet.
 - **Sign-in:** Kerberos KDC proxy, smart card logon and Entra ID (AAD).
 - **RemoteApp:** each remote application in its own window.
-- **Signed `.rdp` files:** verification of the file's signature.
-- **Credentials:** credentials kept in the system keyring.
 - **App:** a GTK4 connection dialog with mstsc's tabs, Save As `.rdp`, and opening `.rdp` files from the file manager.
 - **Packaging:** Flatpak, deb and rpm packages, and CI.
 
@@ -165,8 +164,8 @@ Anything else is the connection file, including an absolute path such as `/home/
 | `/span` | One remote desktop stretched over all the monitors |
 | `/l` | List the local monitors with the IDs `selectedmonitors` uses, then exit |
 | `/admin` | Connect to the console (admin) session |
-| `/public` | Don't save trust or credentials (a public computer) |
-| `/prompt` | Ask for credentials even when the file names a user |
+| `/public` | Don't save trust or credentials, and don't use saved credentials (a public computer) |
+| `/prompt` | Ask for credentials even when the file names a user or they are saved |
 | `/restrictedAdmin` | Restricted Admin mode (your credentials aren't sent to the server) |
 | `/remoteGuard` | Remote Credential Guard |
 | `/?` | Show the usage |
@@ -187,6 +186,7 @@ mstsc's `/shadow`, `/control` and `/noConsentPrompt` aren't available. mstsc fir
 |---|---|
 | `--user=NAME` | The account, instead of the file's. `DOMAIN\NAME` and `NAME@DOMAIN` work too |
 | `--domain=DOMAIN` | The account's domain |
+| `--forget` | Remove the credentials saved in the keyring for the computer (and its gateway, if any), then exit |
 | `--cert-fingerprint=sha256:HEX` | Accept this server certificate without asking. Repeatable. With it, a certificate that would otherwise need a question is refused instead (certificates your system already trusts still pass). Colons in the hex are optional |
 
 ### Connection, sound and picture

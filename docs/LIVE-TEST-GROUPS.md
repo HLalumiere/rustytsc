@@ -175,3 +175,15 @@ Automatic. No session opens.
 ## 39. `A24`: sound, clipboard and drives after a reconnect
 Setup: the clipboard and drives allowed; `--test-drop=tcp:45` cuts the connection 45 s in.
 1. **A24** Before the cut, play a video with sound on the remote. Once the session is back, listen, copy text both ways and open This PC. A browser keeps the audio device that went away with the old connection: if it stays silent, reload the page. ✔ Sound plays again (by itself, or after the reload), the clipboard works both ways, and the home folder is still listed.
+
+## 40. `A25`: remember the credentials
+Automatic, but answer in the terminal: needs a keyring service (on WSLg, `sudo apt install gnome-keyring`). Type your username and password, then `y` at "Remember these credentials". The first time, the keyring asks for a password for itself.
+
+## 41. `A26`: saved credentials
+Automatic. After A25 it signs in without asking.
+
+## 42. `A27`: /public ignores the keyring
+1. **A27** Type your username and password at the prompts. ✔ It asks although credentials are saved, and doesn't offer to remember them.
+
+## 43. `A28`: --forget
+Automatic. No session opens; it removes what A25 saved.

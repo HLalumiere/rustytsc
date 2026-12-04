@@ -100,27 +100,26 @@ Live dashboard: https://claude.ai/artifact/JcJ2NCDY4DX95hNCzr5acA
 
 ## Next up (planned 2026-12-02)
 In order. Each item ends with its live cases, then README and STATUS.
-1. **Credentials in the system keyring** (libsecret, M5). Store and reuse a password per host, as mstsc's "Remember me" does. Ask before saving, and never under `/public`.
-   - It can be tested fully on WSLg (gnome-keyring).
-2. **RemoteApp** (M5): one Wayland window per remote application, with FreeRDP's RAIL channel.
+1. **RemoteApp** (M5): one Wayland window per remote application, with FreeRDP's RAIL channel.
    - The test host needs RemoteApp enabled. On Windows Pro this is a registry setting (`fAllowUnlistedRemotePrograms`).
-3. **Files by drag and drop** (M4 clipboard), in both directions, through the file clipboard we already have.
-4. **The rest of M4**, depending on the hardware at hand:
+2. **Files by drag and drop** (M4 clipboard), in both directions, through the file clipboard we already have.
+3. **The rest of M4**, depending on the hardware at hand:
    - cameras (rdpecam), USB devices (urbdrc; on WSL through usbipd);
    - smart cards (PC/SC), serial ports, location;
    - touch and pen (rdpei; needs a touch screen, so bare metal).
-5. **MS-RDPEMSC** (the mouse cursor channel): our own client DVC plugin, since FreeRDP only has the server side.
-6. **The rest of M5**, needing infrastructure we don't have here:
+4. **MS-RDPEMSC** (the mouse cursor channel): our own client DVC plugin, since FreeRDP only has the server side.
+5. **The rest of M5**, needing infrastructure we don't have here:
    - an RD Gateway (HTTP, WebSocket, RPC; `/g:` exists but is untested; also checks that UDP stays off through it);
    - a KDC proxy;
    - Entra ID sign-in (needs an Entra-joined host; the token callback needs a C shim, since it's variadic).
-7. **M6:** CI first (build, unit tests, clippy and `cargo audit` on every push), then the GTK4 connection dialog (mstsc's tabs, Save As, the consent prompt as a dialog), then Flatpak, deb and rpm.
+6. **M6:** CI first (build, unit tests, clippy and `cargo audit` on every push), then the GTK4 connection dialog (mstsc's tabs, Save As, the consent prompt as a dialog), then Flatpak, deb and rpm.
 
 Set aside: B4's one-off drop after leaving fullscreen (2026-12-02 22:36, UDP tunnel up; the server closed the connection after rdpgfx got a PDU of length 0). It hasn't come back in later runs, so it's treated as resolved until it shows up again. If it does: rerun B4 with `--log-filter=com.freerdp.core.multitransport:DEBUG`, then with `--tcp-only`; if it's the tunnel, it's an upstream FreeRDP report.
 
 Needs a bare-metal Linux desktop: zero-copy H.264 ([#2](https://github.com/HLalumiere/rustytsc/issues/2)), relative mouse, fractional scaling, and Wi-Fi for UDP.
 
 ## Not done yet
+- ~~Credentials in the system keyring~~: done 2026-12-04 (`keyring.rs`, M5), as mstsc's "Remember me". libsecret is loaded at run time (no build dependency; no keyring, no offer). One entry per kind (remote computer or gateway) and host, lower case without the port, in schema `io.github.rustytsc.Credentials` with attributes kind, host and user, the password as the secret. Order on a sign-in request: the runner's pipe, then the keyring (once per host and only for the request's account if it names one; a second request for the same host means it was rejected, so it asks), then the prompt, which then asks "Remember these credentials?" (default no). What was typed is saved only on `connected`, on a thread since the keyring may ask to be unlocked, replacing that host's entry. `/public` neither reads nor saves, `/prompt` asks anyway but still offers to save, and `--forget` removes the entries for the computer and its gateway. Live A25 to A28 (needs gnome-keyring on WSLg).
 - MS-RDPEMSC (mouse cursor channel): FreeRDP only implements the server side, so we'll need our own client DVC plugin.
 - ~~Signed .rdp verification~~: done 2026-12-01 (`rdpfile::sign`, M5). The signed text is rebuilt from the scoped settings as rdpsign signs it (scope order, CRLF, the signscope line, a NUL, UTF-16LE), and the detached PKCS#7 signature inside rdpsign's 12-byte header is checked with the system OpenSSL; trusted means the signer chains to the system CA store. A secure setting outside the scope, or repeated more often than the scope names it, makes the file invalid, since the last occurrence of a key wins. Invalid files are refused unless `--trust-file`. Live tests H6 (signed) and H7 (tampered) sign with a throwaway certificate per run, and both passed live 2026-12-01 00:13. Checked against Windows' own rdpsign.exe too: it ends lines with CR CR LF (now read as a line ending, while any other CR still disqualifies a line), breaks the base64 with spaces, and orders the scope its own way; its file verifies, a changed signed setting fails, a changed unsigned one doesn't. That file is kept as a test fixture (crates/rdpfile/tests/data/rdpsign-exe.rdp; its throwaway certificate's key was deleted).
 - Reliable UDP transport ([issue #4](https://github.com/HLalumiere/rustytsc/issues/4), closed 2026-12-02; Wi-Fi, lossy links and the gateway path weren't tried live): the build turns on FreeRDP's `WITH_RDPEUDP` (MS-RDPEUDP, RDPEUDP2, RDPEMT; experimental upstream). When the server asks for a reliable tunnel, FreeRDP sets it up and moves the dynamic channels to it with Soft-Sync. It declines through a gateway or proxy, and for lossy UDP, which it doesn't implement. `--tcp-only` declines it. The overlay's Transport line shows TCP, set-up, or TCP + reliable UDP, and the log says `transport: reliable UDP tunnel ready` (live test H5; H8 checks `--tcp-only`). If a ready tunnel breaks, FreeRDP ends the connection: channels can't move back to TCP, so auto-reconnect brings the session back (below).

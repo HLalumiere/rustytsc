@@ -846,3 +846,50 @@ steps = "Within 45 s of connecting: play a video with sound on the remote (YouTu
 pass = "Sound plays again (by itself, or after reloading the page), the clipboard works both ways, and the shared home folder is still listed under This PC."
 require_log = ["test: cut 1 TCP socket", "reconnected"]
 allow_errors = ["Unsupported BIO_CTRL", "winpr_log_backtrace_ex", "BIO_read returned a system error", "ERRCONNECT_CONNECT_TRANSPORT_FAILED", "ERRINFO_RPC_INITIATED_DISCONNECT"]
+
+# --- Credentials in the keyring (needs a Secret Service: gnome-keyring on WSLg)
+
+[[case]]
+id = "A25"
+area = "connection"
+title = "Remember the credentials in the keyring"
+args = ["/w:1600", "/h:900"]
+credentials = "prompt"
+auto = true
+steps = "Type your username and password at the prompts, then answer y to \"Remember these credentials\". If the keyring asks for a password (the first time it creates one), give it one."
+pass = "It connects, and the log says the credentials were saved."
+require_log = ["signed in to the remote computer", "keyring: saved the credentials for the remote computer"]
+
+[[case]]
+id = "A26"
+area = "connection"
+title = "Saved credentials sign in without asking"
+args = ["/w:1600", "/h:900"]
+credentials = "prompt"
+auto = true
+steps = "Nothing to type: it shouldn't ask for credentials (after A25)."
+pass = "It connects with the saved credentials, without a prompt."
+require_log = ["with the saved credentials", "signed in to the remote computer"]
+
+[[case]]
+id = "A27"
+area = "connection"
+title = "/public ignores the keyring"
+args = ["/w:1600", "/h:900", "/public"]
+credentials = "prompt"
+steps = "Type your username and password at the prompts (credentials are still saved from A25)."
+pass = "It asks for the credentials and doesn't offer to remember them."
+require_log = ["signed in to the remote computer"]
+forbid_log = ["with the saved credentials", "keyring: saved"]
+
+[[case]]
+id = "A28"
+area = "connection"
+title = "--forget removes the saved credentials"
+no_connect = true
+credentials = "none"
+args = ["--forget"]
+auto = true
+steps = ""
+pass = "It says it removed the credentials saved for the remote computer, and exits."
+require_log = ["Removed the saved credentials for the remote computer"]

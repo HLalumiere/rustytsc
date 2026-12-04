@@ -14,6 +14,7 @@ mod cursor;
 mod desktop;
 mod flags;
 mod keymap;
+mod keyring;
 mod outputs;
 mod pipe;
 mod prompt;
@@ -153,6 +154,9 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
         print!("{}", check(&opts, file.as_ref()));
         return Ok(ExitCode::SUCCESS);
     }
+    if opts.forget {
+        return forget(&opts, file.as_ref());
+    }
     // Ask before an untrusted file connects (see `consent`). `None`: the file is applied
     // as written (--trust-file, or no file).
     let allow = match &file {
@@ -247,7 +251,7 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
     // Our own player unless --audio-backend=freerdp (FreeRDP's PulseAudio backend, to compare).
     let audio = (opts.audio_backend == cli::AudioBackend::Native)
         .then(|| (opts.audio_latency.unwrap_or(audio::DEFAULT_TARGET_MS), shared.audio.clone()));
-    let bridge = Bridge { shared: shared.clone(), tx, allow_store: !opts.public, pinned: !opts.cert_fingerprints.is_empty(), auth_count: 0, cursors: Default::default(), gpu_pipeline, audio };
+    let bridge = Bridge { shared: shared.clone(), tx, allow_store: !opts.public, pinned: !opts.cert_fingerprints.is_empty(), auth_count: 0, keyring: bridge::KeyringState { allowed: !opts.public, always_prompt: opts.prompt, ..Default::default() }, cursors: Default::default(), gpu_pipeline, audio };
     app.session = Some(Session::start(settings, bridge).map_err(|e| format!("session: {e}"))?);
 
     WaylandSource::new(conn, queue).insert(event_loop.handle()).map_err(|e| format!("event loop: {e}"))?;
@@ -362,6 +366,29 @@ fn applied_file(file: Option<&RdpFile>, allow: Option<&[Redirection]>, set: &[St
         }
     }
     Some(f)
+}
+
+/// `--forget`: remove what the keyring holds for the computer and its gateway (from
+/// the switches, else the file).
+fn forget(opts: &cli::Options, file: Option<&RdpFile>) -> Result<ExitCode, String> {
+    let from_file = |key: &str| file.and_then(|f| f.get_str(key)).filter(|v| !v.trim().is_empty()).map(str::to_string);
+    let server = opts.server.clone().or_else(|| from_file("full address"));
+    let gateway = opts.gateway.clone().or_else(|| from_file("gatewayhostname"));
+    let targets: Vec<keyring::Target> = [(keyring::Kind::Server, server), (keyring::Kind::Gateway, gateway)]
+        .into_iter()
+        .filter_map(|(k, h)| keyring::Target::new(k, h.as_deref()?))
+        .collect();
+    if targets.is_empty() {
+        return Err("--forget: no remote computer given (full address or /v:)".into());
+    }
+    for t in targets {
+        match keyring::forget(&t) {
+            Ok(true) => println!("Removed the saved credentials for {}.", t.describe()),
+            Ok(false) => println!("No credentials were saved for {}.", t.describe()),
+            Err(e) => return Err(format!("keyring: {}", prompt::clean(&e, false))),
+        }
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 /// `--check`: what the file and switches would do, without connecting.

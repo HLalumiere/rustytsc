@@ -130,11 +130,6 @@ pub(crate) fn tell(text: &str) {
 /// and user; `user@realm` is passed whole. `None` if the user gives no password.
 pub fn credentials(req: &AuthRequest) -> Option<Credentials> {
     let pin = matches!(req.reason, AuthReason::SmartcardPin | AuthReason::FidoPin);
-    if !pin {
-        if let Some(c) = from_runner() {
-            return Some(c);
-        }
-    }
     let what = match req.reason {
         AuthReason::Gateway => "gateway",
         AuthReason::SmartcardPin => "smart card",
@@ -148,10 +143,7 @@ pub fn credentials(req: &AuthRequest) -> Option<Credentials> {
     if req.has_password || req.retry {
         tell("The credentials were not accepted. Try again.");
     }
-    let current = match (&req.domain, &req.username) {
-        (Some(d), Some(u)) if !d.is_empty() => Some(format!("{d}\\{u}")),
-        (_, u) => u.clone(),
-    };
+    let current = account(req.domain.as_deref(), req.username.as_deref());
     let user = if pin {
         current
     } else {
@@ -169,12 +161,35 @@ pub fn credentials(req: &AuthRequest) -> Option<Credentials> {
     Some(Credentials { username, domain, password: Some(password) })
 }
 
+/// The account as one would type it: `DOMAIN\user`, or the user alone (which may be
+/// `user@realm`). `None` without a user.
+pub fn account(domain: Option<&str>, user: Option<&str>) -> Option<String> {
+    match (domain, user) {
+        (Some(d), Some(u)) if !d.is_empty() => Some(format!("{d}\\{u}")),
+        (_, u) => u.map(str::to_string),
+    }
+}
+
+/// Split a typed account into domain and user: `DOMAIN\user` splits, `user` and
+/// `user@realm` stay whole.
+pub fn split_account(account: &str) -> (Option<String>, Option<String>) {
+    match account.split_once('\\') {
+        Some((d, u)) => (Some(d.to_string()), Some(u.to_string())),
+        None => (None, Some(account.to_string())),
+    }
+}
+
+/// Ask a yes/no question; only a clear yes is yes (no terminal: no).
+pub fn yes(question: &str) -> bool {
+    matches!(line(question, true).map(|s| s.to_ascii_lowercase()).as_deref(), Some("y" | "yes"))
+}
+
 /// The live test runner's credentials (`tests/live/run.sh`): with
 /// `--credentials-fd=N`, the first sign-in reads `DOMAIN\user` and the password
 /// (one line each) from descriptor N, a pipe the runner fills from a shell builtin, so
 /// they appear in no command line, environment value or file. Used once; later requests
 /// (a rejected password) prompt as usual.
-fn from_runner() -> Option<Credentials> {
+pub fn from_runner() -> Option<Credentials> {
     // Claimed at start-up (only if it is a pipe), and taken once.
     let mut file = crate::pipe::take_credentials()?;
     // Two lines, read without a BufReader (whose buffer isn't wiped), then wiped.
@@ -204,10 +219,7 @@ fn read_credentials(mut r: impl BufRead) -> Option<Credentials> {
         password.zeroize();
         return None;
     }
-    let (domain, username) = match user.split_once('\\') {
-        Some((d, u)) => (Some(d.to_string()), Some(u.to_string())),
-        None => (None, Some(user)),
-    };
+    let (domain, username) = split_account(&user);
     Some(Credentials { username, domain, password: Some(password) })
 }
 

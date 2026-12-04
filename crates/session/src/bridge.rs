@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use freerdp::{
-    AuthRequest, CertificateDecision, CertificateInfo, ClipFormat, ClipboardEvent, Credentials, DisconnectReason,
+    AuthReason, AuthRequest, CertificateDecision, CertificateInfo, ClipFormat, ClipboardEvent, Credentials, DisconnectReason,
     Frame, Handler,
     LogonError, PointerUpdate,
 };
@@ -15,6 +15,7 @@ use smithay_client_toolkit::reexports::calloop::channel::Sender;
 use crate::clipformat::MAX_DATA;
 use crate::cursor::{CursorImage, CursorShape};
 use crate::desktop::Desktop;
+use crate::keyring::{self, Found, Kind, Target};
 use crate::prompt;
 
 /// What the session tells the Wayland thread.
@@ -107,6 +108,8 @@ pub struct Bridge {
     pub pinned: bool,
     /// Authentication requests answered so far; the fourth one gives up.
     pub auth_count: u32,
+    /// Saved credentials: what may be used and what waits to be saved.
+    pub keyring: KeyringState,
     /// Server pointer shapes by FreeRDP id, ready to show.
     pub cursors: HashMap<u64, Arc<CursorImage>>,
     /// Ask for the graphics pipeline as GPU ops (the client has a GPU).
@@ -114,6 +117,22 @@ pub struct Bridge {
     /// Play remote audio through our player: its jitter buffer target and the
     /// statistics it fills (`None`: FreeRDP's own PulseAudio backend).
     pub audio: Option<(u32, Arc<audio::Stats>)>,
+}
+
+/// The session's use of the keyring (see [`crate::keyring`]).
+#[derive(Default)]
+pub struct KeyringState {
+    /// Use and offer the keyring at all (not with `/public`).
+    pub allowed: bool,
+    /// Ask even when credentials are saved (`/prompt`); saving is still offered.
+    pub always_prompt: bool,
+    /// Hosts whose saved credentials were offered once; a second request for one means
+    /// they were rejected, so it prompts.
+    pub tried: std::collections::HashSet<Target>,
+    /// Typed credentials to save once the connection is up.
+    pub to_save: Vec<(Target, keyring::Saved)>,
+    /// The "not available" note was shown.
+    pub said_unavailable: bool,
 }
 
 impl Handler for Bridge {
@@ -158,14 +177,51 @@ impl Handler for Bridge {
         }
     }
 
-    /// Prompt on the terminal; give up after two rejected attempts.
+    /// The runner's credentials, else the keyring's (once per host), else a prompt that
+    /// offers to remember what was typed; give up after two rejected attempts.
     fn authenticate(&mut self, req: &AuthRequest) -> Option<Credentials> {
         self.auth_count += 1;
         if self.auth_count > 3 {
             eprintln!("Too many failed attempts.");
             return None;
         }
-        prompt::credentials(req)
+        if matches!(req.reason, AuthReason::SmartcardPin | AuthReason::FidoPin) {
+            return prompt::credentials(req);
+        }
+        if let Some(c) = prompt::from_runner() {
+            return Some(c);
+        }
+        let kind = if req.reason == AuthReason::Gateway { Kind::Gateway } else { Kind::Server };
+        let target = req.host.as_deref().and_then(|h| Target::new(kind, h)).filter(|_| self.keyring.allowed);
+        let mut can_save = false;
+        if let Some(t) = &target {
+            // A request again for the same host means what was given was rejected.
+            self.keyring.to_save.retain(|(s, _)| s != t);
+            let first = self.keyring.tried.insert(t.clone());
+            let user = prompt::account(req.domain.as_deref(), req.username.as_deref());
+            match keyring::lookup(t, user.as_deref()) {
+                Found::Yes(saved) if first && !self.keyring.always_prompt => {
+                    eprintln!("keyring: signing in to {} as {} with the saved credentials", t.describe(), prompt::clean(&saved.user, false));
+                    let (domain, username) = prompt::split_account(&saved.user);
+                    return Some(Credentials { username, domain, password: Some(saved.password.clone()) });
+                }
+                Found::Yes(_) | Found::No => can_save = true,
+                Found::Unavailable(why) if !self.keyring.said_unavailable => {
+                    self.keyring.said_unavailable = true;
+                    eprintln!("keyring: not available, so credentials can't be saved ({})", prompt::clean(&why, false));
+                }
+                Found::Unavailable(_) => {}
+            }
+        }
+        let c = prompt::credentials(req)?;
+        if let (true, Some(t), Some(password)) = (can_save, target, &c.password) {
+            let user = prompt::account(c.domain.as_deref(), c.username.as_deref()).unwrap_or_default();
+            if prompt::yes(&format!("Remember these credentials for {} in the keyring? [y/N]: ", t.describe())) {
+                // Saved once they are accepted (see `connected`).
+                self.keyring.to_save.push((t, keyring::Saved { user, password: password.clone() }));
+            }
+        }
+        Some(c)
     }
 
     /// Prompt on the terminal; rejects without one.
@@ -183,8 +239,21 @@ impl Handler for Bridge {
         let _ = self.tx.send(Event::SignedIn(username.to_string()));
     }
 
-    /// Tell the Wayland thread to create the window.
+    /// Save the credentials the user asked to remember, now that they were accepted (on a
+    /// thread: the keyring may ask to be unlocked), and tell the Wayland thread to
+    /// create the window.
     fn connected(&mut self, width: u32, height: u32) {
+        let to_save = std::mem::take(&mut self.keyring.to_save);
+        if !to_save.is_empty() {
+            std::thread::spawn(move || {
+                for (t, s) in to_save {
+                    match keyring::save(&t, &s.user, &s.password) {
+                        Ok(()) => eprintln!("keyring: saved the credentials for {}", t.describe()),
+                        Err(e) => eprintln!("keyring: couldn't save the credentials for {}: {}", t.describe(), prompt::clean(&e, false)),
+                    }
+                }
+            });
+        }
         let _ = self.tx.send(Event::Connected(width, height));
     }
 
