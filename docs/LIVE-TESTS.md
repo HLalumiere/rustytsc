@@ -155,10 +155,10 @@ You can stop and resume (`run.sh --resume`), or rerun the failures only (`run.sh
 | A22 `--version` | no connection | | Prints both versions | `rustytsc-session 0.`, `(FreeRDP 3.` (auto) |
 | A23 `--title`, `--stats` | `--title="rustytsc live test" --stats --debug=stats` | Look without pressing anything | The title reads "rustytsc live test"; the overlay is already open | `stats: ` |
 | A24 channels after a reconnect | clipboard and drives allowed, `--debug=audio,clip`, `--test-drop=tcp:45` | Play sound before the cut; afterwards listen (reload the page if silent), copy both ways, open This PC | Sound plays again; clipboard both ways; the home drive is listed | `test: cut 1 TCP socket`, `reconnected` |
-| A25 remember credentials | the runner sends none | Type them, answer `y` to remember (and give the keyring a password if it asks) | Connects; the credentials are saved | `signed in`, `keyring: saved the credentials for the remote computer` (auto) |
+| A25 remember credentials | `/prompt`, the runner sends none | Type them, answer `y` to remember (and give the keyring a password if it asks) | Connects; the credentials are saved | `signed in`, `keyring: saved the credentials for the remote computer` (auto) |
 | A26 saved credentials | the runner sends none | Nothing (after A25) | Connects without asking | `with the saved credentials`, `signed in` (auto) |
 | A27 `/public` | `/public`, the runner sends none | Type them | Asks although they're saved; doesn't offer to remember | `keyring: not used (/public)`, `signed in`; never `with the saved credentials` or `keyring: saved` (auto) |
-| A28 `--forget` | no connection | | Says the saved credentials were removed | `Removed the saved credentials for the remote computer` (auto) |
+| A28 `--forget` | `--forget` with the file | | Says the saved credentials were removed | `Removed the saved credentials for the remote computer` (auto) |
 
 ### B. Display and window
 | Id | Setup | You do | Pass when | Auto | Requires |
