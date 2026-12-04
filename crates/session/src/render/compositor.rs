@@ -22,6 +22,8 @@ struct Surface {
     map: Option<Mapping>,
     /// Changed since the last composite (surface coordinates).
     damage: Vec<Rect>,
+    /// RemoteApp: the remote window it shows, once mapped to one.
+    window: Option<u64>,
 }
 
 /// A surface's place on the desktop: its top-left `width`×`height` at (`x`, `y`),
@@ -275,7 +277,7 @@ impl Gpu {
                     GfxOp::Create { id, width, height } => {
                         let tex = texture(gl, *width, *height)?;
                         c.clear(gl, tex, [0xFF; 4]);
-                        if let Some(old) = c.surfaces.insert(*id, Surface { tex, size: (*width, *height), map: None, damage: Vec::new() }) {
+                        if let Some(old) = c.surfaces.insert(*id, Surface { tex, size: (*width, *height), map: None, damage: Vec::new(), window: None }) {
                             gl.delete_texture(old.tex);
                         }
                     }
@@ -288,6 +290,12 @@ impl Gpu {
                         if let Some(s) = c.surfaces.get_mut(id) {
                             s.map = Some(Mapping { x: *x, y: *y, width: *width, height: *height, target: *target });
                             s.damage = vec![Rect { x: 0, y: 0, width: *width as i32, height: *height as i32 }];
+                        }
+                    }
+                    GfxOp::MapWindow { id, window, .. } => {
+                        if let Some(s) = c.surfaces.get_mut(id) {
+                            s.map = None;
+                            s.window = Some(*window);
                         }
                     }
                     GfxOp::Upload { id, rect, bgra } => {

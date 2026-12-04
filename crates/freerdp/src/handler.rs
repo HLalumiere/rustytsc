@@ -273,6 +273,12 @@ pub trait Handler: Send + 'static {
         let _ = update;
     }
 
+    /// RemoteApp: a window or channel event (see [`RailEvent`](crate::RailEvent)).
+    /// Window orders come on the session thread, the rest on the rail channel's.
+    fn rail(&mut self, ev: crate::RailEvent) {
+        let _ = ev;
+    }
+
     /// Clipboard redirection (only when the clipboard is redirected). The default ignores
     /// it: nothing local is offered, so the server never asks for data.
     fn clipboard(&mut self, ev: ClipboardEvent<'_>) {

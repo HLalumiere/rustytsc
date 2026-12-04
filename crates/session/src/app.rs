@@ -459,6 +459,7 @@ impl App {
             }
             Event::Ended(reason) => self.ended = Some(reason),
             Event::Test(m) => self.test_message(m),
+            Event::Rail(_) => {}
         }
     }
 
@@ -1487,6 +1488,7 @@ fn describe_frame(frame: &freerdp::GfxFrame) -> String {
             O::Create { id, width, height } => format!("create #{id} {width}x{height}"),
             O::Delete { id } => format!("delete #{id}"),
             O::Map { id, x, y, .. } => format!("map #{id} at {x},{y}"),
+            O::MapWindow { id, window, width, height, .. } => format!("map #{id} to window {window:x} ({width}x{height})"),
             O::Upload { id, rect, bgra } => {
                 format!("upload #{id} {} rgb~{},{},{}", r(rect), mean(bgra, 2, 4), mean(bgra, 1, 4), mean(bgra, 0, 4))
             }

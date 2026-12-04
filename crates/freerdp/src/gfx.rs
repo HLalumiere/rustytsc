@@ -55,6 +55,9 @@ pub enum GfxOp {
     /// Show the surface's top-left `width`×`height` at (`x`, `y`) on the desktop, scaled
     /// to `target` (the same size unless the server asked for scaling).
     Map { id: u16, x: i32, y: i32, width: u32, height: u32, target: (u32, u32) },
+    /// RemoteApp: the surface's top-left `width`×`height` is the picture of remote
+    /// window `window` (see [`RailEvent`](crate::RailEvent)), scaled to `target`.
+    MapWindow { id: u16, window: u64, width: u32, height: u32, target: (u32, u32) },
     /// New pixels: `bgra` holds `rect.width`×`rect.height` BGRA pixels, rows packed.
     Upload { id: u16, rect: Rect, bgra: Vec<u8> },
     /// New pixels as YUV 4:4:4: `yuv` holds the Y, U and V planes of `rect`, one after
@@ -187,9 +190,9 @@ pub(crate) unsafe fn install(gfx: *mut sys::RdpgfxClientContext) {
     g.CacheImportReply = Some(cache_import_reply);
     g.MapSurfaceToOutput = Some(map_surface_to_output);
     g.MapSurfaceToScaledOutput = Some(map_surface_to_scaled_output);
-    // Windows (RemoteApp) come in M5; GDI's output path is no longer used.
-    g.MapSurfaceToWindow = None;
-    g.MapSurfaceToScaledWindow = None;
+    g.MapSurfaceToWindow = Some(map_surface_to_window);
+    g.MapSurfaceToScaledWindow = Some(map_surface_to_scaled_window);
+    // GDI's output path is no longer used.
     g.UpdateSurfaces = None;
     g.UpdateSurfaceArea = None;
 }
@@ -486,6 +489,35 @@ unsafe fn map(gfx: *mut sys::RdpgfxClientContext, id: u16, x: u32, y: u32, targe
             return ERROR_INVALID_DATA;
         }
         p.ops.push(GfxOp::Map { id, x: x as i32, y: y as i32, width: w, height: h, target });
+        OK
+    })
+}
+
+unsafe extern "C" fn map_surface_to_window(gfx: *mut sys::RdpgfxClientContext, pdu: *const sys::RDPGFX_MAP_SURFACE_TO_WINDOW_PDU) -> u32 {
+    let pdu = &*pdu;
+    map_window(gfx, pdu.surfaceId, pdu.windowId, (pdu.mappedWidth, pdu.mappedHeight), None)
+}
+
+unsafe extern "C" fn map_surface_to_scaled_window(
+    gfx: *mut sys::RdpgfxClientContext,
+    pdu: *const sys::RDPGFX_MAP_SURFACE_TO_SCALED_WINDOW_PDU,
+) -> u32 {
+    let pdu = &*pdu;
+    map_window(gfx, pdu.surfaceId, pdu.windowId, (pdu.mappedWidth, pdu.mappedHeight), Some((pdu.targetWidth, pdu.targetHeight)))
+}
+
+/// Map surface `id` to RemoteApp window `window`: its top-left `mapped` part, optionally
+/// scaled to `target`.
+unsafe fn map_window(gfx: *mut sys::RdpgfxClientContext, id: u16, window: u64, mapped: (u32, u32), target: Option<(u32, u32)>) -> u32 {
+    with_pipeline(gfx, |p| {
+        let Some(s) = surface(gfx, id) else { return ERROR_NOT_FOUND };
+        // The mapped part can't be larger than the surface the server created.
+        let (w, h) = (mapped.0.min(s.mapped.0), mapped.1.min(s.mapped.1));
+        let target = target.unwrap_or((w, h));
+        if w == 0 || h == 0 || target.0 == 0 || target.1 == 0 || target.0 > MAX_SIDE || target.1 > MAX_SIDE {
+            return ERROR_INVALID_DATA;
+        }
+        p.ops.push(GfxOp::MapWindow { id, window, width: w, height: h, target });
         OK
     })
 }

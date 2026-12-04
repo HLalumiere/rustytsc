@@ -18,6 +18,7 @@ mod ffi_util;
 mod handler;
 mod session;
 mod pointer;
+mod rail;
 mod settings;
 mod stats;
 mod gfx;
@@ -31,6 +32,7 @@ pub use clipfiles::{ClipFiles, FILE_LIST_FORMAT};
 pub use settings::{FileTrust, Settings, SettingsRef};
 pub use stats::{codec_name, Stats, Transport};
 pub use gfx::{GfxFrame, GfxOp, MAX_BATCH_BYTES};
+pub use rail::{exec_error, RailCommand, RailEvent, RailWindow};
 
 pub use freerdp_sys as sys;
 

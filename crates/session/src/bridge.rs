@@ -35,6 +35,8 @@ pub enum Event {
     Reconnecting(u32, u32),
     /// Auto-reconnect brought the session back.
     Reconnected,
+    /// RemoteApp: a window or channel event.
+    Rail(freerdp::RailEvent),
     /// The session is over; the process should exit.
     Ended(DisconnectReason),
     /// A message from the live test runner, for the test panel.
@@ -236,6 +238,23 @@ impl Handler for Bridge {
             return CertificateDecision::Reject;
         }
         prompt::certificate(cert, self.allow_store)
+    }
+
+    /// Report what matters about the RemoteApp (the program not starting), log the
+    /// rest with `--debug=rail`, and pass it on.
+    fn rail(&mut self, ev: freerdp::RailEvent) {
+        use freerdp::RailEvent as R;
+        match &ev {
+            R::ExecResult { code, raw, program } if *code != 0 => {
+                eprintln!("remoteapp: {} didn't start: {} (code {code}, 0x{raw:x})", prompt::clean(program, false), freerdp::exec_error(*code));
+            }
+            R::Started => eprintln!("remoteapp: the server is ready; starting the program"),
+            _ => {}
+        }
+        if crate::flags::debug("rail") {
+            eprintln!("rail: {}", prompt::clean(&format!("{ev:?}"), false));
+        }
+        let _ = self.tx.send(Event::Rail(ev));
     }
 
     /// Pass the signed-in user on (the bar shows it).

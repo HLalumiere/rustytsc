@@ -33,7 +33,7 @@ const ALLOW_NAMES: [(&str, Redirection); 12] = [
 ];
 
 /// `--debug` topics.
-pub const DEBUG_TOPICS: [&str; 5] = ["clip", "audio", "stats", "window", "frames"];
+pub const DEBUG_TOPICS: [&str; 6] = ["clip", "audio", "stats", "window", "frames", "rail"];
 
 /// FreeRDP's log levels, for `--log-level`.
 const LOG_LEVELS: [&str; 7] = ["trace", "debug", "info", "warn", "error", "fatal", "off"];
@@ -111,6 +111,9 @@ pub struct Options {
     pub decoder: Option<media::Backend>,
     // Ours: the window.
     pub title: Option<String>,
+    /// `--app`: start this RemoteApp program instead of a desktop, with `--app-args`.
+    pub app: Option<String>,
+    pub app_args: Option<String>,
     /// `--stats`: open the statistics overlay once connected.
     pub stats: bool,
     // Ours: diagnostics.
@@ -190,10 +193,14 @@ Connection, sound and picture:
 
 Window:
   --title=TEXT             the window title
+  --app=PROGRAM            start this program as a RemoteApp (a path, or ||alias for a
+                           published one) instead of the desktop
+  --app-args=TEXT          its command line
   --stats                  open the statistics overlay (Ctrl+Alt+F12) once connected
 
 Diagnostics:
-  --debug=TOPICS           log details: clip, audio, stats, window, frames (comma-separated)
+  --debug=TOPICS           log details: clip, audio, stats, window, frames, rail
+                           (comma-separated)
   --log-level=LEVEL        FreeRDP's log level: trace, debug, info, warn, error, fatal, off
   --log-filter=FILTER      FreeRDP's log filter (com.freerdp.channels.rdpsnd:DEBUG,...)
   --log-file=PATH          write the log to this file instead of the terminal
@@ -206,7 +213,7 @@ fn takes_value(name: &str) -> Option<bool> {
         "trust-file" | "connect-untrusted" | "check" | "forget" | "fullscreen" | "tcp-only" | "stats" | "version" | "help"
         | "capabilities" => false,
         "allow" | "set" | "user" | "domain" | "cert-fingerprint" | "audio-latency" | "audio-backend" | "renderer"
-        | "decoder" | "title" | "debug" | "log-level" | "log-filter" | "log-file" | "credentials-fd" | "test-fd"
+        | "decoder" | "title" | "app" | "app-args" | "debug" | "log-level" | "log-filter" | "log-file" | "credentials-fd" | "test-fd"
         | "test-drop" => true,
         _ => return None,
     })
@@ -263,6 +270,16 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Options, String>
     }
     if o.width.is_some() != o.height.is_some() {
         return Err("/w and /h must be given together".into());
+    }
+    if o.app_args.is_some() && o.app.is_none() {
+        return Err("--app-args needs --app".into());
+    }
+    // A RemoteApp is the file's RemoteApp settings; the user's own --set still wins.
+    if let Some(app) = &o.app {
+        let mut lines = vec!["remoteapplicationmode:i:1".to_string(), format!("remoteapplicationprogram:s:{app}")];
+        lines.extend(o.app_args.as_ref().map(|a| format!("remoteapplicationcmdline:s:{a}")));
+        lines.append(&mut o.set);
+        o.set = lines;
     }
     if o.file.is_none() && o.server.is_none() && !o.set.iter().any(|l| l.to_ascii_lowercase().starts_with("full address:")) {
         return Err("give a .rdp file or /v:host".into());
@@ -393,6 +410,9 @@ fn ours_value(o: &mut Options, name: &str, v: &str) -> Result<(), String> {
             }
         }
         "title" => o.title = Some(v.to_string()),
+        "app" | "app-args" if v.chars().any(char::is_control) => return Err(bad("control characters")),
+        "app" => o.app = Some(v.to_string()),
+        "app-args" => o.app_args = Some(v.to_string()),
         "debug" => {
             for t in v.split(',').map(str::trim) {
                 if !DEBUG_TOPICS.contains(&t) {
@@ -513,6 +533,9 @@ mod tests {
         assert!(p("a.rdp --check").unwrap().check);
         assert!(p("--forget").is_err(), "--forget needs a computer");
         assert!(p("/v:h --forget").unwrap().forget);
+        let o = p("/v:h --app=notepad --app-args=a.txt --set=remoteapplicationmode:i:0").unwrap();
+        assert_eq!(o.set, ["remoteapplicationmode:i:1", "remoteapplicationprogram:s:notepad", "remoteapplicationcmdline:s:a.txt", "remoteapplicationmode:i:0"]);
+        assert!(p("/v:h --app-args=x").is_err());
     }
 
     #[test]

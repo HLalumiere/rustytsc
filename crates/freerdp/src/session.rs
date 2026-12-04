@@ -68,6 +68,7 @@ enum Command {
     Resize(u32, u32),
     GfxAck(u32),
     Layout(layout::Layout),
+    Rail(crate::RailCommand),
     Disconnect,
 }
 
@@ -185,6 +186,16 @@ impl SessionHandle {
         ok
     }
 
+    /// Send a RemoteApp message (dropped if the rail channel isn't up). Returns false if
+    /// the session has ended.
+    pub fn rail(&self, c: crate::RailCommand) -> bool {
+        let ok = self.tx.send(Command::Rail(c)).is_ok();
+        if ok {
+            unsafe { sys::SetEvent(self.shared.wake.0) };
+        }
+        ok
+    }
+
     /// Current connection statistics. Cheap; meant to be read about once a second.
     pub fn stats(&self) -> crate::Stats {
         self.shared.stats.snapshot()
@@ -261,6 +272,8 @@ pub(crate) struct State {
     damage: Mutex<Vec<Rect>>,
     /// The clipboard channel, while connected.
     pub(crate) cliprdr: crate::clipboard::Channel,
+    /// The RemoteApp channel, while connected.
+    pub(crate) rail: crate::rail::Channel,
     disconnect_requested: Arc<AtomicBool>,
     /// Dynamic resolution (Display Control channel).
     pub(crate) display: crate::display::Display,
@@ -329,6 +342,7 @@ fn run(settings: Settings, handler: Box<dyn Handler>, rx: Receiver<Command>, sha
         handler: Mutex::new(handler),
         damage: Mutex::new(Vec::new()),
         cliprdr: crate::clipboard::Channel::new(),
+        rail: crate::rail::Channel::new(),
         disconnect_requested: shared.stop.clone(),
         display: crate::display::Display::new(shared.wake.0),
         gfx: crate::gfx::new_pipeline(),
@@ -458,6 +472,7 @@ unsafe fn session_loop(
                 Ok(Command::Resize(w, h)) => state(ctx).display.request(w, h),
                 Ok(Command::GfxAck(id)) => crate::gfx::ack(&state(ctx).gfx_acks, id),
                 Ok(Command::Layout(l)) => state(ctx).display.request_layout(&l),
+                Ok(Command::Rail(c)) => crate::rail::send(ctx, c),
                 Ok(Command::Disconnect) | Err(TryRecvError::Disconnected) => {
                     state(ctx).request_disconnect();
                     return DisconnectReason::Local;
@@ -504,7 +519,7 @@ unsafe fn session_loop(
 unsafe fn drop_stale_commands(ctx: *mut sys::rdpContext, rx: &Receiver<Command>) -> Option<DisconnectReason> {
     loop {
         match rx.try_recv() {
-            Ok(Command::Input(_) | Command::Clip(_) | Command::GfxAck(_)) => {}
+            Ok(Command::Input(_) | Command::Clip(_) | Command::GfxAck(_) | Command::Rail(_)) => {}
             Ok(Command::Resize(w, h)) => state(ctx).display.request(w, h),
             Ok(Command::Layout(l)) => state(ctx).display.request_layout(&l),
             Ok(Command::Disconnect) | Err(TryRecvError::Disconnected) => {
@@ -729,6 +744,8 @@ unsafe extern "C" fn on_channel_connected(context: *mut c_void, e: *const sys::C
     sys::freerdp_client_OnChannelConnectedEventHandler(context, e);
     if is_cliprdr(e) {
         crate::clipboard::connected(context as *mut sys::rdpContext, (*e).pInterface as *mut _);
+    } else if is_channel(e, sys::RAIL_SVC_CHANNEL_NAME) {
+        crate::rail::connected(context as *mut sys::rdpContext, (*e).pInterface as *mut sys::RailClientContext);
     } else if is_channel(e, sys::DISP_DVC_CHANNEL_NAME) {
         let ctx = context as *mut sys::rdpContext;
         crate::display::connected(&state(ctx).display, (*e).pInterface as *mut sys::DispClientContext);
@@ -747,6 +764,8 @@ unsafe extern "C" fn on_channel_connected(context: *mut c_void, e: *const sys::C
 unsafe extern "C" fn on_channel_disconnected(context: *mut c_void, e: *const sys::ChannelDisconnectedEventArgs) {
     if is_cliprdr(e as *const sys::ChannelConnectedEventArgs) {
         crate::clipboard::disconnected(context as *mut sys::rdpContext, (*e).pInterface as *mut _);
+    } else if is_channel(e as *const sys::ChannelConnectedEventArgs, sys::RAIL_SVC_CHANNEL_NAME) {
+        crate::rail::disconnected(context as *mut sys::rdpContext, (*e).pInterface as *mut sys::RailClientContext);
     } else if is_channel(e as *const sys::ChannelConnectedEventArgs, sys::DISP_DVC_CHANNEL_NAME) {
         crate::display::disconnected(&state(context as *mut sys::rdpContext).display);
     } else if is_channel(e as *const sys::ChannelConnectedEventArgs, sys::RDPGFX_DVC_CHANNEL_NAME) {
