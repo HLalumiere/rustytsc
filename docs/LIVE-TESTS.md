@@ -90,7 +90,7 @@ A `[[session]]` in the catalogue holds one setup (keys, switches, environment, c
 
 A case joins a session only if its checks hold in that setup. When a log check depends on the setup, it is worded for the shared one (I1 and I2 share one drive line).
 
-**Automatic cases** (`auto = true`, 34 of the 82) are those the log decides alone: a sign-in, a log line, a backend that must or mustn't load, a skipped drive. The runner asks no verdict for them. It waits until the session signs in (its own `signed in to the remote computer` line, which shows whatever FreeRDP's log levels are) and the case's required lines appear, or the session ends, or 2 minutes pass, then judges from the checks. When the case is the group's last, it closes the session itself. They aren't in the group guide.
+**Automatic cases** (`auto = true`, 35 of the 82) are those the log decides alone: a sign-in, a log line, a backend that must or mustn't load, a skipped drive. The runner asks no verdict for them. It waits until the session signs in (its own `signed in to the remote computer` line, which shows whatever FreeRDP's log levels are) and the case's required lines appear, or the session ends, or 2 minutes pass, then judges from the checks. When the case is the group's last, it closes the session itself. They aren't in the group guide.
 
 **Quiet console:** the session's output goes only to the log. The certificate question, its details, and the sign-in prompts write to the terminal directly, so they still show. When a session ends unexpectedly, the runner prints how it ended (exit code or signal) and its last non-INFO log lines.
 
@@ -157,7 +157,7 @@ You can stop and resume (`run.sh --resume`), or rerun the failures only (`run.sh
 | A24 channels after a reconnect | clipboard and drives allowed, `--debug=audio,clip`, `--test-drop=tcp:45` | Play sound before the cut; afterwards listen (reload the page if silent), copy both ways, open This PC | Sound plays again; clipboard both ways; the home drive is listed | `test: cut 1 TCP socket`, `reconnected` |
 | A25 remember credentials | the runner sends none | Type them, answer `y` to remember (and give the keyring a password if it asks) | Connects; the credentials are saved | `signed in`, `keyring: saved the credentials for the remote computer` (auto) |
 | A26 saved credentials | the runner sends none | Nothing (after A25) | Connects without asking | `with the saved credentials`, `signed in` (auto) |
-| A27 `/public` | `/public`, the runner sends none | Type them | Asks although they're saved; doesn't offer to remember | `signed in`; never `with the saved credentials` or `keyring: saved` |
+| A27 `/public` | `/public`, the runner sends none | Type them | Asks although they're saved; doesn't offer to remember | `keyring: not used (/public)`, `signed in`; never `with the saved credentials` or `keyring: saved` (auto) |
 | A28 `--forget` | no connection | | Says the saved credentials were removed | `Removed the saved credentials for the remote computer` (auto) |
 
 ### B. Display and window

@@ -183,7 +183,7 @@ Automatic, but answer in the terminal: needs a keyring service (on WSLg, `sudo a
 Automatic. After A25 it signs in without asking.
 
 ## 42. `A27`: /public ignores the keyring
-1. **A27** Type your username and password at the prompts. ✔ It asks although credentials are saved, and doesn't offer to remember them.
+Automatic, but type your username and password at the prompts: it asks although credentials are saved, and doesn't offer to remember them.
 
 ## 43. `A28`: --forget
 Automatic. No session opens; it removes what A25 saved.

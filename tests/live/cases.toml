@@ -877,9 +877,10 @@ area = "connection"
 title = "/public ignores the keyring"
 args = ["/w:1600", "/h:900", "/public"]
 credentials = "prompt"
+auto = true
 steps = "Type your username and password at the prompts (credentials are still saved from A25)."
 pass = "It asks for the credentials and doesn't offer to remember them."
-require_log = ["signed in to the remote computer"]
+require_log = ["keyring: not used (/public)", "signed in to the remote computer"]
 forbid_log = ["with the saved credentials", "keyring: saved"]
 
 [[case]]

@@ -194,6 +194,10 @@ impl Handler for Bridge {
         let kind = if req.reason == AuthReason::Gateway { Kind::Gateway } else { Kind::Server };
         let target = req.host.as_deref().and_then(|h| Target::new(kind, h)).filter(|_| self.keyring.allowed);
         let mut can_save = false;
+        if !self.keyring.allowed && !self.keyring.said_unavailable {
+            self.keyring.said_unavailable = true;
+            eprintln!("keyring: not used (/public)");
+        }
         if let Some(t) = &target {
             // A request again for the same host means what was given was rejected.
             self.keyring.to_save.retain(|(s, _)| s != t);
