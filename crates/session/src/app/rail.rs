@@ -103,9 +103,14 @@ impl Remote {
     }
 
     /// A popup without a caption (menus, tooltips, drop-downs) goes on top of another
-    /// window; everything else (main windows, dialogs) is a toplevel.
+    /// window; everything else (main windows, dialogs) is a toplevel. A captionless
+    /// window that draws its own frame (Chromium, Electron) is still a main window: no
+    /// owner, and marked as an app window, or titled with a sizing border.
     fn is_popup(&self) -> bool {
-        self.style & WS_POPUP != 0 && self.style & WS_CAPTION != WS_CAPTION
+        const WS_THICKFRAME: u32 = 0x0004_0000;
+        const WS_EX_APPWINDOW: u32 = 0x0004_0000;
+        let main = self.owner == 0 && (self.ex_style & WS_EX_APPWINDOW != 0 || (self.style & WS_THICKFRAME != 0 && !self.title.is_empty()));
+        self.style & WS_POPUP != 0 && self.style & WS_CAPTION != WS_CAPTION && !main
     }
 }
 
@@ -152,6 +157,8 @@ pub(crate) struct Local {
     unmaximizing: bool,
     /// Asked to maximize, and the compositor hasn't confirmed.
     maximizing: bool,
+    /// It has drawn once (its Wayland window is mapped).
+    mapped: bool,
     /// Maximized as the compositor last said.
     maximized: bool,
 }
@@ -768,7 +775,7 @@ impl App {
                         v
                     });
                     let configured = matches!(role, Role::Popup { .. });
-                    entry.local = Some(Local { gl: None, viewport, role, size, configured, frame_pending: false, dirty: true, resize: None, anchor: (false, false), awaiting_size: false, sent: None, sent_at: None, sent_size: None, show: 0, place_tries: 0, shown: size, unmaximizing: false, maximizing: false, maximized: false });
+                    entry.local = Some(Local { gl: None, viewport, role, size, configured, frame_pending: false, dirty: true, resize: None, anchor: (false, false), awaiting_size: false, sent: None, sent_at: None, sent_size: None, show: 0, place_tries: 0, shown: size, unmaximizing: false, maximizing: false, maximized: false, mapped: false });
                     rail.shown_once = true;
                 }
                 Some(l) => {
@@ -845,20 +852,37 @@ impl App {
 
     /// Draw every shown window that changed and isn't waiting for a frame callback.
     pub(super) fn rail_present(&mut self, qh: &QueueHandle<Self>) {
-        let Self { rail, gpu, .. } = self;
+        let Self { rail, gpu, user, host, .. } = self;
         let (Some(rail), Some(g)) = (rail.as_mut(), gpu.as_mut()) else { return };
+        // Title-bar label of who is signed in where, as on the connection bar.
+        g.set_label(&match user {
+            Some(u) => format!("{u} @ {host}"),
+            None => host.clone(),
+        });
         let mut drew = false;
         for (id, r) in rail.windows.iter_mut() {
             let Some(l) = r.local.as_mut() else { continue };
             // Nothing to draw before the server maps a surface to it; a frame callback
-            // asked for then would never come.
-            if !l.configured || l.frame_pending || !l.dirty || !g.has_window(u64::from(*id)) {
+            // asked for then would never come. Except a minimized toplevel, which gets no
+            // surface until restored: it maps blank, to be in the taskbar (from where it
+            // is restored).
+            let has_picture = g.has_window(u64::from(*id));
+            let blank = !has_picture && !l.mapped && r.show == SW_MINIMIZE && matches!(l.role, Role::Toplevel(_));
+            if !l.configured || l.frame_pending || !l.dirty || !(has_picture || blank) {
                 continue;
             }
             let out = (l.size.0.max(1), l.size.1.max(1));
             if l.gl.is_none() {
                 match g.target(l.surface(), out.0, out.1) {
-                    Ok(t) => l.gl = Some(t),
+                    Ok(mut t) => {
+                        // Remote windows are framed in the connection bar's blue, to tell
+                        // them from local ones (not their menus and other popups).
+                        if matches!(l.role, Role::Toplevel(_)) {
+                            t.set_outline(Some(crate::ui::ACCENT));
+                            t.set_labelled(true);
+                        }
+                        l.gl = Some(t)
+                    }
                     Err(e) => {
                         eprintln!("remoteapp: EGL surface failed ({e})");
                         l.configured = false;
@@ -879,7 +903,9 @@ impl App {
             surface.frame(qh, surface.clone());
             // While the compositor resizes it, and until the server has the new size, the
             // remote picture is shown unscaled against the edges not dragged.
-            let drawn = if l.resize.is_some() || r.size != l.size {
+            let drawn = if blank {
+                g.draw_blank(t, out)
+            } else if l.resize.is_some() || r.size != l.size {
                 g.draw_window_unscaled(t, u64::from(*id), r.size, out, l.anchor)
             } else {
                 g.draw_window(t, u64::from(*id), Rect { x: 0, y: 0, width: out.0 as i32, height: out.1 as i32 }, out)
@@ -889,6 +915,13 @@ impl App {
                     l.frame_pending = true;
                     l.dirty = false;
                     drew = true;
+                    // Minimizing an unmapped window does nothing: again once it shows.
+                    if !l.mapped && l.show == SW_MINIMIZE {
+                        if let Role::Toplevel(w) = &l.role {
+                            w.set_minimized();
+                        }
+                    }
+                    l.mapped = true;
                 }
                 Err(e) => eprintln!("remoteapp: {e}"),
             }

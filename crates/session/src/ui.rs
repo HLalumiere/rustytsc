@@ -56,6 +56,40 @@ pub fn text_panel(lines: &[String], scale: f64) -> Option<Image> {
     Some(Image { width: width as u32, height: height as u32, pixels })
 }
 
+/// RemoteApp title-bar label: `text` alone (no box), small, in a lighter tint of the
+/// theme's blue that reads on both light and dark title bars. `None` only if Cairo
+/// fails to allocate.
+pub fn label(text: &str) -> Option<Image> {
+    let font = pango::FontDescription::from_string("Sans Semi-Bold 8.5");
+    let probe = cairo::ImageSurface::create(cairo::Format::ARgb32, 1, 1).ok()?;
+    let (tw, th) = {
+        let cr = cairo::Context::new(&probe).ok()?;
+        let layout = crisp_layout(&cr)?;
+        layout.set_font_description(Some(&font));
+        layout.set_text(text);
+        layout.pixel_size()
+    };
+    let (width, height) = (tw.max(1), th.max(1));
+    let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, width, height).ok()?;
+    {
+        let cr = cairo::Context::new(&surface).ok()?;
+        let layout = crisp_layout(&cr)?;
+        layout.set_font_description(Some(&font));
+        layout.set_text(text);
+        cr.set_source_rgb(0.33, 0.55, 0.92);
+        pangocairo::functions::show_layout(&cr, &layout);
+    }
+    surface.flush();
+    let stride = surface.stride() as usize;
+    let data = surface.data().ok()?;
+    let row = width as usize * 4;
+    let mut pixels = Vec::with_capacity(row * height as usize);
+    for y in 0..height as usize {
+        pixels.extend_from_slice(&data[y * stride..y * stride + row]);
+    }
+    Some(Image { width: width as u32, height: height as u32, pixels })
+}
+
 /// Buttons on the connection bar, left to right.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BarButton {
@@ -65,6 +99,9 @@ pub enum BarButton {
     Restore,
     Close,
 }
+
+/// The theme's blue (the panel's Done button; RemoteApp windows' outline).
+pub const ACCENT: [f32; 3] = [0.22, 0.40, 0.70];
 
 /// Connection bar height, in logical pixels.
 pub const BAR_HEIGHT: u32 = 34;
@@ -370,7 +407,7 @@ pub fn test_panel(look: &PanelLook<'_>, scale: f64) -> Option<(Image, Vec<PanelR
             let base = match b {
                 PanelButton::Pass => (0.20, 0.50, 0.28),
                 PanelButton::Fail => (0.62, 0.22, 0.22),
-                PanelButton::Done => (0.22, 0.40, 0.70),
+                PanelButton::Done => (ACCENT[0] as f64, ACCENT[1] as f64, ACCENT[2] as f64),
                 _ => (0.26, 0.29, 0.35),
             };
             let k: f64 = if hover { 1.25 } else { 1.0 };

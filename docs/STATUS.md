@@ -116,7 +116,9 @@ In order. Each item ends with its live cases, then README and STATUS.
    - Mouse input counts from the remote desktop's corner, window orders from the primary monitor's: input points are window points minus the desktop's origin (−640 with a screen left of the primary).
    - Windows 11's Snap Layouts bar (a transparent topmost WS_POPUP, ex 0x80088, across the top 360 px of the primary monitor) appears when a drag starts and, without Explorer in a RemoteApp session, can stay. Remotely it takes clicks on title bars under it (focus seemed stuck); locally it shows black until layered windows get alpha. Server-side workaround: turn off "Show snap layouts when I drag a window to the top of my screen" (`EnableSnapBar` = 0) for the user.
    - Screen-sized layered popups (the Snap Layouts bar while dragging, a desktop-sized layer that flashes) aren't shown until alpha lands.
-   - Left: alpha for layered popups (black corners), ending when the last window closes, scaled screens (remote pixels show as logical pixels; the monitor layout already sends each screen's scale), live cases.
+   - Every remote window shows, including ones the session didn't open (another program's, a window minimized before we connected: it maps blank, to get its taskbar entry). Main windows (owner 0 with WS_EX_APPWINDOW, or a sizing frame and a title) are toplevels even when WS_POPUP.
+   - Telling them apart: remote main windows get a 2 px outline in the theme blue and a small "user @ host" label right of their title, left of the caption buttons (placed for 100 % remote scaling; hidden on narrow windows). Menus and popups get neither.
+   - Left: alpha for layered popups (black corners), ending when the last window closes, scaled screens (remote pixels show as logical pixels; the monitor layout already sends each screen's scale; the outline and label assume 100 %), live cases.
 2. **Files by drag and drop** (M4 clipboard), in both directions, through the file clipboard we already have.
 3. **The rest of M4**, depending on the hardware at hand:
    - cameras (rdpecam), USB devices (urbdrc; on WSL through usbipd);

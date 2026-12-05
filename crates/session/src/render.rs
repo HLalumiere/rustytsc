@@ -48,6 +48,16 @@ void main() {
     color = vec4(texture(tex, uv).bgr, 1.0);
 }";
 
+// Premultiplied BGRA (Cairo's ARGB32 bytes), blended over what is drawn.
+const FRAGMENT_BLEND: &str = "#version 300 es
+precision mediump float;
+in vec2 uv;
+uniform sampler2D tex;
+out vec4 color;
+void main() {
+    color = texture(tex, uv).bgra;
+}";
+
 /// Keep Mesa's driver probing quiet. While choosing a driver Mesa logs every attempt
 /// that doesn't apply ("failed to get driver name for fd -1" when the compositor gives
 /// no DRM device, a zink error without Vulkan), which reads like a failure but isn't:
@@ -86,6 +96,11 @@ pub struct Gpu {
     /// Our graphics pipeline, once the server uses it (then the desktop texture is
     /// composited from GFX surfaces, not uploaded from the CPU desktop).
     compositor: Option<compositor::Compositor>,
+    /// Draws a texture blended over the frame (the label).
+    blend: glow::Program,
+    blend_src: Option<glow::UniformLocation>,
+    /// RemoteApp title-bar label: its text, texture and size.
+    label: Option<(String, glow::Texture, (u32, u32))>,
 }
 
 /// One window's EGL surface. Dropped before its Wayland surface.
@@ -99,6 +114,11 @@ pub struct Target {
     out: (u32, u32),
     /// Swap interval set (on the first draw, with the surface current).
     interval_set: bool,
+    /// A frame drawn over the picture's edges in this colour, if any (RemoteApp
+    /// windows, to tell them from local ones).
+    outline: Option<[f32; 3]>,
+    /// Show the [`Gpu`]'s label over the title bar.
+    labelled: bool,
 }
 
 impl Gpu {
@@ -143,7 +163,31 @@ impl Gpu {
         };
         let (program, vao, texture) = unsafe { setup_gl(&gl)? };
         let src_loc = unsafe { gl.get_uniform_location(program, "src") };
-        Ok(Self { egl, display, config, context, gl, program, src_loc, vao, texture, size: (0, 0), mips_stale: true, compositor: None })
+        let blend = unsafe { self::program(&gl, VERTEX, FRAGMENT_BLEND)? };
+        let blend_src = unsafe {
+            gl.use_program(Some(blend));
+            if let Some(loc) = gl.get_uniform_location(blend, "tex") {
+                gl.uniform_1_i32(Some(&loc), 0);
+            }
+            gl.get_uniform_location(blend, "src")
+        };
+        Ok(Self {
+            egl,
+            display,
+            config,
+            context,
+            gl,
+            program,
+            src_loc,
+            vao,
+            texture,
+            size: (0, 0),
+            mips_stale: true,
+            compositor: None,
+            blend,
+            blend_src,
+            label: None,
+        })
     }
 
     /// The GL driver's name, e.g. "D3D12 (NVIDIA ...)" on WSLg or "llvmpipe" for software.
@@ -176,6 +220,8 @@ impl Gpu {
             window: Some(window),
             out: (width.max(1), height.max(1)),
             interval_set: false,
+            outline: None,
+            labelled: false,
         })
     }
 
@@ -260,6 +306,95 @@ impl Gpu {
         self.draw_from(target, Some(window), src, out, Some(anchor))
     }
 
+    /// Fill `target` with black at `out` (a RemoteApp window with no picture yet, so its
+    /// Wayland window can map).
+    pub fn draw_blank(&mut self, target: &mut Target, out: (u32, u32)) -> Result<(), String> {
+        self.egl
+            .make_current(self.display, Some(target.surface), Some(target.surface), Some(self.context))
+            .map_err(|e| format!("eglMakeCurrent: {e}"))?;
+        let out = (out.0.max(1), out.1.max(1));
+        if out != target.out {
+            if let Some(win) = &target.window {
+                win.resize(out.0 as i32, out.1 as i32, 0, 0);
+            }
+            target.out = out;
+        }
+        unsafe {
+            self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            self.gl.viewport(0, 0, out.0 as i32, out.1 as i32);
+            self.gl.clear_color(0.0, 0.0, 0.0, 1.0);
+            self.gl.clear(glow::COLOR_BUFFER_BIT);
+        }
+        unsafe { self.decorate(target) };
+        self.egl.swap_buffers(self.display, target.surface).map_err(|e| format!("eglSwapBuffers: {e}"))
+    }
+
+    /// The text labelled targets show over their title bar (drawn once, here; the
+    /// same for every window). Does nothing if the text is unchanged.
+    pub fn set_label(&mut self, text: &str) {
+        if self.label.as_ref().is_some_and(|(t, ..)| t == text) {
+            return;
+        }
+        let Some(img) = crate::ui::label(text) else { return };
+        let _ = self.egl.make_current(self.display, None, None, Some(self.context));
+        let gl = &self.gl;
+        unsafe {
+            if let Some((_, old, _)) = self.label.take() {
+                gl.delete_texture(old);
+            }
+            let Ok(tex) = gl.create_texture() else { return };
+            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+            for (p, v) in [
+                (glow::TEXTURE_MIN_FILTER, glow::NEAREST),
+                (glow::TEXTURE_MAG_FILTER, glow::NEAREST),
+                (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
+                (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
+            ] {
+                gl.tex_parameter_i32(glow::TEXTURE_2D, p, v as i32);
+            }
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA8 as i32,
+                img.width as i32,
+                img.height as i32,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                Some(&img.pixels[..]),
+            );
+            self.label = Some((text.to_string(), tex, (img.width, img.height)));
+        }
+    }
+
+    /// Paint `target`'s outline and label, if it has them, over the frame just drawn
+    /// (current, default framebuffer).
+    unsafe fn decorate(&self, target: &Target) {
+        let gl = &self.gl;
+        let (w, h) = (target.out.0 as i32, target.out.1 as i32);
+        if let (true, Some((_, tex, (lw, lh)))) = (target.labelled, &self.label) {
+            let (lw, lh) = (*lw as i32, *lh as i32);
+            // Right-aligned against the caption buttons, centred on their height, in
+            // the title bar's empty stretch; left out when the window is too narrow
+            // to have one.
+            let x = w - CAPTION_BUTTONS - LABEL_GAP - lw;
+            let top = (CAPTION_HEIGHT - lh).max(0) / 2;
+            if x >= LABEL_ROOM && h >= CAPTION_HEIGHT {
+                gl.viewport(x, h - top - lh, lw, lh);
+                gl.use_program(Some(self.blend));
+                gl.uniform_4_f32(self.blend_src.as_ref(), 0.0, 0.0, 1.0, 1.0);
+                gl.bind_texture(glow::TEXTURE_2D, Some(*tex));
+                gl.enable(glow::BLEND);
+                gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+                gl.bind_vertex_array(Some(self.vao));
+                gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+                gl.disable(glow::BLEND);
+            }
+        }
+        paint_outline(gl, target);
+    }
+
     /// Whether a surface is mapped to RemoteApp window `window` (it has a picture).
     pub fn has_window(&self, window: u64) -> bool {
         self.window_texture(window).is_some()
@@ -338,15 +473,57 @@ impl Gpu {
             gl.bind_vertex_array(Some(self.vao));
             gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
         }
+        unsafe { self.decorate(target) };
         self.egl.swap_buffers(self.display, target.surface).map_err(|e| format!("eglSwapBuffers: {e}"))
     }
 }
 
 impl Target {
+    /// Draw a frame of [`OUTLINE_WIDTH`] pixels in `colour` over the edges of every
+    /// picture from now on (`None`: none).
+    pub fn set_outline(&mut self, colour: Option<[f32; 3]>) {
+        self.outline = colour;
+    }
+
+    /// Show the [`Gpu`]'s label (see [`Gpu::set_label`]) over the title bar of every
+    /// picture from now on.
+    pub fn set_labelled(&mut self, on: bool) {
+        self.labelled = on;
+    }
+
     /// The EGL surface size the last frame was drawn at.
     pub fn output_size(&self) -> (u32, u32) {
         self.out
     }
+}
+
+/// Width of a Windows 11 window's three caption buttons (minimize, maximize, close),
+/// at 100 % remote scaling, in pixels.
+const CAPTION_BUTTONS: i32 = 3 * 46;
+/// Height of those buttons: the standard title bar's.
+const CAPTION_HEIGHT: i32 = 32;
+/// Space between the label and the caption buttons.
+const LABEL_GAP: i32 = 12;
+/// Title-bar width the label leaves free on its left (for the icon and title).
+const LABEL_ROOM: i32 = 160;
+
+/// Width of a [`Target`]'s outline, in device pixels.
+const OUTLINE_WIDTH: i32 = 2;
+
+/// Paint `target`'s outline, if it has one, over the frame just drawn (current, default
+/// framebuffer): four scissored clears along the edges.
+unsafe fn paint_outline(gl: &glow::Context, target: &Target) {
+    let Some([r, g, b]) = target.outline else { return };
+    let (w, h) = (target.out.0 as i32, target.out.1 as i32);
+    let t = OUTLINE_WIDTH.min(w).min(h);
+    gl.viewport(0, 0, w, h);
+    gl.enable(glow::SCISSOR_TEST);
+    gl.clear_color(r, g, b, 1.0);
+    for (x, y, sw, sh) in [(0, 0, w, t), (0, h - t, w, t), (0, 0, t, h), (w - t, 0, t, h)] {
+        gl.scissor(x, y, sw, sh);
+        gl.clear(glow::COLOR_BUFFER_BIT);
+    }
+    gl.disable(glow::SCISSOR_TEST);
 }
 
 /// Compile the shaders and create the vertex array and the (empty) desktop texture.
