@@ -109,7 +109,8 @@ In order. Each item ends with its live cases, then README and STATUS.
    - Desktop size: one remote monitor per local screen (the multi-monitor layout, without a fullscreen window), unless `/w` and `/h` are given. Remote coordinates then start left of or above 0,0.
    - The program starts once per session: the server reports the desktop ready again after the monitor layout, and that started a second copy.
    - Windows 11 Notepad reopens its previous windows on start (its own session restore), which looks like an old session coming back.
-   - Under investigation: once, a remote window took every click and focus couldn't go back to any Notepad. Suspect: Windows' full-screen topmost layered overlay (WS_POPUP, ex 0x80088, desktop-sized), normally gone within a moment, staying.
+   - Mouse input counts from the remote desktop's corner, window orders from the primary monitor's: input points are window points minus the desktop's origin (−640 with a screen left of the primary).
+   - Windows 11's Snap Layouts bar (a transparent topmost WS_POPUP, ex 0x80088, across the top 360 px of the primary monitor) appears when a drag starts and, without Explorer in a RemoteApp session, can stay. Remotely it takes clicks on title bars under it (focus seemed stuck); locally it shows black until layered windows get alpha. Server-side workaround: turn off "Show snap layouts when I drag a window to the top of my screen" (`EnableSnapBar` = 0) for the user.
    - Left: alpha for layered popups (black corners), ending when the last window closes, scaled screens (remote pixels show as logical pixels), live cases.
 2. **Files by drag and drop** (M4 clipboard), in both directions, through the file clipboard we already have.
 3. **The rest of M4**, depending on the hardware at hand:

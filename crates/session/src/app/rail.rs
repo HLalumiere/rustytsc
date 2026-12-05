@@ -234,6 +234,15 @@ pub(crate) struct Rail {
     bounds: Option<(i32, i32, i32, i32)>,
 }
 
+impl Rail {
+    /// The remote desktop's top-left corner in window-order coordinates. Those put the
+    /// primary monitor's corner at 0,0, while mouse input counts from the desktop's
+    /// corner: input points are window points minus this.
+    fn origin(&self) -> (i32, i32) {
+        self.bounds.map_or((0, 0), |b| (b.0, b.1))
+    }
+}
+
 impl App {
     /// The remote desktop's extent (left, top, right, bottom) when it covers several
     /// monitors, for keeping resizes on it.
@@ -308,7 +317,8 @@ impl App {
         let resizing = kind != RAIL_WMSZ_MOVE && self.rail_start_resize(id, kind);
         // For a move, (x, y) is the pointer relative to the window.
         let (px, py) = if kind == RAIL_WMSZ_MOVE { (offset.0 + i32::from(at.0), offset.1 + i32::from(at.1)) } else { (i32::from(at.0), i32::from(at.1)) };
-        self.send(freerdp::InputEvent::MouseButton { button: freerdp::MouseButton::Left, down: false, x: px, y: py });
+        let (ox, oy) = self.rail.as_ref().map_or((0, 0), Rail::origin);
+        self.send(freerdp::InputEvent::MouseButton { button: freerdp::MouseButton::Left, down: false, x: px - ox, y: py - oy });
         if resizing {
             return;
         }
@@ -668,7 +678,8 @@ impl App {
         // Shown unscaled while the sizes differ (a resize not yet applied remotely).
         let dx = if l.anchor.0 { r.size.0 as f64 - l.size.0 as f64 } else { 0.0 };
         let dy = if l.anchor.1 { r.size.1 as f64 - l.size.1 as f64 } else { 0.0 };
-        Some((r.offset.0 + (pos.0 + dx).floor() as i32, r.offset.1 + (pos.1 + dy).floor() as i32))
+        let (ox, oy) = rail.origin();
+        Some((r.offset.0 + (pos.0 + dx).floor() as i32 - ox, r.offset.1 + (pos.1 + dy).floor() as i32 - oy))
     }
 
     /// Keyboard focus moved to `surface` (`None`: away from us): tell the server which
