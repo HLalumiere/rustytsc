@@ -48,6 +48,46 @@ void main() {
     color = vec4(texture(tex, uv).bgr, 1.0);
 }";
 
+// As FRAGMENT, keeping the texture's (straight) alpha, premultiplied as Wayland wants:
+// RemoteApp windows with an alpha channel.
+const FRAGMENT_ALPHA: &str = "#version 300 es
+precision mediump float;
+in vec2 uv;
+uniform sampler2D tex;
+out vec4 color;
+void main() {
+    vec4 c = texture(tex, uv);
+    color = vec4(c.bgr * c.a, c.a);
+}";
+
+// As FRAGMENT, with pure black near the window's edges made transparent: RemoteApp
+// popups such as Windows 11's menus, whose rounded corners and shadow come without
+// alpha (opaque surfaces, a plain rectangle as their shape), so as black. `win` is the
+// window's size in texture pixels (from the texture's corner); `band` how far in from
+// its edges black counts.
+const FRAGMENT_KEY: &str = "#version 300 es
+precision mediump float;
+in vec2 uv;
+uniform sampler2D tex;
+uniform vec2 tex_size;
+uniform vec2 win;
+uniform float band;
+out vec4 color;
+void main() {
+    vec4 c = texture(tex, uv);
+    vec2 p = uv * tex_size;
+    float edge = min(min(p.x, p.y), min(win.x - p.x, win.y - p.y));
+    if (edge < band && max(c.r, max(c.g, c.b)) < 0.04) {
+        color = vec4(0.0);
+    } else {
+        color = vec4(c.bgr, 1.0);
+    }
+}";
+
+/// How far in from a keyed window's edges black turns transparent, in pixels (Windows
+/// 11 menu shadows reach 24 px below and a few px to the sides).
+const KEY_BAND: f32 = 32.0;
+
 // Premultiplied BGRA (Cairo's ARGB32 bytes), blended over what is drawn.
 const FRAGMENT_BLEND: &str = "#version 300 es
 precision mediump float;
@@ -98,6 +138,12 @@ pub struct Gpu {
     compositor: Option<compositor::Compositor>,
     /// Draws a texture blended over the frame (the label).
     blend: glow::Program,
+    /// As `program`, keeping the texture's alpha (premultiplied).
+    with_alpha: glow::Program,
+    alpha_src: Option<glow::UniformLocation>,
+    /// As `program`, black near the edges transparent: src, tex_size, win, band.
+    keyed: glow::Program,
+    key_locs: [Option<glow::UniformLocation>; 4],
     blend_src: Option<glow::UniformLocation>,
     /// RemoteApp title-bar label: its text, texture and size.
     label: Option<(String, glow::Texture, (u32, u32))>,
@@ -119,6 +165,9 @@ pub struct Target {
     outline: Option<[f32; 3]>,
     /// Show the [`Gpu`]'s label over the title bar.
     labelled: bool,
+    /// Draw black near the edges transparent (see `FRAGMENT_KEY`), for an opaque
+    /// picture.
+    keyed: bool,
 }
 
 impl Gpu {
@@ -143,6 +192,10 @@ impl Gpu {
             egl::GREEN_SIZE,
             8,
             egl::BLUE_SIZE,
+            8,
+            // For RemoteApp windows with transparent parts; everything else is drawn
+            // opaque (alpha 1).
+            egl::ALPHA_SIZE,
             8,
             egl::NONE,
         ];
@@ -171,6 +224,22 @@ impl Gpu {
             }
             gl.get_uniform_location(blend, "src")
         };
+        let with_alpha = unsafe { self::program(&gl, VERTEX, FRAGMENT_ALPHA)? };
+        let alpha_src = unsafe {
+            gl.use_program(Some(with_alpha));
+            if let Some(loc) = gl.get_uniform_location(with_alpha, "tex") {
+                gl.uniform_1_i32(Some(&loc), 0);
+            }
+            gl.get_uniform_location(with_alpha, "src")
+        };
+        let keyed = unsafe { self::program(&gl, VERTEX, FRAGMENT_KEY)? };
+        let key_locs = unsafe {
+            gl.use_program(Some(keyed));
+            if let Some(loc) = gl.get_uniform_location(keyed, "tex") {
+                gl.uniform_1_i32(Some(&loc), 0);
+            }
+            ["src", "tex_size", "win", "band"].map(|n| gl.get_uniform_location(keyed, n))
+        };
         Ok(Self {
             egl,
             display,
@@ -186,6 +255,10 @@ impl Gpu {
             compositor: None,
             blend,
             blend_src,
+            with_alpha,
+            alpha_src,
+            keyed,
+            key_locs,
             label: None,
         })
     }
@@ -222,6 +295,7 @@ impl Gpu {
             interval_set: false,
             outline: None,
             labelled: false,
+            keyed: false,
         })
     }
 
@@ -301,7 +375,7 @@ impl Gpu {
     /// names (right, bottom); the rest is filled with a plain colour. (Its surface may be
     /// larger than the window: only the window's part is drawn.)
     pub fn draw_window_unscaled(&mut self, target: &mut Target, window: u64, size: (u32, u32), out: (u32, u32), anchor: (bool, bool)) -> Result<(), String> {
-        let Some((_, (dw, dh))) = self.window_texture(window) else { return Ok(()) };
+        let Some((_, (dw, dh), _)) = self.window_texture(window) else { return Ok(()) };
         let src = Rect { x: 0, y: 0, width: size.0.min(dw) as i32, height: size.1.min(dh) as i32 };
         self.draw_from(target, Some(window), src, out, Some(anchor))
     }
@@ -401,12 +475,12 @@ impl Gpu {
     }
 
     fn draw_from(&mut self, target: &mut Target, window: Option<u64>, src: Rect, out: (u32, u32), unscaled: Option<(bool, bool)>) -> Result<(), String> {
-        let (texture, (dw, dh)) = match window {
+        let (texture, (dw, dh), alpha) = match window {
             Some(w) => match self.window_texture(w) {
                 Some(t) => t,
                 None => return Ok(()),
             },
-            None => (self.texture, self.size),
+            None => (self.texture, self.size, false),
         };
         if dw == 0 || dh == 0 {
             return Ok(());
@@ -458,13 +532,26 @@ impl Gpu {
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             if unscaled.is_some() {
                 gl.viewport(0, 0, out.0 as i32, out.1 as i32);
-                gl.clear_color(0.0, 0.0, 0.0, 1.0);
+                gl.clear_color(0.0, 0.0, 0.0, if alpha || target.keyed { 0.0 } else { 1.0 });
                 gl.clear(glow::COLOR_BUFFER_BIT);
             }
             gl.viewport(place.0, place.1, place.2, place.3);
-            gl.use_program(Some(self.program));
+            let keyed = target.keyed && !alpha && window.is_some();
+            let (program, src_loc) = if alpha {
+                (self.with_alpha, &self.alpha_src)
+            } else if keyed {
+                (self.keyed, &self.key_locs[0])
+            } else {
+                (self.program, &self.src_loc)
+            };
+            gl.use_program(Some(program));
+            if keyed {
+                gl.uniform_2_f32(self.key_locs[1].as_ref(), dw as f32, dh as f32);
+                gl.uniform_2_f32(self.key_locs[2].as_ref(), (src.x + src.width) as f32, (src.y + src.height) as f32);
+                gl.uniform_1_f32(self.key_locs[3].as_ref(), KEY_BAND);
+            }
             gl.uniform_4_f32(
-                self.src_loc.as_ref(),
+                src_loc.as_ref(),
                 src.x as f32 / dw as f32,
                 src.y as f32 / dh as f32,
                 w as f32 / dw as f32,
@@ -489,6 +576,12 @@ impl Target {
     /// picture from now on.
     pub fn set_labelled(&mut self, on: bool) {
         self.labelled = on;
+    }
+
+    /// Draw pure black near the edges of an opaque picture transparent from now on:
+    /// the corners and shadow of Windows 11's menus, which arrive without alpha.
+    pub fn set_keyed(&mut self, on: bool) {
+        self.keyed = on;
     }
 
     /// The EGL surface size the last frame was drawn at.

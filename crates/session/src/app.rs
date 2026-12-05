@@ -1327,6 +1327,9 @@ impl PointerHandler for App {
                         if down {
                             self.rail_press(&e.surface);
                         }
+                        if self.rail.is_some() && crate::flags::debug("rail") {
+                            eprintln!("rail: button {button:?} {} at {x},{y}", if down { "down" } else { "up" });
+                        }
                         self.send(InputEvent::MouseButton { button, down, x, y });
                     }
                 }
@@ -1529,7 +1532,7 @@ fn describe_frame(frame: &freerdp::GfxFrame) -> String {
         .iter()
         .map(|op| match op {
             O::Reset { width, height } => format!("reset {width}x{height}"),
-            O::Create { id, width, height } => format!("create #{id} {width}x{height}"),
+            O::Create { id, width, height, alpha } => format!("create #{id} {width}x{height}{}", if *alpha { " argb" } else { "" }),
             O::Delete { id } => format!("delete #{id}"),
             O::Map { id, x, y, .. } => format!("map #{id} at {x},{y}"),
             O::MapWindow { id, window, width, height, .. } => format!("map #{id} to window {window:x} ({width}x{height})"),
@@ -1541,7 +1544,11 @@ fn describe_frame(frame: &freerdp::GfxFrame) -> String {
                 let p = |k: usize| mean(&yuv[k * plane..(k + 1) * plane], 0, 1);
                 format!("yuv #{id} {} yuv~{},{},{}{}", r(rect), p(0), p(1), p(2), if uniform(yuv, 3) { " uniform" } else { "" })
             }
-            O::Fill { id, rects, bgr } => format!("fill #{id} {} rect(s) rgb {},{},{}", rects.len(), bgr[2], bgr[1], bgr[0]),
+            O::Fill { id, rects, bgra } => {
+                let alpha = if bgra[3] == 255 { String::new() } else { format!(" alpha {}", bgra[3]) };
+                format!("fill #{id} {} rect(s) rgb {},{},{}{alpha}", rects.len(), bgra[2], bgra[1], bgra[0])
+            }
+            O::UploadAlpha { id, rect, .. } => format!("alpha #{id} {}x{} at {},{}", rect.width, rect.height, rect.x, rect.y),
             O::Copy { src, dst, to, .. } => format!("copy #{src}->#{dst} x{}", to.len()),
             O::ToCache { id, slot, .. } => format!("to-cache #{id} slot {slot}"),
             O::FromCache { slot, id, to, .. } => format!("from-cache slot {slot} -> #{id} x{}", to.len()),
@@ -1586,9 +1593,9 @@ mod tests {
         let r = Rect { x: 0, y: 0, width: 10, height: 20 };
         let frame = freerdp::GfxFrame {
             ops: vec![
-                O::Create { id: 1, width: 100, height: 100 },
+                O::Create { id: 1, width: 100, height: 100, alpha: false },
                 O::Upload { id: 1, rect: r, bgra: vec![] },
-                O::Fill { id: 1, rects: vec![r, r], bgr: [0; 3] },
+                O::Fill { id: 1, rects: vec![r, r], bgra: [0, 0, 0, 255] },
                 O::Copy { src: 1, dst: 1, rect: r, to: vec![(0, 0); 3] },
                 O::FromCache { slot: 0, id: 1, width: 5, height: 4, to: vec![(0, 0)] },
             ],
@@ -1611,7 +1618,7 @@ mod tests {
         assert_eq!(drawn_area(&frame(picture), n as u64), n as u64);
         // On a desktop twice as large it's a quarter of it: counted, plain or not.
         assert_eq!(drawn_area(&frame(red), 4 * n as u64), n as u64);
-        let fill = freerdp::GfxFrame { ops: vec![O::Fill { id: 0, rects: vec![r], bgr: [0; 3] }], frame_id: None };
+        let fill = freerdp::GfxFrame { ops: vec![O::Fill { id: 0, rects: vec![r], bgra: [0, 0, 0, 255] }], frame_id: None };
         assert_eq!(drawn_area(&fill, n as u64), 0);
         assert!(uniform(&[1, 2, 3, 255].repeat(500), 4));
         assert!(!uniform(&[[1u8, 2, 3, 255].repeat(500), [9, 9, 9, 255].repeat(500)].concat(), 4));
@@ -1628,7 +1635,7 @@ mod tests {
         let frame = freerdp::GfxFrame {
             ops: vec![
                 O::Reset { width: 1920, height: 1080 },
-                O::Fill { id: 1, rects: vec![r], bgr: [255, 0, 0] },
+                O::Fill { id: 1, rects: vec![r], bgra: [255, 0, 0, 255] },
                 O::Upload { id: 1, rect: r, bgra: red },
                 O::UploadYuv { id: 1, rect: r, yuv, filter: false },
             ],

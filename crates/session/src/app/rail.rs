@@ -159,6 +159,17 @@ pub(crate) struct Local {
     maximizing: bool,
     /// It has drawn once (its Wayland window is mapped).
     mapped: bool,
+    /// A popup's parts cut off where it leaves its parent window (left, top, right,
+    /// bottom), as shown: WSLg grows the parent to hold them, white where they are
+    /// transparent (menus' shadow edges).
+    crop: (u32, u32, u32, u32),
+    /// The crop the viewport has.
+    shown_crop: (u32, u32, u32, u32),
+    /// A popup placed (or new) since its parent last drew: a subsurface's position
+    /// takes effect with its parent's commit, so the parent draws first (a new one
+    /// shown before would show at the parent's corner, over its title bar, and take
+    /// the pointer there).
+    placed: bool,
     /// Maximized as the compositor last said.
     maximized: bool,
 }
@@ -276,6 +287,22 @@ fn resize_area(monitors: &[(i32, i32, i32, i32)], kind: u16, w: (i32, i32, i32, 
             return a;
         }
     }
+}
+
+/// A toplevel a popup can go on: its id, remote position, surface and local size.
+type ParentTop = (u32, (i32, i32), WlSurface, (u32, u32));
+
+/// What to cut off a popup of `size` at `at` in its parent of `parent` (left, top,
+/// right, bottom) so that it stays inside; never all of it.
+fn popup_crop(at: (i32, i32), size: (u32, u32), parent: (u32, u32)) -> (u32, u32, u32, u32) {
+    let cut = |from: i32, len: u32, room: u32| -> (u32, u32) {
+        let lead = (-from).max(0) as u32;
+        let trail = (from + len as i32 - room as i32).max(0) as u32;
+        if lead + trail >= len { (0, 0) } else { (lead, trail) }
+    };
+    let (l, r) = cut(at.0, size.0, parent.0);
+    let (t, b) = cut(at.1, size.1, parent.1);
+    (l, t, r, b)
 }
 
 /// The rectangle to send for a window of `size` placed at `at`, with its invisible
@@ -722,17 +749,17 @@ impl App {
             });
             // The toplevel a popup goes on: its owner's, else the focused window's, else
             // any toplevel; with its remote position and surface.
-            let top = |k: u32| -> Option<(u32, (i32, i32), WlSurface)> {
+            let top = |k: u32| -> Option<ParentTop> {
                 let w = rail.windows.get(&k)?;
                 match &w.local {
-                    Some(l @ Local { role: Role::Toplevel(_), .. }) if k != id => Some((k, w.offset, l.surface().clone())),
+                    Some(l @ Local { role: Role::Toplevel(_), .. }) if k != id => Some((k, w.offset, l.surface().clone(), l.size)),
                     _ => None,
                 }
             };
             let any_top = rail.windows.keys().copied().find_map(top);
             let parent = top(owner).or_else(|| rail.focused.and_then(top)).or(any_top);
             let popup = is_popup && parent.is_some() && subcompositor.is_some();
-            let parent_at = parent.as_ref().map(|(k, o, _)| (*k, *o));
+            let parent_at = parent.as_ref().map(|(k, o, _, ps)| (*k, *o, *ps));
             let entry = rail.windows.get_mut(&id).expect("present");
             if !visible || current.is_some_and(|p| p.is_some() != popup) {
                 // Hidden, or changed kind (a popup becoming a dialog): starts over.
@@ -744,10 +771,9 @@ impl App {
             match entry.local.as_mut() {
                 None => {
                     let role = match (popup, parent, subcompositor.as_ref()) {
-                        (true, Some((p, poff, parent_surface)), Some(sc)) => {
+                        (true, Some((p, _, parent_surface, _)), Some(sc)) => {
                             let (sub, surface) = sc.create_subsurface(parent_surface, qh);
                             sub.set_desync();
-                            sub.set_position(offset.0 - poff.0, offset.1 - poff.1);
                             Role::Popup { surface, sub, parent: p }
                         }
                         _ => {
@@ -775,7 +801,8 @@ impl App {
                         v
                     });
                     let configured = matches!(role, Role::Popup { .. });
-                    entry.local = Some(Local { gl: None, viewport, role, size, configured, frame_pending: false, dirty: true, resize: None, anchor: (false, false), awaiting_size: false, sent: None, sent_at: None, sent_size: None, show: 0, place_tries: 0, shown: size, unmaximizing: false, maximizing: false, maximized: false, mapped: false });
+                    let placed = configured;
+                    entry.local = Some(Local { gl: None, viewport, role, size, configured, frame_pending: false, dirty: true, resize: None, anchor: (false, false), awaiting_size: false, sent: None, sent_at: None, sent_size: None, show: 0, place_tries: 0, shown: size, unmaximizing: false, maximizing: false, maximized: false, mapped: false, crop: (0, 0, 0, 0), shown_crop: (0, 0, 0, 0), placed });
                     rail.shown_once = true;
                 }
                 Some(l) => {
@@ -825,11 +852,15 @@ impl App {
                 l.dirty = true;
 
             }
-            if let (Role::Popup { sub, .. }, Some(Some(p))) = (&l.role, current) {
-                // Placed again relative to its parent (applies with the parent's next
-                // commit).
-                if let Some(poff) = parent_at.filter(|(k, _)| *k == p).map(|(_, o)| o) {
-                    sub.set_position(offset.0 - poff.0, offset.1 - poff.1);
+            if let Role::Popup { sub, parent: p, .. } = &l.role {
+                // Placed relative to its parent (applies with the parent's next commit),
+                // cut to it.
+                if let Some((_, poff, psize)) = parent_at.filter(|(k, ..)| k == p) {
+                    let at = (offset.0 - poff.0, offset.1 - poff.1);
+                    l.crop = popup_crop(at, size, psize);
+                    sub.set_position(at.0 + l.crop.0 as i32, at.1 + l.crop.1 as i32);
+                    l.dirty = true;
+                    l.placed = true;
                 }
             }
         }
@@ -860,6 +891,10 @@ impl App {
             None => host.clone(),
         });
         let mut drew = false;
+        // Parents of popups placed since they last drew: redrawn below (committing).
+        let mut recommit = Vec::new();
+        // Toplevels drawn (committed) here: their placed popups can draw now.
+        let mut committed = Vec::new();
         for (id, r) in rail.windows.iter_mut() {
             let Some(l) = r.local.as_mut() else { continue };
             // Nothing to draw before the server maps a surface to it; a frame callback
@@ -871,7 +906,26 @@ impl App {
             if !l.configured || l.frame_pending || !l.dirty || !(has_picture || blank) {
                 continue;
             }
-            let out = (l.size.0.max(1), l.size.1.max(1));
+            if let (Role::Popup { parent, .. }, true) = (&l.role, l.placed) {
+                recommit.push(*parent);
+                continue;
+            }
+            // Each time a menu opens, Windows paints it black for a frame before its
+            // picture: those frames are skipped (the last picture stays).
+            if matches!(l.role, Role::Popup { .. }) && g.window_black(u64::from(*id), r.size) {
+                if crate::flags::debug("rail") {
+                    eprintln!("rail: popup {id} still black, held");
+                }
+                continue;
+            }
+            if crate::flags::debug("rail") {
+                let kind = if matches!(l.role, Role::Popup { .. }) { "popup" } else { "window" };
+                eprintln!("rail: {kind} {id} drawn at {:?}, crop {:?}", l.size, l.crop);
+            }
+            // A cropped popup's surface is only the part shown, drawn from the crop's
+            // corner (a viewport source crop on a subsurface brought WSLg down).
+            let (cl, ct, cr, cb) = l.crop;
+            let out = (l.size.0.saturating_sub(cl + cr).max(1), l.size.1.saturating_sub(ct + cb).max(1));
             if l.gl.is_none() {
                 match g.target(l.surface(), out.0, out.1) {
                     Ok(mut t) => {
@@ -880,6 +934,9 @@ impl App {
                         if matches!(l.role, Role::Toplevel(_)) {
                             t.set_outline(Some(crate::ui::ACCENT));
                             t.set_labelled(true);
+                        } else {
+                            // Menus' rounded corners and shadow come as black.
+                            t.set_keyed(true);
                         }
                         l.gl = Some(t)
                     }
@@ -892,11 +949,12 @@ impl App {
             }
             // The shown size changes with the picture drawn at it (committed by the swap
             // below): committed before, the old picture would show stretched.
-            if l.shown != l.size {
+            if l.shown != l.size || l.shown_crop != l.crop {
                 if let Some(v) = &l.viewport {
-                    v.set_destination(l.size.0 as i32, l.size.1 as i32);
+                    v.set_destination(out.0 as i32, out.1 as i32);
                 }
                 l.shown = l.size;
+                l.shown_crop = l.crop;
             }
             let surface = l.surface().clone();
             let Some(t) = l.gl.as_mut() else { continue };
@@ -908,7 +966,7 @@ impl App {
             } else if l.resize.is_some() || r.size != l.size {
                 g.draw_window_unscaled(t, u64::from(*id), r.size, out, l.anchor)
             } else {
-                g.draw_window(t, u64::from(*id), Rect { x: 0, y: 0, width: out.0 as i32, height: out.1 as i32 }, out)
+                g.draw_window(t, u64::from(*id), Rect { x: cl as i32, y: ct as i32, width: out.0 as i32, height: out.1 as i32 }, out)
             };
             match drawn {
                 Ok(()) => {
@@ -922,12 +980,49 @@ impl App {
                         }
                     }
                     l.mapped = true;
+                    if matches!(l.role, Role::Toplevel(_)) {
+                        committed.push(*id);
+                    }
                 }
                 Err(e) => eprintln!("remoteapp: {e}"),
             }
         }
         if drew && !self.pending_acks.is_empty() {
             self.flush_acks();
+        }
+        // A popup shows (where placed) only once its parent commits: redraw the parent
+        // (a bare commit could apply a configure the old buffer doesn't fit), then the
+        // popup.
+        let mut again = false;
+        if let Some(rail) = self.rail.as_mut() {
+            for r in rail.windows.values_mut() {
+                if let Some(l) = r.local.as_mut() {
+                    if let (Role::Popup { parent, .. }, true) = (&l.role, l.placed) {
+                        if committed.contains(parent) {
+                            l.placed = false;
+                            l.dirty = true;
+                            again = true;
+                        }
+                    }
+                }
+            }
+            recommit.retain(|p| !committed.contains(p));
+            recommit.sort_unstable();
+            recommit.dedup();
+            for p in recommit {
+                if let Some(l) = rail.windows.get_mut(&p).and_then(|r| r.local.as_mut()) {
+                    // Again now only if it was waiting on nothing (and only once: one
+                    // that still doesn't draw goes with its next frame).
+                    again |= !l.frame_pending && !l.dirty;
+                    l.dirty = true;
+                    if crate::flags::debug("rail") {
+                        eprintln!("rail: parent {p} to commit (frame pending: {}, configured: {})", l.frame_pending, l.configured);
+                    }
+                }
+            }
+        }
+        if again {
+            self.rail_present(qh);
         }
     }
 
@@ -938,6 +1033,9 @@ impl App {
         for r in rail.windows.values_mut() {
             if let Some(l) = r.local.as_mut().filter(|l| l.surface() == surface) {
                 l.frame_pending = false;
+                if crate::flags::debug("rail") && matches!(l.role, Role::Popup { .. }) {
+                    eprintln!("rail: popup frame done");
+                }
                 return true;
             }
         }
@@ -1077,6 +1175,8 @@ impl App {
         // Shown unscaled while the sizes differ (a resize not yet applied remotely).
         let dx = if l.anchor.0 { r.size.0 as f64 - l.size.0 as f64 } else { 0.0 };
         let dy = if l.anchor.1 { r.size.1 as f64 - l.size.1 as f64 } else { 0.0 };
+        // A cropped popup's surface starts at the crop.
+        let (dx, dy) = (dx + f64::from(l.crop.0), dy + f64::from(l.crop.1));
         let (ox, oy) = rail.origin();
         Some((r.offset.0 + (pos.0 + dx).floor() as i32 - ox, r.offset.1 + (pos.1 + dy).floor() as i32 - oy))
     }
@@ -1144,6 +1244,15 @@ mod tests {
         // A window on the short screen may grow right across the taller ones (they
         // cover its height), but not above or below it.
         assert_eq!(resize_area(&mons, 8, (-600, 300, -100, 800)), (-640, 200, 5120, 1000));
+    }
+
+    #[test]
+    fn popups_are_cut_to_their_parent() {
+        assert_eq!(popup_crop((-9, 76), (252, 460), (1200, 672)), (9, 0, 0, 0));
+        assert_eq!(popup_crop((10, 10), (100, 100), (1200, 672)), (0, 0, 0, 0));
+        assert_eq!(popup_crop((1150, 600), (100, 100), (1200, 672)), (0, 0, 50, 28));
+        // Entirely outside: shown whole rather than not at all.
+        assert_eq!(popup_crop((-200, 0), (100, 100), (1200, 672)), (0, 0, 0, 0));
     }
 
     #[test]

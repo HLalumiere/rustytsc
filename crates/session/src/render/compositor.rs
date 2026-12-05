@@ -28,6 +28,8 @@ struct Surface {
     /// has drawn into it since it was created.
     mapped_at: u64,
     painted: bool,
+    /// ARGB: its alpha counts (else it is opaque, whatever the bytes say).
+    alpha: bool,
 }
 
 /// A surface's place on the desktop: its top-left `width`×`height` at (`x`, `y`),
@@ -93,6 +95,25 @@ void main() {
     color = vec4(b, g, r, 255.0) / 255.0;
 }";
 
+/// Writes alpha only (with the colour mask), from a single-channel texture holding
+/// the values of the rectangle drawn.
+const ALPHA_FRAGMENT: &str = "#version 300 es
+precision mediump float;
+uniform sampler2D atex;
+uniform ivec2 origin;
+out vec4 color;
+void main() {
+    color = vec4(0.0, 0.0, 0.0, texelFetch(atex, ivec2(gl_FragCoord.xy) - origin, 0).r);
+}";
+
+/// The alpha pass: its program and a scratch texture for the values.
+struct AlphaPass {
+    program: glow::Program,
+    origin: Option<glow::UniformLocation>,
+    values: glow::Texture,
+    size: (u32, u32),
+}
+
 /// The YUV pass: its program and three single-channel scratch textures for the planes.
 struct Yuv {
     program: glow::Program,
@@ -106,6 +127,7 @@ struct Yuv {
 /// Surfaces, cache slots and the framebuffers used to blit between them.
 pub struct Compositor {
     yuv: Option<Yuv>,
+    alpha: Option<AlphaPass>,
     surfaces: HashMap<u16, Surface>,
     cache: HashMap<u16, Slot>,
     /// Scratch framebuffers: textures are attached as needed.
@@ -135,7 +157,7 @@ unsafe fn texture(gl: &glow::Context, w: u32, h: u32) -> Result<glow::Texture, S
 
 impl Compositor {
     pub(super) unsafe fn new(gl: &glow::Context) -> Result<Self, String> {
-        Ok(Self { surfaces: HashMap::new(), cache: HashMap::new(), read: gl.create_framebuffer()?, draw: gl.create_framebuffer()?, temp: None, yuv: None, mappings: 0 })
+        Ok(Self { surfaces: HashMap::new(), cache: HashMap::new(), read: gl.create_framebuffer()?, draw: gl.create_framebuffer()?, temp: None, yuv: None, alpha: None, mappings: 0 })
     }
 
     /// Free every GL object.
@@ -148,6 +170,10 @@ impl Compositor {
         }
         if let Some((t, _)) = self.temp.take() {
             gl.delete_texture(t);
+        }
+        if let Some(a) = self.alpha.take() {
+            gl.delete_program(a.program);
+            gl.delete_texture(a.values);
         }
         if let Some(y) = self.yuv.take() {
             gl.delete_program(y.program);
@@ -242,6 +268,44 @@ impl Compositor {
         Ok(())
     }
 
+    /// Replace the alpha of `r` of `dst` with `alpha` (`r`'s values, rows packed).
+    unsafe fn draw_alpha(&mut self, gl: &glow::Context, vao: glow::VertexArray, dst: glow::Texture, r: Rect, alpha: &[u8]) -> Result<(), String> {
+        let (w, h) = (r.width as u32, r.height as u32);
+        if self.alpha.is_none() {
+            let program = super::program(gl, YUV_VERTEX, ALPHA_FRAGMENT)?;
+            gl.use_program(Some(program));
+            if let Some(loc) = gl.get_uniform_location(program, "atex") {
+                gl.uniform_1_i32(Some(&loc), 0);
+            }
+            let origin = gl.get_uniform_location(program, "origin");
+            self.alpha = Some(AlphaPass { program, origin, values: gl.create_texture()?, size: (0, 0) });
+        }
+        let a = self.alpha.as_mut().expect("just set");
+        gl.bind_texture(glow::TEXTURE_2D, Some(a.values));
+        if a.size.0 < w || a.size.1 < h {
+            let size = (w.max(a.size.0).max(256), h.max(a.size.1).max(256));
+            gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::R8 as i32, size.0 as i32, size.1 as i32, 0, glow::RED, glow::UNSIGNED_BYTE, None);
+            for (p, v) in [(glow::TEXTURE_MIN_FILTER, glow::NEAREST), (glow::TEXTURE_MAG_FILTER, glow::NEAREST)] {
+                gl.tex_parameter_i32(glow::TEXTURE_2D, p, v as i32);
+            }
+            a.size = size;
+        }
+        gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+        gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
+        gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, w as i32, h as i32, glow::RED, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(alpha));
+        gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+        let (program, origin) = (a.program, a.origin);
+        self.bind_draw(gl, dst);
+        gl.viewport(r.x, r.y, r.width, r.height);
+        gl.use_program(Some(program));
+        gl.uniform_2_i32(origin.as_ref(), r.x, r.y);
+        gl.color_mask(false, false, false, true);
+        gl.bind_vertex_array(Some(vao));
+        gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+        gl.color_mask(true, true, true, true);
+        Ok(())
+    }
+
     /// Copy `r` of `src` to (`x`, `y`) of `dst`, 1:1.
     unsafe fn blit(&self, gl: &glow::Context, src: glow::Texture, r: Rect, dst: glow::Texture, x: i32, y: i32) {
         self.bind_read(gl, src);
@@ -252,14 +316,38 @@ impl Compositor {
 
 impl Gpu {
     /// RemoteApp: the texture and size of the surface that shows remote window
-    /// `window`, if one is mapped to it.
-    pub(super) fn window_texture(&self, window: u64) -> Option<(glow::Texture, (u32, u32))> {
+    /// `window`, if one is mapped to it, and whether its alpha counts.
+    pub(super) fn window_texture(&self, window: u64) -> Option<(glow::Texture, (u32, u32), bool)> {
         let c = self.compositor.as_ref()?;
         // When a window changes size, Windows maps a new surface to it before drawing into
         // it, and the old one may stay mapped a while: the newest drawn-into one shows.
         let mapped = || c.surfaces.values().filter(|s| s.window == Some(window));
         let s = mapped().filter(|s| s.painted).max_by_key(|s| s.mapped_at).or_else(|| mapped().max_by_key(|s| s.mapped_at))?;
-        Some((s.tex, s.size))
+        Some((s.tex, s.size, s.alpha))
+    }
+
+    /// RemoteApp: whether remote window `window` (of `size`) is pure black, judged at
+    /// its middle and four points around it. Windows fills a menu's surface black from
+    /// its cache each time the menu opens, its picture coming a frame later.
+    pub fn window_black(&mut self, window: u64, size: (u32, u32)) -> bool {
+        let Some((tex, (w, h), _)) = self.window_texture(window) else { return true };
+        if self.make_current().is_err() {
+            return false;
+        }
+        let Some(c) = self.compositor.as_ref() else { return false };
+        let (w, h) = (size.0.min(w) as i32, size.1.min(h) as i32);
+        let points = [(w / 2, h / 2), (w / 4, h / 4), (3 * w / 4, h / 4), (w / 4, 3 * h / 4), (3 * w / 4, 3 * h / 4)];
+        let mut black = true;
+        unsafe {
+            c.bind_read(&self.gl, tex);
+            for (x, y) in points {
+                let mut px = [0u8; 4];
+                self.gl.read_pixels(x, y, 1, 1, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(&mut px));
+                black &= px[..3].iter().all(|&v| v < 10);
+            }
+            self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        }
+        black
     }
 
     /// Run one frame of graphics-pipeline ops and composite what changed into the
@@ -277,7 +365,7 @@ impl Gpu {
             for op in &frame.ops {
                 // A surface drawn into: a window's newer surface shows from then on.
                 let written = match op {
-                    GfxOp::Upload { id, .. } | GfxOp::UploadYuv { id, .. } | GfxOp::Fill { id, .. } | GfxOp::FromCache { id, .. } => Some(*id),
+                    GfxOp::Upload { id, .. } | GfxOp::UploadYuv { id, .. } | GfxOp::UploadAlpha { id, .. } | GfxOp::Fill { id, .. } | GfxOp::FromCache { id, .. } => Some(*id),
                     GfxOp::Copy { dst, .. } => Some(*dst),
                     _ => None,
                 };
@@ -300,10 +388,10 @@ impl Gpu {
                         }
                         desktop_damage.push(Rect { x: 0, y: 0, width: *width as i32, height: *height as i32 });
                     }
-                    GfxOp::Create { id, width, height } => {
+                    GfxOp::Create { id, width, height, alpha } => {
                         let tex = texture(gl, *width, *height)?;
                         c.clear(gl, tex, [0xFF; 4]);
-                        if let Some(old) = c.surfaces.insert(*id, Surface { tex, size: (*width, *height), map: None, damage: Vec::new(), window: None, mapped_at: 0, painted: false }) {
+                        if let Some(old) = c.surfaces.insert(*id, Surface { tex, size: (*width, *height), map: None, damage: Vec::new(), window: None, mapped_at: 0, painted: false, alpha: *alpha }) {
                             gl.delete_texture(old.tex);
                         }
                     }
@@ -325,6 +413,14 @@ impl Gpu {
                         // fills over several frames: it starts as the window's current
                         // picture, not blank (a flash otherwise).
                         let current = c.surfaces.iter().filter(|(k, s)| *k != id && s.window == Some(*window)).max_by_key(|(_, s)| s.mapped_at).map(|(_, s)| (s.tex, s.size));
+                        // Not yet drawn into: black (transparent with alpha), not GDI's
+                        // white, for what Windows leaves unpainted (menus' shadow edges)
+                        // and so that an unpainted menu is held back (see `window_black`).
+                        if let Some(s) = c.surfaces.get(id).filter(|s| !s.painted) {
+                            let tex = s.tex;
+                            let a = if s.alpha { 0 } else { 0xFF };
+                            c.clear(gl, tex, [0, 0, 0, a]);
+                        }
                         if let (Some((from, fsize)), Some(s)) = (current, c.surfaces.get(id)) {
                             let r = Rect { x: 0, y: 0, width: fsize.0.min(s.size.0) as i32, height: fsize.1.min(s.size.1) as i32 };
                             if r.width > 0 && r.height > 0 {
@@ -362,13 +458,25 @@ impl Gpu {
                             s.damage.push(r);
                         }
                     }
-                    GfxOp::Fill { id, rects, bgr } => {
+                    GfxOp::UploadAlpha { id, rect, alpha } => {
+                        let Some(s) = c.surfaces.get(id) else { continue };
+                        let r = clip_rect(*rect, s.size.0, s.size.1);
+                        if r != *rect || r.width == 0 || r.height == 0 || alpha.len() != r.width as usize * r.height as usize {
+                            continue;
+                        }
+                        let tex = s.tex;
+                        c.draw_alpha(gl, self.vao, tex, r, alpha)?;
+                        if let Some(s) = c.surfaces.get_mut(id) {
+                            s.damage.push(r);
+                        }
+                    }
+                    GfxOp::Fill { id, rects, bgra } => {
                         let Some(s) = c.surfaces.get(id) else { continue };
                         let (tex, size) = (s.tex, s.size);
                         c.bind_draw(gl, tex);
                         gl.enable(glow::SCISSOR_TEST);
                         let f = |v: u8| f32::from(v) / 255.0;
-                        gl.clear_color(f(bgr[0]), f(bgr[1]), f(bgr[2]), 1.0);
+                        gl.clear_color(f(bgra[0]), f(bgra[1]), f(bgra[2]), f(bgra[3]));
                         let mut done = Vec::new();
                         for r in rects {
                             let r = clip_rect(*r, size.0, size.1);

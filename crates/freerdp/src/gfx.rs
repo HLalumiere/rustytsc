@@ -50,7 +50,8 @@ pub enum GfxOp {
     /// The desktop is now `width`×`height`; every surface is filled white (as GDI does).
     Reset { width: u32, height: u32 },
     /// A new surface (white), `width`×`height` (rounded up to 16, as GDI does).
-    Create { id: u16, width: u32, height: u32 },
+    /// `alpha`: its pixels have an alpha channel (ARGB; RemoteApp's layered windows).
+    Create { id: u16, width: u32, height: u32, alpha: bool },
     Delete { id: u16 },
     /// Show the surface's top-left `width`×`height` at (`x`, `y`) on the desktop, scaled
     /// to `target` (the same size unless the server asked for scaling).
@@ -64,8 +65,11 @@ pub enum GfxOp {
     /// the other, rows packed; the GPU converts them (FreeRDP's YUV to RGB formula).
     /// `filter`: undo AVC444's chroma averaging as FreeRDP does (not for AVC420).
     UploadYuv { id: u16, rect: Rect, yuv: Vec<u8>, filter: bool },
-    /// Fill `rects` with one colour (B, G, R).
-    Fill { id: u16, rects: Vec<Rect>, bgr: [u8; 3] },
+    /// Fill `rects` with one colour (B, G, R, A; A is 255 on surfaces without alpha).
+    Fill { id: u16, rects: Vec<Rect>, bgra: [u8; 4] },
+    /// New alpha only: `alpha` holds `rect.width`×`rect.height` values, rows packed;
+    /// colours stay.
+    UploadAlpha { id: u16, rect: Rect, alpha: Vec<u8> },
     /// Copy `rect` of surface `src` to each point of surface `dst` (may be the same).
     Copy { src: u16, dst: u16, rect: Rect, to: Vec<(i32, i32)> },
     /// Keep `rect` of surface `id` in cache slot `slot`.
@@ -80,6 +84,7 @@ impl GfxOp {
     pub fn bytes(&self) -> usize {
         match self {
             Self::Upload { bgra, .. } => bgra.len(),
+            Self::UploadAlpha { alpha, .. } => alpha.len(),
             Self::UploadYuv { yuv, .. } => yuv.len(),
             _ => 0,
         }
@@ -159,6 +164,8 @@ struct Surface {
     h264: Option<media::H264Decoder>,
     yuv: Vec<u8>,
     progressive: bool,
+    /// ARGB: the alpha channel counts.
+    alpha: bool,
 }
 
 /// A cache slot's contents size, in rdpgfx's cache table.
@@ -421,7 +428,8 @@ unsafe extern "C" fn create_surface(gfx: *mut sys::RdpgfxClientContext, pdu: *co
             return ERROR_NOT_ENOUGH_MEMORY;
         }
         let stride = (w * 4).div_ceil(16) * 16 + 16;
-        let s = Box::new(Surface { id: pdu.surfaceId, width: w, height: h, mapped: (pdu.width.into(), pdu.height.into()), staging: Vec::new(), stride, h264: None, yuv: Vec::new(), progressive: false });
+        let alpha = pdu.pixelFormat == GFX_PIXEL_FORMAT_ARGB_8888;
+        let s = Box::new(Surface { id: pdu.surfaceId, width: w, height: h, mapped: (pdu.width.into(), pdu.height.into()), staging: Vec::new(), stride, h264: None, yuv: Vec::new(), progressive: false, alpha });
         let Some(set) = (*gfx).SetSurfaceData else { return ERROR_INTERNAL_ERROR };
         let raw = Box::into_raw(s);
         let rc = set(gfx, pdu.surfaceId, raw as *mut c_void);
@@ -430,7 +438,7 @@ unsafe extern "C" fn create_surface(gfx: *mut sys::RdpgfxClientContext, pdu: *co
             return rc;
         }
         p.pixels += px;
-        p.ops.push(GfxOp::Create { id: pdu.surfaceId, width: w, height: h });
+        p.ops.push(GfxOp::Create { id: pdu.surfaceId, width: w, height: h, alpha });
         OK
     })
 }
@@ -543,7 +551,8 @@ unsafe extern "C" fn solid_fill(gfx: *mut sys::RdpgfxClientContext, pdu: *const 
             }
         }
         let c = pdu.fillPixel;
-        p.ops.push(GfxOp::Fill { id: pdu.surfaceId, rects: out, bgr: [c.B, c.G, c.R] });
+        let a = if s.alpha { c.XA } else { 0xFF };
+        p.ops.push(GfxOp::Fill { id: pdu.surfaceId, rects: out, bgra: [c.B, c.G, c.R, a] });
         OK
     })
 }
@@ -724,9 +733,22 @@ unsafe extern "C" fn surface_command(gfx: *mut sys::RdpgfxClientContext, cmd: *c
                 }
                 return OK;
             }
-            // The alpha channel only matters for RemoteApp windows (M5): the desktop is
-            // opaque.
-            C::RDPGFX_CODECID_ALPHA => Ok(Vec::new()),
+            // Alpha for an ARGB surface (RemoteApp's layered windows; the desktop is
+            // opaque). Only the alpha changes, on the GPU: the staging buffer may not
+            // hold the current colours.
+            C::RDPGFX_CODECID_ALPHA => {
+                if !s.alpha {
+                    return OK;
+                }
+                let bytes = std::slice::from_raw_parts(data.0, if data.0.is_null() { 0 } else { data.1 as usize });
+                match decode_alpha(bytes, rect.width as usize, rect.height as usize) {
+                    Some(alpha) => {
+                        p.ops.push(GfxOp::UploadAlpha { id, rect, alpha });
+                        return OK;
+                    }
+                    None => Err(ERROR_INVALID_DATA),
+                }
+            }
             _ => Ok(Vec::new()),
         };
         match updated {
@@ -915,6 +937,43 @@ fn bytes_per_pixel(format: u32) -> u32 {
 }
 
 /// A C array as a slice (empty for null or zero).
+/// GFX's pixel format with alpha (rdpgfx.h).
+const GFX_PIXEL_FORMAT_ARGB_8888: u8 = 0x21;
+
+/// The Alpha codec (MS-RDPEGFX 2.2.4.3): the `w`×`h` alpha values `data` holds, raw or
+/// run-length coded (value, count; a count of 255 is followed by a 16-bit one, and
+/// 65535 by a 32-bit one), rows packed. `None` if malformed.
+fn decode_alpha(data: &[u8], w: usize, h: usize) -> Option<Vec<u8>> {
+    let total = w.checked_mul(h)?;
+    let u16_at = |i: usize| data.get(i..i + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    if u16_at(0)? != 0x414C {
+        return None;
+    }
+    let compressed = u16_at(2)?;
+    let mut at = 4;
+    if compressed == 0 {
+        return data.get(at..at + total).map(<[u8]>::to_vec);
+    }
+    let mut out = Vec::with_capacity(total);
+    while out.len() < total {
+        let a = *data.get(at)?;
+        let mut count = u32::from(*data.get(at + 1)?);
+        at += 2;
+        if count >= 0xFF {
+            count = u32::from(u16_at(at)?);
+            at += 2;
+            if count >= 0xFFFF {
+                let b = data.get(at..at + 4)?;
+                count = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                at += 4;
+            }
+        }
+        let n = (count as usize).min(total - out.len());
+        out.resize(out.len() + n, a);
+    }
+    Some(out)
+}
+
 unsafe fn slice<'a, T>(ptr: *const T, len: u16) -> &'a [T] {
     if ptr.is_null() || len == 0 {
         &[]
@@ -973,6 +1032,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn alpha_codec_raw_and_runs() {
+        assert_eq!(decode_alpha(&[0x4C, 0x41, 0, 0, 1, 2, 3, 4], 2, 2), Some(vec![1, 2, 3, 4]));
+        assert_eq!(decode_alpha(&[0x4C, 0x41, 0, 0, 1, 2, 3], 2, 2), None);
+        assert_eq!(decode_alpha(&[0x4D, 0x41, 0, 0, 1, 2, 3, 4], 2, 2), None);
+        // Runs go on across rows; a long run uses the 16-bit count.
+        assert_eq!(decode_alpha(&[0x4C, 0x41, 1, 0, 0, 3, 9, 1], 2, 2), Some(vec![0, 0, 0, 9]));
+        let long = decode_alpha(&[0x4C, 0x41, 1, 0, 7, 0xFF, 0x2C, 0x01], 20, 15).unwrap();
+        assert_eq!((long.len(), long[299]), (300, 7));
+        assert_eq!(decode_alpha(&[0x4C, 0x41, 1, 0, 7, 2], 2, 2), None);
+    }
+
+    #[test]
     fn rectangles_must_lie_inside() {
         assert_eq!(checked(0, 0, 16, 16, 16, 16), Some(Rect { x: 0, y: 0, width: 16, height: 16 }));
         assert_eq!(checked(4, 2, 4, 2, 16, 16), Some(Rect { x: 4, y: 2, width: 0, height: 0 }));
@@ -1002,7 +1073,7 @@ mod tests {
 
     #[test]
     fn uploads_copy_the_rect_out_of_staging() {
-        let mut s = Surface { id: 3, width: 16, height: 16, mapped: (16, 16), staging: Vec::new(), stride: 16 * 4 + 16, h264: None, yuv: Vec::new(), progressive: false };
+        let mut s = Surface { id: 3, width: 16, height: 16, mapped: (16, 16), staging: Vec::new(), stride: 16 * 4 + 16, h264: None, yuv: Vec::new(), progressive: false, alpha: false };
         let stride = s.stride as usize;
         let buf = s.staging();
         buf[stride * 2 + 4 * 4] = 7; // pixel (4, 2), blue
