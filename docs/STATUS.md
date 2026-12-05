@@ -102,6 +102,10 @@ Live dashboard: https://claude.ai/artifact/JcJ2NCDY4DX95hNCzr5acA
 In order. Each item ends with its live cases, then README and STATUS.
 1. **RemoteApp** (M5): one Wayland window per remote application, with FreeRDP's RAIL channel.
    - The test host needs RemoteApp enabled. On Windows Pro this is a registry setting (`fAllowUnlistedRemotePrograms`).
+   - Done: starting the program; one undecorated toplevel per visible remote window, drawn straight from its GFX surface (MapSurfaceToWindow); popups (menus) as subsurfaces of their owner; input mapped through the window's remote offset; moves by the remote title bar done by the compositor (`ALLOWLOCALMOVESIZE`); close; activation.
+   - Activation: a click on a window the server doesn't have active sends ClientActivate first (overlapping remote windows otherwise take the click). Keyboard focus leaving is told to the server 100 ms late, and not at all if it reached another of our windows: a deactivate right before an activate leaves the server with no active window.
+   - Seen once: the first key after a switch, just after a drag, was lost while Windows showed and removed a full-screen layered popup.
+   - Left: resizing (MoveSize kinds 1-8, MinMax), alpha for layered popups (black corners), the session's desktop size, ending when the last window closes, live cases.
 2. **Files by drag and drop** (M4 clipboard), in both directions, through the file clipboard we already have.
 3. **The rest of M4**, depending on the hardware at hand:
    - cameras (rdpecam), USB devices (urbdrc; on WSL through usbipd);

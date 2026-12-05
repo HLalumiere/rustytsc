@@ -241,7 +241,28 @@ impl Gpu {
     /// device pixels; the surface is resized to it first), and swap. The caller
     /// requests the frame callback first, since the swap commits the surface.
     pub fn draw(&mut self, target: &mut Target, src: Rect, out: (u32, u32)) -> Result<(), String> {
-        let (dw, dh) = self.size;
+        self.draw_from(target, None, src, out)
+    }
+
+    /// As [`draw`](Self::draw), from the surface that shows RemoteApp window `window`
+    /// (`src` in surface pixels). Call only once [`has_window`](Self::has_window).
+    pub fn draw_window(&mut self, target: &mut Target, window: u64, src: Rect, out: (u32, u32)) -> Result<(), String> {
+        self.draw_from(target, Some(window), src, out)
+    }
+
+    /// Whether a surface is mapped to RemoteApp window `window` (it has a picture).
+    pub fn has_window(&self, window: u64) -> bool {
+        self.window_texture(window).is_some()
+    }
+
+    fn draw_from(&mut self, target: &mut Target, window: Option<u64>, src: Rect, out: (u32, u32)) -> Result<(), String> {
+        let (texture, (dw, dh)) = match window {
+            Some(w) => match self.window_texture(w) {
+                Some(t) => t,
+                None => return Ok(()),
+            },
+            None => (self.texture, self.size),
+        };
         if dw == 0 || dh == 0 {
             return Ok(());
         }
@@ -264,15 +285,17 @@ impl Gpu {
         let (w, h) = (src.width.max(1) as u32, src.height.max(1) as u32);
         let gl = &self.gl;
         unsafe {
-            gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
+            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
             // Shrinking samples from mipmaps (trilinear), or fine detail such as text
-            // aliases; they are rebuilt when the desktop changed since.
+            // aliases; they are rebuilt when the desktop changed since. (Not for a
+            // RemoteApp window's surface, which shows at its own size.)
             let shrink = out.0 < w || out.1 < h;
-            if shrink && self.mips_stale {
+            let mips = shrink && window.is_none();
+            if mips && self.mips_stale {
                 gl.generate_mipmap(glow::TEXTURE_2D);
                 self.mips_stale = false;
             }
-            let min = if shrink { glow::LINEAR_MIPMAP_LINEAR } else { glow::LINEAR };
+            let min = if mips { glow::LINEAR_MIPMAP_LINEAR } else { glow::LINEAR };
             gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, min as i32);
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             gl.viewport(0, 0, out.0 as i32, out.1 as i32);

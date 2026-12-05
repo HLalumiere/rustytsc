@@ -189,6 +189,10 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
 
+    if let Some(r) = &cfg.remote_app {
+        app.enable_remote_app()?;
+        eprintln!("remoteapp: {}", prompt::clean(r.name.as_deref().unwrap_or(&r.program), false));
+    }
     let fullscreen = opts.fullscreen || (opts.width.is_none() && cfg.display.screen_mode == ScreenMode::Fullscreen);
     let (width, height) = desktop_size(&opts, &cfg, fullscreen, app.output_pixels());
     let mut settings = build_settings(&opts, applied.as_ref(), &cfg, width, height).map_err(|e| format!("settings: {e}"))?;

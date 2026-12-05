@@ -65,6 +65,7 @@ mod frame;
 pub mod multi;
 mod notice;
 mod overlay;
+mod rail;
 mod resize;
 mod caps;
 mod relmouse;
@@ -168,6 +169,8 @@ pub struct App {
     win: Option<Win>,
     /// Fullscreen windows on the other monitors (multi-monitor fullscreen).
     extras: Vec<Win>,
+    /// RemoteApp: one window per remote window, instead of the desktop window.
+    rail: Option<rail::Rail>,
     /// Logical size a window the compositor doesn't size may take: 85% of the screen.
     pub screen_max: Option<(u32, u32)>,
     /// The remote monitor a windowed multi-monitor session shows (`None`: the primary).
@@ -315,6 +318,7 @@ impl App {
             win: None,
             overlay: None,
             extras: Vec::new(),
+            rail: None,
             plan: None,
             screen_max: None,
             shown_monitor: None,
@@ -382,6 +386,16 @@ impl App {
         self.test = testpanel::TestPanel::start(tx);
     }
 
+    /// Show RemoteApp windows instead of the desktop. Needs the GPU (the windows are
+    /// drawn from the graphics pipeline's surfaces).
+    pub fn enable_remote_app(&mut self) -> Result<(), String> {
+        if self.gpu.is_none() {
+            return Err("RemoteApp needs the GPU renderer for now (not --renderer=shm)".into());
+        }
+        self.rail = Some(Default::default());
+        Ok(())
+    }
+
     /// Whether the live test runner started this session.
     pub fn under_test(&self) -> bool {
         self.test.active()
@@ -422,11 +436,17 @@ impl App {
                     eprintln!("signed in to the remote computer");
                 }
                 self.shared.desktop().reset(w, h);
-                self.create_window(qh);
-                // The first frames can be a one-colour placeholder too (red at logon):
-                // nothing shows until the server has drawn the desktop (2 s at most).
-                if self.gpu.is_some() && !self.shown_once {
-                    self.hold_picture("first picture");
+                // RemoteApp shows the remote windows instead, as they come.
+                if self.rail.is_some() && crate::flags::debug("frames") {
+                    self.frames_to_log = FRAMES_TO_LOG;
+                }
+                if self.rail.is_none() {
+                    self.create_window(qh);
+                    // The first frames can be a one-colour placeholder too (red at logon):
+                    // nothing shows until the server has drawn the desktop (2 s at most).
+                    if self.gpu.is_some() && !self.shown_once {
+                        self.hold_picture("first picture");
+                    }
                 }
                 self.schedule_test_drop();
                 if std::mem::take(&mut self.stats_at_start) {
@@ -459,7 +479,7 @@ impl App {
             }
             Event::Ended(reason) => self.ended = Some(reason),
             Event::Test(m) => self.test_message(m),
-            Event::Rail(_) => {}
+            Event::Rail(ev) => self.rail_event(ev, qh),
         }
     }
 
@@ -619,6 +639,7 @@ impl App {
             return;
         };
         match g.run_gfx(frame) {
+            Ok(_) if self.rail.is_some() => self.rail_frame_drawn(qh),
             Ok(damage) => {
                 for win in self.win.iter_mut().chain(self.extras.iter_mut()) {
                     for r in &damage {
@@ -898,6 +919,9 @@ impl App {
     /// Surface-local logical coordinates to framebuffer pixels (the surface may be
     /// scaled), clamped to the desktop.
     fn to_desktop(&self, surface: &wl_surface::WlSurface, (x, y): (f64, f64)) -> (i32, i32) {
+        if let Some(p) = self.rail_point(surface, (x, y)) {
+            return p;
+        }
         let d = self.shared.desktop();
         let (dw, dh) = (d.width as f64, d.height as f64);
         let win = self.win.iter().chain(self.extras.iter()).find(|w| w.window.wl_surface() == surface);
@@ -1055,6 +1079,10 @@ impl CompositorHandler for App {
 
     /// The compositor showed the last frame: draw again if more damage arrived meanwhile.
     fn frame(&mut self, _: &Connection, qh: &QueueHandle<Self>, surface: &wl_surface::WlSurface, _: u32) {
+        if self.rail_frame_done(surface) {
+            self.rail_present(qh);
+            return;
+        }
         let win = self.win.iter_mut().chain(self.extras.iter_mut()).find(|w| w.window.wl_surface() == surface);
         if let Some(win) = win {
             win.frame_pending = false;
@@ -1070,7 +1098,10 @@ impl CompositorHandler for App {
 
 impl WindowHandler for App {
     /// Closing the window disconnects; the loop exits when the session reports it ended.
-    fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {
+    fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, window: &Window) {
+        if self.rail_close(window) {
+            return;
+        }
         match &self.session {
             Some(s) => s.disconnect(),
             None => self.ended = Some(DisconnectReason::Local),
@@ -1079,6 +1110,9 @@ impl WindowHandler for App {
 
     /// Track fullscreen state and size, then draw (the first configure maps the window).
     fn configure(&mut self, _: &Connection, qh: &QueueHandle<Self>, window: &Window, c: WindowConfigure, _: u32) {
+        if self.rail_configure(window, qh) {
+            return;
+        }
         if let Some(i) = self.extras.iter().position(|w| w.window.wl_surface() == window.wl_surface()) {
             self.extra_configure(i, &c, qh);
             return;
@@ -1188,6 +1222,7 @@ impl KeyboardHandler for App {
     fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, surface: &wl_surface::WlSurface, serial: u32, _: &[u32], _: &[Keysym]) {
         self.last_serial = serial;
         self.sync_locks = true;
+        self.rail_focus(Some(surface));
         self.shortcuts.focus = Some(surface.clone());
         self.update_shortcuts();
     }
@@ -1199,6 +1234,7 @@ impl KeyboardHandler for App {
         }
         self.swallowed.clear();
         self.locks_sent = None;
+        self.rail_focus(None);
         // Relative mode needs the keyboard too (Ctrl+Alt+M is how it ends).
         if self.rel.active() {
             self.release_pointer();
@@ -1283,6 +1319,9 @@ impl PointerHandler for App {
                     if self.rel.locked {
                         self.relative_button(button, down);
                     } else {
+                        if down {
+                            self.rail_press(&e.surface);
+                        }
                         self.send(InputEvent::MouseButton { button, down, x, y });
                     }
                 }

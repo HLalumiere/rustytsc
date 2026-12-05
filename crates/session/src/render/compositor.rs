@@ -245,6 +245,13 @@ impl Compositor {
 }
 
 impl Gpu {
+    /// RemoteApp: the texture and size of the surface that shows remote window
+    /// `window`, if one is mapped to it.
+    pub(super) fn window_texture(&self, window: u64) -> Option<(glow::Texture, (u32, u32))> {
+        let c = self.compositor.as_ref()?;
+        c.surfaces.values().find(|s| s.window == Some(window)).map(|s| (s.tex, s.size))
+    }
+
     /// Run one frame of graphics-pipeline ops and composite what changed into the
     /// desktop texture. Returns the desktop regions that changed. The first frame turns
     /// the GPU pipeline on: from then on [`upload`](Gpu::upload) is ignored.
