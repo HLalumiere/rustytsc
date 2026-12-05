@@ -24,6 +24,10 @@ struct Surface {
     damage: Vec<Rect>,
     /// RemoteApp: the remote window it shows, once mapped to one.
     window: Option<u64>,
+    /// When it was mapped to that window (later mappings win), and whether the server
+    /// has drawn into it since it was created.
+    mapped_at: u64,
+    painted: bool,
 }
 
 /// A surface's place on the desktop: its top-left `width`×`height` at (`x`, `y`),
@@ -109,6 +113,8 @@ pub struct Compositor {
     draw: glow::Framebuffer,
     /// Scratch texture for copies within one surface (blits must not overlap).
     temp: Option<(glow::Texture, (u32, u32))>,
+    /// Counts window mappings, to order them.
+    mappings: u64,
 }
 
 /// A texture of `w`×`h` RGBA8, filled with `fill` (BGRA bytes as stored).
@@ -129,7 +135,7 @@ unsafe fn texture(gl: &glow::Context, w: u32, h: u32) -> Result<glow::Texture, S
 
 impl Compositor {
     pub(super) unsafe fn new(gl: &glow::Context) -> Result<Self, String> {
-        Ok(Self { surfaces: HashMap::new(), cache: HashMap::new(), read: gl.create_framebuffer()?, draw: gl.create_framebuffer()?, temp: None, yuv: None })
+        Ok(Self { surfaces: HashMap::new(), cache: HashMap::new(), read: gl.create_framebuffer()?, draw: gl.create_framebuffer()?, temp: None, yuv: None, mappings: 0 })
     }
 
     /// Free every GL object.
@@ -249,7 +255,11 @@ impl Gpu {
     /// `window`, if one is mapped to it.
     pub(super) fn window_texture(&self, window: u64) -> Option<(glow::Texture, (u32, u32))> {
         let c = self.compositor.as_ref()?;
-        c.surfaces.values().find(|s| s.window == Some(window)).map(|s| (s.tex, s.size))
+        // When a window changes size, Windows maps a new surface to it before drawing into
+        // it, and the old one may stay mapped a while: the newest drawn-into one shows.
+        let mapped = || c.surfaces.values().filter(|s| s.window == Some(window));
+        let s = mapped().filter(|s| s.painted).max_by_key(|s| s.mapped_at).or_else(|| mapped().max_by_key(|s| s.mapped_at))?;
+        Some((s.tex, s.size))
     }
 
     /// Run one frame of graphics-pipeline ops and composite what changed into the
@@ -265,6 +275,15 @@ impl Gpu {
         let mut desktop_damage = Vec::new();
         unsafe {
             for op in &frame.ops {
+                // A surface drawn into: a window's newer surface shows from then on.
+                let written = match op {
+                    GfxOp::Upload { id, .. } | GfxOp::UploadYuv { id, .. } | GfxOp::Fill { id, .. } | GfxOp::FromCache { id, .. } => Some(*id),
+                    GfxOp::Copy { dst, .. } => Some(*dst),
+                    _ => None,
+                };
+                if let Some(s) = written.and_then(|id| c.surfaces.get_mut(&id)) {
+                    s.painted = true;
+                }
                 match op {
                     GfxOp::Reset { width, height } => {
                         // A new desktop texture, black; every surface starts over white.
@@ -284,7 +303,7 @@ impl Gpu {
                     GfxOp::Create { id, width, height } => {
                         let tex = texture(gl, *width, *height)?;
                         c.clear(gl, tex, [0xFF; 4]);
-                        if let Some(old) = c.surfaces.insert(*id, Surface { tex, size: (*width, *height), map: None, damage: Vec::new(), window: None }) {
+                        if let Some(old) = c.surfaces.insert(*id, Surface { tex, size: (*width, *height), map: None, damage: Vec::new(), window: None, mapped_at: 0, painted: false }) {
                             gl.delete_texture(old.tex);
                         }
                     }
@@ -300,9 +319,23 @@ impl Gpu {
                         }
                     }
                     GfxOp::MapWindow { id, window, .. } => {
+                        c.mappings += 1;
+                        let at = c.mappings;
+                        // A window that changes size gets a new surface, which the server
+                        // fills over several frames: it starts as the window's current
+                        // picture, not blank (a flash otherwise).
+                        let current = c.surfaces.iter().filter(|(k, s)| *k != id && s.window == Some(*window)).max_by_key(|(_, s)| s.mapped_at).map(|(_, s)| (s.tex, s.size));
+                        if let (Some((from, fsize)), Some(s)) = (current, c.surfaces.get(id)) {
+                            let r = Rect { x: 0, y: 0, width: fsize.0.min(s.size.0) as i32, height: fsize.1.min(s.size.1) as i32 };
+                            if r.width > 0 && r.height > 0 {
+                                c.blit(gl, from, r, s.tex, 0, 0);
+                            }
+                        }
                         if let Some(s) = c.surfaces.get_mut(id) {
                             s.map = None;
                             s.window = Some(*window);
+                            s.mapped_at = at;
+                            s.painted |= current.is_some();
                         }
                     }
                     GfxOp::Upload { id, rect, bgra } => {

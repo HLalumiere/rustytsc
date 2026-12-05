@@ -250,12 +250,13 @@ impl Gpu {
         self.draw_from(target, Some(window), src, out, None)
     }
 
-    /// Draw RemoteApp window `window` unscaled into an `out` that isn't its size (while
-    /// the compositor resizes it), against the corners `anchor` names (right, bottom);
-    /// the rest is filled with a plain colour.
-    pub fn draw_window_unscaled(&mut self, target: &mut Target, window: u64, out: (u32, u32), anchor: (bool, bool)) -> Result<(), String> {
+    /// Draw RemoteApp window `window`, of remote size `size`, unscaled into an `out` that
+    /// isn't that size (while the compositor resizes it), against the corners `anchor`
+    /// names (right, bottom); the rest is filled with a plain colour. (Its surface may be
+    /// larger than the window: only the window's part is drawn.)
+    pub fn draw_window_unscaled(&mut self, target: &mut Target, window: u64, size: (u32, u32), out: (u32, u32), anchor: (bool, bool)) -> Result<(), String> {
         let Some((_, (dw, dh))) = self.window_texture(window) else { return Ok(()) };
-        let src = Rect { x: 0, y: 0, width: dw as i32, height: dh as i32 };
+        let src = Rect { x: 0, y: 0, width: size.0.min(dw) as i32, height: size.1.min(dh) as i32 };
         self.draw_from(target, Some(window), src, out, Some(anchor))
     }
 
@@ -322,7 +323,7 @@ impl Gpu {
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             if unscaled.is_some() {
                 gl.viewport(0, 0, out.0 as i32, out.1 as i32);
-                gl.clear_color(0.16, 0.16, 0.16, 1.0);
+                gl.clear_color(0.0, 0.0, 0.0, 1.0);
                 gl.clear(glow::COLOR_BUFFER_BIT);
             }
             gl.viewport(place.0, place.1, place.2, place.3);

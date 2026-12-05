@@ -436,9 +436,10 @@ impl App {
                     eprintln!("signed in to the remote computer");
                 }
                 self.shared.desktop().reset(w, h);
-                // RemoteApp shows the remote windows instead, as they come.
+                // RemoteApp shows the remote windows instead, as they come; their frames
+                // are logged all session (windows come and go, change size).
                 if self.rail.is_some() && crate::flags::debug("frames") {
-                    self.frames_to_log = FRAMES_TO_LOG;
+                    self.frames_to_log = u32::MAX;
                 }
                 if self.rail.is_none() {
                     self.create_window(qh);

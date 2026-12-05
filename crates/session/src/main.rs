@@ -222,8 +222,9 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
                     m.iter().map(|m| m.right).max().unwrap_or(size.0 as i32),
                     m.iter().map(|m| m.bottom).max().unwrap_or(size.1 as i32),
                 );
-                app.set_remote_app_bounds(bounds);
-                eprintln!("remoteapp: the remote desktop covers {} screen(s), from ({}, {}) to ({}, {})", p.layout.outputs.len(), bounds.0, bounds.1, bounds.2, bounds.3);
+                let rects: Vec<(i32, i32, i32, i32)> = m.iter().map(|m| (m.left, m.top, m.right, m.bottom)).collect();
+                eprintln!("remoteapp: the remote desktop covers {} screen(s), from ({}, {}) to ({}, {}): {rects:?}", p.layout.outputs.len(), bounds.0, bounds.1, bounds.2, bounds.3);
+                app.set_remote_app_monitors(rects);
             }
             Err(why) => eprintln!("note: {why}; the remote desktop is {}x{}", size.0, size.1),
         }

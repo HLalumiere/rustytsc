@@ -123,7 +123,7 @@ Everything here was tested live against a Windows 11 host on WSLg, unless it say
 - **Touch and pen**, with pressure and tilt.
 - **RD Gateway:** HTTP, WebSocket and RPC, with its own credentials. The `/g:` switch exists but isn't tested yet.
 - **Sign-in:** Kerberos KDC proxy, smart card logon and Entra ID (AAD).
-- **RemoteApp:** each remote application in its own window. In progress: the session starts the program (`--app`, or the file's `remoteapplicationprogram`) and shows each of its windows in a Wayland window of its own; menus and dropdowns show over their window. Moving a window by its title bar, resizing it from its edges and corners (a band a little wider than the remote frame's border shows resize arrows), closing it, and clicking or typing in whichever window you pick work. The remote desktop covers all your screens, as with mstsc, unless `/w` and `/h` are given. Not yet: transparent menu corners (they show black), and ending the session when the last window closes.
+- **RemoteApp:** each remote application in its own window. In progress: the session starts the program (`--app`, or the file's `remoteapplicationprogram`) and shows each of its windows in a Wayland window of its own; menus and dropdowns show over their window. Moving a window by its title bar, resizing it from its edges and corners (live, with a band a little wider than the remote frame's border showing resize arrows), maximizing, minimizing to the taskbar and restoring, closing, and clicking or typing in whichever window you pick work. The remote desktop covers all your screens, as with mstsc, unless `/w` and `/h` are given. Not yet: transparent menu corners (they show black), and ending the session when the last window closes.
 - **App:** a GTK4 connection dialog with mstsc's tabs, Save As `.rdp`, and opening `.rdp` files from the file manager.
 - **Packaging:** Flatpak, deb and rpm packages, and CI.
 
@@ -203,13 +203,13 @@ mstsc's `/shadow`, `/control` and `/noConsentPrompt` aren't available. mstsc fir
 | Switch | What it does |
 |---|---|
 | `--title=TEXT` | The window title, instead of "host - Remote Desktop Connection" |
-| `--app=PROGRAM`, `--app-args=TEXT` | Start this program as a RemoteApp (a path such as `notepad`, or `\|\|alias` for a published one) instead of the desktop. In progress: windows show, move, resize and take input |
+| `--app=PROGRAM`, `--app-args=TEXT` | Start this program as a RemoteApp (a path such as `notepad`, or `\|\|alias` for a published one) instead of the desktop. In progress: windows show, move, resize, maximize, minimize and take input |
 | `--stats` | Open the statistics overlay (Ctrl+Alt+F12) as soon as the session connects |
 
 ### Diagnostics
 | Switch | What it does |
 |---|---|
-| `--debug=TOPICS` | Log details, comma-separated, repeatable. `clip`: the clipboard's format lists, paste requests and data sizes. `audio`: record the first 10 s of each audio stream to WAV files in the temporary directory, as sent and as played (`rustytsc-audio-<pid>-<n>-{in,out}.wav`), and log when playback starts, runs dry or overflows. `stats`: while the overlay is open, copy its figures to the log every 5 s (`scripts/compare-transport.sh` uses it). `window`: window configures and the connection bar. `frames`: after a reconnect or a graphics reset, what the server draws in each of the next 40 frames (each operation with its colour) and when the held picture is released. `rail`: every RemoteApp window order and channel message |
+| `--debug=TOPICS` | Log details, comma-separated, repeatable. `clip`: the clipboard's format lists, paste requests and data sizes. `audio`: record the first 10 s of each audio stream to WAV files in the temporary directory, as sent and as played (`rustytsc-audio-<pid>-<n>-{in,out}.wav`), and log when playback starts, runs dry or overflows. `stats`: while the overlay is open, copy its figures to the log every 5 s (`scripts/compare-transport.sh` uses it). `window`: window configures and the connection bar. `frames`: after a reconnect or a graphics reset, what the server draws in each of the next 40 frames (each operation with its colour) and when the held picture is released; with RemoteApp, every frame of the session. `rail`: every RemoteApp window order and channel message |
 | `--log-level=LEVEL` | FreeRDP's log level: `trace`, `debug`, `info`, `warn`, `error`, `fatal`, `off` (FreeRDP's `WLOG_LEVEL` still works too) |
 | `--log-filter=FILTER` | FreeRDP's log filter, e.g. `com.freerdp.channels.drdynvc.client:DEBUG` (or `WLOG_FILTER`) |
 | `--log-file=PATH` | Write our log and FreeRDP's to this file (appended, readable only by you) instead of the terminal. Questions still come up in the terminal |
