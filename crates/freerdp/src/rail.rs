@@ -86,11 +86,14 @@ pub enum RailCommand {
 /// The rail channel, while connected.
 pub(crate) struct Channel {
     ptr: AtomicPtr<sys::RailClientContext>,
+    /// The program was started. Once per session: the server says the desktop is ready
+    /// again (after a monitor layout, or a reconnect), with the program still running.
+    started: std::sync::atomic::AtomicBool,
 }
 
 impl Channel {
     pub(crate) const fn new() -> Self {
-        Self { ptr: AtomicPtr::new(std::ptr::null_mut()) }
+        Self { ptr: AtomicPtr::new(std::ptr::null_mut()), started: std::sync::atomic::AtomicBool::new(false) }
     }
 }
 
@@ -239,9 +242,13 @@ unsafe extern "C" fn monitored_desktop(ctx: *mut sys::rdpContext, info: *const s
             emit(ctx, RailEvent::Desktop { active, z_order });
         }
         if f & sys::WINDOW_ORDER_FIELD_DESKTOP_ARC_COMPLETED != 0 {
-            let rail = state(ctx).rail.ptr.load(Ordering::Acquire);
+            let channel = &state(ctx).rail;
+            let rail = channel.ptr.load(Ordering::Acquire);
             if rail.is_null() {
                 return 0;
+            }
+            if channel.started.swap(true, Ordering::AcqRel) {
+                return 1;
             }
             let rc = sys::client_rail_server_start_cmd(rail);
             if rc != 0 {

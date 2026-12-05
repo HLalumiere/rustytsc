@@ -241,13 +241,22 @@ impl Gpu {
     /// device pixels; the surface is resized to it first), and swap. The caller
     /// requests the frame callback first, since the swap commits the surface.
     pub fn draw(&mut self, target: &mut Target, src: Rect, out: (u32, u32)) -> Result<(), String> {
-        self.draw_from(target, None, src, out)
+        self.draw_from(target, None, src, out, None)
     }
 
     /// As [`draw`](Self::draw), from the surface that shows RemoteApp window `window`
     /// (`src` in surface pixels). Call only once [`has_window`](Self::has_window).
     pub fn draw_window(&mut self, target: &mut Target, window: u64, src: Rect, out: (u32, u32)) -> Result<(), String> {
-        self.draw_from(target, Some(window), src, out)
+        self.draw_from(target, Some(window), src, out, None)
+    }
+
+    /// Draw RemoteApp window `window` unscaled into an `out` that isn't its size (while
+    /// the compositor resizes it), against the corners `anchor` names (right, bottom);
+    /// the rest is filled with a plain colour.
+    pub fn draw_window_unscaled(&mut self, target: &mut Target, window: u64, out: (u32, u32), anchor: (bool, bool)) -> Result<(), String> {
+        let Some((_, (dw, dh))) = self.window_texture(window) else { return Ok(()) };
+        let src = Rect { x: 0, y: 0, width: dw as i32, height: dh as i32 };
+        self.draw_from(target, Some(window), src, out, Some(anchor))
     }
 
     /// Whether a surface is mapped to RemoteApp window `window` (it has a picture).
@@ -255,7 +264,7 @@ impl Gpu {
         self.window_texture(window).is_some()
     }
 
-    fn draw_from(&mut self, target: &mut Target, window: Option<u64>, src: Rect, out: (u32, u32)) -> Result<(), String> {
+    fn draw_from(&mut self, target: &mut Target, window: Option<u64>, src: Rect, out: (u32, u32), unscaled: Option<(bool, bool)>) -> Result<(), String> {
         let (texture, (dw, dh)) = match window {
             Some(w) => match self.window_texture(w) {
                 Some(t) => t,
@@ -282,6 +291,19 @@ impl Gpu {
             }
             target.out = out;
         }
+        // Unscaled: the part of the picture that fits, at one texel per pixel.
+        let (src, place) = match unscaled {
+            Some((right, bottom)) => {
+                let (pw, ph) = ((src.width.max(1) as u32).min(out.0), (src.height.max(1) as u32).min(out.1));
+                let sx = if right { src.width - pw as i32 } else { 0 };
+                let sy = if bottom { src.height - ph as i32 } else { 0 };
+                // GL's origin is the bottom-left corner.
+                let vx = if right { out.0 - pw } else { 0 };
+                let vy = if bottom { 0 } else { out.1 - ph };
+                (Rect { x: sx, y: sy, width: pw as i32, height: ph as i32 }, (vx as i32, vy as i32, pw as i32, ph as i32))
+            }
+            None => (src, (0, 0, out.0 as i32, out.1 as i32)),
+        };
         let (w, h) = (src.width.max(1) as u32, src.height.max(1) as u32);
         let gl = &self.gl;
         unsafe {
@@ -298,7 +320,12 @@ impl Gpu {
             let min = if mips { glow::LINEAR_MIPMAP_LINEAR } else { glow::LINEAR };
             gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, min as i32);
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-            gl.viewport(0, 0, out.0 as i32, out.1 as i32);
+            if unscaled.is_some() {
+                gl.viewport(0, 0, out.0 as i32, out.1 as i32);
+                gl.clear_color(0.16, 0.16, 0.16, 1.0);
+                gl.clear(glow::COLOR_BUFFER_BIT);
+            }
+            gl.viewport(place.0, place.1, place.2, place.3);
             gl.use_program(Some(self.program));
             gl.uniform_4_f32(
                 self.src_loc.as_ref(),

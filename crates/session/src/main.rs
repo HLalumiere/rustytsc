@@ -193,7 +193,8 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
         app.enable_remote_app()?;
         eprintln!("remoteapp: {}", prompt::clean(r.name.as_deref().unwrap_or(&r.program), false));
     }
-    let fullscreen = opts.fullscreen || (opts.width.is_none() && cfg.display.screen_mode == ScreenMode::Fullscreen);
+    // RemoteApp shows windows, never a fullscreen desktop.
+    let fullscreen = cfg.remote_app.is_none() && (opts.fullscreen || (opts.width.is_none() && cfg.display.screen_mode == ScreenMode::Fullscreen));
     let (width, height) = desktop_size(&opts, &cfg, fullscreen, app.output_pixels());
     let mut settings = build_settings(&opts, applied.as_ref(), &cfg, width, height).map_err(|e| format!("settings: {e}"))?;
     let host = settings.server_hostname().unwrap_or_default();
@@ -203,7 +204,30 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
     let multi = cfg.display.use_multimon || opts.multimon;
     let span = cfg.display.span || opts.span;
     let mut size = (width, height);
-    if multi || span {
+    let remote_app = cfg.remote_app.is_some();
+    if remote_app && opts.width.is_none() && !flags::shm() {
+        // RemoteApp, as mstsc: the remote desktop covers every local screen (one remote
+        // monitor each), so remote windows can go wherever local ones can. Each still
+        // shows in a window of its own.
+        match app::multi::build_plan(app.outputs(), false, &cfg.display.selected_monitors) {
+            Ok(p) => {
+                settings.set_layout(&p.layout).map_err(|e| format!("monitor layout: {e}"))?;
+                size = (p.layout.desktop_width as u32, p.layout.desktop_height as u32);
+                // Remote coordinates put the primary monitor's corner at 0,0; the others
+                // may be left of or above it.
+                let m = &p.layout.monitors;
+                let bounds = (
+                    m.iter().map(|m| m.left).min().unwrap_or(0),
+                    m.iter().map(|m| m.top).min().unwrap_or(0),
+                    m.iter().map(|m| m.right).max().unwrap_or(size.0 as i32),
+                    m.iter().map(|m| m.bottom).max().unwrap_or(size.1 as i32),
+                );
+                app.set_remote_app_bounds(bounds);
+                eprintln!("remoteapp: the remote desktop covers {} screen(s)", p.layout.outputs.len());
+            }
+            Err(why) => eprintln!("note: {why}; the remote desktop is {}x{}", size.0, size.1),
+        }
+    } else if multi || span {
         match plan(&app, fullscreen, span, &cfg.display.selected_monitors) {
             Ok(p) => {
                 settings.set_layout(&p.layout).map_err(|e| format!("monitor layout: {e}"))?;

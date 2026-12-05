@@ -851,6 +851,10 @@ impl App {
     /// via the cursor surface's viewport; without one they show at buffer size.
     fn apply_cursor(&mut self, qh: &QueueHandle<Self>) {
         let (Some(serial), Some(p)) = (self.pointer_serial, &self.pointer) else { return };
+        if let Some(icon) = self.rail_edge_cursor() {
+            let _ = p.set_cursor(&self.conn, icon);
+            return;
+        }
         // Relative mouse mode hides the local cursor while the pointer is locked.
         let shape = if self.rel.locked { CursorShape::Hidden } else { self.cursor.clone() };
         let img = match &shape {
@@ -1110,7 +1114,7 @@ impl WindowHandler for App {
 
     /// Track fullscreen state and size, then draw (the first configure maps the window).
     fn configure(&mut self, _: &Connection, qh: &QueueHandle<Self>, window: &Window, c: WindowConfigure, _: u32) {
-        if self.rail_configure(window, qh) {
+        if self.rail_configure(window, &c, qh) {
             return;
         }
         if let Some(i) = self.extras.iter().position(|w| w.window.wl_surface() == window.wl_surface()) {
@@ -1279,7 +1283,7 @@ impl PointerHandler for App {
     /// arrow until server pointer shapes are wired up.
     fn pointer_frame(&mut self, _: &Connection, qh: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
         for e in events {
-            if self.bar_pointer(e) || self.test_pointer(e) || self.frame_pointer(e) {
+            if self.bar_pointer(e) || self.test_pointer(e) || self.frame_pointer(e) || self.rail_pointer(e) {
                 continue;
             }
             if matches!(e.kind, PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. }) {
