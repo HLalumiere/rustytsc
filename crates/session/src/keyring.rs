@@ -117,6 +117,8 @@ pub fn save(target: &Target, user: &str, password: &str) -> Result<(), String> {
     }
     secret.push(0);
     let label = CString::new(format!("Remote Desktop: {user} on {}", target.host)).unwrap_or_default();
+    // Unlock first, so the clear sees what was saved before (see SEARCH_SCHEMA).
+    lib.unlock(target.kind, &host)?;
     lib.clear(target.kind, &host)?;
     let res = lib.store(target.kind, &host, &account, &label, &secret);
     secret.zeroize();
@@ -127,6 +129,7 @@ pub fn save(target: &Target, user: &str, password: &str) -> Result<(), String> {
 pub fn forget(target: &Target) -> Result<bool, String> {
     let lib = lib().map_err(Clone::clone)?;
     let host = CString::new(target.host.as_str()).map_err(|_| "the host name holds a NUL".to_string())?;
+    lib.unlock(target.kind, &host)?;
     lib.clear(target.kind, &host)
 }
 
@@ -151,22 +154,32 @@ struct Schema {
 struct SyncSchema(Schema);
 unsafe impl Sync for SyncSchema {}
 
-const fn schema() -> Schema {
+const SCHEMA_NAME: &CStr = c"io.github.rustytsc.Credentials";
+/// SECRET_SCHEMA_DONT_MATCH_NAME: search without the `xdg:schema` attribute.
+const DONT_MATCH_NAME: c_int = 1 << 1;
+
+const fn schema(flags: c_int) -> Schema {
     const NONE: SchemaAttribute = SchemaAttribute { name: null(), kind: 0 };
     let mut attributes = [NONE; 32];
     attributes[0] = SchemaAttribute { name: c"kind".as_ptr(), kind: 0 };
     attributes[1] = SchemaAttribute { name: c"host".as_ptr(), kind: 0 };
     attributes[2] = SchemaAttribute { name: c"user".as_ptr(), kind: 0 };
     Schema {
-        name: c"io.github.rustytsc.Credentials".as_ptr(),
-        flags: 0,
+        name: SCHEMA_NAME.as_ptr(),
+        flags,
         attributes,
         reserved: 0,
         reserved1: [null_mut(); 7],
     }
 }
 
-static SCHEMA: SyncSchema = SyncSchema(schema());
+static SCHEMA: SyncSchema = SyncSchema(schema(0));
+/// For the search that unlocks: GNOME Keyring can't match `xdg:schema` in a locked
+/// keyring (it isn't among the attributes it can match there), so a search that names
+/// the schema finds nothing, never asks to unlock, and the saved credentials go unused
+/// after every keyring restart. This one searches by kind and host only, to unlock;
+/// the search that reads the accounts then runs with the schema.
+static SEARCH_SCHEMA: SyncSchema = SyncSchema(schema(DONT_MATCH_NAME));
 
 #[repr(C)]
 struct GError {
@@ -257,12 +270,25 @@ impl Lib {
         }
     }
 
-    /// The accounts saved for this host and kind.
+    /// The accounts saved for this host and kind, the keyring unlocked first.
     fn accounts(&self, kind: Kind, host: &CStr) -> Result<Vec<String>, String> {
+        self.unlock(kind, host)?;
+        self.list(&SCHEMA, 0, kind, host, true)
+    }
+
+    /// Unlock what is saved for this host and kind (which may ask for the keyring's
+    /// password). A locked entry shows only hashed attributes and a placeholder schema,
+    /// so this finds it by kind and host, ignoring the schema (see SEARCH_SCHEMA).
+    fn unlock(&self, kind: Kind, host: &CStr) -> Result<(), String> {
+        self.list(&SEARCH_SCHEMA, SEARCH_ALL | SEARCH_UNLOCK, kind, host, false).map(drop)
+    }
+
+    /// Search by kind and host; with `users`, the `user` of every entry found.
+    fn list(&self, schema: &SyncSchema, flags: c_uint, kind: Kind, host: &CStr, users: bool) -> Result<Vec<String>, String> {
         let mut err: *mut GError = null_mut();
         // Safety: NULL-terminated name/value pairs of C strings, as the schema declares.
         let list = unsafe {
-            (self.search)(&SCHEMA.0, SEARCH_ALL | SEARCH_UNLOCK, null_mut(), &mut err, c"kind".as_ptr(), kind.attr().as_ptr(), c"host".as_ptr(), host.as_ptr(), null::<c_char>())
+            (self.search)(&schema.0, flags | SEARCH_ALL, null_mut(), &mut err, c"kind".as_ptr(), kind.attr().as_ptr(), c"host".as_ptr(), host.as_ptr(), null::<c_char>())
         };
         if !err.is_null() {
             return Err(self.take_error(err));
@@ -275,7 +301,7 @@ impl Lib {
             while !node.is_null() {
                 let item = (*node).data;
                 if !item.is_null() {
-                    let attrs = (self.get_attributes)(item);
+                    let attrs = if users { (self.get_attributes)(item) } else { null_mut() };
                     if !attrs.is_null() {
                         let v = (self.hash_lookup)(attrs, c"user".as_ptr().cast());
                         if !v.is_null() {
