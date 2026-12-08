@@ -62,6 +62,7 @@ use crate::render::{Gpu, Target};
 mod clip;
 mod bar;
 mod frame;
+mod icons;
 pub mod multi;
 mod notice;
 mod overlay;
@@ -227,6 +228,8 @@ pub struct App {
     clip: clip::Clip,
     /// Shortcut capture (`keyboardhook`).
     shortcuts: shortcuts::Shortcuts,
+    /// Window icons from pixels (RemoteApp: the remote program's).
+    toplevel_icons: icons::ToplevelIcons,
     /// Relative mouse mode (Ctrl+Alt+M).
     rel: relmouse::RelMouse,
     /// Sends events to our own loop (clipboard helper threads use it).
@@ -348,6 +351,7 @@ impl App {
             cursor_buf: None,
             clip: clip::Clip::new(DataDeviceManagerState::bind(globals, qh).ok()),
             shortcuts: shortcuts::Shortcuts::new(globals, qh),
+            toplevel_icons: icons::ToplevelIcons::new(globals, qh),
             rel: relmouse::RelMouse::new(globals, qh),
             tx: None,
             last_serial: 0,
@@ -512,7 +516,7 @@ impl App {
             .map(|f| f.get_fractional_scale(&surface, qh, surface.clone()));
         let window = self.xdg_shell.create_window(surface, WindowDecorations::RequestServer, qh);
         window.set_title(self.title.clone());
-        window.set_app_id("io.github.hlalumiere.rustytsc");
+        window.set_app_id(caps::app_id());
         if let Some(output) = fullscreen {
             window.set_fullscreen(output);
         }

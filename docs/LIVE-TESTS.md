@@ -4,7 +4,7 @@ A repeatable full live test of everything rustytsc supports, against a real Wind
 1. asks once for the **host and your credentials**;
 2. probes what this machine can do;
 3. asks which monitors to use;
-4. runs the catalogue's 95 cases in **39 groups**, one connection each, named after what they test: a group is a shared session's cases, or a case alone ([LIVE-TEST-GROUPS.md](LIVE-TEST-GROUPS.md) walks through them in order);
+4. runs the catalogue's 98 cases in **39 groups**, one connection each, named after what they test: a group is a shared session's cases, or a case alone ([LIVE-TEST-GROUPS.md](LIVE-TEST-GROUPS.md) walks through them in order);
 5. writes each group's `.rdp` file from scratch and connects once for the whole group.
 
 For each case it shows what to do and what counts as a pass, checks the session log automatically where it can, and asks you to approve each case. Cases that can't work here are marked **skipped, with the reason**, without launching anything. At the end Claude reads the results and reports, then files issues for failures if you want.
@@ -47,6 +47,8 @@ Before any case runs, the runner calls `rustytsc-session --capabilities` and che
 | `multi-monitor` | two or more monitors chosen (see below) | (depends on your choice) |
 | `system-freerdp` | `pkg-config freerdp3` finds FreeRDP 3 and the `--features system` build succeeds | (only if not installed) |
 | `bare-metal` | not WSL (no `/dev/dxg`) | WSL |
+| `toplevel-icon` | the compositor offers `xdg_toplevel_icon_manager_v1` (window icons from pixels) | not offered |
+| `desktop-entry` | rustytsc's desktop entry is installed where the compositor reads it (`scripts/install-desktop.sh`) | (until installed with sudo; WSLg reads only `/usr/share` and `/usr/local/share`) |
 | `printers` | `lpstat -e` lists at least one CUPS queue (the runner counts them; names stay out of the results) | (until CUPS and a printer are installed) |
 | `camera` | a `/dev/video*` device | (until a camera is attached: `usbipd attach --wsl`) |
 | `usb-device` | a USB device in `/sys/bus/usb/devices` that isn't a hub, keyboard, mouse, storage or smart card (on the device or any interface); the first one fills `{usb_device}` as `vid:pid` | (until a device is attached: `usbipd attach --wsl`) |
@@ -74,7 +76,7 @@ A `[[session]]` in the catalogue holds one setup (keys, switches, environment, c
 
 | Session | Setup | Cases |
 |---|---|---|
-| `windowed-desktop` | 1600×900 window, `--allow=clipboard,drives,microphone`, printer and drives `*;C:\;/tmp;/no/such/folder` asked for, odd lines, clipboard debug log | A1, H5, B8, B2, B7, B9, H2, D1, E1–E3, E6, F1, F2, F4–F6, A10, I1, I2, G8, G1, D2, D6–D8, G6, G5, A14 |
+| `windowed-desktop` | 1600×900 window, `--allow=clipboard,drives,microphone`, printer and drives `*;C:\;/tmp;/no/such/folder` asked for, odd lines, clipboard debug log | A1, H5, B8, B10, B2, B7, B9, H2, D1, E1–E3, E6, F1, F2, F4–F6, A10, I1, I2, G8, G1, D2, D6–D8, G6, G5, A14 |
 | `fixed-size-utf8-file` | UTF-8 file, its address unreachable and `/v:` the host, fixed 1280×720 with smart sizing | A4, H1, B1, B3 |
 | `untrusted-file` | every redirection asked for, none allowed, audio off | A9, F3, G7, G2 |
 | `fullscreen-with-bar` | bar unpinned, keyboardhook 2 | B4, E5, B5, A13 |
@@ -85,12 +87,12 @@ A `[[session]]` in the catalogue holds one setup (keys, switches, environment, c
 | `auto-reconnect` | clipboard and drives allowed, `--test-drop=tcp:45` | A15, A24 |
 | `remember-credentials` | `/prompt`, the file names `someone-else`, the runner sends none | A3, A25 |
 | `public-computer` | `/public`, the runner sends none | A5, A27 |
-| `remoteapp-notepad` | `--app=notepad` (terminal: a RemoteApp session has no test panel) | K2–K8, K1 |
+| `remoteapp-notepad` | `--app=notepad` (terminal: a RemoteApp session has no test panel) | K10, K11, K2–K8, K1 |
 | `cameras-usb-location` | `camerastoredirect:s:*`, `usbdevicestoredirect:s:*`, `--allow=cameras,usb`, `--location=48.8584,2.2945,35` | L1, L2, L4 |
 
 A case joins a session only if its checks hold in that setup. When a log check depends on the setup, it is worded for the shared one (I1 and I2 share one drive line).
 
-**Automatic cases** (`auto = true`, 37 of the 95) are those the log decides alone: a sign-in, a log line, a backend that must or mustn't load, a skipped drive. The runner asks no verdict for them. It waits until the session signs in (its own `signed in to the remote computer` line, which shows whatever FreeRDP's log levels are) and the case's required lines appear, or the session ends, or 2 minutes pass, then judges from the checks. When the case is the group's last, it closes the session itself. They aren't in the group guide.
+**Automatic cases** (`auto = true`, 38 of the 98) are those the log decides alone: a sign-in, a log line, a backend that must or mustn't load, a skipped drive. The runner asks no verdict for them. It waits until the session signs in (its own `signed in to the remote computer` line, which shows whatever FreeRDP's log levels are) and the case's required lines appear, or the session ends, or 2 minutes pass, then judges from the checks. When the case is the group's last, it closes the session itself. They aren't in the group guide.
 
 **Quiet console:** the session's output goes only to the log. The certificate question, its details, and the sign-in prompts write to the terminal directly, so they still show. When a session ends unexpectedly, the runner prints how it ended (exit code or signal) and its last non-INFO log lines.
 
@@ -98,7 +100,7 @@ A case joins a session only if its checks hold in that setup. When a log check d
 - the case's steps and pass criteria, and a **Done** button (D5: **Sample CPU**);
 - then the automatic checks and **Pass / Fail / Skip / Retry**.
 
-Ctrl+Alt+F11 moves it to the bottom right or hides it. After the verdict on a group's last case, the runner asks the session to disconnect, so its exit status is still checked. The terminal keeps working alongside: Enter for Done, `p`/`f`/`s`/`r` for the verdict, then a note. `terminal = true` keeps a case out of the panel: A13, A14 and B6 (they test how the session closes), C1 (no window) and the RemoteApp cases K1 to K9 (no main window).
+Ctrl+Alt+F11 moves it to the bottom right or hides it. After the verdict on a group's last case, the runner asks the session to disconnect, so its exit status is still checked. The terminal keeps working alongside: Enter for Done, `p`/`f`/`s`/`r` for the verdict, then a note. `terminal = true` keeps a case out of the panel: A13, A14 and B6 (they test how the session closes), C1 (no window) and the RemoteApp cases K1 to K11 (no main window).
 
 ### Each group, as the runner runs it
 1. **Check `requires`** for each case against the probe; skip with the reason if one is missing. If every case is skipped, nothing connects.
@@ -162,6 +164,7 @@ You can stop and resume (`run.sh --resume`), or run chosen cases again (`run.sh 
 | B7 overlay | | Ctrl+Alt+F12 | Every line filled (renderer, codec, decode, frames, updates, bitrate, network, desktop, window); hides again | | |
 | B8 decorations | windowed | Move, resize from edges, use the title-bar buttons and menu | All work; title correct | | |
 | B9 HiDPI | windowed and fullscreen on a fractional-scale output | | Sharp at 1:1, correct size, remote scale factor matches | | fractional-scale |
+| B10 the application's icon | session `windowed-desktop` | Look at the taskbar and window switcher | rustytsc's icon, not a generic one (on WSLg, the penguin) | | desktop-entry |
 
 ### C. Multi-monitor (with the monitors you chose)
 | Id | Setup | You do | Pass when | Auto | Requires |
@@ -266,9 +269,11 @@ You can stop and resume (`run.sh --resume`), or run chosen cases again (`run.sh 
 | K8 focus to a local window and back | session `remoteapp-notepad` (terminal) | Type in a local window, click Notepad, type at once | Nothing reaches Notepad while away; its first letter shows on return | | |
 | K1 last window logs off | session `remoteapp-notepad`, last (terminal) | Close Notepad with its ×, Don't save | Within about 2 s the session is logged off (by us or by the server) and the client exits; nothing else shows meanwhile | `The remote session was logged off.`; never `the server didn't log off` | |
 | K9 RemoteApp at 200 % | `--app=notepad`, largest screen at 200 % (terminal) | Type; File > Recent; resize, maximize, restore; close | Sharp and local-sized; menus with one grey border, no black band; clicks on target; cursor local-sized (a little blocky on WSLg) | `The remote session was logged off.` | |
+| K10 icons from the host | session `remoteapp-notepad` | | The server sends Notepad's icons | `remoteapp: the remote computer sends window icons` (auto) | |
+| K11 RemoteApp window icons | session `remoteapp-notepad` (terminal) | Look at Notepad in the taskbar and window switcher | Notepad's own icon, from the host | | toplevel-icon |
 
 ## Procedure for Claude ("full live test")
-1. Check usage. A full run is long: 95 cases in 39 groups, more than an hour of your time (G5 alone is 10 minutes). Offer a subset (`--area`, `--only`) if the run won't fit.
+1. Check usage. A full run is long: 98 cases in 39 groups, more than an hour of your time (G5 alone is 10 minutes). Offer a subset (`--area`, `--only`) if the run won't fit.
 2. Build:
    - `scripts/cargo.sh build -p rustytsc-session` and `--release -p rustytsc-session` (D5);
    - the system build if it applies (`CARGO_TARGET_DIR=~/.cache/rustytsc/target-system scripts/cargo.sh build -p rustytsc-session --features system`, for H4);

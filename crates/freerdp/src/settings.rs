@@ -299,6 +299,11 @@ impl SettingsRef {
         // are interpreted. Keys are sent as scancodes, which carry no layout.
         self.set_u32(U::FreeRDP_KeyboardLayout, 0)?;
         self.set_string(S::FreeRDP_ClientProductId, Some("rustytsc"))?;
+        // RemoteApp: window icons up to 96 pixels (TS_RAIL_CLIENTSTATUS_HIGH_DPI_ICONS_
+        // SUPPORTED) instead of 32, for scaled screens.
+        const HIGH_DPI_ICONS: u32 = 0x20;
+        let flags = self.get_u32(U::FreeRDP_RemoteAppFeatureFlags);
+        self.set_u32(U::FreeRDP_RemoteAppFeatureFlags, flags | HIGH_DPI_ICONS)?;
         Ok(())
     }
 

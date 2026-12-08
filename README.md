@@ -61,6 +61,7 @@ Everything here was tested live against a Windows 11 host on WSLg, unless it say
   - `/l` lists the monitor IDs.
 - **Windowed multi-monitor:** one remote monitor at a time, switched with Ctrl+Alt+PgUp/PgDn.
 - **Monitor hotplug:** plugging in, removing or changing a monitor updates the remote layout live.
+- **App icon:** `sudo bash scripts/install-desktop.sh` installs rustytsc's icon and desktop entry (`--user` for your home folder only), so windows show a remote desktop icon instead of a generic one. On WSL, restart Linux afterwards (`wsl --shutdown`) for WSLg to pick it up; the entry then also shows in the Windows Start menu, and starts `rustytsc-session` from your PATH. Not yet seen live on WSLg.
 - **Statistics overlay (Ctrl+Alt+F12):** renderer, codec, decode path, queued frames, update and present rates, graphics bitrate (whatever the transport) and TCP bitrate, round-trip time, transport (TCP or TCP + UDP), audio (format, buffer, drift, underruns), desktop and window size.
 
 ### Rendering
@@ -115,6 +116,7 @@ Tested live on WSLg with Notepad.
 - Moving, resizing from edges and corners, maximizing, minimizing to the taskbar, restoring and closing work, and clicks and typing go to whichever window you pick.
 - Menus and dropdowns show over their window, also past its edges, with a thin border in place of Windows' shadow.
 - Remote windows have a thin blue outline and a small "user @ host" label, to tell them from local ones.
+- Each window takes its icon from the remote program, where the compositor can show window icons (`xdg-toplevel-icon`, KDE Plasma 6.1 and later). WSLg can't, so there they show rustytsc's. The icons were checked arriving from the host; showing them needs a check on such a desktop.
 - On a screen scaled to 200 %, the windows show sharp, at the size of local ones.
 - The remote desktop covers all your screens, as with mstsc, unless `/w` and `/h` are given.
 - Closing the last window logs the remote session off after 2 s, so nothing stays running on the server.
@@ -123,13 +125,14 @@ Tested live on WSLg with Notepad.
 ### Files and testing
 - **`.rdp` files:** reads and writes standard files (UTF-16 or UTF-8) and keeps settings it doesn't know.
 - **mstsc-compatible command line** (see below).
-- **Live test suite:** `bash tests/live/run.sh` runs 95 cases against a real host in 39 groups, one connection each and named after what they test ([docs/LIVE-TEST-GROUPS.md](docs/LIVE-TEST-GROUPS.md) walks through them). Cases that need you show in a panel inside the session window, with Done and verdict buttons; 37 are judged automatically from the log. It skips, with the reason, what the machine can't do, and commits the results without host or account details.
+- **Live test suite:** `bash tests/live/run.sh` runs 98 cases against a real host in 39 groups, one connection each and named after what they test ([docs/LIVE-TEST-GROUPS.md](docs/LIVE-TEST-GROUPS.md) walks through them). Cases that need you show in a panel inside the session window, with Done and verdict buttons; 38 are judged automatically from the log. It skips, with the reason, what the machine can't do, and commits the results without host or account details.
 
 ## Features: to do
 
 ### Needs a check on a Linux desktop (not WSL)
 - Pixel-exact output on HiDPI and fractionally scaled screens.
 - Shortcut capture and relative mouse mode (built, see above).
+- RemoteApp windows showing the remote program's icon (built, see above).
 - Zero-copy H.264: decoded frames stay on the GPU ([#2](https://github.com/HLalumiere/rustytsc/issues/2)).
 
 ### Planned

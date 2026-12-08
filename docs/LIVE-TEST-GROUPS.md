@@ -1,6 +1,6 @@
 # Live test groups
 
-The full live test in run order: 39 groups, one connection each. Each group is named after what it tests. Only the cases that need you are listed. The other 37 are **automatic**: the runner decides them from the session log, asks no verdict, and closes the session itself when one is a group's last. Each group's setup is in [`tests/live/cases.toml`](../tests/live/cases.toml), and [LIVE-TESTS.md](LIVE-TESTS.md) has the design and the catalogue by area. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
+The full live test in run order: 39 groups, one connection each. Each group is named after what it tests. Only the cases that need you are listed. The other 38 are **automatic**: the runner decides them from the session log, asks no verdict, and closes the session itself when one is a group's last. Each group's setup is in [`tests/live/cases.toml`](../tests/live/cases.toml), and [LIVE-TESTS.md](LIVE-TESTS.md) has the design and the catalogue by area. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
 
 ## How a group runs
 - The runner prints `=== Group N/39: <name> ... ===` and connects once. The session's own output goes to its log, not the terminal; only the certificate question and sign-in prompts show there.
@@ -10,41 +10,42 @@ The full live test in run order: 39 groups, one connection each. Each group is n
   3. as the group's last case, the runner then closes the session itself.
 
   Ctrl+Alt+F11 moves the panel to the bottom right, hides it, and brings it back. The terminal still works too: Enter for Done, `p`, `f`, `s` or `r` for the verdict, and a note when you type the verdict there (Enter for none).
-- **In the terminal only** (*terminal* below): A13, A14, B6, the RemoteApp cases K1 to K9 (a RemoteApp session has no test panel), which test how the session closes, and C1, which has no window. Do the steps, close the session as they say, and give the verdict in the terminal.
+- **In the terminal only** (*terminal* below): A13, A14, B6, the RemoteApp cases K1 to K11 (a RemoteApp session has no test panel), which test how the session closes, and C1, which has no window. Do the steps, close the session as they say, and give the verdict in the terminal.
 - **Automatic cases** print one line with their verdict. Nothing to do, except A2, A3 and A27, which ask you to sign in, and A18 and A19, which ask you about the file in the terminal.
 - **Retry** repeats the case in the same session, or reconnects if it had ended. Anything typed in the terminal before a question shows is ignored.
 - If a session ends before its last case, the runner prints how it ended and its last log lines, fails that case's "session still open" check, and reconnects for the rest.
 - A case this machine can't do is skipped with the reason. A group whose cases are all skipped doesn't connect.
-- Skipped on WSLg: B9, D8, E6 (group 1), E5 (10), groups 13 to 15 with one monitor, the RD Gateway without one, D5 without a release build, H4 without the system build.
+- Skipped on WSLg: B9, D8, E6 (group 1), E5 (10), K11 (36), groups 13 to 15 with one monitor, the RD Gateway without one, D5 without a release build, H4 without the system build.
 
-**Have ready before you start:** a local CUPS printer for J1 (on WSL, `sudo apt-get install cups printer-driver-cups-pdf` gives a `PDF` printer writing to `~/PDF`); a camera for L1 and a USB device your user can write to for L3 (on WSL, attached with usbipd-win; see LIVE-TESTS.md, section L); a keyring service for groups 31 to 35 (on WSLg, `sudo apt install gnome-keyring`); on the remote, a YouTube video, music (for 10 minutes), Word with a formatted table, and two files in Explorer; locally, a PNG, about 1 MB of text, and a file manager or a terminal for `wl-copy` and `wl-paste`.
+**Have ready before you start:** rustytsc's desktop entry for B10 (`sudo bash scripts/install-desktop.sh`, then on WSL restart it once with `wsl --shutdown`); a local CUPS printer for J1 (on WSL, `sudo apt-get install cups printer-driver-cups-pdf` gives a `PDF` printer writing to `~/PDF`); a camera for L1 and a USB device your user can write to for L3 (on WSL, attached with usbipd-win; see LIVE-TESTS.md, section L); a keyring service for groups 31 to 35 (on WSLg, `sudo apt install gnome-keyring`); on the remote, a YouTube video, music (for 10 minutes), Word with a formatted table, and two files in Explorer; locally, a PNG, about 1 MB of text, and a file manager or a terminal for `wl-copy` and `wl-paste`.
 
 ## 1. `windowed-desktop`: a 1600×900 window with the everyday redirections
 Setup: 1600×900 window, `--allow=clipboard,drives,microphone`; the file also asks for a printer and the drives `*;C:\;/tmp;/no/such/folder`, and has odd lines. About 40 minutes with G5's 10 minutes of music. Automatic: H5 (the reliable UDP tunnel comes up; fails if UDP 3389 doesn't get through), H2, A10, I2, G8.
 1. **A1** Answer `a` at the certificate question. ✔ Desktop; title "<host> - Remote Desktop Connection"; no bar.
 2. **B8** Move, resize from edges and corners, minimize, maximize, window menu; restore. ✔ All work.
-3. **B2** Drag an edge; maximize; restore. ✔ The remote takes the window's size within about a second each time.
-4. **B7** Ctrl+Alt+F12, move a remote window, Ctrl+Alt+F12. ✔ Every overlay line filled and updating; it hides.
-5. **B9** On a fractionally scaled monitor, windowed then fullscreen. ✔ Sharp 1:1, remote scale matches.
-6. **D1** Start menu, context menus, tooltips, drag windows, scroll, type. ✔ No garbage, black or stale areas.
-7. **E1** In Notepad: letters, digits, symbols, AltGr, dead keys, arrows, Home/End, F-keys; click out and back. ✔ Right characters; nothing sticks.
-8. **E2** Outside the window toggle Caps and Num Lock; click in and type. ✔ Remote lock state matches.
-9. **E3** Left, right, middle click; wheel both ways; horizontal wheel; back and forward in Explorer. ✔ All work.
-10. **E6** Ctrl+Alt+M, move, click, Ctrl+Alt+M. ✔ Pointer locks, remote moves by deltas, released.
-11. **F1** Local text with accents and an emoji into remote Notepad; remote text into a local editor. ✔ Exact both ways.
-12. **F2** About 1 MB of text each way. ✔ Arrives, or is refused cleanly; no hang.
-13. **F4** Remote image (Win+Shift+S) → `wl-paste -t image/png > /tmp/r.png`; local PNG (`wl-copy -t image/png < x.png`) → remote Paint. ✔ Whole, right colours and orientation.
-14. **F5** Word table → LibreOffice (or `wl-paste -t text/rtf`); `wl-copy -t text/html '<b>bold</b> <i>italic</i>'` → remote Word. ✔ Formatting survives (remote HTML only if the host policy allows it).
-15. **F6** Two files from remote Explorer → local file manager (or `wl-paste -t text/uri-list` + `cp`); a local file (`wl-copy -t text/uri-list file:///etc/hostname`) → remote desktop. ✔ Whole, with their names.
-16. **I1** This PC: open the home drive, copy a file onto it. ✔ Home and removable media (on WSL the /mnt drives), never `/`; the file is in your Linux home.
-17. **G1** Video with sound; overlay. ✔ No crackle, in step; Audio line near 150 ms, 0 underruns.
-18. **D2** YouTube fullscreen on the remote for 30 s; overlay. ✔ Smooth; Codec H.264 AVC444v2, Decode on the GPU.
-19. **D6** Video playing, overlay open: minimize 5 s, restore. ✔ Catches up at once; Frames near 0.
-20. **D7** Keep still until YouTube hides its controls. ✔ The cursor disappears, no black square.
-21. **D8** *(Not built yet: skipped.)*
-22. **G6** Remote Sound settings, Input (or Voice Recorder); speak. ✔ Remote Audio microphone, level moves.
-23. **G5** Music for 10 minutes, overlay open. ✔ No skips; 0 underruns; buffer near 150 ms; drift within ±0.5%.
-24. **A14** *(terminal, last)* Start → your account → Sign out. ✔ The client exits with a readable reason.
+3. **B10** Look at the session in the taskbar and the window switcher (on WSLg, Windows' taskbar and Alt+Tab). ✔ rustytsc's icon (a monitor with an orange badge), not a generic one or the penguin. *(Needs the desktop entry: `sudo bash scripts/install-desktop.sh`.)*
+4. **B2** Drag an edge; maximize; restore. ✔ The remote takes the window's size within about a second each time.
+5. **B7** Ctrl+Alt+F12, move a remote window, Ctrl+Alt+F12. ✔ Every overlay line filled and updating; it hides.
+6. **B9** On a fractionally scaled monitor, windowed then fullscreen. ✔ Sharp 1:1, remote scale matches.
+7. **D1** Start menu, context menus, tooltips, drag windows, scroll, type. ✔ No garbage, black or stale areas.
+8. **E1** In Notepad: letters, digits, symbols, AltGr, dead keys, arrows, Home/End, F-keys; click out and back. ✔ Right characters; nothing sticks.
+9. **E2** Outside the window toggle Caps and Num Lock; click in and type. ✔ Remote lock state matches.
+10. **E3** Left, right, middle click; wheel both ways; horizontal wheel; back and forward in Explorer. ✔ All work.
+11. **E6** Ctrl+Alt+M, move, click, Ctrl+Alt+M. ✔ Pointer locks, remote moves by deltas, released.
+12. **F1** Local text with accents and an emoji into remote Notepad; remote text into a local editor. ✔ Exact both ways.
+13. **F2** About 1 MB of text each way. ✔ Arrives, or is refused cleanly; no hang.
+14. **F4** Remote image (Win+Shift+S) → `wl-paste -t image/png > /tmp/r.png`; local PNG (`wl-copy -t image/png < x.png`) → remote Paint. ✔ Whole, right colours and orientation.
+15. **F5** Word table → LibreOffice (or `wl-paste -t text/rtf`); `wl-copy -t text/html '<b>bold</b> <i>italic</i>'` → remote Word. ✔ Formatting survives (remote HTML only if the host policy allows it).
+16. **F6** Two files from remote Explorer → local file manager (or `wl-paste -t text/uri-list` + `cp`); a local file (`wl-copy -t text/uri-list file:///etc/hostname`) → remote desktop. ✔ Whole, with their names.
+17. **I1** This PC: open the home drive, copy a file onto it. ✔ Home and removable media (on WSL the /mnt drives), never `/`; the file is in your Linux home.
+18. **G1** Video with sound; overlay. ✔ No crackle, in step; Audio line near 150 ms, 0 underruns.
+19. **D2** YouTube fullscreen on the remote for 30 s; overlay. ✔ Smooth; Codec H.264 AVC444v2, Decode on the GPU.
+20. **D6** Video playing, overlay open: minimize 5 s, restore. ✔ Catches up at once; Frames near 0.
+21. **D7** Keep still until YouTube hides its controls. ✔ The cursor disappears, no black square.
+22. **D8** *(Not built yet: skipped.)*
+23. **G6** Remote Sound settings, Input (or Voice Recorder); speak. ✔ Remote Audio microphone, level moves.
+24. **G5** Music for 10 minutes, overlay open. ✔ No skips; 0 underruns; buffer near 150 ms; drift within ±0.5%.
+25. **A14** *(terminal, last)* Start → your account → Sign out. ✔ The client exits with a readable reason.
 
 ## 2. `wrong-password`: a wrong password, then the right one
 Automatic, but sign in: the runner sends a wrong password, then you type your username and password at the new prompt.
@@ -169,15 +170,16 @@ Automatic, but unlock the keyring when it asks. Lock it just before this group i
 Automatic. No session opens; it removes what group 31 saved.
 
 ## 36. `remoteapp-notepad`: RemoteApp, Notepad in windows of its own
-Setup: `--app=notepad`; Notepad opens as a window of its own. Every case is judged in the terminal (a RemoteApp session has no test panel).
-1. **K2** Click File, Edit and View on the menu bar, several times each, keeping the pointer on the menu bar (a menu used to show only once the pointer passed over it); Esc after each. Open View > Zoom, click into the submenu, Esc. ✔ Every menu shows at once above Notepad, with a thin grey border and no band along its bottom; the submenu stays open.
-2. **K3** Drag Notepad by its title bar (onto another screen too, if you have one); click its text and type. ✔ It follows the pointer, whole; click and letters land where they show.
-3. **K4** Drag its right, bottom, left and top edges and its bottom-right corner, bigger and smaller. ✔ Resize arrows; it follows live and the text rewraps; no band stays once you let go.
-4. **K5** Maximize and restore with the button, then by double-clicking the title bar; minimize, restore from the taskbar. ✔ Each at once; the earlier size and place come back; nothing black.
-5. **K6** Type a little; File > Save as; move the dialog, type a name, Cancel; type again. ✔ The dialog is its own window above Notepad with the blue outline; typing goes to it, then back to Notepad.
-6. **K7** Shrink Notepad to about 400×300 from its corner, open Edit, Esc, make it large again. ✔ The whole menu shows, past Notepad's bottom edge; no white strip down its left edge, no white area beside or below it.
-7. **K8** Type a word in a local window (this terminal), then click Notepad's text and type at once. ✔ The word stays local; Notepad's first letter shows.
-8. **K1** *(terminal, last)* Close Notepad with its ×, Don't save. ✔ Within about 2 s the remote session is logged off (by us or by the server) and the client exits by itself; no other window (no terminal) shows meanwhile.
+Setup: `--app=notepad`; Notepad opens as a window of its own. Every case is judged in the terminal (a RemoteApp session has no test panel). Automatic: K10 (the host sends Notepad's icons).
+1. **K11** Look at Notepad in the taskbar and the window switcher. ✔ Notepad's own icon, from the remote computer. *(Needs a compositor with xdg-toplevel-icon, such as KDE Plasma: skipped on WSLg.)*
+2. **K2** Click File, Edit and View on the menu bar, several times each, keeping the pointer on the menu bar (a menu used to show only once the pointer passed over it); Esc after each. Open View > Zoom, click into the submenu, Esc. ✔ Every menu shows at once above Notepad, with a thin grey border and no band along its bottom; the submenu stays open.
+3. **K3** Drag Notepad by its title bar (onto another screen too, if you have one); click its text and type. ✔ It follows the pointer, whole; click and letters land where they show.
+4. **K4** Drag its right, bottom, left and top edges and its bottom-right corner, bigger and smaller. ✔ Resize arrows; it follows live and the text rewraps; no band stays once you let go.
+5. **K5** Maximize and restore with the button, then by double-clicking the title bar; minimize, restore from the taskbar. ✔ Each at once; the earlier size and place come back; nothing black.
+6. **K6** Type a little; File > Save as; move the dialog, type a name, Cancel; type again. ✔ The dialog is its own window above Notepad with the blue outline; typing goes to it, then back to Notepad.
+7. **K7** Shrink Notepad to about 400×300 from its corner, open Edit, Esc, make it large again. ✔ The whole menu shows, past Notepad's bottom edge; no white strip down its left edge, no white area beside or below it.
+8. **K8** Type a word in a local window (this terminal), then click Notepad's text and type at once. ✔ The word stays local; Notepad's first letter shows.
+9. **K1** *(terminal, last)* Close Notepad with its ×, Don't save. ✔ Within about 2 s the remote session is logged off (by us or by the server) and the client exits by itself; no other window (no terminal) shows meanwhile.
 
 ## 37. `remoteapp-200-percent`: RemoteApp on a screen at 200 %
 Setup: `--app=notepad`, with the largest screen set to 200 % in the display settings before the group starts (Skip if you can't; set it back after). Judged in the terminal.

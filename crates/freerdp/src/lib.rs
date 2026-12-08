@@ -34,7 +34,7 @@ pub use clipfiles::{ClipFiles, FILE_LIST_FORMAT};
 pub use settings::{FileTrust, Settings, SettingsRef};
 pub use stats::{codec_name, Stats, Transport};
 pub use gfx::{GfxFrame, GfxOp, MAX_BATCH_BYTES};
-pub use rail::{exec_error, RailCommand, RailEvent, RailWindow};
+pub use rail::{exec_error, RailCommand, RailEvent, RailIcon, RailWindow};
 
 pub use freerdp_sys as sys;
 

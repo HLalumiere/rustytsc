@@ -59,6 +59,8 @@ pub(crate) struct Remote {
     /// Popups: the size it was last drawn at (a menu opening again shows what it held
     /// then, before the server draws anew).
     drawn_size: Option<(u32, u32)>,
+    /// Its icons from the server: small, then big.
+    icons: [Option<freerdp::RailIcon>; 2],
 }
 
 impl Remote {
@@ -209,6 +211,8 @@ pub(crate) struct Local {
     /// Popups: the graphics frame count when it opened, and when (see POPUP_FIRST_WAIT).
     opened_in: u64,
     opened_at: std::time::Instant,
+    /// The buffers of the icons given to its Wayland window (`icons::ToplevelIcons`).
+    icon_buffers: Vec<smithay_client_toolkit::shm::slot::Buffer>,
     /// Maximized as the compositor last said.
     maximized: bool,
 }
@@ -659,6 +663,20 @@ impl App {
                 }
             }
             RailEvent::MoveSize { id, start: true, kind, x, y } => self.rail_local_move(id, kind, (x, y)),
+            RailEvent::Icon { id, big, icon } => {
+                if crate::flags::debug("rail") {
+                    rail_log!("window {id}: {} icon {icon:?}", if big { "big" } else { "small" });
+                    super::icons::save(&icon, id, big);
+                }
+                let Some(r) = rail.windows.get_mut(&id) else { return };
+                r.icons[usize::from(big)] = Some(icon);
+                // A window already shown takes it now.
+                if let Some(Local { role: Role::Toplevel(w), icon_buffers, .. }) = &mut r.local {
+                    let icons: Vec<&freerdp::RailIcon> = r.icons.iter().flatten().collect();
+                    *icon_buffers = self.toplevel_icons.set(w, &icons, &mut self.pool, qh);
+                    w.commit();
+                }
+            }
             _ => {}
         }
     }
@@ -936,7 +954,7 @@ impl App {
         {
             let desk = { let d = self.shared.desktop(); (d.width, d.height) };
             let frames_run = self.gpu.as_ref().map_or(0, |g| g.frames_run());
-            let Self { rail, compositor, xdg_shell, subcompositor, viewporter, title: app_title, loop_handle, .. } = self;
+            let Self { rail, compositor, xdg_shell, subcompositor, viewporter, title: app_title, loop_handle, toplevel_icons, pool, .. } = self;
             let Some(rail) = rail.as_mut() else { return };
             let scale = rail.scale();
             let screen = rail.screen.unwrap_or(desk);
@@ -994,6 +1012,8 @@ impl App {
                         rail.logging_off = false;
                         eprintln!("remoteapp: a window showed during the logoff; waiting for it");
                     }
+                    let icons: Vec<&freerdp::RailIcon> = entry.icons.iter().flatten().collect();
+                    let mut icon_buffers = Vec::new();
                     let role = match (popup, parent, subcompositor.as_ref()) {
                         (true, Some((p, _, parent_surface, _)), Some(sc)) => {
                             let (sub, surface) = sc.create_subsurface(parent_surface, qh);
@@ -1004,11 +1024,12 @@ impl App {
                             let surface = compositor.create_surface(qh);
                             let window = xdg_shell.create_window(surface, WindowDecorations::RequestClient, qh);
                             window.set_title(title);
-                            window.set_app_id("io.github.hlalumiere.rustytsc");
+                            window.set_app_id(super::caps::app_id());
                             // Remote windows resize themselves (from their own frames),
                             // so the compositor keeps them at the server's size.
                             window.set_min_size(Some(to_local(size, scale)));
                             window.set_max_size(Some(to_local(size, scale)));
+                            icon_buffers = toplevel_icons.set(&window, &icons, pool, qh);
                             window.commit();
                             Role::Toplevel(window)
                         }
@@ -1036,7 +1057,7 @@ impl App {
                         });
                     }
                     let opened_in = frames_run;
-                    entry.local = Some(Local { gl: None, viewport, role, size, configured, frame_pending: false, dirty: true, resize: None, anchor: (false, false), awaiting_size: false, sent: None, sent_at: None, sent_size: None, show: 0, place_tries: 0, shown: (0, 0), unmaximizing: false, maximizing: false, maximized: false, mapped: false, crop: (0, 0, 0, 0), shown_crop: (0, 0, 0, 0), placed, opened_in, opened_at: std::time::Instant::now() });
+                    entry.local = Some(Local { gl: None, viewport, role, size, configured, frame_pending: false, dirty: true, resize: None, anchor: (false, false), awaiting_size: false, sent: None, sent_at: None, sent_size: None, show: 0, place_tries: 0, shown: (0, 0), unmaximizing: false, maximizing: false, maximized: false, mapped: false, crop: (0, 0, 0, 0), shown_crop: (0, 0, 0, 0), placed, opened_in, opened_at: std::time::Instant::now(), icon_buffers });
                     rail.shown_once = true;
                 }
                 Some(l) => {

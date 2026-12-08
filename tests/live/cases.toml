@@ -28,7 +28,7 @@
 [[session]]
 id = "windowed-desktop"
 title = "A 1600×900 window: display, input, clipboard, drives, microphone and sound"
-cases = ["A1", "H5", "B8", "B2", "B7", "B9", "H2", "D1", "E1", "E2", "E3", "E6", "F1", "F2", "F4", "F5", "F6", "A10", "I1", "I2", "G8", "G1", "D2", "D6", "D7", "D8", "G6", "G5", "A14"]
+cases = ["A1", "H5", "B8", "B10", "B2", "B7", "B9", "H2", "D1", "E1", "E2", "E3", "E6", "F1", "F2", "F4", "F5", "F6", "A10", "I1", "I2", "G8", "G1", "D2", "D6", "D7", "D8", "G6", "G5", "A14"]
 rdp = { "redirectclipboard" = "i:1", "redirectprinters" = "i:1", "audiocapturemode" = "i:1", "drivestoredirect" = "s:*;C:\\;/tmp;/no/such/folder" }
 raw = ["some future key:s:whatever", "not a setting line", "screen mode id:i:1", "screen mode id:i:1"]
 args = ["/w:1600", "/h:900", "--allow=clipboard,drives,microphone", "--debug=clip"]
@@ -304,6 +304,14 @@ title = "HiDPI / fractional scale"
 requires = ["fractional-scale"]
 steps = "On the fractionally scaled monitor: windowed, then Ctrl+Alt+Enter."
 pass = "Sharp 1:1 pixels, right size, the remote's scale factor matches the monitor."
+
+[[case]]
+id = "B10"
+area = "display"
+title = "The application's icon"
+requires = ["desktop-entry"]
+steps = "Look at the session's entry in the taskbar and in the window switcher (on WSLg, Windows' taskbar and Alt+Tab)."
+pass = "It shows rustytsc's icon (a monitor with an orange badge of two arrows), not a generic one (on WSLg, the Linux penguin)."
 
 # --- C. Multi-monitor (the monitors you chose) ------------------------------------------
 
@@ -940,7 +948,7 @@ forbid_log = ["signed in to the remote computer"]
 [[session]]
 id = "remoteapp-notepad"
 title = "RemoteApp: Notepad in windows of its own"
-cases = ["K2", "K3", "K4", "K5", "K6", "K7", "K8", "K1"]
+cases = ["K10", "K11", "K2", "K3", "K4", "K5", "K6", "K7", "K8", "K1"]
 args = ["--app=notepad"]
 
 [[case]]
@@ -1021,6 +1029,24 @@ steps = "Before this case, set the largest screen to 200 % in the display settin
 pass = "Notepad's text is sharp and as big as a local window's; the menus show where they open, each with one thin grey border and no black band; clicks land under the pointer; the cursor is the size of a local one (on WSLg a little blocky); the blue outline and the user label are in proportion."
 require_log = ["The remote session was logged off."]
 allow_errors = ["ERRINFO_LOGOFF_BY_USER"]
+
+[[case]]
+id = "K10"
+area = "remoteapp"
+title = "The remote computer sends window icons"
+auto = true
+steps = ""
+pass = "The host sends Notepad's icons; the log says whether this compositor can show them."
+require_log = ["remoteapp: the remote computer sends window icons"]
+
+[[case]]
+id = "K11"
+area = "remoteapp"
+title = "RemoteApp windows show their program's icon"
+terminal = true
+requires = ["toplevel-icon"]
+steps = "Look at Notepad's entry in the taskbar and in the window switcher."
+pass = "It shows Notepad's own icon, from the remote computer, not rustytsc's."
 
 # --- L. Cameras and USB devices ------------------------------------------------------------
 

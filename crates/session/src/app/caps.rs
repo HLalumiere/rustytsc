@@ -9,6 +9,19 @@ pub(super) fn is_wsl() -> bool {
     std::path::Path::new("/dev/dxg").exists()
 }
 
+/// The app_id our windows carry, which desktops match to a desktop entry for the icon:
+/// the entry's name (`data/io.github.hlalumiere.rustytsc.desktop`, installed by
+/// `scripts/install-desktop.sh`). WSLg keys each entry by the last dot-separated part of
+/// its file name only, and compares the app_id to that as it is, so there the app_id is
+/// that part.
+pub(super) fn app_id() -> &'static str {
+    if is_wsl() {
+        "rustytsc"
+    } else {
+        "io.github.hlalumiere.rustytsc"
+    }
+}
+
 impl App {
     /// Every capability with its answer and the reason.
     pub fn capabilities(&self) -> Vec<(&'static str, bool, String)> {
@@ -58,6 +71,32 @@ impl App {
         ));
         out.push(("monitors", outs.len() > 1, format!("{} monitor(s)", outs.len())));
         out.push(("bare-metal", !wsl, if wsl { "running under WSL (WSLg)".into() } else { "not WSL".into() }));
+        let icons = self.toplevel_icons.available();
+        out.push((
+            "toplevel-icon",
+            icons,
+            if icons { "xdg_toplevel_icon_manager_v1".into() } else { "the compositor lacks xdg_toplevel_icon_manager_v1".into() },
+        ));
+        let entry = desktop_entry();
+        out.push((
+            "desktop-entry",
+            entry.is_some(),
+            entry.unwrap_or_else(|| "rustytsc's desktop entry isn't installed (sudo bash scripts/install-desktop.sh)".into()),
+        ));
         out
     }
+}
+
+/// Where rustytsc's desktop entry is installed, among the folders the compositor reads
+/// (WSLg: only the system ones).
+fn desktop_entry() -> Option<String> {
+    let file = "applications/io.github.hlalumiere.rustytsc.desktop";
+    // Where to look, and how to name it (the home folder as ~, kept out of results).
+    let mut dirs = vec![("/usr/local/share".to_string(), "/usr/local/share"), ("/usr/share".to_string(), "/usr/share")];
+    if !is_wsl() {
+        if let Some(home) = std::env::var_os("HOME") {
+            dirs.insert(0, (format!("{}/.local/share", home.to_string_lossy()), "~/.local/share"));
+        }
+    }
+    dirs.into_iter().find(|(d, _)| std::path::Path::new(&format!("{d}/{file}")).exists()).map(|(_, shown)| format!("{shown}/{file}"))
 }

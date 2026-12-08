@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=rustytsc Remote Desktop
+GenericName=Remote Desktop Connection
+Comment=Connect to a Windows computer over RDP
+Exec=rustytsc-session %f
+Icon=io.github.hlalumiere.rustytsc
+Terminal=false
+Categories=Network;RemoteAccess;
+MimeType=application/x-rdp;
+Keywords=RDP;mstsc;remote;desktop;Windows;
+StartupWMClass=io.github.hlalumiere.rustytsc

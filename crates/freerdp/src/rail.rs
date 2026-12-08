@@ -67,7 +67,31 @@ pub enum RailEvent {
     MoveSize { id: u32, start: bool, kind: u16, x: i16, y: i16 },
     /// The window's size limits.
     MinMax { id: u32, min: (i16, i16), max: (i16, i16) },
+    /// The window's icon: the small one (16×16 at 100 %), or the big one (`big`, 32×32,
+    /// or up to 96×96 when the client says it takes large icons).
+    Icon { id: u32, big: bool, icon: RailIcon },
 }
+
+/// A window icon from the server: straight-alpha pixels, B, G, R, A in memory (as
+/// `wl_shm`'s ARGB8888 on little-endian machines, before premultiplying), rows top
+/// first.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RailIcon {
+    pub width: u32,
+    pub height: u32,
+    pub bgra: std::sync::Arc<[u8]>,
+}
+
+impl std::fmt::Debug for RailIcon {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "RailIcon({}x{})", self.width, self.height)
+    }
+}
+
+/// Icons the server cached, by (cache id, entry): Windows sends each icon once, then
+/// refers to it. The server keeps to the client's cache sizes (3 caches of 12 entries
+/// by default); this bounds us in any case.
+const MAX_CACHED_ICONS: usize = 256;
 
 /// A client message for the server.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,11 +116,18 @@ pub(crate) struct Channel {
     /// The program was started. Once per session: the server says the desktop is ready
     /// again (after a monitor layout, or a reconnect), with the program still running.
     started: std::sync::atomic::AtomicBool,
+    /// The server's cached icons (window orders only arrive on the session thread; the
+    /// lock is for the type).
+    icons: std::sync::Mutex<std::collections::HashMap<(u32, u32), RailIcon>>,
 }
 
 impl Channel {
-    pub(crate) const fn new() -> Self {
-        Self { ptr: AtomicPtr::new(std::ptr::null_mut()), started: std::sync::atomic::AtomicBool::new(false) }
+    pub(crate) fn new() -> Self {
+        Self { ptr: AtomicPtr::new(std::ptr::null_mut()), started: std::sync::atomic::AtomicBool::new(false), icons: Default::default() }
+    }
+
+    fn icons(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<(u32, u32), RailIcon>> {
+        self.icons.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -114,6 +145,8 @@ pub(crate) unsafe fn connected(ctx: *mut sys::rdpContext, rail: *mut sys::RailCl
     window.WindowCreate = Some(window_create);
     window.WindowUpdate = Some(window_update);
     window.WindowDelete = Some(window_delete);
+    window.WindowIcon = Some(window_icon);
+    window.WindowCachedIcon = Some(window_cached_icon);
     window.MonitoredDesktop = Some(monitored_desktop);
     state(ctx).rail.ptr.store(rail, Ordering::Release);
 }
@@ -219,6 +252,96 @@ unsafe fn window(info: &sys::WINDOW_ORDER_INFO, s: &sys::WINDOW_STATE_ORDER) -> 
     }
 }
 
+/// The largest icon side we take (MS-RDPERP's are 16, 32 or up to 96 pixels).
+const MAX_ICON_SIDE: u32 = 256;
+
+/// The icon in `info` as straight-alpha BGRA, or `None` if FreeRDP can't convert it
+/// (1 and 4 bits per pixel, or sizes that don't add up).
+unsafe fn icon(info: &sys::ICON_INFO) -> Option<RailIcon> {
+    let (w, h) = (info.width, info.height);
+    if w == 0 || h == 0 || w > MAX_ICON_SIDE || h > MAX_ICON_SIDE || info.bitsColor.is_null() {
+        return None;
+    }
+    let mut bgra = vec![0u8; (w * h * 4) as usize];
+    let len16 = |n: u32| u16::try_from(n).ok();
+    let ok = sys::freerdp_image_copy_from_icon_data(
+        bgra.as_mut_ptr(),
+        crate::session::PIXEL_FORMAT_BGRA32,
+        w * 4,
+        0,
+        0,
+        w as u16,
+        h as u16,
+        info.bitsColor,
+        len16(info.cbBitsColor)?,
+        info.bitsMask,
+        if info.bitsMask.is_null() { 0 } else { len16(info.cbBitsMask)? },
+        info.colorTable,
+        if info.colorTable.is_null() { 0 } else { len16(info.cbColorTable)? },
+        info.bpp,
+    );
+    if ok == 0 {
+        return None;
+    }
+    let mask = (!info.bitsMask.is_null()).then(|| std::slice::from_raw_parts(info.bitsMask, info.cbBitsMask as usize));
+    fix_alpha(&mut bgra, w, h, info.bpp, mask);
+    Some(RailIcon { width: w, height: h, bgra: bgra.into() })
+}
+
+/// A 32-bit icon whose alpha is all zero is an old-style one: its transparency is in the
+/// AND mask, which FreeRDP applies only to icons without an alpha channel. Apply it here
+/// (a bit set: transparent), or make it opaque without a usable mask.
+fn fix_alpha(bgra: &mut [u8], w: u32, h: u32, bpp: u32, mask: Option<&[u8]>) {
+    if bpp != 32 || bgra.chunks(4).any(|p| p[3] != 0) {
+        return;
+    }
+    let (w, h) = (w as usize, h as usize);
+    // DIB rows are 4-byte aligned and stored bottom first.
+    let stride = w.div_ceil(8).next_multiple_of(4);
+    let mask = mask.filter(|m| m.len() >= stride * (h - 1) + w.div_ceil(8));
+    for y in 0..h {
+        for x in 0..w {
+            let clear = mask.is_some_and(|m| m[stride * (h - 1 - y) + x / 8] & (0x80 >> (x % 8)) != 0);
+            bgra[(y * w + x) * 4 + 3] = if clear { 0 } else { 0xff };
+        }
+    }
+}
+
+unsafe extern "C" fn window_icon(ctx: *mut sys::rdpContext, info: *const sys::WINDOW_ORDER_INFO, order: *const sys::WINDOW_ICON_ORDER) -> sys::BOOL {
+    guard(1, || {
+        let (info, ii) = (&*info, (*order).iconInfo);
+        if ii.is_null() {
+            return 1;
+        }
+        let ii = &*ii;
+        let Some(icon) = icon(ii) else {
+            eprintln!("remoteapp: a window icon couldn't be read ({}x{}, {} bits)", ii.width, ii.height, ii.bpp);
+            return 1;
+        };
+        // Cache id 0xFF: not to be cached.
+        if ii.cacheId != 0xff {
+            let mut icons = state(ctx).rail.icons();
+            if icons.len() < MAX_CACHED_ICONS || icons.contains_key(&(ii.cacheId, ii.cacheEntry)) {
+                icons.insert((ii.cacheId, ii.cacheEntry), icon.clone());
+            }
+        }
+        emit(ctx, RailEvent::Icon { id: info.windowId, big: info.fieldFlags & sys::WINDOW_ORDER_FIELD_ICON_BIG != 0, icon });
+        1
+    })
+}
+
+unsafe extern "C" fn window_cached_icon(ctx: *mut sys::rdpContext, info: *const sys::WINDOW_ORDER_INFO, order: *const sys::WINDOW_CACHED_ICON_ORDER) -> sys::BOOL {
+    guard(1, || {
+        let (info, c) = (&*info, &(*order).cachedIcon);
+        let icon = state(ctx).rail.icons().get(&(c.cacheId, c.cacheEntry)).cloned();
+        match icon {
+            Some(icon) => emit(ctx, RailEvent::Icon { id: info.windowId, big: info.fieldFlags & sys::WINDOW_ORDER_FIELD_ICON_BIG != 0, icon }),
+            None => eprintln!("remoteapp: the server named an icon it never sent ({}:{})", c.cacheId, c.cacheEntry),
+        }
+        1
+    })
+}
+
 unsafe extern "C" fn window_create(ctx: *mut sys::rdpContext, info: *const sys::WINDOW_ORDER_INFO, s: *const sys::WINDOW_STATE_ORDER) -> sys::BOOL {
     guard(1, || {
         emit(ctx, RailEvent::Window { new: true, window: window(&*info, &*s) });
@@ -313,5 +436,37 @@ pub fn exec_error(code: u16) -> &'static str {
         6 => "the program couldn't start",
         7 => "the session is locked",
         _ => "unknown error",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fix_alpha;
+
+    #[test]
+    fn old_style_icons_take_their_transparency_from_the_mask() {
+        // 2×2, 32 bits, alpha all zero. Mask rows bottom first, 4 bytes each: the bottom
+        // row clears its left pixel, the top row its right one.
+        let mut px = vec![9u8; 16];
+        px.iter_mut().skip(3).step_by(4).for_each(|a| *a = 0);
+        let mask = [0x80, 0, 0, 0, 0x40, 0, 0, 0];
+        fix_alpha(&mut px, 2, 2, 32, Some(&mask));
+        let alpha: Vec<u8> = px.iter().skip(3).step_by(4).copied().collect();
+        assert_eq!(alpha, [0xff, 0, 0, 0xff]);
+    }
+
+    #[test]
+    fn icons_with_alpha_or_without_a_usable_mask() {
+        let mut px = vec![0u8; 16];
+        px[7] = 0x80;
+        let before = px.clone();
+        fix_alpha(&mut px, 2, 2, 32, Some(&[0xff; 8]));
+        assert_eq!(px, before, "an icon with alpha keeps it");
+        let mut px = vec![0u8; 16];
+        fix_alpha(&mut px, 2, 2, 32, Some(&[0xff; 2]));
+        assert!(px.iter().skip(3).step_by(4).all(|&a| a == 0xff), "a short mask: opaque");
+        let mut px = vec![0u8; 12];
+        fix_alpha(&mut px, 2, 2, 24, None);
+        assert!(px.iter().all(|&b| b == 0), "only 32-bit icons");
     }
 }
