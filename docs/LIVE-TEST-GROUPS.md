@@ -198,7 +198,7 @@ Setup: `--app=notepad`; Notepad opens as a window of its own. Every case is judg
 3. **K4** Drag its right, bottom, left and top edges and its bottom-right corner, bigger and smaller. ✔ Resize arrows; it follows live and the text rewraps; no band stays once you let go.
 4. **K5** Maximize and restore with the button, then by double-clicking the title bar; minimize, restore from the taskbar. ✔ Each at once; the earlier size and place come back; nothing black.
 5. **K6** Type a little; File > Save as; move the dialog, type a name, Cancel; type again. ✔ The dialog is its own window above Notepad with the blue outline; typing goes to it, then back to Notepad.
-6. **K7** Shrink Notepad to about 400×300 from its corner, open Edit, Esc, make it large again. ✔ The menu shows only within the window; no white area beside or below it.
+6. **K7** Shrink Notepad to about 400×300 from its corner, open Edit, Esc, make it large again. ✔ The whole menu shows, past Notepad's bottom edge; no white strip down its left edge, no white area beside or below it.
 7. **K8** Type a word in a local window (this terminal), then click Notepad's text and type at once. ✔ The word stays local; Notepad's first letter shows.
 8. **K1** *(terminal, last)* Close Notepad with its ×, Don't save. ✔ Within about 2 s the remote session is logged off (by us or by the server) and the client exits by itself; no other window (no terminal) shows meanwhile.
 

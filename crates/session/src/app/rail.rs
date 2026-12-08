@@ -336,17 +336,17 @@ fn resize_area(monitors: &[(i32, i32, i32, i32)], kind: u16, w: (i32, i32, i32, 
 /// A toplevel a popup can go on: its id, remote position, surface and local size.
 type ParentTop = (u32, (i32, i32), WlSurface, (u32, u32));
 
-/// What to cut off a popup of `size` at `at` in its parent of `parent` (left, top,
-/// right, bottom) so that it stays inside; never all of it.
-fn popup_crop(at: (i32, i32), size: (u32, u32), parent: (u32, u32)) -> (u32, u32, u32, u32) {
-    let cut = |from: i32, len: u32, room: u32| -> (u32, u32) {
+/// What to cut off a popup of `size` at `at` from its parent's corner (left, top,
+/// right, bottom): the part left of or above the parent, never all of it. On WSLg
+/// that part shows white, as a strip down the window's edge; past the right and
+/// bottom edges a popup shows whole (its window's geometry keeps WSLg from growing
+/// the window to hold it).
+fn popup_crop(at: (i32, i32), size: (u32, u32)) -> (u32, u32, u32, u32) {
+    let lead = |from: i32, len: u32| -> u32 {
         let lead = (-from).max(0) as u32;
-        let trail = (from + len as i32 - room as i32).max(0) as u32;
-        if lead + trail >= len { (0, 0) } else { (lead, trail) }
+        if lead >= len { 0 } else { lead }
     };
-    let (l, r) = cut(at.0, size.0, parent.0);
-    let (t, b) = cut(at.1, size.1, parent.1);
-    (l, t, r, b)
+    (lead(at.0, size.0), lead(at.1, size.1), 0, 0)
 }
 
 /// The order to draw (commit) windows in, from (id, is a popup) and the server's z-order
@@ -913,7 +913,7 @@ impl App {
                 rail_log!("{line}");
             }
             let popup = is_popup && parent.is_some() && subcompositor.is_some();
-            let parent_at = parent.as_ref().map(|(k, o, _, ps)| (*k, *o, *ps));
+            let parent_at = parent.as_ref().map(|(k, o, ..)| (*k, *o));
             let entry = rail.windows.get_mut(&id).expect("present");
             if !visible || current.is_some_and(|p| p.is_some() != popup) {
                 // Hidden, or changed kind (a popup becoming a dialog): starts over.
@@ -1026,10 +1026,10 @@ impl App {
             }
             if let Role::Popup { sub, parent: p, .. } = &l.role {
                 // Placed relative to its parent (applies with the parent's next commit),
-                // cut to it.
-                if let Some((_, poff, psize)) = parent_at.filter(|(k, ..)| k == p) {
+                // cut where it sticks out left or above.
+                if let Some((_, poff)) = parent_at.filter(|(k, ..)| k == p) {
                     let at = (offset.0 - poff.0, offset.1 - poff.1);
-                    l.crop = popup_crop(at, size, psize);
+                    l.crop = popup_crop(at, size);
                     sub.set_position(at.0 + l.crop.0 as i32, at.1 + l.crop.1 as i32);
                     l.dirty = true;
                     l.placed = true;
@@ -1147,6 +1147,11 @@ impl App {
             if l.shown != l.size || l.shown_crop != l.crop {
                 if let Some(v) = &l.viewport {
                     v.set_destination(out.0 as i32, out.1 as i32);
+                }
+                // The window is its own surface: without this, xdg takes the box around
+                // it and its menus, and WSLg grows the Windows window to hold them.
+                if let Role::Toplevel(w) = &l.role {
+                    smithay_client_toolkit::shell::xdg::XdgSurface::xdg_surface(w).set_window_geometry(0, 0, out.0 as i32, out.1 as i32);
                 }
                 l.shown = l.size;
                 l.shown_crop = l.crop;
@@ -1616,12 +1621,13 @@ mod tests {
     }
 
     #[test]
-    fn popups_are_cut_to_their_parent() {
-        assert_eq!(popup_crop((-9, 76), (252, 460), (1200, 672)), (9, 0, 0, 0));
-        assert_eq!(popup_crop((10, 10), (100, 100), (1200, 672)), (0, 0, 0, 0));
-        assert_eq!(popup_crop((1150, 600), (100, 100), (1200, 672)), (0, 0, 50, 28));
+    fn popups_are_cut_left_and_above_their_parent() {
+        assert_eq!(popup_crop((-9, 76), (252, 460)), (9, 0, 0, 0));
+        assert_eq!(popup_crop((10, -4), (100, 100)), (0, 4, 0, 0));
+        // Past the right and bottom edges: shown whole.
+        assert_eq!(popup_crop((1150, 600), (100, 100)), (0, 0, 0, 0));
         // Entirely outside: shown whole rather than not at all.
-        assert_eq!(popup_crop((-200, 0), (100, 100), (1200, 672)), (0, 0, 0, 0));
+        assert_eq!(popup_crop((-200, 0), (100, 100)), (0, 0, 0, 0));
     }
 
     #[test]

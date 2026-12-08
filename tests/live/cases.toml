@@ -957,10 +957,10 @@ pass = "The dialog shows in a window of its own above Notepad, with the blue out
 [[case]]
 id = "K7"
 area = "remoteapp"
-title = "A menu cut to its window"
+title = "A menu past its window's edge"
 terminal = true
 steps = "Make Notepad small (about 400×300) from its corner, open Edit, then Esc. Make it large again."
-pass = "The menu shows only within Notepad's window (the part past its edge is cut); no white area appears beside or below the window."
+pass = "The whole menu shows, running past Notepad's bottom edge; no white strip down Notepad's left edge and no white area beside or below the window."
 
 [[case]]
 id = "K8"
