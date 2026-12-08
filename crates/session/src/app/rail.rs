@@ -133,6 +133,23 @@ fn leaves_maximized(from: u32, to: u32) -> bool {
     matches!(from, SW_MAXIMIZE | SW_MINIMIZE) && !matches!(to, SW_MAXIMIZE | SW_MINIMIZE)
 }
 
+/// A size in remote pixels as local logical pixels, at `scale` remote pixels each.
+fn to_local(size: (u32, u32), scale: f64) -> (u32, u32) {
+    let f = |v: u32| ((f64::from(v) / scale).round() as u32).max(1);
+    (f(size.0), f(size.1))
+}
+
+/// A size in local logical pixels as remote pixels.
+fn to_remote(size: (u32, u32), scale: f64) -> (u32, u32) {
+    let f = |v: u32| ((f64::from(v) * scale).round() as u32).max(1);
+    (f(size.0), f(size.1))
+}
+
+/// A remote offset as a local logical one.
+fn offset_to_local(at: (i32, i32), scale: f64) -> (i32, i32) {
+    ((f64::from(at.0) / scale).round() as i32, (f64::from(at.1) / scale).round() as i32)
+}
+
 /// How a remote window shows locally.
 enum Role {
     Toplevel(Window),
@@ -178,9 +195,9 @@ pub(crate) struct Local {
     maximizing: bool,
     /// It has drawn once (its Wayland window is mapped).
     mapped: bool,
-    /// A popup's parts cut off where it leaves its parent window (left, top, right,
-    /// bottom), as shown: WSLg grows the parent to hold them, white where they are
-    /// transparent (menus' shadow edges).
+    /// A popup's parts cut off (left, top, right, bottom), as shown: where it leaves its
+    /// parent window left or above (see `popup_crop`), and right and bottom to an even
+    /// size at 200 % (see `popup_cut`).
     crop: (u32, u32, u32, u32),
     /// The crop the viewport has.
     shown_crop: (u32, u32, u32, u32),
@@ -349,6 +366,25 @@ fn popup_crop(at: (i32, i32), size: (u32, u32)) -> (u32, u32, u32, u32) {
     (lead(at.0, size.0), lead(at.1, size.1), 0, 0)
 }
 
+/// What to cut off a popup: where it leaves its parent left or above (`popup_crop`),
+/// then a pixel or so more right and bottom so that what is left is a whole number of
+/// logical pixels at an integer `scale`. A popup 539 px tall at 200 % would show 270
+/// logical pixels tall, 540 on the screen: WSLg leaves the extra row unpainted, a line
+/// along the bottom (and the right) of every menu. (Those edges are a menu's transparent
+/// shadow margin.)
+fn popup_cut(at: (i32, i32), size: (u32, u32), scale: f64) -> (u32, u32, u32, u32) {
+    let c = popup_crop(at, size);
+    let k = scale.round().max(1.0) as u32;
+    if (scale - f64::from(k)).abs() > 1e-6 {
+        return c;
+    }
+    let extra = |len: u32, cut: u32| -> u32 {
+        let left = len.saturating_sub(cut);
+        if left > k { left % k } else { 0 }
+    };
+    (c.0, c.1, c.2 + extra(size.0, c.0 + c.2), c.3 + extra(size.1, c.1 + c.3))
+}
+
 /// The order to draw (commit) windows in, from (id, is a popup) and the server's z-order
 /// (top first): toplevels, then popups, each from the bottom up (windows the z-order
 /// doesn't list first). A menu is placed with its window's commit, so it draws after it.
@@ -423,6 +459,9 @@ pub(crate) struct Rail {
     /// The monitor layout sent, when the remote desktop covers the local screens, and
     /// `selectedmonitors`: it follows them as they change.
     layout: Option<(layout::Layout, Vec<u32>)>,
+    /// Remote pixels per local logical pixel: the scale of the screen remote windows are
+    /// placed on (`Rail::place`), whose DPI Windows draws them at. 0 until known (1).
+    scale: f64,
 }
 
 /// A server move or size loop kept running while the compositor moves or resizes.
@@ -445,6 +484,11 @@ impl Rail {
         let big = monitors.iter().max_by_key(|m| i64::from(m.2 - m.0) * i64::from(m.3 - m.1)).copied().unwrap_or((0, 0, 1, 1));
         let at = (big.0, big.1);
         (at, resize_area(&monitors, 8, (at.0, at.1, at.0 + 1, at.1 + 1)))
+    }
+
+    /// Remote pixels per local logical pixel (see `scale`).
+    fn scale(&self) -> f64 {
+        if self.scale > 0.0 { self.scale } else { 1.0 }
     }
 
     /// The remote desktop's top-left corner in window-order coordinates. Those put the
@@ -487,9 +531,22 @@ impl App {
     pub fn set_remote_app_layout(&mut self, layout: layout::Layout, selected: Vec<u32>) {
         let rects = layout.monitors.iter().map(|m| (m.left, m.top, m.right, m.bottom)).collect();
         self.set_remote_app_monitors(rects);
+        // Windows draws the windows at the DPI of the screen they are placed on, the
+        // largest (`Rail::place`).
+        let big = layout.monitors.iter().max_by_key(|m| i64::from(m.right - m.left) * i64::from(m.bottom - m.top));
+        let scale = big.map_or(1.0, |m| f64::from(m.desktop_scale_factor) / 100.0);
         if let Some(r) = self.rail.as_mut() {
+            if r.scale != scale && crate::flags::debug("rail") {
+                rail_log!("windows show at scale {scale}");
+            }
+            r.scale = scale;
             r.layout = Some((layout, selected));
         }
+    }
+
+    /// Remote pixels per logical pixel in a RemoteApp session (`None`: not one).
+    pub(super) fn rail_scale(&self) -> Option<f64> {
+        self.rail.as_ref().map(Rail::scale)
     }
 
     /// The remote desktop follows the local screens.
@@ -674,6 +731,7 @@ impl App {
         let Some(edge) = resize_edge(kind) else { return false };
         let desk = { let d = self.shared.desktop(); (d.width, d.height) };
         let Some((_, area)) = self.rail.as_ref().map(|r| r.place(desk)) else { return false };
+        let scale = self.rail.as_ref().map_or(1.0, Rail::scale);
         let seat = self.seat_state.seats().next();
         let serial = self.last_serial;
         let Some(r) = self.rail.as_mut().and_then(|rail| rail.windows.get_mut(&id)) else { return false };
@@ -692,8 +750,8 @@ impl App {
         let max_h = if vertical { room(area.3 - offset.1) } else { size.1 };
         let max_size = (max_w.min(max.0).max(1), max_h.min(max.1).max(1));
         let min_size = (min.0.clamp(1, max_size.0), min.1.clamp(1, max_size.1));
-        w.set_min_size(Some(min_size));
-        w.set_max_size(Some(max_size));
+        w.set_min_size(Some(to_local(min_size, scale)));
+        w.set_max_size(Some(to_local(max_size, scale)));
         w.commit();
         w.resize(&seat, serial, edge);
         l.resize = Some(Resize { started: false, min: min_size, max: max_size });
@@ -725,8 +783,9 @@ impl App {
             }
         }
         let Some(rail) = self.rail.as_mut() else { return false };
+        let scale = rail.scale();
         let hit = rail.windows.iter().find_map(|(&id, r)| match &r.local {
-            Some(l @ Local { role: Role::Toplevel(_), .. }) if l.surface() == &e.surface => Some((id, r.resizable(), l.size, l.resize.is_some())),
+            Some(l @ Local { role: Role::Toplevel(_), .. }) if l.surface() == &e.surface => Some((id, r.resizable(), to_local(l.size, scale), l.resize.is_some())),
             _ => None,
         });
         let kind = match (&e.kind, hit) {
@@ -817,8 +876,10 @@ impl App {
 
     /// A resize the compositor never started: back to the window's own size.
     fn rail_cancel_resize(&mut self, id: u32) {
-        let Some(r) = self.rail.as_mut().and_then(|rail| rail.windows.get_mut(&id)) else { return };
-        let size = r.size;
+        let Some(rail) = self.rail.as_mut() else { return };
+        let scale = rail.scale();
+        let Some(r) = rail.windows.get_mut(&id) else { return };
+        let size = to_local(r.size, scale);
         let Some(l) = r.local.as_mut() else { return };
         l.resize = None;
         if let Role::Toplevel(w) = &l.role {
@@ -877,6 +938,7 @@ impl App {
             let frames_run = self.gpu.as_ref().map_or(0, |g| g.frames_run());
             let Self { rail, compositor, xdg_shell, subcompositor, viewporter, title: app_title, loop_handle, .. } = self;
             let Some(rail) = rail.as_mut() else { return };
+            let scale = rail.scale();
             let screen = rail.screen.unwrap_or(desk);
             let Some(r) = rail.windows.get(&id) else { return };
             let (visible, is_popup, size, offset, owner, show) = (r.visible(screen), r.is_popup(), r.size, r.offset, r.owner, r.show);
@@ -945,8 +1007,8 @@ impl App {
                             window.set_app_id("io.github.hlalumiere.rustytsc");
                             // Remote windows resize themselves (from their own frames),
                             // so the compositor keeps them at the server's size.
-                            window.set_min_size(Some(size));
-                            window.set_max_size(Some(size));
+                            window.set_min_size(Some(to_local(size, scale)));
+                            window.set_max_size(Some(to_local(size, scale)));
                             window.commit();
                             Role::Toplevel(window)
                         }
@@ -959,7 +1021,8 @@ impl App {
                             Role::Popup { surface, .. } => surface,
                         };
                         let v = vp.get_viewport(surface, qh, ());
-                        v.set_destination(size.0 as i32, size.1 as i32);
+                        let local = to_local(size, scale);
+                        v.set_destination(local.0 as i32, local.1 as i32);
                         v
                     });
                     let configured = matches!(role, Role::Popup { .. });
@@ -973,7 +1036,7 @@ impl App {
                         });
                     }
                     let opened_in = frames_run;
-                    entry.local = Some(Local { gl: None, viewport, role, size, configured, frame_pending: false, dirty: true, resize: None, anchor: (false, false), awaiting_size: false, sent: None, sent_at: None, sent_size: None, show: 0, place_tries: 0, shown: size, unmaximizing: false, maximizing: false, maximized: false, mapped: false, crop: (0, 0, 0, 0), shown_crop: (0, 0, 0, 0), placed, opened_in, opened_at: std::time::Instant::now() });
+                    entry.local = Some(Local { gl: None, viewport, role, size, configured, frame_pending: false, dirty: true, resize: None, anchor: (false, false), awaiting_size: false, sent: None, sent_at: None, sent_size: None, show: 0, place_tries: 0, shown: (0, 0), unmaximizing: false, maximizing: false, maximized: false, mapped: false, crop: (0, 0, 0, 0), shown_crop: (0, 0, 0, 0), placed, opened_in, opened_at: std::time::Instant::now() });
                     rail.shown_once = true;
                 }
                 Some(l) => {
@@ -1016,8 +1079,8 @@ impl App {
             // minimized (Windows parks it, tiny, far off-screen).
             if l.show != SW_MAXIMIZE && l.show != SW_MINIMIZE && !l.unmaximizing && l.size != size {
                 if let Role::Toplevel(w) = &l.role {
-                    w.set_min_size(Some(size));
-                    w.set_max_size(Some(size));
+                    w.set_min_size(Some(to_local(size, scale)));
+                    w.set_max_size(Some(to_local(size, scale)));
                     w.commit();
                 }
                 l.size = size;
@@ -1029,8 +1092,9 @@ impl App {
                 // cut where it sticks out left or above.
                 if let Some((_, poff)) = parent_at.filter(|(k, ..)| k == p) {
                     let at = (offset.0 - poff.0, offset.1 - poff.1);
-                    l.crop = popup_crop(at, size);
-                    sub.set_position(at.0 + l.crop.0 as i32, at.1 + l.crop.1 as i32);
+                    l.crop = popup_cut(at, size, scale);
+                    let pos = offset_to_local((at.0 + l.crop.0 as i32, at.1 + l.crop.1 as i32), scale);
+                    sub.set_position(pos.0, pos.1);
                     l.dirty = true;
                     l.placed = true;
                 }
@@ -1057,11 +1121,13 @@ impl App {
     pub(super) fn rail_present(&mut self, qh: &QueueHandle<Self>) {
         let Self { rail, gpu, user, host, .. } = self;
         let (Some(rail), Some(g)) = (rail.as_mut(), gpu.as_mut()) else { return };
+        let scale = rail.scale();
         // Title-bar label of who is signed in where, as on the connection bar.
-        g.set_label(&match user {
+        let label = match user {
             Some(u) => format!("{u} @ {host}"),
             None => host.clone(),
-        });
+        };
+        g.set_label(&label, scale);
         let mut drew = false;
         // Parents of popups placed since they last drew: redrawn below (committing).
         let mut recommit = Vec::new();
@@ -1113,6 +1179,7 @@ impl App {
                 }
                 continue;
             }
+
             if crate::flags::debug("rail") {
                 let kind = if matches!(l.role, Role::Popup { .. }) { "popup" } else { "window" };
                 rail_log!("{kind} {id} drawn at {:?}, crop {:?}", l.size, l.crop);
@@ -1126,6 +1193,7 @@ impl App {
                     Ok(mut t) => {
                         // Remote windows are framed in the connection bar's blue, to tell
                         // them from local ones (not their menus and other popups).
+                        t.set_scale(scale);
                         if matches!(l.role, Role::Toplevel(_)) {
                             t.set_outline(Some(crate::ui::ACCENT));
                             t.set_labelled(true);
@@ -1144,14 +1212,17 @@ impl App {
             }
             // The shown size changes with the picture drawn at it (committed by the swap
             // below): committed before, the old picture would show stretched.
+            // Remote pixels shown 1:1 on the screen's pixels: the surface is the size over
+            // the scale.
             if l.shown != l.size || l.shown_crop != l.crop {
+                let local = to_local(out, scale);
                 if let Some(v) = &l.viewport {
-                    v.set_destination(out.0 as i32, out.1 as i32);
+                    v.set_destination(local.0 as i32, local.1 as i32);
                 }
                 // The window is its own surface: without this, xdg takes the box around
                 // it and its menus, and WSLg grows the Windows window to hold them.
                 if let Role::Toplevel(w) = &l.role {
-                    smithay_client_toolkit::shell::xdg::XdgSurface::xdg_surface(w).set_window_geometry(0, 0, out.0 as i32, out.1 as i32);
+                    smithay_client_toolkit::shell::xdg::XdgSurface::xdg_surface(w).set_window_geometry(0, 0, local.0 as i32, local.1 as i32);
                 }
                 l.shown = l.size;
                 l.shown_crop = l.crop;
@@ -1311,6 +1382,7 @@ impl App {
     /// resizes it. True if it is a RemoteApp window.
     pub(super) fn rail_configure(&mut self, window: &Window, c: &WindowConfigure, qh: &QueueHandle<Self>) -> bool {
         let Some(rail) = self.rail.as_mut() else { return false };
+        let scale = rail.scale();
         let found = rail.windows.iter_mut().find(|(_, r)| matches!(&r.local, Some(Local { role: Role::Toplevel(w), .. }) if w == window));
         let Some((&id, r)) = found else { return false };
         let Some(l) = r.local.as_mut() else { return false };
@@ -1335,7 +1407,7 @@ impl App {
         }
         // Maximized, the compositor's size; the remote picture shows from the corner.
         if let (SW_MAXIMIZE, (Some(w), Some(h))) = (l.show, c.new_size) {
-            let size = (w.get(), h.get());
+            let size = to_remote((w.get(), h.get()), scale);
             if size != l.size {
                 l.size = size;
 
@@ -1343,7 +1415,8 @@ impl App {
         }
         if let Some(rs) = l.resize.as_mut() {
             if let (Some(w), Some(h)) = c.new_size {
-                let size = (w.get().clamp(rs.min.0, rs.max.0), h.get().clamp(rs.min.1, rs.max.1));
+                let size = to_remote((w.get(), h.get()), scale);
+                let size = (size.0.clamp(rs.min.0, rs.max.0), size.1.clamp(rs.min.1, rs.max.1));
                 if size != l.size {
                     l.size = size;
                     // Windows redraws at each size as it goes: one size in flight at a
@@ -1369,8 +1442,8 @@ impl App {
             l.awaiting_size = l.size != r.size;
             // Held at this size again; the server's answer may still change it.
             if let Role::Toplevel(w) = &l.role {
-                w.set_min_size(Some(l.size));
-                w.set_max_size(Some(l.size));
+                w.set_min_size(Some(to_local(l.size, scale)));
+                w.set_max_size(Some(to_local(l.size, scale)));
                 w.commit();
             }
             if let Some(h) = held {
@@ -1476,7 +1549,8 @@ impl App {
         // A cropped popup's surface starts at the crop.
         let (dx, dy) = (dx + f64::from(l.crop.0), dy + f64::from(l.crop.1));
         let (ox, oy) = rail.origin();
-        Some((r.offset.0 + (pos.0 + dx).floor() as i32 - ox, r.offset.1 + (pos.1 + dy).floor() as i32 - oy))
+        let s = rail.scale();
+        Some((r.offset.0 + (pos.0 * s + dx).floor() as i32 - ox, r.offset.1 + (pos.1 * s + dy).floor() as i32 - oy))
     }
 
     /// `--debug=rail`: trace a pointer event on a RemoteApp window. Enter and leave are
@@ -1589,6 +1663,17 @@ mod tests {
     }
 
     #[test]
+    fn sizes_convert_between_remote_and_local_pixels() {
+        assert_eq!(to_local((1222, 642), 2.0), (611, 321));
+        assert_eq!(to_remote((611, 321), 2.0), (1222, 642));
+        assert_eq!(to_local((1222, 642), 1.0), (1222, 642));
+        // Never zero, and rounded at fractional scales.
+        assert_eq!(to_local((1, 1), 2.0), (1, 1));
+        assert_eq!(to_local((100, 101), 1.5), (67, 67));
+        assert_eq!(offset_to_local((-10, 76), 2.0), (-5, 38));
+    }
+
+    #[test]
     fn minimizing_keeps_maximized() {
         assert!(!leaves_maximized(SW_MAXIMIZE, SW_MINIMIZE));
         assert!(!leaves_maximized(SW_MINIMIZE, SW_MAXIMIZE));
@@ -1618,6 +1703,17 @@ mod tests {
         // A window on the short screen may grow right across the taller ones (they
         // cover its height), but not above or below it.
         assert_eq!(resize_area(&mons, 8, (-600, 300, -100, 800)), (-640, 200, 5120, 1000));
+    }
+
+    #[test]
+    fn popups_cut_to_whole_logical_pixels() {
+        // 539 tall at 200 %: one row more off the bottom.
+        assert_eq!(popup_cut((10, 10), (504, 539), 2.0), (0, 0, 0, 1));
+        // With the left edge cut, what is left counts.
+        assert_eq!(popup_cut((-5, 0), (504, 538), 2.0), (5, 0, 1, 0));
+        // At 100 % and at fractional scales, nothing more.
+        assert_eq!(popup_cut((10, 10), (251, 539), 1.0), (0, 0, 0, 0));
+        assert_eq!(popup_cut((10, 10), (251, 539), 1.5), (0, 0, 0, 0));
     }
 
     #[test]

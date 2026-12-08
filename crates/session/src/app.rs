@@ -878,13 +878,22 @@ impl App {
             }
             CursorShape::Image(img) => img.clone(),
         };
-        // Logical pixels per desktop pixel.
-        let ratio = {
-            let d = self.shared.desktop();
-            match &self.win {
-                Some(w) if d.width > 0 && w.size.0 > 0 => w.size.0 as f64 / d.width as f64,
-                _ => 1.0,
+        // Logical pixels per desktop pixel. RemoteApp: Windows draws the cursor at the
+        // remote scale, as its windows (see `Rail::scale`).
+        let ratio = match (self.rail_scale(), &self.win) {
+            (Some(s), _) => 1.0 / s,
+            (None, Some(w)) => {
+                let d = self.shared.desktop();
+                if d.width > 0 && w.size.0 > 0 { w.size.0 as f64 / d.width as f64 } else { 1.0 }
             }
+            (None, None) => 1.0,
+        };
+        // WSLg sends Windows the cursor buffer's own size times the screen's scale (the
+        // viewport doesn't count), and the hotspot as given: a RemoteApp cursor drawn at
+        // 200 % goes in halved, with its hotspot in screen pixels.
+        let (img, ratio, hot) = match (self.rail_scale(), caps::is_wsl()) {
+            (Some(s), true) if s.round() >= 2.0 => (Arc::new(img.shrunk(s.round() as u32)), 1.0, s.round()),
+            _ => (img, ratio, 1.0),
         };
         let (w, h) = (img.width as i32, img.height as i32);
         let buffer = match self.pool.create_buffer(w, h, w * 4, wl_shm::Format::Argb8888) {
@@ -915,8 +924,8 @@ impl App {
         }
         surface.damage_buffer(0, 0, w, h);
         surface.commit();
-        let hx = (img.hotspot_x as f64 * scale).round() as i32;
-        let hy = (img.hotspot_y as f64 * scale).round() as i32;
+        let hx = (img.hotspot_x as f64 * scale * hot).round() as i32;
+        let hy = (img.hotspot_y as f64 * scale * hot).round() as i32;
         p.pointer().set_cursor(serial, Some(surface), hx, hy);
         self.cursor_buf = Some(buffer);
     }

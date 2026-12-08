@@ -57,10 +57,10 @@ pub fn text_panel(lines: &[String], scale: f64) -> Option<Image> {
 }
 
 /// RemoteApp title-bar label: `text` alone (no box), small, in a lighter tint of the
-/// theme's blue that reads on both light and dark title bars. `None` only if Cairo
-/// fails to allocate.
-pub fn label(text: &str) -> Option<Image> {
-    let font = pango::FontDescription::from_string("Sans Semi-Bold 8.5");
+/// theme's blue that reads on both light and dark title bars, sized for `scale` (remote
+/// pixels per logical pixel). `None` only if Cairo fails to allocate.
+pub fn label(text: &str, scale: f64) -> Option<Image> {
+    let font = pango::FontDescription::from_string(&format!("Sans Semi-Bold {:.2}", 8.5 * scale));
     let probe = cairo::ImageSurface::create(cairo::Format::ARgb32, 1, 1).ok()?;
     let (tw, th) = {
         let cr = cairo::Context::new(&probe).ok()?;

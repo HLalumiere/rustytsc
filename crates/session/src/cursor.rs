@@ -17,6 +17,35 @@ pub struct CursorImage {
 }
 
 impl CursorImage {
+    /// The image `k` times smaller each way (each pixel the average of a k x k block;
+    /// premultiplied, so averaging is right), hotspot included. `k` of 0 or 1: a copy.
+    pub fn shrunk(&self, k: u32) -> CursorImage {
+        if k <= 1 {
+            return CursorImage { width: self.width, height: self.height, hotspot_x: self.hotspot_x, hotspot_y: self.hotspot_y, argb: self.argb.clone() };
+        }
+        let (w, h) = (self.width.div_ceil(k).max(1), self.height.div_ceil(k).max(1));
+        let mut argb = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let (mut sum, mut n) = ([0u32; 4], 0u32);
+                for sy in y * k..((y + 1) * k).min(self.height) {
+                    for sx in x * k..((x + 1) * k).min(self.width) {
+                        let i = ((sy * self.width + sx) * 4) as usize;
+                        for c in 0..4 {
+                            sum[c] += u32::from(self.argb[i + c]);
+                        }
+                        n += 1;
+                    }
+                }
+                let o = ((y * w + x) * 4) as usize;
+                for c in 0..4 {
+                    argb[o + c] = (sum[c] / n.max(1)) as u8;
+                }
+            }
+        }
+        CursorImage { width: w, height: h, hotspot_x: self.hotspot_x / k, hotspot_y: self.hotspot_y / k, argb }
+    }
+
     /// Premultiply a FreeRDP shape. `None` for an empty (undecodable) shape or one whose
     /// buffer doesn't match its size.
     pub fn from_pointer(img: &PointerImage<'_>) -> Option<Self> {
@@ -54,6 +83,15 @@ pub enum CursorShape {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cursors_shrink_by_whole_blocks() {
+        let img = super::CursorImage { width: 4, height: 2, hotspot_x: 3, hotspot_y: 1, argb: [[0u8, 0, 0, 0], [255; 4], [255; 4], [255; 4], [0; 4], [255; 4], [255; 4], [255; 4]].concat() };
+        let s = img.shrunk(2);
+        assert_eq!((s.width, s.height, s.hotspot_x, s.hotspot_y), (2, 1, 1, 0));
+        assert_eq!(s.argb, [[127u8, 127, 127, 127], [255; 4]].concat());
+        assert_eq!(img.shrunk(1), img);
+    }
+
     use super::*;
 
     #[test]

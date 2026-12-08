@@ -62,31 +62,53 @@ void main() {
 
 // As FRAGMENT, with pure black near the window's edges made transparent: RemoteApp
 // popups such as Windows 11's menus, whose rounded corners and shadow come without
-// alpha (opaque surfaces, a plain rectangle as their shape), so as black. `win` is the
-// window's size in texture pixels (from the texture's corner); `band` how far in from
-// its edges black counts.
+// alpha (opaque surfaces, a plain rectangle as their shape), so as black. In place of
+// the shadow, a thin grey border (`border` pixels) goes round the menu itself, following
+// its rounded corners: the black pixels that touch it. `win` is the window's size in
+// texture pixels (from the texture's corner); `band` how far in from its edges black
+// counts.
 const FRAGMENT_KEY: &str = "#version 300 es
-precision mediump float;
+precision highp float;
 in vec2 uv;
 uniform sampler2D tex;
 uniform vec2 tex_size;
 uniform vec2 win;
 uniform float band;
+uniform float border;
 out vec4 color;
+bool black(vec4 c) { return max(c.r, max(c.g, c.b)) < 0.04; }
 void main() {
     vec4 c = texture(tex, uv);
     vec2 p = uv * tex_size;
     float edge = min(min(p.x, p.y), min(win.x - p.x, win.y - p.y));
-    if (edge < band && max(c.r, max(c.g, c.b)) < 0.04) {
-        color = vec4(0.0);
+    if (edge < band && black(c)) {
+        bool touches = false;
+        for (float d = 1.0; d <= 4.0; d += 1.0) {
+            if (d > border || touches) { break; }
+            for (int k = 0; k < 8; k++) {
+                float a = float(k) * 0.785398;
+                vec2 q = p + vec2(cos(a), sin(a)) * d;
+                // Past the window's right and bottom edges the surface holds leftovers,
+                // which samples between pixels (the diagonals) blend in: half a pixel in.
+                if (q.x > win.x - 0.5 || q.y > win.y - 0.5 || q.x < 0.5 || q.y < 0.5) { continue; }
+                if (!black(texture(tex, q / tex_size))) { touches = true; break; }
+            }
+        }
+        // Premultiplied: a dark grey at 80 %, seen on light and dark backgrounds alike.
+        color = touches ? vec4(vec3(0.3 * 0.8), 0.8) : vec4(0.0);
     } else {
         color = vec4(c.bgr, 1.0);
     }
 }";
 
 /// How far in from a keyed window's edges black turns transparent, in pixels (Windows
-/// 11 menu shadows reach 24 px below and a few px to the sides).
+/// 11 menu shadows reach 24 px below and a few px to the sides), at 100 % remote scaling;
+/// it grows with the scale (48 px below at 200 %).
 const KEY_BAND: f32 = 32.0;
+
+/// Width of the border drawn round a keyed window (a menu) in place of its shadow, in
+/// logical pixels.
+const MENU_BORDER: f32 = 1.0;
 
 // Premultiplied BGRA (Cairo's ARGB32 bytes), blended over what is drawn.
 const FRAGMENT_BLEND: &str = "#version 300 es
@@ -143,10 +165,12 @@ pub struct Gpu {
     alpha_src: Option<glow::UniformLocation>,
     /// As `program`, black near the edges transparent: src, tex_size, win, band.
     keyed: glow::Program,
-    key_locs: [Option<glow::UniformLocation>; 4],
+    key_locs: [Option<glow::UniformLocation>; 5],
     blend_src: Option<glow::UniformLocation>,
     /// RemoteApp title-bar label: its text, texture and size.
     label: Option<(String, glow::Texture, (u32, u32))>,
+    /// The scale the label was drawn at.
+    label_scale: f64,
 }
 
 /// One window's EGL surface. Dropped before its Wayland surface.
@@ -168,6 +192,8 @@ pub struct Target {
     /// Draw black near the edges transparent (see `FRAGMENT_KEY`), for an opaque
     /// picture.
     keyed: bool,
+    /// Remote pixels per logical pixel (see [`Target::set_scale`]).
+    scale: f64,
 }
 
 impl Gpu {
@@ -238,7 +264,7 @@ impl Gpu {
             if let Some(loc) = gl.get_uniform_location(keyed, "tex") {
                 gl.uniform_1_i32(Some(&loc), 0);
             }
-            ["src", "tex_size", "win", "band"].map(|n| gl.get_uniform_location(keyed, n))
+            ["src", "tex_size", "win", "band", "border"].map(|n| gl.get_uniform_location(keyed, n))
         };
         Ok(Self {
             egl,
@@ -260,6 +286,7 @@ impl Gpu {
             keyed,
             key_locs,
             label: None,
+            label_scale: 1.0,
         })
     }
 
@@ -296,6 +323,7 @@ impl Gpu {
             outline: None,
             labelled: false,
             keyed: false,
+            scale: 1.0,
         })
     }
 
@@ -405,11 +433,12 @@ impl Gpu {
 
     /// The text labelled targets show over their title bar (drawn once, here; the
     /// same for every window). Does nothing if the text is unchanged.
-    pub fn set_label(&mut self, text: &str) {
-        if self.label.as_ref().is_some_and(|(t, ..)| t == text) {
+    pub fn set_label(&mut self, text: &str, scale: f64) {
+        if self.label.as_ref().is_some_and(|(t, ..)| t == text) && self.label_scale == scale {
             return;
         }
-        let Some(img) = crate::ui::label(text) else { return };
+        let Some(img) = crate::ui::label(text, scale) else { return };
+        self.label_scale = scale;
         let _ = self.egl.make_current(self.display, None, None, Some(self.context));
         let gl = &self.gl;
         unsafe {
@@ -447,14 +476,16 @@ impl Gpu {
     unsafe fn decorate(&self, target: &Target) {
         let gl = &self.gl;
         let (w, h) = (target.out.0 as i32, target.out.1 as i32);
+        // Windows draws the frame at the remote scale.
+        let px = |v: i32| (f64::from(v) * target.scale).round() as i32;
         if let (true, Some((_, tex, (lw, lh)))) = (target.labelled, &self.label) {
             let (lw, lh) = (*lw as i32, *lh as i32);
             // Right-aligned against the caption buttons, centred on their height, in
             // the title bar's empty stretch; left out when the window is too narrow
             // to have one.
-            let x = w - CAPTION_BUTTONS - LABEL_GAP - lw;
-            let top = (CAPTION_HEIGHT - lh).max(0) / 2;
-            if x >= LABEL_ROOM && h >= CAPTION_HEIGHT {
+            let x = w - px(CAPTION_BUTTONS) - px(LABEL_GAP) - lw;
+            let top = (px(CAPTION_HEIGHT) - lh).max(0) / 2;
+            if x >= px(LABEL_ROOM) && h >= px(CAPTION_HEIGHT) {
                 gl.viewport(x, h - top - lh, lw, lh);
                 gl.use_program(Some(self.blend));
                 gl.uniform_4_f32(self.blend_src.as_ref(), 0.0, 0.0, 1.0, 1.0);
@@ -548,7 +579,8 @@ impl Gpu {
             if keyed {
                 gl.uniform_2_f32(self.key_locs[1].as_ref(), dw as f32, dh as f32);
                 gl.uniform_2_f32(self.key_locs[2].as_ref(), (src.x + src.width) as f32, (src.y + src.height) as f32);
-                gl.uniform_1_f32(self.key_locs[3].as_ref(), KEY_BAND);
+                gl.uniform_1_f32(self.key_locs[3].as_ref(), KEY_BAND * target.scale as f32);
+                gl.uniform_1_f32(self.key_locs[4].as_ref(), MENU_BORDER * target.scale.round().max(1.0) as f32);
             }
             gl.uniform_4_f32(
                 src_loc.as_ref(),
@@ -572,6 +604,11 @@ impl Target {
         self.outline = colour;
     }
 
+    /// Remote pixels per logical pixel: the outline and label grow with it.
+    pub fn set_scale(&mut self, scale: f64) {
+        self.scale = scale;
+    }
+
     /// Show the [`Gpu`]'s label (see [`Gpu::set_label`]) over the title bar of every
     /// picture from now on.
     pub fn set_labelled(&mut self, on: bool) {
@@ -591,7 +628,7 @@ impl Target {
 }
 
 /// Width of a Windows 11 window's three caption buttons (minimize, maximize, close),
-/// at 100 % remote scaling, in pixels.
+/// at 100 % remote scaling, in pixels (these grow with [`Target::set_scale`]).
 const CAPTION_BUTTONS: i32 = 3 * 46;
 /// Height of those buttons: the standard title bar's.
 const CAPTION_HEIGHT: i32 = 32;
@@ -600,7 +637,7 @@ const LABEL_GAP: i32 = 12;
 /// Title-bar width the label leaves free on its left (for the icon and title).
 const LABEL_ROOM: i32 = 160;
 
-/// Width of a [`Target`]'s outline, in device pixels.
+/// Width of a [`Target`]'s outline, in logical pixels.
 const OUTLINE_WIDTH: i32 = 2;
 
 /// Paint `target`'s outline, if it has one, over the frame just drawn (current, default
@@ -608,7 +645,7 @@ const OUTLINE_WIDTH: i32 = 2;
 unsafe fn paint_outline(gl: &glow::Context, target: &Target) {
     let Some([r, g, b]) = target.outline else { return };
     let (w, h) = (target.out.0 as i32, target.out.1 as i32);
-    let t = OUTLINE_WIDTH.min(w).min(h);
+    let t = ((f64::from(OUTLINE_WIDTH) * target.scale).round() as i32).max(1).min(w).min(h);
     gl.viewport(0, 0, w, h);
     gl.enable(glow::SCISSOR_TEST);
     gl.clear_color(r, g, b, 1.0);

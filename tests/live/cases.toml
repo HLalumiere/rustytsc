@@ -920,7 +920,7 @@ area = "remoteapp"
 title = "Menus show when clicked"
 terminal = true
 steps = "In Notepad, click File, Edit and View on the menu bar, several times each, keeping the pointer on the menu bar; close each menu with Esc. Open View > Zoom and click into the submenu, then Esc."
-pass = "Every menu shows at once, above Notepad, without a white band along its bottom; the submenu stays open when clicked."
+pass = "Every menu shows at once, above Notepad, with a thin grey border round it and no white or black band along its bottom; the submenu stays open when clicked."
 
 [[case]]
 id = "K3"
@@ -979,4 +979,15 @@ steps = "Close Notepad with its × and choose Don't save."
 pass = "Within about 2 s the remote session is logged off and the client exits by itself; no other window (no terminal) shows meanwhile. (Either side may start the logoff: the server sometimes ends the session itself once the program exits, before our 2 s are up.)"
 require_log = ["The remote session was logged off."]
 forbid_log = ["the server didn't log off"]
+allow_errors = ["ERRINFO_LOGOFF_BY_USER"]
+
+[[case]]
+id = "K9"
+area = "remoteapp"
+title = "RemoteApp on a screen at 200 %"
+terminal = true
+args = ["--app=notepad"]
+steps = "Before this case, set the largest screen to 200 % in the display settings (Skip if you can't). Type a few letters; open File and its Recent submenu, then Esc; drag Notepad's right edge; maximize and restore it; point at the text and at a menu. Then close Notepad with its ×, Don't save, and set the screen back."
+pass = "Notepad's text is sharp and as big as a local window's; the menus show where they open, each with one thin grey border and no black band; clicks land under the pointer; the cursor is the size of a local one (on WSLg a little blocky); the blue outline and the user label are in proportion."
+require_log = ["The remote session was logged off."]
 allow_errors = ["ERRINFO_LOGOFF_BY_USER"]
