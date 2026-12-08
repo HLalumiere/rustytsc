@@ -17,17 +17,16 @@ Decisions already made:
 ### Cargo workspace layout
 ```
 crates/
-  freerdp-sys/    bindgen over freerdp3 + winpr3 + freerdp-client3; build.rs builds a vendored FreeRDP (git submodule, pinned 3.x tag) via the cmake crate with chosen CHANNEL_*/WITH_* flags
-  freerdp/        safe wrapper: instance lifecycle, rdpSettings typed setters, callback trampolines, channel hooks
-  rdpfile/        .rdp parser/writer (UTF-16LE/UTF-8, BOM, every known key, round-trips unknown keys, signed .rdp verification)
+  freerdp-sys/    bindgen over freerdp3 + winpr3 + freerdp-client3; build.rs builds the vendored FreeRDP (git submodule, pinned 3.33.1) via the cmake crate with chosen CHANNEL_*/WITH_* flags, or links the system's (--features system)
+  freerdp/        safe wrapper: instance lifecycle, settings from .rdp files, callback trampolines, the GPU graphics pipeline's channel side, our rdpsnd device, RAIL, location, device translation (drives, cameras, USB)
+  rdpfile/        .rdp parser/writer (UTF-16LE/UTF-8, BOM, every known key, round-trips unknown keys, trust rules, signed .rdp verification)
   layout/         Wayland outputs → RDP monitor array (pure logic, heavily unit-tested)
-  wl/             Wayland integration: registry, outputs, per-output fullscreen toplevels, input, clipboard, cursors
-  render/         EGL + GLES3 renderer, damage-tracked uploads, dmabuf import, frame pacing
-  media/          VA-API H.264 (AVC420/AVC444) decode to dmabuf
-  audio/          PipeWire playback/capture backends (rdpsnd / audin)
-  devices/        glue for FreeRDP drive/printer/smartcard/usb/camera channels + config
-  ui/             GTK4 + libadwaita connection dialog (mstsc tabs), prompts, connection bar settings
-bin/rustytsc, bin/rustytsc-session
+  media/          H.264 (AVC420/AVC444) decoding through libavcodec: NVDEC, VA-API, software
+  audio/          playback: jitter buffer, drift correction, PulseAudio output
+  session/        the rustytsc-session binary: Wayland windows and input, clipboard, cursors, EGL/GLES rendering, connection bar and overlay, RemoteApp windows, prompts, keyring, CLI
+  livetest/       live test generator, runner and sanitiser
+  panelproto/     messages between the live test runner and the session's test panel
+planned: ui/ (GTK4 + libadwaita connection dialog with mstsc's tabs) and the rustytsc launcher
 ```
 
 ### Multi-monitor fullscreen
@@ -62,8 +61,8 @@ bin/rustytsc, bin/rustytsc-session
 ### Audio playback (M4; fixes issue #1, crackling)
 Until M4, playback is FreeRDP's `rdpsnd` with its PulseAudio backend at the default 100 ms buffer and every format offered. On WSLg that audio also goes back to Windows over WSLg's own RDP link. Playback crackles ([issue #1](https://github.com/HLalumiere/rustytsc/issues/1)). M4 replaces the backend with our own:
 1. **Diagnose first** (done 2026-11-30, docs/STATUS.md "M4 audio diagnosis"). Logged sessions (`WLOG_FILTER=com.freerdp.channels.rdpsnd.*:DEBUG`; the wildcard must be a whole segment) showed the crackle and A/V desync gone since Stage B; only a rare faint skip remained, which FreeRDP cannot log.
-2. **Our own rdpsnd device** (done): `crates/freerdp/src/audio.rs` puts an add-in provider in front of FreeRDP's static table, so `rdpsnd` with `sys:rustytsc` (static and dynamic) loads our device. FreeRDP still negotiates formats and decodes them (AAC and others) to 16-bit PCM; the device hands that to the handler's `AudioOutput`. The `audio` crate plays it through libpulse-simple: WSLg has only a PulseAudio server, and PipeWire desktops serve the same API through pipewire-pulse. A native PipeWire backend is optional later. `RUSTYTSC_AUDIO=freerdp` restores FreeRDP's backend.
-3. **Jitter buffer** (done, `crates/audio/src/buffer.rs`): blocks are queued by the server's `wTimeStamp`, with a target fill level (default 150 ms, `/audio-latency:<ms>` to tune). Playback starts only once the buffer reaches the target.
+2. **Our own rdpsnd device** (done): `crates/freerdp/src/audio.rs` puts an add-in provider in front of FreeRDP's static table, so `rdpsnd` with `sys:rustytsc` (static and dynamic) loads our device. FreeRDP still negotiates formats and decodes them (AAC and others) to 16-bit PCM; the device hands that to the handler's `AudioOutput`. The `audio` crate plays it through libpulse-simple: WSLg has only a PulseAudio server, and PipeWire desktops serve the same API through pipewire-pulse. A native PipeWire backend is optional later. `--audio-backend=freerdp` restores FreeRDP's backend.
+3. **Jitter buffer** (done, `crates/audio/src/buffer.rs`): blocks are queued by the server's `wTimeStamp`, with a target fill level (default 150 ms, `--audio-latency=<ms>` to tune). Playback starts only once the buffer reaches the target.
 4. **Drift correction** (done; Catmull-Rom interpolation at the fractional read position): the fill level is measured against the target, and the resampling ratio is nudged by up to ±0.5% (inaudible), so the buffer neither runs dry nor grows during long sessions. Dropping or repeating samples is not used.
 5. **Underruns** (done; counted only when audio resumes within a second of running dry and the server didn't close the stream, so the end of a sound isn't one; sounds shorter than the target start after a target's worth of quiet): when the buffer runs dry, play silence with a short fade instead of pops, then refill to the target before resuming. Underruns are counted.
 6. **Wave Confirm** (done: the device returns buffer fill plus PulseAudio latency, which rdpsnd adds to its confirm timestamp): report the time each block is actually played, so the server's audio/video sync and its bitrate adaptation see real latency.

@@ -1,15 +1,15 @@
-# Live test suite (plan)
+# Live test suite
 
 A repeatable full live test of everything rustytsc supports, against a real Windows host. When you ask for "a full live test", Claude builds the client and starts a runner in a Terminal tab. The runner:
 1. asks once for the **host and your credentials**;
 2. probes what this machine can do;
 3. asks which monitors to use;
-4. runs the catalogue in **29 groups**, one connection each: a group is a shared session's cases, or a case alone ([LIVE-TEST-GROUPS.md](LIVE-TEST-GROUPS.md) walks through them in order);
+4. runs the catalogue's 95 cases in **49 groups**, one connection each: a group is a shared session's cases, or a case alone ([LIVE-TEST-GROUPS.md](LIVE-TEST-GROUPS.md) walks through them in order);
 5. writes each group's `.rdp` file from scratch and connects once for the whole group.
 
 For each case it shows what to do and what counts as a pass, checks the session log automatically where it can, and asks you to approve each case. Cases that can't work here are marked **skipped, with the reason**, without launching anything. At the end Claude reads the results and reports, then files issues for failures if you want.
 
-Status: **built** (2026-11-30): `crates/livetest` (generator, runner, sanitiser), `tests/live/cases.toml` (the catalogue) and `tests/live/run.sh`; the session has `--credentials-fd` and `--capabilities`. The runner is Rust rather than bash (hidden password input, the credentials pipe, logging while showing, CPU sampling); `run.sh` calls it. If you enter a gateway, every case connects through it. Since 2026-11-30 cases that can share a setup share one connection (`[[session]]` in the catalogue), so a full run connects at most 26 times instead of 64.
+Status: **built** (2026-11-30): `crates/livetest` (generator, runner, sanitiser), `tests/live/cases.toml` (the catalogue) and `tests/live/run.sh`; the session has `--credentials-fd` and `--capabilities`. The runner is Rust rather than bash (hidden password input, the credentials pipe, logging while showing, CPU sampling); `run.sh` calls it. If you enter a gateway, every case connects through it. Cases that can share a setup share one connection (`[[session]]` in the catalogue).
 
 ## Design
 
@@ -18,8 +18,8 @@ Status: **built** (2026-11-30): `crates/livetest` (generator, runner, sanitiser)
 |---|---|---|
 | Test catalogue | `tests/live/cases.toml` (in the repo) | One entry per case: id, title, area, the `.rdp` keys to write, extra switches, environment, your steps, pass criteria, automatic log checks, and `requires` (capabilities the case needs; see below) |
 | Generator | `crates/livetest` (a small Rust binary using `rdpfile`) | Writes `local/livetest/<id>.rdp` for every case from scratch: the host you typed, the monitor choice, and the case's own keys. mstsc's format (UTF-16LE, BOM, CRLF), except cases that test other encodings. Generated files stay in `local/` (ignored), because they carry your host |
-| Capability probe | `rustytsc-session --capabilities` (new) | Prints what this machine offers, one `name: yes/no (reason)` line each (see below), without connecting |
-| Runner | `tests/live/run.sh [all \| area \| ids…]` | Interactive, in a Terminal tab: host and credentials, probe, monitor choice, generation, then each case in turn |
+| Capability probe | `rustytsc-session --capabilities` | Prints what this machine offers, one `name: yes/no (reason)` line each (see below), without connecting |
+| Runner | `tests/live/run.sh [--only IDS] [--area AREA] [--resume] [--force IDS]` | Interactive, in a Terminal tab: host and credentials, probe, monitor choice, generation, then each case in turn |
 | Results | `local/livetest/` (full, with logs), plus a sanitised `docs/live-results/<YYYY-MM-DD_HHMMSS>.md` / `.json` that is committed | Per case: pass, fail or skipped (with the reason), automatic checks, your note, duration; see "Results" below |
 
 ### Host and credentials: typed once, never seen by Claude
@@ -49,7 +49,7 @@ Before any case runs, the runner calls `rustytsc-session --capabilities` and che
 | `bare-metal` | not WSL (no `/dev/dxg`) | WSL |
 | `printers` | `lpstat -e` lists at least one CUPS queue (the runner counts them; names stay out of the results) | (until CUPS and a printer are installed) |
 | `camera` | a `/dev/video*` device | (until a camera is attached: `usbipd attach --wsl`) |
-| `usb-device` | a USB device that isn't a hub in `/sys/bus/usb/devices`; the first one fills `{usb_device}` as `vid:pid` | (until a device is attached: `usbipd attach --wsl`) |
+| `usb-device` | a USB device in `/sys/bus/usb/devices` that isn't a hub, keyboard, mouse, storage or smart card (on the device or any interface); the first one fills `{usb_device}` as `vid:pid` | (until a device is attached: `usbipd attach --wsl`) |
 
 A case whose `requires` aren't met is recorded as **skipped** with the probe's reason, for example "skipped: needs pointer-lock (WSLg accepts locks but never applies them)". Nothing is launched and no verdict is asked. `run.sh --force <id>` runs it anyway.
 
@@ -58,7 +58,7 @@ After the probe, the runner runs `rustytsc-session /l` and shows the list (id, s
 - **Two or more chosen:** they go into `selectedmonitors` for the C cases, and C3 uses a subset of them.
 - **One chosen, or only one monitor exists:** every multi-monitor case is skipped with "skipped: one monitor selected".
 
-### Results: committed without host or credentials, shown in an artifact
+### Results: committed without host or credentials
 - **Working copy:** during a run, the full results and the session logs stay in `local/livetest/`. They contain your host, so they are never committed.
 - **Committed copy:** at the end, the runner writes a sanitised copy to `docs/live-results/<YYYY-MM-DD_HHMMSS>.md` and `.json`, labelled with the date and time only. It contains:
   - each case's id, title, verdict, skip reason, automatic-check results, duration and your note;
@@ -70,7 +70,7 @@ After the probe, the runner runs `rustytsc-session /l` and shows the list (id, s
 - Claude commits and pushes the sanitised files after each full run.
 
 ### Groups
-A `[[session]]` in the catalogue holds one setup (keys, switches, environment, credentials, build) and lists its cases in run order; those cases name no setup of their own. Every other case is a group of one. The runner runs a group where its first case appears in the file. The nine shared sessions:
+A `[[session]]` in the catalogue holds one setup (keys, switches, environment, credentials, build) and lists its cases in run order; those cases name no setup of their own. Every other case is a group of one. The runner runs a group where its first case appears in the file. The ten shared sessions:
 
 | Session | Setup | Cases |
 |---|---|---|
@@ -82,6 +82,7 @@ A `[[session]]` in the catalogue holds one setup (keys, switches, environment, c
 | `multimon` | the chosen monitors | C2, C5, C6 |
 | `software` | software decoding, `--audio-latency=400`, printers allowed | D3, J1, G3 |
 | `shm` | shm renderer, FreeRDP's audio backend | D4, G4 |
+| `remoteapp` | `--app=notepad` (terminal: a RemoteApp session has no test panel) | K2–K8, K1 |
 | `devices` | `camerastoredirect:s:*`, `usbdevicestoredirect:s:*`, `--allow=cameras,usb` | L1, L2 |
 
 A case joins a session only if its checks hold in that setup. When a log check depends on the setup, it is worded for the shared one (I1 and I2 share one drive line).
@@ -94,7 +95,7 @@ A case joins a session only if its checks hold in that setup. When a log check d
 - the case's steps and pass criteria, and a **Done** button (D5: **Sample CPU**);
 - then the automatic checks and **Pass / Fail / Skip / Retry**.
 
-Ctrl+Alt+F11 moves it to the bottom right or hides it. After the verdict on a group's last case, the runner asks the session to disconnect, so its exit status is still checked. The terminal keeps working alongside: Enter for Done, `p`/`f`/`s`/`r` for the verdict, then a note. `terminal = true` keeps a case out of the panel: A13, A14 and B6 (they test how the session closes) and C1 (no window).
+Ctrl+Alt+F11 moves it to the bottom right or hides it. After the verdict on a group's last case, the runner asks the session to disconnect, so its exit status is still checked. The terminal keeps working alongside: Enter for Done, `p`/`f`/`s`/`r` for the verdict, then a note. `terminal = true` keeps a case out of the panel: A13, A14 and B6 (they test how the session closes), C1 (no window) and the RemoteApp cases K1 to K9 (no main window).
 
 ### Each group, as the runner runs it
 1. **Check `requires`** for each case against the probe; skip with the reason if one is missing. If every case is skipped, nothing connects.
@@ -109,17 +110,7 @@ Ctrl+Alt+F11 moves it to the bottom right or hides it. After the verdict on a gr
 5. **Your verdict:** `[p]ass / [f]ail / [s]kip (with a reason) / [r]etry`, plus a one-line note. A failed automatic check doesn't decide the case: the runner shows which check failed and the matching log lines first, then still asks you.
 6. **Results** are written per case (with its `session`), then the next case starts. If the session ended before the group's last case, the runner connects again for the rest. `r` (retry) repeats the case in the same session, or reconnects.
 
-You can stop and resume (`run.sh --resume`), or rerun the failures only (`run.sh --failed`). Host and credentials are asked again on each run, since they are never stored.
-
-### What Claude does on "full live test"
-1. Check usage. A full run is long: 68 cases in 29 groups, about an hour of your time (G5 alone is 10 minutes). Claude can offer a subset by area.
-2. Build: debug, plus release for the performance cases, and the system-FreeRDP build if it's available.
-3. Start `run.sh all` in a new Terminal tab and tell you to switch to it. The runner asks for everything it needs there.
-4. When it finishes:
-   - read the local results, and commit and push the sanitised `docs/live-results/<YYYY-MM-DD_HHMMSS>` (local time) files;
-   - summarise passes, failures and skips with their reasons, with log excerpts for the failures;
-   - update `docs/STATUS.md` ("Live test <date and time>");
-   - offer to open issues for the failures.
+You can stop and resume (`run.sh --resume`), or run chosen cases again (`run.sh --only A1,D2`). Host and credentials are asked again on each run, since they are never stored.
 
 ## Test catalogue
 
@@ -273,18 +264,8 @@ You can stop and resume (`run.sh --resume`), or rerun the failures only (`run.sh
 | K1 last window logs off | session `remoteapp`, last (terminal) | Close Notepad with its ×, Don't save | Within about 2 s the session is logged off (by us or by the server) and the client exits; nothing else shows meanwhile | `The remote session was logged off.`; never `the server didn't log off` | |
 | K9 RemoteApp at 200 % | `--app=notepad`, largest screen at 200 % (terminal) | Type; File > Recent; resize, maximize, restore; close | Sharp and local-sized; menus with one grey border, no black band; clicks on target; cursor local-sized (a little blocky on WSLg) | `The remote session was logged off.` | |
 
-## Build steps (once approved)
-1. **Credentials switch:** `--credentials-fd` in `crates/session/src/prompt.rs` and the bridge's `authenticate`. Read once from the descriptor; zeroize as today; unit test with a pipe.
-2. **Capability probe:** `rustytsc-session --capabilities`. Bind the globals, try EGL and each decoder, check for WSL, print one line per capability; no connection. Unit test the output format.
-3. **Catalogue and generator:** `tests/live/cases.toml` and `crates/livetest`, which takes the host, gateway and chosen monitors, writes every case file, and prints each case's `requires` for the runner. Unit test: every case generates a file that `rdpfile` parses back with its keys.
-4. **Runner:** `tests/live/run.sh`. It handles the prompts, the probe, the monitor choice, generation, launching, log capture, automatic checks, skips with reasons, verdicts, results, and `--resume`, `--failed` and `--force`.
-5. **Sanitiser:** the sanitised writer with its unit test.
-6. **Claude's procedure:** a short section here, plus a note in my project memory, so "full live test" always runs the same way.
-7. **Dry run** with a few cases (A1, C2 with one monitor chosen to check the skip, D2, E6 to check the WSLg skip, F1), then the full run.
-
-
 ## Procedure for Claude ("full live test")
-1. Check usage, and offer a subset (`--area`, `--only`) if the run won't fit.
+1. Check usage. A full run is long: 95 cases in 49 groups, more than an hour of your time (G5 alone is 10 minutes). Offer a subset (`--area`, `--only`) if the run won't fit.
 2. Build:
    - `scripts/cargo.sh build -p rustytsc-session` and `--release -p rustytsc-session` (D5);
    - the system build if it applies (`CARGO_TARGET_DIR=~/.cache/rustytsc/target-system scripts/cargo.sh build -p rustytsc-session --features system`, for H4);

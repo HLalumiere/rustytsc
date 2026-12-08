@@ -25,9 +25,9 @@ mind, and please report bugs, especially security ones.
 
 ## Status
 
-Early development. **M0 to M3 are done; M4 (redirection) is in progress.**
-- **Today:** you can connect to a Windows host in a window or fullscreen, on one or several monitors, with GPU rendering and H.264 video, keyboard, mouse and cursors, remote audio and the microphone, shared drives, and a clipboard for text, HTML, RTF, images and files.
-- **Still needed:** a few features are built but still need a check on a Linux desktop without WSL (see "To do").
+Early development. **M0 to M3 are done; M4 (redirection) and M5 (enterprise) are in progress.**
+- **Today:** you can connect to a Windows host in a window or fullscreen, on one or several monitors, with GPU rendering and H.264 video, keyboard, mouse and cursors. Sound, the microphone, the clipboard (text, HTML, RTF, images and files), drives, printers, cameras and USB devices are redirected. Remote programs can run in windows of their own (RemoteApp).
+- **Still needed:** some features are built but still need a check on a Linux desktop without WSL (see "To do").
 
 | Milestone | Scope | Status |
 |---|---|---|
@@ -35,8 +35,8 @@ Early development. **M0 to M3 are done; M4 (redirection) is in progress.**
 | **M1: First pixels** | Wayland window, NLA logon, EGL/GLES rendering (shm fallback), keyboard and mouse, server cursors, text clipboard, certificate and credential prompts, mstsc-style CLI | ✅ Done |
 | **M2: mstsc fullscreen** | One fullscreen surface per monitor, `multimon`/`span`/`selectedmonitors`, HiDPI and fractional scaling, hotplug through DISPLAYCONTROL, shortcut capture, connection bar with statistics overlay, `/l` | ✅ Done (HiDPI and shortcut capture still need a bare-metal check) |
 | **M3: Acceleration** | GPU graphics pipeline, H.264 color conversion and decoding on the GPU, frame pacing, relative mouse | ✅ Done (video CPU 47% → 12%; zero-copy and relative mouse still need bare metal) |
-| **M4: Redirection** | Audio playback and microphone, rich clipboard and file copy, drives, printers, smart cards, USB, cameras, touch and pen | 🚧 In progress (audio, microphone, clipboard, drives, printers, cameras and USB devices done) |
-| **M5: Enterprise** | RD Gateway, Kerberos/KDC proxy, Entra ID (AAD) sign-in, RemoteApp, signed `.rdp` files, libsecret credential storage, auto-reconnect | 🚧 In progress (signed files, auto-reconnect and saved credentials done) |
+| **M4: Redirection** | Audio playback and microphone, rich clipboard and file copy, drives, printers, smart cards, USB, cameras, touch and pen | 🚧 In progress (audio, microphone, clipboard, drives, printers, cameras, USB devices and a fixed location done) |
+| **M5: Enterprise** | RD Gateway, Kerberos/KDC proxy, Entra ID (AAD) sign-in, RemoteApp, signed `.rdp` files, libsecret credential storage, auto-reconnect | 🚧 In progress (signed files, auto-reconnect and saved credentials done; RemoteApp mostly done) |
 | **M6: App and packaging** | GTK4 connection dialog with mstsc's tabs, Save As `.rdp`, Flatpak, deb/rpm, CI | ⏳ Planned |
 
 Details: [docs/PLAN.md](docs/PLAN.md) (design), [docs/STATUS.md](docs/STATUS.md) (what is done and verified), and [docs/LIVE-TESTS.md](docs/LIVE-TESTS.md) (the live test suite, with results in [docs/live-results](docs/live-results)).
@@ -88,9 +88,9 @@ Everything here was tested live against a Windows 11 host on WSLg, unless it say
   - its redirections stay off unless you allow them, by number in the prompt or with `--allow`;
   - nothing connects without a yes, and with no terminal to ask on it doesn't connect;
   - `--trust-file` applies a file you wrote yourself, and `--connect-untrusted` skips the question for scripts (the file stays restricted).
-- **Signed `.rdp` files** (`rdpsign.exe`) are checked as mstsc checks them: the summary names the publisher when the signature holds and the certificate chains to an authority this machine trusts, and says so when it doesn't. A file changed after signing, or with a secure setting outside its signature, is refused (`--trust-file` overrides). Redirections still need `/allow:`, as mstsc still asks.
-- **Reliable UDP transport** (MS-RDPEUDP, through FreeRDP's client, still marked experimental there): when the server offers it, the graphics, audio and other dynamic channels move to a UDP tunnel next to the TCP connection, as with mstsc. Not through a gateway or proxy; lossy UDP isn't implemented. `--tcp-only` keeps everything on TCP. ([#4](https://github.com/HLalumiere/rustytsc/issues/4), closed: on a fast LAN it matches TCP; Wi-Fi and the RD Gateway path aren't tested yet.)
-- **Auto-reconnect**, as mstsc: when the connection drops (a network break, or a broken UDP tunnel), the session tries again on its own, first at once, then every 3 s, up to 20 times (`autoreconnection enabled`, `autoreconnect max retries`). A notice over the desktop shows the attempt; closing the window stops it. Input typed while it is away isn't replayed. Passed live (A15 to A17), including a broken UDP tunnel.
+- **Signed `.rdp` files** (`rdpsign.exe`) are checked as mstsc checks them: the summary names the publisher when the signature holds and the certificate chains to an authority this machine trusts, and says so when it doesn't. A file changed after signing, or with a secure setting outside its signature, is refused (`--trust-file` overrides). Redirections still need `--allow`, as mstsc still asks.
+- **Reliable UDP transport** (MS-RDPEUDP, through FreeRDP's client, still marked experimental there): when the server offers it, the graphics, audio and other dynamic channels move to a UDP tunnel next to the TCP connection, as with mstsc. Not through a gateway or proxy; lossy UDP isn't implemented. `--tcp-only` keeps everything on TCP. On a fast LAN it matches TCP; Wi-Fi isn't tested yet.
+- **Auto-reconnect**, as mstsc: when the connection drops (a network break, or a broken UDP tunnel), the session tries again on its own, first at once, then every 3 s, up to 20 times (`autoreconnection enabled`, `autoreconnect max retries`). A notice over the desktop shows the attempt; closing the window stops it. Input typed while it is away isn't replayed.
 - **Admin and credential modes:** `/admin`, `/restrictedAdmin` and `/remoteGuard`.
 - **Passwords** are asked in the terminal for now, which names the computer or gateway they go to, and wiped from memory after use.
 - **Saved credentials**, as mstsc's "Remember me": after you type them, it offers to keep them in the desktop keyring (GNOME Keyring, KWallet, KeePassXC: any Secret Service, through libsecret), one account per computer or gateway, saved only once the sign-in works. Next time it signs in with them without asking (a locked keyring asks for its own password first, as on WSL after Linux restarts); if they are rejected, it asks. `/prompt` asks anyway, `/public` never reads or saves them, and `--forget` removes them. Without a keyring it just doesn't offer.
@@ -99,15 +99,31 @@ Everything here was tested live against a Windows 11 host on WSLg, unless it say
 ### Redirection
 - **Clipboard** in both directions: text, files (through FreeRDP's FUSE-backed helper: remote files appear in local file managers and copy on demand; local files are served to the server as it reads them), HTML (Windows' "HTML Format" ↔ `text/html`), RTF (↔ `text/rtf`) and images (PNG, and Windows bitmaps converted to and from PNG). The host's "Restrict clipboard transfer" policies decide which of these the server lets through.
 - **Audio playback**, on by default as in mstsc, through our own player: a jitter buffer (150 ms by default, `--audio-latency`), clock-drift correction of at most ±0.5%, fades instead of clicks when the buffer runs dry, and the server's volume. It plays through PulseAudio (WSLg, or PipeWire's PulseAudio service). The output delay told to the server, which times video by it, is the median of the last 10 s, so short swings don't throw the picture out of step. The statistics overlay shows its format, buffer, drift and underruns.
-  - **On WSL with systemd, turn off `systemd-timesyncd`:** `sudo systemctl disable --now systemd-timesyncd`. WSL keeps the clock in step with Windows by itself, and the two syncs fight. That left the VM's clock running about 2% fast, so WSLg's sound fell behind by up to 1.3 s and sound and picture drifted apart. With timesyncd off, the delay holds at 50 to 80 ms and the clock matches Windows. Reported as [microsoft/WSL#42426](https://github.com/microsoft/WSL/issues/42426).
-- **Microphone** (`audiocapturemode:i:1`; from an untrusted file only with `--allow=microphone`), through FreeRDP's audin channel and PulseAudio; the server picks the format (AAC on Windows 11).
-- **Drives** (`drivestoredirect`; from an untrusted file only with `--allow=drives`), in Linux terms: `*` shares your home folder and removable media as they appear (never `/`), Windows drive letters are skipped, and a Linux folder (`/data` or `name(/data)`) is shared if it exists. The session prints what it shares.
-- **Printers** (`redirectprinters`; from an untrusted file only with `--allow=printers`): every local CUPS printer shows on the remote, the default one marked, through FreeRDP's printer channel. On WSL, `sudo apt-get install cups printer-driver-cups-pdf` gives a PDF printer that writes to `~/PDF`.
+  - **On WSL with systemd, turn off `systemd-timesyncd`** (`sudo systemctl disable --now systemd-timesyncd`). It fights WSL's own clock sync and leaves the clock running about 2% fast, so sound drifts up to 1.3 s behind the picture ([microsoft/WSL#42426](https://github.com/microsoft/WSL/issues/42426)).
+- **Microphone** (`audiocapturemode:i:1`), through FreeRDP's audin channel and PulseAudio; the server picks the format (AAC on Windows 11).
+- **Drives** (`drivestoredirect`), in Linux terms: `*` shares your home folder and removable media as they appear (never `/`), Windows drive letters are skipped, and a Linux folder (`/data` or `name(/data)`) is shared if it exists. The session prints what it shares.
+- **Printers** (`redirectprinters`): every local CUPS printer shows on the remote, the default one marked. On WSL, `sudo apt-get install cups printer-driver-cups-pdf` gives a PDF printer that writes to `~/PDF`.
+- **Cameras** (`camerastoredirect:s:*`): every V4L2 camera shows on the remote. FreeRDP can't pick single cameras, so a file that names or excludes some shares none, and says so. On WSL, a USB camera attached with [usbipd-win](https://github.com/dorssel/usbipd-win) works at small sizes (960×540); from about 720p up, USB/IP cuts frames short and the picture stays black.
+- **USB devices** (`usbdevicestoredirect`): `*` shares the devices plugged in now and later, keeping keyboards, mice, sound, storage, hubs, smart cards and cameras local; a device can also be named by its Windows instance ID or `vid:pid`. An exclusion the client can't match shares nothing rather than too much. Your user needs write access to the device (a udev rule), and Windows blocks USB redirection by default: the host's policy "Do not allow supported Plug and Play device redirection" must be Disabled.
+- **Location** (`--location=LAT,LON[,ALT]`): sends a fixed position to the remote over the location channel. Built, but not yet seen in a remote app: the test host's management keeps its location services off.
+
+The redirections from an untrusted file stay off unless you allow them (`--allow=microphone,drives,printers,cameras,usb,location`, ...).
+
+### RemoteApp (in progress)
+Tested live on WSLg with Notepad.
+- `--app=PROGRAM` (or the file's `remoteapplicationprogram`) starts the program instead of the desktop. Each remote window, including ones the session didn't open, gets a Wayland window of its own; dialogs get theirs.
+- Moving, resizing from edges and corners, maximizing, minimizing to the taskbar, restoring and closing work, and clicks and typing go to whichever window you pick.
+- Menus and dropdowns show over their window, also past its edges, with a thin border in place of Windows' shadow.
+- Remote windows have a thin blue outline and a small "user @ host" label, to tell them from local ones.
+- On a screen scaled to 200 %, the windows show sharp, at the size of local ones.
+- The remote desktop covers all your screens, as with mstsc, unless `/w` and `/h` are given.
+- Closing the last window logs the remote session off after 2 s, so nothing stays running on the server.
+- Still to do: screen-sized layered popups, such as Windows 11's Snap Layouts bar, show black until they get transparency.
 
 ### Files and testing
 - **`.rdp` files:** reads and writes standard files (UTF-16 or UTF-8) and keeps settings it doesn't know.
 - **mstsc-compatible command line** (see below).
-- **Live test suite:** `bash tests/live/run.sh` runs 82 cases against a real host in 43 groups, one connection each ([docs/LIVE-TEST-GROUPS.md](docs/LIVE-TEST-GROUPS.md) walks through them). Cases that need you show in a panel inside the session window, with Done and verdict buttons; 35 are judged automatically from the log. It skips, with the reason, what the machine can't do, and commits the results without host or account details.
+- **Live test suite:** `bash tests/live/run.sh` runs 95 cases against a real host in 49 groups, one connection each ([docs/LIVE-TEST-GROUPS.md](docs/LIVE-TEST-GROUPS.md) walks through them). Cases that need you show in a panel inside the session window, with Done and verdict buttons; 37 are judged automatically from the log. It skips, with the reason, what the machine can't do, and commits the results without host or account details.
 
 ## Features: to do
 
@@ -118,11 +134,11 @@ Everything here was tested live against a Windows 11 host on WSLg, unless it say
 
 ### Planned
 - **Audio:** a native PipeWire output (playback goes through PulseAudio today, which PipeWire desktops also serve), and a choice of audio formats by link speed.
-- **Devices:** smart cards, USB devices, serial ports, cameras and location. Cameras and USB devices: mstsc's settings are now read the Linux way (`*` shares every camera, and the USB devices plugged in now and later, keeping keyboards, mice, sound, storage and cameras local, failing closed on exclusions); both work live (cameras on WSL up to about 720p, a USB/IP limit; USB devices need the host to allow them, which Windows doesn't by default).
+- **Devices:** smart cards, serial ports, and the system's position (GeoClue) for location.
 - **Touch and pen**, with pressure and tilt.
 - **RD Gateway:** HTTP, WebSocket and RPC, with its own credentials. The `/g:` switch exists but isn't tested yet.
 - **Sign-in:** Kerberos KDC proxy, smart card logon and Entra ID (AAD).
-- **RemoteApp:** each remote application in its own window. In progress: the session starts the program (`--app`, or the file's `remoteapplicationprogram`) and shows each of its windows in a Wayland window of its own; menus and dropdowns show over their window, also past its right and bottom edges, with a thin border in place of Windows' shadow. On a screen scaled to 200 % the windows show sharp, at the size of local ones; dialogs such as Save As get windows of their own. Moving a window by its title bar, resizing it from its edges and corners (live, with a band a little wider than the remote frame's border showing resize arrows), maximizing, minimizing to the taskbar and restoring (a maximized window comes back maximized), closing, and clicking or typing in whichever window you pick work. The remote desktop covers all your screens, as with mstsc, unless `/w` and `/h` are given. Every remote window shows, also ones the session didn't open. Remote windows have a thin blue outline and a small "user @ host" label in their title bar, to tell them from local ones. Menus show with transparent rounded corners, without flashes. Closing the last window logs the remote session off (after 2 s without a window, through `logoff.exe` in the session, run without a console window), so nothing stays running on the server and the next start begins clean. A program that holds the logoff up (asking whether to save, say) shows its prompt. On WSLg, menus show on the first click (WSLg creates each one under its window and sometimes left it there), submenus stay open when clicked, and a menu that opens at a new size no longer flashes a light band at its bottom.
+- **RemoteApp:** transparency for layered popups (see above).
 - **App:** a GTK4 connection dialog with mstsc's tabs, Save As `.rdp`, and opening `.rdp` files from the file manager.
 - **Packaging:** Flatpak, deb and rpm packages, and CI.
 
@@ -203,7 +219,7 @@ mstsc's `/shadow`, `/control` and `/noConsentPrompt` aren't available. mstsc fir
 | Switch | What it does |
 |---|---|
 | `--title=TEXT` | The window title, instead of "host - Remote Desktop Connection" |
-| `--app=PROGRAM`, `--app-args=TEXT` | Start this program as a RemoteApp (a path such as `notepad`, or `\|\|alias` for a published one) instead of the desktop. In progress: windows show, move, resize, maximize, minimize and take input; closing the last one logs the session off |
+| `--app=PROGRAM`, `--app-args=TEXT` | Start this program as a RemoteApp (a path such as `notepad`, or `\|\|alias` for a published one) instead of the desktop (see "RemoteApp" above) |
 | `--stats` | Open the statistics overlay (Ctrl+Alt+F12) as soon as the session connects |
 
 ### Diagnostics
@@ -221,8 +237,6 @@ The live test runner also uses switches it keeps out of `--help`:
 - `--credentials-fd=N`: the first sign-in reads the account and password from that pipe.
 - `--test-fd=IN,OUT` are the test panel's pipes.
 - `--test-drop=tcp:20` cuts the connection to the server 20 s after it is up (`udp:20`: the UDP tunnel), to test auto-reconnect. It's honoured only with `--test-fd`.
-
-Earlier builds read environment variables instead (`RUSTYTSC_RENDERER`, `RUSTYTSC_DEBUG`, ...). They're gone, so a variable left over in a shell can't change a session.
 
 ### Keyboard shortcuts
 | Keys | What they do |
@@ -295,7 +309,8 @@ milestones:
 - **Security:** OpenSSL, MIT Kerberos, pcsc-lite (smart cards), libfido2 and libcbor
 - **Devices:** libusb, CUPS, FUSE 3 (clipboard file copy), libv4l
 - **Drawing:** Cairo and Pango (connection bar and statistics overlay)
-- **UI and storage (M6):** GTK 4, libadwaita, libsecret
+- **Keyring:** libsecret (loaded at run time, for saved credentials)
+- **UI (M6):** GTK 4, libadwaita
 - **Other:** uriparser, cJSON, json-c, zlib
 - **Testing:** sway and grim, for headless multi-monitor tests
 
