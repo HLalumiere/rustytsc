@@ -28,6 +28,9 @@ pub(crate) struct Display {
     pending: Mutex<Option<Vec<sys::DISPLAY_CONTROL_MONITOR_LAYOUT>>>,
     /// Wakes the session thread (its command event).
     wake: AtomicPtr<c_void>,
+    /// The last whole layout requested: a reconnect connects with it, not the layout
+    /// the session started with.
+    latest: Mutex<Option<layout::Layout>>,
 }
 
 impl Display {
@@ -39,6 +42,7 @@ impl Display {
             max_monitors: AtomicU32::new(0),
             pending: Mutex::new(None),
             wake: AtomicPtr::new(wake),
+            latest: Mutex::new(None),
         }
     }
 
@@ -52,6 +56,12 @@ impl Display {
     /// [`request`](Self::request).
     pub(crate) fn request_layout(&self, l: &layout::Layout) {
         self.set_pending(layout_monitors(l));
+        *self.latest.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(l.clone());
+    }
+
+    /// The last whole layout requested, if any.
+    pub(crate) fn latest_layout(&self) -> Option<layout::Layout> {
+        self.latest.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
     fn set_pending(&self, monitors: Vec<sys::DISPLAY_CONTROL_MONITOR_LAYOUT>) {

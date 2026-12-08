@@ -101,7 +101,8 @@ impl App {
     /// An output appeared, changed or went away: in a multi-monitor session, lay the
     /// session out again once things settle.
     pub(super) fn outputs_changed(&mut self) {
-        if self.hotplug.is_none() || self.plan.is_none() || self.session.is_none() {
+        let multi = self.hotplug.is_some() && self.plan.is_some();
+        if !(multi || self.rail_follows_outputs()) || self.session.is_none() {
             return;
         }
         if let Some(t) = self.hotplug_timer.take() {
@@ -120,6 +121,10 @@ impl App {
     /// Build the layout from the outputs there are now; if it changed, send it to the
     /// server (which resizes the desktop) and put the windows on the new outputs.
     fn relayout(&mut self) {
+        if self.rail_follows_outputs() {
+            self.rail_relayout();
+            return;
+        }
         let Some(h) = &self.hotplug else { return };
         let outs = self.outputs();
         if outs.is_empty() {

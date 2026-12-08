@@ -484,6 +484,12 @@ unsafe fn session_loop(
         if sys::freerdp_check_event_handles(ctx) == 0 {
             // FreeRDP tries again only after a network break with auto-reconnect on (the
             // file's `autoreconnection enabled`), calling `retry_dialog` before each try.
+            // Reconnect with the monitors there are now, not those at the start.
+            if let Some(l) = state(ctx).display.latest_layout() {
+                if let Err(e) = SettingsRef::from_raw((*ctx).settings).set_layout(&l) {
+                    eprintln!("reconnect: keeping the old monitor layout ({e})");
+                }
+            }
             if state(ctx).disconnect_requested() || sys::client_auto_reconnect(instance) == 0 {
                 break;
             }

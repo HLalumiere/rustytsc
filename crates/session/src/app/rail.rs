@@ -360,6 +360,9 @@ pub(crate) struct Rail {
     held: Option<Held>,
     /// The smallest remote monitor's size, when the desktop covers several.
     screen: Option<(u32, u32)>,
+    /// The monitor layout sent, when the remote desktop covers the local screens, and
+    /// `selectedmonitors`: it follows them as they change.
+    layout: Option<(layout::Layout, Vec<u32>)>,
 }
 
 /// A server move or size loop kept running while the compositor moves or resizes.
@@ -404,6 +407,58 @@ impl App {
         r.bounds = Some((m.iter().map(|m| m.0).min().unwrap_or(0), m.iter().map(|m| m.1).min().unwrap_or(0), m.iter().map(|m| m.2).max().unwrap_or(0), m.iter().map(|m| m.3).max().unwrap_or(0)));
         r.screen = Some((m.iter().map(|m| (m.2 - m.0).max(1) as u32).min().unwrap_or(1), m.iter().map(|m| (m.3 - m.1).max(1) as u32).min().unwrap_or(1)));
         r.monitors = monitors;
+    }
+
+    /// The remote desktop covers the local screens with `layout` (from `selected`, as
+    /// `selectedmonitors`): remember it, to follow the screens as they change.
+    pub fn set_remote_app_layout(&mut self, layout: layout::Layout, selected: Vec<u32>) {
+        let rects = layout.monitors.iter().map(|m| (m.left, m.top, m.right, m.bottom)).collect();
+        self.set_remote_app_monitors(rects);
+        if let Some(r) = self.rail.as_mut() {
+            r.layout = Some((layout, selected));
+        }
+    }
+
+    /// The remote desktop follows the local screens.
+    pub(super) fn rail_follows_outputs(&self) -> bool {
+        self.rail.as_ref().is_some_and(|r| r.layout.is_some())
+    }
+
+    /// The local screens changed (settled): lay the remote desktop out again over them.
+    /// WSLg, just started, shows one 640x480 screen until Windows sends it the real ones;
+    /// a session started then would otherwise stay that small.
+    pub(super) fn rail_relayout(&mut self) {
+        let Some((old, selected)) = self.rail.as_ref().and_then(|r| r.layout.clone()) else { return };
+        let outs = self.outputs();
+        if outs.is_empty() {
+            return; // all gone for now; wait for them
+        }
+        if crate::flags::debug("rail") {
+            eprint!("rail: local screens changed:\n{}", crate::outputs::listing(&outs));
+        }
+        let plan = super::multi::build_plan(outs.clone(), false, &selected).or_else(|e| {
+            if selected.is_empty() {
+                return Err(e);
+            }
+            eprintln!("monitors changed: {e}; using all monitors");
+            super::multi::build_plan(outs, false, &[])
+        });
+        let plan = match plan {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("monitors changed: {e}; keeping the old layout");
+                return;
+            }
+        };
+        if plan.layout == old {
+            return;
+        }
+        let rects: Vec<(i32, i32, i32, i32)> = plan.layout.monitors.iter().map(|m| (m.left, m.top, m.right, m.bottom)).collect();
+        eprintln!("monitors changed: the remote desktop covers {} screen(s): {rects:?}", rects.len());
+        if let Some(s) = &self.session {
+            s.send_layout(&plan.layout);
+        }
+        self.set_remote_app_layout(plan.layout, selected);
     }
 
     /// A RemoteApp event: track the window and show, move or hide its Wayland window.

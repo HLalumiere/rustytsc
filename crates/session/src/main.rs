@@ -178,6 +178,28 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
     for _ in 0..2 {
         queue.roundtrip(&mut app).map_err(|e| format!("Wayland: {e}"))?;
     }
+    // WSLg sends its screens one by one, and, just started, shows one 640x480 screen
+    // until Windows sends it the real ones: a session sized from a list caught halfway
+    // stays that small. Wait until the list holds still for 300 ms (3 s at most).
+    if std::env::var_os("WSL_DISTRO_NAME").is_some() {
+        let snapshot = |a: &App| outputs::listing(&a.outputs());
+        let placeholder = |a: &App| {
+            let o = a.outputs();
+            o.len() == 1 && (o[0].info.pixel_width, o[0].info.pixel_height) == (640, 480)
+        };
+        let start = std::time::Instant::now();
+        let (mut last, mut still) = (snapshot(&app), 0);
+        while still < 3 && start.elapsed() < std::time::Duration::from_secs(3) {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            queue.roundtrip(&mut app).map_err(|e| format!("Wayland: {e}"))?;
+            let now = snapshot(&app);
+            still = if now == last && !placeholder(&app) { still + 1 } else { 0 };
+            last = now;
+        }
+        if flags::debug("rail") || flags::debug("window") {
+            eprintln!("waited {} ms for WSLg's screens to settle", start.elapsed().as_millis());
+        }
+    }
     if opts.list {
         print!("{}", outputs::listing(&app.outputs()));
         return Ok(ExitCode::SUCCESS);
@@ -209,6 +231,9 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
         // RemoteApp, as mstsc: the remote desktop covers every local screen (one remote
         // monitor each), so remote windows can go wherever local ones can. Each still
         // shows in a window of its own.
+        if flags::debug("rail") {
+            eprint!("rail: local screens:\n{}", outputs::listing(&app.outputs()));
+        }
         match app::multi::build_plan(app.outputs(), false, &cfg.display.selected_monitors) {
             Ok(p) => {
                 settings.set_layout(&p.layout).map_err(|e| format!("monitor layout: {e}"))?;
@@ -224,7 +249,7 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
                 );
                 let rects: Vec<(i32, i32, i32, i32)> = m.iter().map(|m| (m.left, m.top, m.right, m.bottom)).collect();
                 eprintln!("remoteapp: the remote desktop covers {} screen(s), from ({}, {}) to ({}, {}): {rects:?}", p.layout.outputs.len(), bounds.0, bounds.1, bounds.2, bounds.3);
-                app.set_remote_app_monitors(rects);
+                app.set_remote_app_layout(p.layout, cfg.display.selected_monitors.clone());
             }
             Err(why) => eprintln!("note: {why}; the remote desktop is {}x{}", size.0, size.1),
         }
