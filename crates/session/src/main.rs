@@ -4,6 +4,13 @@
 //! thread, and shows the desktop in an xdg_toplevel. Exit status: 0 for a normal end
 //! (local close or server logoff), 1 for a connection error, 2 for bad usage or setup.
 
+/// A `--debug=rail` line, timestamped (seconds since start) and written in one go.
+macro_rules! rail_log {
+    ($($arg:tt)*) => {
+        eprintln!("{:9.3} rail: {}", crate::flags::elapsed(), format!($($arg)*))
+    };
+}
+
 pub(crate) mod app;
 mod bridge;
 mod cli;
@@ -232,7 +239,7 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
         // monitor each), so remote windows can go wherever local ones can. Each still
         // shows in a window of its own.
         if flags::debug("rail") {
-            eprint!("rail: local screens:\n{}", outputs::listing(&app.outputs()));
+            rail_log!("local screens:\n{}", outputs::listing(&app.outputs()).trim_end());
         }
         match app::multi::build_plan(app.outputs(), false, &cfg.display.selected_monitors) {
             Ok(p) => {

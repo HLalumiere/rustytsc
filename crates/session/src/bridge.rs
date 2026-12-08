@@ -252,7 +252,7 @@ impl Handler for Bridge {
             _ => {}
         }
         if crate::flags::debug("rail") {
-            eprintln!("rail: {}", prompt::clean(&format!("{ev:?}"), false));
+            rail_log!("{}", prompt::clean(&format!("{ev:?}"), false));
         }
         let _ = self.tx.send(Event::Rail(ev));
     }

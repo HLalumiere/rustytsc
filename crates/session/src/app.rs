@@ -627,7 +627,7 @@ impl App {
         }
         if self.frames_to_log > 0 {
             self.frames_to_log -= 1;
-            let line = format!("frames: {}{}\n", describe_frame(frame), if self.hold_frames { " (held)" } else { "" });
+            let line = format!("{:9.3} frames: {}{}\n", crate::flags::elapsed(), describe_frame(frame), if self.hold_frames { " (held)" } else { "" });
             eprint!("{line}");
         }
         self.shared.gfx_queued.fetch_sub(1, Ordering::AcqRel);
@@ -1340,7 +1340,7 @@ impl PointerHandler for App {
                             self.rail_press(&e.surface);
                         }
                         if self.rail.is_some() && crate::flags::debug("rail") {
-                            eprintln!("rail: button {button:?} {} at {x},{y}", if down { "down" } else { "up" });
+                            rail_log!("button {button:?} {} at {x},{y}", if down { "down" } else { "up" });
                         }
                         self.send(InputEvent::MouseButton { button, down, x, y });
                     }

@@ -434,7 +434,7 @@ impl App {
             return; // all gone for now; wait for them
         }
         if crate::flags::debug("rail") {
-            eprint!("rail: local screens changed:\n{}", crate::outputs::listing(&outs));
+            rail_log!("local screens changed:\n{}", crate::outputs::listing(&outs).trim_end());
         }
         let plan = super::multi::build_plan(outs.clone(), false, &selected).or_else(|e| {
             if selected.is_empty() {
@@ -698,7 +698,7 @@ impl App {
             l.awaiting_size = true;
         }
         if crate::flags::debug("rail") {
-            eprintln!("rail: window {id} has invisible borders {m:?}");
+            rail_log!("window {id} has invisible borders {m:?}");
         }
         self.rail_send(RailCommand::Move { id, left: rect.0, top: rect.1, right: rect.2, bottom: rect.3 });
         true
@@ -781,7 +781,7 @@ impl App {
     /// Send a RemoteApp command (logged with `--debug=rail`).
     fn rail_send(&self, c: RailCommand) {
         if crate::flags::debug("rail") {
-            eprintln!("rail: sending {c:?}");
+            rail_log!("sending {c:?}");
         }
         if let Some(s) = &self.session {
             s.rail(c);
@@ -969,13 +969,13 @@ impl App {
             // picture: those frames are skipped (the last picture stays).
             if matches!(l.role, Role::Popup { .. }) && g.window_black(u64::from(*id), r.size) {
                 if crate::flags::debug("rail") {
-                    eprintln!("rail: popup {id} still black, held");
+                    rail_log!("popup {id} still black, held");
                 }
                 continue;
             }
             if crate::flags::debug("rail") {
                 let kind = if matches!(l.role, Role::Popup { .. }) { "popup" } else { "window" };
-                eprintln!("rail: {kind} {id} drawn at {:?}, crop {:?}", l.size, l.crop);
+                rail_log!("{kind} {id} drawn at {:?}, crop {:?}", l.size, l.crop);
             }
             // A cropped popup's surface is only the part shown, drawn from the crop's
             // corner (a viewport source crop on a subsurface brought WSLg down).
@@ -1071,7 +1071,7 @@ impl App {
                     again |= !l.frame_pending && !l.dirty;
                     l.dirty = true;
                     if crate::flags::debug("rail") {
-                        eprintln!("rail: parent {p} to commit (frame pending: {}, configured: {})", l.frame_pending, l.configured);
+                        rail_log!("parent {p} to commit (frame pending: {}, configured: {})", l.frame_pending, l.configured);
                     }
                 }
             }
@@ -1089,7 +1089,7 @@ impl App {
             if let Some(l) = r.local.as_mut().filter(|l| l.surface() == surface) {
                 l.frame_pending = false;
                 if crate::flags::debug("rail") && matches!(l.role, Role::Popup { .. }) {
-                    eprintln!("rail: popup frame done");
+                    rail_log!("popup frame done");
                 }
                 return true;
             }
@@ -1264,7 +1264,7 @@ impl App {
             _ => return,
         };
         let (x, y) = e.position;
-        let mut line = format!("rail: pointer {event} {what} at {x:.1},{y:.1}");
+        let mut line = format!("pointer {event} {what} at {x:.1},{y:.1}");
         if let Some((_, r, l)) = found {
             if let Some((rx, ry)) = self.rail_point(&e.surface, e.position) {
                 line += &format!(" -> remote {rx},{ry}");
@@ -1274,8 +1274,7 @@ impl App {
         if let Some(t) = taken {
             line += &format!(", taken by {t}");
         }
-        // One write, so lines from threads don't interleave.
-        eprintln!("{line}");
+        rail_log!("{line}");
     }
 
     /// Keyboard focus moved to `surface` (`None`: away from us): tell the server which

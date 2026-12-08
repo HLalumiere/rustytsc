@@ -338,14 +338,21 @@ impl Gpu {
         let (w, h) = (size.0.min(w) as i32, size.1.min(h) as i32);
         let points = [(w / 2, h / 2), (w / 4, h / 4), (3 * w / 4, h / 4), (w / 4, 3 * h / 4), (3 * w / 4, 3 * h / 4)];
         let mut black = true;
+        let mut seen = Vec::new();
         unsafe {
             c.bind_read(&self.gl, tex);
             for (x, y) in points {
                 let mut px = [0u8; 4];
                 self.gl.read_pixels(x, y, 1, 1, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(&mut px));
                 black &= px[..3].iter().all(|&v| v < 10);
+                seen.push(px);
             }
             self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        }
+        if crate::flags::debug("rail") {
+            // Every surface mapped to it: id, painted, when mapped (the newest painted shows).
+            let mapped: Vec<_> = c.surfaces.iter().filter(|(_, s)| s.window == Some(window)).map(|(id, s)| (*id, s.painted, s.mapped_at)).collect();
+            rail_log!("black check of window {window} at {w}x{h}, surfaces {mapped:?}: {:?} -> {black}", seen.iter().map(|p| [p[0], p[1], p[2]]).collect::<Vec<_>>());
         }
         black
     }
