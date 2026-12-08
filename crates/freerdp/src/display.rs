@@ -50,6 +50,8 @@ impl Display {
     pub(crate) fn request(&self, width: u32, height: u32) {
         let (w, h) = clamp(width, height);
         self.set_pending(vec![monitor(w, h)]);
+        // A plain size replaces any layout: a reconnect keeps the size it was given.
+        *self.latest.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     /// Queue a whole monitor layout (monitors changed while connected); sent like

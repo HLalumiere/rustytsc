@@ -1237,8 +1237,8 @@ impl App {
     }
 
     /// `--debug=rail`: trace a pointer event on a RemoteApp window. Enter and leave are
-    /// always logged; motion only on popups (menus), with the crop and the remote point
-    /// it maps to. `taken` names the handler that kept the event from going to the
+    /// always logged; motion on popups (menus), and on our other windows while one
+    /// shows, with the crop and the remote point it maps to. `taken` names the handler that kept the event from going to the
     /// server, if one did.
     pub(super) fn rail_trace(&self, e: &PointerEvent, taken: Option<&str>) {
         let Some(rail) = self.rail.as_ref() else { return };
@@ -1254,10 +1254,13 @@ impl App {
             None => "other surface".to_string(),
         };
         let is_popup = found.is_some_and(|(_, _, l)| matches!(l.role, Role::Popup { .. }));
+        // While a menu shows, motion over its window too (from one menu-bar item to the
+        // next).
+        let menu_open = rail.windows.values().any(|r| r.local.as_ref().is_some_and(|l| matches!(l.role, Role::Popup { .. }) && l.mapped));
         let event = match e.kind {
             PointerEventKind::Enter { .. } => "enter",
             PointerEventKind::Leave { .. } => "leave",
-            PointerEventKind::Motion { .. } if is_popup => "motion",
+            PointerEventKind::Motion { .. } if is_popup || (menu_open && found.is_some()) => "motion",
             _ => return,
         };
         let (x, y) = e.position;
