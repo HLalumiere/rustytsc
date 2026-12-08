@@ -108,14 +108,29 @@ impl Remote {
 
     /// A popup without a caption (menus, tooltips, drop-downs) goes on top of another
     /// window; everything else (main windows, dialogs) is a toplevel. A captionless
-    /// window that draws its own frame (Chromium, Electron) is still a main window: no
-    /// owner, and marked as an app window, or titled with a sizing border.
+    /// window with a sizing border that can take focus draws its own frame: a main
+    /// window (Chromium, Electron) or a dialog (the common Save As, owned and untitled).
+    /// So is an unowned one marked as an app window.
     fn is_popup(&self) -> bool {
-        const WS_THICKFRAME: u32 = 0x0004_0000;
-        const WS_EX_APPWINDOW: u32 = 0x0004_0000;
-        let main = self.owner == 0 && (self.ex_style & WS_EX_APPWINDOW != 0 || (self.style & WS_THICKFRAME != 0 && !self.title.is_empty()));
-        self.style & WS_POPUP != 0 && self.style & WS_CAPTION != WS_CAPTION && !main
+        is_popup_style(self.style, self.ex_style, self.owner)
     }
+}
+
+fn is_popup_style(style: u32, ex_style: u32, owner: u32) -> bool {
+    const WS_THICKFRAME: u32 = 0x0004_0000;
+    const WS_EX_APPWINDOW: u32 = 0x0004_0000;
+    const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+    const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+    let sizable = style & WS_THICKFRAME != 0;
+    let main = owner == 0 && ex_style & WS_EX_APPWINDOW != 0;
+    let dialog = sizable && ex_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) == 0;
+    style & WS_POPUP != 0 && style & WS_CAPTION != WS_CAPTION && !main && !dialog
+}
+
+/// Whether a show change takes the window out of maximized. Minimizing doesn't: the
+/// window stays maximized underneath and comes back that way.
+fn leaves_maximized(from: u32, to: u32) -> bool {
+    matches!(from, SW_MAXIMIZE | SW_MINIMIZE) && !matches!(to, SW_MAXIMIZE | SW_MINIMIZE)
 }
 
 /// How a remote window shows locally.
@@ -976,8 +991,9 @@ impl App {
                 // Maximized: the compositor sizes it (the picture shows at its own size
                 // from the corner). Minimized: it keeps its size and its taskbar entry.
                 // (If the compositor already left maximized, as when the window is
-                // dragged, there is nothing to wait for.)
-                if l.show == SW_MAXIMIZE && l.maximized {
+                // dragged, there is nothing to wait for.) Minimized from maximized stays
+                // maximized underneath, as on Windows: restoring brings it back maximized.
+                if leaves_maximized(l.show, show) && l.maximized {
                     w.unset_maximized();
                     l.unmaximizing = true;
                 }
@@ -1552,6 +1568,29 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn captionless_windows_sort_into_menus_and_dialogs() {
+        let (popup, sizable, sysmenu) = (WS_POPUP, 0x0004_0000, 0x0008_0000);
+        // A menu or tooltip: a popup.
+        assert!(is_popup_style(popup, 0, 7));
+        // The Save As dialog: owned, untitled, resizable.
+        assert!(!is_popup_style(popup | sizable | sysmenu, 0, 7));
+        // A resizable drop-down that never takes focus stays a popup.
+        assert!(is_popup_style(popup | sizable, 0x0800_0000, 7));
+        assert!(is_popup_style(popup | sizable, 0x80, 7));
+        // A self-drawn main window.
+        assert!(!is_popup_style(popup, 0x0004_0000, 0));
+    }
+
+    #[test]
+    fn minimizing_keeps_maximized() {
+        assert!(!leaves_maximized(SW_MAXIMIZE, SW_MINIMIZE));
+        assert!(!leaves_maximized(SW_MINIMIZE, SW_MAXIMIZE));
+        assert!(leaves_maximized(SW_MAXIMIZE, 1));
+        assert!(leaves_maximized(SW_MINIMIZE, 1));
+        assert!(!leaves_maximized(1, SW_MINIMIZE));
+    }
 
     #[test]
     fn rectangles_grow_by_borders() {
