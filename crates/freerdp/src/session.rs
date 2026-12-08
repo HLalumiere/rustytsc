@@ -508,11 +508,28 @@ unsafe fn session_loop(
         return DisconnectReason::Local;
     }
     let code = sys::freerdp_get_last_error(ctx);
-    if code == 0 {
-        DisconnectReason::Server { error_info: sys::freerdp_error_info(instance) }
+    let info = sys::freerdp_error_info(instance);
+    if code == 0 || ended_on_purpose(info) {
+        DisconnectReason::Server { error_info: info }
     } else {
         DisconnectReason::Error(last_error(ctx))
     }
+}
+
+/// An ERRINFO code for a session someone ended on purpose: logged off, or disconnected by
+/// the user or an administrator. FreeRDP records it as the last error too, but the
+/// session ended cleanly.
+pub fn ended_on_purpose(error_info: u32) -> bool {
+    const RPC_INITIATED_DISCONNECT: u32 = 0x1;
+    const RPC_INITIATED_LOGOFF: u32 = 0x2;
+    const RPC_INITIATED_DISCONNECT_BY_USER: u32 = 0xB;
+    const LOGOFF_BY_USER: u32 = 0xC;
+    matches!(error_info, RPC_INITIATED_DISCONNECT | RPC_INITIATED_LOGOFF | RPC_INITIATED_DISCONNECT_BY_USER | LOGOFF_BY_USER)
+}
+
+/// ERRINFO says the session was logged off (rather than disconnected).
+pub fn logged_off(error_info: u32) -> bool {
+    matches!(error_info, 0x2 | 0xC)
 }
 
 /// After a reconnect: drop what was queued for the old connection. Input typed while

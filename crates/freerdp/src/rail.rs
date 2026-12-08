@@ -81,6 +81,9 @@ pub enum RailCommand {
     Move { id: u32, left: i16, top: i16, right: i16, bottom: i16 },
     /// Show the window's system menu at this point.
     SystemMenu { id: u32, x: i16, y: i16 },
+    /// Start a program in the session (MS-RDPERP Client Execute PDU), as the program
+    /// asked for at connection is started: `logoff.exe` ends the session.
+    Execute { program: String, arguments: String },
 }
 
 /// The rail channel, while connected.
@@ -149,6 +152,14 @@ pub(crate) unsafe fn send(ctx: *mut sys::rdpContext, c: RailCommand) {
         RailCommand::SystemMenu { id, x, y } => {
             let o = sys::RAIL_SYSMENU_ORDER { windowId: id, left: x, top: y };
             r.ClientSystemMenu.map(|f| f(rail, &o))
+        }
+        RailCommand::Execute { program, arguments } => {
+            let (Ok(p), Ok(a)) = (std::ffi::CString::new(program), std::ffi::CString::new(arguments)) else {
+                eprintln!("remoteapp: a program name holds a NUL");
+                return;
+            };
+            let o = sys::RAIL_EXEC_ORDER { flags: 0, RemoteApplicationProgram: p.as_ptr(), RemoteApplicationWorkingDir: c"".as_ptr(), RemoteApplicationArguments: a.as_ptr() };
+            r.ClientExecute.map(|f| f(rail, &o))
         }
     };
     if let Some(code) = rc.filter(|&c| c != 0) {

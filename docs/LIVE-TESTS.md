@@ -144,7 +144,7 @@ You can stop and resume (`run.sh --resume`), or rerun the failures only (`run.sh
 | A9 `--allow=` and `--trust-file` | `redirectclipboard:i:1`, `redirectprinters:i:1`; `--allow=clipboard`, then `--trust-file` | | `--allow` keeps only the clipboard; `--trust-file` applies the file as written | `allowed from this file` | |
 | A10 gateway | `gatewayhostname:s:<gateway>` | | Connects through the gateway | | a gateway entered |
 | A11 disconnect | | Close with the bar's × | Exits at once with status 0, no error | exit 0 | |
-| A12 server ends session | | Sign out on the remote (Start → Sign out) | Exits with the server's reason, readable | exit ≠ 0 with reason | |
+| A12 server ends session | | Sign out on the remote (Start → Sign out) | Exits, saying the remote session was logged off | `The remote session was logged off.` | |
 | A15 auto-reconnect | `--test-drop=tcp:20` (shuts the TCP socket 20 s in; honoured only under the runner) | Type in Notepad, wait | "Reconnecting… Attempt 1 of 20" over the desktop, then the session is back with no prompt, Notepad intact | `test: cut 1 TCP socket`, `reconnecting: attempt 1 of 20`, `reconnected` | |
 | A16 reconnect after UDP breaks | `--test-drop=udp:20` | | The UDP tunnel's socket is cut; the session comes back | `tunnel ready`, `test: cut 1 UDP socket`, `reconnected` (auto) | UDP to the host |
 | A17 reconnect off | `autoreconnection enabled:i:0`, `--test-drop=tcp:15` | | The session ends with an error, no retry | `Connection failed`; never `reconnecting:`; exit ≠ 0 (auto) | |
@@ -158,6 +158,7 @@ You can stop and resume (`run.sh --resume`), or rerun the failures only (`run.sh
 | A25 remember credentials | `/prompt`, the runner sends none | Type them, answer `y` to remember (and give the keyring a password if it asks) | Connects; the credentials are saved | `signed in`, `keyring: saved the credentials for the remote computer` (auto) |
 | A26 saved credentials | the runner sends none | Nothing (after A25) | Connects without asking | `with the saved credentials`, `signed in` (auto) |
 | A27 `/public` | `/public`, the runner sends none | Type them | Asks although they're saved; doesn't offer to remember | `keyring: not used (/public)`, `signed in`; never `with the saved credentials` or `keyring: saved` (auto) |
+| A29 locked keyring | the runner sends none; lock the keyring first (`busctl --user call org.freedesktop.secrets /org/freedesktop/secrets org.freedesktop.Secret.Service Lock ao 1 /org/freedesktop/secrets/aliases/default`; WSL locks it whenever Linux restarts) | Give the keyring its password when it asks (after A25) | The keyring asks to be unlocked, then it connects with the saved credentials, without asking for them | `with the saved credentials`, `signed in` (auto) |
 | A28 `--forget` | `--forget` with the file | | Says the saved credentials were removed | `Removed the saved credentials for the remote computer` (auto) |
 
 ### B. Display and window
@@ -249,6 +250,11 @@ You can stop and resume (`run.sh --resume`), or rerun the failures only (`run.sh
 | H6 signed file | the case's file signed by the run's throwaway certificate | | The summary names the signer as untrusted ("Publisher: unknown (signed by rustytsc live test, ...)"); it connects | that line, `signed in to the remote computer` | |
 | H7 tampered signed file | H6, then `drivestoredirect:s:*` added after signing | | "the file's signature is invalid"; it doesn't connect | that line, `drivestoredirect`; exit ≠ 0 | |
 | H8 TCP only | `--tcp-only` | | Connects over TCP alone | `transport: TCP only`, `signed in`; never `tunnel ready` | |
+
+### K. RemoteApp
+| Id | Setup | You do | Pass when | Auto | Requires |
+|---|---|---|---|---|---|
+| K1 last window logs off | `--app=notepad` (terminal) | Close Notepad with its × | About 2 s later the client logs the remote session off and exits; nothing else shows meanwhile | `the last window closed; logging off the remote session`, `The remote session was logged off.`; never `the server didn't log off` | |
 
 ## Build steps (once approved)
 1. **Credentials switch:** `--credentials-fd` in `crates/session/src/prompt.rs` and the bridge's `authenticate`. Read once from the descriptor; zeroize as today; unit test with a pipe.

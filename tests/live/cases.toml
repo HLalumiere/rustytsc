@@ -221,7 +221,8 @@ area = "connection"
 title = "The server ends the session"
 terminal = true
 steps = "On the remote, Start → your account → Sign out."
-pass = "The client exits with a readable reason for the sign-out."
+pass = "The client exits, saying the remote session was logged off."
+require_log = ["The remote session was logged off."]
 exit = "any"
 
 # --- B. Display and window ------------------------------------------------------------
@@ -884,6 +885,17 @@ require_log = ["keyring: not used (/public)", "signed in to the remote computer"
 forbid_log = ["with the saved credentials", "keyring: saved"]
 
 [[case]]
+id = "A29"
+area = "connection"
+title = "Saved credentials from a locked keyring"
+args = ["/w:1600", "/h:900"]
+credentials = "prompt"
+auto = true
+steps = "Save credentials first (A25). Just before this case, lock the keyring in another terminal: busctl --user call org.freedesktop.secrets /org/freedesktop/secrets org.freedesktop.Secret.Service Lock ao 1 /org/freedesktop/secrets/aliases/default (it locks by itself whenever WSL restarts Linux). When the keyring asks to be unlocked, give its password; type nothing in the terminal."
+pass = "The keyring asks to be unlocked, then it signs in with the saved credentials, without asking for them."
+require_log = ["with the saved credentials", "signed in to the remote computer"]
+
+[[case]]
 id = "A28"
 area = "connection"
 title = "--forget removes the saved credentials"
@@ -893,3 +905,16 @@ steps = ""
 pass = "It says it removed the credentials saved for the remote computer, and exits without connecting."
 require_log = ["Removed the saved credentials for the remote computer"]
 forbid_log = ["signed in to the remote computer"]
+
+# --- K. RemoteApp ---------------------------------------------------------------------
+
+[[case]]
+id = "K1"
+area = "remoteapp"
+title = "Closing the last window logs off"
+args = ["--app=notepad"]
+terminal = true
+steps = "When Notepad opens, close it with its × (don't save anything)."
+pass = "About 2 s later the client logs the remote session off and exits by itself; no other window shows meanwhile."
+require_log = ["the last window closed; logging off the remote session", "The remote session was logged off."]
+forbid_log = ["the server didn't log off"]

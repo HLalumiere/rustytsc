@@ -208,6 +208,11 @@ impl Drop for Local {
 /// How long keyboard focus must stay away from our windows before the server hears.
 const DEACTIVATE_AFTER: Duration = Duration::from_millis(100);
 
+/// How long no window may be shown, after the last one closed, before the session is
+/// logged off; and how long the server then has to end the connection.
+const LOGOFF_AFTER: Duration = Duration::from_secs(2);
+const LOGOFF_WAIT: Duration = Duration::from_secs(15);
+
 /// The xdg edge for a `RAIL_WMSZ_*` resize kind (none for a move or an unknown kind).
 fn resize_edge(kind: u16) -> Option<ResizeEdge> {
     Some(match kind {
@@ -347,6 +352,8 @@ pub(crate) struct Rail {
     server_active: Option<u32>,
     /// Some window was shown once (the session then ends when the last one goes).
     shown_once: bool,
+    /// The last window closed and the session is being logged off.
+    logging_off: bool,
     /// The window edge band under the pointer: window and resize kind.
     edge: Option<(u32, u16)>,
     /// The remote desktop's extent (left, top, right, bottom), when it covers several
@@ -392,6 +399,13 @@ impl Rail {
     /// corner: input points are window points minus this.
     fn origin(&self) -> (i32, i32) {
         self.bounds.map_or((0, 0), |b| (b.0, b.1))
+    }
+
+    /// How many toplevels are on screen (minimized ones included): drawn at least once.
+    /// A window the server never draws (a leftover updater's, say) never shows, so it
+    /// doesn't keep the session going.
+    fn toplevels(&self) -> usize {
+        self.windows.values().filter(|r| matches!(&r.local, Some(Local { role: Role::Toplevel(_), mapped: true, .. }))).count()
     }
 }
 
@@ -493,7 +507,11 @@ impl App {
                 self.rail_sync(id, qh);
             }
             RailEvent::WindowDeleted(id) => {
-                rail.windows.remove(&id);
+                let was_toplevel = rail.windows.remove(&id).is_some_and(|r| matches!(r.local, Some(Local { role: Role::Toplevel(_), mapped: true, .. })));
+                if was_toplevel && rail.toplevels() == 0 {
+                    self.rail_last_closed();
+                }
+                let Some(rail) = self.rail.as_mut() else { return };
                 // Its popups go with it.
                 let orphans: Vec<u32> = rail
                     .windows
@@ -824,6 +842,9 @@ impl App {
                 }
             }
             match entry.local.as_mut() {
+                // Logging off: what shows now is the logoff's (Windows 11 opens a
+                // terminal window for logoff.exe), not the user's.
+                None if rail.logging_off => return,
                 None => {
                     let role = match (popup, parent, subcompositor.as_ref()) {
                         (true, Some((p, _, parent_surface, _)), Some(sc)) => {
@@ -1209,6 +1230,36 @@ impl App {
         if l.resize.is_some() && l.sent_size != Some(l.size) {
             self.rail_send_size(id);
         }
+    }
+
+    /// The last window we showed is gone. A RemoteApp session would stay behind with
+    /// whatever the server or the program leaves running (hidden windows, updaters), and
+    /// the next start would add a window to it; so, unless a window shows again within
+    /// LOGOFF_AFTER (a program swapping its splash for its main window, say), the session
+    /// is logged off, by starting `logoff.exe` in it. The server then ends the
+    /// connection, which ends this client. If it doesn't (the program isn't allowed, say),
+    /// the connection is closed after LOGOFF_WAIT, leaving the session to the server's
+    /// disconnected-session policy.
+    fn rail_last_closed(&mut self) {
+        let timer = Timer::from_duration(LOGOFF_AFTER);
+        let _ = self.loop_handle.insert_source(timer, |_, _, app: &mut App| {
+            let Some(rail) = app.rail.as_mut() else { return TimeoutAction::Drop };
+            if rail.toplevels() > 0 || rail.logging_off || app.session.is_none() {
+                return TimeoutAction::Drop;
+            }
+            rail.logging_off = true;
+            eprintln!("remoteapp: the last window closed; logging off the remote session");
+            app.rail_send(RailCommand::Execute { program: "logoff.exe".into(), arguments: String::new() });
+            let timer = Timer::from_duration(LOGOFF_WAIT);
+            let _ = app.loop_handle.insert_source(timer, |_, _, app: &mut App| {
+                if let Some(s) = &app.session {
+                    eprintln!("remoteapp: the server didn't log off; disconnecting");
+                    s.disconnect();
+                }
+                TimeoutAction::Drop
+            });
+            TimeoutAction::Drop
+        });
     }
 
     /// The user closed a toplevel: ask the remote window to close, as its own close

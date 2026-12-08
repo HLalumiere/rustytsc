@@ -342,7 +342,11 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
     Ok(match app.ended.take().unwrap_or(DisconnectReason::Local) {
         DisconnectReason::Local => ExitCode::SUCCESS,
         DisconnectReason::Server { error_info } => {
-            if error_info != 0 {
+            if freerdp::logged_off(error_info) {
+                eprintln!("The remote session was logged off.");
+            } else if freerdp::ended_on_purpose(error_info) {
+                eprintln!("The remote session was disconnected.");
+            } else if error_info != 0 {
                 eprintln!("The remote session ended (error info {error_info:#x}).");
             }
             ExitCode::SUCCESS

@@ -26,7 +26,7 @@ mod gfx;
 pub use audio::AudioOutput;
 pub use error::Error;
 pub use handler::*;
-pub use session::{InputEvent, MouseButton, Session, SessionHandle};
+pub use session::{ended_on_purpose, logged_off, InputEvent, MouseButton, Session, SessionHandle};
 pub use clipboard::{CF_OEMTEXT, CF_TEXT, CF_UNICODETEXT};
 pub use clipfiles::{ClipFiles, FILE_LIST_FORMAT};
 pub use settings::{FileTrust, Settings, SettingsRef};

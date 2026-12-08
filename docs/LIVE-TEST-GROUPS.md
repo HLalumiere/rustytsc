@@ -1,16 +1,16 @@
 # Live test groups
 
-The full live test in run order: 39 groups, one connection each. Only the cases that need you are listed. The other 31 are **automatic**: the runner decides them from the session log, asks no verdict, and closes the session itself when one is a group's last. Each group's setup is in [`tests/live/cases.toml`](../tests/live/cases.toml), and [LIVE-TESTS.md](LIVE-TESTS.md) has the design and the catalogue by area. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
+The full live test in run order: 45 groups, one connection each. Only the cases that need you are listed. The other 36 are **automatic**: the runner decides them from the session log, asks no verdict, and closes the session itself when one is a group's last. Each group's setup is in [`tests/live/cases.toml`](../tests/live/cases.toml), and [LIVE-TESTS.md](LIVE-TESTS.md) has the design and the catalogue by area. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
 
 ## How a group runs
-- The runner prints `=== Group N/39: <id> ... ===` and connects once. The session's own output goes to its log, not the terminal; only the certificate question and sign-in prompts show there.
+- The runner prints `=== Group N/45: <id> ... ===` and connects once. The session's own output goes to its log, not the terminal; only the certificate question and sign-in prompts show there.
 - **The test panel:** each case that needs you shows in a panel at the top right of the session window, with its steps and pass criteria:
   1. do the steps, then click **Done** (D5: **Sample CPU**);
   2. the automatic checks appear in the panel: click **Pass**, **Fail**, **Skip** or **Retry**;
   3. as the group's last case, the runner then closes the session itself.
 
   Ctrl+Alt+F11 moves the panel to the bottom right, hides it, and brings it back. The terminal still works too: Enter for Done, `p`, `f`, `s` or `r` for the verdict, and a note when you type the verdict there (Enter for none).
-- **In the terminal only** (*terminal* below): A13, A14 and B6, which test how the session closes, and C1, which has no window. Do the steps, close the session as they say, and give the verdict in the terminal.
+- **In the terminal only** (*terminal* below): A13, A14, B6 and K1, which test how the session closes, and C1, which has no window. Do the steps, close the session as they say, and give the verdict in the terminal.
 - **Automatic cases** print one line with their verdict. Nothing to do, except A2 and A3, which ask you to sign in, and A18 and A19, which ask you about the file in the terminal.
 - **Retry** repeats the case in the same session, or reconnects if it had ended. Anything typed in the terminal before a question shows is ignored.
 - If a session ends before its last case, the runner prints how it ended and its last log lines, fails that case's "session still open" check, and reconnects for the rest.
@@ -185,5 +185,11 @@ Automatic. After A25 it signs in without asking.
 ## 42. `A27`: /public ignores the keyring
 Automatic, but type your username and password at the prompts: it asks although credentials are saved, and doesn't offer to remember them.
 
-## 43. `A28`: --forget
+## 43. `A29`: saved credentials from a locked keyring
+Automatic, but unlock the keyring when it asks. After A25, lock the keyring just before this group in another terminal: `busctl --user call org.freedesktop.secrets /org/freedesktop/secrets org.freedesktop.Secret.Service Lock ao 1 /org/freedesktop/secrets/aliases/default`. On WSL it also locks whenever Linux restarts. The keyring asks for its password, then the session signs in with the saved credentials without asking for them.
+
+## 44. `A28`: --forget
 Automatic. No session opens; it removes what A25 saved.
+
+## 45. `K1`: closing the last RemoteApp window logs off
+*Terminal.* Notepad opens as a RemoteApp window. Close it with its × and don't save. ✔ About 2 s later the client logs the remote session off and exits by itself, and no other window shows in the meantime.
