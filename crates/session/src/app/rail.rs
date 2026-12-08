@@ -1181,6 +1181,45 @@ impl App {
         Some((r.offset.0 + (pos.0 + dx).floor() as i32 - ox, r.offset.1 + (pos.1 + dy).floor() as i32 - oy))
     }
 
+    /// `--debug=rail`: trace a pointer event on a RemoteApp window. Enter and leave are
+    /// always logged; motion only on popups (menus), with the crop and the remote point
+    /// it maps to. `taken` names the handler that kept the event from going to the
+    /// server, if one did.
+    pub(super) fn rail_trace(&self, e: &PointerEvent, taken: Option<&str>) {
+        let Some(rail) = self.rail.as_ref() else { return };
+        if !crate::flags::debug("rail") {
+            return;
+        }
+        let found = rail.windows.iter().find_map(|(id, r)| r.local.as_ref().filter(|l| l.surface() == &e.surface).map(|l| (*id, r, l)));
+        let what = match found {
+            Some((id, _, l)) => match l.role {
+                Role::Popup { parent, .. } => format!("popup {id} (of {parent})"),
+                Role::Toplevel(_) => format!("window {id}"),
+            },
+            None => "other surface".to_string(),
+        };
+        let is_popup = found.is_some_and(|(_, _, l)| matches!(l.role, Role::Popup { .. }));
+        let event = match e.kind {
+            PointerEventKind::Enter { .. } => "enter",
+            PointerEventKind::Leave { .. } => "leave",
+            PointerEventKind::Motion { .. } if is_popup => "motion",
+            _ => return,
+        };
+        let (x, y) = e.position;
+        let mut line = format!("rail: pointer {event} {what} at {x:.1},{y:.1}");
+        if let Some((_, r, l)) = found {
+            if let Some((rx, ry)) = self.rail_point(&e.surface, e.position) {
+                line += &format!(" -> remote {rx},{ry}");
+            }
+            line += &format!(" (window at {:?} size {:?}, shown {:?}, crop {:?})", r.offset, r.size, l.size, l.crop);
+        }
+        if let Some(t) = taken {
+            line += &format!(", taken by {t}");
+        }
+        // One write, so lines from threads don't interleave.
+        eprintln!("{line}");
+    }
+
     /// Keyboard focus moved to `surface` (`None`: away from us): tell the server which
     /// window is active, as mstsc does.
     pub(super) fn rail_focus(&mut self, surface: Option<&WlSurface>) {

@@ -1284,7 +1284,19 @@ impl PointerHandler for App {
     /// arrow until server pointer shapes are wired up.
     fn pointer_frame(&mut self, _: &Connection, qh: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
         for e in events {
-            if self.bar_pointer(e) || self.test_pointer(e) || self.frame_pointer(e) || self.rail_pointer(e) {
+            let taken = if self.bar_pointer(e) {
+                Some("bar")
+            } else if self.test_pointer(e) {
+                Some("test")
+            } else if self.frame_pointer(e) {
+                Some("frame")
+            } else if self.rail_pointer(e) {
+                Some("edge")
+            } else {
+                None
+            };
+            self.rail_trace(e, taken);
+            if taken.is_some() {
                 continue;
             }
             if matches!(e.kind, PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. }) {
