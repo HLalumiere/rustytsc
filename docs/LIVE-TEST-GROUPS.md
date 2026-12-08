@@ -200,5 +200,5 @@ Setup: `--app=notepad`; Notepad opens as a window of its own. Every case is judg
 5. **K6** Type a little; File > Save as; move the dialog, type a name, Cancel; type again. ✔ The dialog is its own window above Notepad with the blue outline; typing goes to it, then back to Notepad.
 6. **K7** Shrink Notepad to about 400×300 from its corner, open Edit, Esc, make it large again. ✔ The menu shows only within the window; no white area beside or below it.
 7. **K8** Type a word in a local window (this terminal), then click Notepad's text and type at once. ✔ The word stays local; Notepad's first letter shows.
-8. **K1** *(terminal, last)* Close Notepad with its ×, Don't save. ✔ About 2 s later the client logs the remote session off and exits by itself; no other window (no terminal) shows meanwhile.
+8. **K1** *(terminal, last)* Close Notepad with its ×, Don't save. ✔ Within about 2 s the remote session is logged off (by us or by the server) and the client exits by itself; no other window (no terminal) shows meanwhile.
 

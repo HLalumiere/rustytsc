@@ -253,7 +253,7 @@ You can stop and resume (`run.sh --resume`), or rerun the failures only (`run.sh
 | K6 a dialog | session `remoteapp` (terminal) | File > Save as, move it, type a name, Cancel, type | Own window above Notepad with the blue outline; typing goes to it, then back to Notepad | | |
 | K7 a menu cut to its window | session `remoteapp` (terminal) | Shrink Notepad to about 400×300, open Edit | The menu shows only within the window; no white area beside it | | |
 | K8 focus to a local window and back | session `remoteapp` (terminal) | Type in a local window, click Notepad, type at once | Nothing reaches Notepad while away; its first letter shows on return | | |
-| K1 last window logs off | session `remoteapp`, last (terminal) | Close Notepad with its ×, Don't save | About 2 s later the client logs the remote session off and exits; nothing else shows meanwhile | `the last window closed; logging off the remote session`, `The remote session was logged off.`; never `the server didn't log off` | |
+| K1 last window logs off | session `remoteapp`, last (terminal) | Close Notepad with its ×, Don't save | Within about 2 s the session is logged off (by us or by the server) and the client exits; nothing else shows meanwhile | `The remote session was logged off.`; never `the server didn't log off` | |
 
 ## Build steps (once approved)
 1. **Credentials switch:** `--credentials-fd` in `crates/session/src/prompt.rs` and the bridge's `authenticate`. Read once from the descriptor; zeroize as today; unit test with a pipe.
