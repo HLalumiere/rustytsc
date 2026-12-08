@@ -72,7 +72,7 @@ After the probe, the runner runs `rustytsc-session /l` and shows the list (id, s
   - each case's history across runs;
   - skip reasons, and notes on failures.
 
-  Its data is the sanitised results only, written by Claude after each run (runs and cases collections in the artifact's database, like the progress dashboard). Its link goes in `docs/LIVE-TESTS.md` and in my notes.
+  Its data is the sanitised results only, written by Claude after each run (runs and cases collections in the artifact's database). Its link goes in `docs/LIVE-TESTS.md` and in my notes.
 
 ### Groups
 A `[[session]]` in the catalogue holds one setup (keys, switches, environment, credentials, build) and lists its cases in run order; those cases name no setup of their own. Every other case is a group of one. The runner runs a group where its first case appears in the file. The eight shared sessions:
@@ -123,7 +123,7 @@ You can stop and resume (`run.sh --resume`), or rerun the failures only (`run.sh
    - read the local results, and commit and push the sanitised `docs/live-results/<YYYY-MM-DD_HHMMSS>` (local time) files;
    - summarise passes, failures and skips with their reasons, with log excerpts for the failures;
    - update the results artifact, [rustytsc Live Tests](https://claude.ai/artifact/XwZLzX8HocWcmeC6AMbrbc): run `livetest export local/live-cases.json`, upload that file as an asset, and point `datasets/cases` at its new `/_blob/` URL with a new `updated`;
-   - update `docs/STATUS.md` ("Live test <date and time>") and the progress dashboard;
+   - update `docs/STATUS.md` ("Live test <date and time>");
    - offer to open issues for the failures.
 
 ## Test catalogue
@@ -283,7 +283,7 @@ You can stop and resume (`run.sh --resume`), or rerun the failures only (`run.sh
    - summarise passes, failures and skips with their reasons;
    - check the sanitised files hold no host or account (`grep` for what the logs show), then commit and push them;
    - update the results artifact, [rustytsc Live Tests](https://claude.ai/artifact/XwZLzX8HocWcmeC6AMbrbc): run `livetest export local/live-cases.json`, upload that file as an asset, and point `datasets/cases` at its new `/_blob/` URL with a new `updated`;
-   - update `docs/STATUS.md` ("Live test <date and time>") and the progress dashboard;
+   - update `docs/STATUS.md` ("Live test <date and time>");
    - offer issues for the failures.
 5. Interrupted: `bash tests/live/run.sh --resume` continues with the verdicts so far (it asks for the host and credentials again).
 

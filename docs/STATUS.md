@@ -1,7 +1,5 @@
 # Status (2026-12-02)
 
-Live dashboard: https://claude.ai/artifact/JcJ2NCDY4DX95hNCzr5acA
-
 ## Done (M0)
 - Plan approved: [PLAN.md](PLAN.md).
 - License: dual `MIT OR Apache-2.0` (`LICENSE-MIT`, `LICENSE-APACHE`), set once in the workspace `Cargo.toml`.
