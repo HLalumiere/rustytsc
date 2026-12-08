@@ -1032,3 +1032,5 @@ steps = "Your user needs write access to the device (on Linux, /dev/bus/usb/...:
 pass = "The device shows on the remote and works there; it comes back locally after the session."
 require_log = ["usb: sharing "]
 forbid_log = ["usb: can't open"]
+# FreeRDP also opens the root hub, only to read a port's status; root's by default, and optional.
+allow_errors = ["udev_get_hub_handle"]
