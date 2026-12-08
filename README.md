@@ -118,7 +118,6 @@ Everything here was tested live against a Windows 11 host on WSLg, unless it say
 
 ### Planned
 - **Audio:** a native PipeWire output (playback goes through PulseAudio today, which PipeWire desktops also serve), and a choice of audio formats by link speed.
-- **Clipboard:** drag and drop of files.
 - **Devices:** smart cards, USB devices, serial ports, cameras and location.
 - **Touch and pen**, with pressure and tilt.
 - **RD Gateway:** HTTP, WebSocket and RPC, with its own credentials. The `/g:` switch exists but isn't tested yet.

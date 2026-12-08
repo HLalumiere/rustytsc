@@ -123,17 +123,18 @@ In order. Each item ends with its live cases, then README and STATUS.
    - Closing the last window logs off (2026-12-07): when the last toplevel that was drawn goes and none shows for 2 s, the client starts `logoff.exe` in the session (MS-RDPERP Client Execute), as `conhost.exe --headless logoff.exe` since late 2026-12-07: Windows 11 opened a terminal window for it, which we hid by hiding every window that showed during the logoff, a prompt holding the logoff up included. Now nothing is hidden; a window showing during the logoff ends the 15 s wait below, and closing it again starts the logoff over (the prompt path is not verified live: no way to make a program block a logoff on demand; the headless logoff passed K1 live, no terminal window) and the server ends the connection with ERRINFO_LOGOFF_BY_USER, now a clean end ("The remote session was logged off.", exit 0; also for a sign-out from the desktop, A14). After 15 s without that, it disconnects. Windows the server never draws (an updater's, left in the session) don't count. Before, the session stayed behind and each start added a Notepad to it (four had piled up). Live 22:13: passes (K1).
    - Live cases: the `remoteapp` group (K2 menus, K3 move, K4 resize, K5 maximize/minimize, K6 dialog, K7 menu past its window's edge, K8 focus round trip, K1 logoff last) in one Notepad connection, all judged in the terminal. Not yet run through the runner.
    - Left: alpha for layered popups (black corners), scaled screens (remote pixels show as logical pixels; the monitor layout already sends each screen's scale; the outline and label assume 100 %).
-2. **Files by drag and drop** (M4 clipboard), in both directions, through the file clipboard we already have.
-3. **The rest of M4**, depending on the hardware at hand:
+2. **The rest of M4**, depending on the hardware at hand:
    - cameras (rdpecam), USB devices (urbdrc; on WSL through usbipd);
    - smart cards (PC/SC), serial ports, location;
    - touch and pen (rdpei; needs a touch screen, so bare metal).
-4. **MS-RDPEMSC** (the mouse cursor channel): our own client DVC plugin, since FreeRDP only has the server side.
-5. **The rest of M5**, needing infrastructure we don't have here:
+3. **MS-RDPEMSC** (the mouse cursor channel): our own client DVC plugin, since FreeRDP only has the server side.
+4. **The rest of M5**, needing infrastructure we don't have here:
    - an RD Gateway (HTTP, WebSocket, RPC; `/g:` exists but is untested; also checks that UDP stays off through it);
    - a KDC proxy;
    - Entra ID sign-in (needs an Entra-joined host; the token callback needs a C shim, since it's variadic).
-6. **M6:** CI first (build, unit tests, clippy and `cargo audit` on every push), then the GTK4 connection dialog (mstsc's tabs, Save As, the consent prompt as a dialog), then Flatpak, deb and rpm.
+5. **M6:** CI first (build, unit tests, clippy and `cargo audit` on every push), then the GTK4 connection dialog (mstsc's tabs, Save As, the consent prompt as a dialog), then Flatpak, deb and rpm.
+
+Dropped (2026-12-08): files by drag and drop. mstsc has none (Remote Desktop has no drag and drop channel; Microsoft points to drive redirection or copy and paste, which we have), and WSLg passes no drags from Windows apps to Linux ones, so it couldn't be tested here either.
 
 Set aside: B4's one-off drop after leaving fullscreen (2026-12-02 22:36, UDP tunnel up; the server closed the connection after rdpgfx got a PDU of length 0). It hasn't come back in later runs, so it's treated as resolved until it shows up again. If it does: rerun B4 with `--log-filter=com.freerdp.core.multitransport:DEBUG`, then with `--tcp-only`; if it's the tunnel, it's an upstream FreeRDP report.
 
