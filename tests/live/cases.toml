@@ -908,22 +908,74 @@ forbid_log = ["signed in to the remote computer"]
 
 # --- K. RemoteApp ---------------------------------------------------------------------
 
+[[session]]
+id = "remoteapp"
+title = "RemoteApp: Notepad in windows of its own"
+cases = ["K2", "K3", "K4", "K5", "K6", "K7", "K8", "K1"]
+args = ["--app=notepad"]
+
 [[case]]
 id = "K2"
 area = "remoteapp"
 title = "Menus show when clicked"
-args = ["--app=notepad"]
 terminal = true
-steps = "In Notepad, click File, Edit and View on the menu bar, several times each, keeping the pointer on the menu bar; close each menu with Esc. Open View > Zoom and click into the submenu. Then close Notepad with its × (don't save anything)."
+steps = "In Notepad, click File, Edit and View on the menu bar, several times each, keeping the pointer on the menu bar; close each menu with Esc. Open View > Zoom and click into the submenu, then Esc."
 pass = "Every menu shows at once, above Notepad, without a white band along its bottom; the submenu stays open when clicked."
+
+[[case]]
+id = "K3"
+area = "remoteapp"
+title = "Moving a window"
+terminal = true
+steps = "Drag Notepad by its title bar to another place, and onto another screen if you have one. Then click in its text and type a few letters."
+pass = "The window follows the pointer, its picture stays whole, and the click and the letters land where they show."
+
+[[case]]
+id = "K4"
+area = "remoteapp"
+title = "Resizing from edges and corners"
+terminal = true
+steps = "Point at Notepad's right edge, bottom edge and bottom-right corner, then its left and top edges: drag each a little, both bigger and smaller."
+pass = "Resize arrows show at each edge and corner; the window follows as you drag and the text rewraps; once you let go, no black or white band stays."
+
+[[case]]
+id = "K5"
+area = "remoteapp"
+title = "Maximize, minimize, restore"
+terminal = true
+steps = "Maximize Notepad with its button, then restore it with the same button. Double-click its title bar twice. Minimize it, then bring it back from the taskbar."
+pass = "Each step takes effect at once; restoring brings back the earlier size and place; it comes back from the taskbar whole, nothing black."
+
+[[case]]
+id = "K6"
+area = "remoteapp"
+title = "A dialog in its own window"
+terminal = true
+steps = "Type a few letters, then File > Save as. Move the dialog by its title bar, type a name in its file name box, then Cancel. Type again."
+pass = "The dialog shows in a window of its own above Notepad, with the blue outline; what you type goes into its box; after Cancel the letters go into Notepad's text again."
+
+[[case]]
+id = "K7"
+area = "remoteapp"
+title = "A menu cut to its window"
+terminal = true
+steps = "Make Notepad small (about 400×300) from its corner, open Edit, then Esc. Make it large again."
+pass = "The menu shows only within Notepad's window (the part past its edge is cut); no white area appears beside or below the window."
+
+[[case]]
+id = "K8"
+area = "remoteapp"
+title = "Keyboard focus to a local window and back"
+terminal = true
+steps = "Click a local window (this terminal, say) and type a word there; click Notepad's text and type at once."
+pass = "The word goes only to the local window; back in Notepad, the first letter typed already shows."
 
 [[case]]
 id = "K1"
 area = "remoteapp"
 title = "Closing the last window logs off"
-args = ["--app=notepad"]
 terminal = true
-steps = "When Notepad opens, close it with its × (don't save anything)."
+steps = "Close Notepad with its × and choose Don't save."
 pass = "About 2 s later the client logs the remote session off and exits by itself; no other window (no terminal) shows meanwhile."
 require_log = ["the last window closed; logging off the remote session", "The remote session was logged off."]
 forbid_log = ["the server didn't log off"]

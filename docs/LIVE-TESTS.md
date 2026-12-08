@@ -246,8 +246,14 @@ You can stop and resume (`run.sh --resume`), or rerun the failures only (`run.sh
 ### K. RemoteApp
 | Id | Setup | You do | Pass when | Auto | Requires |
 |---|---|---|---|---|---|
-| K2 menus show when clicked | `--app=notepad` (terminal) | Click File, Edit and View several times each (pointer on the menu bar), Esc between; click into View > Zoom; close Notepad | Every menu shows at once above Notepad, with no white band at its bottom; the submenu stays open when clicked | | |
-| K1 last window logs off | `--app=notepad` (terminal) | Close Notepad with its × | About 2 s later the client logs the remote session off and exits; nothing else shows meanwhile | `the last window closed; logging off the remote session`, `The remote session was logged off.`; never `the server didn't log off` | |
+| K2 menus show when clicked | session `remoteapp`: `--app=notepad` (terminal) | Click File, Edit and View several times each (pointer on the menu bar), Esc between; click into View > Zoom | Every menu shows at once above Notepad, with no white band at its bottom; the submenu stays open when clicked | | |
+| K3 moving a window | session `remoteapp` (terminal) | Drag Notepad by its title bar (onto another screen too); click and type | Follows the pointer, picture whole; click and letters land where shown | | |
+| K4 resizing | session `remoteapp` (terminal) | Drag each edge and the corner, bigger and smaller | Resize arrows; follows live, text rewraps; no band left after release | | |
+| K5 maximize, minimize, restore | session `remoteapp` (terminal) | Maximize and restore by button and by double-click; minimize, restore from the taskbar | Each takes effect at once; earlier size and place come back; nothing black | | |
+| K6 a dialog | session `remoteapp` (terminal) | File > Save as, move it, type a name, Cancel, type | Own window above Notepad with the blue outline; typing goes to it, then back to Notepad | | |
+| K7 a menu cut to its window | session `remoteapp` (terminal) | Shrink Notepad to about 400×300, open Edit | The menu shows only within the window; no white area beside it | | |
+| K8 focus to a local window and back | session `remoteapp` (terminal) | Type in a local window, click Notepad, type at once | Nothing reaches Notepad while away; its first letter shows on return | | |
+| K1 last window logs off | session `remoteapp`, last (terminal) | Close Notepad with its ×, Don't save | About 2 s later the client logs the remote session off and exits; nothing else shows meanwhile | `the last window closed; logging off the remote session`, `The remote session was logged off.`; never `the server didn't log off` | |
 
 ## Build steps (once approved)
 1. **Credentials switch:** `--credentials-fd` in `crates/session/src/prompt.rs` and the bridge's `authenticate`. Read once from the descriptor; zeroize as today; unit test with a pipe.

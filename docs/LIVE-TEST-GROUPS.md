@@ -1,6 +1,6 @@
 # Live test groups
 
-The full live test in run order: 46 groups, one connection each. Only the cases that need you are listed. The other 36 are **automatic**: the runner decides them from the session log, asks no verdict, and closes the session itself when one is a group's last. Each group's setup is in [`tests/live/cases.toml`](../tests/live/cases.toml), and [LIVE-TESTS.md](LIVE-TESTS.md) has the design and the catalogue by area. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
+The full live test in run order: 45 groups, one connection each. Only the cases that need you are listed. The other 36 are **automatic**: the runner decides them from the session log, asks no verdict, and closes the session itself when one is a group's last. Each group's setup is in [`tests/live/cases.toml`](../tests/live/cases.toml), and [LIVE-TESTS.md](LIVE-TESTS.md) has the design and the catalogue by area. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
 
 ## How a group runs
 - The runner prints `=== Group N/45: <id> ... ===` and connects once. The session's own output goes to its log, not the terminal; only the certificate question and sign-in prompts show there.
@@ -10,7 +10,7 @@ The full live test in run order: 46 groups, one connection each. Only the cases 
   3. as the group's last case, the runner then closes the session itself.
 
   Ctrl+Alt+F11 moves the panel to the bottom right, hides it, and brings it back. The terminal still works too: Enter for Done, `p`, `f`, `s` or `r` for the verdict, and a note when you type the verdict there (Enter for none).
-- **In the terminal only** (*terminal* below): A13, A14, B6, K2 and K1, which test how the session closes (K2: a RemoteApp session, which has no test panel), and C1, which has no window. Do the steps, close the session as they say, and give the verdict in the terminal.
+- **In the terminal only** (*terminal* below): A13, A14, B6, the RemoteApp cases K1 to K8 (a RemoteApp session has no test panel), which test how the session closes, and C1, which has no window. Do the steps, close the session as they say, and give the verdict in the terminal.
 - **Automatic cases** print one line with their verdict. Nothing to do, except A2 and A3, which ask you to sign in, and A18 and A19, which ask you about the file in the terminal.
 - **Retry** repeats the case in the same session, or reconnects if it had ended. Anything typed in the terminal before a question shows is ignored.
 - If a session ends before its last case, the runner prints how it ended and its last log lines, fails that case's "session still open" check, and reconnects for the rest.
@@ -191,8 +191,14 @@ Automatic, but unlock the keyring when it asks. After A25, lock the keyring just
 ## 44. `A28`: --forget
 Automatic. No session opens; it removes what A25 saved.
 
-## 45. `K2`: RemoteApp menus show when clicked
-*Terminal.* Notepad opens as a RemoteApp window. Click File, Edit and View on its menu bar, several times each, keeping the pointer on the menu bar (a menu used to show only once the pointer passed over it), and close each with Esc. Open View > Zoom and click into the submenu. Then close Notepad with its × and don't save. ✔ Every menu shows at once, above Notepad, with no white band along its bottom, and the submenu stays open when clicked.
+## 45. `remoteapp`: RemoteApp, Notepad in windows of its own
+Setup: `--app=notepad`; Notepad opens as a window of its own. Every case is judged in the terminal (a RemoteApp session has no test panel).
+1. **K2** Click File, Edit and View on the menu bar, several times each, keeping the pointer on the menu bar (a menu used to show only once the pointer passed over it); Esc after each. Open View > Zoom, click into the submenu, Esc. ✔ Every menu shows at once above Notepad, no white band along its bottom; the submenu stays open.
+2. **K3** Drag Notepad by its title bar (onto another screen too, if you have one); click its text and type. ✔ It follows the pointer, whole; click and letters land where they show.
+3. **K4** Drag its right, bottom, left and top edges and its bottom-right corner, bigger and smaller. ✔ Resize arrows; it follows live and the text rewraps; no band stays once you let go.
+4. **K5** Maximize and restore with the button, then by double-clicking the title bar; minimize, restore from the taskbar. ✔ Each at once; the earlier size and place come back; nothing black.
+5. **K6** Type a little; File > Save as; move the dialog, type a name, Cancel; type again. ✔ The dialog is its own window above Notepad with the blue outline; typing goes to it, then back to Notepad.
+6. **K7** Shrink Notepad to about 400×300 from its corner, open Edit, Esc, make it large again. ✔ The menu shows only within the window; no white area beside or below it.
+7. **K8** Type a word in a local window (this terminal), then click Notepad's text and type at once. ✔ The word stays local; Notepad's first letter shows.
+8. **K1** *(terminal, last)* Close Notepad with its ×, Don't save. ✔ About 2 s later the client logs the remote session off and exits by itself; no other window (no terminal) shows meanwhile.
 
-## 46. `K1`: closing the last RemoteApp window logs off
-*Terminal.* Notepad opens as a RemoteApp window. Close it with its × and don't save. ✔ About 2 s later the client logs the remote session off and exits by itself, and no other window shows in the meantime.
