@@ -924,6 +924,6 @@ title = "Closing the last window logs off"
 args = ["--app=notepad"]
 terminal = true
 steps = "When Notepad opens, close it with its × (don't save anything)."
-pass = "About 2 s later the client logs the remote session off and exits by itself; no other window shows meanwhile."
+pass = "About 2 s later the client logs the remote session off and exits by itself; no other window (no terminal) shows meanwhile."
 require_log = ["the last window closed; logging off the remote session", "The remote session was logged off."]
 forbid_log = ["the server didn't log off"]

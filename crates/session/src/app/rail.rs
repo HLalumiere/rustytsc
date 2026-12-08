@@ -219,6 +219,9 @@ const DEACTIVATE_AFTER: Duration = Duration::from_millis(100);
 /// logged off; and how long the server then has to end the connection.
 const LOGOFF_AFTER: Duration = Duration::from_secs(2);
 const LOGOFF_WAIT: Duration = Duration::from_secs(15);
+/// The program and arguments that log the session off: `logoff.exe` in a console host
+/// that shows no window.
+const LOGOFF_COMMAND: (&str, &str) = ("conhost.exe", "--headless logoff.exe");
 /// WSLg menus: how long after a menu's first frame a throwaway surface is made under its
 /// window, and how long that surface lives. WSLg makes each menu its own Windows window,
 /// created under its parent, and tells Windows which window is active (the top one,
@@ -384,7 +387,8 @@ pub(crate) struct Rail {
     server_active: Option<u32>,
     /// Some window was shown once (the session then ends when the last one goes).
     shown_once: bool,
-    /// The last window closed and the session is being logged off.
+    /// The last window closed and the session is being logged off (until a window shows
+    /// again: a program asking whether to save, say, which holds the logoff up).
     logging_off: bool,
     /// The server's windows, top first (its last z-order).
     z_order: Vec<u32>,
@@ -904,10 +908,15 @@ impl App {
                 }
             }
             match entry.local.as_mut() {
-                // Logging off: what shows now is the logoff's (Windows 11 opens a
-                // terminal window for logoff.exe), not the user's.
-                None if rail.logging_off => return,
                 None => {
+                    // A window showing while the session logs off holds the logoff up (a
+                    // program asking whether to save, say): it is the user's to answer,
+                    // and the logoff may be cancelled. Closing the last window again
+                    // starts over.
+                    if rail.logging_off && !popup {
+                        rail.logging_off = false;
+                        eprintln!("remoteapp: a window showed during the logoff; waiting for it");
+                    }
                     let role = match (popup, parent, subcompositor.as_ref()) {
                         (true, Some((p, _, parent_surface, _)), Some(sc)) => {
                             let (sub, surface) = sc.create_subsurface(parent_surface, qh);
@@ -1395,10 +1404,11 @@ impl App {
     /// whatever the server or the program leaves running (hidden windows, updaters), and
     /// the next start would add a window to it; so, unless a window shows again within
     /// LOGOFF_AFTER (a program swapping its splash for its main window, say), the session
-    /// is logged off, by starting `logoff.exe` in it. The server then ends the
+    /// is logged off, by starting `logoff.exe` in it, without a console window
+    /// (`conhost.exe --headless`; Windows 11 would show one). The server then ends the
     /// connection, which ends this client. If it doesn't (the program isn't allowed, say),
     /// the connection is closed after LOGOFF_WAIT, leaving the session to the server's
-    /// disconnected-session policy.
+    /// disconnected-session policy; unless a window showed meanwhile (see `logging_off`).
     fn rail_last_closed(&mut self) {
         let timer = Timer::from_duration(LOGOFF_AFTER);
         let _ = self.loop_handle.insert_source(timer, |_, _, app: &mut App| {
@@ -1408,10 +1418,12 @@ impl App {
             }
             rail.logging_off = true;
             eprintln!("remoteapp: the last window closed; logging off the remote session");
-            app.rail_send(RailCommand::Execute { program: "logoff.exe".into(), arguments: String::new() });
+            let (program, arguments) = LOGOFF_COMMAND;
+            app.rail_send(RailCommand::Execute { program: program.into(), arguments: arguments.into() });
             let timer = Timer::from_duration(LOGOFF_WAIT);
             let _ = app.loop_handle.insert_source(timer, |_, _, app: &mut App| {
-                if let Some(s) = &app.session {
+                let waiting = app.rail.as_ref().is_some_and(|r| r.logging_off);
+                if let (Some(s), true) = (&app.session, waiting) {
                     eprintln!("remoteapp: the server didn't log off; disconnecting");
                     s.disconnect();
                 }
