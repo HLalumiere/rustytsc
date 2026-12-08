@@ -991,3 +991,44 @@ steps = "Before this case, set the largest screen to 200 % in the display settin
 pass = "Notepad's text is sharp and as big as a local window's; the menus show where they open, each with one thin grey border and no black band; clicks land under the pointer; the cursor is the size of a local one (on WSLg a little blocky); the blue outline and the user label are in proportion."
 require_log = ["The remote session was logged off."]
 allow_errors = ["ERRINFO_LOGOFF_BY_USER"]
+
+# --- L. Cameras and USB devices ------------------------------------------------------------
+
+[[session]]
+id = "devices"
+title = "Every camera and every USB device, mstsc style"
+cases = ["L1", "L2"]
+rdp = { "camerastoredirect" = "s:*", "usbdevicestoredirect" = "s:*" }
+args = ["/w:1600", "/h:900", "--allow=cameras,usb"]
+
+[[case]]
+id = "L1"
+area = "devices"
+title = "Every camera, mstsc style"
+requires = ["camera"]
+steps = "On the remote, open Settings, Privacy & security, Camera: your local camera is listed, with a live preview. Then open the Camera app. (On WSL the camera goes through USB/IP, which cuts large frames short: from about 1280×720 up, frames arrive incomplete, so the Camera app, which picks the largest size, may stay black. The preview in Settings is the check there.)"
+pass = "The local camera is listed on the remote, and its preview shows your live picture."
+require_log = ["cameras: sharing all", "Loaded v4l HAL for ecam"]
+# The first frame of a stream can fail to decode; on WSL, so do the frames cut short.
+allow_errors = ["avcodec_send_packet failed", "MJPEG decoding failed"]
+
+[[case]]
+id = "L2"
+area = "devices"
+title = "With cameras shared, USB keeps them local"
+auto = true
+steps = ""
+pass = "USB devices plugged in now and later are shared, but not keyboards, mice, sound, storage, hubs or smart cards, and not cameras, which go through the camera channel."
+require_log = ["devices plugged in later are shared too (keyboards, mice, sound, storage, hubs, smart cards and cameras stay local)"]
+
+[[case]]
+id = "L3"
+area = "devices"
+title = "One USB device by its ID"
+requires = ["usb-device"]
+rdp = { "usbdevicestoredirect" = "s:{usb_device}" }
+args = ["/w:1600", "/h:900", "--allow=usb"]
+steps = "Your user needs write access to the device (on Linux, /dev/bus/usb/...: a udev rule; see LIVE-TESTS.md). On the remote, open Device Manager: the device shows, redirected over RemoteFX USB. Locally it's gone from Linux while the session runs (a camera: no /dev/video0)."
+pass = "The device shows on the remote and works there; it comes back locally after the session."
+require_log = ["usb: sharing "]
+forbid_log = ["usb: can't open"]

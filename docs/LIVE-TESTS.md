@@ -48,6 +48,8 @@ Before any case runs, the runner calls `rustytsc-session --capabilities` and che
 | `system-freerdp` | `pkg-config freerdp3` finds FreeRDP 3 and the `--features system` build succeeds | (only if not installed) |
 | `bare-metal` | not WSL (no `/dev/dxg`) | WSL |
 | `printers` | `lpstat -e` lists at least one CUPS queue (the runner counts them; names stay out of the results) | (until CUPS and a printer are installed) |
+| `camera` | a `/dev/video*` device | (until a camera is attached: `usbipd attach --wsl`) |
+| `usb-device` | a USB device that isn't a hub in `/sys/bus/usb/devices`; the first one fills `{usb_device}` as `vid:pid` | (until a device is attached: `usbipd attach --wsl`) |
 
 A case whose `requires` aren't met is recorded as **skipped** with the probe's reason, for example "skipped: needs pointer-lock (WSLg accepts locks but never applies them)". Nothing is launched and no verdict is asked. `run.sh --force <id>` runs it anyway.
 
@@ -68,7 +70,7 @@ After the probe, the runner runs `rustytsc-session /l` and shows the list (id, s
 - Claude commits and pushes the sanitised files after each full run.
 
 ### Groups
-A `[[session]]` in the catalogue holds one setup (keys, switches, environment, credentials, build) and lists its cases in run order; those cases name no setup of their own. Every other case is a group of one. The runner runs a group where its first case appears in the file. The eight shared sessions:
+A `[[session]]` in the catalogue holds one setup (keys, switches, environment, credentials, build) and lists its cases in run order; those cases name no setup of their own. Every other case is a group of one. The runner runs a group where its first case appears in the file. The nine shared sessions:
 
 | Session | Setup | Cases |
 |---|---|---|
@@ -80,10 +82,11 @@ A `[[session]]` in the catalogue holds one setup (keys, switches, environment, c
 | `multimon` | the chosen monitors | C2, C5, C6 |
 | `software` | software decoding, `--audio-latency=400`, printers allowed | D3, J1, G3 |
 | `shm` | shm renderer, FreeRDP's audio backend | D4, G4 |
+| `devices` | `camerastoredirect:s:*`, `usbdevicestoredirect:s:*`, `--allow=cameras,usb` | L1, L2 |
 
 A case joins a session only if its checks hold in that setup. When a log check depends on the setup, it is worded for the shared one (I1 and I2 share one drive line).
 
-**Automatic cases** (`auto = true`, 35 of the 82) are those the log decides alone: a sign-in, a log line, a backend that must or mustn't load, a skipped drive. The runner asks no verdict for them. It waits until the session signs in (its own `signed in to the remote computer` line, which shows whatever FreeRDP's log levels are) and the case's required lines appear, or the session ends, or 2 minutes pass, then judges from the checks. When the case is the group's last, it closes the session itself. They aren't in the group guide.
+**Automatic cases** (`auto = true`, 37 of the 95) are those the log decides alone: a sign-in, a log line, a backend that must or mustn't load, a skipped drive. The runner asks no verdict for them. It waits until the session signs in (its own `signed in to the remote computer` line, which shows whatever FreeRDP's log levels are) and the case's required lines appear, or the session ends, or 2 minutes pass, then judges from the checks. When the case is the group's last, it closes the session itself. They aren't in the group guide.
 
 **Quiet console:** the session's output goes only to the log. The certificate question, its details, and the sign-in prompts write to the terminal directly, so they still show. When a session ends unexpectedly, the runner prints how it ended (exit code or signal) and its last non-INFO log lines.
 
@@ -230,6 +233,17 @@ You can stop and resume (`run.sh --resume`), or rerun the failures only (`run.sh
 | Id | Setup | You do | Pass when | Auto | Requires |
 |---|---|---|---|---|---|
 | J1 print | `redirectprinters:i:1`, `--allow=printers` (software group) | Print from remote Notepad to the redirected default printer | Local printers listed, the default marked; the page comes out locally (cups-pdf: `~/PDF`) | `registered [  printer]` | printers |
+
+### L. Cameras and USB devices
+| Id | Setup | You do | Pass when | Auto | Requires |
+|---|---|---|---|---|---|
+| L1 every camera | session `devices` | Settings, Privacy & security, Camera; then the Camera app | The local camera is listed, with a live preview (on WSL, the Camera app may stay black: USB/IP cuts frames from about 1280×720 up) | `cameras: sharing all`, `Loaded v4l HAL for ecam` | camera |
+| L2 cameras stay local as USB | session `devices` | | USB `*` shares devices now and later, keeping input, sound, storage, hubs, smart cards and cameras local | the hot-plug note naming cameras | |
+| L3 one USB device by ID | `usbdevicestoredirect:s:{usb_device}`, `--allow=usb` | Device Manager on the remote | The device shows on the remote and works; back locally afterwards | `usb: sharing `; never `usb: can't open` | usb-device |
+
+**USB devices need write access:** libusb opens `/dev/bus/usb/BBB/DDD`, which is root's by default. A udev rule gives it to your group, for example for the device `0bda:5856`, in `/etc/udev/rules.d/70-rustytsc-usb.rules`: `SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="0bda", ATTR{idProduct}=="5856", GROUP="plugdev", MODE="0664"`, then `sudo udevadm control --reload && sudo udevadm trigger` (or re-attach the device). The session says `usb: can't open ...` when it lacks access.
+
+**On WSL:** devices reach Linux through usbipd-win (`usbipd bind --busid X` once as administrator, then `usbipd attach --wsl --busid X`; Windows can't use the device meanwhile). Cameras need `uvcvideo` (`sudo modprobe uvcvideo` if `/dev/video0` doesn't show).
 
 ### H. Files and robustness
 | Id | Setup | You do | Pass when | Auto | Requires |

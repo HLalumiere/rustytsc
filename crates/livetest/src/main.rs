@@ -232,8 +232,29 @@ fn capabilities(monitors: usize, gateway: bool) -> Result<Vec<(String, bool, Str
         queues > 0,
         if queues > 0 { format!("{queues} CUPS printer(s)") } else { "no CUPS printer (install cups and printer-driver-cups-pdf)".into() },
     ));
+    // A camera (Video4Linux), and a USB device that isn't a hub (only whether: no names).
+    let camera = std::fs::read_dir("/dev").map(|d| d.flatten().any(|e| e.file_name().to_string_lossy().starts_with("video"))).unwrap_or(false);
+    caps.push(("camera".into(), camera, if camera { "a /dev/video device".into() } else { "no /dev/video device (on WSL: usbipd attach --wsl)".into() }));
+    let usb = usb_device().is_some();
+    caps.push(("usb-device".into(), usb, if usb { "a USB device is plugged in".into() } else { "no USB device besides hubs (on WSL: usbipd attach --wsl)".into() }));
     caps.push(("not-built".into(), false, "not built yet".into()));
     Ok(caps)
+}
+
+/// `vid:pid` of the first USB device here that isn't a hub (sysfs), for `{usb_device}`.
+fn usb_device() -> Option<String> {
+    let mut found: Vec<(String, String)> = std::fs::read_dir("/sys/bus/usb/devices")
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            let read = |f: &str| std::fs::read_to_string(p.join(f)).ok().map(|s| s.trim().to_string());
+            (read("bDeviceClass")? != "09").then_some(())?;
+            Some((e.file_name().to_string_lossy().into_owned(), format!("{}:{}", read("idVendor")?, read("idProduct")?)))
+        })
+        .collect();
+    found.sort();
+    found.into_iter().next().map(|(_, id)| id)
 }
 
 /// `/l`'s lines.
@@ -657,7 +678,7 @@ fn run(args: &[String]) -> Result<(), String> {
     }
     // A throwaway certificate for the signed-file cases (made fresh each run, never stored).
     let signer = Some(rdpfile::sign::self_signed("rustytsc live test")?);
-    let target = Target { host: host.clone(), gateway: gateway.clone(), monitors: monitors.clone(), signer };
+    let target = Target { host: host.clone(), gateway: gateway.clone(), monitors: monitors.clone(), usb_device: usb_device(), signer };
 
     // Resume: keep the verdicts of the latest unfinished run.
     let state = work.join("state.json");

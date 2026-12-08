@@ -127,7 +127,7 @@ In order. Each item ends with its live cases, then README and STATUS.
    - Menu border (2026-12-08): Windows 11 sends a menu's shadow as black; it is drawn transparent, with a thin dark grey border (one logical pixel, 80 %) where it touches the menu, following its rounded corners. (A soft synthesized shadow was tried and dropped.) The border check samples only inside the window: past its right and bottom edges the surface holds leftovers, which samples between pixels blended in, a second border line there.
    - Left: alpha for layered popups (screen-sized ones such as the Snap Layouts bar show black).
 2. **The rest of M4**, depending on the hardware at hand:
-   - cameras (rdpecam), USB devices (urbdrc; on WSL through usbipd);
+   - ~~cameras (rdpecam)~~ done 2026-12-08; USB devices (urbdrc; on WSL through usbipd): translated, live test L3 pending;
    - smart cards (PC/SC), serial ports, location;
    - touch and pen (rdpei; needs a touch screen, so bare metal).
 3. **MS-RDPEMSC** (the mouse cursor channel): our own client DVC plugin, since FreeRDP only has the server side.
@@ -340,6 +340,13 @@ Two logged sessions, WSLg, music and video with sound: one on the GPU pipeline, 
 - **Verified live (J1, 2026-11-30 23:59):** the printer showed on the remote as a redirected printer, and a page printed from remote Notepad arrived as a PDF in `~/PDF`.
 - **A harmless warning:** FreeRDP's CUPS backend logs `cupsFinishDocument returned client-error-bad-request` when it closes the job. The document was already accepted, and it prints.
 - The runner's `printers` capability counts CUPS queues (`lpstat -e`); J1 is skipped without one.
+
+## M4 cameras and USB devices (2026-12-08)
+- **FreeRDP misread mstsc's values.** Its `.rdp` reader hands `camerastoredirect` and `usbdevicestoredirect` to the channels as `device:<value>`: the camera channel ignores it and shares every camera for any value; the USB channel honours only `*`, and then only for devices plugged in after the session starts. `crates/freerdp/src/devices.rs` now translates both, and FreeRDP never sees the keys:
+  - cameras: `*` shares every camera (V4L2). A file naming Windows cameras shares none, with a note: FreeRDP's camera channel can't pick one, and sharing all would give more than asked;
+  - USB: `*` shares the devices present now (by bus and address) and those plugged in later, keeping local what mstsc keeps local (audio, HID, storage, hubs, smart cards) and, while cameras are shared, video devices too, so a camera isn't shared twice. Instance IDs (`USB\VID_046D&PID_0825\...`) and `vid:pid` pick devices. An exclusion (`-...`) turns hot-plugging off, since FreeRDP's can't leave devices out. Windows device classes (`{GUID}`) are skipped with a note;
+  - the session warns when a shared device can't be opened (libusb needs write access to `/dev/bus/usb/BBB/DDD`).
+- **Cameras live on WSLg (L1, 2026-12-08):** a USB camera attached with usbipd-win showed on the remote, and its preview played in Settings, Privacy & security, Camera (960×540). The Camera app stayed black: it asks for the largest size, 1920×1080, and over USB/IP those frames arrive cut short (V4L2 marks them as errors, no JPEG end marker; 0 of 12 cut at 640×360, 3 of 12 at 1280×720, 12 of 12 at 1920×1080, measured with a small V4L2 grabber), so FreeRDP's MJPEG decode fails on each. A WSL limit, not ours; on bare metal 1080p arrives whole.
 
 ## M4 rich clipboard (2026-11-30)
 - **Text, HTML, RTF and images** cross both ways (crates/session/src/clipformat.rs, app/clip.rs):

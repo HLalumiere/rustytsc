@@ -118,7 +118,7 @@ Everything here was tested live against a Windows 11 host on WSLg, unless it say
 
 ### Planned
 - **Audio:** a native PipeWire output (playback goes through PulseAudio today, which PipeWire desktops also serve), and a choice of audio formats by link speed.
-- **Devices:** smart cards, USB devices, serial ports, cameras and location. Cameras and USB devices: mstsc's settings are now read the Linux way (`*` shares every camera, and the USB devices plugged in now and later, keeping keyboards, mice, sound, storage and cameras local); live test pending.
+- **Devices:** smart cards, USB devices, serial ports, cameras and location. Cameras and USB devices: mstsc's settings are now read the Linux way (`*` shares every camera, and the USB devices plugged in now and later, keeping keyboards, mice, sound, storage and cameras local); live: cameras work (on WSL up to about 720p, a USB/IP limit); USB devices pending.
 - **Touch and pen**, with pressure and tilt.
 - **RD Gateway:** HTTP, WebSocket and RPC, with its own credentials. The `/g:` switch exists but isn't tested yet.
 - **Sign-in:** Kerberos KDC proxy, smart card logon and Entra ID (AAD).

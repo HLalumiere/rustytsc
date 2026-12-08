@@ -162,6 +162,8 @@ pub struct Target {
     pub gateway: Option<String>,
     /// Chosen monitor ids (as `/l` numbers them).
     pub monitors: Vec<u32>,
+    /// `vid:pid` of a USB device plugged in here (not a hub), for `{usb_device}`.
+    pub usb_device: Option<String>,
 }
 
 impl Target {
@@ -172,6 +174,7 @@ impl Target {
             .replace("{gateway}", self.gateway.as_deref().unwrap_or(""))
             .replace("{monitors_subset}", &ids(&self.monitors[..self.monitors.len().min(2)]))
             .replace("{monitors}", &ids(&self.monitors))
+            .replace("{usb_device}", self.usb_device.as_deref().unwrap_or(""))
     }
 }
 
@@ -334,7 +337,7 @@ mod tests {
     #[test]
     fn every_case_generates_a_file_that_parses_back() {
         let signer = Some(rdpfile::sign::self_signed("rustytsc live test").unwrap());
-        let target = Target { host: "test-host.example:3390".into(), gateway: Some("gw.example".into()), monitors: vec![0, 1, 2], signer };
+        let target = Target { host: "test-host.example:3390".into(), gateway: Some("gw.example".into()), monitors: vec![0, 1, 2], usb_device: Some("0bda:5856".into()), signer };
         let dir = std::env::temp_dir().join(format!("livetest-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let c = catalogue();
@@ -364,7 +367,7 @@ mod tests {
 
     #[test]
     fn placeholders_fill_in() {
-        let t = Target { host: "h:1".into(), gateway: None, monitors: vec![2, 0, 1], signer: None };
+        let t = Target { host: "h:1".into(), gateway: None, monitors: vec![2, 0, 1], usb_device: None, signer: None };
         assert_eq!(t.fill("/v:{host} {monitors} {monitors_subset}"), "/v:h:1 2,0,1 2,0");
     }
 

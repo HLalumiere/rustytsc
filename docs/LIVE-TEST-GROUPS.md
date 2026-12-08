@@ -1,9 +1,9 @@
 # Live test groups
 
-The full live test in run order: 46 groups, one connection each. Only the cases that need you are listed. The other 36 are **automatic**: the runner decides them from the session log, asks no verdict, and closes the session itself when one is a group's last. Each group's setup is in [`tests/live/cases.toml`](../tests/live/cases.toml), and [LIVE-TESTS.md](LIVE-TESTS.md) has the design and the catalogue by area. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
+The full live test in run order: 48 groups, one connection each. Only the cases that need you are listed. The other 37 are **automatic**: the runner decides them from the session log, asks no verdict, and closes the session itself when one is a group's last. Each group's setup is in [`tests/live/cases.toml`](../tests/live/cases.toml), and [LIVE-TESTS.md](LIVE-TESTS.md) has the design and the catalogue by area. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
 
 ## How a group runs
-- The runner prints `=== Group N/46: <id> ... ===` and connects once. The session's own output goes to its log, not the terminal; only the certificate question and sign-in prompts show there.
+- The runner prints `=== Group N/48: <id> ... ===` and connects once. The session's own output goes to its log, not the terminal; only the certificate question and sign-in prompts show there.
 - **The test panel:** each case that needs you shows in a panel at the top right of the session window, with its steps and pass criteria:
   1. do the steps, then click **Done** (D5: **Sample CPU**);
   2. the automatic checks appear in the panel: click **Pass**, **Fail**, **Skip** or **Retry**;
@@ -17,7 +17,7 @@ The full live test in run order: 46 groups, one connection each. Only the cases 
 - A case this machine can't do is skipped with the reason. A group whose cases are all skipped doesn't connect.
 - Skipped on WSLg: B9, D8, E6 (group 1), E5 (12), groups 18 and 19 with one monitor, A12 without a gateway, D5 without a release build, H4 without the system build.
 
-**Have ready before you start:** a local CUPS printer for J1 (on WSL, `sudo apt-get install cups printer-driver-cups-pdf` gives a `PDF` printer writing to `~/PDF`); on the remote, a YouTube video, music (for 10 minutes), Word with a formatted table, and two files in Explorer; locally, a PNG, about 1 MB of text, and a file manager or a terminal for `wl-copy` and `wl-paste`.
+**Have ready before you start:** a local CUPS printer for J1 (on WSL, `sudo apt-get install cups printer-driver-cups-pdf` gives a `PDF` printer writing to `~/PDF`); a camera for L1 and a USB device your user can write to for L3 (on WSL, attached with usbipd-win; see LIVE-TESTS.md, section L); on the remote, a YouTube video, music (for 10 minutes), Word with a formatted table, and two files in Explorer; locally, a PNG, about 1 MB of text, and a file manager or a terminal for `wl-copy` and `wl-paste`.
 
 ## 1. `main`: windowed, clipboard, drives and microphone allowed
 Setup: 1600×900 window, `--allow=clipboard,drives,microphone`; the file also asks for a printer and the drives `*;C:\;/tmp;/no/such/folder`, and has odd lines. About 40 minutes with G5's 10 minutes of music. Automatic: H2, A10, I2, G8.
@@ -205,3 +205,11 @@ Setup: `--app=notepad`; Notepad opens as a window of its own. Every case is judg
 ## 46. `K9`: RemoteApp on a screen at 200 %
 Setup: `--app=notepad`, with the largest screen set to 200 % in the display settings before the group starts (Skip if you can't; set it back after). Judged in the terminal.
 1. **K9** *(terminal)* Type; open File and its Recent submenu, Esc; drag the right edge; maximize, restore; point at the text and a menu; close Notepad with its ×, Don't save. ✔ Sharp and the size of a local window; menus open in place with one thin grey border, no black band; clicks land under the pointer; the cursor is local-sized (a little blocky on WSLg); outline and label in proportion; the session logs off.
+
+## 47. `devices`: every camera and every USB device, mstsc style
+Setup: 1600×900 window, `camerastoredirect:s:*`, `usbdevicestoredirect:s:*`, `--allow=cameras,usb`. Needs a camera. Automatic: L2.
+1. **L1** On the remote, Settings, Privacy & security, Camera; then open the Camera app. ✔ The local camera is listed with a live preview (on WSL the Camera app may stay black: USB/IP cuts frames from about 1280×720 up).
+
+## 48. `L3`: one USB device by its ID
+Setup: `usbdevicestoredirect:s:{usb_device}` (the first USB device here), `--allow=usb`. Needs write access to the device (a udev rule).
+1. **L3** On the remote, open Device Manager; locally, check the device is gone from Linux. ✔ It shows on the remote, redirected; it comes back locally after the session.
