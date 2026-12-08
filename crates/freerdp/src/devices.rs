@@ -1,0 +1,333 @@
+//! Cameras and USB devices from an `.rdp` file, as Linux has them.
+//!
+//! mstsc's values name Windows devices: `camerastoredirect` holds `*` or camera symbolic links
+//! (`\\?\usb#vid_046d&pid_0825...`), `usbdevicestoredirect` holds `*`, device instance IDs
+//! (`USB\VID_046D&PID_0825\...`) and device setup classes (`{GUID}`), each entry possibly
+//! negated with `-`. FreeRDP would hand them to its channels as `device:<value>`, which the
+//! camera channel ignores (it shares every camera for any value) and the USB channel reads only
+//! for `*`, and then only for devices plugged in later. So both keys are translated here and
+//! the channels are added with arguments FreeRDP understands.
+
+/// A USB device present on this computer (from sysfs).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsbDevice {
+    pub bus: u8,
+    pub addr: u8,
+    pub vid: u16,
+    pub pid: u16,
+    /// The device class, then every interface's class.
+    pub classes: Vec<u8>,
+    pub name: String,
+}
+
+/// Classes kept local, as FreeRDP does by default (and as mstsc does, which redirects these
+/// through their own channels): audio, HID, mass storage, hubs, smart cards.
+const KEPT_LOCAL: [u8; 5] = [0x01, 0x03, 0x08, 0x09, 0x0B];
+/// Video, also kept local while cameras go through the camera channel.
+const VIDEO: u8 = 0x0E;
+
+/// What to load for cameras and USB devices.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct DevicePlan {
+    /// Load the camera channel (it shares every camera Linux has).
+    pub cameras: bool,
+    /// The USB channel's arguments, after its name; `None` to leave it out.
+    pub usb: Option<Vec<String>>,
+    /// One line per key, saying what is shared and what was skipped.
+    pub notes: Vec<String>,
+}
+
+impl DevicePlan {
+    pub fn is_empty(&self) -> bool {
+        !self.cameras && self.usb.is_none() && self.notes.is_empty()
+    }
+}
+
+/// Translate the file's camera and USB keys. `present` lists this computer's USB devices.
+pub fn plan(file: &rdpfile::RdpFile, present: &[UsbDevice]) -> DevicePlan {
+    let mut out = DevicePlan::default();
+    let items = |key: &str| -> Vec<String> {
+        file.get_str(key)
+            .unwrap_or("")
+            .split(';')
+            .map(str::trim)
+            .filter(|i| !i.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+
+    // Cameras. FreeRDP's camera channel can't pick cameras, so only `*` is honored: sharing
+    // every camera for a file that names one would share more than it asked for.
+    let cams = items("camerastoredirect");
+    if !cams.is_empty() {
+        let wanted: Vec<&String> = cams.iter().filter(|c| !c.starts_with('-')).collect();
+        if wanted.iter().any(|c| c.as_str() == "*") {
+            out.cameras = true;
+            let excluded = cams.len() - wanted.len();
+            out.notes.push(if excluded > 0 {
+                format!("cameras: sharing all; the file's {excluded} exclusion(s) can't be applied to Linux cameras")
+            } else {
+                "cameras: sharing all".to_string()
+            });
+        } else if !wanted.is_empty() {
+            out.notes.push(format!(
+                "cameras: none shared; the file names Windows cameras ({}), and only * can be shared from Linux",
+                wanted.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
+            ));
+        }
+    }
+
+    // USB devices.
+    let usb = items("usbdevicestoredirect");
+    if usb.is_empty() {
+        return out;
+    }
+    let mut kept_local: Vec<u8> = KEPT_LOCAL.to_vec();
+    if out.cameras {
+        kept_local.push(VIDEO);
+    }
+    let local = |d: &UsbDevice| d.classes.iter().any(|c| kept_local.contains(c));
+    let mut all = false;
+    let mut chosen: Vec<&UsbDevice> = Vec::new();
+    let mut excluded: Vec<(u16, u16)> = Vec::new();
+    let mut skipped: Vec<String> = Vec::new();
+    for item in &usb {
+        if let Some(neg) = item.strip_prefix('-') {
+            match vid_pid(neg) {
+                Some(id) => excluded.push(id),
+                None => skipped.push(format!("{item} (a Windows class)")),
+            }
+            continue;
+        }
+        if item == "*" {
+            all = true;
+            continue;
+        }
+        if item.starts_with('{') {
+            skipped.push(format!("{item} (a Windows device class)"));
+            continue;
+        }
+        match vid_pid(item) {
+            Some((v, p)) => {
+                let found: Vec<&UsbDevice> = present.iter().filter(|d| d.vid == v && d.pid == p).collect();
+                if found.is_empty() {
+                    skipped.push(format!("{v:04x}:{p:04x} (not plugged in)"));
+                }
+                chosen.extend(found);
+            }
+            None => skipped.push(format!("{item} (not a USB device)")),
+        }
+    }
+    if all {
+        chosen.extend(present.iter().filter(|d| !local(d)));
+    }
+    chosen.retain(|d| !excluded.contains(&(d.vid, d.pid)));
+    chosen.sort_by_key(|d| (d.bus, d.addr));
+    chosen.dedup_by_key(|d| (d.bus, d.addr));
+    // Devices plugged in later: only for `*`, and not when the file excludes some, since
+    // FreeRDP's hot-plugging can't leave them out.
+    let hotplug = all && excluded.is_empty();
+
+    let mut args = Vec::new();
+    if !chosen.is_empty() {
+        args.push("addr".to_string());
+        // FreeRDP reads both numbers as hex.
+        args.push(format!("dev:{}", chosen.iter().map(|d| format!("{:x}:{:x}", d.bus, d.addr)).collect::<Vec<_>>().join("#")));
+    }
+    if hotplug {
+        args.push("auto".to_string());
+        args.push(format!("filter:{}", kept_local.iter().map(|c| format!("{c:02x}")).collect::<Vec<_>>().join("#")));
+    }
+    let mut note = if chosen.is_empty() {
+        "usb: no device shared now".to_string()
+    } else {
+        format!("usb: sharing {}", chosen.iter().map(|d| describe(d)).collect::<Vec<_>>().join(", "))
+    };
+    if hotplug {
+        note.push_str("; devices plugged in later are shared too (keyboards, mice, sound, storage, hubs, smart cards");
+        note.push_str(if out.cameras { " and cameras stay local)" } else { " stay local)" });
+    } else if all {
+        note.push_str("; devices plugged in later aren't (the file excludes some)");
+    }
+    if !skipped.is_empty() {
+        note.push_str(&format!("; skipped {}", skipped.join(", ")));
+    }
+    out.notes.push(note);
+    if !args.is_empty() {
+        out.usb = Some(args);
+    }
+    out
+}
+
+fn describe(d: &UsbDevice) -> String {
+    if d.name.is_empty() {
+        format!("{:04x}:{:04x}", d.vid, d.pid)
+    } else {
+        format!("{} ({:04x}:{:04x})", d.name, d.vid, d.pid)
+    }
+}
+
+/// `USB\VID_046D&PID_0825\...` (any case) or `046d:0825`.
+fn vid_pid(s: &str) -> Option<(u16, u16)> {
+    let hex = |t: &str| (t.len() == 4).then(|| u16::from_str_radix(t, 16).ok()).flatten();
+    if let Some((a, b)) = s.split_once(':') {
+        if let (Some(v), Some(p)) = (hex(a), hex(b)) {
+            return Some((v, p));
+        }
+    }
+    let up = s.to_ascii_uppercase();
+    let v = up.find("VID_")?;
+    let p = up.find("PID_")?;
+    Some((hex(up.get(v + 4..v + 8)?)?, hex(up.get(p + 4..p + 8)?)?))
+}
+
+/// This computer's USB devices, from `/sys/bus/usb/devices` (none if it can't be read).
+pub fn present_usb() -> Vec<UsbDevice> {
+    let root = std::path::Path::new("/sys/bus/usb/devices");
+    let Ok(dir) = std::fs::read_dir(root) else { return Vec::new() };
+    let read = |p: &std::path::Path, f: &str| std::fs::read_to_string(p.join(f)).ok().map(|s| s.trim().to_string());
+    let mut out = Vec::new();
+    for e in dir.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.contains(':') {
+            continue; // an interface
+        }
+        let p = e.path();
+        let (Some(bus), Some(addr), Some(vid), Some(pid)) = (read(&p, "busnum"), read(&p, "devnum"), read(&p, "idVendor"), read(&p, "idProduct")) else {
+            continue;
+        };
+        let (Ok(bus), Ok(addr), Ok(vid), Ok(pid)) = (bus.parse(), addr.parse(), u16::from_str_radix(&vid, 16), u16::from_str_radix(&pid, 16)) else {
+            continue;
+        };
+        let mut classes: Vec<u8> = read(&p, "bDeviceClass").and_then(|c| u8::from_str_radix(&c, 16).ok()).into_iter().collect();
+        if let Ok(sub) = std::fs::read_dir(&p) {
+            for i in sub.flatten() {
+                let n = i.file_name().to_string_lossy().into_owned();
+                if n.starts_with(&format!("{name}:")) {
+                    if let Some(c) = read(&i.path(), "bInterfaceClass").and_then(|c| u8::from_str_radix(&c, 16).ok()) {
+                        classes.push(c);
+                    }
+                }
+            }
+        }
+        let label = [read(&p, "manufacturer"), read(&p, "product")].into_iter().flatten().collect::<Vec<_>>().join(" ");
+        out.push(UsbDevice { bus, addr, vid, pid, classes, name: label });
+    }
+    out.sort_by_key(|d| (d.bus, d.addr));
+    out
+}
+
+/// The shared devices this user can't open (libusb needs write access to the device node),
+/// as a line to show, or `None` if all can be opened.
+pub fn unwritable(chosen: &[String], present: &[UsbDevice]) -> Option<String> {
+    let mut bad = Vec::new();
+    for d in present {
+        if !chosen.iter().any(|a| a == &format!("{:x}:{:x}", d.bus, d.addr)) {
+            continue;
+        }
+        let node = format!("/dev/bus/usb/{:03}/{:03}", d.bus, d.addr);
+        if std::fs::OpenOptions::new().write(true).open(&node).is_err() {
+            bad.push(format!("{} ({node})", describe(d)));
+        }
+    }
+    (!bad.is_empty()).then(|| {
+        format!("usb: can't open {}; give your user write access to it (a udev rule, see docs/LIVE-TESTS.md)", bad.join(", "))
+    })
+}
+
+/// The `bus:addr` pairs a plan's USB arguments name.
+pub fn chosen_addrs(args: &[String]) -> Vec<String> {
+    args.iter()
+        .find_map(|a| a.strip_prefix("dev:"))
+        .map(|l| l.split('#').map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dev(bus: u8, addr: u8, vid: u16, pid: u16, classes: &[u8], name: &str) -> UsbDevice {
+        UsbDevice { bus, addr, vid, pid, classes: classes.to_vec(), name: name.into() }
+    }
+
+    fn present() -> Vec<UsbDevice> {
+        vec![
+            dev(1, 1, 0x1d6b, 0x0002, &[0x09, 0x09], "Linux root hub"),
+            dev(1, 2, 0x046d, 0x0825, &[0xEF, 0x0E, 0x0E, 0x01, 0x01], "Logitech Webcam"),
+            dev(1, 3, 0x046d, 0xc52b, &[0x00, 0x03, 0x03], "Logitech Receiver"),
+            dev(1, 12, 0x0403, 0x6001, &[0x00, 0xFF], "FTDI Serial"),
+        ]
+    }
+
+    fn file(text: &str) -> rdpfile::RdpFile {
+        rdpfile::RdpFile::parse_str(text)
+    }
+
+    #[test]
+    fn nothing_asked_nothing_loaded() {
+        assert!(plan(&file("full address:s:h\n"), &present()).is_empty());
+        assert!(plan(&file("camerastoredirect:s:\nusbdevicestoredirect:s:\n"), &present()).is_empty());
+    }
+
+    #[test]
+    fn cameras_only_for_star() {
+        let p = plan(&file("camerastoredirect:s:*\n"), &[]);
+        assert!(p.cameras);
+        assert_eq!(p.notes, ["cameras: sharing all"]);
+        let p = plan(&file("camerastoredirect:s:\\\\?\\usb#vid_046d&pid_0825&mi_00#7&1\n"), &[]);
+        assert!(!p.cameras, "FreeRDP can't pick one camera, so none rather than all");
+        assert!(p.notes[0].starts_with("cameras: none shared"));
+    }
+
+    #[test]
+    fn usb_star_shares_present_devices_and_hotplug_but_keeps_input_local() {
+        let p = plan(&file("usbdevicestoredirect:s:*\n"), &present());
+        // The webcam (video and audio interfaces) stays local by its audio class.
+        assert_eq!(p.usb.as_deref().unwrap(), ["addr", "dev:1:c", "auto", "filter:01#03#08#09#0b"]);
+        assert!(p.notes[0].starts_with("usb: sharing FTDI Serial (0403:6001); devices plugged in later"), "{}", p.notes[0]);
+    }
+
+    #[test]
+    fn with_cameras_on_video_devices_stay_local() {
+        let mut list = present();
+        list.push(dev(2, 4, 0x0c45, 0x6366, &[0xEF, 0x0E, 0x0E], "USB Camera"));
+        let p = plan(&file("usbdevicestoredirect:s:*\n"), &list);
+        assert_eq!(p.usb.as_ref().unwrap()[1], "dev:1:c#2:4", "a camera alone is shared as USB");
+        let p = plan(&file("camerastoredirect:s:*\nusbdevicestoredirect:s:*\n"), &list);
+        assert_eq!(p.usb.as_deref().unwrap(), ["addr", "dev:1:c", "auto", "filter:01#03#08#09#0b#0e"]);
+    }
+
+    #[test]
+    fn instance_ids_pick_devices_by_vendor_and_product() {
+        let p = plan(&file("usbdevicestoredirect:s:USB\\VID_046D&PID_C52B\\5&2;USB\\VID_1234&PID_5678\\1\n"), &present());
+        // Named explicitly, so even a class kept local by `*` is shared; nothing plugged in later.
+        assert_eq!(p.usb.as_deref().unwrap(), ["addr", "dev:1:3"]);
+        assert!(p.notes[0].contains("skipped 1234:5678 (not plugged in)"), "{}", p.notes[0]);
+        let p = plan(&file("usbdevicestoredirect:s:0403:6001\n"), &present());
+        assert_eq!(p.usb.as_deref().unwrap(), ["addr", "dev:1:c"]);
+    }
+
+    #[test]
+    fn exclusions_turn_off_hotplug() {
+        let p = plan(&file("usbdevicestoredirect:s:*;-USB\\VID_0403&PID_6001\n"), &present());
+        assert_eq!(p.usb, None);
+        assert_eq!(p.notes, ["usb: no device shared now; devices plugged in later aren't (the file excludes some)"]);
+    }
+
+    #[test]
+    fn windows_classes_are_skipped() {
+        let p = plan(&file("usbdevicestoredirect:s:{36fc9e60-c465-11cf-8056-444553540000}\n"), &present());
+        assert_eq!(p.usb, None);
+        assert!(p.notes[0].contains("(a Windows device class)"));
+    }
+
+    #[test]
+    fn reads_vendor_and_product() {
+        assert_eq!(vid_pid("USB\\VID_046D&PID_0825\\5&2a"), Some((0x046d, 0x0825)));
+        assert_eq!(vid_pid("usb\\vid_046d&pid_0825"), Some((0x046d, 0x0825)));
+        assert_eq!(vid_pid("046d:0825"), Some((0x046d, 0x0825)));
+        assert_eq!(vid_pid("{36fc9e60-c465-11cf-8056-444553540000}"), None);
+        assert_eq!(chosen_addrs(&["addr".into(), "dev:1:c#2:4".into()]), ["1:c", "2:4"]);
+    }
+}

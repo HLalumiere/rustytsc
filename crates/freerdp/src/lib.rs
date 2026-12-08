@@ -10,6 +10,7 @@
 //! signals events, which is thread-safe in WinPR.
 
 mod audio;
+pub mod devices;
 mod clipboard;
 mod clipfiles;
 mod display;

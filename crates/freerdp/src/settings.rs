@@ -173,6 +173,21 @@ impl SettingsRef {
             }
             None => file,
         };
+        // Cameras and USB devices as Linux has them; FreeRDP sees neither key.
+        let devices = crate::devices::plan(file, &crate::devices::present_usb());
+        for note in &devices.notes {
+            eprintln!("{note}");
+        }
+        let unmapped;
+        let file = if file.get("camerastoredirect").is_some() || file.get("usbdevicestoredirect").is_some() {
+            let mut f = file.clone();
+            f.remove("camerastoredirect");
+            f.remove("usbdevicestoredirect");
+            unmapped = f;
+            &unmapped
+        } else {
+            file
+        };
         let text = file.canonical_text();
         unsafe {
             let f = sys::freerdp_client_rdp_file_new();
@@ -183,6 +198,28 @@ impl SettingsRef {
                 && sys::freerdp_client_populate_settings_from_rdp_file(f, self.ptr) != 0;
             sys::freerdp_client_rdp_file_free(f);
             if !ok {
+                return Err(Error::RdpFile);
+            }
+        }
+        self.add_devices(&devices)
+    }
+
+    /// Add the camera and USB channels a [`devices::plan`](crate::devices::plan) asks for.
+    fn add_devices(&mut self, plan: &crate::devices::DevicePlan) -> Result<(), Error> {
+        let mut channels: Vec<Vec<String>> = Vec::new();
+        if plan.cameras {
+            channels.push(vec!["rdpecam".into()]);
+        }
+        if let Some(args) = &plan.usb {
+            if let Some(line) = crate::devices::unwritable(&crate::devices::chosen_addrs(args), &crate::devices::present_usb()) {
+                eprintln!("{line}");
+            }
+            channels.push(std::iter::once("urbdrc".to_string()).chain(args.iter().cloned()).collect());
+        }
+        for c in channels {
+            let owned: Vec<std::ffi::CString> = c.iter().map(|a| std::ffi::CString::new(a.as_str()).map_err(|_| Error::RdpFile)).collect::<Result<_, _>>()?;
+            let ptrs: Vec<*const std::ffi::c_char> = owned.iter().map(|a| a.as_ptr()).collect();
+            if unsafe { sys::freerdp_client_add_dynamic_channel(self.ptr, ptrs.len(), ptrs.as_ptr()) } == 0 {
                 return Err(Error::RdpFile);
             }
         }
@@ -366,6 +403,21 @@ fn drives_mapped(file: &rdpfile::RdpFile, exists: impl Fn(&str) -> bool) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cameras_load_the_camera_channel_and_freerdp_never_sees_the_keys() {
+        let has = |text: &str, name: &std::ffi::CStr| {
+            let mut s = Settings::new().unwrap();
+            let r = s.apply_rdp_file(&rdpfile::RdpFile::parse_str(&format!("full address:s:h\n{text}\n")), FileTrust::Trusted);
+            assert!(r.is_ok(), "{text}: {r:?}");
+            unsafe { !sys::freerdp_dynamic_channel_collection_find(s.ptr, name.as_ptr()).is_null() }
+        };
+        assert!(has("camerastoredirect:s:*\n", c"rdpecam"));
+        assert!(!has(r"camerastoredirect:s:\\?\usb#vid_046d&pid_0825", c"rdpecam"), "a named Windows camera shares none");
+        assert!(!has("full address:s:h\n", c"rdpecam"));
+        // A Windows class alone shares nothing, so no USB channel either.
+        assert!(!has("usbdevicestoredirect:s:{36fc9e60-c465-11cf-8056-444553540000}\n", c"urbdrc"));
+    }
 
     #[test]
     fn audio_plays_locally_unless_the_file_turns_it_off() {
