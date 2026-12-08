@@ -53,7 +53,7 @@ pub struct Session {
 /// What the runner launches once: a session's cases, or one case alone.
 #[derive(Debug, Clone)]
 pub struct Unit<'a> {
-    /// The session's id, or the case's own.
+    /// The session's id, or the lone case's group.
     pub id: String,
     pub title: String,
     pub cases: Vec<&'a Case>,
@@ -70,6 +70,10 @@ pub struct Case {
     /// The session it runs in (set from the catalogue's `[[session]]` lists).
     #[serde(skip)]
     pub session: Option<String>,
+    /// The name of the group it runs alone in, such as `wrong-password`. Every case outside
+    /// a session needs one; a session's members take the session's id.
+    #[serde(default)]
+    pub group: Option<String>,
     /// `.rdp` keys: `"screen mode id" = "i:2"` (type and value, as in the file).
     #[serde(default)]
     pub rdp: BTreeMap<String, String>,
@@ -185,9 +189,16 @@ impl Catalogue {
         let mut c: Catalogue = toml::from_str(text).map_err(|e| e.to_string())?;
         c.join_sessions()?;
         let mut seen = std::collections::BTreeSet::new();
+        let mut groups: std::collections::BTreeSet<&str> = c.sessions.iter().map(|s| s.id.as_str()).collect();
         for case in &c.cases {
             if !seen.insert(case.id.as_str()) {
                 return Err(format!("case {} appears twice", case.id));
+            }
+            if case.session.is_none() {
+                let g = case.group.as_deref().ok_or_else(|| format!("case {} is in no session and names no group", case.id))?;
+                if !groups.insert(g) {
+                    return Err(format!("group {g} appears twice"));
+                }
             }
             let check = |what: &str, v: &str, ok: &[&str]| {
                 if ok.contains(&v) {
@@ -228,6 +239,9 @@ impl Catalogue {
                 if let Some(other) = &case.session {
                     return Err(format!("case {id} is in sessions {other} and {}", s.id));
                 }
+                if let Some(g) = &case.group {
+                    return Err(format!("case {id} is in session {} but names its own group {g}", s.id));
+                }
                 let own = !case.rdp.is_empty()
                     || !case.raw.is_empty()
                     || case.no_address
@@ -263,7 +277,7 @@ impl Catalogue {
         let mut started = std::collections::BTreeSet::new();
         for case in &self.cases {
             match &case.session {
-                None => out.push(Unit { id: case.id.clone(), title: case.title.clone(), cases: vec![case], shared: false }),
+                None => out.push(Unit { id: case.group.clone().unwrap_or_else(|| case.id.clone()), title: case.title.clone(), cases: vec![case], shared: false }),
                 Some(sid) => {
                     if !started.insert(sid.clone()) {
                         continue;
@@ -373,28 +387,35 @@ mod tests {
 
     #[test]
     fn bad_catalogues_are_rejected() {
-        let one = "[[case]]\nid=\"X\"\narea=\"a\"\ntitle=\"t\"\nsteps=\"s\"\npass=\"p\"\n";
+        let one = "[[case]]\nid=\"X\"\narea=\"a\"\ntitle=\"t\"\ngroup=\"g\"\nsteps=\"s\"\npass=\"p\"\n";
         assert!(Catalogue::parse(one).is_ok());
         assert!(Catalogue::parse(&format!("{one}{one}")).is_err(), "duplicate ids");
+        assert!(Catalogue::parse(&one.replace("group=\"g\"\n", "")).is_err(), "a lone case without a group");
+        assert!(Catalogue::parse(&format!("{one}{}", one.replace("\"X\"", "\"Y\""))).is_err(), "duplicate groups");
         assert!(Catalogue::parse(&one.replace("steps", "build=\"fast\"\nsteps")).is_err());
         assert!(Catalogue::parse(&one.replace("steps", "rdp={k=\"x:1\"}\nsteps")).is_err());
         assert!(Catalogue::parse(&one.replace("steps", "colour=\"red\"\nsteps")).is_err(), "unknown field");
+        let member = one.replace("group=\"g\"\n", "");
         let session = "[[session]]\nid=\"s\"\ntitle=\"t\"\ncases=[\"X\"]\nargs=[\"/w:1\"]\n";
-        assert!(Catalogue::parse(&format!("{session}{one}")).is_ok());
-        assert!(Catalogue::parse(&format!("{}{one}", session.replace("\"X\"", "\"Y\""))).is_err(), "unknown member");
-        assert!(Catalogue::parse(&format!("{session}{}", one.replace("steps", "args=[\"/h:1\"]\nsteps"))).is_err(), "member with its own setup");
-        assert!(Catalogue::parse(&format!("{session}{}{one}", session.replace("id=\"s\"", "id=\"s2\""))).is_err(), "member twice");
+        assert!(Catalogue::parse(&format!("{session}{member}")).is_ok());
+        assert!(Catalogue::parse(&format!("{session}{one}")).is_err(), "member with its own group");
+        assert!(Catalogue::parse(&format!("{}{member}", session.replace("\"X\"", "\"Y\""))).is_err(), "unknown member");
+        assert!(Catalogue::parse(&format!("{session}{}", member.replace("steps", "args=[\"/h:1\"]\nsteps"))).is_err(), "member with its own setup");
+        assert!(Catalogue::parse(&format!("{session}{}{member}", session.replace("id=\"s\"", "id=\"s2\""))).is_err(), "member twice");
+        assert!(Catalogue::parse(&format!("{session}{member}{}", one.replace("\"X\"", "\"Y\"").replace("\"g\"", "\"s\""))).is_err(), "a group named like a session");
     }
 
     #[test]
     fn sessions_share_their_setup_and_run_in_order() {
         let case = |id: &str| format!("[[case]]\nid=\"{id}\"\narea=\"a\"\ntitle=\"t\"\nsteps=\"s\"\npass=\"p\"\n");
-        let text = format!("[[session]]\nid=\"s\"\ntitle=\"t\"\ncases=[\"Z\",\"X\"]\nargs=[\"/w:1\"]\nallow_errors=[\"e\"]\n{}{}{}", case("X"), case("Y"), case("Z"));
+        let alone = case("Y").replace("steps", "group=\"why\"\nsteps");
+        let text = format!("[[session]]\nid=\"s\"\ntitle=\"t\"\ncases=[\"Z\",\"X\"]\nargs=[\"/w:1\"]\nallow_errors=[\"e\"]\n{}{alone}{}", case("X"), case("Z"));
         let c = Catalogue::parse(&text).unwrap();
         let units = c.units();
         let order: Vec<Vec<&str>> = units.iter().map(|u| u.cases.iter().map(|c| c.id.as_str()).collect()).collect();
         assert_eq!(order, vec![vec!["Z", "X"], vec!["Y"]]);
         assert!(units[0].shared && !units[1].shared);
+        assert_eq!((units[0].id.as_str(), units[1].id.as_str()), ("s", "why"));
         assert_eq!(units[0].cases[1].args, vec!["/w:1"]);
         assert_eq!(units[0].cases[1].allow_errors, vec!["e"]);
     }
@@ -412,9 +433,9 @@ mod tests {
             assert!(line.contains(&format!("`{}`", u.id)), "group {} should be {:?}, the guide has {line:?}", n + 1, u.id);
             let end = guide[at..].find("\n## ").map_or(guide.len(), |e| at + e);
             let section = &guide[at..end];
-            // A case alone is named by its heading; a session lists its members, except the
-            // automatic ones, which ask nothing of you.
-            for case in u.cases.iter().filter(|_| u.shared) {
+            // Every group lists its cases that need you, and not the automatic ones, which
+            // ask nothing of you.
+            for case in &u.cases {
                 let listed = section.contains(&format!("**{}**", case.id));
                 if case.auto {
                     assert!(!listed, "group {} ({}) lists automatic case {}", n + 1, u.id, case.id);

@@ -4,7 +4,7 @@ A repeatable full live test of everything rustytsc supports, against a real Wind
 1. asks once for the **host and your credentials**;
 2. probes what this machine can do;
 3. asks which monitors to use;
-4. runs the catalogue's 95 cases in **49 groups**, one connection each: a group is a shared session's cases, or a case alone ([LIVE-TEST-GROUPS.md](LIVE-TEST-GROUPS.md) walks through them in order);
+4. runs the catalogue's 95 cases in **39 groups**, one connection each, named after what they test: a group is a shared session's cases, or a case alone ([LIVE-TEST-GROUPS.md](LIVE-TEST-GROUPS.md) walks through them in order);
 5. writes each group's `.rdp` file from scratch and connects once for the whole group.
 
 For each case it shows what to do and what counts as a pass, checks the session log automatically where it can, and asks you to approve each case. Cases that can't work here are marked **skipped, with the reason**, without launching anything. At the end Claude reads the results and reports, then files issues for failures if you want.
@@ -70,20 +70,23 @@ After the probe, the runner runs `rustytsc-session /l` and shows the list (id, s
 - Claude commits and pushes the sanitised files after each full run.
 
 ### Groups
-A `[[session]]` in the catalogue holds one setup (keys, switches, environment, credentials, build) and lists its cases in run order; those cases name no setup of their own. Every other case is a group of one. The runner runs a group where its first case appears in the file. The ten shared sessions:
+A `[[session]]` in the catalogue holds one setup (keys, switches, environment, credentials, build) and lists its cases in run order; those cases name no setup of their own. Every other case is a group of one, named by its `group` (for example `wrong-password`). The runner runs a group where its first case appears in the file. The thirteen shared sessions:
 
 | Session | Setup | Cases |
 |---|---|---|
-| `main` | windowed, `--allow=clipboard,drives,microphone`, printer and drives `*;C:\;/tmp;/no/such/folder` asked for, odd lines, clipboard debug log | A1, B8, B7, B9, H2, D1, E1–E3, E6, F1, F2, F4–F6, A10, I1, I2, G8, G1, D2, D6–D8, G6, G5, A14 |
-| `untrusted` | every redirection asked for, none allowed, audio off | A9, F3, G7, G2 |
-| `fullscreen` | bar unpinned, keyboardhook 2 | B4, E5, B5, A13 |
-| `sized-utf8` | UTF-8 file, fixed 1280×720 | H1, B1 |
-| `no-bar` | fullscreen, no bar, keyboardhook 0 | E4, B6 |
-| `multimon` | the chosen monitors | C2, C5, C6 |
-| `software` | software decoding, `--audio-latency=400`, printers allowed | D3, J1, G3 |
-| `shm` | shm renderer, FreeRDP's audio backend | D4, G4 |
-| `remoteapp` | `--app=notepad` (terminal: a RemoteApp session has no test panel) | K2–K8, K1 |
-| `devices` | `camerastoredirect:s:*`, `usbdevicestoredirect:s:*`, `--allow=cameras,usb` | L1, L2 |
+| `windowed-desktop` | 1600×900 window, `--allow=clipboard,drives,microphone`, printer and drives `*;C:\;/tmp;/no/such/folder` asked for, odd lines, clipboard debug log | A1, H5, B8, B2, B7, B9, H2, D1, E1–E3, E6, F1, F2, F4–F6, A10, I1, I2, G8, G1, D2, D6–D8, G6, G5, A14 |
+| `fixed-size-utf8-file` | UTF-8 file, its address unreachable and `/v:` the host, fixed 1280×720 with smart sizing | A4, H1, B1, B3 |
+| `untrusted-file` | every redirection asked for, none allowed, audio off | A9, F3, G7, G2 |
+| `fullscreen-with-bar` | bar unpinned, keyboardhook 2 | B4, E5, B5, A13 |
+| `fullscreen-no-bar` | fullscreen, no bar, keyboardhook 0 | E4, B6 |
+| `multi-monitor` | the chosen monitors | C2, C5, C6 |
+| `software-decoding` | software decoding, `--audio-latency=400`, printers allowed, `--title`, `--stats` | A23, D3, J1, G3 |
+| `cpu-drawing` | shm renderer, FreeRDP's audio backend, `--tcp-only` | H8, D4, G4 |
+| `auto-reconnect` | clipboard and drives allowed, `--test-drop=tcp:45` | A15, A24 |
+| `remember-credentials` | `/prompt`, the file names `someone-else`, the runner sends none | A3, A25 |
+| `public-computer` | `/public`, the runner sends none | A5, A27 |
+| `remoteapp-notepad` | `--app=notepad` (terminal: a RemoteApp session has no test panel) | K2–K8, K1 |
+| `cameras-usb-location` | `camerastoredirect:s:*`, `usbdevicestoredirect:s:*`, `--allow=cameras,usb`, `--location=48.8584,2.2945,35` | L1, L2, L4 |
 
 A case joins a session only if its checks hold in that setup. When a log check depends on the setup, it is worded for the shared one (I1 and I2 share one drive line).
 
@@ -121,9 +124,9 @@ You can stop and resume (`run.sh --resume`), or run chosen cases again (`run.sh 
 |---|---|---|---|---|---|
 | A1 basic | host only, windowed `/w:1600 /h:900` | Answer `a` at the certificate prompt | Desktop shows, title is "host - Remote Desktop Connection", no bar (windowed) | `rendering with EGL/GLES`, `graphics: GPU pipeline` | gpu |
 | A2 wrong password | runner sends a wrong password first | Type the right one at the retry prompt | A second prompt appears, then the session connects; three bad tries end with a clear message | `logon` error line, then connect | |
-| A3 `/prompt` | file with `username:s:` set, `/prompt` | Type the credentials | It asks even though the file has a username | | |
-| A4 `/v:` override | file address set to an unreachable name, `/v:<host>` | | Connects to the `/v:` host | `connecting to <host>` | |
-| A5 `/public` | `/public` | Answer the certificate prompt | No "always" option; nothing is saved to the known-hosts store | | |
+| A3 `/prompt` | session `remember-credentials` | Type the credentials | It asks even though the file has a username | | |
+| A4 `/v:` override | session `fixed-size-utf8-file`: the file's address unreachable, `/v:<host>` | | Connects to the `/v:` host | `connecting to <host>` | |
+| A5 `/public` | session `public-computer` | Answer the certificate prompt | No "always" option; nothing is saved to the known-hosts store | | |
 | A6 `/admin` | `/admin` | | Connects to the console session, or the server refuses clearly | | |
 | A7 restricted admin / Remote Guard | `/restrictedAdmin`, then `/remoteGuard` | | Connects, or fails with the server's reason (host policy); no crash | | |
 | A8 untrusted file | adds `drivestoredirect:s:*`, `redirectprinters:i:1` | | The trust summary lists them; "redirections from this file are off"; none reaches the server | `Requests access to:` | |
@@ -131,7 +134,7 @@ You can stop and resume (`run.sh --resume`), or run chosen cases again (`run.sh 
 | A10 gateway | `gatewayhostname:s:<gateway>` | | Connects through the gateway | | a gateway entered |
 | A11 disconnect | | Close with the bar's × | Exits at once with status 0, no error | exit 0 | |
 | A12 server ends session | | Sign out on the remote (Start → Sign out) | Exits, saying the remote session was logged off | `The remote session was logged off.` | |
-| A15 auto-reconnect | `--test-drop=tcp:20` (shuts the TCP socket 20 s in; honoured only under the runner) | Type in Notepad, wait | "Reconnecting… Attempt 1 of 20" over the desktop, then the session is back with no prompt, Notepad intact | `test: cut 1 TCP socket`, `reconnecting: attempt 1 of 20`, `reconnected` | |
+| A15 auto-reconnect | session `auto-reconnect`: `--test-drop=tcp:45` (shuts the TCP socket 45 s in; honoured only under the runner) | Type in Notepad, wait | "Reconnecting… Attempt 1 of 20" over the desktop, then the session is back with no prompt, Notepad intact | `test: cut 1 TCP socket`, `reconnecting: attempt 1 of 20`, `reconnected` | |
 | A16 reconnect after UDP breaks | `--test-drop=udp:20` | | The UDP tunnel's socket is cut; the session comes back | `tunnel ready`, `test: cut 1 UDP socket`, `reconnected` (auto) | UDP to the host |
 | A17 reconnect off | `autoreconnection enabled:i:0`, `--test-drop=tcp:15` | | The session ends with an error, no retry | `Connection failed`; never `reconnecting:`; exit ≠ 0 (auto) | |
 | A18 consent: no | `drivestoredirect:s:*`, no `--connect-untrusted` | Enter, then `n` in the terminal | Doesn't connect; says the file wasn't accepted | `not connecting: the file wasn't accepted`; never `signed in`; exit ≠ 0 (auto) | |
@@ -139,11 +142,11 @@ You can stop and resume (`run.sh --resume`), or run chosen cases again (`run.sh 
 | A20 `--check` | `redirectclipboard:i:1`, `drivestoredirect:s:*`; `--check --allow=clipboard --set=audiomode:i:2` | | Prints the summary and exits without connecting | `Requests access to: Clipboard`, `Untrusted: allowed with --allow: Clipboard.`, `Set: audiomode:i:2`, no `signed in` (auto) |
 | A21 `--set` | `--set="autoreconnection enabled:i:0"`, `--test-drop=tcp:15` | | As A17: the session ends with an error, no retry | `Connection failed`, no `reconnecting: attempt`, exit nonzero (auto) |
 | A22 `--version` | no connection | | Prints both versions | `rustytsc-session 0.`, `(FreeRDP 3.` (auto) |
-| A23 `--title`, `--stats` | `--title="rustytsc live test" --stats --debug=stats` | Look without pressing anything | The title reads "rustytsc live test"; the overlay is already open | `stats: ` |
-| A24 channels after a reconnect | clipboard and drives allowed, `--debug=audio,clip`, `--test-drop=tcp:45` | Play sound before the cut; afterwards listen (reload the page if silent), copy both ways, open This PC | Sound plays again; clipboard both ways; the home drive is listed | `test: cut 1 TCP socket`, `reconnected` |
-| A25 remember credentials | `/prompt`, the runner sends none | Type them, answer `y` to remember (and give the keyring a password if it asks) | Connects; the credentials are saved | `signed in`, `keyring: saved the credentials for the remote computer` (auto) |
+| A23 `--title`, `--stats` | session `software-decoding`: `--title="rustytsc live test" --stats --debug=stats` | Look without pressing anything | The title reads "rustytsc live test"; the overlay is already open | `stats: ` |
+| A24 channels after a reconnect | session `auto-reconnect`, after A15 | Play sound before the cut; afterwards listen (reload the page if silent), copy both ways, open This PC | Sound plays again; clipboard both ways; the home drive is listed | `test: cut 1 TCP socket`, `reconnected` |
+| A25 remember credentials | session `remember-credentials` | Type them, answer `y` to remember (and give the keyring a password if it asks) | Connects; the credentials are saved | `signed in`, `keyring: saved the credentials for the remote computer` (auto) |
 | A26 saved credentials | the runner sends none | Nothing (after A25) | Connects without asking | `with the saved credentials`, `signed in` (auto) |
-| A27 `/public` | `/public`, the runner sends none | Type them | Asks although they're saved; doesn't offer to remember | `keyring: not used (/public)`, `signed in`; never `with the saved credentials` or `keyring: saved` (auto) |
+| A27 `/public` | session `public-computer`, after A5 | Type them | Asks although they're saved; doesn't offer to remember | `keyring: not used (/public)`, `signed in`; never `with the saved credentials` or `keyring: saved` (auto) |
 | A29 locked keyring | the runner sends none; lock the keyring first (`busctl --user call org.freedesktop.secrets /org/freedesktop/secrets org.freedesktop.Secret.Service Lock ao 1 /org/freedesktop/secrets/aliases/default`; WSL locks it whenever Linux restarts) | Give the keyring its password when it asks (after A25) | The keyring asks to be unlocked, then it connects with the saved credentials, without asking for them | `with the saved credentials`, `signed in` (auto) |
 | A28 `--forget` | `--forget` with the file | | Says the saved credentials were removed | `Removed the saved credentials for the remote computer` (auto) |
 
@@ -151,8 +154,8 @@ You can stop and resume (`run.sh --resume`), or run chosen cases again (`run.sh 
 | Id | Setup | You do | Pass when | Auto | Requires |
 |---|---|---|---|---|---|
 | B1 file size | `desktopwidth:i:1280`, `desktopheight:i:720`, `screen mode id:i:1` | | Window and desktop are 1280×720 | | |
-| B2 dynamic resolution | `dynamic resolution:i:1`, `smart sizing:i:0` | Resize, maximise, restore | The remote desktop follows the window each time (no stretching after about 0.3 s) | | |
-| B3 smart sizing | `smart sizing:i:1` | Resize the window | The desktop scales, smooth and not blocky; the remote size doesn't change | | |
+| B2 dynamic resolution | session `windowed-desktop` (dynamic resolution on, no smart sizing) | Resize, maximise, restore | The remote desktop follows the window each time (no stretching after about 0.3 s) | | |
+| B3 smart sizing | session `fixed-size-utf8-file` (`smart sizing:i:1`) | Resize the window | The desktop scales, smooth and not blocky; the remote size doesn't change | | |
 | B4 fullscreen | `screen mode id:i:2` | Ctrl+Alt+Enter twice | Fullscreen, then a window with decorations reachable, then fullscreen again; desktop never black | | |
 | B5 connection bar | fullscreen, `displayconnectionbar:i:1`, `pinconnectionbar:i:0` | Wait, hover the top edge, drag the bar, use the pin, minimise, restore and close buttons | Hides after 1.5 s with a slide; reveals on hover; drags sideways; every button works; shows "user @ host" | | |
 | B6 bar off | fullscreen, `displayconnectionbar:i:0` | | No bar in fullscreen | | |
@@ -223,15 +226,15 @@ You can stop and resume (`run.sh --resume`), or run chosen cases again (`run.sh 
 ### J. Printers
 | Id | Setup | You do | Pass when | Auto | Requires |
 |---|---|---|---|---|---|
-| J1 print | `redirectprinters:i:1`, `--allow=printers` (software group) | Print from remote Notepad to the redirected default printer | Local printers listed, the default marked; the page comes out locally (cups-pdf: `~/PDF`) | `registered [  printer]` | printers |
+| J1 print | `redirectprinters:i:1`, `--allow=printers` (session `software-decoding`) | Print from remote Notepad to the redirected default printer | Local printers listed, the default marked; the page comes out locally (cups-pdf: `~/PDF`) | `registered [  printer]` | printers |
 
 ### L. Cameras, USB devices and location
 | Id | Setup | You do | Pass when | Auto | Requires |
 |---|---|---|---|---|---|
-| L1 every camera | session `devices` | Settings, Privacy & security, Camera; then the Camera app | The local camera is listed, with a live preview (on WSL, the Camera app may stay black: USB/IP cuts frames from about 1280×720 up) | `cameras: sharing all`, `Loaded v4l HAL for ecam` | camera |
-| L2 cameras stay local as USB | session `devices` | | USB `*` shares devices now and later, keeping input, sound, storage, hubs, smart cards and cameras local | the hot-plug note naming cameras | |
+| L1 every camera | session `cameras-usb-location` | Settings, Privacy & security, Camera; then the Camera app | The local camera is listed, with a live preview (on WSL, the Camera app may stay black: USB/IP cuts frames from about 1280×720 up) | `cameras: sharing all`, `Loaded v4l HAL for ecam` | camera |
+| L2 cameras stay local as USB | session `cameras-usb-location` | | USB `*` shares devices now and later, keeping input, sound, storage, hubs, smart cards and cameras local | the hot-plug note naming cameras | |
 | L3 one USB device by ID | `usbdevicestoredirect:s:{usb_device}` (never an input, storage, hub or smart-card device), `--allow=usb` | Device Manager on the remote | The device shows on the remote and works; back locally afterwards | `usb: sharing `; never `usb: can't open` | usb-device |
-| L4 a fixed location | `--location=48.8584,2.2945,35` | PowerShell's GeoCoordinateWatcher on the remote, or Maps | The remote reports the Eiffel Tower's position | `location: sent this computer's position` | |
+| L4 a fixed location | session `cameras-usb-location` (`--location=48.8584,2.2945,35`) | PowerShell's GeoCoordinateWatcher on the remote, or Maps | The remote reports the Eiffel Tower's position | `location: sent this computer's position` | |
 
 **USB devices need write access:** libusb opens `/dev/bus/usb/BBB/DDD`, which is root's by default. A udev rule gives it to your group, for example for the device `0bda:5856`, in `/etc/udev/rules.d/70-rustytsc-usb.rules`: `SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="0bda", ATTR{idProduct}=="5856", GROUP="plugdev", MODE="0664"`, then `sudo udevadm control --reload && sudo udevadm trigger` (or re-attach the device). The session says `usb: can't open ...` when it lacks access.
 
@@ -246,26 +249,26 @@ You can stop and resume (`run.sh --resume`), or run chosen cases again (`run.sh 
 | H2 unknown keys | A1 plus unknown and odd keys, and a duplicate key | | Connects; unknown keys ignored | | |
 | H3 hostile values | absurd sizes (`desktopwidth:i:99999`), negative and garbage values | | Clamped or rejected with a message; never a crash | | |
 | H4 system FreeRDP | A1 with the `--features system` build | Short desktop use | Same as A1 and D1, and the log shows the system library | | system-freerdp |
-| H5 reliable UDP | A1's setup; the server offers UDP | | The reliable UDP tunnel comes up; the overlay's Transport line says TCP + reliable UDP | `transport: reliable UDP tunnel ready` | |
+| H5 reliable UDP | session `windowed-desktop`; the server offers UDP | | The reliable UDP tunnel comes up; the overlay's Transport line says TCP + reliable UDP | `transport: reliable UDP tunnel ready` | |
 | H6 signed file | the case's file signed by the run's throwaway certificate | | The summary names the signer as untrusted ("Publisher: unknown (signed by rustytsc live test, ...)"); it connects | that line, `signed in to the remote computer` | |
 | H7 tampered signed file | H6, then `drivestoredirect:s:*` added after signing | | "the file's signature is invalid"; it doesn't connect | that line, `drivestoredirect`; exit ≠ 0 | |
-| H8 TCP only | `--tcp-only` | | Connects over TCP alone | `transport: TCP only`, `signed in`; never `tunnel ready` | |
+| H8 TCP only | session `cpu-drawing` (`--tcp-only`) | | Connects over TCP alone | `transport: TCP only`, `signed in`; never `tunnel ready` | |
 
 ### K. RemoteApp
 | Id | Setup | You do | Pass when | Auto | Requires |
 |---|---|---|---|---|---|
-| K2 menus show when clicked | session `remoteapp`: `--app=notepad` (terminal) | Click File, Edit and View several times each (pointer on the menu bar), Esc between; click into View > Zoom | Every menu shows at once above Notepad, with a thin grey border and no band at its bottom; the submenu stays open when clicked | | |
-| K3 moving a window | session `remoteapp` (terminal) | Drag Notepad by its title bar (onto another screen too); click and type | Follows the pointer, picture whole; click and letters land where shown | | |
-| K4 resizing | session `remoteapp` (terminal) | Drag each edge and the corner, bigger and smaller | Resize arrows; follows live, text rewraps; no band left after release | | |
-| K5 maximize, minimize, restore | session `remoteapp` (terminal) | Maximize and restore by button and by double-click; minimize, restore from the taskbar | Each takes effect at once; earlier size and place come back; nothing black | | |
-| K6 a dialog | session `remoteapp` (terminal) | File > Save as, move it, type a name, Cancel, type | Own window above Notepad with the blue outline; typing goes to it, then back to Notepad | | |
-| K7 a menu past its window's edge | session `remoteapp` (terminal) | Shrink Notepad to about 400×300, open Edit | The whole menu shows past the bottom edge; no white strip or area beside it | | |
-| K8 focus to a local window and back | session `remoteapp` (terminal) | Type in a local window, click Notepad, type at once | Nothing reaches Notepad while away; its first letter shows on return | | |
-| K1 last window logs off | session `remoteapp`, last (terminal) | Close Notepad with its ×, Don't save | Within about 2 s the session is logged off (by us or by the server) and the client exits; nothing else shows meanwhile | `The remote session was logged off.`; never `the server didn't log off` | |
+| K2 menus show when clicked | session `remoteapp-notepad`: `--app=notepad` (terminal) | Click File, Edit and View several times each (pointer on the menu bar), Esc between; click into View > Zoom | Every menu shows at once above Notepad, with a thin grey border and no band at its bottom; the submenu stays open when clicked | | |
+| K3 moving a window | session `remoteapp-notepad` (terminal) | Drag Notepad by its title bar (onto another screen too); click and type | Follows the pointer, picture whole; click and letters land where shown | | |
+| K4 resizing | session `remoteapp-notepad` (terminal) | Drag each edge and the corner, bigger and smaller | Resize arrows; follows live, text rewraps; no band left after release | | |
+| K5 maximize, minimize, restore | session `remoteapp-notepad` (terminal) | Maximize and restore by button and by double-click; minimize, restore from the taskbar | Each takes effect at once; earlier size and place come back; nothing black | | |
+| K6 a dialog | session `remoteapp-notepad` (terminal) | File > Save as, move it, type a name, Cancel, type | Own window above Notepad with the blue outline; typing goes to it, then back to Notepad | | |
+| K7 a menu past its window's edge | session `remoteapp-notepad` (terminal) | Shrink Notepad to about 400×300, open Edit | The whole menu shows past the bottom edge; no white strip or area beside it | | |
+| K8 focus to a local window and back | session `remoteapp-notepad` (terminal) | Type in a local window, click Notepad, type at once | Nothing reaches Notepad while away; its first letter shows on return | | |
+| K1 last window logs off | session `remoteapp-notepad`, last (terminal) | Close Notepad with its ×, Don't save | Within about 2 s the session is logged off (by us or by the server) and the client exits; nothing else shows meanwhile | `The remote session was logged off.`; never `the server didn't log off` | |
 | K9 RemoteApp at 200 % | `--app=notepad`, largest screen at 200 % (terminal) | Type; File > Recent; resize, maximize, restore; close | Sharp and local-sized; menus with one grey border, no black band; clicks on target; cursor local-sized (a little blocky on WSLg) | `The remote session was logged off.` | |
 
 ## Procedure for Claude ("full live test")
-1. Check usage. A full run is long: 95 cases in 49 groups, more than an hour of your time (G5 alone is 10 minutes). Offer a subset (`--area`, `--only`) if the run won't fit.
+1. Check usage. A full run is long: 95 cases in 39 groups, more than an hour of your time (G5 alone is 10 minutes). Offer a subset (`--area`, `--only`) if the run won't fit.
 2. Build:
    - `scripts/cargo.sh build -p rustytsc-session` and `--release -p rustytsc-session` (D5);
    - the system build if it applies (`CARGO_TARGET_DIR=~/.cache/rustytsc/target-system scripts/cargo.sh build -p rustytsc-session --features system`, for H4);

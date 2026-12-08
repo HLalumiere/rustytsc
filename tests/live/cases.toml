@@ -10,9 +10,12 @@
 # A [[session]] is a group of cases that share one connection: it holds the setup, its
 # cases name none of their own and run in the order listed, and the runner asks each
 # verdict while the session runs (the last one after it ends). Every case not in a session
-# runs alone with its own setup. `auto = true` marks a case the automatic checks decide
-# alone: no verdict is asked, the runner waits for its log lines (and for the session to
-# sign in, or end) and closes the session itself if it's the group's last case.
+# runs alone with its own setup, in a group named by its `group` (a few words, such as
+# "wrong-password"). A case joins a session only if its checks still hold in that setup;
+# a session runs where its first member appears in this file. `auto = true` marks a case
+# the automatic checks decide alone: no verdict is asked, the runner waits for its log
+# lines (and for the session to sign in, or end) and closes the session itself if it's
+# the group's last case.
 # Cases that need you show in the session's test panel; `terminal = true` keeps one in the
 # runner's terminal instead (it tests how the session closes, or has no window).
 # docs/LIVE-TEST-GROUPS.md walks through every group in
@@ -23,58 +26,83 @@
 # --- Shared sessions ---------------------------------------------------------------------
 
 [[session]]
-id = "main"
-title = "Windowed, clipboard, drives and microphone allowed"
-cases = ["A1", "B8", "B7", "B9", "H2", "D1", "E1", "E2", "E3", "E6", "F1", "F2", "F4", "F5", "F6", "A10", "I1", "I2", "G8", "G1", "D2", "D6", "D7", "D8", "G6", "G5", "A14"]
+id = "windowed-desktop"
+title = "A 1600×900 window: display, input, clipboard, drives, microphone and sound"
+cases = ["A1", "H5", "B8", "B2", "B7", "B9", "H2", "D1", "E1", "E2", "E3", "E6", "F1", "F2", "F4", "F5", "F6", "A10", "I1", "I2", "G8", "G1", "D2", "D6", "D7", "D8", "G6", "G5", "A14"]
 rdp = { "redirectclipboard" = "i:1", "redirectprinters" = "i:1", "audiocapturemode" = "i:1", "drivestoredirect" = "s:*;C:\\;/tmp;/no/such/folder" }
 raw = ["some future key:s:whatever", "not a setting line", "screen mode id:i:1", "screen mode id:i:1"]
 args = ["/w:1600", "/h:900", "--allow=clipboard,drives,microphone", "--debug=clip"]
 
 [[session]]
-id = "untrusted"
+id = "untrusted-file"
 title = "Untrusted file, nothing allowed, audio off"
 cases = ["A9", "F3", "G7", "G2"]
 rdp = { "drivestoredirect" = "s:*", "redirectprinters" = "i:1", "redirectclipboard" = "i:1", "audiocapturemode" = "i:1", "audiomode" = "i:2" }
 args = ["/w:1600", "/h:900"]
 
 [[session]]
-id = "fullscreen"
+id = "fullscreen-with-bar"
 title = "Fullscreen with the connection bar, shortcuts to the remote"
 cases = ["B4", "E5", "B5", "A13"]
 rdp = { "screen mode id" = "i:2", "displayconnectionbar" = "i:1", "pinconnectionbar" = "i:0", "keyboardhook" = "i:2" }
 args = ["--debug=window,frames"]
 
 [[session]]
-id = "sized-utf8"
-title = "UTF-8 file with a fixed 1280×720 desktop"
-cases = ["H1", "B1"]
+id = "fixed-size-utf8-file"
+title = "UTF-8 file, fixed 1280×720 desktop scaled to the window, address from /v:"
+cases = ["A4", "H1", "B1", "B3"]
 encoding = "utf8"
-rdp = { "desktopwidth" = "i:1280", "desktopheight" = "i:720", "screen mode id" = "i:1", "dynamic resolution" = "i:0" }
+no_address = true
+rdp = { "full address" = "s:unreachable.invalid", "desktopwidth" = "i:1280", "desktopheight" = "i:720", "screen mode id" = "i:1", "dynamic resolution" = "i:0", "smart sizing" = "i:1" }
+args = ["/v:{host}"]
 
 [[session]]
-id = "no-bar"
+id = "fullscreen-no-bar"
 title = "Fullscreen without the bar, shortcuts stay local"
 cases = ["E4", "B6"]
 rdp = { "screen mode id" = "i:2", "displayconnectionbar" = "i:0", "keyboardhook" = "i:0" }
 
 [[session]]
-id = "multimon"
+id = "multi-monitor"
 title = "Fullscreen on the chosen monitors"
 cases = ["C2", "C5", "C6"]
 rdp = { "use multimon" = "i:1", "selectedmonitors" = "s:{monitors}", "screen mode id" = "i:2" }
 
 [[session]]
-id = "software"
-title = "Software H.264 decoding, 400 ms audio buffer, printers allowed"
-cases = ["D3", "J1", "G3"]
+id = "software-decoding"
+title = "Software H.264 decoding, 400 ms audio buffer, printers allowed, own title, overlay open"
+cases = ["A23", "D3", "J1", "G3"]
 rdp = { "redirectprinters" = "i:1" }
-args = ["/w:1600", "/h:900", "--audio-latency=400", "--allow=printers", "--decoder=software"]
+args = ["/w:1600", "/h:900", "--audio-latency=400", "--allow=printers", "--decoder=software", "--title=rustytsc live test", "--stats", "--debug=stats"]
 
 [[session]]
-id = "shm"
-title = "shm renderer, FreeRDP's audio backend"
-cases = ["D4", "G4"]
-args = ["/w:1600", "/h:900", "--renderer=shm", "--audio-backend=freerdp"]
+id = "cpu-drawing"
+title = "CPU drawing (shm), FreeRDP's audio backend, TCP only"
+cases = ["H8", "D4", "G4"]
+args = ["/w:1600", "/h:900", "--renderer=shm", "--audio-backend=freerdp", "--tcp-only"]
+
+[[session]]
+id = "auto-reconnect"
+title = "The connection cut 45 s in: the session, sound, clipboard and drives come back"
+cases = ["A15", "A24"]
+rdp = { "redirectclipboard" = "i:1", "drivestoredirect" = "s:*" }
+args = ["/w:1600", "/h:900", "--allow=clipboard,drives", "--debug=audio,clip,frames", "--log-filter=com.freerdp.channels.rdpsnd.client:DEBUG", "--test-drop=tcp:45"]
+allow_errors = ["Unsupported BIO_CTRL", "winpr_log_backtrace_ex", "BIO_read returned a system error", "ERRCONNECT_CONNECT_TRANSPORT_FAILED", "ERRINFO_RPC_INITIATED_DISCONNECT"]
+
+[[session]]
+id = "remember-credentials"
+title = "/prompt with another user in the file; the credentials typed are saved"
+cases = ["A3", "A25"]
+rdp = { "username" = "s:someone-else" }
+args = ["/w:1600", "/h:900", "/prompt"]
+credentials = "prompt"
+
+[[session]]
+id = "public-computer"
+title = "/public: no saved trust, keyring not used"
+cases = ["A5", "A27"]
+args = ["/w:1600", "/h:900", "/public"]
+credentials = "prompt"
 
 # --- A. Connection and sign-in -------------------------------------------------------
 
@@ -91,6 +119,7 @@ require_log = ["rendering with EGL/GLES", "graphics: GPU pipeline"]
 id = "A2"
 area = "connection"
 title = "Wrong password, then the right one"
+group = "wrong-password"
 args = ["/w:1600", "/h:900"]
 credentials = "wrong-first"
 require_log = ["signed in to the remote computer"]
@@ -100,41 +129,19 @@ pass = "A second prompt appears saying the credentials weren't accepted, then th
 allow_errors = ["LOGON_FAILURE", "logon", "ERRCONNECT_LOGON_FAILURE", "nla_recv", "transport", "CONNECTION_STATE_NLA"]
 
 [[case]]
-id = "A3"
-area = "connection"
-title = "/prompt asks even with a username in the file"
-rdp = { "username" = "s:someone-else" }
-args = ["/prompt", "/w:1600", "/h:900"]
-credentials = "prompt"
-require_log = ["signed in to the remote computer"]
-auto = true
-steps = "Type your own username and password at the prompts."
-pass = "It asks for both, although the file names another user, and connects as you."
-
-[[case]]
 id = "A4"
 area = "connection"
 title = "/v: overrides the file's address"
-no_address = true
-rdp = { "full address" = "s:unreachable.invalid" }
-args = ["/v:{host}", "/w:1600", "/h:900"]
 auto = true
 steps = ""
 pass = "It connects to the host you typed, not unreachable.invalid."
 require_log = ["connecting to", "signed in to the remote computer"]
 
 [[case]]
-id = "A5"
-area = "connection"
-title = "/public: no saved trust"
-args = ["/public", "/w:1600", "/h:900"]
-steps = "Answer the certificate question (if one comes) with 'y' in the terminal."
-pass = "No 'always' choice is offered; nothing new is saved (run it twice: it asks again)."
-
-[[case]]
 id = "A6"
 area = "connection"
 title = "/admin (console session)"
+group = "admin-console"
 args = ["/admin", "/w:1600", "/h:900"]
 auto = true
 steps = ""
@@ -145,6 +152,7 @@ exit = "any"
 id = "A7"
 area = "connection"
 title = "/restrictedAdmin"
+group = "restricted-admin"
 args = ["/restrictedAdmin", "/w:1600", "/h:900"]
 auto = true
 steps = ""
@@ -156,6 +164,7 @@ allow_errors = ["RESTRICTED", "restricted", "ERRCONNECT", "nla"]
 id = "A8"
 area = "connection"
 title = "/remoteGuard"
+group = "remote-guard"
 args = ["/remoteGuard", "/w:1600", "/h:900"]
 auto = true
 steps = ""
@@ -190,6 +199,7 @@ require_log = ["allowed from this file", "signed in to the remote computer"]
 id = "A11"
 area = "connection"
 title = "--trust-file applies the file as written"
+group = "trust-file"
 rdp = { "redirectclipboard" = "i:1" }
 args = ["--trust-file", "/w:1600", "/h:900"]
 steps = "Copy text both ways."
@@ -200,6 +210,7 @@ forbid_log = ["redirections from this file are off"]
 id = "A12"
 area = "connection"
 title = "Through the RD Gateway"
+group = "rd-gateway"
 args = ["/w:1600", "/h:900"]
 requires = ["gateway"]
 require_log = ["signed in to the remote computer"]
@@ -240,8 +251,6 @@ pass = "The session asks for the file's 1280×720 desktop."
 id = "B2"
 area = "display"
 title = "Dynamic resolution follows the window"
-rdp = { "dynamic resolution" = "i:1", "smart sizing" = "i:0", "screen mode id" = "i:1" }
-args = ["/w:1280", "/h:720"]
 steps = "Resize the window by dragging an edge; maximize; restore."
 pass = "Each time the remote desktop takes the window's size within about a second (no lasting stretching)."
 
@@ -249,8 +258,6 @@ pass = "Each time the remote desktop takes the window's size within about a seco
 id = "B3"
 area = "display"
 title = "Smart sizing scales the desktop"
-rdp = { "smart sizing" = "i:1", "dynamic resolution" = "i:0", "screen mode id" = "i:1" }
-args = ["/w:1600", "/h:900"]
 steps = "Resize the window to about half, then larger."
 pass = "The desktop scales smoothly (text readable, not blocky); the remote size stays the same."
 
@@ -304,6 +311,7 @@ pass = "Sharp 1:1 pixels, right size, the remote's scale factor matches the moni
 id = "C1"
 area = "multimon"
 title = "Monitor list (/l)"
+group = "monitor-list"
 no_connect = true
 credentials = "none"
 args = ["/l"]
@@ -325,6 +333,7 @@ require_log = ["multi-monitor across"]
 id = "C3"
 area = "multimon"
 title = "selectedmonitors subset"
+group = "monitor-subset"
 rdp = { "use multimon" = "i:1", "selectedmonitors" = "s:{monitors_subset}", "screen mode id" = "i:2" }
 requires = ["monitors3"]
 auto = true
@@ -336,6 +345,7 @@ require_log = ["multi-monitor across 2 monitors", "signed in to the remote compu
 id = "C4"
 area = "multimon"
 title = "Span"
+group = "span-monitors"
 rdp = { "span monitors" = "i:1", "selectedmonitors" = "s:{monitors}", "screen mode id" = "i:2" }
 requires = ["monitors2"]
 auto = true
@@ -385,7 +395,7 @@ id = "D3"
 area = "graphics"
 title = "Software H.264 decoding"
 requires = ["gpu"]
-steps = "Play a video on the remote; open the overlay."
+steps = "Play a video on the remote; look at the overlay (already open)."
 pass = "Same picture; Decode says software."
 
 [[case]]
@@ -400,6 +410,7 @@ forbid_log = ["graphics: GPU pipeline"]
 id = "D5"
 area = "graphics"
 title = "CPU use with fullscreen video"
+group = "video-cpu-use"
 args = ["/w:1600", "/h:900"]
 build = "release"
 requires = ["gpu", "release-build"]
@@ -549,7 +560,7 @@ forbid_log = ["Loaded pulse backend for rdpsnd", "Loaded rustytsc backend for rd
 id = "G3"
 area = "audio"
 title = "Audio buffer size"
-steps = "Play a video with sound and open the overlay (Ctrl+Alt+F12)."
+steps = "Play a video with sound and look at the overlay's Audio line."
 pass = "The Audio line shows a buffer near 400 ms; sound still plays in step with the video (the server delays video to match)."
 require_log = ["400 ms buffer"]
 
@@ -652,6 +663,7 @@ pass = "It connected; the odd lines were ignored."
 id = "H3"
 area = "files"
 title = "Hostile values"
+group = "hostile-file"
 rdp = { "desktopwidth" = "i:99999", "desktopheight" = "i:-5", "screen mode id" = "i:7", "audiomode" = "i:42", "keyboardhook" = "i:-1" }
 raw = ["selectedmonitors:s:9999,-1,abc"]
 auto = true
@@ -663,6 +675,7 @@ exit = "any"
 id = "H4"
 area = "files"
 title = "System FreeRDP build"
+group = "system-freerdp"
 args = ["/w:1600", "/h:900"]
 build = "system"
 requires = ["system-freerdp"]
@@ -675,7 +688,6 @@ pass = "Same as A1 and D1."
 id = "H5"
 area = "files"
 title = "Reliable UDP transport (issue #4)"
-args = ["/w:1600", "/h:900"]
 auto = true
 steps = ""
 pass = "The server offered a reliable UDP tunnel and the dynamic channels moved to it; the overlay's Transport line says TCP + reliable UDP."
@@ -685,6 +697,7 @@ require_log = ["signed in to the remote computer", "transport: reliable UDP tunn
 id = "H6"
 area = "files"
 title = "Signed file"
+group = "signed-file"
 sign = "valid"
 args = ["/w:1600", "/h:900"]
 auto = true
@@ -697,6 +710,7 @@ forbid_log = ["signature is invalid"]
 id = "H7"
 area = "files"
 title = "Signed file changed after signing"
+group = "tampered-signed-file"
 sign = "tampered"
 args = ["/w:1600", "/h:900"]
 auto = true
@@ -710,7 +724,6 @@ exit = "nonzero"
 id = "H8"
 area = "files"
 title = "--tcp-only declines the UDP tunnel"
-args = ["/w:1600", "/h:900", "--tcp-only"]
 auto = true
 steps = ""
 pass = "It connects over TCP alone: no UDP tunnel comes up."
@@ -724,17 +737,16 @@ forbid_log = ["transport: reliable UDP tunnel ready"]
 id = "A15"
 area = "connection"
 title = "Auto-reconnect after the connection breaks"
-args = ["/w:1600", "/h:900", "--test-drop=tcp:20", "--debug=frames"]
-steps = "Open Notepad and type a few words. 20 s after connecting, the test cuts the connection to the server: watch the window."
+steps = "Within 45 s of connecting: open Notepad and type a few words, and play a video with sound on the remote (YouTube) and check you hear it. Then the test cuts the connection to the server: watch the window. Click Done once the session is back."
 pass = "A notice 'Reconnecting to … Attempt 1 of 20' shows in the middle of the window, then the session comes back on its own, with no sign-in prompt, Notepad and its text still there. Typing and the mouse work again."
 require_log = ["test: cut 1 TCP socket", "reconnecting: attempt 1 of 20", "reconnected"]
 # FreeRDP logs a backtrace after "Unsupported BIO_CTRL".
-allow_errors = ["Unsupported BIO_CTRL", "winpr_log_backtrace_ex", "BIO_read returned a system error", "ERRCONNECT_CONNECT_TRANSPORT_FAILED", "ERRINFO_RPC_INITIATED_DISCONNECT"]
 
 [[case]]
 id = "A16"
 area = "connection"
 title = "Auto-reconnect after the UDP tunnel breaks"
+group = "udp-tunnel-break"
 args = ["/w:1600", "/h:900", "--test-drop=udp:20"]
 auto = true
 steps = ""
@@ -747,6 +759,7 @@ allow_errors = ["com.freerdp.core.multitransport", "com.freerdp.core.transport",
 id = "A17"
 area = "connection"
 title = "Auto-reconnect turned off in the file"
+group = "reconnect-off-in-file"
 args = ["/w:1600", "/h:900", "--test-drop=tcp:15"]
 rdp = { "autoreconnection enabled" = "i:0" }
 auto = true
@@ -765,6 +778,7 @@ exit = "nonzero"
 id = "A18"
 area = "connection"
 title = "Untrusted file: say no"
+group = "consent-no"
 args = ["/w:1600", "/h:900"]
 rdp = { "drivestoredirect" = "s:*" }
 consent = true
@@ -779,6 +793,7 @@ exit = "nonzero"
 id = "A19"
 area = "connection"
 title = "Untrusted file: allow the clipboard only, then connect"
+group = "consent-allow-clipboard"
 args = ["/w:1600", "/h:900"]
 rdp = { "drivestoredirect" = "s:*", "redirectclipboard" = "i:1", "redirectprinters" = "i:0", "redirectsmartcards" = "i:0", "redirectwebauthn" = "i:0" }
 consent = true
@@ -793,6 +808,7 @@ require_log = ["allowed from this file: [Clipboard]", "signed in to the remote c
 id = "A20"
 area = "connection"
 title = "--check prints what would happen, without connecting"
+group = "check-only"
 args = ["--check", "--allow=clipboard", "--set=audiomode:i:2"]
 rdp = { "redirectclipboard" = "i:1", "drivestoredirect" = "s:*" }
 auto = true
@@ -805,6 +821,7 @@ forbid_log = ["signed in to the remote computer"]
 id = "A21"
 area = "connection"
 title = "--set overrides the file: auto-reconnect turned off"
+group = "set-overrides-file"
 args = ["/w:1600", "/h:900", "--set=autoreconnection enabled:i:0", "--test-drop=tcp:15"]
 auto = true
 steps = ""
@@ -818,6 +835,7 @@ exit = "nonzero"
 id = "A22"
 area = "connection"
 title = "--version"
+group = "version"
 no_connect = true
 credentials = "none"
 args = ["--version"]
@@ -830,7 +848,6 @@ require_log = ["rustytsc-session 0.", "(FreeRDP 3."]
 id = "A23"
 area = "connection"
 title = "--title and --stats"
-args = ["/w:1600", "/h:900", "--title=rustytsc live test", "--stats", "--debug=stats"]
 steps = "Look at the window's title bar and its top-left corner, without pressing anything."
 pass = "The title reads \"rustytsc live test\", and the statistics overlay is already open."
 require_log = ["stats: "]
@@ -841,21 +858,25 @@ require_log = ["stats: "]
 id = "A24"
 area = "connection"
 title = "Sound, clipboard and drives after a reconnect"
-args = ["/w:1600", "/h:900", "--allow=clipboard,drives", "--debug=audio,clip", "--log-filter=com.freerdp.channels.rdpsnd.client:DEBUG", "--test-drop=tcp:45"]
-rdp = { "redirectclipboard" = "i:1", "drivestoredirect" = "s:*" }
-steps = "Within 45 s of connecting: play a video with sound on the remote (YouTube) and check you hear it. The test then cuts the connection. Once the session is back: listen (a browser keeps its old, gone audio device: if it stays silent, reload the page; stopping and playing again isn't enough); copy local text into remote Notepad and remote text into a local editor; open This PC on the remote."
+steps = "Now that the session is back (A15): listen (a browser keeps its old, gone audio device: if it stays silent, reload the page; stopping and playing again isn't enough); copy local text into remote Notepad and remote text into a local editor; open This PC on the remote."
 pass = "Sound plays again (by itself, or after reloading the page), the clipboard works both ways, and the shared home folder is still listed under This PC."
 require_log = ["test: cut 1 TCP socket", "reconnected"]
-allow_errors = ["Unsupported BIO_CTRL", "winpr_log_backtrace_ex", "BIO_read returned a system error", "ERRCONNECT_CONNECT_TRANSPORT_FAILED", "ERRINFO_RPC_INITIATED_DISCONNECT"]
 
 # --- Credentials in the keyring (needs a Secret Service: gnome-keyring on WSLg)
+
+[[case]]
+id = "A3"
+area = "connection"
+title = "/prompt asks even with a username in the file"
+require_log = ["signed in to the remote computer"]
+auto = true
+steps = "Type your own username and password at the prompts (the file names someone-else), then answer y to \"Remember these credentials\" (A25)."
+pass = "It asks for both, although the file names another user, and connects as you."
 
 [[case]]
 id = "A25"
 area = "connection"
 title = "Remember the credentials in the keyring"
-args = ["/w:1600", "/h:900", "/prompt"]
-credentials = "prompt"
 auto = true
 steps = "Type your username and password at the prompts (/prompt asks even if some are saved), then answer y to \"Remember these credentials\". If the keyring asks for a password (the first time it creates one), give it one."
 pass = "It connects, and the log says the credentials were saved."
@@ -865,6 +886,7 @@ require_log = ["signed in to the remote computer", "keyring: saved the credentia
 id = "A26"
 area = "connection"
 title = "Saved credentials sign in without asking"
+group = "saved-credentials"
 args = ["/w:1600", "/h:900"]
 credentials = "prompt"
 auto = true
@@ -873,11 +895,16 @@ pass = "It connects with the saved credentials, without a prompt."
 require_log = ["with the saved credentials", "signed in to the remote computer"]
 
 [[case]]
+id = "A5"
+area = "connection"
+title = "/public: no saved trust"
+steps = "Answer the certificate question (if one comes) with 'y' in the terminal, then type your username and password (A27: /public doesn't use the saved ones)."
+pass = "No 'always' choice is offered; nothing new is saved (run it twice: it asks again)."
+
+[[case]]
 id = "A27"
 area = "connection"
 title = "/public ignores the keyring"
-args = ["/w:1600", "/h:900", "/public"]
-credentials = "prompt"
 auto = true
 steps = "Type your username and password at the prompts (credentials are still saved from A25)."
 pass = "It asks for the credentials and doesn't offer to remember them."
@@ -888,6 +915,7 @@ forbid_log = ["with the saved credentials", "keyring: saved"]
 id = "A29"
 area = "connection"
 title = "Saved credentials from a locked keyring"
+group = "locked-keyring"
 args = ["/w:1600", "/h:900"]
 credentials = "prompt"
 auto = true
@@ -899,6 +927,7 @@ require_log = ["with the saved credentials", "signed in to the remote computer"]
 id = "A28"
 area = "connection"
 title = "--forget removes the saved credentials"
+group = "forget-credentials"
 args = ["--forget"]
 auto = true
 steps = ""
@@ -909,7 +938,7 @@ forbid_log = ["signed in to the remote computer"]
 # --- K. RemoteApp ---------------------------------------------------------------------
 
 [[session]]
-id = "remoteapp"
+id = "remoteapp-notepad"
 title = "RemoteApp: Notepad in windows of its own"
 cases = ["K2", "K3", "K4", "K5", "K6", "K7", "K8", "K1"]
 args = ["--app=notepad"]
@@ -985,6 +1014,7 @@ allow_errors = ["ERRINFO_LOGOFF_BY_USER"]
 id = "K9"
 area = "remoteapp"
 title = "RemoteApp on a screen at 200 %"
+group = "remoteapp-200-percent"
 terminal = true
 args = ["--app=notepad"]
 steps = "Before this case, set the largest screen to 200 % in the display settings (Skip if you can't). Type a few letters; open File and its Recent submenu, then Esc; drag Notepad's right edge; maximize and restore it; point at the text and at a menu. Then close Notepad with its ×, Don't save, and set the screen back."
@@ -995,11 +1025,11 @@ allow_errors = ["ERRINFO_LOGOFF_BY_USER"]
 # --- L. Cameras and USB devices ------------------------------------------------------------
 
 [[session]]
-id = "devices"
-title = "Every camera and every USB device, mstsc style"
-cases = ["L1", "L2"]
+id = "cameras-usb-location"
+title = "Every camera and every USB device, mstsc style, and a fixed location"
+cases = ["L1", "L2", "L4"]
 rdp = { "camerastoredirect" = "s:*", "usbdevicestoredirect" = "s:*" }
-args = ["/w:1600", "/h:900", "--allow=cameras,usb"]
+args = ["/w:1600", "/h:900", "--allow=cameras,usb", "--location=48.8584,2.2945,35"]
 
 [[case]]
 id = "L1"
@@ -1025,6 +1055,7 @@ require_log = ["devices plugged in later are shared too (keyboards, mice, sound,
 id = "L3"
 area = "devices"
 title = "One USB device by its ID"
+group = "one-usb-device"
 requires = ["usb-device"]
 rdp = { "usbdevicestoredirect" = "s:{usb_device}" }
 args = ["/w:1600", "/h:900", "--allow=usb"]
@@ -1040,7 +1071,6 @@ allow_errors = ["udev_get_hub_handle", "LIBUSB_ERROR_PIPE"]
 id = "L4"
 area = "devices"
 title = "A fixed location"
-args = ["/w:1600", "/h:900", "--location=48.8584,2.2945,35"]
 steps = "On the remote, location services must be on (Settings, Privacy & security, Location). In PowerShell there: Add-Type -AssemblyName System.Device; $w = New-Object System.Device.Location.GeoCoordinateWatcher; $w.Start(); Start-Sleep 3; $w.Position.Location. Or open Maps."
 pass = "The remote reports about 48.8584, 2.2945 (the Eiffel Tower); Maps shows Paris."
 require_log = ["location: sent this computer's position"]

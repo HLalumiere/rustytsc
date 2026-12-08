@@ -742,7 +742,7 @@ fn run(args: &[String]) -> Result<(), String> {
             let ids = todo.iter().map(|(_, c)| c.id.as_str()).collect::<Vec<_>>().join(", ");
             say(&format!("=== Group {}/{}: {} ({}): {ids}, one connection ===\n", g + 1, units.len(), unit.id, unit.title));
         } else {
-            say(&format!("=== Group {}/{}: {} ===\n", g + 1, units.len(), unit.id));
+            say(&format!("=== Group {}/{}: {} ({}) ===\n", g + 1, units.len(), unit.id, unit.cases[0].id));
         }
         run_group(&ctx, unit, &todo, &mut done)?;
     }
@@ -793,7 +793,7 @@ struct Ctx<'a> {
 ///   checks, closing the session when it's the group's last.
 fn run_group(ctx: &Ctx, unit: &cases::Unit, todo: &[(usize, &Case)], done: &mut Vec<CaseResult>) -> Result<(), String> {
     let logs = ctx.work.join("logs");
-    let log = if unit.shared { logs.join(format!("session-{}.log", unit.id)) } else { logs.join(format!("{}.log", unit.id)) };
+    let log = if unit.shared { logs.join(format!("session-{}.log", unit.id)) } else { logs.join(format!("{}.log", unit.cases[0].id)) };
     std::fs::write(&log, b"").map_err(|e| format!("{}: {e}", log.display()))?;
     let mut running: Option<Running> = None;
     let mut launched = false;
