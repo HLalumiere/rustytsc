@@ -315,7 +315,7 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
     // Our own player unless --audio-backend=freerdp (FreeRDP's PulseAudio backend, to compare).
     let audio = (opts.audio_backend == cli::AudioBackend::Native)
         .then(|| (opts.audio_latency.unwrap_or(audio::DEFAULT_TARGET_MS), shared.audio.clone()));
-    let bridge = Bridge { shared: shared.clone(), tx, allow_store: !opts.public, pinned: !opts.cert_fingerprints.is_empty(), auth_count: 0, keyring: bridge::KeyringState { allowed: !opts.public, always_prompt: opts.prompt, ..Default::default() }, cursors: Default::default(), gpu_pipeline, audio };
+    let bridge = Bridge { shared: shared.clone(), tx, allow_store: !opts.public, pinned: !opts.cert_fingerprints.is_empty(), auth_count: 0, keyring: bridge::KeyringState { allowed: !opts.public, always_prompt: opts.prompt, ..Default::default() }, cursors: Default::default(), gpu_pipeline, audio, location: opts.location.map(|(latitude, longitude, altitude)| freerdp::Position { latitude, longitude, altitude }) };
     app.session = Some(Session::start(settings, bridge).map_err(|e| format!("session: {e}"))?);
 
     WaylandSource::new(conn, queue).insert(event_loop.handle()).map_err(|e| format!("event loop: {e}"))?;

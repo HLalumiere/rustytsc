@@ -119,6 +119,8 @@ pub struct Bridge {
     /// Play remote audio through our player: its jitter buffer target and the
     /// statistics it fills (`None`: FreeRDP's own PulseAudio backend).
     pub audio: Option<(u32, Arc<audio::Stats>)>,
+    /// `--location`: the position sent when the remote asks.
+    pub location: Option<freerdp::Position>,
 }
 
 /// The session's use of the keyring (see [`crate::keyring`]).
@@ -139,6 +141,10 @@ pub struct KeyringState {
 
 impl Handler for Bridge {
     /// Graphics as GPU ops when the client draws with EGL.
+    fn location(&mut self) -> Option<freerdp::Position> {
+        self.location
+    }
+
     fn gpu_pipeline(&self) -> bool {
         self.gpu_pipeline
     }

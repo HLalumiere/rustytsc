@@ -1035,3 +1035,12 @@ forbid_log = ["usb: can't open"]
 # FreeRDP also opens the root hub, only to read a port's status; root's by default, and optional.
 # A device may stall a control request it doesn't support (LIBUSB_ERROR_PIPE), as USB allows.
 allow_errors = ["udev_get_hub_handle", "LIBUSB_ERROR_PIPE"]
+
+[[case]]
+id = "L4"
+area = "devices"
+title = "A fixed location"
+args = ["/w:1600", "/h:900", "--location=48.8584,2.2945,35"]
+steps = "On the remote, location services must be on (Settings, Privacy & security, Location). In PowerShell there: Add-Type -AssemblyName System.Device; $w = New-Object System.Device.Location.GeoCoordinateWatcher; $w.Start(); Start-Sleep 3; $w.Position.Location. Or open Maps."
+pass = "The remote reports about 48.8584, 2.2945 (the Eiffel Tower); Maps shows Paris."
+require_log = ["location: sent this computer's position"]

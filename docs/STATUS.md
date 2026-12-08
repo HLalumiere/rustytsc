@@ -128,7 +128,7 @@ In order. Each item ends with its live cases, then README and STATUS.
    - Left: alpha for layered popups (screen-sized ones such as the Snap Layouts bar show black).
 2. **The rest of M4**, depending on the hardware at hand:
    - ~~cameras (rdpecam)~~ done 2026-12-08; ~~USB devices (urbdrc)~~ done 2026-12-08 (on WSL through usbipd; the host must allow it);
-   - smart cards (PC/SC), serial ports, location;
+   - smart cards (PC/SC), serial ports; location: a fixed position done 2026-12-08 (`--location`), GeoClue left;
    - touch and pen (rdpei; needs a touch screen, so bare metal).
 3. **MS-RDPEMSC** (the mouse cursor channel): our own client DVC plugin, since FreeRDP only has the server side.
 4. **The rest of M5**, needing infrastructure we don't have here:
@@ -348,6 +348,11 @@ Two logged sessions, WSLg, music and video with sound: one on the GPU pipeline, 
   - the session warns when a shared device can't be opened (libusb needs write access to `/dev/bus/usb/BBB/DDD`).
 - **Cameras live on WSLg (L1, 2026-12-08):** a USB camera attached with usbipd-win showed on the remote, and its preview played in Settings, Privacy & security, Camera (960×540). The Camera app stayed black: it asks for the largest size, 1920×1080, and over USB/IP those frames arrive cut short (V4L2 marks them as errors, no JPEG end marker; 0 of 12 cut at 640×360, 3 of 12 at 1280×720, 12 of 12 at 1920×1080, measured with a small V4L2 grabber), so FreeRDP's MJPEG decode fails on each. A WSL limit, not ours; on bare metal 1080p arrives whole.
 - **USB live (L3, 2026-12-08): works.** With a udev rule giving the camera's node to `plugdev`, FreeRDP opened and registered it. At first the Windows 11 host never asked for the `URBDRC` channel: Windows blocks USB redirection by default, through the policy "Do not allow supported Plug and Play device redirection" (Computer Configuration, Administrative Templates, Windows Components, Remote Desktop Services, Remote Desktop Session Host, Device and Resource Redirection). Set to Disabled on the host, the next session got the channel, added the device, and the camera showed in the remote's Device Manager. Two harmless error lines: the root hub can't be opened (root's; FreeRDP only reads a port's status through it) and a control request the device stalls (`LIBUSB_ERROR_PIPE`, as USB allows).
+
+## M4 location (2026-12-08)
+- FreeRDP's location channel sends nothing by itself: the client must hook `LocationStart` and send positions. `crates/freerdp/src/location.rs` does that when the server opens `Microsoft::Windows::RDS::Location`, sending the handler's position as the base location (latitude, longitude, altitude). `--location=LAT,LON[,ALT]` gives that position and turns location redirection on; with redirection on and no position, the log says the remote asked and nothing was sent.
+- Live (L4, 2026-12-08): the Windows 11 host opened the channel (protocol version 2.0) and the position went out. Not yet confirmed on the remote: there, location services are off and greyed out with none of the location group policies set.
+- Not done: a position from the system (GeoClue on Linux), and updates while the session runs.
 
 ## M4 rich clipboard (2026-11-30)
 - **Text, HTML, RTF and images** cross both ways (crates/session/src/clipformat.rs, app/clip.rs):

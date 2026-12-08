@@ -769,6 +769,8 @@ unsafe extern "C" fn on_channel_connected(context: *mut c_void, e: *const sys::C
         crate::clipboard::connected(context as *mut sys::rdpContext, (*e).pInterface as *mut _);
     } else if is_channel(e, sys::RAIL_SVC_CHANNEL_NAME) {
         crate::rail::connected(context as *mut sys::rdpContext, (*e).pInterface as *mut sys::RailClientContext);
+    } else if is_channel(e, sys::LOCATION_DVC_CHANNEL_NAME) {
+        crate::location::connected(context as *mut sys::rdpContext, (*e).pInterface as *mut sys::LocationClientContext);
     } else if is_channel(e, sys::DISP_DVC_CHANNEL_NAME) {
         let ctx = context as *mut sys::rdpContext;
         crate::display::connected(&state(ctx).display, (*e).pInterface as *mut sys::DispClientContext);

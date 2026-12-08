@@ -178,6 +178,7 @@ mstsc's `/shadow`, `/control` and `/noConsentPrompt` aren't available. mstsc fir
 | `--allow=clipboard,drives,...` | Keep these redirections from an untrusted file: `clipboard`, `printers`, `drives`, `smartcards`, `webauthn`, `ports`, `pos`, `pnp`, `usb`, `cameras`, `microphone`, `location` |
 | `--connect-untrusted` | Connect an untrusted file without asking first (scripts, the live test runner); its redirections stay off unless `--allow`ed |
 | `--set=KEY:TYPE:VALUE` | Override one setting of the file, written as an `.rdp` line, for example `--set "audiomode:i:2"` or `--set "autoreconnection enabled:i:0"`. Repeatable. Works without a file too, and isn't restricted (you typed it) |
+| `--location=LAT,LON[,ALT]` | Share this position with the remote (location redirection on): degrees, and metres above sea level, for example `--location=48.8584,2.2945,35`. A position from the system (GeoClue) isn't read yet |
 | `--check` | Print what the file and switches would do (computer, gateway, publisher, what the file asks for and what is allowed), then exit without connecting |
 
 ### Sign-in

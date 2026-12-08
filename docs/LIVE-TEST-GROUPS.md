@@ -1,9 +1,9 @@
 # Live test groups
 
-The full live test in run order: 48 groups, one connection each. Only the cases that need you are listed. The other 37 are **automatic**: the runner decides them from the session log, asks no verdict, and closes the session itself when one is a group's last. Each group's setup is in [`tests/live/cases.toml`](../tests/live/cases.toml), and [LIVE-TESTS.md](LIVE-TESTS.md) has the design and the catalogue by area. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
+The full live test in run order: 49 groups, one connection each. Only the cases that need you are listed. The other 37 are **automatic**: the runner decides them from the session log, asks no verdict, and closes the session itself when one is a group's last. Each group's setup is in [`tests/live/cases.toml`](../tests/live/cases.toml), and [LIVE-TESTS.md](LIVE-TESTS.md) has the design and the catalogue by area. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
 
 ## How a group runs
-- The runner prints `=== Group N/48: <id> ... ===` and connects once. The session's own output goes to its log, not the terminal; only the certificate question and sign-in prompts show there.
+- The runner prints `=== Group N/49: <id> ... ===` and connects once. The session's own output goes to its log, not the terminal; only the certificate question and sign-in prompts show there.
 - **The test panel:** each case that needs you shows in a panel at the top right of the session window, with its steps and pass criteria:
   1. do the steps, then click **Done** (D5: **Sample CPU**);
   2. the automatic checks appear in the panel: click **Pass**, **Fail**, **Skip** or **Retry**;
@@ -213,3 +213,7 @@ Setup: 1600×900 window, `camerastoredirect:s:*`, `usbdevicestoredirect:s:*`, `-
 ## 48. `L3`: one USB device by its ID
 Setup: `usbdevicestoredirect:s:{usb_device}` (the first USB device here), `--allow=usb`. Needs write access to the device (a udev rule).
 1. **L3** On the remote, open Device Manager; locally, check the device is gone from Linux. ✔ It shows on the remote, redirected; it comes back locally after the session.
+
+## 49. `L4`: a fixed location
+Setup: `--location=48.8584,2.2945,35` (the Eiffel Tower). Location services must be on at the remote.
+1. **L4** On the remote, in PowerShell: `Add-Type -AssemblyName System.Device; $w = New-Object System.Device.Location.GeoCoordinateWatcher; $w.Start(); Start-Sleep 3; $w.Position.Location`, or open Maps. ✔ About 48.8584, 2.2945: Paris.

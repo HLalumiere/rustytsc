@@ -60,7 +60,7 @@ pub enum AudioBackend {
 
 /// What the command line asked for. Every field is "not given" by default, so the
 /// `.rdp` file (or mstsc's defaults) decide.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Options {
     pub file: Option<PathBuf>,
     // mstsc's switches.
@@ -91,6 +91,9 @@ pub struct Options {
     pub allow: Vec<Redirection>,
     /// `--set`: `.rdp` lines that override the file (or make one), in order.
     pub set: Vec<String>,
+    /// `--location=LAT,LON[,ALT]`: send this position when the remote asks (location
+    /// redirection on): degrees, and metres above sea level.
+    pub location: Option<(f64, f64, i32)>,
     /// `--check`: show what the file and switches would do, then exit.
     pub check: bool,
     /// `--forget`: remove the saved credentials for the target (and its gateway), then exit.
@@ -172,6 +175,8 @@ The connection file:
   --set=KEY:TYPE:VALUE     override one of the file's settings, as an .rdp line
                            (\"audiomode:i:2\"); repeatable
   --check                  show what would be used and what the file asks for, then exit
+  --location=LAT,LON[,ALT] share this position with the remote (location redirection):
+                           degrees, and metres above sea level (\"45.50,-73.57,30\")
 
 Sign-in:
   --user=NAME              the account (DOMAIN\\NAME and NAME@DOMAIN work too)
@@ -212,7 +217,7 @@ fn takes_value(name: &str) -> Option<bool> {
     Some(match name {
         "trust-file" | "connect-untrusted" | "check" | "forget" | "fullscreen" | "tcp-only" | "stats" | "version" | "help"
         | "capabilities" => false,
-        "allow" | "set" | "user" | "domain" | "cert-fingerprint" | "audio-latency" | "audio-backend" | "renderer"
+        "allow" | "set" | "location" | "user" | "domain" | "cert-fingerprint" | "audio-latency" | "audio-backend" | "renderer"
         | "decoder" | "title" | "app" | "app-args" | "debug" | "log-level" | "log-filter" | "log-file" | "credentials-fd" | "test-fd"
         | "test-drop" => true,
         _ => return None,
@@ -274,6 +279,10 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Options, String>
     if o.app_args.is_some() && o.app.is_none() {
         return Err("--app-args needs --app".into());
     }
+    // --location turns location redirection on; the user's own --set still wins.
+    if o.location.is_some() {
+        o.set.insert(0, "redirectlocation:i:1".to_string());
+    }
     // A RemoteApp is the file's RemoteApp settings; the user's own --set still wins.
     if let Some(app) = &o.app {
         let mut lines = vec!["remoteapplicationmode:i:1".to_string(), format!("remoteapplicationprogram:s:{app}")];
@@ -285,6 +294,21 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Options, String>
         return Err("give a .rdp file or /v:host".into());
     }
     Ok(o)
+}
+
+/// `LAT,LON[,ALT]` in range.
+fn position(v: &str) -> Option<(f64, f64, i32)> {
+    let parts: Vec<&str> = v.split(',').map(str::trim).collect();
+    if !(2..=3).contains(&parts.len()) {
+        return None;
+    }
+    let lat: f64 = parts[0].parse().ok()?;
+    let lon: f64 = parts[1].parse().ok()?;
+    let alt: i32 = match parts.get(2) {
+        Some(a) => a.parse().ok()?,
+        None => 0,
+    };
+    ((-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon) && (-100_000..=100_000).contains(&alt)).then_some((lat, lon, alt))
 }
 
 fn file(o: &mut Options, arg: String) -> Result<(), String> {
@@ -376,6 +400,7 @@ fn ours_value(o: &mut Options, name: &str, v: &str) -> Result<(), String> {
             }
         }
         "set" => o.set.push(rdp_line(v).map_err(|e| bad(&e))?),
+        "location" => o.location = Some(position(v).ok_or_else(|| bad("expected LAT,LON or LAT,LON,ALT: latitude -90 to 90, longitude -180 to 180, altitude in whole metres"))?),
         "user" => o.user = Some(v.to_string()),
         "domain" => o.domain = Some(v.to_string()),
         "cert-fingerprint" => o.cert_fingerprints.push(fingerprint(v).ok_or_else(|| bad("expected sha256: and 64 hex digits"))?),
@@ -599,6 +624,13 @@ mod tests {
 
     #[test]
     fn set_takes_rdp_lines() {
+        let o = p("/v:h --location=45.5,-73.57,30 --set=redirectlocation:i:0").unwrap();
+        assert_eq!(o.location, Some((45.5, -73.57, 30)));
+        assert_eq!(o.set, ["redirectlocation:i:1", "redirectlocation:i:0"], "turns it on; the user's --set still wins");
+        assert_eq!(p("/v:h --location=-33.9,151.2").unwrap().location, Some((-33.9, 151.2, 0)));
+        for bad in ["91,0", "0,181", "45.5", "a,b", "1,2,3,4", "1,2,3.5"] {
+            assert!(p(&format!("/v:h --location={bad}")).is_err(), "{bad}");
+        }
         let o = p("a.rdp --set=audiomode:i:2 --set=desktopwidth:i:1600").unwrap();
         assert_eq!(o.set, ["audiomode:i:2", "desktopwidth:i:1600"]);
         assert!(p("a.rdp --set=audiomode:i:loud").is_err());

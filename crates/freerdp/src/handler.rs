@@ -128,6 +128,14 @@ pub enum CertificateDecision {
     AcceptThisSession,
 }
 
+/// A position for location redirection: degrees (WGS 84) and metres above sea level.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Position {
+    pub latitude: f64,
+    pub longitude: f64,
+    pub altitude: i32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rect {
     pub x: i32,
@@ -232,6 +240,13 @@ pub trait Handler: Send + 'static {
     /// New pixels are available.
     fn frame(&mut self, frame: &Frame<'_>) {
         let _ = frame;
+    }
+
+    /// Where this computer is, for location redirection (MS-RDPELOC): asked when the
+    /// server's location channel is ready. `None` sends nothing. Called on the
+    /// dynamic-channel thread. Default: none.
+    fn location(&mut self) -> Option<Position> {
+        None
     }
 
     /// True to get the graphics pipeline as [`GfxFrame`](crate::GfxFrame)s for the GPU

@@ -17,6 +17,7 @@ mod display;
 mod error;
 mod ffi_util;
 mod handler;
+mod location;
 mod session;
 mod pointer;
 mod rail;
