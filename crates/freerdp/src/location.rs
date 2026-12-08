@@ -1,11 +1,49 @@
 //! Location redirection (MS-RDPELOC): tell the server where this computer is.
 //!
 //! FreeRDP's location channel sends nothing on its own: when the server says it is ready,
-//! it calls the client's `LocationStart`, and positions go out through `LocationSend`.
-//! Ours asks the handler for a position then and sends it as the base location.
+//! it calls the client's `LocationStart` (meant to start a position source), then sends
+//! its "client ready" PDU, and positions go out through `LocationSend`. A position sent
+//! from inside `LocationStart` would reach the server before "client ready", so ours is
+//! sent a moment later from a thread of its own.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use crate::session::{guard, state};
 use crate::sys;
+
+/// How long after `LocationStart` returns the first position goes out: FreeRDP sends
+/// "client ready" right after it returns.
+const AFTER_READY: Duration = Duration::from_millis(200);
+
+/// The channel's interface while it runs (cleared by `LocationStop`), so a late send never
+/// uses a closed channel.
+#[derive(Default)]
+pub(crate) struct Channel(Mutex<Option<Ptr>>);
+
+struct Ptr(*mut sys::LocationClientContext);
+// Only used under the lock, and only while the channel runs.
+unsafe impl Send for Ptr {}
+
+impl Channel {
+    fn set(&self, p: Option<*mut sys::LocationClientContext>) {
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = p.map(Ptr);
+    }
+
+    /// Send `p` as the base location, if the channel still runs.
+    fn send(&self, p: crate::Position, version: u32) {
+        let guard = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(Ptr(loc)) = *guard else { return };
+        let Some(send) = (unsafe { (*loc).LocationSend }) else { return };
+        // Base location: latitude and longitude (double), altitude (INT32).
+        let rc = unsafe { send(loc, sys::LOCATION_PDUTYPE::PDUTYPE_BASE_LOCATION3D, 3, p.latitude, p.longitude, p.altitude) };
+        if rc == sys::CHANNEL_RC_OK {
+            eprintln!("location: sent this computer's position (protocol version {version:#x})");
+        } else {
+            eprintln!("location: sending the position failed ({rc:#x})");
+        }
+    }
+}
 
 /// The server opened the location channel: hook our start and stop.
 ///
@@ -27,25 +65,33 @@ unsafe extern "C" fn start(loc: *mut sys::LocationClientContext, version: u32, _
         if ctx.is_null() {
             return sys::CHANNEL_RC_OK;
         }
-        let position = state(ctx).handler().location();
-        let Some(p) = position.filter(valid) else {
+        let st = state(ctx);
+        st.location.set(Some(loc));
+        let Some(p) = st.handler().location().filter(valid) else {
             eprintln!("location: the remote asked where this computer is; no position to send (--location sets one)");
             return sys::CHANNEL_RC_OK;
         };
-        let Some(send) = (*loc).LocationSend else { return sys::CHANNEL_RC_OK };
-        // Base location: latitude and longitude (double), altitude (INT32).
-        let rc = send(loc, sys::LOCATION_PDUTYPE::PDUTYPE_BASE_LOCATION3D, 3, p.latitude, p.longitude, p.altitude);
-        if rc == sys::CHANNEL_RC_OK {
-            eprintln!("location: sent this computer's position (protocol version {version:#x})");
-        } else {
-            eprintln!("location: sending the position failed ({rc:#x})");
+        let channel = Arc::clone(&st.location);
+        let spawned = std::thread::Builder::new().name("rdp-location".into()).spawn(move || {
+            std::thread::sleep(AFTER_READY);
+            channel.send(p, version);
+        });
+        if spawned.is_err() {
+            eprintln!("location: couldn't start sending the position");
         }
-        rc
+        sys::CHANNEL_RC_OK
     })
 }
 
-unsafe extern "C" fn stop(_loc: *mut sys::LocationClientContext) -> u32 {
-    sys::CHANNEL_RC_OK
+/// The channel closes.
+unsafe extern "C" fn stop(loc: *mut sys::LocationClientContext) -> u32 {
+    guard(sys::CHANNEL_RC_OK, || {
+        let ctx = (*loc).custom as *mut sys::rdpContext;
+        if !ctx.is_null() {
+            state(ctx).location.set(None);
+        }
+        sys::CHANNEL_RC_OK
+    })
 }
 
 /// Within the ranges MS-RDPELOC allows (the altitude is a FOUR_BYTE_SIGNED_INTEGER).
@@ -65,5 +111,11 @@ mod tests {
         assert!(!valid(&p(0.0, -181.0, 0)));
         assert!(!valid(&p(0.0, 0.0, i32::MAX)));
         assert!(!valid(&p(f64::NAN, 0.0, 0)));
+    }
+
+    #[test]
+    fn nothing_is_sent_on_a_closed_channel() {
+        // No channel (never opened, or stopped): returns without touching anything.
+        Channel::default().send(crate::Position { latitude: 1.0, longitude: 2.0, altitude: 3 }, 0x20000);
     }
 }

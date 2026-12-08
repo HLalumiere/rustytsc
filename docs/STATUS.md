@@ -351,7 +351,8 @@ Two logged sessions, WSLg, music and video with sound: one on the GPU pipeline, 
 
 ## M4 location (2026-12-08)
 - FreeRDP's location channel sends nothing by itself: the client must hook `LocationStart` and send positions. `crates/freerdp/src/location.rs` does that when the server opens `Microsoft::Windows::RDS::Location`, sending the handler's position as the base location (latitude, longitude, altitude). `--location=LAT,LON[,ALT]` gives that position and turns location redirection on; with redirection on and no position, the log says the remote asked and nothing was sent.
-- Live (L4, 2026-12-08): the Windows 11 host opened the channel (protocol version 2.0) and the position went out. Not yet confirmed on the remote: there, location services are off and greyed out with none of the location group policies set.
+- Order: FreeRDP calls `LocationStart` before it sends its "client ready" PDU, so a position sent from inside it reached the server too early. It now goes out 200 ms after `LocationStart` returns, from a short thread, under a lock that the channel's stop clears.
+- Live (L4, 2026-12-08): the Windows 11 host opened the channel (protocol version 2.0) and the position went out after the handshake. Not confirmed on the remote: that host is managed, and "Location services" stays off and greyed out ("Some of these settings are managed by your organization") even after setting `ConsentStore\location` to Allow, so Windows denies location to every app there (GeoCoordinateWatcher: Permission Denied, Status NoData). Needs a host where location services can be turned on.
 - Not done: a position from the system (GeoClue on Linux), and updates while the session runs.
 
 ## M4 rich clipboard (2026-11-30)

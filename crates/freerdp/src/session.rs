@@ -277,6 +277,8 @@ pub(crate) struct State {
     disconnect_requested: Arc<AtomicBool>,
     /// Dynamic resolution (Display Control channel).
     pub(crate) display: crate::display::Display,
+    /// Location redirection (its channel while it runs).
+    pub(crate) location: Arc<crate::location::Channel>,
     /// Connection statistics (shared with the handle).
     pub(crate) stats: Arc<crate::stats::Counters>,
     /// Our graphics pipeline's batching state (when the handler asks for it).
@@ -345,6 +347,7 @@ fn run(settings: Settings, handler: Box<dyn Handler>, rx: Receiver<Command>, sha
         rail: crate::rail::Channel::new(),
         disconnect_requested: shared.stop.clone(),
         display: crate::display::Display::new(shared.wake.0),
+        location: Default::default(),
         gfx: crate::gfx::new_pipeline(),
         gfx_acks: Mutex::new(Default::default()),
         stats: shared.stats.clone(),
