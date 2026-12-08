@@ -20,7 +20,7 @@ Status: **built** (2026-11-30): `crates/livetest` (generator, runner, sanitiser)
 | Generator | `crates/livetest` (a small Rust binary using `rdpfile`) | Writes `local/livetest/<id>.rdp` for every case from scratch: the host you typed, the monitor choice, and the case's own keys. mstsc's format (UTF-16LE, BOM, CRLF), except cases that test other encodings. Generated files stay in `local/` (ignored), because they carry your host |
 | Capability probe | `rustytsc-session --capabilities` (new) | Prints what this machine offers, one `name: yes/no (reason)` line each (see below), without connecting |
 | Runner | `tests/live/run.sh [all \| area \| ids…]` | Interactive, in a Terminal tab: host and credentials, probe, monitor choice, generation, then each case in turn |
-| Results | `local/livetest/` (full, with logs), plus a sanitised `docs/live-results/<YYYY-MM-DD_HHMMSS>.md` / `.json` that is committed, and a results artifact | Per case: pass, fail or skipped (with the reason), automatic checks, your note, duration; see "Results" below |
+| Results | `local/livetest/` (full, with logs), plus a sanitised `docs/live-results/<YYYY-MM-DD_HHMMSS>.md` / `.json` that is committed | Per case: pass, fail or skipped (with the reason), automatic checks, your note, duration; see "Results" below |
 
 ### Host and credentials: typed once, never seen by Claude
 - **The runner asks** in the Terminal tab:
@@ -66,13 +66,6 @@ After the probe, the runner runs `rustytsc-session /l` and shows the list (id, s
 
   The sanitiser removes the host, port, gateway, domain and username (and the host's DNS name and IP addresses) from every field, including your notes and any log excerpt. It fails the write rather than commit something it can't clean. A unit test feeds it a results file seeded with those values.
 - Claude commits and pushes the sanitised files after each full run.
-- **Artifact:** a "Live test results" page, created on the first full run from the Dashboard artifact type. It shows:
-  - every run by date, with its pass, fail and skip counts;
-  - a per-area matrix of the latest run;
-  - each case's history across runs;
-  - skip reasons, and notes on failures.
-
-  Its data is the sanitised results only, written by Claude after each run (runs and cases collections in the artifact's database). Its link goes in `docs/LIVE-TESTS.md` and in my notes.
 
 ### Groups
 A `[[session]]` in the catalogue holds one setup (keys, switches, environment, credentials, build) and lists its cases in run order; those cases name no setup of their own. Every other case is a group of one. The runner runs a group where its first case appears in the file. The eight shared sessions:
@@ -122,7 +115,6 @@ You can stop and resume (`run.sh --resume`), or rerun the failures only (`run.sh
 4. When it finishes:
    - read the local results, and commit and push the sanitised `docs/live-results/<YYYY-MM-DD_HHMMSS>` (local time) files;
    - summarise passes, failures and skips with their reasons, with log excerpts for the failures;
-   - update the results artifact, [rustytsc Live Tests](https://claude.ai/artifact/XwZLzX8HocWcmeC6AMbrbc): run `livetest export local/live-cases.json`, upload that file as an asset, and point `datasets/cases` at its new `/_blob/` URL with a new `updated`;
    - update `docs/STATUS.md` ("Live test <date and time>");
    - offer to open issues for the failures.
 
@@ -262,7 +254,7 @@ You can stop and resume (`run.sh --resume`), or rerun the failures only (`run.sh
 2. **Capability probe:** `rustytsc-session --capabilities`. Bind the globals, try EGL and each decoder, check for WSL, print one line per capability; no connection. Unit test the output format.
 3. **Catalogue and generator:** `tests/live/cases.toml` and `crates/livetest`, which takes the host, gateway and chosen monitors, writes every case file, and prints each case's `requires` for the runner. Unit test: every case generates a file that `rdpfile` parses back with its keys.
 4. **Runner:** `tests/live/run.sh`. It handles the prompts, the probe, the monitor choice, generation, launching, log capture, automatic checks, skips with reasons, verdicts, results, and `--resume`, `--failed` and `--force`.
-5. **Sanitiser and results artifact:** the sanitised writer with its unit test, and the results artifact's layout (created on the first full run).
+5. **Sanitiser:** the sanitised writer with its unit test.
 6. **Claude's procedure:** a short section here, plus a note in my project memory, so "full live test" always runs the same way.
 7. **Dry run** with a few cases (A1, C2 with one monitor chosen to check the skip, D2, E6 to check the WSLg skip, F1), then the full run.
 
@@ -282,7 +274,6 @@ You can stop and resume (`run.sh --resume`), or rerun the failures only (`run.sh
    - read `docs/live-results/<stamp>.md` (sanitised) and, for failures, `local/livetest/logs/<id>.log` (the case's part of the log) or `logs/session-<group>.log` (the whole connection);
    - summarise passes, failures and skips with their reasons;
    - check the sanitised files hold no host or account (`grep` for what the logs show), then commit and push them;
-   - update the results artifact, [rustytsc Live Tests](https://claude.ai/artifact/XwZLzX8HocWcmeC6AMbrbc): run `livetest export local/live-cases.json`, upload that file as an asset, and point `datasets/cases` at its new `/_blob/` URL with a new `updated`;
    - update `docs/STATUS.md` ("Live test <date and time>");
    - offer issues for the failures.
 5. Interrupted: `bash tests/live/run.sh --resume` continues with the verdicts so far (it asks for the host and credentials again).

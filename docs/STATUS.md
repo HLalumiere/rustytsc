@@ -248,7 +248,7 @@ Reviewed every change since the M1 review (stats hook, Display Control, system-F
   - `Microsoft::Windows::RDS::CoreInput`.
 
 ## Live test suite
-- Built (2026-11-30), see `docs/LIVE-TESTS.md`. First dry run 2026-11-30 11:25 (local time): 4 passed, 1 skipped (E6, no pointer lock on WSLg). Results page: [rustytsc Live Tests](https://claude.ai/artifact/XwZLzX8HocWcmeC6AMbrbc).
+- Built (2026-11-30), see `docs/LIVE-TESTS.md`. First dry run 2026-11-30 11:25 (local time): 4 passed, 1 skipped (E6, no pointer lock on WSLg).
 - Groups and test panel (2026-11-30): the 64 cases run in 26 groups, one connection each ([LIVE-TEST-GROUPS.md](LIVE-TEST-GROUPS.md)); 20 are judged from the log alone; the rest show in a panel inside the session window (Done, then Pass / Fail / Skip / Retry). Live test 2026-11-30 22:11 (local time), the multimon group on WSLg with two monitors: C2 and C5 passed through the panel, including across the window replacement on leaving and re-entering fullscreen; C6 (hotplug) skipped.
 - Full live test 2026-11-30 22:57 (local time), WSLg, two monitors, commit 7a2b927: 44 passed, 9 failed, 11 skipped. Found and fixed during the run:
   - the automatic cases waited for FreeRDP's "Logon Info", which `main`'s WLOG_FILTER turned off; they now wait for the session's own sign-in line;
