@@ -17,7 +17,8 @@ use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplev
 use smithay_client_toolkit::seat::pointer::{CursorIcon, PointerEvent, PointerEventKind, BTN_LEFT};
 use smithay_client_toolkit::shell::xdg::window::{Window, WindowConfigure, WindowDecorations};
 use smithay_client_toolkit::shell::WaylandSurface;
-use wayland_client::protocol::{wl_subsurface::WlSubsurface, wl_surface::WlSurface};
+use smithay_client_toolkit::shm::slot::SlotPool;
+use wayland_client::protocol::{wl_shm, wl_subsurface::WlSubsurface, wl_surface::WlSurface};
 use wayland_client::QueueHandle;
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 
@@ -55,6 +56,9 @@ pub(crate) struct Remote {
     margins: Option<(i16, i16, i16, i16)>,
     /// Its Wayland window, while shown.
     local: Option<Local>,
+    /// Popups: the size it was last drawn at (a menu opening again shows what it held
+    /// then, before the server draws anew).
+    drawn_size: Option<(u32, u32)>,
 }
 
 impl Remote {
@@ -170,6 +174,9 @@ pub(crate) struct Local {
     /// shown before would show at the parent's corner, over its title bar, and take
     /// the pointer there).
     placed: bool,
+    /// Popups: the graphics frame count when it opened, and when (see POPUP_FIRST_WAIT).
+    opened_in: u64,
+    opened_at: std::time::Instant,
     /// Maximized as the compositor last said.
     maximized: bool,
 }
@@ -212,6 +219,20 @@ const DEACTIVATE_AFTER: Duration = Duration::from_millis(100);
 /// logged off; and how long the server then has to end the connection.
 const LOGOFF_AFTER: Duration = Duration::from_secs(2);
 const LOGOFF_WAIT: Duration = Duration::from_secs(15);
+/// WSLg menus: how long after a menu's first frame a throwaway surface is made under its
+/// window, and how long that surface lives. WSLg makes each menu its own Windows window,
+/// created under its parent, and tells Windows which window is active (the top one,
+/// which Windows then raises) only when a window comes or goes or draws its first frame.
+/// The one sent as a menu opens can arrive before Windows shows the menu, which then
+/// stays hidden under its window. A surface coming and going makes WSLg send it again,
+/// twice; Windows takes 20 to 170 ms to show a menu.
+const NUDGE_AFTER: Duration = Duration::from_millis(80);
+const NUDGE_HOLD: Duration = Duration::from_millis(170);
+/// A menu opening shows first what its window held from the last time it showed. At the
+/// size it showed at then, that is its picture; at another (Notepad's Edit menu opens
+/// taller, then shrinks), a light band along its bottom: it waits for the server to draw
+/// into it, at most this long.
+const POPUP_FIRST_WAIT: Duration = Duration::from_millis(150);
 
 /// The xdg edge for a `RAIL_WMSZ_*` resize kind (none for a move or an unknown kind).
 fn resize_edge(kind: u16) -> Option<ResizeEdge> {
@@ -310,6 +331,17 @@ fn popup_crop(at: (i32, i32), size: (u32, u32), parent: (u32, u32)) -> (u32, u32
     (l, t, r, b)
 }
 
+/// The order to draw (commit) windows in, from (id, is a popup) and the server's z-order
+/// (top first): toplevels, then popups, each from the bottom up (windows the z-order
+/// doesn't list first). A menu is placed with its window's commit, so it draws after it.
+/// (Menus hidden under their window on WSLg are another matter: see NUDGE_AFTER.)
+fn draw_order(shown: &[(u32, bool)], z_order: &[u32]) -> Vec<u32> {
+    let rank = |id: u32| z_order.iter().position(|&z| z == id).unwrap_or(usize::MAX);
+    let mut ids = shown.to_vec();
+    ids.sort_by_key(|&(id, popup)| (popup, std::cmp::Reverse(rank(id)), id));
+    ids.into_iter().map(|(id, _)| id).collect()
+}
+
 /// The rectangle to send for a window of `size` placed at `at`, with its invisible
 /// borders (when known), its size cut to the screen `area` it may cover.
 fn placed(at: (i32, i32), margins: Option<(i16, i16, i16, i16)>, size: (u32, u32), area: (i32, i32, i32, i32)) -> (i16, i16, i16, i16) {
@@ -354,6 +386,8 @@ pub(crate) struct Rail {
     shown_once: bool,
     /// The last window closed and the session is being logged off.
     logging_off: bool,
+    /// The server's windows, top first (its last z-order).
+    z_order: Vec<u32>,
     /// The window edge band under the pointer: window and resize kind.
     edge: Option<(u32, u16)>,
     /// The remote desktop's extent (left, top, right, bottom), when it covers several
@@ -399,6 +433,12 @@ impl Rail {
     /// corner: input points are window points minus this.
     fn origin(&self) -> (i32, i32) {
         self.bounds.map_or((0, 0), |b| (b.0, b.1))
+    }
+
+    /// The order to draw our windows in (see [`draw_order`]).
+    fn draw_order(&self) -> Vec<u32> {
+        let shown: Vec<(u32, bool)> = self.windows.iter().filter_map(|(k, r)| r.local.as_ref().map(|l| (*k, matches!(l.role, Role::Popup { .. })))).collect();
+        draw_order(&shown, &self.z_order)
     }
 
     /// How many toplevels are on screen (minimized ones included): drawn at least once.
@@ -528,8 +568,13 @@ impl App {
                     rail.focused = None;
                 }
             }
-            RailEvent::Desktop { active: Some(a), .. } => {
-                rail.server_active = (a != u32::MAX).then_some(a);
+            RailEvent::Desktop { active, z_order } => {
+                if let Some(a) = active {
+                    rail.server_active = (a != u32::MAX).then_some(a);
+                }
+                if let Some(z) = z_order {
+                    rail.z_order = z;
+                }
             }
             RailEvent::MinMax { id, min, max } => {
                 if let Some(r) = rail.windows.get_mut(&id) {
@@ -810,7 +855,8 @@ impl App {
     fn rail_sync(&mut self, id: u32, qh: &QueueHandle<Self>) {
         {
             let desk = { let d = self.shared.desktop(); (d.width, d.height) };
-            let Self { rail, compositor, xdg_shell, subcompositor, viewporter, title: app_title, .. } = self;
+            let frames_run = self.gpu.as_ref().map_or(0, |g| g.frames_run());
+            let Self { rail, compositor, xdg_shell, subcompositor, viewporter, title: app_title, loop_handle, .. } = self;
             let Some(rail) = rail.as_mut() else { return };
             let screen = rail.screen.unwrap_or(desk);
             let Some(r) = rail.windows.get(&id) else { return };
@@ -830,7 +876,23 @@ impl App {
                 }
             };
             let any_top = rail.windows.keys().copied().find_map(top);
-            let parent = top(owner).or_else(|| rail.focused.and_then(top)).or(any_top);
+            let (parent, why) = match top(owner) {
+                Some(t) => (Some(t), "its owner"),
+                None => match rail.focused.and_then(top) {
+                    Some(t) => (Some(t), "the focused window"),
+                    None => (any_top, "any window"),
+                },
+            };
+            // Which toplevel a new popup goes on, and why: on WSLg it shows only above that
+            // one (its Windows window is owned by it).
+            let new_popup = is_popup && r.local.is_none() && visible;
+            let parent_log = (new_popup && crate::flags::debug("rail")).then(|| {
+                let tops: Vec<u32> = rail.windows.iter().filter(|(_, w)| matches!(w.local, Some(Local { role: Role::Toplevel(_), .. }))).map(|(k, _)| *k).collect();
+                format!("popup {id} (owner {owner}) goes on {:?}, by {why}; focused {:?}, server active {:?}, toplevels {tops:?}", parent.as_ref().map(|p| p.0), rail.focused, rail.server_active)
+            });
+            if let Some(line) = parent_log {
+                rail_log!("{line}");
+            }
             let popup = is_popup && parent.is_some() && subcompositor.is_some();
             let parent_at = parent.as_ref().map(|(k, o, _, ps)| (*k, *o, *ps));
             let entry = rail.windows.get_mut(&id).expect("present");
@@ -878,7 +940,16 @@ impl App {
                     });
                     let configured = matches!(role, Role::Popup { .. });
                     let placed = configured;
-                    entry.local = Some(Local { gl: None, viewport, role, size, configured, frame_pending: false, dirty: true, resize: None, anchor: (false, false), awaiting_size: false, sent: None, sent_at: None, sent_size: None, show: 0, place_tries: 0, shown: size, unmaximizing: false, maximizing: false, maximized: false, mapped: false, crop: (0, 0, 0, 0), shown_crop: (0, 0, 0, 0), placed });
+                    if configured {
+                        // Drawn by then even if the server draws nothing new into it.
+                        let timer = Timer::from_duration(POPUP_FIRST_WAIT);
+                        let _ = loop_handle.insert_source(timer, |_, _, app: &mut App| {
+                            app.rail_present(&app.qh.clone());
+                            TimeoutAction::Drop
+                        });
+                    }
+                    let opened_in = frames_run;
+                    entry.local = Some(Local { gl: None, viewport, role, size, configured, frame_pending: false, dirty: true, resize: None, anchor: (false, false), awaiting_size: false, sent: None, sent_at: None, sent_size: None, show: 0, place_tries: 0, shown: size, unmaximizing: false, maximizing: false, maximized: false, mapped: false, crop: (0, 0, 0, 0), shown_crop: (0, 0, 0, 0), placed, opened_in, opened_at: std::time::Instant::now() });
                     rail.shown_once = true;
                 }
                 Some(l) => {
@@ -971,8 +1042,23 @@ impl App {
         let mut recommit = Vec::new();
         // Toplevels drawn (committed) here: their placed popups can draw now.
         let mut committed = Vec::new();
-        for (id, r) in rail.windows.iter_mut() {
+        // Popups that drew their first frame here (WSLg: see NUDGE_AFTER).
+        let mut first_frames = Vec::new();
+        // Bottom up, menus after their window (see `draw_order`).
+        for id in rail.draw_order() {
+            let id = &id;
+            let Some(r) = rail.windows.get_mut(id) else { continue };
             let Some(l) = r.local.as_mut() else { continue };
+            if let Role::Popup { parent, .. } = &l.role {
+                if committed.contains(parent) {
+                    // Its window just committed: placed now, and drawn again after it,
+                    // to stay on top.
+                    l.placed = false;
+                    if l.mapped {
+                        l.dirty = true;
+                    }
+                }
+            }
             // Nothing to draw before the server maps a surface to it; a frame callback
             // asked for then would never come. Except a minimized toplevel, which gets no
             // surface until restored: it maps blank, to be in the taskbar (from where it
@@ -980,6 +1066,14 @@ impl App {
             let has_picture = g.has_window(u64::from(*id));
             let blank = !has_picture && !l.mapped && r.show == SW_MINIMIZE && matches!(l.role, Role::Toplevel(_));
             if !l.configured || l.frame_pending || !l.dirty || !(has_picture || blank) {
+                continue;
+            }
+            // A menu opening at another size than it was last drawn at waits for a picture
+            // drawn since it opened.
+            if !l.mapped && matches!(l.role, Role::Popup { .. }) && r.drawn_size != Some(l.size) && !g.painted_since(u64::from(*id), l.opened_in) && l.opened_at.elapsed() < POPUP_FIRST_WAIT {
+                if crate::flags::debug("rail") {
+                    rail_log!("popup {id} holds its last picture back");
+                }
                 continue;
             }
             if let (Role::Popup { parent, .. }, true) = (&l.role, l.placed) {
@@ -1055,6 +1149,12 @@ impl App {
                             w.set_minimized();
                         }
                     }
+                    if matches!(l.role, Role::Popup { .. }) {
+                        if !l.mapped {
+                            first_frames.push(*id);
+                        }
+                        r.drawn_size = Some(l.size);
+                    }
                     l.mapped = true;
                     if matches!(l.role, Role::Toplevel(_)) {
                         committed.push(*id);
@@ -1097,9 +1197,68 @@ impl App {
                 }
             }
         }
+        if !first_frames.is_empty() && super::caps::is_wsl() {
+            for id in first_frames {
+                let timer = Timer::from_duration(NUDGE_AFTER);
+                let _ = self.loop_handle.insert_source(timer, move |_, _, app: &mut App| {
+                    app.rail_nudge(id);
+                    TimeoutAction::Drop
+                });
+            }
+        }
         if again {
             self.rail_present(qh);
         }
+    }
+
+    /// WSLg: popup `id` showed its first frame a moment ago. A 1x1 transparent
+    /// surface goes under its window (placed with the window's next commit) and away
+    /// again after NUDGE_HOLD; see NUDGE_AFTER.
+    fn rail_nudge(&mut self, id: u32) {
+        let qh = self.qh.clone();
+        let Some(rail) = self.rail.as_mut() else { return };
+        let Some(Local { role: Role::Popup { parent, .. }, mapped: true, .. }) = rail.windows.get(&id).and_then(|r| r.local.as_ref()) else { return };
+        let parent = *parent;
+        let Some(pl) = rail.windows.get_mut(&parent).and_then(|r| r.local.as_mut()) else { return };
+        let Some(sc) = self.subcompositor.as_ref() else { return };
+        let parent_surface = pl.surface().clone();
+        let mut pool = match SlotPool::new(4, &self.shm) {
+            Ok(p) => p,
+            Err(e) => return eprintln!("remoteapp: nudge buffer failed ({e})"),
+        };
+        let (buffer, canvas) = match pool.create_buffer(1, 1, 4, wl_shm::Format::Argb8888) {
+            Ok(b) => b,
+            Err(e) => return eprintln!("remoteapp: nudge buffer failed ({e})"),
+        };
+        canvas.fill(0);
+        let (sub, surface) = sc.create_subsurface(parent_surface.clone(), &qh);
+        // Synchronized: shown with the window's next commit, already placed under it.
+        // (desync, it could show before the placement applies, on top: the active one.)
+        sub.place_below(&parent_surface);
+        if buffer.attach_to(&surface).is_err() {
+            sub.destroy();
+            surface.destroy();
+            return;
+        }
+        surface.damage_buffer(0, 0, 1, 1);
+        surface.commit();
+        // That commit: the window drawn again now.
+        pl.dirty = true;
+        if crate::flags::debug("rail") {
+            rail_log!("popup {id}: nudge surface made under {parent}");
+        }
+        self.rail_present(&qh);
+        let timer = Timer::from_duration(NUDGE_HOLD);
+        let mut keep = Some((buffer, pool));
+        let _ = self.loop_handle.insert_source(timer, move |_, _, _: &mut App| {
+            sub.destroy();
+            surface.destroy();
+            keep.take();
+            if crate::flags::debug("rail") {
+                rail_log!("popup {id}: nudge surface gone");
+            }
+            TimeoutAction::Drop
+        });
     }
 
     /// A frame callback for one of our windows, or the first configure of a toplevel.
@@ -1332,14 +1491,26 @@ impl App {
     /// window is active, as mstsc does.
     pub(super) fn rail_focus(&mut self, surface: Option<&WlSurface>) {
         let Some(rail) = self.rail.as_mut() else { return };
+        // A click on a menu gives the keyboard to the menu's surface (WSLg): that is its
+        // window's focus still.
         let id = surface.and_then(|s| {
-            rail.windows.iter().find(|(_, r)| matches!(&r.local, Some(l) if l.surface() == s && matches!(l.role, Role::Toplevel(_)))).map(|(k, _)| *k)
+            rail.windows.iter().find_map(|(k, r)| match &r.local {
+                Some(l) if l.surface() == s => Some(match l.role {
+                    Role::Toplevel(_) => *k,
+                    Role::Popup { parent, .. } => parent,
+                }),
+                _ => None,
+            })
         });
         if id == rail.focused {
             return;
         }
         let old = std::mem::replace(&mut rail.focused, id);
         match (old, id) {
+            // Back (from one of its menus, say) to the window the server has active: an
+            // activate now would close its menus, and the click that brought it here with
+            // them.
+            (_, Some(n)) if rail.server_active == Some(n) && rail.windows.get(&n).is_none_or(|r| r.show != SW_MINIMIZE) => {}
             (_, Some(n)) => {
                 rail.server_active = Some(n);
                 // Brought back from the taskbar: restored remotely too.
@@ -1400,6 +1571,17 @@ mod tests {
         assert_eq!(popup_crop((1150, 600), (100, 100), (1200, 672)), (0, 0, 50, 28));
         // Entirely outside: shown whole rather than not at all.
         assert_eq!(popup_crop((-200, 0), (100, 100), (1200, 672)), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn windows_draw_bottom_up_and_menus_last() {
+        // Server z-order, top first: menu 7, window 1, menu 9, window 2.
+        let z = [7, 1, 9, 2];
+        let shown = [(1, false), (7, true), (2, false), (9, true), (5, false)];
+        // Unlisted window 5 first, then windows bottom up, then menus bottom up.
+        assert_eq!(draw_order(&shown, &z), vec![5, 2, 1, 9, 7]);
+        // No z-order yet: windows, then menus, by id.
+        assert_eq!(draw_order(&shown, &[]), vec![1, 2, 5, 7, 9]);
     }
 
     #[test]

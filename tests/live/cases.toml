@@ -909,6 +909,15 @@ forbid_log = ["signed in to the remote computer"]
 # --- K. RemoteApp ---------------------------------------------------------------------
 
 [[case]]
+id = "K2"
+area = "remoteapp"
+title = "Menus show when clicked"
+args = ["--app=notepad"]
+terminal = true
+steps = "In Notepad, click File, Edit and View on the menu bar, several times each, keeping the pointer on the menu bar; close each menu with Esc. Open View > Zoom and click into the submenu. Then close Notepad with its × (don't save anything)."
+pass = "Every menu shows at once, above Notepad, without a white band along its bottom; the submenu stays open when clicked."
+
+[[case]]
 id = "K1"
 area = "remoteapp"
 title = "Closing the last window logs off"

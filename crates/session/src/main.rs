@@ -239,6 +239,9 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
         // monitor each), so remote windows can go wherever local ones can. Each still
         // shows in a window of its own.
         if flags::debug("rail") {
+            // The wall clock at 0.000, to line this log up with others (in ms since 1970).
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+            rail_log!("clock: 0.000 is {:.0} ms since 1970", (now - flags::elapsed()) * 1000.0);
             rail_log!("local screens:\n{}", outputs::listing(&app.outputs()).trim_end());
         }
         match app::multi::build_plan(app.outputs(), false, &cfg.display.selected_monitors) {

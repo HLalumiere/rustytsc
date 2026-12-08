@@ -254,6 +254,7 @@ You can stop and resume (`run.sh --resume`), or rerun the failures only (`run.sh
 ### K. RemoteApp
 | Id | Setup | You do | Pass when | Auto | Requires |
 |---|---|---|---|---|---|
+| K2 menus show when clicked | `--app=notepad` (terminal) | Click File, Edit and View several times each (pointer on the menu bar), Esc between; click into View > Zoom; close Notepad | Every menu shows at once above Notepad, with no white band at its bottom; the submenu stays open when clicked | | |
 | K1 last window logs off | `--app=notepad` (terminal) | Close Notepad with its × | About 2 s later the client logs the remote session off and exits; nothing else shows meanwhile | `the last window closed; logging off the remote session`, `The remote session was logged off.`; never `the server didn't log off` | |
 
 ## Build steps (once approved)

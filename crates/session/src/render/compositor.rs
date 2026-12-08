@@ -28,6 +28,8 @@ struct Surface {
     /// has drawn into it since it was created.
     mapped_at: u64,
     painted: bool,
+    /// The graphics frame that last drew into it (see `Compositor::frames`).
+    painted_in: u64,
     /// ARGB: its alpha counts (else it is opaque, whatever the bytes say).
     alpha: bool,
 }
@@ -137,6 +139,8 @@ pub struct Compositor {
     temp: Option<(glow::Texture, (u32, u32))>,
     /// Counts window mappings, to order them.
     mappings: u64,
+    /// Counts graphics frames run.
+    frames: u64,
 }
 
 /// A texture of `w`×`h` RGBA8, filled with `fill` (BGRA bytes as stored).
@@ -157,7 +161,7 @@ unsafe fn texture(gl: &glow::Context, w: u32, h: u32) -> Result<glow::Texture, S
 
 impl Compositor {
     pub(super) unsafe fn new(gl: &glow::Context) -> Result<Self, String> {
-        Ok(Self { surfaces: HashMap::new(), cache: HashMap::new(), read: gl.create_framebuffer()?, draw: gl.create_framebuffer()?, temp: None, yuv: None, alpha: None, mappings: 0 })
+        Ok(Self { surfaces: HashMap::new(), cache: HashMap::new(), read: gl.create_framebuffer()?, draw: gl.create_framebuffer()?, temp: None, yuv: None, alpha: None, mappings: 0, frames: 0 })
     }
 
     /// Free every GL object.
@@ -326,6 +330,17 @@ impl Gpu {
         Some((s.tex, s.size, s.alpha))
     }
 
+    /// The number of graphics frames run so far (for [`painted_since`](Self::painted_since)).
+    pub fn frames_run(&self) -> u64 {
+        self.compositor.as_ref().map_or(0, |c| c.frames)
+    }
+
+    /// RemoteApp: whether the server drew into a surface of window `window` in a
+    /// graphics frame after frame number `frame`.
+    pub fn painted_since(&self, window: u64, frame: u64) -> bool {
+        self.compositor.as_ref().is_some_and(|c| c.surfaces.values().any(|s| s.window == Some(window) && s.painted_in > frame))
+    }
+
     /// RemoteApp: whether remote window `window` (of `size`) is pure black, judged at
     /// its middle and four points around it. Windows fills a menu's surface black from
     /// its cache each time the menu opens, its picture coming a frame later.
@@ -368,6 +383,8 @@ impl Gpu {
         }
         let c = self.compositor.as_mut().expect("just set");
         let mut desktop_damage = Vec::new();
+        c.frames += 1;
+        let this_frame = c.frames;
         unsafe {
             for op in &frame.ops {
                 // A surface drawn into: a window's newer surface shows from then on.
@@ -378,6 +395,7 @@ impl Gpu {
                 };
                 if let Some(s) = written.and_then(|id| c.surfaces.get_mut(&id)) {
                     s.painted = true;
+                    s.painted_in = this_frame;
                 }
                 match op {
                     GfxOp::Reset { width, height } => {
@@ -398,7 +416,7 @@ impl Gpu {
                     GfxOp::Create { id, width, height, alpha } => {
                         let tex = texture(gl, *width, *height)?;
                         c.clear(gl, tex, [0xFF; 4]);
-                        if let Some(old) = c.surfaces.insert(*id, Surface { tex, size: (*width, *height), map: None, damage: Vec::new(), window: None, mapped_at: 0, painted: false, alpha: *alpha }) {
+                        if let Some(old) = c.surfaces.insert(*id, Surface { tex, size: (*width, *height), map: None, damage: Vec::new(), window: None, mapped_at: 0, painted: false, painted_in: 0, alpha: *alpha }) {
                             gl.delete_texture(old.tex);
                         }
                     }

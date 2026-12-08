@@ -1,6 +1,6 @@
 # Live test groups
 
-The full live test in run order: 45 groups, one connection each. Only the cases that need you are listed. The other 36 are **automatic**: the runner decides them from the session log, asks no verdict, and closes the session itself when one is a group's last. Each group's setup is in [`tests/live/cases.toml`](../tests/live/cases.toml), and [LIVE-TESTS.md](LIVE-TESTS.md) has the design and the catalogue by area. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
+The full live test in run order: 46 groups, one connection each. Only the cases that need you are listed. The other 36 are **automatic**: the runner decides them from the session log, asks no verdict, and closes the session itself when one is a group's last. Each group's setup is in [`tests/live/cases.toml`](../tests/live/cases.toml), and [LIVE-TESTS.md](LIVE-TESTS.md) has the design and the catalogue by area. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
 
 ## How a group runs
 - The runner prints `=== Group N/45: <id> ... ===` and connects once. The session's own output goes to its log, not the terminal; only the certificate question and sign-in prompts show there.
@@ -10,7 +10,7 @@ The full live test in run order: 45 groups, one connection each. Only the cases 
   3. as the group's last case, the runner then closes the session itself.
 
   Ctrl+Alt+F11 moves the panel to the bottom right, hides it, and brings it back. The terminal still works too: Enter for Done, `p`, `f`, `s` or `r` for the verdict, and a note when you type the verdict there (Enter for none).
-- **In the terminal only** (*terminal* below): A13, A14, B6 and K1, which test how the session closes, and C1, which has no window. Do the steps, close the session as they say, and give the verdict in the terminal.
+- **In the terminal only** (*terminal* below): A13, A14, B6, K2 and K1, which test how the session closes (K2: a RemoteApp session, which has no test panel), and C1, which has no window. Do the steps, close the session as they say, and give the verdict in the terminal.
 - **Automatic cases** print one line with their verdict. Nothing to do, except A2 and A3, which ask you to sign in, and A18 and A19, which ask you about the file in the terminal.
 - **Retry** repeats the case in the same session, or reconnects if it had ended. Anything typed in the terminal before a question shows is ignored.
 - If a session ends before its last case, the runner prints how it ended and its last log lines, fails that case's "session still open" check, and reconnects for the rest.
@@ -191,5 +191,8 @@ Automatic, but unlock the keyring when it asks. After A25, lock the keyring just
 ## 44. `A28`: --forget
 Automatic. No session opens; it removes what A25 saved.
 
-## 45. `K1`: closing the last RemoteApp window logs off
+## 45. `K2`: RemoteApp menus show when clicked
+*Terminal.* Notepad opens as a RemoteApp window. Click File, Edit and View on its menu bar, several times each, keeping the pointer on the menu bar (a menu used to show only once the pointer passed over it), and close each with Esc. Open View > Zoom and click into the submenu. Then close Notepad with its × and don't save. ✔ Every menu shows at once, above Notepad, with no white band along its bottom, and the submenu stays open when clicked.
+
+## 46. `K1`: closing the last RemoteApp window logs off
 *Terminal.* Notepad opens as a RemoteApp window. Close it with its × and don't save. ✔ About 2 s later the client logs the remote session off and exits by itself, and no other window shows in the meantime.
