@@ -1028,9 +1028,10 @@ title = "One USB device by its ID"
 requires = ["usb-device"]
 rdp = { "usbdevicestoredirect" = "s:{usb_device}" }
 args = ["/w:1600", "/h:900", "--allow=usb"]
-steps = "Your user needs write access to the device (on Linux, /dev/bus/usb/...: a udev rule; see LIVE-TESTS.md). On the remote, open Device Manager: the device shows, redirected over RemoteFX USB. Locally it's gone from Linux while the session runs (a camera: no /dev/video0)."
+steps = "Your user needs write access to the device (on Linux, /dev/bus/usb/...: a udev rule; see LIVE-TESTS.md), and the host must allow USB redirection (its policy \"Do not allow supported Plug and Play device redirection\" set to Disabled; Windows blocks it by default). On the remote, open Device Manager: the device shows, redirected over RemoteFX USB. Locally it's gone from Linux while the session runs (a camera: no /dev/video0)."
 pass = "The device shows on the remote and works there; it comes back locally after the session."
 require_log = ["usb: sharing "]
 forbid_log = ["usb: can't open"]
 # FreeRDP also opens the root hub, only to read a port's status; root's by default, and optional.
-allow_errors = ["udev_get_hub_handle"]
+# A device may stall a control request it doesn't support (LIBUSB_ERROR_PIPE), as USB allows.
+allow_errors = ["udev_get_hub_handle", "LIBUSB_ERROR_PIPE"]

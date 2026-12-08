@@ -243,6 +243,8 @@ You can stop and resume (`run.sh --resume`), or rerun the failures only (`run.sh
 
 **USB devices need write access:** libusb opens `/dev/bus/usb/BBB/DDD`, which is root's by default. A udev rule gives it to your group, for example for the device `0bda:5856`, in `/etc/udev/rules.d/70-rustytsc-usb.rules`: `SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="0bda", ATTR{idProduct}=="5856", GROUP="plugdev", MODE="0664"`, then `sudo udevadm control --reload && sudo udevadm trigger` (or re-attach the device). The session says `usb: can't open ...` when it lacks access.
 
+**On the host:** Windows blocks USB redirection by default: set the policy "Do not allow supported Plug and Play device redirection" (Remote Desktop Session Host, Device and Resource Redirection) to Disabled, or the server never opens the `URBDRC` channel.
+
 **On WSL:** devices reach Linux through usbipd-win (`usbipd bind --busid X` once as administrator, then `usbipd attach --wsl --busid X`; Windows can't use the device meanwhile). Cameras need `uvcvideo` (`sudo modprobe uvcvideo` if `/dev/video0` doesn't show).
 
 ### H. Files and robustness

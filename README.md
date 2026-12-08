@@ -35,7 +35,7 @@ Early development. **M0 to M3 are done; M4 (redirection) is in progress.**
 | **M1: First pixels** | Wayland window, NLA logon, EGL/GLES rendering (shm fallback), keyboard and mouse, server cursors, text clipboard, certificate and credential prompts, mstsc-style CLI | ✅ Done |
 | **M2: mstsc fullscreen** | One fullscreen surface per monitor, `multimon`/`span`/`selectedmonitors`, HiDPI and fractional scaling, hotplug through DISPLAYCONTROL, shortcut capture, connection bar with statistics overlay, `/l` | ✅ Done (HiDPI and shortcut capture still need a bare-metal check) |
 | **M3: Acceleration** | GPU graphics pipeline, H.264 color conversion and decoding on the GPU, frame pacing, relative mouse | ✅ Done (video CPU 47% → 12%; zero-copy and relative mouse still need bare metal) |
-| **M4: Redirection** | Audio playback and microphone, rich clipboard and file copy, drives, printers, smart cards, USB, cameras, touch and pen | 🚧 In progress (audio, microphone, clipboard, drives and printers done) |
+| **M4: Redirection** | Audio playback and microphone, rich clipboard and file copy, drives, printers, smart cards, USB, cameras, touch and pen | 🚧 In progress (audio, microphone, clipboard, drives, printers, cameras and USB devices done) |
 | **M5: Enterprise** | RD Gateway, Kerberos/KDC proxy, Entra ID (AAD) sign-in, RemoteApp, signed `.rdp` files, libsecret credential storage, auto-reconnect | 🚧 In progress (signed files, auto-reconnect and saved credentials done) |
 | **M6: App and packaging** | GTK4 connection dialog with mstsc's tabs, Save As `.rdp`, Flatpak, deb/rpm, CI | ⏳ Planned |
 
@@ -118,7 +118,7 @@ Everything here was tested live against a Windows 11 host on WSLg, unless it say
 
 ### Planned
 - **Audio:** a native PipeWire output (playback goes through PulseAudio today, which PipeWire desktops also serve), and a choice of audio formats by link speed.
-- **Devices:** smart cards, USB devices, serial ports, cameras and location. Cameras and USB devices: mstsc's settings are now read the Linux way (`*` shares every camera, and the USB devices plugged in now and later, keeping keyboards, mice, sound, storage and cameras local); live: cameras work (on WSL up to about 720p, a USB/IP limit); USB devices pending.
+- **Devices:** smart cards, USB devices, serial ports, cameras and location. Cameras and USB devices: mstsc's settings are now read the Linux way (`*` shares every camera, and the USB devices plugged in now and later, keeping keyboards, mice, sound, storage and cameras local); both work live (cameras on WSL up to about 720p, a USB/IP limit; USB devices need the host to allow them, which Windows doesn't by default).
 - **Touch and pen**, with pressure and tilt.
 - **RD Gateway:** HTTP, WebSocket and RPC, with its own credentials. The `/g:` switch exists but isn't tested yet.
 - **Sign-in:** Kerberos KDC proxy, smart card logon and Entra ID (AAD).
