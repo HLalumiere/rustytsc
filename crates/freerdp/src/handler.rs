@@ -136,6 +136,18 @@ pub struct Position {
     pub altitude: i32,
 }
 
+impl Position {
+    /// Largest altitude either way: MS-RDPELOC sends it as a FOUR_BYTE_SIGNED_INTEGER.
+    pub const MAX_ALTITUDE: i32 = 0x1FFF_FFFF;
+
+    /// Within the ranges MS-RDPELOC allows.
+    pub fn is_valid(&self) -> bool {
+        (-90.0..=90.0).contains(&self.latitude)
+            && (-180.0..=180.0).contains(&self.longitude)
+            && (-Self::MAX_ALTITUDE..=Self::MAX_ALTITUDE).contains(&self.altitude)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rect {
     pub x: i32,

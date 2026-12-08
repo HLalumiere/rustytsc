@@ -174,7 +174,8 @@ impl SettingsRef {
             None => file,
         };
         // Cameras and USB devices as Linux has them; FreeRDP sees neither key.
-        let devices = crate::devices::plan(file, &crate::devices::present_usb());
+        let present = crate::devices::present_usb();
+        let devices = crate::devices::plan(file, &present);
         for note in &devices.notes {
             eprintln!("{note}");
         }
@@ -191,7 +192,7 @@ impl SettingsRef {
         let text = file.canonical_text();
         // FreeRDP refuses an empty file (as when `--set` named only these keys).
         if text.trim().is_empty() {
-            return self.add_devices(&devices);
+            return self.add_devices(&devices, &present);
         }
         unsafe {
             let f = sys::freerdp_client_rdp_file_new();
@@ -205,17 +206,17 @@ impl SettingsRef {
                 return Err(Error::RdpFile);
             }
         }
-        self.add_devices(&devices)
+        self.add_devices(&devices, &present)
     }
 
     /// Add the camera and USB channels a [`devices::plan`](crate::devices::plan) asks for.
-    fn add_devices(&mut self, plan: &crate::devices::DevicePlan) -> Result<(), Error> {
+    fn add_devices(&mut self, plan: &crate::devices::DevicePlan, present: &[crate::devices::UsbDevice]) -> Result<(), Error> {
         let mut channels: Vec<Vec<String>> = Vec::new();
         if plan.cameras {
             channels.push(vec!["rdpecam".into()]);
         }
         if let Some(args) = &plan.usb {
-            if let Some(line) = crate::devices::unwritable(&crate::devices::chosen_addrs(args), &crate::devices::present_usb()) {
+            if let Some(line) = crate::devices::unwritable(&crate::devices::chosen_addrs(args), present) {
                 eprintln!("{line}");
             }
             channels.push(std::iter::once("urbdrc".to_string()).chain(args.iter().cloned()).collect());

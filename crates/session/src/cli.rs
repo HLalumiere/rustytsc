@@ -308,7 +308,7 @@ fn position(v: &str) -> Option<(f64, f64, i32)> {
         Some(a) => a.parse().ok()?,
         None => 0,
     };
-    ((-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon) && (-100_000..=100_000).contains(&alt)).then_some((lat, lon, alt))
+    freerdp::Position { latitude: lat, longitude: lon, altitude: alt }.is_valid().then_some((lat, lon, alt))
 }
 
 fn file(o: &mut Options, arg: String) -> Result<(), String> {

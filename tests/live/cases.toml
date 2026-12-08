@@ -1018,8 +1018,8 @@ area = "devices"
 title = "With cameras shared, USB keeps them local"
 auto = true
 steps = ""
-pass = "USB devices plugged in now and later are shared, but not keyboards, mice, sound, storage, hubs or smart cards, and not cameras, which go through the camera channel."
-require_log = ["devices plugged in later are shared too (keyboards, mice, sound, storage, hubs, smart cards and cameras stay local)"]
+pass = "USB devices plugged in now and later are shared, but not keyboards, mice, sound, storage, hubs or smart cards, and not cameras, which go through the camera channel; plugged in later, devices combining several functions (class EF, such as webcams) stay local too."
+require_log = ["devices plugged in later are shared too (keyboards, mice, sound, storage, hubs, smart cards, cameras and devices combining several functions stay local)"]
 
 [[case]]
 id = "L3"

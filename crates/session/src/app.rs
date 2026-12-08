@@ -890,10 +890,12 @@ impl App {
         };
         // WSLg sends Windows the cursor buffer's own size times the screen's scale (the
         // viewport doesn't count), and the hotspot as given: a RemoteApp cursor drawn at
-        // 200 % goes in halved, with its hotspot in screen pixels.
-        let (img, ratio, hot) = match (self.rail_scale(), caps::is_wsl()) {
-            (Some(s), true) if s.round() >= 2.0 => (Arc::new(img.shrunk(s.round() as u32)), 1.0, s.round()),
-            _ => (img, ratio, 1.0),
+        // 200 % goes in halved, with its hotspot in screen pixels: the full-size image's
+        // hotspot, not the halved one's doubled again (which loses its odd pixel).
+        let hotspot = (img.hotspot_x, img.hotspot_y);
+        let (img, ratio) = match (self.rail_scale(), caps::is_wsl()) {
+            (Some(s), true) if s.round() >= 2.0 => (Arc::new(img.shrunk(s.round() as u32)), 1.0),
+            _ => (img, ratio),
         };
         let (w, h) = (img.width as i32, img.height as i32);
         let buffer = match self.pool.create_buffer(w, h, w * 4, wl_shm::Format::Argb8888) {
@@ -924,8 +926,8 @@ impl App {
         }
         surface.damage_buffer(0, 0, w, h);
         surface.commit();
-        let hx = (img.hotspot_x as f64 * scale * hot).round() as i32;
-        let hy = (img.hotspot_y as f64 * scale * hot).round() as i32;
+        let hx = (hotspot.0 as f64 * scale).round() as i32;
+        let hy = (hotspot.1 as f64 * scale).round() as i32;
         p.pointer().set_cursor(serial, Some(surface), hx, hy);
         self.cursor_buf = Some(buffer);
     }

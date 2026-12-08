@@ -235,22 +235,41 @@ fn capabilities(monitors: usize, gateway: bool) -> Result<Vec<(String, bool, Str
     // A camera (Video4Linux), and a USB device that isn't a hub (only whether: no names).
     let camera = std::fs::read_dir("/dev").map(|d| d.flatten().any(|e| e.file_name().to_string_lossy().starts_with("video"))).unwrap_or(false);
     caps.push(("camera".into(), camera, if camera { "a /dev/video device".into() } else { "no /dev/video device (on WSL: usbipd attach --wsl)".into() }));
-    let usb = usb_device().is_some();
-    caps.push(("usb-device".into(), usb, if usb { "a USB device is plugged in".into() } else { "no USB device besides hubs (on WSL: usbipd attach --wsl)".into() }));
+    let usb = usb_device();
+    caps.push((
+        "usb-device".into(),
+        usb.is_some(),
+        match usb {
+            Some(id) => format!("L3 shares {id}"),
+            None => "no USB device besides input, storage, hubs and smart cards (on WSL: usbipd attach --wsl)".into(),
+        },
+    ));
     caps.push(("not-built".into(), false, "not built yet".into()));
     Ok(caps)
 }
 
-/// `vid:pid` of the first USB device here that isn't a hub (sysfs), for `{usb_device}`.
+/// USB classes L3 must never take from you: HID (keyboards, mice), storage, hubs, smart
+/// cards. A device named by its ID is shared whatever its class.
+const NOT_FOR_L3: [&str; 4] = ["03", "08", "09", "0b"];
+
+/// `vid:pid` of the first USB device here (sysfs) with none of [`NOT_FOR_L3`]'s classes,
+/// on the device or any interface, for `{usb_device}`.
 fn usb_device() -> Option<String> {
     let mut found: Vec<(String, String)> = std::fs::read_dir("/sys/bus/usb/devices")
         .ok()?
         .flatten()
         .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
             let p = e.path();
-            let read = |f: &str| std::fs::read_to_string(p.join(f)).ok().map(|s| s.trim().to_string());
-            (read("bDeviceClass")? != "09").then_some(())?;
-            Some((e.file_name().to_string_lossy().into_owned(), format!("{}:{}", read("idVendor")?, read("idProduct")?)))
+            let read = |p: &std::path::Path, f: &str| std::fs::read_to_string(p.join(f)).ok().map(|s| s.trim().to_ascii_lowercase());
+            let mut classes = vec![read(&p, "bDeviceClass")?];
+            for i in std::fs::read_dir(&p).ok()?.flatten() {
+                if i.file_name().to_string_lossy().starts_with(&format!("{name}:")) {
+                    classes.extend(read(&i.path(), "bInterfaceClass"));
+                }
+            }
+            (!classes.iter().any(|c| NOT_FOR_L3.contains(&c.as_str()))).then_some(())?;
+            Some((name, format!("{}:{}", read(&p, "idVendor")?, read(&p, "idProduct")?)))
         })
         .collect();
     found.sort();
