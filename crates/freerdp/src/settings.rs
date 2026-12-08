@@ -189,6 +189,10 @@ impl SettingsRef {
             file
         };
         let text = file.canonical_text();
+        // FreeRDP refuses an empty file (as when `--set` named only these keys).
+        if text.trim().is_empty() {
+            return self.add_devices(&devices);
+        }
         unsafe {
             let f = sys::freerdp_client_rdp_file_new();
             if f.is_null() {
@@ -415,6 +419,10 @@ mod tests {
         assert!(has("camerastoredirect:s:*\n", c"rdpecam"));
         assert!(!has(r"camerastoredirect:s:\\?\usb#vid_046d&pid_0825", c"rdpecam"), "a named Windows camera shares none");
         assert!(!has("full address:s:h\n", c"rdpecam"));
+        // Only this key (as from `--set` without a file): nothing left for FreeRDP to parse.
+        let mut s = Settings::new().unwrap();
+        s.apply_rdp_file(&rdpfile::RdpFile::parse_str("camerastoredirect:s:*\n"), FileTrust::Trusted).unwrap();
+        assert!(unsafe { !sys::freerdp_dynamic_channel_collection_find(s.ptr, c"rdpecam".as_ptr()).is_null() });
         // A Windows class alone shares nothing, so no USB channel either.
         assert!(!has("usbdevicestoredirect:s:{36fc9e60-c465-11cf-8056-444553540000}\n", c"urbdrc"));
     }
