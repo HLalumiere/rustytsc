@@ -286,7 +286,9 @@ impl Manager {
             let exp = expander.downgrade();
             drag.connect_drag_begin(move |src, _| {
                 if let Some(exp) = exp.upgrade() {
-                    src.set_icon(Some(&gtk::WidgetPaintable::new(Some(&exp))), 0, 0);
+                    // A still picture: a live one follows the row, which the drop replaces.
+                    let still = gtk::WidgetPaintable::new(Some(&exp)).current_image();
+                    src.set_icon(Some(&still), 0, 0);
                 }
             });
         }
@@ -299,7 +301,9 @@ impl Manager {
                 let (Some(m), Some(exp)) = (me.upgrade(), exp.upgrade()) else { return false };
                 let (Ok(dragged), Some(onto)) = (value.get::<String>(), NodeId::parse(&exp.widget_name())) else { return false };
                 let Some(dragged) = NodeId::parse(&dragged) else { return false };
-                m.dropped(dragged, onto);
+                // After the drag has finished: the move rebuilds the tree, and the rows
+                // the drag started from and ends on must outlive it.
+                glib::idle_add_local_once(move || m.dropped(dragged, onto));
                 true
             });
         }
