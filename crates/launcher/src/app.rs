@@ -238,11 +238,12 @@ impl Launcher {
         prompts::present(&dialog, parent.as_ref());
         // Only open dialogs are kept, to be closed if the session ends first: one closed
         // already must not be closed again (libadwaita 1.5 then calls gtk_window_close on
-        // its freed window; the launcher crashed so after U2). `is_visible` stays true
-        // after a dialog closes, so the `closed` signal says when it goes.
+        // its freed window; the launcher crashed so after U2 and U7). Answered, it goes
+        // from the list; `closed` never fires here (probe, 2026-12-09) and `is_visible`
+        // stays true, so `on_exit` also checks that it's still in a window.
         {
             let me = self.me.clone();
-            dialog.connect_closed(move |d| {
+            dialog.connect_response(None, move |d, _| {
                 let Some(l) = me.upgrade() else { return };
                 if let Ok(mut sessions) = l.sessions.try_borrow_mut() {
                     if let Some(r) = sessions.get_mut(&id) {
@@ -258,7 +259,7 @@ impl Launcher {
 
     fn on_exit(&self, id: u32, status: i32) {
         let Some(r) = self.sessions.borrow_mut().remove(&id) else { return };
-        for d in &r.dialogs {
+        for d in r.dialogs.iter().filter(|d| d.root().is_some()) {
             d.force_close();
         }
         if let Some(t) = &r.temp {
