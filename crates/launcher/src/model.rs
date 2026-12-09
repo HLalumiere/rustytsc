@@ -287,21 +287,13 @@ impl Field {
         query.split_whitespace().all(|w| hay.contains(&w.to_lowercase()))
     }
 
-    /// The `.rdp` key and switch, for a tooltip.
+    /// A short explanation, for a tooltip, and why the setting does nothing here if so.
     pub fn tooltip(&self) -> String {
         let s = self.setting;
-        let t = match s.ty {
-            rdpfile::ValueType::Int => "i",
-            _ => "s",
-        };
-        let mut out = format!("{}:{t}:…", s.key);
-        for n in s.switch.into_iter().chain(s.option) {
-            out += &format!("  ·  {n}");
+        match s.applies {
+            catalog::Applies::Ignored(why) => format!("{}\nNo effect here: {why}", s.help),
+            _ => s.help.to_string(),
         }
-        if let catalog::Applies::Ignored(why) = s.applies {
-            out += &format!("\nNo effect here: {why}");
-        }
-        out
     }
 }
 

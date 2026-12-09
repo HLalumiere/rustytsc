@@ -296,6 +296,9 @@ impl Dialog {
         paned.append(&sidebar);
         paned.append(&gtk::Separator::new(gtk::Orientation::Vertical));
         stack.set_hexpand(true);
+        // Extra height when the window is made taller goes to the pages (and the list).
+        stack.set_vexpand(true);
+        paned.set_vexpand(true);
         paned.append(&stack);
         self.options.add_named(&paned, Some("pages"));
         // Search results scroll in what's there.
@@ -328,6 +331,7 @@ impl Dialog {
         let options = gtk::Box::new(gtk::Orientation::Vertical, 6);
         options.append(&tools);
         let frame = gtk::Frame::new(None);
+        frame.set_vexpand(true);
         frame.set_child(Some(&self.options));
         options.append(&frame);
         self.show_advanced(false);
