@@ -261,7 +261,7 @@ Each step lands in small commits with tests, docs and live cases. Every step giv
 | P1 | Settings catalog (§2): table, completeness test, `rustytsc ...` keys, `--list-devices`, pickers, search, catalog-driven dialog and session CLI | every key editable in the dialog; the completeness test passes; docs' option table generated |
 | P2 | Single instance (§1) and an app shell that can have several windows | a second start hands over its file; live case (built 2026-12-09, U7) |
 | P3 | `crates/directory` (§3): format, slots, keyring, password, inheritance, import and export, `--connect`/`--list` | unit tests incl. tamper, wrong password, migration and concurrent change (built 2026-12-09, U9) |
-| P4 | Manager window (§4): tree, editor with inheritance, Active sessions; connections open in their own windows | manage and connect from the tree; live cases |
+| P4 | Manager window (§4): tree, editor with inheritance, Active sessions; connections open in their own windows | manage and connect from the tree; live cases (built 2026-12-09, U10) |
 | P5 | `hostproto` and hosted sessions (§5.1–5.3), shared-memory path first, then tabs | two tabs connected, input and clipboard right; live cases; WSLg |
 | P6 | Detach and attach (§5.4), the app-loss fallback, crash isolation | full screen and multi-monitor round trips; crash case passes |
 | P7 | dmabuf path with offload, relative mouse in a tab, tab thumbnails | measured on bare metal (see testing) |
@@ -315,14 +315,14 @@ Cheapest layer first. Every live finding becomes a unit test, a recorded replay 
 | P1 Settings catalog | 4 | 100 % | 4.0 | |
 | P2 Single instance | 2 | 100 % | 2.0 | |
 | P3 Connections directory | 4 | 100 % | 4.0 | |
-| P4 Manager window | 7 | 0 % | 0 | |
+| P4 Manager window | 7 | 100 % | 7.0 | |
 | P5 Tabs (hosted sessions) | 8 | 0 % | 0 | |
 | P6 Detach and attach | 4 | 0 % | 0 | |
 | P7 dmabuf, relative mouse in tabs, thumbnails | 3 | 0 % | 0 | |
 | CI and packages (Flatpak, deb, rpm, notices) | 4 | 0 % | 0 | |
-| **Total** | **100** | | **64.1** | |
+| **Total** | **100** | | **71.1** | |
 
-Set 2026-12-09: **0.64.0**, tagged `v0.64.0`.
+Set 2026-12-09: **0.64.0**, tagged `v0.64.0`. P4 done 2026-12-09: **0.71.0**, tagged `v0.71.0`.
 
 **How the version moves:**
 - **When a milestone or step completes:** the version is recounted from this table and becomes the minor version, for example 0.72.0 after P4. The completion is tagged `vX.Y.0`, and the table is updated in the same merge.

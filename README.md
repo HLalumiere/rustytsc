@@ -25,7 +25,7 @@ mind, and please report bugs, especially security ones.
 
 ## Status
 
-Early development, version **0.64.0** (about 64 % of the whole project). **M0 to M3 are done; M4 (redirection), M5 (enterprise) and M6 (the app: P1 to P3 done) are in progress.** The minor version is the share done, recounted and tagged at each finished milestone (see [Versions](docs/PLAN.md#versions)).
+Early development, version **0.71.0** (about 71 % of the whole project). **M0 to M3 are done; M4 (redirection), M5 (enterprise) and M6 (the app: P1 to P4 done) are in progress.** The minor version is the share done, recounted and tagged at each finished milestone (see [Versions](docs/PLAN.md#versions)).
 - **Today:** you can connect to a Windows host in a window or fullscreen, on one or several monitors, with GPU rendering and H.264 video, keyboard, mouse and cursors. Sound, the microphone, the clipboard (text, HTML, RTF, images and files), drives, printers, cameras and USB devices are redirected. Remote programs can run in windows of their own (RemoteApp).
 - **Still needed:** some features are built but still need a check on a Linux desktop without WSL (see "To do").
 
@@ -37,7 +37,7 @@ Early development, version **0.64.0** (about 64 % of the whole project). **M0 to
 | **M3: Acceleration** | GPU graphics pipeline, H.264 color conversion and decoding on the GPU, frame pacing, relative mouse | ✅ Done (video CPU 47% → 12%; zero-copy and relative mouse still need bare metal) |
 | **M4: Redirection** | Audio playback and microphone, rich clipboard and file copy, drives, printers, smart cards, USB, cameras, touch and pen | 🚧 In progress (audio, microphone, clipboard, drives, printers, cameras, USB devices and a fixed location done) |
 | **M5: Enterprise** | RD Gateway, Kerberos/KDC proxy, Entra ID (AAD) sign-in, RemoteApp, signed `.rdp` files, libsecret credential storage, auto-reconnect | 🚧 In progress (signed files, auto-reconnect and saved credentials done; RemoteApp mostly done) |
-| **M6: App and packaging** | GTK4 connection dialog with mstsc's tabs, Save As `.rdp`, Flatpak, deb/rpm, CI | 🚧 In progress (the `rustytsc` launcher, its dialog with every option, one app per user and the encrypted connections directory (command line) are in; next, a connection manager with connections in tabs, then CI and packages) |
+| **M6: App and packaging** | GTK4 connection dialog with mstsc's tabs, Save As `.rdp`, Flatpak, deb/rpm, CI | 🚧 In progress (the `rustytsc` launcher, its dialog with every option, one app per user and the encrypted connections directory and the connection manager are in; next, connections in tabs, then CI and packages) |
 
 Details: [docs/PLAN.md](docs/PLAN.md) (design), [docs/STATUS.md](docs/STATUS.md) (what is done and verified), and [docs/LIVE-TESTS.md](docs/LIVE-TESTS.md) (the live test suite, with results in [docs/live-results](docs/live-results)).
 
@@ -180,10 +180,11 @@ Run from the terminal, `rustytsc-session` asks its questions there; started by `
 
 `rustytsc [file.rdp] [/v:host] [/edit file.rdp] [switches]` is the launcher: no file opens the dialog, a file or `/v:` connects at once, `/edit` opens a file in the dialog, and every other switch below goes to the session (give ours as `--name=value` there). The dialog follows the desktop's light or dark style (on WSL, Windows' app mode), or the one picked in its menu (Appearance), and links to this page at the bottom. One rustytsc runs per user: a later `rustytsc ...` hands its command line to the running one (a dialog for each file, the one already showing a file brought forward) and exits at once; `--new-instance` runs apart.
 
-**The connections directory** (new, command line only until the manager window comes): an encrypted file (`~/.local/share/rustytsc/connections.rtd`, AES-256-GCM) holding groups and connections, opened by a key in your desktop keyring, or by a password (Argon2id) where there is no keyring. Settings are inherited down the groups.
+**The connections directory:** an encrypted file (`~/.local/share/rustytsc/connections.rtd`, AES-256-GCM) holding groups and connections, opened by a key in your desktop keyring, or by a password (Argon2id) where there is no keyring. Settings are inherited down the groups.
 - `rustytsc --import=PATH` adds `.rdp` files, folders of them (subfolders become groups) or an exported `.rtd`; `--into=Group/Sub` picks the group. The first import creates the directory. A file rustytsc didn't save asks in the terminal before its redirections are kept.
 - `rustytsc --list` prints the groups and connections; `rustytsc --connect="Group/Name"` connects one.
 - `rustytsc --directory-password` sets, changes or removes its password.
+- **The connection manager** (`rustytsc --manager`, or ☰ › Connection Manager in the dialog) shows the directory as a tree with a search. Double-click to connect; drag entries between groups; right-click to edit, rename, duplicate, save as `.rdp` or delete. Edit opens the dialog on the entry: each setting says whether it is set there or inherited, and the undo arrow goes back to what the group gives. A saved password answers the session's question. The running sessions are listed with Disconnect. The dialog's ☰ › Save to Directory keeps its settings there.
 
 `rustytsc-session [file.rdp] [switches]`. Switches win over the file. There are two styles:
 - **mstsc's switches** are written as mstsc takes them: `/name` or `/name:value`, any case. `-name` works too.

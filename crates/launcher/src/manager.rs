@@ -1,0 +1,960 @@
+//! The connection manager (docs/PLAN.md, "The app" §4): the connections directory as a
+//! tree on the left, with a search; the selected entry's details and the running
+//! sessions on the right. Connections open in their own windows (tabs come in P5).
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
+use std::rc::{Rc, Weak};
+
+use adw::prelude::*;
+use directory::{resolve, Kind, NodeId};
+use gtk::{gdk, gio, glib};
+
+use crate::app::Launcher;
+
+pub struct Manager {
+    win: adw::ApplicationWindow,
+    launcher: Weak<Launcher>,
+    selection: gtk::SingleSelection,
+    search: gtk::SearchEntry,
+    /// The left side: the tree, or a page saying there is no directory yet.
+    left: gtk::Stack,
+    details: gtk::Box,
+    sessions: gtk::ListBox,
+    sessions_group: gtk::Box,
+    toasts: adw::ToastOverlay,
+    /// Groups expanded in the tree, kept across rebuilds.
+    expanded: RefCell<HashSet<NodeId>>,
+    /// Set while the tree is rebuilt, so selection changes stay quiet.
+    rebuilding: Cell<bool>,
+    me: Weak<Manager>,
+}
+
+/// The id a tree item stands for.
+fn item_id(obj: &glib::Object) -> Option<NodeId> {
+    let o = obj.downcast_ref::<gtk::TreeListRow>().and_then(|r| r.item()).unwrap_or_else(|| obj.clone());
+    NodeId::parse(&o.downcast_ref::<gtk::StringObject>()?.string())
+}
+
+fn ids_store(ids: impl IntoIterator<Item = NodeId>) -> gio::ListStore {
+    let s = gio::ListStore::new::<gtk::StringObject>();
+    for id in ids {
+        s.append(&gtk::StringObject::new(&id.to_string()));
+    }
+    s
+}
+
+impl Manager {
+    pub fn new(launcher: &Rc<Launcher>) -> Rc<Self> {
+        let win = adw::ApplicationWindow::builder().application(&launcher.app).title("rustytsc - Connection Manager").default_width(960).default_height(640).build();
+        let m = Rc::new_cyclic(|me| Manager {
+            win,
+            launcher: Rc::downgrade(launcher),
+            selection: gtk::SingleSelection::new(None::<gio::ListModel>),
+            search: gtk::SearchEntry::builder().placeholder_text("Search connections").build(),
+            left: gtk::Stack::new(),
+            details: gtk::Box::new(gtk::Orientation::Vertical, 12),
+            sessions: gtk::ListBox::new(),
+            sessions_group: gtk::Box::new(gtk::Orientation::Vertical, 6),
+            toasts: adw::ToastOverlay::new(),
+            expanded: Default::default(),
+            rebuilding: Cell::new(false),
+            me: me.clone(),
+        });
+        m.build();
+        crate::window::fix_app_id(m.win.upcast_ref());
+        crate::wslg::fix_popups(m.win.upcast_ref());
+        // Open the directory (the keyring, else its password), then fill the tree.
+        let me = Rc::downgrade(&m);
+        launcher.open_directory(
+            None,
+            Box::new(move |_| {
+                if let Some(m) = me.upgrade() {
+                    m.reload();
+                }
+            }),
+        );
+        m.refresh_sessions();
+        m
+    }
+
+    pub fn window(&self) -> gtk::Window {
+        self.win.clone().upcast()
+    }
+
+    fn launcher(&self) -> Option<Rc<Launcher>> {
+        self.launcher.upgrade()
+    }
+
+    pub fn toast(&self, text: &str) {
+        self.toasts.add_toast(adw::Toast::new(text));
+    }
+
+    fn action(self: &Rc<Self>, name: &str, f: fn(&Rc<Self>)) {
+        let a = gio::SimpleAction::new(name, None);
+        let me = self.me.clone();
+        a.connect_activate(move |_, _| {
+            if let Some(m) = me.upgrade() {
+                f(&m);
+            }
+        });
+        self.win.add_action(&a);
+    }
+
+    fn build(self: &Rc<Self>) {
+        let header = adw::HeaderBar::new();
+        let icon = gtk::Image::from_icon_name(promptproto::APP_ID);
+        icon.set_pixel_size(20);
+        icon.set_margin_start(4);
+        header.pack_start(&icon);
+        let new_menu = gio::Menu::new();
+        new_menu.append(Some("New _Connection"), Some("win.new-connection"));
+        new_menu.append(Some("New _Group"), Some("win.new-group"));
+        let new_button = gtk::MenuButton::builder().icon_name("list-add-symbolic").menu_model(&new_menu).tooltip_text("New connection or group").build();
+        header.pack_start(&new_button);
+        let menu = gio::Menu::new();
+        menu.append(Some("_Import .rdp Files…"), Some("win.import"));
+        menu.append(Some("Import a _Folder…"), Some("win.import-folder"));
+        menu.append(Some("Directory _Defaults…"), Some("win.defaults"));
+        menu.append(Some("New Connection _Dialog"), Some("win.dialog"));
+        menu.append_submenu(Some("A_ppearance"), &crate::appearance::menu());
+        let menu_button = gtk::MenuButton::builder().icon_name("open-menu-symbolic").menu_model(&menu).tooltip_text("Menu").build();
+        header.pack_end(&menu_button);
+
+        self.action("new-connection", |m| m.new_entry(Kind::Connection));
+        self.action("new-group", |m| m.new_entry(Kind::Group));
+        self.action("import", |m| m.import(false));
+        self.action("import-folder", |m| m.import(true));
+        self.action("dialog", |m| {
+            if let Some(l) = m.launcher() {
+                l.open(&crate::args::Action::Dialog(None), &[]);
+            }
+        });
+        self.action("defaults", |m| {
+            if let Some(l) = m.launcher() {
+                let root = l.store().as_ref().map(|s| s.dir.root);
+                match root {
+                    Some(r) => l.edit_node(r),
+                    None => m.toast("There is no directory yet: add a connection first."),
+                }
+            }
+        });
+        self.action("connect", |m| m.connect_selected());
+        self.action("edit", |m| m.edit_selected());
+        self.action("rename", |m| m.rename_selected());
+        self.action("duplicate", |m| m.duplicate_selected());
+        self.action("delete", |m| m.delete_selected());
+        self.action("save-rdp", |m| m.save_rdp_selected());
+
+        // The tree.
+        let factory = gtk::SignalListItemFactory::new();
+        {
+            let me = self.me.clone();
+            factory.connect_setup(move |_, item| {
+                let Some(item) = item.downcast_ref::<gtk::ListItem>() else { return };
+                let Some(m) = me.upgrade() else { return };
+                item.set_child(Some(&m.row_widget(item)));
+            });
+        }
+        {
+            let me = self.me.clone();
+            factory.connect_bind(move |_, item| {
+                let (Some(item), Some(m)) = (item.downcast_ref::<gtk::ListItem>(), me.upgrade()) else { return };
+                m.bind_row(item);
+            });
+        }
+        let list = gtk::ListView::new(Some(self.selection.clone()), Some(factory));
+        list.add_css_class("navigation-sidebar");
+        {
+            let me = self.me.clone();
+            list.connect_activate(move |_, pos| {
+                let Some(m) = me.upgrade() else { return };
+                m.selection.set_selected(pos);
+                m.connect_selected();
+            });
+        }
+        {
+            let me = self.me.clone();
+            self.selection.connect_selected_notify(move |_| {
+                if let Some(m) = me.upgrade().filter(|m| !m.rebuilding.get()) {
+                    m.show_details();
+                }
+            });
+        }
+        let scroll = gtk::ScrolledWindow::builder().child(&list).vexpand(true).hscrollbar_policy(gtk::PolicyType::Never).build();
+        {
+            let me = self.me.clone();
+            self.search.connect_search_changed(move |_| {
+                if let Some(m) = me.upgrade() {
+                    m.reload();
+                }
+            });
+        }
+        let tree_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        self.search.set_margin_start(6);
+        self.search.set_margin_end(6);
+        self.search.set_margin_top(6);
+        tree_box.append(&self.search);
+        tree_box.append(&scroll);
+        self.left.add_named(&tree_box, Some("tree"));
+        let empty = adw::StatusPage::builder().icon_name("folder-remote-symbolic").title("No connections yet").description("Your connections are kept in an encrypted directory, opened by your desktop keyring. Add some to start it.").build();
+        let bx = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        bx.set_halign(gtk::Align::Center);
+        for (label, action) in [("_New Connection", "win.new-connection"), ("_Import .rdp Files…", "win.import"), ("Import a _Folder…", "win.import-folder")] {
+            let b = gtk::Button::with_mnemonic(label);
+            b.add_css_class("pill");
+            b.set_action_name(Some(action));
+            bx.append(&b);
+        }
+        empty.set_child(Some(&bx));
+        self.left.add_named(&empty, Some("empty"));
+        self.left.set_size_request(300, -1);
+
+        // The right side: running sessions, then the selected entry.
+        let sessions_title = gtk::Label::builder().label("Active sessions").xalign(0.0).build();
+        sessions_title.add_css_class("heading");
+        self.sessions.add_css_class("boxed-list");
+        self.sessions.set_selection_mode(gtk::SelectionMode::None);
+        self.sessions_group.append(&sessions_title);
+        self.sessions_group.append(&self.sessions);
+        let right = gtk::Box::new(gtk::Orientation::Vertical, 24);
+        right.set_margin_top(18);
+        right.set_margin_bottom(18);
+        right.set_margin_start(24);
+        right.set_margin_end(24);
+        right.append(&self.sessions_group);
+        right.append(&self.details);
+        let right_scroll = gtk::ScrolledWindow::builder().child(&right).hexpand(true).hscrollbar_policy(gtk::PolicyType::Never).build();
+
+        let paned = gtk::Paned::new(gtk::Orientation::Horizontal);
+        paned.set_start_child(Some(&self.left));
+        paned.set_end_child(Some(&right_scroll));
+        paned.set_resize_start_child(false);
+        paned.set_shrink_start_child(false);
+        paned.set_position(320);
+        self.toasts.set_child(Some(&paned));
+        let view = adw::ToolbarView::new();
+        view.add_top_bar(&header);
+        view.set_content(Some(&self.toasts));
+        self.win.set_content(Some(&crate::resize::with_grips(self.win.upcast_ref(), &view)));
+    }
+
+    /// One tree row: expander, icon, name, computer; a menu on right-click; dragged to
+    /// move, dropped on to take in.
+    fn row_widget(self: &Rc<Self>, item: &gtk::ListItem) -> gtk::TreeExpander {
+        let expander = gtk::TreeExpander::new();
+        let bx = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let icon = gtk::Image::new();
+        let name = gtk::Label::builder().xalign(0.0).ellipsize(gtk::pango::EllipsizeMode::End).build();
+        let host = gtk::Label::builder().xalign(0.0).hexpand(true).ellipsize(gtk::pango::EllipsizeMode::End).build();
+        host.add_css_class("dim-label");
+        host.add_css_class("caption");
+        let state = gtk::Image::from_icon_name("media-record-symbolic");
+        state.add_css_class("success");
+        state.set_pixel_size(10);
+        state.set_tooltip_text(Some("Connected"));
+        bx.append(&icon);
+        bx.append(&name);
+        bx.append(&host);
+        bx.append(&state);
+        expander.set_child(Some(&bx));
+        // Right-click: select the row, then the menu.
+        let click = gtk::GestureClick::builder().button(gdk::BUTTON_SECONDARY).build();
+        {
+            let me = self.me.clone();
+            let item = item.downgrade();
+            let exp = expander.downgrade();
+            click.connect_pressed(move |g, _, x, y| {
+                let (Some(m), Some(item), Some(exp)) = (me.upgrade(), item.upgrade(), exp.upgrade()) else { return };
+                g.set_state(gtk::EventSequenceState::Claimed);
+                m.selection.set_selected(item.position());
+                m.context_menu(&exp, x, y);
+            });
+        }
+        expander.add_controller(click);
+        // Drag to move.
+        let drag = gtk::DragSource::builder().actions(gdk::DragAction::MOVE).build();
+        {
+            let exp = expander.downgrade();
+            drag.connect_prepare(move |_, _, _| {
+                let id = exp.upgrade()?.widget_name().to_string();
+                (!id.is_empty()).then(|| gdk::ContentProvider::for_value(&id.to_value()))
+            });
+        }
+        {
+            // A picture of the row, not the id the drag carries (GTK draws its text).
+            let exp = expander.downgrade();
+            drag.connect_drag_begin(move |src, _| {
+                if let Some(exp) = exp.upgrade() {
+                    // A still picture: a live one follows the row, which the drop replaces.
+                    let still = gtk::WidgetPaintable::new(Some(&exp)).current_image();
+                    src.set_icon(Some(&still), 0, 0);
+                }
+            });
+        }
+        expander.add_controller(drag);
+        let drop = gtk::DropTarget::new(String::static_type(), gdk::DragAction::MOVE);
+        {
+            let me = self.me.clone();
+            let exp = expander.downgrade();
+            drop.connect_drop(move |_, value, _, _| {
+                let (Some(m), Some(exp)) = (me.upgrade(), exp.upgrade()) else { return false };
+                let (Ok(dragged), Some(onto)) = (value.get::<String>(), NodeId::parse(&exp.widget_name())) else { return false };
+                let Some(dragged) = NodeId::parse(&dragged) else { return false };
+                // After the drag has finished: the move rebuilds the tree, and the rows
+                // the drag started from and ends on must outlive it.
+                glib::idle_add_local_once(move || m.dropped(dragged, onto));
+                true
+            });
+        }
+        expander.add_controller(drop);
+        expander
+    }
+
+    fn bind_row(&self, item: &gtk::ListItem) {
+        let Some(row) = item.item().and_downcast::<gtk::TreeListRow>() else { return };
+        let Some(expander) = item.child().and_downcast::<gtk::TreeExpander>() else { return };
+        expander.set_list_row(Some(&row));
+        let Some(id) = item_id(row.upcast_ref()) else { return };
+        expander.set_widget_name(&id.to_string());
+        let Some(bx) = expander.child() else { return };
+        let mut kids = Vec::new();
+        let mut c = bx.first_child();
+        while let Some(w) = c {
+            c = w.next_sibling();
+            kids.push(w);
+        }
+        let [icon, name, host, state] = kids.as_slice() else { return };
+        let Some(l) = self.launcher() else { return };
+        let store = l.store();
+        let Some(s) = store.as_ref() else { return };
+        let Some(n) = s.dir.get(id) else { return };
+        let searching = !self.search.text().is_empty();
+        if let Some(i) = icon.downcast_ref::<gtk::Image>() {
+            i.set_icon_name(Some(if n.kind == Kind::Group { "folder-symbolic" } else { "computer-symbolic" }));
+        }
+        if let Some(t) = name.downcast_ref::<gtk::Label>() {
+            t.set_text(&n.name);
+        }
+        let detail = match n.kind {
+            Kind::Connection => computer(&s.dir, id),
+            Kind::Group => String::new(),
+        };
+        // While searching, the list is flat: show where each one lives.
+        let detail = if searching {
+            let path = s.dir.path(id);
+            let parent = path.rsplit_once('/').map(|(p, _)| p.to_string()).unwrap_or_default();
+            [detail, parent].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ")
+        } else {
+            detail
+        };
+        if let Some(t) = host.downcast_ref::<gtk::Label>() {
+            t.set_text(&detail);
+        }
+        drop(store);
+        state.set_visible(l.sessions().iter().any(|r| r.node == Some(id) && r.connected));
+    }
+
+    /// Rebuild the tree from the directory (keeping what was expanded and selected).
+    pub fn reload(self: &Rc<Self>) {
+        let Some(l) = self.launcher() else { return };
+        let selected = self.selected();
+        // Remember what is expanded now.
+        if let Some(tree) = self.selection.model().and_downcast::<gtk::TreeListModel>() {
+            let mut ex = self.expanded.borrow_mut();
+            for i in 0..tree.n_items() {
+                if let Some(row) = tree.row(i) {
+                    if let Some(id) = item_id(row.upcast_ref()) {
+                        if row.is_expanded() {
+                            ex.insert(id);
+                        } else {
+                            ex.remove(&id);
+                        }
+                    }
+                }
+            }
+        }
+        let store = l.store();
+        let Some(s) = store.as_ref() else {
+            drop(store);
+            self.left.set_visible_child_name("empty");
+            self.selection.set_model(None::<&gio::ListModel>);
+            self.show_details();
+            return;
+        };
+        let query = self.search.text().to_lowercase();
+        let tree = if query.is_empty() {
+            let root = ids_store(s.dir.children(s.dir.root).iter().map(|n| n.id));
+            let lw = self.launcher.clone();
+            gtk::TreeListModel::new(root, false, false, move |obj| {
+                let id = item_id(obj)?;
+                let l = lw.upgrade()?;
+                let store = l.store();
+                let s = store.as_ref()?;
+                (s.dir.get(id)?.kind == Kind::Group).then(|| ids_store(s.dir.children(id).iter().map(|n| n.id)).upcast())
+            })
+        } else {
+            let hits = s.dir.nodes().filter(|n| n.kind == Kind::Connection && matches(&s.dir, n.id, &query)).map(|n| n.id).collect::<Vec<_>>();
+            let mut hits = hits;
+            hits.sort_by_key(|id| s.dir.path(*id).to_lowercase());
+            gtk::TreeListModel::new(ids_store(hits), false, false, |_| None)
+        };
+        let empty = s.dir.children(s.dir.root).is_empty();
+        drop(store);
+        self.rebuilding.set(true);
+        self.selection.set_model(Some(&tree));
+        // Expand again what was expanded (rows appear as their groups open).
+        let mut i = 0;
+        while i < tree.n_items() {
+            if let Some(row) = tree.row(i) {
+                if item_id(row.upcast_ref()).is_some_and(|id| self.expanded.borrow().contains(&id)) {
+                    row.set_expanded(true);
+                }
+            }
+            i += 1;
+        }
+        self.select(selected);
+        self.rebuilding.set(false);
+        self.left.set_visible_child_name(if empty && query.is_empty() { "empty" } else { "tree" });
+        self.show_details();
+    }
+
+    /// Select entry `id` (opening its groups).
+    pub fn show_node(&self, id: NodeId) {
+        self.select(Some(id));
+    }
+
+    /// The selected entry.
+    fn selected(&self) -> Option<NodeId> {
+        self.selection.selected_item().and_then(|o| item_id(&o))
+    }
+
+    /// Select `id`, opening the groups above it.
+    fn select(&self, id: Option<NodeId>) {
+        let Some(id) = id else { return };
+        let Some(tree) = self.selection.model().and_downcast::<gtk::TreeListModel>() else { return };
+        // Open its groups first.
+        let chain: Vec<NodeId> = self.launcher().and_then(|l| l.store().as_ref().map(|s| s.dir.chain(id).iter().map(|n| n.id).collect())).unwrap_or_default();
+        let mut i = 0;
+        while i < tree.n_items() {
+            if let Some(row) = tree.row(i) {
+                if let Some(rid) = item_id(row.upcast_ref()) {
+                    if rid == id {
+                        self.selection.set_selected(i);
+                        return;
+                    }
+                    if chain.contains(&rid) && !row.is_expanded() {
+                        row.set_expanded(true);
+                        self.expanded.borrow_mut().insert(rid);
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+
+    /// The right side for the selected entry.
+    fn show_details(&self) {
+        while let Some(c) = self.details.first_child() {
+            self.details.remove(&c);
+        }
+        let Some(l) = self.launcher() else { return };
+        let store = l.store();
+        let (Some(s), Some(id)) = (store.as_ref(), self.selected()) else {
+            if store.is_some() {
+                let p = adw::StatusPage::builder().icon_name("computer-symbolic").title("Pick a connection").description("Double-click a connection to connect. Right-click for more: edit, rename, duplicate, delete. Drag entries between groups: they take on the group's settings.").build();
+                p.set_vexpand(true);
+                self.details.append(&p);
+            }
+            return;
+        };
+        let Some(n) = s.dir.get(id) else { return };
+        let title = gtk::Label::builder().label(&n.name).xalign(0.0).wrap(true).build();
+        title.add_css_class("title-1");
+        self.details.append(&title);
+        let path = s.dir.path(id);
+        if let Some((parent, _)) = path.rsplit_once('/') {
+            let p = gtk::Label::builder().label(format!("In {parent}")).xalign(0.0).build();
+            p.add_css_class("dim-label");
+            self.details.append(&p);
+        }
+        let list = gtk::ListBox::new();
+        list.add_css_class("boxed-list");
+        list.set_selection_mode(gtk::SelectionMode::None);
+        let row = |title: &str, value: &str, from: Option<String>| {
+            let r = adw::ActionRow::builder().title(glib::markup_escape_text(title).as_str()).subtitle(glib::markup_escape_text(value).as_str()).build();
+            r.add_css_class("property");
+            if let Some(f) = from {
+                let lbl = gtk::Label::new(Some(&f));
+                lbl.add_css_class("dim-label");
+                lbl.add_css_class("caption");
+                r.add_suffix(&lbl);
+            }
+            list.append(&r);
+        };
+        let origin = |o: resolve::Origin| match o {
+            resolve::Origin::From(g) if g == s.dir.root => Some("from the directory's defaults".to_string()),
+            resolve::Origin::From(g) => s.dir.get(g).map(|g| format!("from {}", g.name)),
+            _ => None,
+        };
+        let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        match n.kind {
+            Kind::Connection => {
+                let c = computer(&s.dir, id);
+                row("Computer", if c.is_empty() { "(not set)" } else { &c }, resolve::setting(&s.dir, id, "full address").and_then(|(_, o)| origin(o)));
+                if let Some((acc, o)) = resolve::credentials(&s.dir, id, directory::Account::Server) {
+                    let who = if acc.domain.is_empty() || acc.user.contains(['\\', '@']) { acc.user.clone() } else { format!("{}\\{}", acc.domain, acc.user) };
+                    let pw = if acc.password.is_empty() { "asked when connecting" } else { "password saved" };
+                    row("Account", &format!("{who} ({pw})"), origin(o));
+                }
+                if let Some((directory::Value::Str(g), o)) = resolve::setting(&s.dir, id, "gatewayhostname").filter(|(v, _)| matches!(v, directory::Value::Str(g) if !g.is_empty())) {
+                    row("RD Gateway", &g, origin(o));
+                }
+                let own = n.settings.len();
+                let inherited = resolve::settings(&s.dir, id).len() - own;
+                row("Settings", &format!("{own} set here, {inherited} inherited"), None);
+                let connect = gtk::Button::with_mnemonic("Co_nnect");
+                connect.add_css_class("suggested-action");
+                connect.add_css_class("pill");
+                connect.set_action_name(Some("win.connect"));
+                buttons.append(&connect);
+            }
+            Kind::Group => {
+                let conns = s.dir.nodes().filter(|x| x.kind == Kind::Connection && s.dir.chain(x.id).iter().skip(1).any(|a| a.id == id)).count();
+                row("Connections", &conns.to_string(), None);
+                row("Settings", &format!("{} set here, for everything in it", n.settings.len()), None);
+            }
+        }
+        if !n.notes.is_empty() {
+            row("Notes", &n.notes, None);
+        }
+        self.details.append(&list);
+        let edit = gtk::Button::with_mnemonic(if n.kind == Kind::Group { "_Edit Group Settings…" } else { "_Edit…" });
+        edit.add_css_class("pill");
+        edit.set_action_name(Some("win.edit"));
+        buttons.append(&edit);
+        self.details.append(&buttons);
+    }
+
+    /// The running sessions, with a Disconnect each.
+    pub fn refresh_sessions(self: &Rc<Self>) {
+        while let Some(c) = self.sessions.first_child() {
+            self.sessions.remove(&c);
+        }
+        let Some(l) = self.launcher() else { return };
+        let running = l.sessions();
+        self.sessions_group.set_visible(!running.is_empty());
+        let store = l.store();
+        for r in &running {
+            let name = r.node.and_then(|n| store.as_ref().and_then(|s| s.dir.get(n).map(|x| s.dir.path(x.id))));
+            let title = name.clone().unwrap_or_else(|| r.host.clone());
+            let row = adw::ActionRow::builder().title(glib::markup_escape_text(&title).as_str()).subtitle(glib::markup_escape_text(&format!("{} · {}", r.host, if r.connected { "connected" } else { "connecting" })).as_str()).build();
+            let b = gtk::Button::builder().label("Disconnect").valign(gtk::Align::Center).build();
+            let id = r.id;
+            let lw = self.launcher.clone();
+            b.connect_clicked(move |_| {
+                if let Some(l) = lw.upgrade() {
+                    l.disconnect(id);
+                }
+            });
+            row.add_suffix(&b);
+            self.sessions.append(&row);
+        }
+        drop(store);
+        // The tree's connected marks.
+        self.reload();
+    }
+
+    fn context_menu(self: &Rc<Self>, at: &gtk::TreeExpander, x: f64, y: f64) {
+        let Some(id) = self.selected() else { return };
+        let is_group = self.launcher().and_then(|l| l.store().as_ref().and_then(|s| s.dir.get(id).map(|n| n.kind == Kind::Group))).unwrap_or(false);
+        let menu = gio::Menu::new();
+        let top = gio::Menu::new();
+        if !is_group {
+            top.append(Some("_Connect"), Some("win.connect"));
+        }
+        top.append(Some("_Edit…"), Some("win.edit"));
+        menu.append_section(None, &top);
+        let new = gio::Menu::new();
+        new.append(Some("New _Connection Here"), Some("win.new-connection"));
+        new.append(Some("New _Group Here"), Some("win.new-group"));
+        menu.append_section(None, &new);
+        let more = gio::Menu::new();
+        more.append(Some("_Rename…"), Some("win.rename"));
+        more.append(Some("D_uplicate"), Some("win.duplicate"));
+        if !is_group {
+            more.append(Some("Save as ._rdp File…"), Some("win.save-rdp"));
+        }
+        more.append(Some("_Delete…"), Some("win.delete"));
+        menu.append_section(None, &more);
+        let pop = gtk::PopoverMenu::from_model(Some(&menu));
+        pop.set_parent(at);
+        pop.set_has_arrow(false);
+        pop.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+        pop.connect_closed(|p| {
+            let p = p.clone();
+            glib::idle_add_local_once(move || p.unparent());
+        });
+        crate::wslg::hook_popovers(pop.upcast_ref());
+        pop.popup();
+    }
+
+    /// Change the directory, save it, and show the result.
+    fn change(self: &Rc<Self>, f: impl FnOnce(&mut directory::Directory) -> Result<Option<NodeId>, directory::Error>) {
+        let Some(l) = self.launcher() else { return };
+        let r = match l.store_mut().as_mut() {
+            Some(s) => f(&mut s.dir),
+            None => return,
+        };
+        match r {
+            Ok(select) => {
+                let me = self.me.clone();
+                l.save_directory(Some(&self.window()), move |_| {
+                    if let Some(m) = me.upgrade() {
+                        m.reload();
+                        m.select(select);
+                    }
+                });
+            }
+            Err(e) => self.toast(&e.to_string()),
+        }
+    }
+
+    /// The group new entries go in: the selected group, or the selected connection's.
+    fn target_group(&self) -> Option<NodeId> {
+        let l = self.launcher()?;
+        let store = l.store();
+        let s = store.as_ref()?;
+        Some(match self.selected().and_then(|id| s.dir.get(id)) {
+            Some(n) if n.kind == Kind::Group => n.id,
+            Some(n) => n.parent.unwrap_or(s.dir.root),
+            None => s.dir.root,
+        })
+    }
+
+    fn new_entry(self: &Rc<Self>, kind: Kind) {
+        let Some(l) = self.launcher() else { return };
+        if l.store().is_none() {
+            let me = self.me.clone();
+            if directory::default_path().exists() {
+                return;
+            }
+            l.create_directory(move |ok| {
+                if let (true, Some(m)) = (ok, me.upgrade()) {
+                    m.reload();
+                    m.new_entry(kind);
+                }
+            });
+            return;
+        }
+        let what = if kind == Kind::Group { "group" } else { "connection" };
+        let me = self.me.clone();
+        ask_name(&self.window(), &format!("New {what}"), "", move |name| {
+            let Some(m) = me.upgrade() else { return };
+            let Some(parent) = m.target_group() else { return };
+            m.change(|d| d.add(parent, kind, &name).map(Some));
+            if kind == Kind::Connection {
+                // Straight to its settings.
+                glib::idle_add_local_once(move || m.edit_selected());
+            }
+        });
+    }
+
+    fn rename_selected(self: &Rc<Self>) {
+        let Some(id) = self.selected() else { return };
+        let Some(l) = self.launcher() else { return };
+        let old = l.store().as_ref().and_then(|s| s.dir.get(id).map(|n| n.name.clone())).unwrap_or_default();
+        let me = self.me.clone();
+        ask_name(&self.window(), "Rename", &old, move |name| {
+            if let Some(m) = me.upgrade() {
+                m.change(|d| d.rename(id, &name).map(|_| Some(id)));
+            }
+        });
+    }
+
+    fn duplicate_selected(self: &Rc<Self>) {
+        let Some(id) = self.selected() else { return };
+        self.change(|d| {
+            let copy = d.duplicate(id)?;
+            let name = d.get(copy).map(|n| format!("{} (copy)", n.name)).unwrap_or_default();
+            d.rename(copy, &name)?;
+            Ok(Some(copy))
+        });
+    }
+
+    fn delete_selected(self: &Rc<Self>) {
+        let Some(id) = self.selected() else { return };
+        let Some(l) = self.launcher() else { return };
+        let (name, inside) = {
+            let store = l.store();
+            let Some(s) = store.as_ref() else { return };
+            let Some(n) = s.dir.get(id) else { return };
+            (n.name.clone(), s.dir.nodes().filter(|x| x.id != id && s.dir.chain(x.id).iter().any(|a| a.id == id)).count())
+        };
+        let body = if inside > 0 { format!("“{name}” and the {inside} entries in it will be deleted, with their saved passwords. The directory's backups keep the last five versions.") } else { format!("“{name}” will be deleted, with its saved password. The directory's backups keep the last five versions.") };
+        let d = adw::AlertDialog::new(Some("Delete?"), Some(&body));
+        d.add_responses(&[("cancel", "_Cancel"), ("delete", "_Delete")]);
+        d.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
+        d.set_close_response("cancel");
+        let me = self.me.clone();
+        d.connect_response(None, move |_, r| {
+            if let (Some(m), "delete") = (me.upgrade(), r) {
+                m.change(|d| d.remove(id).map(|_| None));
+            }
+        });
+        d.present(Some(&self.win));
+    }
+
+    fn dropped(self: &Rc<Self>, dragged: NodeId, onto: NodeId) {
+        if dragged == onto {
+            return;
+        }
+        let Some(l) = self.launcher() else { return };
+        let (parent, index) = {
+            let store = l.store();
+            let Some(s) = store.as_ref() else { return };
+            let Some(n) = s.dir.get(onto) else { return };
+            match n.kind {
+                // Onto a group: into it, at the end.
+                Kind::Group => (onto, usize::MAX),
+                // Onto a connection: beside it, before it.
+                Kind::Connection => {
+                    let parent = n.parent.unwrap_or(s.dir.root);
+                    (parent, s.dir.children(parent).iter().filter(|c| c.id != dragged).position(|c| c.id == onto).unwrap_or(usize::MAX))
+                }
+            }
+        };
+        let before = l.store().as_ref().and_then(|s| s.dir.get(dragged).and_then(|n| n.parent));
+        self.change(|d| d.move_to(dragged, parent, index).map(|_| Some(dragged)));
+        if before != Some(parent) {
+            let text = l.store().as_ref().and_then(|s| {
+                let n = s.dir.get(dragged)?;
+                let g = s.dir.get(parent)?;
+                Some(if parent == s.dir.root { format!("“{}” now takes the directory's defaults", n.name) } else { format!("“{}” now takes the settings of “{}”", n.name, g.name) })
+            });
+            if let Some(t) = text {
+                self.toast(&t);
+            }
+        }
+    }
+
+    fn connect_selected(self: &Rc<Self>) {
+        let Some(id) = self.selected() else { return };
+        let Some(l) = self.launcher() else { return };
+        let is_conn = l.store().as_ref().and_then(|s| s.dir.get(id).map(|n| n.kind == Kind::Connection)).unwrap_or(false);
+        if is_conn {
+            l.connect_node(id, &[]);
+            self.toast("Connecting…");
+        }
+    }
+
+    fn edit_selected(self: &Rc<Self>) {
+        let Some(id) = self.selected() else { return };
+        if let Some(l) = self.launcher() {
+            l.edit_node(id);
+        }
+    }
+
+    fn save_rdp_selected(self: &Rc<Self>) {
+        let Some(id) = self.selected() else { return };
+        let Some(l) = self.launcher() else { return };
+        let Some((name, bytes)) = l.store().as_ref().and_then(|s| s.dir.get(id).map(|n| (n.name.clone(), directory::import::to_rdp_file(&s.dir, id).to_bytes()))) else { return };
+        let fd = gtk::FileDialog::builder().title("Save as .rdp File").initial_name(format!("{name}.rdp")).build();
+        let me = self.me.clone();
+        fd.save(Some(&self.win), gio::Cancellable::NONE, move |r| {
+            let (Ok(f), Some(m)) = (r, me.upgrade()) else { return };
+            let Some(path) = f.path() else { return };
+            match crate::store::save_rdp(&path, &bytes) {
+                Ok(()) => {
+                    m.toast(&format!("Saved as {} (without the password)", path.display()));
+                }
+                Err(e) => m.toast(&format!("Couldn't save: {e}")),
+            }
+        });
+    }
+
+    /// Import `.rdp` files (or a folder) into the selected group, asking first about what
+    /// each file rustytsc didn't save wants to reach here.
+    fn import(self: &Rc<Self>, folder: bool) {
+        let Some(l) = self.launcher() else { return };
+        if l.store().is_none() {
+            if directory::default_path().exists() {
+                return;
+            }
+            let me = self.me.clone();
+            l.create_directory(move |ok| {
+                if let (true, Some(m)) = (ok, me.upgrade()) {
+                    m.reload();
+                    m.import(folder);
+                }
+            });
+            return;
+        }
+        let me = self.me.clone();
+        glib::spawn_future_local(async move {
+            let Some(m) = me.upgrade() else { return };
+            let fd = gtk::FileDialog::builder().title(if folder { "Import a Folder of .rdp Files" } else { "Import .rdp Files" }).build();
+            let paths: Vec<std::path::PathBuf> = if folder {
+                match fd.select_folder_future(Some(&m.win)).await {
+                    Ok(f) => f.path().into_iter().collect(),
+                    Err(_) => return,
+                }
+            } else {
+                let (store, filter) = crate::window::rdp_filters();
+                fd.set_filters(Some(&store));
+                fd.set_default_filter(Some(&filter));
+                match fd.open_multiple_future(Some(&m.win)).await {
+                    Ok(list) => (0..list.n_items()).filter_map(|i| list.item(i).and_downcast::<gio::File>().and_then(|f| f.path())).collect(),
+                    Err(_) => return,
+                }
+            };
+            // Every file that will come in, then a question for each untrusted one that
+            // asks for something.
+            let mut files = Vec::new();
+            for p in &paths {
+                if p.is_dir() {
+                    collect_rdp(p, &mut files, 0);
+                } else {
+                    files.push(p.clone());
+                }
+            }
+            let mut answers: Vec<(std::path::PathBuf, Vec<rdpfile::trust::Redirection>)> = Vec::new();
+            for f in &files {
+                let Ok(file) = rdpfile::RdpFile::read(f) else { continue };
+                if crate::store::is_trusted(f) {
+                    continue;
+                }
+                let wanted = rdpfile::trust::assess(&file).redirections;
+                if wanted.is_empty() {
+                    answers.push((f.clone(), Vec::new()));
+                    continue;
+                }
+                let names: Vec<&str> = wanted.iter().map(|r| r.label()).collect();
+                let d = adw::AlertDialog::new(
+                    Some("Allow what this file asks for?"),
+                    Some(&format!("{}\nasks for access to: {}.\n\nThis file wasn't saved by rustytsc. What you allow is kept with the connection.", f.display(), names.join(", "))),
+                );
+                d.set_body_use_markup(false);
+                d.add_responses(&[("deny", "_Don't Allow"), ("allow", "_Allow")]);
+                d.set_close_response("deny");
+                let r = d.choose_future(Some(&m.win)).await;
+                answers.push((f.clone(), if r == "allow" { wanted } else { Vec::new() }));
+            }
+            let filter = move |p: &std::path::Path, file: &rdpfile::RdpFile| match answers.iter().find(|(a, _)| a == p) {
+                Some((_, allowed)) => rdpfile::trust::restrict(file, allowed),
+                None => file.clone(),
+            };
+            let Some(l) = m.launcher() else { return };
+            let Some(parent) = m.target_group() else { return };
+            let mut count = 0;
+            let mut errors = Vec::new();
+            let mut last = None;
+            if let Some(s) = l.store_mut().as_mut() {
+                for p in &paths {
+                    let r = if p.is_dir() { directory::import::import_folder(&mut s.dir, parent, p, &filter) } else { directory::import::import_rdp(&mut s.dir, parent, p, &filter).map(|c| (c, 1, Vec::new())) };
+                    match r {
+                        Ok((id, n, skipped)) => {
+                            count += n;
+                            last = Some(id);
+                            errors.extend(skipped);
+                        }
+                        Err(e) => errors.push(e.to_string()),
+                    }
+                }
+            }
+            for e in &errors {
+                eprintln!("import: {e}");
+            }
+            let skipped = errors.len();
+            let me2 = m.me.clone();
+            l.save_directory(Some(&m.window()), move |_| {
+                if let Some(m) = me2.upgrade() {
+                    m.reload();
+                    m.select(last);
+                    m.toast(&format!("{count} connection{} imported{}", if count == 1 { "" } else { "s" }, if skipped == 0 { String::new() } else { format!(", {skipped} skipped") }));
+                }
+            });
+        });
+    }
+}
+
+/// `.rdp` files under `dir` (no links, at most 32 levels).
+fn collect_rdp(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>, depth: usize) {
+    if depth > 32 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.filter_map(Result::ok) {
+        let p = e.path();
+        let Ok(meta) = std::fs::symlink_metadata(&p) else { continue };
+        if meta.is_dir() {
+            collect_rdp(&p, out, depth + 1);
+        } else if meta.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("rdp")) {
+            out.push(p);
+        }
+    }
+}
+
+/// The computer a connection reaches (its effective `full address`).
+fn computer(dir: &directory::Directory, id: NodeId) -> String {
+    match resolve::setting(dir, id, "full address") {
+        Some((directory::Value::Str(h), _)) => h,
+        _ => String::new(),
+    }
+}
+
+/// Whether a connection matches a search (lower case): its name, computer, notes or path.
+fn matches(dir: &directory::Directory, id: NodeId, query: &str) -> bool {
+    let Some(n) = dir.get(id) else { return false };
+    let hay = format!("{} {} {} {}", n.name, computer(dir, id), n.notes, dir.path(id)).to_lowercase();
+    query.split_whitespace().all(|w| hay.contains(w))
+}
+
+/// Ask for a name (new or renamed entry).
+fn ask_name(parent: &gtk::Window, heading: &str, current: &str, done: impl Fn(String) + 'static) {
+    let d = adw::AlertDialog::new(Some(heading), None);
+    d.add_responses(&[("cancel", "_Cancel"), ("ok", "_OK")]);
+    d.set_response_appearance("ok", adw::ResponseAppearance::Suggested);
+    d.set_default_response(Some("ok"));
+    d.set_close_response("cancel");
+    let list = gtk::ListBox::new();
+    list.add_css_class("boxed-list");
+    list.set_selection_mode(gtk::SelectionMode::None);
+    let e = adw::EntryRow::builder().title("Name").text(current).build();
+    e.set_activates_default(true);
+    list.append(&e);
+    d.set_extra_child(Some(&list));
+    d.set_focus(Some(&e));
+    let check = {
+        let d = d.clone();
+        move |t: &str| d.set_response_enabled("ok", !t.trim().is_empty() && !t.contains('/'))
+    };
+    check(current);
+    e.connect_changed(move |e| check(&e.text()));
+    d.connect_response(None, move |_, r| {
+        if r == "ok" {
+            done(e.text().trim().to_string());
+        }
+    });
+    d.present(Some(parent));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_matches_name_computer_notes_and_path() {
+        let mut d = directory::Directory::new();
+        let g = d.add(d.root, Kind::Group, "Production").unwrap();
+        let c = d.add(g, Kind::Connection, "web01").unwrap();
+        let n = d.get_mut(c).unwrap();
+        n.settings.insert("full address".into(), directory::Value::Str("web01.example.com".into()));
+        n.notes = "the shop's front end".into();
+        assert!(matches(&d, c, "web01"));
+        assert!(matches(&d, c, "example.com"));
+        assert!(matches(&d, c, "front end"));
+        assert!(matches(&d, c, "production web"));
+        assert!(!matches(&d, c, "database"));
+    }
+}
