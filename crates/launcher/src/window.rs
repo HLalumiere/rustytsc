@@ -78,6 +78,9 @@ pub struct Dialog {
     next_temp: Cell<u32>,
     /// The options are shown (the window then fits them).
     options_open: Cell<bool>,
+    /// The size `fit` last gave the window: a different one now means the user resized
+    /// it, and switching advanced settings then leaves it alone.
+    fitted: Cell<(i32, i32)>,
 }
 
 /// Whether `w`'s scrolled window asks for its content's full height (`on`: the window
@@ -163,6 +166,7 @@ impl Dialog {
             toasts,
             next_temp: Cell::new(1),
             options_open: Cell::new(false),
+            fitted: Cell::new((0, 0)),
         });
         d.build();
         match file {
@@ -321,7 +325,9 @@ impl Dialog {
             advanced.connect_toggled(move |b| {
                 if let Some(d) = me.upgrade() {
                     d.show_advanced(b.is_active());
-                    d.fit();
+                    if !d.resized_by_hand() {
+                        d.fit();
+                    }
                 }
             });
         }
@@ -335,6 +341,8 @@ impl Dialog {
         frame.set_child(Some(&self.options));
         options.append(&frame);
         self.show_advanced(false);
+        // Compact to start with: a fixed size (see fit).
+        self.win.set_resizable(false);
         options.set_visible(false);
         let revealer = gtk::Revealer::builder().child(&options).reveal_child(false).transition_type(gtk::RevealerTransitionType::SlideDown).build();
 
@@ -352,6 +360,9 @@ impl Dialog {
                 // doesn't slide: the options would roll up first and the window shrink
                 // only after, so they go and the window fits at once.
                 if b.is_active() {
+                    if let Some(me) = me.upgrade() {
+                        me.win.set_resizable(true);
+                    }
                     if let Some(c) = revealer.child() {
                         c.set_visible(true);
                     }
@@ -723,7 +734,17 @@ impl Dialog {
             560.min(max_w)
         };
         let (min_h, nat_h, _, _) = content.measure(gtk::Orientation::Vertical, w);
-        self.win.set_default_size(w, nat_h.min(max_h).max(min_h));
+        let h = nat_h.min(max_h).max(min_h);
+        self.win.set_default_size(w, h);
+        self.fitted.set((w, h));
+        // The compact dialog has a fixed size, as mstsc's does (GTK can't fix only the
+        // height: a window is resizable or not).
+        self.win.set_resizable(self.options_open.get());
+    }
+
+    /// Whether the window has a size other than the one `fit` gave it (or is maximized).
+    fn resized_by_hand(&self) -> bool {
+        self.win.is_maximized() || (self.win.width(), self.win.height()) != self.fitted.get()
     }
 
     /// Show or hide the advanced settings: rows, then groups and pages left empty.
