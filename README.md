@@ -178,7 +178,7 @@ Run from the terminal, `rustytsc-session` asks its questions there; started by `
 
 ## Command line
 
-`rustytsc [file.rdp] [/v:host] [/edit file.rdp] [switches]` is the launcher: no file opens the dialog, a file or `/v:` connects at once, `/edit` opens a file in the dialog, and every other switch below goes to the session (give ours as `--name=value` there). One rustytsc runs per user: a later `rustytsc ...` hands its command line to the running one (a dialog for each file, the one already showing a file brought forward) and exits at once; `--new-instance` runs apart.
+`rustytsc [file.rdp] [/v:host] [/edit file.rdp] [switches]` is the launcher: no file opens the dialog, a file or `/v:` connects at once, `/edit` opens a file in the dialog, and every other switch below goes to the session (give ours as `--name=value` there). The dialog follows the desktop's light or dark style (on WSL, Windows' app mode), or the one picked in its menu (Appearance), and links to this page at the bottom. One rustytsc runs per user: a later `rustytsc ...` hands its command line to the running one (a dialog for each file, the one already showing a file brought forward) and exits at once; `--new-instance` runs apart.
 
 `rustytsc-session [file.rdp] [switches]`. Switches win over the file. There are two styles:
 - **mstsc's switches** are written as mstsc takes them: `/name` or `/name:value`, any case. `-name` works too.

@@ -1233,3 +1233,15 @@ args = ["/edit"]
 steps = "Before starting, close every other rustytsc window (a running one would take this case's start over). A dialog opens for this case's file. In a terminal, from the repository folder, run ~/.cache/rustytsc/target/debug/rustytsc /edit local/livetest/U7.rdp: the command ends at once and the same dialog comes forward; no second one opens. Run ~/.cache/rustytsc/target/debug/rustytsc with nothing after it: it ends at once, and a second dialog opens with your usual settings; close it. Then Connect in the first dialog (answer the certificate and credentials dialogs if they come)."
 pass = "Both later commands end at once; the same file brings its dialog forward instead of a second one; a plain start opens a second dialog in the same app; the first dialog connects."
 require_log = ["a later start handed over: the dialog for ", "session 1: connected"]
+
+[[case]]
+id = "U8"
+area = "launcher"
+title = "The dialog's look: title, icon, light and dark, the project link"
+group = "dialog-look"
+requires = ["launcher"]
+launcher = true
+args = ["/edit"]
+steps = "The dialog's title reads \"rustytsc - Remote Desktop Connection\", with the rustytsc icon at the left of the title bar. It is dark if your desktop is (on WSL: Windows' app mode, Settings > Personalization > Colors). ☰ > Appearance > Light: the dialog turns light at once; Dark: dark; Follow the system: as at the start. Pick Dark, close the dialog's question dialogs if any, and note it stays so for the next start. Click github.com/HLalumiere/rustytsc at the bottom: the project's page opens in your browser. Then Connect (answer the certificate and credentials dialogs if they come): they follow the same appearance."
+pass = "The title and icon show; Light, Dark and Follow the system switch at once, the system one matching your desktop; the link opens the project's page; the questions follow the appearance; it connects."
+require_log = ["session 1: connected"]

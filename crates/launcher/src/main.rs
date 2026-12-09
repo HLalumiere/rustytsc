@@ -6,6 +6,7 @@
 //! once; `rustytsc /edit file.rdp` opens the file in the dialog (see [`args`]).
 
 mod app;
+mod appearance;
 mod args;
 mod devices;
 mod model;
@@ -60,6 +61,7 @@ fn main() -> ExitCode {
         let inherit = a.inherit_output;
         app.connect_startup(move |app| {
             gtk::Window::set_default_icon_name(promptproto::APP_ID);
+            appearance::install(app);
             *launcher.borrow_mut() = Some(app::Launcher::new(app.clone(), binary.clone(), inherit));
         });
     }

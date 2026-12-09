@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 
 use adw::prelude::*;
-use gtk::{gio, glib};
+use gtk::{gdk, gio, glib};
 use rdpfile::RdpFile;
 
 use crate::app::Launcher;
@@ -120,6 +120,37 @@ fn rdp_filters() -> (gio::ListStore, gtk::FileFilter) {
     (store, f)
 }
 
+/// The project's page, at the bottom of the dialog. WSL has no browser of its own: there
+/// Windows' default browser opens it.
+fn repo_link() -> gtk::LinkButton {
+    const URL: &str = env!("CARGO_PKG_REPOSITORY");
+    let link = gtk::LinkButton::with_label(URL, URL.trim_start_matches("https://"));
+    link.add_css_class("caption");
+    link.set_halign(gtk::Align::Center);
+    link.set_tooltip_text(Some("The rustytsc project: source, issues and releases"));
+    link.connect_activate_link(|l| {
+        if !promptproto::is_wsl() {
+            return glib::Propagation::Proceed;
+        }
+        match std::process::Command::new("explorer.exe").arg(l.uri().as_str()).spawn() {
+            Ok(mut child) => {
+                // Reaped on a thread: explorer.exe ends as soon as it hands the page over.
+                std::thread::spawn(move || child.wait());
+                l.set_visited(true);
+                glib::Propagation::Stop
+            }
+            Err(_) => glib::Propagation::Proceed,
+        }
+    });
+    link
+}
+
+/// The app's icon, built in.
+fn app_icon() -> gdk::Texture {
+    let png = include_bytes!("../../../data/icons/hicolor/64x64/apps/io.github.hlalumiere.rustytsc.png");
+    gdk::Texture::from_bytes(&glib::Bytes::from_static(png)).expect("the built-in icon is a PNG")
+}
+
 /// On WSL, WSLg matches a window to its desktop entry by the entry's last name part only
 /// (see `promptproto::app_id`), so the window says `rustytsc` there.
 pub fn fix_app_id(win: &gtk::Window) {
@@ -136,7 +167,7 @@ pub fn fix_app_id(win: &gtk::Window) {
 impl Dialog {
     /// Build the dialog for `file` (else Default.rdp).
     pub fn new(launcher: &Rc<Launcher>, file: Option<PathBuf>, switches: Vec<String>) -> Rc<Self> {
-        let win = adw::ApplicationWindow::builder().application(&launcher.app).title("Remote Desktop Connection").default_width(560).resizable(true).build();
+        let win = adw::ApplicationWindow::builder().application(&launcher.app).title("rustytsc - Remote Desktop Connection").default_width(560).resizable(true).build();
         fix_app_id(win.upcast_ref());
         let toasts = adw::ToastOverlay::new();
         let computer = adw::EntryRow::builder().title("Computer").build();
@@ -201,6 +232,12 @@ impl Dialog {
         menu.append(Some("_Open…"), Some("win.open"));
         menu.append(Some("_Save"), Some("win.save"));
         menu.append(Some("Save _As…"), Some("win.save-as"));
+        menu.append_submenu(Some("A_ppearance"), &crate::appearance::menu());
+        // Our icon where Windows puts a window's (built in: shown before any install).
+        let icon = gtk::Image::from_paintable(Some(&app_icon()));
+        icon.set_pixel_size(20);
+        icon.set_margin_start(4);
+        header.pack_start(&icon);
         let menu_button = gtk::MenuButton::builder().icon_name("open-menu-symbolic").menu_model(&menu).tooltip_text("Connection settings").build();
         header.pack_end(&menu_button);
         for (name, f) in [("open", Self::ask_open as fn(&Rc<Self>)), ("save", Self::save), ("save-as", Self::ask_save_as)] {
@@ -426,6 +463,7 @@ impl Dialog {
         content.append(&compact);
         content.append(&revealer);
         content.append(&buttons);
+        content.append(&repo_link());
         self.toasts.set_child(Some(&content));
         let view = adw::ToolbarView::new();
         view.add_top_bar(&header);
