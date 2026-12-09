@@ -1149,7 +1149,7 @@ Only when {}", why.join(" and "));
             return;
         }
         let launch = Launch { file: Some(temp.clone()), trusted, switches: self.switches.clone() };
-        if launcher.start(launch, &host, Some(temp), Some(self)) {
+        if launcher.start(launch, &host, Some(temp), Some(self)).is_some() {
             self.win.set_visible(false);
         }
         self.fill_recent();

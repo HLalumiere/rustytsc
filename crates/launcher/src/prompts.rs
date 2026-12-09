@@ -224,3 +224,32 @@ pub fn error(message: &str, log: Option<std::path::PathBuf>, done: impl Fn() + '
     });
     d
 }
+
+/// Ask for the connections directory's password. `answer` gets it, or `None` for a
+/// cancel.
+pub fn directory_password(wrong: bool, answer: impl FnOnce(Option<zeroize::Zeroizing<String>>) + 'static) -> adw::AlertDialog {
+    let body = if wrong { "That password is wrong. Try again." } else { "The desktop keyring doesn't open your connections directory, so it needs its password." };
+    let d = adw::AlertDialog::new(Some("Connections directory password"), Some(body));
+    d.set_body_use_markup(false);
+    d.add_responses(&[("cancel", "_Cancel"), ("ok", "_Open")]);
+    d.set_response_appearance("ok", adw::ResponseAppearance::Suggested);
+    d.set_default_response(Some("ok"));
+    d.set_close_response("cancel");
+    let list = gtk::ListBox::new();
+    list.add_css_class("boxed-list");
+    list.set_selection_mode(gtk::SelectionMode::None);
+    let pass_row = adw::PasswordEntryRow::builder().title("Password").build();
+    pass_row.set_activates_default(true);
+    list.append(&pass_row);
+    d.set_extra_child(Some(&list));
+    d.set_focus(Some(&pass_row));
+    let answer = std::cell::RefCell::new(Some(answer));
+    d.connect_response(None, move |_, resp| {
+        let pw = (resp == "ok").then(|| zeroize::Zeroizing::new(pass_row.text().to_string()));
+        pass_row.set_text("");
+        if let Some(a) = answer.borrow_mut().take() {
+            a(pw);
+        }
+    });
+    d
+}

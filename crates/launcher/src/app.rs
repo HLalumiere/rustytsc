@@ -11,7 +11,8 @@ use std::rc::{Rc, Weak};
 
 use adw::prelude::*;
 use gtk::{gio, glib};
-use promptproto::{LineReader, Status, ToLauncher, ToSession};
+use promptproto::{AuthKind, CredAnswer, LineReader, Secret, Status, ToLauncher, ToSession};
+use zeroize::Zeroizing;
 
 use crate::args::Action;
 use crate::spawn::{self, Launch};
@@ -33,6 +34,8 @@ struct Running {
     ended: Option<(bool, String)>,
     /// Its open questions, closed if it goes away.
     dialogs: Vec<adw::AlertDialog>,
+    /// Accounts from the connections directory, given when it first asks for each.
+    provided: Vec<(AuthKind, String, Zeroizing<String>)>,
     _hold: gio::ApplicationHoldGuard,
 }
 
@@ -46,12 +49,14 @@ pub struct Launcher {
     next: Cell<u32>,
     /// The connection dialogs: shown, or hidden while their session runs.
     dialogs: RefCell<Vec<Rc<Dialog>>>,
+    /// The connections directory, once opened (decrypted only in this process).
+    directory: RefCell<Option<directory::Store>>,
     me: Weak<Launcher>,
 }
 
 impl Launcher {
     pub fn new(app: adw::Application, binary: PathBuf, inherit_output: bool) -> Rc<Self> {
-        Rc::new_cyclic(|me| Self { app, binary, inherit_output, sessions: Default::default(), next: Cell::new(1), dialogs: Default::default(), me: me.clone() })
+        Rc::new_cyclic(|me| Self { app, binary, inherit_output, sessions: Default::default(), next: Cell::new(1), dialogs: Default::default(), directory: Default::default(), me: me.clone() })
     }
 
     /// The session binary (it also lists the devices the pickers offer).
@@ -64,7 +69,9 @@ impl Launcher {
         match action {
             Action::Dialog(file) => self.dialog(file.clone(), pass.to_vec()),
             Action::Connect(file) => crate::connect_now(self, file.as_deref(), pass),
-            Action::Help | Action::Version => {}
+            Action::Entry(path) => self.connect_entry(path, pass),
+            // Run in the calling process (main), never handed over.
+            Action::List | Action::Import { .. } | Action::DirectoryPassword | Action::Help | Action::Version => {}
         }
     }
 
@@ -104,7 +111,7 @@ impl Launcher {
 
     /// Start a session (from `dialog`, if it came from one). `host` names its log; `temp`
     /// is a file to remove when it ends. Errors are shown (over the dialog when it shows).
-    pub fn start(&self, launch: Launch, host: &str, temp: Option<PathBuf>, dialog: Option<&Rc<Dialog>>) -> bool {
+    pub fn start(&self, launch: Launch, host: &str, temp: Option<PathBuf>, dialog: Option<&Rc<Dialog>>) -> Option<u32> {
         let dialog = dialog.map(Rc::downgrade);
         let id = self.next.get();
         self.next.set(id + 1);
@@ -121,14 +128,14 @@ impl Launcher {
                     let _ = std::fs::remove_file(t);
                 }
                 self.show_error(&format!("Couldn't start {}: {e}", self.binary.display()), None, dialog.as_ref());
-                return false;
+                return None;
             }
         };
         let pid = started.child.id();
         eprintln!("session {id}: started {} (pid {pid}){}", self.binary.display(), log.as_ref().map_or(String::new(), |l| format!(", log {}", l.display())));
         let Ok(reader) = started.socket.try_clone() else {
             self.show_error("Couldn't set up the session's socket.", log, dialog.as_ref());
-            return false;
+            return None;
         };
         self.sessions.borrow_mut().insert(
             id,
@@ -142,6 +149,7 @@ impl Launcher {
                 cancelled: false,
                 ended: None,
                 dialogs: Vec::new(),
+                provided: Vec::new(),
                 _hold: self.app.hold(),
             },
         );
@@ -174,7 +182,96 @@ impl Launcher {
                 l.on_exit(id, status);
             }
         });
-        true
+        Some(id)
+    }
+
+    /// `--connect=Group/Name`: open the directory (asking for its password if the
+    /// keyring can't), then connect that entry.
+    pub fn connect_entry(self: &Rc<Self>, path: &str, pass: &[String]) {
+        let hold = self.app.hold();
+        let me = self.me.clone();
+        let (path, pass) = (path.to_string(), pass.to_vec());
+        self.open_directory(
+            None,
+            Box::new(move |ok| {
+                let _ = &hold;
+                if let (true, Some(l)) = (ok, me.upgrade()) {
+                    l.connect_opened(&path, &pass);
+                }
+            }),
+        );
+    }
+
+    /// Make sure the directory is open, then `then(true)`; `then(false)` if it can't be
+    /// (the user was told why, or cancelled).
+    fn open_directory(self: &Rc<Self>, password: Option<Zeroizing<String>>, then: Box<dyn FnOnce(bool)>) {
+        if self.directory.borrow().is_some() {
+            return then(true);
+        }
+        let path = directory::default_path();
+        if !path.exists() {
+            self.show_error("There is no connections directory yet. Create one in a terminal with\nrustytsc --import=FILE.rdp (or a folder of them).", None, None);
+            return then(false);
+        }
+        match directory::Store::open(&path, Some(&directory::keyring::Keyring), password.as_deref().map(String::as_str)) {
+            Ok(s) => {
+                *self.directory.borrow_mut() = Some(s);
+                then(true)
+            }
+            Err(e @ (directory::Error::NeedPassword | directory::Error::WrongPassword)) => {
+                let me = self.me.clone();
+                let d = prompts::directory_password(matches!(e, directory::Error::WrongPassword), move |pw| match (pw, me.upgrade()) {
+                    (Some(pw), Some(l)) => l.open_directory(Some(pw), then),
+                    _ => then(false),
+                });
+                prompts::present(&d, self.parent(None).as_ref());
+            }
+            Err(e) => {
+                self.show_error(&format!("Couldn't open the connections directory: {e}"), None, None);
+                then(false)
+            }
+        }
+    }
+
+    /// Connect the entry at `path` of the open directory: its effective settings in a
+    /// private runtime file, its accounts kept to answer the session's questions.
+    fn connect_opened(self: &Rc<Self>, path: &str, pass: &[String]) {
+        use directory::{resolve, Account, Kind};
+        let found = {
+            let guard = self.directory.borrow();
+            let Some(s) = guard.as_ref() else { return };
+            match s.dir.find(path) {
+                Ok(id) if s.dir.get(id).is_some_and(|n| n.kind == Kind::Connection) => {
+                    let file = resolve::to_rdp(&s.dir, id);
+                    let host = file.get_str("full address").unwrap_or_default().to_string();
+                    let mut provided = Vec::new();
+                    for (account, kind) in [(Account::Server, AuthKind::Server), (Account::Gateway, AuthKind::Gateway)] {
+                        if let Some((c, _)) = resolve::credentials(&s.dir, id, account).filter(|(c, _)| !c.password.is_empty()) {
+                            provided.push((kind, account_name(c), c.password.clone()));
+                        }
+                    }
+                    Ok((file, host, provided))
+                }
+                Ok(_) => Err(format!("{path} is a group; --connect takes a connection.")),
+                Err(e) => Err(format!("{e}.")),
+            }
+        };
+        let (file, host, provided) = match found {
+            Ok(f) => f,
+            Err(e) => return self.show_error(&e, None, None),
+        };
+        let Some(temp) = store::runtime_dir().map(|d| d.join(format!("entry-{}-{}.rdp", std::process::id(), self.next.get()))) else {
+            return self.show_error("There is no private folder to write the connection's settings to.", None, None);
+        };
+        if let Err(e) = store::write_private(&temp, &file.to_bytes()) {
+            return self.show_error(&format!("Couldn't write the connection's settings: {e}"), None, None);
+        }
+        let launch = Launch { file: Some(temp.clone()), trusted: true, switches: pass.to_vec() };
+        if let Some(id) = self.start(launch, &host, Some(temp), None) {
+            if let Some(r) = self.sessions.borrow_mut().get_mut(&id) {
+                r.provided = provided;
+            }
+        }
     }
 
     /// Write an answer to session `id`.
@@ -217,6 +314,18 @@ impl Launcher {
                 return;
             }
             ToLauncher::Credentials { id: q, kind, host, user, retry, remember } => {
+                // The directory's account, the first time each is asked for; asked again
+                // (refused), the dialog shows.
+                let given = self.sessions.borrow_mut().get_mut(&id).and_then(|r| {
+                    let i = r.provided.iter().position(|(k, ..)| *k == kind)?;
+                    let p = r.provided.remove(i);
+                    (!retry).then_some(p)
+                });
+                if let Some((_, user, password)) = given {
+                    eprintln!("session {id}: signs in with the directory's account");
+                    reply(ToSession::Credentials { id: q, answer: Some(CredAnswer { user, password: Secret(password), remember: false }) });
+                    return;
+                }
                 eprintln!("session {id}: asks for credentials ({})", if kind.is_pin() { "a PIN" } else { "an account" });
                 prompts::credentials(q, kind, &host, &user, retry, remember, reply)
             }
@@ -333,6 +442,15 @@ impl Launcher {
 /// (a plain `rustytsc /edit pc.rdp` brings forward the dialog opened with `/f`).
 fn same_dialog(open: Option<&std::path::Path>, open_switches: &[String], file: Option<&std::path::Path>, switches: &[String]) -> bool {
     open == file && (switches.is_empty() || switches == open_switches)
+}
+
+/// How an account is written for the session: `DOMAIN\user` when the domain is apart.
+fn account_name(c: &directory::Credentials) -> String {
+    if c.domain.is_empty() || c.user.contains(['\\', '@']) {
+        c.user.clone()
+    } else {
+        format!("{}\\{}", c.domain, c.user)
+    }
 }
 
 #[cfg(test)]

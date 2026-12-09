@@ -13,6 +13,15 @@ pub enum Action {
     Dialog(Option<PathBuf>),
     /// Connect now: this file (else Default.rdp, with `/v:` on top).
     Connect(Option<PathBuf>),
+    /// `--connect=Group/Name`: connect a directory entry.
+    Entry(String),
+    /// `--list`: print the directory's tree (no secrets).
+    List,
+    /// `--import=PATH` (repeatable; `.rdp` files, folders, `.rtd` directories), into the
+    /// group `--into=Group/Sub` (else the top).
+    Import { paths: Vec<PathBuf>, into: Option<String> },
+    /// `--directory-password`: set, change or remove the directory's password.
+    DirectoryPassword,
     Help,
     Version,
 }
@@ -42,6 +51,11 @@ impl Args {
                 *f = cwd.join(&*f);
             }
         }
+        if let (Some(cwd), Action::Import { paths, .. }) = (cwd, &mut self.action) {
+            for f in paths.iter_mut().filter(|f| f.is_relative()) {
+                *f = cwd.join(&*f);
+            }
+        }
         self
     }
 }
@@ -55,6 +69,16 @@ usage: rustytsc [file.rdp] [/v:host[:port]] [switches]
   file.rdp         connect with this file (asks first if it is not one rustytsc saved)
   /v:host[:port]   connect to this computer, with the dialog's last settings
   /edit file.rdp   open this file in the connection dialog
+
+The connections directory (encrypted, ~/.local/share/rustytsc/connections.rtd; opened by
+the desktop keyring, else its password):
+  --connect=Group/Name     connect this entry of the directory
+  --list                   print the directory's groups and connections (no passwords)
+  --import=PATH            add .rdp files, folders of them, or another .rtd directory
+                           (repeatable; creates the directory if there is none yet)
+  --into=Group/Sub         the group --import adds to (else the top)
+  --directory-password     set, change or remove the directory's password
+
   /?, --help       this help
   --version        print the version
 
@@ -94,7 +118,25 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Args, String> {
     let mut help = false;
     let mut version = false;
     let mut files_only = false;
+    let mut entry: Option<String> = None;
+    let mut list = false;
+    let mut imports: Vec<PathBuf> = Vec::new();
+    let mut into: Option<String> = None;
+    let mut directory_password = false;
+    // `--connect NAME` and `--import PATH`: the next argument is the value.
+    let mut wants: Option<&str> = None;
     for a in args {
+        match wants.take() {
+            Some("connect") => {
+                entry = Some(a);
+                continue;
+            }
+            Some("import") => {
+                imports.push(PathBuf::from(a));
+                continue;
+            }
+            _ => {}
+        }
         if files_only || !is_switch(&a) {
             if file.replace(PathBuf::from(&a)).is_some() {
                 return Err(format!("more than one file ({a})"));
@@ -108,6 +150,19 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Args, String> {
             (true, "help") | (false, "?") => help = true,
             (true, "version") => version = true,
             (true, "new-instance") => new_instance = true,
+            (true, "connect") => match a.split_once('=') {
+                Some((_, v)) if !v.trim().is_empty() => entry = Some(v.to_string()),
+                Some(_) => return Err("--connect=Group/Name".into()),
+                None => wants = Some("connect"),
+            },
+            (true, "list") => list = true,
+            (true, "import") => match a.split_once('=') {
+                Some((_, v)) if !v.is_empty() => imports.push(PathBuf::from(v)),
+                Some(_) => return Err("--import=PATH".into()),
+                None => wants = Some("import"),
+            },
+            (true, "into") => into = Some(a.split_once('=').map(|(_, v)| v.to_string()).ok_or("--into=Group/Sub")?),
+            (true, "directory-password") => directory_password = true,
             (true, "session-binary") => {
                 let v = a.split_once('=').map(|(_, v)| v).filter(|v| !v.is_empty()).ok_or("--session-binary=PATH")?;
                 session_binary = Some(PathBuf::from(v));
@@ -131,10 +186,31 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Args, String> {
             _ => pass.push(a),
         }
     }
+    if let Some(w) = wants {
+        return Err(format!("--{w} needs a value"));
+    }
+    let directory_actions = [entry.is_some(), list, !imports.is_empty(), directory_password].iter().filter(|b| **b).count();
+    if directory_actions > 1 {
+        return Err("give only one of --connect, --list, --import and --directory-password".into());
+    }
+    if into.is_some() && imports.is_empty() {
+        return Err("--into goes with --import".into());
+    }
+    if directory_actions == 1 && (file.is_some() || edit || server) {
+        return Err("a directory option goes without a file, /edit or /v:".into());
+    }
     let action = if help {
         Action::Help
     } else if version {
         Action::Version
+    } else if let Some(e) = entry {
+        Action::Entry(e)
+    } else if list {
+        Action::List
+    } else if !imports.is_empty() {
+        Action::Import { paths: imports, into }
+    } else if directory_password {
+        Action::DirectoryPassword
     } else if edit {
         Action::Dialog(Some(file.ok_or("/edit needs a file")?))
     } else if file.is_some() || server {
@@ -148,6 +224,34 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Args, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pv(v: &[&str]) -> Result<Args, String> {
+        parse(v.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn directory_options() {
+        assert_eq!(pv(&["--connect=Production/EU/web01"]).unwrap().action, Action::Entry("Production/EU/web01".into()));
+        assert_eq!(pv(&["--connect", "Lab/pc 1", "/f"]).unwrap().action, Action::Entry("Lab/pc 1".into()));
+        assert_eq!(pv(&["--connect", "Lab/pc", "/f"]).unwrap().pass, ["/f"]);
+        assert_eq!(pv(&["--list"]).unwrap().action, Action::List);
+        assert_eq!(
+            pv(&["--import=a.rdp", "--import", "Servers", "--into=Lab"]).unwrap().action,
+            Action::Import { paths: vec!["a.rdp".into(), "Servers".into()], into: Some("Lab".into()) }
+        );
+        assert_eq!(pv(&["--directory-password"]).unwrap().action, Action::DirectoryPassword);
+        assert!(pv(&["--connect"]).is_err());
+        assert!(pv(&["--connect="]).is_err());
+        assert!(pv(&["--list", "--import=a.rdp"]).is_err());
+        assert!(pv(&["--into=Lab"]).is_err());
+        assert!(pv(&["--connect=x", "pc.rdp"]).is_err());
+    }
+
+    #[test]
+    fn imports_are_taken_from_the_callers_folder() {
+        let a = pv(&["--import=a.rdp", "--import=/abs/b"]).unwrap().resolve(Some(std::path::Path::new("/home/me")));
+        assert_eq!(a.action, Action::Import { paths: vec!["/home/me/a.rdp".into(), "/abs/b".into()], into: None });
+    }
     use std::path::Path;
 
     fn p(s: &str) -> Result<Args, String> {

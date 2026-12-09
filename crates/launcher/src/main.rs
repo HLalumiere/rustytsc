@@ -9,6 +9,7 @@ mod app;
 mod appearance;
 mod args;
 mod devices;
+mod dircli;
 mod model;
 mod prompts;
 mod resize;
@@ -45,6 +46,15 @@ fn main() -> ExitCode {
             println!("rustytsc {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
         }
+        // The directory from the terminal, in this process.
+        Action::List => return dircli::list(),
+        Action::Import { paths, into } => {
+            let cwd = std::env::current_dir().ok();
+            let a = args::Args { action: Action::Import { paths, into }, ..a }.resolve(cwd.as_deref());
+            let Action::Import { paths, into } = a.action else { unreachable!() };
+            return dircli::import(&paths, into.as_deref());
+        }
+        Action::DirectoryPassword => return dircli::set_password(),
         _ => {}
     }
     quiet_driver_probing();
@@ -79,7 +89,8 @@ fn main() -> ExitCode {
                 Action::Dialog(None) => "the dialog".into(),
                 Action::Connect(Some(f)) => format!("connect with {}", f.display()),
                 Action::Connect(None) => "connect".into(),
-                Action::Help | Action::Version => "nothing".into(),
+                Action::Entry(e) => format!("connect {e} from the directory"),
+                _ => "nothing".into(),
             };
             eprintln!("rustytsc: a later start handed over: {what}");
         }

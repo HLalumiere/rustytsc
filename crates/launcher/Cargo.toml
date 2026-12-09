@@ -19,6 +19,7 @@ zeroize.workspace = true
 libc = "0.2"
 # SHA-256 of saved files (the system OpenSSL, which FreeRDP links too).
 openssl = "0.10"
+directory = { path = "../directory" }
 gtk = { package = "gtk4", version = "0.10", features = ["v4_14"] }
 adw = { package = "libadwaita", version = "0.8", features = ["v1_5"] }
 gdk-wayland = { package = "gdk4-wayland", version = "0.10" }
