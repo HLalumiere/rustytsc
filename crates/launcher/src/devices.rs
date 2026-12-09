@@ -80,7 +80,12 @@ pub fn set_items(f: &mut RdpFile, key: &str, items: &[String]) {
             seen.push(i.to_string());
         }
     }
-    f.set_str(key, seen.join(&separator(key).to_string()));
+    // None chosen: no line at all (an empty one means the same and reads as a mistake).
+    if seen.is_empty() {
+        f.remove(key);
+    } else {
+        f.set_str(key, seen.join(&separator(key).to_string()));
+    }
 }
 
 fn separator(key: &str) -> char {
@@ -124,6 +129,8 @@ mod tests {
         assert_eq!(f.get_str("drivestoredirect"), Some("/data;DynamicDrives"));
         set_items(&mut f, "selectedmonitors", &["1".into(), "0".into()]);
         assert_eq!(f.get_str("selectedmonitors"), Some("1,0"));
+        set_items(&mut f, "selectedmonitors", &[]);
+        assert_eq!(f.get_str("selectedmonitors"), None, "none chosen writes no line");
         assert_eq!(summary("selectedmonitors", &[]), "All monitors");
         assert_eq!(summary("drivestoredirect", &["*".into()]), "All");
         assert_eq!(summary("drivestoredirect", &["/data".into(), "DynamicDrives".into()]), "/data, drives connected later");
