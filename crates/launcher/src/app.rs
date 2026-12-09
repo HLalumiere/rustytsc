@@ -72,7 +72,7 @@ impl Launcher {
     /// else a new one. (A hidden dialog belongs to its session, and stays so.)
     fn dialog(self: &Rc<Self>, file: Option<PathBuf>, switches: Vec<String>) {
         let file = file.map(|f| std::fs::canonicalize(&f).unwrap_or(f));
-        let open = self.dialogs.borrow().iter().find(|d| d.window().is_visible() && d.path() == file && d.switches() == switches).cloned();
+        let open = self.dialogs.borrow().iter().find(|d| d.window().is_visible() && same_dialog(d.path().as_deref(), d.switches(), file.as_deref(), &switches)).cloned();
         if let Some(d) = open {
             d.window().present();
             return;
@@ -324,5 +324,33 @@ impl Launcher {
         for d in gone {
             d.window().close();
         }
+    }
+}
+
+/// Whether a dialog showing `open` (opened with `open_switches`) is the one a start for
+/// `file` with `switches` asks for: the same file, and no switches of its own that differ
+/// (a plain `rustytsc /edit pc.rdp` brings forward the dialog opened with `/f`).
+fn same_dialog(open: Option<&std::path::Path>, open_switches: &[String], file: Option<&std::path::Path>, switches: &[String]) -> bool {
+    open == file && (switches.is_empty() || switches == open_switches)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_dialog;
+    use std::path::Path;
+
+    #[test]
+    fn the_same_file_brings_its_dialog_forward() {
+        let pc = Some(Path::new("/home/me/pc.rdp"));
+        let f = ["/f".to_string()];
+        assert!(same_dialog(pc, &[], pc, &[]));
+        // Opened with switches (as the live test runner does); a plain start finds it.
+        assert!(same_dialog(pc, &f, pc, &[]));
+        assert!(same_dialog(pc, &f, pc, &f));
+        // Switches of its own that differ: a dialog of its own.
+        assert!(!same_dialog(pc, &[], pc, &f));
+        assert!(!same_dialog(pc, &[], Some(Path::new("/home/me/other.rdp")), &[]));
+        assert!(!same_dialog(None, &[], pc, &[]));
+        assert!(same_dialog(None, &[], None, &[]));
     }
 }
