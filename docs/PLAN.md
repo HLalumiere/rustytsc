@@ -302,20 +302,32 @@ Cheapest layer first. Every live finding becomes a unit test, a recorded replay 
 - **One more crate** (`argon2`), unless scrypt is preferred.
 
 ## Versions
-Set 2026-12-09 from where things stood: **0.5.0**. M0 to M3 are done, and they are the core client (connecting, full screen on several monitors, GPU rendering and video). M4 and M5 are mostly done but partly untested (gateway, Kerberos, Entra ID, and a bare-metal check). M6 has P1 to P3 of seven steps, and no CI or packages.
+**The minor version is the percentage of the whole project done**, so 0.64.0 means about 64 %, and 1.0.0 means everything below is done. Each part has a weight (its share of the whole work) and a share done:
 
-Each milestone below that completes raises the minor version and gets a `vX.Y.0` tag:
+| Part | Weight | Done | Counts | What is left |
+|---|---|---|---|---|
+| M0 Foundation | 8 | 100 % | 8.0 | |
+| M1 First pixels | 12 | 100 % | 12.0 | |
+| M2 mstsc fullscreen | 10 | 95 % | 9.5 | HiDPI, fractional scaling and shortcut capture checked on bare metal |
+| M3 Acceleration | 10 | 90 % | 9.0 | zero-copy H.264 and relative mouse on bare metal |
+| M4 Redirection | 12 | 75 % | 9.0 | smart cards, serial ports, touch and pen, PipeWire output, location from GeoClue |
+| M5 Enterprise | 12 | 55 % | 6.6 | RD Gateway checked live, Kerberos/KDC proxy, smart card logon, Entra ID, RemoteApp transparency |
+| P1 Settings catalog | 4 | 100 % | 4.0 | |
+| P2 Single instance | 2 | 100 % | 2.0 | |
+| P3 Connections directory | 4 | 100 % | 4.0 | |
+| P4 Manager window | 7 | 0 % | 0 | |
+| P5 Tabs (hosted sessions) | 8 | 0 % | 0 | |
+| P6 Detach and attach | 4 | 0 % | 0 | |
+| P7 dmabuf, relative mouse in tabs, thumbnails | 3 | 0 % | 0 | |
+| CI and packages (Flatpak, deb, rpm, notices) | 4 | 0 % | 0 | |
+| **Total** | **100** | | **64.1** | |
 
-| Version | When |
-|---|---|
-| 0.5.0 | the starting point (tagged `v0.5.0`) |
-| 0.6.0 | M4 done: redirection complete, smart cards, touch and pen included |
-| 0.7.0 | M5 done: RD Gateway, Kerberos/KDC proxy and Entra ID checked live |
-| 0.8.0 | P4: the manager window |
-| 0.9.0 | P5 and P6: connections in tabs, detaching and coming back |
-| 1.0.0 | P7, CI and packages (Flatpak, deb, rpm), and the bare-metal checks passed |
+Set 2026-12-09: **0.64.0**, tagged `v0.64.0`.
 
-- **Patch versions:** a feature branch merged within a milestone, a fix, or an optimization raises the patch version (0.5.1, 0.5.2, ...). These merges get no tag; only milestones are tagged.
+**How the version moves:**
+- **When a milestone or step completes:** the version is recounted from this table and becomes the minor version, for example 0.72.0 after P4. The completion is tagged `vX.Y.0`, and the table is updated in the same merge.
+- **Merges between milestones:** a feature branch, a fix or an optimization raises the patch version (0.64.1, 0.64.2, ...) and gets no tag.
+- **1.0.0:** every row at 100 %.
 
 ## Milestones
 - **M0 — Foundation:** workspace, vendored FreeRDP build in WSL2, `freerdp-sys` bindgen, `rdpfile` with a test corpus of real-world .rdp files (UTF-16 with BOM, signed, RemoteApp, gateway), and `layout` with its unit tests.

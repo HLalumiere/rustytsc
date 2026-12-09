@@ -25,7 +25,7 @@ mind, and please report bugs, especially security ones.
 
 ## Status
 
-Early development, version **0.5.0**. **M0 to M3 are done; M4 (redirection), M5 (enterprise) and M6 (the app: P1 to P3 done) are in progress.** Each finished milestone raises the minor version and is tagged, up to 1.0.0 (see [Versions](docs/PLAN.md#versions)).
+Early development, version **0.64.0** (about 64 % of the whole project). **M0 to M3 are done; M4 (redirection), M5 (enterprise) and M6 (the app: P1 to P3 done) are in progress.** The minor version is the share done, recounted and tagged at each finished milestone (see [Versions](docs/PLAN.md#versions)).
 - **Today:** you can connect to a Windows host in a window or fullscreen, on one or several monitors, with GPU rendering and H.264 video, keyboard, mouse and cursors. Sound, the microphone, the clipboard (text, HTML, RTF, images and files), drives, printers, cameras and USB devices are redirected. Remote programs can run in windows of their own (RemoteApp).
 - **Still needed:** some features are built but still need a check on a Linux desktop without WSL (see "To do").
 
