@@ -150,6 +150,194 @@ pub fn subtree(dir: &Directory, id: NodeId) -> Result<Directory, Error> {
     Ok(out)
 }
 
+/// What to do with an imported entry whose name is taken where it goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnConflict {
+    /// The imported one takes the place of the one there.
+    Replace,
+    /// Both stay; the imported one gets a free name ("web01 (2)").
+    KeepBoth,
+}
+
+/// Whose settings a group keeps when an imported group of the same name joins it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupSettings {
+    Mine,
+    Theirs,
+}
+
+/// How an imported group's own settings differ from those of the group it joins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupDiff {
+    /// The group's path in the directory.
+    pub path: String,
+    /// What differs: a setting, `account`, `gateway account` or `notes`, with this
+    /// directory's value and the file's (`None`: not set). No password is shown.
+    pub changes: Vec<(String, Option<String>, Option<String>)>,
+}
+
+fn show_value(v: &Value) -> String {
+    match v {
+        Value::Int(i) => i.to_string(),
+        Value::Str(s) => s.clone(),
+    }
+}
+
+fn show_account(c: &Option<crate::tree::Credentials>) -> Option<String> {
+    let c = c.as_ref()?;
+    let who = if c.domain.is_empty() { c.user.clone() } else { format!("{}\\{}", c.domain, c.user) };
+    Some(if c.password.is_empty() { who } else { format!("{who} (password saved)") })
+}
+
+/// The differences between two groups' own settings, accounts and notes.
+fn group_changes(mine: &crate::tree::Node, theirs: &crate::tree::Node) -> Vec<(String, Option<String>, Option<String>)> {
+    let mut out = Vec::new();
+    let keys: std::collections::BTreeSet<&String> = mine.settings.keys().chain(theirs.settings.keys()).collect();
+    for k in keys {
+        let (a, b) = (mine.settings.get(k), theirs.settings.get(k));
+        if a != b {
+            out.push((k.clone(), a.map(show_value), b.map(show_value)));
+        }
+    }
+    for (name, a, b) in [("account", &mine.server, &theirs.server), ("gateway account", &mine.gateway, &theirs.gateway)] {
+        if a != b {
+            out.push((name.to_string(), show_account(a), show_account(b)));
+        }
+    }
+    if mine.notes != theirs.notes {
+        let n = |s: &str| (!s.is_empty()).then(|| s.to_string());
+        out.push(("notes".into(), n(&mine.notes), n(&theirs.notes)));
+    }
+    out
+}
+
+/// The groups of `other` that join a same-named group when merged into `parent` but
+/// whose own settings differ (identical ones join without a word).
+pub fn group_differences(dir: &Directory, parent: NodeId, other: &Directory) -> Vec<GroupDiff> {
+    fn walk(dir: &Directory, at: NodeId, other: &Directory, from: NodeId, out: &mut Vec<GroupDiff>) {
+        for c in other.children(from) {
+            if let Some(e) = same_name(dir, at, &c.name).filter(|e| e.kind == Kind::Group && c.kind == Kind::Group) {
+                let changes = group_changes(e, c);
+                if !changes.is_empty() {
+                    out.push(GroupDiff { path: dir.path(e.id), changes });
+                }
+                walk(dir, e.id, other, c.id, out);
+            }
+        }
+    }
+    let other = folded(other);
+    let mut out = Vec::new();
+    walk(dir, parent, &other, other.root, &mut out);
+    out
+}
+
+/// What a merge did.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Merged {
+    /// Connections added (new, replacing, or kept beside).
+    pub connections: usize,
+    pub replaced: usize,
+    pub renamed: usize,
+}
+
+/// `other` with its root's settings and accounts folded into its top entries (those that
+/// don't set them themselves): what they had through the root stays theirs once the
+/// root is gone.
+fn folded(other: &Directory) -> Directory {
+    let mut o = other.clone();
+    let root = o.get(o.root).expect("a directory has its root").clone();
+    let tops: Vec<NodeId> = o.children(o.root).iter().map(|n| n.id).collect();
+    for id in tops {
+        let n = o.get_mut(id).expect("a child");
+        for (k, v) in &root.settings {
+            n.settings.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+        if n.server.is_none() {
+            n.server = root.server.clone();
+        }
+        if n.gateway.is_none() {
+            n.gateway = root.gateway.clone();
+        }
+    }
+    o
+}
+
+fn same_name<'a>(dir: &'a Directory, parent: NodeId, name: &str) -> Option<&'a crate::tree::Node> {
+    dir.children(parent).into_iter().find(|c| c.name.eq_ignore_ascii_case(name))
+}
+
+/// The entries of `other` (paths inside it) whose name is already taken where merging
+/// it into `parent` puts them. Groups of the same name merge, so only their contents can
+/// clash.
+pub fn conflicts(dir: &Directory, parent: NodeId, other: &Directory) -> Vec<String> {
+    fn walk(dir: &Directory, at: NodeId, other: &Directory, from: NodeId, out: &mut Vec<String>) {
+        for c in other.children(from) {
+            match same_name(dir, at, &c.name) {
+                Some(e) if e.kind == Kind::Group && c.kind == Kind::Group => walk(dir, e.id, other, c.id, out),
+                Some(_) => out.push(other.path(c.id)),
+                None => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, parent, other, other.root, &mut out);
+    out
+}
+
+/// Merge exported directory `other` into group `parent`: same-named groups join (their
+/// own settings as `groups` says, when they differ), a name taken otherwise goes as `on`
+/// says, and the rest is added. Its root's settings go into its top entries (the
+/// directory's own defaults stay).
+pub fn merge(dir: &mut Directory, parent: NodeId, other: &Directory, on: OnConflict, groups: GroupSettings) -> Result<Merged, Error> {
+    fn walk(dir: &mut Directory, at: NodeId, other: &Directory, from: NodeId, on: OnConflict, groups: GroupSettings, m: &mut Merged) -> Result<(), Error> {
+        let count = |o: &Directory, id: NodeId| o.nodes().filter(|n| n.kind == Kind::Connection && o.chain(n.id).iter().any(|a| a.id == id)).count();
+        for c in other.children(from) {
+            let existing = same_name(dir, at, &c.name).map(|e| (e.id, e.kind));
+            match existing {
+                Some((e, Kind::Group)) if c.kind == Kind::Group => {
+                    if groups == GroupSettings::Theirs {
+                        let g = dir.get_mut(e).expect("found");
+                        g.settings = c.settings.clone();
+                        g.server = c.server.clone();
+                        g.gateway = c.gateway.clone();
+                        g.notes = c.notes.clone();
+                    }
+                    walk(dir, e, other, c.id, on, groups, m)?;
+                }
+                Some((e, _)) => {
+                    m.connections += count(other, c.id);
+                    match on {
+                        OnConflict::Replace => {
+                            dir.remove(e)?;
+                            dir.copy_subtree(other.clone(), c.id, at)?;
+                            m.replaced += 1;
+                        }
+                        OnConflict::KeepBoth => {
+                            let name = free_name(dir, at, &c.name);
+                            let id = dir.copy_subtree(other.clone(), c.id, at)?;
+                            dir.rename(id, &name)?;
+                            m.renamed += 1;
+                        }
+                    }
+                }
+                None => {
+                    m.connections += count(other, c.id);
+                    dir.copy_subtree(other.clone(), c.id, at)?;
+                }
+            }
+        }
+        Ok(())
+    }
+    if dir.get(parent).is_none_or(|p| p.kind != Kind::Group) {
+        return Err(Error::Invalid("import into a group".into()));
+    }
+    let other = folded(other);
+    let mut m = Merged::default();
+    walk(dir, parent, &other, other.root, on, groups, &mut m)?;
+    dir.validate()?;
+    Ok(m)
+}
+
 /// A connection as an `.rdp` file (its effective settings and user name, no password).
 pub fn to_rdp_file(dir: &Directory, id: NodeId) -> RdpFile {
     resolve::to_rdp(dir, id)
@@ -161,6 +349,90 @@ mod tests {
     use crate::resolve::{setting, Origin};
     use crate::store::tests::temp_dir;
     use zeroize::Zeroizing;
+
+    /// A directory with a group Work holding web01 and db01, and its own defaults.
+    fn sample(web: &str) -> Directory {
+        let mut d = Directory::new();
+        let root = d.root;
+        d.get_mut(root).unwrap().settings.insert("use multimon".into(), Value::Int(1));
+        let g = d.add(root, Kind::Group, "Work").unwrap();
+        let w = d.add(g, Kind::Connection, "web01").unwrap();
+        d.get_mut(w).unwrap().settings.insert("full address".into(), Value::Str(web.into()));
+        d.add(g, Kind::Connection, "db01").unwrap();
+        d
+    }
+
+    #[test]
+    fn a_merge_joins_groups_and_reports_clashes() {
+        let mut mine = sample("old.example");
+        mine.get_mut(mine.root).unwrap().settings.insert("use multimon".into(), Value::Int(0));
+        let mut theirs = sample("new.example");
+        let work = theirs.find("Work").unwrap();
+        theirs.add(work, Kind::Connection, "app01").unwrap();
+        let root = mine.root;
+        assert_eq!(conflicts(&mine, root, &theirs), vec!["Work/web01".to_string(), "Work/db01".to_string()]);
+        // Work differs: their directory's default comes along on it.
+        let diff = group_differences(&mine, root, &theirs);
+        assert_eq!(diff.len(), 1);
+        assert_eq!(diff[0].path, "Work");
+        assert_eq!(diff[0].changes, vec![("use multimon".to_string(), None, Some("1".to_string()))]);
+        let m = merge(&mut mine, root, &theirs, OnConflict::Replace, GroupSettings::Theirs).unwrap();
+        assert_eq!((m.connections, m.replaced, m.renamed), (3, 2, 0));
+        // One Work group, holding the imported web01 and the new app01.
+        assert_eq!(mine.children(root).len(), 1);
+        let web = mine.find("Work/web01").unwrap();
+        assert_eq!(setting(&mine, web, "full address").unwrap().0, Value::Str("new.example".into()));
+        assert!(mine.find("Work/app01").is_ok());
+        // Their default came along on Work; mine stays the directory's.
+        assert_eq!(mine.get(root).unwrap().settings.get("use multimon"), Some(&Value::Int(0)));
+        assert_eq!(setting(&mine, web, "use multimon").unwrap().0, Value::Int(1));
+    }
+
+    #[test]
+    fn a_merge_can_keep_both() {
+        let mut mine = sample("old.example");
+        let theirs = sample("new.example");
+        let root = mine.root;
+        let m = merge(&mut mine, root, &theirs, OnConflict::KeepBoth, GroupSettings::Mine).unwrap();
+        assert_eq!((m.connections, m.replaced, m.renamed), (2, 0, 2));
+        // Mine kept: Work sets nothing of its own.
+        assert!(mine.get(mine.find("Work").unwrap()).unwrap().settings.is_empty());
+        let old = mine.find("Work/web01").unwrap();
+        let new = mine.find("Work/web01 (2)").unwrap();
+        assert_eq!(setting(&mine, old, "full address").unwrap().0, Value::Str("old.example".into()));
+        assert_eq!(setting(&mine, new, "full address").unwrap().0, Value::Str("new.example".into()));
+        assert!(mine.find("Work/db01 (2)").is_ok());
+    }
+
+    #[test]
+    fn identical_groups_join_without_a_difference() {
+        let mut mine = sample("a");
+        let mut theirs = sample("b");
+        // The same defaults on both sides: once folded into Work, nothing differs.
+        let (r1, r2) = (mine.root, theirs.root);
+        let w = mine.find("Work").unwrap();
+        mine.get_mut(w).unwrap().settings.insert("use multimon".into(), Value::Int(1));
+        theirs.get_mut(r2).unwrap().settings.insert("use multimon".into(), Value::Int(1));
+        assert!(group_differences(&mine, r1, &theirs).is_empty());
+        // A different account and notes show (no password).
+        let tw = theirs.find("Work").unwrap();
+        theirs.get_mut(tw).unwrap().server = Some(crate::tree::Credentials { user: "bob".into(), domain: "EX".into(), password: zeroize::Zeroizing::new("pw".into()) });
+        theirs.get_mut(tw).unwrap().notes = "lab".into();
+        let d = group_differences(&mine, r1, &theirs);
+        assert_eq!(d[0].changes, vec![("account".to_string(), None, Some("EX\\bob (password saved)".to_string())), ("notes".to_string(), None, Some("lab".to_string()))]);
+    }
+
+    #[test]
+    fn a_merge_into_an_empty_directory_has_no_clashes() {
+        let mut mine = Directory::new();
+        let theirs = sample("x");
+        let root = mine.root;
+        assert!(conflicts(&mine, root, &theirs).is_empty());
+        assert!(group_differences(&mine, root, &theirs).is_empty());
+        let m = merge(&mut mine, root, &theirs, OnConflict::Replace, GroupSettings::Mine).unwrap();
+        assert_eq!(m.connections, 2);
+        assert!(mine.find("Work/db01").is_ok());
+    }
 
     #[test]
     fn an_rdp_file_becomes_a_connection() {

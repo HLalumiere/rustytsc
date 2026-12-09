@@ -1,0 +1,146 @@
+{
+  "stamp": "2026-12-09_041301",
+  "utc_offset": "-05:00",
+  "commit": "754f5ab",
+  "capabilities": [
+    [
+      "gpu",
+      true,
+      "EGL/GLES on D3D12 (NVIDIA GeForce RTX 4070 Ti)"
+    ],
+    [
+      "decode-cuda",
+      true,
+      "GPU (NVDEC/CUDA)"
+    ],
+    [
+      "decode-vaapi",
+      false,
+      "GPU (VA-API): no device (Generic error in an external library)"
+    ],
+    [
+      "shortcut-inhibit",
+      false,
+      "the compositor lacks zwp_keyboard_shortcuts_inhibit_manager_v1"
+    ],
+    [
+      "pointer-lock",
+      false,
+      "WSLg accepts pointer locks but never applies them"
+    ],
+    [
+      "fractional-scale",
+      false,
+      "the compositor lacks wp_fractional_scale_manager_v1"
+    ],
+    [
+      "monitors",
+      true,
+      "3 monitor(s)"
+    ],
+    [
+      "bare-metal",
+      false,
+      "running under WSL (WSLg)"
+    ],
+    [
+      "toplevel-icon",
+      false,
+      "the compositor lacks xdg_toplevel_icon_manager_v1"
+    ],
+    [
+      "desktop-entry",
+      true,
+      "/usr/local/share/applications/io.github.hlalumiere.rustytsc.desktop"
+    ],
+    [
+      "gpu-decode",
+      true,
+      "NVDEC or VA-API"
+    ],
+    [
+      "release-build",
+      true,
+      "built"
+    ],
+    [
+      "system-freerdp",
+      true,
+      "the --features system build is there"
+    ],
+    [
+      "launcher",
+      true,
+      "built"
+    ],
+    [
+      "gateway",
+      false,
+      "no gateway entered"
+    ],
+    [
+      "monitors2",
+      true,
+      "3 monitor(s) selected"
+    ],
+    [
+      "monitors3",
+      true,
+      "3 monitor(s) selected"
+    ],
+    [
+      "printers",
+      true,
+      "1 CUPS printer(s)"
+    ],
+    [
+      "camera",
+      false,
+      "no /dev/video device (on WSL: usbipd attach --wsl)"
+    ],
+    [
+      "usb-device",
+      false,
+      "no USB device besides input, storage, hubs and smart cards (on WSL: usbipd attach --wsl)"
+    ],
+    [
+      "not-built",
+      false,
+      "not built yet"
+    ]
+  ],
+  "monitors": [
+    "0: 2560x1440 at 640,0 (logical 2560x1440, scale 1.00) primary rdp-0",
+    "1: 1920x1080 at 3200,174 (logical 1920x1080, scale 1.00) rdp-4",
+    "2: 640x480 at 0,481 (logical 640x480, scale 1.00) rdp-3"
+  ],
+  "results": [
+    {
+      "id": "U12",
+      "area": "launcher",
+      "title": "Export the directory with a password, and merge it back (groups, clashes)",
+      "status": "fail",
+      "reason": null,
+      "note": "importing the exported directory imported it in the Lab group which was already opened instead of at the root when I imported from the menu. files should only import in a group if imported via context menu for that group",
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 351,
+      "cpu_percent": null
+    }
+  ]
+}

@@ -113,8 +113,9 @@ impl Manager {
         let new_button = gtk::MenuButton::builder().icon_name("list-add-symbolic").menu_model(&new_menu).tooltip_text("New connection or group").build();
         header.pack_start(&new_button);
         let menu = gio::Menu::new();
-        menu.append(Some("_Import .rdp Files…"), Some("win.import"));
+        menu.append(Some("_Import Files…"), Some("win.import"));
         menu.append(Some("Import a _Folder…"), Some("win.import-folder"));
+        menu.append(Some("_Export Directory…"), Some("win.export-all"));
         menu.append(Some("Directory _Defaults…"), Some("win.defaults"));
         menu.append(Some("New Connection _Dialog"), Some("win.dialog"));
         menu.append_submenu(Some("A_ppearance"), &crate::appearance::menu());
@@ -123,8 +124,16 @@ impl Manager {
 
         self.action("new-connection", |m| m.new_entry(Kind::Connection));
         self.action("new-group", |m| m.new_entry(Kind::Group));
-        self.action("import", |m| m.import(false));
-        self.action("import-folder", |m| m.import(true));
+        self.action("import", |m| m.import(false, false));
+        self.action("import-here", |m| m.import(false, true));
+        self.action("import-folder-here", |m| m.import(true, true));
+        self.action("export-all", |m| m.export(None));
+        self.action("export", |m| {
+            if let Some(id) = m.selected() {
+                m.export(Some(id));
+            }
+        });
+        self.action("import-folder", |m| m.import(true, false));
         self.action("dialog", |m| {
             if let Some(l) = m.launcher() {
                 l.open(&crate::args::Action::Dialog(None), &[]);
@@ -200,7 +209,7 @@ impl Manager {
         let empty = adw::StatusPage::builder().icon_name("folder-remote-symbolic").title("No connections yet").description("Your connections are kept in an encrypted directory, opened by your desktop keyring. Add some to start it.").build();
         let bx = gtk::Box::new(gtk::Orientation::Vertical, 12);
         bx.set_halign(gtk::Align::Center);
-        for (label, action) in [("_New Connection", "win.new-connection"), ("_Import .rdp Files…", "win.import"), ("Import a _Folder…", "win.import-folder")] {
+        for (label, action) in [("_New Connection", "win.new-connection"), ("_Import Files…", "win.import"), ("Import a _Folder…", "win.import-folder")] {
             let b = gtk::Button::with_mnemonic(label);
             b.add_css_class("pill");
             b.set_action_name(Some(action));
@@ -587,6 +596,10 @@ impl Manager {
         let new = gio::Menu::new();
         new.append(Some("New _Connection Here"), Some("win.new-connection"));
         new.append(Some("New _Group Here"), Some("win.new-group"));
+        if is_group {
+            new.append(Some("_Import Files Here…"), Some("win.import-here"));
+            new.append(Some("Import a _Folder Here…"), Some("win.import-folder-here"));
+        }
         menu.append_section(None, &new);
         let more = gio::Menu::new();
         more.append(Some("_Rename…"), Some("win.rename"));
@@ -594,6 +607,7 @@ impl Manager {
         if !is_group {
             more.append(Some("Save as ._rdp File…"), Some("win.save-rdp"));
         }
+        more.append(Some("E_xport with a Password…"), Some("win.export"));
         more.append(Some("_Delete…"), Some("win.delete"));
         menu.append_section(None, &more);
         let pop = gtk::PopoverMenu::from_model(Some(&menu));
@@ -784,7 +798,9 @@ impl Manager {
 
     /// Import `.rdp` files (or a folder) into the selected group, asking first about what
     /// each file rustytsc didn't save wants to reach here.
-    fn import(self: &Rc<Self>, folder: bool) {
+    /// Import files or a folder: at the top of the directory, or (`here`, from a group's
+    /// right-click menu) into the selected group.
+    fn import(self: &Rc<Self>, folder: bool, here: bool) {
         let Some(l) = self.launcher() else { return };
         if l.store().is_none() {
             if directory::default_path().exists() {
@@ -794,22 +810,25 @@ impl Manager {
             l.create_directory(move |ok| {
                 if let (true, Some(m)) = (ok, me.upgrade()) {
                     m.reload();
-                    m.import(folder);
+                    m.import(folder, here);
                 }
             });
             return;
         }
+        // Where they go, fixed now: the selection may change while the dialogs are up.
+        let into = if here { self.target_group() } else { l.store().as_ref().map(|s| s.dir.root) };
+        let Some(into) = into else { return };
         let me = self.me.clone();
         glib::spawn_future_local(async move {
             let Some(m) = me.upgrade() else { return };
-            let fd = gtk::FileDialog::builder().title(if folder { "Import a Folder of .rdp Files" } else { "Import .rdp Files" }).build();
+            let fd = gtk::FileDialog::builder().title(if folder { "Import a Folder of .rdp Files" } else { "Import .rdp or Exported Files" }).build();
             let paths: Vec<std::path::PathBuf> = if folder {
                 match fd.select_folder_future(Some(&m.win)).await {
                     Ok(f) => f.path().into_iter().collect(),
                     Err(_) => return,
                 }
             } else {
-                let (store, filter) = crate::window::rdp_filters();
+                let (store, filter) = import_filters();
                 fd.set_filters(Some(&store));
                 fd.set_default_filter(Some(&filter));
                 match fd.open_multiple_future(Some(&m.win)).await {
@@ -817,6 +836,94 @@ impl Manager {
                     Err(_) => return,
                 }
             };
+            // Exported directories: opened with their password, each becomes a group.
+            let (exported, paths): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| is_rtd(p));
+            let mut opened = Vec::new();
+            for p in &exported {
+                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let mut wrong = false;
+                loop {
+                    let (d, row) = crate::prompts::file_password(&name, wrong);
+                    let answer = d.choose_future(Some(&m.win)).await;
+                    let pw = zeroize::Zeroizing::new(row.text().to_string());
+                    row.set_text("");
+                    if answer != "ok" {
+                        break;
+                    }
+                    let path = p.clone();
+                    let r = gio::spawn_blocking(move || directory::Store::open(&path, None, Some(&pw)).map(|s| s.dir)).await;
+                    match r {
+                        Ok(Ok(dir)) => {
+                            opened.push((p.clone(), dir));
+                            break;
+                        }
+                        Ok(Err(directory::Error::WrongPassword)) => wrong = true,
+                        Ok(Err(e)) => {
+                            m.toast(&format!("Couldn't open {name}: {e}"));
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+            // Each file merges into the directory: entries already there are replaced or
+            // kept beside, as the user says (asked once per file that has any).
+            let mut merging: Vec<(std::path::PathBuf, directory::Directory, directory::import::OnConflict, directory::import::GroupSettings)> = Vec::new();
+            'files: for (p, other) in opened {
+                let Some(l) = m.launcher() else { return };
+                let parent = into;
+                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                // Groups of the same name join; asked only when their own settings differ.
+                let diffs = l.store().as_ref().map(|s| directory::import::group_differences(&s.dir, parent, &other)).unwrap_or_default();
+                let groups = if diffs.is_empty() {
+                    directory::import::GroupSettings::Mine
+                } else {
+                    let body = format!(
+                        "Groups in {name} have other settings than the same groups in your directory (yours → the file's):\n{}\n\nKeep your groups' settings, or use the imported ones? Either way the groups join.",
+                        crate::dircli::describe_group_differences(&diffs, 10).iter().map(|l| format!("• {l}")).collect::<Vec<_>>().join("\n")
+                    );
+                    let d = adw::AlertDialog::new(Some("Groups with other settings"), Some(&body));
+                    d.set_body_use_markup(false);
+                    d.add_responses(&[("cancel", "_Don't Import"), ("theirs", "_Use Imported"), ("mine", "_Keep Mine")]);
+                    d.set_response_appearance("mine", adw::ResponseAppearance::Suggested);
+                    d.set_default_response(Some("mine"));
+                    d.set_close_response("cancel");
+                    match d.choose_future(Some(&m.win)).await.as_str() {
+                        "mine" => directory::import::GroupSettings::Mine,
+                        "theirs" => directory::import::GroupSettings::Theirs,
+                        _ => continue 'files,
+                    }
+                };
+                let clash = l.store().as_ref().map(|s| directory::import::conflicts(&s.dir, parent, &other)).unwrap_or_default();
+                if clash.is_empty() {
+                    // Nothing taken now; another file of this import may still clash: keep both.
+                    merging.push((p, other, directory::import::OnConflict::KeepBoth, groups));
+                    continue;
+                }
+                let mut list: Vec<String> = clash.iter().take(8).map(|c| format!("• {c}")).collect();
+                if clash.len() > 8 {
+                    list.push(format!("… and {} more", clash.len() - 8));
+                }
+                let body = format!(
+                    "{} {} in {name} {} already in your directory:\n{}\n\nReplace them with the imported ones, or keep both (the imported ones get a number)?",
+                    clash.len(),
+                    if clash.len() == 1 { "entry" } else { "entries" },
+                    if clash.len() == 1 { "is" } else { "are" },
+                    list.join("\n")
+                );
+                let d = adw::AlertDialog::new(Some("Some entries are already there"), Some(&body));
+                d.set_body_use_markup(false);
+                d.add_responses(&[("cancel", "_Don't Import"), ("keep", "_Keep Both"), ("replace", "_Replace")]);
+                d.set_response_appearance("replace", adw::ResponseAppearance::Destructive);
+                d.set_default_response(Some("keep"));
+                d.set_close_response("cancel");
+                let on = match d.choose_future(Some(&m.win)).await.as_str() {
+                    "replace" => directory::import::OnConflict::Replace,
+                    "keep" => directory::import::OnConflict::KeepBoth,
+                    _ => continue,
+                };
+                merging.push((p, other, on, groups));
+            }
             // Every file that will come in, then a question for each untrusted one that
             // asks for something.
             let mut files = Vec::new();
@@ -854,11 +961,27 @@ impl Manager {
                 None => file.clone(),
             };
             let Some(l) = m.launcher() else { return };
-            let Some(parent) = m.target_group() else { return };
+            // The group may have gone while the dialogs were up: then the top.
+            let parent = match l.store().as_ref() {
+                Some(s) if s.dir.get(into).is_some() => into,
+                Some(s) => s.dir.root,
+                None => return,
+            };
             let mut count = 0;
             let mut errors = Vec::new();
             let mut last = None;
+            let (mut replaced, mut renamed) = (0, 0);
             if let Some(s) = l.store_mut().as_mut() {
+                for (p, other, on, groups) in &merging {
+                    match directory::import::merge(&mut s.dir, parent, other, *on, *groups) {
+                        Ok(r) => {
+                            count += r.connections;
+                            replaced += r.replaced;
+                            renamed += r.renamed;
+                        }
+                        Err(e) => errors.push(format!("{}: {e}", p.display())),
+                    }
+                }
                 for p in &paths {
                     let r = if p.is_dir() { directory::import::import_folder(&mut s.dir, parent, p, &filter) } else { directory::import::import_rdp(&mut s.dir, parent, p, &filter).map(|c| (c, 1, Vec::new())) };
                     match r {
@@ -880,11 +1003,121 @@ impl Manager {
                 if let Some(m) = me2.upgrade() {
                     m.reload();
                     m.select(last);
-                    m.toast(&format!("{count} connection{} imported{}", if count == 1 { "" } else { "s" }, if skipped == 0 { String::new() } else { format!(", {skipped} skipped") }));
+                    let mut how = Vec::new();
+                    if replaced > 0 {
+                        how.push(format!("{replaced} replaced"));
+                    }
+                    if renamed > 0 {
+                        how.push(format!("{renamed} kept beside"));
+                    }
+                    if skipped > 0 {
+                        how.push(format!("{skipped} skipped"));
+                    }
+                    let how = if how.is_empty() { String::new() } else { format!(" ({})", how.join(", ")) };
+                    m.toast(&format!("{count} connection{} imported{how}", if count == 1 { "" } else { "s" }));
                 }
             });
         });
     }
+}
+
+impl Manager {
+    /// Export the whole directory (`None`) or entry `id` with what it inherits, into a
+    /// file protected by a password asked for here; saved passwords go with it.
+    fn export(self: &Rc<Self>, id: Option<NodeId>) {
+        let Some(l) = self.launcher() else { return };
+        let picked = {
+            let store = l.store();
+            let Some(s) = store.as_ref() else {
+                drop(store);
+                return self.toast("There is no directory yet: add a connection first.");
+            };
+            let r = match id {
+                None => Ok(s.dir.clone()),
+                Some(id) => directory::import::subtree(&s.dir, id),
+            };
+            r.map(|d| (d, id.and_then(|i| s.dir.get(i).map(|n| n.name.clone())).unwrap_or_else(|| "Connections".into())))
+        };
+        let (dir, name) = match picked {
+            Ok(p) => p,
+            Err(e) => return self.toast(&e.to_string()),
+        };
+        let conns = dir.nodes().filter(|n| n.kind == Kind::Connection).count();
+        let saved = dir.nodes().filter(|n| [&n.server, &n.gateway].iter().any(|c| c.as_ref().is_some_and(|c| !c.password.is_empty()))).count();
+        let what = if id.is_none() { format!("All your connections ({conns})") } else { format!("“{name}” ({conns} connection{})", if conns == 1 { "" } else { "s" }) };
+        let pw_note = match saved {
+            0 => String::new(),
+            1 => " The one saved password goes with them.".into(),
+            n => format!(" The {n} saved passwords go with them."),
+        };
+        let body = format!("{what} go into one file, encrypted with this password.{pw_note} You will need the password to import it; nobody can open the file without it.");
+        let me = self.me.clone();
+        let d = crate::prompts::new_password("Export with a password", &body, "_Next", move |pw| {
+            let (Some(pw), Some(m)) = (pw, me.upgrade()) else { return };
+            let file = gtk::FileDialog::builder().title("Export Connections").initial_name(format!("{}.rtd", name.replace(['/', '\\'], "_"))).build();
+            let (store, filter) = rtd_filters();
+            file.set_filters(Some(&store));
+            file.set_default_filter(Some(&filter));
+            let me = m.me.clone();
+            file.save(Some(&m.win), gio::Cancellable::NONE, move |r| {
+                let (Ok(f), Some(m)) = (r, me.upgrade()) else { return };
+                let Some(path) = f.path() else { return };
+                if path == directory::default_path() {
+                    return m.toast("That is your connections directory itself: pick another file.");
+                }
+                let me = m.me.clone();
+                glib::spawn_future_local(async move {
+                    let target = path.clone();
+                    // The file dialog asked before replacing it; the export writes a new one.
+                    let r = gio::spawn_blocking(move || {
+                        if target.exists() {
+                            std::fs::remove_file(&target).map_err(|e| directory::Error::Io(target.clone(), e))?;
+                        }
+                        directory::Store::export(&target, dir, &pw)
+                    })
+                    .await;
+                    let Some(m) = me.upgrade() else { return };
+                    match r {
+                        Ok(Ok(())) => m.toast(&format!("Exported to {}", path.display())),
+                        Ok(Err(e)) => m.toast(&format!("Couldn't export: {e}")),
+                        Err(_) => m.toast("Couldn't export."),
+                    }
+                });
+            });
+        });
+        d.present(Some(&self.win));
+    }
+}
+
+/// Whether `p` is an exported directory (`.rtd`).
+fn is_rtd(p: &std::path::Path) -> bool {
+    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("rtd"))
+}
+
+/// The import dialog's filters: `.rdp` and exported `.rtd` files, or all.
+fn import_filters() -> (gio::ListStore, gtk::FileFilter) {
+    let f = gtk::FileFilter::new();
+    f.set_name(Some("Connections (*.rdp, *.rtd)"));
+    for p in ["*.rdp", "*.RDP", "*.rtd", "*.RTD"] {
+        f.add_pattern(p);
+    }
+    f.add_mime_type("application/x-rdp");
+    let all = gtk::FileFilter::new();
+    all.set_name(Some("All files"));
+    all.add_pattern("*");
+    let store = gio::ListStore::new::<gtk::FileFilter>();
+    store.append(&f);
+    store.append(&all);
+    (store, f)
+}
+
+fn rtd_filters() -> (gio::ListStore, gtk::FileFilter) {
+    let f = gtk::FileFilter::new();
+    f.set_name(Some("Exported connections (*.rtd)"));
+    f.add_pattern("*.rtd");
+    let store = gio::ListStore::new::<gtk::FileFilter>();
+    store.append(&f);
+    (store, f)
 }
 
 /// `.rdp` files under `dir` (no links, at most 32 levels).
@@ -951,6 +1184,14 @@ fn ask_name(parent: &gtk::Window, heading: &str, current: &str, done: impl Fn(St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exported_files_are_told_apart() {
+        assert!(is_rtd(std::path::Path::new("/x/Work.rtd")));
+        assert!(is_rtd(std::path::Path::new("/x/WORK.RTD")));
+        assert!(!is_rtd(std::path::Path::new("/x/web01.rdp")));
+        assert!(!is_rtd(std::path::Path::new("/x/rtd")));
+    }
 
     #[test]
     fn search_matches_name_computer_notes_and_path() {

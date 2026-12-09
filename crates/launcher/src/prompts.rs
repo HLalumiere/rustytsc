@@ -257,9 +257,41 @@ pub fn directory_password(wrong: bool, answer: impl FnOnce(Option<zeroize::Zeroi
 /// Ask for a new directory password (typed twice) when the keyring can't hold its key.
 /// `answer` gets it, or `None` for a cancel.
 pub fn new_directory_password(why: &str, answer: impl FnOnce(Option<zeroize::Zeroizing<String>>) + 'static) -> adw::AlertDialog {
-    let d = adw::AlertDialog::new(Some("A password for your connections"), Some(&format!("The desktop keyring can't keep the key to your connections directory ({why}), so it needs a password. You will type it each time rustytsc opens the directory.")));
+    new_password(
+        "A password for your connections",
+        &format!("The desktop keyring can't keep the key to your connections directory ({why}), so it needs a password. You will type it each time rustytsc opens the directory."),
+        "_Create",
+        answer,
+    )
+}
+
+/// The password of an exported directory file (`name`): `wrong` after a failed try. The
+/// dialog (its "ok" response imports) and its entry, to read once answered and clear.
+pub fn file_password(name: &str, wrong: bool) -> (adw::AlertDialog, adw::PasswordEntryRow) {
+    let body = if wrong { format!("That password doesn't open {name}. Try again.") } else { format!("{name} is protected by a password: the one chosen when it was exported.") };
+    let d = adw::AlertDialog::new(Some("Password of the exported connections"), Some(&body));
     d.set_body_use_markup(false);
-    d.add_responses(&[("cancel", "_Cancel"), ("ok", "_Create")]);
+    d.add_responses(&[("cancel", "_Skip"), ("ok", "_Import")]);
+    d.set_response_appearance("ok", adw::ResponseAppearance::Suggested);
+    d.set_default_response(Some("ok"));
+    d.set_close_response("cancel");
+    let list = gtk::ListBox::new();
+    list.add_css_class("boxed-list");
+    list.set_selection_mode(gtk::SelectionMode::None);
+    let pass_row = adw::PasswordEntryRow::builder().title("Password").build();
+    pass_row.set_activates_default(true);
+    list.append(&pass_row);
+    d.set_extra_child(Some(&list));
+    d.set_focus(Some(&pass_row));
+    (d, pass_row)
+}
+
+/// Ask for a new password, typed twice (`heading`, `body`, the OK button's label).
+/// `answer` gets it, or `None` for a cancel.
+pub fn new_password(heading: &str, body: &str, ok: &str, answer: impl FnOnce(Option<zeroize::Zeroizing<String>>) + 'static) -> adw::AlertDialog {
+    let d = adw::AlertDialog::new(Some(heading), Some(body));
+    d.set_body_use_markup(false);
+    d.add_responses(&[("cancel", "_Cancel"), ("ok", ok)]);
     d.set_response_appearance("ok", adw::ResponseAppearance::Suggested);
     d.set_default_response(Some("ok"));
     d.set_close_response("cancel");
