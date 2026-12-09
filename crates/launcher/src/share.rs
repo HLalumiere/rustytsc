@@ -10,6 +10,8 @@ use gtk::{glib, graphene, gsk};
 
 const URL: &str = env!("CARGO_PKG_REPOSITORY");
 const TEXT: &str = "rustytsc: a fully compatible, GPU-accelerated RDP client for Linux Wayland, matching Windows' mstsc";
+/// A title for sites that limit it: Hacker News takes at most 80 characters.
+const TITLE: &str = "rustytsc: a fully compatible, GPU-accelerated RDP client for Linux Wayland";
 
 /// A network and how to share there.
 struct Network {
@@ -18,14 +20,16 @@ struct Network {
     /// The share page for `(text, url)`, both escaped; `None`: Mastodon, which needs the
     /// user's server.
     share: Option<fn(&str, &str) -> String>,
+    /// Takes [`TITLE`] rather than [`TEXT`].
+    short: bool,
 }
 
 const NETWORKS: [Network; 5] = [
-    Network { name: "X", svg: include_str!("../icons/x.svg"), share: Some(|t, u| format!("https://x.com/intent/post?text={t}&url={u}")) },
-    Network { name: "Bluesky", svg: include_str!("../icons/bluesky.svg"), share: Some(|t, u| format!("https://bsky.app/intent/compose?text={t}%20{u}")) },
-    Network { name: "Reddit", svg: include_str!("../icons/reddit.svg"), share: Some(|t, u| format!("https://www.reddit.com/submit?url={u}&title={t}")) },
-    Network { name: "Hacker News", svg: include_str!("../icons/ycombinator.svg"), share: Some(|t, u| format!("https://news.ycombinator.com/submitlink?u={u}&t={t}")) },
-    Network { name: "Mastodon", svg: include_str!("../icons/mastodon.svg"), share: None },
+    Network { name: "X", svg: include_str!("../icons/x.svg"), share: Some(|t, u| format!("https://x.com/intent/post?text={t}&url={u}")), short: false },
+    Network { name: "Bluesky", svg: include_str!("../icons/bluesky.svg"), share: Some(|t, u| format!("https://bsky.app/intent/compose?text={t}%20{u}")), short: false },
+    Network { name: "Reddit", svg: include_str!("../icons/reddit.svg"), share: Some(|t, u| format!("https://www.reddit.com/submit?url={u}&title={t}")), short: false },
+    Network { name: "Hacker News", svg: include_str!("../icons/ycombinator.svg"), share: Some(|t, u| format!("https://news.ycombinator.com/submitlink?u={u}&t={t}")), short: true },
+    Network { name: "Mastodon", svg: include_str!("../icons/mastodon.svg"), share: None, short: false },
 ];
 
 /// `s` escaped for a URL's query.
@@ -82,7 +86,7 @@ pub fn buttons() -> gtk::Box {
         b.update_property(&[gtk::accessible::Property::Label(&tip)]);
         match n.share {
             Some(f) => {
-                let uri = f(&escape(TEXT), &escape(URL));
+                let uri = f(&escape(if n.short { TITLE } else { TEXT }), &escape(URL));
                 b.connect_clicked(move |b| open_uri(&uri, b.root().and_downcast_ref::<gtk::Window>()));
             }
             None => {
@@ -222,6 +226,14 @@ mod tests {
             let link = n(&t, &u);
             assert!(link.starts_with("https://") && link.contains(&u), "{link}");
         }
+    }
+
+    #[test]
+    fn the_titles_fit_where_they_go() {
+        // Hacker News refuses titles over 80 characters; X counts 280 with the link.
+        assert!(TITLE.chars().count() <= 80, "{}", TITLE.chars().count());
+        assert!(TEXT.chars().count() + 24 <= 280);
+        assert!(NETWORKS.iter().any(|n| n.short && n.name == "Hacker News"));
     }
 
     #[test]
