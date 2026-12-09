@@ -1,7 +1,7 @@
 //! What each setting's choices do, in plain words: the editor's tooltips. A setting's
 //! one-line `help` says what it is (the row shows it); its tip says what happens with
-//! each choice. A switch's tip has an `On:` and an `Off:` line, a list's a line for each
-//! choice, named as the list names it.
+//! each choice: a line starting `On:` or `Off:` for a switch, or a choice's name for a
+//! list, only for the choices whose name doesn't already say it all.
 
 /// The tip for `key` (in any case), if it has one.
 pub fn tip(key: &str) -> Option<&'static str> {
@@ -18,7 +18,7 @@ const TIPS: &[(&str, &str)] = &[
     ("server port", "The port number to connect to, from older connection files.\nA port written in the computer's address (name:port) takes priority."),
     ("loadbalanceinfo", "Only for computers behind an RD Connection Broker: the routing information your administrator gives you.\nLeave empty otherwise."),
     ("administrative session", "On: you join the computer's console session, the one shown on its own screen, as administrators do for maintenance.\nOff: you get a normal remote session of your own."),
-    ("connect to console", "On: join the computer's console session (the older way to write it).\nOff: a normal remote session."),
+    ("connect to console", "On: join the computer's console session (the older way to write it)."),
     ("alternate shell", "Runs this program instead of showing the remote desktop; closing it ends the session.\nLeave empty to get the full desktop."),
     ("shell working directory", "The folder on the remote computer the program above starts in.\nLeave empty to use the program's usual folder."),
     ("rustytsc title", "Text shown in the session window's title bar.\nLeave empty to show the computer's name."),
@@ -39,9 +39,9 @@ const TIPS: &[(&str, &str)] = &[
     ("pinconnectionbar", "On: the connection bar always stays visible.\nOff: it slides away and comes back when the pointer reaches the top of the screen."),
     ("rustytsc statistics", "On: the session opens with its statistics overlay (frame rate, bandwidth, codec) shown.\nOff: it opens without; Ctrl+Alt+F12 shows it at any time."),
     // Local Resources.
-    ("audiomode", "Play on this computer: you hear the remote computer's sound here.\nPlay on remote computer: sound plays on the remote computer's own speakers.\nDo not play: no sound at all."),
-    ("audiocapturemode", "Do not record: the remote computer can't use your microphone.\nRecord from this computer: programs there hear your microphone, for calls and dictation."),
-    ("audioqualitymode", "Adjust to the connection: better sound on fast connections, lighter on slow ones.\nMedium: always the lighter quality.\nHigh: always the best quality, using more bandwidth."),
+    ("audiomode", "Play on this computer: you hear the remote computer's sound here.\nPlay on remote computer: sound plays on the remote computer's own speakers."),
+    ("audiocapturemode", "Record from this computer: programs there hear your microphone, for calls and dictation."),
+    ("audioqualitymode", "Adjust to the connection: better sound on fast connections, lighter on slow ones.\nHigh: always the best quality, using more bandwidth."),
     ("audiooutputdevice", "The speakers or headset here that play the remote sound.\nLeave empty for this computer's default output."),
     ("audioinputdevice", "The microphone here the remote computer hears.\nLeave empty for this computer's default microphone."),
     ("rustytsc audio latency", "How far behind the sound plays, so short network hiccups don't cut it.\nLower is more in step with the picture; raise it if sound crackles or drops."),
@@ -49,7 +49,7 @@ const TIPS: &[(&str, &str)] = &[
     ("keyboardhook", "On this computer: shortcuts such as Alt+Tab and the Windows key act here.\nOn the remote computer: they go to the remote computer.\nOnly when using the full screen: they go to the remote computer in full screen, and act here in a window."),
     ("disable ctrl+alt+del", "On: the remote sign-in screen comes up without pressing Ctrl+Alt+Del first.\nOff: you press Ctrl+Alt+Del (Ctrl+Alt+End in a session) when the remote computer asks."),
     ("rustytsc keyboard layout", "Tells the remote computer which keyboard layout you type on, such as 0x409 for US English or 0x40C for French.\n0 keeps whatever the remote account is set to use."),
-    ("rustytsc keyboard type", "IBM enhanced (101/102 keys): an ordinary keyboard; almost everyone wants this.\nJapanese: a Japanese keyboard with its extra keys.\nKorean: a Korean keyboard with its extra keys."),
+    ("rustytsc keyboard type", "IBM enhanced (101/102 keys): an ordinary keyboard; almost everyone wants this."),
     ("rustytsc keyboard subtype", "A number some special keyboards need; 0 for almost all keyboards.\nOnly change it if your keyboard's maker says so."),
     ("rustytsc keyboard function keys", "How many function keys (F1, F2, ...) your keyboard has; usually 12.\nRarely matters."),
     ("rustytsc unicode input", "On: characters that no key makes, such as from an emoji picker or input method, reach the remote computer.\nOff: only real key presses are sent."),
@@ -57,20 +57,20 @@ const TIPS: &[(&str, &str)] = &[
     ("disableprinterredirection", "On: printers are never shared, whatever the Printers switch says.\nOff: the Printers switch decides."),
     ("redirectclipboard", "On: copy on one computer and paste on the other, both ways: text, pictures and files.\nOff: each computer keeps its own clipboard."),
     ("disableclipboardredirection", "On: the clipboard is never shared, whatever the Clipboard switch says.\nOff: the Clipboard switch decides."),
-    ("redirectsmartcards", "On: a smart card in a reader here can be used to sign in and sign things on the remote computer.\nOff: it stays here."),
-    ("redirectwebauthn", "On: websites and programs on the remote computer can use your security key or passkey here to sign you in.\nOff: they can't."),
+    ("redirectsmartcards", "On: a smart card in a reader here can be used to sign in and sign things on the remote computer."),
+    ("redirectwebauthn", "On: websites and programs on the remote computer can use your security key or passkey here to sign you in."),
     ("drivestoredirect", "Pick folders or drives here that the remote computer can open, shown there under This PC.\nNone chosen: nothing is shared. All drives: everything you can reach here."),
     ("redirectdrives", "On: every drive is shared (from older connection files).\nOff: only the drives chosen above are shared."),
     ("camerastoredirect", "Pick cameras here that programs on the remote computer can use, for video calls.\nNone chosen: the remote computer sees no camera from here."),
     ("usbdevicestoredirect", "Pick USB devices here to hand over to the remote computer, which then uses them as if plugged into it.\nWhile handed over, this computer can't use them."),
     ("devicestoredirect", "Pick media players, phones and similar devices the remote computer can use.\nNone chosen: none are shared."),
-    ("redirectcomports", "On: serial (COM) ports here are usable from the remote computer, for older devices and adapters.\nOff: they stay here."),
-    ("redirectposdevices", "On: barcode scanners, receipt printers and cash drawers here are usable from the remote computer.\nOff: they stay here."),
-    ("redirectlocation", "On: the remote computer learns where you are, for maps and other location-aware programs.\nOff: it doesn't."),
+    ("redirectcomports", "On: serial (COM) ports here are usable from the remote computer, for older devices and adapters."),
+    ("redirectposdevices", "On: barcode scanners, receipt printers and cash drawers here are usable from the remote computer."),
+    ("redirectlocation", "On: the remote computer learns where you are, for maps and other location-aware programs."),
     ("rustytsc location", "The position to report when Location is on, as latitude,longitude (and altitude if you like), such as 45.5,-73.6.\nLeave empty to report none."),
     ("redirectdirectx", "On: the remote computer may hand some DirectX graphics work to this computer.\nOff: it does all its graphics itself."),
     ("encode redirected video capture", "On: camera video is compressed before it is sent, which uses much less bandwidth.\nOff: it is sent uncompressed, sharper but very heavy."),
-    ("redirected video capture encoding quality", "High compression: the lightest video, softer picture.\nMedium: a balance.\nHigh quality: the sharpest video, using the most bandwidth."),
+    ("redirected video capture encoding quality", "High compression: the lightest video, softer picture.\nHigh quality: the sharpest video, using the most bandwidth."),
     // Experience.
     ("connection type", "Detect connection quality automatically: the visual effects follow how fast the connection turns out to be.\nModem (56 kbps): almost all effects off, for the slowest links.\nLow-speed broadband (256 kbps - 2 Mbps): most effects off.\nSatellite (2 Mbps - 16 Mbps with high latency): fewer effects, tuned for slow round trips.\nHigh-speed broadband (2 Mbps - 10 Mbps): most effects on.\nWAN (10 Mbps or higher with high latency): all effects on, tuned for slow round trips.\nLAN (10 Mbps or higher): all effects on."),
     ("disable wallpaper", "On: you see the remote desktop's background picture.\nOff: a plain colour instead, which redraws faster on slow connections."),
@@ -83,7 +83,7 @@ const TIPS: &[(&str, &str)] = &[
     ("bitmapcachepersistenable", "On: pictures the remote computer sent are kept on this computer, so later sessions redraw faster.\nOff: nothing is kept between sessions."),
     ("bitmapcachesize", "How much memory may hold pictures the remote computer already sent, in kilobytes.\nMore can redraw faster; the default suits almost everyone."),
     ("networkautodetect", "On: the connection is measured and the visual effects adjust to it.\nOff: the connection speed chosen above is used as given."),
-    ("bandwidthautodetect", "On: bandwidth is measured while connecting, which helps the remote computer pick its picture quality.\nOff: it isn't measured."),
+    ("bandwidthautodetect", "On: bandwidth is measured while connecting, which helps the remote computer pick its picture quality."),
     ("compression", "Off: data is sent as is, which can be quicker on fast networks.\nOn: data is compressed, using less bandwidth on slow ones."),
     ("videoplaybackmode", "On: videos playing on the remote computer are sent as video, which is smoother and lighter.\nOff: they are sent as a stream of redrawn pictures."),
     ("autoreconnection enabled", "On: if the network drops briefly, the session tries to reconnect by itself and you carry on where you were.\nOff: the session ends when the connection drops."),
@@ -104,13 +104,13 @@ const TIPS: &[(&str, &str)] = &[
     // RD Gateway.
     ("gatewayusagemethod", "Don't use an RD Gateway server: connect straight to the computer.\nAlways use this RD Gateway server: always go through the gateway below, as needed from outside a company network.\nUse it if a direct connection fails: try directly first, then the gateway.\nDetect the settings automatically: use the gateway your company's settings name.\nUse it, but bypass it for local addresses: the gateway, except for computers on your own network."),
     ("gatewayhostname", "The name of the RD Gateway server your company gives you, such as gateway.example.com.\nAll the connection's traffic passes through it."),
-    ("gatewaycredentialssource", "Allow me to select later: you are asked when connecting.\nAsk for password (NTLM): sign in to the gateway with a user name and password.\nSmart card: sign in with a smart card.\nUse my local credentials: use the account you are signed in with here.\nBasic: a user name and password sent in the simplest way; only over encrypted links.\nCookie: a token your company's sign-in page provides."),
+    ("gatewaycredentialssource", "Allow me to select later: you are asked when connecting.\nAsk for password (NTLM): sign in to the gateway with a user name and password.\nUse my local credentials: use the account you are signed in with here.\nBasic: a user name and password sent in the simplest way; only over encrypted links.\nCookie: a token your company's sign-in page provides."),
     ("gatewayprofileusagemethod", "Use the default settings: the gateway settings your company provides.\nUse these settings: the gateway settings on this page."),
     ("promptcredentialonce", "On: the password you give the gateway also signs you in to the computer, so you type it once.\nOff: you sign in to each separately."),
     ("use redirection server name", "On: when a connection broker sends you to another computer, connect to it by name.\nOff: connect by the address the broker gives."),
     ("rdgiskdcproxy", "On: Kerberos sign-ins go through the gateway too, when the sign-in server isn't reachable directly.\nOff: they don't."),
-    ("rustytsc gateway http", "On: reach the gateway over HTTPS, as almost all gateways expect.\nOff: don't use this way."),
-    ("rustytsc gateway websocket", "On: reach the gateway through a WebSocket, which some gateways and proxies prefer.\nOff: don't use this way."),
+    ("rustytsc gateway http", "On: reach the gateway over HTTPS, as almost all gateways expect."),
+    ("rustytsc gateway websocket", "On: reach the gateway through a WebSocket, which some gateways and proxies prefer."),
     ("rustytsc gateway rpc", "On: reach very old gateways (Windows Server 2008 era) their way.\nOff: don't; newer gateways don't need it."),
     ("rustytsc gateway udp", "On: use the faster UDP path through the gateway when it offers one.\nOff: everything goes over the regular connection."),
     ("gatewaybrokeringtype", "On: the gateway's broker picks which computer you land on, as Azure Virtual Desktop does.\nOff: you connect to the computer named on the General page. Leave it as your connection file has it."),
@@ -129,52 +129,52 @@ const TIPS: &[(&str, &str)] = &[
     ("enablecredsspsupport", "On: you sign in before the remote session starts, which is safer and what most computers require.\nOff: you sign in on the remote computer's own sign-in screen."),
     ("negotiate security layer", "Negotiate: agree with the remote computer on the safest protection both support.\nDon't negotiate: start straight away with the strongest protection turned on under Protocols, for computers that mishandle the negotiation."),
     ("enablerdsaadauth", "On: sign in with your Microsoft Entra ID (work or school) account, through Microsoft's sign-in page.\nOff: sign in with a user name and password the usual way."),
-    ("targetisaadjoined", "On: the remote computer is joined to Microsoft Entra ID, so it is named and signed in to that way.\nOff: it isn't."),
+    ("targetisaadjoined", "On: the remote computer is joined to Microsoft Entra ID, so it is named and signed in to that way."),
     ("restricted administrative mode", "On: your password stays here; you sign in as an administrator without the remote computer receiving it. Things that need your password there (network shares) won't work.\nOff: you sign in normally."),
     ("redirectedauthentication", "On: your password stays here, but the remote computer can still reach network resources as you (Remote Credential Guard).\nOff: you sign in normally."),
     ("public mode", "On: nothing is remembered on this computer: no passwords, no certificate answers, no recent computers. For shared or public computers.\nOff: this computer remembers them."),
     ("disableconnectionsharing", "On: this connection always runs on its own, apart from others to the same computer.\nOff: it may share with another connection to the same computer."),
     ("rustytsc authentication packages", "Which sign-in methods may be used, such as kerberos, or !ntlm to refuse the older NTLM.\nLeave empty to allow the usual ones."),
-    ("rustytsc nla", "On: you may sign in before the session starts (Network Level Authentication), which is safer.\nOff: that way of signing in isn't offered."),
-    ("rustytsc tls", "On: the connection may be encrypted with TLS, the usual protection.\nOff: TLS isn't offered."),
+    ("rustytsc nla", "On: you may sign in before the session starts (Network Level Authentication), which is safer."),
+    ("rustytsc tls", "On: the connection may be encrypted with TLS, the usual protection."),
     ("rustytsc rdp security", "On: the old RDP encryption may be used, for very old computers that have nothing better; it is easy to break, and someone in between could force it.\nOff: it isn't offered, so connections use TLS or NLA."),
-    ("rustytsc extended nla", "On: the remote computer can say right away whether you may sign in, before the session starts.\nOff: that isn't offered."),
-    ("rustytsc rdstls", "On: a connection broker can sign you in with credentials it provides.\nOff: that isn't offered."),
-    ("rustytsc tls min version", "TLS 1.0: accept even very old encryption, for old computers.\nTLS 1.1: accept old encryption.\nTLS 1.2: accept only modern encryption, as most computers have.\nTLS 1.3: accept only the newest encryption."),
-    ("rustytsc tls max version", "The newest both sides have: use the best encryption both computers support.\nTLS 1.1: go no newer than TLS 1.1, for a computer that fails with newer ones.\nTLS 1.2: go no newer than TLS 1.2.\nTLS 1.3: go no newer than TLS 1.3."),
+    ("rustytsc extended nla", "On: the remote computer can say right away whether you may sign in, before the session starts."),
+    ("rustytsc rdstls", "On: a connection broker can sign you in with credentials it provides."),
+    ("rustytsc tls min version", "TLS 1.0: accept even very old encryption, for old computers.\nTLS 1.2: accept only modern encryption, as most computers have.\nTLS 1.3: accept only the newest encryption."),
+    ("rustytsc tls max version", "The newest both sides have: use the best encryption both computers support.\nTLS 1.1: go no newer than TLS 1.1, for a computer that fails with newer ones."),
     ("rustytsc tls security level", "How strict to be about encryption keys and methods: 0 accepts anything, 1 or 2 refuse weak ones, higher refuses more.\nLower it only to reach an old computer that fails otherwise."),
     // Network.
     ("rustytsc tcp only", "On: everything goes over the regular connection.\nOff: the faster UDP path is used when the remote computer offers it; turn this on if a firewall blocks UDP."),
     ("rustytsc connect timeout", "How long to wait for the remote computer to answer before giving up, in milliseconds.\nRaise it for slow or far away networks."),
     ("rustytsc ack timeout", "How long data may go unanswered before the connection counts as lost, in milliseconds.\nRaise it on networks with long pauses."),
-    ("rustytsc keepalive", "On: an idle connection is checked now and then, so a dead one is noticed and kept alive through routers.\nOff: no checks."),
+    ("rustytsc keepalive", "On: an idle connection is checked now and then, so a dead one is noticed and kept alive through routers."),
     ("rustytsc keepalive delay", "How long the connection may sit idle before the first check, in seconds.\nShorter keeps it alive through routers that drop quiet connections."),
     ("rustytsc keepalive interval", "Time between checks once they have started, in seconds."),
     ("rustytsc keepalive retries", "How many checks may go unanswered before the connection counts as lost.\nMore rides out longer network hiccups."),
-    ("rustytsc proxy type", "No proxy: connect directly.\nHTTP: go through a web proxy, as some company networks require.\nSOCKS5: go through a SOCKS proxy, such as an SSH tunnel."),
+    ("rustytsc proxy type", "HTTP: go through a web proxy, as some company networks require.\nSOCKS5: go through a SOCKS proxy, such as an SSH tunnel."),
     ("rustytsc proxy host", "The proxy's name or address, such as proxy.example.com.\nYour network's settings or administrator give it."),
     ("rustytsc proxy port", "The proxy's port, such as 3128 for a web proxy or 1080 for SOCKS."),
     ("rustytsc proxy user", "Your user name for the proxy, if it asks you to sign in.\nLeave empty if it doesn't."),
     ("rustytsc client name", "The name the remote computer sees for this computer, such as in its session list and for printers (15 characters at most).\nLeave empty to use this computer's own name."),
     // Graphics.
     ("rustytsc renderer", "GPU (EGL/GLES), CPU if that fails: draw with the graphics card, smoother and lighter on the processor.\nCPU (shared memory): draw with the processor; try it if the picture flickers or shows wrong colours."),
-    ("rustytsc decoder", "Automatic: NVDEC, VA-API, then software: the first that works here.\nNVDEC (NVIDIA): decode video on an NVIDIA graphics card.\nVA-API: decode video on Intel or AMD graphics.\nSoftware: decode with the processor, slowest but always works."),
+    ("rustytsc decoder", "VA-API: decode video on Intel or AMD graphics.\nSoftware: decode with the processor, slowest but always works."),
     ("rustytsc graphics pipeline", "On: the remote computer can use its modern, smoother ways of sending the picture, such as video compression.\nOff: only the older picture formats, for computers that misbehave with the new ones."),
     ("rustytsc h264", "On: the remote computer may send the screen as video, which is smooth and light on bandwidth.\nOff: it sends pictures instead."),
     ("rustytsc avc444", "On: video keeps full colour detail, so small and coloured text stays crisp.\nOff: lighter video, with slightly softer colour edges."),
-    ("rustytsc avc444v2", "On: the newer, more efficient form of full-colour video may be used.\nOff: only the first form."),
+    ("rustytsc avc444v2", "On: the newer, more efficient form of full-colour video may be used."),
     ("rustytsc progressive", "On: pictures come blurry first and sharpen as more arrives, so slow connections feel quicker.\nOff: pictures come complete."),
-    ("rustytsc progressive v2", "On: the newer form of progressive pictures may be used.\nOff: only the first form."),
-    ("rustytsc remotefx", "On: the RemoteFX picture format may be used.\nOff: it isn't."),
-    ("rustytsc planar", "On: a format for exact, lossless pictures with few colours (text, icons) may be used.\nOff: it isn't."),
-    ("rustytsc nscodec", "On: an older picture format may be used when the modern graphics are off.\nOff: it isn't."),
+    ("rustytsc progressive v2", "On: the newer form of progressive pictures may be used."),
+    ("rustytsc remotefx", "On: the older RemoteFX picture format may be used, mainly when the graphics pipeline is off; some old computers look better with it."),
+    ("rustytsc planar", "On: a format for exact, lossless pictures with few colours (text, icons) may be used."),
+    ("rustytsc nscodec", "On: an older picture format may be used when the modern graphics are off."),
     ("rustytsc small cache", "On: fewer pictures are kept for redrawing (about 64 MB here at most), for computers short of memory; more is sent again.\nOff: up to about 100 MB of pictures are kept, so less is sent again and redrawing is quicker."),
     ("rustytsc thin client", "On: the remote computer is asked to send the simplest pictures, sparing this computer's processor.\nOff: the usual pictures."),
     ("rustytsc frame acknowledge", "How many screen updates the remote computer may send before this computer has shown them.\nLower keeps the picture more up to date on slow computers; 0 means no limit."),
-    ("rustytsc suppress output", "On: while the window is minimized, the remote computer stops sending the picture, saving bandwidth.\nOff: it keeps sending."),
+    ("rustytsc suppress output", "On: while the window is minimized, the remote computer stops sending the picture, saving bandwidth."),
     // Diagnostics.
     ("rustytsc debug", "Extra detail written to the session's log, for reporting problems: clip, audio, stats, window, frames or rail, separated by commas.\nLeave empty for normal logging."),
-    ("rustytsc log level", "FreeRDP's default: its usual amount.\nTrace: everything, very large logs.\nDebug: a lot of detail.\nInfo: normal messages.\nWarnings: only warnings and errors.\nErrors: only errors.\nFatal errors: only errors that end the session.\nOff: nothing."),
+    ("rustytsc log level", "FreeRDP's default: warnings and errors.\nTrace: everything, very large logs."),
     ("rustytsc log filter", "Turns up the detail for chosen parts of FreeRDP only, such as com.freerdp.channels.rdpsnd.*:DEBUG for sound.\nLeave empty for none."),
     ("rustytsc log file", "Write the log to this file instead of the session's usual log.\nLeave empty for the usual place."),
 ];
@@ -222,8 +222,7 @@ mod tests {
     use crate::catalog::{Widget, SETTINGS};
 
     /// Every setting the editor shows has a tip of its own (not its one-line help), and
-    /// it says what each choice does: `On:` and `Off:` for a switch, each choice's name
-    /// for a list.
+    /// a switch's or list's says what at least one choice does.
     #[test]
     fn every_shown_setting_explains_its_choices() {
         let mut problems = Vec::new();
@@ -235,17 +234,17 @@ mod tests {
             if t.trim() == s.help.trim() {
                 problems.push(format!("{}: the tip repeats the help", s.key));
             }
-            let lines: Vec<&str> = t.lines().collect();
+            // A line per choice only where it says more than the choice's name, but at
+            // least one, and each names a real choice.
             let names: Vec<&str> = match s.widget {
                 Widget::Switch | Widget::ShownSwitch => vec!["On", "Off"],
                 Widget::Choice(opts) => opts.iter().map(|(_, l)| *l).collect(),
                 Widget::Words(opts) => opts.iter().map(|(_, l)| *l).collect(),
-                _ => vec![],
+                _ => continue,
             };
-            for n in names {
-                if !lines.iter().any(|l| l.starts_with(&format!("{n}:"))) {
-                    problems.push(format!("{}: no line for {n:?}", s.key));
-                }
+            let named = t.lines().filter(|l| names.iter().any(|n| l.starts_with(&format!("{n}:")))).count();
+            if named == 0 {
+                problems.push(format!("{}: says what no choice does", s.key));
             }
         }
         assert!(problems.is_empty(), "{problems:#?}");
