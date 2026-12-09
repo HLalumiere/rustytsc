@@ -1,18 +1,20 @@
-//! The connection dialog's settings, as a table the GTK side builds its tabs from, and
-//! how each one reads and writes the `.rdp` file. Edits go straight into the
-//! [`RdpFile`], so every setting the dialog doesn't show (and unknown keys, comments and
-//! the file's layout) is kept when it is saved again. Defaults for absent keys are
-//! mstsc's (the same as `rdpfile`'s typed view).
+//! The connection dialog's settings: one [`Field`] per setting of
+//! [`rdpfile::catalog`] the dialog shows, and how each one reads and writes the `.rdp`
+//! file. Edits go straight into the [`RdpFile`], so every setting the dialog doesn't
+//! show (and unknown keys, comments and the file's layout) is kept when it is saved
+//! again. Defaults for absent keys are the catalog's (mstsc's).
 
+use rdpfile::catalog::{self, Default as D, Page, Setting, Widget};
 use rdpfile::{RdpFile, Value as V};
 
 /// A setting's value as the dialog shows it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Bool(bool),
     /// Index into [`Kind::options`].
     Index(usize),
     Text(String),
+    Number(i64),
 }
 
 /// A desktop size choice: full screen, or a window of this size.
@@ -53,13 +55,18 @@ const SPEED_FLAGS: [(&str, i64, bool); 7] = [
 /// How a setting maps to the file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    /// An `i` key that is 0 or 1. `invert` for keys that say the opposite of the label.
+    /// An `i` key that is 0 or 1; `default` is the key's, not the row's. `invert` for keys
+    /// that say the opposite of the label.
     Flag { key: &'static str, default: bool, invert: bool },
     /// An `s` list of devices (drives, cameras, USB): on is `*`, off is empty. Another
     /// list (chosen devices) counts as on and is kept until switched off.
     Devices { key: &'static str },
     /// An `i` key with named values.
     Choice { key: &'static str, default: i64, options: &'static [(i64, &'static str)] },
+    /// An `s` key with named values.
+    Words { key: &'static str, default: &'static str, options: &'static [(&'static str, &'static str)] },
+    /// An `i` key in a range.
+    Number { key: &'static str, default: i64, min: i64, max: i64 },
     /// An `s` key.
     Text { key: &'static str },
     /// `screen mode id` with `desktopwidth` and `desktopheight`.
@@ -69,11 +76,49 @@ pub enum Kind {
 }
 
 impl Kind {
-    /// The choices of a [`Kind::Choice`], [`Kind::Size`] or [`Kind::Speed`] for this file
-    /// (sizes include the file's own when it isn't a preset).
+    /// How the dialog edits `s`, or `None` when it isn't shown (a part of another row,
+    /// or hidden).
+    pub fn of(s: &'static Setting) -> Option<Kind> {
+        let int = match s.default {
+            D::Int(d) => d,
+            D::Str(_) => 0,
+        };
+        let text = match s.default {
+            D::Str(d) => d,
+            D::Int(_) => "",
+        };
+        Some(match s.widget {
+            Widget::Switch => Kind::Flag { key: s.key, default: int != 0, invert: false },
+            Widget::ShownSwitch => Kind::Flag { key: s.key, default: int != 0, invert: true },
+            Widget::Choice(options) => Kind::Choice { key: s.key, default: int, options },
+            Widget::Words(options) => Kind::Words { key: s.key, default: text, options },
+            Widget::Number { min, max, .. } => Kind::Number { key: s.key, default: int, min, max },
+            Widget::Text | Widget::Path | Widget::Monitors => Kind::Text { key: s.key },
+            Widget::Devices(_) => Kind::Devices { key: s.key },
+            Widget::Size => Kind::Size,
+            Widget::Speed => Kind::Speed,
+            Widget::Part | Widget::Hidden => return None,
+        })
+    }
+
+    /// The keys this row writes.
+    pub fn keys(&self) -> Vec<&'static str> {
+        match *self {
+            Kind::Flag { key, .. } | Kind::Devices { key } | Kind::Choice { key, .. } | Kind::Words { key, .. } | Kind::Number { key, .. } | Kind::Text { key } => {
+                vec![key]
+            }
+            Kind::Size => vec!["screen mode id", "desktopwidth", "desktopheight"],
+            Kind::Speed => std::iter::once("connection type").chain(["networkautodetect", "bandwidthautodetect"]).chain(SPEED_FLAGS.iter().map(|f| f.0)).collect(),
+        }
+    }
+
+    /// The choices of a [`Kind::Choice`], [`Kind::Words`], [`Kind::Size`] or
+    /// [`Kind::Speed`] for this file (sizes include the file's own when it isn't a
+    /// preset).
     pub fn options(&self, f: &RdpFile) -> Vec<String> {
         match self {
             Kind::Choice { options, .. } => options.iter().map(|(_, l)| l.to_string()).collect(),
+            Kind::Words { options, .. } => options.iter().map(|(_, l)| l.to_string()).collect(),
             Kind::Speed => SPEEDS.iter().map(|(_, l)| l.to_string()).collect(),
             Kind::Size => sizes(f).iter().map(size_label).collect(),
             _ => Vec::new(),
@@ -89,6 +134,11 @@ impl Kind {
                 let v = f.get_int(key).filter(|v| options.iter().any(|(o, _)| o == v)).unwrap_or(default);
                 Value::Index(options.iter().position(|(o, _)| *o == v).unwrap_or(0))
             }
+            Kind::Words { key, default, options } => {
+                let v = f.get_str(key).map(str::trim).filter(|v| options.iter().any(|(o, _)| o.eq_ignore_ascii_case(v))).unwrap_or(default);
+                Value::Index(options.iter().position(|(o, _)| o.eq_ignore_ascii_case(v)).unwrap_or(0))
+            }
+            Kind::Number { key, default, min, max } => Value::Number(f.get_int(key).filter(|v| *v == default || (min..=max).contains(v)).unwrap_or(default)),
             Kind::Text { key } => Value::Text(f.get_str(key).unwrap_or_default().to_string()),
             Kind::Size => {
                 let s = size(f);
@@ -116,6 +166,12 @@ impl Kind {
                     f.set_int(key, *o);
                 }
             }
+            (Kind::Words { key, options, .. }, Value::Index(i)) => {
+                if let Some((o, _)) = options.get(*i) {
+                    f.set_str(key, *o);
+                }
+            }
+            (Kind::Number { key, min, max, .. }, Value::Number(n)) => f.set_int(key, (*n).clamp(min, max)),
             (Kind::Text { key }, Value::Text(t)) => {
                 let t = t.trim();
                 if t.is_empty() && f.get(key).is_none() {
@@ -134,6 +190,18 @@ impl Kind {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Whether `f`'s value differs from the default (what an empty file gives).
+    pub fn changed(&self, f: &RdpFile) -> bool {
+        self.get(f) != self.get(&RdpFile::new())
+    }
+
+    /// Back to the default: the keys are removed.
+    pub fn reset(&self, f: &mut RdpFile) {
+        for k in self.keys() {
+            f.remove(k);
         }
     }
 }
@@ -196,222 +264,83 @@ pub fn set_speed(f: &mut RdpFile, t: i64) {
 /// One setting in the dialog.
 #[derive(Debug, Clone, Copy)]
 pub struct Field {
-    /// Stable name (for tests and logs).
-    pub id: &'static str,
-    pub label: &'static str,
-    pub subtitle: &'static str,
+    pub setting: &'static Setting,
     pub kind: Kind,
 }
 
-/// A titled group of settings.
-#[derive(Debug, Clone, Copy)]
+impl Field {
+    /// The field for a catalog key, if the dialog shows it.
+    pub fn of(key: &str) -> Option<Field> {
+        let setting = catalog::find(key)?;
+        Some(Field { setting, kind: Kind::of(setting)? })
+    }
+
+    /// What a search matches: the label, help, key, switches and section, lower case.
+    fn haystack(&self) -> String {
+        let s = self.setting;
+        format!("{} {} {} {} {} {}", s.label, s.help, s.key, s.switch.unwrap_or(""), s.option.unwrap_or(""), s.section).to_lowercase()
+    }
+
+    /// Whether every word of `query` is in the field's text.
+    pub fn matches(&self, query: &str) -> bool {
+        let hay = self.haystack();
+        query.split_whitespace().all(|w| hay.contains(&w.to_lowercase()))
+    }
+
+    /// The `.rdp` key and switch, for a tooltip.
+    pub fn tooltip(&self) -> String {
+        let s = self.setting;
+        let t = match s.ty {
+            rdpfile::ValueType::Int => "i",
+            _ => "s",
+        };
+        let mut out = format!("{}:{t}:…", s.key);
+        for n in s.switch.into_iter().chain(s.option) {
+            out += &format!("  ·  {n}");
+        }
+        if let catalog::Applies::Ignored(why) = s.applies {
+            out += &format!("\nNo effect here: {why}");
+        }
+        out
+    }
+}
+
+/// The computer field (the compact view shows it).
+pub fn computer_field() -> Field {
+    Field::of("full address").expect("in the catalog")
+}
+
+/// The user name field (the compact view shows it).
+pub fn user_field() -> Field {
+    Field::of("username").expect("in the catalog")
+}
+
+/// A titled group of fields on a page.
 pub struct Group {
     pub title: &'static str,
-    pub fields: &'static [Field],
+    pub fields: Vec<Field>,
 }
 
-/// A tab: mstsc's General, Display, Local Resources, Experience and Advanced.
-#[derive(Debug, Clone, Copy)]
-pub struct Tab {
-    pub id: &'static str,
-    pub title: &'static str,
-    pub icon: &'static str,
-    pub groups: &'static [Group],
+/// A page's groups, in catalog order, without the compact view's fields.
+pub fn groups(page: Page) -> Vec<Group> {
+    let mut out: Vec<Group> = Vec::new();
+    for s in catalog::page(page) {
+        if s.key == "full address" || s.key == "username" {
+            continue;
+        }
+        let Some(kind) = Kind::of(s) else { continue };
+        let f = Field { setting: s, kind };
+        match out.iter_mut().find(|g| g.title == s.section) {
+            Some(g) => g.fields.push(f),
+            None => out.push(Group { title: s.section, fields: vec![f] }),
+        }
+    }
+    out
 }
 
-const fn flag(id: &'static str, label: &'static str, key: &'static str, default: bool) -> Field {
-    Field { id, label, subtitle: "", kind: Kind::Flag { key, default, invert: false } }
-}
-
-const fn shown(id: &'static str, label: &'static str, key: &'static str) -> Field {
-    Field { id, label, subtitle: "", kind: Kind::Flag { key, default: false, invert: true } }
-}
-
-const fn text(id: &'static str, label: &'static str, key: &'static str) -> Field {
-    Field { id, label, subtitle: "", kind: Kind::Text { key } }
-}
-
-const fn devices(id: &'static str, label: &'static str, key: &'static str) -> Field {
-    Field { id, label, subtitle: "", kind: Kind::Devices { key } }
-}
-
-/// The computer field (the compact view shows it too).
-pub const COMPUTER: Field = text("computer", "Computer", "full address");
-/// The user name field (the compact view shows it too).
-pub const USER: Field = text("user", "User name", "username");
-
-/// Every tab, in mstsc's order.
-pub const TABS: &[Tab] = &[
-    Tab {
-        id: "general",
-        title: "General",
-        icon: "computer-symbolic",
-        groups: &[Group {
-            title: "Logon settings",
-            fields: &[
-                COMPUTER,
-                USER,
-                flag("prompt", "Always ask for credentials", "prompt for credentials", false),
-            ],
-        }],
-    },
-    Tab {
-        id: "display",
-        title: "Display",
-        icon: "video-display-symbolic",
-        groups: &[
-            Group {
-                title: "Display configuration",
-                fields: &[
-                    Field { id: "size", label: "Size", subtitle: "Of the remote desktop", kind: Kind::Size },
-                    flag("multimon", "Use all my monitors for the remote session", "use multimon", false),
-                    flag("dynamic", "Resize the remote desktop with the window", "dynamic resolution", true),
-                    flag("smartsizing", "Scale the remote desktop to the window", "smart sizing", false),
-                ],
-            },
-            Group {
-                title: "Colours",
-                fields: &[Field {
-                    id: "bpp",
-                    label: "Colour depth",
-                    subtitle: "",
-                    kind: Kind::Choice {
-                        key: "session bpp",
-                        default: 32,
-                        options: &[(15, "High Color (15 bit)"), (16, "High Color (16 bit)"), (24, "True Color (24 bit)"), (32, "Highest Quality (32 bit)")],
-                    },
-                }],
-            },
-            Group {
-                title: "Connection bar",
-                fields: &[
-                    flag("bar", "Display the connection bar when I use the full screen", "displayconnectionbar", true),
-                    flag("pinbar", "Pin the connection bar", "pinconnectionbar", true),
-                ],
-            },
-        ],
-    },
-    Tab {
-        id: "resources",
-        title: "Local Resources",
-        icon: "audio-speakers-symbolic",
-        groups: &[
-            Group {
-                title: "Remote audio",
-                fields: &[
-                    Field {
-                        id: "audio",
-                        label: "Remote audio playback",
-                        subtitle: "",
-                        kind: Kind::Choice { key: "audiomode", default: 0, options: &[(0, "Play on this computer"), (1, "Play on remote computer"), (2, "Do not play")] },
-                    },
-                    Field {
-                        id: "record",
-                        label: "Remote audio recording",
-                        subtitle: "",
-                        kind: Kind::Choice { key: "audiocapturemode", default: 0, options: &[(0, "Do not record"), (1, "Record from this computer")] },
-                    },
-                ],
-            },
-            Group {
-                title: "Keyboard",
-                fields: &[Field {
-                    id: "keyboardhook",
-                    label: "Apply Windows key combinations",
-                    subtitle: "",
-                    kind: Kind::Choice {
-                        key: "keyboardhook",
-                        default: 2,
-                        options: &[(0, "On this computer"), (1, "On the remote computer"), (2, "Only when using the full screen")],
-                    },
-                }],
-            },
-            Group {
-                title: "Local devices and resources",
-                fields: &[
-                    flag("printers", "Printers", "redirectprinters", true),
-                    flag("clipboard", "Clipboard", "redirectclipboard", true),
-                    flag("smartcards", "Smart cards", "redirectsmartcards", true),
-                    flag("webauthn", "Security keys (WebAuthn)", "redirectwebauthn", true),
-                    devices("drives", "Drives", "drivestoredirect"),
-                    devices("cameras", "Cameras", "camerastoredirect"),
-                    devices("usb", "USB devices", "usbdevicestoredirect"),
-                    flag("ports", "Serial ports", "redirectcomports", false),
-                    flag("location", "Location", "redirectlocation", false),
-                ],
-            },
-        ],
-    },
-    Tab {
-        id: "experience",
-        title: "Experience",
-        icon: "preferences-desktop-appearance-symbolic",
-        groups: &[
-            Group {
-                title: "Performance",
-                fields: &[
-                    Field { id: "speed", label: "Connection speed", subtitle: "Sets the switches below", kind: Kind::Speed },
-                    shown("wallpaper", "Desktop background", "disable wallpaper"),
-                    flag("fontsmoothing", "Font smoothing", "allow font smoothing", true),
-                    flag("composition", "Desktop composition", "allow desktop composition", true),
-                    shown("windowdrag", "Show window contents while dragging", "disable full window drag"),
-                    shown("menuanims", "Menu and window animation", "disable menu anims"),
-                    shown("themes", "Visual styles", "disable themes"),
-                    flag("bitmapcache", "Persistent bitmap caching", "bitmapcachepersistenable", true),
-                ],
-            },
-            Group { title: "Connection", fields: &[flag("reconnect", "Reconnect if the connection is dropped", "autoreconnection enabled", true)] },
-        ],
-    },
-    Tab {
-        id: "advanced",
-        title: "Advanced",
-        icon: "preferences-system-symbolic",
-        groups: &[
-            Group {
-                title: "Server authentication",
-                fields: &[Field {
-                    id: "authlevel",
-                    label: "If server authentication fails",
-                    subtitle: "",
-                    kind: Kind::Choice {
-                        key: "authentication level",
-                        default: 2,
-                        options: &[(0, "Connect and don't warn me"), (2, "Warn me"), (1, "Do not connect")],
-                    },
-                }],
-            },
-            Group {
-                title: "RD Gateway",
-                fields: &[
-                    Field {
-                        id: "gwusage",
-                        label: "Use an RD Gateway server",
-                        subtitle: "",
-                        kind: Kind::Choice {
-                            key: "gatewayusagemethod",
-                            default: 0,
-                            options: &[(0, "Don't use"), (1, "Always"), (2, "If a direct connection fails"), (4, "Bypass for local addresses")],
-                        },
-                    },
-                    text("gateway", "Server name", "gatewayhostname"),
-                    Field {
-                        id: "gwcreds",
-                        label: "Logon method",
-                        subtitle: "",
-                        kind: Kind::Choice { key: "gatewaycredentialssource", default: 4, options: &[(4, "Allow me to select later"), (0, "Ask for password (NTLM)"), (1, "Smart card")] },
-                    },
-                    flag("gwsamecreds", "Use my RD Gateway credentials for the remote computer", "promptcredentialonce", true),
-                ],
-            },
-        ],
-    },
-];
-
-/// Every field, for tests.
-#[cfg(test)]
-pub fn fields() -> impl Iterator<Item = &'static Field> {
-    TABS.iter().flat_map(|t| t.groups.iter()).flat_map(|g| g.fields.iter())
+/// Every field the dialog shows, the compact view's included.
+pub fn fields() -> Vec<Field> {
+    [computer_field(), user_field()].into_iter().chain(Page::ALL.into_iter().flat_map(|p| groups(p).into_iter().flat_map(|g| g.fields))).collect()
 }
 
 /// The computer a file connects to (its `full address`, trimmed), if any.
@@ -430,17 +359,22 @@ pub fn unsign(f: &mut RdpFile) {
 mod tests {
     use super::*;
 
-    fn field(id: &str) -> Kind {
-        fields().find(|f| f.id == id).unwrap_or_else(|| panic!("no field {id}")).kind
+    fn field(key: &str) -> Kind {
+        Field::of(key).unwrap_or_else(|| panic!("no field {key}")).kind
     }
 
     #[test]
-    fn ids_are_unique() {
-        let mut ids: Vec<_> = fields().map(|f| f.id).collect();
-        let n = ids.len();
-        ids.sort();
-        ids.dedup();
-        assert_eq!(ids.len(), n);
+    fn every_shown_setting_is_a_field_once() {
+        let fields = fields();
+        let mut keys: Vec<_> = fields.iter().map(|f| f.setting.key).collect();
+        let n = keys.len();
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.len(), n);
+        for s in catalog::SETTINGS {
+            let shown = !matches!(s.widget, Widget::Part | Widget::Hidden);
+            assert_eq!(fields.iter().any(|f| f.setting.key == s.key), shown, "{}", s.key);
+        }
     }
 
     #[test]
@@ -452,38 +386,49 @@ mod tests {
                 Value::Bool(b) => Value::Bool(!b),
                 Value::Index(i) => Value::Index((i + 1) % f.kind.options(&file).len()),
                 Value::Text(_) => Value::Text("CORP\\x".into()),
+                Value::Number(n) => match f.kind {
+                    Kind::Number { min, max, .. } => Value::Number(if n >= max { min } else { (n + 1).clamp(min, max) }),
+                    _ => unreachable!(),
+                },
             };
             f.kind.set(&mut file, &v);
-            assert_eq!(f.kind.get(&file), v, "{}", f.id);
+            assert_eq!(f.kind.get(&file), v, "{}", f.setting.key);
             let text = file.to_text();
-            assert!(text.contains("some future key:s:whatever") && text.contains("not a setting line"), "{}", f.id);
-            assert_eq!(f.kind.get(&RdpFile::parse_str(&text)), v, "{} after a save", f.id);
+            assert!(text.contains("some future key:s:whatever") && text.contains("not a setting line"), "{}", f.setting.key);
+            assert_eq!(f.kind.get(&RdpFile::parse_str(&text)), v, "{} after a save", f.setting.key);
+            if f.setting.key != "full address" {
+                assert!(f.kind.changed(&file), "{}", f.setting.key);
+                f.kind.reset(&mut file);
+                assert!(!f.kind.changed(&file), "{} after a reset", f.setting.key);
+            }
         }
     }
 
     #[test]
     fn defaults_are_mstsc_s() {
         let f = RdpFile::new();
-        assert_eq!(field("clipboard").get(&f), Value::Bool(true));
-        assert_eq!(field("drives").get(&f), Value::Bool(false));
-        assert_eq!(field("wallpaper").get(&f), Value::Bool(true));
-        assert_eq!(field("bpp").get(&f), Value::Index(3));
-        assert_eq!(field("authlevel").get(&f), Value::Index(1)); // warn me
-        assert_eq!(field("size").get(&f), Value::Index(sizes(&f).len() - 1)); // full screen
-        assert_eq!(field("speed").get(&f), Value::Index(0)); // auto-detect
+        assert_eq!(field("redirectclipboard").get(&f), Value::Bool(true));
+        assert_eq!(field("drivestoredirect").get(&f), Value::Bool(false));
+        assert_eq!(field("disable wallpaper").get(&f), Value::Bool(true));
+        assert_eq!(field("session bpp").get(&f), Value::Index(3));
+        assert_eq!(field("authentication level").get(&f), Value::Index(1)); // warn me
+        assert_eq!(field("screen mode id").get(&f), Value::Index(sizes(&f).len() - 1)); // full screen
+        assert_eq!(field("connection type").get(&f), Value::Index(0)); // auto-detect
+        assert_eq!(field("rustytsc audio latency").get(&f), Value::Number(150));
+        assert_eq!(field("rustytsc renderer").get(&f), Value::Index(0));
     }
 
     #[test]
     fn inverted_flags_write_the_disable_keys() {
         let mut f = RdpFile::new();
-        field("wallpaper").set(&mut f, &Value::Bool(false));
+        field("disable wallpaper").set(&mut f, &Value::Bool(false));
         assert_eq!(f.get_int("disable wallpaper"), Some(1));
     }
 
     #[test]
     fn a_chosen_device_list_is_kept_while_on() {
         let mut f = RdpFile::parse_str("drivestoredirect:s:C:\\;DynamicDrives\n");
-        let k = field("drives");
+        let k = field("drivestoredirect");
         assert_eq!(k.get(&f), Value::Bool(true));
         k.set(&mut f, &Value::Bool(true));
         assert_eq!(f.get_str("drivestoredirect"), Some("C:\\;DynamicDrives"));
@@ -499,7 +444,7 @@ mod tests {
         let s = sizes(&f);
         let i = s.iter().position(|o| *o == Size::Window(1700, 950)).unwrap();
         assert_eq!(s[i - 1], Size::Window(1600, 900));
-        assert_eq!(field("size").get(&f), Value::Index(i));
+        assert_eq!(field("screen mode id").get(&f), Value::Index(i));
         assert_eq!(*s.last().unwrap(), Size::FullScreen);
         let mut f = f;
         set_size(&mut f, Size::FullScreen);
@@ -509,28 +454,48 @@ mod tests {
 
     #[test]
     fn speed_presets_set_the_switches() {
+        let shown = ["disable wallpaper", "allow font smoothing", "allow desktop composition", "disable full window drag", "disable menu anims", "disable themes"];
         let mut f = RdpFile::new();
         set_speed(&mut f, 1);
-        for id in ["wallpaper", "fontsmoothing", "composition", "windowdrag", "menuanims", "themes"] {
-            assert_eq!(field(id).get(&f), Value::Bool(false), "{id} on a modem");
+        for key in shown {
+            assert_eq!(field(key).get(&f), Value::Bool(false), "{key} on a modem");
         }
-        assert_eq!(field("bitmapcache").get(&f), Value::Bool(true));
+        assert_eq!(field("bitmapcachepersistenable").get(&f), Value::Bool(true));
         assert_eq!(f.get_int("networkautodetect"), Some(0));
         set_speed(&mut f, 6);
-        for id in ["wallpaper", "fontsmoothing", "composition", "windowdrag", "menuanims", "themes", "bitmapcache"] {
-            assert_eq!(field(id).get(&f), Value::Bool(true), "{id} on a LAN");
+        for key in shown.iter().chain(&["bitmapcachepersistenable"]) {
+            assert_eq!(field(key).get(&f), Value::Bool(true), "{key} on a LAN");
         }
         set_speed(&mut f, 7);
         assert_eq!(f.get_int("networkautodetect"), Some(1));
-        assert_eq!(field("speed").get(&f), Value::Index(0));
+        assert_eq!(field("connection type").get(&f), Value::Index(0));
+    }
+
+    #[test]
+    fn numbers_stay_in_range_and_words_match_any_case() {
+        let mut f = RdpFile::parse_str("rustytsc audio latency:i:5000\nrustytsc renderer:s:SHM\n");
+        assert_eq!(field("rustytsc audio latency").get(&f), Value::Number(150), "out of range reads as the default");
+        assert_eq!(field("rustytsc renderer").get(&f), Value::Index(1));
+        field("rustytsc audio latency").set(&mut f, &Value::Number(5));
+        assert_eq!(f.get_int("rustytsc audio latency"), Some(20));
+    }
+
+    #[test]
+    fn search_finds_labels_keys_and_switches() {
+        let hits = |q: &str| fields().into_iter().filter(|f| f.matches(q)).map(|f| f.setting.key).collect::<Vec<_>>();
+        assert!(hits("proxy").contains(&"rustytsc proxy host"));
+        assert!(hits("/span").contains(&"span monitors"));
+        assert!(hits("Desktop Background").contains(&"disable wallpaper"));
+        assert!(hits("tls version").contains(&"rustytsc tls min version"));
+        assert!(hits("nothing like this").is_empty());
     }
 
     #[test]
     fn blank_text_adds_nothing() {
         let mut f = RdpFile::new();
-        field("gateway").set(&mut f, &Value::Text("  ".into()));
+        field("gatewayhostname").set(&mut f, &Value::Text("  ".into()));
         assert!(f.get("gatewayhostname").is_none());
-        field("computer").set(&mut f, &Value::Text(" pc.example ".into()));
+        field("full address").set(&mut f, &Value::Text(" pc.example ".into()));
         assert_eq!(computer(&f).as_deref(), Some("pc.example"));
     }
 

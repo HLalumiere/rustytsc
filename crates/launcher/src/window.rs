@@ -1,7 +1,9 @@
 //! mstsc's connection dialog: the computer and user name, Connect, and Show Options
-//! for the tabs (General, Display, Local Resources, Experience, Advanced), built from
-//! [`crate::model::TABS`]. Settings are edited straight into the `.rdp` file, which
-//! Save and Save As write back with everything the dialog doesn't show.
+//! for every setting of [`rdpfile::catalog`]: mstsc's tabs (General, Display, Local
+//! Resources, Experience, Advanced) and the rest, listed down the side, with a search
+//! over all of them and the advanced ones behind a switch. Settings are edited
+//! straight into the `.rdp` file, which Save and Save As write back with everything the
+//! dialog doesn't show.
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -13,6 +15,7 @@ use rdpfile::RdpFile;
 
 use crate::app::Launcher;
 use crate::model::{self, Field, Kind, Value};
+use rdpfile::catalog::Page;
 use crate::spawn::Launch;
 use crate::store::{self, Recent};
 
@@ -30,14 +33,32 @@ struct Doc {
 enum Row {
     Switch(adw::SwitchRow),
     Combo(adw::ComboRow),
+    Number(adw::SpinRow),
     Entry(adw::EntryRow),
+}
+
+/// A row on screen.
+struct Shown {
+    field: Field,
+    row: Row,
+    widget: gtk::Widget,
+    /// Back to the default; shown while the value differs from it.
+    reset: gtk::Button,
+    /// A copy on the search page.
+    search: bool,
 }
 
 /// The dialog.
 pub struct Dialog {
     win: adw::ApplicationWindow,
     doc: RefCell<Doc>,
-    rows: RefCell<Vec<(Field, Row)>>,
+    rows: RefCell<Vec<Shown>>,
+    /// Each group and its rows, to hide a group whose rows are all hidden.
+    groups: RefCell<Vec<(adw::PreferencesGroup, Vec<gtk::Widget>)>>,
+    /// Each page and its groups, likewise.
+    pages: RefCell<Vec<(gtk::StackPage, Vec<adw::PreferencesGroup>)>>,
+    /// The pages (with their list) or the search results.
+    options: gtk::Stack,
     computer: adw::EntryRow,
     user: adw::EntryRow,
     file_row: adw::ActionRow,
@@ -101,6 +122,9 @@ impl Dialog {
             win,
             doc: RefCell::new(Doc { file: RdpFile::new(), path: None, trusted: true }),
             rows: RefCell::new(Vec::new()),
+            groups: RefCell::new(Vec::new()),
+            pages: RefCell::new(Vec::new()),
+            options: gtk::Stack::new(),
             computer,
             user,
             file_row,
@@ -176,14 +200,14 @@ impl Dialog {
                 if d.loading.get() {
                     return;
                 }
-                d.edit(|f| model::COMPUTER.kind.set(f, &Value::Text(e.text().to_string())));
+                d.edit(|f| model::computer_field().kind.set(f, &Value::Text(e.text().to_string())));
                 // mstsc's username hint: the user last used for this computer.
                 if !d.user_typed.get() {
                     if let Some(u) = d.recent.borrow().user_for(&e.text()).map(str::to_string) {
                         d.loading.set(true);
                         d.user.set_text(&u);
                         d.loading.set(false);
-                        d.edit(|f| model::USER.kind.set(f, &Value::Text(u.clone())));
+                        d.edit(|f| model::user_field().kind.set(f, &Value::Text(u.clone())));
                     }
                 }
             });
@@ -196,27 +220,27 @@ impl Dialog {
                     return;
                 }
                 d.user_typed.set(true);
-                d.edit(|f| model::USER.kind.set(f, &Value::Text(e.text().to_string())));
+                d.edit(|f| model::user_field().kind.set(f, &Value::Text(e.text().to_string())));
             });
         }
 
-        // The tabs.
-        let stack = adw::ViewStack::new();
+        // The pages, from the catalog: mstsc's five tabs first, then the rest.
+        let stack = gtk::Stack::new();
         stack.set_vhomogeneous(true);
-        for tab in model::TABS {
+        for p in Page::ALL {
             let page = adw::PreferencesPage::new();
-            for g in tab.groups {
-                let fields: Vec<&Field> = g.fields.iter().filter(|f| f.id != model::COMPUTER.id && f.id != model::USER.id).collect();
-                if fields.is_empty() {
-                    continue;
-                }
+            let mut page_groups = Vec::new();
+            for g in model::groups(p) {
                 let group = adw::PreferencesGroup::builder().title(g.title).build();
-                for f in fields {
-                    group.add(&self.row(f));
+                let widgets: Vec<gtk::Widget> = g.fields.iter().map(|f| self.row(f, false)).collect();
+                for w in &widgets {
+                    group.add(w);
                 }
                 page.add(&group);
+                self.groups.borrow_mut().push((group.clone(), widgets));
+                page_groups.push(group);
             }
-            if tab.id == "general" {
+            if p == Page::General {
                 let group = adw::PreferencesGroup::builder().title("Connection settings").build();
                 let bx = gtk::Box::new(gtk::Orientation::Horizontal, 6);
                 bx.set_valign(gtk::Align::Center);
@@ -228,14 +252,51 @@ impl Dialog {
                 self.file_row.add_suffix(&bx);
                 group.add(&self.file_row);
                 page.add(&group);
+                page_groups.push(group);
             }
-            stack.add_titled_with_icon(&page, Some(tab.id), tab.title, tab.icon);
+            let sp = stack.add_titled(&page, Some(p.id()), p.title());
+            sp.set_icon_name(p.icon());
+            self.pages.borrow_mut().push((sp, page_groups));
         }
-        let switcher = adw::ViewSwitcher::builder().stack(&stack).policy(adw::ViewSwitcherPolicy::Wide).build();
+        let sidebar = gtk::StackSidebar::new();
+        sidebar.set_stack(&stack);
+        sidebar.set_size_request(170, -1);
+        let paned = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        paned.append(&sidebar);
+        paned.append(&gtk::Separator::new(gtk::Orientation::Vertical));
+        stack.set_hexpand(true);
+        paned.append(&stack);
+        self.options.add_named(&paned, Some("pages"));
+        self.options.set_size_request(-1, 420);
+
+        // Search over every setting, and the advanced ones shown or not.
+        let search = gtk::SearchEntry::builder().placeholder_text("Search all settings").hexpand(true).build();
+        {
+            let me = Rc::downgrade(self);
+            search.connect_search_changed(move |e| {
+                if let Some(d) = me.upgrade() {
+                    d.search(&e.text());
+                }
+            });
+        }
+        let advanced = gtk::CheckButton::with_mnemonic("Show _advanced settings");
+        {
+            let me = Rc::downgrade(self);
+            advanced.connect_toggled(move |b| {
+                if let Some(d) = me.upgrade() {
+                    d.show_advanced(b.is_active());
+                }
+            });
+        }
+        let tools = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        tools.append(&search);
+        tools.append(&advanced);
         let options = gtk::Box::new(gtk::Orientation::Vertical, 6);
-        options.append(&switcher);
-        stack.set_size_request(-1, 380);
-        options.append(&stack);
+        options.append(&tools);
+        let frame = gtk::Frame::new(None);
+        frame.set_child(Some(&self.options));
+        options.append(&frame);
+        self.show_advanced(false);
         let revealer = gtk::Revealer::builder().child(&options).reveal_child(false).transition_type(gtk::RevealerTransitionType::SlideDown).build();
 
         // The buttons: Show Options, Connect.
@@ -247,10 +308,8 @@ impl Dialog {
             show.connect_toggled(move |b| {
                 revealer.set_reveal_child(b.is_active());
                 b.set_label(if b.is_active() { "Hide _Options" } else { "Show _Options" });
-                if !b.is_active() {
-                    // Shrink back to the compact size.
-                    win.set_default_size(560, -1);
-                }
+                // Room for the page list, or back to the compact size.
+                win.set_default_size(if b.is_active() { 860 } else { 560 }, -1);
             });
         }
         let connect = gtk::Button::with_mnemonic("Co_nnect");
@@ -287,8 +346,9 @@ impl Dialog {
         self.win.set_default_widget(Some(&connect));
     }
 
-    /// The row for one setting, wired to the file.
-    fn row(self: &Rc<Self>, f: &Field) -> gtk::Widget {
+    /// The row for one setting, wired to the file. `search`: a copy on the search page,
+    /// which says where the setting lives.
+    fn row(self: &Rc<Self>, f: &Field, search: bool) -> gtk::Widget {
         let field = *f;
         let me = Rc::downgrade(self);
         let changed = move |v: Value| {
@@ -297,35 +357,112 @@ impl Dialog {
                 return;
             }
             d.edit(|file| field.kind.set(file, &v));
-            // A speed preset sets other switches; a size may add a choice.
-            if matches!(field.kind, Kind::Speed | Kind::Size) {
-                d.refresh();
-            }
+            // A speed preset sets other switches, a size may add a choice, and a copy on
+            // the search page shows in its page too: fill every row again.
+            d.refresh();
         };
         let (row, widget): (Row, gtk::Widget) = match f.kind {
             Kind::Flag { .. } | Kind::Devices { .. } => {
-                let r = adw::SwitchRow::builder().title(f.label).build();
+                let r = adw::SwitchRow::builder().title(f.setting.label).build();
                 r.connect_active_notify(move |r| changed(Value::Bool(r.is_active())));
                 (Row::Switch(r.clone()), r.upcast())
             }
-            Kind::Choice { .. } | Kind::Size | Kind::Speed => {
-                let r = adw::ComboRow::builder().title(f.label).build();
+            Kind::Choice { .. } | Kind::Words { .. } | Kind::Size | Kind::Speed => {
+                let r = adw::ComboRow::builder().title(f.setting.label).build();
                 r.connect_selected_notify(move |r| changed(Value::Index(r.selected() as usize)));
                 (Row::Combo(r.clone()), r.upcast())
             }
+            Kind::Number { min, max, .. } => {
+                let r = adw::SpinRow::with_range(min as f64, max as f64, 1.0);
+                r.set_title(f.setting.label);
+                r.set_numeric(true);
+                r.connect_value_notify(move |r| changed(Value::Number(r.value().round() as i64)));
+                (Row::Number(r.clone()), r.upcast())
+            }
             Kind::Text { .. } => {
-                let r = adw::EntryRow::builder().title(f.label).build();
+                let r = adw::EntryRow::builder().title(f.setting.label).build();
                 r.connect_changed(move |r| changed(Value::Text(r.text().to_string())));
                 (Row::Entry(r.clone()), r.upcast())
             }
         };
-        if !f.subtitle.is_empty() {
+        let s = f.setting;
+        let mut subtitle = s.help.to_string();
+        if search {
+            let place = format!("{} › {}", s.page.title(), s.section);
+            subtitle = if subtitle.is_empty() { place } else { format!("{place} — {subtitle}") };
+        }
+        if let rdpfile::catalog::Applies::Ignored(_) = s.applies {
+            subtitle = if subtitle.is_empty() { "No effect here".into() } else { format!("{subtitle} (no effect here)") };
+        }
+        if !subtitle.is_empty() {
             if let Some(r) = widget.downcast_ref::<adw::ActionRow>() {
-                r.set_subtitle(f.subtitle);
+                r.set_subtitle(&glib::markup_escape_text(&subtitle));
             }
         }
-        self.rows.borrow_mut().push((*f, row));
+        widget.set_tooltip_text(Some(&f.tooltip()));
+        // Back to the default, shown while the value differs from it.
+        let reset = gtk::Button::builder().icon_name("edit-undo-symbolic").tooltip_text("Back to the default").valign(gtk::Align::Center).visible(false).build();
+        reset.add_css_class("flat");
+        {
+            let me = Rc::downgrade(self);
+            reset.connect_clicked(move |_| {
+                if let Some(d) = me.upgrade() {
+                    d.edit(|file| field.kind.reset(file));
+                    d.refresh();
+                }
+            });
+        }
+        match &row {
+            Row::Switch(r) => r.add_suffix(&reset),
+            Row::Combo(r) => r.add_suffix(&reset),
+            Row::Number(r) => r.add_suffix(&reset),
+            Row::Entry(r) => r.add_suffix(&reset),
+        }
+        self.rows.borrow_mut().push(Shown { field: *f, row, widget: widget.clone(), reset, search });
         widget
+    }
+
+    /// Show or hide the advanced settings: rows, then groups and pages left empty.
+    fn show_advanced(&self, on: bool) {
+        for r in self.rows.borrow().iter().filter(|r| !r.search) {
+            r.widget.set_visible(on || !r.field.setting.advanced);
+        }
+        for (group, rows) in self.groups.borrow().iter() {
+            group.set_visible(rows.iter().any(|w| w.is_visible()));
+        }
+        for (page, groups) in self.pages.borrow().iter() {
+            page.set_visible(groups.iter().any(|g| g.is_visible()));
+        }
+    }
+
+    /// Fill the search page with every setting matching `query` (advanced ones too), or
+    /// go back to the pages when it is empty.
+    fn search(self: &Rc<Self>, query: &str) {
+        self.rows.borrow_mut().retain(|r| !r.search);
+        let page = adw::PreferencesPage::new();
+        let query = query.trim();
+        if query.is_empty() {
+            self.options.set_visible_child_name("pages");
+            return;
+        }
+        let hits: Vec<Field> = model::fields().into_iter().filter(|f| f.matches(query)).collect();
+        let group = adw::PreferencesGroup::builder()
+            .title(match hits.len() {
+                0 => "No settings match".to_string(),
+                1 => "1 setting".to_string(),
+                n => format!("{n} settings"),
+            })
+            .build();
+        for f in &hits {
+            group.add(&self.row(f, true));
+        }
+        page.add(&group);
+        if let Some(old) = self.options.child_by_name("search") {
+            self.options.remove(&old);
+        }
+        self.options.add_named(&page, Some("search"));
+        self.options.set_visible_child_name("search");
+        self.refresh();
     }
 
     /// Change the file through `f`. A signed file loses its signature once edited.
@@ -343,20 +480,25 @@ impl Dialog {
         self.loading.set(true);
         let doc = self.doc.borrow();
         let f = &doc.file;
-        for (field, row) in self.rows.borrow().iter() {
-            match (row, field.kind.get(f)) {
+        for s in self.rows.borrow().iter() {
+            match (&s.row, s.field.kind.get(f)) {
                 (Row::Switch(r), Value::Bool(b)) => r.set_active(b),
                 (Row::Combo(r), Value::Index(i)) => {
-                    let opts = field.kind.options(f);
-                    let refs: Vec<&str> = opts.iter().map(String::as_str).collect();
-                    r.set_model(Some(&gtk::StringList::new(&refs)));
+                    // Only sizes change their choices (the file's own size is one).
+                    let opts = s.field.kind.options(f);
+                    if r.model().map_or(0, |m| m.n_items() as usize) != opts.len() || s.field.kind == Kind::Size {
+                        let refs: Vec<&str> = opts.iter().map(String::as_str).collect();
+                        r.set_model(Some(&gtk::StringList::new(&refs)));
+                    }
                     r.set_selected(i as u32);
                 }
+                (Row::Number(r), Value::Number(n)) if r.value().round() as i64 != n => r.set_value(n as f64),
                 (Row::Entry(r), Value::Text(t)) if r.text() != t => r.set_text(&t),
                 _ => {}
             }
+            s.reset.set_visible(s.field.kind.changed(f));
         }
-        for (row, field) in [(&self.computer, model::COMPUTER), (&self.user, model::USER)] {
+        for (row, field) in [(&self.computer, model::computer_field()), (&self.user, model::user_field())] {
             if let Value::Text(t) = field.kind.get(f) {
                 if row.text() != t {
                     row.set_text(&t);
