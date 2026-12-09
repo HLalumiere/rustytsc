@@ -406,6 +406,7 @@ impl Dialog {
         view.set_content(Some(&self.toasts));
         self.win.set_content(Some(&view));
         self.win.set_default_widget(Some(&connect));
+        crate::wslg::fix_popups(self.win.upcast_ref());
     }
 
     /// The row for one setting, wired to the file. `search`: a copy on the search page,
@@ -760,6 +761,7 @@ impl Dialog {
         if let Some(old) = self.options.child_by_name("search") {
             self.options.remove(&old);
         }
+        crate::wslg::hook_popovers(page.upcast_ref());
         self.options.add_named(&page, Some("search"));
         self.options.set_visible_child_name("search");
         self.refresh();
@@ -784,13 +786,22 @@ impl Dialog {
             match (&s.row, s.field.kind.get(f)) {
                 (Row::Switch(r), Value::Bool(b)) => r.set_active(b),
                 (Row::Combo(r), Value::Index(i)) => {
-                    // Only sizes change their choices (the file's own size is one).
+                    // Only sizes change their choices (the file's own size is one). The
+                    // list is replaced only when it differs: replacing it from inside the
+                    // drop-down's own change spun GTK forever.
                     let opts = s.field.kind.options(f);
-                    if r.model().map_or(0, |m| m.n_items() as usize) != opts.len() || s.field.kind == Kind::Size {
+                    let shown: Vec<String> = r
+                        .model()
+                        .and_downcast::<gtk::StringList>()
+                        .map(|m| (0..m.n_items()).filter_map(|i| m.string(i)).map(String::from).collect())
+                        .unwrap_or_default();
+                    if shown != opts {
                         let refs: Vec<&str> = opts.iter().map(String::as_str).collect();
                         r.set_model(Some(&gtk::StringList::new(&refs)));
                     }
-                    r.set_selected(i as u32);
+                    if r.selected() != i as u32 {
+                        r.set_selected(i as u32);
+                    }
                 }
                 (Row::Number(r), Value::Number(n)) if r.value().round() as i64 != n => r.set_value(n as f64),
                 (Row::Entry(r), Value::Text(t)) if r.text() != t => r.set_text(&t),

@@ -13,6 +13,7 @@ mod prompts;
 mod spawn;
 mod store;
 mod window;
+mod wslg;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
