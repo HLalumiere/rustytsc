@@ -1116,8 +1116,8 @@ rdp = { "screen mode id" = "i:1", "desktopwidth" = "i:1600", "desktopheight" = "
 raw = ["some future key:s:kept"]
 args = ["/edit"]
 credentials = "prompt"
-steps = "Before connecting, in the dialog (titled Remote Desktop Connection): the computer is filled in. Click Show Options and look through the five tabs (General, Display, Local Resources, Experience, Advanced); Display shows 1600 × 900. Open the menu (top right) and Save As /tmp/rustytsc-u1.rdp. Click Connect: the dialog goes away. A certificate dialog comes first (this case has its own certificate store): tick \"Don't ask me again\" and click Yes. Then the credentials dialog: it names the computer; type your user name and password, leave Remember me off, OK. Optional: grep future /tmp/rustytsc-u1.rdp shows the kept line."
-pass = "The dialog shows the file's settings in mstsc's five tabs; Save As works; the certificate and credentials dialogs show and name the computer; the session connects, the dialog stays hidden; the saved file was applied as written (no consent question)."
+steps = "Before connecting, in the dialog (titled Remote Desktop Connection): the computer is filled in. Click Show Options and look through the pages (mstsc's five, General to Advanced, come first); Display shows 1600 × 900. Open the menu (top right) and Save As /tmp/rustytsc-u1.rdp. Click Connect: the dialog goes away. A certificate dialog comes first (this case has its own certificate store): tick \"Don't ask me again\" and click Yes. Then the credentials dialog: it names the computer; type your user name and password, leave Remember me off, OK. Optional: grep future /tmp/rustytsc-u1.rdp shows the kept line."
+pass = "The dialog shows the file's settings on its pages; Save As works; the certificate and credentials dialogs show and name the computer; the session connects, the dialog stays hidden; the saved file was applied as written (no consent question)."
 require_log = ["asks about a certificate", "asks for credentials (an account)", "session 1: connected", "signed in to the remote computer"]
 forbid_log = ["Requests access to:"]
 
@@ -1176,3 +1176,41 @@ steps = "After a few seconds an error dialog says the connection failed (the DNS
 pass = "The error dialog names the reason; after OK rustytsc ends."
 require_log = ["session 1: ended: Connection failed"]
 allow_errors = ["getaddrinfo", "freerdp_tcp", "transport_connect", "nego_connect", "DNS", "Couldn't get socket", "ConnectLayer", "ERRCONNECT"]
+
+[[case]]
+id = "U6"
+area = "launcher"
+title = "Every setting in the dialog: search, advanced settings, undo, the monitor picker"
+group = "dialog-settings"
+requires = ["launcher"]
+rdp = { "screen mode id" = "i:1", "desktopwidth" = "i:1600", "desktopheight" = "i:900", "rustytsc statistics" = "i:1", "rustytsc debug" = "s:stats" }
+args = ["/edit"]
+steps = "In the dialog: Show Options. The pages are listed down the side, mstsc's five first. Type avc444 in the search box: one setting, \"Full colour H.264 (AVC444)\", with where it lives; switch it off, and an undo arrow appears on it. Clear the search. Tick \"Show advanced settings\": Graphics, Network and Diagnostics appear in the list, and Graphics shows AVC444 off. On Display, \"Monitors to use\" > Choose…: your monitors are listed; tick none, Apply. Hover any row: its .rdp key shows. Menu > Save As /tmp/rustytsc-u6.rdp, then Connect (answer the certificate and credentials dialogs if they come)."
+pass = "Search finds the setting from any page; advanced pages appear and disappear with the switch; the undo arrow shows on a changed row; the monitor picker lists this computer's monitors; it connects, and the statistics name a codec other than AVC444."
+require_log = ["session 1: connected", "signed in to the remote computer", "stats: Codec"]
+forbid_log = ["H.264 AVC444"]
+
+[[case]]
+id = "S1"
+area = "settings"
+title = "A file you wrote sets the session's own options (rustytsc keys)"
+group = "file-session-options"
+rdp = { "screen mode id" = "i:1", "desktopwidth" = "i:1600", "desktopheight" = "i:900", "rustytsc renderer" = "s:shm", "rustytsc statistics" = "i:1", "rustytsc debug" = "s:stats", "rustytsc title" = "s:rustytsc S1" }
+args = ["--trust-file"]
+auto = true
+steps = "Nothing to do."
+pass = "The session draws on the CPU, opens the statistics overlay and logs it, as the file says."
+require_log = ["signed in to the remote computer", "stats: "]
+forbid_log = ["rendering with EGL/GLES"]
+
+[[case]]
+id = "S2"
+area = "settings"
+title = "An untrusted file can't set a proxy, protocols or logging"
+group = "file-untrusted-options"
+rdp = { "screen mode id" = "i:1", "desktopwidth" = "i:1600", "desktopheight" = "i:900", "rustytsc renderer" = "s:shm", "rustytsc statistics" = "i:1", "rustytsc debug" = "s:stats", "rustytsc proxy type" = "i:2", "rustytsc proxy host" = "s:127.0.0.1", "rustytsc proxy port" = "i:9", "rustytsc tls" = "i:0", "rustytsc nla" = "i:0" }
+auto = true
+steps = "Nothing to do."
+pass = "It connects directly (the proxy, which leads nowhere, and the protocol switches are dropped); the renderer still applies, the debug logging doesn't."
+require_log = ["signed in to the remote computer"]
+forbid_log = ["rendering with EGL/GLES", "stats: "]

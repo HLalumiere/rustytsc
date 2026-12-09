@@ -1,9 +1,9 @@
 # Live test groups
 
-The full live test in run order: 44 groups, one connection each. Each group is named after what it tests. Only the cases that need you are listed. The other 42 are **automatic**: the runner decides them from the session log, asks no verdict, and closes the session itself when one is a group's last. Each group's setup is in [`tests/live/cases.toml`](../tests/live/cases.toml), and [LIVE-TESTS.md](LIVE-TESTS.md) has the design and the catalogue by area. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
+The full live test in run order: 47 groups, one connection each. Each group is named after what it tests. Only the cases that need you are listed. The other 44 are **automatic**: the runner decides them from the session log, asks no verdict, and closes the session itself when one is a group's last. Each group's setup is in [`tests/live/cases.toml`](../tests/live/cases.toml), and [LIVE-TESTS.md](LIVE-TESTS.md) has the design and the catalogue by area. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
 
 ## How a group runs
-- The runner prints `=== Group N/44: <name> ... ===` and connects once. The session's own output goes to its log, not the terminal; only the certificate question and sign-in prompts show there.
+- The runner prints `=== Group N/47: <name> ... ===` and connects once. The session's own output goes to its log, not the terminal; only the certificate question and sign-in prompts show there.
 - **The test panel:** each case that needs you shows in a panel at the top right of the session window, with its steps and pass criteria:
   1. do the steps, then click **Done** (D5: **Sample CPU**);
   2. the automatic checks appear in the panel: click **Pass**, **Fail**, **Skip** or **Retry**;
@@ -17,7 +17,7 @@ The full live test in run order: 44 groups, one connection each. Each group is n
 - A case this machine can't do is skipped with the reason. A group whose cases are all skipped doesn't connect.
 - Skipped on WSLg: B9, D8, E6 (group 1), E5 (10), K11 (36), groups 13 to 15 with one monitor, the RD Gateway without one, D5 without a release build, H4 without the system build.
 
-**Have ready before you start:** the launcher built for groups 40 to 44 (`bash scripts/cargo.sh build -p rustytsc`); rustytsc's desktop entry for B10 (`sudo bash scripts/install-desktop.sh`, then on WSL restart it once with `wsl --shutdown`); a local CUPS printer for J1 (on WSL, `sudo apt-get install cups printer-driver-cups-pdf` gives a `PDF` printer writing to `~/PDF`); a camera for L1 and a USB device your user can write to for L3 (on WSL, attached with usbipd-win; see LIVE-TESTS.md, section L); a keyring service for groups 31 to 35 (on WSLg, `sudo apt install gnome-keyring`); on the remote, a YouTube video, music (for 10 minutes), Word with a formatted table, and two files in Explorer; locally, a PNG, about 1 MB of text, and a file manager or a terminal for `wl-copy` and `wl-paste`.
+**Have ready before you start:** the launcher built for groups 40 to 45 (`bash scripts/cargo.sh build -p rustytsc`); rustytsc's desktop entry for B10 (`sudo bash scripts/install-desktop.sh`, then on WSL restart it once with `wsl --shutdown`); a local CUPS printer for J1 (on WSL, `sudo apt-get install cups printer-driver-cups-pdf` gives a `PDF` printer writing to `~/PDF`); a camera for L1 and a USB device your user can write to for L3 (on WSL, attached with usbipd-win; see LIVE-TESTS.md, section L); a keyring service for groups 31 to 35 (on WSLg, `sudo apt install gnome-keyring`); on the remote, a YouTube video, music (for 10 minutes), Word with a formatted table, and two files in Explorer; locally, a PNG, about 1 MB of text, and a file manager or a terminal for `wl-copy` and `wl-paste`.
 
 ## 1. `windowed-desktop`: a 1600×900 window with the everyday redirections
 Setup: 1600×900 window, `--allow=clipboard,drives,microphone`; the file also asks for a printer and the drives `*;C:\;/tmp;/no/such/folder`, and has odd lines. About 40 minutes with G5's 10 minutes of music. Automatic: H5 (the reliable UDP tunnel comes up; fails if UDP 3389 doesn't get through), H2, A10, I2, G8.
@@ -196,7 +196,7 @@ Setup: `usbdevicestoredirect:s:{usb_device}` (the first suitable USB device here
 
 ## 40. `dialog-connect`: the connection dialog, Save As, and its certificate and credentials dialogs
 Setup: `rustytsc /edit <file>` (a 1600×900 window, an unknown line kept), with the launcher cases' own settings folder, so FreeRDP's certificate store starts empty. You type your credentials in a dialog.
-1. **U1** In the dialog: Show Options, look through the five tabs (Display shows 1600 × 900); menu, Save As `/tmp/rustytsc-u1.rdp`; Connect. Certificate dialog: tick "Don't ask me again", Yes. Credentials dialog: user name and password, Remember me off, OK. ✔ mstsc's five tabs with the file's settings; the dialog hides on Connect; both dialogs name the computer; the session connects; the saved file is applied as written (no consent question).
+1. **U1** In the dialog: Show Options, look through the pages, mstsc's five first (Display shows 1600 × 900); menu, Save As `/tmp/rustytsc-u1.rdp`; Connect. Certificate dialog: tick "Don't ask me again", Yes. Credentials dialog: user name and password, Remember me off, OK. ✔ The pages show the file's settings; the dialog hides on Connect; both dialogs name the computer; the session connects; the saved file is applied as written (no consent question).
 
 ## 41. `launcher-consent`: an untrusted file opened with rustytsc, the clipboard allowed
 Automatic, but answer in the consent dialog: switch Clipboard on (Printers stays off), tick "Don't ask me again for connections to this computer", Connect. It connects with the clipboard only.
@@ -209,3 +209,13 @@ Automatic, but click Cancel in the consent dialog (it lists Drives and USB devic
 
 ## 44. `launcher-error`: a computer that can't be found
 Automatic, but click OK in the error dialog that says the DNS name wasn't found (Show Log opens the session's log if a text viewer is installed).
+
+## 45. `dialog-settings`: every setting in the dialog, search, advanced settings, the monitor picker
+Setup: `rustytsc /edit <file>` (a 1600×900 window, the statistics overlay on and logged), with the launcher cases' own settings folder.
+1. **U6** Show Options: the pages are listed down the side, mstsc's five first. Search `avc444`: one setting, with where it lives; switch it off (an undo arrow appears); clear the search. Tick "Show advanced settings": Graphics, Network and Diagnostics appear, and Graphics shows AVC444 off. Display › "Monitors to use" › Choose…: your monitors are listed; tick none, Apply. Hover a row: its `.rdp` key shows. Menu › Save As `/tmp/rustytsc-u6.rdp`, then Connect (answer the certificate and credentials dialogs if they come). ✔ Search finds it from any page; advanced pages come and go with the switch; the undo arrow shows; the picker lists this computer's monitors; it connects, and the statistics name a codec other than AVC444.
+
+## 46. `file-session-options`: a file you wrote sets the session's own options
+Automatic. `--trust-file` with `rustytsc renderer:s:shm`, the statistics overlay on and `rustytsc debug:s:stats`: it draws on the CPU and logs the statistics.
+
+## 47. `file-untrusted-options`: an untrusted file can't set a proxy, protocols or logging
+Automatic. The same keys plus a SOCKS proxy to nowhere and TLS and NLA off, from an untrusted file: it connects directly, the renderer applies, the debug logging doesn't.

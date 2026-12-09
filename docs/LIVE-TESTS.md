@@ -4,7 +4,7 @@ A repeatable full live test of everything rustytsc supports, against a real Wind
 1. asks once for the **host and your credentials**;
 2. probes what this machine can do;
 3. asks which monitors to use;
-4. runs the catalogue's 103 cases in **44 groups**, one connection each, named after what they test: a group is a shared session's cases, or a case alone ([LIVE-TEST-GROUPS.md](LIVE-TEST-GROUPS.md) walks through them in order);
+4. runs the catalogue's 106 cases in **47 groups**, one connection each, named after what they test: a group is a shared session's cases, or a case alone ([LIVE-TEST-GROUPS.md](LIVE-TEST-GROUPS.md) walks through them in order);
 5. writes each group's `.rdp` file from scratch and connects once for the whole group.
 
 For each case it shows what to do and what counts as a pass, checks the session log automatically where it can, and asks you to approve each case. Cases that can't work here are marked **skipped, with the reason**, without launching anything. At the end Claude reads the results and reports, then files issues for failures if you want.
@@ -93,7 +93,7 @@ A `[[session]]` in the catalogue holds one setup (keys, switches, environment, c
 
 A case joins a session only if its checks hold in that setup. When a log check depends on the setup, it is worded for the shared one (I1 and I2 share one drive line).
 
-**Automatic cases** (`auto = true`, 42 of the 103) are those the log decides alone: a sign-in, a log line, a backend that must or mustn't load, a skipped drive. The runner asks no verdict for them. It waits until the session signs in (its own `signed in to the remote computer` line, which shows whatever FreeRDP's log levels are) and the case's required lines appear, or the session ends, or 2 minutes pass, then judges from the checks. When the case is the group's last, it closes the session itself. They aren't in the group guide.
+**Automatic cases** (`auto = true`, 44 of the 106) are those the log decides alone: a sign-in, a log line, a backend that must or mustn't load, a skipped drive. The runner asks no verdict for them. It waits until the session signs in (its own `signed in to the remote computer` line, which shows whatever FreeRDP's log levels are) and the case's required lines appear, or the session ends, or 2 minutes pass, then judges from the checks. When the case is the group's last, it closes the session itself. They aren't in the group guide.
 
 **Quiet console:** the session's output goes only to the log. The certificate question, its details, and the sign-in prompts write to the terminal directly, so they still show. When a session ends unexpectedly, the runner prints how it ended (exit code or signal) and its last non-INFO log lines.
 
@@ -278,14 +278,23 @@ Every U case starts `rustytsc` (the launcher) with `--session-binary` and `--ses
 
 | Id | Setup | You do | Pass when | Auto | Requires |
 |---|---|---|---|---|---|
-| U1 the dialog | `rustytsc /edit <file>`, 1600×900, an unknown line; you type the credentials | Show Options, look through the tabs; Save As `/tmp/rustytsc-u1.rdp`; Connect; certificate dialog: "Don't ask me again", Yes; credentials dialog: OK | Five tabs with the file's settings; the dialog hides; both dialogs name the computer; connects; the saved file is applied as written | `asks about a certificate`, `asks for credentials`, `session 1: connected`, `signed in`; never `Requests access to:` | launcher |
+| U1 the dialog | `rustytsc /edit <file>`, 1600×900, an unknown line; you type the credentials | Show Options, look through the pages; Save As `/tmp/rustytsc-u1.rdp`; Connect; certificate dialog: "Don't ask me again", Yes; credentials dialog: OK | The pages show the file's settings; the dialog hides; both dialogs name the computer; connects; the saved file is applied as written | `asks about a certificate`, `asks for credentials`, `session 1: connected`, `signed in`; never `Requests access to:` | launcher |
 | U2 consent dialog | `rustytsc <file>`, clipboard and printers asked for, no `--connect-untrusted` | Clipboard on, "Don't ask me again", Connect | Connects with the clipboard only; the answer is kept | `asks before connecting an untrusted file`, `allowed from this file: [Clipboard]`, `consent: won't ask again`, `signed in` (auto) | launcher |
 | U3 remembered | as U2, the clipboard alone asked for | | Connects without the dialog, clipboard allowed | `consent: not asking`, `allowed from this file: [Clipboard]`, `signed in`; never `asks before connecting` (auto) | launcher |
 | U4 consent cancelled | drives and USB asked for | Cancel | Nothing connects; no error dialog | `asks before connecting`, `not connecting (the file wasn't accepted)`; never `signed in` (auto) | launcher |
 | U5 error dialog | `full address:s:unreachable.invalid` | OK in the error dialog | The dialog names the reason; rustytsc ends | `session 1: ended: Connection failed` (auto) | launcher |
+| U6 every setting | `rustytsc /edit <file>`, statistics on and logged | Search `avc444`, switch it off; Show advanced settings; Monitors › Choose…, none, Apply; Save As; Connect | Search finds it with its page; advanced pages come and go; undo arrow on the changed row; the picker lists the monitors; the codec isn't AVC444 | `session 1: connected`, `signed in`, `stats: Codec`; never `H.264 AVC444` | launcher |
+
+### S. Settings in the file (`rustytsc` keys)
+The session's own options and FreeRDP settings with no `.rdp` key are `rustytsc ...` keys (docs/PLAN.md, "The app", 2.2). A file you wrote applies them all; an untrusted one loses those that could weaken security or touch local files (a proxy, protocols, TLS, Kerberos, accepted certificates, logging), while the rest (the renderer, the statistics overlay, codecs) still apply.
+
+| Id | Setup | You do | Pass when | Auto | Requires |
+|---|---|---|---|---|---|
+| S1 trusted file | `--trust-file`; `rustytsc renderer:s:shm`, statistics on, `rustytsc debug:s:stats` | | Draws on the CPU; the statistics are logged | `signed in`, `stats: `; never `rendering with EGL/GLES` (auto) | |
+| S2 untrusted file | the same, plus a SOCKS proxy to 127.0.0.1:9 and TLS and NLA off | | Connects directly; the renderer applies, the debug logging doesn't | `signed in`; never `rendering with EGL/GLES` or `stats: ` (auto) | |
 
 ## Procedure for Claude ("full live test")
-1. Check usage. A full run is long: 103 cases in 44 groups, more than an hour of your time (G5 alone is 10 minutes). Offer a subset (`--area`, `--only`) if the run won't fit.
+1. Check usage. A full run is long: 106 cases in 47 groups, more than an hour of your time (G5 alone is 10 minutes). Offer a subset (`--area`, `--only`) if the run won't fit.
 2. Build:
    - `scripts/cargo.sh build -p rustytsc-session -p rustytsc` (the launcher, for the U cases) and `--release -p rustytsc-session` (D5);
    - the system build if it applies (`CARGO_TARGET_DIR=~/.cache/rustytsc/target-system scripts/cargo.sh build -p rustytsc-session --features system`, for H4);
