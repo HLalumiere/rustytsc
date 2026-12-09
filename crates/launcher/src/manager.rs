@@ -857,16 +857,37 @@ impl Manager {
             }
             // Each file merges into the directory: entries already there are replaced or
             // kept beside, as the user says (asked once per file that has any).
-            let mut merging: Vec<(std::path::PathBuf, directory::Directory, directory::import::OnConflict)> = Vec::new();
-            for (p, other) in opened {
+            let mut merging: Vec<(std::path::PathBuf, directory::Directory, directory::import::OnConflict, directory::import::GroupSettings)> = Vec::new();
+            'files: for (p, other) in opened {
                 let (Some(l), Some(parent)) = (m.launcher(), m.target_group()) else { return };
+                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                // Groups of the same name join; asked only when their own settings differ.
+                let diffs = l.store().as_ref().map(|s| directory::import::group_differences(&s.dir, parent, &other)).unwrap_or_default();
+                let groups = if diffs.is_empty() {
+                    directory::import::GroupSettings::Mine
+                } else {
+                    let body = format!(
+                        "Groups in {name} have other settings than the same groups in your directory (yours → the file's):\n{}\n\nKeep your groups' settings, or use the imported ones? Either way the groups join.",
+                        crate::dircli::describe_group_differences(&diffs, 10).iter().map(|l| format!("• {l}")).collect::<Vec<_>>().join("\n")
+                    );
+                    let d = adw::AlertDialog::new(Some("Groups with other settings"), Some(&body));
+                    d.set_body_use_markup(false);
+                    d.add_responses(&[("cancel", "_Don't Import"), ("theirs", "_Use Imported"), ("mine", "_Keep Mine")]);
+                    d.set_response_appearance("mine", adw::ResponseAppearance::Suggested);
+                    d.set_default_response(Some("mine"));
+                    d.set_close_response("cancel");
+                    match d.choose_future(Some(&m.win)).await.as_str() {
+                        "mine" => directory::import::GroupSettings::Mine,
+                        "theirs" => directory::import::GroupSettings::Theirs,
+                        _ => continue 'files,
+                    }
+                };
                 let clash = l.store().as_ref().map(|s| directory::import::conflicts(&s.dir, parent, &other)).unwrap_or_default();
                 if clash.is_empty() {
                     // Nothing taken now; another file of this import may still clash: keep both.
-                    merging.push((p, other, directory::import::OnConflict::KeepBoth));
+                    merging.push((p, other, directory::import::OnConflict::KeepBoth, groups));
                     continue;
                 }
-                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 let mut list: Vec<String> = clash.iter().take(8).map(|c| format!("• {c}")).collect();
                 if clash.len() > 8 {
                     list.push(format!("… and {} more", clash.len() - 8));
@@ -889,7 +910,7 @@ impl Manager {
                     "keep" => directory::import::OnConflict::KeepBoth,
                     _ => continue,
                 };
-                merging.push((p, other, on));
+                merging.push((p, other, on, groups));
             }
             // Every file that will come in, then a question for each untrusted one that
             // asks for something.
@@ -934,8 +955,8 @@ impl Manager {
             let mut last = None;
             let (mut replaced, mut renamed) = (0, 0);
             if let Some(s) = l.store_mut().as_mut() {
-                for (p, other, on) in &merging {
-                    match directory::import::merge(&mut s.dir, parent, other, *on) {
+                for (p, other, on, groups) in &merging {
+                    match directory::import::merge(&mut s.dir, parent, other, *on, *groups) {
                         Ok(r) => {
                             count += r.connections;
                             replaced += r.replaced;

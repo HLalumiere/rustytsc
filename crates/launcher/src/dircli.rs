@@ -60,6 +60,60 @@ fn confirm(question: &str) -> bool {
     std::io::BufReader::new(&tty).read_line(&mut line).is_ok() && matches!(line.trim(), "y" | "Y" | "yes" | "Yes")
 }
 
+
+/// Group setting differences as lines for a question: `Work: Use all my monitors (use
+/// multimon): not set → 1`, at most `max` lines.
+pub fn describe_group_differences(diffs: &[directory::import::GroupDiff], max: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let total: usize = diffs.iter().map(|d| d.changes.len()).sum();
+    'all: for d in diffs {
+        for (key, mine, theirs) in &d.changes {
+            if lines.len() == max {
+                break 'all;
+            }
+            let name = match rdpfile::catalog::find(key) {
+                Some(s) => format!("{} ({key})", s.label),
+                None => key.clone(),
+            };
+            let v = |x: &Option<String>| x.clone().unwrap_or_else(|| "not set".into());
+            lines.push(format!("{}: {name}: {} → {}", d.path, v(mine), v(theirs)));
+        }
+    }
+    if total > lines.len() {
+        lines.push(format!("… and {} more", total - lines.len()));
+    }
+    lines
+}
+
+/// Ask whose settings same-named groups keep when they differ: `None` skips the file.
+/// With no terminal, this directory's are kept.
+fn ask_group_settings(file: &Path, diffs: &[import::GroupDiff]) -> Option<import::GroupSettings> {
+    eprintln!("Groups in {} have other settings than the same groups here (here → in the file):", file.display());
+    for l in describe_group_differences(diffs, 30) {
+        eprintln!("  {l}");
+    }
+    if !interactive() {
+        eprintln!("Keeping this directory's group settings (nobody to ask: standard input isn't a terminal).");
+        return Some(import::GroupSettings::Mine);
+    }
+    let Ok(tty) = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty") else { return Some(import::GroupSettings::Mine) };
+    loop {
+        let mut out = &tty;
+        let _ = write!(out, "[m]ine (keep these groups' settings), [t]heirs (use the file's), or [s]kip this file? ");
+        let _ = out.flush();
+        let mut line = String::new();
+        if std::io::BufReader::new(&tty).read_line(&mut line).is_err() {
+            return None;
+        }
+        match line.trim() {
+            "m" | "M" => return Some(import::GroupSettings::Mine),
+            "t" | "T" => return Some(import::GroupSettings::Theirs),
+            "s" | "S" => return None,
+            _ => {}
+        }
+    }
+}
+
 /// Ask how to merge entries that are already there: `None` skips the file. With no
 /// terminal, both are kept.
 fn ask_conflict(file: &Path, clash: &[String]) -> Option<import::OnConflict> {
@@ -263,10 +317,13 @@ fn import_rtd(dir: &mut Directory, group: NodeId, p: &Path) -> Result<Option<(No
         }
         other => other?,
     };
+    let diffs = import::group_differences(dir, group, &other.dir);
+    let groups = if diffs.is_empty() { Some(import::GroupSettings::Mine) } else { ask_group_settings(p, &diffs) };
+    let Some(groups) = groups else { return Ok(None) };
     let clash = import::conflicts(dir, group, &other.dir);
     let on = if clash.is_empty() { Some(import::OnConflict::KeepBoth) } else { ask_conflict(p, &clash) };
     let Some(on) = on else { return Ok(None) };
-    let m = import::merge(dir, group, &other.dir, on)?;
+    let m = import::merge(dir, group, &other.dir, on, groups)?;
     if m.replaced + m.renamed > 0 {
         println!("{} replaced, {} kept beside", m.replaced, m.renamed);
     }
@@ -293,6 +350,17 @@ pub fn set_password() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn group_differences_read_as_lines() {
+        let d = vec![directory::import::GroupDiff { path: "Lab".into(), changes: vec![("use multimon".into(), None, Some("1".into())), ("notes".into(), Some("a".into()), Some("b".into()))] }];
+        let lines = describe_group_differences(&d, 10);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("Lab: ") && lines[0].contains("(use multimon): not set → 1"), "{}", lines[0]);
+        assert_eq!(lines[1], "Lab: notes: a → b");
+        let cut = describe_group_differences(&d, 1);
+        assert_eq!(cut, vec![lines[0].clone(), "… and 1 more".to_string()]);
+    }
+
     use super::*;
 
     #[test]
