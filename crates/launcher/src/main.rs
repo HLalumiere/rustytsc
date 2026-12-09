@@ -47,9 +47,10 @@ fn main() -> ExitCode {
     let app = adw::Application::builder().application_id(promptproto::APP_ID).flags(gio::ApplicationFlags::NON_UNIQUE).build();
     let action = a.action.clone();
     let pass = a.pass.clone();
+    let inherit = a.inherit_output;
     app.connect_activate(move |app| {
         gtk::Window::set_default_icon_name(promptproto::APP_ID);
-        let launcher = app::Launcher::new(app.clone(), binary.clone());
+        let launcher = app::Launcher::new(app.clone(), binary.clone(), inherit);
         match &action {
             Action::Dialog(file) => {
                 let d = window::Dialog::new(&launcher, file.clone(), pass.clone());

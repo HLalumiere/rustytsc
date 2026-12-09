@@ -25,6 +25,9 @@ pub struct Args {
     pub pass: Vec<String>,
     /// `--session-binary=PATH`: the session program (else next to this one, else PATH).
     pub session_binary: Option<PathBuf>,
+    /// `--session-output=inherit`: sessions write to this program's stdout and stderr
+    /// (the live test runner reads them there) instead of a log file each.
+    pub inherit_output: bool,
 }
 
 /// Usage text for `/?` and `--help`.
@@ -40,7 +43,10 @@ usage: rustytsc [file.rdp] [/v:host[:port]] [switches]
   --version        print the version
 
 Every other switch goes to rustytsc-session (see rustytsc-session --help), for example
-/f, /w:1600 /h:900, /admin, /public, --allow=clipboard. Give its options as --name=value.";
+/f, /w:1600 /h:900, /admin, /public, --allow=clipboard. Give its options as --name=value.
+
+For testing: --session-binary=PATH runs that session program; --session-output=inherit
+sends the sessions' output here instead of a log each (~/.local/state/rustytsc/logs).";
 
 /// mstsc's rule for telling a switch from a file: a `/` argument whose name part has a
 /// `/` or `.` is a path (`/home/me/pc.rdp`), as the session decides it.
@@ -64,6 +70,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Args, String> {
     let mut server = false;
     let mut pass = Vec::new();
     let mut session_binary = None;
+    let mut inherit_output = false;
     let mut help = false;
     let mut version = false;
     let mut files_only = false;
@@ -84,6 +91,11 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Args, String> {
                 let v = a.split_once('=').map(|(_, v)| v).filter(|v| !v.is_empty()).ok_or("--session-binary=PATH")?;
                 session_binary = Some(PathBuf::from(v));
             }
+            (true, "session-output") => match a.split_once('=').map(|(_, v)| v) {
+                Some("inherit") => inherit_output = true,
+                Some("log") => inherit_output = false,
+                _ => return Err("--session-output=inherit or --session-output=log".into()),
+            },
             (false, "edit") => {
                 edit = true;
                 // `/edit:file` or `/edit file`.
@@ -109,7 +121,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Args, String> {
     } else {
         Action::Dialog(None)
     };
-    Ok(Args { action, pass, session_binary })
+    Ok(Args { action, pass, session_binary, inherit_output })
 }
 
 #[cfg(test)]
@@ -147,6 +159,9 @@ mod tests {
         assert_eq!(a.action, Action::Connect(Some("pc.rdp".into())));
         assert_eq!(a.pass, vec!["/w:1600", "/h:900", "--allow=clipboard"]);
         assert_eq!(a.session_binary, Some("/opt/s".into()));
+        assert!(!a.inherit_output);
+        assert!(p("--session-output=inherit").unwrap().inherit_output);
+        assert!(p("--session-output=file").is_err());
         assert_eq!(p("-- /f").unwrap().action, Action::Connect(Some("/f".into())));
     }
 }

@@ -106,6 +106,10 @@ pub struct Case {
     /// Run this instead of connecting (e.g. `/l`); the file isn't used.
     #[serde(default)]
     pub no_connect: bool,
+    /// Start it through the `rustytsc` launcher (its dialogs ask the questions), with the
+    /// file and switches passed on, the sessions' output in this case's log.
+    #[serde(default)]
+    pub launcher: bool,
     /// Let the session ask before connecting the file, as for a user. Otherwise the
     /// runner passes `--connect-untrusted` (the file stays restricted, but no question).
     #[serde(default)]

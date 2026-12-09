@@ -31,6 +31,10 @@ use panelproto::{ToRunner, ToSession};
 
 const CATALOGUE: &str = "tests/live/cases.toml";
 const WORK: &str = "local/livetest";
+/// The launcher cases' settings folder (`XDG_CONFIG_HOME`): emptied at the start of each
+/// run, so their remembered answers, recent computers and Default.rdp are the run's own
+/// and never the user's.
+const LAUNCHER_CONFIG: &str = "local/livetest/launcher-config";
 const PUBLISHED: &str = "docs/live-results";
 
 /// One case's outcome.
@@ -203,6 +207,11 @@ fn binary(build: &str) -> PathBuf {
     }
 }
 
+/// The launcher (`rustytsc`), next to the debug session.
+fn launcher_binary() -> PathBuf {
+    binary("debug").with_file_name("rustytsc")
+}
+
 /// `--capabilities` from the session, plus the runner's own.
 fn capabilities(monitors: usize, gateway: bool) -> Result<Vec<(String, bool, String)>, String> {
     let out = Command::new(binary("debug")).arg("--capabilities").stderr(Stdio::null()).output().map_err(|e| format!("rustytsc-session --capabilities: {e} (build it first)"))?;
@@ -222,6 +231,8 @@ fn capabilities(monitors: usize, gateway: bool) -> Result<Vec<(String, bool, Str
     caps.push(("release-build".into(), release, if release { "built".into() } else { "not built (scripts/cargo.sh build --release -p rustytsc-session)".into() }));
     let system = binary("system").exists();
     caps.push(("system-freerdp".into(), system, if system { "the --features system build is there".into() } else { "no --features system build (needs FreeRDP 3 from the system)".into() }));
+    let launcher = launcher_binary().exists();
+    caps.push(("launcher".into(), launcher, if launcher { "built".into() } else { "not built (scripts/cargo.sh build -p rustytsc)".into() }));
     caps.push(("gateway".into(), gateway, if gateway { "a gateway was entered".into() } else { "no gateway entered".into() }));
     caps.push(("monitors2".into(), monitors >= 2, format!("{monitors} monitor(s) selected")));
     caps.push(("monitors3".into(), monitors >= 3, format!("{monitors} monitor(s) selected")));
@@ -501,7 +512,15 @@ impl Drop for Running {
 /// Launch `case`'s setup, its output appended to `log` (not shown: the session's prompts
 /// use the terminal directly).
 fn launch(case: &Case, target: &Target, file: &Path, log: &Path, account: &str, password: &str) -> Result<Running, String> {
-    let mut cmd = Command::new(binary(&case.build));
+    let mut cmd = if case.launcher {
+        let mut c = Command::new(launcher_binary());
+        c.arg(format!("--session-binary={}", binary(&case.build).display())).arg("--session-output=inherit");
+        let config = std::env::current_dir().map(|d| d.join(LAUNCHER_CONFIG)).unwrap_or_else(|_| PathBuf::from(LAUNCHER_CONFIG));
+        c.env("XDG_CONFIG_HOME", config);
+        c
+    } else {
+        Command::new(binary(&case.build))
+    };
     if case.no_connect {
         cmd.args(case.args(target));
     } else {
@@ -667,6 +686,7 @@ fn run(args: &[String]) -> Result<(), String> {
     let catalogue = Catalogue::load(Path::new(CATALOGUE))?;
     let work = PathBuf::from(WORK);
     std::fs::create_dir_all(work.join("logs")).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_dir_all(LAUNCHER_CONFIG);
 
     say("rustytsc live test. Nothing you type here is stored or shown to Claude.\n");
     let host = ask("Remote computer (host or host:port): ", true)?;

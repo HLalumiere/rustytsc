@@ -1,9 +1,9 @@
 # Live test groups
 
-The full live test in run order: 39 groups, one connection each. Each group is named after what it tests. Only the cases that need you are listed. The other 38 are **automatic**: the runner decides them from the session log, asks no verdict, and closes the session itself when one is a group's last. Each group's setup is in [`tests/live/cases.toml`](../tests/live/cases.toml), and [LIVE-TESTS.md](LIVE-TESTS.md) has the design and the catalogue by area. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
+The full live test in run order: 44 groups, one connection each. Each group is named after what it tests. Only the cases that need you are listed. The other 42 are **automatic**: the runner decides them from the session log, asks no verdict, and closes the session itself when one is a group's last. Each group's setup is in [`tests/live/cases.toml`](../tests/live/cases.toml), and [LIVE-TESTS.md](LIVE-TESTS.md) has the design and the catalogue by area. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
 
 ## How a group runs
-- The runner prints `=== Group N/39: <name> ... ===` and connects once. The session's own output goes to its log, not the terminal; only the certificate question and sign-in prompts show there.
+- The runner prints `=== Group N/44: <name> ... ===` and connects once. The session's own output goes to its log, not the terminal; only the certificate question and sign-in prompts show there.
 - **The test panel:** each case that needs you shows in a panel at the top right of the session window, with its steps and pass criteria:
   1. do the steps, then click **Done** (D5: **Sample CPU**);
   2. the automatic checks appear in the panel: click **Pass**, **Fail**, **Skip** or **Retry**;
@@ -11,13 +11,13 @@ The full live test in run order: 39 groups, one connection each. Each group is n
 
   Ctrl+Alt+F11 moves the panel to the bottom right, hides it, and brings it back. The terminal still works too: Enter for Done, `p`, `f`, `s` or `r` for the verdict, and a note when you type the verdict there (Enter for none).
 - **In the terminal only** (*terminal* below): A13, A14, B6, the RemoteApp cases K1 to K11 (a RemoteApp session has no test panel), which test how the session closes, and C1, which has no window. Do the steps, close the session as they say, and give the verdict in the terminal.
-- **Automatic cases** print one line with their verdict. Nothing to do, except A2, A3 and A27, which ask you to sign in, and A18 and A19, which ask you about the file in the terminal.
+- **Automatic cases** print one line with their verdict. Nothing to do, except A2, A3 and A27, which ask you to sign in, A18 and A19, which ask you about the file in the terminal, and U2, U4 and U5, which ask you in a dialog of the launcher's.
 - **Retry** repeats the case in the same session, or reconnects if it had ended. Anything typed in the terminal before a question shows is ignored.
 - If a session ends before its last case, the runner prints how it ended and its last log lines, fails that case's "session still open" check, and reconnects for the rest.
 - A case this machine can't do is skipped with the reason. A group whose cases are all skipped doesn't connect.
 - Skipped on WSLg: B9, D8, E6 (group 1), E5 (10), K11 (36), groups 13 to 15 with one monitor, the RD Gateway without one, D5 without a release build, H4 without the system build.
 
-**Have ready before you start:** rustytsc's desktop entry for B10 (`sudo bash scripts/install-desktop.sh`, then on WSL restart it once with `wsl --shutdown`); a local CUPS printer for J1 (on WSL, `sudo apt-get install cups printer-driver-cups-pdf` gives a `PDF` printer writing to `~/PDF`); a camera for L1 and a USB device your user can write to for L3 (on WSL, attached with usbipd-win; see LIVE-TESTS.md, section L); a keyring service for groups 31 to 35 (on WSLg, `sudo apt install gnome-keyring`); on the remote, a YouTube video, music (for 10 minutes), Word with a formatted table, and two files in Explorer; locally, a PNG, about 1 MB of text, and a file manager or a terminal for `wl-copy` and `wl-paste`.
+**Have ready before you start:** the launcher built for groups 40 to 44 (`bash scripts/cargo.sh build -p rustytsc`); rustytsc's desktop entry for B10 (`sudo bash scripts/install-desktop.sh`, then on WSL restart it once with `wsl --shutdown`); a local CUPS printer for J1 (on WSL, `sudo apt-get install cups printer-driver-cups-pdf` gives a `PDF` printer writing to `~/PDF`); a camera for L1 and a USB device your user can write to for L3 (on WSL, attached with usbipd-win; see LIVE-TESTS.md, section L); a keyring service for groups 31 to 35 (on WSLg, `sudo apt install gnome-keyring`); on the remote, a YouTube video, music (for 10 minutes), Word with a formatted table, and two files in Explorer; locally, a PNG, about 1 MB of text, and a file manager or a terminal for `wl-copy` and `wl-paste`.
 
 ## 1. `windowed-desktop`: a 1600×900 window with the everyday redirections
 Setup: 1600×900 window, `--allow=clipboard,drives,microphone`; the file also asks for a printer and the drives `*;C:\;/tmp;/no/such/folder`, and has odd lines. About 40 minutes with G5's 10 minutes of music. Automatic: H5 (the reliable UDP tunnel comes up; fails if UDP 3389 doesn't get through), H2, A10, I2, G8.
@@ -142,7 +142,7 @@ Automatic. `autoreconnection enabled:i:0`, then the connection is cut: the sessi
 Automatic, but answer in the terminal: Enter at "Allow which?", then `n`. It must not connect.
 
 ## 27. `consent-allow-clipboard`: an untrusted file, the clipboard allowed
-Automatic, but answer in the terminal: `1` (Clipboard) at "Allow which?", then `y`. It connects with the clipboard only.
+Automatic, but answer in the terminal: `1` (Clipboard) at "Allow which?", then `y`, then Enter (no) at "Don't ask again". It connects with the clipboard only.
 
 ## 28. `check-only`: --check
 Automatic. Prints what the file and switches would do, then exits without connecting.
@@ -193,3 +193,19 @@ Setup: 1600×900 window, `camerastoredirect:s:*`, `usbdevicestoredirect:s:*`, `-
 ## 39. `one-usb-device`: one USB device by its ID
 Setup: `usbdevicestoredirect:s:{usb_device}` (the first suitable USB device here), `--allow=usb`. Needs write access to the device (a udev rule).
 1. **L3** On the remote, open Device Manager; locally, check the device is gone from Linux. ✔ It shows on the remote, redirected; it comes back locally after the session.
+
+## 40. `dialog-connect`: the connection dialog, Save As, and its certificate and credentials dialogs
+Setup: `rustytsc /edit <file>` (a 1600×900 window, an unknown line kept), with the launcher cases' own settings folder, so FreeRDP's certificate store starts empty. You type your credentials in a dialog.
+1. **U1** In the dialog: Show Options, look through the five tabs (Display shows 1600 × 900); menu, Save As `/tmp/rustytsc-u1.rdp`; Connect. Certificate dialog: tick "Don't ask me again", Yes. Credentials dialog: user name and password, Remember me off, OK. ✔ mstsc's five tabs with the file's settings; the dialog hides on Connect; both dialogs name the computer; the session connects; the saved file is applied as written (no consent question).
+
+## 41. `launcher-consent`: an untrusted file opened with rustytsc, the clipboard allowed
+Automatic, but answer in the consent dialog: switch Clipboard on (Printers stays off), tick "Don't ask me again for connections to this computer", Connect. It connects with the clipboard only.
+
+## 42. `launcher-consent-remembered`: the same computer again, no question
+Automatic. With 41's answer kept, a file for the same computer asking for no more connects without the dialog, the clipboard allowed.
+
+## 43. `launcher-consent-cancel`: Cancel in the consent dialog
+Automatic, but click Cancel in the consent dialog (it lists Drives and USB devices). Nothing connects, and rustytsc ends without an error.
+
+## 44. `launcher-error`: a computer that can't be found
+Automatic, but click OK in the error dialog that says the DNS name wasn't found (Show Log opens the session's log if a text viewer is installed).

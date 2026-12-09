@@ -12,7 +12,7 @@ Decisions already made:
 
 ### Process model (same as mstsc)
 - `rustytsc` launcher: parses the command line, shows the GTK4 dialog, then starts one **session process per connection**. A crash in one session doesn't affect the others, and each session gets its own clean `wl_display`.
-- `rustytsc-session`: connects, renders and handles input. It talks to the launcher over a small IPC socket for credential and cert prompts. The prompts appear in GTK, but the session itself has no GTK dependency.
+- `rustytsc-session`: connects, renders and handles input. It talks to the launcher over a small IPC socket for credential and cert prompts. The prompts appear in GTK, but the session itself has no GTK dependency. Started alone, it asks in the terminal instead. (Built 2026-12-08: crate `promptproto`; the launcher hands each session one end of a socket pair as `--prompt-fd=N`, the lowest descriptor free in the launcher, so descriptors the launcher itself was handed pass through to the session.)
 
 ### Cargo workspace layout
 ```
@@ -26,7 +26,8 @@ crates/
   session/        the rustytsc-session binary: Wayland windows and input, clipboard, cursors, EGL/GLES rendering, connection bar and overlay, RemoteApp windows, prompts, keyring, CLI
   livetest/       live test generator, runner and sanitiser
   panelproto/     messages between the live test runner and the session's test panel
-planned: ui/ (GTK4 + libadwaita connection dialog with mstsc's tabs) and the rustytsc launcher
+  promptproto/    messages between the launcher and a session it started (prompts and status, one line each over a socket passed as --prompt-fd)
+  launcher/       the rustytsc binary: GTK4 + libadwaita connection dialog with mstsc's tabs (built from a settings table that edits the .rdp file in place), Default.rdp, recent computers, files it saved (trusted), one session process per connection with its prompts as dialogs
 ```
 
 ### Multi-monitor fullscreen

@@ -37,6 +37,8 @@ struct Running {
 pub struct Launcher {
     pub app: adw::Application,
     binary: PathBuf,
+    /// Sessions write to our stdout and stderr, not a log each (`--session-output=inherit`).
+    inherit_output: bool,
     sessions: RefCell<HashMap<u32, Running>>,
     next: Cell<u32>,
     /// The connection dialog, once built.
@@ -45,8 +47,8 @@ pub struct Launcher {
 }
 
 impl Launcher {
-    pub fn new(app: adw::Application, binary: PathBuf) -> Rc<Self> {
-        Rc::new_cyclic(|me| Self { app, binary, sessions: Default::default(), next: Cell::new(1), window: Default::default(), me: me.clone() })
+    pub fn new(app: adw::Application, binary: PathBuf, inherit_output: bool) -> Rc<Self> {
+        Rc::new_cyclic(|me| Self { app, binary, inherit_output, sessions: Default::default(), next: Cell::new(1), window: Default::default(), me: me.clone() })
     }
 
     /// The dialog's window when it shows (prompts go over it).
@@ -59,7 +61,7 @@ impl Launcher {
     pub fn start(&self, launch: Launch, host: &str, temp: Option<PathBuf>, from_dialog: bool) -> bool {
         let id = self.next.get();
         self.next.set(id + 1);
-        let log = store::log_dir().and_then(|d| {
+        let log = store::log_dir().filter(|_| !self.inherit_output).and_then(|d| {
             std::fs::DirBuilder::new().recursive(true).create(&d).ok()?;
             spawn::prune_logs(&d, 30);
             let stamp = glib::DateTime::now_local().ok()?.format("%Y%m%d-%H%M%S").ok()?;

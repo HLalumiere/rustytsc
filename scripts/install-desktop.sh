@@ -6,8 +6,9 @@
 #   bash scripts/install-desktop.sh --user          # into ~/.local (desktops other than WSLg)
 #   sudo bash scripts/install-desktop.sh --uninstall
 #
-# The entry runs `rustytsc-session %f`, so the binary must be on PATH for it to start
-# anything (opening an .rdp file from a file manager, for example).
+# The entry runs `rustytsc %f` (the launcher: the connection dialog, or with a file, a
+# connection at once), so `rustytsc` must be on PATH, with `rustytsc-session` next to it
+# or on PATH too, for it to start anything (opening an .rdp file from a file manager).
 #
 # WSLg reads desktop entries only from /usr/share/applications and
 # /usr/local/share/applications, and icons only from /usr/share/pixmaps, /usr/share/icons
@@ -26,7 +27,7 @@ for arg in "$@"; do
         --user) prefix="$HOME/.local" ;;
         --prefix=*) prefix="${arg#--prefix=}" ;;
         --uninstall) uninstall=1 ;;
-        -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
         *) echo "unknown option: $arg" >&2; exit 2 ;;
     esac
 done

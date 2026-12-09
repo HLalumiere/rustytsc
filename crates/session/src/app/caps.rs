@@ -6,20 +6,13 @@ use super::App;
 
 /// Whether we run under WSL (WSLg's compositor).
 pub(super) fn is_wsl() -> bool {
-    std::path::Path::new("/dev/dxg").exists()
+    promptproto::is_wsl()
 }
 
-/// The app_id our windows carry, which desktops match to a desktop entry for the icon:
-/// the entry's name (`data/io.github.hlalumiere.rustytsc.desktop`, installed by
-/// `scripts/install-desktop.sh`). WSLg keys each entry by the last dot-separated part of
-/// its file name only, and compares the app_id to that as it is, so there the app_id is
-/// that part.
+/// The app_id our windows carry, which desktops match to a desktop entry for the icon
+/// (the launcher's windows use the same rule; see `promptproto::app_id`).
 pub(super) fn app_id() -> &'static str {
-    if is_wsl() {
-        "rustytsc"
-    } else {
-        "io.github.hlalumiere.rustytsc"
-    }
+    promptproto::app_id()
 }
 
 impl App {

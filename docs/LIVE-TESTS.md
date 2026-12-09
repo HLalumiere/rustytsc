@@ -4,7 +4,7 @@ A repeatable full live test of everything rustytsc supports, against a real Wind
 1. asks once for the **host and your credentials**;
 2. probes what this machine can do;
 3. asks which monitors to use;
-4. runs the catalogue's 98 cases in **39 groups**, one connection each, named after what they test: a group is a shared session's cases, or a case alone ([LIVE-TEST-GROUPS.md](LIVE-TEST-GROUPS.md) walks through them in order);
+4. runs the catalogue's 103 cases in **44 groups**, one connection each, named after what they test: a group is a shared session's cases, or a case alone ([LIVE-TEST-GROUPS.md](LIVE-TEST-GROUPS.md) walks through them in order);
 5. writes each group's `.rdp` file from scratch and connects once for the whole group.
 
 For each case it shows what to do and what counts as a pass, checks the session log automatically where it can, and asks you to approve each case. Cases that can't work here are marked **skipped, with the reason**, without launching anything. At the end Claude reads the results and reports, then files issues for failures if you want.
@@ -49,6 +49,7 @@ Before any case runs, the runner calls `rustytsc-session --capabilities` and che
 | `bare-metal` | not WSL (no `/dev/dxg`) | WSL |
 | `toplevel-icon` | the compositor offers `xdg_toplevel_icon_manager_v1` (window icons from pixels) | not offered |
 | `desktop-entry` | rustytsc's desktop entry is installed where the compositor reads it (`scripts/install-desktop.sh`) | (until installed with sudo; WSLg reads only `/usr/share` and `/usr/local/share`) |
+| `launcher` | the `rustytsc` launcher is built next to the debug session (`scripts/cargo.sh build -p rustytsc`) | (until built) |
 | `printers` | `lpstat -e` lists at least one CUPS queue (the runner counts them; names stay out of the results) | (until CUPS and a printer are installed) |
 | `camera` | a `/dev/video*` device | (until a camera is attached: `usbipd attach --wsl`) |
 | `usb-device` | a USB device in `/sys/bus/usb/devices` that isn't a hub, keyboard, mouse, storage or smart card (on the device or any interface); the first one fills `{usb_device}` as `vid:pid` | (until a device is attached: `usbipd attach --wsl`) |
@@ -92,7 +93,7 @@ A `[[session]]` in the catalogue holds one setup (keys, switches, environment, c
 
 A case joins a session only if its checks hold in that setup. When a log check depends on the setup, it is worded for the shared one (I1 and I2 share one drive line).
 
-**Automatic cases** (`auto = true`, 38 of the 98) are those the log decides alone: a sign-in, a log line, a backend that must or mustn't load, a skipped drive. The runner asks no verdict for them. It waits until the session signs in (its own `signed in to the remote computer` line, which shows whatever FreeRDP's log levels are) and the case's required lines appear, or the session ends, or 2 minutes pass, then judges from the checks. When the case is the group's last, it closes the session itself. They aren't in the group guide.
+**Automatic cases** (`auto = true`, 42 of the 103) are those the log decides alone: a sign-in, a log line, a backend that must or mustn't load, a skipped drive. The runner asks no verdict for them. It waits until the session signs in (its own `signed in to the remote computer` line, which shows whatever FreeRDP's log levels are) and the case's required lines appear, or the session ends, or 2 minutes pass, then judges from the checks. When the case is the group's last, it closes the session itself. They aren't in the group guide.
 
 **Quiet console:** the session's output goes only to the log. The certificate question, its details, and the sign-in prompts write to the terminal directly, so they still show. When a session ends unexpectedly, the runner prints how it ended (exit code or signal) and its last non-INFO log lines.
 
@@ -119,7 +120,7 @@ You can stop and resume (`run.sh --resume`), or run chosen cases again (`run.sh 
 
 ## Test catalogue
 
-"Auto" lists log checks. The runner passes `--connect-untrusted` to every session except the consent cases (A18, A19), so the others connect their file without the question (still restricted). Every case also requires: no panic, no `ERROR` outside its allow-list, and a clean exit. "Requires" lists capabilities beyond a working connection; a missing one makes the case skipped.
+"Auto" lists log checks. The runner passes `--connect-untrusted` to every session except the consent cases (A18, A19, U2 to U4), so the others connect their file without the question (still restricted). Every case also requires: no panic, no `ERROR` outside its allow-list, and a clean exit. "Requires" lists capabilities beyond a working connection; a missing one makes the case skipped.
 
 ### A. Connection and sign-in
 | Id | Setup | You do | Pass when | Auto | Requires |
@@ -140,7 +141,7 @@ You can stop and resume (`run.sh --resume`), or run chosen cases again (`run.sh 
 | A16 reconnect after UDP breaks | `--test-drop=udp:20` | | The UDP tunnel's socket is cut; the session comes back | `tunnel ready`, `test: cut 1 UDP socket`, `reconnected` (auto) | UDP to the host |
 | A17 reconnect off | `autoreconnection enabled:i:0`, `--test-drop=tcp:15` | | The session ends with an error, no retry | `Connection failed`; never `reconnecting:`; exit ≠ 0 (auto) | |
 | A18 consent: no | `drivestoredirect:s:*`, no `--connect-untrusted` | Enter, then `n` in the terminal | Doesn't connect; says the file wasn't accepted | `not connecting: the file wasn't accepted`; never `signed in`; exit ≠ 0 (auto) | |
-| A19 consent: allow one | clipboard and drives asked for, no `--connect-untrusted` | `1`, then `y` | Connects with the clipboard only | `allowed from this file: [Clipboard]`, `signed in` (auto) | |
+| A19 consent: allow one | clipboard and drives asked for, no `--connect-untrusted` | `1`, then `y`, then Enter (no) at "Don't ask again" | Connects with the clipboard only | `allowed from this file: [Clipboard]`, `signed in` (auto) | |
 | A20 `--check` | `redirectclipboard:i:1`, `drivestoredirect:s:*`; `--check --allow=clipboard --set=audiomode:i:2` | | Prints the summary and exits without connecting | `Requests access to: Clipboard`, `Untrusted: allowed with --allow: Clipboard.`, `Set: audiomode:i:2`, no `signed in` (auto) |
 | A21 `--set` | `--set="autoreconnection enabled:i:0"`, `--test-drop=tcp:15` | | As A17: the session ends with an error, no retry | `Connection failed`, no `reconnecting: attempt`, exit nonzero (auto) |
 | A22 `--version` | no connection | | Prints both versions | `rustytsc-session 0.`, `(FreeRDP 3.` (auto) |
@@ -272,10 +273,21 @@ You can stop and resume (`run.sh --resume`), or run chosen cases again (`run.sh 
 | K10 icons from the host | session `remoteapp-notepad` | | The server sends Notepad's icons | `remoteapp: the remote computer sends window icons` (auto) | |
 | K11 RemoteApp window icons | session `remoteapp-notepad` (terminal) | Look at Notepad in the taskbar and window switcher | Notepad's own icon, from the host | | toplevel-icon |
 
+### U. The launcher and its dialogs
+Every U case starts `rustytsc` (the launcher) with `--session-binary` and `--session-output=inherit`, so the session's output lands in the case's log, and with its own settings folder (`XDG_CONFIG_HOME=local/livetest/launcher-config`, emptied at the start of each run): FreeRDP's certificate store, the remembered consent answers, the recent computers, Default.rdp and the list of files rustytsc saved start empty, and your own `~/.config` is never touched. The runner's switches (`--test-fd`, `--credentials-fd`, `--connect-untrusted`) go through the launcher to the session.
+
+| Id | Setup | You do | Pass when | Auto | Requires |
+|---|---|---|---|---|---|
+| U1 the dialog | `rustytsc /edit <file>`, 1600×900, an unknown line; you type the credentials | Show Options, look through the tabs; Save As `/tmp/rustytsc-u1.rdp`; Connect; certificate dialog: "Don't ask me again", Yes; credentials dialog: OK | Five tabs with the file's settings; the dialog hides; both dialogs name the computer; connects; the saved file is applied as written | `asks about a certificate`, `asks for credentials`, `session 1: connected`, `signed in`; never `Requests access to:` | launcher |
+| U2 consent dialog | `rustytsc <file>`, clipboard and printers asked for, no `--connect-untrusted` | Clipboard on, "Don't ask me again", Connect | Connects with the clipboard only; the answer is kept | `asks before connecting an untrusted file`, `allowed from this file: [Clipboard]`, `consent: won't ask again`, `signed in` (auto) | launcher |
+| U3 remembered | as U2, the clipboard alone asked for | | Connects without the dialog, clipboard allowed | `consent: not asking`, `allowed from this file: [Clipboard]`, `signed in`; never `asks before connecting` (auto) | launcher |
+| U4 consent cancelled | drives and USB asked for | Cancel | Nothing connects; no error dialog | `asks before connecting`, `not connecting (the file wasn't accepted)`; never `signed in` (auto) | launcher |
+| U5 error dialog | `full address:s:unreachable.invalid` | OK in the error dialog | The dialog names the reason; rustytsc ends | `session 1: ended: Connection failed` (auto) | launcher |
+
 ## Procedure for Claude ("full live test")
-1. Check usage. A full run is long: 98 cases in 39 groups, more than an hour of your time (G5 alone is 10 minutes). Offer a subset (`--area`, `--only`) if the run won't fit.
+1. Check usage. A full run is long: 103 cases in 44 groups, more than an hour of your time (G5 alone is 10 minutes). Offer a subset (`--area`, `--only`) if the run won't fit.
 2. Build:
-   - `scripts/cargo.sh build -p rustytsc-session` and `--release -p rustytsc-session` (D5);
+   - `scripts/cargo.sh build -p rustytsc-session -p rustytsc` (the launcher, for the U cases) and `--release -p rustytsc-session` (D5);
    - the system build if it applies (`CARGO_TARGET_DIR=~/.cache/rustytsc/target-system scripts/cargo.sh build -p rustytsc-session --features system`, for H4);
    - `scripts/cargo.sh test -p livetest` (the catalogue still generates).
 3. Start the runner in a new Terminal tab:

@@ -806,7 +806,7 @@ args = ["/w:1600", "/h:900"]
 rdp = { "drivestoredirect" = "s:*", "redirectclipboard" = "i:1", "redirectprinters" = "i:0", "redirectsmartcards" = "i:0", "redirectwebauthn" = "i:0" }
 consent = true
 auto = true
-steps = "In this terminal: the list shows 1. Clipboard and 2. Drives. Answer 1, then y."
+steps = "In this terminal: the list shows 1. Clipboard and 2. Drives. Answer 1, then y, then Enter (no) at \"Don't ask again\"."
 pass = "It connects with the clipboard allowed and the drives left off."
 require_log = ["allowed from this file: [Clipboard]", "signed in to the remote computer"]
 
@@ -1100,3 +1100,79 @@ title = "A fixed location"
 steps = "On the remote, location services must be on (Settings, Privacy & security, Location). In PowerShell there: Add-Type -AssemblyName System.Device; $w = New-Object System.Device.Location.GeoCoordinateWatcher; $w.Start(); Start-Sleep 3; $w.Position.Location. Or open Maps."
 pass = "The remote reports about 48.8584, 2.2945 (the Eiffel Tower); Maps shows Paris."
 require_log = ["location: sent this computer's position"]
+
+# --- The rustytsc launcher and its dialogs (M6). Each starts `rustytsc` with its own
+# settings folder (local/livetest/launcher-config, emptied at the start of a run), so
+# FreeRDP's certificate store, the remembered answers, the recent computers and
+# Default.rdp start empty and are never yours.
+
+[[case]]
+id = "U1"
+area = "launcher"
+title = "The connection dialog: Save As, Connect, certificate and credentials dialogs"
+group = "dialog-connect"
+requires = ["launcher"]
+rdp = { "screen mode id" = "i:1", "desktopwidth" = "i:1600", "desktopheight" = "i:900", "redirectclipboard" = "i:1" }
+raw = ["some future key:s:kept"]
+args = ["/edit"]
+credentials = "prompt"
+steps = "Before connecting, in the dialog (titled Remote Desktop Connection): the computer is filled in. Click Show Options and look through the five tabs (General, Display, Local Resources, Experience, Advanced); Display shows 1600 × 900. Open the menu (top right) and Save As /tmp/rustytsc-u1.rdp. Click Connect: the dialog goes away. A certificate dialog comes first (this case has its own certificate store): tick \"Don't ask me again\" and click Yes. Then the credentials dialog: it names the computer; type your user name and password, leave Remember me off, OK. Optional: grep future /tmp/rustytsc-u1.rdp shows the kept line."
+pass = "The dialog shows the file's settings in mstsc's five tabs; Save As works; the certificate and credentials dialogs show and name the computer; the session connects, the dialog stays hidden; the saved file was applied as written (no consent question)."
+require_log = ["asks about a certificate", "asks for credentials (an account)", "session 1: connected", "signed in to the remote computer"]
+forbid_log = ["Requests access to:"]
+
+[[case]]
+id = "U2"
+area = "launcher"
+title = "An untrusted file from the file manager: the consent dialog, clipboard allowed, don't ask again"
+group = "launcher-consent"
+requires = ["launcher"]
+rdp = { "screen mode id" = "i:1", "desktopwidth" = "i:1600", "desktopheight" = "i:900", "redirectclipboard" = "i:1", "redirectprinters" = "i:1", "redirectsmartcards" = "i:0", "redirectwebauthn" = "i:0" }
+consent = true
+auto = true
+steps = "A dialog asks \"Connect to <host>?\": the publisher can't be identified, and it lists Clipboard and Printers, both off. Switch Clipboard on, tick \"Don't ask me again for connections to this computer\", and click Connect. (If a certificate dialog comes, tick \"Don't ask me again\" and click Yes.)"
+pass = "It connects with the clipboard only, and keeps the answer."
+require_log = ["asks before connecting an untrusted file", "allowed from this file: [Clipboard]", "consent: won't ask again", "signed in to the remote computer"]
+
+[[case]]
+id = "U3"
+area = "launcher"
+title = "The same computer again, asking for no more: no question"
+group = "launcher-consent-remembered"
+requires = ["launcher"]
+rdp = { "screen mode id" = "i:1", "desktopwidth" = "i:1600", "desktopheight" = "i:900", "redirectclipboard" = "i:1", "redirectprinters" = "i:0", "redirectsmartcards" = "i:0", "redirectwebauthn" = "i:0" }
+consent = true
+auto = true
+steps = "Nothing to do (needs U2's answer from this run)."
+pass = "It connects without the consent dialog, with the clipboard allowed as answered in U2."
+require_log = ["consent: not asking", "allowed from this file: [Clipboard]", "signed in to the remote computer"]
+forbid_log = ["asks before connecting an untrusted file"]
+
+[[case]]
+id = "U4"
+area = "launcher"
+title = "Cancel in the consent dialog: nothing connects"
+group = "launcher-consent-cancel"
+requires = ["launcher"]
+rdp = { "drivestoredirect" = "s:*", "usbdevicestoredirect" = "s:*", "redirectclipboard" = "i:0", "redirectprinters" = "i:0", "redirectsmartcards" = "i:0", "redirectwebauthn" = "i:0" }
+consent = true
+auto = true
+steps = "The consent dialog lists Drives and USB devices: click Cancel."
+pass = "Nothing connects, no window opens, and rustytsc ends without an error dialog."
+require_log = ["asks before connecting an untrusted file", "not connecting (the file wasn't accepted)"]
+forbid_log = ["signed in to the remote computer"]
+
+[[case]]
+id = "U5"
+area = "launcher"
+title = "A computer that can't be found: mstsc's error dialog"
+group = "launcher-error"
+requires = ["launcher"]
+no_address = true
+rdp = { "full address" = "s:unreachable.invalid" }
+credentials = "none"
+auto = true
+steps = "After a few seconds an error dialog says the connection failed (the DNS name wasn't found). Click OK. (Show Log opens the session's log if a text viewer is installed.)"
+pass = "The error dialog names the reason; after OK rustytsc ends."
+require_log = ["session 1: ended: Connection failed"]
+allow_errors = ["getaddrinfo", "freerdp_tcp", "transport_connect", "nego_connect", "DNS", "Couldn't get socket", "ConnectLayer", "ERRCONNECT"]

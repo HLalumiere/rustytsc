@@ -94,7 +94,7 @@ Everything here was tested live against a Windows 11 host on WSLg, unless it say
 - **Reliable UDP transport** (MS-RDPEUDP, through FreeRDP's client, still marked experimental there): when the server offers it, the graphics, audio and other dynamic channels move to a UDP tunnel next to the TCP connection, as with mstsc. Not through a gateway or proxy; lossy UDP isn't implemented. `--tcp-only` keeps everything on TCP. On a fast LAN it matches TCP; Wi-Fi isn't tested yet.
 - **Auto-reconnect**, as mstsc: when the connection drops (a network break, or a broken UDP tunnel), the session tries again on its own, first at once, then every 3 s, up to 20 times (`autoreconnection enabled`, `autoreconnect max retries`). A notice over the desktop shows the attempt; closing the window stops it. Input typed while it is away isn't replayed.
 - **Admin and credential modes:** `/admin`, `/restrictedAdmin` and `/remoteGuard`.
-- **Passwords** are asked in the terminal for now, which names the computer or gateway they go to, and wiped from memory after use.
+- **Passwords** are asked in the launcher's credentials dialog (or the terminal, when `rustytsc-session` runs alone), which names the computer or gateway they go to, and wiped from memory after use.
 - **Saved credentials**, as mstsc's "Remember me": after you type them, it offers to keep them in the desktop keyring (GNOME Keyring, KWallet, KeePassXC: any Secret Service, through libsecret), one account per computer or gateway, saved only once the sign-in works. Next time it signs in with them without asking (a locked keyring asks for its own password first, as on WSL after Linux restarts); if they are rejected, it asks. `/prompt` asks anyway, `/public` never reads or saves them, and `--forget` removes them. Without a keyring it just doesn't offer.
 - **Security audit (2026-12-02)** of all of our code, FreeRDP's UDP path and the Rust dependencies (`cargo audit`: no vulnerabilities): findings and what stays open are in [docs/STATUS.md](docs/STATUS.md#full-security-audit-2026-12-02).
 
@@ -123,10 +123,16 @@ Tested live on WSLg with Notepad.
 - Closing the last window logs the remote session off after 2 s, so nothing stays running on the server.
 - Still to do: screen-sized layered popups, such as Windows 11's Snap Layouts bar, show black until they get transparency.
 
+### The connection dialog (`rustytsc`)
+- **mstsc's dialog:** the computer (with the last ten, each with its user name) and user name, Connect, and Show Options for the General, Display, Local Resources, Experience and Advanced tabs (sizes, monitors, colour depth, the connection bar; audio, Windows key combinations, devices; the connection speed presets and their switches; server authentication and the RD Gateway). The last settings stay in `~/.config/rustytsc/Default.rdp`.
+- **Open, Save and Save As** `.rdp` files: the dialog edits the file in place, so everything it doesn't show is kept; editing a signed file drops its signature, as mstsc does.
+- **One process per connection**, as mstsc: each `rustytsc-session` asks through the launcher, so its credentials ("Remember me" saves them in the keyring), certificate and consent questions are GTK dialogs, while the session itself has no GTK dependency. Its output goes to `~/.local/state/rustytsc/logs`. A failed connection shows mstsc's error dialog (with the log a click away) and brings the dialog back.
+- **Opening `.rdp` files** from the file manager connects at once. A file rustytsc saved itself (its path and SHA-256 are kept) is applied as written; any other file goes through the consent dialog first, with mstsc's "Don't ask me again for connections to this computer".
+
 ### Files and testing
 - **`.rdp` files:** reads and writes standard files (UTF-16 or UTF-8) and keeps settings it doesn't know.
 - **mstsc-compatible command line** (see below).
-- **Live test suite:** `bash tests/live/run.sh` runs 98 cases against a real host in 39 groups, one connection each and named after what they test ([docs/LIVE-TEST-GROUPS.md](docs/LIVE-TEST-GROUPS.md) walks through them). Cases that need you show in a panel inside the session window, with Done and verdict buttons; 38 are judged automatically from the log. It skips, with the reason, what the machine can't do, and commits the results without host or account details.
+- **Live test suite:** `bash tests/live/run.sh` runs 103 cases against a real host in 44 groups, one connection each and named after what they test ([docs/LIVE-TEST-GROUPS.md](docs/LIVE-TEST-GROUPS.md) walks through them). Cases that need you show in a panel inside the session window, with Done and verdict buttons; 42 are judged automatically from the log. It skips, with the reason, what the machine can't do, and commits the results without host or account details.
 
 ## Features: to do
 
@@ -143,7 +149,6 @@ Tested live on WSLg with Notepad.
 - **RD Gateway:** HTTP, WebSocket and RPC, with its own credentials. The `/g:` switch exists but isn't tested yet.
 - **Sign-in:** Kerberos KDC proxy, smart card logon and Entra ID (AAD).
 - **RemoteApp:** transparency for layered popups (see above).
-- **App:** a GTK4 connection dialog with mstsc's tabs, Save As `.rdp`, and opening `.rdp` files from the file manager.
 - **Packaging:** Flatpak, deb and rpm packages, and CI.
 
 ### Not possible on Linux
@@ -153,18 +158,25 @@ Tested live on WSLg with Notepad.
 
 ## Trying it
 
-The session binary is `rustytsc-session`. A connection dialog comes later (M6).
+`rustytsc` is the launcher: mstsc's connection dialog, and one `rustytsc-session` process per connection, whose questions (credentials, certificates, untrusted files) it shows as dialogs. `rustytsc-session` also runs on its own and then asks in the terminal.
 
 ```sh
+bash scripts/cargo.sh build -p rustytsc-session -p rustytsc
+bash scripts/cargo.sh run -p rustytsc                                    # the connection dialog
+bash scripts/cargo.sh run -p rustytsc -- myhost.rdp                      # connect at once, as a double-click does
+bash scripts/cargo.sh run -p rustytsc -- /edit myhost.rdp                # open the file in the dialog
+bash scripts/cargo.sh run -p rustytsc -- /v:myhost /w:1600 /h:900        # the dialog's last settings, another computer
 bash scripts/cargo.sh run -p rustytsc-session -- myhost.rdp
 bash scripts/cargo.sh run -p rustytsc-session -- /v:myhost /w:1600 /h:900
 bash scripts/cargo.sh run -p rustytsc-session -- myhost.rdp --allow=clipboard  # keep chosen redirections from an untrusted file
 bash scripts/cargo.sh run -p rustytsc-session -- /l                            # list monitors
 ```
 
-Credentials and certificate questions are asked in the terminal for now.
+Run from the terminal, `rustytsc-session` asks its questions there; started by `rustytsc`, in dialogs. `sudo bash scripts/install-desktop.sh` installs the desktop entry, which opens `.rdp` files with `rustytsc` (it must be on PATH, with `rustytsc-session` beside it).
 
 ## Command line
+
+`rustytsc [file.rdp] [/v:host] [/edit file.rdp] [switches]` is the launcher: no file opens the dialog, a file or `/v:` connects at once, `/edit` opens a file in the dialog, and every other switch below goes to the session (give ours as `--name=value` there).
 
 `rustytsc-session [file.rdp] [switches]`. Switches win over the file. There are two styles:
 - **mstsc's switches** are written as mstsc takes them: `/name` or `/name:value`, any case. `-name` works too.
@@ -189,7 +201,7 @@ Anything else is the connection file, including an absolute path such as `/home/
 | `/remoteGuard` | Remote Credential Guard |
 | `/?` | Show the usage |
 
-mstsc's `/shadow`, `/control` and `/noConsentPrompt` aren't available. mstsc first asks the server over RPC for a shadowing invitation, and FreeRDP has no client for that. `/edit` and `/migrate` belong to mstsc's dialog and its old file format.
+mstsc's `/shadow`, `/control` and `/noConsentPrompt` aren't available. mstsc first asks the server over RPC for a shadowing invitation, and FreeRDP has no client for that. `/edit file.rdp` is the launcher's (`rustytsc`), as in mstsc; `/migrate` belongs to mstsc's old file format.
 
 ### The connection file
 | Switch | What it does |
@@ -290,10 +302,13 @@ This project stands on the work of many others. Thank you to everyone who built 
 | [glow](https://github.com/grovesNL/glow) | OpenGL ES bindings | MIT OR Apache-2.0 OR Zlib |
 | [bindgen](https://github.com/rust-lang/rust-bindgen) | Generating the FreeRDP and FFmpeg bindings | BSD-3-Clause |
 | [cmake](https://github.com/rust-lang/cmake-rs), [pkg-config](https://github.com/rust-lang/pkg-config-rs) | Building and finding FreeRDP | MIT OR Apache-2.0 |
-| [libc](https://github.com/rust-lang/libc) | System calls (poll, pipes) | MIT OR Apache-2.0 |
+| [libc](https://github.com/rust-lang/libc) | System calls (poll, pipes, the launcher's descriptor for each session) | MIT OR Apache-2.0 |
 | [libloading](https://github.com/nagisa/rust_libloading) | Loading libEGL at run time | ISC |
 | [sctk-adwaita](https://github.com/PolyMeilex/sctk-adwaita) | Window title bar and borders where the compositor draws none (GNOME, WSLg) | MIT |
 | [cairo-rs](https://github.com/gtk-rs/gtk-rs-core), [pango](https://github.com/gtk-rs/gtk-rs-core), [pangocairo](https://github.com/gtk-rs/gtk-rs-core) | Drawing the connection bar and statistics overlay (text and shapes) | MIT |
+| [gtk4](https://github.com/gtk-rs/gtk4-rs), [libadwaita](https://gitlab.gnome.org/World/Rust/libadwaita-rs), [gdk4-wayland](https://github.com/gtk-rs/gtk4-rs) | The launcher's connection dialog and its prompts | MIT |
+| [async-channel](https://github.com/smol-rs/async-channel) | Session messages into the launcher's GTK main loop | MIT OR Apache-2.0 |
+| [openssl](https://github.com/sfackler/rust-openssl) | Signed `.rdp` files; SHA-256 of the files the launcher saved | Apache-2.0 |
 | [thiserror](https://github.com/dtolnay/thiserror) | Error types | MIT OR Apache-2.0 |
 | [zeroize](https://github.com/RustCrypto/utils) | Wiping passwords from memory | MIT OR Apache-2.0 |
 | [serde](https://serde.rs) and [serde_json](https://github.com/serde-rs/json) | Live test catalogue and results | MIT OR Apache-2.0 |
@@ -314,7 +329,7 @@ milestones:
 - **Devices:** libusb, CUPS, FUSE 3 (clipboard file copy), libv4l
 - **Drawing:** Cairo and Pango (connection bar and statistics overlay)
 - **Keyring:** libsecret (loaded at run time, for saved credentials)
-- **UI (M6):** GTK 4, libadwaita
+- **UI:** GTK 4, libadwaita (the launcher's connection dialog)
 - **Other:** uriparser, cJSON, json-c, zlib
 - **Testing:** sway and grim, for headless multi-monitor tests
 
