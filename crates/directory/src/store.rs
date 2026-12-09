@@ -1,0 +1,480 @@
+//! The directory on disk: opening with the keyring or a password, saving atomically with
+//! backups, and noticing when someone else changed the file.
+
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+use zeroize::Zeroizing;
+
+use crate::crypto::{self, Cost, KEY_LEN};
+use crate::format::{self, Header, Slot, SlotKind};
+use crate::tree::Directory;
+use crate::Error;
+
+/// Backups kept: `connections.rtd.1` (the newest) to `.5`.
+pub const BACKUPS: usize = 5;
+
+/// Where the wrapping key of a keyring slot is kept (the desktop keyring, or a stand-in
+/// in tests).
+pub trait Secrets {
+    /// The key saved for this directory, if any.
+    fn get(&self, id: &[u8; 16]) -> Result<Option<Zeroizing<[u8; KEY_LEN]>>, String>;
+    fn put(&self, id: &[u8; 16], key: &[u8; KEY_LEN]) -> Result<(), String>;
+    fn clear(&self, id: &[u8; 16]) -> Result<(), String>;
+}
+
+/// `$XDG_DATA_HOME/rustytsc/connections.rtd` (`~/.local/share/...` by default).
+pub fn default_path() -> PathBuf {
+    let base = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share"));
+    base.join("rustytsc").join("connections.rtd")
+}
+
+/// An open directory: its contents and what is needed to save them again.
+pub struct Store {
+    path: PathBuf,
+    header: Header,
+    key: Zeroizing<[u8; KEY_LEN]>,
+    /// The file's hash when read or last saved; `None` before it is first written.
+    on_disk: Option<[u8; 32]>,
+    pub dir: Directory,
+}
+
+impl std::fmt::Debug for Store {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Store").field("path", &self.path).field("slots", &self.header.slots.len()).finish_non_exhaustive()
+    }
+}
+
+impl Store {
+    /// A new directory at `path` (not written until `save`), opened by the keyring, a
+    /// password, or both. With neither, there is no way to open it again.
+    pub fn create(path: &Path, dir: Directory, keyring: Option<&dyn Secrets>, password: Option<&str>) -> Result<Store, Error> {
+        Self::create_with_cost(path, dir, keyring, password, Cost::DEFAULT)
+    }
+
+    pub fn create_with_cost(path: &Path, dir: Directory, keyring: Option<&dyn Secrets>, password: Option<&str>, cost: Cost) -> Result<Store, Error> {
+        if path.exists() {
+            return Err(Error::Exists(path.into()));
+        }
+        if keyring.is_none() && password.is_none() {
+            return Err(Error::Invalid("a directory needs the keyring or a password to open it".into()));
+        }
+        let mut s = Store { path: path.into(), header: Header { id: crypto::random(), slots: Vec::new() }, key: crypto::new_key(), on_disk: None, dir };
+        if let Some(k) = keyring {
+            s.add_keyring(k)?;
+        }
+        if let Some(p) = password {
+            s.set_password_with_cost(Some(p), cost)?;
+        }
+        Ok(s)
+    }
+
+    /// Open `path`: by the keyring if it has a keyring slot and the key is there, else
+    /// by `password`. `NeedPassword` when a password would open it but none was given.
+    pub fn open(path: &Path, keyring: Option<&dyn Secrets>, password: Option<&str>) -> Result<Store, Error> {
+        let bytes = fs::read(path).map_err(|e| Error::Io(path.into(), e))?;
+        let (header, body_at) = format::parse_header(&bytes)?;
+        let mut keyring_error = None;
+        let mut key = None;
+        if let (Some(slot), Some(k)) = (header.keyring_slot(), keyring) {
+            match k.get(&header.id) {
+                Ok(Some(w)) => key = slot.unwrap(&header.id, &w),
+                Ok(None) => {}
+                Err(e) => keyring_error = Some(e),
+            }
+        }
+        if key.is_none() {
+            match (header.password_slot(), password) {
+                (Some(slot), Some(p)) => {
+                    let SlotKind::Password { salt, cost } = &slot.kind else { unreachable!() };
+                    let w = crypto::derive(p, salt, *cost).map_err(Error::Invalid)?;
+                    key = Some(slot.unwrap(&header.id, &w).ok_or(Error::WrongPassword)?);
+                }
+                (Some(_), None) => return Err(Error::NeedPassword),
+                (None, _) => return Err(Error::Keyring(keyring_error.unwrap_or_else(|| "the keyring doesn't have this directory's key".into()))),
+            }
+        }
+        let key = key.ok_or(Error::Keyring("the keyring's key doesn't open this directory".into()))?;
+        let plain = format::decrypt_body(&bytes, body_at, &key)?;
+        let dir = Directory::from_json(&plain)?;
+        Ok(Store { path: path.into(), header, key, on_disk: Some(crypto::sha256(&bytes)), dir })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn id(&self) -> [u8; 16] {
+        self.header.id
+    }
+
+    pub fn has_keyring(&self) -> bool {
+        self.header.keyring_slot().is_some()
+    }
+
+    pub fn has_password(&self) -> bool {
+        self.header.password_slot().is_some()
+    }
+
+    /// Add a keyring slot (a new random wrapping key, saved in `keyring`).
+    pub fn add_keyring(&mut self, keyring: &dyn Secrets) -> Result<(), Error> {
+        let w = crypto::new_key();
+        keyring.put(&self.header.id, &w).map_err(Error::Keyring)?;
+        self.header.slots.retain(|s| s.kind != SlotKind::Keyring);
+        self.header.slots.push(Slot::wrap(&self.header.id, SlotKind::Keyring, &w, &self.key));
+        Ok(())
+    }
+
+    /// Drop the keyring slot; a password must remain to open the directory.
+    pub fn remove_keyring(&mut self, keyring: &dyn Secrets) -> Result<(), Error> {
+        if !self.has_password() {
+            return Err(Error::Invalid("set a password first: without the keyring, only a password opens the directory".into()));
+        }
+        self.header.slots.retain(|s| s.kind != SlotKind::Keyring);
+        keyring.clear(&self.header.id).map_err(Error::Keyring)
+    }
+
+    /// Set or change the password (`Some`) or remove it (`None`, only with a keyring slot).
+    pub fn set_password(&mut self, password: Option<&str>) -> Result<(), Error> {
+        self.set_password_with_cost(password, Cost::DEFAULT)
+    }
+
+    pub fn set_password_with_cost(&mut self, password: Option<&str>, cost: Cost) -> Result<(), Error> {
+        match password {
+            Some(p) => {
+                if p.is_empty() {
+                    return Err(Error::Invalid("the password can't be empty".into()));
+                }
+                let salt: [u8; 16] = crypto::random();
+                let w = crypto::derive(p, &salt, cost).map_err(Error::Invalid)?;
+                self.header.slots.retain(|s| !matches!(s.kind, SlotKind::Password { .. }));
+                self.header.slots.push(Slot::wrap(&self.header.id, SlotKind::Password { salt, cost }, &w, &self.key));
+            }
+            None => {
+                if !self.has_keyring() {
+                    return Err(Error::Invalid("without a password, only the keyring opens the directory; add it first".into()));
+                }
+                self.header.slots.retain(|s| !matches!(s.kind, SlotKind::Password { .. }));
+            }
+        }
+        Ok(())
+    }
+
+    /// Save, unless the file changed on disk since it was read or last saved
+    /// (`ChangedOnDisk`: reload, `save_anyway`, or `save_copy`).
+    pub fn save(&mut self) -> Result<(), Error> {
+        let now = match fs::read(&self.path) {
+            Ok(b) => Some(crypto::sha256(&b)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(Error::Io(self.path.clone(), e)),
+        };
+        if now != self.on_disk {
+            return Err(Error::ChangedOnDisk);
+        }
+        self.save_anyway()
+    }
+
+    /// Save over whatever is on disk (keeping it as the newest backup).
+    pub fn save_anyway(&mut self) -> Result<(), Error> {
+        let bytes = format::encode(&self.header, &self.key, &self.dir.to_json());
+        if let Some(dir) = self.path.parent() {
+            fs::create_dir_all(dir).map_err(|e| Error::Io(dir.into(), e))?;
+        }
+        rotate_backups(&self.path)?;
+        write_atomic(&self.path, &bytes)?;
+        self.on_disk = Some(crypto::sha256(&bytes));
+        Ok(())
+    }
+
+    /// Save to another file (same keys), leaving this one as it is.
+    pub fn save_copy(&self, path: &Path) -> Result<(), Error> {
+        if path.exists() {
+            return Err(Error::Exists(path.into()));
+        }
+        write_atomic(path, &format::encode(&self.header, &self.key, &self.dir.to_json()))
+    }
+
+    /// A new file holding `dir`, opened by `password` only (for export).
+    pub fn export(path: &Path, dir: Directory, password: &str) -> Result<(), Error> {
+        Self::export_with_cost(path, dir, password, Cost::DEFAULT)
+    }
+
+    pub fn export_with_cost(path: &Path, dir: Directory, password: &str, cost: Cost) -> Result<(), Error> {
+        let s = Self::create_with_cost(path, dir, None, Some(password), cost)?;
+        write_atomic(path, &format::encode(&s.header, &s.key, &s.dir.to_json()))
+    }
+}
+
+fn backup(path: &Path, n: usize) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(format!(".{n}"));
+    PathBuf::from(s)
+}
+
+/// connections.rtd.4 → .5, ..., .1 → .2, then a copy of the current file as .1.
+fn rotate_backups(path: &Path) -> Result<(), Error> {
+    if !path.exists() {
+        return Ok(());
+    }
+    for n in (1..BACKUPS).rev() {
+        let from = backup(path, n);
+        if from.exists() {
+            fs::rename(&from, backup(path, n + 1)).map_err(|e| Error::Io(from.clone(), e))?;
+        }
+    }
+    let to = backup(path, 1);
+    fs::copy(path, &to).map_err(|e| Error::Io(to.clone(), e))?;
+    fs::set_permissions(&to, fs::Permissions::from_mode(0o600)).map_err(|e| Error::Io(to, e))
+}
+
+/// Write to a temporary file beside `path` (mode 0600), flush it to disk, then rename
+/// it over `path`: a crash leaves either the old file or the new one.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let io = |p: &Path| {
+        let p = p.to_path_buf();
+        move |e| Error::Io(p, e)
+    };
+    let _ = fs::remove_file(&tmp);
+    let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).map_err(io(&tmp))?;
+    f.write_all(bytes).map_err(io(&tmp))?;
+    f.sync_all().map_err(io(&tmp))?;
+    drop(f);
+    fs::rename(&tmp, path).map_err(io(path))?;
+    if let Some(dir) = path.parent().and_then(|d| fs::File::open(d).ok()) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::crypto::TEST_COST;
+    use crate::tree::{Credentials, Kind, Value};
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    /// A keyring in memory.
+    #[derive(Default)]
+    pub struct FakeKeyring(RefCell<HashMap<[u8; 16], [u8; 32]>>);
+
+    impl Secrets for FakeKeyring {
+        fn get(&self, id: &[u8; 16]) -> Result<Option<Zeroizing<[u8; 32]>>, String> {
+            Ok(self.0.borrow().get(id).map(|k| Zeroizing::new(*k)))
+        }
+        fn put(&self, id: &[u8; 16], key: &[u8; 32]) -> Result<(), String> {
+            self.0.borrow_mut().insert(*id, *key);
+            Ok(())
+        }
+        fn clear(&self, id: &[u8; 16]) -> Result<(), String> {
+            self.0.borrow_mut().remove(id);
+            Ok(())
+        }
+    }
+
+    /// A keyring service that isn't running.
+    pub struct NoKeyring;
+
+    impl Secrets for NoKeyring {
+        fn get(&self, _: &[u8; 16]) -> Result<Option<Zeroizing<[u8; 32]>>, String> {
+            Err("no keyring service runs".into())
+        }
+        fn put(&self, _: &[u8; 16], _: &[u8; 32]) -> Result<(), String> {
+            Err("no keyring service runs".into())
+        }
+        fn clear(&self, _: &[u8; 16]) -> Result<(), String> {
+            Err("no keyring service runs".into())
+        }
+    }
+
+    pub fn temp_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("rustytsc-directory-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn sample() -> Directory {
+        let mut d = Directory::new();
+        let g = d.add(d.root, Kind::Group, "Servers").unwrap();
+        let c = d.add(g, Kind::Connection, "pc").unwrap();
+        let n = d.get_mut(c).unwrap();
+        n.settings.insert("full address".into(), Value::Str("pc.example.com".into()));
+        n.server = Some(Credentials { user: "alice".into(), domain: String::new(), password: Zeroizing::new("s3cret".into()) });
+        d
+    }
+
+    #[test]
+    fn keyring_round_trip_and_nothing_in_the_clear() {
+        let t = temp_dir("keyring");
+        let path = t.join("connections.rtd");
+        let k = FakeKeyring::default();
+        let mut s = Store::create(&path, sample(), Some(&k), None).unwrap();
+        s.save().unwrap();
+        let bytes = fs::read(&path).unwrap();
+        for secret in ["s3cret", "alice", "pc.example.com", "Servers"] {
+            assert!(!bytes.windows(secret.len()).any(|w| w == secret.as_bytes()), "{secret} is readable in the file");
+        }
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        let back = Store::open(&path, Some(&k), None).unwrap();
+        assert_eq!(back.dir, s.dir);
+    }
+
+    #[test]
+    fn password_round_trip_and_wrong_password() {
+        let t = temp_dir("password");
+        let path = t.join("c.rtd");
+        let mut s = Store::create_with_cost(&path, sample(), None, Some("correct horse"), TEST_COST).unwrap();
+        s.save().unwrap();
+        assert!(matches!(Store::open(&path, None, None), Err(Error::NeedPassword)));
+        assert!(matches!(Store::open(&path, None, Some("wrong")), Err(Error::WrongPassword)));
+        assert!(matches!(Store::open(&path, Some(&NoKeyring), Some("wrong")), Err(Error::WrongPassword)));
+        assert_eq!(Store::open(&path, None, Some("correct horse")).unwrap().dir, s.dir);
+    }
+
+    #[test]
+    fn the_keyring_first_then_the_password() {
+        let t = temp_dir("both");
+        let path = t.join("c.rtd");
+        let k = FakeKeyring::default();
+        let mut s = Store::create_with_cost(&path, sample(), Some(&k), Some("pw"), TEST_COST).unwrap();
+        s.save().unwrap();
+        // The keyring opens it without a password.
+        Store::open(&path, Some(&k), None).unwrap();
+        // Keyring missing or emptied: the password still opens it.
+        assert!(matches!(Store::open(&path, Some(&NoKeyring), None), Err(Error::NeedPassword)));
+        Store::open(&path, Some(&NoKeyring), Some("pw")).unwrap();
+        Store::open(&path, Some(&FakeKeyring::default()), Some("pw")).unwrap();
+    }
+
+    #[test]
+    fn keyring_only_without_the_keyring_says_why() {
+        let t = temp_dir("nokeyring");
+        let path = t.join("c.rtd");
+        let k = FakeKeyring::default();
+        Store::create(&path, sample(), Some(&k), None).unwrap().save().unwrap();
+        match Store::open(&path, Some(&NoKeyring), Some("anything")) {
+            Err(Error::Keyring(m)) => assert!(m.contains("no keyring service"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(Store::open(&path, None, None), Err(Error::Keyring(_))));
+        // A keyring service that can't save refuses to create a keyring-only directory.
+        assert!(matches!(Store::create(&t.join("d.rtd"), sample(), Some(&NoKeyring), None), Err(Error::Keyring(_))));
+    }
+
+    #[test]
+    fn slots_are_added_and_removed() {
+        let t = temp_dir("slots");
+        let path = t.join("c.rtd");
+        let k = FakeKeyring::default();
+        let mut s = Store::create(&path, sample(), Some(&k), None).unwrap();
+        assert!(s.set_password(None).is_ok(), "removing no password is fine with the keyring");
+        assert!(s.remove_keyring(&k).is_err(), "the keyring is the only way in");
+        s.set_password_with_cost(Some("first"), TEST_COST).unwrap();
+        s.save().unwrap();
+        s.set_password_with_cost(Some("second"), TEST_COST).unwrap();
+        s.save().unwrap();
+        assert!(matches!(Store::open(&path, None, Some("first")), Err(Error::WrongPassword)));
+        Store::open(&path, None, Some("second")).unwrap();
+        s.remove_keyring(&k).unwrap();
+        s.save().unwrap();
+        assert!(k.0.borrow().is_empty(), "the key left the keyring");
+        assert!(matches!(Store::open(&path, Some(&k), None), Err(Error::NeedPassword)));
+        assert!(s.set_password(None).is_err(), "the password is now the only way in");
+        s.add_keyring(&k).unwrap();
+        s.set_password(None).unwrap();
+        s.save().unwrap();
+        Store::open(&path, Some(&k), None).unwrap();
+    }
+
+    #[test]
+    fn a_change_on_disk_is_noticed() {
+        let t = temp_dir("concurrent");
+        let path = t.join("c.rtd");
+        let k = FakeKeyring::default();
+        let mut a = Store::create(&path, sample(), Some(&k), None).unwrap();
+        a.save().unwrap();
+        let mut b = Store::open(&path, Some(&k), None).unwrap();
+        b.dir.add(b.dir.root, Kind::Group, "From b").unwrap();
+        b.save().unwrap();
+        a.dir.add(a.dir.root, Kind::Group, "From a").unwrap();
+        assert!(matches!(a.save(), Err(Error::ChangedOnDisk)));
+        // Keep both: a copy, then reload; or overwrite.
+        a.save_copy(&t.join("copy.rtd")).unwrap();
+        assert!(Store::open(&t.join("copy.rtd"), Some(&k), None).unwrap().dir.find("From a").is_ok());
+        a.save_anyway().unwrap();
+        a.save().unwrap();
+        let back = Store::open(&path, Some(&k), None).unwrap();
+        assert!(back.dir.find("From a").is_ok() && back.dir.find("From b").is_err());
+        // A file removed under us counts as changed too.
+        fs::remove_file(&path).unwrap();
+        assert!(matches!(a.save(), Err(Error::ChangedOnDisk)));
+    }
+
+    #[test]
+    fn backups_keep_the_last_five() {
+        let t = temp_dir("backups");
+        let path = t.join("c.rtd");
+        let k = FakeKeyring::default();
+        let mut s = Store::create(&path, Directory::new(), Some(&k), None).unwrap();
+        for i in 0..8 {
+            s.dir.add(s.dir.root, Kind::Group, &format!("g{i}")).unwrap();
+            s.save().unwrap();
+        }
+        for n in 1..=BACKUPS {
+            let b = Store::open(&backup(&path, n), Some(&k), None).unwrap();
+            assert_eq!(b.dir.children(b.dir.root).len(), 8 - n, "backup {n}");
+            assert_eq!(fs::metadata(backup(&path, n)).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        assert!(!backup(&path, BACKUPS + 1).exists());
+        assert!(!t.join("c.rtd.tmp").exists());
+    }
+
+    #[test]
+    fn a_damaged_file_never_opens_and_the_backup_does() {
+        let t = temp_dir("damaged");
+        let path = t.join("c.rtd");
+        let k = FakeKeyring::default();
+        let mut s = Store::create(&path, sample(), Some(&k), None).unwrap();
+        s.save().unwrap();
+        s.save().unwrap();
+        let mut bytes = fs::read(&path).unwrap();
+        let n = bytes.len();
+        bytes[n - 20] ^= 1;
+        fs::write(&path, &bytes).unwrap();
+        assert!(matches!(Store::open(&path, Some(&k), None), Err(Error::Tampered)));
+        fs::write(&path, &bytes[..n / 2]).unwrap();
+        assert!(Store::open(&path, Some(&k), None).is_err());
+        fs::write(&path, b"").unwrap();
+        assert!(matches!(Store::open(&path, Some(&k), None), Err(Error::NotADirectory)));
+        Store::open(&backup(&path, 1), Some(&k), None).unwrap();
+    }
+
+    #[test]
+    fn create_refuses_an_existing_file_and_no_way_in() {
+        let t = temp_dir("create");
+        fs::write(t.join("x.rtd"), b"").unwrap();
+        assert!(matches!(Store::create(&t.join("x.rtd"), Directory::new(), Some(&FakeKeyring::default()), None), Err(Error::Exists(_))));
+        assert!(matches!(Store::create(&t.join("y.rtd"), Directory::new(), None, None), Err(Error::Invalid(_))));
+    }
+
+    #[test]
+    fn export_has_a_password_slot_only() {
+        let t = temp_dir("export");
+        let path = t.join("e.rtd");
+        Store::export_with_cost(&path, sample(), "pw", TEST_COST).unwrap();
+        let s = Store::open(&path, Some(&FakeKeyring::default()), Some("pw")).unwrap();
+        assert!(s.has_password() && !s.has_keyring());
+    }
+
+    #[test]
+    fn the_default_path_follows_xdg() {
+        let p = default_path();
+        assert!(p.ends_with("rustytsc/connections.rtd"), "{p:?}");
+    }
+}

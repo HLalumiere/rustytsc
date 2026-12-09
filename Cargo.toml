@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/rdpfile", "crates/layout", "crates/freerdp-sys", "crates/freerdp", "crates/media", "crates/audio", "crates/session", "crates/livetest", "crates/panelproto", "crates/promptproto", "crates/launcher"]
+members = ["crates/rdpfile", "crates/layout", "crates/freerdp-sys", "crates/freerdp", "crates/media", "crates/audio", "crates/session", "crates/livetest", "crates/panelproto", "crates/promptproto", "crates/launcher", "crates/directory"]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,3 +12,9 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 thiserror = "1"
 zeroize = "1"
+
+# Argon2id is slow unoptimised; tests derive keys too.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
