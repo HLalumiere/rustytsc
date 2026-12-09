@@ -33,9 +33,11 @@ struct Doc {
 /// A settings row and how to set it without echoing the change back.
 enum Row {
     Switch(adw::SwitchRow),
-    Combo(adw::ComboRow),
+    /// A drop-down on a plain row: adw::ComboRow cuts its value at 180 px.
+    Combo(gtk::DropDown),
     Number(adw::SpinRow),
-    Entry(adw::EntryRow),
+    /// An entry on a plain row, so the row has its description (adw::EntryRow has none).
+    Entry(gtk::Entry),
 }
 
 /// A row on screen.
@@ -74,6 +76,29 @@ pub struct Dialog {
     launcher: Weak<Launcher>,
     toasts: adw::ToastOverlay,
     next_temp: Cell<u32>,
+    /// The options are shown (the window then fits them).
+    options_open: Cell<bool>,
+}
+
+/// Let `page` ask for its content's full height (its scrolled window otherwise asks for
+/// almost nothing), so the window can fit it.
+fn natural_height(page: &adw::PreferencesPage) {
+    fn find(w: &gtk::Widget) -> Option<gtk::ScrolledWindow> {
+        if let Some(s) = w.downcast_ref::<gtk::ScrolledWindow>() {
+            return Some(s.clone());
+        }
+        let mut c = w.first_child();
+        while let Some(x) = c {
+            if let Some(s) = find(&x) {
+                return Some(s);
+            }
+            c = x.next_sibling();
+        }
+        None
+    }
+    if let Some(s) = find(page.upcast_ref()) {
+        s.set_propagate_natural_height(true);
+    }
 }
 
 /// The `.rdp` filter for file dialogs.
@@ -137,6 +162,7 @@ impl Dialog {
             launcher: Rc::downgrade(launcher),
             toasts,
             next_temp: Cell::new(1),
+            options_open: Cell::new(false),
         });
         d.build();
         match file {
@@ -255,6 +281,7 @@ impl Dialog {
                 page.add(&group);
                 page_groups.push(group);
             }
+            natural_height(&page);
             let sp = stack.add_titled(&page, Some(p.id()), p.title());
             sp.set_icon_name(p.icon());
             self.pages.borrow_mut().push((sp, page_groups));
@@ -268,7 +295,9 @@ impl Dialog {
         stack.set_hexpand(true);
         paned.append(&stack);
         self.options.add_named(&paned, Some("pages"));
-        self.options.set_size_request(-1, 420);
+        // The window fits the pages (see fit); search results scroll in what's there.
+        self.options.set_vhomogeneous(false);
+        self.options.set_size_request(-1, 240);
 
         // Search over every setting, and the advanced ones shown or not.
         let search = gtk::SearchEntry::builder().placeholder_text("Search all settings").hexpand(true).build();
@@ -286,6 +315,7 @@ impl Dialog {
             advanced.connect_toggled(move |b| {
                 if let Some(d) = me.upgrade() {
                     d.show_advanced(b.is_active());
+                    d.fit();
                 }
             });
         }
@@ -298,6 +328,7 @@ impl Dialog {
         frame.set_child(Some(&self.options));
         options.append(&frame);
         self.show_advanced(false);
+        options.set_visible(false);
         let revealer = gtk::Revealer::builder().child(&options).reveal_child(false).transition_type(gtk::RevealerTransitionType::SlideDown).build();
 
         // The buttons: Show Options, Connect.
@@ -305,12 +336,35 @@ impl Dialog {
         show.add_css_class("flat");
         {
             let revealer = revealer.clone();
-            let win = self.win.clone();
+            let me = Rc::downgrade(self);
             show.connect_toggled(move |b| {
+                if let Some(d) = me.upgrade() {
+                    d.options_open.set(b.is_active());
+                }
+                // Hidden while closed (see below), so shown before sliding in.
+                if b.is_active() {
+                    if let Some(c) = revealer.child() {
+                        c.set_visible(true);
+                    }
+                }
                 revealer.set_reveal_child(b.is_active());
                 b.set_label(if b.is_active() { "Hide _Options" } else { "Show _Options" });
-                // Room for the page list, or back to the compact size.
-                win.set_default_size(if b.is_active() { 860 } else { 560 }, -1);
+            });
+        }
+        {
+            // Once the options have slid in or out, fit the window to what shows.
+            let me = Rc::downgrade(self);
+            // Closed, the options are hidden too: a revealer keeps its child's width
+            // otherwise, and the compact dialog would be as wide as the pages need.
+            revealer.connect_child_revealed_notify(move |r| {
+                if !r.is_child_revealed() {
+                    if let Some(c) = r.child() {
+                        c.set_visible(false);
+                    }
+                }
+                if let Some(d) = me.upgrade() {
+                    d.fit();
+                }
             });
         }
         let connect = gtk::Button::with_mnemonic("Co_nnect");
@@ -369,9 +423,12 @@ impl Dialog {
                 (Row::Switch(r.clone()), r.upcast())
             }
             Kind::Choice { .. } | Kind::Words { .. } | Kind::Size | Kind::Speed => {
-                let r = adw::ComboRow::builder().title(f.setting.label).build();
-                r.connect_selected_notify(move |r| changed(Value::Index(r.selected() as usize)));
-                (Row::Combo(r.clone()), r.upcast())
+                let r = adw::ActionRow::builder().title(f.setting.label).build();
+                let dd = gtk::DropDown::builder().valign(gtk::Align::Center).build();
+                dd.connect_selected_notify(move |d| changed(Value::Index(d.selected() as usize)));
+                r.add_suffix(&dd);
+                r.set_activatable_widget(Some(&dd));
+                (Row::Combo(dd), r.upcast())
             }
             Kind::Number { min, max, .. } => {
                 let r = adw::SpinRow::with_range(min as f64, max as f64, 1.0);
@@ -381,9 +438,12 @@ impl Dialog {
                 (Row::Number(r.clone()), r.upcast())
             }
             Kind::Text { .. } => {
-                let r = adw::EntryRow::builder().title(f.setting.label).build();
-                r.connect_changed(move |r| changed(Value::Text(r.text().to_string())));
-                (Row::Entry(r.clone()), r.upcast())
+                let r = adw::ActionRow::builder().title(f.setting.label).build();
+                let e = gtk::Entry::builder().valign(gtk::Align::Center).width_chars(22).build();
+                e.connect_changed(move |e| changed(Value::Text(e.text().to_string())));
+                r.add_suffix(&e);
+                r.set_activatable_widget(Some(&e));
+                (Row::Entry(e), r.upcast())
             }
         };
         let s = f.setting;
@@ -400,7 +460,15 @@ impl Dialog {
                 r.set_subtitle(&glib::markup_escape_text(&subtitle));
             }
         }
-        widget.set_tooltip_text(Some(&f.tooltip()));
+        // On the row and on its control (an entry or drop-down shows its own otherwise).
+        let tip = f.tooltip();
+        widget.set_tooltip_text(Some(&tip));
+        match &row {
+            Row::Combo(c) => c.set_tooltip_text(Some(&tip)),
+            Row::Entry(e) => e.set_tooltip_text(Some(&tip)),
+            _ => {}
+        }
+        let holder = widget.downcast_ref::<adw::ActionRow>().expect("every setting row is an ActionRow").clone();
         // Back to the default, shown while the value differs from it.
         let reset = gtk::Button::builder().icon_name("edit-undo-symbolic").tooltip_text("Back to the default").valign(gtk::Align::Center).visible(false).build();
         reset.add_css_class("flat");
@@ -422,18 +490,9 @@ impl Dialog {
                     d.pick(field);
                 }
             });
-            match &row {
-                Row::Switch(r) => r.add_suffix(&choose),
-                Row::Entry(r) => r.add_suffix(&choose),
-                _ => {}
-            }
+            holder.add_suffix(&choose);
         }
-        match &row {
-            Row::Switch(r) => r.add_suffix(&reset),
-            Row::Combo(r) => r.add_suffix(&reset),
-            Row::Number(r) => r.add_suffix(&reset),
-            Row::Entry(r) => r.add_suffix(&reset),
-        }
+        holder.add_suffix(&reset);
         self.rows.borrow_mut().push(Shown { field: *f, row, widget: widget.clone(), reset, search });
         widget
     }
@@ -631,6 +690,27 @@ impl Dialog {
             row.add_suffix(&remove);
             list.append(&row);
         }
+    }
+
+    /// Size the window to its content, so nothing scrolls, within the monitor: the compact
+    /// dialog, or with the options the tallest page (the pages' stack is homogeneous).
+    fn fit(&self) {
+        let Some(content) = self.win.content() else { return };
+        let (mon_w, mon_h) = self
+            .win
+            .surface()
+            .and_then(|s| gtk::prelude::WidgetExt::display(&self.win).monitor_at_surface(&s))
+            .map_or((1920, 1080), |m| (m.geometry().width(), m.geometry().height()));
+        // Room for the compositor's own bars (a taskbar, a panel).
+        let (max_w, max_h) = ((mon_w - 32).max(400), (mon_h - 96).max(300));
+        let w = if self.options_open.get() {
+            let (_, nat_w, _, _) = content.measure(gtk::Orientation::Horizontal, -1);
+            nat_w.max(860).min(max_w)
+        } else {
+            560.min(max_w)
+        };
+        let (min_h, nat_h, _, _) = content.measure(gtk::Orientation::Vertical, w);
+        self.win.set_default_size(w, nat_h.min(max_h).max(min_h));
     }
 
     /// Show or hide the advanced settings: rows, then groups and pages left empty.
