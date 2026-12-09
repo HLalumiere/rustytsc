@@ -808,6 +808,22 @@ impl Dialog {
                 _ => {}
             }
             s.reset.set_visible(s.field.kind.changed(f));
+            // Greyed out while the settings it depends on leave it no effect, saying why.
+            let setting = s.field.setting;
+            let met = setting.needs_met(f);
+            s.widget.set_sensitive(met);
+            let mut tip = s.field.tooltip();
+            if !met {
+                let why: Vec<String> = setting.needs.iter().filter(|n| !n.holds(f)).map(|n| n.describe()).collect();
+                tip = format!("{tip}
+Only when {}", why.join(" and "));
+            }
+            s.widget.set_tooltip_text(Some(&tip));
+            match &s.row {
+                Row::Combo(c) => c.set_tooltip_text(Some(&tip)),
+                Row::Entry(e) => e.set_tooltip_text(Some(&tip)),
+                _ => {}
+            }
             // A device list says what it holds.
             if let (Row::Switch(r), Widget::Devices(DeviceKind::Drives | DeviceKind::Usb)) = (&s.row, s.field.setting.widget) {
                 let key = s.field.setting.key;

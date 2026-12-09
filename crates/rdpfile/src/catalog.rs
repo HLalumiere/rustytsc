@@ -201,6 +201,62 @@ pub struct Setting {
     pub inherit: bool,
     /// Shown only with "Show advanced settings".
     pub advanced: bool,
+    /// What it depends on: it has no effect (the dialog greys it out) unless all of
+    /// these hold.
+    pub needs: &'static [Need],
+}
+
+/// A condition on another setting's value (its default when the file lacks it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Need {
+    /// The switch is on (non-zero).
+    On(&'static str),
+    /// The switch is off (zero).
+    Off(&'static str),
+    /// The value is one of these.
+    Is(&'static str, &'static [i64]),
+    /// The value is none of these.
+    Not(&'static str, &'static [i64]),
+    /// Any of these holds.
+    Any(&'static [Need]),
+}
+
+impl Need {
+    /// Whether it holds for `f`.
+    pub fn holds(&self, f: &crate::RdpFile) -> bool {
+        let value = |key: &str| f.get_int(key).or_else(|| find(key).and_then(|s| if let Default::Int(v) = s.default { Some(v) } else { None })).unwrap_or(0);
+        match *self {
+            Need::On(k) => value(k) != 0,
+            Need::Off(k) => value(k) == 0,
+            Need::Is(k, vs) => vs.contains(&value(k)),
+            Need::Not(k, vs) => !vs.contains(&value(k)),
+            Need::Any(n) => n.iter().any(|n| n.holds(f)),
+        }
+    }
+
+    /// What it asks for, in words: "Span the monitors is off".
+    pub fn describe(&self) -> String {
+        let label = |k: &'static str| find(k).map_or(k, |s| s.label);
+        let choice = |k: &str, v: i64| match find(k).map(|s| s.widget) {
+            Some(Widget::Choice(opts)) => opts.iter().find(|(o, _)| *o == v).map_or_else(|| v.to_string(), |(_, l)| l.to_string()),
+            Some(Widget::Speed) if v == 7 => "Detect connection quality automatically".to_string(),
+            _ => v.to_string(),
+        };
+        match *self {
+            Need::On(k) => format!("{} is on", label(k)),
+            Need::Off(k) => format!("{} is off", label(k)),
+            Need::Is(k, vs) => format!("{} is {}", label(k), vs.iter().map(|v| choice(k, *v)).collect::<Vec<_>>().join(" or ")),
+            Need::Not(k, vs) => format!("{} isn't {}", label(k), vs.iter().map(|v| choice(k, *v)).collect::<Vec<_>>().join(" or ")),
+            Need::Any(n) => n.iter().map(Need::describe).collect::<Vec<_>>().join(", or "),
+        }
+    }
+}
+
+impl Setting {
+    /// Whether it has an effect with `f`'s other settings.
+    pub fn needs_met(&self, f: &crate::RdpFile) -> bool {
+        self.needs.iter().all(|n| n.holds(f))
+    }
 }
 
 /// The prefix of rustytsc's own keys.
@@ -221,6 +277,7 @@ const BASE: Setting = Setting {
     option: None,
     inherit: true,
     advanced: false,
+    needs: &[],
 };
 
 const S: Setting = Setting { ty: Str, default: Default::Str(""), widget: Widget::Text, ..BASE };
@@ -262,18 +319,18 @@ pub const SETTINGS: &[Setting] = &[
     Setting { key: "loadbalanceinfo", page: Page::General, section: "Connection", label: "Load balancing info", help: "The RD Connection Broker's routing token or cookie", advanced: true, ..S },
     Setting { key: "administrative session", page: Page::General, section: "Connection", label: "Connect to the console session", help: "mstsc's /admin", switch: Some("/admin"), advanced: true, ..BASE },
     Setting { key: "connect to console", page: Page::General, section: "Connection", label: "Connect to the console (old key)", help: "Older files' name for the console session", advanced: true, ..BASE },
-    Setting { key: "alternate shell", page: Page::General, section: "Start a program", label: "Program", help: "Started instead of the desktop", advanced: true, ..S },
-    Setting { key: "shell working directory", page: Page::General, section: "Start a program", label: "Start in", help: "The program's working folder on the remote computer", advanced: true, ..S },
+    Setting { key: "alternate shell", page: Page::General, section: "Start a program", label: "Program", help: "Started instead of the desktop", advanced: true, needs: &[Need::Off("remoteapplicationmode")], ..S },
+    Setting { key: "shell working directory", page: Page::General, section: "Start a program", label: "Start in", help: "The program's working folder on the remote computer", advanced: true, needs: &[Need::Off("remoteapplicationmode")], ..S },
     Setting { key: "rustytsc title", page: Page::General, section: "Window", label: "Window title", help: "Instead of the computer's name", option: Some("--title"), applies: Applies::Rustytsc, advanced: true, ..S },
     // Display.
     Setting { key: "screen mode id", page: Page::Display, section: "Display configuration", label: "Size", help: "Of the remote desktop", default: Default::Int(2), widget: Widget::Size, switch: Some("/f"), ..BASE },
     Setting { key: "desktopwidth", page: Page::Display, section: "Display configuration", label: "Width", help: "Of the remote desktop, in pixels", default: Default::Int(0), widget: Widget::Part, switch: Some("/w"), ..BASE },
     Setting { key: "desktopheight", page: Page::Display, section: "Display configuration", label: "Height", help: "Of the remote desktop, in pixels", default: Default::Int(0), widget: Widget::Part, switch: Some("/h"), ..BASE },
     Setting { key: "desktop size id", page: Page::Display, section: "Display configuration", label: "Size preset (old key)", help: "Older files' sizes: 0 640×480 to 4 1600×1200", widget: Widget::Number { min: 0, max: 4, unit: "" }, applies: Applies::File, advanced: true, ..BASE },
-    Setting { key: "use multimon", page: Page::Display, section: "Display configuration", label: "Use all my monitors for the remote session", help: "One remote monitor for each local one", switch: Some("/multimon"), ..BASE },
-    Setting { key: "selectedmonitors", page: Page::Display, section: "Display configuration", label: "Monitors to use", help: "Which local monitors, with all monitors on (IDs from /l)", widget: Widget::Monitors, ..S },
+    Setting { key: "use multimon", page: Page::Display, section: "Display configuration", label: "Use all my monitors for the remote session", help: "One remote monitor for each local one", switch: Some("/multimon"), needs: &[Need::Off("span monitors")], ..BASE },
+    Setting { key: "selectedmonitors", page: Page::Display, section: "Display configuration", label: "Monitors to use", help: "Which local monitors, with all monitors on (IDs from /l)", widget: Widget::Monitors, needs: &[Need::Any(&[Need::On("use multimon"), Need::On("span monitors")])], ..S },
     Setting { key: "span monitors", page: Page::Display, section: "Display configuration", label: "Span the monitors", help: "One large remote monitor across the local ones", switch: Some("/span"), advanced: true, ..BASE },
-    Setting { key: "dynamic resolution", page: Page::Display, section: "Display configuration", label: "Resize the remote desktop with the window", help: "Otherwise the size stays as it started", default: ON, ..BASE },
+    Setting { key: "dynamic resolution", page: Page::Display, section: "Display configuration", label: "Resize the remote desktop with the window", help: "Otherwise the size stays as it started", default: ON, needs: &[Need::Off("smart sizing")], ..BASE },
     Setting { key: "smart sizing", page: Page::Display, section: "Display configuration", label: "Scale the remote desktop to the window", help: "Instead of scroll bars when the window is smaller", ..BASE },
     Setting { key: "desktopscalefactor", page: Page::Display, section: "Display configuration", label: "Scale", help: "The remote desktop's scale in percent; 0 follows this computer's", default: Default::Int(0), widget: Widget::Number { min: 0, max: 500, unit: "%" }, advanced: true, ..BASE },
     Setting { key: "devicescalefactor", page: Page::Display, section: "Display configuration", label: "Device scale", help: "100, 140 or 180; 0 follows this computer's", default: Default::Int(0), widget: Widget::Number { min: 0, max: 180, unit: "%" }, applies: Applies::Rustytsc, advanced: true, ..BASE },
@@ -281,17 +338,17 @@ pub const SETTINGS: &[Setting] = &[
     Setting { key: "singlemoninwindowedmode", page: Page::Display, section: "Display configuration", label: "One monitor when windowed", help: "With all monitors in full screen, a window shows just one", applies: Applies::Ignored("a window always shows one monitor's worth here"), advanced: true, ..BASE },
     Setting { key: "winposstr", page: Page::Display, section: "Display configuration", label: "Window position", help: "", widget: Widget::Hidden, applies: Applies::Ignored("Wayland compositors place windows"), ..S },
     Setting { key: "session bpp", page: Page::Display, section: "Colours", label: "Colour depth", help: "Fewer colours use less bandwidth; 32-bit is needed for the graphics pipeline", default: Default::Int(32), widget: Widget::Choice(BPP), ..BASE },
-    Setting { key: "displayconnectionbar", page: Page::Display, section: "Connection bar", label: "Display the connection bar when I use the full screen", help: "The bar at the top with the computer's name, minimize and close", default: ON, applies: Applies::Rustytsc, ..BASE },
-    Setting { key: "pinconnectionbar", page: Page::Display, section: "Connection bar", label: "Pin the connection bar", help: "Otherwise it hides until the pointer reaches the top", default: ON, applies: Applies::Rustytsc, ..BASE },
+    Setting { key: "displayconnectionbar", page: Page::Display, section: "Connection bar", label: "Display the connection bar when I use the full screen", help: "The bar at the top with the computer's name, minimize and close", default: ON, applies: Applies::Rustytsc, needs: &[Need::Any(&[Need::Is("screen mode id", &[2]), Need::On("use multimon"), Need::On("span monitors")])], ..BASE },
+    Setting { key: "pinconnectionbar", page: Page::Display, section: "Connection bar", label: "Pin the connection bar", help: "Otherwise it hides until the pointer reaches the top", default: ON, applies: Applies::Rustytsc, needs: &[Need::Any(&[Need::Is("screen mode id", &[2]), Need::On("use multimon"), Need::On("span monitors")]), Need::On("displayconnectionbar")], ..BASE },
     Setting { key: "rustytsc statistics", page: Page::Display, section: "Connection bar", label: "Show statistics on connect", help: "The statistics overlay (Ctrl+Alt+F12)", option: Some("--stats"), applies: Applies::Rustytsc, advanced: true, ..BASE },
     // Local Resources.
     Setting { key: "audiomode", page: Page::LocalResources, section: "Remote audio", label: "Remote audio playback", help: "Play the remote computer's sound here, on the remote computer, or not at all", widget: Widget::Choice(AUDIO), ..BASE },
     Setting { key: "audiocapturemode", page: Page::LocalResources, section: "Remote audio", label: "Remote audio recording", help: "Send this computer's microphone to the remote computer", widget: Widget::Choice(RECORD), trust: Trust::Redirection(Redirection::Microphone), ..BASE },
-    Setting { key: "audioqualitymode", page: Page::LocalResources, section: "Remote audio", label: "Audio quality", help: "Higher quality uses more bandwidth", widget: Widget::Choice(AUDIO_QUALITY), advanced: true, ..BASE },
+    Setting { key: "audioqualitymode", page: Page::LocalResources, section: "Remote audio", label: "Audio quality", help: "Higher quality uses more bandwidth", widget: Widget::Choice(AUDIO_QUALITY), advanced: true, needs: &[Need::Is("audiomode", &[0])], ..BASE },
     Setting { key: "audiooutputdevice", page: Page::LocalResources, section: "Remote audio", label: "Playback device", help: "The local device the remote sound plays on", applies: Applies::Ignored("plays on the default output; choose it in the desktop's sound settings"), advanced: true, ..S },
     Setting { key: "audioinputdevice", page: Page::LocalResources, section: "Remote audio", label: "Recording device", help: "The local microphone the remote computer records from", applies: Applies::Ignored("records from the default input; choose it in the desktop's sound settings"), advanced: true, ..S },
-    Setting { key: "rustytsc audio latency", page: Page::LocalResources, section: "Remote audio", label: "Audio buffer", help: "How much audio is held back to ride out network jitter", default: Default::Int(150), widget: Widget::Number { min: 20, max: 1000, unit: "ms" }, option: Some("--audio-latency"), applies: Applies::Rustytsc, advanced: true, ..BASE },
-    Setting { key: "rustytsc audio backend", page: Page::LocalResources, section: "Remote audio", label: "Audio output", help: "rustytsc's own player, or FreeRDP's PulseAudio output", default: Default::Str("native"), widget: Widget::Words(AUDIO_BACKEND), option: Some("--audio-backend"), applies: Applies::Rustytsc, advanced: true, ..S },
+    Setting { key: "rustytsc audio latency", page: Page::LocalResources, section: "Remote audio", label: "Audio buffer", help: "How much audio is held back to ride out network jitter", default: Default::Int(150), widget: Widget::Number { min: 20, max: 1000, unit: "ms" }, option: Some("--audio-latency"), applies: Applies::Rustytsc, advanced: true, needs: &[Need::Is("audiomode", &[0])], ..BASE },
+    Setting { key: "rustytsc audio backend", page: Page::LocalResources, section: "Remote audio", label: "Audio output", help: "rustytsc's own player, or FreeRDP's PulseAudio output", default: Default::Str("native"), widget: Widget::Words(AUDIO_BACKEND), option: Some("--audio-backend"), applies: Applies::Rustytsc, advanced: true, needs: &[Need::Is("audiomode", &[0])], ..S },
     Setting { key: "keyboardhook", page: Page::LocalResources, section: "Keyboard", label: "Apply Windows key combinations", help: "Such as Alt+Tab", default: Default::Int(2), widget: Widget::Choice(HOOK), ..BASE },
     Setting { key: "disable ctrl+alt+del", page: Page::LocalResources, section: "Keyboard", label: "No Ctrl+Alt+Del before signing in", help: "Sign in without pressing Ctrl+Alt+Del first", default: ON, advanced: true, ..BASE },
     Setting { key: "rustytsc keyboard layout", page: Page::LocalResources, section: "Keyboard", label: "Keyboard layout", help: "A Windows layout ID such as 0x409; 0 keeps the remote user's", default: Default::Int(0), widget: Widget::Number { min: 0, max: 0xFFFF_FFFF, unit: "" }, applies: Applies::FreeRdp("KeyboardLayout"), advanced: true, ..BASE },
@@ -316,16 +373,16 @@ pub const SETTINGS: &[Setting] = &[
     Setting { key: "rustytsc location", page: Page::LocalResources, section: "Local devices and resources", label: "Position to send", help: "LAT,LON or LAT,LON,ALT, when location is on", option: Some("--location"), applies: Applies::Rustytsc, trust: Trust::Trusted, advanced: true, ..S },
     Setting { key: "redirectdirectx", page: Page::LocalResources, section: "Local devices and resources", label: "DirectX", help: "Let the remote computer use DirectX through this computer", default: ON, applies: Applies::Ignored("no DirectX on Linux"), advanced: true, ..BASE },
     Setting { key: "encode redirected video capture", page: Page::LocalResources, section: "Cameras", label: "Encode camera video", help: "Compress camera video before sending it", default: ON, advanced: true, ..BASE },
-    Setting { key: "redirected video capture encoding quality", page: Page::LocalResources, section: "Cameras", label: "Camera video quality", help: "Higher quality uses more bandwidth", widget: Widget::Choice(VIDEO_QUALITY), advanced: true, ..BASE },
+    Setting { key: "redirected video capture encoding quality", page: Page::LocalResources, section: "Cameras", label: "Camera video quality", help: "Higher quality uses more bandwidth", widget: Widget::Choice(VIDEO_QUALITY), advanced: true, needs: &[Need::On("encode redirected video capture")], ..BASE },
     // Experience.
     Setting { key: "connection type", page: Page::Experience, section: "Performance", label: "Connection speed", help: "Sets the switches below", default: Default::Int(7), widget: Widget::Speed, ..BASE },
-    Setting { key: "disable wallpaper", page: Page::Experience, section: "Performance", label: "Desktop background", help: "Show the remote desktop's background picture", widget: Widget::ShownSwitch, ..BASE },
-    Setting { key: "allow font smoothing", page: Page::Experience, section: "Performance", label: "Font smoothing", help: "ClearType text on the remote computer", default: ON, ..BASE },
-    Setting { key: "allow desktop composition", page: Page::Experience, section: "Performance", label: "Desktop composition", help: "Transparency and other effects on the remote computer", default: ON, ..BASE },
-    Setting { key: "disable full window drag", page: Page::Experience, section: "Performance", label: "Show window contents while dragging", help: "Draw windows while they move, not just their outline", widget: Widget::ShownSwitch, ..BASE },
-    Setting { key: "disable menu anims", page: Page::Experience, section: "Performance", label: "Menu and window animation", help: "Animate menus and windows as they open and close", widget: Widget::ShownSwitch, ..BASE },
-    Setting { key: "disable themes", page: Page::Experience, section: "Performance", label: "Visual styles", help: "Draw windows and buttons with the remote computer's theme", widget: Widget::ShownSwitch, ..BASE },
-    Setting { key: "disable cursor setting", page: Page::Experience, section: "Performance", label: "Cursor shadow and blinking", help: "The remote pointer's shadow and the text cursor's blinking", widget: Widget::ShownSwitch, advanced: true, ..BASE },
+    Setting { key: "disable wallpaper", page: Page::Experience, section: "Performance", label: "Desktop background", help: "Show the remote desktop's background picture", widget: Widget::ShownSwitch, needs: &[Need::Not("connection type", &[7])], ..BASE },
+    Setting { key: "allow font smoothing", page: Page::Experience, section: "Performance", label: "Font smoothing", help: "ClearType text on the remote computer", default: ON, needs: &[Need::Not("connection type", &[7])], ..BASE },
+    Setting { key: "allow desktop composition", page: Page::Experience, section: "Performance", label: "Desktop composition", help: "Transparency and other effects on the remote computer", default: ON, needs: &[Need::Not("connection type", &[7])], ..BASE },
+    Setting { key: "disable full window drag", page: Page::Experience, section: "Performance", label: "Show window contents while dragging", help: "Draw windows while they move, not just their outline", widget: Widget::ShownSwitch, needs: &[Need::Not("connection type", &[7])], ..BASE },
+    Setting { key: "disable menu anims", page: Page::Experience, section: "Performance", label: "Menu and window animation", help: "Animate menus and windows as they open and close", widget: Widget::ShownSwitch, needs: &[Need::Not("connection type", &[7])], ..BASE },
+    Setting { key: "disable themes", page: Page::Experience, section: "Performance", label: "Visual styles", help: "Draw windows and buttons with the remote computer's theme", widget: Widget::ShownSwitch, needs: &[Need::Not("connection type", &[7])], ..BASE },
+    Setting { key: "disable cursor setting", page: Page::Experience, section: "Performance", label: "Cursor shadow and blinking", help: "The remote pointer's shadow and the text cursor's blinking", widget: Widget::ShownSwitch, advanced: true, needs: &[Need::Not("connection type", &[7])], ..BASE },
     Setting { key: "bitmapcachepersistenable", page: Page::Experience, section: "Performance", label: "Persistent bitmap caching", help: "Keep pictures on this computer between sessions to redraw faster", default: ON, ..BASE },
     Setting { key: "bitmapcachesize", page: Page::Experience, section: "Performance", label: "Bitmap cache size", help: "How much memory the bitmap cache may use, in KB", default: Default::Int(1500), widget: Widget::Number { min: 0, max: 32000, unit: "KB" }, advanced: true, ..BASE },
     Setting { key: "networkautodetect", page: Page::Experience, section: "Performance", label: "Detect network quality", help: "Measure the connection and pick the experience to match", default: ON, advanced: true, ..BASE },
@@ -333,7 +390,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting { key: "compression", page: Page::Experience, section: "Performance", label: "Compression", help: "Compress the data sent between the computers", default: ON, widget: Widget::Choice(COMPRESSION), advanced: true, ..BASE },
     Setting { key: "videoplaybackmode", page: Page::Experience, section: "Performance", label: "Efficient multimedia streaming", help: "Send video in its own format instead of as redrawn pictures", default: ON, advanced: true, ..BASE },
     Setting { key: "autoreconnection enabled", page: Page::Experience, section: "Connection", label: "Reconnect if the connection is dropped", help: "Try to reconnect after a network break", default: ON, applies: Applies::Rustytsc, ..BASE },
-    Setting { key: "autoreconnect max retries", page: Page::Experience, section: "Connection", label: "Reconnect attempts", help: "How many times to try before giving up", default: Default::Int(20), widget: Widget::Number { min: 1, max: 1000, unit: "" }, applies: Applies::Rustytsc, advanced: true, ..BASE },
+    Setting { key: "autoreconnect max retries", page: Page::Experience, section: "Connection", label: "Reconnect attempts", help: "How many times to try before giving up", default: Default::Int(20), widget: Widget::Number { min: 1, max: 1000, unit: "" }, applies: Applies::Rustytsc, advanced: true, needs: &[Need::On("autoreconnection enabled")], ..BASE },
     Setting { key: "enableworkspacereconnect", page: Page::Experience, section: "Connection", label: "Workspace reconnect", help: "Reconnect the RemoteApp programs of a workspace together", applies: Applies::Ignored("RD Web workspaces aren't supported yet"), advanced: true, ..BASE },
     // Advanced.
     Setting { key: "authentication level", page: Page::Advanced, section: "Server authentication", label: "If server authentication fails", help: "What to do when the remote computer's identity can't be checked", default: Default::Int(2), widget: Widget::Choice(AUTH_LEVEL), trust: Trust::Clamped, ..BASE },
@@ -349,31 +406,31 @@ pub const SETTINGS: &[Setting] = &[
     Setting { key: "rustytsc kerberos renewable lifetime", page: Page::Advanced, section: "Kerberos", label: "Renewable lifetime", help: "How long the ticket can be renewed", applies: Applies::FreeRdp("KerberosRenewableLifeTime"), advanced: true, ..S },
     // RD Gateway.
     Setting { key: "gatewayusagemethod", page: Page::Gateway, section: "Connection settings", label: "Use an RD Gateway server", help: "Whether to connect through an RD Gateway server", widget: Widget::Choice(GW_USAGE), ..BASE },
-    Setting { key: "gatewayhostname", page: Page::Gateway, section: "Connection settings", label: "Server name", help: "The RD Gateway server's name", switch: Some("/g"), ..S },
-    Setting { key: "gatewaycredentialssource", page: Page::Gateway, section: "Connection settings", label: "Logon method", help: "How to sign in to the gateway", default: Default::Int(4), widget: Widget::Choice(GW_CREDS), ..BASE },
-    Setting { key: "gatewayprofileusagemethod", page: Page::Gateway, section: "Connection settings", label: "Settings", help: "Use these gateway settings, or the defaults", widget: Widget::Choice(GW_PROFILE), advanced: true, ..BASE },
-    Setting { key: "promptcredentialonce", page: Page::Gateway, section: "Logon settings", label: "Use my RD Gateway credentials for the remote computer", help: "Sign in once for both the gateway and the computer", default: ON, ..BASE },
+    Setting { key: "gatewayhostname", page: Page::Gateway, section: "Connection settings", label: "Server name", help: "The RD Gateway server's name", switch: Some("/g"), needs: &[Need::Not("gatewayusagemethod", &[0, 3])], ..S },
+    Setting { key: "gatewaycredentialssource", page: Page::Gateway, section: "Connection settings", label: "Logon method", help: "How to sign in to the gateway", default: Default::Int(4), widget: Widget::Choice(GW_CREDS), needs: &[Need::Not("gatewayusagemethod", &[0, 3])], ..BASE },
+    Setting { key: "gatewayprofileusagemethod", page: Page::Gateway, section: "Connection settings", label: "Settings", help: "Use these gateway settings, or the defaults", widget: Widget::Choice(GW_PROFILE), advanced: true, needs: &[Need::Not("gatewayusagemethod", &[0, 3])], ..BASE },
+    Setting { key: "promptcredentialonce", page: Page::Gateway, section: "Logon settings", label: "Use my RD Gateway credentials for the remote computer", help: "Sign in once for both the gateway and the computer", default: ON, needs: &[Need::Not("gatewayusagemethod", &[0, 3])], ..BASE },
     Setting { key: "use redirection server name", page: Page::Gateway, section: "Connection settings", label: "Use the redirection server name", help: "Follow a connection broker's redirection by name", advanced: true, ..BASE },
-    Setting { key: "rdgiskdcproxy", page: Page::Gateway, section: "Connection settings", label: "The gateway is a KDC proxy", help: "Send Kerberos sign-ins through the gateway", advanced: true, ..BASE },
-    Setting { key: "rustytsc gateway http", page: Page::Gateway, section: "Transport", label: "HTTP transport", help: "Reach the gateway over HTTP (the usual way)", default: ON, applies: Applies::FreeRdp("GatewayHttpTransport"), advanced: true, ..BASE },
-    Setting { key: "rustytsc gateway websocket", page: Page::Gateway, section: "Transport", label: "WebSocket over HTTP", help: "Reach the gateway through a WebSocket", default: ON, applies: Applies::FreeRdp("GatewayHttpUseWebsockets"), advanced: true, ..BASE },
-    Setting { key: "rustytsc gateway rpc", page: Page::Gateway, section: "Transport", label: "RPC transport (older gateways)", help: "Reach older gateways over RPC", default: ON, applies: Applies::FreeRdp("GatewayRpcTransport"), advanced: true, ..BASE },
-    Setting { key: "rustytsc gateway udp", page: Page::Gateway, section: "Transport", label: "UDP transport", help: "Use UDP through the gateway when it offers it", default: ON, applies: Applies::FreeRdp("GatewayUdpTransport"), advanced: true, ..BASE },
-    Setting { key: "gatewaybrokeringtype", page: Page::Gateway, section: "Azure Virtual Desktop", label: "Brokering type", help: "How the gateway's broker picks the computer", applies: Applies::Ignored("Azure Virtual Desktop isn't supported"), advanced: true, ..BASE },
+    Setting { key: "rdgiskdcproxy", page: Page::Gateway, section: "Connection settings", label: "The gateway is a KDC proxy", help: "Send Kerberos sign-ins through the gateway", advanced: true, needs: &[Need::Not("gatewayusagemethod", &[0, 3])], ..BASE },
+    Setting { key: "rustytsc gateway http", page: Page::Gateway, section: "Transport", label: "HTTP transport", help: "Reach the gateway over HTTP (the usual way)", default: ON, applies: Applies::FreeRdp("GatewayHttpTransport"), advanced: true, needs: &[Need::Not("gatewayusagemethod", &[0, 3])], ..BASE },
+    Setting { key: "rustytsc gateway websocket", page: Page::Gateway, section: "Transport", label: "WebSocket over HTTP", help: "Reach the gateway through a WebSocket", default: ON, applies: Applies::FreeRdp("GatewayHttpUseWebsockets"), advanced: true, needs: &[Need::Not("gatewayusagemethod", &[0, 3])], ..BASE },
+    Setting { key: "rustytsc gateway rpc", page: Page::Gateway, section: "Transport", label: "RPC transport (older gateways)", help: "Reach older gateways over RPC", default: ON, applies: Applies::FreeRdp("GatewayRpcTransport"), advanced: true, needs: &[Need::Not("gatewayusagemethod", &[0, 3])], ..BASE },
+    Setting { key: "rustytsc gateway udp", page: Page::Gateway, section: "Transport", label: "UDP transport", help: "Use UDP through the gateway when it offers it", default: ON, applies: Applies::FreeRdp("GatewayUdpTransport"), advanced: true, needs: &[Need::Not("gatewayusagemethod", &[0, 3])], ..BASE },
+    Setting { key: "gatewaybrokeringtype", page: Page::Gateway, section: "Azure Virtual Desktop", label: "Brokering type", help: "How the gateway's broker picks the computer", applies: Applies::Ignored("Azure Virtual Desktop isn't supported"), advanced: true, needs: &[Need::Not("gatewayusagemethod", &[0, 3])], ..BASE },
     Setting { key: "gatewayaccesstoken", page: Page::Gateway, section: "Azure Virtual Desktop", label: "Access token", help: "", widget: Widget::Hidden, trust: Trust::Trusted, advanced: true, ..S },
     // RemoteApp.
     Setting { key: "remoteapplicationmode", page: Page::RemoteApp, section: "Program", label: "Start a program instead of a desktop", help: "Show one program's windows instead of the whole desktop", ..BASE },
-    Setting { key: "remoteapplicationprogram", page: Page::RemoteApp, section: "Program", label: "Program", help: "The alias (||name) or path on the server", option: Some("--app"), ..S },
-    Setting { key: "remoteapplicationcmdline", page: Page::RemoteApp, section: "Program", label: "Arguments", help: "Arguments for the program", option: Some("--app-args"), ..S },
-    Setting { key: "remoteapplicationname", page: Page::RemoteApp, section: "Program", label: "Name", help: "Shown while it starts", ..S },
-    Setting { key: "remoteapplicationfile", page: Page::RemoteApp, section: "Program", label: "File to open", help: "A file the program opens", advanced: true, ..S },
-    Setting { key: "remoteapplicationexpandcmdline", page: Page::RemoteApp, section: "Program", label: "Expand variables in the arguments on the server", help: "Expand %VARIABLES% in the arguments on the remote computer", default: ON, advanced: true, ..BASE },
-    Setting { key: "remoteapplicationexpandworkingdir", page: Page::RemoteApp, section: "Program", label: "Expand variables in the working folder on the server", help: "Expand %VARIABLES% in the working folder on the remote computer", default: ON, advanced: true, ..BASE },
-    Setting { key: "remoteapplicationguid", page: Page::RemoteApp, section: "Program", label: "Program ID", help: "The published program's ID", advanced: true, ..S },
+    Setting { key: "remoteapplicationprogram", page: Page::RemoteApp, section: "Program", label: "Program", help: "The alias (||name) or path on the server", option: Some("--app"), needs: &[Need::On("remoteapplicationmode")], ..S },
+    Setting { key: "remoteapplicationcmdline", page: Page::RemoteApp, section: "Program", label: "Arguments", help: "Arguments for the program", option: Some("--app-args"), needs: &[Need::On("remoteapplicationmode")], ..S },
+    Setting { key: "remoteapplicationname", page: Page::RemoteApp, section: "Program", label: "Name", help: "Shown while it starts", needs: &[Need::On("remoteapplicationmode")], ..S },
+    Setting { key: "remoteapplicationfile", page: Page::RemoteApp, section: "Program", label: "File to open", help: "A file the program opens", advanced: true, needs: &[Need::On("remoteapplicationmode")], ..S },
+    Setting { key: "remoteapplicationexpandcmdline", page: Page::RemoteApp, section: "Program", label: "Expand variables in the arguments on the server", help: "Expand %VARIABLES% in the arguments on the remote computer", default: ON, advanced: true, needs: &[Need::On("remoteapplicationmode")], ..BASE },
+    Setting { key: "remoteapplicationexpandworkingdir", page: Page::RemoteApp, section: "Program", label: "Expand variables in the working folder on the server", help: "Expand %VARIABLES% in the working folder on the remote computer", default: ON, advanced: true, needs: &[Need::On("remoteapplicationmode")], ..BASE },
+    Setting { key: "remoteapplicationguid", page: Page::RemoteApp, section: "Program", label: "Program ID", help: "The published program's ID", advanced: true, needs: &[Need::On("remoteapplicationmode")], ..S },
     Setting { key: "remoteapplicationicon", page: Page::RemoteApp, section: "Program", label: "Icon", help: "", widget: Widget::Hidden, applies: Applies::Ignored("window icons come from the server"), ..S },
     Setting { key: "remoteapplicationfileextensions", page: Page::RemoteApp, section: "Program", label: "File types", help: "", widget: Widget::Hidden, applies: Applies::Ignored("RD Web feeds aren't supported yet"), ..S },
-    Setting { key: "disableremoteappcapscheck", page: Page::RemoteApp, section: "Program", label: "Skip the RemoteApp capability check", help: "Start the program even if the computer doesn't report RemoteApp support", advanced: true, ..BASE },
-    Setting { key: "remoteappmousemoveinject", page: Page::RemoteApp, section: "Program", label: "Inject mouse moves", help: "Send pointer moves to RemoteApp windows as input", applies: Applies::Ignored("not in FreeRDP"), advanced: true, ..BASE },
+    Setting { key: "disableremoteappcapscheck", page: Page::RemoteApp, section: "Program", label: "Skip the RemoteApp capability check", help: "Start the program even if the computer doesn't report RemoteApp support", advanced: true, needs: &[Need::On("remoteapplicationmode")], ..BASE },
+    Setting { key: "remoteappmousemoveinject", page: Page::RemoteApp, section: "Program", label: "Inject mouse moves", help: "Send pointer moves to RemoteApp windows as input", applies: Applies::Ignored("not in FreeRDP"), advanced: true, needs: &[Need::On("remoteapplicationmode")], ..BASE },
     Setting { key: "workspace id", page: Page::RemoteApp, section: "Program", label: "Workspace", help: "", widget: Widget::Hidden, applies: Applies::Ignored("RD Web feeds aren't supported yet"), ..S },
     // Security.
     Setting { key: "enablecredsspsupport", page: Page::Security, section: "Sign-in", label: "Network Level Authentication (CredSSP)", help: "Sign in before the session starts (Network Level Authentication)", default: ON, trust: Trust::Trusted, advanced: true, ..BASE },
@@ -390,9 +447,9 @@ pub const SETTINGS: &[Setting] = &[
     Setting { key: "rustytsc rdp security", page: Page::Security, section: "Protocols", label: "Standard RDP security (legacy)", help: "Old RDP encryption; weak, for very old computers only", default: ON, applies: Applies::FreeRdp("RdpSecurity"), trust: Trust::Trusted, advanced: true, ..BASE },
     Setting { key: "rustytsc extended nla", page: Page::Security, section: "Protocols", label: "Extended NLA", help: "NLA where the computer says early whether you may sign in (HYBRID_EX)", default: ON, applies: Applies::FreeRdp("ExtSecurity"), trust: Trust::Trusted, advanced: true, ..BASE },
     Setting { key: "rustytsc rdstls", page: Page::Security, section: "Protocols", label: "RDSTLS", help: "Sign in with credentials an RD Connection Broker provides", applies: Applies::FreeRdp("RdstlsSecurity"), trust: Trust::Trusted, advanced: true, ..BASE },
-    Setting { key: "rustytsc tls min version", page: Page::Security, section: "Protocols", label: "Oldest TLS version", help: "The oldest TLS version accepted", default: Default::Int(0x0303), widget: Widget::Choice(TLS_VERSION), applies: Applies::FreeRdp("TLSMinVersion"), trust: Trust::Trusted, advanced: true, ..BASE },
-    Setting { key: "rustytsc tls max version", page: Page::Security, section: "Protocols", label: "Newest TLS version", help: "The newest TLS version offered", widget: Widget::Choice(TLS_MAX), applies: Applies::FreeRdp("TLSMaxVersion"), trust: Trust::Trusted, advanced: true, ..BASE },
-    Setting { key: "rustytsc tls security level", page: Page::Security, section: "Protocols", label: "TLS security level", help: "OpenSSL's: 0 allows anything, higher refuses weaker keys and ciphers", default: Default::Int(2), widget: Widget::Number { min: 0, max: 5, unit: "" }, applies: Applies::FreeRdp("TlsSecLevel"), trust: Trust::Trusted, advanced: true, ..BASE },
+    Setting { key: "rustytsc tls min version", page: Page::Security, section: "Protocols", label: "Oldest TLS version", help: "The oldest TLS version accepted", default: Default::Int(0x0303), widget: Widget::Choice(TLS_VERSION), applies: Applies::FreeRdp("TLSMinVersion"), trust: Trust::Trusted, advanced: true, needs: &[Need::On("rustytsc tls")], ..BASE },
+    Setting { key: "rustytsc tls max version", page: Page::Security, section: "Protocols", label: "Newest TLS version", help: "The newest TLS version offered", widget: Widget::Choice(TLS_MAX), applies: Applies::FreeRdp("TLSMaxVersion"), trust: Trust::Trusted, advanced: true, needs: &[Need::On("rustytsc tls")], ..BASE },
+    Setting { key: "rustytsc tls security level", page: Page::Security, section: "Protocols", label: "TLS security level", help: "OpenSSL's: 0 allows anything, higher refuses weaker keys and ciphers", default: Default::Int(2), widget: Widget::Number { min: 0, max: 5, unit: "" }, applies: Applies::FreeRdp("TlsSecLevel"), trust: Trust::Trusted, advanced: true, needs: &[Need::On("rustytsc tls")], ..BASE },
     Setting { key: "signature", page: Page::Security, section: "Signature", label: "Signature", help: "", widget: Widget::Hidden, applies: Applies::Rustytsc, ..S },
     Setting { key: "signscope", page: Page::Security, section: "Signature", label: "Signed keys", help: "", widget: Widget::Hidden, applies: Applies::Rustytsc, ..S },
     // Network.
@@ -400,29 +457,29 @@ pub const SETTINGS: &[Setting] = &[
     Setting { key: "rustytsc connect timeout", page: Page::Network, section: "Transport", label: "Connect timeout", help: "How long to wait for the computer to answer", default: Default::Int(15000), widget: Widget::Number { min: 1000, max: 300_000, unit: "ms" }, applies: Applies::FreeRdp("TcpConnectTimeout"), advanced: true, ..BASE },
     Setting { key: "rustytsc ack timeout", page: Page::Network, section: "Transport", label: "Acknowledgement timeout", help: "How long unacknowledged data may wait before the connection counts as lost", default: Default::Int(9000), widget: Widget::Number { min: 1000, max: 300_000, unit: "ms" }, applies: Applies::FreeRdp("TcpAckTimeout"), advanced: true, ..BASE },
     Setting { key: "rustytsc keepalive", page: Page::Network, section: "Transport", label: "TCP keepalive", help: "Check that an idle connection is still there", default: ON, applies: Applies::FreeRdp("TcpKeepAlive"), advanced: true, ..BASE },
-    Setting { key: "rustytsc keepalive delay", page: Page::Network, section: "Transport", label: "Keepalive delay", help: "Idle time before the first check", default: Default::Int(5), widget: Widget::Number { min: 1, max: 3600, unit: "s" }, applies: Applies::FreeRdp("TcpKeepAliveDelay"), advanced: true, ..BASE },
-    Setting { key: "rustytsc keepalive interval", page: Page::Network, section: "Transport", label: "Keepalive interval", help: "Time between checks", default: Default::Int(2), widget: Widget::Number { min: 1, max: 3600, unit: "s" }, applies: Applies::FreeRdp("TcpKeepAliveInterval"), advanced: true, ..BASE },
-    Setting { key: "rustytsc keepalive retries", page: Page::Network, section: "Transport", label: "Keepalive retries", help: "Failed checks before the connection counts as lost", default: Default::Int(3), widget: Widget::Number { min: 1, max: 100, unit: "" }, applies: Applies::FreeRdp("TcpKeepAliveRetries"), advanced: true, ..BASE },
+    Setting { key: "rustytsc keepalive delay", page: Page::Network, section: "Transport", label: "Keepalive delay", help: "Idle time before the first check", default: Default::Int(5), widget: Widget::Number { min: 1, max: 3600, unit: "s" }, applies: Applies::FreeRdp("TcpKeepAliveDelay"), advanced: true, needs: &[Need::On("rustytsc keepalive")], ..BASE },
+    Setting { key: "rustytsc keepalive interval", page: Page::Network, section: "Transport", label: "Keepalive interval", help: "Time between checks", default: Default::Int(2), widget: Widget::Number { min: 1, max: 3600, unit: "s" }, applies: Applies::FreeRdp("TcpKeepAliveInterval"), advanced: true, needs: &[Need::On("rustytsc keepalive")], ..BASE },
+    Setting { key: "rustytsc keepalive retries", page: Page::Network, section: "Transport", label: "Keepalive retries", help: "Failed checks before the connection counts as lost", default: Default::Int(3), widget: Widget::Number { min: 1, max: 100, unit: "" }, applies: Applies::FreeRdp("TcpKeepAliveRetries"), advanced: true, needs: &[Need::On("rustytsc keepalive")], ..BASE },
     Setting { key: "rustytsc proxy type", page: Page::Network, section: "Proxy", label: "Proxy", help: "Connect through an HTTP or SOCKS proxy", widget: Widget::Choice(PROXY), applies: Applies::FreeRdp("ProxyType"), trust: Trust::Trusted, advanced: true, ..BASE },
-    Setting { key: "rustytsc proxy host", page: Page::Network, section: "Proxy", label: "Proxy server", help: "The proxy's name or address", applies: Applies::FreeRdp("ProxyHostname"), trust: Trust::Trusted, advanced: true, ..S },
-    Setting { key: "rustytsc proxy port", page: Page::Network, section: "Proxy", label: "Proxy port", help: "The proxy's port", widget: Widget::Number { min: 0, max: 65535, unit: "" }, applies: Applies::FreeRdp("ProxyPort"), trust: Trust::Trusted, advanced: true, ..BASE },
-    Setting { key: "rustytsc proxy user", page: Page::Network, section: "Proxy", label: "Proxy user name", help: "The user name for the proxy, if it asks for one", applies: Applies::FreeRdp("ProxyUsername"), trust: Trust::Trusted, advanced: true, ..S },
+    Setting { key: "rustytsc proxy host", page: Page::Network, section: "Proxy", label: "Proxy server", help: "The proxy's name or address", applies: Applies::FreeRdp("ProxyHostname"), trust: Trust::Trusted, advanced: true, needs: &[Need::Not("rustytsc proxy type", &[0])], ..S },
+    Setting { key: "rustytsc proxy port", page: Page::Network, section: "Proxy", label: "Proxy port", help: "The proxy's port", widget: Widget::Number { min: 0, max: 65535, unit: "" }, applies: Applies::FreeRdp("ProxyPort"), trust: Trust::Trusted, advanced: true, needs: &[Need::Not("rustytsc proxy type", &[0])], ..BASE },
+    Setting { key: "rustytsc proxy user", page: Page::Network, section: "Proxy", label: "Proxy user name", help: "The user name for the proxy, if it asks for one", applies: Applies::FreeRdp("ProxyUsername"), trust: Trust::Trusted, advanced: true, needs: &[Need::Not("rustytsc proxy type", &[0])], ..S },
     Setting { key: "rustytsc client name", page: Page::Network, section: "Identity", label: "Client name", help: "How the server names this computer (15 characters at most); empty for its host name", applies: Applies::FreeRdp("ClientHostname"), advanced: true, ..S },
     // Graphics.
     Setting { key: "rustytsc renderer", page: Page::Codecs, section: "Drawing", label: "Renderer", help: "Draw with the GPU, or on the CPU", default: Default::Str("gpu"), widget: Widget::Words(RENDERER), option: Some("--renderer"), applies: Applies::Rustytsc, advanced: true, ..S },
-    Setting { key: "rustytsc decoder", page: Page::Codecs, section: "Drawing", label: "H.264 decoder", help: "Decode H.264 video on the GPU or the CPU", default: Default::Str("auto"), widget: Widget::Words(DECODER), option: Some("--decoder"), applies: Applies::Rustytsc, advanced: true, ..S },
+    Setting { key: "rustytsc decoder", page: Page::Codecs, section: "Drawing", label: "H.264 decoder", help: "Decode H.264 video on the GPU or the CPU", default: Default::Str("auto"), widget: Widget::Words(DECODER), option: Some("--decoder"), applies: Applies::Rustytsc, advanced: true, needs: &[Need::On("rustytsc graphics pipeline"), Need::On("rustytsc h264")], ..S },
     Setting { key: "rustytsc graphics pipeline", page: Page::Codecs, section: "Codecs", label: "Graphics pipeline (GFX)", help: "Needed for H.264 and the other modern codecs", default: ON, applies: Applies::FreeRdp("SupportGraphicsPipeline"), advanced: true, ..BASE },
-    Setting { key: "rustytsc h264", page: Page::Codecs, section: "Codecs", label: "H.264 (AVC420)", help: "Accept H.264 video from the graphics pipeline", default: ON, applies: Applies::FreeRdp("GfxH264"), advanced: true, ..BASE },
-    Setting { key: "rustytsc avc444", page: Page::Codecs, section: "Codecs", label: "Full colour H.264 (AVC444)", help: "H.264 with full colour detail, sharper text", default: ON, applies: Applies::FreeRdp("GfxAVC444"), advanced: true, ..BASE },
-    Setting { key: "rustytsc avc444v2", page: Page::Codecs, section: "Codecs", label: "AVC444 version 2", help: "The newer form of full-colour H.264", default: ON, applies: Applies::FreeRdp("GfxAVC444v2"), advanced: true, ..BASE },
-    Setting { key: "rustytsc progressive", page: Page::Codecs, section: "Codecs", label: "Progressive (RemoteFX)", help: "Pictures that sharpen as they arrive", default: ON, applies: Applies::FreeRdp("GfxProgressive"), advanced: true, ..BASE },
-    Setting { key: "rustytsc progressive v2", page: Page::Codecs, section: "Codecs", label: "Progressive version 2", help: "The newer form of progressive pictures", default: ON, applies: Applies::FreeRdp("GfxProgressiveV2"), advanced: true, ..BASE },
+    Setting { key: "rustytsc h264", page: Page::Codecs, section: "Codecs", label: "H.264 (AVC420)", help: "Accept H.264 video from the graphics pipeline", default: ON, applies: Applies::FreeRdp("GfxH264"), advanced: true, needs: &[Need::On("rustytsc graphics pipeline")], ..BASE },
+    Setting { key: "rustytsc avc444", page: Page::Codecs, section: "Codecs", label: "Full colour H.264 (AVC444)", help: "H.264 with full colour detail, sharper text", default: ON, applies: Applies::FreeRdp("GfxAVC444"), advanced: true, needs: &[Need::On("rustytsc graphics pipeline"), Need::On("rustytsc h264")], ..BASE },
+    Setting { key: "rustytsc avc444v2", page: Page::Codecs, section: "Codecs", label: "AVC444 version 2", help: "The newer form of full-colour H.264", default: ON, applies: Applies::FreeRdp("GfxAVC444v2"), advanced: true, needs: &[Need::On("rustytsc graphics pipeline"), Need::On("rustytsc h264"), Need::On("rustytsc avc444")], ..BASE },
+    Setting { key: "rustytsc progressive", page: Page::Codecs, section: "Codecs", label: "Progressive (RemoteFX)", help: "Pictures that sharpen as they arrive", default: ON, applies: Applies::FreeRdp("GfxProgressive"), advanced: true, needs: &[Need::On("rustytsc graphics pipeline")], ..BASE },
+    Setting { key: "rustytsc progressive v2", page: Page::Codecs, section: "Codecs", label: "Progressive version 2", help: "The newer form of progressive pictures", default: ON, applies: Applies::FreeRdp("GfxProgressiveV2"), advanced: true, needs: &[Need::On("rustytsc graphics pipeline"), Need::On("rustytsc progressive")], ..BASE },
     Setting { key: "rustytsc remotefx", page: Page::Codecs, section: "Codecs", label: "RemoteFX", help: "The RemoteFX codec", default: ON, applies: Applies::FreeRdp("RemoteFxCodec"), advanced: true, ..BASE },
     Setting { key: "rustytsc planar", page: Page::Codecs, section: "Codecs", label: "Planar", help: "A lossless codec for pictures with few colours", default: ON, applies: Applies::FreeRdp("GfxPlanar"), advanced: true, ..BASE },
-    Setting { key: "rustytsc nscodec", page: Page::Codecs, section: "Codecs", label: "NSCodec (without GFX)", help: "An older codec, used without the graphics pipeline", applies: Applies::FreeRdp("NSCodec"), advanced: true, ..BASE },
-    Setting { key: "rustytsc small cache", page: Page::Codecs, section: "Codecs", label: "Small GFX cache", help: "A smaller picture cache for computers short of memory", default: ON, applies: Applies::FreeRdp("GfxSmallCache"), advanced: true, ..BASE },
-    Setting { key: "rustytsc thin client", page: Page::Codecs, section: "Codecs", label: "Thin client mode", help: "Ask the server to spare this computer's CPU", applies: Applies::FreeRdp("GfxThinClient"), advanced: true, ..BASE },
-    Setting { key: "rustytsc frame acknowledge", page: Page::Codecs, section: "Codecs", label: "Frames in flight", help: "How many frames the server may send ahead of what is shown; 0 for no limit", default: Default::Int(2), widget: Widget::Number { min: 0, max: 30, unit: "" }, applies: Applies::FreeRdp("FrameAcknowledge"), advanced: true, ..BASE },
+    Setting { key: "rustytsc nscodec", page: Page::Codecs, section: "Codecs", label: "NSCodec (without GFX)", help: "An older codec, used without the graphics pipeline", applies: Applies::FreeRdp("NSCodec"), advanced: true, needs: &[Need::Off("rustytsc graphics pipeline")], ..BASE },
+    Setting { key: "rustytsc small cache", page: Page::Codecs, section: "Codecs", label: "Small GFX cache", help: "A smaller picture cache for computers short of memory", default: ON, applies: Applies::FreeRdp("GfxSmallCache"), advanced: true, needs: &[Need::On("rustytsc graphics pipeline")], ..BASE },
+    Setting { key: "rustytsc thin client", page: Page::Codecs, section: "Codecs", label: "Thin client mode", help: "Ask the server to spare this computer's CPU", applies: Applies::FreeRdp("GfxThinClient"), advanced: true, needs: &[Need::On("rustytsc graphics pipeline")], ..BASE },
+    Setting { key: "rustytsc frame acknowledge", page: Page::Codecs, section: "Codecs", label: "Frames in flight", help: "How many frames the server may send ahead of what is shown; 0 for no limit", default: Default::Int(2), widget: Widget::Number { min: 0, max: 30, unit: "" }, applies: Applies::FreeRdp("FrameAcknowledge"), advanced: true, needs: &[Need::On("rustytsc graphics pipeline")], ..BASE },
     Setting { key: "rustytsc suppress output", page: Page::Codecs, section: "Codecs", label: "Pause drawing while minimized", help: "Tell the computer to stop drawing while the window is minimized", default: ON, applies: Applies::FreeRdp("SuppressOutput"), advanced: true, ..BASE },
     // Diagnostics.
     Setting { key: "rustytsc debug", page: Page::Diagnostics, section: "Logging", label: "Debug topics", help: "clip, audio, stats, window, frames, rail, comma-separated", option: Some("--debug"), applies: Applies::Rustytsc, trust: Trust::Trusted, advanced: true, ..S },
@@ -482,6 +539,50 @@ mod tests {
     fn every_shown_setting_has_help() {
         let missing: Vec<&str> = SETTINGS.iter().filter(|s| s.widget != Widget::Hidden && s.help.trim().is_empty()).map(|s| s.key).collect();
         assert!(missing.is_empty(), "no help: {missing:?}");
+    }
+
+    /// What a setting needs is another number setting, and a choice it names exists.
+    #[test]
+    fn needs_name_real_settings_and_values() {
+        fn check(s: &Setting, n: &Need) {
+            let (k, vs): (&str, &[i64]) = match *n {
+                Need::On(k) | Need::Off(k) => (k, &[]),
+                Need::Is(k, vs) | Need::Not(k, vs) => (k, vs),
+                Need::Any(ns) => {
+                    ns.iter().for_each(|n| check(s, n));
+                    return;
+                }
+            };
+            assert_ne!(k, s.key, "{} needs itself", s.key);
+            let t = find(k).unwrap_or_else(|| panic!("{} needs {k}, which isn't in the catalog", s.key));
+            assert_eq!(t.ty, Int, "{} needs {k}, which isn't a number", s.key);
+            if let Widget::Choice(opts) = t.widget {
+                for v in vs {
+                    assert!(opts.iter().any(|(o, _)| o == v), "{} needs {k} = {v}, not one of its choices", s.key);
+                }
+            }
+        }
+        for s in SETTINGS {
+            s.needs.iter().for_each(|n| check(s, n));
+        }
+    }
+
+    #[test]
+    fn needs_follow_the_file_and_defaults() {
+        let get = |k: &str| find(k).unwrap();
+        let f = RdpFile::parse_str("");
+        // Defaults: no proxy, windowed (screen mode 2 is full screen; the default is 2).
+        assert!(!get("rustytsc proxy host").needs_met(&f));
+        assert!(get("dynamic resolution").needs_met(&f));
+        let f = RdpFile::parse_str("rustytsc proxy type:i:1\nsmart sizing:i:1\nspan monitors:i:1\n");
+        assert!(get("rustytsc proxy host").needs_met(&f));
+        assert!(!get("dynamic resolution").needs_met(&f));
+        assert!(!get("use multimon").needs_met(&f));
+        assert!(get("selectedmonitors").needs_met(&f));
+        let f = RdpFile::parse_str("screen mode id:i:1\ndisplayconnectionbar:i:0\n");
+        assert!(!get("displayconnectionbar").needs_met(&f));
+        assert!(!get("pinconnectionbar").needs_met(&f));
+        assert_eq!(get("rustytsc proxy host").needs[0].describe(), "Proxy isn't No proxy");
     }
 
     #[test]
