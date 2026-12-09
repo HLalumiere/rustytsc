@@ -1287,3 +1287,16 @@ no_connect = true
 args = []
 steps = "The compact dialog opens. Its bottom line ends with five small logos, in the text's colour: X, Bluesky, Reddit, Hacker News, Mastodon; hovering one says \"Share rustytsc on …\". Click X: your browser opens a new post with the project's text and link (don't post it; sign in only if you want to). Do the same for Bluesky, Reddit and Hacker News (each may ask you to sign in first). Click Mastodon: a small box asks for your server; type it (e.g. mastodon.social) and press Share: your server's share page opens with the text and link. Click Mastodon again: your server is filled in. Switch ☰ › Appearance to Light and Dark: the logos follow. Click Connections…: the manager's bottom line has the same logos. Close the manager, then the dialog."
 pass = "Each logo shows and opens its network's share page with the text and link; Mastodon asks for and remembers the server; the logos follow the appearance; the manager has them too."
+
+[[case]]
+id = "U12"
+area = "launcher"
+title = "Export the directory with a password, and import it back"
+group = "export"
+requires = ["launcher"]
+launcher = true
+no_connect = true
+args = []
+env = { XDG_DATA_HOME = "local/livetest/directory-data" }
+steps = "The compact dialog opens on an empty throwaway directory. Click Connections…: the manager says there are no connections yet. Click New Connection (create the directory if asked), name it U12, type any computer name, and in the editor type a password (e.g. test), then Save. Select U12 › right-click › Export with a Password…: the box says U12 (1 connection) and its saved password go into the file; type a password twice (e.g. export), Next, save as U12.rtd in your home folder. Also ☰ › Export Directory… with the same password, saved as All.rtd. Right-click U12 › Delete…, Delete. ☰ › Import Files…, pick U12.rtd: type a wrong password first (it says so and asks again), then the right one: a group U12 appears with the U12 connection inside; Edit it: its password row says a password is saved. Close the editor and the manager, then the dialog."
+pass = "Both exports are written; a wrong password is refused and the right one imports the group, with the connection and its saved password."
