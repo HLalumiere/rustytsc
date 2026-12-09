@@ -31,6 +31,8 @@ struct Running {
     dialog: Option<Weak<Dialog>>,
     connected: bool,
     cancelled: bool,
+    /// Ended by the launcher (Disconnect in the manager): nothing to report.
+    stopped: bool,
     ended: Option<(bool, String)>,
     /// Its open questions, closed if it goes away.
     dialogs: Vec<adw::AlertDialog>,
@@ -162,6 +164,7 @@ impl Launcher {
                 dialog,
                 connected: false,
                 cancelled: false,
+                stopped: false,
                 ended: None,
                 dialogs: Vec::new(),
                 provided: Vec::new(),
@@ -321,7 +324,8 @@ impl Launcher {
 
     /// End session `id` (as closing its window does).
     pub fn disconnect(&self, id: u32) {
-        if let Some(r) = self.sessions.borrow().get(&id) {
+        if let Some(r) = self.sessions.borrow_mut().get_mut(&id) {
+            r.stopped = true;
             // SAFETY: a signal to our own child, which GLib hasn't reaped yet (it is
             // still in the table).
             unsafe { libc::kill(r.pid as i32, libc::SIGTERM) };
@@ -657,7 +661,7 @@ impl Launcher {
         }
         let code = libc::WIFEXITED(status).then(|| libc::WEXITSTATUS(status));
         eprintln!("session {id}: exited ({})", code.map_or_else(|| format!("signal {}", libc::WTERMSIG(status)), |c| format!("status {c}")));
-        let message = match (&r.ended, r.cancelled) {
+        let message = match (&r.ended, r.cancelled || r.stopped) {
             (_, true) => None,
             (Some((_, m)), _) if !m.is_empty() => Some(m.clone()),
             (Some(_), _) => None,
