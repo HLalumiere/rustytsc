@@ -115,6 +115,7 @@ impl Manager {
         let menu = gio::Menu::new();
         menu.append(Some("_Import .rdp Files…"), Some("win.import"));
         menu.append(Some("Import a _Folder…"), Some("win.import-folder"));
+        menu.append(Some("Directory _Defaults…"), Some("win.defaults"));
         menu.append(Some("New Connection _Dialog"), Some("win.dialog"));
         menu.append_submenu(Some("A_ppearance"), &crate::appearance::menu());
         let menu_button = gtk::MenuButton::builder().icon_name("open-menu-symbolic").menu_model(&menu).tooltip_text("Menu").build();
@@ -127,6 +128,15 @@ impl Manager {
         self.action("dialog", |m| {
             if let Some(l) = m.launcher() {
                 l.open(&crate::args::Action::Dialog(None), &[]);
+            }
+        });
+        self.action("defaults", |m| {
+            if let Some(l) = m.launcher() {
+                let root = l.store().as_ref().map(|s| s.dir.root);
+                match root {
+                    Some(r) => l.edit_node(r),
+                    None => m.toast("There is no directory yet: add a connection first."),
+                }
             }
         });
         self.action("connect", |m| m.connect_selected());
@@ -394,6 +404,11 @@ impl Manager {
         self.rebuilding.set(false);
         self.left.set_visible_child_name(if empty && query.is_empty() { "empty" } else { "tree" });
         self.show_details();
+    }
+
+    /// Select entry `id` (opening its groups).
+    pub fn show_node(&self, id: NodeId) {
+        self.select(Some(id));
     }
 
     /// The selected entry.

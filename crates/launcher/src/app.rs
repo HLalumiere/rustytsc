@@ -246,6 +246,56 @@ impl Launcher {
         self.dialogs.borrow_mut().push(d);
     }
 
+    /// Add `file` as a connection at the top of the directory (opened, or created, first),
+    /// named after its computer, then show it in the manager.
+    pub fn add_to_directory(self: &Rc<Self>, file: rdpfile::RdpFile) {
+        if self.directory.borrow().is_none() {
+            let me = self.me.clone();
+            let then = move |ok: bool| {
+                if let (true, Some(l)) = (ok, me.upgrade()) {
+                    l.add_to_directory(file);
+                }
+            };
+            if directory::default_path().exists() {
+                self.open_directory(None, Box::new(then));
+            } else {
+                self.create_directory(then);
+            }
+            return;
+        }
+        let added = {
+            let mut store = self.directory.borrow_mut();
+            let Some(s) = store.as_mut() else { return };
+            let stem = file.get_str("full address").unwrap_or("Connection").replace('/', "∕");
+            let root = s.dir.root;
+            let taken = |d: &directory::Directory, n: &str| d.children(root).iter().any(|c| c.name.eq_ignore_ascii_case(n));
+            let name = (1..).map(|i| if i == 1 { stem.clone() } else { format!("{stem} ({i})") }).find(|n| !taken(&s.dir, n)).unwrap_or(stem);
+            s.dir.add(root, directory::Kind::Connection, &name).inspect(|&id| {
+                let (settings, account) = directory::import::from_rdp(&file);
+                if let Some(n) = s.dir.get_mut(id) {
+                    n.settings = settings;
+                    n.server = account;
+                }
+            })
+        };
+        match added {
+            Ok(id) => {
+                let me = self.me.clone();
+                self.save_directory(None, move |_| {
+                    if let Some(l) = me.upgrade() {
+                        l.show_manager();
+                        if let Some(m) = l.manager.borrow().clone() {
+                            m.reload();
+                            m.show_node(id);
+                            m.toast("Saved to the directory");
+                        }
+                    }
+                });
+            }
+            Err(e) => self.show_error(&format!("Couldn't add it to the directory: {e}"), None, None),
+        }
+    }
+
     /// Show the directory again in the manager, if open.
     pub fn refresh_manager(&self) {
         let m = self.manager.borrow().clone();

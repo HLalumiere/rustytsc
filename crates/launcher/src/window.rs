@@ -378,6 +378,8 @@ impl Dialog {
             menu.append(Some("_Open…"), Some("win.open"));
             menu.append(Some("_Save"), Some("win.save"));
             menu.append(Some("Save _As…"), Some("win.save-as"));
+            menu.append(Some("Save to _Directory"), Some("win.save-directory"));
+            menu.append(Some("Connection _Manager"), Some("win.manager"));
         } else {
             menu.append(Some("Save as ._rdp File…"), Some("win.save-as"));
         }
@@ -389,7 +391,7 @@ impl Dialog {
         header.pack_start(&icon);
         let menu_button = gtk::MenuButton::builder().icon_name("open-menu-symbolic").menu_model(&menu).tooltip_text("Connection settings").build();
         header.pack_end(&menu_button);
-        for (name, f) in [("open", Self::ask_open as fn(&Rc<Self>)), ("save", Self::save), ("save-as", Self::ask_save_as)] {
+        for (name, f) in [("open", Self::ask_open as fn(&Rc<Self>)), ("save", Self::save), ("save-as", Self::ask_save_as), ("save-directory", Self::save_to_directory), ("manager", Self::manager)] {
             let a = gio::SimpleAction::new(name, None);
             let me = Rc::downgrade(self);
             a.connect_activate(move |_, _| {
@@ -1308,6 +1310,24 @@ Only when {}", why.join(" and "));
             self.win.set_visible(false);
         }
         self.fill_recent();
+    }
+
+    /// Keep these settings as a connection in the directory, and show it in the manager.
+    fn save_to_directory(self: &Rc<Self>) {
+        let Some(l) = self.launcher.upgrade() else { return };
+        let file = self.doc.borrow().file.clone();
+        if model::computer(&file).is_none() {
+            self.toast("Enter the name of the remote computer.");
+            self.computer.grab_focus();
+            return;
+        }
+        l.add_to_directory(file);
+    }
+
+    fn manager(self: &Rc<Self>) {
+        if let Some(l) = self.launcher.upgrade() {
+            l.show_manager();
+        }
     }
 
     fn node_has_parent(&self, e: &Entry) -> bool {
