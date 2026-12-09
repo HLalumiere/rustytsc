@@ -60,6 +60,38 @@ fn confirm(question: &str) -> bool {
     std::io::BufReader::new(&tty).read_line(&mut line).is_ok() && matches!(line.trim(), "y" | "Y" | "yes" | "Yes")
 }
 
+/// Ask how to merge entries that are already there: `None` skips the file. With no
+/// terminal, both are kept.
+fn ask_conflict(file: &Path, clash: &[String]) -> Option<import::OnConflict> {
+    eprintln!("{} {} in {} {} already in the directory:", clash.len(), if clash.len() == 1 { "entry" } else { "entries" }, file.display(), if clash.len() == 1 { "is" } else { "are" });
+    for c in clash.iter().take(20) {
+        eprintln!("  {c}");
+    }
+    if clash.len() > 20 {
+        eprintln!("  … and {} more", clash.len() - 20);
+    }
+    if !interactive() {
+        eprintln!("Keeping both (nobody to ask: standard input isn't a terminal); the imported ones get a number.");
+        return Some(import::OnConflict::KeepBoth);
+    }
+    let Ok(tty) = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty") else { return Some(import::OnConflict::KeepBoth) };
+    loop {
+        let mut out = &tty;
+        let _ = write!(out, "[r]eplace them, [k]eep both (the imported ones get a number), or [s]kip this file? ");
+        let _ = out.flush();
+        let mut line = String::new();
+        if std::io::BufReader::new(&tty).read_line(&mut line).is_err() {
+            return None;
+        }
+        match line.trim() {
+            "r" | "R" => return Some(import::OnConflict::Replace),
+            "k" | "K" => return Some(import::OnConflict::KeepBoth),
+            "s" | "S" => return None,
+            _ => {}
+        }
+    }
+}
+
 /// Open the directory at `path`: by the keyring, else by a password typed here.
 pub fn open(path: &Path) -> Result<Store, String> {
     if !path.exists() {
@@ -199,18 +231,19 @@ pub fn import(paths: &[PathBuf], into: Option<&str>) -> ExitCode {
                 for k in skipped {
                     eprintln!("skipped: {k}");
                 }
-                (g, n)
+                Some((g, n))
             })
         } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("rtd")) {
             import_rtd(&mut s.dir, group, p)
         } else {
-            import::import_rdp(&mut s.dir, group, p, &consent).map(|c| (c, 1))
+            import::import_rdp(&mut s.dir, group, p, &consent).map(|c| Some((c, 1)))
         };
         match r {
-            Ok((id, n)) => {
+            Ok(Some((id, n))) => {
                 total += n;
                 println!("{} → {}", p.display(), s.dir.path(id));
             }
+            Ok(None) => println!("{}: skipped", p.display()),
             Err(e) => return fail(format!("{}: {e}", p.display())),
         }
     }
@@ -221,8 +254,8 @@ pub fn import(paths: &[PathBuf], into: Option<&str>) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Another directory (exported with a password) as a group.
-fn import_rtd(dir: &mut Directory, group: NodeId, p: &Path) -> Result<(NodeId, usize), Error> {
+/// Another directory (exported with a password), merged into `group`; `None` if skipped.
+fn import_rtd(dir: &mut Directory, group: NodeId, p: &Path) -> Result<Option<(NodeId, usize)>, Error> {
     let other = match Store::open(p, None, None) {
         Err(Error::NeedPassword) => {
             let pw = read_password(&format!("Password of {}: ", p.display())).ok_or(Error::NeedPassword)?;
@@ -230,9 +263,14 @@ fn import_rtd(dir: &mut Directory, group: NodeId, p: &Path) -> Result<(NodeId, u
         }
         other => other?,
     };
-    let n = other.dir.nodes().filter(|n| n.kind == Kind::Connection).count();
-    let name = p.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-    Ok((import::graft(dir, group, &other.dir, &name)?, n))
+    let clash = import::conflicts(dir, group, &other.dir);
+    let on = if clash.is_empty() { Some(import::OnConflict::KeepBoth) } else { ask_conflict(p, &clash) };
+    let Some(on) = on else { return Ok(None) };
+    let m = import::merge(dir, group, &other.dir, on)?;
+    if m.replaced + m.renamed > 0 {
+        println!("{} replaced, {} kept beside", m.replaced, m.renamed);
+    }
+    Ok(Some((group, m.connections)))
 }
 
 /// `--directory-password`: set or change it; an empty one removes it (if the keyring

@@ -855,6 +855,42 @@ impl Manager {
                     }
                 }
             }
+            // Each file merges into the directory: entries already there are replaced or
+            // kept beside, as the user says (asked once per file that has any).
+            let mut merging: Vec<(std::path::PathBuf, directory::Directory, directory::import::OnConflict)> = Vec::new();
+            for (p, other) in opened {
+                let (Some(l), Some(parent)) = (m.launcher(), m.target_group()) else { return };
+                let clash = l.store().as_ref().map(|s| directory::import::conflicts(&s.dir, parent, &other)).unwrap_or_default();
+                if clash.is_empty() {
+                    // Nothing taken now; another file of this import may still clash: keep both.
+                    merging.push((p, other, directory::import::OnConflict::KeepBoth));
+                    continue;
+                }
+                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let mut list: Vec<String> = clash.iter().take(8).map(|c| format!("• {c}")).collect();
+                if clash.len() > 8 {
+                    list.push(format!("… and {} more", clash.len() - 8));
+                }
+                let body = format!(
+                    "{} {} in {name} {} already in your directory:\n{}\n\nReplace them with the imported ones, or keep both (the imported ones get a number)?",
+                    clash.len(),
+                    if clash.len() == 1 { "entry" } else { "entries" },
+                    if clash.len() == 1 { "is" } else { "are" },
+                    list.join("\n")
+                );
+                let d = adw::AlertDialog::new(Some("Some entries are already there"), Some(&body));
+                d.set_body_use_markup(false);
+                d.add_responses(&[("cancel", "_Don't Import"), ("keep", "_Keep Both"), ("replace", "_Replace")]);
+                d.set_response_appearance("replace", adw::ResponseAppearance::Destructive);
+                d.set_default_response(Some("keep"));
+                d.set_close_response("cancel");
+                let on = match d.choose_future(Some(&m.win)).await.as_str() {
+                    "replace" => directory::import::OnConflict::Replace,
+                    "keep" => directory::import::OnConflict::KeepBoth,
+                    _ => continue,
+                };
+                merging.push((p, other, on));
+            }
             // Every file that will come in, then a question for each untrusted one that
             // asks for something.
             let mut files = Vec::new();
@@ -896,13 +932,14 @@ impl Manager {
             let mut count = 0;
             let mut errors = Vec::new();
             let mut last = None;
+            let (mut replaced, mut renamed) = (0, 0);
             if let Some(s) = l.store_mut().as_mut() {
-                for (p, other) in &opened {
-                    let name = p.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-                    match directory::import::graft(&mut s.dir, parent, other, &name) {
-                        Ok(g) => {
-                            count += other.nodes().filter(|n| n.kind == Kind::Connection).count();
-                            last = Some(g);
+                for (p, other, on) in &merging {
+                    match directory::import::merge(&mut s.dir, parent, other, *on) {
+                        Ok(r) => {
+                            count += r.connections;
+                            replaced += r.replaced;
+                            renamed += r.renamed;
                         }
                         Err(e) => errors.push(format!("{}: {e}", p.display())),
                     }
@@ -928,7 +965,18 @@ impl Manager {
                 if let Some(m) = me2.upgrade() {
                     m.reload();
                     m.select(last);
-                    m.toast(&format!("{count} connection{} imported{}", if count == 1 { "" } else { "s" }, if skipped == 0 { String::new() } else { format!(", {skipped} skipped") }));
+                    let mut how = Vec::new();
+                    if replaced > 0 {
+                        how.push(format!("{replaced} replaced"));
+                    }
+                    if renamed > 0 {
+                        how.push(format!("{renamed} kept beside"));
+                    }
+                    if skipped > 0 {
+                        how.push(format!("{skipped} skipped"));
+                    }
+                    let how = if how.is_empty() { String::new() } else { format!(" ({})", how.join(", ")) };
+                    m.toast(&format!("{count} connection{} imported{how}", if count == 1 { "" } else { "s" }));
                 }
             });
         });
