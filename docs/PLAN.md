@@ -11,7 +11,7 @@ Decisions already made:
 ## Architecture
 
 ### Process model (same as mstsc)
-- `rustytsc` launcher: parses the command line, shows the GTK4 dialog, then starts one **session process per connection**. A crash in one session doesn't affect the others, and each session gets its own clean `wl_display`.
+- `rustytsc` launcher: parses the command line, shows the GTK4 dialog, then starts one **session process per connection**. (Approved 2026-12-08: it becomes one app instance with a connection manager and tabs, each connection still its own process; see "The app" below.) A crash in one session doesn't affect the others, and each session gets its own clean `wl_display`.
 - `rustytsc-session`: connects, renders and handles input. It talks to the launcher over a small IPC socket for credential and cert prompts. The prompts appear in GTK, but the session itself has no GTK dependency. Started alone, it asks in the terminal instead. (Built 2026-12-08: crate `promptproto`; the launcher hands each session one end of a socket pair as `--prompt-fd=N`, the lowest descriptor free in the launcher, so descriptors the launcher itself was handed pass through to the session.)
 
 ### Cargo workspace layout
@@ -92,6 +92,214 @@ Verification: a 5-minute music clip and system sounds with no audible crackle on
 - `rdpfile` has a full key table (type `s`/`i`/`b`) and keeps unknown keys and their order when round-tripping. Its typed `RdpConfig` is applied to `rdpSettings` through `freerdp`.
 - CLI mirrors mstsc: `rustytsc [file.rdp] [/v:host[:port]] [/g:gw] [/admin] [/f] [/w: /h:] [/public] [/span] [/multimon] [/l] [/edit file] [/prompt] [/remoteGuard] [/restrictedAdmin]`. `/l` lists monitors with the IDs `selectedmonitors` uses.
 - Desktop integration: `.desktop` file plus the `application/x-rdp` MIME association, so double-clicking a file connects.
+
+## The app: settings catalog, connections directory, manager and tabs (approved 2026-12-08)
+Agreed with the user: one rustytsc app instance (single instance over D-Bus) for the dialog, the manager and every tab, with each connection still its own `rustytsc-session` process; settings inherited down the directory tree with per-setting overrides; the directory opened by a key in the desktop keyring, a master password optional; passwords kept in the directory. Defaults the user accepted: start in the plain dialog (remember the last mode); files open in a tab while the manager is open; single-monitor full screen stays in the tab; imports of `.rdp` files and folders first; AES-256-GCM (OpenSSL) and Argon2id (`argon2` crate).
+
+### 1. Process model
+
+```
+rustytsc  (one per user session; GApplication, unique D-Bus name)
+ ├─ plain dialog window   (mstsc's dialog, as built)
+ ├─ manager window        (tree on the left, tabs on the right)
+ ├─ the directory         (decrypted in this process only, in Zeroizing memory)
+ └─ for each connection:
+      rustytsc-session  --prompt-fd=N  [--host-fd=M]  runtime.rdp
+         prompt socket (promptproto): questions, status, credentials handed over
+         host socket (new hostproto, only for tabs): frames, input, cursor, clipboard
+```
+
+- **Single instance:** application id `io.github.hlalumiere.rustytsc` on D-Bus, with `HANDLES_COMMAND_LINE`. A second `rustytsc file.rdp`, `/v:`, `/edit` or `--manager` hands its arguments and working directory to the running instance, then exits. The Wayland app_id rule stays as now (`rustytsc` on WSL).
+- **Sessions stay separate processes,** started as now. A session started **for a tab** also gets `--host-fd`. It then makes no window of its own until it detaches (full screen on several monitors, RemoteApp, "open in own window", or the app going away).
+- **If the app dies,** a hosted session sees its host socket close and **detaches into its own window**, where it keeps running. It refuses any later question, because there is no terminal to ask on.
+- **If a session dies,** only its tab changes: "The session ended unexpectedly", with Show Log and Reconnect.
+
+### 2. Every connection option
+
+#### 2.1 One settings catalog, the source of truth
+A new module `rdpfile::catalog` (pure Rust, unit-tested) with one entry per setting:
+
+- id; `.rdp` key and type (`s`/`i`/`b`); mstsc's default; allowed values or range
+- mstsc command-line switch, if any (`/f`, `/w:`, `/span` ...); GNU option, if any (`--tcp-only` ...)
+- page and group in the editor; label; one-line help; "advanced" flag
+- **trust class:** how an untrusted file may use it (applied, restricted to the consent answer, or dropped). Replaces the scattered rules in `trust.rs`.
+- **inheritable** or per-connection (`full address` and the name are never inherited)
+- widget hint: switch, choice, number, text, size, monitor picker, device list, folder list, file
+
+The dialog, the editor, the session's command-line parser, `--check` and the docs are all driven by this one table. The current `launcher::model` is replaced by it.
+
+#### 2.2 What goes in it
+1. **Every `.rdp` key mstsc and FreeRDP know.** These are the 99 keys in `rdpfile::keys::KNOWN_KEYS`, plus those FreeRDP's own parser reads that we don't list yet: `connect to console`, `disable ctrl+alt+del`, `enablesuperpan`, `superpanaccelerationfactor`, `enableworkspacereconnect`, `remoteapplicationguid`, `rdgiskdcproxy`, `disableclipboardredirection`, `disableprinterredirection`, plus the Azure Virtual Desktop keys, which get a page of their own or are listed as not supported, each decided.
+2. **Every session option with no `.rdp` key** gets a namespaced key, `rustytsc <name>:t:value`, which mstsc ignores and rdpfile round-trips. These are: renderer, decoder, audio backend, audio latency, TCP only, statistics on start, location, accepted certificate fingerprints, window title, debug topics, log level, filter and file.
+3. **FreeRDP settings with no `.rdp` key that users need,** each typed and validated, also as `rustytsc ...` keys. Candidates, to be confirmed against FreeRDP 3.33's settings list in step P1:
+   - proxy (HTTP or SOCKS, with its own credentials)
+   - gateway transport (HTTP, RPC, WebSocket, automatic)
+   - TLS minimum version and security level
+   - Kerberos realm, KDC and armor
+   - keyboard layout, type, subtype and function keys; Unicode input mode
+   - client name; time zone redirection
+   - UDP and multitransport
+   - GFX codec toggles (AVC444, AVC420, Progressive, RemoteFX, small cache)
+   - frame acknowledge depth
+   - connect, gateway and reconnect timeouts; reconnect interval
+
+   **FreeRDP's raw `/option` lines stay forbidden** (rdpfile already strips them). Every option is a typed catalog entry, so trust rules apply to it.
+4. A unit test keeps the table complete. It fails if a key in `KNOWN_KEYS`, in FreeRDP's `file.c` key list or in the session's `cli.rs` has no catalog entry and no recorded reason for leaving it out.
+
+#### 2.3 Easy to configure
+- **Pages:** General, Display, Local Resources, Experience, Advanced (as mstsc), plus Gateway, RemoteApp, Security and sign-in, Devices, Network, Performance and codecs, and Diagnostics. Advanced entries are hidden behind a "Show advanced settings" switch.
+- **Search across every setting** (by label, help text, `.rdp` key or switch), using libadwaita's preferences search.
+- **Every row shows** its help text, the `.rdp` key and command-line switch on hover, a mark when it differs from the default (or from the group above), and a reset button.
+- **Real pickers instead of text:**
+  - monitors (the session's `/l` layout drawn as rectangles, for `selectedmonitors`);
+  - drives (folders and "drives I connect later");
+  - USB devices, cameras, audio input and output, smartcard readers and serial ports.
+
+  They are filled by a new `rustytsc-session --list-devices=json`, so libusb, V4L2 and PulseAudio stay out of the GTK process.
+- **"Show as .rdp"** opens a read-only view of the effective file, with where each line comes from.
+- **The command line:** both binaries take every mstsc switch. `--set "key:t:value"` (already there) reaches any catalog key. The session's usage text and the docs' option table are generated from the catalog.
+
+### 3. The encrypted connections directory
+
+#### 3.1 File format
+One file, `$XDG_DATA_HOME/rustytsc/connections.rtd`, written atomically with mode 0600. The last 5 versions are kept as `connections.rtd.1` ... `.5`.
+
+```
+magic "RTSCDIR\0" | format version u16 | directory id (16 random bytes)
+key slots (1..n), each: type | parameters | wrapped data key (AES-256-GCM, own nonce)
+   type 1 keyring:  the wrapping key is 32 random bytes kept in the Secret Service
+   type 2 password: the wrapping key is Argon2id(password, salt, m=64 MiB, t=3, p=1)
+body: nonce | AES-256-GCM(data key, plaintext, AAD = the whole header)
+```
+
+- **One random 256-bit data key** encrypts the body. Each slot wraps that same key (as LUKS does), so adding or removing the password, or moving to another keyring, rewrites only the header.
+- **The header is authenticated** as additional data, so a tampered slot or version fails to open instead of silently degrading.
+- **The plaintext** is JSON (serde), versioned: a tree of nodes `{id (UUID), parent, order, kind: group|connection, name, icon, colour, notes, settings: {catalog id: value}, credentials: {server, gateway}}`. A setting missing from a node is inherited. Credentials are `{user, domain, password}` or "inherit". The root node holds the directory's defaults.
+- **Opening** tries the keyring slot first, then asks for the password. A wrong password, a truncated or tampered file, or an unknown version shows an error and never panics. The previous good version stays on disk.
+- **Saving** checks that the file hasn't changed on disk since it was read (hash). If it has, rustytsc offers to reload, keep its own version, or save a copy. This also covers a directory kept in a synced folder.
+
+#### 3.2 Keys, the keyring, and memory
+- **The keyring item** is a libsecret entry with schema `io.github.hlalumiere.rustytsc.directory` and the directory id as its attribute. It reuses `keyring.rs`'s run-time loading of libsecret.
+- **With no Secret Service** (no keyring daemon), creating a directory requires a password slot, and rustytsc says why.
+- **Decrypted data lives only in the app process,** in `Zeroizing` buffers. An optional auto-lock after N idle minutes applies only when a password slot exists (with the keyring alone, locking would be cosmetic).
+- **Handing over to a session:**
+  - the effective settings, without the password, go in the 0600 runtime `.rdp` file, as now;
+  - credentials go over the prompt socket as a new `promptproto` message, `Provide{credentials}`, before the connection starts (wiped buffers as now);
+  - nothing secret goes on the command line or in the environment.
+
+  If the server rejects them, the credentials question comes back to the app, and "Remember me" there saves into the directory.
+- **Directory connections are trusted,** because the user wrote them. Importing an untrusted `.rdp` file shows the consent dialog once, at import, and the answer is applied to what gets stored.
+- **Export** writes the directory, or a group, as a new `.rtd` with a password slot only. **Import** reads `.rtd`, `.rdp` and folders of `.rdp` files. Any connection can be saved as a plain `.rdp` file (without its password).
+- **Command line:** `rustytsc --connect "Group/Subgroup/Name"` connects a directory entry (in the manager if it is open), and `--list` prints the tree, without secrets.
+
+#### 3.3 Inheritance
+- **The effective value** of a setting is found by walking up the tree: the connection, then its groups, then the directory root, then mstsc's default from the catalog. Credentials resolve the same way, separately for the server and the gateway.
+- **The editor shows** each row as "from Production / EU: rdgw.example.com" in grey, or as its own value with a reset button. Moving a connection to another group changes what it inherits, and rustytsc says so after a drag and drop.
+- **Resolution is a pure function** (node path → map of settings), heavily unit-tested.
+
+### 4. The manager and the plain dialog
+
+- **The plain dialog** is mstsc's dialog as built, using the catalog. Its menu adds "Save to Directory" and "Open Connection Manager".
+- **The manager window** (libadwaita):
+  - **Left: the tree.** A `GtkListView` over a `GtkTreeListModel` of groups and connections, as deep as wanted, with a search box that filters by name, host or notes. Drag and drop moves items and reorders them. The context menu offers: connect (in a tab or its own window), full screen, edit, duplicate, new connection or group here, move, export, delete (asks first). Each connection shows its state (connected, reconnecting, detached).
+  - **"Active sessions"** is a section above the tree listing every running session, including RemoteApp and detached ones, with focus and disconnect.
+  - **Right: an `AdwTabView` with an `AdwTabBar`.** With no tabs, it shows the selected item's details and a quick-connect box. `AdwTabOverview` shows live thumbnails of every tab.
+  - **The editor** for a connection or group has the catalog pages with inherit toggles, opened as a pane or a dialog. Groups use the same editor, minus per-connection rows.
+- **Closing the manager with sessions running** asks: disconnect them all, move them to their own windows, or cancel.
+- **Settings for the app itself** (start mode, where files open, auto-lock, directory password) live in a small preferences dialog, stored in `~/.config/rustytsc/app.toml`.
+
+### 5. Tabs with viewports
+
+#### 5.1 The host protocol (`crates/hostproto`, new)
+This is a second socket pair, `--host-fd`, binary with descriptor passing (SCM_RIGHTS). Messages are length-prefixed, validated, with a size limit.
+
+- **Session → app:**
+  - `Hello` (formats, whether it can export dmabuf);
+  - `Buffers` (a pool of 2–3 buffers: memfd or dmabuf, size, stride, format, modifier);
+  - `Frame` (buffer index, damaged rectangles, serial);
+  - `Cursor` (image or shape, hotspot) and `CursorHidden`;
+  - `Overlay` (the statistics overlay as its own image and position);
+  - `ClipOffer` and `ClipData`; `Title`;
+  - `WantRelativePointer`; `Detached` and `Attached`.
+- **App → session:**
+  - `Size` (device pixels and scale);
+  - `Focus` (with the keys held);
+  - `Key` (evdev code), `Pointer`, `Button`, `Axis` (value120), `Relative`, `Touch` and `Tablet`;
+  - `Release` (buffer index);
+  - `ClipOffer`, `ClipRequest` and `ClipData`;
+  - `Detach` (full screen on these monitors, own window), `Attach`, `SmartSizing`, `Stats`, `SendKeys` (Ctrl+Alt+Del and the like), `Disconnect`.
+
+#### 5.2 Frames
+- **The session still renders.** It uses its EGL context, scaler and smart sizing as now, at the tab's size in device pixels, into a small pool of buffers instead of a window. The app shows them 1:1, so no second scaling pass happens and the quality work on scaling is kept.
+- **Path 1, shared memory (works everywhere, WSLg included).** The session reads back only the damaged rectangles into a memfd. The app uploads only those rectangles into its own texture in a `GtkGLArea`. (GTK 4.14 can't update part of a memory texture; GTK 4.16's `GdkMemoryTextureBuilder` can, so that path becomes simpler where 4.16 exists.)
+- **Path 2, dmabuf (bare metal).** The session exports its render target (`EGL_MESA_image_dma_buf_export`). The app wraps it with `GdkDmabufTextureBuilder` (GTK 4.14), passing the damaged region, and puts it in a `GtkGraphicsOffload`, so the compositor can scan it out directly: no copy, and no extra frame of latency.
+- **The path is chosen once per session** by what both sides support, and the statistics overlay shows it.
+- **Pacing:** the session renders the next frame only after the app has released a buffer (`Release` sent after GTK presents it). The FrameAcknowledge pacing from M3 then follows the tab's real presentation.
+
+#### 5.3 Input in a tab
+- **Keyboard:** GTK key events carry the hardware keycode (evdev + 8), sent as evdev codes and mapped by the session's existing `keymap`. Lock states come from `GdkDevice`. Following `keyboardhook`, the app calls `gdk_toplevel_inhibit_system_shortcuts` while the viewport has focus, so Alt+Tab and Win go to the remote. Ctrl+Alt+Home gives keys back, as in mstsc. Ctrl+Alt+Break toggles full screen, and the app's own shortcuts work only while keys are given back.
+- **Mouse:** positions in widget coordinates, sent with the scale. Every button. Smooth and high-resolution scrolling turned into value120.
+- **Touch and pen:** `EventControllerLegacy` for touch, and `GestureStylus` for pressure and tilt.
+- **Relative mouse:** GTK has no pointer lock. The app binds `zwp_pointer_constraints_v1` and `zwp_relative_pointer_v1` itself, on GTK's own Wayland connection (through `gdk4-wayland`, with a separate event queue). If that fails, the tab offers to detach into the session's own window, where relative mouse works now.
+- **Cursor:** the session's cursor images become a `GdkCursor` on the viewport. System shapes map to named cursors.
+- **Clipboard:** while a session is in a tab, the app owns the clipboard (`GdkClipboard`), and data travels over the host socket. The session keeps its format conversions (`clipformat`) and file transfer; only the Wayland end moves to the app. When the session detaches, it takes the clipboard back.
+- **Questions** (credentials, certificate, consent) appear over the manager window, and their tab is marked as needing attention.
+
+#### 5.4 What can't live in a tab: detaching and coming back
+- **Full screen, one monitor:** the manager window goes full screen with only that tab and a GTK version of the connection bar. The session stays hosted.
+- **Multi-monitor, span, `selectedmonitors`:** the session **detaches**. It creates its own full-screen windows (the M2 code), takes over input and the clipboard, and stops sending frames. The tab shows "Full screen on 2 monitors" and a "Bring back" button. Restore on the session's own bar re-attaches it to the tab.
+- **RemoteApp:** never in a tab. Each remote window is the session's own toplevel, as now. The manager lists the session under Active sessions, with its windows.
+- **Own window:** "Move to own window" on a tab detaches into the session's windowed mode. The session's bar offers "Return to manager".
+- **The app going away:** the session detaches into its own window (section 1).
+- **Implementation:** the session gets an output mode that can change while connected (`Hosted` ↔ `Windows`). It always connects to Wayland, but in hosted mode it creates no surface. Moving between modes resends the monitor layout through DISPLAYCONTROL, as hotplug does now.
+
+### 6. Order of work
+Each step lands in small commits with tests, docs and live cases. Every step gives users something on its own.
+
+| Step | What | Done when |
+|---|---|---|
+| P1 | Settings catalog (§2): table, completeness test, `rustytsc ...` keys, `--list-devices`, pickers, search, catalog-driven dialog and session CLI | every key editable in the dialog; the completeness test passes; docs' option table generated |
+| P2 | Single instance (§1) and an app shell that can have several windows | a second start hands over its file; live case |
+| P3 | `crates/directory` (§3): format, slots, keyring, password, inheritance, import and export, `--connect`/`--list` | unit tests incl. tamper, wrong password, migration and concurrent change |
+| P4 | Manager window (§4): tree, editor with inheritance, Active sessions; connections open in their own windows | manage and connect from the tree; live cases |
+| P5 | `hostproto` and hosted sessions (§5.1–5.3), shared-memory path first, then tabs | two tabs connected, input and clipboard right; live cases; WSLg |
+| P6 | Detach and attach (§5.4), the app-loss fallback, crash isolation | full screen and multi-monitor round trips; crash case passes |
+| P7 | dmabuf path with offload, relative mouse in a tab, tab thumbnails | measured on bare metal (see testing) |
+| then | CI, Flatpak, deb, rpm (as already planned), now including the new crates | |
+
+### 7. Testing and debugging strategy
+Cheapest layer first. Every live finding becomes a unit test, a recorded replay or a live case.
+
+1. **Unit tests (no display):**
+   - **Catalog:** completeness against `KNOWN_KEYS`, FreeRDP's `file.c` and `cli.rs`; defaults; every value round-trips through `.rdp`; every key has a trust class; generated usage text matches.
+   - **Directory:** crypto round-trip, known-answer vectors, tampered header, body, slot or version, truncated file, wrong password, adding and removing slots, atomic save and backups, on-disk change detection, format migration.
+   - **Inheritance:** resolution, moves, credentials, the root; property tests over random trees.
+   - **Tree operations:** no cycles, ordering.
+   - **hostproto:** every message round-trips, malformed input and size limits, descriptor passing over a real socket pair.
+   - **Input translation:** keycodes, scroll to value120, coordinates under fractional scale.
+   - **Single instance:** argument forwarding (parsing only).
+2. **Session ↔ host without GTK:** a test host in Rust drives `rustytsc-session --host-fd`. It checks buffer pools, damage, release pacing, detach and attach, and the session refusing a malformed host. Feasibility to check in P5: **a local RDP server for these tests**, built from the vendored FreeRDP (`server/Sample` or `shadow`), so frames and input can be tested end to end with no Windows host. If it works, it also gives CI its first end-to-end test.
+3. **Recorded replay:** `--debug=host` records the host-socket stream to a file. A small tool plays it back into the viewport widget with no server. Viewport bugs (damage, cursor, scaling) get fixed from a recording.
+4. **GTK under a headless compositor** (`weston --backend=headless`) in CI and WSL: the app gets a test socket like the session's test panel (`panelproto`), so a test can drive the dialog, tree and tabs and read their state. No screenshots needed.
+5. **Live cases** (cases.toml, LIVE-TESTS.md, LIVE-TEST-GROUPS.md):
+   - every new page's settings reach the server (a sample per page);
+   - directory: create, password on and off, keyring missing, wrong password;
+   - single instance;
+   - two tabs with input going to the right one;
+   - clipboard both ways in a tab; relative mouse in a tab; fractional scale in a tab;
+   - full screen in a tab; multi-monitor detach and back; RemoteApp from the manager;
+   - a session killed with `--test-drop`/a test crash switch while the other tab keeps working;
+   - closing the manager with tabs open; the app killed while tabs are open (sessions detach).
+6. **Performance gate for tabs:** the statistics overlay gains the host path (copy or zero-copy, frames sent, presented and dropped, time from frame to present). On bare metal at 1440p, a tab must keep the same frame rate as the session's own window and add at most one frame of latency on the dmabuf path. WSLg numbers are recorded, not gated.
+
+### 8. Risks
+- **WSLg** probably has no dmabuf path, so WSLg uses shared memory. It is correct but costs a read-back per damaged rectangle; measured in P5.
+- **GTK 4.14** (Ubuntu 24.04) lacks partial memory-texture updates, hence the `GtkGLArea` upload path.
+- **Pointer lock on GTK's surface** goes through raw protocol on GTK's connection. If a compositor or GTK version fights it, the fallback is to detach.
+- **Keyboard capture versus GTK's own shortcuts:** needs care and live cases on GNOME and KDE.
+- **Moving the clipboard owner** between app and session at detach and attach: covered by live cases.
+- **A local RDP test server** may not support GFX (Sample) or may need X11 (shadow). If neither works, step 2 runs against recorded replays only.
+- **One more crate** (`argon2`), unless scrypt is preferred.
 
 ## Milestones
 - **M0 — Foundation:** workspace, vendored FreeRDP build in WSL2, `freerdp-sys` bindgen, `rdpfile` with a test corpus of real-world .rdp files (UTF-16 with BOM, signed, RemoteApp, gateway), and `layout` with its unit tests.

@@ -115,7 +115,7 @@ Agreed with the user before building: a file (double-click, `rustytsc file.rdp`)
 - **Not done yet:** the RD Gateway settings are rows in the Advanced tab (no separate dialog); no per-drive or per-device choice (all or none, a chosen list kept); the error texts are FreeRDP's, not mstsc's wording; no single instance.
 
 ## Next up (planned 2026-12-02)
-**Changed 2026-12-08:** the user interface came next, ahead of the rest of this list: M6's connection dialog (item 5) and the `rustytsc` launcher are built (see "M6: the launcher and connection dialog" above; live cases U1 to U5 not run yet). CI, Flatpak, deb and rpm come after it.
+**Changed 2026-12-08:** the user interface came next, ahead of the rest of this list: M6's connection dialog (item 5) and the `rustytsc` launcher are built (see "M6: the launcher and connection dialog" above; live cases U1 to U5 not run yet). **Approved 2026-12-08:** the app plan in PLAN.md ("The app: settings catalog, connections directory, manager and tabs") comes next, steps P1 to P7 in order: the settings catalog (every option editable), single instance, the encrypted connections directory, the connection manager, connections in tabs, detaching, then the dmabuf path. CI, Flatpak, deb and rpm come after it.
 
 In order. Each item ends with its live cases, then README and STATUS.
 1. **RemoteApp** (M5): one Wayland window per remote application, with FreeRDP's RAIL channel.
