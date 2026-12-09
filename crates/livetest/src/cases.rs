@@ -424,6 +424,19 @@ mod tests {
         assert_eq!(units[0].cases[1].allow_errors, vec!["e"]);
     }
 
+    /// A case that needs the launcher is started through it (U1 to U6 once weren't, and
+    /// the session refused `/edit`).
+    #[test]
+    fn launcher_cases_start_the_launcher() {
+        let c = catalogue();
+        for u in c.units() {
+            for case in &u.cases {
+                let needs = case.requires.iter().any(|r| r == "launcher");
+                assert_eq!(case.launcher, needs, "{}: requires launcher but launcher = {}", case.id, case.launcher);
+            }
+        }
+    }
+
     #[test]
     fn the_group_guide_covers_every_group_and_case() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/LIVE-TEST-GROUPS.md");

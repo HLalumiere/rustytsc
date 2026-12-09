@@ -1112,6 +1112,7 @@ area = "launcher"
 title = "The connection dialog: Save As, Connect, certificate and credentials dialogs"
 group = "dialog-connect"
 requires = ["launcher"]
+launcher = true
 rdp = { "screen mode id" = "i:1", "desktopwidth" = "i:1600", "desktopheight" = "i:900", "redirectclipboard" = "i:1" }
 raw = ["some future key:s:kept"]
 args = ["/edit"]
@@ -1127,6 +1128,7 @@ area = "launcher"
 title = "An untrusted file from the file manager: the consent dialog, clipboard allowed, don't ask again"
 group = "launcher-consent"
 requires = ["launcher"]
+launcher = true
 rdp = { "screen mode id" = "i:1", "desktopwidth" = "i:1600", "desktopheight" = "i:900", "redirectclipboard" = "i:1", "redirectprinters" = "i:1", "redirectsmartcards" = "i:0", "redirectwebauthn" = "i:0" }
 consent = true
 auto = true
@@ -1140,6 +1142,7 @@ area = "launcher"
 title = "The same computer again, asking for no more: no question"
 group = "launcher-consent-remembered"
 requires = ["launcher"]
+launcher = true
 rdp = { "screen mode id" = "i:1", "desktopwidth" = "i:1600", "desktopheight" = "i:900", "redirectclipboard" = "i:1", "redirectprinters" = "i:0", "redirectsmartcards" = "i:0", "redirectwebauthn" = "i:0" }
 consent = true
 auto = true
@@ -1154,6 +1157,7 @@ area = "launcher"
 title = "Cancel in the consent dialog: nothing connects"
 group = "launcher-consent-cancel"
 requires = ["launcher"]
+launcher = true
 rdp = { "drivestoredirect" = "s:*", "usbdevicestoredirect" = "s:*", "redirectclipboard" = "i:0", "redirectprinters" = "i:0", "redirectsmartcards" = "i:0", "redirectwebauthn" = "i:0" }
 consent = true
 auto = true
@@ -1168,6 +1172,7 @@ area = "launcher"
 title = "A computer that can't be found: mstsc's error dialog"
 group = "launcher-error"
 requires = ["launcher"]
+launcher = true
 no_address = true
 rdp = { "full address" = "s:unreachable.invalid" }
 credentials = "none"
@@ -1183,6 +1188,7 @@ area = "launcher"
 title = "Every setting in the dialog: search, advanced settings, undo, the monitor picker"
 group = "dialog-settings"
 requires = ["launcher"]
+launcher = true
 rdp = { "screen mode id" = "i:1", "desktopwidth" = "i:1600", "desktopheight" = "i:900", "rustytsc statistics" = "i:1", "rustytsc debug" = "s:stats" }
 args = ["/edit"]
 steps = "In the dialog: Show Options. The pages are listed down the side, mstsc's five first. Type avc444 in the search box: one setting, \"Full colour H.264 (AVC444)\", with where it lives; switch it off, and an undo arrow appears on it. Clear the search. Tick \"Show advanced settings\": Graphics, Network and Diagnostics appear in the list, and Graphics shows AVC444 off. On Display, \"Monitors to use\" > Choose…: your monitors are listed; tick none, Apply. Hover any row: its .rdp key shows. Menu > Save As /tmp/rustytsc-u6.rdp, then Connect (answer the certificate and credentials dialogs if they come)."
