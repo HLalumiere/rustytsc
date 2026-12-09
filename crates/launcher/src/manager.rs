@@ -281,6 +281,15 @@ impl Manager {
                 (!id.is_empty()).then(|| gdk::ContentProvider::for_value(&id.to_value()))
             });
         }
+        {
+            // A picture of the row, not the id the drag carries (GTK draws its text).
+            let exp = expander.downgrade();
+            drag.connect_drag_begin(move |src, _| {
+                if let Some(exp) = exp.upgrade() {
+                    src.set_icon(Some(&gtk::WidgetPaintable::new(Some(&exp))), 0, 0);
+                }
+            });
+        }
         expander.add_controller(drag);
         let drop = gtk::DropTarget::new(String::static_type(), gdk::DragAction::MOVE);
         {
