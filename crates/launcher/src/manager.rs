@@ -232,7 +232,16 @@ impl Manager {
         paned.set_resize_start_child(false);
         paned.set_shrink_start_child(false);
         paned.set_position(320);
-        self.toasts.set_child(Some(&paned));
+        paned.set_vexpand(true);
+        // The version and the project's page, as under the dialog.
+        let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        body.append(&paned);
+        body.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        let foot = crate::window::footer();
+        foot.set_margin_top(7);
+        foot.set_margin_bottom(8);
+        body.append(&foot);
+        self.toasts.set_child(Some(&body));
         let view = adw::ToolbarView::new();
         view.add_top_bar(&header);
         view.set_content(Some(&self.toasts));

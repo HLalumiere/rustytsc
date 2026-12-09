@@ -158,7 +158,7 @@ pub fn rdp_filters() -> (gio::ListStore, gtk::FileFilter) {
 
 /// The footer: version, and the project's page. WSL has no browser of its own: there
 /// Windows' default browser opens it.
-fn footer() -> gtk::Box {
+pub fn footer() -> gtk::Box {
     const URL: &str = env!("CARGO_PKG_REPOSITORY");
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     row.set_halign(gtk::Align::Center);
@@ -181,23 +181,16 @@ fn footer() -> gtk::Box {
     css.load_from_string("button.footer-link { padding: 0; min-height: 0; }");
     gtk::style_context_add_provider_for_display(&link.display(), &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
     link.connect_activate_link(|l| {
-        if !promptproto::is_wsl() {
-            return glib::Propagation::Proceed;
-        }
-        match std::process::Command::new("explorer.exe").arg(l.uri().as_str()).spawn() {
-            Ok(mut child) => {
-                // Reaped on a thread: explorer.exe ends as soon as it hands the page over.
-                std::thread::spawn(move || child.wait());
-                l.set_visited(true);
-                glib::Propagation::Stop
-            }
-            Err(_) => glib::Propagation::Proceed,
-        }
+        crate::share::open_uri(l.uri().as_str(), l.root().and_downcast_ref::<gtk::Window>());
+        l.set_visited(true);
+        glib::Propagation::Stop
     });
     let site = gtk::Box::new(gtk::Orientation::Horizontal, 11);
     site.append(&globe());
     site.append(&link);
     row.append(&site);
+    row.append(&dim("·"));
+    row.append(&crate::share::buttons());
     row
 }
 
@@ -627,6 +620,14 @@ impl Dialog {
         }
         let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         buttons.append(&show);
+        // The saved connections: the manager, in this dialog's place until it closes.
+        if self.entry.is_none() {
+            let connections = gtk::Button::with_mnemonic("Connect_ions…");
+            connections.add_css_class("flat");
+            connections.set_tooltip_text(Some("Your saved connections, in groups: connect, edit and organize them (this dialog comes back when you close them)"));
+            connections.set_action_name(Some("win.manager"));
+            buttons.append(&connections);
+        }
         let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         spacer.set_hexpand(true);
         buttons.append(&spacer);
@@ -1324,9 +1325,10 @@ Only when {}", why.join(" and "));
         l.add_to_directory(file);
     }
 
+    /// The manager in this dialog's place (it comes back when the manager closes).
     fn manager(self: &Rc<Self>) {
         if let Some(l) = self.launcher.upgrade() {
-            l.show_manager();
+            l.show_manager_from(self);
         }
     }
 

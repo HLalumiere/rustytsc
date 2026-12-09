@@ -312,6 +312,17 @@ impl Catalogue {
 }
 
 impl Case {
+    /// Whether it reaches the remote computer, so the runner asks for one and an
+    /// account: it connects, imports the case's file, or waits for a connection.
+    pub fn needs_remote(&self) -> bool {
+        !self.no_connect || !self.before.is_empty() || self.require_log.iter().any(|l| l.contains("connected"))
+    }
+
+    /// Whether it uses the monitors picked for the multi-monitor cases.
+    pub fn needs_monitors(&self) -> bool {
+        self.requires.iter().any(|r| r.starts_with("monitors")) || self.rdp.values().chain(&self.raw).chain(&self.args).any(|v| v.contains("{monitors"))
+    }
+
     /// The file's text for `target`.
     pub fn text(&self, target: &Target) -> String {
         let mut lines = Vec::new();
@@ -436,6 +447,17 @@ mod tests {
 
     /// A case that needs the launcher is started through it (U1 to U6 once weren't, and
     /// the session refused `/edit`).
+    #[test]
+    fn only_cases_that_connect_need_the_computer() {
+        let cat = Catalogue::load(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/live/cases.toml"))).unwrap();
+        let case = |id: &str| cat.cases.iter().find(|c| c.id == id).unwrap();
+        // The share buttons need nothing; the manager connects; U6 connects from the dialog.
+        assert!(!case("U11").needs_remote() && !case("U11").needs_monitors());
+        assert!(case("U10").needs_remote());
+        assert!(case("U6").needs_remote());
+        assert!(cat.cases.iter().any(Case::needs_monitors));
+    }
+
     #[test]
     fn launcher_cases_start_the_launcher() {
         let c = catalogue();

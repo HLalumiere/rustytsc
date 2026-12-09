@@ -44,6 +44,49 @@ pub fn hook_popovers(w: &gtk::Widget) {
 }
 
 /// Once per widget: when it unmaps, unrealize it once GTK is done hiding it.
+/// Hide `win`; on WSL, drop its surface too, or WSLg keeps its Windows window on screen
+/// (as for popups). GTK makes a new surface when it is shown again, at its old size; where
+/// it goes is the compositor's choice (Wayland gives apps no say).
+///
+/// Seen live and in a probe: the dialog hidden for the connection manager stayed listed
+/// as a visible RAIL_WINDOW while GTK reported it unmapped. Minimizing instead keeps its
+/// place, but nothing can bring it back (Wayland has no unminimize; presenting it doesn't).
+pub fn hide(win: &gtk::Window) {
+    let (w, h) = (win.width(), win.height());
+    win.set_visible(false);
+    if w > 0 && h > 0 {
+        win.set_default_size(w, h);
+    }
+    if !promptproto::is_wsl() {
+        return;
+    }
+    let w = win.clone();
+    gtk::glib::idle_add_local_once(move || drop_surface(&w));
+}
+
+/// Unrealize hidden `win`, unless a window showing is transient for it: GTK then
+/// destroys its wl_surface before the xdg roles (a protocol error: the compositor drops
+/// the app). Tried again when that window goes.
+fn drop_surface(win: &gtk::Window) {
+    if !win.is_realized() || win.is_visible() {
+        return;
+    }
+    let child = gtk::Window::list_toplevels().into_iter().filter_map(|o| o.downcast::<gtk::Window>().ok()).find(|c| c.is_visible() && c.transient_for().as_ref() == Some(win));
+    match child {
+        Some(c) => {
+            let w = win.clone();
+            let once = std::cell::Cell::new(false);
+            c.connect_hide(move |_| {
+                if !once.replace(true) {
+                    let w = w.clone();
+                    gtk::glib::idle_add_local_once(move || drop_surface(&w));
+                }
+            });
+        }
+        None => WidgetExt::unrealize(win),
+    }
+}
+
 fn hook(w: &gtk::Widget) {
     const MARK: &str = "rustytsc-wslg-hooked";
     // SAFETY: the key is only ever set to a bool here.

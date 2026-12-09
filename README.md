@@ -25,7 +25,7 @@ mind, and please report bugs, especially security ones.
 
 ## Status
 
-Early development, version **0.71.0** (about 71 % of the whole project). **M0 to M3 are done; M4 (redirection), M5 (enterprise) and M6 (the app: P1 to P4 done) are in progress.** The minor version is the share done, recounted and tagged at each finished milestone (see [Versions](docs/PLAN.md#versions)).
+Early development, version **0.71.1** (about 71 % of the whole project). **M0 to M3 are done; M4 (redirection), M5 (enterprise) and M6 (the app: P1 to P4 done) are in progress.** The minor version is the share done, recounted and tagged at each finished milestone (see [Versions](docs/PLAN.md#versions)).
 - **Today:** you can connect to a Windows host in a window or fullscreen, on one or several monitors, with GPU rendering and H.264 video, keyboard, mouse and cursors. Sound, the microphone, the clipboard (text, HTML, RTF, images and files), drives, printers, cameras and USB devices are redirected. Remote programs can run in windows of their own (RemoteApp).
 - **Still needed:** some features are built but still need a check on a Linux desktop without WSL (see "To do").
 
@@ -184,7 +184,8 @@ Run from the terminal, `rustytsc-session` asks its questions there; started by `
 - `rustytsc --import=PATH` adds `.rdp` files, folders of them (subfolders become groups) or an exported `.rtd`; `--into=Group/Sub` picks the group. The first import creates the directory. A file rustytsc didn't save asks in the terminal before its redirections are kept.
 - `rustytsc --list` prints the groups and connections; `rustytsc --connect="Group/Name"` connects one.
 - `rustytsc --directory-password` sets, changes or removes its password.
-- **The connection manager** (`rustytsc --manager`, or ☰ › Connection Manager in the dialog) shows the directory as a tree with a search. Double-click to connect; drag entries between groups; right-click to edit, rename, duplicate, save as `.rdp` or delete. Edit opens the dialog on the entry: each setting says whether it is set there or inherited, and the undo arrow goes back to what the group gives. A saved password answers the session's question. The running sessions are listed with Disconnect. The dialog's ☰ › Save to Directory keeps its settings there.
+- **The connection manager** (Connections… in the dialog, beside Show Options; or `rustytsc --manager`) takes the dialog's place until you close it, and shows the directory as a tree with a search. Double-click to connect; drag entries between groups; right-click to edit, rename, duplicate, save as `.rdp` or delete. Edit opens the dialog on the entry: each setting says whether it is set there or inherited, and the undo arrow goes back to what the group gives. A saved password answers the session's question. The running sessions are listed with Disconnect. The dialog's ☰ › Save to Directory keeps its settings there.
+- **Share:** the bottom line of the dialog and the manager has buttons to share rustytsc on X, Bluesky, Reddit, Hacker News and Mastodon (which asks for your server once). They open the network's own page in your browser; nothing is posted without you.
 
 `rustytsc-session [file.rdp] [switches]`. Switches win over the file. There are two styles:
 - **mstsc's switches** are written as mstsc takes them: `/name` or `/name:value`, any case. `-name` works too.
@@ -321,6 +322,7 @@ This project stands on the work of many others. Thank you to everyone who built 
 | [zeroize](https://github.com/RustCrypto/utils) | Wiping passwords from memory | MIT OR Apache-2.0 |
 | [serde](https://serde.rs) and [serde_json](https://github.com/serde-rs/json) | The connections directory's contents; live test catalogue and results | MIT OR Apache-2.0 |
 | [argon2](https://github.com/RustCrypto/password-hashes) | The connections directory's password (Argon2id) | MIT OR Apache-2.0 |
+| [Simple Icons](https://simpleicons.org) | The X, Bluesky, Reddit, Hacker News and Mastodon logos on the share buttons (`crates/launcher/icons`) | CC0-1.0 |
 | [toml](https://github.com/toml-rs/toml) | Live test catalogue | MIT OR Apache-2.0 |
 | [png](https://github.com/image-rs/image-png) | Clipboard images (PNG to and from Windows bitmaps) | MIT OR Apache-2.0 |
 

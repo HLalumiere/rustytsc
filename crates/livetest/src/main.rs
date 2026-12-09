@@ -726,24 +726,43 @@ fn run(args: &[String]) -> Result<(), String> {
     let _ = std::fs::remove_dir_all(LAUNCHER_CONFIG);
     forget_directory();
 
+    // Only what the chosen cases need is asked: the launcher's own cases (the dialog,
+    // the share buttons) need no computer, account or monitors.
+    let chosen = |c: &Case| opts.only.is_empty() || opts.only.contains(&c.id.to_ascii_uppercase());
+    let in_area = |c: &Case| opts.area.as_ref().is_none_or(|a| &c.area == a);
+    let units = catalogue.units();
+    let picked: Vec<&Case> = units.iter().flat_map(|u| u.cases.iter().copied()).filter(|c| chosen(c) && in_area(c)).collect();
+    let remote = picked.iter().any(|c| c.needs_remote());
+    let multi = picked.iter().any(|c| c.needs_monitors());
+
     say("rustytsc live test. Nothing you type here is stored or shown to Claude.\n");
-    let host = ask("Remote computer (host or host:port): ", true)?;
-    if host.is_empty() {
-        return Err("no remote computer".into());
-    }
-    let gateway = Some(ask("RD Gateway (Enter for none): ", true)?).filter(|g| !g.is_empty());
-    let account = ask("Username (DOMAIN\\user): ", true)?;
-    let password = Zeroizing::new(ask("Password: ", false)?);
-    if account.is_empty() || password.is_empty() {
-        return Err("username and password are needed".into());
-    }
+    let (host, gateway, account, password) = if remote {
+        let host = ask("Remote computer (host or host:port): ", true)?;
+        if host.is_empty() {
+            return Err("no remote computer".into());
+        }
+        let gateway = Some(ask("RD Gateway (Enter for none): ", true)?).filter(|g| !g.is_empty());
+        let account = ask("Username (DOMAIN\\user): ", true)?;
+        let password = Zeroizing::new(ask("Password: ", false)?);
+        if account.is_empty() || password.is_empty() {
+            return Err("username and password are needed".into());
+        }
+        (host, gateway, account, password)
+    } else {
+        say("These cases don't connect: no computer or account needed.");
+        (String::new(), None, String::new(), Zeroizing::new(String::new()))
+    };
 
     let list = monitor_list()?;
-    say("\nMonitors (/l):");
-    for l in &list {
-        say(&format!("  {l}"));
-    }
-    let pick = ask("Monitors to use for the multi-monitor cases (ids, comma-separated; Enter for all): ", true)?;
+    let pick = if multi {
+        say("\nMonitors (/l):");
+        for l in &list {
+            say(&format!("  {l}"));
+        }
+        ask("Monitors to use for the multi-monitor cases (ids, comma-separated; Enter for all): ", true)?
+    } else {
+        String::new()
+    };
     let ids: Vec<u32> = list.iter().filter_map(|l| l.split(':').next()?.trim().parse().ok()).collect();
     let monitors: Vec<u32> = if pick.trim().is_empty() { ids.clone() } else { pick.split(',').filter_map(|s| s.trim().parse().ok()).filter(|i| ids.contains(i)).collect() };
     let chosen_lines: Vec<String> = list.iter().filter(|l| l.split(':').next().and_then(|s| s.trim().parse::<u32>().ok()).is_some_and(|i| monitors.contains(&i))).cloned().collect();
@@ -760,11 +779,9 @@ fn run(args: &[String]) -> Result<(), String> {
     // Resume: keep the verdicts of the latest unfinished run.
     let state = work.join("state.json");
     let mut done: Vec<CaseResult> = if opts.resume { std::fs::read_to_string(&state).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default() } else { Vec::new() };
-    let chosen = |c: &Case| opts.only.is_empty() || opts.only.contains(&c.id.to_ascii_uppercase());
-    let in_area = |c: &Case| opts.area.as_ref().is_none_or(|a| &c.area == a);
-    let units = catalogue.units();
     let total = units.iter().flat_map(|u| &u.cases).filter(|c| chosen(c) && in_area(c)).count();
-    say(&format!("\n{total} case(s) in {} group(s) (docs/LIVE-TEST-GROUPS.md). Answer the first certificate question with 'a' (always).\n", units.len()));
+    let cert = if remote { " Answer the first certificate question with 'a' (always)." } else { "" };
+    say(&format!("\n{total} case(s) in {} group(s) (docs/LIVE-TEST-GROUPS.md).{cert}\n", units.len()));
 
     let ctx = Ctx { target: &target, work: &work, account: &account, password: &password, state: &state, total };
     let mut n = 0;
@@ -810,7 +827,8 @@ fn run(args: &[String]) -> Result<(), String> {
     std::fs::write(work.join(format!("results-{}.json", run.stamp)), &full).map_err(|e| e.to_string())?;
     std::fs::write(work.join(format!("results-{}.md", run.stamp)), markdown(&run)).map_err(|e| e.to_string())?;
     // The committed copy, without host or account.
-    let secrets = sanitize::Secrets::new(&host, gateway.as_deref(), &account).with_addresses(&host);
+    let secrets = sanitize::Secrets::new(&host, gateway.as_deref(), &account);
+    let secrets = if host.is_empty() { secrets } else { secrets.with_addresses(&host) };
     let json = secrets.scrub(&full)?;
     let md = secrets.scrub(&markdown(&run))?;
     std::fs::create_dir_all(PUBLISHED).map_err(|e| e.to_string())?;

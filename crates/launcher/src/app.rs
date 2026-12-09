@@ -58,6 +58,11 @@ pub struct Launcher {
     directory: RefCell<Option<directory::Store>>,
     /// The connection manager window, while open.
     manager: RefCell<Option<Rc<crate::manager::Manager>>>,
+    /// The dialog the manager was opened from: hidden meanwhile, shown again when the
+    /// manager closes.
+    manager_from: RefCell<Option<Rc<Dialog>>>,
+    /// Set while the manager is being built: it shows a missing directory itself.
+    manager_opening: Cell<bool>,
     me: Weak<Launcher>,
 }
 
@@ -72,7 +77,7 @@ pub struct SessionInfo {
 
 impl Launcher {
     pub fn new(app: adw::Application, binary: PathBuf, inherit_output: bool) -> Rc<Self> {
-        Rc::new_cyclic(|me| Self { app, binary, inherit_output, sessions: Default::default(), next: Cell::new(1), dialogs: Default::default(), directory: Default::default(), manager: Default::default(), me: me.clone() })
+        Rc::new_cyclic(|me| Self { app, binary, inherit_output, sessions: Default::default(), next: Cell::new(1), dialogs: Default::default(), directory: Default::default(), manager: Default::default(), manager_from: Default::default(), manager_opening: Cell::new(false), me: me.clone() })
     }
 
     /// The session binary (it also lists the devices the pickers offer).
@@ -207,16 +212,33 @@ impl Launcher {
     }
 
     /// The connection manager: the one open, else a new one.
+    /// The manager in place of `dialog`: the dialog hides, and comes back when the
+    /// manager closes.
+    pub fn show_manager_from(self: &Rc<Self>, dialog: &Rc<Dialog>) {
+        self.show_manager();
+        if self.manager.borrow().is_some() {
+            crate::wslg::hide(&dialog.window());
+            *self.manager_from.borrow_mut() = Some(dialog.clone());
+        }
+    }
+
     pub fn show_manager(self: &Rc<Self>) {
         let open = self.manager.borrow().clone();
         match open {
             Some(m) => m.window().present(),
             None => {
+                self.manager_opening.set(true);
                 let m = crate::manager::Manager::new(self);
+                self.manager_opening.set(false);
                 let me = self.me.clone();
                 m.window().connect_close_request(move |_| {
                     if let Some(l) = me.upgrade() {
                         l.manager.borrow_mut().take();
+                        // Back to the dialog it replaced, unless that one went meanwhile.
+                        let from = l.manager_from.borrow_mut().take();
+                        if let Some(d) = from.filter(|d| l.dialogs.borrow().iter().any(|x| Rc::ptr_eq(x, d))) {
+                            d.window().present();
+                        }
                         glib::idle_add_local_once(move || l.tidy());
                     }
                     glib::Propagation::Proceed
@@ -477,7 +499,7 @@ impl Launcher {
         }
         let path = directory::default_path();
         if !path.exists() {
-            if self.manager.borrow().is_none() {
+            if self.manager.borrow().is_none() && !self.manager_opening.get() {
                 self.show_error("There is no connections directory yet. Create one in the connection manager (rustytsc --manager), or in a terminal with\nrustytsc --import=FILE.rdp (or a folder of them).", None, None);
             }
             return then(false);
@@ -709,7 +731,9 @@ impl Launcher {
     /// Close the dialogs hidden for a session that has gone (as mstsc's process ends with
     /// its connection). With no window, session or open error left, the app ends.
     fn tidy(&self) {
-        let used: Vec<Weak<Dialog>> = self.sessions.borrow().values().filter_map(|r| r.dialog.clone()).collect();
+        let mut used: Vec<Weak<Dialog>> = self.sessions.borrow().values().filter_map(|r| r.dialog.clone()).collect();
+        // Hidden while the manager stands in for it.
+        used.extend(self.manager_from.borrow().as_ref().map(Rc::downgrade));
         let gone: Vec<Rc<Dialog>> = {
             let mut v = self.dialogs.borrow_mut();
             let (gone, keep) = v.drain(..).partition(|d| !d.window().is_visible() && !used.iter().any(|w| std::ptr::eq(w.as_ptr(), Rc::as_ptr(d))));

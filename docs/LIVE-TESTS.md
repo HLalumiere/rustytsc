@@ -1,9 +1,9 @@
 # Live test suite
 
 A repeatable full live test of everything rustytsc supports, against a real Windows host. When you ask for "a full live test", Claude builds the client and starts a runner in a Terminal tab. The runner:
-1. asks once for the **host and your credentials**;
+1. asks once for the **host and your credentials**, if a chosen case connects (the launcher's own cases, such as the share buttons, don't);
 2. probes what this machine can do;
-3. asks which monitors to use;
+3. asks which monitors to use, if a chosen case uses them;
 4. runs the catalogue's 106 cases in **47 groups**, one connection each, named after what they test: a group is a shared session's cases, or a case alone ([LIVE-TEST-GROUPS.md](LIVE-TEST-GROUPS.md) walks through them in order);
 5. writes each group's `.rdp` file from scratch and connects once for the whole group.
 
@@ -287,7 +287,8 @@ Every U case starts `rustytsc` (the launcher) with `--session-binary` and `--ses
 | U7 single instance | `rustytsc /edit <file>`, without `--new-instance` | Run `rustytsc /edit local/livetest/U7.rdp`, then `rustytsc`, from a terminal; Connect in the first dialog | Both commands end at once; the same file brings its dialog forward; a plain start opens a second dialog; it connects | `a later start handed over: the dialog for`, `session 1: connected` | launcher |
 | U8 dialog look | `rustytsc /edit <file>` | Look at the title bar and the taskbar icon; ☰ › Appearance › Light, Dark, Follow the system; click the project link; Connect | Title "rustytsc - Remote Desktop Connection" with the icon; the appearance switches at once, the system one matching the desktop (Windows app mode on WSL); the link opens the project page; questions follow the appearance | `session 1: connected` | launcher |
 | U9 directory | `rustytsc --import=<file>` then `rustytsc --connect=U9`, in a throwaway `XDG_DATA_HOME` | `rustytsc --list` in a terminal; `--connect=Nope` | The entry connects without the dialog; `--list` shows U9 and its computer, asking nothing; an unknown entry gives a clear error |
-| U10 manager | `rustytsc --import=<file>` then `rustytsc --manager`, same throwaway `XDG_DATA_HOME` | New group Lab, drag U10 into it, Lab's size 1280 × 720, search, double-click, Disconnect | Inheritance shows in the editor's tooltip; the session opens 1280 × 720; Active sessions lists it and Disconnect ends it |
+| U10 manager | `rustytsc --import=<file>` then a plain `rustytsc`, same throwaway `XDG_DATA_HOME` | Connections… in the dialog (it hides; back when the manager closes), new group Lab, drag U10 into it, Lab's size 1280 × 720, search, double-click, Disconnect | Inheritance shows in the editor's tooltip; the session opens 1280 × 720; Active sessions lists it and Disconnect ends it |
+| U11 share | a plain `rustytsc` | Click each logo in the footer; Mastodon asks for your server; Light and Dark; Connections… | Each opens its share page with the text and link; the server is remembered; the logos follow the appearance; the manager has them too |
 
 ### S. Settings in the file (`rustytsc` keys)
 The session's own options and FreeRDP settings with no `.rdp` key are `rustytsc ...` keys (docs/PLAN.md, "The app", 2.2). A file you wrote applies them all; an untrusted one loses those that could weaken security or touch local files (a proxy, protocols, TLS, Kerberos, accepted certificates, logging), while the rest (the renderer, the statistics overlay, codecs) still apply.
@@ -307,7 +308,7 @@ The session's own options and FreeRDP settings with no `.rdp` key are `rustytsc 
 
    `wsl -d Ubuntu-24.04 --cd /mnt/d/Code/mstsc-linux -- bash tests/live/run.sh`
 
-   Tell the user to switch to it and to follow [LIVE-TEST-GROUPS.md](LIVE-TEST-GROUPS.md) (one connection per group; press Enter in the runner after each case but the group's last). It asks there for the host, gateway, account, password and monitors; never ask for or handle these in chat.
+   Tell the user to switch to it and to follow [LIVE-TEST-GROUPS.md](LIVE-TEST-GROUPS.md) (one connection per group; press Enter in the runner after each case but the group's last). It asks there for the host, gateway, account, password and monitors (only those the chosen cases need); never ask for or handle these in chat.
 4. When the user says it's finished:
    - read `docs/live-results/<stamp>.md` (sanitised) and, for failures, `local/livetest/logs/<id>.log` (the case's part of the log) or `logs/session-<group>.log` (the whole connection);
    - summarise passes, failures and skips with their reasons;
