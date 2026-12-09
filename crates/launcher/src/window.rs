@@ -134,9 +134,7 @@ fn footer() -> gtk::Box {
     };
     row.append(&dim(concat!("rustytsc ", env!("CARGO_PKG_VERSION"))));
     row.append(&dim("·"));
-    let globe = gtk::Image::from_icon_name("web-browser-symbolic");
-    globe.add_css_class("dim-label");
-    row.append(&globe);
+    row.append(&globe());
     let name = URL.trim_start_matches("https://github.com/");
     let link = gtk::LinkButton::with_label(URL, &format!("{name} on GitHub"));
     link.add_css_class("caption");
@@ -158,6 +156,41 @@ fn footer() -> gtk::Box {
     });
     row.append(&link);
     row
+}
+
+/// A globe, drawn in the text's colour (the icon themes have none: Adwaita's
+/// `web-browser-symbolic` is a pointer).
+fn globe() -> gtk::DrawingArea {
+    let a = gtk::DrawingArea::new();
+    a.set_content_width(13);
+    a.set_content_height(13);
+    a.set_valign(gtk::Align::Center);
+    a.add_css_class("dim-label");
+    a.set_draw_func(|a, cr, w, h| {
+        let c = a.color();
+        cr.set_source_rgba(c.red().into(), c.green().into(), c.blue().into(), c.alpha().into());
+        cr.set_line_width(1.0);
+        let (x, y) = (f64::from(w) / 2.0, f64::from(h) / 2.0);
+        let r = x.min(y) - 0.5;
+        cr.arc(x, y, r, 0.0, std::f64::consts::TAU);
+        // The equator and two parallels.
+        cr.move_to(x - r, y);
+        cr.line_to(x + r, y);
+        for dy in [-r * 0.5, r * 0.5] {
+            let half = (r * r - dy * dy).sqrt();
+            cr.move_to(x - half, y + dy);
+            cr.line_to(x + half, y + dy);
+        }
+        let _ = cr.stroke();
+        // A meridian, as an ellipse.
+        cr.save().ok();
+        cr.translate(x, y);
+        cr.scale(0.45, 1.0);
+        cr.arc(0.0, 0.0, r, 0.0, std::f64::consts::TAU);
+        cr.restore().ok();
+        let _ = cr.stroke();
+    });
+    a
 }
 
 /// The app's icon, built in.
@@ -472,15 +505,17 @@ impl Dialog {
         buttons.append(&spacer);
         buttons.append(&connect);
 
-        let content = gtk::Box::new(gtk::Orientation::Vertical, 18);
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
         content.set_margin_top(12);
-        content.set_margin_bottom(18);
+        content.set_margin_bottom(8);
         content.set_margin_start(18);
         content.set_margin_end(18);
         content.append(&compact);
         content.append(&revealer);
         content.append(&buttons);
-        content.append(&footer());
+        let foot = footer();
+        foot.set_margin_top(-4);
+        content.append(&foot);
         self.toasts.set_child(Some(&content));
         let view = adw::ToolbarView::new();
         view.add_top_bar(&header);
