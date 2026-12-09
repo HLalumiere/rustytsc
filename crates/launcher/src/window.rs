@@ -520,7 +520,7 @@ impl Dialog {
         let view = adw::ToolbarView::new();
         view.add_top_bar(&header);
         view.set_content(Some(&self.toasts));
-        self.win.set_content(Some(&view));
+        self.win.set_content(Some(&crate::resize::with_grips(self.win.upcast_ref(), &view)));
         self.win.set_default_widget(Some(&connect));
         crate::wslg::fix_popups(self.win.upcast_ref());
     }

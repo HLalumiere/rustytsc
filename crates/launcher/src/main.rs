@@ -11,6 +11,7 @@ mod args;
 mod devices;
 mod model;
 mod prompts;
+mod resize;
 mod spawn;
 mod store;
 mod window;
