@@ -1,9 +1,9 @@
 # Live test suite
 
 A repeatable full live test of everything rustytsc supports, against a real Windows host. When you ask for "a full live test", Claude builds the client and starts a runner in a Terminal tab. The runner:
-1. asks once for the **host and your credentials**;
+1. asks once for the **host and your credentials**, if a chosen case connects (the launcher's own cases, such as the share buttons, don't);
 2. probes what this machine can do;
-3. asks which monitors to use;
+3. asks which monitors to use, if a chosen case uses them;
 4. runs the catalogue's 106 cases in **47 groups**, one connection each, named after what they test: a group is a shared session's cases, or a case alone ([LIVE-TEST-GROUPS.md](LIVE-TEST-GROUPS.md) walks through them in order);
 5. writes each group's `.rdp` file from scratch and connects once for the whole group.
 
@@ -308,7 +308,7 @@ The session's own options and FreeRDP settings with no `.rdp` key are `rustytsc 
 
    `wsl -d Ubuntu-24.04 --cd /mnt/d/Code/mstsc-linux -- bash tests/live/run.sh`
 
-   Tell the user to switch to it and to follow [LIVE-TEST-GROUPS.md](LIVE-TEST-GROUPS.md) (one connection per group; press Enter in the runner after each case but the group's last). It asks there for the host, gateway, account, password and monitors; never ask for or handle these in chat.
+   Tell the user to switch to it and to follow [LIVE-TEST-GROUPS.md](LIVE-TEST-GROUPS.md) (one connection per group; press Enter in the runner after each case but the group's last). It asks there for the host, gateway, account, password and monitors (only those the chosen cases need); never ask for or handle these in chat.
 4. When the user says it's finished:
    - read `docs/live-results/<stamp>.md` (sanitised) and, for failures, `local/livetest/logs/<id>.log` (the case's part of the log) or `logs/session-<group>.log` (the whole connection);
    - summarise passes, failures and skips with their reasons;
