@@ -120,14 +120,28 @@ fn rdp_filters() -> (gio::ListStore, gtk::FileFilter) {
     (store, f)
 }
 
-/// The project's page, at the bottom of the dialog. WSL has no browser of its own: there
+/// The footer: version, and the project's page. WSL has no browser of its own: there
 /// Windows' default browser opens it.
-fn repo_link() -> gtk::LinkButton {
+fn footer() -> gtk::Box {
     const URL: &str = env!("CARGO_PKG_REPOSITORY");
-    let link = gtk::LinkButton::with_label(URL, URL.trim_start_matches("https://"));
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    row.set_halign(gtk::Align::Center);
+    let dim = |text: &str| {
+        let l = gtk::Label::new(Some(text));
+        l.add_css_class("caption");
+        l.add_css_class("dim-label");
+        l
+    };
+    row.append(&dim(concat!("rustytsc ", env!("CARGO_PKG_VERSION"))));
+    row.append(&dim("·"));
+    let globe = gtk::Image::from_icon_name("web-browser-symbolic");
+    globe.add_css_class("dim-label");
+    row.append(&globe);
+    let name = URL.trim_start_matches("https://github.com/");
+    let link = gtk::LinkButton::with_label(URL, &format!("{name} on GitHub"));
     link.add_css_class("caption");
-    link.set_halign(gtk::Align::Center);
-    link.set_tooltip_text(Some("The rustytsc project: source, issues and releases"));
+    link.set_tooltip_text(Some(URL));
+    link.set_margin_start(-6);
     link.connect_activate_link(|l| {
         if !promptproto::is_wsl() {
             return glib::Propagation::Proceed;
@@ -142,7 +156,8 @@ fn repo_link() -> gtk::LinkButton {
             Err(_) => glib::Propagation::Proceed,
         }
     });
-    link
+    row.append(&link);
+    row
 }
 
 /// The app's icon, built in.
@@ -152,12 +167,14 @@ fn app_icon() -> gdk::Texture {
 }
 
 /// On WSL, WSLg matches a window to its desktop entry by the entry's last name part only
-/// (see `promptproto::app_id`), so the window says `rustytsc` there.
+/// (see `promptproto::app_id`), so the window says `rustytsc` there. Set when it maps:
+/// GtkApplication sets the full id while the window realizes, after a realize handler
+/// (a Wayland trace showed only `io.github.hlalumiere.rustytsc`, so no taskbar icon).
 pub fn fix_app_id(win: &gtk::Window) {
     if !promptproto::is_wsl() {
         return;
     }
-    win.connect_realize(|w| {
+    win.connect_map(|w| {
         if let Some(t) = w.surface().and_then(|s| s.downcast::<gdk_wayland::WaylandToplevel>().ok()) {
             t.set_application_id(promptproto::app_id());
         }
@@ -463,7 +480,7 @@ impl Dialog {
         content.append(&compact);
         content.append(&revealer);
         content.append(&buttons);
-        content.append(&repo_link());
+        content.append(&footer());
         self.toasts.set_child(Some(&content));
         let view = adw::ToolbarView::new();
         view.add_top_bar(&header);
