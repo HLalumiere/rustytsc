@@ -179,6 +179,43 @@ const TIPS: &[(&str, &str)] = &[
     ("rustytsc log file", "Write the log to this file instead of the session's usual log.\nLeave empty for the usual place."),
 ];
 
+/// Why a setting matters for security, for the warning icon beside it and its tooltip:
+/// what someone could do, or what is exposed, with the risky choice.
+pub fn risk(key: &str) -> Option<&'static str> {
+    RISKS.iter().find(|(k, _)| k.eq_ignore_ascii_case(key.trim())).map(|(_, t)| *t)
+}
+
+const RISKS: &[(&str, &str)] = &[
+    // Who you are talking to.
+    ("authentication level", "\"Connect and don't warn me\" connects to whatever answers, even an impostor that then receives your password and sees everything you do."),
+    ("rustytsc certificate fingerprints", "A certificate listed here is trusted without asking. List only fingerprints you have checked with the computer's owner."),
+    ("negotiate security layer", "\"Don't negotiate\" skips the check that both sides agree on the protection, for old computers only."),
+    ("enablecredsspsupport", "Off: you sign in on the remote screen, so the computer shows its sign-in screen to anyone who connects, and its identity is checked less."),
+    ("rustytsc nla", "Off: you sign in on the remote screen, so the computer shows its sign-in screen to anyone who connects, and its identity is checked less."),
+    ("rustytsc tls", "Off: the usual encryption isn't offered, leaving only weaker kinds."),
+    ("rustytsc rdp security", "On: the old RDP encryption can be broken, and someone between you and the computer could force the connection down to it."),
+    ("rustytsc tls min version", "TLS 1.0 and 1.1 have known weaknesses; accept them only for an old computer that has nothing newer."),
+    ("rustytsc tls security level", "0 accepts weak keys and methods that someone between you and the computer could break."),
+    ("rustytsc authentication packages", "Allowing NTLM lets an impostor capture a form of your password it can try to crack; \"!ntlm\" refuses it."),
+    // Your password.
+    ("prompt for credentials", "Off: a saved password signs in by itself, so anyone using this computer as you can open the session."),
+    ("gatewaycredentialssource", "\"Basic\" sends the gateway your password in a simple form; safe only over the encrypted connection to a gateway you trust."),
+    ("promptcredentialonce", "On: the gateway's password is also sent to the computer, so both must be trusted with it."),
+    ("rustytsc kerberos keytab", "A keytab signs in without a password: anyone who can read the file can sign in as you. Keep it private."),
+    ("public mode", "Off: passwords and certificate decisions are kept on this computer; turn it on when others use this computer."),
+    // What the remote computer reaches here.
+    ("redirectclipboard", "On: programs on the remote computer can read whatever you copy here, passwords included, and put text and files on your clipboard."),
+    ("drivestoredirect", "Programs on the remote computer, and anyone else signed in to it as an administrator, can read, change and delete files in the shared folders."),
+    ("redirectdrives", "On: programs on the remote computer can read, change and delete files on every drive here."),
+    ("usbdevicestoredirect", "A device handed over is fully under the remote computer's control, which could, for example, read a USB stick's files or type with a keyboard."),
+    ("redirectsmartcards", "On: the remote computer can use your smart card to sign as you while it is in the reader and unlocked."),
+    ("redirectwebauthn", "On: the remote computer can ask your security key or passkey to sign you in to sites; check what you approve."),
+    ("camerastoredirect", "Programs on the remote computer can turn on and watch the chosen cameras."),
+    ("audiocapturemode", "\"Record from this computer\": programs on the remote computer can listen to your microphone."),
+    ("redirectlocation", "On: programs on the remote computer learn where you are."),
+    ("rustytsc log level", "Trace and Debug logs can hold details of your session, such as clipboard contents; delete them after sharing."),
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,6 +255,15 @@ mod tests {
     fn every_tip_is_for_a_setting() {
         for (k, _) in TIPS {
             assert!(crate::catalog::find(k).is_some(), "a tip for {k}, which isn't in the catalog");
+        }
+    }
+
+    #[test]
+    fn every_risk_is_for_a_shown_setting() {
+        use crate::catalog::{Widget, find};
+        for (k, _) in RISKS {
+            let s = find(k).unwrap_or_else(|| panic!("a risk for {k}, which isn't in the catalog"));
+            assert!(!matches!(s.widget, Widget::Hidden | Widget::Part), "{k} isn't shown");
         }
     }
 }

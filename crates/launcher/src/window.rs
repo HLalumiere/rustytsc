@@ -624,6 +624,12 @@ impl Dialog {
             holder.add_suffix(&choose);
         }
         holder.add_suffix(&reset);
+        // A setting with security implications: a warning sign; its tooltip says why.
+        if let Some(risk) = rdpfile::tips::risk(s.key) {
+            let sign = gtk::Image::builder().icon_name("dialog-warning-symbolic").tooltip_text(format!("Security: {risk}")).valign(gtk::Align::Center).build();
+            sign.add_css_class("warning");
+            holder.add_prefix(&sign);
+        }
         self.rows.borrow_mut().push(Shown { field: *f, row, widget: widget.clone(), reset, search });
         widget
     }

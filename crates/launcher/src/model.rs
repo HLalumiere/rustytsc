@@ -291,10 +291,13 @@ impl Field {
     /// and why the setting does nothing here if so.
     pub fn tooltip(&self) -> String {
         let s = self.setting;
-        let tip = rdpfile::tips::tip(s.key).unwrap_or(s.help);
+        let mut tip = rdpfile::tips::tip(s.key).unwrap_or(s.help).to_string();
+        if let Some(risk) = rdpfile::tips::risk(s.key) {
+            tip = format!("{tip}\n\nSecurity: {risk}");
+        }
         match s.applies {
             catalog::Applies::Ignored(why) => format!("{tip}\nNo effect here: {why}"),
-            _ => tip.to_string(),
+            _ => tip,
         }
     }
 }
