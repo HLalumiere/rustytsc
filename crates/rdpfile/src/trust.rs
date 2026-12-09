@@ -177,6 +177,11 @@ pub fn restrict(file: &RdpFile, allowed: &[Redirection]) -> RdpFile {
     if out.get_int("authentication level").unwrap_or(2) == 0 {
         out.set_int("authentication level", 2);
     }
+    // Settings that could weaken security or touch local files (a proxy, accepted
+    // certificates, TLS versions, log files) only come from files the user wrote.
+    for s in crate::catalog::SETTINGS.iter().filter(|s| s.trust == crate::catalog::Trust::Trusted) {
+        out.remove(s.key);
+    }
     out
 }
 

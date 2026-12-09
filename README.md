@@ -131,6 +131,7 @@ Tested live on WSLg with Notepad.
 
 ### Files and testing
 - **`.rdp` files:** reads and writes standard files (UTF-16 or UTF-8) and keeps settings it doesn't know.
+- **Every setting in one catalog** (`rdpfile::catalog`): each `.rdp` key mstsc and FreeRDP read, with its default, page, label and switch, plus `rustytsc ...` keys for what `.rdp` files have no key for: proxy, TLS versions and security level, Kerberos, keyboard layout and type, GFX codecs, frames in flight, timeouts and keepalive, the gateway's transports, the client name, and the session's own options. A file from elsewhere can't set the ones that could weaken security or touch local files (a proxy, accepted certificates, protocols, Kerberos files, logs): they're dropped, as are its redirections unless you allow them. A test keeps the catalog complete against FreeRDP's own parser and checks each default against FreeRDP's.
 - **mstsc-compatible command line** (see below).
 - **Live test suite:** `bash tests/live/run.sh` runs 103 cases against a real host in 44 groups, one connection each and named after what they test ([docs/LIVE-TEST-GROUPS.md](docs/LIVE-TEST-GROUPS.md) walks through them). Cases that need you show in a panel inside the session window, with Done and verdict buttons; 42 are judged automatically from the log. It skips, with the reason, what the machine can't do, and commits the results without host or account details.
 

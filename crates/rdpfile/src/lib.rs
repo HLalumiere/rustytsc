@@ -13,6 +13,7 @@
 
 mod config;
 mod encoding;
+pub mod catalog;
 pub mod keys;
 pub mod sign;
 pub mod trust;

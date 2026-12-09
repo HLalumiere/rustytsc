@@ -124,6 +124,81 @@ impl SettingsRef {
         Ok(())
     }
 
+    /// A setting's value by FreeRDP's name for it (without `FreeRDP_`), as text: a
+    /// number, `TRUE` or `FALSE`, or the string (empty when unset). `None` for an unknown
+    /// name or a pointer setting.
+    pub fn get_by_name(&self, name: &str) -> Option<String> {
+        use sys::rdp_settings_type as T;
+        let c = cstring(&format!("FreeRDP_{name}"));
+        let key = unsafe { sys::freerdp_settings_get_key_for_name(c.as_ptr()) };
+        if key < 0 {
+            return None;
+        }
+        let ty = unsafe { sys::freerdp_settings_get_type_for_key(key) };
+        let id = key as _;
+        let p = self.ptr;
+        unsafe {
+            Some(match u32::try_from(ty).ok()? {
+                T::RDP_SETTINGS_TYPE_BOOL => (if sys::freerdp_settings_get_bool(p, id) != 0 { "TRUE" } else { "FALSE" }).to_string(),
+                T::RDP_SETTINGS_TYPE_UINT16 => sys::freerdp_settings_get_uint16(p, id).to_string(),
+                T::RDP_SETTINGS_TYPE_INT16 => sys::freerdp_settings_get_int16(p, id).to_string(),
+                T::RDP_SETTINGS_TYPE_UINT32 => sys::freerdp_settings_get_uint32(p, id).to_string(),
+                T::RDP_SETTINGS_TYPE_INT32 => sys::freerdp_settings_get_int32(p, id).to_string(),
+                T::RDP_SETTINGS_TYPE_UINT64 => sys::freerdp_settings_get_uint64(p, id).to_string(),
+                T::RDP_SETTINGS_TYPE_INT64 => sys::freerdp_settings_get_int64(p, id).to_string(),
+                T::RDP_SETTINGS_TYPE_STRING => cstr_opt(sys::freerdp_settings_get_string(p, id)).unwrap_or_default(),
+                _ => return None,
+            })
+        }
+    }
+
+    /// Whether FreeRDP's setting `name` (without `FreeRDP_`) is a boolean.
+    pub fn is_bool_setting(name: &str) -> Option<bool> {
+        let c = cstring(&format!("FreeRDP_{name}"));
+        let ty = unsafe { sys::freerdp_settings_get_type_for_name(c.as_ptr()) };
+        (ty >= 0).then_some(ty == sys::rdp_settings_type::RDP_SETTINGS_TYPE_BOOL as isize)
+    }
+
+    /// Set a setting by FreeRDP's name for it (without `FreeRDP_`) from text: a number,
+    /// `TRUE` or `FALSE`, or a string. FreeRDP checks the value against the setting's
+    /// type and range.
+    pub fn set_by_name(&mut self, name: &str, value: &str) -> Result<(), Error> {
+        let n = cstring(&format!("FreeRDP_{name}"));
+        let v = cstring(value);
+        let ok = unsafe { sys::freerdp_settings_set_value_for_name(self.ptr, n.as_ptr(), v.as_ptr()) };
+        wipe_cstring(v);
+        if ok == 0 {
+            eprintln!("settings: FreeRDP refused {name} = {value:?}");
+            return Err(Error::Setting("a named setting"));
+        }
+        Ok(())
+    }
+
+    /// Apply the catalog settings rustytsc sets by FreeRDP name
+    /// ([`rdpfile::catalog::Applies::FreeRdp`]) that `file` has: an `i` value is a
+    /// number, or 0 and 1 for a boolean setting; an `s` value is the string.
+    pub fn apply_catalog(&mut self, file: &rdpfile::RdpFile) -> Result<(), Error> {
+        use rdpfile::catalog::{Applies, SETTINGS};
+        for s in SETTINGS {
+            let (Applies::FreeRdp(name), Some(e)) = (s.applies, file.get(s.key)) else { continue };
+            let text = match s.ty {
+                rdpfile::ValueType::Int => {
+                    let Some(v) = e.int_value() else { continue };
+                    if Self::is_bool_setting(name) == Some(true) {
+                        (if v != 0 { "TRUE" } else { "FALSE" }).to_string()
+                    } else {
+                        v.to_string()
+                    }
+                }
+                // Empty is "not set": FreeRDP's own choice stays.
+                _ if e.str_value().is_empty() => continue,
+                _ => e.str_value().to_string(),
+            };
+            self.set_by_name(name, &text)?;
+        }
+        Ok(())
+    }
+
     /// Read a string setting as an owned copy; `None` if unset. Invalid UTF-8 is replaced.
     pub fn get_string(&self, key: sys::FreeRDP_Settings_Keys_String::Type) -> Option<String> {
         unsafe { cstr_opt(sys::freerdp_settings_get_string(self.ptr, key)) }
@@ -192,6 +267,7 @@ impl SettingsRef {
         let text = file.canonical_text();
         // FreeRDP refuses an empty file (as when `--set` named only these keys).
         if text.trim().is_empty() {
+            self.apply_catalog(file)?;
             return self.add_devices(&devices, &present);
         }
         unsafe {
@@ -206,6 +282,7 @@ impl SettingsRef {
                 return Err(Error::RdpFile);
             }
         }
+        self.apply_catalog(file)?;
         self.add_devices(&devices, &present)
     }
 
@@ -460,6 +537,58 @@ mod tests {
         assert_eq!(list, "DynamicDrives;/data;work(/home/me/work)");
         assert_eq!(note, "drives: sharing removable media, /data, work(/home/me/work); skipped C:\\ (a Windows drive), D: (a Windows drive), /nope (no such folder), x(/gone) (no such folder)");
         assert_eq!(map("drivestoredirect:s:C:\\\n").unwrap(), (String::new(), "drives: none shared; skipped C:\\ (a Windows drive)".into()));
+    }
+
+    /// Every setting the catalog applies by FreeRDP name exists, has a type its `.rdp`
+    /// type can feed, and starts at the catalog's default once the client defaults are
+    /// in, so the editor shows what a connection really gets.
+    #[test]
+    fn catalog_freerdp_settings_exist_with_their_defaults() {
+        use rdpfile::catalog::{Applies, Default as D, SETTINGS};
+        let mut s = Settings::new().unwrap();
+        let mut wrong = Vec::new();
+        s.apply_client_defaults().unwrap();
+        for c in SETTINGS {
+            let Applies::FreeRdp(name) = c.applies else { continue };
+            let now = s.get_by_name(name).unwrap_or_else(|| panic!("{}: FreeRDP has no {name}", c.key));
+            let boolean = SettingsRef::is_bool_setting(name).unwrap();
+            let want = match (c.ty, c.default) {
+                (rdpfile::ValueType::Int, D::Int(d)) if boolean => (if d != 0 { "TRUE" } else { "FALSE" }).to_string(),
+                (rdpfile::ValueType::Int, D::Int(d)) => d.to_string(),
+                // An empty string is FreeRDP's own choice (the client name is the host name).
+                (rdpfile::ValueType::Str, D::Str("")) if !boolean => continue,
+                (rdpfile::ValueType::Str, D::Str(d)) if !boolean => d.to_string(),
+                _ => panic!("{}: type", c.key),
+            };
+            if now != want {
+                wrong.push(format!("{}: FreeRDP {now:?}, catalog {want:?}", c.key));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn catalog_settings_reach_freerdp() {
+        let file = rdpfile::RdpFile::parse_str(
+            "full address:s:h\nrustytsc proxy type:i:1\nrustytsc proxy host:s:proxy.corp\nrustytsc proxy port:i:8080\n\
+rustytsc avc444:i:0\nrestricted administrative mode:i:1\nrustytsc tls min version:i:772\n",
+        );
+        let mut s = Settings::new().unwrap();
+        s.apply_client_defaults().unwrap();
+        s.apply_rdp_file(&file, FileTrust::Trusted).unwrap();
+        assert_eq!(s.get_by_name("ProxyType").as_deref(), Some("1"));
+        assert_eq!(s.get_by_name("ProxyHostname").as_deref(), Some("proxy.corp"));
+        assert_eq!(s.get_by_name("ProxyPort").as_deref(), Some("8080"));
+        assert_eq!(s.get_by_name("GfxAVC444").as_deref(), Some("FALSE"));
+        assert_eq!(s.get_by_name("RestrictedAdminModeRequired").as_deref(), Some("TRUE"));
+        assert_eq!(s.get_by_name("TLSMinVersion").as_deref(), Some("772"));
+        // An untrusted file can't set a proxy or lower TLS.
+        let mut s = Settings::new().unwrap();
+        s.apply_client_defaults().unwrap();
+        s.apply_rdp_file(&file, FileTrust::Untrusted { allow: &[] }).unwrap();
+        assert_eq!(s.get_by_name("ProxyType").as_deref(), Some("0"));
+        assert_eq!(s.get_by_name("TLSMinVersion").as_deref(), Some("771"));
+        assert_eq!(s.get_by_name("GfxAVC444").as_deref(), Some("FALSE"));
     }
 
     #[test]
