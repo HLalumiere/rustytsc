@@ -627,11 +627,11 @@ impl Dialog {
         }
         let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         buttons.append(&show);
-        // The saved connections: the manager, in a window of its own beside this one.
+        // The saved connections: the manager, in this dialog's place until it closes.
         if self.entry.is_none() {
             let connections = gtk::Button::with_mnemonic("Connect_ions…");
             connections.add_css_class("flat");
-            connections.set_tooltip_text(Some("Your saved connections, in groups: connect, edit and organize them"));
+            connections.set_tooltip_text(Some("Your saved connections, in groups: connect, edit and organize them (this dialog comes back when you close them)"));
             connections.set_action_name(Some("win.manager"));
             buttons.append(&connections);
         }
@@ -1332,9 +1332,10 @@ Only when {}", why.join(" and "));
         l.add_to_directory(file);
     }
 
+    /// The manager in this dialog's place (it comes back when the manager closes).
     fn manager(self: &Rc<Self>) {
         if let Some(l) = self.launcher.upgrade() {
-            l.show_manager();
+            l.show_manager_from(self);
         }
     }
 
