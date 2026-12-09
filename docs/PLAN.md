@@ -301,6 +301,22 @@ Cheapest layer first. Every live finding becomes a unit test, a recorded replay 
 - **A local RDP test server** may not support GFX (Sample) or may need X11 (shadow). If neither works, step 2 runs against recorded replays only.
 - **One more crate** (`argon2`), unless scrypt is preferred.
 
+## Versions
+Set 2026-12-09 from where things stood: **0.5.0**. M0 to M3 are done, and they are the core client (connecting, full screen on several monitors, GPU rendering and video). M4 and M5 are mostly done but partly untested (gateway, Kerberos, Entra ID, and a bare-metal check). M6 has P1 to P3 of seven steps, and no CI or packages.
+
+Each milestone below that completes raises the minor version and gets a `vX.Y.0` tag:
+
+| Version | When |
+|---|---|
+| 0.5.0 | the starting point (tagged `v0.5.0`) |
+| 0.6.0 | M4 done: redirection complete, smart cards, touch and pen included |
+| 0.7.0 | M5 done: RD Gateway, Kerberos/KDC proxy and Entra ID checked live |
+| 0.8.0 | P4: the manager window |
+| 0.9.0 | P5 and P6: connections in tabs, detaching and coming back |
+| 1.0.0 | P7, CI and packages (Flatpak, deb, rpm), and the bare-metal checks passed |
+
+- **Patch versions:** a feature branch merged within a milestone, a fix, or an optimization raises the patch version (0.5.1, 0.5.2, ...). These merges get no tag; only milestones are tagged.
+
 ## Milestones
 - **M0 — Foundation:** workspace, vendored FreeRDP build in WSL2, `freerdp-sys` bindgen, `rdpfile` with a test corpus of real-world .rdp files (UTF-16 with BOM, signed, RemoteApp, gateway), and `layout` with its unit tests.
 - **M1 — First pixels:** single window (xdg_toplevel), NLA connection, Stage A rendering, keyboard and mouse, text clipboard, cert prompt, CLI `/v:`.
