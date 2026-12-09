@@ -139,7 +139,7 @@ fn footer() -> gtk::Box {
     let link = gtk::LinkButton::with_label(URL, &format!("{name} on GitHub"));
     link.add_css_class("caption");
     link.set_tooltip_text(Some(URL));
-    link.set_margin_start(-10);
+    link.set_margin_start(-12);
     link.connect_activate_link(|l| {
         if !promptproto::is_wsl() {
             return glib::Propagation::Proceed;
