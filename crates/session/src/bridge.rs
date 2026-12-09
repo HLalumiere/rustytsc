@@ -194,7 +194,7 @@ impl Handler for Bridge {
             return None;
         }
         if matches!(req.reason, AuthReason::SmartcardPin | AuthReason::FidoPin) {
-            return prompt::credentials(req);
+            return prompt::credentials(req, None).map(|(c, _)| c);
         }
         if let Some(c) = prompt::from_runner() {
             return Some(c);
@@ -225,13 +225,12 @@ impl Handler for Bridge {
                 Found::Unavailable(_) => {}
             }
         }
-        let c = prompt::credentials(req)?;
-        if let (true, Some(t), Some(password)) = (can_save, target, &c.password) {
+        let offer = target.as_ref().filter(|_| can_save).map(Target::describe);
+        let (c, remember) = prompt::credentials(req, offer.as_deref())?;
+        if let (true, Some(t), Some(password)) = (remember, target, &c.password) {
             let user = prompt::account(c.domain.as_deref(), c.username.as_deref()).unwrap_or_default();
-            if prompt::yes(&format!("Remember these credentials for {} in the keyring? [y/N]: ", t.describe())) {
-                // Saved once they are accepted (see `connected`).
-                self.keyring.to_save.push((t, keyring::Saved { user, password: password.clone() }));
-            }
+            // Saved once they are accepted (see `connected`).
+            self.keyring.to_save.push((t, keyring::Saved { user, password: password.clone() }));
         }
         Some(c)
     }
@@ -283,6 +282,7 @@ impl Handler for Bridge {
                 }
             });
         }
+        crate::launcher::status(promptproto::Status::Connected);
         let _ = self.tx.send(Event::Connected(width, height));
     }
 
@@ -345,10 +345,12 @@ impl Handler for Bridge {
 
     /// Tell the Wayland thread, which shows it over the desktop.
     fn reconnecting(&mut self, attempt: u32, max: u32) {
+        crate::launcher::status(promptproto::Status::Reconnecting { attempt, max });
         let _ = self.tx.send(Event::Reconnecting(attempt, max));
     }
 
     fn reconnected(&mut self) {
+        crate::launcher::status(promptproto::Status::Connected);
         let _ = self.tx.send(Event::Reconnected);
     }
 

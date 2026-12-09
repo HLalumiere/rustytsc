@@ -860,6 +860,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "promptproto"
+version = "0.1.0"
+dependencies = [
+ "zeroize",
+]
+
+[[package]]
 name = "quick-xml"
 version = "0.41.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -970,6 +977,7 @@ dependencies = [
  "pango",
  "pangocairo",
  "png",
+ "promptproto",
  "rdpfile",
  "sctk-adwaita",
  "smithay-client-toolkit",

@@ -5,24 +5,28 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd};
 use std::time::{Duration, Instant};
 
-/// Pipes the live test runner hands down, named on the command line: credentials
-/// (`--credentials-fd`) and the test panel's two pipes (`--test-fd`).
+/// Descriptors handed down, named on the command line: the live test runner's credentials
+/// pipe (`--credentials-fd`) and test panel pipes (`--test-fd`), and the launcher's socket
+/// (`--prompt-fd`).
 #[derive(Default)]
 pub struct Inherited {
     pub credentials: Option<std::fs::File>,
     pub test: Option<(std::fs::File, std::fs::File)>,
+    pub prompt: Option<std::os::unix::net::UnixStream>,
 }
 
-static INHERITED: std::sync::Mutex<Inherited> = std::sync::Mutex::new(Inherited { credentials: None, test: None });
+static INHERITED: std::sync::Mutex<Inherited> = std::sync::Mutex::new(Inherited { credentials: None, test: None, prompt: None });
 
-/// Claim the runner's pipes. Call first thing in `main`, while no other thread runs and
-/// before the process opens any descriptor of its own: a descriptor named on the command line
-/// is only taken if it is an open pipe, so a mistyped number can't make us read and close
-/// something else.
-pub fn claim_inherited(credentials: Option<i32>, test: Option<(i32, i32)>) {
-    let credentials = credentials.and_then(inherited);
-    let test = test.filter(|(a, b)| a != b).and_then(|(a, b)| Some((inherited(a)?, inherited(b)?)));
-    *INHERITED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Inherited { credentials, test };
+/// Claim the runner's pipes and the launcher's socket. Call first thing in `main`, while
+/// no other thread runs and before the process opens any descriptor of its own: a
+/// descriptor named on the command line is only taken if it is open and of the right
+/// kind (a pipe, a socket), so a mistyped number can't make us read and close something
+/// else.
+pub fn claim_inherited(credentials: Option<i32>, test: Option<(i32, i32)>, prompt: Option<i32>) {
+    let credentials = credentials.and_then(|fd| inherited(fd, libc::S_IFIFO));
+    let test = test.filter(|(a, b)| a != b).and_then(|(a, b)| Some((inherited(a, libc::S_IFIFO)?, inherited(b, libc::S_IFIFO)?)));
+    let prompt = prompt.and_then(|fd| inherited(fd, libc::S_IFSOCK)).map(|f| std::os::unix::net::UnixStream::from(std::os::fd::OwnedFd::from(f)));
+    *INHERITED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Inherited { credentials, test, prompt };
 }
 
 /// The runner's credentials pipe, once.
@@ -35,19 +39,25 @@ pub fn take_test_pipes() -> Option<(std::fs::File, std::fs::File)> {
     INHERITED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).test.take()
 }
 
-/// Own descriptor `fd` if it is an open pipe other than stdin/stdout/stderr.
-fn inherited(fd: i32) -> Option<std::fs::File> {
+/// The launcher's socket, once.
+pub fn take_prompt() -> Option<std::os::unix::net::UnixStream> {
+    INHERITED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).prompt.take()
+}
+
+/// Own descriptor `fd` if it is open, of this file type (`S_IFIFO`, `S_IFSOCK`), and not
+/// stdin, stdout or stderr.
+fn inherited(fd: i32, kind: libc::mode_t) -> Option<std::fs::File> {
     use std::os::fd::FromRawFd;
     if fd <= 2 {
         return None;
     }
     // SAFETY: fstat only reads the descriptor's status into a zeroed struct.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(fd, &mut st) } != 0 || st.st_mode & libc::S_IFMT != libc::S_IFIFO {
+    if unsafe { libc::fstat(fd, &mut st) } != 0 || st.st_mode & libc::S_IFMT != kind {
         return None;
     }
     // SAFETY: called from `claim_inherited` before this process opened any descriptor of
-    // its own, so an open pipe here came from our parent and is ours to own and close.
+    // its own, so an open descriptor here came from our parent and is ours to own and close.
     Some(unsafe { std::fs::File::from_raw_fd(fd) })
 }
 
@@ -135,15 +145,24 @@ mod tests {
         let (r, mut w) = io::pipe().unwrap();
         w.write_all(b"x").unwrap();
         drop(w);
-        let mut f = inherited(r.into_raw_fd()).expect("a pipe is taken");
+        let mut f = inherited(r.into_raw_fd(), libc::S_IFIFO).expect("a pipe is taken");
         let mut s = String::new();
         f.read_to_string(&mut s).unwrap();
         assert_eq!(s, "x");
         // A regular file, a closed descriptor and the standard streams are left alone.
         let file = std::fs::File::open("/proc/self/stat").unwrap();
-        assert!(inherited(file.as_raw_fd()).is_none());
-        assert!(inherited(1_000_000).is_none());
-        assert!(inherited(0).is_none());
+        assert!(inherited(file.as_raw_fd(), libc::S_IFIFO).is_none());
+        assert!(inherited(1_000_000, libc::S_IFIFO).is_none());
+        assert!(inherited(0, libc::S_IFIFO).is_none());
+    }
+
+    #[test]
+    fn the_prompt_socket_must_be_a_socket() {
+        use std::os::fd::{AsRawFd, IntoRawFd};
+        let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (r, _w) = io::pipe().unwrap();
+        assert!(inherited(r.as_raw_fd(), libc::S_IFSOCK).is_none());
+        assert!(inherited(a.into_raw_fd(), libc::S_IFSOCK).is_some());
     }
 
     #[test]

@@ -1,0 +1,162 @@
+//! mstsc's "Don't ask me again for remote connections to this computer": the answer to
+//! an untrusted file's consent prompt, kept per remote computer and gateway, so the next
+//! file for the same place that asks for no more than was asked then connects without
+//! the question, with the same redirections allowed.
+//!
+//! Kept in `$XDG_CONFIG_HOME/rustytsc/consent` (else `~/.config/rustytsc/consent`), one
+//! line per place: host, gateway, what was asked for, what was allowed (tab-separated;
+//! redirections by name, comma-separated). Not read or written with `/public`.
+
+use std::path::PathBuf;
+
+use rdpfile::trust::{Assessment, Redirection};
+
+/// Where a file connects: its computer (lower case, with the port unless 3389) and its
+/// gateway (lower case, empty for none).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Place {
+    pub host: String,
+    pub gateway: String,
+}
+
+impl Place {
+    /// The place a file goes to; `None` without a computer, or with names that can't be
+    /// stored on one line (control characters: nothing is remembered for those).
+    pub fn of(a: &Assessment) -> Option<Self> {
+        let t = a.target.as_ref()?;
+        let host = if t.port == rdpfile::DEFAULT_PORT { t.host.to_lowercase() } else { format!("{}:{}", t.host.to_lowercase(), t.port) };
+        let gateway = a.gateway.as_deref().unwrap_or("").to_lowercase();
+        let ok = |s: &str| !s.is_empty() && !s.chars().any(char::is_control);
+        (ok(&host) && (gateway.is_empty() || ok(&gateway))).then_some(Self { host, gateway })
+    }
+}
+
+/// One remembered answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Answer {
+    place: Place,
+    requested: Vec<Redirection>,
+    allowed: Vec<Redirection>,
+}
+
+fn names(v: &[Redirection]) -> String {
+    v.iter().map(|r| r.name()).collect::<Vec<_>>().join(",")
+}
+
+fn parse_names(s: &str) -> Option<Vec<Redirection>> {
+    s.split(',').filter(|n| !n.is_empty()).map(Redirection::from_name).collect()
+}
+
+fn parse(text: &str) -> Vec<Answer> {
+    text.lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            let [host, gateway, requested, allowed] = f[..] else { return None };
+            Some(Answer {
+                place: Place { host: host.to_string(), gateway: gateway.to_string() },
+                requested: parse_names(requested)?,
+                allowed: parse_names(allowed)?,
+            })
+        })
+        .collect()
+}
+
+fn format(answers: &[Answer]) -> String {
+    answers.iter().map(|a| format!("{}\t{}\t{}\t{}\n", a.place.host, a.place.gateway, names(&a.requested), names(&a.allowed))).collect()
+}
+
+/// What to allow for a file asking for `requested` at `place`, from `answers`: the answer
+/// kept for that place, if the file asks for nothing beyond what was asked then.
+fn find(answers: &[Answer], place: &Place, requested: &[Redirection]) -> Option<Vec<Redirection>> {
+    let a = answers.iter().find(|a| &a.place == place)?;
+    requested.iter().all(|r| a.requested.contains(r)).then(|| requested.iter().copied().filter(|r| a.allowed.contains(r)).collect())
+}
+
+/// Keep (or replace) the answer for a place.
+fn put(answers: &mut Vec<Answer>, place: Place, requested: &[Redirection], allowed: &[Redirection]) {
+    answers.retain(|a| a.place != place);
+    answers.push(Answer { place, requested: requested.to_vec(), allowed: allowed.to_vec() });
+}
+
+fn path() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+    Some(base.join("rustytsc").join("consent"))
+}
+
+fn load() -> Vec<Answer> {
+    path().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| parse(&t)).unwrap_or_default()
+}
+
+/// The redirections to allow without asking, if the user said not to ask again for this
+/// place and the file asks for no more than it did then.
+pub fn lookup(place: &Place, requested: &[Redirection]) -> Option<Vec<Redirection>> {
+    find(&load(), place, requested)
+}
+
+/// Remember an answer (written to a new file, then renamed over the old one; mode 0600).
+pub fn save(place: Place, requested: &[Redirection], allowed: &[Redirection]) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let p = path().ok_or("no home folder")?;
+    let dir = p.parent().ok_or("no folder")?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mut answers = load();
+    put(&mut answers, place, requested, allowed);
+    let tmp = p.with_extension(format!("new{}", std::process::id()));
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    let res = f.write_all(format(&answers).as_bytes()).and_then(|_| f.sync_all()).and_then(|_| std::fs::rename(&tmp, &p));
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("{}: {e}", p.display()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Redirection as R;
+
+    fn place(s: &str) -> Place {
+        Place::of(&rdpfile::trust::assess(&rdpfile::RdpFile::parse_str(s))).unwrap()
+    }
+
+    #[test]
+    fn places_are_lower_case_with_odd_ports() {
+        assert_eq!(place("full address:s:Host.Example\n"), Place { host: "host.example".into(), gateway: String::new() });
+        assert_eq!(place("full address:s:h:3390\ngatewayhostname:s:GW\n"), Place { host: "h:3390".into(), gateway: "gw".into() });
+        assert!(Place::of(&rdpfile::trust::assess(&rdpfile::RdpFile::parse_str("redirectclipboard:i:1\n"))).is_none());
+    }
+
+    #[test]
+    fn an_answer_holds_for_no_more_than_was_asked() {
+        let mut v = Vec::new();
+        let p = Place { host: "h".into(), gateway: String::new() };
+        put(&mut v, p.clone(), &[R::Clipboard, R::Drives], &[R::Clipboard]);
+        // The same request, or less: the same answer, never more than asked.
+        assert_eq!(find(&v, &p, &[R::Clipboard, R::Drives]), Some(vec![R::Clipboard]));
+        assert_eq!(find(&v, &p, &[R::Drives]), Some(vec![]));
+        // More than was asked then: ask again.
+        assert_eq!(find(&v, &p, &[R::Clipboard, R::Usb]), None);
+        // Another computer, or the same one through a gateway: ask.
+        assert_eq!(find(&v, &Place { host: "h2".into(), gateway: String::new() }, &[R::Clipboard]), None);
+        assert_eq!(find(&v, &Place { host: "h".into(), gateway: "gw".into() }, &[R::Clipboard]), None);
+        // A new answer replaces the old one.
+        put(&mut v, p.clone(), &[R::Clipboard], &[]);
+        assert_eq!(v.len(), 1);
+        assert_eq!(find(&v, &p, &[R::Clipboard, R::Drives]), None);
+    }
+
+    #[test]
+    fn the_file_round_trips_and_skips_junk() {
+        let mut v = Vec::new();
+        put(&mut v, Place { host: "a".into(), gateway: "gw".into() }, &[R::Clipboard, R::Drives], &[R::Drives]);
+        put(&mut v, Place { host: "b:3390".into(), gateway: String::new() }, &[], &[]);
+        let text = format(&v);
+        assert_eq!(parse(&text), v);
+        assert_eq!(parse("junk\nh\t\tclipboard,floppy\tclipboard\n"), vec![]);
+    }
+}

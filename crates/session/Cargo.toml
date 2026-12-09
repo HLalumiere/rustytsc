@@ -26,6 +26,8 @@ media = { path = "../media" }
 audio = { path = "../audio" }
 # The live test runner's panel messages (used only under RUSTYTSC_TEST_FD).
 panelproto = { path = "../panelproto" }
+# Prompts and status for the rustytsc launcher (used only under --prompt-fd).
+promptproto = { path = "../promptproto" }
 # Clipboard images (PNG to and from Windows bitmaps).
 png = "0.17"
 zeroize.workspace = true

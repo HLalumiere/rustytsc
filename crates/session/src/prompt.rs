@@ -1,5 +1,6 @@
-//! Terminal prompts for credentials and certificates. They stand in until the launcher's
-//! GTK dialogs exist. Without a controlling terminal every prompt answers "cancel".
+//! Prompts for credentials and certificates: the launcher's GTK dialogs when it started
+//! the session (`--prompt-fd`, see `crate::launcher`), else the terminal. Without either
+//! every prompt answers "cancel".
 
 use std::io::{BufRead, Read, Write};
 
@@ -126,9 +127,56 @@ pub(crate) fn tell(text: &str) {
     }
 }
 
-/// Ask for credentials, pre-filled from the request. `DOMAIN\user` splits into domain
-/// and user; `user@realm` is passed whole. `None` if the user gives no password.
-pub fn credentials(req: &AuthRequest) -> Option<Credentials> {
+/// Ask for credentials, pre-filled from the request: in the launcher's dialog when it
+/// started us, else on the terminal. `DOMAIN\user` splits into domain and user;
+/// `user@realm` is passed whole. `None` if the user gives no password. With
+/// `remember_for` (what a keyring entry would be for: "the remote computer host"), also
+/// asks whether to remember them, which the flag answers.
+pub fn credentials(req: &AuthRequest, remember_for: Option<&str>) -> Option<(Credentials, bool)> {
+    if crate::launcher::present() {
+        return from_launcher(req, remember_for.is_some());
+    }
+    let c = terminal_credentials(req)?;
+    let remember = remember_for.is_some_and(|t| yes(&format!("Remember these credentials for {t} in the keyring? [y/N]: ")));
+    Some((c, remember))
+}
+
+/// The kind of sign-in a request is.
+fn auth_kind(req: &AuthRequest) -> promptproto::AuthKind {
+    match req.reason {
+        AuthReason::Gateway => promptproto::AuthKind::Gateway,
+        AuthReason::SmartcardPin => promptproto::AuthKind::SmartcardPin,
+        AuthReason::FidoPin => promptproto::AuthKind::FidoPin,
+        _ => promptproto::AuthKind::Server,
+    }
+}
+
+/// Ask the launcher (see [`credentials`]). The host and account it shows are cleaned:
+/// they come from the file or the server.
+fn from_launcher(req: &AuthRequest, remember: bool) -> Option<(Credentials, bool)> {
+    let kind = auth_kind(req);
+    let user = account(req.domain.as_deref(), req.username.as_deref()).map(|u| clean(&u, false)).unwrap_or_default();
+    let host = req.host.as_deref().map(|h| clean(h, false)).unwrap_or_default();
+    let retry = req.has_password || req.retry;
+    let answer = crate::launcher::ask(|id| promptproto::ToLauncher::Credentials { id, kind, host, user, retry, remember });
+    let Some(promptproto::ToSession::Credentials { answer: Some(mut a), .. }) = answer else {
+        return None;
+    };
+    if a.password.as_str().is_empty() {
+        return None;
+    }
+    // Moved out, not copied: the Secret left behind is empty.
+    let password = std::mem::take(&mut *a.password.0);
+    let (domain, username) = if kind.is_pin() || a.user.is_empty() {
+        (req.domain.clone(), req.username.clone())
+    } else {
+        split_account(&a.user)
+    };
+    Some((Credentials { username, domain, password: Some(password) }, a.remember && remember))
+}
+
+/// Ask on the terminal (see [`credentials`]).
+fn terminal_credentials(req: &AuthRequest) -> Option<Credentials> {
     let pin = matches!(req.reason, AuthReason::SmartcardPin | AuthReason::FidoPin);
     let what = match req.reason {
         AuthReason::Gateway => "gateway",
@@ -226,6 +274,27 @@ fn read_credentials(mut r: impl BufRead) -> Option<Credentials> {
 /// Show a certificate (its fields sanitized, see [`clean`]) and ask whether to trust it. "Always" is offered only when
 /// `allow_store` (not in `/public` mode). Anything but a clear yes rejects.
 pub fn certificate(cert: &CertificateInfo, allow_store: bool) -> CertificateDecision {
+    if crate::launcher::present() {
+        let c = |s: &str| clean(s, false);
+        let answer = crate::launcher::ask(|id| promptproto::ToLauncher::Certificate {
+            id,
+            host: c(&cert.host),
+            port: cert.port,
+            gateway: cert.gateway,
+            subject: c(&cert.subject),
+            issuer: c(&cert.issuer),
+            fingerprint: if cert.fingerprint_is_pem { String::new() } else { c(&cert.fingerprint) },
+            previous: cert.old_fingerprint.as_deref().map(c).unwrap_or_default(),
+            changed: cert.changed,
+            mismatch: cert.mismatch,
+            allow_always: allow_store,
+        });
+        return match answer {
+            Some(promptproto::ToSession::Certificate { decision: promptproto::CertDecision::Once, .. }) => CertificateDecision::AcceptThisSession,
+            Some(promptproto::ToSession::Certificate { decision: promptproto::CertDecision::Always, .. }) if allow_store => CertificateDecision::AcceptPermanently,
+            _ => CertificateDecision::Reject,
+        };
+    }
     let target = if cert.gateway { "RD Gateway" } else { "remote computer" };
     tell(&format!("\nThe identity of the {target} {}:{} cannot be verified.", clean(&cert.host, false), cert.port));
     if cert.changed {

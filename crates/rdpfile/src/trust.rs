@@ -67,6 +67,30 @@ impl Redirection {
         }
     }
 
+    /// The short name used on command lines (`--allow=clipboard,drives`) and between
+    /// processes.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Clipboard => "clipboard",
+            Self::Printers => "printers",
+            Self::Drives => "drives",
+            Self::SmartCards => "smartcards",
+            Self::WebAuthn => "webauthn",
+            Self::SerialPorts => "ports",
+            Self::PointOfService => "pos",
+            Self::PlugAndPlay => "pnp",
+            Self::Usb => "usb",
+            Self::Cameras => "cameras",
+            Self::Microphone => "microphone",
+            Self::Location => "location",
+        }
+    }
+
+    /// The redirection [`Self::name`] gives, in any case.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|r| r.name().eq_ignore_ascii_case(name.trim()))
+    }
+
     /// Whether `file` turns this redirection on, using mstsc defaults for absent keys.
     pub fn requested_by(self, file: &RdpFile) -> bool {
         let flag = |k: &str, default: bool| file.get_int(k).map_or(default, |v| v != 0);
@@ -228,6 +252,15 @@ drivestoredirect:s:*\nredirectwebauthn:i:1\nusbdevicestoredirect:s:*\nalternate 
         // The canonical text FreeRDP receives carries the explicit "off" values.
         let canon = f.canonical_text();
         assert!(canon.contains("redirectwebauthn:i:0\r\n") && canon.contains("redirectprinters:i:0\r\n"));
+    }
+
+    #[test]
+    fn names_round_trip() {
+        for r in Redirection::ALL {
+            assert_eq!(Redirection::from_name(r.name()), Some(r));
+            assert_eq!(Redirection::from_name(&r.name().to_uppercase()), Some(r));
+        }
+        assert_eq!(Redirection::from_name("floppy"), None);
     }
 
     #[test]

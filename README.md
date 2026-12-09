@@ -37,7 +37,7 @@ Early development. **M0 to M3 are done; M4 (redirection) and M5 (enterprise) are
 | **M3: Acceleration** | GPU graphics pipeline, H.264 color conversion and decoding on the GPU, frame pacing, relative mouse | ✅ Done (video CPU 47% → 12%; zero-copy and relative mouse still need bare metal) |
 | **M4: Redirection** | Audio playback and microphone, rich clipboard and file copy, drives, printers, smart cards, USB, cameras, touch and pen | 🚧 In progress (audio, microphone, clipboard, drives, printers, cameras, USB devices and a fixed location done) |
 | **M5: Enterprise** | RD Gateway, Kerberos/KDC proxy, Entra ID (AAD) sign-in, RemoteApp, signed `.rdp` files, libsecret credential storage, auto-reconnect | 🚧 In progress (signed files, auto-reconnect and saved credentials done; RemoteApp mostly done) |
-| **M6: App and packaging** | GTK4 connection dialog with mstsc's tabs, Save As `.rdp`, Flatpak, deb/rpm, CI | ⏳ Planned |
+| **M6: App and packaging** | GTK4 connection dialog with mstsc's tabs, Save As `.rdp`, Flatpak, deb/rpm, CI | 🚧 In progress (the launcher's prompt channel is in; the dialog is next) |
 
 Details: [docs/PLAN.md](docs/PLAN.md) (design), [docs/STATUS.md](docs/STATUS.md) (what is done and verified), and [docs/LIVE-TESTS.md](docs/LIVE-TESTS.md) (the live test suite, with results in [docs/live-results](docs/live-results)).
 
@@ -88,6 +88,7 @@ Everything here was tested live against a Windows 11 host on WSLg, unless it say
   - a summary shows where the file connects and what it asks for;
   - its redirections stay off unless you allow them, by number in the prompt or with `--allow`;
   - nothing connects without a yes, and with no terminal to ask on it doesn't connect;
+  - after a yes it offers mstsc's "don't ask me again for connections to this computer": the next file for the same computer (and gateway) that asks for no more is connected with the same answer, without the question (kept in `~/.config/rustytsc/consent`; not with `/public`);
   - `--trust-file` applies a file you wrote yourself, and `--connect-untrusted` skips the question for scripts (the file stays restricted).
 - **Signed `.rdp` files** (`rdpsign.exe`) are checked as mstsc checks them: the summary names the publisher when the signature holds and the certificate chains to an authority this machine trusts, and says so when it doesn't. A file changed after signing, or with a secure setting outside its signature, is refused (`--trust-file` overrides). Redirections still need `--allow`, as mstsc still asks.
 - **Reliable UDP transport** (MS-RDPEUDP, through FreeRDP's client, still marked experimental there): when the server offers it, the graphics, audio and other dynamic channels move to a UDP tunnel next to the TCP connection, as with mstsc. Not through a gateway or proxy; lossy UDP isn't implemented. `--tcp-only` keeps everything on TCP. On a fast LAN it matches TCP; Wi-Fi isn't tested yet.

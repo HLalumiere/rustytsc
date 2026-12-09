@@ -1,5 +1,5 @@
-//! Asking before an `.rdp` file connects (milestone M6's dialog, on the terminal until
-//! then). A file from an email or a download decides where the session goes and what it
+//! Asking before an `.rdp` file connects: in the launcher's dialog when it started the
+//! session, else on the terminal. A file from an email or a download decides where the session goes and what it
 //! can reach, so, as mstsc does, the user sees what it asks for and agrees first. Its
 //! redirections are off unless the user allows them (here, or with `--allow`); files made
 //! by the user themselves skip all this with `--trust-file`.
@@ -7,13 +7,14 @@
 use rdpfile::sign::Signature;
 use rdpfile::trust::{Assessment, Redirection};
 
-use crate::prompt::{clean, line, tell};
+use crate::prompt::{clean, line, tell, yes};
 
 /// What the user decided.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Consent {
     /// Connect, with these redirections (a subset of what the file asks for).
-    Connect(Vec<Redirection>),
+    /// `remember`: don't ask again for this computer (see `crate::remembered`).
+    Connect { allowed: Vec<Redirection>, remember: bool },
     /// Don't connect (a no, an empty answer, or no terminal to ask on).
     Refuse,
 }
@@ -27,9 +28,14 @@ fn heading(a: &Assessment) -> &'static str {
     }
 }
 
-/// Ask on the terminal. `preset` is `--allow` from the command line, which answers the
-/// question about redirections; the user still confirms the connection.
-pub fn ask(a: &Assessment, preset: Option<&[Redirection]>) -> Consent {
+/// Ask, in the launcher's dialog when it started us, else on the terminal. `preset` is
+/// `--allow` from the command line, which answers the question about redirections (the
+/// dialog shows them ticked); the user still confirms the connection. `can_remember`
+/// offers "don't ask again for this computer".
+pub fn ask(a: &Assessment, preset: Option<&[Redirection]>, can_remember: bool) -> Consent {
+    if crate::launcher::present() {
+        return from_launcher(a, preset, can_remember);
+    }
     tell(&format!("\n{}\n{}", heading(a), clean(&a.to_string(), true)));
     let requested = &a.redirections;
     let allowed: Vec<Redirection> = match preset {
@@ -55,7 +61,35 @@ pub fn ask(a: &Assessment, preset: Option<&[Redirection]>) -> Consent {
     tell(&format!("Allowed: {}", if names.is_empty() { "nothing".into() } else { names.join(", ") }));
     let host = a.target.as_ref().map_or_else(|| "the remote computer".into(), |t| clean(&t.host, false));
     match line(&format!("Connect to {host}? [y/N]: "), true).map(|s| s.to_ascii_lowercase()).as_deref() {
-        Some("y" | "yes") => Consent::Connect(allowed),
+        Some("y" | "yes") => {
+            let remember = can_remember && yes(&format!("Don't ask again for connections to {host} that ask for no more than this? [y/N]: "));
+            Consent::Connect { allowed, remember }
+        }
+        _ => Consent::Refuse,
+    }
+}
+
+/// Ask the launcher (see [`ask`]). What it allows is kept to what the file asks for.
+fn from_launcher(a: &Assessment, preset: Option<&[Redirection]>, can_remember: bool) -> Consent {
+    let requested = &a.redirections;
+    let names = |v: &mut dyn Iterator<Item = &Redirection>| v.map(|r| r.name().to_string()).collect::<Vec<_>>();
+    let req_names = names(&mut requested.iter());
+    let preset_names = names(&mut requested.iter().filter(|r| preset.is_some_and(|p| p.contains(r))));
+    let host = a.target.as_ref().map(|t| clean(&t.host, false)).unwrap_or_default();
+    let answer = crate::launcher::ask(|id| promptproto::ToLauncher::Consent {
+        id,
+        heading: heading(a).to_string(),
+        summary: clean(&a.to_string(), true),
+        host,
+        requested: req_names,
+        preset: preset_names,
+        remember: can_remember,
+    });
+    match answer {
+        Some(promptproto::ToSession::Consent { allowed: Some(v), remember, .. }) => Consent::Connect {
+            allowed: requested.iter().copied().filter(|r| v.iter().any(|n| n == r.name())).collect(),
+            remember: remember && can_remember,
+        },
         _ => Consent::Refuse,
     }
 }

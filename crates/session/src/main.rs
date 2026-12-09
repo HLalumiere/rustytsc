@@ -22,9 +22,11 @@ mod desktop;
 mod flags;
 mod keymap;
 mod keyring;
+mod launcher;
 mod outputs;
 mod pipe;
 mod prompt;
+mod remembered;
 mod render;
 mod sound;
 mod testdrop;
@@ -71,7 +73,10 @@ fn main() -> ExitCode {
     // didn't open ourselves when they are claimed, first thing, on this only thread.
     let parsed = cli::parse(std::env::args().skip(1));
     if let Ok(o) = &parsed {
-        pipe::claim_inherited(o.credentials_fd, o.test_fd);
+        pipe::claim_inherited(o.credentials_fd, o.test_fd, o.prompt_fd);
+    }
+    if let Some(s) = pipe::take_prompt() {
+        launcher::attach(s);
     }
     render::quiet_driver_probing();
     line_buffered_stdout();
@@ -87,17 +92,20 @@ fn main() -> ExitCode {
         Ok(o) => o,
         Err(e) => {
             eprintln!("rustytsc-session: {e}\n(--help lists the switches)");
+            launcher::status(promptproto::Status::Ended { ok: false, message: e });
             return ExitCode::from(2);
         }
     };
     if let Err(e) = apply_process_options(&opts) {
         eprintln!("rustytsc-session: {e}");
+        launcher::status(promptproto::Status::Ended { ok: false, message: e });
         return ExitCode::from(2);
     }
     match run(opts) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("rustytsc-session: {e}");
+            launcher::status(promptproto::Status::Ended { ok: false, message: e });
             ExitCode::from(2)
         }
     }
@@ -280,6 +288,7 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
     }
     let shown = prompt::clean(&host, false);
     eprintln!("connecting to {shown} ({}x{}{})", size.0, size.1, if fullscreen { ", fullscreen" } else { "" });
+    launcher::status(promptproto::Status::Connecting { host: shown.clone() });
     // The cleaned name: the host comes from a possibly untrusted file, and the title is
     // shown by the compositor and our own title bar.
     app.title = match &opts.title {
@@ -342,38 +351,62 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
         s.disconnect();
         s.join();
     }
-    Ok(match app.ended.take().unwrap_or(DisconnectReason::Local) {
-        DisconnectReason::Local => ExitCode::SUCCESS,
+    // What the launcher shows in a dialog: failures and unexpected ends, as mstsc does.
+    let (code, ok, message) = match app.ended.take().unwrap_or(DisconnectReason::Local) {
+        DisconnectReason::Local => (ExitCode::SUCCESS, true, String::new()),
         DisconnectReason::Server { error_info } => {
+            let mut message = String::new();
             if freerdp::logged_off(error_info) {
                 eprintln!("The remote session was logged off.");
             } else if freerdp::ended_on_purpose(error_info) {
                 eprintln!("The remote session was disconnected.");
             } else if error_info != 0 {
-                eprintln!("The remote session ended (error info {error_info:#x}).");
+                message = format!("The remote session ended (error info {error_info:#x}).");
+                eprintln!("{message}");
             }
-            ExitCode::SUCCESS
+            (ExitCode::SUCCESS, true, message)
         }
         DisconnectReason::Error(e) => {
-            eprintln!("Connection failed: {e}");
-            ExitCode::from(1)
+            let message = format!("Connection failed: {e}");
+            eprintln!("{message}");
+            (ExitCode::from(1), false, message)
         }
-    })
+    };
+    launcher::status(promptproto::Status::Ended { ok, message });
+    Ok(code)
 }
 
 /// An untrusted file: print what it asks for, then ask the user (unless
-/// `--connect-untrusted`). The redirections allowed, or an error if the user said no.
+/// `--connect-untrusted`, or the user said not to ask again for this computer: see
+/// `remembered`). The redirections allowed, or an error if the user said no.
 fn file_consent(opts: &cli::Options, f: &RdpFile) -> Result<Vec<Redirection>, String> {
     let a = rdpfile::trust::assess(f);
     let preset = (!opts.allow.is_empty()).then_some(opts.allow.as_slice());
+    // Not with /public: nothing is kept on this machine.
+    let place = remembered::Place::of(&a).filter(|_| !opts.public);
+    let kept = place.as_ref().and_then(|p| remembered::lookup(p, &a.redirections));
     let allowed = if opts.connect_untrusted {
         // The live tests look for these lines.
         eprintln!("{}", prompt::clean(&a.to_string(), true));
         a.redirections.iter().copied().filter(|r| preset.is_some_and(|p| p.contains(r))).collect()
+    } else if let (Some(p), Some(v)) = (&place, kept) {
+        eprintln!("{}", prompt::clean(&a.to_string(), true));
+        eprintln!("consent: not asking: you said not to ask again for {} (in ~/.config/rustytsc/consent)", prompt::clean(&p.host, false));
+        v
     } else {
-        match consent::ask(&a, preset) {
-            consent::Consent::Connect(v) => v,
+        match consent::ask(&a, preset, place.is_some()) {
+            consent::Consent::Connect { allowed, remember } => {
+                if let (true, Some(p)) = (remember, place) {
+                    let host = prompt::clean(&p.host, false);
+                    match remembered::save(p, &a.redirections, &allowed) {
+                        Ok(()) => eprintln!("consent: won't ask again for {host} while a file asks for no more than this"),
+                        Err(e) => eprintln!("consent: couldn't remember the answer: {}", prompt::clean(&e, false)),
+                    }
+                }
+                allowed
+            }
             consent::Consent::Refuse => {
+                launcher::status(promptproto::Status::Cancelled);
                 return Err("not connecting: the file wasn't accepted (it needs a yes on the terminal; --trust-file for a file you made yourself)".into());
             }
         }

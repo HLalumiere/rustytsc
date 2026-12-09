@@ -1,0 +1,161 @@
+//! The `rustytsc` launcher's side of the session, when it started us with `--prompt-fd`:
+//! prompts go to it as GTK dialogs instead of the terminal, and the session tells it how
+//! the connection goes (crate `promptproto`). Without the socket every function here
+//! does nothing and [`ask`] returns `None`, so callers fall back to the terminal.
+
+use std::io::Write;
+use std::os::unix::net::UnixStream;
+use std::sync::Mutex;
+
+use promptproto::{LineReader, Status, ToLauncher, ToSession};
+
+/// The socket, split: answers are read under `reader` (held for a whole question, so
+/// questions from two threads take turns), and lines are written under `writer` (held
+/// only for one write, so a status line never waits for a question to be answered).
+struct Link {
+    reader: Mutex<LineReader<UnixStream>>,
+    writer: Mutex<UnixStream>,
+    next_id: std::sync::atomic::AtomicU32,
+}
+
+static LINK: Mutex<Option<std::sync::Arc<Link>>> = Mutex::new(None);
+
+fn link() -> Option<std::sync::Arc<Link>> {
+    LINK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+}
+
+/// Take over the socket the launcher handed down (claimed in `main`), if any.
+pub fn attach(stream: UnixStream) {
+    let Ok(writer) = stream.try_clone() else {
+        eprintln!("launcher: couldn't use its socket; asking on the terminal");
+        return;
+    };
+    let l = Link { reader: Mutex::new(LineReader::new(stream)), writer: Mutex::new(writer), next_id: 1.into() };
+    *LINK.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::sync::Arc::new(l));
+}
+
+/// A launcher started us: its dialogs ask the questions.
+pub fn present() -> bool {
+    link().is_some()
+}
+
+/// Write one message; `false` if the launcher is gone.
+fn send(l: &Link, m: &ToLauncher) -> bool {
+    let line = m.encode();
+    let mut w = l.writer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    w.write_all(line.as_bytes()).and_then(|_| w.flush()).is_ok()
+}
+
+/// Tell the launcher how the connection goes (nothing without one).
+pub fn status(s: Status) {
+    if let Some(l) = link() {
+        send(&l, &ToLauncher::Status(s));
+    }
+}
+
+/// Ask the launcher, `make` building the request from its id, and wait for the answer
+/// to it. `None` without a launcher, or if it went away or answered nonsense: the caller
+/// treats that as a cancel (fail closed).
+pub fn ask(make: impl FnOnce(u32) -> ToLauncher) -> Option<ToSession> {
+    let l = link()?;
+    let mut reader = l.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let id = l.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if !send(&l, &make(id)) {
+        eprintln!("launcher: gone; the question counts as cancelled");
+        return None;
+    }
+    loop {
+        match reader.read_line() {
+            Ok(Some(line)) => match ToSession::decode(&line) {
+                Some(a) if a.id() == id => return Some(a),
+                // An answer to an older question (one we gave up on): skip it.
+                Some(_) => continue,
+                None => {
+                    eprintln!("launcher: an answer that isn't one; the question counts as cancelled");
+                    return None;
+                }
+            },
+            Ok(None) | Err(_) => {
+                eprintln!("launcher: gone; the question counts as cancelled");
+                return None;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use promptproto::CertDecision;
+
+    /// Serialize tests that use the process-wide link.
+    pub(crate) static LOCK: Mutex<()> = Mutex::new(());
+
+    /// A fake launcher on a thread: answers each request with `answer(request)`, and
+    /// returns every line it got when the session side drops its link.
+    pub(crate) fn fake_launcher(answer: impl Fn(&ToLauncher) -> Option<ToSession> + Send + 'static) -> std::thread::JoinHandle<Vec<ToLauncher>> {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        attach(ours);
+        std::thread::spawn(move || {
+            let mut w = theirs.try_clone().unwrap();
+            let mut r = LineReader::new(theirs);
+            let mut got = Vec::new();
+            while let Ok(Some(l)) = r.read_line() {
+                let m = ToLauncher::decode(&l).expect("a message");
+                if let Some(a) = answer(&m) {
+                    w.write_all(a.encode().as_bytes()).unwrap();
+                }
+                got.push(m);
+            }
+            got
+        })
+    }
+
+    /// Drop the link, so the fake launcher sees the end of input.
+    pub(crate) fn detach() {
+        *LINK.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    #[test]
+    fn questions_get_their_answers_and_status_goes_through() {
+        let _g = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let t = fake_launcher(|m| match m {
+            // An answer to some other question first: skipped.
+            ToLauncher::Certificate { id, .. } => Some(ToSession::Certificate { id: *id, decision: CertDecision::Once }),
+            _ => None,
+        });
+        assert!(present());
+        status(Status::Connecting { host: "h".into() });
+        let a = ask(|id| ToLauncher::Certificate {
+            id,
+            host: "h".into(),
+            port: 3389,
+            gateway: false,
+            subject: String::new(),
+            issuer: String::new(),
+            fingerprint: String::new(),
+            previous: String::new(),
+            changed: false,
+            mismatch: false,
+            allow_always: true,
+        });
+        assert!(matches!(a, Some(ToSession::Certificate { decision: CertDecision::Once, .. })));
+        detach();
+        let got = t.join().unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0], ToLauncher::Status(Status::Connecting { host: "h".into() }));
+        assert!(!present());
+    }
+
+    #[test]
+    fn a_launcher_that_goes_away_cancels() {
+        let _g = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        attach(ours);
+        drop(theirs);
+        let a = ask(|id| ToLauncher::Credentials { id, kind: promptproto::AuthKind::Server, host: "h".into(), user: String::new(), retry: false, remember: false });
+        assert_eq!(a, None);
+        detach();
+        assert_eq!(ask(|_| ToLauncher::Status(Status::Connected)), None);
+    }
+}

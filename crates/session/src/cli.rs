@@ -16,22 +16,6 @@ use std::path::PathBuf;
 
 use rdpfile::trust::Redirection;
 
-/// `--allow` names, as mstsc's Local Resources tab lists them.
-const ALLOW_NAMES: [(&str, Redirection); 12] = [
-    ("clipboard", Redirection::Clipboard),
-    ("printers", Redirection::Printers),
-    ("drives", Redirection::Drives),
-    ("smartcards", Redirection::SmartCards),
-    ("webauthn", Redirection::WebAuthn),
-    ("ports", Redirection::SerialPorts),
-    ("pos", Redirection::PointOfService),
-    ("pnp", Redirection::PlugAndPlay),
-    ("usb", Redirection::Usb),
-    ("cameras", Redirection::Cameras),
-    ("microphone", Redirection::Microphone),
-    ("location", Redirection::Location),
-];
-
 /// `--debug` topics.
 pub const DEBUG_TOPICS: [&str; 6] = ["clip", "audio", "stats", "window", "frames", "rail"];
 
@@ -130,6 +114,9 @@ pub struct Options {
     pub capabilities: bool,
     // Ours: the live test runner's (not in the usage text).
     pub credentials_fd: Option<i32>,
+    /// `--prompt-fd`: the launcher's socket (crate `promptproto`); prompts go there
+    /// instead of the terminal.
+    pub prompt_fd: Option<i32>,
     pub test_fd: Option<(i32, i32)>,
     /// `--test-drop=tcp:20`, checked by [`crate::testdrop`].
     pub test_drop: Option<String>,
@@ -219,7 +206,7 @@ fn takes_value(name: &str) -> Option<bool> {
         | "capabilities" => false,
         "allow" | "set" | "location" | "user" | "domain" | "cert-fingerprint" | "audio-latency" | "audio-backend" | "renderer"
         | "decoder" | "title" | "app" | "app-args" | "debug" | "log-level" | "log-filter" | "log-file" | "credentials-fd" | "test-fd"
-        | "test-drop" => true,
+        | "test-drop" | "prompt-fd" => true,
         _ => return None,
     })
 }
@@ -395,7 +382,7 @@ fn ours_value(o: &mut Options, name: &str, v: &str) -> Result<(), String> {
         "allow" => {
             for name in v.split(',') {
                 let name = name.trim().to_ascii_lowercase();
-                let r = ALLOW_NAMES.iter().find(|(n, _)| *n == name).map(|(_, r)| *r);
+                let r = Redirection::from_name(&name);
                 o.allow.push(r.ok_or_else(|| format!("--allow: unknown redirection {name}"))?);
             }
         }
@@ -458,6 +445,7 @@ fn ours_value(o: &mut Options, name: &str, v: &str) -> Result<(), String> {
         "log-filter" => o.log_filter = Some(v.to_string()),
         "log-file" => o.log_file = Some(PathBuf::from(v)),
         "credentials-fd" => o.credentials_fd = Some(fd(v)?),
+        "prompt-fd" => o.prompt_fd = Some(fd(v)?),
         "test-fd" => {
             let (a, b) = v.split_once(',').ok_or_else(|| bad("two descriptors, A,B"))?;
             let (a, b) = (fd(a)?, fd(b)?);
@@ -614,6 +602,8 @@ mod tests {
 
     #[test]
     fn runner_options() {
+        assert_eq!(p("/v:h --prompt-fd=7").unwrap().prompt_fd, Some(7));
+        assert!(p("/v:h --prompt-fd=1").is_err());
         let o = p("/v:h --credentials-fd=3 --test-fd=4,5 --test-drop=udp:20").unwrap();
         assert_eq!((o.credentials_fd, o.test_fd, o.test_drop.as_deref()), (Some(3), Some((4, 5)), Some("udp:20")));
         assert!(p("/v:h --credentials-fd=1").is_err(), "stdio isn't a pipe of the runner's");

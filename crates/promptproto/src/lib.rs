@@ -1,0 +1,573 @@
+//! Messages between the `rustytsc` launcher and a `rustytsc-session` it started, one per
+//! line over a Unix socket the launcher hands down as `--prompt-fd=N`.
+//!
+//! The session asks ([`ToLauncher`]: credentials, a certificate, consent for an untrusted
+//! `.rdp` file) and waits for the answer ([`ToSession`]), so its prompts show as GTK
+//! dialogs while the session itself has no GTK dependency. It also reports how the
+//! connection goes ([`Status`]), so the launcher can show mstsc's error dialogs. Without
+//! `--prompt-fd` the session asks on the terminal, as before.
+//!
+//! A line is tab-separated fields; `\`, tab and newline inside a field are escaped as
+//! `\\`, `\t` and `\n`. Lists inside a field are comma-separated. Lines that carry a
+//! password are built and read in buffers that are wiped ([`LineReader`], [`Secret`]).
+//!
+//! Text in these messages comes from the server or from an untrusted file: the session
+//! cleans control and bidi characters before sending, and the launcher shows it as plain
+//! text, never markup.
+
+use std::io::{self, Read};
+
+use zeroize::{Zeroize, Zeroizing};
+
+/// The session's option naming the socket.
+pub const OPTION: &str = "--prompt-fd";
+
+/// The longest line either side accepts.
+pub const MAX_LINE: usize = 64 * 1024;
+
+/// A password, wiped when dropped, never shown by `Debug`.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct Secret(pub Zeroizing<String>);
+
+impl Secret {
+    pub fn new(s: String) -> Self {
+        Self(Zeroizing::new(s))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Secret(..)")
+    }
+}
+
+/// Who the credentials are for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthKind {
+    Server,
+    Gateway,
+    /// A smart card PIN (no user name).
+    SmartcardPin,
+    /// A security key PIN (no user name).
+    FidoPin,
+}
+
+impl AuthKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Server => "server",
+            Self::Gateway => "gateway",
+            Self::SmartcardPin => "smartcard-pin",
+            Self::FidoPin => "fido-pin",
+        }
+    }
+
+    fn from_name(s: &str) -> Option<Self> {
+        [Self::Server, Self::Gateway, Self::SmartcardPin, Self::FidoPin].into_iter().find(|k| k.name() == s)
+    }
+
+    /// A PIN rather than an account and password.
+    pub fn is_pin(self) -> bool {
+        matches!(self, Self::SmartcardPin | Self::FidoPin)
+    }
+}
+
+/// What the user decided about a certificate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CertDecision {
+    Reject,
+    /// For this connection only.
+    Once,
+    /// Remember it (FreeRDP's known hosts). Only offered when the request allows it.
+    Always,
+}
+
+impl CertDecision {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Reject => "reject",
+            Self::Once => "once",
+            Self::Always => "always",
+        }
+    }
+
+    fn from_name(s: &str) -> Option<Self> {
+        [Self::Reject, Self::Once, Self::Always].into_iter().find(|d| d.name() == s)
+    }
+}
+
+/// How the connection goes, for the launcher (no answer expected).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Status {
+    /// Connecting to this host (cleaned).
+    Connecting { host: String },
+    /// Signed in; the window is up.
+    Connected,
+    /// The connection dropped; trying again.
+    Reconnecting { attempt: u32, max: u32 },
+    /// The user declined to connect (the consent prompt): nothing to report.
+    Cancelled,
+    /// The session is ending. `message` is what mstsc would show in a dialog (empty for a
+    /// normal end: closed, logged off, disconnected on purpose); `ok` is false for a
+    /// failure.
+    Ended { ok: bool, message: String },
+}
+
+/// What the session asks or tells the launcher.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToLauncher {
+    /// Sign-in: an account and password (or a PIN). `user` is the account to pre-fill
+    /// (`DOMAIN\user` or `user@realm`, may be empty). `retry`: the last ones were
+    /// rejected. `remember`: offer to save them in the keyring (mstsc's "Remember me").
+    Credentials { id: u32, kind: AuthKind, host: String, user: String, retry: bool, remember: bool },
+    /// A certificate that can't be verified. `fingerprint` is empty when FreeRDP gave a
+    /// PEM; `previous` is the stored one's when `changed`. `allow_always`: offer to
+    /// remember it (not with `/public`).
+    Certificate {
+        id: u32,
+        host: String,
+        port: u16,
+        gateway: bool,
+        subject: String,
+        issuer: String,
+        fingerprint: String,
+        previous: String,
+        changed: bool,
+        mismatch: bool,
+        allow_always: bool,
+    },
+    /// An `.rdp` file that isn't trusted: the sentence above the summary, the summary,
+    /// the host it connects to, the redirections it asks for and those already allowed
+    /// (`--allow`), by [`rdpfile`'s names](https://docs.rs/rdpfile). `remember`: offer
+    /// "Don't ask me again for connections to this computer".
+    Consent { id: u32, heading: String, summary: String, host: String, requested: Vec<String>, preset: Vec<String>, remember: bool },
+    Status(Status),
+}
+
+/// The launcher's answers, each to the request with the same `id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToSession {
+    /// `None`: cancelled.
+    Credentials { id: u32, answer: Option<CredAnswer> },
+    Certificate { id: u32, decision: CertDecision },
+    /// `allowed: None`: don't connect.
+    Consent { id: u32, allowed: Option<Vec<String>>, remember: bool },
+}
+
+impl ToSession {
+    /// The request this answers.
+    pub fn id(&self) -> u32 {
+        match self {
+            Self::Credentials { id, .. } | Self::Certificate { id, .. } | Self::Consent { id, .. } => *id,
+        }
+    }
+}
+
+/// Typed credentials.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CredAnswer {
+    /// As typed: `DOMAIN\user`, `user` or `user@realm` (empty for a PIN).
+    pub user: String,
+    pub password: Secret,
+    /// Save them in the keyring once they are accepted.
+    pub remember: bool,
+}
+
+/// One line: fields escaped and joined, newline included. Built in one buffer sized up
+/// front, so a password in it leaves no copy behind; the caller wipes it ([`Zeroizing`]).
+fn line(fields: &[&str]) -> Zeroizing<String> {
+    let cap = fields.iter().map(|f| 2 * f.len() + 1).sum::<usize>() + 1;
+    let mut out = Zeroizing::new(String::with_capacity(cap));
+    for (i, f) in fields.iter().enumerate() {
+        if i > 0 {
+            out.push('\t');
+        }
+        for c in f.chars() {
+            match c {
+                '\\' => out.push_str("\\\\"),
+                '\t' => out.push_str("\\t"),
+                '\n' => out.push_str("\\n"),
+                '\r' => {}
+                c => out.push(c),
+            }
+        }
+    }
+    out.push('\n');
+    out
+}
+
+/// Undo [`line`]'s escaping of one field (never longer than its input, so sized once).
+fn unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match it.next() {
+            Some('t') => out.push('\t'),
+            Some('n') => out.push('\n'),
+            Some(other) => out.push(other),
+            None => {}
+        }
+    }
+    out
+}
+
+/// The fields of one line, wiped when dropped.
+struct Fields(Vec<String>);
+
+impl Fields {
+    fn parse(l: &str) -> Self {
+        Self(l.trim_end_matches(['\r', '\n']).split('\t').map(unescape).collect())
+    }
+
+    fn tag(&self) -> &str {
+        self.0.first().map_or("", String::as_str)
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Field `i`, moved out (no copy).
+    fn take(&mut self, i: usize) -> String {
+        std::mem::take(&mut self.0[i])
+    }
+
+    fn flag(&self, i: usize) -> Option<bool> {
+        match self.0[i].as_str() {
+            "1" => Some(true),
+            "0" => Some(false),
+            _ => None,
+        }
+    }
+
+    fn num<T: std::str::FromStr>(&self, i: usize) -> Option<T> {
+        self.0[i].parse().ok()
+    }
+
+    fn list(&self, i: usize) -> Vec<String> {
+        self.0[i].split(',').filter(|s| !s.is_empty()).map(str::to_string).collect()
+    }
+}
+
+impl Drop for Fields {
+    fn drop(&mut self) {
+        for f in &mut self.0 {
+            f.zeroize();
+        }
+    }
+}
+
+fn b(v: bool) -> &'static str {
+    if v {
+        "1"
+    } else {
+        "0"
+    }
+}
+
+impl ToLauncher {
+    /// One line, newline included.
+    pub fn encode(&self) -> Zeroizing<String> {
+        match self {
+            Self::Credentials { id, kind, host, user, retry, remember } => {
+                line(&["credentials", &id.to_string(), kind.name(), host, user, b(*retry), b(*remember)])
+            }
+            Self::Certificate { id, host, port, gateway, subject, issuer, fingerprint, previous, changed, mismatch, allow_always } => line(&[
+                "certificate",
+                &id.to_string(),
+                host,
+                &port.to_string(),
+                b(*gateway),
+                subject,
+                issuer,
+                fingerprint,
+                previous,
+                b(*changed),
+                b(*mismatch),
+                b(*allow_always),
+            ]),
+            Self::Consent { id, heading, summary, host, requested, preset, remember } => {
+                line(&["consent", &id.to_string(), heading, summary, host, &requested.join(","), &preset.join(","), b(*remember)])
+            }
+            Self::Status(s) => match s {
+                Status::Connecting { host } => line(&["connecting", host]),
+                Status::Connected => line(&["connected"]),
+                Status::Reconnecting { attempt, max } => line(&["reconnecting", &attempt.to_string(), &max.to_string()]),
+                Status::Cancelled => line(&["cancelled"]),
+                Status::Ended { ok, message } => line(&["ended", b(*ok), message]),
+            },
+        }
+    }
+
+    /// Parse one line; `None` if it isn't a message.
+    pub fn decode(l: &str) -> Option<Self> {
+        let mut f = Fields::parse(l);
+        Some(match (f.tag(), f.len()) {
+            ("credentials", 7) => Self::Credentials {
+                id: f.num(1)?,
+                kind: AuthKind::from_name(&f.0[2])?,
+                host: f.take(3),
+                user: f.take(4),
+                retry: f.flag(5)?,
+                remember: f.flag(6)?,
+            },
+            ("certificate", 12) => Self::Certificate {
+                id: f.num(1)?,
+                port: f.num(3)?,
+                gateway: f.flag(4)?,
+                changed: f.flag(9)?,
+                mismatch: f.flag(10)?,
+                allow_always: f.flag(11)?,
+                host: f.take(2),
+                subject: f.take(5),
+                issuer: f.take(6),
+                fingerprint: f.take(7),
+                previous: f.take(8),
+            },
+            ("consent", 8) => Self::Consent {
+                id: f.num(1)?,
+                requested: f.list(5),
+                preset: f.list(6),
+                remember: f.flag(7)?,
+                heading: f.take(2),
+                summary: f.take(3),
+                host: f.take(4),
+            },
+            ("connecting", 2) => Self::Status(Status::Connecting { host: f.take(1) }),
+            ("connected", 1) => Self::Status(Status::Connected),
+            ("reconnecting", 3) => Self::Status(Status::Reconnecting { attempt: f.num(1)?, max: f.num(2)? }),
+            ("cancelled", 1) => Self::Status(Status::Cancelled),
+            ("ended", 3) => Self::Status(Status::Ended { ok: f.flag(1)?, message: f.take(2) }),
+            _ => return None,
+        })
+    }
+}
+
+impl ToSession {
+    /// One line, newline included (it may hold a password: wiped when dropped).
+    pub fn encode(&self) -> Zeroizing<String> {
+        match self {
+            Self::Credentials { id, answer: None } => line(&["credentials", &id.to_string(), "0"]),
+            Self::Credentials { id, answer: Some(a) } => {
+                line(&["credentials", &id.to_string(), "1", &a.user, a.password.as_str(), b(a.remember)])
+            }
+            Self::Certificate { id, decision } => line(&["certificate", &id.to_string(), decision.name()]),
+            Self::Consent { id, allowed: None, remember } => line(&["consent", &id.to_string(), "0", "", b(*remember)]),
+            Self::Consent { id, allowed: Some(v), remember } => line(&["consent", &id.to_string(), "1", &v.join(","), b(*remember)]),
+        }
+    }
+
+    /// Parse one line; `None` if it isn't a message.
+    pub fn decode(l: &str) -> Option<Self> {
+        let mut f = Fields::parse(l);
+        Some(match (f.tag(), f.len()) {
+            ("credentials", 3) if !f.flag(2)? => Self::Credentials { id: f.num(1)?, answer: None },
+            ("credentials", 6) if f.flag(2)? => Self::Credentials {
+                id: f.num(1)?,
+                answer: Some(CredAnswer { remember: f.flag(5)?, user: f.take(3), password: Secret::new(f.take(4)) }),
+            },
+            ("certificate", 3) => Self::Certificate { id: f.num(1)?, decision: CertDecision::from_name(&f.0[2])? },
+            ("consent", 5) => Self::Consent { id: f.num(1)?, allowed: f.flag(2)?.then(|| f.list(3)), remember: f.flag(4)? },
+            _ => return None,
+        })
+    }
+}
+
+/// Reads lines from a stream into a fixed buffer that is wiped as it is used and when
+/// dropped (no `BufReader`, whose buffer would keep a password after it is freed).
+pub struct LineReader<R> {
+    inner: R,
+    buf: Box<[u8]>,
+    len: usize,
+}
+
+impl<R: Read> LineReader<R> {
+    pub fn new(inner: R) -> Self {
+        Self { inner, buf: vec![0u8; MAX_LINE].into_boxed_slice(), len: 0 }
+    }
+
+    /// The next line without its newline; `None` at end of input (a partial last line is
+    /// dropped). A line longer than [`MAX_LINE`] or not UTF-8 is an `InvalidData` error.
+    pub fn read_line(&mut self) -> io::Result<Option<Zeroizing<String>>> {
+        loop {
+            if let Some(pos) = self.buf[..self.len].iter().position(|&c| c == b'\n') {
+                let mut bytes = Vec::with_capacity(pos);
+                bytes.extend_from_slice(&self.buf[..pos]);
+                let rest = self.len - (pos + 1);
+                self.buf.copy_within(pos + 1..self.len, 0);
+                self.buf[rest..self.len].zeroize();
+                self.len = rest;
+                return match String::from_utf8(bytes) {
+                    Ok(s) => Ok(Some(Zeroizing::new(s))),
+                    Err(e) => {
+                        e.into_bytes().zeroize();
+                        Err(io::Error::new(io::ErrorKind::InvalidData, "a line that isn't UTF-8"))
+                    }
+                };
+            }
+            if self.len == self.buf.len() {
+                self.buf.zeroize();
+                self.len = 0;
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "a line too long"));
+            }
+            match self.inner.read(&mut self.buf[self.len..]) {
+                Ok(0) => {
+                    self.buf[..self.len].zeroize();
+                    self.len = 0;
+                    return Ok(None);
+                }
+                Ok(n) => self.len += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+impl<R> Drop for LineReader<R> {
+    fn drop(&mut self) {
+        self.buf.zeroize();
+    }
+}
+
+/// Whether we run under WSL (WSLg's compositor).
+pub fn is_wsl() -> bool {
+    std::path::Path::new("/dev/dxg").exists()
+}
+
+/// The app_id rustytsc's windows carry, which desktops match to the desktop entry for the
+/// icon: the entry's name (`data/io.github.hlalumiere.rustytsc.desktop`). WSLg keys each
+/// entry by the last dot-separated part of its file name only and compares the app_id to
+/// that as it is, so there the app_id is that part.
+pub fn app_id() -> &'static str {
+    if is_wsl() {
+        "rustytsc"
+    } else {
+        APP_ID
+    }
+}
+
+/// The application's id: the desktop entry's name, the D-Bus name, the icon name.
+pub const APP_ID: &str = "io.github.hlalumiere.rustytsc";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requests_round_trip() {
+        let all = [
+            ToLauncher::Credentials { id: 1, kind: AuthKind::Gateway, host: "gw.example".into(), user: "CORP\\al\tice".into(), retry: true, remember: false },
+            ToLauncher::Credentials { id: 2, kind: AuthKind::FidoPin, host: String::new(), user: String::new(), retry: false, remember: true },
+            ToLauncher::Certificate {
+                id: 3,
+                host: "h".into(),
+                port: 3389,
+                gateway: false,
+                subject: "CN=h\nO=x".into(),
+                issuer: "CN=ca\\".into(),
+                fingerprint: "aa:bb".into(),
+                previous: String::new(),
+                changed: false,
+                mismatch: true,
+                allow_always: true,
+            },
+            ToLauncher::Consent {
+                id: 4,
+                heading: "The publisher can't be identified.".into(),
+                summary: "Remote computer: h\nRequests access to: Drives".into(),
+                host: "h".into(),
+                requested: vec!["drives".into(), "clipboard".into()],
+                preset: vec![],
+                remember: true,
+            },
+            ToLauncher::Status(Status::Connecting { host: "h".into() }),
+            ToLauncher::Status(Status::Connected),
+            ToLauncher::Status(Status::Reconnecting { attempt: 2, max: 20 }),
+            ToLauncher::Status(Status::Cancelled),
+            ToLauncher::Status(Status::Ended { ok: false, message: "Connection failed: refused".into() }),
+            ToLauncher::Status(Status::Ended { ok: true, message: String::new() }),
+        ];
+        for m in all {
+            let l = m.encode();
+            assert!(l.ends_with('\n') && l.matches('\n').count() == 1, "{l:?}");
+            assert_eq!(ToLauncher::decode(&l), Some(m));
+        }
+    }
+
+    #[test]
+    fn answers_round_trip() {
+        let all = [
+            ToSession::Credentials { id: 1, answer: None },
+            ToSession::Credentials { id: 2, answer: Some(CredAnswer { user: "CORP\\alice".into(), password: Secret::new("p\tw\\x\n".into()), remember: true }) },
+            ToSession::Certificate { id: 3, decision: CertDecision::Always },
+            ToSession::Consent { id: 4, allowed: None, remember: false },
+            ToSession::Consent { id: 5, allowed: Some(vec![]), remember: true },
+            ToSession::Consent { id: 6, allowed: Some(vec!["clipboard".into(), "drives".into()]), remember: false },
+        ];
+        for m in all {
+            let l = m.encode();
+            assert_eq!(ToSession::decode(&l).as_ref(), Some(&m), "{l:?}");
+            assert_eq!(ToSession::decode(&l).unwrap().id(), m.id());
+        }
+    }
+
+    #[test]
+    fn junk_is_not_a_message() {
+        for l in ["", "credentials", "credentials\tx\t0", "certificate\t1\tmaybe", "consent\t1\t2\t\t0", "hello\n"] {
+            assert_eq!(ToSession::decode(l), None, "{l:?}");
+        }
+        for l in ["", "credentials\t1\tnobody\th\tu\t0\t0", "ended\t1", "certificate\t1"] {
+            assert_eq!(ToLauncher::decode(l), None, "{l:?}");
+        }
+    }
+
+    #[test]
+    fn debug_hides_the_password() {
+        let a = CredAnswer { user: "u".into(), password: Secret::new("hunter2".into()), remember: false };
+        assert!(!format!("{a:?}").contains("hunter2"));
+    }
+
+    #[test]
+    fn reader_splits_lines_and_stops_at_eof() {
+        let data = b"one\ntwo\nthree";
+        let mut r = LineReader::new(&data[..]);
+        assert_eq!(r.read_line().unwrap().as_deref().map(String::as_str), Some("one"));
+        assert_eq!(r.read_line().unwrap().as_deref().map(String::as_str), Some("two"));
+        assert!(r.read_line().unwrap().is_none()); // "three" has no newline
+    }
+
+    #[test]
+    fn reader_refuses_huge_and_invalid_lines() {
+        let big = vec![b'x'; MAX_LINE + 10];
+        assert_eq!(LineReader::new(&big[..]).read_line().unwrap_err().kind(), io::ErrorKind::InvalidData);
+        let bad = b"\xff\xfe\n";
+        assert_eq!(LineReader::new(&bad[..]).read_line().unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn reader_takes_lines_split_across_reads() {
+        struct Drip(Vec<u8>);
+        impl Read for Drip {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                if self.0.is_empty() {
+                    return Ok(0);
+                }
+                out[0] = self.0.remove(0);
+                Ok(1)
+            }
+        }
+        let mut r = LineReader::new(Drip(b"ab\ncd\n".to_vec()));
+        assert_eq!(r.read_line().unwrap().unwrap().as_str(), "ab");
+        assert_eq!(r.read_line().unwrap().unwrap().as_str(), "cd");
+        assert!(r.read_line().unwrap().is_none());
+    }
+}
