@@ -361,6 +361,12 @@ impl SettingsRef {
         self.set_bool(B::FreeRDP_GfxProgressive, true)?;
         self.set_bool(B::FreeRDP_GfxProgressiveV2, true)?;
         self.set_bool(B::FreeRDP_RemoteFxCodec, true)?;
+        // A desktop's cache (up to 25,600 tiles, the server's 100 MB), not FreeRDP's small
+        // one (4,096): less is sent again. `rustytsc small cache:i:1` brings it back.
+        self.set_bool(B::FreeRDP_GfxSmallCache, false)?;
+        // No standard RDP security unless asked (`rustytsc rdp security:i:1`): its
+        // encryption is weak, and offering it lets someone in between force it.
+        self.set_bool(B::FreeRDP_RdpSecurity, false)?;
         self.set_bool(B::FreeRDP_SupportDisplayControl, true)?;
         self.set_bool(B::FreeRDP_DynamicResolutionUpdate, true)?;
         self.set_bool(B::FreeRDP_HasExtendedMouseEvent, true)?;
