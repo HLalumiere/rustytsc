@@ -22,6 +22,8 @@ pub enum Action {
     Import { paths: Vec<PathBuf>, into: Option<String> },
     /// `--directory-password`: set, change or remove the directory's password.
     DirectoryPassword,
+    /// `--manager`: the connection manager window.
+    Manager,
     Help,
     Version,
 }
@@ -78,6 +80,7 @@ the desktop keyring, else its password):
                            (repeatable; creates the directory if there is none yet)
   --into=Group/Sub         the group --import adds to (else the top)
   --directory-password     set, change or remove the directory's password
+  --manager                open the connection manager (the directory as a tree)
 
   /?, --help       this help
   --version        print the version
@@ -123,6 +126,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Args, String> {
     let mut imports: Vec<PathBuf> = Vec::new();
     let mut into: Option<String> = None;
     let mut directory_password = false;
+    let mut manager = false;
     // `--connect NAME` and `--import PATH`: the next argument is the value.
     let mut wants: Option<&str> = None;
     for a in args {
@@ -163,6 +167,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Args, String> {
             },
             (true, "into") => into = Some(a.split_once('=').map(|(_, v)| v.to_string()).ok_or("--into=Group/Sub")?),
             (true, "directory-password") => directory_password = true,
+            (true, "manager") => manager = true,
             (true, "session-binary") => {
                 let v = a.split_once('=').map(|(_, v)| v).filter(|v| !v.is_empty()).ok_or("--session-binary=PATH")?;
                 session_binary = Some(PathBuf::from(v));
@@ -189,7 +194,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Args, String> {
     if let Some(w) = wants {
         return Err(format!("--{w} needs a value"));
     }
-    let directory_actions = [entry.is_some(), list, !imports.is_empty(), directory_password].iter().filter(|b| **b).count();
+    let directory_actions = [entry.is_some(), list, !imports.is_empty(), directory_password, manager].iter().filter(|b| **b).count();
     if directory_actions > 1 {
         return Err("give only one of --connect, --list, --import and --directory-password".into());
     }
@@ -211,6 +216,8 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Args, String> {
         Action::Import { paths: imports, into }
     } else if directory_password {
         Action::DirectoryPassword
+    } else if manager {
+        Action::Manager
     } else if edit {
         Action::Dialog(Some(file.ok_or("/edit needs a file")?))
     } else if file.is_some() || server {
@@ -240,6 +247,8 @@ mod tests {
             Action::Import { paths: vec!["a.rdp".into(), "Servers".into()], into: Some("Lab".into()) }
         );
         assert_eq!(pv(&["--directory-password"]).unwrap().action, Action::DirectoryPassword);
+        assert_eq!(pv(&["--manager"]).unwrap().action, Action::Manager);
+        assert!(pv(&["--manager", "--list"]).is_err());
         assert!(pv(&["--connect"]).is_err());
         assert!(pv(&["--connect="]).is_err());
         assert!(pv(&["--list", "--import=a.rdp"]).is_err());

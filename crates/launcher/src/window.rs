@@ -40,6 +40,22 @@ enum Row {
     Entry(gtk::Entry),
 }
 
+/// A directory entry the dialog edits (instead of a file): its settings are what it
+/// sets itself, and the rest it inherits from its groups.
+pub struct Entry {
+    pub node: directory::NodeId,
+    pub group: bool,
+    /// The settings without this entry's own: its parent's effective ones.
+    pub base: RdpFile,
+    /// The group each inherited setting comes from, by key.
+    pub from: std::collections::HashMap<String, String>,
+    /// The entry's own account, if it has one (else it inherits).
+    pub own_account: Option<directory::Credentials>,
+    pub password: adw::PasswordEntryRow,
+    /// Set by Forget: the saved password goes on save.
+    pub forget: Cell<bool>,
+}
+
 /// A row on screen.
 struct Shown {
     field: Field,
@@ -99,6 +115,8 @@ pub struct Dialog {
     /// The size `fit` last gave the window: a different one now means the user resized
     /// it, and switching advanced settings then leaves it alone.
     fitted: Cell<(i32, i32)>,
+    /// Editing a directory entry rather than a file.
+    entry: Option<Entry>,
 }
 
 /// Whether `w`'s scrolled window asks for its content's full height (`on`: the window
@@ -123,7 +141,7 @@ fn natural_height(w: &impl IsA<gtk::Widget>, on: bool) {
 }
 
 /// The `.rdp` filter for file dialogs.
-fn rdp_filters() -> (gio::ListStore, gtk::FileFilter) {
+pub fn rdp_filters() -> (gio::ListStore, gtk::FileFilter) {
     let f = gtk::FileFilter::new();
     f.set_name(Some("Remote Desktop files (*.rdp)"));
     f.add_pattern("*.rdp");
@@ -242,6 +260,61 @@ pub fn fix_app_id(win: &gtk::Window) {
 impl Dialog {
     /// Build the dialog for `file` (else Default.rdp).
     pub fn new(launcher: &Rc<Launcher>, file: Option<PathBuf>, switches: Vec<String>) -> Rc<Self> {
+        let d = Self::create(launcher, switches, None);
+        match file {
+            Some(p) => d.open(&p),
+            None => d.load_default(),
+        }
+        d
+    }
+
+    /// The dialog for directory entry `node`: its effective settings, saved back as what
+    /// it sets itself. `None` if it isn't in the open directory.
+    pub fn for_entry(launcher: &Rc<Launcher>, node: directory::NodeId) -> Option<Rc<Self>> {
+        use directory::{resolve, Account, Kind as NodeKind};
+        let (file, entry, name) = {
+            let store = launcher.store();
+            let s = store.as_ref()?;
+            let n = s.dir.get(node)?;
+            let file = resolve::to_rdp(&s.dir, node);
+            let (base, from) = match n.parent {
+                Some(p) => {
+                    let mut from = std::collections::HashMap::new();
+                    for (k, (_, o)) in resolve::settings(&s.dir, p) {
+                        if let resolve::Origin::Here | resolve::Origin::From(_) = o {
+                            let g = if let resolve::Origin::From(g) = o { g } else { p };
+                            let gname = if g == s.dir.root { "the directory's defaults".to_string() } else { s.dir.get(g).map(|g| format!("“{}”", g.name)).unwrap_or_default() };
+                            from.insert(k, gname);
+                        }
+                    }
+                    if let Some((_, o)) = resolve::credentials(&s.dir, p, Account::Server) {
+                        let g = if let resolve::Origin::From(g) = o { g } else { p };
+                        let gname = if g == s.dir.root { "the directory's defaults".to_string() } else { s.dir.get(g).map(|g| format!("“{}”", g.name)).unwrap_or_default() };
+                        from.insert("username".into(), gname);
+                    }
+                    (resolve::to_rdp(&s.dir, p), from)
+                }
+                None => (RdpFile::new(), Default::default()),
+            };
+            let password = adw::PasswordEntryRow::builder().title(if n.server.as_ref().is_some_and(|c| !c.password.is_empty()) { "Password (saved; type to replace)" } else { "Password (asked when connecting if empty)" }).build();
+            let entry = Entry { node, group: n.kind == NodeKind::Group, base, from, own_account: n.server.clone(), password, forget: Cell::new(false) };
+            let name = if n.parent.is_none() { "Directory defaults".to_string() } else { n.name.clone() };
+            (file, entry, name)
+        };
+        let d = Self::create(launcher, Vec::new(), Some(entry));
+        d.win.set_title(Some(&format!("rustytsc - {name}")));
+        *d.doc.borrow_mut() = Doc { file, path: None, trusted: true };
+        d.user_typed.set(true);
+        d.refresh();
+        Some(d)
+    }
+
+    /// The directory entry it edits, if any.
+    pub fn node(&self) -> Option<directory::NodeId> {
+        self.entry.as_ref().map(|e| e.node)
+    }
+
+    fn create(launcher: &Rc<Launcher>, switches: Vec<String>, entry: Option<Entry>) -> Rc<Self> {
         let win = adw::ApplicationWindow::builder().application(&launcher.app).title("rustytsc - Remote Desktop Connection").default_width(560).resizable(true).build();
         fix_app_id(win.upcast_ref());
         let toasts = adw::ToastOverlay::new();
@@ -273,12 +346,9 @@ impl Dialog {
             next_temp: Cell::new(1),
             options_open: Cell::new(false),
             fitted: Cell::new((0, 0)),
+            entry,
         });
         d.build();
-        match file {
-            Some(p) => d.open(&p),
-            None => d.load_default(),
-        }
         d
     }
 
@@ -304,9 +374,13 @@ impl Dialog {
         let header = adw::HeaderBar::new();
         // The menu: Open, Save, Save As.
         let menu = gio::Menu::new();
-        menu.append(Some("_Open…"), Some("win.open"));
-        menu.append(Some("_Save"), Some("win.save"));
-        menu.append(Some("Save _As…"), Some("win.save-as"));
+        if self.entry.is_none() {
+            menu.append(Some("_Open…"), Some("win.open"));
+            menu.append(Some("_Save"), Some("win.save"));
+            menu.append(Some("Save _As…"), Some("win.save-as"));
+        } else {
+            menu.append(Some("Save as ._rdp File…"), Some("win.save-as"));
+        }
         menu.append_submenu(Some("A_ppearance"), &crate::appearance::menu());
         // Our icon where Windows puts a window's (built in: shown before any install).
         let icon = gtk::Image::from_paintable(Some(&app_icon()));
@@ -346,6 +420,27 @@ impl Dialog {
         let compact = adw::PreferencesGroup::new();
         compact.add(&self.computer);
         compact.add(&self.user);
+        if let Some(e) = &self.entry {
+            // A group's computer would be every connection's in it: not offered.
+            self.computer.set_visible(!e.group);
+            recent_button.set_visible(false);
+            let forget = gtk::Button::builder().label("Forget").valign(gtk::Align::Center).tooltip_text("Remove the saved password (it will be asked for)").build();
+            forget.add_css_class("flat");
+            forget.set_visible(e.own_account.as_ref().is_some_and(|c| !c.password.is_empty()));
+            {
+                let me = Rc::downgrade(self);
+                forget.connect_clicked(move |b| {
+                    if let Some(e) = me.upgrade().as_ref().and_then(|d| d.entry.as_ref()) {
+                        e.forget.set(true);
+                        e.password.set_text("");
+                        e.password.set_title("Password (asked when connecting if empty)");
+                        b.set_visible(false);
+                    }
+                });
+            }
+            e.password.add_suffix(&forget);
+            compact.add(&e.password);
+        }
         {
             let me = Rc::downgrade(self);
             self.computer.connect_changed(move |e| {
@@ -393,7 +488,7 @@ impl Dialog {
                 self.groups.borrow_mut().push((group.clone(), widgets));
                 page_groups.push(group);
             }
-            if p == Page::General {
+            if p == Page::General && self.entry.is_none() {
                 let group = adw::PreferencesGroup::builder().title("Connection settings").build();
                 let bx = gtk::Box::new(gtk::Orientation::Horizontal, 6);
                 bx.set_valign(gtk::Align::Center);
@@ -512,14 +607,19 @@ impl Dialog {
                 }
             });
         }
-        let connect = gtk::Button::with_mnemonic("Co_nnect");
+        let group_entry = self.entry.as_ref().is_some_and(|e| e.group);
+        let connect = gtk::Button::with_mnemonic(if group_entry { "_Save" } else { "Co_nnect" });
         connect.add_css_class("suggested-action");
         connect.add_css_class("pill");
         {
             let me = Rc::downgrade(self);
             connect.connect_clicked(move |_| {
                 if let Some(d) = me.upgrade() {
-                    d.connect();
+                    if d.entry.as_ref().is_some_and(|e| e.group) {
+                        d.save_entry(true);
+                    } else {
+                        d.connect();
+                    }
                 }
             });
         }
@@ -528,6 +628,17 @@ impl Dialog {
         let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         spacer.set_hexpand(true);
         buttons.append(&spacer);
+        if self.entry.is_some() && !group_entry {
+            let save = gtk::Button::with_mnemonic("_Save");
+            save.add_css_class("pill");
+            let me = Rc::downgrade(self);
+            save.connect_clicked(move |_| {
+                if let Some(d) = me.upgrade() {
+                    d.save_entry(true);
+                }
+            });
+            buttons.append(&save);
+        }
         buttons.append(&connect);
 
         let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
@@ -548,6 +659,10 @@ impl Dialog {
         self.win.set_content(Some(&crate::resize::with_grips(self.win.upcast_ref(), &view)));
         self.win.set_default_widget(Some(&connect));
         crate::wslg::fix_popups(self.win.upcast_ref());
+        // An entry is edited with its settings in view.
+        if self.entry.is_some() {
+            show.set_active(true);
+        }
     }
 
     /// The row for one setting, wired to the file. `search`: a copy on the search page,
@@ -626,13 +741,25 @@ impl Dialog {
         }
         let holder = widget.downcast_ref::<adw::ActionRow>().expect("every setting row is an ActionRow").clone();
         // Back to the default, shown while the value differs from it.
-        let reset = gtk::Button::builder().icon_name("edit-undo-symbolic").tooltip_text("Back to the default").valign(gtk::Align::Center).visible(false).build();
+        let reset_tip = if self.entry.as_ref().is_some_and(|e| self.node_has_parent(e)) { "Back to what it inherits" } else { "Back to the default" };
+        let reset = gtk::Button::builder().icon_name("edit-undo-symbolic").tooltip_text(reset_tip).valign(gtk::Align::Center).visible(false).build();
         reset.add_css_class("flat");
         {
             let me = Rc::downgrade(self);
             reset.connect_clicked(move |_| {
                 if let Some(d) = me.upgrade() {
-                    d.edit(|file| field.kind.reset(file));
+                    let base = d.entry.as_ref().map(|e| e.base.clone());
+                    d.edit(|file| {
+                        field.kind.reset(file);
+                        // An entry goes back to what its groups give.
+                        if let Some(base) = &base {
+                            for k in field.kind.keys() {
+                                if let Some(v) = base.get(k).and_then(|e| e.value().ok()) {
+                                    file.set(k, v);
+                                }
+                            }
+                        }
+                    });
                     d.refresh();
                 }
             });
@@ -971,12 +1098,26 @@ impl Dialog {
                 (Row::Entry(r), Value::Text(t)) if r.text() != t => r.set_text(&t),
                 _ => {}
             }
-            s.reset.set_visible(s.field.kind.changed(f));
+            // Shown while it differs from the default, or for an entry from what it inherits.
+            let own = match &self.entry {
+                Some(e) => s.field.kind.get(f) != s.field.kind.get(&e.base),
+                None => s.field.kind.changed(f),
+            };
+            s.reset.set_visible(own);
             // Greyed out while the settings it depends on leave it no effect, saying why.
             let setting = s.field.setting;
             let met = setting.needs_met(f);
             s.widget.set_sensitive(met);
             let mut tip = s.field.tooltip();
+            if let Some(e) = &self.entry {
+                let from = s.field.kind.keys().iter().find_map(|k| e.from.get(*k).cloned());
+                tip = match (own, from) {
+                    (true, Some(g)) => format!("{tip}\n\nSet here (instead of what {g} gives)."),
+                    (true, None) => format!("{tip}\n\nSet here."),
+                    (false, Some(g)) => format!("{tip}\n\nInherited from {g}."),
+                    (false, None) => tip,
+                };
+            }
             if !met {
                 let why: Vec<String> = setting.needs.iter().filter(|n| !n.holds(f)).map(|n| n.describe()).collect();
                 tip = format!("{tip}
@@ -1148,10 +1289,128 @@ Only when {}", why.join(" and "));
             self.toast(&format!("Couldn't write the connection file: {e}"));
             return;
         }
+        if let Some(e) = &self.entry {
+            // Saved first, then connected as the entry (with its saved accounts).
+            let node = e.node;
+            let me = Rc::downgrade(self);
+            self.save_then(move |ok| {
+                let (true, Some(d)) = (ok, me.upgrade()) else { return };
+                if let Some(l) = d.launcher.upgrade() {
+                    l.connect_node(node, &[]);
+                }
+                d.win.close();
+            });
+            let _ = std::fs::remove_file(&temp);
+            return;
+        }
         let launch = Launch { file: Some(temp.clone()), trusted, switches: self.switches.clone() };
         if launcher.start(launch, &host, Some(temp), Some(self)).is_some() {
             self.win.set_visible(false);
         }
         self.fill_recent();
     }
+
+    fn node_has_parent(&self, e: &Entry) -> bool {
+        self.launcher.upgrade().and_then(|l| l.store().as_ref().and_then(|s| s.dir.get(e.node).map(|n| n.parent.is_some()))).unwrap_or(false)
+    }
+
+    /// Save the entry's own settings and account into the directory; `close`: then close.
+    fn save_entry(self: &Rc<Self>, close: bool) {
+        let me = Rc::downgrade(self);
+        self.save_then(move |ok| {
+            if let (true, true, Some(d)) = (ok, close, me.upgrade()) {
+                d.win.close();
+            }
+        });
+    }
+
+    /// Write the entry into the directory and save it, then `then(saved)`.
+    fn save_then(self: &Rc<Self>, then: impl FnOnce(bool) + 'static) {
+        let (Some(e), Some(l)) = (&self.entry, self.launcher.upgrade()) else { return then(false) };
+        let typed = zeroize::Zeroizing::new(e.password.text().to_string());
+        let (own, account) = entry_changes(&self.doc.borrow().file, &e.base, e.own_account.as_ref(), &typed, e.forget.get());
+        {
+            let mut store = l.store_mut();
+            let Some(n) = store.as_mut().and_then(|s| s.dir.get_mut(e.node)) else {
+                drop(store);
+                self.toast("This entry is no longer in the directory.");
+                return then(false);
+            };
+            n.settings = own;
+            n.server = account;
+        }
+        let l2 = l.clone();
+        l.save_directory(Some(&self.window()), move |ok| {
+            l2.refresh_manager();
+            then(ok);
+        });
+    }
 }
+
+/// What an entry sets itself, from the settings shown (`file`) and what it inherits
+/// (`base`): the settings that differ, and its account. A setting its groups give but the
+/// entry took away (back to the catalog's default) is kept as that default. The account
+/// is its own when it names someone else than the inherited one, or has a password typed
+/// or kept; a saved password stays unless `forget` or a new one is typed.
+pub fn entry_changes(file: &RdpFile, base: &RdpFile, own: Option<&directory::Credentials>, typed: &str, forget: bool) -> (std::collections::BTreeMap<String, directory::Value>, Option<directory::Credentials>) {
+    use directory::import::from_rdp;
+    let (mine, account) = from_rdp(file);
+    let (inherited, base_account) = from_rdp(base);
+    let mut out: std::collections::BTreeMap<String, directory::Value> = mine.iter().filter(|(k, v)| inherited.get(*k) != Some(*v)).map(|(k, v)| (k.clone(), v.clone())).collect();
+    for k in inherited.keys().filter(|k| !mine.contains_key(*k)) {
+        if let Some(d) = rdpfile::catalog::find(k) {
+            out.insert(
+                k.clone(),
+                match d.default {
+                    rdpfile::catalog::Default::Int(i) => directory::Value::Int(i),
+                    rdpfile::catalog::Default::Str(s) => directory::Value::Str(s.into()),
+                },
+            );
+        }
+    }
+    let who = |c: Option<&directory::Credentials>| c.map(|c| (c.user.clone(), c.domain.clone())).unwrap_or_default();
+    let (user, domain) = who(account.as_ref());
+    let kept = own.filter(|c| !forget && (c.user.clone(), c.domain.clone()) == (user.clone(), domain.clone())).map(|c| c.password.clone()).unwrap_or_default();
+    let password = if typed.is_empty() { kept } else { zeroize::Zeroizing::new(typed.to_string()) };
+    let account = if (user.clone(), domain.clone()) != who(base_account.as_ref()) || !password.is_empty() { Some(directory::Credentials { user, domain, password }) } else { None };
+    (out, account)
+}
+
+#[cfg(test)]
+mod entry_tests {
+    use super::*;
+
+    fn rdp(text: &str) -> RdpFile {
+        RdpFile::parse_str(text)
+    }
+
+    #[test]
+    fn an_entry_keeps_only_what_differs_from_its_groups() {
+        let base = rdp("use multimon:i:1\r\naudiomode:i:2\r\nusername:s:alice\r\n");
+        let file = rdp("use multimon:i:1\r\nfull address:s:web01\r\nusername:s:alice\r\n");
+        let (own, account) = entry_changes(&file, &base, None, "", false);
+        // Its computer, and the sound its group sets taken back to the default.
+        assert_eq!(own.get("full address"), Some(&directory::Value::Str("web01".into())));
+        assert_eq!(own.get("audiomode"), Some(&directory::Value::Int(0)));
+        assert!(!own.contains_key("use multimon"));
+        // Same user as the group's, no password: inherited.
+        assert!(account.is_none());
+    }
+
+    #[test]
+    fn an_entry_account_is_its_own_when_it_differs_or_has_a_password() {
+        let base = rdp("username:s:alice\r\n");
+        let bob = rdp("username:s:bob\r\n");
+        assert_eq!(entry_changes(&bob, &base, None, "", false).1.map(|c| c.user), Some("bob".into()));
+        let alice = rdp("username:s:alice\r\n");
+        let c = entry_changes(&alice, &base, None, "pw", false).1.unwrap();
+        assert_eq!((c.user.as_str(), c.password.as_str()), ("alice", "pw"));
+        // A saved password stays, unless forgotten.
+        let saved = directory::Credentials { user: "alice".into(), domain: String::new(), password: zeroize::Zeroizing::new("old".into()) };
+        assert_eq!(entry_changes(&alice, &base, Some(&saved), "", false).1.map(|c| c.password.to_string()), Some("old".into()));
+        assert!(entry_changes(&alice, &base, Some(&saved), "", true).1.is_none());
+        // Another user: the old password doesn't follow.
+        assert_eq!(entry_changes(&bob, &base, Some(&saved), "", false).1.map(|c| c.password.to_string()), Some(String::new()));
+    }
+}
+

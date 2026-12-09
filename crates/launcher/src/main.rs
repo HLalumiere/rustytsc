@@ -10,6 +10,7 @@ mod appearance;
 mod args;
 mod devices;
 mod dircli;
+mod manager;
 mod model;
 mod prompts;
 mod resize;
@@ -90,6 +91,7 @@ fn main() -> ExitCode {
                 Action::Connect(Some(f)) => format!("connect with {}", f.display()),
                 Action::Connect(None) => "connect".into(),
                 Action::Entry(e) => format!("connect {e} from the directory"),
+                Action::Manager => "the connection manager".into(),
                 _ => "nothing".into(),
             };
             eprintln!("rustytsc: a later start handed over: {what}");

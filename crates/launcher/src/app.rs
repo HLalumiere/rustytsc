@@ -36,6 +36,9 @@ struct Running {
     dialogs: Vec<adw::AlertDialog>,
     /// Accounts from the connections directory, given when it first asks for each.
     provided: Vec<(AuthKind, String, Zeroizing<String>)>,
+    /// The directory entry it connects, if any.
+    node: Option<directory::NodeId>,
+    pid: u32,
     _hold: gio::ApplicationHoldGuard,
 }
 
@@ -51,12 +54,23 @@ pub struct Launcher {
     dialogs: RefCell<Vec<Rc<Dialog>>>,
     /// The connections directory, once opened (decrypted only in this process).
     directory: RefCell<Option<directory::Store>>,
+    /// The connection manager window, while open.
+    manager: RefCell<Option<Rc<crate::manager::Manager>>>,
     me: Weak<Launcher>,
+}
+
+/// A running session, as the manager lists it.
+#[derive(Debug, Clone)]
+pub struct SessionInfo {
+    pub id: u32,
+    pub host: String,
+    pub connected: bool,
+    pub node: Option<directory::NodeId>,
 }
 
 impl Launcher {
     pub fn new(app: adw::Application, binary: PathBuf, inherit_output: bool) -> Rc<Self> {
-        Rc::new_cyclic(|me| Self { app, binary, inherit_output, sessions: Default::default(), next: Cell::new(1), dialogs: Default::default(), directory: Default::default(), me: me.clone() })
+        Rc::new_cyclic(|me| Self { app, binary, inherit_output, sessions: Default::default(), next: Cell::new(1), dialogs: Default::default(), directory: Default::default(), manager: Default::default(), me: me.clone() })
     }
 
     /// The session binary (it also lists the devices the pickers offer).
@@ -70,6 +84,7 @@ impl Launcher {
             Action::Dialog(file) => self.dialog(file.clone(), pass.to_vec()),
             Action::Connect(file) => crate::connect_now(self, file.as_deref(), pass),
             Action::Entry(path) => self.connect_entry(path, pass),
+            Action::Manager => self.show_manager(),
             // Run in the calling process (main), never handed over.
             Action::List | Action::Import { .. } | Action::DirectoryPassword | Action::Help | Action::Version => {}
         }
@@ -79,7 +94,7 @@ impl Launcher {
     /// else a new one. (A hidden dialog belongs to its session, and stays so.)
     fn dialog(self: &Rc<Self>, file: Option<PathBuf>, switches: Vec<String>) {
         let file = file.map(|f| std::fs::canonicalize(&f).unwrap_or(f));
-        let open = self.dialogs.borrow().iter().find(|d| d.window().is_visible() && same_dialog(d.path().as_deref(), d.switches(), file.as_deref(), &switches)).cloned();
+        let open = self.dialogs.borrow().iter().find(|d| d.node().is_none() && d.window().is_visible() && same_dialog(d.path().as_deref(), d.switches(), file.as_deref(), &switches)).cloned();
         if let Some(d) = open {
             d.window().present();
             return;
@@ -150,6 +165,8 @@ impl Launcher {
                 ended: None,
                 dialogs: Vec::new(),
                 provided: Vec::new(),
+                node: None,
+                pid,
                 _hold: self.app.hold(),
             },
         );
@@ -182,7 +199,202 @@ impl Launcher {
                 l.on_exit(id, status);
             }
         });
+        self.notify_manager();
         Some(id)
+    }
+
+    /// The connection manager: the one open, else a new one.
+    pub fn show_manager(self: &Rc<Self>) {
+        let open = self.manager.borrow().clone();
+        match open {
+            Some(m) => m.window().present(),
+            None => {
+                let m = crate::manager::Manager::new(self);
+                let me = self.me.clone();
+                m.window().connect_close_request(move |_| {
+                    if let Some(l) = me.upgrade() {
+                        l.manager.borrow_mut().take();
+                        glib::idle_add_local_once(move || l.tidy());
+                    }
+                    glib::Propagation::Proceed
+                });
+                m.window().present();
+                *self.manager.borrow_mut() = Some(m);
+            }
+        }
+    }
+
+    /// Edit directory entry `id` (its settings and account): the editor open for it, else
+    /// a new one.
+    pub fn edit_node(self: &Rc<Self>, id: directory::NodeId) {
+        let open = self.dialogs.borrow().iter().find(|d| d.node() == Some(id) && d.window().is_visible()).cloned();
+        if let Some(d) = open {
+            return d.window().present();
+        }
+        let Some(d) = Dialog::for_entry(self, id) else { return };
+        let me = self.me.clone();
+        let dw = Rc::downgrade(&d);
+        d.window().connect_close_request(move |_| {
+            if let (Some(l), Some(d)) = (me.upgrade(), dw.upgrade()) {
+                if let Ok(mut v) = l.dialogs.try_borrow_mut() {
+                    v.retain(|x| !Rc::ptr_eq(x, &d));
+                }
+            }
+            glib::Propagation::Proceed
+        });
+        d.window().present();
+        self.dialogs.borrow_mut().push(d);
+    }
+
+    /// Show the directory again in the manager, if open.
+    pub fn refresh_manager(&self) {
+        let m = self.manager.borrow().clone();
+        if let Some(m) = m {
+            m.reload();
+        }
+    }
+
+    /// Tell the manager, if open, that sessions changed.
+    fn notify_manager(&self) {
+        let m = self.manager.borrow().clone();
+        if let Some(m) = m {
+            glib::idle_add_local_once(move || m.refresh_sessions());
+        }
+    }
+
+    /// The running sessions, oldest first.
+    pub fn sessions(&self) -> Vec<SessionInfo> {
+        let mut v: Vec<SessionInfo> = self.sessions.borrow().iter().map(|(id, r)| SessionInfo { id: *id, host: r.host.clone(), connected: r.connected, node: r.node }).collect();
+        v.sort_by_key(|s| s.id);
+        v
+    }
+
+    /// End session `id` (as closing its window does).
+    pub fn disconnect(&self, id: u32) {
+        if let Some(r) = self.sessions.borrow().get(&id) {
+            // SAFETY: a signal to our own child, which GLib hasn't reaped yet (it is
+            // still in the table).
+            unsafe { libc::kill(r.pid as i32, libc::SIGTERM) };
+        }
+    }
+
+    /// The open directory, if any.
+    pub fn store(&self) -> std::cell::Ref<'_, Option<directory::Store>> {
+        self.directory.borrow()
+    }
+
+    pub fn store_mut(&self) -> std::cell::RefMut<'_, Option<directory::Store>> {
+        self.directory.borrow_mut()
+    }
+
+    /// Save the open directory. If it changed on disk meanwhile, ask: reload it (losing
+    /// this change), keep this version, or save this one as a copy. `done(true)` when
+    /// what is on disk is what is shown (saved, or reloaded).
+    pub fn save_directory(self: &Rc<Self>, parent: Option<&gtk::Window>, done: impl FnOnce(bool) + 'static) {
+        let r = match self.directory.borrow_mut().as_mut() {
+            Some(s) => s.save(),
+            None => return done(false),
+        };
+        match r {
+            Ok(()) => done(true),
+            Err(directory::Error::ChangedOnDisk) => {
+                let d = adw::AlertDialog::new(
+                    Some("The directory changed meanwhile"),
+                    Some("Another rustytsc (or a sync) changed the connections directory since it was opened here. Reload it to see that version, keep this one (the other becomes the newest backup), or save this one as a copy."),
+                );
+                d.add_responses(&[("copy", "Save a _Copy…"), ("reload", "_Reload"), ("keep", "_Keep Mine")]);
+                d.set_response_appearance("keep", adw::ResponseAppearance::Suggested);
+                d.set_default_response(Some("keep"));
+                d.set_close_response("reload");
+                let me = self.me.clone();
+                let parent2 = parent.cloned();
+                d.connect_response(None, move |_, resp| {
+                    let Some(l) = me.upgrade() else { return };
+                    match resp {
+                        "keep" => {
+                            let r = l.directory.borrow_mut().as_mut().map(|s| s.save_anyway());
+                            if let Some(Err(e)) = r {
+                                l.show_error(&format!("Couldn't save the connections directory: {e}"), None, None);
+                            }
+                        }
+                        "copy" => {
+                            let path = directory::default_path().with_extension(format!("copy-{}.rtd", glib::DateTime::now_local().ok().and_then(|t| t.format("%Y%m%d-%H%M%S").ok()).unwrap_or_default()));
+                            let r = l.directory.borrow().as_ref().map(|s| s.save_copy(&path));
+                            match r {
+                                Some(Err(e)) => l.show_error(&format!("Couldn't save a copy: {e}"), None, None),
+                                _ => l.show_error(&format!("This version was saved as {}. The directory shows the other version now.", path.display()), None, None),
+                            }
+                            l.reload_directory();
+                        }
+                        _ => l.reload_directory(),
+                    }
+                    if let Some(m) = l.manager.borrow().clone() {
+                        m.reload();
+                    }
+                    let _ = &parent2;
+                });
+                prompts::present(&d, parent);
+                done(false);
+            }
+            Err(e) => {
+                self.show_error(&format!("Couldn't save the connections directory: {e}"), None, None);
+                done(false)
+            }
+        }
+    }
+
+    /// Read the directory again from disk (it was opened, so the keyring or the password
+    /// opened it; asked again if needed).
+    pub fn reload_directory(self: &Rc<Self>) {
+        self.directory.borrow_mut().take();
+        let me = self.me.clone();
+        self.open_directory(
+            None,
+            Box::new(move |_| {
+                if let Some(m) = me.upgrade().and_then(|l| l.manager.borrow().clone()) {
+                    m.reload();
+                }
+            }),
+        );
+    }
+
+    /// A new, empty directory: opened by the keyring, else by a password asked for here.
+    pub fn create_directory(self: &Rc<Self>, then: impl FnOnce(bool) + 'static) {
+        let path = directory::default_path();
+        match directory::Store::create(&path, directory::Directory::new(), Some(&directory::keyring::Keyring), None) {
+            Ok(mut s) => match s.save() {
+                Ok(()) => {
+                    *self.directory.borrow_mut() = Some(s);
+                    then(true)
+                }
+                Err(e) => {
+                    self.show_error(&format!("Couldn't create the connections directory: {e}"), None, None);
+                    then(false)
+                }
+            },
+            Err(directory::Error::Keyring(why)) => {
+                let me = self.me.clone();
+                let d = prompts::new_directory_password(&why, move |pw| {
+                    let Some(l) = me.upgrade() else { return };
+                    let Some(pw) = pw else { return then(false) };
+                    match directory::Store::create(&path, directory::Directory::new(), None, Some(&pw)).and_then(|mut s| s.save().map(|_| s)) {
+                        Ok(s) => {
+                            *l.directory.borrow_mut() = Some(s);
+                            then(true)
+                        }
+                        Err(e) => {
+                            l.show_error(&format!("Couldn't create the connections directory: {e}"), None, None);
+                            then(false)
+                        }
+                    }
+                });
+                prompts::present(&d, self.parent(None).as_ref());
+            }
+            Err(e) => {
+                self.show_error(&format!("Couldn't create the connections directory: {e}"), None, None);
+                then(false)
+            }
+        }
     }
 
     /// `--connect=Group/Name`: open the directory (asking for its password if the
@@ -203,14 +415,17 @@ impl Launcher {
     }
 
     /// Make sure the directory is open, then `then(true)`; `then(false)` if it can't be
-    /// (the user was told why, or cancelled).
-    fn open_directory(self: &Rc<Self>, password: Option<Zeroizing<String>>, then: Box<dyn FnOnce(bool)>) {
+    /// (the user was told why, or cancelled). With no directory yet, `then(false)`
+    /// without a word (the manager offers to create one).
+    pub fn open_directory(self: &Rc<Self>, password: Option<Zeroizing<String>>, then: Box<dyn FnOnce(bool)>) {
         if self.directory.borrow().is_some() {
             return then(true);
         }
         let path = directory::default_path();
         if !path.exists() {
-            self.show_error("There is no connections directory yet. Create one in a terminal with\nrustytsc --import=FILE.rdp (or a folder of them).", None, None);
+            if self.manager.borrow().is_none() {
+                self.show_error("There is no connections directory yet. Create one in the connection manager (rustytsc --manager), or in a terminal with\nrustytsc --import=FILE.rdp (or a folder of them).", None, None);
+            }
             return then(false);
         }
         match directory::Store::open(&path, Some(&directory::keyring::Keyring), password.as_deref().map(String::as_str)) {
@@ -233,27 +448,37 @@ impl Launcher {
         }
     }
 
-    /// Connect the entry at `path` of the open directory: its effective settings in a
-    /// private runtime file, its accounts kept to answer the session's questions.
+    /// Connect the entry at `path` of the open directory.
     fn connect_opened(self: &Rc<Self>, path: &str, pass: &[String]) {
+        let found = self.directory.borrow().as_ref().map(|s| s.dir.find(path));
+        match found {
+            Some(Ok(id)) => self.connect_node(id, pass),
+            Some(Err(e)) => self.show_error(&format!("{e}."), None, None),
+            None => {}
+        }
+    }
+
+    /// Connect entry `id` of the open directory: its effective settings in a private
+    /// runtime file, its accounts kept to answer the session's questions.
+    pub fn connect_node(self: &Rc<Self>, node: directory::NodeId, pass: &[String]) {
         use directory::{resolve, Account, Kind};
         let found = {
             let guard = self.directory.borrow();
             let Some(s) = guard.as_ref() else { return };
-            match s.dir.find(path) {
-                Ok(id) if s.dir.get(id).is_some_and(|n| n.kind == Kind::Connection) => {
-                    let file = resolve::to_rdp(&s.dir, id);
+            match s.dir.get(node) {
+                Some(n) if n.kind == Kind::Connection => {
+                    let file = resolve::to_rdp(&s.dir, node);
                     let host = file.get_str("full address").unwrap_or_default().to_string();
                     let mut provided = Vec::new();
                     for (account, kind) in [(Account::Server, AuthKind::Server), (Account::Gateway, AuthKind::Gateway)] {
-                        if let Some((c, _)) = resolve::credentials(&s.dir, id, account).filter(|(c, _)| !c.password.is_empty()) {
+                        if let Some((c, _)) = resolve::credentials(&s.dir, node, account).filter(|(c, _)| !c.password.is_empty()) {
                             provided.push((kind, account_name(c), c.password.clone()));
                         }
                     }
                     Ok((file, host, provided))
                 }
-                Ok(_) => Err(format!("{path} is a group; --connect takes a connection.")),
-                Err(e) => Err(format!("{e}.")),
+                Some(_) => Err(format!("{} is a group; only a connection can be connected.", s.dir.path(node))),
+                None => Err("That entry is no longer in the directory.".to_string()),
             }
         };
         let (file, host, provided) = match found {
@@ -270,7 +495,9 @@ impl Launcher {
         if let Some(id) = self.start(launch, &host, Some(temp), None) {
             if let Some(r) = self.sessions.borrow_mut().get_mut(&id) {
                 r.provided = provided;
+                r.node = Some(node);
             }
+            self.notify_manager();
         }
     }
 
@@ -300,6 +527,9 @@ impl Launcher {
                     Status::Connected => {
                         r.connected = true;
                         eprintln!("session {id}: connected");
+                        drop(sessions);
+                        self.notify_manager();
+                        return;
                     }
                     Status::Reconnecting { attempt, max } => eprintln!("session {id}: reconnecting ({attempt} of {max})"),
                     Status::Cancelled => {
@@ -368,6 +598,7 @@ impl Launcher {
 
     fn on_exit(&self, id: u32, status: i32) {
         let Some(r) = self.sessions.borrow_mut().remove(&id) else { return };
+        self.notify_manager();
         for d in r.dialogs.iter().filter(|d| d.root().is_some()) {
             d.force_close();
         }

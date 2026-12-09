@@ -253,3 +253,42 @@ pub fn directory_password(wrong: bool, answer: impl FnOnce(Option<zeroize::Zeroi
     });
     d
 }
+
+/// Ask for a new directory password (typed twice) when the keyring can't hold its key.
+/// `answer` gets it, or `None` for a cancel.
+pub fn new_directory_password(why: &str, answer: impl FnOnce(Option<zeroize::Zeroizing<String>>) + 'static) -> adw::AlertDialog {
+    let d = adw::AlertDialog::new(Some("A password for your connections"), Some(&format!("The desktop keyring can't keep the key to your connections directory ({why}), so it needs a password. You will type it each time rustytsc opens the directory.")));
+    d.set_body_use_markup(false);
+    d.add_responses(&[("cancel", "_Cancel"), ("ok", "_Create")]);
+    d.set_response_appearance("ok", adw::ResponseAppearance::Suggested);
+    d.set_default_response(Some("ok"));
+    d.set_close_response("cancel");
+    d.set_response_enabled("ok", false);
+    let list = gtk::ListBox::new();
+    list.add_css_class("boxed-list");
+    list.set_selection_mode(gtk::SelectionMode::None);
+    let a = adw::PasswordEntryRow::builder().title("Password").build();
+    let b = adw::PasswordEntryRow::builder().title("Again").build();
+    b.set_activates_default(true);
+    list.append(&a);
+    list.append(&b);
+    d.set_extra_child(Some(&list));
+    d.set_focus(Some(&a));
+    {
+        let (d2, a2, b2) = (d.clone(), a.clone(), b.clone());
+        let check = move || d2.set_response_enabled("ok", !a2.text().is_empty() && a2.text() == b2.text());
+        let c2 = check.clone();
+        a.connect_changed(move |_| check());
+        b.connect_changed(move |_| c2());
+    }
+    let answer = std::cell::RefCell::new(Some(answer));
+    d.connect_response(None, move |_, resp| {
+        let pw = (resp == "ok" && a.text() == b.text()).then(|| zeroize::Zeroizing::new(a.text().to_string()));
+        a.set_text("");
+        b.set_text("");
+        if let Some(f) = answer.borrow_mut().take() {
+            f(pw);
+        }
+    });
+    d
+}
