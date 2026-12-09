@@ -49,6 +49,24 @@ struct Shown {
     reset: gtk::Button,
     /// A copy on the search page.
     search: bool,
+    /// The row's tooltip (shown over the row, not its controls).
+    tip: Rc<RefCell<String>>,
+}
+
+/// Whether `x`, `y` in `row` is over one of its controls: a switch, list, entry, number
+/// or button (which have their own tooltip or none).
+fn over_control(row: &gtk::Widget, x: i32, y: i32) -> bool {
+    let mut w = row.pick(x as f64, y as f64, gtk::PickFlags::INSENSITIVE);
+    while let Some(c) = w {
+        if &c == row {
+            return false;
+        }
+        if c.is::<gtk::Switch>() || c.is::<gtk::DropDown>() || c.is::<gtk::Entry>() || c.is::<gtk::SpinButton>() || c.is::<gtk::Button>() {
+            return true;
+        }
+        w = c.parent();
+    }
+    false
 }
 
 /// The dialog.
@@ -592,12 +610,19 @@ impl Dialog {
             }
         }
         // On the row and on its control (an entry or drop-down shows its own otherwise).
-        let tip = f.tooltip();
-        widget.set_tooltip_text(Some(&tip));
-        match &row {
-            Row::Combo(c) => c.set_tooltip_text(Some(&tip)),
-            Row::Entry(e) => e.set_tooltip_text(Some(&tip)),
-            _ => {}
+        // Over the row's title and description, not over its controls (a switch, list,
+        // entry or number), which would cover what they show.
+        let tip = Rc::new(RefCell::new(f.tooltip()));
+        widget.set_has_tooltip(true);
+        {
+            let tip = tip.clone();
+            widget.connect_query_tooltip(move |w, x, y, keyboard, t| {
+                if !keyboard && over_control(w, x, y) {
+                    return false;
+                }
+                t.set_text(Some(&tip.borrow()));
+                true
+            });
         }
         let holder = widget.downcast_ref::<adw::ActionRow>().expect("every setting row is an ActionRow").clone();
         // Back to the default, shown while the value differs from it.
@@ -630,7 +655,7 @@ impl Dialog {
             sign.add_css_class("warning");
             holder.add_prefix(&sign);
         }
-        self.rows.borrow_mut().push(Shown { field: *f, row, widget: widget.clone(), reset, search });
+        self.rows.borrow_mut().push(Shown { field: *f, row, widget: widget.clone(), reset, search, tip });
         widget
     }
 
@@ -957,12 +982,7 @@ impl Dialog {
                 tip = format!("{tip}
 Only when {}", why.join(" and "));
             }
-            s.widget.set_tooltip_text(Some(&tip));
-            match &s.row {
-                Row::Combo(c) => c.set_tooltip_text(Some(&tip)),
-                Row::Entry(e) => e.set_tooltip_text(Some(&tip)),
-                _ => {}
-            }
+            *s.tip.borrow_mut() = tip;
             // A device list says what it holds.
             if let (Row::Switch(r), Widget::Devices(DeviceKind::Drives | DeviceKind::Usb)) = (&s.row, s.field.setting.widget) {
                 let key = s.field.setting.key;
