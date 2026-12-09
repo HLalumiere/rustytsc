@@ -61,7 +61,7 @@ Everything here was tested live against a Windows 11 host on WSLg, unless it say
   - `/l` lists the monitor IDs.
 - **Windowed multi-monitor:** one remote monitor at a time, switched with Ctrl+Alt+PgUp/PgDn.
 - **Monitor hotplug:** plugging in, removing or changing a monitor updates the remote layout live.
-- **App icon:** `sudo bash scripts/install-desktop.sh` installs rustytsc's icon and desktop entry (`--user` for your home folder only), so windows show a remote desktop icon instead of a generic one. On WSL, restart Linux afterwards (`wsl --shutdown`) for WSLg to pick it up; the entry then also shows in the Windows Start menu, and starts `rustytsc-session` from your PATH. Not yet seen live on WSLg.
+- **App icon:** `sudo bash scripts/install-desktop.sh` installs rustytsc's icon and desktop entry (`--user` for your home folder only), so windows show a remote desktop icon instead of a generic one. On WSL, restart Linux afterwards (`wsl --shutdown`) for WSLg to pick it up; the entry then also shows in the Windows Start menu, and starts `rustytsc-session` from your PATH. Live on WSLg: the taskbar shows it (B10).
 - **Statistics overlay (Ctrl+Alt+F12):** renderer, codec, decode path, queued frames, update and present rates, graphics bitrate (whatever the transport) and TCP bitrate, round-trip time, transport (TCP or TCP + UDP), audio (format, buffer, drift, underruns), desktop and window size.
 
 ### Rendering
