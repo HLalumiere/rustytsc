@@ -158,7 +158,7 @@ pub fn rdp_filters() -> (gio::ListStore, gtk::FileFilter) {
 
 /// The footer: version, and the project's page. WSL has no browser of its own: there
 /// Windows' default browser opens it.
-fn footer() -> gtk::Box {
+pub fn footer() -> gtk::Box {
     const URL: &str = env!("CARGO_PKG_REPOSITORY");
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     row.set_halign(gtk::Align::Center);
