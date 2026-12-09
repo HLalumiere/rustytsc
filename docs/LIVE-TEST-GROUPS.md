@@ -195,7 +195,7 @@ Setup: `usbdevicestoredirect:s:{usb_device}` (the first suitable USB device here
 1. **L3** On the remote, open Device Manager; locally, check the device is gone from Linux. ✔ It shows on the remote, redirected; it comes back locally after the session.
 
 ## 40. `dialog-connect`: the connection dialog, Save As, and its certificate and credentials dialogs
-Setup: `rustytsc /edit <file>` (a 1600×900 window, an unknown line kept), with the launcher cases' own settings folder, so FreeRDP's certificate store starts empty. You type your credentials in a dialog.
+Setup: `rustytsc /prompt /edit <file>` (a 1600×900 window, an unknown line kept, saved credentials ignored), with the launcher cases' own settings folder, so FreeRDP's certificate store starts empty. You type your credentials in a dialog.
 1. **U1** In the dialog: Show Options, look through the pages, mstsc's five first (Display shows 1600 × 900); menu, Save As `/tmp/rustytsc-u1.rdp`; Connect. Certificate dialog: tick "Don't ask me again", Yes. Credentials dialog: user name and password, Remember me off, OK. ✔ The pages show the file's settings; the dialog hides on Connect; both dialogs name the computer; the session connects; the saved file is applied as written (no consent question).
 
 ## 41. `launcher-consent`: an untrusted file opened with rustytsc, the clipboard allowed

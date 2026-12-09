@@ -634,15 +634,17 @@ impl Dialog {
     }
 
     /// Show or hide the advanced settings: rows, then groups and pages left empty.
+    /// (`get_visible`, a widget's own flag: `is_visible` is false under a hidden parent,
+    /// so groups hidden once never came back.)
     fn show_advanced(&self, on: bool) {
         for r in self.rows.borrow().iter().filter(|r| !r.search) {
             r.widget.set_visible(on || !r.field.setting.advanced);
         }
         for (group, rows) in self.groups.borrow().iter() {
-            group.set_visible(rows.iter().any(|w| w.is_visible()));
+            group.set_visible(rows.iter().any(|w| w.get_visible()));
         }
         for (page, groups) in self.pages.borrow().iter() {
-            page.set_visible(groups.iter().any(|g| g.is_visible()));
+            page.set_visible(groups.iter().any(|g| g.get_visible()));
         }
     }
 

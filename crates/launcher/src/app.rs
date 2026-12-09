@@ -188,8 +188,22 @@ impl Launcher {
             }
         };
         prompts::present(&dialog, self.parent().as_ref());
+        // Only open dialogs are kept, to be closed if the session ends first: one closed
+        // already must not be closed again (libadwaita 1.5 then calls gtk_window_close on
+        // its freed window; the launcher crashed so after U2). `is_visible` stays true
+        // after a dialog closes, so the `closed` signal says when it goes.
+        {
+            let me = self.me.clone();
+            dialog.connect_closed(move |d| {
+                let Some(l) = me.upgrade() else { return };
+                if let Ok(mut sessions) = l.sessions.try_borrow_mut() {
+                    if let Some(r) = sessions.get_mut(&id) {
+                        r.dialogs.retain(|x| x != d);
+                    }
+                };
+            });
+        }
         if let Some(r) = self.sessions.borrow_mut().get_mut(&id) {
-            r.dialogs.retain(|d| d.is_visible());
             r.dialogs.push(dialog);
         }
     }

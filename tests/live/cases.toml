@@ -1115,7 +1115,7 @@ requires = ["launcher"]
 launcher = true
 rdp = { "screen mode id" = "i:1", "desktopwidth" = "i:1600", "desktopheight" = "i:900", "redirectclipboard" = "i:1" }
 raw = ["some future key:s:kept"]
-args = ["/edit"]
+args = ["/prompt", "/edit"]
 credentials = "prompt"
 steps = "Before connecting, in the dialog (titled Remote Desktop Connection): the computer is filled in. Click Show Options and look through the pages (mstsc's five, General to Advanced, come first); Display shows 1600 × 900. Open the menu (top right) and Save As /tmp/rustytsc-u1.rdp. Click Connect: the dialog goes away. A certificate dialog comes first (this case has its own certificate store): tick \"Don't ask me again\" and click Yes. Then the credentials dialog: it names the computer; type your user name and password, leave Remember me off, OK. Optional: grep future /tmp/rustytsc-u1.rdp shows the kept line."
 pass = "The dialog shows the file's settings on its pages; Save As works; the certificate and credentials dialogs show and name the computer; the session connects, the dialog stays hidden; the saved file was applied as written (no consent question)."
