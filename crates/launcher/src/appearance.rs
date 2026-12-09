@@ -77,8 +77,18 @@ fn apply(a: Appearance) {
     sm.set_color_scheme(scheme);
 }
 
-/// Apply the kept choice and add the `app.appearance` action the menu uses.
+/// The app's own style: a setting greyed out (it depends on another) also has its row's
+/// background dimmed toward the window's, so it reads as off at a glance, light or dark.
+const CSS: &str = "list.boxed-list > row:disabled { background-color: mix(@card_bg_color, @window_bg_color, 0.7); }";
+
+/// Apply the kept choice, the app's style, and add the `app.appearance` action the menu
+/// uses.
 pub fn install(app: &adw::Application) {
+    if let Some(display) = gtk::gdk::Display::default() {
+        let css = gtk::CssProvider::new();
+        css.load_from_string(CSS);
+        gtk::style_context_add_provider_for_display(&display, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+    }
     let a = Appearance::load();
     apply(a);
     let action = gio::SimpleAction::new_stateful("appearance", Some(glib::VariantTy::STRING), &a.name().to_variant());
