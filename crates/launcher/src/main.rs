@@ -7,6 +7,7 @@
 
 mod app;
 mod args;
+mod devices;
 mod model;
 mod prompts;
 mod spawn;

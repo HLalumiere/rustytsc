@@ -64,6 +64,30 @@ fn convert(i: &OutputInfo) -> Option<Output> {
     })
 }
 
+/// What `--list-devices` prints for the dialog's pickers: one line per monitor, then one per
+/// USB device, tab-separated:
+///
+/// ```text
+/// monitor  ID  WIDTHxHEIGHT  primary|-  NAME
+/// usb      VID:PID  local|shared  NAME
+/// ```
+///
+/// `local`: kept here when all devices are shared. Names have no tabs or control characters.
+pub fn device_listing(list: &[LocalOutput], usb: &[freerdp::devices::UsbDevice]) -> String {
+    let flat = |s: &str| crate::prompt::clean(s, false).replace(['\t', '\n', '\r'], " ");
+    let primary = primary(list);
+    let mut s = String::new();
+    for o in list {
+        let o = &o.info;
+        s += &format!("monitor\t{}\t{}x{}\t{}\t{}\n", o.id, o.pixel_width, o.pixel_height, if o.id == primary { "primary" } else { "-" }, flat(&o.name));
+    }
+    for d in usb {
+        let local = if freerdp::devices::kept_local(d) { "local" } else { "shared" };
+        s += &format!("usb\t{:04x}:{:04x}\t{local}\t{}\n", d.vid, d.pid, flat(&d.name));
+    }
+    s
+}
+
 /// The `/l` text: one line per output with its ID, pixel size, position and scale.
 pub fn listing(list: &[LocalOutput]) -> String {
     if list.is_empty() {

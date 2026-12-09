@@ -188,7 +188,7 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
     // Ask before an untrusted file connects (see `consent`). `None`: the file is applied
     // as written (--trust-file, or no file).
     let allow = match &file {
-        Some(f) if !opts.trust_file && !opts.list && !opts.capabilities => Some(file_consent(&opts, f)?),
+        Some(f) if !opts.trust_file && !opts.list && !opts.list_devices && !opts.capabilities => Some(file_consent(&opts, f)?),
         _ => None,
     };
     // What FreeRDP gets: the file (restricted unless trusted), then `--set` on top, which
@@ -230,6 +230,10 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
     }
     if opts.list {
         print!("{}", outputs::listing(&app.outputs()));
+        return Ok(ExitCode::SUCCESS);
+    }
+    if opts.list_devices {
+        print!("{}", outputs::device_listing(&app.outputs(), &freerdp::devices::present_usb()));
         return Ok(ExitCode::SUCCESS);
     }
     if opts.capabilities {

@@ -51,6 +51,11 @@ impl Launcher {
         Rc::new_cyclic(|me| Self { app, binary, inherit_output, sessions: Default::default(), next: Cell::new(1), window: Default::default(), me: me.clone() })
     }
 
+    /// The session binary (it also lists the devices the pickers offer).
+    pub fn session_binary(&self) -> &std::path::Path {
+        &self.binary
+    }
+
     /// The dialog's window when it shows (prompts go over it).
     fn parent(&self) -> Option<gtk::Window> {
         self.window.borrow().as_ref().map(|d| d.window()).filter(|w| w.is_visible())

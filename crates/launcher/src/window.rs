@@ -14,8 +14,9 @@ use gtk::{gio, glib};
 use rdpfile::RdpFile;
 
 use crate::app::Launcher;
+use crate::devices::{self, Devices};
 use crate::model::{self, Field, Kind, Value};
-use rdpfile::catalog::Page;
+use rdpfile::catalog::{DeviceKind, Page, Widget};
 use crate::spawn::Launch;
 use crate::store::{self, Recent};
 
@@ -412,6 +413,21 @@ impl Dialog {
                 }
             });
         }
+        // Lists get a picker: drives and folders, USB devices, monitors.
+        if matches!(s.widget, Widget::Devices(DeviceKind::Drives | DeviceKind::Usb) | Widget::Monitors) {
+            let choose = gtk::Button::builder().label("Choose…").valign(gtk::Align::Center).build();
+            let me = Rc::downgrade(self);
+            choose.connect_clicked(move |_| {
+                if let Some(d) = me.upgrade() {
+                    d.pick(field);
+                }
+            });
+            match &row {
+                Row::Switch(r) => r.add_suffix(&choose),
+                Row::Entry(r) => r.add_suffix(&choose),
+                _ => {}
+            }
+        }
         match &row {
             Row::Switch(r) => r.add_suffix(&reset),
             Row::Combo(r) => r.add_suffix(&reset),
@@ -420,6 +436,201 @@ impl Dialog {
         }
         self.rows.borrow_mut().push(Shown { field: *f, row, widget: widget.clone(), reset, search });
         widget
+    }
+
+    /// The picker for a list setting (drives, USB devices, monitors).
+    fn pick(self: &Rc<Self>, field: Field) {
+        let key = field.setting.key;
+        match field.setting.widget {
+            Widget::Devices(DeviceKind::Drives) => self.pick_drives(key),
+            Widget::Devices(DeviceKind::Usb) | Widget::Monitors => {
+                // The session lists them (it reads USB and the display); off the main thread.
+                let Some(binary) = self.launcher.upgrade().map(|l| l.session_binary().to_path_buf()) else { return };
+                let (tx, rx) = async_channel::bounded(1);
+                std::thread::spawn(move || {
+                    let _ = tx.send_blocking(Devices::list(&binary));
+                });
+                let me = Rc::downgrade(self);
+                let widget = field.setting.widget;
+                glib::spawn_future_local(async move {
+                    let Ok(res) = rx.recv().await else { return };
+                    let Some(d) = me.upgrade() else { return };
+                    match res {
+                        Ok(list) if widget == Widget::Monitors => d.pick_monitors(key, &list),
+                        Ok(list) => d.pick_usb(key, &list),
+                        Err(e) => d.toast(&format!("Couldn't list the devices: {e}")),
+                    }
+                });
+            }
+            _ => {}
+        }
+    }
+
+    /// A choice dialog over the window: `body` holds the rows; Apply calls `apply`.
+    fn choose(&self, heading: &str, body: &str, content: &gtk::Widget, apply: impl Fn() + 'static) {
+        let dialog = adw::AlertDialog::new(Some(heading), Some(body));
+        dialog.add_responses(&[("cancel", "_Cancel"), ("apply", "_Apply")]);
+        dialog.set_response_appearance("apply", adw::ResponseAppearance::Suggested);
+        dialog.set_default_response(Some("apply"));
+        dialog.set_close_response("cancel");
+        let scroll = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).propagate_natural_height(true).max_content_height(360).child(content).build();
+        dialog.set_extra_child(Some(&scroll));
+        dialog.connect_response(None, move |_, r| {
+            if r == "apply" {
+                apply();
+            }
+        });
+        dialog.present(Some(&self.win));
+    }
+
+    fn check_row(title: &str, subtitle: &str, active: bool) -> (adw::ActionRow, gtk::CheckButton) {
+        let check = gtk::CheckButton::builder().active(active).valign(gtk::Align::Center).build();
+        let row = adw::ActionRow::builder().title(glib::markup_escape_text(title).as_str()).activatable_widget(&check).build();
+        if !subtitle.is_empty() {
+            row.set_subtitle(&glib::markup_escape_text(subtitle));
+        }
+        row.add_prefix(&check);
+        (row, check)
+    }
+
+    fn boxed_list() -> gtk::ListBox {
+        let list = gtk::ListBox::new();
+        list.set_selection_mode(gtk::SelectionMode::None);
+        list.add_css_class("boxed-list");
+        list
+    }
+
+    fn pick_drives(self: &Rc<Self>, key: &'static str) {
+        let current = devices::items(&self.doc.borrow().file, key);
+        let list = Self::boxed_list();
+        let (all_row, all) = Self::check_row("All drives", "Your home folder and removable media", current.iter().any(|i| i == "*"));
+        let (later_row, later) = Self::check_row("Drives I connect later", "Removable media plugged in while connected", current.iter().any(|i| i.eq_ignore_ascii_case("DynamicDrives")));
+        list.append(&all_row);
+        list.append(&later_row);
+        let folders: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(current.iter().filter(|i| *i != "*" && !i.eq_ignore_ascii_case("DynamicDrives")).cloned().collect()));
+        let folder_list = Self::boxed_list();
+        let fill: Rc<dyn Fn()> = {
+            let folder_list = folder_list.clone();
+            let folders = folders.clone();
+            Rc::new(move || Self::fill_folders(&folder_list, &folders))
+        };
+        fill();
+        let add = gtk::Button::with_mnemonic("Add _Folder…");
+        {
+            let folders = folders.clone();
+            let fill = fill.clone();
+            let win = self.win.clone();
+            add.connect_clicked(move |_| {
+                let fd = gtk::FileDialog::builder().title("Share a Folder").modal(true).build();
+                let folders = folders.clone();
+                let fill = fill.clone();
+                fd.select_folder(Some(&win), gio::Cancellable::NONE, move |res| {
+                    if let Some(p) = res.ok().and_then(|f| f.path()) {
+                        folders.borrow_mut().push(p.display().to_string());
+                        fill();
+                    }
+                });
+            });
+        }
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        content.append(&list);
+        content.append(&folder_list);
+        content.append(&add);
+        let me = Rc::downgrade(self);
+        self.choose("Drives", "What the remote computer can open here", content.upcast_ref(), move || {
+            let Some(d) = me.upgrade() else { return };
+            let mut items = Vec::new();
+            if all.is_active() {
+                items.push("*".to_string());
+            }
+            if later.is_active() {
+                items.push("DynamicDrives".to_string());
+            }
+            items.extend(folders.borrow().iter().cloned());
+            d.edit(|f| devices::set_items(f, key, &items));
+            d.refresh();
+        });
+    }
+
+    fn pick_usb(self: &Rc<Self>, key: &'static str, found: &Devices) {
+        let current = devices::items(&self.doc.borrow().file, key);
+        let list = Self::boxed_list();
+        let (all_row, all) = Self::check_row("All USB devices", "Except keyboards, mice, storage, audio and smart cards, which have their own redirection", current.iter().any(|i| i == "*"));
+        list.append(&all_row);
+        let mut checks: Vec<(String, gtk::CheckButton)> = Vec::new();
+        for u in &found.usb {
+            let sub = if u.local { format!("{} · stays here unless chosen", u.id) } else { u.id.clone() };
+            let (row, c) = Self::check_row(if u.name.is_empty() { &u.id } else { &u.name }, &sub, current.iter().any(|i| i.eq_ignore_ascii_case(&u.id)));
+            list.append(&row);
+            checks.push((u.id.clone(), c));
+        }
+        // Chosen before, not plugged in now: kept unless unticked.
+        for i in current.iter().filter(|i| *i != "*" && !found.usb.iter().any(|u| u.id.eq_ignore_ascii_case(i))) {
+            let (row, c) = Self::check_row(i, "Not plugged in", true);
+            list.append(&row);
+            checks.push((i.clone(), c));
+        }
+        if found.usb.is_empty() {
+            list.append(&adw::ActionRow::builder().title("No USB devices found").build());
+        }
+        let me = Rc::downgrade(self);
+        self.choose("USB Devices", "Devices the remote computer can use, taken from this one while connected", list.upcast_ref(), move || {
+            let Some(d) = me.upgrade() else { return };
+            let mut items: Vec<String> = Vec::new();
+            if all.is_active() {
+                items.push("*".into());
+            }
+            items.extend(checks.iter().filter(|(_, c)| c.is_active()).map(|(id, _)| id.clone()));
+            d.edit(|f| devices::set_items(f, key, &items));
+            d.refresh();
+        });
+    }
+
+    fn pick_monitors(self: &Rc<Self>, key: &'static str, found: &Devices) {
+        let current = devices::items(&self.doc.borrow().file, key);
+        let list = Self::boxed_list();
+        let mut checks: Vec<(u32, gtk::CheckButton)> = Vec::new();
+        for m in &found.monitors {
+            let title = format!("{}: {}{}", m.id, m.size, if m.primary { ", primary" } else { "" });
+            let (row, c) = Self::check_row(&title, &m.name, current.iter().any(|i| i.parse() == Ok(m.id)));
+            list.append(&row);
+            checks.push((m.id, c));
+        }
+        if found.monitors.is_empty() {
+            list.append(&adw::ActionRow::builder().title("No monitors found").build());
+        }
+        let me = Rc::downgrade(self);
+        self.choose("Monitors", "The monitors the remote desktop uses (none ticked: all of them)", list.upcast_ref(), move || {
+            let Some(d) = me.upgrade() else { return };
+            let items: Vec<String> = checks.iter().filter(|(_, c)| c.is_active()).map(|(id, _)| id.to_string()).collect();
+            d.edit(|f| {
+                devices::set_items(f, key, &items);
+                // mstsc uses the chosen monitors only with "use all my monitors" on.
+                if !items.is_empty() {
+                    f.set_int("use multimon", 1);
+                }
+            });
+            d.refresh();
+        });
+    }
+
+    /// The chosen folders, each with a button to drop it.
+    fn fill_folders(list: &gtk::ListBox, folders: &Rc<RefCell<Vec<String>>>) {
+        while let Some(c) = list.first_child() {
+            list.remove(&c);
+        }
+        for (i, p) in folders.borrow().iter().enumerate() {
+            let row = adw::ActionRow::builder().title(glib::markup_escape_text(p).as_str()).build();
+            let remove = gtk::Button::builder().icon_name("list-remove-symbolic").tooltip_text("Don't share this folder").valign(gtk::Align::Center).build();
+            remove.add_css_class("flat");
+            let (list2, folders2) = (list.clone(), folders.clone());
+            remove.connect_clicked(move |_| {
+                folders2.borrow_mut().remove(i);
+                Self::fill_folders(&list2, &folders2);
+            });
+            row.add_suffix(&remove);
+            list.append(&row);
+        }
     }
 
     /// Show or hide the advanced settings: rows, then groups and pages left empty.
@@ -497,6 +708,11 @@ impl Dialog {
                 _ => {}
             }
             s.reset.set_visible(s.field.kind.changed(f));
+            // A device list says what it holds.
+            if let (Row::Switch(r), Widget::Devices(DeviceKind::Drives | DeviceKind::Usb)) = (&s.row, s.field.setting.widget) {
+                let key = s.field.setting.key;
+                r.set_subtitle(&glib::markup_escape_text(&devices::summary(key, &devices::items(f, key))));
+            }
         }
         for (row, field) in [(&self.computer, model::computer_field()), (&self.user, model::user_field())] {
             if let Value::Text(t) = field.kind.get(f) {

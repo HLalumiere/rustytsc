@@ -112,6 +112,9 @@ pub struct Options {
     pub version: bool,
     /// `--capabilities`: print what this machine offers (for the live test runner) and exit.
     pub capabilities: bool,
+    /// `--list-devices`: print the monitors and USB devices the dialog's pickers offer, one
+    /// per line, tab-separated, and exit.
+    pub list_devices: bool,
     // Ours: the live test runner's (not in the usage text).
     pub credentials_fd: Option<i32>,
     /// `--prompt-fd`: the launcher's socket (crate `promptproto`); prompts go there
@@ -130,7 +133,7 @@ impl Options {
 
     /// Prints something and exits without needing a target.
     pub fn exits_early(&self) -> bool {
-        self.help || self.version || self.list || self.capabilities
+        self.help || self.version || self.list || self.list_devices || self.capabilities
     }
 }
 
@@ -198,6 +201,7 @@ Diagnostics:
   --log-level=LEVEL        FreeRDP's log level: trace, debug, info, warn, error, fatal, off
   --log-filter=FILTER      FreeRDP's log filter (com.freerdp.channels.rdpsnd:DEBUG,...)
   --log-file=PATH          write the log to this file instead of the terminal
+  --list-devices           list the monitors and USB devices to choose from, and exit
   --version                print the version and exit
   --help                   this help";
 
@@ -205,7 +209,7 @@ Diagnostics:
 fn takes_value(name: &str) -> Option<bool> {
     Some(match name {
         "trust-file" | "connect-untrusted" | "check" | "forget" | "fullscreen" | "tcp-only" | "stats" | "version" | "help"
-        | "capabilities" => false,
+        | "capabilities" | "list-devices" => false,
         "allow" | "set" | "location" | "user" | "domain" | "cert-fingerprint" | "audio-latency" | "audio-backend" | "renderer"
         | "decoder" | "title" | "app" | "app-args" | "debug" | "log-level" | "log-filter" | "log-file" | "credentials-fd" | "test-fd"
         | "test-drop" | "prompt-fd" => true,
@@ -410,6 +414,7 @@ fn ours_flag(o: &mut Options, name: &str) {
         "version" => &mut o.version,
         "help" => &mut o.help,
         "capabilities" => &mut o.capabilities,
+        "list-devices" => &mut o.list_devices,
         _ => unreachable!("takes_value lists {name} as a flag"),
     } = true;
 }

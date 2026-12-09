@@ -182,6 +182,12 @@ pub fn plan(file: &rdpfile::RdpFile, present: &[UsbDevice]) -> DevicePlan {
     out
 }
 
+/// Whether `d` stays on this computer when every USB device is shared (audio, input,
+/// storage, hubs and smart cards go through their own channels).
+pub fn kept_local(d: &UsbDevice) -> bool {
+    d.classes.iter().any(|c| KEPT_LOCAL.contains(c))
+}
+
 fn describe(d: &UsbDevice) -> String {
     if d.name.is_empty() {
         format!("{:04x}:{:04x}", d.vid, d.pid)
