@@ -61,6 +61,8 @@ pub struct Launcher {
     /// The dialog the manager was opened from: hidden meanwhile, shown again when the
     /// manager closes.
     manager_from: RefCell<Option<Rc<Dialog>>>,
+    /// Set while the manager is being built: it shows a missing directory itself.
+    manager_opening: Cell<bool>,
     me: Weak<Launcher>,
 }
 
@@ -75,7 +77,7 @@ pub struct SessionInfo {
 
 impl Launcher {
     pub fn new(app: adw::Application, binary: PathBuf, inherit_output: bool) -> Rc<Self> {
-        Rc::new_cyclic(|me| Self { app, binary, inherit_output, sessions: Default::default(), next: Cell::new(1), dialogs: Default::default(), directory: Default::default(), manager: Default::default(), manager_from: Default::default(), me: me.clone() })
+        Rc::new_cyclic(|me| Self { app, binary, inherit_output, sessions: Default::default(), next: Cell::new(1), dialogs: Default::default(), directory: Default::default(), manager: Default::default(), manager_from: Default::default(), manager_opening: Cell::new(false), me: me.clone() })
     }
 
     /// The session binary (it also lists the devices the pickers offer).
@@ -225,7 +227,9 @@ impl Launcher {
         match open {
             Some(m) => m.window().present(),
             None => {
+                self.manager_opening.set(true);
                 let m = crate::manager::Manager::new(self);
+                self.manager_opening.set(false);
                 let me = self.me.clone();
                 m.window().connect_close_request(move |_| {
                     if let Some(l) = me.upgrade() {
@@ -495,7 +499,7 @@ impl Launcher {
         }
         let path = directory::default_path();
         if !path.exists() {
-            if self.manager.borrow().is_none() {
+            if self.manager.borrow().is_none() && !self.manager_opening.get() {
                 self.show_error("There is no connections directory yet. Create one in the connection manager (rustytsc --manager), or in a terminal with\nrustytsc --import=FILE.rdp (or a folder of them).", None, None);
             }
             return then(false);

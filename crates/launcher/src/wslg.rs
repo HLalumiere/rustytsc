@@ -61,11 +61,30 @@ pub fn hide(win: &gtk::Window) {
         return;
     }
     let w = win.clone();
-    gtk::glib::idle_add_local_once(move || {
-        if w.is_realized() && !w.is_visible() {
-            WidgetExt::unrealize(&w);
+    gtk::glib::idle_add_local_once(move || drop_surface(&w));
+}
+
+/// Unrealize hidden `win`, unless a window showing is transient for it: GTK then
+/// destroys its wl_surface before the xdg roles (a protocol error: the compositor drops
+/// the app). Tried again when that window goes.
+fn drop_surface(win: &gtk::Window) {
+    if !win.is_realized() || win.is_visible() {
+        return;
+    }
+    let child = gtk::Window::list_toplevels().into_iter().filter_map(|o| o.downcast::<gtk::Window>().ok()).find(|c| c.is_visible() && c.transient_for().as_ref() == Some(win));
+    match child {
+        Some(c) => {
+            let w = win.clone();
+            let once = std::cell::Cell::new(false);
+            c.connect_hide(move |_| {
+                if !once.replace(true) {
+                    let w = w.clone();
+                    gtk::glib::idle_add_local_once(move || drop_surface(&w));
+                }
+            });
         }
-    });
+        None => WidgetExt::unrealize(win),
+    }
 }
 
 fn hook(w: &gtk::Widget) {
