@@ -348,11 +348,16 @@ impl Dialog {
                 if let Some(d) = me.upgrade() {
                     d.options_open.set(b.is_active());
                 }
-                // Hidden while closed (see below), so shown before sliding in.
+                // Hidden while closed (see below), so shown before sliding in. Closing
+                // doesn't slide: the options would roll up first and the window shrink
+                // only after, so they go and the window fits at once.
                 if b.is_active() {
                     if let Some(c) = revealer.child() {
                         c.set_visible(true);
                     }
+                    revealer.set_transition_type(gtk::RevealerTransitionType::SlideDown);
+                } else {
+                    revealer.set_transition_type(gtk::RevealerTransitionType::None);
                 }
                 revealer.set_reveal_child(b.is_active());
                 b.set_label(if b.is_active() { "Hide _Options" } else { "Show _Options" });
