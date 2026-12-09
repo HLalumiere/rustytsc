@@ -180,6 +180,16 @@ impl Dialog {
         self.win.clone().upcast()
     }
 
+    /// The file it edits (None: Default.rdp).
+    pub fn path(&self) -> Option<PathBuf> {
+        self.doc.borrow().path.clone()
+    }
+
+    /// The switches it was opened with, passed to its sessions.
+    pub fn switches(&self) -> &[String] {
+        &self.switches
+    }
+
     fn toast(&self, text: &str) {
         self.toasts.add_toast(adw::Toast::new(text));
     }
@@ -1016,7 +1026,7 @@ Only when {}", why.join(" and "));
             return;
         }
         let launch = Launch { file: Some(temp.clone()), trusted, switches: self.switches.clone() };
-        if launcher.start(launch, &host, Some(temp), true) {
+        if launcher.start(launch, &host, Some(temp), Some(self)) {
             self.win.set_visible(false);
         }
         self.fill_recent();

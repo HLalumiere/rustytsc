@@ -219,3 +219,7 @@ Automatic. `--trust-file` with `rustytsc renderer:s:shm`, the statistics overlay
 
 ## 47. `file-untrusted-options`: an untrusted file can't set a proxy, protocols or logging
 Automatic. The same keys plus a SOCKS proxy to nowhere and TLS and NLA off, from an untrusted file: it connects directly, the renderer applies, the debug logging doesn't.
+
+## 48. `single-instance`: a later rustytsc hands its command line to the running one
+Setup: close every other rustytsc window first. `rustytsc /edit <file>`, started as a user would (no `--new-instance`), with the launcher cases' own settings folder.
+1. **U7** From the repository folder run `~/.cache/rustytsc/target/debug/rustytsc /edit local/livetest/U7.rdp`: the command ends at once and the same dialog comes forward, no second one. Run `~/.cache/rustytsc/target/debug/rustytsc` alone: it ends at once and a second dialog opens; close it. Connect in the first dialog (answer the certificate and credentials dialogs if they come). ✔ Both commands end at once; the same file brings its dialog forward; a plain start opens a second dialog; it connects.

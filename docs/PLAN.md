@@ -259,7 +259,7 @@ Each step lands in small commits with tests, docs and live cases. Every step giv
 | Step | What | Done when |
 |---|---|---|
 | P1 | Settings catalog (§2): table, completeness test, `rustytsc ...` keys, `--list-devices`, pickers, search, catalog-driven dialog and session CLI | every key editable in the dialog; the completeness test passes; docs' option table generated |
-| P2 | Single instance (§1) and an app shell that can have several windows | a second start hands over its file; live case |
+| P2 | Single instance (§1) and an app shell that can have several windows | a second start hands over its file; live case (built 2026-12-09, U7) |
 | P3 | `crates/directory` (§3): format, slots, keyring, password, inheritance, import and export, `--connect`/`--list` | unit tests incl. tamper, wrong password, migration and concurrent change |
 | P4 | Manager window (§4): tree, editor with inheritance, Active sessions; connections open in their own windows | manage and connect from the tree; live cases |
 | P5 | `hostproto` and hosted sessions (§5.1–5.3), shared-memory path first, then tabs | two tabs connected, input and clipboard right; live cases; WSLg |

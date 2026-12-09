@@ -515,6 +515,9 @@ fn launch(case: &Case, target: &Target, file: &Path, log: &Path, account: &str, 
     let mut cmd = if case.launcher {
         let mut c = Command::new(launcher_binary());
         c.arg(format!("--session-binary={}", binary(&case.build).display())).arg("--session-output=inherit");
+        if !case.shared_instance {
+            c.arg("--new-instance");
+        }
         let config = std::env::current_dir().map(|d| d.join(LAUNCHER_CONFIG)).unwrap_or_else(|_| PathBuf::from(LAUNCHER_CONFIG));
         c.env("XDG_CONFIG_HOME", config);
         c

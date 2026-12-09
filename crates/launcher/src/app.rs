@@ -1,4 +1,5 @@
-//! The running launcher: its sessions, their questions shown as dialogs, and what
+//! The running launcher: one per user (a later `rustytsc` hands it its command line),
+//! its connection dialogs, its sessions, their questions shown as dialogs, and what
 //! happens when one ends (mstsc's error dialog, the connection dialog shown again).
 
 use std::cell::{Cell, RefCell};
@@ -12,7 +13,9 @@ use adw::prelude::*;
 use gtk::{gio, glib};
 use promptproto::{LineReader, Status, ToLauncher, ToSession};
 
+use crate::args::Action;
 use crate::spawn::{self, Launch};
+use crate::window::Dialog;
 use crate::{prompts, store};
 
 /// One running session.
@@ -23,8 +26,8 @@ struct Running {
     log: Option<PathBuf>,
     /// A connection file written for it, removed when it ends.
     temp: Option<PathBuf>,
-    /// Started from the dialog, which shows again if it fails.
-    from_dialog: bool,
+    /// The dialog it was started from, which shows again if it fails.
+    dialog: Option<Weak<Dialog>>,
     connected: bool,
     cancelled: bool,
     ended: Option<(bool, String)>,
@@ -41,14 +44,14 @@ pub struct Launcher {
     inherit_output: bool,
     sessions: RefCell<HashMap<u32, Running>>,
     next: Cell<u32>,
-    /// The connection dialog, once built.
-    pub window: RefCell<Option<Rc<crate::window::Dialog>>>,
+    /// The connection dialogs: shown, or hidden while their session runs.
+    dialogs: RefCell<Vec<Rc<Dialog>>>,
     me: Weak<Launcher>,
 }
 
 impl Launcher {
     pub fn new(app: adw::Application, binary: PathBuf, inherit_output: bool) -> Rc<Self> {
-        Rc::new_cyclic(|me| Self { app, binary, inherit_output, sessions: Default::default(), next: Cell::new(1), window: Default::default(), me: me.clone() })
+        Rc::new_cyclic(|me| Self { app, binary, inherit_output, sessions: Default::default(), next: Cell::new(1), dialogs: Default::default(), me: me.clone() })
     }
 
     /// The session binary (it also lists the devices the pickers offer).
@@ -56,14 +59,53 @@ impl Launcher {
         &self.binary
     }
 
-    /// The dialog's window when it shows (prompts go over it).
-    fn parent(&self) -> Option<gtk::Window> {
-        self.window.borrow().as_ref().map(|d| d.window()).filter(|w| w.is_visible())
+    /// Do what a command line asks (this start's, or one handed over by a later start).
+    pub fn open(self: &Rc<Self>, action: &Action, pass: &[String]) {
+        match action {
+            Action::Dialog(file) => self.dialog(file.clone(), pass.to_vec()),
+            Action::Connect(file) => crate::connect_now(self, file.as_deref(), pass),
+            Action::Help | Action::Version => {}
+        }
     }
 
-    /// Start a session. `host` names its log; `temp` is a file to remove when it ends.
-    /// Errors are shown (over the dialog when it shows).
-    pub fn start(&self, launch: Launch, host: &str, temp: Option<PathBuf>, from_dialog: bool) -> bool {
+    /// Show a connection dialog for `file` (else Default.rdp): the one showing it already,
+    /// else a new one. (A hidden dialog belongs to its session, and stays so.)
+    fn dialog(self: &Rc<Self>, file: Option<PathBuf>, switches: Vec<String>) {
+        let file = file.map(|f| std::fs::canonicalize(&f).unwrap_or(f));
+        let open = self.dialogs.borrow().iter().find(|d| d.window().is_visible() && d.path() == file && d.switches() == switches).cloned();
+        if let Some(d) = open {
+            d.window().present();
+            return;
+        }
+        let d = Dialog::new(self, file, switches);
+        // Closed by the user (or by `tidy`): forgotten.
+        {
+            let me = self.me.clone();
+            let dw = Rc::downgrade(&d);
+            d.window().connect_close_request(move |_| {
+                if let (Some(l), Some(d)) = (me.upgrade(), dw.upgrade()) {
+                    if let Ok(mut v) = l.dialogs.try_borrow_mut() {
+                        v.retain(|x| !Rc::ptr_eq(x, &d));
+                    }
+                }
+                glib::Propagation::Proceed
+            });
+        }
+        d.window().present();
+        self.dialogs.borrow_mut().push(d);
+    }
+
+    /// Where a session's questions go: over its dialog when that shows, else over any
+    /// dialog showing.
+    fn parent(&self, of: Option<&Weak<Dialog>>) -> Option<gtk::Window> {
+        let own = of.and_then(Weak::upgrade).map(|d| d.window()).filter(|w| w.is_visible());
+        own.or_else(|| self.dialogs.borrow().iter().map(|d| d.window()).find(|w| w.is_visible()))
+    }
+
+    /// Start a session (from `dialog`, if it came from one). `host` names its log; `temp`
+    /// is a file to remove when it ends. Errors are shown (over the dialog when it shows).
+    pub fn start(&self, launch: Launch, host: &str, temp: Option<PathBuf>, dialog: Option<&Rc<Dialog>>) -> bool {
+        let dialog = dialog.map(Rc::downgrade);
         let id = self.next.get();
         self.next.set(id + 1);
         let log = store::log_dir().filter(|_| !self.inherit_output).and_then(|d| {
@@ -78,14 +120,14 @@ impl Launcher {
                 if let Some(t) = &temp {
                     let _ = std::fs::remove_file(t);
                 }
-                self.show_error(&format!("Couldn't start {}: {e}", self.binary.display()), None, from_dialog);
+                self.show_error(&format!("Couldn't start {}: {e}", self.binary.display()), None, dialog.as_ref());
                 return false;
             }
         };
         let pid = started.child.id();
         eprintln!("session {id}: started {} (pid {pid}){}", self.binary.display(), log.as_ref().map_or(String::new(), |l| format!(", log {}", l.display())));
         let Ok(reader) = started.socket.try_clone() else {
-            self.show_error("Couldn't set up the session's socket.", log, from_dialog);
+            self.show_error("Couldn't set up the session's socket.", log, dialog.as_ref());
             return false;
         };
         self.sessions.borrow_mut().insert(
@@ -95,7 +137,7 @@ impl Launcher {
                 writer: started.socket,
                 log,
                 temp,
-                from_dialog,
+                dialog,
                 connected: false,
                 cancelled: false,
                 ended: None,
@@ -187,7 +229,13 @@ impl Launcher {
                 prompts::consent(q, &heading, &summary, &host, &requested, &preset, remember, reply)
             }
         };
-        prompts::present(&dialog, self.parent().as_ref());
+        let parent = {
+            let sessions = self.sessions.borrow();
+            let of = sessions.get(&id).and_then(|r| r.dialog.clone());
+            drop(sessions);
+            self.parent(of.as_ref())
+        };
+        prompts::present(&dialog, parent.as_ref());
         // Only open dialogs are kept, to be closed if the session ends first: one closed
         // already must not be closed again (libadwaita 1.5 then calls gtk_window_close on
         // its freed window; the launcher crashed so after U2). `is_visible` stays true
@@ -232,26 +280,23 @@ impl Launcher {
                 })
             }
         };
-        let failed = message.is_some() && !r.connected;
+        // A failure before connecting goes back to the dialog it came from.
+        let back = r.dialog.as_ref().filter(|_| !r.connected);
         match message {
-            Some(m) => self.show_error(&m, r.log.clone(), r.from_dialog && failed),
-            // Declined, or a failure before connecting: back to the dialog.
-            None if r.from_dialog && !r.connected => self.show_dialog(),
-            None => self.maybe_quit(),
+            Some(m) => self.show_error(&m, r.log.clone(), back),
+            // Declined, or ended before connecting: back to the dialog.
+            None => match back.and_then(Weak::upgrade) {
+                Some(d) => d.window().present(),
+                None => self.tidy(),
+            },
         }
     }
 
-    /// Show the connection dialog again.
-    pub fn show_dialog(&self) {
-        if let Some(d) = self.window.borrow().as_ref() {
+    /// Show an error; with `back_to`, over that dialog, shown again.
+    pub fn show_error(&self, message: &str, log: Option<PathBuf>, back_to: Option<&Weak<Dialog>>) {
+        let back = back_to.and_then(Weak::upgrade);
+        if let Some(d) = &back {
             d.window().present();
-        }
-    }
-
-    /// Show an error; with `back_to_dialog`, over the dialog, shown again.
-    pub fn show_error(&self, message: &str, log: Option<PathBuf>, back_to_dialog: bool) {
-        if back_to_dialog {
-            self.show_dialog();
         }
         let hold = self.app.hold();
         let me = self.me.clone();
@@ -259,19 +304,24 @@ impl Launcher {
             let _ = &hold;
             if let Some(l) = me.upgrade() {
                 // Released after this runs, so the app may end once the dialog is gone.
-                glib::idle_add_local_once(move || l.maybe_quit());
+                glib::idle_add_local_once(move || l.tidy());
             }
         });
-        prompts::present(&d, self.parent().as_ref());
+        let parent = back.map(|d| d.window()).or_else(|| self.parent(None));
+        prompts::present(&d, parent.as_ref());
     }
 
-    /// With no session left and the dialog hidden, end (as mstsc does when its last
-    /// connection closes).
-    fn maybe_quit(&self) {
-        if !self.sessions.borrow().is_empty() || self.parent().is_some() {
-            return;
-        }
-        if let Some(d) = self.window.borrow_mut().take() {
+    /// Close the dialogs hidden for a session that has gone (as mstsc's process ends with
+    /// its connection). With no window, session or open error left, the app ends.
+    fn tidy(&self) {
+        let used: Vec<Weak<Dialog>> = self.sessions.borrow().values().filter_map(|r| r.dialog.clone()).collect();
+        let gone: Vec<Rc<Dialog>> = {
+            let mut v = self.dialogs.borrow_mut();
+            let (gone, keep) = v.drain(..).partition(|d| !d.window().is_visible() && !used.iter().any(|w| std::ptr::eq(w.as_ptr(), Rc::as_ptr(d))));
+            *v = keep;
+            gone
+        };
+        for d in gone {
             d.window().close();
         }
     }

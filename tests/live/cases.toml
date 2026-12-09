@@ -1220,3 +1220,16 @@ steps = "Nothing to do."
 pass = "It connects directly (the proxy, which leads nowhere, and the protocol switches are dropped); the renderer still applies, the debug logging doesn't."
 require_log = ["signed in to the remote computer"]
 forbid_log = ["rendering with EGL/GLES", "stats: "]
+
+[[case]]
+id = "U7"
+area = "launcher"
+title = "One rustytsc: a later start hands its command line to the running one"
+group = "single-instance"
+requires = ["launcher"]
+launcher = true
+shared_instance = true
+args = ["/edit"]
+steps = "Before starting, close every other rustytsc window (a running one would take this case's start over). A dialog opens for this case's file. In a terminal, from the repository folder, run ~/.cache/rustytsc/target/debug/rustytsc /edit local/livetest/U7.rdp: the command ends at once and the same dialog comes forward; no second one opens. Run ~/.cache/rustytsc/target/debug/rustytsc with nothing after it: it ends at once, and a second dialog opens with your usual settings; close it. Then Connect in the first dialog (answer the certificate and credentials dialogs if they come)."
+pass = "Both later commands end at once; the same file brings its dialog forward instead of a second one; a plain start opens a second dialog in the same app; the first dialog connects."
+require_log = ["a later start handed over: the dialog for ", "session 1: connected"]

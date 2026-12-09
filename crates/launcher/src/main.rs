@@ -15,11 +15,13 @@ mod store;
 mod window;
 mod wslg;
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::rc::Rc;
 
 use adw::prelude::*;
-use gtk::gio;
+use gtk::{gio, glib};
 
 use crate::args::Action;
 use crate::spawn::Launch;
@@ -45,28 +47,52 @@ fn main() -> ExitCode {
     }
     quiet_driver_probing();
     let binary = spawn::session_binary(a.session_binary.as_deref());
-    // One launcher per start for now; every window and question of its sessions is its.
-    let app = adw::Application::builder().application_id(promptproto::APP_ID).flags(gio::ApplicationFlags::NON_UNIQUE).build();
-    let action = a.action.clone();
-    let pass = a.pass.clone();
-    let inherit = a.inherit_output;
-    app.connect_activate(move |app| {
-        gtk::Window::set_default_icon_name(promptproto::APP_ID);
-        let launcher = app::Launcher::new(app.clone(), binary.clone(), inherit);
-        match &action {
-            Action::Dialog(file) => {
-                let d = window::Dialog::new(&launcher, file.clone(), pass.clone());
-                d.window().present();
-                *launcher.window.borrow_mut() = Some(d);
-            }
-            Action::Connect(file) => connect_now(&launcher, file.as_deref(), &pass),
-            Action::Help | Action::Version => unreachable!(),
+    // One app per user: a later start hands its command line (and folder) to this one,
+    // which opens its dialog or connects; `--new-instance` runs apart.
+    let mut flags = gio::ApplicationFlags::HANDLES_COMMAND_LINE;
+    if a.new_instance {
+        flags |= gio::ApplicationFlags::NON_UNIQUE;
+    }
+    let app = adw::Application::builder().application_id(promptproto::APP_ID).flags(flags).build();
+    let launcher: Rc<RefCell<Option<Rc<app::Launcher>>>> = Default::default();
+    {
+        let launcher = launcher.clone();
+        let inherit = a.inherit_output;
+        app.connect_startup(move |app| {
+            gtk::Window::set_default_icon_name(promptproto::APP_ID);
+            *launcher.borrow_mut() = Some(app::Launcher::new(app.clone(), binary.clone(), inherit));
+        });
+    }
+    app.connect_command_line(move |_, cl| {
+        let Some(l) = launcher.borrow().clone() else { return glib::ExitCode::FAILURE };
+        let argv = cl.arguments().into_iter().skip(1).map(|s| s.to_string_lossy().into_owned());
+        // Checked before handing it over, so it parses here too.
+        let Ok(a) = args::parse(argv) else { return glib::ExitCode::from(2) };
+        let a = a.resolve(cl.cwd().as_deref());
+        if cl.is_remote() {
+            let what = match &a.action {
+                Action::Dialog(Some(f)) => format!("the dialog for {}", f.display()),
+                Action::Dialog(None) => "the dialog".into(),
+                Action::Connect(Some(f)) => format!("connect with {}", f.display()),
+                Action::Connect(None) => "connect".into(),
+                Action::Help | Action::Version => "nothing".into(),
+            };
+            eprintln!("rustytsc: a later start handed over: {what}");
         }
-        // Kept alive by its sessions and windows (`Launcher` holds the app for each session).
-        std::mem::forget(launcher);
+        l.open(&a.action, &a.pass);
+        glib::ExitCode::SUCCESS
     });
-    // GTK must not parse our arguments (mstsc's switches aren't its).
-    let code = app.run_with_args(&["rustytsc"]);
+    if let Err(e) = app.register(gio::Cancellable::NONE) {
+        eprintln!("rustytsc: couldn't start: {e}");
+        return ExitCode::FAILURE;
+    }
+    if app.is_remote() && (a.session_binary.is_some() || a.inherit_output) {
+        eprintln!("rustytsc: a rustytsc already runs and takes this over with its own session program and output; --new-instance runs apart");
+    }
+    // Our arguments as given (GApplication ignores unknown options when it handles the
+    // command line and has none of its own: mstsc's switches aren't its).
+    let argv: Vec<String> = std::env::args().collect();
+    let code = app.run_with_args(&argv);
     ExitCode::from(code)
 }
 
@@ -86,7 +112,7 @@ fn quiet_driver_probing() {
 /// file rustytsc saved is applied as written; any other asks first (in the session's
 /// consent dialog). With `/v:` and no file, the dialog's last settings (Default.rdp)
 /// come along when they are rustytsc's own.
-fn connect_now(launcher: &std::rc::Rc<app::Launcher>, file: Option<&Path>, pass: &[String]) {
+pub(crate) fn connect_now(launcher: &Rc<app::Launcher>, file: Option<&Path>, pass: &[String]) {
     let server = pass.iter().rev().find_map(|s| {
         let l = s.to_ascii_lowercase();
         (l.starts_with("/v:") || l.starts_with("-v:")).then(|| s[3..].to_string())
@@ -116,5 +142,5 @@ fn connect_now(launcher: &std::rc::Rc<app::Launcher>, file: Option<&Path>, pass:
         r.push(&host, &user);
         let _ = r.save();
     }
-    launcher.start(launch, &host, temp, false);
+    launcher.start(launch, &host, temp, None);
 }

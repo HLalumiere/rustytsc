@@ -28,6 +28,22 @@ pub struct Args {
     /// `--session-output=inherit`: sessions write to this program's stdout and stderr
     /// (the live test runner reads them there) instead of a log file each.
     pub inherit_output: bool,
+    /// `--new-instance`: run apart from an already running rustytsc instead of handing
+    /// it the command line (the live test runner uses it).
+    pub new_instance: bool,
+}
+
+impl Args {
+    /// The file made absolute against `cwd`, the folder the command was given in (a
+    /// running instance gets the command line of another start, from its folder).
+    pub fn resolve(mut self, cwd: Option<&std::path::Path>) -> Self {
+        if let (Some(cwd), Action::Dialog(Some(f)) | Action::Connect(Some(f))) = (cwd, &mut self.action) {
+            if f.is_relative() {
+                *f = cwd.join(&*f);
+            }
+        }
+        self
+    }
 }
 
 /// Usage text for `/?` and `--help`.
@@ -41,6 +57,9 @@ usage: rustytsc [file.rdp] [/v:host[:port]] [switches]
   /edit file.rdp   open this file in the connection dialog
   /?, --help       this help
   --version        print the version
+
+A rustytsc already running takes the command line over (its dialogs and sessions are one
+app); --new-instance runs apart from it.
 
 Every other switch goes to rustytsc-session (see rustytsc-session --help), for example
 /f, /w:1600 /h:900, /admin, /public, --allow=clipboard. Give its options as --name=value.
@@ -71,6 +90,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Args, String> {
     let mut pass = Vec::new();
     let mut session_binary = None;
     let mut inherit_output = false;
+    let mut new_instance = false;
     let mut help = false;
     let mut version = false;
     let mut files_only = false;
@@ -87,6 +107,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Args, String> {
             (true, "") => files_only = true,
             (true, "help") | (false, "?") => help = true,
             (true, "version") => version = true,
+            (true, "new-instance") => new_instance = true,
             (true, "session-binary") => {
                 let v = a.split_once('=').map(|(_, v)| v).filter(|v| !v.is_empty()).ok_or("--session-binary=PATH")?;
                 session_binary = Some(PathBuf::from(v));
@@ -121,12 +142,13 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Args, String> {
     } else {
         Action::Dialog(None)
     };
-    Ok(Args { action, pass, session_binary, inherit_output })
+    Ok(Args { action, pass, session_binary, inherit_output, new_instance })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     fn p(s: &str) -> Result<Args, String> {
         parse(s.split_whitespace().map(str::to_string))
@@ -163,5 +185,28 @@ mod tests {
         assert!(p("--session-output=inherit").unwrap().inherit_output);
         assert!(p("--session-output=file").is_err());
         assert_eq!(p("-- /f").unwrap().action, Action::Connect(Some("/f".into())));
+    }
+
+    #[test]
+    fn new_instance_is_ours_not_the_sessions() {
+        let a = p("--new-instance /edit pc.rdp").unwrap();
+        assert!(a.new_instance);
+        assert!(a.pass.is_empty());
+        assert!(!p("/edit pc.rdp").unwrap().new_instance);
+    }
+
+    #[test]
+    fn a_handed_over_file_is_taken_from_the_callers_folder() {
+        let cwd = Path::new("/home/me/work");
+        let a = p("/edit pc.rdp").unwrap().resolve(Some(cwd));
+        assert_eq!(a.action, Action::Dialog(Some(PathBuf::from("/home/me/work/pc.rdp"))));
+        let a = p("sub/pc.rdp /f").unwrap().resolve(Some(cwd));
+        assert_eq!(a.action, Action::Connect(Some(PathBuf::from("/home/me/work/sub/pc.rdp"))));
+        assert_eq!(a.pass, ["/f"]);
+        // Absolute paths, no file and no folder stay as they are.
+        let a = p("/edit /srv/pc.rdp").unwrap().resolve(Some(cwd));
+        assert_eq!(a.action, Action::Dialog(Some(PathBuf::from("/srv/pc.rdp"))));
+        assert_eq!(p("/v:host").unwrap().resolve(Some(cwd)).action, Action::Connect(None));
+        assert_eq!(p("pc.rdp").unwrap().resolve(None).action, Action::Connect(Some(PathBuf::from("pc.rdp"))));
     }
 }

@@ -110,6 +110,11 @@ pub struct Case {
     /// file and switches passed on, the sessions' output in this case's log.
     #[serde(default)]
     pub launcher: bool,
+    /// Start the launcher as a user would, so a later `rustytsc` hands it its command
+    /// line. Otherwise the runner passes `--new-instance`, apart from any rustytsc you
+    /// have open.
+    #[serde(default)]
+    pub shared_instance: bool,
     /// Let the session ask before connecting the file, as for a user. Otherwise the
     /// runner passes `--connect-untrusted` (the file stays restricted, but no question).
     #[serde(default)]
