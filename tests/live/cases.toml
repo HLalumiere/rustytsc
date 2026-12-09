@@ -1245,3 +1245,18 @@ args = ["/edit"]
 steps = "The dialog's title reads \"rustytsc - Remote Desktop Connection\", with the rustytsc icon at the left of the title bar. It is dark if your desktop is (on WSL: Windows' app mode, Settings > Personalization > Colors). ☰ > Appearance > Light: the dialog turns light at once; Dark: dark; Follow the system: as at the start. Pick Dark, close the dialog's question dialogs if any, and note it stays so for the next start. The rustytsc icon shows on the taskbar. Click \"HLalumiere/rustytsc on GitHub\" in the footer (after the version): the project's page opens in your browser. Then Connect (answer the certificate and credentials dialogs if they come): they follow the same appearance."
 pass = "The title and icon show; Light, Dark and Follow the system switch at once, the system one matching your desktop; the link opens the project's page; the questions follow the appearance; it connects."
 require_log = ["session 1: connected"]
+
+[[case]]
+id = "U9"
+area = "launcher"
+title = "The connections directory: import, list, connect an entry"
+group = "directory"
+requires = ["launcher"]
+launcher = true
+no_connect = true
+before = ["--import={file}"]
+args = ["--connect=U9"]
+env = { XDG_DATA_HOME = "local/livetest/directory-data" }
+steps = "The runner first imports this case's file into a throwaway connections directory (local/livetest/directory-data, opened by your keyring; the runner removes it and its keyring entry at its next start), then runs rustytsc --connect=U9: a session to the test computer starts without the dialog (answer the certificate and credentials dialogs if they come). In a terminal, from the repository folder, run XDG_DATA_HOME=local/livetest/directory-data ~/.cache/rustytsc/target/debug/rustytsc --list: it prints U9 with the test computer, and asks no password. Run it again with --connect=Nope instead of --list: an error dialog says nothing in the directory is called \"Nope\"; close it. Close the session."
+pass = "The entry connects with no dialog; --list shows U9 and its computer without asking anything; an unknown entry gives a clear error."
+require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: connected"]

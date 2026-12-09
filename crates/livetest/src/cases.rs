@@ -106,6 +106,11 @@ pub struct Case {
     /// Run this instead of connecting (e.g. `/l`); the file isn't used.
     #[serde(default)]
     pub no_connect: bool,
+    /// For a launcher case: run `rustytsc` with these arguments first, to completion,
+    /// with the case's environment and no terminal input (`{file}` is the case's file),
+    /// for example `--import={file}` to fill a directory before `--connect`.
+    #[serde(default)]
+    pub before: Vec<String>,
     /// Start it through the `rustytsc` launcher (its dialogs ask the questions), with the
     /// file and switches passed on, the sessions' output in this case's log.
     #[serde(default)]

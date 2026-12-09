@@ -37,7 +37,7 @@ Early development. **M0 to M3 are done; M4 (redirection) and M5 (enterprise) are
 | **M3: Acceleration** | GPU graphics pipeline, H.264 color conversion and decoding on the GPU, frame pacing, relative mouse | ✅ Done (video CPU 47% → 12%; zero-copy and relative mouse still need bare metal) |
 | **M4: Redirection** | Audio playback and microphone, rich clipboard and file copy, drives, printers, smart cards, USB, cameras, touch and pen | 🚧 In progress (audio, microphone, clipboard, drives, printers, cameras, USB devices and a fixed location done) |
 | **M5: Enterprise** | RD Gateway, Kerberos/KDC proxy, Entra ID (AAD) sign-in, RemoteApp, signed `.rdp` files, libsecret credential storage, auto-reconnect | 🚧 In progress (signed files, auto-reconnect and saved credentials done; RemoteApp mostly done) |
-| **M6: App and packaging** | GTK4 connection dialog with mstsc's tabs, Save As `.rdp`, Flatpak, deb/rpm, CI | 🚧 In progress (the `rustytsc` launcher and connection dialog are in; next, every option in the dialog, an encrypted connections directory and a connection manager with connections in tabs, then CI and packages) |
+| **M6: App and packaging** | GTK4 connection dialog with mstsc's tabs, Save As `.rdp`, Flatpak, deb/rpm, CI | 🚧 In progress (the `rustytsc` launcher, its dialog with every option, one app per user and the encrypted connections directory (command line) are in; next, a connection manager with connections in tabs, then CI and packages) |
 
 Details: [docs/PLAN.md](docs/PLAN.md) (design), [docs/STATUS.md](docs/STATUS.md) (what is done and verified), and [docs/LIVE-TESTS.md](docs/LIVE-TESTS.md) (the live test suite, with results in [docs/live-results](docs/live-results)).
 
@@ -180,6 +180,11 @@ Run from the terminal, `rustytsc-session` asks its questions there; started by `
 
 `rustytsc [file.rdp] [/v:host] [/edit file.rdp] [switches]` is the launcher: no file opens the dialog, a file or `/v:` connects at once, `/edit` opens a file in the dialog, and every other switch below goes to the session (give ours as `--name=value` there). The dialog follows the desktop's light or dark style (on WSL, Windows' app mode), or the one picked in its menu (Appearance), and links to this page at the bottom. One rustytsc runs per user: a later `rustytsc ...` hands its command line to the running one (a dialog for each file, the one already showing a file brought forward) and exits at once; `--new-instance` runs apart.
 
+**The connections directory** (new, command line only until the manager window comes): an encrypted file (`~/.local/share/rustytsc/connections.rtd`, AES-256-GCM) holding groups and connections, opened by a key in your desktop keyring, or by a password (Argon2id) where there is no keyring. Settings are inherited down the groups.
+- `rustytsc --import=PATH` adds `.rdp` files, folders of them (subfolders become groups) or an exported `.rtd`; `--into=Group/Sub` picks the group. The first import creates the directory. A file rustytsc didn't save asks in the terminal before its redirections are kept.
+- `rustytsc --list` prints the groups and connections; `rustytsc --connect="Group/Name"` connects one.
+- `rustytsc --directory-password` sets, changes or removes its password.
+
 `rustytsc-session [file.rdp] [switches]`. Switches win over the file. There are two styles:
 - **mstsc's switches** are written as mstsc takes them: `/name` or `/name:value`, any case. `-name` works too.
 - **Switches mstsc doesn't have** are GNU long options: `--name`, `--name=value` or `--name value`, in lower case.
@@ -305,15 +310,16 @@ This project stands on the work of many others. Thank you to everyone who built 
 | [bindgen](https://github.com/rust-lang/rust-bindgen) | Generating the FreeRDP and FFmpeg bindings | BSD-3-Clause |
 | [cmake](https://github.com/rust-lang/cmake-rs), [pkg-config](https://github.com/rust-lang/pkg-config-rs) | Building and finding FreeRDP | MIT OR Apache-2.0 |
 | [libc](https://github.com/rust-lang/libc) | System calls (poll, pipes, the launcher's descriptor for each session) | MIT OR Apache-2.0 |
-| [libloading](https://github.com/nagisa/rust_libloading) | Loading libEGL at run time | ISC |
+| [libloading](https://github.com/nagisa/rust_libloading) | Loading libEGL and libsecret at run time | ISC |
 | [sctk-adwaita](https://github.com/PolyMeilex/sctk-adwaita) | Window title bar and borders where the compositor draws none (GNOME, WSLg) | MIT |
 | [cairo-rs](https://github.com/gtk-rs/gtk-rs-core), [pango](https://github.com/gtk-rs/gtk-rs-core), [pangocairo](https://github.com/gtk-rs/gtk-rs-core) | Drawing the connection bar and statistics overlay (text and shapes) | MIT |
 | [gtk4](https://github.com/gtk-rs/gtk4-rs), [libadwaita](https://gitlab.gnome.org/World/Rust/libadwaita-rs), [gdk4-wayland](https://github.com/gtk-rs/gtk4-rs) | The launcher's connection dialog and its prompts | MIT |
 | [async-channel](https://github.com/smol-rs/async-channel) | Session messages into the launcher's GTK main loop | MIT OR Apache-2.0 |
-| [openssl](https://github.com/sfackler/rust-openssl) | Signed `.rdp` files; SHA-256 of the files the launcher saved | Apache-2.0 |
+| [openssl](https://github.com/sfackler/rust-openssl) | Signed `.rdp` files; SHA-256 of the files the launcher saved; the connections directory's encryption (AES-256-GCM) | Apache-2.0 |
 | [thiserror](https://github.com/dtolnay/thiserror) | Error types | MIT OR Apache-2.0 |
 | [zeroize](https://github.com/RustCrypto/utils) | Wiping passwords from memory | MIT OR Apache-2.0 |
-| [serde](https://serde.rs) and [serde_json](https://github.com/serde-rs/json) | Live test catalogue and results | MIT OR Apache-2.0 |
+| [serde](https://serde.rs) and [serde_json](https://github.com/serde-rs/json) | The connections directory's contents; live test catalogue and results | MIT OR Apache-2.0 |
+| [argon2](https://github.com/RustCrypto/password-hashes) | The connections directory's password (Argon2id) | MIT OR Apache-2.0 |
 | [toml](https://github.com/toml-rs/toml) | Live test catalogue | MIT OR Apache-2.0 |
 | [png](https://github.com/image-rs/image-png) | Clipboard images (PNG to and from Windows bitmaps) | MIT OR Apache-2.0 |
 

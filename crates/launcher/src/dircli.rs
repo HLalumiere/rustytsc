@@ -10,8 +10,17 @@ use directory::keyring::Keyring;
 use directory::{import, resolve, Directory, Error, Kind, NodeId, Store};
 use zeroize::Zeroizing;
 
+/// Whether a person can answer here: standard input is a terminal.
+fn interactive() -> bool {
+    // SAFETY: isatty only asks about descriptor 0.
+    unsafe { libc::isatty(0) == 1 }
+}
+
 /// Read a line from the terminal with echo off. `None` without a terminal.
 pub fn read_password(prompt: &str) -> Option<Zeroizing<String>> {
+    if !interactive() {
+        return None;
+    }
     let tty = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").ok()?;
     let fd = std::os::fd::AsRawFd::as_raw_fd(&tty);
     let mut out = &tty;
@@ -39,6 +48,10 @@ pub fn read_password(prompt: &str) -> Option<Zeroizing<String>> {
 
 /// Ask a yes/no question on the terminal (no terminal: no).
 fn confirm(question: &str) -> bool {
+    if !interactive() {
+        eprintln!("{question} No (nobody to ask: standard input isn't a terminal).");
+        return false;
+    }
     let Ok(tty) = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty") else { return false };
     let mut out = &tty;
     let _ = write!(out, "{question} [y/N] ");

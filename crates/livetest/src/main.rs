@@ -35,6 +35,9 @@ const WORK: &str = "local/livetest";
 /// run, so their remembered answers, recent computers and Default.rdp are the run's own
 /// and never the user's.
 const LAUNCHER_CONFIG: &str = "local/livetest/launcher-config";
+/// The directory cases' `XDG_DATA_HOME`: emptied at the start of each run, the keyring
+/// entry of the directory it held removed, so a run never touches the user's directory.
+const DIRECTORY_DATA: &str = "local/livetest/directory-data";
 const PUBLISHED: &str = "docs/live-results";
 
 /// One case's outcome.
@@ -509,6 +512,34 @@ impl Drop for Running {
     }
 }
 
+/// Remove the last run's throwaway directory and its key in the keyring.
+fn forget_directory() {
+    let file = Path::new(DIRECTORY_DATA).join("rustytsc/connections.rtd");
+    if let Ok(bytes) = std::fs::read(&file) {
+        if let Ok((h, _)) = directory::format::parse_header(&bytes) {
+            let _ = directory::Secrets::clear(&directory::keyring::Keyring, &h.id);
+        }
+    }
+    let _ = std::fs::remove_dir_all(DIRECTORY_DATA);
+}
+
+/// Run a launcher case's `before` command, its output added to the case's log.
+fn prepare(case: &Case, target: &Target, file: &Path, log: &Path) -> Result<(), String> {
+    use std::io::Write;
+    let args: Vec<String> = case.before.iter().map(|a| target.fill(a).replace("{file}", &file.to_string_lossy())).collect();
+    let config = std::env::current_dir().map(|d| d.join(LAUNCHER_CONFIG)).unwrap_or_else(|_| PathBuf::from(LAUNCHER_CONFIG));
+    let out = Command::new(launcher_binary()).args(&args).envs(&case.env).env("XDG_CONFIG_HOME", config).stdin(Stdio::null()).output().map_err(|e| format!("couldn't run the case's preparation: {e}"))?;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
+        let _ = writeln!(f, "before: rustytsc {}", args.join(" "));
+        let _ = f.write_all(&out.stdout);
+        let _ = f.write_all(&out.stderr);
+    }
+    if !out.status.success() {
+        return Err(format!("the case's preparation (rustytsc {}) failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(())
+}
+
 /// Launch `case`'s setup, its output appended to `log` (not shown: the session's prompts
 /// use the terminal directly).
 fn launch(case: &Case, target: &Target, file: &Path, log: &Path, account: &str, password: &str) -> Result<Running, String> {
@@ -524,6 +555,9 @@ fn launch(case: &Case, target: &Target, file: &Path, log: &Path, account: &str, 
     } else {
         Command::new(binary(&case.build))
     };
+    if case.launcher && !case.before.is_empty() {
+        prepare(case, target, file, log)?;
+    }
     if case.no_connect {
         cmd.args(case.args(target));
     } else {
@@ -690,6 +724,7 @@ fn run(args: &[String]) -> Result<(), String> {
     let work = PathBuf::from(WORK);
     std::fs::create_dir_all(work.join("logs")).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_dir_all(LAUNCHER_CONFIG);
+    forget_directory();
 
     say("rustytsc live test. Nothing you type here is stored or shown to Claude.\n");
     let host = ask("Remote computer (host or host:port): ", true)?;

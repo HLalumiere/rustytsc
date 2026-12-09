@@ -17,3 +17,5 @@ toml = "0.8"
 libc = "0.2"
 openssl = "0.10"
 zeroize.workspace = true
+# Directory cases: their throwaway directory's keyring entry is removed at the start.
+directory = { path = "../directory" }
