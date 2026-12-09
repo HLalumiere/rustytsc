@@ -139,7 +139,7 @@ fn footer() -> gtk::Box {
     let link = gtk::LinkButton::with_label(URL, &format!("{name} on GitHub"));
     link.add_css_class("caption");
     link.set_tooltip_text(Some(URL));
-    link.set_margin_start(-6);
+    link.set_margin_start(-8);
     link.connect_activate_link(|l| {
         if !promptproto::is_wsl() {
             return glib::Propagation::Proceed;
@@ -162,8 +162,8 @@ fn footer() -> gtk::Box {
 /// `web-browser-symbolic` is a pointer).
 fn globe() -> gtk::DrawingArea {
     let a = gtk::DrawingArea::new();
-    a.set_content_width(13);
-    a.set_content_height(13);
+    a.set_content_width(15);
+    a.set_content_height(15);
     a.set_valign(gtk::Align::Center);
     a.add_css_class("dim-label");
     a.set_draw_func(|a, cr, w, h| {
