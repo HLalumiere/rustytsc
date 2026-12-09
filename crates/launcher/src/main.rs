@@ -62,6 +62,7 @@ fn main() -> ExitCode {
         app.connect_startup(move |app| {
             gtk::Window::set_default_icon_name(promptproto::APP_ID);
             appearance::install(app);
+            wslg::fit_shadows();
             *launcher.borrow_mut() = Some(app::Launcher::new(app.clone(), binary.clone(), inherit));
         });
     }

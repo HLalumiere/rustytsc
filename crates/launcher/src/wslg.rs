@@ -60,3 +60,22 @@ fn hook(w: &gtk::Widget) {
         });
     });
 }
+
+/// On WSL, a window's shadow only as wide as GTK's resize band (12 px). WSLg makes the
+/// whole surface, shadow included, one Windows window, but only the window and that band
+/// take input; past it, the last cursor (a resize arrow) stayed on screen with nothing
+/// behind it (Wayland trace, 2026-12-09: no pointer event beyond the band, and GTK's
+/// cursor requests after leaving are ignored). The shadow drawn stays a small one.
+pub fn fit_shadows() {
+    if !promptproto::is_wsl() {
+        return;
+    }
+    let Some(display) = gtk::gdk::Display::default() else { return };
+    let css = gtk::CssProvider::new();
+    css.load_from_string(
+        "window.csd, window.csd:backdrop { \
+           box-shadow: 0 0 0 1px alpha(black, 0.12), 0 2px 8px 0 alpha(black, 0.25), 0 0 0 12px transparent; \
+         }",
+    );
+    gtk::style_context_add_provider_for_display(&display, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+}
