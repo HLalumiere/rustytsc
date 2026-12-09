@@ -1,0 +1,26 @@
+[package]
+name = "rustytsc"
+description = "rustytsc's launcher: mstsc's connection dialog (GTK4 + libadwaita), one session process per connection"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "rustytsc"
+path = "src/main.rs"
+
+[dependencies]
+rdpfile = { path = "../rdpfile" }
+promptproto = { path = "../promptproto" }
+zeroize.workspace = true
+libc = "0.2"
+# SHA-256 of saved files (the system OpenSSL, which FreeRDP links too).
+openssl = "0.10"
+gtk = { package = "gtk4", version = "0.10", features = ["v4_14"] }
+adw = { package = "libadwaita", version = "0.8", features = ["v1_5"] }
+gdk-wayland = { package = "gdk4-wayland", version = "0.10" }
+# Lines from session sockets, read on threads, to the GTK main loop.
+async-channel = "2"

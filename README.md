@@ -37,7 +37,7 @@ Early development. **M0 to M3 are done; M4 (redirection) and M5 (enterprise) are
 | **M3: Acceleration** | GPU graphics pipeline, H.264 color conversion and decoding on the GPU, frame pacing, relative mouse | ✅ Done (video CPU 47% → 12%; zero-copy and relative mouse still need bare metal) |
 | **M4: Redirection** | Audio playback and microphone, rich clipboard and file copy, drives, printers, smart cards, USB, cameras, touch and pen | 🚧 In progress (audio, microphone, clipboard, drives, printers, cameras, USB devices and a fixed location done) |
 | **M5: Enterprise** | RD Gateway, Kerberos/KDC proxy, Entra ID (AAD) sign-in, RemoteApp, signed `.rdp` files, libsecret credential storage, auto-reconnect | 🚧 In progress (signed files, auto-reconnect and saved credentials done; RemoteApp mostly done) |
-| **M6: App and packaging** | GTK4 connection dialog with mstsc's tabs, Save As `.rdp`, Flatpak, deb/rpm, CI | 🚧 In progress (the launcher's prompt channel is in; the dialog is next) |
+| **M6: App and packaging** | GTK4 connection dialog with mstsc's tabs, Save As `.rdp`, Flatpak, deb/rpm, CI | 🚧 In progress (the `rustytsc` launcher and connection dialog are in; CI and packages next) |
 
 Details: [docs/PLAN.md](docs/PLAN.md) (design), [docs/STATUS.md](docs/STATUS.md) (what is done and verified), and [docs/LIVE-TESTS.md](docs/LIVE-TESTS.md) (the live test suite, with results in [docs/live-results](docs/live-results)).
 
