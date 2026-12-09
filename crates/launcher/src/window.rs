@@ -134,12 +134,16 @@ fn footer() -> gtk::Box {
     };
     row.append(&dim(concat!("rustytsc ", env!("CARGO_PKG_VERSION"))));
     row.append(&dim("·"));
-    row.append(&globe());
     let name = URL.trim_start_matches("https://github.com/");
     let link = gtk::LinkButton::with_label(URL, &format!("{name} on GitHub"));
     link.add_css_class("caption");
     link.set_tooltip_text(Some(URL));
-    link.set_margin_start(-12);
+    // No padding of its own, so it sits against the globe without negative margins
+    // (GTK warns when a margin takes a widget below its minimum size).
+    link.add_css_class("footer-link");
+    let css = gtk::CssProvider::new();
+    css.load_from_string("button.footer-link { padding: 0; min-height: 0; }");
+    gtk::style_context_add_provider_for_display(&link.display(), &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
     link.connect_activate_link(|l| {
         if !promptproto::is_wsl() {
             return glib::Propagation::Proceed;
@@ -154,7 +158,10 @@ fn footer() -> gtk::Box {
             Err(_) => glib::Propagation::Proceed,
         }
     });
-    row.append(&link);
+    let site = gtk::Box::new(gtk::Orientation::Horizontal, 11);
+    site.append(&globe());
+    site.append(&link);
+    row.append(&site);
     row
 }
 
@@ -507,14 +514,14 @@ impl Dialog {
 
         let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
         content.set_margin_top(12);
-        content.set_margin_bottom(8);
+        content.set_margin_bottom(20);
         content.set_margin_start(18);
         content.set_margin_end(18);
         content.append(&compact);
         content.append(&revealer);
         content.append(&buttons);
         let foot = footer();
-        foot.set_margin_top(-4);
+        foot.set_margin_top(7);
         content.append(&foot);
         self.toasts.set_child(Some(&content));
         let view = adw::ToolbarView::new();
