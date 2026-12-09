@@ -124,14 +124,16 @@ impl Manager {
 
         self.action("new-connection", |m| m.new_entry(Kind::Connection));
         self.action("new-group", |m| m.new_entry(Kind::Group));
-        self.action("import", |m| m.import(false));
+        self.action("import", |m| m.import(false, false));
+        self.action("import-here", |m| m.import(false, true));
+        self.action("import-folder-here", |m| m.import(true, true));
         self.action("export-all", |m| m.export(None));
         self.action("export", |m| {
             if let Some(id) = m.selected() {
                 m.export(Some(id));
             }
         });
-        self.action("import-folder", |m| m.import(true));
+        self.action("import-folder", |m| m.import(true, false));
         self.action("dialog", |m| {
             if let Some(l) = m.launcher() {
                 l.open(&crate::args::Action::Dialog(None), &[]);
@@ -594,6 +596,10 @@ impl Manager {
         let new = gio::Menu::new();
         new.append(Some("New _Connection Here"), Some("win.new-connection"));
         new.append(Some("New _Group Here"), Some("win.new-group"));
+        if is_group {
+            new.append(Some("_Import Files Here…"), Some("win.import-here"));
+            new.append(Some("Import a _Folder Here…"), Some("win.import-folder-here"));
+        }
         menu.append_section(None, &new);
         let more = gio::Menu::new();
         more.append(Some("_Rename…"), Some("win.rename"));
@@ -792,7 +798,9 @@ impl Manager {
 
     /// Import `.rdp` files (or a folder) into the selected group, asking first about what
     /// each file rustytsc didn't save wants to reach here.
-    fn import(self: &Rc<Self>, folder: bool) {
+    /// Import files or a folder: at the top of the directory, or (`here`, from a group's
+    /// right-click menu) into the selected group.
+    fn import(self: &Rc<Self>, folder: bool, here: bool) {
         let Some(l) = self.launcher() else { return };
         if l.store().is_none() {
             if directory::default_path().exists() {
@@ -802,11 +810,14 @@ impl Manager {
             l.create_directory(move |ok| {
                 if let (true, Some(m)) = (ok, me.upgrade()) {
                     m.reload();
-                    m.import(folder);
+                    m.import(folder, here);
                 }
             });
             return;
         }
+        // Where they go, fixed now: the selection may change while the dialogs are up.
+        let into = if here { self.target_group() } else { l.store().as_ref().map(|s| s.dir.root) };
+        let Some(into) = into else { return };
         let me = self.me.clone();
         glib::spawn_future_local(async move {
             let Some(m) = me.upgrade() else { return };
@@ -859,7 +870,8 @@ impl Manager {
             // kept beside, as the user says (asked once per file that has any).
             let mut merging: Vec<(std::path::PathBuf, directory::Directory, directory::import::OnConflict, directory::import::GroupSettings)> = Vec::new();
             'files: for (p, other) in opened {
-                let (Some(l), Some(parent)) = (m.launcher(), m.target_group()) else { return };
+                let Some(l) = m.launcher() else { return };
+                let parent = into;
                 let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 // Groups of the same name join; asked only when their own settings differ.
                 let diffs = l.store().as_ref().map(|s| directory::import::group_differences(&s.dir, parent, &other)).unwrap_or_default();
@@ -949,7 +961,12 @@ impl Manager {
                 None => file.clone(),
             };
             let Some(l) = m.launcher() else { return };
-            let Some(parent) = m.target_group() else { return };
+            // The group may have gone while the dialogs were up: then the top.
+            let parent = match l.store().as_ref() {
+                Some(s) if s.dir.get(into).is_some() => into,
+                Some(s) => s.dir.root,
+                None => return,
+            };
             let mut count = 0;
             let mut errors = Vec::new();
             let mut last = None;
