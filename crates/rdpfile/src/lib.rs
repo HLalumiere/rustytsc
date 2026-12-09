@@ -16,6 +16,7 @@ mod encoding;
 pub mod catalog;
 pub mod keys;
 pub mod sign;
+pub mod tips;
 pub mod trust;
 
 pub use config::*;

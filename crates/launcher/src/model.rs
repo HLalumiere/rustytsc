@@ -287,12 +287,14 @@ impl Field {
         query.split_whitespace().all(|w| hay.contains(&w.to_lowercase()))
     }
 
-    /// A short explanation, for a tooltip, and why the setting does nothing here if so.
+    /// What each choice does, for a tooltip (the row's subtitle says what the setting is),
+    /// and why the setting does nothing here if so.
     pub fn tooltip(&self) -> String {
         let s = self.setting;
+        let tip = rdpfile::tips::tip(s.key).unwrap_or(s.help);
         match s.applies {
-            catalog::Applies::Ignored(why) => format!("{}\nNo effect here: {why}", s.help),
-            _ => s.help.to_string(),
+            catalog::Applies::Ignored(why) => format!("{tip}\nNo effect here: {why}"),
+            _ => tip.to_string(),
         }
     }
 }
