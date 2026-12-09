@@ -78,6 +78,7 @@ fn main() -> ExitCode {
     if let Some(s) = pipe::take_prompt() {
         launcher::attach(s);
     }
+    let parsed = parsed.and_then(with_file_options);
     render::quiet_driver_probing();
     line_buffered_stdout();
     let opts = match parsed {
@@ -109,6 +110,18 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// Add the session options the connection file sets (`rustytsc ...` keys) before the
+/// command line's, which win. A file that can't be read is left for [`run`] to report.
+fn with_file_options(o: cli::Options) -> Result<cli::Options, String> {
+    let Some(f) = o.file.as_ref().and_then(|p| RdpFile::read(p).ok()) else { return Ok(o) };
+    let extra = cli::file_arguments(&f, o.trust_file);
+    if extra.is_empty() {
+        return Ok(o);
+    }
+    let file = o.file.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+    cli::parse(extra.into_iter().chain(std::env::args().skip(1))).map_err(|e| format!("{file}: {e}"))
 }
 
 /// The options that act on the whole process: the log's destination and level, debug

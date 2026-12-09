@@ -161,6 +161,8 @@ The connection file:
   --connect-untrusted      connect an untrusted file without asking first
   --set=KEY:TYPE:VALUE     override one of the file's settings, as an .rdp line
                            (\"audiomode:i:2\"); repeatable
+                           A file can set this program's own options too, as
+                           rustytsc keys (\"rustytsc renderer:s:shm\"); these win
   --check                  show what would be used and what the file asks for, then exit
   --location=LAT,LON[,ALT] share this position with the remote (location redirection):
                            degrees, and metres above sea level (\"45.50,-73.57,30\")
@@ -214,6 +216,46 @@ fn takes_value(name: &str) -> Option<bool> {
 /// Parse arguments (without the program name). Errors name the bad argument. Needs a
 /// file or `/v:` unless it only prints something; `/w` and `/h` must come together and be
 /// in 200..=8192 like mstsc's limits.
+/// The session's own options a connection file sets (its `rustytsc ...` keys, see
+/// [`rdpfile::catalog`]), as arguments to put before the real ones, so the command line
+/// wins. The keys only a file you wrote may set (a log file, accepted certificates, a
+/// position) are left out unless `trusted`. Empty values and switches set to 0 give
+/// nothing.
+pub fn file_arguments(file: &rdpfile::RdpFile, trusted: bool) -> Vec<String> {
+    use rdpfile::catalog::{Applies, Trust, Widget, PREFIX, SETTINGS};
+    let mut out = Vec::new();
+    for s in SETTINGS {
+        let (Applies::Rustytsc, Some(option), true) = (s.applies, s.option, s.key.starts_with(PREFIX)) else { continue };
+        if s.trust == Trust::Trusted && !trusted {
+            continue;
+        }
+        let Some(e) = file.get(s.key) else { continue };
+        match s.widget {
+            Widget::Switch => {
+                if e.int_value().is_some_and(|v| v != 0) {
+                    out.push(option.to_string());
+                }
+            }
+            _ if s.ty == rdpfile::ValueType::Int => {
+                if let Some(v) = e.int_value() {
+                    out.push(format!("{option}={v}"));
+                }
+            }
+            // Lists are comma-separated in the file, one option each on the command line.
+            _ if option == "--cert-fingerprint" => {
+                out.extend(e.str_value().split(',').map(str::trim).filter(|v| !v.is_empty()).map(|v| format!("{option}={v}")));
+            }
+            _ => {
+                let v = e.str_value().trim();
+                if !v.is_empty() {
+                    out.push(format!("{option}={v}"));
+                }
+            }
+        }
+    }
+    out
+}
+
 pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Options, String> {
     let mut o = Options::default();
     let mut args = args.into_iter();
@@ -490,6 +532,34 @@ fn fingerprint(v: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_options_come_before_the_command_line() {
+        let f = rdpfile::RdpFile::parse_str(
+            "rustytsc renderer:s:shm\nrustytsc audio latency:i:300\nrustytsc tcp only:i:1\nrustytsc statistics:i:0\n\
+rustytsc title:s:Build box\nrustytsc debug:s:clip,audio\nrustytsc log file:s:/tmp/x.log\n\
+rustytsc certificate fingerprints:s:sha256:aa, sha256:bb\nrustytsc decoder:s:\n",
+        );
+        let untrusted = file_arguments(&f, false);
+        assert_eq!(untrusted, ["--title=Build box", "--audio-latency=300", "--tcp-only", "--renderer=shm"]);
+        let trusted = file_arguments(&f, true);
+        for a in ["--debug=clip,audio", "--log-file=/tmp/x.log", "--cert-fingerprint=sha256:aa", "--cert-fingerprint=sha256:bb"] {
+            assert!(trusted.iter().any(|t| t == a), "{a} in {trusted:?}");
+        }
+        // The command line wins over the file.
+        let o = parse(untrusted.into_iter().chain(["--renderer=gpu".to_string(), "/v:h".to_string()])).unwrap();
+        assert_eq!((o.renderer, o.audio_latency, o.tcp_only, o.title.as_deref()), (Renderer::Gpu, Some(300), true, Some("Build box")));
+    }
+
+    /// Every session option a file can set is one this parser takes.
+    #[test]
+    fn every_catalog_option_is_a_session_option() {
+        for s in rdpfile::catalog::SETTINGS {
+            if let (rdpfile::catalog::Applies::Rustytsc, Some(o)) = (s.applies, s.option) {
+                assert!(takes_value(o.trim_start_matches("--")).is_some(), "{o}");
+            }
+        }
+    }
 
     /// Parse a space-separated command line.
     fn p(s: &str) -> Result<Options, String> {
