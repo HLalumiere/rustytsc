@@ -185,6 +185,7 @@ Run from the terminal, `rustytsc-session` asks its questions there; started by `
 - `rustytsc --list` prints the groups and connections; `rustytsc --connect="Group/Name"` connects one.
 - `rustytsc --directory-password` sets, changes or removes its password.
 - **The connection manager** (Connections… in the dialog, beside Show Options; or `rustytsc --manager`) takes the dialog's place until you close it, and shows the directory as a tree with a search. Double-click to connect; drag entries between groups; right-click to edit, rename, duplicate, save as `.rdp` or delete. Edit opens the dialog on the entry: each setting says whether it is set there or inherited, and the undo arrow goes back to what the group gives. A saved password answers the session's question. The running sessions are listed with Disconnect. The dialog's ☰ › Save to Directory keeps its settings there.
+- **Share:** the bottom line of the dialog and the manager has buttons to share rustytsc on X, Bluesky, Reddit, Hacker News and Mastodon (which asks for your server once). They open the network's own page in your browser; nothing is posted without you.
 
 `rustytsc-session [file.rdp] [switches]`. Switches win over the file. There are two styles:
 - **mstsc's switches** are written as mstsc takes them: `/name` or `/name:value`, any case. `-name` works too.
@@ -321,6 +322,7 @@ This project stands on the work of many others. Thank you to everyone who built 
 | [zeroize](https://github.com/RustCrypto/utils) | Wiping passwords from memory | MIT OR Apache-2.0 |
 | [serde](https://serde.rs) and [serde_json](https://github.com/serde-rs/json) | The connections directory's contents; live test catalogue and results | MIT OR Apache-2.0 |
 | [argon2](https://github.com/RustCrypto/password-hashes) | The connections directory's password (Argon2id) | MIT OR Apache-2.0 |
+| [Simple Icons](https://simpleicons.org) | The X, Bluesky, Reddit, Hacker News and Mastodon logos on the share buttons (`crates/launcher/icons`) | CC0-1.0 |
 | [toml](https://github.com/toml-rs/toml) | Live test catalogue | MIT OR Apache-2.0 |
 | [png](https://github.com/image-rs/image-png) | Clipboard images (PNG to and from Windows bitmaps) | MIT OR Apache-2.0 |
 

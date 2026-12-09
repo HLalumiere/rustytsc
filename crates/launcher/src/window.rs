@@ -181,23 +181,16 @@ pub fn footer() -> gtk::Box {
     css.load_from_string("button.footer-link { padding: 0; min-height: 0; }");
     gtk::style_context_add_provider_for_display(&link.display(), &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
     link.connect_activate_link(|l| {
-        if !promptproto::is_wsl() {
-            return glib::Propagation::Proceed;
-        }
-        match std::process::Command::new("explorer.exe").arg(l.uri().as_str()).spawn() {
-            Ok(mut child) => {
-                // Reaped on a thread: explorer.exe ends as soon as it hands the page over.
-                std::thread::spawn(move || child.wait());
-                l.set_visited(true);
-                glib::Propagation::Stop
-            }
-            Err(_) => glib::Propagation::Proceed,
-        }
+        crate::share::open_uri(l.uri().as_str(), l.root().and_downcast_ref::<gtk::Window>());
+        l.set_visited(true);
+        glib::Propagation::Stop
     });
     let site = gtk::Box::new(gtk::Orientation::Horizontal, 11);
     site.append(&globe());
     site.append(&link);
     row.append(&site);
+    row.append(&dim("·"));
+    row.append(&crate::share::buttons());
     row
 }
 
