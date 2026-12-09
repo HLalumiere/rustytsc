@@ -54,10 +54,11 @@ fn mastodon_file() -> Option<std::path::PathBuf> {
     crate::store::config_dir().map(|d| d.join("mastodon-server"))
 }
 
-/// Open `uri` in the browser (on WSL, Windows' own: WSLg has none).
+/// Open `uri` in the browser (on WSL, Windows' own: WSLg has none). Windows' URL handler
+/// takes it as given; explorer.exe opened an Explorer window for a link with a query.
 pub fn open_uri(uri: &str, parent: Option<&gtk::Window>) {
-    if promptproto::is_wsl() {
-        if let Ok(mut child) = std::process::Command::new("explorer.exe").arg(uri).spawn() {
+    if promptproto::is_wsl() && (uri.starts_with("https://") || uri.starts_with("http://")) {
+        if let Ok(mut child) = std::process::Command::new("rundll32.exe").arg("url.dll,FileProtocolHandler").arg(uri).spawn() {
             // Reaped on a thread: explorer.exe ends as soon as it hands the page over.
             std::thread::spawn(move || child.wait());
             return;
@@ -76,6 +77,8 @@ pub fn buttons() -> gtk::Box {
         let b = gtk::Button::builder().child(&glyph).tooltip_text(&tip).valign(gtk::Align::Center).build();
         b.add_css_class("flat");
         b.add_css_class("share-button");
+        // A link's hand: these open a page.
+        b.set_cursor_from_name(Some("pointer"));
         b.update_property(&[gtk::accessible::Property::Label(&tip)]);
         match n.share {
             Some(f) => {
