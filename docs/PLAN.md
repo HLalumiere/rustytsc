@@ -315,14 +315,14 @@ Cheapest layer first. Every live finding becomes a unit test, a recorded replay 
 | P1 Settings catalog | 4 | 100 % | 4.0 | |
 | P2 Single instance | 2 | 100 % | 2.0 | |
 | P3 Connections directory | 4 | 100 % | 4.0 | |
-| P4 Manager window | 7 | 0 % | 0 | |
+| P4 Manager window | 7 | 100 % | 7.0 | |
 | P5 Tabs (hosted sessions) | 8 | 0 % | 0 | |
 | P6 Detach and attach | 4 | 0 % | 0 | |
 | P7 dmabuf, relative mouse in tabs, thumbnails | 3 | 0 % | 0 | |
 | CI and packages (Flatpak, deb, rpm, notices) | 4 | 0 % | 0 | |
-| **Total** | **100** | | **64.1** | |
+| **Total** | **100** | | **71.1** | |
 
-Set 2026-12-09: **0.64.0**, tagged `v0.64.0`.
+Set 2026-12-09: **0.64.0**, tagged `v0.64.0`. P4 done 2026-12-09: **0.71.0**, tagged `v0.71.0`.
 
 **How the version moves:**
 - **When a milestone or step completes:** the version is recounted from this table and becomes the minor version, for example 0.72.0 after P4. The completion is tagged `vX.Y.0`, and the table is updated in the same merge.
