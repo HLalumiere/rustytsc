@@ -78,8 +78,9 @@ fn apply(a: Appearance) {
 }
 
 /// The app's own style: a setting greyed out (it depends on another) also has its row's
-/// background dimmed toward the window's, so it reads as off at a glance, light or dark.
-const CSS: &str = "list.boxed-list > row:disabled { background-color: mix(@card_bg_color, @window_bg_color, 0.7); }";
+/// background a little darker than the window's, so it reads as off at a glance, light or
+/// dark.
+const CSS: &str = "list.boxed-list > row:disabled { background-color: mix(@window_bg_color, black, 0.08); }";
 
 /// Apply the kept choice, the app's style, and add the `app.appearance` action the menu
 /// uses.
