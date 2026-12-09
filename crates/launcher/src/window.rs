@@ -80,9 +80,9 @@ pub struct Dialog {
     options_open: Cell<bool>,
 }
 
-/// Let `page` ask for its content's full height (its scrolled window otherwise asks for
-/// almost nothing), so the window can fit it.
-fn natural_height(page: &adw::PreferencesPage) {
+/// Whether `w`'s scrolled window asks for its content's full height (`on`: the window
+/// fits it) or almost nothing (it scrolls in what the rest leaves).
+fn natural_height(w: &impl IsA<gtk::Widget>, on: bool) {
     fn find(w: &gtk::Widget) -> Option<gtk::ScrolledWindow> {
         if let Some(s) = w.downcast_ref::<gtk::ScrolledWindow>() {
             return Some(s.clone());
@@ -96,8 +96,8 @@ fn natural_height(page: &adw::PreferencesPage) {
         }
         None
     }
-    if let Some(s) = find(page.upcast_ref()) {
-        s.set_propagate_natural_height(true);
+    if let Some(s) = find(w.upcast_ref()) {
+        s.set_propagate_natural_height(on);
     }
 }
 
@@ -281,13 +281,16 @@ impl Dialog {
                 page.add(&group);
                 page_groups.push(group);
             }
-            natural_height(&page);
+            // A page's settings scroll (libadwaita's pages ask for their full height).
+            natural_height(&page, false);
             let sp = stack.add_titled(&page, Some(p.id()), p.title());
             sp.set_icon_name(p.icon());
             self.pages.borrow_mut().push((sp, page_groups));
         }
         let sidebar = gtk::StackSidebar::new();
         sidebar.set_stack(&stack);
+        // The window fits the page list (see fit); a page's settings may scroll.
+        natural_height(&sidebar, true);
         sidebar.set_size_request(170, -1);
         let paned = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         paned.append(&sidebar);
@@ -295,7 +298,7 @@ impl Dialog {
         stack.set_hexpand(true);
         paned.append(&stack);
         self.options.add_named(&paned, Some("pages"));
-        // The window fits the pages (see fit); search results scroll in what's there.
+        // Search results scroll in what's there.
         self.options.set_vhomogeneous(false);
         self.options.set_size_request(-1, 240);
 
@@ -692,8 +695,8 @@ impl Dialog {
         }
     }
 
-    /// Size the window to its content, so nothing scrolls, within the monitor: the compact
-    /// dialog, or with the options the tallest page (the pages' stack is homogeneous).
+    /// Size the window to its content within the monitor: the compact dialog, or with the
+    /// options the whole page list (the settings on a page may scroll).
     fn fit(&self) {
         let Some(content) = self.win.content() else { return };
         let (mon_w, mon_h) = self
