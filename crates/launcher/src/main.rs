@@ -11,6 +11,7 @@ mod args;
 mod devices;
 mod dircli;
 mod manager;
+mod viewport;
 mod share;
 mod model;
 mod prompts;

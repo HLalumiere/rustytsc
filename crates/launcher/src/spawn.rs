@@ -12,8 +12,13 @@ use std::process::{Child, Command, Stdio};
 /// and 5) reach the session untouched. Everything this process opens itself is
 /// close-on-exec, so a number taken meanwhile by another thread is no loss to the child.
 pub fn prompt_fd() -> i32 {
+    free_fd(3)
+}
+
+/// The lowest descriptor from `from` up that isn't open here.
+fn free_fd(from: i32) -> i32 {
     // SAFETY: F_GETFD only asks whether the descriptor is open.
-    (3..1024).find(|&fd| unsafe { libc::fcntl(fd, libc::F_GETFD) } == -1).unwrap_or(1023)
+    (from..1024).find(|&fd| unsafe { libc::fcntl(fd, libc::F_GETFD) } == -1).unwrap_or(1023)
 }
 
 /// What to start.
@@ -30,12 +35,16 @@ pub struct Launch {
 impl Launch {
     /// The session's arguments: the user's switches, then ours, then the file after
     /// `--` (so no file name can be read as a switch).
-    pub fn args(&self, fd: i32) -> Vec<OsString> {
+    /// `host`: the app's host socket's descriptor, for a session shown in a tab.
+    pub fn args_hosted(&self, fd: i32, host: Option<i32>) -> Vec<OsString> {
         let mut v: Vec<OsString> = self.switches.iter().map(OsString::from).collect();
         if self.trusted {
             v.push("--trust-file".into());
         }
         v.push(format!("{}={fd}", promptproto::OPTION).into());
+        if let Some(h) = host {
+            v.push(format!("{}={h}", hostproto::OPTION).into());
+        }
         if let Some(f) = &self.file {
             v.push("--".into());
             v.push(f.clone().into_os_string());
@@ -91,38 +100,56 @@ pub fn tail(text: &str, n: usize) -> String {
 pub struct Started {
     pub child: Child,
     pub socket: UnixStream,
+    /// Our end of the host socket, for a session shown in a tab.
+    pub host: Option<UnixStream>,
 }
 
 /// Start the session: our end of a socket pair stays here, the other becomes the
 /// child's descriptor [`prompt_fd`]; stdout and stderr go to `log` (created 0600).
-pub fn start(binary: &Path, launch: &Launch, log: Option<&Path>) -> std::io::Result<Started> {
+/// `hosted`: a second pair for the host socket too (`--host-fd`, a session in a tab).
+pub fn start(binary: &Path, launch: &Launch, log: Option<&Path>, hosted: bool) -> std::io::Result<Started> {
     use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::process::CommandExt;
     let (ours, theirs) = UnixStream::pair()?;
     let theirs = OwnedFd::from(theirs);
+    let (host_ours, host_theirs) = match hosted {
+        true => {
+            let (a, b) = UnixStream::pair()?;
+            (Some(a), Some(OwnedFd::from(b)))
+        }
+        false => (None, None),
+    };
     let mut cmd = Command::new(binary);
+    // Both numbers are free here (chosen after the pairs exist), so neither copy below
+    // lands on a descriptor the other still needs.
     let target = prompt_fd();
-    cmd.args(launch.args(target)).stdin(Stdio::null());
+    let host_target = host_theirs.as_ref().map(|_| free_fd(target + 1));
+    cmd.args(launch.args_hosted(target, host_target)).stdin(Stdio::null());
     if let Some(log) = log {
         let f = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(log)?;
         cmd.stdout(f.try_clone()?).stderr(f);
     }
     let fd = theirs.as_raw_fd();
+    let host_fd = host_theirs.as_ref().map(|f| f.as_raw_fd());
     // SAFETY: between fork and exec only async-signal-safe calls (dup2, fcntl). dup2
     // makes descriptor `target` a copy without close-on-exec; if the socket already is it, its
     // close-on-exec flag is cleared instead.
     unsafe {
         cmd.pre_exec(move || {
-            let r = if fd == target { libc::fcntl(fd, libc::F_SETFD, 0) } else { libc::dup2(fd, target) };
-            if r < 0 {
-                return Err(std::io::Error::last_os_error());
+            for (fd, target) in [(Some(fd), Some(target)), (host_fd, host_target)] {
+                let (Some(fd), Some(target)) = (fd, target) else { continue };
+                let r = if fd == target { libc::fcntl(fd, libc::F_SETFD, 0) } else { libc::dup2(fd, target) };
+                if r < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
             }
             Ok(())
         });
     }
     let child = cmd.spawn()?;
     drop(theirs);
-    Ok(Started { child, socket: ours })
+    drop(host_theirs);
+    Ok(Started { child, socket: ours, host: host_ours })
 }
 
 #[cfg(test)]
@@ -132,9 +159,11 @@ mod tests {
     #[test]
     fn arguments_put_ours_last() {
         let l = Launch { file: Some("/run/user/1000/rustytsc/c1.rdp".into()), trusted: true, switches: vec!["/f".into(), "--allow=clipboard".into()] };
-        assert_eq!(l.args(3), ["/f", "--allow=clipboard", "--trust-file", "--prompt-fd=3", "--", "/run/user/1000/rustytsc/c1.rdp"].map(OsString::from));
+        assert_eq!(l.args_hosted(3, None), ["/f", "--allow=clipboard", "--trust-file", "--prompt-fd=3", "--", "/run/user/1000/rustytsc/c1.rdp"].map(OsString::from));
         let l = Launch { file: None, trusted: false, switches: vec!["/v:pc".into()] };
-        assert_eq!(l.args(7), ["/v:pc", "--prompt-fd=7"].map(OsString::from));
+        assert_eq!(l.args_hosted(7, None), ["/v:pc", "--prompt-fd=7"].map(OsString::from));
+        let l = Launch { file: Some("/x.rdp".into()), trusted: false, switches: vec![] };
+        assert_eq!(l.args_hosted(3, Some(4)), ["--prompt-fd=3", "--host-fd=4", "--", "/x.rdp"].map(OsString::from));
     }
 
     #[test]
@@ -152,12 +181,20 @@ mod tests {
 
     #[test]
     fn the_child_gets_its_socket_where_it_is_told() {
-        // A shell stands in for the session: it writes a line to the descriptor named in
+        // A shell stands in for the session (bash: dash redirects only to 0-9): it writes a line to the descriptor named in
         // --prompt-fd (its $0 here).
         let launch = Launch { file: None, trusted: false, switches: vec![] };
-        let mut s = start(Path::new("/bin/sh"), &Launch { switches: vec!["-c".into(), "eval \"echo hello >&${0#--prompt-fd=}\"".into()], ..launch }, None).unwrap();
+        let mut s = start(Path::new("/bin/bash"), &Launch { switches: vec!["-c".into(), "eval \"echo hello >&${0#--prompt-fd=}\"".into()], ..launch.clone() }, None, false).unwrap();
         let mut r = promptproto::LineReader::new(s.socket.try_clone().unwrap());
         assert_eq!(r.read_line().unwrap().unwrap().as_str(), "hello");
+        assert!(s.child.wait().unwrap().success());
+        // Hosted: the host socket on the descriptor in --host-fd ($1 here).
+        let script = "p=${0#--prompt-fd=}; h=${1#--host-fd=}; eval \"echo prompt >&$p; echo host >&$h\"";
+        let mut s = start(Path::new("/bin/bash"), &Launch { switches: vec!["-c".into(), script.into()], ..launch }, None, true).unwrap();
+        let mut r = promptproto::LineReader::new(s.socket.try_clone().unwrap());
+        assert_eq!(r.read_line().unwrap().unwrap().as_str(), "prompt");
+        let mut h = promptproto::LineReader::new(s.host.take().unwrap());
+        assert_eq!(h.read_line().unwrap().unwrap().as_str(), "host");
         assert!(s.child.wait().unwrap().success());
     }
 

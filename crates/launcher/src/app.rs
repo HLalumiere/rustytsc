@@ -41,6 +41,8 @@ struct Running {
     /// The directory entry it connects, if any.
     node: Option<directory::NodeId>,
     pid: u32,
+    /// The app's end of the host socket, until its tab takes it.
+    host_socket: Option<std::os::unix::net::UnixStream>,
     _hold: gio::ApplicationHoldGuard,
 }
 
@@ -134,6 +136,12 @@ impl Launcher {
     /// Start a session (from `dialog`, if it came from one). `host` names its log; `temp`
     /// is a file to remove when it ends. Errors are shown (over the dialog when it shows).
     pub fn start(&self, launch: Launch, host: &str, temp: Option<PathBuf>, dialog: Option<&Rc<Dialog>>) -> Option<u32> {
+        self.start_session(launch, host, temp, dialog, false)
+    }
+
+    /// As [`start`](Self::start); `hosted`: shown in a tab, its host socket kept for the
+    /// tab to take ([`take_host`](Self::take_host)).
+    pub fn start_session(&self, launch: Launch, host: &str, temp: Option<PathBuf>, dialog: Option<&Rc<Dialog>>, hosted: bool) -> Option<u32> {
         let dialog = dialog.map(Rc::downgrade);
         let id = self.next.get();
         self.next.set(id + 1);
@@ -143,7 +151,7 @@ impl Launcher {
             let stamp = glib::DateTime::now_local().ok()?.format("%Y%m%d-%H%M%S").ok()?;
             Some(d.join(spawn::log_name(&format!("{stamp}-{id}"), host)))
         });
-        let started = match spawn::start(&self.binary, &launch, log.as_deref()) {
+        let started = match spawn::start(&self.binary, &launch, log.as_deref(), hosted) {
             Ok(s) => s,
             Err(e) => {
                 if let Some(t) = &temp {
@@ -175,6 +183,7 @@ impl Launcher {
                 provided: Vec::new(),
                 node: None,
                 pid,
+                host_socket: started.host,
                 _hold: self.app.hold(),
             },
         );
@@ -537,10 +546,21 @@ impl Launcher {
     /// Connect entry `id` of the open directory: its effective settings in a private
     /// runtime file, its accounts kept to answer the session's questions.
     pub fn connect_node(self: &Rc<Self>, node: directory::NodeId, pass: &[String]) {
+        self.connect_node_hosted(node, pass, false);
+    }
+
+    /// The host socket of session `id` (started for a tab), once.
+    pub fn take_host(&self, id: u32) -> Option<std::os::unix::net::UnixStream> {
+        self.sessions.borrow_mut().get_mut(&id).and_then(|r| r.host_socket.take())
+    }
+
+    /// Connect entry `node`; `hosted`: shown in a tab (take its socket with
+    /// [`take_host`](Self::take_host)). The session's id.
+    pub fn connect_node_hosted(self: &Rc<Self>, node: directory::NodeId, pass: &[String], hosted: bool) -> Option<u32> {
         use directory::{resolve, Account, Kind};
         let found = {
             let guard = self.directory.borrow();
-            let Some(s) = guard.as_ref() else { return };
+            let s = guard.as_ref()?;
             match s.dir.get(node) {
                 Some(n) if n.kind == Kind::Connection => {
                     let file = resolve::to_rdp(&s.dir, node);
@@ -559,22 +579,27 @@ impl Launcher {
         };
         let (file, host, provided) = match found {
             Ok(f) => f,
-            Err(e) => return self.show_error(&e, None, None),
+            Err(e) => {
+                self.show_error(&e, None, None);
+                return None;
+            }
         };
         let Some(temp) = store::runtime_dir().map(|d| d.join(format!("entry-{}-{}.rdp", std::process::id(), self.next.get()))) else {
-            return self.show_error("There is no private folder to write the connection's settings to.", None, None);
+            self.show_error("There is no private folder to write the connection's settings to.", None, None);
+            return None;
         };
         if let Err(e) = store::write_private(&temp, &file.to_bytes()) {
-            return self.show_error(&format!("Couldn't write the connection's settings: {e}"), None, None);
+            self.show_error(&format!("Couldn't write the connection's settings: {e}"), None, None);
+            return None;
         }
         let launch = Launch { file: Some(temp.clone()), trusted: true, switches: pass.to_vec() };
-        if let Some(id) = self.start(launch, &host, Some(temp), None) {
-            if let Some(r) = self.sessions.borrow_mut().get_mut(&id) {
-                r.provided = provided;
-                r.node = Some(node);
-            }
-            self.notify_manager();
+        let id = self.start_session(launch, &host, Some(temp), None, hosted)?;
+        if let Some(r) = self.sessions.borrow_mut().get_mut(&id) {
+            r.provided = provided;
+            r.node = Some(node);
         }
+        self.notify_manager();
+        Some(id)
     }
 
     /// Write an answer to session `id`.

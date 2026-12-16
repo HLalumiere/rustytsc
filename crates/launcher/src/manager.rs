@@ -27,6 +27,10 @@ pub struct Manager {
     expanded: RefCell<HashSet<NodeId>>,
     /// Set while the tree is rebuilt, so selection changes stay quiet.
     rebuilding: Cell<bool>,
+    /// The right side: the selected entry's details, or the tabs once any is open.
+    right: gtk::Stack,
+    /// Sessions shown in tabs.
+    tabs: adw::TabView,
     me: Weak<Manager>,
 }
 
@@ -59,6 +63,8 @@ impl Manager {
             toasts: adw::ToastOverlay::new(),
             expanded: Default::default(),
             rebuilding: Cell::new(false),
+            right: gtk::Stack::new(),
+            tabs: adw::TabView::new(),
             me: me.clone(),
         });
         m.build();
@@ -148,7 +154,8 @@ impl Manager {
                 }
             }
         });
-        self.action("connect", |m| m.connect_selected());
+        self.action("connect", |m| m.connect_selected(true));
+        self.action("connect-window", |m| m.connect_selected(false));
         self.action("edit", |m| m.edit_selected());
         self.action("rename", |m| m.rename_selected());
         self.action("duplicate", |m| m.duplicate_selected());
@@ -179,7 +186,7 @@ impl Manager {
             list.connect_activate(move |_, pos| {
                 let Some(m) = me.upgrade() else { return };
                 m.selection.set_selected(pos);
-                m.connect_selected();
+                m.connect_selected(true);
             });
         }
         {
@@ -235,9 +242,35 @@ impl Manager {
         right.append(&self.details);
         let right_scroll = gtk::ScrolledWindow::builder().child(&right).hexpand(true).hscrollbar_policy(gtk::PolicyType::Never).build();
 
+        // Tabs: a session each. Closing one disconnects it; with none left, the details
+        // come back.
+        let tab_bar = adw::TabBar::builder().view(&self.tabs).autohide(false).build();
+        let tabs_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        tabs_box.append(&tab_bar);
+        tabs_box.append(&self.tabs);
+        self.right.add_named(&right_scroll, Some("details"));
+        self.right.add_named(&tabs_box, Some("tabs"));
+        self.right.set_visible_child_name("details");
+        {
+            let me = self.me.clone();
+            self.tabs.connect_close_page(move |view, page| {
+                if let Some(v) = unsafe { page.child().data::<crate::viewport::Viewport>("viewport") } {
+                    // SAFETY: set in `open_tab` with this type, never changed.
+                    unsafe { v.as_ref() }.disconnect();
+                }
+                view.close_page_finish(page, true);
+                glib::Propagation::Stop
+            });
+            self.tabs.connect_n_pages_notify(move |view| {
+                if let Some(m) = me.upgrade() {
+                    m.right.set_visible_child_name(if view.n_pages() == 0 { "details" } else { "tabs" });
+                }
+            });
+        }
+
         let paned = gtk::Paned::new(gtk::Orientation::Horizontal);
         paned.set_start_child(Some(&self.left));
-        paned.set_end_child(Some(&right_scroll));
+        paned.set_end_child(Some(&self.right));
         paned.set_resize_start_child(false);
         paned.set_shrink_start_child(false);
         paned.set_position(320);
@@ -590,6 +623,7 @@ impl Manager {
         let top = gio::Menu::new();
         if !is_group {
             top.append(Some("_Connect"), Some("win.connect"));
+            top.append(Some("Connect in Own _Window"), Some("win.connect-window"));
         }
         top.append(Some("_Edit…"), Some("win.edit"));
         menu.append_section(None, &top);
@@ -761,14 +795,47 @@ impl Manager {
         }
     }
 
-    fn connect_selected(self: &Rc<Self>) {
+    /// Connect the selected connection: in a tab, or in its own window.
+    fn connect_selected(self: &Rc<Self>, in_tab: bool) {
         let Some(id) = self.selected() else { return };
         let Some(l) = self.launcher() else { return };
-        let is_conn = l.store().as_ref().and_then(|s| s.dir.get(id).map(|n| n.kind == Kind::Connection)).unwrap_or(false);
-        if is_conn {
+        let name = l.store().as_ref().and_then(|s| s.dir.get(id).filter(|n| n.kind == Kind::Connection).map(|n| n.name.clone()));
+        let Some(name) = name else { return };
+        if !in_tab {
             l.connect_node(id, &[]);
             self.toast("Connecting…");
+            return;
         }
+        let Some(session) = l.connect_node_hosted(id, &[], true) else { return };
+        let Some(sock) = l.take_host(session) else { return };
+        self.open_tab(sock, &name);
+    }
+
+    /// A tab showing the session at the other end of `sock`.
+    fn open_tab(self: &Rc<Self>, sock: std::os::unix::net::UnixStream, name: &str) {
+        let v = crate::viewport::Viewport::new(sock);
+        let page = self.tabs.append(v.widget());
+        page.set_title(name);
+        page.set_loading(true);
+        // SAFETY: read back in the close handler with the same type.
+        unsafe { v.widget().set_data("viewport", v.clone()) };
+        {
+            let page = page.clone();
+            v.on_title(move |_| page.set_loading(false));
+        }
+        {
+            let (view, page) = (self.tabs.downgrade(), page.downgrade());
+            v.on_closed(move || {
+                // The session ended: its tab goes (unless it already went).
+                if let (Some(view), Some(page)) = (view.upgrade(), page.upgrade()) {
+                    if view.page_position(&page) >= 0 {
+                        view.close_page_finish(&page, true);
+                    }
+                }
+            });
+        }
+        self.tabs.set_selected_page(&page);
+        v.widget().grab_focus();
     }
 
     fn edit_selected(self: &Rc<Self>) {
