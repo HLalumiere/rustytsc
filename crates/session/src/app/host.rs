@@ -33,6 +33,17 @@ pub struct Hosted {
     unsent: Vec<Rect>,
     /// The pointer's last place on the desktop (buttons go there).
     at: (i32, i32),
+    /// The cursor last sent (the server repeats the same one often).
+    cursor: Option<CursorShape>,
+}
+
+/// Whether two cursor shapes look the same.
+fn same_cursor(a: &CursorShape, b: &CursorShape) -> bool {
+    match (a, b) {
+        (CursorShape::Default, CursorShape::Default) | (CursorShape::Hidden, CursorShape::Hidden) => true,
+        (CursorShape::Image(a), CursorShape::Image(b)) => std::sync::Arc::ptr_eq(a, b) || a == b,
+        _ => false,
+    }
 }
 
 /// One shared buffer: its mapping, whether the app holds it, and what it lacks.
@@ -128,12 +139,27 @@ impl App {
                 Ok(if app.host_readable() { PostAction::Continue } else { PostAction::Remove })
             })
             .map_err(|e| format!("event loop: {e}"))?;
-        self.hosted = Some(Hosted { chan, size: None, pool: 0, bufs: Vec::new(), unsent: Vec::new(), at: (0, 0) });
+        self.hosted = Some(Hosted { chan, size: None, pool: 0, bufs: Vec::new(), unsent: Vec::new(), at: (0, 0), cursor: None });
+        // The tab's size comes first: the desktop starts at it. Wait for it a little.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while self.host_size().is_none() {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            let Some(h) = self.hosted.as_ref() else { return Err("the app closed the tab's connection".into()) };
+            let mut p = libc::pollfd { fd: std::os::fd::AsRawFd::as_raw_fd(h.chan.socket()), events: libc::POLLIN, revents: 0 };
+            // SAFETY: one valid pollfd.
+            if left.is_zero() || unsafe { libc::poll(&mut p, 1, left.as_millis() as i32) } <= 0 {
+                eprintln!("host: no tab size from the app; starting at the usual size");
+                break;
+            }
+            if !self.host_readable() {
+                return Err("the app closed the tab's connection".into());
+            }
+        }
         Ok(())
     }
 
     /// The tab's size in device pixels, when the app shows us and has said.
-    pub(super) fn host_size(&self) -> Option<(u32, u32)> {
+    pub fn host_size(&self) -> Option<(u32, u32)> {
         self.hosted.as_ref().and_then(|h| h.size)
     }
 
@@ -345,7 +371,11 @@ impl App {
 
     /// The remote pointer shape changed: tell the app.
     pub(super) fn host_cursor(&mut self) {
-        let Some(h) = self.hosted.as_ref() else { return };
+        let Some(h) = self.hosted.as_mut() else { return };
+        if h.cursor.as_ref().is_some_and(|c| same_cursor(c, &self.cursor)) {
+            return;
+        }
+        h.cursor = Some(self.cursor.clone());
         let m = match &self.cursor {
             CursorShape::Default => ToApp::CursorNamed("default".into()),
             CursorShape::Hidden => ToApp::CursorHidden,
@@ -383,6 +413,15 @@ mod tests {
         assert_eq!(big[0], 1);
         assert_eq!(big[3 * 4], 2);
         assert_eq!(big[3 * 16 + 3 * 4], 4);
+    }
+
+    #[test]
+    fn repeated_cursors_are_the_same() {
+        use crate::cursor::CursorImage;
+        let img = |v| std::sync::Arc::new(CursorImage { width: 1, height: 1, hotspot_x: 0, hotspot_y: 0, argb: vec![v; 4] });
+        assert!(same_cursor(&CursorShape::Image(img(1)), &CursorShape::Image(img(1))));
+        assert!(!same_cursor(&CursorShape::Image(img(1)), &CursorShape::Image(img(2))));
+        assert!(!same_cursor(&CursorShape::Default, &CursorShape::Hidden));
     }
 
     #[test]

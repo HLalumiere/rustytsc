@@ -270,6 +270,11 @@ pub struct App {
     hosted: Option<host::Hosted>,
 }
 
+/// A desktop size in device pixels kept in the protocol's range (even width).
+pub fn even_size(px: (u32, u32)) -> (u32, u32) {
+    resize::even(px)
+}
+
 /// The GPU, unless `--renderer=shm` asks for shm or EGL can't be set up (then say why
 /// once).
 fn gpu(conn: &Connection) -> Option<Gpu> {

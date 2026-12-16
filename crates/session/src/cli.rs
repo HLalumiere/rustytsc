@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use rdpfile::trust::Redirection;
 
 /// `--debug` topics.
-pub const DEBUG_TOPICS: [&str; 6] = ["clip", "audio", "stats", "window", "frames", "rail"];
+pub const DEBUG_TOPICS: [&str; 7] = ["clip", "audio", "stats", "window", "frames", "rail", "host"];
 
 /// FreeRDP's log levels, for `--log-level`.
 const LOG_LEVELS: [&str; 7] = ["trace", "debug", "info", "warn", "error", "fatal", "off"];
@@ -199,7 +199,7 @@ Window:
   --stats                  open the statistics overlay (Ctrl+Alt+F12) once connected
 
 Diagnostics:
-  --debug=TOPICS           log details: clip, audio, stats, window, frames, rail
+  --debug=TOPICS           log details: clip, audio, stats, window, frames, rail, host
                            (comma-separated)
   --log-level=LEVEL        FreeRDP's log level: trace, debug, info, warn, error, fatal, off
   --log-filter=FILTER      FreeRDP's log filter (com.freerdp.channels.rdpsnd:DEBUG,...)

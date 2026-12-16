@@ -247,16 +247,28 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
         app.enable_remote_app()?;
         eprintln!("remoteapp: {}", prompt::clean(r.name.as_deref().unwrap_or(&r.program), false));
     }
+    // Shown in a tab of the app: it gets our pictures, we get its input, and the
+    // desktop starts at the tab's size (its first message), windowed, on one monitor.
+    if let Some(s) = pipe::take_host() {
+        if cfg.remote_app.is_some() {
+            return Err("RemoteApp shows its own windows, never in a tab".into());
+        }
+        app.attach_host(s)?;
+    }
+    let hosted = app.host_size().map(app::even_size);
     // RemoteApp shows windows, never a fullscreen desktop.
-    let fullscreen = cfg.remote_app.is_none() && (opts.fullscreen || (opts.width.is_none() && cfg.display.screen_mode == ScreenMode::Fullscreen));
-    let (width, height) = desktop_size(&opts, &cfg, fullscreen, app.output_pixels());
+    let fullscreen = hosted.is_none() && cfg.remote_app.is_none() && (opts.fullscreen || (opts.width.is_none() && cfg.display.screen_mode == ScreenMode::Fullscreen));
+    let (width, height) = match hosted {
+        Some(size) => size,
+        None => desktop_size(&opts, &cfg, fullscreen, app.output_pixels()),
+    };
     let mut settings = build_settings(&opts, applied.as_ref(), &cfg, width, height).map_err(|e| format!("settings: {e}"))?;
     let host = settings.server_hostname().unwrap_or_default();
     if host.is_empty() {
         return Err("no remote computer given (full address or /v:)".into());
     }
-    let multi = cfg.display.use_multimon || opts.multimon;
-    let span = cfg.display.span || opts.span;
+    let multi = hosted.is_none() && (cfg.display.use_multimon || opts.multimon);
+    let span = hosted.is_none() && (cfg.display.span || opts.span);
     let mut size = (width, height);
     let remote_app = cfg.remote_app.is_some();
     if remote_app && opts.width.is_none() && !flags::shm() {
@@ -329,10 +341,6 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
     app.set_keyboard_hook(cfg.keyboard_hook);
     app.start_fullscreen = fullscreen;
 
-    // Shown in a tab of the app: it gets our pictures, we get its input.
-    if let Some(s) = pipe::take_host() {
-        app.attach_host(s)?;
-    }
     let (tx, rx) = channel::channel();
     app.tx = Some(tx.clone());
     app.start_test_panel(&tx);
