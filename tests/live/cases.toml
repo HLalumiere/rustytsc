@@ -1313,3 +1313,18 @@ args = ["--manager"]
 env = { XDG_DATA_HOME = "local/livetest/directory-data" }
 steps = "The runner starts rustytsc --manager on an empty throwaway directory: the connection manager opens, and no connection dialog. Close the manager with its window's close button: nothing else opens (no connection dialog), and the runner goes on by itself (rustytsc has ended)."
 pass = "Only the manager opens, and closing it ends rustytsc without opening the connection dialog."
+
+[[case]]
+id = "U14"
+area = "launcher"
+title = "A connection in a tab of the manager"
+group = "tabs"
+requires = ["launcher"]
+launcher = true
+no_connect = true
+before = ["--import={file}"]
+args = ["--manager"]
+env = { XDG_DATA_HOME = "local/livetest/directory-data" }
+steps = "The runner imports this case's file into the throwaway directory and starts rustytsc --manager. Double-click U14 in the tree (answer the certificate and credentials dialogs if they come): a tab named U14 opens on the right with the remote desktop in it, at the tab's size, sharp (not stretched). Move the mouse over it: the remote cursor follows and changes shape over text and links. Click Start, open Notepad, type a line: the letters appear. Scroll in a long page or the Start menu: it scrolls. Make the manager window bigger and smaller: after a moment the remote desktop takes the new size. Close the tab with its × : the session ends and the details come back. Then right-click U14 › Connect in Own Window: it opens in a window of its own as before; close it. Close the manager."
+pass = "The desktop shows in a tab at its size, follows resizing, takes keyboard, mouse and wheel with the right cursor; closing the tab ends the session; Connect in Own Window still opens a window."
+require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: connected"]

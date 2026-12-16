@@ -247,3 +247,7 @@ Setup: a plain `rustytsc` on an empty throwaway directory (`XDG_DATA_HOME=local/
 ## 54. `manager-cli`: the manager from the command line
 Setup: `rustytsc --manager` on an empty throwaway directory (`XDG_DATA_HOME=local/livetest/directory-data`).
 1. **U13** Only the manager opens. Close it: nothing else opens and rustytsc ends. ✔ No connection dialog before or after.
+
+## 55. `tabs`: connections in tabs of the manager
+Setup: `rustytsc --manager` with the case's file imported into a throwaway directory (`XDG_DATA_HOME=local/livetest/directory-data`).
+1. **U14** Double-click U14: a tab opens with the remote desktop at the tab's size. The cursor follows and changes shape; Notepad takes typing; the wheel scrolls; resizing the manager resizes the remote desktop after a moment. Close the tab: the session ends, the details come back. Right-click U14 › Connect in Own Window opens a window as before. ✔ Picture, input, cursor and resizing right in the tab; closing it ends the session.
