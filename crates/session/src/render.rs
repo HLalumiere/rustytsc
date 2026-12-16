@@ -171,7 +171,30 @@ pub struct Gpu {
     label: Option<(String, glow::Texture, (u32, u32))>,
     /// The scale the label was drawn at.
     label_scale: f64,
+    /// Offscreen drawing for a hosting app (`--host-fd`), made on first use.
+    host: Option<HostDraw>,
 }
+
+/// What [`Gpu::read_frame`] draws with: a program keeping the texture's byte order, and
+/// a framebuffer at the tab's size.
+struct HostDraw {
+    program: glow::Program,
+    src_loc: Option<glow::UniformLocation>,
+    fbo: glow::Framebuffer,
+    texture: glow::Texture,
+    size: (u32, u32),
+}
+
+// As FRAGMENT without the swap: the texture's BGRA bytes come back from glReadPixels in
+// the same order, which is XRGB8888 in memory (what a hosting app is sent).
+const FRAGMENT_RAW: &str = "#version 300 es
+precision mediump float;
+in vec2 uv;
+uniform sampler2D tex;
+out vec4 color;
+void main() {
+    color = vec4(texture(tex, uv).rgb, 1.0);
+}";
 
 /// One window's EGL surface. Dropped before its Wayland surface.
 pub struct Target {
@@ -287,6 +310,7 @@ impl Gpu {
             key_locs,
             label: None,
             label_scale: 1.0,
+            host: None,
         })
     }
 
@@ -624,6 +648,84 @@ impl Target {
     /// The EGL surface size the last frame was drawn at.
     pub fn output_size(&self) -> (u32, u32) {
         self.out
+    }
+}
+
+impl Gpu {
+    /// For a hosting app: draw the `src` part of the desktop scaled to `out` (device
+    /// pixels) offscreen, then read back `rects` (in `out`'s pixels, top-left origin)
+    /// into `dst` (XRGB8888, `stride` bytes a row, `out` big). Only those rectangles are
+    /// read, as only they changed.
+    pub fn read_frame(&mut self, src: Rect, out: (u32, u32), rects: &[Rect], dst: &mut [u8], stride: usize) -> Result<(), String> {
+        let (dw, dh) = self.size;
+        let out = (out.0.max(1), out.1.max(1));
+        if dw == 0 || dh == 0 || dst.len() < stride * out.1 as usize || stride < out.0 as usize * 4 {
+            return Ok(());
+        }
+        self.make_current()?;
+        let gl = &self.gl;
+        unsafe {
+            if self.host.is_none() {
+                let program = self::program(gl, VERTEX, FRAGMENT_RAW)?;
+                gl.use_program(Some(program));
+                if let Some(loc) = gl.get_uniform_location(program, "tex") {
+                    gl.uniform_1_i32(Some(&loc), 0);
+                }
+                let src_loc = gl.get_uniform_location(program, "src");
+                let fbo = gl.create_framebuffer()?;
+                let texture = gl.create_texture()?;
+                self.host = Some(HostDraw { program, src_loc, fbo, texture, size: (0, 0) });
+            }
+            let h = self.host.as_mut().expect("just made");
+            if h.size != out {
+                gl.bind_texture(glow::TEXTURE_2D, Some(h.texture));
+                gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, out.0 as i32, out.1 as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, None);
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(h.fbo));
+                gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(h.texture), 0);
+                if gl.check_framebuffer_status(glow::FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE {
+                    gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+                    return Err("offscreen framebuffer incomplete".into());
+                }
+                h.size = out;
+            }
+            let src = clip_rect(src, dw, dh);
+            let (w, hgt) = (src.width.max(1) as u32, src.height.max(1) as u32);
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
+            let shrink = out.0 < w || out.1 < hgt;
+            if shrink && self.mips_stale {
+                gl.generate_mipmap(glow::TEXTURE_2D);
+                self.mips_stale = false;
+            }
+            let min = if shrink { glow::LINEAR_MIPMAP_LINEAR } else { glow::LINEAR };
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, min as i32);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(h.fbo));
+            gl.viewport(0, 0, out.0 as i32, out.1 as i32);
+            gl.use_program(Some(h.program));
+            gl.uniform_4_f32(h.src_loc.as_ref(), src.x as f32 / dw as f32, src.y as f32 / dh as f32, w as f32 / dw as f32, hgt as f32 / dh as f32);
+            gl.bind_vertex_array(Some(self.vao));
+            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            // GL's rows go bottom-up: read each rectangle at its mirrored place, and
+            // store its rows the other way round.
+            gl.pixel_store_i32(glow::PACK_ALIGNMENT, 4);
+            let mut tmp = Vec::new();
+            for r in rects {
+                let r = clip_rect(*r, out.0, out.1);
+                if r.width <= 0 || r.height <= 0 {
+                    continue;
+                }
+                let row = r.width as usize * 4;
+                tmp.resize(row * r.height as usize, 0);
+                let gy = out.1 as i32 - r.y - r.height;
+                gl.read_pixels(r.x, gy, r.width, r.height, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(&mut tmp));
+                for i in 0..r.height as usize {
+                    let from = &tmp[(r.height as usize - 1 - i) * row..][..row];
+                    let at = (r.y as usize + i) * stride + r.x as usize * 4;
+                    dst[at..at + row].copy_from_slice(from);
+                }
+            }
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        }
+        Ok(())
     }
 }
 

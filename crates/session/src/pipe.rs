@@ -13,20 +13,25 @@ pub struct Inherited {
     pub credentials: Option<std::fs::File>,
     pub test: Option<(std::fs::File, std::fs::File)>,
     pub prompt: Option<std::os::unix::net::UnixStream>,
+    /// The app's host socket (`--host-fd`).
+    pub host: Option<std::os::unix::net::UnixStream>,
 }
 
-static INHERITED: std::sync::Mutex<Inherited> = std::sync::Mutex::new(Inherited { credentials: None, test: None, prompt: None });
+static INHERITED: std::sync::Mutex<Inherited> = std::sync::Mutex::new(Inherited { credentials: None, test: None, prompt: None, host: None });
 
 /// Claim the runner's pipes and the launcher's socket. Call first thing in `main`, while
 /// no other thread runs and before the process opens any descriptor of its own: a
 /// descriptor named on the command line is only taken if it is open and of the right
 /// kind (a pipe, a socket), so a mistyped number can't make us read and close something
 /// else.
-pub fn claim_inherited(credentials: Option<i32>, test: Option<(i32, i32)>, prompt: Option<i32>) {
+pub fn claim_inherited(credentials: Option<i32>, test: Option<(i32, i32)>, prompt: Option<i32>, host: Option<i32>) {
     let credentials = credentials.and_then(|fd| inherited(fd, libc::S_IFIFO));
     let test = test.filter(|(a, b)| a != b).and_then(|(a, b)| Some((inherited(a, libc::S_IFIFO)?, inherited(b, libc::S_IFIFO)?)));
+    // One descriptor can't be both sockets.
+    let host = host.filter(|h| Some(*h) != prompt);
     let prompt = prompt.and_then(|fd| inherited(fd, libc::S_IFSOCK)).map(|f| std::os::unix::net::UnixStream::from(std::os::fd::OwnedFd::from(f)));
-    *INHERITED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Inherited { credentials, test, prompt };
+    let host = host.and_then(|fd| inherited(fd, libc::S_IFSOCK)).map(|f| std::os::unix::net::UnixStream::from(std::os::fd::OwnedFd::from(f)));
+    *INHERITED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Inherited { credentials, test, prompt, host };
 }
 
 /// The runner's credentials pipe, once.
@@ -37,6 +42,11 @@ pub fn take_credentials() -> Option<std::fs::File> {
 /// The runner's test panel pipes (commands in, replies out), once.
 pub fn take_test_pipes() -> Option<(std::fs::File, std::fs::File)> {
     INHERITED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).test.take()
+}
+
+/// The app's host socket, once.
+pub fn take_host() -> Option<std::os::unix::net::UnixStream> {
+    INHERITED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).host.take()
 }
 
 /// The launcher's socket, once.

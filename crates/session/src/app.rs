@@ -62,6 +62,7 @@ use crate::render::{Gpu, Target};
 mod clip;
 mod bar;
 mod frame;
+mod host;
 mod icons;
 pub mod multi;
 mod notice;
@@ -265,6 +266,8 @@ pub struct App {
     signed_in_said: bool,
     /// Fallback for [`pending_acks`](Self::pending_acks) when no window draws.
     ack_timer: Option<smithay_client_toolkit::reexports::calloop::RegistrationToken>,
+    /// Shown in a tab of the rustytsc app (`--host-fd`) instead of a window of our own.
+    hosted: Option<host::Hosted>,
 }
 
 /// The GPU, unless `--renderer=shm` asks for shm or EGL can't be set up (then say why
@@ -368,6 +371,7 @@ impl App {
             test_drop: None,
             stats_at_start: false,
             signed_in_said: false,
+            hosted: None,
         })
     }
 
@@ -445,13 +449,18 @@ impl App {
                 if self.rail.is_some() && crate::flags::debug("frames") {
                     self.frames_to_log = u32::MAX;
                 }
-                if self.rail.is_none() {
+                if self.rail.is_none() && self.hosted.is_none() {
                     self.create_window(qh);
-                    // The first frames can be a one-colour placeholder too (red at logon):
-                    // nothing shows until the server has drawn the desktop (2 s at most).
-                    if self.gpu.is_some() && !self.shown_once {
-                        self.hold_picture("first picture");
-                    }
+                }
+                // The first frames can be a one-colour placeholder too (red at logon):
+                // nothing shows until the server has drawn the desktop (2 s at most).
+                if self.rail.is_none() && self.gpu.is_some() && !self.shown_once {
+                    self.hold_picture("first picture");
+                }
+                // In a tab, the desktop follows the tab (its size may have come before
+                // there was a session to ask).
+                if let Some(size) = self.host_size() {
+                    self.follow_size(resize::even(size));
                 }
                 self.schedule_test_drop();
                 if std::mem::take(&mut self.stats_at_start) {
@@ -481,6 +490,7 @@ impl App {
             Event::Cursor(shape) => {
                 self.cursor = shape;
                 self.apply_cursor(qh);
+                self.host_cursor();
             }
             Event::Ended(reason) => self.ended = Some(reason),
             Event::Test(m) => self.test_message(m),
@@ -581,6 +591,10 @@ impl App {
                 self.lose_gpu(&e);
             }
         }
+        if self.hosted.is_some() {
+            self.host_damage(&fresh);
+            self.host_present();
+        }
         let shown = self.win.as_ref().map_or(0, |w| w.presented);
         self.present_main(qh);
         // Frames that reached the screen with this swap are acknowledged now.
@@ -651,6 +665,7 @@ impl App {
                         add_damage(&mut win.damage, *r);
                     }
                 }
+                self.host_damage(&damage);
                 if self.hold_frames && self.reconnecting.is_none() {
                     // Released once the new connection has drawn about the whole desktop,
                     // not on its first small fill, which flashed.

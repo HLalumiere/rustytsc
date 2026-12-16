@@ -120,6 +120,9 @@ pub struct Options {
     /// `--prompt-fd`: the launcher's socket (crate `promptproto`); prompts go there
     /// instead of the terminal.
     pub prompt_fd: Option<i32>,
+    /// `--host-fd`: the rustytsc app shows the session in a tab, over this socket
+    /// (crate `hostproto`); no window of our own.
+    pub host_fd: Option<i32>,
     pub test_fd: Option<(i32, i32)>,
     /// `--test-drop=tcp:20`, checked by [`crate::testdrop`].
     pub test_drop: Option<String>,
@@ -212,7 +215,7 @@ fn takes_value(name: &str) -> Option<bool> {
         | "capabilities" | "list-devices" => false,
         "allow" | "set" | "location" | "user" | "domain" | "cert-fingerprint" | "audio-latency" | "audio-backend" | "renderer"
         | "decoder" | "title" | "app" | "app-args" | "debug" | "log-level" | "log-filter" | "log-file" | "credentials-fd" | "test-fd"
-        | "test-drop" | "prompt-fd" => true,
+        | "test-drop" | "prompt-fd" | "host-fd" => true,
         _ => return None,
     })
 }
@@ -493,6 +496,7 @@ fn ours_value(o: &mut Options, name: &str, v: &str) -> Result<(), String> {
         "log-file" => o.log_file = Some(PathBuf::from(v)),
         "credentials-fd" => o.credentials_fd = Some(fd(v)?),
         "prompt-fd" => o.prompt_fd = Some(fd(v)?),
+        "host-fd" => o.host_fd = Some(fd(v)?),
         "test-fd" => {
             let (a, b) = v.split_once(',').ok_or_else(|| bad("two descriptors, A,B"))?;
             let (a, b) = (fd(a)?, fd(b)?);
@@ -679,6 +683,7 @@ rustytsc certificate fingerprints:s:sha256:aa, sha256:bb\nrustytsc decoder:s:\n"
     fn runner_options() {
         assert_eq!(p("/v:h --prompt-fd=7").unwrap().prompt_fd, Some(7));
         assert!(p("/v:h --prompt-fd=1").is_err());
+        assert_eq!(p("/v:h --host-fd=9").unwrap().host_fd, Some(9));
         let o = p("/v:h --credentials-fd=3 --test-fd=4,5 --test-drop=udp:20").unwrap();
         assert_eq!((o.credentials_fd, o.test_fd, o.test_drop.as_deref()), (Some(3), Some((4, 5)), Some("udp:20")));
         assert!(p("/v:h --credentials-fd=1").is_err(), "stdio isn't a pipe of the runner's");

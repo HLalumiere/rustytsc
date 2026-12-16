@@ -1392,6 +1392,7 @@ dependencies = [
  "freerdp",
  "freerdp-sys",
  "glow",
+ "hostproto",
  "khronos-egl",
  "layout",
  "libc",

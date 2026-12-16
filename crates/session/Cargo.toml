@@ -28,6 +28,7 @@ audio = { path = "../audio" }
 panelproto = { path = "../panelproto" }
 # Prompts and status for the rustytsc launcher (used only under --prompt-fd).
 promptproto = { path = "../promptproto" }
+hostproto = { path = "../hostproto" }
 # Clipboard images (PNG to and from Windows bitmaps).
 png = "0.17"
 zeroize.workspace = true

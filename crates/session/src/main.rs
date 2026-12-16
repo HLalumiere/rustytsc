@@ -73,7 +73,7 @@ fn main() -> ExitCode {
     // didn't open ourselves when they are claimed, first thing, on this only thread.
     let parsed = cli::parse(std::env::args().skip(1));
     if let Ok(o) = &parsed {
-        pipe::claim_inherited(o.credentials_fd, o.test_fd, o.prompt_fd);
+        pipe::claim_inherited(o.credentials_fd, o.test_fd, o.prompt_fd, o.host_fd);
     }
     if let Some(s) = pipe::take_prompt() {
         launcher::attach(s);
@@ -329,6 +329,10 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
     app.set_keyboard_hook(cfg.keyboard_hook);
     app.start_fullscreen = fullscreen;
 
+    // Shown in a tab of the app: it gets our pictures, we get its input.
+    if let Some(s) = pipe::take_host() {
+        app.attach_host(s)?;
+    }
     let (tx, rx) = channel::channel();
     app.tx = Some(tx.clone());
     app.start_test_panel(&tx);
