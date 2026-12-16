@@ -1,0 +1,13 @@
+[package]
+name = "hostproto"
+description = "Messages between the rustytsc app and a session it hosts in a tab (frames, input, cursor, clipboard)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+libc = "0.2"
+thiserror.workspace = true
