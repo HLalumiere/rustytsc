@@ -18,7 +18,8 @@
 # 1600x1000 output, so a change in the header or tab bar layout needs them updated
 # (--keep leaves everything running; take a picture with grim to look). Interrupted, or
 # past 5 minutes, it stops the session, the app and sway itself.
-# Needs sway, grim (only for looking), gcc and wayland-scanner. Logs in /tmp/rt-sway.
+# Needs sway, grim (only for looking), gcc and wayland-scanner (tests/smoke/headless-sway.sh).
+# Logs in /tmp/rt-sway.
 set -u
 HOST=${1:?usage: scripts/shortcut-smoke.sh HOST [--keep]}
 KEEP=${2:-}
@@ -30,25 +31,12 @@ FAILED=0
 pass() { echo "PASS: $*"; }
 fail() { echo "FAIL: $*"; FAILED=1; }
 
-# The helpers.
-build() {
-    local xml
-    xml=$(ls -d "$HOME"/.cargo/registry/src/*/wayland-protocols-wlr-*/wlr-protocols/unstable/wlr-virtual-pointer-unstable-v1.xml 2>/dev/null | head -1)
-    [ -n "$xml" ] || { echo "no wlr-virtual-pointer-unstable-v1.xml in the cargo registry (build the workspace first)"; exit 2; }
-    cd "$W" || exit 2
-    wayland-scanner client-header "$ROOT/tests/smoke/virtual-keyboard-unstable-v1.xml" vk-client.h
-    wayland-scanner private-code "$ROOT/tests/smoke/virtual-keyboard-unstable-v1.xml" vk-protocol.c
-    wayland-scanner client-header "$xml" vp-client.h
-    wayland-scanner private-code "$xml" vp-protocol.c
-    gcc -O1 -I. -o vk "$ROOT/tests/smoke/vk.c" vk-protocol.c $(pkg-config --cflags --libs wayland-client) || exit 2
-    gcc -O1 -I. -o vp "$ROOT/tests/smoke/vp.c" vp-protocol.c $(pkg-config --cflags --libs wayland-client) || exit 2
-    cd - >/dev/null || exit 2
-}
+source "$ROOT/tests/smoke/headless-sway.sh"
 
 stop() {
     pkill -TERM -f "$BIN/rustytsc-session /v:$HOST" 2>/dev/null && sleep 3
     pkill -TERM -f "$BIN/rustytsc --new-instance --session-output=inherit /v:$HOST" 2>/dev/null && sleep 1
-    pkill -f "sway -d -c $W/sway.cfg" 2>/dev/null
+    smoke_stop_sway
 }
 
 # Interrupted or out of time: nothing left running (the session disconnects first).
@@ -56,26 +44,12 @@ trap 'echo "interrupted: stopping the session, the app and sway"; stop; exit 130
 ( sleep 300; echo "FAIL: over 5 minutes, stopping"; kill -TERM $$ ) &
 WATCHDOG=$!
 
-pkill -f "sway -d -c $W/sway.cfg" 2>/dev/null; sleep 0.5
 rm -rf "$W"; mkdir -p "$W"
-build
-
-cat > "$W/sway.cfg" <<CFG
-output HEADLESS-1 resolution 1600x1000
-default_border none
+smoke_build_helpers || exit 2
+smoke_start_sway <<CFG || exit 2
 bindsym Mod1+Tab exec touch $W/alttab
 bindsym --release Super_L exec touch $W/super
 CFG
-(
-    unset WAYLAND_DISPLAY DISPLAY
-    export WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman
-    setsid nohup sway -d -c "$W/sway.cfg" > "$W/sway.log" 2>&1 < /dev/null &
-)
-for _ in $(seq 50); do grep -q "Running compositor on wayland display" "$W/sway.log" && break; sleep 0.2; done
-WAYLAND_DISPLAY=$(grep -o "Running compositor on wayland display '[^']*'" "$W/sway.log" | grep -o "wayland-[0-9]*")
-[ -n "$WAYLAND_DISPLAY" ] || { echo "sway didn't start (see $W/sway.log)"; exit 2; }
-export WAYLAND_DISPLAY
-unset DISPLAY
 
 # WAYLAND_DEBUG shows the inhibitor's requests and events in the app's log.
 GDK_BACKEND=wayland WAYLAND_DEBUG=1 setsid nohup "$BIN/rustytsc" --new-instance --session-output=inherit "/v:$HOST" /w:1280 /h:800 --set=keyboardhook:i:1 --debug=host > "$W/app.log" 2>&1 < /dev/null &
@@ -83,7 +57,6 @@ for _ in $(seq 120); do grep -aq "session 1: connected\|session 1: exited" "$W/a
 grep -aq "session 1: connected" "$W/app.log" || { echo "the session didn't connect (see $W/app.log)"; stop; exit 2; }
 sleep 3
 
-click() { timeout 20 "$W/vp" 1600 1000 "$1" "$2"; sleep 1; }
 keys_count() { grep -ac "host: Key" "$W/app.log"; }
 
 # Alt+Tab and the Windows key (a modifier event first: wlroots switches to a new virtual
@@ -124,14 +97,14 @@ n=$(keys_count); l=$(wc -l < "$W/app.log")
 type_keys 3 &
 typing=$!
 sleep 1.5
-click 1536 68
+click "$STATS_X" "$BAR_Y"
 # Only the typing: a bare `wait` would also wait for the app started above.
 wait "$typing"
 tail -n +"$l" "$W/app.log" | grep -aq "tab: shortcuts given back" \
     && pass "focus leaving the desktop gave the shortcuts back" \
     || fail "focus left the desktop but the shortcuts weren't given back"
 check local "tab, Statistics button focused" $(( $(keys_count) - n ))
-click 1536 68  # the statistics off again
+click "$STATS_X" "$BAR_Y"  # the statistics off again
 
 if [ "$KEEP" = --keep ]; then
     echo "left running: WAYLAND_DISPLAY=$WAYLAND_DISPLAY, logs in $W"
