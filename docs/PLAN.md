@@ -316,13 +316,13 @@ Cheapest layer first. Every live finding becomes a unit test, a recorded replay 
 | P2 Single instance | 2 | 100 % | 2.0 | |
 | P3 Connections directory | 4 | 100 % | 4.0 | |
 | P4 Manager window | 7 | 100 % | 7.0 | |
-| P5 Tabs (hosted sessions) | 8 | 0 % | 0 | |
-| P6 Detach and attach | 4 | 0 % | 0 | |
+| P5 Tabs (hosted sessions) | 8 | 80 % | 6.4 | two tabs at once (needs a second account), questions over the manager, system shortcuts captured in the app's windows, the test server check |
+| P6 Detach and attach | 4 | 75 % | 3.0 | live cases for the app dying and a session crashing |
 | P7 dmabuf, relative mouse in tabs, thumbnails | 3 | 0 % | 0 | |
 | CI and packages (Flatpak, deb, rpm, notices) | 4 | 0 % | 0 | |
-| **Total** | **100** | | **71.1** | |
+| **Total** | **100** | | **80.5** | |
 
-Set 2026-12-09: **0.64.0**, tagged `v0.64.0`. P4 done 2026-12-09: **0.71.0**, tagged `v0.71.0`. Patch merges since: 0.71.1 (the dialog first, Connections… for the manager, share buttons), 0.71.2 (export and import with a password), 0.71.3 (P5 so far: sessions in tabs and in windows of the app, the memory pass, review fixes #12 to #15), 0.71.4 (three unused dependencies gone, png and toml updated), 0.71.5 (classic drawing at full speed, tabs with two read-backs in flight, the test panel in tabs, timings in the perf line).
+Recounted 2026-12-17 (P5 and P6 checked against the code): 80.5 %. The version still says 71 until the next finished milestone is tagged. Set 2026-12-09: **0.64.0**, tagged `v0.64.0`. P4 done 2026-12-09: **0.71.0**, tagged `v0.71.0`. Patch merges since: 0.71.1 (the dialog first, Connections… for the manager, share buttons), 0.71.2 (export and import with a password), 0.71.3 (P5 so far: sessions in tabs and in windows of the app, the memory pass, review fixes #12 to #15), 0.71.4 (three unused dependencies gone, png and toml updated), 0.71.5 (classic drawing at full speed, tabs with two read-backs in flight, the test panel in tabs, timings in the perf line).
 
 **How the version moves:**
 - **When a milestone or step completes:** the version is recounted from this table and becomes the minor version, for example 0.72.0 after P4. The completion is tagged `vX.Y.0`, and the table is updated in the same merge.
