@@ -36,6 +36,9 @@ pub struct Hosted {
     unsent: Vec<Rect>,
     /// The pointer's last place on the desktop (buttons go there).
     at: (i32, i32),
+    /// Modifier keys held in the app ([`modifier_bit`]): our shortcuts read Ctrl and Alt
+    /// from the Wayland keyboard, which the app's keys don't go through.
+    held_mods: u8,
     /// The cursor last sent (the server repeats the same one often).
     cursor: Option<CursorShape>,
     /// Moved to a window of our own: no more frames to the app, and its going away no
@@ -131,6 +134,26 @@ impl Hosted {
     }
 }
 
+/// The bit for a modifier key (evdev code) held in the app: Ctrl, Alt (not AltGr, as
+/// the keyboard's own Alt), Shift, Win, left and right apart.
+fn modifier_bit(code: u32) -> Option<u8> {
+    Some(match code {
+        29 => 1,    // left Ctrl
+        97 => 2,    // right Ctrl
+        56 => 4,    // left Alt
+        42 => 8,    // left Shift
+        54 => 16,   // right Shift
+        125 => 32,  // left Win
+        126 => 64,  // right Win
+        _ => return None,
+    })
+}
+
+/// Ctrl, Alt, Shift and Win from the modifier keys `held`.
+fn modifiers(held: u8) -> (bool, bool, bool, bool) {
+    (held & 3 != 0, held & 4 != 0, held & 24 != 0, held & 96 != 0)
+}
+
 /// Where two rectangles overlap, if they do.
 fn intersect(a: Rect, b: Rect) -> Option<Rect> {
     let (x0, y0) = (a.x.max(b.x), a.y.max(b.y));
@@ -210,7 +233,7 @@ impl App {
                 Ok(if app.host_readable() { PostAction::Continue } else { PostAction::Remove })
             })
             .map_err(|e| format!("event loop: {e}"))?;
-        self.hosted = Some(Hosted { chan, size: None, scale: 1.0, pool: 0, bufs: Vec::new(), unsent: Vec::new(), at: (0, 0), cursor: None, detached: own_window, returns: own_window && fullscreen, bye: false, reading: None, polling: false, perf: HostPerf::default() });
+        self.hosted = Some(Hosted { chan, size: None, scale: 1.0, pool: 0, bufs: Vec::new(), unsent: Vec::new(), at: (0, 0), held_mods: 0, cursor: None, detached: own_window, returns: own_window && fullscreen, bye: false, reading: None, polling: false, perf: HostPerf::default() });
         if own_window {
             eprintln!("host: this connection shows in windows of its own");
             return Ok(());
@@ -409,9 +432,13 @@ impl App {
                     self.send(InputEvent::Key { scancode: sc, down: false, repeat: false });
                 }
                 self.swallowed.clear();
+                self.host_modifiers(None);
             }
             ToSession::Focus { focused: true, .. } => {}
-            ToSession::Key { code, pressed } => self.key(code, None, pressed, false),
+            ToSession::Key { code, pressed } => {
+                self.host_modifiers(Some((code, pressed)));
+                self.key(code, None, pressed, false);
+            }
             ToSession::Pointer { x, y } => {
                 let Some(tab) = self.hosted.as_ref().and_then(|h| h.size) else { return };
                 let (x, y) = to_desktop((x, y), tab, self.host_view());
@@ -534,6 +561,28 @@ impl App {
         let index = ids.iter().position(|&id| id == current).unwrap_or(0) as u32;
         let r = plan.rect(current)?;
         Some((index, ids.len() as u32, r.width.max(0) as u32, r.height.max(0) as u32))
+    }
+
+    /// Note modifier key `key` (evdev code, pressed) from the app, or none held (`None`:
+    /// the view lost the keyboard), for our shortcuts (Ctrl+Alt+PgDn, F12, ...).
+    fn host_modifiers(&mut self, key: Option<(u32, bool)>) {
+        let Some(h) = self.hosted.as_mut() else { return };
+        match key {
+            None => h.held_mods = 0,
+            Some((code, pressed)) => {
+                let Some(bit) = modifier_bit(code) else { return };
+                if pressed {
+                    h.held_mods |= bit;
+                } else {
+                    h.held_mods &= !bit;
+                }
+            }
+        }
+        let (ctrl, alt, shift, logo) = modifiers(h.held_mods);
+        self.mods.ctrl = ctrl;
+        self.mods.alt = alt;
+        self.mods.shift = shift;
+        self.mods.logo = logo;
     }
 
     /// Tell the app which remote monitor it shows, if there is a choice.
@@ -728,6 +777,21 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn modifiers_from_the_apps_keys() {
+        let mut held = 0;
+        for code in [29, 56] {
+            held |= modifier_bit(code).unwrap();
+        }
+        assert_eq!(modifiers(held), (true, true, false, false));
+        held &= !modifier_bit(29).unwrap();
+        assert_eq!(modifiers(held), (false, true, false, false));
+        assert_eq!(modifiers(modifier_bit(97).unwrap() | modifier_bit(54).unwrap() | modifier_bit(126).unwrap()), (true, false, true, true));
+        // AltGr and letters are no modifiers here.
+        assert_eq!(modifier_bit(100), None);
+        assert_eq!(modifier_bit(30), None);
+    }
 
     #[test]
     fn tab_points_map_onto_the_desktop() {
