@@ -236,6 +236,7 @@ impl Manager {
             self.selection.connect_selected_notify(move |_| {
                 if let Some(m) = me.upgrade().filter(|m| !m.rebuilding.get()) {
                     m.show_details();
+                    m.show_right();
                 }
             });
         }
@@ -321,9 +322,25 @@ impl Manager {
                     *m.menu_page.borrow_mut() = page.cloned();
                 }
             });
-            self.tabs.connect_n_pages_notify(move |view| {
+            self.tabs.connect_n_pages_notify(move |_| {
                 if let Some(m) = me.upgrade() {
-                    m.right.set_visible_child_name(if view.n_pages() == 0 { "details" } else { "tabs" });
+                    m.show_right();
+                }
+            });
+            // A tab chosen: its connection is selected in the tree (which shows the tab).
+            let me4 = self.me.clone();
+            self.tabs.connect_selected_page_notify(move |view| {
+                let (Some(m), Some(page)) = (me4.upgrade(), view.selected_page()) else { return };
+                let name = page.child().widget_name();
+                if m.selected().is_some_and(|id| id.to_string() == name.as_str()) {
+                    return;
+                }
+                let Some(tree) = m.selection.model().and_downcast::<gtk::TreeListModel>() else { return };
+                for i in 0..tree.n_items() {
+                    if tree.row(i).and_then(|r| item_id(r.upcast_ref())).is_some_and(|id| id.to_string() == name.as_str()) {
+                        m.selection.set_selected(i);
+                        return;
+                    }
                 }
             });
         }
@@ -897,6 +914,17 @@ impl Manager {
         l.host_view(session, &name, Some(id), crate::app::Place::Tab);
     }
 
+    /// The right side: the selected connection's tab if it has one, else the details.
+    fn show_right(&self) {
+        match self.selected().and_then(|id| self.tab_of(id)) {
+            Some(page) => {
+                self.tabs.set_selected_page(&page);
+                self.right.set_visible_child_name("tabs");
+            }
+            None => self.right.set_visible_child_name("details"),
+        }
+    }
+
     /// Show viewport `v` in a new tab, in front.
     pub fn add_tab(&self, v: &crate::viewport::Viewport) {
         // The viewport goes in a holder of ours, which it leaves when the tab closes (a
@@ -910,6 +938,8 @@ impl Manager {
         // SAFETY: read back in the close handler with the same type.
         unsafe { holder.set_data("viewport", v.clone()) };
         self.tabs.set_selected_page(&page);
+        // Its connection selected, so the tab shows (also when it came from a window).
+        self.right.set_visible_child_name("tabs");
         v.widget().grab_focus();
     }
 
