@@ -774,11 +774,15 @@ impl Viewport {
         }
     }
 
+    /// Input goes to the session. The handlers hold the viewport weakly: its area owns
+    /// them, and a strong hold would keep a closed tab's viewport (and its shared
+    /// buffers) alive for good.
     fn connect_input(&self) {
         let area = &self.inner.area;
         let keys = gtk::EventControllerKey::new();
-        let me = self.clone();
+        let me = self.downgrade();
         keys.connect_key_pressed(move |_, _, code, state| {
+            let Some(me) = me.upgrade() else { return glib::Propagation::Proceed };
             // Ctrl+Alt+Enter: full screen and back, here rather than on the remote.
             let ctrl_alt = gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK;
             if code == ENTER_KEYCODE && state.contains(ctrl_alt) {
@@ -793,8 +797,9 @@ impl Viewport {
             }
             glib::Propagation::Stop
         });
-        let me = self.clone();
+        let me = self.downgrade();
         keys.connect_key_released(move |_, _, code, _| {
+            let Some(me) = me.upgrade() else { return };
             if code == ENTER_KEYCODE && me.inner.swallowed_enter.replace(false) {
                 return;
             }
@@ -805,31 +810,49 @@ impl Viewport {
         area.add_controller(keys);
 
         let focus = gtk::EventControllerFocus::new();
-        let me = self.clone();
-        focus.connect_enter(move |_| me.send(&ToSession::Focus { focused: true, keys: Vec::new() }));
-        let me = self.clone();
-        focus.connect_leave(move |_| me.send(&ToSession::Focus { focused: false, keys: Vec::new() }));
+        let me = self.downgrade();
+        focus.connect_enter(move |_| {
+            if let Some(me) = me.upgrade() {
+                me.send(&ToSession::Focus { focused: true, keys: Vec::new() });
+            }
+        });
+        let me = self.downgrade();
+        focus.connect_leave(move |_| {
+            if let Some(me) = me.upgrade() {
+                me.send(&ToSession::Focus { focused: false, keys: Vec::new() });
+            }
+        });
         area.add_controller(focus);
 
         let motion = gtk::EventControllerMotion::new();
-        let me = self.clone();
-        motion.connect_motion(move |_, x, y| me.pointer(x, y));
-        let me = self.clone();
-        motion.connect_enter(move |_, x, y| me.pointer(x, y));
+        let me = self.downgrade();
+        motion.connect_motion(move |_, x, y| {
+            if let Some(me) = me.upgrade() {
+                me.pointer(x, y);
+            }
+        });
+        let me = self.downgrade();
+        motion.connect_enter(move |_, x, y| {
+            if let Some(me) = me.upgrade() {
+                me.pointer(x, y);
+            }
+        });
         area.add_controller(motion);
 
         let click = gtk::GestureClick::new();
         click.set_button(0);
-        let me = self.clone();
+        let me = self.downgrade();
         click.connect_pressed(move |g, _, x, y| {
+            let Some(me) = me.upgrade() else { return };
             me.inner.area.grab_focus();
             me.pointer(x, y);
             if let Some(b) = evdev_button(g.current_button()) {
                 me.send(&ToSession::Button { button: b, pressed: true });
             }
         });
-        let me = self.clone();
+        let me = self.downgrade();
         click.connect_released(move |g, _, x, y| {
+            let Some(me) = me.upgrade() else { return };
             me.pointer(x, y);
             if let Some(b) = evdev_button(g.current_button()) {
                 me.send(&ToSession::Button { button: b, pressed: false });
@@ -838,8 +861,9 @@ impl Viewport {
         area.add_controller(click);
 
         let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::BOTH_AXES);
-        let me = self.clone();
+        let me = self.downgrade();
         scroll.connect_scroll(move |c, dx, dy| {
+            let Some(me) = me.upgrade() else { return glib::Propagation::Proceed };
             let wheel = c.unit() == gdk::ScrollUnit::Wheel;
             for (horizontal, d) in [(false, dy), (true, dx)] {
                 let v = value120(d, wheel);
@@ -1013,3 +1037,4 @@ mod tests {
         assert_eq!(value120(1e9, true), 32767);
     }
 }
+

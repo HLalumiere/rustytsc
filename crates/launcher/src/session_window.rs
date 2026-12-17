@@ -57,30 +57,40 @@ pub fn open(l: &Rc<Launcher>, v: &Viewport, size: Option<(u32, u32)>) -> adw::Ap
     // Resize grips just inside the edges, as the manager has.
     win.set_content(Some(&crate::resize::with_grips(win.upcast_ref(), &view)));
 
+    // The window's actions hold it and the viewport weakly: GTK keeps a window's
+    // actions after the window goes, and they would keep the viewport (its textures,
+    // its shared picture buffers) alive for good.
     {
-        let (l, v, view, win2) = (l.clone(), v.clone(), view.clone(), win.clone());
-        add_action(&win, "to-tab", move || {
+        let (l, view, win2) = (l.clone(), view.downgrade(), win.downgrade());
+        add_action(&win, v, "to-tab", move |v| {
             // Taken out, the window goes without ending the session, and a tab shows it.
-            view.set_content(None::<&gtk::Widget>);
-            win2.destroy();
-            l.show_in_tab(&v);
+            if let Some(view) = view.upgrade() {
+                view.set_content(None::<&gtk::Widget>);
+            }
+            if let Some(w) = win2.upgrade() {
+                w.destroy();
+            }
+            l.show_in_tab(v);
         });
     }
     {
         // Full screen is the session's own, as before the app showed sessions (its
         // connection bar, statistics, monitors); this window hides meanwhile and shows
         // again when the session leaves full screen.
-        let (w, v) = (win.clone(), v.clone());
-        add_action(&win, "fullscreen", move || {
+        let w = win.downgrade();
+        add_action(&win, v, "fullscreen", move |v| {
             v.detach_fullscreen();
-            crate::surfaces::hide(w.upcast_ref());
+            if let Some(w) = w.upgrade() {
+                crate::surfaces::hide(w.upcast_ref());
+            }
         });
     }
     {
         // Statistics: the session's own panel, drawn over the picture (Ctrl+Alt+F12 too).
         let stats = gio::SimpleAction::new_stateful("statistics", None, &v.stats_shown().to_variant());
-        let v2 = v.clone();
+        let v2 = v.downgrade();
         stats.connect_activate(move |a, _| {
+            let Some(v2) = v2.upgrade() else { return };
             let on = !a.state().and_then(|s| s.get::<bool>()).unwrap_or(false);
             a.set_state(&on.to_variant());
             v2.set_stats(on);
@@ -107,13 +117,13 @@ pub fn open(l: &Rc<Launcher>, v: &Viewport, size: Option<(u32, u32)>) -> adw::Ap
         // Next and Previous Monitor (Ctrl+Alt+PgDn and PgUp too): only with several.
         let several = v.monitor().is_some();
         for (name, next) in [("next-monitor", true), ("previous-monitor", false)] {
-            let v = v.clone();
-            add_action(&win, name, move || v.switch_monitor(next));
+            add_action(&win, v, name, move |v| v.switch_monitor(next));
             win.action_set_enabled(&format!("win.{name}"), several);
         }
-        let (w, v2) = (win.downgrade(), v.clone());
+        // The viewport keeps this one, so it holds the viewport weakly.
+        let (w, v2) = (win.downgrade(), v.downgrade());
         v.on_monitor(move |_, _| {
-            let Some(w) = w.upgrade() else { return };
+            let (Some(w), Some(v2)) = (w.upgrade(), v2.upgrade()) else { return };
             let several = v2.monitor().is_some();
             w.set_title(Some(&title(&v2.name(), v2.monitor())));
             for name in ["next-monitor", "previous-monitor"] {
@@ -121,18 +131,14 @@ pub fn open(l: &Rc<Launcher>, v: &Viewport, size: Option<(u32, u32)>) -> adw::Ap
             }
         });
     }
+    add_action(&win, v, "ctrl-alt-del", |v| v.ctrl_alt_del());
+    add_action(&win, v, "disconnect", |v| v.disconnect());
     {
-        let v = v.clone();
-        add_action(&win, "ctrl-alt-del", move || v.ctrl_alt_del());
-    }
-    {
-        let v = v.clone();
-        add_action(&win, "disconnect", move || v.disconnect());
-    }
-    {
-        let v = v.clone();
+        let v = v.downgrade();
         win.connect_close_request(move |_| {
-            v.disconnect();
+            if let Some(v) = v.upgrade() {
+                v.disconnect();
+            }
             glib::Propagation::Proceed
         });
     }
@@ -171,8 +177,9 @@ pub fn scaling_menu(action: &str) -> gio::Menu {
 /// A radio action `name` choosing how viewport `v` fits its desktop, showing its state.
 pub fn scaling_action(name: &str, v: &Viewport) -> gio::SimpleAction {
     let a = gio::SimpleAction::new_stateful(name, Some(glib::VariantTy::STRING), &scaling_name(v.scaling()).to_variant());
-    let v = v.clone();
+    let v = v.downgrade();
     a.connect_activate(move |a, target| {
+        let Some(v) = v.upgrade() else { return };
         let Some(s) = target.and_then(|t| t.get::<String>()).and_then(|t| scaling_of(&t)) else { return };
         a.set_state(&scaling_name(s).to_variant());
         v.set_scaling(s);
@@ -209,9 +216,15 @@ pub fn label(name: &str, monitor: Option<(u32, u32, u32, u32)>) -> String {
     }
 }
 
-fn add_action(win: &adw::ApplicationWindow, name: &str, f: impl Fn() + 'static) {
+/// Action `name` of `win`, doing `f` to viewport `v` while it lives.
+fn add_action(win: &adw::ApplicationWindow, v: &Viewport, name: &str, f: impl Fn(&Viewport) + 'static) {
     let a = gio::SimpleAction::new(name, None);
-    a.connect_activate(move |_, _| f());
+    let v = v.downgrade();
+    a.connect_activate(move |_, _| {
+        if let Some(v) = v.upgrade() {
+            f(&v);
+        }
+    });
     win.add_action(&a);
 }
 

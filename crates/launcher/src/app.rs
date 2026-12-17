@@ -167,9 +167,10 @@ impl Launcher {
             v.widget().set_widget_name(&n.to_string());
         }
         {
-            let (me, v2) = (self.me.clone(), v.clone());
+            // The viewport keeps its callbacks: they hold it weakly, or it would never go.
+            let (me, v2) = (self.me.clone(), v.downgrade());
             v.on_hello(move |own_window, _fullscreen| {
-                let Some(l) = me.upgrade() else { return };
+                let (Some(l), Some(v2)) = (me.upgrade(), v2.upgrade()) else { return };
                 match (place, own_window) {
                     // It shows itself: its tab goes, the link stays.
                     (Place::Tab, true) => {
@@ -197,9 +198,9 @@ impl Launcher {
         {
             // Back from its own full screen: its window again (made now if it started
             // in full screen), and it draws there.
-            let (me, v2, place) = (self.me.clone(), v.clone(), place);
+            let (me, v2, place) = (self.me.clone(), v.downgrade(), place);
             v.on_want_attach(move || {
-                let Some(l) = me.upgrade() else { return };
+                let (Some(l), Some(v2)) = (me.upgrade(), v2.upgrade()) else { return };
                 match crate::session_window::window_of(v2.widget().upcast_ref()) {
                     Some(w) => w.present(),
                     None if v2.widget().parent().is_none() => {
@@ -224,9 +225,9 @@ impl Launcher {
         {
             // Ctrl+Alt+Enter: the window's full screen, or from a tab the session's own
             // (it comes back to the tab).
-            let (w, v2) = (v.widget().downgrade(), v.clone());
+            let (w, v2) = (v.widget().downgrade(), v.downgrade());
             v.on_fullscreen(move || {
-                if let Some(w) = w.upgrade() {
+                if let (Some(w), Some(v2)) = (w.upgrade(), v2.upgrade()) {
                     if !crate::session_window::toggle_fullscreen_of(w.upcast_ref()) {
                         v2.detach_fullscreen();
                     }
