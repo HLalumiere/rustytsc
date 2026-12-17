@@ -63,7 +63,8 @@ pub enum InputEvent {
 }
 
 enum Command {
-    Input(InputEvent),
+    /// An input event, and when it was queued.
+    Input(InputEvent, std::time::Instant),
     Clip(ClipCommand),
     Resize(u32, u32),
     GfxAck(u32),
@@ -93,6 +94,8 @@ struct Shared {
     /// The local side ended the session (also `State::disconnect_requested`). Unlike the
     /// queued `Disconnect`, auto-reconnect sees it while it waits between attempts.
     stop: Arc<AtomicBool>,
+    /// Input events waiting for the session thread to send them.
+    input_wait: crate::Timing,
 }
 
 impl Drop for Shared {
@@ -112,7 +115,7 @@ pub struct SessionHandle {
 impl SessionHandle {
     /// Queue an input event. Returns false if the session has ended.
     pub fn send(&self, ev: InputEvent) -> bool {
-        let ok = self.tx.send(Command::Input(ev)).is_ok();
+        let ok = self.tx.send(Command::Input(ev, std::time::Instant::now())).is_ok();
         if ok {
             unsafe { sys::SetEvent(self.shared.wake.0) };
         }
@@ -201,6 +204,12 @@ impl SessionHandle {
         self.shared.stats.snapshot()
     }
 
+    /// How long input waited for the session thread since the last call
+    /// ([`crate::Timing::take`]).
+    pub fn input_wait(&self) -> String {
+        self.shared.input_wait.take()
+    }
+
     /// Ask the session to end (also interrupts a connect in progress). Doesn't wait.
     pub fn disconnect(&self) {
         self.shared.stop.store(true, Ordering::SeqCst);
@@ -252,7 +261,7 @@ impl Session {
         if wake.is_null() {
             return Err(Error::Context);
         }
-        let shared = Arc::new(Shared { wake: Handle(wake), stats: Arc::new(crate::stats::Counters::new()), ctx: Mutex::new(None), files: Default::default(), stop: Default::default() });
+        let shared = Arc::new(Shared { wake: Handle(wake), stats: Arc::new(crate::stats::Counters::new()), ctx: Mutex::new(None), files: Default::default(), stop: Default::default(), input_wait: Default::default() });
         let (tx, rx) = mpsc::channel();
         let thread_shared = shared.clone();
         let thread = std::thread::Builder::new()
@@ -287,6 +296,8 @@ pub(crate) struct State {
     pub(crate) gfx_acks: Mutex<crate::gfx::Acks>,
     /// The size of the classic planar decoder (see [`crate::planar`]).
     pub(crate) planar: Mutex<crate::planar::Fit>,
+    /// When the paint batch being decoded began (Begin/EndPaint, under the update lock).
+    paint_began: Mutex<Option<std::time::Instant>>,
     /// Clipboard file copy (FreeRDP's file helper, while the channel is up).
     pub(crate) files: Arc<crate::clipfiles::Files>,
     /// The previous attempt's sign-in was rejected; the next credentials prompt says so.
@@ -353,6 +364,7 @@ fn run(settings: Settings, handler: Box<dyn Handler>, rx: Receiver<Command>, sha
         gfx: crate::gfx::new_pipeline(),
         gfx_acks: Mutex::new(Default::default()),
         planar: Mutex::new(Default::default()),
+        paint_began: Mutex::new(None),
         stats: shared.stats.clone(),
         files: shared.files.clone(),
         logon_retry: AtomicBool::new(false),
@@ -473,7 +485,10 @@ unsafe fn session_loop(
         sys::ResetEvent(shared.wake.0);
         loop {
             match rx.try_recv() {
-                Ok(Command::Input(ev)) => send_input(ctx, ev),
+                Ok(Command::Input(ev, queued)) => {
+                    shared.input_wait.add(queued.elapsed());
+                    send_input(ctx, ev)
+                }
                 Ok(Command::Clip(c)) => crate::clipboard::send(ctx, c),
                 Ok(Command::Resize(w, h)) => state(ctx).display.request(w, h),
                 Ok(Command::GfxAck(id)) => crate::gfx::ack(&state(ctx).gfx_acks, id),
@@ -548,7 +563,7 @@ pub fn logged_off(error_info: u32) -> bool {
 unsafe fn drop_stale_commands(ctx: *mut sys::rdpContext, rx: &Receiver<Command>) -> Option<DisconnectReason> {
     loop {
         match rx.try_recv() {
-            Ok(Command::Input(_) | Command::Clip(_) | Command::GfxAck(_) | Command::Rail(_)) => {}
+            Ok(Command::Input(..) | Command::Clip(_) | Command::GfxAck(_) | Command::Rail(_)) => {}
             Ok(Command::Resize(w, h)) => state(ctx).display.request(w, h),
             Ok(Command::Layout(l)) => state(ctx).display.request_layout(&l),
             Ok(Command::Disconnect) | Err(TryRecvError::Disconnected) => {
@@ -967,6 +982,7 @@ unsafe extern "C" fn begin_paint(ctx: *mut sys::rdpContext) -> sys::BOOL {
             (*(*hwnd).invalid).null = 1;
             (*hwnd).ninvalid = 0;
         }
+        *state(ctx).paint_began.lock().unwrap_or_else(PoisonError::into_inner) = Some(std::time::Instant::now());
         1
     })
 }
@@ -981,6 +997,7 @@ unsafe extern "C" fn end_paint(ctx: *mut sys::rdpContext) -> sys::BOOL {
             return 1;
         }
         let st = state(ctx);
+        let decode = st.paint_began.lock().unwrap_or_else(PoisonError::into_inner).take().map(|t| t.elapsed());
         // Lock order is always damage, then handler.
         let mut damage = st.damage.lock().unwrap_or_else(PoisonError::into_inner);
         damage.clear();
@@ -993,6 +1010,7 @@ unsafe extern "C" fn end_paint(ctx: *mut sys::rdpContext) -> sys::BOOL {
             width: gdi.width as u32,
             height: gdi.height as u32,
             damage: &damage,
+            decode,
         };
         st.handler().frame(&frame);
         1

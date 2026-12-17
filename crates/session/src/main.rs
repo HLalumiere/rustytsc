@@ -200,7 +200,7 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
     let (globals, mut queue) = registry_queue_init::<App>(&conn).map_err(|e| format!("Wayland registry: {e}"))?;
     let qh = queue.handle();
     let mut event_loop: EventLoop<App> = EventLoop::try_new().map_err(|e| format!("event loop: {e}"))?;
-    let shared = Arc::new(Shared { desktop: Mutex::new(Default::default()), paint_queued: AtomicBool::new(false), frames: Default::default(), gfx_queued: Default::default(), gfx_bytes: Default::default(), closing: AtomicBool::new(false), audio: Default::default() });
+    let shared = Arc::new(Shared { desktop: Mutex::new(Default::default()), paint_queued: AtomicBool::new(false), frames: Default::default(), gfx_queued: Default::default(), gfx_bytes: Default::default(), closing: AtomicBool::new(false), audio: Default::default(), times: Default::default() });
     let mut app = App::new(&conn, &globals, &qh, event_loop.handle(), shared.clone())?;
     // Two roundtrips: one for the globals' initial events, one for the outputs' details.
     for _ in 0..2 {
@@ -637,6 +637,9 @@ fn build_settings(opts: &cli::Options, file: Option<&RdpFile>, cfg: &RdpConfig, 
     }
     s.set_u32(U::FreeRDP_DesktopWidth, width)?;
     s.set_u32(U::FreeRDP_DesktopHeight, height)?;
+    if s.classic_on_lan()? {
+        eprintln!("connection speed: LAN, since auto-detect makes the server send few updates without the graphics pipeline");
+    }
     Ok(s)
 }
 

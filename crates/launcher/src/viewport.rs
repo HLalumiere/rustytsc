@@ -90,6 +90,8 @@ struct Gl {
     panel_loc: Option<glow::UniformLocation>,
     /// The statistics panel's texture and size, once one came.
     panel: Option<(glow::Texture, (u32, u32))>,
+    /// The live test runner's panel's, likewise.
+    test_panel: Option<(glow::Texture, (u32, u32))>,
 }
 
 /// The statistics panel the session sent: where (device pixels) and its pixels.
@@ -152,6 +154,8 @@ struct Inner {
     on_picture: RefCell<Option<Box<dyn Fn()>>>,
     on_want_attach: RefCell<Option<Box<dyn Fn()>>>,
     panel: RefCell<Option<Panel>>,
+    /// The live test runner's panel (only while the runner drives the session).
+    test_panel: RefCell<Option<Panel>>,
     on_stats: RefCell<Option<StatsFn>>,
     /// The remote monitor shown, of how many, and its size (desktop pixels).
     monitor: Cell<Option<(u32, u32, u32, u32)>>,
@@ -217,6 +221,7 @@ impl Viewport {
             on_picture: RefCell::new(None),
             on_want_attach: RefCell::new(None),
             panel: RefCell::new(None),
+            test_panel: RefCell::new(None),
             on_stats: RefCell::new(None),
             monitor: Cell::new(None),
             on_monitor: RefCell::new(None),
@@ -590,7 +595,8 @@ impl Viewport {
             }
             ToApp::Detached => {
                 inner.detached.set(true);
-                // The statistics stay with the session's own window, if any.
+                // The statistics and the test panel stay with the session's own window.
+                inner.test_panel.borrow_mut().take();
                 if inner.panel.borrow_mut().take().is_some() {
                     if let Some(f) = inner.on_stats.borrow().as_ref() {
                         f(false);
@@ -613,6 +619,10 @@ impl Viewport {
                         f(now);
                     }
                 }
+            }
+            ToApp::TestPanel { x, y, width, height, pixels } => {
+                *inner.test_panel.borrow_mut() = (width > 0 && height > 0).then_some(Panel { at: (x, y), size: (width, height), pixels, fresh: true });
+                inner.area.queue_render();
             }
             ToApp::Scaling(s) => {
                 inner.scaling.set(s);
@@ -674,12 +684,14 @@ impl Viewport {
             a.make_current();
             if let Some(inner) = weak.upgrade() {
                 if let Some(g) = inner.gl.borrow_mut().take() {
-                    // The panel goes up again into the next texture.
-                    if let Some(p) = inner.panel.borrow_mut().as_mut() {
-                        p.fresh = true;
+                    // The panels go up again into the next texture.
+                    for p in [&inner.panel, &inner.test_panel] {
+                        if let Some(p) = p.borrow_mut().as_mut() {
+                            p.fresh = true;
+                        }
                     }
                     unsafe {
-                        if let Some((t, _)) = g.panel {
+                        for (t, _) in [g.panel, g.test_panel].into_iter().flatten() {
                             g.gl.delete_texture(t);
                         }
                         g.gl.delete_texture(g.texture);
@@ -769,7 +781,10 @@ impl Viewport {
                 gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
             }
             if let Some(p) = inner.panel.borrow_mut().as_mut() {
-                draw_panel(g, p, (vw, vh));
+                draw_panel(g, false, p, (vw, vh));
+            }
+            if let Some(p) = inner.test_panel.borrow_mut().as_mut() {
+                draw_panel(g, true, p, (vw, vh));
             }
         }
     }
@@ -937,14 +952,15 @@ unsafe fn setup() -> Result<Gl, String> {
     ] {
         gl.tex_parameter_i32(glow::TEXTURE_2D, p, v as i32);
     }
-    Ok(Gl { gl, program, vao, texture, size: (0, 0), panel_loc, panel: None })
+    Ok(Gl { gl, program, vao, texture, size: (0, 0), panel_loc, panel: None, test_panel: None })
 }
 
-/// Draw the statistics panel 1:1 over the picture (`view` device pixels), uploading it
-/// first if new.
-unsafe fn draw_panel(g: &mut Gl, p: &mut Panel, view: (i32, i32)) {
-    let gl = &g.gl;
-    if g.panel.is_none() {
+/// Draw the statistics panel (or `test`: the test runner's) 1:1 over the picture
+/// (`view` device pixels), uploading it first if new.
+unsafe fn draw_panel(g: &mut Gl, test: bool, p: &mut Panel, view: (i32, i32)) {
+    let Gl { gl, program, vao, panel_loc, panel, test_panel, .. } = g;
+    let slot = if test { test_panel } else { panel };
+    if slot.is_none() {
         match gl.create_texture() {
             Ok(t) => {
                 gl.bind_texture(glow::TEXTURE_2D, Some(t));
@@ -956,15 +972,15 @@ unsafe fn draw_panel(g: &mut Gl, p: &mut Panel, view: (i32, i32)) {
                 ] {
                     gl.tex_parameter_i32(glow::TEXTURE_2D, k, v as i32);
                 }
-                g.panel = Some((t, (0, 0)));
+                *slot = Some((t, (0, 0)));
             }
             Err(e) => {
-                eprintln!("tab: the statistics' texture: {e}");
+                eprintln!("tab: a panel's texture: {e}");
                 return;
             }
         }
     }
-    let Some((tex, size)) = g.panel.as_mut() else { return };
+    let Some((tex, size)) = slot.as_mut() else { return };
     gl.active_texture(glow::TEXTURE0);
     gl.bind_texture(glow::TEXTURE_2D, Some(*tex));
     if p.fresh {
@@ -977,9 +993,9 @@ unsafe fn draw_panel(g: &mut Gl, p: &mut Panel, view: (i32, i32)) {
     let (w, h) = (p.size.0 as i32, p.size.1 as i32);
     // GL counts rows from the bottom.
     gl.viewport(x, view.1 - y - h, w, h);
-    gl.use_program(Some(g.program));
-    gl.uniform_1_i32(g.panel_loc.as_ref(), 1);
-    gl.bind_vertex_array(Some(g.vao));
+    gl.use_program(Some(*program));
+    gl.uniform_1_i32(panel_loc.as_ref(), 1);
+    gl.bind_vertex_array(Some(*vao));
     gl.enable(glow::BLEND);
     gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
     gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);

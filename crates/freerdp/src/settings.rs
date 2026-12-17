@@ -390,6 +390,22 @@ impl SettingsRef {
         Ok(())
     }
 
+    /// Without the graphics pipeline, report a LAN instead of asking the server to detect the
+    /// connection: a server that skips measuring it at sign-in assumes a slow link (400 ms
+    /// and 512 kbit/s seen) and sends classic updates a few times a second, in bursts. Only
+    /// when the speed is left on auto-detect; FreeRDP turns on the same visual effects for
+    /// both. Returns whether it changed anything.
+    pub fn classic_on_lan(&mut self) -> Result<bool, Error> {
+        if self.get_bool(B::FreeRDP_SupportGraphicsPipeline)
+            || self.get_u32(U::FreeRDP_ConnectionType) != sys::CONNECTION_TYPE_AUTODETECT
+        {
+            return Ok(false);
+        }
+        self.set_u32(U::FreeRDP_ConnectionType, sys::CONNECTION_TYPE_LAN)?;
+        self.set_bool(B::FreeRDP_NetworkAutoDetect, false)?;
+        Ok(true)
+    }
+
     /// Decline the server's offer of a reliable UDP tunnel (`--tcp-only`). FreeRDP before
     /// 3.33 has no UDP client, so there it is already the case.
     pub fn decline_udp(&mut self) -> Result<(), Error> {
@@ -698,6 +714,23 @@ redirectsmartcards:i:1\nredirectclipboard:i:1\nredirectprinters:i:1\nredirectweb
         s.set_server("h", 3389).unwrap();
         s.set_string(S::FreeRDP_Domain, None).unwrap();
         assert_eq!(s.get_string(S::FreeRDP_Domain), None);
+    }
+
+    #[test]
+    fn classic_on_lan_only_without_the_pipeline_on_auto_detect() {
+        let mut s = Settings::new().unwrap();
+        s.apply_client_defaults().unwrap();
+        // The graphics pipeline keeps auto-detect.
+        assert!(!s.classic_on_lan().unwrap());
+        assert_eq!(s.get_u32(U::FreeRDP_ConnectionType), sys::CONNECTION_TYPE_AUTODETECT);
+        s.set_bool(B::FreeRDP_SupportGraphicsPipeline, false).unwrap();
+        assert!(s.classic_on_lan().unwrap());
+        assert_eq!(s.get_u32(U::FreeRDP_ConnectionType), sys::CONNECTION_TYPE_LAN);
+        assert!(!s.get_bool(B::FreeRDP_NetworkAutoDetect));
+        // A speed the user chose stays.
+        s.set_u32(U::FreeRDP_ConnectionType, sys::CONNECTION_TYPE_WAN).unwrap();
+        assert!(!s.classic_on_lan().unwrap());
+        assert_eq!(s.get_u32(U::FreeRDP_ConnectionType), sys::CONNECTION_TYPE_WAN);
     }
 
     #[test]

@@ -322,7 +322,7 @@ Cheapest layer first. Every live finding becomes a unit test, a recorded replay 
 | CI and packages (Flatpak, deb, rpm, notices) | 4 | 0 % | 0 | |
 | **Total** | **100** | | **71.1** | |
 
-Set 2026-12-09: **0.64.0**, tagged `v0.64.0`. P4 done 2026-12-09: **0.71.0**, tagged `v0.71.0`. Patch merges since: 0.71.1 (the dialog first, Connections… for the manager, share buttons), 0.71.2 (export and import with a password), 0.71.3 (P5 so far: sessions in tabs and in windows of the app, the memory pass, review fixes #12 to #15), 0.71.4 (three unused dependencies gone, png and toml updated).
+Set 2026-12-09: **0.64.0**, tagged `v0.64.0`. P4 done 2026-12-09: **0.71.0**, tagged `v0.71.0`. Patch merges since: 0.71.1 (the dialog first, Connections… for the manager, share buttons), 0.71.2 (export and import with a password), 0.71.3 (P5 so far: sessions in tabs and in windows of the app, the memory pass, review fixes #12 to #15), 0.71.4 (three unused dependencies gone, png and toml updated), 0.71.5 (classic drawing at full speed, tabs with two read-backs in flight, the test panel in tabs, timings in the perf line).
 
 **How the version moves:**
 - **When a milestone or step completes:** the version is recounted from this table and becomes the minor version, for example 0.72.0 after P4. The completion is tagged `vX.Y.0`, and the table is updated in the same merge.

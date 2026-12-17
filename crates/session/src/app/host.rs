@@ -20,8 +20,9 @@ use super::{App, BTN_EXTRA, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BTN_SIDE};
 use crate::cursor::CursorShape;
 use crate::desktop::add_damage;
 
-/// Buffers in a pool: one on screen in the app, one waiting to be shown, one drawn into.
-const POOL: usize = 3;
+/// Buffers in a pool: one on screen in the app, one waiting to be shown, and two being
+/// read back into (see `render::READS`).
+const POOL: usize = 4;
 
 /// The app's side of things, while it hosts us.
 pub struct Hosted {
@@ -51,9 +52,9 @@ pub struct Hosted {
     returns: bool,
     /// The app asked to disconnect: its end closing is then expected.
     bye: bool,
-    /// A picture being read back from the GPU for the app.
-    reading: Option<Reading>,
-    /// A timer checks on that read.
+    /// Pictures being read back from the GPU for the app, oldest first.
+    reading: std::collections::VecDeque<Reading>,
+    /// A timer checks on those reads.
     polling: bool,
     /// For `--debug=stats`: what drawing for the tab costs.
     pub(super) perf: HostPerf,
@@ -261,7 +262,7 @@ impl App {
                 Ok(if app.host_readable() { PostAction::Continue } else { PostAction::Remove })
             })
             .map_err(|e| format!("event loop: {e}"))?;
-        self.hosted = Some(Hosted { chan, size: None, scale: 1.0, pool: 0, bufs: Vec::new(), unsent: Vec::new(), at: (0, 0), held_mods: 0, scaling: Scaling::Resize, cursor: None, detached: own_window, returns: own_window && fullscreen, bye: false, reading: None, polling: false, perf: HostPerf::default() });
+        self.hosted = Some(Hosted { chan, size: None, scale: 1.0, pool: 0, bufs: Vec::new(), unsent: Vec::new(), at: (0, 0), held_mods: 0, scaling: Scaling::Resize, cursor: None, detached: own_window, returns: own_window && fullscreen, bye: false, reading: Default::default(), polling: false, perf: HostPerf::default() });
         if own_window {
             eprintln!("host: this connection shows in windows of its own");
             return Ok(());
@@ -321,6 +322,28 @@ impl App {
             None => ToApp::Overlay { x: 0, y: 0, width: 0, height: 0, pixels: Vec::new() },
         };
         if let Err(e) = h.chan.send(&m) {
+            eprintln!("host: {e}");
+        }
+    }
+
+    /// Send the test runner's panel to the app at `at` (device pixels; `None` hides it).
+    pub(super) fn host_test_panel(&self, img: Option<(&crate::ui::Image, (u32, u32))>) {
+        let Some(h) = self.hosted.as_ref().filter(|h| !h.detached) else { return };
+        let m = match img {
+            Some((i, (x, y))) => ToApp::TestPanel { x, y, width: i.width, height: i.height, pixels: i.pixels.clone() },
+            None => ToApp::TestPanel { x: 0, y: 0, width: 0, height: 0, pixels: Vec::new() },
+        };
+        if let Err(e) = h.chan.send(&m) {
+            eprintln!("host: {e}");
+        }
+    }
+
+    /// The plain arrow over our own controls in the app's view (the test panel); the
+    /// remote's cursor comes back with [`App::host_cursor`].
+    pub(super) fn host_cursor_default(&mut self) {
+        let Some(h) = self.hosted.as_mut().filter(|h| !h.detached) else { return };
+        h.cursor = Some(CursorShape::Default);
+        if let Err(e) = h.chan.send(&ToApp::CursorNamed("default".into())) {
             eprintln!("host: {e}");
         }
     }
@@ -412,6 +435,7 @@ impl App {
         self.rel.focus = None;
         self.shortcuts.focus = None;
         self.drop_test_panel();
+        self.test_panel_detached();
         self.drop_notice();
         self.extras.clear();
         self.win = None;
@@ -467,6 +491,7 @@ impl App {
                     h.scale = scale;
                 }
                 self.host_resize((width, height));
+                self.update_test_panel();
                 // With several monitors, the one shown follows the view.
                 if self.plan.is_some() {
                     self.follow_view_size();
@@ -489,6 +514,9 @@ impl App {
                 self.key(code, None, pressed, false);
             }
             ToSession::Pointer { x, y } => {
+                if self.test_app_pointer(x, y) {
+                    return;
+                }
                 let Some(tab) = self.hosted.as_ref().and_then(|h| h.size) else { return };
                 let view = self.host_view();
                 let place = fit((view.width.max(0) as u32, view.height.max(0) as u32), tab, self.host_scaling() == Some(Scaling::Fit));
@@ -499,6 +527,9 @@ impl App {
                 self.send(InputEvent::MouseMove { x, y });
             }
             ToSession::Button { button: code, pressed } => {
+                if self.test_app_button(code, pressed) {
+                    return;
+                }
                 let (Some(b), Some(h)) = (button(code), self.hosted.as_ref()) else { return };
                 let (x, y) = h.at;
                 self.send(InputEvent::MouseButton { button: b, down: pressed, x, y });
@@ -758,7 +789,7 @@ impl App {
             drop(desk);
             match g.start_read(src, size, place, &rects) {
                 Ok(_) => {
-                    h.reading = Some(Reading { pool: h.pool, buffer: i, rects, damage, started, spent_ns: started.elapsed().as_nanos() as u64 });
+                    h.reading.push_back(Reading { pool: h.pool, buffer: i, rects, damage, started, spent_ns: started.elapsed().as_nanos() as u64 });
                     self.host_poll_soon();
                 }
                 Err(e) => {
@@ -793,15 +824,23 @@ impl App {
         }
     }
 
-    /// Finish the read-back in flight, if the GPU is done with it (`wait`: wait for
-    /// it): its frame goes to the app (or nowhere, if the pool changed or the app is
-    /// gone). True once no read is in flight.
+    /// Finish the read-backs in flight that the GPU is done with, oldest first (`wait`:
+    /// wait for them): their frames go to the app in order. True if another read can
+    /// start.
     fn host_finish_read(&mut self, wait: bool) -> bool {
+        while self.gpu.as_ref().is_some_and(|g| g.reading()) && self.host_finish_one(wait) {}
+        self.gpu.as_ref().is_none_or(|g| g.can_start_read())
+    }
+
+    /// Finish the oldest read-back in flight, if the GPU is done with it (`wait`: wait
+    /// for it): its frame goes to the app (or nowhere, if the pool changed or the app is
+    /// gone). False if the GPU isn't done yet.
+    fn host_finish_one(&mut self, wait: bool) -> bool {
         let Self { hosted, gpu, .. } = self;
         let Some(g) = gpu.as_mut().filter(|g| g.reading()) else { return true };
         let started = Instant::now();
         let target = hosted.as_mut().and_then(|h| {
-            let r = h.reading.as_ref()?;
+            let r = h.reading.front()?;
             if h.detached || r.pool != h.pool {
                 return None;
             }
@@ -814,7 +853,7 @@ impl App {
             return false;
         }
         let Some(h) = hosted.as_mut() else { return true };
-        let Some(r) = h.reading.take() else { return true };
+        let Some(r) = h.reading.pop_front() else { return true };
         if h.detached || r.pool != h.pool {
             return true;
         }
@@ -861,6 +900,10 @@ impl App {
 
     /// The remote pointer shape changed: tell the app.
     pub(super) fn host_cursor(&mut self) {
+        // Over the test panel, the arrow stays.
+        if self.test_over() {
+            return;
+        }
         let Some(h) = self.hosted.as_mut().filter(|h| !h.detached) else { return };
         if h.cursor.as_ref().is_some_and(|c| same_cursor(c, &self.cursor)) {
             return;

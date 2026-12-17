@@ -441,6 +441,17 @@ impl App {
             self.shared.gfx_queued.load(Ordering::Relaxed),
             self.pending_acks.len()
         );
+        let t = &self.shared.times;
+        line += &format!(
+            ", input waits {}, classic paints: decode {}, lock wait {}, copy {}, to draw {}, upload {}, swap {}",
+            self.session.as_ref().map_or_else(|| "-".into(), |s| s.input_wait()),
+            t.decode.take(),
+            t.lock_wait.take(),
+            t.copy.take(),
+            t.to_draw.take(),
+            t.upload.take(),
+            t.swap.take()
+        );
         if self.hosted.is_some() {
             let sent = host.sent.saturating_sub(self.perf.host.sent);
             let ns = host.draw_ns.saturating_sub(self.perf.host.draw_ns);

@@ -9,7 +9,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use freerdp::{DisconnectReason, InputEvent, MouseButton, Rect, SessionHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay_client_toolkit::reexports::calloop::LoopHandle;
@@ -587,6 +587,9 @@ impl App {
     /// If every buffer is still held by the compositor, a short timer retries.
     fn present(&mut self, qh: &QueueHandle<Self>) {
         self.shared.paint_queued.store(false, Ordering::Release);
+        if let Some(t) = self.shared.times.paint_since.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+            self.shared.times.to_draw.add(t.elapsed());
+        }
         // Every window needs the new damage; each draws it when its frame is due.
         let fresh = self.shared.desktop().take_damage();
         for win in self.win.iter_mut().chain(self.extras.iter_mut()) {
@@ -597,7 +600,10 @@ impl App {
         // The GPU copy of the desktop is shared by every window: update it once.
         if let Some(g) = self.gpu.as_mut() {
             let desk = self.shared.desktop();
-            if let Err(e) = g.upload(&desk, &fresh) {
+            let started = Instant::now();
+            let uploaded = g.upload(&desk, &fresh);
+            self.shared.times.upload.add(started.elapsed());
+            if let Err(e) = uploaded {
                 drop(desk);
                 self.lose_gpu(&e);
             }
@@ -800,7 +806,10 @@ impl App {
                 }
                 let surface = win.window.wl_surface();
                 surface.frame(qh, surface.clone());
-                match g.draw(t, win.view.unwrap_or(full), out) {
+                let started = Instant::now();
+                let drawn = g.draw(t, win.view.unwrap_or(full), out);
+                shared.times.swap.add(started.elapsed());
+                match drawn {
                     Ok(()) => {
                         win.frame_pending = true;
                         win.presented += 1;

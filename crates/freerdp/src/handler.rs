@@ -165,6 +165,8 @@ pub struct Frame<'a> {
     pub height: u32,
     /// Changed regions since the previous frame. Empty means nothing visible changed.
     pub damage: &'a [Rect],
+    /// How long FreeRDP took over this paint batch (decoding it), if known.
+    pub decode: Option<std::time::Duration>,
 }
 
 /// A decoded server pointer shape: BGRA32 with straight (not premultiplied) alpha,

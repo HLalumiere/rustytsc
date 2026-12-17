@@ -76,6 +76,27 @@ pub struct Shared {
     pub closing: AtomicBool,
     /// Remote audio playback, for the statistics overlay.
     pub audio: Arc<audio::Stats>,
+    /// How long drawing's stages take, for `--debug=stats`.
+    pub times: DrawTimes,
+}
+
+/// Drawing's stages without the graphics pipeline (classic bitmaps), timed.
+#[derive(Default)]
+pub struct DrawTimes {
+    /// FreeRDP decoding a paint batch (session thread).
+    pub decode: freerdp::Timing,
+    /// The session thread waiting for the desktop lock to copy a batch in.
+    pub lock_wait: freerdp::Timing,
+    /// Copying a batch's damage into the desktop.
+    pub copy: freerdp::Timing,
+    /// From the first paint not yet drawn to the Wayland thread drawing it.
+    pub to_draw: freerdp::Timing,
+    /// Uploading damage to the GPU (desktop lock held).
+    pub upload: freerdp::Timing,
+    /// The main window's draw and swap.
+    pub swap: freerdp::Timing,
+    /// When the first paint not yet drawn came.
+    pub paint_since: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
 impl Shared {
@@ -289,9 +310,22 @@ impl Handler for Bridge {
     /// Copy the damage into the shared desktop and queue one `Paint` if none is pending.
     fn frame(&mut self, frame: &Frame<'_>) {
         self.shared.frames.fetch_add(1, Ordering::Relaxed);
-        let changed = self.shared.desktop().update(frame);
-        if changed && !self.shared.paint_queued.swap(true, Ordering::AcqRel) {
-            let _ = self.tx.send(Event::Paint);
+        let t = &self.shared.times;
+        if let Some(d) = frame.decode {
+            t.decode.add(d);
+        }
+        let asked = std::time::Instant::now();
+        let mut desk = self.shared.desktop();
+        let got = std::time::Instant::now();
+        t.lock_wait.add(got - asked);
+        let changed = desk.update(frame);
+        drop(desk);
+        t.copy.add(got.elapsed());
+        if changed {
+            t.paint_since.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert(got);
+            if !self.shared.paint_queued.swap(true, Ordering::AcqRel) {
+                let _ = self.tx.send(Event::Paint);
+            }
         }
     }
 
