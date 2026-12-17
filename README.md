@@ -156,12 +156,13 @@ Tested live on WSLg with Notepad.
 ### Planned
 - **Audio:** a native PipeWire output (playback goes through PulseAudio today, which PipeWire desktops also serve), and a choice of audio formats by link speed.
 - **Devices:** smart cards, serial ports, and the system's position (GeoClue) for location.
+- **The mouse cursor channel** (MS-RDPEMSC): our own client plugin, since FreeRDP has only the server side.
 - **Touch and pen**, with pressure and tilt.
 - **RD Gateway:** HTTP, WebSocket and RPC, with its own credentials. The `/g:` switch exists but isn't tested yet.
 - **Sign-in:** Kerberos KDC proxy, smart card logon and Entra ID (AAD).
 - **RemoteApp:** transparency for layered popups (see above).
-- **The app:** questions (sign-in, certificates) shown over the manager; system shortcuts captured in its windows; asking before closing the manager with tabs open; its own preferences; tab thumbnails. Tabs and windows of the app get their picture through a GPU read-back; handing it over on the GPU instead (dmabuf) needs bare metal (WSLg's GPU driver takes no dmabuf). See docs/PLAN.md, "The app".
-- **Packaging:** Flatpak, deb and rpm packages, and CI.
+- **The app:** questions (sign-in, certificates) shown over the manager; system shortcuts captured in its windows; asking before closing the manager with tabs open; its own preferences; tab thumbnails; relative mouse in a tab. Tabs and windows of the app get their picture through a GPU read-back; handing it over on the GPU instead (dmabuf) needs bare metal (WSLg's GPU driver takes no dmabuf). See docs/PLAN.md, "The app".
+- **CI and packaging:** build, tests, clippy and `cargo audit` on every push first, then Flatpak, deb and rpm packages.
 
 ### Not possible on Linux
 - Placing RemoteApp windows at exact screen positions: Wayland compositors decide where windows go.
@@ -170,29 +171,40 @@ Tested live on WSLg with Notepad.
 
 ## Trying it
 
-`rustytsc` is the launcher: mstsc's connection dialog, and one `rustytsc-session` process per connection, whose questions (credentials, certificates, untrusted files) it shows as dialogs. `rustytsc-session` also runs on its own and then asks in the terminal.
+`rustytsc` is the app: mstsc's connection dialog, the connection manager with its tabs, and one `rustytsc-session` process per connection, whose questions (credentials, certificates, untrusted files) it shows as dialogs. `rustytsc-session` also runs on its own and then asks in the terminal.
 
 ```sh
 bash scripts/cargo.sh build -p rustytsc-session -p rustytsc
 bash scripts/cargo.sh run -p rustytsc                                    # the connection dialog
-bash scripts/cargo.sh run -p rustytsc -- --manager                        # the connection manager
+bash scripts/cargo.sh run -p rustytsc -- --manager                       # the connection manager: double-click a connection to open it in a tab
 bash scripts/cargo.sh run -p rustytsc -- myhost.rdp                      # connect at once, as a double-click does
 bash scripts/cargo.sh run -p rustytsc -- /edit myhost.rdp                # open the file in the dialog
 bash scripts/cargo.sh run -p rustytsc -- /v:myhost /w:1600 /h:900        # the dialog's last settings, another computer
-bash scripts/cargo.sh run -p rustytsc-session -- myhost.rdp
+bash scripts/cargo.sh run -p rustytsc-session -- myhost.rdp                  # a session alone, asking in the terminal
 bash scripts/cargo.sh run -p rustytsc-session -- /v:myhost /w:1600 /h:900
 bash scripts/cargo.sh run -p rustytsc-session -- myhost.rdp --allow=clipboard  # keep chosen redirections from an untrusted file
 bash scripts/cargo.sh run -p rustytsc-session -- /l                            # list monitors
 ```
 
+The manager shows the connections directory, so it starts empty. To fill it from `.rdp` files you have, then open it:
+
+```sh
+bash scripts/cargo.sh run -p rustytsc -- --import="$HOME/Work"   # the folder ~/Work becomes the group Work, each .rdp file in it a connection (subfolders: groups)
+bash scripts/cargo.sh run -p rustytsc -- --manager                # open the manager on it
+bash scripts/cargo.sh run -p rustytsc -- --list                   # or print the directory
+bash scripts/cargo.sh run -p rustytsc -- --connect="Work/myhost"  # and connect one entry (myhost.rdp) straight away
+```
+
+The manager can also import files itself (☰ › Import Files…), and the dialog opens it with Connections…, beside Show Options.
+
 Run from the terminal, `rustytsc-session` asks its questions there; started by `rustytsc`, in dialogs. `sudo bash scripts/install-desktop.sh` installs the desktop entry, which opens `.rdp` files with `rustytsc` (it must be on PATH, with `rustytsc-session` beside it).
 
 ## Command line
 
-`rustytsc [file.rdp] [/v:host] [/edit file.rdp] [switches]` is the launcher: no file opens the dialog, a file or `/v:` connects at once, `/edit` opens a file in the dialog, `--manager` opens the connection manager, and every other switch below goes to the session (give ours as `--name=value` there). The dialog follows the desktop's light or dark style (on WSL, Windows' app mode), or the one picked in its menu (Appearance), and links to this page at the bottom. One rustytsc runs per user: a later `rustytsc ...` hands its command line to the running one (a dialog for each file, the one already showing a file brought forward) and exits at once; `--new-instance` runs apart.
+`rustytsc [file.rdp] [/v:host] [/edit file.rdp] [switches]` is the app: no file opens the dialog, a file or `/v:` connects at once, `/edit` opens a file in the dialog, `--manager` opens the connection manager, and every other switch below goes to the session (give ours as `--name=value` there). The dialog follows the desktop's light or dark style (on WSL, Windows' app mode), or the one picked in its menu (Appearance), and links to this page at the bottom. One rustytsc runs per user: a later `rustytsc ...` hands its command line to the running one (a dialog for each file, the one already showing a file brought forward) and exits at once; `--new-instance` runs apart. `--version` prints the version. For testing, `--session-binary=PATH` runs that session program, and `--session-output=inherit` sends the sessions' output to the app's terminal instead of a log each (`~/.local/state/rustytsc/logs`).
 
 The connections directory from the command line:
-- `rustytsc --import=PATH` adds `.rdp` files, folders of them (subfolders become groups) or an exported `.rtd`; `--into=Group/Sub` picks the group. The first import creates the directory. A file rustytsc didn't save asks in the terminal before its redirections are kept (without a terminal they are dropped); `--allow=clipboard,drives,…` keeps those without asking.
+- `rustytsc --import=PATH` adds `.rdp` files, folders of them (subfolders become groups) or an exported `.rtd`; `--into=Group/Sub` picks a group that already exists (else the top); a folder becomes a group of its own name. The first import creates the directory. A file rustytsc didn't save asks in the terminal before its redirections are kept (without a terminal they are dropped); `--allow=clipboard,drives,…` keeps those without asking.
 - `rustytsc --list` prints the groups and connections; `rustytsc --connect="Group/Name"` connects one.
 - `rustytsc --directory-password` sets, changes or removes its password.
 
@@ -259,14 +271,17 @@ mstsc's `/shadow`, `/control` and `/noConsentPrompt` aren't available. mstsc fir
 ### Diagnostics
 | Switch | What it does |
 |---|---|
-| `--debug=TOPICS` | Log details, comma-separated, repeatable (or the `RUSTYTSC_DEBUG` variable, which also reaches sessions the manager starts). `clip`: the clipboard's format lists, paste requests and data sizes. `audio`: record the first 10 s of each audio stream to WAV files in the temporary directory, as sent and as played (`rustytsc-audio-<pid>-<n>-{in,out}.wav`), and log when playback starts, runs dry or overflows. `stats`: while the overlay is open, copy its figures to the log every 5 s (`scripts/compare-transport.sh` uses it), and from sign-in on write a `perf:` line every 5 s (server updates, pictures shown, how long input waits to be sent, and each stage of classic drawing, average and worst; in a tab, frames sent and their read-back time; `scripts/compare-tab.sh` uses it). `window`: window configures and the connection bar. `frames`: after a reconnect or a graphics reset, what the server draws in each of the next 40 frames (each operation with its colour) and when the held picture is released; with RemoteApp, every frame of the session. `rail`: every RemoteApp window order and channel message, the commands sent, and the pointer: entering and leaving each RemoteApp window, and motion over menus and other popups with the remote point it maps to. `cursor`: each pointer shape the server sends (its size, colour depth, and the shape drawn in characters) and shapes shown that weren't kept |
+| `--debug=TOPICS` | Log details, comma-separated, repeatable (or the `RUSTYTSC_DEBUG` variable, which also reaches sessions the manager starts). `clip`: the clipboard's format lists, paste requests and data sizes. `audio`: record the first 10 s of each audio stream to WAV files in the temporary directory, as sent and as played (`rustytsc-audio-<pid>-<n>-{in,out}.wav`), and log when playback starts, runs dry or overflows. `stats`: while the overlay is open, copy its figures to the log every 5 s (`scripts/compare-transport.sh` uses it), and from sign-in on write a `perf:` line every 5 s (server updates, pictures shown, how long input waits to be sent, and each stage of classic drawing, average and worst; in a tab, frames sent and their read-back time; `scripts/compare-tab.sh` uses it). `window`: window configures and the connection bar. `frames`: after a reconnect or a graphics reset, what the server draws in each of the next 40 frames (each operation with its colour) and when the held picture is released; with RemoteApp, every frame of the session. `rail`: every RemoteApp window order and channel message, the commands sent, and the pointer: entering and leaving each RemoteApp window, and motion over menus and other popups with the remote point it maps to. `cursor`: each pointer shape the server sends (its size, colour depth, and the shape drawn in characters) and shapes shown that weren't kept. `host`: in a tab or a window of the app, every message from the app but pointer motion, buffer returns and clipboard data |
 | `--log-level=LEVEL` | FreeRDP's log level: `trace`, `debug`, `info`, `warn`, `error`, `fatal`, `off` (FreeRDP's `WLOG_LEVEL` still works too) |
 | `--log-filter=FILTER` | FreeRDP's log filter, e.g. `com.freerdp.channels.drdynvc.client:DEBUG` (or `WLOG_FILTER`) |
 | `--log-file=PATH` | Write our log and FreeRDP's to this file (appended, readable only by you) instead of the terminal. Questions still come up in the terminal |
+| `--list-devices` | List the monitors and USB devices the dialog's pickers offer, then exit |
 | `--version` | Print the version and the FreeRDP version, then exit |
 | `--help` | Show the usage |
 
-The live test runner also uses switches it keeps out of `--help`:
+The app and the live test runner also use switches kept out of `--help`:
+- `--prompt-fd=N`: the app's socket, which the session's questions go to.
+- `--host-fd=N`: the app shows the session in a tab or a window of its own, over that socket (shared-memory pictures, input, cursor, clipboard); `--host-tab` says it starts in a tab.
 - `--capabilities` prints what this machine offers (GPU, decoders, compositor protocols, monitors), one line each, then exits.
 - `--credentials-fd=N`: the first sign-in reads the account and password from that pipe.
 - `--test-fd=IN,OUT` are the test panel's pipes.
@@ -279,6 +294,8 @@ The live test runner also uses switches it keeps out of `--help`:
 | Ctrl+Alt+F12 | Show or hide the statistics overlay |
 | Ctrl+Alt+PgUp / PgDn | Windowed multi-monitor: show the previous or next remote monitor |
 | Ctrl+Alt+M | Lock the pointer for relative mouse input, and release it |
+
+They work in tabs and the app's windows too, except Ctrl+Alt+M. The app's windows and the tab bar also have buttons for full screen, statistics, monitors and Ctrl+Alt+Del.
 
 ## Development
 
@@ -316,16 +333,16 @@ This project stands on the work of many others. Thank you to everyone who built 
 |---|---|---|
 | [smithay-client-toolkit](https://github.com/Smithay/client-toolkit) | Wayland windows, input, outputs, clipboard, event loop (calloop) | MIT |
 | [wayland-client](https://github.com/Smithay/wayland-rs), [wayland-backend](https://github.com/Smithay/wayland-rs), [wayland-protocols](https://github.com/Smithay/wayland-rs), [wayland-egl](https://github.com/Smithay/wayland-rs) | Wayland protocol bindings, viewporter, fractional scale, EGL windows | MIT |
-| [khronos-egl](https://github.com/timothee-haudebourg/khronos-egl) | EGL bindings | MIT OR Apache-2.0 |
-| [glow](https://github.com/grovesNL/glow) | OpenGL ES bindings | MIT OR Apache-2.0 OR Zlib |
+| [khronos-egl](https://github.com/timothee-haudebourg/khronos-egl) | EGL bindings (the session, and the app's tabs and windows) | MIT OR Apache-2.0 |
+| [glow](https://github.com/grovesNL/glow) | OpenGL ES bindings (the session's drawing and read-back, the app's tabs and windows) | MIT OR Apache-2.0 OR Zlib |
 | [bindgen](https://github.com/rust-lang/rust-bindgen) | Generating the FreeRDP and FFmpeg bindings | BSD-3-Clause |
 | [cmake](https://github.com/rust-lang/cmake-rs), [pkg-config](https://github.com/rust-lang/pkg-config-rs) | Building and finding FreeRDP | MIT OR Apache-2.0 |
-| [libc](https://github.com/rust-lang/libc) | System calls (poll, pipes, the launcher's descriptor for each session) | MIT OR Apache-2.0 |
+| [libc](https://github.com/rust-lang/libc) | System calls (poll, pipes, the app's sockets to each session, sealed shared memory for tabs and descriptor passing) | MIT OR Apache-2.0 |
 | [libloading](https://github.com/nagisa/rust_libloading) | Loading libEGL and libsecret at run time | ISC |
 | [sctk-adwaita](https://github.com/PolyMeilex/sctk-adwaita) | Window title bar and borders where the compositor draws none (GNOME, WSLg) | MIT |
 | [cairo-rs](https://github.com/gtk-rs/gtk-rs-core), [pango](https://github.com/gtk-rs/gtk-rs-core), [pangocairo](https://github.com/gtk-rs/gtk-rs-core) | Drawing the connection bar and statistics overlay (text and shapes) | MIT |
-| [gtk4](https://github.com/gtk-rs/gtk4-rs), [libadwaita](https://gitlab.gnome.org/World/Rust/libadwaita-rs), [gdk4-wayland](https://github.com/gtk-rs/gtk4-rs) | The launcher's connection dialog and its prompts | MIT |
-| [async-channel](https://github.com/smol-rs/async-channel) | Session messages into the launcher's GTK main loop | MIT OR Apache-2.0 |
+| [gtk4](https://github.com/gtk-rs/gtk4-rs), [libadwaita](https://gitlab.gnome.org/World/Rust/libadwaita-rs), [gdk4-wayland](https://github.com/gtk-rs/gtk4-rs) | The app: the connection dialog, the manager, tabs and session windows, and the prompts | MIT |
+| [async-channel](https://github.com/smol-rs/async-channel) | Session messages into the app's GTK main loop | MIT OR Apache-2.0 |
 | [openssl](https://github.com/sfackler/rust-openssl) | Signed `.rdp` files; SHA-256 of the files the launcher saved; the connections directory's encryption (AES-256-GCM) | Apache-2.0 |
 | [thiserror](https://github.com/dtolnay/thiserror) | Error types | MIT OR Apache-2.0 |
 | [zeroize](https://github.com/RustCrypto/utils) | Wiping passwords from memory | MIT OR Apache-2.0 |
@@ -349,7 +366,7 @@ milestones:
 - **Devices:** libusb, CUPS, FUSE 3 (clipboard file copy), libv4l
 - **Drawing:** Cairo and Pango (connection bar and statistics overlay)
 - **Keyring:** libsecret (loaded at run time, for saved credentials)
-- **UI:** GTK 4, libadwaita (the launcher's connection dialog)
+- **UI:** GTK 4, libadwaita (the app: the dialog, the manager, tabs and session windows)
 - **Other:** uriparser, cJSON, json-c, zlib
 - **Testing:** sway and grim, for headless multi-monitor tests
 
