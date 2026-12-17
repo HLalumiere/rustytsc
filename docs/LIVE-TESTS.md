@@ -102,7 +102,7 @@ A `[[session]]` in the catalogue holds one setup (keys, switches, environment, c
 | `cameras-usb-location` | `camerastoredirect:s:*`, `usbdevicestoredirect:s:*`, `--allow=cameras,usb`, `--location=48.8584,2.2945,35` | L1, L2, L4 |
 | `classic-drawing` | the graphics pipeline off | D9 |
 
-A case joins a session only if its checks hold in that setup. When a log check depends on the setup, it is worded for the shared one (I1 and I2 share one drive line).
+A case joins a session only if its checks hold in that setup. A case that needs what an earlier one left (A26, A27 and A29 sign in with the credentials A25 saved) names it in `after`; picked without it, the runner adds it and says so. When a log check depends on the setup, it is worded for the shared one (I1 and I2 share one drive line).
 
 **Automatic cases** (`auto = true`, 45 of the 121) are those the log decides alone: a sign-in, a log line, a backend that must or mustn't load, a skipped drive. The runner asks no verdict for them. It waits until the session signs in (its own `signed in to the remote computer` line, which shows whatever FreeRDP's log levels are) and the case's required lines appear, or the session ends, or 2 minutes pass, then judges from the checks. When the case is the group's last, it closes the session itself. They aren't in the group guide.
 
@@ -161,7 +161,7 @@ You can stop and resume (`run.sh --resume`), or run chosen cases again (`run.sh 
 | A25 remember credentials | session `remember-credentials` (test server) | Give the keyring a password if it asks (only the first time) | Connects; the credentials are saved | `signed in`, `keyring: saved the credentials for the remote computer` (auto) |
 | A26 saved credentials | the runner sends none | Nothing (after A25) | Connects without asking | `with the saved credentials`, `signed in` (auto) |
 | A27 `/public` | session `public-computer`, after A5 (test server) | | Asks although they're saved; doesn't offer to remember | `keyring: not used (/public)`, `signed in`; never `with the saved credentials` or `keyring: saved` (auto) |
-| A29 locked keyring | the runner sends none; lock the keyring first (`busctl --user call org.freedesktop.secrets /org/freedesktop/secrets org.freedesktop.Secret.Service Lock ao 1 /org/freedesktop/secrets/aliases/default`; WSL locks it whenever Linux restarts) | Give the keyring its password when it asks (after A25) | The keyring asks to be unlocked, then it connects with the saved credentials, without asking for them | `with the saved credentials`, `signed in` (auto) |
+| A29 locked keyring | after A25 (added if left out); the runner sends none; lock the keyring first (`busctl --user call org.freedesktop.secrets /org/freedesktop/secrets org.freedesktop.Secret.Service Lock ao 1 /org/freedesktop/secrets/aliases/default`; WSL locks it whenever Linux restarts) | Give the keyring its password when it asks (after A25) | The keyring asks to be unlocked, then it connects with the saved credentials, without asking for them | `with the saved credentials`, `signed in` (auto) |
 | A28 `--forget` | `--forget` with the file | | Says the saved credentials were removed | `Removed the saved credentials for the remote computer` (auto) |
 
 ### B. Display and window

@@ -163,6 +163,10 @@ pub struct Case {
     /// then judges; as a group's last case it closes the session itself.
     #[serde(default)]
     pub auto: bool,
+    /// Cases whose effect this one needs (A26 signs in with what A25 saved). They run
+    /// earlier in the catalogue, and the runner adds them when you pick this one alone.
+    #[serde(default)]
+    pub after: Vec<String>,
     /// Judged in the runner's terminal rather than the session's test panel: a case that
     /// tests how the session closes (its verdict comes after), or one without a window.
     #[serde(default)]
@@ -304,7 +308,31 @@ impl Catalogue {
                 }
             }
         }
+        // What a case runs after must run before it.
+        let order: Vec<&str> = c.units().iter().flat_map(|u| u.cases.iter().map(|c| c.id.as_str())).collect();
+        let at = |id: &str| order.iter().position(|o| *o == id);
+        for case in &c.cases {
+            for before in &case.after {
+                match (at(before), at(&case.id)) {
+                    (Some(b), Some(a)) if b < a => {}
+                    (Some(_), _) => return Err(format!("case {} runs after {before}, which comes later", case.id)),
+                    _ => return Err(format!("case {}: no case {before} to run after", case.id)),
+                }
+            }
+        }
         Ok(c)
+    }
+
+    /// The chosen cases, with what they run after (see `after`), in no particular order.
+    pub fn with_prerequisites<'a>(&'a self, chosen: impl IntoIterator<Item = &'a Case>) -> std::collections::BTreeSet<&'a str> {
+        let mut out = std::collections::BTreeSet::new();
+        let mut todo: Vec<&Case> = chosen.into_iter().collect();
+        while let Some(case) = todo.pop() {
+            if out.insert(case.id.as_str()) {
+                todo.extend(case.after.iter().filter_map(|id| self.cases.iter().find(|c| &c.id == id)));
+            }
+        }
+        out
     }
 
     /// Copy each session's setup into its members.
@@ -554,6 +582,17 @@ mod tests {
         let c = Catalogue::parse(&format!("{session}{member}")).unwrap();
         assert!(c.cases[0].test_server && c.cases[0].answers.len() == 1);
         assert!(Catalogue::parse(&format!("{session}{}", member.replace("expect", "test_server=true\nexpect"))).is_err());
+    }
+
+    #[test]
+    fn prerequisites_run_first_and_are_added() {
+        let case = |id: &str, after: &str| format!("[[case]]\nid=\"{id}\"\narea=\"a\"\ntitle=\"t\"\ngroup=\"{id}\"\nafter=[{after}]\nexpect=[\"p\"]\n");
+        let text = format!("{}{}{}", case("A", ""), case("B", "\"A\""), case("C", "\"B\""));
+        let c = Catalogue::parse(&text).unwrap();
+        let picked = c.with_prerequisites(c.cases.iter().filter(|x| x.id == "C"));
+        assert_eq!(picked.into_iter().collect::<Vec<_>>(), ["A", "B", "C"]);
+        assert!(Catalogue::parse(&format!("{}{}", case("B", "\"A\""), case("A", ""))).is_err(), "after a later case");
+        assert!(Catalogue::parse(&case("B", "\"Z\"")).is_err(), "after no case");
     }
 
     #[test]

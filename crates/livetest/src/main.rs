@@ -860,10 +860,13 @@ fn run(args: &[String]) -> Result<(), String> {
 
     // Only what the chosen cases need is asked: the launcher's own cases (the dialog,
     // the share buttons) need no computer, account or monitors.
-    let chosen = |c: &Case| opts.only.is_empty() || opts.only.contains(&c.id.to_ascii_uppercase());
-    let in_area = |c: &Case| opts.area.as_ref().is_none_or(|a| &c.area == a);
+    // With what they run after (A29 needs A25's saved credentials), added if left out.
+    let asked = |c: &&Case| (opts.only.is_empty() || opts.only.contains(&c.id.to_ascii_uppercase())) && opts.area.as_ref().is_none_or(|a| &c.area == a);
+    let wanted = catalogue.with_prerequisites(catalogue.cases.iter().filter(asked));
+    let added: Vec<&Case> = catalogue.cases.iter().filter(|c| wanted.contains(c.id.as_str()) && !asked(c)).collect();
+    let chosen = |c: &Case| wanted.contains(c.id.as_str());
     let units = catalogue.units();
-    let picked: Vec<&Case> = units.iter().flat_map(|u| u.cases.iter().copied()).filter(|c| chosen(c) && in_area(c)).collect();
+    let picked: Vec<&Case> = units.iter().flat_map(|u| u.cases.iter().copied()).filter(|c| chosen(c)).collect();
     let remote = picked.iter().any(|c| c.needs_host());
     let local = picked.iter().any(|c| c.needs_test_server());
     let multi = picked.iter().any(|c| c.needs_monitors());
@@ -933,15 +936,19 @@ fn run(args: &[String]) -> Result<(), String> {
     // Resume: keep the verdicts of the latest unfinished run.
     let state = work.join("state.json");
     let mut done: Vec<CaseResult> = if opts.resume { std::fs::read_to_string(&state).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default() } else { Vec::new() };
-    let total = units.iter().flat_map(|u| &u.cases).filter(|c| chosen(c) && in_area(c)).count();
+    let total = units.iter().flat_map(|u| &u.cases).filter(|c| chosen(c)).count();
     let cert = if remote { " Answer the remote computer's first certificate question with 'a' (always)." } else { "" };
     say(&format!("\n{total} case(s) in {} group(s) (docs/LIVE-TEST-GROUPS.md).{cert}\n", units.len()));
+    for case in &added {
+        let for_whom: Vec<&str> = catalogue.cases.iter().filter(|c| chosen(c) && c.after.contains(&case.id)).map(|c| c.id.as_str()).collect();
+        say(&format!("Added {}: {} runs after it.\n", case.id, for_whom.join(", ")));
+    }
 
     let ctx = Ctx { target: &target, local_target: &local_target, work: &work, account: &account, password: &password, state: &state, total };
     let mut n = 0;
     for (g, unit) in units.iter().enumerate() {
         let mut todo = Vec::new();
-        for case in unit.cases.iter().copied().filter(|c| chosen(c) && in_area(c)) {
+        for case in unit.cases.iter().copied().filter(|c| chosen(c)) {
             n += 1;
             if done.iter().any(|r| r.id == case.id) {
                 continue;

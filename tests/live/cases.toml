@@ -29,6 +29,8 @@
 # there: no graphics pipeline, clipboard, drives, printers, USB, RemoteApp or UDP, and a
 # grey desktop. `answers = [["Password:", "test-server"]]` has the runner type a reply to
 # each of the session's terminal questions (test server only).
+# `after = ["A25"]` names cases whose effect a case needs (credentials A25 saved): they
+# come earlier in the run order, and the runner adds them when you pick this one alone.
 # docs/LIVE-TEST-GROUPS.md walks through every group in
 # run order; a unit test keeps it in step with this file.
 #
@@ -1099,6 +1101,7 @@ area = "connection"
 title = "Saved credentials sign in without asking"
 group = "saved-credentials"
 test_server = true
+after = ["A25"]
 args = ["/w:1600", "/h:900"]
 credentials = "prompt"
 auto = true
@@ -1122,6 +1125,7 @@ forbid_log = ["[a]lways"]
 id = "A27"
 area = "connection"
 title = "/public ignores the keyring"
+after = ["A25"]
 auto = true
 expect = [
     "It asks for credentials although they're saved (A25).",
@@ -1136,11 +1140,12 @@ area = "connection"
 title = "Saved credentials from a locked keyring"
 group = "locked-keyring"
 test_server = true
+after = ["A25"]
 args = ["/w:1600", "/h:900"]
 credentials = "prompt"
 auto = true
 expect = [
-    { see = "The keyring asks to be unlocked.", do = ["Before this case, after A25, lock the keyring in another terminal:", "$ busctl --user call org.freedesktop.secrets /org/freedesktop/secrets org.freedesktop.Secret.Service Lock ao 1 /org/freedesktop/secrets/aliases/default", "Then give the keyring its password; type nothing here."] },
+    { see = "The keyring asks to be unlocked.", do = ["Before this case, lock the keyring in another terminal:", "$ busctl --user call org.freedesktop.secrets /org/freedesktop/secrets org.freedesktop.Secret.Service Lock ao 1 /org/freedesktop/secrets/aliases/default", "Then give the keyring its password; type nothing here."] },
     "Then it signs in with the saved credentials, without asking for them.",
 ]
 require_log = ["with the saved credentials", "signed in to the remote computer"]
@@ -1586,7 +1591,7 @@ expect = [
     { see = "A note says U10 now takes Lab's settings.", do = ["+ › New Group \"Lab\"; drag U10 onto Lab."] },
     { see = "U10's size tooltip says inherited from \"Lab\".", do = ["Lab › Edit Group Settings… › Display: 1280 × 720; Save.", "U10 › Edit…: hover the size row; close the editor."] },
     "Searching U10 shows it with Lab beside it.",
-    "Double-clicked, it opens at 1280 × 720; a green dot by U10; Active sessions lists it.",
+    { see = "Double-clicked, it opens at 1280 × 720; a green dot by U10; Active sessions lists it.", do = ["It asks for an account: any user name and password."] },
     { see = "Disconnect ends it and empties the list.", do = ["Active sessions › Disconnect."] },
     { see = "Closing the manager brings the dialog back.", do = ["Then close the dialog."] },
 ]
@@ -1795,7 +1800,7 @@ expect = [
     { see = "The credentials question shows inside the manager, over the tab.", do = ["Double-click U18."] },
     { see = "The desktop shows in the tab.", do = ["Type any password."] },
     { see = "For its own window, the question shows inside that window.", do = ["Close the tab with its ✕.", "Right-click U18 › Connect in Own Window."] },
-    "Cancel closes the window; nothing else opens, no error.",
+    { see = "Cancel closes the window; nothing else opens, no error.", do = ["Click Cancel in the question."] },
     { see = "The desktop shows in the window.", do = ["Connect in Own Window again; type any password.", "Then close the window and the manager."] },
 ]
 require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: asks for credentials", "session 1: connected", "session 2: asks for credentials", "session 3: asks for credentials", "session 3: connected"]
