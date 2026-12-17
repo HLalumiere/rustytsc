@@ -1,0 +1,1044 @@
+{
+  "stamp": "2026-12-17_124443",
+  "utc_offset": "-05:00",
+  "commit": "",
+  "capabilities": [
+    [
+      "gpu",
+      true,
+      "EGL/GLES on D3D12 (NVIDIA GeForce RTX 4070 Ti)"
+    ],
+    [
+      "decode-cuda",
+      true,
+      "GPU (NVDEC/CUDA)"
+    ],
+    [
+      "decode-vaapi",
+      false,
+      "GPU (VA-API): no device (Generic error in an external library)"
+    ],
+    [
+      "shortcut-inhibit",
+      false,
+      "the compositor lacks zwp_keyboard_shortcuts_inhibit_manager_v1"
+    ],
+    [
+      "pointer-lock",
+      false,
+      "WSLg accepts pointer locks but never applies them"
+    ],
+    [
+      "fractional-scale",
+      false,
+      "the compositor lacks wp_fractional_scale_manager_v1"
+    ],
+    [
+      "monitors",
+      true,
+      "3 monitor(s)"
+    ],
+    [
+      "bare-metal",
+      false,
+      "running under WSL (WSLg)"
+    ],
+    [
+      "toplevel-icon",
+      false,
+      "the compositor lacks xdg_toplevel_icon_manager_v1"
+    ],
+    [
+      "desktop-entry",
+      true,
+      "/usr/local/share/applications/io.github.hlalumiere.rustytsc.desktop"
+    ],
+    [
+      "gpu-decode",
+      true,
+      "NVDEC or VA-API"
+    ],
+    [
+      "release-build",
+      true,
+      "built"
+    ],
+    [
+      "system-freerdp",
+      true,
+      "the --features system build is there"
+    ],
+    [
+      "launcher",
+      true,
+      "built"
+    ],
+    [
+      "gateway",
+      false,
+      "no gateway entered"
+    ],
+    [
+      "monitors2",
+      true,
+      "3 monitor(s) selected"
+    ],
+    [
+      "monitors3",
+      true,
+      "3 monitor(s) selected"
+    ],
+    [
+      "printers",
+      true,
+      "1 CUPS printer(s)"
+    ],
+    [
+      "camera",
+      false,
+      "no /dev/video device (on WSL: usbipd attach --wsl)"
+    ],
+    [
+      "usb-device",
+      false,
+      "no USB device besides input, storage, hubs and smart cards (on WSL: usbipd attach --wsl)"
+    ],
+    [
+      "not-built",
+      false,
+      "not built yet"
+    ]
+  ],
+  "monitors": [
+    "0: 2560x1440 at 640,0 (logical 2560x1440, scale 1.00) primary rdp-0",
+    "1: 1920x1080 at 3200,174 (logical 1920x1080, scale 1.00) rdp-4",
+    "2: 640x480 at 0,481 (logical 640x480, scale 1.00) rdp-3"
+  ],
+  "results": [
+    {
+      "id": "A4",
+      "area": "connection",
+      "title": "/v: overrides the file's address",
+      "session": "fixed-size-utf8-file",
+      "test_server": true,
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"connecting to\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"signed in to the remote computer\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 6,
+      "cpu_percent": null
+    },
+    {
+      "id": "H1",
+      "area": "files",
+      "title": "UTF-8 file",
+      "session": "fixed-size-utf8-file",
+      "test_server": true,
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"signed in to the remote computer\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 3,
+      "cpu_percent": null
+    },
+    {
+      "id": "B1",
+      "area": "display",
+      "title": "Size from the file",
+      "session": "fixed-size-utf8-file",
+      "test_server": true,
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"(1280x720)\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"signed in to the remote computer\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 3,
+      "cpu_percent": null
+    },
+    {
+      "id": "H2",
+      "area": "files",
+      "title": "Unknown and duplicate keys",
+      "session": "test-server-window",
+      "test_server": true,
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"signed in to the remote computer\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 6,
+      "cpu_percent": null
+    },
+    {
+      "id": "G8",
+      "area": "audio",
+      "title": "Audio plays by default",
+      "session": "test-server-window",
+      "test_server": true,
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"Loaded rustytsc backend for rdpsnd\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log lacks \"Loaded fake backend\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 3,
+      "cpu_percent": null
+    },
+    {
+      "id": "G7",
+      "area": "audio",
+      "title": "Microphone off without --allow",
+      "session": "untrusted-audio",
+      "test_server": true,
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"signed in to the remote computer\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log lacks \"Loaded pulse backend for audin\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 6,
+      "cpu_percent": null
+    },
+    {
+      "id": "G2",
+      "area": "audio",
+      "title": "Audio off",
+      "session": "untrusted-audio",
+      "test_server": true,
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"signed in to the remote computer\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log lacks \"Loaded pulse backend for rdpsnd\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log lacks \"Loaded rustytsc backend for rdpsnd\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 3,
+      "cpu_percent": null
+    },
+    {
+      "id": "H3",
+      "area": "files",
+      "title": "Hostile values",
+      "test_server": true,
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit any",
+          "ok": true,
+          "detail": "Some(2)"
+        }
+      ],
+      "seconds": 0,
+      "cpu_percent": null
+    },
+    {
+      "id": "H6",
+      "area": "files",
+      "title": "Signed file",
+      "test_server": true,
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"Publisher: unknown (signed by rustytsc live test, whose certificate this machine doesn't trust\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"signed in to the remote computer\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log lacks \"signature is invalid\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 6,
+      "cpu_percent": null
+    },
+    {
+      "id": "H7",
+      "area": "files",
+      "title": "Signed file changed after signing",
+      "test_server": true,
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"the file's signature is invalid\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"drivestoredirect\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log lacks \"signed in to the remote computer\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit nonzero",
+          "ok": true,
+          "detail": "Some(2)"
+        }
+      ],
+      "seconds": 0,
+      "cpu_percent": null
+    },
+    {
+      "id": "A17",
+      "area": "connection",
+      "title": "Auto-reconnect turned off in the file",
+      "test_server": true,
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"test: cut 1 TCP socket\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"Connection failed\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log lacks \"reconnecting: attempt\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit nonzero",
+          "ok": true,
+          "detail": "Some(1)"
+        }
+      ],
+      "seconds": 18,
+      "cpu_percent": null
+    },
+    {
+      "id": "A18",
+      "area": "connection",
+      "title": "Untrusted file: say no",
+      "test_server": true,
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"Allow which?\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"not connecting: the file wasn't accepted\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log lacks \"signed in to the remote computer\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit nonzero",
+          "ok": true,
+          "detail": "Some(2)"
+        }
+      ],
+      "seconds": 0,
+      "cpu_percent": null
+    },
+    {
+      "id": "A19",
+      "area": "connection",
+      "title": "Untrusted file: allow the clipboard only, then connect",
+      "test_server": true,
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"1. Clipboard\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"2. Drives\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"allowed from this file: [Clipboard]\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"signed in to the remote computer\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 6,
+      "cpu_percent": null
+    },
+    {
+      "id": "A20",
+      "area": "connection",
+      "title": "--check prints what would happen, without connecting",
+      "test_server": true,
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"Requests access to: Clipboard\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"Untrusted: allowed with --allow: Clipboard.\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"Set: audiomode:i:2\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log lacks \"signed in to the remote computer\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 0,
+      "cpu_percent": null
+    },
+    {
+      "id": "A21",
+      "area": "connection",
+      "title": "--set overrides the file: auto-reconnect turned off",
+      "test_server": true,
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"test: cut 1 TCP socket\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"Connection failed\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log lacks \"reconnecting: attempt\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit nonzero",
+          "ok": true,
+          "detail": "Some(1)"
+        }
+      ],
+      "seconds": 18,
+      "cpu_percent": null
+    },
+    {
+      "id": "A3",
+      "area": "connection",
+      "title": "/prompt asks even with a username in the file",
+      "session": "remember-credentials",
+      "test_server": true,
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"Username for the remote computer [someone-else]\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"Password:\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"signed in to the remote computer\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 6,
+      "cpu_percent": null
+    },
+    {
+      "id": "A25",
+      "area": "connection",
+      "title": "Remember the credentials in the keyring",
+      "session": "remember-credentials",
+      "test_server": true,
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"signed in to the remote computer\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"keyring: saved the credentials for the remote computer\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 24,
+      "cpu_percent": null
+    },
+    {
+      "id": "A26",
+      "area": "connection",
+      "title": "Saved credentials sign in without asking",
+      "test_server": true,
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"with the saved credentials\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"signed in to the remote computer\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 6,
+      "cpu_percent": null
+    },
+    {
+      "id": "A5",
+      "area": "connection",
+      "title": "/public: no saved trust",
+      "session": "public-computer",
+      "test_server": true,
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"Connect anyway? [y]es, [N]o:\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"signed in to the remote computer\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log lacks \"[a]lways\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 6,
+      "cpu_percent": null
+    },
+    {
+      "id": "A27",
+      "area": "connection",
+      "title": "/public ignores the keyring",
+      "session": "public-computer",
+      "test_server": true,
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"keyring: not used (/public)\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"Username for the remote computer\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"signed in to the remote computer\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log lacks \"with the saved credentials\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log lacks \"keyring: saved\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log lacks \"Remember these credentials\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 3,
+      "cpu_percent": null
+    },
+    {
+      "id": "A28",
+      "area": "connection",
+      "title": "--forget removes the saved credentials",
+      "test_server": true,
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"Removed the saved credentials for the remote computer\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log lacks \"signed in to the remote computer\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 0,
+      "cpu_percent": null
+    },
+    {
+      "id": "S1",
+      "area": "settings",
+      "title": "A file you wrote sets the session's own options (rustytsc keys)",
+      "test_server": true,
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"signed in to the remote computer\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"stats: \"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log lacks \"rendering with EGL/GLES\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 4,
+      "cpu_percent": null
+    },
+    {
+      "id": "S2",
+      "area": "settings",
+      "title": "An untrusted file can't set a proxy, protocols or logging",
+      "test_server": true,
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"signed in to the remote computer\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log lacks \"rendering with EGL/GLES\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log lacks \"stats: \"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 5,
+      "cpu_percent": null
+    }
+  ]
+}

@@ -288,8 +288,8 @@ impl PanelButton {
 pub struct PanelLook<'a> {
     /// "F1 · Text both ways · 11/64".
     pub heading: &'a str,
-    pub steps: &'a str,
-    pub pass: &'a str,
+    /// What to check, each with the steps that show it (none when they're obvious).
+    pub expect: &'a [(String, Vec<String>)],
     /// The case's own button label; shown until the checks come.
     pub button: &'a str,
     /// The automatic checks (ok, text), once the case's button was clicked; the verdict
@@ -319,21 +319,64 @@ pub fn test_panel(look: &PanelLook<'_>, scale: f64) -> Option<(Image, Vec<PanelR
     let inner = lw - 2.0 * PANEL_PAD;
     let heading_font = pango::FontDescription::from_string("Sans Bold 11");
     let body_font = pango::FontDescription::from_string("Sans 10");
+    let label_font = pango::FontDescription::from_string("Sans Bold 9");
+    let step_font = pango::FontDescription::from_string("Sans 9");
     let small_font = pango::FontDescription::from_string("Sans 8.5");
-    // Text, font, colour and the gap after it.
-    type Block<'f> = (String, &'f pango::FontDescription, (f64, f64, f64), f64);
+
+    // Measure on a scratch surface. `hang`: how far wrapped lines start past the first.
+    let probe = cairo::ImageSurface::create(cairo::Format::ARgb32, 1, 1).ok()?;
+    let pcr = cairo::Context::new(&probe).ok()?;
+    let layout = |cr: &cairo::Context, text: &str, font: &pango::FontDescription, width: Option<f64>, hang: f64| -> Option<pango::Layout> {
+        let l = crisp_layout(cr)?;
+        l.set_font_description(Some(font));
+        if let Some(w) = width {
+            l.set_width((w * pango::SCALE as f64) as i32);
+            l.set_wrap(pango::WrapMode::WordChar);
+        }
+        l.set_indent((-hang * pango::SCALE as f64) as i32);
+        l.set_text(text);
+        Some(l)
+    };
+    let measure = |text: &str, font: &pango::FontDescription, width: Option<f64>| -> Option<(f64, f64)> {
+        let (w, h) = layout(&pcr, text, font, width, 0.0)?.pixel_size();
+        Some((w as f64, h as f64))
+    };
+
+    // Text (after its bullet, if any), font, colour, the gap after it and its indent. A
+    // check is a bullet; its steps sit under its text, each after a dash.
+    struct Block<'f> {
+        mark: &'static str,
+        text: String,
+        font: &'f pango::FontDescription,
+        color: (f64, f64, f64),
+        gap: f64,
+        x: f64,
+    }
+    let block = |text: String, font, color, gap| Block { mark: "", text, font, color, gap, x: 0.0 };
+    let check_x = measure("•  ", &body_font, None)?.0;
     let mut blocks: Vec<Block> = vec![
-        (look.heading.to_string(), &heading_font, (1.0, 1.0, 1.0), 8.0),
-        (format!("Do:  {}", look.steps), &body_font, (0.92, 0.94, 0.96), 6.0),
-        (format!("Pass:  {}", look.pass), &body_font, (0.75, 0.82, 0.90), 8.0),
+        block(look.heading.to_string(), &heading_font, (1.0, 1.0, 1.0), 8.0),
+        block("Check".into(), &label_font, (0.75, 0.82, 0.90), 3.0),
     ];
+    for (see, steps) in look.expect {
+        blocks.push(Block { mark: "•  ", ..block(see.clone(), &body_font, (0.92, 0.94, 0.96), 3.0) });
+        for step in steps {
+            blocks.push(Block { mark: "–  ", x: check_x, ..block(step.clone(), &step_font, (0.66, 0.72, 0.80), 2.0) });
+        }
+        if let Some(last) = blocks.last_mut() {
+            last.gap = 4.0;
+        }
+    }
+    if let Some(last) = blocks.last_mut() {
+        last.gap = 8.0;
+    }
     if let Some(checks) = look.checks {
         for (ok, text) in checks {
             let (mark, color) = if *ok { ("✓", (0.55, 0.85, 0.55)) } else { ("✗", (1.0, 0.55, 0.5)) };
-            blocks.push((format!("{mark} {text}"), &body_font, color, 2.0));
+            blocks.push(block(format!("{mark} {text}"), &body_font, color, 2.0));
         }
         if let Some(last) = blocks.last_mut() {
-            last.3 = 8.0;
+            last.gap = 8.0;
         }
     }
     let hint = if look.waiting { "Waiting for the runner…" } else { "Ctrl+Alt+F11 moves or hides this panel" };
@@ -347,23 +390,13 @@ pub fn test_panel(look: &PanelLook<'_>, scale: f64) -> Option<(Image, Vec<PanelR
         vec![(PanelButton::Done, look.button.to_string())]
     };
 
-    // Measure on a scratch surface.
-    let probe = cairo::ImageSurface::create(cairo::Format::ARgb32, 1, 1).ok()?;
-    let pcr = cairo::Context::new(&probe).ok()?;
-    let measure = |text: &str, font: &pango::FontDescription, width: Option<f64>| -> Option<(f64, f64)> {
-        let l = crisp_layout(&pcr)?;
-        l.set_font_description(Some(font));
-        if let Some(w) = width {
-            l.set_width((w * pango::SCALE as f64) as i32);
-            l.set_wrap(pango::WrapMode::WordChar);
-        }
-        l.set_text(text);
-        let (w, h) = l.pixel_size();
-        Some((w as f64, h as f64))
+    let shape = |cr: &cairo::Context, b: &Block| {
+        let hang = measure(b.mark, b.font, None)?.0;
+        layout(cr, &format!("{}{}", b.mark, b.text), b.font, Some(inner - b.x), hang)
     };
     let mut height = PANEL_PAD;
-    for (text, font, _, gap) in &blocks {
-        height += measure(text, font, Some(inner))?.1 + gap;
+    for b in &blocks {
+        height += shape(&pcr, b)?.pixel_size().1 as f64 + b.gap;
     }
     let button_y = height;
     if !buttons.is_empty() {
@@ -391,16 +424,12 @@ pub fn test_panel(look: &PanelLook<'_>, scale: f64) -> Option<(Image, Vec<PanelR
         cr.set_source_rgba(0.09, 0.10, 0.13, 0.94);
         cr.fill().ok()?;
         let mut y = PANEL_PAD;
-        for (text, font, (r, g, b), gap) in &blocks {
-            let l = crisp_layout(&cr)?;
-            l.set_font_description(Some(font));
-            l.set_width((inner * pango::SCALE as f64) as i32);
-            l.set_wrap(pango::WrapMode::WordChar);
-            l.set_text(text);
-            cr.move_to(PANEL_PAD, y);
-            cr.set_source_rgb(*r, *g, *b);
+        for b in &blocks {
+            let l = shape(&cr, b)?;
+            cr.move_to(PANEL_PAD + b.x, y);
+            cr.set_source_rgb(b.color.0, b.color.1, b.color.2);
             pangocairo::functions::show_layout(&cr, &l);
-            y += l.pixel_size().1 as f64 + gap;
+            y += l.pixel_size().1 as f64 + b.gap;
         }
         for ((b, label), (_, (bx, by, bw, bh))) in buttons.iter().zip(&rects) {
             let hover = look.hover == Some(*b);
@@ -517,8 +546,7 @@ mod tests {
     fn test_panel_lays_out_buttons() {
         let mut look = PanelLook {
             heading: "F1 · Text both ways · 11/64",
-            steps: "Copy local text with accents and an emoji into remote Notepad, then remote text into a local editor.",
-            pass: "Both arrive exactly.",
+            expect: &[("Both arrive exactly.".into(), vec!["Copy local text with accents and an emoji into remote Notepad.".into()])],
             button: "Done",
             checks: None,
             waiting: false,
@@ -565,3 +593,4 @@ mod tests {
         assert!(row(BAR_HEIGHT - 1).iter().all(|&b| b == 0));
     }
 }
+

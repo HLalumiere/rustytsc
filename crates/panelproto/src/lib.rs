@@ -12,9 +12,10 @@ pub const OPTION: &str = "--test-fd";
 /// What the runner tells the panel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToSession {
-    /// Show a case: what to do and what passes, with one button (`button`, e.g. "Done")
-    /// that answers [`ToRunner::Done`].
-    Case { id: String, title: String, steps: String, pass: String, progress: String, button: String },
+    /// Show a case: what to check, each with its steps (none when they're obvious), and
+    /// one button (`button`, e.g. "Done") that answers [`ToRunner::Done`]. On the line,
+    /// a check is one field: its text, then a line per step.
+    Case { id: String, title: String, progress: String, button: String, expect: Vec<(String, Vec<String>)> },
     /// The case's automatic checks (ok, text); the panel now offers the verdict buttons.
     Checks { checks: Vec<(bool, String)> },
     /// Show nothing (an automatic case, or one judged in the terminal).
@@ -76,7 +77,11 @@ impl ToSession {
     /// One line, newline included.
     pub fn encode(&self) -> String {
         match self {
-            ToSession::Case { id, title, steps, pass, progress, button } => line(&["case", id, title, steps, pass, progress, button]),
+            ToSession::Case { id, title, progress, button, expect } => {
+                let mut f = vec!["case".to_string(), id.clone(), title.clone(), progress.clone(), button.clone()];
+                f.extend(expect.iter().map(|(see, steps)| std::iter::once(see).chain(steps).cloned().collect::<Vec<_>>().join("\n")));
+                line(&f.iter().map(String::as_str).collect::<Vec<_>>())
+            }
             ToSession::Checks { checks } => {
                 let mut f = vec!["checks".to_string()];
                 for (ok, text) in checks {
@@ -94,13 +99,18 @@ impl ToSession {
     pub fn decode(l: &str) -> Option<Self> {
         let f = fields(l);
         match f.first()?.as_str() {
-            "case" if f.len() == 7 => Some(ToSession::Case {
+            "case" if f.len() >= 5 => Some(ToSession::Case {
                 id: f[1].clone(),
                 title: f[2].clone(),
-                steps: f[3].clone(),
-                pass: f[4].clone(),
-                progress: f[5].clone(),
-                button: f[6].clone(),
+                progress: f[3].clone(),
+                button: f[4].clone(),
+                expect: f[5..]
+                    .iter()
+                    .map(|c| {
+                        let mut lines = c.split('\n').map(str::to_string);
+                        (lines.next().unwrap_or_default(), lines.collect())
+                    })
+                    .collect(),
             }),
             "checks" if f.len() % 2 == 1 => Some(ToSession::Checks { checks: f[1..].chunks(2).map(|c| (c[0] == "1", c[1].clone())).collect() }),
             "hide" => Some(ToSession::Hide),
@@ -140,11 +150,14 @@ mod tests {
             ToSession::Case {
                 id: "F1".into(),
                 title: "Text both ways".into(),
-                steps: "Copy\ttabs, \\ backslashes\nand lines".into(),
-                pass: "Both arrive exactly.".into(),
                 progress: "11/64".into(),
                 button: "Done".into(),
+                expect: vec![
+                    ("Both arrive exactly.".into(), vec![]),
+                    ("Copy\ttabs, \\ backslashes".into(), vec!["one step".into(), "and another".into()]),
+                ],
             },
+            ToSession::Case { id: "A4".into(), title: "t".into(), progress: "1/1".into(), button: String::new(), expect: vec![] },
             ToSession::Checks { checks: vec![(true, "no panic".into()), (false, "log has \"x\": not found".into())] },
             ToSession::Checks { checks: vec![] },
             ToSession::Hide,

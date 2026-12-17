@@ -185,8 +185,8 @@ Each step lands in small commits with tests, docs and live cases. Every step giv
 | P2 | Single instance (§1) and an app shell that can have several windows | a second start hands over its file; live case (built 2026-12-09, U7) |
 | P3 | `crates/directory` (§3): format, slots, keyring, password, inheritance, import and export, `--connect`/`--list` | unit tests incl. tamper, wrong password, migration and concurrent change (built 2026-12-09, U9) |
 | P4 | Manager window (§4): tree, editor with inheritance, Active sessions; connections open in their own windows | manage and connect from the tree; live cases (done 2026-12-09, 0.71.0, U10; then the dialog-first manager and share buttons, 0.71.1, U11; password-protected export and merging import, 0.71.2, U12) |
-| P5 | `hostproto` and hosted sessions (§5.1–5.3), shared-memory path first, then tabs | two tabs connected, input and clipboard right; live cases; WSLg |
-| P6 | Detach and attach (§5.4), the app-loss fallback, crash isolation | full screen and multi-monitor round trips; crash case passes |
+| P5 | `hostproto` and hosted sessions (§5.1–5.3), shared-memory path first, then tabs | two tabs connected, input and clipboard right; live cases; WSLg (done 2026-12-17, 0.82.0, U14 to U18; U20 not run live, U19 on bare metal) |
+| P6 | Detach and attach (§5.4), the app-loss fallback, crash isolation | full screen and multi-monitor round trips; crash case passes (done 2026-12-17, 0.82.0, U15, U16, U21, U22) |
 | P7 | dmabuf path with offload, relative mouse in a tab, tab thumbnails | measured on bare metal (see testing) |
 | then | CI, Flatpak, deb, rpm (as already planned), now including the new crates | |
 
@@ -201,7 +201,7 @@ Cheapest layer first. Every live finding becomes a unit test, a recorded replay 
    - **hostproto:** every message round-trips, malformed input and size limits, descriptor passing over a real socket pair.
    - **Input translation:** keycodes, scroll to value120, coordinates under fractional scale.
    - **Single instance:** argument forwarding (parsing only).
-2. **Session ↔ host without GTK:** a test host in Rust drives `rustytsc-session --host-fd`. It checks buffer pools, damage, release pacing, detach and attach, and the session refusing a malformed host. Feasibility to check in P5: **a local RDP server for these tests**, built from the vendored FreeRDP (`server/Sample` or `shadow`), so frames and input can be tested end to end with no Windows host. If it works, it also gives CI its first end-to-end test.
+2. **Session ↔ host without GTK:** a test host in Rust drives `rustytsc-session --host-fd`. It checks buffer pools, damage, release pacing, detach and attach, and the session refusing a malformed host. **A local RDP server for these tests** (checked in P5, 2026-12-17: it works): `scripts/test-server.sh` builds FreeRDP's `server/Sample` from the vendored tree and runs `hostprobe` against it, so sign-in, pictures, a size change and the pointer are tested end to end with no Windows host. The Sample server has no GFX and no NLA (TLS, RemoteFX or NSCodec surface bits), so H.264 and NLA stay with the live cases. It is CI's first end-to-end test when CI comes.
 3. **Recorded replay:** `--debug=host` records the host-socket stream to a file. A small tool plays it back into the viewport widget with no server. Viewport bugs (damage, cursor, scaling) get fixed from a recording.
 4. **GTK under a headless compositor** (`weston --backend=headless`) in CI and WSL: the app gets a test socket like the session's test panel (`panelproto`), so a test can drive the dialog, tree and tabs and read their state. No screenshots needed.
 5. **Live cases** (cases.toml, LIVE-TESTS.md, LIVE-TEST-GROUPS.md):
@@ -221,7 +221,7 @@ Cheapest layer first. Every live finding becomes a unit test, a recorded replay 
 - **Pointer lock on GTK's surface** goes through raw protocol on GTK's connection. If a compositor or GTK version fights it, the fallback is to detach.
 - **Keyboard capture versus GTK's own shortcuts:** needs care and live cases on GNOME and KDE.
 - **Moving the clipboard owner** between app and session at detach and attach: covered by live cases.
-- **A local RDP test server** may not support GFX (Sample) or may need X11 (shadow). If neither works, step 2 runs against recorded replays only.
+- **A local RDP test server:** the Sample server works (2026-12-17) but has no GFX, so the graphics pipeline and H.264 are tested live or from recorded replays only.
 - **One more crate** (`argon2`), unless scrypt is preferred.
 
 ## Versions
@@ -239,13 +239,13 @@ Cheapest layer first. Every live finding becomes a unit test, a recorded replay 
 | P2 Single instance | 2 | 100 % | 2.0 | |
 | P3 Connections directory | 4 | 100 % | 4.0 | |
 | P4 Manager window | 7 | 100 % | 7.0 | |
-| P5 Tabs (hosted sessions) | 8 | 80 % | 6.4 | two tabs at once (needs a second account), questions over the manager, system shortcuts captured in the app's windows, the test server check |
-| P6 Detach and attach | 4 | 75 % | 3.0 | live cases for the app dying and a session crashing |
+| P5 Tabs (hosted sessions) | 8 | 95 % | 7.6 | two tabs at once run live (U20), shortcuts in the app's windows checked on bare metal (U19) |
+| P6 Detach and attach | 4 | 100 % | 4.0 | |
 | P7 dmabuf, relative mouse in tabs, thumbnails | 3 | 0 % | 0 | |
 | CI and packages (Flatpak, deb, rpm, notices) | 4 | 0 % | 0 | |
-| **Total** | **100** | | **80.5** | |
+| **Total** | **100** | | **82.7** | |
 
-Recounted 2026-12-17 (P5 and P6 checked against the code): 80.5 %. The version still says 71 until the next finished milestone is tagged. Set 2026-12-09: **0.64.0**, tagged `v0.64.0`. P4 done 2026-12-09: **0.71.0**, tagged `v0.71.0`. Patch merges since: 0.71.1 (the dialog first, Connections… for the manager, share buttons), 0.71.2 (export and import with a password), 0.71.3 (P5 so far: sessions in tabs and in windows of the app, the memory pass, review fixes #12 to #15), 0.71.4 (three unused dependencies gone, png and toml updated), 0.71.5 (classic drawing at full speed, tabs with two read-backs in flight, the test panel in tabs, timings in the perf line), 0.71.6 (the docs as the code is: README brought up to date, finished STATUS and PLAN parts archived, the dmabuf spike on WSLg), 0.71.7 (the milestone table says what is left).
+Recounted 2026-12-17 at P6's end (its live cases pass; P5 has only live checks left): 82.7 %. Set 2026-12-09: **0.64.0**, tagged `v0.64.0`. P4 done 2026-12-09: **0.71.0**, tagged `v0.71.0`. Patch merges since: 0.71.1 (the dialog first, Connections… for the manager, share buttons), 0.71.2 (export and import with a password), 0.71.3 (P5 so far: sessions in tabs and in windows of the app, the memory pass, review fixes #12 to #15), 0.71.4 (three unused dependencies gone, png and toml updated), 0.71.5 (classic drawing at full speed, tabs with two read-backs in flight, the test panel in tabs, timings in the perf line), 0.71.6 (the docs as the code is: README brought up to date, finished STATUS and PLAN parts archived, the dmabuf spike on WSLg), 0.71.7 (the milestone table says what is left). P6 done 2026-12-17: **0.82.0**, tagged `v0.82.0` (P5's questions over the window, shortcuts in tabs and windows, two tabs at once, the local test server with 43 live cases on it, P6's live cases).
 
 **How the version moves:**
 - **When a milestone or step completes:** the version is recounted from this table and becomes the minor version, for example 0.72.0 after P4. The completion is tagged `vX.Y.0`, and the table is updated in the same merge.

@@ -27,7 +27,7 @@ pub mod shm;
 pub const OPTION: &str = "--host-fd";
 
 /// The protocol version, sent in [`ToApp::Hello`]; the app refuses another.
-pub const VERSION: u16 = 4;
+pub const VERSION: u16 = 5;
 
 /// The largest message (header excluded): a 512 × 512 cursor, or a clipboard chunk.
 pub const MAX_MESSAGE: usize = 4 * 1024 * 1024;
@@ -114,7 +114,7 @@ pub enum ToApp {
     /// Buffer `buffer` of pool `pool` holds a new frame; only `damage` changed since
     /// this buffer was last shown. The app sends [`ToSession::Release`] once shown.
     Frame { pool: u32, buffer: u8, damage: Vec<Rect> },
-    /// A cursor image (ARGB8888, `width * 4` per row) with its hotspot.
+    /// A cursor image (ARGB8888, `width * 4` per row, never empty) with its hotspot.
     Cursor { width: u32, height: u32, hot_x: u32, hot_y: u32, pixels: Vec<u8> },
     /// A system cursor by its CSS name (`text`, `pointer`, ...).
     CursorNamed(String),
@@ -151,6 +151,10 @@ pub enum ToApp {
     Monitor { index: u32, count: u32, width: u32, height: u32 },
     /// How the desktop fits the view (sent on attaching and when it changes).
     Scaling(Scaling),
+    /// Whether the compositor's own shortcuts (Alt+Tab, Super, ...) go to the remote
+    /// computer while the view has keyboard focus (`keyboardhook:i:1`); sent after
+    /// [`ToApp::Hello`]. Off unless sent.
+    Shortcuts(bool),
 }
 
 /// How the remote desktop fits the app's view.
@@ -508,6 +512,10 @@ impl Message for ToApp {
                 w.str(mime);
                 18
             }
+            ToApp::Shortcuts(on) => {
+                w.bool(*on);
+                20
+            }
         };
         (tag, w.buf, fds)
     }
@@ -551,7 +559,12 @@ impl Message for ToApp {
                 let (width, height, hot_x, hot_y) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
                 let pixels = r.bytes()?;
                 check_image(width, height, &pixels)?;
-                if hot_x >= width.max(1) || hot_y >= height.max(1) {
+                // An empty image is no cursor (GTK makes no texture of it): the session
+                // sends CursorHidden for that.
+                if width == 0 || height == 0 {
+                    return bad("an empty cursor image");
+                }
+                if hot_x >= width || hot_y >= height {
                     return bad("cursor hotspot outside the image");
                 }
                 ToApp::Cursor { width, height, hot_x, hot_y, pixels }
@@ -593,6 +606,7 @@ impl Message for ToApp {
                 check_image(width, height, &pixels)?;
                 ToApp::TestPanel { x, y, width, height, pixels }
             }
+            20 => ToApp::Shortcuts(r.bool()?),
             _ => return bad(format!("unknown message {tag}")),
         };
         r.end()?;
@@ -1166,6 +1180,7 @@ mod tests {
         assert!(matches!(round_app(ToApp::ClipData { mime: "a".into(), data: vec![1, 2], more: false }), ToApp::ClipData { data, more: false, .. } if data == [1, 2]));
         assert!(matches!(round_app(ToApp::ClipFailed { mime: "b".into() }), ToApp::ClipFailed { mime } if mime == "b"));
         assert!(matches!(round_app(ToApp::ClipRequest { mime: "c".into() }), ToApp::ClipRequest { mime } if mime == "c"));
+        assert!(matches!(round_app(ToApp::Shortcuts(true)), ToApp::Shortcuts(true)));
         assert!(matches!(round_app(ToApp::Title("x".into())), ToApp::Title(t) if t == "x"));
         assert!(matches!(round_app(ToApp::WantRelativePointer(true)), ToApp::WantRelativePointer(true)));
         assert!(matches!(round_app(ToApp::Detached), ToApp::Detached));
@@ -1211,6 +1226,12 @@ mod tests {
         }
         w.bytes(&[0; 16]);
         assert!(ToApp::decode(4, &w.buf, Vec::new()).is_err());
+        let mut w = Writer::default();
+        for v in [0u32, 0, 0, 0] {
+            w.u32(v);
+        }
+        w.bytes(&[]);
+        assert!(ToApp::decode(4, &w.buf, Vec::new()).is_err(), "an empty cursor");
         // Descriptors where none belong; a pool without them.
         let (a, b) = UnixStream::pair().unwrap();
         assert!(ToSession::decode(19, &[], vec![a.into()]).is_err());

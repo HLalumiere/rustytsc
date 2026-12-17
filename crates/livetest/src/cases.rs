@@ -48,6 +48,20 @@ pub struct Session {
     /// Added to every member's own list.
     #[serde(default)]
     pub allow_errors: Vec<String>,
+    /// Run against the test server (FreeRDP's Sample server, which the runner starts on
+    /// this machine) instead of the remote computer: for what only our side decides. It
+    /// takes any account, and its certificate is accepted ahead unless
+    /// `certificate_question`.
+    #[serde(default)]
+    pub test_server: bool,
+    /// With the test server: let its certificate be asked about, as for a new computer.
+    #[serde(default)]
+    pub certificate_question: bool,
+    /// With the test server: the session's questions in its terminal and what the runner
+    /// types for each, as `["Password:", "anything"]` (part of the question's
+    /// text, then the answer). The questions and answers go to the log as `tty:` lines.
+    #[serde(default)]
+    pub answers: Vec<(String, String)>,
 }
 
 /// What the runner launches once: a session's cases, or one case alone.
@@ -128,13 +142,35 @@ pub struct Case {
     /// then a drive added outside the signature).
     #[serde(default)]
     pub sign: Option<String>,
-    pub steps: String,
-    pub pass: String,
+    /// Run against the test server (FreeRDP's Sample server, which the runner starts on
+    /// this machine) instead of the remote computer: for what only our side decides. It
+    /// takes any account, and its certificate is accepted ahead unless
+    /// `certificate_question`.
+    #[serde(default)]
+    pub test_server: bool,
+    /// With the test server: let its certificate be asked about, as for a new computer.
+    #[serde(default)]
+    pub certificate_question: bool,
+    /// With the test server: the session's questions in its terminal and what the runner
+    /// types for each, as `["Password:", "anything"]` (part of the question's
+    /// text, then the answer). The questions and answers go to the log as `tty:` lines.
+    #[serde(default)]
+    pub answers: Vec<(String, String)>,
+    /// What to check, in order, each with the steps to see it when they aren't obvious.
+    pub expect: Vec<Check>,
     /// Decided by the automatic checks alone: no verdict is asked, and the case isn't in
     /// the group guide. The runner waits for its `require_log` lines (up to 2 minutes),
     /// then judges; as a group's last case it closes the session itself.
     #[serde(default)]
     pub auto: bool,
+    /// Cases whose effect this one needs (A26 signs in with what A25 saved). They run
+    /// earlier in the catalogue, and the runner adds them when you pick this one alone.
+    #[serde(default)]
+    pub after: Vec<String>,
+    /// For an automatic launcher case alone: once the connection is signed in, the runner
+    /// kills (SIGKILL) `app` or its `session`, and checks that the other carries on.
+    #[serde(default)]
+    pub kill: Option<String>,
     /// Judged in the runner's terminal rather than the session's test panel: a case that
     /// tests how the session closes (its verdict comes after), or one without a window.
     #[serde(default)]
@@ -155,6 +191,39 @@ pub struct Case {
     /// share of one core, in percent.
     #[serde(default)]
     pub max_cpu: Option<f64>,
+}
+
+/// One thing to check, and the steps that show it (none when they're obvious). In the
+/// catalogue a plain string, or `{ see = "…", do = ["…"] }`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(from = "CheckEntry")]
+pub struct Check {
+    pub see: String,
+    pub steps: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CheckEntry {
+    Plain(String),
+    WithSteps(CheckWithSteps),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CheckWithSteps {
+    see: String,
+    #[serde(rename = "do")]
+    steps: Vec<String>,
+}
+
+impl From<CheckEntry> for Check {
+    fn from(e: CheckEntry) -> Self {
+        match e {
+            CheckEntry::Plain(see) => Check { see, steps: Vec::new() },
+            CheckEntry::WithSteps(c) => Check { see: c.see, steps: c.steps },
+        }
+    }
 }
 
 fn utf16() -> String {
@@ -182,6 +251,8 @@ pub struct Target {
     pub monitors: Vec<u32>,
     /// `vid:pid` of a USB device plugged in here (not a hub), for `{usb_device}`.
     pub usb_device: Option<String>,
+    /// For the test server: its certificate's `sha256:…` fingerprint and its PEM.
+    pub server_certificate: Option<(String, String)>,
 }
 
 impl Target {
@@ -225,8 +296,20 @@ impl Catalogue {
             check("credentials", &case.credentials, &["normal", "wrong-first", "prompt", "none"])?;
             check("build", &case.build, &["debug", "release", "system"])?;
             check("exit", &case.exit, &["zero", "nonzero", "any"])?;
+            if (case.certificate_question || !case.answers.is_empty()) && !case.test_server {
+                return Err(format!("case {}: certificate_question and answers are for the test server only", case.id));
+            }
+            if !case.answers.is_empty() && case.launcher {
+                return Err(format!("case {}: answers are typed in a session's terminal, not the launcher's dialogs", case.id));
+            }
             if let Some(s) = &case.sign {
                 check("sign", s, &["valid", "tampered"])?;
+            }
+            if let Some(k) = &case.kill {
+                check("kill", k, &["app", "session"])?;
+                if !case.launcher || !case.auto || case.session.is_some() || case.no_connect {
+                    return Err(format!("case {}: kill is for an automatic launcher case alone that connects its file", case.id));
+                }
             }
             for v in case.rdp.values() {
                 let ty = v.split_once(':').map(|(t, _)| t);
@@ -235,7 +318,31 @@ impl Catalogue {
                 }
             }
         }
+        // What a case runs after must run before it.
+        let order: Vec<&str> = c.units().iter().flat_map(|u| u.cases.iter().map(|c| c.id.as_str())).collect();
+        let at = |id: &str| order.iter().position(|o| *o == id);
+        for case in &c.cases {
+            for before in &case.after {
+                match (at(before), at(&case.id)) {
+                    (Some(b), Some(a)) if b < a => {}
+                    (Some(_), _) => return Err(format!("case {} runs after {before}, which comes later", case.id)),
+                    _ => return Err(format!("case {}: no case {before} to run after", case.id)),
+                }
+            }
+        }
         Ok(c)
+    }
+
+    /// The chosen cases, with what they run after (see `after`), in no particular order.
+    pub fn with_prerequisites<'a>(&'a self, chosen: impl IntoIterator<Item = &'a Case>) -> std::collections::BTreeSet<&'a str> {
+        let mut out = std::collections::BTreeSet::new();
+        let mut todo: Vec<&Case> = chosen.into_iter().collect();
+        while let Some(case) = todo.pop() {
+            if out.insert(case.id.as_str()) {
+                todo.extend(case.after.iter().filter_map(|id| self.cases.iter().find(|c| &c.id == id)));
+            }
+        }
+        out
     }
 
     /// Copy each session's setup into its members.
@@ -265,9 +372,15 @@ impl Catalogue {
                     || case.credentials != "normal"
                     || case.build != "debug"
                     || case.no_connect
-                    || case.sign.is_some();
+                    || case.sign.is_some()
+                    || case.test_server
+                    || case.certificate_question
+                    || !case.answers.is_empty();
                 if own {
-                    return Err(format!("case {id} is in session {} but sets its own setup (rdp, raw, args, env, encoding, credentials, build, no_connect or sign)", s.id));
+                    return Err(format!(
+                        "case {id} is in session {} but sets its own setup (rdp, raw, args, env, encoding, credentials, build, no_connect, sign, test_server, certificate_question or answers)",
+                        s.id
+                    ));
                 }
                 case.session = Some(s.id.clone());
                 case.rdp = s.rdp.clone();
@@ -278,6 +391,9 @@ impl Catalogue {
                 case.env = s.env.clone();
                 case.credentials = s.credentials.clone();
                 case.build = s.build.clone();
+                case.test_server = s.test_server;
+                case.certificate_question = s.certificate_question;
+                case.answers = s.answers.clone();
                 case.allow_errors.extend(s.allow_errors.iter().cloned());
             }
         }
@@ -316,6 +432,16 @@ impl Case {
     /// account: it connects, imports the case's file, or waits for a connection.
     pub fn needs_remote(&self) -> bool {
         !self.no_connect || !self.before.is_empty() || self.require_log.iter().any(|l| l.contains("connected"))
+    }
+
+    /// Whether it needs the remote computer you name (not the test server).
+    pub fn needs_host(&self) -> bool {
+        self.needs_remote() && !self.test_server
+    }
+
+    /// Whether it needs the test server.
+    pub fn needs_test_server(&self) -> bool {
+        self.needs_remote() && self.test_server
     }
 
     /// Whether it uses the monitors picked for the multi-monitor cases.
@@ -376,7 +502,7 @@ mod tests {
     #[test]
     fn every_case_generates_a_file_that_parses_back() {
         let signer = Some(rdpfile::sign::self_signed("rustytsc live test").unwrap());
-        let target = Target { host: "test-host.example:3390".into(), gateway: Some("gw.example".into()), monitors: vec![0, 1, 2], usb_device: Some("0bda:5856".into()), signer };
+        let target = Target { host: "test-host.example:3390".into(), gateway: Some("gw.example".into()), monitors: vec![0, 1, 2], usb_device: Some("0bda:5856".into()), signer, server_certificate: None };
         let dir = std::env::temp_dir().join(format!("livetest-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let c = catalogue();
@@ -404,36 +530,90 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Steps and checks stay readable: short lines, at least one check. A line starting
+    /// `$ ` is a command to copy, as long as it needs.
+    #[test]
+    fn steps_and_checks_are_short_lines() {
+        for case in &catalogue().cases {
+            assert!(!case.expect.is_empty(), "{}: nothing to check", case.id);
+            assert!(case.expect.len() <= 20, "{}: over 20 checks", case.id);
+            for line in case.expect.iter().flat_map(|c| std::iter::once(&c.see).chain(&c.steps)) {
+                assert!(!line.trim().is_empty(), "{}: an empty line", case.id);
+                assert!(line.starts_with("$ ") || line.chars().count() <= 100, "{}: over 100 characters: {line}", case.id);
+            }
+        }
+    }
+
     #[test]
     fn placeholders_fill_in() {
-        let t = Target { host: "h:1".into(), gateway: None, monitors: vec![2, 0, 1], usb_device: None, signer: None };
+        let t = Target { host: "h:1".into(), gateway: None, monitors: vec![2, 0, 1], usb_device: None, signer: None, server_certificate: None };
         assert_eq!(t.fill("/v:{host} {monitors} {monitors_subset}"), "/v:h:1 2,0,1 2,0");
     }
 
     #[test]
     fn bad_catalogues_are_rejected() {
-        let one = "[[case]]\nid=\"X\"\narea=\"a\"\ntitle=\"t\"\ngroup=\"g\"\nsteps=\"s\"\npass=\"p\"\n";
+        let one = "[[case]]\nid=\"X\"\narea=\"a\"\ntitle=\"t\"\ngroup=\"g\"\nexpect=[\"p\",{see=\"q\",do=[\"s\"]}]\n";
         assert!(Catalogue::parse(one).is_ok());
         assert!(Catalogue::parse(&format!("{one}{one}")).is_err(), "duplicate ids");
         assert!(Catalogue::parse(&one.replace("group=\"g\"\n", "")).is_err(), "a lone case without a group");
         assert!(Catalogue::parse(&format!("{one}{}", one.replace("\"X\"", "\"Y\""))).is_err(), "duplicate groups");
-        assert!(Catalogue::parse(&one.replace("steps", "build=\"fast\"\nsteps")).is_err());
-        assert!(Catalogue::parse(&one.replace("steps", "rdp={k=\"x:1\"}\nsteps")).is_err());
-        assert!(Catalogue::parse(&one.replace("steps", "colour=\"red\"\nsteps")).is_err(), "unknown field");
+        assert!(Catalogue::parse(&one.replace("expect", "build=\"fast\"\nexpect")).is_err());
+        assert!(Catalogue::parse(&one.replace("expect", "rdp={k=\"x:1\"}\nexpect")).is_err());
+        assert!(Catalogue::parse(&one.replace("expect", "colour=\"red\"\nexpect")).is_err(), "unknown field");
+        assert!(Catalogue::parse(&one.replace("do=", "steps=")).is_err(), "a check's unknown field");
         let member = one.replace("group=\"g\"\n", "");
         let session = "[[session]]\nid=\"s\"\ntitle=\"t\"\ncases=[\"X\"]\nargs=[\"/w:1\"]\n";
         assert!(Catalogue::parse(&format!("{session}{member}")).is_ok());
         assert!(Catalogue::parse(&format!("{session}{one}")).is_err(), "member with its own group");
         assert!(Catalogue::parse(&format!("{}{member}", session.replace("\"X\"", "\"Y\""))).is_err(), "unknown member");
-        assert!(Catalogue::parse(&format!("{session}{}", member.replace("steps", "args=[\"/h:1\"]\nsteps"))).is_err(), "member with its own setup");
+        assert!(Catalogue::parse(&format!("{session}{}", member.replace("expect", "args=[\"/h:1\"]\nexpect"))).is_err(), "member with its own setup");
         assert!(Catalogue::parse(&format!("{session}{}{member}", session.replace("id=\"s\"", "id=\"s2\""))).is_err(), "member twice");
         assert!(Catalogue::parse(&format!("{session}{member}{}", one.replace("\"X\"", "\"Y\"").replace("\"g\"", "\"s\""))).is_err(), "a group named like a session");
     }
 
     #[test]
+    fn the_test_server_and_its_answers() {
+        let one = "[[case]]\nid=\"X\"\narea=\"a\"\ntitle=\"t\"\ngroup=\"g\"\nexpect=[\"p\"]\n";
+        let with = |extra: &str| one.replace("expect", &format!("{extra}\nexpect"));
+        let answers = "answers=[[\"Password:\", \"x\"]]";
+        let c = Catalogue::parse(&with(&format!("test_server=true\n{answers}"))).unwrap();
+        let case = &c.cases[0];
+        assert!(case.needs_test_server() && !case.needs_host());
+        assert_eq!(case.answers, [("Password:".to_string(), "x".to_string())]);
+        assert!(Catalogue::parse(one).unwrap().cases[0].needs_host());
+        // Typing answers or skipping the certificate is for the test server only, and
+        // answers go to a session's terminal, not the launcher's dialogs.
+        assert!(Catalogue::parse(&with(answers)).is_err());
+        assert!(Catalogue::parse(&with("certificate_question=true")).is_err());
+        assert!(Catalogue::parse(&with(&format!("test_server=true\nlauncher=true\n{answers}"))).is_err());
+        // The runner kills a part only in an automatic launcher case that connects.
+        assert!(Catalogue::parse(&with("launcher=true\nauto=true\nkill=\"app\"")).is_ok());
+        assert!(Catalogue::parse(&with("launcher=true\nauto=true\nkill=\"server\"")).is_err());
+        assert!(Catalogue::parse(&with("launcher=true\nkill=\"session\"")).is_err(), "not automatic");
+        assert!(Catalogue::parse(&with("auto=true\nkill=\"session\"")).is_err(), "not the launcher");
+        // A session's members take it from the session, and set none of their own.
+        let member = one.replace("group=\"g\"\n", "");
+        let session = format!("[[session]]\nid=\"s\"\ntitle=\"t\"\ncases=[\"X\"]\ntest_server=true\n{answers}\n");
+        let c = Catalogue::parse(&format!("{session}{member}")).unwrap();
+        assert!(c.cases[0].test_server && c.cases[0].answers.len() == 1);
+        assert!(Catalogue::parse(&format!("{session}{}", member.replace("expect", "test_server=true\nexpect"))).is_err());
+    }
+
+    #[test]
+    fn prerequisites_run_first_and_are_added() {
+        let case = |id: &str, after: &str| format!("[[case]]\nid=\"{id}\"\narea=\"a\"\ntitle=\"t\"\ngroup=\"{id}\"\nafter=[{after}]\nexpect=[\"p\"]\n");
+        let text = format!("{}{}{}", case("A", ""), case("B", "\"A\""), case("C", "\"B\""));
+        let c = Catalogue::parse(&text).unwrap();
+        let picked = c.with_prerequisites(c.cases.iter().filter(|x| x.id == "C"));
+        assert_eq!(picked.into_iter().collect::<Vec<_>>(), ["A", "B", "C"]);
+        assert!(Catalogue::parse(&format!("{}{}", case("B", "\"A\""), case("A", ""))).is_err(), "after a later case");
+        assert!(Catalogue::parse(&case("B", "\"Z\"")).is_err(), "after no case");
+    }
+
+    #[test]
     fn sessions_share_their_setup_and_run_in_order() {
-        let case = |id: &str| format!("[[case]]\nid=\"{id}\"\narea=\"a\"\ntitle=\"t\"\nsteps=\"s\"\npass=\"p\"\n");
-        let alone = case("Y").replace("steps", "group=\"why\"\nsteps");
+        let case = |id: &str| format!("[[case]]\nid=\"{id}\"\narea=\"a\"\ntitle=\"t\"\nexpect=[\"p\",{{see=\"q\",do=[\"s\"]}}]\n");
+        let alone = case("Y").replace("expect", "group=\"why\"\nexpect");
         let text = format!("[[session]]\nid=\"s\"\ntitle=\"t\"\ncases=[\"Z\",\"X\"]\nargs=[\"/w:1\"]\nallow_errors=[\"e\"]\n{}{alone}{}", case("X"), case("Z"));
         let c = Catalogue::parse(&text).unwrap();
         let units = c.units();
@@ -482,14 +662,16 @@ mod tests {
             assert!(line.contains(&format!("`{}`", u.id)), "group {} should be {:?}, the guide has {line:?}", n + 1, u.id);
             let end = guide[at..].find("\n## ").map_or(guide.len(), |e| at + e);
             let section = &guide[at..end];
-            // Every group lists its cases that need you, and not the automatic ones, which
-            // ask nothing of you.
+            // Every group lists its cases that need you, by their titles, and not the
+            // automatic ones, which ask nothing of you.
             for case in &u.cases {
                 let listed = section.contains(&format!("**{}**", case.id));
                 if case.auto {
                     assert!(!listed, "group {} ({}) lists automatic case {}", n + 1, u.id, case.id);
                 } else {
                     assert!(listed, "group {} ({}) doesn't list case {}", n + 1, u.id, case.id);
+                    let line = format!("**{}** {}", case.id, case.title);
+                    assert!(section.contains(&line), "group {} ({}): {} should read {line:?}", n + 1, u.id, case.id);
                 }
             }
             if !u.shared && u.cases[0].auto {

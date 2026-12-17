@@ -154,6 +154,11 @@ pub fn toggle_fullscreen_of(widget: &gtk::Widget) -> bool {
     window_of(widget).map(|w| WidgetExt::activate_action(&w, "win.fullscreen", None)).is_some()
 }
 
+/// Whether `w` is a session window of ours.
+pub fn is_session_window(w: &gtk::Window) -> bool {
+    w.widget_name() == WINDOW_NAME
+}
+
 /// The session window `widget` is in, if any.
 pub fn window_of(widget: &gtk::Widget) -> Option<adw::ApplicationWindow> {
     widget.root()?.downcast::<adw::ApplicationWindow>().ok().filter(|w| w.widget_name() == WINDOW_NAME)

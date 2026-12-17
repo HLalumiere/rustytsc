@@ -1,5 +1,5 @@
 //! The live test runner's panel (`crates/livetest`, `docs/LIVE-TEST-GROUPS.md`): the
-//! current case's steps and pass criteria, its automatic checks, and the buttons that
+//! current case's checks with their steps, its automatic checks, and the buttons that
 //! answer the runner, on a subsurface in a corner of the main window. That way the case
 //! can be followed and judged without leaving a fullscreen session.
 //!
@@ -56,8 +56,7 @@ fn place(corner: Corner, window: (u32, u32), panel: (u32, u32)) -> (i32, i32) {
 /// The case being shown.
 struct Content {
     heading: String,
-    steps: String,
-    pass: String,
+    expect: Vec<(String, Vec<String>)>,
     button: String,
     checks: Option<Vec<(bool, String)>>,
     /// Clicked; waiting for the runner's next message.
@@ -154,13 +153,12 @@ impl App {
     /// A message from the runner.
     pub(super) fn test_message(&mut self, m: ToSession) {
         match m {
-            ToSession::Case { id, title, steps, pass, progress, button } => {
+            ToSession::Case { id, title, progress, button, expect } => {
                 let heading = [id, title, progress].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
                 let clean = |s: &str| crate::prompt::clean(s, false);
                 self.test.content = Some(Content {
                     heading: clean(&heading),
-                    steps: clean(&steps),
-                    pass: clean(&pass),
+                    expect: expect.iter().map(|(see, steps)| (clean(see), steps.iter().map(|s| clean(s)).collect())).collect(),
                     button: clean(&button),
                     checks: None,
                     waiting: false,
@@ -428,8 +426,7 @@ fn look(t: &TestPanel) -> Option<PanelLook<'_>> {
     let c = t.content.as_ref()?;
     Some(PanelLook {
         heading: &c.heading,
-        steps: &c.steps,
-        pass: &c.pass,
+        expect: &c.expect,
         button: &c.button,
         checks: c.checks.as_deref(),
         waiting: c.waiting,
