@@ -153,7 +153,8 @@ pub enum TouchKind {
 /// Where a detached session goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Detach {
-    /// Full screen on these monitors (the app's monitor indexes, as the session lists them).
+    /// Full screen on these monitors (the app's monitor indexes, as the session lists
+    /// them); none: where the session would go full screen by itself.
     Fullscreen { monitors: Vec<u32> },
     /// Its own window.
     Window,
@@ -674,8 +675,8 @@ impl Message for ToSession {
                 0 => Detach::Window,
                 1 => {
                     let n = r.count(4)?;
-                    if n == 0 || n > 64 {
-                        return bad("full screen needs 1 to 64 monitors");
+                    if n > 64 {
+                        return bad("full screen on more than 64 monitors");
                     }
                     Detach::Fullscreen { monitors: (0..n).map(|_| r.u32()).collect::<Result<_, _>>()? }
                 }
@@ -940,6 +941,7 @@ mod tests {
             ToSession::ClipData { mime: "text/plain".into(), data: b"hello".to_vec(), more: true },
             ToSession::Detach(Detach::Window),
             ToSession::Detach(Detach::Fullscreen { monitors: vec![0, 1] }),
+            ToSession::Detach(Detach::Fullscreen { monitors: vec![] }),
             ToSession::Attach,
             ToSession::SmartSizing(true),
             ToSession::Stats(false),
