@@ -44,9 +44,15 @@ pub struct Mapping {
 unsafe impl Send for Mapping {}
 
 impl Mapping {
-    /// Map `len` bytes of `fd`, writable or not. Refuses a file smaller than `len`, so a
-    /// peer can't make reads past its end fault.
+    /// Map `len` bytes of `fd`, writable or not. Refuses a file smaller than `len`, or
+    /// one not sealed against shrinking (only memfds can be), so a peer can't make reads
+    /// past its end fault (SIGBUS), now or by truncating it later.
     pub fn new(fd: BorrowedFd<'_>, len: usize, writable: bool) -> io::Result<Mapping> {
+        // SAFETY: a plain query on a descriptor we borrow.
+        let seals = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GET_SEALS) };
+        if seals < 0 || seals & libc::F_SEAL_SHRINK == 0 {
+            return Err(io::Error::other("buffer not sealed against shrinking"));
+        }
         if len == 0 || size(fd)? < len {
             return Err(io::Error::other("buffer smaller than announced"));
         }
@@ -101,5 +107,17 @@ mod tests {
         let mut m = Mapping::new(fd.as_fd(), 4096, true).unwrap();
         m.as_mut_slice()[4095] = 1;
         assert_eq!(Mapping::new(fd.as_fd(), 4096, false).unwrap().as_slice()[4095], 1);
+    }
+
+    /// A buffer its sender could still shrink is refused (issue #12).
+    #[test]
+    fn an_unsealed_buffer_is_refused() {
+        let name = std::ffi::CString::new("t").unwrap();
+        // SAFETY: plain calls; the descriptor is owned at once.
+        let fd = unsafe { OwnedFd::from_raw_fd(libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC)) };
+        assert_eq!(unsafe { libc::ftruncate(fd.as_raw_fd(), 4096) }, 0);
+        assert!(Mapping::new(fd.as_fd(), 4096, false).is_err(), "unsealed memfd");
+        let file = std::fs::File::open("/proc/self/exe").unwrap();
+        assert!(Mapping::new(file.as_fd(), 16, false).is_err(), "not a memfd");
     }
 }
