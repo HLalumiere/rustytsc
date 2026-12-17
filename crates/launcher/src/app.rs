@@ -923,6 +923,8 @@ impl Launcher {
 
     /// As [`show_error`](Self::show_error); without `back_to`, over `over` if it shows.
     fn show_error_over(&self, message: &str, log: Option<PathBuf>, back_to: Option<&Weak<Dialog>>, over: Option<gtk::Window>) {
+        // Its first line in the log too, which otherwise wouldn't show the user saw one.
+        eprintln!("error shown: {}", message.lines().next().unwrap_or_default());
         let back = back_to.and_then(Weak::upgrade);
         if let Some(d) = &back {
             d.window().present();
