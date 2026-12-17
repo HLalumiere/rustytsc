@@ -37,7 +37,7 @@ Early development, version **0.71.7** (about 80 % of the whole project by the 20
 | **M3: Acceleration** | GPU graphics pipeline, H.264 color conversion and decoding on the GPU, frame pacing, relative mouse | ✅ Done. Left: zero-copy H.264 and relative mouse, on bare metal |
 | **M4: Redirection** | Audio playback and microphone, rich clipboard and file copy, drives, printers, smart cards, USB, cameras, touch and pen | 🚧 Left: smart cards, serial ports, touch and pen, a native PipeWire output, location from GeoClue |
 | **M5: Enterprise** | RD Gateway, Kerberos/KDC proxy, Entra ID (AAD) sign-in, RemoteApp, signed `.rdp` files, libsecret credential storage, auto-reconnect | 🚧 Left: RD Gateway (built, untested), Kerberos against a real KDC and the KDC proxy, smart card logon, Entra ID, transparency for RemoteApp's layered popups |
-| **M6: App and packaging** | GTK4 connection dialog with mstsc's tabs, Save As `.rdp`, connections directory and manager, sessions in tabs, Flatpak, deb/rpm, CI | 🚧 Left: questions shown over the manager, system shortcuts in the app's windows, asking before closing the manager with tabs open, the app's preferences, tab thumbnails, relative mouse in a tab, live cases for the app or a session crashing; then CI, Flatpak, deb and rpm |
+| **M6: App and packaging** | GTK4 connection dialog with mstsc's tabs, Save As `.rdp`, connections directory and manager, sessions in tabs, Flatpak, deb/rpm, CI | 🚧 Left: asking before closing the manager with tabs open, the app's preferences, tab thumbnails, relative mouse in a tab, live cases for the app or a session crashing; then CI, Flatpak, deb and rpm |
 
 Details: [docs/PLAN.md](docs/PLAN.md) (design), [docs/STATUS.md](docs/STATUS.md) (where it stands and what is left; finished work in [docs/archive](docs/archive)), and [docs/LIVE-TESTS.md](docs/LIVE-TESTS.md) (the live test suite, with results in [docs/live-results](docs/live-results)).
 
@@ -82,7 +82,7 @@ Everything here was tested live against a Windows 11 host on WSLg, unless it say
 - **Classic text cursors** (Windows' I-beam made of inverted pixels) show as a solid black I-beam with a white edge, visible on any background, where FreeRDP draws a dotted line.
 - **One design for every desktop:** WSLg's quirks are worked around only where they can't be the same everywhere (the app id it matches, RemoteApp cursor scaling and menus, the window shadow), recognised by its Wayland socket; the rest (dropping hidden popups, hiding the pointer with one transparent pixel, waiting for the screens to settle) is what every desktop gets.
 - Built, but needs a bare-metal check (WSLg can't do these):
-  - **Shortcut capture** (`keyboardhook`: Alt+Tab and the Windows key go to the remote session);
+  - **Shortcut capture** (`keyboardhook`: Alt+Tab and the Windows key go to the remote session, in full screen and, with `keyboardhook:i:1`, in the app's tabs and windows);
   - **Relative mouse mode** (Ctrl+Alt+M) for games and 3D programs.
 
 ### Connection and security
@@ -143,7 +143,7 @@ Tested live on WSLg with Notepad.
 - **`.rdp` files:** reads and writes standard files (UTF-16 or UTF-8) and keeps settings it doesn't know.
 - **Every setting in one catalog** (`rdpfile::catalog`): each `.rdp` key mstsc and FreeRDP read, with its default, page, label and switch, plus `rustytsc ...` keys for what `.rdp` files have no key for: proxy, TLS versions and security level, Kerberos, keyboard layout and type, GFX codecs, frames in flight, timeouts and keepalive, the gateway's transports, the client name, and the session's own options. A file from elsewhere can't set the ones that could weaken security or touch local files (a proxy, accepted certificates, protocols, Kerberos files, logs): they're dropped, as are its redirections unless you allow them. A test keeps the catalog complete against FreeRDP's own parser and checks each default against FreeRDP's.
 - **mstsc-compatible command line** (see below).
-- **Live test suite:** `bash tests/live/run.sh` runs 120 cases against a real host in 60 groups, one connection each and named after what they test ([docs/LIVE-TEST-GROUPS.md](docs/LIVE-TEST-GROUPS.md) walks through them). Cases that need you show in a panel inside the session window, with Done and verdict buttons; 44 are judged automatically from the log. It skips, with the reason, what the machine can't do, and commits the results without host or account details.
+- **Live test suite:** `bash tests/live/run.sh` runs 121 cases against a real host in 61 groups, one connection each and named after what they test ([docs/LIVE-TEST-GROUPS.md](docs/LIVE-TEST-GROUPS.md) walks through them). Cases that need you show in a panel inside the session window, with Done and verdict buttons; 44 are judged automatically from the log. It skips, with the reason, what the machine can't do, and commits the results without host or account details.
 
 ## Features: to do
 
@@ -161,7 +161,7 @@ Tested live on WSLg with Notepad.
 - **RD Gateway:** HTTP, WebSocket and RPC, with its own credentials. The `/g:` switch exists but isn't tested yet.
 - **Sign-in:** Kerberos KDC proxy, smart card logon and Entra ID (AAD).
 - **RemoteApp:** transparency for layered popups (see above).
-- **The app:** questions (sign-in, certificates) shown over the manager; system shortcuts captured in its windows; asking before closing the manager with tabs open; its own preferences; tab thumbnails; relative mouse in a tab. Tabs and windows of the app get their picture through a GPU read-back; handing it over on the GPU instead (dmabuf) needs bare metal (WSLg's GPU driver takes no dmabuf). See docs/PLAN.md, "The app".
+- **The app:** asking before closing the manager with tabs open; its own preferences; tab thumbnails; relative mouse in a tab. Tabs and windows of the app get their picture through a GPU read-back; handing it over on the GPU instead (dmabuf) needs bare metal (WSLg's GPU driver takes no dmabuf). See docs/PLAN.md, "The app".
 - **CI and packaging:** build, tests, clippy and `cargo audit` on every push first, then Flatpak, deb and rpm packages.
 
 ### Not possible on Linux

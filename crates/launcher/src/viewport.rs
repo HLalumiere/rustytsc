@@ -164,6 +164,21 @@ struct Inner {
     on_scaling: RefCell<Option<ScalingFn>>,
     /// Pastes of the remote clipboard waiting for the session's data, oldest first.
     clip_waits: RefCell<Vec<ClipWait>>,
+    /// The compositor's shortcuts go to the session while we have focus (`keyboardhook:i:1`).
+    capture: Cell<bool>,
+    /// The area has keyboard focus.
+    focused: Cell<bool>,
+    /// The window whose shortcuts we hold, to give them back.
+    inhibited: RefCell<Option<gdk::Toplevel>>,
+}
+
+impl Drop for Inner {
+    /// The shortcuts held for this session go back to the compositor.
+    fn drop(&mut self) {
+        if let Some(t) = self.inhibited.get_mut().take() {
+            t.restore_system_shortcuts();
+        }
+    }
 }
 
 /// A hosted session's picture and input.
@@ -228,6 +243,9 @@ impl Viewport {
             scaling: Cell::new(Scaling::Resize),
             on_scaling: RefCell::new(None),
             clip_waits: RefCell::new(Vec::new()),
+            capture: Cell::new(false),
+            focused: Cell::new(false),
+            inhibited: RefCell::new(None),
         });
         let v = Viewport { inner };
         if std::env::var_os("RUSTYTSC_TAB_STATS").is_some_and(|s| s == "1") {
@@ -589,12 +607,14 @@ impl Viewport {
             }
             ToApp::Attached => {
                 inner.detached.set(false);
+                self.update_shortcuts();
                 // A new pool comes once the session knows the tab's size.
                 inner.sent_size.set((0, 0));
                 self.send_size();
             }
             ToApp::Detached => {
                 inner.detached.set(true);
+                self.update_shortcuts();
                 // The statistics and the test panel stay with the session's own window.
                 inner.test_panel.borrow_mut().take();
                 if inner.panel.borrow_mut().take().is_some() {
@@ -635,6 +655,10 @@ impl Viewport {
                 if let Some(f) = inner.on_monitor.borrow().as_ref() {
                     f(index, count);
                 }
+            }
+            ToApp::Shortcuts(on) => {
+                inner.capture.set(on);
+                self.update_shortcuts();
             }
             ToApp::ClipOffer { mimes } => crate::clipboard::remote_offer(self, mimes),
             ToApp::ClipRequest { mime } => crate::clipboard::read_for(self, mime),
@@ -789,6 +813,28 @@ impl Viewport {
         }
     }
 
+    /// Hold the compositor's shortcuts for the session while the area has keyboard focus
+    /// and the session asked for them ([`ToApp::Shortcuts`]); give them back otherwise.
+    /// The compositor may refuse, or let the user take them back.
+    fn update_shortcuts(&self) {
+        let inner = &self.inner;
+        let want = inner.capture.get() && !inner.detached.get() && inner.focused.get();
+        let toplevel = want.then(|| inner.area.native().and_then(|n| n.surface())).flatten().and_then(|s| s.downcast::<gdk::Toplevel>().ok());
+        let held = inner.inhibited.borrow().clone();
+        if held == toplevel {
+            return;
+        }
+        if let Some(t) = held {
+            t.restore_system_shortcuts();
+            eprintln!("tab: shortcuts given back");
+        }
+        if let Some(t) = &toplevel {
+            t.inhibit_system_shortcuts(None::<&gdk::Event>);
+            eprintln!("tab: shortcuts asked for the remote computer (held now: {})", t.is_shortcuts_inhibited());
+        }
+        *inner.inhibited.borrow_mut() = toplevel;
+    }
+
     /// Input goes to the session. The handlers hold the viewport weakly: its area owns
     /// them, and a strong hold would keep a closed tab's viewport (and its shared
     /// buffers) alive for good.
@@ -829,12 +875,16 @@ impl Viewport {
         focus.connect_enter(move |_| {
             if let Some(me) = me.upgrade() {
                 me.send(&ToSession::Focus { focused: true, keys: Vec::new() });
+                me.inner.focused.set(true);
+                me.update_shortcuts();
             }
         });
         let me = self.downgrade();
         focus.connect_leave(move |_| {
             if let Some(me) = me.upgrade() {
                 me.send(&ToSession::Focus { focused: false, keys: Vec::new() });
+                me.inner.focused.set(false);
+                me.update_shortcuts();
             }
         });
         area.add_controller(focus);

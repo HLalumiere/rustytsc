@@ -71,6 +71,11 @@ impl App {
     /// Where Windows key combinations go (`keyboardhook`).
     pub fn set_keyboard_hook(&mut self, mode: KeyboardHook) {
         self.shortcuts.mode = mode;
+        // Shown by the app: it holds them for us in its windows (never full screen
+        // there: that is ours).
+        if self.hosted.is_some() {
+            self.host_send(hostproto::ToApp::Shortcuts(wanted(mode, false)));
+        }
     }
 
     /// Capture or release the compositor's shortcuts after focus or fullscreen changes.

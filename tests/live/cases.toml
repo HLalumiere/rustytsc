@@ -1407,3 +1407,19 @@ env = { XDG_DATA_HOME = "local/livetest/directory-data" }
 steps = "The runner imports this case's file (always ask for credentials) into the throwaway directory and starts rustytsc --manager. Double-click U18: its tab opens, and the credentials dialog (and the certificate dialog, if it comes first) shows inside the manager window, over the tab, not as a window of its own. Type your password: the desktop shows in the tab. Close the tab with the ✕ at the end of its buttons. Right-click U18 › Connect in Own Window: a window like the manager's opens, and the credentials dialog shows inside it. Click Cancel: the window closes and nothing else opens (no error). Right-click U18 › Connect in Own Window again, type your password: the desktop shows in the window. Close the window, then the manager."
 pass = "Each question shows inside the window that shows its connection: the manager for a tab, the session's window for a window of its own; Cancel ends that connection quietly."
 require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: asks for credentials", "session 1: connected"]
+
+[[case]]
+id = "U19"
+area = "launcher"
+title = "Shortcuts to the remote in a tab and a window like the manager's (keyboardhook 1)"
+group = "tab-shortcuts"
+requires = ["launcher", "shortcut-inhibit"]
+launcher = true
+no_connect = true
+rdp = { "keyboardhook" = "i:1" }
+before = ["--import={file}"]
+args = ["--manager"]
+env = { XDG_DATA_HOME = "local/livetest/directory-data" }
+steps = "The runner imports this case's file (Windows key combinations go to the remote, also in a window) into the throwaway directory and starts rustytsc --manager. Double-click U19 (answer the certificate and credentials dialogs if they come; your desktop may ask once whether to let rustytsc take its shortcuts: allow it). Click in the remote desktop, then press Alt+Tab and the Windows key: the remote's task switcher and Start menu, not your desktop's. Click the manager's search field and press Alt+Tab: your own windows switch. Click the remote desktop again and move it to its own window (the tab bar's first button): Alt+Tab and the Windows key reach the remote there too. Close the window, then the manager."
+pass = "With the remote desktop focused, in a tab or a window like the manager's, Alt+Tab and the Windows key reach the remote; with the manager's own fields focused they stay local."
+require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: connected", "tab: shortcuts asked for the remote computer"]

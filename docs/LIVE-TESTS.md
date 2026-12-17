@@ -4,7 +4,7 @@ A repeatable full live test of everything rustytsc supports, against a real Wind
 1. asks once for the **host and your credentials**, if a chosen case connects (the launcher's own cases, such as the share buttons, don't);
 2. probes what this machine can do;
 3. asks which monitors to use, if a chosen case uses them;
-4. runs the catalogue's 120 cases in **60 groups**, one connection each, named after what they test: a group is a shared session's cases, or a case alone ([LIVE-TEST-GROUPS.md](LIVE-TEST-GROUPS.md) walks through them in order);
+4. runs the catalogue's 121 cases in **61 groups**, one connection each, named after what they test: a group is a shared session's cases, or a case alone ([LIVE-TEST-GROUPS.md](LIVE-TEST-GROUPS.md) walks through them in order);
 5. writes each group's `.rdp` file from scratch and connects once for the whole group.
 
 For each case it shows what to do and what counts as a pass, checks the session log automatically where it can, and asks you to approve each case. Cases that can't work here are marked **skipped, with the reason**, without launching anything. At the end Claude reads the results and reports, then files issues for failures if you want.
@@ -297,6 +297,7 @@ Every U case starts `rustytsc` (the launcher) with `--session-binary` and `--ses
 | U16 monitors in a window | `rustytsc --connect=U16`, windowed with `use multimon` on your chosen monitors, imported into a throwaway `XDG_DATA_HOME` | Look at the title; ☰ › Next and Previous Monitor, Ctrl+Alt+PgDn and PgUp; click on another monitor; ☰ › Statistics, Ctrl+Alt+F12, ☰ › Statistics; resize; ☰ › Full Screen, Ctrl+Alt+Enter; ☰ › Move to Tab, the tab bar's Next and Previous remote monitor; Move to Own Window; close | One window showing one remote monitor, the title says which; menu and keys switch it, the pointer lands right; the statistics panel shows over the picture, its check follows, and it stays through full screen; full screen covers all monitors as before and comes back to the window; the monitor shown takes the window's or tab's size, sharp, and full screen gives the monitors their own sizes back; the tab bar's buttons switch monitors and its title says which | monitors2 |
 | U17 the clipboard in a tab and a window | `rustytsc --manager` with the case's file imported (`--allow=clipboard`) into a throwaway `XDG_DATA_HOME` | Copy locally, paste in the tab's remote Notepad; copy there, paste locally and in the manager's search field; a remote picture to a local app; the same in a window like the manager's; copy in the session's own full screen, paste locally after coming back | Text goes both ways in the tab and the window, the manager's own fields take the remote copy, a picture comes if tried, and full screen and back keep it working | |
 | U18 questions over the connection's window | `rustytsc --manager` with the case's file (`prompt for credentials:i:1`) imported into a throwaway `XDG_DATA_HOME` | Connect in a tab; close it; Connect in Own Window, Cancel the question; again, sign in; close | The credentials (and certificate) questions show inside the manager for a tab and inside the session's window for a window; Cancel closes that window without an error | |
+| U19 shortcuts in a tab and a window | `rustytsc --manager` with the case's file (`keyboardhook:i:1`) imported into a throwaway `XDG_DATA_HOME` | Alt+Tab and the Windows key with the tab focused, then with the manager's search field focused, then in a window like the manager's | They reach the remote while its desktop has focus, in the tab and the window, and stay local from the manager's own fields | shortcut-inhibit |
 
 ### S. Settings in the file (`rustytsc` keys)
 The session's own options and FreeRDP settings with no `.rdp` key are `rustytsc ...` keys (docs/PLAN.md, "The app", 2.2). A file you wrote applies them all; an untrusted one loses those that could weaken security or touch local files (a proxy, protocols, TLS, Kerberos, accepted certificates, logging), while the rest (the renderer, the statistics overlay, codecs) still apply.
@@ -307,7 +308,7 @@ The session's own options and FreeRDP settings with no `.rdp` key are `rustytsc 
 | S2 untrusted file | the same, plus a SOCKS proxy to 127.0.0.1:9 and TLS and NLA off | | Connects directly; the renderer applies, the debug logging doesn't | `signed in`; never `rendering with EGL/GLES` or `stats: ` (auto) | |
 
 ## Procedure for Claude ("full live test")
-1. Check usage. A full run is long: 120 cases in 60 groups, more than an hour of your time (G5 alone is 10 minutes). Offer a subset (`--area`, `--only`) if the run won't fit.
+1. Check usage. A full run is long: 121 cases in 61 groups, more than an hour of your time (G5 alone is 10 minutes). Offer a subset (`--area`, `--only`) if the run won't fit.
 2. Build:
    - `scripts/cargo.sh build -p rustytsc-session -p rustytsc` (the launcher, for the U cases) and `--release -p rustytsc-session` (D5);
    - the system build if it applies (`CARGO_TARGET_DIR=~/.cache/rustytsc/target-system scripts/cargo.sh build -p rustytsc-session --features system`, for H4);

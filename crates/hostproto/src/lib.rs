@@ -27,7 +27,7 @@ pub mod shm;
 pub const OPTION: &str = "--host-fd";
 
 /// The protocol version, sent in [`ToApp::Hello`]; the app refuses another.
-pub const VERSION: u16 = 4;
+pub const VERSION: u16 = 5;
 
 /// The largest message (header excluded): a 512 × 512 cursor, or a clipboard chunk.
 pub const MAX_MESSAGE: usize = 4 * 1024 * 1024;
@@ -151,6 +151,10 @@ pub enum ToApp {
     Monitor { index: u32, count: u32, width: u32, height: u32 },
     /// How the desktop fits the view (sent on attaching and when it changes).
     Scaling(Scaling),
+    /// Whether the compositor's own shortcuts (Alt+Tab, Super, ...) go to the remote
+    /// computer while the view has keyboard focus (`keyboardhook:i:1`); sent after
+    /// [`ToApp::Hello`]. Off unless sent.
+    Shortcuts(bool),
 }
 
 /// How the remote desktop fits the app's view.
@@ -508,6 +512,10 @@ impl Message for ToApp {
                 w.str(mime);
                 18
             }
+            ToApp::Shortcuts(on) => {
+                w.bool(*on);
+                20
+            }
         };
         (tag, w.buf, fds)
     }
@@ -593,6 +601,7 @@ impl Message for ToApp {
                 check_image(width, height, &pixels)?;
                 ToApp::TestPanel { x, y, width, height, pixels }
             }
+            20 => ToApp::Shortcuts(r.bool()?),
             _ => return bad(format!("unknown message {tag}")),
         };
         r.end()?;
@@ -1166,6 +1175,7 @@ mod tests {
         assert!(matches!(round_app(ToApp::ClipData { mime: "a".into(), data: vec![1, 2], more: false }), ToApp::ClipData { data, more: false, .. } if data == [1, 2]));
         assert!(matches!(round_app(ToApp::ClipFailed { mime: "b".into() }), ToApp::ClipFailed { mime } if mime == "b"));
         assert!(matches!(round_app(ToApp::ClipRequest { mime: "c".into() }), ToApp::ClipRequest { mime } if mime == "c"));
+        assert!(matches!(round_app(ToApp::Shortcuts(true)), ToApp::Shortcuts(true)));
         assert!(matches!(round_app(ToApp::Title("x".into())), ToApp::Title(t) if t == "x"));
         assert!(matches!(round_app(ToApp::WantRelativePointer(true)), ToApp::WantRelativePointer(true)));
         assert!(matches!(round_app(ToApp::Detached), ToApp::Detached));
