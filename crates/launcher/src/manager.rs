@@ -333,6 +333,10 @@ impl Manager {
                     for name in ["win.tab-next-monitor", "win.tab-previous-monitor"] {
                         m.win.action_set_enabled(name, several);
                     }
+                    // The tab bar makes this menu when first opened, after the window's
+                    // popups were hooked: on WSL its window stayed on screen once closed.
+                    let win = m.win.clone();
+                    glib::idle_add_local_once(move || crate::wslg::hook_popovers(win.upcast_ref()));
                 }
             });
             self.tabs.connect_n_pages_notify(move |_| {
