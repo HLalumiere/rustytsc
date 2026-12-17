@@ -124,8 +124,8 @@ impl App {
             .ok();
     }
 
-    /// Shown by the app: the view's size changed; the monitor shown follows it once
-    /// things settle (when the app asks to resize, and not spanning).
+    /// Shown by the app: the view's size changed; the monitor shown follows it (the app
+    /// settled the size already; when the app asks to resize, and not spanning).
     pub(super) fn follow_view_size(&mut self) {
         if !self.host_resizes() || self.session.is_none() || self.plan.as_ref().is_none_or(|p| p.is_span()) {
             return;
@@ -135,7 +135,7 @@ impl App {
         }
         self.hotplug_timer = self
             .loop_handle
-            .insert_source(Timer::from_duration(SETTLE), |_, _, app: &mut App| {
+            .insert_source(Timer::from_duration(Duration::ZERO), |_, _, app: &mut App| {
                 app.hotplug_timer = None;
                 app.relayout();
                 TimeoutAction::Drop

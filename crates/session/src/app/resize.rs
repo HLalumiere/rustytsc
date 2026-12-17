@@ -44,6 +44,12 @@ impl App {
     /// Ask for a `want` desktop once things settle (unless it is the size already, or
     /// asked for).
     pub(super) fn follow_size(&mut self, want: (u32, u32)) {
+        self.follow_size_after(want, SETTLE);
+    }
+
+    /// As [`follow_size`](Self::follow_size), after `settle` of quiet (the app's view
+    /// settles its size itself: none then).
+    pub(super) fn follow_size_after(&mut self, want: (u32, u32), settle: Duration) {
         if !self.dynamic_resolution || self.session.is_none() {
             return;
         }
@@ -59,7 +65,7 @@ impl App {
         }
         self.resize_timer = self
             .loop_handle
-            .insert_source(Timer::from_duration(SETTLE), move |_, _, app: &mut App| {
+            .insert_source(Timer::from_duration(settle), move |_, _, app: &mut App| {
                 app.resize_timer = None;
                 if let Some(s) = &app.session {
                     s.resize_desktop(want.0, want.1);

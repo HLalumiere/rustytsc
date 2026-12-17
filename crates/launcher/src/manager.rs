@@ -319,6 +319,16 @@ impl Manager {
         // Tabs: a session each. Closing one disconnects it; with none left, the details
         // come back.
         let tab_bar = adw::TabBar::builder().view(&self.tabs).autohide(false).build();
+        // Its tabs have no close button of their own: the one at the end of the buttons
+        // closes the tab shown (CSS: libadwaita has no setting for it).
+        tab_bar.add_css_class("session-tabs");
+        let css = gtk::CssProvider::new();
+        css.load_from_string(
+            "tabbar.session-tabs tab button.tab-close-button { min-width: 0; min-height: 0; margin: 0; padding: 0; border: none; opacity: 0; -gtk-icon-size: 0; }",
+        );
+        if let Some(d) = gtk::gdk::Display::default() {
+            gtk::style_context_add_provider_for_display(&d, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+        }
         let tabs_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
         tabs_box.append(&tab_bar);
         tabs_box.append(&self.tabs);
@@ -1072,7 +1082,7 @@ impl Manager {
         scaling.add_css_class("flat");
         crate::wslg::hook_popovers(scaling.upcast_ref());
         row.append(&scaling);
-        row.append(&button("network-offline-symbolic", "Disconnect", "win.tab-close"));
+        row.append(&button("window-close-symbolic", "Close the tab (disconnects)", "win.tab-close"));
         row
     }
 

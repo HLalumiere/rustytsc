@@ -587,6 +587,9 @@ impl Viewport {
             let Some(inner) = weak.upgrade() else { return };
             let scale = a.native().and_then(|n| n.surface()).map_or(a.scale_factor() as f64, |s| s.scale());
             inner.size.set((w.max(0) as u32, h.max(0) as u32, scale));
+            // The picture we have, stretched to the new size, until the session's comes
+            // (it gets the size once the resizing stops).
+            a.queue_render();
             if let Some(t) = inner.size_timer.borrow_mut().take() {
                 t.remove();
             }

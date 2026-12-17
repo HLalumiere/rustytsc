@@ -466,7 +466,8 @@ impl App {
                 if self.plan.is_some() {
                     self.follow_view_size();
                 } else if self.dynamic_resolution && self.host_resizes() {
-                    self.follow_size(super::resize::even((width, height)));
+                    // The app settled the size already.
+                    self.follow_size_after(super::resize::even((width, height)), Duration::ZERO);
                 }
                 self.host_present();
             }
@@ -664,7 +665,7 @@ impl App {
         } else {
             self.dynamic_resolution = s == Scaling::Resize;
             if let (true, Some(size)) = (self.dynamic_resolution && self.shown_by_app(), size) {
-                self.follow_size(super::resize::even(size));
+                self.follow_size_after(super::resize::even(size), Duration::ZERO);
             }
         }
         self.host_present();
