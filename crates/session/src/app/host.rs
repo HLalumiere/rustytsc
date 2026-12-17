@@ -325,6 +325,28 @@ impl App {
         }
     }
 
+    /// Send the test runner's panel to the app at `at` (device pixels; `None` hides it).
+    pub(super) fn host_test_panel(&self, img: Option<(&crate::ui::Image, (u32, u32))>) {
+        let Some(h) = self.hosted.as_ref().filter(|h| !h.detached) else { return };
+        let m = match img {
+            Some((i, (x, y))) => ToApp::TestPanel { x, y, width: i.width, height: i.height, pixels: i.pixels.clone() },
+            None => ToApp::TestPanel { x: 0, y: 0, width: 0, height: 0, pixels: Vec::new() },
+        };
+        if let Err(e) = h.chan.send(&m) {
+            eprintln!("host: {e}");
+        }
+    }
+
+    /// The plain arrow over our own controls in the app's view (the test panel); the
+    /// remote's cursor comes back with [`App::host_cursor`].
+    pub(super) fn host_cursor_default(&mut self) {
+        let Some(h) = self.hosted.as_mut().filter(|h| !h.detached) else { return };
+        h.cursor = Some(CursorShape::Default);
+        if let Err(e) = h.chan.send(&ToApp::CursorNamed("default".into())) {
+            eprintln!("host: {e}");
+        }
+    }
+
     /// The app shows our desktop (we have no window of our own for it).
     pub fn shown_by_app(&self) -> bool {
         self.hosted.as_ref().is_some_and(|h| !h.detached)
@@ -412,6 +434,7 @@ impl App {
         self.rel.focus = None;
         self.shortcuts.focus = None;
         self.drop_test_panel();
+        self.test_panel_detached();
         self.drop_notice();
         self.extras.clear();
         self.win = None;
@@ -467,6 +490,7 @@ impl App {
                     h.scale = scale;
                 }
                 self.host_resize((width, height));
+                self.update_test_panel();
                 // With several monitors, the one shown follows the view.
                 if self.plan.is_some() {
                     self.follow_view_size();
@@ -489,6 +513,9 @@ impl App {
                 self.key(code, None, pressed, false);
             }
             ToSession::Pointer { x, y } => {
+                if self.test_app_pointer(x, y) {
+                    return;
+                }
                 let Some(tab) = self.hosted.as_ref().and_then(|h| h.size) else { return };
                 let view = self.host_view();
                 let place = fit((view.width.max(0) as u32, view.height.max(0) as u32), tab, self.host_scaling() == Some(Scaling::Fit));
@@ -499,6 +526,9 @@ impl App {
                 self.send(InputEvent::MouseMove { x, y });
             }
             ToSession::Button { button: code, pressed } => {
+                if self.test_app_button(code, pressed) {
+                    return;
+                }
                 let (Some(b), Some(h)) = (button(code), self.hosted.as_ref()) else { return };
                 let (x, y) = h.at;
                 self.send(InputEvent::MouseButton { button: b, down: pressed, x, y });
@@ -861,6 +891,10 @@ impl App {
 
     /// The remote pointer shape changed: tell the app.
     pub(super) fn host_cursor(&mut self) {
+        // Over the test panel, the arrow stays.
+        if self.test_over() {
+            return;
+        }
         let Some(h) = self.hosted.as_mut().filter(|h| !h.detached) else { return };
         if h.cursor.as_ref().is_some_and(|c| same_cursor(c, &self.cursor)) {
             return;

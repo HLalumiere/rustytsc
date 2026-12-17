@@ -27,7 +27,7 @@ pub mod shm;
 pub const OPTION: &str = "--host-fd";
 
 /// The protocol version, sent in [`ToApp::Hello`]; the app refuses another.
-pub const VERSION: u16 = 3;
+pub const VERSION: u16 = 4;
 
 /// The largest message (header excluded): a 512 × 512 cursor, or a clipboard chunk.
 pub const MAX_MESSAGE: usize = 4 * 1024 * 1024;
@@ -122,6 +122,10 @@ pub enum ToApp {
     /// The statistics overlay as its own image (ARGB8888, premultiplied), shown 1:1 at
     /// `x`, `y` (device pixels from the view's top left); empty to hide it.
     Overlay { x: u32, y: u32, width: u32, height: u32, pixels: Vec<u8> },
+    /// The live test runner's panel, as [`ToApp::Overlay`] but a layer of its own above
+    /// the statistics; empty to hide it. Clicks on it still come as pointer events: the
+    /// session keeps them from the remote.
+    TestPanel { x: u32, y: u32, width: u32, height: u32, pixels: Vec<u8> },
     /// The remote clipboard changed: what it offers, as MIME types.
     ClipOffer { mimes: Vec<String> },
     /// Data the app asked for with [`ToSession::ClipRequest`], in chunks (`more` until the last).
@@ -458,6 +462,13 @@ impl Message for ToApp {
                 w.bytes(pixels);
                 7
             }
+            ToApp::TestPanel { x, y, width, height, pixels } => {
+                for v in [*x, *y, *width, *height] {
+                    w.u32(v);
+                }
+                w.bytes(pixels);
+                19
+            }
             ToApp::ClipOffer { mimes } => {
                 w.strs(mimes);
                 8
@@ -576,6 +587,12 @@ impl Message for ToApp {
             }
             17 => ToApp::Scaling(Scaling::from_code(r.u8()?)?),
             18 => ToApp::ClipRequest { mime: r.str()? },
+            19 => {
+                let (x, y, width, height) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
+                let pixels = r.bytes()?;
+                check_image(width, height, &pixels)?;
+                ToApp::TestPanel { x, y, width, height, pixels }
+            }
             _ => return bad(format!("unknown message {tag}")),
         };
         r.end()?;
@@ -1160,6 +1177,8 @@ mod tests {
             ToApp::Monitor { index: 1, count: 3, width: 1920, height: 1080 }
         ));
         assert!(matches!(round_app(ToApp::Overlay { x: 12, y: 12, width: 0, height: 0, pixels: Vec::new() }), ToApp::Overlay { width: 0, .. }));
+        let px = vec![9u8; 2 * 2 * 4];
+        assert!(matches!(round_app(ToApp::TestPanel { x: 3, y: 4, width: 2, height: 2, pixels: px.clone() }), ToApp::TestPanel { x: 3, y: 4, width: 2, pixels, .. } if pixels == px));
     }
 
     #[test]

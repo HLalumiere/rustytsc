@@ -81,12 +81,34 @@ impl Drop for Surface {
     }
 }
 
+/// Where the app shows the panel for us: device pixels of its view, and the image's
+/// scale (device pixels per logical one).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Shown {
+    at: (u32, u32),
+    size: (u32, u32),
+    scale: u32,
+}
+
+impl Shown {
+    fn contains(&self, x: f64, y: f64) -> bool {
+        let (l, t) = (f64::from(self.at.0), f64::from(self.at.1));
+        x >= l && y >= t && x < l + f64::from(self.size.0) && y < t + f64::from(self.size.1)
+    }
+}
+
 /// The panel's state. Inert (nothing shown, no replies) unless the runner started us.
 #[derive(Default)]
 pub struct TestPanel {
     out: Option<std::fs::File>,
     content: Option<Content>,
     surface: Option<Surface>,
+    /// Shown by the app (no window of our own for the desktop).
+    shown: Option<Shown>,
+    /// The app's pointer is over the panel.
+    inside: bool,
+    /// A click began on the panel (shown by the app): its release comes here too.
+    captured: bool,
     corner: Corner,
     buttons: Vec<ui::PanelRect>,
     hover: Option<PanelButton>,
@@ -175,10 +197,33 @@ impl App {
         self.test.surface = None;
     }
 
-    /// Show, move or remove the panel to match its content, corner and the main window.
-    /// Called on every runner message and window configure.
+    /// The app's pointer is over the panel.
+    pub(super) fn test_over(&self) -> bool {
+        self.test.inside
+    }
+
+    /// The session moves to a window of its own: the app drops the panel it showed.
+    pub(super) fn test_panel_detached(&mut self) {
+        self.test.shown = None;
+        self.test_left_app();
+    }
+
+    /// Show, move or remove the panel to match its content, corner and the main window
+    /// (or the app's view, when the app shows us). Called on every runner message,
+    /// window configure and view size.
     pub(super) fn update_test_panel(&mut self) {
         let want = self.test.content.is_some() && self.test.corner != Corner::Hidden;
+        if self.shown_by_app() {
+            self.test.surface = None;
+            if want {
+                self.draw_test_panel();
+            } else if self.test.shown.take().is_some() {
+                self.host_test_panel(None);
+                self.test_left_app();
+            }
+            return;
+        }
+        self.test.shown = None;
         let Some(win) = self.win.as_ref().filter(|w| w.configured) else {
             self.test.surface = None;
             return;
@@ -202,20 +247,15 @@ impl App {
         self.draw_test_panel();
     }
 
-    /// Draw the panel and put it in its corner.
+    /// Draw the panel and put it in its corner: on our subsurface, or sent to the app.
     fn draw_test_panel(&mut self) {
+        if self.shown_by_app() {
+            self.draw_test_panel_for_app();
+            return;
+        }
         let Some(win) = self.win.as_ref() else { return };
         let (scale, size) = (win.scale, win.size);
-        let Some(c) = self.test.content.as_ref() else { return };
-        let look = PanelLook {
-            heading: &c.heading,
-            steps: &c.steps,
-            pass: &c.pass,
-            button: &c.button,
-            checks: c.checks.as_deref(),
-            waiting: c.waiting,
-            hover: self.test.hover,
-        };
+        let Some(look) = look(&self.test) else { return };
         let Some((img, rects)) = ui::test_panel(&look, scale) else { return };
         self.test.buttons = rects;
         let s = (img.width / ui::PANEL_WIDTH).max(1);
@@ -240,62 +280,169 @@ impl App {
         }
     }
 
+    /// The app shows us: the panel goes to it, drawn at the view's scale (whole
+    /// multiples, as on our own surface) and placed in the view's corner.
+    fn draw_test_panel_for_app(&mut self) {
+        let Some(((vw, vh), scale, _)) = self.host_shown() else { return };
+        let Some(look) = look(&self.test) else { return };
+        let Some((img, rects)) = ui::test_panel(&look, scale) else { return };
+        self.test.buttons = rects;
+        let s = (img.width / ui::PANEL_WIDTH).max(1);
+        let (x, y) = place(self.test.corner, (vw / s, vh / s), (ui::PANEL_WIDTH, img.height / s));
+        let at = (x.max(0) as u32 * s, y.max(0) as u32 * s);
+        self.test.shown = Some(Shown { at, size: (img.width, img.height), scale: s });
+        self.host_test_panel(Some((&img, at)));
+    }
+
     /// True if `e` is for the panel's surface; the panel then handles it.
     pub(super) fn test_pointer(&mut self, e: &PointerEvent) -> bool {
         let Some(surf) = self.test.surface.as_ref() else { return false };
         if e.surface != surf.surface {
             return false;
         }
-        let waiting = self.test.content.as_ref().is_none_or(|c| c.waiting);
-        let hit = if waiting { None } else { ui::panel_hit(&self.test.buttons, e.position.0, e.position.1) };
-        let mut redraw = false;
-        let mut action = None;
+        let (x, y) = e.position;
         match e.kind {
             PointerEventKind::Enter { .. } => {
                 if let Some(p) = &self.pointer {
                     let _ = p.set_cursor(&self.conn, CursorIcon::Default);
                 }
+                self.test_input(Input::Move(x, y));
+            }
+            PointerEventKind::Leave { .. } => self.test_input(Input::Leave),
+            PointerEventKind::Motion { .. } => self.test_input(Input::Move(x, y)),
+            PointerEventKind::Press { button: BTN_LEFT, .. } => {
+                self.test_input(Input::Move(x, y));
+                self.test_input(Input::Press);
+            }
+            PointerEventKind::Release { button: BTN_LEFT, .. } => {
+                self.test_input(Input::Move(x, y));
+                self.test_input(Input::Release);
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// The pointer at `x`, `y` of the app's view (device pixels): true if the panel
+    /// takes it (over it, or a click on it not yet released), else it goes to the remote.
+    pub(super) fn test_app_pointer(&mut self, x: f64, y: f64) -> bool {
+        let Some(s) = self.test.shown else { return false };
+        let over = s.contains(x, y);
+        let was = std::mem::replace(&mut self.test.inside, over);
+        if over && !was {
+            self.host_cursor_default();
+        }
+        if over || self.test.captured {
+            let k = f64::from(s.scale);
+            self.test_input(Input::Move((x - f64::from(s.at.0)) / k, (y - f64::from(s.at.1)) / k));
+            if !over && was {
+                self.host_cursor();
+            }
+            return true;
+        }
+        if was {
+            self.test_input(Input::Leave);
+            self.host_cursor();
+        }
+        false
+    }
+
+    /// A button from the app's view: true if the panel takes it. Presses over the panel
+    /// stay here; a release goes where its press went.
+    pub(super) fn test_app_button(&mut self, code: u32, pressed: bool) -> bool {
+        const LEFT: u32 = 0x110;
+        if pressed && self.test.inside {
+            if code == LEFT {
+                self.test.captured = true;
+                self.test_input(Input::Press);
+            }
+            return true;
+        }
+        if !pressed && code == LEFT && self.test.captured {
+            self.test.captured = false;
+            self.test_input(Input::Release);
+            if !self.test.inside {
+                self.test_input(Input::Leave);
+            }
+            return true;
+        }
+        false
+    }
+
+    /// The pointer is at our window or the app's view no longer (leaving it for our own
+    /// window, or the panel hidden): forget hover and clicks.
+    pub(super) fn test_left_app(&mut self) {
+        let was = std::mem::take(&mut self.test.inside);
+        self.test.captured = false;
+        self.test.hover = None;
+        self.test.pressed = None;
+        if was {
+            self.host_cursor();
+        }
+    }
+
+    /// Hover, press and release on the panel, at panel coordinates (logical pixels);
+    /// a release on the button pressed answers the runner.
+    fn test_input(&mut self, i: Input) {
+        let waiting = self.test.content.as_ref().is_none_or(|c| c.waiting);
+        let mut redraw = false;
+        match i {
+            Input::Move(x, y) => {
+                let hit = if waiting { None } else { ui::panel_hit(&self.test.buttons, x, y) };
                 redraw = self.test.hover != hit;
                 self.test.hover = hit;
             }
-            PointerEventKind::Leave { .. } => {
+            Input::Leave => {
                 redraw = self.test.hover.is_some();
                 self.test.hover = None;
                 self.test.pressed = None;
             }
-            PointerEventKind::Motion { .. } => {
-                redraw = self.test.hover != hit;
-                self.test.hover = hit;
-            }
-            PointerEventKind::Press { button: BTN_LEFT, .. } => self.test.pressed = hit,
-            PointerEventKind::Release { button: BTN_LEFT, .. } => {
-                if self.test.pressed.is_some() && self.test.pressed == hit {
-                    action = hit;
+            Input::Press => self.test.pressed = self.test.hover,
+            Input::Release => {
+                let action = self.test.pressed.take().filter(|p| Some(*p) == self.test.hover);
+                if let Some(b) = action {
+                    let m = match b {
+                        PanelButton::Done => ToRunner::Done,
+                        PanelButton::Pass => ToRunner::Verdict('p'),
+                        PanelButton::Fail => ToRunner::Verdict('f'),
+                        PanelButton::Skip => ToRunner::Verdict('s'),
+                        PanelButton::Retry => ToRunner::Verdict('r'),
+                    };
+                    self.test.reply(m);
+                    if let Some(c) = self.test.content.as_mut() {
+                        c.waiting = true;
+                    }
+                    self.test.hover = None;
+                    redraw = true;
                 }
-                self.test.pressed = None;
             }
-            _ => {}
-        }
-        if let Some(b) = action {
-            let m = match b {
-                PanelButton::Done => ToRunner::Done,
-                PanelButton::Pass => ToRunner::Verdict('p'),
-                PanelButton::Fail => ToRunner::Verdict('f'),
-                PanelButton::Skip => ToRunner::Verdict('s'),
-                PanelButton::Retry => ToRunner::Verdict('r'),
-            };
-            self.test.reply(m);
-            if let Some(c) = self.test.content.as_mut() {
-                c.waiting = true;
-            }
-            self.test.hover = None;
-            redraw = true;
         }
         if redraw {
             self.draw_test_panel();
         }
-        true
     }
+}
+
+/// What the panel shows, if it has a case.
+fn look(t: &TestPanel) -> Option<PanelLook<'_>> {
+    let c = t.content.as_ref()?;
+    Some(PanelLook {
+        heading: &c.heading,
+        steps: &c.steps,
+        pass: &c.pass,
+        button: &c.button,
+        checks: c.checks.as_deref(),
+        waiting: c.waiting,
+        hover: t.hover,
+    })
+}
+
+/// Pointer input for the panel, from our surface or the app's view.
+enum Input {
+    Move(f64, f64),
+    Leave,
+    Press,
+    Release,
 }
 
 #[cfg(test)]
@@ -310,5 +457,16 @@ mod tests {
         assert_eq!(place(Corner::BottomRight, (300, 100), (460, 200)), (0, 0));
         assert_eq!(Corner::TopRight.next().next().next(), Corner::TopRight);
         assert_eq!(Corner::BottomRight.next(), Corner::Hidden);
+    }
+
+    /// The panel shown by the app covers its own rectangle, edges in, far edges out.
+    #[test]
+    fn shown_panel_hits() {
+        let s = Shown { at: (100, 20), size: (920, 400), scale: 2 };
+        assert!(s.contains(100.0, 20.0));
+        assert!(s.contains(1019.5, 419.0));
+        assert!(!s.contains(1020.0, 100.0));
+        assert!(!s.contains(99.9, 100.0));
+        assert!(!s.contains(500.0, 420.0));
     }
 }
