@@ -1377,3 +1377,17 @@ steps = "The runner imports this case's file into the throwaway directory with t
 pass = "Text copied locally pastes on the remote, and text copied on the remote pastes locally and in the manager's own fields, in a tab and in a window like the manager's, and still after full screen; a picture goes from the remote to a local app, if tried."
 require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: connected"]
 
+[[session]]
+id = "classic-drawing"
+title = "Classic drawing, without the graphics pipeline"
+cases = ["D9"]
+args = ["/w:1600", "/h:900", "--set=rustytsc graphics pipeline:i:0"]
+
+[[case]]
+id = "D9"
+area = "graphics"
+title = "Classic drawing, without the graphics pipeline"
+steps = "Use the desktop: open the Start menu, Notepad and a folder; type, scroll, drag a window. Resize the session's window and wait for the remote desktop to take the new size; use it again."
+pass = "Everything is drawn correctly before and after the resize: no garbage, no missing or stale regions (classic bitmaps, planar among them, whose decoder now grows with the pictures)."
+forbid_log = ["graphics: GPU pipeline", "decompress_planar failed"]
+

@@ -188,6 +188,7 @@ You can stop and resume (`run.sh --resume`), or run chosen cases again (`run.sh 
 | D6 frame pacing | D2 setup | Minimise for 5 s, restore | Catches up at once; overlay Frames near 0 | | gpu |
 | D7 hidden cursor | D2 setup | Stay idle until YouTube hides its UI | Cursor vanishes, no black square | | |
 | D8 zero-copy | D2 setup | | Overlay Decode shows zero-copy; no copy-back in the profile (issue #2) | | bare-metal, not built yet |
+| D9 classic drawing | 1600×900 window, `--set=rustytsc graphics pipeline:i:0` | Use the desktop; resize the window and use it again | Correct before and after the resize (classic bitmaps; the planar decoder grows with the pictures) | no `graphics: GPU pipeline`, no `decompress_planar failed` | |
 
 ### E. Input
 | Id | Setup | You do | Pass when | Auto | Requires |

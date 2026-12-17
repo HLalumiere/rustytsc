@@ -263,3 +263,8 @@ Setup: `rustytsc --connect=U16` with the case's file (windowed, `use multimon`, 
 ## 58. `tab-clipboard`: the clipboard in a tab and a window like the manager's
 Setup: `rustytsc --manager` with the case's file imported with the clipboard allowed (`--import=… --allow=clipboard`) into a throwaway directory (`XDG_DATA_HOME=local/livetest/directory-data`).
 1. **U17** Double-click U17: its tab. Copy a line locally (`wl-copy 'from here'`, or a Windows app on WSLg); Ctrl+V in remote Notepad: it appears. Copy a remote line; paste it locally (`wl-paste`, or a local app): it comes; Ctrl+V in the manager's search field: it comes too; clear it. A part of a picture copied in remote Paint pastes in a local app that takes images, if you have one. Move to its own window: both directions again. Ctrl+Alt+Enter, copy a remote line, Ctrl+Alt+Enter back, paste locally: it comes. Close the window and the manager. ✔ Text both ways in the tab and the window, the manager's fields take the remote copy, a picture if tried, and still after full screen.
+
+## 59. `classic-drawing`: classic drawing, without the graphics pipeline
+Setup: 1600×900 window, `--set=rustytsc graphics pipeline:i:0`. Automatic: no `graphics: GPU pipeline` and no `decompress_planar failed` in the log.
+1. **D9** Start menu, Notepad, a folder; type, scroll, drag a window. Resize the window, wait for the remote desktop to follow, use it again. ✔ Drawn correctly before and after the resize.
+

@@ -19,6 +19,7 @@ mod ffi_util;
 mod handler;
 mod location;
 mod session;
+mod planar;
 mod pointer;
 mod rail;
 mod settings;
