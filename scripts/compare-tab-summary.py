@@ -54,7 +54,8 @@ def read(path):
         elif line.startswith("cpu: "):
             m = re.match(r"cpu: (\S+) pid (\d+) (\d+) ms", line)
             if m:
-                cpu[(m[1], m[2])] = int(m[3])
+                key = (m[1], m[2])
+                cpu[key] = max(cpu.get(key, 0), int(m[3]))
         elif line.startswith("wall: "):
             wall = int(line.split()[1])
         elif line.startswith("note: "):

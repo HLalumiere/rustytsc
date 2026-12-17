@@ -25,8 +25,8 @@ out=local/compare
 mkdir -p "$out"
 stamp=$(date +%Y-%m-%d_%H%M%S)
 
-# CPU seconds of `pid` and its children, written to $2 every 2 s while it runs (the
-# last line counts: a process's time is gone once it has exited).
+# CPU time of `pid` and its children, added to $2 every 2 s while it runs (the summary
+# takes each process's highest: a child's time is gone once it has exited).
 sample_cpu() {
     local pid=$1 dest=$2 tick
     tick=$(getconf CLK_TCK)
@@ -39,7 +39,7 @@ sample_cpu() {
                 set -- ${rest#*) }
                 echo "cpu: $comm pid $p $(( (${12} + ${13}) * 1000 / tick )) ms"
             done
-        } >"$dest.tmp" && mv "$dest.tmp" "$dest"
+        } >>"$dest"
         sleep 2
     done
 }
@@ -61,12 +61,13 @@ read -rp "Enter to connect: " _
 start=$(date +%s)
 "$session" "$file" --trust-file --debug=stats >"$log1" 2>&1 &
 pid=$!
+: >"$log1.cpu"
 sample_cpu "$pid" "$log1.cpu" &
 wait "$pid"
 echo "Session ended (exit $?)."
 echo "wall: $(( $(date +%s) - start )) s" >>"$log1"
 sleep 2
-cat "$log1.cpu" >>"$log1" 2>/dev/null
+cat "$log1.cpu" >>"$log1" 2>/dev/null && rm -f "$log1.cpu"
 read -rp "How did it feel? One line, kept in the log (Enter to skip): " note
 [ -n "$note" ] && echo "note: $note" >>"$log1"
 
@@ -93,12 +94,13 @@ read -rp "Enter to start the manager: " _
 start=$(date +%s)
 XDG_DATA_HOME=$PWD/$data RUSTYTSC_TAB_STATS=1 "$launcher" --new-instance --session-binary="$PWD/$wrapper" --session-output=inherit --manager >>"$log2" 2>&1 &
 pid=$!
+: >"$log2.cpu"
 sample_cpu "$pid" "$log2.cpu" &
 wait "$pid"
 echo "Manager closed (exit $?)."
 echo "wall: $(( $(date +%s) - start )) s" >>"$log2"
 sleep 2
-cat "$log2.cpu" >>"$log2" 2>/dev/null
+cat "$log2.cpu" >>"$log2" 2>/dev/null && rm -f "$log2.cpu"
 read -rp "How did it feel? One line, kept in the log (Enter to skip): " note
 [ -n "$note" ] && echo "note: $note" >>"$log2"
 
