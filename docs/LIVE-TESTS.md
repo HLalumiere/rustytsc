@@ -4,7 +4,7 @@ A repeatable full live test of everything rustytsc supports, against a real Wind
 1. asks once for the **host and your credentials**, if a chosen case connects (the launcher's own cases, such as the share buttons, don't);
 2. probes what this machine can do;
 3. asks which monitors to use, if a chosen case uses them;
-4. runs the catalogue's 106 cases in **47 groups**, one connection each, named after what they test: a group is a shared session's cases, or a case alone ([LIVE-TEST-GROUPS.md](LIVE-TEST-GROUPS.md) walks through them in order);
+4. runs the catalogue's 119 cases in **59 groups**, one connection each, named after what they test: a group is a shared session's cases, or a case alone ([LIVE-TEST-GROUPS.md](LIVE-TEST-GROUPS.md) walks through them in order);
 5. writes each group's `.rdp` file from scratch and connects once for the whole group.
 
 For each case it shows what to do and what counts as a pass, checks the session log automatically where it can, and asks you to approve each case. Cases that can't work here are marked **skipped, with the reason**, without launching anything. At the end Claude reads the results and reports, then files issues for failures if you want.
@@ -306,7 +306,7 @@ The session's own options and FreeRDP settings with no `.rdp` key are `rustytsc 
 | S2 untrusted file | the same, plus a SOCKS proxy to 127.0.0.1:9 and TLS and NLA off | | Connects directly; the renderer applies, the debug logging doesn't | `signed in`; never `rendering with EGL/GLES` or `stats: ` (auto) | |
 
 ## Procedure for Claude ("full live test")
-1. Check usage. A full run is long: 106 cases in 47 groups, more than an hour of your time (G5 alone is 10 minutes). Offer a subset (`--area`, `--only`) if the run won't fit.
+1. Check usage. A full run is long: 119 cases in 59 groups, more than an hour of your time (G5 alone is 10 minutes). Offer a subset (`--area`, `--only`) if the run won't fit.
 2. Build:
    - `scripts/cargo.sh build -p rustytsc-session -p rustytsc` (the launcher, for the U cases) and `--release -p rustytsc-session` (D5);
    - the system build if it applies (`CARGO_TARGET_DIR=~/.cache/rustytsc/target-system scripts/cargo.sh build -p rustytsc-session --features system`, for H4);

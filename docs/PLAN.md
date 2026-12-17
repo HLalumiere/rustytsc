@@ -115,87 +115,10 @@ rustytsc  (one per user session; GApplication, unique D-Bus name)
 - **If a session dies,** only its tab changes: "The session ended unexpectedly", with Show Log and Reconnect.
 
 ### 2. Every connection option
-
-#### 2.1 One settings catalog, the source of truth
-A new module `rdpfile::catalog` (pure Rust, unit-tested) with one entry per setting:
-
-- id; `.rdp` key and type (`s`/`i`/`b`); mstsc's default; allowed values or range
-- mstsc command-line switch, if any (`/f`, `/w:`, `/span` ...); GNU option, if any (`--tcp-only` ...)
-- page and group in the editor; label; one-line help; "advanced" flag
-- **trust class:** how an untrusted file may use it (applied, restricted to the consent answer, or dropped). Replaces the scattered rules in `trust.rs`.
-- **inheritable** or per-connection (`full address` and the name are never inherited)
-- widget hint: switch, choice, number, text, size, monitor picker, device list, folder list, file
-
-The dialog, the editor, the session's command-line parser, `--check` and the docs are all driven by this one table. The current `launcher::model` is replaced by it.
-
-#### 2.2 What goes in it
-1. **Every `.rdp` key mstsc and FreeRDP know.** These are the 99 keys in `rdpfile::keys::KNOWN_KEYS`, plus those FreeRDP's own parser reads that we don't list yet: `connect to console`, `disable ctrl+alt+del`, `enablesuperpan`, `superpanaccelerationfactor`, `enableworkspacereconnect`, `remoteapplicationguid`, `rdgiskdcproxy`, `disableclipboardredirection`, `disableprinterredirection`, plus the Azure Virtual Desktop keys, which get a page of their own or are listed as not supported, each decided.
-2. **Every session option with no `.rdp` key** gets a namespaced key, `rustytsc <name>:t:value`, which mstsc ignores and rdpfile round-trips. These are: renderer, decoder, audio backend, audio latency, TCP only, statistics on start, location, accepted certificate fingerprints, window title, debug topics, log level, filter and file.
-3. **FreeRDP settings with no `.rdp` key that users need,** each typed and validated, also as `rustytsc ...` keys. Candidates, to be confirmed against FreeRDP 3.33's settings list in step P1:
-   - proxy (HTTP or SOCKS, with its own credentials)
-   - gateway transport (HTTP, RPC, WebSocket, automatic)
-   - TLS minimum version and security level
-   - Kerberos realm, KDC and armor
-   - keyboard layout, type, subtype and function keys; Unicode input mode
-   - client name; time zone redirection
-   - UDP and multitransport
-   - GFX codec toggles (AVC444, AVC420, Progressive, RemoteFX, small cache)
-   - frame acknowledge depth
-   - connect, gateway and reconnect timeouts; reconnect interval
-
-   **FreeRDP's raw `/option` lines stay forbidden** (rdpfile already strips them). Every option is a typed catalog entry, so trust rules apply to it.
-4. A unit test keeps the table complete. It fails if a key in `KNOWN_KEYS`, in FreeRDP's `file.c` key list or in the session's `cli.rs` has no catalog entry and no recorded reason for leaving it out.
-
-#### 2.3 Easy to configure
-- **Pages:** General, Display, Local Resources, Experience, Advanced (as mstsc), plus Gateway, RemoteApp, Security and sign-in, Devices, Network, Performance and codecs, and Diagnostics. Advanced entries are hidden behind a "Show advanced settings" switch.
-- **Search across every setting** (by label, help text, `.rdp` key or switch), using libadwaita's preferences search.
-- **Every row shows** its help text, the `.rdp` key and command-line switch on hover, a mark when it differs from the default (or from the group above), and a reset button.
-- **Real pickers instead of text:**
-  - monitors (the session's `/l` layout drawn as rectangles, for `selectedmonitors`);
-  - drives (folders and "drives I connect later");
-  - USB devices, cameras, audio input and output, smartcard readers and serial ports.
-
-  They are filled by a new `rustytsc-session --list-devices=json`, so libusb, V4L2 and PulseAudio stay out of the GTK process.
-- **"Show as .rdp"** opens a read-only view of the effective file, with where each line comes from.
-- **The command line:** both binaries take every mstsc switch. `--set "key:t:value"` (already there) reaches any catalog key. The session's usage text and the docs' option table are generated from the catalog.
+Done (P1): one settings catalog as the source of truth (2.1), what goes in it (2.2), and how the dialog makes it easy (2.3). The design as approved is in [archive/PLAN-APP-P1-P3.md](archive/PLAN-APP-P1-P3.md).
 
 ### 3. The encrypted connections directory
-
-#### 3.1 File format
-One file, `$XDG_DATA_HOME/rustytsc/connections.rtd`, written atomically with mode 0600. The last 5 versions are kept as `connections.rtd.1` ... `.5`.
-
-```
-magic "RTSCDIR\0" | format version u16 | directory id (16 random bytes)
-key slots (1..n), each: type | parameters | wrapped data key (AES-256-GCM, own nonce)
-   type 1 keyring:  the wrapping key is 32 random bytes kept in the Secret Service
-   type 2 password: the wrapping key is Argon2id(password, salt, m=64 MiB, t=3, p=1)
-body: nonce | AES-256-GCM(data key, plaintext, AAD = the whole header)
-```
-
-- **One random 256-bit data key** encrypts the body. Each slot wraps that same key (as LUKS does), so adding or removing the password, or moving to another keyring, rewrites only the header.
-- **The header is authenticated** as additional data, so a tampered slot or version fails to open instead of silently degrading.
-- **The plaintext** is JSON (serde), versioned: a tree of nodes `{id (UUID), parent, order, kind: group|connection, name, icon, colour, notes, settings: {catalog id: value}, credentials: {server, gateway}}`. A setting missing from a node is inherited. Credentials are `{user, domain, password}` or "inherit". The root node holds the directory's defaults.
-- **Opening** tries the keyring slot first, then asks for the password. A wrong password, a truncated or tampered file, or an unknown version shows an error and never panics. The previous good version stays on disk.
-- **Saving** checks that the file hasn't changed on disk since it was read (hash). If it has, rustytsc offers to reload, keep its own version, or save a copy. This also covers a directory kept in a synced folder.
-
-#### 3.2 Keys, the keyring, and memory
-- **The keyring item** is a libsecret entry with schema `io.github.hlalumiere.rustytsc.directory` and the directory id as its attribute. It reuses `keyring.rs`'s run-time loading of libsecret.
-- **With no Secret Service** (no keyring daemon), creating a directory requires a password slot, and rustytsc says why.
-- **Decrypted data lives only in the app process,** in `Zeroizing` buffers. An optional auto-lock after N idle minutes applies only when a password slot exists (with the keyring alone, locking would be cosmetic).
-- **Handing over to a session:**
-  - the effective settings, without the password, go in the 0600 runtime `.rdp` file, as now;
-  - credentials go over the prompt socket as a new `promptproto` message, `Provide{credentials}`, before the connection starts (wiped buffers as now);
-  - nothing secret goes on the command line or in the environment.
-
-  If the server rejects them, the credentials question comes back to the app, and "Remember me" there saves into the directory.
-- **Directory connections are trusted,** because the user wrote them. Importing an untrusted `.rdp` file shows the consent dialog once, at import, and the answer is applied to what gets stored.
-- **Export** writes the directory, or a group, as a new `.rtd` with a password slot only. **Import** reads `.rtd`, `.rdp` and folders of `.rdp` files. Any connection can be saved as a plain `.rdp` file (without its password).
-- **Command line:** `rustytsc --connect "Group/Subgroup/Name"` connects a directory entry (in the manager if it is open), and `--list` prints the tree, without secrets.
-
-#### 3.3 Inheritance
-- **The effective value** of a setting is found by walking up the tree: the connection, then its groups, then the directory root, then mstsc's default from the catalog. Credentials resolve the same way, separately for the server and the gateway.
-- **The editor shows** each row as "from Production / EU: rdgw.example.com" in grey, or as its own value with a reset button. Moving a connection to another group changes what it inherits, and rustytsc says so after a drag and drop.
-- **Resolution is a pure function** (node path → map of settings), heavily unit-tested.
+Done (P3): the file format (3.1), keys, the keyring and memory (3.2), and inheritance (3.3). The design as approved is in [archive/PLAN-APP-P1-P3.md](archive/PLAN-APP-P1-P3.md).
 
 ### 4. The manager and the plain dialog
 
@@ -293,7 +216,7 @@ Cheapest layer first. Every live finding becomes a unit test, a recorded replay 
 6. **Performance gate for tabs:** the statistics overlay gains the host path (copy or zero-copy, frames sent, presented and dropped, time from frame to present). On bare metal at 1440p, a tab must keep the same frame rate as the session's own window and add at most one frame of latency on the dmabuf path. WSLg numbers are recorded, not gated.
 
 ### 8. Risks
-- **WSLg** probably has no dmabuf path, so WSLg uses shared memory. It is correct but costs a read-back per damaged rectangle; measured in P5.
+- **WSLg** uses shared memory. It is correct but costs a read-back per damaged rectangle; measured in P5 (2026-12-17: 60 frames a second at 1080p, 33 to 50 at 2560x1360). Checked 2026-12-17 for a dmabuf path: Mesa's EGL on WSLg has no `EGL_MESA_image_dma_buf_export`, so the session can't export its picture; it does list `EGL_EXT_image_dma_buf_import` (with modifiers). The only dmabufs to import are vgem's (`/dev/dri` is the `faux` vgem device, system memory; no `/dev/udmabuf`), while the GPU sits behind `/dev/dxg`. Spike the same day (a script outside the product: vgem dumb buffer, PRIME export, `eglCreateImage` with `EGL_LINUX_DMA_BUF_EXT` on D3D12): `eglQueryDmaBufFormatsEXT` lists no format at all, and every import (AR24, XR24, AB24, XB24, with or without a linear modifier) fails with `EGL_BAD_PARAMETER`. The extension comes from Mesa's EGL front end; the D3D12 driver takes no dmabuf, so neither the session nor the app (GTK draws with the same driver) can share one. Only llvmpipe imports it. So on WSLg the read-back stays: for reference, one 2560x1360 frame drawn and read back in the spike took 4.6 ms when idle (2.9 ms at 1920x1034).
 - **GTK 4.14** (Ubuntu 24.04) lacks partial memory-texture updates, hence the `GtkGLArea` upload path.
 - **Pointer lock on GTK's surface** goes through raw protocol on GTK's connection. If a compositor or GTK version fights it, the fallback is to detach.
 - **Keyboard capture versus GTK's own shortcuts:** needs care and live cases on GNOME and KDE.
@@ -316,13 +239,13 @@ Cheapest layer first. Every live finding becomes a unit test, a recorded replay 
 | P2 Single instance | 2 | 100 % | 2.0 | |
 | P3 Connections directory | 4 | 100 % | 4.0 | |
 | P4 Manager window | 7 | 100 % | 7.0 | |
-| P5 Tabs (hosted sessions) | 8 | 0 % | 0 | |
-| P6 Detach and attach | 4 | 0 % | 0 | |
+| P5 Tabs (hosted sessions) | 8 | 80 % | 6.4 | two tabs at once (needs a second account), questions over the manager, system shortcuts captured in the app's windows, the test server check |
+| P6 Detach and attach | 4 | 75 % | 3.0 | live cases for the app dying and a session crashing |
 | P7 dmabuf, relative mouse in tabs, thumbnails | 3 | 0 % | 0 | |
 | CI and packages (Flatpak, deb, rpm, notices) | 4 | 0 % | 0 | |
-| **Total** | **100** | | **71.1** | |
+| **Total** | **100** | | **80.5** | |
 
-Set 2026-12-09: **0.64.0**, tagged `v0.64.0`. P4 done 2026-12-09: **0.71.0**, tagged `v0.71.0`. Patch merges since: 0.71.1 (the dialog first, Connections… for the manager, share buttons), 0.71.2 (export and import with a password), 0.71.3 (P5 so far: sessions in tabs and in windows of the app, the memory pass, review fixes #12 to #15), 0.71.4 (three unused dependencies gone, png and toml updated), 0.71.5 (classic drawing at full speed, tabs with two read-backs in flight, the test panel in tabs, timings in the perf line).
+Recounted 2026-12-17 (P5 and P6 checked against the code): 80.5 %. The version still says 71 until the next finished milestone is tagged. Set 2026-12-09: **0.64.0**, tagged `v0.64.0`. P4 done 2026-12-09: **0.71.0**, tagged `v0.71.0`. Patch merges since: 0.71.1 (the dialog first, Connections… for the manager, share buttons), 0.71.2 (export and import with a password), 0.71.3 (P5 so far: sessions in tabs and in windows of the app, the memory pass, review fixes #12 to #15), 0.71.4 (three unused dependencies gone, png and toml updated), 0.71.5 (classic drawing at full speed, tabs with two read-backs in flight, the test panel in tabs, timings in the perf line), 0.71.6 (the docs as the code is: README brought up to date, finished STATUS and PLAN parts archived, the dmabuf spike on WSLg).
 
 **How the version moves:**
 - **When a milestone or step completes:** the version is recounted from this table and becomes the minor version, for example 0.72.0 after P4. The completion is tagged `vX.Y.0`, and the table is updated in the same merge.

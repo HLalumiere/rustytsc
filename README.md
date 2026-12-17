@@ -25,9 +25,9 @@ mind, and please report bugs, especially security ones.
 
 ## Status
 
-Early development, version **0.71.5** (about 71 % of the whole project). **M0 to M3 are done; M4 (redirection), M5 (enterprise) and M6 (the app: P1 to P4 done, P5 under way) are in progress.** The minor version is the share done, recounted and tagged at each finished milestone (see [Versions](docs/PLAN.md#versions)).
-- **Today:** you can connect to a Windows host in a window or fullscreen, on one or several monitors, with GPU rendering and H.264 video, keyboard, mouse and cursors. Sound, the microphone, the clipboard (text, HTML, RTF, images and files), drives, printers, cameras and USB devices are redirected. Remote programs can run in windows of their own (RemoteApp).
-- **Still needed:** some features are built but still need a check on a Linux desktop without WSL (see "To do").
+Early development, version **0.71.6** (about 80 % of the whole project by the 2026-12-17 count; the version catches up at the next finished milestone). **M0 to M3 are done; M4 (redirection), M5 (enterprise) and M6 (the app: P1 to P4 done, P5 and P6 mostly done) are in progress.** The minor version is the share done, recounted and tagged at each finished milestone (see [Versions](docs/PLAN.md#versions)).
+- **Today:** you can connect to a Windows host in a window or fullscreen, on one or several monitors, with GPU rendering and H.264 video, keyboard, mouse and cursors. Sound, the microphone, the clipboard (text, HTML, RTF, images and files), drives, printers, cameras and USB devices are redirected. Remote programs can run in windows of their own (RemoteApp). `rustytsc` is the app: mstsc's dialog with every setting, an encrypted connections directory, and a connection manager whose connections open in tabs or in windows of their own.
+- **Still needed:** a few pieces of the app, CI and packages, smart cards, the RD Gateway and enterprise sign-in; some features are built but still need a check on a Linux desktop without WSL (see "To do").
 
 | Milestone | Scope | Status |
 |---|---|---|
@@ -36,10 +36,10 @@ Early development, version **0.71.5** (about 71 % of the whole project). **M0 to
 | **M2: mstsc fullscreen** | One fullscreen surface per monitor, `multimon`/`span`/`selectedmonitors`, HiDPI and fractional scaling, hotplug through DISPLAYCONTROL, shortcut capture, connection bar with statistics overlay, `/l` | ✅ Done (HiDPI and shortcut capture still need a bare-metal check) |
 | **M3: Acceleration** | GPU graphics pipeline, H.264 color conversion and decoding on the GPU, frame pacing, relative mouse | ✅ Done (video CPU 47% → 12%; zero-copy and relative mouse still need bare metal) |
 | **M4: Redirection** | Audio playback and microphone, rich clipboard and file copy, drives, printers, smart cards, USB, cameras, touch and pen | 🚧 In progress (audio, microphone, clipboard, drives, printers, cameras, USB devices and a fixed location done) |
-| **M5: Enterprise** | RD Gateway, Kerberos/KDC proxy, Entra ID (AAD) sign-in, RemoteApp, signed `.rdp` files, libsecret credential storage, auto-reconnect | 🚧 In progress (signed files, auto-reconnect and saved credentials done; RemoteApp mostly done) |
-| **M6: App and packaging** | GTK4 connection dialog with mstsc's tabs, Save As `.rdp`, Flatpak, deb/rpm, CI | 🚧 In progress (the `rustytsc` launcher, its dialog with every option, one app per user and the encrypted connections directory and the connection manager are in; next, connections in tabs, then CI and packages) |
+| **M5: Enterprise** | RD Gateway, Kerberos/KDC proxy, Entra ID (AAD) sign-in, RemoteApp, signed `.rdp` files, libsecret credential storage, auto-reconnect | 🚧 In progress (RemoteApp, signed files, auto-reconnect, saved credentials and UDP done) |
+| **M6: App and packaging** | GTK4 connection dialog with mstsc's tabs, Save As `.rdp`, connections directory and manager, sessions in tabs, Flatpak, deb/rpm, CI | 🚧 In progress (the dialog with every option, one app per user, the encrypted directory, the manager, sessions in tabs and in windows of the app, and moving them between tab, window and full screen work; left: a few pieces of the app, then CI and packages) |
 
-Details: [docs/PLAN.md](docs/PLAN.md) (design), [docs/STATUS.md](docs/STATUS.md) (what is done and verified), and [docs/LIVE-TESTS.md](docs/LIVE-TESTS.md) (the live test suite, with results in [docs/live-results](docs/live-results)).
+Details: [docs/PLAN.md](docs/PLAN.md) (design), [docs/STATUS.md](docs/STATUS.md) (where it stands and what is left; finished work in [docs/archive](docs/archive)), and [docs/LIVE-TESTS.md](docs/LIVE-TESTS.md) (the live test suite, with results in [docs/live-results](docs/live-results)).
 
 ## Features: working
 
@@ -79,6 +79,7 @@ Everything here was tested live against a Windows 11 host on WSLg, unless it say
 - **Keyboard input** follows the **remote** session's language and layout, as mstsc does. Lock keys are synchronized, and input methods fall back to Unicode.
 - **Mouse:** all five buttons, plus high-resolution and horizontal wheels.
 - **Server cursors**, including hidden cursors.
+- **Classic text cursors** (Windows' I-beam made of inverted pixels) show as a solid black I-beam with a white edge, visible on any background, where FreeRDP draws a dotted line.
 - **One design for every desktop:** WSLg's quirks are worked around only where they can't be the same everywhere (the app id it matches, RemoteApp cursor scaling and menus, the window shadow), recognised by its Wayland socket; the rest (dropping hidden popups, hiding the pointer with one transparent pixel, waiting for the screens to settle) is what every desktop gets.
 - Built, but needs a bare-metal check (WSLg can't do these):
   - **Shortcut capture** (`keyboardhook`: Alt+Tab and the Windows key go to the remote session);
@@ -87,10 +88,10 @@ Everything here was tested live against a Windows 11 host on WSLg, unless it say
 ### Connection and security
 - **Sign-in:** NLA/CredSSP with NTLM, and Kerberos when connecting by host name. TLS is always used.
 - **Certificates:** checked with a trust store you answer once or always; `/public` saves nothing.
-- **Untrusted `.rdp` files** ask before connecting, as mstsc does (in the terminal until the connection dialog exists):
+- **Untrusted `.rdp` files** ask before connecting, as mstsc does (a dialog from `rustytsc`; in the terminal when `rustytsc-session` runs alone):
   - a summary shows where the file connects and what it asks for;
   - its redirections stay off unless you allow them, by number in the prompt or with `--allow`;
-  - nothing connects without a yes, and with no terminal to ask on it doesn't connect;
+  - nothing connects without a yes (a session run alone with no terminal to ask on doesn't connect);
   - after a yes it offers mstsc's "don't ask me again for connections to this computer": the next file for the same computer (and gateway) that asks for no more is connected with the same answer, without the question (kept in `~/.config/rustytsc/consent`; not with `/public`);
   - `--trust-file` applies a file you wrote yourself, and `--connect-untrusted` skips the question for scripts (the file stays restricted).
 - **Signed `.rdp` files** (`rdpsign.exe`) are checked as mstsc checks them: the summary names the publisher when the signature holds and the certificate chains to an authority this machine trusts, and says so when it doesn't. A file changed after signing, or with a secure setting outside its signature, is refused (`--trust-file` overrides). Redirections still need `--allow`, as mstsc still asks.
@@ -99,7 +100,7 @@ Everything here was tested live against a Windows 11 host on WSLg, unless it say
 - **Admin and credential modes:** `/admin`, `/restrictedAdmin` and `/remoteGuard`.
 - **Passwords** are asked in the launcher's credentials dialog (or the terminal, when `rustytsc-session` runs alone), which names the computer or gateway they go to, and wiped from memory after use.
 - **Saved credentials**, as mstsc's "Remember me": after you type them, it offers to keep them in the desktop keyring (GNOME Keyring, KWallet, KeePassXC: any Secret Service, through libsecret), one account per computer or gateway, saved only once the sign-in works. Next time it signs in with them without asking (a locked keyring asks for its own password first, as on WSL after Linux restarts); if they are rejected, it asks. `/prompt` asks anyway, `/public` never reads or saves them, and `--forget` removes them. Without a keyring it just doesn't offer.
-- **Security audit (2026-12-02)** of all of our code, FreeRDP's UDP path and the Rust dependencies (`cargo audit`: no vulnerabilities): findings and what stays open are in [docs/STATUS.md](docs/STATUS.md#full-security-audit-2026-12-02).
+- **Security audit (2026-12-02)** of all of our code, FreeRDP's UDP path and the Rust dependencies (`cargo audit`: no vulnerabilities): findings and what stays open are in [docs/archive/STATUS-REVIEWS.md](docs/archive/STATUS-REVIEWS.md#full-security-audit-2026-12-02).
 
 ### Redirection
 - **Clipboard** in both directions: text, files (through FreeRDP's FUSE-backed helper: remote files appear in local file managers and copy on demand; local files are served to the server as it reads them), HTML (Windows' "HTML Format" ↔ `text/html`), RTF (↔ `text/rtf`) and images (PNG, and Windows bitmaps converted to and from PNG). The host's "Restrict clipboard transfer" policies decide which of these the server lets through.
@@ -114,7 +115,7 @@ Everything here was tested live against a Windows 11 host on WSLg, unless it say
 
 The redirections from an untrusted file stay off unless you allow them (`--allow=microphone,drives,printers,cameras,usb,location`, ...).
 
-### RemoteApp (in progress)
+### RemoteApp
 Tested live on WSLg with Notepad.
 - `--app=PROGRAM` (or the file's `remoteapplicationprogram`) starts the program instead of the desktop. Each remote window, including ones the session didn't open, gets a Wayland window of its own; dialogs get theirs.
 - Moving, resizing from edges and corners, maximizing, minimizing to the taskbar, restoring and closing work, and clicks and typing go to whichever window you pick.
@@ -126,17 +127,23 @@ Tested live on WSLg with Notepad.
 - Closing the last window logs the remote session off after 2 s, so nothing stays running on the server.
 - Still to do: screen-sized layered popups, such as Windows 11's Snap Layouts bar, show black until they get transparency.
 
-### The connection dialog (`rustytsc`)
+### The app (`rustytsc`)
 - **mstsc's dialog:** the computer (with the last ten, each with its user name) and user name, Connect, and Show Options for **every setting in the catalog**: mstsc's General, Display, Local Resources, Experience and Advanced pages, then RD Gateway, RemoteApp, Security, Network, Graphics and Diagnostics, listed down the side. A search box finds any setting by its name, help, `.rdp` key or switch, wherever it lives; the less common ones stay behind "Show advanced settings"; each row explains itself on hover, settings that another setting makes pointless are greyed out (the tooltip says which), and an undo button when it differs from the default. The window grows so the page list shows whole, within the screen (a page's settings scroll), and goes back to its compact size when they close. The compact dialog has a fixed size, as mstsc's does, and a size you give the window by hand stays when advanced settings are switched. Drives, USB devices and monitors have pickers: folders to share, drives connected later, the USB devices and monitors this computer has (listed by `rustytsc-session --list-devices`). The last settings stay in `~/.config/rustytsc/Default.rdp`.
 - **Open, Save and Save As** `.rdp` files: the dialog edits the file in place, so everything it doesn't show is kept; editing a signed file drops its signature, as mstsc does.
 - **One process per connection**, as mstsc: each `rustytsc-session` asks through the launcher, so its credentials ("Remember me" saves them in the keyring), certificate and consent questions are GTK dialogs, while the session itself has no GTK dependency. Its output goes to `~/.local/state/rustytsc/logs`. A failed connection shows mstsc's error dialog (with the log a click away) and brings the dialog back.
 - **Opening `.rdp` files** from the file manager connects at once. A file rustytsc saved itself (its path and SHA-256 are kept) is applied as written; any other file goes through the consent dialog first, with mstsc's "Don't ask me again for connections to this computer".
+- **The connections directory:** an encrypted file (`~/.local/share/rustytsc/connections.rtd`, AES-256-GCM) holding groups and connections, opened by a key in your desktop keyring, or by a password (Argon2id) where there is no keyring. Settings are inherited down the groups.
+- **The connection manager** (Connections… in the dialog, beside Show Options; or `rustytsc --manager`) takes the dialog's place until you close it, and shows the directory as a tree with a search. Double-click to connect; drag entries between groups; right-click to edit, rename, duplicate, save as `.rdp` or delete. Edit opens the dialog on the entry: each setting says whether it is set there or inherited, and the undo arrow goes back to what the group gives. A saved password answers the session's question. The running sessions are listed with Disconnect. The dialog's ☰ › Save to Directory keeps its settings there.
+- **Tabs:** in the manager, Connect opens the connection in a tab: the session draws into shared memory and the tab shows it, with keyboard, mouse, wheel, the remote cursor and the clipboard (through the app's, in tabs and in its windows: text, HTML, pictures and files both ways, as in a session's own window); resizing the window resizes the remote desktop. Buttons at the end of the tab bar act on the tab shown: Move to its own window, scaling (Resize the Remote Desktop, Smart Sizing, Smart Sizing with the aspect ratio kept), Full screen (the session's own; leaving it comes back to the tab), Previous and Next remote monitor, Send Ctrl+Alt+Del, Statistics, and last ✕, which closes the tab and its session. Right-click › Connect in Own Window also moves the same session into a window, and its ☰ › Move to Tab brings it back. Closing the manager closes its tabs and ends their sessions; if the app itself goes away, its sessions carry on in windows of their own.
+- **Session windows:** a windowed connection started from rustytsc opens in a window of the same kind as the manager's: your desktop's title bar with minimize, maximize and close, and a ☰ menu with Move to Tab, Full Screen (Ctrl+Alt+Enter too), Statistics (Ctrl+Alt+F12 too), the same three scalings, Next and Previous Monitor (Ctrl+Alt+PgDn and PgUp too), Send Ctrl+Alt+Del and Disconnect. Full screen is as before (the session's own, with its connection bar), and leaving it comes back to that window. A windowed connection on several monitors shows one remote monitor at a time in that window (or in a tab, whose right-click menu has Next and Previous Monitor), the one shown taking the window's size, and its title says which. The statistics stay shown when you go to full screen and back. RemoteApp keeps the session's own windows.
+- **Export and import:** ☰ › Export Directory… (or right-click › Export with a Password… for one group or connection, with what it inherits) writes an `.rtd` file encrypted with a password you choose, saved passwords included. ☰ › Import Files… merges it back at the top (right-click a group › Import Files Here… for that group), asking for that password, on this computer or another: groups of the same name join (if their settings differ, you see how and choose which to keep), and for entries already there you choose to replace them or keep both.
+- **Share:** the bottom line of the dialog and the manager has buttons to share rustytsc on X, Bluesky, Reddit, Hacker News and Mastodon (which asks for your server once). They open the network's own page in your browser; nothing is posted without you.
 
 ### Files and testing
 - **`.rdp` files:** reads and writes standard files (UTF-16 or UTF-8) and keeps settings it doesn't know.
 - **Every setting in one catalog** (`rdpfile::catalog`): each `.rdp` key mstsc and FreeRDP read, with its default, page, label and switch, plus `rustytsc ...` keys for what `.rdp` files have no key for: proxy, TLS versions and security level, Kerberos, keyboard layout and type, GFX codecs, frames in flight, timeouts and keepalive, the gateway's transports, the client name, and the session's own options. A file from elsewhere can't set the ones that could weaken security or touch local files (a proxy, accepted certificates, protocols, Kerberos files, logs): they're dropped, as are its redirections unless you allow them. A test keeps the catalog complete against FreeRDP's own parser and checks each default against FreeRDP's.
 - **mstsc-compatible command line** (see below).
-- **Live test suite:** `bash tests/live/run.sh` runs 106 cases against a real host in 47 groups, one connection each and named after what they test ([docs/LIVE-TEST-GROUPS.md](docs/LIVE-TEST-GROUPS.md) walks through them). Cases that need you show in a panel inside the session window, with Done and verdict buttons; 44 are judged automatically from the log. It skips, with the reason, what the machine can't do, and commits the results without host or account details.
+- **Live test suite:** `bash tests/live/run.sh` runs 119 cases against a real host in 59 groups, one connection each and named after what they test ([docs/LIVE-TEST-GROUPS.md](docs/LIVE-TEST-GROUPS.md) walks through them). Cases that need you show in a panel inside the session window, with Done and verdict buttons; 44 are judged automatically from the log. It skips, with the reason, what the machine can't do, and commits the results without host or account details.
 
 ## Features: to do
 
@@ -149,12 +156,13 @@ Tested live on WSLg with Notepad.
 ### Planned
 - **Audio:** a native PipeWire output (playback goes through PulseAudio today, which PipeWire desktops also serve), and a choice of audio formats by link speed.
 - **Devices:** smart cards, serial ports, and the system's position (GeoClue) for location.
+- **The mouse cursor channel** (MS-RDPEMSC): our own client plugin, since FreeRDP has only the server side.
 - **Touch and pen**, with pressure and tilt.
 - **RD Gateway:** HTTP, WebSocket and RPC, with its own credentials. The `/g:` switch exists but isn't tested yet.
 - **Sign-in:** Kerberos KDC proxy, smart card logon and Entra ID (AAD).
 - **RemoteApp:** transparency for layered popups (see above).
-- **The app:** every connection option editable in the dialog, with search; an encrypted connections directory (keyring key, optional master password) with nested groups whose settings are inherited; a connection manager with the directory as a tree and connections in tabs (full screen on several monitors and RemoteApp in their own windows). See docs/PLAN.md, "The app".
-- **Packaging:** Flatpak, deb and rpm packages, and CI.
+- **The app:** questions (sign-in, certificates) shown over the manager; system shortcuts captured in its windows; asking before closing the manager with tabs open; its own preferences; tab thumbnails; relative mouse in a tab. Tabs and windows of the app get their picture through a GPU read-back; handing it over on the GPU instead (dmabuf) needs bare metal (WSLg's GPU driver takes no dmabuf). See docs/PLAN.md, "The app".
+- **CI and packaging:** build, tests, clippy and `cargo audit` on every push first, then Flatpak, deb and rpm packages.
 
 ### Not possible on Linux
 - Placing RemoteApp windows at exact screen positions: Wayland compositors decide where windows go.
@@ -163,36 +171,42 @@ Tested live on WSLg with Notepad.
 
 ## Trying it
 
-`rustytsc` is the launcher: mstsc's connection dialog, and one `rustytsc-session` process per connection, whose questions (credentials, certificates, untrusted files) it shows as dialogs. `rustytsc-session` also runs on its own and then asks in the terminal.
+`rustytsc` is the app: mstsc's connection dialog, the connection manager with its tabs, and one `rustytsc-session` process per connection, whose questions (credentials, certificates, untrusted files) it shows as dialogs. `rustytsc-session` also runs on its own and then asks in the terminal.
 
 ```sh
 bash scripts/cargo.sh build -p rustytsc-session -p rustytsc
 bash scripts/cargo.sh run -p rustytsc                                    # the connection dialog
+bash scripts/cargo.sh run -p rustytsc -- --manager                       # the connection manager: double-click a connection to open it in a tab
 bash scripts/cargo.sh run -p rustytsc -- myhost.rdp                      # connect at once, as a double-click does
 bash scripts/cargo.sh run -p rustytsc -- /edit myhost.rdp                # open the file in the dialog
 bash scripts/cargo.sh run -p rustytsc -- /v:myhost /w:1600 /h:900        # the dialog's last settings, another computer
-bash scripts/cargo.sh run -p rustytsc-session -- myhost.rdp
+bash scripts/cargo.sh run -p rustytsc-session -- myhost.rdp                  # a session alone, asking in the terminal
 bash scripts/cargo.sh run -p rustytsc-session -- /v:myhost /w:1600 /h:900
 bash scripts/cargo.sh run -p rustytsc-session -- myhost.rdp --allow=clipboard  # keep chosen redirections from an untrusted file
 bash scripts/cargo.sh run -p rustytsc-session -- /l                            # list monitors
 ```
 
+The manager shows the connections directory, so it starts empty. To fill it from `.rdp` files you have, then open it:
+
+```sh
+bash scripts/cargo.sh run -p rustytsc -- --import="$HOME/Work"   # the folder ~/Work becomes the group Work, each .rdp file in it a connection (subfolders: groups)
+bash scripts/cargo.sh run -p rustytsc -- --manager                # open the manager on it
+bash scripts/cargo.sh run -p rustytsc -- --list                   # or print the directory
+bash scripts/cargo.sh run -p rustytsc -- --connect="Work/myhost"  # and connect one entry (myhost.rdp) straight away
+```
+
+The manager can also import files itself (☰ › Import Files…), and the dialog opens it with Connections…, beside Show Options.
+
 Run from the terminal, `rustytsc-session` asks its questions there; started by `rustytsc`, in dialogs. `sudo bash scripts/install-desktop.sh` installs the desktop entry, which opens `.rdp` files with `rustytsc` (it must be on PATH, with `rustytsc-session` beside it).
 
 ## Command line
 
-`rustytsc [file.rdp] [/v:host] [/edit file.rdp] [switches]` is the launcher: no file opens the dialog, a file or `/v:` connects at once, `/edit` opens a file in the dialog, and every other switch below goes to the session (give ours as `--name=value` there). The dialog follows the desktop's light or dark style (on WSL, Windows' app mode), or the one picked in its menu (Appearance), and links to this page at the bottom. One rustytsc runs per user: a later `rustytsc ...` hands its command line to the running one (a dialog for each file, the one already showing a file brought forward) and exits at once; `--new-instance` runs apart.
+`rustytsc [file.rdp] [/v:host] [/edit file.rdp] [switches]` is the app: no file opens the dialog, a file or `/v:` connects at once, `/edit` opens a file in the dialog, `--manager` opens the connection manager, and every other switch below goes to the session (give ours as `--name=value` there). The dialog follows the desktop's light or dark style (on WSL, Windows' app mode), or the one picked in its menu (Appearance), and links to this page at the bottom. One rustytsc runs per user: a later `rustytsc ...` hands its command line to the running one (a dialog for each file, the one already showing a file brought forward) and exits at once; `--new-instance` runs apart. `--version` prints the version. For testing, `--session-binary=PATH` runs that session program, and `--session-output=inherit` sends the sessions' output to the app's terminal instead of a log each (`~/.local/state/rustytsc/logs`).
 
-**The connections directory:** an encrypted file (`~/.local/share/rustytsc/connections.rtd`, AES-256-GCM) holding groups and connections, opened by a key in your desktop keyring, or by a password (Argon2id) where there is no keyring. Settings are inherited down the groups.
-- `rustytsc --import=PATH` adds `.rdp` files, folders of them (subfolders become groups) or an exported `.rtd`; `--into=Group/Sub` picks the group. The first import creates the directory. A file rustytsc didn't save asks in the terminal before its redirections are kept (without a terminal they are dropped); `--allow=clipboard,drives,…` keeps those without asking.
+The connections directory from the command line:
+- `rustytsc --import=PATH` adds `.rdp` files, folders of them (subfolders become groups) or an exported `.rtd`; `--into=Group/Sub` picks a group that already exists (else the top); a folder becomes a group of its own name. The first import creates the directory. A file rustytsc didn't save asks in the terminal before its redirections are kept (without a terminal they are dropped); `--allow=clipboard,drives,…` keeps those without asking.
 - `rustytsc --list` prints the groups and connections; `rustytsc --connect="Group/Name"` connects one.
 - `rustytsc --directory-password` sets, changes or removes its password.
-- **The connection manager** (Connections… in the dialog, beside Show Options; or `rustytsc --manager`) takes the dialog's place until you close it, and shows the directory as a tree with a search. Double-click to connect; drag entries between groups; right-click to edit, rename, duplicate, save as `.rdp` or delete. Edit opens the dialog on the entry: each setting says whether it is set there or inherited, and the undo arrow goes back to what the group gives. A saved password answers the session's question. The running sessions are listed with Disconnect. The dialog's ☰ › Save to Directory keeps its settings there.
-- **Classic text cursors** (Windows' I-beam made of inverted pixels) show as a solid black I-beam with a white edge, visible on any background, where FreeRDP draws a dotted line.
-- **Tabs (in progress, P5):** in the manager, Connect opens the connection in a tab: the session draws into shared memory and the tab shows it, with keyboard, mouse, wheel, the remote cursor and the clipboard (through the app's, in tabs and in its windows: text, HTML, pictures and files both ways, as in a session's own window); resizing the window resizes the remote desktop. Buttons at the end of the tab bar act on the tab shown: Move to its own window, scaling (Resize the Remote Desktop, Smart Sizing, Smart Sizing with the aspect ratio kept), Full screen (the session's own; leaving it comes back to the tab), Previous and Next remote monitor, Send Ctrl+Alt+Del, Statistics, and last ✕, which closes the tab and its session. Right-click › Connect in Own Window also moves the same session into a window, and its ☰ › Move to Tab brings it back.
-- **Session windows:** a windowed connection started from rustytsc opens in a window of the same kind as the manager's: your desktop's title bar with minimize, maximize and close, and a ☰ menu with Move to Tab, Full Screen (Ctrl+Alt+Enter too), Statistics (Ctrl+Alt+F12 too), the same three scalings, Next and Previous Monitor (Ctrl+Alt+PgDn and PgUp too), Send Ctrl+Alt+Del and Disconnect. Full screen is as before (the session's own, with its connection bar), and leaving it comes back to that window. A windowed connection on several monitors shows one remote monitor at a time in that window (or in a tab, whose right-click menu has Next and Previous Monitor), the one shown taking the window's size, and its title says which. The statistics stay shown when you go to full screen and back. RemoteApp keeps the session's own windows.
-- **Export and import:** ☰ › Export Directory… (or right-click › Export with a Password… for one group or connection, with what it inherits) writes an `.rtd` file encrypted with a password you choose, saved passwords included. ☰ › Import Files… merges it back at the top (right-click a group › Import Files Here… for that group), asking for that password, on this computer or another: groups of the same name join (if their settings differ, you see how and choose which to keep), and for entries already there you choose to replace them or keep both.
-- **Share:** the bottom line of the dialog and the manager has buttons to share rustytsc on X, Bluesky, Reddit, Hacker News and Mastodon (which asks for your server once). They open the network's own page in your browser; nothing is posted without you.
 
 `rustytsc-session [file.rdp] [switches]`. Switches win over the file. There are two styles:
 - **mstsc's switches** are written as mstsc takes them: `/name` or `/name:value`, any case. `-name` works too.
@@ -257,14 +271,17 @@ mstsc's `/shadow`, `/control` and `/noConsentPrompt` aren't available. mstsc fir
 ### Diagnostics
 | Switch | What it does |
 |---|---|
-| `--debug=TOPICS` | Log details, comma-separated, repeatable (or the `RUSTYTSC_DEBUG` variable, which also reaches sessions the manager starts). `clip`: the clipboard's format lists, paste requests and data sizes. `audio`: record the first 10 s of each audio stream to WAV files in the temporary directory, as sent and as played (`rustytsc-audio-<pid>-<n>-{in,out}.wav`), and log when playback starts, runs dry or overflows. `stats`: while the overlay is open, copy its figures to the log every 5 s (`scripts/compare-transport.sh` uses it), and from sign-in on write a `perf:` line every 5 s (server updates, pictures shown, how long input waits to be sent, and each stage of classic drawing, average and worst; in a tab, frames sent and their read-back time; `scripts/compare-tab.sh` uses it). `window`: window configures and the connection bar. `frames`: after a reconnect or a graphics reset, what the server draws in each of the next 40 frames (each operation with its colour) and when the held picture is released; with RemoteApp, every frame of the session. `rail`: every RemoteApp window order and channel message, the commands sent, and the pointer: entering and leaving each RemoteApp window, and motion over menus and other popups with the remote point it maps to. `cursor`: each pointer shape the server sends (its size, colour depth, and the shape drawn in characters) and shapes shown that weren't kept |
+| `--debug=TOPICS` | Log details, comma-separated, repeatable (or the `RUSTYTSC_DEBUG` variable, which also reaches sessions the manager starts). `clip`: the clipboard's format lists, paste requests and data sizes. `audio`: record the first 10 s of each audio stream to WAV files in the temporary directory, as sent and as played (`rustytsc-audio-<pid>-<n>-{in,out}.wav`), and log when playback starts, runs dry or overflows. `stats`: while the overlay is open, copy its figures to the log every 5 s (`scripts/compare-transport.sh` uses it), and from sign-in on write a `perf:` line every 5 s (server updates, pictures shown, how long input waits to be sent, and each stage of classic drawing, average and worst; in a tab, frames sent and their read-back time; `scripts/compare-tab.sh` uses it). `window`: window configures and the connection bar. `frames`: after a reconnect or a graphics reset, what the server draws in each of the next 40 frames (each operation with its colour) and when the held picture is released; with RemoteApp, every frame of the session. `rail`: every RemoteApp window order and channel message, the commands sent, and the pointer: entering and leaving each RemoteApp window, and motion over menus and other popups with the remote point it maps to. `cursor`: each pointer shape the server sends (its size, colour depth, and the shape drawn in characters) and shapes shown that weren't kept. `host`: in a tab or a window of the app, every message from the app but pointer motion, buffer returns and clipboard data |
 | `--log-level=LEVEL` | FreeRDP's log level: `trace`, `debug`, `info`, `warn`, `error`, `fatal`, `off` (FreeRDP's `WLOG_LEVEL` still works too) |
 | `--log-filter=FILTER` | FreeRDP's log filter, e.g. `com.freerdp.channels.drdynvc.client:DEBUG` (or `WLOG_FILTER`) |
 | `--log-file=PATH` | Write our log and FreeRDP's to this file (appended, readable only by you) instead of the terminal. Questions still come up in the terminal |
+| `--list-devices` | List the monitors and USB devices the dialog's pickers offer, then exit |
 | `--version` | Print the version and the FreeRDP version, then exit |
 | `--help` | Show the usage |
 
-The live test runner also uses switches it keeps out of `--help`:
+The app and the live test runner also use switches kept out of `--help`:
+- `--prompt-fd=N`: the app's socket, which the session's questions go to.
+- `--host-fd=N`: the app shows the session in a tab or a window of its own, over that socket (shared-memory pictures, input, cursor, clipboard); `--host-tab` says it starts in a tab.
 - `--capabilities` prints what this machine offers (GPU, decoders, compositor protocols, monitors), one line each, then exits.
 - `--credentials-fd=N`: the first sign-in reads the account and password from that pipe.
 - `--test-fd=IN,OUT` are the test panel's pipes.
@@ -277,6 +294,8 @@ The live test runner also uses switches it keeps out of `--help`:
 | Ctrl+Alt+F12 | Show or hide the statistics overlay |
 | Ctrl+Alt+PgUp / PgDn | Windowed multi-monitor: show the previous or next remote monitor |
 | Ctrl+Alt+M | Lock the pointer for relative mouse input, and release it |
+
+They work in tabs and the app's windows too, except Ctrl+Alt+M. The app's windows and the tab bar also have buttons for full screen, statistics, monitors and Ctrl+Alt+Del.
 
 ## Development
 
@@ -314,16 +333,16 @@ This project stands on the work of many others. Thank you to everyone who built 
 |---|---|---|
 | [smithay-client-toolkit](https://github.com/Smithay/client-toolkit) | Wayland windows, input, outputs, clipboard, event loop (calloop) | MIT |
 | [wayland-client](https://github.com/Smithay/wayland-rs), [wayland-backend](https://github.com/Smithay/wayland-rs), [wayland-protocols](https://github.com/Smithay/wayland-rs), [wayland-egl](https://github.com/Smithay/wayland-rs) | Wayland protocol bindings, viewporter, fractional scale, EGL windows | MIT |
-| [khronos-egl](https://github.com/timothee-haudebourg/khronos-egl) | EGL bindings | MIT OR Apache-2.0 |
-| [glow](https://github.com/grovesNL/glow) | OpenGL ES bindings | MIT OR Apache-2.0 OR Zlib |
+| [khronos-egl](https://github.com/timothee-haudebourg/khronos-egl) | EGL bindings (the session, and the app's tabs and windows) | MIT OR Apache-2.0 |
+| [glow](https://github.com/grovesNL/glow) | OpenGL ES bindings (the session's drawing and read-back, the app's tabs and windows) | MIT OR Apache-2.0 OR Zlib |
 | [bindgen](https://github.com/rust-lang/rust-bindgen) | Generating the FreeRDP and FFmpeg bindings | BSD-3-Clause |
 | [cmake](https://github.com/rust-lang/cmake-rs), [pkg-config](https://github.com/rust-lang/pkg-config-rs) | Building and finding FreeRDP | MIT OR Apache-2.0 |
-| [libc](https://github.com/rust-lang/libc) | System calls (poll, pipes, the launcher's descriptor for each session) | MIT OR Apache-2.0 |
+| [libc](https://github.com/rust-lang/libc) | System calls (poll, pipes, the app's sockets to each session, sealed shared memory for tabs and descriptor passing) | MIT OR Apache-2.0 |
 | [libloading](https://github.com/nagisa/rust_libloading) | Loading libEGL and libsecret at run time | ISC |
 | [sctk-adwaita](https://github.com/PolyMeilex/sctk-adwaita) | Window title bar and borders where the compositor draws none (GNOME, WSLg) | MIT |
 | [cairo-rs](https://github.com/gtk-rs/gtk-rs-core), [pango](https://github.com/gtk-rs/gtk-rs-core), [pangocairo](https://github.com/gtk-rs/gtk-rs-core) | Drawing the connection bar and statistics overlay (text and shapes) | MIT |
-| [gtk4](https://github.com/gtk-rs/gtk4-rs), [libadwaita](https://gitlab.gnome.org/World/Rust/libadwaita-rs), [gdk4-wayland](https://github.com/gtk-rs/gtk4-rs) | The launcher's connection dialog and its prompts | MIT |
-| [async-channel](https://github.com/smol-rs/async-channel) | Session messages into the launcher's GTK main loop | MIT OR Apache-2.0 |
+| [gtk4](https://github.com/gtk-rs/gtk4-rs), [libadwaita](https://gitlab.gnome.org/World/Rust/libadwaita-rs), [gdk4-wayland](https://github.com/gtk-rs/gtk4-rs) | The app: the connection dialog, the manager, tabs and session windows, and the prompts | MIT |
+| [async-channel](https://github.com/smol-rs/async-channel) | Session messages into the app's GTK main loop | MIT OR Apache-2.0 |
 | [openssl](https://github.com/sfackler/rust-openssl) | Signed `.rdp` files; SHA-256 of the files the launcher saved; the connections directory's encryption (AES-256-GCM) | Apache-2.0 |
 | [thiserror](https://github.com/dtolnay/thiserror) | Error types | MIT OR Apache-2.0 |
 | [zeroize](https://github.com/RustCrypto/utils) | Wiping passwords from memory | MIT OR Apache-2.0 |
@@ -347,7 +366,7 @@ milestones:
 - **Devices:** libusb, CUPS, FUSE 3 (clipboard file copy), libv4l
 - **Drawing:** Cairo and Pango (connection bar and statistics overlay)
 - **Keyring:** libsecret (loaded at run time, for saved credentials)
-- **UI:** GTK 4, libadwaita (the launcher's connection dialog)
+- **UI:** GTK 4, libadwaita (the app: the dialog, the manager, tabs and session windows)
 - **Other:** uriparser, cJSON, json-c, zlib
 - **Testing:** sway and grim, for headless multi-monitor tests
 
