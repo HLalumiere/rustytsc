@@ -306,7 +306,8 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
             Err(why) => eprintln!("note: {why}; the remote desktop is {}x{}", size.0, size.1),
         }
     } else if multi || span {
-        match plan(&app, fullscreen, span, &cfg.display.selected_monitors) {
+        // Windowed, the app's window shows one remote monitor at a time.
+        match plan(&app, fullscreen || app.host_returns(), span, &cfg.display.selected_monitors) {
             Ok(p) => {
                 settings.set_layout(&p.layout).map_err(|e| format!("monitor layout: {e}"))?;
                 size = (p.layout.desktop_width as u32, p.layout.desktop_height as u32);
@@ -455,10 +456,11 @@ fn file_consent(opts: &cli::Options, f: &RdpFile) -> Result<Vec<Redirection>, St
 
 /// The monitor layout for `use multimon` / `span monitors`: the local outputs (only the
 /// `selected` IDs, if any, as `/l` lists them), one RDP monitor each or one spanning
-/// them. Needs fullscreen and the GPU renderer (the extra windows draw only through it).
-/// The error says why the session uses one window instead.
-fn plan(app: &App, fullscreen: bool, span: bool, selected: &[u32]) -> Result<app::multi::Plan, String> {
-    if !fullscreen {
+/// them. Needs fullscreen (or the app's window: `shown`) and the GPU renderer (the
+/// extra windows draw only through it). The error says why the session uses one window
+/// instead.
+fn plan(app: &App, shown: bool, span: bool, selected: &[u32]) -> Result<app::multi::Plan, String> {
+    if !shown {
         return Err("multi-monitor needs fullscreen".into());
     }
     if flags::shm() {

@@ -250,6 +250,12 @@ impl App {
         true
     }
 
+    /// Shown in windows of our own for now, the app takes us back when asked (full
+    /// screen, several monitors): a windowed start goes to the app's window.
+    pub fn host_returns(&self) -> bool {
+        self.hosted.as_ref().is_some_and(|h| h.detached && h.returns)
+    }
+
     /// The app's view size and scale, and frames sent so far, when it shows us.
     pub(super) fn host_shown(&self) -> Option<((u32, u32), f64, u64)> {
         let h = self.hosted.as_ref().filter(|h| !h.detached)?;
