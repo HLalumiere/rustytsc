@@ -15,6 +15,7 @@
 //! message must carry, string and list lengths against what is left, and no trailing
 //! bytes.
 
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -52,6 +53,8 @@ pub enum Error {
     Io(#[from] io::Error),
     #[error("the other end closed the host socket")]
     Closed,
+    #[error("the other end stopped reading ({0} bytes wait)")]
+    Stalled(usize),
     #[error("malformed host message: {0}")]
     Malformed(String),
 }
@@ -800,17 +803,25 @@ pub fn frame<M: Message>(m: &M) -> Result<(Vec<u8>, Vec<RawFd>), Error> {
     Ok((out, fds))
 }
 
+/// The most [`Channel::queue`] holds for a peer that doesn't read: past this, it has
+/// stopped (the largest message the app queues is a clipboard's, at most 64 MiB).
+pub const MAX_QUEUED: usize = 256 << 20;
+
 /// One end of the host socket: sends messages of one direction, reads the other's.
 pub struct Channel {
     sock: UnixStream,
     buf: Vec<u8>,
     fds: VecDeque<OwnedFd>,
     eof: bool,
+    /// Messages [`Channel::queue`] framed and the socket hasn't taken yet, whole; the
+    /// first `out_at` bytes of the front one are gone.
+    out: RefCell<VecDeque<Vec<u8>>>,
+    out_at: Cell<usize>,
 }
 
 impl Channel {
     pub fn new(sock: UnixStream) -> Channel {
-        Channel { sock, buf: Vec::new(), fds: VecDeque::new(), eof: false }
+        Channel { sock, buf: Vec::new(), fds: VecDeque::new(), eof: false, out: RefCell::default(), out_at: Cell::new(0) }
     }
 
     /// A connected pair: (the app's end, the session's end).
@@ -824,8 +835,12 @@ impl Channel {
         &self.sock
     }
 
-    /// Send `m`: its descriptors go with its first bytes. Blocks until it is all written.
+    /// Send `m`: its descriptors go with its first bytes. Blocks until it is all written
+    /// (after anything [`Channel::queue`] left).
     pub fn send<M: Message>(&self, m: &M) -> Result<(), Error> {
+        while !self.flush()? {
+            wait_writable(self.sock.as_raw_fd())?;
+        }
         let (bytes, fds) = frame(m)?;
         let mut sent = send_with_fds(self.sock.as_fd().as_raw_fd(), &bytes, &fds)?;
         while sent < bytes.len() {
@@ -838,6 +853,57 @@ impl Channel {
             }
         }
         Ok(())
+    }
+
+    /// Queue `m` and write what the socket takes now, never blocking: for an end whose
+    /// loop mustn't wait for a peer that stops reading (the app's main thread). True if
+    /// nothing is left; else [`Channel::flush`] goes on once the socket is writable.
+    /// Messages with descriptors can't be queued; past [`MAX_QUEUED`] the peer has
+    /// stopped ([`Error::Stalled`]).
+    pub fn queue<M: Message>(&self, m: &M) -> Result<bool, Error> {
+        let (bytes, fds) = frame(m)?;
+        if !fds.is_empty() {
+            return bad("descriptors can't be queued");
+        }
+        let waiting = self.queued();
+        if waiting + bytes.len() > MAX_QUEUED {
+            return Err(Error::Stalled(waiting));
+        }
+        self.out.borrow_mut().push_back(bytes);
+        self.flush()
+    }
+
+    /// Write what the socket takes of the queue now, never blocking. True if nothing is
+    /// left.
+    pub fn flush(&self) -> Result<bool, Error> {
+        let mut out = self.out.borrow_mut();
+        while let Some(front) = out.front() {
+            let at = self.out_at.get();
+            let rest = &front[at..];
+            // SAFETY: a live buffer for the call; MSG_DONTWAIT never blocks, MSG_NOSIGNAL
+            // turns a closed peer into EPIPE.
+            let n = unsafe { libc::send(self.sock.as_raw_fd(), rest.as_ptr().cast(), rest.len(), libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) };
+            if n < 0 {
+                let e = io::Error::last_os_error();
+                match e.kind() {
+                    io::ErrorKind::Interrupted => continue,
+                    io::ErrorKind::WouldBlock => return Ok(false),
+                    _ => return Err(e.into()),
+                }
+            }
+            if at + n as usize == front.len() {
+                out.pop_front();
+                self.out_at.set(0);
+            } else {
+                self.out_at.set(at + n as usize);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Bytes queued and not written yet.
+    pub fn queued(&self) -> usize {
+        self.out.borrow().iter().map(Vec::len).sum::<usize>() - self.out_at.get()
     }
 
     /// Read what has arrived (blocking if the socket blocks): bytes and descriptors.
@@ -992,6 +1058,33 @@ fn recv_with_fds(sock: RawFd, buf: &mut [u8]) -> io::Result<(usize, Vec<OwnedFd>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A peer that doesn't read: queuing never blocks, the rest goes once it reads, in
+    /// order, and a blocking send waits for the queue first (issue #13).
+    #[test]
+    fn queued_messages_wait_for_a_peer_that_reads() {
+        let (app, sock) = Channel::pair().unwrap();
+        let mut session = Channel::new(sock);
+        let big = ToSession::ClipData { mime: "text/plain".into(), data: vec![7; 512 * 1024], more: true };
+        let mut all_sent = true;
+        let mut queued = 0;
+        while all_sent {
+            all_sent = app.queue(&big).unwrap();
+            queued += 1;
+        }
+        assert!(app.queued() > 0 && queued < 16, "the socket filled ({queued} queued, {} waiting)", app.queued());
+        app.queue(&ToSession::Stats(true)).unwrap();
+        let writer = std::thread::spawn(move || {
+            app.send(&ToSession::Attach).unwrap();
+            assert_eq!(app.queued(), 0);
+        });
+        for _ in 0..queued {
+            assert!(matches!(session.recv::<ToSession>().unwrap(), ToSession::ClipData { data, .. } if data.len() == 512 * 1024));
+        }
+        assert!(matches!(session.recv::<ToSession>().unwrap(), ToSession::Stats(true)));
+        assert!(matches!(session.recv::<ToSession>().unwrap(), ToSession::Attach));
+        writer.join().unwrap();
+    }
 
     fn round_app(m: ToApp) -> ToApp {
         let (bytes, fds) = frame(&m).unwrap();

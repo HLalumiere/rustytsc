@@ -133,6 +133,8 @@ struct Inner {
     /// The last frame drawn (for tests and statistics).
     frames: Cell<u64>,
     closed: Cell<bool>,
+    /// A watch writes the rest of the send queue (see [`Viewport::send`]).
+    writing: Cell<bool>,
     /// The session shows itself in windows of its own (no frames come).
     detached: Cell<bool>,
     /// The buffer on screen, kept until the next one is drawn (to draw it again if the
@@ -203,6 +205,7 @@ impl Viewport {
             size_timer: RefCell::new(None),
             frames: Cell::new(0),
             closed: Cell::new(false),
+            writing: Cell::new(false),
             detached: Cell::new(false),
             held: Cell::new(None),
             moving: Cell::new(false),
@@ -430,13 +433,48 @@ impl Viewport {
         let _ = w.done.try_send(ok.then_some(w.data));
     }
 
+    /// Send `m` without ever blocking the main loop: what the socket can't take now is
+    /// written once it can (a session that stops reading mustn't freeze the app, #13).
     pub fn send(&self, m: &ToSession) {
         if self.inner.closed.get() {
             return;
         }
-        if let Err(e) = self.inner.chan.borrow().send(m) {
-            eprintln!("tab: {e}");
+        let sent = self.inner.chan.borrow().queue(m);
+        match sent {
+            Ok(true) => {}
+            Ok(false) => self.write_later(),
+            Err(e) => {
+                eprintln!("tab: {e}");
+                self.closed();
+            }
         }
+    }
+
+    /// Write the rest of the queue as the socket takes it (one watch at a time).
+    fn write_later(&self) {
+        if self.inner.writing.replace(true) {
+            return;
+        }
+        let started = std::time::Instant::now();
+        eprintln!("tab: the session isn't reading; {} bytes wait", self.inner.chan.borrow().queued());
+        let fd = self.inner.chan.borrow().socket().as_raw_fd();
+        let weak = Rc::downgrade(&self.inner);
+        glib::unix_fd_add_local(fd, glib::IOCondition::OUT | glib::IOCondition::HUP | glib::IOCondition::ERR, move |_, _| {
+            let Some(inner) = weak.upgrade() else { return glib::ControlFlow::Break };
+            let v = Viewport { inner };
+            let flushed = if v.inner.closed.get() { Ok(None) } else { v.inner.chan.borrow().flush().map(Some) };
+            match flushed {
+                Ok(Some(false)) => return glib::ControlFlow::Continue,
+                Ok(Some(true)) => eprintln!("tab: the session read again after {} ms", started.elapsed().as_millis()),
+                Ok(None) => {}
+                Err(e) => {
+                    eprintln!("tab: {e}");
+                    v.closed();
+                }
+            }
+            v.inner.writing.set(false);
+            glib::ControlFlow::Break
+        });
     }
 
     /// The socket has something: read and act on every whole message. False once closed.
