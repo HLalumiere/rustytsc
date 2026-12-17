@@ -4,9 +4,14 @@
 
 use super::App;
 
-/// Whether we run under WSL (WSLg's compositor).
+/// Whether we run under WSL (Windows underneath).
 pub(super) fn is_wsl() -> bool {
     promptproto::is_wsl()
+}
+
+/// Whether the compositor is WSLg's.
+pub(super) fn is_wslg() -> bool {
+    promptproto::is_wslg()
 }
 
 /// The app_id our windows carry, which desktops match to a desktop entry for the icon
@@ -18,7 +23,7 @@ pub(super) fn app_id() -> &'static str {
 impl App {
     /// Every capability with its answer and the reason.
     pub fn capabilities(&self) -> Vec<(&'static str, bool, String)> {
-        let wsl = is_wsl();
+        let (wsl, wslg) = (is_wsl(), is_wslg());
         let mut out = Vec::new();
         out.push(match &self.gpu {
             Some(g) => ("gpu", true, format!("EGL/GLES on {}", crate::prompt::clean(&g.renderer_name(), false))),
@@ -36,11 +41,11 @@ impl App {
             inhibit,
             if inhibit { "zwp_keyboard_shortcuts_inhibit_manager_v1".into() } else { "the compositor lacks zwp_keyboard_shortcuts_inhibit_manager_v1".into() },
         ));
-        let lock = self.rel.available() && !wsl;
+        let lock = self.rel.available() && !wslg;
         out.push((
             "pointer-lock",
             lock,
-            if wsl {
+            if wslg {
                 "WSLg accepts pointer locks but never applies them".into()
             } else if lock {
                 "pointer constraints and relative pointer".into()
@@ -81,12 +86,12 @@ impl App {
 }
 
 /// Where rustytsc's desktop entry is installed, among the folders the compositor reads
-/// (WSLg: only the system ones).
+/// (WSLg's: only the system ones).
 fn desktop_entry() -> Option<String> {
     let file = "applications/io.github.hlalumiere.rustytsc.desktop";
     // Where to look, and how to name it (the home folder as ~, kept out of results).
     let mut dirs = vec![("/usr/local/share".to_string(), "/usr/local/share"), ("/usr/share".to_string(), "/usr/share")];
-    if !is_wsl() {
+    if !is_wslg() {
         if let Some(home) = std::env::var_os("HOME") {
             dirs.insert(0, (format!("{}/.local/share", home.to_string_lossy()), "~/.local/share"));
         }

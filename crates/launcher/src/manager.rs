@@ -27,7 +27,39 @@ pub struct Manager {
     expanded: RefCell<HashSet<NodeId>>,
     /// Set while the tree is rebuilt, so selection changes stay quiet.
     rebuilding: Cell<bool>,
+    /// The right side: the selected entry's details, or the tabs once any is open.
+    right: gtk::Stack,
+    /// Sessions shown in tabs.
+    tabs: adw::TabView,
+    /// The tab whose context menu is open.
     me: Weak<Manager>,
+}
+
+/// A header bar for a main window (the manager, a session's window): minimize and
+/// maximize, even where the desktop's layout leaves them out (GNOME's default, and so
+/// WSLg's, is close alone).
+pub fn header_bar() -> adw::HeaderBar {
+    let header = adw::HeaderBar::new();
+    let layout = gtk::Settings::default().and_then(|s| s.gtk_decoration_layout()).map(|l| l.to_string()).unwrap_or_default();
+    header.set_decoration_layout(Some(&with_min_max(&layout)));
+    header
+}
+
+/// A GTK decoration layout (`left:right`, buttons by name) with minimize and maximize
+/// beside close, on the side close is on (the right if there is none).
+fn with_min_max(layout: &str) -> String {
+    let (left, right) = layout.split_once(':').unwrap_or((layout, ""));
+    let mut sides: [Vec<&str>; 2] = [left, right].map(|s| s.split(',').filter(|b| !b.is_empty() && *b != "minimize" && *b != "maximize").collect());
+    let side = if sides[0].contains(&"close") { 0 } else { 1 };
+    let at = sides[side].iter().position(|b| *b == "close");
+    let v = &mut sides[side];
+    match at {
+        // Close on the left: it stays outermost, the others after it.
+        Some(i) if side == 0 => v.splice(i + 1..i + 1, ["minimize", "maximize"]).for_each(drop),
+        Some(i) => v.splice(i..i, ["minimize", "maximize"]).for_each(drop),
+        None => v.extend(["minimize", "maximize", "close"]),
+    }
+    format!("{}:{}", sides[0].join(","), sides[1].join(","))
 }
 
 /// The id a tree item stands for.
@@ -59,11 +91,13 @@ impl Manager {
             toasts: adw::ToastOverlay::new(),
             expanded: Default::default(),
             rebuilding: Cell::new(false),
+            right: gtk::Stack::new(),
+            tabs: adw::TabView::new(),
             me: me.clone(),
         });
         m.build();
         crate::window::fix_app_id(m.win.upcast_ref());
-        crate::wslg::fix_popups(m.win.upcast_ref());
+        crate::surfaces::fix_popups(m.win.upcast_ref());
         // Open the directory (the keyring, else its password), then fill the tree.
         let me = Rc::downgrade(&m);
         launcher.open_directory(
@@ -102,7 +136,7 @@ impl Manager {
     }
 
     fn build(self: &Rc<Self>) {
-        let header = adw::HeaderBar::new();
+        let header = header_bar();
         let icon = gtk::Image::from_icon_name(promptproto::APP_ID);
         icon.set_pixel_size(20);
         icon.set_margin_start(4);
@@ -148,7 +182,53 @@ impl Manager {
                 }
             }
         });
-        self.action("connect", |m| m.connect_selected());
+        self.action("connect", |m| m.connect_selected(true));
+        self.action("connect-window", |m| m.connect_selected(false));
+        self.action("tab-to-window", |m| {
+            if let Some(p) = m.tabs.selected_page() {
+                m.move_tab_to_window(&p.child());
+            }
+        });
+        self.action("tab-next-monitor", |m| m.tab_switch_monitor(true));
+        self.action("tab-previous-monitor", |m| m.tab_switch_monitor(false));
+        self.action("tab-fullscreen", |m| {
+            if let Some(v) = m.shown_viewport() {
+                v.detach_fullscreen();
+            }
+        });
+        self.action("tab-ctrl-alt-del", |m| {
+            if let Some(v) = m.shown_viewport() {
+                v.ctrl_alt_del();
+            }
+        });
+        {
+            let stats = gio::SimpleAction::new_stateful("tab-statistics", None, &false.to_variant());
+            let me = self.me.clone();
+            stats.connect_activate(move |a, _| {
+                let on = !a.state().and_then(|s| s.get::<bool>()).unwrap_or(false);
+                a.set_state(&on.to_variant());
+                if let Some(v) = me.upgrade().and_then(|m| m.shown_viewport()) {
+                    v.set_stats(on);
+                }
+            });
+            self.win.add_action(&stats);
+            let scaling = gio::SimpleAction::new_stateful("tab-scaling", Some(glib::VariantTy::STRING), &"resize".to_variant());
+            let me = self.me.clone();
+            scaling.connect_activate(move |a, target| {
+                let Some(t) = target.and_then(|t| t.get::<String>()) else { return };
+                let Some(s) = crate::session_window::scaling_of(&t) else { return };
+                a.set_state(&t.to_variant());
+                if let Some(v) = me.upgrade().and_then(|m| m.shown_viewport()) {
+                    v.set_scaling(s);
+                }
+            });
+            self.win.add_action(&scaling);
+        }
+        self.action("tab-close", |m| {
+            if let Some(p) = m.tabs.selected_page() {
+                m.tabs.close_page(&p);
+            }
+        });
         self.action("edit", |m| m.edit_selected());
         self.action("rename", |m| m.rename_selected());
         self.action("duplicate", |m| m.duplicate_selected());
@@ -179,7 +259,7 @@ impl Manager {
             list.connect_activate(move |_, pos| {
                 let Some(m) = me.upgrade() else { return };
                 m.selection.set_selected(pos);
-                m.connect_selected();
+                m.connect_selected(true);
             });
         }
         {
@@ -187,6 +267,7 @@ impl Manager {
             self.selection.connect_selected_notify(move |_| {
                 if let Some(m) = me.upgrade().filter(|m| !m.rebuilding.get()) {
                     m.show_details();
+                    m.show_right();
                 }
             });
         }
@@ -235,9 +316,72 @@ impl Manager {
         right.append(&self.details);
         let right_scroll = gtk::ScrolledWindow::builder().child(&right).hexpand(true).hscrollbar_policy(gtk::PolicyType::Never).build();
 
+        // Tabs: a session each. Closing one disconnects it; with none left, the details
+        // come back.
+        let tab_bar = adw::TabBar::builder().view(&self.tabs).autohide(false).build();
+        // Its tabs have no close button of their own: the one at the end of the buttons
+        // closes the tab shown (CSS: libadwaita has no setting for it).
+        tab_bar.add_css_class("session-tabs");
+        let css = gtk::CssProvider::new();
+        css.load_from_string(
+            "tabbar.session-tabs tab button.tab-close-button { min-width: 0; min-height: 0; margin: 0; padding: 0; border: none; opacity: 0; -gtk-icon-size: 0; }",
+        );
+        if let Some(d) = gtk::gdk::Display::default() {
+            gtk::style_context_add_provider_for_display(&d, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+        }
+        let tabs_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        tabs_box.append(&tab_bar);
+        tabs_box.append(&self.tabs);
+        self.right.add_named(&right_scroll, Some("details"));
+        self.right.add_named(&tabs_box, Some("tabs"));
+        self.right.set_visible_child_name("details");
+        {
+            let me = self.me.clone();
+            self.tabs.connect_close_page(move |view, page| {
+                // SAFETY: set in `add_tab` with this type, never changed. Closing the
+                // tab ends its session, unless the session is moving elsewhere.
+                if let Some(v) = unsafe { page.child().steal_data::<crate::viewport::Viewport>("viewport") } {
+                    if !v.take_moving() {
+                        v.disconnect();
+                    }
+                    v.reset_cursor();
+                }
+                // The viewport is free to show elsewhere.
+                if let Ok(holder) = page.child().downcast::<adw::Bin>() {
+                    holder.set_child(None::<&gtk::Widget>);
+                }
+                view.close_page_finish(page, true);
+                glib::Propagation::Stop
+            });
+            // Buttons at the end of the tab bar for the tab shown (no right-click menu).
+            tab_bar.set_end_action_widget(Some(&self.tab_buttons()));
+            self.tabs.connect_n_pages_notify(move |_| {
+                if let Some(m) = me.upgrade() {
+                    m.show_right();
+                }
+            });
+            // A tab chosen: its connection is selected in the tree (which shows the tab).
+            let me4 = self.me.clone();
+            self.tabs.connect_selected_page_notify(move |view| {
+                let (Some(m), Some(page)) = (me4.upgrade(), view.selected_page()) else { return };
+                m.refresh_tab_buttons();
+                let name = page.child().widget_name();
+                if m.selected().is_some_and(|id| id.to_string() == name.as_str()) {
+                    return;
+                }
+                let Some(tree) = m.selection.model().and_downcast::<gtk::TreeListModel>() else { return };
+                for i in 0..tree.n_items() {
+                    if tree.row(i).and_then(|r| item_id(r.upcast_ref())).is_some_and(|id| id.to_string() == name.as_str()) {
+                        m.selection.set_selected(i);
+                        return;
+                    }
+                }
+            });
+        }
+
         let paned = gtk::Paned::new(gtk::Orientation::Horizontal);
         paned.set_start_child(Some(&self.left));
-        paned.set_end_child(Some(&right_scroll));
+        paned.set_end_child(Some(&self.right));
         paned.set_resize_start_child(false);
         paned.set_shrink_start_child(false);
         paned.set_position(320);
@@ -590,6 +734,7 @@ impl Manager {
         let top = gio::Menu::new();
         if !is_group {
             top.append(Some("_Connect"), Some("win.connect"));
+            top.append(Some("Connect in Own _Window"), Some("win.connect-window"));
         }
         top.append(Some("_Edit…"), Some("win.edit"));
         menu.append_section(None, &top);
@@ -618,7 +763,7 @@ impl Manager {
             let p = p.clone();
             glib::idle_add_local_once(move || p.unparent());
         });
-        crate::wslg::hook_popovers(pop.upcast_ref());
+        crate::surfaces::hook_popovers(pop.upcast_ref());
         pop.popup();
     }
 
@@ -761,13 +906,212 @@ impl Manager {
         }
     }
 
-    fn connect_selected(self: &Rc<Self>) {
+    /// The tab showing entry `id`, if one does.
+    fn tab_of(&self, id: NodeId) -> Option<adw::TabPage> {
+        let name = id.to_string();
+        (0..self.tabs.n_pages()).map(|i| self.tabs.nth_page(i)).find(|p| p.child().widget_name() == name.as_str())
+    }
+
+    /// The tab showing `widget` (a viewport's, or the tab's own holder of it), if one does.
+    fn page_of(&self, widget: &gtk::Widget) -> Option<adw::TabPage> {
+        (0..self.tabs.n_pages()).map(|i| self.tabs.nth_page(i)).find(|p| &p.child() == widget || p.child().first_child().as_ref() == Some(widget))
+    }
+
+    /// Connect the selected connection: in a tab, or in a window of its own. Already
+    /// shown: its tab or window comes forward, or its tab becomes a window.
+    fn connect_selected(self: &Rc<Self>, in_tab: bool) {
         let Some(id) = self.selected() else { return };
         let Some(l) = self.launcher() else { return };
-        let is_conn = l.store().as_ref().and_then(|s| s.dir.get(id).map(|n| n.kind == Kind::Connection)).unwrap_or(false);
-        if is_conn {
+        let name = l.store().as_ref().and_then(|s| s.dir.get(id).filter(|n| n.kind == Kind::Connection).map(|n| n.name.clone()));
+        let Some(name) = name else { return };
+        if let Some(page) = self.tab_of(id) {
+            if in_tab {
+                self.tabs.set_selected_page(&page);
+                if let Some(w) = page.child().first_child() {
+                    w.grab_focus();
+                }
+            } else {
+                self.move_tab_to_window(&page.child());
+            }
+            return;
+        }
+        if l.present_window_of(id) {
+            return;
+        }
+        if !in_tab {
             l.connect_node(id, &[]);
             self.toast("Connecting…");
+            return;
+        }
+        // Windowed in the tab, whatever the connection's screen settings.
+        let Some(session) = l.connect_node_hosted(id, &["--host-tab".to_string()], true) else { return };
+        l.host_view(session, &name, Some(id), crate::app::Place::Tab);
+    }
+
+    /// The right side: the selected connection's tab if it has one, else the details.
+    fn show_right(&self) {
+        match self.selected().and_then(|id| self.tab_of(id)) {
+            Some(page) => {
+                self.tabs.set_selected_page(&page);
+                self.right.set_visible_child_name("tabs");
+            }
+            None => self.right.set_visible_child_name("details"),
+        }
+    }
+
+    /// Show viewport `v` in a new tab, in front.
+    pub fn add_tab(&self, v: &crate::viewport::Viewport) {
+        // The viewport goes in a holder of ours, which it leaves when the tab closes (a
+        // tab keeps its child inside its own container even after it closed).
+        let holder = adw::Bin::new();
+        holder.set_widget_name(&v.widget().widget_name());
+        holder.set_child(Some(v.widget()));
+        let page = self.tabs.append(&holder);
+        page.set_title(&crate::session_window::label(&v.name(), v.monitor()));
+        // With several remote monitors, the title says which one shows.
+        // The viewport keeps this callback, so it holds the viewport weakly.
+        let (weak, v2) = (page.downgrade(), v.downgrade());
+        let me = self.me.clone();
+        v.on_monitor(move |_, _| {
+            if let (Some(p), Some(v2)) = (weak.upgrade(), v2.upgrade()) {
+                p.set_title(&crate::session_window::label(&v2.name(), v2.monitor()));
+            }
+            if let Some(m) = me.upgrade() {
+                m.refresh_tab_buttons();
+            }
+        });
+        let me = self.me.clone();
+        v.on_stats(move |_| {
+            if let Some(m) = me.upgrade() {
+                m.refresh_tab_buttons();
+            }
+        });
+        let me = self.me.clone();
+        v.on_scaling(move |_| {
+            if let Some(m) = me.upgrade() {
+                m.refresh_tab_buttons();
+            }
+        });
+        page.set_loading(!v.has_picture());
+        // SAFETY: read back in the close handler with the same type.
+        unsafe { holder.set_data("viewport", v.clone()) };
+        self.tabs.set_selected_page(&page);
+        // Its connection selected, so the tab shows (also when it came from a window).
+        self.right.set_visible_child_name("tabs");
+        v.widget().grab_focus();
+        self.refresh_tab_buttons();
+    }
+
+    /// Bring the manager forward with the tab showing `widget` in front.
+    pub fn show_tab_of(&self, widget: &gtk::Widget) {
+        if let Some(p) = self.page_of(widget) {
+            self.tabs.set_selected_page(&p);
+            self.win.present();
+            widget.grab_focus();
+        }
+    }
+
+    /// The session's picture came: its tab stops showing it is loading.
+    pub fn tab_loaded(&self, widget: &gtk::Widget) {
+        if let Some(p) = self.page_of(widget) {
+            p.set_loading(false);
+        }
+    }
+
+    /// Close the tab showing `widget`, if one does; `moving`: the session goes on
+    /// elsewhere (a window, or its own windows), else it is disconnected. True if there
+    /// was one.
+    pub fn close_tab_of(&self, widget: &gtk::Widget, moving: bool) -> bool {
+        let Some(page) = self.page_of(widget) else { return false };
+        if moving {
+            // SAFETY: as in the close handler.
+            if let Some(v) = unsafe { page.child().data::<crate::viewport::Viewport>("viewport") } {
+                unsafe { v.as_ref() }.set_moving();
+            }
+        }
+        self.tabs.close_page(&page);
+        true
+    }
+
+    /// Move the session in the tab showing `widget` to a window of its own; the window.
+    pub fn move_tab_to_window(self: &Rc<Self>, widget: &gtk::Widget) -> Option<adw::ApplicationWindow> {
+        let page = self.page_of(widget)?;
+        // SAFETY: as in the close handler.
+        let v = unsafe { page.child().data::<crate::viewport::Viewport>("viewport") }.map(|v| unsafe { v.as_ref() }.clone())?;
+        // The window starts with the tab's size.
+        let scale = widget.native().and_then(|n| n.surface()).map_or(1.0, |s| s.scale());
+        let size = ((f64::from(widget.width()) * scale) as u32, (f64::from(widget.height()) * scale) as u32);
+        self.close_tab_of(widget, true);
+        let l = self.launcher()?;
+        Some(l.show_in_window(&v, Some(size)))
+    }
+
+    /// Show the next (`true`) or previous remote monitor in the tab the menu is for.
+    fn tab_switch_monitor(&self, next: bool) {
+        if let Some(v) = self.shown_viewport() {
+            v.switch_monitor(next);
+        }
+    }
+
+    /// The viewport of the tab shown.
+    fn shown_viewport(&self) -> Option<crate::viewport::Viewport> {
+        self.tabs.selected_page().as_ref().and_then(viewport_in)
+    }
+
+    /// The buttons at the end of the tab bar, for the tab shown.
+    fn tab_buttons(&self) -> gtk::Box {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        row.set_margin_end(4);
+        let button = |icon: &str, tip: &str, action: &str| {
+            let b = gtk::Button::builder().icon_name(icon).tooltip_text(tip).action_name(action).build();
+            b.add_css_class("flat");
+            b
+        };
+        // In the order the user set.
+        row.append(&button("window-new-symbolic", "Move to its own window", "win.tab-to-window"));
+        let scaling = gtk::MenuButton::builder()
+            .icon_name("zoom-fit-best-symbolic")
+            .tooltip_text("How the remote desktop fits the tab")
+            .menu_model(&crate::session_window::scaling_menu("win.tab-scaling"))
+            .build();
+        scaling.add_css_class("flat");
+        crate::surfaces::hook_popovers(scaling.upcast_ref());
+        row.append(&scaling);
+        row.append(&button("view-fullscreen-symbolic", "Full screen (Ctrl+Alt+Enter)", "win.tab-fullscreen"));
+        row.append(&button("go-previous-symbolic", "Previous remote monitor (Ctrl+Alt+PgUp)", "win.tab-previous-monitor"));
+        row.append(&button("go-next-symbolic", "Next remote monitor (Ctrl+Alt+PgDn)", "win.tab-next-monitor"));
+        row.append(&button("input-keyboard-symbolic", "Send Ctrl+Alt+Del", "win.tab-ctrl-alt-del"));
+        let stats = gtk::ToggleButton::builder().icon_name("help-about-symbolic").tooltip_text("Statistics (Ctrl+Alt+F12)").action_name("win.tab-statistics").build();
+        stats.add_css_class("flat");
+        row.append(&stats);
+        row.append(&button("window-close-symbolic", "Close the tab (disconnects)", "win.tab-close"));
+        row
+    }
+
+    /// The tab buttons' state for the tab shown: monitors only with several, the
+    /// statistics and scaling as they are.
+    fn refresh_tab_buttons(&self) {
+        let v = self.shown_viewport();
+        let several = v.as_ref().is_some_and(|v| v.monitor().is_some());
+        for name in ["win.tab-next-monitor", "win.tab-previous-monitor"] {
+            self.win.action_set_enabled(name, several);
+        }
+        let Some(v) = v else { return };
+        if let Some(a) = self.win.lookup_action("tab-statistics").and_downcast::<gio::SimpleAction>() {
+            a.set_state(&v.stats_shown().to_variant());
+        }
+        if let Some(a) = self.win.lookup_action("tab-scaling").and_downcast::<gio::SimpleAction>() {
+            a.set_state(&crate::session_window::scaling_name(v.scaling()).to_variant());
+        }
+    }
+
+    /// Disconnect every session shown in a tab (the manager is closing).
+    pub fn disconnect_tabs(&self) {
+        for i in 0..self.tabs.n_pages() {
+            // SAFETY: as in the close handler.
+            if let Some(v) = unsafe { self.tabs.nth_page(i).child().data::<crate::viewport::Viewport>("viewport") } {
+                unsafe { v.as_ref() }.disconnect();
+            }
         }
     }
 
@@ -1181,8 +1525,22 @@ fn ask_name(parent: &gtk::Window, heading: &str, current: &str, done: impl Fn(St
     d.present(Some(parent));
 }
 
+/// The viewport tab `page` shows.
+fn viewport_in(page: &adw::TabPage) -> Option<crate::viewport::Viewport> {
+    // SAFETY: set in `add_tab` with the same type.
+    unsafe { page.child().data::<crate::viewport::Viewport>("viewport") }.map(|v| unsafe { v.as_ref() }.clone())
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn minimize_and_maximize_beside_close() {
+        assert_eq!(with_min_max("appmenu:close"), "appmenu:minimize,maximize,close");
+        assert_eq!(with_min_max("close,minimize:icon"), "close,minimize,maximize:icon");
+        assert_eq!(with_min_max("menu:minimize,maximize,close"), "menu:minimize,maximize,close");
+        assert_eq!(with_min_max(""), ":minimize,maximize,close");
+    }
     use super::*;
 
     #[test]

@@ -135,7 +135,7 @@ pub fn quiet_driver_probing() {
     if std::env::var_os("EGL_LOG_LEVEL").is_none() {
         std::env::set_var("EGL_LOG_LEVEL", "fatal");
     }
-    if std::env::var_os("GALLIUM_DRIVER").is_none() && std::path::Path::new("/dev/dxg").exists() {
+    if std::env::var_os("GALLIUM_DRIVER").is_none() && promptproto::has_dxg() {
         std::env::set_var("GALLIUM_DRIVER", "d3d12");
     }
 }
@@ -171,7 +171,42 @@ pub struct Gpu {
     label: Option<(String, glow::Texture, (u32, u32))>,
     /// The scale the label was drawn at.
     label_scale: f64,
+    /// Offscreen drawing for a hosting app (`--host-fd`), made on first use.
+    host: Option<HostDraw>,
 }
+
+/// What [`Gpu::start_read`] draws with: a program keeping the texture's byte order, and
+/// a framebuffer at the tab's size.
+struct HostDraw {
+    program: glow::Program,
+    src_loc: Option<glow::UniformLocation>,
+    fbo: glow::Framebuffer,
+    texture: glow::Texture,
+    size: (u32, u32),
+    /// Where read pixels go, and its size in bytes.
+    pbo: glow::Buffer,
+    pbo_len: usize,
+    /// The read in flight.
+    read: Option<Read>,
+}
+
+/// A read-back in flight: done when `fence` is; each rectangle at its offset.
+struct Read {
+    fence: glow::Fence,
+    parts: Vec<(Rect, usize)>,
+    len: usize,
+}
+
+// As FRAGMENT without the swap: the texture's BGRA bytes come back from glReadPixels in
+// the same order, which is XRGB8888 in memory (what a hosting app is sent).
+const FRAGMENT_RAW: &str = "#version 300 es
+precision mediump float;
+in vec2 uv;
+uniform sampler2D tex;
+out vec4 color;
+void main() {
+    color = vec4(texture(tex, uv).rgb, 1.0);
+}";
 
 /// One window's EGL surface. Dropped before its Wayland surface.
 pub struct Target {
@@ -287,6 +322,7 @@ impl Gpu {
             key_locs,
             label: None,
             label_scale: 1.0,
+            host: None,
         })
     }
 
@@ -624,6 +660,158 @@ impl Target {
     /// The EGL surface size the last frame was drawn at.
     pub fn output_size(&self) -> (u32, u32) {
         self.out
+    }
+}
+
+impl Gpu {
+    /// For a hosting app: draw the `src` part of the desktop scaled to `out` (device
+    /// pixels) offscreen, and start reading back `rects` (in `out`'s pixels, top-left
+    /// origin) into a pixel buffer, without waiting for the GPU. Only those rectangles
+    /// are read, as only they changed. [`finish_read`](Self::finish_read) copies them
+    /// out once the GPU is done. False if a read is still in flight.
+    /// The picture goes into `place` (in `out`, from the top left); black around it.
+    pub fn start_read(&mut self, src: Rect, out: (u32, u32), place: Rect, rects: &[Rect]) -> Result<bool, String> {
+        let (dw, dh) = self.size;
+        let out = (out.0.max(1), out.1.max(1));
+        if self.host.as_ref().is_some_and(|h| h.read.is_some()) {
+            return Ok(false);
+        }
+        if dw == 0 || dh == 0 {
+            return Ok(true);
+        }
+        self.make_current()?;
+        let gl = &self.gl;
+        unsafe {
+            if self.host.is_none() {
+                let program = self::program(gl, VERTEX, FRAGMENT_RAW)?;
+                gl.use_program(Some(program));
+                if let Some(loc) = gl.get_uniform_location(program, "tex") {
+                    gl.uniform_1_i32(Some(&loc), 0);
+                }
+                let src_loc = gl.get_uniform_location(program, "src");
+                let fbo = gl.create_framebuffer()?;
+                let texture = gl.create_texture()?;
+                let pbo = gl.create_buffer()?;
+                self.host = Some(HostDraw { program, src_loc, fbo, texture, size: (0, 0), pbo, pbo_len: 0, read: None });
+            }
+            let h = self.host.as_mut().expect("just made");
+            if h.size != out {
+                gl.bind_texture(glow::TEXTURE_2D, Some(h.texture));
+                gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, out.0 as i32, out.1 as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, None);
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(h.fbo));
+                gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(h.texture), 0);
+                if gl.check_framebuffer_status(glow::FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE {
+                    gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+                    return Err("offscreen framebuffer incomplete".into());
+                }
+                h.size = out;
+            }
+            let src = clip_rect(src, dw, dh);
+            let (w, hgt) = (src.width.max(1) as u32, src.height.max(1) as u32);
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
+            let shrink = out.0 < w || out.1 < hgt;
+            if shrink && self.mips_stale {
+                gl.generate_mipmap(glow::TEXTURE_2D);
+                self.mips_stale = false;
+            }
+            let min = if shrink { glow::LINEAR_MIPMAP_LINEAR } else { glow::LINEAR };
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, min as i32);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(h.fbo));
+            let full = Rect { x: 0, y: 0, width: out.0 as i32, height: out.1 as i32 };
+            if place != full {
+                gl.viewport(0, 0, out.0 as i32, out.1 as i32);
+                gl.clear_color(0.0, 0.0, 0.0, 1.0);
+                gl.clear(glow::COLOR_BUFFER_BIT);
+            }
+            // GL's rows go bottom-up.
+            gl.viewport(place.x, out.1 as i32 - place.y - place.height, place.width, place.height);
+            gl.use_program(Some(h.program));
+            gl.uniform_4_f32(h.src_loc.as_ref(), src.x as f32 / dw as f32, src.y as f32 / dh as f32, w as f32 / dw as f32, hgt as f32 / dh as f32);
+            gl.bind_vertex_array(Some(self.vao));
+            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            // Each rectangle into the pixel buffer, one after another. GL's rows go
+            // bottom-up: read each at its mirrored place (its rows are turned round
+            // when copied out).
+            let parts: Vec<(Rect, usize)> = {
+                let mut at = 0;
+                rects
+                    .iter()
+                    .map(|r| clip_rect(*r, out.0, out.1))
+                    .filter(|r| r.width > 0 && r.height > 0)
+                    .map(|r| {
+                        let p = (r, at);
+                        at += r.width as usize * 4 * r.height as usize;
+                        p
+                    })
+                    .collect()
+            };
+            let len = parts.last().map_or(0, |(r, at)| at + r.width as usize * 4 * r.height as usize);
+            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(h.pbo));
+            if len > h.pbo_len {
+                gl.buffer_data_size(glow::PIXEL_PACK_BUFFER, len as i32, glow::STREAM_READ);
+                h.pbo_len = len;
+            }
+            gl.pixel_store_i32(glow::PACK_ALIGNMENT, 4);
+            for (r, at) in &parts {
+                let gy = out.1 as i32 - r.y - r.height;
+                gl.read_pixels(r.x, gy, r.width, r.height, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::BufferOffset(*at as u32));
+            }
+            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            let fence = gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0)?;
+            gl.flush();
+            h.read = Some(Read { fence, parts, len });
+        }
+        Ok(true)
+    }
+
+    /// A read started by [`start_read`](Self::start_read) is in flight.
+    pub fn reading(&self) -> bool {
+        self.host.as_ref().is_some_and(|h| h.read.is_some())
+    }
+
+    /// Copy the read rectangles into `dst` (XRGB8888, `stride` bytes a row, the read's
+    /// size), once the GPU is done: false if it isn't yet (with `wait`, waits for it).
+    /// Without `dst`, the read is dropped.
+    pub fn finish_read(&mut self, dst: Option<&mut [u8]>, stride: usize, wait: bool) -> Result<bool, String> {
+        let Some(h) = self.host.as_mut() else { return Ok(true) };
+        let Some(read) = h.read.as_ref() else { return Ok(true) };
+        let egl = &self.egl;
+        egl.make_current(self.display, NO_SURFACE, NO_SURFACE, Some(self.context)).map_err(|e| format!("eglMakeCurrent: {e}"))?;
+        let gl = &self.gl;
+        unsafe {
+            let timeout = if wait { 1_000_000_000 } else { 0 };
+            let state = gl.client_wait_sync(read.fence, glow::SYNC_FLUSH_COMMANDS_BIT, timeout);
+            if state == glow::TIMEOUT_EXPIRED && !wait {
+                return Ok(false);
+            }
+            let read = h.read.take().expect("checked");
+            gl.delete_sync(read.fence);
+            if state == glow::WAIT_FAILED {
+                return Err("waiting for the GPU failed".into());
+            }
+            let (Some(dst), true) = (dst, read.len > 0) else { return Ok(true) };
+            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(h.pbo));
+            let mapped = gl.map_buffer_range(glow::PIXEL_PACK_BUFFER, 0, read.len as i32, glow::MAP_READ_BIT);
+            if mapped.is_null() {
+                gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
+                return Err("couldn't map the read pixels".into());
+            }
+            let all = std::slice::from_raw_parts(mapped, read.len);
+            for (r, at) in &read.parts {
+                let row = r.width as usize * 4;
+                for i in 0..r.height as usize {
+                    let from = &all[at + (r.height as usize - 1 - i) * row..][..row];
+                    let to = (r.y as usize + i) * stride + r.x as usize * 4;
+                    if let Some(d) = dst.get_mut(to..to + row) {
+                        d.copy_from_slice(from);
+                    }
+                }
+            }
+            gl.unmap_buffer(glow::PIXEL_PACK_BUFFER);
+            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
+        }
+        Ok(true)
     }
 }
 

@@ -7,10 +7,13 @@
 
 mod app;
 mod appearance;
+mod clipboard;
 mod args;
 mod devices;
 mod dircli;
 mod manager;
+mod session_window;
+mod viewport;
 mod share;
 mod model;
 mod prompts;
@@ -18,7 +21,7 @@ mod resize;
 mod spawn;
 mod store;
 mod window;
-mod wslg;
+mod surfaces;
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -54,7 +57,14 @@ fn main() -> ExitCode {
             let cwd = std::env::current_dir().ok();
             let a = args::Args { action: Action::Import { paths, into }, ..a }.resolve(cwd.as_deref());
             let Action::Import { paths, into } = a.action else { unreachable!() };
-            return dircli::import(&paths, into.as_deref());
+            let allow = match dircli::allowed(&a.pass) {
+                Ok(allow) => allow,
+                Err(e) => {
+                    eprintln!("rustytsc: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            return dircli::import(&paths, into.as_deref(), &allow);
         }
         Action::DirectoryPassword => return dircli::set_password(),
         _ => {}
@@ -75,7 +85,7 @@ fn main() -> ExitCode {
         app.connect_startup(move |app| {
             gtk::Window::set_default_icon_name(promptproto::APP_ID);
             appearance::install(app);
-            wslg::fit_shadows();
+            surfaces::fit_shadows();
             *launcher.borrow_mut() = Some(app::Launcher::new(app.clone(), binary.clone(), inherit));
         });
     }
@@ -121,7 +131,7 @@ fn quiet_driver_probing() {
     if std::env::var_os("EGL_LOG_LEVEL").is_none() {
         std::env::set_var("EGL_LOG_LEVEL", "fatal");
     }
-    if std::env::var_os("GALLIUM_DRIVER").is_none() && promptproto::is_wsl() {
+    if std::env::var_os("GALLIUM_DRIVER").is_none() && promptproto::has_dxg() {
         std::env::set_var("GALLIUM_DRIVER", "d3d12");
     }
 }

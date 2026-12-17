@@ -53,6 +53,9 @@ pub fn windows_dark(reg_output: &str) -> Option<bool> {
 
 /// Ask Windows (on WSL, about 50 ms through interop); `None` if it can't be asked.
 fn ask_windows() -> Option<bool> {
+    if !promptproto::is_wsl() {
+        return None;
+    }
     let out = std::process::Command::new("reg.exe")
         .args(["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "/v", "AppsUseLightTheme"])
         .stderr(std::process::Stdio::null())
@@ -67,7 +70,8 @@ fn apply(a: Appearance) {
         Appearance::Light => adw::ColorScheme::ForceLight,
         Appearance::Dark => adw::ColorScheme::ForceDark,
         // The desktop's setting when it has one (through the settings portal).
-        Appearance::System if sm.system_supports_color_schemes() || !promptproto::is_wsl() => adw::ColorScheme::Default,
+        Appearance::System if sm.system_supports_color_schemes() => adw::ColorScheme::Default,
+        // Else Windows' choice, where Windows is there to ask (WSL); `None` elsewhere.
         Appearance::System => match ask_windows() {
             Some(true) => adw::ColorScheme::ForceDark,
             Some(false) => adw::ColorScheme::ForceLight,

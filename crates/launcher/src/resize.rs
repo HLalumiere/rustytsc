@@ -34,9 +34,10 @@ pub fn with_grips(win: &gtk::Window, child: &impl IsA<gtk::Widget>) -> gtk::Over
         g.set_cursor_from_name(Some(cursor));
         let click = gtk::GestureClick::new();
         click.set_button(gdk::BUTTON_PRIMARY);
-        let w = win.clone();
+        // Weakly: the window owns the grip, and a strong hold would keep it alive.
+        let w = win.downgrade();
         click.connect_pressed(move |gesture, _, x, y| {
-            let Some(widget) = gesture.widget() else { return };
+            let (Some(widget), Some(w)) = (gesture.widget(), w.upgrade()) else { return };
             let Some(surface) = w.surface() else { return };
             let Ok(toplevel) = surface.downcast::<gdk::Toplevel>() else { return };
             // Surface coordinates: the window's, plus where the window sits in its

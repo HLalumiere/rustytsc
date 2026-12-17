@@ -1,0 +1,1276 @@
+//! The host protocol: the rustytsc app and a session it shows in a tab (PLAN.md, "The
+//! app", §5.1).
+//!
+//! A second socket pair beside the prompt socket, given to the session as `--host-fd=N`.
+//! It is a stream socket carrying binary messages, each one
+//!
+//! ```text
+//! u32 length (little-endian, of what follows) | u8 tag | u8 descriptors | payload
+//! ```
+//!
+//! with any file descriptors (shared-memory buffers) passed beside it by SCM_RIGHTS.
+//! Linux delivers a message's descriptors no later than its first byte, so the reader
+//! keeps them in arrival order and each message takes as many as its header says.
+//! Everything read is checked: the size limit, known tags, the descriptor count each
+//! message must carry, string and list lengths against what is left, and no trailing
+//! bytes.
+
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::io::{self, Write};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixStream;
+
+pub mod shm;
+
+/// The session's option naming its end of the host socket.
+pub const OPTION: &str = "--host-fd";
+
+/// The protocol version, sent in [`ToApp::Hello`]; the app refuses another.
+pub const VERSION: u16 = 3;
+
+/// The largest message (header excluded): a 512 × 512 cursor, or a clipboard chunk.
+pub const MAX_MESSAGE: usize = 4 * 1024 * 1024;
+
+/// Clipboard data travels in chunks of at most this many bytes.
+pub const CLIP_CHUNK: usize = 1024 * 1024;
+
+/// A MIME type offered with every clipboard that holds remote data (a session's own,
+/// or the app's for one): sessions don't offer it back to their server.
+pub const OWNER_MIME: &str = "application/x-rustytsc-remote";
+
+/// The most descriptors one message carries (a pool of buffers).
+pub const MAX_FDS: usize = 4;
+
+/// The longest string (a MIME type, a title, a cursor name).
+pub const MAX_STRING: usize = 4096;
+
+const HEADER: usize = 6;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("host socket: {0}")]
+    Io(#[from] io::Error),
+    #[error("the other end closed the host socket")]
+    Closed,
+    #[error("the other end stopped reading ({0} bytes wait)")]
+    Stalled(usize),
+    #[error("malformed host message: {0}")]
+    Malformed(String),
+}
+
+fn bad<T>(what: impl Into<String>) -> Result<T, Error> {
+    Err(Error::Malformed(what.into()))
+}
+
+/// A rectangle in device pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Rect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Pixel formats, as DRM fourcc codes.
+pub mod fourcc {
+    /// `XR24`: 32-bit BGRx, little-endian (what the session renders).
+    pub const XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
+    /// `AR24`: 32-bit BGRA, little-endian (cursor images).
+    pub const ARGB8888: u32 = u32::from_le_bytes(*b"AR24");
+}
+
+/// One buffer of a pool: its descriptor travels beside the message, in the same order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BufferInfo {
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    /// A [`fourcc`] code.
+    pub format: u32,
+    pub offset: u32,
+    /// The DRM format modifier of a dmabuf; 0 (linear) for shared memory.
+    pub modifier: u64,
+}
+
+/// Whether a pool is shared memory (memfd) or dmabuf.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BufferKind {
+    Shm,
+    Dmabuf,
+}
+
+/// Session → app.
+#[derive(Debug)]
+pub enum ToApp {
+    /// First message: the protocol version, whether it can export dmabuf, whether it
+    /// shows itself in windows of its own (full screen, several monitors, RemoteApp: then
+    /// no frames come until the app attaches it), and whether it is in its own full screen
+    /// (leaving it asks the app to take it back: [`ToApp::WantAttach`]; with several
+    /// monitors the app then shows one at a time, [`ToApp::Monitor`]).
+    Hello { version: u16, dmabuf: bool, own_window: bool, fullscreen: bool },
+    /// A new pool of buffers (2–3), replacing the last one; `serial` names it in frames.
+    Buffers { serial: u32, kind: BufferKind, buffers: Vec<BufferInfo>, fds: Vec<OwnedFd> },
+    /// Buffer `buffer` of pool `pool` holds a new frame; only `damage` changed since
+    /// this buffer was last shown. The app sends [`ToSession::Release`] once shown.
+    Frame { pool: u32, buffer: u8, damage: Vec<Rect> },
+    /// A cursor image (ARGB8888, `width * 4` per row) with its hotspot.
+    Cursor { width: u32, height: u32, hot_x: u32, hot_y: u32, pixels: Vec<u8> },
+    /// A system cursor by its CSS name (`text`, `pointer`, ...).
+    CursorNamed(String),
+    CursorHidden,
+    /// The statistics overlay as its own image (ARGB8888, premultiplied), shown 1:1 at
+    /// `x`, `y` (device pixels from the view's top left); empty to hide it.
+    Overlay { x: u32, y: u32, width: u32, height: u32, pixels: Vec<u8> },
+    /// The remote clipboard changed: what it offers, as MIME types.
+    ClipOffer { mimes: Vec<String> },
+    /// Data the app asked for with [`ToSession::ClipRequest`], in chunks (`more` until the last).
+    ClipData { mime: String, data: Vec<u8>, more: bool },
+    /// The app asked for a format the remote doesn't give (or it failed).
+    ClipFailed { mime: String },
+    /// The remote pastes what was copied locally: send it as `mime`
+    /// ([`ToSession::ClipData`], or [`ToSession::ClipFailed`]).
+    ClipRequest { mime: String },
+    Title(String),
+    /// The remote wants relative mouse motion (games, 3D), or no longer.
+    WantRelativePointer(bool),
+    /// The session shows itself in its own windows now; frames stop.
+    Detached,
+    /// Back in the tab; frames come again (a new pool first).
+    Attached,
+    /// In its own full screen (from `Detach(Fullscreen)` or from the start), the user
+    /// left full screen: the app shows it again and sends `Attach`.
+    WantAttach,
+    /// A multi-monitor desktop shows one remote monitor at a time: monitor `index` (from
+    /// 0) of `count`, `width` × `height` desktop pixels. Sent on attaching and on each
+    /// change; `count` 1 or less: no choice.
+    Monitor { index: u32, count: u32, width: u32, height: u32 },
+    /// How the desktop fits the view (sent on attaching and when it changes).
+    Scaling(Scaling),
+}
+
+/// How the remote desktop fits the app's view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scaling {
+    /// The remote desktop (with several monitors, the one shown) takes the view's size.
+    Resize,
+    /// The desktop keeps its size; the picture is stretched to the view.
+    Stretch,
+    /// The desktop keeps its size; the picture is scaled to fit, its shape kept, black
+    /// around it.
+    Fit,
+}
+
+impl Scaling {
+    fn code(self) -> u8 {
+        match self {
+            Scaling::Resize => 0,
+            Scaling::Stretch => 1,
+            Scaling::Fit => 2,
+        }
+    }
+
+    fn from_code(c: u8) -> Result<Self, Error> {
+        Ok(match c {
+            0 => Scaling::Resize,
+            1 => Scaling::Stretch,
+            2 => Scaling::Fit,
+            _ => return bad("unknown scaling"),
+        })
+    }
+}
+
+/// Keyboard combinations the app sends rather than captures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Keys {
+    CtrlAltDel,
+    /// Alt+Tab, Win and the like while keys are given back to the app.
+    AltTab,
+    Win,
+    PrintScreen,
+}
+
+/// Touch event kinds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TouchKind {
+    Down,
+    Motion,
+    Up,
+    Cancel,
+}
+
+/// Where a detached session goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Detach {
+    /// Full screen on these monitors (the app's monitor indexes, as the session lists
+    /// them); none: where the session would go full screen by itself.
+    Fullscreen { monitors: Vec<u32> },
+    /// Its own window.
+    Window,
+}
+
+/// App → session.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ToSession {
+    /// The tab's size in device pixels, and the scale (device pixels per logical one).
+    Size { width: u32, height: u32, scale: f64 },
+    /// The viewport got or lost the keyboard; `keys` are evdev codes held on entering.
+    Focus { focused: bool, keys: Vec<u32> },
+    /// A key by evdev code.
+    Key { code: u32, pressed: bool },
+    /// The pointer at device pixels inside the viewport.
+    Pointer { x: f64, y: f64 },
+    /// A button by evdev code (`BTN_LEFT` = 0x110, ...).
+    Button { button: u32, pressed: bool },
+    /// Scrolling in 120ths of a wheel step (positive: down or right).
+    Axis { horizontal: bool, value120: i32 },
+    /// Relative motion in device pixels (with the relative pointer).
+    Relative { dx: f64, dy: f64 },
+    Touch { id: i32, kind: TouchKind, x: f64, y: f64 },
+    /// A pen: position, pressure 0–1, tilt in degrees, and whether it touches.
+    Tablet { x: f64, y: f64, pressure: f64, tilt_x: f64, tilt_y: f64, down: bool },
+    /// Buffer `buffer` of pool `pool` is shown: the session may draw into it again.
+    Release { pool: u32, buffer: u8 },
+    /// The local clipboard changed: what it offers.
+    ClipOffer { mimes: Vec<String> },
+    /// Ask for the remote clipboard as `mime`.
+    ClipRequest { mime: String },
+    /// Local clipboard data the session asked for with [`ToApp::ClipRequest`], in chunks
+    /// (`more` until the last).
+    ClipData { mime: String, data: Vec<u8>, more: bool },
+    /// The local clipboard couldn't give what the session asked for.
+    ClipFailed { mime: String },
+    Detach(Detach),
+    Attach,
+    Scaling(Scaling),
+    Stats(bool),
+    SendKeys(Keys),
+    Disconnect,
+    /// Show the next (`true`) or previous remote monitor (see [`ToApp::Monitor`]).
+    Monitor { next: bool },
+}
+
+// --- Encoding --------------------------------------------------------------------
+
+/// A message being written: its payload, and the descriptors going with it.
+#[derive(Default)]
+struct Writer {
+    buf: Vec<u8>,
+}
+
+impl Writer {
+    fn u8(&mut self, v: u8) {
+        self.buf.push(v);
+    }
+    fn bool(&mut self, v: bool) {
+        self.u8(v as u8);
+    }
+    fn u16(&mut self, v: u16) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+    fn u32(&mut self, v: u32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+    fn i32(&mut self, v: i32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+    fn u64(&mut self, v: u64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+    fn f64(&mut self, v: f64) {
+        self.u64(v.to_bits());
+    }
+    fn bytes(&mut self, v: &[u8]) {
+        self.u32(v.len() as u32);
+        self.buf.extend_from_slice(v);
+    }
+    fn str(&mut self, v: &str) {
+        self.bytes(v.as_bytes());
+    }
+    fn strs(&mut self, v: &[String]) {
+        self.u32(v.len() as u32);
+        for s in v {
+            self.str(s);
+        }
+    }
+    fn rect(&mut self, r: &Rect) {
+        for v in [r.x, r.y, r.width, r.height] {
+            self.u32(v);
+        }
+    }
+}
+
+/// A message being read, every read bounded by what is left.
+struct Reader<'a> {
+    buf: &'a [u8],
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], Error> {
+        if n > self.buf.len() {
+            return bad("cut short");
+        }
+        let (a, b) = self.buf.split_at(n);
+        self.buf = b;
+        Ok(a)
+    }
+    fn u8(&mut self) -> Result<u8, Error> {
+        Ok(self.take(1)?[0])
+    }
+    fn bool(&mut self) -> Result<bool, Error> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => bad("not a boolean"),
+        }
+    }
+    fn u16(&mut self) -> Result<u16, Error> {
+        Ok(u16::from_le_bytes(self.take(2)?.try_into().expect("2 bytes")))
+    }
+    fn u32(&mut self) -> Result<u32, Error> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().expect("4 bytes")))
+    }
+    fn i32(&mut self) -> Result<i32, Error> {
+        Ok(i32::from_le_bytes(self.take(4)?.try_into().expect("4 bytes")))
+    }
+    fn u64(&mut self) -> Result<u64, Error> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().expect("8 bytes")))
+    }
+    fn f64(&mut self) -> Result<f64, Error> {
+        let v = f64::from_bits(self.u64()?);
+        if !v.is_finite() {
+            return bad("not a finite number");
+        }
+        Ok(v)
+    }
+    fn bytes(&mut self) -> Result<Vec<u8>, Error> {
+        let n = self.u32()? as usize;
+        Ok(self.take(n)?.to_vec())
+    }
+    fn str(&mut self) -> Result<String, Error> {
+        let n = self.u32()? as usize;
+        if n > MAX_STRING {
+            return bad("string too long");
+        }
+        String::from_utf8(self.take(n)?.to_vec()).or_else(|_| bad("not UTF-8"))
+    }
+    /// A count of items each at least `min` bytes long: no more than could fit.
+    fn count(&mut self, min: usize) -> Result<usize, Error> {
+        let n = self.u32()? as usize;
+        if n.saturating_mul(min) > self.buf.len() {
+            return bad("list longer than the message");
+        }
+        Ok(n)
+    }
+    fn strs(&mut self) -> Result<Vec<String>, Error> {
+        let n = self.count(4)?;
+        (0..n).map(|_| self.str()).collect()
+    }
+    fn rect(&mut self) -> Result<Rect, Error> {
+        Ok(Rect { x: self.u32()?, y: self.u32()?, width: self.u32()?, height: self.u32()? })
+    }
+    fn end(&self) -> Result<(), Error> {
+        if self.buf.is_empty() {
+            Ok(())
+        } else {
+            bad("trailing bytes")
+        }
+    }
+}
+
+/// A message of either direction.
+pub trait Message: Sized {
+    /// The tag and payload, and the descriptors to pass with it.
+    fn encode(&self) -> (u8, Vec<u8>, Vec<RawFd>);
+    /// The message from its tag, payload and descriptors.
+    fn decode(tag: u8, payload: &[u8], fds: Vec<OwnedFd>) -> Result<Self, Error>;
+}
+
+fn no_fds(fds: &[OwnedFd]) -> Result<(), Error> {
+    if fds.is_empty() {
+        Ok(())
+    } else {
+        bad("unexpected descriptors")
+    }
+}
+
+/// Image pixels: exactly `width * height * 4` bytes, within the limits.
+fn check_image(width: u32, height: u32, pixels: &[u8]) -> Result<(), Error> {
+    if width > 4096 || height > 4096 || pixels.len() != width as usize * height as usize * 4 {
+        return bad("image size doesn't match its pixels");
+    }
+    Ok(())
+}
+
+impl Message for ToApp {
+    fn encode(&self) -> (u8, Vec<u8>, Vec<RawFd>) {
+        let mut w = Writer::default();
+        let mut fds = Vec::new();
+        let tag = match self {
+            ToApp::Hello { version, dmabuf, own_window, fullscreen } => {
+                w.u16(*version);
+                w.bool(*dmabuf);
+                w.bool(*own_window);
+                w.bool(*fullscreen);
+                1
+            }
+            ToApp::Buffers { serial, kind, buffers, fds: f } => {
+                w.u32(*serial);
+                w.u8(match kind {
+                    BufferKind::Shm => 0,
+                    BufferKind::Dmabuf => 1,
+                });
+                w.u32(buffers.len() as u32);
+                for b in buffers {
+                    for v in [b.width, b.height, b.stride, b.format, b.offset] {
+                        w.u32(v);
+                    }
+                    w.u64(b.modifier);
+                }
+                fds = f.iter().map(|f| f.as_raw_fd()).collect();
+                2
+            }
+            ToApp::Frame { pool, buffer, damage } => {
+                w.u32(*pool);
+                w.u8(*buffer);
+                w.u32(damage.len() as u32);
+                for r in damage {
+                    w.rect(r);
+                }
+                3
+            }
+            ToApp::Cursor { width, height, hot_x, hot_y, pixels } => {
+                for v in [*width, *height, *hot_x, *hot_y] {
+                    w.u32(v);
+                }
+                w.bytes(pixels);
+                4
+            }
+            ToApp::CursorNamed(name) => {
+                w.str(name);
+                5
+            }
+            ToApp::CursorHidden => 6,
+            ToApp::Overlay { x, y, width, height, pixels } => {
+                for v in [*x, *y, *width, *height] {
+                    w.u32(v);
+                }
+                w.bytes(pixels);
+                7
+            }
+            ToApp::ClipOffer { mimes } => {
+                w.strs(mimes);
+                8
+            }
+            ToApp::ClipData { mime, data, more } => {
+                w.str(mime);
+                w.bytes(data);
+                w.bool(*more);
+                9
+            }
+            ToApp::ClipFailed { mime } => {
+                w.str(mime);
+                10
+            }
+            ToApp::Title(t) => {
+                w.str(t);
+                11
+            }
+            ToApp::WantRelativePointer(on) => {
+                w.bool(*on);
+                12
+            }
+            ToApp::Detached => 13,
+            ToApp::Attached => 14,
+            ToApp::WantAttach => 15,
+            ToApp::Monitor { index, count, width, height } => {
+                for v in [*index, *count, *width, *height] {
+                    w.u32(v);
+                }
+                16
+            }
+            ToApp::Scaling(s) => {
+                w.u8(s.code());
+                17
+            }
+            ToApp::ClipRequest { mime } => {
+                w.str(mime);
+                18
+            }
+        };
+        (tag, w.buf, fds)
+    }
+
+    fn decode(tag: u8, payload: &[u8], fds: Vec<OwnedFd>) -> Result<Self, Error> {
+        let mut r = Reader { buf: payload };
+        if tag != 2 {
+            no_fds(&fds)?;
+        }
+        let m = match tag {
+            1 => ToApp::Hello { version: r.u16()?, dmabuf: r.bool()?, own_window: r.bool()?, fullscreen: r.bool()? },
+            2 => {
+                let serial = r.u32()?;
+                let kind = match r.u8()? {
+                    0 => BufferKind::Shm,
+                    1 => BufferKind::Dmabuf,
+                    _ => return bad("unknown buffer kind"),
+                };
+                let n = r.count(28)?;
+                if n == 0 || n > MAX_FDS || n != fds.len() {
+                    return bad("a pool needs 1 to 4 buffers, each with its descriptor");
+                }
+                let mut buffers = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let b = BufferInfo { width: r.u32()?, height: r.u32()?, stride: r.u32()?, format: r.u32()?, offset: r.u32()?, modifier: r.u64()? };
+                    if b.width == 0 || b.height == 0 || b.width > 16384 || b.height > 16384 || (b.stride as u64) < b.width as u64 * 4 {
+                        return bad("buffer size out of range");
+                    }
+                    buffers.push(b);
+                }
+                ToApp::Buffers { serial, kind, buffers, fds }
+            }
+            3 => {
+                let pool = r.u32()?;
+                let buffer = r.u8()?;
+                let n = r.count(16)?;
+                let damage = (0..n).map(|_| r.rect()).collect::<Result<_, _>>()?;
+                ToApp::Frame { pool, buffer, damage }
+            }
+            4 => {
+                let (width, height, hot_x, hot_y) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
+                let pixels = r.bytes()?;
+                check_image(width, height, &pixels)?;
+                if hot_x >= width.max(1) || hot_y >= height.max(1) {
+                    return bad("cursor hotspot outside the image");
+                }
+                ToApp::Cursor { width, height, hot_x, hot_y, pixels }
+            }
+            5 => ToApp::CursorNamed(r.str()?),
+            6 => ToApp::CursorHidden,
+            7 => {
+                let (x, y, width, height) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
+                let pixels = r.bytes()?;
+                check_image(width, height, &pixels)?;
+                ToApp::Overlay { x, y, width, height, pixels }
+            }
+            8 => ToApp::ClipOffer { mimes: r.strs()? },
+            9 => {
+                let (mime, data, more) = (r.str()?, r.bytes()?, r.bool()?);
+                if data.len() > CLIP_CHUNK {
+                    return bad("clipboard chunk too large");
+                }
+                ToApp::ClipData { mime, data, more }
+            }
+            10 => ToApp::ClipFailed { mime: r.str()? },
+            11 => ToApp::Title(r.str()?),
+            12 => ToApp::WantRelativePointer(r.bool()?),
+            13 => ToApp::Detached,
+            14 => ToApp::Attached,
+            15 => ToApp::WantAttach,
+            16 => {
+                let (index, count, width, height) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
+                if count > 64 || (count > 0 && index >= count) {
+                    return bad("monitor index outside the count");
+                }
+                ToApp::Monitor { index, count, width, height }
+            }
+            17 => ToApp::Scaling(Scaling::from_code(r.u8()?)?),
+            18 => ToApp::ClipRequest { mime: r.str()? },
+            _ => return bad(format!("unknown message {tag}")),
+        };
+        r.end()?;
+        Ok(m)
+    }
+}
+
+impl Message for ToSession {
+    fn encode(&self) -> (u8, Vec<u8>, Vec<RawFd>) {
+        let mut w = Writer::default();
+        let tag = match self {
+            ToSession::Size { width, height, scale } => {
+                w.u32(*width);
+                w.u32(*height);
+                w.f64(*scale);
+                1
+            }
+            ToSession::Focus { focused, keys } => {
+                w.bool(*focused);
+                w.u32(keys.len() as u32);
+                for k in keys {
+                    w.u32(*k);
+                }
+                2
+            }
+            ToSession::Key { code, pressed } => {
+                w.u32(*code);
+                w.bool(*pressed);
+                3
+            }
+            ToSession::Pointer { x, y } => {
+                w.f64(*x);
+                w.f64(*y);
+                4
+            }
+            ToSession::Button { button, pressed } => {
+                w.u32(*button);
+                w.bool(*pressed);
+                5
+            }
+            ToSession::Axis { horizontal, value120 } => {
+                w.bool(*horizontal);
+                w.i32(*value120);
+                6
+            }
+            ToSession::Relative { dx, dy } => {
+                w.f64(*dx);
+                w.f64(*dy);
+                7
+            }
+            ToSession::Touch { id, kind, x, y } => {
+                w.i32(*id);
+                w.u8(match kind {
+                    TouchKind::Down => 0,
+                    TouchKind::Motion => 1,
+                    TouchKind::Up => 2,
+                    TouchKind::Cancel => 3,
+                });
+                w.f64(*x);
+                w.f64(*y);
+                8
+            }
+            ToSession::Tablet { x, y, pressure, tilt_x, tilt_y, down } => {
+                for v in [*x, *y, *pressure, *tilt_x, *tilt_y] {
+                    w.f64(v);
+                }
+                w.bool(*down);
+                9
+            }
+            ToSession::Release { pool, buffer } => {
+                w.u32(*pool);
+                w.u8(*buffer);
+                10
+            }
+            ToSession::ClipOffer { mimes } => {
+                w.strs(mimes);
+                11
+            }
+            ToSession::ClipRequest { mime } => {
+                w.str(mime);
+                12
+            }
+            ToSession::ClipData { mime, data, more } => {
+                w.str(mime);
+                w.bytes(data);
+                w.bool(*more);
+                13
+            }
+            ToSession::Detach(d) => {
+                match d {
+                    Detach::Window => w.u8(0),
+                    Detach::Fullscreen { monitors } => {
+                        w.u8(1);
+                        w.u32(monitors.len() as u32);
+                        for m in monitors {
+                            w.u32(*m);
+                        }
+                    }
+                }
+                14
+            }
+            ToSession::Attach => 15,
+            ToSession::Scaling(s) => {
+                w.u8(s.code());
+                16
+            }
+            ToSession::Stats(on) => {
+                w.bool(*on);
+                17
+            }
+            ToSession::SendKeys(k) => {
+                w.u8(match k {
+                    Keys::CtrlAltDel => 0,
+                    Keys::AltTab => 1,
+                    Keys::Win => 2,
+                    Keys::PrintScreen => 3,
+                });
+                18
+            }
+            ToSession::Disconnect => 19,
+            ToSession::Monitor { next } => {
+                w.bool(*next);
+                20
+            }
+            ToSession::ClipFailed { mime } => {
+                w.str(mime);
+                21
+            }
+        };
+        (tag, w.buf, Vec::new())
+    }
+
+    fn decode(tag: u8, payload: &[u8], fds: Vec<OwnedFd>) -> Result<Self, Error> {
+        no_fds(&fds)?;
+        let mut r = Reader { buf: payload };
+        let m = match tag {
+            1 => {
+                let (width, height, scale) = (r.u32()?, r.u32()?, r.f64()?);
+                if width == 0 || height == 0 || width > 16384 || height > 16384 || !(0.25..=8.0).contains(&scale) {
+                    return bad("size out of range");
+                }
+                ToSession::Size { width, height, scale }
+            }
+            2 => {
+                let focused = r.bool()?;
+                let n = r.count(4)?;
+                if n > 256 {
+                    return bad("too many keys held");
+                }
+                let keys = (0..n).map(|_| r.u32()).collect::<Result<_, _>>()?;
+                ToSession::Focus { focused, keys }
+            }
+            3 => ToSession::Key { code: r.u32()?, pressed: r.bool()? },
+            4 => ToSession::Pointer { x: r.f64()?, y: r.f64()? },
+            5 => ToSession::Button { button: r.u32()?, pressed: r.bool()? },
+            6 => ToSession::Axis { horizontal: r.bool()?, value120: r.i32()? },
+            7 => ToSession::Relative { dx: r.f64()?, dy: r.f64()? },
+            8 => {
+                let id = r.i32()?;
+                let kind = match r.u8()? {
+                    0 => TouchKind::Down,
+                    1 => TouchKind::Motion,
+                    2 => TouchKind::Up,
+                    3 => TouchKind::Cancel,
+                    _ => return bad("unknown touch kind"),
+                };
+                ToSession::Touch { id, kind, x: r.f64()?, y: r.f64()? }
+            }
+            9 => ToSession::Tablet { x: r.f64()?, y: r.f64()?, pressure: r.f64()?.clamp(0.0, 1.0), tilt_x: r.f64()?, tilt_y: r.f64()?, down: r.bool()? },
+            10 => ToSession::Release { pool: r.u32()?, buffer: r.u8()? },
+            11 => ToSession::ClipOffer { mimes: r.strs()? },
+            12 => ToSession::ClipRequest { mime: r.str()? },
+            13 => {
+                let (mime, data, more) = (r.str()?, r.bytes()?, r.bool()?);
+                if data.len() > CLIP_CHUNK {
+                    return bad("clipboard chunk too large");
+                }
+                ToSession::ClipData { mime, data, more }
+            }
+            14 => ToSession::Detach(match r.u8()? {
+                0 => Detach::Window,
+                1 => {
+                    let n = r.count(4)?;
+                    if n > 64 {
+                        return bad("full screen on more than 64 monitors");
+                    }
+                    Detach::Fullscreen { monitors: (0..n).map(|_| r.u32()).collect::<Result<_, _>>()? }
+                }
+                _ => return bad("unknown detach target"),
+            }),
+            15 => ToSession::Attach,
+            16 => ToSession::Scaling(Scaling::from_code(r.u8()?)?),
+            17 => ToSession::Stats(r.bool()?),
+            18 => ToSession::SendKeys(match r.u8()? {
+                0 => Keys::CtrlAltDel,
+                1 => Keys::AltTab,
+                2 => Keys::Win,
+                3 => Keys::PrintScreen,
+                _ => return bad("unknown keys"),
+            }),
+            19 => ToSession::Disconnect,
+            20 => ToSession::Monitor { next: r.bool()? },
+            21 => ToSession::ClipFailed { mime: r.str()? },
+            _ => return bad(format!("unknown message {tag}")),
+        };
+        r.end()?;
+        Ok(m)
+    }
+}
+
+/// A message as it goes on the wire: header and payload, with its descriptors.
+pub fn frame<M: Message>(m: &M) -> Result<(Vec<u8>, Vec<RawFd>), Error> {
+    let (tag, payload, fds) = m.encode();
+    if payload.len() + 2 > MAX_MESSAGE {
+        return bad("message too large");
+    }
+    if fds.len() > MAX_FDS {
+        return bad("too many descriptors");
+    }
+    let mut out = Vec::with_capacity(HEADER + payload.len());
+    out.extend_from_slice(&((payload.len() + 2) as u32).to_le_bytes());
+    out.push(tag);
+    out.push(fds.len() as u8);
+    out.extend_from_slice(&payload);
+    Ok((out, fds))
+}
+
+/// The most [`Channel::queue`] holds for a peer that doesn't read: past this, it has
+/// stopped (the largest message the app queues is a clipboard's, at most 64 MiB).
+pub const MAX_QUEUED: usize = 256 << 20;
+
+/// One end of the host socket: sends messages of one direction, reads the other's.
+pub struct Channel {
+    sock: UnixStream,
+    buf: Vec<u8>,
+    fds: VecDeque<OwnedFd>,
+    eof: bool,
+    /// Messages [`Channel::queue`] framed and the socket hasn't taken yet, whole; the
+    /// first `out_at` bytes of the front one are gone.
+    out: RefCell<VecDeque<Vec<u8>>>,
+    out_at: Cell<usize>,
+}
+
+impl Channel {
+    pub fn new(sock: UnixStream) -> Channel {
+        Channel { sock, buf: Vec::new(), fds: VecDeque::new(), eof: false, out: RefCell::default(), out_at: Cell::new(0) }
+    }
+
+    /// A connected pair: (the app's end, the session's end).
+    pub fn pair() -> io::Result<(Channel, UnixStream)> {
+        let (a, b) = UnixStream::pair()?;
+        Ok((Channel::new(a), b))
+    }
+
+    /// The socket, to watch it in a main loop or set it non-blocking.
+    pub fn socket(&self) -> &UnixStream {
+        &self.sock
+    }
+
+    /// Send `m`: its descriptors go with its first bytes. Blocks until it is all written
+    /// (after anything [`Channel::queue`] left).
+    pub fn send<M: Message>(&self, m: &M) -> Result<(), Error> {
+        while !self.flush()? {
+            wait_writable(self.sock.as_raw_fd())?;
+        }
+        let (bytes, fds) = frame(m)?;
+        let mut sent = send_with_fds(self.sock.as_fd().as_raw_fd(), &bytes, &fds)?;
+        while sent < bytes.len() {
+            match (&self.sock).write(&bytes[sent..]) {
+                Ok(0) => return Err(Error::Closed),
+                Ok(n) => sent += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => wait_writable(self.sock.as_raw_fd())?,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+
+    /// Queue `m` and write what the socket takes now, never blocking: for an end whose
+    /// loop mustn't wait for a peer that stops reading (the app's main thread). True if
+    /// nothing is left; else [`Channel::flush`] goes on once the socket is writable.
+    /// Messages with descriptors can't be queued; past [`MAX_QUEUED`] the peer has
+    /// stopped ([`Error::Stalled`]).
+    pub fn queue<M: Message>(&self, m: &M) -> Result<bool, Error> {
+        let (bytes, fds) = frame(m)?;
+        if !fds.is_empty() {
+            return bad("descriptors can't be queued");
+        }
+        let waiting = self.queued();
+        if waiting + bytes.len() > MAX_QUEUED {
+            return Err(Error::Stalled(waiting));
+        }
+        self.out.borrow_mut().push_back(bytes);
+        self.flush()
+    }
+
+    /// Write what the socket takes of the queue now, never blocking. True if nothing is
+    /// left.
+    pub fn flush(&self) -> Result<bool, Error> {
+        let mut out = self.out.borrow_mut();
+        while let Some(front) = out.front() {
+            let at = self.out_at.get();
+            let rest = &front[at..];
+            // SAFETY: a live buffer for the call; MSG_DONTWAIT never blocks, MSG_NOSIGNAL
+            // turns a closed peer into EPIPE.
+            let n = unsafe { libc::send(self.sock.as_raw_fd(), rest.as_ptr().cast(), rest.len(), libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) };
+            if n < 0 {
+                let e = io::Error::last_os_error();
+                match e.kind() {
+                    io::ErrorKind::Interrupted => continue,
+                    io::ErrorKind::WouldBlock => return Ok(false),
+                    _ => return Err(e.into()),
+                }
+            }
+            if at + n as usize == front.len() {
+                out.pop_front();
+                self.out_at.set(0);
+            } else {
+                self.out_at.set(at + n as usize);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Bytes queued and not written yet.
+    pub fn queued(&self) -> usize {
+        self.out.borrow().iter().map(Vec::len).sum::<usize>() - self.out_at.get()
+    }
+
+    /// Read what has arrived (blocking if the socket blocks): bytes and descriptors.
+    /// `Ok(false)` once the other end has closed.
+    pub fn fill(&mut self) -> Result<bool, Error> {
+        if self.eof {
+            return Ok(false);
+        }
+        let mut chunk = vec![0u8; 64 * 1024];
+        let (n, fds) = recv_with_fds(self.sock.as_raw_fd(), &mut chunk)?;
+        self.fds.extend(fds);
+        if n == 0 {
+            self.eof = true;
+            return Ok(false);
+        }
+        self.buf.extend_from_slice(&chunk[..n]);
+        Ok(true)
+    }
+
+    /// The next whole message already read, if any.
+    pub fn try_next<M: Message>(&mut self) -> Result<Option<M>, Error> {
+        if self.buf.len() < HEADER {
+            return Ok(None);
+        }
+        let len = u32::from_le_bytes(self.buf[..4].try_into().expect("4 bytes")) as usize;
+        if !(2..=MAX_MESSAGE).contains(&len) {
+            return bad("message length out of range");
+        }
+        if self.buf.len() < 4 + len {
+            return Ok(None);
+        }
+        let (tag, nfds) = (self.buf[4], self.buf[5] as usize);
+        if nfds > MAX_FDS {
+            return bad("too many descriptors");
+        }
+        if self.fds.len() < nfds {
+            return bad("descriptors missing");
+        }
+        let fds: Vec<OwnedFd> = self.fds.drain(..nfds).collect();
+        let m = M::decode(tag, &self.buf[HEADER..4 + len], fds);
+        self.buf.drain(..4 + len);
+        m.map(Some)
+    }
+
+    /// The next message, reading as needed (blocking).
+    pub fn recv<M: Message>(&mut self) -> Result<M, Error> {
+        loop {
+            if let Some(m) = self.try_next()? {
+                return Ok(m);
+            }
+            if !self.fill()? {
+                return Err(Error::Closed);
+            }
+        }
+    }
+}
+
+fn wait_writable(fd: RawFd) -> io::Result<()> {
+    let mut p = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
+    // SAFETY: one valid pollfd.
+    if unsafe { libc::poll(&mut p, 1, -1) } < 0 {
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+/// `sendmsg` with the descriptors as SCM_RIGHTS: how many bytes went.
+fn send_with_fds(sock: RawFd, bytes: &[u8], fds: &[RawFd]) -> io::Result<usize> {
+    let mut iov = libc::iovec { iov_base: bytes.as_ptr() as *mut _, iov_len: bytes.len() };
+    // SAFETY: CMSG_SPACE is a size computation.
+    let space = unsafe { libc::CMSG_SPACE(std::mem::size_of_val(fds) as u32) } as usize;
+    let mut control = vec![0u8; if fds.is_empty() { 0 } else { space }];
+    // SAFETY: msghdr is plain data; zeroed is a valid empty one.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    if !fds.is_empty() {
+        msg.msg_control = control.as_mut_ptr() as *mut _;
+        msg.msg_controllen = control.len() as _;
+        // SAFETY: the control buffer has room for one header and the descriptors.
+        unsafe {
+            let c = libc::CMSG_FIRSTHDR(&msg);
+            (*c).cmsg_level = libc::SOL_SOCKET;
+            (*c).cmsg_type = libc::SCM_RIGHTS;
+            (*c).cmsg_len = libc::CMSG_LEN(std::mem::size_of_val(fds) as u32) as _;
+            std::ptr::copy_nonoverlapping(fds.as_ptr(), libc::CMSG_DATA(c) as *mut RawFd, fds.len());
+        }
+    }
+    loop {
+        // SAFETY: msg points at live buffers for the call.
+        let n = unsafe { libc::sendmsg(sock, &msg, libc::MSG_NOSIGNAL) };
+        if n >= 0 {
+            return Ok(n as usize);
+        }
+        let e = io::Error::last_os_error();
+        match e.kind() {
+            io::ErrorKind::Interrupted => {}
+            io::ErrorKind::WouldBlock => wait_writable(sock)?,
+            _ => return Err(e),
+        }
+    }
+}
+
+/// `recvmsg` into `buf`: the bytes read and any descriptors (close-on-exec).
+fn recv_with_fds(sock: RawFd, buf: &mut [u8]) -> io::Result<(usize, Vec<OwnedFd>)> {
+    let mut iov = libc::iovec { iov_base: buf.as_mut_ptr() as *mut _, iov_len: buf.len() };
+    // Room for a few messages' worth of descriptors in one read.
+    // SAFETY: CMSG_SPACE is a size computation.
+    let space = unsafe { libc::CMSG_SPACE((4 * MAX_FDS * std::mem::size_of::<RawFd>()) as u32) } as usize;
+    let mut control = vec![0u8; space];
+    // SAFETY: as above.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.as_mut_ptr() as *mut _;
+    msg.msg_controllen = control.len() as _;
+    let n = loop {
+        // SAFETY: msg points at live buffers for the call.
+        let n = unsafe { libc::recvmsg(sock, &mut msg, libc::MSG_CMSG_CLOEXEC) };
+        if n >= 0 {
+            break n as usize;
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    };
+    let mut fds = Vec::new();
+    // SAFETY: walking the control messages the kernel filled in.
+    unsafe {
+        let mut c = libc::CMSG_FIRSTHDR(&msg);
+        while !c.is_null() {
+            if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
+                let data = libc::CMSG_DATA(c) as *const RawFd;
+                let count = ((*c).cmsg_len as usize - libc::CMSG_LEN(0) as usize) / std::mem::size_of::<RawFd>();
+                for i in 0..count {
+                    fds.push(OwnedFd::from_raw_fd(std::ptr::read_unaligned(data.add(i))));
+                }
+            }
+            c = libc::CMSG_NXTHDR(&msg, c);
+        }
+    }
+    if msg.msg_flags & libc::MSG_CTRUNC != 0 {
+        return Err(io::Error::other("descriptors cut short (too many in one read)"));
+    }
+    Ok((n, fds))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A peer that doesn't read: queuing never blocks, the rest goes once it reads, in
+    /// order, and a blocking send waits for the queue first (issue #13).
+    #[test]
+    fn queued_messages_wait_for_a_peer_that_reads() {
+        let (app, sock) = Channel::pair().unwrap();
+        let mut session = Channel::new(sock);
+        let big = ToSession::ClipData { mime: "text/plain".into(), data: vec![7; 512 * 1024], more: true };
+        let mut all_sent = true;
+        let mut queued = 0;
+        while all_sent {
+            all_sent = app.queue(&big).unwrap();
+            queued += 1;
+        }
+        assert!(app.queued() > 0 && queued < 16, "the socket filled ({queued} queued, {} waiting)", app.queued());
+        app.queue(&ToSession::Stats(true)).unwrap();
+        let writer = std::thread::spawn(move || {
+            app.send(&ToSession::Attach).unwrap();
+            assert_eq!(app.queued(), 0);
+        });
+        for _ in 0..queued {
+            assert!(matches!(session.recv::<ToSession>().unwrap(), ToSession::ClipData { data, .. } if data.len() == 512 * 1024));
+        }
+        assert!(matches!(session.recv::<ToSession>().unwrap(), ToSession::Stats(true)));
+        assert!(matches!(session.recv::<ToSession>().unwrap(), ToSession::Attach));
+        writer.join().unwrap();
+    }
+
+    fn round_app(m: ToApp) -> ToApp {
+        let (bytes, fds) = frame(&m).unwrap();
+        assert!(fds.is_empty());
+        let len = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+        assert_eq!(len + 4, bytes.len());
+        ToApp::decode(bytes[4], &bytes[HEADER..], Vec::new()).unwrap()
+    }
+
+    fn round_session(m: ToSession) {
+        let (bytes, _) = frame(&m).unwrap();
+        assert_eq!(ToSession::decode(bytes[4], &bytes[HEADER..], Vec::new()).unwrap(), m);
+    }
+
+    #[test]
+    fn every_message_to_the_session_round_trips() {
+        for m in [
+            ToSession::Size { width: 1920, height: 1080, scale: 1.25 },
+            ToSession::Focus { focused: true, keys: vec![29, 56] },
+            ToSession::Key { code: 30, pressed: true },
+            ToSession::Pointer { x: 10.5, y: 20.25 },
+            ToSession::Button { button: 0x110, pressed: false },
+            ToSession::Axis { horizontal: true, value120: -120 },
+            ToSession::Relative { dx: -1.5, dy: 2.0 },
+            ToSession::Touch { id: 3, kind: TouchKind::Motion, x: 1.0, y: 2.0 },
+            ToSession::Tablet { x: 1.0, y: 2.0, pressure: 0.5, tilt_x: -10.0, tilt_y: 5.0, down: true },
+            ToSession::Release { pool: 7, buffer: 2 },
+            ToSession::ClipOffer { mimes: vec!["text/plain;charset=utf-8".into(), "image/png".into()] },
+            ToSession::ClipRequest { mime: "text/html".into() },
+            ToSession::ClipData { mime: "text/plain".into(), data: b"hello".to_vec(), more: true },
+            ToSession::ClipFailed { mime: "image/png".into() },
+            ToSession::Detach(Detach::Window),
+            ToSession::Detach(Detach::Fullscreen { monitors: vec![0, 1] }),
+            ToSession::Detach(Detach::Fullscreen { monitors: vec![] }),
+            ToSession::Attach,
+            ToSession::Scaling(Scaling::Fit),
+            ToSession::Scaling(Scaling::Resize),
+            ToSession::Stats(false),
+            ToSession::SendKeys(Keys::CtrlAltDel),
+            ToSession::Disconnect,
+            ToSession::Monitor { next: true },
+            ToSession::Monitor { next: false },
+        ] {
+            round_session(m);
+        }
+    }
+
+    #[test]
+    fn every_message_to_the_app_round_trips() {
+        assert!(matches!(
+            round_app(ToApp::Hello { version: VERSION, dmabuf: true, own_window: true, fullscreen: false }),
+            ToApp::Hello { version: VERSION, dmabuf: true, own_window: true, fullscreen: false }
+        ));
+        let damage = vec![Rect { x: 1, y: 2, width: 3, height: 4 }];
+        assert!(matches!(round_app(ToApp::Frame { pool: 3, buffer: 1, damage: damage.clone() }), ToApp::Frame { pool: 3, buffer: 1, damage: d } if d == damage));
+        let px = vec![7u8; 2 * 3 * 4];
+        assert!(matches!(round_app(ToApp::Cursor { width: 2, height: 3, hot_x: 1, hot_y: 2, pixels: px.clone() }), ToApp::Cursor { width: 2, hot_y: 2, pixels, .. } if pixels == px));
+        assert!(matches!(round_app(ToApp::CursorNamed("text".into())), ToApp::CursorNamed(n) if n == "text"));
+        assert!(matches!(round_app(ToApp::CursorHidden), ToApp::CursorHidden));
+        assert!(matches!(round_app(ToApp::Overlay { x: 5, y: 6, width: 0, height: 0, pixels: Vec::new() }), ToApp::Overlay { x: 5, y: 6, .. }));
+        assert!(matches!(round_app(ToApp::ClipOffer { mimes: vec!["a".into()] }), ToApp::ClipOffer { mimes } if mimes == ["a"]));
+        assert!(matches!(round_app(ToApp::ClipData { mime: "a".into(), data: vec![1, 2], more: false }), ToApp::ClipData { data, more: false, .. } if data == [1, 2]));
+        assert!(matches!(round_app(ToApp::ClipFailed { mime: "b".into() }), ToApp::ClipFailed { mime } if mime == "b"));
+        assert!(matches!(round_app(ToApp::ClipRequest { mime: "c".into() }), ToApp::ClipRequest { mime } if mime == "c"));
+        assert!(matches!(round_app(ToApp::Title("x".into())), ToApp::Title(t) if t == "x"));
+        assert!(matches!(round_app(ToApp::WantRelativePointer(true)), ToApp::WantRelativePointer(true)));
+        assert!(matches!(round_app(ToApp::Detached), ToApp::Detached));
+        assert!(matches!(round_app(ToApp::Attached), ToApp::Attached));
+        assert!(matches!(round_app(ToApp::WantAttach), ToApp::WantAttach));
+        assert!(matches!(round_app(ToApp::Scaling(Scaling::Stretch)), ToApp::Scaling(Scaling::Stretch)));
+        assert!(matches!(
+            round_app(ToApp::Monitor { index: 1, count: 3, width: 1920, height: 1080 }),
+            ToApp::Monitor { index: 1, count: 3, width: 1920, height: 1080 }
+        ));
+        assert!(matches!(round_app(ToApp::Overlay { x: 12, y: 12, width: 0, height: 0, pixels: Vec::new() }), ToApp::Overlay { width: 0, .. }));
+    }
+
+    #[test]
+    fn malformed_messages_are_refused() {
+        let decode = |tag, p: &[u8]| ToSession::decode(tag, p, Vec::new());
+        assert!(decode(99, &[]).is_err(), "unknown tag");
+        assert!(decode(3, &[1, 0, 0]).is_err(), "cut short");
+        assert!(decode(3, &[1, 0, 0, 0, 1, 9]).is_err(), "trailing bytes");
+        assert!(decode(3, &[1, 0, 0, 0, 2]).is_err(), "a boolean of 2");
+        // A list claiming more items than the message holds.
+        assert!(decode(11, &u32::MAX.to_le_bytes()).is_err());
+        // A size out of range, and a NaN.
+        let (b, _) = frame(&ToSession::Size { width: 1, height: 1, scale: 1.0 }).unwrap();
+        let mut p = b[HEADER..].to_vec();
+        p[8..16].copy_from_slice(&f64::NAN.to_bits().to_le_bytes());
+        assert!(decode(1, &p).is_err());
+        let mut p = b[HEADER..].to_vec();
+        p[..4].copy_from_slice(&0u32.to_le_bytes());
+        assert!(decode(1, &p).is_err());
+        // A cursor whose pixels don't match its size, or whose hotspot is outside.
+        let mut w = Writer::default();
+        for v in [2u32, 2, 0, 0] {
+            w.u32(v);
+        }
+        w.bytes(&[0; 15]);
+        assert!(ToApp::decode(4, &w.buf, Vec::new()).is_err());
+        let mut w = Writer::default();
+        for v in [2u32, 2, 2, 0] {
+            w.u32(v);
+        }
+        w.bytes(&[0; 16]);
+        assert!(ToApp::decode(4, &w.buf, Vec::new()).is_err());
+        // Descriptors where none belong; a pool without them.
+        let (a, b) = UnixStream::pair().unwrap();
+        assert!(ToSession::decode(19, &[], vec![a.into()]).is_err());
+        let info = BufferInfo { width: 4, height: 4, stride: 16, format: fourcc::XRGB8888, offset: 0, modifier: 0 };
+        let (bytes, _) = frame(&ToApp::Buffers { serial: 1, kind: BufferKind::Shm, buffers: vec![info], fds: vec![b.into()] }).unwrap();
+        assert!(ToApp::decode(2, &bytes[HEADER..], Vec::new()).is_err());
+    }
+
+    #[test]
+    fn oversized_messages_are_refused() {
+        assert!(frame(&ToSession::ClipData { mime: "a".into(), data: vec![0; MAX_MESSAGE], more: false }).is_err());
+        let (app, sess) = Channel::pair().unwrap();
+        let mut sess = Channel::new(sess);
+        // A header announcing more than the limit.
+        (&app.sock).write_all(&((MAX_MESSAGE + 1) as u32).to_le_bytes()).unwrap();
+        (&app.sock).write_all(&[1, 0]).unwrap();
+        assert!(matches!(sess.recv::<ToSession>(), Err(Error::Malformed(_))));
+    }
+
+    #[test]
+    fn messages_and_descriptors_cross_a_real_socket() {
+        let (mut app, sess) = Channel::pair().unwrap();
+        // The session writes while the app reads: each small message is a kernel buffer
+        // of its own, so hundreds unread would fill the socket and block the writer.
+        let writer = std::thread::spawn(move || {
+            let sess = Channel::new(sess);
+            // A pool of two shared-memory buffers, written by the session.
+            let mut fds = Vec::new();
+            for i in 0..2u8 {
+                let fd = shm::create("test", 64).unwrap();
+                let mut map = shm::Mapping::new(fd.as_fd(), 64, true).unwrap();
+                map.as_mut_slice()[0] = 0xA0 + i;
+                fds.push(fd);
+            }
+            let info = BufferInfo { width: 4, height: 4, stride: 16, format: fourcc::XRGB8888, offset: 0, modifier: 0 };
+            sess.send(&ToApp::Hello { version: VERSION, dmabuf: false, own_window: false, fullscreen: true }).unwrap();
+            sess.send(&ToApp::Buffers { serial: 9, kind: BufferKind::Shm, buffers: vec![info, info], fds }).unwrap();
+            // Many small messages between, so reads split them anywhere.
+            for i in 0..500 {
+                sess.send(&ToApp::Frame { pool: 9, buffer: (i % 2) as u8, damage: vec![Rect { x: i, y: 0, width: 1, height: 1 }] }).unwrap();
+            }
+            sess.send(&ToApp::Title("done".into())).unwrap();
+            sess
+        });
+        assert!(matches!(app.recv::<ToApp>().unwrap(), ToApp::Hello { version: VERSION, .. }));
+        match app.recv::<ToApp>().unwrap() {
+            ToApp::Buffers { serial: 9, buffers, fds, .. } => {
+                assert_eq!(buffers.len(), 2);
+                for (i, fd) in fds.iter().enumerate() {
+                    let map = shm::Mapping::new(fd.as_fd(), 64, false).unwrap();
+                    assert_eq!(map.as_slice()[0], 0xA0 + i as u8, "the app sees what the session wrote");
+                }
+            }
+            other => panic!("{other:?}"),
+        }
+        for i in 0..500 {
+            assert!(matches!(app.recv::<ToApp>().unwrap(), ToApp::Frame { pool: 9, damage, .. } if damage[0].x == i));
+        }
+        assert!(matches!(app.recv::<ToApp>().unwrap(), ToApp::Title(t) if t == "done"));
+        // The other way, then the session going away.
+        app.send(&ToSession::Release { pool: 9, buffer: 1 }).unwrap();
+        let mut sess = writer.join().unwrap();
+        assert_eq!(sess.recv::<ToSession>().unwrap(), ToSession::Release { pool: 9, buffer: 1 });
+        drop(sess);
+        assert!(matches!(app.recv::<ToApp>(), Err(Error::Closed)));
+    }
+
+    #[test]
+    fn a_large_message_crosses_in_pieces() {
+        let (mut app, sess) = Channel::pair().unwrap();
+        let data: Vec<u8> = (0..CLIP_CHUNK).map(|i| i as u8).collect();
+        let sender = std::thread::spawn(move || {
+            let sess = Channel::new(sess);
+            sess.send(&ToApp::ClipData { mime: "application/octet-stream".into(), data, more: false }).unwrap();
+        });
+        match app.recv::<ToApp>().unwrap() {
+            ToApp::ClipData { data, .. } => assert!(data.len() == CLIP_CHUNK && data.iter().enumerate().all(|(i, b)| *b == i as u8)),
+            other => panic!("{other:?}"),
+        }
+        sender.join().unwrap();
+    }
+}

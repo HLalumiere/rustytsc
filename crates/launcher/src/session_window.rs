@@ -1,0 +1,277 @@
+//! A session in a window of its own, of the same kind as the manager's: a libadwaita
+//! window whose header bar has minimize, maximize and close and a menu (Move to Tab,
+//! Full Screen, Statistics, Next and Previous Monitor, Ctrl+Alt+Del, Disconnect), around
+//! the session's viewport. With several remote monitors it shows one at a time, as the
+//! session's own window did, and says which in its title. Full screen is
+//! the session's own window, as before (its connection bar): this one hides meanwhile. The session
+//! draws into shared buffers for it, as for a tab (PLAN.md "The app" §5); full screen
+//! on several monitors and RemoteApp keep the session's own windows.
+//!
+//! The viewport moves between a tab and a window without reconnecting: the widget is
+//! taken out of one and put in the other.
+
+use std::rc::Rc;
+
+use adw::prelude::*;
+use gtk::{gdk, gio, glib};
+
+use crate::app::Launcher;
+use crate::viewport::Viewport;
+use hostproto::Scaling;
+
+/// The window's size when the connection doesn't say, in logical pixels.
+const DEFAULT: (i32, i32) = (1280, 800);
+/// Room for the header bar above the desktop, in logical pixels.
+const HEADER: i32 = 47;
+
+/// Show viewport `v` in a new window, with room for about `size` device pixels of
+/// desktop if given (within the screen).
+pub fn open(l: &Rc<Launcher>, v: &Viewport, size: Option<(u32, u32)>) -> adw::ApplicationWindow {
+    let win = adw::ApplicationWindow::builder().application(&l.app).title(title(&v.name(), v.monitor())).build();
+    win.set_widget_name(WINDOW_NAME);
+    let (w, h) = logical_size(size);
+    win.set_default_size(w, h + HEADER);
+
+    let header = crate::manager::header_bar();
+    let menu = gio::Menu::new();
+    menu.append(Some("Move to _Tab"), Some("win.to-tab"));
+    menu.append(Some("_Full Screen"), Some("win.fullscreen"));
+    menu.append(Some("_Statistics"), Some("win.statistics"));
+    menu.append_section(None, &scaling_menu("win.scaling"));
+    let monitors = gio::Menu::new();
+    monitors.append(Some("_Next Monitor"), Some("win.next-monitor"));
+    monitors.append(Some("_Previous Monitor"), Some("win.previous-monitor"));
+    menu.append_section(None, &monitors);
+    let keys = gio::Menu::new();
+    keys.append(Some("Send Ctrl+Alt+_Del"), Some("win.ctrl-alt-del"));
+    menu.append_section(None, &keys);
+    let last = gio::Menu::new();
+    last.append(Some("_Disconnect"), Some("win.disconnect"));
+    menu.append_section(None, &last);
+    let button = gtk::MenuButton::builder().icon_name("open-menu-symbolic").menu_model(&menu).tooltip_text("Session menu").build();
+    header.pack_end(&button);
+
+    let view = adw::ToolbarView::new();
+    view.add_top_bar(&header);
+    view.set_content(Some(v.widget()));
+    // Resize grips just inside the edges, as the manager has.
+    win.set_content(Some(&crate::resize::with_grips(win.upcast_ref(), &view)));
+
+    // The window's actions hold it and the viewport weakly: GTK keeps a window's
+    // actions after the window goes, and they would keep the viewport (its textures,
+    // its shared picture buffers) alive for good.
+    {
+        let (l, view, win2) = (l.clone(), view.downgrade(), win.downgrade());
+        add_action(&win, v, "to-tab", move |v| {
+            // Taken out, the window goes without ending the session, and a tab shows it.
+            if let Some(view) = view.upgrade() {
+                view.set_content(None::<&gtk::Widget>);
+            }
+            if let Some(w) = win2.upgrade() {
+                w.destroy();
+            }
+            l.show_in_tab(v);
+        });
+    }
+    {
+        // Full screen is the session's own, as before the app showed sessions (its
+        // connection bar, statistics, monitors); this window hides meanwhile and shows
+        // again when the session leaves full screen.
+        let w = win.downgrade();
+        add_action(&win, v, "fullscreen", move |v| {
+            v.detach_fullscreen();
+            if let Some(w) = w.upgrade() {
+                crate::surfaces::hide(w.upcast_ref());
+            }
+        });
+    }
+    {
+        // Statistics: the session's own panel, drawn over the picture (Ctrl+Alt+F12 too).
+        let stats = gio::SimpleAction::new_stateful("statistics", None, &v.stats_shown().to_variant());
+        let v2 = v.downgrade();
+        stats.connect_activate(move |a, _| {
+            let Some(v2) = v2.upgrade() else { return };
+            let on = !a.state().and_then(|s| s.get::<bool>()).unwrap_or(false);
+            a.set_state(&on.to_variant());
+            v2.set_stats(on);
+        });
+        win.add_action(&stats);
+        let weak = stats.downgrade();
+        v.on_stats(move |on| {
+            if let Some(a) = weak.upgrade() {
+                a.set_state(&on.to_variant());
+            }
+        });
+    }
+    {
+        let a = scaling_action("scaling", v);
+        win.add_action(&a);
+        let weak = a.downgrade();
+        v.on_scaling(move |s| {
+            if let Some(a) = weak.upgrade() {
+                a.set_state(&scaling_name(s).to_variant());
+            }
+        });
+    }
+    {
+        // Next and Previous Monitor (Ctrl+Alt+PgDn and PgUp too): only with several.
+        let several = v.monitor().is_some();
+        for (name, next) in [("next-monitor", true), ("previous-monitor", false)] {
+            add_action(&win, v, name, move |v| v.switch_monitor(next));
+            win.action_set_enabled(&format!("win.{name}"), several);
+        }
+        // The viewport keeps this one, so it holds the viewport weakly.
+        let (w, v2) = (win.downgrade(), v.downgrade());
+        v.on_monitor(move |_, _| {
+            let (Some(w), Some(v2)) = (w.upgrade(), v2.upgrade()) else { return };
+            let several = v2.monitor().is_some();
+            w.set_title(Some(&title(&v2.name(), v2.monitor())));
+            for name in ["next-monitor", "previous-monitor"] {
+                w.action_set_enabled(&format!("win.{name}"), several);
+            }
+        });
+    }
+    add_action(&win, v, "ctrl-alt-del", |v| v.ctrl_alt_del());
+    add_action(&win, v, "disconnect", |v| v.disconnect());
+    {
+        let v = v.downgrade();
+        win.connect_close_request(move |_| {
+            if let Some(v) = v.upgrade() {
+                v.disconnect();
+            }
+            glib::Propagation::Proceed
+        });
+    }
+    crate::window::fix_app_id(win.upcast_ref());
+    crate::surfaces::fix_popups(win.upcast_ref());
+    win.present();
+    v.widget().grab_focus();
+    win
+}
+
+/// Full screen for the session in our window `widget` is in; false if in none.
+pub fn toggle_fullscreen_of(widget: &gtk::Widget) -> bool {
+    window_of(widget).map(|w| WidgetExt::activate_action(&w, "win.fullscreen", None)).is_some()
+}
+
+/// The session window `widget` is in, if any.
+pub fn window_of(widget: &gtk::Widget) -> Option<adw::ApplicationWindow> {
+    widget.root()?.downcast::<adw::ApplicationWindow>().ok().filter(|w| w.widget_name() == WINDOW_NAME)
+}
+
+/// The scaling choices, as radio items of `action` (mstsc's smart sizing among them).
+pub fn scaling_menu(action: &str) -> gio::Menu {
+    let m = gio::Menu::new();
+    for (label, s) in [
+        ("_Resize the Remote Desktop", Scaling::Resize),
+        ("S_mart Sizing", Scaling::Stretch),
+        ("Smart Sizing, _Keep Aspect Ratio", Scaling::Fit),
+    ] {
+        let item = gio::MenuItem::new(Some(label), None);
+        item.set_action_and_target_value(Some(action), Some(&scaling_name(s).to_variant()));
+        m.append_item(&item);
+    }
+    m
+}
+
+/// A radio action `name` choosing how viewport `v` fits its desktop, showing its state.
+pub fn scaling_action(name: &str, v: &Viewport) -> gio::SimpleAction {
+    let a = gio::SimpleAction::new_stateful(name, Some(glib::VariantTy::STRING), &scaling_name(v.scaling()).to_variant());
+    let v = v.downgrade();
+    a.connect_activate(move |a, target| {
+        let Some(v) = v.upgrade() else { return };
+        let Some(s) = target.and_then(|t| t.get::<String>()).and_then(|t| scaling_of(&t)) else { return };
+        a.set_state(&scaling_name(s).to_variant());
+        v.set_scaling(s);
+    });
+    a
+}
+
+/// A scaling's name in actions.
+pub fn scaling_name(s: Scaling) -> &'static str {
+    match s {
+        Scaling::Resize => "resize",
+        Scaling::Stretch => "smart-sizing",
+        Scaling::Fit => "keep-aspect-ratio",
+    }
+}
+
+pub fn scaling_of(name: &str) -> Option<Scaling> {
+    [Scaling::Resize, Scaling::Stretch, Scaling::Fit].into_iter().find(|s| scaling_name(*s) == name)
+}
+
+/// Marks our session windows among the app's.
+const WINDOW_NAME: &str = "rustytsc-session";
+
+/// "name - rustytsc", or with several remote monitors "name (monitor 2 of 3) - rustytsc".
+fn title(name: &str, monitor: Option<(u32, u32, u32, u32)>) -> String {
+    format!("{} - rustytsc", label(name, monitor))
+}
+
+/// "name", or with several remote monitors "name (monitor 2 of 3)" (a tab's title).
+pub fn label(name: &str, monitor: Option<(u32, u32, u32, u32)>) -> String {
+    match monitor {
+        Some((index, count, _, _)) if count > 1 => format!("{name} (monitor {} of {count})", index + 1),
+        _ => name.to_string(),
+    }
+}
+
+/// Action `name` of `win`, doing `f` to viewport `v` while it lives.
+fn add_action(win: &adw::ApplicationWindow, v: &Viewport, name: &str, f: impl Fn(&Viewport) + 'static) {
+    let a = gio::SimpleAction::new(name, None);
+    let v = v.downgrade();
+    a.connect_activate(move |_, _| {
+        if let Some(v) = v.upgrade() {
+            f(&v);
+        }
+    });
+    win.add_action(&a);
+}
+
+/// `size` device pixels as logical ones on the first monitor, within 90 % of it;
+/// [`DEFAULT`] without one.
+fn logical_size(size: Option<(u32, u32)>) -> (i32, i32) {
+    let monitor = gdk::Display::default().and_then(|d| d.monitors().item(0)).and_then(|m| m.downcast::<gdk::Monitor>().ok());
+    let scale = monitor.as_ref().map_or(1.0, |m| m.scale());
+    let room = monitor.map(|m| m.geometry()).map(|g| ((g.width() as f64 * 0.9) as i32, (g.height() as f64 * 0.9) as i32 - HEADER));
+    fit(size, scale, room)
+}
+
+fn fit(size: Option<(u32, u32)>, scale: f64, room: Option<(i32, i32)>) -> (i32, i32) {
+    let (w, h) = match size {
+        Some((w, h)) if w > 0 && h > 0 => ((f64::from(w) / scale.max(0.25)).round() as i32, (f64::from(h) / scale.max(0.25)).round() as i32),
+        _ => DEFAULT,
+    };
+    match room {
+        Some((rw, rh)) if rw > 0 && rh > 0 => (w.min(rw), h.min(rh)),
+        _ => (w, h),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scaling_names_go_both_ways() {
+        for s in [Scaling::Resize, Scaling::Stretch, Scaling::Fit] {
+            assert_eq!(scaling_of(scaling_name(s)), Some(s));
+        }
+        assert_eq!(scaling_of("zoom"), None);
+    }
+
+    #[test]
+    fn titles() {
+        assert_eq!(title("Office", None), "Office - rustytsc");
+        assert_eq!(title("Office", Some((1, 3, 1920, 1080))), "Office (monitor 2 of 3) - rustytsc");
+        assert_eq!(title("Office", Some((0, 1, 1920, 1080))), "Office - rustytsc");
+    }
+
+    #[test]
+    fn window_size_from_the_desktop() {
+        assert_eq!(fit(Some((1600, 900)), 1.0, Some((3000, 2000))), (1600, 900));
+        assert_eq!(fit(Some((3200, 1800)), 2.0, None), (1600, 900));
+        assert_eq!(fit(Some((4000, 3000)), 1.0, Some((2304, 1250))), (2304, 1250));
+        assert_eq!(fit(None, 1.0, None), DEFAULT);
+    }
+}

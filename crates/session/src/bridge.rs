@@ -302,7 +302,16 @@ impl Handler for Bridge {
         let shape = match update {
             PointerUpdate::New { id, image } => {
                 let room = self.cursors.len() < MAX_CURSORS;
-                if let Some(c) = CursorImage::from_pointer(&image).filter(|_| room) {
+                let decoded = CursorImage::from_pointer(&image);
+                if crate::flags::debug("cursor") {
+                    let s = image.source;
+                    let what = match &decoded {
+                        Some(c) => c.describe(),
+                        None => "not decoded: the default arrow shows for it".to_string(),
+                    };
+                    eprintln!("cursor: {:.1} s: new {id}: sent {}x{}, {} bpp, masks {} + {} bytes{}; {what}", crate::flags::elapsed(), s.width, s.height, s.xor_bpp, s.xor_len, s.and_len, if room { "" } else { ", no room left (default arrow)" });
+                }
+                if let Some(c) = decoded.filter(|_| room) {
                     self.cursors.insert(id, Arc::new(c));
                 }
                 return;
@@ -311,13 +320,34 @@ impl Handler for Bridge {
                 self.cursors.remove(&id);
                 return;
             }
-            PointerUpdate::Set { id } => match self.cursors.get(&id) {
-                Some(c) if c.is_invisible() => CursorShape::Hidden,
-                Some(c) => CursorShape::Image(c.clone()),
-                None => CursorShape::Default,
-            },
-            PointerUpdate::Hidden => CursorShape::Hidden,
-            PointerUpdate::Default => CursorShape::Default,
+            PointerUpdate::Set { id } => {
+                let shape = match self.cursors.get(&id) {
+                    Some(c) if c.is_invisible() => CursorShape::Hidden,
+                    Some(c) => CursorShape::Image(c.clone()),
+                    None => CursorShape::Default,
+                };
+                if crate::flags::debug("cursor") {
+                    let what = match &shape {
+                        CursorShape::Hidden => "fully transparent: hidden",
+                        CursorShape::Image(_) => "shown",
+                        CursorShape::Default => "not cached: the default arrow",
+                    };
+                    eprintln!("cursor: {:.1} s: show {id}, {what}", crate::flags::elapsed());
+                }
+                shape
+            }
+            PointerUpdate::Hidden => {
+                if crate::flags::debug("cursor") {
+                    eprintln!("cursor: {:.1} s: the server hides the pointer", crate::flags::elapsed());
+                }
+                CursorShape::Hidden
+            }
+            PointerUpdate::Default => {
+                if crate::flags::debug("cursor") {
+                    eprintln!("cursor: {:.1} s: the server's default pointer (the local arrow)", crate::flags::elapsed());
+                }
+                CursorShape::Default
+            }
             PointerUpdate::Position { .. } => return,
         };
         let _ = self.tx.send(Event::Cursor(shape));

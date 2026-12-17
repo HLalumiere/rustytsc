@@ -69,6 +69,9 @@ unsafe extern "C" fn pointer_new(ctx: *mut sys::rdpContext, pointer: *mut sys::r
             );
             if ok == 0 {
                 bgra.clear();
+            } else if !b.andMaskData.is_null() {
+                let and = std::slice::from_raw_parts(b.andMaskData, b.lengthAndMask as usize);
+                solid_inverted(&mut bgra, w, h, and, b.xorBpp != 1);
             }
         }
         let (width, height) = if bgra.is_empty() { (0, 0) } else { (w, h) };
@@ -78,6 +81,7 @@ unsafe extern "C" fn pointer_new(ctx: *mut sys::rdpContext, pointer: *mut sys::r
             hotspot_x: b.xPos.min(width.saturating_sub(1)),
             hotspot_y: b.yPos.min(height.saturating_sub(1)),
             bgra: &bgra,
+            source: crate::PointerSource { width: w, height: h, xor_bpp: b.xorBpp, xor_len: b.lengthXorMask, and_len: b.lengthAndMask },
         };
         state(ctx).handler().pointer(PointerUpdate::New { id: p.id, image });
         1
@@ -125,4 +129,107 @@ unsafe extern "C" fn pointer_set_position(ctx: *mut sys::rdpContext, x: u32, y: 
         state(ctx).handler().pointer(PointerUpdate::Position { x, y });
         1
     })
+}
+
+/// Windows draws "inverted" pointer pixels (AND bit set, XOR white) as the inverse of
+/// what is under them; classic text cursors (an I-beam) are made only of them. FreeRDP
+/// can't, and decodes each as black or white by position: a 1-pixel caret becomes a
+/// dotted line that fades to grey when scaled. Wayland can't invert either, so draw them
+/// solid black with a 1-pixel white outline (as desktop text cursors are), visible on
+/// any background. `and` is the AND mask, 1 bit per pixel, rows padded to 2 bytes and
+/// bottom-up when `flip` (as FreeRDP reads it). Shapes without such pixels are kept.
+fn solid_inverted(bgra: &mut [u8], w: u32, h: u32, and: &[u8], flip: bool) {
+    let (w, h) = (w as usize, h as usize);
+    let step = w.div_ceil(8).next_multiple_of(2);
+    if step * h > and.len() || bgra.len() != w * h * 4 {
+        return;
+    }
+    let and_bit = |x: usize, y: usize| {
+        let row = if flip { h - 1 - y } else { y };
+        and[row * step + x / 8] & (0x80 >> (x % 8)) != 0
+    };
+    // Inverted: AND set and FreeRDP's opaque black or white in its pattern.
+    let inverted: Vec<bool> = (0..w * h)
+        .map(|i| {
+            let (x, y) = (i % w, i / w);
+            let px = &bgra[i * 4..i * 4 + 4];
+            let fill = if (x + y) & 1 == 1 { 0 } else { 255 };
+            and_bit(x, y) && px == [fill, fill, fill, 255]
+        })
+        .collect();
+    if !inverted.contains(&true) {
+        return;
+    }
+    let near = |x: usize, y: usize| {
+        (y.saturating_sub(1)..=(y + 1).min(h - 1)).any(|ny| (x.saturating_sub(1)..=(x + 1).min(w - 1)).any(|nx| inverted[ny * w + nx]))
+    };
+    for i in 0..w * h {
+        let (x, y) = (i % w, i / w);
+        let px = &mut bgra[i * 4..i * 4 + 4];
+        if inverted[i] {
+            px.copy_from_slice(&[0, 0, 0, 255]);
+        } else if px[3] == 0 && near(x, y) {
+            px.copy_from_slice(&[255, 255, 255, 255]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::solid_inverted;
+
+    /// A shape from characters (`.` transparent, `#` black, `o` white), and back.
+    fn shape(rows: &[&str]) -> Vec<u8> {
+        rows.iter()
+            .flat_map(|r| r.chars())
+            .flat_map(|c| match c {
+                '#' => [0, 0, 0, 255],
+                'o' => [255, 255, 255, 255],
+                _ => [0, 0, 0, 0],
+            })
+            .collect()
+    }
+
+    fn chars(bgra: &[u8], w: usize) -> Vec<String> {
+        bgra.chunks(w * 4)
+            .map(|r| {
+                r.chunks(4)
+                    .map(|p| match p {
+                        [0, 0, 0, 255] => '#',
+                        [255, 255, 255, 255] => 'o',
+                        [_, _, _, 0] => '.',
+                        _ => '?',
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn inverted_pixels_become_black_with_a_white_outline() {
+        // A 1-pixel stem at x = 2 of a 5×4 shape, as FreeRDP decodes it (white where
+        // x + y is even). AND mask rows: 2 bytes each, top-down (1 bpp: no flip).
+        let mut bgra = shape(&["..o..", "..#..", "..o..", "....."]);
+        let and = [0x20, 0, 0x20, 0, 0x20, 0, 0, 0];
+        solid_inverted(&mut bgra, 5, 4, &and, false);
+        assert_eq!(chars(&bgra, 5), [".o#o.", ".o#o.", ".o#o.", ".ooo."]);
+        // Bottom-up rows (24 and 32 bpp): the same stem.
+        let mut bgra = shape(&["..o..", "..#..", "..o..", "....."]);
+        let and = [0, 0, 0x20, 0, 0x20, 0, 0x20, 0];
+        solid_inverted(&mut bgra, 5, 4, &and, true);
+        assert_eq!(chars(&bgra, 5), [".o#o.", ".o#o.", ".o#o.", ".ooo."]);
+    }
+
+    #[test]
+    fn ordinary_shapes_are_kept() {
+        // Black and white without the AND bit: real colours, left alone.
+        let rows = ["#o#..", "o#o..", ".....", "....."];
+        let mut bgra = shape(&rows);
+        solid_inverted(&mut bgra, 5, 4, &[0; 8], false);
+        assert_eq!(chars(&bgra, 5), rows);
+        // A mask too short: nothing done.
+        let mut bgra = shape(&["..o..", "..#..", "..o..", "....."]);
+        solid_inverted(&mut bgra, 5, 4, &[0x20, 0], false);
+        assert_eq!(chars(&bgra, 5), ["..o..", "..#..", "..o..", "....."]);
+    }
 }

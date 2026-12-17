@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use rdpfile::trust::Redirection;
 
 /// `--debug` topics.
-pub const DEBUG_TOPICS: [&str; 6] = ["clip", "audio", "stats", "window", "frames", "rail"];
+pub const DEBUG_TOPICS: [&str; 8] = ["clip", "audio", "stats", "window", "frames", "rail", "host", "cursor"];
 
 /// FreeRDP's log levels, for `--log-level`.
 const LOG_LEVELS: [&str; 7] = ["trace", "debug", "info", "warn", "error", "fatal", "off"];
@@ -69,6 +69,9 @@ pub struct Options {
 
     // Ours: the file and trust.
     pub trust_file: bool,
+    /// Shown in a tab of the app (with `--host-fd`): windowed on one monitor whatever
+    /// the file says (not full screen, not several monitors).
+    pub host_tab: bool,
     /// Don't ask before connecting an untrusted file (it stays restricted).
     pub connect_untrusted: bool,
     /// Redirections to keep from an untrusted file (`--allow=clipboard,drives`).
@@ -120,6 +123,9 @@ pub struct Options {
     /// `--prompt-fd`: the launcher's socket (crate `promptproto`); prompts go there
     /// instead of the terminal.
     pub prompt_fd: Option<i32>,
+    /// `--host-fd`: the rustytsc app shows the session in a tab, over this socket
+    /// (crate `hostproto`); no window of our own.
+    pub host_fd: Option<i32>,
     pub test_fd: Option<(i32, i32)>,
     /// `--test-drop=tcp:20`, checked by [`crate::testdrop`].
     pub test_drop: Option<String>,
@@ -196,7 +202,7 @@ Window:
   --stats                  open the statistics overlay (Ctrl+Alt+F12) once connected
 
 Diagnostics:
-  --debug=TOPICS           log details: clip, audio, stats, window, frames, rail
+  --debug=TOPICS           log details: clip, audio, stats, window, frames, rail, host, cursor
                            (comma-separated)
   --log-level=LEVEL        FreeRDP's log level: trace, debug, info, warn, error, fatal, off
   --log-filter=FILTER      FreeRDP's log filter (com.freerdp.channels.rdpsnd:DEBUG,...)
@@ -209,10 +215,10 @@ Diagnostics:
 fn takes_value(name: &str) -> Option<bool> {
     Some(match name {
         "trust-file" | "connect-untrusted" | "check" | "forget" | "fullscreen" | "tcp-only" | "stats" | "version" | "help"
-        | "capabilities" | "list-devices" => false,
+        | "capabilities" | "list-devices" | "host-tab" => false,
         "allow" | "set" | "location" | "user" | "domain" | "cert-fingerprint" | "audio-latency" | "audio-backend" | "renderer"
         | "decoder" | "title" | "app" | "app-args" | "debug" | "log-level" | "log-filter" | "log-file" | "credentials-fd" | "test-fd"
-        | "test-drop" | "prompt-fd" => true,
+        | "test-drop" | "prompt-fd" | "host-fd" => true,
         _ => return None,
     })
 }
@@ -415,6 +421,7 @@ fn ours_flag(o: &mut Options, name: &str) {
         "help" => &mut o.help,
         "capabilities" => &mut o.capabilities,
         "list-devices" => &mut o.list_devices,
+        "host-tab" => &mut o.host_tab,
         _ => unreachable!("takes_value lists {name} as a flag"),
     } = true;
 }
@@ -493,6 +500,7 @@ fn ours_value(o: &mut Options, name: &str, v: &str) -> Result<(), String> {
         "log-file" => o.log_file = Some(PathBuf::from(v)),
         "credentials-fd" => o.credentials_fd = Some(fd(v)?),
         "prompt-fd" => o.prompt_fd = Some(fd(v)?),
+        "host-fd" => o.host_fd = Some(fd(v)?),
         "test-fd" => {
             let (a, b) = v.split_once(',').ok_or_else(|| bad("two descriptors, A,B"))?;
             let (a, b) = (fd(a)?, fd(b)?);
@@ -679,6 +687,8 @@ rustytsc certificate fingerprints:s:sha256:aa, sha256:bb\nrustytsc decoder:s:\n"
     fn runner_options() {
         assert_eq!(p("/v:h --prompt-fd=7").unwrap().prompt_fd, Some(7));
         assert!(p("/v:h --prompt-fd=1").is_err());
+        assert_eq!(p("/v:h --host-fd=9").unwrap().host_fd, Some(9));
+        assert!(p("/v:h --host-tab").unwrap().host_tab);
         let o = p("/v:h --credentials-fd=3 --test-fd=4,5 --test-drop=udp:20").unwrap();
         assert_eq!((o.credentials_fd, o.test_fd, o.test_drop.as_deref()), (Some(3), Some((4, 5)), Some("udp:20")));
         assert!(p("/v:h --credentials-fd=1").is_err(), "stdio isn't a pipe of the runner's");

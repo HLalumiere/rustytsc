@@ -62,6 +62,7 @@ use crate::render::{Gpu, Target};
 mod clip;
 mod bar;
 mod frame;
+mod host;
 mod icons;
 pub mod multi;
 mod notice;
@@ -180,6 +181,8 @@ pub struct App {
     pub plan: Option<multi::Plan>,
     /// Connection bar, while fullscreen.
     bar: Option<bar::Bar>,
+    /// `--debug=stats`: the counters at the last `perf:` line.
+    perf: overlay::PerfMark,
     /// Show the bar in fullscreen (`displayconnectionbar`).
     /// Keep the remote desktop the window's size (`dynamic resolution`, no smart sizing).
     pub dynamic_resolution: bool,
@@ -265,6 +268,13 @@ pub struct App {
     signed_in_said: bool,
     /// Fallback for [`pending_acks`](Self::pending_acks) when no window draws.
     ack_timer: Option<smithay_client_toolkit::reexports::calloop::RegistrationToken>,
+    /// Shown in a tab of the rustytsc app (`--host-fd`) instead of a window of our own.
+    hosted: Option<host::Hosted>,
+}
+
+/// A desktop size in device pixels kept in the protocol's range (even width).
+pub fn even_size(px: (u32, u32)) -> (u32, u32) {
+    resize::even(px)
 }
 
 /// The GPU, unless `--renderer=shm` asks for shm or EGL can't be set up (then say why
@@ -326,6 +336,7 @@ impl App {
             screen_max: None,
             shown_monitor: None,
             bar: None,
+            perf: Default::default(),
             dynamic_resolution: true,
             resize_timer: None,
             resize_sent: None,
@@ -368,6 +379,7 @@ impl App {
             test_drop: None,
             stats_at_start: false,
             signed_in_said: false,
+            hosted: None,
         })
     }
 
@@ -439,19 +451,27 @@ impl App {
                     self.signed_in_said = true;
                     eprintln!("signed in to the remote computer");
                 }
+                self.start_perf_log();
                 self.shared.desktop().reset(w, h);
                 // RemoteApp shows the remote windows instead, as they come; their frames
                 // are logged all session (windows come and go, change size).
                 if self.rail.is_some() && crate::flags::debug("frames") {
                     self.frames_to_log = u32::MAX;
                 }
-                if self.rail.is_none() {
+                // Windowed and coming back to the app (several monitors): the app's
+                // window shows it from the start, not one of ours.
+                if self.rail.is_none() && !self.shown_by_app() && (self.start_fullscreen || !self.host_want_attach()) {
                     self.create_window(qh);
-                    // The first frames can be a one-colour placeholder too (red at logon):
-                    // nothing shows until the server has drawn the desktop (2 s at most).
-                    if self.gpu.is_some() && !self.shown_once {
-                        self.hold_picture("first picture");
-                    }
+                }
+                // The first frames can be a one-colour placeholder too (red at logon):
+                // nothing shows until the server has drawn the desktop (2 s at most).
+                if self.rail.is_none() && self.gpu.is_some() && !self.shown_once {
+                    self.hold_picture("first picture");
+                }
+                // In a tab, the desktop follows the tab (its size may have come before
+                // there was a session to ask).
+                if let Some(size) = self.host_size() {
+                    self.follow_size(resize::even(size));
                 }
                 self.schedule_test_drop();
                 if std::mem::take(&mut self.stats_at_start) {
@@ -481,6 +501,7 @@ impl App {
             Event::Cursor(shape) => {
                 self.cursor = shape;
                 self.apply_cursor(qh);
+                self.host_cursor();
             }
             Event::Ended(reason) => self.ended = Some(reason),
             Event::Test(m) => self.test_message(m),
@@ -581,6 +602,10 @@ impl App {
                 self.lose_gpu(&e);
             }
         }
+        if self.hosted.is_some() {
+            self.host_damage(&fresh);
+            self.host_present();
+        }
         let shown = self.win.as_ref().map_or(0, |w| w.presented);
         self.present_main(qh);
         // Frames that reached the screen with this swap are acknowledged now.
@@ -651,6 +676,7 @@ impl App {
                         add_damage(&mut win.damage, *r);
                     }
                 }
+                self.host_damage(&damage);
                 if self.hold_frames && self.reconnecting.is_none() {
                     // Released once the new connection has drawn about the whole desktop,
                     // not on its first small fill, which flashed.
@@ -867,19 +893,15 @@ impl App {
                 let _ = p.set_cursor(&self.conn, CursorIcon::Default);
                 return;
             }
-            // WSLg ignores "no cursor" (the last one stays) and shows a transparent one
-            // as a black square of its size: there, hide behind a single transparent pixel.
-            CursorShape::Hidden if std::path::Path::new("/dev/dxg").exists() => Arc::new(CursorImage {
+            // A single transparent pixel, on every compositor: WSLg ignores "no cursor"
+            // (the last one stays) and shows a bigger transparent one as a black square.
+            CursorShape::Hidden => Arc::new(CursorImage {
                 width: 1,
                 height: 1,
                 hotspot_x: 0,
                 hotspot_y: 0,
                 argb: vec![0; 4],
             }),
-            CursorShape::Hidden => {
-                p.pointer().set_cursor(serial, None, 0, 0);
-                return;
-            }
             CursorShape::Image(img) => img.clone(),
         };
         // Logical pixels per desktop pixel. RemoteApp: Windows draws the cursor at the
@@ -897,7 +919,7 @@ impl App {
         // 200 % goes in halved, with its hotspot in screen pixels: the full-size image's
         // hotspot, not the halved one's doubled again (which loses its odd pixel).
         let hotspot = (img.hotspot_x, img.hotspot_y);
-        let (img, ratio) = match (self.rail_scale(), caps::is_wsl()) {
+        let (img, ratio) = match (self.rail_scale(), caps::is_wslg()) {
             (Some(s), true) if s.round() >= 2.0 => (Arc::new(img.shrunk(s.round() as u32)), 1.0),
             _ => (img, ratio),
         };
@@ -995,8 +1017,11 @@ impl App {
         if down && self.mods.ctrl && self.mods.alt && (evdev == KEY_PAGEUP || evdev == KEY_PAGEDOWN) && self.plan.is_some() {
             // Windowed multi-monitor: step through the remote monitors.
             self.swallowed.insert(evdev);
-            let qh = self.qh();
-            self.switch_monitor(if evdev == KEY_PAGEDOWN { 1 } else { -1 }, &qh);
+            let step = if evdev == KEY_PAGEDOWN { 1 } else { -1 };
+            if !self.host_switch_monitor(step) {
+                let qh = self.qh();
+                self.switch_monitor(step, &qh);
+            }
             return;
         }
         if self.swallowed.contains(&evdev) {
@@ -1028,6 +1053,17 @@ impl App {
         self.send(InputEvent::Key { scancode: sc, down, repeat });
     }
 
+    /// Ctrl+Alt+Del: left Ctrl, left Alt, Delete (evdev), pressed then released.
+    fn send_ctrl_alt_del(&mut self) {
+        let keys = [29u32, 56, 111];
+        for k in keys {
+            self.key(k, None, true, false);
+        }
+        for k in keys.iter().rev() {
+            self.key(*k, None, false, false);
+        }
+    }
+
     /// Switch between fullscreen and windowed.
     fn toggle_fullscreen(&mut self) {
         if let Some(win) = &self.win {
@@ -1049,6 +1085,10 @@ impl App {
     /// extra monitor windows; the new one gets its own on its first configure.
     pub(super) fn leave_fullscreen(&mut self) {
         if !self.win.as_ref().is_some_and(|w| w.fullscreen) {
+            return;
+        }
+        // Full screen for the app: back into its window (it sends Attach).
+        if self.host_want_attach() {
             return;
         }
         if self.overlay.is_some() {

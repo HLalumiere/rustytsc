@@ -20,7 +20,12 @@ const SETTLE: Duration = Duration::from_millis(300);
 /// protocol's range (sides 200..=8192, even width).
 fn target(logical: (u32, u32), scale: f64) -> (u32, u32) {
     let px = |v: u32| (v as f64 * scale).round() as u32;
-    (px(logical.0).clamp(200, 8192) & !1, px(logical.1).clamp(200, 8192))
+    even((px(logical.0), px(logical.1)))
+}
+
+/// A desktop size in device pixels kept in the protocol's range.
+pub(super) fn even(px: (u32, u32)) -> (u32, u32) {
+    (px.0.clamp(200, 8192) & !1, px.1.clamp(200, 8192))
 }
 
 impl App {
@@ -33,6 +38,21 @@ impl App {
         }
         let Some(win) = self.win.as_ref().filter(|w| w.configured && w.size.0 > 0 && w.size.1 > 0) else { return };
         let want = target(win.size, win.scale);
+        self.follow_size(want);
+    }
+
+    /// Ask for a `want` desktop once things settle (unless it is the size already, or
+    /// asked for).
+    pub(super) fn follow_size(&mut self, want: (u32, u32)) {
+        self.follow_size_after(want, SETTLE);
+    }
+
+    /// As [`follow_size`](Self::follow_size), after `settle` of quiet (the app's view
+    /// settles its size itself: none then).
+    pub(super) fn follow_size_after(&mut self, want: (u32, u32), settle: Duration) {
+        if !self.dynamic_resolution || self.session.is_none() {
+            return;
+        }
         let current = {
             let d = self.shared.desktop();
             (d.width, d.height)
@@ -45,7 +65,7 @@ impl App {
         }
         self.resize_timer = self
             .loop_handle
-            .insert_source(Timer::from_duration(SETTLE), move |_, _, app: &mut App| {
+            .insert_source(Timer::from_duration(settle), move |_, _, app: &mut App| {
                 app.resize_timer = None;
                 if let Some(s) = &app.session {
                     s.resize_desktop(want.0, want.1);

@@ -1313,3 +1313,81 @@ args = ["--manager"]
 env = { XDG_DATA_HOME = "local/livetest/directory-data" }
 steps = "The runner starts rustytsc --manager on an empty throwaway directory: the connection manager opens, and no connection dialog. Close the manager with its window's close button: nothing else opens (no connection dialog), and the runner goes on by itself (rustytsc has ended)."
 pass = "Only the manager opens, and closing it ends rustytsc without opening the connection dialog."
+
+[[case]]
+id = "U14"
+area = "launcher"
+title = "A connection in a tab of the manager"
+group = "tabs"
+requires = ["launcher"]
+launcher = true
+no_connect = true
+before = ["--import={file}"]
+args = ["--manager"]
+env = { XDG_DATA_HOME = "local/livetest/directory-data" }
+steps = "The runner imports this case's file into the throwaway directory and starts rustytsc --manager. Its title bar has minimize, maximize and close; try each (restore it from the taskbar). Double-click U14 in the tree (answer the certificate and credentials dialogs if they come): a tab named U14 opens on the right with the remote desktop in it, at the tab's size, sharp (not stretched). Move the mouse over it: the remote cursor follows and changes shape over text and links; over text it is a solid black I-beam with a thin white edge, not a dotted or grey line (Notepad++ keeps the arrow over its text, with mstsc too). Play a video in the remote browser and leave the pointer still over it: after a moment the pointer goes (no arrow left behind, no black square); move it: it is back. Click Start, open Notepad, type a line: the letters appear. Scroll in a long page or the Start menu: it scrolls. Make the manager window bigger and smaller: while you drag, the picture keeps up (stretched); right after you stop, the remote desktop takes the new size, sharp. Double-click U14 again: the same tab comes forward, no second connection. Click another entry in the tree (or empty space in a group): its details show; click U14: its tab again. Right-click U14 › Connect in Own Window: the same session moves into a window of its own (Notepad still open, no new sign-in, the picture there at once) and the tab closes. That window looks like the manager's: title U14, minimize, maximize and close, and a ☰ menu. ☰ › Move to Tab: the window goes and the same session is back in a tab (Notepad still open). Right-clicking the tab shows no menu; the end of the tab bar has buttons, each with a tooltip: in this order: Move to its own window, the scaling menu, Full screen, Previous and Next remote monitor (greyed out: one monitor), Send Ctrl+Alt+Del, Statistics, and last a ✕ (Close the tab); the tabs themselves have no ✕. Statistics: the panel at the top left, the button pressed; again: gone. Scaling › Smart Sizing: after a moment the desktop keeps its size and the picture stretches as you resize the manager; › Smart Sizing, Keep Aspect Ratio: the picture keeps its shape, black bars around it, clicks still land where you point; › Resize the Remote Desktop: it takes the tab's size again. Full screen: the session's own full screen as before; Ctrl+Alt+Enter: back in the manager, in its tab. Send Ctrl+Alt+Del: the security screen; Cancel. Move to its own window: a window again. Close that window: the session ends and the manager stays open. Double-click U14 again (a new tab), point at the desktop, then close the tab with the ✕ at the end of the buttons: the session ends, the details come back and the mouse pointer still shows. Close the manager."
+pass = "The desktop shows in a tab at its size, follows resizing, takes keyboard, mouse and wheel with the right cursor; a second Connect brings the tab forward; Connect in Own Window and the tab's Move to Own Window move the same session to a window like the manager's and close the tab, and its ☰ › Move to Tab brings it back; the tab bar's buttons work (statistics, the three scalings, full screen and back to the tab, Ctrl+Alt+Del, move to a window); closing that window or the tab ends the session and leaves the manager open, with the pointer still there."
+require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: connected"]
+
+[[case]]
+id = "U15"
+area = "launcher"
+title = "A connection in a window like the manager's"
+group = "windows"
+requires = ["launcher"]
+launcher = true
+no_connect = true
+rdp = { "screen mode id" = "i:1", "desktopwidth" = "i:1600", "desktopheight" = "i:900" }
+before = ["--import={file}"]
+args = ["--connect=U15"]
+env = { XDG_DATA_HOME = "local/livetest/directory-data", RUSTYTSC_TAB_STATS = "1" }
+steps = "The runner imports this case's file into the throwaway directory and starts rustytsc --connect=U15 (answer the certificate and credentials dialogs if they come). The session opens in a window with the same title bar as the manager: title U15 - rustytsc, minimize, maximize and close, and a ☰ menu; no strip above the desktop. The remote desktop fills the window below the title bar, sharp. Move the mouse, open Notepad and type a line, scroll: all as usual. Make the window bigger and smaller by dragging its edges and a corner (the resize cursor shows just inside the edge): while you drag, the picture keeps up (stretched); right after you stop, the remote desktop takes the new size, sharp. Play a video or drag a window around for a few seconds: smooth. ☰ › Send Ctrl+Alt+Del: the remote security screen; Cancel. ☰ › Statistics: the statistics panel at the top left of the picture, figures changing; ☰ › Statistics again: it goes. ☰ › Next Monitor and Previous Monitor are greyed out (one monitor). ☰ › Full Screen: full screen exactly as before (the window goes, the connection bar at the top with pin, statistics, minimize, restore and close, sliding away when unpinned; Notepad still open). Restore on the bar: the window comes back with the same session, picture there after a moment. Ctrl+Alt+Enter: full screen again; Ctrl+Alt+Enter: back in the window. ☰ › Move to Tab: the connection manager opens with U15 in a tab (Notepad still open). Click another connection in the tree: its details show; click U15: its tab again. The tab bar's Move to its own window button: back in a window. ☰ › Smart Sizing: the desktop keeps its size, the picture stretches with the window; ☰ › Smart Sizing, Keep Aspect Ratio: black bars, shape kept; ☰ › Resize the Remote Desktop: it takes the window's size again; the ☰ menu marks the one chosen. Close the window: the session ends. Close the manager: rustytsc ends."
+pass = "The window has the manager's title bar and menu and no strip; picture, input and resizing are right and smooth; Ctrl+Alt+Del, Statistics and the three scalings work; full screen is the one from before, with its connection bar, and Restore or Ctrl+Alt+Enter bring the same session back to the window; Move to Tab and back keep the same session; the manager shows details or the tab by the selected connection; closing the window ends it."
+require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: connected"]
+
+[[case]]
+id = "U16"
+area = "launcher"
+title = "Several monitors in a window like the manager's"
+group = "monitor-windows"
+requires = ["launcher", "monitors2"]
+launcher = true
+no_connect = true
+rdp = { "use multimon" = "i:1", "selectedmonitors" = "s:{monitors}", "screen mode id" = "i:1" }
+before = ["--import={file}"]
+args = ["--connect=U16"]
+env = { XDG_DATA_HOME = "local/livetest/directory-data" }
+steps = "The runner imports this case's file (windowed, several monitors) into the throwaway directory and starts rustytsc --connect=U16 (answer the certificate and credentials dialogs if they come). One window like the manager's opens, not one per monitor: its title is U16 (monitor 1 of N) - rustytsc and it shows one remote monitor, sharp. ☰ › Next Monitor: the next remote monitor shows and the title says monitor 2 of N; ☰ › Previous Monitor: back to 1. Ctrl+Alt+PgDn and Ctrl+Alt+PgUp do the same. On a monitor other than the first, open the Start menu and click in it: the clicks land where you point. ☰ › Statistics: the statistics panel shows at the top left of the picture, its figures changing every second; ☰ shows Statistics checked. Ctrl+Alt+F12: the panel goes and Statistics is no longer checked; ☰ › Statistics again: back. Resize the window, also much wider than high: after a moment the remote monitor shown takes the window's size, sharp, no bars (the remote windows rearrange); Next Monitor: that one takes the window's size too. Clicks land where you point. ☰ › Full Screen: full screen on all the chosen monitors, as before, each remote monitor its own monitor's size again, the statistics still shown. Ctrl+Alt+Enter: back in the window, showing one monitor, the statistics still shown and Statistics checked. ☰ › Move to Tab: the manager opens with the session in a tab titled U16 (monitor n of N). The monitor shown takes the tab's size after a moment. The tab bar's Next and Previous remote monitor buttons: the monitor shown changes, takes the tab's size, and the tab's title follows (Ctrl+Alt+PgDn and PgUp there too). Scaling › Smart Sizing: the remote monitors go back to their own sizes, the one shown stretched to the tab; › Resize the Remote Desktop: it takes the tab's size again. The Move to its own window button, then close the window: the session ends. Close the manager."
+pass = "A windowed multi-monitor connection shows in one window like the manager's, one remote monitor at a time; Next and Previous Monitor (menu and keys) switch it, the title says which, and the pointer lands right on each; Statistics shows the session's panel over the picture and its check follows Ctrl+Alt+F12; full screen covers all the monitors as before and leaving it comes back to the window, the statistics kept both ways; the monitor shown takes the window's or tab's size, sharp, and full screen gives each its own monitor's size back; in a tab, the tab bar's buttons switch the monitor and the tab's title says which; smart sizing gives the monitors their own sizes back."
+require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: connected", "multi-monitor across"]
+
+[[case]]
+id = "U17"
+area = "launcher"
+title = "The clipboard in a tab and a window like the manager's"
+group = "tab-clipboard"
+requires = ["launcher"]
+launcher = true
+no_connect = true
+rdp = { "redirectclipboard" = "i:1" }
+before = ["--import={file}", "--allow=clipboard"]
+args = ["--manager"]
+env = { XDG_DATA_HOME = "local/livetest/directory-data" }
+steps = "The runner imports this case's file into the throwaway directory with the clipboard allowed (--allow=clipboard) and starts rustytsc --manager. Double-click U17 (answer the certificate and credentials dialogs if they come): its tab opens. Locally, copy a line of text (wl-copy 'from here' in a terminal, or a Windows app's text on WSLg). In the tab, open Notepad on the remote and press Ctrl+V: the line appears. Type another line there, select it and press Ctrl+C; paste it locally (wl-paste in a terminal, or Ctrl+V in a local app): the remote line comes. Click the manager's search field and press Ctrl+V: the remote line too; clear the field. Copy a part of a picture on the remote (Paint) and paste it in a local app that takes images, if you have one: the picture comes. Move to its own window (the tab bar's first button): copy locally and paste remotely, then copy remotely and paste locally: both work there too. Ctrl+Alt+Enter (the session's own full screen): copy a remote line, Ctrl+Alt+Enter back to the window, paste it locally: it comes. Close the window, then the manager."
+pass = "Text copied locally pastes on the remote, and text copied on the remote pastes locally and in the manager's own fields, in a tab and in a window like the manager's, and still after full screen; a picture goes from the remote to a local app, if tried."
+require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: connected"]
+
+[[session]]
+id = "classic-drawing"
+title = "Classic drawing, without the graphics pipeline"
+cases = ["D9"]
+args = ["/w:1600", "/h:900", "--set=rustytsc graphics pipeline:i:0"]
+
+[[case]]
+id = "D9"
+area = "graphics"
+title = "Classic drawing, without the graphics pipeline"
+steps = "Use the desktop: open the Start menu, Notepad and a folder; type, scroll, drag a window. Resize the session's window and wait for the remote desktop to take the new size; use it again."
+pass = "Everything is drawn correctly before and after the resize: no garbage, no missing or stale regions (classic bitmaps, planar among them, whose decoder now grows with the pictures)."
+forbid_log = ["graphics: GPU pipeline", "decompress_planar failed"]
+

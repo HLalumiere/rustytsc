@@ -149,7 +149,7 @@ fn ask_mastodon(b: &gtk::Button) {
         let p = p.clone();
         glib::idle_add_local_once(move || p.unparent());
     });
-    crate::wslg::hook_popovers(pop.upcast_ref());
+    crate::surfaces::hook_popovers(pop.upcast_ref());
     pop.popup();
     entry.grab_focus();
 }

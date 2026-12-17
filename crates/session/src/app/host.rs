@@ -1,0 +1,966 @@
+//! Hosted mode (`--host-fd`, PLAN.md "The app" §5): the rustytsc app shows this session
+//! in a tab. No window of our own: each change is drawn into a pool of shared-memory
+//! buffers at the tab's size and the app is told which part changed; the tab's
+//! keyboard and mouse come back over the same socket and go the same way as a window's.
+//!
+//! Pacing: a buffer is drawn into only once the app has released it (it is shown), so
+//! frames follow the tab's real presentation; graphics frames are acknowledged once
+//! their picture has been sent.
+
+use std::os::unix::net::UnixStream;
+use std::time::{Duration, Instant};
+
+use freerdp::{InputEvent, MouseButton, Rect};
+use hostproto::{fourcc, shm, BufferInfo, BufferKind, Channel, Scaling, ToApp, ToSession};
+use smithay_client_toolkit::reexports::calloop::generic::Generic;
+use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
+use smithay_client_toolkit::reexports::calloop::{Interest, Mode, PostAction};
+
+use super::{App, BTN_EXTRA, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BTN_SIDE};
+use crate::cursor::CursorShape;
+use crate::desktop::add_damage;
+
+/// Buffers in a pool: one on screen in the app, one waiting to be shown, one drawn into.
+const POOL: usize = 3;
+
+/// The app's side of things, while it hosts us.
+pub struct Hosted {
+    chan: Channel,
+    /// The tab, in device pixels, once the app has said, and its scale.
+    size: Option<(u32, u32)>,
+    scale: f64,
+    /// The current pool's serial and buffers.
+    pool: u32,
+    bufs: Vec<Buf>,
+    /// Changed since the last frame sent (the app's damage), in the tab's pixels.
+    unsent: Vec<Rect>,
+    /// The pointer's last place on the desktop (buttons go there).
+    at: (i32, i32),
+    /// Modifier keys held in the app ([`modifier_bit`]): our shortcuts read Ctrl and Alt
+    /// from the Wayland keyboard, which the app's keys don't go through.
+    held_mods: u8,
+    /// How the desktop fits the app's view.
+    scaling: Scaling,
+    /// The cursor last sent (the server repeats the same one often).
+    cursor: Option<CursorShape>,
+    /// Moved to a window of our own: no more frames to the app, and its going away no
+    /// longer ends the session.
+    detached: bool,
+    /// In our own full screen for the app (on one monitor): leaving it goes back to the
+    /// app ([`ToApp::WantAttach`]) rather than to a window of our own.
+    returns: bool,
+    /// The app asked to disconnect: its end closing is then expected.
+    bye: bool,
+    /// A picture being read back from the GPU for the app.
+    reading: Option<Reading>,
+    /// A timer checks on that read.
+    polling: bool,
+    /// For `--debug=stats`: what drawing for the tab costs.
+    pub(super) perf: HostPerf,
+}
+
+/// A picture being read back for the app: into buffer `buffer` of pool `pool`, the
+/// rectangles `rects`; then the app is told `damage` changed.
+struct Reading {
+    pool: u32,
+    buffer: usize,
+    rects: Vec<Rect>,
+    damage: Vec<Rect>,
+    started: Instant,
+    /// Time the session spent on it so far (not the GPU's).
+    spent_ns: u64,
+}
+
+/// How often a read-back in flight is checked on.
+const READ_POLL: Duration = Duration::from_millis(2);
+
+/// Counters of the tab's drawing, for `--debug=stats`.
+#[derive(Default, Clone, Copy)]
+pub(super) struct HostPerf {
+    /// Frames sent to the app.
+    pub sent: u64,
+    /// Time spent drawing them into the shared buffers (read-back or CPU copy).
+    pub draw_ns: u64,
+    pub draw_max_ns: u64,
+    /// Times a change waited because the app held every buffer.
+    pub no_buffer: u64,
+    /// From starting a read-back to sending its frame.
+    pub ready_ns: u64,
+    pub ready_max_ns: u64,
+}
+
+/// Whether two cursor shapes look the same.
+fn same_cursor(a: &CursorShape, b: &CursorShape) -> bool {
+    match (a, b) {
+        (CursorShape::Default, CursorShape::Default) | (CursorShape::Hidden, CursorShape::Hidden) => true,
+        (CursorShape::Image(a), CursorShape::Image(b)) => std::sync::Arc::ptr_eq(a, b) || a == b,
+        _ => false,
+    }
+}
+
+/// One shared buffer: its mapping, whether the app holds it, and what it lacks.
+struct Buf {
+    map: shm::Mapping,
+    busy: bool,
+    stale: Vec<Rect>,
+}
+
+impl Hosted {
+    /// The tab's rectangle, the whole buffer.
+    fn full(&self) -> Option<Rect> {
+        self.size.map(|(w, h)| Rect { x: 0, y: 0, width: w as i32, height: h as i32 })
+    }
+
+    /// `damage` (desktop pixels) changed, the tab showing the desktop's `view`: every
+    /// buffer lacks it. Shown scaled, any change in the view redraws the whole tab.
+    fn add(&mut self, damage: &[Rect], view: Rect) {
+        if self.detached {
+            return;
+        }
+        let Some(full) = self.full() else { return };
+        let inside: Vec<Rect> = damage.iter().filter_map(|r| intersect(*r, view)).collect();
+        let one_to_one = self.size == Some((view.width.max(0) as u32, view.height.max(0) as u32));
+        let rects: Vec<Rect> = if one_to_one {
+            inside.iter().map(|r| Rect { x: r.x - view.x, y: r.y - view.y, ..*r }).collect()
+        } else if inside.is_empty() {
+            Vec::new()
+        } else {
+            vec![full]
+        };
+        for r in rects {
+            add_damage(&mut self.unsent, r);
+            for b in &mut self.bufs {
+                add_damage(&mut b.stale, r);
+            }
+        }
+    }
+}
+
+/// The bit for a modifier key (evdev code) held in the app: Ctrl, Alt (not AltGr, as
+/// the keyboard's own Alt), Shift, Win, left and right apart.
+fn modifier_bit(code: u32) -> Option<u8> {
+    Some(match code {
+        29 => 1,    // left Ctrl
+        97 => 2,    // right Ctrl
+        56 => 4,    // left Alt
+        42 => 8,    // left Shift
+        54 => 16,   // right Shift
+        125 => 32,  // left Win
+        126 => 64,  // right Win
+        _ => return None,
+    })
+}
+
+/// Ctrl, Alt, Shift and Win from the modifier keys `held`.
+fn modifiers(held: u8) -> (bool, bool, bool, bool) {
+    (held & 3 != 0, held & 4 != 0, held & 24 != 0, held & 96 != 0)
+}
+
+/// Where two rectangles overlap, if they do.
+fn intersect(a: Rect, b: Rect) -> Option<Rect> {
+    let (x0, y0) = (a.x.max(b.x), a.y.max(b.y));
+    let (x1, y1) = ((a.x + a.width).min(b.x + b.width), (a.y + a.height).min(b.y + b.height));
+    (x1 > x0 && y1 > y0).then_some(Rect { x: x0, y: y0, width: x1 - x0, height: y1 - y0 })
+}
+
+/// Where a `view` big picture goes in `out`: all of it, or (`keep`: its shape kept) as
+/// large as fits, centred.
+fn fit(view: (u32, u32), out: (u32, u32), keep: bool) -> Rect {
+    let full = Rect { x: 0, y: 0, width: out.0 as i32, height: out.1 as i32 };
+    if !keep || view.0 == 0 || view.1 == 0 || out.0 == 0 || out.1 == 0 {
+        return full;
+    }
+    let k = (f64::from(out.0) / f64::from(view.0)).min(f64::from(out.1) / f64::from(view.1));
+    let w = ((f64::from(view.0) * k).round() as i32).clamp(1, out.0 as i32);
+    let h = ((f64::from(view.1) * k).round() as i32).clamp(1, out.1 as i32);
+    Rect { x: (out.0 as i32 - w) / 2, y: (out.1 as i32 - h) / 2, width: w, height: h }
+}
+
+/// A desktop point for a point in the tab (device pixels), the tab showing the
+/// desktop's `view` scaled into `place` (outside it: the nearest edge).
+fn to_desktop(p: (f64, f64), place: Rect, view: Rect) -> (i32, i32) {
+    let (pw, ph) = (place.width.max(1) as f64, place.height.max(1) as f64);
+    let (vw, vh) = (view.width.max(1) as f64, view.height.max(1) as f64);
+    let x = ((p.0 - place.x as f64) * vw / pw).floor().clamp(0.0, vw - 1.0);
+    let y = ((p.1 - place.y as f64) * vh / ph).floor().clamp(0.0, vh - 1.0);
+    (view.x + x as i32, view.y + y as i32)
+}
+
+/// The RDP button for an evdev one.
+fn button(code: u32) -> Option<MouseButton> {
+    Some(match code {
+        BTN_LEFT => MouseButton::Left,
+        BTN_RIGHT => MouseButton::Right,
+        BTN_MIDDLE => MouseButton::Middle,
+        BTN_SIDE => MouseButton::X1,
+        BTN_EXTRA => MouseButton::X2,
+        _ => return None,
+    })
+}
+
+/// Copy the desktop's `view` (the desktop BGRX, `desk` big) into `place` of `dst`
+/// (`out` big, `stride` a row), black around it: the `rects` (in `dst`) only at 1:1,
+/// else all of it, nearest pixel (without a GPU).
+#[allow(clippy::too_many_arguments)]
+fn copy_scaled(src: &[u8], desk: (u32, u32), view: Rect, dst: &mut [u8], out: (u32, u32), stride: usize, place: Rect, rects: &[Rect]) {
+    let (dw, dh) = (desk.0 as usize, desk.1 as usize);
+    let (ow, oh) = (out.0 as usize, out.1 as usize);
+    let view = crate::render::clip_rect(view, desk.0, desk.1);
+    let (vx, vy, vw, vh) = (view.x as usize, view.y as usize, view.width.max(0) as usize, view.height.max(0) as usize);
+    if dw == 0 || dh == 0 || vw == 0 || vh == 0 || src.len() < dw * dh * 4 {
+        return;
+    }
+    let full = Rect { x: 0, y: 0, width: out.0 as i32, height: out.1 as i32 };
+    if (vw, vh) == (ow, oh) && place == full {
+        for r in rects {
+            let r = crate::render::clip_rect(*r, out.0, out.1);
+            let row = r.width as usize * 4;
+            for y in r.y as usize..(r.y + r.height) as usize {
+                let s = ((vy + y) * dw + vx + r.x as usize) * 4;
+                let d = y * stride + r.x as usize * 4;
+                dst[d..d + row].copy_from_slice(&src[s..s + row]);
+            }
+        }
+        return;
+    }
+    let place = crate::render::clip_rect(place, out.0, out.1);
+    let (px, py, pw, ph) = (place.x as usize, place.y as usize, place.width.max(1) as usize, place.height.max(1) as usize);
+    for y in 0..oh {
+        let row = &mut dst[y * stride..y * stride + ow * 4];
+        if y < py || y >= py + ph {
+            row.fill(0);
+            continue;
+        }
+        let sy = vy + ((y - py) * vh / ph).min(vh - 1);
+        for x in 0..ow {
+            let d = x * 4;
+            if x < px || x >= px + pw {
+                row[d..d + 4].fill(0);
+                continue;
+            }
+            let sx = vx + ((x - px) * vw / pw).min(vw - 1);
+            let s = (sy * dw + sx) * 4;
+            row[d..d + 4].copy_from_slice(&src[s..s + 4]);
+        }
+    }
+}
+
+impl App {
+    /// Shown by the app over `sock`: say hello, and listen.
+    /// `own_window`: the connection needs windows of its own (full screen, several
+    /// monitors, RemoteApp); the app is told so and keeps the link, and no frames go to
+    /// it. `fullscreen`: that is full screen on one monitor, which comes back to the app
+    /// when left.
+    pub fn attach_host(&mut self, sock: UnixStream, own_window: bool, fullscreen: bool) -> Result<(), String> {
+        let watch = sock.try_clone().map_err(|e| format!("host socket: {e}"))?;
+        let chan = Channel::new(sock);
+        chan.send(&ToApp::Hello { version: hostproto::VERSION, dmabuf: false, own_window, fullscreen }).map_err(|e| e.to_string())?;
+        chan.send(&ToApp::Title(self.title.clone())).map_err(|e| e.to_string())?;
+        self.loop_handle
+            .insert_source(Generic::new(watch, Interest::READ, Mode::Level), |_, _, app: &mut App| {
+                Ok(if app.host_readable() { PostAction::Continue } else { PostAction::Remove })
+            })
+            .map_err(|e| format!("event loop: {e}"))?;
+        self.hosted = Some(Hosted { chan, size: None, scale: 1.0, pool: 0, bufs: Vec::new(), unsent: Vec::new(), at: (0, 0), held_mods: 0, scaling: Scaling::Resize, cursor: None, detached: own_window, returns: own_window && fullscreen, bye: false, reading: None, polling: false, perf: HostPerf::default() });
+        if own_window {
+            eprintln!("host: this connection shows in windows of its own");
+            return Ok(());
+        }
+        // The tab's size comes first: the desktop starts at it. Wait for it a little.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while self.host_size().is_none() {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            let Some(h) = self.hosted.as_ref() else { return Err("the app closed the tab's connection".into()) };
+            let mut p = libc::pollfd { fd: std::os::fd::AsRawFd::as_raw_fd(h.chan.socket()), events: libc::POLLIN, revents: 0 };
+            // SAFETY: one valid pollfd.
+            if left.is_zero() || unsafe { libc::poll(&mut p, 1, left.as_millis() as i32) } <= 0 {
+                eprintln!("host: no tab size from the app; starting at the usual size");
+                break;
+            }
+            if !self.host_readable() {
+                return Err("the app closed the tab's connection".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// In our own full screen for the app, leaving it: ask the app to take us back.
+    /// False if that isn't the case (then full screen is left as usual).
+    pub(super) fn host_want_attach(&mut self) -> bool {
+        if !self.hosted.as_ref().is_some_and(|h| h.detached && h.returns) {
+            return false;
+        }
+        // Its size first, for the window the app opens.
+        self.host_send_monitor();
+        let Some(h) = self.hosted.as_mut() else { return false };
+        if let Err(e) = h.chan.send(&ToApp::WantAttach) {
+            eprintln!("host: {e}");
+            return false;
+        }
+        eprintln!("host: leaving full screen, back to the app");
+        true
+    }
+
+    /// Shown in windows of our own for now, the app takes us back when asked (full
+    /// screen, several monitors): a windowed start goes to the app's window.
+    pub fn host_returns(&self) -> bool {
+        self.hosted.as_ref().is_some_and(|h| h.detached && h.returns)
+    }
+
+    /// The app's view size and scale, and frames sent so far, when it shows us.
+    pub(super) fn host_shown(&self) -> Option<((u32, u32), f64, u64)> {
+        let h = self.hosted.as_ref().filter(|h| !h.detached)?;
+        Some((h.size?, h.scale, h.perf.sent))
+    }
+
+    /// Send the statistics overlay to the app (`None` hides it).
+    pub(super) fn host_overlay(&self, img: Option<&crate::ui::Image>, margin: u32) {
+        let Some(h) = self.hosted.as_ref().filter(|h| !h.detached) else { return };
+        let m = match img {
+            Some(i) => ToApp::Overlay { x: margin, y: margin, width: i.width, height: i.height, pixels: i.pixels.clone() },
+            None => ToApp::Overlay { x: 0, y: 0, width: 0, height: 0, pixels: Vec::new() },
+        };
+        if let Err(e) = h.chan.send(&m) {
+            eprintln!("host: {e}");
+        }
+    }
+
+    /// The app shows our desktop (we have no window of our own for it).
+    pub fn shown_by_app(&self) -> bool {
+        self.hosted.as_ref().is_some_and(|h| !h.detached)
+    }
+
+    /// The tab's size in device pixels, when the app shows us and has said.
+    pub fn host_size(&self) -> Option<(u32, u32)> {
+        self.hosted.as_ref().and_then(|h| h.size)
+    }
+
+    /// The host socket has something: read it, act on each message. False once it is
+    /// gone (then the session ends: detaching into a window of our own comes later).
+    fn host_readable(&mut self) -> bool {
+        let Some(h) = self.hosted.as_mut() else { return false };
+        let open = match h.chan.fill() {
+            Ok(open) => open,
+            Err(e) => {
+                eprintln!("host: {e}");
+                false
+            }
+        };
+        loop {
+            let Some(h) = self.hosted.as_mut() else { return false };
+            match h.chan.try_next::<ToSession>() {
+                Ok(Some(m)) => self.host_message(m),
+                Ok(None) => break,
+                Err(e) => {
+                    eprintln!("host: {e}");
+                    return self.host_gone();
+                }
+            }
+        }
+        open || self.host_gone()
+    }
+
+    /// The app's end closed (or misbehaved). After a Disconnect the session is ending
+    /// anyway; in its own window it carries on. Otherwise the app went away (it crashed,
+    /// or quit without ending its sessions): the session moves to a window of its own
+    /// and keeps running (PLAN.md "The app" §1).
+    fn host_gone(&mut self) -> bool {
+        let Some(h) = self.hosted.take() else { return false };
+        if h.detached || h.bye {
+            return false;
+        }
+        eprintln!("host: the app went away; the session moves to a window of its own");
+        // Not connected yet: the window comes when it connects, as without a tab.
+        if self.shared.desktop().width > 0 {
+            let qh = self.qh();
+            self.create_window(&qh);
+        }
+        false
+    }
+
+    /// Back into the tab: our window goes, and frames go to the app again once it sends
+    /// the tab's size (a new pool).
+    fn host_attach(&mut self) {
+        // The statistics shown in our window come along (leaving full screen would close them).
+        let stats = self.overlay.is_some();
+        let Some(h) = self.hosted.as_mut().filter(|h| h.detached) else { return };
+        h.detached = false;
+        h.returns = false;
+        self.start_fullscreen = false;
+        h.size = None;
+        h.bufs.clear();
+        h.unsent.clear();
+        h.cursor = None;
+        if let Err(e) = h.chan.send(&ToApp::Attached) {
+            eprintln!("host: {e}");
+        }
+        let scaling = h.scaling;
+        self.host_send_monitor();
+        self.host_send(ToApp::Scaling(scaling));
+        eprintln!("host: back in the app");
+        if self.win.as_ref().is_some_and(|w| w.fullscreen) {
+            self.leave_fullscreen();
+        }
+        if self.overlay.is_some() {
+            self.toggle_overlay();
+        }
+        self.update_bar();
+        self.shortcuts.release();
+        if self.rel.active() {
+            self.release_pointer();
+        }
+        self.rel.focus = None;
+        self.shortcuts.focus = None;
+        self.drop_test_panel();
+        self.drop_notice();
+        self.extras.clear();
+        self.win = None;
+        self.pointer_serial = None;
+        if stats {
+            self.toggle_overlay();
+        }
+        // The app's clipboard counts from now on.
+        self.offer_local();
+    }
+
+    /// Move from the tab into a window of our own (it maps on its first configure and
+    /// shows the desktop from then on); the app is told, and its tab goes.
+    fn host_detach_to_window(&mut self, fullscreen: bool) {
+        // The statistics shown in the app go with it, to our window.
+        let stats = self.shown_by_app() && self.overlay.is_some();
+        if stats {
+            self.toggle_overlay();
+        }
+        let Some(h) = self.hosted.as_mut().filter(|h| !h.detached) else { return };
+        h.detached = true;
+        h.returns = fullscreen;
+        h.bufs.clear();
+        h.unsent.clear();
+        if let Err(e) = h.chan.send(&ToApp::Detached) {
+            eprintln!("host: {e}");
+        }
+        eprintln!("host: moved to a {} of its own", if fullscreen { "full screen" } else { "window" });
+        // The monitors' own sizes again (one followed the app's view).
+        self.relayout();
+        self.start_fullscreen = fullscreen;
+        let qh = self.qh();
+        self.create_window(&qh);
+        if stats {
+            self.toggle_overlay();
+        }
+    }
+
+    fn host_message(&mut self, m: ToSession) {
+        if crate::flags::debug("host") && !matches!(m, ToSession::Pointer { .. } | ToSession::Release { .. } | ToSession::ClipData { .. }) {
+            eprintln!("host: {m:?}");
+        }
+        // In its own window: the tab's input and size no longer apply.
+        // The clipboard still goes through the app (a paste there of a remote copy).
+        if self.hosted.as_ref().is_some_and(|h| h.detached)
+            && !matches!(m, ToSession::Attach | ToSession::Disconnect | ToSession::Release { .. } | ToSession::ClipOffer { .. } | ToSession::ClipRequest { .. } | ToSession::ClipData { .. } | ToSession::ClipFailed { .. })
+        {
+            return;
+        }
+        match m {
+            ToSession::Size { width, height, scale } => {
+                if let Some(h) = self.hosted.as_mut() {
+                    h.scale = scale;
+                }
+                self.host_resize((width, height));
+                // With several monitors, the one shown follows the view.
+                if self.plan.is_some() {
+                    self.follow_view_size();
+                } else if self.dynamic_resolution && self.host_resizes() {
+                    // The app settled the size already.
+                    self.follow_size_after(super::resize::even((width, height)), Duration::ZERO);
+                }
+                self.host_present();
+            }
+            ToSession::Focus { focused: false, .. } => {
+                for sc in std::mem::take(&mut self.pressed) {
+                    self.send(InputEvent::Key { scancode: sc, down: false, repeat: false });
+                }
+                self.swallowed.clear();
+                self.host_modifiers(None);
+            }
+            ToSession::Focus { focused: true, .. } => {}
+            ToSession::Key { code, pressed } => {
+                self.host_modifiers(Some((code, pressed)));
+                self.key(code, None, pressed, false);
+            }
+            ToSession::Pointer { x, y } => {
+                let Some(tab) = self.hosted.as_ref().and_then(|h| h.size) else { return };
+                let view = self.host_view();
+                let place = fit((view.width.max(0) as u32, view.height.max(0) as u32), tab, self.host_scaling() == Some(Scaling::Fit));
+                let (x, y) = to_desktop((x, y), place, view);
+                if let Some(h) = self.hosted.as_mut() {
+                    h.at = (x, y);
+                }
+                self.send(InputEvent::MouseMove { x, y });
+            }
+            ToSession::Button { button: code, pressed } => {
+                let (Some(b), Some(h)) = (button(code), self.hosted.as_ref()) else { return };
+                let (x, y) = h.at;
+                self.send(InputEvent::MouseButton { button: b, down: pressed, x, y });
+            }
+            ToSession::Axis { horizontal, value120 } => {
+                // Ours: positive is down or right. RDP: up or right.
+                let v = if horizontal { value120 } else { -value120 };
+                self.send(InputEvent::Wheel { delta: v.clamp(-32768, 32767) as i16, horizontal });
+            }
+            ToSession::Release { pool, buffer } => {
+                if let Some(b) = self.hosted.as_mut().filter(|h| h.pool == pool).and_then(|h| h.bufs.get_mut(buffer as usize)) {
+                    b.busy = false;
+                }
+                self.host_present();
+            }
+            ToSession::SendKeys(hostproto::Keys::CtrlAltDel) => self.send_ctrl_alt_del(),
+            ToSession::Disconnect => {
+                if let Some(h) = self.hosted.as_mut() {
+                    h.bye = true;
+                }
+                if let Some(s) = &self.session {
+                    s.disconnect();
+                }
+            }
+            ToSession::Detach(hostproto::Detach::Window) => self.host_detach_to_window(false),
+            ToSession::Detach(hostproto::Detach::Fullscreen { .. }) => self.host_detach_to_window(true),
+            ToSession::Attach => self.host_attach(),
+            m @ (ToSession::ClipOffer { .. } | ToSession::ClipRequest { .. } | ToSession::ClipData { .. } | ToSession::ClipFailed { .. }) => self.clip_from_app(m),
+            ToSession::Stats(on) => {
+                if on != self.overlay.is_some() {
+                    self.toggle_overlay();
+                }
+            }
+            ToSession::Scaling(s) => self.set_host_scaling(s),
+            ToSession::Monitor { next } => {
+                self.host_switch_monitor(if next { 1 } else { -1 });
+            }
+            other => {
+                if crate::flags::debug("host") {
+                    eprintln!("host: not handled yet: {other:?}");
+                }
+            }
+        }
+    }
+
+    /// The tab is `size` now: a new pool at that size, all of it to draw.
+    fn host_resize(&mut self, size: (u32, u32)) {
+        let Some(h) = self.hosted.as_mut() else { return };
+        if h.size == Some(size) && !h.bufs.is_empty() {
+            return;
+        }
+        let stride = size.0 as usize * 4;
+        let len = stride * size.1 as usize;
+        let mut bufs = Vec::new();
+        let mut fds = Vec::new();
+        for i in 0..POOL {
+            let made = shm::create(&format!("rustytsc-tab-{i}"), len).and_then(|fd| {
+                let map = shm::Mapping::new(std::os::fd::AsFd::as_fd(&fd), len, true)?;
+                Ok((fd, map))
+            });
+            match made {
+                Ok((fd, map)) => {
+                    fds.push(fd);
+                    bufs.push(Buf { map, busy: false, stale: Vec::new() });
+                }
+                Err(e) => {
+                    eprintln!("host: a {}x{} buffer: {e}", size.0, size.1);
+                    return;
+                }
+            }
+        }
+        let info = BufferInfo { width: size.0, height: size.1, stride: stride as u32, format: fourcc::XRGB8888, offset: 0, modifier: 0 };
+        h.pool += 1;
+        h.size = Some(size);
+        h.bufs = bufs;
+        h.unsent.clear();
+        let full = Rect { x: 0, y: 0, width: size.0 as i32, height: size.1 as i32 };
+        for b in &mut h.bufs {
+            b.stale.push(full);
+        }
+        h.unsent.push(full);
+        if let Err(e) = h.chan.send(&ToApp::Buffers { serial: h.pool, kind: BufferKind::Shm, buffers: vec![info; POOL], fds }) {
+            eprintln!("host: {e}");
+        }
+    }
+
+    /// The desktop changed (`damage`, desktop pixels): note it for the tab.
+    pub(super) fn host_damage(&mut self, damage: &[Rect]) {
+        let view = self.host_view();
+        if let Some(h) = self.hosted.as_mut() {
+            h.add(damage, view);
+        }
+    }
+
+    /// What the app shows of the desktop: one remote monitor of a multi-monitor desktop
+    /// (as a windowed session of our own does), else all of it.
+    fn host_view(&self) -> Rect {
+        let whole = {
+            let d = self.shared.desktop();
+            Rect { x: 0, y: 0, width: d.width as i32, height: d.height as i32 }
+        };
+        self.plan.as_ref().and_then(|p| p.windowed_view(self.shown_monitor)).map_or(whole, |v| crate::render::clip_rect(v, whole.width.max(0) as u32, whole.height.max(0) as u32))
+    }
+
+    /// The remote monitors one can switch between in the app: the shown one's index
+    /// and size, and how many (none with one monitor or spanning).
+    fn host_monitors(&self) -> Option<(u32, u32, u32, u32)> {
+        let plan = self.plan.as_ref().filter(|p| p.layout.outputs.len() > 1 && !p.is_span())?;
+        let ids: Vec<u32> = plan.layout.outputs.iter().map(|p| p.output_id).collect();
+        let current = self.shown_monitor.unwrap_or(plan.primary);
+        let index = ids.iter().position(|&id| id == current).unwrap_or(0) as u32;
+        let r = plan.rect(current)?;
+        Some((index, ids.len() as u32, r.width.max(0) as u32, r.height.max(0) as u32))
+    }
+
+    /// Note modifier key `key` (evdev code, pressed) from the app, or none held (`None`:
+    /// the view lost the keyboard), for our shortcuts (Ctrl+Alt+PgDn, F12, ...).
+    fn host_modifiers(&mut self, key: Option<(u32, bool)>) {
+        let Some(h) = self.hosted.as_mut() else { return };
+        match key {
+            None => h.held_mods = 0,
+            Some((code, pressed)) => {
+                let Some(bit) = modifier_bit(code) else { return };
+                if pressed {
+                    h.held_mods |= bit;
+                } else {
+                    h.held_mods &= !bit;
+                }
+            }
+        }
+        let (ctrl, alt, shift, logo) = modifiers(h.held_mods);
+        self.mods.ctrl = ctrl;
+        self.mods.alt = alt;
+        self.mods.shift = shift;
+        self.mods.logo = logo;
+    }
+
+    /// How the desktop fits the app's view, when the app shows us or may again.
+    pub(super) fn host_scaling(&self) -> Option<Scaling> {
+        self.hosted.as_ref().map(|h| h.scaling)
+    }
+
+    /// The desktop (or the monitor shown) follows the app's view.
+    pub(super) fn host_resizes(&self) -> bool {
+        self.host_scaling() == Some(Scaling::Resize)
+    }
+
+    /// Fit the desktop to the app's view as `s` says, and tell the app. Resize: the
+    /// desktop (or the monitor shown) takes the view's size; the smart sizings keep it
+    /// (several monitors: their own sizes) and scale the picture.
+    pub fn set_host_scaling(&mut self, s: Scaling) {
+        let Some(h) = self.hosted.as_mut() else { return };
+        let changed = h.scaling != s;
+        h.scaling = s;
+        if let Some(full) = h.full() {
+            add_damage(&mut h.unsent, full);
+            for b in &mut h.bufs {
+                add_damage(&mut b.stale, full);
+            }
+        }
+        let size = h.size;
+        if changed {
+            eprintln!("host: scaling {s:?}");
+        }
+        self.host_send(ToApp::Scaling(s));
+        if self.plan.is_some() {
+            self.relayout();
+        } else {
+            self.dynamic_resolution = s == Scaling::Resize;
+            if let (true, Some(size)) = (self.dynamic_resolution && self.shown_by_app(), size) {
+                self.follow_size_after(super::resize::even(size), Duration::ZERO);
+            }
+        }
+        self.host_present();
+    }
+
+    /// Send `m` to the app, if there is one.
+    pub(super) fn host_send(&self, m: ToApp) {
+        if let Some(h) = self.hosted.as_ref() {
+            if let Err(e) = h.chan.send(&m) {
+                eprintln!("host: {e}");
+            }
+        }
+    }
+
+    /// Tell the app which remote monitor it shows, if there is a choice.
+    pub(super) fn host_send_monitor(&mut self) {
+        let Some((index, count, width, height)) = self.host_monitors() else { return };
+        if let Some(h) = self.hosted.as_ref() {
+            if let Err(e) = h.chan.send(&ToApp::Monitor { index, count, width, height }) {
+                eprintln!("host: {e}");
+            }
+        }
+    }
+
+    /// Show the next (`step` 1) or previous (-1) remote monitor in the app. False when
+    /// the app doesn't show us or there is no choice.
+    pub(super) fn host_switch_monitor(&mut self, step: i32) -> bool {
+        if !self.shown_by_app() {
+            return false;
+        }
+        let Some(plan) = self.plan.as_ref().filter(|p| p.layout.outputs.len() > 1 && !p.is_span()) else { return false };
+        let ids: Vec<u32> = plan.layout.outputs.iter().map(|p| p.output_id).collect();
+        let current = self.shown_monitor.unwrap_or(plan.primary);
+        let at = ids.iter().position(|&id| id == current).unwrap_or(0) as i32;
+        self.shown_monitor = Some(ids[(at + step).rem_euclid(ids.len() as i32) as usize]);
+        // It takes the view's size, the one before its own again.
+        self.relayout();
+        if let Some(h) = self.hosted.as_mut() {
+            if let Some(full) = h.full() {
+                add_damage(&mut h.unsent, full);
+                for b in &mut h.bufs {
+                    add_damage(&mut b.stale, full);
+                }
+            }
+        }
+        self.host_send_monitor();
+        self.host_present();
+        true
+    }
+
+    /// Draw what changed into a free buffer and tell the app; nothing while the app
+    /// holds every buffer (the next release draws). With the GPU the picture is read
+    /// back without waiting: the frame goes once the GPU is done (see
+    /// [`host_finish_read`](Self::host_finish_read)).
+    pub(super) fn host_present(&mut self) {
+        if !self.host_finish_read(false) {
+            return;
+        }
+        let view = self.host_view();
+        let keep = self.host_scaling() == Some(Scaling::Fit);
+        let Self { hosted, gpu, shared, .. } = self;
+        let Some(h) = hosted.as_mut().filter(|h| !h.detached) else { return };
+        let Some(size) = h.size else { return };
+        // Several monitors keep their sizes: one shown keeps its shape, black around.
+        let place = fit((view.width.max(0) as u32, view.height.max(0) as u32), size, keep);
+        if h.unsent.is_empty() {
+            return;
+        }
+        let Some(i) = h.bufs.iter().position(|b| !b.busy) else {
+            h.perf.no_buffer += 1;
+            return;
+        };
+        let stride = size.0 as usize * 4;
+        let started = Instant::now();
+        let rects = std::mem::take(&mut h.bufs[i].stale);
+        let desk = shared.desktop();
+        let (dw, dh) = (desk.width, desk.height);
+        if dw == 0 || dh == 0 {
+            h.bufs[i].stale = rects;
+            return;
+        }
+        let src = view;
+        let damage = std::mem::take(&mut h.unsent);
+        h.bufs[i].busy = true;
+        if let Some(g) = gpu.as_mut() {
+            drop(desk);
+            match g.start_read(src, size, place, &rects) {
+                Ok(_) => {
+                    h.reading = Some(Reading { pool: h.pool, buffer: i, rects, damage, started, spent_ns: started.elapsed().as_nanos() as u64 });
+                    self.host_poll_soon();
+                }
+                Err(e) => {
+                    eprintln!("host: drawing the tab: {e}");
+                    h.bufs[i].busy = false;
+                    h.bufs[i].stale = rects;
+                    h.unsent = damage;
+                }
+            }
+            return;
+        }
+        let dst = h.bufs[i].map.as_mut_slice();
+        copy_scaled(&desk.pixels, (dw, dh), src, dst, size, stride, place, &rects);
+        drop(desk);
+        let took = started.elapsed().as_nanos() as u64;
+        h.perf.draw_ns += took;
+        h.perf.draw_max_ns = h.perf.draw_max_ns.max(took);
+        self.host_send_frame(i, damage);
+    }
+
+    /// Tell the app buffer `i` holds a new picture (`damage` changed).
+    fn host_send_frame(&mut self, i: usize, damage: Vec<Rect>) {
+        let Some(h) = self.hosted.as_mut() else { return };
+        h.perf.sent += 1;
+        let damage = damage.into_iter().map(|r| hostproto::Rect { x: r.x.max(0) as u32, y: r.y.max(0) as u32, width: r.width.max(0) as u32, height: r.height.max(0) as u32 }).collect();
+        if let Err(e) = h.chan.send(&ToApp::Frame { pool: h.pool, buffer: i as u8, damage }) {
+            eprintln!("host: {e}");
+        }
+        self.shown_once = true;
+        if !self.pending_acks.is_empty() {
+            self.flush_acks();
+        }
+    }
+
+    /// Finish the read-back in flight, if the GPU is done with it (`wait`: wait for
+    /// it): its frame goes to the app (or nowhere, if the pool changed or the app is
+    /// gone). True once no read is in flight.
+    fn host_finish_read(&mut self, wait: bool) -> bool {
+        let Self { hosted, gpu, .. } = self;
+        let Some(g) = gpu.as_mut().filter(|g| g.reading()) else { return true };
+        let started = Instant::now();
+        let target = hosted.as_mut().and_then(|h| {
+            let r = h.reading.as_ref()?;
+            if h.detached || r.pool != h.pool {
+                return None;
+            }
+            let stride = h.size?.0 as usize * 4;
+            Some((h.bufs.get_mut(r.buffer)?.map.as_mut_slice(), stride))
+        });
+        let stride = target.as_ref().map_or(0, |t| t.1);
+        let done = g.finish_read(target.map(|t| t.0), stride, wait);
+        if matches!(done, Ok(false)) {
+            return false;
+        }
+        let Some(h) = hosted.as_mut() else { return true };
+        let Some(r) = h.reading.take() else { return true };
+        if h.detached || r.pool != h.pool {
+            return true;
+        }
+        if let Err(e) = done {
+            eprintln!("host: reading the tab's picture: {e}");
+            if let Some(b) = h.bufs.get_mut(r.buffer) {
+                b.busy = false;
+                b.stale.extend(r.rects);
+            }
+            h.unsent.extend(r.damage);
+            return true;
+        }
+        let spent = r.spent_ns + started.elapsed().as_nanos() as u64;
+        let ready = r.started.elapsed().as_nanos() as u64;
+        h.perf.draw_ns += spent;
+        h.perf.draw_max_ns = h.perf.draw_max_ns.max(spent);
+        h.perf.ready_ns += ready;
+        h.perf.ready_max_ns = h.perf.ready_max_ns.max(ready);
+        self.host_send_frame(r.buffer, r.damage);
+        true
+    }
+
+    /// Check the read-back in flight every little while until it is done, then send
+    /// the next frame if there is more to show.
+    fn host_poll_soon(&mut self) {
+        let Some(h) = self.hosted.as_mut() else { return };
+        if h.polling {
+            return;
+        }
+        h.polling = true;
+        let _ = self.loop_handle.insert_source(Timer::from_duration(READ_POLL), |_, _, app: &mut App| {
+            if app.host_finish_read(false) {
+                app.host_present();
+            }
+            if app.gpu.as_ref().is_some_and(|g| g.reading()) {
+                return TimeoutAction::ToDuration(READ_POLL);
+            }
+            if let Some(h) = app.hosted.as_mut() {
+                h.polling = false;
+            }
+            TimeoutAction::Drop
+        });
+    }
+
+    /// The remote pointer shape changed: tell the app.
+    pub(super) fn host_cursor(&mut self) {
+        let Some(h) = self.hosted.as_mut().filter(|h| !h.detached) else { return };
+        if h.cursor.as_ref().is_some_and(|c| same_cursor(c, &self.cursor)) {
+            return;
+        }
+        h.cursor = Some(self.cursor.clone());
+        let m = match &self.cursor {
+            CursorShape::Default => ToApp::CursorNamed("default".into()),
+            CursorShape::Hidden => ToApp::CursorHidden,
+            CursorShape::Image(img) if img.is_invisible() => ToApp::CursorHidden,
+            CursorShape::Image(img) => ToApp::Cursor { width: img.width, height: img.height, hot_x: img.hotspot_x.min(img.width.saturating_sub(1)), hot_y: img.hotspot_y.min(img.height.saturating_sub(1)), pixels: img.argb.clone() },
+        };
+        if let Err(e) = h.chan.send(&m) {
+            eprintln!("host: {e}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fits_keep_the_shape() {
+        let r = |x, y, width, height| Rect { x, y, width, height };
+        assert_eq!(fit((1920, 1080), (1000, 1000), false), r(0, 0, 1000, 1000));
+        assert_eq!(fit((1920, 1080), (1000, 1000), true), r(0, 218, 1000, 563));
+        assert_eq!(fit((1920, 1080), (960, 540), true), r(0, 0, 960, 540));
+        assert_eq!(fit((2560, 1440), (3000, 900), true), r(700, 0, 1600, 900));
+        // Bars are black in the copy without a GPU.
+        let src = vec![9u8; 2 * 2 * 4];
+        let mut dst = vec![1u8; 4 * 2 * 4];
+        let all = r(0, 0, 2, 2);
+        copy_scaled(&src, (2, 2), all, &mut dst, (4, 2), 16, fit((2, 2), (4, 2), true), &[]);
+        assert_eq!(&dst[..4], &[0, 0, 0, 0]);
+        assert_eq!(&dst[4..8], &[9, 9, 9, 9]);
+        assert_eq!(&dst[12..16], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn modifiers_from_the_apps_keys() {
+        let mut held = 0;
+        for code in [29, 56] {
+            held |= modifier_bit(code).unwrap();
+        }
+        assert_eq!(modifiers(held), (true, true, false, false));
+        held &= !modifier_bit(29).unwrap();
+        assert_eq!(modifiers(held), (false, true, false, false));
+        assert_eq!(modifiers(modifier_bit(97).unwrap() | modifier_bit(54).unwrap() | modifier_bit(126).unwrap()), (true, false, true, true));
+        // AltGr and letters are no modifiers here.
+        assert_eq!(modifier_bit(100), None);
+        assert_eq!(modifier_bit(30), None);
+    }
+
+    #[test]
+    fn tab_points_map_onto_the_desktop() {
+        let r = |x, y, width, height| Rect { x, y, width, height };
+        assert_eq!(to_desktop((0.0, 0.0), r(0, 0, 800, 600), r(0, 0, 1600, 1200)), (0, 0));
+        assert_eq!(to_desktop((400.0, 300.0), r(0, 0, 800, 600), r(0, 0, 1600, 1200)), (800, 600));
+        assert_eq!(to_desktop((799.9, 599.9), r(0, 0, 800, 600), r(0, 0, 1600, 1200)), (1599, 1199));
+        assert_eq!(to_desktop((5000.0, -3.0), r(0, 0, 800, 600), r(0, 0, 800, 600)), (799, 0));
+        // The second of two 1920x1080 monitors, shown at half size.
+        assert_eq!(to_desktop((0.0, 0.0), r(0, 0, 960, 540), r(1920, 0, 1920, 1080)), (1920, 0));
+        assert_eq!(to_desktop((959.9, 539.9), r(0, 0, 960, 540), r(1920, 0, 1920, 1080)), (3839, 1079));
+        // In a 1000x540 tab, bars of 20 at the sides: their pixels go to the nearest edge.
+        let place = fit((1920, 1080), (1000, 540), true);
+        assert_eq!(place, r(20, 0, 960, 540));
+        assert_eq!(to_desktop((20.0, 0.0), place, r(1920, 0, 1920, 1080)), (1920, 0));
+        assert_eq!(to_desktop((5.0, 100.0), place, r(1920, 0, 1920, 1080)), (1920, 200));
+        assert_eq!(to_desktop((990.0, 539.9), place, r(1920, 0, 1920, 1080)), (3839, 1079));
+    }
+
+    #[test]
+    fn the_cpu_copy_takes_damage_at_one_to_one_and_scales_otherwise() {
+        // A 2x2 desktop: pixel values 1, 2, 3, 4.
+        let src: Vec<u8> = [1u8, 2, 3, 4].iter().flat_map(|v| [*v; 4]).collect();
+        let mut dst = vec![0u8; 16];
+        let all = Rect { x: 0, y: 0, width: 2, height: 2 };
+        copy_scaled(&src, (2, 2), all, &mut dst, (2, 2), 8, all, &[Rect { x: 1, y: 1, width: 1, height: 1 }]);
+        assert_eq!(dst[12..16], [4; 4]);
+        assert_eq!(dst[..12], [0; 12], "only the damage");
+        let mut big = vec![0u8; 4 * 4 * 4];
+        copy_scaled(&src, (2, 2), all, &mut big, (4, 4), 16, Rect { x: 0, y: 0, width: 4, height: 4 }, &[]);
+        assert_eq!(big[0], 1);
+        assert_eq!(big[3 * 4], 2);
+        assert_eq!(big[3 * 16 + 3 * 4], 4);
+    }
+
+    #[test]
+    fn repeated_cursors_are_the_same() {
+        use crate::cursor::CursorImage;
+        let img = |v| std::sync::Arc::new(CursorImage { width: 1, height: 1, hotspot_x: 0, hotspot_y: 0, argb: vec![v; 4] });
+        assert!(same_cursor(&CursorShape::Image(img(1)), &CursorShape::Image(img(1))));
+        assert!(!same_cursor(&CursorShape::Image(img(1)), &CursorShape::Image(img(2))));
+        assert!(!same_cursor(&CursorShape::Default, &CursorShape::Hidden));
+    }
+
+    #[test]
+    fn evdev_buttons_map() {
+        assert!(matches!(button(BTN_LEFT), Some(MouseButton::Left)));
+        assert!(matches!(button(BTN_EXTRA), Some(MouseButton::X2)));
+        assert!(button(0x200).is_none());
+    }
+}

@@ -94,8 +94,9 @@ impl Samples {
 
 /// The overlay while it is shown.
 pub struct Overlay {
-    sub: WlSubsurface,
-    surface: WlSurface,
+    /// Its subsurface in our window; none while the app shows us (it gets the image).
+    sub: Option<WlSubsurface>,
+    surface: Option<WlSurface>,
     /// The buffer on screen; replaced on each redraw (sctk frees it once released).
     buffer: Option<Buffer>,
     timer: Option<RegistrationToken>,
@@ -107,8 +108,29 @@ pub struct Overlay {
 impl Drop for Overlay {
     /// Destroy the subsurface before its surface, as the protocol asks.
     fn drop(&mut self) {
-        self.sub.destroy();
-        self.surface.destroy();
+        if let Some(s) = self.sub.take() {
+            s.destroy();
+        }
+        if let Some(s) = self.surface.take() {
+            s.destroy();
+        }
+    }
+}
+
+/// The fastest link the server's measurement can be believed for, in kbit/s (100
+/// Gbit/s).
+const MAX_LINK_KBPS: u32 = 100_000_000;
+
+/// The link speed the server measured, for the statistics ("" if none). The server times
+/// a burst of test data from the milliseconds the client reports (FreeRDP's whole ones):
+/// on a fast link the burst fits in one, 0 ms goes back, and the server's figure is the
+/// burst divided by about nothing (2 100 654 Mbit/s seen live). Past any real link, it
+/// says so instead.
+fn link(kbps: u32) -> String {
+    match kbps {
+        0 => String::new(),
+        k if k > MAX_LINK_KBPS => ", link too fast to measure".into(),
+        k => format!(", link {}", bitrate(f64::from(k) * 1e3)),
     }
 }
 
@@ -159,10 +181,26 @@ impl App {
             if let Some(t) = o.timer.take() {
                 self.loop_handle.remove(t);
             }
+            let in_app = o.surface.is_none();
             drop(o);
+            if in_app {
+                self.host_overlay(None, 0);
+            }
             if let Some(win) = &self.win {
                 win.window.commit();
             }
+            return;
+        }
+        // Shown by the app: it gets the panel as an image.
+        if self.shown_by_app() {
+            let timer = self
+                .loop_handle
+                .insert_source(Timer::immediate(), |_, _, app: &mut App| {
+                    app.draw_overlay();
+                    TimeoutAction::ToDuration(PERIOD)
+                })
+                .ok();
+            self.overlay = Some(Overlay { sub: None, surface: None, buffer: None, timer, samples: Samples::default(), logged: None });
             return;
         }
         let (Some(sc), Some(win)) = (&self.subcompositor, &self.win) else { return };
@@ -181,7 +219,7 @@ impl App {
                 TimeoutAction::ToDuration(PERIOD)
             })
             .ok();
-        self.overlay = Some(Overlay { sub, surface, buffer: None, timer, samples: Samples::default(), logged: None });
+        self.overlay = Some(Overlay { sub: Some(sub), surface: Some(surface), buffer: None, timer, samples: Samples::default(), logged: None });
     }
 
     /// With `--debug=stats`, copy the overlay's figures to the log every
@@ -207,7 +245,7 @@ impl App {
         Sample {
             at: Instant::now(),
             updates: self.shared.frames.load(Ordering::Relaxed),
-            presented: self.win.as_ref().map_or(0, |w| w.presented),
+            presented: self.win.as_ref().map_or_else(|| self.host_shown().map_or(0, |(_, _, sent)| sent), |w| w.presented),
             bytes_in: net.bytes_in,
             gfx_commands: net.gfx_commands,
             gfx_bytes: net.gfx_bytes,
@@ -225,7 +263,11 @@ impl App {
         let o = self.overlay.as_mut()?;
         o.samples.push(sample);
         let r = o.samples.rates();
-        let win = self.win.as_ref()?;
+        let window = match (self.win.as_ref(), self.host_shown()) {
+            (Some(win), _) => format!("Window     {}×{} at scale {:.2}{}", win.size.0, win.size.1, win.scale, if win.fullscreen { ", fullscreen" } else { "" }),
+            (None, Some(((w, h), scale, _))) => format!("Window     {w}×{h} device pixels in the rustytsc window, scale {scale:.2}"),
+            (None, None) => return None,
+        };
 
         let renderer = match &self.gpu {
             Some(g) => format!("EGL/GLES · {}", crate::prompt::clean(&g.renderer_name(), false)),
@@ -245,7 +287,7 @@ impl App {
         };
         let per_update = if r.bytes_per_command > 0.0 { format!(", {} per update", size(r.bytes_per_command)) } else { String::new() };
         let rtt = if net.rtt_ms > 0 { format!("{} ms", net.rtt_ms) } else { "not measured".into() };
-        let bw = if net.bandwidth_kbps > 0 { format!(", link {}", bitrate(f64::from(net.bandwidth_kbps) * 1e3)) } else { String::new() };
+        let bw = link(net.bandwidth_kbps);
         Some(vec![
             format!("Renderer   {renderer}"),
             format!("Codec      {codec}"),
@@ -261,13 +303,7 @@ impl App {
             format!("Network    round trip {rtt}{bw}"),
             format!("Audio      {}", audio_line(&self.shared.audio)),
             format!("Desktop    {dw}×{dh}"),
-            format!(
-                "Window     {}×{} at scale {:.2}{}",
-                win.size.0,
-                win.size.1,
-                win.scale,
-                if win.fullscreen { ", fullscreen" } else { "" }
-            ),
+            window,
             format!("Averaged over {:.0} s · Ctrl+Alt+F12 hides this", r.span.max(1.0).min(WINDOW.as_secs_f64())),
         ])
     }
@@ -277,19 +313,28 @@ impl App {
     fn draw_overlay(&mut self) {
         let Some(lines) = self.overlay_lines() else { return };
         self.log_stats(&lines);
+        // For the app: at its scale, shown 1:1 (at most 3: the image goes in one message).
+        if self.overlay.as_ref().is_some_and(|o| o.surface.is_none()) {
+            let s = self.host_shown().map_or(1.0, |(_, s, _)| s.clamp(1.0, 3.0));
+            if let Some(img) = ui::text_panel(&lines, s) {
+                self.host_overlay(Some(&img), (f64::from(MARGIN) * s).round() as u32);
+            }
+            return;
+        }
         let bscale = self.win.as_ref().map_or(1.0, |w| w.scale.ceil().max(1.0));
         let Some(img) = ui::text_panel(&lines, bscale) else { return };
         let Self { pool, overlay, .. } = self;
         let Some(o) = overlay.as_mut() else { return };
+        let Some(surface) = o.surface.as_ref() else { return };
         let (w, h) = (img.width as i32, img.height as i32);
         let Ok((buffer, canvas)) = pool.create_buffer(w, h, w * 4, wl_shm::Format::Argb8888) else { return };
         canvas[..img.pixels.len()].copy_from_slice(&img.pixels);
-        o.surface.set_buffer_scale(bscale as i32);
-        if buffer.attach_to(&o.surface).is_err() {
+        surface.set_buffer_scale(bscale as i32);
+        if buffer.attach_to(surface).is_err() {
             return;
         }
-        o.surface.damage_buffer(0, 0, w, h);
-        o.surface.commit();
+        surface.damage_buffer(0, 0, w, h);
+        surface.commit();
         o.buffer = Some(buffer);
     }
 }
@@ -332,10 +377,89 @@ mod tests {
     }
 
     #[test]
+    fn link_speeds() {
+        assert_eq!(link(0), "");
+        assert_eq!(link(95_000), ", link 95.0 Mbit/s");
+        assert_eq!(link(MAX_LINK_KBPS), ", link 100000.0 Mbit/s");
+        // Seen live: the measurement fit in one millisecond.
+        assert_eq!(link(2_100_654_100), ", link too fast to measure");
+    }
+
+    #[test]
     fn units() {
         assert_eq!(bitrate(12_340_000.0), "12.3 Mbit/s");
         assert_eq!(bitrate(850_000.0), "850 kbit/s");
         assert_eq!(size(14_540.0), "14.2 KB");
         assert_eq!(size(830.0), "830 B");
+    }
+}
+
+/// `--debug=stats`: how often [`App::log_perf`] writes.
+const PERF_EVERY: Duration = Duration::from_secs(5);
+
+/// The counters at the last `perf:` line.
+#[derive(Default)]
+pub(super) struct PerfMark {
+    at: Option<Instant>,
+    updates: u64,
+    presented: u64,
+    host: super::host::HostPerf,
+}
+
+impl App {
+    /// With `--debug=stats`, write a `perf:` line every [`PERF_EVERY`] from now on,
+    /// whether or not the overlay is open and whether the desktop is shown in our
+    /// window or in a tab: updates from the server, pictures shown, and for a tab what
+    /// drawing into its buffers costs. Used to compare the two (scripts/compare-tab.sh).
+    pub(super) fn start_perf_log(&mut self) {
+        if !crate::flags::debug("stats") || self.perf.at.is_some() {
+            return;
+        }
+        self.perf.at = Some(Instant::now());
+        let _ = self.loop_handle.insert_source(Timer::from_duration(PERF_EVERY), |_, _, app: &mut App| {
+            app.log_perf();
+            TimeoutAction::ToDuration(PERF_EVERY)
+        });
+    }
+
+    fn log_perf(&mut self) {
+        let now = Instant::now();
+        let secs = self.perf.at.map_or(1.0, |t| now.duration_since(t).as_secs_f64()).max(0.001);
+        let updates = self.shared.frames.load(Ordering::Relaxed);
+        let presented = self.win.as_ref().map_or(0, |w| w.presented);
+        let host = self.hosted.as_ref().map(|h| h.perf).unwrap_or_default();
+        let rate = |a: u64, b: u64| a.saturating_sub(b) as f64 / secs;
+        let (dw, dh) = {
+            let d = self.shared.desktop();
+            (d.width, d.height)
+        };
+        let mut line = format!(
+            "{:9.3} perf: desktop {dw}x{dh}, server {:.1}/s, window {:.1}/s, waiting {}, unacknowledged {}",
+            crate::flags::elapsed(),
+            rate(updates, self.perf.updates),
+            rate(presented, self.perf.presented),
+            self.shared.gfx_queued.load(Ordering::Relaxed),
+            self.pending_acks.len()
+        );
+        if self.hosted.is_some() {
+            let sent = host.sent.saturating_sub(self.perf.host.sent);
+            let ns = host.draw_ns.saturating_sub(self.perf.host.draw_ns);
+            let avg = if sent > 0 { ns as f64 / sent as f64 / 1e6 } else { 0.0 };
+            let ready = host.ready_ns.saturating_sub(self.perf.host.ready_ns);
+            let ready_avg = if sent > 0 { ready as f64 / sent as f64 / 1e6 } else { 0.0 };
+            line += &format!(
+                ", tab {:.1}/s, drawing for it {avg:.2} ms avg {:.2} ms max, ready after {ready_avg:.2} ms avg {:.2} ms max, {} waits for a free buffer",
+                sent as f64 / secs,
+                host.draw_max_ns as f64 / 1e6,
+                host.ready_max_ns as f64 / 1e6,
+                host.no_buffer.saturating_sub(self.perf.host.no_buffer)
+            );
+            if let Some(h) = self.hosted.as_mut() {
+                h.perf.draw_max_ns = 0;
+                h.perf.ready_max_ns = 0;
+            }
+        }
+        eprintln!("{line}");
+        self.perf = PerfMark { at: Some(now), updates, presented, host: super::host::HostPerf { draw_max_ns: 0, ..host } };
     }
 }

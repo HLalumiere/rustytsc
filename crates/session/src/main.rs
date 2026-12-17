@@ -73,7 +73,7 @@ fn main() -> ExitCode {
     // didn't open ourselves when they are claimed, first thing, on this only thread.
     let parsed = cli::parse(std::env::args().skip(1));
     if let Ok(o) = &parsed {
-        pipe::claim_inherited(o.credentials_fd, o.test_fd, o.prompt_fd);
+        pipe::claim_inherited(o.credentials_fd, o.test_fd, o.prompt_fd, o.host_fd);
     }
     if let Some(s) = pipe::take_prompt() {
         launcher::attach(s);
@@ -206,26 +206,30 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
     for _ in 0..2 {
         queue.roundtrip(&mut app).map_err(|e| format!("Wayland: {e}"))?;
     }
-    // WSLg sends its screens one by one, and, just started, shows one 640x480 screen
-    // until Windows sends it the real ones: a session sized from a list caught halfway
-    // stays that small. Wait until the list holds still for 300 ms (3 s at most).
-    if std::env::var_os("WSL_DISTRO_NAME").is_some() {
+    // A compositor may send its screens one by one (WSLg does), and WSLg, just started,
+    // shows one 640x480 screen until Windows sends it the real ones: a session sized from
+    // a list caught halfway stays that small. Wait until the list holds still: 100 ms
+    // where it never moved (every desktop), 300 ms once it did or was that placeholder
+    // (3 s at most).
+    {
         let snapshot = |a: &App| outputs::listing(&a.outputs());
         let placeholder = |a: &App| {
             let o = a.outputs();
             o.len() == 1 && (o[0].info.pixel_width, o[0].info.pixel_height) == (640, 480)
         };
         let start = std::time::Instant::now();
-        let (mut last, mut still) = (snapshot(&app), 0);
-        while still < 3 && start.elapsed() < std::time::Duration::from_secs(3) {
+        let (mut last, mut still, mut moved) = (snapshot(&app), 0, placeholder(&app));
+        while still < if moved { 3 } else { 1 } && start.elapsed() < std::time::Duration::from_secs(3) {
             std::thread::sleep(std::time::Duration::from_millis(100));
             queue.roundtrip(&mut app).map_err(|e| format!("Wayland: {e}"))?;
             let now = snapshot(&app);
-            still = if now == last && !placeholder(&app) { still + 1 } else { 0 };
+            let steady = now == last && !placeholder(&app);
+            moved |= !steady;
+            still = if steady { still + 1 } else { 0 };
             last = now;
         }
         if flags::debug("rail") || flags::debug("window") {
-            eprintln!("waited {} ms for WSLg's screens to settle", start.elapsed().as_millis());
+            eprintln!("waited {} ms for the screens to settle", start.elapsed().as_millis());
         }
     }
     if opts.list {
@@ -247,16 +251,33 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
         app.enable_remote_app()?;
         eprintln!("remoteapp: {}", prompt::clean(r.name.as_deref().unwrap_or(&r.program), false));
     }
+    // Shown by the app (in a tab or a window of its own): it gets our pictures, we get
+    // its input, and the desktop starts at its size (its first message), on one monitor.
+    // Full screen, several monitors and RemoteApp need windows of our own: the app is
+    // told, and keeps the link. Leaving full screen goes back to the app's window, which
+    // shows one remote monitor at a time with several (and a windowed multi-monitor
+    // connection starts there). RemoteApp stays ours. A tab (`--host-tab`) is always
+    // windowed on one monitor.
+    if let Some(s) = pipe::take_host() {
+        let starts_fullscreen = opts.fullscreen || (opts.width.is_none() && cfg.display.screen_mode == ScreenMode::Fullscreen);
+        let several = cfg.display.use_multimon || opts.multimon || cfg.display.span || opts.span;
+        let own = cfg.remote_app.is_some() || (!opts.host_tab && (several || starts_fullscreen));
+        app.attach_host(s, own, own && cfg.remote_app.is_none())?;
+    }
+    let hosted = app.host_size().map(app::even_size);
     // RemoteApp shows windows, never a fullscreen desktop.
-    let fullscreen = cfg.remote_app.is_none() && (opts.fullscreen || (opts.width.is_none() && cfg.display.screen_mode == ScreenMode::Fullscreen));
-    let (width, height) = desktop_size(&opts, &cfg, fullscreen, app.output_pixels());
+    let fullscreen = hosted.is_none() && cfg.remote_app.is_none() && (opts.fullscreen || (opts.width.is_none() && cfg.display.screen_mode == ScreenMode::Fullscreen));
+    let (width, height) = match hosted {
+        Some(size) => size,
+        None => desktop_size(&opts, &cfg, fullscreen, app.output_pixels()),
+    };
     let mut settings = build_settings(&opts, applied.as_ref(), &cfg, width, height).map_err(|e| format!("settings: {e}"))?;
     let host = settings.server_hostname().unwrap_or_default();
     if host.is_empty() {
         return Err("no remote computer given (full address or /v:)".into());
     }
-    let multi = cfg.display.use_multimon || opts.multimon;
-    let span = cfg.display.span || opts.span;
+    let multi = hosted.is_none() && (cfg.display.use_multimon || opts.multimon);
+    let span = hosted.is_none() && (cfg.display.span || opts.span);
     let mut size = (width, height);
     let remote_app = cfg.remote_app.is_some();
     if remote_app && opts.width.is_none() && !flags::shm() {
@@ -289,16 +310,15 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
             Err(why) => eprintln!("note: {why}; the remote desktop is {}x{}", size.0, size.1),
         }
     } else if multi || span {
-        match plan(&app, fullscreen, span, &cfg.display.selected_monitors) {
+        // Windowed, the app's window shows one remote monitor at a time.
+        match plan(&app, fullscreen || app.host_returns(), span, &cfg.display.selected_monitors) {
             Ok(p) => {
                 settings.set_layout(&p.layout).map_err(|e| format!("monitor layout: {e}"))?;
                 size = (p.layout.desktop_width as u32, p.layout.desktop_height as u32);
                 eprintln!("{} across {} monitors", if span { "spanning" } else { "multi-monitor" }, p.layout.outputs.len());
                 app.plan = Some(p);
                 // Follow monitor changes, as dynamic resolution follows the window.
-                if cfg.display.dynamic_resolution {
-                    app.hotplug = Some(app::multi::Hotplug { span, selected: cfg.display.selected_monitors.clone() });
-                }
+                app.hotplug = Some(app::multi::Hotplug { span, selected: cfg.display.selected_monitors.clone(), follow: cfg.display.dynamic_resolution });
             }
             Err(why) => eprintln!("note: {why}; using one window"),
         }
@@ -325,6 +345,9 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
         ((o.info.logical_width as f64 * k) as u32, (o.info.logical_height as f64 * k) as u32)
     });
     app.dynamic_resolution = cfg.display.dynamic_resolution && !cfg.display.smart_sizing && app.plan.is_none();
+    // Shown by the app: as the file says (smart sizing, or without dynamic resolution,
+    // the picture scales); the app's menus change it.
+    app.set_host_scaling(if cfg.display.dynamic_resolution && !cfg.display.smart_sizing { hostproto::Scaling::Resize } else { hostproto::Scaling::Stretch });
     app.bar_pinned = cfg.display.pin_connection_bar;
     app.set_keyboard_hook(cfg.keyboard_hook);
     app.start_fullscreen = fullscreen;
@@ -438,10 +461,11 @@ fn file_consent(opts: &cli::Options, f: &RdpFile) -> Result<Vec<Redirection>, St
 
 /// The monitor layout for `use multimon` / `span monitors`: the local outputs (only the
 /// `selected` IDs, if any, as `/l` lists them), one RDP monitor each or one spanning
-/// them. Needs fullscreen and the GPU renderer (the extra windows draw only through it).
-/// The error says why the session uses one window instead.
-fn plan(app: &App, fullscreen: bool, span: bool, selected: &[u32]) -> Result<app::multi::Plan, String> {
-    if !fullscreen {
+/// them. Needs fullscreen (or the app's window: `shown`) and the GPU renderer (the
+/// extra windows draw only through it). The error says why the session uses one window
+/// instead.
+fn plan(app: &App, shown: bool, span: bool, selected: &[u32]) -> Result<app::multi::Plan, String> {
+    if !shown {
         return Err("multi-monitor needs fullscreen".into());
     }
     if flags::shm() {

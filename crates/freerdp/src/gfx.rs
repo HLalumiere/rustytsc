@@ -123,6 +123,8 @@ pub(crate) struct Pipeline {
     cache_pixels: u64,
     /// A frame just ended: hand its ops on with this id, even if there are none.
     ended: Option<u32>,
+    /// The size of the graphics channel's planar decoder (see [`crate::planar`]).
+    planar: crate::planar::Fit,
 }
 
 /// What acknowledging frames needs, behind its own lock: the pipeline's is held while
@@ -202,6 +204,11 @@ pub(crate) unsafe fn install(gfx: *mut sys::RdpgfxClientContext) {
     // GDI's output path is no longer used.
     g.UpdateSurfaces = None;
     g.UpdateSurfaceArea = None;
+    // GDI sized the planar decoder to the desktop; ours grows with the pictures.
+    if let (Some(ctx), false) = (context(gfx), g.codecs.is_null()) {
+        state(ctx).gfx.lock().unwrap_or_else(std::sync::PoisonError::into_inner).planar.shrink((*g.codecs).planar);
+        crate::planar::trim();
+    }
 }
 
 /// The session context behind an rdpgfx context (GDI's, which we keep as `custom`).
@@ -331,12 +338,15 @@ unsafe extern "C" fn reset_graphics(gfx: *mut sys::RdpgfxClientContext, pdu: *co
             }
         }
         if !(*gfx).codecs.is_null() {
-            let flags = sys::freerdp_settings_get_codecs_flags(settings);
+            // All but planar, which keeps the size of its pictures (see crate::planar).
+            let flags = sys::freerdp_settings_get_codecs_flags(settings) & !sys::FreeRDP_CodecFlags::FREERDP_CODEC_PLANAR;
             if sys::freerdp_client_codecs_reset((*gfx).codecs, flags, w, h) == 0 {
                 return ERROR_INTERNAL_ERROR;
             }
         }
         p.ops.push(GfxOp::Reset { width: w, height: h });
+        // The surfaces were deleted and the codecs made anew: give back what they held.
+        crate::planar::trim();
         OK
     })
 }
@@ -684,23 +694,28 @@ unsafe extern "C" fn surface_command(gfx: *mut sys::RdpgfxClientContext, cmd: *c
         let updated: Result<Vec<Rect>, u32> = match cmd.codecId {
             C::RDPGFX_CODECID_UNCOMPRESSED => uncompressed(s, cmd, rect),
             C::RDPGFX_CODECID_PLANAR => {
+                // Decoded at (0, 0) of a destination starting at the picture: FreeRDP's
+                // scratch is addressed by the destination position, so the decoder
+                // needs only the picture's size (`rect` is inside the surface).
                 let stride = s.stride;
-                let ok = sys::freerdp_bitmap_decompress_planar(
-                    (*codecs).planar,
-                    data.0,
-                    data.1,
-                    cmd.width,
-                    cmd.height,
-                    s.staging().as_mut_ptr(),
-                    BGRA32,
-                    stride,
-                    cmd.left,
-                    cmd.top,
-                    cmd.width,
-                    cmd.height,
-                    0,
-                );
-                if ok == 0 { Err(ERROR_INTERNAL_ERROR) } else { Ok(vec![rect]) }
+                let at = rect.y as usize * stride as usize + rect.x as usize * 4;
+                let ok = p.planar.fit((*codecs).planar, cmd.width, cmd.height)
+                    && sys::freerdp_bitmap_decompress_planar(
+                        (*codecs).planar,
+                        data.0,
+                        data.1,
+                        cmd.width,
+                        cmd.height,
+                        s.staging().as_mut_ptr().add(at),
+                        BGRA32,
+                        stride,
+                        0,
+                        0,
+                        cmd.width,
+                        cmd.height,
+                        0,
+                    ) != 0;
+                if ok { Ok(vec![rect]) } else { Err(ERROR_INTERNAL_ERROR) }
             }
             C::RDPGFX_CODECID_CLEARCODEC => {
                 let (w, h, stride) = (s.width, s.height, s.stride);

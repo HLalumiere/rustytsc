@@ -13,6 +13,10 @@
 //! Monitors plugged in, removed or changed while connected (with `dynamic resolution`
 //! on) give a new layout, sent over Display Control; the server resizes the desktop and
 //! the windows move to the new set of monitors.
+//!
+//! Shown by the app (its window or a tab, one remote monitor at a time), the monitor
+//! shown takes the view's size instead of its local monitor's, as one monitor follows
+//! the window; the others keep theirs. Full screen goes back to the monitors' sizes.
 
 use std::time::Duration;
 
@@ -69,6 +73,8 @@ pub struct Hotplug {
     pub span: bool,
     /// `selectedmonitors` (empty: all).
     pub selected: Vec<u32>,
+    /// Lay out again when monitors come and go (dynamic resolution).
+    pub follow: bool,
 }
 
 /// Quiet time after the last output event before re-laying out (a monitor coming or
@@ -101,7 +107,7 @@ impl App {
     /// An output appeared, changed or went away: in a multi-monitor session, lay the
     /// session out again once things settle.
     pub(super) fn outputs_changed(&mut self) {
-        let multi = self.hotplug.is_some() && self.plan.is_some();
+        let multi = self.hotplug.as_ref().is_some_and(|h| h.follow) && self.plan.is_some();
         if !(multi || self.rail_follows_outputs()) || self.session.is_none() {
             return;
         }
@@ -118,9 +124,29 @@ impl App {
             .ok();
     }
 
-    /// Build the layout from the outputs there are now; if it changed, send it to the
-    /// server (which resizes the desktop) and put the windows on the new outputs.
-    fn relayout(&mut self) {
+    /// Shown by the app: the view's size changed; the monitor shown follows it (the app
+    /// settled the size already; when the app asks to resize, and not spanning).
+    pub(super) fn follow_view_size(&mut self) {
+        if !self.host_resizes() || self.session.is_none() || self.plan.as_ref().is_none_or(|p| p.is_span()) {
+            return;
+        }
+        if let Some(t) = self.hotplug_timer.take() {
+            self.loop_handle.remove(t);
+        }
+        self.hotplug_timer = self
+            .loop_handle
+            .insert_source(Timer::from_duration(Duration::ZERO), |_, _, app: &mut App| {
+                app.hotplug_timer = None;
+                app.relayout();
+                TimeoutAction::Drop
+            })
+            .ok();
+    }
+
+    /// Build the layout from the outputs there are now (the monitor the app shows at
+    /// the view's size); if it changed, send it to the server (which resizes the
+    /// desktop) and put the windows on the new outputs.
+    pub(super) fn relayout(&mut self) {
         if self.rail_follows_outputs() {
             self.rail_relayout();
             return;
@@ -138,25 +164,38 @@ impl App {
             eprintln!("monitors changed: {e}; using all monitors");
             build_plan(outs, h.span, &[])
         });
-        let plan = match plan {
+        let mut plan = match plan {
             Ok(p) => p,
             Err(e) => {
                 eprintln!("monitors changed: {e}; keeping the old layout");
                 return;
             }
         };
+        // Shown by the app, one monitor at a time: that one takes the view's size.
+        let fitted = self.host_size().filter(|_| self.shown_by_app() && self.host_resizes() && !plan.is_span()).map(super::resize::even);
+        if let Some((w, h)) = fitted {
+            let id = self.shown_monitor.filter(|id| plan.output(*id).is_some()).unwrap_or(plan.primary);
+            if let Some(l) = plan.layout.resized(id, w as i32, h as i32) {
+                plan.layout = l;
+            }
+        }
         let Some(old) = &self.plan else { return };
         if old.layout == plan.layout && old.outputs == plan.outputs {
             return;
         }
         let layout_changed = old.layout != plan.layout;
         if layout_changed {
-            eprintln!(
-                "monitors changed: {} monitor(s), {}x{} desktop",
-                plan.layout.outputs.len(),
-                plan.layout.desktop_width,
-                plan.layout.desktop_height
-            );
+            if old.outputs == plan.outputs && old.layout.outputs.len() == plan.layout.outputs.len() {
+                let size = fitted.map_or_else(|| "their own sizes".to_string(), |(w, h)| format!("{w}x{h} for the view"));
+                eprintln!("monitor layout: {size}, {}x{} desktop", plan.layout.desktop_width, plan.layout.desktop_height);
+            } else {
+                eprintln!(
+                    "monitors changed: {} monitor(s), {}x{} desktop",
+                    plan.layout.outputs.len(),
+                    plan.layout.desktop_width,
+                    plan.layout.desktop_height
+                );
+            }
             if let Some(s) = &self.session {
                 s.send_layout(&plan.layout);
             }
@@ -166,6 +205,9 @@ impl App {
             self.shown_monitor = None;
         }
         self.plan = Some(plan);
+        if layout_changed {
+            self.host_send_monitor();
+        }
         let qh = self.qh();
         let fullscreen = self.win.as_ref().is_some_and(|w| w.fullscreen);
         if fullscreen {

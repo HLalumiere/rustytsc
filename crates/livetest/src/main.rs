@@ -215,6 +215,31 @@ fn launcher_binary() -> PathBuf {
     binary("debug").with_file_name("rustytsc")
 }
 
+/// The newest source file under `dirs` (from the repository's root) changed after
+/// `bin` was built, if any.
+fn older_than_sources(bin: &Path, dirs: &[&str]) -> Option<String> {
+    let built = std::fs::metadata(bin).and_then(|m| m.modified()).ok()?;
+    let mut stack: Vec<PathBuf> = dirs.iter().map(PathBuf::from).collect();
+    let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let path = e.path();
+            match e.file_type() {
+                Ok(t) if t.is_dir() => stack.push(path),
+                Ok(_) if path.extension().is_some_and(|x| x == "rs") => {
+                    if let Ok(m) = e.metadata().and_then(|m| m.modified()) {
+                        if newest.as_ref().is_none_or(|(t, _)| m > *t) {
+                            newest = Some((m, path));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    newest.filter(|(t, _)| *t > built).map(|(_, p)| p.display().to_string())
+}
+
 /// `--capabilities` from the session, plus the runner's own.
 fn capabilities(monitors: usize, gateway: bool) -> Result<Vec<(String, bool, String)>, String> {
     let out = Command::new(binary("debug")).arg("--capabilities").stderr(Stdio::null()).output().map_err(|e| format!("rustytsc-session --capabilities: {e} (build it first)"))?;
@@ -234,8 +259,22 @@ fn capabilities(monitors: usize, gateway: bool) -> Result<Vec<(String, bool, Str
     caps.push(("release-build".into(), release, if release { "built".into() } else { "not built (scripts/cargo.sh build --release -p rustytsc-session)".into() }));
     let system = binary("system").exists();
     caps.push(("system-freerdp".into(), system, if system { "the --features system build is there".into() } else { "no --features system build (needs FreeRDP 3 from the system)".into() }));
-    let launcher = launcher_binary().exists();
-    caps.push(("launcher".into(), launcher, if launcher { "built".into() } else { "not built (scripts/cargo.sh build -p rustytsc)".into() }));
+    // A launcher older than its sources would test old code (it happened: a session
+    // speaking a newer host protocol than the launcher).
+    let launcher_stale = older_than_sources(&launcher_binary(), &["crates/launcher/src", "crates/hostproto/src", "crates/promptproto/src"]);
+    let launcher = launcher_binary().exists() && launcher_stale.is_none();
+    caps.push((
+        "launcher".into(),
+        launcher,
+        match (launcher_binary().exists(), launcher_stale) {
+            (false, _) => "not built (scripts/cargo.sh build -p rustytsc)".into(),
+            (true, Some(f)) => format!("older than {f}: rebuild it (scripts/cargo.sh build -p rustytsc)"),
+            (true, None) => "built".into(),
+        },
+    ));
+    if let Some(f) = older_than_sources(&binary("debug"), &["crates/session/src", "crates/hostproto/src", "crates/promptproto/src"]) {
+        eprintln!("warning: the debug session is older than {f}: rebuild it (scripts/cargo.sh build -p rustytsc-session)");
+    }
     caps.push(("gateway".into(), gateway, if gateway { "a gateway was entered".into() } else { "no gateway entered".into() }));
     caps.push(("monitors2".into(), monitors >= 2, format!("{monitors} monitor(s) selected")));
     caps.push(("monitors3".into(), monitors >= 3, format!("{monitors} monitor(s) selected")));

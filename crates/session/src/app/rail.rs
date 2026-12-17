@@ -1319,7 +1319,7 @@ impl App {
                 }
             }
         }
-        if !first_frames.is_empty() && super::caps::is_wsl() {
+        if !first_frames.is_empty() && super::caps::is_wslg() {
             for id in first_frames {
                 let timer = Timer::from_duration(NUDGE_AFTER);
                 let _ = self.loop_handle.insert_source(timer, move |_, _, app: &mut App| {

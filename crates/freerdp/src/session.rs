@@ -285,6 +285,8 @@ pub(crate) struct State {
     pub(crate) gfx: Mutex<crate::gfx::Pipeline>,
     /// Frame acknowledgements (their own lock, see `gfx::Acks`).
     pub(crate) gfx_acks: Mutex<crate::gfx::Acks>,
+    /// The size of the classic planar decoder (see [`crate::planar`]).
+    pub(crate) planar: Mutex<crate::planar::Fit>,
     /// Clipboard file copy (FreeRDP's file helper, while the channel is up).
     pub(crate) files: Arc<crate::clipfiles::Files>,
     /// The previous attempt's sign-in was rejected; the next credentials prompt says so.
@@ -350,6 +352,7 @@ fn run(settings: Settings, handler: Box<dyn Handler>, rx: Receiver<Command>, sha
         location: Default::default(),
         gfx: crate::gfx::new_pipeline(),
         gfx_acks: Mutex::new(Default::default()),
+        planar: Mutex::new(Default::default()),
         stats: shared.stats.clone(),
         files: shared.files.clone(),
         logon_retry: AtomicBool::new(false),
@@ -915,6 +918,7 @@ unsafe extern "C" fn post_connect(instance: *mut sys::freerdp) -> sys::BOOL {
         update.DesktopResize = Some(desktop_resize);
         update.SetKeyboardIndicators = Some(keyboard_indicators);
         crate::pointer::register(ctx);
+        crate::planar::hook_bitmaps(ctx);
         let gdi = &*(*ctx).gdi;
         let user = SettingsRef::from_raw((*ctx).settings)
             .get_string(sys::FreeRDP_Settings_Keys_String::FreeRDP_Username)
@@ -1005,6 +1009,8 @@ unsafe extern "C" fn desktop_resize(ctx: *mut sys::rdpContext) -> sys::BOOL {
         if sys::gdi_resize((*ctx).gdi, w, h) == 0 {
             return 0;
         }
+        // FreeRDP sizes the classic codecs to the new desktop once this returns.
+        state(ctx).planar.lock().unwrap_or_else(PoisonError::into_inner).forget();
         state(ctx).handler().desktop_resized(w, h);
         1
     })

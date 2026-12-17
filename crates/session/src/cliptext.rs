@@ -5,7 +5,7 @@
 pub const TEXT_MIMES: [&str; 5] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "TEXT", "STRING"];
 
 /// Marks a selection as our own (offered on behalf of the remote side).
-pub const OWNER_MIME: &str = "application/x-rustytsc-remote";
+pub const OWNER_MIME: &str = hostproto::OWNER_MIME;
 
 /// LF (or CRLF) line ends to CRLF.
 fn to_crlf(s: &str) -> String {

@@ -8,6 +8,7 @@ use std::process::ExitCode;
 
 use directory::keyring::Keyring;
 use directory::{import, resolve, Directory, Error, Kind, NodeId, Store};
+use rdpfile::trust::Redirection;
 use zeroize::Zeroizing;
 
 /// Whether a person can answer here: standard input is a terminal.
@@ -245,28 +246,39 @@ fn print_tree(dir: &Directory, id: NodeId, depth: usize, out: &mut String) {
 }
 
 /// What an `.rdp` file the user didn't save in rustytsc may bring in: asked here, as
-/// the session's consent dialog would ask before connecting it.
-fn consent(path: &Path, file: &rdpfile::RdpFile) -> rdpfile::RdpFile {
+/// the session's consent dialog would ask before connecting it. The redirections in
+/// `allow` (`--allow=`) need no asking; without a terminal the others are refused.
+fn consent(path: &Path, file: &rdpfile::RdpFile, allow: &[Redirection]) -> rdpfile::RdpFile {
     if crate::store::is_trusted(path) {
         return file.clone();
     }
     let a = rdpfile::trust::assess(file);
-    let wanted: Vec<_> = a.redirections.clone();
-    let allowed = if wanted.is_empty() {
-        Vec::new()
-    } else {
-        let names: Vec<&str> = wanted.iter().map(|r| r.label()).collect();
+    let (mut allowed, asked): (Vec<_>, Vec<_>) = a.redirections.iter().copied().partition(|r| allow.contains(r));
+    if !asked.is_empty() {
+        let names: Vec<&str> = asked.iter().map(|r| r.label()).collect();
         if confirm(&format!("{} asks for access to: {}. Allow it for this connection?", path.display(), names.join(", "))) {
-            wanted
-        } else {
-            Vec::new()
+            allowed.extend(asked);
         }
-    };
+    }
     rdpfile::trust::restrict(file, &allowed)
 }
 
+/// The redirections `--allow=a,b` switches name (the session's switch, here for
+/// imports); an unknown name is an error.
+pub fn allowed(switches: &[String]) -> Result<Vec<Redirection>, String> {
+    let mut out = Vec::new();
+    for s in switches {
+        let Some(v) = s.strip_prefix("--allow=") else { continue };
+        for name in v.split(',').filter(|n| !n.trim().is_empty()) {
+            out.push(Redirection::from_name(name).ok_or_else(|| format!("--allow: unknown redirection {}", name.trim()))?);
+        }
+    }
+    Ok(out)
+}
+
 /// `--import`: each path into `into` (a group path, else the top).
-pub fn import(paths: &[PathBuf], into: Option<&str>) -> ExitCode {
+pub fn import(paths: &[PathBuf], into: Option<&str>, allow: &[Redirection]) -> ExitCode {
+    let consent = |p: &Path, f: &rdpfile::RdpFile| consent(p, f, allow);
     let path = directory::default_path();
     let mut s = match open_or_create(&path) {
         Ok(s) => s,
@@ -350,6 +362,14 @@ pub fn set_password() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn allow_switches_name_redirections() {
+        let a = |v: &[&str]| super::allowed(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(a(&[]).unwrap(), []);
+        assert_eq!(a(&["/f", "--allow=clipboard,Drives", "--allow=microphone"]).unwrap(), [Redirection::Clipboard, Redirection::Drives, Redirection::Microphone]);
+        assert!(a(&["--allow=floppy"]).is_err());
+    }
+
     #[test]
     fn group_differences_read_as_lines() {
         let d = vec![directory::import::GroupDiff { path: "Lab".into(), changes: vec![("use multimon".into(), None, Some("1".into())), ("notes".into(), Some("a".into()), Some("b".into()))] }];

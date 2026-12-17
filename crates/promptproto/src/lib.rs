@@ -438,8 +438,40 @@ impl<R> Drop for LineReader<R> {
     }
 }
 
-/// Whether we run under WSL (WSLg's compositor).
+/// Whether we run under WSL, where Windows' own programs can be run (its browser, its
+/// registry). Says nothing about the compositor: see [`is_wslg`].
 pub fn is_wsl() -> bool {
+    static WSL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WSL.get_or_init(|| {
+        std::env::var_os("WSL_DISTRO_NAME").is_some()
+            || std::fs::read_to_string("/proc/sys/kernel/osrelease").is_ok_and(|r| r.to_ascii_lowercase().contains("microsoft"))
+    })
+}
+
+/// Whether the Wayland compositor is WSLg's (its quirks are worked around only then):
+/// its socket lies under `/mnt/wslg`. WSL can run without it (another compositor, or
+/// none), so neither [`is_wsl`] nor [`has_dxg`] tells.
+pub fn is_wslg() -> bool {
+    static WSLG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WSLG.get_or_init(|| {
+        let display = std::env::var_os("WAYLAND_DISPLAY").unwrap_or_else(|| "wayland-0".into());
+        let path = if std::path::Path::new(&display).is_absolute() {
+            std::path::PathBuf::from(&display)
+        } else {
+            let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") else { return false };
+            std::path::Path::new(&dir).join(&display)
+        };
+        socket_is_wslg(&path)
+    })
+}
+
+/// Whether the Wayland socket at `path` is WSLg's (it resolves under `/mnt/wslg`).
+fn socket_is_wslg(path: &std::path::Path) -> bool {
+    std::fs::canonicalize(path).is_ok_and(|p| p.starts_with("/mnt/wslg"))
+}
+
+/// Whether WSL's GPU device is here, so Mesa's `d3d12` driver can use the GPU.
+pub fn has_dxg() -> bool {
     std::path::Path::new("/dev/dxg").exists()
 }
 
@@ -448,7 +480,7 @@ pub fn is_wsl() -> bool {
 /// entry by the last dot-separated part of its file name only and compares the app_id to
 /// that as it is, so there the app_id is that part.
 pub fn app_id() -> &'static str {
-    if is_wsl() {
+    if is_wslg() {
         "rustytsc"
     } else {
         APP_ID
@@ -461,6 +493,17 @@ pub const APP_ID: &str = "io.github.hlalumiere.rustytsc";
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wslg_is_told_by_its_socket() {
+        let dir = std::env::temp_dir().join(format!("rustytsc-wslg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("wayland-0");
+        std::fs::write(&sock, b"").unwrap();
+        assert!(!socket_is_wslg(&sock));
+        assert!(!socket_is_wslg(&dir.join("missing")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn requests_round_trip() {
