@@ -43,7 +43,8 @@ pub fn open(l: &Rc<Launcher>, v: &Viewport, size: Option<(u32, u32)>) -> adw::Ap
     let view = adw::ToolbarView::new();
     view.add_top_bar(&header);
     view.set_content(Some(v.widget()));
-    win.set_content(Some(&view));
+    // Resize grips just inside the edges, as the manager has.
+    win.set_content(Some(&crate::resize::with_grips(win.upcast_ref(), &view)));
 
     {
         let (l, v, view, win2) = (l.clone(), v.clone(), view.clone(), win.clone());
