@@ -381,6 +381,8 @@ struct Running {
     /// From the panel ([`ToRunner`] lines), and what's been read of a line so far.
     panel_in: Option<std::fs::File>,
     panel_buf: Vec<u8>,
+    /// The session a killed app left running (`kill = "app"`), ended with the case.
+    orphan: Option<i32>,
 }
 
 /// What came in while waiting on a case.
@@ -477,6 +479,47 @@ impl Running {
         Some(status)
     }
 
+    /// `kill = "app"` or `"session"`: SIGKILL to the app (the runner's child) or to its
+    /// first session (its pid from the app's log), noted in the log.
+    fn kill_part(&mut self, what: &str, text: &str, log: &Path) {
+        let session = session_pid(text);
+        let (name, pid) = if what == "app" { ("the app", Some(self.child.id() as i32)) } else { ("session 1", session) };
+        let note = match pid {
+            Some(p) => {
+                // SAFETY: a signal to a process of this case.
+                unsafe { libc::kill(p, libc::SIGKILL) };
+                if what == "app" {
+                    self.orphan = session;
+                }
+                format!("runner: killed {name} (pid {p})")
+            }
+            None => format!("runner: couldn't kill {name}: no pid in the log"),
+        };
+        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(log) {
+            use std::io::Write;
+            let _ = writeln!(f, "{note}");
+        }
+    }
+
+    /// End the session a killed app left: Close over its panel, then Ctrl+C, then a kill.
+    fn end_orphan(&mut self) {
+        let Some(pid) = self.orphan.take() else { return };
+        self.tell(&ToSession::Close);
+        for (signal, wait) in [(None, 15), (Some(libc::SIGINT), 5), (Some(libc::SIGKILL), 1)] {
+            if let Some(s) = signal {
+                // SAFETY: as in kill_part.
+                unsafe { libc::kill(pid, s) };
+            }
+            let t0 = Instant::now();
+            while alive(pid) && t0.elapsed() < Duration::from_secs(wait) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if !alive(pid) {
+                return;
+            }
+        }
+    }
+
     /// Wait for the session to end.
     fn wait(&mut self) -> Option<std::process::ExitStatus> {
         let status = self.child.wait().ok();
@@ -498,6 +541,20 @@ impl Running {
         let _ = self.child.wait();
         self.join();
     }
+}
+
+/// The first session's pid, from the app's `session 1: started … (pid N)`.
+fn session_pid(text: &str) -> Option<i32> {
+    let line = text.lines().find(|l| l.starts_with("session 1: started "))?;
+    line.rsplit_once("(pid ")?.1.trim_end_matches(')').trim().parse().ok()
+}
+
+/// Whether a process that isn't our child (a killed app's session) still runs. A zombie
+/// doesn't count: the session's parent died, so init reaps it, but not at once.
+fn alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks.
+    let exists = unsafe { libc::kill(pid, 0) } == 0;
+    exists && !std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| s.rsplit_once(')').is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')))
 }
 
 /// "exit 0", "exit 1" or "killed by signal 11".
@@ -525,16 +582,28 @@ const SIGNED_IN: &str = "signed in to the remote computer";
 /// Wait until the session has signed in and every line `case` requires is in `log` (then
 /// 3 s more, for late lines), the session ends, or `limit` passes. Returns how it ended,
 /// if it did.
+///
+/// With `kill`, the runner kills that part once the app says the session connected, and
+/// waits for the lines after that; a killed app's end doesn't count.
 fn wait_for_lines(r: &mut Running, case: &Case, log: &Path, limit: Duration) -> Option<std::process::ExitStatus> {
     let t0 = Instant::now();
     let mut seen: Option<Instant> = None;
+    let mut killed = case.kill.is_none();
     loop {
-        if let Some(status) = r.ended() {
-            return Some(status);
+        let app_killed = killed && case.kill.as_deref() == Some("app");
+        if !app_killed {
+            if let Some(status) = r.ended() {
+                return Some(status);
+            }
         }
         if seen.is_none() {
             let text = String::from_utf8_lossy(&std::fs::read(log).unwrap_or_default()).into_owned();
-            if text.contains(SIGNED_IN) && case.require_log.iter().all(|w| text.contains(w.as_str())) {
+            if !killed && text.contains("session 1: connected") {
+                r.kill_part(case.kill.as_deref().unwrap_or_default(), &text, log);
+                killed = true;
+                continue;
+            }
+            if killed && text.contains(SIGNED_IN) && case.require_log.iter().all(|w| text.contains(w.as_str())) {
                 seen = Some(Instant::now());
             }
         }
@@ -547,6 +616,10 @@ fn wait_for_lines(r: &mut Running, case: &Case, log: &Path, limit: Duration) -> 
 
 impl Drop for Running {
     fn drop(&mut self) {
+        if let Some(pid) = self.orphan.take() {
+            // SAFETY: as in kill_part.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
         if matches!(self.child.try_wait(), Ok(None)) {
             let _ = self.child.kill();
             let _ = self.child.wait();
@@ -735,7 +808,7 @@ fn launch(case: &Case, target: &Target, file: &Path, log: &Path, account: &str, 
         Some((o, i)) => (Some(o), Some(i)),
         None => (None, None),
     };
-    Ok(Running { child, pumps, panel_out, panel_in, panel_buf: Vec::new() })
+    Ok(Running { child, pumps, panel_out, panel_in, panel_buf: Vec::new(), orphan: None })
 }
 
 /// A new terminal (master, slave), both close-on-exec.
@@ -1089,7 +1162,32 @@ fn run_group(ctx: &Ctx, unit: &cases::Unit, todo: &[(usize, &Case)], done: &mut 
         // Until you're done (or the session ends, or the automatic case has its lines).
         let mut cpu = None;
         let mut stopped = false;
-        let mut status = if case.auto {
+        let mut survived = None;
+        let mut status = if case.auto && case.kill.is_some() {
+            // The other part must still run once the lines came (and the 3 s after).
+            let ended = wait_for_lines(r, case, &log, Duration::from_secs(120));
+            survived = Some(if case.kill.as_deref() == Some("app") {
+                ("the session outlived the app", r.orphan.is_some_and(alive))
+            } else {
+                ("the app outlived its session", ended.is_none() && matches!(r.child.try_wait(), Ok(None)))
+            });
+            r.end_orphan();
+            match ended {
+                // The app, after its session was killed: Ctrl+C now.
+                None if case.kill.as_deref() == Some("session") => {
+                    r.stop();
+                    stopped = true;
+                    None
+                }
+                // A killed app's own end isn't judged.
+                None => {
+                    let _ = r.wait();
+                    stopped = true;
+                    None
+                }
+                s => s,
+            }
+        } else if case.auto {
             let ended = wait_for_lines(r, case, &log, Duration::from_secs(120));
             if ended.is_none() && last {
                 let s = r.close();
@@ -1137,6 +1235,9 @@ fn run_group(ctx: &Ctx, unit: &cases::Unit, todo: &[(usize, &Case)], done: &mut 
         let (text, window) = read(start);
         report(&status, &window);
         let mut checks = checks(case, &text, &window, status.map(|s| s.code()), stopped, last, cpu);
+        if let Some((name, ok)) = survived {
+            checks.push(Check { name: name.into(), ok, detail: if ok { String::new() } else { "it had ended".into() } });
+        }
         let show = |checks: &[Check]| {
             let failed: Vec<&Check> = checks.iter().filter(|c| !c.ok).collect();
             if failed.is_empty() {
@@ -1313,6 +1414,14 @@ fn checklist(expect: &[cases::Check], steps: bool) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_first_sessions_pid_comes_from_the_apps_log() {
+        let log = "x\nsession 1: started /a/rustytsc-session (pid 42)\nsession 2: started /a/rustytsc-session (pid 7)\n";
+        assert_eq!(super::session_pid(log), Some(42));
+        assert_eq!(super::session_pid("session 1: connecting to h\n"), None);
+        assert!(super::alive(std::process::id() as i32));
+    }
+
     #[test]
     fn checks_print_as_bullets_with_their_steps() {
         let expect = [

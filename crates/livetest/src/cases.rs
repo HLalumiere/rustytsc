@@ -167,6 +167,10 @@ pub struct Case {
     /// earlier in the catalogue, and the runner adds them when you pick this one alone.
     #[serde(default)]
     pub after: Vec<String>,
+    /// For an automatic launcher case alone: once the connection is signed in, the runner
+    /// kills (SIGKILL) `app` or its `session`, and checks that the other carries on.
+    #[serde(default)]
+    pub kill: Option<String>,
     /// Judged in the runner's terminal rather than the session's test panel: a case that
     /// tests how the session closes (its verdict comes after), or one without a window.
     #[serde(default)]
@@ -300,6 +304,12 @@ impl Catalogue {
             }
             if let Some(s) = &case.sign {
                 check("sign", s, &["valid", "tampered"])?;
+            }
+            if let Some(k) = &case.kill {
+                check("kill", k, &["app", "session"])?;
+                if !case.launcher || !case.auto || case.session.is_some() || case.no_connect {
+                    return Err(format!("case {}: kill is for an automatic launcher case alone that connects its file", case.id));
+                }
             }
             for v in case.rdp.values() {
                 let ty = v.split_once(':').map(|(t, _)| t);
@@ -576,6 +586,11 @@ mod tests {
         assert!(Catalogue::parse(&with(answers)).is_err());
         assert!(Catalogue::parse(&with("certificate_question=true")).is_err());
         assert!(Catalogue::parse(&with(&format!("test_server=true\nlauncher=true\n{answers}"))).is_err());
+        // The runner kills a part only in an automatic launcher case that connects.
+        assert!(Catalogue::parse(&with("launcher=true\nauto=true\nkill=\"app\"")).is_ok());
+        assert!(Catalogue::parse(&with("launcher=true\nauto=true\nkill=\"server\"")).is_err());
+        assert!(Catalogue::parse(&with("launcher=true\nkill=\"session\"")).is_err(), "not automatic");
+        assert!(Catalogue::parse(&with("auto=true\nkill=\"session\"")).is_err(), "not the launcher");
         // A session's members take it from the session, and set none of their own.
         let member = one.replace("group=\"g\"\n", "");
         let session = format!("[[session]]\nid=\"s\"\ntitle=\"t\"\ncases=[\"X\"]\ntest_server=true\n{answers}\n");
