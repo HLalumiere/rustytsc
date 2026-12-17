@@ -254,9 +254,11 @@ impl Manager {
         {
             let me = self.me.clone();
             self.tabs.connect_close_page(move |view, page| {
-                if let Some(v) = unsafe { page.child().data::<crate::viewport::Viewport>("viewport") } {
-                    // SAFETY: set in `open_tab` with this type, never changed.
-                    unsafe { v.as_ref() }.disconnect();
+                // SAFETY: set in `open_tab` with this type, never changed. Taken out so
+                // the viewport (which holds the tab's widget) goes with the tab, and its
+                // socket closes.
+                if let Some(v) = unsafe { page.child().steal_data::<crate::viewport::Viewport>("viewport") } {
+                    v.disconnect();
                 }
                 view.close_page_finish(page, true);
                 glib::Propagation::Stop
@@ -795,12 +797,29 @@ impl Manager {
         }
     }
 
-    /// Connect the selected connection: in a tab, or in its own window.
+    /// The tab showing entry `id`, if one does.
+    fn tab_of(&self, id: NodeId) -> Option<adw::TabPage> {
+        let name = id.to_string();
+        (0..self.tabs.n_pages()).map(|i| self.tabs.nth_page(i)).find(|p| p.child().widget_name() == name.as_str())
+    }
+
+    /// Connect the selected connection: in a tab, or in its own window. Already in a
+    /// tab: that tab comes forward, or its session moves to a window of its own.
     fn connect_selected(self: &Rc<Self>, in_tab: bool) {
         let Some(id) = self.selected() else { return };
         let Some(l) = self.launcher() else { return };
         let name = l.store().as_ref().and_then(|s| s.dir.get(id).filter(|n| n.kind == Kind::Connection).map(|n| n.name.clone()));
         let Some(name) = name else { return };
+        if let Some(page) = self.tab_of(id) {
+            if in_tab {
+                self.tabs.set_selected_page(&page);
+                page.child().grab_focus();
+            } else if let Some(v) = unsafe { page.child().data::<crate::viewport::Viewport>("viewport") } {
+                // SAFETY: as in the close handler.
+                unsafe { v.as_ref() }.detach_to_window();
+            }
+            return;
+        }
         if !in_tab {
             l.connect_node(id, &[]);
             self.toast("Connecting…");
@@ -808,12 +827,13 @@ impl Manager {
         }
         let Some(session) = l.connect_node_hosted(id, &[], true) else { return };
         let Some(sock) = l.take_host(session) else { return };
-        self.open_tab(sock, &name);
+        self.open_tab(sock, &name, id);
     }
 
-    /// A tab showing the session at the other end of `sock`.
-    fn open_tab(self: &Rc<Self>, sock: std::os::unix::net::UnixStream, name: &str) {
+    /// A tab showing the session at the other end of `sock`, for entry `node`.
+    fn open_tab(self: &Rc<Self>, sock: std::os::unix::net::UnixStream, name: &str, node: NodeId) {
         let v = crate::viewport::Viewport::new(sock);
+        v.widget().set_widget_name(&node.to_string());
         let page = self.tabs.append(v.widget());
         page.set_title(name);
         page.set_loading(true);
@@ -823,17 +843,20 @@ impl Manager {
             let page = page.clone();
             v.on_title(move |_| page.set_loading(false));
         }
-        {
+        // The session ended, or moved to its own window: its tab goes (unless it already
+        // went).
+        let close = {
             let (view, page) = (self.tabs.downgrade(), page.downgrade());
-            v.on_closed(move || {
-                // The session ended: its tab goes (unless it already went).
+            move || {
                 if let (Some(view), Some(page)) = (view.upgrade(), page.upgrade()) {
                     if view.page_position(&page) >= 0 {
-                        view.close_page_finish(&page, true);
+                        view.close_page(&page);
                     }
                 }
-            });
-        }
+            }
+        };
+        v.on_closed(close.clone());
+        v.on_detached(close);
         self.tabs.set_selected_page(&page);
         v.widget().grab_focus();
     }

@@ -35,6 +35,9 @@ pub struct Hosted {
     at: (i32, i32),
     /// The cursor last sent (the server repeats the same one often).
     cursor: Option<CursorShape>,
+    /// Moved to a window of our own: no more frames to the app, and its going away no
+    /// longer ends the session.
+    detached: bool,
 }
 
 /// Whether two cursor shapes look the same.
@@ -62,6 +65,9 @@ impl Hosted {
     /// `damage` (desktop pixels, the desktop `desk` big) changed: every buffer lacks it.
     /// Shown scaled, any change redraws the whole tab.
     fn add(&mut self, damage: &[Rect], desk: (u32, u32)) {
+        if self.detached {
+            return;
+        }
         let Some(full) = self.full() else { return };
         let one_to_one = self.size == Some(desk);
         let rects: Vec<Rect> = if one_to_one { damage.to_vec() } else if damage.is_empty() { Vec::new() } else { vec![full] };
@@ -139,7 +145,7 @@ impl App {
                 Ok(if app.host_readable() { PostAction::Continue } else { PostAction::Remove })
             })
             .map_err(|e| format!("event loop: {e}"))?;
-        self.hosted = Some(Hosted { chan, size: None, pool: 0, bufs: Vec::new(), unsent: Vec::new(), at: (0, 0), cursor: None });
+        self.hosted = Some(Hosted { chan, size: None, pool: 0, bufs: Vec::new(), unsent: Vec::new(), at: (0, 0), cursor: None, detached: false });
         // The tab's size comes first: the desktop starts at it. Wait for it a little.
         let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
         while self.host_size().is_none() {
@@ -190,12 +196,31 @@ impl App {
 
     /// The app went away or misbehaved: end the session.
     fn host_gone(&mut self) -> bool {
-        eprintln!("host: the app closed the tab's connection; disconnecting");
-        self.hosted = None;
-        if let Some(s) = &self.session {
-            s.disconnect();
+        let detached = self.hosted.take().is_some_and(|h| h.detached);
+        if detached {
+            eprintln!("host: the app let go of the tab; the session stays in its window");
+        } else {
+            eprintln!("host: the app closed the tab's connection; disconnecting");
+            if let Some(s) = &self.session {
+                s.disconnect();
+            }
         }
         false
+    }
+
+    /// Move from the tab into a window of our own (it maps on its first configure and
+    /// shows the desktop from then on); the app is told, and its tab goes.
+    fn host_detach_to_window(&mut self) {
+        let Some(h) = self.hosted.as_mut().filter(|h| !h.detached) else { return };
+        h.detached = true;
+        h.bufs.clear();
+        h.unsent.clear();
+        if let Err(e) = h.chan.send(&ToApp::Detached) {
+            eprintln!("host: {e}");
+        }
+        eprintln!("host: moved to a window of its own");
+        let qh = self.qh();
+        self.create_window(&qh);
     }
 
     fn host_message(&mut self, m: ToSession) {
@@ -261,6 +286,7 @@ impl App {
                     s.disconnect();
                 }
             }
+            ToSession::Detach(hostproto::Detach::Window) => self.host_detach_to_window(),
             // Later steps of P5 and P6: clipboard, touch and pen, relative mouse,
             // detaching, smart sizing and statistics in a tab.
             other => {
@@ -327,7 +353,7 @@ impl App {
     /// buffers are held (the next release draws).
     pub(super) fn host_present(&mut self) {
         let Self { hosted, gpu, shared, .. } = self;
-        let Some(h) = hosted.as_mut() else { return };
+        let Some(h) = hosted.as_mut().filter(|h| !h.detached) else { return };
         let Some(size) = h.size else { return };
         if h.unsent.is_empty() {
             return;
@@ -371,7 +397,7 @@ impl App {
 
     /// The remote pointer shape changed: tell the app.
     pub(super) fn host_cursor(&mut self) {
-        let Some(h) = self.hosted.as_mut() else { return };
+        let Some(h) = self.hosted.as_mut().filter(|h| !h.detached) else { return };
         if h.cursor.as_ref().is_some_and(|c| same_cursor(c, &self.cursor)) {
             return;
         }

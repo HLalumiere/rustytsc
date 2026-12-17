@@ -81,8 +81,11 @@ struct Inner {
     /// The last frame drawn (for tests and statistics).
     frames: Cell<u64>,
     closed: Cell<bool>,
+    /// The session moved to a window of its own.
+    detached: Cell<bool>,
     on_title: RefCell<Option<TitleFn>>,
     on_closed: RefCell<Option<Box<dyn Fn()>>>,
+    on_detached: RefCell<Option<Box<dyn Fn()>>>,
 }
 
 /// A hosted session's picture and input.
@@ -116,8 +119,10 @@ impl Viewport {
             size_timer: RefCell::new(None),
             frames: Cell::new(0),
             closed: Cell::new(false),
+            detached: Cell::new(false),
             on_title: RefCell::new(None),
             on_closed: RefCell::new(None),
+            on_detached: RefCell::new(None),
         });
         let v = Viewport { inner };
         v.connect_gl();
@@ -149,9 +154,21 @@ impl Viewport {
         *self.inner.on_closed.borrow_mut() = Some(Box::new(f));
     }
 
-    /// Ask the session to end (its tab closes).
+    /// Called once the session has moved to a window of its own.
+    pub fn on_detached(&self, f: impl Fn() + 'static) {
+        *self.inner.on_detached.borrow_mut() = Some(Box::new(f));
+    }
+
+    /// Ask the session to end (its tab closes); not once it moved to its own window.
     pub fn disconnect(&self) {
-        self.send(&ToSession::Disconnect);
+        if !self.inner.detached.get() {
+            self.send(&ToSession::Disconnect);
+        }
+    }
+
+    /// Ask the session to move to a window of its own.
+    pub fn detach_to_window(&self) {
+        self.send(&ToSession::Detach(hostproto::Detach::Window));
     }
 
     fn send(&self, m: &ToSession) {
@@ -187,7 +204,8 @@ impl Viewport {
     }
 
     fn closed(&self) -> bool {
-        if !self.inner.closed.replace(true) {
+        // Moved to its own window: its socket closing isn't the session ending.
+        if !self.inner.closed.replace(true) && !self.inner.detached.get() {
             if let Some(f) = self.inner.on_closed.borrow().as_ref() {
                 f();
             }
@@ -246,6 +264,12 @@ impl Viewport {
             }
             ToApp::CursorNamed(name) => inner.area.set_cursor_from_name(Some(&name)),
             ToApp::CursorHidden => inner.area.set_cursor_from_name(Some("none")),
+            ToApp::Detached => {
+                inner.detached.set(true);
+                if let Some(f) = inner.on_detached.borrow().as_ref() {
+                    f();
+                }
+            }
             ToApp::Title(t) => {
                 if let Some(f) = inner.on_title.borrow().as_ref() {
                     f(&t);
