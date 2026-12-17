@@ -353,6 +353,8 @@ impl App {
     /// Back into the tab: our window goes, and frames go to the app again once it sends
     /// the tab's size (a new pool).
     fn host_attach(&mut self) {
+        // The statistics shown in our window come along (leaving full screen would close them).
+        let stats = self.overlay.is_some();
         let Some(h) = self.hosted.as_mut().filter(|h| h.detached) else { return };
         h.detached = false;
         h.returns = false;
@@ -384,13 +386,17 @@ impl App {
         self.extras.clear();
         self.win = None;
         self.pointer_serial = None;
+        if stats {
+            self.toggle_overlay();
+        }
     }
 
     /// Move from the tab into a window of our own (it maps on its first configure and
     /// shows the desktop from then on); the app is told, and its tab goes.
     fn host_detach_to_window(&mut self, fullscreen: bool) {
-        // The statistics shown in the app go (they open again in our window by hand).
-        if self.shown_by_app() && self.overlay.is_some() {
+        // The statistics shown in the app go with it, to our window.
+        let stats = self.shown_by_app() && self.overlay.is_some();
+        if stats {
             self.toggle_overlay();
         }
         let Some(h) = self.hosted.as_mut().filter(|h| !h.detached) else { return };
@@ -405,6 +411,9 @@ impl App {
         self.start_fullscreen = fullscreen;
         let qh = self.qh();
         self.create_window(&qh);
+        if stats {
+            self.toggle_overlay();
+        }
     }
 
     fn host_message(&mut self, m: ToSession) {

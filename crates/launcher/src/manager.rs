@@ -192,6 +192,8 @@ impl Manager {
                 m.move_tab_to_window(&p.child());
             }
         });
+        self.action("tab-next-monitor", |m| m.tab_switch_monitor(true));
+        self.action("tab-previous-monitor", |m| m.tab_switch_monitor(false));
         self.action("tab-close", |m| {
             let page = m.menu_page.borrow().clone().or_else(|| m.tabs.selected_page());
             if let Some(p) = page {
@@ -311,15 +313,26 @@ impl Manager {
                 view.close_page_finish(page, true);
                 glib::Propagation::Stop
             });
-            // A tab's context menu: move it to a window, or disconnect.
+            // A tab's context menu: move it to a window, switch the remote monitor shown
+            // (with several), or disconnect.
             let menu = gio::Menu::new();
             menu.append(Some("Move to Own _Window"), Some("win.tab-to-window"));
-            menu.append(Some("_Disconnect"), Some("win.tab-close"));
+            let monitors = gio::Menu::new();
+            monitors.append(Some("_Next Monitor"), Some("win.tab-next-monitor"));
+            monitors.append(Some("_Previous Monitor"), Some("win.tab-previous-monitor"));
+            menu.append_section(None, &monitors);
+            let last = gio::Menu::new();
+            last.append(Some("_Disconnect"), Some("win.tab-close"));
+            menu.append_section(None, &last);
             self.tabs.set_menu_model(Some(&menu));
             let me3 = self.me.clone();
             self.tabs.connect_setup_menu(move |_, page| {
                 if let Some(m) = me3.upgrade() {
                     *m.menu_page.borrow_mut() = page.cloned();
+                    let several = page.and_then(viewport_in).is_some_and(|v| v.monitor().is_some());
+                    for name in ["win.tab-next-monitor", "win.tab-previous-monitor"] {
+                        m.win.action_set_enabled(name, several);
+                    }
                 }
             });
             self.tabs.connect_n_pages_notify(move |_| {
@@ -933,7 +946,14 @@ impl Manager {
         holder.set_widget_name(&v.widget().widget_name());
         holder.set_child(Some(v.widget()));
         let page = self.tabs.append(&holder);
-        page.set_title(&v.name());
+        page.set_title(&crate::session_window::label(&v.name(), v.monitor()));
+        // With several remote monitors, the title says which one shows.
+        let (weak, v2) = (page.downgrade(), v.clone());
+        v.on_monitor(move |_, _| {
+            if let Some(p) = weak.upgrade() {
+                p.set_title(&crate::session_window::label(&v2.name(), v2.monitor()));
+            }
+        });
         page.set_loading(!v.has_picture());
         // SAFETY: read back in the close handler with the same type.
         unsafe { holder.set_data("viewport", v.clone()) };
@@ -976,6 +996,14 @@ impl Manager {
         self.close_tab_of(widget, true);
         let l = self.launcher()?;
         Some(l.show_in_window(&v, Some(size)))
+    }
+
+    /// Show the next (`true`) or previous remote monitor in the tab the menu is for.
+    fn tab_switch_monitor(&self, next: bool) {
+        let page = self.menu_page.borrow().clone().or_else(|| self.tabs.selected_page());
+        if let Some(v) = page.as_ref().and_then(viewport_in) {
+            v.switch_monitor(next);
+        }
     }
 
     /// Disconnect every session shown in a tab (the manager is closing).
@@ -1396,6 +1424,12 @@ fn ask_name(parent: &gtk::Window, heading: &str, current: &str, done: impl Fn(St
         }
     });
     d.present(Some(parent));
+}
+
+/// The viewport tab `page` shows.
+fn viewport_in(page: &adw::TabPage) -> Option<crate::viewport::Viewport> {
+    // SAFETY: set in `add_tab` with the same type.
+    unsafe { page.child().data::<crate::viewport::Viewport>("viewport") }.map(|v| unsafe { v.as_ref() }.clone())
 }
 
 #[cfg(test)]

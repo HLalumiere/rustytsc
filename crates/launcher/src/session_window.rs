@@ -146,9 +146,14 @@ const WINDOW_NAME: &str = "rustytsc-session";
 
 /// "name - rustytsc", or with several remote monitors "name (monitor 2 of 3) - rustytsc".
 fn title(name: &str, monitor: Option<(u32, u32, u32, u32)>) -> String {
+    format!("{} - rustytsc", label(name, monitor))
+}
+
+/// "name", or with several remote monitors "name (monitor 2 of 3)" (a tab's title).
+pub fn label(name: &str, monitor: Option<(u32, u32, u32, u32)>) -> String {
     match monitor {
-        Some((index, count, _, _)) if count > 1 => format!("{name} (monitor {} of {count}) - rustytsc", index + 1),
-        _ => format!("{name} - rustytsc"),
+        Some((index, count, _, _)) if count > 1 => format!("{name} (monitor {} of {count})", index + 1),
+        _ => name.to_string(),
     }
 }
 
