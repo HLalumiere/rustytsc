@@ -293,7 +293,7 @@ Cheapest layer first. Every live finding becomes a unit test, a recorded replay 
 6. **Performance gate for tabs:** the statistics overlay gains the host path (copy or zero-copy, frames sent, presented and dropped, time from frame to present). On bare metal at 1440p, a tab must keep the same frame rate as the session's own window and add at most one frame of latency on the dmabuf path. WSLg numbers are recorded, not gated.
 
 ### 8. Risks
-- **WSLg** probably has no dmabuf path, so WSLg uses shared memory. It is correct but costs a read-back per damaged rectangle; measured in P5.
+- **WSLg** uses shared memory. It is correct but costs a read-back per damaged rectangle; measured in P5 (2026-12-17: 60 frames a second at 1080p, 33 to 50 at 2560x1360). Checked 2026-12-17 for a dmabuf path: Mesa's EGL on WSLg has no `EGL_MESA_image_dma_buf_export`, so the session can't export its picture; it does list `EGL_EXT_image_dma_buf_import` (with modifiers). The only dmabufs to import are vgem's (`/dev/dri` is the `faux` vgem device, system memory; no `/dev/udmabuf`), while the GPU sits behind `/dev/dxg`, so rendering into one is unlikely to avoid a copy. Untried: a spike that renders into an imported vgem dmabuf and measures it.
 - **GTK 4.14** (Ubuntu 24.04) lacks partial memory-texture updates, hence the `GtkGLArea` upload path.
 - **Pointer lock on GTK's surface** goes through raw protocol on GTK's connection. If a compositor or GTK version fights it, the fallback is to detach.
 - **Keyboard capture versus GTK's own shortcuts:** needs care and live cases on GNOME and KDE.
