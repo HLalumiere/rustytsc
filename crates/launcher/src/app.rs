@@ -742,8 +742,14 @@ impl Launcher {
                 Some(n) if n.kind == Kind::Connection => {
                     let file = resolve::to_rdp(&s.dir, node);
                     let host = file.get_str("full address").unwrap_or_default().to_string();
+                    // "Always ask for credentials" (the file's key or `/prompt`): the computer's
+                    // account is asked for, as mstsc does, not given from the directory.
+                    let ask = always_asks(&file, pass);
                     let mut provided = Vec::new();
                     for (account, kind) in [(Account::Server, AuthKind::Server), (Account::Gateway, AuthKind::Gateway)] {
+                        if ask && kind == AuthKind::Server {
+                            continue;
+                        }
                         if let Some((c, _)) = resolve::credentials(&s.dir, node, account).filter(|(c, _)| !c.password.is_empty()) {
                             provided.push((kind, account_name(c), c.password.clone()));
                         }
@@ -952,6 +958,12 @@ impl Launcher {
     }
 }
 
+/// "Always ask for credentials": the file's `prompt for credentials:i:1`, or `/prompt` among the
+/// switches.
+fn always_asks(file: &rdpfile::RdpFile, switches: &[String]) -> bool {
+    file.get_int("prompt for credentials") == Some(1) || switches.iter().any(|a| a.eq_ignore_ascii_case("/prompt"))
+}
+
 /// Whether a dialog showing `open` (opened with `open_switches`) is the one a start for
 /// `file` with `switches` asks for: the same file, and no switches of its own that differ
 /// (a plain `rustytsc /edit pc.rdp` brings forward the dialog opened with `/f`).
@@ -996,8 +1008,22 @@ fn file_size(file: &rdpfile::RdpFile) -> Option<(u32, u32)> {
 
 #[cfg(test)]
 mod tests {
-    use super::same_dialog;
+    use super::{always_asks, same_dialog};
     use std::path::Path;
+
+    #[test]
+    fn always_ask_comes_from_the_file_or_the_switch() {
+        let asks = rdpfile::RdpFile::parse_str("full address:s:pc
+prompt for credentials:i:1
+");
+        let plain = rdpfile::RdpFile::parse_str("full address:s:pc
+prompt for credentials:i:0
+");
+        assert!(always_asks(&asks, &[]));
+        assert!(!always_asks(&plain, &[]));
+        assert!(always_asks(&plain, &["/PROMPT".to_string()]));
+        assert!(!always_asks(&plain, &["/f".to_string()]));
+    }
 
     #[test]
     fn the_same_file_brings_its_dialog_forward() {
