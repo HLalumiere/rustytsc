@@ -1807,6 +1807,27 @@ require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: 
 # The Cancel in the window ends that connection with FreeRDP's own error line.
 allow_errors = ["ERRCONNECT_CONNECT_CANCELLED"]
 
+# The Sample server takes any number of connections, so two tabs need no second account.
+[[case]]
+id = "U20"
+area = "launcher"
+title = "Two connections at once, in two tabs"
+group = "two-tabs"
+test_server = true
+requires = ["launcher"]
+launcher = true
+no_connect = true
+before = ["--import={file}", "--import={file}"]
+args = ["--manager"]
+env = { XDG_DATA_HOME = "local/livetest/directory-data" }
+expect = [
+    { see = "A tab U20 shows a grey desktop; the server draws an icon at the pointer.", do = ["Double-click U20 (any user name and password, if asked); move the pointer over it."] },
+    { see = "A second tab, U20 (2), opens beside it; both entries have a green dot.", do = ["Double-click U20 (2), the same way."] },
+    { see = "Each tab shows its own desktop: the icon stays where the pointer was in that tab.", do = ["Switch between the tabs, moving the pointer in each."] },
+    { see = "Closing U20 ends only its session: U20 (2) stays and still draws.", do = ["Close U20 with its ✕; move the pointer in U20 (2).", "Then close the manager."] },
+]
+require_log = ["before: rustytsc --import=", "2 connections added.", "session 1: connected", "session 2: connected", "session 1: ended"]
+
 [[case]]
 id = "U19"
 area = "launcher"
