@@ -31,6 +31,8 @@
 # each of the session's terminal questions (test server only).
 # `after = ["A25"]` names cases whose effect a case needs (credentials A25 saved): they
 # come earlier in the run order, and the runner adds them when you pick this one alone.
+# `kill = "app"` or `"session"` (an automatic launcher case alone): once the connection is
+# signed in, the runner kills that part and checks the other carries on.
 # docs/LIVE-TEST-GROUPS.md walks through every group in
 # run order; a unit test keeps it in step with this file.
 #
@@ -1827,6 +1829,44 @@ expect = [
     { see = "Closing U20 ends only its session: U20 (2) stays and still draws.", do = ["Close U20 with its ✕; move the pointer in U20 (2).", "Then close the manager."] },
 ]
 require_log = ["before: rustytsc --import=", "2 connections added.", "session 1: connected", "session 2: connected", "session 1: ended"]
+
+# P6: the app and its sessions are processes of their own, and each survives the other.
+[[case]]
+id = "U21"
+area = "launcher"
+title = "The app dies: its session carries on in a window of its own"
+group = "app-dies"
+test_server = true
+requires = ["launcher"]
+launcher = true
+rdp = { "screen mode id" = "i:1", desktopwidth = "i:1280", desktopheight = "i:720" }
+auto = true
+kill = "app"
+expect = [
+    "Connected in a window of the app, the runner kills the app.",
+    "The session moves to a window of its own and stays connected.",
+]
+require_log = ["session 1: connected", "runner: killed the app", "host: the app went away; the session moves to a window of its own"]
+forbid_log = ["Connection failed"]
+exit = "any"
+
+[[case]]
+id = "U22"
+area = "launcher"
+title = "A session crashes: the app carries on and says so"
+group = "session-crashes"
+test_server = true
+requires = ["launcher"]
+launcher = true
+rdp = { "screen mode id" = "i:1", desktopwidth = "i:1280", desktopheight = "i:720" }
+auto = true
+kill = "session"
+expect = [
+    "Connected in a window of the app, the runner kills the session.",
+    "The app stays and says the connection ended unexpectedly.",
+]
+require_log = ["session 1: connected", "runner: killed session 1", "session 1: exited (signal 9)", "error shown: The connection to ", "ended unexpectedly"]
+exit = "any"
 
 [[case]]
 id = "U19"
