@@ -114,7 +114,7 @@ pub enum ToApp {
     /// Buffer `buffer` of pool `pool` holds a new frame; only `damage` changed since
     /// this buffer was last shown. The app sends [`ToSession::Release`] once shown.
     Frame { pool: u32, buffer: u8, damage: Vec<Rect> },
-    /// A cursor image (ARGB8888, `width * 4` per row) with its hotspot.
+    /// A cursor image (ARGB8888, `width * 4` per row, never empty) with its hotspot.
     Cursor { width: u32, height: u32, hot_x: u32, hot_y: u32, pixels: Vec<u8> },
     /// A system cursor by its CSS name (`text`, `pointer`, ...).
     CursorNamed(String),
@@ -559,7 +559,12 @@ impl Message for ToApp {
                 let (width, height, hot_x, hot_y) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
                 let pixels = r.bytes()?;
                 check_image(width, height, &pixels)?;
-                if hot_x >= width.max(1) || hot_y >= height.max(1) {
+                // An empty image is no cursor (GTK makes no texture of it): the session
+                // sends CursorHidden for that.
+                if width == 0 || height == 0 {
+                    return bad("an empty cursor image");
+                }
+                if hot_x >= width || hot_y >= height {
                     return bad("cursor hotspot outside the image");
                 }
                 ToApp::Cursor { width, height, hot_x, hot_y, pixels }
@@ -1221,6 +1226,12 @@ mod tests {
         }
         w.bytes(&[0; 16]);
         assert!(ToApp::decode(4, &w.buf, Vec::new()).is_err());
+        let mut w = Writer::default();
+        for v in [0u32, 0, 0, 0] {
+            w.u32(v);
+        }
+        w.bytes(&[]);
+        assert!(ToApp::decode(4, &w.buf, Vec::new()).is_err(), "an empty cursor");
         // Descriptors where none belong; a pool without them.
         let (a, b) = UnixStream::pair().unwrap();
         assert!(ToSession::decode(19, &[], vec![a.into()]).is_err());
