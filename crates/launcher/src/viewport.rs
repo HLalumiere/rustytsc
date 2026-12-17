@@ -120,6 +120,7 @@ struct Inner {
     on_hello: RefCell<Option<HelloFn>>,
     on_fullscreen: RefCell<Option<Box<dyn Fn()>>>,
     on_picture: RefCell<Option<Box<dyn Fn()>>>,
+    on_want_attach: RefCell<Option<Box<dyn Fn()>>>,
 }
 
 /// A hosted session's picture and input.
@@ -164,6 +165,7 @@ impl Viewport {
             on_hello: RefCell::new(None),
             on_fullscreen: RefCell::new(None),
             on_picture: RefCell::new(None),
+            on_want_attach: RefCell::new(None),
         });
         let v = Viewport { inner };
         if std::env::var_os("RUSTYTSC_TAB_STATS").is_some_and(|s| s == "1") {
@@ -249,6 +251,22 @@ impl Viewport {
 
     pub fn take_moving(&self) -> bool {
         self.inner.moving.replace(false)
+    }
+
+    /// Called when the session, in its own full screen, was asked to leave it: the app
+    /// shows it again and [`attach`](Self::attach)es it.
+    pub fn on_want_attach(&self, f: impl Fn() + 'static) {
+        *self.inner.on_want_attach.borrow_mut() = Some(Box::new(f));
+    }
+
+    /// The session goes to its own full-screen window (as before the app showed it).
+    pub fn detach_fullscreen(&self) {
+        self.send(&ToSession::Detach(hostproto::Detach::Fullscreen { monitors: Vec::new() }));
+    }
+
+    /// The session comes back from its own windows to this viewport.
+    pub fn attach(&self) {
+        self.send(&ToSession::Attach);
     }
 
     /// Ask the session to end.
@@ -371,6 +389,11 @@ impl Viewport {
                 self.send_size();
             }
             ToApp::Detached => inner.detached.set(true),
+            ToApp::WantAttach => {
+                if let Some(f) = inner.on_want_attach.borrow().as_ref() {
+                    f();
+                }
+            }
             ToApp::Title(_) => {}
             other => eprintln!("tab: not handled yet: {other:?}"),
         }

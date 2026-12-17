@@ -168,7 +168,7 @@ impl Launcher {
         }
         {
             let (me, v2) = (self.me.clone(), v.clone());
-            v.on_hello(move |own_window, fullscreen| {
+            v.on_hello(move |own_window, _fullscreen| {
                 let Some(l) = me.upgrade() else { return };
                 match (place, own_window) {
                     // It shows itself: its tab goes, the link stays.
@@ -178,10 +178,7 @@ impl Launcher {
                         }
                     }
                     (Place::Window(size), false) if v2.widget().parent().is_none() => {
-                        let w = l.show_in_window(&v2, size);
-                        if fullscreen {
-                            w.fullscreen();
-                        }
+                        l.show_in_window(&v2, size);
                     }
                     _ => {}
                 }
@@ -195,6 +192,26 @@ impl Launcher {
                         m.tab_loaded(w.upcast_ref());
                     }
                 }
+            });
+        }
+        {
+            // Back from its own full screen: its window again (made now if it started
+            // in full screen), and it draws there.
+            let (me, v2, place) = (self.me.clone(), v.clone(), place);
+            v.on_want_attach(move || {
+                let Some(l) = me.upgrade() else { return };
+                match crate::session_window::window_of(v2.widget().upcast_ref()) {
+                    Some(w) => w.present(),
+                    None if v2.widget().parent().is_none() => {
+                        let size = match place {
+                            Place::Window(size) => size,
+                            Place::Tab => None,
+                        };
+                        l.show_in_window(&v2, size);
+                    }
+                    None => {}
+                }
+                v2.attach();
             });
         }
         {

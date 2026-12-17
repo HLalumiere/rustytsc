@@ -97,9 +97,9 @@ pub enum BufferKind {
 #[derive(Debug)]
 pub enum ToApp {
     /// First message: the protocol version, whether it can export dmabuf, whether it
-    /// shows itself in windows of its own (several monitors, RemoteApp: then no frames
-    /// come until the app attaches it), and whether the connection asks for full screen
-    /// (the app's window starts so).
+    /// shows itself in windows of its own (full screen, several monitors, RemoteApp: then
+    /// no frames come until the app attaches it), and whether it is in its own full screen
+    /// on one monitor (leaving it asks the app to take it back: [`ToApp::WantAttach`]).
     Hello { version: u16, dmabuf: bool, own_window: bool, fullscreen: bool },
     /// A new pool of buffers (2–3), replacing the last one; `serial` names it in frames.
     Buffers { serial: u32, kind: BufferKind, buffers: Vec<BufferInfo>, fds: Vec<OwnedFd> },
@@ -126,6 +126,9 @@ pub enum ToApp {
     Detached,
     /// Back in the tab; frames come again (a new pool first).
     Attached,
+    /// In its own full screen (from `Detach(Fullscreen)` or from the start), the user
+    /// left full screen: the app shows it again and sends `Attach`.
+    WantAttach,
 }
 
 /// Keyboard combinations the app sends rather than captures.
@@ -425,6 +428,7 @@ impl Message for ToApp {
             }
             ToApp::Detached => 13,
             ToApp::Attached => 14,
+            ToApp::WantAttach => 15,
         };
         (tag, w.buf, fds)
     }
@@ -494,6 +498,7 @@ impl Message for ToApp {
             12 => ToApp::WantRelativePointer(r.bool()?),
             13 => ToApp::Detached,
             14 => ToApp::Attached,
+            15 => ToApp::WantAttach,
             _ => return bad(format!("unknown message {tag}")),
         };
         r.end()?;
@@ -965,6 +970,7 @@ mod tests {
         assert!(matches!(round_app(ToApp::WantRelativePointer(true)), ToApp::WantRelativePointer(true)));
         assert!(matches!(round_app(ToApp::Detached), ToApp::Detached));
         assert!(matches!(round_app(ToApp::Attached), ToApp::Attached));
+        assert!(matches!(round_app(ToApp::WantAttach), ToApp::WantAttach));
     }
 
     #[test]

@@ -40,6 +40,9 @@ pub struct Hosted {
     /// Moved to a window of our own: no more frames to the app, and its going away no
     /// longer ends the session.
     detached: bool,
+    /// In our own full screen for the app (on one monitor): leaving it goes back to the
+    /// app ([`ToApp::WantAttach`]) rather than to a window of our own.
+    returns: bool,
     /// The app asked to disconnect: its end closing is then expected.
     bye: bool,
     /// A picture being read back from the GPU for the app.
@@ -175,9 +178,10 @@ fn copy_scaled(src: &[u8], desk: (u32, u32), dst: &mut [u8], out: (u32, u32), st
 
 impl App {
     /// Shown by the app over `sock`: say hello, and listen.
-    /// `own_window`: the connection needs windows of its own (several monitors,
-    /// RemoteApp); the app is told so and keeps the link, and no frames go to it.
-    /// `fullscreen`: it asks for full screen (the app's window starts so).
+    /// `own_window`: the connection needs windows of its own (full screen, several
+    /// monitors, RemoteApp); the app is told so and keeps the link, and no frames go to
+    /// it. `fullscreen`: that is full screen on one monitor, which comes back to the app
+    /// when left.
     pub fn attach_host(&mut self, sock: UnixStream, own_window: bool, fullscreen: bool) -> Result<(), String> {
         let watch = sock.try_clone().map_err(|e| format!("host socket: {e}"))?;
         let chan = Channel::new(sock);
@@ -188,7 +192,7 @@ impl App {
                 Ok(if app.host_readable() { PostAction::Continue } else { PostAction::Remove })
             })
             .map_err(|e| format!("event loop: {e}"))?;
-        self.hosted = Some(Hosted { chan, size: None, pool: 0, bufs: Vec::new(), unsent: Vec::new(), at: (0, 0), cursor: None, detached: own_window, bye: false, reading: None, polling: false, perf: HostPerf::default() });
+        self.hosted = Some(Hosted { chan, size: None, pool: 0, bufs: Vec::new(), unsent: Vec::new(), at: (0, 0), cursor: None, detached: own_window, returns: own_window && fullscreen, bye: false, reading: None, polling: false, perf: HostPerf::default() });
         if own_window {
             eprintln!("host: this connection shows in windows of its own");
             return Ok(());
@@ -209,6 +213,18 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    /// In our own full screen for the app, leaving it: ask the app to take us back.
+    /// False if that isn't the case (then full screen is left as usual).
+    pub(super) fn host_want_attach(&mut self) -> bool {
+        let Some(h) = self.hosted.as_mut().filter(|h| h.detached && h.returns) else { return false };
+        if let Err(e) = h.chan.send(&ToApp::WantAttach) {
+            eprintln!("host: {e}");
+            return false;
+        }
+        eprintln!("host: leaving full screen, back to the app");
+        true
     }
 
     /// The app shows our desktop (we have no window of our own for it).
@@ -269,6 +285,8 @@ impl App {
     fn host_attach(&mut self) {
         let Some(h) = self.hosted.as_mut().filter(|h| h.detached) else { return };
         h.detached = false;
+        h.returns = false;
+        self.start_fullscreen = false;
         h.size = None;
         h.bufs.clear();
         h.unsent.clear();
@@ -276,7 +294,7 @@ impl App {
         if let Err(e) = h.chan.send(&ToApp::Attached) {
             eprintln!("host: {e}");
         }
-        eprintln!("host: back in a tab");
+        eprintln!("host: back in the app");
         if self.win.as_ref().is_some_and(|w| w.fullscreen) {
             self.leave_fullscreen();
         }
@@ -298,15 +316,17 @@ impl App {
 
     /// Move from the tab into a window of our own (it maps on its first configure and
     /// shows the desktop from then on); the app is told, and its tab goes.
-    fn host_detach_to_window(&mut self) {
+    fn host_detach_to_window(&mut self, fullscreen: bool) {
         let Some(h) = self.hosted.as_mut().filter(|h| !h.detached) else { return };
         h.detached = true;
+        h.returns = fullscreen;
         h.bufs.clear();
         h.unsent.clear();
         if let Err(e) = h.chan.send(&ToApp::Detached) {
             eprintln!("host: {e}");
         }
-        eprintln!("host: moved to a window of its own");
+        eprintln!("host: moved to a {} of its own", if fullscreen { "full screen" } else { "window" });
+        self.start_fullscreen = fullscreen;
         let qh = self.qh();
         self.create_window(&qh);
     }
@@ -372,7 +392,8 @@ impl App {
                     s.disconnect();
                 }
             }
-            ToSession::Detach(hostproto::Detach::Window) => self.host_detach_to_window(),
+            ToSession::Detach(hostproto::Detach::Window) => self.host_detach_to_window(false),
+            ToSession::Detach(hostproto::Detach::Fullscreen { .. }) => self.host_detach_to_window(true),
             ToSession::Attach => self.host_attach(),
             // Later steps of P5 and P6: clipboard, touch and pen, relative mouse,
             // detaching, smart sizing and statistics in a tab.

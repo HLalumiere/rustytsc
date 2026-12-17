@@ -1,14 +1,13 @@
 //! A session in a window of its own, of the same kind as the manager's: a libadwaita
 //! window whose header bar has minimize, maximize and close and a menu (Move to Tab,
-//! Full Screen, Ctrl+Alt+Del, Disconnect), around the session's viewport; in full
-//! screen no header bar, and mstsc's connection bar over the desktop instead. The session
+//! Full Screen, Ctrl+Alt+Del, Disconnect), around the session's viewport. Full screen is
+//! the session's own window, as before (its connection bar): this one hides meanwhile. The session
 //! draws into shared buffers for it, as for a tab (PLAN.md "The app" §5); full screen
 //! on several monitors and RemoteApp keep the session's own windows.
 //!
 //! The viewport moves between a tab and a window without reconnecting: the widget is
 //! taken out of one and put in the other.
 
-use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -21,10 +20,6 @@ use crate::viewport::Viewport;
 const DEFAULT: (i32, i32) = (1280, 800);
 /// Room for the header bar above the desktop, in logical pixels.
 const HEADER: i32 = 47;
-/// In full screen, the connection bar comes while the pointer is this close to the top.
-const REVEAL_EDGE: f64 = 3.0;
-/// Unpinned, the connection bar goes this long after it came or the pointer left it.
-const HIDE_AFTER_MS: u64 = 1500;
 
 /// Show viewport `v` in a new window, with room for about `size` device pixels of
 /// desktop if given (within the screen).
@@ -45,37 +40,29 @@ pub fn open(l: &Rc<Launcher>, v: &Viewport, size: Option<(u32, u32)>) -> adw::Ap
     let button = gtk::MenuButton::builder().icon_name("open-menu-symbolic").menu_model(&menu).tooltip_text("Session menu").build();
     header.pack_end(&button);
 
-    // The desktop, and over it in full screen the connection bar.
-    let overlay = gtk::Overlay::new();
-    overlay.set_child(Some(v.widget()));
-    let bar = ConnectionBar::new(&v.name());
-    overlay.add_overlay(&bar.revealer);
-
     let view = adw::ToolbarView::new();
     view.add_top_bar(&header);
-    view.set_content(Some(&overlay));
+    view.set_content(Some(v.widget()));
     win.set_content(Some(&view));
 
     {
-        let (l, v, overlay, win2) = (l.clone(), v.clone(), overlay.clone(), win.clone());
+        let (l, v, view, win2) = (l.clone(), v.clone(), view.clone(), win.clone());
         add_action(&win, "to-tab", move || {
             // Taken out, the window goes without ending the session, and a tab shows it.
-            overlay.set_child(None::<&gtk::Widget>);
+            view.set_content(None::<&gtk::Widget>);
             win2.destroy();
             l.show_in_tab(&v);
         });
     }
     {
-        let w = win.clone();
-        add_action(&win, "fullscreen", move || toggle_fullscreen(&w));
-    }
-    {
-        let w = win.clone();
-        add_action(&win, "minimize", move || w.minimize());
-    }
-    {
-        let w = win.clone();
-        add_action(&win, "close", move || w.close());
+        // Full screen is the session's own, as before the app showed sessions (its
+        // connection bar, statistics, monitors); this window hides meanwhile and shows
+        // again when the session leaves full screen.
+        let (w, v) = (win.clone(), v.clone());
+        add_action(&win, "fullscreen", move || {
+            v.detach_fullscreen();
+            crate::wslg::hide(w.upcast_ref());
+        });
     }
     {
         let v = v.clone();
@@ -92,45 +79,6 @@ pub fn open(l: &Rc<Launcher>, v: &Viewport, size: Option<(u32, u32)>) -> adw::Ap
             glib::Propagation::Proceed
         });
     }
-    // Full screen: no title bar (its window buttons have no place there: maximize and
-    // restore on a full-screen window made GTK draw at the old size before the
-    // compositor had left full screen, and the compositor closed the connection). The
-    // connection bar takes its place, as in mstsc.
-    {
-        let (view2, bar2) = (view.clone(), bar.clone());
-        win.connect_fullscreened_notify(move |w| {
-            let full = w.is_fullscreen();
-            view2.set_extend_content_to_top_edge(full);
-            view2.set_reveal_top_bars(!full);
-            bar2.set_shown(full);
-        });
-        let motion = gtk::EventControllerMotion::new();
-        motion.set_propagation_phase(gtk::PropagationPhase::Capture);
-        let (w, bar2) = (win.clone(), bar.clone());
-        motion.connect_motion(move |_, _, y| {
-            if w.is_fullscreen() && y <= REVEAL_EDGE {
-                bar2.come();
-            }
-        });
-        overlay.add_controller(motion);
-    }
-    // A test aid: `RUSTYTSC_DEBUG_WINDOW=fullscreen` enters full screen after 3 s and
-    // leaves it after 6 s, to check that path without a hand on the mouse.
-    if std::env::var("RUSTYTSC_DEBUG_WINDOW").is_ok_and(|m| m == "fullscreen") {
-        for (secs, full) in [(3, true), (6, false)] {
-            let w = win.downgrade();
-            glib::timeout_add_seconds_local_once(secs, move || {
-                if let Some(w) = w.upgrade() {
-                    eprintln!("debug: {} full screen", if full { "entering" } else { "leaving" });
-                    if full {
-                        w.fullscreen();
-                    } else {
-                        w.unfullscreen();
-                    }
-                }
-            });
-        }
-    }
     crate::window::fix_app_id(win.upcast_ref());
     crate::wslg::fix_popups(win.upcast_ref());
     win.present();
@@ -138,117 +86,9 @@ pub fn open(l: &Rc<Launcher>, v: &Viewport, size: Option<(u32, u32)>) -> adw::Ap
     win
 }
 
-/// The bar at the top of a full-screen session, as mstsc's: pin, the connection's
-/// name, minimize, restore (leave full screen) and close. Pinned it stays; unpinned it
-/// slides away after a moment and comes back at the top edge.
-#[derive(Clone)]
-struct ConnectionBar {
-    revealer: gtk::Revealer,
-    pin: gtk::ToggleButton,
-    /// Showing at all (full screen).
-    shown: Rc<Cell<bool>>,
-    hovered: Rc<Cell<bool>>,
-    hide: Rc<RefCell<Option<glib::SourceId>>>,
-}
-
-impl ConnectionBar {
-    fn new(name: &str) -> ConnectionBar {
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-        row.add_css_class("toolbar");
-        row.add_css_class("osd");
-        row.add_css_class("connection-bar");
-        let pin = gtk::ToggleButton::builder().icon_name("view-pin-symbolic").tooltip_text("Pin the connection bar").active(true).build();
-        pin.add_css_class("flat");
-        let label = gtk::Label::new(Some(name));
-        label.add_css_class("heading");
-        label.set_hexpand(true);
-        label.set_margin_start(24);
-        label.set_margin_end(24);
-        label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        row.append(&pin);
-        row.append(&label);
-        for (icon, tip, action) in [
-            ("window-minimize-symbolic", "Minimize", "win.minimize"),
-            ("view-restore-symbolic", "Leave Full Screen (Ctrl+Alt+Enter)", "win.fullscreen"),
-            ("window-close-symbolic", "Disconnect", "win.close"),
-        ] {
-            let b = gtk::Button::builder().icon_name(icon).tooltip_text(tip).action_name(action).build();
-            b.add_css_class("flat");
-            row.append(&b);
-        }
-        let revealer = gtk::Revealer::builder()
-            .child(&row)
-            .transition_type(gtk::RevealerTransitionType::SlideDown)
-            .transition_duration(250)
-            .halign(gtk::Align::Center)
-            .valign(gtk::Align::Start)
-            .reveal_child(false)
-            .visible(false)
-            .build();
-        row.set_size_request(480, -1);
-        let bar = ConnectionBar { revealer, pin, shown: Rc::default(), hovered: Rc::default(), hide: Rc::default() };
-        let over = gtk::EventControllerMotion::new();
-        {
-            let b = bar.clone();
-            over.connect_enter(move |_, _, _| b.hovered.set(true));
-            let b = bar.clone();
-            over.connect_leave(move |_| {
-                b.hovered.set(false);
-                b.hide_soon();
-            });
-        }
-        row.add_controller(over);
-        {
-            let b = bar.clone();
-            bar.pin.connect_toggled(move |p| {
-                p.set_tooltip_text(Some(if p.is_active() { "Unpin the connection bar" } else { "Pin the connection bar" }));
-                b.hide_soon();
-            });
-        }
-        bar.pin.set_tooltip_text(Some("Unpin the connection bar"));
-        bar
-    }
-
-    /// Full screen began (`true`) or ended.
-    fn set_shown(&self, shown: bool) {
-        self.shown.set(shown);
-        self.revealer.set_visible(shown);
-        self.revealer.set_reveal_child(shown);
-        if shown {
-            self.hide_soon();
-        }
-    }
-
-    /// The pointer reached the top edge.
-    fn come(&self) {
-        if self.shown.get() && !self.revealer.reveals_child() {
-            self.revealer.set_reveal_child(true);
-            self.hide_soon();
-        }
-    }
-
-    /// Slide away in a moment, unless pinned or under the pointer by then.
-    fn hide_soon(&self) {
-        if let Some(t) = self.hide.borrow_mut().take() {
-            t.remove();
-        }
-        if self.pin.is_active() {
-            return;
-        }
-        let b = self.clone();
-        let t = glib::timeout_add_local_once(std::time::Duration::from_millis(HIDE_AFTER_MS), move || {
-            b.hide.borrow_mut().take();
-            if !b.pin.is_active() && !b.hovered.get() {
-                b.revealer.set_reveal_child(false);
-            }
-        });
-        *self.hide.borrow_mut() = Some(t);
-    }
-}
-
-/// Full screen and back, for the window `widget` is in; false if it is in none of ours.
+/// Full screen for the session in our window `widget` is in; false if in none.
 pub fn toggle_fullscreen_of(widget: &gtk::Widget) -> bool {
-    window_of(widget).map(|w| toggle_fullscreen(&w)).is_some()
+    window_of(widget).map(|w| WidgetExt::activate_action(&w, "win.fullscreen", None)).is_some()
 }
 
 /// The session window `widget` is in, if any.
@@ -261,14 +101,6 @@ const WINDOW_NAME: &str = "rustytsc-session";
 
 fn title(name: &str) -> String {
     format!("{name} - rustytsc")
-}
-
-fn toggle_fullscreen(w: &adw::ApplicationWindow) {
-    if w.is_fullscreen() {
-        w.unfullscreen();
-    } else {
-        w.fullscreen();
-    }
 }
 
 fn add_action(win: &adw::ApplicationWindow, name: &str, f: impl Fn() + 'static) {

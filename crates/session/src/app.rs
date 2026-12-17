@@ -1086,6 +1086,10 @@ impl App {
         if !self.win.as_ref().is_some_and(|w| w.fullscreen) {
             return;
         }
+        // Full screen for the app: back into its window (it sends Attach).
+        if self.host_want_attach() {
+            return;
+        }
         if self.overlay.is_some() {
             self.toggle_overlay();
         }
