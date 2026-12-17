@@ -139,11 +139,33 @@ impl Launcher {
         self.dialogs.borrow_mut().push(d);
     }
 
-    /// Where a session's questions go: over its dialog when that shows, else over any
-    /// dialog showing.
+    /// Where questions and errors go: over dialog `of` when that shows, else over any
+    /// dialog showing, else over the manager.
     fn parent(&self, of: Option<&Weak<Dialog>>) -> Option<gtk::Window> {
         let own = of.and_then(Weak::upgrade).map(|d| d.window()).filter(|w| w.is_visible());
-        own.or_else(|| self.dialogs.borrow().iter().map(|d| d.window()).find(|w| w.is_visible()))
+        own.or_else(|| self.dialogs.borrow().iter().map(|d| d.window()).find(|w| w.is_visible())).or_else(|| self.manager_window())
+    }
+
+    /// The manager's window, while it shows.
+    fn manager_window(&self) -> Option<gtk::Window> {
+        self.manager.borrow().as_ref().map(|m| m.window()).filter(|w| w.is_visible())
+    }
+
+    /// Where session `id`'s questions go: over the window showing it (a window of ours,
+    /// or the manager for a tab), else over the dialog it came from, else, for a
+    /// connection of the directory, over the manager, else as [`parent`](Self::parent).
+    fn session_parent(&self, id: u32) -> Option<gtk::Window> {
+        let shown = self.views.borrow().get(&id).and_then(|(v, _)| v.widget().root()).and_then(|r| r.downcast::<gtk::Window>().ok()).filter(|w| w.is_visible());
+        if shown.is_some() {
+            return shown;
+        }
+        let (of, from_directory) = {
+            let sessions = self.sessions.borrow();
+            let r = sessions.get(&id);
+            (r.and_then(|r| r.dialog.clone()), r.is_some_and(|r| r.node.is_some()))
+        };
+        let own = of.as_ref().and_then(Weak::upgrade).map(|d| d.window()).filter(|w| w.is_visible());
+        own.or_else(|| from_directory.then(|| self.manager_window()).flatten()).or_else(|| self.parent(of.as_ref()))
     }
 
     /// Start a session (from `dialog`, if it came from one). `host` names its log; `temp`
@@ -824,12 +846,7 @@ impl Launcher {
                 prompts::consent(q, &heading, &summary, &host, &requested, &preset, remember, reply)
             }
         };
-        let parent = {
-            let sessions = self.sessions.borrow();
-            let of = sessions.get(&id).and_then(|r| r.dialog.clone());
-            drop(sessions);
-            self.parent(of.as_ref())
-        };
+        let parent = self.session_parent(id);
         prompts::present(&dialog, parent.as_ref());
         // Only open dialogs are kept, to be closed if the session ends first: one closed
         // already must not be closed again (libadwaita 1.5 then calls gtk_window_close on
@@ -853,6 +870,9 @@ impl Launcher {
     }
 
     fn on_exit(&self, id: u32, status: i32) {
+        // Taken while it is still known: a failure shows where its questions would.
+        // Not over its own window, which goes with it.
+        let over = self.session_parent(id).filter(|w| !crate::session_window::is_session_window(w));
         self.views.borrow_mut().remove(&id);
         let Some(r) = self.sessions.borrow_mut().remove(&id) else { return };
         self.notify_manager();
@@ -881,7 +901,7 @@ impl Launcher {
         // A failure before connecting goes back to the dialog it came from.
         let back = r.dialog.as_ref().filter(|_| !r.connected);
         match message {
-            Some(m) => self.show_error(&m, r.log.clone(), back),
+            Some(m) => self.show_error_over(&m, r.log.clone(), back, over),
             // Declined, or ended before connecting: back to the dialog.
             None => match back.and_then(Weak::upgrade) {
                 Some(d) => d.window().present(),
@@ -892,6 +912,11 @@ impl Launcher {
 
     /// Show an error; with `back_to`, over that dialog, shown again.
     pub fn show_error(&self, message: &str, log: Option<PathBuf>, back_to: Option<&Weak<Dialog>>) {
+        self.show_error_over(message, log, back_to, None);
+    }
+
+    /// As [`show_error`](Self::show_error); without `back_to`, over `over` if it shows.
+    fn show_error_over(&self, message: &str, log: Option<PathBuf>, back_to: Option<&Weak<Dialog>>, over: Option<gtk::Window>) {
         let back = back_to.and_then(Weak::upgrade);
         if let Some(d) = &back {
             d.window().present();
@@ -905,7 +930,7 @@ impl Launcher {
                 glib::idle_add_local_once(move || l.tidy());
             }
         });
-        let parent = back.map(|d| d.window()).or_else(|| self.parent(None));
+        let parent = back.map(|d| d.window()).or_else(|| over.filter(|w| w.is_visible())).or_else(|| self.parent(None));
         prompts::present(&d, parent.as_ref());
     }
 

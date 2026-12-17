@@ -1,6 +1,6 @@
 # Live test groups
 
-The full live test in run order: 59 groups, one connection each. Each group is named after what it tests. Only the cases that need you are listed. The other 44 are **automatic**: the runner decides them from the session log, asks no verdict, and closes the session itself when one is a group's last. Each group's setup is in [`tests/live/cases.toml`](../tests/live/cases.toml), and [LIVE-TESTS.md](LIVE-TESTS.md) has the design and the catalogue by area. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
+The full live test in run order: 60 groups, one connection each. Each group is named after what it tests. Only the cases that need you are listed. The other 44 are **automatic**: the runner decides them from the session log, asks no verdict, and closes the session itself when one is a group's last. Each group's setup is in [`tests/live/cases.toml`](../tests/live/cases.toml), and [LIVE-TESTS.md](LIVE-TESTS.md) has the design and the catalogue by area. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
 
 ## How a group runs
 - The runner prints `=== Group N/47: <name> ... ===` and connects once. The session's own output goes to its log, not the terminal; only the certificate question and sign-in prompts show there.
@@ -267,4 +267,8 @@ Setup: `rustytsc --manager` with the case's file imported with the clipboard all
 ## 59. `classic-drawing`: classic drawing, without the graphics pipeline
 Setup: 1600×900 window, `--set=rustytsc graphics pipeline:i:0`. Automatic: no `graphics: GPU pipeline` and no `decompress_planar failed` in the log.
 1. **D9** Start menu, Notepad, a folder; type, scroll, drag a window. Resize the window, wait for the remote desktop to follow, use it again. ✔ Drawn correctly before and after the resize.
+
+## 60. `questions`: questions over the window showing the connection
+Setup: `rustytsc --manager` with the case's file (always ask for credentials) imported into a throwaway directory (`XDG_DATA_HOME=local/livetest/directory-data`).
+1. **U18** Double-click U18: the credentials dialog (and the certificate one, if it comes) shows inside the manager, over the tab; sign in. Close the tab. Right-click › Connect in Own Window: the credentials dialog shows inside the new window; Cancel: the window closes, no error. Connect in Own Window again, sign in, close the window and the manager. ✔ Each question inside the window showing its connection; Cancel ends it quietly.
 

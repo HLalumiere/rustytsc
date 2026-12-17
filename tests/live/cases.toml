@@ -1391,3 +1391,19 @@ steps = "Use the desktop: open the Start menu, Notepad and a folder; type, scrol
 pass = "Everything is drawn correctly before and after the resize: no garbage, no missing or stale regions (classic bitmaps, planar among them, whose decoder now grows with the pictures)."
 forbid_log = ["graphics: GPU pipeline", "decompress_planar failed"]
 
+
+[[case]]
+id = "U18"
+area = "launcher"
+title = "Questions over the window showing the connection"
+group = "questions"
+requires = ["launcher"]
+launcher = true
+no_connect = true
+rdp = { "prompt for credentials" = "i:1" }
+before = ["--import={file}"]
+args = ["--manager"]
+env = { XDG_DATA_HOME = "local/livetest/directory-data" }
+steps = "The runner imports this case's file (always ask for credentials) into the throwaway directory and starts rustytsc --manager. Double-click U18: its tab opens, and the credentials dialog (and the certificate dialog, if it comes first) shows inside the manager window, over the tab, not as a window of its own. Type your password: the desktop shows in the tab. Close the tab with the ✕ at the end of its buttons. Right-click U18 › Connect in Own Window: a window like the manager's opens, and the credentials dialog shows inside it. Click Cancel: the window closes and nothing else opens (no error). Right-click U18 › Connect in Own Window again, type your password: the desktop shows in the window. Close the window, then the manager."
+pass = "Each question shows inside the window that shows its connection: the manager for a tab, the session's window for a window of its own; Cancel ends that connection quietly."
+require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: asks for credentials", "session 1: connected"]
