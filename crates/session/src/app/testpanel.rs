@@ -159,8 +159,8 @@ impl App {
                 let clean = |s: &str| crate::prompt::clean(s, false);
                 self.test.content = Some(Content {
                     heading: clean(&heading),
-                    steps: clean(&steps),
-                    pass: clean(&pass),
+                    steps: crate::prompt::clean(&steps, true),
+                    pass: crate::prompt::clean(&pass, true),
                     button: clean(&button),
                     checks: None,
                     waiting: false,

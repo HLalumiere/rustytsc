@@ -917,13 +917,13 @@ fn run_group(ctx: &Ctx, unit: &cases::Unit, todo: &[(usize, &Case)], done: &mut 
         let (n, case) = todo[i];
         let last = i + 1 == todo.len();
         let panel = !case.auto && !case.terminal && !case.no_connect;
-        if case.auto {
-            say(&format!("[{n}/{}] {} — {} ({}): automatic", ctx.total, case.id, case.title, case.area));
-            if !case.steps.trim().is_empty() {
-                say(&format!("  Do:   {}", case.steps.trim()));
-            }
-        } else {
-            say(&format!("[{n}/{}] {} — {} ({})\n  Do:   {}\n  Pass: {}", ctx.total, case.id, case.title, case.area, case.steps.trim(), case.pass.trim()));
+        let auto = if case.auto { ": automatic" } else { "" };
+        say(&format!("[{n}/{}] {} — {} ({}){auto}", ctx.total, case.id, case.title, case.area));
+        if !case.steps.is_empty() {
+            say(&bullets("Steps", &case.steps));
+        }
+        say(&bullets("Check", &case.pass));
+        if !case.auto {
             if panel {
                 say(if last && unit.shared {
                     "  (In the session's panel: click the button when done, then the verdict. Last case: the runner closes the session.)"
@@ -945,25 +945,16 @@ fn run_group(ctx: &Ctx, unit: &cases::Unit, todo: &[(usize, &Case)], done: &mut 
             launched = true;
         }
         let r = running.as_mut().expect("launched");
-        if panel {
-            let button = if case.max_cpu.is_some() { "Sample CPU (15 s)" } else { "Done" };
+        if panel || case.auto {
+            let button = if case.auto { "" } else if case.max_cpu.is_some() { "Sample CPU (15 s)" } else { "Done" };
+            let steps = if case.steps.is_empty() { "Nothing to do: the runner checks the log.".into() } else { case.steps.join("\n") };
             r.tell(&ToSession::Case {
                 id: case.id.clone(),
-                title: case.title.clone(),
-                steps: case.steps.trim().into(),
-                pass: case.pass.trim().into(),
+                title: if case.auto { format!("{} (automatic)", case.title) } else { case.title.clone() },
+                steps,
+                pass: case.pass.join("\n"),
                 progress: format!("{n}/{}", ctx.total),
                 button: button.into(),
-            });
-        } else if case.auto {
-            let steps = if case.steps.trim().is_empty() { "Nothing to do: the runner checks the log." } else { case.steps.trim() };
-            r.tell(&ToSession::Case {
-                id: case.id.clone(),
-                title: format!("{} (automatic)", case.title),
-                steps: steps.into(),
-                pass: case.pass.trim().into(),
-                progress: format!("{n}/{}", ctx.total),
-                button: String::new(),
             });
         } else {
             r.tell(&ToSession::Hide);
@@ -1039,7 +1030,7 @@ fn run_group(ctx: &Ctx, unit: &cases::Unit, todo: &[(usize, &Case)], done: &mut 
         let verdict = if case.auto {
             if checks.iter().all(|c| c.ok) { 'p' } else { 'f' }
         } else {
-            say(&format!("  Pass criteria: {}", case.pass.trim()));
+            say(&bullets("Check", &case.pass));
             let mut from_panel = None;
             let mut clicked = false;
             if panel && alive {
@@ -1180,8 +1171,24 @@ fn when(stamp: &str) -> String {
     }
 }
 
+/// `label:` and one indented bullet per line, for the terminal.
+fn bullets(label: &str, lines: &[String]) -> String {
+    let mut out = format!("  {label}:");
+    for line in lines {
+        out.push_str("\n    • ");
+        out.push_str(line);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn steps_print_as_bullets() {
+        let lines = ["Click Connect.".to_string(), "Answer y.".to_string()];
+        assert_eq!(super::bullets("Steps", &lines), "  Steps:\n    • Click Connect.\n    • Answer y.");
+    }
+
     #[test]
     fn stamps_read_as_local_times() {
         assert_eq!(super::when("2026-11-30_1125"), "2026-11-30 11:25");

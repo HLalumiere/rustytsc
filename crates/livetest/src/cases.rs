@@ -128,8 +128,11 @@ pub struct Case {
     /// then a drive added outside the signature).
     #[serde(default)]
     pub sign: Option<String>,
-    pub steps: String,
-    pub pass: String,
+    /// What to do, one short line each (none: nothing, the runner checks the log).
+    #[serde(default)]
+    pub steps: Vec<String>,
+    /// What passes, one short line each.
+    pub pass: Vec<String>,
     /// Decided by the automatic checks alone: no verdict is asked, and the case isn't in
     /// the group guide. The runner waits for its `require_log` lines (up to 2 minutes),
     /// then judges; as a group's last case it closes the session itself.
@@ -404,6 +407,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Steps and checks stay readable: short lines, at least one check. A line starting
+    /// `$ ` is a command to copy, as long as it needs.
+    #[test]
+    fn steps_and_checks_are_short_lines() {
+        for case in &catalogue().cases {
+            assert!(!case.pass.is_empty(), "{}: no check", case.id);
+            for line in case.steps.iter().chain(&case.pass) {
+                assert!(!line.trim().is_empty(), "{}: an empty line", case.id);
+                assert!(line.starts_with("$ ") || line.chars().count() <= 100, "{}: over 100 characters: {line}", case.id);
+            }
+            assert!(case.steps.len() <= 16 && case.pass.len() <= 16, "{}: over 16 lines", case.id);
+        }
+    }
+
     #[test]
     fn placeholders_fill_in() {
         let t = Target { host: "h:1".into(), gateway: None, monitors: vec![2, 0, 1], usb_device: None, signer: None };
@@ -412,7 +429,7 @@ mod tests {
 
     #[test]
     fn bad_catalogues_are_rejected() {
-        let one = "[[case]]\nid=\"X\"\narea=\"a\"\ntitle=\"t\"\ngroup=\"g\"\nsteps=\"s\"\npass=\"p\"\n";
+        let one = "[[case]]\nid=\"X\"\narea=\"a\"\ntitle=\"t\"\ngroup=\"g\"\nsteps=[\"s\"]\npass=[\"p\"]\n";
         assert!(Catalogue::parse(one).is_ok());
         assert!(Catalogue::parse(&format!("{one}{one}")).is_err(), "duplicate ids");
         assert!(Catalogue::parse(&one.replace("group=\"g\"\n", "")).is_err(), "a lone case without a group");
@@ -432,7 +449,7 @@ mod tests {
 
     #[test]
     fn sessions_share_their_setup_and_run_in_order() {
-        let case = |id: &str| format!("[[case]]\nid=\"{id}\"\narea=\"a\"\ntitle=\"t\"\nsteps=\"s\"\npass=\"p\"\n");
+        let case = |id: &str| format!("[[case]]\nid=\"{id}\"\narea=\"a\"\ntitle=\"t\"\nsteps=[\"s\"]\npass=[\"p\"]\n");
         let alone = case("Y").replace("steps", "group=\"why\"\nsteps");
         let text = format!("[[session]]\nid=\"s\"\ntitle=\"t\"\ncases=[\"Z\",\"X\"]\nargs=[\"/w:1\"]\nallow_errors=[\"e\"]\n{}{alone}{}", case("X"), case("Z"));
         let c = Catalogue::parse(&text).unwrap();

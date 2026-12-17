@@ -288,6 +288,7 @@ impl PanelButton {
 pub struct PanelLook<'a> {
     /// "F1 · Text both ways · 11/64".
     pub heading: &'a str,
+    /// What to do and what passes, one line each (shown as bullets).
     pub steps: &'a str,
     pub pass: &'a str,
     /// The case's own button label; shown until the checks come.
@@ -319,13 +320,17 @@ pub fn test_panel(look: &PanelLook<'_>, scale: f64) -> Option<(Image, Vec<PanelR
     let inner = lw - 2.0 * PANEL_PAD;
     let heading_font = pango::FontDescription::from_string("Sans Bold 11");
     let body_font = pango::FontDescription::from_string("Sans 10");
+    let label_font = pango::FontDescription::from_string("Sans Bold 9");
     let small_font = pango::FontDescription::from_string("Sans 8.5");
+    let bullets = |text: &str| text.lines().map(|l| format!("•  {l}")).collect::<Vec<_>>().join("\n");
     // Text, font, colour and the gap after it.
     type Block<'f> = (String, &'f pango::FontDescription, (f64, f64, f64), f64);
     let mut blocks: Vec<Block> = vec![
         (look.heading.to_string(), &heading_font, (1.0, 1.0, 1.0), 8.0),
-        (format!("Do:  {}", look.steps), &body_font, (0.92, 0.94, 0.96), 6.0),
-        (format!("Pass:  {}", look.pass), &body_font, (0.75, 0.82, 0.90), 8.0),
+        ("Steps".into(), &label_font, (0.92, 0.94, 0.96), 2.0),
+        (bullets(look.steps), &body_font, (0.92, 0.94, 0.96), 8.0),
+        ("Check".into(), &label_font, (0.75, 0.82, 0.90), 2.0),
+        (bullets(look.pass), &body_font, (0.75, 0.82, 0.90), 8.0),
     ];
     if let Some(checks) = look.checks {
         for (ok, text) in checks {
@@ -350,15 +355,28 @@ pub fn test_panel(look: &PanelLook<'_>, scale: f64) -> Option<(Image, Vec<PanelR
     // Measure on a scratch surface.
     let probe = cairo::ImageSurface::create(cairo::Format::ARgb32, 1, 1).ok()?;
     let pcr = cairo::Context::new(&probe).ok()?;
-    let measure = |text: &str, font: &pango::FontDescription, width: Option<f64>| -> Option<(f64, f64)> {
+    // A bullet's wrapped lines start under its text, past the "•  ".
+    let hang = {
         let l = crisp_layout(&pcr)?;
+        l.set_font_description(Some(&body_font));
+        l.set_text("•  ");
+        l.pixel_size().0 * pango::SCALE
+    };
+    let layout = |cr: &cairo::Context, text: &str, font: &pango::FontDescription, width: Option<f64>| -> Option<pango::Layout> {
+        let l = crisp_layout(cr)?;
         l.set_font_description(Some(font));
         if let Some(w) = width {
             l.set_width((w * pango::SCALE as f64) as i32);
             l.set_wrap(pango::WrapMode::WordChar);
         }
+        if text.starts_with('•') {
+            l.set_indent(-hang);
+        }
         l.set_text(text);
-        let (w, h) = l.pixel_size();
+        Some(l)
+    };
+    let measure = |text: &str, font: &pango::FontDescription, width: Option<f64>| -> Option<(f64, f64)> {
+        let (w, h) = layout(&pcr, text, font, width)?.pixel_size();
         Some((w as f64, h as f64))
     };
     let mut height = PANEL_PAD;
@@ -392,11 +410,7 @@ pub fn test_panel(look: &PanelLook<'_>, scale: f64) -> Option<(Image, Vec<PanelR
         cr.fill().ok()?;
         let mut y = PANEL_PAD;
         for (text, font, (r, g, b), gap) in &blocks {
-            let l = crisp_layout(&cr)?;
-            l.set_font_description(Some(font));
-            l.set_width((inner * pango::SCALE as f64) as i32);
-            l.set_wrap(pango::WrapMode::WordChar);
-            l.set_text(text);
+            let l = layout(&cr, text, font, Some(inner))?;
             cr.move_to(PANEL_PAD, y);
             cr.set_source_rgb(*r, *g, *b);
             pangocairo::functions::show_layout(&cr, &l);
@@ -517,7 +531,7 @@ mod tests {
     fn test_panel_lays_out_buttons() {
         let mut look = PanelLook {
             heading: "F1 · Text both ways · 11/64",
-            steps: "Copy local text with accents and an emoji into remote Notepad, then remote text into a local editor.",
+            steps: "Copy local text with accents and an emoji into remote Notepad.\nCopy remote text into a local editor.",
             pass: "Both arrive exactly.",
             button: "Done",
             checks: None,

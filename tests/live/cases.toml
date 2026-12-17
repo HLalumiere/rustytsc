@@ -1,5 +1,10 @@
 # rustytsc live test catalogue (docs/LIVE-TESTS.md). One [[case]] per test.
 #
+# `steps` (what to do) and `pass` (what to check) are lists of short lines, shown as bullets
+# in the terminal and the test panel: one action or one result per line, 100 characters at
+# most; a command to copy starts with `$ ` and may be longer. An automatic case may have no
+# steps.
+#
 # Every file starts with `full address` (the host the runner asked for) and, when one was
 # entered, the gateway; `rdp` adds keys ("name" = "type:value"), `raw` adds lines as they
 # are. Values may use {host}, {gateway}, {monitors} and {monitors_subset}.
@@ -111,8 +116,15 @@ id = "A1"
 area = "connection"
 title = "Basic connection"
 requires = ["gpu"]
-steps = "Answer 'a' (always) at the certificate question. Look at the desktop."
-pass = "The desktop shows; the title is \"<host> - Remote Desktop Connection\"; no connection bar in a window."
+steps = [
+    "Answer a (always) at the certificate question.",
+    "Look at the desktop.",
+]
+pass = [
+    "The remote desktop shows.",
+    "The title is \"<host> - Remote Desktop Connection\".",
+    "No connection bar (it's a window).",
+]
 require_log = ["rendering with EGL/GLES", "graphics: GPU pipeline"]
 
 [[case]]
@@ -124,8 +136,13 @@ args = ["/w:1600", "/h:900"]
 credentials = "wrong-first"
 require_log = ["signed in to the remote computer"]
 auto = true
-steps = "At the second prompt (the runner sent a wrong password first), type your username and password."
-pass = "A second prompt appears saying the credentials weren't accepted, then the session connects."
+steps = [
+    "At the second prompt, type your username and password (the runner sent a wrong one first).",
+]
+pass = [
+    "A second prompt says the credentials weren't accepted.",
+    "Then it connects.",
+]
 allow_errors = ["LOGON_FAILURE", "logon", "ERRCONNECT_LOGON_FAILURE", "nla_recv", "transport", "CONNECTION_STATE_NLA"]
 
 [[case]]
@@ -133,8 +150,9 @@ id = "A4"
 area = "connection"
 title = "/v: overrides the file's address"
 auto = true
-steps = ""
-pass = "It connects to the host you typed, not unreachable.invalid."
+pass = [
+    "It connects to the host you typed, not unreachable.invalid.",
+]
 require_log = ["connecting to", "signed in to the remote computer"]
 
 [[case]]
@@ -144,8 +162,9 @@ title = "/admin (console session)"
 group = "admin-console"
 args = ["/admin", "/w:1600", "/h:900"]
 auto = true
-steps = ""
-pass = "It connects to the console/admin session, or the server refuses with a clear reason."
+pass = [
+    "It connects to the console session, or the server refuses with a clear reason.",
+]
 exit = "any"
 
 [[case]]
@@ -155,8 +174,10 @@ title = "/restrictedAdmin"
 group = "restricted-admin"
 args = ["/restrictedAdmin", "/w:1600", "/h:900"]
 auto = true
-steps = ""
-pass = "It connects, or fails with the server's reason (host policy); no crash."
+pass = [
+    "It connects, or fails with the server's reason (host policy).",
+    "No crash.",
+]
 exit = "any"
 allow_errors = ["RESTRICTED", "restricted", "ERRCONNECT", "nla"]
 
@@ -167,8 +188,10 @@ title = "/remoteGuard"
 group = "remote-guard"
 args = ["/remoteGuard", "/w:1600", "/h:900"]
 auto = true
-steps = ""
-pass = "It connects, or fails with the server's reason (host policy); no crash."
+pass = [
+    "It connects, or fails with the server's reason (host policy).",
+    "No crash.",
+]
 exit = "any"
 # Remote Guard needs a Kerberos ticket; without one the refusal logs a varying set of
 # ERROR lines (SSPI, NLA, transport). Refusing is a pass here, so any ERROR line is
@@ -181,8 +204,10 @@ area = "connection"
 title = "Untrusted file: redirections off"
 forbid_log = ["registered [    drive]"]
 auto = true
-steps = ""
-pass = "The trust summary lists the redirections and says they are off; no drive is registered."
+pass = [
+    "The trust summary lists the redirections and says they're off.",
+    "No drive is registered.",
+]
 require_log = ["Requests access to:", "redirections from this file are off", "signed in to the remote computer"]
 
 [[case]]
@@ -191,8 +216,10 @@ area = "connection"
 title = "--allow keeps only what it names"
 forbid_log = ["registered [  printer]"]
 auto = true
-steps = ""
-pass = "--allow named clipboard, drives and microphone; no printer is registered."
+pass = [
+    "--allow named clipboard, drives and microphone.",
+    "No printer is registered.",
+]
 require_log = ["allowed from this file", "signed in to the remote computer"]
 
 [[case]]
@@ -202,8 +229,13 @@ title = "--trust-file applies the file as written"
 group = "trust-file"
 rdp = { "redirectclipboard" = "i:1" }
 args = ["--trust-file", "/w:1600", "/h:900"]
-steps = "Copy text both ways."
-pass = "The clipboard works without --allow; no 'redirections are off' message."
+steps = [
+    "Copy text both ways.",
+]
+pass = [
+    "The clipboard works without --allow.",
+    "No 'redirections are off' message.",
+]
 forbid_log = ["redirections from this file are off"]
 
 [[case]]
@@ -215,24 +247,34 @@ args = ["/w:1600", "/h:900"]
 requires = ["gateway"]
 require_log = ["signed in to the remote computer"]
 auto = true
-steps = ""
-pass = "It connects through the gateway you entered."
+pass = [
+    "It connects through the gateway you entered.",
+]
 
 [[case]]
 id = "A13"
 area = "connection"
 title = "Disconnect from the connection bar"
 terminal = true
-steps = "Hover the top edge to show the bar and click its × (close)."
-pass = "The client exits at once, no error."
+steps = [
+    "Hover the top edge to show the connection bar.",
+    "Click its × (close).",
+]
+pass = [
+    "The client exits at once, with no error.",
+]
 
 [[case]]
 id = "A14"
 area = "connection"
 title = "The server ends the session"
 terminal = true
-steps = "On the remote, Start → your account → Sign out."
-pass = "The client exits, saying the remote session was logged off."
+steps = [
+    "On the remote: Start › your account › Sign out.",
+]
+pass = [
+    "The client exits, saying the remote session was logged off.",
+]
 require_log = ["The remote session was logged off."]
 exit = "any"
 
@@ -244,74 +286,134 @@ area = "display"
 title = "Size from the file"
 require_log = ["(1280x720)", "signed in to the remote computer"]
 auto = true
-steps = ""
-pass = "The session asks for the file's 1280×720 desktop."
+pass = [
+    "The session asks for the file's 1280×720 desktop.",
+]
 
 [[case]]
 id = "B2"
 area = "display"
 title = "Dynamic resolution follows the window"
-steps = "Resize the window by dragging an edge; maximize; restore."
-pass = "Each time the remote desktop takes the window's size within about a second (no lasting stretching)."
+steps = [
+    "Resize the window by dragging an edge.",
+    "Maximize, then restore.",
+]
+pass = [
+    "Each time, the remote desktop takes the window's size within about a second.",
+    "No lasting stretching.",
+]
 
 [[case]]
 id = "B3"
 area = "display"
 title = "Smart sizing scales the desktop"
-steps = "Resize the window to about half, then larger."
-pass = "The desktop scales smoothly (text readable, not blocky); the remote size stays the same."
+steps = [
+    "Resize the window to about half, then larger.",
+]
+pass = [
+    "The desktop scales smoothly; text stays readable, not blocky.",
+    "The remote size stays the same.",
+]
 
 [[case]]
 id = "B4"
 area = "display"
 title = "Fullscreen and back"
-steps = "Ctrl+Alt+Enter to a window, move it by its title bar, Ctrl+Alt+Enter again."
-pass = "Window with a reachable title bar, then fullscreen again; the desktop never goes black."
+steps = [
+    "Ctrl+Alt+Enter: to a window.",
+    "Move it by its title bar.",
+    "Ctrl+Alt+Enter again.",
+]
+pass = [
+    "The window's title bar is reachable.",
+    "Full screen comes back.",
+    "The desktop never goes black.",
+]
 
 [[case]]
 id = "B5"
 area = "display"
 title = "Connection bar"
-steps = "Wait 2 s; hover the top edge; drag the bar sideways; try pin (then unpin), minimize and restore."
-pass = "It hides after about 1.5 s with a slide, comes back on hover, drags sideways, every button works, it shows 'user @ host'."
+steps = [
+    "Wait 2 s.",
+    "Hover the top edge.",
+    "Drag the bar sideways.",
+    "Pin, then unpin; minimize, then restore.",
+]
+pass = [
+    "The bar slides away after about 1.5 s and comes back on hover.",
+    "It drags sideways and shows 'user @ host'.",
+    "Every button works.",
+]
 
 [[case]]
 id = "B6"
 area = "display"
 title = "No connection bar when the file says so"
 terminal = true
-steps = "Hover the top edge; leave with Ctrl+Alt+Enter and close the window."
-pass = "No bar appears in fullscreen."
+steps = [
+    "Hover the top edge.",
+    "Ctrl+Alt+Enter, then close the window.",
+]
+pass = [
+    "No connection bar appears in full screen.",
+]
 
 [[case]]
 id = "B7"
 area = "display"
 title = "Statistics overlay"
-steps = "Ctrl+Alt+F12; move a window around on the remote; Ctrl+Alt+F12 again."
-pass = "Every line is filled (renderer, codec, decode, frames, updates, bitrate, network, desktop, window) and updates; it hides again."
+steps = [
+    "Ctrl+Alt+F12.",
+    "Move a window around on the remote.",
+    "Ctrl+Alt+F12 again.",
+]
+pass = [
+    "Every line is filled: renderer, codec, decode, frames, bitrate, network, sizes.",
+    "The figures update.",
+    "The second Ctrl+Alt+F12 hides it.",
+]
 
 [[case]]
 id = "B8"
 area = "display"
 title = "Window decorations"
-steps = "Move the window, resize from edges and corners, use minimize, maximize and the window menu; restore it to its normal size."
-pass = "All work; the title is right."
+steps = [
+    "Move the window; resize it from edges and corners.",
+    "Use minimize, maximize and the window menu.",
+    "Restore it to its normal size.",
+]
+pass = [
+    "All of them work.",
+    "The title is right.",
+]
 
 [[case]]
 id = "B9"
 area = "display"
 title = "HiDPI / fractional scale"
 requires = ["fractional-scale"]
-steps = "On the fractionally scaled monitor: windowed, then Ctrl+Alt+Enter."
-pass = "Sharp 1:1 pixels, right size, the remote's scale factor matches the monitor."
+steps = [
+    "On the fractionally scaled monitor, look at the window.",
+    "Ctrl+Alt+Enter.",
+]
+pass = [
+    "Sharp 1:1 pixels at the right size, in both.",
+    "The remote's scale factor matches the monitor's.",
+]
 
 [[case]]
 id = "B10"
 area = "display"
 title = "The application's icon"
 requires = ["desktop-entry"]
-steps = "Look at the session's entry in the taskbar and in the window switcher (on WSLg, Windows' taskbar and Alt+Tab)."
-pass = "It shows rustytsc's icon (a monitor with an orange badge of two arrows), not a generic one (on WSLg, the Linux penguin)."
+steps = [
+    "Look at the session in the taskbar and the window switcher (WSLg: Windows' taskbar, Alt+Tab).",
+]
+pass = [
+    "rustytsc's icon: a monitor with an orange badge of two arrows.",
+    "Not a generic icon (on WSLg, the Linux penguin).",
+]
 
 # --- C. Multi-monitor (the monitors you chose) ------------------------------------------
 
@@ -324,8 +426,12 @@ no_connect = true
 credentials = "none"
 args = ["/l"]
 terminal = true
-steps = "Compare the printed list with your screens (no session opens)."
-pass = "Ids, sizes, positions and scales match your setup."
+steps = [
+    "Compare the printed list with your screens (no session opens).",
+]
+pass = [
+    "Ids, sizes, positions and scales match your setup.",
+]
 require_log = ["0:"]
 
 [[case]]
@@ -333,8 +439,13 @@ id = "C2"
 area = "multimon"
 title = "Multi-monitor fullscreen"
 requires = ["monitors2"]
-steps = "Drag a remote window from one monitor to another."
-pass = "One fullscreen window per chosen monitor, a remote taskbar on each, the drag is seamless."
+steps = [
+    "Drag a remote window from one monitor to another.",
+]
+pass = [
+    "One full-screen window per chosen monitor, each with a remote taskbar.",
+    "The drag is seamless.",
+]
 require_log = ["multi-monitor across"]
 
 [[case]]
@@ -345,8 +456,9 @@ group = "monitor-subset"
 rdp = { "use multimon" = "i:1", "selectedmonitors" = "s:{monitors_subset}", "screen mode id" = "i:2" }
 requires = ["monitors3"]
 auto = true
-steps = ""
-pass = "Only the first two chosen monitors are used."
+pass = [
+    "Only the first two chosen monitors are used.",
+]
 require_log = ["multi-monitor across 2 monitors", "signed in to the remote computer"]
 
 [[case]]
@@ -357,8 +469,9 @@ group = "span-monitors"
 rdp = { "span monitors" = "i:1", "selectedmonitors" = "s:{monitors}", "screen mode id" = "i:2" }
 requires = ["monitors2"]
 auto = true
-steps = ""
-pass = "One remote monitor spans the chosen ones."
+pass = [
+    "One remote monitor spans the chosen ones.",
+]
 require_log = ["spanning across", "signed in to the remote computer"]
 
 [[case]]
@@ -366,16 +479,30 @@ id = "C5"
 area = "multimon"
 title = "Windowed multi-monitor"
 requires = ["monitors2"]
-steps = "Ctrl+Alt+Enter; Ctrl+Alt+PgDn and PgUp; Ctrl+Alt+Enter again."
-pass = "The window shows one remote monitor, PgUp/PgDn switch it and the title says which; fullscreen restores all."
+steps = [
+    "Ctrl+Alt+Enter.",
+    "Ctrl+Alt+PgDn, then PgUp.",
+    "Ctrl+Alt+Enter again.",
+]
+pass = [
+    "The window shows one remote monitor; PgDn and PgUp switch it.",
+    "The title says which monitor.",
+    "Full screen brings all of them back.",
+]
 
 [[case]]
 id = "C6"
 area = "multimon"
 title = "Monitor hotplug"
 requires = ["monitors2"]
-steps = "In your display settings, disconnect one of the chosen monitors, then bring it back."
-pass = "The session drops to the remaining monitors and comes back; the remote desktop resizes each time."
+steps = [
+    "In your display settings, disconnect one chosen monitor.",
+    "Bring it back.",
+]
+pass = [
+    "The session drops to the remaining monitors, then comes back.",
+    "The remote desktop resizes each time.",
+]
 require_log = ["monitors changed:"]
 
 # --- D. Graphics and video -----------------------------------------------------------
@@ -385,8 +512,13 @@ id = "D1"
 area = "graphics"
 title = "Desktop drawing"
 requires = ["gpu"]
-steps = "Use the desktop: Start menu, right-click menus, tooltips, drag windows, scroll a long page, type."
-pass = "Everything draws correctly: no garbage, black or stale areas."
+steps = [
+    "Use the Start menu, right-click menus and tooltips.",
+    "Drag windows, scroll a long page, type.",
+]
+pass = [
+    "Everything draws correctly: no garbage, black or stale areas.",
+]
 require_log = ["graphics: GPU pipeline"]
 
 [[case]]
@@ -394,8 +526,15 @@ id = "D2"
 area = "graphics"
 title = "AVC444 video, GPU decoding"
 requires = ["gpu", "gpu-decode"]
-steps = "Play a YouTube video fullscreen on the remote for 30 s; open the overlay."
-pass = "Smooth, right colours; Codec is H.264 AVC444v2 (needs the host's AVC444 policy), Decode is on the GPU."
+steps = [
+    "Play a YouTube video full screen on the remote for 30 s.",
+    "Open the overlay (Ctrl+Alt+F12).",
+]
+pass = [
+    "Smooth, right colours.",
+    "Codec: H.264 AVC444v2 (needs the host's AVC444 policy).",
+    "Decode: GPU.",
+]
 forbid_log = ["decoding in software"]
 
 [[case]]
@@ -403,15 +542,26 @@ id = "D3"
 area = "graphics"
 title = "Software H.264 decoding"
 requires = ["gpu"]
-steps = "Play a video on the remote; look at the overlay (already open)."
-pass = "Same picture; Decode says software."
+steps = [
+    "Play a video on the remote; look at the overlay (already open).",
+]
+pass = [
+    "The same picture.",
+    "Decode: software.",
+]
 
 [[case]]
 id = "D4"
 area = "graphics"
 title = "shm fallback (no GPU)"
-steps = "Use the desktop and play the video; open the overlay."
-pass = "Everything still correct (FreeRDP's CPU drawing); Renderer says shm."
+steps = [
+    "Use the desktop and play the video.",
+    "Open the overlay.",
+]
+pass = [
+    "Everything still draws correctly.",
+    "Renderer: shm.",
+]
 forbid_log = ["graphics: GPU pipeline"]
 
 [[case]]
@@ -423,31 +573,52 @@ args = ["/w:1600", "/h:900"]
 build = "release"
 requires = ["gpu", "release-build"]
 max_cpu = 15.0
-steps = "Play the video fullscreen on the remote, then click Sample CPU in the panel (or press Enter in the runner); it samples 15 s."
-pass = "At most 15% of one core (11.5% on the development machine)."
+steps = [
+    "Play the video full screen on the remote.",
+    "Click Sample CPU in the panel (or Enter here): it samples 15 s.",
+]
+pass = [
+    "At most 15% of one core (11.5% on the development machine).",
+]
 
 [[case]]
 id = "D6"
 area = "graphics"
 title = "Frame pacing"
 requires = ["gpu"]
-steps = "With the video playing, open the overlay, minimize the window for 5 s, restore it."
-pass = "It catches up at once; the overlay's Frames counts stay near 0."
+steps = [
+    "With the video playing, open the overlay.",
+    "Minimize the window for 5 s, then restore it.",
+]
+pass = [
+    "It catches up at once.",
+    "The overlay's Frames counts stay near 0.",
+]
 
 [[case]]
 id = "D7"
 area = "graphics"
 title = "Hidden cursor over idle video"
-steps = "Play a YouTube video and keep still until its controls hide."
-pass = "The cursor disappears, no black square."
+steps = [
+    "Play a YouTube video; keep the mouse still until its controls hide.",
+]
+pass = [
+    "The cursor disappears.",
+    "No black square.",
+]
 
 [[case]]
 id = "D8"
 area = "graphics"
 title = "Zero-copy H.264 (issue #2)"
 requires = ["bare-metal", "not-built"]
-steps = "Play the video; open the overlay."
-pass = "Decode shows zero-copy; no copy back in the profile."
+steps = [
+    "Play the video; open the overlay.",
+]
+pass = [
+    "Decode: zero-copy.",
+    "No copy back in the profile.",
+]
 
 # --- E. Input ----------------------------------------------------------------------------
 
@@ -455,45 +626,81 @@ pass = "Decode shows zero-copy; no copy back in the profile."
 id = "E1"
 area = "input"
 title = "Keyboard"
-steps = "In remote Notepad: letters, digits, symbols, AltGr characters, dead keys (é, ü), arrows, Home/End, F-keys; click outside and back."
-pass = "The remote's keyboard layout gives the right characters; no key sticks after switching focus."
+steps = [
+    "In remote Notepad, type letters, digits, symbols and AltGr characters.",
+    "Type dead keys (é, ü); use arrows, Home, End, F-keys.",
+    "Click outside the window, then back in.",
+]
+pass = [
+    "The remote's layout gives the right characters.",
+    "No key sticks after the focus change.",
+]
 
 [[case]]
 id = "E2"
 area = "input"
 title = "Lock keys"
-steps = "Outside the window toggle Caps Lock and Num Lock, then click into the session and type."
-pass = "The remote's lock state matches yours."
+steps = [
+    "Outside the window, toggle Caps Lock and Num Lock.",
+    "Click into the session and type.",
+]
+pass = [
+    "The remote's lock state matches yours.",
+]
 
 [[case]]
 id = "E3"
 area = "input"
 title = "Mouse"
-steps = "Left, right, middle click; wheel up and down; horizontal wheel; back and forward buttons in Explorer."
-pass = "All work on the remote."
+steps = [
+    "Left, right and middle click.",
+    "Wheel up, down and sideways.",
+    "Back and forward buttons in Explorer.",
+]
+pass = [
+    "All of them work on the remote.",
+]
 
 [[case]]
 id = "E4"
 area = "input"
 title = "Shortcuts stay local (keyboardhook 0)"
-steps = "Press Alt+Tab."
-pass = "Alt+Tab switches local windows."
+steps = [
+    "Press Alt+Tab.",
+]
+pass = [
+    "Alt+Tab switches your local windows.",
+]
 
 [[case]]
 id = "E5"
 area = "input"
 title = "Shortcuts go to the remote (keyboardhook 1 and 2)"
 requires = ["shortcut-inhibit"]
-steps = "In fullscreen press Alt+Tab and the Windows key; Ctrl+Alt+Enter and try again in the window."
-pass = "Fullscreen: they reach the remote. Window: they stay local (mode 2)."
+steps = [
+    "In full screen, press Alt+Tab and the Windows key.",
+    "Ctrl+Alt+Enter; try them again in the window.",
+]
+pass = [
+    "Full screen: they reach the remote.",
+    "Window: they stay local (mode 2).",
+]
 
 [[case]]
 id = "E6"
 area = "input"
 title = "Relative mouse mode"
 requires = ["pointer-lock"]
-steps = "Pointer over the window: Ctrl+Alt+M, move the mouse, click, Ctrl+Alt+M."
-pass = "The pointer locks, the remote cursor moves by deltas, the local cursor hides; Ctrl+Alt+M releases it."
+steps = [
+    "Pointer over the window: Ctrl+Alt+M.",
+    "Move the mouse and click.",
+    "Ctrl+Alt+M again.",
+]
+pass = [
+    "The pointer locks and the local cursor hides.",
+    "The remote cursor moves by deltas.",
+    "The second Ctrl+Alt+M releases it.",
+]
 require_log = ["relative mouse on"]
 
 # --- F. Clipboard ------------------------------------------------------------------------
@@ -502,45 +709,79 @@ require_log = ["relative mouse on"]
 id = "F1"
 area = "clipboard"
 title = "Text both ways"
-steps = "Copy local text with accents and an emoji into remote Notepad, then remote text into a local editor."
-pass = "Both arrive exactly."
+steps = [
+    "Copy local text with accents and an emoji into remote Notepad.",
+    "Copy remote text into a local editor.",
+]
+pass = [
+    "Both arrive exactly.",
+]
 
 [[case]]
 id = "F2"
 area = "clipboard"
 title = "Large text"
-steps = "Copy about 1 MB of text each way."
-pass = "It arrives, or is refused cleanly at the size limit; nothing hangs."
+steps = [
+    "Copy about 1 MB of text each way.",
+]
+pass = [
+    "It arrives, or is refused cleanly at the size limit.",
+    "Nothing hangs.",
+]
 
 [[case]]
 id = "F3"
 area = "clipboard"
 title = "Clipboard off without --allow"
-steps = "Try copying both ways."
-pass = "Nothing crosses."
+steps = [
+    "Try copying both ways.",
+]
+pass = [
+    "Nothing crosses.",
+]
 
 [[case]]
 id = "F4"
 area = "clipboard"
 title = "Images both ways"
-steps = "Copy an image on the remote (Win+Shift+S, or Copy image in a browser) and paste it locally (wl-paste -t image/png > /tmp/r.png, or an image editor). Then copy a local PNG (wl-copy -t image/png < some.png) and paste it into Paint on the remote."
-pass = "Both images arrive whole, with the right colours and orientation."
+steps = [
+    "Copy an image on the remote (Win+Shift+S); paste it in a local image editor.",
+    "Copy a local PNG; paste it into Paint on the remote.",
+    "Without an editor: wl-paste -t image/png > /tmp/r.png, wl-copy -t image/png < some.png.",
+]
+pass = [
+    "Both images arrive whole.",
+    "Colours and orientation are right.",
+]
 require_log = ["remote Image data:", "server pastes format 0xc0f1"]
 
 [[case]]
 id = "F5"
 area = "clipboard"
 title = "Rich text both ways"
-steps = "Copy a formatted table from Word on the remote and paste it into LibreOffice (or wl-paste -t text/rtf). Then copy HTML locally (wl-copy -t text/html '<b>bold</b> <i>italic</i>') and paste it into Word on the remote."
-pass = "The formatting survives both ways. (Remote HTML reaches us only if the host's \"Restrict clipboard transfer from server to client\" policy allows HTML; RTF comes through at its RTF level.)"
+steps = [
+    "Copy a formatted table from Word on the remote; paste it into LibreOffice.",
+    "Locally: wl-copy -t text/html '<b>bold</b> <i>italic</i>'; paste it into remote Word.",
+]
+pass = [
+    "The formatting survives both ways.",
+    "Remote HTML needs the host's clipboard policy to allow it; RTF comes anyway.",
+]
 require_log = ["remote Rtf data:", "server pastes format 0xc0f0"]
 
 [[case]]
 id = "F6"
 area = "clipboard"
 title = "Files both ways"
-steps = "Copy two files in remote Explorer; paste them in a local file manager (or: wl-paste -t text/uri-list, then cp one of the paths). Then copy a local file (in a file manager, or wl-copy -t text/uri-list file:///etc/hostname) and paste it on the remote desktop."
-pass = "Both copies arrive whole, with their names; a large file copies too (it streams on demand)."
+steps = [
+    "Copy two files in remote Explorer; paste them in a local file manager.",
+    "Copy a local file; paste it on the remote desktop.",
+    "No file manager? wl-paste and wl-copy with -t text/uri-list.",
+]
+pass = [
+    "Both copies arrive whole, with their names.",
+    "A large file copies too (it streams on demand).",
+]
 require_log = ["remote Files data:", "server pastes format 0xc0f3"]
 
 # --- G. Audio ------------------------------------------------------------------------------
@@ -549,8 +790,14 @@ require_log = ["remote Files data:", "server pastes format 0xc0f3"]
 id = "G1"
 area = "audio"
 title = "Audio playback quality"
-steps = "Play a video with sound; open the overlay (Ctrl+Alt+F12)."
-pass = "No crackle, in step with the video. The overlay's Audio line shows the format, a buffer near 150 ms and 0 underruns."
+steps = [
+    "Play a video with sound.",
+    "Open the overlay (Ctrl+Alt+F12).",
+]
+pass = [
+    "No crackle; the sound is in step with the video.",
+    "Audio line: the format, a buffer near 150 ms, 0 underruns.",
+]
 require_log = ["Loaded rustytsc backend for rdpsnd", "audio: "]
 forbid_log = ["Loaded pulse backend for rdpsnd"]
 
@@ -560,24 +807,35 @@ area = "audio"
 title = "Audio off"
 require_log = ["signed in to the remote computer"]
 auto = true
-steps = ""
-pass = "No audio backend loads, so nothing plays locally."
+pass = [
+    "No audio backend loads: nothing plays locally.",
+]
 forbid_log = ["Loaded pulse backend for rdpsnd", "Loaded rustytsc backend for rdpsnd"]
 
 [[case]]
 id = "G3"
 area = "audio"
 title = "Audio buffer size"
-steps = "Play a video with sound and look at the overlay's Audio line."
-pass = "The Audio line shows a buffer near 400 ms; sound still plays in step with the video (the server delays video to match)."
+steps = [
+    "Play a video with sound; look at the overlay's Audio line.",
+]
+pass = [
+    "The buffer is near 400 ms.",
+    "The sound stays in step with the video.",
+]
 require_log = ["400 ms buffer"]
 
 [[case]]
 id = "G4"
 area = "audio"
 title = "FreeRDP's own audio backend"
-steps = "Play sound on the remote; open the overlay."
-pass = "You hear it; the overlay's Audio line says not playing (FreeRDP plays it)."
+steps = [
+    "Play sound on the remote; open the overlay.",
+]
+pass = [
+    "You hear it.",
+    "The Audio line says not playing (FreeRDP plays it).",
+]
 require_log = ["Loaded pulse backend for rdpsnd"]
 forbid_log = ["Loaded rustytsc backend for rdpsnd"]
 
@@ -585,16 +843,27 @@ forbid_log = ["Loaded rustytsc backend for rdpsnd"]
 id = "G5"
 area = "audio"
 title = "Long playback stays steady"
-steps = "Play music for 10 minutes with the overlay open; glance at the Audio line now and then."
-pass = "No skips or crackle; underruns stay at 0; the buffer stays near 150 ms and the drift stays within ±0.5%."
+steps = [
+    "Play music for 10 minutes with the overlay open.",
+    "Glance at the Audio line now and then.",
+]
+pass = [
+    "No skips or crackle; underruns stay at 0.",
+    "The buffer stays near 150 ms; the drift within ±0.5%.",
+]
 require_log = ["Loaded rustytsc backend for rdpsnd"]
 
 [[case]]
 id = "G6"
 area = "audio"
 title = "Microphone"
-steps = "On the remote, open Sound settings, Input (or Voice Recorder) and speak."
-pass = "A Remote Audio microphone is listed and its level moves with your voice (or the recording plays back)."
+steps = [
+    "On the remote: Sound settings › Input (or Voice Recorder); speak.",
+]
+pass = [
+    "A Remote Audio microphone is listed.",
+    "Its level moves with your voice (or the recording plays back).",
+]
 require_log = ["Loaded pulse backend for audin"]
 
 [[case]]
@@ -603,8 +872,9 @@ area = "audio"
 title = "Microphone off without --allow"
 require_log = ["signed in to the remote computer"]
 auto = true
-steps = ""
-pass = "No microphone backend loads: an untrusted file can't turn it on by itself."
+pass = [
+    "No microphone backend loads: an untrusted file can't turn it on.",
+]
 forbid_log = ["Loaded pulse backend for audin"]
 
 [[case]]
@@ -612,8 +882,9 @@ id = "G8"
 area = "audio"
 title = "Audio plays by default"
 auto = true
-steps = ""
-pass = "Our audio backend loads although the file says nothing about audio (mstsc plays sound here by default)."
+pass = [
+    "Our audio backend loads although the file says nothing about audio (as mstsc).",
+]
 require_log = ["Loaded rustytsc backend for rdpsnd"]
 forbid_log = ["Loaded fake backend"]
 
@@ -623,8 +894,16 @@ forbid_log = ["Loaded fake backend"]
 id = "I1"
 area = "drives"
 title = "All drives, mstsc style"
-steps = "In the session, open This PC; open the home drive, copy a file onto it, and check it appears in your Linux home folder."
-pass = "Your home folder and removable media show as drives (on WSL also the Windows drives under /mnt), never the whole file system; C:\\ was skipped; the copied file arrives."
+steps = [
+    "On the remote, open This PC.",
+    "Open the home drive and copy a file onto it.",
+    "Look for it in your Linux home folder.",
+]
+pass = [
+    "Your home folder and removable media are drives (on WSL, also the Windows drives).",
+    "Never the whole file system; C:\\ was skipped.",
+    "The copied file arrives.",
+]
 require_log = ["drives: sharing your home folder, removable media", "skipped C:\\ (a Windows drive)", "registered [    drive] device #1:  home"]
 
 [[case]]
@@ -632,8 +911,10 @@ id = "I2"
 area = "drives"
 title = "A folder by path, and one that doesn't exist"
 auto = true
-steps = ""
-pass = "/tmp is shared (the remote names it _tmp); the missing folder is skipped and the session connects."
+pass = [
+    "/tmp is shared (the remote names it _tmp).",
+    "The missing folder is skipped and the session connects.",
+]
 require_log = ["removable media, /tmp;", "/no/such/folder (no such folder)", "_tmp (type"]
 
 # --- J. Printers ----------------------------------------------------------------------------
@@ -643,8 +924,15 @@ id = "J1"
 area = "printers"
 title = "Print to a local printer"
 requires = ["printers"]
-steps = "On the remote, open Notepad, type a line, then File, Print: pick the redirected printer named after your default local printer (for example \"PDF (redirected 2)\") and print. Then look where that printer puts its output (cups-pdf: ~/PDF)."
-pass = "Your local printers are listed on the remote, the default one marked; the page comes out locally (with cups-pdf, a PDF in ~/PDF) with the text you typed."
+steps = [
+    "On the remote, type a line in Notepad; File › Print.",
+    "Pick the printer named after your default one (e.g. \"PDF (redirected 2)\"); print.",
+    "Look where that printer puts its output (cups-pdf: ~/PDF).",
+]
+pass = [
+    "Your local printers are listed, the default one marked.",
+    "The page comes out locally, with your line.",
+]
 require_log = ["registered [  printer]"]
 
 # --- H. Files and robustness ---------------------------------------------------------------
@@ -655,8 +943,9 @@ area = "files"
 title = "UTF-8 file"
 require_log = ["signed in to the remote computer"]
 auto = true
-steps = ""
-pass = "It connected, as with mstsc's UTF-16 files."
+pass = [
+    "It connects, as with mstsc's UTF-16 files.",
+]
 
 [[case]]
 id = "H2"
@@ -664,8 +953,9 @@ area = "files"
 title = "Unknown and duplicate keys"
 require_log = ["signed in to the remote computer"]
 auto = true
-steps = ""
-pass = "It connected; the odd lines were ignored."
+pass = [
+    "It connects; the odd lines are ignored.",
+]
 
 [[case]]
 id = "H3"
@@ -675,8 +965,10 @@ group = "hostile-file"
 rdp = { "desktopwidth" = "i:99999", "desktopheight" = "i:-5", "screen mode id" = "i:7", "audiomode" = "i:42", "keyboardhook" = "i:-1" }
 raw = ["selectedmonitors:s:9999,-1,abc"]
 auto = true
-steps = ""
-pass = "Values are clamped or rejected with a message; never a crash."
+pass = [
+    "Values are clamped or rejected with a message.",
+    "No crash.",
+]
 exit = "any"
 
 [[case]]
@@ -689,16 +981,19 @@ build = "system"
 requires = ["system-freerdp"]
 require_log = ["graphics: GPU pipeline", "signed in to the remote computer"]
 auto = true
-steps = ""
-pass = "Same as A1 and D1."
+pass = [
+    "Same as A1 and D1.",
+]
 
 [[case]]
 id = "H5"
 area = "files"
 title = "Reliable UDP transport (issue #4)"
 auto = true
-steps = ""
-pass = "The server offered a reliable UDP tunnel and the dynamic channels moved to it; the overlay's Transport line says TCP + reliable UDP."
+pass = [
+    "The server offers a reliable UDP tunnel; the dynamic channels move to it.",
+    "The overlay's Transport line says TCP + reliable UDP.",
+]
 require_log = ["signed in to the remote computer", "transport: reliable UDP tunnel ready"]
 
 [[case]]
@@ -709,8 +1004,10 @@ group = "signed-file"
 sign = "valid"
 args = ["/w:1600", "/h:900"]
 auto = true
-steps = ""
-pass = "The signature checks out: the summary names the signer (a throwaway certificate this run made, so not trusted) and the session connects."
+pass = [
+    "The summary names the signer (this run's throwaway certificate, so not trusted).",
+    "The session connects.",
+]
 require_log = ["Publisher: unknown (signed by rustytsc live test, whose certificate this machine doesn't trust", "signed in to the remote computer"]
 forbid_log = ["signature is invalid"]
 
@@ -722,8 +1019,10 @@ group = "tampered-signed-file"
 sign = "tampered"
 args = ["/w:1600", "/h:900"]
 auto = true
-steps = ""
-pass = "A drive was added after signing: the session says the signature is invalid and doesn't connect."
+pass = [
+    "The signature is reported invalid (a drive was added after signing).",
+    "It doesn't connect.",
+]
 require_log = ["the file's signature is invalid", "drivestoredirect"]
 forbid_log = ["signed in to the remote computer"]
 exit = "nonzero"
@@ -733,8 +1032,9 @@ id = "H8"
 area = "files"
 title = "--tcp-only declines the UDP tunnel"
 auto = true
-steps = ""
-pass = "It connects over TCP alone: no UDP tunnel comes up."
+pass = [
+    "It connects over TCP alone: no UDP tunnel comes up.",
+]
 require_log = ["transport: TCP only (--tcp-only)", "signed in to the remote computer"]
 forbid_log = ["transport: reliable UDP tunnel ready"]
 
@@ -745,8 +1045,17 @@ forbid_log = ["transport: reliable UDP tunnel ready"]
 id = "A15"
 area = "connection"
 title = "Auto-reconnect after the connection breaks"
-steps = "Within 45 s of connecting: open Notepad and type a few words, and play a video with sound on the remote (YouTube) and check you hear it. Then the test cuts the connection to the server: watch the window. Click Done once the session is back."
-pass = "A notice 'Reconnecting to … Attempt 1 of 20' shows in the middle of the window, then the session comes back on its own, with no sign-in prompt, Notepad and its text still there. Typing and the mouse work again."
+steps = [
+    "Within 45 s of connecting, open Notepad and type a few words.",
+    "Play a YouTube video with sound; check you hear it.",
+    "The runner then cuts the connection: watch the window.",
+    "Click Done once the session is back.",
+]
+pass = [
+    "'Reconnecting to … Attempt 1 of 20' shows in the middle of the window.",
+    "The session comes back by itself, with no sign-in prompt.",
+    "Notepad and its text are still there; typing and the mouse work.",
+]
 require_log = ["test: cut 1 TCP socket", "reconnecting: attempt 1 of 20", "reconnected"]
 # FreeRDP logs a backtrace after "Unsupported BIO_CTRL".
 
@@ -757,8 +1066,10 @@ title = "Auto-reconnect after the UDP tunnel breaks"
 group = "udp-tunnel-break"
 args = ["/w:1600", "/h:900", "--test-drop=udp:20"]
 auto = true
-steps = ""
-pass = "The UDP tunnel comes up; when the server's datagrams stop arriving, the tunnel stalls, the connection ends and auto-reconnect brings the session back."
+pass = [
+    "The UDP tunnel comes up, then stalls when the server's datagrams stop.",
+    "The connection ends and auto-reconnect brings the session back.",
+]
 require_log = ["transport: reliable UDP tunnel ready", "test: cut 1 UDP socket", "reconnecting: attempt 1 of", "reconnected"]
 # The UDP tunnel stalls (16 s without data), then FreeRDP ends the connection.
 allow_errors = ["com.freerdp.core.multitransport", "com.freerdp.core.transport", "ERRCONNECT_", "ERRINFO_RPC_INITIATED_DISCONNECT"]
@@ -771,8 +1082,9 @@ group = "reconnect-off-in-file"
 args = ["/w:1600", "/h:900", "--test-drop=tcp:15"]
 rdp = { "autoreconnection enabled" = "i:0" }
 auto = true
-steps = ""
-pass = "When the connection is cut, the session ends with an error instead of reconnecting."
+pass = [
+    "When the connection is cut, the session ends with an error, without reconnecting.",
+]
 require_log = ["test: cut 1 TCP socket", "Connection failed"]
 # FreeRDP logs a backtrace after "Unsupported BIO_CTRL".
 allow_errors = ["Unsupported BIO_CTRL", "winpr_log_backtrace_ex", "BIO_read returned a system error", "ERRCONNECT_CONNECT_TRANSPORT_FAILED", "ERRINFO_RPC_INITIATED_DISCONNECT"]
@@ -791,8 +1103,15 @@ args = ["/w:1600", "/h:900"]
 rdp = { "drivestoredirect" = "s:*" }
 consent = true
 auto = true
-steps = "In this terminal: read the summary, press Enter at \"Allow which?\", then answer n to \"Connect to …?\"."
-pass = "It doesn't connect: no window opens, and it says the file wasn't accepted."
+steps = [
+    "In this terminal, read the summary.",
+    "Press Enter at \"Allow which?\".",
+    "Answer n to \"Connect to …?\".",
+]
+pass = [
+    "No window opens.",
+    "It says the file wasn't accepted.",
+]
 require_log = ["not connecting: the file wasn't accepted"]
 forbid_log = ["signed in to the remote computer"]
 exit = "nonzero"
@@ -806,8 +1125,14 @@ args = ["/w:1600", "/h:900"]
 rdp = { "drivestoredirect" = "s:*", "redirectclipboard" = "i:1", "redirectprinters" = "i:0", "redirectsmartcards" = "i:0", "redirectwebauthn" = "i:0" }
 consent = true
 auto = true
-steps = "In this terminal: the list shows 1. Clipboard and 2. Drives. Answer 1, then y, then Enter (no) at \"Don't ask again\"."
-pass = "It connects with the clipboard allowed and the drives left off."
+steps = [
+    "In this terminal, answer 1 (Clipboard) to the list.",
+    "Answer y, then Enter (no) at \"Don't ask again\".",
+]
+pass = [
+    "The list shows 1. Clipboard and 2. Drives.",
+    "It connects with the clipboard allowed and the drives off.",
+]
 require_log = ["allowed from this file: [Clipboard]", "signed in to the remote computer"]
 
 # --- The command line's GNU switches (last, so earlier groups keep their numbers)
@@ -820,8 +1145,10 @@ group = "check-only"
 args = ["--check", "--allow=clipboard", "--set=audiomode:i:2"]
 rdp = { "redirectclipboard" = "i:1", "drivestoredirect" = "s:*" }
 auto = true
-steps = ""
-pass = "It prints the summary, what --allow keeps and the --set line, then exits without connecting."
+pass = [
+    "It prints the summary, what --allow keeps and the --set line.",
+    "It exits without connecting.",
+]
 require_log = ["Requests access to: Clipboard", "Untrusted: allowed with --allow: Clipboard.", "Set: audiomode:i:2"]
 forbid_log = ["signed in to the remote computer"]
 
@@ -832,8 +1159,9 @@ title = "--set overrides the file: auto-reconnect turned off"
 group = "set-overrides-file"
 args = ["/w:1600", "/h:900", "--set=autoreconnection enabled:i:0", "--test-drop=tcp:15"]
 auto = true
-steps = ""
-pass = "When the connection is cut, the session ends with an error instead of reconnecting (as A17, but from --set)."
+pass = [
+    "When the connection is cut, the session ends with an error (as A17, from --set).",
+]
 require_log = ["test: cut 1 TCP socket", "Connection failed"]
 allow_errors = ["Unsupported BIO_CTRL", "winpr_log_backtrace_ex", "BIO_read returned a system error", "ERRCONNECT_CONNECT_TRANSPORT_FAILED", "ERRINFO_RPC_INITIATED_DISCONNECT"]
 forbid_log = ["reconnecting: attempt"]
@@ -848,16 +1176,22 @@ no_connect = true
 credentials = "none"
 args = ["--version"]
 auto = true
-steps = ""
-pass = "It prints its version and FreeRDP's."
+pass = [
+    "It prints its version and FreeRDP's.",
+]
 require_log = ["rustytsc-session 0.", "(FreeRDP 3."]
 
 [[case]]
 id = "A23"
 area = "connection"
 title = "--title and --stats"
-steps = "Look at the window's title bar and its top-left corner, without pressing anything."
-pass = "The title reads \"rustytsc live test\", and the statistics overlay is already open."
+steps = [
+    "Look at the title bar and the top-left corner; press nothing.",
+]
+pass = [
+    "The title reads \"rustytsc live test\".",
+    "The statistics overlay is already open.",
+]
 require_log = ["stats: "]
 
 # --- Channels after a reconnect (last, so earlier groups keep their numbers)
@@ -866,8 +1200,16 @@ require_log = ["stats: "]
 id = "A24"
 area = "connection"
 title = "Sound, clipboard and drives after a reconnect"
-steps = "Now that the session is back (A15): listen (a browser keeps its old, gone audio device: if it stays silent, reload the page; stopping and playing again isn't enough); copy local text into remote Notepad and remote text into a local editor; open This PC on the remote."
-pass = "Sound plays again (by itself, or after reloading the page), the clipboard works both ways, and the shared home folder is still listed under This PC."
+steps = [
+    "Listen to the video; if silent, reload the page (the browser keeps the old audio device).",
+    "Copy local text into remote Notepad, and remote text into a local editor.",
+    "Open This PC on the remote.",
+]
+pass = [
+    "Sound plays again (by itself or after the reload).",
+    "The clipboard works both ways.",
+    "The shared home folder is still under This PC.",
+]
 require_log = ["test: cut 1 TCP socket", "reconnected"]
 
 # --- Credentials in the keyring (needs a Secret Service: gnome-keyring on WSLg)
@@ -878,16 +1220,29 @@ area = "connection"
 title = "/prompt asks even with a username in the file"
 require_log = ["signed in to the remote computer"]
 auto = true
-steps = "Type your own username and password at the prompts (the file names someone-else), then answer y to \"Remember these credentials\" (A25)."
-pass = "It asks for both, although the file names another user, and connects as you."
+steps = [
+    "Type your own username and password (the file names someone-else).",
+    "Answer y to \"Remember these credentials\" (for A25).",
+]
+pass = [
+    "It asks for both although the file names another user.",
+    "It connects as you.",
+]
 
 [[case]]
 id = "A25"
 area = "connection"
 title = "Remember the credentials in the keyring"
 auto = true
-steps = "Type your username and password at the prompts (/prompt asks even if some are saved), then answer y to \"Remember these credentials\". If the keyring asks for a password (the first time it creates one), give it one."
-pass = "It connects, and the log says the credentials were saved."
+steps = [
+    "Type your username and password at the prompts.",
+    "Answer y to \"Remember these credentials\".",
+    "If the keyring asks for a new password (the first time), give it one.",
+]
+pass = [
+    "It connects.",
+    "The log says the credentials were saved.",
+]
 require_log = ["signed in to the remote computer", "keyring: saved the credentials for the remote computer"]
 
 [[case]]
@@ -898,24 +1253,39 @@ group = "saved-credentials"
 args = ["/w:1600", "/h:900"]
 credentials = "prompt"
 auto = true
-steps = "Nothing to type: it shouldn't ask for credentials (after A25)."
-pass = "It connects with the saved credentials, without a prompt."
+steps = [
+    "Nothing to type (credentials saved in A25).",
+]
+pass = [
+    "It connects with the saved credentials, without a prompt.",
+]
 require_log = ["with the saved credentials", "signed in to the remote computer"]
 
 [[case]]
 id = "A5"
 area = "connection"
 title = "/public: no saved trust"
-steps = "Answer the certificate question (if one comes) with 'y' in the terminal, then type your username and password (A27: /public doesn't use the saved ones)."
-pass = "No 'always' choice is offered; nothing new is saved (run it twice: it asks again)."
+steps = [
+    "Answer the certificate question, if one comes, with y here.",
+    "Type your username and password.",
+]
+pass = [
+    "No 'always' choice is offered.",
+    "Nothing new is saved (run it twice: it asks again).",
+]
 
 [[case]]
 id = "A27"
 area = "connection"
 title = "/public ignores the keyring"
 auto = true
-steps = "Type your username and password at the prompts (credentials are still saved from A25)."
-pass = "It asks for the credentials and doesn't offer to remember them."
+steps = [
+    "Type your username and password at the prompts.",
+]
+pass = [
+    "It asks although credentials are saved (A25).",
+    "It doesn't offer to remember them.",
+]
 require_log = ["keyring: not used (/public)", "signed in to the remote computer"]
 forbid_log = ["with the saved credentials", "keyring: saved"]
 
@@ -927,8 +1297,15 @@ group = "locked-keyring"
 args = ["/w:1600", "/h:900"]
 credentials = "prompt"
 auto = true
-steps = "Save credentials first (A25). Just before this case, lock the keyring in another terminal: busctl --user call org.freedesktop.secrets /org/freedesktop/secrets org.freedesktop.Secret.Service Lock ao 1 /org/freedesktop/secrets/aliases/default (it locks by itself whenever WSL restarts Linux). When the keyring asks to be unlocked, give its password; type nothing in the terminal."
-pass = "The keyring asks to be unlocked, then it signs in with the saved credentials, without asking for them."
+steps = [
+    "Before this case: save credentials (A25), then lock the keyring in another terminal:",
+    "$ busctl --user call org.freedesktop.secrets /org/freedesktop/secrets org.freedesktop.Secret.Service Lock ao 1 /org/freedesktop/secrets/aliases/default",
+    "When the keyring asks to be unlocked, give its password; type nothing here.",
+]
+pass = [
+    "The keyring asks to be unlocked.",
+    "Then it signs in with the saved credentials, without asking for them.",
+]
 require_log = ["with the saved credentials", "signed in to the remote computer"]
 
 [[case]]
@@ -938,8 +1315,10 @@ title = "--forget removes the saved credentials"
 group = "forget-credentials"
 args = ["--forget"]
 auto = true
-steps = ""
-pass = "It says it removed the credentials saved for the remote computer, and exits without connecting."
+pass = [
+    "It says it removed the saved credentials.",
+    "It exits without connecting.",
+]
 require_log = ["Removed the saved credentials for the remote computer"]
 forbid_log = ["signed in to the remote computer"]
 
@@ -956,64 +1335,117 @@ id = "K2"
 area = "remoteapp"
 title = "Menus show when clicked"
 terminal = true
-steps = "In Notepad, click File, Edit and View on the menu bar, several times each, keeping the pointer on the menu bar; close each menu with Esc. Open View > Zoom and click into the submenu, then Esc."
-pass = "Every menu shows at once, above Notepad, with a thin grey border round it and no white or black band along its bottom; the submenu stays open when clicked."
+steps = [
+    "In Notepad, click File, Edit and View several times each; Esc each time.",
+    "Open View › Zoom, click into the submenu, then Esc.",
+]
+pass = [
+    "Every menu shows at once, above Notepad.",
+    "Each has a thin grey border; no white or black band at its bottom.",
+    "The submenu stays open when clicked.",
+]
 
 [[case]]
 id = "K3"
 area = "remoteapp"
 title = "Moving a window"
 terminal = true
-steps = "Drag Notepad by its title bar to another place, and onto another screen if you have one. Then click in its text and type a few letters."
-pass = "The window follows the pointer, its picture stays whole, and the click and the letters land where they show."
+steps = [
+    "Drag Notepad by its title bar elsewhere (onto another screen, if any).",
+    "Click in its text and type a few letters.",
+]
+pass = [
+    "The window follows the pointer; its picture stays whole.",
+    "Clicks and letters land where they show.",
+]
 
 [[case]]
 id = "K4"
 area = "remoteapp"
 title = "Resizing from edges and corners"
 terminal = true
-steps = "Point at Notepad's right edge, bottom edge and bottom-right corner, then its left and top edges: drag each a little, both bigger and smaller."
-pass = "Resize arrows show at each edge and corner; the window follows as you drag and the text rewraps; once you let go, no black or white band stays."
+steps = [
+    "Drag each of Notepad's edges and its bottom-right corner, bigger, then smaller.",
+]
+pass = [
+    "Resize arrows show at each edge and corner.",
+    "The window follows; the text rewraps.",
+    "No black or white band stays after you let go.",
+]
 
 [[case]]
 id = "K5"
 area = "remoteapp"
 title = "Maximize, minimize, restore"
 terminal = true
-steps = "Maximize Notepad with its button, then restore it with the same button. Double-click its title bar twice. Minimize it, then bring it back from the taskbar."
-pass = "Each step takes effect at once; restoring brings back the earlier size and place; it comes back from the taskbar whole, nothing black."
+steps = [
+    "Maximize Notepad with its button, then restore it.",
+    "Double-click its title bar twice.",
+    "Minimize it; bring it back from the taskbar.",
+]
+pass = [
+    "Each step takes effect at once.",
+    "Restoring brings back the earlier size and place.",
+    "It comes back from the taskbar whole, nothing black.",
+]
 
 [[case]]
 id = "K6"
 area = "remoteapp"
 title = "A dialog in its own window"
 terminal = true
-steps = "Type a few letters, then File > Save as. Move the dialog by its title bar, type a name in its file name box, then Cancel. Type again."
-pass = "The dialog shows in a window of its own above Notepad, with the blue outline; what you type goes into its box; after Cancel the letters go into Notepad's text again."
+steps = [
+    "Type a few letters, then File › Save as.",
+    "Move the dialog by its title bar; type a name in its file name box.",
+    "Cancel, then type again.",
+]
+pass = [
+    "The dialog has its own window above Notepad, with the blue outline.",
+    "Typing goes into its box.",
+    "After Cancel, the letters go into Notepad again.",
+]
 
 [[case]]
 id = "K7"
 area = "remoteapp"
 title = "A menu past its window's edge"
 terminal = true
-steps = "Make Notepad small (about 400×300) from its corner, open Edit, then Esc. Make it large again."
-pass = "The whole menu shows, running past Notepad's bottom edge; no white strip down Notepad's left edge and no white area beside or below the window."
+steps = [
+    "Make Notepad small (about 400×300) from its corner.",
+    "Open Edit, then Esc.",
+    "Make it large again.",
+]
+pass = [
+    "The whole menu shows, past Notepad's bottom edge.",
+    "No white strip down Notepad's left edge, no white area around it.",
+]
 
 [[case]]
 id = "K8"
 area = "remoteapp"
 title = "Keyboard focus to a local window and back"
 terminal = true
-steps = "Click a local window (this terminal, say) and type a word there; click Notepad's text and type at once."
-pass = "The word goes only to the local window; back in Notepad, the first letter typed already shows."
+steps = [
+    "Click a local window (this terminal) and type a word.",
+    "Click Notepad's text and type at once.",
+]
+pass = [
+    "The word goes only to the local window.",
+    "In Notepad, the first letter typed already shows.",
+]
 
 [[case]]
 id = "K1"
 area = "remoteapp"
 title = "Closing the last window logs off"
 terminal = true
-steps = "Close Notepad with its × and choose Don't save."
-pass = "Within about 2 s the remote session is logged off and the client exits by itself; no other window (no terminal) shows meanwhile. (Either side may start the logoff: the server sometimes ends the session itself once the program exits, before our 2 s are up.)"
+steps = [
+    "Close Notepad with its ×; choose Don't save.",
+]
+pass = [
+    "Within about 2 s the session logs off and the client exits.",
+    "No other window (no terminal) shows meanwhile.",
+]
 require_log = ["The remote session was logged off."]
 forbid_log = ["the server didn't log off"]
 allow_errors = ["ERRINFO_LOGOFF_BY_USER"]
@@ -1025,8 +1457,20 @@ title = "RemoteApp on a screen at 200 %"
 group = "remoteapp-200-percent"
 terminal = true
 args = ["--app=notepad"]
-steps = "Before this case, set the largest screen to 200 % in the display settings (Skip if you can't). Type a few letters; open File and its Recent submenu, then Esc; drag Notepad's right edge; maximize and restore it; point at the text and at a menu. Then close Notepad with its ×, Don't save, and set the screen back."
-pass = "Notepad's text is sharp and as big as a local window's; the menus show where they open, each with one thin grey border and no black band; clicks land under the pointer; the cursor is the size of a local one (on WSLg a little blocky); the blue outline and the user label are in proportion."
+steps = [
+    "Before: set the largest screen to 200 % (Skip if you can't).",
+    "Type a few letters; open File › Recent, then Esc.",
+    "Drag Notepad's right edge; maximize and restore it.",
+    "Point at the text and at a menu.",
+    "Close Notepad (×, Don't save); set the screen back.",
+]
+pass = [
+    "Notepad's text is sharp and as big as a local window's.",
+    "Menus show where they open, with one thin grey border, no black band.",
+    "Clicks land under the pointer.",
+    "The cursor is a local one's size (on WSLg, a little blocky).",
+    "The blue outline and the user label are in proportion.",
+]
 require_log = ["The remote session was logged off."]
 allow_errors = ["ERRINFO_LOGOFF_BY_USER"]
 
@@ -1035,8 +1479,9 @@ id = "K10"
 area = "remoteapp"
 title = "The remote computer sends window icons"
 auto = true
-steps = ""
-pass = "The host sends Notepad's icons; the log says whether this compositor can show them."
+pass = [
+    "The host sends Notepad's icons; the log says whether this compositor can show them.",
+]
 require_log = ["remoteapp: the remote computer sends window icons"]
 
 [[case]]
@@ -1045,8 +1490,12 @@ area = "remoteapp"
 title = "RemoteApp windows show their program's icon"
 terminal = true
 requires = ["toplevel-icon"]
-steps = "Look at Notepad's entry in the taskbar and in the window switcher."
-pass = "It shows Notepad's own icon, from the remote computer, not rustytsc's."
+steps = [
+    "Look at Notepad in the taskbar and the window switcher.",
+]
+pass = [
+    "It shows Notepad's own icon, from the remote, not rustytsc's.",
+]
 
 # --- L. Cameras and USB devices ------------------------------------------------------------
 
@@ -1062,8 +1511,14 @@ id = "L1"
 area = "devices"
 title = "Every camera, mstsc style"
 requires = ["camera"]
-steps = "On the remote, open Settings, Privacy & security, Camera: your local camera is listed, with a live preview. Then open the Camera app. (On WSL the camera goes through USB/IP, which cuts large frames short: from about 1280×720 up, frames arrive incomplete, so the Camera app, which picks the largest size, may stay black. The preview in Settings is the check there.)"
-pass = "The local camera is listed on the remote, and its preview shows your live picture."
+steps = [
+    "On the remote: Settings › Privacy & security › Camera.",
+    "Open the Camera app (on WSL it may stay black: USB/IP cuts large frames).",
+]
+pass = [
+    "Your local camera is listed on the remote.",
+    "Its preview in Settings shows your live picture.",
+]
 require_log = ["cameras: sharing all", "Loaded v4l HAL for ecam"]
 # The first frame of a stream can fail to decode; on WSL, so do the frames cut short.
 allow_errors = ["avcodec_send_packet failed", "MJPEG decoding failed"]
@@ -1073,8 +1528,11 @@ id = "L2"
 area = "devices"
 title = "With cameras shared, USB keeps them local"
 auto = true
-steps = ""
-pass = "USB devices plugged in now and later are shared, but not keyboards, mice, sound, storage, hubs or smart cards, and not cameras, which go through the camera channel; plugged in later, devices combining several functions (class EF, such as webcams) stay local too."
+pass = [
+    "USB devices plugged in now and later are shared.",
+    "Not keyboards, mice, sound, storage, hubs, smart cards or cameras (camera channel).",
+    "Devices plugged in later that combine functions (class EF, webcams) stay local.",
+]
 require_log = ["devices plugged in later are shared too (keyboards, mice, sound, storage, hubs, smart cards, cameras and devices combining several functions stay local)"]
 
 [[case]]
@@ -1085,8 +1543,16 @@ group = "one-usb-device"
 requires = ["usb-device"]
 rdp = { "usbdevicestoredirect" = "s:{usb_device}" }
 args = ["/w:1600", "/h:900", "--allow=usb"]
-steps = "Your user needs write access to the device (on Linux, /dev/bus/usb/...: a udev rule; see LIVE-TESTS.md), and the host must allow USB redirection (its policy \"Do not allow supported Plug and Play device redirection\" set to Disabled; Windows blocks it by default). On the remote, open Device Manager: the device shows, redirected over RemoteFX USB. Locally it's gone from Linux while the session runs (a camera: no /dev/video0)."
-pass = "The device shows on the remote and works there; it comes back locally after the session."
+steps = [
+    "Before: write access to the device (a udev rule, see LIVE-TESTS.md).",
+    "The host's policy \"Do not allow supported Plug and Play device redirection\" = Disabled.",
+    "On the remote, open Device Manager.",
+    "Locally, look for the device (a camera: /dev/video0).",
+]
+pass = [
+    "The device shows on the remote over RemoteFX USB, and works.",
+    "It's gone locally during the session, and back after.",
+]
 require_log = ["usb: sharing "]
 forbid_log = ["usb: can't open"]
 # FreeRDP also opens the root hub, only to read a port's status; root's by default, and optional.
@@ -1097,8 +1563,15 @@ allow_errors = ["udev_get_hub_handle", "LIBUSB_ERROR_PIPE"]
 id = "L4"
 area = "devices"
 title = "A fixed location"
-steps = "On the remote, location services must be on (Settings, Privacy & security, Location). In PowerShell there: Add-Type -AssemblyName System.Device; $w = New-Object System.Device.Location.GeoCoordinateWatcher; $w.Start(); Start-Sleep 3; $w.Position.Location. Or open Maps."
-pass = "The remote reports about 48.8584, 2.2945 (the Eiffel Tower); Maps shows Paris."
+steps = [
+    "On the remote, turn location on (Settings › Privacy & security › Location).",
+    "Open Maps, or run in PowerShell there:",
+    "$ Add-Type -AssemblyName System.Device; $w = New-Object System.Device.Location.GeoCoordinateWatcher; $w.Start(); Start-Sleep 3; $w.Position.Location",
+]
+pass = [
+    "It reports about 48.8584, 2.2945 (the Eiffel Tower).",
+    "Maps shows Paris.",
+]
 require_log = ["location: sent this computer's position"]
 
 # --- The rustytsc launcher and its dialogs (M6). Each starts `rustytsc` with its own
@@ -1117,8 +1590,22 @@ rdp = { "screen mode id" = "i:1", "desktopwidth" = "i:1600", "desktopheight" = "
 raw = ["some future key:s:kept"]
 args = ["/prompt", "/edit"]
 credentials = "prompt"
-steps = "Before connecting, in the dialog (titled Remote Desktop Connection): the computer is filled in. Click Show Options and look through the pages (mstsc's five, General to Advanced, come first); Display shows 1600 × 900. Open the menu (top right) and Save As /tmp/rustytsc-u1.rdp. Click Connect: the dialog goes away. A certificate dialog comes first (this case has its own certificate store): tick \"Don't ask me again\" and click Yes. Then the credentials dialog: it names the computer; type your user name and password, leave Remember me off, OK. Optional: grep future /tmp/rustytsc-u1.rdp shows the kept line."
-pass = "The dialog shows the file's settings on its pages; Save As works; the certificate and credentials dialogs show and name the computer; the session connects, the dialog stays hidden; the saved file was applied as written (no consent question)."
+steps = [
+    "Show Options; look through the pages.",
+    "☰ › Save As /tmp/rustytsc-u1.rdp.",
+    "Connect.",
+    "Certificate dialog: tick \"Don't ask me again\"; Yes.",
+    "Credentials dialog: your user name and password, Remember me off; OK.",
+    "Optional: grep future /tmp/rustytsc-u1.rdp shows the kept line.",
+]
+pass = [
+    "The dialog is titled Remote Desktop Connection, the computer filled in.",
+    "mstsc's five pages come first; Display shows 1600 × 900.",
+    "Save As writes the file.",
+    "The dialog goes on Connect and stays hidden.",
+    "Both questions name the computer.",
+    "It connects, with no consent question.",
+]
 require_log = ["asks about a certificate", "asks for credentials (an account)", "session 1: connected", "signed in to the remote computer"]
 forbid_log = ["Requests access to:"]
 
@@ -1132,8 +1619,16 @@ launcher = true
 rdp = { "screen mode id" = "i:1", "desktopwidth" = "i:1600", "desktopheight" = "i:900", "redirectclipboard" = "i:1", "redirectprinters" = "i:1", "redirectsmartcards" = "i:0", "redirectwebauthn" = "i:0" }
 consent = true
 auto = true
-steps = "A dialog asks \"Connect to <host>?\": the publisher can't be identified, and it lists Clipboard and Printers, both off. Switch Clipboard on, tick \"Don't ask me again for connections to this computer\", and click Connect. (If a certificate dialog comes, tick \"Don't ask me again\" and click Yes.)"
-pass = "It connects with the clipboard only, and keeps the answer."
+steps = [
+    "In \"Connect to <host>?\", switch Clipboard on.",
+    "Tick \"Don't ask me again for connections to this computer\"; Connect.",
+    "Certificate dialog, if one comes: tick \"Don't ask me again\"; Yes.",
+]
+pass = [
+    "The dialog says the publisher can't be identified; Clipboard and Printers are off.",
+    "It connects with the clipboard only.",
+    "The answer is kept (U3).",
+]
 require_log = ["asks before connecting an untrusted file", "allowed from this file: [Clipboard]", "consent: won't ask again", "signed in to the remote computer"]
 
 [[case]]
@@ -1146,8 +1641,13 @@ launcher = true
 rdp = { "screen mode id" = "i:1", "desktopwidth" = "i:1600", "desktopheight" = "i:900", "redirectclipboard" = "i:1", "redirectprinters" = "i:0", "redirectsmartcards" = "i:0", "redirectwebauthn" = "i:0" }
 consent = true
 auto = true
-steps = "Nothing to do (needs U2's answer from this run)."
-pass = "It connects without the consent dialog, with the clipboard allowed as answered in U2."
+steps = [
+    "Nothing to do (needs U2's answer from this run).",
+]
+pass = [
+    "No consent dialog.",
+    "It connects with the clipboard allowed, as in U2.",
+]
 require_log = ["consent: not asking", "allowed from this file: [Clipboard]", "signed in to the remote computer"]
 forbid_log = ["asks before connecting an untrusted file"]
 
@@ -1161,8 +1661,13 @@ launcher = true
 rdp = { "drivestoredirect" = "s:*", "usbdevicestoredirect" = "s:*", "redirectclipboard" = "i:0", "redirectprinters" = "i:0", "redirectsmartcards" = "i:0", "redirectwebauthn" = "i:0" }
 consent = true
 auto = true
-steps = "The consent dialog lists Drives and USB devices: click Cancel."
-pass = "Nothing connects, no window opens, and rustytsc ends without an error dialog."
+steps = [
+    "In the consent dialog (Drives and USB devices), click Cancel.",
+]
+pass = [
+    "Nothing connects; no window opens.",
+    "rustytsc ends without an error dialog.",
+]
 require_log = ["asks before connecting an untrusted file", "not connecting (the file wasn't accepted)"]
 forbid_log = ["signed in to the remote computer"]
 
@@ -1177,8 +1682,13 @@ no_address = true
 rdp = { "full address" = "s:unreachable.invalid" }
 credentials = "none"
 auto = true
-steps = "After a few seconds an error dialog says the connection failed (the DNS name wasn't found). Click OK. (Show Log opens the session's log if a text viewer is installed.)"
-pass = "The error dialog names the reason; after OK rustytsc ends."
+steps = [
+    "Wait a few seconds for the error dialog; click OK.",
+]
+pass = [
+    "It says the connection failed: the DNS name wasn't found.",
+    "After OK, rustytsc ends.",
+]
 require_log = ["session 1: ended: Connection failed"]
 allow_errors = ["getaddrinfo", "freerdp_tcp", "transport_connect", "nego_connect", "DNS", "Couldn't get socket", "ConnectLayer", "ERRCONNECT"]
 
@@ -1191,8 +1701,35 @@ requires = ["launcher"]
 launcher = true
 rdp = { "screen mode id" = "i:1", "desktopwidth" = "i:1600", "desktopheight" = "i:900", "rustytsc statistics" = "i:1", "rustytsc debug" = "s:stats" }
 args = ["/edit"]
-steps = "In the dialog: Show Options. The window grows so the page list on the left shows whole (within the screen; a page's settings may scroll); drop-downs show their whole value, and every row has its description. The pages are listed down the side, mstsc's five first. Type avc444 in the search box: one setting, \"Full colour H.264 (AVC444)\", with where it lives; switch it off, and an undo arrow appears on it. Clear the search. Tick \"Show advanced settings\": Graphics, Network and Diagnostics appear in the list, and Graphics shows AVC444 off. On Display, \"Monitors to use\" > Choose…: your monitors are listed; tick none, Apply. Hover any row and its control: the tooltip says in plain words what each choice does (not the row's description again), skipping choices whose name says it all. Rows with security implications (Clipboard, Drives, Certificate check, TLS versions…) have a yellow warning sign before the title; its tooltip, and the row's, say why under \"Security:\". Tooltips show over a row's title and description only, not over its switch, list, entry or number. Make the window taller: the pages grow with it. Hide Options: the dialog goes back to its compact size at once, and its edges can't be dragged; Show Options again. Resize the window by hand, then tick and untick Show advanced settings: your size stays. Pick a value in a drop-down, open the ☰ menu, then move the dialog: no list or menu stays behind, and nothing freezes. On Network, Proxy is No proxy and the proxy rows are greyed; choose HTTP and they come alive. On Display, switch Span on: \"Use all my monitors\" greys out, and its tooltip says why. Menu > Save As /tmp/rustytsc-u6.rdp, then Connect (answer the certificate and credentials dialogs if they come)."
-pass = "The page list shows whole within the screen and the window returns to its compact size when the options close; no value is cut and tooltips show; drop-down lists and menus go when closed; settings that depend on others grey out and come back with them; search finds the setting from any page; advanced pages appear and disappear with the switch; the undo arrow shows on a changed row; the monitor picker lists this computer's monitors; it connects, and the statistics name a codec other than AVC444."
+steps = [
+    "Show Options.",
+    "Search avc444; switch the setting off; clear the search.",
+    "Tick Show advanced settings; open Graphics.",
+    "Display › Monitors to use › Choose…: tick none; Apply.",
+    "Hover rows and their controls; look at Clipboard, Drives, Certificate check.",
+    "Make the window taller.",
+    "Hide Options; Show Options again.",
+    "Resize the window by hand; tick and untick Show advanced settings.",
+    "Pick a value in a drop-down; open ☰; move the dialog.",
+    "Network › Proxy: choose HTTP.",
+    "Display: switch Span on; hover \"Use all my monitors\".",
+    "☰ › Save As /tmp/rustytsc-u6.rdp; Connect.",
+]
+pass = [
+    "The page list shows whole, within the screen; mstsc's five pages first.",
+    "Drop-downs show their whole value; every row has a description.",
+    "Search finds \"Full colour H.264 (AVC444)\" and its page; off, it shows an undo arrow.",
+    "Advanced settings add Graphics, Network and Diagnostics; Graphics shows AVC444 off.",
+    "The monitor picker lists your monitors.",
+    "Tooltips say what each choice does, over a row's title only, not its control.",
+    "Security rows have a yellow sign; their tooltips explain under \"Security:\".",
+    "The pages grow with the window.",
+    "Hide Options: compact at once, edges fixed; your own size survives the switch.",
+    "No list or menu stays behind; nothing freezes.",
+    "Proxy rows are greyed with No proxy, alive with HTTP.",
+    "Span greys out \"Use all my monitors\"; its tooltip says why.",
+    "It connects; the statistics name a codec other than AVC444.",
+]
 require_log = ["session 1: connected", "signed in to the remote computer", "stats: Codec"]
 forbid_log = ["H.264 AVC444"]
 
@@ -1204,8 +1741,9 @@ group = "file-session-options"
 rdp = { "screen mode id" = "i:1", "desktopwidth" = "i:1600", "desktopheight" = "i:900", "rustytsc renderer" = "s:shm", "rustytsc statistics" = "i:1", "rustytsc debug" = "s:stats", "rustytsc title" = "s:rustytsc S1" }
 args = ["--trust-file"]
 auto = true
-steps = "Nothing to do."
-pass = "The session draws on the CPU, opens the statistics overlay and logs it, as the file says."
+pass = [
+    "It draws on the CPU, opens the statistics overlay and logs it, as the file says.",
+]
 require_log = ["signed in to the remote computer", "stats: "]
 forbid_log = ["rendering with EGL/GLES"]
 
@@ -1216,8 +1754,10 @@ title = "An untrusted file can't set a proxy, protocols or logging"
 group = "file-untrusted-options"
 rdp = { "screen mode id" = "i:1", "desktopwidth" = "i:1600", "desktopheight" = "i:900", "rustytsc renderer" = "s:shm", "rustytsc statistics" = "i:1", "rustytsc debug" = "s:stats", "rustytsc proxy type" = "i:2", "rustytsc proxy host" = "s:127.0.0.1", "rustytsc proxy port" = "i:9", "rustytsc tls" = "i:0", "rustytsc nla" = "i:0" }
 auto = true
-steps = "Nothing to do."
-pass = "It connects directly (the proxy, which leads nowhere, and the protocol switches are dropped); the renderer still applies, the debug logging doesn't."
+pass = [
+    "It connects directly: the proxy and the protocol switches are dropped.",
+    "The renderer still applies; the debug logging doesn't.",
+]
 require_log = ["signed in to the remote computer"]
 forbid_log = ["rendering with EGL/GLES", "stats: "]
 
@@ -1230,8 +1770,19 @@ requires = ["launcher"]
 launcher = true
 shared_instance = true
 args = ["/edit"]
-steps = "Before starting, close every other rustytsc window (a running one would take this case's start over). A dialog opens for this case's file. In a terminal, from the repository folder, run ~/.cache/rustytsc/target/debug/rustytsc /edit local/livetest/U7.rdp: the command ends at once and the same dialog comes forward; no second one opens. Run ~/.cache/rustytsc/target/debug/rustytsc with nothing after it: it ends at once, and a second dialog opens with your usual settings; close it. Then Connect in the first dialog (answer the certificate and credentials dialogs if they come)."
-pass = "Both later commands end at once; the same file brings its dialog forward instead of a second one; a plain start opens a second dialog in the same app; the first dialog connects."
+steps = [
+    "Before: close every other rustytsc window.",
+    "In a terminal, from the repository folder:",
+    "$ ~/.cache/rustytsc/target/debug/rustytsc /edit local/livetest/U7.rdp",
+    "$ ~/.cache/rustytsc/target/debug/rustytsc",
+    "Close the second dialog; Connect in the first.",
+]
+pass = [
+    "Both commands end at once.",
+    "The first brings this case's dialog forward; no second one.",
+    "The second opens a second dialog, with your usual settings.",
+    "The first dialog connects.",
+]
 require_log = ["a later start handed over: the dialog for ", "session 1: connected"]
 
 [[case]]
@@ -1242,8 +1793,20 @@ group = "dialog-look"
 requires = ["launcher"]
 launcher = true
 args = ["/edit"]
-steps = "The dialog's title reads \"rustytsc - Remote Desktop Connection\", with the rustytsc icon at the left of the title bar. It is dark if your desktop is (on WSL: Windows' app mode, Settings > Personalization > Colors). ☰ > Appearance > Light: the dialog turns light at once; Dark: dark; Follow the system: as at the start. Pick Dark, close the dialog's question dialogs if any, and note it stays so for the next start. The rustytsc icon shows on the taskbar. Click \"HLalumiere/rustytsc on GitHub\" in the footer (after the version): the project's page opens in your browser. Then Connect (answer the certificate and credentials dialogs if they come): they follow the same appearance."
-pass = "The title and icon show; Light, Dark and Follow the system switch at once, the system one matching your desktop; the link opens the project's page; the questions follow the appearance; it connects."
+steps = [
+    "Look at the dialog's title bar and the taskbar.",
+    "☰ › Appearance: Light, Dark, then Follow the system.",
+    "Pick Dark (it stays for the next start).",
+    "Click \"HLalumiere/rustytsc on GitHub\" in the footer.",
+    "Connect.",
+]
+pass = [
+    "Title \"rustytsc - Remote Desktop Connection\", rustytsc's icon by it and on the taskbar.",
+    "Dark if your desktop is (WSL: Windows' app mode).",
+    "Each appearance applies at once; Follow the system matches your desktop.",
+    "The link opens the project's page in your browser.",
+    "The certificate and credentials dialogs follow the appearance; it connects.",
+]
 require_log = ["session 1: connected"]
 
 [[case]]
@@ -1257,8 +1820,18 @@ no_connect = true
 before = ["--import={file}"]
 args = ["--connect=U9"]
 env = { XDG_DATA_HOME = "local/livetest/directory-data" }
-steps = "The runner first imports this case's file into a throwaway connections directory (local/livetest/directory-data, opened by your keyring; the runner removes it and its keyring entry at its next start), then runs rustytsc --connect=U9: a session to the test computer starts without the dialog (answer the certificate and credentials dialogs if they come). In a terminal, from the repository folder, run XDG_DATA_HOME=local/livetest/directory-data ~/.cache/rustytsc/target/debug/rustytsc --list: it prints U9 with the test computer, and asks no password. Run it again with --connect=Nope instead of --list: an error dialog says nothing in the directory is called \"Nope\"; close it. Close the session."
-pass = "The entry connects with no dialog; --list shows U9 and its computer without asking anything; an unknown entry gives a clear error."
+steps = [
+    "Answer the dialogs, if any (the runner ran rustytsc --connect=U9).",
+    "In a terminal, from the repository folder:",
+    "$ XDG_DATA_HOME=local/livetest/directory-data ~/.cache/rustytsc/target/debug/rustytsc --list",
+    "The same with --connect=Nope instead of --list; close the error.",
+    "Close the session.",
+]
+pass = [
+    "The entry connects without the connection dialog.",
+    "--list prints U9 and its computer, asking no password.",
+    "--connect=Nope: an error says nothing is called \"Nope\".",
+]
 require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: connected"]
 
 [[case]]
@@ -1272,8 +1845,27 @@ no_connect = true
 before = ["--import={file}"]
 args = []
 env = { XDG_DATA_HOME = "local/livetest/directory-data" }
-steps = "The runner imports this case's file into the throwaway connections directory, then starts rustytsc with nothing else: the compact connection dialog opens, not the manager. Click Connections… beside Show Options: the connection manager opens and the dialog goes; the manager shows the same version and GitHub link line at its bottom as the dialog. The tree lists U10; click it: the right side shows its computer. With + › New Group make \"Lab\", then drag U10 onto Lab: a note says U10 now takes Lab's settings. Select Lab, Edit Group Settings… › Display: set the size to 1280 × 720, Save. Select U10, Edit…: hover the size row: its tooltip says it is inherited from \"Lab\"; close the editor. Type U10 in the search: it shows with Lab beside it; clear the search. Double-click U10 (answer the certificate and credentials dialogs if they come): the session opens in a 1280 × 720 window, a green dot shows beside U10 and Active sessions lists it. Click Disconnect there: the session ends and the list empties. Close the manager: the dialog comes back; close it."
-pass = "The dialog opens first, Connections… swaps it for the manager and closing the manager brings it back; the tree, group, drag, inherited size, search and connect all work; Disconnect ends the session."
+steps = [
+    "Click Connections… beside Show Options.",
+    "Click U10 in the tree.",
+    "+ › New Group \"Lab\"; drag U10 onto Lab.",
+    "Lab › Edit Group Settings… › Display: 1280 × 720; Save.",
+    "U10 › Edit…: hover the size row; close the editor.",
+    "Search for U10; clear the search.",
+    "Double-click U10 (answer the dialogs, if any).",
+    "Active sessions › Disconnect.",
+    "Close the manager, then the dialog.",
+]
+pass = [
+    "The compact dialog opens first, not the manager.",
+    "Connections… swaps it for the manager, with the same footer.",
+    "U10's details show its computer.",
+    "A note says U10 takes Lab's settings; the size tooltip says inherited from \"Lab\".",
+    "The search shows U10 with Lab beside it.",
+    "The session opens at 1280 × 720; a green dot by U10; Active sessions lists it.",
+    "Disconnect ends it and empties the list.",
+    "Closing the manager brings the dialog back.",
+]
 require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: connected"]
 
 [[case]]
@@ -1285,8 +1877,22 @@ requires = ["launcher"]
 launcher = true
 no_connect = true
 args = []
-steps = "The compact dialog opens. Its bottom line ends with five small logos, in the text's colour: X, Bluesky, Reddit, Hacker News, Mastodon; hovering one says \"Share rustytsc on …\". Click X: your browser opens a new post with the project's text and link (don't post it; sign in only if you want to). Do the same for Bluesky, Reddit and Hacker News (each may ask you to sign in first). Click Mastodon: a small box asks for your server; type it (e.g. mastodon.social) and press Share: your server's share page opens with the text and link. Click Mastodon again: your server is filled in. Switch ☰ › Appearance to Light and Dark: the logos follow. Click Connections…: the manager's bottom line has the same logos. Close the manager, then the dialog."
-pass = "Each logo shows and opens its network's share page with the text and link; Mastodon asks for and remembers the server; the logos follow the appearance; the manager has them too."
+steps = [
+    "Hover each of the five logos at the end of the footer.",
+    "Click X, Bluesky, Reddit and Hacker News (don't post).",
+    "Click Mastodon; type your server (e.g. mastodon.social); Share.",
+    "Click Mastodon again.",
+    "☰ › Appearance: Light, then Dark.",
+    "Click Connections…; close the manager, then the dialog.",
+]
+pass = [
+    "Five logos in the text's colour: X, Bluesky, Reddit, Hacker News, Mastodon.",
+    "Each tooltip says \"Share rustytsc on …\".",
+    "Each opens its share page with the text and link (sign-in may come first).",
+    "Mastodon asks for your server, opens its share page, and remembers it.",
+    "The logos follow the appearance.",
+    "The manager's footer has them too.",
+]
 
 [[case]]
 id = "U12"
@@ -1298,8 +1904,28 @@ launcher = true
 no_connect = true
 args = []
 env = { XDG_DATA_HOME = "local/livetest/directory-data" }
-steps = "The compact dialog opens on an empty throwaway directory. Click Connections…: no connections yet. + › New Group \"Lab\" (create the directory if asked). With Lab selected, + › New Connection \"U12\": any computer, a password (e.g. test), Save. Select Lab › Edit Group Settings… › Display: size 1280 × 720, Save. Right-click U12 › Export with a Password…: it says U12 and its saved password go in; a password twice (e.g. export), Next, save U12.rtd in your home folder. ☰ › Export Directory… the same way as All.rtd. Now change things: U12's computer to changed.invalid, and Lab's size to 1024 × 768. Leave Lab selected (expanded) and use ☰ › Import Files… › All.rtd: it goes to the top, not into Lab: a wrong password is refused and asked again; then the right one. A question lists Lab's size settings as different (yours → the file's): Use Imported. A second question lists Lab/U12 as already there: Replace. Check: one Lab group at the top (no Lab inside Lab), U12 has its first computer and a saved password, Lab is 1280 × 720 again. Right-click Lab › Import Files Here… › U12.rtd: no group question; U12 is already there: Keep Both: U12 (2) appears in Lab. Import All.rtd once more without changing anything and choose Keep Both: no group question this time (the groups are identical). Close the editor, the manager, then the dialog."
-pass = "Both exports are written; a wrong password is refused; ☰ imports at the top whatever is selected, a group's Import Files Here… into that group; the import merges: differing group settings are listed and Use Imported applies them, Replace restores U12, Keep Both adds a numbered copy, identical groups join without a question."
+steps = [
+    "Connections…; + › New Group \"Lab\" (create the directory if asked).",
+    "In Lab: + › New Connection \"U12\", any computer, a password (test); Save.",
+    "Lab › Edit Group Settings… › Display: 1280 × 720; Save.",
+    "Right-click U12 › Export with a Password… (export, twice); save ~/U12.rtd.",
+    "☰ › Export Directory… the same way, as ~/All.rtd.",
+    "Change U12's computer to changed.invalid, and Lab's size to 1024 × 768.",
+    "With Lab selected: ☰ › Import Files… › All.rtd; a wrong password, then the right one.",
+    "Group question: Use Imported. U12 question: Replace.",
+    "Right-click Lab › Import Files Here… › U12.rtd: Keep Both.",
+    "☰ › Import Files… › All.rtd again: Keep Both.",
+    "Close the editor, the manager, then the dialog.",
+]
+pass = [
+    "The export says U12 and its saved password go in; both files are written.",
+    "A wrong password is refused and asked again.",
+    "☰ imports at the top (no Lab inside Lab); Import Files Here… into that group.",
+    "The group question lists Lab's size (yours → the file's); Use Imported restores it.",
+    "Replace brings back U12's first computer and its saved password.",
+    "Keep Both adds U12 (2) in Lab, with no group question.",
+    "Identical groups join without a question.",
+]
 
 [[case]]
 id = "U13"
@@ -1311,8 +1937,13 @@ launcher = true
 no_connect = true
 args = ["--manager"]
 env = { XDG_DATA_HOME = "local/livetest/directory-data" }
-steps = "The runner starts rustytsc --manager on an empty throwaway directory: the connection manager opens, and no connection dialog. Close the manager with its window's close button: nothing else opens (no connection dialog), and the runner goes on by itself (rustytsc has ended)."
-pass = "Only the manager opens, and closing it ends rustytsc without opening the connection dialog."
+steps = [
+    "Close the manager with its window's close button.",
+]
+pass = [
+    "Only the manager opens, no connection dialog.",
+    "Closing it opens nothing else; the runner goes on (rustytsc has ended).",
+]
 
 [[case]]
 id = "U14"
@@ -1325,8 +1956,42 @@ no_connect = true
 before = ["--import={file}"]
 args = ["--manager"]
 env = { XDG_DATA_HOME = "local/livetest/directory-data" }
-steps = "The runner imports this case's file into the throwaway directory and starts rustytsc --manager. Its title bar has minimize, maximize and close; try each (restore it from the taskbar). Double-click U14 in the tree (answer the certificate and credentials dialogs if they come): a tab named U14 opens on the right with the remote desktop in it, at the tab's size, sharp (not stretched). Move the mouse over it: the remote cursor follows and changes shape over text and links; over text it is a solid black I-beam with a thin white edge, not a dotted or grey line (Notepad++ keeps the arrow over its text, with mstsc too). Play a video in the remote browser and leave the pointer still over it: after a moment the pointer goes (no arrow left behind, no black square); move it: it is back. Click Start, open Notepad, type a line: the letters appear. Scroll in a long page or the Start menu: it scrolls. Make the manager window bigger and smaller: while you drag, the picture keeps up (stretched); right after you stop, the remote desktop takes the new size, sharp. Double-click U14 again: the same tab comes forward, no second connection. Click another entry in the tree (or empty space in a group): its details show; click U14: its tab again. Right-click U14 › Connect in Own Window: the same session moves into a window of its own (Notepad still open, no new sign-in, the picture there at once) and the tab closes. That window looks like the manager's: title U14, minimize, maximize and close, and a ☰ menu. ☰ › Move to Tab: the window goes and the same session is back in a tab (Notepad still open). Right-clicking the tab shows no menu; the end of the tab bar has buttons, each with a tooltip: in this order: Move to its own window, the scaling menu, Full screen, Previous and Next remote monitor (greyed out: one monitor), Send Ctrl+Alt+Del, and last Statistics, whose icon is three rising bars like the full-screen connection bar's; the tab shown has its own ✕ (the others show one on hover). Statistics: the panel at the top left, the button pressed; again: gone. Scaling › Smart Sizing: after a moment the desktop keeps its size and the picture stretches as you resize the manager; › Smart Sizing, Keep Aspect Ratio: the picture keeps its shape, black bars around it, clicks still land where you point; › Resize the Remote Desktop: it takes the tab's size again. Full screen: the session's own full screen as before; Ctrl+Alt+Enter: back in the manager, in its tab. Send Ctrl+Alt+Del: the security screen; Cancel. Move to its own window: a window again. Close that window: the session ends and the manager stays open. Double-click U14 again (a new tab), point at the desktop, then close the tab with its own ✕: the session ends, the details come back and the mouse pointer still shows. Close the manager."
-pass = "The desktop shows in a tab at its size, follows resizing, takes keyboard, mouse and wheel with the right cursor; a second Connect brings the tab forward; Connect in Own Window and the tab's Move to Own Window move the same session to a window like the manager's and close the tab, and its ☰ › Move to Tab brings it back; the tab bar's buttons work (statistics, the three scalings, full screen and back to the tab, Ctrl+Alt+Del, move to a window); closing that window or the tab ends the session and leaves the manager open, with the pointer still there."
+steps = [
+    "Try the manager's minimize, maximize and close (restore it from the taskbar).",
+    "Double-click U14 (answer the dialogs, if any).",
+    "Move the mouse over text and links.",
+    "Play a video in the remote browser; keep the pointer still over it, then move it.",
+    "Open Notepad from Start and type a line; scroll a long page.",
+    "Resize the manager.",
+    "Double-click U14 again; click another entry, then U14.",
+    "Right-click U14 › Connect in Own Window; there, ☰ › Move to Tab.",
+    "Right-click the tab; hover the buttons at the end of the tab bar.",
+    "Click Statistics, twice.",
+    "Scaling: each of the three, resizing the manager each time.",
+    "Full screen; then Ctrl+Alt+Enter.",
+    "Send Ctrl+Alt+Del; Cancel.",
+    "Move to its own window; close that window.",
+    "Double-click U14; point at the desktop; close the tab with its ✕.",
+    "Close the manager.",
+]
+pass = [
+    "The manager's title bar buttons work.",
+    "A tab named U14 shows the desktop at the tab's size, sharp.",
+    "The cursor follows and changes shape; over text, a solid black I-beam.",
+    "Over the still video the pointer goes (no arrow, no black square), back on moving.",
+    "Keys and wheel reach the remote.",
+    "While resizing the picture stretches; then the desktop takes the size, sharp.",
+    "Double-click brings the same tab forward; the tree switches details and tab.",
+    "Own window and back keep the same session (Notepad open, no new sign-in).",
+    "The window is like the manager's: title U14, three buttons, a ☰ menu.",
+    "Tab bar buttons, with tooltips: window, scaling, full screen, monitors, Ctrl+Alt+Del, Statistics.",
+    "Statistics shows three bars; monitors are greyed; the tab shown has its ✕; no tab menu.",
+    "Statistics: the panel at the top left, the button pressed; then gone.",
+    "Smart Sizing stretches; Keep Aspect Ratio adds bars; Resize fits the tab again.",
+    "Full screen is the session's own; Ctrl+Alt+Enter comes back to the tab.",
+    "Ctrl+Alt+Del shows the security screen.",
+    "Closing the window or the tab ends the session; the manager stays, pointer showing.",
+]
 require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: connected"]
 
 [[case]]
@@ -1341,8 +2006,34 @@ rdp = { "screen mode id" = "i:1", "desktopwidth" = "i:1600", "desktopheight" = "
 before = ["--import={file}"]
 args = ["--connect=U15"]
 env = { XDG_DATA_HOME = "local/livetest/directory-data", RUSTYTSC_TAB_STATS = "1" }
-steps = "The runner imports this case's file into the throwaway directory and starts rustytsc --connect=U15 (answer the certificate and credentials dialogs if they come). The session opens in a window with the same title bar as the manager: title U15 - rustytsc, minimize, maximize and close, and a ☰ menu; no strip above the desktop. The remote desktop fills the window below the title bar, sharp. Move the mouse, open Notepad and type a line, scroll: all as usual. Make the window bigger and smaller by dragging its edges and a corner (the resize cursor shows just inside the edge): while you drag, the picture keeps up (stretched); right after you stop, the remote desktop takes the new size, sharp. Play a video or drag a window around for a few seconds: smooth. ☰ › Send Ctrl+Alt+Del: the remote security screen; Cancel. ☰ › Statistics: the statistics panel at the top left of the picture, figures changing; ☰ › Statistics again: it goes. ☰ › Next Monitor and Previous Monitor are greyed out (one monitor). ☰ › Full Screen: full screen exactly as before (the window goes, the connection bar at the top with pin, statistics, minimize, restore and close, sliding away when unpinned; Notepad still open). Restore on the bar: the window comes back with the same session, picture there after a moment. Ctrl+Alt+Enter: full screen again; Ctrl+Alt+Enter: back in the window. ☰ › Move to Tab: the connection manager opens with U15 in a tab (Notepad still open). Click another connection in the tree: its details show; click U15: its tab again. The tab bar's Move to its own window button: back in a window. ☰ › Smart Sizing: the desktop keeps its size, the picture stretches with the window; ☰ › Smart Sizing, Keep Aspect Ratio: black bars, shape kept; ☰ › Resize the Remote Desktop: it takes the window's size again; the ☰ menu marks the one chosen. Close the window: the session ends. Close the manager: rustytsc ends."
-pass = "The window has the manager's title bar and menu and no strip; picture, input and resizing are right and smooth; Ctrl+Alt+Del, Statistics and the three scalings work; full screen is the one from before, with its connection bar, and Restore or Ctrl+Alt+Enter bring the same session back to the window; Move to Tab and back keep the same session; the manager shows details or the tab by the selected connection; closing the window ends it."
+steps = [
+    "Answer the dialogs, if any; look at the window.",
+    "Use it: mouse, Notepad (type a line), scroll.",
+    "Resize it by its edges and a corner.",
+    "Play a video or drag a window for a few seconds.",
+    "☰ › Send Ctrl+Alt+Del; Cancel.",
+    "☰ › Statistics, twice; look at ☰'s monitor items.",
+    "☰ › Full Screen; Restore on the connection bar.",
+    "Ctrl+Alt+Enter, twice.",
+    "☰ › Move to Tab; click another connection, then U15.",
+    "The tab bar's Move to its own window button.",
+    "☰: each of the three scalings.",
+    "Close the window, then the manager.",
+]
+pass = [
+    "Like the manager: title \"U15 - rustytsc\", three buttons, ☰; no strip above the desktop.",
+    "The desktop fills it, sharp; input works as usual.",
+    "Resize cursors just inside the edges; the picture stretches, then takes the size, sharp.",
+    "Video and dragging are smooth.",
+    "Ctrl+Alt+Del shows the security screen.",
+    "Statistics shows a live panel at the top left, then goes; Next and Previous Monitor are greyed.",
+    "Full screen as before, with its connection bar; Restore brings the same session back.",
+    "Ctrl+Alt+Enter goes to full screen and back to the window.",
+    "Move to Tab: U15 in a tab, Notepad still open; the tree switches details and tab.",
+    "Move to its own window: back in a window.",
+    "Smart Sizing stretches; Keep Aspect Ratio adds bars; Resize fits; ☰ marks the choice.",
+    "Closing the window ends the session; closing the manager ends rustytsc.",
+]
 require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: connected"]
 
 [[case]]
@@ -1357,8 +2048,29 @@ rdp = { "use multimon" = "i:1", "selectedmonitors" = "s:{monitors}", "screen mod
 before = ["--import={file}"]
 args = ["--connect=U16"]
 env = { XDG_DATA_HOME = "local/livetest/directory-data" }
-steps = "The runner imports this case's file (windowed, several monitors) into the throwaway directory and starts rustytsc --connect=U16 (answer the certificate and credentials dialogs if they come). One window like the manager's opens, not one per monitor: its title is U16 (monitor 1 of N) - rustytsc and it shows one remote monitor, sharp. ☰ › Next Monitor: the next remote monitor shows and the title says monitor 2 of N; ☰ › Previous Monitor: back to 1. Ctrl+Alt+PgDn and Ctrl+Alt+PgUp do the same. On a monitor other than the first, open the Start menu and click in it: the clicks land where you point. ☰ › Statistics: the statistics panel shows at the top left of the picture, its figures changing every second; ☰ shows Statistics checked. Ctrl+Alt+F12: the panel goes and Statistics is no longer checked; ☰ › Statistics again: back. Resize the window, also much wider than high: after a moment the remote monitor shown takes the window's size, sharp, no bars (the remote windows rearrange); Next Monitor: that one takes the window's size too. Clicks land where you point. ☰ › Full Screen: full screen on all the chosen monitors, as before, each remote monitor its own monitor's size again, the statistics still shown. Ctrl+Alt+Enter: back in the window, showing one monitor, the statistics still shown and Statistics checked. ☰ › Move to Tab: the manager opens with the session in a tab titled U16 (monitor n of N). The monitor shown takes the tab's size after a moment. The tab bar's Next and Previous remote monitor buttons: the monitor shown changes, takes the tab's size, and the tab's title follows (Ctrl+Alt+PgDn and PgUp there too). Scaling › Smart Sizing: the remote monitors go back to their own sizes, the one shown stretched to the tab; › Resize the Remote Desktop: it takes the tab's size again. The Move to its own window button, then close the window: the session ends. Close the manager."
-pass = "A windowed multi-monitor connection shows in one window like the manager's, one remote monitor at a time; Next and Previous Monitor (menu and keys) switch it, the title says which, and the pointer lands right on each; Statistics shows the session's panel over the picture and its check follows Ctrl+Alt+F12; full screen covers all the monitors as before and leaving it comes back to the window, the statistics kept both ways; the monitor shown takes the window's or tab's size, sharp, and full screen gives each its own monitor's size back; in a tab, the tab bar's buttons switch the monitor and the tab's title says which; smart sizing gives the monitors their own sizes back."
+steps = [
+    "Answer the dialogs, if any; look at the window.",
+    "☰ › Next Monitor, then Previous Monitor; Ctrl+Alt+PgDn and PgUp.",
+    "On a monitor other than the first, open Start and click in it.",
+    "☰ › Statistics; Ctrl+Alt+F12; ☰ › Statistics again.",
+    "Resize the window, also much wider than high; Next Monitor.",
+    "☰ › Full Screen; then Ctrl+Alt+Enter.",
+    "☰ › Move to Tab; the tab bar's Next and Previous monitor buttons.",
+    "Scaling › Smart Sizing; then Resize the Remote Desktop.",
+    "Move to its own window; close it; close the manager.",
+]
+pass = [
+    "One window, not one per monitor: \"U16 (monitor 1 of N) - rustytsc\", one monitor, sharp.",
+    "Menu and keys switch the monitor; the title says which.",
+    "Clicks land where you point, on every monitor.",
+    "Statistics shows a live panel; ☰'s check follows Ctrl+Alt+F12.",
+    "The monitor shown takes the window's size, sharp, no bars; the next one too.",
+    "Full screen covers all chosen monitors at their own sizes; the statistics stay.",
+    "Back in the window: one monitor, the statistics still shown and checked.",
+    "In a tab the monitor takes the tab's size; the buttons switch it; the tab's title follows.",
+    "Smart Sizing gives the monitors their own sizes back; Resize fits the tab again.",
+    "Closing the window ends the session.",
+]
 require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: connected", "multi-monitor across"]
 
 [[case]]
@@ -1373,8 +2085,20 @@ rdp = { "redirectclipboard" = "i:1" }
 before = ["--import={file}", "--allow=clipboard"]
 args = ["--manager"]
 env = { XDG_DATA_HOME = "local/livetest/directory-data" }
-steps = "The runner imports this case's file into the throwaway directory with the clipboard allowed (--allow=clipboard) and starts rustytsc --manager. Double-click U17 (answer the certificate and credentials dialogs if they come): its tab opens. Locally, copy a line of text (wl-copy 'from here' in a terminal, or a Windows app's text on WSLg). In the tab, open Notepad on the remote and press Ctrl+V: the line appears. Type another line there, select it and press Ctrl+C; paste it locally (wl-paste in a terminal, or Ctrl+V in a local app): the remote line comes. Click the manager's search field and press Ctrl+V: the remote line too; clear the field. Copy a part of a picture on the remote (Paint) and paste it in a local app that takes images, if you have one: the picture comes. Move to its own window (the tab bar's first button): copy locally and paste remotely, then copy remotely and paste locally: both work there too. Ctrl+Alt+Enter (the session's own full screen): copy a remote line, Ctrl+Alt+Enter back to the window, paste it locally: it comes. Close the window, then the manager."
-pass = "Text copied locally pastes on the remote, and text copied on the remote pastes locally and in the manager's own fields, in a tab and in a window like the manager's, and still after full screen; a picture goes from the remote to a local app, if tried."
+steps = [
+    "Double-click U17 (answer the dialogs, if any).",
+    "Copy a line locally (wl-copy 'from here'); Ctrl+V in remote Notepad.",
+    "Copy a remote line; paste it locally (wl-paste) and in the manager's search field.",
+    "Optional: copy part of a picture in remote Paint; paste it in a local image app.",
+    "Move to its own window; copy both ways again.",
+    "Ctrl+Alt+Enter; copy a remote line; Ctrl+Alt+Enter; paste it locally.",
+    "Close the window, then the manager.",
+]
+pass = [
+    "Text crosses both ways in the tab, also into the manager's own fields.",
+    "It crosses both ways in the window too, and after full screen.",
+    "The picture arrives, if tried.",
+]
 require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: connected"]
 
 [[session]]
@@ -1387,8 +2111,14 @@ args = ["/w:1600", "/h:900", "--set=rustytsc graphics pipeline:i:0"]
 id = "D9"
 area = "graphics"
 title = "Classic drawing, without the graphics pipeline"
-steps = "Use the desktop: open the Start menu, Notepad and a folder; type, scroll, drag a window. Resize the session's window and wait for the remote desktop to take the new size; use it again."
-pass = "Everything is drawn correctly before and after the resize: no garbage, no missing or stale regions (classic bitmaps, planar among them, whose decoder now grows with the pictures)."
+steps = [
+    "Use the Start menu, Notepad and a folder; type, scroll, drag a window.",
+    "Resize the window; once the desktop takes the size, use it again.",
+]
+pass = [
+    "Everything draws correctly before and after the resize.",
+    "No garbage, missing or stale regions.",
+]
 forbid_log = ["graphics: GPU pipeline", "decompress_planar failed"]
 
 
@@ -1404,8 +2134,19 @@ rdp = { "prompt for credentials" = "i:1" }
 before = ["--import={file}"]
 args = ["--manager"]
 env = { XDG_DATA_HOME = "local/livetest/directory-data" }
-steps = "The runner imports this case's file (always ask for credentials) into the throwaway directory and starts rustytsc --manager. Double-click U18: its tab opens, and the credentials dialog (and the certificate dialog, if it comes first) shows inside the manager window, over the tab, not as a window of its own. Type your password: the desktop shows in the tab. Close the tab with its own ✕. Right-click U18 › Connect in Own Window: a window like the manager's opens, and the credentials dialog shows inside it. Click Cancel: the window closes and nothing else opens (no error). Right-click U18 › Connect in Own Window again, type your password: the desktop shows in the window. Close the window, then the manager."
-pass = "Each question shows inside the window that shows its connection: the manager for a tab, the session's window for a window of its own; Cancel ends that connection quietly."
+steps = [
+    "Double-click U18; type your password.",
+    "Close the tab with its ✕.",
+    "Right-click U18 › Connect in Own Window; Cancel the question.",
+    "Connect in Own Window again; type your password.",
+    "Close the window, then the manager.",
+]
+pass = [
+    "For the tab, the questions show inside the manager, over the tab.",
+    "For the window, they show inside that window.",
+    "Cancel closes the window; nothing else opens, no error.",
+    "The desktop shows after each sign-in.",
+]
 require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: asks for credentials", "session 1: connected", "session 2: asks for credentials", "session 3: asks for credentials", "session 3: connected"]
 # The Cancel in the window ends that connection with FreeRDP's own error line.
 allow_errors = ["ERRCONNECT_CONNECT_CANCELLED"]
@@ -1422,6 +2163,15 @@ rdp = { "keyboardhook" = "i:1" }
 before = ["--import={file}"]
 args = ["--manager"]
 env = { XDG_DATA_HOME = "local/livetest/directory-data" }
-steps = "The runner imports this case's file (Windows key combinations go to the remote, also in a window) into the throwaway directory and starts rustytsc --manager. Double-click U19 (answer the certificate and credentials dialogs if they come; your desktop may ask once whether to let rustytsc take its shortcuts: allow it). Click in the remote desktop, then press Alt+Tab and the Windows key: the remote's task switcher and Start menu, not your desktop's. Click the manager's search field and press Alt+Tab: your own windows switch. Click the remote desktop again and move it to its own window (the tab bar's first button): Alt+Tab and the Windows key reach the remote there too. Close the window, then the manager."
-pass = "With the remote desktop focused, in a tab or a window like the manager's, Alt+Tab and the Windows key reach the remote; with the manager's own fields focused they stay local."
+steps = [
+    "Double-click U19 (answer the dialogs; if your desktop asks to let rustytsc take shortcuts, allow).",
+    "Click the remote desktop; press Alt+Tab, then the Windows key.",
+    "Click the manager's search field; press Alt+Tab.",
+    "Back in the remote desktop: Move to its own window; Alt+Tab and the Windows key.",
+    "Close the window, then the manager.",
+]
+pass = [
+    "Remote desktop focused, in the tab and the window: the remote's switcher and Start menu.",
+    "Search field focused: your own windows switch.",
+]
 require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: connected", "tab: shortcuts asked for the remote computer"]
