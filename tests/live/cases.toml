@@ -1406,7 +1406,9 @@ args = ["--manager"]
 env = { XDG_DATA_HOME = "local/livetest/directory-data" }
 steps = "The runner imports this case's file (always ask for credentials) into the throwaway directory and starts rustytsc --manager. Double-click U18: its tab opens, and the credentials dialog (and the certificate dialog, if it comes first) shows inside the manager window, over the tab, not as a window of its own. Type your password: the desktop shows in the tab. Close the tab with the ✕ at the end of its buttons. Right-click U18 › Connect in Own Window: a window like the manager's opens, and the credentials dialog shows inside it. Click Cancel: the window closes and nothing else opens (no error). Right-click U18 › Connect in Own Window again, type your password: the desktop shows in the window. Close the window, then the manager."
 pass = "Each question shows inside the window that shows its connection: the manager for a tab, the session's window for a window of its own; Cancel ends that connection quietly."
-require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: asks for credentials", "session 1: connected"]
+require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: asks for credentials", "session 1: connected", "session 2: asks for credentials", "session 3: asks for credentials", "session 3: connected"]
+# The Cancel in the window ends that connection with FreeRDP's own error line.
+allow_errors = ["ERRCONNECT_CONNECT_CANCELLED"]
 
 [[case]]
 id = "U19"
