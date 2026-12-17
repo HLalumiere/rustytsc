@@ -128,11 +128,8 @@ pub struct Case {
     /// then a drive added outside the signature).
     #[serde(default)]
     pub sign: Option<String>,
-    /// What to do, one short line each (none: nothing, the runner checks the log).
-    #[serde(default)]
-    pub steps: Vec<String>,
-    /// What passes, one short line each.
-    pub pass: Vec<String>,
+    /// What to check, in order, each with the steps to see it when they aren't obvious.
+    pub expect: Vec<Check>,
     /// Decided by the automatic checks alone: no verdict is asked, and the case isn't in
     /// the group guide. The runner waits for its `require_log` lines (up to 2 minutes),
     /// then judges; as a group's last case it closes the session itself.
@@ -158,6 +155,39 @@ pub struct Case {
     /// share of one core, in percent.
     #[serde(default)]
     pub max_cpu: Option<f64>,
+}
+
+/// One thing to check, and the steps that show it (none when they're obvious). In the
+/// catalogue a plain string, or `{ see = "…", do = ["…"] }`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(from = "CheckEntry")]
+pub struct Check {
+    pub see: String,
+    pub steps: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CheckEntry {
+    Plain(String),
+    WithSteps(CheckWithSteps),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CheckWithSteps {
+    see: String,
+    #[serde(rename = "do")]
+    steps: Vec<String>,
+}
+
+impl From<CheckEntry> for Check {
+    fn from(e: CheckEntry) -> Self {
+        match e {
+            CheckEntry::Plain(see) => Check { see, steps: Vec::new() },
+            CheckEntry::WithSteps(c) => Check { see: c.see, steps: c.steps },
+        }
+    }
 }
 
 fn utf16() -> String {
@@ -412,12 +442,12 @@ mod tests {
     #[test]
     fn steps_and_checks_are_short_lines() {
         for case in &catalogue().cases {
-            assert!(!case.pass.is_empty(), "{}: no check", case.id);
-            for line in case.steps.iter().chain(&case.pass) {
+            assert!(!case.expect.is_empty(), "{}: nothing to check", case.id);
+            assert!(case.expect.len() <= 20, "{}: over 20 checks", case.id);
+            for line in case.expect.iter().flat_map(|c| std::iter::once(&c.see).chain(&c.steps)) {
                 assert!(!line.trim().is_empty(), "{}: an empty line", case.id);
                 assert!(line.starts_with("$ ") || line.chars().count() <= 100, "{}: over 100 characters: {line}", case.id);
             }
-            assert!(case.steps.len() <= 16 && case.pass.len() <= 16, "{}: over 16 lines", case.id);
         }
     }
 
@@ -429,28 +459,29 @@ mod tests {
 
     #[test]
     fn bad_catalogues_are_rejected() {
-        let one = "[[case]]\nid=\"X\"\narea=\"a\"\ntitle=\"t\"\ngroup=\"g\"\nsteps=[\"s\"]\npass=[\"p\"]\n";
+        let one = "[[case]]\nid=\"X\"\narea=\"a\"\ntitle=\"t\"\ngroup=\"g\"\nexpect=[\"p\",{see=\"q\",do=[\"s\"]}]\n";
         assert!(Catalogue::parse(one).is_ok());
         assert!(Catalogue::parse(&format!("{one}{one}")).is_err(), "duplicate ids");
         assert!(Catalogue::parse(&one.replace("group=\"g\"\n", "")).is_err(), "a lone case without a group");
         assert!(Catalogue::parse(&format!("{one}{}", one.replace("\"X\"", "\"Y\""))).is_err(), "duplicate groups");
-        assert!(Catalogue::parse(&one.replace("steps", "build=\"fast\"\nsteps")).is_err());
-        assert!(Catalogue::parse(&one.replace("steps", "rdp={k=\"x:1\"}\nsteps")).is_err());
-        assert!(Catalogue::parse(&one.replace("steps", "colour=\"red\"\nsteps")).is_err(), "unknown field");
+        assert!(Catalogue::parse(&one.replace("expect", "build=\"fast\"\nexpect")).is_err());
+        assert!(Catalogue::parse(&one.replace("expect", "rdp={k=\"x:1\"}\nexpect")).is_err());
+        assert!(Catalogue::parse(&one.replace("expect", "colour=\"red\"\nexpect")).is_err(), "unknown field");
+        assert!(Catalogue::parse(&one.replace("do=", "steps=")).is_err(), "a check's unknown field");
         let member = one.replace("group=\"g\"\n", "");
         let session = "[[session]]\nid=\"s\"\ntitle=\"t\"\ncases=[\"X\"]\nargs=[\"/w:1\"]\n";
         assert!(Catalogue::parse(&format!("{session}{member}")).is_ok());
         assert!(Catalogue::parse(&format!("{session}{one}")).is_err(), "member with its own group");
         assert!(Catalogue::parse(&format!("{}{member}", session.replace("\"X\"", "\"Y\""))).is_err(), "unknown member");
-        assert!(Catalogue::parse(&format!("{session}{}", member.replace("steps", "args=[\"/h:1\"]\nsteps"))).is_err(), "member with its own setup");
+        assert!(Catalogue::parse(&format!("{session}{}", member.replace("expect", "args=[\"/h:1\"]\nexpect"))).is_err(), "member with its own setup");
         assert!(Catalogue::parse(&format!("{session}{}{member}", session.replace("id=\"s\"", "id=\"s2\""))).is_err(), "member twice");
         assert!(Catalogue::parse(&format!("{session}{member}{}", one.replace("\"X\"", "\"Y\"").replace("\"g\"", "\"s\""))).is_err(), "a group named like a session");
     }
 
     #[test]
     fn sessions_share_their_setup_and_run_in_order() {
-        let case = |id: &str| format!("[[case]]\nid=\"{id}\"\narea=\"a\"\ntitle=\"t\"\nsteps=[\"s\"]\npass=[\"p\"]\n");
-        let alone = case("Y").replace("steps", "group=\"why\"\nsteps");
+        let case = |id: &str| format!("[[case]]\nid=\"{id}\"\narea=\"a\"\ntitle=\"t\"\nexpect=[\"p\",{{see=\"q\",do=[\"s\"]}}]\n");
+        let alone = case("Y").replace("expect", "group=\"why\"\nexpect");
         let text = format!("[[session]]\nid=\"s\"\ntitle=\"t\"\ncases=[\"Z\",\"X\"]\nargs=[\"/w:1\"]\nallow_errors=[\"e\"]\n{}{alone}{}", case("X"), case("Z"));
         let c = Catalogue::parse(&text).unwrap();
         let units = c.units();

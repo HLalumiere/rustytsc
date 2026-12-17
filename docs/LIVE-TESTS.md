@@ -16,7 +16,7 @@ Status: **built** (2026-11-30): `crates/livetest` (generator, runner, sanitiser)
 ### Pieces
 | Piece | Where | What |
 |---|---|---|
-| Test catalogue | `tests/live/cases.toml` (in the repo) | One entry per case: id, title, area, the `.rdp` keys to write, extra switches, environment, `steps` (what to do) and `pass` (what to check), each a list of short lines (100 characters at most, a unit test checks; a command to copy starts with `$ ` and may be longer), automatic log checks, and `requires` (capabilities the case needs; see below) |
+| Test catalogue | `tests/live/cases.toml` (in the repo) | One entry per case: id, title, area, the `.rdp` keys to write, extra switches, environment, `expect`, what to check in order, each check with the steps that show it when they aren't obvious (short lines, 100 characters at most, a unit test checks; a command to copy starts with `$ ` and may be longer), automatic log checks, and `requires` (capabilities the case needs; see below) |
 | Generator | `crates/livetest` (a small Rust binary using `rdpfile`) | Writes `local/livetest/<id>.rdp` for every case from scratch: the host you typed, the monitor choice, and the case's own keys. mstsc's format (UTF-16LE, BOM, CRLF), except cases that test other encodings. Generated files stay in `local/` (ignored), because they carry your host |
 | Capability probe | `rustytsc-session --capabilities` | Prints what this machine offers, one `name: yes/no (reason)` line each (see below), without connecting |
 | Runner | `tests/live/run.sh [--only IDS] [--area AREA] [--resume] [--force IDS]` | Interactive, in a Terminal tab: host and credentials, probe, monitor choice, generation, then each case in turn |
@@ -98,7 +98,7 @@ A case joins a session only if its checks hold in that setup. When a log check d
 **Quiet console:** the session's output goes only to the log. The certificate question, its details, and the sign-in prompts write to the terminal directly, so they still show. When a session ends unexpectedly, the runner prints how it ended (exit code or signal) and its last non-INFO log lines.
 
 **Test panel:** a case that needs you shows in the session window itself, so fullscreen and multi-monitor cases can be followed without the terminal. The runner passes `--test-fd=4,5` and talks to the session over those two pipes (messages in `crates/panelproto`). The session (`app/testpanel.rs`) shows a panel at the top right of its main window with:
-- the case's steps and checks as two bulleted lists, and a **Done** button (D5: **Sample CPU**);
+- the case's checks as bullets, each with its steps under it when they aren't obvious, and a **Done** button (D5: **Sample CPU**);
 - then the automatic checks and **Pass / Fail / Skip / Retry**.
 
 Ctrl+Alt+F11 moves it to the bottom right or hides it. After the verdict on a group's last case, the runner asks the session to disconnect, so its exit status is still checked. The terminal keeps working alongside: Enter for Done, `p`/`f`/`s`/`r` for the verdict, then a note. `terminal = true` keeps a case out of the panel: A13, A14 and B6 (they test how the session closes), C1 (no window) and the RemoteApp cases K1 to K11 (no main window).

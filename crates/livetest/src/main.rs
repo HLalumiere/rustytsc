@@ -919,10 +919,7 @@ fn run_group(ctx: &Ctx, unit: &cases::Unit, todo: &[(usize, &Case)], done: &mut 
         let panel = !case.auto && !case.terminal && !case.no_connect;
         let auto = if case.auto { ": automatic" } else { "" };
         say(&format!("[{n}/{}] {} — {} ({}){auto}", ctx.total, case.id, case.title, case.area));
-        if !case.steps.is_empty() {
-            say(&bullets("Steps", &case.steps));
-        }
-        say(&bullets("Check", &case.pass));
+        say(&checklist(&case.expect, true));
         if !case.auto {
             if panel {
                 say(if last && unit.shared {
@@ -947,14 +944,12 @@ fn run_group(ctx: &Ctx, unit: &cases::Unit, todo: &[(usize, &Case)], done: &mut 
         let r = running.as_mut().expect("launched");
         if panel || case.auto {
             let button = if case.auto { "" } else if case.max_cpu.is_some() { "Sample CPU (15 s)" } else { "Done" };
-            let steps = if case.steps.is_empty() { "Nothing to do: the runner checks the log.".into() } else { case.steps.join("\n") };
             r.tell(&ToSession::Case {
                 id: case.id.clone(),
                 title: if case.auto { format!("{} (automatic)", case.title) } else { case.title.clone() },
-                steps,
-                pass: case.pass.join("\n"),
                 progress: format!("{n}/{}", ctx.total),
                 button: button.into(),
+                expect: case.expect.iter().map(|c| (c.see.clone(), c.steps.clone())).collect(),
             });
         } else {
             r.tell(&ToSession::Hide);
@@ -1030,7 +1025,7 @@ fn run_group(ctx: &Ctx, unit: &cases::Unit, todo: &[(usize, &Case)], done: &mut 
         let verdict = if case.auto {
             if checks.iter().all(|c| c.ok) { 'p' } else { 'f' }
         } else {
-            say(&bullets("Check", &case.pass));
+            say(&checklist(&case.expect, false));
             let mut from_panel = None;
             let mut clicked = false;
             if panel && alive {
@@ -1171,12 +1166,15 @@ fn when(stamp: &str) -> String {
     }
 }
 
-/// `label:` and one indented bullet per line, for the terminal.
-fn bullets(label: &str, lines: &[String]) -> String {
-    let mut out = format!("  {label}:");
-    for line in lines {
-        out.push_str("\n    • ");
-        out.push_str(line);
+/// The case's checks as bullets for the terminal, each with its steps under it when
+/// `steps` (at the verdict, the checks alone).
+fn checklist(expect: &[cases::Check], steps: bool) -> String {
+    let mut out = String::from("  Check:");
+    for check in expect {
+        out.push_str(&format!("\n    • {}", check.see));
+        for step in check.steps.iter().filter(|_| steps) {
+            out.push_str(&format!("\n        – {step}"));
+        }
     }
     out
 }
@@ -1184,9 +1182,13 @@ fn bullets(label: &str, lines: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn steps_print_as_bullets() {
-        let lines = ["Click Connect.".to_string(), "Answer y.".to_string()];
-        assert_eq!(super::bullets("Steps", &lines), "  Steps:\n    • Click Connect.\n    • Answer y.");
+    fn checks_print_as_bullets_with_their_steps() {
+        let expect = [
+            super::cases::Check { see: "It connects.".into(), steps: vec!["Click Connect.".into(), "Answer y.".into()] },
+            super::cases::Check { see: "No error.".into(), steps: vec![] },
+        ];
+        assert_eq!(super::checklist(&expect, true), "  Check:\n    • It connects.\n        – Click Connect.\n        – Answer y.\n    • No error.");
+        assert_eq!(super::checklist(&expect, false), "  Check:\n    • It connects.\n    • No error.");
     }
 
     #[test]
