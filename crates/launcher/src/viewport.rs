@@ -45,6 +45,24 @@ type Egl = khronos_egl::DynamicInstance<khronos_egl::EGL1_4>;
 /// Called with the session's title.
 type TitleFn = Box<dyn Fn(&str)>;
 
+/// `RUSTYTSC_TAB_STATS=1`: a `tab perf:` line every this often (to compare a tab with the
+/// session's own window; scripts/compare-tab.sh).
+const PERF_EVERY_S: u32 = 5;
+
+/// What showing frames costs, since the last `tab perf:` line.
+#[derive(Default, Clone, Copy)]
+struct TabPerf {
+    received: u64,
+    /// Frames replaced by a newer one before they were drawn.
+    merged: u64,
+    drawn: u64,
+    upload_ns: u64,
+    upload_max_ns: u64,
+    /// From a frame's arrival to its drawing.
+    wait_ns: u64,
+    wait_max_ns: u64,
+}
+
 thread_local! {
     /// libEGL, to look GL functions up (GTK draws with EGL on Wayland).
     static EGL: Option<Rc<Egl>> = unsafe { Egl::load_required() }.ok().map(Rc::new);
@@ -73,6 +91,9 @@ struct Inner {
     bufs: RefCell<Vec<Buf>>,
     /// The newest frame not yet drawn: its buffer, and what changed since the drawn one.
     pending: RefCell<Option<(u8, Vec<Rect>)>>,
+    /// When it came.
+    pending_at: Cell<Option<std::time::Instant>>,
+    perf: Cell<TabPerf>,
     gl: RefCell<Option<Gl>>,
     /// The area in device pixels, and its scale.
     size: Cell<(u32, u32, f64)>,
@@ -114,6 +135,8 @@ impl Viewport {
             pool: Cell::new(0),
             bufs: RefCell::new(Vec::new()),
             pending: RefCell::new(None),
+            pending_at: Cell::new(None),
+            perf: Cell::new(TabPerf::default()),
             gl: RefCell::new(None),
             size: Cell::new((0, 0, 1.0)),
             sent_size: Cell::new((0, 0)),
@@ -127,6 +150,26 @@ impl Viewport {
             on_want_tab: RefCell::new(None),
         });
         let v = Viewport { inner };
+        if std::env::var_os("RUSTYTSC_TAB_STATS").is_some_and(|s| s == "1") {
+            let weak = Rc::downgrade(&v.inner);
+            glib::timeout_add_seconds_local(PERF_EVERY_S, move || {
+                let Some(inner) = weak.upgrade() else { return glib::ControlFlow::Break };
+                let p = inner.perf.replace(TabPerf::default());
+                let secs = f64::from(PERF_EVERY_S);
+                let avg = |ns: u64, n: u64| if n > 0 { ns as f64 / n as f64 / 1e6 } else { 0.0 };
+                eprintln!(
+                    "tab perf: received {:.1}/s, drawn {:.1}/s, {} replaced before drawn, upload {:.2} ms avg {:.2} ms max, arrival to drawing {:.2} ms avg {:.2} ms max",
+                    p.received as f64 / secs,
+                    p.drawn as f64 / secs,
+                    p.merged,
+                    avg(p.upload_ns, p.drawn),
+                    p.upload_max_ns as f64 / 1e6,
+                    avg(p.wait_ns, p.drawn),
+                    p.wait_max_ns as f64 / 1e6
+                );
+                glib::ControlFlow::Continue
+            });
+        }
         v.connect_gl();
         v.connect_input();
         // Messages from the session, read as they come.
@@ -264,6 +307,11 @@ impl Viewport {
                 }
                 let older = inner.pending.borrow_mut().take();
                 let mut all = damage;
+                let mut p = inner.perf.get();
+                p.received += 1;
+                p.merged += u64::from(older.is_some());
+                inner.perf.set(p);
+                inner.pending_at.set(Some(std::time::Instant::now()));
                 if let Some((b, d)) = older {
                     if b != buffer {
                         self.send(&ToSession::Release { pool, buffer: b });
@@ -381,8 +429,18 @@ impl Viewport {
         let pending = inner.pending.borrow_mut().take();
         if let Some((buffer, damage)) = pending {
             if let Some(b) = inner.bufs.borrow().get(buffer as usize) {
+                let started = std::time::Instant::now();
                 unsafe { upload(g, b, &damage) };
                 inner.frames.set(inner.frames.get() + 1);
+                let mut p = inner.perf.get();
+                let up = started.elapsed().as_nanos() as u64;
+                let wait = inner.pending_at.take().map_or(0, |t| t.elapsed().as_nanos() as u64);
+                p.drawn += 1;
+                p.upload_ns += up;
+                p.upload_max_ns = p.upload_max_ns.max(up);
+                p.wait_ns += wait;
+                p.wait_max_ns = p.wait_max_ns.max(wait);
+                inner.perf.set(p);
             }
             self.send(&ToSession::Release { pool: inner.pool.get(), buffer });
         }

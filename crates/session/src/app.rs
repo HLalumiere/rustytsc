@@ -185,6 +185,8 @@ pub struct App {
     pub plan: Option<multi::Plan>,
     /// Connection bar, while fullscreen.
     bar: Option<bar::Bar>,
+    /// `--debug=stats`: the counters at the last `perf:` line.
+    perf: overlay::PerfMark,
     /// The window strip (windowed main window).
     strip: Option<strip::Strip>,
     /// Show the bar in fullscreen (`displayconnectionbar`).
@@ -340,6 +342,7 @@ impl App {
             screen_max: None,
             shown_monitor: None,
             bar: None,
+            perf: Default::default(),
             strip: None,
             dynamic_resolution: true,
             resize_timer: None,
@@ -455,6 +458,7 @@ impl App {
                     self.signed_in_said = true;
                     eprintln!("signed in to the remote computer");
                 }
+                self.start_perf_log();
                 self.shared.desktop().reset(w, h);
                 // RemoteApp shows the remote windows instead, as they come; their frames
                 // are logged all session (windows come and go, change size).

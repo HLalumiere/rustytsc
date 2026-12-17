@@ -38,6 +38,20 @@ pub struct Hosted {
     /// Moved to a window of our own: no more frames to the app, and its going away no
     /// longer ends the session.
     detached: bool,
+    /// For `--debug=stats`: what drawing for the tab costs.
+    pub(super) perf: HostPerf,
+}
+
+/// Counters of the tab's drawing, for `--debug=stats`.
+#[derive(Default, Clone, Copy)]
+pub(super) struct HostPerf {
+    /// Frames sent to the app.
+    pub sent: u64,
+    /// Time spent drawing them into the shared buffers (read-back or CPU copy).
+    pub draw_ns: u64,
+    pub draw_max_ns: u64,
+    /// Times a change waited because the app held both buffers.
+    pub no_buffer: u64,
 }
 
 /// Whether two cursor shapes look the same.
@@ -145,7 +159,7 @@ impl App {
                 Ok(if app.host_readable() { PostAction::Continue } else { PostAction::Remove })
             })
             .map_err(|e| format!("event loop: {e}"))?;
-        self.hosted = Some(Hosted { chan, size: None, pool: 0, bufs: Vec::new(), unsent: Vec::new(), at: (0, 0), cursor: None, detached: false });
+        self.hosted = Some(Hosted { chan, size: None, pool: 0, bufs: Vec::new(), unsent: Vec::new(), at: (0, 0), cursor: None, detached: false, perf: HostPerf::default() });
         // The tab's size comes first: the desktop starts at it. Wait for it a little.
         let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
         while self.host_size().is_none() {
@@ -402,8 +416,12 @@ impl App {
         if h.unsent.is_empty() {
             return;
         }
-        let Some(i) = h.bufs.iter().position(|b| !b.busy) else { return };
+        let Some(i) = h.bufs.iter().position(|b| !b.busy) else {
+            h.perf.no_buffer += 1;
+            return;
+        };
         let stride = size.0 as usize * 4;
+        let started = std::time::Instant::now();
         let rects = std::mem::take(&mut h.bufs[i].stale);
         let desk = shared.desktop();
         let (dw, dh) = (desk.width, desk.height);
@@ -428,6 +446,10 @@ impl App {
             eprintln!("host: drawing the tab: {e}");
             return;
         }
+        let took = started.elapsed().as_nanos() as u64;
+        h.perf.sent += 1;
+        h.perf.draw_ns += took;
+        h.perf.draw_max_ns = h.perf.draw_max_ns.max(took);
         let damage = std::mem::take(&mut h.unsent).into_iter().map(|r| hostproto::Rect { x: r.x.max(0) as u32, y: r.y.max(0) as u32, width: r.width.max(0) as u32, height: r.height.max(0) as u32 }).collect();
         h.bufs[i].busy = true;
         if let Err(e) = h.chan.send(&ToApp::Frame { pool: h.pool, buffer: i as u8, damage }) {

@@ -339,3 +339,69 @@ mod tests {
         assert_eq!(size(830.0), "830 B");
     }
 }
+
+/// `--debug=stats`: how often [`App::log_perf`] writes.
+const PERF_EVERY: Duration = Duration::from_secs(5);
+
+/// The counters at the last `perf:` line.
+#[derive(Default)]
+pub(super) struct PerfMark {
+    at: Option<Instant>,
+    updates: u64,
+    presented: u64,
+    host: super::host::HostPerf,
+}
+
+impl App {
+    /// With `--debug=stats`, write a `perf:` line every [`PERF_EVERY`] from now on,
+    /// whether or not the overlay is open and whether the desktop is shown in our
+    /// window or in a tab: updates from the server, pictures shown, and for a tab what
+    /// drawing into its buffers costs. Used to compare the two (scripts/compare-tab.sh).
+    pub(super) fn start_perf_log(&mut self) {
+        if !crate::flags::debug("stats") || self.perf.at.is_some() {
+            return;
+        }
+        self.perf.at = Some(Instant::now());
+        let _ = self.loop_handle.insert_source(Timer::from_duration(PERF_EVERY), |_, _, app: &mut App| {
+            app.log_perf();
+            TimeoutAction::ToDuration(PERF_EVERY)
+        });
+    }
+
+    fn log_perf(&mut self) {
+        let now = Instant::now();
+        let secs = self.perf.at.map_or(1.0, |t| now.duration_since(t).as_secs_f64()).max(0.001);
+        let updates = self.shared.frames.load(Ordering::Relaxed);
+        let presented = self.win.as_ref().map_or(0, |w| w.presented);
+        let host = self.hosted.as_ref().map(|h| h.perf).unwrap_or_default();
+        let rate = |a: u64, b: u64| a.saturating_sub(b) as f64 / secs;
+        let (dw, dh) = {
+            let d = self.shared.desktop();
+            (d.width, d.height)
+        };
+        let mut line = format!(
+            "{:9.3} perf: desktop {dw}x{dh}, server {:.1}/s, window {:.1}/s, waiting {}, unacknowledged {}",
+            crate::flags::elapsed(),
+            rate(updates, self.perf.updates),
+            rate(presented, self.perf.presented),
+            self.shared.gfx_queued.load(Ordering::Relaxed),
+            self.pending_acks.len()
+        );
+        if self.hosted.is_some() {
+            let sent = host.sent.saturating_sub(self.perf.host.sent);
+            let ns = host.draw_ns.saturating_sub(self.perf.host.draw_ns);
+            let avg = if sent > 0 { ns as f64 / sent as f64 / 1e6 } else { 0.0 };
+            line += &format!(
+                ", tab {:.1}/s, drawing for it {avg:.2} ms avg {:.2} ms max, {} waits for a free buffer",
+                sent as f64 / secs,
+                host.draw_max_ns as f64 / 1e6,
+                host.no_buffer.saturating_sub(self.perf.host.no_buffer)
+            );
+            if let Some(h) = self.hosted.as_mut() {
+                h.perf.draw_max_ns = 0;
+            }
+        }
+        eprintln!("{line}");
+        self.perf = PerfMark { at: Some(now), updates, presented, host: super::host::HostPerf { draw_max_ns: 0, ..host } };
+    }
+}
