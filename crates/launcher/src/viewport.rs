@@ -16,7 +16,7 @@ use std::rc::Rc;
 use glow::HasContext;
 use gtk::prelude::*;
 use gtk::{gdk, glib};
-use hostproto::{shm, Channel, Rect, ToApp, ToSession};
+use hostproto::{shm, Channel, Rect, Scaling, ToApp, ToSession};
 
 const VERTEX: &str = "#version 300 es
 out vec2 uv;
@@ -54,6 +54,8 @@ type HelloFn = Box<dyn Fn(bool, bool)>;
 type MonitorFn = Box<dyn Fn(u32, u32)>;
 /// Called with whether the statistics are shown.
 type StatsFn = Box<dyn Fn(bool)>;
+/// Called with how the desktop fits the view.
+type ScalingFn = Box<dyn Fn(Scaling)>;
 
 /// `RUSTYTSC_TAB_STATS=1`: a `tab perf:` line every this often (to compare a tab with the
 /// session's own window; scripts/compare-tab.sh).
@@ -145,6 +147,8 @@ struct Inner {
     /// The remote monitor shown, of how many, and its size (desktop pixels).
     monitor: Cell<Option<(u32, u32, u32, u32)>>,
     on_monitor: RefCell<Option<MonitorFn>>,
+    scaling: Cell<Scaling>,
+    on_scaling: RefCell<Option<ScalingFn>>,
 }
 
 /// A hosted session's picture and input.
@@ -194,6 +198,8 @@ impl Viewport {
             on_stats: RefCell::new(None),
             monitor: Cell::new(None),
             on_monitor: RefCell::new(None),
+            scaling: Cell::new(Scaling::Resize),
+            on_scaling: RefCell::new(None),
         });
         let v = Viewport { inner };
         if std::env::var_os("RUSTYTSC_TAB_STATS").is_some_and(|s| s == "1") {
@@ -310,6 +316,21 @@ impl Viewport {
     /// Called when the statistics come or go (also by the session's Ctrl+Alt+F12).
     pub fn on_stats(&self, f: impl Fn(bool) + 'static) {
         *self.inner.on_stats.borrow_mut() = Some(Box::new(f));
+    }
+
+    /// How the desktop fits the view, as the session last said.
+    pub fn scaling(&self) -> Scaling {
+        self.inner.scaling.get()
+    }
+
+    /// Fit the desktop to the view so: resize it, or smart sizing (with its shape kept).
+    pub fn set_scaling(&self, s: Scaling) {
+        self.send(&ToSession::Scaling(s));
+    }
+
+    /// Called when the scaling changes.
+    pub fn on_scaling(&self, f: impl Fn(Scaling) + 'static) {
+        *self.inner.on_scaling.borrow_mut() = Some(Box::new(f));
     }
 
     /// Show the next (`true`) or previous remote monitor.
@@ -481,6 +502,12 @@ impl Viewport {
                     if let Some(f) = inner.on_stats.borrow().as_ref() {
                         f(now);
                     }
+                }
+            }
+            ToApp::Scaling(s) => {
+                inner.scaling.set(s);
+                if let Some(f) = inner.on_scaling.borrow().as_ref() {
+                    f(s);
                 }
             }
             ToApp::Monitor { index, count, width, height } => {

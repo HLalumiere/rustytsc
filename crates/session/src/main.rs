@@ -314,9 +314,7 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
                 eprintln!("{} across {} monitors", if span { "spanning" } else { "multi-monitor" }, p.layout.outputs.len());
                 app.plan = Some(p);
                 // Follow monitor changes, as dynamic resolution follows the window.
-                if cfg.display.dynamic_resolution {
-                    app.hotplug = Some(app::multi::Hotplug { span, selected: cfg.display.selected_monitors.clone() });
-                }
+                app.hotplug = Some(app::multi::Hotplug { span, selected: cfg.display.selected_monitors.clone(), follow: cfg.display.dynamic_resolution });
             }
             Err(why) => eprintln!("note: {why}; using one window"),
         }
@@ -343,6 +341,9 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
         ((o.info.logical_width as f64 * k) as u32, (o.info.logical_height as f64 * k) as u32)
     });
     app.dynamic_resolution = cfg.display.dynamic_resolution && !cfg.display.smart_sizing && app.plan.is_none();
+    // Shown by the app: as the file says (smart sizing, or without dynamic resolution,
+    // the picture scales); the app's menus change it.
+    app.set_host_scaling(if cfg.display.dynamic_resolution && !cfg.display.smart_sizing { hostproto::Scaling::Resize } else { hostproto::Scaling::Stretch });
     app.bar_pinned = cfg.display.pin_connection_bar;
     app.set_keyboard_hook(cfg.keyboard_hook);
     app.start_fullscreen = fullscreen;

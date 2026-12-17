@@ -32,7 +32,6 @@ pub struct Manager {
     /// Sessions shown in tabs.
     tabs: adw::TabView,
     /// The tab whose context menu is open.
-    menu_page: RefCell<Option<adw::TabPage>>,
     me: Weak<Manager>,
 }
 
@@ -94,7 +93,6 @@ impl Manager {
             rebuilding: Cell::new(false),
             right: gtk::Stack::new(),
             tabs: adw::TabView::new(),
-            menu_page: RefCell::new(None),
             me: me.clone(),
         });
         m.build();
@@ -187,16 +185,47 @@ impl Manager {
         self.action("connect", |m| m.connect_selected(true));
         self.action("connect-window", |m| m.connect_selected(false));
         self.action("tab-to-window", |m| {
-            let page = m.menu_page.borrow().clone().or_else(|| m.tabs.selected_page());
-            if let Some(p) = page {
+            if let Some(p) = m.tabs.selected_page() {
                 m.move_tab_to_window(&p.child());
             }
         });
         self.action("tab-next-monitor", |m| m.tab_switch_monitor(true));
         self.action("tab-previous-monitor", |m| m.tab_switch_monitor(false));
+        self.action("tab-fullscreen", |m| {
+            if let Some(v) = m.shown_viewport() {
+                v.detach_fullscreen();
+            }
+        });
+        self.action("tab-ctrl-alt-del", |m| {
+            if let Some(v) = m.shown_viewport() {
+                v.ctrl_alt_del();
+            }
+        });
+        {
+            let stats = gio::SimpleAction::new_stateful("tab-statistics", None, &false.to_variant());
+            let me = self.me.clone();
+            stats.connect_activate(move |a, _| {
+                let on = !a.state().and_then(|s| s.get::<bool>()).unwrap_or(false);
+                a.set_state(&on.to_variant());
+                if let Some(v) = me.upgrade().and_then(|m| m.shown_viewport()) {
+                    v.set_stats(on);
+                }
+            });
+            self.win.add_action(&stats);
+            let scaling = gio::SimpleAction::new_stateful("tab-scaling", Some(glib::VariantTy::STRING), &"resize".to_variant());
+            let me = self.me.clone();
+            scaling.connect_activate(move |a, target| {
+                let Some(t) = target.and_then(|t| t.get::<String>()) else { return };
+                let Some(s) = crate::session_window::scaling_of(&t) else { return };
+                a.set_state(&t.to_variant());
+                if let Some(v) = me.upgrade().and_then(|m| m.shown_viewport()) {
+                    v.set_scaling(s);
+                }
+            });
+            self.win.add_action(&scaling);
+        }
         self.action("tab-close", |m| {
-            let page = m.menu_page.borrow().clone().or_else(|| m.tabs.selected_page());
-            if let Some(p) = page {
+            if let Some(p) = m.tabs.selected_page() {
                 m.tabs.close_page(&p);
             }
         });
@@ -314,32 +343,8 @@ impl Manager {
                 view.close_page_finish(page, true);
                 glib::Propagation::Stop
             });
-            // A tab's context menu: move it to a window, switch the remote monitor shown
-            // (with several), or disconnect.
-            let menu = gio::Menu::new();
-            menu.append(Some("Move to Own _Window"), Some("win.tab-to-window"));
-            let monitors = gio::Menu::new();
-            monitors.append(Some("_Next Monitor"), Some("win.tab-next-monitor"));
-            monitors.append(Some("_Previous Monitor"), Some("win.tab-previous-monitor"));
-            menu.append_section(None, &monitors);
-            let last = gio::Menu::new();
-            last.append(Some("_Disconnect"), Some("win.tab-close"));
-            menu.append_section(None, &last);
-            self.tabs.set_menu_model(Some(&menu));
-            let me3 = self.me.clone();
-            self.tabs.connect_setup_menu(move |_, page| {
-                if let Some(m) = me3.upgrade() {
-                    *m.menu_page.borrow_mut() = page.cloned();
-                    let several = page.and_then(viewport_in).is_some_and(|v| v.monitor().is_some());
-                    for name in ["win.tab-next-monitor", "win.tab-previous-monitor"] {
-                        m.win.action_set_enabled(name, several);
-                    }
-                    // The tab bar makes this menu when first opened, after the window's
-                    // popups were hooked: on WSL its window stayed on screen once closed.
-                    let win = m.win.clone();
-                    glib::idle_add_local_once(move || crate::wslg::hook_popovers(win.upcast_ref()));
-                }
-            });
+            // Buttons at the end of the tab bar for the tab shown (no right-click menu).
+            tab_bar.set_end_action_widget(Some(&self.tab_buttons()));
             self.tabs.connect_n_pages_notify(move |_| {
                 if let Some(m) = me.upgrade() {
                     m.show_right();
@@ -349,6 +354,7 @@ impl Manager {
             let me4 = self.me.clone();
             self.tabs.connect_selected_page_notify(move |view| {
                 let (Some(m), Some(page)) = (me4.upgrade(), view.selected_page()) else { return };
+                m.refresh_tab_buttons();
                 let name = page.child().widget_name();
                 if m.selected().is_some_and(|id| id.to_string() == name.as_str()) {
                     return;
@@ -954,9 +960,25 @@ impl Manager {
         page.set_title(&crate::session_window::label(&v.name(), v.monitor()));
         // With several remote monitors, the title says which one shows.
         let (weak, v2) = (page.downgrade(), v.clone());
+        let me = self.me.clone();
         v.on_monitor(move |_, _| {
             if let Some(p) = weak.upgrade() {
                 p.set_title(&crate::session_window::label(&v2.name(), v2.monitor()));
+            }
+            if let Some(m) = me.upgrade() {
+                m.refresh_tab_buttons();
+            }
+        });
+        let me = self.me.clone();
+        v.on_stats(move |_| {
+            if let Some(m) = me.upgrade() {
+                m.refresh_tab_buttons();
+            }
+        });
+        let me = self.me.clone();
+        v.on_scaling(move |_| {
+            if let Some(m) = me.upgrade() {
+                m.refresh_tab_buttons();
             }
         });
         page.set_loading(!v.has_picture());
@@ -966,6 +988,16 @@ impl Manager {
         // Its connection selected, so the tab shows (also when it came from a window).
         self.right.set_visible_child_name("tabs");
         v.widget().grab_focus();
+        self.refresh_tab_buttons();
+    }
+
+    /// Bring the manager forward with the tab showing `widget` in front.
+    pub fn show_tab_of(&self, widget: &gtk::Widget) {
+        if let Some(p) = self.page_of(widget) {
+            self.tabs.set_selected_page(&p);
+            self.win.present();
+            widget.grab_focus();
+        }
     }
 
     /// The session's picture came: its tab stops showing it is loading.
@@ -1005,9 +1037,59 @@ impl Manager {
 
     /// Show the next (`true`) or previous remote monitor in the tab the menu is for.
     fn tab_switch_monitor(&self, next: bool) {
-        let page = self.menu_page.borrow().clone().or_else(|| self.tabs.selected_page());
-        if let Some(v) = page.as_ref().and_then(viewport_in) {
+        if let Some(v) = self.shown_viewport() {
             v.switch_monitor(next);
+        }
+    }
+
+    /// The viewport of the tab shown.
+    fn shown_viewport(&self) -> Option<crate::viewport::Viewport> {
+        self.tabs.selected_page().as_ref().and_then(viewport_in)
+    }
+
+    /// The buttons at the end of the tab bar, for the tab shown.
+    fn tab_buttons(&self) -> gtk::Box {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        row.set_margin_end(4);
+        let button = |icon: &str, tip: &str, action: &str| {
+            let b = gtk::Button::builder().icon_name(icon).tooltip_text(tip).action_name(action).build();
+            b.add_css_class("flat");
+            b
+        };
+        row.append(&button("window-new-symbolic", "Move to its own window", "win.tab-to-window"));
+        row.append(&button("view-fullscreen-symbolic", "Full screen (Ctrl+Alt+Enter)", "win.tab-fullscreen"));
+        let stats = gtk::ToggleButton::builder().icon_name("dialog-information-symbolic").tooltip_text("Statistics (Ctrl+Alt+F12)").action_name("win.tab-statistics").build();
+        stats.add_css_class("flat");
+        row.append(&stats);
+        row.append(&button("go-previous-symbolic", "Previous remote monitor (Ctrl+Alt+PgUp)", "win.tab-previous-monitor"));
+        row.append(&button("go-next-symbolic", "Next remote monitor (Ctrl+Alt+PgDn)", "win.tab-next-monitor"));
+        row.append(&button("input-keyboard-symbolic", "Send Ctrl+Alt+Del", "win.tab-ctrl-alt-del"));
+        let scaling = gtk::MenuButton::builder()
+            .icon_name("zoom-fit-best-symbolic")
+            .tooltip_text("How the remote desktop fits the tab")
+            .menu_model(&crate::session_window::scaling_menu("win.tab-scaling"))
+            .build();
+        scaling.add_css_class("flat");
+        crate::wslg::hook_popovers(scaling.upcast_ref());
+        row.append(&scaling);
+        row.append(&button("network-offline-symbolic", "Disconnect", "win.tab-close"));
+        row
+    }
+
+    /// The tab buttons' state for the tab shown: monitors only with several, the
+    /// statistics and scaling as they are.
+    fn refresh_tab_buttons(&self) {
+        let v = self.shown_viewport();
+        let several = v.as_ref().is_some_and(|v| v.monitor().is_some());
+        for name in ["win.tab-next-monitor", "win.tab-previous-monitor"] {
+            self.win.action_set_enabled(name, several);
+        }
+        let Some(v) = v else { return };
+        if let Some(a) = self.win.lookup_action("tab-statistics").and_downcast::<gio::SimpleAction>() {
+            a.set_state(&v.stats_shown().to_variant());
+        }
+        if let Some(a) = self.win.lookup_action("tab-scaling").and_downcast::<gio::SimpleAction>() {
+            a.set_state(&crate::session_window::scaling_name(v.scaling()).to_variant());
         }
     }
 

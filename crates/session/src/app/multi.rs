@@ -73,6 +73,8 @@ pub struct Hotplug {
     pub span: bool,
     /// `selectedmonitors` (empty: all).
     pub selected: Vec<u32>,
+    /// Lay out again when monitors come and go (dynamic resolution).
+    pub follow: bool,
 }
 
 /// Quiet time after the last output event before re-laying out (a monitor coming or
@@ -105,7 +107,7 @@ impl App {
     /// An output appeared, changed or went away: in a multi-monitor session, lay the
     /// session out again once things settle.
     pub(super) fn outputs_changed(&mut self) {
-        let multi = self.hotplug.is_some() && self.plan.is_some();
+        let multi = self.hotplug.as_ref().is_some_and(|h| h.follow) && self.plan.is_some();
         if !(multi || self.rail_follows_outputs()) || self.session.is_none() {
             return;
         }
@@ -123,9 +125,9 @@ impl App {
     }
 
     /// Shown by the app: the view's size changed; the monitor shown follows it once
-    /// things settle (with dynamic resolution, and not spanning).
+    /// things settle (when the app asks to resize, and not spanning).
     pub(super) fn follow_view_size(&mut self) {
-        if self.hotplug.is_none() || self.session.is_none() || self.plan.as_ref().is_none_or(|p| p.is_span()) {
+        if !self.host_resizes() || self.session.is_none() || self.plan.as_ref().is_none_or(|p| p.is_span()) {
             return;
         }
         if let Some(t) = self.hotplug_timer.take() {
@@ -170,7 +172,7 @@ impl App {
             }
         };
         // Shown by the app, one monitor at a time: that one takes the view's size.
-        let fitted = self.host_size().filter(|_| self.shown_by_app() && !plan.is_span()).map(super::resize::even);
+        let fitted = self.host_size().filter(|_| self.shown_by_app() && self.host_resizes() && !plan.is_span()).map(super::resize::even);
         if let Some((w, h)) = fitted {
             let id = self.shown_monitor.filter(|id| plan.output(*id).is_some()).unwrap_or(plan.primary);
             if let Some(l) = plan.layout.resized(id, w as i32, h as i32) {

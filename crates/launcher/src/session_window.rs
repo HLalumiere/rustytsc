@@ -17,6 +17,7 @@ use gtk::{gdk, gio, glib};
 
 use crate::app::Launcher;
 use crate::viewport::Viewport;
+use hostproto::Scaling;
 
 /// The window's size when the connection doesn't say, in logical pixels.
 const DEFAULT: (i32, i32) = (1280, 800);
@@ -36,6 +37,7 @@ pub fn open(l: &Rc<Launcher>, v: &Viewport, size: Option<(u32, u32)>) -> adw::Ap
     menu.append(Some("Move to _Tab"), Some("win.to-tab"));
     menu.append(Some("_Full Screen"), Some("win.fullscreen"));
     menu.append(Some("_Statistics"), Some("win.statistics"));
+    menu.append_section(None, &scaling_menu("win.scaling"));
     let monitors = gio::Menu::new();
     monitors.append(Some("_Next Monitor"), Some("win.next-monitor"));
     monitors.append(Some("_Previous Monitor"), Some("win.previous-monitor"));
@@ -92,6 +94,16 @@ pub fn open(l: &Rc<Launcher>, v: &Viewport, size: Option<(u32, u32)>) -> adw::Ap
         });
     }
     {
+        let a = scaling_action("scaling", v);
+        win.add_action(&a);
+        let weak = a.downgrade();
+        v.on_scaling(move |s| {
+            if let Some(a) = weak.upgrade() {
+                a.set_state(&scaling_name(s).to_variant());
+            }
+        });
+    }
+    {
         // Next and Previous Monitor (Ctrl+Alt+PgDn and PgUp too): only with several.
         let several = v.monitor().is_some();
         for (name, next) in [("next-monitor", true), ("previous-monitor", false)] {
@@ -141,6 +153,46 @@ pub fn window_of(widget: &gtk::Widget) -> Option<adw::ApplicationWindow> {
     widget.root()?.downcast::<adw::ApplicationWindow>().ok().filter(|w| w.widget_name() == WINDOW_NAME)
 }
 
+/// The scaling choices, as radio items of `action` (mstsc's smart sizing among them).
+pub fn scaling_menu(action: &str) -> gio::Menu {
+    let m = gio::Menu::new();
+    for (label, s) in [
+        ("_Resize the Remote Desktop", Scaling::Resize),
+        ("S_mart Sizing", Scaling::Stretch),
+        ("Smart Sizing, _Keep Aspect Ratio", Scaling::Fit),
+    ] {
+        let item = gio::MenuItem::new(Some(label), None);
+        item.set_action_and_target_value(Some(action), Some(&scaling_name(s).to_variant()));
+        m.append_item(&item);
+    }
+    m
+}
+
+/// A radio action `name` choosing how viewport `v` fits its desktop, showing its state.
+pub fn scaling_action(name: &str, v: &Viewport) -> gio::SimpleAction {
+    let a = gio::SimpleAction::new_stateful(name, Some(glib::VariantTy::STRING), &scaling_name(v.scaling()).to_variant());
+    let v = v.clone();
+    a.connect_activate(move |a, target| {
+        let Some(s) = target.and_then(|t| t.get::<String>()).and_then(|t| scaling_of(&t)) else { return };
+        a.set_state(&scaling_name(s).to_variant());
+        v.set_scaling(s);
+    });
+    a
+}
+
+/// A scaling's name in actions.
+pub fn scaling_name(s: Scaling) -> &'static str {
+    match s {
+        Scaling::Resize => "resize",
+        Scaling::Stretch => "smart-sizing",
+        Scaling::Fit => "keep-aspect-ratio",
+    }
+}
+
+pub fn scaling_of(name: &str) -> Option<Scaling> {
+    [Scaling::Resize, Scaling::Stretch, Scaling::Fit].into_iter().find(|s| scaling_name(*s) == name)
+}
+
 /// Marks our session windows among the app's.
 const WINDOW_NAME: &str = "rustytsc-session";
 
@@ -186,6 +238,14 @@ fn fit(size: Option<(u32, u32)>, scale: f64, room: Option<(i32, i32)>) -> (i32, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scaling_names_go_both_ways() {
+        for s in [Scaling::Resize, Scaling::Stretch, Scaling::Fit] {
+            assert_eq!(scaling_of(scaling_name(s)), Some(s));
+        }
+        assert_eq!(scaling_of("zoom"), None);
+    }
 
     #[test]
     fn titles() {

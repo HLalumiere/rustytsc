@@ -211,16 +211,25 @@ impl Launcher {
                         };
                         l.show_in_window(&v2, size);
                     }
-                    None => {}
+                    // Back to its tab.
+                    None => {
+                        if let Some(m) = l.manager.borrow().clone() {
+                            m.show_tab_of(v2.widget().upcast_ref());
+                        }
+                    }
                 }
                 v2.attach();
             });
         }
         {
-            let w = v.widget().downgrade();
+            // Ctrl+Alt+Enter: the window's full screen, or from a tab the session's own
+            // (it comes back to the tab).
+            let (w, v2) = (v.widget().downgrade(), v.clone());
             v.on_fullscreen(move || {
                 if let Some(w) = w.upgrade() {
-                    crate::session_window::toggle_fullscreen_of(w.upcast_ref());
+                    if !crate::session_window::toggle_fullscreen_of(w.upcast_ref()) {
+                        v2.detach_fullscreen();
+                    }
                 }
             });
         }

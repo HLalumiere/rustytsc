@@ -26,7 +26,7 @@ pub mod shm;
 pub const OPTION: &str = "--host-fd";
 
 /// The protocol version, sent in [`ToApp::Hello`]; the app refuses another.
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 
 /// The largest message (header excluded): a 512 × 512 cursor, or a clipboard chunk.
 pub const MAX_MESSAGE: usize = 4 * 1024 * 1024;
@@ -135,6 +135,39 @@ pub enum ToApp {
     /// 0) of `count`, `width` × `height` desktop pixels. Sent on attaching and on each
     /// change; `count` 1 or less: no choice.
     Monitor { index: u32, count: u32, width: u32, height: u32 },
+    /// How the desktop fits the view (sent on attaching and when it changes).
+    Scaling(Scaling),
+}
+
+/// How the remote desktop fits the app's view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scaling {
+    /// The remote desktop (with several monitors, the one shown) takes the view's size.
+    Resize,
+    /// The desktop keeps its size; the picture is stretched to the view.
+    Stretch,
+    /// The desktop keeps its size; the picture is scaled to fit, its shape kept, black
+    /// around it.
+    Fit,
+}
+
+impl Scaling {
+    fn code(self) -> u8 {
+        match self {
+            Scaling::Resize => 0,
+            Scaling::Stretch => 1,
+            Scaling::Fit => 2,
+        }
+    }
+
+    fn from_code(c: u8) -> Result<Self, Error> {
+        Ok(match c {
+            0 => Scaling::Resize,
+            1 => Scaling::Stretch,
+            2 => Scaling::Fit,
+            _ => return bad("unknown scaling"),
+        })
+    }
 }
 
 /// Keyboard combinations the app sends rather than captures.
@@ -197,7 +230,7 @@ pub enum ToSession {
     ClipData { mime: String, data: Vec<u8>, more: bool },
     Detach(Detach),
     Attach,
-    SmartSizing(bool),
+    Scaling(Scaling),
     Stats(bool),
     SendKeys(Keys),
     Disconnect,
@@ -444,6 +477,10 @@ impl Message for ToApp {
                 }
                 16
             }
+            ToApp::Scaling(s) => {
+                w.u8(s.code());
+                17
+            }
         };
         (tag, w.buf, fds)
     }
@@ -521,6 +558,7 @@ impl Message for ToApp {
                 }
                 ToApp::Monitor { index, count, width, height }
             }
+            17 => ToApp::Scaling(Scaling::from_code(r.u8()?)?),
             _ => return bad(format!("unknown message {tag}")),
         };
         r.end()?;
@@ -623,8 +661,8 @@ impl Message for ToSession {
                 14
             }
             ToSession::Attach => 15,
-            ToSession::SmartSizing(on) => {
-                w.bool(*on);
+            ToSession::Scaling(s) => {
+                w.u8(s.code());
                 16
             }
             ToSession::Stats(on) => {
@@ -708,7 +746,7 @@ impl Message for ToSession {
                 _ => return bad("unknown detach target"),
             }),
             15 => ToSession::Attach,
-            16 => ToSession::SmartSizing(r.bool()?),
+            16 => ToSession::Scaling(Scaling::from_code(r.u8()?)?),
             17 => ToSession::Stats(r.bool()?),
             18 => ToSession::SendKeys(match r.u8()? {
                 0 => Keys::CtrlAltDel,
@@ -969,7 +1007,8 @@ mod tests {
             ToSession::Detach(Detach::Fullscreen { monitors: vec![0, 1] }),
             ToSession::Detach(Detach::Fullscreen { monitors: vec![] }),
             ToSession::Attach,
-            ToSession::SmartSizing(true),
+            ToSession::Scaling(Scaling::Fit),
+            ToSession::Scaling(Scaling::Resize),
             ToSession::Stats(false),
             ToSession::SendKeys(Keys::CtrlAltDel),
             ToSession::Disconnect,
@@ -1001,6 +1040,7 @@ mod tests {
         assert!(matches!(round_app(ToApp::Detached), ToApp::Detached));
         assert!(matches!(round_app(ToApp::Attached), ToApp::Attached));
         assert!(matches!(round_app(ToApp::WantAttach), ToApp::WantAttach));
+        assert!(matches!(round_app(ToApp::Scaling(Scaling::Stretch)), ToApp::Scaling(Scaling::Stretch)));
         assert!(matches!(
             round_app(ToApp::Monitor { index: 1, count: 3, width: 1920, height: 1080 }),
             ToApp::Monitor { index: 1, count: 3, width: 1920, height: 1080 }
