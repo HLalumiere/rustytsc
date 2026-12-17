@@ -16,7 +16,8 @@
 #      gives the shortcuts back at once, and the keys stay local (sway's bindings fire).
 # The remote gets Alt+Tab, the Windows key and Esc. Clicks are at fixed points of the
 # 1600x1000 output, so a change in the header or tab bar layout needs them updated
-# (--keep leaves everything running; take a picture with grim to look).
+# (--keep leaves everything running; take a picture with grim to look). Interrupted, or
+# past 5 minutes, it stops the session, the app and sway itself.
 # Needs sway, grim (only for looking), gcc and wayland-scanner. Logs in /tmp/rt-sway.
 set -u
 HOST=${1:?usage: scripts/shortcut-smoke.sh HOST [--keep]}
@@ -50,6 +51,11 @@ stop() {
     pkill -f "sway -d -c $W/sway.cfg" 2>/dev/null
 }
 
+# Interrupted or out of time: nothing left running (the session disconnects first).
+trap 'echo "interrupted: stopping the session, the app and sway"; stop; exit 130' INT TERM
+( sleep 300; echo "FAIL: over 5 minutes, stopping"; kill -TERM $$ ) &
+WATCHDOG=$!
+
 pkill -f "sway -d -c $W/sway.cfg" 2>/dev/null; sleep 0.5
 rm -rf "$W"; mkdir -p "$W"
 build
@@ -77,14 +83,14 @@ for _ in $(seq 120); do grep -aq "session 1: connected\|session 1: exited" "$W/a
 grep -aq "session 1: connected" "$W/app.log" || { echo "the session didn't connect (see $W/app.log)"; stop; exit 2; }
 sleep 3
 
-click() { "$W/vp" 1600 1000 "$1" "$2"; sleep 1; }
+click() { timeout 20 "$W/vp" 1600 1000 "$1" "$2"; sleep 1; }
 keys_count() { grep -ac "host: Key" "$W/app.log"; }
 
 # Alt+Tab and the Windows key (a modifier event first: wlroots switches to a new virtual
 # keyboard on its first event, and sends keys held then in `enter`, not as presses);
 # Esc closes the remote's Start menu. `$1`: seconds to wait before typing.
 type_keys() {
-    "$W/vk" m0 "s$(( ${1:-0} * 1000 + 300 ))" +56 m8 +15 -15 -56 m0 s300 +125 -125 s300 +1 -1 s500
+    timeout 30 "$W/vk" m0 "s$(( ${1:-0} * 1000 + 300 ))" +56 m8 +15 -15 -56 m0 s300 +125 -125 s300 +1 -1 s500
 }
 
 # Expect the keys at the remote (`remote`) or at sway (`local`).
@@ -132,5 +138,6 @@ if [ "$KEEP" = --keep ]; then
 else
     stop
 fi
+kill "$WATCHDOG" 2>/dev/null
 [ $FAILED = 0 ] && echo "all passed" || echo "some failed (logs in $W)"
 exit $FAILED
