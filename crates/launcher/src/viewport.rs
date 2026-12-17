@@ -328,6 +328,13 @@ impl Viewport {
         *self.inner.on_monitor.borrow_mut() = Some(Box::new(f));
     }
 
+    /// Back to the desktop's own cursor, before the view leaves its place: GTK keeps the
+    /// cursor a removed widget set until the pointer moves onto another (seen live: no
+    /// cursor after closing a tab; likely the remote one, hidden as the session ended).
+    pub fn reset_cursor(&self) {
+        self.inner.area.set_cursor(None);
+    }
+
     /// Ask the session to end.
     pub fn disconnect(&self) {
         self.send(&ToSession::Disconnect);
@@ -372,6 +379,9 @@ impl Viewport {
 
     fn closed(&self) -> bool {
         if !self.inner.closed.replace(true) {
+            // Its tab or window goes next: not with the remote cursor (often hidden as
+            // the session ends) left on the pointer.
+            self.reset_cursor();
             if let Some(f) = self.inner.on_closed.borrow().as_ref() {
                 f();
             }

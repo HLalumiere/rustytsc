@@ -305,6 +305,7 @@ impl Manager {
                     if !v.take_moving() {
                         v.disconnect();
                     }
+                    v.reset_cursor();
                 }
                 // The viewport is free to show elsewhere.
                 if let Ok(holder) = page.child().downcast::<adw::Bin>() {
