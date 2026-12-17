@@ -77,6 +77,7 @@ Everything here was tested live against a Windows 11 host on WSLg, unless it say
 - **Keyboard input** follows the **remote** session's language and layout, as mstsc does. Lock keys are synchronized, and input methods fall back to Unicode.
 - **Mouse:** all five buttons, plus high-resolution and horizontal wheels.
 - **Server cursors**, including hidden cursors.
+- **One design for every desktop:** WSLg's quirks are worked around only where they can't be the same everywhere (the app id it matches, RemoteApp cursor scaling and menus, the window shadow), recognised by its Wayland socket; the rest (dropping hidden popups, hiding the pointer with one transparent pixel, waiting for the screens to settle) is what every desktop gets.
 - Built, but needs a bare-metal check (WSLg can't do these):
   - **Shortcut capture** (`keyboardhook`: Alt+Tab and the Windows key go to the remote session);
   - **Relative mouse mode** (Ctrl+Alt+M) for games and 3D programs.

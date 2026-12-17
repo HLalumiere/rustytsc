@@ -135,7 +135,7 @@ pub fn quiet_driver_probing() {
     if std::env::var_os("EGL_LOG_LEVEL").is_none() {
         std::env::set_var("EGL_LOG_LEVEL", "fatal");
     }
-    if std::env::var_os("GALLIUM_DRIVER").is_none() && std::path::Path::new("/dev/dxg").exists() {
+    if std::env::var_os("GALLIUM_DRIVER").is_none() && promptproto::has_dxg() {
         std::env::set_var("GALLIUM_DRIVER", "d3d12");
     }
 }

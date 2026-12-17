@@ -893,19 +893,15 @@ impl App {
                 let _ = p.set_cursor(&self.conn, CursorIcon::Default);
                 return;
             }
-            // WSLg ignores "no cursor" (the last one stays) and shows a transparent one
-            // as a black square of its size: there, hide behind a single transparent pixel.
-            CursorShape::Hidden if std::path::Path::new("/dev/dxg").exists() => Arc::new(CursorImage {
+            // A single transparent pixel, on every compositor: WSLg ignores "no cursor"
+            // (the last one stays) and shows a bigger transparent one as a black square.
+            CursorShape::Hidden => Arc::new(CursorImage {
                 width: 1,
                 height: 1,
                 hotspot_x: 0,
                 hotspot_y: 0,
                 argb: vec![0; 4],
             }),
-            CursorShape::Hidden => {
-                p.pointer().set_cursor(serial, None, 0, 0);
-                return;
-            }
             CursorShape::Image(img) => img.clone(),
         };
         // Logical pixels per desktop pixel. RemoteApp: Windows draws the cursor at the
@@ -923,7 +919,7 @@ impl App {
         // 200 % goes in halved, with its hotspot in screen pixels: the full-size image's
         // hotspot, not the halved one's doubled again (which loses its odd pixel).
         let hotspot = (img.hotspot_x, img.hotspot_y);
-        let (img, ratio) = match (self.rail_scale(), caps::is_wsl()) {
+        let (img, ratio) = match (self.rail_scale(), caps::is_wslg()) {
             (Some(s), true) if s.round() >= 2.0 => (Arc::new(img.shrunk(s.round() as u32)), 1.0),
             _ => (img, ratio),
         };

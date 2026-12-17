@@ -538,7 +538,12 @@ impl Viewport {
                 inner.area.set_cursor(Some(&gdk::Cursor::from_texture(&tex, hot_x as i32, hot_y as i32, None)));
             }
             ToApp::CursorNamed(name) => inner.area.set_cursor_from_name(Some(&name)),
-            ToApp::CursorHidden => inner.area.set_cursor_from_name(Some("none")),
+            // A single transparent pixel, not GTK's "none" (no cursor), which WSLg
+            // ignores: the last one stayed. The same on every compositor.
+            ToApp::CursorHidden => {
+                let tex = gdk::MemoryTexture::new(1, 1, gdk::MemoryFormat::B8g8r8a8Premultiplied, &glib::Bytes::from_static(&[0; 4]), 4);
+                inner.area.set_cursor(Some(&gdk::Cursor::from_texture(&tex, 0, 0, None)));
+            }
             ToApp::Attached => {
                 inner.detached.set(false);
                 // A new pool comes once the session knows the tab's size.

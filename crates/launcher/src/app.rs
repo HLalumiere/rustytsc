@@ -368,7 +368,7 @@ impl Launcher {
     pub fn show_manager_from(self: &Rc<Self>, dialog: &Rc<Dialog>) {
         self.show_manager();
         if self.manager.borrow().is_some() {
-            crate::wslg::hide(&dialog.window());
+            crate::surfaces::hide(&dialog.window());
             *self.manager_from.borrow_mut() = Some(dialog.clone());
         }
     }

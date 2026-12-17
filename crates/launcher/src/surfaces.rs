@@ -1,20 +1,18 @@
-//! WSLg shows each Wayland popup (a drop-down's list, a menu, a tooltip) as a Windows
-//! window of its own, and keeps that window on screen after GTK hides the popup: GTK
-//! keeps the popup's surface for next time, and WSLg only removes the window when the
-//! surface goes. So on WSL, a popup's surface is dropped each time it closes (GTK makes
-//! a new one when it opens again).
+//! Surfaces of hidden popups and windows are dropped, on every desktop. GTK keeps a
+//! hidden one's surface for next time; WSLg shows each Wayland popup (a drop-down's
+//! list, a menu, a tooltip) and window as a Windows window of its own and removes that
+//! only when the surface goes. Dropping it costs GTK a new surface when it shows again,
+//! anywhere, so one way serves all.
 //!
-//! Seen live: after a drop-down closed, its list stayed where it had opened while the
-//! dialog moved away, and the Windows window list showed it as an untitled RAIL_WINDOW.
+//! Seen live on WSLg: after a drop-down closed, its list stayed where it had opened while
+//! the dialog moved away, and the Windows window list showed it as an untitled
+//! RAIL_WINDOW.
 
 use gtk::prelude::*;
 
-/// Drop the surface of every popup in `root` when it closes, on WSL: popovers now, and
-/// tooltip windows as they are added (GTK makes them children of the window).
+/// Drop the surface of every popup in `root` when it closes: popovers now, and tooltip
+/// windows as they are added (GTK makes them children of the window).
 pub fn fix_popups(root: &gtk::Window) {
-    if !promptproto::is_wsl() {
-        return;
-    }
     hook_popovers(root.upcast_ref());
     let children = root.observe_children();
     children.connect_items_changed(|list, pos, _, added| {
@@ -30,9 +28,6 @@ pub fn fix_popups(root: &gtk::Window) {
 
 /// The popovers under `w` (drop-downs', menu buttons'), for rows added later too.
 pub fn hook_popovers(w: &gtk::Widget) {
-    if !promptproto::is_wsl() {
-        return;
-    }
     if w.is::<gtk::Popover>() {
         hook(w);
     }
@@ -44,8 +39,8 @@ pub fn hook_popovers(w: &gtk::Widget) {
 }
 
 /// Once per widget: when it unmaps, unrealize it once GTK is done hiding it.
-/// Hide `win`; on WSL, drop its surface too, or WSLg keeps its Windows window on screen
-/// (as for popups). GTK makes a new surface when it is shown again, at its old size; where
+/// Hide `win` and drop its surface (WSLg would keep its Windows window on screen, as for
+/// popups). GTK makes a new surface when it is shown again, at its old size; where
 /// it goes is the compositor's choice (Wayland gives apps no say).
 ///
 /// Seen live and in a probe: the dialog hidden for the connection manager stayed listed
@@ -56,9 +51,6 @@ pub fn hide(win: &gtk::Window) {
     win.set_visible(false);
     if w > 0 && h > 0 {
         win.set_default_size(w, h);
-    }
-    if !promptproto::is_wsl() {
-        return;
     }
     let w = win.clone();
     gtk::glib::idle_add_local_once(move || drop_surface(&w));
@@ -104,13 +96,13 @@ fn hook(w: &gtk::Widget) {
     });
 }
 
-/// On WSL, a window's shadow only as wide as GTK's resize band (12 px). WSLg makes the
+/// Under WSLg, a window's shadow only as wide as GTK's resize band (12 px). WSLg makes the
 /// whole surface, shadow included, one Windows window, but only the window and that band
 /// take input; past it, the last cursor (a resize arrow) stayed on screen with nothing
 /// behind it (Wayland trace, 2026-12-09: no pointer event beyond the band, and GTK's
 /// cursor requests after leaving are ignored). The shadow drawn stays a small one.
 pub fn fit_shadows() {
-    if !promptproto::is_wsl() {
+    if !promptproto::is_wslg() {
         return;
     }
     let Some(display) = gtk::gdk::Display::default() else { return };

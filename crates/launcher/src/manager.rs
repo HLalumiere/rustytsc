@@ -97,7 +97,7 @@ impl Manager {
         });
         m.build();
         crate::window::fix_app_id(m.win.upcast_ref());
-        crate::wslg::fix_popups(m.win.upcast_ref());
+        crate::surfaces::fix_popups(m.win.upcast_ref());
         // Open the directory (the keyring, else its password), then fill the tree.
         let me = Rc::downgrade(&m);
         launcher.open_directory(
@@ -763,7 +763,7 @@ impl Manager {
             let p = p.clone();
             glib::idle_add_local_once(move || p.unparent());
         });
-        crate::wslg::hook_popovers(pop.upcast_ref());
+        crate::surfaces::hook_popovers(pop.upcast_ref());
         pop.popup();
     }
 
@@ -1074,7 +1074,7 @@ impl Manager {
             .menu_model(&crate::session_window::scaling_menu("win.tab-scaling"))
             .build();
         scaling.add_css_class("flat");
-        crate::wslg::hook_popovers(scaling.upcast_ref());
+        crate::surfaces::hook_popovers(scaling.upcast_ref());
         row.append(&scaling);
         row.append(&button("view-fullscreen-symbolic", "Full screen (Ctrl+Alt+Enter)", "win.tab-fullscreen"));
         row.append(&button("go-previous-symbolic", "Previous remote monitor (Ctrl+Alt+PgUp)", "win.tab-previous-monitor"));

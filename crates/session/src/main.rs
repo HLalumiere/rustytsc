@@ -206,26 +206,30 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
     for _ in 0..2 {
         queue.roundtrip(&mut app).map_err(|e| format!("Wayland: {e}"))?;
     }
-    // WSLg sends its screens one by one, and, just started, shows one 640x480 screen
-    // until Windows sends it the real ones: a session sized from a list caught halfway
-    // stays that small. Wait until the list holds still for 300 ms (3 s at most).
-    if std::env::var_os("WSL_DISTRO_NAME").is_some() {
+    // A compositor may send its screens one by one (WSLg does), and WSLg, just started,
+    // shows one 640x480 screen until Windows sends it the real ones: a session sized from
+    // a list caught halfway stays that small. Wait until the list holds still: 100 ms
+    // where it never moved (every desktop), 300 ms once it did or was that placeholder
+    // (3 s at most).
+    {
         let snapshot = |a: &App| outputs::listing(&a.outputs());
         let placeholder = |a: &App| {
             let o = a.outputs();
             o.len() == 1 && (o[0].info.pixel_width, o[0].info.pixel_height) == (640, 480)
         };
         let start = std::time::Instant::now();
-        let (mut last, mut still) = (snapshot(&app), 0);
-        while still < 3 && start.elapsed() < std::time::Duration::from_secs(3) {
+        let (mut last, mut still, mut moved) = (snapshot(&app), 0, placeholder(&app));
+        while still < if moved { 3 } else { 1 } && start.elapsed() < std::time::Duration::from_secs(3) {
             std::thread::sleep(std::time::Duration::from_millis(100));
             queue.roundtrip(&mut app).map_err(|e| format!("Wayland: {e}"))?;
             let now = snapshot(&app);
-            still = if now == last && !placeholder(&app) { still + 1 } else { 0 };
+            let steady = now == last && !placeholder(&app);
+            moved |= !steady;
+            still = if steady { still + 1 } else { 0 };
             last = now;
         }
         if flags::debug("rail") || flags::debug("window") {
-            eprintln!("waited {} ms for WSLg's screens to settle", start.elapsed().as_millis());
+            eprintln!("waited {} ms for the screens to settle", start.elapsed().as_millis());
         }
     }
     if opts.list {

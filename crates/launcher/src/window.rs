@@ -235,12 +235,12 @@ fn app_icon() -> gdk::Texture {
     gdk::Texture::from_bytes(&glib::Bytes::from_static(png)).expect("the built-in icon is a PNG")
 }
 
-/// On WSL, WSLg matches a window to its desktop entry by the entry's last name part only
+/// Under WSLg, it matches a window to its desktop entry by the entry's last name part only
 /// (see `promptproto::app_id`), so the window says `rustytsc` there. Set when it maps:
 /// GtkApplication sets the full id while the window realizes, after a realize handler
 /// (a Wayland trace showed only `io.github.hlalumiere.rustytsc`, so no taskbar icon).
 pub fn fix_app_id(win: &gtk::Window) {
-    if !promptproto::is_wsl() {
+    if !promptproto::is_wslg() {
         return;
     }
     win.connect_map(|w| {
@@ -661,7 +661,7 @@ impl Dialog {
         view.set_content(Some(&self.toasts));
         self.win.set_content(Some(&crate::resize::with_grips(self.win.upcast_ref(), &view)));
         self.win.set_default_widget(Some(&connect));
-        crate::wslg::fix_popups(self.win.upcast_ref());
+        crate::surfaces::fix_popups(self.win.upcast_ref());
         // An entry is edited with its settings in view.
         if self.entry.is_some() {
             show.set_active(true);
@@ -1055,7 +1055,7 @@ impl Dialog {
         if let Some(old) = self.options.child_by_name("search") {
             self.options.remove(&old);
         }
-        crate::wslg::hook_popovers(page.upcast_ref());
+        crate::surfaces::hook_popovers(page.upcast_ref());
         self.options.add_named(&page, Some("search"));
         self.options.set_visible_child_name("search");
         self.refresh();

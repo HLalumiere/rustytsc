@@ -45,7 +45,9 @@ else
     done
     install -Dm644 "$here/data/icons/$NAME.svg" "$icons/scalable/apps/$NAME.svg"
     mkdir -p "$apps"
-    if [ -e /dev/dxg ]; then
+    # WSLg's compositor (its socket under /mnt/wslg; sudo drops WAYLAND_DISPLAY, so the
+    # folder tells) finds icons by path only.
+    if [ -d /mnt/wslg ]; then
         sed "s|^Icon=.*|Icon=$icons/96x96/apps/$NAME.png|" "$here/data/$NAME.desktop" > "$apps/$NAME.desktop"
     else
         install -m644 "$here/data/$NAME.desktop" "$apps/$NAME.desktop"

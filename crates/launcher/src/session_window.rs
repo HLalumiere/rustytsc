@@ -73,7 +73,7 @@ pub fn open(l: &Rc<Launcher>, v: &Viewport, size: Option<(u32, u32)>) -> adw::Ap
         let (w, v) = (win.clone(), v.clone());
         add_action(&win, "fullscreen", move || {
             v.detach_fullscreen();
-            crate::wslg::hide(w.upcast_ref());
+            crate::surfaces::hide(w.upcast_ref());
         });
     }
     {
@@ -137,7 +137,7 @@ pub fn open(l: &Rc<Launcher>, v: &Viewport, size: Option<(u32, u32)>) -> adw::Ap
         });
     }
     crate::window::fix_app_id(win.upcast_ref());
-    crate::wslg::fix_popups(win.upcast_ref());
+    crate::surfaces::fix_popups(win.upcast_ref());
     win.present();
     v.widget().grab_focus();
     win
