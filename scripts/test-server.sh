@@ -5,7 +5,8 @@
 # come through the shared buffers, that it follows a size change, and that its pointer
 # reaches the server.
 #
-#   scripts/test-server.sh
+#   scripts/test-server.sh                the check
+#   scripts/test-server.sh --build-only   only build the server (the live test runner uses it)
 #
 # The Sample server speaks TLS without NLA and draws with RemoteFX or NSCodec surface
 # bits, not the graphics pipeline: this covers the session's classic drawing path, its
@@ -40,6 +41,11 @@ if [ ! -x "$SERVER" ]; then
         -DWITH_CLANG_FORMAT=OFF -DWITH_INSTALL_CLIENT_DESKTOP_FILES=OFF > "$W/configure.log" 2>&1 \
         || { tail -30 "$W/configure.log"; fail "configuring the server"; }
     ninja -C "$BUILD" sfreerdp-server > "$W/build.log" 2>&1 || { tail -30 "$W/build.log"; fail "building the server"; }
+fi
+if [ "${1:-}" = --build-only ]; then
+    rm -rf "$W"
+    echo "built: $SERVER"
+    exit 0
 fi
 [ -x "$BIN/rustytsc-session" ] && [ -x "$BIN/examples/hostprobe" ] \
     || fail "build first: scripts/cargo.sh build -p rustytsc-session -p hostproto --examples"

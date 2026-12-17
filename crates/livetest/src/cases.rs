@@ -48,6 +48,20 @@ pub struct Session {
     /// Added to every member's own list.
     #[serde(default)]
     pub allow_errors: Vec<String>,
+    /// Run against the test server (FreeRDP's Sample server, which the runner starts on
+    /// this machine) instead of the remote computer: for what only our side decides. It
+    /// takes any account, and its certificate is accepted ahead unless
+    /// `certificate_question`.
+    #[serde(default)]
+    pub test_server: bool,
+    /// With the test server: let its certificate be asked about, as for a new computer.
+    #[serde(default)]
+    pub certificate_question: bool,
+    /// With the test server: the session's questions in its terminal and what the runner
+    /// types for each, as `["Password:", "anything"]` (part of the question's
+    /// text, then the answer). The questions and answers go to the log as `tty:` lines.
+    #[serde(default)]
+    pub answers: Vec<(String, String)>,
 }
 
 /// What the runner launches once: a session's cases, or one case alone.
@@ -128,6 +142,20 @@ pub struct Case {
     /// then a drive added outside the signature).
     #[serde(default)]
     pub sign: Option<String>,
+    /// Run against the test server (FreeRDP's Sample server, which the runner starts on
+    /// this machine) instead of the remote computer: for what only our side decides. It
+    /// takes any account, and its certificate is accepted ahead unless
+    /// `certificate_question`.
+    #[serde(default)]
+    pub test_server: bool,
+    /// With the test server: let its certificate be asked about, as for a new computer.
+    #[serde(default)]
+    pub certificate_question: bool,
+    /// With the test server: the session's questions in its terminal and what the runner
+    /// types for each, as `["Password:", "anything"]` (part of the question's
+    /// text, then the answer). The questions and answers go to the log as `tty:` lines.
+    #[serde(default)]
+    pub answers: Vec<(String, String)>,
     /// What to check, in order, each with the steps to see it when they aren't obvious.
     pub expect: Vec<Check>,
     /// Decided by the automatic checks alone: no verdict is asked, and the case isn't in
@@ -215,6 +243,8 @@ pub struct Target {
     pub monitors: Vec<u32>,
     /// `vid:pid` of a USB device plugged in here (not a hub), for `{usb_device}`.
     pub usb_device: Option<String>,
+    /// For the test server: its certificate's `sha256:…` fingerprint and its PEM.
+    pub server_certificate: Option<(String, String)>,
 }
 
 impl Target {
@@ -258,6 +288,12 @@ impl Catalogue {
             check("credentials", &case.credentials, &["normal", "wrong-first", "prompt", "none"])?;
             check("build", &case.build, &["debug", "release", "system"])?;
             check("exit", &case.exit, &["zero", "nonzero", "any"])?;
+            if (case.certificate_question || !case.answers.is_empty()) && !case.test_server {
+                return Err(format!("case {}: certificate_question and answers are for the test server only", case.id));
+            }
+            if !case.answers.is_empty() && case.launcher {
+                return Err(format!("case {}: answers are typed in a session's terminal, not the launcher's dialogs", case.id));
+            }
             if let Some(s) = &case.sign {
                 check("sign", s, &["valid", "tampered"])?;
             }
@@ -298,9 +334,15 @@ impl Catalogue {
                     || case.credentials != "normal"
                     || case.build != "debug"
                     || case.no_connect
-                    || case.sign.is_some();
+                    || case.sign.is_some()
+                    || case.test_server
+                    || case.certificate_question
+                    || !case.answers.is_empty();
                 if own {
-                    return Err(format!("case {id} is in session {} but sets its own setup (rdp, raw, args, env, encoding, credentials, build, no_connect or sign)", s.id));
+                    return Err(format!(
+                        "case {id} is in session {} but sets its own setup (rdp, raw, args, env, encoding, credentials, build, no_connect, sign, test_server, certificate_question or answers)",
+                        s.id
+                    ));
                 }
                 case.session = Some(s.id.clone());
                 case.rdp = s.rdp.clone();
@@ -311,6 +353,9 @@ impl Catalogue {
                 case.env = s.env.clone();
                 case.credentials = s.credentials.clone();
                 case.build = s.build.clone();
+                case.test_server = s.test_server;
+                case.certificate_question = s.certificate_question;
+                case.answers = s.answers.clone();
                 case.allow_errors.extend(s.allow_errors.iter().cloned());
             }
         }
@@ -349,6 +394,16 @@ impl Case {
     /// account: it connects, imports the case's file, or waits for a connection.
     pub fn needs_remote(&self) -> bool {
         !self.no_connect || !self.before.is_empty() || self.require_log.iter().any(|l| l.contains("connected"))
+    }
+
+    /// Whether it needs the remote computer you name (not the test server).
+    pub fn needs_host(&self) -> bool {
+        self.needs_remote() && !self.test_server
+    }
+
+    /// Whether it needs the test server.
+    pub fn needs_test_server(&self) -> bool {
+        self.needs_remote() && self.test_server
     }
 
     /// Whether it uses the monitors picked for the multi-monitor cases.
@@ -409,7 +464,7 @@ mod tests {
     #[test]
     fn every_case_generates_a_file_that_parses_back() {
         let signer = Some(rdpfile::sign::self_signed("rustytsc live test").unwrap());
-        let target = Target { host: "test-host.example:3390".into(), gateway: Some("gw.example".into()), monitors: vec![0, 1, 2], usb_device: Some("0bda:5856".into()), signer };
+        let target = Target { host: "test-host.example:3390".into(), gateway: Some("gw.example".into()), monitors: vec![0, 1, 2], usb_device: Some("0bda:5856".into()), signer, server_certificate: None };
         let dir = std::env::temp_dir().join(format!("livetest-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let c = catalogue();
@@ -453,7 +508,7 @@ mod tests {
 
     #[test]
     fn placeholders_fill_in() {
-        let t = Target { host: "h:1".into(), gateway: None, monitors: vec![2, 0, 1], usb_device: None, signer: None };
+        let t = Target { host: "h:1".into(), gateway: None, monitors: vec![2, 0, 1], usb_device: None, signer: None, server_certificate: None };
         assert_eq!(t.fill("/v:{host} {monitors} {monitors_subset}"), "/v:h:1 2,0,1 2,0");
     }
 
@@ -476,6 +531,29 @@ mod tests {
         assert!(Catalogue::parse(&format!("{session}{}", member.replace("expect", "args=[\"/h:1\"]\nexpect"))).is_err(), "member with its own setup");
         assert!(Catalogue::parse(&format!("{session}{}{member}", session.replace("id=\"s\"", "id=\"s2\""))).is_err(), "member twice");
         assert!(Catalogue::parse(&format!("{session}{member}{}", one.replace("\"X\"", "\"Y\"").replace("\"g\"", "\"s\""))).is_err(), "a group named like a session");
+    }
+
+    #[test]
+    fn the_test_server_and_its_answers() {
+        let one = "[[case]]\nid=\"X\"\narea=\"a\"\ntitle=\"t\"\ngroup=\"g\"\nexpect=[\"p\"]\n";
+        let with = |extra: &str| one.replace("expect", &format!("{extra}\nexpect"));
+        let answers = "answers=[[\"Password:\", \"x\"]]";
+        let c = Catalogue::parse(&with(&format!("test_server=true\n{answers}"))).unwrap();
+        let case = &c.cases[0];
+        assert!(case.needs_test_server() && !case.needs_host());
+        assert_eq!(case.answers, [("Password:".to_string(), "x".to_string())]);
+        assert!(Catalogue::parse(one).unwrap().cases[0].needs_host());
+        // Typing answers or skipping the certificate is for the test server only, and
+        // answers go to a session's terminal, not the launcher's dialogs.
+        assert!(Catalogue::parse(&with(answers)).is_err());
+        assert!(Catalogue::parse(&with("certificate_question=true")).is_err());
+        assert!(Catalogue::parse(&with(&format!("test_server=true\nlauncher=true\n{answers}"))).is_err());
+        // A session's members take it from the session, and set none of their own.
+        let member = one.replace("group=\"g\"\n", "");
+        let session = format!("[[session]]\nid=\"s\"\ntitle=\"t\"\ncases=[\"X\"]\ntest_server=true\n{answers}\n");
+        let c = Catalogue::parse(&format!("{session}{member}")).unwrap();
+        assert!(c.cases[0].test_server && c.cases[0].answers.len() == 1);
+        assert!(Catalogue::parse(&format!("{session}{}", member.replace("expect", "test_server=true\nexpect"))).is_err());
     }
 
     #[test]

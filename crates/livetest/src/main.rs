@@ -16,6 +16,7 @@
 
 mod cases;
 mod sanitize;
+mod testserver;
 
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
@@ -49,6 +50,9 @@ struct CaseResult {
     /// The shared session it ran in, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     session: Option<String>,
+    /// It ran against the test server, not the remote computer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    test_server: bool,
     /// `pass`, `fail` or `skip`.
     status: String,
     /// Why it was skipped (or your note).
@@ -605,7 +609,40 @@ fn launch(case: &Case, target: &Target, file: &Path, log: &Path, account: &str, 
             cmd.arg("--connect-untrusted");
         }
     }
+    if let (true, Some((fingerprint, pem))) = (case.test_server, &target.server_certificate) {
+        if case.launcher {
+            // The launcher's own config folder: its sessions find the certificate in
+            // FreeRDP's store there, imported entries included (an import drops a file's
+            // accepted certificates).
+            let store = PathBuf::from(LAUNCHER_CONFIG).join("freerdp/server");
+            let name = store.join(format!("{}.pem", target.host.replace(':', "_")));
+            if case.certificate_question {
+                let _ = std::fs::remove_file(&name);
+            } else {
+                std::fs::create_dir_all(&store).and_then(|_| std::fs::write(&name, pem)).map_err(|e| format!("{}: {e}", name.display()))?;
+            }
+        } else if !case.certificate_question && !case.no_connect {
+            cmd.arg(format!("--cert-fingerprint={fingerprint}"));
+        }
+    }
     cmd.envs(&case.env).stdout(Stdio::piped()).stderr(Stdio::piped());
+    // The runner answers the session's terminal questions: a terminal of its own.
+    let tty = if case.answers.is_empty() { None } else { Some(pty()?) };
+    if let Some((_, slave)) = &tty {
+        let slave = std::os::fd::AsRawFd::as_raw_fd(slave);
+        // SAFETY: setsid, ioctl and dup2 only, between fork and exec.
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            // Also its stdin, so the terminal stays open in the session: with no
+            // descriptor on it, the runner's side would end at once and hang it up.
+            cmd.pre_exec(move || {
+                if libc::setsid() < 0 || libc::ioctl(slave, libc::TIOCSCTTY, 0) < 0 || libc::dup2(slave, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
     // Descriptors for the child: (ours, the number it gets there). Ours are closed after
     // the spawn; every pipe is close-on-exec, so only the dup'd copies reach the session.
     let mut give: Vec<(i32, i32)> = Vec::new();
@@ -670,6 +707,8 @@ fn launch(case: &Case, target: &Target, file: &Path, log: &Path, account: &str, 
     for (fd, _) in give {
         unsafe { libc::close(fd) };
     }
+    // Only the session keeps the terminal's other end: the runner sees it close.
+    let tty = tty.map(|(master, _slave)| master);
     let mut child = spawned.map_err(|e| format!("{}: {e}", binary(&case.build).display()))?;
     let out = std::fs::OpenOptions::new().create(true).append(true).open(log).map_err(|e| format!("{}: {e}", log.display()))?;
     let file = Arc::new(Mutex::new(out));
@@ -687,11 +726,65 @@ fn launch(case: &Case, target: &Target, file: &Path, log: &Path, account: &str, 
             }
         }));
     }
+    if let Some(master) = tty {
+        let file = file.clone();
+        let answers = case.answers.clone();
+        pumps.push(std::thread::spawn(move || answer(master, &answers, &file)));
+    }
     let (panel_out, panel_in) = match panel {
         Some((o, i)) => (Some(o), Some(i)),
         None => (None, None),
     };
     Ok(Running { child, pumps, panel_out, panel_in, panel_buf: Vec::new() })
+}
+
+/// A new terminal (master, slave), both close-on-exec.
+fn pty() -> Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd), String> {
+    use std::os::fd::FromRawFd;
+    let (mut master, mut slave) = (-1, -1);
+    // SAFETY: openpty fills in two descriptors we then own.
+    if unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null(), std::ptr::null()) } < 0 {
+        return Err(format!("openpty: {}", std::io::Error::last_os_error()));
+    }
+    for fd in [master, slave] {
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+    Ok(unsafe { (std::os::fd::OwnedFd::from_raw_fd(master), std::os::fd::OwnedFd::from_raw_fd(slave)) })
+}
+
+/// Read the session's terminal into its log (`tty:` lines) and type each answer once its
+/// question shows, whatever their order (each once). Ends when the session's side closes.
+fn answer(master: std::os::fd::OwnedFd, answers: &[(String, String)], log: &Mutex<std::fs::File>) {
+    let mut r = std::fs::File::from(master);
+    let Ok(mut w) = r.try_clone() else { return };
+    let write_log = |text: &str| {
+        if let Ok(mut f) = log.lock() {
+            let _ = f.write_all(text.as_bytes());
+        }
+    };
+    let (mut line, mut since, mut used) = (String::new(), String::new(), vec![false; answers.len()]);
+    let mut buf = [0u8; 1024];
+    while let Ok(n @ 1..) = r.read(&mut buf) {
+        let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+        since.push_str(&text);
+        for c in text.chars() {
+            match c {
+                '\n' => write_log(&format!("tty: {}\n", std::mem::take(&mut line))),
+                '\r' => {}
+                c => line.push(c),
+            }
+        }
+        if let Some(i) = (0..answers.len()).find(|&i| !used[i] && since.contains(answers[i].0.as_str())) {
+            let reply = &answers[i].1;
+            write_log(&format!("tty: {} [the runner typed {reply:?}]\n", std::mem::take(&mut line).trim_end()));
+            since.clear();
+            used[i] = true;
+            let _ = w.write_all(format!("{reply}\n").as_bytes());
+        }
+    }
+    if !line.is_empty() {
+        write_log(&format!("tty: {line}\n"));
+    }
 }
 
 /// Sample `pid`'s CPU for 15 s, as a share of one core.
@@ -771,7 +864,8 @@ fn run(args: &[String]) -> Result<(), String> {
     let in_area = |c: &Case| opts.area.as_ref().is_none_or(|a| &c.area == a);
     let units = catalogue.units();
     let picked: Vec<&Case> = units.iter().flat_map(|u| u.cases.iter().copied()).filter(|c| chosen(c) && in_area(c)).collect();
-    let remote = picked.iter().any(|c| c.needs_remote());
+    let remote = picked.iter().any(|c| c.needs_host());
+    let local = picked.iter().any(|c| c.needs_test_server());
     let multi = picked.iter().any(|c| c.needs_monitors());
 
     say("rustytsc live test. Nothing you type here is stored or shown to Claude.\n");
@@ -788,8 +882,23 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         (host, gateway, account, password)
     } else {
-        say("These cases don't connect: no computer or account needed.");
+        say(if local { "These cases connect to the test server on this machine: no computer or account needed." } else { "These cases don't connect: no computer or account needed." });
         (String::new(), None, String::new(), Zeroizing::new(String::new()))
+    };
+    // The test server, for the cases marked so; if it can't start, they're skipped.
+    let server = if local {
+        match testserver::TestServer::start(&work) {
+            Ok(s) => {
+                say(&format!("Test server: FreeRDP's Sample server on {} (log: {WORK}/test-server.log).", testserver::TestServer::host()));
+                Ok(s)
+            }
+            Err(e) => {
+                say(&format!("The test server didn't start: {e}. Its cases are skipped."));
+                Err(e)
+            }
+        }
+    } else {
+        Err("not needed".to_string())
     };
 
     let list = monitor_list()?;
@@ -813,16 +922,22 @@ fn run(args: &[String]) -> Result<(), String> {
     }
     // A throwaway certificate for the signed-file cases (made fresh each run, never stored).
     let signer = Some(rdpfile::sign::self_signed("rustytsc live test")?);
-    let target = Target { host: host.clone(), gateway: gateway.clone(), monitors: monitors.clone(), usb_device: usb_device(), signer };
+    let target = Target { host: host.clone(), gateway: gateway.clone(), monitors: monitors.clone(), usb_device: usb_device(), signer, server_certificate: None };
+    let local_target = Target {
+        host: testserver::TestServer::host(),
+        gateway: None,
+        server_certificate: server.as_ref().ok().map(|s| (s.fingerprint.clone(), s.pem.clone())),
+        ..target.clone()
+    };
 
     // Resume: keep the verdicts of the latest unfinished run.
     let state = work.join("state.json");
     let mut done: Vec<CaseResult> = if opts.resume { std::fs::read_to_string(&state).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default() } else { Vec::new() };
     let total = units.iter().flat_map(|u| &u.cases).filter(|c| chosen(c) && in_area(c)).count();
-    let cert = if remote { " Answer the first certificate question with 'a' (always)." } else { "" };
+    let cert = if remote { " Answer the remote computer's first certificate question with 'a' (always)." } else { "" };
     say(&format!("\n{total} case(s) in {} group(s) (docs/LIVE-TEST-GROUPS.md).{cert}\n", units.len()));
 
-    let ctx = Ctx { target: &target, work: &work, account: &account, password: &password, state: &state, total };
+    let ctx = Ctx { target: &target, local_target: &local_target, work: &work, account: &account, password: &password, state: &state, total };
     let mut n = 0;
     for (g, unit) in units.iter().enumerate() {
         let mut todo = Vec::new();
@@ -831,7 +946,7 @@ fn run(args: &[String]) -> Result<(), String> {
             if done.iter().any(|r| r.id == case.id) {
                 continue;
             }
-            let missing: Vec<(String, String)> = case
+            let mut missing: Vec<(String, String)> = case
                 .requires
                 .iter()
                 .filter_map(|r| match caps.iter().find(|(n, _, _)| n == r) {
@@ -840,10 +955,15 @@ fn run(args: &[String]) -> Result<(), String> {
                     None => Some((r.clone(), "unknown capability".into())),
                 })
                 .collect();
+            if case.needs_test_server() {
+                if let Err(e) = &server {
+                    missing.push(("the test server".into(), e.clone()));
+                }
+            }
             if !missing.is_empty() && !opts.force.contains(&case.id.to_ascii_uppercase()) {
                 let reason = missing.iter().map(|(n, why)| format!("needs {n} ({why})")).collect::<Vec<_>>().join("; ");
                 say(&format!("[{n}/{total}] {} — {} ({})\n    skipped: {reason}\n", case.id, case.title, case.area));
-                done.push(CaseResult { id: case.id.clone(), area: case.area.clone(), title: case.title.clone(), session: case.session.clone(), status: "skip".into(), reason: Some(reason), note: None, checks: Vec::new(), seconds: 0, cpu_percent: None });
+                done.push(CaseResult { id: case.id.clone(), area: case.area.clone(), title: case.title.clone(), session: case.session.clone(), test_server: case.needs_test_server(), status: "skip".into(), reason: Some(reason), note: None, checks: Vec::new(), seconds: 0, cpu_percent: None });
                 save(&state, &done)?;
                 continue;
             }
@@ -889,6 +1009,8 @@ fn run(args: &[String]) -> Result<(), String> {
 /// What every group needs.
 struct Ctx<'a> {
     target: &'a Target,
+    /// For the cases marked `test_server`.
+    local_target: &'a Target,
     work: &'a Path,
     account: &'a str,
     password: &'a str,
@@ -937,8 +1059,10 @@ fn run_group(ctx: &Ctx, unit: &cases::Unit, todo: &[(usize, &Case)], done: &mut 
             if launched {
                 say("  (The session had ended: connecting again for the rest of the group.)");
             }
-            let file = case.write(ctx.target, ctx.work)?;
-            running = Some(launch(case, ctx.target, &file, &log, ctx.account, ctx.password)?);
+            let (target, account, password) =
+                if case.test_server { (ctx.local_target, testserver::ACCOUNT, testserver::PASSWORD) } else { (ctx.target, ctx.account, ctx.password) };
+            let file = case.write(target, ctx.work)?;
+            running = Some(launch(case, target, &file, &log, account, password)?);
             launched = true;
         }
         let r = running.as_mut().expect("launched");
@@ -1102,7 +1226,7 @@ fn run_group(ctx: &Ctx, unit: &cases::Unit, todo: &[(usize, &Case)], done: &mut 
             let _ = std::fs::write(logs.join(format!("{}.log", case.id)), read(start).1);
         }
         let reason = if status_s == "skip" { note.clone().or(Some("skipped by you".into())) } else { None };
-        done.push(CaseResult { id: case.id.clone(), area: case.area.clone(), title: case.title.clone(), session: case.session.clone(), status: status_s.into(), reason, note, checks, seconds: started.elapsed().as_secs(), cpu_percent: cpu });
+        done.push(CaseResult { id: case.id.clone(), area: case.area.clone(), title: case.title.clone(), session: case.session.clone(), test_server: case.needs_test_server(), status: status_s.into(), reason, note, checks, seconds: started.elapsed().as_secs(), cpu_percent: cpu });
         save(ctx.state, done)?;
         i += 1;
     }
@@ -1152,7 +1276,8 @@ fn markdown(run: &Run) -> String {
             "fail" => "❌ fail",
             _ => "⏭ skip",
         };
-        md.push_str(&format!("| {} {} | {} | {mark} | {} |\n", r.id, r.title, r.area, details.join("; ").replace('|', "/")));
+        let area = if r.test_server { format!("{} (test server)", r.area) } else { r.area.clone() };
+        md.push_str(&format!("| {} {} | {area} | {mark} | {} |\n", r.id, r.title, details.join("; ").replace('|', "/")));
     }
     md
 }
