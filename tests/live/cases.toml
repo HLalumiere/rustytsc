@@ -1337,6 +1337,7 @@ group = "windows"
 requires = ["launcher"]
 launcher = true
 no_connect = true
+rdp = { "screen mode id" = "i:1", "desktopwidth" = "i:1600", "desktopheight" = "i:900" }
 before = ["--import={file}"]
 args = ["--connect=U15"]
 env = { XDG_DATA_HOME = "local/livetest/directory-data", RUSTYTSC_TAB_STATS = "1" }

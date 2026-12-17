@@ -458,7 +458,7 @@ impl App {
                 if self.rail.is_some() && crate::flags::debug("frames") {
                     self.frames_to_log = u32::MAX;
                 }
-                if self.rail.is_none() && self.hosted.is_none() {
+                if self.rail.is_none() && !self.shown_by_app() {
                     self.create_window(qh);
                 }
                 // The first frames can be a one-colour placeholder too (red at logon):

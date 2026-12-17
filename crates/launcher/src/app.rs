@@ -168,7 +168,7 @@ impl Launcher {
         }
         {
             let (me, v2) = (self.me.clone(), v.clone());
-            v.on_hello(move |own_window| {
+            v.on_hello(move |own_window, fullscreen| {
                 let Some(l) = me.upgrade() else { return };
                 match (place, own_window) {
                     // It shows itself: its tab goes, the link stays.
@@ -178,7 +178,10 @@ impl Launcher {
                         }
                     }
                     (Place::Window(size), false) if v2.widget().parent().is_none() => {
-                        l.show_in_window(&v2, size);
+                        let w = l.show_in_window(&v2, size);
+                        if fullscreen {
+                            w.fullscreen();
+                        }
                     }
                     _ => {}
                 }

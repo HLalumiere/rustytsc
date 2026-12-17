@@ -106,7 +106,7 @@ fn main() {
                     }
                     app.send(&ToSession::Release { pool: fp, buffer }).expect("release");
                 }
-                ToApp::Hello { version, dmabuf, own_window } => println!("{t:7.3} hello: version {version}, dmabuf {dmabuf}, own window {own_window}"),
+                ToApp::Hello { version, dmabuf, own_window, fullscreen } => println!("{t:7.3} hello: version {version}, dmabuf {dmabuf}, own window {own_window}, full screen {fullscreen}"),
                 ToApp::Title(s) => println!("{t:7.3} title: {s}"),
                 ToApp::Cursor { width, height, .. } => println!("{t:7.3} cursor {width}x{height}"),
                 ToApp::CursorNamed(n) => println!("{t:7.3} cursor {n}"),

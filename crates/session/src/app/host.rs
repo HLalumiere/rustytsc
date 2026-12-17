@@ -175,12 +175,13 @@ fn copy_scaled(src: &[u8], desk: (u32, u32), dst: &mut [u8], out: (u32, u32), st
 
 impl App {
     /// Shown by the app over `sock`: say hello, and listen.
-    /// `own_window`: the connection needs windows of its own (full screen, several
-    /// monitors, RemoteApp); the app is told so and keeps the link, and no frames go to it.
-    pub fn attach_host(&mut self, sock: UnixStream, own_window: bool) -> Result<(), String> {
+    /// `own_window`: the connection needs windows of its own (several monitors,
+    /// RemoteApp); the app is told so and keeps the link, and no frames go to it.
+    /// `fullscreen`: it asks for full screen (the app's window starts so).
+    pub fn attach_host(&mut self, sock: UnixStream, own_window: bool, fullscreen: bool) -> Result<(), String> {
         let watch = sock.try_clone().map_err(|e| format!("host socket: {e}"))?;
         let chan = Channel::new(sock);
-        chan.send(&ToApp::Hello { version: hostproto::VERSION, dmabuf: false, own_window }).map_err(|e| e.to_string())?;
+        chan.send(&ToApp::Hello { version: hostproto::VERSION, dmabuf: false, own_window, fullscreen }).map_err(|e| e.to_string())?;
         chan.send(&ToApp::Title(self.title.clone())).map_err(|e| e.to_string())?;
         self.loop_handle
             .insert_source(Generic::new(watch, Interest::READ, Mode::Level), |_, _, app: &mut App| {
@@ -208,6 +209,11 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    /// The app shows our desktop (we have no window of our own for it).
+    pub fn shown_by_app(&self) -> bool {
+        self.hosted.as_ref().is_some_and(|h| !h.detached)
     }
 
     /// The tab's size in device pixels, when the app shows us and has said.

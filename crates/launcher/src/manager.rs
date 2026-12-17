@@ -303,6 +303,10 @@ impl Manager {
                         v.disconnect();
                     }
                 }
+                // The viewport is free to show elsewhere.
+                if let Ok(holder) = page.child().downcast::<adw::Bin>() {
+                    holder.set_child(None::<&gtk::Widget>);
+                }
                 view.close_page_finish(page, true);
                 glib::Propagation::Stop
             });
@@ -857,9 +861,9 @@ impl Manager {
         (0..self.tabs.n_pages()).map(|i| self.tabs.nth_page(i)).find(|p| p.child().widget_name() == name.as_str())
     }
 
-    /// The tab showing `widget`, if one does.
+    /// The tab showing `widget` (a viewport's, or the tab's own holder of it), if one does.
     fn page_of(&self, widget: &gtk::Widget) -> Option<adw::TabPage> {
-        (0..self.tabs.n_pages()).map(|i| self.tabs.nth_page(i)).find(|p| &p.child() == widget)
+        (0..self.tabs.n_pages()).map(|i| self.tabs.nth_page(i)).find(|p| &p.child() == widget || p.child().first_child().as_ref() == Some(widget))
     }
 
     /// Connect the selected connection: in a tab, or in a window of its own. Already
@@ -872,7 +876,9 @@ impl Manager {
         if let Some(page) = self.tab_of(id) {
             if in_tab {
                 self.tabs.set_selected_page(&page);
-                page.child().grab_focus();
+                if let Some(w) = page.child().first_child() {
+                    w.grab_focus();
+                }
             } else {
                 self.move_tab_to_window(&page.child());
             }
@@ -893,11 +899,16 @@ impl Manager {
 
     /// Show viewport `v` in a new tab, in front.
     pub fn add_tab(&self, v: &crate::viewport::Viewport) {
-        let page = self.tabs.append(v.widget());
+        // The viewport goes in a holder of ours, which it leaves when the tab closes (a
+        // tab keeps its child inside its own container even after it closed).
+        let holder = adw::Bin::new();
+        holder.set_widget_name(&v.widget().widget_name());
+        holder.set_child(Some(v.widget()));
+        let page = self.tabs.append(&holder);
         page.set_title(&v.name());
         page.set_loading(!v.has_picture());
         // SAFETY: read back in the close handler with the same type.
-        unsafe { v.widget().set_data("viewport", v.clone()) };
+        unsafe { holder.set_data("viewport", v.clone()) };
         self.tabs.set_selected_page(&page);
         v.widget().grab_focus();
     }

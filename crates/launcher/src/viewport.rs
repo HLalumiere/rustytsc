@@ -46,7 +46,7 @@ const SETTLE_MS: u64 = 150;
 type Egl = khronos_egl::DynamicInstance<khronos_egl::EGL1_4>;
 
 /// Called with the session's title.
-type HelloFn = Box<dyn Fn(bool)>;
+type HelloFn = Box<dyn Fn(bool, bool)>;
 
 /// `RUSTYTSC_TAB_STATS=1`: a `tab perf:` line every this often (to compare a tab with the
 /// session's own window; scripts/compare-tab.sh).
@@ -211,8 +211,9 @@ impl Viewport {
     }
 
     /// Called with the session's first message: whether it shows itself in windows of
-    /// its own (full screen, several monitors, RemoteApp) rather than here.
-    pub fn on_hello(&self, f: impl Fn(bool) + 'static) {
+    /// its own (several monitors, RemoteApp) rather than here, and whether it asks for
+    /// full screen.
+    pub fn on_hello(&self, f: impl Fn(bool, bool) + 'static) {
         *self.inner.on_hello.borrow_mut() = Some(Box::new(f));
     }
 
@@ -308,13 +309,13 @@ impl Viewport {
                 eprintln!("tab: the session speaks host protocol {version}, not {}", hostproto::VERSION);
                 self.closed();
             }
-            ToApp::Hello { own_window, .. } => {
+            ToApp::Hello { own_window, fullscreen, .. } => {
                 inner.detached.set(own_window);
                 // It may have missed a size sent before it listened: send it again.
                 inner.sent_size.set((0, 0));
                 self.send_size();
                 if let Some(f) = inner.on_hello.borrow().as_ref() {
-                    f(own_window);
+                    f(own_window, fullscreen);
                 }
             }
             ToApp::Buffers { serial, buffers, fds, .. } => {
