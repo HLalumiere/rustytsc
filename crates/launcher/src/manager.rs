@@ -224,11 +224,6 @@ impl Manager {
             });
             self.win.add_action(&scaling);
         }
-        self.action("tab-close", |m| {
-            if let Some(p) = m.tabs.selected_page() {
-                m.tabs.close_page(&p);
-            }
-        });
         self.action("edit", |m| m.edit_selected());
         self.action("rename", |m| m.rename_selected());
         self.action("duplicate", |m| m.duplicate_selected());
@@ -319,16 +314,7 @@ impl Manager {
         // Tabs: a session each. Closing one disconnects it; with none left, the details
         // come back.
         let tab_bar = adw::TabBar::builder().view(&self.tabs).autohide(false).build();
-        // Its tabs have no close button of their own: the one at the end of the buttons
-        // closes the tab shown (CSS: libadwaita has no setting for it).
-        tab_bar.add_css_class("session-tabs");
-        let css = gtk::CssProvider::new();
-        css.load_from_string(
-            "tabbar.session-tabs tab button.tab-close-button { min-width: 0; min-height: 0; margin: 0; padding: 0; border: none; opacity: 0; -gtk-icon-size: 0; }",
-        );
-        if let Some(d) = gtk::gdk::Display::default() {
-            gtk::style_context_add_provider_for_display(&d, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
-        }
+        // Each tab has its own close button (it disconnects that tab's session).
         let tabs_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
         tabs_box.append(&tab_bar);
         tabs_box.append(&self.tabs);
@@ -1081,10 +1067,10 @@ impl Manager {
         row.append(&button("go-previous-symbolic", "Previous remote monitor (Ctrl+Alt+PgUp)", "win.tab-previous-monitor"));
         row.append(&button("go-next-symbolic", "Next remote monitor (Ctrl+Alt+PgDn)", "win.tab-next-monitor"));
         row.append(&button("input-keyboard-symbolic", "Send Ctrl+Alt+Del", "win.tab-ctrl-alt-del"));
-        let stats = gtk::ToggleButton::builder().icon_name("help-about-symbolic").tooltip_text("Statistics (Ctrl+Alt+F12)").action_name("win.tab-statistics").build();
+        let stats = gtk::ToggleButton::builder().child(&statistics_icon()).tooltip_text("Statistics (Ctrl+Alt+F12)").action_name("win.tab-statistics").build();
         stats.add_css_class("flat");
+        stats.add_css_class("image-button");
         row.append(&stats);
-        row.append(&button("window-close-symbolic", "Close the tab (disconnects)", "win.tab-close"));
         row
     }
 
@@ -1529,6 +1515,33 @@ fn ask_name(parent: &gtk::Window, heading: &str, current: &str, done: impl Fn(St
 fn viewport_in(page: &adw::TabPage) -> Option<crate::viewport::Viewport> {
     // SAFETY: set in `add_tab` with the same type.
     unsafe { page.child().data::<crate::viewport::Viewport>("viewport") }.map(|v| unsafe { v.as_ref() }.clone())
+}
+
+/// The statistics icon of the session's connection bar (`ui::bar_panel` in the
+/// session): three rising bars, at 1.5 times the bar's size to match the icons beside
+/// it, snapped to device pixels so it stays sharp at any scale. Drawn in the theme's
+/// text colour, so it follows the button's state and light or dark.
+fn statistics_icon() -> gtk::DrawingArea {
+    let area = gtk::DrawingArea::builder().content_width(16).content_height(16).halign(gtk::Align::Center).valign(gtk::Align::Center).build();
+    area.set_draw_func(|area, cr, w, h| {
+        let c = area.color();
+        cr.set_source_rgba(c.red().into(), c.green().into(), c.blue().into(), c.alpha().into());
+        let s = area.scale_factor().max(1) as f64;
+        // In device pixels.
+        cr.scale(1.0 / s, 1.0 / s);
+        let px = |v: f64| (v * s).round();
+        let (bar, step) = (px(3.0), px(4.5));
+        let x0 = ((w as f64 * s - (2.0 * step + bar)) / 2.0).round();
+        let bottom = ((h as f64 * s + px(15.0)) / 2.0).round();
+        for (i, tall) in [6.0, 10.5, 15.0].into_iter().enumerate() {
+            let tall = px(tall);
+            cr.rectangle(x0 + step * i as f64, bottom - tall, bar, tall);
+        }
+        let _ = cr.fill();
+    });
+    // Hover, pressed, checked and backdrop change the colour.
+    area.connect_state_flags_changed(|a, _| a.queue_draw());
+    area
 }
 
 #[cfg(test)]
