@@ -167,7 +167,7 @@ impl App {
         }
         let (Some(sc), Some(win)) = (&self.subcompositor, &self.win) else { return };
         let (sub, surface) = sc.create_subsurface(win.window.wl_surface().clone(), &self.qh);
-        sub.set_position(MARGIN, MARGIN + win.strip as i32);
+        sub.set_position(MARGIN, MARGIN);
         sub.set_desync();
         if let Ok(region) = Region::new(&*self.compositor) {
             surface.set_input_region(Some(region.wl_region()));
@@ -391,14 +391,18 @@ impl App {
             let sent = host.sent.saturating_sub(self.perf.host.sent);
             let ns = host.draw_ns.saturating_sub(self.perf.host.draw_ns);
             let avg = if sent > 0 { ns as f64 / sent as f64 / 1e6 } else { 0.0 };
+            let ready = host.ready_ns.saturating_sub(self.perf.host.ready_ns);
+            let ready_avg = if sent > 0 { ready as f64 / sent as f64 / 1e6 } else { 0.0 };
             line += &format!(
-                ", tab {:.1}/s, drawing for it {avg:.2} ms avg {:.2} ms max, {} waits for a free buffer",
+                ", tab {:.1}/s, drawing for it {avg:.2} ms avg {:.2} ms max, ready after {ready_avg:.2} ms avg {:.2} ms max, {} waits for a free buffer",
                 sent as f64 / secs,
                 host.draw_max_ns as f64 / 1e6,
+                host.ready_max_ns as f64 / 1e6,
                 host.no_buffer.saturating_sub(self.perf.host.no_buffer)
             );
             if let Some(h) = self.hosted.as_mut() {
                 h.perf.draw_max_ns = 0;
+                h.perf.ready_max_ns = 0;
             }
         }
         eprintln!("{line}");

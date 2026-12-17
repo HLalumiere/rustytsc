@@ -37,7 +37,7 @@ impl App {
             return;
         }
         let Some(win) = self.win.as_ref().filter(|w| w.configured && w.size.0 > 0 && w.size.1 > 0) else { return };
-        let want = target((win.size.0, win.size.1.saturating_sub(win.strip)), win.scale);
+        let want = target(win.size, win.scale);
         self.follow_size(want);
     }
 

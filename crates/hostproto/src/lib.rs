@@ -96,8 +96,10 @@ pub enum BufferKind {
 /// Session → app.
 #[derive(Debug)]
 pub enum ToApp {
-    /// First message: the protocol version, and whether it can export dmabuf.
-    Hello { version: u16, dmabuf: bool },
+    /// First message: the protocol version, whether it can export dmabuf, and whether it
+    /// shows itself in windows of its own from the start (full screen, several monitors,
+    /// RemoteApp): then no frames come until the app attaches it.
+    Hello { version: u16, dmabuf: bool, own_window: bool },
     /// A new pool of buffers (2–3), replacing the last one; `serial` names it in frames.
     Buffers { serial: u32, kind: BufferKind, buffers: Vec<BufferInfo>, fds: Vec<OwnedFd> },
     /// Buffer `buffer` of pool `pool` holds a new frame; only `damage` changed since
@@ -123,9 +125,6 @@ pub enum ToApp {
     Detached,
     /// Back in the tab; frames come again (a new pool first).
     Attached,
-    /// The user asked (from the session's own window) to show it in a tab again; the
-    /// app answers with [`ToSession::Attach`] once the tab is there.
-    WantTab,
 }
 
 /// Keyboard combinations the app sends rather than captures.
@@ -350,9 +349,10 @@ impl Message for ToApp {
         let mut w = Writer::default();
         let mut fds = Vec::new();
         let tag = match self {
-            ToApp::Hello { version, dmabuf } => {
+            ToApp::Hello { version, dmabuf, own_window } => {
                 w.u16(*version);
                 w.bool(*dmabuf);
+                w.bool(*own_window);
                 1
             }
             ToApp::Buffers { serial, kind, buffers, fds: f } => {
@@ -423,7 +423,6 @@ impl Message for ToApp {
             }
             ToApp::Detached => 13,
             ToApp::Attached => 14,
-            ToApp::WantTab => 15,
         };
         (tag, w.buf, fds)
     }
@@ -434,7 +433,7 @@ impl Message for ToApp {
             no_fds(&fds)?;
         }
         let m = match tag {
-            1 => ToApp::Hello { version: r.u16()?, dmabuf: r.bool()? },
+            1 => ToApp::Hello { version: r.u16()?, dmabuf: r.bool()?, own_window: r.bool()? },
             2 => {
                 let serial = r.u32()?;
                 let kind = match r.u8()? {
@@ -493,7 +492,6 @@ impl Message for ToApp {
             12 => ToApp::WantRelativePointer(r.bool()?),
             13 => ToApp::Detached,
             14 => ToApp::Attached,
-            15 => ToApp::WantTab,
             _ => return bad(format!("unknown message {tag}")),
         };
         r.end()?;
@@ -947,7 +945,10 @@ mod tests {
 
     #[test]
     fn every_message_to_the_app_round_trips() {
-        assert!(matches!(round_app(ToApp::Hello { version: VERSION, dmabuf: true }), ToApp::Hello { version: VERSION, dmabuf: true }));
+        assert!(matches!(
+            round_app(ToApp::Hello { version: VERSION, dmabuf: true, own_window: true }),
+            ToApp::Hello { version: VERSION, dmabuf: true, own_window: true }
+        ));
         let damage = vec![Rect { x: 1, y: 2, width: 3, height: 4 }];
         assert!(matches!(round_app(ToApp::Frame { pool: 3, buffer: 1, damage: damage.clone() }), ToApp::Frame { pool: 3, buffer: 1, damage: d } if d == damage));
         let px = vec![7u8; 2 * 3 * 4];
@@ -962,7 +963,6 @@ mod tests {
         assert!(matches!(round_app(ToApp::WantRelativePointer(true)), ToApp::WantRelativePointer(true)));
         assert!(matches!(round_app(ToApp::Detached), ToApp::Detached));
         assert!(matches!(round_app(ToApp::Attached), ToApp::Attached));
-        assert!(matches!(round_app(ToApp::WantTab), ToApp::WantTab));
     }
 
     #[test]
@@ -1030,7 +1030,7 @@ mod tests {
                 fds.push(fd);
             }
             let info = BufferInfo { width: 4, height: 4, stride: 16, format: fourcc::XRGB8888, offset: 0, modifier: 0 };
-            sess.send(&ToApp::Hello { version: VERSION, dmabuf: false }).unwrap();
+            sess.send(&ToApp::Hello { version: VERSION, dmabuf: false, own_window: false }).unwrap();
             sess.send(&ToApp::Buffers { serial: 9, kind: BufferKind::Shm, buffers: vec![info, info], fds }).unwrap();
             // Many small messages between, so reads split them anywhere.
             for i in 0..500 {

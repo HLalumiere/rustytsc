@@ -8,18 +8,20 @@
 //! their picture has been sent.
 
 use std::os::unix::net::UnixStream;
+use std::time::{Duration, Instant};
 
 use freerdp::{InputEvent, MouseButton, Rect};
 use hostproto::{fourcc, shm, BufferInfo, BufferKind, Channel, ToApp, ToSession};
 use smithay_client_toolkit::reexports::calloop::generic::Generic;
+use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay_client_toolkit::reexports::calloop::{Interest, Mode, PostAction};
 
 use super::{App, BTN_EXTRA, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BTN_SIDE};
 use crate::cursor::CursorShape;
 use crate::desktop::add_damage;
 
-/// Buffers in a pool: one shown while the next is drawn.
-const POOL: usize = 2;
+/// Buffers in a pool: one on screen in the app, one waiting to be shown, one drawn into.
+const POOL: usize = 3;
 
 /// The app's side of things, while it hosts us.
 pub struct Hosted {
@@ -38,9 +40,30 @@ pub struct Hosted {
     /// Moved to a window of our own: no more frames to the app, and its going away no
     /// longer ends the session.
     detached: bool,
+    /// The app asked to disconnect: its end closing is then expected.
+    bye: bool,
+    /// A picture being read back from the GPU for the app.
+    reading: Option<Reading>,
+    /// A timer checks on that read.
+    polling: bool,
     /// For `--debug=stats`: what drawing for the tab costs.
     pub(super) perf: HostPerf,
 }
+
+/// A picture being read back for the app: into buffer `buffer` of pool `pool`, the
+/// rectangles `rects`; then the app is told `damage` changed.
+struct Reading {
+    pool: u32,
+    buffer: usize,
+    rects: Vec<Rect>,
+    damage: Vec<Rect>,
+    started: Instant,
+    /// Time the session spent on it so far (not the GPU's).
+    spent_ns: u64,
+}
+
+/// How often a read-back in flight is checked on.
+const READ_POLL: Duration = Duration::from_millis(2);
 
 /// Counters of the tab's drawing, for `--debug=stats`.
 #[derive(Default, Clone, Copy)]
@@ -50,8 +73,11 @@ pub(super) struct HostPerf {
     /// Time spent drawing them into the shared buffers (read-back or CPU copy).
     pub draw_ns: u64,
     pub draw_max_ns: u64,
-    /// Times a change waited because the app held both buffers.
+    /// Times a change waited because the app held every buffer.
     pub no_buffer: u64,
+    /// From starting a read-back to sending its frame.
+    pub ready_ns: u64,
+    pub ready_max_ns: u64,
 }
 
 /// Whether two cursor shapes look the same.
@@ -149,17 +175,23 @@ fn copy_scaled(src: &[u8], desk: (u32, u32), dst: &mut [u8], out: (u32, u32), st
 
 impl App {
     /// Shown by the app over `sock`: say hello, and listen.
-    pub fn attach_host(&mut self, sock: UnixStream) -> Result<(), String> {
+    /// `own_window`: the connection needs windows of its own (full screen, several
+    /// monitors, RemoteApp); the app is told so and keeps the link, and no frames go to it.
+    pub fn attach_host(&mut self, sock: UnixStream, own_window: bool) -> Result<(), String> {
         let watch = sock.try_clone().map_err(|e| format!("host socket: {e}"))?;
         let chan = Channel::new(sock);
-        chan.send(&ToApp::Hello { version: hostproto::VERSION, dmabuf: false }).map_err(|e| e.to_string())?;
+        chan.send(&ToApp::Hello { version: hostproto::VERSION, dmabuf: false, own_window }).map_err(|e| e.to_string())?;
         chan.send(&ToApp::Title(self.title.clone())).map_err(|e| e.to_string())?;
         self.loop_handle
             .insert_source(Generic::new(watch, Interest::READ, Mode::Level), |_, _, app: &mut App| {
                 Ok(if app.host_readable() { PostAction::Continue } else { PostAction::Remove })
             })
             .map_err(|e| format!("event loop: {e}"))?;
-        self.hosted = Some(Hosted { chan, size: None, pool: 0, bufs: Vec::new(), unsent: Vec::new(), at: (0, 0), cursor: None, detached: false, perf: HostPerf::default() });
+        self.hosted = Some(Hosted { chan, size: None, pool: 0, bufs: Vec::new(), unsent: Vec::new(), at: (0, 0), cursor: None, detached: own_window, bye: false, reading: None, polling: false, perf: HostPerf::default() });
+        if own_window {
+            eprintln!("host: this connection shows in windows of its own");
+            return Ok(());
+        }
         // The tab's size comes first: the desktop starts at it. Wait for it a little.
         let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
         while self.host_size().is_none() {
@@ -208,33 +240,22 @@ impl App {
         open || self.host_gone()
     }
 
-    /// The app went away or misbehaved: end the session.
+    /// The app's end closed (or misbehaved). After a Disconnect the session is ending
+    /// anyway; in its own window it carries on. Otherwise the app went away (it crashed,
+    /// or quit without ending its sessions): the session moves to a window of its own
+    /// and keeps running (PLAN.md "The app" §1).
     fn host_gone(&mut self) -> bool {
-        let detached = self.hosted.take().is_some_and(|h| h.detached);
-        if detached {
-            eprintln!("host: the app let go of the tab; the session stays in its window");
-            self.draw_strip(); // no more Move to Tab
-        } else {
-            eprintln!("host: the app closed the tab's connection; disconnecting");
-            if let Some(s) = &self.session {
-                s.disconnect();
-            }
+        let Some(h) = self.hosted.take() else { return false };
+        if h.detached || h.bye {
+            return false;
+        }
+        eprintln!("host: the app went away; the session moves to a window of its own");
+        // Not connected yet: the window comes when it connects, as without a tab.
+        if self.shared.desktop().width > 0 {
+            let qh = self.qh();
+            self.create_window(&qh);
         }
         false
-    }
-
-    /// The session moved out of a tab and the app still holds its end, so it can show
-    /// it in a tab again.
-    pub(super) fn can_go_to_tab(&self) -> bool {
-        self.hosted.as_ref().is_some_and(|h| h.detached)
-    }
-
-    /// Ask the app for a tab (the strip's Move to Tab); it answers with Attach.
-    pub(super) fn host_want_tab(&mut self) {
-        let Some(h) = self.hosted.as_ref().filter(|h| h.detached) else { return };
-        if let Err(e) = h.chan.send(&ToApp::WantTab) {
-            eprintln!("host: {e}");
-        }
     }
 
     /// Back into the tab: our window goes, and frames go to the app again once it sends
@@ -256,7 +277,6 @@ impl App {
         if self.overlay.is_some() {
             self.toggle_overlay();
         }
-        self.strip = None;
         self.update_bar();
         self.shortcuts.release();
         if self.rel.active() {
@@ -294,7 +314,7 @@ impl App {
             (d.width, d.height)
         };
         // In its own window: the tab's input and size no longer apply.
-        if self.can_go_to_tab() && !matches!(m, ToSession::Attach | ToSession::Disconnect | ToSession::Release { .. }) {
+        if self.hosted.as_ref().is_some_and(|h| h.detached) && !matches!(m, ToSession::Attach | ToSession::Disconnect | ToSession::Release { .. }) {
             return;
         }
         match m {
@@ -339,6 +359,9 @@ impl App {
             }
             ToSession::SendKeys(hostproto::Keys::CtrlAltDel) => self.send_ctrl_alt_del(),
             ToSession::Disconnect => {
+                if let Some(h) = self.hosted.as_mut() {
+                    h.bye = true;
+                }
                 if let Some(s) = &self.session {
                     s.disconnect();
                 }
@@ -407,9 +430,14 @@ impl App {
         }
     }
 
-    /// Draw what changed into a free buffer and tell the app; nothing while both
-    /// buffers are held (the next release draws).
+    /// Draw what changed into a free buffer and tell the app; nothing while the app
+    /// holds every buffer (the next release draws). With the GPU the picture is read
+    /// back without waiting: the frame goes once the GPU is done (see
+    /// [`host_finish_read`](Self::host_finish_read)).
     pub(super) fn host_present(&mut self) {
+        if !self.host_finish_read(false) {
+            return;
+        }
         let Self { hosted, gpu, shared, .. } = self;
         let Some(h) = hosted.as_mut().filter(|h| !h.detached) else { return };
         let Some(size) = h.size else { return };
@@ -421,7 +449,7 @@ impl App {
             return;
         };
         let stride = size.0 as usize * 4;
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let rects = std::mem::take(&mut h.bufs[i].stale);
         let desk = shared.desktop();
         let (dw, dh) = (desk.width, desk.height);
@@ -430,28 +458,38 @@ impl App {
             return;
         }
         let src = Rect { x: 0, y: 0, width: dw as i32, height: dh as i32 };
-        let dst = h.bufs[i].map.as_mut_slice();
-        let drawn = match gpu.as_mut() {
-            Some(g) => {
-                drop(desk);
-                g.read_frame(src, size, &rects, dst, stride)
+        let damage = std::mem::take(&mut h.unsent);
+        h.bufs[i].busy = true;
+        if let Some(g) = gpu.as_mut() {
+            drop(desk);
+            match g.start_read(src, size, &rects) {
+                Ok(_) => {
+                    h.reading = Some(Reading { pool: h.pool, buffer: i, rects, damage, started, spent_ns: started.elapsed().as_nanos() as u64 });
+                    self.host_poll_soon();
+                }
+                Err(e) => {
+                    eprintln!("host: drawing the tab: {e}");
+                    h.bufs[i].busy = false;
+                    h.bufs[i].stale = rects;
+                    h.unsent = damage;
+                }
             }
-            None => {
-                copy_scaled(&desk.pixels, (dw, dh), dst, size, stride, &rects);
-                drop(desk);
-                Ok(())
-            }
-        };
-        if let Err(e) = drawn {
-            eprintln!("host: drawing the tab: {e}");
             return;
         }
+        let dst = h.bufs[i].map.as_mut_slice();
+        copy_scaled(&desk.pixels, (dw, dh), dst, size, stride, &rects);
+        drop(desk);
         let took = started.elapsed().as_nanos() as u64;
-        h.perf.sent += 1;
         h.perf.draw_ns += took;
         h.perf.draw_max_ns = h.perf.draw_max_ns.max(took);
-        let damage = std::mem::take(&mut h.unsent).into_iter().map(|r| hostproto::Rect { x: r.x.max(0) as u32, y: r.y.max(0) as u32, width: r.width.max(0) as u32, height: r.height.max(0) as u32 }).collect();
-        h.bufs[i].busy = true;
+        self.host_send_frame(i, damage);
+    }
+
+    /// Tell the app buffer `i` holds a new picture (`damage` changed).
+    fn host_send_frame(&mut self, i: usize, damage: Vec<Rect>) {
+        let Some(h) = self.hosted.as_mut() else { return };
+        h.perf.sent += 1;
+        let damage = damage.into_iter().map(|r| hostproto::Rect { x: r.x.max(0) as u32, y: r.y.max(0) as u32, width: r.width.max(0) as u32, height: r.height.max(0) as u32 }).collect();
         if let Err(e) = h.chan.send(&ToApp::Frame { pool: h.pool, buffer: i as u8, damage }) {
             eprintln!("host: {e}");
         }
@@ -459,6 +497,72 @@ impl App {
         if !self.pending_acks.is_empty() {
             self.flush_acks();
         }
+    }
+
+    /// Finish the read-back in flight, if the GPU is done with it (`wait`: wait for
+    /// it): its frame goes to the app (or nowhere, if the pool changed or the app is
+    /// gone). True once no read is in flight.
+    fn host_finish_read(&mut self, wait: bool) -> bool {
+        let Self { hosted, gpu, .. } = self;
+        let Some(g) = gpu.as_mut().filter(|g| g.reading()) else { return true };
+        let started = Instant::now();
+        let target = hosted.as_mut().and_then(|h| {
+            let r = h.reading.as_ref()?;
+            if h.detached || r.pool != h.pool {
+                return None;
+            }
+            let stride = h.size?.0 as usize * 4;
+            Some((h.bufs.get_mut(r.buffer)?.map.as_mut_slice(), stride))
+        });
+        let stride = target.as_ref().map_or(0, |t| t.1);
+        let done = g.finish_read(target.map(|t| t.0), stride, wait);
+        if matches!(done, Ok(false)) {
+            return false;
+        }
+        let Some(h) = hosted.as_mut() else { return true };
+        let Some(r) = h.reading.take() else { return true };
+        if h.detached || r.pool != h.pool {
+            return true;
+        }
+        if let Err(e) = done {
+            eprintln!("host: reading the tab's picture: {e}");
+            if let Some(b) = h.bufs.get_mut(r.buffer) {
+                b.busy = false;
+                b.stale.extend(r.rects);
+            }
+            h.unsent.extend(r.damage);
+            return true;
+        }
+        let spent = r.spent_ns + started.elapsed().as_nanos() as u64;
+        let ready = r.started.elapsed().as_nanos() as u64;
+        h.perf.draw_ns += spent;
+        h.perf.draw_max_ns = h.perf.draw_max_ns.max(spent);
+        h.perf.ready_ns += ready;
+        h.perf.ready_max_ns = h.perf.ready_max_ns.max(ready);
+        self.host_send_frame(r.buffer, r.damage);
+        true
+    }
+
+    /// Check the read-back in flight every little while until it is done, then send
+    /// the next frame if there is more to show.
+    fn host_poll_soon(&mut self) {
+        let Some(h) = self.hosted.as_mut() else { return };
+        if h.polling {
+            return;
+        }
+        h.polling = true;
+        let _ = self.loop_handle.insert_source(Timer::from_duration(READ_POLL), |_, _, app: &mut App| {
+            if app.host_finish_read(false) {
+                app.host_present();
+            }
+            if app.gpu.as_ref().is_some_and(|g| g.reading()) {
+                return TimeoutAction::ToDuration(READ_POLL);
+            }
+            if let Some(h) = app.hosted.as_mut() {
+                h.polling = false;
+            }
+            TimeoutAction::Drop
+        });
     }
 
     /// The remote pointer shape changed: tell the app.

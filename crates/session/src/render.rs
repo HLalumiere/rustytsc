@@ -175,7 +175,7 @@ pub struct Gpu {
     host: Option<HostDraw>,
 }
 
-/// What [`Gpu::read_frame`] draws with: a program keeping the texture's byte order, and
+/// What [`Gpu::start_read`] draws with: a program keeping the texture's byte order, and
 /// a framebuffer at the tab's size.
 struct HostDraw {
     program: glow::Program,
@@ -183,6 +183,18 @@ struct HostDraw {
     fbo: glow::Framebuffer,
     texture: glow::Texture,
     size: (u32, u32),
+    /// Where read pixels go, and its size in bytes.
+    pbo: glow::Buffer,
+    pbo_len: usize,
+    /// The read in flight.
+    read: Option<Read>,
+}
+
+/// A read-back in flight: done when `fence` is; each rectangle at its offset.
+struct Read {
+    fence: glow::Fence,
+    parts: Vec<(Rect, usize)>,
+    len: usize,
 }
 
 // As FRAGMENT without the swap: the texture's BGRA bytes come back from glReadPixels in
@@ -413,19 +425,13 @@ impl Gpu {
     /// device pixels; the surface is resized to it first), and swap. The caller
     /// requests the frame callback first, since the swap commits the surface.
     pub fn draw(&mut self, target: &mut Target, src: Rect, out: (u32, u32)) -> Result<(), String> {
-        self.draw_from(target, None, src, out, None, 0)
-    }
-
-    /// As [`draw`](Self::draw), leaving the top `top` device pixels of `out` black (the
-    /// window strip covers them).
-    pub fn draw_below(&mut self, target: &mut Target, src: Rect, out: (u32, u32), top: u32) -> Result<(), String> {
-        self.draw_from(target, None, src, out, None, top.min(out.1.saturating_sub(1)))
+        self.draw_from(target, None, src, out, None)
     }
 
     /// As [`draw`](Self::draw), from the surface that shows RemoteApp window `window`
     /// (`src` in surface pixels). Call only once [`has_window`](Self::has_window).
     pub fn draw_window(&mut self, target: &mut Target, window: u64, src: Rect, out: (u32, u32)) -> Result<(), String> {
-        self.draw_from(target, Some(window), src, out, None, 0)
+        self.draw_from(target, Some(window), src, out, None)
     }
 
     /// Draw RemoteApp window `window`, of remote size `size`, unscaled into an `out` that
@@ -435,7 +441,7 @@ impl Gpu {
     pub fn draw_window_unscaled(&mut self, target: &mut Target, window: u64, size: (u32, u32), out: (u32, u32), anchor: (bool, bool)) -> Result<(), String> {
         let Some((_, (dw, dh), _)) = self.window_texture(window) else { return Ok(()) };
         let src = Rect { x: 0, y: 0, width: size.0.min(dw) as i32, height: size.1.min(dh) as i32 };
-        self.draw_from(target, Some(window), src, out, Some(anchor), 0)
+        self.draw_from(target, Some(window), src, out, Some(anchor))
     }
 
     /// Fill `target` with black at `out` (a RemoteApp window with no picture yet, so its
@@ -535,7 +541,7 @@ impl Gpu {
         self.window_texture(window).is_some()
     }
 
-    fn draw_from(&mut self, target: &mut Target, window: Option<u64>, src: Rect, out: (u32, u32), unscaled: Option<(bool, bool)>, top: u32) -> Result<(), String> {
+    fn draw_from(&mut self, target: &mut Target, window: Option<u64>, src: Rect, out: (u32, u32), unscaled: Option<(bool, bool)>) -> Result<(), String> {
         let (texture, (dw, dh), alpha) = match window {
             Some(w) => match self.window_texture(w) {
                 Some(t) => t,
@@ -573,8 +579,7 @@ impl Gpu {
                 let vy = if bottom { 0 } else { out.1 - ph };
                 (Rect { x: sx, y: sy, width: pw as i32, height: ph as i32 }, (vx as i32, vy as i32, pw as i32, ph as i32))
             }
-            // GL's origin is the bottom-left corner: the desktop fills all but the top.
-            None => (src, (0, 0, out.0 as i32, (out.1 - top) as i32)),
+            None => (src, (0, 0, out.0 as i32, out.1 as i32)),
         };
         let (w, h) = (src.width.max(1) as u32, src.height.max(1) as u32);
         let gl = &self.gl;
@@ -583,7 +588,7 @@ impl Gpu {
             // Shrinking samples from mipmaps (trilinear), or fine detail such as text
             // aliases; they are rebuilt when the desktop changed since. (Not for a
             // RemoteApp window's surface, which shows at its own size.)
-            let shrink = (place.2 as u32) < w || (place.3 as u32) < h;
+            let shrink = out.0 < w || out.1 < h;
             let mips = shrink && window.is_none();
             if mips && self.mips_stale {
                 gl.generate_mipmap(glow::TEXTURE_2D);
@@ -592,7 +597,7 @@ impl Gpu {
             let min = if mips { glow::LINEAR_MIPMAP_LINEAR } else { glow::LINEAR };
             gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, min as i32);
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-            if unscaled.is_some() || top > 0 {
+            if unscaled.is_some() {
                 gl.viewport(0, 0, out.0 as i32, out.1 as i32);
                 gl.clear_color(0.0, 0.0, 0.0, if alpha || target.keyed { 0.0 } else { 1.0 });
                 gl.clear(glow::COLOR_BUFFER_BIT);
@@ -660,14 +665,18 @@ impl Target {
 
 impl Gpu {
     /// For a hosting app: draw the `src` part of the desktop scaled to `out` (device
-    /// pixels) offscreen, then read back `rects` (in `out`'s pixels, top-left origin)
-    /// into `dst` (XRGB8888, `stride` bytes a row, `out` big). Only those rectangles are
-    /// read, as only they changed.
-    pub fn read_frame(&mut self, src: Rect, out: (u32, u32), rects: &[Rect], dst: &mut [u8], stride: usize) -> Result<(), String> {
+    /// pixels) offscreen, and start reading back `rects` (in `out`'s pixels, top-left
+    /// origin) into a pixel buffer, without waiting for the GPU. Only those rectangles
+    /// are read, as only they changed. [`finish_read`](Self::finish_read) copies them
+    /// out once the GPU is done. False if a read is still in flight.
+    pub fn start_read(&mut self, src: Rect, out: (u32, u32), rects: &[Rect]) -> Result<bool, String> {
         let (dw, dh) = self.size;
         let out = (out.0.max(1), out.1.max(1));
-        if dw == 0 || dh == 0 || dst.len() < stride * out.1 as usize || stride < out.0 as usize * 4 {
-            return Ok(());
+        if self.host.as_ref().is_some_and(|h| h.read.is_some()) {
+            return Ok(false);
+        }
+        if dw == 0 || dh == 0 {
+            return Ok(true);
         }
         self.make_current()?;
         let gl = &self.gl;
@@ -681,7 +690,8 @@ impl Gpu {
                 let src_loc = gl.get_uniform_location(program, "src");
                 let fbo = gl.create_framebuffer()?;
                 let texture = gl.create_texture()?;
-                self.host = Some(HostDraw { program, src_loc, fbo, texture, size: (0, 0) });
+                let pbo = gl.create_buffer()?;
+                self.host = Some(HostDraw { program, src_loc, fbo, texture, size: (0, 0), pbo, pbo_len: 0, read: None });
             }
             let h = self.host.as_mut().expect("just made");
             if h.size != out {
@@ -711,28 +721,89 @@ impl Gpu {
             gl.uniform_4_f32(h.src_loc.as_ref(), src.x as f32 / dw as f32, src.y as f32 / dh as f32, w as f32 / dw as f32, hgt as f32 / dh as f32);
             gl.bind_vertex_array(Some(self.vao));
             gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
-            // GL's rows go bottom-up: read each rectangle at its mirrored place, and
-            // store its rows the other way round.
+            // Each rectangle into the pixel buffer, one after another. GL's rows go
+            // bottom-up: read each at its mirrored place (its rows are turned round
+            // when copied out).
+            let parts: Vec<(Rect, usize)> = {
+                let mut at = 0;
+                rects
+                    .iter()
+                    .map(|r| clip_rect(*r, out.0, out.1))
+                    .filter(|r| r.width > 0 && r.height > 0)
+                    .map(|r| {
+                        let p = (r, at);
+                        at += r.width as usize * 4 * r.height as usize;
+                        p
+                    })
+                    .collect()
+            };
+            let len = parts.last().map_or(0, |(r, at)| at + r.width as usize * 4 * r.height as usize);
+            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(h.pbo));
+            if len > h.pbo_len {
+                gl.buffer_data_size(glow::PIXEL_PACK_BUFFER, len as i32, glow::STREAM_READ);
+                h.pbo_len = len;
+            }
             gl.pixel_store_i32(glow::PACK_ALIGNMENT, 4);
-            let mut tmp = Vec::new();
-            for r in rects {
-                let r = clip_rect(*r, out.0, out.1);
-                if r.width <= 0 || r.height <= 0 {
-                    continue;
-                }
-                let row = r.width as usize * 4;
-                tmp.resize(row * r.height as usize, 0);
+            for (r, at) in &parts {
                 let gy = out.1 as i32 - r.y - r.height;
-                gl.read_pixels(r.x, gy, r.width, r.height, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(&mut tmp));
+                gl.read_pixels(r.x, gy, r.width, r.height, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::BufferOffset(*at as u32));
+            }
+            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            let fence = gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0)?;
+            gl.flush();
+            h.read = Some(Read { fence, parts, len });
+        }
+        Ok(true)
+    }
+
+    /// A read started by [`start_read`](Self::start_read) is in flight.
+    pub fn reading(&self) -> bool {
+        self.host.as_ref().is_some_and(|h| h.read.is_some())
+    }
+
+    /// Copy the read rectangles into `dst` (XRGB8888, `stride` bytes a row, the read's
+    /// size), once the GPU is done: false if it isn't yet (with `wait`, waits for it).
+    /// Without `dst`, the read is dropped.
+    pub fn finish_read(&mut self, dst: Option<&mut [u8]>, stride: usize, wait: bool) -> Result<bool, String> {
+        let Some(h) = self.host.as_mut() else { return Ok(true) };
+        let Some(read) = h.read.as_ref() else { return Ok(true) };
+        let egl = &self.egl;
+        egl.make_current(self.display, NO_SURFACE, NO_SURFACE, Some(self.context)).map_err(|e| format!("eglMakeCurrent: {e}"))?;
+        let gl = &self.gl;
+        unsafe {
+            let timeout = if wait { 1_000_000_000 } else { 0 };
+            let state = gl.client_wait_sync(read.fence, glow::SYNC_FLUSH_COMMANDS_BIT, timeout);
+            if state == glow::TIMEOUT_EXPIRED && !wait {
+                return Ok(false);
+            }
+            let read = h.read.take().expect("checked");
+            gl.delete_sync(read.fence);
+            if state == glow::WAIT_FAILED {
+                return Err("waiting for the GPU failed".into());
+            }
+            let (Some(dst), true) = (dst, read.len > 0) else { return Ok(true) };
+            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(h.pbo));
+            let mapped = gl.map_buffer_range(glow::PIXEL_PACK_BUFFER, 0, read.len as i32, glow::MAP_READ_BIT);
+            if mapped.is_null() {
+                gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
+                return Err("couldn't map the read pixels".into());
+            }
+            let all = std::slice::from_raw_parts(mapped, read.len);
+            for (r, at) in &read.parts {
+                let row = r.width as usize * 4;
                 for i in 0..r.height as usize {
-                    let from = &tmp[(r.height as usize - 1 - i) * row..][..row];
-                    let at = (r.y as usize + i) * stride + r.x as usize * 4;
-                    dst[at..at + row].copy_from_slice(from);
+                    let from = &all[at + (r.height as usize - 1 - i) * row..][..row];
+                    let to = (r.y as usize + i) * stride + r.x as usize * 4;
+                    if let Some(d) = dst.get_mut(to..to + row) {
+                        d.copy_from_slice(from);
+                    }
                 }
             }
-            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.unmap_buffer(glow::PIXEL_PACK_BUFFER);
+            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
         }
-        Ok(())
+        Ok(true)
     }
 }
 

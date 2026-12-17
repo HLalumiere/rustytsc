@@ -16,6 +16,7 @@ use zeroize::Zeroizing;
 
 use crate::args::Action;
 use crate::spawn::{self, Launch};
+use crate::viewport::Viewport;
 use crate::window::Dialog;
 use crate::{prompts, store};
 
@@ -41,7 +42,7 @@ struct Running {
     /// The directory entry it connects, if any.
     node: Option<directory::NodeId>,
     pid: u32,
-    /// The app's end of the host socket, until its tab takes it.
+    /// The app's end of the host socket, until its viewport takes it.
     host_socket: Option<std::os::unix::net::UnixStream>,
     _hold: gio::ApplicationHoldGuard,
 }
@@ -65,7 +66,19 @@ pub struct Launcher {
     manager_from: RefCell<Option<Rc<Dialog>>>,
     /// Set while the manager is being built: it shows a missing directory itself.
     manager_opening: Cell<bool>,
+    /// Each hosted session's viewport, wherever it shows (a tab, a window of ours, or
+    /// nowhere while the session shows its own windows), with its directory entry.
+    views: RefCell<HashMap<u32, (Viewport, Option<directory::NodeId>)>>,
     me: Weak<Launcher>,
+}
+
+/// Where a hosted session first shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// A tab of the manager.
+    Tab,
+    /// A window of ours, sized for about this many device pixels of desktop.
+    Window(Option<(u32, u32)>),
 }
 
 /// A running session, as the manager lists it.
@@ -79,7 +92,7 @@ pub struct SessionInfo {
 
 impl Launcher {
     pub fn new(app: adw::Application, binary: PathBuf, inherit_output: bool) -> Rc<Self> {
-        Rc::new_cyclic(|me| Self { app, binary, inherit_output, sessions: Default::default(), next: Cell::new(1), dialogs: Default::default(), directory: Default::default(), manager: Default::default(), manager_from: Default::default(), manager_opening: Cell::new(false), me: me.clone() })
+        Rc::new_cyclic(|me| Self { app, binary, inherit_output, sessions: Default::default(), next: Cell::new(1), dialogs: Default::default(), directory: Default::default(), manager: Default::default(), manager_from: Default::default(), manager_opening: Cell::new(false), views: Default::default(), me: me.clone() })
     }
 
     /// The session binary (it also lists the devices the pickers offer).
@@ -135,8 +148,106 @@ impl Launcher {
 
     /// Start a session (from `dialog`, if it came from one). `host` names its log; `temp`
     /// is a file to remove when it ends. Errors are shown (over the dialog when it shows).
+    /// It shows in a window of ours (or its own windows, for full screen, several
+    /// monitors and RemoteApp).
     pub fn start(&self, launch: Launch, host: &str, temp: Option<PathBuf>, dialog: Option<&Rc<Dialog>>) -> Option<u32> {
-        self.start_session(launch, host, temp, dialog, false)
+        let size = windowed_size(&launch);
+        let id = self.start_session(launch, host, temp, dialog, true)?;
+        self.host_view(id, host, None, Place::Window(size));
+        Some(id)
+    }
+
+    /// Show hosted session `id` (named `name`, for entry `node`) at `place`, once it has
+    /// said it doesn't need windows of its own.
+    pub fn host_view(&self, id: u32, name: &str, node: Option<directory::NodeId>, place: Place) {
+        let Some(sock) = self.take_host(id) else { return };
+        let v = Viewport::new(sock);
+        v.set_name(name);
+        if let Some(n) = node {
+            v.widget().set_widget_name(&n.to_string());
+        }
+        {
+            let (me, v2) = (self.me.clone(), v.clone());
+            v.on_hello(move |own_window| {
+                let Some(l) = me.upgrade() else { return };
+                match (place, own_window) {
+                    // It shows itself: its tab goes, the link stays.
+                    (Place::Tab, true) => {
+                        if let Some(m) = l.manager.borrow().clone() {
+                            m.close_tab_of(v2.widget().upcast_ref(), true);
+                        }
+                    }
+                    (Place::Window(size), false) if v2.widget().parent().is_none() => {
+                        l.show_in_window(&v2, size);
+                    }
+                    _ => {}
+                }
+            });
+        }
+        {
+            let (me, w) = (self.me.clone(), v.widget().downgrade());
+            v.on_picture(move || {
+                if let (Some(l), Some(w)) = (me.upgrade(), w.upgrade()) {
+                    if let Some(m) = l.manager.borrow().clone() {
+                        m.tab_loaded(w.upcast_ref());
+                    }
+                }
+            });
+        }
+        {
+            let w = v.widget().downgrade();
+            v.on_fullscreen(move || {
+                if let Some(w) = w.upgrade() {
+                    crate::session_window::toggle_fullscreen_of(w.upcast_ref());
+                }
+            });
+        }
+        {
+            // The session ended: its tab or window goes.
+            let (me, w) = (self.me.clone(), v.widget().downgrade());
+            v.on_closed(move || {
+                let (Some(l), Some(w)) = (me.upgrade(), w.upgrade()) else { return };
+                if let Some(win) = crate::session_window::window_of(w.upcast_ref()) {
+                    win.destroy();
+                } else if let Some(m) = l.manager.borrow().clone() {
+                    m.close_tab_of(w.upcast_ref(), false);
+                }
+            });
+        }
+        self.views.borrow_mut().insert(id, (v.clone(), node));
+        if place == Place::Tab {
+            self.show_in_tab(&v);
+        }
+    }
+
+    /// Show viewport `v` in a tab of the manager (opened if need be), in front.
+    pub fn show_in_tab(&self, v: &Viewport) {
+        let Some(me) = self.me.upgrade() else { return };
+        me.show_manager();
+        let m = self.manager.borrow().clone();
+        match m {
+            Some(m) => {
+                m.add_tab(v);
+                m.window().present();
+            }
+            // No manager (its directory wasn't opened): a window, rather than nowhere.
+            None => {
+                self.show_in_window(v, None);
+            }
+        }
+    }
+
+    /// Show viewport `v` in a window of ours.
+    pub fn show_in_window(&self, v: &Viewport, size: Option<(u32, u32)>) -> adw::ApplicationWindow {
+        let me = self.me.upgrade().expect("the launcher lives while its windows do");
+        crate::session_window::open(&me, v, size)
+    }
+
+    /// Bring forward the window of ours showing entry `node`; false if none does.
+    pub fn present_window_of(&self, node: directory::NodeId) -> bool {
+        let views = self.views.borrow();
+        let found = views.values().filter(|(_, n)| *n == Some(node)).find_map(|(v, _)| crate::session_window::window_of(v.widget().upcast_ref()));
+        found.map(|w| w.present()).is_some()
     }
 
     /// As [`start`](Self::start); `hosted`: shown in a tab, its host socket kept for the
@@ -242,7 +353,10 @@ impl Launcher {
                 let me = self.me.clone();
                 m.window().connect_close_request(move |_| {
                     if let Some(l) = me.upgrade() {
-                        l.manager.borrow_mut().take();
+                        // Its tabs go with it, and their sessions end.
+                        if let Some(m) = l.manager.borrow_mut().take() {
+                            m.disconnect_tabs();
+                        }
                         // Back to the dialog it replaced, unless that one went meanwhile.
                         let from = l.manager_from.borrow_mut().take();
                         if let Some(d) = from.filter(|d| l.dialogs.borrow().iter().any(|x| Rc::ptr_eq(x, d))) {
@@ -545,8 +659,16 @@ impl Launcher {
 
     /// Connect entry `id` of the open directory: its effective settings in a private
     /// runtime file, its accounts kept to answer the session's questions.
+    /// In a window of ours (or its own windows: full screen, several monitors, RemoteApp).
     pub fn connect_node(self: &Rc<Self>, node: directory::NodeId, pass: &[String]) {
-        self.connect_node_hosted(node, pass, false);
+        let Some(id) = self.connect_node_hosted(node, pass, true) else { return };
+        let (name, size) = {
+            let guard = self.directory.borrow();
+            let Some(s) = guard.as_ref() else { return };
+            let name = s.dir.get(node).map(|n| n.name.clone()).unwrap_or_default();
+            (name, file_size(&directory::resolve::to_rdp(&s.dir, node)))
+        };
+        self.host_view(id, &name, Some(node), Place::Window(size));
     }
 
     /// The host socket of session `id` (started for a tab), once.
@@ -698,6 +820,7 @@ impl Launcher {
     }
 
     fn on_exit(&self, id: u32, status: i32) {
+        self.views.borrow_mut().remove(&id);
         let Some(r) = self.sessions.borrow_mut().remove(&id) else { return };
         self.notify_manager();
         for d in r.dialogs.iter().filter(|d| d.root().is_some()) {
@@ -787,6 +910,32 @@ fn account_name(c: &directory::Credentials) -> String {
     }
 }
 
+/// The desktop size a windowed connection asks for: `/w:` and `/h:`, else its file's
+/// `desktopwidth` and `desktopheight` (in windowed mode).
+fn windowed_size(launch: &Launch) -> Option<(u32, u32)> {
+    let switch = |name: &str| {
+        launch.switches.iter().rev().find_map(|s| {
+            let (k, v) = s.strip_prefix('/').or_else(|| s.strip_prefix('-'))?.split_once(':')?;
+            k.eq_ignore_ascii_case(name).then(|| v.parse::<u32>().ok()).flatten()
+        })
+    };
+    if let (Some(w), Some(h)) = (switch("w"), switch("h")) {
+        return Some((w, h));
+    }
+    let file = rdpfile::RdpFile::read(launch.file.as_ref()?).ok()?;
+    file_size(&file)
+}
+
+/// A connection file's windowed desktop size.
+fn file_size(file: &rdpfile::RdpFile) -> Option<(u32, u32)> {
+    if file.get_int("screen mode id") == Some(2) {
+        return None;
+    }
+    let w = u32::try_from(file.get_int("desktopwidth")?).ok()?;
+    let h = u32::try_from(file.get_int("desktopheight")?).ok()?;
+    (w > 0 && h > 0).then_some((w, h))
+}
+
 #[cfg(test)]
 mod tests {
     use super::same_dialog;
@@ -807,3 +956,4 @@ mod tests {
         assert!(same_dialog(None, &[], None, &[]));
     }
 }
+

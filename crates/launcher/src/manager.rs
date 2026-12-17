@@ -31,10 +31,19 @@ pub struct Manager {
     right: gtk::Stack,
     /// Sessions shown in tabs.
     tabs: adw::TabView,
-    /// Sessions moved from a tab to their own window, with their tab's title: the
-    /// link stays, so they can come back to a tab.
-    detached: RefCell<Vec<(crate::viewport::Viewport, String)>>,
+    /// The tab whose context menu is open.
+    menu_page: RefCell<Option<adw::TabPage>>,
     me: Weak<Manager>,
+}
+
+/// A header bar for a main window (the manager, a session's window): minimize and
+/// maximize, even where the desktop's layout leaves them out (GNOME's default, and so
+/// WSLg's, is close alone).
+pub fn header_bar() -> adw::HeaderBar {
+    let header = adw::HeaderBar::new();
+    let layout = gtk::Settings::default().and_then(|s| s.gtk_decoration_layout()).map(|l| l.to_string()).unwrap_or_default();
+    header.set_decoration_layout(Some(&with_min_max(&layout)));
+    header
 }
 
 /// A GTK decoration layout (`left:right`, buttons by name) with minimize and maximize
@@ -85,7 +94,7 @@ impl Manager {
             rebuilding: Cell::new(false),
             right: gtk::Stack::new(),
             tabs: adw::TabView::new(),
-            detached: RefCell::new(Vec::new()),
+            menu_page: RefCell::new(None),
             me: me.clone(),
         });
         m.build();
@@ -129,11 +138,7 @@ impl Manager {
     }
 
     fn build(self: &Rc<Self>) {
-        let header = adw::HeaderBar::new();
-        // A main window: minimize and maximize, even where the desktop's layout leaves
-        // them out (GNOME's default, and so WSLg's, is close alone).
-        let layout = gtk::Settings::default().and_then(|s| s.gtk_decoration_layout()).map(|l| l.to_string()).unwrap_or_default();
-        header.set_decoration_layout(Some(&with_min_max(&layout)));
+        let header = header_bar();
         let icon = gtk::Image::from_icon_name(promptproto::APP_ID);
         icon.set_pixel_size(20);
         icon.set_margin_start(4);
@@ -181,6 +186,18 @@ impl Manager {
         });
         self.action("connect", |m| m.connect_selected(true));
         self.action("connect-window", |m| m.connect_selected(false));
+        self.action("tab-to-window", |m| {
+            let page = m.menu_page.borrow().clone().or_else(|| m.tabs.selected_page());
+            if let Some(p) = page {
+                m.move_tab_to_window(&p.child());
+            }
+        });
+        self.action("tab-close", |m| {
+            let page = m.menu_page.borrow().clone().or_else(|| m.tabs.selected_page());
+            if let Some(p) = page {
+                m.tabs.close_page(&p);
+            }
+        });
         self.action("edit", |m| m.edit_selected());
         self.action("rename", |m| m.rename_selected());
         self.action("duplicate", |m| m.duplicate_selected());
@@ -278,20 +295,27 @@ impl Manager {
         self.right.set_visible_child_name("details");
         {
             let me = self.me.clone();
-            let me2 = self.me.clone();
             self.tabs.connect_close_page(move |view, page| {
-                // SAFETY: set in `show_tab` with this type, never changed. Taken out so
-                // the viewport (which holds the tab's widget) goes with the tab and its
-                // socket closes; unless its session moved to its own window, when the
-                // link is kept.
+                // SAFETY: set in `add_tab` with this type, never changed. Closing the
+                // tab ends its session, unless the session is moving elsewhere.
                 if let Some(v) = unsafe { page.child().steal_data::<crate::viewport::Viewport>("viewport") } {
-                    match me2.upgrade() {
-                        Some(m) if v.is_detached() => m.detached.borrow_mut().push((v, page.title().to_string())),
-                        _ => v.disconnect(),
+                    if !v.take_moving() {
+                        v.disconnect();
                     }
                 }
                 view.close_page_finish(page, true);
                 glib::Propagation::Stop
+            });
+            // A tab's context menu: move it to a window, or disconnect.
+            let menu = gio::Menu::new();
+            menu.append(Some("Move to Own _Window"), Some("win.tab-to-window"));
+            menu.append(Some("_Disconnect"), Some("win.tab-close"));
+            self.tabs.set_menu_model(Some(&menu));
+            let me3 = self.me.clone();
+            self.tabs.connect_setup_menu(move |_, page| {
+                if let Some(m) = me3.upgrade() {
+                    *m.menu_page.borrow_mut() = page.cloned();
+                }
             });
             self.tabs.connect_n_pages_notify(move |view| {
                 if let Some(m) = me.upgrade() {
@@ -833,8 +857,13 @@ impl Manager {
         (0..self.tabs.n_pages()).map(|i| self.tabs.nth_page(i)).find(|p| p.child().widget_name() == name.as_str())
     }
 
-    /// Connect the selected connection: in a tab, or in its own window. Already in a
-    /// tab: that tab comes forward, or its session moves to a window of its own.
+    /// The tab showing `widget`, if one does.
+    fn page_of(&self, widget: &gtk::Widget) -> Option<adw::TabPage> {
+        (0..self.tabs.n_pages()).map(|i| self.tabs.nth_page(i)).find(|p| &p.child() == widget)
+    }
+
+    /// Connect the selected connection: in a tab, or in a window of its own. Already
+    /// shown: its tab or window comes forward, or its tab becomes a window.
     fn connect_selected(self: &Rc<Self>, in_tab: bool) {
         let Some(id) = self.selected() else { return };
         let Some(l) = self.launcher() else { return };
@@ -844,10 +873,12 @@ impl Manager {
             if in_tab {
                 self.tabs.set_selected_page(&page);
                 page.child().grab_focus();
-            } else if let Some(v) = unsafe { page.child().data::<crate::viewport::Viewport>("viewport") } {
-                // SAFETY: as in the close handler.
-                unsafe { v.as_ref() }.detach_to_window();
+            } else {
+                self.move_tab_to_window(&page.child());
             }
+            return;
+        }
+        if l.present_window_of(id) {
             return;
         }
         if !in_tab {
@@ -855,81 +886,65 @@ impl Manager {
             self.toast("Connecting…");
             return;
         }
-        let Some(session) = l.connect_node_hosted(id, &[], true) else { return };
-        let Some(sock) = l.take_host(session) else { return };
-        self.open_tab(sock, &name, id);
+        // Windowed in the tab, whatever the connection's screen settings.
+        let Some(session) = l.connect_node_hosted(id, &["--host-tab".to_string()], true) else { return };
+        l.host_view(session, &name, Some(id), crate::app::Place::Tab);
     }
 
-    /// A tab showing the session at the other end of `sock`, for entry `node`.
-    fn open_tab(self: &Rc<Self>, sock: std::os::unix::net::UnixStream, name: &str, node: NodeId) {
-        let v = crate::viewport::Viewport::new(sock);
-        let widget = v.widget().clone();
-        widget.set_widget_name(&node.to_string());
-        // The tab showing the viewport now, if one does (it may come and go).
-        let page_of = {
-            let (view, widget) = (self.tabs.downgrade(), widget.downgrade());
-            move || {
-                let (view, widget) = (view.upgrade()?, widget.upgrade()?);
-                (0..view.n_pages()).map(|i| view.nth_page(i)).find(|p| p.child() == widget).map(|p| (view, p))
-            }
-        };
-        {
-            let page_of = page_of.clone();
-            v.on_title(move |_| {
-                if let Some((_, p)) = page_of() {
-                    p.set_loading(false);
-                }
-            });
-        }
-        {
-            // Moved to its own window: the tab goes, the link stays (the close handler).
-            let page_of = page_of.clone();
-            v.on_detached(move || {
-                if let Some((view, p)) = page_of() {
-                    view.close_page(&p);
-                }
-            });
-        }
-        {
-            // The session ended: its tab goes, or its kept link.
-            let (me, w) = (self.me.clone(), widget.downgrade());
-            v.on_closed(move || {
-                if let Some((view, p)) = page_of() {
-                    view.close_page(&p);
-                }
-                if let (Some(m), Some(w)) = (me.upgrade(), w.upgrade()) {
-                    m.detached.borrow_mut().retain(|(v, _)| v.widget() != &w);
-                }
-            });
-        }
-        {
-            // Asked from its own window: back into a tab.
-            let (me, w) = (self.me.clone(), widget.downgrade());
-            v.on_want_tab(move || {
-                let (Some(m), Some(w)) = (me.upgrade(), w.upgrade()) else { return };
-                let found = {
-                    let mut d = m.detached.borrow_mut();
-                    d.iter().position(|(v, _)| v.widget() == &w).map(|i| d.remove(i))
-                };
-                if let Some((v, name)) = found {
-                    m.show_tab(&v, &name);
-                    v.attach();
-                    m.win.present();
-                }
-            });
-        }
-        self.show_tab(&v, name);
-    }
-
-    /// Put viewport `v` in a new tab titled `name`, in front.
-    fn show_tab(self: &Rc<Self>, v: &crate::viewport::Viewport, name: &str) {
+    /// Show viewport `v` in a new tab, in front.
+    pub fn add_tab(&self, v: &crate::viewport::Viewport) {
         let page = self.tabs.append(v.widget());
-        page.set_title(name);
-        page.set_loading(true);
+        page.set_title(&v.name());
+        page.set_loading(!v.has_picture());
         // SAFETY: read back in the close handler with the same type.
         unsafe { v.widget().set_data("viewport", v.clone()) };
         self.tabs.set_selected_page(&page);
         v.widget().grab_focus();
+    }
+
+    /// The session's picture came: its tab stops showing it is loading.
+    pub fn tab_loaded(&self, widget: &gtk::Widget) {
+        if let Some(p) = self.page_of(widget) {
+            p.set_loading(false);
+        }
+    }
+
+    /// Close the tab showing `widget`, if one does; `moving`: the session goes on
+    /// elsewhere (a window, or its own windows), else it is disconnected. True if there
+    /// was one.
+    pub fn close_tab_of(&self, widget: &gtk::Widget, moving: bool) -> bool {
+        let Some(page) = self.page_of(widget) else { return false };
+        if moving {
+            // SAFETY: as in the close handler.
+            if let Some(v) = unsafe { page.child().data::<crate::viewport::Viewport>("viewport") } {
+                unsafe { v.as_ref() }.set_moving();
+            }
+        }
+        self.tabs.close_page(&page);
+        true
+    }
+
+    /// Move the session in the tab showing `widget` to a window of its own; the window.
+    pub fn move_tab_to_window(self: &Rc<Self>, widget: &gtk::Widget) -> Option<adw::ApplicationWindow> {
+        let page = self.page_of(widget)?;
+        // SAFETY: as in the close handler.
+        let v = unsafe { page.child().data::<crate::viewport::Viewport>("viewport") }.map(|v| unsafe { v.as_ref() }.clone())?;
+        // The window starts with the tab's size.
+        let scale = widget.native().and_then(|n| n.surface()).map_or(1.0, |s| s.scale());
+        let size = ((f64::from(widget.width()) * scale) as u32, (f64::from(widget.height()) * scale) as u32);
+        self.close_tab_of(widget, true);
+        let l = self.launcher()?;
+        Some(l.show_in_window(&v, Some(size)))
+    }
+
+    /// Disconnect every session shown in a tab (the manager is closing).
+    pub fn disconnect_tabs(&self) {
+        for i in 0..self.tabs.n_pages() {
+            // SAFETY: as in the close handler.
+            if let Some(v) = unsafe { self.tabs.nth_page(i).child().data::<crate::viewport::Viewport>("viewport") } {
+                unsafe { v.as_ref() }.disconnect();
+            }
+        }
     }
 
     fn edit_selected(self: &Rc<Self>) {

@@ -36,6 +36,9 @@ void main() {
     color = vec4(texture(tex, uv).bgr, 1.0);
 }";
 
+/// The Enter key's X keycode (evdev 28 + 8).
+const ENTER_KEYCODE: u32 = 36;
+
 /// After the last size change, wait this long before telling the session (dragging the
 /// window's edge sends one size, not one per step).
 const SETTLE_MS: u64 = 150;
@@ -43,7 +46,7 @@ const SETTLE_MS: u64 = 150;
 type Egl = khronos_egl::DynamicInstance<khronos_egl::EGL1_4>;
 
 /// Called with the session's title.
-type TitleFn = Box<dyn Fn(&str)>;
+type HelloFn = Box<dyn Fn(bool)>;
 
 /// `RUSTYTSC_TAB_STATS=1`: a `tab perf:` line every this often (to compare a tab with the
 /// session's own window; scripts/compare-tab.sh).
@@ -102,12 +105,21 @@ struct Inner {
     /// The last frame drawn (for tests and statistics).
     frames: Cell<u64>,
     closed: Cell<bool>,
-    /// The session moved to a window of its own.
+    /// The session shows itself in windows of its own (no frames come).
     detached: Cell<bool>,
-    on_title: RefCell<Option<TitleFn>>,
+    /// The buffer on screen, kept until the next one is drawn (to draw it again if the
+    /// widget moves to another window and its texture is made anew).
+    held: Cell<Option<u8>>,
+    /// Being moved between a tab and a window: its place closing doesn't end it.
+    moving: Cell<bool>,
+    /// The connection's name, for the tab or window title.
+    name: RefCell<String>,
+    /// Ctrl+Alt+Enter went to us, not the session: its release too.
+    swallowed_enter: Cell<bool>,
     on_closed: RefCell<Option<Box<dyn Fn()>>>,
-    on_detached: RefCell<Option<Box<dyn Fn()>>>,
-    on_want_tab: RefCell<Option<Box<dyn Fn()>>>,
+    on_hello: RefCell<Option<HelloFn>>,
+    on_fullscreen: RefCell<Option<Box<dyn Fn()>>>,
+    on_picture: RefCell<Option<Box<dyn Fn()>>>,
 }
 
 /// A hosted session's picture and input.
@@ -144,10 +156,14 @@ impl Viewport {
             frames: Cell::new(0),
             closed: Cell::new(false),
             detached: Cell::new(false),
-            on_title: RefCell::new(None),
+            held: Cell::new(None),
+            moving: Cell::new(false),
+            name: RefCell::new(String::new()),
+            swallowed_enter: Cell::new(false),
             on_closed: RefCell::new(None),
-            on_detached: RefCell::new(None),
-            on_want_tab: RefCell::new(None),
+            on_hello: RefCell::new(None),
+            on_fullscreen: RefCell::new(None),
+            on_picture: RefCell::new(None),
         });
         let v = Viewport { inner };
         if std::env::var_os("RUSTYTSC_TAB_STATS").is_some_and(|s| s == "1") {
@@ -189,46 +205,59 @@ impl Viewport {
         &self.inner.area
     }
 
-    /// Called with the session's title for the tab.
-    pub fn on_title(&self, f: impl Fn(&str) + 'static) {
-        *self.inner.on_title.borrow_mut() = Some(Box::new(f));
-    }
-
     /// Called once the session closed its end (it ended).
     pub fn on_closed(&self, f: impl Fn() + 'static) {
         *self.inner.on_closed.borrow_mut() = Some(Box::new(f));
     }
 
-    /// Called once the session has moved to a window of its own.
-    pub fn on_detached(&self, f: impl Fn() + 'static) {
-        *self.inner.on_detached.borrow_mut() = Some(Box::new(f));
+    /// Called with the session's first message: whether it shows itself in windows of
+    /// its own (full screen, several monitors, RemoteApp) rather than here.
+    pub fn on_hello(&self, f: impl Fn(bool) + 'static) {
+        *self.inner.on_hello.borrow_mut() = Some(Box::new(f));
     }
 
-    /// Called when the session, in its own window, asks to be shown in a tab again.
-    pub fn on_want_tab(&self, f: impl Fn() + 'static) {
-        *self.inner.on_want_tab.borrow_mut() = Some(Box::new(f));
+    /// Called on Ctrl+Alt+Enter (full screen and back, as in the session's own window).
+    pub fn on_fullscreen(&self, f: impl Fn() + 'static) {
+        *self.inner.on_fullscreen.borrow_mut() = Some(Box::new(f));
     }
 
-    /// The session shows itself in its own window (this viewport is in no tab).
-    pub fn is_detached(&self) -> bool {
-        self.inner.detached.get()
+    /// Called once the first picture is drawn.
+    pub fn on_picture(&self, f: impl Fn() + 'static) {
+        *self.inner.on_picture.borrow_mut() = Some(Box::new(f));
     }
 
-    /// Bring the session back from its own window (the viewport is in a tab again).
-    pub fn attach(&self) {
-        self.send(&ToSession::Attach);
+    /// A picture has been drawn.
+    pub fn has_picture(&self) -> bool {
+        self.inner.frames.get() > 0
     }
 
-    /// Ask the session to end (its tab closes); not once it moved to its own window.
+    /// The connection's name (for its tab or window).
+    pub fn name(&self) -> String {
+        self.inner.name.borrow().clone()
+    }
+
+    pub fn set_name(&self, name: &str) {
+        *self.inner.name.borrow_mut() = name.to_string();
+    }
+
+    /// Mark the viewport as moving to another tab or window (`true`), so its place
+    /// closing doesn't end the session; [`take_moving`](Self::take_moving) reads it once.
+    pub fn set_moving(&self) {
+        self.inner.moving.set(true);
+    }
+
+    pub fn take_moving(&self) -> bool {
+        self.inner.moving.replace(false)
+    }
+
+    /// Ask the session to end.
     pub fn disconnect(&self) {
-        if !self.inner.detached.get() {
-            self.send(&ToSession::Disconnect);
-        }
+        self.send(&ToSession::Disconnect);
     }
 
-    /// Ask the session to move to a window of its own.
-    pub fn detach_to_window(&self) {
-        self.send(&ToSession::Detach(hostproto::Detach::Window));
+    /// Send Ctrl+Alt+Del to the remote computer.
+    pub fn ctrl_alt_del(&self) {
+        self.send(&ToSession::SendKeys(hostproto::Keys::CtrlAltDel));
     }
 
     fn send(&self, m: &ToSession) {
@@ -279,10 +308,14 @@ impl Viewport {
                 eprintln!("tab: the session speaks host protocol {version}, not {}", hostproto::VERSION);
                 self.closed();
             }
-            ToApp::Hello { .. } => {
+            ToApp::Hello { own_window, .. } => {
+                inner.detached.set(own_window);
                 // It may have missed a size sent before it listened: send it again.
                 inner.sent_size.set((0, 0));
                 self.send_size();
+                if let Some(f) = inner.on_hello.borrow().as_ref() {
+                    f(own_window);
+                }
             }
             ToApp::Buffers { serial, buffers, fds, .. } => {
                 let mut bufs = Vec::new();
@@ -299,6 +332,7 @@ impl Viewport {
                 inner.pool.set(serial);
                 *inner.bufs.borrow_mut() = bufs;
                 inner.pending.borrow_mut().take();
+                inner.held.set(None);
             }
             ToApp::Frame { pool, buffer, damage } => {
                 if pool != inner.pool.get() || buffer as usize >= inner.bufs.borrow().len() {
@@ -313,7 +347,8 @@ impl Viewport {
                 inner.perf.set(p);
                 inner.pending_at.set(Some(std::time::Instant::now()));
                 if let Some((b, d)) = older {
-                    if b != buffer {
+                    // The one on screen goes back once a newer one is drawn, not here.
+                    if b != buffer && Some(b) != inner.held.get() {
                         self.send(&ToSession::Release { pool, buffer: b });
                     }
                     all.extend(d);
@@ -334,22 +369,8 @@ impl Viewport {
                 inner.sent_size.set((0, 0));
                 self.send_size();
             }
-            ToApp::WantTab => {
-                if let Some(f) = inner.on_want_tab.borrow().as_ref() {
-                    f();
-                }
-            }
-            ToApp::Detached => {
-                inner.detached.set(true);
-                if let Some(f) = inner.on_detached.borrow().as_ref() {
-                    f();
-                }
-            }
-            ToApp::Title(t) => {
-                if let Some(f) = inner.on_title.borrow().as_ref() {
-                    f(&t);
-                }
-            }
+            ToApp::Detached => inner.detached.set(true),
+            ToApp::Title(_) => {}
             other => eprintln!("tab: not handled yet: {other:?}"),
         }
     }
@@ -380,6 +401,13 @@ impl Viewport {
             match unsafe { setup() } {
                 Ok(gl) => *inner.gl.borrow_mut() = Some(gl),
                 Err(e) => eprintln!("tab: {e}"),
+            }
+            // A new texture (the widget moved to another window): draw the picture on
+            // screen again, whole, unless a newer one waits.
+            let waiting = inner.pending.borrow().is_some();
+            if let (Some(b), false) = (inner.held.get(), waiting) {
+                *inner.pending.borrow_mut() = Some((b, Vec::new()));
+                a.queue_render();
             }
         });
         let weak = Rc::downgrade(&self.inner);
@@ -432,6 +460,11 @@ impl Viewport {
                 let started = std::time::Instant::now();
                 unsafe { upload(g, b, &damage) };
                 inner.frames.set(inner.frames.get() + 1);
+                if inner.frames.get() == 1 {
+                    if let Some(f) = inner.on_picture.borrow().as_ref() {
+                        f();
+                    }
+                }
                 let mut p = inner.perf.get();
                 let up = started.elapsed().as_nanos() as u64;
                 let wait = inner.pending_at.take().map_or(0, |t| t.elapsed().as_nanos() as u64);
@@ -442,7 +475,10 @@ impl Viewport {
                 p.wait_max_ns = p.wait_max_ns.max(wait);
                 inner.perf.set(p);
             }
-            self.send(&ToSession::Release { pool: inner.pool.get(), buffer });
+            // This one stays on screen; the one before goes back.
+            if let Some(old) = inner.held.replace(Some(buffer)).filter(|&old| old != buffer) {
+                self.send(&ToSession::Release { pool: inner.pool.get(), buffer: old });
+            }
         }
         let (w, h) = {
             let s = area.scale_factor().max(1);
@@ -469,7 +505,16 @@ impl Viewport {
         let area = &self.inner.area;
         let keys = gtk::EventControllerKey::new();
         let me = self.clone();
-        keys.connect_key_pressed(move |_, _, code, _| {
+        keys.connect_key_pressed(move |_, _, code, state| {
+            // Ctrl+Alt+Enter: full screen and back, here rather than on the remote.
+            let ctrl_alt = gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK;
+            if code == ENTER_KEYCODE && state.contains(ctrl_alt) {
+                if let Some(f) = me.inner.on_fullscreen.borrow().as_ref() {
+                    me.inner.swallowed_enter.set(true);
+                    f();
+                    return glib::Propagation::Stop;
+                }
+            }
             if let Some(evdev) = code.checked_sub(8) {
                 me.send(&ToSession::Key { code: evdev, pressed: true });
             }
@@ -477,6 +522,9 @@ impl Viewport {
         });
         let me = self.clone();
         keys.connect_key_released(move |_, _, code, _| {
+            if code == ENTER_KEYCODE && me.inner.swallowed_enter.replace(false) {
+                return;
+            }
             if let Some(evdev) = code.checked_sub(8) {
                 me.send(&ToSession::Key { code: evdev, pressed: false });
             }

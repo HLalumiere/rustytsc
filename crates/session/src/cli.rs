@@ -69,6 +69,9 @@ pub struct Options {
 
     // Ours: the file and trust.
     pub trust_file: bool,
+    /// Shown in a tab of the app (with `--host-fd`): windowed on one monitor whatever
+    /// the file says (not full screen, not several monitors).
+    pub host_tab: bool,
     /// Don't ask before connecting an untrusted file (it stays restricted).
     pub connect_untrusted: bool,
     /// Redirections to keep from an untrusted file (`--allow=clipboard,drives`).
@@ -212,7 +215,7 @@ Diagnostics:
 fn takes_value(name: &str) -> Option<bool> {
     Some(match name {
         "trust-file" | "connect-untrusted" | "check" | "forget" | "fullscreen" | "tcp-only" | "stats" | "version" | "help"
-        | "capabilities" | "list-devices" => false,
+        | "capabilities" | "list-devices" | "host-tab" => false,
         "allow" | "set" | "location" | "user" | "domain" | "cert-fingerprint" | "audio-latency" | "audio-backend" | "renderer"
         | "decoder" | "title" | "app" | "app-args" | "debug" | "log-level" | "log-filter" | "log-file" | "credentials-fd" | "test-fd"
         | "test-drop" | "prompt-fd" | "host-fd" => true,
@@ -418,6 +421,7 @@ fn ours_flag(o: &mut Options, name: &str) {
         "help" => &mut o.help,
         "capabilities" => &mut o.capabilities,
         "list-devices" => &mut o.list_devices,
+        "host-tab" => &mut o.host_tab,
         _ => unreachable!("takes_value lists {name} as a flag"),
     } = true;
 }
@@ -684,6 +688,7 @@ rustytsc certificate fingerprints:s:sha256:aa, sha256:bb\nrustytsc decoder:s:\n"
         assert_eq!(p("/v:h --prompt-fd=7").unwrap().prompt_fd, Some(7));
         assert!(p("/v:h --prompt-fd=1").is_err());
         assert_eq!(p("/v:h --host-fd=9").unwrap().host_fd, Some(9));
+        assert!(p("/v:h --host-tab").unwrap().host_tab);
         let o = p("/v:h --credentials-fd=3 --test-fd=4,5 --test-drop=udp:20").unwrap();
         assert_eq!((o.credentials_fd, o.test_fd, o.test_drop.as_deref()), (Some(3), Some((4, 5)), Some("udp:20")));
         assert!(p("/v:h --credentials-fd=1").is_err(), "stdio isn't a pipe of the runner's");

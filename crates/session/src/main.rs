@@ -247,13 +247,16 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
         app.enable_remote_app()?;
         eprintln!("remoteapp: {}", prompt::clean(r.name.as_deref().unwrap_or(&r.program), false));
     }
-    // Shown in a tab of the app: it gets our pictures, we get its input, and the
-    // desktop starts at the tab's size (its first message), windowed, on one monitor.
+    // Shown by the app (in a tab or a window of its own): it gets our pictures, we get
+    // its input, and the desktop starts at its size (its first message), on one monitor.
+    // Full screen, several monitors and RemoteApp need windows of our own: the app is
+    // told, and keeps the link.
+    // A tab (`--host-tab`) is always windowed on one monitor.
     if let Some(s) = pipe::take_host() {
-        if cfg.remote_app.is_some() {
-            return Err("RemoteApp shows its own windows, never in a tab".into());
-        }
-        app.attach_host(s)?;
+        let starts_fullscreen = opts.fullscreen || (opts.width.is_none() && cfg.display.screen_mode == ScreenMode::Fullscreen);
+        let several = cfg.display.use_multimon || opts.multimon || cfg.display.span || opts.span;
+        let own = cfg.remote_app.is_some() || (!opts.host_tab && (starts_fullscreen || several));
+        app.attach_host(s, own)?;
     }
     let hosted = app.host_size().map(app::even_size);
     // RemoteApp shows windows, never a fullscreen desktop.
