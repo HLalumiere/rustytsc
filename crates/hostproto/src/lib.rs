@@ -99,7 +99,8 @@ pub enum ToApp {
     /// First message: the protocol version, whether it can export dmabuf, whether it
     /// shows itself in windows of its own (full screen, several monitors, RemoteApp: then
     /// no frames come until the app attaches it), and whether it is in its own full screen
-    /// on one monitor (leaving it asks the app to take it back: [`ToApp::WantAttach`]).
+    /// (leaving it asks the app to take it back: [`ToApp::WantAttach`]; with several
+    /// monitors the app then shows one at a time, [`ToApp::Monitor`]).
     Hello { version: u16, dmabuf: bool, own_window: bool, fullscreen: bool },
     /// A new pool of buffers (2–3), replacing the last one; `serial` names it in frames.
     Buffers { serial: u32, kind: BufferKind, buffers: Vec<BufferInfo>, fds: Vec<OwnedFd> },
@@ -111,7 +112,8 @@ pub enum ToApp {
     /// A system cursor by its CSS name (`text`, `pointer`, ...).
     CursorNamed(String),
     CursorHidden,
-    /// The statistics overlay as its own image (ARGB8888) at `x`, `y`; empty to hide it.
+    /// The statistics overlay as its own image (ARGB8888, premultiplied), shown 1:1 at
+    /// `x`, `y` (device pixels from the view's top left); empty to hide it.
     Overlay { x: u32, y: u32, width: u32, height: u32, pixels: Vec<u8> },
     /// The remote clipboard changed: what it offers, as MIME types.
     ClipOffer { mimes: Vec<String> },
@@ -129,6 +131,10 @@ pub enum ToApp {
     /// In its own full screen (from `Detach(Fullscreen)` or from the start), the user
     /// left full screen: the app shows it again and sends `Attach`.
     WantAttach,
+    /// A multi-monitor desktop shows one remote monitor at a time: monitor `index` (from
+    /// 0) of `count`, `width` × `height` desktop pixels. Sent on attaching and on each
+    /// change; `count` 1 or less: no choice.
+    Monitor { index: u32, count: u32, width: u32, height: u32 },
 }
 
 /// Keyboard combinations the app sends rather than captures.
@@ -195,6 +201,8 @@ pub enum ToSession {
     Stats(bool),
     SendKeys(Keys),
     Disconnect,
+    /// Show the next (`true`) or previous remote monitor (see [`ToApp::Monitor`]).
+    Monitor { next: bool },
 }
 
 // --- Encoding --------------------------------------------------------------------
@@ -430,6 +438,12 @@ impl Message for ToApp {
             ToApp::Detached => 13,
             ToApp::Attached => 14,
             ToApp::WantAttach => 15,
+            ToApp::Monitor { index, count, width, height } => {
+                for v in [*index, *count, *width, *height] {
+                    w.u32(v);
+                }
+                16
+            }
         };
         (tag, w.buf, fds)
     }
@@ -500,6 +514,13 @@ impl Message for ToApp {
             13 => ToApp::Detached,
             14 => ToApp::Attached,
             15 => ToApp::WantAttach,
+            16 => {
+                let (index, count, width, height) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
+                if count > 64 || (count > 0 && index >= count) {
+                    return bad("monitor index outside the count");
+                }
+                ToApp::Monitor { index, count, width, height }
+            }
             _ => return bad(format!("unknown message {tag}")),
         };
         r.end()?;
@@ -620,6 +641,10 @@ impl Message for ToSession {
                 18
             }
             ToSession::Disconnect => 19,
+            ToSession::Monitor { next } => {
+                w.bool(*next);
+                20
+            }
         };
         (tag, w.buf, Vec::new())
     }
@@ -693,6 +718,7 @@ impl Message for ToSession {
                 _ => return bad("unknown keys"),
             }),
             19 => ToSession::Disconnect,
+            20 => ToSession::Monitor { next: r.bool()? },
             _ => return bad(format!("unknown message {tag}")),
         };
         r.end()?;
@@ -947,6 +973,8 @@ mod tests {
             ToSession::Stats(false),
             ToSession::SendKeys(Keys::CtrlAltDel),
             ToSession::Disconnect,
+            ToSession::Monitor { next: true },
+            ToSession::Monitor { next: false },
         ] {
             round_session(m);
         }
@@ -973,6 +1001,11 @@ mod tests {
         assert!(matches!(round_app(ToApp::Detached), ToApp::Detached));
         assert!(matches!(round_app(ToApp::Attached), ToApp::Attached));
         assert!(matches!(round_app(ToApp::WantAttach), ToApp::WantAttach));
+        assert!(matches!(
+            round_app(ToApp::Monitor { index: 1, count: 3, width: 1920, height: 1080 }),
+            ToApp::Monitor { index: 1, count: 3, width: 1920, height: 1080 }
+        ));
+        assert!(matches!(round_app(ToApp::Overlay { x: 12, y: 12, width: 0, height: 0, pixels: Vec::new() }), ToApp::Overlay { width: 0, .. }));
     }
 
     #[test]

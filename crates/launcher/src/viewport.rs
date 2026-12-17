@@ -26,14 +26,17 @@ void main() {
     gl_Position = vec4(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0);
 }";
 
-// The buffers hold BGRX bytes, uploaded as RGBA: swap red and blue back here.
+// The buffers hold BGRX bytes, uploaded as RGBA: swap red and blue back here. The
+// statistics panel (`panel`) keeps its alpha, premultiplied.
 const FRAGMENT: &str = "#version 300 es
 precision mediump float;
 in vec2 uv;
 uniform sampler2D tex;
+uniform bool panel;
 out vec4 color;
 void main() {
-    color = vec4(texture(tex, uv).bgr, 1.0);
+    vec4 c = texture(tex, uv).bgra;
+    color = panel ? c : vec4(c.rgb, 1.0);
 }";
 
 /// The Enter key's X keycode (evdev 28 + 8).
@@ -45,8 +48,12 @@ const SETTLE_MS: u64 = 150;
 
 type Egl = khronos_egl::DynamicInstance<khronos_egl::EGL1_4>;
 
-/// Called with the session's title.
+/// Called with whether the session shows itself and whether it is in full screen.
 type HelloFn = Box<dyn Fn(bool, bool)>;
+/// Called with the remote monitor shown and how many (see [`Viewport::monitor`]).
+type MonitorFn = Box<dyn Fn(u32, u32)>;
+/// Called with whether the statistics are shown.
+type StatsFn = Box<dyn Fn(bool)>;
 
 /// `RUSTYTSC_TAB_STATS=1`: a `tab perf:` line every this often (to compare a tab with the
 /// session's own window; scripts/compare-tab.sh).
@@ -78,6 +85,18 @@ struct Gl {
     texture: glow::Texture,
     /// The texture's size, once it has one.
     size: (u32, u32),
+    panel_loc: Option<glow::UniformLocation>,
+    /// The statistics panel's texture and size, once one came.
+    panel: Option<(glow::Texture, (u32, u32))>,
+}
+
+/// The statistics panel the session sent: where (device pixels) and its pixels.
+struct Panel {
+    at: (u32, u32),
+    size: (u32, u32),
+    pixels: Vec<u8>,
+    /// Not yet in the texture.
+    fresh: bool,
 }
 
 /// One buffer of the session's pool, mapped.
@@ -121,6 +140,11 @@ struct Inner {
     on_fullscreen: RefCell<Option<Box<dyn Fn()>>>,
     on_picture: RefCell<Option<Box<dyn Fn()>>>,
     on_want_attach: RefCell<Option<Box<dyn Fn()>>>,
+    panel: RefCell<Option<Panel>>,
+    on_stats: RefCell<Option<StatsFn>>,
+    /// The remote monitor shown, of how many, and its size (desktop pixels).
+    monitor: Cell<Option<(u32, u32, u32, u32)>>,
+    on_monitor: RefCell<Option<MonitorFn>>,
 }
 
 /// A hosted session's picture and input.
@@ -166,6 +190,10 @@ impl Viewport {
             on_fullscreen: RefCell::new(None),
             on_picture: RefCell::new(None),
             on_want_attach: RefCell::new(None),
+            panel: RefCell::new(None),
+            on_stats: RefCell::new(None),
+            monitor: Cell::new(None),
+            on_monitor: RefCell::new(None),
         });
         let v = Viewport { inner };
         if std::env::var_os("RUSTYTSC_TAB_STATS").is_some_and(|s| s == "1") {
@@ -267,6 +295,37 @@ impl Viewport {
     /// The session comes back from its own windows to this viewport.
     pub fn attach(&self) {
         self.send(&ToSession::Attach);
+    }
+
+    /// Show the session's statistics over its picture, or hide them.
+    pub fn set_stats(&self, on: bool) {
+        self.send(&ToSession::Stats(on));
+    }
+
+    /// The statistics are shown.
+    pub fn stats_shown(&self) -> bool {
+        self.inner.panel.borrow().is_some()
+    }
+
+    /// Called when the statistics come or go (also by the session's Ctrl+Alt+F12).
+    pub fn on_stats(&self, f: impl Fn(bool) + 'static) {
+        *self.inner.on_stats.borrow_mut() = Some(Box::new(f));
+    }
+
+    /// Show the next (`true`) or previous remote monitor.
+    pub fn switch_monitor(&self, next: bool) {
+        self.send(&ToSession::Monitor { next });
+    }
+
+    /// With several remote monitors shown one at a time: the one shown (from 0), how
+    /// many, and its size in desktop pixels.
+    pub fn monitor(&self) -> Option<(u32, u32, u32, u32)> {
+        self.inner.monitor.get()
+    }
+
+    /// Called with the monitor shown and how many, when that changes.
+    pub fn on_monitor(&self, f: impl Fn(u32, u32) + 'static) {
+        *self.inner.on_monitor.borrow_mut() = Some(Box::new(f));
     }
 
     /// Ask the session to end.
@@ -388,13 +447,38 @@ impl Viewport {
                 inner.sent_size.set((0, 0));
                 self.send_size();
             }
-            ToApp::Detached => inner.detached.set(true),
+            ToApp::Detached => {
+                inner.detached.set(true);
+                // The statistics stay with the session's own window, if any.
+                if inner.panel.borrow_mut().take().is_some() {
+                    if let Some(f) = inner.on_stats.borrow().as_ref() {
+                        f(false);
+                    }
+                }
+            }
             ToApp::WantAttach => {
                 if let Some(f) = inner.on_want_attach.borrow().as_ref() {
                     f();
                 }
             }
             ToApp::Title(_) => {}
+            ToApp::Overlay { x, y, width, height, pixels } => {
+                let was = inner.panel.borrow().is_some();
+                let now = width > 0 && height > 0;
+                *inner.panel.borrow_mut() = now.then_some(Panel { at: (x, y), size: (width, height), pixels, fresh: true });
+                inner.area.queue_render();
+                if was != now {
+                    if let Some(f) = inner.on_stats.borrow().as_ref() {
+                        f(now);
+                    }
+                }
+            }
+            ToApp::Monitor { index, count, width, height } => {
+                inner.monitor.set((count > 1).then_some((index, count, width, height)));
+                if let Some(f) = inner.on_monitor.borrow().as_ref() {
+                    f(index, count);
+                }
+            }
             other => eprintln!("tab: not handled yet: {other:?}"),
         }
     }
@@ -439,7 +523,14 @@ impl Viewport {
             a.make_current();
             if let Some(inner) = weak.upgrade() {
                 if let Some(g) = inner.gl.borrow_mut().take() {
+                    // The panel goes up again into the next texture.
+                    if let Some(p) = inner.panel.borrow_mut().as_mut() {
+                        p.fresh = true;
+                    }
                     unsafe {
+                        if let Some((t, _)) = g.panel {
+                            g.gl.delete_texture(t);
+                        }
                         g.gl.delete_texture(g.texture);
                         g.gl.delete_vertex_array(g.vao);
                         g.gl.delete_program(g.program);
@@ -517,10 +608,14 @@ impl Viewport {
             gl.clear(glow::COLOR_BUFFER_BIT);
             if g.size != (0, 0) {
                 gl.use_program(Some(g.program));
+                gl.uniform_1_i32(g.panel_loc.as_ref(), 0);
                 gl.active_texture(glow::TEXTURE0);
                 gl.bind_texture(glow::TEXTURE_2D, Some(g.texture));
                 gl.bind_vertex_array(Some(g.vao));
                 gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            }
+            if let Some(p) = inner.panel.borrow_mut().as_mut() {
+                draw_panel(g, p, (vw, vh));
             }
         }
     }
@@ -652,6 +747,7 @@ unsafe fn setup() -> Result<Gl, String> {
     if let Some(loc) = gl.get_uniform_location(program, "tex") {
         gl.uniform_1_i32(Some(&loc), 0);
     }
+    let panel_loc = gl.get_uniform_location(program, "panel");
     let vao = gl.create_vertex_array()?;
     let texture = gl.create_texture()?;
     gl.bind_texture(glow::TEXTURE_2D, Some(texture));
@@ -663,7 +759,54 @@ unsafe fn setup() -> Result<Gl, String> {
     ] {
         gl.tex_parameter_i32(glow::TEXTURE_2D, p, v as i32);
     }
-    Ok(Gl { gl, program, vao, texture, size: (0, 0) })
+    Ok(Gl { gl, program, vao, texture, size: (0, 0), panel_loc, panel: None })
+}
+
+/// Draw the statistics panel 1:1 over the picture (`view` device pixels), uploading it
+/// first if new.
+unsafe fn draw_panel(g: &mut Gl, p: &mut Panel, view: (i32, i32)) {
+    let gl = &g.gl;
+    if g.panel.is_none() {
+        match gl.create_texture() {
+            Ok(t) => {
+                gl.bind_texture(glow::TEXTURE_2D, Some(t));
+                for (k, v) in [
+                    (glow::TEXTURE_MIN_FILTER, glow::NEAREST),
+                    (glow::TEXTURE_MAG_FILTER, glow::NEAREST),
+                    (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
+                    (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
+                ] {
+                    gl.tex_parameter_i32(glow::TEXTURE_2D, k, v as i32);
+                }
+                g.panel = Some((t, (0, 0)));
+            }
+            Err(e) => {
+                eprintln!("tab: the statistics' texture: {e}");
+                return;
+            }
+        }
+    }
+    let Some((tex, size)) = g.panel.as_mut() else { return };
+    gl.active_texture(glow::TEXTURE0);
+    gl.bind_texture(glow::TEXTURE_2D, Some(*tex));
+    if p.fresh {
+        gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+        gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, p.size.0 as i32, p.size.1 as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, Some(&p.pixels));
+        *size = p.size;
+        p.fresh = false;
+    }
+    let (x, y) = (p.at.0 as i32, p.at.1 as i32);
+    let (w, h) = (p.size.0 as i32, p.size.1 as i32);
+    // GL counts rows from the bottom.
+    gl.viewport(x, view.1 - y - h, w, h);
+    gl.use_program(Some(g.program));
+    gl.uniform_1_i32(g.panel_loc.as_ref(), 1);
+    gl.bind_vertex_array(Some(g.vao));
+    gl.enable(glow::BLEND);
+    gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+    gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+    gl.disable(glow::BLEND);
+    gl.viewport(0, 0, view.0, view.1);
 }
 
 /// Copy `damage` of buffer `b` into the texture (all of it when the size changed).

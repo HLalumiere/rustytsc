@@ -26,8 +26,9 @@ const POOL: usize = 3;
 /// The app's side of things, while it hosts us.
 pub struct Hosted {
     chan: Channel,
-    /// The tab, in device pixels, once the app has said.
+    /// The tab, in device pixels, once the app has said, and its scale.
     size: Option<(u32, u32)>,
+    scale: f64,
     /// The current pool's serial and buffers.
     pool: u32,
     bufs: Vec<Buf>,
@@ -105,15 +106,22 @@ impl Hosted {
         self.size.map(|(w, h)| Rect { x: 0, y: 0, width: w as i32, height: h as i32 })
     }
 
-    /// `damage` (desktop pixels, the desktop `desk` big) changed: every buffer lacks it.
-    /// Shown scaled, any change redraws the whole tab.
-    fn add(&mut self, damage: &[Rect], desk: (u32, u32)) {
+    /// `damage` (desktop pixels) changed, the tab showing the desktop's `view`: every
+    /// buffer lacks it. Shown scaled, any change in the view redraws the whole tab.
+    fn add(&mut self, damage: &[Rect], view: Rect) {
         if self.detached {
             return;
         }
         let Some(full) = self.full() else { return };
-        let one_to_one = self.size == Some(desk);
-        let rects: Vec<Rect> = if one_to_one { damage.to_vec() } else if damage.is_empty() { Vec::new() } else { vec![full] };
+        let inside: Vec<Rect> = damage.iter().filter_map(|r| intersect(*r, view)).collect();
+        let one_to_one = self.size == Some((view.width.max(0) as u32, view.height.max(0) as u32));
+        let rects: Vec<Rect> = if one_to_one {
+            inside.iter().map(|r| Rect { x: r.x - view.x, y: r.y - view.y, ..*r }).collect()
+        } else if inside.is_empty() {
+            Vec::new()
+        } else {
+            vec![full]
+        };
         for r in rects {
             add_damage(&mut self.unsent, r);
             for b in &mut self.bufs {
@@ -123,14 +131,21 @@ impl Hosted {
     }
 }
 
-/// A desktop point for a point in the tab (device pixels), the tab showing the whole
-/// desktop scaled to it.
-fn to_desktop(p: (f64, f64), tab: (u32, u32), desk: (u32, u32)) -> (i32, i32) {
+/// Where two rectangles overlap, if they do.
+fn intersect(a: Rect, b: Rect) -> Option<Rect> {
+    let (x0, y0) = (a.x.max(b.x), a.y.max(b.y));
+    let (x1, y1) = ((a.x + a.width).min(b.x + b.width), (a.y + a.height).min(b.y + b.height));
+    (x1 > x0 && y1 > y0).then_some(Rect { x: x0, y: y0, width: x1 - x0, height: y1 - y0 })
+}
+
+/// A desktop point for a point in the tab (device pixels), the tab showing the
+/// desktop's `view` scaled to it.
+fn to_desktop(p: (f64, f64), tab: (u32, u32), view: Rect) -> (i32, i32) {
     let (tw, th) = (tab.0.max(1) as f64, tab.1.max(1) as f64);
-    let (dw, dh) = (desk.0 as f64, desk.1 as f64);
-    let x = (p.0 * dw / tw).floor().clamp(0.0, (dw - 1.0).max(0.0));
-    let y = (p.1 * dh / th).floor().clamp(0.0, (dh - 1.0).max(0.0));
-    (x as i32, y as i32)
+    let (vw, vh) = (view.width.max(1) as f64, view.height.max(1) as f64);
+    let x = (p.0 * vw / tw).floor().clamp(0.0, vw - 1.0);
+    let y = (p.1 * vh / th).floor().clamp(0.0, vh - 1.0);
+    (view.x + x as i32, view.y + y as i32)
 }
 
 /// The RDP button for an evdev one.
@@ -145,20 +160,23 @@ fn button(code: u32) -> Option<MouseButton> {
     })
 }
 
-/// Copy the desktop (BGRX, `desk` big) into `dst` (`out` big, `stride` a row): the
-/// `rects` only at 1:1, else all of it, nearest pixel (without a GPU).
-fn copy_scaled(src: &[u8], desk: (u32, u32), dst: &mut [u8], out: (u32, u32), stride: usize, rects: &[Rect]) {
+/// Copy the desktop's `view` (the desktop BGRX, `desk` big) into `dst` (`out` big,
+/// `stride` a row): the `rects` (in `dst`) only at 1:1, else all of it, nearest pixel
+/// (without a GPU).
+fn copy_scaled(src: &[u8], desk: (u32, u32), view: Rect, dst: &mut [u8], out: (u32, u32), stride: usize, rects: &[Rect]) {
     let (dw, dh) = (desk.0 as usize, desk.1 as usize);
     let (ow, oh) = (out.0 as usize, out.1 as usize);
-    if dw == 0 || dh == 0 || src.len() < dw * dh * 4 {
+    let view = crate::render::clip_rect(view, desk.0, desk.1);
+    let (vx, vy, vw, vh) = (view.x as usize, view.y as usize, view.width.max(0) as usize, view.height.max(0) as usize);
+    if dw == 0 || dh == 0 || vw == 0 || vh == 0 || src.len() < dw * dh * 4 {
         return;
     }
-    if (dw, dh) == (ow, oh) {
+    if (vw, vh) == (ow, oh) {
         for r in rects {
             let r = crate::render::clip_rect(*r, out.0, out.1);
             let row = r.width as usize * 4;
             for y in r.y as usize..(r.y + r.height) as usize {
-                let s = (y * dw + r.x as usize) * 4;
+                let s = ((vy + y) * dw + vx + r.x as usize) * 4;
                 let d = y * stride + r.x as usize * 4;
                 dst[d..d + row].copy_from_slice(&src[s..s + row]);
             }
@@ -166,9 +184,9 @@ fn copy_scaled(src: &[u8], desk: (u32, u32), dst: &mut [u8], out: (u32, u32), st
         return;
     }
     for y in 0..oh {
-        let sy = (y * dh / oh).min(dh - 1);
+        let sy = vy + (y * vh / oh).min(vh - 1);
         for x in 0..ow {
-            let sx = (x * dw / ow).min(dw - 1);
+            let sx = vx + (x * vw / ow).min(vw - 1);
             let s = (sy * dw + sx) * 4;
             let d = y * stride + x * 4;
             dst[d..d + 4].copy_from_slice(&src[s..s + 4]);
@@ -192,7 +210,7 @@ impl App {
                 Ok(if app.host_readable() { PostAction::Continue } else { PostAction::Remove })
             })
             .map_err(|e| format!("event loop: {e}"))?;
-        self.hosted = Some(Hosted { chan, size: None, pool: 0, bufs: Vec::new(), unsent: Vec::new(), at: (0, 0), cursor: None, detached: own_window, returns: own_window && fullscreen, bye: false, reading: None, polling: false, perf: HostPerf::default() });
+        self.hosted = Some(Hosted { chan, size: None, scale: 1.0, pool: 0, bufs: Vec::new(), unsent: Vec::new(), at: (0, 0), cursor: None, detached: own_window, returns: own_window && fullscreen, bye: false, reading: None, polling: false, perf: HostPerf::default() });
         if own_window {
             eprintln!("host: this connection shows in windows of its own");
             return Ok(());
@@ -218,13 +236,36 @@ impl App {
     /// In our own full screen for the app, leaving it: ask the app to take us back.
     /// False if that isn't the case (then full screen is left as usual).
     pub(super) fn host_want_attach(&mut self) -> bool {
-        let Some(h) = self.hosted.as_mut().filter(|h| h.detached && h.returns) else { return false };
+        if !self.hosted.as_ref().is_some_and(|h| h.detached && h.returns) {
+            return false;
+        }
+        // Its size first, for the window the app opens.
+        self.host_send_monitor();
+        let Some(h) = self.hosted.as_mut() else { return false };
         if let Err(e) = h.chan.send(&ToApp::WantAttach) {
             eprintln!("host: {e}");
             return false;
         }
         eprintln!("host: leaving full screen, back to the app");
         true
+    }
+
+    /// The app's view size and scale, and frames sent so far, when it shows us.
+    pub(super) fn host_shown(&self) -> Option<((u32, u32), f64, u64)> {
+        let h = self.hosted.as_ref().filter(|h| !h.detached)?;
+        Some((h.size?, h.scale, h.perf.sent))
+    }
+
+    /// Send the statistics overlay to the app (`None` hides it).
+    pub(super) fn host_overlay(&self, img: Option<&crate::ui::Image>, margin: u32) {
+        let Some(h) = self.hosted.as_ref().filter(|h| !h.detached) else { return };
+        let m = match img {
+            Some(i) => ToApp::Overlay { x: margin, y: margin, width: i.width, height: i.height, pixels: i.pixels.clone() },
+            None => ToApp::Overlay { x: 0, y: 0, width: 0, height: 0, pixels: Vec::new() },
+        };
+        if let Err(e) = h.chan.send(&m) {
+            eprintln!("host: {e}");
+        }
     }
 
     /// The app shows our desktop (we have no window of our own for it).
@@ -294,6 +335,7 @@ impl App {
         if let Err(e) = h.chan.send(&ToApp::Attached) {
             eprintln!("host: {e}");
         }
+        self.host_send_monitor();
         eprintln!("host: back in the app");
         if self.win.as_ref().is_some_and(|w| w.fullscreen) {
             self.leave_fullscreen();
@@ -310,6 +352,7 @@ impl App {
         self.shortcuts.focus = None;
         self.drop_test_panel();
         self.drop_notice();
+        self.extras.clear();
         self.win = None;
         self.pointer_serial = None;
     }
@@ -317,6 +360,10 @@ impl App {
     /// Move from the tab into a window of our own (it maps on its first configure and
     /// shows the desktop from then on); the app is told, and its tab goes.
     fn host_detach_to_window(&mut self, fullscreen: bool) {
+        // The statistics shown in the app go (they open again in our window by hand).
+        if self.shown_by_app() && self.overlay.is_some() {
+            self.toggle_overlay();
+        }
         let Some(h) = self.hosted.as_mut().filter(|h| !h.detached) else { return };
         h.detached = true;
         h.returns = fullscreen;
@@ -335,18 +382,18 @@ impl App {
         if crate::flags::debug("host") && !matches!(m, ToSession::Pointer { .. } | ToSession::Release { .. }) {
             eprintln!("host: {m:?}");
         }
-        let desk = {
-            let d = self.shared.desktop();
-            (d.width, d.height)
-        };
         // In its own window: the tab's input and size no longer apply.
         if self.hosted.as_ref().is_some_and(|h| h.detached) && !matches!(m, ToSession::Attach | ToSession::Disconnect | ToSession::Release { .. }) {
             return;
         }
         match m {
-            ToSession::Size { width, height, .. } => {
+            ToSession::Size { width, height, scale } => {
+                if let Some(h) = self.hosted.as_mut() {
+                    h.scale = scale;
+                }
                 self.host_resize((width, height));
-                if self.dynamic_resolution {
+                // A multi-monitor desktop keeps the monitors' layout.
+                if self.dynamic_resolution && self.plan.is_none() {
                     self.follow_size(super::resize::even((width, height)));
                 }
                 self.host_present();
@@ -361,7 +408,7 @@ impl App {
             ToSession::Key { code, pressed } => self.key(code, None, pressed, false),
             ToSession::Pointer { x, y } => {
                 let Some(tab) = self.hosted.as_ref().and_then(|h| h.size) else { return };
-                let (x, y) = to_desktop((x, y), tab, desk);
+                let (x, y) = to_desktop((x, y), tab, self.host_view());
                 if let Some(h) = self.hosted.as_mut() {
                     h.at = (x, y);
                 }
@@ -397,6 +444,14 @@ impl App {
             ToSession::Attach => self.host_attach(),
             // Later steps of P5 and P6: clipboard, touch and pen, relative mouse,
             // detaching, smart sizing and statistics in a tab.
+            ToSession::Stats(on) => {
+                if on != self.overlay.is_some() {
+                    self.toggle_overlay();
+                }
+            }
+            ToSession::Monitor { next } => {
+                self.host_switch_monitor(if next { 1 } else { -1 });
+            }
             other => {
                 if crate::flags::debug("host") {
                     eprintln!("host: not handled yet: {other:?}");
@@ -448,13 +503,65 @@ impl App {
 
     /// The desktop changed (`damage`, desktop pixels): note it for the tab.
     pub(super) fn host_damage(&mut self, damage: &[Rect]) {
-        let desk = {
-            let d = self.shared.desktop();
-            (d.width, d.height)
-        };
+        let view = self.host_view();
         if let Some(h) = self.hosted.as_mut() {
-            h.add(damage, desk);
+            h.add(damage, view);
         }
+    }
+
+    /// What the app shows of the desktop: one remote monitor of a multi-monitor desktop
+    /// (as a windowed session of our own does), else all of it.
+    fn host_view(&self) -> Rect {
+        let whole = {
+            let d = self.shared.desktop();
+            Rect { x: 0, y: 0, width: d.width as i32, height: d.height as i32 }
+        };
+        self.plan.as_ref().and_then(|p| p.windowed_view(self.shown_monitor)).map_or(whole, |v| crate::render::clip_rect(v, whole.width.max(0) as u32, whole.height.max(0) as u32))
+    }
+
+    /// The remote monitors one can switch between in the app: the shown one's index
+    /// and size, and how many (none with one monitor or spanning).
+    fn host_monitors(&self) -> Option<(u32, u32, u32, u32)> {
+        let plan = self.plan.as_ref().filter(|p| p.layout.outputs.len() > 1 && !p.is_span())?;
+        let ids: Vec<u32> = plan.layout.outputs.iter().map(|p| p.output_id).collect();
+        let current = self.shown_monitor.unwrap_or(plan.primary);
+        let index = ids.iter().position(|&id| id == current).unwrap_or(0) as u32;
+        let r = plan.rect(current)?;
+        Some((index, ids.len() as u32, r.width.max(0) as u32, r.height.max(0) as u32))
+    }
+
+    /// Tell the app which remote monitor it shows, if there is a choice.
+    pub(super) fn host_send_monitor(&mut self) {
+        let Some((index, count, width, height)) = self.host_monitors() else { return };
+        if let Some(h) = self.hosted.as_ref() {
+            if let Err(e) = h.chan.send(&ToApp::Monitor { index, count, width, height }) {
+                eprintln!("host: {e}");
+            }
+        }
+    }
+
+    /// Show the next (`step` 1) or previous (-1) remote monitor in the app. False when
+    /// the app doesn't show us or there is no choice.
+    pub(super) fn host_switch_monitor(&mut self, step: i32) -> bool {
+        if !self.shown_by_app() {
+            return false;
+        }
+        let Some(plan) = self.plan.as_ref().filter(|p| p.layout.outputs.len() > 1 && !p.is_span()) else { return false };
+        let ids: Vec<u32> = plan.layout.outputs.iter().map(|p| p.output_id).collect();
+        let current = self.shown_monitor.unwrap_or(plan.primary);
+        let at = ids.iter().position(|&id| id == current).unwrap_or(0) as i32;
+        self.shown_monitor = Some(ids[(at + step).rem_euclid(ids.len() as i32) as usize]);
+        if let Some(h) = self.hosted.as_mut() {
+            if let Some(full) = h.full() {
+                add_damage(&mut h.unsent, full);
+                for b in &mut h.bufs {
+                    add_damage(&mut b.stale, full);
+                }
+            }
+        }
+        self.host_send_monitor();
+        self.host_present();
+        true
     }
 
     /// Draw what changed into a free buffer and tell the app; nothing while the app
@@ -465,6 +572,7 @@ impl App {
         if !self.host_finish_read(false) {
             return;
         }
+        let view = self.host_view();
         let Self { hosted, gpu, shared, .. } = self;
         let Some(h) = hosted.as_mut().filter(|h| !h.detached) else { return };
         let Some(size) = h.size else { return };
@@ -484,7 +592,7 @@ impl App {
             h.bufs[i].stale = rects;
             return;
         }
-        let src = Rect { x: 0, y: 0, width: dw as i32, height: dh as i32 };
+        let src = view;
         let damage = std::mem::take(&mut h.unsent);
         h.bufs[i].busy = true;
         if let Some(g) = gpu.as_mut() {
@@ -504,7 +612,7 @@ impl App {
             return;
         }
         let dst = h.bufs[i].map.as_mut_slice();
-        copy_scaled(&desk.pixels, (dw, dh), dst, size, stride, &rects);
+        copy_scaled(&desk.pixels, (dw, dh), src, dst, size, stride, &rects);
         drop(desk);
         let took = started.elapsed().as_nanos() as u64;
         h.perf.draw_ns += took;
@@ -617,10 +725,14 @@ mod tests {
 
     #[test]
     fn tab_points_map_onto_the_desktop() {
-        assert_eq!(to_desktop((0.0, 0.0), (800, 600), (1600, 1200)), (0, 0));
-        assert_eq!(to_desktop((400.0, 300.0), (800, 600), (1600, 1200)), (800, 600));
-        assert_eq!(to_desktop((799.9, 599.9), (800, 600), (1600, 1200)), (1599, 1199));
-        assert_eq!(to_desktop((5000.0, -3.0), (800, 600), (800, 600)), (799, 0));
+        let r = |x, y, width, height| Rect { x, y, width, height };
+        assert_eq!(to_desktop((0.0, 0.0), (800, 600), r(0, 0, 1600, 1200)), (0, 0));
+        assert_eq!(to_desktop((400.0, 300.0), (800, 600), r(0, 0, 1600, 1200)), (800, 600));
+        assert_eq!(to_desktop((799.9, 599.9), (800, 600), r(0, 0, 1600, 1200)), (1599, 1199));
+        assert_eq!(to_desktop((5000.0, -3.0), (800, 600), r(0, 0, 800, 600)), (799, 0));
+        // The second of two 1920x1080 monitors, shown at half size.
+        assert_eq!(to_desktop((0.0, 0.0), (960, 540), r(1920, 0, 1920, 1080)), (1920, 0));
+        assert_eq!(to_desktop((959.9, 539.9), (960, 540), r(1920, 0, 1920, 1080)), (3839, 1079));
     }
 
     #[test]
@@ -628,11 +740,12 @@ mod tests {
         // A 2x2 desktop: pixel values 1, 2, 3, 4.
         let src: Vec<u8> = [1u8, 2, 3, 4].iter().flat_map(|v| [*v; 4]).collect();
         let mut dst = vec![0u8; 16];
-        copy_scaled(&src, (2, 2), &mut dst, (2, 2), 8, &[Rect { x: 1, y: 1, width: 1, height: 1 }]);
+        let all = Rect { x: 0, y: 0, width: 2, height: 2 };
+        copy_scaled(&src, (2, 2), all, &mut dst, (2, 2), 8, &[Rect { x: 1, y: 1, width: 1, height: 1 }]);
         assert_eq!(dst[12..16], [4; 4]);
         assert_eq!(dst[..12], [0; 12], "only the damage");
         let mut big = vec![0u8; 4 * 4 * 4];
-        copy_scaled(&src, (2, 2), &mut big, (4, 4), 16, &[]);
+        copy_scaled(&src, (2, 2), all, &mut big, (4, 4), 16, &[]);
         assert_eq!(big[0], 1);
         assert_eq!(big[3 * 4], 2);
         assert_eq!(big[3 * 16 + 3 * 4], 4);

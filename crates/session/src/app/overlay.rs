@@ -94,8 +94,9 @@ impl Samples {
 
 /// The overlay while it is shown.
 pub struct Overlay {
-    sub: WlSubsurface,
-    surface: WlSurface,
+    /// Its subsurface in our window; none while the app shows us (it gets the image).
+    sub: Option<WlSubsurface>,
+    surface: Option<WlSurface>,
     /// The buffer on screen; replaced on each redraw (sctk frees it once released).
     buffer: Option<Buffer>,
     timer: Option<RegistrationToken>,
@@ -107,8 +108,12 @@ pub struct Overlay {
 impl Drop for Overlay {
     /// Destroy the subsurface before its surface, as the protocol asks.
     fn drop(&mut self) {
-        self.sub.destroy();
-        self.surface.destroy();
+        if let Some(s) = self.sub.take() {
+            s.destroy();
+        }
+        if let Some(s) = self.surface.take() {
+            s.destroy();
+        }
     }
 }
 
@@ -159,10 +164,26 @@ impl App {
             if let Some(t) = o.timer.take() {
                 self.loop_handle.remove(t);
             }
+            let in_app = o.surface.is_none();
             drop(o);
+            if in_app {
+                self.host_overlay(None, 0);
+            }
             if let Some(win) = &self.win {
                 win.window.commit();
             }
+            return;
+        }
+        // Shown by the app: it gets the panel as an image.
+        if self.shown_by_app() {
+            let timer = self
+                .loop_handle
+                .insert_source(Timer::immediate(), |_, _, app: &mut App| {
+                    app.draw_overlay();
+                    TimeoutAction::ToDuration(PERIOD)
+                })
+                .ok();
+            self.overlay = Some(Overlay { sub: None, surface: None, buffer: None, timer, samples: Samples::default(), logged: None });
             return;
         }
         let (Some(sc), Some(win)) = (&self.subcompositor, &self.win) else { return };
@@ -181,7 +202,7 @@ impl App {
                 TimeoutAction::ToDuration(PERIOD)
             })
             .ok();
-        self.overlay = Some(Overlay { sub, surface, buffer: None, timer, samples: Samples::default(), logged: None });
+        self.overlay = Some(Overlay { sub: Some(sub), surface: Some(surface), buffer: None, timer, samples: Samples::default(), logged: None });
     }
 
     /// With `--debug=stats`, copy the overlay's figures to the log every
@@ -207,7 +228,7 @@ impl App {
         Sample {
             at: Instant::now(),
             updates: self.shared.frames.load(Ordering::Relaxed),
-            presented: self.win.as_ref().map_or(0, |w| w.presented),
+            presented: self.win.as_ref().map_or_else(|| self.host_shown().map_or(0, |(_, _, sent)| sent), |w| w.presented),
             bytes_in: net.bytes_in,
             gfx_commands: net.gfx_commands,
             gfx_bytes: net.gfx_bytes,
@@ -225,7 +246,11 @@ impl App {
         let o = self.overlay.as_mut()?;
         o.samples.push(sample);
         let r = o.samples.rates();
-        let win = self.win.as_ref()?;
+        let window = match (self.win.as_ref(), self.host_shown()) {
+            (Some(win), _) => format!("Window     {}×{} at scale {:.2}{}", win.size.0, win.size.1, win.scale, if win.fullscreen { ", fullscreen" } else { "" }),
+            (None, Some(((w, h), scale, _))) => format!("Window     {w}×{h} device pixels in the rustytsc window, scale {scale:.2}"),
+            (None, None) => return None,
+        };
 
         let renderer = match &self.gpu {
             Some(g) => format!("EGL/GLES · {}", crate::prompt::clean(&g.renderer_name(), false)),
@@ -261,13 +286,7 @@ impl App {
             format!("Network    round trip {rtt}{bw}"),
             format!("Audio      {}", audio_line(&self.shared.audio)),
             format!("Desktop    {dw}×{dh}"),
-            format!(
-                "Window     {}×{} at scale {:.2}{}",
-                win.size.0,
-                win.size.1,
-                win.scale,
-                if win.fullscreen { ", fullscreen" } else { "" }
-            ),
+            window,
             format!("Averaged over {:.0} s · Ctrl+Alt+F12 hides this", r.span.max(1.0).min(WINDOW.as_secs_f64())),
         ])
     }
@@ -277,19 +296,28 @@ impl App {
     fn draw_overlay(&mut self) {
         let Some(lines) = self.overlay_lines() else { return };
         self.log_stats(&lines);
+        // For the app: at its scale, shown 1:1 (at most 3: the image goes in one message).
+        if self.overlay.as_ref().is_some_and(|o| o.surface.is_none()) {
+            let s = self.host_shown().map_or(1.0, |(_, s, _)| s.clamp(1.0, 3.0));
+            if let Some(img) = ui::text_panel(&lines, s) {
+                self.host_overlay(Some(&img), (f64::from(MARGIN) * s).round() as u32);
+            }
+            return;
+        }
         let bscale = self.win.as_ref().map_or(1.0, |w| w.scale.ceil().max(1.0));
         let Some(img) = ui::text_panel(&lines, bscale) else { return };
         let Self { pool, overlay, .. } = self;
         let Some(o) = overlay.as_mut() else { return };
+        let Some(surface) = o.surface.as_ref() else { return };
         let (w, h) = (img.width as i32, img.height as i32);
         let Ok((buffer, canvas)) = pool.create_buffer(w, h, w * 4, wl_shm::Format::Argb8888) else { return };
         canvas[..img.pixels.len()].copy_from_slice(&img.pixels);
-        o.surface.set_buffer_scale(bscale as i32);
-        if buffer.attach_to(&o.surface).is_err() {
+        surface.set_buffer_scale(bscale as i32);
+        if buffer.attach_to(surface).is_err() {
             return;
         }
-        o.surface.damage_buffer(0, 0, w, h);
-        o.surface.commit();
+        surface.damage_buffer(0, 0, w, h);
+        surface.commit();
         o.buffer = Some(buffer);
     }
 }

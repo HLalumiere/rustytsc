@@ -1,6 +1,8 @@
 //! A session in a window of its own, of the same kind as the manager's: a libadwaita
 //! window whose header bar has minimize, maximize and close and a menu (Move to Tab,
-//! Full Screen, Ctrl+Alt+Del, Disconnect), around the session's viewport. Full screen is
+//! Full Screen, Statistics, Next and Previous Monitor, Ctrl+Alt+Del, Disconnect), around
+//! the session's viewport. With several remote monitors it shows one at a time, as the
+//! session's own window did, and says which in its title. Full screen is
 //! the session's own window, as before (its connection bar): this one hides meanwhile. The session
 //! draws into shared buffers for it, as for a tab (PLAN.md "The app" §5); full screen
 //! on several monitors and RemoteApp keep the session's own windows.
@@ -24,7 +26,7 @@ const HEADER: i32 = 47;
 /// Show viewport `v` in a new window, with room for about `size` device pixels of
 /// desktop if given (within the screen).
 pub fn open(l: &Rc<Launcher>, v: &Viewport, size: Option<(u32, u32)>) -> adw::ApplicationWindow {
-    let win = adw::ApplicationWindow::builder().application(&l.app).title(title(&v.name())).build();
+    let win = adw::ApplicationWindow::builder().application(&l.app).title(title(&v.name(), v.monitor())).build();
     win.set_widget_name(WINDOW_NAME);
     let (w, h) = logical_size(size);
     win.set_default_size(w, h + HEADER);
@@ -33,7 +35,14 @@ pub fn open(l: &Rc<Launcher>, v: &Viewport, size: Option<(u32, u32)>) -> adw::Ap
     let menu = gio::Menu::new();
     menu.append(Some("Move to _Tab"), Some("win.to-tab"));
     menu.append(Some("_Full Screen"), Some("win.fullscreen"));
-    menu.append(Some("Send Ctrl+Alt+_Del"), Some("win.ctrl-alt-del"));
+    menu.append(Some("_Statistics"), Some("win.statistics"));
+    let monitors = gio::Menu::new();
+    monitors.append(Some("_Next Monitor"), Some("win.next-monitor"));
+    monitors.append(Some("_Previous Monitor"), Some("win.previous-monitor"));
+    menu.append_section(None, &monitors);
+    let keys = gio::Menu::new();
+    keys.append(Some("Send Ctrl+Alt+_Del"), Some("win.ctrl-alt-del"));
+    menu.append_section(None, &keys);
     let last = gio::Menu::new();
     last.append(Some("_Disconnect"), Some("win.disconnect"));
     menu.append_section(None, &last);
@@ -63,6 +72,41 @@ pub fn open(l: &Rc<Launcher>, v: &Viewport, size: Option<(u32, u32)>) -> adw::Ap
         add_action(&win, "fullscreen", move || {
             v.detach_fullscreen();
             crate::wslg::hide(w.upcast_ref());
+        });
+    }
+    {
+        // Statistics: the session's own panel, drawn over the picture (Ctrl+Alt+F12 too).
+        let stats = gio::SimpleAction::new_stateful("statistics", None, &v.stats_shown().to_variant());
+        let v2 = v.clone();
+        stats.connect_activate(move |a, _| {
+            let on = !a.state().and_then(|s| s.get::<bool>()).unwrap_or(false);
+            a.set_state(&on.to_variant());
+            v2.set_stats(on);
+        });
+        win.add_action(&stats);
+        let weak = stats.downgrade();
+        v.on_stats(move |on| {
+            if let Some(a) = weak.upgrade() {
+                a.set_state(&on.to_variant());
+            }
+        });
+    }
+    {
+        // Next and Previous Monitor (Ctrl+Alt+PgDn and PgUp too): only with several.
+        let several = v.monitor().is_some();
+        for (name, next) in [("next-monitor", true), ("previous-monitor", false)] {
+            let v = v.clone();
+            add_action(&win, name, move || v.switch_monitor(next));
+            win.action_set_enabled(&format!("win.{name}"), several);
+        }
+        let (w, v2) = (win.downgrade(), v.clone());
+        v.on_monitor(move |_, _| {
+            let Some(w) = w.upgrade() else { return };
+            let several = v2.monitor().is_some();
+            w.set_title(Some(&title(&v2.name(), v2.monitor())));
+            for name in ["next-monitor", "previous-monitor"] {
+                w.action_set_enabled(&format!("win.{name}"), several);
+            }
         });
     }
     {
@@ -100,8 +144,12 @@ pub fn window_of(widget: &gtk::Widget) -> Option<adw::ApplicationWindow> {
 /// Marks our session windows among the app's.
 const WINDOW_NAME: &str = "rustytsc-session";
 
-fn title(name: &str) -> String {
-    format!("{name} - rustytsc")
+/// "name - rustytsc", or with several remote monitors "name (monitor 2 of 3) - rustytsc".
+fn title(name: &str, monitor: Option<(u32, u32, u32, u32)>) -> String {
+    match monitor {
+        Some((index, count, _, _)) if count > 1 => format!("{name} (monitor {} of {count}) - rustytsc", index + 1),
+        _ => format!("{name} - rustytsc"),
+    }
 }
 
 fn add_action(win: &adw::ApplicationWindow, name: &str, f: impl Fn() + 'static) {
@@ -133,6 +181,13 @@ fn fit(size: Option<(u32, u32)>, scale: f64, room: Option<(i32, i32)>) -> (i32, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn titles() {
+        assert_eq!(title("Office", None), "Office - rustytsc");
+        assert_eq!(title("Office", Some((1, 3, 1920, 1080))), "Office (monitor 2 of 3) - rustytsc");
+        assert_eq!(title("Office", Some((0, 1, 1920, 1080))), "Office - rustytsc");
+    }
 
     #[test]
     fn window_size_from_the_desktop() {

@@ -250,13 +250,15 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
     // Shown by the app (in a tab or a window of its own): it gets our pictures, we get
     // its input, and the desktop starts at its size (its first message), on one monitor.
     // Full screen, several monitors and RemoteApp need windows of our own: the app is
-    // told, and keeps the link; leaving full screen on one monitor goes back to the
-    // app's window. A tab (`--host-tab`) is always windowed on one monitor.
+    // told, and keeps the link. Leaving full screen goes back to the app's window, which
+    // shows one remote monitor at a time with several (and a windowed multi-monitor
+    // connection starts there). RemoteApp stays ours. A tab (`--host-tab`) is always
+    // windowed on one monitor.
     if let Some(s) = pipe::take_host() {
         let starts_fullscreen = opts.fullscreen || (opts.width.is_none() && cfg.display.screen_mode == ScreenMode::Fullscreen);
         let several = cfg.display.use_multimon || opts.multimon || cfg.display.span || opts.span;
         let own = cfg.remote_app.is_some() || (!opts.host_tab && (several || starts_fullscreen));
-        app.attach_host(s, own, own && cfg.remote_app.is_none() && !several)?;
+        app.attach_host(s, own, own && cfg.remote_app.is_none())?;
     }
     let hosted = app.host_size().map(app::even_size);
     // RemoteApp shows windows, never a fullscreen desktop.

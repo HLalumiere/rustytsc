@@ -458,7 +458,9 @@ impl App {
                 if self.rail.is_some() && crate::flags::debug("frames") {
                     self.frames_to_log = u32::MAX;
                 }
-                if self.rail.is_none() && !self.shown_by_app() {
+                // Windowed and coming back to the app (several monitors): the app's
+                // window shows it from the start, not one of ours.
+                if self.rail.is_none() && !self.shown_by_app() && (self.start_fullscreen || !self.host_want_attach()) {
                     self.create_window(qh);
                 }
                 // The first frames can be a one-colour placeholder too (red at logon):
@@ -1019,8 +1021,11 @@ impl App {
         if down && self.mods.ctrl && self.mods.alt && (evdev == KEY_PAGEUP || evdev == KEY_PAGEDOWN) && self.plan.is_some() {
             // Windowed multi-monitor: step through the remote monitors.
             self.swallowed.insert(evdev);
-            let qh = self.qh();
-            self.switch_monitor(if evdev == KEY_PAGEDOWN { 1 } else { -1 }, &qh);
+            let step = if evdev == KEY_PAGEDOWN { 1 } else { -1 };
+            if !self.host_switch_monitor(step) {
+                let qh = self.qh();
+                self.switch_monitor(step, &qh);
+            }
             return;
         }
         if self.swallowed.contains(&evdev) {

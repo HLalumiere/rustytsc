@@ -203,9 +203,11 @@ impl Launcher {
                 match crate::session_window::window_of(v2.widget().upcast_ref()) {
                     Some(w) => w.present(),
                     None if v2.widget().parent().is_none() => {
-                        let size = match place {
-                            Place::Window(size) => size,
-                            Place::Tab => None,
+                        // With several remote monitors, one's size.
+                        let size = match (v2.monitor(), place) {
+                            (Some((_, _, w, h)), _) => Some((w, h)),
+                            (None, Place::Window(size)) => size,
+                            (None, Place::Tab) => None,
                         };
                         l.show_in_window(&v2, size);
                     }
