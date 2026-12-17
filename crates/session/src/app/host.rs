@@ -20,8 +20,9 @@ use super::{App, BTN_EXTRA, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BTN_SIDE};
 use crate::cursor::CursorShape;
 use crate::desktop::add_damage;
 
-/// Buffers in a pool: one on screen in the app, one waiting to be shown, one drawn into.
-const POOL: usize = 3;
+/// Buffers in a pool: one on screen in the app, one waiting to be shown, and two being
+/// read back into (see `render::READS`).
+const POOL: usize = 4;
 
 /// The app's side of things, while it hosts us.
 pub struct Hosted {
@@ -51,9 +52,9 @@ pub struct Hosted {
     returns: bool,
     /// The app asked to disconnect: its end closing is then expected.
     bye: bool,
-    /// A picture being read back from the GPU for the app.
-    reading: Option<Reading>,
-    /// A timer checks on that read.
+    /// Pictures being read back from the GPU for the app, oldest first.
+    reading: std::collections::VecDeque<Reading>,
+    /// A timer checks on those reads.
     polling: bool,
     /// For `--debug=stats`: what drawing for the tab costs.
     pub(super) perf: HostPerf,
@@ -261,7 +262,7 @@ impl App {
                 Ok(if app.host_readable() { PostAction::Continue } else { PostAction::Remove })
             })
             .map_err(|e| format!("event loop: {e}"))?;
-        self.hosted = Some(Hosted { chan, size: None, scale: 1.0, pool: 0, bufs: Vec::new(), unsent: Vec::new(), at: (0, 0), held_mods: 0, scaling: Scaling::Resize, cursor: None, detached: own_window, returns: own_window && fullscreen, bye: false, reading: None, polling: false, perf: HostPerf::default() });
+        self.hosted = Some(Hosted { chan, size: None, scale: 1.0, pool: 0, bufs: Vec::new(), unsent: Vec::new(), at: (0, 0), held_mods: 0, scaling: Scaling::Resize, cursor: None, detached: own_window, returns: own_window && fullscreen, bye: false, reading: Default::default(), polling: false, perf: HostPerf::default() });
         if own_window {
             eprintln!("host: this connection shows in windows of its own");
             return Ok(());
@@ -788,7 +789,7 @@ impl App {
             drop(desk);
             match g.start_read(src, size, place, &rects) {
                 Ok(_) => {
-                    h.reading = Some(Reading { pool: h.pool, buffer: i, rects, damage, started, spent_ns: started.elapsed().as_nanos() as u64 });
+                    h.reading.push_back(Reading { pool: h.pool, buffer: i, rects, damage, started, spent_ns: started.elapsed().as_nanos() as u64 });
                     self.host_poll_soon();
                 }
                 Err(e) => {
@@ -823,15 +824,23 @@ impl App {
         }
     }
 
-    /// Finish the read-back in flight, if the GPU is done with it (`wait`: wait for
-    /// it): its frame goes to the app (or nowhere, if the pool changed or the app is
-    /// gone). True once no read is in flight.
+    /// Finish the read-backs in flight that the GPU is done with, oldest first (`wait`:
+    /// wait for them): their frames go to the app in order. True if another read can
+    /// start.
     fn host_finish_read(&mut self, wait: bool) -> bool {
+        while self.gpu.as_ref().is_some_and(|g| g.reading()) && self.host_finish_one(wait) {}
+        self.gpu.as_ref().is_none_or(|g| g.can_start_read())
+    }
+
+    /// Finish the oldest read-back in flight, if the GPU is done with it (`wait`: wait
+    /// for it): its frame goes to the app (or nowhere, if the pool changed or the app is
+    /// gone). False if the GPU isn't done yet.
+    fn host_finish_one(&mut self, wait: bool) -> bool {
         let Self { hosted, gpu, .. } = self;
         let Some(g) = gpu.as_mut().filter(|g| g.reading()) else { return true };
         let started = Instant::now();
         let target = hosted.as_mut().and_then(|h| {
-            let r = h.reading.as_ref()?;
+            let r = h.reading.front()?;
             if h.detached || r.pool != h.pool {
                 return None;
             }
@@ -844,7 +853,7 @@ impl App {
             return false;
         }
         let Some(h) = hosted.as_mut() else { return true };
-        let Some(r) = h.reading.take() else { return true };
+        let Some(r) = h.reading.pop_front() else { return true };
         if h.detached || r.pool != h.pool {
             return true;
         }

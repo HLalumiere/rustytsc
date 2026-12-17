@@ -183,16 +183,22 @@ struct HostDraw {
     fbo: glow::Framebuffer,
     texture: glow::Texture,
     size: (u32, u32),
-    /// Where read pixels go, and its size in bytes.
-    pbo: glow::Buffer,
-    pbo_len: usize,
-    /// The read in flight.
-    read: Option<Read>,
+    /// Where read pixels go, one buffer for each read that can be in flight, and each
+    /// one's size in bytes.
+    pbos: Vec<(glow::Buffer, usize)>,
+    /// The reads in flight, oldest first.
+    reads: std::collections::VecDeque<Read>,
 }
 
-/// A read-back in flight: done when `fence` is; each rectangle at its offset.
+/// How many read-backs can be in flight: while one finishes, the next frame is already
+/// on its way, so frames that come close together (video) don't merge.
+const READS: usize = 2;
+
+/// A read-back in flight: done when `fence` is; into pixel buffer `slot`, each
+/// rectangle at its offset.
 struct Read {
     fence: glow::Fence,
+    slot: usize,
     parts: Vec<(Rect, usize)>,
     len: usize,
 }
@@ -668,12 +674,12 @@ impl Gpu {
     /// pixels) offscreen, and start reading back `rects` (in `out`'s pixels, top-left
     /// origin) into a pixel buffer, without waiting for the GPU. Only those rectangles
     /// are read, as only they changed. [`finish_read`](Self::finish_read) copies them
-    /// out once the GPU is done. False if a read is still in flight.
+    /// out once the GPU is done. False if [`READS`] reads are in flight already.
     /// The picture goes into `place` (in `out`, from the top left); black around it.
     pub fn start_read(&mut self, src: Rect, out: (u32, u32), place: Rect, rects: &[Rect]) -> Result<bool, String> {
         let (dw, dh) = self.size;
         let out = (out.0.max(1), out.1.max(1));
-        if self.host.as_ref().is_some_and(|h| h.read.is_some()) {
+        if !self.can_start_read() {
             return Ok(false);
         }
         if dw == 0 || dh == 0 {
@@ -691,8 +697,11 @@ impl Gpu {
                 let src_loc = gl.get_uniform_location(program, "src");
                 let fbo = gl.create_framebuffer()?;
                 let texture = gl.create_texture()?;
-                let pbo = gl.create_buffer()?;
-                self.host = Some(HostDraw { program, src_loc, fbo, texture, size: (0, 0), pbo, pbo_len: 0, read: None });
+                let mut pbos = Vec::new();
+                for _ in 0..READS {
+                    pbos.push((gl.create_buffer()?, 0));
+                }
+                self.host = Some(HostDraw { program, src_loc, fbo, texture, size: (0, 0), pbos, reads: Default::default() });
             }
             let h = self.host.as_mut().expect("just made");
             if h.size != out {
@@ -746,10 +755,12 @@ impl Gpu {
                     .collect()
             };
             let len = parts.last().map_or(0, |(r, at)| at + r.width as usize * 4 * r.height as usize);
-            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(h.pbo));
-            if len > h.pbo_len {
+            let slot = (0..READS).find(|s| !h.reads.iter().any(|r| r.slot == *s)).expect("fewer than READS in flight");
+            let pbo = &mut h.pbos[slot];
+            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(pbo.0));
+            if len > pbo.1 {
                 gl.buffer_data_size(glow::PIXEL_PACK_BUFFER, len as i32, glow::STREAM_READ);
-                h.pbo_len = len;
+                pbo.1 = len;
             }
             gl.pixel_store_i32(glow::PACK_ALIGNMENT, 4);
             for (r, at) in &parts {
@@ -760,22 +771,27 @@ impl Gpu {
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             let fence = gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0)?;
             gl.flush();
-            h.read = Some(Read { fence, parts, len });
+            h.reads.push_back(Read { fence, slot, parts, len });
         }
         Ok(true)
     }
 
     /// A read started by [`start_read`](Self::start_read) is in flight.
     pub fn reading(&self) -> bool {
-        self.host.as_ref().is_some_and(|h| h.read.is_some())
+        self.host.as_ref().is_some_and(|h| !h.reads.is_empty())
     }
 
-    /// Copy the read rectangles into `dst` (XRGB8888, `stride` bytes a row, the read's
-    /// size), once the GPU is done: false if it isn't yet (with `wait`, waits for it).
-    /// Without `dst`, the read is dropped.
+    /// Another read can start: fewer than [`READS`] are in flight.
+    pub fn can_start_read(&self) -> bool {
+        self.host.as_ref().is_none_or(|h| h.reads.len() < READS)
+    }
+
+    /// Copy the oldest read's rectangles into `dst` (XRGB8888, `stride` bytes a row, the
+    /// read's size), once the GPU is done: false if it isn't yet (with `wait`, waits for
+    /// it). Without `dst`, the read is dropped.
     pub fn finish_read(&mut self, dst: Option<&mut [u8]>, stride: usize, wait: bool) -> Result<bool, String> {
         let Some(h) = self.host.as_mut() else { return Ok(true) };
-        let Some(read) = h.read.as_ref() else { return Ok(true) };
+        let Some(read) = h.reads.front() else { return Ok(true) };
         let egl = &self.egl;
         egl.make_current(self.display, NO_SURFACE, NO_SURFACE, Some(self.context)).map_err(|e| format!("eglMakeCurrent: {e}"))?;
         let gl = &self.gl;
@@ -785,13 +801,13 @@ impl Gpu {
             if state == glow::TIMEOUT_EXPIRED && !wait {
                 return Ok(false);
             }
-            let read = h.read.take().expect("checked");
+            let read = h.reads.pop_front().expect("checked");
             gl.delete_sync(read.fence);
             if state == glow::WAIT_FAILED {
                 return Err("waiting for the GPU failed".into());
             }
             let (Some(dst), true) = (dst, read.len > 0) else { return Ok(true) };
-            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(h.pbo));
+            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(h.pbos[read.slot].0));
             let mapped = gl.map_buffer_range(glow::PIXEL_PACK_BUFFER, 0, read.len as i32, glow::MAP_READ_BIT);
             if mapped.is_null() {
                 gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
