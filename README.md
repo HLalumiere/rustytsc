@@ -306,6 +306,7 @@ git submodule update --init --depth 1   # vendor/FreeRDP, pinned to 3.33.1
 bash scripts/setup-wsl.sh               # build deps + Rust
 bash scripts/cargo.sh test --workspace  # cargo with the target dir on the Linux filesystem
 bash scripts/freerdp-features.sh        # show which FreeRDP features/channels were built
+bash scripts/test-server.sh             # end to end with no Windows host: FreeRDP's Sample server and a session in a tab's mode
 bash tests/live/run.sh                  # live test suite against a real host (docs/LIVE-TESTS.md)
 ```
 The first build compiles FreeRDP from `vendor/FreeRDP`, which takes several minutes. To

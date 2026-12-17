@@ -201,7 +201,7 @@ Cheapest layer first. Every live finding becomes a unit test, a recorded replay 
    - **hostproto:** every message round-trips, malformed input and size limits, descriptor passing over a real socket pair.
    - **Input translation:** keycodes, scroll to value120, coordinates under fractional scale.
    - **Single instance:** argument forwarding (parsing only).
-2. **Session ↔ host without GTK:** a test host in Rust drives `rustytsc-session --host-fd`. It checks buffer pools, damage, release pacing, detach and attach, and the session refusing a malformed host. Feasibility to check in P5: **a local RDP server for these tests**, built from the vendored FreeRDP (`server/Sample` or `shadow`), so frames and input can be tested end to end with no Windows host. If it works, it also gives CI its first end-to-end test.
+2. **Session ↔ host without GTK:** a test host in Rust drives `rustytsc-session --host-fd`. It checks buffer pools, damage, release pacing, detach and attach, and the session refusing a malformed host. **A local RDP server for these tests** (checked in P5, 2026-12-17: it works): `scripts/test-server.sh` builds FreeRDP's `server/Sample` from the vendored tree and runs `hostprobe` against it, so sign-in, pictures, a size change and the pointer are tested end to end with no Windows host. The Sample server has no GFX and no NLA (TLS, RemoteFX or NSCodec surface bits), so H.264 and NLA stay with the live cases. It is CI's first end-to-end test when CI comes.
 3. **Recorded replay:** `--debug=host` records the host-socket stream to a file. A small tool plays it back into the viewport widget with no server. Viewport bugs (damage, cursor, scaling) get fixed from a recording.
 4. **GTK under a headless compositor** (`weston --backend=headless`) in CI and WSL: the app gets a test socket like the session's test panel (`panelproto`), so a test can drive the dialog, tree and tabs and read their state. No screenshots needed.
 5. **Live cases** (cases.toml, LIVE-TESTS.md, LIVE-TEST-GROUPS.md):
@@ -221,7 +221,7 @@ Cheapest layer first. Every live finding becomes a unit test, a recorded replay 
 - **Pointer lock on GTK's surface** goes through raw protocol on GTK's connection. If a compositor or GTK version fights it, the fallback is to detach.
 - **Keyboard capture versus GTK's own shortcuts:** needs care and live cases on GNOME and KDE.
 - **Moving the clipboard owner** between app and session at detach and attach: covered by live cases.
-- **A local RDP test server** may not support GFX (Sample) or may need X11 (shadow). If neither works, step 2 runs against recorded replays only.
+- **A local RDP test server:** the Sample server works (2026-12-17) but has no GFX, so the graphics pipeline and H.264 are tested live or from recorded replays only.
 - **One more crate** (`argon2`), unless scrypt is preferred.
 
 ## Versions
@@ -239,7 +239,7 @@ Cheapest layer first. Every live finding becomes a unit test, a recorded replay 
 | P2 Single instance | 2 | 100 % | 2.0 | |
 | P3 Connections directory | 4 | 100 % | 4.0 | |
 | P4 Manager window | 7 | 100 % | 7.0 | |
-| P5 Tabs (hosted sessions) | 8 | 80 % | 6.4 | two tabs at once (needs a second account), questions over the manager, system shortcuts captured in the app's windows, the test server check |
+| P5 Tabs (hosted sessions) | 8 | 80 % | 6.4 | two tabs at once (needs a second account), questions over the manager, system shortcuts captured in the app's windows |
 | P6 Detach and attach | 4 | 75 % | 3.0 | live cases for the app dying and a session crashing |
 | P7 dmabuf, relative mouse in tabs, thumbnails | 3 | 0 % | 0 | |
 | CI and packages (Flatpak, deb, rpm, notices) | 4 | 0 % | 0 | |
