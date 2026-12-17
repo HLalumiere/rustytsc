@@ -110,7 +110,7 @@ impl Recent {
 }
 
 fn sha256_hex(data: &[u8]) -> String {
-    openssl::sha::sha256(data).iter().map(|b| format!("{b:02x}")).collect()
+    directory::crypto::sha256(data).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// The files rustytsc saved: absolute path and the SHA-256 of what was written.

@@ -379,7 +379,7 @@ pub fn rgba_to_dib(img: &Rgba) -> Vec<u8> {
 
 /// PNG bytes as RGBA (any colour type and depth, expanded to 8-bit RGBA).
 pub fn png_to_rgba(png_bytes: &[u8]) -> Option<Rgba> {
-    let mut d = png::Decoder::new(png_bytes);
+    let mut d = png::Decoder::new(std::io::Cursor::new(png_bytes));
     d.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16 | png::Transformations::ALPHA);
     d.set_limits(png::Limits { bytes: (MAX_PIXELS * 4) as usize });
     let mut r = d.read_info().ok()?;
@@ -387,7 +387,7 @@ pub fn png_to_rgba(png_bytes: &[u8]) -> Option<Rgba> {
     if u64::from(w) * u64::from(h) > MAX_PIXELS {
         return None;
     }
-    let mut buf = vec![0; r.output_buffer_size()];
+    let mut buf = vec![0; r.output_buffer_size()?];
     let frame = r.next_frame(&mut buf).ok()?;
     buf.truncate(frame.buffer_size());
     let pixels = match frame.color_type {
@@ -517,6 +517,21 @@ mod tests {
         assert_eq!(&png[1..4], b"PNG");
         assert_eq!(png_to_rgba(&png), Some(sample()));
         assert_eq!(dib_to_rgba(&png_to_dib(&png).unwrap()), Some(sample()));
+    }
+
+    #[test]
+    fn png_in_other_formats_becomes_8_bit_rgba() {
+        // 2×1 grey with alpha, 16 bits a channel (big-endian): grey 0x12.., alpha 0xFF..; grey 0xAB.., alpha 0x80...
+        let mut png = Vec::new();
+        {
+            let mut e = png::Encoder::new(&mut png, 2, 1);
+            e.set_color(png::ColorType::GrayscaleAlpha);
+            e.set_depth(png::BitDepth::Sixteen);
+            e.write_header().unwrap().write_image_data(&[0x12, 0x34, 0xFF, 0xFF, 0xAB, 0xCD, 0x80, 0x00]).unwrap();
+        }
+        assert_eq!(png_to_rgba(&png), Some(Rgba { width: 2, height: 1, pixels: vec![0x12, 0x12, 0x12, 0xFF, 0xAB, 0xAB, 0xAB, 0x80] }));
+        // Cut short: nothing, not a panic.
+        assert_eq!(png_to_rgba(&png[..png.len() - 20]), None);
     }
 
     #[test]

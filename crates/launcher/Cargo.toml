@@ -21,8 +21,6 @@ glow = "0.14"
 khronos-egl = { version = "6", features = ["dynamic"] }
 zeroize.workspace = true
 libc = "0.2"
-# SHA-256 of saved files (the system OpenSSL, which FreeRDP links too).
-openssl = "0.10"
 directory = { path = "../directory" }
 gtk = { package = "gtk4", version = "0.10", features = ["v4_14"] }
 adw = { package = "libadwaita", version = "0.8", features = ["v1_5"] }
