@@ -177,6 +177,18 @@ pub struct PointerImage<'a> {
     pub hotspot_x: u32,
     pub hotspot_y: u32,
     pub bgra: &'a [u8],
+    /// What the server sent, for diagnosis (decoded or not).
+    pub source: PointerSource,
+}
+
+/// A pointer shape as the server sent it: its size, colour depth and mask lengths.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PointerSource {
+    pub width: u32,
+    pub height: u32,
+    pub xor_bpp: u32,
+    pub xor_len: u32,
+    pub and_len: u32,
 }
 
 /// Pointer changes from the server. Shapes are created once (`New`) and then shown by

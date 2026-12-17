@@ -78,6 +78,7 @@ unsafe extern "C" fn pointer_new(ctx: *mut sys::rdpContext, pointer: *mut sys::r
             hotspot_x: b.xPos.min(width.saturating_sub(1)),
             hotspot_y: b.yPos.min(height.saturating_sub(1)),
             bgra: &bgra,
+            source: crate::PointerSource { width: w, height: h, xor_bpp: b.xorBpp, xor_len: b.lengthXorMask, and_len: b.lengthAndMask },
         };
         state(ctx).handler().pointer(PointerUpdate::New { id: p.id, image });
         1

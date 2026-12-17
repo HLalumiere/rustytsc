@@ -63,6 +63,33 @@ impl CursorImage {
         Some(Self { width: img.width, height: img.height, hotspot_x: img.hotspot_x, hotspot_y: img.hotspot_y, argb })
     }
 
+    /// For `--debug=cursor`: the pixels by kind (transparent, opaque black, opaque white,
+    /// other opaque, partly transparent), and the shape drawn in characters (`.`, `#`,
+    /// `o`, `+`, `:` in that order), at most 32 × 32.
+    pub fn describe(&self) -> String {
+        let kind = |px: &[u8]| match (px[3], px[0].max(px[1]).max(px[2]), px[0].min(px[1]).min(px[2])) {
+            (0, _, _) => 0,
+            (255, 0, _) => 1,
+            (255, _, 255) => 2,
+            (255, _, _) => 3,
+            _ => 4,
+        };
+        let mut counts = [0usize; 5];
+        for px in self.argb.chunks_exact(4) {
+            counts[kind(px)] += 1;
+        }
+        let mut out = format!("{}x{} hotspot {},{}; transparent {}, black {}, white {}, other {}, partial {}", self.width, self.height, self.hotspot_x, self.hotspot_y, counts[0], counts[1], counts[2], counts[3], counts[4]);
+        for y in 0..self.height.min(32) {
+            out.push_str("
+  ");
+            for x in 0..self.width.min(32) {
+                let i = ((y * self.width + x) * 4) as usize;
+                out.push(['.', '#', 'o', '+', ':'][kind(&self.argb[i..i + 4])]);
+            }
+        }
+        out
+    }
+
     /// Every pixel is fully transparent (web pages hide the cursor this way, e.g. a
     /// video player when idle). Shown as no cursor: WSLg turns a fully transparent cursor
     /// into a black square.
@@ -97,7 +124,7 @@ mod tests {
     #[test]
     fn premultiplies_and_rejects_bad_sizes() {
         let bgra = [200, 100, 50, 128, 10, 20, 30, 255, 99, 99, 99, 0, 0, 0, 0, 0];
-        let img = PointerImage { width: 2, height: 2, hotspot_x: 1, hotspot_y: 0, bgra: &bgra };
+        let img = PointerImage { width: 2, height: 2, hotspot_x: 1, hotspot_y: 0, bgra: &bgra, source: Default::default() };
         let c = CursorImage::from_pointer(&img).unwrap();
         assert_eq!(&c.argb[..4], &[100, 50, 25, 128]);
         assert_eq!(&c.argb[4..8], &[10, 20, 30, 255]);
@@ -108,5 +135,9 @@ mod tests {
         assert!(!c.is_invisible());
         let clear = [0u8; 16];
         assert!(CursorImage::from_pointer(&PointerImage { bgra: &clear, ..img }).unwrap().is_invisible());
+        // Premultiplied: half-transparent, opaque other, transparent, transparent.
+        assert_eq!(c.describe(), "2x2 hotspot 1,0; transparent 2, black 0, white 0, other 1, partial 1
+  :+
+  ..");
     }
 }

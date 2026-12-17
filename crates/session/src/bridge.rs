@@ -302,7 +302,16 @@ impl Handler for Bridge {
         let shape = match update {
             PointerUpdate::New { id, image } => {
                 let room = self.cursors.len() < MAX_CURSORS;
-                if let Some(c) = CursorImage::from_pointer(&image).filter(|_| room) {
+                let decoded = CursorImage::from_pointer(&image);
+                if crate::flags::debug("cursor") {
+                    let s = image.source;
+                    let what = match &decoded {
+                        Some(c) => c.describe(),
+                        None => "not decoded: the default arrow shows for it".to_string(),
+                    };
+                    eprintln!("cursor: new {id}: sent {}x{}, {} bpp, masks {} + {} bytes{}; {what}", s.width, s.height, s.xor_bpp, s.xor_len, s.and_len, if room { "" } else { ", no room left (default arrow)" });
+                }
+                if let Some(c) = decoded.filter(|_| room) {
                     self.cursors.insert(id, Arc::new(c));
                 }
                 return;
@@ -310,6 +319,10 @@ impl Handler for Bridge {
             PointerUpdate::Free { id } => {
                 self.cursors.remove(&id);
                 return;
+            }
+            PointerUpdate::Set { id } if crate::flags::debug("cursor") && !self.cursors.contains_key(&id) => {
+                eprintln!("cursor: show {id}: not cached, the default arrow");
+                CursorShape::Default
             }
             PointerUpdate::Set { id } => match self.cursors.get(&id) {
                 Some(c) if c.is_invisible() => CursorShape::Hidden,
