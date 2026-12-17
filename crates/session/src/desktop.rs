@@ -136,7 +136,7 @@ mod tests {
     fn first_frame_copies_everything_then_only_damage() {
         let src = source(20);
         let mut d = Desktop::default();
-        let f = Frame { data: &src, stride: 20, width: 4, height: 3, damage: &[] };
+        let f = Frame { data: &src, stride: 20, width: 4, height: 3, damage: &[], decode: None };
         assert!(d.update(&f));
         assert_eq!(d.take_damage(), vec![rect(0, 0, 4, 3)]);
         assert_eq!(d.pixels[(2 * 4 + 3) * 4], 23);
@@ -145,12 +145,12 @@ mod tests {
         src2[20 + 4] = 99; // pixel (1,1)
         src2[0] = 77; // pixel (0,0), not damaged
         let dmg = [rect(1, 1, 1, 1), rect(-5, -5, 2, 2), rect(3, 2, 10, 10)];
-        let f = Frame { data: &src2, stride: 20, width: 4, height: 3, damage: &dmg };
+        let f = Frame { data: &src2, stride: 20, width: 4, height: 3, damage: &dmg, decode: None };
         assert!(d.update(&f));
         assert_eq!(d.take_damage(), vec![rect(1, 1, 1, 1), rect(3, 2, 1, 1)]);
         assert_eq!(d.pixels[(4 + 1) * 4], 99);
         assert_eq!(d.pixels[0], 0, "undamaged pixels stay");
-        assert!(!d.update(&Frame { data: &src2, stride: 20, width: 4, height: 3, damage: &[] }));
+        assert!(!d.update(&Frame { data: &src2, stride: 20, width: 4, height: 3, damage: &[], decode: None }));
     }
 
     #[test]
