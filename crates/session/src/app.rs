@@ -72,6 +72,7 @@ mod resize;
 mod caps;
 mod relmouse;
 mod shortcuts;
+mod strip;
 mod testpanel;
 
 /// evdev codes used for local shortcuts and pointer buttons.
@@ -126,8 +127,11 @@ struct Win {
     scale: f64,
     /// Size the compositor asked for, if any (maximized, tiled, fullscreen).
     suggested: Option<(u32, u32)>,
-    /// Current surface size in logical (compositor) pixels.
+    /// Current surface size in logical (compositor) pixels, the strip included.
     size: (u32, u32),
+    /// Height of the window strip at the top (logical pixels; 0 without one). The
+    /// desktop is drawn below it.
+    strip: u32,
     configured: bool,
     fullscreen: bool,
     /// The compositor says the window is active (has focus); false while minimized.
@@ -181,6 +185,8 @@ pub struct App {
     pub plan: Option<multi::Plan>,
     /// Connection bar, while fullscreen.
     bar: Option<bar::Bar>,
+    /// The window strip (windowed main window).
+    strip: Option<strip::Strip>,
     /// Show the bar in fullscreen (`displayconnectionbar`).
     /// Keep the remote desktop the window's size (`dynamic resolution`, no smart sizing).
     pub dynamic_resolution: bool,
@@ -334,6 +340,7 @@ impl App {
             screen_max: None,
             shown_monitor: None,
             bar: None,
+            strip: None,
             dynamic_resolution: true,
             resize_timer: None,
             resize_sent: None,
@@ -547,6 +554,7 @@ impl App {
             scale: 1.0,
             suggested: None,
             size: (0, 0),
+            strip: 0,
             configured: false,
             fullscreen: fullscreen.is_some(),
             activated: false,
@@ -761,9 +769,12 @@ impl App {
         }
         let full = Rect { x: 0, y: 0, width: w as i32, height: h as i32 };
         let mut damage = std::mem::take(&mut win.damage);
-        if win.buf_size != (w, h) {
+        // Software drawing: black rows above the desktop for the strip to cover (the
+        // viewport scales the whole buffer to the window).
+        let pad = strip::pad_rows(win.strip, win.size.1, h);
+        if win.buf_size != (w, h + pad) {
             win.bufs.clear();
-            win.buf_size = (w, h);
+            win.buf_size = (w, h + pad);
             damage = vec![full];
         }
 
@@ -794,7 +805,8 @@ impl App {
                 }
                 let surface = win.window.wl_surface();
                 surface.frame(qh, surface.clone());
-                match g.draw(t, win.view.unwrap_or(full), out) {
+                let top = (f64::from(win.strip) * win.scale).round() as u32;
+                match g.draw_below(t, win.view.unwrap_or(full), out, top) {
                     Ok(()) => {
                         win.frame_pending = true;
                         win.presented += 1;
@@ -824,8 +836,11 @@ impl App {
         let idx = match win.bufs.iter().position(|b| b.buffer.canvas(pool).is_some()) {
             Some(i) => i,
             None if win.bufs.len() < MAX_BUFFERS => {
-                match pool.create_buffer(w as i32, h as i32, w as i32 * 4, wl_shm::Format::Xrgb8888) {
-                    Ok((buffer, _)) => win.bufs.push(Buf { buffer, pending: vec![full] }),
+                match pool.create_buffer(w as i32, (h + pad) as i32, w as i32 * 4, wl_shm::Format::Xrgb8888) {
+                    Ok((buffer, canvas)) => {
+                        canvas[..pad as usize * w as usize * 4].fill(0);
+                        win.bufs.push(Buf { buffer, pending: vec![full] })
+                    }
                     Err(e) => {
                         eprintln!("shm buffer: {e}");
                         return;
@@ -853,13 +868,14 @@ impl App {
         };
         let b = &mut win.bufs[idx];
         let Some(canvas) = b.buffer.canvas(pool) else { return };
+        let row = w as usize * 4;
         for r in b.pending.drain(..) {
-            desk.copy_to(canvas, w as usize * 4, r);
+            desk.copy_to(&mut canvas[pad as usize * row..], row, r);
         }
         drop(desk);
         let surface = win.window.wl_surface();
         for r in win.commit_damage.drain(..) {
-            surface.damage_buffer(r.x, r.y, r.width, r.height);
+            surface.damage_buffer(r.x, r.y + pad as i32, r.width, r.height);
         }
         surface.frame(qh, surface.clone());
         if let Err(e) = b.buffer.attach_to(surface) {
@@ -969,7 +985,9 @@ impl App {
         // The window shows its view (all of the desktop, or one monitor's area) scaled to
         // its size.
         let v = win.view.unwrap_or(Rect { x: 0, y: 0, width: dw as i32, height: dh as i32 });
-        let (sw, sh) = (win.size.0.max(1) as f64, win.size.1.max(1) as f64);
+        // Below the strip, if the window has one.
+        let (sw, sh) = (win.size.0.max(1) as f64, win.size.1.saturating_sub(win.strip).max(1) as f64);
+        let y = y - f64::from(win.strip);
         let cx = (v.x as f64 + x * v.width as f64 / sw).floor().clamp(0.0, (dw - 1.0).max(0.0));
         let cy = (v.y as f64 + y * v.height as f64 / sh).floor().clamp(0.0, (dh - 1.0).max(0.0));
         (cx as i32, cy as i32)
@@ -1004,6 +1022,7 @@ impl App {
         if down && !repeat && evdev == KEY_F12 && self.mods.ctrl && self.mods.alt {
             self.swallowed.insert(evdev);
             self.toggle_overlay();
+            self.draw_strip();
             self.draw_bar(); // its statistics button shows whether the overlay is open
             return;
         }
@@ -1017,6 +1036,7 @@ impl App {
             self.swallowed.insert(evdev);
             let qh = self.qh();
             self.switch_monitor(if evdev == KEY_PAGEDOWN { 1 } else { -1 }, &qh);
+            self.draw_strip();
             return;
         }
         if self.swallowed.contains(&evdev) {
@@ -1049,6 +1069,17 @@ impl App {
     }
 
     /// Switch between fullscreen and windowed.
+    /// Ctrl+Alt+Del: left Ctrl, left Alt, Delete (evdev), pressed then released.
+    fn send_ctrl_alt_del(&mut self) {
+        let keys = [29u32, 56, 111];
+        for k in keys {
+            self.key(k, None, true, false);
+        }
+        for k in keys.iter().rev() {
+            self.key(*k, None, false, false);
+        }
+    }
+
     fn toggle_fullscreen(&mut self) {
         if let Some(win) = &self.win {
             if win.fullscreen {
@@ -1159,7 +1190,9 @@ impl WindowHandler for App {
         }
         // Shows or hides our own decorations; the suggestion is then for the content.
         let suggested = self.frame_configure(&c);
+        let strip = if self.strip_wanted(c.is_fullscreen()) { crate::ui::STRIP_HEIGHT } else { 0 };
         let Some(win) = self.win.as_mut() else { return };
+        win.strip = strip;
         debug_window(|| format!("configure fullscreen={} state={:?} size={:?} (was fullscreen={}, {:?})", c.is_fullscreen(), c.state, c.new_size, win.fullscreen, win.size));
         win.fullscreen = c.is_fullscreen();
         let activated = c.is_activated();
@@ -1189,6 +1222,7 @@ impl WindowHandler for App {
         }
         // Fullscreen state or width may have changed.
         self.update_bar();
+        self.update_strip();
         if came_back {
             self.bar_on_return();
         }
@@ -1321,6 +1355,8 @@ impl PointerHandler for App {
         for e in events {
             let taken = if self.bar_pointer(e) {
                 Some("bar")
+            } else if self.strip_pointer(e) {
+                Some("strip")
             } else if self.test_pointer(e) {
                 Some("test")
             } else if self.frame_pointer(e) {
@@ -1506,7 +1542,10 @@ fn size_win(win: &mut Win, dw: u32, dh: u32, max: Option<(u32, u32)>) {
     let (vw, vh) = win.view.map_or((dw, dh), |v| (v.width.max(1) as u32, v.height.max(1) as u32));
     match &win.viewport {
         Some(vp) => {
-            let natural = fit(((vw as f64 / win.scale).round() as u32, (vh as f64 / win.scale).round() as u32), max);
+            // The desktop at 1:1 (within the screen), with the strip above it.
+            let room = max.map(|(w, h)| (w, h.saturating_sub(win.strip)));
+            let desk = fit(((vw as f64 / win.scale).round() as u32, (vh as f64 / win.scale).round() as u32), room);
+            let natural = (desk.0, desk.1 + win.strip);
             win.size = win.suggested.unwrap_or(natural);
             if win.size.0 > 0 && win.size.1 > 0 {
                 vp.set_destination(win.size.0 as i32, win.size.1 as i32);

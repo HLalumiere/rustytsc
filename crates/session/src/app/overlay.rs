@@ -167,7 +167,7 @@ impl App {
         }
         let (Some(sc), Some(win)) = (&self.subcompositor, &self.win) else { return };
         let (sub, surface) = sc.create_subsurface(win.window.wl_surface().clone(), &self.qh);
-        sub.set_position(MARGIN, MARGIN);
+        sub.set_position(MARGIN, MARGIN + win.strip as i32);
         sub.set_desync();
         if let Ok(region) = Region::new(&*self.compositor) {
             surface.set_input_region(Some(region.wl_region()));

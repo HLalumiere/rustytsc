@@ -413,13 +413,19 @@ impl Gpu {
     /// device pixels; the surface is resized to it first), and swap. The caller
     /// requests the frame callback first, since the swap commits the surface.
     pub fn draw(&mut self, target: &mut Target, src: Rect, out: (u32, u32)) -> Result<(), String> {
-        self.draw_from(target, None, src, out, None)
+        self.draw_from(target, None, src, out, None, 0)
+    }
+
+    /// As [`draw`](Self::draw), leaving the top `top` device pixels of `out` black (the
+    /// window strip covers them).
+    pub fn draw_below(&mut self, target: &mut Target, src: Rect, out: (u32, u32), top: u32) -> Result<(), String> {
+        self.draw_from(target, None, src, out, None, top.min(out.1.saturating_sub(1)))
     }
 
     /// As [`draw`](Self::draw), from the surface that shows RemoteApp window `window`
     /// (`src` in surface pixels). Call only once [`has_window`](Self::has_window).
     pub fn draw_window(&mut self, target: &mut Target, window: u64, src: Rect, out: (u32, u32)) -> Result<(), String> {
-        self.draw_from(target, Some(window), src, out, None)
+        self.draw_from(target, Some(window), src, out, None, 0)
     }
 
     /// Draw RemoteApp window `window`, of remote size `size`, unscaled into an `out` that
@@ -429,7 +435,7 @@ impl Gpu {
     pub fn draw_window_unscaled(&mut self, target: &mut Target, window: u64, size: (u32, u32), out: (u32, u32), anchor: (bool, bool)) -> Result<(), String> {
         let Some((_, (dw, dh), _)) = self.window_texture(window) else { return Ok(()) };
         let src = Rect { x: 0, y: 0, width: size.0.min(dw) as i32, height: size.1.min(dh) as i32 };
-        self.draw_from(target, Some(window), src, out, Some(anchor))
+        self.draw_from(target, Some(window), src, out, Some(anchor), 0)
     }
 
     /// Fill `target` with black at `out` (a RemoteApp window with no picture yet, so its
@@ -529,7 +535,7 @@ impl Gpu {
         self.window_texture(window).is_some()
     }
 
-    fn draw_from(&mut self, target: &mut Target, window: Option<u64>, src: Rect, out: (u32, u32), unscaled: Option<(bool, bool)>) -> Result<(), String> {
+    fn draw_from(&mut self, target: &mut Target, window: Option<u64>, src: Rect, out: (u32, u32), unscaled: Option<(bool, bool)>, top: u32) -> Result<(), String> {
         let (texture, (dw, dh), alpha) = match window {
             Some(w) => match self.window_texture(w) {
                 Some(t) => t,
@@ -567,7 +573,8 @@ impl Gpu {
                 let vy = if bottom { 0 } else { out.1 - ph };
                 (Rect { x: sx, y: sy, width: pw as i32, height: ph as i32 }, (vx as i32, vy as i32, pw as i32, ph as i32))
             }
-            None => (src, (0, 0, out.0 as i32, out.1 as i32)),
+            // GL's origin is the bottom-left corner: the desktop fills all but the top.
+            None => (src, (0, 0, out.0 as i32, (out.1 - top) as i32)),
         };
         let (w, h) = (src.width.max(1) as u32, src.height.max(1) as u32);
         let gl = &self.gl;
@@ -576,7 +583,7 @@ impl Gpu {
             // Shrinking samples from mipmaps (trilinear), or fine detail such as text
             // aliases; they are rebuilt when the desktop changed since. (Not for a
             // RemoteApp window's surface, which shows at its own size.)
-            let shrink = out.0 < w || out.1 < h;
+            let shrink = (place.2 as u32) < w || (place.3 as u32) < h;
             let mips = shrink && window.is_none();
             if mips && self.mips_stale {
                 gl.generate_mipmap(glow::TEXTURE_2D);
@@ -585,7 +592,7 @@ impl Gpu {
             let min = if mips { glow::LINEAR_MIPMAP_LINEAR } else { glow::LINEAR };
             gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, min as i32);
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-            if unscaled.is_some() {
+            if unscaled.is_some() || top > 0 {
                 gl.viewport(0, 0, out.0 as i32, out.1 as i32);
                 gl.clear_color(0.0, 0.0, 0.0, if alpha || target.keyed { 0.0 } else { 1.0 });
                 gl.clear(glow::COLOR_BUFFER_BIT);

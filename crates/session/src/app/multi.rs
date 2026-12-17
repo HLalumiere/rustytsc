@@ -333,6 +333,19 @@ impl App {
         self.present(qh);
     }
 
+    /// "Monitor n of m" when a windowed multi-monitor session shows one remote monitor
+    /// (and can switch to another); `None` otherwise.
+    pub(super) fn monitor_label(&self) -> Option<String> {
+        let plan = self.plan.as_ref()?;
+        let ids: Vec<u32> = plan.layout.outputs.iter().map(|p| p.output_id).collect();
+        if self.win.as_ref().is_none_or(|w| w.fullscreen) || ids.len() < 2 || plan.is_span() {
+            return None;
+        }
+        let current = self.shown_monitor.unwrap_or(plan.primary);
+        let n = ids.iter().position(|&id| id == current).unwrap_or(0) + 1;
+        Some(format!("Monitor {n} of {}", ids.len()))
+    }
+
     /// Window title: the computer, plus which remote monitor a windowed multi-monitor
     /// session shows.
     pub(super) fn update_title(&mut self) {

@@ -261,6 +261,164 @@ pub fn bar_panel(width: u32, look: &BarLook<'_>, scale: f64) -> Option<Image> {
     Some(Image { width: pw as u32, height: ph as u32, pixels })
 }
 
+/// Buttons on the window strip (the row above a windowed session's desktop).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StripButton {
+    PrevMonitor,
+    NextMonitor,
+    ToTab,
+    CtrlAltDel,
+    Stats,
+    Fullscreen,
+}
+
+impl StripButton {
+    fn label(self) -> &'static str {
+        match self {
+            StripButton::PrevMonitor => "‹",
+            StripButton::NextMonitor => "›",
+            StripButton::ToTab => "Move to Tab",
+            StripButton::CtrlAltDel => "Ctrl+Alt+Del",
+            StripButton::Stats => "Statistics",
+            StripButton::Fullscreen => "Full Screen",
+        }
+    }
+}
+
+/// Window strip height, in logical pixels.
+pub const STRIP_HEIGHT: u32 = 34;
+/// Space around and between the strip's buttons, and inside them beside the label.
+const STRIP_GAP: f64 = 4.0;
+const STRIP_PAD: f64 = 10.0;
+
+/// What the window strip shows.
+pub struct StripLook<'a> {
+    /// "Monitor 1 of 2" between its arrows, when a multi-monitor session shows one
+    /// remote monitor in the window.
+    pub monitor: Option<&'a str>,
+    /// The session can go back to a tab of the manager.
+    pub to_tab: bool,
+    /// The statistics overlay is open (its button is highlighted).
+    pub stats_on: bool,
+    pub hover: Option<StripButton>,
+    pub pressed: Option<StripButton>,
+}
+
+/// A button's span on the strip, `[x0, x1)` in logical pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StripRect {
+    pub button: StripButton,
+    pub x0: f64,
+    pub x1: f64,
+}
+
+/// The button under logical `x`, if any.
+pub fn strip_hit(rects: &[StripRect], x: f64) -> Option<StripButton> {
+    rects.iter().find(|r| x >= r.x0 && x < r.x1).map(|r| r.button)
+}
+
+/// Lay the strip out: the monitor switch on the left, the actions on the right (an
+/// action that doesn't fit is left out). `measure` gives a text's width in logical
+/// pixels. The rects, and where the monitor label goes.
+fn strip_layout(width: f64, look: &StripLook<'_>, measure: &dyn Fn(&str) -> f64) -> (Vec<StripRect>, Option<f64>) {
+    let mut rects = Vec::new();
+    let mut left = STRIP_GAP;
+    let mut label_at = None;
+    if let Some(m) = look.monitor {
+        let arrow = |b: StripButton, x: f64| StripRect { button: b, x0: x, x1: x + 28.0 };
+        rects.push(arrow(StripButton::PrevMonitor, left));
+        left += 28.0 + STRIP_GAP;
+        label_at = Some(left);
+        left += measure(m) + STRIP_GAP;
+        rects.push(arrow(StripButton::NextMonitor, left));
+        left += 28.0 + STRIP_GAP;
+    }
+    let mut right = width - STRIP_GAP;
+    let mut actions = vec![StripButton::Fullscreen, StripButton::Stats, StripButton::CtrlAltDel];
+    if look.to_tab {
+        actions.push(StripButton::ToTab);
+    }
+    for b in actions {
+        let w = measure(b.label()) + 2.0 * STRIP_PAD;
+        if right - w < left {
+            break;
+        }
+        rects.push(StripRect { button: b, x0: right - w, x1: right });
+        right -= w + STRIP_GAP;
+    }
+    (rects, label_at)
+}
+
+/// Draw the window strip, `width` logical pixels wide, at `scale` (rounded up to a
+/// whole number). `None` only if Cairo fails to allocate.
+pub fn strip_panel(width: u32, look: &StripLook<'_>, scale: f64) -> Option<(Image, Vec<StripRect>)> {
+    let s = scale.ceil().clamp(1.0, 4.0);
+    let (lw, lh) = (width.max(1) as f64, STRIP_HEIGHT as f64);
+    let (pw, ph) = ((lw * s) as i32, (lh * s) as i32);
+    let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, pw, ph).ok()?;
+    let rects;
+    {
+        let cr = cairo::Context::new(&surface).ok()?;
+        cr.scale(s, s);
+        cr.set_source_rgb(0.13, 0.15, 0.19);
+        cr.paint().ok()?;
+        // A hairline between the strip and the desktop.
+        cr.set_source_rgb(0.22, 0.24, 0.29);
+        cr.rectangle(0.0, lh - 1.0, lw, 1.0);
+        cr.fill().ok()?;
+        let layout = crisp_layout(&cr)?;
+        layout.set_font_description(Some(&pango::FontDescription::from_string("Sans 10")));
+        let measure = |t: &str| {
+            layout.set_text(t);
+            f64::from(layout.pixel_size().0)
+        };
+        let (r, label_at) = strip_layout(lw, look, &measure);
+        rects = r;
+        let (top, bh) = (STRIP_GAP, lh - 2.0 * STRIP_GAP - 1.0);
+        let text = |cr: &cairo::Context, t: &str, x: f64| {
+            layout.set_text(t);
+            let (_, th) = layout.pixel_size();
+            cr.move_to(x, top + (bh - f64::from(th)) / 2.0);
+            cr.set_source_rgb(0.92, 0.94, 0.96);
+            pangocairo::functions::show_layout(cr, &layout);
+        };
+        for r in &rects {
+            let lit = if look.pressed == Some(r.button) && look.hover == Some(r.button) {
+                0.24
+            } else if look.hover == Some(r.button) {
+                0.16
+            } else if r.button == StripButton::Stats && look.stats_on {
+                0.10
+            } else {
+                0.0
+            };
+            if lit > 0.0 {
+                cr.save().ok()?;
+                cr.translate(r.x0, top);
+                rounded_rect(&cr, r.x1 - r.x0, bh, 5.0);
+                cr.restore().ok()?;
+                cr.set_source_rgba(1.0, 1.0, 1.0, lit);
+                cr.fill().ok()?;
+            }
+            layout.set_text(r.button.label());
+            let tw = f64::from(layout.pixel_size().0);
+            text(&cr, r.button.label(), ((r.x0 + r.x1 - tw) / 2.0).round());
+        }
+        if let (Some(m), Some(x)) = (look.monitor, label_at) {
+            text(&cr, m, x);
+        }
+    }
+    surface.flush();
+    let stride = surface.stride() as usize;
+    let data = surface.data().ok()?;
+    let row = pw as usize * 4;
+    let mut pixels = Vec::with_capacity(row * ph as usize);
+    for y in 0..ph as usize {
+        pixels.extend_from_slice(&data[y * stride..y * stride + row]);
+    }
+    Some((Image { width: pw as u32, height: ph as u32, pixels }, rects))
+}
+
 /// Buttons on the live test panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PanelButton {
@@ -563,5 +721,30 @@ mod tests {
         let row = |y: u32| &half.pixels[(y * 580 * 4) as usize..((y + 1) * 580 * 4) as usize];
         assert!(row(0).iter().any(|&b| b != 0));
         assert!(row(BAR_HEIGHT - 1).iter().all(|&b| b == 0));
+    }
+
+    /// The strip: monitor switch on the left, actions on the right in order, and an
+    /// action that doesn't fit left out.
+    #[test]
+    fn strip_lays_out() {
+        let look = StripLook { monitor: Some("Monitor 1 of 2"), to_tab: true, stats_on: false, hover: None, pressed: None };
+        let measure = |t: &str| 7.0 * t.chars().count() as f64;
+        let (rects, label) = strip_layout(900.0, &look, &measure);
+        let order: Vec<_> = rects.iter().map(|r| r.button).collect();
+        use StripButton::*;
+        assert_eq!(order, [PrevMonitor, NextMonitor, Fullscreen, Stats, CtrlAltDel, ToTab]);
+        assert!(label.is_some_and(|x| x > rects[0].x1 && x < rects[1].x0));
+        assert!(rects.iter().all(|r| r.x0 >= 0.0 && r.x1 <= 900.0));
+        assert_eq!(strip_hit(&rects, rects[2].x0 + 1.0), Some(Fullscreen));
+        assert_eq!(strip_hit(&rects, 450.0), None);
+        // Narrow: the left group stays, actions drop from the left end.
+        let (narrow, _) = strip_layout(330.0, &look, &measure);
+        assert!(!narrow.iter().any(|r| r.button == ToTab));
+        assert!(narrow.windows(2).all(|w| w[0].x1 <= w[1].x0 || w[0].x0 >= w[1].x1));
+        // No monitor switch, no tab: three actions.
+        let plain = StripLook { monitor: None, to_tab: false, ..look };
+        assert_eq!(strip_layout(900.0, &plain, &measure).0.len(), 3);
+        let (img, _) = strip_panel(640, &plain, 2.0).unwrap();
+        assert_eq!((img.width, img.height), (1280, 2 * STRIP_HEIGHT));
     }
 }

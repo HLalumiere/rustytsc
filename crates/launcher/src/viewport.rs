@@ -86,6 +86,7 @@ struct Inner {
     on_title: RefCell<Option<TitleFn>>,
     on_closed: RefCell<Option<Box<dyn Fn()>>>,
     on_detached: RefCell<Option<Box<dyn Fn()>>>,
+    on_want_tab: RefCell<Option<Box<dyn Fn()>>>,
 }
 
 /// A hosted session's picture and input.
@@ -123,6 +124,7 @@ impl Viewport {
             on_title: RefCell::new(None),
             on_closed: RefCell::new(None),
             on_detached: RefCell::new(None),
+            on_want_tab: RefCell::new(None),
         });
         let v = Viewport { inner };
         v.connect_gl();
@@ -157,6 +159,21 @@ impl Viewport {
     /// Called once the session has moved to a window of its own.
     pub fn on_detached(&self, f: impl Fn() + 'static) {
         *self.inner.on_detached.borrow_mut() = Some(Box::new(f));
+    }
+
+    /// Called when the session, in its own window, asks to be shown in a tab again.
+    pub fn on_want_tab(&self, f: impl Fn() + 'static) {
+        *self.inner.on_want_tab.borrow_mut() = Some(Box::new(f));
+    }
+
+    /// The session shows itself in its own window (this viewport is in no tab).
+    pub fn is_detached(&self) -> bool {
+        self.inner.detached.get()
+    }
+
+    /// Bring the session back from its own window (the viewport is in a tab again).
+    pub fn attach(&self) {
+        self.send(&ToSession::Attach);
     }
 
     /// Ask the session to end (its tab closes); not once it moved to its own window.
@@ -204,8 +221,7 @@ impl Viewport {
     }
 
     fn closed(&self) -> bool {
-        // Moved to its own window: its socket closing isn't the session ending.
-        if !self.inner.closed.replace(true) && !self.inner.detached.get() {
+        if !self.inner.closed.replace(true) {
             if let Some(f) = self.inner.on_closed.borrow().as_ref() {
                 f();
             }
@@ -264,6 +280,17 @@ impl Viewport {
             }
             ToApp::CursorNamed(name) => inner.area.set_cursor_from_name(Some(&name)),
             ToApp::CursorHidden => inner.area.set_cursor_from_name(Some("none")),
+            ToApp::Attached => {
+                inner.detached.set(false);
+                // A new pool comes once the session knows the tab's size.
+                inner.sent_size.set((0, 0));
+                self.send_size();
+            }
+            ToApp::WantTab => {
+                if let Some(f) = inner.on_want_tab.borrow().as_ref() {
+                    f();
+                }
+            }
             ToApp::Detached => {
                 inner.detached.set(true);
                 if let Some(f) = inner.on_detached.borrow().as_ref() {

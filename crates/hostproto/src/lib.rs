@@ -123,6 +123,9 @@ pub enum ToApp {
     Detached,
     /// Back in the tab; frames come again (a new pool first).
     Attached,
+    /// The user asked (from the session's own window) to show it in a tab again; the
+    /// app answers with [`ToSession::Attach`] once the tab is there.
+    WantTab,
 }
 
 /// Keyboard combinations the app sends rather than captures.
@@ -420,6 +423,7 @@ impl Message for ToApp {
             }
             ToApp::Detached => 13,
             ToApp::Attached => 14,
+            ToApp::WantTab => 15,
         };
         (tag, w.buf, fds)
     }
@@ -489,6 +493,7 @@ impl Message for ToApp {
             12 => ToApp::WantRelativePointer(r.bool()?),
             13 => ToApp::Detached,
             14 => ToApp::Attached,
+            15 => ToApp::WantTab,
             _ => return bad(format!("unknown message {tag}")),
         };
         r.end()?;
@@ -957,6 +962,7 @@ mod tests {
         assert!(matches!(round_app(ToApp::WantRelativePointer(true)), ToApp::WantRelativePointer(true)));
         assert!(matches!(round_app(ToApp::Detached), ToApp::Detached));
         assert!(matches!(round_app(ToApp::Attached), ToApp::Attached));
+        assert!(matches!(round_app(ToApp::WantTab), ToApp::WantTab));
     }
 
     #[test]

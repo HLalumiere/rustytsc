@@ -66,7 +66,9 @@ impl App {
             self.notice = None;
         }
         let scale = win.scale;
-        let size = (win.size.0 as i32, win.size.1 as i32);
+        // Centred on the desktop, below the strip.
+        let size = (win.size.0 as i32, win.size.1.saturating_sub(win.strip) as i32);
+        let below = win.strip as i32;
         let bscale = scale.ceil().max(1.0);
         let Some(img) = ui::text_panel(&lines(&self.host, attempt, max), bscale) else { return };
         if self.notice.is_none() {
@@ -91,7 +93,7 @@ impl App {
         n.surface.damage_buffer(0, 0, w, h);
         n.surface.commit();
         n._buffer = Some(buffer);
-        n.sub.set_position(x, y);
+        n.sub.set_position(x, y + below);
         // The position is parent state: it applies with the parent's next commit.
         win.window.commit();
     }

@@ -199,6 +199,7 @@ impl App {
         let detached = self.hosted.take().is_some_and(|h| h.detached);
         if detached {
             eprintln!("host: the app let go of the tab; the session stays in its window");
+            self.draw_strip(); // no more Move to Tab
         } else {
             eprintln!("host: the app closed the tab's connection; disconnecting");
             if let Some(s) = &self.session {
@@ -206,6 +207,53 @@ impl App {
             }
         }
         false
+    }
+
+    /// The session moved out of a tab and the app still holds its end, so it can show
+    /// it in a tab again.
+    pub(super) fn can_go_to_tab(&self) -> bool {
+        self.hosted.as_ref().is_some_and(|h| h.detached)
+    }
+
+    /// Ask the app for a tab (the strip's Move to Tab); it answers with Attach.
+    pub(super) fn host_want_tab(&mut self) {
+        let Some(h) = self.hosted.as_ref().filter(|h| h.detached) else { return };
+        if let Err(e) = h.chan.send(&ToApp::WantTab) {
+            eprintln!("host: {e}");
+        }
+    }
+
+    /// Back into the tab: our window goes, and frames go to the app again once it sends
+    /// the tab's size (a new pool).
+    fn host_attach(&mut self) {
+        let Some(h) = self.hosted.as_mut().filter(|h| h.detached) else { return };
+        h.detached = false;
+        h.size = None;
+        h.bufs.clear();
+        h.unsent.clear();
+        h.cursor = None;
+        if let Err(e) = h.chan.send(&ToApp::Attached) {
+            eprintln!("host: {e}");
+        }
+        eprintln!("host: back in a tab");
+        if self.win.as_ref().is_some_and(|w| w.fullscreen) {
+            self.leave_fullscreen();
+        }
+        if self.overlay.is_some() {
+            self.toggle_overlay();
+        }
+        self.strip = None;
+        self.update_bar();
+        self.shortcuts.release();
+        if self.rel.active() {
+            self.release_pointer();
+        }
+        self.rel.focus = None;
+        self.shortcuts.focus = None;
+        self.drop_test_panel();
+        self.drop_notice();
+        self.win = None;
+        self.pointer_serial = None;
     }
 
     /// Move from the tab into a window of our own (it maps on its first configure and
@@ -231,6 +279,10 @@ impl App {
             let d = self.shared.desktop();
             (d.width, d.height)
         };
+        // In its own window: the tab's input and size no longer apply.
+        if self.can_go_to_tab() && !matches!(m, ToSession::Attach | ToSession::Disconnect | ToSession::Release { .. }) {
+            return;
+        }
         match m {
             ToSession::Size { width, height, .. } => {
                 self.host_resize((width, height));
@@ -271,22 +323,14 @@ impl App {
                 }
                 self.host_present();
             }
-            ToSession::SendKeys(hostproto::Keys::CtrlAltDel) => {
-                // Left Ctrl, left Alt, Delete (evdev), pressed then released.
-                let keys = [29u32, 56, 111];
-                for k in keys {
-                    self.key(k, None, true, false);
-                }
-                for k in keys.iter().rev() {
-                    self.key(*k, None, false, false);
-                }
-            }
+            ToSession::SendKeys(hostproto::Keys::CtrlAltDel) => self.send_ctrl_alt_del(),
             ToSession::Disconnect => {
                 if let Some(s) = &self.session {
                     s.disconnect();
                 }
             }
             ToSession::Detach(hostproto::Detach::Window) => self.host_detach_to_window(),
+            ToSession::Attach => self.host_attach(),
             // Later steps of P5 and P6: clipboard, touch and pen, relative mouse,
             // detaching, smart sizing and statistics in a tab.
             other => {
