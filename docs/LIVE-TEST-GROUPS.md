@@ -1,9 +1,9 @@
 # Live test groups
 
-The whole live test in run order: 61 groups, one connection each. Each group lists the cases that need you, by title: the runner shows what to check in each, with the steps where they aren't obvious. The other 44 cases are **automatic**: the runner judges them from the log. The setup of each group is in [`tests/live/cases.toml`](../tests/live/cases.toml); [LIVE-TESTS.md](LIVE-TESTS.md) has the design. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
+The whole live test in run order: 66 groups, one connection each. Each group lists the cases that need you, by title: the runner shows what to check in each, with the steps where they aren't obvious. The other 45 cases are **automatic**: the runner judges them from the log. The setup of each group is in [`tests/live/cases.toml`](../tests/live/cases.toml); [LIVE-TESTS.md](LIVE-TESTS.md) has the design. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
 
 ## How a group runs
-- The runner prints `=== Group N/61: <name> ===` and connects once. The session's output goes to its log; only the certificate question and sign-in prompts show in the terminal.
+- The runner prints `=== Group N/66: <name> ===` and connects once. The session's output goes to its log; only the certificate question and sign-in prompts show in the terminal.
 - **The test panel**, at the top right of the session window, shows each case's checks, with their steps:
   1. go through them, then click **Done** (D5: **Sample CPU**);
   2. the automatic checks show: click **Pass**, **Fail**, **Skip** or **Retry**.
@@ -12,56 +12,55 @@ The whole live test in run order: 61 groups, one connection each. Each group lis
 - *(terminal)* below: no panel; close the session as the steps say, and give the verdict in the terminal.
 - **Retry** repeats the case, reconnecting if the session had ended.
 - A session that ends too soon fails that case's "session still open" check; the runner reconnects for the rest.
+- Groups marked *On the test server* connect to FreeRDP's Sample server, which the runner starts on 127.0.0.1:33890: any account signs in and its certificate is accepted ahead (except where a case asks about it). The runner answers the session's terminal questions where a case says so. A run of only these cases asks for no computer or account: `bash tests/live/run.sh --only …`.
 - A case this machine can't do is skipped with the reason. On WSLg: B9, D8, E6, E5, K11, the multi-monitor groups with one monitor.
 
 ## Have ready
-- The launcher, for groups 40 to 61: `bash scripts/cargo.sh build -p rustytsc`.
+- Nothing for the test-server groups: the runner builds the server the first time (`scripts/test-server.sh --build-only`, a few minutes).
+- The launcher, for groups 45 to 66: `bash scripts/cargo.sh build -p rustytsc`.
 - For B10, rustytsc's desktop entry: `sudo bash scripts/install-desktop.sh` (on WSL, then `wsl --shutdown` once).
 - For J1, a local printer: on WSL, `sudo apt-get install cups printer-driver-cups-pdf` (a `PDF` printer writing to `~/PDF`).
 - For L1 a camera; for L3 a USB device your user can write to (on WSL through usbipd-win; see LIVE-TESTS.md, section L).
-- For groups 31 to 35, a keyring service (on WSLg: `sudo apt install gnome-keyring`).
+- For groups 36 to 40, a keyring service (on WSLg: `sudo apt install gnome-keyring`).
 - On the remote: a YouTube video, music for 10 minutes, Word with a formatted table, two files in Explorer.
 - Locally: a PNG, about 1 MB of text, and a file manager or `wl-copy` and `wl-paste`.
 
 ## 1. `windowed-desktop`: a 1600×900 window with the everyday redirections
 - Setup: a 1600×900 window, `--allow=clipboard,drives,microphone`; the file also asks for a printer and the drives `*;C:\;/tmp;/no/such/folder`, and has odd lines.
 - About 40 minutes (G5 plays 10 minutes of music).
-- Automatic: H5 (fails if UDP 3389 doesn't get through), H2, A10, I2, G8.
+- Automatic: H5 (fails if UDP 3389 doesn't get through), A10, I2.
 - Needs you, in order:
   1. **A1** Basic connection
-  2. **B8** Window decorations
-  3. **B10** The application's icon
-  4. **B2** Dynamic resolution follows the window
-  5. **B7** Statistics overlay
-  6. **B9** HiDPI / fractional scale
-  7. **D1** Desktop drawing
-  8. **E1** Keyboard
-  9. **E2** Lock keys
-  10. **E3** Mouse
-  11. **E6** Relative mouse mode
-  12. **F1** Text both ways
-  13. **F2** Large text
-  14. **F4** Images both ways
-  15. **F5** Rich text both ways
-  16. **F6** Files both ways
-  17. **I1** All drives, mstsc style
-  18. **G1** Audio playback quality
-  19. **D2** AVC444 video, GPU decoding
-  20. **D6** Frame pacing
-  21. **D7** Hidden cursor over idle video
-  22. **D8** Zero-copy H.264 (issue #2)
-  23. **G6** Microphone
-  24. **G5** Long playback stays steady
-  25. **A14** The server ends the session *(terminal)*
+  2. **B2** Dynamic resolution follows the window
+  3. **B7** Statistics overlay
+  4. **B9** HiDPI / fractional scale
+  5. **D1** Desktop drawing
+  6. **E1** Keyboard
+  7. **E2** Lock keys
+  8. **E3** Mouse
+  9. **E6** Relative mouse mode
+  10. **F1** Text both ways
+  11. **F2** Large text
+  12. **F4** Images both ways
+  13. **F5** Rich text both ways
+  14. **F6** Files both ways
+  15. **I1** All drives, mstsc style
+  16. **G1** Audio playback quality
+  17. **D2** AVC444 video, GPU decoding
+  18. **D6** Frame pacing
+  19. **D7** Hidden cursor over idle video
+  20. **D8** Zero-copy H.264 (issue #2)
+  21. **G6** Microphone
+  22. **G5** Long playback stays steady
+  23. **A14** The server ends the session *(terminal)*
 
 ## 2. `wrong-password`: a wrong password, then the right one
 - Automatic; you sign in at the second prompt (the runner sends a wrong password first).
 
 ## 3. `fixed-size-utf8-file`: UTF-8 file, fixed 1280×720 desktop, address from /v:
-- Setup: a UTF-8 file naming `unreachable.invalid`, `/v:` giving the real computer; a fixed 1280×720 desktop with smart sizing.
+- On the test server: no remote computer or account needed.
+- Setup: a UTF-8 file naming `unreachable.invalid`, `/v:` giving the test server; a fixed 1280×720 desktop.
 - Automatic: A4, H1, B1.
-- Needs you, in order:
-  1. **B3** Smart sizing scales the desktop
 
 ## 4. `admin-console`: /admin
 - Automatic.
@@ -72,9 +71,9 @@ The whole live test in run order: 61 groups, one connection each. Each group lis
 ## 6. `remote-guard`: /remoteGuard
 - Automatic.
 
-## 7. `untrusted-file`: untrusted file, nothing allowed, audio off
+## 7. `untrusted-file`: untrusted file, nothing allowed
 - Setup: the file asks for every drive, a printer, the clipboard and the microphone, audio off; no `--allow`.
-- Automatic: A9, G7, G2.
+- Automatic: A9.
 - Needs you, in order:
   1. **F3** Clipboard off without --allow
 
@@ -87,118 +86,155 @@ The whole live test in run order: 61 groups, one connection each. Each group lis
 - Automatic. Needs a gateway entered at the start.
 
 ## 10. `fullscreen-with-bar`: fullscreen with the connection bar
+- On the test server: no remote computer or account needed.
 - Setup: full screen, bar unpinned, shortcuts to the remote in full screen (keyboardhook 2).
 - Needs you, in order:
   1. **B4** Fullscreen and back
-  2. **E5** Shortcuts go to the remote (keyboardhook 1 and 2)
-  3. **B5** Connection bar
-  4. **A13** Disconnect from the connection bar *(terminal)*
+  2. **B5** Connection bar
+  3. **A13** Disconnect from the connection bar *(terminal)*
 
-## 11. `fullscreen-no-bar`: fullscreen without the bar, shortcuts stay local
+## 11. `smart-sizing`: a fixed 1280×720 desktop scaled to the window
+- Setup: a 1280×720 desktop with smart sizing, in a window.
+- Needs you: **B3** Smart sizing scales the desktop
+
+## 12. `fullscreen-no-bar`: fullscreen without the bar, shortcuts stay local
+- On the test server: no remote computer or account needed.
 - Setup: full screen, no connection bar, keyboardhook 0.
 - Needs you, in order:
   1. **E4** Shortcuts stay local (keyboardhook 0)
   2. **B6** No connection bar when the file says so *(terminal)*
 
-## 12. `monitor-list`: /l
+## 13. `test-server-window`: a 1600×900 window, odd lines in the file, sound by default
+- On the test server: no remote computer or account needed.
+- Setup: as `windowed-desktop`: a 1600×900 window, the same redirections and odd lines.
+- Automatic: H2, G8.
+- Needs you, in order:
+  1. **B8** Window decorations
+  2. **B10** The application's icon
+
+## 14. `monitor-list`: /l
 - Setup: `/l` (no session).
 - Needs you, in order:
   1. **C1** Monitor list (/l) *(terminal)*
 
-## 13. `multi-monitor`: fullscreen on the chosen monitors
+## 15. `multi-monitor`: fullscreen on the chosen monitors
 - Setup: the monitors you chose (two or more).
 - Needs you, in order:
   1. **C2** Multi-monitor fullscreen
   2. **C5** Windowed multi-monitor
   3. **C6** Monitor hotplug
 
-## 14. `monitor-subset`: selectedmonitors with some of the monitors
+## 16. `monitor-subset`: selectedmonitors with some of the monitors
 - Automatic. Needs three monitors.
 
-## 15. `span-monitors`: one desktop stretched over the monitors
+## 17. `span-monitors`: one desktop stretched over the monitors
 - Automatic. Needs two monitors.
 
-## 16. `software-decoding`: software H.264, a 400 ms audio buffer, a printer, a title of our own
-- Setup: `--decoder=software`, `--audio-latency=400`, a printer with `--allow=printers`, `--title="rustytsc live test"`, `--stats`.
+## 18. `software-decoding`: software H.264, a 400 ms audio buffer, a printer
+- Setup: `--decoder=software`, `--audio-latency=400`, a printer with `--allow=printers`, `--stats`.
 - Needs you, in order:
-  1. **A23** --title and --stats
-  2. **D3** Software H.264 decoding
-  3. **J1** Print to a local printer
-  4. **G3** Audio buffer size
+  1. **D3** Software H.264 decoding
+  2. **J1** Print to a local printer
+  3. **G3** Audio buffer size
 
-## 17. `cpu-drawing`: drawn on the CPU (shm), FreeRDP's audio backend, TCP only
+## 19. `cpu-drawing`: drawn on the CPU (shm), FreeRDP's audio backend, TCP only
 - Setup: `--renderer=shm`, `--audio-backend=freerdp`, `--tcp-only`.
 - Automatic: H8.
 - Needs you, in order:
   1. **D4** shm fallback (no GPU)
   2. **G4** FreeRDP's own audio backend
 
-## 18. `video-cpu-use`: CPU use with fullscreen video (release build)
+## 20. `video-cpu-use`: CPU use with fullscreen video (release build)
 - Setup: the release build.
 - Needs you, in order:
   1. **D5** CPU use with fullscreen video
 
-## 19. `hostile-file`: hostile values in the file
+## 21. `shortcuts-to-remote`: full screen, shortcuts to the remote
+- Setup: full screen with the connection bar, `keyboardhook:i:2`.
+- Needs you: **E5** Shortcuts go to the remote (keyboardhook 1 and 2)
+
+## 22. `untrusted-audio`: untrusted file, audio and microphone off
+- On the test server: no remote computer or account needed.
+- Setup: as `untrusted-file`: every redirection asked for, audio off; no `--allow`.
+- Automatic: G7, G2.
+
+## 23. `hostile-file`: hostile values in the file
+- On the test server: no remote computer or account needed.
 - Automatic.
 
-## 20. `system-freerdp`: built against the system's FreeRDP
+## 24. `system-freerdp`: built against the system's FreeRDP
 - Automatic. Needs the system build.
 
-## 21. `signed-file`: a signed file
+## 25. `signed-file`: a signed file
+- On the test server: no remote computer or account needed.
 - Automatic. The runner signs the file with a throwaway certificate.
 
-## 22. `tampered-signed-file`: a signed file changed after signing
+## 26. `tampered-signed-file`: a signed file changed after signing
+- On the test server: no remote computer or account needed.
 - Automatic. Refused before connecting.
 
-## 23. `auto-reconnect`: the connection cut, then everything comes back
+## 27. `auto-reconnect`: the connection cut, then everything comes back
 - Setup: clipboard and drives allowed; `--test-drop=tcp:45` cuts the connection 45 s after it's up.
 - Needs you, in order:
   1. **A15** Auto-reconnect after the connection breaks
   2. **A24** Sound, clipboard and drives after a reconnect
 
-## 24. `udp-tunnel-break`: auto-reconnect after the UDP tunnel breaks
+## 28. `udp-tunnel-break`: auto-reconnect after the UDP tunnel breaks
 - Automatic. Cuts the UDP tunnel 20 s in; needs UDP 3389 to the host, as H5.
 
-## 25. `reconnect-off-in-file`: auto-reconnect turned off
+## 29. `reconnect-off-in-file`: auto-reconnect turned off
+- On the test server: no remote computer or account needed.
 - Automatic. `autoreconnection enabled:i:0`, then the connection is cut.
 
-## 26. `consent-no`: an untrusted file, and you say no
-- Automatic; you answer in the terminal: Enter at "Allow which?", then `n`.
+## 30. `consent-no`: an untrusted file, and you say no
+- On the test server: no remote computer or account needed.
+- Automatic; the runner answers in the session's terminal: none at "Allow which?", then `n`.
 
-## 27. `consent-allow-clipboard`: an untrusted file, the clipboard allowed
-- Automatic; you answer in the terminal: `1`, `y`, then Enter at "Don't ask again".
+## 31. `consent-allow-clipboard`: an untrusted file, the clipboard allowed
+- On the test server: no remote computer or account needed.
+- Automatic; the runner answers in the session's terminal: `1`, `y`, then no at "Don't ask again".
 
-## 28. `check-only`: --check
+## 32. `check-only`: --check
+- On the test server: no remote computer or account needed.
 - Automatic. No session opens.
 
-## 29. `set-overrides-file`: --set turns auto-reconnect off
-- Automatic. As group 25, from `--set`.
+## 33. `set-overrides-file`: --set turns auto-reconnect off
+- On the test server: no remote computer or account needed.
+- Automatic. As group `reconnect-off-in-file`, from `--set`.
 
-## 30. `version`: --version
+## 34. `version`: --version
 - Automatic. No session opens.
 
-## 31. `remember-credentials`: /prompt, then the credentials are saved
-- Automatic; you type your own username and password (the file names `someone-else`), then `y` to remember them.
+## 35. `title-and-stats`: --title and --stats
+- On the test server: no remote computer or account needed.
+- Setup: a 1600×900 window, a title of our own, the statistics open.
+- Needs you: **A23** --title and --stats
+
+## 36. `remember-credentials`: /prompt, then the credentials are saved
+- On the test server: no remote computer or account needed.
+- Automatic; the runner types an account at `/prompt` (the file names `someone-else`), then `y` to remember it.
 - The first time, the keyring asks for a password of its own.
 
-## 32. `saved-credentials`: signing in with the saved credentials
-- Automatic. Signs in with what group 31 saved.
+## 37. `saved-credentials`: signing in with the saved credentials
+- On the test server: no remote computer or account needed.
+- Automatic. Signs in with what group `remember-credentials` saved.
 
-## 33. `public-computer`: /public
+## 38. `public-computer`: /public
+- On the test server: no remote computer or account needed.
 - Setup: `/public`.
-- Automatic: A27; you type your credentials.
-- Needs you, in order:
-  1. **A5** /public: no saved trust
+- Automatic: A5, A27. The runner says yes once to the certificate question (it offers no "always") and types an account.
 
-## 34. `locked-keyring`: saved credentials from a locked keyring
+## 39. `locked-keyring`: saved credentials from a locked keyring
+- On the test server: no remote computer or account needed.
 - Automatic; you unlock the keyring when it asks.
 - Lock it just before, in another terminal (WSL also locks it whenever Linux restarts):
 - `busctl --user call org.freedesktop.secrets /org/freedesktop/secrets org.freedesktop.Secret.Service Lock ao 1 /org/freedesktop/secrets/aliases/default`
 
-## 35. `forget-credentials`: --forget
-- Automatic. No session opens; removes what group 31 saved.
+## 40. `forget-credentials`: --forget
+- On the test server: no remote computer or account needed.
+- Automatic. No session opens; removes what group `remember-credentials` saved.
 
-## 36. `remoteapp-notepad`: RemoteApp, Notepad in windows of its own
+## 41. `remoteapp-notepad`: RemoteApp, Notepad in windows of its own
 - Setup: `--app=notepad`. Judged in the terminal (no test panel in RemoteApp).
 - Automatic: K10.
 - Needs you, in order:
@@ -212,118 +248,127 @@ The whole live test in run order: 61 groups, one connection each. Each group lis
   8. **K8** Keyboard focus to a local window and back *(terminal)*
   9. **K1** Closing the last window logs off *(terminal)*
 
-## 37. `remoteapp-200-percent`: RemoteApp on a screen at 200 %
+## 42. `remoteapp-200-percent`: RemoteApp on a screen at 200 %
 - Setup: `--app=notepad`; set the largest screen to 200 % before (Skip if you can't), back after. Judged in the terminal.
 - Needs you, in order:
   1. **K9** RemoteApp on a screen at 200 % *(terminal)*
 
-## 38. `cameras-usb-location`: every camera and USB device, mstsc style, and a fixed location
+## 43. `cameras-usb-location`: every camera and USB device, mstsc style, and a fixed location
 - Setup: a 1600×900 window, every camera and USB device (`--allow=cameras,usb`), `--location` at the Eiffel Tower. Needs a camera.
 - Automatic: L2.
 - Needs you, in order:
   1. **L1** Every camera, mstsc style
   2. **L4** A fixed location
 
-## 39. `one-usb-device`: one USB device by its ID
+## 44. `one-usb-device`: one USB device by its ID
 - Setup: the first suitable USB device here, `--allow=usb`. Needs write access to it (a udev rule).
 - Needs you, in order:
   1. **L3** One USB device by its ID
 
-## 40. `dialog-connect`: the connection dialog, Save As, and its certificate and credentials dialogs
+## 45. `dialog-connect`: the connection dialog, Save As, and its certificate and credentials dialogs
+- On the test server: no remote computer or account needed.
 - Setup: `rustytsc /prompt /edit <file>` with its own settings folder, so the certificate store starts empty.
 - Needs you, in order:
   1. **U1** The connection dialog: Save As, Connect, certificate and credentials dialogs
 
-## 41. `launcher-consent`: an untrusted file opened with rustytsc, the clipboard allowed
+## 46. `launcher-consent`: an untrusted file opened with rustytsc, the clipboard allowed
+- On the test server: no remote computer or account needed.
 - Automatic; in the consent dialog you switch Clipboard on, tick "Don't ask me again…", Connect.
 
-## 42. `launcher-consent-remembered`: the same computer again, no question
-- Automatic. Uses group 41's answer.
+## 47. `launcher-consent-remembered`: the same computer again, no question
+- On the test server: no remote computer or account needed.
+- Automatic. Uses group `launcher-consent`'s answer.
 
-## 43. `launcher-consent-cancel`: Cancel in the consent dialog
+## 48. `launcher-consent-cancel`: Cancel in the consent dialog
+- On the test server: no remote computer or account needed.
 - Automatic; you click Cancel in the consent dialog.
 
-## 44. `launcher-error`: a computer that can't be found
+## 49. `launcher-error`: a computer that can't be found
 - Automatic; you click OK in the error dialog.
 
-## 45. `dialog-settings`: every setting in the dialog, search, advanced settings, the monitor picker
+## 50. `dialog-settings`: every setting in the dialog, search, advanced settings, the monitor picker
 - Setup: `rustytsc /edit <file>`, the statistics overlay on and logged.
 - Needs you, in order:
   1. **U6** Every setting in the dialog: search, advanced settings, undo, the monitor picker
 
-## 46. `file-session-options`: a file you wrote sets the session's own options
+## 51. `file-session-options`: a file you wrote sets the session's own options
+- On the test server: no remote computer or account needed.
 - Automatic. `--trust-file` with rustytsc's own keys: the CPU renderer and logged statistics.
 
-## 47. `file-untrusted-options`: an untrusted file can't set a proxy, protocols or logging
+## 52. `file-untrusted-options`: an untrusted file can't set a proxy, protocols or logging
+- On the test server: no remote computer or account needed.
 - Automatic. The same keys plus a proxy to nowhere and TLS and NLA off, from an untrusted file.
 
-## 48. `single-instance`: a later rustytsc hands its command line to the running one
+## 53. `single-instance`: a later rustytsc hands its command line to the running one
+- On the test server: no remote computer or account needed.
 - Setup: close every other rustytsc window first; `rustytsc /edit <file>` started as a user would.
 - Needs you, in order:
   1. **U7** One rustytsc: a later start hands its command line to the running one
 
-## 49. `dialog-look`: the dialog's title, icon, light and dark, the project link
+## 54. `dialog-look`: the dialog's title, icon, light and dark, the project link
 - Setup: `rustytsc /edit <file>`.
 - Needs you, in order:
   1. **U8** The dialog's look: title, icon, light and dark, the project link
 
-## 50. `directory`: the connections directory from the command line
+## 55. `directory`: the connections directory from the command line
+- On the test server: no remote computer or account needed.
 - Setup: the file imported into a throwaway directory, then `rustytsc --connect=U9`.
 - Needs you, in order:
   1. **U9** The connections directory: import, list, connect an entry
 
-## 51. `manager`: the connection manager
+## 56. `manager`: the connection manager
+- On the test server: no remote computer or account needed.
 - Setup: the file imported into the throwaway directory, then a plain `rustytsc`.
 - Needs you, in order:
   1. **U10** The connection manager: tree, groups, inheritance, connect, disconnect
 
-## 52. `share`: share buttons in the footer
+## 57. `share`: share buttons in the footer
 - Setup: a plain `rustytsc`.
 - Needs you, in order:
   1. **U11** Share buttons in the footer: X, Bluesky, Reddit, Hacker News, Mastodon
 
-## 53. `export`: export the directory with a password, merge it back
+## 58. `export`: export the directory with a password, merge it back
 - Setup: a plain `rustytsc` on an empty throwaway directory.
 - Needs you, in order:
   1. **U12** Export the directory with a password, and merge it back (groups, clashes)
 
-## 54. `manager-cli`: the manager from the command line
+## 59. `manager-cli`: the manager from the command line
 - Setup: `rustytsc --manager` on an empty throwaway directory.
 - Needs you, in order:
   1. **U13** The manager started from the command line closes alone
 
-## 55. `tabs`: connections in tabs of the manager
+## 60. `tabs`: connections in tabs of the manager
 - Setup: `rustytsc --manager`, the file imported into the throwaway directory.
 - Needs you, in order:
   1. **U14** A connection in a tab of the manager
 
-## 56. `windows`: a connection in a window like the manager's
+## 61. `windows`: a connection in a window like the manager's
 - Setup: `rustytsc --connect=U15`, the file imported into the throwaway directory.
 - Needs you, in order:
   1. **U15** A connection in a window like the manager's
 
-## 57. `monitor-windows`: several monitors in a window like the manager's
+## 62. `monitor-windows`: several monitors in a window like the manager's
 - Setup: `rustytsc --connect=U16`, windowed on your chosen monitors. Skipped with one monitor.
 - Needs you, in order:
   1. **U16** Several monitors in a window like the manager's
 
-## 58. `tab-clipboard`: the clipboard in a tab and a window like the manager's
+## 63. `tab-clipboard`: the clipboard in a tab and a window like the manager's
 - Setup: `rustytsc --manager`, the file imported with `--allow=clipboard`.
 - Needs you, in order:
   1. **U17** The clipboard in a tab and a window like the manager's
 
-## 59. `classic-drawing`: classic drawing, without the graphics pipeline
+## 64. `classic-drawing`: classic drawing, without the graphics pipeline
 - Setup: a 1600×900 window, `--set=rustytsc graphics pipeline:i:0`.
-- Automatic: no GPU pipeline and no `decompress_planar failed` in the log.
 - Needs you, in order:
   1. **D9** Classic drawing, without the graphics pipeline
 
-## 60. `questions`: questions over the window showing the connection
+## 65. `questions`: questions over the window showing the connection
+- On the test server: no remote computer or account needed.
 - Setup: `rustytsc --manager`, the file (always ask for credentials) imported.
 - Needs you, in order:
   1. **U18** Questions over the window showing the connection
 
-## 61. `tab-shortcuts`: shortcuts to the remote in a tab and a window like the manager's
+## 66. `tab-shortcuts`: shortcuts to the remote in a tab and a window like the manager's
 - Setup: `rustytsc --manager`, the file (`keyboardhook:i:1`) imported. Skipped where the compositor can't pass shortcuts on.
 - Needs you, in order:
   1. **U19** Shortcuts to the remote in a tab and a window like the manager's (keyboardhook 1)

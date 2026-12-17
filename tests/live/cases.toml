@@ -23,6 +23,12 @@
 # the group's last case.
 # Cases that need you show in the session's test panel; `terminal = true` keeps one in the
 # runner's terminal instead (it tests how the session closes, or has no window).
+# `test_server = true` (a setup key) runs a group against FreeRDP's Sample server on this
+# machine instead of the remote computer: any account, its certificate accepted ahead
+# (`certificate_question = true` to be asked). Use it when every check means the same
+# there: no graphics pipeline, clipboard, drives, printers, USB, RemoteApp or UDP, and a
+# grey desktop. `answers = [["Password:", "test-server"]]` has the runner type a reply to
+# each of the session's terminal questions (test server only).
 # docs/LIVE-TEST-GROUPS.md walks through every group in
 # run order; a unit test keeps it in step with this file.
 #
@@ -33,39 +39,59 @@
 [[session]]
 id = "windowed-desktop"
 title = "A 1600×900 window: display, input, clipboard, drives, microphone and sound"
-cases = ["A1", "H5", "B8", "B10", "B2", "B7", "B9", "H2", "D1", "E1", "E2", "E3", "E6", "F1", "F2", "F4", "F5", "F6", "A10", "I1", "I2", "G8", "G1", "D2", "D6", "D7", "D8", "G6", "G5", "A14"]
+cases = ["A1", "H5", "B2", "B7", "B9", "D1", "E1", "E2", "E3", "E6", "F1", "F2", "F4", "F5", "F6", "A10", "I1", "I2", "G1", "D2", "D6", "D7", "D8", "G6", "G5", "A14"]
 rdp = { "redirectclipboard" = "i:1", "redirectprinters" = "i:1", "audiocapturemode" = "i:1", "drivestoredirect" = "s:*;C:\\;/tmp;/no/such/folder" }
 raw = ["some future key:s:whatever", "not a setting line", "screen mode id:i:1", "screen mode id:i:1"]
 args = ["/w:1600", "/h:900", "--allow=clipboard,drives,microphone", "--debug=clip"]
 
 [[session]]
+id = "test-server-window"
+title = "A 1600×900 window on the test server: decorations, icon, odd file lines, sound"
+cases = ["B8", "B10", "H2", "G8"]
+rdp = { "redirectclipboard" = "i:1", "redirectprinters" = "i:1", "audiocapturemode" = "i:1", "drivestoredirect" = "s:*;C:\\;/tmp;/no/such/folder" }
+raw = ["some future key:s:whatever", "not a setting line", "screen mode id:i:1", "screen mode id:i:1"]
+args = ["/w:1600", "/h:900", "--allow=clipboard,drives,microphone"]
+test_server = true
+
+[[session]]
 id = "untrusted-file"
-title = "Untrusted file, nothing allowed, audio off"
-cases = ["A9", "F3", "G7", "G2"]
+title = "Untrusted file, nothing allowed"
+cases = ["A9", "F3"]
 rdp = { "drivestoredirect" = "s:*", "redirectprinters" = "i:1", "redirectclipboard" = "i:1", "audiocapturemode" = "i:1", "audiomode" = "i:2" }
 args = ["/w:1600", "/h:900"]
 
 [[session]]
+id = "untrusted-audio"
+title = "Untrusted file, nothing allowed, audio off (test server)"
+cases = ["G7", "G2"]
+rdp = { "drivestoredirect" = "s:*", "redirectprinters" = "i:1", "redirectclipboard" = "i:1", "audiocapturemode" = "i:1", "audiomode" = "i:2" }
+args = ["/w:1600", "/h:900"]
+test_server = true
+
+[[session]]
 id = "fullscreen-with-bar"
-title = "Fullscreen with the connection bar, shortcuts to the remote"
-cases = ["B4", "E5", "B5", "A13"]
+title = "Fullscreen with the connection bar (test server)"
+cases = ["B4", "B5", "A13"]
 rdp = { "screen mode id" = "i:2", "displayconnectionbar" = "i:1", "pinconnectionbar" = "i:0", "keyboardhook" = "i:2" }
 args = ["--debug=window,frames"]
+test_server = true
 
 [[session]]
 id = "fixed-size-utf8-file"
-title = "UTF-8 file, fixed 1280×720 desktop scaled to the window, address from /v:"
-cases = ["A4", "H1", "B1", "B3"]
+title = "UTF-8 file, fixed 1280×720 desktop, address from /v: (test server)"
+cases = ["A4", "H1", "B1"]
 encoding = "utf8"
 no_address = true
 rdp = { "full address" = "s:unreachable.invalid", "desktopwidth" = "i:1280", "desktopheight" = "i:720", "screen mode id" = "i:1", "dynamic resolution" = "i:0", "smart sizing" = "i:1" }
 args = ["/v:{host}"]
+test_server = true
 
 [[session]]
 id = "fullscreen-no-bar"
-title = "Fullscreen without the bar, shortcuts stay local"
+title = "Fullscreen without the bar, shortcuts stay local (test server)"
 cases = ["E4", "B6"]
 rdp = { "screen mode id" = "i:2", "displayconnectionbar" = "i:0", "keyboardhook" = "i:0" }
+test_server = true
 
 [[session]]
 id = "multi-monitor"
@@ -75,10 +101,10 @@ rdp = { "use multimon" = "i:1", "selectedmonitors" = "s:{monitors}", "screen mod
 
 [[session]]
 id = "software-decoding"
-title = "Software H.264 decoding, 400 ms audio buffer, printers allowed, own title, overlay open"
-cases = ["A23", "D3", "J1", "G3"]
+title = "Software H.264 decoding, 400 ms audio buffer, printers allowed, overlay open"
+cases = ["D3", "J1", "G3"]
 rdp = { "redirectprinters" = "i:1" }
-args = ["/w:1600", "/h:900", "--audio-latency=400", "--allow=printers", "--decoder=software", "--title=rustytsc live test", "--stats", "--debug=stats"]
+args = ["/w:1600", "/h:900", "--audio-latency=400", "--allow=printers", "--decoder=software", "--stats", "--debug=stats"]
 
 [[session]]
 id = "cpu-drawing"
@@ -101,6 +127,8 @@ cases = ["A3", "A25"]
 rdp = { "username" = "s:someone-else" }
 args = ["/w:1600", "/h:900", "/prompt"]
 credentials = "prompt"
+test_server = true
+answers = [["Username for the remote computer", "rustytsc-test"], ["Password:", "test-server"], ["Remember these credentials", "y"]]
 
 [[session]]
 id = "public-computer"
@@ -108,6 +136,9 @@ title = "/public: no saved trust, keyring not used"
 cases = ["A5", "A27"]
 args = ["/w:1600", "/h:900", "/public"]
 credentials = "prompt"
+test_server = true
+certificate_question = true
+answers = [["Connect anyway?", "y"], ["Username for the remote computer", "rustytsc-test"], ["Password:", "test-server"]]
 
 # --- A. Connection and sign-in -------------------------------------------------------
 
@@ -286,6 +317,8 @@ expect = [
 id = "B3"
 area = "display"
 title = "Smart sizing scales the desktop"
+group = "smart-sizing"
+rdp = { "screen mode id" = "i:1", "desktopwidth" = "i:1280", "desktopheight" = "i:720", "dynamic resolution" = "i:0", "smart sizing" = "i:1" }
 expect = [
     { see = "The desktop scales smoothly; text stays readable, not blocky.", do = ["Resize the window to about half, then larger."] },
     "The remote size stays the same.",
@@ -562,6 +595,8 @@ expect = [
 id = "E5"
 area = "input"
 title = "Shortcuts go to the remote (keyboardhook 1 and 2)"
+group = "shortcuts-to-remote"
+rdp = { "screen mode id" = "i:2", "displayconnectionbar" = "i:1", "pinconnectionbar" = "i:0", "keyboardhook" = "i:2" }
 requires = ["shortcut-inhibit"]
 expect = [
     "In full screen, Alt+Tab and the Windows key reach the remote.",
@@ -792,6 +827,7 @@ id = "H3"
 area = "files"
 title = "Hostile values"
 group = "hostile-file"
+test_server = true
 rdp = { "desktopwidth" = "i:99999", "desktopheight" = "i:-5", "screen mode id" = "i:7", "audiomode" = "i:42", "keyboardhook" = "i:-1" }
 raw = ["selectedmonitors:s:9999,-1,abc"]
 auto = true
@@ -831,6 +867,7 @@ id = "H6"
 area = "files"
 title = "Signed file"
 group = "signed-file"
+test_server = true
 sign = "valid"
 args = ["/w:1600", "/h:900"]
 auto = true
@@ -846,6 +883,7 @@ id = "H7"
 area = "files"
 title = "Signed file changed after signing"
 group = "tampered-signed-file"
+test_server = true
 sign = "tampered"
 args = ["/w:1600", "/h:900"]
 auto = true
@@ -904,6 +942,7 @@ id = "A17"
 area = "connection"
 title = "Auto-reconnect turned off in the file"
 group = "reconnect-off-in-file"
+test_server = true
 args = ["/w:1600", "/h:900", "--test-drop=tcp:15"]
 rdp = { "autoreconnection enabled" = "i:0" }
 auto = true
@@ -924,15 +963,18 @@ id = "A18"
 area = "connection"
 title = "Untrusted file: say no"
 group = "consent-no"
+test_server = true
+answers = [["Allow which?", ""], ["Connect to ", "n"]]
 args = ["/w:1600", "/h:900"]
 rdp = { "drivestoredirect" = "s:*" }
 consent = true
 auto = true
 expect = [
-    { see = "It doesn't connect: no window opens.", do = ["In this terminal: Enter at \"Allow which?\", then n at \"Connect to …?\"."] },
+    "Asked which redirections to allow and whether to connect, the runner answers none and no.",
+    "It doesn't connect: no window opens.",
     "It says the file wasn't accepted.",
 ]
-require_log = ["not connecting: the file wasn't accepted"]
+require_log = ["Allow which?", "not connecting: the file wasn't accepted"]
 forbid_log = ["signed in to the remote computer"]
 exit = "nonzero"
 
@@ -941,15 +983,17 @@ id = "A19"
 area = "connection"
 title = "Untrusted file: allow the clipboard only, then connect"
 group = "consent-allow-clipboard"
+test_server = true
+answers = [["Allow which?", "1"], ["Connect to ", "y"], ["Don't ask again", ""]]
 args = ["/w:1600", "/h:900"]
 rdp = { "drivestoredirect" = "s:*", "redirectclipboard" = "i:1", "redirectprinters" = "i:0", "redirectsmartcards" = "i:0", "redirectwebauthn" = "i:0" }
 consent = true
 auto = true
 expect = [
-    "The list in this terminal shows 1. Clipboard and 2. Drives.",
-    { see = "It connects with the clipboard allowed and the drives off.", do = ["Answer 1, then y, then Enter (no) at \"Don't ask again\"."] },
+    "The list shows 1. Clipboard and 2. Drives; the runner allows 1 and connects.",
+    "It connects with the clipboard allowed and the drives off.",
 ]
-require_log = ["allowed from this file: [Clipboard]", "signed in to the remote computer"]
+require_log = ["1. Clipboard", "2. Drives", "allowed from this file: [Clipboard]", "signed in to the remote computer"]
 
 # --- The command line's GNU switches (last, so earlier groups keep their numbers)
 
@@ -958,6 +1002,7 @@ id = "A20"
 area = "connection"
 title = "--check prints what would happen, without connecting"
 group = "check-only"
+test_server = true
 args = ["--check", "--allow=clipboard", "--set=audiomode:i:2"]
 rdp = { "redirectclipboard" = "i:1", "drivestoredirect" = "s:*" }
 auto = true
@@ -973,6 +1018,7 @@ id = "A21"
 area = "connection"
 title = "--set overrides the file: auto-reconnect turned off"
 group = "set-overrides-file"
+test_server = true
 args = ["/w:1600", "/h:900", "--set=autoreconnection enabled:i:0", "--test-drop=tcp:15"]
 auto = true
 expect = [
@@ -1001,6 +1047,9 @@ require_log = ["rustytsc-session 0.", "(FreeRDP 3."]
 id = "A23"
 area = "connection"
 title = "--title and --stats"
+group = "title-and-stats"
+args = ["/w:1600", "/h:900", "--title=rustytsc live test", "--stats", "--debug=stats"]
+test_server = true
 expect = [
     "The title reads \"rustytsc live test\".",
     "The statistics overlay is open without pressing anything.",
@@ -1026,11 +1075,11 @@ require_log = ["test: cut 1 TCP socket", "reconnected"]
 id = "A3"
 area = "connection"
 title = "/prompt asks even with a username in the file"
-require_log = ["signed in to the remote computer"]
+require_log = ["Username for the remote computer [someone-else]", "Password:", "signed in to the remote computer"]
 auto = true
 expect = [
     "It asks for both although the file names another user (someone-else).",
-    { see = "It connects as you.", do = ["Type your own username and password.", "Answer y to \"Remember these credentials\" (for A25)."] },
+    "It connects with the account the runner types (and saves it, for A25).",
 ]
 
 [[case]]
@@ -1039,7 +1088,7 @@ area = "connection"
 title = "Remember the credentials in the keyring"
 auto = true
 expect = [
-    { see = "It connects.", do = ["Type your username and password; answer y to \"Remember these credentials\".", "If the keyring asks for a new password (the first time), give it one."] },
+    { see = "It connects.", do = ["If the keyring asks for a new password (only the first time), give it one."] },
     "The log says the credentials were saved.",
 ]
 require_log = ["signed in to the remote computer", "keyring: saved the credentials for the remote computer"]
@@ -1049,6 +1098,7 @@ id = "A26"
 area = "connection"
 title = "Saved credentials sign in without asking"
 group = "saved-credentials"
+test_server = true
 args = ["/w:1600", "/h:900"]
 credentials = "prompt"
 auto = true
@@ -1061,10 +1111,12 @@ require_log = ["with the saved credentials", "signed in to the remote computer"]
 id = "A5"
 area = "connection"
 title = "/public: no saved trust"
+auto = true
 expect = [
-    { see = "The certificate question offers no 'always' choice.", do = ["Answer y, here in the terminal."] },
-    { see = "Nothing new is saved: run it twice, it asks again.", do = ["Type your username and password."] },
+    "The certificate question offers no 'always' choice, so nothing is saved.",
 ]
+require_log = ["Connect anyway? [y]es, [N]o:", "signed in to the remote computer"]
+forbid_log = ["[a]lways"]
 
 [[case]]
 id = "A27"
@@ -1073,16 +1125,17 @@ title = "/public ignores the keyring"
 auto = true
 expect = [
     "It asks for credentials although they're saved (A25).",
-    { see = "It doesn't offer to remember them.", do = ["Type your username and password."] },
+    "It doesn't offer to remember them.",
 ]
-require_log = ["keyring: not used (/public)", "signed in to the remote computer"]
-forbid_log = ["with the saved credentials", "keyring: saved"]
+require_log = ["keyring: not used (/public)", "Username for the remote computer", "signed in to the remote computer"]
+forbid_log = ["with the saved credentials", "keyring: saved", "Remember these credentials"]
 
 [[case]]
 id = "A29"
 area = "connection"
 title = "Saved credentials from a locked keyring"
 group = "locked-keyring"
+test_server = true
 args = ["/w:1600", "/h:900"]
 credentials = "prompt"
 auto = true
@@ -1097,6 +1150,7 @@ id = "A28"
 area = "connection"
 title = "--forget removes the saved credentials"
 group = "forget-credentials"
+test_server = true
 args = ["--forget"]
 auto = true
 expect = [
@@ -1310,6 +1364,8 @@ id = "U1"
 area = "launcher"
 title = "The connection dialog: Save As, Connect, certificate and credentials dialogs"
 group = "dialog-connect"
+certificate_question = true
+test_server = true
 requires = ["launcher"]
 launcher = true
 rdp = { "screen mode id" = "i:1", "desktopwidth" = "i:1600", "desktopheight" = "i:900", "redirectclipboard" = "i:1" }
@@ -1321,7 +1377,7 @@ expect = [
     { see = "mstsc's five pages come first; Display shows 1600 × 900.", do = ["Show Options."] },
     { see = "Save As writes the file.", do = ["☰ › Save As /tmp/rustytsc-u1.rdp."] },
     "The dialog goes on Connect and stays hidden.",
-    { see = "The certificate and credentials dialogs name the computer.", do = ["Certificate: tick \"Don't ask me again\"; Yes.", "Credentials: your user name and password, Remember me off; OK."] },
+    { see = "The certificate and credentials dialogs name the computer.", do = ["Certificate: tick \"Don't ask me again\"; Yes.", "Credentials: any user name and password, Remember me off; OK."] },
     "It connects, with no consent question.",
     { see = "The saved file kept the unknown line.", do = ["$ grep future /tmp/rustytsc-u1.rdp"] },
 ]
@@ -1333,6 +1389,7 @@ id = "U2"
 area = "launcher"
 title = "An untrusted file from the file manager: the consent dialog, clipboard allowed, don't ask again"
 group = "launcher-consent"
+test_server = true
 requires = ["launcher"]
 launcher = true
 rdp = { "screen mode id" = "i:1", "desktopwidth" = "i:1600", "desktopheight" = "i:900", "redirectclipboard" = "i:1", "redirectprinters" = "i:1", "redirectsmartcards" = "i:0", "redirectwebauthn" = "i:0" }
@@ -1340,7 +1397,7 @@ consent = true
 auto = true
 expect = [
     "\"Connect to <host>?\": the publisher can't be identified; Clipboard and Printers are off.",
-    { see = "It connects with the clipboard only.", do = ["Switch Clipboard on; tick \"Don't ask me again for connections to this computer\".", "Connect. Certificate dialog, if one comes: tick \"Don't ask me again\"; Yes."] },
+    { see = "It connects with the clipboard only.", do = ["Switch Clipboard on; tick \"Don't ask me again for connections to this computer\".", "Connect."] },
 ]
 require_log = ["asks before connecting an untrusted file", "allowed from this file: [Clipboard]", "consent: won't ask again", "signed in to the remote computer"]
 
@@ -1349,6 +1406,7 @@ id = "U3"
 area = "launcher"
 title = "The same computer again, asking for no more: no question"
 group = "launcher-consent-remembered"
+test_server = true
 requires = ["launcher"]
 launcher = true
 rdp = { "screen mode id" = "i:1", "desktopwidth" = "i:1600", "desktopheight" = "i:900", "redirectclipboard" = "i:1", "redirectprinters" = "i:0", "redirectsmartcards" = "i:0", "redirectwebauthn" = "i:0" }
@@ -1366,6 +1424,7 @@ id = "U4"
 area = "launcher"
 title = "Cancel in the consent dialog: nothing connects"
 group = "launcher-consent-cancel"
+test_server = true
 requires = ["launcher"]
 launcher = true
 rdp = { "drivestoredirect" = "s:*", "usbdevicestoredirect" = "s:*", "redirectclipboard" = "i:0", "redirectprinters" = "i:0", "redirectsmartcards" = "i:0", "redirectwebauthn" = "i:0" }
@@ -1430,6 +1489,7 @@ id = "S1"
 area = "settings"
 title = "A file you wrote sets the session's own options (rustytsc keys)"
 group = "file-session-options"
+test_server = true
 rdp = { "screen mode id" = "i:1", "desktopwidth" = "i:1600", "desktopheight" = "i:900", "rustytsc renderer" = "s:shm", "rustytsc statistics" = "i:1", "rustytsc debug" = "s:stats", "rustytsc title" = "s:rustytsc S1" }
 args = ["--trust-file"]
 auto = true
@@ -1444,6 +1504,7 @@ id = "S2"
 area = "settings"
 title = "An untrusted file can't set a proxy, protocols or logging"
 group = "file-untrusted-options"
+test_server = true
 rdp = { "screen mode id" = "i:1", "desktopwidth" = "i:1600", "desktopheight" = "i:900", "rustytsc renderer" = "s:shm", "rustytsc statistics" = "i:1", "rustytsc debug" = "s:stats", "rustytsc proxy type" = "i:2", "rustytsc proxy host" = "s:127.0.0.1", "rustytsc proxy port" = "i:9", "rustytsc tls" = "i:0", "rustytsc nla" = "i:0" }
 auto = true
 expect = [
@@ -1458,6 +1519,7 @@ id = "U7"
 area = "launcher"
 title = "One rustytsc: a later start hands its command line to the running one"
 group = "single-instance"
+test_server = true
 requires = ["launcher"]
 launcher = true
 shared_instance = true
@@ -1491,6 +1553,7 @@ id = "U9"
 area = "launcher"
 title = "The connections directory: import, list, connect an entry"
 group = "directory"
+test_server = true
 requires = ["launcher"]
 launcher = true
 no_connect = true
@@ -1509,6 +1572,7 @@ id = "U10"
 area = "launcher"
 title = "The connection manager: tree, groups, inheritance, connect, disconnect"
 group = "manager"
+test_server = true
 requires = ["launcher"]
 launcher = true
 no_connect = true
@@ -1719,6 +1783,7 @@ id = "U18"
 area = "launcher"
 title = "Questions over the window showing the connection"
 group = "questions"
+test_server = true
 requires = ["launcher"]
 launcher = true
 no_connect = true
@@ -1728,10 +1793,10 @@ args = ["--manager"]
 env = { XDG_DATA_HOME = "local/livetest/directory-data" }
 expect = [
     { see = "The credentials question shows inside the manager, over the tab.", do = ["Double-click U18."] },
-    { see = "The desktop shows in the tab.", do = ["Type your password."] },
+    { see = "The desktop shows in the tab.", do = ["Type any password."] },
     { see = "For its own window, the question shows inside that window.", do = ["Close the tab with its ✕.", "Right-click U18 › Connect in Own Window."] },
     "Cancel closes the window; nothing else opens, no error.",
-    { see = "The desktop shows in the window.", do = ["Connect in Own Window again; type your password.", "Then close the window and the manager."] },
+    { see = "The desktop shows in the window.", do = ["Connect in Own Window again; type any password.", "Then close the window and the manager."] },
 ]
 require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: asks for credentials", "session 1: connected", "session 2: asks for credentials", "session 3: asks for credentials", "session 3: connected"]
 # The Cancel in the window ends that connection with FreeRDP's own error line.

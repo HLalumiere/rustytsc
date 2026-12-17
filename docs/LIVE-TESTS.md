@@ -24,7 +24,7 @@ Status: **built** (2026-11-30): `crates/livetest` (generator, runner, sanitiser)
 
 ### Host and credentials: typed once, never seen by Claude
 - **The runner asks** in the Terminal tab:
-  - the remote computer (`host` or `host:port`);
+  - the remote computer (`host` or `host:port`), unless every chosen case runs on the test server (below);
   - optionally an RD Gateway;
   - `DOMAIN\user` and the password (`read -s`).
 
@@ -33,6 +33,14 @@ Status: **built** (2026-11-30): `crates/livetest` (generator, runner, sanitiser)
 - **How the runner passes them:** it feeds the descriptor through a pipe from a shell builtin (`3< <(printf '%s\n%s\n' "$user" "$pass")`), so they never appear in a command line, the environment or a temporary file.
 - **Claude only starts the runner** and reads the results file. The credentials travel only inside the runner's shell and the session process, which the existing credential handling then zeroizes.
 - **Certificate:** the first case asks the usual certificate question. Answer `a` (always) once and later cases connect without asking.
+
+### The test server: no host or account for what only our side decides
+Cases marked `test_server = true` (a session's setup, or a lone case) connect to FreeRDP's Sample server instead of the remote computer: 40 of the 121, listed as *On the test server* in [LIVE-TEST-GROUPS.md](LIVE-TEST-GROUPS.md) and marked "(test server)" in the results. A run of only those asks for no host or account.
+- **What it is:** `vendor/FreeRDP/server/Sample`, built once into `~/.cache/rustytsc/test-server` (`scripts/test-server.sh --build-only`, which the runner calls the first time). The runner starts it on 127.0.0.1:33890 with a certificate made for the run, and stops it at the end (it also dies with the runner). Its output goes to `local/livetest/test-server.log`.
+- **What it offers:** TLS without NLA, so any account signs in (the runner uses `rustytsc-test`); RemoteFX or NSCodec drawing, not the graphics pipeline; sound and the microphone. No clipboard, drives, printers, USB, RemoteApp, Display Control or UDP. Its desktop is a grey background with an icon that follows the pointer.
+- **Which cases go there:** those whose every check means the same against it: file parsing and trust, consent, credentials and the keyring, options, the window and full screen, the launcher's dialogs. Not those about remote content (video, Notepad, the security screen) or a channel it lacks. A check that would pass for nothing there keeps its case on the remote computer: A9 and A10 check that no drive or printer is registered, which the Sample server never asks for.
+- **Its certificate:** accepted ahead, so no question: `--cert-fingerprint` for a session the runner starts, and for the launcher's cases a copy in FreeRDP's store in the launcher's own config folder (`freerdp/server/127.0.0.1_33890.pem`), which its sessions and imported entries find. `certificate_question = true` leaves it out where a case is about the question (A5, U1).
+- **Terminal answers:** `answers = [["Password:", "test-server"], …]` (part of a question's text, then the reply). The runner gives the session a terminal of its own, types each reply when its question shows (in whatever order they come, each once) and writes what the terminal showed to the log as `tty:` lines, so checks can read the questions. With an account that is no secret this makes the consent and credentials cases automatic (A3, A5, A18, A19, A25, A27). Only for the test server, never with your own account.
 
 ### Capabilities and skips
 Before any case runs, the runner calls `rustytsc-session --capabilities` and checks the local build. Each capability is yes or no with a reason:
@@ -73,27 +81,30 @@ After the probe, the runner runs `rustytsc-session /l` and shows the list (id, s
 - Claude commits and pushes the sanitised files after each full run.
 
 ### Groups
-A `[[session]]` in the catalogue holds one setup (keys, switches, environment, credentials, build) and lists its cases in run order; those cases name no setup of their own. Every other case is a group of one, named by its `group` (for example `wrong-password`). The runner runs a group where its first case appears in the file. The thirteen shared sessions:
+A `[[session]]` in the catalogue holds one setup (keys, switches, environment, credentials, build) and lists its cases in run order; those cases name no setup of their own. Every other case is a group of one, named by its `group` (for example `wrong-password`). The runner runs a group where its first case appears in the file. The sixteen shared sessions (*test server*: on the test server):
 
 | Session | Setup | Cases |
 |---|---|---|
-| `windowed-desktop` | 1600×900 window, `--allow=clipboard,drives,microphone`, printer and drives `*;C:\;/tmp;/no/such/folder` asked for, odd lines, clipboard debug log | A1, H5, B8, B10, B2, B7, B9, H2, D1, E1–E3, E6, F1, F2, F4–F6, A10, I1, I2, G8, G1, D2, D6–D8, G6, G5, A14 |
-| `fixed-size-utf8-file` | UTF-8 file, its address unreachable and `/v:` the host, fixed 1280×720 with smart sizing | A4, H1, B1, B3 |
-| `untrusted-file` | every redirection asked for, none allowed, audio off | A9, F3, G7, G2 |
-| `fullscreen-with-bar` | bar unpinned, keyboardhook 2 | B4, E5, B5, A13 |
-| `fullscreen-no-bar` | fullscreen, no bar, keyboardhook 0 | E4, B6 |
+| `windowed-desktop` | 1600×900 window, `--allow=clipboard,drives,microphone`, printer and drives `*;C:\;/tmp;/no/such/folder` asked for, odd lines, clipboard debug log | A1, H5, B2, B7, B9, D1, E1–E3, E6, F1, F2, F4–F6, A10, I1, I2, G1, D2, D6–D8, G6, G5, A14 |
+| `test-server-window` | *test server*; as `windowed-desktop`, without the clipboard log | B8, B10, H2, G8 |
+| `fixed-size-utf8-file` | *test server*; UTF-8 file, its address unreachable and `/v:` the host, fixed 1280×720 with smart sizing | A4, H1, B1 |
+| `untrusted-file` | every redirection asked for, none allowed, audio off | A9, F3 |
+| `untrusted-audio` | *test server*; the same | G7, G2 |
+| `fullscreen-with-bar` | *test server*; bar unpinned, keyboardhook 2 | B4, B5, A13 |
+| `fullscreen-no-bar` | *test server*; fullscreen, no bar, keyboardhook 0 | E4, B6 |
 | `multi-monitor` | the chosen monitors | C2, C5, C6 |
-| `software-decoding` | software decoding, `--audio-latency=400`, printers allowed, `--title`, `--stats` | A23, D3, J1, G3 |
+| `software-decoding` | software decoding, `--audio-latency=400`, printers allowed, `--stats` | D3, J1, G3 |
 | `cpu-drawing` | shm renderer, FreeRDP's audio backend, `--tcp-only` | H8, D4, G4 |
 | `auto-reconnect` | clipboard and drives allowed, `--test-drop=tcp:45` | A15, A24 |
-| `remember-credentials` | `/prompt`, the file names `someone-else`, the runner sends none | A3, A25 |
-| `public-computer` | `/public`, the runner sends none | A5, A27 |
+| `remember-credentials` | *test server*; `/prompt`, the file names `someone-else`; the runner types an account and `y` to remember it | A3, A25 |
+| `public-computer` | *test server*; `/public`; the runner says `y` to the certificate question and types an account | A5, A27 |
 | `remoteapp-notepad` | `--app=notepad` (terminal: a RemoteApp session has no test panel) | K10, K11, K2–K8, K1 |
 | `cameras-usb-location` | `camerastoredirect:s:*`, `usbdevicestoredirect:s:*`, `--allow=cameras,usb`, `--location=48.8584,2.2945,35` | L1, L2, L4 |
+| `classic-drawing` | the graphics pipeline off | D9 |
 
 A case joins a session only if its checks hold in that setup. When a log check depends on the setup, it is worded for the shared one (I1 and I2 share one drive line).
 
-**Automatic cases** (`auto = true`, 44 of the 121) are those the log decides alone: a sign-in, a log line, a backend that must or mustn't load, a skipped drive. The runner asks no verdict for them. It waits until the session signs in (its own `signed in to the remote computer` line, which shows whatever FreeRDP's log levels are) and the case's required lines appear, or the session ends, or 2 minutes pass, then judges from the checks. When the case is the group's last, it closes the session itself. They aren't in the group guide.
+**Automatic cases** (`auto = true`, 45 of the 121) are those the log decides alone: a sign-in, a log line, a backend that must or mustn't load, a skipped drive. The runner asks no verdict for them. It waits until the session signs in (its own `signed in to the remote computer` line, which shows whatever FreeRDP's log levels are) and the case's required lines appear, or the session ends, or 2 minutes pass, then judges from the checks. When the case is the group's last, it closes the session itself. They aren't in the group guide.
 
 **Quiet console:** the session's output goes only to the log. The certificate question, its details, and the sign-in prompts write to the terminal directly, so they still show. When a session ends unexpectedly, the runner prints how it ended (exit code or signal) and its last non-INFO log lines.
 
@@ -127,9 +138,9 @@ You can stop and resume (`run.sh --resume`), or run chosen cases again (`run.sh 
 |---|---|---|---|---|---|
 | A1 basic | host only, windowed `/w:1600 /h:900` | Answer `a` at the certificate prompt | Desktop shows, title is "host - Remote Desktop Connection", no bar (windowed) | `rendering with EGL/GLES`, `graphics: GPU pipeline` | gpu |
 | A2 wrong password | runner sends a wrong password first | Type the right one at the retry prompt | A second prompt appears, then the session connects; three bad tries end with a clear message | `logon` error line, then connect | |
-| A3 `/prompt` | session `remember-credentials` | Type the credentials | It asks even though the file has a username | | |
+| A3 `/prompt` | session `remember-credentials` (test server) | | It asks even though the file has a username | `Username for the remote computer [someone-else]`, `Password:`, `signed in` (auto) | |
 | A4 `/v:` override | session `fixed-size-utf8-file`: the file's address unreachable, `/v:<host>` | | Connects to the `/v:` host | `connecting to <host>` | |
-| A5 `/public` | session `public-computer` | Answer the certificate prompt | No "always" option; nothing is saved to the known-hosts store | | |
+| A5 `/public` | session `public-computer` (test server) | | No "always" option; nothing is saved to the known-hosts store | `Connect anyway? [y]es, [N]o:`, never `[a]lways` (auto) | |
 | A6 `/admin` | `/admin` | | Connects to the console session, or the server refuses clearly | | |
 | A7 restricted admin / Remote Guard | `/restrictedAdmin`, then `/remoteGuard` | | Connects, or fails with the server's reason (host policy); no crash | | |
 | A8 untrusted file | adds `drivestoredirect:s:*`, `redirectprinters:i:1` | | The trust summary lists them; "redirections from this file are off"; none reaches the server | `Requests access to:` | |
@@ -140,16 +151,16 @@ You can stop and resume (`run.sh --resume`), or run chosen cases again (`run.sh 
 | A15 auto-reconnect | session `auto-reconnect`: `--test-drop=tcp:45` (shuts the TCP socket 45 s in; honoured only under the runner) | Type in Notepad, wait | "Reconnecting… Attempt 1 of 20" over the desktop, then the session is back with no prompt, Notepad intact | `test: cut 1 TCP socket`, `reconnecting: attempt 1 of 20`, `reconnected` | |
 | A16 reconnect after UDP breaks | `--test-drop=udp:20` | | The UDP tunnel's socket is cut; the session comes back | `tunnel ready`, `test: cut 1 UDP socket`, `reconnected` (auto) | UDP to the host |
 | A17 reconnect off | `autoreconnection enabled:i:0`, `--test-drop=tcp:15` | | The session ends with an error, no retry | `Connection failed`; never `reconnecting:`; exit ≠ 0 (auto) | |
-| A18 consent: no | `drivestoredirect:s:*`, no `--connect-untrusted` | Enter, then `n` in the terminal | Doesn't connect; says the file wasn't accepted | `not connecting: the file wasn't accepted`; never `signed in`; exit ≠ 0 (auto) | |
-| A19 consent: allow one | clipboard and drives asked for, no `--connect-untrusted` | `1`, then `y`, then Enter (no) at "Don't ask again" | Connects with the clipboard only | `allowed from this file: [Clipboard]`, `signed in` (auto) | |
+| A18 consent: no | `drivestoredirect:s:*`, no `--connect-untrusted` (test server; the runner answers Enter, then `n`) | | Doesn't connect; says the file wasn't accepted | `not connecting: the file wasn't accepted`; never `signed in`; exit ≠ 0 (auto) | |
+| A19 consent: allow one | clipboard and drives asked for, no `--connect-untrusted` (test server; the runner answers `1`, `y`, then no at "Don't ask again") | | Connects with the clipboard only | `allowed from this file: [Clipboard]`, `signed in` (auto) | |
 | A20 `--check` | `redirectclipboard:i:1`, `drivestoredirect:s:*`; `--check --allow=clipboard --set=audiomode:i:2` | | Prints the summary and exits without connecting | `Requests access to: Clipboard`, `Untrusted: allowed with --allow: Clipboard.`, `Set: audiomode:i:2`, no `signed in` (auto) |
 | A21 `--set` | `--set="autoreconnection enabled:i:0"`, `--test-drop=tcp:15` | | As A17: the session ends with an error, no retry | `Connection failed`, no `reconnecting: attempt`, exit nonzero (auto) |
 | A22 `--version` | no connection | | Prints both versions | `rustytsc-session 0.`, `(FreeRDP 3.` (auto) |
-| A23 `--title`, `--stats` | session `software-decoding`: `--title="rustytsc live test" --stats --debug=stats` | Look without pressing anything | The title reads "rustytsc live test"; the overlay is already open | `stats: ` |
+| A23 `--title`, `--stats` | `--title="rustytsc live test" --stats --debug=stats` (test server) | Look without pressing anything | The title reads "rustytsc live test"; the overlay is already open | `stats: ` |
 | A24 channels after a reconnect | session `auto-reconnect`, after A15 | Play sound before the cut; afterwards listen (reload the page if silent), copy both ways, open This PC | Sound plays again; clipboard both ways; the home drive is listed | `test: cut 1 TCP socket`, `reconnected` |
-| A25 remember credentials | session `remember-credentials` | Type them, answer `y` to remember (and give the keyring a password if it asks) | Connects; the credentials are saved | `signed in`, `keyring: saved the credentials for the remote computer` (auto) |
+| A25 remember credentials | session `remember-credentials` (test server) | Give the keyring a password if it asks (only the first time) | Connects; the credentials are saved | `signed in`, `keyring: saved the credentials for the remote computer` (auto) |
 | A26 saved credentials | the runner sends none | Nothing (after A25) | Connects without asking | `with the saved credentials`, `signed in` (auto) |
-| A27 `/public` | session `public-computer`, after A5 | Type them | Asks although they're saved; doesn't offer to remember | `keyring: not used (/public)`, `signed in`; never `with the saved credentials` or `keyring: saved` (auto) |
+| A27 `/public` | session `public-computer`, after A5 (test server) | | Asks although they're saved; doesn't offer to remember | `keyring: not used (/public)`, `signed in`; never `with the saved credentials` or `keyring: saved` (auto) |
 | A29 locked keyring | the runner sends none; lock the keyring first (`busctl --user call org.freedesktop.secrets /org/freedesktop/secrets org.freedesktop.Secret.Service Lock ao 1 /org/freedesktop/secrets/aliases/default`; WSL locks it whenever Linux restarts) | Give the keyring its password when it asks (after A25) | The keyring asks to be unlocked, then it connects with the saved credentials, without asking for them | `with the saved credentials`, `signed in` (auto) |
 | A28 `--forget` | `--forget` with the file | | Says the saved credentials were removed | `Removed the saved credentials for the remote computer` (auto) |
 
@@ -308,7 +319,7 @@ The session's own options and FreeRDP settings with no `.rdp` key are `rustytsc 
 | S2 untrusted file | the same, plus a SOCKS proxy to 127.0.0.1:9 and TLS and NLA off | | Connects directly; the renderer applies, the debug logging doesn't | `signed in`; never `rendering with EGL/GLES` or `stats: ` (auto) | |
 
 ## Procedure for Claude ("full live test")
-1. Check usage. A full run is long: 121 cases in 61 groups, more than an hour of your time (G5 alone is 10 minutes). Offer a subset (`--area`, `--only`) if the run won't fit.
+1. Check usage. A full run is long: 121 cases in 66 groups, more than an hour of your time (G5 alone is 10 minutes). Offer a subset (`--area`, `--only`) if the run won't fit.
 2. Build:
    - `scripts/cargo.sh build -p rustytsc-session -p rustytsc` (the launcher, for the U cases) and `--release -p rustytsc-session` (D5);
    - the system build if it applies (`CARGO_TARGET_DIR=~/.cache/rustytsc/target-system scripts/cargo.sh build -p rustytsc-session --features system`, for H4);
@@ -324,6 +335,7 @@ The session's own options and FreeRDP settings with no `.rdp` key are `rustytsc 
    - check the sanitised files hold no host or account (`grep` for what the logs show), then commit and push them;
    - update `docs/STATUS.md` ("Live test <date and time>");
    - offer issues for the failures.
-5. Interrupted: `bash tests/live/run.sh --resume` continues with the verdicts so far (it asks for the host and credentials again).
+5. Without the remote computer: `--only` with the test-server cases runs them alone (no host or account asked).
+6. Interrupted: `bash tests/live/run.sh --resume` continues with the verdicts so far (it asks for the host and credentials again).
 
 New features add their cases to `tests/live/cases.toml`, the catalogue above and [LIVE-TEST-GROUPS.md](LIVE-TEST-GROUPS.md), in the same change: into a shared session when its setup fits (a line per case that needs you, its id and title; the `livetest` tests check the guide against the catalogue).
