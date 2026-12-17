@@ -499,14 +499,16 @@ mod tests {
             assert!(line.contains(&format!("`{}`", u.id)), "group {} should be {:?}, the guide has {line:?}", n + 1, u.id);
             let end = guide[at..].find("\n## ").map_or(guide.len(), |e| at + e);
             let section = &guide[at..end];
-            // Every group lists its cases that need you, and not the automatic ones, which
-            // ask nothing of you.
+            // Every group lists its cases that need you, by their titles, and not the
+            // automatic ones, which ask nothing of you.
             for case in &u.cases {
                 let listed = section.contains(&format!("**{}**", case.id));
                 if case.auto {
                     assert!(!listed, "group {} ({}) lists automatic case {}", n + 1, u.id, case.id);
                 } else {
                     assert!(listed, "group {} ({}) doesn't list case {}", n + 1, u.id, case.id);
+                    let line = format!("**{}** {}", case.id, case.title);
+                    assert!(section.contains(&line), "group {} ({}): {} should read {line:?}", n + 1, u.id, case.id);
                 }
             }
             if !u.shared && u.cases[0].auto {

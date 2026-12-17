@@ -317,7 +317,7 @@ The session's own options and FreeRDP settings with no `.rdp` key are `rustytsc 
 
    `wsl -d Ubuntu-24.04 --cd /mnt/d/Code/mstsc-linux -- bash tests/live/run.sh`
 
-   Tell the user to switch to it and to follow [LIVE-TEST-GROUPS.md](LIVE-TEST-GROUPS.md) (one connection per group; press Enter in the runner after each case but the group's last). It asks there for the host, gateway, account, password and monitors (only those the chosen cases need); never ask for or handle these in chat.
+   Tell the user to switch to it and to follow [LIVE-TEST-GROUPS.md](LIVE-TEST-GROUPS.md) (the run order and what to have ready; the runner shows each case's steps). It asks there for the host, gateway, account, password and monitors (only those the chosen cases need); never ask for or handle these in chat.
 4. When the user says it's finished:
    - read `docs/live-results/<stamp>.md` (sanitised) and, for failures, `local/livetest/logs/<id>.log` (the case's part of the log) or `logs/session-<group>.log` (the whole connection);
    - summarise passes, failures and skips with their reasons;
@@ -326,4 +326,4 @@ The session's own options and FreeRDP settings with no `.rdp` key are `rustytsc 
    - offer issues for the failures.
 5. Interrupted: `bash tests/live/run.sh --resume` continues with the verdicts so far (it asks for the host and credentials again).
 
-New features add their cases to `tests/live/cases.toml`, the catalogue above and [LIVE-TEST-GROUPS.md](LIVE-TEST-GROUPS.md), in the same change: into a shared session when its setup fits (the `livetest` tests check the guide against the catalogue).
+New features add their cases to `tests/live/cases.toml`, the catalogue above and [LIVE-TEST-GROUPS.md](LIVE-TEST-GROUPS.md), in the same change: into a shared session when its setup fits (a line per case that needs you, its id and title; the `livetest` tests check the guide against the catalogue).
