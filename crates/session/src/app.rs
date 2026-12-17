@@ -9,7 +9,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use freerdp::{DisconnectReason, InputEvent, MouseButton, Rect, SessionHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay_client_toolkit::reexports::calloop::LoopHandle;
@@ -600,7 +600,7 @@ impl App {
         // The GPU copy of the desktop is shared by every window: update it once.
         if let Some(g) = self.gpu.as_mut() {
             let desk = self.shared.desktop();
-            let started = std::time::Instant::now();
+            let started = Instant::now();
             let uploaded = g.upload(&desk, &fresh);
             self.shared.times.upload.add(started.elapsed());
             if let Err(e) = uploaded {
@@ -806,7 +806,7 @@ impl App {
                 }
                 let surface = win.window.wl_surface();
                 surface.frame(qh, surface.clone());
-                let started = std::time::Instant::now();
+                let started = Instant::now();
                 let drawn = g.draw(t, win.view.unwrap_or(full), out);
                 shared.times.swap.add(started.elapsed());
                 match drawn {

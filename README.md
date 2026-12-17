@@ -66,6 +66,7 @@ Everything here was tested live against a Windows 11 host on WSLg, unless it say
 
 ### Rendering
 - **GPU presentation** through EGL/GLES, with one context shared by every window. There is a CPU (shm) fallback.
+- **Classic drawing at full speed:** with the graphics pipeline off and the connection speed on auto-detect, rustytsc reports a LAN to the server. A server that doesn't measure the link at sign-in otherwise assumes a slow one and sends a few updates a second, in bursts. A speed you choose is kept.
 - **Graphics pipeline on the GPU** (MS-RDPEGFX):
   - surfaces, the cache, fills and copies are GPU textures and blits;
   - Planar, ClearCodec, RemoteFX and Progressive are decoded on the CPU;

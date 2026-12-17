@@ -637,6 +637,9 @@ fn build_settings(opts: &cli::Options, file: Option<&RdpFile>, cfg: &RdpConfig, 
     }
     s.set_u32(U::FreeRDP_DesktopWidth, width)?;
     s.set_u32(U::FreeRDP_DesktopHeight, height)?;
+    if s.classic_on_lan()? {
+        eprintln!("connection speed: LAN, since auto-detect makes the server send few updates without the graphics pipeline");
+    }
     Ok(s)
 }
 
