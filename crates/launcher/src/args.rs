@@ -79,6 +79,8 @@ the desktop keyring, else its password):
   --import=PATH            add .rdp files, folders of them, or another .rtd directory
                            (repeatable; creates the directory if there is none yet)
   --into=Group/Sub         the group --import adds to (else the top)
+  --allow=clipboard,...    with --import: allow these redirections the files ask for
+                           (the others are asked on the terminal, else refused)
   --directory-password     set, change or remove the directory's password
   --manager                open the connection manager (the directory as a tree)
 

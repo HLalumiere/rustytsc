@@ -57,7 +57,14 @@ fn main() -> ExitCode {
             let cwd = std::env::current_dir().ok();
             let a = args::Args { action: Action::Import { paths, into }, ..a }.resolve(cwd.as_deref());
             let Action::Import { paths, into } = a.action else { unreachable!() };
-            return dircli::import(&paths, into.as_deref());
+            let allow = match dircli::allowed(&a.pass) {
+                Ok(allow) => allow,
+                Err(e) => {
+                    eprintln!("rustytsc: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            return dircli::import(&paths, into.as_deref(), &allow);
         }
         Action::DirectoryPassword => return dircli::set_password(),
         _ => {}
