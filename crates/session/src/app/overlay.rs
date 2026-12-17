@@ -117,6 +117,23 @@ impl Drop for Overlay {
     }
 }
 
+/// The fastest link the server's measurement can be believed for, in kbit/s (100
+/// Gbit/s).
+const MAX_LINK_KBPS: u32 = 100_000_000;
+
+/// The link speed the server measured, for the statistics ("" if none). The server times
+/// a burst of test data from the milliseconds the client reports (FreeRDP's whole ones):
+/// on a fast link the burst fits in one, 0 ms goes back, and the server's figure is the
+/// burst divided by about nothing (2 100 654 Mbit/s seen live). Past any real link, it
+/// says so instead.
+fn link(kbps: u32) -> String {
+    match kbps {
+        0 => String::new(),
+        k if k > MAX_LINK_KBPS => ", link too fast to measure".into(),
+        k => format!(", link {}", bitrate(f64::from(k) * 1e3)),
+    }
+}
+
 /// "12.3 Mbit/s", "850 kbit/s".
 /// The audio line: format, buffer fill against its target, drift correction, underruns.
 fn audio_line(a: &audio::Stats) -> String {
@@ -270,7 +287,7 @@ impl App {
         };
         let per_update = if r.bytes_per_command > 0.0 { format!(", {} per update", size(r.bytes_per_command)) } else { String::new() };
         let rtt = if net.rtt_ms > 0 { format!("{} ms", net.rtt_ms) } else { "not measured".into() };
-        let bw = if net.bandwidth_kbps > 0 { format!(", link {}", bitrate(f64::from(net.bandwidth_kbps) * 1e3)) } else { String::new() };
+        let bw = link(net.bandwidth_kbps);
         Some(vec![
             format!("Renderer   {renderer}"),
             format!("Codec      {codec}"),
@@ -357,6 +374,15 @@ mod tests {
         assert!((r.bytes_per_command - 500.0).abs() < 1e-9);
         s.push(at(t0, 11, 300 + 100));
         assert!((s.rates().updates - (400.0 - 180.0) / 5.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn link_speeds() {
+        assert_eq!(link(0), "");
+        assert_eq!(link(95_000), ", link 95.0 Mbit/s");
+        assert_eq!(link(MAX_LINK_KBPS), ", link 100000.0 Mbit/s");
+        // Seen live: the measurement fit in one millisecond.
+        assert_eq!(link(2_100_654_100), ", link too fast to measure");
     }
 
     #[test]
