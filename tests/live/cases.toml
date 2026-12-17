@@ -1361,3 +1361,19 @@ steps = "The runner imports this case's file (windowed, several monitors) into t
 pass = "A windowed multi-monitor connection shows in one window like the manager's, one remote monitor at a time; Next and Previous Monitor (menu and keys) switch it, the title says which, and the pointer lands right on each; Statistics shows the session's panel over the picture and its check follows Ctrl+Alt+F12; full screen covers all the monitors as before and leaving it comes back to the window, the statistics kept both ways; the monitor shown takes the window's or tab's size, sharp, and full screen gives each its own monitor's size back; in a tab, the tab bar's buttons switch the monitor and the tab's title says which; smart sizing gives the monitors their own sizes back."
 require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: connected", "multi-monitor across"]
 
+[[case]]
+id = "U17"
+area = "launcher"
+title = "The clipboard in a tab and a window like the manager's"
+group = "tab-clipboard"
+requires = ["launcher"]
+launcher = true
+no_connect = true
+rdp = { "redirectclipboard" = "i:1" }
+before = ["--import={file}"]
+args = ["--manager", "--allow=clipboard", "--debug=clip"]
+env = { XDG_DATA_HOME = "local/livetest/directory-data" }
+steps = "The runner imports this case's file into the throwaway directory and starts rustytsc --manager. Double-click U17 (answer the certificate and credentials dialogs if they come): its tab opens. Locally, copy a line of text (wl-copy 'from here' in a terminal, or a Windows app's text on WSLg). In the tab, open Notepad on the remote and press Ctrl+V: the line appears. Type another line there, select it and press Ctrl+C; paste it locally (wl-paste in a terminal, or Ctrl+V in a local app): the remote line comes. Click the manager's search field and press Ctrl+V: the remote line too; clear the field. Copy a part of a picture on the remote (Paint) and paste it in a local app that takes images, if you have one: the picture comes. Move to its own window (the tab bar's first button): copy locally and paste remotely, then copy remotely and paste locally: both work there too. Ctrl+Alt+Enter (the session's own full screen): copy a remote line, Ctrl+Alt+Enter back to the window, paste it locally: it comes. Close the window, then the manager."
+pass = "Text copied locally pastes on the remote, and text copied on the remote pastes locally and in the manager's own fields, in a tab and in a window like the manager's, and still after full screen; a picture goes from the remote to a local app, if tried."
+require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: connected", "clipboard: server pastes format", "clipboard: local paste asks for"]
+

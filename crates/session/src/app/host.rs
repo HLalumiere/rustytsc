@@ -419,6 +419,8 @@ impl App {
         if stats {
             self.toggle_overlay();
         }
+        // The app's clipboard counts from now on.
+        self.offer_local();
     }
 
     /// Move from the tab into a window of our own (it maps on its first configure and
@@ -449,11 +451,14 @@ impl App {
     }
 
     fn host_message(&mut self, m: ToSession) {
-        if crate::flags::debug("host") && !matches!(m, ToSession::Pointer { .. } | ToSession::Release { .. }) {
+        if crate::flags::debug("host") && !matches!(m, ToSession::Pointer { .. } | ToSession::Release { .. } | ToSession::ClipData { .. }) {
             eprintln!("host: {m:?}");
         }
         // In its own window: the tab's input and size no longer apply.
-        if self.hosted.as_ref().is_some_and(|h| h.detached) && !matches!(m, ToSession::Attach | ToSession::Disconnect | ToSession::Release { .. }) {
+        // The clipboard still goes through the app (a paste there of a remote copy).
+        if self.hosted.as_ref().is_some_and(|h| h.detached)
+            && !matches!(m, ToSession::Attach | ToSession::Disconnect | ToSession::Release { .. } | ToSession::ClipOffer { .. } | ToSession::ClipRequest { .. } | ToSession::ClipData { .. } | ToSession::ClipFailed { .. })
+        {
             return;
         }
         match m {
@@ -521,8 +526,7 @@ impl App {
             ToSession::Detach(hostproto::Detach::Window) => self.host_detach_to_window(false),
             ToSession::Detach(hostproto::Detach::Fullscreen { .. }) => self.host_detach_to_window(true),
             ToSession::Attach => self.host_attach(),
-            // Later steps of P5 and P6: clipboard, touch and pen, relative mouse,
-            // detaching, smart sizing and statistics in a tab.
+            m @ (ToSession::ClipOffer { .. } | ToSession::ClipRequest { .. } | ToSession::ClipData { .. } | ToSession::ClipFailed { .. }) => self.clip_from_app(m),
             ToSession::Stats(on) => {
                 if on != self.overlay.is_some() {
                     self.toggle_overlay();
@@ -672,7 +676,7 @@ impl App {
     }
 
     /// Send `m` to the app, if there is one.
-    fn host_send(&self, m: ToApp) {
+    pub(super) fn host_send(&self, m: ToApp) {
         if let Some(h) = self.hosted.as_ref() {
             if let Err(e) = h.chan.send(&m) {
                 eprintln!("host: {e}");

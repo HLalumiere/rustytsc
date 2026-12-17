@@ -1,0 +1,221 @@
+//! The clipboard for the sessions the app shows (in tabs and its windows). They have no
+//! keyboard focus, so no Wayland clipboard of their own: the app's stands in for it.
+//!
+//! * A local copy: every session is told what the clipboard offers
+//!   ([`ToSession::ClipOffer`]); when its server pastes, it asks us for the data
+//!   ([`ToApp::ClipRequest`](hostproto::ToApp::ClipRequest)), read here.
+//! * A remote copy: the session's offer becomes the clipboard's content, a
+//!   [`RemoteClip`] that asks that session for the data when something pastes. Other
+//!   sessions are offered it too (without [`OWNER_MIME`], so they take it), and read it
+//!   through us like any local copy.
+
+use std::cell::{Cell, RefCell};
+use std::future::Future;
+use std::pin::Pin;
+use std::time::Duration;
+
+use gtk::prelude::*;
+use gtk::subclass::prelude::*;
+use gtk::{gdk, gio, glib};
+use hostproto::{ToSession, CLIP_CHUNK, OWNER_MIME};
+
+use crate::viewport::{Viewport, WeakViewport};
+
+/// How long the clipboard's owner gets to give data a session asked for.
+const READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a session gets to give its remote data for a paste.
+const PASTE_TIMEOUT: Duration = Duration::from_secs(10);
+/// The most clipboard data taken either way (as the session's own limit).
+pub const MAX_DATA: usize = 64 << 20;
+
+thread_local! {
+    /// The viewports alive, told of every local copy.
+    static VIEWPORTS: RefCell<Vec<WeakViewport>> = const { RefCell::new(Vec::new()) };
+    /// The clipboard's changes are watched.
+    static WATCHING: Cell<bool> = const { Cell::new(false) };
+}
+
+fn clipboard() -> Option<gdk::Clipboard> {
+    gdk::Display::default().map(|d| d.clipboard())
+}
+
+/// Tell `v`'s session of local copies from now on (and watch the clipboard, once).
+pub fn watch(v: &Viewport) {
+    VIEWPORTS.with(|vs| vs.borrow_mut().push(v.downgrade()));
+    if WATCHING.with(|w| w.replace(true)) {
+        return;
+    }
+    if let Some(c) = clipboard() {
+        c.connect_changed(|_| offer_all());
+    }
+}
+
+/// What the clipboard offers, for `v`'s session: a remote copy of another session's
+/// loses [`OWNER_MIME`] (so it is taken); `v`'s own keeps it (so it isn't offered back).
+fn offer_for(c: &gdk::Clipboard, v: &Viewport) -> Vec<String> {
+    let owner = c.content().and_then(|p| p.downcast::<RemoteClip>().ok()).and_then(|r| r.imp().owner.borrow().as_ref().and_then(WeakViewport::upgrade));
+    let mimes = c.formats().mime_types().into_iter().map(|m| m.to_string());
+    match owner {
+        Some(o) if !o.same(v) => mimes.filter(|m| m != OWNER_MIME).collect(),
+        _ => mimes.collect(),
+    }
+}
+
+/// Tell `v`'s session what the clipboard offers now.
+pub fn offer_to(v: &Viewport) {
+    if let Some(c) = clipboard() {
+        v.send(&ToSession::ClipOffer { mimes: offer_for(&c, v) });
+    }
+}
+
+/// The clipboard changed: tell every session.
+fn offer_all() {
+    let live: Vec<Viewport> = VIEWPORTS.with(|vs| {
+        let mut vs = vs.borrow_mut();
+        vs.retain(|w| w.upgrade().is_some_and(|v| !v.is_closed()));
+        vs.iter().filter_map(WeakViewport::upgrade).collect()
+    });
+    for v in &live {
+        offer_to(v);
+    }
+}
+
+/// Something was copied in `v`'s session (`mimes` empty: its clipboard emptied).
+pub fn remote_offer(v: &Viewport, mimes: Vec<String>) {
+    let Some(c) = clipboard() else { return };
+    if mimes.is_empty() {
+        // Let go of it, if it is still that session's.
+        let ours = c.content().and_then(|p| p.downcast::<RemoteClip>().ok()).is_some_and(|r| r.imp().owner.borrow().as_ref().and_then(WeakViewport::upgrade).is_some_and(|o| o.same(v)));
+        if ours {
+            if let Err(e) = c.set_content(None::<&gdk::ContentProvider>) {
+                eprintln!("clipboard: {e}");
+            }
+        }
+        return;
+    }
+    let provider = RemoteClip::new(v, mimes);
+    if let Err(e) = c.set_content(Some(provider.upcast_ref::<gdk::ContentProvider>())) {
+        eprintln!("clipboard: {e}");
+    }
+}
+
+/// `v`'s server pastes: read the clipboard as `mime` and send it (or say it failed).
+pub fn read_for(v: &Viewport, mime: String) {
+    let Some(c) = clipboard() else {
+        v.send(&ToSession::ClipFailed { mime });
+        return;
+    };
+    let v = v.downgrade();
+    glib::MainContext::default().spawn_local(async move {
+        let data = glib::future_with_timeout(READ_TIMEOUT, read_all(&c, &mime)).await.ok().flatten();
+        let Some(v) = v.upgrade() else { return };
+        match data {
+            Some(d) => send_chunks(&d, |data, more| v.send(&ToSession::ClipData { mime: mime.clone(), data, more })),
+            None => v.send(&ToSession::ClipFailed { mime }),
+        }
+    });
+}
+
+/// `data` in chunks of at most [`CLIP_CHUNK`] (one empty chunk if there is none), each
+/// with whether more follow.
+pub fn send_chunks(data: &[u8], mut send: impl FnMut(Vec<u8>, bool)) {
+    if data.is_empty() {
+        return send(Vec::new(), false);
+    }
+    let mut chunks = data.chunks(CLIP_CHUNK).peekable();
+    while let Some(c) = chunks.next() {
+        send(c.to_vec(), chunks.peek().is_some());
+    }
+}
+
+/// All of the clipboard as `mime`, up to [`MAX_DATA`].
+async fn read_all(c: &gdk::Clipboard, mime: &str) -> Option<Vec<u8>> {
+    let (stream, _) = c.read_future(&[mime], glib::Priority::DEFAULT).await.ok()?;
+    let mut out = Vec::new();
+    loop {
+        let b = stream.read_bytes_future(64 * 1024, glib::Priority::DEFAULT).await.ok()?;
+        if b.is_empty() {
+            break;
+        }
+        if out.len() + b.len() > MAX_DATA {
+            return None;
+        }
+        out.extend_from_slice(&b);
+    }
+    Some(out)
+}
+
+mod imp {
+    use super::*;
+
+    /// What a session's remote clipboard offers, and the session to ask for it.
+    #[derive(Default)]
+    pub struct RemoteClip {
+        pub owner: RefCell<Option<WeakViewport>>,
+        pub mimes: RefCell<Vec<String>>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for RemoteClip {
+        const NAME: &'static str = "RustytscRemoteClip";
+        type Type = super::RemoteClip;
+        type ParentType = gdk::ContentProvider;
+    }
+
+    impl ObjectImpl for RemoteClip {}
+
+    impl ContentProviderImpl for RemoteClip {
+        fn formats(&self) -> gdk::ContentFormats {
+            let mimes = self.mimes.borrow();
+            gdk::ContentFormats::new(&mimes.iter().map(String::as_str).collect::<Vec<_>>())
+        }
+
+        /// Something pastes: ask the session, then write what it gives.
+        fn write_mime_type_future(&self, mime_type: &str, stream: &gio::OutputStream, io_priority: glib::Priority) -> Pin<Box<dyn Future<Output = Result<(), glib::Error>> + 'static>> {
+            let owner = self.owner.borrow().clone();
+            let mime = mime_type.to_string();
+            let stream = stream.clone();
+            Box::pin(async move {
+                let failed = || glib::Error::new(gio::IOErrorEnum::Failed, "the remote clipboard didn't give it");
+                let v = owner.and_then(|o| o.upgrade()).ok_or_else(failed)?;
+                let rx = v.request_clip(&mime);
+                let Ok(Ok(Some(data))) = glib::future_with_timeout(PASTE_TIMEOUT, rx.recv()).await else { return Err(failed()) };
+                stream.write_all_future(data, io_priority).await.map_err(|(_, e)| e)?;
+                stream.close_future(io_priority).await
+            })
+        }
+    }
+}
+
+glib::wrapper! {
+    /// The clipboard's content while it holds a session's remote copy.
+    pub struct RemoteClip(ObjectSubclass<imp::RemoteClip>) @extends gdk::ContentProvider;
+}
+
+impl RemoteClip {
+    fn new(v: &Viewport, mimes: Vec<String>) -> Self {
+        let r: Self = glib::Object::new();
+        r.imp().owner.replace(Some(v.downgrade()));
+        r.imp().mimes.replace(mimes);
+        r
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chunks_of(n: usize) -> Vec<(usize, bool)> {
+        let mut out = Vec::new();
+        send_chunks(&vec![0u8; n], |d, more| out.push((d.len(), more)));
+        out
+    }
+
+    #[test]
+    fn data_goes_in_chunks() {
+        assert_eq!(chunks_of(0), [(0, false)]);
+        assert_eq!(chunks_of(5), [(5, false)]);
+        assert_eq!(chunks_of(CLIP_CHUNK), [(CLIP_CHUNK, false)]);
+        assert_eq!(chunks_of(CLIP_CHUNK * 2 + 1), [(CLIP_CHUNK, true), (CLIP_CHUNK, true), (1, false)]);
+    }
+}

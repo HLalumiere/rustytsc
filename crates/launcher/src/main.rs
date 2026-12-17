@@ -7,6 +7,7 @@
 
 mod app;
 mod appearance;
+mod clipboard;
 mod args;
 mod devices;
 mod dircli;

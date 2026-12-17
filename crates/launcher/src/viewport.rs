@@ -11,7 +11,7 @@
 use std::cell::{Cell, RefCell};
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::net::UnixStream;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use glow::HasContext;
 use gtk::prelude::*;
@@ -108,6 +108,13 @@ struct Buf {
     stride: usize,
 }
 
+/// A paste of the remote clipboard waiting for the session's data.
+struct ClipWait {
+    mime: String,
+    data: Vec<u8>,
+    done: async_channel::Sender<Option<Vec<u8>>>,
+}
+
 struct Inner {
     area: gtk::GLArea,
     chan: RefCell<Channel>,
@@ -149,12 +156,24 @@ struct Inner {
     on_monitor: RefCell<Option<MonitorFn>>,
     scaling: Cell<Scaling>,
     on_scaling: RefCell<Option<ScalingFn>>,
+    /// Pastes of the remote clipboard waiting for the session's data, oldest first.
+    clip_waits: RefCell<Vec<ClipWait>>,
 }
 
 /// A hosted session's picture and input.
 #[derive(Clone)]
 pub struct Viewport {
     inner: Rc<Inner>,
+}
+
+/// A viewport that may be gone.
+#[derive(Clone)]
+pub struct WeakViewport(Weak<Inner>);
+
+impl WeakViewport {
+    pub fn upgrade(&self) -> Option<Viewport> {
+        self.0.upgrade().map(|inner| Viewport { inner })
+    }
 }
 
 impl Viewport {
@@ -200,6 +219,7 @@ impl Viewport {
             on_monitor: RefCell::new(None),
             scaling: Cell::new(Scaling::Resize),
             on_scaling: RefCell::new(None),
+            clip_waits: RefCell::new(Vec::new()),
         });
         let v = Viewport { inner };
         if std::env::var_os("RUSTYTSC_TAB_STATS").is_some_and(|s| s == "1") {
@@ -224,6 +244,7 @@ impl Viewport {
         }
         v.connect_gl();
         v.connect_input();
+        crate::clipboard::watch(&v);
         // Messages from the session, read as they come.
         let weak = Rc::downgrade(&v.inner);
         glib::unix_fd_add_local(fd, glib::IOCondition::IN | glib::IOCondition::HUP | glib::IOCondition::ERR, move |_, _| {
@@ -366,7 +387,50 @@ impl Viewport {
         self.send(&ToSession::SendKeys(hostproto::Keys::CtrlAltDel));
     }
 
-    fn send(&self, m: &ToSession) {
+    pub fn downgrade(&self) -> WeakViewport {
+        WeakViewport(Rc::downgrade(&self.inner))
+    }
+
+    /// The same viewport.
+    pub fn same(&self, other: &Viewport) -> bool {
+        Rc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    /// Its session has ended.
+    pub fn is_closed(&self) -> bool {
+        self.inner.closed.get()
+    }
+
+    /// Ask the session for its remote clipboard as `mime`: the data comes on the channel
+    /// (`None`, or the channel closed: it failed).
+    pub fn request_clip(&self, mime: &str) -> async_channel::Receiver<Option<Vec<u8>>> {
+        let (done, rx) = async_channel::bounded(1);
+        if !self.is_closed() {
+            self.inner.clip_waits.borrow_mut().push(ClipWait { mime: mime.to_string(), data: Vec::new(), done });
+            self.send(&ToSession::ClipRequest { mime: mime.to_string() });
+        }
+        rx
+    }
+
+    /// Remote clipboard data for the oldest paste waiting for `mime` (`None`: failed).
+    fn clip_data(&self, mime: &str, data: Option<Vec<u8>>, more: bool) {
+        let mut waits = self.inner.clip_waits.borrow_mut();
+        let Some(i) = waits.iter().position(|w| w.mime == mime) else { return };
+        let ok = data.is_some_and(|d| {
+            let w = &mut waits[i];
+            w.data.len() + d.len() <= crate::clipboard::MAX_DATA && {
+                w.data.extend_from_slice(&d);
+                true
+            }
+        });
+        if ok && more {
+            return;
+        }
+        let w = waits.remove(i);
+        let _ = w.done.try_send(ok.then_some(w.data));
+    }
+
+    pub fn send(&self, m: &ToSession) {
         if self.inner.closed.get() {
             return;
         }
@@ -400,6 +464,8 @@ impl Viewport {
 
     fn closed(&self) -> bool {
         if !self.inner.closed.replace(true) {
+            // Pastes waiting for it get nothing.
+            self.inner.clip_waits.borrow_mut().clear();
             // Its tab or window goes next: not with the remote cursor (often hidden as
             // the session ends) left on the pointer.
             self.reset_cursor();
@@ -422,6 +488,7 @@ impl Viewport {
                 // It may have missed a size sent before it listened: send it again.
                 inner.sent_size.set((0, 0));
                 self.send_size();
+                crate::clipboard::offer_to(self);
                 if let Some(f) = inner.on_hello.borrow().as_ref() {
                     f(own_window, fullscreen);
                 }
@@ -516,6 +583,10 @@ impl Viewport {
                     f(index, count);
                 }
             }
+            ToApp::ClipOffer { mimes } => crate::clipboard::remote_offer(self, mimes),
+            ToApp::ClipRequest { mime } => crate::clipboard::read_for(self, mime),
+            ToApp::ClipData { mime, data, more } => self.clip_data(&mime, Some(data), more),
+            ToApp::ClipFailed { mime } => self.clip_data(&mime, None, false),
             other => eprintln!("tab: not handled yet: {other:?}"),
         }
     }

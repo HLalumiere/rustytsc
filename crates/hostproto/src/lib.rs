@@ -26,13 +26,17 @@ pub mod shm;
 pub const OPTION: &str = "--host-fd";
 
 /// The protocol version, sent in [`ToApp::Hello`]; the app refuses another.
-pub const VERSION: u16 = 2;
+pub const VERSION: u16 = 3;
 
 /// The largest message (header excluded): a 512 × 512 cursor, or a clipboard chunk.
 pub const MAX_MESSAGE: usize = 4 * 1024 * 1024;
 
 /// Clipboard data travels in chunks of at most this many bytes.
 pub const CLIP_CHUNK: usize = 1024 * 1024;
+
+/// A MIME type offered with every clipboard that holds remote data (a session's own,
+/// or the app's for one): sessions don't offer it back to their server.
+pub const OWNER_MIME: &str = "application/x-rustytsc-remote";
 
 /// The most descriptors one message carries (a pool of buffers).
 pub const MAX_FDS: usize = 4;
@@ -121,6 +125,9 @@ pub enum ToApp {
     ClipData { mime: String, data: Vec<u8>, more: bool },
     /// The app asked for a format the remote doesn't give (or it failed).
     ClipFailed { mime: String },
+    /// The remote pastes what was copied locally: send it as `mime`
+    /// ([`ToSession::ClipData`], or [`ToSession::ClipFailed`]).
+    ClipRequest { mime: String },
     Title(String),
     /// The remote wants relative mouse motion (games, 3D), or no longer.
     WantRelativePointer(bool),
@@ -225,9 +232,11 @@ pub enum ToSession {
     ClipOffer { mimes: Vec<String> },
     /// Ask for the remote clipboard as `mime`.
     ClipRequest { mime: String },
-    /// Local clipboard data the session asked for (by [`ToApp::ClipFailed`]-style
-    /// requests the app answers), in chunks.
+    /// Local clipboard data the session asked for with [`ToApp::ClipRequest`], in chunks
+    /// (`more` until the last).
     ClipData { mime: String, data: Vec<u8>, more: bool },
+    /// The local clipboard couldn't give what the session asked for.
+    ClipFailed { mime: String },
     Detach(Detach),
     Attach,
     Scaling(Scaling),
@@ -481,6 +490,10 @@ impl Message for ToApp {
                 w.u8(s.code());
                 17
             }
+            ToApp::ClipRequest { mime } => {
+                w.str(mime);
+                18
+            }
         };
         (tag, w.buf, fds)
     }
@@ -559,6 +572,7 @@ impl Message for ToApp {
                 ToApp::Monitor { index, count, width, height }
             }
             17 => ToApp::Scaling(Scaling::from_code(r.u8()?)?),
+            18 => ToApp::ClipRequest { mime: r.str()? },
             _ => return bad(format!("unknown message {tag}")),
         };
         r.end()?;
@@ -683,6 +697,10 @@ impl Message for ToSession {
                 w.bool(*next);
                 20
             }
+            ToSession::ClipFailed { mime } => {
+                w.str(mime);
+                21
+            }
         };
         (tag, w.buf, Vec::new())
     }
@@ -757,6 +775,7 @@ impl Message for ToSession {
             }),
             19 => ToSession::Disconnect,
             20 => ToSession::Monitor { next: r.bool()? },
+            21 => ToSession::ClipFailed { mime: r.str()? },
             _ => return bad(format!("unknown message {tag}")),
         };
         r.end()?;
@@ -1003,6 +1022,7 @@ mod tests {
             ToSession::ClipOffer { mimes: vec!["text/plain;charset=utf-8".into(), "image/png".into()] },
             ToSession::ClipRequest { mime: "text/html".into() },
             ToSession::ClipData { mime: "text/plain".into(), data: b"hello".to_vec(), more: true },
+            ToSession::ClipFailed { mime: "image/png".into() },
             ToSession::Detach(Detach::Window),
             ToSession::Detach(Detach::Fullscreen { monitors: vec![0, 1] }),
             ToSession::Detach(Detach::Fullscreen { monitors: vec![] }),
@@ -1035,6 +1055,7 @@ mod tests {
         assert!(matches!(round_app(ToApp::ClipOffer { mimes: vec!["a".into()] }), ToApp::ClipOffer { mimes } if mimes == ["a"]));
         assert!(matches!(round_app(ToApp::ClipData { mime: "a".into(), data: vec![1, 2], more: false }), ToApp::ClipData { data, more: false, .. } if data == [1, 2]));
         assert!(matches!(round_app(ToApp::ClipFailed { mime: "b".into() }), ToApp::ClipFailed { mime } if mime == "b"));
+        assert!(matches!(round_app(ToApp::ClipRequest { mime: "c".into() }), ToApp::ClipRequest { mime } if mime == "c"));
         assert!(matches!(round_app(ToApp::Title("x".into())), ToApp::Title(t) if t == "x"));
         assert!(matches!(round_app(ToApp::WantRelativePointer(true)), ToApp::WantRelativePointer(true)));
         assert!(matches!(round_app(ToApp::Detached), ToApp::Detached));

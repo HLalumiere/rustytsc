@@ -11,12 +11,24 @@
 //!   time (responses don't name their format), others wait their turn.
 //!
 //! Our own selection carries [`OWNER_MIME`] so its echo isn't mistaken for a local copy.
+//!
+//! Shown by the app (in a tab or its window), the session has no keyboard focus, so no
+//! Wayland selection: the app stands in for it. It says what its clipboard offers
+//! ([`ToSession::ClipOffer`]) and gives the data when asked ([`ToApp::ClipRequest`]);
+//! a remote copy goes to it as [`ToApp::ClipOffer`] and its pastes come as
+//! [`ToSession::ClipRequest`]. The rest (formats, conversions, the server's order) is
+//! the same either way.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use freerdp::ClipFormat;
+use hostproto::{ToApp, ToSession, CLIP_CHUNK};
+use smithay_client_toolkit::reexports::calloop::{
+    timer::{TimeoutAction, Timer},
+    RegistrationToken,
+};
 use smithay_client_toolkit::data_device_manager::{
     data_device::{DataDevice, DataDeviceHandler},
     data_offer::{DataOfferHandler, DragOffer, SelectionOffer},
@@ -32,6 +44,32 @@ use crate::bridge::{ClipEvent, Event};
 use crate::clipformat::{self, Kind, Remote, MAX_DATA};
 use crate::cliptext::OWNER_MIME;
 use crate::pipe;
+
+/// Where a local paste of the remote clipboard goes.
+enum Target {
+    /// A Wayland client's pipe (it pastes our own selection).
+    Pipe(WritePipe),
+    /// The app (something pastes its clipboard, which stands for ours).
+    App,
+}
+
+/// Where the local clipboard is read from.
+enum Local {
+    /// The Wayland selection.
+    Wayland(SelectionOffer),
+    /// The app's clipboard.
+    App,
+}
+
+/// A read of the app's clipboard for the server, under way.
+struct AppRead {
+    mime: String,
+    data: Vec<u8>,
+    convert: clipformat::Convert,
+    files: Option<freerdp::ClipFiles>,
+    /// Gives up after [`READ_TIMEOUT`].
+    timer: Option<RegistrationToken>,
+}
 
 /// Clipboard state on the Wayland thread.
 #[derive(Default)]
@@ -50,9 +88,13 @@ pub struct Clip {
     /// The kind of the data request in flight to the server.
     fetching: Option<Kind>,
     /// Local pastes waiting for the server's data.
-    waiting: Vec<(Kind, String, WritePipe)>,
+    waiting: Vec<(Kind, String, Target)>,
     /// The local selection and the MIME type to read each kind it holds as.
-    local: Option<(SelectionOffer, Vec<(Kind, &'static str)>)>,
+    local: Option<(Local, Vec<(Kind, &'static str)>)>,
+    /// What the app's clipboard offers, as it last said.
+    app_offer: Vec<String>,
+    /// A read of the app's clipboard in flight.
+    app_read: Option<AppRead>,
     /// We last offered the server something (so a cleared selection is worth reporting).
     offered: bool,
     /// A helper thread is reading the local selection for the server.
@@ -80,6 +122,10 @@ impl App {
             ClipEvent::Ready => {
                 self.clip.ready = true;
                 self.clip.queued.clear();
+                // A read of the app's clipboard for the old channel: none to answer.
+                if self.end_app_read().is_some() {
+                    self.clip.reading = false;
+                }
                 self.offer_local();
             }
             ClipEvent::Formats(f) => self.on_remote_formats(&f),
@@ -107,15 +153,20 @@ impl App {
         }
     }
 
-    /// Look at the current Wayland selection and tell the server what it offers. Our own
-    /// selection is ignored; a selection with nothing we handle clears the remote
-    /// clipboard (once).
-    fn offer_local(&mut self) {
+    /// Look at the local clipboard (the Wayland selection, or the app's when it shows
+    /// us) and tell the server what it offers. Remote data (ours or the app's for us) is
+    /// ignored; a clipboard with nothing we handle clears the remote clipboard (once).
+    pub(super) fn offer_local(&mut self) {
         if !self.clip.ready {
             return;
         }
-        let offer = self.clip.device.as_ref().and_then(|d| d.data().selection_offer());
-        let mimes = offer.as_ref().map(|o| o.with_mime_types(|m| m.to_vec())).unwrap_or_default();
+        let (offer, mimes) = if self.shown_by_app() {
+            (Some(Local::App), self.clip.app_offer.clone())
+        } else {
+            let offer = self.clip.device.as_ref().and_then(|d| d.data().selection_offer());
+            let mimes = offer.as_ref().map(|o| o.with_mime_types(|m| m.to_vec())).unwrap_or_default();
+            (offer.map(Local::Wayland), mimes)
+        };
         if mimes.iter().any(|m| m == OWNER_MIME) {
             return;
         }
@@ -142,7 +193,9 @@ impl App {
     fn on_remote_formats(&mut self, formats: &[ClipFormat]) {
         self.clip.cache.clear();
         self.clip.fetching = None;
-        self.clip.waiting.clear();
+        for (_, mime, target) in std::mem::take(&mut self.clip.waiting) {
+            self.answer(target, &mime, None);
+        }
         self.clip.offered = false;
         let list: Vec<(u32, Option<&str>)> = formats.iter().map(|f| (f.id, f.name.as_deref())).collect();
         self.clip.remote = clipformat::remote_formats(&list);
@@ -150,6 +203,15 @@ impl App {
         let files_ok = self.session.as_ref().is_some_and(|s| s.clipboard_files().available());
         self.clip.remote.retain(|r| files_ok || r.kind() != Kind::Files);
         debug(|| format!("remote offers {list:?}; using {:?}", self.clip.remote));
+        let mimes: Vec<&str> = self.clip.remote.iter().flat_map(|r| r.kind().mimes().iter().copied()).chain([OWNER_MIME]).collect();
+        if self.shown_by_app() {
+            // The app's clipboard stands for ours (empty: it lets go of it).
+            let mimes: Vec<String> = if self.clip.remote.is_empty() { Vec::new() } else { mimes.iter().map(|m| m.to_string()).collect() };
+            // It holds ours now (it doesn't tell us of its own): nothing to offer back.
+            self.clip.app_offer = mimes.clone();
+            self.host_send(ToApp::ClipOffer { mimes });
+            return;
+        }
         let (Some(manager), Some(device)) = (&self.clip.manager, &self.clip.device) else { return };
         if self.clip.remote.is_empty() {
             if self.clip.source.take().is_some() {
@@ -157,7 +219,6 @@ impl App {
             }
             return;
         }
-        let mimes: Vec<&str> = self.clip.remote.iter().flat_map(|r| r.kind().mimes().iter().copied()).chain([OWNER_MIME]).collect();
         let source = manager.create_copy_paste_source(&self.qh, mimes);
         source.set_selection(device, self.last_serial);
         self.clip.source = Some(source);
@@ -196,11 +257,11 @@ impl App {
         debug(|| format!("remote {kind:?} data: {}", data.as_ref().map_or("failed".to_string(), |d| format!("{} bytes", d.len()))));
         self.clip.fetching = None;
         let waiting = std::mem::take(&mut self.clip.waiting);
-        for (k, mime, fd) in waiting {
+        for (k, mime, target) in waiting {
             if k != kind {
-                self.clip.waiting.push((k, mime, fd));
-            } else if let Some(d) = &data {
-                write_async(fd, for_mime(&mime, d));
+                self.clip.waiting.push((k, mime, target));
+            } else {
+                self.answer(target, &mime, data.as_deref());
             }
         }
         self.clip.cache.insert(kind, data);
@@ -214,7 +275,7 @@ impl App {
         }
         let Some(&(kind, _, _)) = self.clip.waiting.first() else { return };
         let Some(remote) = self.clip.remote.iter().copied().find(|r| r.kind() == kind) else {
-            self.clip.waiting.retain(|(k, _, _)| *k != kind);
+            self.fail_waiting(kind);
             return self.fetch_next();
         };
         if let Some(s) = &self.session {
@@ -223,21 +284,107 @@ impl App {
                 return;
             }
         }
-        self.clip.waiting.retain(|(k, _, _)| *k != kind);
+        self.fail_waiting(kind);
     }
 
-    /// A local app pastes our (remote) selection.
-    fn on_send_request(&mut self, mime: &str, fd: WritePipe) {
-        debug(|| format!("local paste asks for {mime}"));
-        let Some(kind) = Kind::of_mime(mime) else { return };
-        if let Some(cached) = self.clip.cache.get(&kind) {
-            if let Some(d) = cached {
-                write_async(fd, for_mime(mime, d));
-            }
-            return;
+    /// The pastes waiting for `kind` get nothing.
+    fn fail_waiting(&mut self, kind: Kind) {
+        let (failed, kept) = std::mem::take(&mut self.clip.waiting).into_iter().partition(|(k, _, _)| *k == kind);
+        self.clip.waiting = kept;
+        for (_, mime, target) in failed {
+            self.answer(target, &mime, None);
         }
-        self.clip.waiting.push((kind, mime.to_string(), fd));
+    }
+
+    /// Give a paste of the remote clipboard its data as `mime` (`None`: it failed).
+    fn answer(&self, target: Target, mime: &str, data: Option<&[u8]>) {
+        match target {
+            Target::Pipe(fd) => {
+                if let Some(d) = data {
+                    write_async(fd, for_mime(mime, d));
+                }
+            }
+            Target::App => {
+                let Some(d) = data else {
+                    self.host_send(ToApp::ClipFailed { mime: mime.to_string() });
+                    return;
+                };
+                let d = for_mime(mime, d);
+                let mut chunks = d.chunks(CLIP_CHUNK).peekable();
+                if chunks.peek().is_none() {
+                    self.host_send(ToApp::ClipData { mime: mime.to_string(), data: Vec::new(), more: false });
+                }
+                while let Some(c) = chunks.next() {
+                    self.host_send(ToApp::ClipData { mime: mime.to_string(), data: c.to_vec(), more: chunks.peek().is_some() });
+                }
+            }
+        }
+    }
+
+    /// A local app pastes our (remote) selection, or the app's that stands for it.
+    fn on_send_request(&mut self, mime: &str, target: Target) {
+        debug(|| format!("local paste asks for {mime}"));
+        if mime == OWNER_MIME {
+            return self.answer(target, mime, Some(&[]));
+        }
+        let Some(kind) = Kind::of_mime(mime) else { return self.answer(target, mime, None) };
+        if let Some(cached) = self.clip.cache.get(&kind) {
+            let cached = cached.clone();
+            return self.answer(target, mime, cached.as_deref());
+        }
+        self.clip.waiting.push((kind, mime.to_string(), target));
         self.fetch_next();
+    }
+
+    /// A clipboard message from the app.
+    pub(super) fn clip_from_app(&mut self, m: ToSession) {
+        match m {
+            ToSession::ClipOffer { mimes } => {
+                self.clip.app_offer = mimes;
+                if self.shown_by_app() {
+                    self.offer_local();
+                }
+            }
+            ToSession::ClipRequest { mime } => self.on_send_request(&mime, Target::App),
+            ToSession::ClipData { mime, data, more } => {
+                let Some(r) = self.clip.app_read.as_mut().filter(|r| r.mime == mime) else { return };
+                if r.data.len() + data.len() > MAX_DATA {
+                    debug(|| "the app's clipboard data is too big".to_string());
+                    return self.finish_app_read(false);
+                }
+                r.data.extend_from_slice(&data);
+                if !more {
+                    self.finish_app_read(true);
+                }
+            }
+            ToSession::ClipFailed { mime } if self.clip.app_read.as_ref().is_some_and(|r| r.mime == mime) => self.finish_app_read(false),
+            _ => {}
+        }
+    }
+
+    /// The app's data is all here (`ok`), or won't come: convert it on a helper thread
+    /// (images take a moment) and answer the server as for a Wayland read.
+    fn finish_app_read(&mut self, ok: bool) {
+        let Some(r) = self.end_app_read() else { return };
+        let Some(tx) = self.tx.clone().filter(|_| ok) else {
+            return self.clip_event(ClipEvent::LocalData(None));
+        };
+        std::thread::spawn(move || {
+            let mut data = (r.convert)(&r.data);
+            if let Some(f) = &r.files {
+                data = data.and_then(|uris| f.files_for_server(&uris));
+            }
+            let _ = tx.send(Event::Clip(ClipEvent::LocalData(data)));
+        });
+    }
+
+    /// Forget the read of the app's clipboard in flight, if any (and its timer).
+    fn end_app_read(&mut self) -> Option<AppRead> {
+        let mut r = self.clip.app_read.take()?;
+        if let Some(t) = r.timer.take() {
+            self.loop_handle.remove(t);
+        }
+        Some(r)
     }
 
     /// The server pastes our local selection in our format `format`: read the kind it
@@ -253,8 +400,31 @@ impl App {
             self.clip.queued.push_back(room.then_some(format));
             return;
         }
+        let files = (format == clipformat::OUR_FILES).then(|| self.session.as_ref().map(|s| s.clipboard_files())).flatten();
+        // From the app: ask it, and wait for its data (or give up).
+        let from_app = clipformat::local_request(format).and_then(|(kind, convert)| {
+            let (Local::App, kinds) = self.clip.local.as_ref()? else { return None };
+            Some((kinds.iter().find(|(k, _)| *k == kind)?.1, convert))
+        });
+        if let Some((mime, convert)) = from_app {
+            self.clip.reading = true;
+            let timer = self
+                .loop_handle
+                .insert_source(Timer::from_duration(READ_TIMEOUT), |_, _, app: &mut App| {
+                    if let Some(r) = app.clip.app_read.as_mut() {
+                        r.timer = None;
+                    }
+                    debug(|| "the app didn't give its clipboard in time".to_string());
+                    app.finish_app_read(false);
+                    TimeoutAction::Drop
+                })
+                .ok();
+            self.clip.app_read = Some(AppRead { mime: mime.to_string(), data: Vec::new(), convert, files, timer });
+            self.host_send(ToApp::ClipRequest { mime: mime.to_string() });
+            return;
+        }
         let read = clipformat::local_request(format).and_then(|(kind, convert)| {
-            let (offer, kinds) = self.clip.local.as_ref()?;
+            let (Local::Wayland(offer), kinds) = self.clip.local.as_ref()? else { return None };
             let mime = kinds.iter().find(|(k, _)| *k == kind)?.1;
             Some((offer.receive(mime.to_string()).ok()?, convert))
         });
@@ -265,7 +435,6 @@ impl App {
             return;
         };
         self.clip.reading = true;
-        let files = (format == clipformat::OUR_FILES).then(|| self.session.as_ref().map(|s| s.clipboard_files())).flatten();
         std::thread::spawn(move || {
             let mut data = pipe::read_all(&mut pipe, MAX_DATA, READ_TIMEOUT).ok().and_then(|b| convert(&b));
             // A file list: the server's packed descriptors (FreeRDP then serves the contents).
@@ -324,9 +493,12 @@ impl DataDeviceHandler for App {
     /// Drag-and-drop: ignored (see `enter`).
     fn motion(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice, _: f64, _: f64) {}
 
-    /// The Wayland selection changed (or we gained focus): re-offer it to the server.
+    /// The Wayland selection changed (or we gained focus): re-offer it to the server
+    /// (unless the app shows us: its clipboard counts then).
     fn selection(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {
-        self.offer_local();
+        if !self.shown_by_app() {
+            self.offer_local();
+        }
     }
 
     /// Drag-and-drop: ignored (see `enter`).
@@ -346,7 +518,7 @@ impl DataSourceHandler for App {
 
     /// Someone pastes what was copied remotely.
     fn send_request(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource, mime: String, fd: WritePipe) {
-        self.on_send_request(&mime, fd);
+        self.on_send_request(&mime, Target::Pipe(fd));
     }
 
     /// Another client took the selection: drop ours.
