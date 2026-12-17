@@ -34,6 +34,23 @@ pub struct Manager {
     me: Weak<Manager>,
 }
 
+/// A GTK decoration layout (`left:right`, buttons by name) with minimize and maximize
+/// beside close, on the side close is on (the right if there is none).
+fn with_min_max(layout: &str) -> String {
+    let (left, right) = layout.split_once(':').unwrap_or((layout, ""));
+    let mut sides: [Vec<&str>; 2] = [left, right].map(|s| s.split(',').filter(|b| !b.is_empty() && *b != "minimize" && *b != "maximize").collect());
+    let side = if sides[0].contains(&"close") { 0 } else { 1 };
+    let at = sides[side].iter().position(|b| *b == "close");
+    let v = &mut sides[side];
+    match at {
+        // Close on the left: it stays outermost, the others after it.
+        Some(i) if side == 0 => v.splice(i + 1..i + 1, ["minimize", "maximize"]).for_each(drop),
+        Some(i) => v.splice(i..i, ["minimize", "maximize"]).for_each(drop),
+        None => v.extend(["minimize", "maximize", "close"]),
+    }
+    format!("{}:{}", sides[0].join(","), sides[1].join(","))
+}
+
 /// The id a tree item stands for.
 fn item_id(obj: &glib::Object) -> Option<NodeId> {
     let o = obj.downcast_ref::<gtk::TreeListRow>().and_then(|r| r.item()).unwrap_or_else(|| obj.clone());
@@ -109,6 +126,10 @@ impl Manager {
 
     fn build(self: &Rc<Self>) {
         let header = adw::HeaderBar::new();
+        // A main window: minimize and maximize, even where the desktop's layout leaves
+        // them out (GNOME's default, and so WSLg's, is close alone).
+        let layout = gtk::Settings::default().and_then(|s| s.gtk_decoration_layout()).map(|l| l.to_string()).unwrap_or_default();
+        header.set_decoration_layout(Some(&with_min_max(&layout)));
         let icon = gtk::Image::from_icon_name(promptproto::APP_ID);
         icon.set_pixel_size(20);
         icon.set_margin_start(4);
@@ -1273,6 +1294,14 @@ fn ask_name(parent: &gtk::Window, heading: &str, current: &str, done: impl Fn(St
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn minimize_and_maximize_beside_close() {
+        assert_eq!(with_min_max("appmenu:close"), "appmenu:minimize,maximize,close");
+        assert_eq!(with_min_max("close,minimize:icon"), "close,minimize,maximize:icon");
+        assert_eq!(with_min_max("menu:minimize,maximize,close"), "menu:minimize,maximize,close");
+        assert_eq!(with_min_max(""), ":minimize,maximize,close");
+    }
     use super::*;
 
     #[test]
