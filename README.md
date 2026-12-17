@@ -25,7 +25,7 @@ mind, and please report bugs, especially security ones.
 
 ## Status
 
-Early development, version **0.71.6** (about 80 % of the whole project by the 2026-12-17 count; the version catches up at the next finished milestone). **M0 to M3 are done; M4 (redirection), M5 (enterprise) and M6 (the app: P1 to P4 done, P5 and P6 mostly done) are in progress.** The minor version is the share done, recounted and tagged at each finished milestone (see [Versions](docs/PLAN.md#versions)).
+Early development, version **0.71.7** (about 80 % of the whole project by the 2026-12-17 count; the version catches up at the next finished milestone). **M0 to M3 are done; M4 (redirection), M5 (enterprise) and M6 (the app: P1 to P4 done, P5 and P6 mostly done) are in progress.** The minor version is the share done, recounted and tagged at each finished milestone (see [Versions](docs/PLAN.md#versions)).
 - **Today:** you can connect to a Windows host in a window or fullscreen, on one or several monitors, with GPU rendering and H.264 video, keyboard, mouse and cursors. Sound, the microphone, the clipboard (text, HTML, RTF, images and files), drives, printers, cameras and USB devices are redirected. Remote programs can run in windows of their own (RemoteApp). `rustytsc` is the app: mstsc's dialog with every setting, an encrypted connections directory, and a connection manager whose connections open in tabs or in windows of their own.
 - **Still needed:** a few pieces of the app, CI and packages, smart cards, the RD Gateway and enterprise sign-in; some features are built but still need a check on a Linux desktop without WSL (see "To do").
 
