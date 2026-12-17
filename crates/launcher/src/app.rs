@@ -385,8 +385,10 @@ impl Launcher {
                 let me = self.me.clone();
                 m.window().connect_close_request(move |_| {
                     if let Some(l) = me.upgrade() {
-                        // Its tabs go with it, and their sessions end.
-                        if let Some(m) = l.manager.borrow_mut().take() {
+                        // Its tabs go with it, and their sessions end. Taken out first: a tab
+                        // whose session already went closes now, and looks for the manager.
+                        let m = l.manager.borrow_mut().take();
+                        if let Some(m) = m {
                             m.disconnect_tabs();
                         }
                         // Back to the dialog it replaced, unless that one went meanwhile.
@@ -522,10 +524,9 @@ impl Launcher {
     /// this change), keep this version, or save this one as a copy. `done(true)` when
     /// what is on disk is what is shown (saved, or reloaded).
     pub fn save_directory(self: &Rc<Self>, parent: Option<&gtk::Window>, done: impl FnOnce(bool) + 'static) {
-        let r = match self.directory.borrow_mut().as_mut() {
-            Some(s) => s.save(),
-            None => return done(false),
-        };
+        // Not borrowed while `done` runs: it may read the directory.
+        let r = self.directory.borrow_mut().as_mut().map(|s| s.save());
+        let Some(r) = r else { return done(false) };
         match r {
             Ok(()) => done(true),
             Err(directory::Error::ChangedOnDisk) => {
