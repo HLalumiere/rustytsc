@@ -1066,14 +1066,8 @@ impl Manager {
             b.add_css_class("flat");
             b
         };
+        // In the order the user set.
         row.append(&button("window-new-symbolic", "Move to its own window", "win.tab-to-window"));
-        row.append(&button("view-fullscreen-symbolic", "Full screen (Ctrl+Alt+Enter)", "win.tab-fullscreen"));
-        let stats = gtk::ToggleButton::builder().icon_name("dialog-information-symbolic").tooltip_text("Statistics (Ctrl+Alt+F12)").action_name("win.tab-statistics").build();
-        stats.add_css_class("flat");
-        row.append(&stats);
-        row.append(&button("go-previous-symbolic", "Previous remote monitor (Ctrl+Alt+PgUp)", "win.tab-previous-monitor"));
-        row.append(&button("go-next-symbolic", "Next remote monitor (Ctrl+Alt+PgDn)", "win.tab-next-monitor"));
-        row.append(&button("input-keyboard-symbolic", "Send Ctrl+Alt+Del", "win.tab-ctrl-alt-del"));
         let scaling = gtk::MenuButton::builder()
             .icon_name("zoom-fit-best-symbolic")
             .tooltip_text("How the remote desktop fits the tab")
@@ -1082,6 +1076,13 @@ impl Manager {
         scaling.add_css_class("flat");
         crate::wslg::hook_popovers(scaling.upcast_ref());
         row.append(&scaling);
+        row.append(&button("view-fullscreen-symbolic", "Full screen (Ctrl+Alt+Enter)", "win.tab-fullscreen"));
+        row.append(&button("go-previous-symbolic", "Previous remote monitor (Ctrl+Alt+PgUp)", "win.tab-previous-monitor"));
+        row.append(&button("go-next-symbolic", "Next remote monitor (Ctrl+Alt+PgDn)", "win.tab-next-monitor"));
+        row.append(&button("input-keyboard-symbolic", "Send Ctrl+Alt+Del", "win.tab-ctrl-alt-del"));
+        let stats = gtk::ToggleButton::builder().icon_name("dialog-information-symbolic").tooltip_text("Statistics (Ctrl+Alt+F12)").action_name("win.tab-statistics").build();
+        stats.add_css_class("flat");
+        row.append(&stats);
         row.append(&button("window-close-symbolic", "Close the tab (disconnects)", "win.tab-close"));
         row
     }
