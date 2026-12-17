@@ -669,8 +669,7 @@ impl Gpu {
     /// origin) into a pixel buffer, without waiting for the GPU. Only those rectangles
     /// are read, as only they changed. [`finish_read`](Self::finish_read) copies them
     /// out once the GPU is done. False if a read is still in flight.
-    /// The picture goes into `place` (in `out`, from the top left); black around it.
-    pub fn start_read(&mut self, src: Rect, out: (u32, u32), place: Rect, rects: &[Rect]) -> Result<bool, String> {
+    pub fn start_read(&mut self, src: Rect, out: (u32, u32), rects: &[Rect]) -> Result<bool, String> {
         let (dw, dh) = self.size;
         let out = (out.0.max(1), out.1.max(1));
         if self.host.as_ref().is_some_and(|h| h.read.is_some()) {
@@ -717,14 +716,7 @@ impl Gpu {
             let min = if shrink { glow::LINEAR_MIPMAP_LINEAR } else { glow::LINEAR };
             gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, min as i32);
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(h.fbo));
-            let full = Rect { x: 0, y: 0, width: out.0 as i32, height: out.1 as i32 };
-            if place != full {
-                gl.viewport(0, 0, out.0 as i32, out.1 as i32);
-                gl.clear_color(0.0, 0.0, 0.0, 1.0);
-                gl.clear(glow::COLOR_BUFFER_BIT);
-            }
-            // GL's rows go bottom-up.
-            gl.viewport(place.x, out.1 as i32 - place.y - place.height, place.width, place.height);
+            gl.viewport(0, 0, out.0 as i32, out.1 as i32);
             gl.use_program(Some(h.program));
             gl.uniform_4_f32(h.src_loc.as_ref(), src.x as f32 / dw as f32, src.y as f32 / dh as f32, w as f32 / dw as f32, hgt as f32 / dh as f32);
             gl.bind_vertex_array(Some(self.vao));

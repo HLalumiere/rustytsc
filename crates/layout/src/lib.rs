@@ -142,6 +142,50 @@ impl Layout {
         (x - self.desktop_left, y - self.desktop_top)
     }
 
+    /// This layout with output `id`'s monitor `width` × `height` (a window showing one
+    /// monitor at a time follows its own size so). The monitor keeps the edge facing the
+    /// primary monitor (its corner stays at 0,0); monitors beyond the moving edges move
+    /// with them, so neighbours still touch and none overlap. `None` for an unknown id.
+    pub fn resized(&self, id: u32, width: i32, height: i32) -> Option<Layout> {
+        let i = self.monitors.iter().position(|m| m.output_id == id)?;
+        let old = self.monitors[i].clone();
+        let (width, height) = (width.max(1), height.max(1));
+        let (dw, dh) = (width - old.width(), height - old.height());
+        // Left of or above the primary: grows towards the far side.
+        let (back_x, back_y) = (!old.primary && old.right <= 0, !old.primary && old.bottom <= 0);
+        // How far a rectangle (left, top, right, bottom) moves.
+        let shift = |l: i32, t: i32, r: i32, b: i32| -> (i32, i32) {
+            let x = if back_x { if r <= old.left { -dw } else { 0 } } else if l >= old.right { dw } else { 0 };
+            let y = if back_y { if b <= old.top { -dh } else { 0 } } else if t >= old.bottom { dh } else { 0 };
+            (x, y)
+        };
+        let (left, right) = if back_x { (old.right - width, old.right) } else { (old.left, old.left + width) };
+        let (top, bottom) = if back_y { (old.bottom - height, old.bottom) } else { (old.top, old.top + height) };
+        let mut out = self.clone();
+        for (j, m) in out.monitors.iter_mut().enumerate() {
+            if j == i {
+                (m.left, m.top, m.right, m.bottom) = (left, top, right, bottom);
+                continue;
+            }
+            let (x, y) = shift(m.left, m.top, m.right, m.bottom);
+            (m.left, m.top, m.right, m.bottom) = (m.left + x, m.top + y, m.right + x, m.bottom + y);
+        }
+        for p in &mut out.outputs {
+            if p.output_id == id {
+                (p.left, p.top, p.right, p.bottom) = (left, top, right, bottom);
+                continue;
+            }
+            let (x, y) = shift(p.left, p.top, p.right, p.bottom);
+            (p.left, p.top, p.right, p.bottom) = (p.left + x, p.top + y, p.right + x, p.bottom + y);
+        }
+        let l = out.monitors.iter().map(|m| m.left).min().unwrap_or(0);
+        let t = out.monitors.iter().map(|m| m.top).min().unwrap_or(0);
+        let r = out.monitors.iter().map(|m| m.right).max().unwrap_or(0);
+        let b = out.monitors.iter().map(|m| m.bottom).max().unwrap_or(0);
+        (out.desktop_left, out.desktop_top, out.desktop_width, out.desktop_height) = (l, t, r - l, b - t);
+        Some(out)
+    }
+
     /// The framebuffer rectangle `(x, y, width, height)` that output `id` shows.
     pub fn framebuffer_rect(&self, id: u32) -> Option<(i32, i32, i32, i32)> {
         let p = self.outputs.iter().find(|p| p.output_id == id)?;
@@ -430,6 +474,57 @@ pub fn build(outputs: &[Output], primary: u32, mode: &Mode) -> Result<Layout, La
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Monitors from `(id, left, top, right, bottom, primary)`, each on its output.
+    fn layout_of(ms: &[(u32, i32, i32, i32, i32, bool)]) -> Layout {
+        let monitors: Vec<Monitor> = ms
+            .iter()
+            .map(|&(id, l, t, r, b, primary)| Monitor {
+                output_id: id,
+                left: l,
+                top: t,
+                right: r,
+                bottom: b,
+                primary,
+                physical_width_mm: 0,
+                physical_height_mm: 0,
+                orientation: Orientation::Landscape,
+                desktop_scale_factor: 100,
+                device_scale_factor: 100,
+            })
+            .collect();
+        let outputs = monitors.iter().map(|m| OutputPlacement { output_id: m.output_id, left: m.left, top: m.top, right: m.right, bottom: m.bottom }).collect();
+        let l = monitors.iter().map(|m| m.left).min().unwrap();
+        let t = monitors.iter().map(|m| m.top).min().unwrap();
+        let r = monitors.iter().map(|m| m.right).max().unwrap();
+        let b = monitors.iter().map(|m| m.bottom).max().unwrap();
+        Layout { monitors, outputs, desktop_left: l, desktop_top: t, desktop_width: r - l, desktop_height: b - t }
+    }
+
+    fn monitor_rects(l: &Layout) -> Vec<(i32, i32, i32, i32)> {
+        l.monitors.iter().map(|m| (m.left, m.top, m.right, m.bottom)).collect()
+    }
+
+    #[test]
+    fn one_monitor_resized() {
+        // The primary 2560x1440, a 1920x1080 on its right.
+        let l = layout_of(&[(0, 0, 0, 2560, 1440, true), (1, 2560, 174, 4480, 1254, false)]);
+        let a = l.resized(0, 1600, 900).unwrap();
+        assert_eq!(monitor_rects(&a), vec![(0, 0, 1600, 900), (1600, 174, 3520, 1254)]);
+        assert_eq!((a.desktop_left, a.desktop_top, a.desktop_width, a.desktop_height), (0, 0, 3520, 1254));
+        assert_eq!(a.framebuffer_rect(1), Some((1600, 174, 1920, 1080)));
+        let b = l.resized(1, 1000, 800).unwrap();
+        assert_eq!(monitor_rects(&b), vec![(0, 0, 2560, 1440), (2560, 174, 3560, 974)]);
+        assert_eq!(l.resized(7, 100, 100), None);
+        // Left of the primary, with another beyond: it grows leftwards, pushing that one.
+        let l = layout_of(&[(0, 0, 0, 1920, 1080, true), (1, -1920, 0, 0, 1080, false), (2, -3840, 0, -1920, 1080, false)]);
+        let c = l.resized(1, 1000, 700).unwrap();
+        assert_eq!(monitor_rects(&c), vec![(0, 0, 1920, 1080), (-1000, 0, 0, 700), (-2920, 0, -1000, 1080)]);
+        assert_eq!((c.desktop_left, c.desktop_width), (-2920, 4840));
+        // Stacked: the one below moves down.
+        let l = layout_of(&[(0, 0, 0, 1920, 1080, true), (1, 0, 1080, 1920, 2160, false)]);
+        assert_eq!(monitor_rects(&l.resized(0, 1920, 1200).unwrap()), vec![(0, 0, 1920, 1200), (0, 1200, 1920, 2280)]);
+    }
 
     fn out(id: u32, lx: i32, ly: i32, pw: i32, ph: i32, scale: f64) -> Output {
         Output {
