@@ -8,7 +8,6 @@ Main is at 0.82.2: about 82 % of the project by the 2026-12-17 count (PLAN.md, "
 ## Left to do
 On this machine:
 - **Live runs skipped at the P6 merge (the user, 2026-12-17):** A29, U10 and U18 need a rerun after their case fixes, and U7 after finding why its later starts didn't reach the running rustytsc (handing over works on the headless sway; all WSL shells share one D-Bus session bus). All four run on the test server: `bash tests/live/run.sh --only A29,U7,U10,U18` (lock the keyring before A29).
-- **P7, the part that isn't bare metal:** tab thumbnails.
 - **RemoteApp:** transparency for layered popups (Windows 11's Snap Layouts bar shows black). The `remoteapp-notepad` group (K1 to K8) failed K5, K6 and K1 on 2026-12-08 at midnight; the fixes followed (cc179bb, ef906ca, 91ac2d2) and K10 passed later, but the group hasn't been run again through the runner.
 - **MS-RDPEMSC**, the mouse cursor channel: our own client plugin (FreeRDP has only the server side).
 - **Location from GeoClue** (a fixed position works).

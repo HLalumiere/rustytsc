@@ -126,7 +126,7 @@ Done (P3): the file format (3.1), keys, the keyring and memory (3.2), and inheri
 - **The manager window** (libadwaita):
   - **Left: the tree.** A `GtkListView` over a `GtkTreeListModel` of groups and connections, as deep as wanted, with a search box that filters by name, host or notes. Drag and drop moves items and reorders them. The context menu offers: connect (in a tab or its own window), full screen, edit, duplicate, new connection or group here, move, export, delete (asks first). Each connection shows its state (connected, reconnecting, detached).
   - **"Active sessions"** is a section above the tree listing every running session, including RemoteApp and detached ones, with focus and disconnect.
-  - **Right: an `AdwTabView` with an `AdwTabBar`.** With no tabs, it shows the selected item's details and a quick-connect box. `AdwTabOverview` shows live thumbnails of every tab.
+  - **Right: an `AdwTabView` with an `AdwTabBar`.** With no tabs, it shows the selected item's details and a quick-connect box. (Live tab thumbnails, `AdwTabOverview`, were dropped by the user on 2026-12-18: not needed.)
   - **The editor** for a connection or group has the catalog pages with inherit toggles, opened as a pane or a dialog. Groups use the same editor, minus per-connection rows.
 - **Closing the manager with sessions running** asks: disconnect them all, move them to their own windows, or cancel. (Done 2026-12-18 for its tabs, live case U23; sessions in windows of their own aren't the manager's and go on.)
 - **Settings for the app itself** (start mode, where files open, auto-lock, directory password) live in a small preferences dialog, stored in `~/.config/rustytsc/app.toml`. (Done 2026-12-18, with minimizing the manager and the dialog to the notification area; live case U24.)
@@ -187,7 +187,7 @@ Each step lands in small commits with tests, docs and live cases. Every step giv
 | P4 | Manager window (§4): tree, editor with inheritance, Active sessions; connections open in their own windows | manage and connect from the tree; live cases (done 2026-12-09, 0.71.0, U10; then the dialog-first manager and share buttons, 0.71.1, U11; password-protected export and merging import, 0.71.2, U12) |
 | P5 | `hostproto` and hosted sessions (§5.1–5.3), shared-memory path first, then tabs | two tabs connected, input and clipboard right; live cases; WSLg (done 2026-12-17, 0.82.0, U14 to U18) |
 | P6 | Detach and attach (§5.4), the app-loss fallback, crash isolation | full screen and multi-monitor round trips; crash case passes (done 2026-12-17, 0.82.0, U15, U16, U21, U22) |
-| P7 | dmabuf path with offload, relative mouse in a tab, tab thumbnails | measured on bare metal (see testing) |
+| P7 | dmabuf path with offload, relative mouse in a tab (tab thumbnails dropped 2026-12-18) | measured on bare metal (see testing) |
 | then | CI, Flatpak, deb, rpm (as already planned), now including the new crates | |
 
 ### 7. Testing and debugging strategy
@@ -241,7 +241,7 @@ Cheapest layer first. Every live finding becomes a unit test, a recorded replay 
 | P4 Manager window | 7 | 100 % | 7.0 | |
 | P5 Tabs (hosted sessions) | 8 | 100 % | 8.0 | |
 | P6 Detach and attach | 4 | 100 % | 4.0 | |
-| P7 dmabuf, relative mouse in tabs, thumbnails | 3 | 0 % | 0 | |
+| P7 dmabuf, relative mouse in tabs | 3 | 0 % | 0 | both on bare metal |
 | CI and packages (Flatpak, deb, rpm, notices) | 4 | 0 % | 0 | |
 | **Total** | **100** | | **83.1** | |
 
