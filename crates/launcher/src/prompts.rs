@@ -227,8 +227,14 @@ pub fn error(message: &str, log: Option<std::path::PathBuf>, done: impl Fn() + '
 
 /// Ask for the connections directory's password. `answer` gets it, or `None` for a
 /// cancel.
-pub fn directory_password(wrong: bool, answer: impl FnOnce(Option<zeroize::Zeroizing<String>>) + 'static) -> adw::AlertDialog {
-    let body = if wrong { "That password is wrong. Try again." } else { "The desktop keyring doesn't open your connections directory, so it needs its password." };
+pub fn directory_password(wrong: bool, locked: bool, answer: impl FnOnce(Option<zeroize::Zeroizing<String>>) + 'static) -> adw::AlertDialog {
+    let body = if wrong {
+        "That password is wrong. Try again."
+    } else if locked {
+        "Your connections directory was locked. Type its password to open it again."
+    } else {
+        "The desktop keyring doesn't open your connections directory, so it needs its password."
+    };
     let d = adw::AlertDialog::new(Some("Connections directory password"), Some(body));
     d.set_body_use_markup(false);
     d.add_responses(&[("cancel", "_Cancel"), ("ok", "_Open")]);

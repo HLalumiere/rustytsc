@@ -1,0 +1,340 @@
+//! The app's own settings (☰ › Preferences…, in the dialog and the manager), kept in
+//! `~/.config/rustytsc/app.toml`: what plain `rustytsc` opens, where connections opened
+//! from a file or the command line show, how long the connections directory stays open
+//! without use, and the directory's password.
+
+use std::rc::{Rc, Weak};
+use std::time::Duration;
+
+use adw::prelude::*;
+use gtk::glib;
+
+use crate::app::Launcher;
+
+/// What `rustytsc` opens when started with no file and no switches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Start {
+    #[default]
+    Dialog,
+    Manager,
+}
+
+/// Where a connection opened from a file, `/v:` or `--connect` shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FilesOpen {
+    #[default]
+    Window,
+    Tab,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Prefs {
+    pub start: Start,
+    pub files_open: FilesOpen,
+    /// Lock the directory after this many minutes without use; 0: never.
+    pub lock_minutes: u32,
+    /// Minimizing the manager or a dialog hides it in the notification area.
+    pub tray: bool,
+}
+
+/// The idle times offered, in minutes (0: never).
+pub const LOCK_CHOICES: [u32; 6] = [0, 5, 10, 15, 30, 60];
+
+impl Prefs {
+    /// From `app.toml`'s text. Anything missing or unknown keeps its default; a file
+    /// that isn't TOML gives the defaults.
+    pub fn parse(text: &str) -> Prefs {
+        let mut p = Prefs::default();
+        let Ok(t) = text.parse::<toml::Table>() else { return p };
+        if let Some(s) = t.get("start").and_then(|v| v.as_str()) {
+            p.start = if s == "manager" { Start::Manager } else { Start::Dialog };
+        }
+        if let Some(s) = t.get("files_open").and_then(|v| v.as_str()) {
+            p.files_open = if s == "tab" { FilesOpen::Tab } else { FilesOpen::Window };
+        }
+        if let Some(n) = t.get("auto_lock_minutes").and_then(|v| v.as_integer()) {
+            p.lock_minutes = u32::try_from(n.clamp(0, 24 * 60)).unwrap_or(0);
+        }
+        if let Some(b) = t.get("minimize_to_tray").and_then(|v| v.as_bool()) {
+            p.tray = b;
+        }
+        p
+    }
+
+    pub fn to_toml(self) -> String {
+        let start = match self.start {
+            Start::Dialog => "dialog",
+            Start::Manager => "manager",
+        };
+        let files = match self.files_open {
+            FilesOpen::Window => "window",
+            FilesOpen::Tab => "tab",
+        };
+        format!(
+            "# rustytsc's own settings (☰ › Preferences…).\n# What plain `rustytsc` opens: \"dialog\" or \"manager\".\nstart = \"{start}\"\n# Where connections from a file, /v: or --connect show: \"window\" or \"tab\".\nfiles_open = \"{files}\"\n# Lock the connections directory after this many idle minutes (0: never; only with a password).\nauto_lock_minutes = {}\n# Minimizing the manager or a connection dialog hides it in the notification area.\nminimize_to_tray = {}\n",
+            self.lock_minutes, self.tray
+        )
+    }
+
+    pub fn load() -> Prefs {
+        crate::store::config_dir().and_then(|d| std::fs::read_to_string(d.join("app.toml")).ok()).map_or_else(Prefs::default, |t| Prefs::parse(&t))
+    }
+
+    pub fn save(self) -> std::io::Result<()> {
+        let d = crate::store::config_dir().ok_or_else(|| std::io::Error::other("no home folder"))?;
+        std::fs::DirBuilder::new().recursive(true).create(&d)?;
+        std::fs::write(d.join("app.toml"), self.to_toml())
+    }
+}
+
+/// Whether to lock the directory now: an idle time is set, a password is needed to
+/// open it again (with the keyring alone, locking would change nothing), nothing is
+/// editing it, and the app went that long without use.
+pub fn should_lock(minutes: u32, idle: Duration, has_password: bool, busy: bool) -> bool {
+    minutes > 0 && has_password && !busy && idle >= Duration::from_secs(u64::from(minutes) * 60)
+}
+
+/// Count input in `win` (its tabs included) as use of the app, for the auto-lock.
+pub fn watch(win: &impl IsA<gtk::Widget>, launcher: Weak<Launcher>) {
+    let c = gtk::EventControllerLegacy::new();
+    c.set_propagation_phase(gtk::PropagationPhase::Capture);
+    c.connect_event(move |_, ev| {
+        use gtk::gdk::EventType as E;
+        if matches!(ev.event_type(), E::KeyPress | E::ButtonPress | E::Scroll | E::MotionNotify | E::TouchBegin) {
+            if let Some(l) = launcher.upgrade() {
+                l.touch();
+            }
+        }
+        glib::Propagation::Proceed
+    });
+    win.add_controller(c);
+}
+
+/// `text` as `row`'s tooltip, over its title and subtitle only (not its controls).
+fn tip(row: &impl IsA<gtk::Widget>, text: &str) {
+    let text = text.to_owned();
+    row.set_has_tooltip(true);
+    row.connect_query_tooltip(move |w, x, y, keyboard, t| {
+        if !keyboard && crate::window::over_control(w.upcast_ref(), x, y) {
+            return false;
+        }
+        t.set_text(Some(&text));
+        true
+    });
+}
+
+fn lock_label(minutes: u32) -> String {
+    match minutes {
+        0 => "Never".into(),
+        60 => "1 hour".into(),
+        m => format!("{m} minutes"),
+    }
+}
+
+/// The preferences dialog, over `parent`.
+pub fn show(l: &Rc<Launcher>, parent: &impl IsA<gtk::Widget>) {
+    let p = l.prefs();
+    let d = adw::PreferencesDialog::builder().title("Preferences").search_enabled(false).build();
+    let page = adw::PreferencesPage::new();
+
+    let starting = adw::PreferencesGroup::builder().title("Starting").build();
+    let start = adw::ComboRow::builder().title("Start with").subtitle("What rustytsc opens with no file or switches").model(&gtk::StringList::new(&["Connection dialog", "Connection manager"])).build();
+    start.set_selected(if p.start == Start::Manager { 1 } else { 0 });
+    tip(&start, "Connection dialog: mstsc's dialog, to type a computer and connect.\nConnection manager: your connections directory, its connections opening in tabs.");
+    starting.add(&start);
+    page.add(&starting);
+
+    let connections = adw::PreferencesGroup::builder().title("Connections").build();
+    let files = adw::ComboRow::builder().title("Open connections from files in").subtitle("A .rdp file you open, and rustytsc FILE, /v: or --connect").model(&gtk::StringList::new(&["Their own window", "A manager tab"])).build();
+    files.set_selected(if p.files_open == FilesOpen::Tab { 1 } else { 0 });
+    tip(&files, "Their own window: each connection in a window like the manager's, as mstsc.\nA manager tab: the manager opens, if it isn't open, with the connection in a tab.\nFull screen and RemoteApp connections show as before, in their own windows.");
+    connections.add(&files);
+    page.add(&connections);
+
+    let windows = adw::PreferencesGroup::builder().title("Windows").build();
+    let tray = adw::SwitchRow::builder().title("Minimize to the notification area").subtitle("The manager and connection dialogs; their icon there brings them back").active(p.tray).build();
+    let tray_tip = "On: their minimize button hides them in the notification area, as an icon; click it to bring them back.\nOff: they minimize as other windows do.\nSession windows always minimize as other windows do.";
+    if crate::tray::available() {
+        tip(&tray, tray_tip);
+    } else {
+        tray.set_sensitive(false);
+        tip(&tray, &format!("{tray_tip}\n\nOnly when the desktop has a notification area (StatusNotifierItem): this one has none (WSLg and GNOME without the AppIndicator extension don't)."));
+    }
+    windows.add(&tray);
+    page.add(&windows);
+
+    let directory = adw::PreferencesGroup::builder().title("Connections directory").build();
+    let labels: Vec<String> = LOCK_CHOICES.iter().map(|&m| lock_label(m)).collect();
+    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let lock = adw::ComboRow::builder().title("Lock it after").subtitle("This long without using rustytsc's windows").model(&gtk::StringList::new(&labels)).build();
+    lock.set_selected(LOCK_CHOICES.iter().position(|&m| m == p.lock_minutes).unwrap_or(0) as u32);
+    let password = adw::ActionRow::builder().title("Password").build();
+    let set = gtk::Button::builder().valign(gtk::Align::Center).build();
+    let remove = gtk::Button::builder().label("_Remove").use_underline(true).valign(gtk::Align::Center).tooltip_text("Only the keyring opens the directory").build();
+    remove.add_css_class("destructive-action");
+    password.add_suffix(&remove);
+    password.add_suffix(&set);
+    tip(&password, "Set: rustytsc asks for it when the desktop keyring can't open the directory, and after a lock.\nThe keyring keeps opening it at login, unless the directory was locked.");
+    directory.add(&lock);
+    directory.add(&password);
+    page.add(&directory);
+    d.add(&page);
+
+    // The rows that follow the directory: whether it exists, has a password, has a keyring slot.
+    let refresh = {
+        let (lock, password, set, remove, lw) = (lock.clone(), password.clone(), set.clone(), remove.clone(), Rc::downgrade(l));
+        Rc::new(move || {
+            let Some(l) = lw.upgrade() else { return };
+            let exists = directory::default_path().exists();
+            let (has_password, has_keyring) = l.store().as_ref().map_or((l.is_locked(), false), |s| (s.has_password(), s.has_keyring()));
+            lock.set_sensitive(has_password);
+            let lock_tip = "Never: it stays open while rustytsc runs.\nA time: after that long without a key or click in rustytsc's windows, the directory is forgotten until you type its password; connections stay connected.";
+            if has_password {
+                tip(&lock, lock_tip);
+            } else {
+                tip(&lock, &format!("{lock_tip}\n\nOnly when the directory has a password: the keyring would open it again without asking."));
+            }
+            password.set_sensitive(exists);
+            password.set_subtitle(if !exists {
+                "No connections directory yet"
+            } else if l.store().is_none() && !l.is_locked() {
+                "Not opened yet"
+            } else if has_password {
+                "Set"
+            } else {
+                "None: the desktop keyring opens it"
+            });
+            set.set_label(if has_password { "_Change…" } else { "_Set…" });
+            set.set_use_underline(true);
+            remove.set_visible(has_password && has_keyring);
+        })
+    };
+    refresh();
+
+    let save = {
+        let lw = Rc::downgrade(l);
+        move |f: &dyn Fn(&mut Prefs)| {
+            if let Some(l) = lw.upgrade() {
+                let mut p = l.prefs();
+                f(&mut p);
+                l.set_prefs(p);
+            }
+        }
+    };
+    {
+        let save = save.clone();
+        start.connect_selected_notify(move |r| save(&|p| p.start = if r.selected() == 1 { Start::Manager } else { Start::Dialog }));
+    }
+    {
+        let save = save.clone();
+        files.connect_selected_notify(move |r| save(&|p| p.files_open = if r.selected() == 1 { FilesOpen::Tab } else { FilesOpen::Window }));
+    }
+    {
+        let save = save.clone();
+        tray.connect_active_notify(move |r| save(&|p| p.tray = r.is_active()));
+    }
+    lock.connect_selected_notify(move |r| save(&|p| p.lock_minutes = LOCK_CHOICES.get(r.selected() as usize).copied().unwrap_or(0)));
+    {
+        let (lw, dw, refresh) = (Rc::downgrade(l), d.downgrade(), refresh.clone());
+        set.connect_clicked(move |_| {
+            let (Some(l), Some(d)) = (lw.upgrade(), dw.upgrade()) else { return };
+            change_password(&l, &d, true, refresh.clone());
+        });
+    }
+    {
+        let (lw, dw, refresh) = (Rc::downgrade(l), d.downgrade(), refresh.clone());
+        remove.connect_clicked(move |_| {
+            let (Some(l), Some(d)) = (lw.upgrade(), dw.upgrade()) else { return };
+            change_password(&l, &d, false, refresh.clone());
+        });
+    }
+    d.present(Some(parent));
+}
+
+/// Set or change (`set`), or remove, the directory's password, opening the directory
+/// first if need be; then save it and `done`.
+fn change_password(l: &Rc<Launcher>, over: &adw::PreferencesDialog, set: bool, done: Rc<dyn Fn()>) {
+    let (lw, ow) = (Rc::downgrade(l), over.downgrade());
+    l.open_directory(
+        None,
+        Box::new(move |ok| {
+            let (true, Some(l), Some(over)) = (ok, lw.upgrade(), ow.upgrade()) else { return };
+            done();
+            let apply = {
+                let (lw, ow) = (Rc::downgrade(&l), over.downgrade());
+                move |pw: Option<zeroize::Zeroizing<String>>| {
+                    let Some(l) = lw.upgrade() else { return };
+                    let r = l.store_mut().as_mut().map(|s| s.set_password(pw.as_deref().map(String::as_str)));
+                    match r {
+                        Some(Ok(())) => {
+                            let line = format!("preferences: the directory's password {}\n", if pw.is_some() { "is set" } else { "is removed" });
+                            eprint!("{line}");
+                            let (done, ow) = (done.clone(), ow.clone());
+                            let parent = ow.upgrade().and_then(|o| o.root()).and_downcast::<gtk::Window>();
+                            l.save_directory(parent.as_ref(), move |_| done());
+                        }
+                        Some(Err(e)) => {
+                            if let Some(o) = ow.upgrade() {
+                                o.add_toast(adw::Toast::new(&format!("Couldn't change the password: {e}")));
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            };
+            if set {
+                let d = crate::prompts::new_password(
+                    "Directory password",
+                    "rustytsc asks for it when the desktop keyring can't open your connections directory, and after the directory locks. Type it twice.",
+                    "_Set",
+                    move |pw| {
+                        if let Some(pw) = pw {
+                            apply(Some(pw));
+                        }
+                    },
+                );
+                d.present(Some(&over));
+            } else {
+                let d = adw::AlertDialog::new(Some("Remove the password?"), Some("Only the desktop keyring will open the connections directory, and it can't lock any more."));
+                d.add_responses(&[("cancel", "_Cancel"), ("remove", "_Remove")]);
+                d.set_response_appearance("remove", adw::ResponseAppearance::Destructive);
+                d.set_close_response("cancel");
+                d.connect_response(None, move |_, r| {
+                    if r == "remove" {
+                        apply(None);
+                    }
+                });
+                d.present(Some(&over));
+            }
+        }),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_toml_reads_back_and_forgives() {
+        let p = Prefs { start: Start::Manager, files_open: FilesOpen::Tab, lock_minutes: 15, tray: true };
+        assert_eq!(Prefs::parse(&p.to_toml()), p);
+        assert_eq!(Prefs::parse(""), Prefs::default());
+        assert_eq!(Prefs::parse("not = [toml"), Prefs::default());
+        // Unknown values and keys keep the defaults; times are kept within a day.
+        let odd = Prefs::parse("start = \"tabs\"\nfiles_open = 3\nauto_lock_minutes = -5\ncolour = \"red\"\n");
+        assert_eq!(odd, Prefs::default());
+        assert_eq!(Prefs::parse("auto_lock_minutes = 100000").lock_minutes, 24 * 60);
+        assert!(!Prefs::parse("minimize_to_tray = \"yes\"").tray);
+        assert_eq!(Prefs::default(), Prefs { start: Start::Dialog, files_open: FilesOpen::Window, lock_minutes: 0, tray: false });
+    }
+
+    #[test]
+    fn it_locks_only_with_a_password_and_after_the_time() {
+        let min = Duration::from_secs(60);
+        assert!(should_lock(5, 5 * min, true, false));
+        assert!(!should_lock(5, 5 * min - Duration::from_secs(1), true, false));
+        assert!(!should_lock(0, 600 * min, true, false), "never");
+        assert!(!should_lock(5, 600 * min, false, false), "the keyring alone");
+        assert!(!should_lock(5, 600 * min, true, true), "an entry being edited");
+    }
+}

@@ -1375,6 +1375,7 @@ dependencies = [
  "libc",
  "promptproto",
  "rdpfile",
+ "toml",
  "zeroize",
 ]
 

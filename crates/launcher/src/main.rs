@@ -16,9 +16,11 @@ mod session_window;
 mod viewport;
 mod share;
 mod model;
+mod prefs;
 mod prompts;
 mod resize;
 mod spawn;
+mod tray;
 mod store;
 mod window;
 mod surfaces;
@@ -170,5 +172,5 @@ pub(crate) fn connect_now(launcher: &Rc<app::Launcher>, file: Option<&Path>, pas
         r.push(&host, &user);
         let _ = r.save();
     }
-    launcher.start(launch, &host, temp, None);
+    launcher.start_opened(launch, &host, temp);
 }

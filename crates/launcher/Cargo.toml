@@ -27,3 +27,5 @@ adw = { package = "libadwaita", version = "0.8", features = ["v1_5"] }
 gdk-wayland = { package = "gdk4-wayland", version = "0.10" }
 # Lines from session sockets, read on threads, to the GTK main loop.
 async-channel = "2"
+# The app's preferences (app.toml).
+toml = "1"
