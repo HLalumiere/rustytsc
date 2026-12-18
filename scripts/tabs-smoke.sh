@@ -16,10 +16,15 @@
 #   4. Charlie's tab, Statistics: Charlie is told off (the button showed it on);
 #   5. Bravo's tab, Send Ctrl+Alt+Del: only Bravo gets it;
 #   6. Bravo's own ✕ on its tab: only Bravo disconnects, two tabs stay.
+# Then closing the manager with tabs open asks first:
+#   7. Cancel: the manager stays, its sessions aren't told anything;
+#   8. Move to Windows: the manager goes, Alpha and Charlie go on in windows of their own;
+#   9. Alpha's ☰ › Move to Tab: the manager comes back with Alpha's tab;
+#  10. Disconnect: only Alpha disconnects, Charlie's window stays.
 # A picture of the chosen tab's ✕ and the buttons goes to /tmp/rt-tabs/toolbar.png. Clicks are at fixed points
 # of the 1600x1000 output: a change in the tree or tab bar layout needs them updated
 # (--keep leaves everything running; take a picture with grim to look). Interrupted, or
-# past 3 minutes, it stops the app and sway, and removes the throwaway directory and its
+# past 4 minutes, it stops the app and sway, and removes the throwaway directory and its
 # keyring entry. Build first: scripts/cargo.sh build -p rustytsc --bins --examples.
 set -u
 KEEP=${1:-}
@@ -44,7 +49,7 @@ stop() {
 }
 
 trap 'echo "interrupted: stopping the app and sway"; stop; exit 130' INT TERM
-( sleep 180; echo "FAIL: over 3 minutes, stopping"; kill -TERM $$ ) &
+( sleep 240; echo "FAIL: over 4 minutes, stopping"; kill -TERM $$ ) &
 WATCHDOG=$!
 
 [ -d "$W/data" ] && "$BIN/examples/forgetdir" "$W/data" > /dev/null
@@ -65,6 +70,18 @@ ROW_Y=(114 152 190)
 TAB_X=(492 830 1168)
 # Bravo's own close button (a tab shows one when chosen).
 BRAVO_CLOSE_X=982
+# The question on closing the manager filling the output: its buttons (lower with two
+# tabs, the text being a line longer).
+ASK_Y2=568
+ASK_Y1=558
+ASK_CANCEL_X=626
+ASK_DISCONNECT_X=800
+ASK_WINDOWS_X=974
+# A session window's ☰ and its first item (Move to Tab), from the window's left edge.
+MENU_DX=662
+MENU_Y=22
+TO_TAB_DX=584
+TO_TAB_Y=74
 
 mark() { MARK=$(wc -l < "$W/app.log"); }
 # What the fakes were told since the mark (not focus, clipboard, size or the pointer).
@@ -101,11 +118,42 @@ expect "Bravo's own ✕ disconnects Bravo only" "fake bravo.invalid: Disconnect"
 alive=$(pgrep -fc "^$BIN/examples/fakesession")
 [ "$alive" = 2 ] && pass "two sessions left (Alpha, Charlie)" || fail "two sessions left: $alive running"
 
+# 7. to 10. Closing the manager with tabs open (as its close button does).
+MANAGER="rustytsc - Connection Manager"
+has_window() { smoke_windows | grep -qxF "$1"; }
+close_manager() { swaymsg "[title=\"$MANAGER\"] kill" > /dev/null; sleep 1.5; }
+mark; close_manager
+grep -aq "manager: closing with 2 tab(s) open asks first" "$W/app.log" && pass "closing with two tabs asks" || fail "closing with two tabs asks: no question in the log"
+click "$ASK_CANCEL_X" "$ASK_Y2"
+expect "Cancel tells the sessions nothing"
+has_window "$MANAGER" && pass "Cancel keeps the manager" || fail "Cancel keeps the manager: it's gone"
+mark; close_manager; click "$ASK_WINDOWS_X" "$ASK_Y2"; sleep 1
+expect "Move to Windows tells the sessions nothing"
+if ! has_window "$MANAGER" && has_window "Alpha - rustytsc" && has_window "Charlie - rustytsc"; then
+    pass "Move to Windows: the manager closed, Alpha and Charlie in windows"
+else
+    fail "Move to Windows: windows are [$(smoke_windows | tr '\n' ';')]"
+fi
+alive=$(pgrep -fc "^$BIN/examples/fakesession")
+[ "$alive" = 2 ] && pass "both sessions go on" || fail "both sessions go on: $alive running"
+AX=$(smoke_window_x "Alpha - rustytsc")
+click "$((AX + MENU_DX))" "$MENU_Y"; click "$((AX + TO_TAB_DX))" "$TO_TAB_Y"; sleep 1
+has_window "$MANAGER" && ! has_window "Alpha - rustytsc" && pass "Alpha's Move to Tab brings the manager back" || fail "Alpha's Move to Tab: windows are [$(smoke_windows | tr '\n' ';')]"
+# Charlie's window out of the way, so the manager fills the output again.
+swaymsg '[title="Charlie - rustytsc"] move scratchpad' > /dev/null; sleep 1
+mark; close_manager
+grep -aq "manager: closing with 1 tab(s) open asks first" "$W/app.log" && pass "closing with one tab asks" || fail "closing with one tab asks: no question in the log"
+grim -s 0.5 "$W/question.png"
+click "$ASK_DISCONNECT_X" "$ASK_Y1"
+expect "Disconnect ends Alpha only" "fake alpha.invalid: Disconnect" "fake alpha.invalid: ended"
+alive=$(pgrep -fc "^$BIN/examples/fakesession")
+[ "$alive" = 1 ] && has_window "Charlie - rustytsc" && ! has_window "$MANAGER" && pass "Charlie's window stays, the manager closed" || fail "after Disconnect: $alive running, windows [$(smoke_windows | tr '\n' ';')]"
+
 kill "$WATCHDOG" 2>/dev/null
 if [ "$KEEP" = --keep ]; then
     echo "left running: WAYLAND_DISPLAY=$WAYLAND_DISPLAY XDG_DATA_HOME=$XDG_DATA_HOME XDG_CONFIG_HOME=$XDG_CONFIG_HOME, logs in $W"
 else
     stop
 fi
-[ $FAILED = 0 ] && echo "all passed (the buttons: $W/toolbar.png)" || echo "some failed (logs in $W)"
+[ $FAILED = 0 ] && echo "all passed (the buttons: $W/toolbar.png, the question: $W/question.png)" || echo "some failed (logs in $W)"
 exit $FAILED

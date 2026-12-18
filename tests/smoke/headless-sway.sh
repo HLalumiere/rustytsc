@@ -41,6 +41,26 @@ smoke_start_sway() {
     [ -n "$WAYLAND_DISPLAY" ] || { echo "sway didn't start (see $W/sway.log)"; return 2; }
     export WAYLAND_DISPLAY
     unset DISPLAY
+    # Its IPC socket, for swaymsg (closing a window as its close button does, listing them).
+    SWAYSOCK=$XDG_RUNTIME_DIR/sway-ipc.$(id -u).$(pgrep -f "sway -d -c $W/sway.cfg" | head -1).sock
+    export SWAYSOCK
+}
+
+# The titles of the windows on the output, one a line.
+smoke_windows() {
+    swaymsg -t get_tree | grep -o '"name": "[^"]*"' | sed 's/"name": "//; s/"$//' | grep -vE '^(root|__i3|__i3_scratch|HEADLESS-1|[0-9]+)$'
+}
+
+# smoke_window_x TITLE: the left edge of that window.
+smoke_window_x() {
+    swaymsg -t get_tree | python3 -c '
+import json, sys
+def walk(n):
+    if n.get("name") == sys.argv[1] and n.get("pid"):
+        print(n["rect"]["x"]); sys.exit()
+    for c in n.get("nodes", []) + n.get("floating_nodes", []):
+        walk(c)
+walk(json.load(sys.stdin))' "$1"
 }
 
 smoke_stop_sway() {

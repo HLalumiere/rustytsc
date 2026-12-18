@@ -407,6 +407,11 @@ impl Launcher {
                 let me = self.me.clone();
                 m.window().connect_close_request(move |_| {
                     if let Some(l) = me.upgrade() {
+                        // With tabs open, it asks first and closes again once answered.
+                        let open = l.manager.borrow().clone();
+                        if open.is_some_and(|m| !m.may_close()) {
+                            return glib::Propagation::Stop;
+                        }
                         // Its tabs go with it, and their sessions end. Taken out first: a tab
                         // whose session already went closes now, and looks for the manager.
                         let m = l.manager.borrow_mut().take();
