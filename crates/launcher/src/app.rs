@@ -180,6 +180,15 @@ impl Launcher {
         }
     }
 
+    /// The directory's password came or went: the manager's tree and its Lock
+    /// Directory follow (once nothing holds the directory).
+    pub fn directory_slots_changed(&self) {
+        let m = self.manager.borrow().clone();
+        if let Some(m) = m {
+            glib::idle_add_local_once(move || m.reload());
+        }
+    }
+
     /// Count input in `win` as use of the app (the auto-lock).
     fn watch(&self, win: &impl IsA<gtk::Widget>) {
         crate::prefs::watch(win, self.me.clone());

@@ -269,6 +269,7 @@ fn change_password(l: &Rc<Launcher>, over: &adw::PreferencesDialog, set: bool, d
                         Some(Ok(())) => {
                             let line = format!("preferences: the directory's password {}\n", if pw.is_some() { "is set" } else { "is removed" });
                             eprint!("{line}");
+                            l.directory_slots_changed();
                             let (done, ow) = (done.clone(), ow.clone());
                             let parent = ow.upgrade().and_then(|o| o.root()).and_downcast::<gtk::Window>();
                             l.save_directory(parent.as_ref(), move |_| done());
