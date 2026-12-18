@@ -1868,6 +1868,28 @@ expect = [
 require_log = ["session 1: connected", "runner: killed session 1", "session 1: exited (signal 9)", "error shown: The connection to ", "ended unexpectedly"]
 exit = "any"
 
+# Closing the manager with tabs open asks first (the PLAN's manager design).
+[[case]]
+id = "U23"
+area = "launcher"
+title = "Closing the manager with tabs open asks first"
+group = "manager-close"
+test_server = true
+requires = ["launcher"]
+launcher = true
+no_connect = true
+before = ["--import={file}", "--import={file}"]
+args = ["--manager"]
+env = { XDG_DATA_HOME = "local/livetest/directory-data" }
+expect = [
+    { see = "Two tabs, U23 and U23 (2).", do = ["Double-click U23, then U23 (2) (any user name and password, if asked)."] },
+    { see = "It asks: Cancel, Disconnect or Move to Windows. Cancel keeps the manager and both tabs.", do = ["Close the manager with its ✕, then click Cancel."] },
+    { see = "The manager closes; both connections go on, each in a window of its own.", do = ["Close the manager again, click Move to Windows.", "Move the pointer in each window."] },
+    { see = "The manager comes back with U23 in a tab.", do = ["In U23's window: ☰ › Move to Tab."] },
+    { see = "Disconnect ends U23 only; U23 (2)'s window stays and still draws.", do = ["Close the manager, click Disconnect.", "Then close U23 (2)'s window."] },
+]
+require_log = ["2 connections added.", "session 1: connected", "session 2: connected", "manager: closing with 2 tab(s) open asks first", "manager: closing answered: cancel", "manager: closing answered: windows", "manager: closing with 1 tab(s) open asks first", "manager: closing answered: disconnect", "session 1: ended"]
+
 [[case]]
 id = "U19"
 area = "launcher"

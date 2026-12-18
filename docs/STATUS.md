@@ -8,7 +8,7 @@ Main is at 0.82.0: about 82 % of the project by the 2026-12-17 count (PLAN.md, "
 ## Left to do
 On this machine:
 - **Live runs skipped at the P6 merge (the user, 2026-12-17):** A29, U10 and U18 need a rerun after their case fixes, and U7 after finding why its later starts didn't reach the running rustytsc (handing over works on the headless sway; all WSL shells share one D-Bus session bus). All four run on the test server: `bash tests/live/run.sh --only A29,U7,U10,U18` (lock the keyring before A29).
-- **The manager (PLAN.md, "The app" §4), left from its design:** closing it with tabs open should ask (disconnect them, move them to their own windows, or cancel); today it disconnects them. The app's own preferences (start mode, where files open, auto-lock), planned in `~/.config/rustytsc/app.toml`, don't exist yet.
+- **The manager (PLAN.md, "The app" §4), left from its design:** the app's own preferences (start mode, where files open, auto-lock), planned in `~/.config/rustytsc/app.toml`, don't exist yet.
 - **P7, the part that isn't bare metal:** tab thumbnails.
 - **RemoteApp:** transparency for layered popups (Windows 11's Snap Layouts bar shows black). The `remoteapp-notepad` group (K1 to K8) failed K5, K6 and K1 on 2026-12-08 at midnight; the fixes followed (cc179bb, ef906ca, 91ac2d2) and K10 passed later, but the group hasn't been run again through the runner.
 - **MS-RDPEMSC**, the mouse cursor channel: our own client plugin (FreeRDP has only the server side).
@@ -45,3 +45,6 @@ Open from the security audit of 2026-12-02 ([archive](archive/STATUS-REVIEWS.md#
 - RemoteApp: screen-sized layered popups (Windows 11's Snap Layouts bar while dragging) show black until layered windows get alpha.
 - Cameras on WSL: over USB/IP, some frames at 1280×720 and every one at 1920×1080 arrive cut short, so the picture stays black at large sizes (Windows' Camera app picks 1080p); 960×540 works. Bare metal isn't affected.
 - Remote audio crackling ([issue #1](https://github.com/HLalumiere/rustytsc/issues/1)) is fixed by our own rdpsnd device (see "M4 audio diagnosis" and PLAN.md, "Audio playback").
+
+## The app after P6 (branch `manager-close`)
+- **Closing the manager with tabs open asks first (2026-12-18):** Cancel, Disconnect (ends their sessions, as closing it did before) or Move to Windows (the default: each tab's session goes on in a window of the app, as the tab bar's button moves one). `Manager::may_close`, called from the window's close request; once answered the window closes again without asking. A window moved from a tab starts at the tab view's size (a tab never shown had no size of its own). The app logs `manager: closing with N tab(s) open asks first` and `manager: closing answered: …`. `scripts/tabs-smoke.sh` checks all three answers with fake sessions on the headless sway (17 checks pass), and live case U23 (group `manager-close`, test server) has you try them; not run live yet. The fake session and these lines now write each line at once: in the shared log, a line could be cut by another process's.
