@@ -1890,6 +1890,33 @@ expect = [
 ]
 require_log = ["2 connections added.", "session 1: connected", "session 2: connected", "manager: closing with 2 tab(s) open asks first", "manager: closing answered: cancel", "manager: closing answered: windows", "manager: closing with 1 tab(s) open asks first", "manager: closing answered: disconnect", "session 1: ended"]
 
+# The app's own preferences (the PLAN's manager design): the directory's password and
+# lock live here; start mode, files in a tab and the notification area are smoke-tested
+# (scripts/prefs-smoke.sh).
+[[case]]
+id = "U24"
+area = "launcher"
+title = "The app's preferences: the directory's password and lock"
+group = "preferences"
+test_server = true
+requires = ["launcher"]
+launcher = true
+no_connect = true
+before = ["--import={file}"]
+args = ["--manager"]
+env = { XDG_DATA_HOME = "local/livetest/directory-data" }
+expect = [
+    { see = "Preferences shows Start with, Open connections from files in, and Password.", do = ["☰ › Preferences…"] },
+    "Minimize to the notification area: greyed where there is none (its tooltip says why).",
+    "Lock it after: greyed (no password yet).",
+    { see = "The password is set, and Lock it after isn't greyed any more.", do = ["Password › Set…: type a password twice."] },
+    { see = "The manager says Directory locked; the tree is gone.", do = ["Close Preferences; ☰ › Lock Directory."] },
+    { see = "It asks for the directory's password (the keyring doesn't open it now), then shows U24 again.", do = ["Click Unlock…, type the password."] },
+    { see = "The password is removed; Lock it after is greyed again.", do = ["☰ › Preferences… › Password › Remove, then Remove."] },
+    { see = "The connection dialog has a minimize button beside close.", do = ["☰ › New Connection Dialog; close it and the manager."] },
+]
+require_log = ["1 connection added.", "preferences: the directory's password is set", "directory: locked", "directory: unlocked", "preferences: the directory's password is removed"]
+
 [[case]]
 id = "U19"
 area = "launcher"

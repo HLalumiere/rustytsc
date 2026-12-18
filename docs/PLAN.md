@@ -129,7 +129,7 @@ Done (P3): the file format (3.1), keys, the keyring and memory (3.2), and inheri
   - **Right: an `AdwTabView` with an `AdwTabBar`.** With no tabs, it shows the selected item's details and a quick-connect box. `AdwTabOverview` shows live thumbnails of every tab.
   - **The editor** for a connection or group has the catalog pages with inherit toggles, opened as a pane or a dialog. Groups use the same editor, minus per-connection rows.
 - **Closing the manager with sessions running** asks: disconnect them all, move them to their own windows, or cancel. (Done 2026-12-18 for its tabs, live case U23; sessions in windows of their own aren't the manager's and go on.)
-- **Settings for the app itself** (start mode, where files open, auto-lock, directory password) live in a small preferences dialog, stored in `~/.config/rustytsc/app.toml`.
+- **Settings for the app itself** (start mode, where files open, auto-lock, directory password) live in a small preferences dialog, stored in `~/.config/rustytsc/app.toml`. (Done 2026-12-18, with minimizing the manager and the dialog to the notification area; live case U24.)
 
 ### 5. Tabs with viewports
 
