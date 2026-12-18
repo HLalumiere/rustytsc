@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# Smoke test for the app's preferences (app.toml, ☰ › Preferences…), without a remote
+# computer: what plain rustytsc opens, where a connection from a file shows, and
+# minimizing to the notification area.
+#
+# Usage: scripts/prefs-smoke.sh [--keep]
+#
+# Runs on a private D-Bus session bus (dbus-run-session), with a headless sway
+# (tests/smoke/headless-sway.sh), a stand-in notification area
+# (tests/smoke/fake-sni-watcher.py), a throwaway config folder, and the debug rustytsc
+# with the fake session (crates/launcher/examples/fakesession.rs). Each start is a new
+# rustytsc with an app.toml written first:
+#   1. start = manager, minimize_to_tray: plain rustytsc opens the manager alone;
+#   2. its minimize button hides it, and its icon (the app's pixels) is in the
+#      notification area;
+#   3. clicking the icon brings the manager back, and the icon goes;
+#   4. ☰ › Preferences…, its notification-area switch off: app.toml says so, and the
+#      minimize button then leaves the manager where it was (no icon);
+#   5. files_open = tab: rustytsc FILE opens the manager with the connection in a tab;
+#   6. files_open = window: rustytsc FILE opens the connection in a window, no manager;
+#   7. start = dialog: plain rustytsc opens the connection dialog.
+# Pictures of the menu and the preferences go to /tmp/rt-prefs. Clicks are at fixed points
+# of the 1600x1000 output. Past 4 minutes, or interrupted, it stops everything. Build
+# first: scripts/cargo.sh build -p rustytsc --bins --examples.
+if [ -z "${RT_PRIVATE_BUS:-}" ]; then
+    RT_PRIVATE_BUS=1 exec dbus-run-session -- bash "$0" "$@" 2> >(grep -v "dbus-daemon\|SpiRegistry" >&2)
+fi
+set -u
+KEEP=${1:-}
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+BIN=${CARGO_TARGET_DIR:-$HOME/.cache/rustytsc/target}/debug
+W=/tmp/rt-prefs
+FAILED=0
+WATCH=
+source "$ROOT/tests/smoke/headless-sway.sh"
+
+pass() { echo "PASS: $*"; }
+fail() { echo "FAIL: $*"; FAILED=1; }
+
+for f in "$BIN/rustytsc" "$BIN/examples/fakesession"; do
+    [ -x "$f" ] || { echo "$f is missing: scripts/cargo.sh build -p rustytsc --bins --examples"; exit 2; }
+done
+
+stop_app() {
+    pkill -TERM -f "^$BIN/rustytsc --new-instance --session-output=inherit" 2>/dev/null && sleep 1
+    pkill -f "^$BIN/examples/fakesession" 2>/dev/null
+}
+stop() {
+    stop_app
+    [ -n "$WATCH" ] && kill "$WATCH" 2>/dev/null
+    smoke_stop_sway
+}
+
+trap 'echo "interrupted: stopping the app and sway"; stop; exit 130' INT TERM
+( sleep 240; echo "FAIL: over 4 minutes, stopping"; kill -TERM $$ ) &
+WATCHDOG=$!
+
+rm -rf "$W"; mkdir -p "$W/config/rustytsc" "$W/data"
+smoke_build_helpers || exit 2
+printf 'full address:s:alpha.invalid\r\nscreen mode id:i:1\r\n' > "$W/Alpha.rdp"
+export XDG_DATA_HOME=$W/data XDG_CONFIG_HOME=$W/config
+python3 "$ROOT/tests/smoke/fake-sni-watcher.py" > "$W/watcher.log" 2>&1 &
+WATCH=$!
+smoke_start_sway < /dev/null || { stop; exit 2; }
+for _ in $(seq 20); do grep -q "watcher ready" "$W/watcher.log" && break; sleep 0.2; done
+
+MANAGER="rustytsc - Connection Manager"
+# The manager's minimize and ☰ buttons, its menu's Preferences…, and the preferences'
+# notification-area switch (the manager filling the output).
+MIN_X=1502; MENU_X=1462; BAR_Y=22
+PREFS_Y=298; PREFS_X=1426
+TRAY_SWITCH_X=1028; TRAY_SWITCH_Y=574
+
+# run APP_TOML [ARGS...]: a new rustytsc with that app.toml.
+run() {
+    stop_app
+    printf '%b' "$1" > "$W/config/rustytsc/app.toml"
+    shift
+    GDK_BACKEND=wayland setsid nohup "$BIN/rustytsc" --new-instance --session-output=inherit --session-binary="$BIN/examples/fakesession" "$@" > "$W/app.log" 2>&1 < /dev/null &
+    sleep 4
+}
+windows() { smoke_windows | tr '\n' ';'; }
+
+# 1. to 4. The manager first, and the notification area.
+run 'start = "manager"\nminimize_to_tray = true\n'
+[ "$(windows)" = "$MANAGER;" ] && pass "start = manager: plain rustytsc opens the manager alone" || fail "start = manager: windows [$(windows)]"
+click "$MIN_X" "$BAR_Y"
+NAME=$(grep -o 'org.kde.StatusNotifierItem-[0-9]*-1' "$W/watcher.log" | head -1)
+if [ -z "$(windows)" ] && [ -n "$NAME" ]; then pass "minimize hides the manager, its icon is in the notification area"; else fail "minimize: windows [$(windows)], icon [$NAME]"; fi
+pixmap=$(gdbus call --session --dest "$NAME" --object-path /StatusNotifierItem --method org.freedesktop.DBus.Properties.Get org.kde.StatusNotifierItem IconPixmap 2>&1)
+case "$pixmap" in "(<[(64, 64, [byte "*) pass "the icon has the app's 64x64 pixels" ;; *) fail "the icon's pixels: ${pixmap:0:80}" ;; esac
+gdbus call --session --dest "$NAME" --object-path /StatusNotifierItem --method org.kde.StatusNotifierItem.Activate 0 0 > /dev/null
+sleep 1.5
+if [ "$(windows)" = "$MANAGER;" ] && grep -q "^gone $NAME" "$W/watcher.log"; then pass "clicking the icon brings the manager back, and the icon goes"; else fail "the icon clicked: windows [$(windows)], watcher [$(tr '\n' ';' < "$W/watcher.log")]"; fi
+click "$MENU_X" "$BAR_Y"; grim -s 0.5 "$W/menu.png"
+click "$PREFS_X" "$PREFS_Y"; sleep 0.5; grim -s 0.5 "$W/preferences.png"
+click "$TRAY_SWITCH_X" "$TRAY_SWITCH_Y"
+grep -q "^minimize_to_tray = false" "$W/config/rustytsc/app.toml" && pass "the preferences' switch writes app.toml" || fail "the preferences' switch: app.toml is [$(grep -v '^#' "$W/config/rustytsc/app.toml" | tr '\n' ';')]"
+timeout 10 "$W/vk" +1 -1 s300  # Escape closes the preferences
+registered=$(grep -c "^registered" "$W/watcher.log")
+click "$MIN_X" "$BAR_Y"
+[ "$(windows)" = "$MANAGER;" ] && [ "$(grep -c "^registered" "$W/watcher.log")" = "$registered" ] && pass "switched off, minimize leaves the notification area alone" || fail "switched off: windows [$(windows)], icons registered $(grep -c "^registered" "$W/watcher.log")"
+
+# 5. to 7. Where a file's connection shows; the dialog first.
+run 'files_open = "tab"\n' "$W/Alpha.rdp"
+if [ "$(windows)" = "$MANAGER;" ] && grep -aq "^fake alpha.invalid: connected" "$W/app.log"; then pass "files_open = tab: the file's connection is in a tab of the manager"; else fail "files_open = tab: windows [$(windows)]"; fi
+run 'files_open = "window"\n' "$W/Alpha.rdp"
+w=$(windows)
+if [ -n "$w" ] && [[ "$w" != *"$MANAGER"* ]] && grep -aq "^fake alpha.invalid: connected" "$W/app.log"; then pass "files_open = window: the file's connection is in a window of its own ($w)"; else fail "files_open = window: windows [$w]"; fi
+run 'start = "dialog"\n'
+w=$(windows)
+[ "$w" = "rustytsc - Remote Desktop Connection;" ] && pass "start = dialog: plain rustytsc opens the dialog" || fail "start = dialog: windows [$w]"
+
+kill "$WATCHDOG" 2>/dev/null
+if [ "$KEEP" = --keep ]; then
+    echo "left running: WAYLAND_DISPLAY=$WAYLAND_DISPLAY, logs in $W"
+    wait
+else
+    stop
+fi
+[ $FAILED = 0 ] && echo "all passed (pictures: $W/menu.png, $W/preferences.png)" || echo "some failed (logs in $W)"
+exit $FAILED
