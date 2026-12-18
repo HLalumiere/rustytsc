@@ -10,7 +10,6 @@ On this machine:
 - **Live runs skipped at the P6 merge (the user, 2026-12-17):** A29, U10 and U18 need a rerun after their case fixes, and U7 after finding why its later starts didn't reach the running rustytsc (handing over works on the headless sway; all WSL shells share one D-Bus session bus). All four run on the test server: `bash tests/live/run.sh --only A29,U7,U10,U18` (lock the keyring before A29).
 - **RemoteApp:** transparency for layered popups (Windows 11's Snap Layouts bar shows black). The `remoteapp-notepad` group (K1 to K8) failed K5, K6 and K1 on 2026-12-08 at midnight; the fixes followed (cc179bb, ef906ca, 91ac2d2) and K10 passed later, but the group hasn't been run again through the runner.
 - **MS-RDPEMSC**, the mouse cursor channel: our own client plugin (FreeRDP has only the server side).
-- **Location from GeoClue** (a fixed position works).
 - **CI** (build, unit tests, clippy and `cargo audit` on every push), then Flatpak, deb and rpm. Crates stay `publish = false` until a naming pass.
 
 Needing a setup we don't have here:
@@ -18,7 +17,7 @@ Needing a setup we don't have here:
 - RD Gateway (`/g:` exists, untested), KDC proxy, Kerberos against a real KDC, Entra ID (an Entra-joined host; its token callback needs a C shim, being variadic).
 - Monitors left of or above the primary (the framebuffer origin).
 
-Needs a bare-metal Linux desktop: zero-copy H.264 ([#2](https://github.com/HLalumiere/rustytsc/issues/2)), relative mouse, fractional scaling, and Wi-Fi for UDP. Also retest there the video frame rate with the host at 60 (`DWMFRAMEINTERVAL` 15), against the WSLg figures of 2026-12-17: a tab at 2560x1360, held to 33 to 50 by the GPU read-back (and whether handing the app GPU pictures without the copy, the `dmabuf` flag in `ToApp::Hello`, can remove it), a tab at 1080p (60 to 62), and the session's own full-screen window (37 to 57, paced by frame callbacks).
+Needs a bare-metal Linux desktop: location from GeoClue (WSL has none; a fixed position works, and the test host's location services are off by policy), zero-copy H.264 ([#2](https://github.com/HLalumiere/rustytsc/issues/2)), relative mouse, fractional scaling, and Wi-Fi for UDP. Also retest there the video frame rate with the host at 60 (`DWMFRAMEINTERVAL` 15), against the WSLg figures of 2026-12-17: a tab at 2560x1360, held to 33 to 50 by the GPU read-back (and whether handing the app GPU pictures without the copy, the `dmabuf` flag in `ToApp::Hello`, can remove it), a tab at 1080p (60 to 62), and the session's own full-screen window (37 to 57, paced by frame callbacks).
 
 Set aside: B4's one-off drop after leaving fullscreen (2026-12-02 22:36, UDP tunnel up; the server closed the connection after rdpgfx got a PDU of length 0). It hasn't come back in later runs, so it's treated as resolved until it shows up again. If it does: rerun B4 with `--log-filter=com.freerdp.core.multitransport:DEBUG`, then with `--tcp-only`; if it's the tunnel, it's an upstream FreeRDP report.
 

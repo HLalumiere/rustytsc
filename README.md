@@ -153,10 +153,11 @@ Tested live on WSLg with Notepad.
 - Shortcut capture and relative mouse mode (built, see above).
 - RemoteApp windows showing the remote program's icon (built, see above).
 - Zero-copy H.264: decoded frames stay on the GPU ([#2](https://github.com/HLalumiere/rustytsc/issues/2)).
+- Location from the system's position (GeoClue; a fixed position works today).
 
 ### Planned
 - **Audio:** a native PipeWire output (playback goes through PulseAudio today, which PipeWire desktops also serve), and a choice of audio formats by link speed.
-- **Devices:** smart cards, serial ports, and the system's position (GeoClue) for location.
+- **Devices:** smart cards and serial ports.
 - **The mouse cursor channel** (MS-RDPEMSC): our own client plugin, since FreeRDP has only the server side.
 - **Touch and pen**, with pressure and tilt.
 - **RD Gateway:** HTTP, WebSocket and RPC, with its own credentials. The `/g:` switch exists but isn't tested yet.
