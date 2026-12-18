@@ -31,7 +31,8 @@ pub struct Manager {
     right: gtk::Stack,
     /// Sessions shown in tabs.
     tabs: adw::TabView,
-    /// The tab whose context menu is open.
+    /// Closing with tabs open was answered: the window may close.
+    close_answered: Cell<bool>,
     me: Weak<Manager>,
 }
 
@@ -93,6 +94,7 @@ impl Manager {
             rebuilding: Cell::new(false),
             right: gtk::Stack::new(),
             tabs: adw::TabView::new(),
+            close_answered: Cell::new(false),
             me: me.clone(),
         });
         m.build();
@@ -1024,12 +1026,58 @@ impl Manager {
         let page = self.page_of(widget)?;
         // SAFETY: as in the close handler.
         let v = unsafe { page.child().data::<crate::viewport::Viewport>("viewport") }.map(|v| unsafe { v.as_ref() }.clone())?;
-        // The window starts with the tab's size.
-        let scale = widget.native().and_then(|n| n.surface()).map_or(1.0, |s| s.scale());
-        let size = ((f64::from(widget.width()) * scale) as u32, (f64::from(widget.height()) * scale) as u32);
+        // The window starts with the tab's size: the tab view's, which a tab never
+        // shown hasn't been given yet.
+        let scale = self.tabs.native().and_then(|n| n.surface()).map_or(1.0, |s| s.scale());
+        let size = ((f64::from(self.tabs.width()) * scale) as u32, (f64::from(self.tabs.height()) * scale) as u32);
+        let size = Some(size).filter(|&(w, h)| w > 0 && h > 0);
         self.close_tab_of(widget, true);
         let l = self.launcher()?;
-        Some(l.show_in_window(&v, Some(size)))
+        Some(l.show_in_window(&v, size))
+    }
+
+    /// Whether the window may close now. With tabs open it asks first (disconnect
+    /// them, move them to windows of their own, or cancel), and closes again once
+    /// answered.
+    pub fn may_close(self: &Rc<Self>) -> bool {
+        let n = self.tabs.n_pages();
+        if n == 0 || self.close_answered.get() {
+            return true;
+        }
+        // One write each: the sessions may share this log (--session-output=inherit).
+        let line = format!("manager: closing with {n} tab(s) open asks first\n");
+        eprint!("{line}");
+        let body = if n == 1 {
+            "A connection is open in a tab. Disconnect ends its session; Move to Windows keeps it going in a window of its own.".to_owned()
+        } else {
+            format!("{n} connections are open in tabs. Disconnect ends their sessions; Move to Windows keeps them going in windows of their own.")
+        };
+        let d = adw::AlertDialog::new(Some("Close the Connection Manager?"), Some(&body));
+        d.add_responses(&[("cancel", "_Cancel"), ("disconnect", "_Disconnect"), ("windows", "_Move to Windows")]);
+        d.set_response_appearance("disconnect", adw::ResponseAppearance::Destructive);
+        d.set_response_appearance("windows", adw::ResponseAppearance::Suggested);
+        d.set_default_response(Some("windows"));
+        d.set_close_response("cancel");
+        let me = self.me.clone();
+        d.connect_response(None, move |_, r| {
+            let Some(m) = me.upgrade() else { return };
+            let line = format!("manager: closing answered: {r}\n");
+            eprint!("{line}");
+            match r {
+                "windows" => {
+                    let pages: Vec<gtk::Widget> = (0..m.tabs.n_pages()).map(|i| m.tabs.nth_page(i).child()).collect();
+                    for w in pages {
+                        m.move_tab_to_window(&w);
+                    }
+                }
+                "disconnect" => {}
+                _ => return,
+            }
+            m.close_answered.set(true);
+            m.win.close();
+        });
+        d.present(Some(&self.win));
+        false
     }
 
     /// Show the next (`true`) or previous remote monitor in the tab the menu is for.

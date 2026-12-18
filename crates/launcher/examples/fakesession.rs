@@ -38,7 +38,11 @@ fn colour(name: &str) -> [u8; 4] {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let name = name_of(&args);
-    let log = |what: &str| eprintln!("fake {name}: {what}");
+    // One write a line: the app and the other fakes share the log.
+    let log = |what: &str| {
+        let line = format!("fake {name}: {what}\n");
+        eprint!("{line}");
+    };
     let (Some(prompt_fd), Some(host_fd)) = (fd_arg(&args, promptproto::OPTION), fd_arg(&args, hostproto::OPTION)) else {
         log("needs --prompt-fd and --host-fd (run it from the app)");
         std::process::exit(2);
