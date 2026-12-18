@@ -71,7 +71,7 @@ struct Shown {
 
 /// Whether `x`, `y` in `row` is over one of its controls: a switch, list, entry, number
 /// or button (which have their own tooltip or none).
-fn over_control(row: &gtk::Widget, x: i32, y: i32) -> bool {
+pub(crate) fn over_control(row: &gtk::Widget, x: i32, y: i32) -> bool {
     let mut w = row.pick(x as f64, y as f64, gtk::PickFlags::INSENSITIVE);
     while let Some(c) = w {
         if &c == row {
@@ -349,6 +349,10 @@ impl Dialog {
         self.win.clone().upcast()
     }
 
+    pub fn app_window(&self) -> adw::ApplicationWindow {
+        self.win.clone()
+    }
+
     /// The file it edits (None: Default.rdp).
     pub fn path(&self) -> Option<PathBuf> {
         self.doc.borrow().path.clone()
@@ -365,6 +369,9 @@ impl Dialog {
 
     fn build(self: &Rc<Self>) {
         let header = adw::HeaderBar::new();
+        // Minimize beside close, as mstsc's dialog has.
+        let layout = gtk::Settings::default().and_then(|s| s.gtk_decoration_layout()).map(|l| l.to_string()).unwrap_or_default();
+        header.set_decoration_layout(Some(&crate::manager::with_minimize(&layout)));
         // The menu: Open, Save, Save As.
         let menu = gio::Menu::new();
         if self.entry.is_none() {
@@ -377,6 +384,7 @@ impl Dialog {
             menu.append(Some("Save as ._rdp File…"), Some("win.save-as"));
         }
         menu.append_submenu(Some("A_ppearance"), &crate::appearance::menu());
+        menu.append(Some("_Preferences…"), Some("win.preferences"));
         // Our icon where Windows puts a window's (built in: shown before any install).
         let icon = gtk::Image::from_paintable(Some(&app_icon()));
         icon.set_pixel_size(20);
@@ -384,7 +392,7 @@ impl Dialog {
         header.pack_start(&icon);
         let menu_button = gtk::MenuButton::builder().icon_name("open-menu-symbolic").menu_model(&menu).tooltip_text("Connection settings").build();
         header.pack_end(&menu_button);
-        for (name, f) in [("open", Self::ask_open as fn(&Rc<Self>)), ("save", Self::save), ("save-as", Self::ask_save_as), ("save-directory", Self::save_to_directory), ("manager", Self::manager)] {
+        for (name, f) in [("open", Self::ask_open as fn(&Rc<Self>)), ("save", Self::save), ("save-as", Self::ask_save_as), ("save-directory", Self::save_to_directory), ("manager", Self::manager), ("preferences", Self::preferences)] {
             let a = gio::SimpleAction::new(name, None);
             let me = Rc::downgrade(self);
             a.connect_activate(move |_, _| {
@@ -1329,6 +1337,12 @@ Only when {}", why.join(" and "));
     fn manager(self: &Rc<Self>) {
         if let Some(l) = self.launcher.upgrade() {
             l.show_manager_from(self);
+        }
+    }
+
+    fn preferences(self: &Rc<Self>) {
+        if let Some(l) = self.launcher.upgrade() {
+            crate::prefs::show(&l, &self.win);
         }
     }
 

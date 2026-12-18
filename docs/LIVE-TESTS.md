@@ -4,7 +4,7 @@ A repeatable full live test of everything rustytsc supports, against a real Wind
 1. asks once for the **host and your credentials**, if a chosen case connects (the launcher's own cases, such as the share buttons, don't);
 2. probes what this machine can do;
 3. asks which monitors to use, if a chosen case uses them;
-4. runs the catalogue's 125 cases in **70 groups**, one connection each, named after what they test: a group is a shared session's cases, or a case alone ([LIVE-TEST-GROUPS.md](LIVE-TEST-GROUPS.md) walks through them in order);
+4. runs the catalogue's 126 cases in **71 groups**, one connection each, named after what they test: a group is a shared session's cases, or a case alone ([LIVE-TEST-GROUPS.md](LIVE-TEST-GROUPS.md) walks through them in order);
 5. writes each group's `.rdp` file from scratch and connects once for the whole group.
 
 For each case it shows what to do and what counts as a pass, checks the session log automatically where it can, and asks you to approve each case. Cases that can't work here are marked **skipped, with the reason**, without launching anything. At the end Claude reads the results and reports, then files issues for failures if you want.
@@ -35,7 +35,7 @@ Status: **built** (2026-11-30): `crates/livetest` (generator, runner, sanitiser)
 - **Certificate:** the first case asks the usual certificate question. Answer `a` (always) once and later cases connect without asking.
 
 ### The test server: no host or account for what only our side decides
-Cases marked `test_server = true` (a session's setup, or a lone case) connect to FreeRDP's Sample server instead of the remote computer: 44 of the 125, listed as *On the test server* in [LIVE-TEST-GROUPS.md](LIVE-TEST-GROUPS.md) and marked "(test server)" in the results. A run of only those asks for no host or account.
+Cases marked `test_server = true` (a session's setup, or a lone case) connect to FreeRDP's Sample server instead of the remote computer: 45 of the 126, listed as *On the test server* in [LIVE-TEST-GROUPS.md](LIVE-TEST-GROUPS.md) and marked "(test server)" in the results. A run of only those asks for no host or account.
 - **What it is:** `vendor/FreeRDP/server/Sample`, built once into `~/.cache/rustytsc/test-server` (`scripts/test-server.sh --build-only`, which the runner calls the first time). The runner starts it on 127.0.0.1:33890 with a certificate made for the run, and stops it at the end (it also dies with the runner). Its output goes to `local/livetest/test-server.log`.
 - **What it offers:** TLS without NLA, so any account signs in (the runner uses `rustytsc-test`); RemoteFX or NSCodec drawing, not the graphics pipeline; sound and the microphone. No clipboard, drives, printers, USB, RemoteApp, Display Control or UDP. Its desktop is a grey background with an icon that follows the pointer.
 - **Which cases go there:** those whose every check means the same against it: file parsing and trust, consent, credentials and the keyring, options, the window and full screen, the launcher's dialogs. Not those about remote content (video, Notepad, the security screen) or a channel it lacks. A check that would pass for nothing there keeps its case on the remote computer: A9 and A10 check that no drive or printer is registered, which the Sample server never asks for.
@@ -104,7 +104,7 @@ A `[[session]]` in the catalogue holds one setup (keys, switches, environment, c
 
 A case joins a session only if its checks hold in that setup. `kill = "app"` or `"session"` has the runner kill that part (SIGKILL) once the app says the session connected, then check that the other one still runs when the case's lines have come (P6: the app and its sessions survive each other); after a killed app it ends the session left behind itself. A case that needs what an earlier one left (A26, A27 and A29 sign in with the credentials A25 saved) names it in `after`; picked without it, the runner adds it and says so. When a log check depends on the setup, it is worded for the shared one (I1 and I2 share one drive line).
 
-**Automatic cases** (`auto = true`, 47 of the 125) are those the log decides alone: a sign-in, a log line, a backend that must or mustn't load, a skipped drive. The runner asks no verdict for them. It waits until the session signs in (its own `signed in to the remote computer` line, which shows whatever FreeRDP's log levels are) and the case's required lines appear, or the session ends, or 2 minutes pass, then judges from the checks. When the case is the group's last, it closes the session itself. They aren't in the group guide.
+**Automatic cases** (`auto = true`, 47 of the 126) are those the log decides alone: a sign-in, a log line, a backend that must or mustn't load, a skipped drive. The runner asks no verdict for them. It waits until the session signs in (its own `signed in to the remote computer` line, which shows whatever FreeRDP's log levels are) and the case's required lines appear, or the session ends, or 2 minutes pass, then judges from the checks. When the case is the group's last, it closes the session itself. They aren't in the group guide.
 
 **Quiet console:** the session's output goes only to the log. The certificate question, its details, and the sign-in prompts write to the terminal directly, so they still show. When a session ends unexpectedly, the runner prints how it ended (exit code or signal) and its last non-INFO log lines.
 
@@ -312,6 +312,7 @@ Every U case starts `rustytsc` (the launcher) with `--session-binary` and `--ses
 | U21 the app dies | test server; the case's file opened with `rustytsc` (a window of the app); `kill = "app"` | | The session moves to a window of its own and stays connected | `runner: killed the app`, `host: the app went away; the session moves to a window of its own`; never `Connection failed`; the session still runs (auto) | |
 | U22 a session crashes | test server; as U21; `kill = "session"` | | The app stays and shows "The connection to … ended unexpectedly." | `runner: killed session 1`, `session 1: exited (signal 9)`, `error shown: The connection to … ended unexpectedly`; the app still runs (auto) | |
 | U23 closing the manager with tabs open | test server; `rustytsc --manager` with the case's file imported twice (U23, U23 (2)) into a throwaway `XDG_DATA_HOME` | Double-click both; close the manager: Cancel; again: Move to Windows; ☰ › Move to Tab in U23's window; close the manager: Disconnect | It asks each time; Cancel keeps everything, Move to Windows keeps both sessions in windows, Disconnect ends only the tab's session | |
+| U24 the app's preferences | test server; `rustytsc --manager` with the case's file imported into a throwaway `XDG_DATA_HOME` | ☰ › Preferences…; set the directory's password; ☰ › Lock Directory; Unlock…; remove the password; the dialog's title bar | The preferences show their rows (the notification area greyed where there is none); a password makes the lock possible; locked, only the password opens the directory; the dialog has minimize | |
 | U19 shortcuts in a tab and a window | `rustytsc --manager` with the case's file (`keyboardhook:i:1`) imported into a throwaway `XDG_DATA_HOME` | Alt+Tab and the Windows key with the tab focused, then with the manager's search field focused, then in a window like the manager's | They reach the remote while its desktop has focus, in the tab and the window, and stay local from the manager's own fields | shortcut-inhibit |
 
 ### S. Settings in the file (`rustytsc` keys)
@@ -323,7 +324,7 @@ The session's own options and FreeRDP settings with no `.rdp` key are `rustytsc 
 | S2 untrusted file | the same, plus a SOCKS proxy to 127.0.0.1:9 and TLS and NLA off | | Connects directly; the renderer applies, the debug logging doesn't | `signed in`; never `rendering with EGL/GLES` or `stats: ` (auto) | |
 
 ## Procedure for Claude ("full live test")
-1. Check usage. A full run is long: 125 cases in 70 groups, more than an hour of your time (G5 alone is 10 minutes). Offer a subset (`--area`, `--only`) if the run won't fit.
+1. Check usage. A full run is long: 126 cases in 71 groups, more than an hour of your time (G5 alone is 10 minutes). Offer a subset (`--area`, `--only`) if the run won't fit.
 2. Build:
    - `scripts/cargo.sh build -p rustytsc-session -p rustytsc` (the launcher, for the U cases) and `--release -p rustytsc-session` (D5);
    - the system build if it applies (`CARGO_TARGET_DIR=~/.cache/rustytsc/target-system scripts/cargo.sh build -p rustytsc-session --features system`, for H4);

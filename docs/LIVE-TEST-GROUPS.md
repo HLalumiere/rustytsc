@@ -1,9 +1,9 @@
 # Live test groups
 
-The whole live test in run order: 70 groups, one connection each. Each group lists the cases that need you, by title: the runner shows what to check in each, with the steps where they aren't obvious. The other 45 cases are **automatic**: the runner judges them from the log. The setup of each group is in [`tests/live/cases.toml`](../tests/live/cases.toml); [LIVE-TESTS.md](LIVE-TESTS.md) has the design. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
+The whole live test in run order: 71 groups, one connection each. Each group lists the cases that need you, by title: the runner shows what to check in each, with the steps where they aren't obvious. The other 45 cases are **automatic**: the runner judges them from the log. The setup of each group is in [`tests/live/cases.toml`](../tests/live/cases.toml); [LIVE-TESTS.md](LIVE-TESTS.md) has the design. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
 
 ## How a group runs
-- The runner prints `=== Group N/70: <name> ===` and connects once. The session's output goes to its log; only the certificate question and sign-in prompts show in the terminal.
+- The runner prints `=== Group N/71: <name> ===` and connects once. The session's output goes to its log; only the certificate question and sign-in prompts show in the terminal.
 - **The test panel**, at the top right of the session window, shows each case's checks, with their steps:
   1. go through them, then click **Done** (D5: **Sample CPU**);
   2. the automatic checks show: click **Pass**, **Fail**, **Skip** or **Retry**.
@@ -17,7 +17,7 @@ The whole live test in run order: 70 groups, one connection each. Each group lis
 
 ## Have ready
 - Nothing for the test-server groups: the runner builds the server the first time (`scripts/test-server.sh --build-only`, a few minutes).
-- The launcher, for groups 45 to 70: `bash scripts/cargo.sh build -p rustytsc`.
+- The launcher, for groups 45 to 71: `bash scripts/cargo.sh build -p rustytsc`.
 - For B10, rustytsc's desktop entry: `sudo bash scripts/install-desktop.sh` (on WSL, then `wsl --shutdown` once).
 - For J1, a local printer: on WSL, `sudo apt-get install cups printer-driver-cups-pdf` (a `PDF` printer writing to `~/PDF`).
 - For L1 a camera; for L3 a USB device your user can write to (on WSL through usbipd-win; see LIVE-TESTS.md, section L).
@@ -388,7 +388,13 @@ The whole live test in run order: 70 groups, one connection each. Each group lis
 - Needs you, in order:
   1. **U23** Closing the manager with tabs open asks first
 
-## 70. `tab-shortcuts`: shortcuts to the remote in a tab and a window like the manager's
+## 70. `preferences`: the app's preferences, the directory's password and lock
+- On the test server: no remote computer or account needed.
+- Setup: `rustytsc --manager`, the file imported.
+- Needs you, in order:
+  1. **U24** The app's preferences: the directory's password and lock
+
+## 71. `tab-shortcuts`: shortcuts to the remote in a tab and a window like the manager's
 - Setup: `rustytsc --manager`, the file (`keyboardhook:i:1`) imported. Skipped where the compositor can't pass shortcuts on.
 - Needs you, in order:
   1. **U19** Shortcuts to the remote in a tab and a window like the manager's (keyboardhook 1)

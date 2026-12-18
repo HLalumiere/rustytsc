@@ -49,6 +49,15 @@ pub fn header_bar() -> adw::HeaderBar {
 /// A GTK decoration layout (`left:right`, buttons by name) with minimize and maximize
 /// beside close, on the side close is on (the right if there is none).
 fn with_min_max(layout: &str) -> String {
+    with_buttons(layout, &["minimize", "maximize"])
+}
+
+/// As [`with_min_max`], with minimize only (the connection dialog, as mstsc's).
+pub fn with_minimize(layout: &str) -> String {
+    with_buttons(layout, &["minimize"])
+}
+
+fn with_buttons(layout: &str, buttons: &[&'static str]) -> String {
     let (left, right) = layout.split_once(':').unwrap_or((layout, ""));
     let mut sides: [Vec<&str>; 2] = [left, right].map(|s| s.split(',').filter(|b| !b.is_empty() && *b != "minimize" && *b != "maximize").collect());
     let side = if sides[0].contains(&"close") { 0 } else { 1 };
@@ -56,9 +65,9 @@ fn with_min_max(layout: &str) -> String {
     let v = &mut sides[side];
     match at {
         // Close on the left: it stays outermost, the others after it.
-        Some(i) if side == 0 => v.splice(i + 1..i + 1, ["minimize", "maximize"]).for_each(drop),
-        Some(i) => v.splice(i..i, ["minimize", "maximize"]).for_each(drop),
-        None => v.extend(["minimize", "maximize", "close"]),
+        Some(i) if side == 0 => v.splice(i + 1..i + 1, buttons.iter().copied()).for_each(drop),
+        Some(i) => v.splice(i..i, buttons.iter().copied()).for_each(drop),
+        None => v.extend(buttons.iter().copied().chain(["close"])),
     }
     format!("{}:{}", sides[0].join(","), sides[1].join(","))
 }
@@ -118,6 +127,10 @@ impl Manager {
         self.win.clone().upcast()
     }
 
+    pub fn app_window(&self) -> adw::ApplicationWindow {
+        self.win.clone()
+    }
+
     fn launcher(&self) -> Option<Rc<Launcher>> {
         self.launcher.upgrade()
     }
@@ -154,10 +167,34 @@ impl Manager {
         menu.append(Some("_Export Directory…"), Some("win.export-all"));
         menu.append(Some("Directory _Defaults…"), Some("win.defaults"));
         menu.append(Some("New Connection _Dialog"), Some("win.dialog"));
+        menu.append(Some("_Lock Directory"), Some("win.lock"));
         menu.append_submenu(Some("A_ppearance"), &crate::appearance::menu());
+        menu.append(Some("_Preferences…"), Some("win.preferences"));
         let menu_button = gtk::MenuButton::builder().icon_name("open-menu-symbolic").menu_model(&menu).tooltip_text("Menu").build();
         header.pack_end(&menu_button);
 
+        self.action("preferences", |m| {
+            if let Some(l) = m.launcher() {
+                crate::prefs::show(&l, &m.win);
+            }
+        });
+        self.action("lock", |m| {
+            if let Some(l) = m.launcher() {
+                l.lock_directory();
+            }
+        });
+        self.action("unlock", |m| {
+            let Some(l) = m.launcher() else { return };
+            let me = m.me.clone();
+            l.open_directory(
+                None,
+                Box::new(move |_| {
+                    if let Some(m) = me.upgrade() {
+                        m.reload();
+                    }
+                }),
+            );
+        });
         self.action("new-connection", |m| m.new_entry(Kind::Connection));
         self.action("new-group", |m| m.new_entry(Kind::Group));
         self.action("import", |m| m.import(false, false));
@@ -295,6 +332,14 @@ impl Manager {
         }
         empty.set_child(Some(&bx));
         self.left.add_named(&empty, Some("empty"));
+        let locked = adw::StatusPage::builder().icon_name("system-lock-screen-symbolic").title("Directory locked").description("Your connections directory was locked. Its password opens it again; connected sessions stay connected.").build();
+        let unlock = gtk::Button::with_mnemonic("_Unlock…");
+        unlock.add_css_class("pill");
+        unlock.add_css_class("suggested-action");
+        unlock.set_halign(gtk::Align::Center);
+        unlock.set_action_name(Some("win.unlock"));
+        locked.set_child(Some(&unlock));
+        self.left.add_named(&locked, Some("locked"));
         self.left.set_size_request(300, -1);
 
         // The right side: running sessions, then the selected entry.
@@ -525,9 +570,13 @@ impl Manager {
             }
         }
         let store = l.store();
+        // Lock Directory only when its password would open it again.
+        if let Some(a) = self.win.lookup_action("lock").and_downcast::<gio::SimpleAction>() {
+            a.set_enabled(store.as_ref().is_some_and(|s| s.has_password()));
+        }
         let Some(s) = store.as_ref() else {
             drop(store);
-            self.left.set_visible_child_name("empty");
+            self.left.set_visible_child_name(if l.is_locked() { "locked" } else { "empty" });
             self.selection.set_model(None::<&gio::ListModel>);
             self.show_details();
             return;
@@ -1601,6 +1650,9 @@ mod tests {
         assert_eq!(with_min_max("close,minimize:icon"), "close,minimize,maximize:icon");
         assert_eq!(with_min_max("menu:minimize,maximize,close"), "menu:minimize,maximize,close");
         assert_eq!(with_min_max(""), ":minimize,maximize,close");
+        assert_eq!(with_minimize("appmenu:close"), "appmenu:minimize,close");
+        assert_eq!(with_minimize("close:"), "close,minimize:");
+        assert_eq!(with_minimize("menu:minimize,maximize,close"), "menu:minimize,close");
     }
     use super::*;
 

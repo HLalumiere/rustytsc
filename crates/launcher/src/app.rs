@@ -69,6 +69,14 @@ pub struct Launcher {
     /// Each hosted session's viewport, wherever it shows (a tab, a window of ours, or
     /// nowhere while the session shows its own windows), with its directory entry.
     views: RefCell<HashMap<u32, (Viewport, Option<directory::NodeId>)>>,
+    /// The app's own settings (☰ › Preferences…, `app.toml`).
+    prefs: Cell<crate::prefs::Prefs>,
+    /// The directory was locked: only its password opens it again (not the keyring).
+    locked: Cell<bool>,
+    /// The last input in one of our windows, for the auto-lock.
+    active: Cell<std::time::Instant>,
+    /// The notification area's icon, while windows are hidden there.
+    tray: RefCell<Option<crate::tray::Tray>>,
     me: Weak<Launcher>,
 }
 
@@ -92,7 +100,139 @@ pub struct SessionInfo {
 
 impl Launcher {
     pub fn new(app: adw::Application, binary: PathBuf, inherit_output: bool) -> Rc<Self> {
-        Rc::new_cyclic(|me| Self { app, binary, inherit_output, sessions: Default::default(), next: Cell::new(1), dialogs: Default::default(), directory: Default::default(), manager: Default::default(), manager_from: Default::default(), manager_opening: Cell::new(false), views: Default::default(), me: me.clone() })
+        let l = Rc::new_cyclic(|me| Self {
+            app,
+            binary,
+            inherit_output,
+            sessions: Default::default(),
+            next: Cell::new(1),
+            dialogs: Default::default(),
+            directory: Default::default(),
+            manager: Default::default(),
+            manager_from: Default::default(),
+            manager_opening: Cell::new(false),
+            views: Default::default(),
+            prefs: Cell::new(crate::prefs::Prefs::load()),
+            locked: Cell::new(false),
+            active: Cell::new(std::time::Instant::now()),
+            tray: Default::default(),
+            me: me.clone(),
+        });
+        // The auto-lock looks every 15 s.
+        let me = Rc::downgrade(&l);
+        glib::timeout_add_seconds_local(15, move || match me.upgrade() {
+            Some(l) => {
+                l.check_lock();
+                glib::ControlFlow::Continue
+            }
+            None => glib::ControlFlow::Break,
+        });
+        l
+    }
+
+    pub fn prefs(&self) -> crate::prefs::Prefs {
+        self.prefs.get()
+    }
+
+    /// Keep `p` (and save it to `app.toml`).
+    pub fn set_prefs(&self, p: crate::prefs::Prefs) {
+        self.prefs.set(p);
+        let line = match p.save() {
+            Ok(()) => format!("preferences: saved: {}\n", p.to_toml().lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>().join(", ")),
+            Err(e) => format!("rustytsc: couldn't save the preferences: {e}\n"),
+        };
+        eprint!("{line}");
+    }
+
+    /// Input in one of our windows: the app is in use.
+    pub fn touch(&self) {
+        self.active.set(std::time::Instant::now());
+    }
+
+    /// Whether the directory was locked (and not opened again since).
+    pub fn is_locked(&self) -> bool {
+        self.locked.get()
+    }
+
+    /// Lock the directory once the app went the preferences' time without use.
+    fn check_lock(&self) {
+        let has_password = self.directory.borrow().as_ref().is_some_and(|s| s.has_password());
+        // An entry being edited keeps it open.
+        let busy = self.dialogs.borrow().iter().any(|d| d.node().is_some() && d.window().is_visible());
+        if crate::prefs::should_lock(self.prefs.get().lock_minutes, self.active.get().elapsed(), has_password, busy) {
+            self.lock_directory();
+        }
+    }
+
+    /// Forget the open directory (it has a password, which opens it again); sessions
+    /// stay connected.
+    pub fn lock_directory(&self) {
+        if !self.directory.borrow().as_ref().is_some_and(|s| s.has_password()) {
+            return;
+        }
+        // Its decrypted contents are wiped as it drops.
+        drop(self.directory.borrow_mut().take());
+        self.locked.set(true);
+        eprintln!("directory: locked");
+        let m = self.manager.borrow().clone();
+        if let Some(m) = m {
+            m.reload();
+        }
+    }
+
+    /// The directory's password came or went: the manager's tree and its Lock
+    /// Directory follow (once nothing holds the directory).
+    pub fn directory_slots_changed(&self) {
+        let m = self.manager.borrow().clone();
+        if let Some(m) = m {
+            glib::idle_add_local_once(move || m.reload());
+        }
+    }
+
+    /// Count input in `win` as use of the app (the auto-lock).
+    fn watch(&self, win: &impl IsA<gtk::Widget>) {
+        crate::prefs::watch(win, self.me.clone());
+    }
+
+    /// The manager's or a dialog's minimize button: into the notification area when the
+    /// preferences say so and the desktop has one, else an ordinary minimize.
+    fn minimizes_to_tray(&self, win: &adw::ApplicationWindow) {
+        let a = gio::SimpleAction::new("minimize-to-tray", None);
+        let (me, w) = (self.me.clone(), win.downgrade());
+        a.connect_activate(move |_, _| {
+            let (Some(l), Some(w)) = (me.upgrade(), w.upgrade()) else { return };
+            l.minimize(w.upcast_ref());
+        });
+        win.add_action(&a);
+        crate::tray::hook_minimize(win.upcast_ref());
+    }
+
+    fn minimize(&self, win: &gtk::Window) {
+        if !self.prefs.get().tray || !crate::tray::available() {
+            return win.minimize();
+        }
+        if self.tray.borrow().is_none() {
+            let t = crate::tray::Tray::new(self.me.clone());
+            *self.tray.borrow_mut() = t;
+        }
+        match self.tray.borrow().as_ref() {
+            Some(t) => {
+                t.hide(win);
+                let line = format!("tray: {} hidden in the notification area\n", win.title().unwrap_or_default());
+                eprint!("{line}");
+            }
+            None => win.minimize(),
+        }
+    }
+
+    /// The notification area's icon was clicked: its windows come back, and it goes.
+    pub fn show_from_tray(&self) {
+        let t = self.tray.borrow_mut().take();
+        let Some(t) = t else { return };
+        for w in t.take_hidden() {
+            w.present();
+        }
+        eprintln!("tray: windows shown again");
     }
 
     /// The session binary (it also lists the devices the pickers offer).
@@ -103,6 +243,8 @@ impl Launcher {
     /// Do what a command line asks (this start's, or one handed over by a later start).
     pub fn open(self: &Rc<Self>, action: &Action, pass: &[String]) {
         match action {
+            // Plain `rustytsc`: what the preferences say.
+            Action::Dialog(None) if pass.is_empty() && self.prefs.get().start == crate::prefs::Start::Manager => self.show_manager(),
             Action::Dialog(file) => self.dialog(file.clone(), pass.to_vec()),
             Action::Connect(file) => crate::connect_now(self, file.as_deref(), pass),
             Action::Entry(path) => self.connect_entry(path, pass),
@@ -135,6 +277,8 @@ impl Launcher {
                 glib::Propagation::Proceed
             });
         }
+        self.watch(&d.window());
+        self.minimizes_to_tray(&d.app_window());
         d.window().present();
         self.dialogs.borrow_mut().push(d);
     }
@@ -176,6 +320,19 @@ impl Launcher {
         let size = windowed_size(&launch);
         let id = self.start_session(launch, host, temp, dialog, true)?;
         self.host_view(id, host, None, Place::Window(size));
+        Some(id)
+    }
+
+    /// As [`start`](Self::start), for a connection opened from a file or `/v:`: in a
+    /// window or a tab of the manager, as the preferences say.
+    pub fn start_opened(&self, mut launch: Launch, host: &str, temp: Option<PathBuf>) -> Option<u32> {
+        let size = windowed_size(&launch);
+        let tab = self.prefs.get().files_open == crate::prefs::FilesOpen::Tab && !own_windows(&launch);
+        if tab {
+            launch.switches.push("--host-tab".into());
+        }
+        let id = self.start_session(launch, host, temp, None, true)?;
+        self.host_view(id, host, None, if tab { Place::Tab } else { Place::Window(size) });
         Some(id)
     }
 
@@ -294,7 +451,9 @@ impl Launcher {
     /// Show viewport `v` in a window of ours.
     pub fn show_in_window(&self, v: &Viewport, size: Option<(u32, u32)>) -> adw::ApplicationWindow {
         let me = self.me.upgrade().expect("the launcher lives while its windows do");
-        crate::session_window::open(&me, v, size)
+        let win = crate::session_window::open(&me, v, size);
+        self.watch(&win);
+        win
     }
 
     /// Bring forward the window of ours showing entry `node`; false if none does.
@@ -427,6 +586,8 @@ impl Launcher {
                     }
                     glib::Propagation::Proceed
                 });
+                self.watch(&m.window());
+                self.minimizes_to_tray(&m.app_window());
                 m.window().present();
                 *self.manager.borrow_mut() = Some(m);
             }
@@ -451,6 +612,8 @@ impl Launcher {
             }
             glib::Propagation::Proceed
         });
+        self.watch(&d.window());
+        self.minimizes_to_tray(&d.app_window());
         d.window().present();
         self.dialogs.borrow_mut().push(d);
     }
@@ -687,14 +850,22 @@ impl Launcher {
             }
             return then(false);
         }
-        match directory::Store::open(&path, Some(&directory::keyring::Keyring), password.as_deref().map(String::as_str)) {
+        // Once locked, only its password opens it again.
+        let locked = self.locked.get();
+        let keyring = (!locked).then_some(&directory::keyring::Keyring as &dyn directory::Secrets);
+        match directory::Store::open(&path, keyring, password.as_deref().map(String::as_str)) {
             Ok(s) => {
                 *self.directory.borrow_mut() = Some(s);
+                if locked {
+                    self.locked.set(false);
+                    eprintln!("directory: unlocked");
+                }
+                self.touch();
                 then(true)
             }
             Err(e @ (directory::Error::NeedPassword | directory::Error::WrongPassword)) => {
                 let me = self.me.clone();
-                let d = prompts::directory_password(matches!(e, directory::Error::WrongPassword), move |pw| match (pw, me.upgrade()) {
+                let d = prompts::directory_password(matches!(e, directory::Error::WrongPassword), locked, move |pw| match (pw, me.upgrade()) {
                     (Some(pw), Some(l)) => l.open_directory(Some(pw), then),
                     _ => then(false),
                 });
@@ -711,6 +882,14 @@ impl Launcher {
     fn connect_opened(self: &Rc<Self>, path: &str, pass: &[String]) {
         let found = self.directory.borrow().as_ref().map(|s| s.dir.find(path));
         match found {
+            // In a tab when the preferences say so (as the manager's Connect).
+            Some(Ok(id)) if self.prefs.get().files_open == crate::prefs::FilesOpen::Tab => {
+                let mut pass = pass.to_vec();
+                pass.push("--host-tab".into());
+                let Some(session) = self.connect_node_hosted(id, &pass, true) else { return };
+                let name = self.directory.borrow().as_ref().and_then(|s| s.dir.get(id).map(|n| n.name.clone())).unwrap_or_default();
+                self.host_view(session, &name, Some(id), Place::Tab);
+            }
             Some(Ok(id)) => self.connect_node(id, pass),
             Some(Err(e)) => self.show_error(&format!("{e}."), None, None),
             None => {}
@@ -1001,6 +1180,17 @@ fn windowed_size(launch: &Launch) -> Option<(u32, u32)> {
     }
     let file = rdpfile::RdpFile::read(launch.file.as_ref()?).ok()?;
     file_size(&file)
+}
+
+/// Whether a connection shows in its own windows from the start (full screen, or
+/// RemoteApp), whatever the app would place it in.
+fn own_windows(launch: &Launch) -> bool {
+    let switch = |names: &[&str]| launch.switches.iter().any(|s| s.strip_prefix('/').or_else(|| s.strip_prefix('-')).is_some_and(|k| names.iter().any(|n| k.eq_ignore_ascii_case(n) || k.to_ascii_lowercase().starts_with(&format!("{n}:")))));
+    if switch(&["f", "app"]) || launch.switches.iter().any(|s| s.starts_with("--app=")) {
+        return true;
+    }
+    let Some(file) = launch.file.as_ref().and_then(|f| rdpfile::RdpFile::read(f).ok()) else { return false };
+    file.get_int("screen mode id") == Some(2) || file.get_int("remoteapplicationmode") == Some(1)
 }
 
 /// A connection file's windowed desktop size.
