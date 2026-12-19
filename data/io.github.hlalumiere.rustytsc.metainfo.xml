@@ -46,6 +46,11 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.86.6" date="2026-12-19" type="development">
+      <description>
+        <p>Sessions in tabs and windows of the app are sharp and point right at a fractional scale such as 125 %, and the remote cursor keeps its size in full screen on several monitors.</p>
+      </description>
+    </release>
     <release version="0.86.5" date="2026-12-19" type="development">
       <description>
         <p>The statistics overlay opens with Ctrl+Alt+Shift+F12: on a Linux desktop, Ctrl+Alt+F12 switches to a text console.</p>

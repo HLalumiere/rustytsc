@@ -107,7 +107,7 @@ mind, and please report bugs, especially security ones.
 
 ## Status
 
-Version **0.86.5**, a beta: about 86 % of the whole project is done. Today you can:
+Version **0.86.6**, a beta: about 86 % of the whole project is done. Today you can:
 - connect in a window, a tab or full screen, on one or several monitors, with GPU rendering and H.264 video;
 - redirect sound, the microphone, the clipboard (text, HTML, RTF, images and files), drives, printers, cameras and USB devices;
 - run remote programs in windows of their own (RemoteApp);

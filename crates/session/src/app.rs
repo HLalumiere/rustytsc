@@ -913,13 +913,16 @@ impl App {
             }),
             CursorShape::Image(img) => img.clone(),
         };
-        // Logical pixels per desktop pixel. RemoteApp: Windows draws the cursor at the
-        // remote scale, as its windows (see `Rail::scale`).
-        let ratio = match (self.rail_scale(), &self.win) {
+        // Logical pixels per desktop pixel, in the window under the pointer: in full screen
+        // on several monitors each shows its own monitor's area. RemoteApp: Windows draws
+        // the cursor at the remote scale, as its windows (see `Rail::scale`).
+        let under = self.rel.focus.as_ref().and_then(|f| self.win.iter().chain(self.extras.iter()).find(|w| w.window.wl_surface() == f));
+        let ratio = match (self.rail_scale(), under.or(self.win.as_ref())) {
             (Some(s), _) => 1.0 / s,
             (None, Some(w)) => {
                 let d = self.shared.desktop();
-                if d.width > 0 && w.size.0 > 0 { w.size.0 as f64 / d.width as f64 } else { 1.0 }
+                let shown = w.view.map_or(d.width, |v| v.width.max(0) as u32);
+                logical_per_pixel(w.size.0, shown)
             }
             (None, None) => 1.0,
         };
@@ -984,6 +987,21 @@ impl App {
         let cx = (v.x as f64 + x * v.width as f64 / sw).floor().clamp(0.0, (dw - 1.0).max(0.0));
         let cy = (v.y as f64 + y * v.height as f64 / sh).floor().clamp(0.0, (dh - 1.0).max(0.0));
         (cx as i32, cy as i32)
+    }
+
+    /// `--debug window`: which window the pointer entered, and how its position maps.
+    fn trace_enter(&self, surface: &wl_surface::WlSurface, at: (f64, f64), to: (i32, i32)) {
+        let d = self.shared.desktop();
+        let (dw, dh) = (d.width, d.height);
+        drop(d);
+        let found = self.win.iter().map(|w| ("main", w)).chain(self.extras.iter().map(|w| ("monitor", w))).find(|(_, w)| w.window.wl_surface() == surface);
+        match found {
+            Some((which, w)) => eprintln!(
+                "pointer: into the {which} window ({}x{} logical, scale {:.2}, fullscreen {}) showing {:?} of {dw}x{dh}: {:.0},{:.0} to {},{}",
+                w.size.0, w.size.1, w.scale, w.fullscreen, w.view, at.0, at.1, to.0, to.1
+            ),
+            None => eprintln!("pointer: into a surface not ours at {:.0},{:.0}", at.0, at.1),
+        }
     }
 
     /// Queue input for the session (dropped if it has ended).
@@ -1370,6 +1388,9 @@ impl PointerHandler for App {
             let (x, y) = self.to_desktop(&e.surface, e.position);
             match e.kind {
                 PointerEventKind::Enter { serial } => {
+                    if crate::flags::debug("window") {
+                        self.trace_enter(&e.surface, e.position, (x, y));
+                    }
                     self.pointer_serial = Some(serial);
                     self.last_serial = serial;
                     self.rel.focus = Some(e.surface.clone());
@@ -1546,6 +1567,12 @@ fn size_win(win: &mut Win, dw: u32, dh: u32, max: Option<(u32, u32)>) {
     }
 }
 
+/// Logical pixels per desktop pixel in a window `width` logical pixels wide that shows
+/// `shown` desktop pixels across; 1 until both are known.
+fn logical_per_pixel(width: u32, shown: u32) -> f64 {
+    if width > 0 && shown > 0 { width as f64 / shown as f64 } else { 1.0 }
+}
+
 /// `size` scaled down, keeping its shape, to fit within `max`; unchanged if it fits or
 /// there is no limit.
 fn fit(size: (u32, u32), max: Option<(u32, u32)>) -> (u32, u32) {
@@ -1663,6 +1690,16 @@ fn drawn_area(frame: &freerdp::GfxFrame, desk: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn cursor_scale_follows_the_monitor_shown() {
+        // U16 live, 125 % beside 100 %: the primary's window, 2048 logical across, shows
+        // its 2560 pixels; the other's 1920 shows 1920. Not 2048 over the 4480 desktop.
+        assert_eq!(super::logical_per_pixel(2048, 2560), 0.8);
+        assert_eq!(super::logical_per_pixel(1920, 1920), 1.0);
+        assert_eq!(super::logical_per_pixel(0, 1920), 1.0);
+        assert_eq!(super::logical_per_pixel(1920, 0), 1.0);
+    }
 
     #[test]
     fn drawn_area_counts_pixels_drawn() {
