@@ -187,7 +187,7 @@ jobs:
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     container:
-      image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-49
+      image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-51
       options: --privileged
     timeout-minutes: 90
     steps:
@@ -245,3 +245,48 @@ jobs:
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "$title" "${beta[@]}" --notes-file notes.md \
             dist/*.deb dist/*.rpm "dist/rustytsc-$version-x86_64.flatpak" dist/THIRD-PARTY-NOTICES.md
+
+  # A v* tag, after the release: rustytsc's own Flatpak repository, made from the release's
+  # bundle and signed (scripts/flatpak-repo.sh), published on GitHub Pages through the
+  # gh-pages branch, which is replaced each time. Users install with
+  # `flatpak install --user https://hlalumiere.github.io/rustytsc/rustytsc.flatpakref`.
+  # The signing key is the secret FLATPAK_GPG_KEY (scripts/flatpak-key.sh); without it the
+  # job says so and stops.
+  flatpak-repo:
+    name: Flatpak repository
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: release
+    runs-on: ubuntu-24.04
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-51
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Build the repository
+        env:
+          FLATPAK_GPG_KEY: ${{ secrets.FLATPAK_GPG_KEY }}
+        run: |
+          if [ -z "$FLATPAK_GPG_KEY" ]; then
+            echo "::error::No FLATPAK_GPG_KEY secret: run scripts/flatpak-key.sh once."
+            exit 1
+          fi
+          command -v gpg > /dev/null && command -v git > /dev/null || dnf -y -q install gnupg2 git
+          bash scripts/flatpak-repo.sh dist/rustytsc.flatpak site https://hlalumiere.github.io/rustytsc
+      - name: Publish it on the gh-pages branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd site
+          touch .nojekyll
+          git init -q -b gh-pages
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -q -m "rustytsc's Flatpak repository, $GITHUB_REF_NAME"
+          git push -q -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" gh-pages

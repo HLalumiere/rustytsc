@@ -107,7 +107,7 @@ mind, and please report bugs, especially security ones.
 
 ## Status
 
-Version **0.86.2**, a beta: about 86 % of the whole project is done. Today you can:
+Version **0.86.3**, a beta: about 86 % of the whole project is done. Today you can:
 - connect in a window, a tab or full screen, on one or several monitors, with GPU rendering and H.264 video;
 - redirect sound, the microphone, the clipboard (text, HTML, RTF, images and files), drives, printers, cameras and USB devices;
 - run remote programs in windows of their own (RemoteApp);
@@ -122,7 +122,12 @@ The [releases](https://github.com/HLalumiere/rustytsc/releases) have packages fo
 ```sh
 sudo apt install ./rustytsc_VERSION_amd64.deb             # Ubuntu 24.04
 sudo dnf install ./rustytsc-VERSION-1.fc45.x86_64.rpm     # Fedora 45
-flatpak install --user ./rustytsc-VERSION-x86_64.flatpak  # any desktop with Flatpak and Flathub
+```
+
+On any other desktop with Flatpak, install it from rustytsc's own Flatpak repository, which `flatpak update` then keeps up to date:
+
+```sh
+flatpak install --user https://hlalumiere.github.io/rustytsc/rustytsc.flatpakref
 ```
 
 Then start **rustytsc Remote Desktop** from your desktop's menu. [Installing](https://github.com/HLalumiere/rustytsc/wiki/Installing) has the details, and how to build it from source.

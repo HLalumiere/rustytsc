@@ -46,6 +46,11 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.86.3" date="2026-12-18" type="development">
+      <description>
+        <p>The Flatpak comes from rustytsc's own signed repository, so flatpak update keeps it up to date, and runs on the GNOME 51 runtime.</p>
+      </description>
+    </release>
     <release version="0.86.2" date="2026-12-18" type="development">
       <description>
         <p>The debug topics' help names every topic. The wiki describes every connection setting.</p>

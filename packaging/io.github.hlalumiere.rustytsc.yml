@@ -10,11 +10,11 @@
 # runtime lacks are built first.
 id: io.github.hlalumiere.rustytsc
 runtime: org.gnome.Platform
-runtime-version: "49"
+runtime-version: "51"
 sdk: org.gnome.Sdk
 sdk-extensions:
   - org.freedesktop.Sdk.Extension.rust-stable
-  - org.freedesktop.Sdk.Extension.llvm20
+  - org.freedesktop.Sdk.Extension.llvm22
 command: rustytsc
 finish-args:
   - --socket=wayland
@@ -127,11 +127,11 @@ modules:
   - name: rustytsc
     buildsystem: simple
     build-options:
-      append-path: /usr/lib/sdk/rust-stable/bin:/usr/lib/sdk/llvm20/bin
+      append-path: /usr/lib/sdk/rust-stable/bin:/usr/lib/sdk/llvm22/bin
       env:
         CARGO_HOME: /run/build/rustytsc/cargo
         CARGO_NET_OFFLINE: "true"
-        LIBCLANG_PATH: /usr/lib/sdk/llvm20/lib
+        LIBCLANG_PATH: /usr/lib/sdk/llvm22/lib
     build-commands:
       - scripts/package.sh --out=/run/build/rustytsc/dist-flatpak
       - cp -a /run/build/rustytsc/dist-flatpak/stage/usr/. /app/
