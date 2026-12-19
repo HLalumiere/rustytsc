@@ -219,6 +219,19 @@ impl Manager {
                 let root = l.store().as_ref().map(|s| s.dir.root);
                 match root {
                     Some(r) => l.edit_node(r),
+                    // There, but not open: opened first.
+                    None if directory::default_path().exists() => {
+                        let me = m.me.clone();
+                        l.ensure_directory(move |ok| {
+                            let (Some(m), true) = (me.upgrade(), ok) else { return };
+                            m.reload();
+                            let Some(l) = m.launcher() else { return };
+                            let root = l.store().as_ref().map(|s| s.dir.root);
+                            if let Some(r) = root {
+                                l.edit_node(r);
+                            }
+                        });
+                    }
                     None => m.toast("There is no directory yet: add a connection first."),
                 }
             }
@@ -342,6 +355,15 @@ impl Manager {
         unlock.set_action_name(Some("win.unlock"));
         locked.set_child(Some(&unlock));
         self.left.add_named(&locked, Some("locked"));
+        // There, but not opened (its password prompt was cancelled, or failed).
+        let closed = adw::StatusPage::builder().icon_name("folder-remote-symbolic").title("Directory not open").description("Your connections directory isn't open yet. Open it to see your connections: the desktop keyring, or its password, opens it.").build();
+        let open = gtk::Button::with_mnemonic("_Open…");
+        open.add_css_class("pill");
+        open.add_css_class("suggested-action");
+        open.set_halign(gtk::Align::Center);
+        open.set_action_name(Some("win.unlock"));
+        closed.set_child(Some(&open));
+        self.left.add_named(&closed, Some("closed"));
         self.left.set_size_request(300, -1);
 
         // The right side: running sessions, then the selected entry.
@@ -578,7 +600,14 @@ impl Manager {
         }
         let Some(s) = store.as_ref() else {
             drop(store);
-            self.left.set_visible_child_name(if l.is_locked() { "locked" } else { "empty" });
+            let page = if l.is_locked() {
+                "locked"
+            } else if directory::default_path().exists() {
+                "closed"
+            } else {
+                "empty"
+            };
+            self.left.set_visible_child_name(page);
             self.selection.set_model(None::<&gio::ListModel>);
             self.show_details();
             return;
@@ -842,11 +871,9 @@ impl Manager {
     fn new_entry(self: &Rc<Self>, kind: Kind) {
         let Some(l) = self.launcher() else { return };
         if l.store().is_none() {
+            // Opened (or created) first, then asked again.
             let me = self.me.clone();
-            if directory::default_path().exists() {
-                return;
-            }
-            l.create_directory(move |ok| {
+            l.ensure_directory(move |ok| {
                 if let (true, Some(m)) = (ok, me.upgrade()) {
                     m.reload();
                     m.new_entry(kind);
@@ -1232,11 +1259,9 @@ impl Manager {
     fn import(self: &Rc<Self>, folder: bool, here: bool) {
         let Some(l) = self.launcher() else { return };
         if l.store().is_none() {
-            if directory::default_path().exists() {
-                return;
-            }
+            // Opened (or created) first, then asked again.
             let me = self.me.clone();
-            l.create_directory(move |ok| {
+            l.ensure_directory(move |ok| {
                 if let (true, Some(m)) = (ok, me.upgrade()) {
                     m.reload();
                     m.import(folder, here);

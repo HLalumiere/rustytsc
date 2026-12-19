@@ -629,16 +629,11 @@ impl Launcher {
     pub fn add_to_directory(self: &Rc<Self>, file: rdpfile::RdpFile) {
         if self.directory.borrow().is_none() {
             let me = self.me.clone();
-            let then = move |ok: bool| {
+            self.ensure_directory(move |ok| {
                 if let (true, Some(l)) = (ok, me.upgrade()) {
                     l.add_to_directory(file);
                 }
-            };
-            if directory::default_path().exists() {
-                self.open_directory(None, Box::new(then));
-            } else {
-                self.create_directory(then);
-            }
+            });
             return;
         }
         let added = {
@@ -784,6 +779,19 @@ impl Launcher {
                 }
             }),
         );
+    }
+
+    /// The directory, open: opened if it exists (asking for its password if need be),
+    /// else created. `then(true)` once it is open; `then(false)` if it wasn't (the user
+    /// cancelled, or was told why).
+    pub fn ensure_directory(self: &Rc<Self>, then: impl FnOnce(bool) + 'static) {
+        if self.directory.borrow().is_some() {
+            then(true);
+        } else if directory::default_path().exists() {
+            self.open_directory(None, Box::new(then));
+        } else {
+            self.create_directory(then);
+        }
     }
 
     /// A new, empty directory: opened by the keyring, else by a password asked for here.
