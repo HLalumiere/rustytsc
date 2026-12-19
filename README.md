@@ -1,8 +1,8 @@
 # rustytsc
 
 A Wayland-native Remote Desktop (RDP) client for Linux. The name is a nod to Windows'
-`mstsc.exe`, which it is made to match (and exceed!), with every feature that can work on
-Linux. It is written in Rust on top of [FreeRDP 3](https://github.com/FreeRDP/FreeRDP).
+`mstsc.exe`, with every feature that can work on Linux. It is written in Rust on top 
+of [FreeRDP 3](https://github.com/FreeRDP/FreeRDP).
 
 ![rustytsc: Wayland-native Remote Desktop for Linux, made to match (and exceed!) mstsc](docs/images/banner.png)
 
