@@ -6,8 +6,12 @@ of [FreeRDP 3](https://github.com/FreeRDP/FreeRDP).
 
 ![rustytsc: Wayland-native Remote Desktop for Linux, made to match (and exceed!) mstsc](docs/images/banner.png)
 
-<sub>The remote desktops in these pictures are made up, drawn for them; everything around
-them is rustytsc as it runs.</sub>
+A one-minute tour, from mstsc's dialog to the connection manager, sessions in tabs and RemoteApp:
+
+https://github.com/user-attachments/assets/fb202fca-97b4-4d3e-b44f-2399590167fa
+
+<sub>The remote desktops in these pictures and this video are made up, drawn for them;
+everything around them is rustytsc as it runs.</sub>
 
 - **A connection manager for many servers:**
   - connections in groups and subgroups, with settings inherited down the groups;
