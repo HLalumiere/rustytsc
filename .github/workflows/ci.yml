@@ -172,7 +172,8 @@ jobs:
           dnf install -y -q dist/*.rpm
           rustytsc-session --version
           rustytsc --version
-          test -f /usr/share/doc/rustytsc/THIRD-PARTY-NOTICES.md
+          # (Fedora's container image leaves documentation out when installing.)
+          rpm -qlp dist/*.rpm | grep -q /usr/share/doc/rustytsc/THIRD-PARTY-NOTICES.md
       - uses: actions/upload-artifact@v4
         with:
           name: rpm
