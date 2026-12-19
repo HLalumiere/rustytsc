@@ -164,8 +164,8 @@ jobs:
         if: failure()
         run: |
           clang --version | head -1
-          for f in ; do
-            echo "== "; grep -n -A14 "^pub struct rdpsnd_device_plugin" "" || true
+          for f in $(find target -path "*freerdp-sys*/out/bindings.rs"); do
+            echo "== $f"; grep -n -A14 "^pub struct rdpsnd_device_plugin" "$f" || true
           done
       - name: Install
         run: |
