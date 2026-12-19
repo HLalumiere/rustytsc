@@ -208,8 +208,10 @@ impl Manager {
         });
         self.action("import-folder", |m| m.import(true, false));
         self.action("dialog", |m| {
+            // Always a dialog: not `open`, which sends a plain start to the manager when
+            // the preferences say so.
             if let Some(l) = m.launcher() {
-                l.open(&crate::args::Action::Dialog(None), &[]);
+                l.new_dialog();
             }
         });
         self.action("defaults", |m| {

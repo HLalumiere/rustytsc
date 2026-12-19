@@ -254,6 +254,12 @@ impl Launcher {
         }
     }
 
+    /// A connection dialog on Default.rdp, whatever "Start with" says (the manager's
+    /// ☰ › New Connection Dialog).
+    pub fn new_dialog(self: &Rc<Self>) {
+        self.dialog(None, Vec::new());
+    }
+
     /// Show a connection dialog for `file` (else Default.rdp): the one showing it already,
     /// else a new one. (A hidden dialog belongs to its session, and stays so.)
     fn dialog(self: &Rc<Self>, file: Option<PathBuf>, switches: Vec<String>) {
