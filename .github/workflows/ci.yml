@@ -1,0 +1,71 @@
+# Build, unit tests and clippy on every push and pull request; `cargo audit` too, and
+# once a week for advisories published since.
+name: CI
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # The build dependencies, as scripts/setup-wsl.sh installs them (less the smoke
+  # tests' compositor).
+  APT_PACKAGES: >-
+    build-essential pkg-config cmake ninja-build git clang libclang-dev
+    libssl-dev libkrb5-dev libpcsclite-dev libusb-1.0-0-dev libcups2-dev libfuse3-dev
+    libwayland-dev wayland-protocols libxkbcommon-dev libegl-dev libgles-dev libdrm-dev
+    libva-dev libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev
+    libv4l-dev libfido2-dev libcbor-dev liburiparser-dev libopus-dev
+    libpipewire-0.3-dev libpulse-dev libasound2-dev
+    libcairo2-dev libpango1.0-dev libgtk-4-dev libadwaita-1-dev libsecret-1-dev
+    libcjson-dev libjson-c-dev zlib1g-dev
+
+jobs:
+  test:
+    name: Build, test, clippy
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Build dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends $APT_PACKAGES
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      # The target folder holds FreeRDP's CMake build too (about 10 minutes cold).
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --workspace --all-targets --locked
+      - name: Unit tests
+        run: cargo test --workspace --locked
+      - name: Clippy
+        run: cargo clippy --no-deps --workspace --all-targets --locked -- -D warnings
+
+  audit:
+    name: Dependency advisories
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      # Fails on vulnerabilities; unmaintained and unsound crates are listed as
+      # warnings (docs/STATUS.md says which remain and why).
+      - name: cargo audit
+        run: cargo audit
