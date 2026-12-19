@@ -688,9 +688,9 @@ area = "audio"
 title = "Audio playback quality"
 expect = [
     { see = "No crackle; the sound is in step with the video.", do = ["Play a video with sound."] },
-    { see = "The overlay's Audio line: the format, a buffer near 150 ms, 0 underruns.", do = ["Ctrl+Alt+Shift+F12."] },
+    { see = "The overlay's Audio line: the format, a buffer coming down from 150 ms, 0 underruns.", do = ["Ctrl+Alt+Shift+F12."] },
 ]
-require_log = ["Loaded rustytsc backend for rdpsnd", "audio: "]
+require_log = ["Loaded rustytsc backend for rdpsnd", "audio: the server sends", "audio: "]
 forbid_log = ["Loaded pulse backend for rdpsnd"]
 
 [[case]]

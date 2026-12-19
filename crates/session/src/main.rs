@@ -362,10 +362,12 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
     }
     let gpu_pipeline = app.gpu.is_some();
     // Our own player unless --audio-backend=freerdp (FreeRDP's PulseAudio backend, to compare).
+    // mstsc's default is to let the server adjust to the connection.
+    let audio_quality = applied.as_ref().and_then(|f| f.get_int("audioqualitymode")).filter(|q| (0..=2).contains(q)).unwrap_or(0) as u16;
     shared.audio.hold_ms.store(opts.audio_delay.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
     let audio = (opts.audio_backend == cli::AudioBackend::Native)
         .then(|| (opts.audio_latency.unwrap_or(audio::DEFAULT_TARGET_MS), shared.audio.clone()));
-    let bridge = Bridge { shared: shared.clone(), tx, allow_store: !opts.public, pinned: !opts.cert_fingerprints.is_empty(), auth_count: 0, keyring: bridge::KeyringState { allowed: !opts.public, always_prompt: opts.prompt || cfg.security.prompt_for_credentials, ..Default::default() }, cursors: Default::default(), gpu_pipeline, audio, location: opts.location.map(|(latitude, longitude, altitude)| freerdp::Position { latitude, longitude, altitude }) };
+    let bridge = Bridge { shared: shared.clone(), tx, allow_store: !opts.public, pinned: !opts.cert_fingerprints.is_empty(), auth_count: 0, keyring: bridge::KeyringState { allowed: !opts.public, always_prompt: opts.prompt || cfg.security.prompt_for_credentials, ..Default::default() }, cursors: Default::default(), gpu_pipeline, audio, audio_quality, location: opts.location.map(|(latitude, longitude, altitude)| freerdp::Position { latitude, longitude, altitude }) };
     app.session = Some(Session::start(settings, bridge).map_err(|e| format!("session: {e}"))?);
 
     WaylandSource::new(conn, queue).insert(event_loop.handle()).map_err(|e| format!("event loop: {e}"))?;

@@ -140,6 +140,8 @@ pub struct Bridge {
     /// Play remote audio through our player: its jitter buffer target and the
     /// statistics it fills (`None`: FreeRDP's own PulseAudio backend).
     pub audio: Option<(u32, Arc<audio::Stats>)>,
+    /// The file's `audioqualitymode` (0 adjust to the connection, 1 medium, 2 high).
+    pub audio_quality: u16,
     /// `--location`: the position sent when the remote asks.
     pub location: Option<freerdp::Position>,
 }
@@ -172,6 +174,10 @@ impl Handler for Bridge {
 
     fn audio_target_ms(&self) -> Option<u32> {
         self.audio.as_ref().map(|(ms, _)| *ms)
+    }
+
+    fn audio_quality(&self) -> u16 {
+        self.audio_quality
     }
 
     fn audio_output(&mut self) -> Option<Box<dyn freerdp::AudioOutput>> {
