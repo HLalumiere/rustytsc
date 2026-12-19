@@ -85,7 +85,7 @@ A `[[session]]` in the catalogue holds one setup (keys, switches, environment, c
 
 | Session | Setup | Cases |
 |---|---|---|
-| `windowed-desktop` | 1600×900 window, `--allow=clipboard,drives,microphone`, printer and drives `*;C:\;/tmp;/no/such/folder` asked for, odd lines, clipboard debug log | A1, H5, B2, B7, B9, D1, E1–E3, E6, F1, F2, F4–F6, A10, I1, I2, G1, D2, D6–D8, G6, G5, A14 |
+| `windowed-desktop` | 1600×900 window, `--allow=clipboard,drives,microphone`, printer and drives `*;C:\;/tmp;/no/such/folder` asked for, odd lines, clipboard debug log | A1, H5, B2, B7, B9, D1, E1–E3, E6, E7, F1, F2, F4–F6, A10, I1, I2, G1, D2, D6–D8, G6, G5, A14 |
 | `test-server-window` | *test server*; as `windowed-desktop`, without the clipboard log | B8, B10, H2, G8 |
 | `fixed-size-utf8-file` | *test server*; UTF-8 file, its address unreachable and `/v:` the host, fixed 1280×720 with smart sizing | A4, H1, B1 |
 | `untrusted-file` | every redirection asked for, none allowed, audio off | A9, F3 |
@@ -210,6 +210,7 @@ You can stop and resume (`run.sh --resume`), or run chosen cases again (`run.sh 
 | E4 shortcuts local | `keyboardhook:i:0` | Alt+Tab | Goes to the local desktop | | |
 | E5 shortcuts remote | `keyboardhook:i:1`, then `:2` in fullscreen | Alt+Tab, the Windows key | They reach the remote; with `:2` only in fullscreen | | shortcut-inhibit |
 | E6 relative mouse | | Ctrl+Alt+M, move, click, Ctrl+Alt+M | Pointer locked, the remote moves by deltas, local cursor hidden; released again | `relative mouse on` | pointer-lock |
+| E7 cursor channel | windowed | Point at the desktop, text, a window edge, a link; open an app | Shapes as on Windows (arrow, I-beam, resize, hand, busy); no lag, never missing | `mouse cursor channel: open` | |
 
 ### F. Clipboard
 | Id | Setup | You do | Pass when | Auto | Requires |

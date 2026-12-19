@@ -9,6 +9,7 @@
 //! Every FreeRDP call happens on the session thread. The handle only queues input and
 //! signals events, which is thread-safe in WinPR.
 
+mod addins;
 mod audio;
 pub mod devices;
 mod clipboard;
@@ -18,6 +19,7 @@ mod error;
 mod ffi_util;
 mod handler;
 mod location;
+mod mousecursor;
 mod session;
 mod planar;
 mod pointer;

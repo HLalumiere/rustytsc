@@ -892,6 +892,11 @@ unsafe extern "C" fn pre_connect(instance: *mut sys::freerdp) -> sys::BOOL {
                 return 0;
             }
         }
+        // Pointer shapes and positions on a channel of their own (MS-RDPEMSC), when the
+        // server offers it.
+        if !crate::mousecursor::install((*ctx).settings) {
+            return 0;
+        }
         quiet_certificate_banners();
         1
     })

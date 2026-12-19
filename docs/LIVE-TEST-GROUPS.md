@@ -39,20 +39,21 @@ The whole live test in run order: 71 groups, one connection each. Each group lis
   7. **E2** Lock keys
   8. **E3** Mouse
   9. **E6** Relative mouse mode
-  10. **F1** Text both ways
-  11. **F2** Large text
-  12. **F4** Images both ways
-  13. **F5** Rich text both ways
-  14. **F6** Files both ways
-  15. **I1** All drives, mstsc style
-  16. **G1** Audio playback quality
-  17. **D2** AVC444 video, GPU decoding
-  18. **D6** Frame pacing
-  19. **D7** Hidden cursor over idle video
-  20. **D8** Zero-copy H.264 (issue #2)
-  21. **G6** Microphone
-  22. **G5** Long playback stays steady
-  23. **A14** The server ends the session *(terminal)*
+  10. **E7** Cursor shapes on their own channel
+  11. **F1** Text both ways
+  12. **F2** Large text
+  13. **F4** Images both ways
+  14. **F5** Rich text both ways
+  15. **F6** Files both ways
+  16. **I1** All drives, mstsc style
+  17. **G1** Audio playback quality
+  18. **D2** AVC444 video, GPU decoding
+  19. **D6** Frame pacing
+  20. **D7** Hidden cursor over idle video
+  21. **D8** Zero-copy H.264 (issue #2)
+  22. **G6** Microphone
+  23. **G5** Long playback stays steady
+  24. **A14** The server ends the session *(terminal)*
 
 ## 2. `wrong-password`: a wrong password, then the right one
 - Automatic; you sign in at the second prompt (the runner sends a wrong password first).

@@ -43,7 +43,7 @@
 [[session]]
 id = "windowed-desktop"
 title = "A 1600×900 window: display, input, clipboard, drives, microphone and sound"
-cases = ["A1", "H5", "B2", "B7", "B9", "D1", "E1", "E2", "E3", "E6", "F1", "F2", "F4", "F5", "F6", "A10", "I1", "I2", "G1", "D2", "D6", "D7", "D8", "G6", "G5", "A14"]
+cases = ["A1", "H5", "B2", "B7", "B9", "D1", "E1", "E2", "E3", "E6", "E7", "F1", "F2", "F4", "F5", "F6", "A10", "I1", "I2", "G1", "D2", "D6", "D7", "D8", "G6", "G5", "A14"]
 rdp = { "redirectclipboard" = "i:1", "redirectprinters" = "i:1", "audiocapturemode" = "i:1", "drivestoredirect" = "s:*;C:\\;/tmp;/no/such/folder" }
 raw = ["some future key:s:whatever", "not a setting line", "screen mode id:i:1", "screen mode id:i:1"]
 args = ["/w:1600", "/h:900", "--allow=clipboard,drives,microphone", "--debug=clip"]
@@ -618,6 +618,17 @@ expect = [
     { see = "The pointer is released.", do = ["Ctrl+Alt+M again."] },
 ]
 require_log = ["relative mouse on"]
+
+[[case]]
+id = "E7"
+area = "input"
+title = "Cursor shapes on their own channel"
+expect = [
+    { see = "Arrow, I-beam, resize arrows and the hand show as on Windows.", do = ["Point at the desktop, text in Notepad, a window edge, a link."] },
+    { see = "The busy cursor shows, then the arrow again.", do = ["Open an app from the Start menu."] },
+    "The cursor never lags the mouse or goes missing.",
+]
+require_log = ["mouse cursor channel: open"]
 
 # --- F. Clipboard ------------------------------------------------------------------------
 

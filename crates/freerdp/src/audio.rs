@@ -4,16 +4,16 @@
 //! [`AudioOutput`] (the session's jitter buffer and player).
 //!
 //! FreeRDP finds devices by name through its add-in provider; [`install`] puts ours in
-//! front of FreeRDP's static table (every other lookup goes through unchanged) and asks
-//! for `rdpsnd` with `sys:rustytsc`.
+//! front of FreeRDP's static table (see [`crate::addins`]) and asks for `rdpsnd` with
+//! `sys:rustytsc`.
 
-use std::ffi::{c_char, CStr};
+use std::ffi::CStr;
 
 use crate::session::{guard, state};
 use crate::sys;
 
 /// The device name rdpsnd is asked for.
-const DEVICE: &CStr = c"rustytsc";
+pub(crate) const DEVICE: &CStr = c"rustytsc";
 const WAVE_FORMAT_PCM: u16 = 1;
 const OK: u32 = 0;
 const ERROR_INTERNAL_ERROR: u32 = 1359;
@@ -55,7 +55,7 @@ pub(crate) unsafe fn install(settings: *mut sys::rdpSettings, target_ms: u32, qu
     if sys::freerdp_settings_get_bool(settings, B::FreeRDP_AudioPlayback) == 0 {
         return true;
     }
-    sys::freerdp_register_addin_provider(Some(provider), 0);
+    crate::addins::register();
     let latency = std::ffi::CString::new(format!("latency:{target_ms}")).expect("no NUL");
     // rdpsnd tells the server this quality mode; left alone it says "high" whatever the
     // file asked for.
@@ -66,20 +66,8 @@ pub(crate) unsafe fn install(settings: *mut sys::rdpSettings, target_ms: u32, qu
         && sys::freerdp_client_add_dynamic_channel(settings, args.len(), args.as_ptr()) != 0
 }
 
-/// FreeRDP's add-in lookup with our rdpsnd device in front.
-unsafe extern "C" fn provider(name: *const c_char, subsystem: *const c_char, ty: *const c_char, flags: u32) -> sys::PVIRTUALCHANNELENTRY {
-    let is = |p: *const c_char, s: &CStr| !p.is_null() && CStr::from_ptr(p) == s;
-    if is(name, c"rdpsnd") && is(subsystem, DEVICE) {
-        // FreeRDP casts the generic entry back to the rdpsnd device entry type.
-        type DeviceEntry = unsafe extern "C" fn(sys::PFREERDP_RDPSND_DEVICE_ENTRY_POINTS) -> u32;
-        let entry: DeviceEntry = device_entry;
-        return std::mem::transmute::<Option<DeviceEntry>, sys::PVIRTUALCHANNELENTRY>(Some(entry));
-    }
-    sys::freerdp_channels_load_static_addin_entry(name, subsystem, ty, flags)
-}
-
 /// rdpsnd loads the device: make one around the handler's output and register it.
-unsafe extern "C" fn device_entry(ep: sys::PFREERDP_RDPSND_DEVICE_ENTRY_POINTS) -> u32 {
+pub(crate) unsafe extern "C" fn device_entry(ep: sys::PFREERDP_RDPSND_DEVICE_ENTRY_POINTS) -> u32 {
     guard(ERROR_INTERNAL_ERROR, || {
         let Some(ep) = ep.as_ref() else { return ERROR_INTERNAL_ERROR };
         let (Some(register), false) = (ep.pRegisterRdpsndDevice, ep.rdpsnd.is_null()) else { return ERROR_INTERNAL_ERROR };
