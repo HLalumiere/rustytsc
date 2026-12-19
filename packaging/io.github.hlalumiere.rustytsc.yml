@@ -48,6 +48,8 @@ modules:
     config-opts:
       - -DENABLE_CJSON_TEST=OFF
       - -DENABLE_CJSON_UTILS=OFF
+      # Its CMakeLists asks for CMake 3.0, which CMake 4 no longer accepts.
+      - -DCMAKE_POLICY_VERSION_MINIMUM=3.5
       - -DBUILD_SHARED_LIBS=ON
     sources:
       - type: git
