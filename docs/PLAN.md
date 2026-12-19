@@ -188,7 +188,7 @@ Each step lands in small commits with tests, docs and live cases. Every step giv
 | P5 | `hostproto` and hosted sessions (§5.1–5.3), shared-memory path first, then tabs | two tabs connected, input and clipboard right; live cases; WSLg (done 2026-12-17, 0.82.0, U14 to U18) |
 | P6 | Detach and attach (§5.4), the app-loss fallback, crash isolation | full screen and multi-monitor round trips; crash case passes (done 2026-12-17, 0.82.0, U15, U16, U21, U22) |
 | P7 | dmabuf path with offload, relative mouse in a tab (tab thumbnails dropped 2026-12-18) | measured on bare metal (see testing) |
-| then | CI, Flatpak, deb, rpm (as already planned), now including the new crates | |
+| then | CI, Flatpak, deb, rpm (as already planned), now including the new crates | CI green on every push; the .deb and .rpm installed and run in CI (built 2026-12-18) |
 
 ### 7. Testing and debugging strategy
 Cheapest layer first. Every live finding becomes a unit test, a recorded replay or a live case.
@@ -242,10 +242,10 @@ Cheapest layer first. Every live finding becomes a unit test, a recorded replay 
 | P5 Tabs (hosted sessions) | 8 | 100 % | 8.0 | |
 | P6 Detach and attach | 4 | 100 % | 4.0 | |
 | P7 dmabuf, relative mouse in tabs | 3 | 0 % | 0 | both on bare metal |
-| CI and packages (Flatpak, deb, rpm, notices) | 4 | 0 % | 0 | |
-| **Total** | **100** | | **83.1** | |
+| CI and packages (Flatpak, deb, rpm, notices) | 4 | 75 % | 3.0 | the Flatpak run on a desktop, releases, Flathub |
+| **Total** | **100** | | **86.1** | |
 
-Recounted 2026-12-17 at P6's end: 82.7 %; then 83.1 % once the user took P5's last live checks (U19, U20) off its list, the version catching up at the next tag. Set 2026-12-09: **0.64.0**, tagged `v0.64.0`. P4 done 2026-12-09: **0.71.0**, tagged `v0.71.0`. Patch merges since: 0.71.1 (the dialog first, Connections… for the manager, share buttons), 0.71.2 (export and import with a password), 0.71.3 (P5 so far: sessions in tabs and in windows of the app, the memory pass, review fixes #12 to #15), 0.71.4 (three unused dependencies gone, png and toml updated), 0.71.5 (classic drawing at full speed, tabs with two read-backs in flight, the test panel in tabs, timings in the perf line), 0.71.6 (the docs as the code is: README brought up to date, finished STATUS and PLAN parts archived, the dmabuf spike on WSLg), 0.71.7 (the milestone table says what is left). P6 done 2026-12-17: **0.82.0**, tagged `v0.82.0` (P5's questions over the window, shortcuts in tabs and windows, two tabs at once, the local test server with 43 live cases on it, P6's live cases). Patch merges since: 0.82.1 (closing the manager with tabs open asks first, U23), 0.82.2 (the app's preferences and minimizing to the notification area, U24).
+Recounted 2026-12-17 at P6's end: 82.7 %; then 83.1 % once the user took P5's last live checks (U19, U20) off its list, the version catching up at the next tag; 86.1 % on 2026-12-18 with CI and the packages built (75 % of their row). Set 2026-12-09: **0.64.0**, tagged `v0.64.0`. P4 done 2026-12-09: **0.71.0**, tagged `v0.71.0`. Patch merges since: 0.71.1 (the dialog first, Connections… for the manager, share buttons), 0.71.2 (export and import with a password), 0.71.3 (P5 so far: sessions in tabs and in windows of the app, the memory pass, review fixes #12 to #15), 0.71.4 (three unused dependencies gone, png and toml updated), 0.71.5 (classic drawing at full speed, tabs with two read-backs in flight, the test panel in tabs, timings in the perf line), 0.71.6 (the docs as the code is: README brought up to date, finished STATUS and PLAN parts archived, the dmabuf spike on WSLg), 0.71.7 (the milestone table says what is left). P6 done 2026-12-17: **0.82.0**, tagged `v0.82.0` (P5's questions over the window, shortcuts in tabs and windows, two tabs at once, the local test server with 43 live cases on it, P6's live cases). Patch merges since: 0.82.1 (closing the manager with tabs open asks first, U23), 0.82.2 (the app's preferences and minimizing to the notification area, U24).
 
 **How the version moves:**
 - **When a milestone or step completes:** the version is recounted from this table and becomes the minor version, for example 0.72.0 after P4. The completion is tagged `vX.Y.0`, and the table is updated in the same merge.

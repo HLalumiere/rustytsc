@@ -37,7 +37,7 @@ Early development, version **0.82.2** (about 82 % of the whole project by the 20
 | **M3: Acceleration** | GPU graphics pipeline, H.264 color conversion and decoding on the GPU, frame pacing, relative mouse | ✅ Done. Left: zero-copy H.264 and relative mouse, on bare metal |
 | **M4: Redirection** | Audio playback and microphone, rich clipboard and file copy, drives, printers, smart cards, USB, cameras, touch and pen | 🚧 Left: smart cards, serial ports, touch and pen, a native PipeWire output, location from GeoClue |
 | **M5: Enterprise** | RD Gateway, Kerberos/KDC proxy, Entra ID (AAD) sign-in, RemoteApp, signed `.rdp` files, libsecret credential storage, auto-reconnect | 🚧 Left: RD Gateway (built, untested), Kerberos against a real KDC and the KDC proxy, smart card logon, Entra ID, transparency for RemoteApp's layered popups |
-| **M6: App and packaging** | GTK4 connection dialog with mstsc's tabs, Save As `.rdp`, connections directory and manager, sessions in tabs, Flatpak, deb/rpm, CI | 🚧 Left: relative mouse in a tab; then CI, Flatpak, deb and rpm |
+| **M6: App and packaging** | GTK4 connection dialog with mstsc's tabs, Save As `.rdp`, connections directory and manager, sessions in tabs, Flatpak, deb/rpm, CI | 🚧 Left: relative mouse in a tab (bare metal); publishing the packages (releases, Flathub) |
 
 Details: [docs/PLAN.md](docs/PLAN.md) (design), [docs/STATUS.md](docs/STATUS.md) (where it stands and what is left; finished work in [docs/archive](docs/archive)), and [docs/LIVE-TESTS.md](docs/LIVE-TESTS.md) (the live test suite, with results in [docs/live-results](docs/live-results)).
 
@@ -164,7 +164,7 @@ Tested live on WSLg with Notepad.
 - **Sign-in:** Kerberos KDC proxy, smart card logon and Entra ID (AAD).
 - **RemoteApp:** transparency for layered popups (see above).
 - **The app:** relative mouse in a tab. Tabs and windows of the app get their picture through a GPU read-back; handing it over on the GPU instead (dmabuf) needs bare metal (WSLg's GPU driver takes no dmabuf). See docs/PLAN.md, "The app".
-- **CI and packaging:** build, tests, clippy and `cargo audit` on every push first, then Flatpak, deb and rpm packages.
+- **Releases:** the packages are built and installed by CI on every push (see Development), not yet attached to GitHub releases or published on Flathub.
 
 ### Not possible on Linux
 - Placing RemoteApp windows at exact screen positions: Wayland compositors decide where windows go.
@@ -322,6 +322,33 @@ bash scripts/cargo.sh test --workspace --features freerdp-sys/system
 
 Distribution builds may leave out optional channels; Ubuntu's has no camera (rdpecam) or
 WebAuthn (rdpewa) redirection.
+
+### CI and packages
+
+GitHub Actions ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs on every push
+and pull request: the build, the unit tests and clippy; `cargo audit` (also weekly, for
+advisories published since); and the packages, each kept as the run's artifact:
+
+- **.deb** built on Ubuntu 24.04, then installed with apt in a clean Ubuntu 24.04 container
+  and run.
+- **.rpm** built and installed on Fedora.
+- **Flatpak** (GNOME 49 runtime) built with flatpak-builder, as a bundle (not yet
+  installed and run anywhere).
+
+All three ship the vendored FreeRDP privately (`/usr/lib/rustytsc`, `/app/lib/rustytsc` in
+the Flatpak), beside a distribution's own FreeRDP, never instead of it. To build them
+yourself:
+
+```sh
+cargo install --locked --features cli cargo-about
+bash scripts/notices.sh            # dist/THIRD-PARTY-NOTICES.md: every crate's license, and FreeRDP's
+bash scripts/package.sh --deb      # dist/rustytsc_VERSION_ARCH.deb, on the Debian or Ubuntu release it is for
+bash scripts/package.sh --rpm      # dist/rustytsc-VERSION-1.ARCH.rpm, on Fedora (rpm-build)
+```
+
+The Flatpak's manifest, [packaging/io.github.hlalumiere.rustytsc.yml](packaging/io.github.hlalumiere.rustytsc.yml),
+says how to build it. A new version also needs its `<release>` line in
+`data/io.github.hlalumiere.rustytsc.metainfo.xml` (`package.sh` checks).
 
 ## Dependencies and credits
 
