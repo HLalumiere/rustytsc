@@ -210,3 +210,33 @@ jobs:
           bundle: rustytsc.flatpak
           manifest-path: packaging/io.github.hlalumiere.rustytsc.yml
           cache-key: flatpak-builder-${{ github.sha }}
+
+  # A v* tag: once everything above passed, a GitHub release with the packages. Its
+  # notes are the annotated tag's message. Before 1.0 every release is a beta (a
+  # pre-release on GitHub).
+  release:
+    name: Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, audit, deb-install, rpm, flatpak]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -l dist
+          version="${GITHUB_REF_NAME#v}"
+          cp dist/rustytsc.flatpak "dist/rustytsc-$version-x86_64.flatpak"
+          title="rustytsc $version"
+          beta=()
+          case "$version" in 0.*) title="$title (beta)"; beta=(--prerelease) ;; esac
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "$title" "${beta[@]}" --notes-from-tag \
+            dist/*.deb dist/*.rpm "dist/rustytsc-$version-x86_64.flatpak" dist/THIRD-PARTY-NOTICES.md
