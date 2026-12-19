@@ -1,19 +1,86 @@
 # rustytsc
 
 A Wayland-native Remote Desktop (RDP) client for Linux. The name is a nod to Windows'
-`mstsc.exe`, which it aims to match: true multi-monitor fullscreen, GPU-accelerated
-rendering, standard `.rdp` files, and every feature that can work on Linux. It is
-written in Rust on top of [FreeRDP 3](https://github.com/FreeRDP/FreeRDP).
+`mstsc.exe`, which it is made to match (and exceed!), with every feature that can work on
+Linux. It is written in Rust on top of [FreeRDP 3](https://github.com/FreeRDP/FreeRDP).
+
+![rustytsc: Wayland-native Remote Desktop for Linux, made to match (and exceed!) mstsc](docs/images/banner.png)
+
+<sub>The remote desktops in these pictures are made up, drawn for them; everything around
+them is rustytsc as it runs.</sub>
+
+- **A connection manager for many servers:**
+  - connections in groups and subgroups, with settings inherited down the groups;
+  - a search, drag and drop, and sessions in tabs or windows of their own;
+  - everything kept in one encrypted file (AES-256-GCM), unlocked by your desktop keyring
+    or a password;
+  - imported from folders of `.rdp` files, and exported with a password.
+- **Drawn on the GPU:**
+  - the graphics pipeline runs in OpenGL ES;
+  - H.264 video is decoded by NVDEC or VA-API, with a software fallback;
+  - full screen video takes about 12% of one CPU core, against 47% with FreeRDP's own
+    drawing.
+- **Sharp at any scale:**
+  - the remote desktop is drawn 1:1 with your screen's pixels, at 200% or a fractional
+    125%, so it is never blurred;
+  - Windows gets each monitor's scale, so text is the same size as local text.
+- **mstsc's features:**
+  - full screen on the monitors you pick;
+  - RemoteApp programs in windows of their own;
+  - `.rdp` files opened, edited and saved as they are.
 
 ## Why
 
-RDP has been around for more than 25 years and is fully documented, yet Linux still
-has no open-source client that is feature-complete and as good as mstsc. The existing
-clients either lack true multi-monitor fullscreen on Wayland, render on the CPU, or
-support only part of the `.rdp` format. As far as I can tell the reason is mostly
-ideological ("Microsoft bad"), not technical. For me it is the number one reason I
-can't switch to Linux for good: I remote into Windows servers all day, every day. This
-project is my attempt to fix that.
+I remote into Windows servers all day, every day, and that is the number one reason I
+haven't switched to Linux for good. RDP has been around for more than 25 years and is
+fully documented, and Linux has good clients. None of them does everything mstsc does
+for the way I work:
+- a manager that keeps a lot of servers in order, safely;
+- rendering on the GPU;
+- a sharp picture on a scaled screen;
+- full screen across several monitors on Wayland;
+- RemoteApp programs in windows of their own;
+- `.rdp` files as they are.
+
+FreeRDP does the protocol's heavy lifting, and rustytsc is built on it. This project is
+my attempt to close the rest of the gap.
+
+## How it compares
+
+All of these clients build on FreeRDP, as rustytsc does. What each one does, as of
+December 2026, from each project's source and release notes (links below). Corrections
+are welcome.
+
+| | **rustytsc 0.86** | Remmina 1.4.44 | xfreerdp 3.35 | GNOME Connections 51 | KRDC 26.12 |
+|---|---|---|---|---|---|
+| Runs natively on Wayland | **Yes (GTK4)** | Yes (GTK3) | No, through XWayland [^sdl] | Yes (GTK3) | Yes (Qt 6) |
+| Full screen on several monitors | **Yes, with the monitors you pick, or spanned** | Yes, since 1.4.44 | Yes | No | Yes, since 26.12 |
+| RemoteApp, each program in a window of its own | **Yes** | No | Yes (X11 windows) [^sdl] | No | No |
+| Draws on the GPU | **Yes (OpenGL ES), H.264 decoded on the GPU** | No | No [^sdl] | No | No |
+| H.264 video (AVC420/AVC444) | **Yes** | Yes | Yes | Yes | Yes |
+| `.rdp` files | **Open, edit and save in place, unknown settings kept** | Import and export | Open | No | Open (some settings) |
+| RD Gateway | **Built, not tested yet** | Yes | Yes | No | Yes |
+| Connection manager, tabs | **Yes: nested groups with inherited settings, tabs, encrypted** | Yes, tabs | No | Yes, one session at a time | Yes, tabs |
+| USB devices, drives, microphone | **Yes, yes, yes** | Yes, yes, yes | Yes, yes, yes | No, no, no | No, yes, with playback |
+
+[^sdl]: FreeRDP also has `sdl-freerdp`, a client on SDL3 that runs natively on Wayland and draws through SDL's renderer. Its RemoteApp support is new (3.32) and still marked experimental.
+
+Sources:
+- Remmina:
+  - [multi-monitor rewrite](https://gitlab.com/Remmina/Remmina/-/commit/af740ab5f3004aaa3164e4b61b02c34c11ec33cb);
+  - [RemoteApp channel unused](https://gitlab.com/Remmina/Remmina/-/blob/v1.4.44/plugins/rdp/rdp_channels.c#L63);
+  - [software drawing](https://gitlab.com/Remmina/Remmina/-/blob/v1.4.44/plugins/rdp/rdp_plugin.c#L1822).
+- FreeRDP:
+  - [ChangeLog](https://github.com/FreeRDP/FreeRDP/blob/3.35.0/ChangeLog);
+  - [SDL RemoteApp](https://github.com/FreeRDP/FreeRDP/pull/13133).
+- GNOME Connections:
+  - [gtk-frdp session](https://gitlab.gnome.org/GNOME/gtk-frdp/-/blob/master/src/frdp-session.c);
+  - [files it opens](https://gitlab.gnome.org/GNOME/connections/-/blob/51.0/src/application.vala#L157).
+- KRDC:
+  - [multi-monitor](https://bugs.kde.org/show_bug.cgi?id=503187);
+  - [`.rdp` settings read](https://invent.kde.org/network/krdc/-/commit/23ff7258);
+  - [gateway](https://invent.kde.org/network/krdc/-/commit/70d6bbfb);
+  - [the session](https://invent.kde.org/network/krdc/-/blob/v26.12.0/rdp/rdpsession.cpp).
 
 ## A note on how this is made
 
@@ -46,6 +113,12 @@ Details: [docs/PLAN.md](docs/PLAN.md) (design), [docs/STATUS.md](docs/STATUS.md)
 Everything here was tested live against a Windows 11 host on WSLg, unless it says otherwise.
 
 ### Display
+
+<p>
+  <img src="docs/images/window.png" width="49%" alt="A session in a window of its own">
+  <img src="docs/images/fullscreen.png" width="49%" alt="Full screen, with the connection bar">
+</p>
+
 - **Windowed** sessions with standard borders and title bar. The compositor draws them where it can; otherwise we draw them, GNOME style.
 - **Fullscreen** with mstsc's connection bar:
   - "user @ server";
@@ -116,6 +189,9 @@ Everything here was tested live against a Windows 11 host on WSLg, unless it say
 The redirections from an untrusted file stay off unless you allow them (`--allow=microphone,drives,printers,cameras,usb,location`, ...).
 
 ### RemoteApp
+
+![A remote editor and its Open dialog, each in a window of its own, beside the connection manager](docs/images/remoteapp.png)
+
 Tested live on WSLg with Notepad.
 - `--app=PROGRAM` (or the file's `remoteapplicationprogram`) starts the program instead of the desktop. Each remote window, including ones the session didn't open, gets a Wayland window of its own; dialogs get theirs.
 - Moving, resizing from edges and corners, maximizing, minimizing to the taskbar, restoring and closing work, and clicks and typing go to whichever window you pick.
@@ -128,6 +204,14 @@ Tested live on WSLg with Notepad.
 - Still to do: screen-sized layered popups, such as Windows 11's Snap Layouts bar, show black until they get transparency.
 
 ### The app (`rustytsc`)
+
+![The connection manager: connections in groups, three sessions in tabs](docs/images/hero.png)
+
+<p>
+  <img src="docs/images/dialog.png" width="40%" alt="The connection dialog">
+  <img src="docs/images/dialog-display.png" width="56%" alt="Show Options, on the Display page">
+</p>
+
 - **mstsc's dialog:** the computer (with the last ten, each with its user name) and user name, Connect, and Show Options for **every setting in the catalog**: mstsc's General, Display, Local Resources, Experience and Advanced pages, then RD Gateway, RemoteApp, Security, Network, Graphics and Diagnostics, listed down the side. A search box finds any setting by its name, help, `.rdp` key or switch, wherever it lives; the less common ones stay behind "Show advanced settings"; each row explains itself on hover, settings that another setting makes pointless are greyed out (the tooltip says which), and an undo button when it differs from the default. The window grows so the page list shows whole, within the screen (a page's settings scroll), and goes back to its compact size when they close. The compact dialog has a fixed size, as mstsc's does, and a size you give the window by hand stays when advanced settings are switched. Drives, USB devices and monitors have pickers: folders to share, drives connected later, the USB devices and monitors this computer has (listed by `rustytsc-session --list-devices`). The last settings stay in `~/.config/rustytsc/Default.rdp`.
 - **Open, Save and Save As** `.rdp` files: the dialog edits the file in place, so everything it doesn't show is kept; editing a signed file drops its signature, as mstsc does.
 - **One process per connection**, as mstsc: each `rustytsc-session` asks through the launcher, so its credentials ("Remember me" saves them in the keyring), certificate and consent questions are GTK dialogs, while the session itself has no GTK dependency. Its output goes to `~/.local/state/rustytsc/logs`. A failed connection shows mstsc's error dialog (with the log a click away) and brings the dialog back.
@@ -182,36 +266,6 @@ flatpak install --user ./rustytsc-VERSION-x86_64.flatpak  # any desktop with Fla
 ```
 
 Then start **rustytsc Remote Desktop** from your desktop's menu, or `rustytsc` in a terminal (`flatpak run io.github.hlalumiere.rustytsc` for the Flatpak). The .deb is built for Ubuntu 24.04 and the .rpm for Fedora 45: other releases may lack the library versions they were built against. On Fedora, H.264 needs FFmpeg with its decoder (RPM Fusion's `ffmpeg-libs`); Fedora's own `ffmpeg-free` has none. The Flatpak hasn't been run on a desktop yet.
-
-## Trying it
-
-`rustytsc` is the app: mstsc's connection dialog, the connection manager with its tabs, and one `rustytsc-session` process per connection, whose questions (credentials, certificates, untrusted files) it shows as dialogs. `rustytsc-session` also runs on its own and then asks in the terminal.
-
-```sh
-bash scripts/cargo.sh build -p rustytsc-session -p rustytsc
-bash scripts/cargo.sh run -p rustytsc                                    # the connection dialog
-bash scripts/cargo.sh run -p rustytsc -- --manager                       # the connection manager: double-click a connection to open it in a tab
-bash scripts/cargo.sh run -p rustytsc -- myhost.rdp                      # connect at once, as a double-click does
-bash scripts/cargo.sh run -p rustytsc -- /edit myhost.rdp                # open the file in the dialog
-bash scripts/cargo.sh run -p rustytsc -- /v:myhost /w:1600 /h:900        # the dialog's last settings, another computer
-bash scripts/cargo.sh run -p rustytsc-session -- myhost.rdp                  # a session alone, asking in the terminal
-bash scripts/cargo.sh run -p rustytsc-session -- /v:myhost /w:1600 /h:900
-bash scripts/cargo.sh run -p rustytsc-session -- myhost.rdp --allow=clipboard  # keep chosen redirections from an untrusted file
-bash scripts/cargo.sh run -p rustytsc-session -- /l                            # list monitors
-```
-
-The manager shows the connections directory, so it starts empty. To fill it from `.rdp` files you have, then open it:
-
-```sh
-bash scripts/cargo.sh run -p rustytsc -- --import="$HOME/Work"   # the folder ~/Work becomes the group Work, each .rdp file in it a connection (subfolders: groups)
-bash scripts/cargo.sh run -p rustytsc -- --manager                # open the manager on it
-bash scripts/cargo.sh run -p rustytsc -- --list                   # or print the directory
-bash scripts/cargo.sh run -p rustytsc -- --connect="Work/myhost"  # and connect one entry (myhost.rdp) straight away
-```
-
-The manager can also import files itself (☰ › Import Files…), and the dialog opens it with Connections…, beside Show Options.
-
-Run from the terminal, `rustytsc-session` asks its questions there; started by `rustytsc`, in dialogs. `sudo bash scripts/install-desktop.sh` installs the desktop entry, which opens `.rdp` files with `rustytsc` (it must be on PATH, with `rustytsc-session` beside it).
 
 ## Command line
 
@@ -319,6 +373,7 @@ Ubuntu 24.04 (WSL2 or bare metal):
 git submodule update --init --depth 1   # vendor/FreeRDP, pinned to 3.33.1
 bash scripts/setup-wsl.sh               # build deps + Rust
 bash scripts/cargo.sh test --workspace  # cargo with the target dir on the Linux filesystem
+bash scripts/cargo.sh run -p rustytsc   # the app from source (-- --manager for the manager)
 bash scripts/freerdp-features.sh        # show which FreeRDP features/channels were built
 bash scripts/test-server.sh             # end to end with no Windows host: FreeRDP's Sample server and a session in a tab's mode
 bash tests/live/run.sh                  # live test suite against a real host (docs/LIVE-TESTS.md)
