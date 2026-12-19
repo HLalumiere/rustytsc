@@ -199,7 +199,7 @@ Window:
   --app=PROGRAM            start this program as a RemoteApp (a path, or ||alias for a
                            published one) instead of the desktop
   --app-args=TEXT          its command line
-  --stats                  open the statistics overlay (Ctrl+Alt+F12) once connected
+  --stats                  open the statistics overlay (Ctrl+Alt+Shift+F12) once connected
 
 Diagnostics:
   --debug=TOPICS           log details: clip, audio, stats, window, frames, rail, host, cursor

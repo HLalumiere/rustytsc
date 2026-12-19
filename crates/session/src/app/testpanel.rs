@@ -5,7 +5,7 @@
 //!
 //! Only active under `--test-fd=<in>,<out>` (set by the runner): a thread reads
 //! [`ToSession`] lines from `in` and passes them to the loop as [`Event::Test`]; clicks
-//! write [`ToRunner`] lines to `out`. Ctrl+Alt+F11 moves the panel between the top-right
+//! write [`ToRunner`] lines to `out`. Ctrl+Alt+Shift+F11 moves the panel between the top-right
 //! and bottom-right corners, or hides it.
 
 use std::io::{BufRead, Write};
@@ -23,7 +23,7 @@ use crate::ui::{self, PanelButton, PanelLook};
 /// Gap between the panel and the window's edges, logical pixels.
 const MARGIN: i32 = 12;
 
-/// Where the panel sits (Ctrl+Alt+F11 cycles).
+/// Where the panel sits (Ctrl+Alt+Shift+F11 cycles).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Corner {
     #[default]
@@ -184,7 +184,7 @@ impl App {
         self.update_test_panel();
     }
 
-    /// Ctrl+Alt+F11: the next corner, or hidden.
+    /// Ctrl+Alt+Shift+F11: the next corner, or hidden.
     pub(super) fn cycle_test_panel(&mut self) {
         self.test.corner = self.test.corner.next();
         self.update_test_panel();

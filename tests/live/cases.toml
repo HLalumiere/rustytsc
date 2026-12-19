@@ -362,9 +362,9 @@ id = "B7"
 area = "display"
 title = "Statistics overlay"
 expect = [
-    { see = "Every overlay line is filled: renderer, codec, decode, frames, bitrate, network, sizes.", do = ["Ctrl+Alt+F12."] },
+    { see = "Every overlay line is filled: renderer, codec, decode, frames, bitrate, network, sizes.", do = ["Ctrl+Alt+Shift+F12."] },
     { see = "The figures update.", do = ["Move a window around on the remote."] },
-    { see = "The overlay hides again.", do = ["Ctrl+Alt+F12."] },
+    { see = "The overlay hides again.", do = ["Ctrl+Alt+Shift+F12."] },
 ]
 
 [[case]]
@@ -492,7 +492,7 @@ title = "AVC444 video, GPU decoding"
 requires = ["gpu", "gpu-decode"]
 expect = [
     { see = "Smooth video, right colours.", do = ["Play a YouTube video full screen on the remote for 30 s."] },
-    { see = "Overlay: Codec H.264 AVC444v2 (needs the host's AVC444 policy), Decode GPU.", do = ["Ctrl+Alt+F12."] },
+    { see = "Overlay: Codec H.264 AVC444v2 (needs the host's AVC444 policy), Decode GPU.", do = ["Ctrl+Alt+Shift+F12."] },
 ]
 forbid_log = ["decoding in software"]
 
@@ -512,7 +512,7 @@ area = "graphics"
 title = "shm fallback (no GPU)"
 expect = [
     { see = "Everything still draws correctly.", do = ["Use the desktop; play the video."] },
-    { see = "The overlay says Renderer: shm.", do = ["Ctrl+Alt+F12."] },
+    { see = "The overlay says Renderer: shm.", do = ["Ctrl+Alt+Shift+F12."] },
 ]
 forbid_log = ["graphics: GPU pipeline"]
 
@@ -553,7 +553,7 @@ area = "graphics"
 title = "Zero-copy H.264 (issue #2)"
 requires = ["bare-metal", "not-built"]
 expect = [
-    { see = "The overlay says Decode: zero-copy.", do = ["Play the video; Ctrl+Alt+F12."] },
+    { see = "The overlay says Decode: zero-copy.", do = ["Play the video; Ctrl+Alt+Shift+F12."] },
     "No copy back in the profile.",
 ]
 
@@ -688,7 +688,7 @@ area = "audio"
 title = "Audio playback quality"
 expect = [
     { see = "No crackle; the sound is in step with the video.", do = ["Play a video with sound."] },
-    { see = "The overlay's Audio line: the format, a buffer near 150 ms, 0 underruns.", do = ["Ctrl+Alt+F12."] },
+    { see = "The overlay's Audio line: the format, a buffer near 150 ms, 0 underruns.", do = ["Ctrl+Alt+Shift+F12."] },
 ]
 require_log = ["Loaded rustytsc backend for rdpsnd", "audio: "]
 forbid_log = ["Loaded pulse backend for rdpsnd"]
@@ -1735,7 +1735,7 @@ expect = [
     { see = "Next and Previous Monitor switch it; the title says which.", do = ["From ☰, and with Ctrl+Alt+PgDn and PgUp."] },
     { see = "Clicks land where you point on every monitor.", do = ["On another monitor, open Start and click in it."] },
     "☰ › Statistics shows a live panel, checked in ☰.",
-    { see = "Ctrl+Alt+F12 hides it and unchecks it.", do = ["Then ☰ › Statistics again."] },
+    { see = "Ctrl+Alt+Shift+F12 hides it and unchecks it.", do = ["Then ☰ › Statistics again."] },
     { see = "The monitor shown takes the window's size, sharp, no bars; the next one too.", do = ["Resize the window, also much wider than high; Next Monitor."] },
     "☰ › Full Screen covers all chosen monitors, each its own size; statistics kept.",
     { see = "Back in the window: one monitor, the statistics shown and checked.", do = ["Ctrl+Alt+Enter."] },

@@ -7,7 +7,7 @@ The whole live test in run order: 71 groups, one connection each. Each group lis
 - **The test panel**, at the top right of the session window, shows each case's checks, with their steps:
   1. go through them, then click **Done** (D5: **Sample CPU**);
   2. the automatic checks show: click **Pass**, **Fail**, **Skip** or **Retry**.
-- Ctrl+Alt+F11 moves the panel to the bottom right, hides it, and brings it back.
+- Ctrl+Alt+Shift+F11 moves the panel to the bottom right, hides it, and brings it back.
 - The terminal works too: Enter for Done, `p`, `f`, `s` or `r` for the verdict, then a note (Enter for none).
 - *(terminal)* below: no panel; close the session as the steps say, and give the verdict in the terminal.
 - **Retry** repeats the case, reconnecting if the session had ended.

@@ -86,7 +86,7 @@ pub fn open(l: &Rc<Launcher>, v: &Viewport, size: Option<(u32, u32)>) -> adw::Ap
         });
     }
     {
-        // Statistics: the session's own panel, drawn over the picture (Ctrl+Alt+F12 too).
+        // Statistics: the session's own panel, drawn over the picture (Ctrl+Alt+Shift+F12 too).
         let stats = gio::SimpleAction::new_stateful("statistics", None, &v.stats_shown().to_variant());
         let v2 = v.downgrade();
         stats.connect_activate(move |a, _| {

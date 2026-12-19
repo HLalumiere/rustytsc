@@ -1012,13 +1012,14 @@ impl App {
             self.toggle_relative_mouse(&qh);
             return;
         }
-        if down && !repeat && evdev == KEY_F12 && self.mods.ctrl && self.mods.alt {
+        // Ctrl+Alt+Shift: Ctrl+Alt+F1 to F12 switch virtual terminals on a Linux desktop.
+        if down && !repeat && evdev == KEY_F12 && self.mods.ctrl && self.mods.alt && self.mods.shift {
             self.swallowed.insert(evdev);
             self.toggle_overlay();
             self.draw_bar(); // its statistics button shows whether the overlay is open
             return;
         }
-        if down && !repeat && evdev == KEY_F11 && self.mods.ctrl && self.mods.alt && self.test.active() {
+        if down && !repeat && evdev == KEY_F11 && self.mods.ctrl && self.mods.alt && self.mods.shift && self.test.active() {
             self.swallowed.insert(evdev);
             self.cycle_test_panel();
             return;
