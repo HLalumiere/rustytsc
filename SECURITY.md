@@ -1,0 +1,39 @@
+# Security
+
+rustytsc handles credentials, certificates and connection files from other people, and
+its code is written with an AI model (see the README), so security reports are
+especially welcome.
+
+## Reporting a vulnerability
+
+Please report it **privately**, not in an issue or discussion: use **Report a
+vulnerability** on the repository's [Security tab](https://github.com/HLalumiere/rustytsc/security).
+Include the version (`rustytsc-session --version`), what an attacker needs (a crafted
+`.rdp` file, a malicious server, a local user, ...), and steps or a proof of concept if
+you have one.
+
+You'll get an answer within a week. Once it is fixed, the advisory is published with the
+release that fixes it, and you are credited unless you'd rather not be.
+
+A problem in FreeRDP itself goes to FreeRDP's own
+[security policy](https://github.com/FreeRDP/FreeRDP/security/policy); tell us too if it
+affects rustytsc.
+
+## Supported versions
+
+Only the latest release (betas until 1.0) gets fixes.
+
+## What rustytsc already does
+
+- **Untrusted files:**
+  - an `.rdp` file rustytsc didn't save asks before it connects;
+  - its redirections stay off unless you allow them;
+  - settings that could weaken security or touch local files are dropped.
+- **Saved passwords:**
+  - they go in the desktop keyring;
+  - the connections directory is encrypted (AES-256-GCM).
+- **Certificates:** they are checked against a trust store you answer once or always;
+  `/public` saves nothing.
+- **Signed `.rdp` files:** they are checked as mstsc checks them.
+- **The audit:** a security review of the code (2026-12-02) and its findings are in
+  [docs/archive/STATUS-REVIEWS.md](docs/archive/STATUS-REVIEWS.md#full-security-audit-2026-12-02).
