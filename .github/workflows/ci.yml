@@ -37,7 +37,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           submodules: true
       - name: Build dependencies
@@ -61,7 +61,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-audit
@@ -69,3 +69,103 @@ jobs:
       # warnings (docs/STATUS.md says which remain and why).
       - name: cargo audit
         run: cargo audit
+
+  # The .deb, built on the release it is for, then installed in a clean container.
+  deb:
+    name: Package (.deb, Ubuntu 24.04)
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+      - name: Build dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends $APT_PACKAGES
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about
+      - name: Third-party notices
+        run: scripts/notices.sh
+      - name: Package
+        run: scripts/package.sh --deb
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deb
+          path: |
+            dist/*.deb
+            dist/THIRD-PARTY-NOTICES.md
+          if-no-files-found: error
+
+  deb-install:
+    name: Install the .deb (clean Ubuntu 24.04)
+    needs: deb
+    runs-on: ubuntu-24.04
+    container: ubuntu:24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: deb
+      - name: Install
+        run: |
+          apt-get update -q
+          apt-get install -y -q ./*.deb
+      - name: Run
+        run: |
+          rustytsc-session --version
+          rustytsc --version
+          test -f /usr/share/applications/io.github.hlalumiere.rustytsc.desktop
+          test -f /usr/share/doc/rustytsc/THIRD-PARTY-NOTICES.md
+
+  # The .rpm, built and installed on Fedora.
+  rpm:
+    name: Package (.rpm, Fedora)
+    needs: deb
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    container: fedora:latest
+    timeout-minutes: 60
+    steps:
+      - name: Build dependencies
+        run: |
+          dnf install -y -q git gcc gcc-c++ clang clang-devel cmake ninja-build pkgconf-pkg-config \
+            binutils findutils which rpm-build \
+            openssl-devel krb5-devel pcsc-lite-devel libusb1-devel cups-devel fuse3-devel \
+            wayland-devel wayland-protocols-devel libxkbcommon-devel mesa-libEGL-devel mesa-libGLES-devel libdrm-devel \
+            libva-devel ffmpeg-free-devel libv4l-devel libfido2-devel libcbor-devel uriparser-devel opus-devel \
+            pipewire-devel pulseaudio-libs-devel alsa-lib-devel \
+            cairo-devel pango-devel gtk4-devel libadwaita-devel libsecret-devel cjson-devel json-c-devel zlib-ng-compat-devel
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: fedora-release
+      # The notices come from the .deb job: the same crates and FreeRDP.
+      - uses: actions/download-artifact@v4
+        with:
+          name: deb
+          path: dist
+      - name: Package
+        run: |
+          git config --global --add safe.directory "$PWD"
+          scripts/package.sh --rpm
+      - name: Install
+        run: |
+          dnf install -y -q dist/*.rpm
+          rustytsc-session --version
+          rustytsc --version
+          test -f /usr/share/doc/rustytsc/THIRD-PARTY-NOTICES.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rpm
+          path: dist/*.rpm
+          if-no-files-found: error
