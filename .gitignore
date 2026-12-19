@@ -8,3 +8,6 @@
 /local/
 /*.rdp
 /dist/
+/packaging/cargo-sources.json
+/build-flatpak/
+/.flatpak-builder/

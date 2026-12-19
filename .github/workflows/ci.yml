@@ -122,7 +122,8 @@ jobs:
           rustytsc-session --version
           rustytsc --version
           test -f /usr/share/applications/io.github.hlalumiere.rustytsc.desktop
-          test -f /usr/share/doc/rustytsc/THIRD-PARTY-NOTICES.md
+          # (Ubuntu's container image leaves /usr/share/doc out when installing.)
+          dpkg-deb -c ./*.deb | grep -q /usr/share/doc/rustytsc/THIRD-PARTY-NOTICES.md
 
   # The .rpm, built and installed on Fedora.
   rpm:
@@ -169,3 +170,34 @@ jobs:
           name: rpm
           path: dist/*.rpm
           if-no-files-found: error
+
+  # The Flatpak, built with flatpak-builder in the GNOME runtime; the bundle is kept.
+  flatpak:
+    name: Package (Flatpak)
+    needs: deb
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-49
+      options: --privileged
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+      # The notices come from the .deb job: the same crates and FreeRDP.
+      - uses: actions/download-artifact@v4
+        with:
+          name: deb
+          path: dist
+      - name: The Rust crates' sources (no network while building)
+        run: |
+          rm -f dist/*.deb
+          pip install --quiet aiohttp toml tomlkit
+          curl -sSfL -o /tmp/flatpak-cargo-generator.py https://raw.githubusercontent.com/flatpak/flatpak-builder-tools/master/cargo/flatpak-cargo-generator.py
+          python3 /tmp/flatpak-cargo-generator.py Cargo.lock -o packaging/cargo-sources.json
+      - uses: flatpak/flatpak-github-actions/flatpak-builder@v6
+        with:
+          bundle: rustytsc.flatpak
+          manifest-path: packaging/io.github.hlalumiere.rustytsc.yml
+          cache-key: flatpak-builder-${{ github.sha }}
