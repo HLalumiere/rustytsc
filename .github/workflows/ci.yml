@@ -237,6 +237,11 @@ jobs:
           title="rustytsc $version"
           beta=()
           case "$version" in 0.*) title="$title (beta)"; beta=(--prerelease) ;; esac
+          # The annotated tag's message, less its first line (the title) and the blank
+          # line after it. (gh's --notes-from-tag needs a checkout.)
+          tag="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" --jq .object.sha)"
+          gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag" --jq .message | tail -n +3 >notes.md
+          test -s notes.md
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "$title" "${beta[@]}" --notes-from-tag \
+            --title "$title" "${beta[@]}" --notes-file notes.md \
             dist/*.deb dist/*.rpm "dist/rustytsc-$version-x86_64.flatpak" dist/THIRD-PARTY-NOTICES.md
