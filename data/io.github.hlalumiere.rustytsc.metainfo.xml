@@ -46,6 +46,11 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.86.9" date="2026-12-19" type="development">
+      <description>
+        <p>Maximized remote programs fit inside the desktop's own bars, such as GNOME's top bar and dock, instead of running past them.</p>
+      </description>
+    </release>
     <release version="0.86.8" date="2026-12-19" type="development">
       <description>
         <p>The Audio quality setting now reaches the remote computer, which can lower the sound's quality on a slow connection. The remote pointer comes on a channel of its own, as Windows prefers, so it can travel over UDP with the rest of the session.</p>
