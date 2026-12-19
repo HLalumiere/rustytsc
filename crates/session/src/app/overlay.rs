@@ -1,5 +1,5 @@
 //! Statistics overlay: a panel in the window's top-left corner, on a subsurface of the
-//! session window, toggled with Ctrl+Alt+F12 and redrawn once a second while shown.
+//! session window, toggled with Ctrl+Alt+Shift+F12 and redrawn once a second while shown.
 //!
 //! Rates are averages over the last [`WINDOW`] (or since the overlay opened, if that is
 //! shorter), so the figures don't jump around from one second to the next. The panel
@@ -304,7 +304,7 @@ impl App {
             format!("Audio      {}", audio_line(&self.shared.audio)),
             format!("Desktop    {dw}×{dh}"),
             window,
-            format!("Averaged over {:.0} s · Ctrl+Alt+F12 hides this", r.span.max(1.0).min(WINDOW.as_secs_f64())),
+            format!("Averaged over {:.0} s · Ctrl+Alt+Shift+F12 hides this", r.span.max(1.0).min(WINDOW.as_secs_f64())),
         ])
     }
 

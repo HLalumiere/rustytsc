@@ -1193,7 +1193,7 @@ impl Manager {
         row.append(&button("go-previous-symbolic", "Previous remote monitor (Ctrl+Alt+PgUp)", "win.tab-previous-monitor"));
         row.append(&button("go-next-symbolic", "Next remote monitor (Ctrl+Alt+PgDn)", "win.tab-next-monitor"));
         row.append(&button("input-keyboard-symbolic", "Send Ctrl+Alt+Del", "win.tab-ctrl-alt-del"));
-        let stats = gtk::ToggleButton::builder().child(&statistics_icon()).tooltip_text("Statistics (Ctrl+Alt+F12)").action_name("win.tab-statistics").build();
+        let stats = gtk::ToggleButton::builder().child(&statistics_icon()).tooltip_text("Statistics (Ctrl+Alt+Shift+F12)").action_name("win.tab-statistics").build();
         stats.add_css_class("flat");
         stats.add_css_class("image-button");
         row.append(&stats);

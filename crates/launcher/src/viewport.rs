@@ -360,7 +360,7 @@ impl Viewport {
         self.inner.panel.borrow().is_some()
     }
 
-    /// Called when the statistics come or go (also by the session's Ctrl+Alt+F12).
+    /// Called when the statistics come or go (also by the session's Ctrl+Alt+Shift+F12).
     pub fn on_stats(&self, f: impl Fn(bool) + 'static) {
         *self.inner.on_stats.borrow_mut() = Some(Box::new(f));
     }

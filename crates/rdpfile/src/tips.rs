@@ -37,7 +37,7 @@ const TIPS: &[(&str, &str)] = &[
     ("session bpp", "High Color (15 bit): fewest colours, for very slow connections; colours look banded.\nHigh Color (16 bit): slightly more colours, still light on bandwidth.\nTrue Color (24 bit): true colours.\nHighest Quality (32 bit): true colours with transparency; needed for the modern, smoother graphics."),
     ("displayconnectionbar", "On: in full screen, a bar at the top shows the computer's name with buttons to minimize, restore and close.\nOff: no bar; use the keyboard shortcuts to leave full screen."),
     ("pinconnectionbar", "On: the connection bar always stays visible.\nOff: it slides away and comes back when the pointer reaches the top of the screen."),
-    ("rustytsc statistics", "On: the session opens with its statistics overlay (frame rate, bandwidth, codec) shown.\nOff: it opens without; Ctrl+Alt+F12 shows it at any time."),
+    ("rustytsc statistics", "On: the session opens with its statistics overlay (frame rate, bandwidth, codec) shown.\nOff: it opens without; Ctrl+Alt+Shift+F12 shows it at any time."),
     // Local Resources.
     ("audiomode", "Play on this computer: you hear the remote computer's sound here.\nPlay on remote computer: sound plays on the remote computer's own speakers."),
     ("audiocapturemode", "Record from this computer: programs there hear your microphone, for calls and dictation."),
