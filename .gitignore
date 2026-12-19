@@ -7,3 +7,4 @@
 # local test connection files may contain credentials
 /local/
 /*.rdp
+/dist/

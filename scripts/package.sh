@@ -75,11 +75,19 @@ if [ -f dist/THIRD-PARTY-NOTICES.md ]; then
 else
     echo "    (no dist/THIRD-PARTY-NOTICES.md: run scripts/notices.sh first for a release)"
 fi
-# The binaries find the libraries, and nothing outside /usr is needed.
-LD_LIBRARY_PATH= ldd "$stage/usr/bin/rustytsc-session" | grep -E 'freerdp|winpr' | grep -q "$stage/usr/lib/rustytsc/" || {
-    echo "rustytsc-session doesn't load FreeRDP from the staged /usr/lib/rustytsc" >&2
+# rustytsc-session loads all three from beside it, and nothing points at the build.
+# (FreeRDP's CMake gives its libraries $ORIGIN/../lib, which is /usr/lib here: harmless,
+# since rustytsc-session names all three itself and they load from its RUNPATH first.)
+found="$(LD_LIBRARY_PATH= ldd "$stage/usr/bin/rustytsc-session" | grep -c "$stage/usr/bin/../lib/rustytsc/lib" || true)"
+[ "$found" = 3 ] || {
+    echo "rustytsc-session loads $found of FreeRDP's 3 libraries from the staged /usr/lib/rustytsc" >&2
     exit 1
 }
+if readelf -d "$stage"/usr/bin/* "$stage"/usr/lib/rustytsc/* | grep -E 'R(UN)?PATH' | grep -v -F '[$ORIGIN' | grep -q .; then
+    echo "a staged file has an rpath other than \$ORIGIN:" >&2
+    readelf -d "$stage"/usr/bin/* "$stage"/usr/lib/rustytsc/* | grep -E 'R(UN)?PATH' >&2
+    exit 1
+fi
 
 summary="Remote Desktop (RDP) client for Wayland, like Windows' mstsc"
 description="A connection dialog and .rdp files as mstsc has them, a connection manager
@@ -92,9 +100,16 @@ if [ "$deb" = 1 ]; then
     work="$(mktemp -d)"
     mkdir -p "$work/debian"
     echo "Source: rustytsc" >"$work/debian/control"
+    # Our FreeRDP is in the package: where the system has its own (its -dev packages),
+    # dpkg-shlibdeps would name those packages for our private libraries.
     deps="$(cd "$work" && dpkg-shlibdeps -O --ignore-missing-info -l"$stage/usr/lib/rustytsc" \
+        -xlibfreerdp3-3 -xlibfreerdp-client3-3 -xlibwinpr3-3 \
         "$stage/usr/bin/rustytsc" "$stage/usr/bin/rustytsc-session" "$stage"/usr/lib/rustytsc/*.so.3 2>/dev/null \
         | sed -n 's/^shlibs:Depends=//p')"
+    if grep -q -E 'freerdp|winpr' <<<"$deps"; then
+        echo "the .deb would depend on a distro FreeRDP: $deps" >&2
+        exit 1
+    fi
     rm -rf "$work"
     pkg="$out/deb"
     rm -rf "$pkg"
