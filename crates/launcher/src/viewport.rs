@@ -128,8 +128,15 @@ struct Inner {
     pending_at: Cell<Option<std::time::Instant>>,
     perf: Cell<TabPerf>,
     gl: RefCell<Option<Gl>>,
-    /// The area in device pixels, and its scale.
+    /// The area in device pixels, and its scale: what the screen shows of it, which the
+    /// session draws for.
     size: Cell<(u32, u32, f64)>,
+    /// GTK's framebuffer for the area, in its own pixels: the size times the window's
+    /// integer scale, larger than `size` at a fractional one (2 at 125 %).
+    fb: Cell<(i32, i32)>,
+    /// The scale `size` was measured at; a change re-measures it (125 % to 150 % keeps
+    /// the framebuffer, so no resize comes).
+    scale_watch: RefCell<Option<(gdk::Surface, glib::SignalHandlerId)>>,
     sent_size: Cell<(u32, u32)>,
     size_timer: RefCell<Option<glib::SourceId>>,
     /// The last frame drawn (for tests and statistics).
@@ -220,6 +227,8 @@ impl Viewport {
             perf: Cell::new(TabPerf::default()),
             gl: RefCell::new(None),
             size: Cell::new((0, 0, 1.0)),
+            fb: Cell::new((0, 0)),
+            scale_watch: RefCell::new(None),
             sent_size: Cell::new((0, 0)),
             size_timer: RefCell::new(None),
             frames: Cell::new(0),
@@ -735,23 +744,50 @@ impl Viewport {
         let weak = Rc::downgrade(&self.inner);
         area.connect_resize(move |a, w, h| {
             let Some(inner) = weak.upgrade() else { return };
-            let scale = a.native().and_then(|n| n.surface()).map_or(a.scale_factor() as f64, |s| s.scale());
-            inner.size.set((w.max(0) as u32, h.max(0) as u32, scale));
-            // The picture we have, stretched to the new size, until the session's comes
-            // (it gets the size once the resizing stops).
-            a.queue_render();
-            if let Some(t) = inner.size_timer.borrow_mut().take() {
-                t.remove();
-            }
-            let weak = Rc::downgrade(&inner);
-            let t = glib::timeout_add_local_once(std::time::Duration::from_millis(SETTLE_MS), move || {
-                if let Some(inner) = weak.upgrade() {
-                    inner.size_timer.borrow_mut().take();
-                    Viewport { inner }.send_size();
-                }
-            });
-            *inner.size_timer.borrow_mut() = Some(t);
+            inner.fb.set((w.max(0), h.max(0)));
+            Viewport { inner }.measure(a);
         });
+    }
+
+    /// The area's size in device pixels at its surface's scale, which may be fractional,
+    /// and a size for the session once the resizing stops.
+    fn measure(&self, a: &gtk::GLArea) {
+        let inner = &self.inner;
+        let surface = a.native().and_then(|n| n.surface());
+        let scale = surface.as_ref().map_or(a.scale_factor() as f64, |s| s.scale());
+        let (w, h) = device_size((a.width(), a.height()), scale);
+        inner.size.set((w, h, scale));
+        // Follow the surface's scale (the window may move to another monitor).
+        let watched = inner.scale_watch.borrow().as_ref().map(|(s, _)| s.clone());
+        if surface != watched {
+            if let Some((s, id)) = inner.scale_watch.borrow_mut().take() {
+                s.disconnect(id);
+            }
+            if let Some(s) = surface {
+                let weak = Rc::downgrade(inner);
+                let area = a.clone();
+                let id = s.connect_scale_notify(move |_| {
+                    if let Some(inner) = weak.upgrade() {
+                        Viewport { inner }.measure(&area);
+                    }
+                });
+                *inner.scale_watch.borrow_mut() = Some((s, id));
+            }
+        }
+        // The picture we have, stretched to the new size, until the session's comes
+        // (it gets the size once the resizing stops).
+        a.queue_render();
+        if let Some(t) = inner.size_timer.borrow_mut().take() {
+            t.remove();
+        }
+        let weak = Rc::downgrade(inner);
+        let t = glib::timeout_add_local_once(std::time::Duration::from_millis(SETTLE_MS), move || {
+            if let Some(inner) = weak.upgrade() {
+                inner.size_timer.borrow_mut().take();
+                Viewport { inner }.send_size();
+            }
+        });
+        *inner.size_timer.borrow_mut() = Some(t);
     }
 
     /// Upload what the newest frame changed, give its buffer back, and draw.
@@ -789,8 +825,11 @@ impl Viewport {
             let s = area.scale_factor().max(1);
             (area.width() * s, area.height() * s)
         };
-        let (aw, ah, _) = inner.size.get();
-        let (vw, vh) = if aw > 0 && ah > 0 { (aw as i32, ah as i32) } else { (w, h) };
+        let (fw, fh) = inner.fb.get();
+        let (vw, vh) = if fw > 0 && fh > 0 { (fw, fh) } else { (w, h) };
+        // Panels come in the session's pixels: framebuffer pixels per one of them.
+        let (dw, _, _) = inner.size.get();
+        let k = if dw > 0 { vw as f64 / dw as f64 } else { 1.0 };
         unsafe {
             let gl = &g.gl;
             gl.viewport(0, 0, vw, vh);
@@ -805,10 +844,10 @@ impl Viewport {
                 gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
             }
             if let Some(p) = inner.panel.borrow_mut().as_mut() {
-                draw_panel(g, false, p, (vw, vh));
+                draw_panel(g, false, p, (vw, vh), k);
             }
             if let Some(p) = inner.test_panel.borrow_mut().as_mut() {
-                draw_panel(g, true, p, (vw, vh));
+                draw_panel(g, true, p, (vw, vh), k);
             }
         }
     }
@@ -1007,7 +1046,7 @@ unsafe fn setup() -> Result<Gl, String> {
 
 /// Draw the statistics panel (or `test`: the test runner's) 1:1 over the picture
 /// (`view` device pixels), uploading it first if new.
-unsafe fn draw_panel(g: &mut Gl, test: bool, p: &mut Panel, view: (i32, i32)) {
+unsafe fn draw_panel(g: &mut Gl, test: bool, p: &mut Panel, view: (i32, i32), k: f64) {
     let Gl { gl, program, vao, panel_loc, panel, test_panel, .. } = g;
     let slot = if test { test_panel } else { panel };
     if slot.is_none() {
@@ -1039,8 +1078,7 @@ unsafe fn draw_panel(g: &mut Gl, test: bool, p: &mut Panel, view: (i32, i32)) {
         *size = p.size;
         p.fresh = false;
     }
-    let (x, y) = (p.at.0 as i32, p.at.1 as i32);
-    let (w, h) = (p.size.0 as i32, p.size.1 as i32);
+    let (x, y, w, h) = panel_rect(p.at, p.size, k);
     // GL counts rows from the bottom.
     gl.viewport(x, view.1 - y - h, w, h);
     gl.use_program(Some(*program));
@@ -1051,6 +1089,19 @@ unsafe fn draw_panel(g: &mut Gl, test: bool, p: &mut Panel, view: (i32, i32)) {
     gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
     gl.disable(glow::BLEND);
     gl.viewport(0, 0, view.0, view.1);
+}
+
+/// A size in logical pixels as device pixels at `scale`.
+fn device_size((w, h): (i32, i32), scale: f64) -> (u32, u32) {
+    let px = |v: i32| (v.max(0) as f64 * scale).round() as u32;
+    (px(w), px(h))
+}
+
+/// A panel at `at`, `size` in the session's pixels, in framebuffer pixels (`k` of them
+/// per session pixel).
+fn panel_rect(at: (u32, u32), size: (u32, u32), k: f64) -> (i32, i32, i32, i32) {
+    let px = |v: u32| (v as f64 * k).round() as i32;
+    (px(at.0), px(at.1), px(size.0), px(size.1))
 }
 
 /// Copy `damage` of buffer `b` into the texture (all of it when the size changed).
@@ -1085,6 +1136,23 @@ unsafe fn upload(g: &mut Gl, b: &Buf, damage: &[Rect]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_pixels_at_fractional_scales() {
+        // The headless sway at 125 %: a 959x673 area, where GTK's framebuffer is 1918x1346.
+        assert_eq!(device_size((959, 673), 1.25), (1199, 841));
+        assert_eq!(device_size((800, 600), 1.0), (800, 600));
+        assert_eq!(device_size((800, 600), 2.0), (1600, 1200));
+        assert_eq!(device_size((-3, 0), 1.5), (0, 0));
+    }
+
+    #[test]
+    fn panels_follow_the_framebuffer() {
+        // 1918 framebuffer pixels over 1199 device ones.
+        let k = 1918.0 / 1199.0;
+        assert_eq!(panel_rect((10, 20), (160, 48), k), (16, 32, 256, 77));
+        assert_eq!(panel_rect((10, 20), (160, 48), 1.0), (10, 20, 160, 48));
+    }
 
     #[test]
     fn gdk_buttons_become_evdev() {
