@@ -208,7 +208,11 @@ fn generate_bindings(include_dirs: &[PathBuf]) {
         .generate_comments(false)
         .size_t_is_usize(true)
         // Inline helpers that bindgen can't link against.
-        .blocklist_function(".*_inline$");
+        .blocklist_function(".*_inline$")
+        // C17 whatever clang defaults to: in C23 (Fedora's clang) WinPR's
+        // WINPR_ATTR_NODISCARD becomes [[nodiscard]], an error on the struct fields it
+        // marks, and those structs (rdpsnd_device_plugin and others) came out opaque.
+        .clang_arg("-std=gnu17");
     for dir in include_dirs {
         b = b.clang_arg(format!("-I{}", dir.display()));
     }
