@@ -3,7 +3,7 @@
 - Finished work, as it was recorded, is in [archive](archive): [M0 to M3 and the live test suite](archive/STATUS-M0-M3.md), [M4 and M5](archive/STATUS-M4-M5.md) (redirection, RemoteApp, sign-in, UDP, auto-reconnect, the command line), [the app, P1 to P4](archive/STATUS-APP-P1-P4.md), [P5 and P6](archive/STATUS-APP-P5-P6.md) (tabs, windows of the app, the test server), [reviews and audits](archive/STATUS-REVIEWS.md).
 
 ## Where it stands
-Main is at 0.86.6: about 86 % of the project by the 2026-12-18 count (PLAN.md, "Versions"). M0 to M3 are done. Of M4, sound, the microphone, the clipboard, drives, printers, cameras, USB devices and a fixed location are done; of M5, RemoteApp (all but layered popups' transparency), signed files, saved credentials, auto-reconnect and UDP. The app: the dialog, one instance per user, the encrypted directory and the manager (P1 to P4) are done, and so are sessions in tabs and in windows of the app (P5) and moving a session between a tab, a window and full screen (P6), but for the checks listed below.
+Main is at 0.86.7: about 86 % of the project by the 2026-12-18 count (PLAN.md, "Versions"). M0 to M3 are done. Of M4, sound, the microphone, the clipboard, drives, printers, cameras, USB devices and a fixed location are done; of M5, RemoteApp (all but layered popups' transparency), signed files, saved credentials, auto-reconnect and UDP. The app: the dialog, one instance per user, the encrypted directory and the manager (P1 to P4) are done, and so are sessions in tabs and in windows of the app (P5) and moving a session between a tab, a window and full screen (P6), but for the checks listed below.
 
 ## Left to do
 On this machine:
