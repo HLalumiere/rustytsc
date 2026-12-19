@@ -73,6 +73,9 @@ dependencies = [
 [[package]]
 name = "audio"
 version = "0.86.6"
+dependencies = [
+ "libloading",
+]
 
 [[package]]
 name = "autocfg"

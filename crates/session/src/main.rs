@@ -362,6 +362,7 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
     }
     let gpu_pipeline = app.gpu.is_some();
     // Our own player unless --audio-backend=freerdp (FreeRDP's PulseAudio backend, to compare).
+    shared.audio.hold_ms.store(opts.audio_delay.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
     let audio = (opts.audio_backend == cli::AudioBackend::Native)
         .then(|| (opts.audio_latency.unwrap_or(audio::DEFAULT_TARGET_MS), shared.audio.clone()));
     let bridge = Bridge { shared: shared.clone(), tx, allow_store: !opts.public, pinned: !opts.cert_fingerprints.is_empty(), auth_count: 0, keyring: bridge::KeyringState { allowed: !opts.public, always_prompt: opts.prompt || cfg.security.prompt_for_credentials, ..Default::default() }, cursors: Default::default(), gpu_pipeline, audio, location: opts.location.map(|(latitude, longitude, altitude)| freerdp::Position { latitude, longitude, altitude }) };

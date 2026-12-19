@@ -709,10 +709,10 @@ id = "G3"
 area = "audio"
 title = "Audio buffer size"
 expect = [
-    { see = "The overlay's Audio line shows a buffer near 400 ms.", do = ["Play a video with sound."] },
-    "The sound stays in step with the video.",
+    { see = "The overlay's audio buffer starts near 400 ms, then comes down.", do = ["Play a video with sound."] },
+    "The sound has no gaps as it comes down.",
 ]
-require_log = ["400 ms buffer"]
+require_log = ["buffer up to 400 ms"]
 
 [[case]]
 id = "G4"

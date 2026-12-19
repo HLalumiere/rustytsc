@@ -244,6 +244,8 @@ pub struct App {
     pub gpu: Option<Gpu>,
     /// Graphics frames run but not yet on screen, to acknowledge after the next swap.
     pub(super) pending_acks: Vec<u32>,
+    /// How long pictures take from arriving to the screen, for the sound to wait as long.
+    picture: PictureDelay,
     /// The live test runner's panel (inert unless the runner started us).
     test: testpanel::TestPanel,
     /// Auto-reconnect is trying again: (attempt, of at most), shown by [`notice`].
@@ -368,6 +370,7 @@ impl App {
             last_serial: 0,
             gpu: gpu(conn),
             pending_acks: Vec::new(),
+            picture: PictureDelay::default(),
             ack_timer: None,
             test: testpanel::TestPanel::default(),
             reconnecting: None,
@@ -614,9 +617,12 @@ impl App {
         }
         let shown = self.win.as_ref().map_or(0, |w| w.presented);
         self.present_main(qh);
-        // Frames that reached the screen with this swap are acknowledged now.
-        if self.win.as_ref().map_or(0, |w| w.presented) != shown && !self.pending_acks.is_empty() {
-            self.flush_acks();
+        if self.win.as_ref().map_or(0, |w| w.presented) != shown {
+            self.picture.committed();
+            // Frames that reached the screen with this swap are acknowledged now.
+            if !self.pending_acks.is_empty() {
+                self.flush_acks();
+            }
         }
         for i in 0..self.extras.len() {
             self.present_extra(i, qh);
@@ -677,6 +683,7 @@ impl App {
         match g.run_gfx(frame) {
             Ok(_) if self.rail.is_some() => self.rail_frame_drawn(qh),
             Ok(damage) => {
+                self.picture.drawn(frame.started);
                 for win in self.win.iter_mut().chain(self.extras.iter_mut()) {
                     for r in &damage {
                         add_damage(&mut win.damage, *r);
@@ -1147,6 +1154,56 @@ impl App {
     }
 }
 
+/// How long the desktop's pictures take from arriving (their StartFrame, before
+/// decoding) to the screen (the compositor's frame callback after the swap that showed
+/// them): the median of the last [`PictureDelay::KEPT`] frames shown. Only our part: the
+/// server's StartFrame time stamp would give the rest, but Windows doesn't stamp it from
+/// its clock (a server synchronized to within a second stamped frames 5 min 28.6 s
+/// ahead, 2026-12-19), so it says nothing about how old a frame is.
+#[derive(Default)]
+struct PictureDelay {
+    /// The newest frame drawn but not yet swapped.
+    drawn: Option<Instant>,
+    /// The newest frame in the swap waiting for its frame callback.
+    swapped: Option<Instant>,
+    recent: std::collections::VecDeque<u32>,
+}
+
+impl PictureDelay {
+    const KEPT: usize = 48;
+
+    /// A frame that began to arrive at `started` was drawn.
+    fn drawn(&mut self, started: Option<Instant>) {
+        if let Some(t) = started {
+            self.drawn = Some(self.drawn.map_or(t, |d| d.max(t)));
+        }
+    }
+
+    /// The main window swapped: what was drawn is on its way to the screen.
+    fn committed(&mut self) {
+        if let Some(t) = self.drawn.take() {
+            self.swapped = Some(t);
+        }
+    }
+
+    /// The main window's frame callback: the swap is on screen. The median delay, once
+    /// there is a new one.
+    fn shown(&mut self) -> Option<u32> {
+        self.shown_at(Instant::now())
+    }
+
+    fn shown_at(&mut self, now: Instant) -> Option<u32> {
+        let t = self.swapped.take()?;
+        if self.recent.len() == Self::KEPT {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(now.saturating_duration_since(t).as_millis().min(10_000) as u32);
+        let mut v: Vec<u32> = self.recent.iter().copied().collect();
+        v.sort_unstable();
+        Some(v[v.len() / 2])
+    }
+}
+
 impl CompositorHandler for App {
     /// Integer scale; used only when fractional scale isn't available.
     fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, surface: &wl_surface::WlSurface, factor: i32) {
@@ -1170,6 +1227,11 @@ impl CompositorHandler for App {
         if self.rail_frame_done(surface) {
             self.rail_present(qh);
             return;
+        }
+        if self.win.as_ref().is_some_and(|w| w.window.wl_surface() == surface) {
+            if let Some(ms) = self.picture.shown() {
+                self.shared.audio.picture_ms.store(ms, Ordering::Relaxed);
+            }
         }
         let win = self.win.iter_mut().chain(self.extras.iter_mut()).find(|w| w.window.wl_surface() == surface);
         if let Some(win) = win {
@@ -1702,6 +1764,30 @@ mod tests {
     }
 
     #[test]
+    fn the_picture_delay_is_the_median_from_arrival_to_the_frame_callback() {
+        use std::time::{Duration, Instant};
+        let mut p = super::PictureDelay::default();
+        let t0 = Instant::now();
+        // Nothing swapped: no figure.
+        assert_eq!(p.shown_at(t0), None);
+        // Two frames drawn into one swap: the newer one counts.
+        p.drawn(Some(t0));
+        p.drawn(Some(t0 + Duration::from_millis(10)));
+        p.drawn(None);
+        p.committed();
+        assert_eq!(p.shown_at(t0 + Duration::from_millis(50)), Some(40));
+        // A slow one doesn't move the median far.
+        for ms in [30, 500, 35] {
+            p.drawn(Some(t0));
+            p.committed();
+            p.shown_at(t0 + Duration::from_millis(ms));
+        }
+        p.drawn(Some(t0));
+        p.committed();
+        assert_eq!(p.shown_at(t0 + Duration::from_millis(38)), Some(38));
+    }
+
+    #[test]
     fn drawn_area_counts_pixels_drawn() {
         use freerdp::{GfxOp as O, Rect};
         let r = Rect { x: 0, y: 0, width: 10, height: 20 };
@@ -1714,6 +1800,7 @@ mod tests {
                 O::FromCache { slot: 0, id: 1, width: 5, height: 4, to: vec![(0, 0)] },
             ],
             frame_id: None,
+            started: None,
         };
         assert_eq!(drawn_area(&frame, 1_000_000), 200 + 400 + 600 + 20);
     }
@@ -1726,13 +1813,13 @@ mod tests {
         let red: Vec<u8> = [vec![52u8; n], vec![99u8; n], vec![254u8; n]].concat();
         let mut picture = red.clone();
         picture[5 * 61] = 200; // a sampled pixel of another colour
-        let frame = |yuv: Vec<u8>| freerdp::GfxFrame { ops: vec![O::UploadYuv { id: 0, rect: r, yuv, filter: false }], frame_id: None };
+        let frame = |yuv: Vec<u8>| freerdp::GfxFrame { ops: vec![O::UploadYuv { id: 0, rect: r, yuv, filter: false }], frame_id: None, started: None };
         // A one-colour update of the whole desktop is a placeholder; a picture counts.
         assert_eq!(drawn_area(&frame(red.clone()), n as u64), 0);
         assert_eq!(drawn_area(&frame(picture), n as u64), n as u64);
         // On a desktop twice as large it's a quarter of it: counted, plain or not.
         assert_eq!(drawn_area(&frame(red), 4 * n as u64), n as u64);
-        let fill = freerdp::GfxFrame { ops: vec![O::Fill { id: 0, rects: vec![r], bgra: [0, 0, 0, 255] }], frame_id: None };
+        let fill = freerdp::GfxFrame { ops: vec![O::Fill { id: 0, rects: vec![r], bgra: [0, 0, 0, 255] }], frame_id: None, started: None };
         assert_eq!(drawn_area(&fill, n as u64), 0);
         assert!(uniform(&[1, 2, 3, 255].repeat(500), 4));
         assert!(!uniform(&[[1u8, 2, 3, 255].repeat(500), [9, 9, 9, 255].repeat(500)].concat(), 4));
@@ -1754,6 +1841,7 @@ mod tests {
                 O::UploadYuv { id: 1, rect: r, yuv, filter: false },
             ],
             frame_id: Some(7),
+            started: None,
         };
         assert_eq!(
             describe_frame(&frame),

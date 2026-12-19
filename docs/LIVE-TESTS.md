@@ -226,7 +226,7 @@ You can stop and resume (`run.sh --resume`), or run chosen cases again (`run.sh 
 |---|---|---|---|---|---|
 | G1 playback | no `audiomode` key (main) | Video with sound, overlay open | No crackle, in step with video; overlay Audio line: buffer near 150 ms, 0 underruns | `Loaded rustytsc backend for rdpsnd`, `audio: `; no `Loaded pulse backend for rdpsnd` | |
 | G2 audio off | `audiomode:i:2` | | No sound; no audio channel | no `Loaded ... backend for rdpsnd` | |
-| G3 buffer size | `--audio-latency=400` | Video with sound, overlay open | Buffer near 400 ms; still in step with video | `400 ms buffer` | |
+| G3 buffer size | `--audio-latency=400` | Video with sound, overlay open | Buffer up to 400 ms, coming down over the first minute on a steady network; no gaps | `buffer up to 400 ms` | |
 | G4 FreeRDP backend | `--audio-backend=freerdp` | Play sound | Plays; overlay says not playing | `Loaded pulse backend for rdpsnd`, no `Loaded rustytsc backend for rdpsnd` | |
 | G5 long playback | | 10 minutes of music, overlay open | No skips; 0 underruns; buffer near 150 ms; drift within ±0.5% | `Loaded rustytsc backend for rdpsnd` | |
 | G6 microphone | `audiocapturemode:i:1`, `--allow=microphone` | Speak, with Sound settings Input or Voice Recorder open | Remote Audio microphone listed, level moves | `Loaded pulse backend for audin` | |

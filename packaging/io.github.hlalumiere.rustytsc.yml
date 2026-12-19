@@ -24,6 +24,9 @@ finish-args:
   - --share=network
   - --share=ipc
   - --socket=pulseaudio
+  # Remote sound played through PipeWire itself, which adds less delay than its
+  # PulseAudio service; without it the session falls back to PulseAudio.
+  - --filesystem=xdg-run/pipewire-0
   - --socket=pcsc
   - --socket=cups
   # Drives you share with the remote computer.

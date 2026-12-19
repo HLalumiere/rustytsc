@@ -93,8 +93,12 @@ pub struct Options {
     // Ours: connection and media.
     /// `--tcp-only`: decline the server's reliable UDP tunnel.
     pub tcp_only: bool,
-    /// `--audio-latency=<ms>`: the remote audio jitter buffer target (20..=1000).
+    /// `--audio-latency=<ms>`: the most the remote audio jitter buffer holds (20..=1000; it
+    /// adapts below that).
     pub audio_latency: Option<u32>,
+    /// `--audio-delay=<ms>`: the least time from the sound arriving to it being heard
+    /// (0..=1000), to line it up with pictures that come later (Windows doesn't).
+    pub audio_delay: Option<u32>,
     pub audio_backend: AudioBackend,
     pub renderer: Renderer,
     /// `--decoder`: `None` tries NVDEC, VA-API, then software.
@@ -188,7 +192,9 @@ Sign-in:
 Connection, sound and picture:
   --fullscreen             start fullscreen (as /f)
   --tcp-only               decline the server's reliable UDP tunnel
-  --audio-latency=MS       remote audio buffer target, 20 to 1000 (default 150)
+  --audio-latency=MS       most remote audio held back, 20 to 1000 (default 150)
+  --audio-delay=MS         hold remote sound at least this long, to line it up with
+                           the pictures, 0 to 1000 (default 0)
   --audio-backend=native|freerdp
   --renderer=gpu|shm       draw with the GPU (default) or on the CPU
   --decoder=auto|cuda|vaapi|software
@@ -216,7 +222,7 @@ fn takes_value(name: &str) -> Option<bool> {
     Some(match name {
         "trust-file" | "connect-untrusted" | "check" | "forget" | "fullscreen" | "tcp-only" | "stats" | "version" | "help"
         | "capabilities" | "list-devices" | "host-tab" => false,
-        "allow" | "set" | "location" | "user" | "domain" | "cert-fingerprint" | "audio-latency" | "audio-backend" | "renderer"
+        "allow" | "set" | "location" | "user" | "domain" | "cert-fingerprint" | "audio-latency" | "audio-delay" | "audio-backend" | "renderer"
         | "decoder" | "title" | "app" | "app-args" | "debug" | "log-level" | "log-filter" | "log-file" | "credentials-fd" | "test-fd"
         | "test-drop" | "prompt-fd" | "host-fd" => true,
         _ => return None,
@@ -452,6 +458,13 @@ fn ours_value(o: &mut Options, name: &str, v: &str) -> Result<(), String> {
             }
             o.audio_latency = Some(ms);
         }
+        "audio-delay" => {
+            let ms: u32 = v.parse().map_err(|_| bad("not a number"))?;
+            if ms > 1000 {
+                return Err(bad("must be between 0 and 1000"));
+            }
+            o.audio_delay = Some(ms);
+        }
         "audio-backend" => {
             o.audio_backend = match v {
                 "native" => AudioBackend::Native,
@@ -652,6 +665,8 @@ rustytsc certificate fingerprints:s:sha256:aa, sha256:bb\nrustytsc decoder:s:\n"
         assert!(p("/v:h --audio-latency=5000").is_err());
         assert!(p("/v:h --audio-latency").is_err(), "no value left");
         assert!(p("/v:h --audio-latency=").is_err());
+        assert_eq!(p("/v:h --audio-delay=350").unwrap().audio_delay, Some(350));
+        assert!(p("/v:h --audio-delay=1001").is_err());
         assert!(p("/v:h --renderer=vulkan").is_err());
         assert_eq!(p("/v:h --decoder=auto").unwrap().decoder, None);
         assert_eq!(p("/v:h --audio-backend=freerdp").unwrap().audio_backend, AudioBackend::Freerdp);

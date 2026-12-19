@@ -100,6 +100,9 @@ pub struct GfxFrame {
     /// [`SessionHandle::ack_gfx_frame`](crate::SessionHandle::ack_gfx_frame) once it is on
     /// screen. `None` for updates outside a frame.
     pub frame_id: Option<u32>,
+    /// When the server's frame began to arrive (its StartFrame, before any decoding), to
+    /// time it to the screen. `None` outside a frame.
+    pub started: Option<std::time::Instant>,
 }
 
 impl GfxFrame {
@@ -123,6 +126,8 @@ pub(crate) struct Pipeline {
     cache_pixels: u64,
     /// A frame just ended: hand its ops on with this id, even if there are none.
     ended: Option<u32>,
+    /// When the frame being batched began to arrive.
+    started: Option<std::time::Instant>,
     /// The size of the graphics channel's planar decoder (see [`crate::planar`]).
     planar: crate::planar::Fit,
 }
@@ -235,9 +240,9 @@ unsafe fn with_pipeline(gfx: *mut sys::RdpgfxClientContext, f: impl FnOnce(&mut 
         if (!p.in_frame && (!p.ops.is_empty() || p.ended.is_some())) || p.bytes > MAX_BATCH_BYTES {
             let ops = std::mem::take(&mut p.ops);
             p.bytes = 0;
-            let frame_id = if p.in_frame { None } else { p.ended.take() };
+            let (frame_id, started) = if p.in_frame { (None, None) } else { (p.ended.take(), p.started.take()) };
             drop(p);
-            state(ctx).handler().gfx_frame(GfxFrame { ops, frame_id });
+            state(ctx).handler().gfx_frame(GfxFrame { ops, frame_id, started });
         }
         rc
     })
@@ -355,6 +360,7 @@ unsafe extern "C" fn start_frame(gfx: *mut sys::RdpgfxClientContext, pdu: *const
     with_pipeline(gfx, |p| {
         p.in_frame = true;
         p.frame_id = (*pdu).frameId;
+        p.started = Some(std::time::Instant::now());
         OK
     })
 }
@@ -1044,6 +1050,7 @@ pub(crate) fn new_pipeline() -> Mutex<Pipeline> {
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
 
     #[test]
