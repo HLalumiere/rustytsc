@@ -118,7 +118,12 @@ The [releases](https://github.com/HLalumiere/rustytsc/releases) have packages fo
 ```sh
 sudo apt install ./rustytsc_VERSION_amd64.deb             # Ubuntu 24.04
 sudo dnf install ./rustytsc-VERSION-1.fc45.x86_64.rpm     # Fedora 45
-flatpak install --user ./rustytsc-VERSION-x86_64.flatpak  # any desktop with Flatpak and Flathub
+```
+
+On any other desktop with Flatpak, install it from rustytsc's own Flatpak repository, which `flatpak update` then keeps up to date:
+
+```sh
+flatpak install --user https://hlalumiere.github.io/rustytsc/rustytsc.flatpakref
 ```
 
 Then start **rustytsc Remote Desktop** from your desktop's menu. [Installing](https://github.com/HLalumiere/rustytsc/wiki/Installing) has the details, and how to build it from source.
