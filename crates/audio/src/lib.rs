@@ -99,6 +99,8 @@ pub struct Stats {
     pub picture_ms: AtomicU32,
     /// The least time from arriving to being heard, in milliseconds (`--audio-delay`).
     pub hold_ms: AtomicU32,
+    /// Sound cut out to catch up, in milliseconds so far.
+    pub trimmed_ms: AtomicU64,
 }
 
 pub(crate) struct Shared {
@@ -149,6 +151,7 @@ impl Feed {
             s.stats.drift_ppm.store(b.drift_ppm(), Ordering::Relaxed);
             s.stats.underruns.store(c.underruns, Ordering::Relaxed);
             s.stats.overflows.store(c.overflows, Ordering::Relaxed);
+            s.stats.trimmed_ms.store(b.trimmed_ms(), Ordering::Relaxed);
         }
         apply_volume(out, self.cfg.channels, s.volume.load(Ordering::Relaxed));
         if let Some(o) = &mut self.output {

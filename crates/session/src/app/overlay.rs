@@ -145,7 +145,7 @@ fn audio_line(a: &audio::Stats) -> String {
     let overflows = a.overflows.load(Relaxed);
     let picture = a.picture_ms.load(Relaxed);
     format!(
-        "{:.1} kHz {}, buffer {} of {} ms + {} ms device{}{}, drift {:+.2}%, {} underrun(s){}",
+        "{:.1} kHz {}, buffer {} of {} ms + {} ms device{}{}{}, drift {:+.2}%, {} underrun(s){}",
         f64::from(rate) / 1000.0,
         if ch == 2 { "stereo".to_string() } else { format!("{ch} ch") },
         a.fill_ms.load(Relaxed),
@@ -155,6 +155,10 @@ fn audio_line(a: &audio::Stats) -> String {
         match a.hold_ms.load(Relaxed) {
             0 => String::new(),
             h => format!(", held {h} ms"),
+        },
+        match a.trimmed_ms.load(Relaxed) {
+            0 => String::new(),
+            t => format!(", {t} ms cut to catch up"),
         },
         f64::from(a.drift_ppm.load(Relaxed)) / 1e4,
         a.underruns.load(Relaxed),
