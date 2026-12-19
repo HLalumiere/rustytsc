@@ -9,9 +9,9 @@ use gtk::subclass::prelude::*;
 use gtk::{glib, graphene, gsk};
 
 const URL: &str = env!("CARGO_PKG_REPOSITORY");
-const TEXT: &str = "rustytsc: a fully compatible, GPU-accelerated RDP client for Linux Wayland, matching Windows' mstsc";
+const TEXT: &str = "rustytsc: a Wayland-native RDP client for Linux, made to match (and exceed!) mstsc, with GPU rendering and a connection manager with an encrypted store";
 /// A title for sites that limit it: Hacker News takes at most 80 characters.
-const TITLE: &str = "rustytsc: a fully compatible, GPU-accelerated RDP client for Linux Wayland";
+const TITLE: &str = "rustytsc: Wayland-native RDP client for Linux, made to match (and exceed!) mstsc";
 
 /// A network and how to share there.
 struct Network {
