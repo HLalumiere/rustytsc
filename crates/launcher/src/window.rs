@@ -120,7 +120,9 @@ pub struct Dialog {
 }
 
 /// Whether `w`'s scrolled window asks for its content's full height (`on`: the window
-/// fits it) or almost nothing (it scrolls in what the rest leaves).
+/// fits it) or almost nothing (it scrolls in what the rest leaves). It also expands:
+/// libadwaita 1.9's preferences page gives its scrolled window only the height it asks
+/// for, so a page's settings showed as one heading over an empty pane (1.5 gave it all).
 fn natural_height(w: &impl IsA<gtk::Widget>, on: bool) {
     fn find(w: &gtk::Widget) -> Option<gtk::ScrolledWindow> {
         if let Some(s) = w.downcast_ref::<gtk::ScrolledWindow>() {
@@ -137,6 +139,7 @@ fn natural_height(w: &impl IsA<gtk::Widget>, on: bool) {
     }
     if let Some(s) = find(w.upcast_ref()) {
         s.set_propagate_natural_height(on);
+        s.set_vexpand(true);
     }
 }
 

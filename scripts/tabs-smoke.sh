@@ -9,7 +9,7 @@
 # with three connections (Alpha, Bravo, Charlie, to *.invalid), and the debug rustytsc
 # --manager with the fake session (crates/launcher/examples/fakesession.rs) in place of
 # rustytsc-session: each fake draws a colour of its own and logs what the app sends it.
-# Clicks through a virtual pointer:
+# Clicks through a virtual pointer (and keys through a virtual keyboard):
 #   1. a double-click on each connection: three tabs, one set of buttons;
 #   2. Statistics with Charlie shown: only Charlie's session is told (on);
 #   3. Alpha's tab, Statistics: Alpha is told on (the button followed the tab: off);
@@ -70,13 +70,16 @@ ROW_Y=(114 152 190)
 TAB_X=(492 830 1168)
 # Bravo's own close button (a tab shows one when chosen).
 BRAVO_CLOSE_X=982
-# The question on closing the manager filling the output: its buttons (lower with two
-# tabs, the text being a line longer).
-ASK_Y2=568
-ASK_Y1=558
-ASK_CANCEL_X=626
-ASK_DISCONNECT_X=800
-ASK_WINDOWS_X=974
+# The question on closing the manager is answered by keyboard: libadwaita lays its
+# buttons out side by side or stacked (1.9 stacks these three), so they have no fixed
+# place: Alt and each one's underlined letter (C, M, D).
+answer() {
+    local key
+    case $1 in cancel) key=46 ;; windows) key=50 ;; disconnect) key=32 ;; esac
+    timeout 10 "$W/vk" +56 m8 s300 +"$key" -"$key" m0 -56 s300
+    sleep 1
+    grep -aq "manager: closing answered: $1" "$W/app.log" || fail "the question took no $1 (Alt+${2:-?})"
+}
 # A session window's ☰ and its first item (Move to Tab), from the window's left edge.
 MENU_DX=662
 MENU_Y=22
@@ -121,13 +124,15 @@ alive=$(pgrep -fc "^$BIN/examples/fakesession")
 # 7. to 10. Closing the manager with tabs open (as its close button does).
 MANAGER="rustytsc - Connection Manager"
 has_window() { smoke_windows | grep -qxF "$1"; }
-close_manager() { swaymsg "[title=\"$MANAGER\"] kill" > /dev/null; sleep 1.5; }
+# Its own close button, at the header bar's right end while it fills the output (sway's
+# kill reaches GTK 4.22 only once: after Cancel, a second one was dropped).
+close_manager() { click "$((SWAY_W - 24))" 22; sleep 0.5; }
 mark; close_manager
 grep -aq "manager: closing with 2 tab(s) open asks first" "$W/app.log" && pass "closing with two tabs asks" || fail "closing with two tabs asks: no question in the log"
-click "$ASK_CANCEL_X" "$ASK_Y2"
+answer cancel C
 expect "Cancel tells the sessions nothing"
 has_window "$MANAGER" && pass "Cancel keeps the manager" || fail "Cancel keeps the manager: it's gone"
-mark; close_manager; click "$ASK_WINDOWS_X" "$ASK_Y2"; sleep 1
+mark; close_manager; answer windows M
 expect "Move to Windows tells the sessions nothing"
 if ! has_window "$MANAGER" && has_window "Alpha - rustytsc" && has_window "Charlie - rustytsc"; then
     pass "Move to Windows: the manager closed, Alpha and Charlie in windows"
@@ -144,7 +149,7 @@ swaymsg '[title="Charlie - rustytsc"] move scratchpad' > /dev/null; sleep 1
 mark; close_manager
 grep -aq "manager: closing with 1 tab(s) open asks first" "$W/app.log" && pass "closing with one tab asks" || fail "closing with one tab asks: no question in the log"
 grim -s 0.5 "$W/question.png"
-click "$ASK_DISCONNECT_X" "$ASK_Y1"
+answer disconnect D
 expect "Disconnect ends Alpha only" "fake alpha.invalid: Disconnect" "fake alpha.invalid: ended"
 alive=$(pgrep -fc "^$BIN/examples/fakesession")
 [ "$alive" = 1 ] && has_window "Charlie - rustytsc" && ! has_window "$MANAGER" && pass "Charlie's window stays, the manager closed" || fail "after Disconnect: $alive running, windows [$(smoke_windows | tr '\n' ';')]"
