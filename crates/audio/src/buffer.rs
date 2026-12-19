@@ -12,19 +12,58 @@
 //! * **fades** instead of clicking: when it runs dry, the last samples fade out and it
 //!   primes again (an underrun, counted); playback fades back in once it is full again;
 //! * **caps** itself: past [`Buffer::max_frames`] (a server sending far too much), the
-//!   oldest audio is dropped back to the target (an overflow, counted).
+//!   oldest audio is dropped back to the target (an overflow, counted);
+//! * **adapts** its target to the network: the configured amount is the most it holds
+//!   back. It watches how far below its average (over about two seconds) the fill dips
+//!   as blocks come late, over the last [`WINDOW_S`] seconds, and aims at half again
+//!   the deepest dip plus
+//!   [`MARGIN_MS`], no lower than [`MIN_TARGET_MS`], nor than [`Buffer::set_align_ms`]
+//!   asks (so the sound waits as long as the pictures do). A deeper dip raises the target at
+//!   once, and so does an underrun (by half); a steady feed lowers it a quarter of the
+//!   way (at least [`SHRINK_MS_PER_S`]) each second after [`SETTLE_S`] seconds. The excess is then cut out
+//!   a pitch period at a time where the sound repeats (or is quiet), as speech and music
+//!   mostly do, which isn't heard ([`TRIM_ABOVE_MS`]); drift correction plays out the
+//!   rest (at most 5 ms a second, the drift limit). So
+//!   sound comes as early as the network allows, without a gap.
 
 use std::collections::VecDeque;
 
 /// Largest correction of the playback rate (0.5%).
 pub const MAX_DRIFT: f64 = 0.005;
+/// The lowest target, in milliseconds (or the configured one, if lower).
+pub const MIN_TARGET_MS: u32 = 40;
+/// Kept above half again the deepest dip, in milliseconds.
+pub const MARGIN_MS: u32 = 20;
+/// Seconds of dips the target is chosen from; also how long it holds after an underrun.
+pub const WINDOW_S: usize = 20;
+/// Seconds of dips seen before the target may come down.
+pub const SETTLE_S: usize = 5;
+/// The fill more than this above the target (now and on average), in milliseconds,
+/// and whole pitch periods are cut out of
+/// the sound to catch up: one period (2.5 to 15 ms) at a time, at most one cut in
+/// [`TRIM_EVERY_MS`], only where it matches the next period closely ([`TRIM_MATCH`]) or
+/// the sound is quiet, cross-faded into the next. Like WebRTC's "accelerate": the pitch
+/// stays, speech and music run a moment faster.
+pub const TRIM_ABOVE_MS: u32 = 30;
+/// At most one cut in this much sound played, in milliseconds.
+pub const TRIM_EVERY_MS: u32 = 40;
+/// How alike (normalized correlation) the period cut and the next must be.
+pub const TRIM_MATCH: f32 = 0.9;
+/// Below this level (RMS of 16-bit samples, about -54 dBFS) any period may be cut.
+const QUIET_RMS: f32 = 64.0;
+/// The most [`Buffer::set_align_ms`] holds, in milliseconds.
+pub const MAX_ALIGN_MS: u32 = 1000;
+/// How fast a steady feed lowers the target, at least, in milliseconds a second (it
+/// comes a quarter of the way down each second where that is more).
+pub const SHRINK_MS_PER_S: u32 = 10;
 
 /// How the buffer is set up.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Config {
     pub rate: u32,
     pub channels: u16,
-    /// Fill level aimed at, in milliseconds.
+    /// The most held back to ride out the network, in milliseconds: the fill level
+    /// aimed at first, and the highest the adaptive target goes.
     pub target_ms: u32,
 }
 
@@ -65,12 +104,53 @@ pub struct Buffer {
     /// Ran dry this many frames ago and not refilled yet (an underrun if audio resumes
     /// within a second and the stream was not closed).
     dry: Option<usize>,
+    /// The fill level aimed at now, in frames (adapts: see the module's notes).
+    target: usize,
+    /// The fill level's average over about two seconds, in frames: dips are measured
+    /// from it, so drift correction's own slow swings don't count as the network's.
+    avg: f64,
+    /// The deepest dip below the average in each of the last [`WINDOW_S`] seconds, in frames.
+    dips: VecDeque<usize>,
+    /// The deepest dip so far this second.
+    dip: usize,
+    /// Frames played this second.
+    counted: usize,
+    /// Seconds before the target may come down again (after an underrun).
+    hold: usize,
+    /// The least the target may be, to keep in step with the pictures, in frames.
+    align: usize,
+    /// Frames played since the last try at a cut.
+    since_trim: usize,
+    /// Frames cut out so far to catch up.
+    trimmed: u64,
 }
 
 impl Buffer {
     pub fn new(cfg: Config) -> Self {
         assert!(cfg.rate > 0 && cfg.channels > 0, "audio format");
-        Self { cfg, q: VecDeque::new(), state: State::Priming, pos: 1.0, ratio: 1.0, err: 0.0, counters: Counters::default(), ended: false, idle: 0, dry: None }
+        let mut b = Self {
+            cfg,
+            q: VecDeque::new(),
+            state: State::Priming,
+            pos: 1.0,
+            ratio: 1.0,
+            err: 0.0,
+            counters: Counters::default(),
+            ended: false,
+            idle: 0,
+            dry: None,
+            target: 0,
+            avg: 0.0,
+            dips: VecDeque::new(),
+            dip: 0,
+            counted: 0,
+            hold: 0,
+            align: 0,
+            since_trim: 0,
+            trimmed: 0,
+        };
+        b.target = b.ceiling();
+        b
     }
 
     pub fn config(&self) -> Config {
@@ -85,14 +165,41 @@ impl Buffer {
         (u64::from(self.cfg.rate) * u64::from(ms) / 1000) as usize
     }
 
-    /// Frames to fill before playing.
+    /// Frames to fill before playing, and aimed at while playing.
     pub fn target_frames(&self) -> usize {
+        self.target
+    }
+
+    /// The target now, in milliseconds.
+    pub fn target_ms(&self) -> u32 {
+        (self.target as u64 * 1000 / u64::from(self.cfg.rate)) as u32
+    }
+
+    /// The configured target: the highest the adaptive one goes.
+    fn ceiling(&self) -> usize {
         self.frames_for_ms(self.cfg.target_ms).max(1)
     }
 
-    /// Most frames held: three times the target plus 200 ms.
+    /// The lowest the adaptive target goes.
+    fn floor(&self) -> usize {
+        self.frames_for_ms(MIN_TARGET_MS.min(self.cfg.target_ms)).max(self.align).max(1)
+    }
+
+    /// The highest it goes: the configured target, or what lining up asks if more.
+    fn top(&self) -> usize {
+        self.ceiling().max(self.align)
+    }
+
+    /// Hold at least `ms` of sound (at most [`MAX_ALIGN_MS`]), so it is heard no sooner
+    /// than the pictures it goes with are shown. Takes effect within a second; the fill
+    /// follows at the drift limit (5 ms a second).
+    pub fn set_align_ms(&mut self, ms: u32) {
+        self.align = self.frames_for_ms(ms.min(MAX_ALIGN_MS));
+    }
+
+    /// Most frames held: three times the highest target plus 200 ms.
     pub fn max_frames(&self) -> usize {
-        3 * self.target_frames() + self.frames_for_ms(200)
+        3 * self.top() + self.frames_for_ms(200)
     }
 
     /// Frames waiting to be played.
@@ -115,6 +222,11 @@ impl Buffer {
         ((self.ratio - 1.0) * 1e6).round() as i32
     }
 
+    /// Milliseconds cut out so far to catch up ([`TRIM_ABOVE_MS`]).
+    pub fn trimmed_ms(&self) -> u64 {
+        self.trimmed * 1000 / u64::from(self.cfg.rate)
+    }
+
     pub fn counters(&self) -> Counters {
         self.counters
     }
@@ -129,6 +241,7 @@ impl Buffer {
         if let Some(ago) = self.dry.take() {
             if !self.ended && ago < self.cfg.rate as usize {
                 self.counters.underruns += 1;
+                self.grow();
             }
         }
         self.ended = false;
@@ -176,9 +289,11 @@ impl Buffer {
             }
             self.pos = 1.0;
             self.err = 0.0;
+            self.avg = self.frames() as f64;
             self.state = State::Playing { fade_in: self.frames_for_ms(5) };
         }
         self.steer(frames);
+        self.trim(frames);
         let fade_len = self.frames_for_ms(5).max(1);
         for f in 0..frames {
             // Interpolation needs the frames at floor(pos) - 1 ..= floor(pos) + 2.
@@ -208,6 +323,96 @@ impl Buffer {
                 self.pos -= 1.0;
             }
         }
+        self.observe(frames);
+    }
+
+    /// Well above the target: cut a pitch period out of what is about to play, if one
+    /// matches the next closely enough or the sound is quiet (see [`TRIM_ABOVE_MS`]).
+    fn trim(&mut self, frames: usize) {
+        self.since_trim += frames;
+        if self.since_trim < self.frames_for_ms(TRIM_EVERY_MS) {
+            return;
+        }
+        // Measured on the fill's average as well as now, so the swing of a bursty feed
+        // isn't cut into.
+        let level = (self.avg as usize).min(self.frames());
+        let excess = level.saturating_sub(self.target + self.frames_for_ms(TRIM_ABOVE_MS));
+        let rate = self.cfg.rate as usize;
+        let (lo, hi) = ((rate / 400).max(2), (rate * 15 / 1000).max(3));
+        if excess < lo {
+            return;
+        }
+        self.since_trim = 0;
+        // Leave the frames interpolation reads now (floor(pos) - 1 ..= floor(pos) + 2).
+        let start = self.pos.floor() as usize + 3;
+        if start + 2 * hi > self.frames() {
+            return;
+        }
+        let ch = self.ch();
+        let mono: Vec<f32> = (0..2 * hi).map(|i| (0..ch).map(|c| f32::from(self.q[(start + i) * ch + c])).sum::<f32>() / ch as f32).collect();
+        let rms = (mono.iter().map(|v| v * v).sum::<f32>() / mono.len() as f32).sqrt();
+        let len = if rms < QUIET_RMS {
+            hi.min(excess)
+        } else {
+            match best_period(&mono, lo, hi.min(excess), (rate / 8000).max(1)) {
+                Some((l, c)) if c >= TRIM_MATCH => l,
+                _ => return,
+            }
+        };
+        // Cross-fade the period cut into the next, then drop the next's own frames.
+        let q = self.q.make_contiguous();
+        for i in 0..len {
+            let w = (i as f32 + 0.5) / len as f32;
+            for c in 0..ch {
+                let (a, b) = (f32::from(q[(start + i) * ch + c]), f32::from(q[(start + len + i) * ch + c]));
+                q[(start + i) * ch + c] = (a * (1.0 - w) + b * w).round() as i16;
+            }
+        }
+        self.q.drain((start + len) * ch..(start + 2 * len) * ch);
+        self.trimmed += len as u64;
+    }
+
+    /// After a pull of `frames` while playing: note how far the fill is below its
+    /// average, and once a second choose the target again.
+    fn observe(&mut self, frames: usize) {
+        let now = self.frames() as f64;
+        let alpha = (frames as f64 / (2.0 * f64::from(self.cfg.rate))).min(1.0);
+        self.avg += alpha * (now - self.avg);
+        self.dip = self.dip.max((self.avg - now).max(0.0) as usize);
+        self.counted += frames;
+        let second = self.cfg.rate as usize;
+        while self.counted >= second {
+            self.counted -= second;
+            self.adapt();
+        }
+    }
+
+    /// Once a second: the target from the last [`WINDOW_S`] seconds' dips.
+    fn adapt(&mut self) {
+        if self.dips.len() == WINDOW_S {
+            self.dips.pop_front();
+        }
+        self.dips.push_back(std::mem::take(&mut self.dip));
+        self.hold = self.hold.saturating_sub(1);
+        let worst = self.dips.iter().copied().max().unwrap_or(0);
+        let want = (worst * 3 / 2 + self.frames_for_ms(MARGIN_MS)).clamp(self.floor(), self.top());
+        if want > self.target {
+            self.target = want;
+        } else if self.hold == 0 && self.dips.len() >= SETTLE_S {
+            // A quarter of the way down each second, and at least SHRINK_MS_PER_S.
+            let gap = self.target - want;
+            self.target -= gap.min((gap / 4).max(self.frames_for_ms(SHRINK_MS_PER_S).max(1)));
+        }
+    }
+
+    /// An underrun: the target goes up by half (and the margin), and stays there for
+    /// [`WINDOW_S`] seconds.
+    fn grow(&mut self) {
+        self.target = (self.target * 3 / 2 + self.frames_for_ms(MARGIN_MS)).min(self.top());
+        self.dips.clear();
+        self.dip = 0;
+        self.counted = 0;
+        self.hold = WINDOW_S;
     }
 
     /// Ran out at frame `at` of `out`: fade out what was just played, silence the rest,
@@ -242,6 +447,32 @@ impl Buffer {
         // Full correction at a quarter of the target off (or more).
         self.ratio = 1.0 + (self.err * 4.0 * MAX_DRIFT).clamp(-MAX_DRIFT, MAX_DRIFT);
     }
+}
+
+/// The period `l` in `lo..=hi` (frames) over which `x` repeats best: the normalized
+/// correlation of `x[..l]` with `x[l..2l]`, searched on `x` averaged in groups of `step`
+/// and then refined around the best. `x` holds at least `2 * hi` frames.
+fn best_period(x: &[f32], lo: usize, hi: usize, step: usize) -> Option<(usize, f32)> {
+    fn corr(x: &[f32], l: usize) -> f32 {
+        let (mut xy, mut xx, mut yy) = (0.0f32, 0.0f32, 0.0f32);
+        for i in 0..l {
+            let (a, b) = (x[i], x[i + l]);
+            xy += a * b;
+            xx += a * a;
+            yy += b * b;
+        }
+        if xx > 0.0 && yy > 0.0 {
+            xy / (xx * yy).sqrt()
+        } else {
+            0.0
+        }
+    }
+    if lo > hi {
+        return None;
+    }
+    let coarse: Vec<f32> = x[..2 * hi].chunks(step).map(|c| c.iter().sum::<f32>() / c.len() as f32).collect();
+    let around = (lo / step..=hi / step).filter(|&l| l > 0 && 2 * l <= coarse.len()).max_by(|&a, &b| corr(&coarse, a).total_cmp(&corr(&coarse, b)))? * step;
+    (around.saturating_sub(step).max(lo)..=(around + step).min(hi)).map(|l| (l, corr(x, l))).max_by(|a, b| a.1.total_cmp(&b.1))
 }
 
 /// Catmull-Rom interpolation between `p1` and `p2` at `t` (0..1).
@@ -363,7 +594,162 @@ mod tests {
             b.pull(&mut out);
         }
         assert_eq!(b.counters(), Counters::default());
-        assert!((140..=200).contains(&b.fill_ms()), "{} ms", b.fill_ms());
+        // A steady feed needs little: the target came down to the floor, and the fill
+        // with it.
+        assert_eq!(b.target_ms(), MIN_TARGET_MS);
+        assert!((35..=60).contains(&b.fill_ms()), "{} ms", b.fill_ms());
+    }
+
+    /// Two minutes at 48 kHz mono: every 10 ms a pull of `pull` frames, and the server's
+    /// blocks pushed as `send(step)` says (frames to push at 10 ms step `step`).
+    fn run(target_ms: u32, pull: usize, send: impl Fn(usize) -> usize) -> Buffer {
+        let mut b = Buffer::new(Config { rate: 48_000, channels: 1, target_ms });
+        let mut out = vec![0i16; pull];
+        for k in 0..12_000 {
+            let n = send(k);
+            if n > 0 {
+                b.push(&vec![1000; n]);
+            }
+            b.pull(&mut out);
+        }
+        b
+    }
+
+    #[test]
+    fn the_target_starts_at_the_setting_and_comes_down_on_a_steady_feed() {
+        let b = Buffer::new(Config { rate: 48_000, channels: 2, target_ms: 400 });
+        assert_eq!(b.target_ms(), 400);
+        let b = run(400, 480, |_| 480);
+        assert_eq!(b.counters(), Counters::default());
+        assert_eq!(b.target_ms(), MIN_TARGET_MS);
+    }
+
+    #[test]
+    fn bursts_keep_the_target_above_their_swing() {
+        // A 200 ms block every 200 ms: the fill swings 100 ms either side of its average,
+        // so the target settles above that swing, well under the 500 ms setting, with no
+        // gap in the sound.
+        let b = run(500, 480, |k| if k % 20 == 0 { 9600 } else { 0 });
+        assert_eq!(b.counters(), Counters::default());
+        assert!((120..=250).contains(&b.target_ms()), "{} ms", b.target_ms());
+    }
+
+    #[test]
+    fn the_sound_cards_pull_size_counts_as_a_dip() {
+        // PipeWire on a VM takes about 21 ms at a time; the server sends 10 ms blocks.
+        let mut b = Buffer::new(Config { rate: 48_000, channels: 1, target_ms: 400 });
+        let mut out = vec![0i16; 1024];
+        let mut owed = 0usize;
+        for _ in 0..12_000 {
+            b.push(&vec![1000; 480]);
+            owed += 480;
+            while owed >= 1024 {
+                b.pull(&mut out);
+                owed -= 1024;
+            }
+        }
+        assert_eq!(b.counters(), Counters::default());
+        assert!(b.target_ms() >= MIN_TARGET_MS && b.target_ms() <= 100, "{} ms", b.target_ms());
+    }
+
+    #[test]
+    fn the_target_stays_in_step_with_the_pictures() {
+        let mut b = Buffer::new(Config { rate: 48_000, channels: 1, target_ms: 400 });
+        let mut out = vec![0i16; 480];
+        b.set_align_ms(180);
+        for _ in 0..12_000 {
+            b.push(&vec![1000; 480]);
+            b.pull(&mut out);
+        }
+        assert_eq!(b.target_ms(), 180);
+        assert!((170..=200).contains(&b.fill_ms()), "{} ms", b.fill_ms());
+        // Pictures later than the jitter setting: lining up wins, up to a second.
+        b.set_align_ms(5000);
+        for _ in 0..200 {
+            b.push(&vec![1000; 480]);
+            b.pull(&mut out);
+        }
+        assert_eq!(b.target_ms(), MAX_ALIGN_MS);
+    }
+
+    /// `seconds` of 44.1 kHz stereo made by `wave` (sample number to value), fed in 10 ms
+    /// blocks with a 10 ms pull after each; the output, and the fill and target each second.
+    fn feed(target_ms: u32, seconds: usize, wave: impl Fn(usize) -> i16) -> (Buffer, Vec<i16>, Vec<(u32, u32)>) {
+        let mut b = Buffer::new(Config { rate: 44_100, channels: 2, target_ms });
+        let mut out = vec![0i16; 441 * 2];
+        let (mut heard, mut levels, mut n) = (Vec::new(), Vec::new(), 0usize);
+        for k in 0..seconds * 100 {
+            let block: Vec<i16> = (n..n + 441).flat_map(|i| [wave(i), wave(i)]).collect();
+            n += 441;
+            b.push(&block);
+            b.pull(&mut out);
+            heard.extend_from_slice(&out);
+            if k % 100 == 99 {
+                levels.push((b.fill_ms(), b.target_ms()));
+            }
+        }
+        (b, heard, levels)
+    }
+
+    fn sine(i: usize) -> i16 {
+        (8000.0 * (2.0 * std::f64::consts::PI * 220.0 * i as f64 / 44_100.0).sin()) as i16
+    }
+
+    #[test]
+    fn a_tone_catches_up_by_whole_periods_and_stays_smooth() {
+        let (b, heard, levels) = feed(400, 60, sine);
+        assert_eq!(b.counters(), Counters::default());
+        assert!(b.trimmed_ms() > 200, "{} ms cut", b.trimmed_ms());
+        // The fill keeps up with the target as it comes down (drift alone: 5 ms a second).
+        for (s, &(fill, target)) in levels.iter().enumerate().skip(10) {
+            assert!(fill <= target + TRIM_ABOVE_MS + 40, "at {} s: {fill} ms for {target} ms", s + 1);
+        }
+        // No click: no step between samples steeper than the tone's own (by a margin),
+        // after the 5 ms fade-in.
+        let steepest = 8000.0 * 2.0 * std::f64::consts::PI * 220.0 / 44_100.0;
+        let left: Vec<i16> = heard.iter().step_by(2).copied().collect();
+        let start = left.iter().position(|&v| v != 0).unwrap() + 441;
+        let worst = left[start..].windows(2).map(|w| (f64::from(w[1]) - f64::from(w[0])).abs()).fold(0.0, f64::max);
+        assert!(worst <= steepest * 1.3, "step of {worst} against {steepest:.0}");
+    }
+
+    #[test]
+    fn noise_isnt_cut_and_quiet_is() {
+        // Noise never repeats: only drift correction catches up.
+        let noise = |i: usize| {
+            // SplitMix64's finalizer: no pattern at any lag.
+            let mut z = (i as u64).wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            ((z ^ (z >> 31)) >> 48) as i16 / 4
+        };
+        let (b, _, _) = feed(400, 20, noise);
+        assert_eq!(b.trimmed_ms(), 0);
+        // Near silence may be cut anywhere.
+        let (b, _, levels) = feed(400, 20, |i| (i % 7) as i16 - 3);
+        assert!(b.trimmed_ms() > 0);
+        let (fill, target) = levels[levels.len() - 1];
+        assert!(fill <= target + TRIM_ABOVE_MS + 40, "{fill} ms for {target} ms");
+    }
+
+    #[test]
+    fn an_underrun_raises_the_target_and_holds_it() {
+        let mut b = run(400, 480, |_| 480);
+        assert_eq!(b.target_ms(), MIN_TARGET_MS);
+        // The feed stops for 200 ms, then resumes: an underrun.
+        let mut out = vec![0i16; 480];
+        for _ in 0..20 {
+            b.pull(&mut out);
+        }
+        b.push(&vec![1000; 480]);
+        assert_eq!(b.counters().underruns, 1);
+        assert_eq!(b.target_ms(), MIN_TARGET_MS * 3 / 2 + MARGIN_MS);
+        // Held for the window, steady feed or not.
+        for _ in 0..1000 {
+            b.push(&vec![1000; 480]);
+            b.pull(&mut out);
+        }
+        assert_eq!(b.target_ms(), MIN_TARGET_MS * 3 / 2 + MARGIN_MS);
     }
 
     #[test]

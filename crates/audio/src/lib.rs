@@ -1,10 +1,11 @@
 //! Remote audio playback for rustytsc: a [`Player`] takes the session's decoded PCM
-//! blocks into a jitter buffer ([`buffer`]) and plays them through PulseAudio from a
-//! thread of its own, steady whatever the network does. See docs/PLAN.md, "Audio
-//! playback".
+//! blocks into a jitter buffer ([`buffer`]) and plays them, steady whatever the network
+//! does, through PipeWire's own API where it runs ([`pipewire`]), else through
+//! PulseAudio from a thread of its own. See docs/PLAN.md, "Audio playback".
 
 pub mod buffer;
 mod capture;
+mod pipewire;
 mod pulse;
 
 use std::collections::VecDeque;
@@ -23,6 +24,9 @@ pub const DEFAULT_TARGET_MS: u32 = 150;
 const DEVICE_MS: u32 = 40;
 /// Samples handed to PulseAudio per write, in milliseconds.
 const CHUNK_MS: u32 = 10;
+/// `RUSTYTSC_AUDIO_OUTPUT=pulse` (or `pipewire`) picks the output; by default PipeWire
+/// if it answers, else PulseAudio.
+const OUTPUT_ENV: &str = "RUSTYTSC_AUDIO_OUTPUT";
 /// The device delay is read this often for its median, in milliseconds...
 const DELAY_SAMPLE_MS: u32 = 100;
 /// ...over this many readings (10 s).
@@ -35,7 +39,7 @@ const DELAY_WINDOW: usize = 100;
 /// swings: WSLg's hop to Windows bumps to about 200 ms for a few seconds when sound starts.
 /// The median ignores swings shorter than 5 s and follows a lasting change within 5 s.
 #[derive(Debug, Default)]
-struct DelayFilter {
+pub(crate) struct DelayFilter {
     readings: VecDeque<u32>,
     /// Milliseconds since the last reading was kept.
     since: u32,
@@ -44,7 +48,7 @@ struct DelayFilter {
 
 impl DelayFilter {
     /// A new reading `dt_ms` after the previous one; returns the delay to report.
-    fn update(&mut self, measured_ms: u32, dt_ms: u32) -> u32 {
+    pub(crate) fn update(&mut self, measured_ms: u32, dt_ms: u32) -> u32 {
         self.since = self.since.saturating_add(dt_ms);
         if self.median.is_none() || self.since >= DELAY_SAMPLE_MS {
             self.since = 0;
@@ -79,31 +83,94 @@ pub struct Stats {
     pub open: AtomicBool,
     pub rate: AtomicU32,
     pub channels: AtomicU32,
+    /// The jitter buffer's target now (it adapts; at most the configured one).
     pub target_ms: AtomicU32,
     /// Jitter buffer fill.
     pub fill_ms: AtomicU32,
-    /// PulseAudio's latency behind it (the median of the last 10 s: [`DelayFilter`]).
+    /// The output's delay behind it (the median of the last 10 s: [`DelayFilter`]).
     pub device_ms: AtomicU32,
     /// Rate correction in parts per million.
     pub drift_ppm: AtomicI32,
     pub underruns: AtomicU64,
     pub overflows: AtomicU64,
+    /// How long the session's pictures take from arriving to the screen (0: not known).
+    /// The sound waits at least as long: the buffer's target stays at or above this less
+    /// the device's delay (within the configured most).
+    pub picture_ms: AtomicU32,
+    /// The least time from arriving to being heard, in milliseconds (`--audio-delay`).
+    pub hold_ms: AtomicU32,
+    /// Sound cut out to catch up, in milliseconds so far.
+    pub trimmed_ms: AtomicU64,
 }
 
-struct Shared {
+pub(crate) struct Shared {
     buffer: Mutex<Buffer>,
     stop: AtomicBool,
     /// Server volume, 0..=0xFFFF per channel (left, right).
     volume: AtomicU32,
-    stats: Arc<Stats>,
+    pub(crate) stats: Arc<Stats>,
     /// `--debug=audio`: the samples as they arrive.
     input: Mutex<Option<Capture>>,
+}
+
+/// What fills each block for the sound card, on whichever thread the output plays from.
+pub(crate) struct Feed {
+    cfg: Config,
+    opened: Instant,
+    was_playing: bool,
+    last: buffer::Counters,
+    /// `--debug=audio`: the samples as they are played.
+    output: Option<Capture>,
+}
+
+impl Feed {
+    /// The next `out.len()` samples from the jitter buffer, at the server's volume;
+    /// statistics updated.
+    pub(crate) fn fill(&mut self, s: &Shared, out: &mut [i16]) {
+        {
+            let mut b = s.buffer.lock().unwrap_or_else(PoisonError::into_inner);
+            let wait = s.stats.picture_ms.load(Ordering::Relaxed).max(s.stats.hold_ms.load(Ordering::Relaxed));
+            b.set_align_ms(wait.saturating_sub(s.stats.device_ms.load(Ordering::Relaxed)));
+            b.pull(out);
+            let c = b.counters();
+            if debug_on() && (b.is_playing() != self.was_playing || c != self.last) {
+                eprintln!(
+                    "audio: {} ms: {}, buffer {} of {} ms, {} underrun(s), {} overflow(s), device {} ms",
+                    self.opened.elapsed().as_millis(),
+                    if b.is_playing() { "playing" } else { "priming" },
+                    b.fill_ms(),
+                    b.target_ms(),
+                    c.underruns,
+                    c.overflows,
+                    s.stats.device_ms.load(Ordering::Relaxed)
+                );
+                (self.was_playing, self.last) = (b.is_playing(), c);
+            }
+            s.stats.fill_ms.store(b.fill_ms(), Ordering::Relaxed);
+            s.stats.target_ms.store(b.target_ms(), Ordering::Relaxed);
+            s.stats.drift_ppm.store(b.drift_ppm(), Ordering::Relaxed);
+            s.stats.underruns.store(c.underruns, Ordering::Relaxed);
+            s.stats.overflows.store(c.overflows, Ordering::Relaxed);
+            s.stats.trimmed_ms.store(b.trimmed_ms(), Ordering::Relaxed);
+        }
+        apply_volume(out, self.cfg.channels, s.volume.load(Ordering::Relaxed));
+        if let Some(o) = &mut self.output {
+            o.add(out);
+        }
+    }
+}
+
+/// Where the sound goes.
+enum Output {
+    PipeWire(pipewire::Stream),
+    /// The thread writing to PulseAudio.
+    Pulse(JoinHandle<()>),
 }
 
 /// One open playback stream. Dropping it stops playback.
 pub struct Player {
     shared: Arc<Shared>,
-    thread: Option<JoinHandle<()>>,
+    output: Option<Output>,
 }
 
 impl Player {
@@ -112,12 +179,11 @@ impl Player {
         if cfg.rate == 0 || cfg.channels == 0 || cfg.rate > 384_000 || cfg.channels > 8 {
             return Err(format!("unsupported audio format: {} Hz, {} channels", cfg.rate, cfg.channels));
         }
-        let mut stream = pulse::Stream::open(cfg.rate, cfg.channels, DEVICE_MS)?;
         stats.rate.store(cfg.rate, Ordering::Relaxed);
         stats.channels.store(u32::from(cfg.channels), Ordering::Relaxed);
         stats.target_ms.store(cfg.target_ms, Ordering::Relaxed);
-        stats.open.store(true, Ordering::Relaxed);
-        let (input, mut output) = if debug_on() {
+        stats.device_ms.store(0, Ordering::Relaxed);
+        let (input, output) = if debug_on() {
             let (i, o) = Capture::pair(cfg.rate, cfg.channels);
             (Some(i), Some(o))
         } else {
@@ -130,41 +196,40 @@ impl Player {
             stats,
             input: Mutex::new(input),
         });
+        let feed = Feed { cfg, opened: Instant::now(), was_playing: false, last: buffer::Counters::default(), output };
+        let choice = std::env::var(OUTPUT_ENV).unwrap_or_default();
+        let output = if choice == "pulse" {
+            Output::Pulse(Self::pulse(&shared, feed)?)
+        } else {
+            match pipewire::Stream::open(shared.clone(), feed, cfg.rate, cfg.channels) {
+                Ok(s) => Output::PipeWire(s),
+                Err(e) if choice == "pipewire" => return Err(e),
+                Err(e) => {
+                    if debug_on() {
+                        eprintln!("audio: {e}; through PulseAudio");
+                    }
+                    let feed = Feed { cfg, opened: Instant::now(), was_playing: false, last: buffer::Counters::default(), output: None };
+                    Output::Pulse(Self::pulse(&shared, feed)?)
+                }
+            }
+        };
+        shared.stats.open.store(true, Ordering::Relaxed);
+        Ok(Self { shared, output: Some(output) })
+    }
+
+    /// The PulseAudio stream and the thread that writes to it.
+    fn pulse(shared: &Arc<Shared>, mut feed: Feed) -> Result<JoinHandle<()>, String> {
+        let cfg = feed.cfg;
+        let mut stream = pulse::Stream::open(cfg.rate, cfg.channels, DEVICE_MS)?;
         let s = shared.clone();
-        let thread = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name("audio".into())
             .spawn(move || {
                 let frames = (cfg.rate * CHUNK_MS / 1000).max(1) as usize;
                 let mut chunk = vec![0i16; frames * usize::from(cfg.channels)];
                 let mut delay = DelayFilter::default();
-                let opened = Instant::now();
-                let (mut was_playing, mut last) = (false, buffer::Counters::default());
                 while !s.stop.load(Ordering::Acquire) {
-                    {
-                        let mut b = s.buffer.lock().unwrap_or_else(PoisonError::into_inner);
-                        b.pull(&mut chunk);
-                        let c = b.counters();
-                        if debug_on() && (b.is_playing() != was_playing || c != last) {
-                            eprintln!(
-                                "audio: {} ms: {}, buffer {} ms, {} underrun(s), {} overflow(s), device {} ms",
-                                opened.elapsed().as_millis(),
-                                if b.is_playing() { "playing" } else { "priming" },
-                                b.fill_ms(),
-                                c.underruns,
-                                c.overflows,
-                                s.stats.device_ms.load(Ordering::Relaxed)
-                            );
-                            (was_playing, last) = (b.is_playing(), c);
-                        }
-                        s.stats.fill_ms.store(b.fill_ms(), Ordering::Relaxed);
-                        s.stats.drift_ppm.store(b.drift_ppm(), Ordering::Relaxed);
-                        s.stats.underruns.store(c.underruns, Ordering::Relaxed);
-                        s.stats.overflows.store(c.overflows, Ordering::Relaxed);
-                    }
-                    apply_volume(&mut chunk, cfg.channels, s.volume.load(Ordering::Relaxed));
-                    if let Some(o) = &mut output {
-                        o.add(&chunk);
-                    }
+                    feed.fill(&s, &mut chunk);
                     if let Err(e) = stream.write(&chunk) {
                         eprintln!("audio: {e}; playback stops");
                         break;
@@ -174,8 +239,15 @@ impl Player {
                 }
                 s.stats.open.store(false, Ordering::Relaxed);
             })
-            .map_err(|e| format!("audio thread: {e}"))?;
-        Ok(Self { shared, thread: Some(thread) })
+            .map_err(|e| format!("audio thread: {e}"))
+    }
+
+    /// Which output plays the sound: "PipeWire" or "PulseAudio".
+    pub fn output_name(&self) -> &'static str {
+        match self.output {
+            Some(Output::PipeWire(_)) => "PipeWire",
+            _ => "PulseAudio",
+        }
     }
 
     /// Queue decoded samples (interleaved 16-bit). Returns how long until they are heard,
@@ -209,9 +281,14 @@ impl Player {
 impl Drop for Player {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
+        match self.output.take() {
+            Some(Output::Pulse(t)) => {
+                let _ = t.join();
+            }
+            Some(Output::PipeWire(s)) => drop(s),
+            None => {}
         }
+        self.shared.stats.open.store(false, Ordering::Relaxed);
     }
 }
 
@@ -261,7 +338,7 @@ mod tests {
     }
 
     #[test]
-    fn plays_silence_through_pulseaudio_when_a_server_runs() {
+    fn plays_silence_when_a_sound_server_runs() {
         // Only where a sound server is reachable (WSLg, desktops); CI has none.
         let Ok(p) = Player::open(Config { rate: 48_000, channels: 2, target_ms: 50 }, Arc::default()) else {
             eprintln!("no PulseAudio server; skipped");

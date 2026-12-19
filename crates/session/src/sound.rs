@@ -28,7 +28,7 @@ impl freerdp::AudioOutput for Output {
         self.player = None;
         match Player::open(cfg, self.stats.clone()) {
             Ok(p) => {
-                eprintln!("audio: {rate} Hz, {channels} channel(s), {} ms buffer", self.target_ms);
+                eprintln!("audio: {rate} Hz, {channels} channel(s), buffer up to {} ms, through {}", self.target_ms, p.output_name());
                 self.player = Some(p);
                 true
             }

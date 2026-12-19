@@ -46,6 +46,11 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.86.7" date="2026-12-19" type="development">
+      <description>
+        <p>Remote sound plays through PipeWire directly where it runs, with less delay. The audio buffer adapts to the network: it holds back only as much as the connection needs and catches up quickly without changing the pitch. A new Sound delay setting holds the sound back for video that comes later.</p>
+      </description>
+    </release>
     <release version="0.86.6" date="2026-12-19" type="development">
       <description>
         <p>Sessions in tabs and windows of the app are sharp and point right at a fractional scale such as 125 %, and the remote cursor keeps its size in full screen on several monitors.</p>
