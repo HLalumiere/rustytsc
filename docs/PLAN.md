@@ -235,7 +235,7 @@ Cheapest layer first. Every live finding becomes a unit test, a recorded replay 
 | M2 mstsc fullscreen | 10 | 95 % | 9.5 | HiDPI at 200 % on a real desktop (shortcut capture and fractional scaling at 125 % checked on GNOME 51, 2026-12-19) |
 | M3 Acceleration | 10 | 90 % | 9.0 | zero-copy H.264 on bare metal (relative mouse checked on GNOME 51, 2026-12-19) |
 | M4 Redirection | 12 | 75 % | 9.0 | smart cards, serial ports, touch and pen, location from GeoClue (PipeWire output done in 0.86.7) |
-| M5 Enterprise | 12 | 55 % | 6.6 | RD Gateway checked live, Kerberos/KDC proxy, smart card logon, Entra ID, RemoteApp transparency |
+| M5 Enterprise | 12 | 55 % | 6.6 | RD Gateway checked live, Kerberos/KDC proxy, smart card logon, Entra ID, RemoteApp layered popups on WSLg |
 | P1 Settings catalog | 4 | 100 % | 4.0 | |
 | P2 Single instance | 2 | 100 % | 2.0 | |
 | P3 Connections directory | 4 | 100 % | 4.0 | |

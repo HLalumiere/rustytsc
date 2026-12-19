@@ -105,6 +105,11 @@ pub enum RailCommand {
     Move { id: u32, left: i16, top: i16, right: i16, bottom: i16 },
     /// Show the window's system menu at this point.
     SystemMenu { id: u32, x: i16, y: i16 },
+    /// The part of a monitor windows may use (left, top, right, bottom; window-order
+    /// coordinates): Windows maximizes windows to it. The screen less the desktop's own
+    /// bars (MS-RDPERP Client System Parameters Update, SPI_SETWORKAREA); Windows sets
+    /// the work area of the monitor the rectangle is on.
+    WorkArea { left: i16, top: i16, right: i16, bottom: i16 },
     /// Start a program in the session (MS-RDPERP Client Execute PDU), as the program
     /// asked for at connection is started: `logoff.exe` ends the session.
     Execute { program: String, arguments: String },
@@ -181,6 +186,14 @@ pub(crate) unsafe fn send(ctx: *mut sys::rdpContext, c: RailCommand) {
         RailCommand::Move { id, left, top, right, bottom } => {
             let o = sys::RAIL_WINDOW_MOVE_ORDER { windowId: id, left, top, right, bottom };
             r.ClientWindowMove.map(|f| f(rail, &o))
+        }
+        RailCommand::WorkArea { left, top, right, bottom } => {
+            let mut o: sys::RAIL_SYSPARAM_ORDER = std::mem::zeroed();
+            o.params = sys::TS_SPI_MASK::SPI_MASK_SET_WORK_AREA;
+            // Sent as 16-bit fields; Windows reads them signed (monitors left of or above
+            // the primary have negative coordinates).
+            o.workArea = sys::RECTANGLE_16 { left: left as u16, top: top as u16, right: right as u16, bottom: bottom as u16 };
+            r.ClientSystemParam.map(|f| f(rail, &o))
         }
         RailCommand::SystemMenu { id, x, y } => {
             let o = sys::RAIL_SYSMENU_ORDER { windowId: id, left: x, top: y };

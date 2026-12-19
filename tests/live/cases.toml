@@ -1225,6 +1225,7 @@ title = "Maximize, minimize, restore"
 terminal = true
 expect = [
     "Maximize and restore (its button, or double-clicking its title) take effect at once.",
+    "Maximized, it fits inside the desktop's own bars, nothing cut off.",
     "Restoring brings back the earlier size and place.",
     "Minimized, it comes back from the taskbar whole, nothing black.",
 ]

@@ -129,6 +129,20 @@ fn is_popup_style(style: u32, ex_style: u32, owner: u32) -> bool {
     style & WS_POPUP != 0 && style & WS_CAPTION != WS_CAPTION && !main && !dialog
 }
 
+/// A rectangle by its edges: left, top, right, bottom.
+type Edges = (i32, i32, i32, i32);
+
+/// The work area for a window maximized locally at `size` (remote pixels): the monitor
+/// under the remote window's middle (at `offset`, of `remote_size`), cut to `size` from
+/// its top-left corner. The monitor and the area; `None` if no monitor holds it.
+fn work_area_for(monitors: &[Edges], offset: (i32, i32), remote_size: (u32, u32), size: (u32, u32)) -> Option<(Edges, Edges)> {
+    let mid = (offset.0 + (remote_size.0 / 2) as i32, offset.1 + (remote_size.1 / 2) as i32);
+    let m = *monitors.iter().find(|m| (m.0..m.2).contains(&mid.0) && (m.1..m.3).contains(&mid.1))?;
+    let right = (m.0 + size.0 as i32).min(m.2);
+    let bottom = (m.1 + size.1 as i32).min(m.3);
+    (right > m.0 && bottom > m.1).then_some((m, (m.0, m.1, right, bottom)))
+}
+
 /// Whether a show change takes the window out of maximized. Minimizing doesn't: the
 /// window stays maximized underneath and comes back that way.
 fn leaves_maximized(from: u32, to: u32) -> bool {
@@ -466,6 +480,9 @@ pub(crate) struct Rail {
     /// Remote pixels per local logical pixel: the scale of the screen remote windows are
     /// placed on (`Rail::place`), whose DPI Windows draws them at. 0 until known (1).
     scale: f64,
+    /// The work area sent for each monitor (by its rectangle): Windows maximizes windows
+    /// to it. Learnt from the compositor's maximized size, the screen less its bars.
+    work_areas: HashMap<Edges, Edges>,
 }
 
 /// A server move or size loop kept running while the compositor moves or resizes.
@@ -528,6 +545,8 @@ impl App {
         r.bounds = Some((m.iter().map(|m| m.0).min().unwrap_or(0), m.iter().map(|m| m.1).min().unwrap_or(0), m.iter().map(|m| m.2).max().unwrap_or(0), m.iter().map(|m| m.3).max().unwrap_or(0)));
         r.screen = Some((m.iter().map(|m| (m.2 - m.0).max(1) as u32).min().unwrap_or(1), m.iter().map(|m| (m.3 - m.1).max(1) as u32).min().unwrap_or(1)));
         r.monitors = monitors;
+        // New monitors: Windows starts from their whole screens again.
+        r.work_areas.clear();
     }
 
     /// The remote desktop covers the local screens with `layout` (from `selected`, as
@@ -1427,13 +1446,31 @@ impl App {
             restore_remote = true;
         }
         // Maximized, the compositor's size; the remote picture shows from the corner.
+        // That is the screen less the desktop's bars (GNOME's top bar and dock): Windows,
+        // which maximized to the whole screen, hears it as the monitor's work area.
+        let mut work_area = None;
         if let (SW_MAXIMIZE, (Some(w), Some(h))) = (l.show, c.new_size) {
             let size = to_remote((w.get(), h.get()), scale);
             if size != l.size {
                 l.size = size;
-
+            }
+            if l.maximized {
+                work_area = Some((r.offset, r.size, size));
             }
         }
+        if let Some((offset, remote_size, size)) = work_area {
+            let desk = { let d = self.shared.desktop(); (d.width, d.height) };
+            if let Some(rail) = self.rail.as_mut() {
+                let monitors = if rail.monitors.is_empty() { vec![(0, 0, desk.0 as i32, desk.1 as i32)] } else { rail.monitors.clone() };
+                if let Some((monitor, area)) = work_area_for(&monitors, offset, remote_size, size) {
+                    if rail.work_areas.insert(monitor, area) != Some(area) {
+                        self.rail_send(RailCommand::WorkArea { left: area.0 as i16, top: area.1 as i16, right: area.2 as i16, bottom: area.3 as i16 });
+                    }
+                }
+            }
+        }
+        let Some(r) = self.rail.as_mut().and_then(|rail| rail.windows.get_mut(&id)) else { return true };
+        let Some(l) = r.local.as_mut() else { return true };
         if let Some(rs) = l.resize.as_mut() {
             if let (Some(w), Some(h)) = c.new_size {
                 let size = to_remote((w.get(), h.get()), scale);
@@ -1701,6 +1738,21 @@ mod tests {
         assert!(leaves_maximized(SW_MAXIMIZE, 1));
         assert!(leaves_maximized(SW_MINIMIZE, 1));
         assert!(!leaves_maximized(1, SW_MINIMIZE));
+    }
+
+    #[test]
+    fn the_work_area_is_the_maximized_size_on_the_windows_monitor() {
+        // GNOME at 1920x1200 with its top bar (32) and dock (67): maximized at 1853x1168.
+        // Windows maximized to the whole screen, borders out past its edges.
+        let one = [(0, 0, 1920, 1200)];
+        assert_eq!(work_area_for(&one, (-10, -10), (1940, 1220), (1853, 1168)), Some((one[0], (0, 0, 1853, 1168))));
+        // On the monitor left of the primary, where the window's middle is.
+        let two = [(-1920, 0, 0, 1080), (0, 0, 2560, 1440)];
+        assert_eq!(work_area_for(&two, (-1930, -10), (1940, 1100), (1853, 1048)), Some((two[0], (-1920, 0, -67, 1048))));
+        assert_eq!(work_area_for(&two, (-10, -10), (2580, 1460), (2493, 1408)), Some((two[1], (0, 0, 2493, 1408))));
+        // Never past the monitor; nowhere when no monitor holds the window.
+        assert_eq!(work_area_for(&one, (0, 0), (1920, 1200), (2000, 1300)), Some((one[0], (0, 0, 1920, 1200))));
+        assert_eq!(work_area_for(&one, (3000, 0), (100, 100), (1853, 1168)), None);
     }
 
     #[test]
