@@ -1,0 +1,365 @@
+{
+  "stamp": "2026-12-19_123451",
+  "utc_offset": "-05:00",
+  "commit": "bf35afb",
+  "capabilities": [
+    [
+      "gpu",
+      true,
+      "EGL/GLES on SVGA3D; build: RELEASE;  LLVM;"
+    ],
+    [
+      "decode-cuda",
+      false,
+      "GPU (NVDEC/CUDA): no device (Operation not permitted)"
+    ],
+    [
+      "decode-vaapi",
+      false,
+      "GPU (VA-API): no device (Input/output error)"
+    ],
+    [
+      "shortcut-inhibit",
+      true,
+      "zwp_keyboard_shortcuts_inhibit_manager_v1"
+    ],
+    [
+      "pointer-lock",
+      true,
+      "pointer constraints and relative pointer"
+    ],
+    [
+      "fractional-scale",
+      false,
+      "no monitor has a fractional scale"
+    ],
+    [
+      "monitors",
+      false,
+      "1 monitor(s)"
+    ],
+    [
+      "bare-metal",
+      true,
+      "not WSL"
+    ],
+    [
+      "toplevel-icon",
+      false,
+      "the compositor lacks xdg_toplevel_icon_manager_v1"
+    ],
+    [
+      "desktop-entry",
+      true,
+      "~/.local/share/flatpak/exports/share/applications/io.github.<user>.rustytsc.desktop"
+    ],
+    [
+      "gpu-decode",
+      false,
+      "neither NVDEC nor VA-API opens"
+    ],
+    [
+      "release-build",
+      false,
+      "not built (scripts/cargo.sh build --release -p rustytsc-session)"
+    ],
+    [
+      "system-freerdp",
+      false,
+      "no --features system build (needs FreeRDP 3 from the system)"
+    ],
+    [
+      "launcher",
+      true,
+      "built"
+    ],
+    [
+      "gateway",
+      false,
+      "no gateway entered"
+    ],
+    [
+      "monitors2",
+      false,
+      "1 monitor(s) selected"
+    ],
+    [
+      "monitors3",
+      false,
+      "1 monitor(s) selected"
+    ],
+    [
+      "printers",
+      false,
+      "no CUPS printer (install cups and printer-driver-cups-pdf)"
+    ],
+    [
+      "camera",
+      false,
+      "no /dev/video device (on WSL: usbipd attach --wsl)"
+    ],
+    [
+      "usb-device",
+      false,
+      "no USB device besides input, storage, hubs and smart cards (on WSL: usbipd attach --wsl)"
+    ],
+    [
+      "not-built",
+      false,
+      "not built yet"
+    ]
+  ],
+  "monitors": [
+    "0: 2558x1314 at 0,0 (logical 2558x1314, scale 1.00) primary Virtual-1"
+  ],
+  "results": [
+    {
+      "id": "A1",
+      "area": "connection",
+      "title": "Basic connection",
+      "session": "windowed-desktop",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"rendering with EGL/GLES\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"graphics: GPU pipeline\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 85,
+      "cpu_percent": null
+    },
+    {
+      "id": "D1",
+      "area": "graphics",
+      "title": "Desktop drawing",
+      "session": "windowed-desktop",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"graphics: GPU pipeline\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 143,
+      "cpu_percent": null
+    },
+    {
+      "id": "E6",
+      "area": "input",
+      "title": "Relative mouse mode",
+      "session": "windowed-desktop",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"relative mouse on\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 34,
+      "cpu_percent": null
+    },
+    {
+      "id": "D6",
+      "area": "graphics",
+      "title": "Frame pacing",
+      "session": "windowed-desktop",
+      "status": "fail",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 17,
+      "cpu_percent": null
+    },
+    {
+      "id": "B10",
+      "area": "display",
+      "title": "The application's icon",
+      "session": "test-server-window",
+      "test_server": true,
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 20,
+      "cpu_percent": null
+    },
+    {
+      "id": "D3",
+      "area": "graphics",
+      "title": "Software H.264 decoding",
+      "session": "software-decoding",
+      "status": "pass",
+      "reason": null,
+      "note": "audio is noticeably behind video, audio pipeline delay is 2x or 3x what it was under WSL",
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 126,
+      "cpu_percent": null
+    },
+    {
+      "id": "E5",
+      "area": "input",
+      "title": "Shortcuts go to the remote (keyboardhook 1 and 2)",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 43,
+      "cpu_percent": null
+    },
+    {
+      "id": "U19",
+      "area": "launcher",
+      "title": "Shortcuts to the remote in a tab and a window like the manager's (keyboardhook 1)",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"before: rustytsc --import=\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"1 connection added.\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"session 1: connected\"",
+          "ok": false,
+          "detail": "not found"
+        },
+        {
+          "name": "log has \"tab: shortcuts asked for the remote computer\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": false,
+          "detail": "[12:32:56:236] [55325:0000d81f] [ERROR][com.freerdp.core] - [nla_client_setup_identity]: ERRCONNECT_CONNECT_CANCELLED [0x0002000B]"
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 140,
+      "cpu_percent": null
+    }
+  ]
+}
