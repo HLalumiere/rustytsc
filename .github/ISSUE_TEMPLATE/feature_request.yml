@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Check the README's "Features: to do" first: much of what's missing is already planned.
+        Check the [Roadmap](https://github.com/HLalumiere/rustytsc/wiki/Roadmap) first: much of what's missing is already planned.
   - type: textarea
     id: what
     attributes:

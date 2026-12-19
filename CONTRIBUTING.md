@@ -31,11 +31,11 @@ Security problems go privately, not in issues: see [SECURITY.md](SECURITY.md).
 ## Asking or suggesting
 
 Questions and ideas go to [Discussions](https://github.com/HLalumiere/rustytsc/discussions).
-For a feature, check the README's "Features: to do" first, then open a **Feature request**.
+For a feature, check the wiki's [Roadmap](https://github.com/HLalumiere/rustytsc/wiki/Roadmap) first, then open a **Feature request**.
 
 ## Working on the code
 
-The README's **Development** section covers the build (Ubuntu 24.04, natively or in WSL2):
+The wiki's [Development](https://github.com/HLalumiere/rustytsc/wiki/Development) page covers the build (Ubuntu 24.04, natively or in WSL2):
 `scripts/setup-wsl.sh` installs the dependencies, and `scripts/cargo.sh` runs cargo with
 the target directory on the Linux file system. Before sending a change:
 
@@ -54,8 +54,10 @@ What helps a change go in:
   - a unit test where the logic allows it;
   - for something only a live session shows, a case in `docs/LIVE-TESTS.md` (the live test
     suite, run against a real host) and in `docs/LIVE-TEST-GROUPS.md`.
-- **Docs in the same change.** The README describes what works today; a feature, switch or
-  behaviour change updates it. `docs/STATUS.md` keeps what is left to do.
+- **Docs with the change.** The [wiki](https://github.com/HLalumiere/rustytsc/wiki) describes
+  what works today, and the README gives the overview. A feature, switch or behaviour change
+  says in its pull request what the wiki needs, since pull requests can't change the wiki.
+  `docs/STATUS.md` keeps what is left to do.
 - **Match what's there:**
   - the UI follows the existing dialogs' conventions: tooltips, greyed rows that say why,
     undo buttons, spacing;

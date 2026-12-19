@@ -84,7 +84,7 @@ body:
       description: |
         Each connection's log is in `~/.local/state/rustytsc/logs` (the newest file). For
         more detail, run it again with `RUSTYTSC_DEBUG=window,frames` (or the topic that fits:
-        `clip`, `audio`, `rail`, `cursor`, `stats`; see Diagnostics in the README) and attach
+        `clip`, `audio`, `rail`, `cursor`, `stats`; see [Troubleshooting](https://github.com/HLalumiere/rustytsc/wiki/Troubleshooting)) and attach
         that log. Remove anything private first.
       render: text
   - type: textarea
