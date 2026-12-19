@@ -406,8 +406,17 @@ impl Running {
     /// Wait for a panel click, a line in the terminal, or the end of the session.
     fn input(&mut self) -> Result<Input, String> {
         use std::os::fd::AsRawFd;
-        let tty = tty()?;
+        use std::os::unix::fs::OpenOptionsExt;
+        // Non-blocking: the session reads this terminal too (its certificate question),
+        // and may take a line first. A blocking read then waited for the next line and
+        // missed the panel's Done.
+        let mut tty = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open("/dev/tty")
+            .map_err(|e| format!("no terminal: {e}"))?;
         unsafe { libc::tcflush(tty.as_raw_fd(), libc::TCIFLUSH) };
+        let mut typed = Vec::new();
         loop {
             if let Some(m) = self.panel_line() {
                 return Ok(Input::Panel(m));
@@ -424,9 +433,19 @@ impl Running {
                 continue;
             }
             if fds[0].revents & libc::POLLIN != 0 {
-                let mut line = String::new();
-                std::io::BufReader::new(&tty).read_line(&mut line).map_err(|e| e.to_string())?;
-                return Ok(Input::Line(line.trim().to_string()));
+                let mut chunk = [0u8; 512];
+                match tty.read(&mut chunk) {
+                    Ok(0) => return Ok(Input::Line(String::from_utf8_lossy(&typed).trim().to_string())),
+                    Ok(got) => {
+                        typed.extend_from_slice(&chunk[..got]);
+                        if let Some(end) = typed.iter().position(|&b| b == b'\n') {
+                            return Ok(Input::Line(String::from_utf8_lossy(&typed[..end]).trim().to_string()));
+                        }
+                    }
+                    // Taken by the session before us.
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(e.to_string()),
+                }
             }
             if fds.len() > 1 && fds[1].revents & (libc::POLLIN | libc::POLLHUP) != 0 {
                 let mut chunk = [0u8; 512];
