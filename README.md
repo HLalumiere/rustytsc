@@ -103,7 +103,7 @@ mind, and please report bugs, especially security ones.
 
 ## Status
 
-Version **0.86.1**, a beta: about 86 % of the whole project is done. Today you can:
+Version **0.86.2**, a beta: about 86 % of the whole project is done. Today you can:
 - connect in a window, a tab or full screen, on one or several monitors, with GPU rendering and H.264 video;
 - redirect sound, the microphone, the clipboard (text, HTML, RTF, images and files), drives, printers, cameras and USB devices;
 - run remote programs in windows of their own (RemoteApp);
@@ -136,7 +136,7 @@ Then start **rustytsc Remote Desktop** from your desktop's menu. [Installing](ht
 The [wiki](https://github.com/HLalumiere/rustytsc/wiki) is the manual:
 - **The app:** [Connection Dialog](https://github.com/HLalumiere/rustytsc/wiki/Connection-Dialog), [Connection Manager](https://github.com/HLalumiere/rustytsc/wiki/Connection-Manager), [Tabs and Windows](https://github.com/HLalumiere/rustytsc/wiki/Tabs-and-Windows), [Preferences](https://github.com/HLalumiere/rustytsc/wiki/Preferences).
 - **Sessions:** [Display and Full Screen](https://github.com/HLalumiere/rustytsc/wiki/Display-and-Full-Screen), [Graphics and Performance](https://github.com/HLalumiere/rustytsc/wiki/Graphics-and-Performance), [Input and Keyboard](https://github.com/HLalumiere/rustytsc/wiki/Input-and-Keyboard), [Redirection](https://github.com/HLalumiere/rustytsc/wiki/Redirection), [RemoteApp](https://github.com/HLalumiere/rustytsc/wiki/RemoteApp).
-- **Connections:** [Connection and Security](https://github.com/HLalumiere/rustytsc/wiki/Connection-and-Security), [RDP Files](https://github.com/HLalumiere/rustytsc/wiki/RDP-Files), [Command Line](https://github.com/HLalumiere/rustytsc/wiki/Command-Line).
+- **Connections:** [Connection Options](https://github.com/HLalumiere/rustytsc/wiki/Connection-Options) (every setting, page by page), [Connection and Security](https://github.com/HLalumiere/rustytsc/wiki/Connection-and-Security), [RDP Files](https://github.com/HLalumiere/rustytsc/wiki/RDP-Files), [Command Line](https://github.com/HLalumiere/rustytsc/wiki/Command-Line).
 - **Help:** [Troubleshooting](https://github.com/HLalumiere/rustytsc/wiki/Troubleshooting), [Roadmap](https://github.com/HLalumiere/rustytsc/wiki/Roadmap).
 - **Project:** [Development](https://github.com/HLalumiere/rustytsc/wiki/Development), [Credits](https://github.com/HLalumiere/rustytsc/wiki/Credits).
 

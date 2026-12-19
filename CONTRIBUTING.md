@@ -57,6 +57,8 @@ What helps a change go in:
 - **Docs with the change.** The [wiki](https://github.com/HLalumiere/rustytsc/wiki) describes
   what works today, and the README gives the overview. A feature, switch or behaviour change
   says in its pull request what the wiki needs, since pull requests can't change the wiki.
+  A new or changed setting in `crates/rdpfile/src/catalog.rs` also changes the wiki's
+  option pages: `scripts/wiki-options.sh` rewrites their tables.
   `docs/STATUS.md` keeps what is left to do.
 - **Match what's there:**
   - the UI follows the existing dialogs' conventions: tooltips, greyed rows that say why,

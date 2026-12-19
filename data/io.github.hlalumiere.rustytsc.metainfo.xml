@@ -46,6 +46,11 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.86.2" date="2026-12-18" type="development">
+      <description>
+        <p>The debug topics' help names every topic. The wiki describes every connection setting.</p>
+      </description>
+    </release>
     <release version="0.86.1" date="2026-12-18" type="development">
       <description>
         <p>Fixes in the connection manager: New Connection Dialog always opens a dialog, and a directory that isn't open can be opened again.</p>

@@ -173,7 +173,7 @@ const TIPS: &[(&str, &str)] = &[
     ("rustytsc frame acknowledge", "How many screen updates the remote computer may send before this computer has shown them.\nLower keeps the picture more up to date on slow computers; 0 means no limit."),
     ("rustytsc suppress output", "On: while the window is minimized, the remote computer stops sending the picture, saving bandwidth."),
     // Diagnostics.
-    ("rustytsc debug", "Extra detail written to the session's log, for reporting problems: clip, audio, stats, window, frames or rail, separated by commas.\nLeave empty for normal logging."),
+    ("rustytsc debug", "Extra detail written to the session's log, for reporting problems: clip, audio, stats, window, frames, rail, host or cursor, separated by commas.\nLeave empty for normal logging."),
     ("rustytsc log level", "FreeRDP's default: warnings and errors.\nTrace: everything, very large logs."),
     ("rustytsc log filter", "Turns up the detail for chosen parts of FreeRDP only, such as com.freerdp.channels.rdpsnd.*:DEBUG for sound.\nLeave empty for none."),
     ("rustytsc log file", "Write the log to this file instead of the session's usual log.\nLeave empty for the usual place."),
