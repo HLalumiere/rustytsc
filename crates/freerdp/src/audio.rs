@@ -4,16 +4,16 @@
 //! [`AudioOutput`] (the session's jitter buffer and player).
 //!
 //! FreeRDP finds devices by name through its add-in provider; [`install`] puts ours in
-//! front of FreeRDP's static table (every other lookup goes through unchanged) and asks
-//! for `rdpsnd` with `sys:rustytsc`.
+//! front of FreeRDP's static table (see [`crate::addins`]) and asks for `rdpsnd` with
+//! `sys:rustytsc`.
 
-use std::ffi::{c_char, CStr};
+use std::ffi::CStr;
 
 use crate::session::{guard, state};
 use crate::sys;
 
 /// The device name rdpsnd is asked for.
-const DEVICE: &CStr = c"rustytsc";
+pub(crate) const DEVICE: &CStr = c"rustytsc";
 const WAVE_FORMAT_PCM: u16 = 1;
 const OK: u32 = 0;
 const ERROR_INTERNAL_ERROR: u32 = 1359;
@@ -38,6 +38,10 @@ struct Device {
     /// The format playing (rate, channels), if open.
     open: Option<(u32, u16)>,
     volume: u32,
+    /// The server format last asked about (rdpsnd asks right before opening for it), and
+    /// the one last reported, to say once which the server sends.
+    asked: Option<(u16, u32, u16, u32)>,
+    told: Option<(u16, u32, u16, u32)>,
 }
 
 /// Before the channels load (pre-connect): with playback on, have rdpsnd (static and
@@ -46,33 +50,24 @@ struct Device {
 ///
 /// # Safety
 /// `settings` must be the live settings of a context being connected.
-pub(crate) unsafe fn install(settings: *mut sys::rdpSettings, target_ms: u32) -> bool {
+pub(crate) unsafe fn install(settings: *mut sys::rdpSettings, target_ms: u32, quality: u16) -> bool {
     use sys::FreeRDP_Settings_Keys_Bool as B;
     if sys::freerdp_settings_get_bool(settings, B::FreeRDP_AudioPlayback) == 0 {
         return true;
     }
-    sys::freerdp_register_addin_provider(Some(provider), 0);
+    crate::addins::register();
     let latency = std::ffi::CString::new(format!("latency:{target_ms}")).expect("no NUL");
-    let args = [c"rdpsnd".as_ptr(), c"sys:rustytsc".as_ptr(), latency.as_ptr()];
+    // rdpsnd tells the server this quality mode; left alone it says "high" whatever the
+    // file asked for.
+    let quality = std::ffi::CString::new(format!("quality:{}", quality.min(2))).expect("no NUL");
+    let args = [c"rdpsnd".as_ptr(), c"sys:rustytsc".as_ptr(), latency.as_ptr(), quality.as_ptr()];
     // Each adds only if no rdpsnd entry exists yet (so a user's own arguments win).
     sys::freerdp_client_add_static_channel(settings, args.len(), args.as_ptr()) != 0
         && sys::freerdp_client_add_dynamic_channel(settings, args.len(), args.as_ptr()) != 0
 }
 
-/// FreeRDP's add-in lookup with our rdpsnd device in front.
-unsafe extern "C" fn provider(name: *const c_char, subsystem: *const c_char, ty: *const c_char, flags: u32) -> sys::PVIRTUALCHANNELENTRY {
-    let is = |p: *const c_char, s: &CStr| !p.is_null() && CStr::from_ptr(p) == s;
-    if is(name, c"rdpsnd") && is(subsystem, DEVICE) {
-        // FreeRDP casts the generic entry back to the rdpsnd device entry type.
-        type DeviceEntry = unsafe extern "C" fn(sys::PFREERDP_RDPSND_DEVICE_ENTRY_POINTS) -> u32;
-        let entry: DeviceEntry = device_entry;
-        return std::mem::transmute::<Option<DeviceEntry>, sys::PVIRTUALCHANNELENTRY>(Some(entry));
-    }
-    sys::freerdp_channels_load_static_addin_entry(name, subsystem, ty, flags)
-}
-
 /// rdpsnd loads the device: make one around the handler's output and register it.
-unsafe extern "C" fn device_entry(ep: sys::PFREERDP_RDPSND_DEVICE_ENTRY_POINTS) -> u32 {
+pub(crate) unsafe extern "C" fn device_entry(ep: sys::PFREERDP_RDPSND_DEVICE_ENTRY_POINTS) -> u32 {
     guard(ERROR_INTERNAL_ERROR, || {
         let Some(ep) = ep.as_ref() else { return ERROR_INTERNAL_ERROR };
         let (Some(register), false) = (ep.pRegisterRdpsndDevice, ep.rdpsnd.is_null()) else { return ERROR_INTERNAL_ERROR };
@@ -89,7 +84,7 @@ unsafe extern "C" fn device_entry(ep: sys::PFREERDP_RDPSND_DEVICE_ENTRY_POINTS) 
         base.PlayEx = Some(play_ex);
         base.Close = Some(close);
         base.Free = Some(free);
-        let dev = Box::into_raw(Box::new(Device { base, output, open: None, volume: u32::MAX }));
+        let dev = Box::into_raw(Box::new(Device { base, output, open: None, volume: u32::MAX, asked: None, told: None }));
         // rdpsnd owns it from here and calls Free.
         register(ep.rdpsnd, dev.cast());
         OK
@@ -105,8 +100,14 @@ fn is_pcm16(f: &sys::AUDIO_FORMAT) -> bool {
     f.wFormatTag == WAVE_FORMAT_PCM && f.wBitsPerSample == 16 && (1..=8).contains(&f.nChannels) && (1..=384_000).contains(&f.nSamplesPerSec)
 }
 
-unsafe extern "C" fn format_supported(_d: *mut sys::rdpsndDevicePlugin, f: *const sys::AUDIO_FORMAT) -> sys::BOOL {
-    f.as_ref().is_some_and(is_pcm16) as sys::BOOL
+unsafe extern "C" fn format_supported(d: *mut sys::rdpsndDevicePlugin, f: *const sys::AUDIO_FORMAT) -> sys::BOOL {
+    guard(0, || {
+        let Some(f) = f.as_ref() else { return 0 };
+        if let Some(dev) = device(d) {
+            dev.asked = Some((f.wFormatTag, f.nSamplesPerSec, f.nChannels, f.nAvgBytesPerSec));
+        }
+        is_pcm16(f) as sys::BOOL
+    })
 }
 
 /// Open for `f`'s rate and channels (PCM after decoding), unless already open for them.
@@ -128,7 +129,16 @@ unsafe fn ensure_open(dev: &mut Device, f: &sys::AUDIO_FORMAT) -> bool {
 
 unsafe extern "C" fn open(d: *mut sys::rdpsndDevicePlugin, f: *const sys::AUDIO_FORMAT, _latency: u32) -> sys::BOOL {
     guard(0, || match (device(d), f.as_ref()) {
-        (Some(dev), Some(f)) => ensure_open(dev, f) as sys::BOOL,
+        (Some(dev), Some(f)) => {
+            if dev.asked != dev.told {
+                if let Some((tag, rate, ch, bytes)) = dev.asked {
+                    let name = std::ffi::CStr::from_ptr(sys::audio_format_get_tag_string(tag)).to_string_lossy();
+                    eprintln!("audio: the server sends {name}, {rate} Hz, {ch} channel(s), {} kbit/s", bytes * 8 / 1000);
+                }
+                dev.told = dev.asked;
+            }
+            ensure_open(dev, f) as sys::BOOL
+        }
         _ => 0,
     })
 }
@@ -186,6 +196,24 @@ mod tests {
     #[test]
     fn device_struct_starts_with_freerdps() {
         assert_eq!(std::mem::offset_of!(Device, base), 0);
+    }
+
+    #[test]
+    fn the_channel_asks_for_the_files_sound_quality() {
+        fn args(a: *const sys::ADDIN_ARGV) -> Vec<String> {
+            assert!(!a.is_null());
+            let a = unsafe { &*a };
+            (0..a.argc as usize).map(|i| unsafe { std::ffi::CStr::from_ptr(*a.argv.add(i)) }.to_string_lossy().into_owned()).collect()
+        }
+        let s = crate::Settings::new().unwrap();
+        let p = s.as_ptr();
+        unsafe {
+            assert_ne!(sys::freerdp_settings_set_bool(p, sys::FreeRDP_Settings_Keys_Bool::FreeRDP_AudioPlayback, 1), 0);
+            assert!(install(p, 150, 0));
+            let want = ["rdpsnd", "sys:rustytsc", "latency:150", "quality:0"];
+            assert_eq!(args(sys::freerdp_static_channel_collection_find(p, c"rdpsnd".as_ptr())), want);
+            assert_eq!(args(sys::freerdp_dynamic_channel_collection_find(p, c"rdpsnd".as_ptr())), want);
+        }
     }
 
     #[test]

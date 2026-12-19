@@ -46,6 +46,11 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.86.8" date="2026-12-19" type="development">
+      <description>
+        <p>The Audio quality setting now reaches the remote computer, which can lower the sound's quality on a slow connection. The remote pointer comes on a channel of its own, as Windows prefers, so it can travel over UDP with the rest of the session.</p>
+      </description>
+    </release>
     <release version="0.86.7" date="2026-12-19" type="development">
       <description>
         <p>Remote sound plays through PipeWire directly where it runs, with less delay. The audio buffer adapts to the network: it holds back only as much as the connection needs and catches up quickly without changing the pitch. A new Sound delay setting holds the sound back for video that comes later.</p>

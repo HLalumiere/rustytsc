@@ -40,52 +40,85 @@ pub(crate) unsafe fn register(ctx: *mut sys::rdpContext) {
     sys::graphics_register_pointer((*ctx).graphics, &proto);
 }
 
-/// A new shape from the server: give it an id and pass the decoded image on. Shapes
-/// that are empty, too large or fail to decode are passed with an empty image (the
-/// handler shows nothing for them) rather than failing the session.
+/// A new shape from the server: give it an id and pass the decoded image on.
 unsafe extern "C" fn pointer_new(ctx: *mut sys::rdpContext, pointer: *mut sys::rdpPointer) -> sys::BOOL {
     guard(0, || {
         let p = &mut *(pointer as *mut RsPointer);
-        p.id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        p.id = next_id();
         let b = &p.base;
-        let (w, h) = (b.width, b.height);
-        let mut bgra = Vec::new();
-        if w > 0 && h > 0 && w <= MAX_SIDE && h <= MAX_SIDE && !(*ctx).gdi.is_null() {
-            bgra = vec![0u8; (w * h * 4) as usize];
-            let ok = sys::freerdp_image_copy_from_pointer_data(
-                bgra.as_mut_ptr(),
-                PIXEL_FORMAT_BGRA32,
-                w * 4,
-                0,
-                0,
-                w,
-                h,
-                b.xorMaskData,
-                b.lengthXorMask,
-                b.andMaskData,
-                b.lengthAndMask,
-                b.xorBpp,
-                &(*(*ctx).gdi).palette,
-            );
-            if ok == 0 {
-                bgra.clear();
-            } else if !b.andMaskData.is_null() {
-                let and = std::slice::from_raw_parts(b.andMaskData, b.lengthAndMask as usize);
-                solid_inverted(&mut bgra, w, h, and, b.xorBpp != 1);
-            }
-        }
-        let (width, height) = if bgra.is_empty() { (0, 0) } else { (w, h) };
-        let image = PointerImage {
-            width,
-            height,
-            hotspot_x: b.xPos.min(width.saturating_sub(1)),
-            hotspot_y: b.yPos.min(height.saturating_sub(1)),
-            bgra: &bgra,
-            source: crate::PointerSource { width: w, height: h, xor_bpp: b.xorBpp, xor_len: b.lengthXorMask, and_len: b.lengthAndMask },
+        let slice = |d: *const u8, n: u32| if d.is_null() || n == 0 { &[][..] } else { std::slice::from_raw_parts(d, n as usize) };
+        let shape = Shape {
+            width: b.width,
+            height: b.height,
+            hotspot: (b.xPos, b.yPos),
+            xor_bpp: b.xorBpp,
+            xor: slice(b.xorMaskData, b.lengthXorMask),
+            and: slice(b.andMaskData, b.lengthAndMask),
         };
-        state(ctx).handler().pointer(PointerUpdate::New { id: p.id, image });
+        new_shape(ctx, p.id, &shape);
         1
     })
+}
+
+/// A new id for a shape. Ids are unique per process.
+pub(crate) fn next_id() -> u64 {
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// A pointer shape as Windows sends it (MS-RDPBCGR's TS_POINTERATTRIBUTE, on the main
+/// channel or the mouse cursor channel): XOR and AND masks, rows padded to 2 bytes.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Shape<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub hotspot: (u32, u32),
+    pub xor_bpp: u32,
+    pub xor: &'a [u8],
+    pub and: &'a [u8],
+}
+
+/// Decode `shape` to BGRA and pass it on as shape `id`. Shapes that are empty, too large
+/// or fail to decode are passed with an empty image (the handler shows nothing for them)
+/// rather than failing the session.
+///
+/// # Safety
+/// `ctx` must be a live context whose state is set.
+pub(crate) unsafe fn new_shape(ctx: *mut sys::rdpContext, id: u64, shape: &Shape<'_>) {
+    let (w, h) = (shape.width, shape.height);
+    let mut bgra = Vec::new();
+    if w > 0 && h > 0 && w <= MAX_SIDE && h <= MAX_SIDE && !(*ctx).gdi.is_null() {
+        bgra = vec![0u8; (w * h * 4) as usize];
+        let ok = sys::freerdp_image_copy_from_pointer_data(
+            bgra.as_mut_ptr(),
+            PIXEL_FORMAT_BGRA32,
+            w * 4,
+            0,
+            0,
+            w,
+            h,
+            if shape.xor.is_empty() { std::ptr::null() } else { shape.xor.as_ptr() },
+            shape.xor.len() as u32,
+            if shape.and.is_empty() { std::ptr::null() } else { shape.and.as_ptr() },
+            shape.and.len() as u32,
+            shape.xor_bpp,
+            &(*(*ctx).gdi).palette,
+        );
+        if ok == 0 {
+            bgra.clear();
+        } else if !shape.and.is_empty() {
+            solid_inverted(&mut bgra, w, h, shape.and, shape.xor_bpp != 1);
+        }
+    }
+    let (width, height) = if bgra.is_empty() { (0, 0) } else { (w, h) };
+    let image = PointerImage {
+        width,
+        height,
+        hotspot_x: shape.hotspot.0.min(width.saturating_sub(1)),
+        hotspot_y: shape.hotspot.1.min(height.saturating_sub(1)),
+        bgra: &bgra,
+        source: crate::PointerSource { width: w, height: h, xor_bpp: shape.xor_bpp, xor_len: shape.xor.len() as u32, and_len: shape.and.len() as u32 },
+    };
+    state(ctx).handler().pointer(PointerUpdate::New { id, image });
 }
 
 /// FreeRDP dropped a shape (cache eviction or shutdown).

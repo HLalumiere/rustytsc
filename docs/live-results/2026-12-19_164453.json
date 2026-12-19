@@ -1,0 +1,165 @@
+{
+  "stamp": "2026-12-19_164453",
+  "utc_offset": "-05:00",
+  "commit": "3209553",
+  "capabilities": [
+    [
+      "gpu",
+      true,
+      "EGL/GLES on SVGA3D; build: RELEASE;  LLVM;"
+    ],
+    [
+      "decode-cuda",
+      false,
+      "GPU (NVDEC/CUDA): no device (Operation not permitted)"
+    ],
+    [
+      "decode-vaapi",
+      false,
+      "GPU (VA-API): no device (Input/output error)"
+    ],
+    [
+      "shortcut-inhibit",
+      true,
+      "zwp_keyboard_shortcuts_inhibit_manager_v1"
+    ],
+    [
+      "pointer-lock",
+      true,
+      "pointer constraints and relative pointer"
+    ],
+    [
+      "fractional-scale",
+      false,
+      "no monitor has a fractional scale"
+    ],
+    [
+      "monitors",
+      false,
+      "1 monitor(s)"
+    ],
+    [
+      "bare-metal",
+      true,
+      "not WSL"
+    ],
+    [
+      "toplevel-icon",
+      false,
+      "the compositor lacks xdg_toplevel_icon_manager_v1"
+    ],
+    [
+      "desktop-entry",
+      true,
+      "~/.local/share/flatpak/exports/share/applications/io.github.<user>.rustytsc.desktop"
+    ],
+    [
+      "gpu-decode",
+      false,
+      "neither NVDEC nor VA-API opens"
+    ],
+    [
+      "release-build",
+      false,
+      "not built (scripts/cargo.sh build --release -p rustytsc-session)"
+    ],
+    [
+      "system-freerdp",
+      false,
+      "no --features system build (needs FreeRDP 3 from the system)"
+    ],
+    [
+      "launcher",
+      true,
+      "built"
+    ],
+    [
+      "gateway",
+      false,
+      "no gateway entered"
+    ],
+    [
+      "monitors2",
+      false,
+      "1 monitor(s) selected"
+    ],
+    [
+      "monitors3",
+      false,
+      "1 monitor(s) selected"
+    ],
+    [
+      "printers",
+      false,
+      "no CUPS printer (install cups and printer-driver-cups-pdf)"
+    ],
+    [
+      "camera",
+      false,
+      "no /dev/video device (on WSL: usbipd attach --wsl)"
+    ],
+    [
+      "usb-device",
+      false,
+      "no USB device besides input, storage, hubs and smart cards (on WSL: usbipd attach --wsl)"
+    ],
+    [
+      "not-built",
+      false,
+      "not built yet"
+    ]
+  ],
+  "monitors": [
+    "0: 1920x1200 at 0,0 (logical 1920x1200, scale 1.00) primary Virtual-1"
+  ],
+  "results": [
+    {
+      "id": "G1",
+      "area": "audio",
+      "title": "Audio playback quality",
+      "session": "windowed-desktop",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"Loaded rustytsc backend for rdpsnd\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"audio: the server sends\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"audio: \"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log lacks \"Loaded pulse backend for rdpsnd\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 79,
+      "cpu_percent": null
+    }
+  ]
+}

@@ -290,6 +290,14 @@ pub trait Handler: Send + 'static {
         None
     }
 
+    /// The sound quality to ask the server for (MS-RDPEA's Quality Mode PDU, as the
+    /// file's `audioqualitymode`): 0 lets the server adjust to the connection, 1 is
+    /// medium, 2 high. Asked with [`audio_target_ms`](Self::audio_target_ms). Default: 0,
+    /// mstsc's (FreeRDP's own is 2).
+    fn audio_quality(&self) -> u16 {
+        0
+    }
+
     /// A playback device for the sound channel, when
     /// [`audio_target_ms`](Self::audio_target_ms) is set (once per channel instance,
     /// on its thread). `None` fails the channel.
