@@ -18,6 +18,6 @@ vendored = ["dep:cmake"]
 system = []
 
 [build-dependencies]
-bindgen = "0.71"
+bindgen = "0.73"
 cmake = { version = "0.1", optional = true }
 pkg-config = "0.3"

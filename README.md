@@ -25,9 +25,9 @@ mind, and please report bugs, especially security ones.
 
 ## Status
 
-Early development, version **0.82.2** (about 82 % of the whole project by the 2026-12-17 count). **M0 to M3 are done; M4 (redirection), M5 (enterprise) and M6 (the app: P1 to P6 done) are in progress.** The minor version is the share done, recounted and tagged at each finished milestone (see [Versions](docs/PLAN.md#versions)).
+Early development, version **0.86.0** (about 86 % of the whole project by the 2026-12-18 count). **M0 to M3 are done; M4 (redirection), M5 (enterprise) and M6 (the app: P1 to P6 done) are in progress.** The minor version is the share done, recounted and tagged at each finished milestone (see [Versions](docs/PLAN.md#versions)).
 - **Today:** you can connect to a Windows host in a window or fullscreen, on one or several monitors, with GPU rendering and H.264 video, keyboard, mouse and cursors. Sound, the microphone, the clipboard (text, HTML, RTF, images and files), drives, printers, cameras and USB devices are redirected. Remote programs can run in windows of their own (RemoteApp). `rustytsc` is the app: mstsc's dialog with every setting, an encrypted connections directory, and a connection manager whose connections open in tabs or in windows of their own.
-- **Still needed:** a few pieces of the app, CI and packages, smart cards, the RD Gateway and enterprise sign-in; some features are built but still need a check on a Linux desktop without WSL (see "To do").
+- **Still needed:** a few pieces of the app, publishing on Flathub, smart cards, the RD Gateway and enterprise sign-in; some features are built but still need a check on a Linux desktop without WSL (see "To do").
 
 | Milestone | Scope | Status |
 |---|---|---|
@@ -37,7 +37,7 @@ Early development, version **0.82.2** (about 82 % of the whole project by the 20
 | **M3: Acceleration** | GPU graphics pipeline, H.264 color conversion and decoding on the GPU, frame pacing, relative mouse | ✅ Done. Left: zero-copy H.264 and relative mouse, on bare metal |
 | **M4: Redirection** | Audio playback and microphone, rich clipboard and file copy, drives, printers, smart cards, USB, cameras, touch and pen | 🚧 Left: smart cards, serial ports, touch and pen, a native PipeWire output, location from GeoClue |
 | **M5: Enterprise** | RD Gateway, Kerberos/KDC proxy, Entra ID (AAD) sign-in, RemoteApp, signed `.rdp` files, libsecret credential storage, auto-reconnect | 🚧 Left: RD Gateway (built, untested), Kerberos against a real KDC and the KDC proxy, smart card logon, Entra ID, transparency for RemoteApp's layered popups |
-| **M6: App and packaging** | GTK4 connection dialog with mstsc's tabs, Save As `.rdp`, connections directory and manager, sessions in tabs, Flatpak, deb/rpm, CI | 🚧 Left: relative mouse in a tab; then CI, Flatpak, deb and rpm |
+| **M6: App and packaging** | GTK4 connection dialog with mstsc's tabs, Save As `.rdp`, connections directory and manager, sessions in tabs, Flatpak, deb/rpm, CI | 🚧 Left: relative mouse in a tab (bare metal); publishing the packages (releases, Flathub) |
 
 Details: [docs/PLAN.md](docs/PLAN.md) (design), [docs/STATUS.md](docs/STATUS.md) (where it stands and what is left; finished work in [docs/archive](docs/archive)), and [docs/LIVE-TESTS.md](docs/LIVE-TESTS.md) (the live test suite, with results in [docs/live-results](docs/live-results)).
 
@@ -164,12 +164,24 @@ Tested live on WSLg with Notepad.
 - **Sign-in:** Kerberos KDC proxy, smart card logon and Entra ID (AAD).
 - **RemoteApp:** transparency for layered popups (see above).
 - **The app:** relative mouse in a tab. Tabs and windows of the app get their picture through a GPU read-back; handing it over on the GPU instead (dmabuf) needs bare metal (WSLg's GPU driver takes no dmabuf). See docs/PLAN.md, "The app".
-- **CI and packaging:** build, tests, clippy and `cargo audit` on every push first, then Flatpak, deb and rpm packages.
+- **Releases:** the packages are built and installed by CI on every push (see Development), not yet attached to GitHub releases or published on Flathub.
 
 ### Not possible on Linux
 - Placing RemoteApp windows at exact screen positions: Wayland compositors decide where windows go.
 - Capturing system shortcuts on compositors without the shortcuts-inhibit protocol.
 - Teams/AV redirection, which is proprietary.
+
+## Installing
+
+The [releases](https://github.com/HLalumiere/rustytsc/releases) (betas until 1.0) have packages for x86-64, built and checked by CI:
+
+```sh
+sudo apt install ./rustytsc_VERSION_amd64.deb          # Ubuntu 24.04
+sudo dnf install ./rustytsc-VERSION-1.fc45.x86_64.rpm  # Fedora 45
+flatpak install --user ./rustytsc-VERSION-x86_64.flatpak  # any desktop with Flatpak and Flathub
+```
+
+Then start **rustytsc Remote Desktop** from your desktop's menu, or `rustytsc` in a terminal (`flatpak run io.github.hlalumiere.rustytsc` for the Flatpak). The .deb is built for Ubuntu 24.04 and the .rpm for Fedora 45: other releases may lack the library versions they were built against. On Fedora, H.264 needs FFmpeg with its decoder (RPM Fusion's `ffmpeg-libs`); Fedora's own `ffmpeg-free` has none. The Flatpak hasn't been run on a desktop yet.
 
 ## Trying it
 
@@ -322,6 +334,33 @@ bash scripts/cargo.sh test --workspace --features freerdp-sys/system
 
 Distribution builds may leave out optional channels; Ubuntu's has no camera (rdpecam) or
 WebAuthn (rdpewa) redirection.
+
+### CI and packages
+
+GitHub Actions ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs on every push
+and pull request: the build, the unit tests and clippy; `cargo audit` (also weekly, for
+advisories published since); and the packages, each kept as the run's artifact:
+
+- **.deb** built on Ubuntu 24.04, then installed with apt in a clean Ubuntu 24.04 container
+  and run.
+- **.rpm** built and installed on Fedora.
+- **Flatpak** (GNOME 49 runtime) built with flatpak-builder, as a bundle (not yet
+  installed and run anywhere).
+
+All three ship the vendored FreeRDP privately (`/usr/lib/rustytsc`, `/app/lib/rustytsc` in
+the Flatpak), beside a distribution's own FreeRDP, never instead of it. To build them
+yourself:
+
+```sh
+cargo install --locked --features cli cargo-about
+bash scripts/notices.sh            # dist/THIRD-PARTY-NOTICES.md: every crate's license, and FreeRDP's
+bash scripts/package.sh --deb      # dist/rustytsc_VERSION_ARCH.deb, on the Debian or Ubuntu release it is for
+bash scripts/package.sh --rpm      # dist/rustytsc-VERSION-1.ARCH.rpm, on Fedora (rpm-build)
+```
+
+The Flatpak's manifest, [packaging/io.github.hlalumiere.rustytsc.yml](packaging/io.github.hlalumiere.rustytsc.yml),
+says how to build it. A new version also needs its `<release>` line in
+`data/io.github.hlalumiere.rustytsc.metainfo.xml` (`package.sh` checks).
 
 ## Dependencies and credits
 

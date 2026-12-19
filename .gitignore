@@ -7,3 +7,7 @@
 # local test connection files may contain credentials
 /local/
 /*.rdp
+/dist/
+/packaging/cargo-sources.json
+/build-flatpak/
+/.flatpak-builder/

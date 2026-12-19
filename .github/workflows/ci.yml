@@ -1,0 +1,242 @@
+# Build, unit tests and clippy on every push and pull request; `cargo audit` too, and
+# once a week for advisories published since.
+name: CI
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # The build dependencies, as scripts/setup-wsl.sh installs them (less the smoke
+  # tests' compositor).
+  APT_PACKAGES: >-
+    build-essential pkg-config cmake ninja-build git clang libclang-dev
+    libssl-dev libkrb5-dev libpcsclite-dev libusb-1.0-0-dev libcups2-dev libfuse3-dev
+    libwayland-dev wayland-protocols libxkbcommon-dev libegl-dev libgles-dev libdrm-dev
+    libva-dev libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev
+    libv4l-dev libfido2-dev libcbor-dev liburiparser-dev libopus-dev
+    libpipewire-0.3-dev libpulse-dev libasound2-dev
+    libcairo2-dev libpango1.0-dev libgtk-4-dev libadwaita-1-dev libsecret-1-dev
+    libcjson-dev libjson-c-dev zlib1g-dev
+
+jobs:
+  test:
+    name: Build, test, clippy
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+      - name: Build dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends $APT_PACKAGES
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      # The target folder holds FreeRDP's CMake build too (about 10 minutes cold).
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --workspace --all-targets --locked
+      - name: Unit tests
+        run: cargo test --workspace --locked
+      - name: Clippy
+        run: cargo clippy --no-deps --workspace --all-targets --locked -- -D warnings
+
+  audit:
+    name: Dependency advisories
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      # Fails on vulnerabilities; unmaintained and unsound crates are listed as
+      # warnings (docs/STATUS.md says which remain and why).
+      - name: cargo audit
+        run: cargo audit
+
+  # The .deb, built on the release it is for, then installed in a clean container.
+  deb:
+    name: Package (.deb, Ubuntu 24.04)
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+      - name: Build dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends $APT_PACKAGES
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about
+      - name: Third-party notices
+        run: scripts/notices.sh
+      - name: Package
+        run: scripts/package.sh --deb
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deb
+          path: |
+            dist/*.deb
+            dist/THIRD-PARTY-NOTICES.md
+          if-no-files-found: error
+
+  deb-install:
+    name: Install the .deb (clean Ubuntu 24.04)
+    needs: deb
+    runs-on: ubuntu-24.04
+    container: ubuntu:24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: deb
+      - name: Install
+        run: |
+          apt-get update -q
+          apt-get install -y -q ./*.deb
+      - name: Run
+        run: |
+          rustytsc-session --version
+          rustytsc --version
+          test -f /usr/share/applications/io.github.hlalumiere.rustytsc.desktop
+          # (Ubuntu's container image leaves /usr/share/doc out when installing.)
+          dpkg-deb -c ./*.deb | grep -q /usr/share/doc/rustytsc/THIRD-PARTY-NOTICES.md
+
+  # The .rpm, built and installed on Fedora.
+  rpm:
+    name: Package (.rpm, Fedora)
+    needs: deb
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    container: fedora:latest
+    timeout-minutes: 60
+    steps:
+      - name: Build dependencies
+        run: |
+          dnf install -y -q git gcc gcc-c++ clang clang-devel cmake ninja-build pkgconf-pkg-config \
+            binutils findutils which rpm-build \
+            openssl-devel krb5-devel pcsc-lite-devel libusb1-devel cups-devel fuse3-devel \
+            wayland-devel wayland-protocols-devel libxkbcommon-devel mesa-libEGL-devel mesa-libGLES-devel libdrm-devel \
+            libva-devel ffmpeg-free-devel libv4l-devel libfido2-devel libcbor-devel uriparser-devel opus-devel \
+            pipewire-devel pulseaudio-libs-devel alsa-lib-devel \
+            cairo-devel pango-devel gtk4-devel libadwaita-devel libsecret-devel cjson-devel json-c-devel zlib-ng-compat-devel
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: fedora-release
+      # The notices come from the .deb job: the same crates and FreeRDP.
+      - uses: actions/download-artifact@v4
+        with:
+          name: deb
+          path: dist
+      - name: Package
+        run: |
+          git config --global --add safe.directory "$PWD"
+          scripts/package.sh --rpm
+      # If FreeRDP's bindings come out wrong here: what bindgen made of one struct.
+      - name: Bindings (on failure)
+        if: failure()
+        run: |
+          clang --version | head -1
+          for f in $(find target -path "*freerdp-sys*/out/bindings.rs"); do
+            echo "== $f"; grep -n -A14 "^pub struct rdpsnd_device_plugin" "$f" || true
+          done
+      - name: Install
+        run: |
+          dnf install -y -q dist/*.rpm
+          rustytsc-session --version
+          rustytsc --version
+          # (Fedora's container image leaves documentation out when installing.)
+          rpm -qlp dist/*.rpm | grep -q /usr/share/doc/rustytsc/THIRD-PARTY-NOTICES.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rpm
+          path: dist/*.rpm
+          if-no-files-found: error
+
+  # The Flatpak, built with flatpak-builder in the GNOME runtime; the bundle is kept.
+  flatpak:
+    name: Package (Flatpak)
+    needs: deb
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-49
+      options: --privileged
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+      # The notices come from the .deb job: the same crates and FreeRDP.
+      - uses: actions/download-artifact@v4
+        with:
+          name: deb
+          path: dist
+      - name: The Rust crates' sources (no network while building)
+        run: |
+          rm -f dist/*.deb
+          pip install --quiet aiohttp toml tomlkit
+          curl -sSfL -o /tmp/flatpak-cargo-generator.py https://raw.githubusercontent.com/flatpak/flatpak-builder-tools/master/cargo/flatpak-cargo-generator.py
+          python3 /tmp/flatpak-cargo-generator.py Cargo.lock -o packaging/cargo-sources.json
+      - uses: flatpak/flatpak-github-actions/flatpak-builder@v6
+        with:
+          bundle: rustytsc.flatpak
+          manifest-path: packaging/io.github.hlalumiere.rustytsc.yml
+          cache-key: flatpak-builder-${{ github.sha }}
+
+  # A v* tag: once everything above passed, a GitHub release with the packages. Its
+  # notes are the annotated tag's message. Before 1.0 every release is a beta (a
+  # pre-release on GitHub).
+  release:
+    name: Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, audit, deb-install, rpm, flatpak]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -l dist
+          version="${GITHUB_REF_NAME#v}"
+          cp dist/rustytsc.flatpak "dist/rustytsc-$version-x86_64.flatpak"
+          title="rustytsc $version"
+          beta=()
+          case "$version" in 0.*) title="$title (beta)"; beta=(--prerelease) ;; esac
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "$title" "${beta[@]}" --notes-from-tag \
+            dist/*.deb dist/*.rpm "dist/rustytsc-$version-x86_64.flatpak" dist/THIRD-PARTY-NOTICES.md
