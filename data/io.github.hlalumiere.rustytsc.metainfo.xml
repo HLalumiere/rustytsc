@@ -46,6 +46,11 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.86.4" date="2026-12-19" type="development">
+      <description>
+        <p>The connection options show their settings again on GNOME 51 and other desktops with libadwaita 1.9, where every page was empty.</p>
+      </description>
+    </release>
     <release version="0.86.3" date="2026-12-18" type="development">
       <description>
         <p>The Flatpak comes from rustytsc's own signed repository, so flatpak update keeps it up to date, and runs on the GNOME 51 runtime.</p>
