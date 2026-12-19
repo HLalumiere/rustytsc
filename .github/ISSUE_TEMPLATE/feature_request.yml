@@ -1,0 +1,25 @@
+name: Feature request
+description: Something mstsc does that rustytsc doesn't, or an idea.
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Check the README's "Features: to do" first: much of what's missing is already planned.
+  - type: textarea
+    id: what
+    attributes:
+      label: What you'd like
+      description: What you want to do, and how mstsc (or another client) does it, if it does.
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why it matters to you
+      description: How you'd use it. This helps decide what comes first.
+  - type: input
+    id: rdp
+    attributes:
+      label: The .rdp setting or mstsc switch, if there is one
+      placeholder: "use multimon:i:1, /span, ..."

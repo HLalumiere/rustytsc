@@ -1,0 +1,94 @@
+name: Bug report
+description: Something doesn't work as it should, or as mstsc does.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for trying rustytsc. A few details about your system help a lot: most of the
+        testing so far ran on WSLg, so your desktop may behave differently.
+
+        **Security problems:** please don't open an issue; see [SECURITY.md](https://github.com/HLalumiere/rustytsc/blob/main/SECURITY.md).
+        **Before posting a log:** it can hold host names, user names and IP addresses. Replace
+        what you don't want to share.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+      placeholder: |
+        1. Opened the manager and double-clicked a connection
+        2. Pressed Ctrl+Alt+Enter
+        3. Expected full screen on both monitors; only the left one showed the session
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: rustytsc version
+      description: "`rustytsc-session --version` (it also prints FreeRDP's version)"
+      placeholder: "rustytsc-session 0.86.0 (FreeRDP 3.33.1)"
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: Installed from
+      options:
+        - .deb (GitHub release)
+        - .rpm (GitHub release)
+        - Flatpak (GitHub release)
+        - Built from source
+        - Other (say below)
+    validations:
+      required: true
+  - type: input
+    id: distro
+    attributes:
+      label: Distribution and version
+      placeholder: "Ubuntu 24.04, Fedora 45, Arch, ..."
+    validations:
+      required: true
+  - type: input
+    id: desktop
+    attributes:
+      label: Desktop and session
+      description: The desktop environment or compositor, and whether it's Wayland or X11 (`echo $XDG_SESSION_TYPE`).
+      placeholder: "GNOME 49 on Wayland, KDE Plasma 6.4 on Wayland, sway 1.10, WSLg, ..."
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU and driver
+      description: "`rustytsc-session --capabilities` prints what rustytsc found (GPU, decoders, compositor protocols, monitors); paste it below if you can."
+      placeholder: "AMD Radeon 780M, Mesa 25.2"
+  - type: input
+    id: monitors
+    attributes:
+      label: Monitors
+      description: How many, their resolutions and scaling, if the problem is about display.
+      placeholder: "2 x 2560x1440 at 125 %"
+  - type: input
+    id: server
+    attributes:
+      label: Remote computer
+      description: Windows edition and version (or other RDP server), and whether you go through an RD Gateway.
+      placeholder: "Windows 11 24H2 Pro, Windows Server 2022 RDS, xrdp 0.10, ..."
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: |
+        Each connection's log is in `~/.local/state/rustytsc/logs` (the newest file). For
+        more detail, run it again with `RUSTYTSC_DEBUG=window,frames` (or the topic that fits:
+        `clip`, `audio`, `rail`, `cursor`, `stats`; see Diagnostics in the README) and attach
+        that log. Remove anything private first.
+      render: text
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else
+      description: "`rustytsc-session --capabilities` output, the `.rdp` settings that matter (no passwords), screenshots."
