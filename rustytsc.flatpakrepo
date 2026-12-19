@@ -1,0 +1,6 @@
+[Flatpak Repo]
+Title=rustytsc
+Url=https://hlalumiere.github.io/rustytsc/repo/
+Homepage=https://github.com/HLalumiere/rustytsc
+Comment=rustytsc, a Wayland-native Remote Desktop (RDP) client for Linux
+GPGKey=mDMEayYHgxYJKwYBBAHaRw8BAQdABWHkfuWdVALJS+iYAMleBwrp9uce+gYOZB/klosb0Iq0RHJ1c3R5dHNjIEZsYXRwYWsgcmVwb3NpdG9yeSA8aHR0cHM6Ly9naXRodWIuY29tL0hMYWx1bWllcmUvcnVzdHl0c2M+iJAEExYKADgWIQSIWbU95uc4pjDlt3BFfmykDitWOwUCayYHgwIbAwULCQgHAgYVCgkICwIEFgIDAQIeAQIXgAAKCRBFfmykDitWO/BnAQDRgTnZoz72pgp8KTl8CRkwk+bayKeZLlC5MOml7YqLCgEAlPdMz7GLOcLJFtG29w/+/vz/7cHaU+Y1kdwajrN+ugI=
