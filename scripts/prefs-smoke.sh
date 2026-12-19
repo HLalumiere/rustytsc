@@ -23,7 +23,9 @@
 # of the 1600x1000 output. Past 4 minutes, or interrupted, it stops everything. Build
 # first: scripts/cargo.sh build -p rustytsc --bins --examples.
 if [ -z "${RT_PRIVATE_BUS:-}" ]; then
-    RT_PRIVATE_BUS=1 exec dbus-run-session -- bash "$0" "$@" 2> >(grep -v "dbus-daemon\|SpiRegistry" >&2)
+    # Left out: the bus itself, and desktop services it starts (the portal, gvfs) that
+    # complain once it closes under them, after the result.
+    RT_PRIVATE_BUS=1 exec dbus-run-session -- bash "$0" "$@" 2> >(grep -v "dbus-daemon\|SpiRegistry\|xdg-desktop-portal\|bus can't be made\|fusermount3: failed to access mountpoint\|Failed to open service channel\|^$" >&2)
 fi
 set -u
 KEEP=${1:-}
