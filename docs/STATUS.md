@@ -9,7 +9,7 @@ Main is at 0.86.0: about 86 % of the project by the 2026-12-18 count (PLAN.md, "
 On this machine:
 - **RemoteApp:** transparency for layered popups (Windows 11's Snap Layouts bar shows black).
 - **MS-RDPEMSC**, the mouse cursor channel: our own client plugin (FreeRDP has only the server side).
-- **Packages:** install the Flatpak bundle and run it on a desktop (CI builds it but can't run it); attach the packages to GitHub releases; Flathub (it needs the crates' sources in the repository, not generated in CI). Crates stay `publish = false` until a naming pass.
+- **Packages:** install the Flatpak bundle and run it on a desktop (CI builds it but can't run it); Flathub (it needs the crates' sources in the repository, not generated in CI). Crates stay `publish = false` until a naming pass.
 
 Needing a setup we don't have here:
 - Smart cards (redirection and logon), serial ports.
