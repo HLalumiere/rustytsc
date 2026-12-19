@@ -1,0 +1,193 @@
+{
+  "stamp": "2026-12-19_133422",
+  "utc_offset": "-05:00",
+  "commit": "2caebff",
+  "capabilities": [
+    [
+      "gpu",
+      true,
+      "EGL/GLES on SVGA3D; build: RELEASE;  LLVM;"
+    ],
+    [
+      "decode-cuda",
+      false,
+      "GPU (NVDEC/CUDA): no device (Operation not permitted)"
+    ],
+    [
+      "decode-vaapi",
+      false,
+      "GPU (VA-API): no device (Input/output error)"
+    ],
+    [
+      "shortcut-inhibit",
+      true,
+      "zwp_keyboard_shortcuts_inhibit_manager_v1"
+    ],
+    [
+      "pointer-lock",
+      true,
+      "pointer constraints and relative pointer"
+    ],
+    [
+      "fractional-scale",
+      true,
+      "a monitor with a fractional scale"
+    ],
+    [
+      "monitors",
+      true,
+      "2 monitor(s)"
+    ],
+    [
+      "bare-metal",
+      true,
+      "not WSL"
+    ],
+    [
+      "toplevel-icon",
+      false,
+      "the compositor lacks xdg_toplevel_icon_manager_v1"
+    ],
+    [
+      "desktop-entry",
+      true,
+      "~/.local/share/flatpak/exports/share/applications/io.github.<user>.rustytsc.desktop"
+    ],
+    [
+      "gpu-decode",
+      false,
+      "neither NVDEC nor VA-API opens"
+    ],
+    [
+      "release-build",
+      false,
+      "not built (scripts/cargo.sh build --release -p rustytsc-session)"
+    ],
+    [
+      "system-freerdp",
+      false,
+      "no --features system build (needs FreeRDP 3 from the system)"
+    ],
+    [
+      "launcher",
+      true,
+      "built"
+    ],
+    [
+      "gateway",
+      false,
+      "no gateway entered"
+    ],
+    [
+      "monitors2",
+      true,
+      "2 monitor(s) selected"
+    ],
+    [
+      "monitors3",
+      false,
+      "2 monitor(s) selected"
+    ],
+    [
+      "printers",
+      false,
+      "no CUPS printer (install cups and printer-driver-cups-pdf)"
+    ],
+    [
+      "camera",
+      false,
+      "no /dev/video device (on WSL: usbipd attach --wsl)"
+    ],
+    [
+      "usb-device",
+      false,
+      "no USB device besides input, storage, hubs and smart cards (on WSL: usbipd attach --wsl)"
+    ],
+    [
+      "not-built",
+      false,
+      "not built yet"
+    ]
+  ],
+  "monitors": [
+    "0: 2560x1440 at 0,0 (logical 2048x1152, scale 1.25) primary Virtual-1",
+    "1: 1920x1080 at 2048,0 (logical 1920x1080, scale 1.00) Virtual-2"
+  ],
+  "results": [
+    {
+      "id": "B9",
+      "area": "display",
+      "title": "HiDPI / fractional scale",
+      "session": "windowed-desktop",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 32,
+      "cpu_percent": null
+    },
+    {
+      "id": "U16",
+      "area": "launcher",
+      "title": "Several monitors in a window like the manager's",
+      "status": "fail",
+      "reason": null,
+      "note": "the pointer is tiny, and the clicks don't land where they should in the remote session",
+      "checks": [
+        {
+          "name": "log has \"before: rustytsc --import=\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"1 connection added.\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"session 1: connected\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"multi-monitor across\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "Some(0)"
+        }
+      ],
+      "seconds": 195,
+      "cpu_percent": null
+    }
+  ]
+}
