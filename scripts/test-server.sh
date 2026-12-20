@@ -7,6 +7,9 @@
 #
 #   scripts/test-server.sh                the check
 #   scripts/test-server.sh --build-only   only build the server (the live test runner uses it)
+#   scripts/test-server.sh --build-rt-server
+#                                         only build our own test server, rt-server
+#                                         (tests/testserver/rt-server.c, tests/smoke/rt-server.sh)
 #
 # The Sample server speaks TLS without NLA and draws with RemoteFX or NSCodec surface
 # bits, not the graphics pipeline: this covers the session's classic drawing path, its
@@ -41,6 +44,29 @@ if [ ! -x "$SERVER" ]; then
         -DWITH_CLANG_FORMAT=OFF -DWITH_INSTALL_CLIENT_DESKTOP_FILES=OFF > "$W/configure.log" 2>&1 \
         || { tail -30 "$W/configure.log"; fail "configuring the server"; }
     ninja -C "$BUILD" sfreerdp-server > "$W/build.log" 2>&1 || { tail -30 "$W/build.log"; fail "building the server"; }
+fi
+# rt-server: one C file against this tree's libraries and the headers of the source it was
+# configured from, into a folder of its own (the tree stays as it is: a Sample may be
+# running from it). It builds in seconds, and again whenever the source is newer.
+if [ "${1:-}" = --build-rt-server ]; then
+    RT_DIR=$HOME/.cache/rustytsc/rt-server
+    RT_SRC=$ROOT/tests/testserver/rt-server.c
+    if [ ! -x "$RT_DIR/rt-server" ] || [ "$RT_SRC" -nt "$RT_DIR/rt-server" ]; then
+        FSRC=$(sed -n 's/^CMAKE_HOME_DIRECTORY:INTERNAL=//p' "$BUILD/CMakeCache.txt")
+        [ -f "$FSRC/include/freerdp/freerdp.h" ] || FSRC=$SRC
+        [ -f "$FSRC/include/freerdp/freerdp.h" ] || fail "no FreeRDP headers (git submodule update --init)"
+        mkdir -p "$RT_DIR"
+        gcc -std=gnu11 -O1 -g -Wall -Wextra -Wno-deprecated-declarations -o "$RT_DIR/rt-server.new" "$RT_SRC" \
+            -I"$FSRC/include" -I"$FSRC/winpr/include" -I"$BUILD/include" -I"$BUILD/winpr/include" \
+            -L"$BUILD/libfreerdp" -L"$BUILD/winpr/libwinpr" -Wl,-rpath,"$BUILD/libfreerdp:$BUILD/winpr/libwinpr" \
+            -lfreerdp3 -lwinpr3 > "$W/rt-build.log" 2>&1 || { cat "$W/rt-build.log"; fail "building rt-server"; }
+        cat "$W/rt-build.log"
+        # Moved into place: a run may be using the old one.
+        mv -f "$RT_DIR/rt-server.new" "$RT_DIR/rt-server"
+    fi
+    rm -rf "$W"
+    echo "built: $RT_DIR/rt-server"
+    exit 0
 fi
 if [ "${1:-}" = --build-only ]; then
     rm -rf "$W"
