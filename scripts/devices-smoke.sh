@@ -92,7 +92,9 @@ smoke_start_sway < /dev/null || { stop; exit 2; }
 SECS=180
 RT_LIFETIME=$(( SECS + 60 ))
 [ "$KEEP" = --keep ] && RT_LIFETIME=3600
-rt_start_server --nla || { stop; exit 2; }
+# --location: the server opens the location channel on every connection (L4 and its
+# control without --location need it; the other sessions get it too).
+rt_start_server --nla --location || { stop; exit 2; }
 smoke_watchdog "$SECS"
 
 # --- Helpers -----------------------------------------------------------------------------

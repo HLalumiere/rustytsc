@@ -23,16 +23,17 @@
  * Failed: "connection N: drive OP NAME PATH: failed (open|write|read|close|list 0xSTATUS)",
  * or ": no such drive", or "connection N: drive busy" while another is under way.
  *
- * Location: once drdynvc is ready (poll), FreeRDP's location server opens the channel on
- * a thread of its own and says it is ready (Server Ready, version 2.0); each PDU the
- * client sends is logged:
+ * Location, with --location (for every connection; without it no location channel opens,
+ * so other sessions don't get one): once drdynvc is ready (poll), FreeRDP's location
+ * server opens the channel on a thread of its own and says it is ready (Server Ready,
+ * version 2.0); each PDU the client sends is logged:
  *   connection N: location: client ready (version 0xV, flags 0xF)
  *   connection N: location: position LAT LON altitude A m
  *   connection N: location: 2D delta LAT LON | 3D delta LAT LON altitude A m
  * "location" (the command) says the last position: "connection N: location: last
  * position LAT LON altitude A m", or "connection N: location: no position yet".
- * --location-no-ready (for every connection): the channel opens, but the server never
- * says it is ready, so a client sends nothing (the smoke test's control).
+ * --location-no-ready (implies --location): the channel opens, but the server never says
+ * it is ready, so a client sends nothing (the smoke test's control).
  */
 #include <stdio.h>
 #include <string.h>
@@ -57,6 +58,7 @@
 /* What a log line shows of a file read or of a name. */
 #define SHOW_MAX 200
 
+static BOOL location_on = FALSE;
 static BOOL location_no_ready = FALSE;
 
 typedef enum
@@ -502,9 +504,14 @@ static UINT on_delta3d(LocationServerContext* ctx, const RDPLOCATION_LOCATION3D_
 
 static BOOL dev_option(const char* arg)
 {
+	if (strcmp(arg, "--location") == 0)
+	{
+		location_on = TRUE;
+		return TRUE;
+	}
 	if (strcmp(arg, "--location-no-ready") == 0)
 	{
-		location_no_ready = TRUE;
+		location_on = location_no_ready = TRUE;
 		return TRUE;
 	}
 	return FALSE;
@@ -564,12 +571,13 @@ static BOOL dev_post_connect(rtPeerContext* c)
 	return TRUE;
 }
 
-/* The location channel opens once drdynvc is ready, on the location server's own thread
- * (opening waits up to a second for the channel manager: not on this one). */
+/* With --location, the location channel opens once drdynvc is ready, on the location
+ * server's own thread (opening waits up to a second for the channel manager: not on this
+ * one). */
 static BOOL dev_poll(rtPeerContext* c)
 {
 	rtDevices* d = devices_of(c);
-	if (!d || d->loc_opened)
+	if (!location_on || !d || d->loc_opened)
 		return TRUE;
 	if (!WTSVirtualChannelManagerIsChannelJoined(c->vcm, DRDYNVC_SVC_CHANNEL_NAME) ||
 	    WTSVirtualChannelManagerGetDrdynvcState(c->vcm) != DRDYNVC_STATE_READY)
