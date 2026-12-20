@@ -47,14 +47,82 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      # The target folder holds FreeRDP's CMake build too (about 10 minutes cold).
+      # The target folder holds FreeRDP's CMake build too (about 10 minutes cold), in
+      # freerdp-sys's own output: a workspace crate, so kept only with
+      # cache-workspace-crates. The smoke job reads the same cache.
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: debug
+          cache-workspace-crates: true
       - name: Build
         run: cargo build --workspace --all-targets --locked
       - name: Unit tests
         run: cargo test --workspace --locked
       - name: Clippy
         run: cargo clippy --no-deps --workspace --all-targets --locked -- -D warnings
+
+  # The smoke tests (docs/SMOKE-PLAN.md), each on a headless sway with a private bus,
+  # keyring and sound server (tests/smoke/headless-env.sh): the test server end to end,
+  # the manager's tabs and the app's preferences with fake sessions, and the live cases
+  # that need no one (livetest run --unattended).
+  smoke:
+    name: Smoke tests (headless desktop)
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+      - name: Build dependencies and the headless desktop
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends $APT_PACKAGES \
+            sway grim wl-clipboard dbus dbus-user-session gnome-keyring \
+            pipewire pipewire-pulse wireplumber openssl python3
+      - uses: dtolnay/rust-toolchain@stable
+      # The same environment as the test job's when the cache is looked up: rust-cache's
+      # key covers every CARGO* variable.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: debug
+          cache-workspace-crates: true
+          save-if: false
+      # The scripts and the runner look for the build here (else ~/.cache/rustytsc/target).
+      - name: Where the build goes
+        run: echo "CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target" >> "$GITHUB_ENV"
+      # The test server is a FreeRDP build of its own (a few minutes), kept per FreeRDP.
+      - name: FreeRDP's commit
+        id: freerdp
+        run: echo "commit=$(git rev-parse HEAD:vendor/FreeRDP)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/rustytsc/test-server
+          key: test-server-${{ runner.os }}-${{ steps.freerdp.outputs.commit }}
+      - name: Build
+        run: cargo build --workspace --all-targets --locked
+      - name: The test server, end to end
+        run: bash tests/smoke/headless-env.sh bash scripts/test-server.sh
+      - name: The manager's tabs
+        run: bash tests/smoke/headless-env.sh bash scripts/tabs-smoke.sh
+      - name: The app's preferences
+        run: bash tests/smoke/headless-env.sh bash scripts/prefs-smoke.sh
+      - name: The live cases that need no one
+        run: bash scripts/live-smoke.sh --results-dir "$RUNNER_TEMP/live"
+      - name: Logs and pictures
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-logs
+          path: |
+            local/livetest/logs
+            local/livetest/test-server.log
+            ${{ runner.temp }}/live
+            /tmp/rt-tabs/*.log
+            /tmp/rt-tabs/*.png
+            /tmp/rt-prefs/*.log
+            /tmp/rt-prefs/*.png
+          if-no-files-found: ignore
 
   audit:
     name: Dependency advisories
