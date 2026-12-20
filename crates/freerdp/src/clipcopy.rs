@@ -85,13 +85,8 @@ pub(crate) fn free_space(path: &Path) -> Option<u64> {
 /// `free` tells the space left on `dest`'s disk: the copy fails before what it still has
 /// to write (as far as sizes are known) would leave less than [`RESERVE`], checked again
 /// for each chunk.
-pub(crate) fn copy(
-    entries: &[Entry],
-    dest: &Path,
-    mut fetch: impl FnMut(u32, Ask) -> Option<Vec<u8>>,
-    mut free: impl FnMut() -> Option<u64>,
-    mut progress: impl FnMut(u64),
-) -> std::io::Result<Vec<PathBuf>> {
+pub(crate) fn copy(entries: &[Entry], dest: &Path, mut fetch: impl FnMut(u32, Ask) -> Option<Vec<u8>>, mut free: impl FnMut() -> Option<u64>,
+    mut progress: impl FnMut(u64)) -> std::io::Result<Vec<PathBuf>> {
     let failed = |what: String| std::io::Error::other(what);
     let mb = |b: u64| (b as f64 / 1e6).ceil();
     let mut room = |need: u64| match free() {

@@ -581,24 +581,41 @@ mod tests {
         let f = |s: &str| rdpfile::RdpFile::parse_str(s);
         // `Documents` stands for a folder of that name where the session starts.
         let exists = |p: &str| p == "/data" || p == "/home/me/work" || p == "Documents";
-        let map = |s: &str| drives_mapped(&f(s), exists).map(|(file, note)| (file.get_str("drivestoredirect").unwrap_or("").to_string(), note));
+        let map = |s: &str| {
+            drives_mapped(&f(s), exists).map(|(file, note)| (file.get_str("drivestoredirect").unwrap_or("").to_string(), note))
+        };
         assert_eq!(map("full address:s:h\n"), None);
-        assert_eq!(map("drivestoredirect:s:*\n").unwrap(), ("%;DynamicDrives".into(), "drives: sharing your home folder, removable media".into()));
+        let all = map("drivestoredirect:s:*\n").unwrap();
+        assert_eq!(all, ("%;DynamicDrives".into(), "drives: sharing your home folder, removable media".into()));
         // redirectdrives alone means all drives too, and is turned off for FreeRDP.
         let (file, _) = drives_mapped(&f("redirectdrives:i:1\n"), exists).unwrap();
         assert_eq!((file.get_str("drivestoredirect"), file.get_int("redirectdrives")), (Some("%;DynamicDrives"), Some(0)));
         let (list, note) = map("drivestoredirect:s:C:\\;D:;DynamicDrives;/data;/nope;work(/home/me/work);x(/gone)\n").unwrap();
         assert_eq!(list, "DynamicDrives;/data;work(/home/me/work)");
-        assert_eq!(note, "drives: sharing removable media, /data, work(/home/me/work); skipped C:\\ (a Windows drive), D: (a Windows drive), /nope (no such folder), x(/gone) (no such folder)");
+        assert_eq!(
+            note,
+            "drives: sharing removable media, /data, work(/home/me/work); skipped C:\\ (a Windows drive), D: (a Windows drive), \
+/nope (no such folder), x(/gone) (no such folder)"
+        );
         assert_eq!(map("drivestoredirect:s:C:\\\n").unwrap(), (String::new(), "drives: none shared; skipped C:\\ (a Windows drive)".into()));
         // FreeRDP shares both sides of `a(b)` when both are drives: the name must be a plain name.
-        let (list, note) = map("drivestoredirect:s:*(/data);/data(*);%(/data);DynamicDrives(/data);Documents(/data);a/b(/data);/data(/home/me/work)\n").unwrap();
+        let (list, note) =
+            map("drivestoredirect:s:*(/data);/data(*);%(/data);DynamicDrives(/data);Documents(/data);a/b(/data);/data(/home/me/work)\n").unwrap();
         assert_eq!(list, "");
-        assert_eq!(note, "drives: none shared; skipped *(/data) (not a plain name), /data(*) (not a plain name), %(/data) (not a plain name), DynamicDrives(/data) (not a plain name), Documents(/data) (not a plain name), a/b(/data) (not a plain name), /data(/home/me/work) (not a plain name)");
+        assert_eq!(
+            note,
+            "drives: none shared; skipped *(/data) (not a plain name), /data(*) (not a plain name), %(/data) (not a plain name), \
+DynamicDrives(/data) (not a plain name), Documents(/data) (not a plain name), a/b(/data) (not a plain name), \
+/data(/home/me/work) (not a plain name)"
+        );
         // Either order is written back as name(path); specials match in any case, as in FreeRDP.
         let (list, note) = map("drivestoredirect:s:/data(work);dynamicdrives;(/data);w(/data)x;w(/da(ta))\n").unwrap();
         assert_eq!(list, "work(/data);DynamicDrives");
-        assert_eq!(note, "drives: sharing work(/data), removable media; skipped (/data) (not a plain name), w(/data)x (not name(folder)), w(/da(ta)) (not name(folder))");
+        assert_eq!(
+            note,
+            "drives: sharing work(/data), removable media; skipped (/data) (not a plain name), w(/data)x (not name(folder)), \
+w(/da(ta)) (not name(folder))"
+        );
     }
 
     /// Every setting the catalog applies by FreeRDP name exists, has a type its `.rdp`

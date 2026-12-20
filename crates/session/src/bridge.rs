@@ -7,8 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use freerdp::{
     AuthReason, AuthRequest, CertificateDecision, CertificateInfo, ClipFormat, ClipboardEvent, Credentials, DisconnectReason,
-    Frame, GatewayMessage, Handler,
-    LogonError, PointerUpdate,
+    Frame, GatewayMessage, Handler, LogonError, PointerUpdate,
 };
 use smithay_client_toolkit::reexports::calloop::channel::Sender;
 
