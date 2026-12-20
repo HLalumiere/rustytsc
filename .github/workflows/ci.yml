@@ -107,6 +107,12 @@ jobs:
         run: bash tests/smoke/headless-env.sh bash scripts/tabs-smoke.sh
       - name: The app's preferences
         run: bash tests/smoke/headless-env.sh bash scripts/prefs-smoke.sh
+      - name: The session's own window
+        run: bash tests/smoke/headless-env.sh bash scripts/session-smoke.sh
+      - name: The app's dialogs, manager and questions
+        run: bash tests/smoke/headless-env.sh bash scripts/launcher-smoke.sh
+      - name: Shortcuts to the remote computer
+        run: bash tests/smoke/headless-env.sh bash scripts/shortcut-smoke.sh
       - name: The live cases that need no one
         run: bash scripts/live-smoke.sh --results-dir "$RUNNER_TEMP/live"
       - name: Logs and pictures
@@ -122,6 +128,13 @@ jobs:
             /tmp/rt-tabs/*.png
             /tmp/rt-prefs/*.log
             /tmp/rt-prefs/*.png
+            /tmp/rt-session/*.log
+            /tmp/rt-session/*.ppm
+            /tmp/rt-launcher/*.log
+            /tmp/rt-launcher/*/*.log
+            /tmp/rt-launcher/*/*.png
+            /tmp/rt-launcher/*/*.ppm
+            /tmp/rt-sway/*.log
           if-no-files-found: ignore
 
   audit:
