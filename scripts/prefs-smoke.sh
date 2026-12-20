@@ -13,7 +13,8 @@
 #   1. start = manager, minimize_to_tray: plain rustytsc opens the manager alone;
 #   2. its minimize button hides it, and its icon (the app's pixels) is in the
 #      notification area;
-#   3. clicking the icon brings the manager back, and the icon goes;
+#   3. clicking the icon brings the manager back, and the icon goes; hidden again, it
+#      comes back when the notification area goes away;
 #   4. ☰ › Preferences…, its notification-area switch off: app.toml says so, and the
 #      minimize button then leaves the manager where it was (no icon);
 #   5. files_open = tab: rustytsc FILE opens the manager with the connection in a tab;
@@ -61,10 +62,16 @@ rm -rf "$W"; mkdir -p "$W/config/rustytsc" "$W/data"
 smoke_build_helpers || exit 2
 printf 'full address:s:alpha.invalid\r\nscreen mode id:i:1\r\n' > "$W/Alpha.rdp"
 export XDG_DATA_HOME=$W/data XDG_CONFIG_HOME=$W/config
-python3 "$ROOT/tests/smoke/fake-sni-watcher.py" > "$W/watcher.log" 2>&1 &
-WATCH=$!
+# start_watcher: the stand-in notification area, its lines added to watcher.log.
+start_watcher() {
+    local ready
+    ready=$(grep -c "watcher ready" "$W/watcher.log" 2>/dev/null)
+    python3 "$ROOT/tests/smoke/fake-sni-watcher.py" >> "$W/watcher.log" 2>&1 &
+    WATCH=$!
+    for _ in $(seq 20); do [ "$(grep -c "watcher ready" "$W/watcher.log")" -gt "${ready:-0}" ] && break; sleep 0.2; done
+}
+start_watcher
 smoke_start_sway < /dev/null || { stop; exit 2; }
-for _ in $(seq 20); do grep -q "watcher ready" "$W/watcher.log" && break; sleep 0.2; done
 
 MANAGER="rustytsc - Connection Manager"
 # The manager's minimize and ☰ buttons, its menu's Preferences…, and the preferences'
@@ -87,13 +94,19 @@ windows() { smoke_windows | tr '\n' ';'; }
 run 'start = "manager"\nminimize_to_tray = true\n'
 [ "$(windows)" = "$MANAGER;" ] && pass "start = manager: plain rustytsc opens the manager alone" || fail "start = manager: windows [$(windows)]"
 click "$MIN_X" "$BAR_Y"
-NAME=$(grep -o 'org.kde.StatusNotifierItem-[0-9]*-1' "$W/watcher.log" | head -1)
+# Registered by its connection's unique name, as in the Flatpak (no well-known name).
+NAME=$(grep -o '^registered :[0-9.]*' "$W/watcher.log" | head -1 | cut -d' ' -f2)
 if [ -z "$(windows)" ] && [ -n "$NAME" ]; then pass "minimize hides the manager, its icon is in the notification area"; else fail "minimize: windows [$(windows)], icon [$NAME]"; fi
 pixmap=$(gdbus call --session --dest "$NAME" --object-path /StatusNotifierItem --method org.freedesktop.DBus.Properties.Get org.kde.StatusNotifierItem IconPixmap 2>&1)
 case "$pixmap" in "(<[(64, 64, [byte "*) pass "the icon has the app's 64x64 pixels" ;; *) fail "the icon's pixels: ${pixmap:0:80}" ;; esac
 gdbus call --session --dest "$NAME" --object-path /StatusNotifierItem --method org.kde.StatusNotifierItem.Activate 0 0 > /dev/null
 sleep 1.5
 if [ "$(windows)" = "$MANAGER;" ] && grep -q "^gone $NAME" "$W/watcher.log"; then pass "clicking the icon brings the manager back, and the icon goes"; else fail "the icon clicked: windows [$(windows)], watcher [$(tr '\n' ';' < "$W/watcher.log")]"; fi
+click "$MIN_X" "$BAR_Y"
+hidden=$(windows)
+kill "$WATCH"; sleep 1.5
+if [ -z "$hidden" ] && [ "$(windows)" = "$MANAGER;" ]; then pass "the notification area gone, the hidden manager comes back"; else fail "the notification area gone: windows hidden [$hidden], now [$(windows)]"; fi
+start_watcher
 click "$MENU_X" "$BAR_Y"; grim -s 0.5 "$W/menu.png"
 click "$PREFS_X" "$PREFS_Y"; sleep 0.5; grim -s 0.5 "$W/preferences.png"
 click "$TRAY_SWITCH_X" "$TRAY_SWITCH_Y"
