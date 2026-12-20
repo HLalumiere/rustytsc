@@ -240,6 +240,8 @@ look() {
     D=$(desk)
     if [ "$BOX" = none ] || [ -z "$D" ]; then GRID_OUT="no frame in the picture (box $BOX, desktop ${D:-?})"; return 2; fi
     read -r BX BY BW BH <<< "$BOX"
+    # A frame cut by a redraw half done: none yet.
+    if [ "$BW" -le 2 ] || [ "$BH" -le 2 ]; then GRID_OUT="no whole frame in the picture (box $BOX)"; return 2; fi
     GRID_OUT=$($GRID "$W/$CASE-$1.ppm" check $(( BX + inset )) "$BY" $(( BW - 2 * inset )) $(( BH - inset )) "${D%x*}" "${D#*x}" "$inset" 0)
 }
 # placed MODE: the frame's box sits where the desktop goes. window: the window's content
