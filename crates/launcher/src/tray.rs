@@ -129,6 +129,11 @@ impl Tray {
         self.hidden.borrow_mut().push(win.downgrade());
     }
 
+    /// Whether `win` is hidden there.
+    pub fn holds(&self, win: &gtk::Window) -> bool {
+        self.hidden.borrow().iter().any(|w| w.upgrade().as_ref() == Some(win))
+    }
+
     /// The windows hidden there, still open.
     pub fn take_hidden(&self) -> Vec<gtk::Window> {
         self.hidden.borrow_mut().drain(..).filter_map(|w| w.upgrade()).collect()

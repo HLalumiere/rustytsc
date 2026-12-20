@@ -1146,17 +1146,21 @@ impl Launcher {
     }
 
     /// Close the dialogs hidden for a session that has gone (as mstsc's process ends with
-    /// its connection). With no window, session or open error left, the app ends.
+    /// its connection), not those minimized to the notification area. With no window,
+    /// session or open error left, the app ends.
     fn tidy(&self) {
         let mut used: Vec<Weak<Dialog>> = self.sessions.borrow().values().filter_map(|r| r.dialog.clone()).collect();
         // Hidden while the manager stands in for it.
         used.extend(self.manager_from.borrow().as_ref().map(Rc::downgrade));
+        let tray = self.tray.borrow();
+        let in_tray = |d: &Rc<Dialog>| tray.as_ref().is_some_and(|t| t.holds(&d.window()));
         let gone: Vec<Rc<Dialog>> = {
             let mut v = self.dialogs.borrow_mut();
-            let (gone, keep) = v.drain(..).partition(|d| !d.window().is_visible() && !used.iter().any(|w| std::ptr::eq(w.as_ptr(), Rc::as_ptr(d))));
+            let (gone, keep) = v.drain(..).partition(|d| !d.window().is_visible() && !in_tray(d) && !used.iter().any(|w| std::ptr::eq(w.as_ptr(), Rc::as_ptr(d))));
             *v = keep;
             gone
         };
+        drop(tray);
         for d in gone {
             d.window().close();
         }
