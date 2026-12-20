@@ -83,6 +83,7 @@
 #include <freerdp/codec/color.h>
 #include <freerdp/channels/wtsvc.h>
 #include <freerdp/channels/channels.h>
+#include <freerdp/channels/drdynvc.h>
 #include <freerdp/crypto/certificate.h>
 #include <freerdp/crypto/privatekey.h>
 
@@ -418,6 +419,14 @@ static BOOL run_command(freerdp_peer* client, const char* cmd)
 	return closed;
 }
 
+/* Whether the channel manager may open drdynvc (on its first call allowed to): only once
+ * the client joined it and the connection is shown, as FreeRDP's shadow server does. Tried
+ * before the join, the opening fails for good, and no dynamic channel ever opens. */
+static BOOL dvc_may_open(rtPeerContext* c)
+{
+	return c->activated && WTSVirtualChannelManagerIsChannelJoined(c->vcm, DRDYNVC_SVC_CHANNEL_NAME);
+}
+
 static DWORD WINAPI peer_main(LPVOID arg)
 {
 	freerdp_peer* client = arg;
@@ -509,12 +518,8 @@ static DWORD WINAPI peer_main(LPVOID arg)
 			    CLOSE_WAIT_MS / 1000);
 			break;
 		}
-		/* drdynvc is started (autoOpen) only once the connection is active: started on the
-		 * first turn, before the client joined its static channel, it would fail and never
-		 * be tried again (server.c WTSVirtualChannelManagerOpen), and no dynamic channel
-		 * would ever open (as in the Sample). */
 		if (!client->CheckFileDescriptor(client) ||
-		    !WTSVirtualChannelManagerCheckFileDescriptorEx(c->vcm, c->activated))
+		    !WTSVirtualChannelManagerCheckFileDescriptorEx(c->vcm, dvc_may_open(c)))
 		{
 			hung_up = c->closing;
 			break;
