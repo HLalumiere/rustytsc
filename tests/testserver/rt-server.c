@@ -36,6 +36,9 @@
  *   logoff | disconnect | errinfo HEX | drop       for the next (or current) signed-in
  *                                                  connection; answered "control: queued
  *                                                  ...", then that connection's line
+ *   cancel                                         drops a queued command no connection
+ *                                                  took; answered "control: cancelled
+ *                                                  "COMMAND"" or "control: nothing queued"
  *   quit                                           the server exits
  * Anything else is answered "control: unknown command ...".
  * The password is never printed: only whether one reached the server.
@@ -365,7 +368,10 @@ static DWORD WINAPI peer_main(LPVOID arg)
 	    !freerdp_settings_set_uint32(s, FreeRDP_ColorDepth, 32) ||
 	    !freerdp_settings_set_bool(s, FreeRDP_SuppressOutput, TRUE) ||
 	    !freerdp_settings_set_bool(s, FreeRDP_RefreshRect, TRUE) ||
-	    !freerdp_settings_set_uint32(s, FreeRDP_MultifragMaxRequestSize, 0xFFFFFF))
+	    !freerdp_settings_set_uint32(s, FreeRDP_MultifragMaxRequestSize, 0xFFFFFF) ||
+	    /* No RDP-UDP tunnel offered (peer.c asks for one when this is on, the default):
+	     * the client would spend 3 s on each sign-in waiting for one that never opens. */
+	    !freerdp_settings_set_bool(s, FreeRDP_SupportMultitransport, FALSE))
 		goto fail;
 	client->Logon = rt_logon;
 	client->PostConnect = rt_post_connect;
@@ -472,6 +478,20 @@ static DWORD WINAPI control_main(LPVOID arg)
 			*flag = on;
 			LeaveCriticalSection(&rt.lock);
 			say("control: %s is %s", what, on_off(on));
+			continue;
+		}
+		if (strcmp(line, "cancel") == 0)
+		{
+			char was[sizeof(rt.pending)] = { 0 };
+			EnterCriticalSection(&rt.lock);
+			strncpy(was, rt.pending, sizeof(was) - 1);
+			rt.pending[0] = '\0';
+			(void)ResetEvent(rt.command);
+			LeaveCriticalSection(&rt.lock);
+			if (was[0])
+				say("control: cancelled \"%s\"", was);
+			else
+				say("control: nothing queued");
 			continue;
 		}
 		if (strcmp(line, "logoff") != 0 && strcmp(line, "disconnect") != 0 &&
