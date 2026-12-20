@@ -1,10 +1,10 @@
 # Flatpak manifest. Build it from the repository's root, after generating the Rust
 # crates' sources (flatpak-builder has no network while building):
 #
-#   python3 flatpak-cargo-generator.py Cargo.lock -o packaging/cargo-sources.json
+#   scripts/cargo-sources.py Cargo.lock packaging/cargo-sources.json
 #   flatpak-builder --user --install --force-clean build-flatpak packaging/io.github.hlalumiere.rustytsc.yml
 #
-# (flatpak-cargo-generator.py is in github.com/flatpak/flatpak-builder-tools, cargo/.)
+# (scripts/cargo-sources.py takes each crate's hash from Cargo.lock.)
 # CI does the same and keeps the bundle. FreeRDP is built from vendor/FreeRDP by
 # freerdp-sys, as for the .deb and .rpm; the few libraries it needs that the GNOME
 # runtime lacks are built first.
