@@ -67,7 +67,7 @@ Cases marked `test_server = true` (a session's setup, or a lone case) connect to
 | `scripts/classic-smoke.sh` | D9 (classic drawing at 32, 24 and 16 bpp, resizes, the planar fix), R8 (a hidden tab with video: the switch back, memory, the app answering) |
 | `scripts/devices-smoke.sh` | I1, I2, L4, and the server's half of A9 and A10 |
 | `scripts/reconnect-smoke.sh` | A24 (sound, the clipboard both ways and the home drive, before the cut and on the connection that comes back) |
-| `scripts/consent-smoke.sh` | U25 (R19: an .rtd from someone else, from the command line), A29 (the keyring unlocked through its prompt) |
+| `scripts/consent-smoke.sh` | U25 (R19: an .rtd from someone else, from the command line), A29 (on rt-server without NLA: saved only once the server says the user is signed in; the keyring unlocked through its prompt) |
 | `scripts/flatpak-smoke.sh` | R13, in CI's flatpak job: the bundle's notification-area icon registered by its unique bus name, which the Flatpak's bus proxy allows (locally: the debug build behind the same proxy rules) |
 
 R3 to R9, R13 and R15 to R18 aren't cases of the catalogue: they check fixes from the code review of 2026-12-19 ([SMOKE-PLAN.md](SMOKE-PLAN.md) lists them). Two more are cases now: R19 (an `.rtd` from someone else comes in restricted, review finding 7) is U25, and R20 (a remembered consent answer holds only for the same KDC proxy, finding 11) is A33 to A35, which the unattended run covers whole.

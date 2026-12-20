@@ -900,6 +900,12 @@ unsafe fn is_channel(e: *const sys::ChannelConnectedEventArgs, name: &[u8]) -> b
 unsafe extern "C" fn pre_connect(instance: *mut sys::freerdp) -> sys::BOOL {
     guard(0, || {
         let ctx = (*instance).context;
+        // Ended before this connect got going (the abort event is reset when it starts,
+        // and isn't set before the context is known): stop here, before any prompt. The
+        // session loop takes the failed connect for a local end.
+        if state(ctx).disconnect_requested() {
+            return 0;
+        }
         let ps = (*ctx).pubSub;
         let connected: sys::pChannelConnectedEventHandler = Some(on_channel_connected);
         let disconnected: sys::pChannelDisconnectedEventHandler = Some(on_channel_disconnected);
@@ -999,6 +1005,7 @@ unsafe extern "C" fn post_connect(instance: *mut sys::freerdp) -> sys::BOOL {
         update.EndPaint = Some(end_paint);
         update.DesktopResize = Some(desktop_resize);
         update.SetKeyboardIndicators = Some(keyboard_indicators);
+        update.SaveSessionInfo = Some(save_session_info);
         crate::pointer::register(ctx);
         crate::planar::hook_bitmaps(ctx);
         let gdi = &*(*ctx).gdi;
@@ -1009,6 +1016,11 @@ unsafe extern "C" fn post_connect(instance: *mut sys::freerdp) -> sys::BOOL {
         let mut h = state(ctx).handler();
         if let Some(u) = user {
             h.signed_in(&u);
+        }
+        // With NLA the server checked the credentials before letting us in.
+        let protocol = sys::freerdp_settings_get_uint32((*ctx).settings, sys::FreeRDP_Settings_Keys_UInt32::FreeRDP_SelectedProtocol);
+        if checked_by_nla(protocol) {
+            h.logged_on();
         }
         h.connected(gdi.width as u32, gdi.height as u32);
         1
@@ -1184,6 +1196,26 @@ unsafe extern "C" fn choose_smartcard(
             }
             _ => 0,
         }
+    })
+}
+
+/// Whether the negotiated security protocol checked the credentials before the
+/// connection: CredSSP (`PROTOCOL_HYBRID`, `PROTOCOL_HYBRID_EX`).
+fn checked_by_nla(selected_protocol: u32) -> bool {
+    const PROTOCOL_HYBRID: u32 = 0x2;
+    const PROTOCOL_HYBRID_EX: u32 = 0x8;
+    selected_protocol & (PROTOCOL_HYBRID | PROTOCOL_HYBRID_EX) != 0
+}
+
+/// Save Session Info (session thread): a logon notice says the user is signed in
+/// (`INFO_TYPE_LOGON`, `_LONG`, `_PLAIN_NOTIFY`); the auto-reconnect cookie and logon
+/// errors (`INFO_TYPE_LOGON_EXTENDED_INF`) are FreeRDP's to keep. Always returns TRUE.
+unsafe extern "C" fn save_session_info(ctx: *mut sys::rdpContext, kind: u32, _data: *const c_void) -> sys::BOOL {
+    guard(1, || {
+        if kind <= 2 {
+            state(ctx).handler().logged_on();
+        }
+        1
     })
 }
 
@@ -1432,6 +1464,13 @@ mod tests {
             assert_eq!(sys::WaitForMultipleObjects(1, &ev, 0, 0), sys::WAIT_TIMEOUT);
             sys::CloseHandle(ev);
         }
+    }
+
+    #[test]
+    fn only_credssp_counts_as_checked_credentials() {
+        // PROTOCOL_RDP, _SSL, _HYBRID, _RDSTLS, _HYBRID_EX, _RDSAAD.
+        assert!(!checked_by_nla(0) && !checked_by_nla(0x1) && !checked_by_nla(0x4) && !checked_by_nla(0x10));
+        assert!(checked_by_nla(0x2) && checked_by_nla(0x8) && checked_by_nla(0x1 | 0x8));
     }
 
     #[test]

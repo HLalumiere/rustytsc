@@ -310,10 +310,16 @@ impl Handler for Bridge {
         let _ = self.tx.send(Event::SignedIn(username.to_string()));
     }
 
-    /// Save the credentials the user asked to remember, now that they were accepted (on a
-    /// thread: the keyring may ask to be unlocked), and tell the Wayland thread to
-    /// create the window.
+    /// Tell the Wayland thread to create the window. (The credentials to remember wait
+    /// for `logged_on`: without NLA they aren't checked yet.)
     fn connected(&mut self, width: u32, height: u32) {
+        crate::launcher::status(promptproto::Status::Connected);
+        let _ = self.tx.send(Event::Connected(width, height));
+    }
+
+    /// Save the credentials the user asked to remember, now that they are known to be
+    /// good (on a thread: the keyring may ask to be unlocked).
+    fn logged_on(&mut self) {
         let to_save = std::mem::take(&mut self.keyring.to_save);
         if !to_save.is_empty() {
             std::thread::spawn(move || {
@@ -325,8 +331,6 @@ impl Handler for Bridge {
                 }
             });
         }
-        crate::launcher::status(promptproto::Status::Connected);
-        let _ = self.tx.send(Event::Connected(width, height));
     }
 
     /// Copy the damage into the shared desktop and queue one `Paint` if none is pending.
@@ -427,6 +431,11 @@ impl Handler for Bridge {
     /// Server logon notices are informational; print them.
     fn logon_error(&mut self, err: &LogonError) {
         eprintln!("server: {} / {}", prompt::clean(&err.kind_name, false), prompt::clean(&err.data_name, false));
+        // The password typed may be the wrong one: it isn't saved.
+        if logon_failed(err) && !self.keyring.to_save.is_empty() {
+            self.keyring.to_save.clear();
+            eprintln!("keyring: not saving the credentials: the server reported a logon problem");
+        }
     }
 
     /// Tell the Wayland thread, which shows it over the desktop.
@@ -443,5 +452,30 @@ impl Handler for Bridge {
     /// Forward the reason; the Wayland loop exits on it.
     fn disconnected(&mut self, reason: DisconnectReason) {
         let _ = self.tx.send(Event::Ended(reason));
+    }
+}
+
+/// Whether a server's logon notice says the credentials may be wrong: anything but a
+/// warning, or a session going on (MS-RDPBCGR 2.2.10.1.1.4.1, Logon Errors Info).
+fn logon_failed(err: &LogonError) -> bool {
+    const LOGON_MSG_SESSION_CONTINUE: u32 = 0xFFFF_FFFE;
+    const LOGON_WARNING: u32 = 3;
+    err.kind != LOGON_MSG_SESSION_CONTINUE && err.data != LOGON_WARNING
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bad_password_notice_stops_the_save() {
+        let err = |kind, data| LogonError { kind, data, kind_name: String::new(), data_name: String::new() };
+        // LOGON_FAILED_BAD_PASSWORD, LOGON_FAILED_UPDATE_PASSWORD, LOGON_FAILED_OTHER.
+        assert!(logon_failed(&err(0xFFFF_FFFF, 0)));
+        assert!(logon_failed(&err(0xFFFF_FFFF, 1)));
+        assert!(logon_failed(&err(0xFFFF_FFFA, 2)));
+        // A warning, or the session going on (its data is the session id), is no failure.
+        assert!(!logon_failed(&err(0xFFFF_FFFF, 3)));
+        assert!(!logon_failed(&err(0xFFFF_FFFE, 0)));
     }
 }

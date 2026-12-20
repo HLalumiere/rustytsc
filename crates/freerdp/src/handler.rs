@@ -353,6 +353,13 @@ pub trait Handler: Send + 'static {
         (certs.len() == 1).then_some(0)
     }
 
+    /// The credentials given are known to be good: checked by NLA (CredSSP) before
+    /// [`connected`](Self::connected), or, without NLA, the server reported the user
+    /// signed in (Save Session Info). Until then a password typed for a server without
+    /// NLA may be wrong (Windows then shows its own sign-in screen). May come more than
+    /// once.
+    fn logged_on(&mut self) {}
+
     /// Logon progress or error reported by the server.
     fn logon_error(&mut self, err: &LogonError) {
         let _ = err;
