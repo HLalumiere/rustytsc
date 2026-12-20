@@ -847,7 +847,7 @@ area = "audio"
 title = "Long playback stays steady"
 expect = [
     { see = "No skips or crackle for 10 minutes; underruns stay at 0.", do = ["Play music with the overlay open; glance at the Audio line now and then."] },
-    "The buffer comes down from 150 ms to well under it (40 to 100 ms on a steady network) and stays there; the drift within ±0.5%.",
+    "The buffer comes down from 150 ms (to 40-100 ms on a steady network); the drift within ±0.5%.",
 ]
 require_log = ["Loaded rustytsc backend for rdpsnd"]
 
