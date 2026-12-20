@@ -1,7 +1,8 @@
 /**
  * rt-server's parts (docs/SMOKE-PLAN.md): the connection's context, the log, and the
- * channel modules (rt-clip.c, rt-sound.c, rt-display.c, rt-devices.c, rt-gfx.c), each its
- * own file. Licensed as rt-server.c (Apache-2.0).
+ * channel modules (rt-clip.c, rt-sound.c, rt-display.c, rt-devices.c, rt-gfx.c, and
+ * rt-classic.c for classic drawing), each its own file. Licensed as rt-server.c
+ * (Apache-2.0).
  *
  * A module is a table of hooks rt-server.c calls in the connection's own thread, in the
  * order of modules[] (rt-server.c), each optional (NULL):
@@ -39,6 +40,7 @@ enum
 	RT_DISPLAY,
 	RT_DEVICES,
 	RT_GFX,
+	RT_CLASSIC,
 	RT_MODULES
 };
 
@@ -80,6 +82,12 @@ extern const rtModule rt_sound_module;
 extern const rtModule rt_display_module;
 extern const rtModule rt_devices_module;
 extern const rtModule rt_gfx_module;
+extern const rtModule rt_classic_module;
+
+/* rt-classic.c: whether the connection draws with classic bitmaps, and that drawing of
+ * the whole desktop (rt_draw's, when it does). */
+BOOL rt_classic_on(rtPeerContext* c);
+BOOL rt_classic_draw(rtPeerContext* c);
 
 /* One line on stdout, "rt-server: ...", whole and at once (the smoke scripts read it as it
  * grows), from any thread. Cut at 1000 characters. */
