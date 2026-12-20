@@ -17,9 +17,23 @@ use std::time::{Duration, Instant};
 /// credentials are saved by host name alone, so they hold on either.
 pub const PORT: u16 = 33890;
 
-/// The port: `RUSTYTSC_LIVE_PORT`, else [`PORT`].
+/// The port: `RUSTYTSC_LIVE_PORT`, else [`PORT`]. (A value that isn't a port stops the
+/// run before this is asked: see [`check_port`].)
 pub fn port() -> u16 {
-    std::env::var("RUSTYTSC_LIVE_PORT").ok().and_then(|p| p.trim().parse().ok()).filter(|p| *p > 0).unwrap_or(PORT)
+    port_from(std::env::var("RUSTYTSC_LIVE_PORT").ok().as_deref()).unwrap_or(PORT)
+}
+
+/// `RUSTYTSC_LIVE_PORT` unset, empty or a port. Falling back to [`PORT`] on a typo would
+/// put the run on the very port the variable was set to keep it off.
+pub fn check_port() -> Result<u16, String> {
+    port_from(std::env::var("RUSTYTSC_LIVE_PORT").ok().as_deref())
+}
+
+fn port_from(value: Option<&str>) -> Result<u16, String> {
+    match value.map(str::trim).filter(|v| !v.is_empty()) {
+        None => Ok(PORT),
+        Some(v) => v.parse::<u16>().ok().filter(|p| *p > 0).ok_or_else(|| format!("RUSTYTSC_LIVE_PORT must be a port (1 to 65535), not {v:?}")),
+    }
 }
 /// The account the cases sign in with: the server takes any.
 pub const ACCOUNT: &str = "rustytsc-test";
@@ -110,5 +124,18 @@ impl Drop for TestServer {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_port_from_its_variable() {
+        assert_eq!(super::port_from(None), Ok(super::PORT));
+        assert_eq!(super::port_from(Some(" ")), Ok(super::PORT));
+        assert_eq!(super::port_from(Some("33897")), Ok(33897));
+        for bad in ["abc", "0", "70000", "-1", "3389x"] {
+            assert!(super::port_from(Some(bad)).is_err(), "{bad}");
+        }
     }
 }

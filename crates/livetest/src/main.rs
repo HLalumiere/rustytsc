@@ -1022,13 +1022,20 @@ fn checks(case: &Case, log: &str, window: &str, exit: Option<Option<i32>>, stopp
 fn run(args: &[String]) -> Result<usize, String> {
     let opts = parse_opts(args)?;
     UNATTENDED.store(opts.unattended, std::sync::atomic::Ordering::Relaxed);
+    testserver::check_port()?;
     let mut catalogue = Catalogue::load(Path::new(CATALOGUE))?;
     catalogue.fill_test_server_logs(&testserver::TestServer::host());
     let catalogue = catalogue;
     let work = PathBuf::from(WORK);
     std::fs::create_dir_all(work.join("logs")).map_err(|e| e.to_string())?;
-    let _ = std::fs::remove_dir_all(LAUNCHER_CONFIG);
-    let _ = std::fs::remove_dir_all(CASE_CONFIGS);
+    let state = work.join("state.json");
+    // The settings folders hold what a case leaves for those after it (U2's consent for
+    // U3, A33's "don't ask again" for A34): a resumed run keeps them, as its cases done
+    // aren't run again.
+    if !(opts.resume && state.exists()) {
+        let _ = std::fs::remove_dir_all(LAUNCHER_CONFIG);
+        let _ = std::fs::remove_dir_all(CASE_CONFIGS);
+    }
     forget_directory();
 
     // Only what the chosen cases need is asked: the launcher's own cases (the dialog,
@@ -1126,7 +1133,6 @@ fn run(args: &[String]) -> Result<usize, String> {
     };
 
     // Resume: keep the verdicts of the latest unfinished run.
-    let state = work.join("state.json");
     let mut done: Vec<CaseResult> = if opts.resume { std::fs::read_to_string(&state).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default() } else { Vec::new() };
     let total = units.iter().flat_map(|u| &u.cases).filter(|c| chosen(c)).count();
     let cert = if remote { " Answer the remote computer's first certificate question with 'a' (always)." } else { "" };
@@ -1159,6 +1165,7 @@ fn run(args: &[String]) -> Result<usize, String> {
                     missing.push(("the test server".into(), e.clone()));
                 }
             }
+            missing.extend(unmet_prerequisites(case, &done));
             if !missing.is_empty() && !opts.force.contains(&case.id.to_ascii_uppercase()) {
                 let reason = missing.iter().map(|(n, why)| format!("needs {n} ({why})")).collect::<Vec<_>>().join("; ");
                 say(&format!("[{n}/{total}] {} — {} ({})\n    skipped: {reason}\n", case.id, case.title, case.area));
@@ -1219,6 +1226,19 @@ fn run(args: &[String]) -> Result<usize, String> {
         run.stamp
     ));
     Ok(count("fail"))
+}
+
+/// What `case` runs after that didn't pass (in this run, or the one resumed), as a
+/// missing need: a case after one that failed would test nothing (A35 asked again only
+/// because A33 kept no answer) or wait on what was never left for it. `--force` runs it
+/// all the same.
+fn unmet_prerequisites(case: &Case, done: &[CaseResult]) -> Vec<(String, String)> {
+    case.after
+        .iter()
+        .filter_map(|id| done.iter().find(|r| &r.id == id))
+        .filter(|r| r.status != "pass")
+        .map(|r| (format!("{} to pass first", r.id), if r.status == "fail" { "it failed".into() } else { "it was skipped".into() }))
+        .collect()
 }
 
 /// What every group needs.
@@ -1590,6 +1610,19 @@ mod tests {
         case.exit = "nonzero".into();
         assert!(!super::exit_check(&case, None).ok);
         assert_eq!(super::exit_check(&case, None).detail, "killed by a signal");
+    }
+
+    /// A case after one that didn't pass is skipped, saying which and why.
+    #[test]
+    fn a_case_after_one_that_failed_is_skipped() {
+        let text = "[[case]]\nid=\"A\"\narea=\"a\"\ntitle=\"t\"\ngroup=\"a\"\nexpect=[\"p\"]\n[[case]]\nid=\"B\"\narea=\"a\"\ntitle=\"t\"\ngroup=\"b\"\nafter=[\"A\"]\nexpect=[\"p\"]\n";
+        let c = super::cases::Catalogue::parse(text).unwrap();
+        let result = |status: &str| super::CaseResult { id: "A".into(), area: "a".into(), title: "t".into(), session: None, test_server: false, status: status.into(), reason: None, note: None, checks: Vec::new(), seconds: 0, cpu_percent: None };
+        assert!(super::unmet_prerequisites(&c.cases[1], &[result("pass")]).is_empty());
+        assert!(super::unmet_prerequisites(&c.cases[1], &[]).is_empty(), "not run yet");
+        assert_eq!(super::unmet_prerequisites(&c.cases[1], &[result("fail")]), [("A to pass first".to_string(), "it failed".to_string())]);
+        assert_eq!(super::unmet_prerequisites(&c.cases[1], &[result("skip")])[0].1, "it was skipped");
+        assert!(super::unmet_prerequisites(&c.cases[0], &[result("fail")]).is_empty(), "A runs after nothing");
     }
 
     #[test]
