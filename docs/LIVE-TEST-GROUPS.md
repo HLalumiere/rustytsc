@@ -1,9 +1,9 @@
 # Live test groups
 
-The whole live test in run order: 71 groups, one connection each. Each group lists the cases that need you, by title: the runner shows what to check in each, with the steps where they aren't obvious. The other 45 cases are **automatic**: the runner judges them from the log. The setup of each group is in [`tests/live/cases.toml`](../tests/live/cases.toml); [LIVE-TESTS.md](LIVE-TESTS.md) has the design. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
+The whole live test in run order: 77 groups, one connection each. Each group lists the cases that need you, by title: the runner shows what to check in each, with the steps where they aren't obvious. The other 51 cases are **automatic**: the runner judges them from the log. The setup of each group is in [`tests/live/cases.toml`](../tests/live/cases.toml); [LIVE-TESTS.md](LIVE-TESTS.md) has the design. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
 
 ## How a group runs
-- The runner prints `=== Group N/71: <name> ===` and connects once. The session's output goes to its log; only the certificate question and sign-in prompts show in the terminal.
+- The runner prints `=== Group N/77: <name> ===` and connects once. The session's output goes to its log; only the certificate question and sign-in prompts show in the terminal.
 - **The test panel**, at the top right of the session window, shows each case's checks, with their steps:
   1. go through them, then click **Done** (D5: **Sample CPU**);
   2. the automatic checks show: click **Pass**, **Fail**, **Skip** or **Retry**.
@@ -28,7 +28,7 @@ The whole live test in run order: 71 groups, one connection each. Each group lis
 ## 1. `windowed-desktop`: a 1600×900 window with the everyday redirections
 - Setup: a 1600×900 window, `--allow=clipboard,drives,microphone`; the file also asks for a printer and the drives `*;C:\;/tmp;/no/such/folder`, and has odd lines.
 - About 40 minutes (G5 plays 10 minutes of music).
-- Automatic: H5 (fails if UDP 3389 doesn't get through), A10, I2.
+- Automatic: H5 (fails if UDP 3389 doesn't get through), I2.
 - Needs you, in order:
   1. **A1** Basic connection
   2. **B2** Dynamic resolution follows the window
@@ -74,7 +74,6 @@ The whole live test in run order: 71 groups, one connection each. Each group lis
 
 ## 7. `untrusted-file`: untrusted file, nothing allowed
 - Setup: the file asks for every drive, a printer, the clipboard and the microphone, audio off; no `--allow`.
-- Automatic: A9.
 - Needs you, in order:
   1. **F3** Clipboard off without --allow
 
@@ -108,7 +107,7 @@ The whole live test in run order: 71 groups, one connection each. Each group lis
 ## 13. `test-server-window`: a 1600×900 window, odd lines in the file, sound by default
 - On the test server: no remote computer or account needed.
 - Setup: as `windowed-desktop`: a 1600×900 window, the same redirections and odd lines.
-- Automatic: H2, G8.
+- Automatic: H2, G8, A10.
 - Needs you, in order:
   1. **B8** Window decorations
   2. **B10** The application's icon
@@ -140,7 +139,6 @@ The whole live test in run order: 71 groups, one connection each. Each group lis
 
 ## 19. `cpu-drawing`: drawn on the CPU (shm), FreeRDP's audio backend, TCP only
 - Setup: `--renderer=shm`, `--audio-backend=freerdp`, `--tcp-only`.
-- Automatic: H8.
 - Needs you, in order:
   1. **D4** shm fallback (no GPU)
   2. **G4** FreeRDP's own audio backend
@@ -157,7 +155,7 @@ The whole live test in run order: 71 groups, one connection each. Each group lis
 ## 22. `untrusted-audio`: untrusted file, audio and microphone off
 - On the test server: no remote computer or account needed.
 - Setup: as `untrusted-file`: every redirection asked for, audio off; no `--allow`.
-- Automatic: G7, G2.
+- Automatic: G7, G2, A9.
 
 ## 23. `hostile-file`: hostile values in the file
 - On the test server: no remote computer or account needed.
@@ -256,7 +254,6 @@ The whole live test in run order: 71 groups, one connection each. Each group lis
 
 ## 43. `cameras-usb-location`: every camera and USB device, mstsc style, and a fixed location
 - Setup: a 1600×900 window, every camera and USB device (`--allow=cameras,usb`), `--location` at the Eiffel Tower. Needs a camera.
-- Automatic: L2.
 - Needs you, in order:
   1. **L1** Every camera, mstsc style
   2. **L4** A fixed location
@@ -399,3 +396,27 @@ The whole live test in run order: 71 groups, one connection each. Each group lis
 - Setup: `rustytsc --manager`, the file (`keyboardhook:i:1`) imported. Skipped where the compositor can't pass shortcuts on.
 - Needs you, in order:
   1. **U19** Shortcuts to the remote in a tab and a window like the manager's (keyboardhook 1)
+
+## 72. `tcp-only`: --tcp-only declines the UDP tunnel
+- On the test server: no remote computer or account needed.
+- Automatic. The Sample server asks for UDP; the session mustn't even try.
+
+## 73. `usb-keeps-cameras-local`: with cameras shared, USB keeps them local
+- On the test server: no remote computer or account needed.
+- Automatic. Every camera and USB device asked for and allowed; checks what stays local.
+
+## 74. `auto-reconnect-test-server`: the connection cut, the session comes back
+- On the test server: no remote computer or account needed.
+- Automatic. The runner cuts the connection 10 s in.
+
+## 75. `consent-alternate-address`: the consent question names the alternate address
+- On the test server: no remote computer or account needed.
+- Automatic; the file's alternate address is the test server; the runner answers none, then `n`.
+
+## 76. `check-alternate-address`: --check names the alternate address
+- On the test server: no remote computer or account needed.
+- Automatic. No session opens.
+
+## 77. `drive-names`: a drive's name can't be a drive itself
+- On the test server: no remote computer or account needed.
+- Automatic. `*(/tmp)`, `/tmp(*)`, `%(/tmp)`, `DynamicDrives(/tmp)` and `work(/tmp)`, drives allowed.

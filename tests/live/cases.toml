@@ -43,7 +43,7 @@
 [[session]]
 id = "windowed-desktop"
 title = "A 1600×900 window: display, input, clipboard, drives, microphone and sound"
-cases = ["A1", "H5", "B2", "B7", "B9", "D1", "E1", "E2", "E3", "E6", "E7", "F1", "F2", "F4", "F5", "F6", "A10", "I1", "I2", "G1", "D2", "D6", "D7", "D8", "G6", "G5", "A14"]
+cases = ["A1", "H5", "B2", "B7", "B9", "D1", "E1", "E2", "E3", "E6", "E7", "F1", "F2", "F4", "F5", "F6", "I1", "I2", "G1", "D2", "D6", "D7", "D8", "G6", "G5", "A14"]
 rdp = { "redirectclipboard" = "i:1", "redirectprinters" = "i:1", "audiocapturemode" = "i:1", "drivestoredirect" = "s:*;C:\\;/tmp;/no/such/folder" }
 raw = ["some future key:s:whatever", "not a setting line", "screen mode id:i:1", "screen mode id:i:1"]
 args = ["/w:1600", "/h:900", "--allow=clipboard,drives,microphone", "--debug=clip"]
@@ -51,7 +51,7 @@ args = ["/w:1600", "/h:900", "--allow=clipboard,drives,microphone", "--debug=cli
 [[session]]
 id = "test-server-window"
 title = "A 1600×900 window on the test server: decorations, icon, odd file lines, sound"
-cases = ["B8", "B10", "H2", "G8"]
+cases = ["B8", "B10", "H2", "G8", "A10"]
 rdp = { "redirectclipboard" = "i:1", "redirectprinters" = "i:1", "audiocapturemode" = "i:1", "drivestoredirect" = "s:*;C:\\;/tmp;/no/such/folder" }
 raw = ["some future key:s:whatever", "not a setting line", "screen mode id:i:1", "screen mode id:i:1"]
 args = ["/w:1600", "/h:900", "--allow=clipboard,drives,microphone"]
@@ -60,14 +60,14 @@ test_server = true
 [[session]]
 id = "untrusted-file"
 title = "Untrusted file, nothing allowed"
-cases = ["A9", "F3"]
+cases = ["F3"]
 rdp = { "drivestoredirect" = "s:*", "redirectprinters" = "i:1", "redirectclipboard" = "i:1", "audiocapturemode" = "i:1", "audiomode" = "i:2" }
 args = ["/w:1600", "/h:900"]
 
 [[session]]
 id = "untrusted-audio"
 title = "Untrusted file, nothing allowed, audio off (test server)"
-cases = ["G7", "G2"]
+cases = ["G7", "G2", "A9"]
 rdp = { "drivestoredirect" = "s:*", "redirectprinters" = "i:1", "redirectclipboard" = "i:1", "audiocapturemode" = "i:1", "audiomode" = "i:2" }
 args = ["/w:1600", "/h:900"]
 test_server = true
@@ -113,7 +113,7 @@ args = ["/w:1600", "/h:900", "--audio-latency=400", "--allow=printers", "--decod
 [[session]]
 id = "cpu-drawing"
 title = "CPU drawing (shm), FreeRDP's audio backend, TCP only"
-cases = ["H8", "D4", "G4"]
+cases = ["D4", "G4"]
 args = ["/w:1600", "/h:900", "--renderer=shm", "--audio-backend=freerdp", "--tcp-only"]
 
 [[session]]
@@ -226,29 +226,14 @@ exit = "any"
 # allowed; a panic still fails.
 allow_errors = ["[ERROR]"]
 
+# In untrusted-file, here so the group keeps its place in the run order.
 [[case]]
-id = "A9"
-area = "connection"
-title = "Untrusted file: redirections off"
-forbid_log = ["registered [    drive]"]
-auto = true
+id = "F3"
+area = "clipboard"
+title = "Clipboard off without --allow"
 expect = [
-    "The trust summary lists the redirections and says they're off.",
-    "No drive is registered.",
+    "Copying crosses nothing, either way.",
 ]
-require_log = ["Requests access to:", "redirections from this file are off", "signed in to the remote computer"]
-
-[[case]]
-id = "A10"
-area = "connection"
-title = "--allow keeps only what it names"
-forbid_log = ["registered [  printer]"]
-auto = true
-expect = [
-    "--allow named clipboard, drives and microphone.",
-    "No printer is registered.",
-]
-require_log = ["allowed from this file", "signed in to the remote computer"]
 
 [[case]]
 id = "A11"
@@ -396,6 +381,20 @@ expect = [
     "The taskbar and window switcher (WSLg: Windows' ones) show rustytsc's icon.",
     "It's a monitor with an orange badge of two arrows, not a generic icon or the Linux penguin.",
 ]
+
+# In test-server-window: the client loads its drive and printer services whatever the
+# server, so the Sample server shows what --allow kept.
+[[case]]
+id = "A10"
+area = "connection"
+title = "--allow keeps only what it names"
+forbid_log = ["Loading device service printer"]
+auto = true
+expect = [
+    "--allow named clipboard, drives and microphone.",
+    "The drives load; no printer does.",
+]
+require_log = ["allowed from this file", "Loading device service drive", "signed in to the remote computer"]
 
 # --- C. Multi-monitor (the monitors you chose) ------------------------------------------
 
@@ -651,14 +650,6 @@ expect = [
 ]
 
 [[case]]
-id = "F3"
-area = "clipboard"
-title = "Clipboard off without --allow"
-expect = [
-    "Copying crosses nothing, either way.",
-]
-
-[[case]]
 id = "F4"
 area = "clipboard"
 title = "Images both ways"
@@ -767,6 +758,20 @@ expect = [
     "No microphone backend loads: an untrusted file can't turn it on.",
 ]
 forbid_log = ["Loaded pulse backend for audin"]
+
+# In untrusted-audio, on the test server: the client loads its drive services whatever
+# the server, so "none loads" means the file's drives stayed off.
+[[case]]
+id = "A9"
+area = "connection"
+title = "Untrusted file: redirections off"
+forbid_log = ["Loading device service drive"]
+auto = true
+expect = [
+    "The trust summary lists the redirections and says they're off.",
+    "No drive loads.",
+]
+require_log = ["Requests access to:", "redirections from this file are off", "signed in to the remote computer"]
 
 [[case]]
 id = "G8"
@@ -910,17 +915,6 @@ expect = [
 require_log = ["the file's signature is invalid", "drivestoredirect"]
 forbid_log = ["signed in to the remote computer"]
 exit = "nonzero"
-
-[[case]]
-id = "H8"
-area = "files"
-title = "--tcp-only declines the UDP tunnel"
-auto = true
-expect = [
-    "It connects over TCP alone: no UDP tunnel comes up.",
-]
-require_log = ["transport: TCP only (--tcp-only)", "signed in to the remote computer"]
-forbid_log = ["transport: reliable UDP tunnel ready"]
 
 # --- Auto-reconnect (last, so the groups before keep their numbers) -----------------
 # --test-drop cuts the connection on purpose (crates/session/src/testdrop.rs).
@@ -1158,6 +1152,7 @@ after = ["A25"]
 args = ["/w:1600", "/h:900"]
 credentials = "prompt"
 auto = true
+attended = true
 expect = [
     { see = "The keyring asks to be unlocked.", do = ["Before this case, lock the keyring in another terminal:", "$ busctl --user call org.freedesktop.secrets /org/freedesktop/secrets org.freedesktop.Secret.Service Lock ao 1 /org/freedesktop/secrets/aliases/default", "Then give the keyring its password; type nothing here."] },
     "Then it signs in with the saved credentials, without asking for them.",
@@ -1170,6 +1165,7 @@ area = "connection"
 title = "--forget removes the saved credentials"
 group = "forget-credentials"
 test_server = true
+after = ["A25"]
 args = ["--forget"]
 auto = true
 expect = [
@@ -1317,7 +1313,7 @@ expect = [
 [[session]]
 id = "cameras-usb-location"
 title = "Every camera and every USB device, mstsc style, and a fixed location"
-cases = ["L1", "L2", "L4"]
+cases = ["L1", "L4"]
 rdp = { "camerastoredirect" = "s:*", "usbdevicestoredirect" = "s:*" }
 args = ["/w:1600", "/h:900", "--allow=cameras,usb", "--location=48.8584,2.2945,35"]
 
@@ -1333,18 +1329,6 @@ expect = [
 require_log = ["cameras: sharing all", "Loaded v4l HAL for ecam"]
 # The first frame of a stream can fail to decode; on WSL, so do the frames cut short.
 allow_errors = ["avcodec_send_packet failed", "MJPEG decoding failed"]
-
-[[case]]
-id = "L2"
-area = "devices"
-title = "With cameras shared, USB keeps them local"
-auto = true
-expect = [
-    "USB devices plugged in now and later are shared.",
-    "Not keyboards, mice, sound, storage, hubs, smart cards or cameras (camera channel).",
-    "Devices plugged in later that combine functions (class EF, webcams) stay local.",
-]
-require_log = ["devices plugged in later are shared too (keyboards, mice, sound, storage, hubs, smart cards, cameras and devices combining several functions stay local)"]
 
 [[case]]
 id = "L3"
@@ -1415,6 +1399,7 @@ launcher = true
 rdp = { "screen mode id" = "i:1", "desktopwidth" = "i:1600", "desktopheight" = "i:900", "redirectclipboard" = "i:1", "redirectprinters" = "i:1", "redirectsmartcards" = "i:0", "redirectwebauthn" = "i:0" }
 consent = true
 auto = true
+attended = true
 expect = [
     "\"Connect to <host>?\": the publisher can't be identified; Clipboard and Printers are off.",
     { see = "It connects with the clipboard only.", do = ["Switch Clipboard on; tick \"Don't ask me again for connections to this computer\".", "Connect."] },
@@ -1426,6 +1411,7 @@ id = "U3"
 area = "launcher"
 title = "The same computer again, asking for no more: no question"
 group = "launcher-consent-remembered"
+after = ["U2"]
 test_server = true
 requires = ["launcher"]
 launcher = true
@@ -1450,11 +1436,12 @@ launcher = true
 rdp = { "drivestoredirect" = "s:*", "usbdevicestoredirect" = "s:*", "redirectclipboard" = "i:0", "redirectprinters" = "i:0", "redirectsmartcards" = "i:0", "redirectwebauthn" = "i:0" }
 consent = true
 auto = true
+attended = true
 expect = [
     { see = "Nothing connects; no window opens.", do = ["In the consent dialog (Drives and USB devices), click Cancel."] },
     "rustytsc ends without an error dialog.",
 ]
-require_log = ["asks before connecting an untrusted file", "not connecting (the file wasn't accepted)"]
+require_log = ["asks before connecting an untrusted file", "not connecting (the user declined)"]
 forbid_log = ["signed in to the remote computer"]
 
 [[case]]
@@ -1468,6 +1455,7 @@ no_address = true
 rdp = { "full address" = "s:unreachable.invalid" }
 credentials = "none"
 auto = true
+attended = true
 expect = [
     "An error dialog says the connection failed: the DNS name wasn't found.",
     { see = "rustytsc ends.", do = ["Click OK."] },
@@ -1517,7 +1505,8 @@ expect = [
     "It draws on the CPU, opens the statistics overlay and logs it, as the file says.",
 ]
 require_log = ["signed in to the remote computer", "stats: "]
-forbid_log = ["rendering with EGL/GLES"]
+# Not EGL tried and failed: the file chose the CPU, not a machine without a GPU.
+forbid_log = ["rendering with EGL/GLES", "EGL unavailable"]
 
 [[case]]
 id = "S2"
@@ -1532,7 +1521,7 @@ expect = [
     "The renderer still applies; the debug logging doesn't.",
 ]
 require_log = ["signed in to the remote computer"]
-forbid_log = ["rendering with EGL/GLES", "stats: "]
+forbid_log = ["rendering with EGL/GLES", "EGL unavailable", "stats: "]
 
 [[case]]
 id = "U7"
@@ -1948,3 +1937,104 @@ expect = [
     { see = "They reach the remote from its own window too.", do = ["Click the remote desktop; Move to its own window.", "Then close the window and the manager."] },
 ]
 require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: connected", "tab: shortcuts asked for the remote computer"]
+
+# --- Moved to the test server, and checks it can make alone (last, so earlier groups keep
+# their numbers). The Sample server asks for UDP and takes a reconnect; the client loads
+# its drive services whatever the server.
+
+[[case]]
+id = "H8"
+area = "files"
+title = "--tcp-only declines the UDP tunnel"
+group = "tcp-only"
+test_server = true
+args = ["/w:1600", "/h:900", "--tcp-only"]
+auto = true
+expect = [
+    "It connects over TCP alone: no UDP tunnel is even tried.",
+]
+require_log = ["transport: TCP only (--tcp-only)", "signed in to the remote computer"]
+forbid_log = ["setting up a reliable UDP tunnel", "transport: reliable UDP tunnel ready"]
+
+[[case]]
+id = "L2"
+area = "devices"
+title = "With cameras shared, USB keeps them local"
+group = "usb-keeps-cameras-local"
+test_server = true
+rdp = { "camerastoredirect" = "s:*", "usbdevicestoredirect" = "s:*" }
+args = ["/w:1600", "/h:900", "--allow=cameras,usb"]
+auto = true
+expect = [
+    "USB devices plugged in now and later are shared.",
+    "Not keyboards, mice, sound, storage, hubs, smart cards or cameras (camera channel).",
+    "Devices plugged in later that combine functions (class EF, webcams) stay local.",
+]
+require_log = ["devices plugged in later are shared too (keyboards, mice, sound, storage, hubs, smart cards, cameras and devices combining several functions stay local)"]
+
+[[case]]
+id = "A30"
+area = "connection"
+title = "Auto-reconnect after the connection breaks (test server)"
+group = "auto-reconnect-test-server"
+test_server = true
+args = ["/w:1600", "/h:900", "--test-drop=tcp:10"]
+auto = true
+expect = [
+    "The runner cuts the connection 10 s in; the session reconnects by itself, with no prompt.",
+]
+require_log = ["test: cut 1 TCP socket", "reconnecting: attempt 1 of 20", "reconnected"]
+# FreeRDP logs a backtrace after "Unsupported BIO_CTRL".
+allow_errors = ["Unsupported BIO_CTRL", "winpr_log_backtrace_ex", "BIO_read returned a system error", "ERRCONNECT_CONNECT_TRANSPORT_FAILED", "ERRINFO_RPC_INITIATED_DISCONNECT"]
+
+[[case]]
+id = "A31"
+area = "connection"
+title = "The consent question names the alternate address it connects to"
+group = "consent-alternate-address"
+test_server = true
+no_address = true
+raw = ["full address:s:intranet.invalid", "alternate full address:s:{host}"]
+rdp = { "drivestoredirect" = "s:*" }
+args = ["/w:1600", "/h:900"]
+consent = true
+answers = [["Allow which?", ""], ["Connect to ", "n"]]
+auto = true
+expect = [
+    "It names the alternate address as the computer, and the full address as not used.",
+    "It asks to connect to the alternate address; the runner says no.",
+]
+require_log = ["Remote computer: 127.0.0.1:33890 (the file's alternate address)", "Full address, not used: intranet.invalid", "Connect to 127.0.0.1?"]
+forbid_log = ["signed in to the remote computer"]
+exit = "nonzero"
+
+[[case]]
+id = "A32"
+area = "connection"
+title = "--check names the alternate address it connects to"
+group = "check-alternate-address"
+test_server = true
+no_address = true
+raw = ["full address:s:intranet.invalid", "alternate full address:s:{host}"]
+args = ["--check"]
+auto = true
+expect = [
+    "The summary names the alternate address as the computer, and the full address as not used.",
+]
+require_log = ["Remote computer: 127.0.0.1:33890 (the file's alternate address)", "Full address, not used: intranet.invalid"]
+forbid_log = ["signed in to the remote computer"]
+
+[[case]]
+id = "I3"
+area = "drives"
+title = "A drive's name can't be a drive itself"
+group = "drive-names"
+test_server = true
+rdp = { "drivestoredirect" = "s:*(/tmp);/tmp(*);%(/tmp);DynamicDrives(/tmp);work(/tmp)" }
+args = ["/w:1600", "/h:900", "--allow=drives"]
+auto = true
+expect = [
+    "Only work(/tmp) is shared; the other four are skipped as not plain names.",
+]
+require_log = ["drives: sharing work(/tmp); skipped *(/tmp) (not a plain name)", "Loading device service drive [work]", "signed in to the remote computer"]
+forbid_log = ["Loading device service drive [home]", "Loading device service drive [_tmp]", "Loading device service drive [*]", "Loading device service drive [gvfs]"]
