@@ -509,8 +509,12 @@ static DWORD WINAPI peer_main(LPVOID arg)
 			    CLOSE_WAIT_MS / 1000);
 			break;
 		}
+		/* drdynvc is started (autoOpen) only once the connection is active: started on the
+		 * first turn, before the client joined its static channel, it would fail and never
+		 * be tried again (server.c WTSVirtualChannelManagerOpen), and no dynamic channel
+		 * would ever open (as in the Sample). */
 		if (!client->CheckFileDescriptor(client) ||
-		    !WTSVirtualChannelManagerCheckFileDescriptor(c->vcm))
+		    !WTSVirtualChannelManagerCheckFileDescriptorEx(c->vcm, c->activated))
 		{
 			hung_up = c->closing;
 			break;
