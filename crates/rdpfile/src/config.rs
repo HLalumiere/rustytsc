@@ -45,7 +45,7 @@ pub struct Address {
 
 impl Address {
     /// Parse `host`, `host:port`, `[v6]`, `[v6]:port`. A bare IPv6 address (several colons, no brackets) is kept whole.
-    /// `None` for blank input, a non-numeric or out-of-range port, or junk after `]`.
+    /// `None` for blank input, a non-numeric, zero or out-of-range port (FreeRDP refuses those), or junk after `]`.
     pub fn parse(s: &str, default_port: u16) -> Option<Self> {
         let s = s.trim();
         if s.is_empty() {
@@ -54,7 +54,7 @@ impl Address {
         if let Some(rest) = s.strip_prefix('[') {
             let (host, after) = rest.split_once(']')?;
             let port = match after.strip_prefix(':') {
-                Some(p) => p.parse().ok()?,
+                Some(p) => p.parse().ok().filter(|p| *p != 0)?,
                 None if after.is_empty() => default_port,
                 None => return None,
             };
@@ -64,7 +64,7 @@ impl Address {
             0 => Some(Self { host: s.to_string(), port: default_port }),
             1 => {
                 let (h, p) = s.split_once(':')?;
-                Some(Self { host: h.to_string(), port: p.parse().ok()? })
+                Some(Self { host: h.to_string(), port: p.parse().ok().filter(|p| *p != 0)? })
             }
             _ => Some(Self { host: s.to_string(), port: default_port }),
         }
@@ -162,7 +162,8 @@ pub struct RdpConfig {
     pub alternate_address: Option<Address>,
     /// Where the session connects: `alternate full address` when it is set (it wins in
     /// mstsc and FreeRDP), else `full address`. `None` when the address that wins can't
-    /// be parsed.
+    /// be parsed. A `server port` entry gives the port of all three, over one written in
+    /// the address, as FreeRDP applies it.
     pub target: Option<Address>,
     pub username: Option<String>,
     pub domain: Option<String>,
@@ -213,11 +214,6 @@ impl RdpConfig {
         let i = |k: &str, d: i64| f.get_int(k).unwrap_or(d);
         let pos = |k: &str| f.get_int(k).filter(|v| *v > 0).map(|v| v as u32);
 
-        let port = f
-            .get_int("server port")
-            .and_then(|p| u16::try_from(p).ok())
-            .unwrap_or(DEFAULT_PORT);
-
         let selected_monitors = f
             .get_str("selectedmonitors")
             .map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect())
@@ -240,9 +236,19 @@ impl RdpConfig {
             _ => None,
         };
 
-        let address = f.get_str("full address").and_then(|a| Address::parse(a, port));
+        // FreeRDP takes the address's port, then any `server port` over it (a negative one
+        // fails the whole file). One that isn't a port leaves no address we can name.
+        let server_port = f.get_int("server port").map(|p| u16::try_from(p).ok().filter(|p| *p != 0));
+        let parse = |a: &str| {
+            let a = Address::parse(a, DEFAULT_PORT)?;
+            match server_port {
+                Some(port) => Some(Address { port: port?, ..a }),
+                None => Some(a),
+            }
+        };
+        let address = f.get_str("full address").and_then(parse);
         let alternate = f.get_str("alternate full address").filter(|a| !a.is_empty());
-        let alternate_address = alternate.and_then(|a| Address::parse(a, port));
+        let alternate_address = alternate.and_then(parse);
         let target = if alternate.is_some() { alternate_address.clone() } else { address.clone() };
 
         Self {
@@ -364,6 +370,8 @@ mod tests {
         assert_eq!(p("[fe80::1]"), Some(Address { host: "fe80::1".into(), port: 3389 }));
         assert_eq!(p("fe80::1"), Some(Address { host: "fe80::1".into(), port: 3389 }));
         assert_eq!(p("srv:notaport"), None);
+        assert_eq!(p("srv:0"), None);
+        assert_eq!(p("[fe80::1]:0"), None);
         assert_eq!(p("  "), None);
     }
 
@@ -389,6 +397,25 @@ mod tests {
         assert_eq!(t("full address:s:a.example\nalternate full address:s: \n"), a("a.example", 3389));
         // An alternate address we can't read doesn't fall back to the other one.
         assert_eq!(t("full address:s:a.example\nalternate full address:s:b.example:x\n"), None);
+    }
+
+    #[test]
+    fn server_port_wins_over_the_address_port() {
+        let c = |s: &str| RdpFile::parse_str(s).config();
+        let a = |h: &str, port| Some(Address { host: h.into(), port });
+        assert_eq!(c("full address:s:a.example:3390\nserver port:i:4000\n").target, a("a.example", 4000));
+        assert_eq!(c("server port:i:4000\nfull address:s:a.example:3390\n").target, a("a.example", 4000));
+        assert_eq!(c("full address:s:a.example:3390\n").target, a("a.example", 3390));
+        let f = c("full address:s:a.example:3390\nalternate full address:s:b.example:3391\nserver port:i:4000\n");
+        assert_eq!(f.target, a("b.example", 4000));
+        assert_eq!(f.address, a("a.example", 4000));
+        // An entry FreeRDP doesn't read (not a number, or not an integer) changes nothing.
+        assert_eq!(c("full address:s:a.example:3390\nserver port:i:x\n").target, a("a.example", 3390));
+        assert_eq!(c("full address:s:a.example:3390\nserver port:s:4000\n").target, a("a.example", 3390));
+        assert_eq!(c("full address:s:a.example:3390\nserver port:i:4000\nserver port:i:x\n").target, a("a.example", 4000));
+        // One FreeRDP reads but that isn't a port: no address we could name.
+        assert_eq!(c("full address:s:a.example:3390\nserver port:i:0\n").target, None);
+        assert_eq!(c("full address:s:a.example\nserver port:i:70000\n").target, None);
     }
 
     #[test]

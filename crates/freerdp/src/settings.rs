@@ -707,11 +707,14 @@ gatewayhostname:s:gw.example\ngatewayusagemethod:i:1\ngatewayhostname:i:0\nuse m
         assert!(s.get_bool(B::FreeRDP_UseMultimon));
 
         // The alternate address wins on both sides, also for an untrusted file; an empty
-        // one counts as none.
+        // one counts as none. A `server port` FreeRDP reads replaces the address's port.
         for (text, host) in [
             ("full address:s:intranet.example\nalternate full address:s:other.example:3390\n", "other.example"),
             ("alternate full address:s:other.example:3390\nfull address:s:intranet.example\n", "other.example"),
             ("full address:s:intranet.example\nalternate full address:s:other.example\nalternate full address:s:\n", "intranet.example"),
+            ("full address:s:intranet.example:3390\nserver port:i:4000\n", "intranet.example"),
+            ("server port:i:4000\nalternate full address:s:other.example:3390\nfull address:s:intranet.example\n", "other.example"),
+            ("full address:s:intranet.example:3390\nserver port:i:4000\nserver port:i:x\nserver port:s:5000\n", "intranet.example"),
         ] {
             let file = rdpfile::RdpFile::parse_str(text);
             let shown = rdpfile::trust::assess(&file).target.unwrap();

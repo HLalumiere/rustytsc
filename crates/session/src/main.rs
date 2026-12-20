@@ -521,7 +521,9 @@ fn applied_file(file: Option<&RdpFile>, allow: Option<&[Redirection]>, set: &[St
 fn with_switches(opts: &cli::Options, file: &RdpFile) -> RdpFile {
     let mut f = file.clone();
     if let Some(v) = &opts.server {
+        // The switch gives the port too (see `build_settings`).
         f.remove("alternate full address");
+        f.remove("server port");
         f.set_str("full address", v.as_str());
     }
     if let Some(g) = &opts.gateway {
@@ -673,7 +675,7 @@ mod tests {
 
     #[test]
     fn switches_name_where_the_session_connects() {
-        let f = RdpFile::parse_str("full address:s:file.example\nalternate full address:s:alt.example\n");
+        let f = RdpFile::parse_str("full address:s:file.example\nalternate full address:s:alt.example\nserver port:i:4000\n");
         let o = cli::parse(["/v:typed.example:3390".to_string()]).unwrap();
         let out = check(&o, Some(&f));
         assert!(out.contains("Remote computer: typed.example:3390\n"), "{out}");
@@ -686,7 +688,8 @@ mod tests {
         let mut o = cli::parse(["/v:typed.example", "/g:gw.example"].map(String::from)).unwrap();
         o.server = None;
         let a = rdpfile::trust::assess(&with_switches(&o, &f));
-        assert_eq!(a.target.unwrap().host, "alt.example");
+        let t = a.target.unwrap();
+        assert_eq!((t.host.as_str(), t.port), ("alt.example", 4000));
         assert_eq!(a.gateway.as_deref(), Some("gw.example"));
     }
 }

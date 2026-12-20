@@ -15,7 +15,7 @@ const TIPS: &[(&str, &str)] = &[
     ("domain", "Only needed when the user name doesn't say which domain it belongs to.\nLeave it empty if you write DOMAIN\\name or name@domain above."),
     ("prompt for credentials", "On: you are asked for your password every time, even if one is saved.\nOff: a saved password is used without asking."),
     ("alternate full address", "Connects to this address instead of the one above, and checks the certificate against this address.\nUseful when the computer is reached through a different address, such as a port forward. Leave empty to connect directly."),
-    ("server port", "The port number to connect to, from older connection files.\nA port written in the computer's address (name:port) takes priority."),
+    ("server port", "The port number to connect to, from older connection files.\nIt replaces a port written in the computer's address (name:port)."),
     ("loadbalanceinfo", "Only for computers behind an RD Connection Broker: the routing information your administrator gives you.\nLeave empty otherwise."),
     ("administrative session", "On: you join the computer's console session, the one shown on its own screen, as administrators do for maintenance.\nOff: you get a normal remote session of your own."),
     ("connect to console", "On: join the computer's console session (the older way to write it)."),
