@@ -1,0 +1,538 @@
+# Plan: protocols other than RDP (2026-12-20, draft)
+
+What it would take for rustytsc to connect with VNC and then SPICE. Decided (the user,
+2026-12-20):
+- **It comes after 1.0.**
+- **RDP becomes the first of several protocol modules** (V1), each a crate chosen when
+  rustytsc is built.
+- **VNC is our own RFB client** (V2).
+- **One user interface for every protocol**, the one RDP has: only the protocols'
+  features differ, so an improvement to the interface reaches every protocol.
+- **SPICE comes after VNC** (S1 to S6).
+- **More than other clients offer, within strict specification compliance:** our
+  graphics and audio pipelines and the protocols' own options used to the full (see
+  "Ahead of other clients").
+
+Then the work in phases, each with its size, its tests and what it leaves out.
+
+## In short
+
+- **VNC is a good fit.** Its protocol (RFB, RFC 6143 and the community extensions) is
+  small and fully written down, and rustytsc's pieces around the protocol (the Wayland
+  windows, the GPU compositor, full screen on several monitors, tabs, the directory, the
+  keyring, the prompts) can serve it nearly unchanged. Most of the work is one new crate
+  (an RFB client in Rust) and one seam: today the session process uses the `freerdp`
+  crate's types everywhere.
+- **SPICE comes after VNC**, through spice-client-glib, for libvirt, Proxmox and oVirt
+  VMs.
+- **SSH and other terminals are not a fit.** They are text in a terminal widget, not a
+  desktop in a Wayland window: a different product.
+- **VNC is testable without Windows**, so it can have more of its checks in CI than RDP
+  has: TigerVNC's `Xvnc` runs on GitHub's runner.
+
+## Decisions
+
+All three are taken (the user, 2026-12-20); the reasoning stays for the record.
+
+1. **Is it part of the project?** rustytsc is "mstsc, with every feature that can work on
+   Linux". VNC widens that (the Remmina space). If it is part of the project, the
+   Versions table in PLAN.md gets new rows and the share done drops: with VNC weighted
+   about 16, the total becomes 116 and 86.1 counted becomes about 74 %. If it comes after
+   1.0, it gets its own table then and nothing moves now. **Decided: after 1.0** (the
+   user, 2026-12-20).
+2. **Our own RFB client, or a library?**
+   - libvncclient (LibVNCServer): GPL-2.0, so the packages would have to be GPL. No.
+   - gtk-vnc (its `gvnc` core): LGPL-2.1, fine to link dynamically, but it runs on a
+     GLib main loop and owns its decoding, so its pixels can't go to our GPU compositor
+     as operations, and its security types and errors arrive in its own terms.
+   - Rust crates (`vnc-rs`, the older `vnc`): small, few encodings, little maintenance;
+     we would end up owning them.
+   - **Decided: our own crate**, `crates/rfb`. RFB is a few thousand lines, and we want
+     its rectangles as GPU operations, its errors in our words and its parsing fuzzed (a
+     server's bytes are untrusted, as in SECURITY.md).
+3. **Which other protocols?** **Decided: VNC, then SPICE**, nothing else (see "Other
+   protocols").
+
+## Where RDP is tied in today
+
+| Layer | Where | How tied |
+|---|---|---|
+| Session process | `crates/session` (16.5k lines) | Uses `freerdp`'s types in about 20 files: `InputEvent`, `MouseButton`, `Rect`, `GfxFrame`/`GfxOp`, `ClipFormat`, `DisconnectReason`, `RailEvent`; `bridge.rs` implements `freerdp::Handler`; `main.rs` builds `freerdp::Settings` from an `.rdp` file. |
+| Protocol | `crates/freerdp`, `freerdp-sys` | All RDP. Stays as it is; it becomes one backend of two. |
+| Keys | `InputEvent::Key { scancode }` | RDP scancodes (XT set 1). VNC's plain key event needs an X keysym; QEMU's extended key event takes the same scancodes. |
+| Clipboard | `session/src/clipformat.rs` | Windows clipboard formats (CF_UNICODETEXT, "HTML Format", "Rich Text Format", CF_DIB). VNC's Extended Clipboard has text, RTF, HTML and DIB too, so the backend maps them onto the same ids. |
+| Settings | `crates/rdpfile` catalog, `crates/directory` | Every setting is an `.rdp` key; the directory's nodes hold `.rdp` keys and inherit through the catalog. |
+| Launch | `launcher/src/spawn.rs` | Writes an `.rdp` file and starts `rustytsc-session -- file.rdp`. |
+| Prompts | `crates/promptproto` | `AuthKind::Server` asks for a user and a password; certificates carry X.509 details. |
+| Tabs | `crates/hostproto` | Protocol neutral already (frames, evdev keys, cursor, clipboard, Ctrl+Alt+Del). Nothing to change. |
+| The dialog | `launcher/src/window.rs` | mstsc's pages, drawn from the catalog. Becomes every protocol's dialog (see "One user interface"). |
+| Live tests | `crates/livetest`, `tests/live/cases.toml` | Generates `.rdp` cases. |
+
+## One user interface for every protocol
+
+What RDP has today is the interface for every protocol: one dialog, one manager, one
+connection bar, the same tabs and windows, the same prompts, the same preferences. Only
+the protocols' features differ. An improvement to any of them reaches every protocol in
+the same merge, because none of that code knows which protocol it shows.
+
+**The rule:** interface code never asks which protocol a connection uses. It asks two
+things instead:
+- **The catalog:** does this setting apply to this connection's protocol?
+- **The connection's Capabilities:** can this session do this action?
+
+Only module glue (the session's backend start, the launcher's file reading) names a
+protocol. A unit test keeps it so, by failing when `launcher/src` or `session/src/app`
+names a protocol outside the glue files.
+
+**One catalog, not one per protocol.** `rdpfile::catalog` stays the single list of
+settings, and each `Setting` gains `protocols`: the protocols it applies to. Each module
+crate contributes its own rows, joined at build time.
+- **Shared settings keep their `.rdp` keys** and their one row, label, tip and default:
+  the computer, user name, the window's size, full screen, monitors and which ones, the
+  connection bar, statistics, the clipboard, keyboard capture, the window title. A change
+  to one of them (a better picker, a new tip) is a change for every protocol.
+- **Protocol settings get a prefix** (`vnc `, `spice `), as rustytsc's own keys have
+  `rustytsc `, and sit on the existing pages, in the section where they belong: VNC's
+  security types on Security, its quality and compression on Experience, view only on
+  General.
+- **Same meaning, same setting.** When two protocols have the same feature (sound
+  playback in RDP and SPICE, USB in RDP and SPICE), it is one row with both protocols, not
+  one row each.
+
+**The dialog:**
+- `rustytsc` with no arguments opens mstsc's compact dialog, as today. Typing
+  `vnc://host` or `spice://host` in "Computer" picks that protocol.
+- Show Options adds a "Protocol" row at the top of General (RDP, VNC, SPICE: those built
+  in). Changing it redraws the pages.
+- A setting that doesn't apply to the protocol is **hidden**, not greyed: greying stays
+  for "only when another setting is on", as the UI conventions say. A page with nothing
+  left for the protocol (Gateway, RemoteApp for VNC) is hidden too.
+- Tips, security signs, the advanced switch, search and undo work as they do, for every
+  row. New rows follow the UI conventions: a tip for each, a "Security:" paragraph and
+  the yellow sign where it weakens something (VNC authentication, no encryption).
+
+**The manager:** one tree; groups can hold connections of any protocol. A group's
+shared settings inherit to all of them, a protocol's settings only to that protocol's
+connections. Each connection shows its protocol as a small label beside its name, and the
+search finds it (`vnc`). New Connection opens the same dialog with RDP chosen.
+
+**Sessions:** the same windows, tabs, full screen, connection bar, statistics overlay,
+test panel and shortcuts. The bar's menu items the connection can't do are hidden, by its
+Capabilities (no RemoteApp or devices for VNC). Statistics show the same lines, each
+filled by the backend (codec, frames, bandwidth, round trip).
+
+**Prompts:** the same credential, certificate and consent dialogs, with the wording
+carried in promptproto (a password without user name for VNC authentication; "the
+server's key" instead of "certificate" for RA2).
+
+**Files:** the session reads one key-value format for every protocol (the `.rdp` syntax
+that `rdpfile` reads and writes losslessly, with `rustytsc protocol:s:vnc`). Save As
+writes `.rdp` for RDP, and `.rustytsc` (the same syntax, its own MIME type) for the others,
+so mstsc never gets a file it can't use. TigerVNC and RealVNC `.vnc`, Remmina's
+`.remmina` and virt-viewer's `.vv` are read on import; `.vv` also opens directly, since
+Proxmox hands those out.
+
+**The wiki:** the option pages stay generated from the catalog, with a "Protocols" column;
+the pages about the app (Connection Dialog, Connection Manager, Tabs and Windows) stay one
+page each, with a line where a protocol differs.
+
+## Ahead of other clients, within the specifications
+
+The aim is more than parity with TigerVNC's vncviewer, Remmina, RealVNC Viewer,
+virt-viewer and GNOME Connections: the graphics pipeline, the audio pipeline and the app
+that made rustytsc better than other RDP clients, put to work for each protocol, and the
+protocols' own options used to the full. None of it at the cost of the specifications.
+
+### Strict compliance
+
+- **The texts we follow:** for VNC, RFC 6143 for the core and the community RFB
+  specification (rfbproto) for every extension; for SPICE, the spice-protocol headers and
+  the SPICE protocol documents, through spice-client-glib, and virt-viewer's description
+  of `.vv` files. Each crate's docs name the section each piece follows, as the RDP
+  code names MS-RDP documents.
+- **Only what the server confirmed.** RFB extensions are used only after the server has
+  confirmed them, as each one defines: the extended key event after the server sends its
+  pseudo-rectangle, Fence after the server's first Fence, ContinuousUpdates after
+  EndOfContinuousUpdates, SetDesktopSize after ExtendedDesktopSize, the Extended
+  Clipboard after its capabilities. We never send a message a server hasn't agreed to.
+- **Only what is written down.** No reverse-engineered or vendor-private encodings or
+  security types (RealVNC's undocumented ones stay out); no private spice-client-glib
+  API.
+- **No guessing on bad input.** RFB messages carry no length, so an unknown message or
+  encoding can't be skipped: it ends the session with a clear message, never a guess at
+  the rest of the stream. We only ask for encodings we decode.
+- **The spec's own rules, even where others bend them:** basic cut text is Latin-1 (UTF-8
+  goes through the Extended Clipboard only); the pixel format we ask for is the one we
+  read; DesktopSize and ExtendedDesktopSize answers, including refusals, are acted on and
+  shown, not ignored.
+- **Tested against a strict peer:** `crates/rfb`'s tests include a test server of our
+  own, in Rust, that follows the specification to the letter and fails the test on any
+  violation (an unconfirmed extension, a wrong length, a message out of order), and a
+  misbehaving mode that sends malformed and truncated messages the client must refuse
+  cleanly. It runs in `cargo test`, before any real server.
+
+### VNC: what we add
+
+| Where | What | Within the spec through |
+|---|---|---|
+| Graphics | Every rectangle as a GPU operation: CopyRect a GPU copy, fills GPU fills, decoded pixels uploaded only where they changed | the encodings as defined; our side only |
+| Graphics | Tight's JPEG decoded to YUV and converted on the GPU by the shader H.264 already uses, instead of on the CPU | Tight's JPEG as defined |
+| Graphics | H.264 decoded by NVDEC or VA-API through `crates/media`, with the software fallback | Open H.264 (encoding 50), when the server offers it |
+| Graphics | Pixel-exact at 200 % and fractional scales; the server's desktop sized in device pixels; when a fixed-size desktop must be scaled, a sharp GPU filter rather than plain bilinear | ExtendedDesktopSize; scaling is our side only |
+| Pacing | Updates requested at the screen's frame rate and as frames are shown, pipelined over Fence and ContinuousUpdates on slow links; none while the window is hidden or the tab not drawn (as Suppress Output does for RDP), so the server stops encoding for nobody | FramebufferUpdateRequest, Fence, ContinuousUpdates |
+| Quality | Quality and compression chosen by the measured round trip and bandwidth, changed during the session, with the setting as a ceiling | the quality and compression level pseudo-encodings, sent again with SetEncodings |
+| Cursor | Drawn by the compositor as the real cursor, with alpha: no lag behind the mouse | Cursor and the VMware alpha cursor pseudo-encodings |
+| Input | Layout-independent keys; lock keys kept in step; relative mouse with the pointer locked on QEMU; back and forward buttons; smooth scrolling summed into whole steps so it neither drops nor doubles | QEMU extended key event and LED state, QEMU pointer motion change, extended mouse buttons (each where offered) |
+| Clipboard | HTML, RTF and images both ways, fetched only when pasted (large copies cost nothing until used), shared with the other tabs | Extended Clipboard's notify, request and provide |
+| Sound | QEMU's audio through the jitter buffer, drift correction and PipeWire output RDP uses | the QEMU audio client message, where offered |
+| Network | A dead link noticed within seconds, and the session reconnected by itself, the same picture coming back (a VNC desktop outlives its connection) | Fence as a keepalive; a new connection |
+| Insight | The statistics overlay: encodings in use, bandwidth, round trip, decode and draw times | our side only |
+
+### SPICE: what we add
+
+| Where | What | Within the spec through |
+|---|---|---|
+| Graphics | The library's invalidated rectangles uploaded to the GPU and composed there, pixel-exact at any scale, instead of a full repaint | the display channel's primary surface |
+| Graphics | Video streams decoded on the GPU (VA-API, NVDEC) by giving GStreamer's hardware decoders the first rank | the library's GStreamer decoding |
+| Graphics | Local VMs with 3D (virgl): the guest's frames imported as dmabufs, never copied (bare metal, with P7's dmabuf work) | the display channel's GL scanout, over `spice+unix` |
+| Sound | Playback and the microphone through our jitter buffer, drift correction and PipeWire, the measured device delay reported to the guest for lip sync | the playback channel's data and delay signals |
+| Input | Relative mouse with the pointer locked in server mouse mode; shortcuts captured; smooth scrolling | the inputs channel, both mouse modes |
+| Clipboard | Rich formats, and files pasted into the guest as RDP's file paste does | the agent's clipboard and file transfer |
+| Network | Auto-reconnect, and the same statistics overlay | the library's connection signals |
+
+### Several monitors, per protocol
+
+RDP's full screen on chosen monitors (one surface per monitor, each at its own scale,
+monitors added and removed during the session, the remote desktop told where each
+monitor's edges are) is the model. The same settings ("Use all my monitors", the monitor
+picker, span) serve every protocol; what each server allows decides how close we get.
+
+| Case | What the server allows | What we do | Others today |
+|---|---|---|---|
+| VNC, a server that resizes and takes a layout (TigerVNC's `Xvnc`) | ExtendedDesktopSize's SetDesktopSize with one screen per monitor | As RDP: the remote desktop gets our monitors' layout, sizes in device pixels, one full-screen surface per monitor, monitors followed when added or removed | TigerVNC's viewer: all or selected monitors. Remmina: none for VNC |
+| VNC, a fixed desktop that reports its screens (ExtendedDesktopSize without resize) | The server's own screens list, read only | **Each remote screen full screen on a local monitor**, picked in the monitor picker (remote screen 1 on my left monitor, 2 on my right), scaled where sizes differ; the pointer crosses from one to the next as the remote screens touch | Mostly the whole picture on one monitor, or stretched over all; RealVNC shows one remote screen at a time |
+| VNC, a fixed desktop that says nothing of its screens | DesktopSize only | The whole picture, on one monitor or spanned over the chosen ones, scaled as smart sizing does | The same |
+| VNC, QEMU with several heads | One VNC server per head (`head=`), each a connection of its own | **Check first** how QEMU places each head's absolute pointer in the guest. If it holds, one session with one connection per head: one full-screen surface per head on the monitor picked for it, one pointer crossing between them, the keyboard on the head the pointer is over | Separate viewer windows, one per head |
+| SPICE, a guest with the agent | Several displays (heads of one device, or one device each), and the agent's monitor layout | As RDP: the guest gets our monitors' layout, one full-screen surface per monitor (no separate windows to arrange), monitors followed; in client mouse mode each pointer event names its display, so the pointer crosses cleanly | remote-viewer: a window per display, made full screen, with a monitor mapping setting |
+| SPICE, no agent | Fixed-size displays | Each guest display on a picked local monitor, scaled where sizes differ | The same, in separate windows |
+
+The display and monitor code is the session's own and protocol-free: the backend only
+reports its screens and takes the layout (V1's `Backend` gains `screens()` beside
+`send_layout`).
+
+### Several connections at once
+
+What a second connection to the same computer gives depends on the server, and the
+dialog's tips say so in plain words:
+- **Separate sessions** (two `Xvnc` displays, two RDP sessions, two VMs): isolated
+  desktops, each with its own windows. A window can't be dragged from one to the other;
+  only the clipboard (text, pictures, files through file paste) goes between them, and
+  rustytsc's clipboard already crosses tabs.
+- **The same desktop, viewed twice** (VNC's shared flag, most Windows and macOS VNC
+  servers): both show the same screen, not two desktops.
+- **Heads of one machine** (QEMU's heads over VNC, SPICE's displays): one desktop over
+  several monitors, so windows do move between them, inside the guest. That works only
+  when the client treats the heads as one session with one pointer, as the table above
+  does, not as unrelated windows.
+
+### The app, for every protocol
+
+Everything rustytsc already does around the session comes with each protocol at no extra
+cost: tabs and windows that detach and come back, full screen on chosen monitors, the
+encrypted directory with inherited settings, the keyring, the notification area, the
+connection bar, shortcut capture, the live test runner.
+
+### "Better" is measured, not claimed
+
+Each line above that says we do better gets a measurement before the README or the wiki
+says so: `scripts/compare-vnc.sh` and `scripts/compare-spice.sh`, in the manner of the
+compare scripts we have, run the same desktop and the same scripted motion and video
+through rustytsc, TigerVNC's vncviewer, Remmina and remote-viewer, and record CPU per
+frame, input-to-picture latency (a test pattern that answers a key), bandwidth and frame
+rate. The wiki's Graphics and Performance page gets their figures, as it has RDP's
+"12 % against 47 %".
+
+## Phases
+
+Sizes are weights in the Versions table's units (the whole of RDP so far is 100).
+
+### V1. Protocol modules (weight 3, no change in behavior)
+
+RDP becomes the first protocol module, and each new protocol is another. A module is a
+crate, chosen when rustytsc is built (a cargo feature), not a library loaded at run time:
+Rust has no stable ABI, a loaded library is code the Flatpak and the packages can't vouch
+for, and there will be two or three protocols, not dozens.
+
+**What a module provides**, through `crates/remote`, a new crate with no protocol in it:
+
+| Part | What it is | RDP's today |
+|---|---|---|
+| Shared types | Input (scancode and keysym), buttons, rectangles, GPU frames and operations, pointer updates, clipboard formats and events, credentials, certificate details, the reason a session ended | in `freerdp`, which re-exports them from `remote` so its callers keep compiling |
+| A connection | `trait Backend`: send input, clipboard offer, request and answer, resize, monitor layout, frame acknowledgement, show output, statistics, disconnect; events come back on one stream | `freerdp::SessionHandle` and `Handler`, joined by `session/src/bridge.rs` |
+| Capabilities | What this connection can do: resize, several monitors, sound, rich clipboard, files, devices, RemoteApp, gateway. The bar, menus and dialog hide what it can't | implicit: everything |
+| Extensions | What only one protocol has, as that module's own event and command enums (`Event::Rdp(RdpEvent)`), handled by code in the session that only runs when the capability is there | RemoteApp (`app/rail.rs`, 2,000 lines), devices, gateway messages |
+| Settings | Its rows in the one catalog (keys, defaults, inheritance, the protocols each applies to, and the page, section, label and tip the dialog and the wiki tables are drawn from) | `rdpfile::catalog`, which already drives the dialog's pages |
+| Files and addresses | Its file format (read, write, import, export with trust checks), its URL scheme and default port | `rdpfile`, `rdpfile::trust` |
+| Prompts | Which credential and certificate questions it asks, in promptproto's terms | `AuthKind::Server`, `Gateway`, smart card and FIDO PINs |
+| Tests | Its smoke scripts and test server, its live cases | rt-server, the smoke scripts, `livetest`'s `.rdp` cases |
+
+**What stays shared, protocol-free:** the session's windows, compositor, full screen and
+monitors, connection bar, keyboard capture, cursor, clipboard conversion
+(`clipformat.rs`), keyring, sound output; the launcher, manager, tabs (`hostproto` is
+already protocol-free), directory and its encryption.
+
+**The rule for the line:** a type or call goes into `remote` only when two protocols need
+it. Until the RFB crate exists, RDP's needs are a guess at the shape, so V1 is done
+alongside V2, with the RFB crate checking each piece, not before it.
+
+**Steps, each a merge with every test passing:**
+1. `crates/remote` with the shared types; `freerdp` re-exports them.
+2. `trait Backend` and the event stream; `bridge.rs` becomes RDP's module glue.
+3. Capabilities; the bar and menus read them.
+4. RemoteApp, devices and the gateway behind RDP's extension enums.
+5. The catalog's `protocols` field (every row RDP for now), the dialog and the bar
+   hiding what doesn't apply, and the test that interface code names no protocol.
+
+**Done when** every unit test and smoke script passes unchanged, with no new outside
+dependency, and rustytsc still builds with RDP alone.
+
+### V2. The RFB crate (weight 6)
+
+`crates/rfb`: pure Rust, no Wayland, its own thread per connection, reading from any
+`Read + Write` (TCP, TLS, or an SSH child's pipes later).
+
+- **Handshake:** versions 3.3, 3.7 and 3.8; ServerInit; SetPixelFormat (always 32-bit
+  BGRA, so decoders write what the compositor takes); SetEncodings in our order of
+  preference.
+- **Security types, strongest first:**
+  - VeNCrypt (19) with X509Plain / X509Vnc / X509None: TLS through the `openssl` we
+    already use, the server's certificate through the certificate prompt and its pins.
+  - RA2 / RA2ne (5, 6; TigerVNC 1.12+): RSA-AES with the server key's fingerprint trusted
+    on first use, through the same prompt with its own wording.
+  - Apple Remote Desktop (30): for macOS Screen Sharing (user name and password).
+  - VNC authentication (2): DES over an 8-character password. Allowed, with the security
+    sign and a plain warning that the session isn't encrypted.
+  - None (1): only when the file says so, with the same warning.
+- **Encodings:** Raw, CopyRect, RRE, Hextile, ZRLE (one zlib stream), Tight (four zlib
+  streams, fills, palettes, gradient, JPEG through libavcodec's MJPEG decoder, which
+  `crates/media` already loads, or `zune-jpeg`), TightPNG. Open H.264 (50) comes in V6.
+- **Pseudo-encodings:** Cursor and the alpha cursor (VMware), DesktopSize,
+  ExtendedDesktopSize (resize and the screens list: several monitors on servers that
+  support it, such as Xvnc), LastRect, QEMU extended key event and LED state, Extended
+  Clipboard (UTF-8 text, RTF, HTML, DIB; plain Latin-1 cut text otherwise). Fence,
+  ContinuousUpdates, QEMU pointer motion change, extended mouse buttons and QEMU audio
+  come in V6.
+- **Confirmation state:** one table of what the server has confirmed, which every send of
+  an extension message checks (see "Strict compliance").
+- **Output as GPU operations on surface 0:** CopyRect is `Copy`, solid fills are `Fill`,
+  decoded rectangles are `Upload`, H.264 is `UploadYuv`; one FramebufferUpdate is one
+  `GfxFrame`. The next incremental FramebufferUpdateRequest goes out when the app
+  acknowledges the frame, the same pacing (and Suppress Output while hidden) as RDP's
+  graphics pipeline.
+- **Tests:** unit tests per message and per decoder from hand-built vectors; the strict
+  test server and its misbehaving mode (see "Strict compliance"); `cargo fuzz`
+  targets for the message reader and each decoder; recorded server streams replayed
+  through the crate, checked by framebuffer hash (`tests/rfb/*.bin`, recorded once from
+  Xvnc, x11vnc, wayvnc and QEMU).
+
+### V3. VNC sessions (weight 3)
+
+- `rustytsc-session -- file.rustytsc` (its `rustytsc protocol` key says VNC), or a
+  `vnc://host:port` address. One binary: the windows, compositor, bar, full screen, tabs, keyring and prompts are shared,
+  and FreeRDP still loads only for RDP.
+- Keys: the QEMU extended key event (scancodes, layout independent) when the server
+  offers it, else keysyms, with the usual modifier care (AltGr, dead keys).
+- The window's size and monitors, as "Several monitors, per protocol" says: our layout
+  sent through ExtendedDesktopSize where the server takes it; each remote screen on a
+  picked local monitor where it only reports them; otherwise the picture scaled as smart
+  sizing does (a fixed-size server is the usual VNC case). QEMU's heads as one session
+  come in V6, after the pointer check.
+- Prompts: a new `AuthKind::Password` (no user name) for VNC authentication; the keyring's
+  target becomes protocol, host and port.
+- View only, and shared or exclusive (the ClientInit flag), as settings.
+
+### V4. Connections: catalog, directory, app (weight 3)
+
+All of it as "One user interface for every protocol" says.
+- **Catalog:** the shared rows gain VNC in `protocols`; VNC's own rows (`vnc security`,
+  quality and compression, view only, shared, cursor, encodings), each with its tip and,
+  where it weakens security, its risk entry.
+- **Directory:** a `protocol` setting per connection (RDP by default); a group can set the
+  protocol its new connections take. The format version goes up, so an older rustytsc
+  refuses the file instead of opening a VNC connection as RDP.
+- **Files:** `.rustytsc` files; imports from TigerVNC and RealVNC `.vnc` files and from
+  Remmina's `.remmina` (RDP and VNC both: the likeliest migration); export with a
+  password as today.
+- **App:** the Protocol row, `vnc://` in "Computer", the protocol label in the manager.
+  The command line takes `rustytsc file.rustytsc`, `rustytsc file.vnc` (an import) and
+  `rustytsc vnc://host:5901`.
+
+### V5. Tests, smoke and docs (weight 1)
+
+- **Smoke in CI:** `scripts/vnc-smoke.sh` on the runner, as the RDP smoke scripts run on
+  rt-server: Xvnc with a test client that draws known patterns, checked by pixel
+  (`tests/smoke/pix.py`); each security type, resize through ExtendedDesktopSize, the
+  clipboard both ways, keys through both key events, the cursor, a server that ends the
+  session.
+- **Live cases:** new cases in `tests/live/cases.toml`, LIVE-TESTS.md and
+  LIVE-TEST-GROUPS.md, `livetest` generating `.vnc` cases, against servers CI can't run:
+  macOS Screen Sharing, RealVNC Server, TightVNC and UltraVNC on Windows,
+  gnome-remote-desktop, QEMU and Proxmox consoles.
+- **Docs:** README's first line and features, wiki pages ("VNC Connections" and the VNC
+  options pages, generated from the catalog as the RDP ones are), Roadmap, PLAN.md and
+  STATUS.md.
+
+### V6. Ahead of the others (weight 3)
+
+The rest of "VNC: what we add", each a patch merge with its smoke check and its
+comparison figures:
+- Tight's JPEG converted on the GPU; H.264 (encoding 50) on NVDEC or VA-API; the sharp
+  scaling filter.
+- Pacing over Fence and ContinuousUpdates; quality and compression following the measured
+  link.
+- Relative mouse (QEMU pointer motion change), back and forward buttons, smooth scrolling
+  summed into steps.
+- QEMU's heads as one session (one connection per head, one pointer), once a probe
+  against QEMU shows where each head's absolute pointer lands in the guest.
+- QEMU's audio through `crates/audio`.
+- The keepalive and auto-reconnect.
+- `scripts/compare-vnc.sh` and the wiki's figures.
+
+### V7. Later, each on its own
+
+- Connecting through SSH (`ssh -W host:port jump`, RFB over its pipes; passwords through
+  `SSH_ASKPASS` pointed at our prompt).
+- noVNC-style WebSocket transport, for Proxmox's console tickets.
+
+### What VNC won't have
+
+RemoteApp, drives, printers, USB, smart cards, cameras, the microphone, the RD Gateway and
+mstsc's `.rdp` features: RFB has none of them. The Capabilities value and the catalog's
+`protocols` keep those menus and settings out of VNC sessions, rather than showing them
+greyed everywhere.
+
+## SPICE, after VNC
+
+For virtual machines: QEMU/KVM under libvirt (virt-manager, GNOME Boxes), Proxmox VE and
+oVirt. It starts once VNC's V5 is done, on the modules and the interface VNC proved.
+
+**A library this time: spice-client-glib** (spice-gtk's GTK-free half, LGPL-2.1, linked
+dynamically, its notices in `scripts/notices.sh`). SPICE is several times RFB's size:
+separate channels for display, inputs, cursor, sound in and out, the guest agent, USB,
+smart cards and folder sharing; QXL drawing commands; QUIC, LZ, GLZ and LZ4 images; video
+streams through GStreamer. Writing our own isn't worth it, and spice-client-glib is what
+virt-viewer and Boxes use, so servers are tested against it. It runs its GLib main loop
+on a thread of its own, as FreeRDP runs on its own.
+
+### S1. The SPICE module (weight 4)
+
+- `crates/spice-sys` (bindings, as `freerdp-sys`) and `crates/spice`, the safe wrapper
+  implementing `Backend`, in the shape `freerdp` has.
+- The library is loaded at run time (`libloading`, as libsecret is): a build with SPICE
+  still starts where spice-client-glib isn't installed, and SPICE says what is missing.
+- **Packages:** the .deb and .rpm depend on it (Ubuntu's `libspice-client-glib-2.0-8`,
+  Fedora's `spice-glib`); the Flatpak builds spice-protocol, spice-gtk (GTK off), usbredir
+  and its codecs as modules, as it builds FreeRDP. GStreamer comes with the GNOME runtime.
+
+### S2. SPICE sessions (weight 3)
+
+- **Picture:** the display channel's primary surface is copied, rectangle by rectangle as
+  the library invalidates them, into the session's GPU surface, as RDP's classic drawing
+  is today; video streams arrive already decoded into it.
+- **Keys:** SPICE takes PC scancodes, the ones `InputEvent::Key` already has: no keysym
+  mapping, no layout mismatch.
+- **Size and monitors:** through the guest agent (spice-vdagent): the window's size and
+  each monitor become the guest's, as dynamic resolution and several monitors do for RDP,
+  one full-screen surface per monitor; without the agent, each guest display on a picked
+  local monitor, scaled as smart sizing does (see "Several monitors, per protocol").
+- **Sound** out and in through `crates/audio` (the jitter buffer, PipeWire): the same
+  "Remote audio" settings as RDP, the same rows.
+- **Clipboard** through the agent: text, images; mapped onto `clipformat.rs`'s formats.
+- **Security:** TLS with the CA from the file or the system, and the host subject the
+  `.vv` file names, through the certificate prompt; the ticket password through the
+  password prompt; Proxmox's proxy (`spiceproxy`, an HTTP CONNECT).
+
+### S3. SPICE connections (weight 2)
+
+- Its catalog rows (`spice ` prefix: TLS port, CA, host subject, proxy, video codec,
+  image compression), the shared rows gaining SPICE, risk entries for plain (non-TLS)
+  connections.
+- `spice://host:port` and `spice+unix:///path` (local libvirt) in "Computer" and on the
+  command line; `.vv` files opened directly (Proxmox's one-time tickets) and imported;
+  Remmina's SPICE entries imported.
+- An `ssh` jump (`ssh -W`), shared with VNC's V6 if that came first, for libvirt over
+  SSH as virt-manager does.
+
+### S4. SPICE redirection (weight 2)
+
+- **USB:** usbredir, under the same "USB devices" setting and picker as RDP's
+  redirection (one row, both protocols), with the same udev rule.
+- **Folders:** the WebDAV channel, under the same "Drives" setting as RDP's.
+- Smart cards only once RDP has them (M4), on the same setting.
+
+### S5. Tests, smoke and docs (weight 1)
+
+- **Unit:** the wrapper's conversions (clipboard, keys, the `.vv` reader with its trust
+  checks), from fixtures.
+- **Smoke in CI:** QEMU with `-spice` and a QXL display, no guest OS: the firmware's
+  screen gives a known picture, keys reach the firmware's menu, TLS and the ticket
+  password are checked; a second run with a tiny Linux guest with spice-vdagent, if the
+  runner's time allows (no KVM there: it is slow), for resize and the clipboard.
+- **Live cases** on a libvirt VM and a Proxmox console: sound, USB, folders, several
+  monitors, the proxy.
+- **Docs:** the wiki's protocol lines and option pages, README, Roadmap.
+
+### S6. Ahead of the others (weight 2)
+
+The rest of "SPICE: what we add": GPU video decoding through GStreamer's hardware
+decoders, relative mouse in server mode, file paste through the agent, auto-reconnect,
+`scripts/compare-spice.sh` against remote-viewer and Remmina. The dmabuf scanout for local
+3D VMs waits for bare metal, as P7 does.
+
+### What SPICE won't have
+
+RemoteApp, printers, cameras, the RD Gateway: SPICE has none of them. It does have USB,
+folders and sound, which VNC lacks: in the same rows RDP uses.
+
+## Other protocols
+
+| Protocol | For | How | Size | Recommendation |
+|---|---|---|---|---|
+| SPICE | libvirt, Proxmox and oVirt VMs | spice-client-glib (see "SPICE, after VNC") | about 14 | Yes, after VNC |
+| SSH, Telnet | Shells | A terminal widget (VTE) in the app's tabs | about 8 | No: not a remote desktop |
+| X2Go, NX | Linux desktops | Proprietary or poorly documented stacks | large | No |
+| Moonlight / Sunshine, RustDesk, Parsec | Games, remote support | Their own clients exist and are better at it | large | No |
+| Waypipe | One Wayland app over SSH | Runs outside us; nothing to draw | small | No |
+
+## Order and size
+
+After 1.0: V1 and V2 together (the RFB crate needs nothing from the session, and it is
+what checks V1's shape), then V3, V4, V5 and V6, about 19 in all, with V7 as patch
+merges after. Then SPICE: S1 to S6, about 14. V1 isn't done before 1.0: M4 and M5 still
+change the RDP code it would move.
+
+After 1.0 these get a Versions table of their own, by the same rule (the minor version is
+the share done), counting VNC and SPICE together: 33 in all.
+
+## Risks
+
+- **Keys:** keysym-only servers (x11vnc, many Windows servers) map keys through the
+  server's own layout; a mismatch types wrong characters. The extended key event avoids
+  it where offered; the docs say which servers do.
+- **Security:** plenty of VNC servers offer only VNC authentication or none. The warning
+  must be clear without nagging, and the default refuses None unless the file allows it.
+- **Scope:** VNC users will ask for Remmina's other features. The Capabilities value and
+  "What VNC won't have" are the answer, in the wiki too.
+- **One interface, three protocols:** a setting that means slightly different things per
+  protocol (the window's size: resize the remote desktop, or scale the picture) tempts a
+  row per protocol. The rule is one row, with a tip line saying how each protocol does it,
+  as "No effect here:" lines do today.
+- **Servers differ in what they offer:** most of "what we add" for VNC depends on
+  extensions only some servers have (QEMU's, TigerVNC's). Each falls back to the plain
+  protocol, the overlay shows which extensions the server confirmed, and the wiki lists
+  the common servers and what each gives.
+- **SPICE packaging:** spice-gtk in the Flatpak adds modules to build and keep current,
+  and its codecs to vet; CI's flatpak job grows. Loading it at run time keeps the .deb
+  and .rpm installable without it.
+- **Maintenance:** each protocol adds to the smoke matrix; VNC's and SPICE's runs are
+  cheap (Xvnc and QEMU need no Windows), so the cost is mostly in the live cases.
