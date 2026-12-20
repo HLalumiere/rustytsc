@@ -158,6 +158,10 @@ keys() {
 # field LINE N: field N of a wins_out line (1 OUTPUT, 2 NAME, 3 FULLSCREEN, 4 RECT,
 # 5 PID, 6 FOCUSED, 7 CON_ID).
 field() { cut -d'|' -f"$2" <<< "$1"; }
+# For wait_wins: full screen (or not) read from the FULLSCREEN field itself (FOCUSED is 0
+# or 1 too).
+FULL='^[^|]*\|[^|]*\|1\|'
+WINDOWED='^[^|]*\|[^|]*\|0\|'
 # The session's window on an output.
 win_on() { wins_out "$APP_ID" | awk -F'|' -v o="$1" -v p="$WPID" '$1 == o && $5 == p' | head -1; }
 
@@ -355,7 +359,7 @@ PY
         section C5
         m=$(mark "$W/server.log"); l=$(mark "$LOG")
         keys "$C_MAIN" 12 28
-        if wait_wins 1 "\|0\|" 10 "$APP_ID"; then
+        if wait_wins 1 "$WINDOWED" 10 "$APP_ID"; then
             pass "C5: Ctrl+Alt+Enter leaves full screen for one window"
             w=$(wins_out "$APP_ID"); read -r wx wy ww wh <<< "$(field "$w" 4)"
             con=$(field "$w" 7); out=$(field "$w" 1); ox=$(out_x "$out")
@@ -391,7 +395,7 @@ PY
             wait_wins 1 "\|127\.0\.0\.1 - Remote Desktop Connection \(monitor 1 of 2\)\|" 5 "$APP_ID" && pass "C5: Ctrl+Alt+PgUp goes back to monitor 1" \
                 || fail "C5: after Ctrl+Alt+PgUp the title is '$(field "$(wins_out "$APP_ID")" 2)'"
             keys "$con" 12 28
-            if wait_wins 2 "\|1\|" 10 "$APP_ID"; then
+            if wait_wins 2 "$FULL" 10 "$APP_ID"; then
                 pass "C5: Ctrl+Alt+Enter brings both monitors back in full screen"
                 [ -n "$(win_on HEADLESS-1)" ] && [ -n "$(win_on "$OUT2")" ] && pass "C5: one on each output" || fail "C5: the windows: $(wins_out "$APP_ID" | tr '\n' ';')"
                 sleep 1.5
@@ -653,7 +657,7 @@ if [ -n "$U16_OK" ]; then
             act "$P" fullscreen
             n=
             for _ in $(seq 75); do
-                [ "$(session_wins | grep -c '|1|')" = 2 ] && { n=2; break; }
+                [ "$(session_wins | awk -F'|' '$3 == 1' | wc -l)" = 2 ] && { n=2; break; }
                 sleep 0.2
             done
             if [ -n "$n" ] && [ -n "$(session_wins | awk -F'|' '$1 == "HEADLESS-1"')" ] && [ -n "$(session_wins | awk -F'|' -v o="$OUT2" '$1 == o')" ]; then
