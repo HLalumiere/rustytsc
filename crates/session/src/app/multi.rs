@@ -325,7 +325,7 @@ impl App {
     /// Draw extra window `i`'s damage through its own GPU renderer. A window whose
     /// renderer can't be set up stays black (and says so once).
     pub(super) fn present_extra(&mut self, i: usize, qh: &QueueHandle<Self>) {
-        let Self { extras, shared, gpu, .. } = self;
+        let Self { extras, shared, gpu, compositor, .. } = self;
         let Some(g) = gpu.as_mut() else { return };
         let Some(win) = extras.get_mut(i) else { return };
         if !win.configured || win.frame_pending || win.size.0 == 0 || win.size.1 == 0 {
@@ -359,6 +359,7 @@ impl App {
             return;
         }
         let surface = win.window.wl_surface();
+        super::mark_opaque(compositor, surface, t, Some(win.size));
         surface.frame(qh, surface.clone());
         match g.draw(t, view, out) {
             Ok(()) => win.frame_pending = true,

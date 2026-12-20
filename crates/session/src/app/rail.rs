@@ -1178,7 +1178,7 @@ impl App {
 
     /// Draw every shown window that changed and isn't waiting for a frame callback.
     pub(super) fn rail_present(&mut self, qh: &QueueHandle<Self>) {
-        let Self { rail, gpu, user, host, .. } = self;
+        let Self { rail, gpu, user, host, compositor, .. } = self;
         let (Some(rail), Some(g)) = (rail.as_mut(), gpu.as_mut()) else { return };
         let scale = rail.scale();
         // Title-bar label of who is signed in where, as on the connection bar.
@@ -1288,6 +1288,10 @@ impl App {
             }
             let surface = l.surface().clone();
             let Some(t) = l.gl.as_mut() else { continue };
+            // A toplevel without alpha draws opaque all over (menus are keyed: not).
+            let opaque = matches!(l.role, Role::Toplevel(_)) && (blank || !g.window_alpha(u64::from(*id)));
+            let logical = if l.viewport.is_some() { to_local(out, scale) } else { out };
+            super::mark_opaque(compositor, &surface, t, opaque.then_some(logical));
             surface.frame(qh, surface.clone());
             // While the compositor resizes it, and until the server has the new size, the
             // remote picture is shown unscaled against the edges not dragged.

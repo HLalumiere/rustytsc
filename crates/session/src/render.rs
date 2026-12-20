@@ -235,6 +235,8 @@ pub struct Target {
     keyed: bool,
     /// Remote pixels per logical pixel (see [`Target::set_scale`]).
     scale: f64,
+    /// The opaque region last given its surface (see [`Target::set_opaque`]).
+    opaque: Option<(u32, u32)>,
 }
 
 impl Gpu {
@@ -366,6 +368,7 @@ impl Gpu {
             labelled: false,
             keyed: false,
             scale: 1.0,
+            opaque: None,
         })
     }
 
@@ -547,6 +550,11 @@ impl Gpu {
         self.window_texture(window).is_some()
     }
 
+    /// Whether RemoteApp window `window`'s picture has alpha (else it draws opaque).
+    pub fn window_alpha(&self, window: u64) -> bool {
+        self.window_texture(window).is_some_and(|(.., alpha)| alpha)
+    }
+
     fn draw_from(&mut self, target: &mut Target, window: Option<u64>, src: Rect, out: (u32, u32), unscaled: Option<(bool, bool)>) -> Result<(), String> {
         let (texture, (dw, dh), alpha) = match window {
             Some(w) => match self.window_texture(w) {
@@ -666,6 +674,16 @@ impl Target {
     /// The EGL surface size the last frame was drawn at.
     pub fn output_size(&self) -> (u32, u32) {
         self.out
+    }
+
+    /// The size (logical pixels) its surface was last said to be opaque over, if any.
+    pub fn opaque(&self) -> Option<(u32, u32)> {
+        self.opaque
+    }
+
+    /// Note the opaque region given its surface (see [`opaque`](Self::opaque)).
+    pub fn set_opaque(&mut self, size: Option<(u32, u32)>) {
+        self.opaque = size;
     }
 }
 

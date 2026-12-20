@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay_client_toolkit::reexports::calloop::LoopHandle;
 use smithay_client_toolkit::{
-    compositor::{CompositorHandler, CompositorState},
+    compositor::{CompositorHandler, CompositorState, Region},
     delegate_compositor, delegate_keyboard, delegate_output, delegate_pointer, delegate_registry,
     delegate_seat, delegate_shm, delegate_simple, delegate_subcompositor, delegate_xdg_shell, delegate_xdg_window,
     subcompositor::SubcompositorState,
@@ -802,7 +802,7 @@ impl App {
 
     /// Draw the main window: its damage, scaled from its view to its size.
     fn present_main(&mut self, qh: &QueueHandle<Self>) {
-        let Self { win, pool, shared, gpu, loop_handle, .. } = self;
+        let Self { win, pool, shared, gpu, loop_handle, compositor, .. } = self;
         let Some(win) = win.as_mut() else { return };
         if !win.configured || win.frame_pending {
             return;
@@ -847,6 +847,8 @@ impl App {
                     return;
                 }
                 let surface = win.window.wl_surface();
+                // The desktop is drawn opaque over the whole surface.
+                mark_opaque(compositor, surface, t, Some(win.size));
                 surface.frame(qh, surface.clone());
                 let started = Instant::now();
                 let drawn = g.draw(t, win.view.unwrap_or(full), out);
@@ -1730,6 +1732,25 @@ fn size_win(win: &mut Win, dw: u32, dh: u32, max: Option<(u32, u32)>) {
         }
         None => win.size = (dw, dh),
     }
+}
+
+/// Tell the compositor `surface` is opaque over `size` logical pixels from its corner
+/// (`None`: not known to be), if that changed since `target` last did. It then needn't
+/// blend it over what is below, nor draw that. (The EGL surface has alpha, for RemoteApp
+/// windows that need it.) Applies with the next commit: the swap.
+pub(crate) fn mark_opaque(compositor: &CompositorState, surface: &wl_surface::WlSurface, target: &mut Target, size: Option<(u32, u32)>) {
+    if target.opaque() == size {
+        return;
+    }
+    match size {
+        Some((w, h)) => {
+            let Ok(region) = Region::new(compositor) else { return };
+            region.add(0, 0, w as i32, h as i32);
+            surface.set_opaque_region(Some(region.wl_region()));
+        }
+        None => surface.set_opaque_region(None),
+    }
+    target.set_opaque(size);
 }
 
 /// Logical pixels per desktop pixel in a window `width` logical pixels wide that shows
