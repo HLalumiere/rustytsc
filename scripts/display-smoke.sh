@@ -179,10 +179,12 @@ named() {
     CONN=$(srv | grep -aoE '^rt-server: connection [0-9]+: from ' | tail -1 | grep -oE '[0-9]+')
     [ -n "$CONN" ] || { fail "$CASE: no connection at the server"; return 1; }
 }
-# settled: the channels open and a layout answered (the first, the client's own size).
+# settled: Display Control open, and the client's first layout answered, if it sends one
+# (3 s): it needn't when the desktop it connected with is already its size (a tab, at
+# times). A layout it needed and didn't send shows in the pictures: the desktop isn't its size.
 settled() {
     srv_wait "^display control: opened, capabilities sent$" 10 || { fail "$CASE: Display Control didn't open"; return 1; }
-    srv_wait "^(resized to|already) [0-9]+x[0-9]+$" 10 || { fail "$CASE: no layout answered: $(mine | tail -3 | tr '\n' ';')"; return 1; }
+    srv_wait "^(resized to|already) [0-9]+x[0-9]+$" 3
     sleep 1
 }
 # end_session: its windows closed as their close button does; it ends (10 s), the server
