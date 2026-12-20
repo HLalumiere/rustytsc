@@ -331,13 +331,19 @@ impl App {
             (Remote::Dib(_) | Remote::Files(_), Some(d), Some(tx)) => {
                 let tx = tx.clone();
                 std::thread::spawn(move || {
-                    let data = match remote {
+                    // An answer always goes back, None if the conversion panicked: the
+                    // fetch would otherwise wait for it forever.
+                    let data = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match remote {
                         Remote::Files(_) => files.and_then(|f| {
                             let mut notice = crate::notify::Paste::default();
                             f.uris_from_server(&d, &mut |c| notice.update(c))
                         }),
                         _ => remote.to_local(&d),
-                    };
+                    }))
+                    .unwrap_or_else(|_| {
+                        eprintln!("clipboard: converting the remote data failed");
+                        None
+                    });
                     let _ = tx.send(Event::Clip(ClipEvent::Converted { kind, request, data }));
                 });
             }

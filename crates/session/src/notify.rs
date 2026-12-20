@@ -164,7 +164,8 @@ pub fn progress_text(files: usize, first: &str, done: u64, bytes: u64) -> (Strin
     if bytes == 0 {
         return (summary, format!("{what}: {} copied", mb(done)), None);
     }
-    let percent = (done.min(bytes) * 100 / bytes) as i32;
+    // In u128: the sizes are the server's, any u64.
+    let percent = (u128::from(done.min(bytes)) * 100 / u128::from(bytes)) as i32;
     (summary, format!("{what}: {} of {} ({percent}%)", mb(done), mb(bytes)), Some(percent))
 }
 
@@ -190,6 +191,9 @@ mod tests {
         let (_, b, p) = progress_text(3, "dir", 20_000_000_000, 40_000_000_000);
         assert_eq!(b, "3 files, starting with dir: 20.0 GB of 40.0 GB (50%)");
         assert_eq!(p, Some(50));
+        // The server's sizes can be anything: no overflow.
+        let (_, _, p) = progress_text(1, "a", u64::MAX / 2, u64::MAX);
+        assert_eq!(p, Some(49));
         let (_, b, p) = progress_text(2, "a", 5_000_000, 0);
         assert_eq!((b.as_str(), p), ("2 files, starting with a: 5 MB copied", None));
     }

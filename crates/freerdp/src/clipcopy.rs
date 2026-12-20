@@ -187,19 +187,25 @@ impl Drop for Folder {
 }
 
 /// A new folder for one paste under `root`, named by the time (unique within it), with
-/// its lock file locked.
+/// its lock file locked. It is made under a hidden name and shows under its own only once
+/// locked: another session's [`clean`] never sees it unlocked.
 pub(crate) fn new_folder(root: &Path) -> std::io::Result<Folder> {
     std::fs::create_dir_all(root)?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     for n in 0..1000u32 {
-        let path = root.join(format!("{}-{}-{n}", now.as_secs(), now.subsec_nanos()));
-        match std::fs::create_dir(&path) {
+        let name = format!("{}-{}-{n}", now.as_secs(), now.subsec_nanos());
+        let (making, path) = (root.join(format!(".{name}")), root.join(&name));
+        if path.exists() {
+            continue;
+        }
+        match std::fs::create_dir(&making) {
             Ok(()) => {
-                let owner = std::fs::File::create(path.join(OWNER)).and_then(|f| if try_lock(&f) { Ok(f) } else { Err(std::io::Error::last_os_error()) });
-                return match owner {
+                let owner = std::fs::File::create(making.join(OWNER)).and_then(|f| if try_lock(&f) { Ok(f) } else { Err(std::io::Error::last_os_error()) });
+                let ready = owner.and_then(|f| std::fs::rename(&making, &path).map(|()| f));
+                return match ready {
                     Ok(f) => Ok(Folder { path, _owner: f }),
                     Err(e) => {
-                        let _ = std::fs::remove_dir_all(&path);
+                        let _ = std::fs::remove_dir_all(&making);
                         Err(e)
                     }
                 };
@@ -224,13 +230,21 @@ fn try_lock(f: &std::fs::File) -> bool {
 }
 
 /// Remove the pastes under `root` no session holds: their lock file unlocked, or none
-/// and older than `age` (one being made).
+/// and older than `age`; and folders still being made (hidden names) only once older
+/// than `age` (a session that died making one).
 pub(crate) fn clean(root: &Path, age: Duration) {
     let Ok(dirs) = std::fs::read_dir(root) else { return };
     for d in dirs.flatten() {
+        let old = || d.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|e| e >= age);
+        if d.file_name().as_encoded_bytes().starts_with(b".") {
+            if old() {
+                let _ = std::fs::remove_dir_all(d.path());
+            }
+            continue;
+        }
         let gone = match std::fs::File::open(d.path().join(OWNER)) {
             Ok(f) => try_lock(&f),
-            Err(_) => d.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|e| e >= age),
+            Err(_) => old(),
         };
         if gone {
             let _ = std::fs::remove_dir_all(d.path());
@@ -374,11 +388,18 @@ mod tests {
         // One being made (no lock file yet), and one so old it can't be.
         let making = root.join("making");
         std::fs::create_dir_all(&making).unwrap();
+        // One another session is making under its hidden name, not locked yet: a lock
+        // file there that anyone could lock doesn't make it gone.
+        let hidden = root.join(".1-2-0");
+        std::fs::create_dir_all(&hidden).unwrap();
+        std::fs::write(hidden.join(OWNER), b"").unwrap();
         clean(&root, Duration::from_secs(3600));
-        assert!(a.path.exists() && b.path.exists() && making.exists());
+        assert!(a.path.exists() && b.path.exists() && making.exists() && hidden.exists());
         assert!(!gone.exists());
+        // Ours are made under hidden names and shown once locked.
+        assert!(!a.path.file_name().unwrap().to_string_lossy().starts_with('.'));
         clean(&root, Duration::ZERO);
-        assert!(a.path.exists() && b.path.exists() && !making.exists());
+        assert!(a.path.exists() && b.path.exists() && !making.exists() && !hidden.exists());
         let path = a.path.clone();
         drop(a);
         assert!(!path.exists());

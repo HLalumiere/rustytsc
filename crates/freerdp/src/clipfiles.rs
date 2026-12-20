@@ -235,14 +235,15 @@ impl ClipFiles {
                 return None;
             }
         };
-        let known: u64 = entries.iter().filter_map(|e| e.size).sum();
+        // Sizes are the server's: any u64, so the sum saturates.
+        let known: u64 = entries.iter().filter_map(|e| e.size).fold(0, u64::saturating_add);
         let files = entries.iter().filter(|e| !e.dir).count();
         let first = entries[0].parts.join("/");
         eprintln!("clipboard: copying {files} file(s), {:.1} MB, from the remote computer to paste them (no FUSE mount here)", known as f64 / 1e6);
         progress(Copying::Started { files, bytes: known, first });
         let started = Instant::now();
         let current = || self.0.lists.load(Ordering::Acquire) == list_now;
-        let fetch = |i, ask| if current() { self.ask(i, ask) } else { None };
+        let fetch = |i, ask| if current() { self.ask(i, ask, list_now) } else { None };
         let free = || clipcopy::free_space(&dest.path);
         match clipcopy::copy(&entries, &dest.path, fetch, free, |done| progress(Copying::Progress { done })) {
             Ok(top) => {
@@ -264,11 +265,18 @@ impl ClipFiles {
         }
     }
 
-    /// Ask the server for part of entry `index` of its file list, and wait for it.
-    fn ask(&self, index: u32, ask: Ask) -> Option<Vec<u8>> {
+    /// Ask the server for part of entry `index` of its file list (the format list
+    /// `list_now` counted), and wait for it. None at once if the list moved on or the
+    /// channel went: registered first, then checked, so a `detach` in between either is
+    /// seen here or drops the request with the rest.
+    fn ask(&self, index: u32, ask: Ask, list_now: u64) -> Option<Vec<u8>> {
         let id = NEXT_STREAM.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = sync_channel(1);
         pending(|p| p.insert(id, tx));
+        if self.0.lists.load(Ordering::Acquire) != list_now {
+            pending(|p| p.remove(&id));
+            return None;
+        }
         let (flags, at, len) = match ask {
             Ask::Size => (sys::FILECONTENTS_SIZE, 0, 8),
             Ask::Range { at, len } => (sys::FILECONTENTS_RANGE, at, len),
