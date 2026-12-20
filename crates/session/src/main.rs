@@ -708,4 +708,29 @@ mod tests {
         assert_eq!((t.host.as_str(), t.port), ("alt.example", 4000));
         assert_eq!(a.gateway.as_deref(), Some("gw.example"));
     }
+
+    // Live case A6's switch half (its server half is scripts/rt-server-smoke.sh): /admin
+    // and the file's "administrative session" reach FreeRDP's ConsoleSession, and A7/A8's
+    // switches theirs; none is on by default.
+    #[test]
+    fn sign_in_switches_reach_freerdp() {
+        let cfg = RdpConfig::default();
+        let built = |args: &[&str], file: Option<&RdpFile>| {
+            build_settings(&cli::parse(args.iter().map(|a| a.to_string())).unwrap(), file, &cfg, 1600, 900).unwrap()
+        };
+        let s = built(&["/v:h"], None);
+        assert!(!s.get_bool(B::FreeRDP_ConsoleSession));
+        assert!(!s.get_bool(B::FreeRDP_RestrictedAdminModeRequired));
+        assert!(!s.get_bool(B::FreeRDP_RemoteCredentialGuard));
+        let s = built(&["/v:h", "/admin"], None);
+        assert!(s.get_bool(B::FreeRDP_ConsoleSession));
+        assert!(!s.get_bool(B::FreeRDP_RestrictedAdminModeRequired) && !s.get_bool(B::FreeRDP_RemoteCredentialGuard));
+        let s = built(&["/v:h", "/restrictedAdmin", "/remoteGuard"], None);
+        assert!(s.get_bool(B::FreeRDP_RestrictedAdminModeRequired) && s.get_bool(B::FreeRDP_RemoteCredentialGuard));
+        assert!(!s.get_bool(B::FreeRDP_ConsoleSession));
+        let f = RdpFile::parse_str("full address:s:h\nadministrative session:i:1\n");
+        assert!(built(&["/v:h"], Some(&f)).get_bool(B::FreeRDP_ConsoleSession));
+        let f = RdpFile::parse_str("full address:s:h\nadministrative session:i:0\n");
+        assert!(!built(&["/v:h"], Some(&f)).get_bool(B::FreeRDP_ConsoleSession));
+    }
 }

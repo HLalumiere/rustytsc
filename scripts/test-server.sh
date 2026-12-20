@@ -7,6 +7,9 @@
 #
 #   scripts/test-server.sh                the check
 #   scripts/test-server.sh --build-only   only build the server (the live test runner uses it)
+#   scripts/test-server.sh --build-rt-server
+#                                         only build our own test server, rt-server
+#                                         (tests/testserver/rt-server.c, tests/smoke/rt-server.sh)
 #
 # The Sample server speaks TLS without NLA and draws with RemoteFX or NSCodec surface
 # bits, not the graphics pipeline: this covers the session's classic drawing path, its
@@ -41,6 +44,41 @@ if [ ! -x "$SERVER" ]; then
         -DWITH_CLANG_FORMAT=OFF -DWITH_INSTALL_CLIENT_DESKTOP_FILES=OFF > "$W/configure.log" 2>&1 \
         || { tail -30 "$W/configure.log"; fail "configuring the server"; }
     ninja -C "$BUILD" sfreerdp-server > "$W/build.log" 2>&1 || { tail -30 "$W/build.log"; fail "building the server"; }
+fi
+# rt-server: one C file against this tree's libraries and the headers of the source it was
+# configured from, into a folder of its own (the tree stays as it is: a Sample may be
+# running from it). The binary is named after what it is built from (the source, the
+# libraries it links, the headers, the command), so another worktree's rt-server.c, or
+# this tree rebuilt against another FreeRDP, gets a build of its own: seconds. The last
+# line says which: "built: PATH".
+if [ "${1:-}" = --build-rt-server ]; then
+    RT_DIR=$HOME/.cache/rustytsc/rt-server
+    RT_SRC=$ROOT/tests/testserver/rt-server.c
+    FSRC=$(sed -n 's/^CMAKE_HOME_DIRECTORY:INTERNAL=//p' "$BUILD/CMakeCache.txt")
+    [ -f "$FSRC/include/freerdp/freerdp.h" ] || FSRC=$SRC
+    [ -f "$FSRC/include/freerdp/freerdp.h" ] || fail "no FreeRDP headers (git submodule update --init)"
+    RT_ARGS=(-std=gnu11 -O1 -g -Wall -Wextra -Wno-deprecated-declarations "$RT_SRC"
+        -I"$FSRC/include" -I"$FSRC/winpr/include" -I"$BUILD/include" -I"$BUILD/winpr/include"
+        -L"$BUILD/libfreerdp" -L"$BUILD/winpr/libwinpr" -Wl,-rpath,"$BUILD/libfreerdp:$BUILD/winpr/libwinpr"
+        -lfreerdp3 -lwinpr3)
+    KEY=$( { sha256sum < "$RT_SRC"
+             stat -L -c '%d %i %s %Y %n' "$BUILD/libfreerdp/libfreerdp3.so" "$BUILD/winpr/libwinpr/libwinpr3.so"
+             git -C "$FSRC" rev-parse HEAD 2> /dev/null || true
+             printf '%s\n' "${RT_ARGS[@]}"; } | sha256sum | cut -c1-16)
+    RT_OUT=$RT_DIR/rt-server-$KEY
+    if [ ! -x "$RT_OUT" ]; then
+        mkdir -p "$RT_DIR"
+        gcc -o "$RT_OUT.$$" "${RT_ARGS[@]}" > "$W/rt-build.log" 2>&1 \
+            || { cat "$W/rt-build.log"; rm -f "$RT_OUT.$$"; fail "building rt-server"; }
+        cat "$W/rt-build.log"
+        # Moved into place whole: another run may build the same one at the same time.
+        mv -f "$RT_OUT.$$" "$RT_OUT"
+        # Builds of other sources, made over a week ago (one still wanted is made again).
+        find "$RT_DIR" -maxdepth 1 -name 'rt-server-*' ! -name "rt-server-$KEY" -mtime +7 -delete 2> /dev/null || true
+    fi
+    rm -rf "$W"
+    echo "built: $RT_OUT"
+    exit 0
 fi
 if [ "${1:-}" = --build-only ]; then
     rm -rf "$W"
