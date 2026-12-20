@@ -292,6 +292,37 @@ u11_logos() {
     [ -z "$why" ] && pass "$1 (background $BG, ink $(cut -d' ' -f5 <<< "$LOGOS" | tr '\n' ' ' | sed 's/ $//'))" \
         || fail "$1:$why (runs in $W/U11)"
 }
+# u11_wait_footer NAME WINDOW-ERE [dark]: u11_footer, once the window's background is
+# light (dark: dark), up to 5 s; then as it is.
+u11_wait_footer() {
+    local i
+    for i in $(seq 10); do
+        if u11_footer "$1" "$2" > /dev/null; then
+            if [ -n "${3:-}" ]; then [ "$BG" -le 60 ] && return 0; else [ "$BG" -ge 200 ] && return 0; fi
+        fi
+        sleep 0.3
+    done
+    u11_footer "$1" "$2"
+}
+# u11_popover NAME [gone]: Mastodon's question shows (gone: is gone), up to 5 s. It opens
+# under its logo, out of the dialog, over sway's background (taken left of the dialog).
+u11_popover() {
+    local x y w h a b cx bgc i
+    read -r x y w h <<< "$(rect_of '^rustytsc - Remote Desktop Connection$')"
+    read -r a b _ <<< "$(sed -n 5p <<< "$LOGOS")"
+    cx=$(( (a + b) / 2 ))
+    for i in $(seq 12); do
+        ppm "$1"
+        bgc=$($PIX "$W/U11/$1.ppm" at $(( x - 60 )) $(( y + h + 25 ))) || return 1
+        if $PIX "$W/U11/$1.ppm" far $(( cx - 30 )) $(( y + h + 12 )) $(( cx + 30 )) $(( y + h + 36 )) $bgc 30 1000 > /dev/null; then
+            [ -z "${2:-}" ] && return 0
+        else
+            [ -n "${2:-}" ] && return 0
+        fi
+        sleep 0.3
+    done
+    return 1
+}
 # u11_click RUN: click the middle of a run.
 u11_click() { local a b c e; read -r a b c e _ <<< "$1"; click $(( (a + b) / 2 )) $(( (c + e) / 2 )); }
 # u11_opened LABEL N NETWORK VIA: the stand-ins have exactly N links (it waits up to 5 s
@@ -364,7 +395,7 @@ case_U11() {
     fi
     sleep 1
     [ ! -s "$d/uris" ] && pass "U11: nothing opens by itself" || fail "U11: opened at the start: $(cat "$d/uris")"
-    if ! u11_footer 1-light '^rustytsc - Remote Desktop Connection$'; then
+    if ! u11_wait_footer 1-light '^rustytsc - Remote Desktop Connection$'; then
         fail "U11: no footer in the dialog (runs in $d)"; swaymsg '[title="^rustytsc - Remote Desktop Connection$"] kill' > /dev/null; ends 10
         kill "$PORTAL"; return
     fi
@@ -379,14 +410,20 @@ case_U11() {
     # Mastodon: the server typed in its question (with a scheme, a capital and a slash,
     # which go), then Share (Tab from the entry).
     u11_click "$(sed -n 5p <<< "$LOGOS")"
-    sleep 0.5; picture 2-mastodon
-    type_text 'https://Smoke.invalid/'; key 15 57
-    u11_opened "U11: Mastodon asks for the server and opens its share page" 5 Mastodon:smoke.invalid "$via"
+    if u11_popover 2-mastodon; then
+        pass "U11: Mastodon asks for the server"
+        type_text 'https://Smoke.invalid/'; key 15 57
+        u11_opened "U11: Mastodon opens its share page there" 5 Mastodon:smoke.invalid "$via"
+        u11_popover 2-shared gone && pass "U11: the question closes on Share" || fail "U11: the question stays after Share"
+    else
+        fail "U11: Mastodon doesn't ask for the server (picture $d/2-mastodon.ppm)"
+    fi
     [ "$(cat "$d/config/rustytsc/mastodon-server" 2> /dev/null)" = smoke.invalid ] && [ "$(wc -c < "$d/config/rustytsc/mastodon-server")" = 13 ] \
         && pass "U11: the server is kept as 'smoke.invalid'" || fail "U11: mastodon-server has '$(cat "$d/config/rustytsc/mastodon-server" 2> /dev/null)'"
     # Again: Share at once, which only works with the server filled in.
     u11_click "$(sed -n 5p <<< "$LOGOS")"
-    sleep 0.5; key 15 57
+    u11_popover 2-again || fail "U11: Mastodon doesn't ask the second time (picture $d/2-again.ppm)"
+    key 15 57
     if u11_opened "U11: clicked again, Mastodon remembers the server" 6 Mastodon:smoke.invalid "$via"; then
         [ "$(sed -n 5p "$d/uris" | awk -F'\t' '{ print $NF }')" = "$(sed -n 6p "$d/uris" | awk -F'\t' '{ print $NF }')" ] \
             && pass "U11: the same page both times" || fail "U11: another page the second time ($d/uris)"
@@ -408,8 +445,7 @@ case_U11() {
     gdbus call --session --dest "${app% *}" --object-path "${app#* }" --method org.gtk.Actions.Activate appearance "[<'dark'>]" '@a{sv} {}' > /dev/null
     for i in $(seq 25); do [ "$(cat "$d/config/rustytsc/appearance")" = dark ] && break; sleep 0.2; done
     [ "$(cat "$d/config/rustytsc/appearance")" = dark ] && pass "U11: Dark is kept" || fail "U11: the appearance file has '$(cat "$d/config/rustytsc/appearance")'"
-    sleep 1
-    if u11_footer 3-dark '^rustytsc - Remote Desktop Connection$'; then
+    if u11_wait_footer 3-dark '^rustytsc - Remote Desktop Connection$' dark; then
         u11_logos "U11: in Dark, the logos are light on dark" dark
     else
         fail "U11: no footer in Dark (runs in $d)"
@@ -420,8 +456,7 @@ case_U11() {
         # The dialog goes while the manager stands in for it (so that it can come back).
         wait_gone '^rustytsc - Remote Desktop Connection$' 5 && pass "U11: the dialog gives way to the manager" \
             || fail "U11: the dialog stays with the manager ($(titles | tr '\n' ';'))"
-        sleep 1
-        if u11_footer 4-manager '^rustytsc - Connection Manager$'; then
+        if u11_wait_footer 4-manager '^rustytsc - Connection Manager$' dark; then
             u11_logos "U11: the manager's footer has the logos" dark
             u11_click "$(head -1 <<< "$LOGOS")"
             u11_opened "U11: the manager's X opens its share page" $(( n + 1 )) X portal
@@ -437,6 +472,8 @@ case_U11() {
     n=$(wc -l < "$d/uris")
     swaymsg '[title="^rustytsc - Remote Desktop Connection$"] kill' > /dev/null
     ends 10
+    # A link sent on the way out reaches the stand-in a little later: 2 s for one.
+    for i in $(seq 10); do [ "$(wc -l < "$d/uris")" = "$n" ] || break; sleep 0.2; done
     [ "$(wc -l < "$d/uris")" = "$n" ] && pass "U11: nothing more opens on closing" || fail "U11: opened on closing: $(tail -1 "$d/uris")"
     kill "$PORTAL"
     # Neither Tab and Space in the question nor its closing reached the dialog's Connect.
