@@ -78,6 +78,16 @@ pub fn is_pause(scancode: u32) -> bool {
     scancode == PAUSE
 }
 
+/// True for Caps, Num and Scroll Lock: a press toggles them.
+pub fn is_lock(scancode: u32) -> bool {
+    matches!(scancode, 0x3A | 0x45 | 0x46)
+}
+
+/// True for Shift, Ctrl, Alt and the Windows keys, left or right.
+pub fn is_modifier(scancode: u32) -> bool {
+    matches!(scancode, 0x2A | 0x36 | 0x1D | 0x38 | 0x11D | 0x138 | 0x15B | 0x15C)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -105,6 +115,20 @@ mod tests {
         assert_eq!(scancode(122), Some(0x72)); // RDP_SCANCODE_HANGUL
         assert_eq!(scancode(193), Some(0x6E)); // RDP_SCANCODE_F23
         assert!(is_pause(scancode(119).unwrap()));
+    }
+
+    #[test]
+    fn lock_and_modifier_keys() {
+        // KEY_CAPSLOCK, KEY_NUMLOCK, KEY_SCROLLLOCK.
+        for k in [58, 69, 70] {
+            assert!(is_lock(scancode(k).unwrap()));
+        }
+        assert!(!is_lock(scancode(119).unwrap())); // Pause shares 0x46, but extended
+        // Shift, Ctrl, Alt, Meta, left then right.
+        for k in [42, 54, 29, 97, 56, 100, 125, 126] {
+            assert!(is_modifier(scancode(k).unwrap()), "evdev {k}");
+        }
+        assert!(!is_modifier(scancode(30).unwrap())); // A
     }
 
     #[test]

@@ -1402,7 +1402,8 @@ impl SeatHandler for App {
 
 impl KeyboardHandler for App {
     /// Focus gained: the lock-key state goes out with the modifiers event that follows.
-    /// Coming from another of our surfaces, keys still held stay down on the server.
+    /// Coming from another of our surfaces, keys still held aren't released, and are
+    /// pressed again after that focus-in (see [`lock_sync`]).
     fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, surface: &wl_surface::WlSurface, serial: u32, keys: &[u32], _: &[Keysym]) {
         self.last_serial = serial;
         if let Some(t) = self.release_timer.take() {
@@ -1468,15 +1469,35 @@ impl KeyboardHandler for App {
     fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, m: Modifiers, _: u32) {
         self.mods = m;
         let locks = (m.num_lock, m.caps_lock);
-        let toggle_states = (m.num_lock as u16) << 1 | (m.caps_lock as u16) << 2;
-        if std::mem::take(&mut self.sync_locks) {
-            self.send(InputEvent::FocusIn { toggle_states });
-            self.locks_sent = Some(locks);
-        } else if self.locks_sent.is_some_and(|sent| sent != locks) {
-            self.send(InputEvent::SyncLocks { toggle_states });
+        let events = lock_sync(std::mem::take(&mut self.sync_locks), locks, self.locks_sent, &self.pressed);
+        if !events.is_empty() {
             self.locks_sent = Some(locks);
         }
+        for ev in events {
+            self.send(ev);
+        }
     }
+}
+
+/// What to send for a modifiers event with lock state `locks` (num, caps): a focus-in
+/// after keyboard enter, a synchronize when the locks differ from those `sent`, else
+/// nothing. Both carry a Synchronize, which sets every key up on the server
+/// (MS-RDPBCGR 2.2.8.1.1.3.1.1.5), so the keys still `pressed` follow as key-downs,
+/// modifiers first. Lock keys aren't pressed again: that would toggle them.
+fn lock_sync(enter: bool, locks: (bool, bool), sent: Option<(bool, bool)>, pressed: &HashSet<u32>) -> Vec<InputEvent> {
+    let toggle_states = (locks.0 as u16) << 1 | (locks.1 as u16) << 2;
+    let sync = if enter {
+        InputEvent::FocusIn { toggle_states }
+    } else if sent.is_some_and(|s| s != locks) {
+        InputEvent::SyncLocks { toggle_states }
+    } else {
+        return Vec::new();
+    };
+    let mut held: Vec<u32> = pressed.iter().copied().filter(|&sc| !keymap::is_lock(sc)).collect();
+    held.sort_by_key(|&sc| (!keymap::is_modifier(sc), sc));
+    let mut events = vec![sync];
+    events.extend(held.into_iter().map(|scancode| InputEvent::Key { scancode, down: true, repeat: false }));
+    events
 }
 
 impl App {
@@ -1843,6 +1864,25 @@ mod tests {
         // Keys held at enter that weren't down on the server aren't pressed.
         let (kept, released) = super::still_held(HashSet::new(), &[29, 56]);
         assert!(kept.is_empty() && released.is_empty());
+    }
+
+    #[test]
+    fn keys_held_are_pressed_again_after_a_sync() {
+        use freerdp::InputEvent::{FocusIn, Key, SyncLocks};
+        use std::collections::HashSet;
+        let down = |scancode| Key { scancode, down: true, repeat: false };
+        // Ctrl kept at enter into another of our windows: down again after the focus-in.
+        let ctrl: HashSet<u32> = [0x1d].into();
+        assert_eq!(super::lock_sync(true, (true, false), None, &ctrl), [FocusIn { toggle_states: 0x2 }, down(0x1d)]);
+        // Focus from another app: nothing held, the focus-in alone.
+        assert_eq!(super::lock_sync(true, (false, true), Some((false, false)), &HashSet::new()), [FocusIn { toggle_states: 0x4 }]);
+        // Caps Lock pressed with Shift held: Shift again, not Caps Lock. Modifiers first.
+        let held: HashSet<u32> = [0x3a, 0x1e, 0x2a, 0x15b].into();
+        let ev = super::lock_sync(false, (false, true), Some((false, false)), &held);
+        assert_eq!(ev, [SyncLocks { toggle_states: 0x4 }, down(0x2a), down(0x15b), down(0x1e)]);
+        // Locks unchanged, or not focused yet: nothing.
+        assert!(super::lock_sync(false, (false, true), Some((false, true)), &held).is_empty());
+        assert!(super::lock_sync(false, (false, true), None, &held).is_empty());
     }
 
     #[test]
