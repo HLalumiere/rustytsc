@@ -46,6 +46,11 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.86.12" date="2026-12-20" type="development">
+      <description>
+        <p>No change to the app itself: the plan for connecting with VNC and SPICE after version 1.0 is written down.</p>
+      </description>
+    </release>
     <release version="0.86.11" date="2026-12-20" type="development">
       <description>
         <p>Fixes from a full code review, among them: the consent question names the computer the session really connects to, lock keys survive a reconnect, and a hidden tab no longer freezes the app when shown again. While a window or tab isn't shown, the remote computer is told to stop drawing, or slowed down if it can't.</p>
