@@ -60,11 +60,21 @@ Cases marked `test_server = true` (a session's setup, or a lone case) connect to
 | `scripts/input-smoke.sh` | E1, E2, E3, E6, G6 (in part), B5, R5 |
 | `scripts/outputs-smoke.sh` | B9, C2, C3, C4, C5, U16, R6 |
 | `scripts/rt-server-smoke.sh` | A2, A6, A7, A8, A14 |
+| `scripts/clip-smoke.sh` | F1, F2, F3, F4, F5, F6, A11, U17 (in part); review findings 32 (R3) and 5, 8 (R4) |
+| `scripts/sound-smoke.sh` | G1, G3, G5, G4 (CI), R9 (CI: review findings 12 and 30) |
+| `scripts/display-smoke.sh` | B2, C6, D7, E7, U14 and U15 (resize and pointer) |
+| `scripts/devices-smoke.sh` | I1, I2, L4, and the server's half of A9 and A10 |
 | `scripts/consent-smoke.sh` | U25 (R19: an .rtd from someone else, from the command line), A29 (the keyring unlocked through its prompt) |
 
-R5, R6, R7 and R15 to R18 aren't cases of the catalogue: they check fixes from the code review of 2026-12-19 ([SMOKE-PLAN.md](SMOKE-PLAN.md) lists them). Two more are cases now: R19 (an `.rtd` from someone else comes in restricted, review finding 7) is U25, and R20 (a remembered consent answer holds only for the same KDC proxy, finding 11) is A33 to A35, which the unattended run covers whole.
+R3 to R7, R9 and R15 to R18 aren't cases of the catalogue: they check fixes from the code review of 2026-12-19 ([SMOKE-PLAN.md](SMOKE-PLAN.md) lists them). Two more are cases now: R19 (an `.rtd` from someone else comes in restricted, review finding 7) is U25, and R20 (a remembered consent answer holds only for the same KDC proxy, finding 11) is A33 to A35, which the unattended run covers whole.
 
-- **Our own test server:** `tests/testserver/rt-server.c` (rt-server), for what the Sample can't do: it checks the password with NLA against a SAM file, can offer restricted admin and Remote Credential Guard, and logs a session off, disconnects it or ends it with an error on command. `scripts/test-server.sh --build-rt-server` builds it in seconds once the test server's FreeRDP tree is built (the first time, minutes), against the test server's libraries and the FreeRDP headers of the same revision; `tests/smoke/rt-server.sh` starts it for `rt-server-smoke.sh`.
+- **Our own test server:** `tests/testserver/rt-server.c` (rt-server), for what the Sample can't do: it checks the password with NLA against a SAM file, can offer restricted admin and Remote Credential Guard, and logs a session off, disconnects it or ends it with an error on command. Its channel modules (`tests/testserver/rt-*.c`), each driven by its own smoke script:
+  - **the clipboard** (`rt-clip.c`): logs every format list and piece of data the client sends, offers text, 1 MB of text, text past the 64 MiB limit, a picture as CF_DIB, CF_DIBV5 and PNG, HTML, RTF, files and huge files on command, and reads the client's files;
+  - **sound** (`rt-sound.c`): plays 20 ms PCM blocks on command, all zeros unless `--sound-tone` allows a 440 Hz tone (only with the run's own PipeWire), and logs the client's confirms: their delay, and the blocks confirmed with none (dropped by the client, or no player); `tests/smoke/tone.py` finds the tone in a recording;
+  - **the display** (`rt-display.c`): follows the client's monitor layouts (Display Control, its capabilities sent only once the client opened the channel) with a desktop resize, sends pointer shapes on command on the main channel and the mouse cursor channel, and with `--display-grid` draws known pixels that `tests/smoke/grid.py` checks 1:1;
+  - **devices** (`rt-devices.c`): logs each device the client announces (rdpdr) and writes, reads and lists files on a drive on command; with `--location` it also opens the location channel and logs the positions it brings (`--location-no-ready` withholds Server Ready).
+
+  `scripts/test-server.sh --build-rt-server` builds it in seconds once the test server's FreeRDP tree is built (the first time, minutes), against the test server's libraries and the FreeRDP headers of the same revision; `tests/smoke/rt-server.sh` starts it for `rt-server-smoke.sh`.
 
 ### Capabilities and skips
 Before any case runs, the runner calls `rustytsc-session --capabilities` and checks the local build. Each capability is yes or no with a reason:
@@ -257,11 +267,11 @@ You can stop and resume (`run.sh --resume`), or run chosen cases again (`run.sh 
 ### G. Audio
 | Id | Setup | You do | Pass when | Auto | Requires |
 |---|---|---|---|---|---|
-| G1 playback | no `audiomode` key (main) | Video with sound, overlay open | No crackle, in step with video; overlay Audio line: buffer near 150 ms, 0 underruns | `Loaded rustytsc backend for rdpsnd`, `audio: `; no `Loaded pulse backend for rdpsnd` | |
+| G1 playback | no `audiomode` key (main) | Video with sound, overlay open | No crackle, in step with video; overlay Audio line: buffer down from 150 ms (to 40-100 ms on a steady network), 0 underruns | `Loaded rustytsc backend for rdpsnd`, `audio: `; no `Loaded pulse backend for rdpsnd` | |
 | G2 audio off | `audiomode:i:2` | | No sound; no audio channel | no `Loaded ... backend for rdpsnd` | |
 | G3 buffer size | `--audio-latency=400` | Video with sound, overlay open | Buffer up to 400 ms, coming down over the first minute on a steady network; no gaps | `buffer up to 400 ms` | |
 | G4 FreeRDP backend | `--audio-backend=freerdp` | Play sound | Plays; overlay says not playing | `Loaded pulse backend for rdpsnd`, no `Loaded rustytsc backend for rdpsnd` | |
-| G5 long playback | | 10 minutes of music, overlay open | No skips; 0 underruns; buffer near 150 ms; drift within ±0.5% | `Loaded rustytsc backend for rdpsnd` | |
+| G5 long playback | | 10 minutes of music, overlay open | No skips; 0 underruns; buffer down from 150 ms (to 40-100 ms on a steady network); drift within ±0.5% | `Loaded rustytsc backend for rdpsnd` | |
 | G6 microphone | `audiocapturemode:i:1`, `--allow=microphone` | Speak, with Sound settings Input or Voice Recorder open | Remote Audio microphone listed, level moves | `Loaded pulse backend for audin` | |
 | G7 microphone not allowed | `audiocapturemode:i:1`, no `--allow` | Sound settings Input | No Remote Audio microphone | no `Loaded pulse backend for audin` | |
 | G8 audio by default | no `audiomode` key | Play sound | Plays locally (mstsc default) | `Loaded rustytsc backend for rdpsnd`; no `Loaded fake backend` | |

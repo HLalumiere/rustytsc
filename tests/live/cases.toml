@@ -236,6 +236,9 @@ exit = "any"
 allow_errors = ["[ERROR]"]
 
 # In untrusted-file, here so the group keeps its place in the run order.
+# In part unattended: scripts/clip-smoke.sh: without --allow the session doesn't join
+# the clipboard channel and nothing crosses either way; with --allow=clipboard (the
+# control) it copies.
 [[case]]
 id = "F3"
 area = "clipboard"
@@ -244,6 +247,8 @@ expect = [
     "Copying crosses nothing, either way.",
 ]
 
+# In part unattended: scripts/clip-smoke.sh: --trust-file's redirectclipboard works
+# without --allow; no "redirections from this file are off".
 [[case]]
 id = "A11"
 area = "connection"
@@ -306,6 +311,12 @@ expect = [
     "The session asks for the file's 1280×720 desktop.",
 ]
 
+# In part unattended on rt-server: the window floating at three sizes, tiled (as
+# maximized) and back, the server's resize about 0.3 s after each, the picture its
+# desktop 1:1, every pixel, within 2 s of the change (a picture the server leaves
+# stretched fails the check); with dynamic resolution off, nothing on Display Control:
+# scripts/display-smoke.sh. Dragging an edge by hand and a real desktop's maximize stay
+# live.
 [[case]]
 id = "B2"
 area = "display"
@@ -411,6 +422,8 @@ expect = [
 
 # In test-server-window: the client loads its drive and printer services whatever the
 # server, so the Sample server shows what --allow kept.
+# scripts/devices-smoke.sh also checks our own test server, without the microphone: the
+# drives reach it, and no printer service loads.
 [[case]]
 id = "A10"
 area = "connection"
@@ -498,6 +511,10 @@ expect = [
     { see = "Full screen brings all of them back.", do = ["Ctrl+Alt+Enter."] },
 ]
 
+# In part unattended: two sway outputs, one unplugged and made again: "monitors
+# changed:", the server's new layout and resize within a second, each output 1:1:
+# scripts/display-smoke.sh (needs EGL). Real monitors and a desktop's display settings
+# stay live.
 [[case]]
 id = "C6"
 area = "multimon"
@@ -578,6 +595,10 @@ expect = [
     "The overlay's Frames counts stay near 0.",
 ]
 
+# In part unattended: rt-server hides the pointer (the null system pointer, a
+# transparent 32-bpp and a 1-bpp shape, hidden until the pointer moves): nothing at the
+# pointer, no black square, the shape back where it moved: scripts/display-smoke.sh. A
+# real video player's pointer stays live.
 [[case]]
 id = "D7"
 area = "graphics"
@@ -673,6 +694,11 @@ expect = [
 ]
 require_log = ["relative mouse on"]
 
+# In part unattended: the mouse cursor channel opens and rt-server confirms version 1;
+# its shapes and the main channel's (32 and 24 bpp, cached) reach the local pointer and
+# follow it, and the default arrow comes back pixel for pixel: scripts/display-smoke.sh.
+# Windows' own shapes (I-beam, resize arrows, hand, busy) and how closely the cursor
+# follows stay live.
 [[case]]
 id = "E7"
 area = "input"
@@ -686,6 +712,9 @@ require_log = ["mouse cursor channel: open"]
 
 # --- F. Clipboard ------------------------------------------------------------------------
 
+# In part unattended: scripts/clip-smoke.sh, on our own test server: text with accents,
+# CJK and an emoji both ways, exactly (wl-copy and wl-paste against rt-server's
+# clipboard). Real Windows apps stay live.
 [[case]]
 id = "F1"
 area = "clipboard"
@@ -695,6 +724,8 @@ expect = [
     "Remote text arrives exactly in a local editor.",
 ]
 
+# In part unattended: scripts/clip-smoke.sh: 1 MB of text each way, exactly and within
+# seconds; just over 64 MiB each way refused at once; the clipboard still works after.
 [[case]]
 id = "F2"
 area = "clipboard"
@@ -704,6 +735,10 @@ expect = [
     "Nothing hangs.",
 ]
 
+# In part unattended: scripts/clip-smoke.sh: a remote 3x2 picture as CF_DIB, as CF_DIBV5
+# (BI_BITFIELDS, top-down) and as "PNG" (preferred when all three are offered, pasted
+# byte for byte) pastes as image/png with its colours and orientation right; a local PNG
+# reaches rt-server as PNG and as a DIB with the same pixels.
 [[case]]
 id = "F4"
 area = "clipboard"
@@ -715,6 +750,9 @@ expect = [
 ]
 require_log = ["remote Image data:", "server pastes format 0xc0f1"]
 
+# In part unattended: scripts/clip-smoke.sh: remote HTML Format and Rich Text Format
+# paste as text/html and text/rtf; local ones reach rt-server, HTML's offsets holding.
+# How Word renders them stays live.
 [[case]]
 id = "F5"
 area = "clipboard"
@@ -726,6 +764,9 @@ expect = [
 ]
 require_log = ["remote Rtf data:", "server pastes format 0xc0f0"]
 
+# In part unattended: scripts/clip-smoke.sh: two remote files paste as text/uri-list and
+# read whole, through FUSE and copied without it (with its one notice); two local files
+# are listed and read whole by rt-server. A real file manager and Explorer stay live.
 [[case]]
 id = "F6"
 area = "clipboard"
@@ -740,6 +781,12 @@ require_log = ["remote Files data:", "server pastes format 0xc0f3"]
 
 # --- G. Audio ------------------------------------------------------------------------------
 
+# In part unattended: on our own test server, scripts/sound-smoke.sh: our backend loads
+# (never FreeRDP's pulse one), nothing opens before the server plays, its 44.1 and 48
+# kHz PCM open a player with a 150 ms buffer, the overlay's Audio line, every block
+# played (a session with no sound server is the control), the server's Close reaching
+# the client, a 400 ms pause counted as an underrun; with the run's own PipeWire (CI) a
+# 440 Hz tone heard steady at its sink. Crackle and the sync with the video need you.
 [[case]]
 id = "G1"
 area = "audio"
@@ -762,6 +809,9 @@ expect = [
 ]
 forbid_log = ["Loaded pulse backend for rdpsnd", "Loaded rustytsc backend for rdpsnd"]
 
+# In part unattended: scripts/sound-smoke.sh: "buffer up to 400 ms", the overlay's
+# buffer at 400 ms first and lower later, the client's delay 150 ms above G1's, no
+# underrun (and no gap heard on CI).
 [[case]]
 id = "G3"
 area = "audio"
@@ -772,6 +822,9 @@ expect = [
 ]
 require_log = ["buffer up to 400 ms"]
 
+# In part unattended, on CI only (the run's own pipewire-pulse): scripts/sound-smoke.sh:
+# FreeRDP's pulse backend loads and plays to the run's own sink; the overlay says not
+# playing.
 [[case]]
 id = "G4"
 area = "audio"
@@ -783,13 +836,18 @@ expect = [
 require_log = ["Loaded pulse backend for rdpsnd"]
 forbid_log = ["Loaded rustytsc backend for rdpsnd"]
 
+# In part unattended: scripts/sound-smoke.sh: 90 s (ten minutes when CI is started by
+# hand) against a server clock 0.3 % fast and slow in 30 s turns: no underrun or
+# overflow, the drift following it, every block played (none dropped by FreeRDP), and
+# after the first minute the buffer down from 150 ms (100 at most), nothing cut, the
+# delay steady (and the tone steady on CI). Ten minutes of music heard need you.
 [[case]]
 id = "G5"
 area = "audio"
 title = "Long playback stays steady"
 expect = [
     { see = "No skips or crackle for 10 minutes; underruns stay at 0.", do = ["Play music with the overlay open; glance at the Audio line now and then."] },
-    "The buffer stays near 150 ms; the drift within ±0.5%.",
+    "The buffer comes down from 150 ms to well under it (40 to 100 ms on a steady network) and stays there; the drift within ±0.5%.",
 ]
 require_log = ["Loaded rustytsc backend for rdpsnd"]
 
@@ -819,6 +877,8 @@ forbid_log = ["Loaded pulse backend for audin"]
 
 # In untrusted-audio, on the test server: the client loads its drive services whatever
 # the server, so "none loads" means the file's drives stayed off.
+# scripts/devices-smoke.sh also checks our own test server: no device reaches it, while
+# the same server gets the drives of a session that allows them.
 [[case]]
 id = "A9"
 area = "connection"
@@ -844,6 +904,10 @@ forbid_log = ["Loaded fake backend"]
 
 # --- I. Drives ----------------------------------------------------------------------------
 
+# In part unattended: on our own test server, scripts/devices-smoke.sh: the home folder
+# (a throwaway HOME), /tmp and the removable media reach the server as drives, C:\ is
+# skipped, never /; once its listing shows a file of the run's there, the server writes
+# a file onto the home drive, finds it there byte for byte, and reads it back.
 [[case]]
 id = "I1"
 area = "drives"
@@ -855,6 +919,9 @@ expect = [
 ]
 require_log = ["drives: sharing your home folder, removable media", "skipped C:\\ (a Windows drive)", "registered [    drive] device #1:  home"]
 
+# In part unattended: scripts/devices-smoke.sh: /tmp reaches our own test server as
+# _tmp, the missing folder is skipped and it connects; the server reads a file of the
+# run's from _tmp.
 [[case]]
 id = "I2"
 area = "drives"
@@ -1411,6 +1478,10 @@ forbid_log = ["usb: can't open"]
 # A device may stall a control request it doesn't support (LIBUSB_ERROR_PIPE), as USB allows.
 allow_errors = ["udev_get_hub_handle", "LIBUSB_ERROR_PIPE"]
 
+# In part unattended: scripts/devices-smoke.sh: our own test server gets the client's
+# ready, then 48.8584, 2.2945 at 35 m (twice), and the client says it sent it; without
+# --location, or with a server that never says it's ready, nothing is sent. Windows' use
+# of the position stays live.
 [[case]]
 id = "L4"
 area = "devices"
@@ -1742,6 +1813,10 @@ expect = [
     { see = "Closing it opens nothing else; the runner goes on (rustytsc has ended).", do = ["Use the manager's window close button."] },
 ]
 
+# In part unattended on rt-server: the tab at its size, sharp; the manager resized:
+# stretched while the server keeps its size, then sharp at the new one; the server's
+# shapes at the pointer, following it and changing; hidden while it rests, back on
+# motion: scripts/display-smoke.sh.
 [[case]]
 id = "U14"
 area = "launcher"
@@ -1775,6 +1850,9 @@ expect = [
 ]
 require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: connected"]
 
+# In part unattended on rt-server: the desktop fills the window, sharp; resized:
+# stretched while the server keeps its size, then sharp at the new one:
+# scripts/display-smoke.sh.
 [[case]]
 id = "U15"
 area = "launcher"
@@ -1836,6 +1914,9 @@ expect = [
 ]
 require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: connected", "multi-monitor across"]
 
+# In part unattended: scripts/clip-smoke.sh: text both ways in the manager's tab, then,
+# after Move to Windows, in the session's own window. Not full screen or the search
+# field.
 [[case]]
 id = "U17"
 area = "launcher"

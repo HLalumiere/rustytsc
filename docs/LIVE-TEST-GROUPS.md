@@ -29,7 +29,7 @@ The whole live test in run order: 81 groups, one connection each. Each group lis
 - Setup: a 1600×900 window, `--allow=clipboard,drives,microphone`; the file also asks for a printer and the drives `*;C:\;/tmp;/no/such/folder`, and has odd lines.
 - About 40 minutes (G5 plays 10 minutes of music).
 - Automatic: H5 (fails if UDP 3389 doesn't get through), I2.
-- Without anyone, in part: scripts/input-smoke.sh: E1's scancodes, E2's Num and Caps Lock, E3's buttons and wheels, E6's deltas, G6 up to the device opening; scripts/outputs-smoke.sh: B9 at 125 % in full screen; scripts/rt-server-smoke.sh: A14's three ends; scripts/session-smoke.sh: B7's statistics.
+- Without anyone, in part: scripts/input-smoke.sh: E1's scancodes, E2's Num and Caps Lock, E3's buttons and wheels, E6's deltas, G6 up to the device opening; scripts/outputs-smoke.sh: B9 at 125 % in full screen; scripts/rt-server-smoke.sh: A14's three ends; scripts/session-smoke.sh: B7's statistics; on our own test server: scripts/clip-smoke.sh: F1, F2, F4, F5 and F6 (text, 1 MB and the 64 MiB limit, pictures as DIB, DIBV5 and PNG, HTML and RTF, files through FUSE and copied without it); scripts/sound-smoke.sh: G1's backend, player, buffer and the server's Close, G5's 90 s against a drifting server clock; scripts/display-smoke.sh: B2's resizes, E7's mouse cursor channel and shapes, D7's hidden pointer; scripts/devices-smoke.sh: I1's and I2's drives (the home folder, /tmp as _tmp and the removable media announced; a file written onto the home drive, one read from _tmp).
 - Needs you, in order:
   1. **A1** Basic connection
   2. **B2** Dynamic resolution follows the window
@@ -79,11 +79,13 @@ The whole live test in run order: 81 groups, one connection each. Each group lis
 
 ## 7. `untrusted-file`: untrusted file, nothing allowed
 - Setup: the file asks for every drive, a printer, the clipboard and the microphone, audio off; no `--allow`.
+- Without anyone, in part: scripts/clip-smoke.sh: F3's clipboard channel not joined and nothing crossing, and the control with --allow=clipboard.
 - Needs you, in order:
   1. **F3** Clipboard off without --allow
 
 ## 8. `trust-file`: --trust-file
 - Setup: `--trust-file`.
+- Without anyone, in part: scripts/clip-smoke.sh: A11's clipboard working without --allow.
 - Needs you, in order:
   1. **A11** --trust-file applies the file as written
 
@@ -116,6 +118,7 @@ The whole live test in run order: 81 groups, one connection each. Each group lis
 - On the test server: no remote computer or account needed.
 - Setup: as `windowed-desktop`: a 1600×900 window, the same redirections and odd lines.
 - Automatic: H2, G8, A10.
+- Without anyone, in part: scripts/devices-smoke.sh: A10's drives reach our own test server (without the microphone), and no printer service loads.
 - Needs you, in order:
   1. **B8** Window decorations
   2. **B10** The application's icon
@@ -128,7 +131,7 @@ The whole live test in run order: 81 groups, one connection each. Each group lis
 
 ## 15. `multi-monitor`: fullscreen on the chosen monitors
 - Setup: the monitors you chose (two or more).
-- Without anyone, in part: scripts/outputs-smoke.sh on sway outputs: C2's windows and pointer, C5's one monitor in a window and its switches.
+- Without anyone, in part: scripts/outputs-smoke.sh on sway outputs: C2's windows and pointer, C5's one monitor in a window and its switches; scripts/display-smoke.sh: C6's sway output unplugged and back.
 - Needs you, in order:
   1. **C2** Multi-monitor fullscreen
   2. **C5** Windowed multi-monitor
@@ -144,6 +147,7 @@ The whole live test in run order: 81 groups, one connection each. Each group lis
 
 ## 18. `software-decoding`: software H.264, a 400 ms audio buffer, a printer
 - Setup: `--decoder=software`, `--audio-latency=400`, a printer with `--allow=printers`, `--stats`.
+- Without anyone, in part: scripts/sound-smoke.sh: G3's 400 ms buffer coming down.
 - Needs you, in order:
   1. **D3** Software H.264 decoding
   2. **J1** Print to a local printer
@@ -151,7 +155,7 @@ The whole live test in run order: 81 groups, one connection each. Each group lis
 
 ## 19. `cpu-drawing`: drawn on the CPU (shm), FreeRDP's audio backend, TCP only
 - Setup: `--renderer=shm`, `--audio-backend=freerdp`, `--tcp-only`.
-- Without anyone, in part: scripts/session-smoke.sh: D4's drawing and repaint.
+- Without anyone, in part: scripts/session-smoke.sh: D4's drawing and repaint; scripts/sound-smoke.sh (CI only): G4's backend playing to the run's own sink.
 - Needs you, in order:
   1. **D4** shm fallback (no GPU)
   2. **G4** FreeRDP's own audio backend
@@ -170,6 +174,7 @@ The whole live test in run order: 81 groups, one connection each. Each group lis
 - On the test server: no remote computer or account needed.
 - Setup: as `untrusted-file`: every redirection asked for, audio off; no `--allow`.
 - Automatic: G7, G2, A9.
+- Without anyone, in part: scripts/devices-smoke.sh: A9's server half, no device reaches our own test server.
 
 ## 23. `hostile-file`: hostile values in the file
 - On the test server: no remote computer or account needed.
@@ -269,6 +274,7 @@ The whole live test in run order: 81 groups, one connection each. Each group lis
 
 ## 43. `cameras-usb-location`: every camera and USB device, mstsc style, and a fixed location
 - Setup: a 1600×900 window, every camera and USB device (`--allow=cameras,usb`), `--location` at the Eiffel Tower. Needs a camera.
+- Without anyone, in part: scripts/devices-smoke.sh: L4's position reaches our own test server (48.8584, 2.2945, 35 m, after the client's ready), and nothing goes without --location or before the server is ready.
 - Needs you, in order:
   1. **L1** Every camera, mstsc style
   2. **L4** A fixed location
@@ -363,11 +369,13 @@ The whole live test in run order: 81 groups, one connection each. Each group lis
 
 ## 60. `tabs`: connections in tabs of the manager
 - Setup: `rustytsc --manager`, the file imported into the throwaway directory.
+- Without anyone, in part: scripts/display-smoke.sh: U14's tab at its size, its resize and the pointer, on our own test server.
 - Needs you, in order:
   1. **U14** A connection in a tab of the manager
 
 ## 61. `windows`: a connection in a window like the manager's
 - Setup: `rustytsc --connect=U15`, the file imported into the throwaway directory.
+- Without anyone, in part: scripts/display-smoke.sh: U15 filling its window and its resize, on our own test server.
 - Needs you, in order:
   1. **U15** A connection in a window like the manager's
 
@@ -379,6 +387,7 @@ The whole live test in run order: 81 groups, one connection each. Each group lis
 
 ## 63. `tab-clipboard`: the clipboard in a tab and a window like the manager's
 - Setup: `rustytsc --manager`, the file imported with `--allow=clipboard`.
+- Without anyone, in part: scripts/clip-smoke.sh: text both ways in the manager's tab and, after Move to Windows, in the session's own window; and between a session of its own and the tab (review finding 32).
 - Needs you, in order:
   1. **U17** The clipboard in a tab and a window like the manager's
 
