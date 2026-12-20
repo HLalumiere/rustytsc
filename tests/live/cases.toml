@@ -2200,8 +2200,9 @@ exit = "nonzero"
 
 # --- An .rtd from someone else (review finding 7)
 # In part unattended: the export imported from the command line in the home that wrote it
-# (whole: its drive, its accepted certificate) and in others (asked; refused, allowed, or
-# with no certificate stored), and a copy elsewhere asked about: scripts/consent-smoke.sh.
+# (whole: its drive, its accepted certificate, its log file) and in others (asked; refused,
+# allowed, or with no certificate stored; the log file never), and a copy elsewhere asked
+# about: scripts/consent-smoke.sh.
 [[case]]
 id = "U25"
 area = "launcher"
