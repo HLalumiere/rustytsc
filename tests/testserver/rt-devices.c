@@ -72,7 +72,7 @@ typedef struct
 	unsigned id; /* the connection's, for the channels' threads */
 	RdpdrServerContext* rdpdr;
 	BOOL rdpdr_started;
-	CRITICAL_SECTION lock; /* the devices, and `busy` */
+	CRITICAL_SECTION lock; /* the devices, `busy`, and the last position */
 	BOOL lock_made;
 	struct
 	{
@@ -334,12 +334,17 @@ static void on_entry(RdpdrServerContext* ctx, void* data, UINT32 status,
 {
 	rtDevices* d = data;
 	WINPR_UNUSED(ctx);
-	if (status == STATUS_SUCCESS && fdi)
+	/* A success without an entry isn't the end: FreeRDP's server asks again, and the end
+	 * (no more files) comes after it. */
+	if (status == STATUS_SUCCESS)
 	{
-		char name[SHOW_MAX + 8] = { 0 };
-		shown(name, sizeof(name), fdi->FileName, strnlen(fdi->FileName, sizeof(fdi->FileName)));
-		d->op.done++;
-		rt_say("connection %u: drive entry %s %s: %s", d->id, d->op.name, d->op.path, name);
+		if (fdi)
+		{
+			char name[SHOW_MAX + 8] = { 0 };
+			shown(name, sizeof(name), fdi->FileName, strnlen(fdi->FileName, sizeof(fdi->FileName)));
+			d->op.done++;
+			rt_say("connection %u: drive entry %s %s: %s", d->id, d->op.name, d->op.path, name);
+		}
 		return;
 	}
 	if (status != STATUS_SUCCESS && status != (UINT32)STATUS_NO_MORE_FILES)
@@ -466,10 +471,12 @@ static UINT on_client_ready(LocationServerContext* ctx, const RDPLOCATION_CLIENT
 static UINT on_position(LocationServerContext* ctx, const RDPLOCATION_BASE_LOCATION3D_PDU* pdu)
 {
 	rtDevices* d = ctx->userdata;
+	EnterCriticalSection(&d->lock);
 	d->lat = pdu->latitude;
 	d->lon = pdu->longitude;
 	d->alt = pdu->altitude;
 	d->have_position = TRUE;
+	LeaveCriticalSection(&d->lock);
 	rt_say("connection %u: location: position %.6f %.6f altitude %" PRId32 " m", d->id,
 	       pdu->latitude, pdu->longitude, pdu->altitude);
 	return CHANNEL_RC_OK;
@@ -596,9 +603,14 @@ static BOOL dev_command(rtPeerContext* c, const char* line)
 		rt_say("connection %u: location: usage: location", c->id);
 		return TRUE;
 	}
-	if (d->have_position)
-		rt_say("connection %u: location: last position %.6f %.6f altitude %" PRId32 " m", c->id,
-		       d->lat, d->lon, d->alt);
+	EnterCriticalSection(&d->lock);
+	const BOOL have = d->have_position;
+	const double lat = d->lat, lon = d->lon;
+	const INT32 alt = d->alt;
+	LeaveCriticalSection(&d->lock);
+	if (have)
+		rt_say("connection %u: location: last position %.6f %.6f altitude %" PRId32 " m", c->id, lat,
+		       lon, alt);
 	else
 		rt_say("connection %u: location: no position yet", c->id);
 	return TRUE;
