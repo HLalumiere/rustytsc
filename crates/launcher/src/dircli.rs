@@ -300,7 +300,7 @@ pub fn import(paths: &[PathBuf], into: Option<&str>, allow: &[Redirection]) -> E
                 Some((g, n))
             })
         } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("rtd")) {
-            import_rtd(&mut s.dir, group, p)
+            import_rtd(&mut s.dir, group, p, allow)
         } else {
             import::import_rdp(&mut s.dir, group, p, &consent).map(|c| Some((c, 1)))
         };
@@ -321,14 +321,25 @@ pub fn import(paths: &[PathBuf], into: Option<&str>, allow: &[Redirection]) -> E
 }
 
 /// Another directory (exported with a password), merged into `group`; `None` if skipped.
-fn import_rtd(dir: &mut Directory, group: NodeId, p: &Path) -> Result<Option<(NodeId, usize)>, Error> {
-    let other = match Store::open(p, None, None) {
+fn import_rtd(dir: &mut Directory, group: NodeId, p: &Path, allow: &[Redirection]) -> Result<Option<(NodeId, usize)>, Error> {
+    let mut other = match Store::open(p, None, None) {
         Err(Error::NeedPassword) => {
             let pw = read_password(&format!("Password of {}: ", p.display())).ok_or(Error::NeedPassword)?;
             Store::open(p, None, Some(&pw))?
         }
         other => other?,
     };
+    // Not exported here: someone else's, so asked about as an .rdp file from elsewhere.
+    if !crate::store::is_trusted(p) {
+        let (mut allowed, asked): (Vec<_>, Vec<_>) = import::requested(&other.dir).into_iter().partition(|r| allow.contains(r));
+        if !asked.is_empty() {
+            let names: Vec<&str> = asked.iter().map(|r| r.label()).collect();
+            if confirm(&format!("The connections in {} ask for access to: {}. Allow it for them?", p.display(), names.join(", "))) {
+                allowed.extend(asked);
+            }
+        }
+        other.dir = import::restrict(&other.dir, &allowed);
+    }
     let diffs = import::group_differences(dir, group, &other.dir);
     let groups = if diffs.is_empty() { Some(import::GroupSettings::Mine) } else { ask_group_settings(p, &diffs) };
     let Some(groups) = groups else { return Ok(None) };

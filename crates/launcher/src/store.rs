@@ -172,6 +172,15 @@ pub fn is_trusted(path: &Path) -> bool {
     SavedFiles::load().trusts(&p, &data)
 }
 
+/// Record the file at `path`, which rustytsc just wrote, as trusted.
+pub fn record_saved(path: &Path) -> Result<(), String> {
+    let p = std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let data = std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+    let mut s = SavedFiles::load();
+    s.record(&p, &data);
+    s.save()
+}
+
 /// Save `data` to `path` and record it as trusted. Files outside the config folder keep
 /// the folder's usual permissions (they are the user's documents).
 pub fn save_rdp(path: &Path, data: &[u8]) -> Result<(), String> {

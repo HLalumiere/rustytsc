@@ -1348,6 +1348,30 @@ impl Manager {
                 let Some(l) = m.launcher() else { return };
                 let parent = into;
                 let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                // A file not exported here is someone else's: its connections bring in only
+                // what the user allows, as an .rdp file from elsewhere does.
+                let other = if crate::store::is_trusted(&p) {
+                    other
+                } else {
+                    let wanted = directory::import::requested(&other);
+                    let mut allowed = Vec::new();
+                    if !wanted.is_empty() {
+                        let names: Vec<&str> = wanted.iter().map(|r| r.label()).collect();
+                        let d = adw::AlertDialog::new(
+                            Some("Allow what these connections ask for?"),
+                            Some(&format!("The connections in {name} ask for access to: {}.\n\nThis file wasn't exported by rustytsc here. What you allow is kept with the connections.", names.join(", "))),
+                        );
+                        d.set_body_use_markup(false);
+                        d.add_responses(&[("cancel", "_Cancel Import"), ("deny", "_Don't Allow"), ("allow", "_Allow")]);
+                        d.set_close_response("cancel");
+                        match d.choose_future(Some(&m.win)).await.as_str() {
+                            "allow" => allowed = wanted,
+                            "deny" => {}
+                            _ => continue 'files,
+                        }
+                    }
+                    directory::import::restrict(&other, &allowed)
+                };
                 // Groups of the same name join; asked only when their own settings differ.
                 let diffs = l.store().as_ref().map(|s| directory::import::group_differences(&s.dir, parent, &other)).unwrap_or_default();
                 let groups = if diffs.is_empty() {
@@ -1553,7 +1577,13 @@ impl Manager {
                     .await;
                     let Some(m) = me.upgrade() else { return };
                     match r {
-                        Ok(Ok(())) => m.toast(&format!("Exported to {}", path.display())),
+                        Ok(Ok(())) => {
+                            // Imported again from there, unchanged, it is the user's own.
+                            if let Err(e) = crate::store::record_saved(&path) {
+                                eprintln!("rustytsc: couldn't record the export as trusted: {e}");
+                            }
+                            m.toast(&format!("Exported to {}", path.display()))
+                        }
                         Ok(Err(e)) => m.toast(&format!("Couldn't export: {e}")),
                         Err(_) => m.toast("Couldn't export."),
                     }
