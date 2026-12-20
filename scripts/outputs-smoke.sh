@@ -492,8 +492,15 @@ if WINS=$TWO start_session c4 "$W/c4.rdp" --debug=window --log-filter=com.freerd
         wait_server "mouse event (flags:0x0800 pos:2000,300)" && pass "C4: the pointer on the second output is at 2000,300 of the one desktop" \
             || fail "C4: no 'pos:2000,300' at the server ($(server_since 'mouse event' | tail -1))"
         check_shot "C4: the second output draws the desktop's right half (the icon at the pointer)" "c4-o2 $OUT2 1" icon c4-o2 410 300 1 1 exact
+        # The first output draws the left half: not the icon there (as it would showing
+        # the same as the second), grey, and an icon across the edge cut in two.
         smoke_shot c4-o1 HEADLESS-1 1
-        check "C4: the first output draws its left half" $PIX "$W/c4-o1.ppm" near 0 0 1600 1000 $GREY 10 0.98
+        check "C4: the first output doesn't show the right half (no icon at 410,300)" no_icon c4-o1 410 300
+        check "C4: the first output shows the desktop" $PIX "$W/c4-o1.ppm" near 0 0 1600 1000 $GREY 10 0.98
+        hover 1580 500
+        wait_server "mouse event (flags:0x0800 pos:1580,500)" || fail "C4: no 'pos:1580,500' at the server"
+        check_shot "C4: across the edge, the icon's left part on the first output" "c4-seam-o1 HEADLESS-1 1" icon_edge c4-seam-o1 1540 460 1600 600 1590 500 1599
+        check_shot "C4: and its right part on the second" "c4-seam-o2 $OUT2 1" icon_edge c4-seam-o2 0 460 60 600 0 500 18
     fi
     end_session
 fi
