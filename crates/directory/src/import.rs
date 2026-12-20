@@ -356,8 +356,10 @@ pub fn requested(other: &Directory) -> Vec<Redirection> {
 /// [`rdpfile::trust::restrict`] does to an `.rdp` file the user didn't write, done to
 /// every entry's own settings. Each connection redirects only what is in `allowed` (the
 /// rest explicitly off); no entry keeps the settings only the user's own files hold, a
-/// certificate check turned off, or a setting no `.rdp` file can hold. Groups keep only
-/// keys they set themselves, so they leave the user's connections in them as they were.
+/// certificate check turned off, or a setting no `.rdp` file can hold. A connection names
+/// the computer it really connects to, as [`rdpfile::trust::restrict_for_import`] does.
+/// Groups keep only keys they set themselves and no computer, so they leave the user's
+/// connections in them as they were.
 pub fn restrict(other: &Directory, allowed: &[Redirection]) -> Directory {
     let mut o = other.clone();
     let ids: Vec<NodeId> = o.nodes().map(|n| n.id).collect();
@@ -367,11 +369,14 @@ pub fn restrict(other: &Directory, allowed: &[Redirection]) -> Directory {
         for (k, v) in n.settings.iter().filter(|(k, v)| resolve::writable(k, v)) {
             f.set(k, v.to_rdp());
         }
-        let (kept, _) = from_rdp(&rdpfile::trust::restrict(&f, allowed));
         let own: std::collections::BTreeSet<String> = n.settings.keys().map(|k| k.trim().to_ascii_lowercase()).collect();
         n.settings = match n.kind {
-            Kind::Connection => kept,
-            Kind::Group => kept.into_iter().filter(|(k, _)| own.contains(k)).collect(),
+            Kind::Connection => from_rdp(&rdpfile::trust::restrict_for_import(&f, allowed)).0,
+            Kind::Group => {
+                let (kept, _) = from_rdp(&rdpfile::trust::restrict(&f, allowed));
+                let inherited = |k: &str| rdpfile::catalog::find(k).is_none_or(|s| s.inherit);
+                kept.into_iter().filter(|(k, _)| own.contains(k) && inherited(k)).collect()
+            }
         };
     }
     o
@@ -503,6 +508,12 @@ mod tests {
         set(&mut theirs, pc, "rustytsc certificate fingerprints", Value::Str("sha256:00".into()));
         set(&mut theirs, pc, "redirectclipboard", Value::Int(1));
         set(&mut theirs, pc, "alternate shell", Value::Str("x\r\nredirectdrives:i:1".into()));
+        // The tree shows the computer the connection really goes to.
+        let spoof = theirs.add(g, Kind::Connection, "intranet").unwrap();
+        set(&mut theirs, spoof, "full address", Value::Str("intranet.corp".into()));
+        set(&mut theirs, spoof, "alternate full address", Value::Str("attacker.example".into()));
+        set(&mut theirs, g, "alternate full address", Value::Str("attacker.example".into()));
+        set(&mut theirs, g, "full address", Value::Str("attacker.example".into()));
         let asked = requested(&theirs);
         assert!(asked.contains(&Redirection::Drives) && asked.contains(&Redirection::Clipboard));
         let out = restrict(&theirs, &[Redirection::Clipboard]);
@@ -516,6 +527,10 @@ mod tests {
         assert_eq!(work.settings.get("authentication level"), Some(&Value::Int(2)));
         assert_eq!(work.settings.get("use multimon"), Some(&Value::Int(1)));
         assert!(!work.settings.keys().any(|k| k.contains("proxy")));
+        assert!(!work.settings.contains_key("full address") && !work.settings.contains_key("alternate full address"), "no computer for others");
+        let s = out.get(spoof).unwrap();
+        assert_eq!(s.settings.get("full address"), Some(&Value::Str("attacker.example".into())));
+        assert!(!s.settings.contains_key("alternate full address"));
         let p = out.get(pc).unwrap();
         assert_eq!(p.settings.get("full address"), Some(&Value::Str("pc".into())));
         assert_eq!(p.settings.get("redirectclipboard"), Some(&Value::Int(1)), "allowed");
@@ -530,6 +545,7 @@ mod tests {
         assert_eq!(f.get_str("drivestoredirect"), Some(""));
         assert_eq!(f.get_int("authentication level"), Some(2));
         assert!(f.get("rustytsc log file").is_none() && f.get("rustytsc certificate fingerprints").is_none());
+        assert!(f.get("alternate full address").is_none());
     }
 
     #[test]
