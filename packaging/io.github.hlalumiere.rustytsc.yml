@@ -38,6 +38,8 @@ finish-args:
   # notification area's icon.
   - --talk-name=org.freedesktop.secrets
   - --talk-name=org.kde.StatusNotifierWatcher
+  # Notices: a paste of files copied on the remote shows how its copy is going.
+  - --talk-name=org.freedesktop.Notifications
 cleanup:
   - /include
   - /lib/pkgconfig
@@ -114,8 +116,8 @@ modules:
         tag: 1.17.0
         commit: b974e7cf2ee7392134cc12c08b76a068cf250dd8
 
-  # FreeRDP's clipboard file copy is built with FUSE; in the sandbox it works only where
-  # fusermount3 can be reached.
+  # FreeRDP's clipboard file copy is built with FUSE. The sandbox has no fusermount3, so
+  # the mount fails there and files copied on the remote are copied when pasted instead.
   - name: fuse3
     buildsystem: meson
     config-opts:

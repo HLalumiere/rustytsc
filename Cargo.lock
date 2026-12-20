@@ -1374,6 +1374,7 @@ dependencies = [
  "cairo-rs",
  "freerdp",
  "freerdp-sys",
+ "gio",
  "glow",
  "hostproto",
  "khronos-egl",
