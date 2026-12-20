@@ -65,11 +65,12 @@ jobs:
   # keyring and sound server (tests/smoke/headless-env.sh): the test server end to end,
   # the manager's tabs and the app's preferences with fake sessions, the session's window,
   # the app's dialogs and questions, shortcuts, input, several outputs, sign-in, the
-  # clipboard, remote sound, the display and the pointer, drives and location on our own
-  # test server (tests/testserver), files from elsewhere and the keyring's prompt, and the
-  # live cases that need no one (livetest run --unattended). Each step runs even when an
-  # earlier one failed, so one failure doesn't hide the others. Started by hand
-  # (workflow_dispatch), remote sound plays for ten minutes instead of 90 s.
+  # clipboard, remote sound, the display and the pointer, drives and location, and sound,
+  # clipboard and drives after a reconnect, on our own test server (tests/testserver),
+  # files from elsewhere and the keyring's prompt, and the live cases that need no one
+  # (livetest run --unattended). Each step runs even when an earlier one failed, so one
+  # failure doesn't hide the others. Started by hand (workflow_dispatch), remote sound
+  # plays for ten minutes instead of 90 s.
   smoke:
     name: Smoke tests (headless desktop)
     if: github.event_name != 'schedule'
@@ -170,6 +171,11 @@ jobs:
         env:
           SMOKE_REQUIRE_PROMPTER: 1
         run: bash tests/smoke/headless-env.sh bash scripts/consent-smoke.sh
+      - name: Sound, clipboard and drives after a reconnect, on our own test server
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          SMOKE_REQUIRE_PIPEWIRE: 1
+        run: bash tests/smoke/headless-env.sh bash scripts/reconnect-smoke.sh
       - name: The live cases that need no one
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: bash scripts/live-smoke.sh --results-dir "$RUNNER_TEMP/live"
@@ -217,6 +223,7 @@ jobs:
             /tmp/rt-consent/*.log
             /tmp/rt-consent/*/*.log
             /tmp/rt-consent/*.png
+            /tmp/rt-reconnect/*.log
           if-no-files-found: ignore
           retention-days: 7
 

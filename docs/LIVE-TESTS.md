@@ -64,6 +64,7 @@ Cases marked `test_server = true` (a session's setup, or a lone case) connect to
 | `scripts/sound-smoke.sh` | G1, G3, G5, G4 (CI), R9 (CI: review findings 12 and 30) |
 | `scripts/display-smoke.sh` | B2, C6, D7, E7, U14 and U15 (resize and pointer) |
 | `scripts/devices-smoke.sh` | I1, I2, L4, and the server's half of A9 and A10 |
+| `scripts/reconnect-smoke.sh` | A24 (sound, the clipboard both ways and the home drive, before the cut and on the connection that comes back) |
 | `scripts/consent-smoke.sh` | U25 (R19: an .rtd from someone else, from the command line), A29 (the keyring unlocked through its prompt) |
 
 R3 to R7, R9 and R15 to R18 aren't cases of the catalogue: they check fixes from the code review of 2026-12-19 ([SMOKE-PLAN.md](SMOKE-PLAN.md) lists them). Two more are cases now: R19 (an `.rtd` from someone else comes in restricted, review finding 7) is U25, and R20 (a remembered consent answer holds only for the same KDC proxy, finding 11) is A33 to A35, which the unattended run covers whole.

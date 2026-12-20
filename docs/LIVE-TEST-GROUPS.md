@@ -196,6 +196,7 @@ The whole live test in run order: 81 groups, one connection each. Each group lis
 - Needs you, in order:
   1. **A15** Auto-reconnect after the connection breaks
   2. **A24** Sound, clipboard and drives after a reconnect
+- Without anyone, in part: scripts/reconnect-smoke.sh, on our own test server: A24's sound played, text both ways and the home drive listed before the cut (`--test-drop=tcp:20`) and again on the new connection, where the text copied before the cut pastes too; the same session process all along.
 
 ## 28. `udp-tunnel-break`: auto-reconnect after the UDP tunnel breaks
 - Automatic. Cuts the UDP tunnel 20 s in; needs UDP 3389 to the host, as H5.

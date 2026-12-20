@@ -1195,6 +1195,10 @@ require_log = ["stats: Renderer"]
 
 # --- Channels after a reconnect (last, so earlier groups keep their numbers)
 
+# In part unattended, on our own test server: sound blocks played, text both ways and the
+# home drive listed, before the cut and again on the new connection (by its number),
+# where the text copied before the cut pastes too, the same process all along:
+# scripts/reconnect-smoke.sh. Sound heard again and Windows' own apps stay live.
 [[case]]
 id = "A24"
 area = "connection"
