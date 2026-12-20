@@ -243,6 +243,10 @@ pub(crate) struct Local {
     maximizing: bool,
     /// It has drawn once (its Wayland window is mapped).
     mapped: bool,
+    /// Its style made it a popup ([`RemoteWindow::is_popup`]) when it was made; it may
+    /// still be a toplevel, when there was no toplevel to go on. Made again only when
+    /// the style changes, not when a toplevel to go on turns up.
+    style_popup: bool,
     /// A popup's parts cut off (left, top, right, bottom), as shown: where it leaves its
     /// parent window left or above (see `popup_crop`), and right and bottom to an even
     /// size at 200 % (see `popup_cut`).
@@ -625,12 +629,40 @@ impl App {
         // largest (`Rail::place`).
         let big = layout.monitors.iter().max_by_key(|m| i64::from(m.right - m.left) * i64::from(m.bottom - m.top));
         let scale = big.map_or(1.0, |m| f64::from(m.desktop_scale_factor) / 100.0);
+        let mut rescaled = Vec::new();
         if let Some(r) = self.rail.as_mut() {
             if r.scale != scale && crate::flags::debug("rail") {
                 rail_log!("windows show at scale {scale}");
             }
+            let s = if scale > 0.0 { scale } else { 1.0 };
+            if r.scale() != s {
+                // The windows already shown take the new scale: their pictures, sizes and
+                // places (a popup's, with its next sync).
+                for (id, w) in r.windows.iter_mut() {
+                    let Some(l) = w.local.as_mut() else { continue };
+                    if let Some(t) = l.gl.as_mut() {
+                        t.set_scale(s);
+                    }
+                    if let Role::Toplevel(win) = &l.role {
+                        if l.show != SW_MAXIMIZE && l.show != SW_MINIMIZE {
+                            win.set_min_size(Some(to_local(l.size, s)));
+                            win.set_max_size(Some(to_local(l.size, s)));
+                            win.commit();
+                        }
+                    }
+                    l.shown = (0, 0);
+                    l.dirty = true;
+                    rescaled.push(*id);
+                }
+            }
             r.scale = scale;
             r.layout = Some((layout, selected));
+        }
+        if !rescaled.is_empty() {
+            let qh = self.qh();
+            for id in rescaled {
+                self.rail_sync(id, &qh);
+            }
         }
     }
 
@@ -807,8 +839,12 @@ impl App {
         } else {
             // A resize: Windows' size loop ends at once (no Snap Layouts bar for those),
             // and the sizes are sent as the compositor resizes (`rail_configure`).
-            self.rail_start_resize(id, kind);
-            return self.rail_release((i32::from(at.0), i32::from(at.1)));
+            // A keyboard move or size (Alt+Space, then Move or Size) has no edge and no
+            // button down: nothing to release, Windows' keyboard loop runs as it is.
+            if self.rail_start_resize(id, kind) {
+                self.rail_release((i32::from(at.0), i32::from(at.1)));
+            }
+            return;
         }
         // For a move, (x, y) is the pointer relative to the window. Windows' own loop
         // keeps running until the local one is over (ending it at once leaves Windows
@@ -1055,7 +1091,7 @@ impl App {
 
     /// Bring window `id`'s Wayland window in line with its remote state.
     fn rail_sync(&mut self, id: u32, qh: &QueueHandle<Self>) {
-        {
+        let resync: Vec<u32> = {
             let desk = { let d = self.shared.desktop(); (d.width, d.height) };
             let frames_run = self.gpu.as_ref().map_or(0, |g| g.frames_run());
             let Self { rail, compositor, xdg_shell, subcompositor, viewporter, title: app_title, loop_handle, toplevel_icons, pool, .. } = self;
@@ -1065,8 +1101,9 @@ impl App {
             let Some(r) = rail.windows.get(&id) else { return };
             let (visible, is_popup, size, offset, owner, show) = (r.visible(screen), r.is_popup(), r.size, r.offset, r.owner, r.show);
             let title = if r.title.is_empty() { app_title.clone() } else { r.title.clone() };
-            let current = r.local.as_ref().map(|l| match &l.role {
-                Role::Popup { parent, .. } => Some(*parent),
+            // The toplevel it is on now, if a popup, with that one's remote position.
+            let on_now = r.local.as_ref().and_then(|l| match &l.role {
+                Role::Popup { parent, .. } => rail.windows.get(parent).map(|w| (*parent, w.offset)),
                 Role::Toplevel(_) => None,
             });
             // The toplevel a popup goes on: its owner's, else the focused window's, else
@@ -1078,7 +1115,9 @@ impl App {
                     _ => None,
                 }
             };
-            let any_top = rail.windows.keys().copied().find_map(top);
+            // Any: one on screen first (one never mapped may never show).
+            let mapped = |k: &u32| rail.windows.get(k).is_some_and(|w| w.local.as_ref().is_some_and(|l| l.mapped));
+            let any_top = rail.windows.keys().copied().filter(mapped).find_map(top).or_else(|| rail.windows.keys().copied().find_map(top));
             let (parent, why) = match top(owner) {
                 Some(t) => (Some(t), "its owner"),
                 None => match rail.focused.and_then(top) {
@@ -1099,13 +1138,22 @@ impl App {
             let popup = is_popup && parent.is_some() && subcompositor.is_some();
             let parent_at = parent.as_ref().map(|(k, o, ..)| (*k, *o));
             let entry = rail.windows.get_mut(&id).expect("present");
-            if !visible || current.is_some_and(|p| p.is_some() != popup) {
-                // Hidden, or changed kind (a popup becoming a dialog): starts over.
+            if !visible || entry.local.as_ref().is_some_and(|l| l.style_popup != is_popup) {
+                // Hidden, or changed kind (a popup becoming a dialog): starts over. Its
+                // popups go with its surface, as when it is deleted; they come back on
+                // it when it shows again.
                 entry.local = None;
+                for w in rail.windows.values_mut() {
+                    if matches!(&w.local, Some(Local { role: Role::Popup { parent, .. }, .. }) if *parent == id) {
+                        w.local = None;
+                    }
+                }
                 if !visible {
                     return;
                 }
             }
+            let entry = rail.windows.get_mut(&id).expect("present");
+            let mut made_toplevel = false;
             match entry.local.as_mut() {
                 None => {
                     // A window showing while the session logs off holds the logoff up (a
@@ -1135,6 +1183,7 @@ impl App {
                             window.set_max_size(Some(to_local(size, scale)));
                             icon_buffers = toplevel_icons.set(&window, &icons, pool, qh);
                             window.commit();
+                            made_toplevel = true;
                             Role::Toplevel(window)
                         }
                     };
@@ -1161,7 +1210,7 @@ impl App {
                         });
                     }
                     let opened_in = frames_run;
-                    entry.local = Some(Local { gl: None, viewport, role, size, configured, frame_pending: false, dirty: true, resize: None, anchor: (false, false), awaiting_size: false, sent: None, sent_at: None, sent_size: None, show: 0, place_tries: 0, shown: (0, 0), unmaximizing: false, maximizing: false, maximized: false, maximized_size: None, mapped: false, crop: (0, 0, 0, 0), shown_crop: (0, 0, 0, 0), placed, opened_in, opened_at: std::time::Instant::now(), icon_buffers, outputs: Vec::new(), screen: None });
+                    entry.local = Some(Local { gl: None, viewport, role, size, configured, frame_pending: false, dirty: true, resize: None, anchor: (false, false), awaiting_size: false, sent: None, sent_at: None, sent_size: None, show: 0, place_tries: 0, shown: (0, 0), unmaximizing: false, maximizing: false, maximized: false, maximized_size: None, mapped: false, crop: (0, 0, 0, 0), shown_crop: (0, 0, 0, 0), placed, opened_in, opened_at: std::time::Instant::now(), icon_buffers, outputs: Vec::new(), screen: None, style_popup: is_popup });
                     rail.shown_once = true;
                 }
                 Some(l) => {
@@ -1213,9 +1262,10 @@ impl App {
 
             }
             if let Role::Popup { sub, parent: p, .. } = &l.role {
-                // Placed relative to its parent (applies with the parent's next commit),
-                // cut where it sticks out left or above.
-                if let Some((_, poff)) = parent_at.filter(|(k, ..)| k == p) {
+                // Placed relative to the toplevel it is on (applies with that one's next
+                // commit), whichever this pass would pick now, cut where it sticks out
+                // left or above.
+                if let Some((_, poff)) = parent_at.filter(|(k, ..)| k == p).or(on_now.filter(|(k, ..)| k == p)) {
                     let at = (offset.0 - poff.0, offset.1 - poff.1);
                     l.crop = popup_cut(at, size, scale);
                     let pos = offset_to_local((at.0 + l.crop.0 as i32, at.1 + l.crop.1 as i32), scale);
@@ -1224,8 +1274,17 @@ impl App {
                     l.placed = true;
                 }
             }
-        }
+            // Shown (again): its popups still up come back on it.
+            if made_toplevel {
+                rail.windows.iter().filter(|(k, w)| **k != id && w.owner == id && w.local.is_none() && w.is_popup()).map(|(k, _)| *k).collect()
+            } else {
+                Vec::new()
+            }
+        };
         self.rail_place(id);
+        for p in resync {
+            self.rail_sync(p, qh);
+        }
         self.rail_present(qh);
     }
 
