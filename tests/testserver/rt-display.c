@@ -2,13 +2,18 @@
  * rt-server's module for the display and the pointer (rt-server.h). Licensed as rt-server.c
  * (Apache-2.0).
  *
- * Display Control (disp, MS-RDPEDISP, a dynamic channel): opened once drdynvc is ready,
- * its capabilities sent at once (16 monitors at most). Each monitor layout the client
- * sends is logged, then the desktop takes the layout's size (the box around its
+ * Display Control (disp, MS-RDPEDISP, a dynamic channel): opened once drdynvc is ready;
+ * once the client has opened it too, its capabilities are sent (16 monitors at most):
+ *   connection N: display control: open, capabilities sent
+ * (or "the client didn't open it": then nothing is sent on it). Each monitor layout the
+ * client sends is logged, then the desktop takes the layout's size (the box around its
  * monitors): DesktopWidth and DesktopHeight, then a reactivation (update->DesktopResize),
  * after which rt-server.c draws the desktop again at the new size. Logged:
  *   connection N: layout M monitor(s): WxH at X,Y primary; WxH at X,Y
  *   connection N: resized to WxH          (or "held: not resized", "already WxH")
+ * The channel is read here, in the connection's thread, as the mouse cursor channel is:
+ * FreeRDP's server side of it (disp_main.c) sends its capabilities whether the client
+ * opened the channel or not, and a client that didn't logs an error for them.
  *
  * The pointer, on command: the main channel's pointer updates (PointerNew, PointerColor,
  * PointerCached, PointerSystem), and the mouse cursor channel (MS-RDPEMSC, dynamic),
@@ -54,7 +59,7 @@
 #include <freerdp/pointer.h>
 #include <freerdp/channels/wtsvc.h>
 #include <freerdp/channels/rdpemsc.h>
-#include <freerdp/server/disp.h>
+#include <freerdp/channels/disp.h>
 
 #include "rt-server.h"
 
@@ -68,20 +73,16 @@ static BOOL grid;
 typedef struct
 {
 	rtPeerContext* c;
-	DispServerContext* disp;
-	/* The connection's thread only: */
+	/* All of it the connection's thread's: */
+	HANDLE dc;                 /* Display Control */
 	HANDLE mc;                 /* the mouse cursor channel */
-	BOOL disp_tried, mc_tried; /* opened, or tried to */
+	BOOL dc_tried, mc_tried;   /* opened, or tried to */
+	BOOL dc_open, dc_refused;  /* the client opened it (capabilities sent), or didn't */
 	BOOL mc_confirmed, mc_refused;
 	BOOL hold;
 	BOOL idle;         /* hidden until a motion */
 	UINT16 last_slot;  /* the last main-channel shape shown */
 	pMouseEvent mouse; /* the handler there was before ours (or none) */
-	/* Guards the rest: disp's thread writes it. */
-	CRITICAL_SECTION lock;
-	BOOL layout; /* a layout waits */
-	UINT32 count;
-	DISPLAY_CONTROL_MONITOR_LAYOUT monitors[MAX_MONITORS];
 } rtDisplay;
 
 static rtDisplay* of(rtPeerContext* c)
@@ -94,26 +95,6 @@ static BOOL display_option(const char* arg)
 	if (strcmp(arg, "--display-grid") != 0)
 		return FALSE;
 	grid = TRUE;
-	return TRUE;
-}
-
-/* disp's thread: keep the layout (the newest wins) for the connection's thread. */
-static UINT on_layout(DispServerContext* context, const DISPLAY_CONTROL_MONITOR_LAYOUT_PDU* pdu)
-{
-	rtDisplay* d = context->custom;
-	EnterCriticalSection(&d->lock);
-	d->count = pdu->NumMonitors < MAX_MONITORS ? pdu->NumMonitors : MAX_MONITORS;
-	memcpy(d->monitors, pdu->Monitors, d->count * sizeof(d->monitors[0]));
-	d->layout = TRUE;
-	LeaveCriticalSection(&d->lock);
-	rt_wake(d->c);
-	return CHANNEL_RC_OK;
-}
-
-static BOOL disp_id_assigned(DispServerContext* context, UINT32 id)
-{
-	WINPR_UNUSED(context);
-	WINPR_UNUSED(id);
 	return TRUE;
 }
 
@@ -146,7 +127,6 @@ static BOOL display_init(rtPeerContext* c)
 	rtDisplay* d = calloc(1, sizeof(*d));
 	if (!d)
 		return FALSE;
-	InitializeCriticalSection(&d->lock);
 	d->c = c;
 	c->m[RT_DISPLAY] = d;
 	return TRUE;
@@ -287,49 +267,155 @@ static void follow(rtDisplay* d, const DISPLAY_CONTROL_MONITOR_LAYOUT* m, UINT32
 	resize(d->c, (UINT32)(x1 - x0), (UINT32)(y1 - y0));
 }
 
+/* A dynamic channel by its name (NULL if it can't be). */
+static HANDLE open_dvc(rtPeerContext* c, const char* name)
+{
+	ULONG* id = NULL;
+	DWORD len = 0;
+	HANDLE h = NULL;
+	if (WTSQuerySessionInformationA(c->vcm, WTS_CURRENT_SESSION, WTSSessionId, (LPSTR*)&id,
+	                                &len) &&
+	    id)
+	{
+		/* Not written to: the API just lacks the const. */
+		h = WTSVirtualChannelOpenEx(*id, (LPSTR)name, WTS_CHANNEL_OPTION_DYNAMIC);
+		WTSFreeMemory(id);
+	}
+	return h;
+}
+
 /* Both channels, once drdynvc is ready: each opened once, whatever comes of it. */
 static void open_channels(rtDisplay* d)
 {
 	rtPeerContext* c = d->c;
-	if (!d->disp_tried)
+	if (!d->dc_tried)
 	{
-		d->disp_tried = TRUE;
-		if (!(d->disp = disp_server_context_new(c->vcm)))
-			rt_say("connection %u: display control: no context", c->id);
-		else
-		{
-			d->disp->custom = d;
-			d->disp->rdpcontext = &c->_p;
-			d->disp->MaxNumMonitors = MAX_MONITORS;
-			d->disp->MaxMonitorAreaFactorA = 8192;
-			d->disp->MaxMonitorAreaFactorB = 8192;
-			d->disp->DispMonitorLayout = on_layout;
-			d->disp->ChannelIdAssigned = disp_id_assigned;
-			/* The capabilities follow the channel's creation on the wire: the client
-			 * reads them once it has opened it. */
-			const UINT rc = d->disp->Open(d->disp);
-			const UINT caps = rc ? rc : d->disp->DisplayControlCaps(d->disp);
-			rt_say("connection %u: display control: %s", c->id,
-			       rc ? "opening failed"
-			          : (caps ? "sending the capabilities failed" : "opened, capabilities sent"));
-		}
+		d->dc_tried = TRUE;
+		d->dc = open_dvc(c, DISP_DVC_CHANNEL_NAME);
+		rt_say("connection %u: display control: %s", c->id, d->dc ? "opening" : "opening failed");
 	}
 	if (!d->mc_tried)
 	{
 		d->mc_tried = TRUE;
-		ULONG* id = NULL;
-		DWORD len = 0;
-		if (WTSQuerySessionInformationA(c->vcm, WTS_CURRENT_SESSION, WTSSessionId, (LPSTR*)&id,
-		                                &len) &&
-		    id)
-		{
-			d->mc = WTSVirtualChannelOpenEx(*id, RDPEMSC_DVC_CHANNEL_NAME,
-			                                WTS_CHANNEL_OPTION_DYNAMIC);
-			WTSFreeMemory(id);
-		}
+		d->mc = open_dvc(c, RDPEMSC_DVC_CHANNEL_NAME);
 		rt_say("connection %u: mouse cursor channel: %s", c->id,
 		       d->mc ? "opening" : "opening failed");
 	}
+}
+
+/* Whether the client opened a dynamic channel: 1 yes, 0 not yet, -1 it didn't (refused,
+ * or gone). */
+static int dvc_ready(HANDLE h)
+{
+	void* buf = NULL;
+	DWORD len = 0;
+	if (!WTSVirtualChannelQuery(h, WTSVirtualChannelReady, &buf, &len))
+		return -1;
+	const BOOL ready = buf && len >= sizeof(BOOL) && *(BOOL*)buf;
+	WTSFreeMemory(buf);
+	return ready ? 1 : 0;
+}
+
+/* The next whole message on a channel, NULL when there is none (the caller frees it). */
+static BYTE* dvc_message(HANDLE h, ULONG* n)
+{
+	ULONG size = 0;
+	if (!WTSVirtualChannelRead(h, 0, NULL, 0, &size))
+		return NULL;
+	BYTE* buf = malloc(size ? size : 1);
+	if (!buf)
+		return NULL;
+	if (!WTSVirtualChannelRead(h, 0, (PCHAR)buf, size, n))
+	{
+		free(buf);
+		return NULL;
+	}
+	return buf;
+}
+
+static UINT32 le32(const BYTE* p)
+{
+	return p[0] | (p[1] << 8) | ((UINT32)p[2] << 16) | ((UINT32)p[3] << 24);
+}
+
+static void put32(BYTE* p, UINT32 v)
+{
+	for (size_t i = 0; i < 4; i++)
+		p[i] = (BYTE)(v >> (8 * i));
+}
+
+/* Display Control (the connection's thread): the client's opening, then the capabilities
+ * (MS-RDPEDISP 2.2.2.1), then its layouts (2.2.2.2: the header, the monitors' size and
+ * count, then 40 bytes a monitor). Of several layouts in one turn the last is followed. */
+static void dc_poll(rtDisplay* d)
+{
+	rtPeerContext* c = d->c;
+	if (!d->dc || d->dc_refused)
+		return;
+	if (!d->dc_open)
+	{
+		const int ready = dvc_ready(d->dc);
+		if (ready < 0)
+		{
+			d->dc_refused = TRUE;
+			rt_say("connection %u: display control: the client didn't open it", c->id);
+			return;
+		}
+		if (ready == 0)
+			return;
+		BYTE caps[20] = { 0 };
+		put32(caps, DISPLAY_CONTROL_PDU_TYPE_CAPS);
+		put32(caps + 4, sizeof(caps));
+		put32(caps + 8, MAX_MONITORS);
+		put32(caps + 12, 8192);
+		put32(caps + 16, 8192);
+		ULONG written = 0;
+		d->dc_open = TRUE;
+		const BOOL ok = WTSVirtualChannelWrite(d->dc, (PCHAR)caps, sizeof(caps), &written) &&
+		                written == sizeof(caps);
+		rt_say("connection %u: display control: %s", c->id,
+		       ok ? "open, capabilities sent" : "open, sending the capabilities failed");
+	}
+	DISPLAY_CONTROL_MONITOR_LAYOUT m[MAX_MONITORS];
+	UINT32 count = 0;
+	BOOL got = FALSE;
+	BYTE* buf = NULL;
+	ULONG n = 0;
+	while ((buf = dvc_message(d->dc, &n)))
+	{
+		const UINT32 type = n >= 8 ? le32(buf) : 0;
+		const UINT32 size = n >= 16 ? le32(buf + 8) : 0;
+		const UINT32 num = n >= 16 ? le32(buf + 12) : 0;
+		if (type != DISPLAY_CONTROL_PDU_TYPE_MONITOR_LAYOUT || n < 16 ||
+		    size != DISPLAY_CONTROL_MONITOR_LAYOUT_SIZE || num > MAX_MONITORS ||
+		    16 + (size_t)num * size > n)
+		{
+			rt_say("connection %u: display control: unexpected message (%lu bytes, type %" PRIu32
+			       ", %" PRIu32 " monitor(s) of %" PRIu32 " bytes)",
+			       c->id, (unsigned long)n, type, num, size);
+			free(buf);
+			continue;
+		}
+		for (UINT32 i = 0; i < num; i++)
+		{
+			const BYTE* p = buf + 16 + (size_t)i * size;
+			m[i] = (DISPLAY_CONTROL_MONITOR_LAYOUT){ .Flags = le32(p),
+				                                     .Left = (INT32)le32(p + 4),
+				                                     .Top = (INT32)le32(p + 8),
+				                                     .Width = le32(p + 12),
+				                                     .Height = le32(p + 16),
+				                                     .PhysicalWidth = le32(p + 20),
+				                                     .PhysicalHeight = le32(p + 24),
+				                                     .Orientation = le32(p + 28),
+				                                     .DesktopScaleFactor = le32(p + 32),
+				                                     .DeviceScaleFactor = le32(p + 36) };
+		}
+		count = num;
+		got = TRUE;
+		free(buf);
+	}
+	if (got)
+		follow(d, m, count);
 }
 
 /* Write one message on the mouse cursor channel. */
@@ -347,15 +433,15 @@ static void mc_poll(rtDisplay* d)
 	rtPeerContext* c = d->c;
 	if (!d->mc || d->mc_confirmed || d->mc_refused)
 		return;
-	void* ready = NULL;
-	DWORD len = 0;
-	if (!WTSVirtualChannelQuery(d->mc, WTSVirtualChannelReady, &ready, &len))
+	const int ready = dvc_ready(d->mc);
+	if (ready < 0)
 	{
 		d->mc_refused = TRUE;
 		rt_say("connection %u: mouse cursor channel: the client didn't open it", c->id);
 		return;
 	}
-	WTSFreeMemory(ready);
+	if (ready == 0)
+		return;
 	BYTE buf[256];
 	ULONG n = 0;
 	while (!d->mc_confirmed && WTSVirtualChannelRead(d->mc, 0, (PCHAR)buf, sizeof(buf), &n))
@@ -394,24 +480,11 @@ static BOOL display_poll(rtPeerContext* c)
 	rtDisplay* d = of(c);
 	if (!c->activated)
 		return TRUE;
-	if ((!d->disp_tried || !d->mc_tried) &&
+	if ((!d->dc_tried || !d->mc_tried) &&
 	    WTSVirtualChannelManagerGetDrdynvcState(c->vcm) == DRDYNVC_STATE_READY)
 		open_channels(d);
+	dc_poll(d);
 	mc_poll(d);
-	DISPLAY_CONTROL_MONITOR_LAYOUT m[MAX_MONITORS];
-	UINT32 n = 0;
-	BOOL got = FALSE;
-	EnterCriticalSection(&d->lock);
-	if (d->layout)
-	{
-		got = TRUE;
-		n = d->count;
-		memcpy(m, d->monitors, n * sizeof(m[0]));
-		d->layout = FALSE;
-	}
-	LeaveCriticalSection(&d->lock);
-	if (got)
-		follow(d, m, n);
 	return TRUE;
 }
 
@@ -604,15 +677,10 @@ static void display_free(rtPeerContext* c)
 	rtDisplay* d = of(c);
 	if (!d)
 		return;
-	/* disp's thread first: it calls back into d. */
-	if (d->disp)
-	{
-		(void)d->disp->Close(d->disp);
-		disp_server_context_free(d->disp);
-	}
+	if (d->dc)
+		(void)WTSVirtualChannelClose(d->dc);
 	if (d->mc)
 		(void)WTSVirtualChannelClose(d->mc);
-	DeleteCriticalSection(&d->lock);
 	free(d);
 	c->m[RT_DISPLAY] = NULL;
 }

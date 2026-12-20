@@ -43,7 +43,8 @@
 #   without it C6 is skipped, unless SMOKE_REQUIRE_GPU is set (CI sets it), where it fails.
 #   Interrupted (INT, TERM, a hangup), past 8 minutes, or ended early by an error, it
 #   stops the app, the sessions, the server and sway; killed outright (KILL), the server
-#   still ends a minute after the watchdog would have fired.
+#   still ends a minute after the watchdog would have fired. Every session's log is checked
+#   for FreeRDP's [ERROR] lines too (none in a good run).
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 # Inside the headless environment; --keep keeps it too (its bus, folders and sway).
@@ -129,7 +130,7 @@ mine() { srv | grep -a "^rt-server: connection $CONN: " | sed "s/^rt-server: con
 srv_wait() {
     local i
     for i in $(seq $(( $2 * 10 ))); do mine | grep -aqE -- "$1" && return 0; sleep 0.1; done
-    return 1
+    mine | grep -aqE -- "$1"
 }
 # The case's log (the session's, or the app's with its sessions').
 has() { grep -aqF -- "$1" "$LOG"; }
@@ -179,11 +180,13 @@ named() {
     CONN=$(srv | grep -aoE '^rt-server: connection [0-9]+: from ' | tail -1 | grep -oE '[0-9]+')
     [ -n "$CONN" ] || { fail "$CASE: no connection at the server"; return 1; }
 }
-# settled: Display Control open, and the client's first layout answered, if it sends one
-# (3 s): it needn't when the desktop it connected with is already its size (a tab, at
-# times). A layout it needed and didn't send shows in the pictures: the desktop isn't its size.
+# settled: Display Control open (the client opened it, the server sent its capabilities),
+# and the client's first layout answered, if it sends one (3 s): it needn't when the
+# desktop it connected with is already its size (a tab, at times). A layout it needed and
+# didn't send shows in the pictures: the desktop isn't its size.
 settled() {
-    srv_wait "^display control: opened, capabilities sent$" 10 || { fail "$CASE: Display Control didn't open"; return 1; }
+    srv_wait "^display control: (open, |the client didn't)" 10 && srv_wait "^display control: open, capabilities sent$" 0 \
+        || { fail "$CASE: Display Control didn't open: $(mine | grep -a 'display control' | tr '\n' ';')"; return 1; }
     srv_wait "^(resized to|already) [0-9]+x[0-9]+$" 3
     sleep 1
 }
@@ -200,6 +203,13 @@ end_session() {
     wait "$SPID" 2> /dev/null
     srv_wait "^ended " 10 || fail "$CASE: the server didn't see the connection end"
     has panicked && fail "$CASE: a panic ($(grep -a -m1 panicked "$LOG"))"
+    no_errors
+}
+# no_errors: no FreeRDP [ERROR] line in the case's log (a channel used before the client
+# opened it, a PDU it couldn't read).
+no_errors() {
+    grep -aq '\[ERROR\]' "$LOG" && fail "$CASE: an error in its log: $(grep -a -m2 '\[ERROR\]' "$LOG" | tr '\n' ';')"
+    return 0
 }
 
 # win_cmd ACTION: a sway command for the case's window (WIN), then until the server
@@ -421,6 +431,7 @@ stop_app() {
     wait "$APP" 2> /dev/null
     [ -n "${CONN:-}" ] && { srv_wait "^ended " 10 || fail "$CASE: the server didn't see the connection end"; }
     grep -aq panicked "$LOG" && fail "$CASE: a panic ($(grep -a -m1 panicked "$LOG"))"
+    no_errors
 }
 # a_shape: a new shape's line in the session's log.
 SHAPE32='^cursor: [0-9.]+ s: new [0-9]+: sent 32x32, 32 bpp, masks 4096 \+ 128 bytes; .* other 1024, partial 0$'
@@ -463,6 +474,24 @@ if want B2; then
         win_cmd "resize set 1001 701"
         followed "$WHAT" 1000x701 && odd "$WHAT" odd window
         end_session
+    fi
+    # The control: dynamic resolution off, the client doesn't open Display Control; the
+    # server sees that and sends nothing on it (the client would log an error), and a
+    # resize brings no layout.
+    session B2b "screen mode id:i:1" "dynamic resolution:i:0"
+    if rt_wait "$LOG" "signed in to the remote computer|^Connection failed|panicked" 40 && has "signed in to the remote computer" \
+        && wait_wins 1 . 10 "$APP_ID" && named; then
+        srv_wait "^display control: (open, |the client didn't)" 10
+        mine | grep -aqx "display control: the client didn't open it" \
+            && pass "B2b (control): dynamic resolution off: the server sees Display Control refused" \
+            || fail "B2b (control): $(mine | grep -a 'display control' | tr '\n' ';')"
+        WHAT="B2b (control): a resize"
+        win_cmd "floating enable, resize set 1100 750"
+        [[ "$GOT" != *"layout "* ]] && pass "$WHAT brings no layout" || fail "$WHAT: got $GOT"
+        WIN_T0=
+        end_session
+    else
+        fail "B2b (control): no session"; tail -3 "$LOG"
     fi
 fi
 
