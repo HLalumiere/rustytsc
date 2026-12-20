@@ -199,7 +199,8 @@ impl App {
         self.clip.offered = false;
         let list: Vec<(u32, Option<&str>)> = formats.iter().map(|f| (f.id, f.name.as_deref())).collect();
         self.clip.remote = clipformat::remote_formats(&list);
-        // Remote files only where they can be pasted (FreeRDP's FUSE mount works).
+        // Remote files only where both sides do file copy (pasted through FreeRDP's FUSE
+        // mount, or copied when pasted where it can't be made).
         let files_ok = self.session.as_ref().is_some_and(|s| s.clipboard_files().available());
         self.clip.remote.retain(|r| files_ok || r.kind() != Kind::Files);
         debug(|| format!("remote offers {list:?}; using {:?}", self.clip.remote));
@@ -238,7 +239,10 @@ impl App {
                 let tx = tx.clone();
                 std::thread::spawn(move || {
                     let data = match remote {
-                        Remote::Files(_) => files.and_then(|f| f.uris_from_server(&d)),
+                        Remote::Files(_) => files.and_then(|f| {
+                            let mut notice = crate::notify::Paste::default();
+                            f.uris_from_server(&d, &mut |c| notice.update(c))
+                        }),
                         _ => remote.to_local(&d),
                     };
                     let _ = tx.send(Event::Clip(ClipEvent::Converted { kind, data }));

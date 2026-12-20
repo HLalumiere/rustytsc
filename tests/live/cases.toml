@@ -688,6 +688,7 @@ expect = [
     { see = "Two files from remote Explorer arrive whole, with their names.", do = ["Paste them in a local file manager, or:", "$ wl-paste -t text/uri-list"] },
     { see = "A local file arrives on the remote desktop.", do = ["Copy it in a file manager, or:", "$ wl-copy -t text/uri-list file:///etc/hostname"] },
     "A large file copies too (it streams on demand).",
+    "Without FUSE (the Flatpak), a notice pops up once while files copy.",
 ]
 require_log = ["remote Files data:", "server pastes format 0xc0f3"]
 

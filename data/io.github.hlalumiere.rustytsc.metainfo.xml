@@ -46,6 +46,11 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.86.10" date="2026-12-19" type="development">
+      <description>
+        <p>Files copied on the remote computer can be pasted in the Flatpak: they are copied first, and a notification shows how a long copy is going.</p>
+      </description>
+    </release>
     <release version="0.86.9" date="2026-12-19" type="development">
       <description>
         <p>Maximized remote programs fit inside the desktop's own bars, such as GNOME's top bar and dock, instead of running past them.</p>

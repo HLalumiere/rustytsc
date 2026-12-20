@@ -1,0 +1,228 @@
+//! Desktop notifications (org.freedesktop.Notifications): for now, how a paste of files
+//! copied on the remote is going, where they are copied before the paste goes ahead (see
+//! `freerdp::ClipFiles::uris_from_server`). The local app shows nothing while it waits,
+//! so a copy that takes more than a moment says so here, and the notice goes when the
+//! paste does.
+
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use freerdp::Copying;
+use gio::glib::{self, prelude::ToVariant};
+
+/// The launcher's desktop file, so the notice carries its name and icon.
+const DESKTOP_ENTRY: &str = "io.github.hlalumiere.rustytsc";
+/// A copy shorter than this shows nothing.
+const QUIET: Duration = Duration::from_secs(1);
+/// The notice is updated at most this often.
+const EVERY: Duration = Duration::from_secs(2);
+/// Not before its banner has gone, though: GNOME pops a notice updated while its banner
+/// shows (about 4 s) up again.
+const BANNER: Duration = Duration::from_secs(6);
+
+/// The session bus, once (`None` without one).
+fn bus() -> Option<&'static gio::DBusConnection> {
+    static BUS: OnceLock<Option<gio::DBusConnection>> = OnceLock::new();
+    BUS.get_or_init(|| gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).ok()).as_ref()
+}
+
+/// Show a notice, replacing `replaces` (0: a new one); its id, 0 if it couldn't.
+/// `percent` is a progress hint some desktops draw as a bar. With `banner` it is of
+/// normal urgency (it pops up), else low (GNOME shows it only in its list).
+fn show(replaces: u32, banner: bool, summary: &str, body: &str, percent: Option<i32>) -> u32 {
+    let Some(bus) = bus() else { return 0 };
+    let args = notify_args(replaces, banner, summary, body, percent);
+    let reply = bus.call_sync(
+        Some("org.freedesktop.Notifications"),
+        "/org/freedesktop/Notifications",
+        "org.freedesktop.Notifications",
+        "Notify",
+        Some(&args),
+        Some(glib::VariantTy::new("(u)").expect("a valid type")),
+        gio::DBusCallFlags::NONE,
+        2000,
+        gio::Cancellable::NONE,
+    );
+    match reply {
+        Ok(r) => r.child_value(0).get::<u32>().unwrap_or(0),
+        Err(e) => {
+            eprintln!("notify: {e}");
+            0
+        }
+    }
+}
+
+/// Notify's arguments.
+fn notify_args(replaces: u32, banner: bool, summary: &str, body: &str, percent: Option<i32>) -> glib::Variant {
+    let hints = glib::VariantDict::new(None);
+    hints.insert_value("desktop-entry", &DESKTOP_ENTRY.to_variant());
+    hints.insert_value("urgency", &u8::from(banner).to_variant());
+    if let Some(p) = percent {
+        hints.insert_value("value", &p.to_variant());
+    }
+    // Child by child: a tuple's `to_variant` would box the hints (`v`, not `a{sv}`).
+    glib::Variant::tuple_from_iter([
+        "rustytsc".to_variant(),
+        replaces.to_variant(),
+        DESKTOP_ENTRY.to_variant(),
+        summary.to_variant(),
+        body.to_variant(),
+        Vec::<String>::new().to_variant(),
+        hints.end(),
+        (-1i32).to_variant(),
+    ])
+}
+
+/// Take notice `id` away.
+fn close(id: u32) {
+    let Some(bus) = bus() else { return };
+    let _ = bus.call_sync(
+        Some("org.freedesktop.Notifications"),
+        "/org/freedesktop/Notifications",
+        "org.freedesktop.Notifications",
+        "CloseNotification",
+        Some(&(id,).to_variant()),
+        None,
+        gio::DBusCallFlags::NONE,
+        2000,
+        gio::Cancellable::NONE,
+    );
+}
+
+/// The notice for one paste that copies files.
+#[derive(Default)]
+pub struct Paste {
+    started: Option<Instant>,
+    files: usize,
+    bytes: u64,
+    first: String,
+    /// The notice shown, 0 for none yet.
+    id: u32,
+    /// It is the quiet one, which updates show in (see [`Paste::update`]).
+    quiet: bool,
+    /// When it was first shown, and last updated.
+    first_at: Option<Instant>,
+    shown_at: Option<Instant>,
+}
+
+impl Paste {
+    /// How the copy is going (from the copy's thread).
+    pub fn update(&mut self, c: Copying) {
+        match c {
+            Copying::Started { files, bytes, first } => {
+                (self.files, self.bytes, self.first) = (files, bytes, first);
+                self.started = Some(Instant::now());
+            }
+            Copying::Progress { done } => {
+                let now = Instant::now();
+                let late = self.started.is_some_and(|t| now - t >= QUIET);
+                if late && due(now, self.first_at, self.shown_at) {
+                    let (summary, body, percent) = progress_text(self.files, &self.first, done, self.bytes);
+                    // A banner first. GNOME pops a notice up again at its first update
+                    // even when that makes it low urgency, so updates go to a quiet
+                    // notice of their own, which takes the banner's place.
+                    if self.id != 0 && !self.quiet {
+                        close(self.id);
+                        self.id = 0;
+                        self.quiet = true;
+                    }
+                    self.id = show(self.id, !self.quiet, &summary, &body, percent);
+                    self.first_at.get_or_insert(now);
+                    self.shown_at = Some(now);
+                }
+            }
+            Copying::Done | Copying::Stopped => {
+                if self.id != 0 {
+                    close(self.id);
+                    self.id = 0;
+                }
+            }
+            Copying::Failed(why) => {
+                // A new notice, so it pops up (an update wouldn't).
+                if self.id != 0 {
+                    close(self.id);
+                }
+                self.quiet = false;
+                self.id = show(0, true, "Files from the remote computer weren't pasted", &format!("Copying them failed: {why}"), None);
+            }
+        }
+    }
+}
+
+/// Whether the notice may be shown or updated `now`, first shown at `first` and last at `last`.
+fn due(now: Instant, first: Option<Instant>, last: Option<Instant>) -> bool {
+    match (first, last) {
+        (Some(f), Some(l)) => now - f >= BANNER && now - l >= EVERY,
+        _ => true,
+    }
+}
+
+/// The notice's summary, body and percentage for `done` of `bytes` copied.
+pub fn progress_text(files: usize, first: &str, done: u64, bytes: u64) -> (String, String, Option<i32>) {
+    let what = if files == 1 { first.to_string() } else { format!("{files} files, starting with {first}") };
+    let summary = "Copying from the remote computer to paste".to_string();
+    if bytes == 0 {
+        return (summary, format!("{what}: {} copied", mb(done)), None);
+    }
+    let percent = (done.min(bytes) * 100 / bytes) as i32;
+    (summary, format!("{what}: {} of {} ({percent}%)", mb(done), mb(bytes)), Some(percent))
+}
+
+/// Bytes as megabytes (gigabytes from 10 GB), for people.
+fn mb(b: u64) -> String {
+    if b >= 10_000_000_000 {
+        format!("{:.1} GB", b as f64 / 1e9)
+    } else {
+        format!("{} MB", (b as f64 / 1e6).round() as u64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_reads_well() {
+        let (s, b, p) = progress_text(1, "big.iso", 780_000_000, 1_726_800_000);
+        assert_eq!(s, "Copying from the remote computer to paste");
+        assert_eq!(b, "big.iso: 780 MB of 1727 MB (45%)");
+        assert_eq!(p, Some(45));
+        let (_, b, p) = progress_text(3, "dir", 20_000_000_000, 40_000_000_000);
+        assert_eq!(b, "3 files, starting with dir: 20.0 GB of 40.0 GB (50%)");
+        assert_eq!(p, Some(50));
+        let (_, b, p) = progress_text(2, "a", 5_000_000, 0);
+        assert_eq!((b.as_str(), p), ("2 files, starting with a: 5 MB copied", None));
+    }
+
+    #[test]
+    fn the_call_has_the_types_notify_takes() {
+        let args = notify_args(3, false, "s", "b", Some(5));
+        assert_eq!(args.type_().as_str(), "(susssasa{sv}i)");
+        // Normal urgency for a banner, low for none.
+        let urgency = |a: glib::Variant| glib::VariantDict::new(Some(&a.child_value(6))).lookup::<u8>("urgency").ok().flatten();
+        assert_eq!(urgency(notify_args(0, true, "s", "b", None)), Some(1));
+        assert_eq!(urgency(args), Some(0));
+    }
+
+    #[test]
+    fn updates_wait_for_the_banner_to_go() {
+        let t = Instant::now();
+        let s = |n| t + Duration::from_secs(n);
+        assert!(due(t, None, None));
+        // Shown at 0: nothing until 6 s, then every 2 s.
+        assert!(!due(s(2), Some(t), Some(t)));
+        assert!(!due(s(5), Some(t), Some(t)));
+        assert!(due(s(6), Some(t), Some(t)));
+        assert!(!due(s(7), Some(t), Some(s(6))));
+        assert!(due(s(8), Some(t), Some(s(6))));
+    }
+
+    #[test]
+    fn a_quick_copy_shows_nothing() {
+        let mut p = Paste::default();
+        p.update(Copying::Started { files: 1, bytes: 10, first: "f".into() });
+        p.update(Copying::Progress { done: 10 });
+        p.update(Copying::Done);
+        assert_eq!((p.id, p.shown_at), (0, None));
+    }
+}

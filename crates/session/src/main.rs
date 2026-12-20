@@ -23,6 +23,7 @@ mod flags;
 mod keymap;
 mod keyring;
 mod launcher;
+mod notify;
 mod outputs;
 mod pipe;
 mod prompt;

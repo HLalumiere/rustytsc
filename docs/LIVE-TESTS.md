@@ -220,7 +220,7 @@ You can stop and resume (`run.sh --resume`), or run chosen cases again (`run.sh 
 | F3 clipboard off | `redirectclipboard:i:1`, no `--allow` | Try to copy both ways | Nothing crosses | | |
 | F4 images both ways | F1 setup, `--debug=clip` | Remote image to local (wl-paste -t image/png), local PNG into remote Paint | Both arrive whole, right colours and orientation | `remote Image data:`, `server pastes format 0xc0f1` | |
 | F5 rich text both ways | F1 setup, `--debug=clip` | Word table to LibreOffice (RTF), local HTML into remote Word | Formatting survives (remote HTML only if the host policy allows HTML) | `remote Rtf data:`, `server pastes format 0xc0f0` | |
-| F6 files both ways | F1 setup, `--debug=clip` | Remote Explorer files to a local file manager (or wl-paste uri-list + cp); a local file to the remote desktop | Both arrive whole with their names; large files stream | `remote Files data:`, `server pastes format 0xc0f3` | |
+| F6 files both ways | F1 setup, `--debug=clip` | Remote Explorer files to a local file manager (or wl-paste uri-list + cp); a local file to the remote desktop | Both arrive whole with their names; large files stream (with no FUSE mount, as in the Flatpak, they are copied first: one notice pops up, then its progress shows in the list) | `remote Files data:`, `server pastes format 0xc0f3` | |
 
 ### G. Audio
 | Id | Setup | You do | Pass when | Auto | Requires |

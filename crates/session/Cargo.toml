@@ -44,4 +44,6 @@ libloading = "0.8"
 cairo-rs = "0.21.5"
 pango = "0.21.5"
 pangocairo = "0.21.5"
+# Desktop notifications (a paste copying files from the remote).
+gio = "0.21.5"
 sctk-adwaita = "0.10"

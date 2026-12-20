@@ -1,0 +1,323 @@
+//! Files copied on the remote, pasted here by copying them first: where FreeRDP's FUSE
+//! mount can't be made (the Flatpak sandbox, a system without `fusermount3`), the files
+//! are fetched from the server (MS-RDPECLIP FileContents requests) into a folder of ours
+//! when a local app pastes, and the app gets their paths. A large file makes the paste
+//! wait until it has arrived. File managers read the clipboard as soon as it changes (to
+//! know if they can paste), the same way as when pasting, so in practice the copy starts
+//! when something is copied on the remote: a copy under way stops when the remote
+//! clipboard changes, and a session's copy goes when it ends. Each copy's folder holds a
+//! lock file its session keeps locked, so the copies of a session that is gone (crashed)
+//! are removed by the next.
+//!
+//! This module holds what doesn't touch the channel: the file list, safe local paths,
+//! the copy loop (given a way to ask the server) and the `text/uri-list`.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Asked of the server per request. Windows answers large ranges in one response.
+pub(crate) const CHUNK: u32 = 1 << 20;
+
+/// One entry of the server's file list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Entry {
+    /// Its path in the list, components split (Windows separates them with `\`).
+    pub parts: Vec<String>,
+    pub dir: bool,
+    /// Its size, when the list gives it.
+    pub size: Option<u64>,
+    /// When it was last written, when the list gives it.
+    pub modified: Option<SystemTime>,
+}
+
+/// What a request asks the server for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ask {
+    /// The file's size (8 bytes back).
+    Size,
+    /// `len` bytes from `at`.
+    Range { at: u64, len: u32 },
+}
+
+/// An entry from a file descriptor's fields. `None` for a name that isn't a safe
+/// relative path (empty, `.` or `..` parts, `/` or NUL in a part, a drive or root).
+pub(crate) fn entry(name: &[u16], flags: u32, attributes: u32, size: (u32, u32), written: (u32, u32)) -> Option<Entry> {
+    use crate::sys::FD_FLAGS::{FD_ATTRIBUTES, FD_FILESIZE, FD_WRITESTIME};
+    let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+    let name = String::from_utf16(&name[..end]).ok()?;
+    let parts: Vec<String> = name.split('\\').map(str::to_string).collect();
+    let bad = |p: &String| p.is_empty() || p == "." || p == ".." || p.contains(['/', '\0', ':']);
+    if parts.iter().any(bad) {
+        return None;
+    }
+    let dir = flags & FD_ATTRIBUTES != 0 && attributes & crate::sys::FILE_ATTRIBUTE_DIRECTORY != 0;
+    let size = (flags & FD_FILESIZE != 0).then(|| (u64::from(size.0) << 32) | u64::from(size.1));
+    let modified = (flags & FD_WRITESTIME != 0).then(|| filetime((u64::from(written.1) << 32) | u64::from(written.0))).flatten();
+    Some(Entry { parts, dir, size, modified })
+}
+
+/// A Windows FILETIME (100 ns since 1601) as a time, if after 1970.
+fn filetime(t: u64) -> Option<SystemTime> {
+    const TO_1970: u64 = 116_444_736_000_000_000;
+    let since = t.checked_sub(TO_1970)?;
+    UNIX_EPOCH.checked_add(Duration::from_nanos(since.checked_mul(100)?))
+}
+
+/// Copy `entries` into `dest` (made if needed), asking the server through `fetch`
+/// (entry index, what): `None` from it fails the copy. Returns the paths of the
+/// top-level entries, the ones a paste names. `progress` hears the bytes copied so far.
+pub(crate) fn copy(entries: &[Entry], dest: &Path, mut fetch: impl FnMut(u32, Ask) -> Option<Vec<u8>>, mut progress: impl FnMut(u64)) -> std::io::Result<Vec<PathBuf>> {
+    let failed = |what: String| std::io::Error::other(what);
+    std::fs::create_dir_all(dest)?;
+    let mut top = Vec::new();
+    let mut copied = 0u64;
+    for (index, e) in entries.iter().enumerate() {
+        let path = e.parts.iter().fold(dest.to_path_buf(), |p, c| p.join(c));
+        if e.parts.len() == 1 {
+            top.push(path.clone());
+        }
+        if e.dir {
+            std::fs::create_dir_all(&path)?;
+            continue;
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let index = index as u32;
+        let size = match e.size {
+            Some(s) => s,
+            None => {
+                let b = fetch(index, Ask::Size).ok_or_else(|| failed(format!("no size for {}", path.display())))?;
+                u64::from_le_bytes(b.get(..8).and_then(|b| b.try_into().ok()).ok_or_else(|| failed("a size of the wrong length".into()))?)
+            }
+        };
+        let mut file = std::fs::File::create(&path)?;
+        let mut at = 0u64;
+        while at < size {
+            let len = (size - at).min(u64::from(CHUNK)) as u32;
+            let data = fetch(index, Ask::Range { at, len }).ok_or_else(|| failed(format!("{} stopped at {at} of {size} bytes", path.display())))?;
+            if data.is_empty() || data.len() > len as usize {
+                return Err(failed(format!("{}: the server sent {} bytes for {len}", path.display(), data.len())));
+            }
+            file.write_all(&data)?;
+            at += data.len() as u64;
+            copied += data.len() as u64;
+            progress(copied);
+        }
+        if let Some(t) = e.modified {
+            let _ = file.set_modified(t);
+        }
+    }
+    Ok(top)
+}
+
+/// Paths as a `text/uri-list` (`file://` URIs, CRLF-separated, bytes outside the
+/// unreserved set and `/` percent-encoded).
+pub(crate) fn uri_list(paths: &[PathBuf]) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut out = Vec::new();
+    for p in paths {
+        out.extend_from_slice(b"file://");
+        for &b in p.as_os_str().as_bytes() {
+            if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) {
+                out.push(b);
+            } else {
+                out.extend_from_slice(format!("%{b:02X}").as_bytes());
+            }
+        }
+        out.extend_from_slice(b"\r\n");
+    }
+    out
+}
+
+/// Where pasted files go: `$XDG_CACHE_HOME/rustytsc/pasted` (`~/.cache` without it). In
+/// the Flatpak that is `~/.var/app/<id>/cache`, which the host sees at the same path.
+pub(crate) fn root() -> Option<PathBuf> {
+    let cache = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()).map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
+    Some(cache.join("rustytsc").join("pasted"))
+}
+
+/// The lock file in each paste's folder (hidden: pastes name only the files beside it).
+const OWNER: &str = ".rustytsc-owner";
+
+/// One paste's folder; it is removed when this goes.
+#[derive(Debug)]
+pub(crate) struct Folder {
+    pub path: PathBuf,
+    /// Locked while the folder is ours.
+    _owner: std::fs::File,
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// A new folder for one paste under `root`, named by the time (unique within it), with
+/// its lock file locked.
+pub(crate) fn new_folder(root: &Path) -> std::io::Result<Folder> {
+    std::fs::create_dir_all(root)?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    for n in 0..1000u32 {
+        let path = root.join(format!("{}-{}-{n}", now.as_secs(), now.subsec_nanos()));
+        match std::fs::create_dir(&path) {
+            Ok(()) => {
+                let owner = std::fs::File::create(path.join(OWNER)).and_then(|f| if try_lock(&f) { Ok(f) } else { Err(std::io::Error::last_os_error()) });
+                return match owner {
+                    Ok(f) => Ok(Folder { path, _owner: f }),
+                    Err(e) => {
+                        let _ = std::fs::remove_dir_all(&path);
+                        Err(e)
+                    }
+                };
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::other("no free folder name"))
+}
+
+/// Lock `f` for us alone, without waiting (`flock`: it holds while the file stays open
+/// in this process, and goes when the process does). False if another holds it.
+fn try_lock(f: &std::fs::File) -> bool {
+    use std::os::fd::AsRawFd;
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    unsafe { flock(f.as_raw_fd(), LOCK_EX | LOCK_NB) == 0 }
+}
+
+/// Remove the pastes under `root` no session holds: their lock file unlocked, or none
+/// and older than `age` (one being made).
+pub(crate) fn clean(root: &Path, age: Duration) {
+    let Ok(dirs) = std::fs::read_dir(root) else { return };
+    for d in dirs.flatten() {
+        let gone = match std::fs::File::open(d.path().join(OWNER)) {
+            Ok(f) => try_lock(&f),
+            Err(_) => d.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|e| e >= age),
+        };
+        if gone {
+            let _ = std::fs::remove_dir_all(d.path());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sys::FD_FLAGS::{FD_ATTRIBUTES, FD_FILESIZE, FD_WRITESTIME};
+
+    fn utf16(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain([0, 0x41]).collect()
+    }
+
+    #[test]
+    fn entries_keep_safe_relative_paths_only() {
+        let e = entry(&utf16("dir\\a b.txt"), FD_FILESIZE | FD_ATTRIBUTES, 0x20, (1, 5), (0, 0)).unwrap();
+        assert_eq!(e.parts, ["dir", "a b.txt"]);
+        assert_eq!((e.dir, e.size), (false, Some((1 << 32) + 5)));
+        let d = entry(&utf16("dir"), FD_ATTRIBUTES, crate::sys::FILE_ATTRIBUTE_DIRECTORY, (0, 0), (0, 0)).unwrap();
+        assert!(d.dir && d.size.is_none());
+        for bad in ["", "..\\x", "a\\..\\b", "a\\\\b", "C:\\x", "a/b", ".", "\\x"] {
+            assert_eq!(entry(&utf16(bad), 0, 0, (0, 0), (0, 0)), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn times_come_from_filetime() {
+        // 2026-12-19 00:00:00 UTC.
+        let secs = 1_797_638_400u64;
+        let ft = (secs * 10_000_000) + 116_444_736_000_000_000;
+        let e = entry(&utf16("f"), FD_WRITESTIME, 0, (0, 0), ((ft & 0xFFFF_FFFF) as u32, (ft >> 32) as u32)).unwrap();
+        assert_eq!(e.modified, Some(UNIX_EPOCH + Duration::from_secs(secs)));
+        assert_eq!(filetime(5), None);
+    }
+
+    fn temp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("rustytsc-clipcopy-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    /// A server holding `files` (by entry index): answers sizes and ranges, at most
+    /// `most` bytes at a time.
+    fn server(files: Vec<Vec<u8>>, most: usize) -> impl FnMut(u32, Ask) -> Option<Vec<u8>> {
+        move |i, ask| {
+            let f = files.get(i as usize)?;
+            Some(match ask {
+                Ask::Size => (f.len() as u64).to_le_bytes().to_vec(),
+                Ask::Range { at, len } => f.get(at as usize..)?.iter().take((len as usize).min(most)).copied().collect(),
+            })
+        }
+    }
+
+    #[test]
+    fn files_and_folders_arrive_whole() {
+        let dest = temp("whole");
+        let big: Vec<u8> = (0..(CHUNK as usize * 2 + 77)).map(|i| (i * 7) as u8).collect();
+        let entries = vec![
+            Entry { parts: vec!["dir".into()], dir: true, size: None, modified: None },
+            Entry { parts: vec!["dir".into(), "big.bin".into()], dir: false, size: Some(big.len() as u64), modified: None },
+            Entry { parts: vec!["note.txt".into()], dir: false, size: None, modified: Some(UNIX_EPOCH + Duration::from_secs(1_700_000_000)) },
+            Entry { parts: vec!["empty".into()], dir: false, size: Some(0), modified: None },
+        ];
+        let files = vec![Vec::new(), big.clone(), b"hello".to_vec(), Vec::new()];
+        let mut last = 0;
+        // The server answers at most 300 000 bytes at a time: the rest is asked again.
+        let top = copy(&entries, &dest, server(files, 300_000), |n| last = n).unwrap();
+        assert_eq!(top, [dest.join("dir"), dest.join("note.txt"), dest.join("empty")]);
+        assert_eq!(std::fs::read(dest.join("dir/big.bin")).unwrap(), big);
+        assert_eq!(std::fs::read(dest.join("note.txt")).unwrap(), b"hello");
+        assert_eq!(std::fs::read(dest.join("empty")).unwrap(), b"");
+        assert_eq!(last, big.len() as u64 + 5);
+        let t = std::fs::metadata(dest.join("note.txt")).unwrap().modified().unwrap();
+        assert_eq!(t, UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+        std::fs::remove_dir_all(&dest).unwrap();
+    }
+
+    #[test]
+    fn a_server_that_stops_fails_the_copy() {
+        let dest = temp("stops");
+        let entries = vec![Entry { parts: vec!["f".into()], dir: false, size: Some(10), modified: None }];
+        assert!(copy(&entries, &dest, server(vec![b"short".to_vec()], 100), |_| {}).is_err());
+        assert!(copy(&entries, &dest, |_, _| None, |_| {}).is_err());
+        assert!(copy(&entries, &dest, |_, _| Some(vec![0; 11]), |_| {}).is_err());
+        std::fs::remove_dir_all(&dest).unwrap();
+    }
+
+    #[test]
+    fn uris_are_percent_encoded() {
+        let list = uri_list(&[PathBuf::from("/home/u/a b%c/é.txt"), PathBuf::from("/x")]);
+        assert_eq!(list, b"file:///home/u/a%20b%25c/%C3%A9.txt\r\nfile:///x\r\n");
+    }
+
+    #[test]
+    fn pastes_get_folders_of_their_own_and_those_of_no_session_go() {
+        let root = temp("folders");
+        let a = new_folder(&root).unwrap();
+        let b = new_folder(&root).unwrap();
+        assert_ne!(a.path, b.path);
+        // A session that is gone: its folder is there, its lock file unlocked.
+        let gone = root.join("gone");
+        std::fs::create_dir_all(&gone).unwrap();
+        std::fs::write(gone.join(OWNER), b"").unwrap();
+        // One being made (no lock file yet), and one so old it can't be.
+        let making = root.join("making");
+        std::fs::create_dir_all(&making).unwrap();
+        clean(&root, Duration::from_secs(3600));
+        assert!(a.path.exists() && b.path.exists() && making.exists());
+        assert!(!gone.exists());
+        clean(&root, Duration::ZERO);
+        assert!(a.path.exists() && b.path.exists() && !making.exists());
+        let path = a.path.clone();
+        drop(a);
+        assert!(!path.exists());
+        drop(b);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
