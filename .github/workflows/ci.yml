@@ -163,6 +163,17 @@ jobs:
         env:
           SMOKE_REQUIRE_GPU: 1
         run: bash tests/smoke/headless-env.sh bash scripts/display-smoke.sh
+      # H4 (the system FreeRDP build) is skipped here: it needs the client built a second
+      # time, with --features system.
+      - name: The graphics pipeline, on our own test server
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          SMOKE_REQUIRE_GPU: 1
+          SMOKE_REQUIRE_H264: 1
+        run: bash tests/smoke/headless-env.sh bash scripts/gfx-smoke.sh
+      - name: Classic drawing and a hidden tab with video, on our own test server
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: bash tests/smoke/headless-env.sh bash scripts/classic-smoke.sh
       - name: Drives and location, on our own test server
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: bash tests/smoke/headless-env.sh bash scripts/devices-smoke.sh
@@ -219,6 +230,12 @@ jobs:
             /tmp/rt-display/*.log
             /tmp/rt-display/*.ppm
             /tmp/rt-display/*/*.log
+            /tmp/rt-gfx/*.log
+            /tmp/rt-gfx/*.ppm
+            /tmp/rt-gfx/*/*.log
+            /tmp/rt-classic/*.log
+            /tmp/rt-classic/*.ppm
+            /tmp/rt-classic/*/*.log
             /tmp/rt-devices/*.log
             /tmp/rt-consent/*.log
             /tmp/rt-consent/*/*.log
