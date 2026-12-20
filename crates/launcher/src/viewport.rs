@@ -943,8 +943,35 @@ impl Viewport {
         });
         area.add_controller(motion);
 
+        // Mouse buttons each on their own: a GestureClick follows one button at a time, and
+        // a second press while one is held cancels it, so neither reaches the session right.
+        let buttons = gtk::EventControllerLegacy::new();
+        let me = self.downgrade();
+        buttons.connect_event(move |c, ev| {
+            use gdk::EventType as E;
+            let pressed = match ev.event_type() {
+                E::ButtonPress => true,
+                E::ButtonRelease => false,
+                _ => return glib::Propagation::Proceed,
+            };
+            let (Some(me), Some(b)) = (me.upgrade(), ev.downcast_ref::<gdk::ButtonEvent>()) else { return glib::Propagation::Proceed };
+            if pressed {
+                me.inner.area.grab_focus();
+            }
+            if let Some((x, y)) = c.widget().and_then(|w| widget_point(&w, ev)) {
+                me.pointer(x, y);
+            }
+            if let Some(code) = evdev_button(b.button()) {
+                me.send(&ToSession::Button { button: code, pressed });
+            }
+            glib::Propagation::Stop
+        });
+        area.add_controller(buttons);
+
+        // A touchscreen tap: the left button.
         let click = gtk::GestureClick::new();
         click.set_button(0);
+        click.set_touch_only(true);
         let me = self.downgrade();
         click.connect_pressed(move |g, _, x, y| {
             let Some(me) = me.upgrade() else { return };
@@ -985,6 +1012,15 @@ impl Viewport {
         let (_, _, scale) = self.inner.size.get();
         self.send(&ToSession::Pointer { x: x * scale, y: y * scale });
     }
+}
+
+/// Where `ev` happened, in `w`'s coordinates (events carry their surface's).
+fn widget_point(w: &gtk::Widget, ev: &gdk::Event) -> Option<(f64, f64)> {
+    let (x, y) = ev.position()?;
+    let native = w.native()?;
+    let (dx, dy) = native.surface_transform();
+    let p = native.upcast_ref::<gtk::Widget>().compute_point(w, &gtk::graphene::Point::new((x - dx) as f32, (y - dy) as f32))?;
+    Some((f64::from(p.x()), f64::from(p.y())))
 }
 
 /// The evdev code of a GDK button (1 left, 2 middle, 3 right, 8 back, 9 forward).
