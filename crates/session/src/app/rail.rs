@@ -152,6 +152,25 @@ fn takes_work_area(covers: bool, on: Option<Edges>, monitor: Edges) -> bool {
     !covers || on == Some(monitor)
 }
 
+/// A window's surface entered (`entered`) or left screen `output`: update the screens it
+/// is on (`outputs`) and its screen (`screen`), the one it was last on alone. A window
+/// enters a screen as soon as a pixel touches it, and compositors maximize on the one it
+/// mostly covers, so while it straddles two its screen stays; off every screen too.
+/// True if its screen changed.
+fn on_screens<T: PartialEq + Clone>(outputs: &mut Vec<T>, screen: &mut Option<T>, output: &T, entered: bool) -> bool {
+    outputs.retain(|o| o != output);
+    if entered {
+        outputs.push(output.clone());
+    }
+    match outputs.as_slice() {
+        [only] if screen.as_ref() != Some(only) => {
+            *screen = Some(only.clone());
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Whether a show change takes the window out of maximized. Minimizing doesn't: the
 /// window stays maximized underneath and comes back that way.
 fn leaves_maximized(from: u32, to: u32) -> bool {
@@ -240,9 +259,10 @@ pub(crate) struct Local {
     /// gave one.
     maximized: bool,
     maximized_size: Option<(u32, u32)>,
-    /// Toplevels: the local screens it is on, the one entered last at the end (the one
-    /// left last stays: a window off every screen keeps its monitor).
+    /// Toplevels: the local screens it is on, and the one it was last on alone (see
+    /// `on_screens`).
     outputs: Vec<WlOutput>,
+    screen: Option<WlOutput>,
 }
 
 /// A local resize in progress.
@@ -1108,7 +1128,7 @@ impl App {
                         });
                     }
                     let opened_in = frames_run;
-                    entry.local = Some(Local { gl: None, viewport, role, size, configured, frame_pending: false, dirty: true, resize: None, anchor: (false, false), awaiting_size: false, sent: None, sent_at: None, sent_size: None, show: 0, place_tries: 0, shown: (0, 0), unmaximizing: false, maximizing: false, maximized: false, maximized_size: None, mapped: false, crop: (0, 0, 0, 0), shown_crop: (0, 0, 0, 0), placed, opened_in, opened_at: std::time::Instant::now(), icon_buffers, outputs: Vec::new() });
+                    entry.local = Some(Local { gl: None, viewport, role, size, configured, frame_pending: false, dirty: true, resize: None, anchor: (false, false), awaiting_size: false, sent: None, sent_at: None, sent_size: None, show: 0, place_tries: 0, shown: (0, 0), unmaximizing: false, maximizing: false, maximized: false, maximized_size: None, mapped: false, crop: (0, 0, 0, 0), shown_crop: (0, 0, 0, 0), placed, opened_in, opened_at: std::time::Instant::now(), icon_buffers, outputs: Vec::new(), screen: None });
                     rail.shown_once = true;
                 }
                 Some(l) => {
@@ -1561,7 +1581,12 @@ impl App {
         let on = self.rail_monitor(id);
         let Some(rail) = self.rail.as_mut() else { return };
         let Some(r) = rail.windows.get(&id) else { return };
-        let Some(Local { role: Role::Toplevel(_), show: SW_MAXIMIZE, maximized_size: Some(size), .. }) = r.local.as_ref() else { return };
+        let Some(Local { role: Role::Toplevel(_), show: SW_MAXIMIZE, maximized_size: Some(size), outputs, .. }) = r.local.as_ref() else { return };
+        // Across two screens, which one it was maximized on shows once it is on that one
+        // alone (`rail_surface_output`).
+        if rail.layout.is_some() && outputs.len() != 1 {
+            return;
+        }
         let monitors = if rail.monitors.is_empty() { vec![(0, 0, desk.0 as i32, desk.1 as i32)] } else { rail.monitors.clone() };
         let Some((monitor, area)) = work_area_for(&monitors, r.offset, r.size, *size) else { return };
         // Maximized on another screen than its remote monitor's (moved there maximized):
@@ -1584,34 +1609,27 @@ impl App {
     fn rail_monitor(&self, id: u32) -> Option<Edges> {
         let rail = self.rail.as_ref()?;
         let (layout, _) = rail.layout.as_ref()?;
-        let output = rail.windows.get(&id)?.local.as_ref()?.outputs.last()?;
+        let output = rail.windows.get(&id)?.local.as_ref()?.screen.as_ref()?;
         let oid = self.outputs().into_iter().find(|o| &o.wl == output)?.info.id;
         let m = layout.monitors.iter().find(|m| m.output_id == oid)?;
         (f64::from(m.desktop_scale_factor) / 100.0 == rail.scale()).then_some((m.left, m.top, m.right, m.bottom))
     }
 
     /// A RemoteApp toplevel's `surface` entered (`entered`) or left local screen
-    /// `output`. On another screen, its remote window goes to that screen's monitor
-    /// (`Rail::place`), and a maximized one learns that screen's work area.
+    /// `output`. On another screen (`on_screens`), its remote window goes to that
+    /// screen's monitor (`Rail::place`); on one screen alone, a maximized one learns that
+    /// screen's work area.
     pub(super) fn rail_surface_output(&mut self, surface: &WlSurface, output: &WlOutput, entered: bool) {
         let Some(rail) = self.rail.as_mut() else { return };
         let found = rail.windows.iter_mut().find_map(|(k, r)| r.local.as_mut().filter(|l| matches!(l.role, Role::Toplevel(_)) && l.surface() == surface).map(|l| (*k, l)));
         let Some((id, l)) = found else { return };
-        let before = l.outputs.last().cloned();
-        if entered {
-            l.outputs.retain(|o| o != output);
-            l.outputs.push(output.clone());
-        } else if l.outputs.len() > 1 {
-            l.outputs.retain(|o| o != output);
+        if on_screens(&mut l.outputs, &mut l.screen, output, entered) {
+            l.place_tries = 0;
+            if crate::flags::debug("rail") {
+                rail_log!("window {id} moved to another screen, of monitor {:?}", self.rail_monitor(id));
+            }
+            self.rail_place(id);
         }
-        if l.outputs.last() == before.as_ref() {
-            return;
-        }
-        l.place_tries = 0;
-        if crate::flags::debug("rail") {
-            rail_log!("window {id} moved to another screen, of monitor {:?}", self.rail_monitor(id));
-        }
-        self.rail_place(id);
         self.rail_learn_work_area(id);
     }
 
@@ -1886,6 +1904,27 @@ mod tests {
         assert!(!takes_work_area(true, None, left));
         // A remote desktop of its own size: from whichever screen.
         assert!(takes_work_area(false, None, primary));
+    }
+
+    #[test]
+    fn a_window_across_two_screens_keeps_its_screen() {
+        let (mut outputs, mut screen) = (Vec::new(), None);
+        // Opens on screen 1.
+        assert!(on_screens(&mut outputs, &mut screen, &1, true));
+        assert_eq!(screen, Some(1));
+        // Its edge touches screen 2: still screen 1's, though 2 was entered last.
+        assert!(!on_screens(&mut outputs, &mut screen, &2, true));
+        assert_eq!((outputs.as_slice(), screen), (&[1, 2][..], Some(1)));
+        // Back off screen 2: no change.
+        assert!(!on_screens(&mut outputs, &mut screen, &2, false));
+        assert_eq!(screen, Some(1));
+        // Dragged over to screen 2 and off 1: screen 2's.
+        assert!(!on_screens(&mut outputs, &mut screen, &2, true));
+        assert!(on_screens(&mut outputs, &mut screen, &1, false));
+        assert_eq!((outputs.as_slice(), screen), (&[2][..], Some(2)));
+        // Off every screen (one unplugged): it keeps its screen.
+        assert!(!on_screens(&mut outputs, &mut screen, &2, false));
+        assert_eq!((outputs.is_empty(), screen), (true, Some(2)));
     }
 
     #[test]
