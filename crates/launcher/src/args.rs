@@ -4,6 +4,8 @@
 //! `--allow=clipboard`, ...) goes to the session as given; ours need the `--name=value`
 //! form here, so a bare word is always the file.
 
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
 /// What to do.
@@ -112,7 +114,14 @@ fn is_switch(a: &str) -> bool {
 }
 
 /// Parse arguments (without the program name).
-pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Args, String> {
+/// An argument that must be text (a switch, a directory name).
+fn text(a: OsString) -> Result<String, String> {
+    a.into_string().map_err(|a| format!("{} isn't valid text (UTF-8)", a.to_string_lossy()))
+}
+
+/// File names are bytes, not always UTF-8 (a Latin-1 name from an old share): files and
+/// import paths are kept as given; switches and directory names must be text.
+pub fn parse<S: Into<OsString>, I: IntoIterator<Item = S>>(args: I) -> Result<Args, String> {
     let mut file = None;
     let mut edit = false;
     let mut server = false;
@@ -132,9 +141,10 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Args, String> {
     // `--connect NAME` and `--import PATH`: the next argument is the value.
     let mut wants: Option<&str> = None;
     for a in args {
+        let a: OsString = a.into();
         match wants.take() {
             Some("connect") => {
-                entry = Some(a);
+                entry = Some(text(a)?);
                 continue;
             }
             Some("import") => {
@@ -143,12 +153,28 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Args, String> {
             }
             _ => {}
         }
-        if files_only || !is_switch(&a) {
+        if files_only || !is_switch(&a.to_string_lossy()) {
             if file.replace(PathBuf::from(&a)).is_some() {
-                return Err(format!("more than one file ({a})"));
+                return Err(format!("more than one file ({})", a.to_string_lossy()));
             }
             continue;
         }
+        // A path after `--import=` or `/edit:`, as given.
+        let after = |sep: u8| a.as_bytes().iter().position(|&b| b == sep).map(|at| PathBuf::from(OsStr::from_bytes(&a.as_bytes()[at + 1..])));
+        let lossy = a.to_string_lossy().to_ascii_lowercase();
+        if lossy.starts_with("--import=") {
+            match after(b'=') {
+                Some(p) if !p.as_os_str().is_empty() => imports.push(p),
+                _ => return Err("--import=PATH".into()),
+            }
+            continue;
+        }
+        if lossy.starts_with("/edit:") || lossy.starts_with("-edit:") {
+            edit = true;
+            file = after(b':').filter(|p| !p.as_os_str().is_empty()).or(file);
+            continue;
+        }
+        let a = text(a)?;
         let lower = a.to_ascii_lowercase();
         let name = lower.trim_start_matches(['/', '-']).split([':', '=']).next().unwrap_or("").to_string();
         match (a.starts_with("--"), name.as_str()) {
@@ -162,11 +188,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Args, String> {
                 None => wants = Some("connect"),
             },
             (true, "list") => list = true,
-            (true, "import") => match a.split_once('=') {
-                Some((_, v)) if !v.is_empty() => imports.push(PathBuf::from(v)),
-                Some(_) => return Err("--import=PATH".into()),
-                None => wants = Some("import"),
-            },
+            (true, "import") => wants = Some("import"),
             (true, "into") => into = Some(a.split_once('=').map(|(_, v)| v.to_string()).ok_or("--into=Group/Sub")?),
             (true, "directory-password") => directory_password = true,
             (true, "manager") => manager = true,
@@ -179,13 +201,8 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Args, String> {
                 Some("log") => inherit_output = false,
                 _ => return Err("--session-output=inherit or --session-output=log".into()),
             },
-            (false, "edit") => {
-                edit = true;
-                // `/edit:file` or `/edit file`.
-                if let Some((_, v)) = a.split_once(':').filter(|(_, v)| !v.is_empty()) {
-                    file = Some(PathBuf::from(v));
-                }
-            }
+            // `/edit file` (`/edit:file` is taken above).
+            (false, "edit") => edit = true,
             (false, "v") => {
                 server = true;
                 pass.push(a);
@@ -267,6 +284,25 @@ mod tests {
 
     fn p(s: &str) -> Result<Args, String> {
         parse(s.split_whitespace().map(str::to_string))
+    }
+
+    #[test]
+    fn a_file_name_that_isnt_utf8_is_kept_as_given() {
+        use std::os::unix::ffi::OsStringExt;
+        let latin1 = || OsString::from_vec(b"B\xfcro.rdp".to_vec());
+        let want = PathBuf::from(latin1());
+        assert_eq!(parse([latin1()]).unwrap().action, Action::Connect(Some(want.clone())));
+        assert_eq!(parse([OsString::from("/edit"), latin1()]).unwrap().action, Action::Dialog(Some(want.clone())));
+        let mut edit = b"/edit:".to_vec();
+        edit.extend_from_slice(b"B\xfcro.rdp");
+        assert_eq!(parse([OsString::from_vec(edit)]).unwrap().action, Action::Dialog(Some(want.clone())));
+        let mut import = b"--import=".to_vec();
+        import.extend_from_slice(b"B\xfcro.rdp");
+        assert_eq!(parse([OsString::from_vec(import)]).unwrap().action, Action::Import { paths: vec![want.clone()], into: None });
+        assert_eq!(parse([OsString::from("--import"), latin1()]).unwrap().action, Action::Import { paths: vec![want], into: None });
+        // A switch or a directory name must be text: an error, not a panic.
+        assert!(parse([OsString::from_vec(b"/v:h\xfcst".to_vec())]).is_err());
+        assert!(parse([OsString::from("--connect"), latin1()]).is_err());
     }
 
     #[test]

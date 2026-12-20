@@ -32,14 +32,7 @@ impl Secrets for Keyring {
         let attr = id_attr(id);
         lib.unlock(&attr)?;
         let Some(hex) = lib.lookup(&attr)? else { return Ok(None) };
-        let mut key = Zeroizing::new([0u8; KEY_LEN]);
-        if hex.len() != KEY_LEN * 2 {
-            return Err("the keyring's entry for this directory isn't a key".into());
-        }
-        for (i, out) in key.iter_mut().enumerate() {
-            *out = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).map_err(|_| "the keyring's entry for this directory isn't a key".to_string())?;
-        }
-        Ok(Some(key))
+        decode_key(hex.as_bytes()).map(Some).ok_or_else(|| "the keyring's entry for this directory isn't a key".into())
     }
 
     fn put(&self, id: &[u8; 16], key: &[u8; KEY_LEN]) -> Result<(), String> {
@@ -232,5 +225,36 @@ impl Lib {
             return Err(self.take_error(err));
         }
         Ok(removed != 0)
+    }
+}
+
+/// A key as the keyring keeps it, hex (any case): None if it isn't one. Works on bytes:
+/// another program can store anything under the same attributes.
+fn decode_key(hex: &[u8]) -> Option<Zeroizing<[u8; KEY_LEN]>> {
+    let nibble = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    if hex.len() != KEY_LEN * 2 {
+        return None;
+    }
+    let mut key = Zeroizing::new([0u8; KEY_LEN]);
+    for (out, pair) in key.iter_mut().zip(hex.chunks_exact(2)) {
+        *out = (nibble(pair[0])? << 4) | nibble(pair[1])?;
+    }
+    Some(key)
+}
+
+#[cfg(test)]
+mod decode_tests {
+    use super::{decode_key, KEY_LEN};
+
+    #[test]
+    fn a_keyring_entry_that_isnt_a_key_is_refused_not_a_panic() {
+        let good = "0aF1".repeat(KEY_LEN / 2);
+        assert_eq!(decode_key(good.as_bytes()).map(|k| k[..2].to_vec()), Some(vec![0x0a, 0xf1]));
+        // Multi-byte characters where a hex digit should be, the right length in bytes.
+        let odd = format!("é{}", "0".repeat(KEY_LEN * 2 - 2));
+        assert_eq!(odd.len(), KEY_LEN * 2);
+        assert!(decode_key(odd.as_bytes()).is_none());
+        assert!(decode_key(b"00").is_none());
+        assert!(decode_key("zz".repeat(KEY_LEN).as_bytes()).is_none());
     }
 }

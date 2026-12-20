@@ -53,7 +53,8 @@ use crate::args::Action;
 use crate::spawn::Launch;
 
 fn main() -> ExitCode {
-    let a = match args::parse(std::env::args().skip(1)) {
+    // As bytes: a file name needn't be UTF-8 (std::env::args() would panic on one).
+    let a = match args::parse(std::env::args_os().skip(1)) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("rustytsc: {e}\n(--help lists the switches)");
@@ -109,9 +110,8 @@ fn main() -> ExitCode {
     }
     app.connect_command_line(move |_, cl| {
         let Some(l) = launcher.borrow().clone() else { return glib::ExitCode::FAILURE };
-        let argv = cl.arguments().into_iter().skip(1).map(|s| s.to_string_lossy().into_owned());
         // Checked before handing it over, so it parses here too.
-        let Ok(a) = args::parse(argv) else { return glib::ExitCode::from(2) };
+        let Ok(a) = args::parse(cl.arguments().into_iter().skip(1)) else { return glib::ExitCode::from(2) };
         let a = a.resolve(cl.cwd().as_deref());
         if cl.is_remote() {
             let what = match &a.action {
@@ -137,9 +137,20 @@ fn main() -> ExitCode {
     }
     // Our arguments as given (GApplication ignores unknown options when it handles the
     // command line and has none of its own: mstsc's switches aren't its).
-    let argv: Vec<String> = std::env::args().collect();
-    let code = app.run_with_args(&argv);
-    ExitCode::from(code)
+    ExitCode::from(run_with_args_os(app.upcast_ref()))
+}
+
+/// `Application::run_with_args` with the arguments as bytes (gio's takes `str` only, and a
+/// file name needn't be UTF-8): GApplication hands them on as given.
+fn run_with_args_os(app: &gio::Application) -> u8 {
+    use gtk::glib::translate::ToGlibPtr;
+    use std::os::unix::ffi::OsStringExt;
+    // Arguments never hold a NUL.
+    let argv: Vec<std::ffi::CString> = std::env::args_os().map(|a| std::ffi::CString::new(a.into_vec()).unwrap_or_default()).collect();
+    let mut ptrs: Vec<*mut std::ffi::c_char> = argv.iter().map(|a| a.as_ptr().cast_mut()).collect();
+    ptrs.push(std::ptr::null_mut());
+    let code = unsafe { gio::ffi::g_application_run(app.to_glib_none().0, argv.len() as i32, ptrs.as_mut_ptr()) };
+    code.clamp(0, 255) as u8
 }
 
 /// GTK draws with OpenGL: as the session does, keep Mesa's harmless driver-probing

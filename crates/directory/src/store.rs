@@ -165,6 +165,9 @@ impl Store {
     /// Save, unless the file changed on disk since it was read or last saved
     /// (`ChangedOnDisk`: reload, `save_anyway`, or `save_copy`).
     pub fn save(&mut self) -> Result<(), Error> {
+        // The check and the write as one: another writer (the app, `rustytsc --import`)
+        // can't save between them.
+        let _lock = lock(&self.path)?;
         let now = match fs::read(&self.path) {
             Ok(b) => Some(crypto::sha256(&b)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -173,15 +176,18 @@ impl Store {
         if now != self.on_disk {
             return Err(Error::ChangedOnDisk);
         }
-        self.save_anyway()
+        self.write()
     }
 
     /// Save over whatever is on disk (keeping it as the newest backup).
     pub fn save_anyway(&mut self) -> Result<(), Error> {
+        let _lock = lock(&self.path)?;
+        self.write()
+    }
+
+    /// The save itself, under [`lock`].
+    fn write(&mut self) -> Result<(), Error> {
         let bytes = format::encode(&self.header, &self.key, &self.dir.to_json());
-        if let Some(dir) = self.path.parent() {
-            fs::create_dir_all(dir).map_err(|e| Error::Io(dir.into(), e))?;
-        }
         rotate_backups(&self.path)?;
         write_atomic(&self.path, &bytes)?;
         self.on_disk = Some(crypto::sha256(&bytes));
@@ -229,22 +235,52 @@ fn rotate_backups(path: &Path) -> Result<(), Error> {
     fs::set_permissions(&to, fs::Permissions::from_mode(0o600)).map_err(|e| Error::Io(to, e))
 }
 
-/// Write to a temporary file beside `path` (mode 0600), flush it to disk, then rename
-/// it over `path`: a crash leaves either the old file or the new one.
+/// Hold the lock of the directory at `path` (`path.lock` beside it, an flock) until the
+/// returned file is dropped: one save at a time, across processes.
+fn lock(path: &Path) -> Result<fs::File, Error> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|e| Error::Io(dir.into(), e))?;
+    }
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    let name = PathBuf::from(name);
+    let f = fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(&name).map_err(|e| Error::Io(name.clone(), e))?;
+    // flock(2), waiting (File::lock is newer than the MSRV): it goes with the file.
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    const LOCK_EX: i32 = 2;
+    use std::os::fd::AsRawFd;
+    loop {
+        if unsafe { flock(f.as_raw_fd(), LOCK_EX) } == 0 {
+            return Ok(f);
+        }
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::Interrupted {
+            return Err(Error::Io(name, e));
+        }
+    }
+}
+
+/// Write to a temporary file beside `path` (mode 0600, a name of this write's own, so
+/// two writers never share one), flush it to disk, then rename it over `path`: a crash
+/// leaves either the old file or the new one.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
+    tmp.push(format!(".{}-{}.tmp", std::process::id(), WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     let tmp = PathBuf::from(tmp);
     let io = |p: &Path| {
         let p = p.to_path_buf();
         move |e| Error::Io(p, e)
     };
-    let _ = fs::remove_file(&tmp);
     let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).map_err(io(&tmp))?;
-    f.write_all(bytes).map_err(io(&tmp))?;
-    f.sync_all().map_err(io(&tmp))?;
+    let written = f.write_all(bytes).and_then(|()| f.sync_all());
     drop(f);
-    fs::rename(&tmp, path).map_err(io(path))?;
+    if let Err(e) = written.and_then(|()| fs::rename(&tmp, path)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(Error::Io(path.into(), e));
+    }
     if let Some(dir) = path.parent().and_then(|d| fs::File::open(d).ok()) {
         let _ = dir.sync_all();
     }
@@ -432,7 +468,34 @@ pub(crate) mod tests {
             assert_eq!(fs::metadata(backup(&path, n)).unwrap().permissions().mode() & 0o777, 0o600);
         }
         assert!(!backup(&path, BACKUPS + 1).exists());
-        assert!(!t.join("c.rtd.tmp").exists());
+        let left: Vec<_> = fs::read_dir(&t).unwrap().filter_map(Result::ok).map(|e| e.file_name()).filter(|n| n.to_string_lossy().ends_with(".tmp")).collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn two_writers_never_share_a_temporary_file() {
+        let t = temp_dir("writers");
+        let path = t.join("c.rtd");
+        let k = FakeKeyring::default();
+        Store::create(&path, Directory::new(), Some(&k), None).unwrap();
+        // Two writers at once (the app and `rustytsc --import`, say): each file written
+        // is whole, and the last one is what stays.
+        let writers: Vec<_> = (0..4)
+            .map(|i| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for j in 0..20 {
+                        write_atomic(&path, format!("writer {i} write {j} ").repeat(500).as_bytes()).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        let text = String::from_utf8(fs::read(&path).unwrap()).unwrap();
+        let first = text.split(' ').take(4).collect::<Vec<_>>().join(" ") + " ";
+        assert_eq!(text, first.repeat(500));
     }
 
     #[test]

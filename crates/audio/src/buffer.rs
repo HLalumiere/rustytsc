@@ -248,8 +248,9 @@ impl Buffer {
         self.idle = 0;
         self.q.extend(&samples[..whole]);
         if self.frames() > self.max_frames() {
-            // Back to the target, from the oldest end.
-            let drop = (self.frames() - self.target_frames()) * self.ch();
+            // Back to the target, from the oldest end (the target can be past the cap
+            // for a moment, while it follows a lower hold: then nothing goes).
+            let drop = self.frames().saturating_sub(self.target_frames()) * self.ch();
             self.q.drain(..drop.min(self.q.len()));
             self.counters.overflows += 1;
         }

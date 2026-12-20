@@ -222,7 +222,9 @@ pub fn sizes(f: &RdpFile) -> Vec<Size> {
     let mut v: Vec<Size> = SIZES.iter().map(|&(w, h)| Size::Window(w, h)).collect();
     if let s @ Size::Window(w, h) = size(f) {
         if !v.contains(&s) {
-            let at = v.iter().position(|o| matches!(o, Size::Window(ow, oh) if (ow * oh) > (w * h))).unwrap_or(v.len());
+            // In u64: the file's size can be anything (100000 x 100000).
+            let area = |a: u32, b: u32| u64::from(a) * u64::from(b);
+            let at = v.iter().position(|o| matches!(o, Size::Window(ow, oh) if area(*ow, *oh) > area(w, h))).unwrap_or(v.len());
             v.insert(at, s);
         }
     }
@@ -375,6 +377,13 @@ pub fn unsign(f: &mut RdpFile) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_huge_window_size_in_the_file_sorts_last_without_overflow() {
+        let f = RdpFile::parse_str("screen mode id:i:1\ndesktopwidth:i:100000\ndesktopheight:i:100000\n");
+        let v = sizes(&f);
+        assert_eq!(v.iter().position(|s| *s == Size::Window(100000, 100000)), Some(v.len() - 2), "{v:?}");
+    }
 
     fn field(key: &str) -> Kind {
         Field::of(key).unwrap_or_else(|| panic!("no field {key}")).kind
