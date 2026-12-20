@@ -49,7 +49,7 @@ typedef struct
 	rdpContext _p;
 	struct rt_codec* codec; /* rt-server.c's drawing */
 	HANDLE vcm;
-	HANDLE wake;            /* auto reset: a command for this connection, or rt_wake */
+	HANDLE wake;            /* manual reset, reset by the loop: a command for it, or rt_wake */
 	BOOL activated;
 	BOOL logged_on;
 	BOOL closing;          /* Close sent: wait for the client to hang up */

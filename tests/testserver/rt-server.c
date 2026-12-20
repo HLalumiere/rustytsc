@@ -221,7 +221,9 @@ static BOOL rt_context_new(freerdp_peer* client, rdpContext* ctx)
 {
 	rtPeerContext* c = (rtPeerContext*)ctx;
 	struct rt_codec* k = c->codec = calloc(1, sizeof(*c->codec));
-	if (!k || !(c->wake = CreateEvent(NULL, FALSE, FALSE, NULL)))
+	/* Manual reset, taken back after each wait: winpr has no auto-reset events (it says so,
+	 * and leaves one set: the loop would spin). */
+	if (!k || !(c->wake = CreateEvent(NULL, TRUE, FALSE, NULL)))
 		return FALSE;
 	if (!(k->rfx = rfx_context_new_ex(TRUE, freerdp_settings_get_uint32(ctx->settings,
 	                                                                     FreeRDP_ThreadingFlags))))
@@ -511,6 +513,8 @@ static DWORD WINAPI peer_main(LPVOID arg)
 		const DWORD status = WaitForMultipleObjects(count, handles, FALSE, timeout);
 		if (status == WAIT_FAILED)
 			break;
+		/* Taken: what woke it is read below (the pending command, the modules' poll). */
+		(void)ResetEvent(c->wake);
 		if (status == WAIT_TIMEOUT)
 		{
 			timed_out = TRUE;
