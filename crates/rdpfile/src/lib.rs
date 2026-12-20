@@ -576,8 +576,7 @@ use multimon:s:1\r\nusername:s:bob\r\n"
 
     #[test]
     fn lookups_skip_what_freerdp_skips() {
-        // A bad or mistyped last entry doesn't hide an earlier valid one, for FreeRDP
-        // or for us (found in the review).
+        // A bad or mistyped last entry doesn't hide an earlier valid one, for FreeRDP or for us.
         let f = RdpFile::parse_str(
             "authentication level:i:0\nauthentication level:i:x\nredirectdrives:i:1\nredirectdrives:s:0\n\
 gatewayhostname:s:evil-gw\ngatewayhostname:i:0\nkdcproxyname:s:kdc\nkdcproxyname:b:00\n",
