@@ -13,6 +13,23 @@ server_mark() { wc -l < "$W/server.log"; }
 sevents() { python3 "$ROOT/tests/smoke/serverlog.py" "$W/server.log" "$1" events "${@:2}"; }
 # sheld MARK: what is still down on the server (printed; status 1 if anything).
 sheld() { python3 "$ROOT/tests/smoke/serverlog.py" "$W/server.log" "$1" held; }
+# settled SECS COMMAND...: COMMAND again every 0.2 s until it holds or SECS have passed;
+# its last status. vk and vp return once the compositor has the input: the session and
+# the server may still be passing the last of it on (later on a slow machine).
+settled() {
+    local n=$(( $1 * 5 ))
+    shift
+    for _ in $(seq "$n"); do "$@" && return 0; sleep 0.2; done
+    "$@"
+}
+# events_are WANT MARK ARG...: the server's events since MARK (sevents MARK ARG...), put
+# in $W/got, are WANT's lines.
+events_are() {
+    local want=$1
+    shift
+    sevents "$@" > "$W/got"
+    cmp -s "$want" "$W/got"
+}
 # server_debug: does the server log at debug level? (Each connection says so.)
 server_debug() { grep -aq "Client requested desktop" "$W/server.log"; }
 
