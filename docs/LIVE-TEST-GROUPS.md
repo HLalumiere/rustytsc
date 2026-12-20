@@ -1,9 +1,9 @@
 # Live test groups
 
-The whole live test in run order: 77 groups, one connection each. Each group lists the cases that need you, by title: the runner shows what to check in each, with the steps where they aren't obvious. The other 52 cases are **automatic**: the runner judges them from the log. The setup of each group is in [`tests/live/cases.toml`](../tests/live/cases.toml); [LIVE-TESTS.md](LIVE-TESTS.md) has the design. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
+The whole live test in run order: 81 groups, one connection each. Each group lists the cases that need you, by title: the runner shows what to check in each, with the steps where they aren't obvious. The other 55 cases are **automatic**: the runner judges them from the log. The setup of each group is in [`tests/live/cases.toml`](../tests/live/cases.toml); [LIVE-TESTS.md](LIVE-TESTS.md) has the design. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
 
 ## How a group runs
-- The runner prints `=== Group N/77: <name> ===` and connects once. The session's output goes to its log; only the certificate question and sign-in prompts show in the terminal.
+- The runner prints `=== Group N/81: <name> ===` and connects once. The session's output goes to its log; only the certificate question and sign-in prompts show in the terminal.
 - **The test panel**, at the top right of the session window, shows each case's checks, with their steps:
   1. go through them, then click **Done** (D5: **Sample CPU**);
   2. the automatic checks show: click **Pass**, **Fail**, **Skip** or **Retry**.

@@ -2175,7 +2175,7 @@ expect = [
     "The clipboard is allowed, the drives stay off.",
 ]
 require_log = ["consent: not asking: you said not to ask again for {host}", "allowed from this file: [Clipboard]", "signed in to the remote computer"]
-forbid_log = ["Allow which?"]
+forbid_log = ["Allow which?", "drives: sharing"]
 
 [[case]]
 id = "A35"
@@ -2210,6 +2210,7 @@ group = "export-from-elsewhere"
 test_server = true
 requires = ["launcher"]
 launcher = true
+no_connect = true
 before = ["--import={file}", "--allow=drives"]
 args = ["--manager"]
 rdp = { "drivestoredirect" = "s:work(/tmp)" }

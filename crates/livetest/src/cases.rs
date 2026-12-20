@@ -279,6 +279,9 @@ impl Target {
     }
 }
 
+/// The launcher's directory options (crates/launcher/src/args.rs): each goes without a file.
+const DIRECTORY_OPTIONS: [&str; 5] = ["--manager", "--list", "--connect", "--import", "--directory-password"];
+
 impl Catalogue {
     /// Parse and check the catalogue: unique ids, known option values, and sessions whose
     /// members exist once each and carry no setup of their own.
@@ -329,6 +332,13 @@ impl Catalogue {
                 check("kill", k, &["app", "session"])?;
                 if !case.launcher || !case.auto || case.session.is_some() || case.no_connect {
                     return Err(format!("case {}: kill is for an automatic launcher case alone that connects its file", case.id));
+                }
+            }
+            // The launcher takes a file or a directory option, not both (U25 once gave
+            // --manager with its file, and the launcher ended at once).
+            if case.launcher && !case.no_connect {
+                if let Some(a) = case.args.iter().find(|a| DIRECTORY_OPTIONS.iter().any(|o| a == o || a.starts_with(&format!("{o}=")))) {
+                    return Err(format!("case {}: {a} goes without the case's file: set no_connect = true", case.id));
                 }
             }
             for v in case.rdp.values() {
@@ -647,6 +657,11 @@ mod tests {
         assert!(Catalogue::parse(&with("launcher=true\nauto=true\nkill=\"server\"")).is_err());
         assert!(Catalogue::parse(&with("launcher=true\nkill=\"session\"")).is_err(), "not automatic");
         assert!(Catalogue::parse(&with("auto=true\nkill=\"session\"")).is_err(), "not the launcher");
+        // A directory option goes without the case's file: only with no_connect.
+        assert!(Catalogue::parse(&with("launcher=true\nargs=[\"--manager\"]")).is_err());
+        assert!(Catalogue::parse(&with("launcher=true\nargs=[\"--connect=U1\"]")).is_err());
+        assert!(Catalogue::parse(&with("launcher=true\nno_connect=true\nargs=[\"--manager\"]")).is_ok());
+        assert!(Catalogue::parse(&with("launcher=true\nargs=[\"--managerial\"]")).is_ok(), "not a directory option");
         // A session's members take it from the session, and set none of their own.
         let member = one.replace("group=\"g\"\n", "");
         let session = format!("[[session]]\nid=\"s\"\ntitle=\"t\"\ncases=[\"X\"]\ntest_server=true\n{answers}\n");
@@ -770,5 +785,10 @@ mod tests {
             }
         }
         assert!(!guide.contains(&format!("\n## {}. ", units.len() + 1)), "the guide has more groups than the catalogue ({})", units.len());
+        // Its counts at the top, and the runner's "Group N/…".
+        let auto = c.cases.iter().filter(|c| c.auto).count();
+        for said in [format!("{} groups, one connection each", units.len()), format!("The other {auto} cases are **automatic**"), format!("Group N/{}", units.len())] {
+            assert!(guide.contains(&said), "the guide should say {said:?}");
+        }
     }
 }
