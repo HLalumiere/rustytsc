@@ -455,10 +455,23 @@ impl Gpu {
 
     /// Fill `target` with black at `out` (a RemoteApp window with no picture yet, so its
     /// Wayland window can map).
-    pub fn draw_blank(&mut self, target: &mut Target, out: (u32, u32)) -> Result<(), String> {
+    /// Make `target` current, with swap interval 0 from its first use: pacing comes from
+    /// our own frame callbacks, and a swap at the default interval would have Mesa wait
+    /// for a frame callback before the next one (a window minimized before it was ever
+    /// shown gets none, and the session's thread would hang there).
+    fn make_target_current(&mut self, target: &mut Target) -> Result<(), String> {
         self.egl
             .make_current(self.display, Some(target.surface), Some(target.surface), Some(self.context))
             .map_err(|e| format!("eglMakeCurrent: {e}"))?;
+        if !target.interval_set {
+            let _ = self.egl.swap_interval(self.display, 0);
+            target.interval_set = true;
+        }
+        Ok(())
+    }
+
+    pub fn draw_blank(&mut self, target: &mut Target, out: (u32, u32)) -> Result<(), String> {
+        self.make_target_current(target)?;
         let out = (out.0.max(1), out.1.max(1));
         if out != target.out {
             if let Some(win) = &target.window {
@@ -567,14 +580,7 @@ impl Gpu {
             return Ok(());
         }
         let src = clip_rect(src, dw, dh);
-        self.egl
-            .make_current(self.display, Some(target.surface), Some(target.surface), Some(self.context))
-            .map_err(|e| format!("eglMakeCurrent: {e}"))?;
-        if !target.interval_set {
-            // Pacing comes from our own frame callbacks; never block in eglSwapBuffers.
-            let _ = self.egl.swap_interval(self.display, 0);
-            target.interval_set = true;
-        }
+        self.make_target_current(target)?;
         let out = (out.0.max(1), out.1.max(1));
         if out != target.out {
             if let Some(win) = &target.window {

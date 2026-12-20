@@ -40,6 +40,9 @@ pub struct Hosted {
     /// Modifier keys held in the app ([`modifier_bit`]): our shortcuts read Ctrl and Alt
     /// from the Wayland keyboard, which the app's keys don't go through.
     held_mods: u8,
+    /// Keys held in the app (evdev codes): a press of one already held is GTK's
+    /// auto-repeat, which the protocol doesn't mark.
+    held_keys: Vec<u32>,
     /// How the desktop fits the app's view.
     scaling: Scaling,
     /// The cursor last sent (the server repeats the same one often).
@@ -281,7 +284,7 @@ impl App {
                 Ok(if app.host_readable() { PostAction::Continue } else { PostAction::Remove })
             })
             .map_err(|e| format!("event loop: {e}"))?;
-        self.hosted = Some(Hosted { chan, size: None, scale: 1.0, pool: 0, bufs: Vec::new(), unsent: Vec::new(), at: (0, 0), held_mods: 0, scaling: Scaling::Resize, cursor: None, detached: own_window, returns: own_window && fullscreen, bye: false, reading: Default::default(), polling: false, perf: HostPerf::default(), undrawn_since: None });
+        self.hosted = Some(Hosted { chan, size: None, scale: 1.0, pool: 0, bufs: Vec::new(), unsent: Vec::new(), at: (0, 0), held_mods: 0, held_keys: Vec::new(), scaling: Scaling::Resize, cursor: None, detached: own_window, returns: own_window && fullscreen, bye: false, reading: Default::default(), polling: false, perf: HostPerf::default(), undrawn_since: None });
         if own_window {
             eprintln!("host: this connection shows in windows of its own");
             return Ok(());
@@ -528,11 +531,16 @@ impl App {
                 }
                 self.swallowed.clear();
                 self.host_modifiers(None);
+                if let Some(h) = self.hosted.as_mut() {
+                    h.held_keys.clear();
+                }
             }
             ToSession::Focus { focused: true, .. } => {}
             ToSession::Key { code, pressed } => {
                 self.host_modifiers(Some((code, pressed)));
-                self.key(code, None, pressed, false);
+                // A repeat is passed as one, so shortcuts held down act once.
+                let repeat = self.hosted.as_mut().is_some_and(|h| is_repeat(&mut h.held_keys, code, pressed));
+                self.key(code, None, pressed, repeat);
             }
             ToSession::Pointer { x, y } => {
                 if self.test_app_pointer(x, y) {
@@ -1048,6 +1056,20 @@ mod tests {
     }
 }
 
+/// Whether the app's key event is an auto-repeat (a press of a key already held),
+/// keeping `held` up to date.
+fn is_repeat(held: &mut Vec<u32>, code: u32, pressed: bool) -> bool {
+    if !pressed {
+        held.retain(|&c| c != code);
+        return false;
+    }
+    if held.contains(&code) {
+        return true;
+    }
+    held.push(code);
+    false
+}
+
 /// A message from the app as `--debug=host` prints it: None for the frequent ones
 /// (pointer motion, the clipboard's data). Keys show no key code, only that one went
 /// down or up: a typed password would otherwise be in the log.
@@ -1063,6 +1085,17 @@ fn debug_line(m: &ToSession) -> Option<String> {
 #[cfg(test)]
 mod debug_tests {
     use super::*;
+
+    #[test]
+    fn a_key_held_in_the_app_repeats_only_after_its_first_press() {
+        let mut held = Vec::new();
+        assert!(!is_repeat(&mut held, 50, true));
+        assert!(is_repeat(&mut held, 50, true));
+        assert!(!is_repeat(&mut held, 29, true));
+        assert!(!is_repeat(&mut held, 50, false));
+        assert!(!is_repeat(&mut held, 50, true), "pressed again after its release");
+        assert_eq!(held, [29, 50]);
+    }
 
     #[test]
     fn the_host_debug_log_shows_no_key_codes() {
