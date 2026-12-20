@@ -23,7 +23,10 @@
 #        account asked in the session's window;
 #   U9   the connections directory: --import, --connect, --list, --connect=Nope;
 #   U18  questions show over the window showing the session: in the manager for a tab,
-#        in its own window otherwise; Cancel there ends it with nothing else shown;
+#        in its own window otherwise; Cancel there ends it, its window goes (within
+#        10 s) and nothing else shows. Not covered: a session that ends while the app is
+#        busy (both its exit and its socket's end waiting) leaves its window for good, a
+#        bug (issue #25) the case only catches when the timing falls that way, as in CI;
 #   U20  two tabs on the same server, each its own desktop; closing one leaves the other;
 #   R7   two buttons held together in a manager's tab both reach the server, each
 #        released, at one place; one wheel notch is one notch;
@@ -42,8 +45,9 @@
 #   CASES="U2 U3" runs only those. It runs itself inside tests/smoke/headless-env.sh (a
 #   private bus and a throwaway keyring: the directories' keys never reach yours). Build
 #   first: scripts/cargo.sh build -p rustytsc --bins --examples -p rustytsc-session.
-#   Logs and pictures in /tmp/rt-launcher. Interrupted, or past 10 minutes, it stops
-#   everything it started. Clicks are at measured points of the dialogs and of the
+#   Logs and pictures in /tmp/rt-launcher. However it ends (interrupted, past 10
+#   minutes, an early exit) it stops everything it started, but with --keep after the
+#   last case. Clicks are at measured points of the dialogs and of the
 #   1600x1000 output: a layout change needs them measured again (--keep, and the
 #   pictures).
 set -u
@@ -69,7 +73,10 @@ done
 
 # This run's apps and sessions (see smoke_kill), the server and sway.
 OURS="^($BIN/rustytsc|$BIN/rustytsc-session|$FAKE)( |$)"
+# Once only: the end, a signal and the exit all call it, and a second pass would wait
+# and kill again for nothing.
 stop() {
+    [ -n "${STOPPED:-}" ] && return 0; STOPPED=1; trap "" INT TERM HUP
     smoke_kill TERM "^$BIN/rustytsc( |$)" && sleep 1
     smoke_kill TERM "^($BIN/rustytsc-session|$FAKE) " && sleep 1
     smoke_kill KILL "$OURS"
@@ -77,7 +84,9 @@ stop() {
     smoke_stop_sway
     kill "${WATCHDOG:-}" 2> /dev/null
 }
-trap 'echo "interrupted: stopping the app, the sessions, the server and sway"; stop; exit 130' INT TERM
+trap 'echo "interrupted: stopping the app, the sessions, the server and sway"; stop; exit 130' INT TERM HUP
+# Any other way out (set -u on an unset name, an exit of a helper) stops them too.
+trap stop EXIT
 
 rm -rf "$W"; mkdir -p "$W"
 smoke_build_helpers || exit 2
@@ -927,10 +936,24 @@ case_U18() {
     mark=$(wc -l < "$LOG")
     alt 46
     wait_line "session 2: exited (status 0)" 15 && pass "U18: Cancel there ends it" || fail "U18: Cancel didn't end session 2"
-    sleep 3
+    # Its window goes when the app reads the end of the session's host socket, not when
+    # it reaps the process: polled, as a loaded machine (CI) reads late. A window still
+    # there after 10 s stays for good: when the app reaps the session first, it drops the
+    # viewport, and the socket's end is never read (app.rs on_exit, viewport.rs readable).
+    # That is a bug of the app (issue #25), kept a FAIL; its window is closed then, so
+    # that session 3 below is judged on a window of its own.
+    if wait_gone '^U18 - rustytsc$' 10; then
+        # A moment for anything else the exit would open (an error, the dialog).
+        sleep 1
+        [ "$(app_windows | cut -d'|' -f5-)" = "rustytsc - Connection Manager" ] && pass "U18: nothing else opens" \
+            || fail "U18: windows after Cancel: $(titles | tr '\n' ';')"
+    else
+        fail "U18: its window outlived the session by 10 s (issue #25): $(titles | tr '\n' ';')"
+        picture 5-window-left
+        swaymsg '[title="^U18 - rustytsc$"] kill' > /dev/null
+        wait_gone '^U18 - rustytsc$' 5 || { fail "U18: the window left over doesn't close"; return; }
+    fi
     tail -n +"$mark" "$LOG" | grep -aqF "error shown:" && fail "U18: an error after Cancel" || pass "U18: no error after Cancel"
-    [ "$(app_windows | cut -d'|' -f5-)" = "rustytsc - Connection Manager" ] && pass "U18: nothing else opens" \
-        || fail "U18: windows after Cancel: $(titles | tr '\n' ';')"
     act "$m" connect-window
     if wait_line "session 3: asks for credentials (an account)" 30 && wait_title '^U18 - rustytsc$' 10; then
         sleep 1
@@ -1207,6 +1230,7 @@ for c in U13 U11 R15 R16 U5 U4 U24 U2 U3 U1 U9 U18 U20 R7 U10 U7; do
 done
 
 if [ "$KEEP" = --keep ]; then
+    trap - EXIT
     echo "left running: WAYLAND_DISPLAY=$WAYLAND_DISPLAY, the server on $SAMPLE_HOST; logs and pictures in $W"
 else
     stop
