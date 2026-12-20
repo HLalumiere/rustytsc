@@ -1216,11 +1216,17 @@ fn run(args: &[String]) -> Result<usize, String> {
     }
     std::fs::write(work.join(format!("results-{}.json", run.stamp)), &full).map_err(|e| e.to_string())?;
     std::fs::write(work.join(format!("results-{}.md", run.stamp)), markdown(&run)).map_err(|e| e.to_string())?;
-    // The committed copy, without host or account.
-    let secrets = sanitize::Secrets::new(&host, gateway.as_deref(), &account);
+    // The committed copy, without host, gateway, account or this machine's names, and
+    // never with the password.
+    let secrets = sanitize::Secrets::new(&host, gateway.as_deref(), &account).with_password(&password).with_local();
     let secrets = if host.is_empty() { secrets } else { secrets.with_addresses(&host) };
-    let json = secrets.scrub(&full)?;
-    let md = secrets.scrub(&markdown(&run))?;
+    let secrets = match gateway.as_deref() {
+        Some(g) => secrets.with_gateway_addresses(g),
+        None => secrets,
+    };
+    let unpublished = |e: String| format!("{e}; the full results are in {WORK}/results-{}.md", run.stamp);
+    let json = secrets.scrub(&full).map_err(unpublished)?;
+    let md = secrets.scrub(&markdown(&run)).map_err(unpublished)?;
     std::fs::create_dir_all(PUBLISHED).map_err(|e| e.to_string())?;
     std::fs::write(Path::new(PUBLISHED).join(format!("{}.json", run.stamp)), json).map_err(|e| e.to_string())?;
     std::fs::write(Path::new(PUBLISHED).join(format!("{}.md", run.stamp)), md).map_err(|e| e.to_string())?;

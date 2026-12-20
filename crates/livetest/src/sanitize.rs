@@ -1,20 +1,32 @@
 //! Results that get committed must not name the host or the account: every field is
 //! scrubbed of the host (with and without the port, its DNS name and IP addresses), the
-//! gateway, the domain and the username, in plain and JSON-escaped form. Anything left
-//! afterwards makes the write fail instead of committing it.
+//! gateway (the same), the domain and the username, in plain and JSON-escaped form, and
+//! of this machine's own names (the home folder, the login name and the host name), which
+//! log lines and skip reasons carry. Anything left afterwards makes the write fail
+//! instead of committing it. The password is never replaced: results that hold it are
+//! not written at all.
 
-/// Values to remove, with their placeholders.
-#[derive(Debug, Default, Clone)]
+use std::net::IpAddr;
+
+use zeroize::Zeroizing;
+
+/// Values to remove, with their placeholders. (No `Debug`: it holds the password.)
+#[derive(Default, Clone)]
 pub struct Secrets {
     pairs: Vec<(String, &'static str)>,
-    /// Values too short to remove wherever they appear (they would scrub ordinary
-    /// words): removed only as whole words.
+    /// Values removed only as whole words: those too short to remove wherever they
+    /// appear (they would scrub parts of ordinary words), and names that are often part
+    /// of other words.
     words: Vec<(String, &'static str)>,
+    /// Values that must not appear at all (the password). A placeholder would still say
+    /// that it had been typed there, so the write is refused instead.
+    forbidden: Vec<Zeroizing<String>>,
 }
 
 impl Secrets {
     /// Secrets for this run: host (`host` or `host:port`), gateway, `DOMAIN\user` or
-    /// `user@realm`. See [`with_addresses`](Self::with_addresses) for its IP addresses.
+    /// `user@realm`. See [`with_addresses`](Self::with_addresses) and
+    /// [`with_gateway_addresses`](Self::with_gateway_addresses) for their IP addresses.
     pub fn new(host: &str, gateway: Option<&str>, account: &str) -> Self {
         let mut s = Self::default();
         let name = host_name(host);
@@ -22,15 +34,18 @@ impl Secrets {
         s.add(name, "<host>");
         // A dotted name's first label (DEV-HOST of DEV-HOST.corp.example) shows up in
         // certificates and logs too.
-        if name.parse::<std::net::IpAddr>().is_err() {
-            if let Some((first, _)) = name.split_once('.') {
-                s.add(first, "<host>");
-            }
+        if let Some(first) = first_label(name) {
+            s.add(first, "<host>");
         }
         if let Some(g) = gateway.filter(|g| !g.is_empty()) {
             s.add(g, "<gateway>");
-            if let Some(h) = Some(host_name(g)).filter(|h| *h != g) {
+            let h = host_name(g);
+            if h != g {
                 s.add(h, "<gateway>");
+            }
+            // Its short name too, as a whole word ("gateway" is a word of its own).
+            if let Some(first) = first_label(h) {
+                s.add_word(first, "<gateway>");
             }
         }
         s.add(account, "<account>");
@@ -41,22 +56,70 @@ impl Secrets {
         s.add(user, "<user>");
         if let Some(d) = domain {
             s.add(d, "<domain>");
+            // A realm's first label is the NetBIOS name Windows and FreeRDP print
+            // (CORP\alice for alice@corp.example); a whole word, so "corporate" stays.
+            if let Some(first) = first_label(d) {
+                s.add_word(first, "<domain>");
+            }
         }
-        // Longest first, so `DOMAIN\user` goes before `user`.
-        s.pairs.sort_by_key(|p| std::cmp::Reverse(p.0.len()));
         s
     }
 
     /// Add the IP addresses `host` resolves to (the runner does; tests don't, to stay offline).
     pub fn with_addresses(mut self, host: &str) -> Self {
-        let name = host_name(host);
-        if let Ok(addrs) = std::net::ToSocketAddrs::to_socket_addrs(&(name, 0)) {
-            for a in addrs {
-                self.add(&a.ip().to_string(), "<host>");
+        self.add_ips(resolve(host), "<host>");
+        self
+    }
+
+    /// Add the IP addresses the gateway resolves to: a connect error names them.
+    pub fn with_gateway_addresses(mut self, gateway: &str) -> Self {
+        self.add_ips(resolve(gateway), "<gateway>");
+        self
+    }
+
+    /// The password, as a value that must not appear: [`scrub`](Self::scrub) refuses
+    /// results holding it (in a note typed at the verdict prompt, or a log line).
+    pub fn with_password(mut self, password: &str) -> Self {
+        if !password.is_empty() {
+            self.forbidden.push(Zeroizing::new(password.to_string()));
+        }
+        self
+    }
+
+    /// This machine's own names: the home folder (as `~`), the login name and the host
+    /// name (as whole words). FreeRDP's backtraces in log lines name files under the
+    /// home folder, and a skip reason can name a binary there.
+    pub fn with_local(mut self) -> Self {
+        let (login, dir) = login();
+        let home = std::env::var("HOME").ok();
+        let users = [login, std::env::var("USER").ok(), std::env::var("LOGNAME").ok()];
+        self.add_local(&[home, dir], &users, local_host_name().as_deref());
+        self
+    }
+
+    fn add_local(&mut self, homes: &[Option<String>], users: &[Option<String>], host: Option<&str>) {
+        for home in homes.iter().flatten() {
+            // Not "/" (every path would lose its first slash) nor a relative path.
+            let home = home.trim_end_matches('/');
+            if home.len() > 1 && home.starts_with('/') {
+                self.add(home, "~");
             }
         }
-        self.pairs.sort_by_key(|p| std::cmp::Reverse(p.0.len()));
-        self
+        for user in users.iter().flatten() {
+            self.add_word(user, "<local-user>");
+        }
+        if let Some(h) = host.filter(|h| !h.eq_ignore_ascii_case("localhost")) {
+            self.add_word(h, "<local-host>");
+            if let Some(first) = first_label(h) {
+                self.add_word(first, "<local-host>");
+            }
+        }
+    }
+
+    fn add_ips(&mut self, ips: impl IntoIterator<Item = IpAddr>, placeholder: &'static str) {
+        for ip in ips {
+            self.add(&ip.to_string(), placeholder);
+        }
     }
 
     /// Add a secret and its JSON-escaped form (backslashes doubled). Values under three
@@ -67,9 +130,7 @@ impl Secrets {
             return;
         }
         if v.chars().count() < 3 {
-            if !self.words.iter().any(|(s, _)| s.eq_ignore_ascii_case(v)) {
-                self.words.push((v.to_string(), placeholder));
-            }
+            self.add_word(v, placeholder);
             return;
         }
         for form in [v.to_string(), v.replace('\\', "\\\\")] {
@@ -79,29 +140,107 @@ impl Secrets {
         }
     }
 
+    /// Add a secret removed only where it stands as a whole word.
+    fn add_word(&mut self, v: &str, placeholder: &'static str) {
+        let v = v.trim();
+        if !v.is_empty() && !self.words.iter().any(|(s, _)| s.eq_ignore_ascii_case(v)) {
+            self.words.push((v.to_string(), placeholder));
+        }
+    }
+
+    /// Whether a forbidden value is in `text`: as it is, JSON-escaped, or as the
+    /// Markdown table has it (`|` written `/`).
+    fn holds_forbidden(&self, text: &str) -> bool {
+        self.forbidden.iter().any(|value| {
+            let json = Zeroizing::new(serde_json::to_string(value.as_str()).unwrap_or_default());
+            let json = json.get(1..json.len().saturating_sub(1)).unwrap_or_default();
+            let table = Zeroizing::new(value.replace('|', "/"));
+            let found = [value.as_str(), json, table.as_str()].into_iter().any(|form| match form.chars().count() {
+                0 => false,
+                // As short as that, it is in many words: only a whole word counts.
+                1 | 2 => replace_word_ci(text, form, "") != text,
+                _ => text.contains(form),
+            });
+            found
+        })
+    }
+
     /// `text` with every secret replaced (case-insensitively), or an error naming what
     /// couldn't be removed.
     pub fn scrub(&self, text: &str) -> Result<String, String> {
+        // Before anything is replaced: a password holding the user name would no longer
+        // be found once the name is.
+        if self.holds_forbidden(text) {
+            return Err("the password is in the results (in a note, or a log line); not writing them".into());
+        }
+        // Longest first, so `DOMAIN\user` goes before `user`, and the home folder before
+        // the login name in it.
+        let mut pairs: Vec<&(String, &str)> = self.pairs.iter().collect();
+        pairs.sort_by_key(|p| std::cmp::Reverse(p.0.len()));
+        let mut words: Vec<&(String, &str)> = self.words.iter().collect();
+        words.sort_by_key(|p| std::cmp::Reverse(p.0.len()));
         // Certificate subjects and issuers name the host even when it was typed as an IP.
         let mut out = scrub_cn(text);
-        for (secret, placeholder) in &self.pairs {
+        for (secret, placeholder) in &pairs {
             out = replace_ci(&out, secret, placeholder);
         }
-        for (word, placeholder) in &self.words {
+        for (word, placeholder) in &words {
             out = replace_word_ci(&out, word, placeholder);
         }
-        for (secret, placeholder) in &self.pairs {
+        let what = |placeholder: &str| if placeholder == "~" { "home folder".to_string() } else { format!("{placeholder} value") };
+        for (secret, placeholder) in &pairs {
             if contains_ci(&out, secret) {
-                return Err(format!("a {placeholder} value is still in the results; not writing them"));
+                return Err(format!("a {} is still in the results; not writing them", what(placeholder)));
             }
         }
-        for (word, placeholder) in &self.words {
+        for (word, placeholder) in &words {
             if replace_word_ci(&out, word, "") != out {
-                return Err(format!("a {placeholder} value is still in the results; not writing them"));
+                return Err(format!("a {} is still in the results; not writing them", what(placeholder)));
             }
         }
         Ok(out)
     }
+}
+
+/// The first label of a dotted name (DEV-HOST of DEV-HOST.corp.example); none for an IP
+/// address or a name without dots.
+fn first_label(name: &str) -> Option<&str> {
+    if name.parse::<IpAddr>().is_ok() {
+        return None;
+    }
+    name.split_once('.').map(|(first, _)| first).filter(|f| !f.is_empty())
+}
+
+/// The addresses `host` (`host`, `host:port`, `[v6]:port`) resolves to; none if it doesn't.
+fn resolve(host: &str) -> Vec<IpAddr> {
+    std::net::ToSocketAddrs::to_socket_addrs(&(host_name(host), 0)).map(|a| a.map(|a| a.ip()).collect()).unwrap_or_default()
+}
+
+/// The login name and home folder of this process's user, from the password database.
+fn login() -> (Option<String>, Option<String>) {
+    // SAFETY: passwd is plain data (integers and pointers); getpwuid_r fills it.
+    let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buf: Vec<libc::c_char> = vec![0; 16384];
+    let mut found: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: getpwuid_r writes only into `pw` and `buf` (sized as given); the strings it
+    // points `pw` at are in `buf`, and are copied out below while `buf` is alive.
+    let r = unsafe { libc::getpwuid_r(libc::getuid(), &mut pw, buf.as_mut_ptr(), buf.len(), &mut found) };
+    if r != 0 || found.is_null() {
+        return (None, None);
+    }
+    let text = |p: *const libc::c_char| (!p.is_null()).then(|| unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().into_owned());
+    (text(pw.pw_name), text(pw.pw_dir))
+}
+
+/// This machine's host name.
+fn local_host_name() -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: gethostname writes at most `buf.len()` bytes into `buf`.
+    if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } != 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    Some(String::from_utf8_lossy(&buf[..end]).into_owned()).filter(|h| !h.is_empty())
 }
 
 /// The host part of `host`, `host:port`, `[v6]` or `[v6]:port` (a bare IPv6 address is
@@ -229,5 +368,78 @@ mod tests {
         let s = Secrets::new("[2001:db8::5]:3390", None, "CORP\\alice");
         let out = s.scrub("connecting to 2001:db8::5 port 3390").unwrap();
         assert!(!out.contains("2001:db8::5"), "{out}");
+    }
+
+    #[test]
+    fn results_holding_the_password_are_refused() {
+        let s = Secrets::new("192.0.2.44", None, "CORP\\alice").with_password("alice-Pa\"ss\\w|rd");
+        let fine = s.scrub("signed in as CORP\\alice; note: the sign-in took a while").unwrap();
+        assert_eq!(fine, "signed in as <account>; note: the sign-in took a while");
+        // As typed in a note, JSON-escaped, and as the Markdown table writes `|`. It holds
+        // the user name, so it is looked for before the name is replaced.
+        for text in ["note: typed alice-Pa\"ss\\w|rd by mistake", "{\"note\": \"alice-Pa\\\"ss\\\\w|rd\"}", "| note: alice-Pa\"ss\\w/rd |"] {
+            let e = s.scrub(text).unwrap_err();
+            assert!(e.contains("password") && !e.contains("Pa\"ss"), "{text}: {e}");
+        }
+        // The password is case-sensitive: another case of it is not it.
+        assert!(s.scrub("ALICE-PA\"SS\\W|RD").is_ok());
+        // A very short one counts only as a whole word.
+        let s = Secrets::new("192.0.2.44", None, "CORP\\alice").with_password("q7");
+        assert!(s.scrub("q71 and aq7").is_ok());
+        assert!(s.scrub("typed q7 here").is_err());
+        // No password (a run on the test server alone): nothing is refused for it.
+        assert!(Secrets::new("", None, "").with_password("").scrub("anything").is_ok());
+    }
+
+    #[test]
+    fn this_machines_home_login_and_name_are_removed() {
+        let mut s = Secrets::new("192.0.2.44", None, "CORP\\alice");
+        let homes = [Some("/home/devuser/".to_string()), Some("/home/devuser".to_string()), Some("/".to_string()), None];
+        s.add_local(&homes, &[Some("devuser".into()), Some("devuser".into()), None], Some("devbox.lan"));
+        let text = "ERROR dli_fname=/home/devuser/.cache/rustytsc/target/libwinpr3.so; \
+                    panicked at /HOME/DEVUSER/src/x.rs; devuser2 on devbox.lan (devbox); devboxes";
+        let out = s.scrub(text).unwrap();
+        assert_eq!(
+            out,
+            "ERROR dli_fname=~/.cache/rustytsc/target/libwinpr3.so; \
+             panicked at ~/src/x.rs; devuser2 on <local-host> (<local-host>); devboxes"
+        );
+        // The login name alone, as a whole word.
+        assert_eq!(s.scrub("user devuser, not devusers").unwrap(), "user <local-user>, not devusers");
+        // "/" as the home folder would scrub every slash: left out; and "localhost" is no name.
+        let mut s = Secrets::default();
+        s.add_local(&[Some("/".into())], &[], Some("localhost"));
+        assert_eq!(s.scrub("/usr/lib on localhost").unwrap(), "/usr/lib on localhost");
+    }
+
+    #[test]
+    fn the_real_home_folder_goes_too() {
+        let s = Secrets::default().with_local();
+        if let Some(home) = std::env::var("HOME").ok().map(|h| h.trim_end_matches('/').to_string()).filter(|h| h.len() > 1) {
+            assert_eq!(s.scrub(&format!("at {home}/.cache/x")).unwrap(), "at ~/.cache/x");
+        }
+    }
+
+    #[test]
+    fn a_upn_accounts_netbios_domain_is_removed() {
+        let s = Secrets::new("192.0.2.44", None, "alice@corp.example");
+        let out = s.scrub("signed in as CORP\\alice (json CORP\\\\alice); corporate corp.example").unwrap();
+        assert_eq!(out, "signed in as <domain>\\<user> (json <domain>\\\\<user>); corporate <domain>");
+        // A dotted domain typed as DOMAIN\user: its first label too.
+        let s = Secrets::new("192.0.2.44", None, "corp.example\\alice");
+        assert_eq!(s.scrub("CORP\\alice").unwrap(), "<domain>\\<user>");
+    }
+
+    #[test]
+    fn the_gateways_short_name_and_addresses_are_removed() {
+        let s = Secrets::new("192.0.2.44", Some("rdgw.corp.example:443"), "CORP\\alice");
+        let out = s.scrub("rdgw: connect failed; via RDGW.corp.example:443; rdgws stays").unwrap();
+        assert_eq!(out, "<gateway>: connect failed; via <gateway>; rdgws stays");
+        // Its addresses (an address literal resolves without the network).
+        let s = Secrets::new("192.0.2.44", None, "CORP\\alice").with_gateway_addresses("192.0.2.9:443");
+        assert_eq!(s.scrub("connect to 192.0.2.9:443 failed").unwrap(), "connect to <gateway>:443 failed");
+        let mut s = Secrets::new("192.0.2.44", Some("rdgw.corp.example"), "CORP\\alice");
+        s.add_ips(["198.51.100.7".parse().unwrap(), "2001:db8::9".parse().unwrap()], "<gateway>");
+        assert_eq!(s.scrub("198.51.100.7 or 2001:db8::9").unwrap(), "<gateway> or <gateway>");
     }
 }
