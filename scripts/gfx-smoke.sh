@@ -398,7 +398,7 @@ if want D3; then
             if mine | grep -aq "^graphics: version .* confirmed .*AVC420 no$"; then
                 pass "D3b: H.264 off in the file: $(mine | grep -aoE '^graphics: version .*' | sed 's/^graphics: //')"
             elif [[ $adv == *"8.1 (flags 0x0)"* ]]; then
-                skip "D3b: H.264 off in the file: 8.1 says no AVC420, but 10.7 is confirmed with AVC allowed (issue to file: 'rustytsc h264:i:0' leaves H.264 allowed on the 10.x capability sets)"
+                skip "D3b: H.264 off in the file: 8.1 says no AVC420, but 10.7 is confirmed with AVC allowed (issue #32: 'rustytsc h264:i:0' leaves H.264 allowed on the 10.x capability sets)"
             else
                 fail "D3b: H.264 off in the file: $adv"
             fi
