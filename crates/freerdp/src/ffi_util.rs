@@ -77,6 +77,13 @@ pub(crate) unsafe fn wide_to_string(p: *const u16) -> String {
     String::from_utf16_lossy(std::slice::from_raw_parts(p, len))
 }
 
+/// Decode little-endian UTF-16 held in `bytes` (lossy). The bytes need no alignment, so
+/// this suits text inside a network buffer; an odd last byte is ignored.
+pub(crate) fn utf16le_lossy(bytes: &[u8]) -> String {
+    let units: Vec<u16> = bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+    String::from_utf16_lossy(&units)
+}
+
 /// Zero the memory of a C string in place before it gets freed (passwords).
 ///
 /// # Safety
@@ -87,4 +94,24 @@ pub(crate) unsafe fn wipe_c_string(p: *mut c_char) {
     }
     let len = CStr::from_ptr(p).to_bytes().len();
     std::ptr::write_bytes(p, 0, len);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf16_text_at_an_odd_address_decodes() {
+        // The text placed at an odd address, as a gateway message can be.
+        let mut buf = [0u8; 10];
+        let at = 1 - buf.as_ptr() as usize % 2;
+        buf[at..at + 8].copy_from_slice(&[b'O', 0, b'K', 0, 0xE9, 0, 0, 0]);
+        let text = &buf[at..at + 8];
+        assert_eq!(text.as_ptr() as usize % 2, 1);
+        assert_eq!(utf16le_lossy(text), "OK\u{e9}\0");
+        // An odd last byte is left out; a lone surrogate becomes U+FFFD.
+        assert_eq!(utf16le_lossy(&text[..5]), "OK");
+        assert_eq!(utf16le_lossy(&[0x00, 0xD8, b'A', 0]), "\u{fffd}A");
+        assert_eq!(utf16le_lossy(&[]), "");
+    }
 }

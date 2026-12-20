@@ -209,6 +209,11 @@ pub(crate) unsafe fn install(gfx: *mut sys::RdpgfxClientContext) {
     // GDI's output path is no longer used.
     g.UpdateSurfaces = None;
     g.UpdateSurfaceArea = None;
+    // GDI's persistent cache import and export would take our CacheEntry for its own
+    // gdiGfxCacheEntry, and the other way round. rdpgfx skips the import without one, and
+    // the export (on close, with a persist file set) fails with only a log line.
+    g.ImportCacheEntry = None;
+    g.ExportCacheEntry = None;
     // GDI sized the planar decoder to the desktop; ours grows with the pictures.
     if let (Some(ctx), false) = (context(gfx), g.codecs.is_null()) {
         state(ctx).gfx.lock().unwrap_or_else(std::sync::PoisonError::into_inner).planar.shrink((*g.codecs).planar);
@@ -1171,6 +1176,22 @@ mod tests {
             assert_eq!(close(&mut callback.iface), 7);
         }
         assert_eq!(CLOSED.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// GDI's persistent cache callbacks don't stay behind ours: they would read our cache
+    /// entries as GDI's.
+    #[test]
+    fn gdi_cache_import_and_export_are_removed() {
+        unsafe extern "C" fn gdi_import(_: *mut sys::RdpgfxClientContext, _: u16, _: *const sys::PERSISTENT_CACHE_ENTRY) -> u32 {
+            OK
+        }
+        unsafe extern "C" fn gdi_export(_: *mut sys::RdpgfxClientContext, _: u16, _: *mut sys::PERSISTENT_CACHE_ENTRY) -> u32 {
+            OK
+        }
+        let mut gfx = sys::RdpgfxClientContext { ImportCacheEntry: Some(gdi_import),ExportCacheEntry: Some(gdi_export), ..Default::default() };
+        unsafe { install(&mut gfx) };
+        assert!(gfx.ImportCacheEntry.is_none() && gfx.ExportCacheEntry.is_none());
+        assert!(gfx.SolidFill.is_some() && gfx.CacheToSurface.is_some());
     }
 
     #[test]

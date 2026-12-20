@@ -847,6 +847,13 @@ pub(crate) fn guard<T>(fallback: T, f: impl FnOnce() -> T) -> T {
 unsafe extern "C" fn on_channel_connected(context: *mut c_void, e: *const sys::ChannelConnectedEventArgs) {
     // FreeRDP's common handler wires rdpgfx/video/geometry to GDI, plus rdpei/ainput/encomsp.
     sys::freerdp_client_OnChannelConnectedEventHandler(context, e);
+    // A panic in our part (or in the front end's gpu_pipeline) leaves only this channel
+    // without our hooks; unwinding into C would abort the whole process.
+    guard((), || channel_connected(context, e));
+}
+
+/// Our part of [`on_channel_connected`], after FreeRDP's.
+unsafe fn channel_connected(context: *mut c_void, e: *const sys::ChannelConnectedEventArgs) {
     if is_cliprdr(e) {
         crate::clipboard::connected(context as *mut sys::rdpContext, (*e).pInterface as *mut _);
     } else if is_channel(e, sys::RAIL_SVC_CHANNEL_NAME) {
@@ -869,6 +876,13 @@ unsafe extern "C" fn on_channel_connected(context: *mut c_void, e: *const sys::C
 
 /// PubSub `ChannelDisconnected`: counterpart of [`on_channel_connected`].
 unsafe extern "C" fn on_channel_disconnected(context: *mut c_void, e: *const sys::ChannelDisconnectedEventArgs) {
+    // FreeRDP's handler still runs if our part panics, so the channel is torn down.
+    guard((), || channel_disconnected(context, e));
+    sys::freerdp_client_OnChannelDisconnectedEventHandler(context, e);
+}
+
+/// Our part of [`on_channel_disconnected`], before FreeRDP's.
+unsafe fn channel_disconnected(context: *mut c_void, e: *const sys::ChannelDisconnectedEventArgs) {
     if is_cliprdr(e as *const sys::ChannelConnectedEventArgs) {
         crate::clipboard::disconnected(context as *mut sys::rdpContext, (*e).pInterface as *mut _);
     } else if is_channel(e as *const sys::ChannelConnectedEventArgs, sys::RAIL_SVC_CHANNEL_NAME) {
@@ -879,7 +893,6 @@ unsafe extern "C" fn on_channel_disconnected(context: *mut c_void, e: *const sys
         let st = state(context as *mut sys::rdpContext);
         crate::gfx::disconnected(&st.gfx, &st.gfx_acks);
     }
-    sys::freerdp_client_OnChannelDisconnectedEventHandler(context, e);
 }
 
 /// True if a channel event is for cliprdr with an interface attached. Both event
@@ -1133,11 +1146,12 @@ unsafe extern "C" fn present_gateway_message(
 ) -> sys::BOOL {
     // Fail closed: a panic or bad data never counts as consent.
     guard(0, || {
-        // `length` is in bytes.
+        // `length` is in bytes. The text may start at an odd address (it follows a string
+        // of the gateway's chosen length), so it is read as bytes, never as a &[u16].
         let text = if message.is_null() {
             String::new()
         } else {
-            String::from_utf16_lossy(std::slice::from_raw_parts(message, length / 2))
+            crate::ffi_util::utf16le_lossy(std::slice::from_raw_parts(message as *const u8, length))
         };
         let msg = GatewayMessage {
             is_consent: kind == sys::GATEWAY_MESSAGE_CONSENT,
