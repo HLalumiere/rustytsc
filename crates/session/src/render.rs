@@ -376,7 +376,7 @@ impl Gpu {
             return Ok(()); // the desktop comes from the graphics pipeline
         }
         let (w, h) = (desk.width, desk.height);
-        if w == 0 || h == 0 {
+        if !desk.has_pixels() {
             return Ok(());
         }
         if damage.is_empty() && self.size == (w, h) {

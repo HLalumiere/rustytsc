@@ -80,6 +80,9 @@ pub struct Shared {
     pub audio: Arc<audio::Stats>,
     /// How long drawing's stages take, for `--debug=stats`.
     pub times: DrawTimes,
+    /// Ask for the graphics pipeline as GPU ops (the client draws with the GPU; off
+    /// once it falls back to shm).
+    pub gpu_pipeline: AtomicBool,
 }
 
 /// Drawing's stages without the graphics pipeline (classic bitmaps), timed.
@@ -137,8 +140,6 @@ pub struct Bridge {
     pub keyring: KeyringState,
     /// Server pointer shapes by FreeRDP id, ready to show.
     pub cursors: HashMap<u64, Arc<CursorImage>>,
-    /// Ask for the graphics pipeline as GPU ops (the client has a GPU).
-    pub gpu_pipeline: bool,
     /// Play remote audio through our player: its jitter buffer target and the
     /// statistics it fills (`None`: FreeRDP's own PulseAudio backend).
     pub audio: Option<(u32, Arc<audio::Stats>)>,
@@ -171,7 +172,7 @@ impl Handler for Bridge {
     }
 
     fn gpu_pipeline(&self) -> bool {
-        self.gpu_pipeline
+        self.shared.gpu_pipeline.load(Ordering::Acquire)
     }
 
     fn audio_target_ms(&self) -> Option<u32> {

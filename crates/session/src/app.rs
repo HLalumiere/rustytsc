@@ -242,6 +242,8 @@ pub struct App {
     /// The GPU (one EGL context for every window), unless shm is used (--renderer=shm,
     /// or EGL failed). Last, so it is dropped after every window's target.
     pub gpu: Option<Gpu>,
+    /// The GPU was lost while the graphics pipeline needed it: the session is ending.
+    gpu_lost: bool,
     /// Graphics frames run but not yet on screen, to acknowledge after the next swap.
     pub(super) pending_acks: Vec<u32>,
     /// How long pictures take from arriving to the screen, for the sound to wait as long.
@@ -369,6 +371,7 @@ impl App {
             tx: None,
             last_serial: 0,
             gpu: gpu(conn),
+            gpu_lost: false,
             pending_acks: Vec::new(),
             picture: PictureDelay::default(),
             ack_timer: None,
@@ -678,6 +681,10 @@ impl App {
         }
         let Some(g) = self.gpu.as_mut() else {
             self.flush_acks();
+            // A channel set up for the GPU before it was lost: nothing can show it.
+            if self.shared.desktop().gpu_only() {
+                self.end_without_gpu("graphics pipeline frames without the GPU");
+            }
             return;
         };
         match g.run_gfx(frame) {
@@ -741,27 +748,43 @@ impl App {
     }
 
     /// The GPU failed: say why, drop every window's target and then the context, and
-    /// draw with shm from now on (everything again). With the graphics pipeline on the
-    /// GPU there are no CPU pixels to fall back to, so the session ends instead.
+    /// draw with shm from now on (everything again). Once the graphics pipeline has the
+    /// desktop there are no CPU pixels to fall back to, so the session ends instead.
     fn lose_gpu(&mut self, why: &str) {
-        if self.gpu.as_ref().is_some_and(|g| g.pipeline_active()) {
-            eprintln!("{why}; the session can't go on without the GPU");
-            if let Some(s) = &self.session {
-                s.disconnect();
-            }
-            for win in self.win.iter_mut().chain(self.extras.iter_mut()) {
-                win.gl = None;
-            }
-            self.gpu = None;
+        if self.gpu.as_ref().is_some_and(|g| g.pipeline_active()) || self.shared.desktop().gpu_only() {
+            self.end_without_gpu(why);
             return;
         }
         eprintln!("{why}; switching to shm buffers");
+        // A graphics channel that opens from now on draws on the CPU.
+        self.shared.gpu_pipeline.store(false, Ordering::Release);
         let d = self.shared.desktop();
         let full = Rect { x: 0, y: 0, width: d.width as i32, height: d.height as i32 };
         drop(d);
         for win in self.win.iter_mut().chain(self.extras.iter_mut()) {
             win.gl = None;
             win.damage = vec![full];
+        }
+        self.gpu = None;
+    }
+
+    /// End the session (once) because the graphics pipeline needs the GPU: drop every
+    /// window's target, the context, and the damage nothing can draw any more.
+    fn end_without_gpu(&mut self, why: &str) {
+        if !self.gpu_lost {
+            self.gpu_lost = true;
+            eprintln!("{why}; the session can't go on without the GPU");
+            if let Some(s) = &self.session {
+                s.disconnect();
+            }
+        }
+        for win in self.win.iter_mut().chain(self.extras.iter_mut()) {
+            win.gl = None;
+            win.damage.clear();
+            win.commit_damage.clear();
+            for b in &mut win.bufs {
+                b.pending.clear();
+            }
         }
         self.gpu = None;
     }
@@ -830,6 +853,10 @@ impl App {
             drop(desk);
             self.lose_gpu(&e);
             self.present_main(qh);
+            return;
+        }
+        // Without the GPU, a desktop the graphics pipeline has can't be shown.
+        if !desk.has_pixels() {
             return;
         }
         for b in &mut win.bufs {

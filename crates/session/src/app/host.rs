@@ -801,6 +801,11 @@ impl App {
             }
             return;
         }
+        if !desk.has_pixels() {
+            h.bufs[i].busy = false;
+            h.bufs[i].stale = rects;
+            return;
+        }
         let dst = h.bufs[i].map.as_mut_slice();
         copy_scaled(&desk.pixels, (dw, dh), src, dst, size, stride, place, &rects);
         drop(desk);
