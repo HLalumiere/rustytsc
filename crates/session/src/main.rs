@@ -186,6 +186,15 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
         Some(p) => Some(RdpFile::read(p).map_err(|e| format!("{}: {e}", p.display()))?),
         None => None,
     };
+    // --check and --forget connect to nothing: they work for any file (--check reports
+    // its signature).
+    if opts.check {
+        print!("{}", check(&opts, file.as_ref()));
+        return Ok(ExitCode::SUCCESS);
+    }
+    if opts.forget {
+        return forget(&opts, file.as_ref());
+    }
     // Like mstsc, a signed file whose signature doesn't hold (changed after signing, or
     // a setting slipped in outside the signature) isn't used, unless you vouch for it.
     if let Some(rdpfile::sign::Signature::Invalid(why)) = file.as_ref().map(rdpfile::sign::check) {
@@ -194,13 +203,6 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
             return Err(format!("the file's signature is invalid: {why}. Not connecting (--trust-file connects anyway, for a file you made yourself)"));
         }
         eprintln!("warning: the file's signature is invalid: {why}; connecting anyway (--trust-file)");
-    }
-    if opts.check {
-        print!("{}", check(&opts, file.as_ref()));
-        return Ok(ExitCode::SUCCESS);
-    }
-    if opts.forget {
-        return forget(&opts, file.as_ref());
     }
     // Ask before an untrusted file connects (see `consent`). `None`: the file is applied
     // as written (--trust-file, or no file).
