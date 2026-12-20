@@ -1109,7 +1109,7 @@ impl Dialog {
                     }
                 }
                 (Row::Number(r), Value::Number(n)) if r.value().round() as i64 != n => r.set_value(n as f64),
-                (Row::Entry(r), Value::Text(t)) if r.text() != t => r.set_text(&t),
+                (Row::Entry(r), Value::Text(t)) if text_differs(&r.text(), &t) => r.set_text(&t),
                 _ => {}
             }
             // Shown while it differs from the default, or for an entry from what it inherits.
@@ -1386,6 +1386,12 @@ Only when {}", why.join(" and "));
     }
 }
 
+/// Whether a text row shows another value than the one stored. The stored one has no
+/// spaces around it, so the space being typed after a word isn't taken back.
+fn text_differs(shown: &str, stored: &str) -> bool {
+    shown.trim() != stored.trim()
+}
+
 /// What an entry sets itself, from the settings shown (`file`) and what it inherits
 /// (`base`): the settings that differ, and its account. A setting its groups give but the
 /// entry took away (back to the catalog's default) is kept as that default. The account
@@ -1421,6 +1427,14 @@ mod entry_tests {
 
     fn rdp(text: &str) -> RdpFile {
         RdpFile::parse_str(text)
+    }
+
+    #[test]
+    fn spaces_being_typed_stay() {
+        assert!(!text_differs("C:\\Program ", "C:\\Program"));
+        assert!(!text_differs(" My", "My"));
+        assert!(text_differs("My Server", "MyServer"));
+        assert!(text_differs("", "host"));
     }
 
     #[test]
