@@ -322,10 +322,11 @@ static BYTE* dvc_message(HANDLE h, ULONG* n)
 	ULONG size = 0;
 	if (!WTSVirtualChannelRead(h, 0, NULL, 0, &size))
 		return NULL;
+	/* An empty message too is taken off the queue: read with no room, it would stay. */
 	BYTE* buf = malloc(size ? size : 1);
 	if (!buf)
 		return NULL;
-	if (!WTSVirtualChannelRead(h, 0, (PCHAR)buf, size, n))
+	if (!WTSVirtualChannelRead(h, 0, (PCHAR)buf, size ? size : 1, n))
 	{
 		free(buf);
 		return NULL;
