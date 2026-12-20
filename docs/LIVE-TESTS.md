@@ -154,7 +154,7 @@ Ctrl+Alt+Shift+F11 moves it to the bottom right or hides it. After the verdict o
 
 ### Each group, as the runner runs it
 1. **Check `requires`** for each case against the probe; skip with the reason if one is missing. If every case is skipped, nothing connects.
-2. **Launch once:** `rustytsc-session local/livetest/<id>.rdp <switches>`, with the group's environment and the credentials pipe, output captured to `local/livetest/logs/session-<group>.log` (a case alone: `<id>.log`).
+2. **Launch once:** `rustytsc-session local/livetest/<id>.rdp <switches>`, with the group's environment and the credentials pipe, output captured to `local/livetest/logs/session-<group>.log` (a case alone: `<id>.log`). If the session can't start (its file can't be written, a launcher case's `before` command fails, the program doesn't run), the case fails with the reason as its check "the session started", and the run goes on: the next case connects anew, and `--resume` doesn't stop at that case again.
 3. **Each case in turn:** the runner shows its title, what you'll do and the pass criteria. You test, then:
    - **not the last case:** press Enter in the runner, with the session still open;
    - **the last case:** close the session (the bar's close button, the window's close, or Ctrl+C in the tab), or let it end itself (a server disconnect, an expected failure).

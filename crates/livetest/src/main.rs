@@ -885,7 +885,15 @@ fn launch(case: &Case, target: &Target, file: &Path, log: &Path, account: &str, 
     // Only the session keeps the terminal's other end: the runner sees it close.
     let tty = tty.map(|(master, _slave)| master);
     let mut child = spawned.map_err(|e| format!("{}: {e}", binary(&case.build).display()))?;
-    let out = std::fs::OpenOptions::new().create(true).append(true).open(log).map_err(|e| format!("{}: {e}", log.display()))?;
+    // The run goes on after a case that couldn't start: none of its program stays behind.
+    let out = match std::fs::OpenOptions::new().create(true).append(true).open(log) {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("{}: {e}", log.display()));
+        }
+    };
     let file = Arc::new(Mutex::new(out));
     let mut pumps = Vec::new();
     for stream in [child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>), child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>)].into_iter().flatten() {
@@ -1150,7 +1158,7 @@ fn run(args: &[String]) -> Result<usize, String> {
         say(&format!("Added {}: {} runs after it.\n", case.id, for_whom.join(", ")));
     }
 
-    let ctx = Ctx { target: &target, local_target: &local_target, work: &work, account: &account, password: &password, state: &state, total };
+    let ctx = Ctx { target: &target, local_target: &local_target, work: &work, account: &account, password: &password, state: &state, total, launch };
     let mut n = 0;
     for (g, unit) in units.iter().enumerate() {
         let mut todo = Vec::new();
@@ -1265,6 +1273,30 @@ struct Ctx<'a> {
     password: &'a str,
     state: &'a Path,
     total: usize,
+    /// How a group's session starts: [`launch`] (the tests give one that fails).
+    launch: Launcher,
+}
+
+/// [`launch`]'s shape: case, target, its file, its log, account and password.
+type Launcher = fn(&Case, &Target, &Path, &Path, &str, &str) -> Result<Running, String>;
+
+/// The result of a case whose session couldn't start (its file not written, its
+/// `before` command failed, the program not run): a failure, with the reason as its
+/// check.
+fn not_started(case: &Case, error: &str, seconds: u64) -> CaseResult {
+    CaseResult {
+        id: case.id.clone(),
+        area: case.area.clone(),
+        title: case.title.clone(),
+        session: case.session.clone(),
+        test_server: case.needs_test_server(),
+        status: "fail".into(),
+        reason: None,
+        note: None,
+        checks: vec![Check { name: "the session started".into(), ok: false, detail: error.into() }],
+        seconds,
+        cpu_percent: None,
+    }
 }
 
 /// Run one group's cases (`todo`: number and case, in order) over as few connections as
@@ -1310,9 +1342,26 @@ fn run_group(ctx: &Ctx, unit: &cases::Unit, todo: &[(usize, &Case)], done: &mut 
             }
             let (target, account, password) =
                 if case.test_server { (ctx.local_target, testserver::ACCOUNT, testserver::PASSWORD) } else { (ctx.target, ctx.account, ctx.password) };
-            let file = case.write(target, ctx.work)?;
-            running = Some(launch(case, target, &file, &log, account, password)?);
-            launched = true;
+            match case.write(target, ctx.work).and_then(|file| (ctx.launch)(case, target, &file, &log, account, password)) {
+                Ok(r) => {
+                    running = Some(r);
+                    launched = true;
+                }
+                // The case fails and the run goes on: a `before` command that fails is
+                // what the case is there to catch, and stopping here would stop a
+                // resumed run at the same case again. The next case connects anew.
+                Err(e) => {
+                    say(&format!("  The session didn't start: {e}\n  Verdict: fail\n"));
+                    if unit.shared {
+                        let bytes = std::fs::read(&log).unwrap_or_default();
+                        let _ = std::fs::write(logs.join(format!("{}.log", case.id)), &bytes[start.min(bytes.len())..]);
+                    }
+                    done.push(not_started(case, &e, started.elapsed().as_secs()));
+                    save(ctx.state, done)?;
+                    i += 1;
+                    continue;
+                }
+            }
         }
         let r = running.as_mut().expect("launched");
         if panel || case.auto {
@@ -1637,6 +1686,42 @@ mod tests {
         assert_eq!(super::unmet_prerequisites(&c.cases[1], &[result("fail")]), [("A to pass first".to_string(), "it failed".to_string())]);
         assert_eq!(super::unmet_prerequisites(&c.cases[1], &[result("skip")])[0].1, "it was skipped");
         assert!(super::unmet_prerequisites(&c.cases[0], &[result("fail")]).is_empty(), "A runs after nothing");
+    }
+
+    /// A case whose session doesn't start (its file not written, its `before` command
+    /// failed) fails with the reason, is saved for --resume, and the group and the run go on.
+    #[test]
+    fn a_case_that_does_not_start_fails_and_the_run_goes_on() {
+        let text = "[[session]]\nid=\"S\"\ntitle=\"s\"\ncases=[\"A\",\"B\"]\n\
+                    [[case]]\nid=\"A\"\narea=\"a\"\ntitle=\"t\"\nauto=true\nexpect=[\"p\"]\n\
+                    [[case]]\nid=\"B\"\narea=\"a\"\ntitle=\"t\"\nauto=true\nexpect=[\"p\"]\n\
+                    [[case]]\nid=\"C\"\narea=\"a\"\ntitle=\"t\"\ngroup=\"c\"\nauto=true\nsign=\"valid\"\nexpect=[\"p\"]\n";
+        let catalogue = super::cases::Catalogue::parse(text).unwrap();
+        let work = std::env::temp_dir().join(format!("livetest-not-started-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(work.join("logs")).unwrap();
+        let state = work.join("state.json");
+        // No signing certificate: C's file can't be written. A and B's preparation fails.
+        let target = super::cases::Target { host: "pc.invalid".into(), ..Default::default() };
+        fn failing(_: &super::Case, _: &super::Target, file: &std::path::Path, _: &std::path::Path, _: &str, _: &str) -> Result<super::Running, String> {
+            assert!(file.exists(), "the file is written first");
+            Err("the case's preparation (rustytsc --import) failed: no".into())
+        }
+        let ctx = super::Ctx { target: &target, local_target: &target, work: &work, account: "", password: "", state: &state, total: 3, launch: failing };
+        let mut done = Vec::new();
+        for unit in catalogue.units() {
+            let todo: Vec<(usize, &super::Case)> = unit.cases.iter().enumerate().map(|(i, c)| (i + 1, *c)).collect();
+            super::run_group(&ctx, &unit, &todo, &mut done).unwrap();
+        }
+        assert_eq!(done.iter().map(|r| (r.id.as_str(), r.status.as_str())).collect::<Vec<_>>(), [("A", "fail"), ("B", "fail"), ("C", "fail")]);
+        assert!(done[0].checks.iter().any(|c| !c.ok && c.detail.contains("preparation")));
+        assert!(done[2].checks.iter().any(|c| !c.ok && c.detail.contains("signing certificate")));
+        // Saved: a resumed run counts them as done and doesn't stop at them again.
+        let saved: Vec<super::CaseResult> = serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap();
+        assert_eq!(saved.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["A", "B", "C"]);
+        // The shared session's cases have their own logs, as when they run.
+        assert!(work.join("logs/A.log").exists() && work.join("logs/B.log").exists());
+        let _ = std::fs::remove_dir_all(&work);
     }
 
     /// The system build follows CARGO_TARGET_DIR (a folder of its own beside it), unless
