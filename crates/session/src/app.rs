@@ -751,7 +751,7 @@ impl App {
             }
             Err(e) => self.lose_gpu(&format!("graphics pipeline: {e}")),
         }
-        // Normally the main window's next swap acknowledges the frame; a hidden or
+        // Normally the frame is acknowledged once every window has drawn it; a hidden or
         // minimized window may not draw, so don't let the server wait longer than this.
         if !self.pending_acks.is_empty() && self.ack_timer.is_none() {
             self.ack_timer = self

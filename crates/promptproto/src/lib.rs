@@ -161,7 +161,7 @@ pub enum ToSession {
     Certificate { id: u32, decision: CertDecision },
     /// `allowed: None`: don't connect.
     Consent { id: u32, allowed: Option<Vec<String>>, remember: bool },
-    /// The user agreed to the gateway's terms.
+    /// The answer to the gateway's message: `accepted` is false when its terms were declined.
     Gateway { id: u32, accepted: bool },
 }
 

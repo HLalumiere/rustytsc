@@ -1302,7 +1302,9 @@ Only when {}", why.join(" and "));
         }
         {
             let mut r = self.recent.borrow_mut();
-            r.push(&host, &self.user.text());
+            // What the Computer field holds, as typed: choosing it fills that field again.
+            let typed = self.doc.borrow().file.get_str("full address").map(str::to_string);
+            r.push(typed.as_deref().unwrap_or(&host), &self.user.text());
             if let Err(e) = r.save() {
                 eprintln!("rustytsc: couldn't save the recent computers: {e}");
             }
