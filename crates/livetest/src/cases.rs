@@ -163,6 +163,11 @@ pub struct Case {
     /// then judges; as a group's last case it closes the session itself.
     #[serde(default)]
     pub auto: bool,
+    /// An automatic case that still needs your hands: a click in a dialog, a password typed
+    /// into the keyring's prompt. `livetest run --unattended` leaves it out (and the cases
+    /// that run after it).
+    #[serde(default)]
+    pub attended: bool,
     /// Cases whose effect this one needs (A26 signs in with what A25 saved). They run
     /// earlier in the catalogue, and the runner adds them when you pick this one alone.
     #[serde(default)]
@@ -305,6 +310,9 @@ impl Catalogue {
             if let Some(s) = &case.sign {
                 check("sign", s, &["valid", "tampered"])?;
             }
+            if case.attended && !case.auto {
+                return Err(format!("case {}: attended is for an automatic case that still needs your hands", case.id));
+            }
             if let Some(k) = &case.kill {
                 check("kill", k, &["app", "session"])?;
                 if !case.launcher || !case.auto || case.session.is_some() || case.no_connect {
@@ -343,6 +351,24 @@ impl Catalogue {
             }
         }
         out
+    }
+
+    /// For `--unattended`: the first case `case` runs after, directly or through others,
+    /// that can't run with no one there, if any.
+    pub fn unattended_blocker(&self, case: &Case) -> Option<&str> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut todo: Vec<&str> = case.after.iter().map(String::as_str).collect();
+        while let Some(id) = todo.pop() {
+            let Some(before) = self.cases.iter().find(|c| c.id == id) else { continue };
+            if !seen.insert(id) {
+                continue;
+            }
+            if !before.runs_unattended() {
+                return Some(&before.id);
+            }
+            todo.extend(before.after.iter().map(String::as_str));
+        }
+        None
     }
 
     /// Copy each session's setup into its members.
@@ -442,6 +468,12 @@ impl Case {
     /// Whether it needs the test server.
     pub fn needs_test_server(&self) -> bool {
         self.needs_remote() && self.test_server
+    }
+
+    /// Whether `livetest run --unattended` runs it: automatic, needing no hands and no
+    /// remote computer (the test server, or no connection).
+    pub fn runs_unattended(&self) -> bool {
+        self.auto && !self.attended && !self.needs_host()
     }
 
     /// Whether it uses the monitors picked for the multi-monitor cases.
@@ -608,6 +640,21 @@ mod tests {
         assert_eq!(picked.into_iter().collect::<Vec<_>>(), ["A", "B", "C"]);
         assert!(Catalogue::parse(&format!("{}{}", case("B", "\"A\""), case("A", ""))).is_err(), "after a later case");
         assert!(Catalogue::parse(&case("B", "\"Z\"")).is_err(), "after no case");
+    }
+
+    #[test]
+    fn unattended_runs_automatic_cases_that_need_no_one() {
+        let case = |id: &str, extra: &str| format!("[[case]]\nid=\"{id}\"\narea=\"a\"\ntitle=\"t\"\ngroup=\"{id}\"\ntest_server=true\n{extra}\nexpect=[\"p\"]\n");
+        let text = [case("A", "auto=true\nattended=true"), case("B", "auto=true\nafter=[\"A\"]"), case("C", "auto=true\nafter=[\"B\"]"), case("D", "auto=true"), case("E", "")].concat();
+        let c = Catalogue::parse(&text).unwrap();
+        let get = |id: &str| c.cases.iter().find(|x| x.id == id).unwrap();
+        let runs: Vec<&str> = c.cases.iter().filter(|x| x.runs_unattended()).map(|x| x.id.as_str()).collect();
+        assert_eq!(runs, ["B", "C", "D"], "not attended A, nor E that asks for a verdict");
+        assert_eq!(c.unattended_blocker(get("C")), Some("A"), "through B");
+        assert_eq!(c.unattended_blocker(get("D")), None);
+        // A case on the remote computer needs someone to name it.
+        assert!(!Catalogue::parse(&case("R", "auto=true").replace("test_server=true\n", "")).unwrap().cases[0].runs_unattended());
+        assert!(Catalogue::parse(&case("X", "attended=true")).is_err(), "attended but not automatic");
     }
 
     #[test]
