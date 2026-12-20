@@ -16,25 +16,31 @@
 #   E2   lock keys set or cleared while another window has focus reach the server on
 #        return; a change while focused goes at once;
 #   R5   the locks survive an auto-reconnect and a server's reactivation (the session
-#        used to turn Num and Caps Lock off on the server after either);
+#        used to turn Num and Caps Lock off on the server after either); each focus-in
+#        checked on its own: the reconnect's before the g that reactivates, which waits
+#        for it;
 #   G6   the microphone, partly: allowed for an untrusted file, its backend loads, and
 #        nothing records until a server asks (the Sample never opens its AUDIO_INPUT
 #        channel: the device opening, sound flowing, the source and closing with the
 #        channel wait for a server of our own). The streams are checked only with the
 #        run's own virtual microphone (headless-env's PipeWire), never a desktop's;
 #   B5   the full-screen connection bar: hides 1.5 s on, shows "user @ host", Pin holds
-#        it, Statistics, back with the window, drags sideways and stays there, Restore.
+#        it, Statistics, back with the window, drags sideways and stays there, Restore;
+#        none of the bar's clicks or its drag reach the server, whose log shows B5's own
+#        moves over the desktop (else that "none" would prove nothing).
 # Not covered here (Windows judges them): the characters a layout, AltGr or dead keys
 # make, what Explorer does with back and forward, a microphone's level, Scroll Lock (the
-# session syncs Num and Caps only), and Minimize itself (sway ignores it).
+# session syncs Num and Caps only), and Minimize itself (sway ignores it). Nor, in B5 run
+# alone, that the server logs clicks (only moves are its control there; E3 shows clicks).
 # Never type g, x, r, i, c or s into a session (the Sample acts on them) but where a case
 # means to: R5's g (a reactivation).
 #
 # Usage: scripts/input-smoke.sh [--keep]
 #   CASES="E3 E1" runs only those. It runs itself inside tests/smoke/headless-env.sh (G6
 #   needs its PipeWire and virtual microphone). Build first: scripts/cargo.sh build -p
-#   rustytsc-session. Logs and pictures in /tmp/rt-input. Interrupted, or past 6 minutes,
-#   it stops the sessions, the server and sway.
+#   rustytsc-session. Logs and pictures in /tmp/rt-input (SMOKE_DIR). Interrupted, hung
+#   up, past 6 minutes or ended early by an error, it stops the sessions, the server and
+#   sway (--keep leaves them running only when it ends normally).
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 if [ -z "${RT_HEADLESS_DIR:-}" ]; then
@@ -67,7 +73,9 @@ for tool in grim swaymsg python3 openssl; do
 done
 
 # Only this run's sessions, keyboard and pointers (see smoke_kill), the server and sway.
+# Once: a signal's trap runs it, then the exit's.
 stop() {
+    [ -n "${STOPPED:-}" ] && return 0; STOPPED=1; trap "" INT TERM HUP
     smoke_kill TERM "^$BIN/rustytsc-session " && sleep 1
     smoke_kill KILL "^$BIN/rustytsc-session "
     smoke_kill TERM "^(timeout [0-9]+ )?$W/v[kp] "
@@ -77,7 +85,10 @@ stop() {
     smoke_stop_sway
     kill "${WATCHDOG:-}" 2> /dev/null
 }
-trap 'echo "interrupted: stopping the sessions, the server and sway"; stop; exit 130' INT TERM
+# Interrupted, hung up, timed out (the watchdog's TERM) or ended any other way, even by an
+# error that takes the script down early: nothing of the run is left behind.
+trap 'echo "interrupted: stopping the sessions, the server and sway"; stop; exit 130' INT TERM HUP
+trap stop EXIT
 
 rm -rf "$W"; mkdir -p "$W"
 smoke_build_helpers || exit 2
@@ -431,8 +442,23 @@ case_R5() {
         fail "R5: no reconnection ($(grep -a "reconnect" "$LOG" | tail -2 | tr '\n' ';'))"
         kb l0 s300; end_session 0; return
     fi
-    sleep 1
+    # g only once the reconnect's focus-in has reached the server (it follows the
+    # reconnection at once), so the two can't be told apart by timing alone: had the
+    # reconnect sent none, the reactivation's would be the first after it. 5 s, then g
+    # anyway (r5.py then says what was missing).
+    r5_resynced() {
+        sevents "$m0" sync desktop | python3 -c '
+import sys
+ev = sys.stdin.read().splitlines()
+d = [i for i, e in enumerate(ev) if e.startswith("desktop ")]
+sys.exit(0 if len(d) > 1 and any(e.startswith("sync ") for e in ev[d[1] + 1:]) else 1)'
+    }
+    settled 5 r5_resynced || fail "R5: no focus-in at the server within 5 s of the reconnect"
     kb +34 -34 s300                     # g: the server deactivates and reactivates
+    # Each "desktop" is a connection (logged as it connects, not on a reactivation).
+    # Each check looks only between its own two events: the reconnect's focus-in is the
+    # first sync after the second connection and before g, the reactivation's the first
+    # after g.
     cat > "$W/r5.py" <<'PY'
 import sys
 ev = open(sys.argv[1]).read().splitlines()
@@ -442,8 +468,9 @@ def first_sync(after, before=None):
 d2 = desk[1] if len(desk) > 1 else len(ev)
 before = [e for e in ev[:d2] if e.startswith("sync ")]
 print("locks", "PASS" if "sync 6" in before else "FAIL", "; ".join(before))
-print("reconnect", "PASS" if len(desk) > 1 and first_sync(d2) == "sync 6" else "FAIL", first_sync(d2))
 g = next((i for i, e in enumerate(ev) if i > d2 and e == "key 0000 0022"), None)
+print("reconnect", "PASS" if len(desk) > 1 and g is not None and first_sync(d2, g) == "sync 6" else "FAIL",
+      first_sync(d2, g) + ("" if g is not None else " (no g at the server to bound it)"))
 print("reactivation", "PASS" if g is not None and first_sync(g) == "sync 6" else "FAIL",
       "no g at the server" if g is None else first_sync(g))
 # And no focus-in after the reconnect says otherwise (the locks sent, then all off).
@@ -713,8 +740,22 @@ PY
     timeout 20 "$W/vp" "$SWAY_W" "$SWAY_H" 636 17 272 1
     wait_win '\|0\|' 5 && wait_log "window: bar removed (not fullscreen)" 3 "$l" && pass "B5: Restore leaves full screen for a window, the bar gone" \
         || fail "B5: Restore: $(wins)"
-    sevents "$m" mouse ext rel | grep -q . && fail "B5: clicks on the bar reached the server: $(sevents "$m" mouse ext rel | head -3 | tr '\n' ';')" \
-        || pass "B5: clicks and the drag on the bar never reach the server"
+    # Nothing from the bar at the server means something only if the server's log is read
+    # and shows the pointer at all: the moves over the desktop (hover 1200 800, B5's own)
+    # must be there. Without them (the server not logging input, its lines no longer
+    # matched, serverlog.py failing) an empty answer would pass for "nothing reached".
+    local out
+    if ! sevents "$m" desktop mouse --moves > "$W/b5.srv"; then
+        fail "B5: the server's log can't be read (serverlog.py failed): the bar's clicks can't be checked"
+    elif ! grep -q '^mouse 0800 ' "$W/b5.srv"; then
+        fail "B5: the server logged none of the pointer's moves over the desktop: the bar's clicks can't be checked ($(head -3 "$W/b5.srv" | tr '\n' ';'))"
+    elif ! out=$(sevents "$m" mouse ext rel); then
+        fail "B5: the server's log can't be read (serverlog.py failed) for the bar's clicks"
+    elif [ -n "$out" ]; then
+        fail "B5: clicks on the bar reached the server: $(printf '%s\n' "$out" | head -3 | tr '\n' ';')"
+    else
+        pass "B5: clicks and the drag on the bar never reach the server (its moves over the desktop do: $(grep -c '^mouse 0800 ' "$W/b5.srv"))"
+    fi
     end_session 0
 }
 
@@ -737,6 +778,7 @@ for c in R5 G6 B5; do
 done
 
 if [ "$KEEP" = --keep ]; then
+    trap - EXIT
     echo "left running: WAYLAND_DISPLAY=$WAYLAND_DISPLAY, the server on $SAMPLE_HOST; logs and pictures in $W"
 else
     stop
