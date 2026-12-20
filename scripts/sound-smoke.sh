@@ -123,7 +123,10 @@ stop() {
 trap 'echo "interrupted: stopping the sessions, the server and sway"; stop; exit 130' INT TERM HUP
 trap stop EXIT
 
-rm -rf "$W"; mkdir -p "$W"
+rm -rf "$W"
+# Made afresh and ours alone: a folder of that name that someone else made first
+# (rm can't remove it from /tmp) stops the run instead of being used.
+mkdir -m 700 "$W" || { echo "can't make $W afresh (someone else's?): remove it or set SMOKE_DIR"; exit 2; }
 
 # --- The sound servers ----------------------------------------------------------------------
 # The run's own PipeWire (headless-env's: its sockets in the run's runtime folder, its

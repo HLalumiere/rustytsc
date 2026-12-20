@@ -63,7 +63,7 @@ stop() {
     smoke_kill TERM "^$BIN/rustytsc " && sleep 1
     smoke_kill TERM "^$BIN/examples/fakesession"
     smoke_stop_sway
-    [ -d "$W/data" ] && "$BIN/examples/forgetdir" "$W/data" > /dev/null
+    [ -O "$W" ] && [ -d "$W/data" ] && "$BIN/examples/forgetdir" "$W/data" > /dev/null
 }
 
 trap 'echo "interrupted: stopping the app and sway"; stop; exit 130' INT TERM HUP
@@ -71,8 +71,13 @@ trap 'echo "interrupted: stopping the app and sway"; stop; exit 130' INT TERM HU
 trap stop EXIT
 smoke_watchdog 240
 
-[ -d "$W/data" ] && "$BIN/examples/forgetdir" "$W/data" > /dev/null
-rm -rf "$W"; mkdir -p "$W/rdp" "$W/config"
+# The last run's directory leaves the keyring, if that folder is ours.
+[ -O "$W" ] && [ -d "$W/data" ] && "$BIN/examples/forgetdir" "$W/data" > /dev/null
+rm -rf "$W"
+# Made afresh and ours alone: a folder of that name that someone else made first
+# (rm can't remove it from /tmp) stops the run instead of being used.
+mkdir -m 700 "$W" || { echo "can't make $W afresh (someone else's?): remove it or set SMOKE_DIR"; stop; exit 2; }
+mkdir -p "$W/rdp" "$W/config"
 smoke_build_helpers || { stop; exit 2; }
 for n in Alpha Bravo Charlie; do
     printf 'full address:s:%s.invalid\r\nscreen mode id:i:1\r\n' "$(echo "$n" | tr A-Z a-z)" > "$W/rdp/$n.rdp"

@@ -134,7 +134,11 @@ trap stop EXIT
 
 # A run killed outright may have left a mount here: rm can't remove it.
 unmount_ours
-rm -rf "$W"; mkdir -p "$W/tmp" "$W/cache"
+rm -rf "$W"
+# Made afresh and ours alone: a folder of that name that someone else made first
+# (rm can't remove it from /tmp) stops the run instead of being used.
+mkdir -m 700 "$W" || { echo "can't make $W afresh (someone else's?): remove it or set SMOKE_DIR"; exit 2; }
+mkdir -p "$W/tmp" "$W/cache"
 smoke_build_helpers || exit 2
 rt_build_server || exit 2
 smoke_start_sway < /dev/null || { stop; exit 2; }

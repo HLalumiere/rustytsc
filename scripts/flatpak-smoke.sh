@@ -114,7 +114,11 @@ trap 'echo "interrupted: stopping the app, the bus and the display"; stop; exit 
 trap stop EXIT
 smoke_watchdog 180
 
-rm -rf "$W"; mkdir -p "$W/home" "$W/config/rustytsc"
+rm -rf "$W"
+# Made afresh and ours alone: a folder of that name that someone else made first
+# (rm can't remove it from /tmp) stops the run instead of being used.
+mkdir -m 700 "$W" || { echo "can't make $W afresh (someone else's?): remove it or set SMOKE_DIR"; stop; exit 2; }
+mkdir -p "$W/home" "$W/config/rustytsc"
 # Outside headless-env, nothing of yours from here on: a runtime folder of the run's own,
 # and no session bus nor display until the run makes its own (flatpak run would otherwise
 # reach your session bus, and start services there).
