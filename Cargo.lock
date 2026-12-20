@@ -444,6 +444,7 @@ version = "0.86.10"
 dependencies = [
  "freerdp-sys",
  "layout",
+ "libc",
  "media",
  "rdpfile",
  "thiserror",

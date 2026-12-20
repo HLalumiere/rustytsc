@@ -17,5 +17,6 @@ freerdp-sys = { path = "../freerdp-sys" }
 rdpfile = { path = "../rdpfile" }
 layout = { path = "../layout" }
 media = { path = "../media" }
+libc = "0.2"
 thiserror.workspace = true
 zeroize.workspace = true

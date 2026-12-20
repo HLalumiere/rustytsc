@@ -243,7 +243,8 @@ impl ClipFiles {
         let started = Instant::now();
         let current = || self.0.lists.load(Ordering::Acquire) == list_now;
         let fetch = |i, ask| if current() { self.ask(i, ask) } else { None };
-        match clipcopy::copy(&entries, &dest.path, fetch, |done| progress(Copying::Progress { done })) {
+        let free = || clipcopy::free_space(&dest.path);
+        match clipcopy::copy(&entries, &dest.path, fetch, free, |done| progress(Copying::Progress { done })) {
             Ok(top) => {
                 eprintln!("clipboard: copied in {:.1} s", started.elapsed().as_secs_f64());
                 *last = Some(dest);
