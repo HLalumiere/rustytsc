@@ -22,7 +22,15 @@
 #   U18  questions show over the window showing the session: in the manager for a tab,
 #        in its own window otherwise; Cancel there ends it with nothing else shown;
 #   U20  two tabs on the same server, each its own desktop; closing one leaves the other;
+#   R7   two buttons held together in a manager's tab both reach the server, each
+#        released, at one place; one wheel notch is one notch;
+#   U10  Connections… puts the manager in the dialog's place; a connection dragged onto a
+#        group takes the group's account; Active sessions' Disconnect ends it; closing
+#        the manager brings the dialog back;
 #   U7   one rustytsc: later starts hand their command lines to the running one.
+# R7 and U10 read what reached the server from its debug log (tests/smoke/input.sh): the
+# first of them starts the server again with the debug filter (server_debug_on), with a
+# new certificate, before its case's folders are made.
 # Each case has settings and data folders of its own ($W/ID), and starts only once the
 # previous one's app and sessions are gone. The Sample takes any account; the server's
 # certificate is put in the case's store ahead (but for U1), as the live test runner does.
@@ -801,9 +809,8 @@ case_R7() {
     # Left down, right down and up, left up; middle down, left down, middle up, left up;
     # a notch of the wheel; all at one place in the tab.
     timeout 30 "$W/vp" 1600 1000 @800,500 s300 d272 s150 d273 s150 u273 s150 u272 s300 \
-        d274 s150 d272 s150 u274 s150 u272 s300 v1 s500
-    sevents "$m" mouse ext > "$W/R7/got"
-    python3 - "$W/R7/got" <<'PY' > "$W/R7/out"
+        d274 s150 d272 s150 u274 s150 u272 s300 v1 s300
+    cat > "$W/R7/check.py" <<'PY'
 import sys
 ev = [l.split() for l in open(sys.argv[1]).read().splitlines()]
 buttons = [e for e in ev if e[0] == "mouse" and e[1] not in ("0388", "0288") and not (int(e[1], 16) & 0x0200)]
@@ -813,6 +820,14 @@ print("buttons", "PASS" if [e[1] for e in buttons] == want and len(at) == 1 else
 wheel = [e for e in ev if e[0] == "mouse" and int(e[1], 16) & 0x0200]
 print("wheel", "PASS" if [e[1] for e in wheel] == ["0388"] else "FAIL", " ".join(e[1] for e in wheel) or "none")
 PY
+    # Once the notch is there (or 5 s): the app and the session may still be passing the
+    # last of it on. Half a second more for anything after it.
+    r7_read() {
+        sevents "$m" mouse ext > "$W/R7/got"
+        python3 "$W/R7/check.py" "$W/R7/got" > "$W/R7/out"
+        ! grep -q " FAIL" "$W/R7/out"
+    }
+    settled 5 r7_read; sleep 0.5; r7_read
     grep -q "^buttons PASS" "$W/R7/out" && pass "R7: two buttons held together in a tab both reach the server, each released, at one place ($(grep "^buttons" "$W/R7/out" | cut -d' ' -f3-))" \
         || fail "R7: the buttons in the tab: $(grep "^buttons" "$W/R7/out" | cut -d' ' -f2-) (want 9000 A000 2000 1000 C000 9000 4000 1000 at one place)"
     grep -q "^wheel PASS" "$W/R7/out" && pass "R7: one notch of the wheel in a tab is one notch at the server (0388)" \
@@ -890,22 +905,31 @@ case_U10() {
         || fail "U10: not Lab's account at the server: $(tail -n +"$(( sm + 1 ))" "$W/server.log" | grep -a "login automatically" | sed 's/.*\]: //' || echo none)"
     # Active sessions lists it (its Disconnect), and the tree marks it (a green dot).
     ppm 2-connected; picture 2-connected
-    # Its Disconnect where the list's row is: unlike the pane's background, right of the
-    # heading under it.
-    check "U10: Active sessions lists it" $PIX "$W/U10/2-connected.ppm" far 640 100 760 128 $($PIX "$W/U10/2-connected.ppm" at 600 180) 6 500
+    # Its row's Disconnect button where the list goes (above the details, right of the
+    # pane's middle): a box unlike the pane's background (taken right of the heading
+    # under it), with its label inside. Layout-bound; what shows the row is there is
+    # the click on it below ending the session.
+    local bg
+    bg=$($PIX "$W/U10/2-connected.ppm" at 600 180)
+    check "U10: a button where Active sessions' row goes" $PIX "$W/U10/2-connected.ppm" far 640 100 760 128 $bg 6 3000
+    check "U10: with a label in it" $PIX "$W/U10/2-connected.ppm" far 650 104 750 126 $($PIX "$W/U10/2-connected.ppm" at 643 115) 60 40
     check "U10: the tree marks U10 connected" $PIX "$W/U10/2-connected.ppm" near 298 151 304 157 143 240 164 12 0.9
     click 698 114                       # its Disconnect
     if wait_line "session 1: exited" 15; then
         # The app ends it with SIGTERM (Launcher::disconnect), and says nothing of it.
-        grep -aqE "^session 1: exited \((status 0|signal 15)\)$" "$LOG" && pass "U10: Disconnect ends it ($(grep -a "^session 1: exited" "$LOG"))" \
+        # The session has no handler for it: the process just ends, without an RDP
+        # disconnect (closing its window disconnects, then exits 0).
+        grep -aqE "^session 1: exited \((status 0|signal 15)\)$" "$LOG" && pass "U10: Active sessions lists it: its Disconnect ends it ($(grep -a "^session 1: exited" "$LOG"))" \
             || fail "U10: $(grep -a "session 1: exited" "$LOG")"
     else
         fail "U10: Disconnect didn't end it"
     fi
     sleep 1
     ppm 3-disconnected; picture 3-disconnected
-    # The manager alone again, full width: no row there, the background as right of "In Lab".
-    check "U10: and empties the list" $PIX "$W/U10/3-disconnected.ppm" near 640 100 760 128 $($PIX "$W/U10/3-disconnected.ppm" at 1500 110) 4 0.98
+    # The manager alone again, full width. A row left in the list would span the right
+    # pane at the top (from 344; "In Lab" is under 400): the band right of that is the
+    # background, as below the details (1500,440 is background with or without a row).
+    check "U10: and empties the list" $PIX "$W/U10/3-disconnected.ppm" near 420 96 1560 132 $($PIX "$W/U10/3-disconnected.ppm" at 1500 440) 4 0.98
     check "U10: U10 isn't marked any more" bash -c "$PIX '$W/U10/3-disconnected.ppm' near 298 151 304 157 143 240 164 12 0.9; [ \$? = 1 ]"
     swaymsg '[title="^rustytsc - Connection Manager$"] kill' > /dev/null
     wait_title '^rustytsc - Remote Desktop Connection$' 10 && wait_gone '^rustytsc - Connection Manager$' 5 \
