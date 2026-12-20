@@ -417,6 +417,9 @@ case_U11() {
     # The manager's footer: the same logos, its X the same page.
     act "$dpath" manager
     if wait_title '^rustytsc - Connection Manager$' 10; then
+        # The dialog goes while the manager stands in for it (so that it can come back).
+        wait_gone '^rustytsc - Remote Desktop Connection$' 5 && pass "U11: the dialog gives way to the manager" \
+            || fail "U11: the dialog stays with the manager ($(titles | tr '\n' ';'))"
         sleep 1
         if u11_footer 4-manager '^rustytsc - Connection Manager$'; then
             u11_logos "U11: the manager's footer has the logos" dark
