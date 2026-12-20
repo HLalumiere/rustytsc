@@ -1197,7 +1197,12 @@ case_U10() {
     bg=$($PIX "$W/U10/2-connected.ppm" at 600 180)
     check "U10: a button where Active sessions' row goes" $PIX "$W/U10/2-connected.ppm" far 640 100 760 128 $bg 6 3000
     check "U10: with a label in it" $PIX "$W/U10/2-connected.ppm" far 650 104 750 126 $($PIX "$W/U10/2-connected.ppm" at 643 115) 60 40
-    check "U10: the tree marks U10 connected" $PIX "$W/U10/2-connected.ppm" near 298 151 304 157 143 240 164 12 0.9
+    # The dot is libadwaita's success green, which depends on the style the app is drawn
+    # in (dark here, light on GitHub's runner): the pane's background says which.
+    local dot style r g b
+    read -r r g b <<< "$bg"
+    if [ $(( (r + g + b) / 3 )) -lt 128 ]; then dot="143 240 164"; style=dark; else dot="27 133 83"; style=light; fi
+    check "U10: the tree marks U10 connected (the $style style's green)" $PIX "$W/U10/2-connected.ppm" near 298 151 304 157 $dot 12 0.9
     click 698 114                       # its Disconnect
     if wait_line "session 1: exited" 15; then
         # The app ends it with SIGTERM (Launcher::disconnect), and says nothing of it.
@@ -1214,7 +1219,7 @@ case_U10() {
     # pane at the top (from 344; "In Lab" is under 400): the band right of that is the
     # background, as below the details (1500,440 is background with or without a row).
     check "U10: and empties the list" $PIX "$W/U10/3-disconnected.ppm" near 420 96 1560 132 $($PIX "$W/U10/3-disconnected.ppm" at 1500 440) 4 0.98
-    check "U10: U10 isn't marked any more" bash -c "$PIX '$W/U10/3-disconnected.ppm' near 298 151 304 157 143 240 164 12 0.9; [ \$? = 1 ]"
+    check "U10: U10 isn't marked any more" bash -c "$PIX '$W/U10/3-disconnected.ppm' near 298 151 304 157 $dot 12 0.9; [ \$? = 1 ]"
     swaymsg '[title="^rustytsc - Connection Manager$"] kill' > /dev/null
     wait_title '^rustytsc - Remote Desktop Connection$' 10 && wait_gone '^rustytsc - Connection Manager$' 5 \
         && pass "U10: closing the manager brings the dialog back" || fail "U10: after closing the manager: $(titles | tr '\n' ';')"

@@ -592,12 +592,14 @@ case_G3() {
     else
         fail "G3: no Audio line in the overlay"
     fi
-    # The delay the client reports: the buffer's 400 ms and the device's. The control is
-    # G1's with 150 (when G1 ran): 150 more at least; else 450 (with 150 it read up to 317 and 370).
-    local least=450
+    # The delay the client reports: the buffer's 400 ms and the device's, which a null sink
+    # hardly adds to (CI: 403 here, G1's 113 with 150) and WSLg's adds about 180 (582, G1's
+    # 328). So the buffer at least, less half a block: 390. The control is G1's with 150
+    # (when G1 ran): 150 more at least, the larger of the two.
+    local least=390
     [ -n "${G1_DELAY:-}" ] && [ $(( G1_DELAY + 150 )) -gt "$least" ] && least=$(( G1_DELAY + 150 ))
-    local why=450
-    [ -n "${G1_DELAY:-}" ] && why="G1's $G1_DELAY ms + 150, or 450"
+    local why="the 400 ms buffer less 10"
+    [ -n "${G1_DELAY:-}" ] && why="G1's $G1_DELAY ms + 150, or the 400 ms buffer less 10"
     if wait_srv "^rt-server: connection $CONN: sound: playing: played " 8; then
         line=$(srv | grep -aE "^rt-server: connection $CONN: sound: playing: played " | head -1)
         local most=${line##* to }; most=${most%% ms*}
