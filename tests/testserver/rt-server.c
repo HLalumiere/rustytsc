@@ -24,8 +24,8 @@
  * channel, sound, the microphone and the hot keys. It adds sign-in through NLA against a
  * SAM file it writes itself, restricted admin and Remote Credential Guard support, one
  * plain line per event on stdout ("rt-server: ..."), a FIFO of commands, and channel
- * modules of their own files (rt-server.h: the clipboard, sound, the display and the
- * devices).
+ * modules of their own files (rt-server.h: the clipboard, sound, the display, the
+ * devices and the graphics pipeline).
  *
  *   rt-server --port=N --cert=FILE --key=FILE [--nla --account=USER:PASSWORD]
  *             [--restricted-admin] [--remote-guard] [--control=FIFO] [module options]
@@ -103,7 +103,8 @@ struct rt_codec
 
 /* The channel modules, in the order their hooks are called (rt-server.h). */
 static const rtModule* const modules[] = { &rt_clip_module, &rt_sound_module,
-	                                       &rt_display_module, &rt_devices_module };
+	                                       &rt_display_module, &rt_devices_module,
+	                                       &rt_gfx_module };
 #define MODULE_COUNT (sizeof(modules) / sizeof(modules[0]))
 
 /* Connections that can take a command of their own (@N): signed in, by id. */
@@ -252,6 +253,9 @@ BOOL rt_draw(rtPeerContext* ctx)
 	struct rt_codec* k = c->codec;
 	rdpSettings* settings = client->context->settings;
 	rdpUpdate* update = client->context->update;
+	/* With the graphics pipeline up, the desktop is its surface (rt-gfx.c). */
+	if (rt_gfx_active(c))
+		return rt_gfx_draw(c);
 	const UINT32 w = freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth);
 	const UINT32 h = freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight);
 	if (w != k->width || h != k->height)

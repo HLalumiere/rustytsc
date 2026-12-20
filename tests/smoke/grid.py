@@ -10,9 +10,11 @@ and 1-pixel white lines at every multiple of 100 from its top left corner.
       the bottom left and bottom right CORNER x CORNER squares of the box are left out
       (a window's rounded corners drawn over its content). Prints the share that
       matches, and where those that don't are
-  grid.py FILE same AX AY OTHER BX BY W H
+  grid.py FILE same AX AY OTHER BX BY W H [TOL [MINFRAC]]
       the W x H box at (AX, AY) of the picture is the one at (BX, BY) of the picture
-      OTHER, pixel for pixel (within 12)
+      OTHER, pixel for pixel (within TOL, 12 unless given; with MINFRAC, that share of
+      them at least: for a lossy codec). Prints the count that match, and where the
+      first that doesn't is
   grid.py FILE find X0 Y0 X1 Y1
       prints the box of the green frame's pixels in that part of the picture (X1, Y1
       left out) as "BX BY BW BH", or "none"
@@ -98,6 +100,8 @@ def check(w, h, px, args):
 
 def same(w, h, px, args):
     ax, ay = int(args[0]), int(args[1])
+    tol = int(args[7]) if len(args) >= 8 else TOL
+    minfrac = float(args[8]) if len(args) >= 9 else 1.0
     w2, h2, px2 = load(args[2])
     bx, by, bw, bh = (int(a) for a in args[3:7])
     if bw <= 0 or bh <= 0 or min(ax, ay, bx, by) < 0 or ax + bw > w or ay + bh > h \
@@ -112,13 +116,14 @@ def same(w, h, px, args):
             continue
         for i in range(bw):
             g, e = a[i * 3:i * 3 + 3], b[i * 3:i * 3 + 3]
-            if any(abs(g[k] - e[k]) > TOL for k in range(3)):
+            if any(abs(g[k] - e[k]) > tol for k in range(3)):
                 bad += 1
                 if first is None:
                     first = (i, j, tuple(g), tuple(e))
     where = f"; first at +{first[0]},+{first[1]}: {first[2]}, not {first[3]}" if first else ""
-    print(f"{bw * bh - bad} of {bw * bh} pixels the same{where}")
-    sys.exit(0 if bad == 0 else 1)
+    within = f" (within {tol})" if tol != TOL else ""
+    print(f"{bw * bh - bad} of {bw * bh} pixels the same{within}{where}")
+    sys.exit(0 if bad == 0 or (minfrac < 1.0 and bw * bh - bad >= minfrac * bw * bh) else 1)
 
 
 def find(w, h, px, args):
@@ -145,7 +150,7 @@ def main():
     cmd, args = sys.argv[2], sys.argv[3:]
     if cmd == "check" and len(args) in (6, 8, 9):
         check(w, h, px, args)
-    elif cmd == "same" and len(args) == 7:
+    elif cmd == "same" and len(args) in (7, 8, 9):
         same(w, h, px, args)
     elif cmd == "find" and len(args) == 4:
         find(w, h, px, args)

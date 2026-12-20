@@ -98,6 +98,11 @@ if [ "${1:-}" = --build-rt-server ]; then
         -I"$BUILD/winpr/include" -L"$BUILD/server/common" -L"$BUILD/libfreerdp" -L"$BUILD/winpr/libwinpr"
         -Wl,-rpath,"$BUILD/server/common:$BUILD/libfreerdp:$BUILD/winpr/libwinpr"
         -lfreerdp-server3 -lfreerdp3 -lwinpr3 -lm)
+    # rt-gfx.c's H.264 (AVC420) through libavcodec's libx264, where pkg-config finds it;
+    # without it rt-server says so ("H.264: none: rt-server built without libavcodec").
+    if pkg-config --exists libavcodec libavutil 2> /dev/null; then
+        RT_ARGS+=(-DRT_WITH_AVCODEC $(pkg-config --cflags --libs libavcodec libavutil))
+    fi
     KEY=$( { cat "${RT_SRCS[@]}" "$ROOT"/tests/testserver/*.h | sha256sum
              stat -L -c '%d %i %s %Y %n' "$BUILD/libfreerdp/libfreerdp3.so" "$BUILD/winpr/libwinpr/libwinpr3.so" \
                  "$BUILD/server/common/libfreerdp-server3.so"

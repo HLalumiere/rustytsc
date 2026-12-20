@@ -255,11 +255,19 @@ fn say(text: &str) {
 
 /// Where the session binaries are.
 fn binary(build: &str) -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_default();
-    let target = std::env::var("CARGO_TARGET_DIR").unwrap_or_else(|_| format!("{home}/.cache/rustytsc/target"));
+    let var = |name| std::env::var(name).ok().filter(|v: &String| !v.is_empty());
+    binary_in(build, &var("HOME").unwrap_or_default(), var("CARGO_TARGET_DIR"), var("RUSTYTSC_SYSTEM_TARGET_DIR"))
+}
+
+/// [`binary`] from its environment: the debug and release builds in the target folder
+/// (`CARGO_TARGET_DIR`, else `~/.cache/rustytsc/target`); the `--features system` build in
+/// a folder of its own (the same binary, built otherwise): `RUSTYTSC_SYSTEM_TARGET_DIR`,
+/// else the target folder's name with `-system` (`~/.cache/rustytsc/target-system`).
+fn binary_in(build: &str, home: &str, target: Option<String>, system: Option<String>) -> PathBuf {
+    let target = target.unwrap_or_else(|| format!("{home}/.cache/rustytsc/target"));
     match build {
         "release" => PathBuf::from(format!("{target}/release/rustytsc-session")),
-        "system" => PathBuf::from(format!("{home}/.cache/rustytsc/target-system/debug/rustytsc-session")),
+        "system" => PathBuf::from(format!("{}/debug/rustytsc-session", system.unwrap_or_else(|| format!("{}-system", target.trim_end_matches('/'))))),
         _ => PathBuf::from(format!("{target}/debug/rustytsc-session")),
     }
 }
@@ -1623,6 +1631,19 @@ mod tests {
         assert_eq!(super::unmet_prerequisites(&c.cases[1], &[result("fail")]), [("A to pass first".to_string(), "it failed".to_string())]);
         assert_eq!(super::unmet_prerequisites(&c.cases[1], &[result("skip")])[0].1, "it was skipped");
         assert!(super::unmet_prerequisites(&c.cases[0], &[result("fail")]).is_empty(), "A runs after nothing");
+    }
+
+    /// The system build follows CARGO_TARGET_DIR (a folder of its own beside it), unless
+    /// RUSTYTSC_SYSTEM_TARGET_DIR says where it is.
+    #[test]
+    fn the_system_build_follows_the_target_folder() {
+        let at = |build, target: Option<&str>, system: Option<&str>| super::binary_in(build, "/h", target.map(Into::into), system.map(Into::into)).display().to_string();
+        assert_eq!(at("system", None, None), "/h/.cache/rustytsc/target-system/debug/rustytsc-session");
+        assert_eq!(at("debug", None, None), "/h/.cache/rustytsc/target/debug/rustytsc-session");
+        assert_eq!(at("system", Some("/w/target/"), None), "/w/target-system/debug/rustytsc-session");
+        assert_eq!(at("release", Some("/w/target"), None), "/w/target/release/rustytsc-session");
+        assert_eq!(at("system", Some("/w/target"), Some("/s")), "/s/debug/rustytsc-session");
+        assert_eq!(at("debug", Some("/w/target"), Some("/s")), "/w/target/debug/rustytsc-session");
     }
 
     #[test]
