@@ -4,10 +4,15 @@ output (grim -t ppm), for scripts/display-smoke.sh. Plain python3, no PIL.
 The desktop of W x H pixels: 0xA0 grey, a 1-pixel green frame (0, 255, 0) at its edges,
 and 1-pixel white lines at every multiple of 100 from its top left corner.
 
-  grid.py FILE check BX BY BW BH W H [DX DY]
+  grid.py FILE check BX BY BW BH W H [DX DY [CORNER]]
       the picture's box (BX, BY) BW x BH shows that desktop 1:1, from its point (DX, DY)
-      (0, 0): every pixel within 12 of what the desktop has there, but for 0.5 % at
-      most. Prints the share that matches, and the first that doesn't
+      (0, 0): every pixel within 12 of what the desktop has there, not one off. CORNER:
+      the bottom left and bottom right CORNER x CORNER squares of the box are left out
+      (a window's rounded corners drawn over its content). Prints the share that
+      matches, and where those that don't are
+  grid.py FILE same AX AY OTHER BX BY W H
+      the W x H box at (AX, AY) of the picture is the one at (BX, BY) of the picture
+      OTHER, pixel for pixel (within 12)
   grid.py FILE find X0 Y0 X1 Y1
       prints the box of the green frame's pixels in that part of the picture (X1, Y1
       left out) as "BX BY BW BH", or "none"
@@ -50,6 +55,7 @@ def expected(x, y, dw, dh):
 def check(w, h, px, args):
     bx, by, bw, bh, dw, dh = (int(a) for a in args[:6])
     dx, dy = (int(a) for a in args[6:8]) if len(args) >= 8 else (0, 0)
+    corner = int(args[8]) if len(args) >= 9 else 0
     if bw <= 0 or bh <= 0 or bx < 0 or by < 0 or bx + bw > w or by + bh > h:
         die(f"box {bx},{by} {bw}x{bh} outside the {w}x{h} picture")
     if dx < 0 or dy < 0 or dx + bw > dw or dy + bh > dh:
@@ -72,6 +78,8 @@ def check(w, h, px, args):
             g = got[i * 3:i * 3 + 3]
             e = want[i * 3:i * 3 + 3]
             if any(abs(g[k] - e[k]) > TOL for k in range(3)):
+                if j >= bh - corner and (i < corner or i >= bw - corner):
+                    continue
                 bad += 1
                 rows[by + j] = rows.get(by + j, 0) + 1
                 cols[bx + i] = cols.get(bx + i, 0) + 1
@@ -85,7 +93,32 @@ def check(w, h, px, args):
         where = (f"; first at {first[0]},{first[1]}: {first[2]}, not {first[3]}; most in rows {top(rows)}"
                  f", columns {top(cols)}")
     print(f"{share:.4f} of {total} pixels as the {dw}x{dh} desktop has them from {dx},{dy}{where}")
-    sys.exit(0 if bad <= 0.005 * total else 1)
+    sys.exit(0 if bad == 0 else 1)
+
+
+def same(w, h, px, args):
+    ax, ay = int(args[0]), int(args[1])
+    w2, h2, px2 = load(args[2])
+    bx, by, bw, bh = (int(a) for a in args[3:7])
+    if bw <= 0 or bh <= 0 or min(ax, ay, bx, by) < 0 or ax + bw > w or ay + bh > h \
+            or bx + bw > w2 or by + bh > h2:
+        die(f"box {bw}x{bh} at {ax},{ay} / {bx},{by} outside the pictures")
+    bad = 0
+    first = None
+    for j in range(bh):
+        a = px[((ay + j) * w + ax) * 3:((ay + j) * w + ax + bw) * 3]
+        b = px2[((by + j) * w2 + bx) * 3:((by + j) * w2 + bx + bw) * 3]
+        if a == b:
+            continue
+        for i in range(bw):
+            g, e = a[i * 3:i * 3 + 3], b[i * 3:i * 3 + 3]
+            if any(abs(g[k] - e[k]) > TOL for k in range(3)):
+                bad += 1
+                if first is None:
+                    first = (i, j, tuple(g), tuple(e))
+    where = f"; first at +{first[0]},+{first[1]}: {first[2]}, not {first[3]}" if first else ""
+    print(f"{bw * bh - bad} of {bw * bh} pixels the same{where}")
+    sys.exit(0 if bad == 0 else 1)
 
 
 def find(w, h, px, args):
@@ -110,8 +143,10 @@ def main():
         sys.exit(2)
     w, h, px = load(sys.argv[1])
     cmd, args = sys.argv[2], sys.argv[3:]
-    if cmd == "check" and len(args) in (6, 8):
+    if cmd == "check" and len(args) in (6, 8, 9):
         check(w, h, px, args)
+    elif cmd == "same" and len(args) == 7:
+        same(w, h, px, args)
     elif cmd == "find" and len(args) == 4:
         find(w, h, px, args)
     else:

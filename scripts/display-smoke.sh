@@ -10,9 +10,10 @@
 # pixel by pixel, pix.py the pointer's colours). These are the live cases
 # (tests/live/cases.toml) it stands in for, in part:
 #   B2   a window resized (floating; tiled, as maximized, and back): the server gets the
-#        window's size as a layout and resizes within about a second, each time, and the
-#        picture is the desktop 1:1, edge to edge. The control: with the server holding
-#        its size ("disp hold on"), the same check sees the picture stretched;
+#        window's size as a layout and resizes, and the picture is the desktop 1:1, edge to
+#        edge, within 2 s of the change, each time. The controls: with the server holding
+#        its size ("disp hold on"), the same check sees the picture stretched; with dynamic
+#        resolution off, the server sees Display Control refused and sends nothing on it;
 #   C6   two outputs, one unplugged and made again (sway's unplug and create_output): the
 #        session's "monitors changed:", the server's new layout and resize, each output
 #        1:1 (needs the GPU path: one window per output);
@@ -159,6 +160,7 @@ session() {
     shift
     rt_rdp "$W/$CASE.rdp" "$@"
     SERVER_MARK=$(mark "$W/rt-server.log")
+    WIN_T0=
     WIN='^127\.0\.0\.1 - Remote Desktop Connection$'
     env ${SESSION_ENV:-} "$BIN/rustytsc-session" "$W/$CASE.rdp" --trust-file --cert-fingerprint="$RT_FP" --debug=cursor \
         --credentials-fd=9 9< <(printf '%s\n%s\n' "$RT_USER" "$RT_PASSWORD") < /dev/null > "$LOG" 2>&1 &
@@ -219,6 +221,7 @@ win_cmd() {
     local m t0 i
     m=$(mark "$W/rt-server.log")
     t0=$(now_ms)
+    WIN_T0=$t0
     swaymsg "[title=\"$WIN\"] $1" > /dev/null
     for i in $(seq 100); do
         since "$W/rt-server.log" "$m" | grep -aqE "^rt-server: connection $CONN: (resized to|already|held: not resized|not resized|resizing)" && break
@@ -243,10 +246,14 @@ followed() {
 # look NAME [INSET]: a picture of the output (no pointer), the grid's frame found in it
 # (BX BY BW BH; BOX), the desktop's size (D), and grid.py's verdict on the box as that
 # desktop, 1:1 (GRID_OUT; status 0 when it is, 1 when not, 2 when there is no frame).
-# INSET 1 leaves out the frame's left, right and bottom pixels: the launcher's window
-# draws its own 1-pixel outline and rounded corners over its content's edge.
+# INSET 1 leaves out the frame's left, right and bottom pixels, and the 8x8 squares of
+# its bottom corners: the launcher's window draws its own 1-pixel outline and rounded
+# corners over its content's edge. Every other pixel must be the desktop's. LOOK_T: the
+# time (ms) the picture was taken.
 look() {
-    local inset=${2:-0}
+    local inset=${2:-0} corner=0
+    [ "$inset" -gt 0 ] && corner=8
+    LOOK_T=$(now_ms)
     grim -t ppm "$W/$CASE-$1.ppm"
     BOX=$($GRID "$W/$CASE-$1.ppm" find 0 0 "$SWAY_W" "$SWAY_H")
     D=$(desk)
@@ -254,7 +261,7 @@ look() {
     read -r BX BY BW BH <<< "$BOX"
     # A frame cut by a redraw half done: none yet.
     if [ "$BW" -le 2 ] || [ "$BH" -le 2 ]; then GRID_OUT="no whole frame in the picture (box $BOX)"; return 2; fi
-    GRID_OUT=$($GRID "$W/$CASE-$1.ppm" check $(( BX + inset )) "$BY" $(( BW - 2 * inset )) $(( BH - inset )) "${D%x*}" "${D#*x}" "$inset" 0)
+    GRID_OUT=$($GRID "$W/$CASE-$1.ppm" check $(( BX + inset )) "$BY" $(( BW - 2 * inset )) $(( BH - inset )) "${D%x*}" "${D#*x}" "$inset" 0 "$corner")
 }
 # placed MODE: the frame's box sits where the desktop goes. window: the window's content
 # rect exactly; own: the window's width, down to its bottom (under the launcher's header
@@ -275,9 +282,12 @@ placed() {
 }
 # sharp WHAT NAME MODE [INSET]: the picture is the server's desktop, as big as the frame
 # found, in its place (placed MODE), 1:1, within 3 s (the redraw after a resize lands in
-# steps; the time it took is shown).
+# steps; the time it took is shown). After a window change (win_cmd), a second check: the
+# sharp picture was there within SHARP_MS (2 s) of the change ("about a second").
+SHARP_MS=${SHARP_MS:-2000}
 sharp() {
-    local rc t0
+    local rc t0 t1 since=${WIN_T0:-}
+    WIN_T0=
     t0=$(now_ms)
     while :; do
         look "$2" "${4:-0}"; rc=$?
@@ -285,11 +295,18 @@ sharp() {
         [ $(( $(now_ms) - t0 )) -ge 3000 ] && break
         sleep 0.25
     done
+    t1=$LOOK_T
     GRID_OUT+="; looked for $(( $(now_ms) - t0 )) ms"
     [ $rc = 2 ] && { fail "$1: $GRID_OUT"; return 1; }
     [ "${BW}x${BH}" = "$D" ] || { fail "$1: the picture is ${BW}x${BH} at $BX,$BY, the desktop $D"; return 1; }
     placed "$3" || { fail "$1: the picture at $BOX, the window's content at $RECT"; return 1; }
     [ $rc = 0 ] && pass "$1: the $D desktop, 1:1 ($GRID_OUT)" || { fail "$1: not 1:1: $GRID_OUT"; return 1; }
+    [ -n "$since" ] || return 0
+    if [ $(( t1 - since )) -le "$SHARP_MS" ]; then
+        pass "$1: sharp $(( t1 - since )) ms after the window changed"
+    else
+        fail "$1: sharp only $(( t1 - since )) ms after the window changed (over $SHARP_MS)"; return 1
+    fi
 }
 # stretched WHAT NAME [INSET]: the control, after a resize the server doesn't follow: the
 # place the desktop goes (the window's content rect, less the margins sharp found
@@ -305,8 +322,11 @@ stretched() {
     ax=$(( x + l )) ay=$(( y + t )) aw=$(( w - l - r )) ah=$(( h - t - b ))
     fill=$($PIX "$W/$CASE-$2.ppm" near $ax $ay $(( ax + aw )) $(( ay + ah )) 160 160 160 30 0.8) \
         || { fail "$1: the ${aw}x${ah} place at $ax,$ay isn't filled with the picture: $fill"; return 1; }
-    local i=${3:-0}
-    GRID_OUT=$($GRID "$W/$CASE-$2.ppm" check $(( ax + i )) "$ay" $(( aw - 2 * i )) $(( ah - i )) "${D%x*}" "${D#*x}" "$i" 0)
+    # Compared as far as the desktop goes (a place larger than the desktop: its top left
+    # part, which a desktop shown 1:1 in a corner of it would pass).
+    local i=${3:-0} cw ch
+    cw=$(( aw < ${D%x*} ? aw : ${D%x*} )) ch=$(( ah < ${D#*x} ? ah : ${D#*x} ))
+    GRID_OUT=$($GRID "$W/$CASE-$2.ppm" check $(( ax + i )) "$ay" $(( cw - 2 * i )) $(( ch - i )) "${D%x*}" "${D#*x}" "$i" 0)
     if [ $? = 1 ] && [ "${aw}x${ah}" != "$D" ]; then
         pass "$1: the $D desktop stretched over ${aw}x${ah} ($fill), and the 1:1 check sees it ($GRID_OUT)"
     else
@@ -318,8 +338,8 @@ stretched() {
 # naming the issue, while the layout, the size and the place hold; fixed, a PASS.
 ODD_ISSUE="issue to file: An odd-width window or tab shows the remote desktop stretched by one pixel"
 odd() {
-    local rc
-    local t0
+    local rc t0
+    WIN_T0=
     t0=$(now_ms)
     while :; do
         look "$2" "${4:-0}"; rc=$?
@@ -406,6 +426,7 @@ case_dirs() {
     grep -aq "1 connection added." "$W/$1/import.log" || { fail "$1: the import:"; cat "$W/$1/import.log"; return 1; }
 }
 start_app() {
+    CONN= WIN_T0=
     SERVER_MARK=$(mark "$W/rt-server.log")
     env XDG_CONFIG_HOME="$W/$CASE/config" XDG_DATA_HOME="$W/$CASE/data" GDK_BACKEND=wayland RUSTYTSC_DEBUG=cursor \
         setsid "$BIN/rustytsc" --new-instance --session-binary="$BIN/rustytsc-session" --session-output=inherit "$@" \
