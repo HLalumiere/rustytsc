@@ -1,6 +1,8 @@
 # Plan: live cases to automatic smoke tests (2026-12-20)
 
-Not started. Each of the 127 cases in tests/live/cases.toml (and the checks the code review's fixes need, R1 onward) sorted by whether it can run unattended against the test server, each verdict checked by a second reviewer. Counts, per-case verdicts, the harness additions ranked by cases removed, the scripts, what stays live, CI, and the harness map as read from the code.
+**Progress (2026-12-20, branch live-to-smoke):** phase 1's runner and environment are in: addition 1 (`livetest run --unattended`, with the cases.toml fixes listed under Scripts), addition 2 (`tests/smoke/headless-env.sh`, the keyring and sound parts; the seeded consent state not yet), `scripts/live-smoke.sh`, and the CI `smoke` job (step 4 below, less session- and launcher-smoke). A23 stays live until session-smoke checks its title. New cases for the review's checks: A30 (A15 on the test server), A31 and A32 (R1), I3 (R2). Next: addition 3, session-smoke.sh and launcher-smoke.sh. See STATUS.md, "Live cases as smoke tests".
+
+The plan as written: each of the 127 cases in tests/live/cases.toml (and the checks the code review's fixes need, R1 onward) sorted by whether it can run unattended against the test server, each verdict checked by a second reviewer. Counts, per-case verdicts, the harness additions ranked by cases removed, the scripts, what stays live, CI, and the harness map as read from the code.
 
 {"smoke_now": 55, "smoke_with_addition": 66, "needs_windows": 15, "needs_real_desktop": 8, "needs_human": 2, "unit_test": 1}
 
