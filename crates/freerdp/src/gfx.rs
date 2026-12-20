@@ -287,15 +287,55 @@ impl Surface {
         if r.width <= 0 || r.height <= 0 {
             return None;
         }
+        Some(GfxOp::Upload { id: self.id, rect: r, bgra: self.read_staging(r) })
+    }
+
+    /// The staging buffer's pixels of `r` (inside the surface), row after row.
+    fn read_staging(&mut self, r: Rect) -> Vec<u8> {
         let stride = self.stride as usize;
-        let row = r.width as usize * 4;
+        let row = r.width.max(0) as usize * 4;
         let s = self.staging();
-        let mut bgra = Vec::with_capacity(row * r.height as usize);
-        for y in r.y as usize..(r.y + r.height) as usize {
+        let mut bgra = Vec::with_capacity(row * r.height.max(0) as usize);
+        for y in r.y as usize..(r.y + r.height.max(0)) as usize {
             let at = y * stride + r.x as usize * 4;
             bgra.extend_from_slice(&s[at..at + row]);
         }
-        Some(GfxOp::Upload { id: self.id, rect: r, bgra })
+        bgra
+    }
+
+    // Fills and copies run on the GPU, and in the staging buffer too: a codec that
+    // writes only part of its rectangle (ClearCodec without its residual layer) uploads
+    // the rest from there, which must be what the surface shows. Not mirrored: cache
+    // blits, H.264 and alpha updates (the GPU's alone; ClearCodec rarely shares a surface
+    // with them).
+
+    /// `rects` (inside the surface) filled with `bgra` in the staging buffer.
+    fn fill_staging(&mut self, rects: &[Rect], bgra: [u8; 4]) {
+        let stride = self.stride as usize;
+        let s = self.staging();
+        for r in rects {
+            for y in r.y as usize..(r.y + r.height.max(0)) as usize {
+                let at = y * stride + r.x as usize * 4;
+                for px in s[at..at + r.width.max(0) as usize * 4].chunks_exact_mut(4) {
+                    px.copy_from_slice(&bgra);
+                }
+            }
+        }
+    }
+
+    /// `rows` (from [`Surface::read_staging`], `width` pixels a row) written to the
+    /// staging buffer at `(x, y)`, inside the surface.
+    fn write_staging(&mut self, x: i32, y: i32, width: i32, rows: &[u8]) {
+        let stride = self.stride as usize;
+        let row = width.max(0) as usize * 4;
+        if row == 0 {
+            return;
+        }
+        let s = self.staging();
+        for (i, src) in rows.chunks_exact(row).enumerate() {
+            let at = (y as usize + i) * stride + x as usize * 4;
+            s[at..at + row].copy_from_slice(src);
+        }
     }
 
     /// Copy `r` out of the YUV 4:4:4 planes as an upload (Y, then U, then V rows).
@@ -620,6 +660,7 @@ unsafe extern "C" fn solid_fill(gfx: *mut sys::RdpgfxClientContext, pdu: *const 
         }
         let c = pdu.fillPixel;
         let a = if s.alpha { c.XA } else { 0xFF };
+        s.fill_staging(&out, [c.B, c.G, c.R, a]);
         p.ops.push(GfxOp::Fill { id: pdu.surfaceId, rects: out, bgra: [c.B, c.G, c.R, a] });
         OK
     })
@@ -642,6 +683,17 @@ unsafe extern "C" fn surface_to_surface(gfx: *mut sys::RdpgfxClientContext, pdu:
                 return ERROR_INVALID_DATA;
             }
             to.push((x as i32, y as i32));
+        }
+        // The source's pixels first, then written at each point (one surface at a time:
+        // source and destination may be the same).
+        let rows = match surface(gfx, pdu.surfaceIdSrc) {
+            Some(src) => src.read_staging(rect),
+            None => return ERROR_NOT_FOUND,
+        };
+        if let Some(dst) = surface(gfx, pdu.surfaceIdDest) {
+            for &(x, y) in &to {
+                dst.write_staging(x, y, rect.width, &rows);
+            }
         }
         p.ops.push(GfxOp::Copy { src: pdu.surfaceIdSrc, dst: pdu.surfaceIdDest, rect, to });
         OK
@@ -1204,5 +1256,23 @@ mod tests {
         assert_eq!((id, rect.width, rect.height), (3, 2, 1));
         assert_eq!(&bgra, &[7, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
         assert!(s.upload(Rect { x: 0, y: 0, width: 0, height: 4 }).is_none());
+    }
+
+    #[test]
+    fn fills_and_copies_reach_the_staging_buffer_too() {
+        let mut s = Surface { id: 1, width: 16, height: 16, mapped: (16, 16), staging: Vec::new(), stride: 16 * 4 + 16, h264: None, yuv: Vec::new(), progressive: false, alpha: false };
+        let px = |s: &mut Surface, x, y| s.read_staging(Rect { x, y, width: 1, height: 1 });
+        let red = [0, 0, 0xFF, 0xFF];
+        s.fill_staging(&[Rect { x: 2, y: 3, width: 4, height: 2 }], red);
+        assert_eq!(px(&mut s, 2, 3), red);
+        assert_eq!(px(&mut s, 5, 4), red);
+        assert_eq!(px(&mut s, 6, 4), [0xFF; 4], "only the rectangle");
+        assert_eq!(px(&mut s, 2, 5), [0xFF; 4]);
+        // A copy within the surface, overlapping its source, as a scroll does.
+        let rows = s.read_staging(Rect { x: 2, y: 3, width: 4, height: 2 });
+        s.write_staging(4, 4, 4, &rows);
+        assert_eq!(px(&mut s, 7, 5), red);
+        assert_eq!(px(&mut s, 8, 5), [0xFF; 4]);
+        assert_eq!(px(&mut s, 2, 3), red, "the source keeps its pixels");
     }
 }
