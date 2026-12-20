@@ -316,7 +316,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting { key: "username", page: Page::General, section: "Logon settings", label: "User name", help: "DOMAIN\\user or user@domain", option: Some("--user"), ..S },
     Setting { key: "domain", page: Page::General, section: "Logon settings", label: "Domain", help: "Used when the user name names none", option: Some("--domain"), advanced: true, ..S },
     Setting { key: "prompt for credentials", page: Page::General, section: "Logon settings", label: "Always ask for credentials", help: "Ask even when credentials are saved", switch: Some("/prompt"), ..BASE },
-    Setting { key: "alternate full address", page: Page::General, section: "Connection", label: "Alternate address", help: "Connect here instead, keeping the computer's name for the certificate", advanced: true, inherit: false, ..S },
+    Setting { key: "alternate full address", page: Page::General, section: "Connection", label: "Alternate address", help: "Connect here instead; the certificate is checked against this address", advanced: true, inherit: false, ..S },
     Setting { key: "server port", page: Page::General, section: "Connection", label: "Port", help: "Old style; a port in the computer's address wins", default: Default::Int(3389), widget: Widget::Number { min: 1, max: 65535, unit: "" }, advanced: true, ..BASE },
     Setting { key: "loadbalanceinfo", page: Page::General, section: "Connection", label: "Load balancing info", help: "The RD Connection Broker's routing token or cookie", advanced: true, ..S },
     Setting { key: "administrative session", page: Page::General, section: "Connection", label: "Connect to the console session", help: "mstsc's /admin", switch: Some("/admin"), advanced: true, ..BASE },

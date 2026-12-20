@@ -266,6 +266,17 @@ impl SettingsRef {
         } else {
             file
         };
+        // An empty alternate address is no alternate address (as rdpfile reads it), not
+        // an empty computer name for FreeRDP.
+        let no_alternate;
+        let file = if file.get_str("alternate full address") == Some("") {
+            let mut f = file.clone();
+            f.remove("alternate full address");
+            no_alternate = f;
+            &no_alternate
+        } else {
+            file
+        };
         let text = file.canonical_text();
         // FreeRDP refuses an empty file (as when `--set` named only these keys).
         if text.trim().is_empty() {
@@ -667,6 +678,22 @@ gatewayhostname:s:gw.example\ngatewayusagemethod:i:1\ngatewayhostname:i:0\nuse m
         assert_eq!(s.get_string(S::FreeRDP_GatewayHostname).as_deref(), Some("gw.example"));
         assert!(ours.display.use_multimon);
         assert!(s.get_bool(B::FreeRDP_UseMultimon));
+
+        // The alternate address wins on both sides, also for an untrusted file; an empty
+        // one counts as none.
+        for (text, host) in [
+            ("full address:s:intranet.example\nalternate full address:s:other.example:3390\n", "other.example"),
+            ("alternate full address:s:other.example:3390\nfull address:s:intranet.example\n", "other.example"),
+            ("full address:s:intranet.example\nalternate full address:s:other.example\nalternate full address:s:\n", "intranet.example"),
+        ] {
+            let file = rdpfile::RdpFile::parse_str(text);
+            let shown = rdpfile::trust::assess(&file).target.unwrap();
+            assert_eq!(shown.host, host, "{text}");
+            let mut s = Settings::new().unwrap();
+            s.apply_rdp_file(&file, FileTrust::Untrusted { allow: &[] }).unwrap();
+            assert_eq!(s.server_hostname().as_deref(), Some(host), "{text}");
+            assert_eq!(s.get_u32(U::FreeRDP_ServerPort), shown.port as u32, "{text}");
+        }
     }
 
     #[test]

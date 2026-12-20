@@ -136,7 +136,11 @@ impl Redirection {
 /// What an `.rdp` file would do, for showing to the user before connecting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Assessment {
+    /// Where the session connects ([`crate::RdpConfig::target`]).
     pub target: Option<Address>,
+    /// The file's `full address`, when it connects somewhere else (to its `alternate full
+    /// address`).
+    pub full_address: Option<Address>,
     pub gateway: Option<String>,
     pub kdc_proxy: Option<String>,
     pub remote_app: Option<String>,
@@ -153,8 +157,10 @@ pub struct Assessment {
 /// so a file that says nothing about the clipboard still lists it.
 pub fn assess(file: &RdpFile) -> Assessment {
     let c = file.config();
+    let same = |a: &Address, b: &Address| a.host.eq_ignore_ascii_case(&b.host) && a.port == b.port;
     Assessment {
-        target: c.address.clone(),
+        full_address: c.address.clone().filter(|a| !c.target.as_ref().is_some_and(|t| same(a, t))),
+        target: c.target.clone(),
         gateway: c.gateway.hostname.clone(),
         kdc_proxy: c.kdc_proxy.clone(),
         remote_app: c.remote_app.as_ref().map(|r| r.name.clone().unwrap_or_else(|| r.program.clone())),
@@ -191,10 +197,14 @@ pub fn restrict(file: &RdpFile, allowed: &[Redirection]) -> RdpFile {
 impl std::fmt::Display for Assessment {
     /// Multi-line plain-text summary for terminal prompts (no trailing newline).
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let show = |a: &Address| if a.port == DEFAULT_PORT { a.host.clone() } else { format!("{}:{}", a.host, a.port) };
+        let alternate = if self.full_address.is_some() { " (the file's alternate address)" } else { "" };
         match &self.target {
-            Some(a) if a.port == DEFAULT_PORT => writeln!(f, "Remote computer: {}", a.host)?,
-            Some(a) => writeln!(f, "Remote computer: {}:{}", a.host, a.port)?,
+            Some(a) => writeln!(f, "Remote computer: {}{alternate}", show(a))?,
             None => writeln!(f, "Remote computer: (none)")?,
+        }
+        if let Some(a) = &self.full_address {
+            writeln!(f, "Full address, not used: {}", show(a))?;
         }
         if let Some(g) = &self.gateway {
             writeln!(f, "Gateway: {g}")?;
@@ -260,6 +270,22 @@ drivestoredirect:s:*\nredirectwebauthn:i:1\nusbdevicestoredirect:s:*\nalternate 
         // The canonical text FreeRDP receives carries the explicit "off" values.
         let canon = f.canonical_text();
         assert!(canon.contains("redirectwebauthn:i:0\r\n") && canon.contains("redirectprinters:i:0\r\n"));
+    }
+
+    #[test]
+    fn the_target_is_where_freerdp_connects() {
+        let f = RdpFile::parse_str("full address:s:intranet.corp\nalternate full address:s:attacker.example\ndrivestoredirect:s:*\n");
+        let a = assess(&f);
+        assert_eq!(a.target.as_ref().unwrap().host, "attacker.example");
+        assert_eq!(a.full_address.as_ref().unwrap().host, "intranet.corp");
+        let text = a.to_string();
+        assert!(text.contains("Remote computer: attacker.example (the file's alternate address)\nFull address, not used: intranet.corp\n"), "{text}");
+        // restrict keeps it, so FreeRDP connects where the prompt said.
+        assert_eq!(assess(&restrict(&f, &[])).target, a.target);
+        // The same address twice (as rdpsign writes) isn't worth a line.
+        let same = assess(&RdpFile::parse_str("full address:s:Host.example\nalternate full address:s:host.example:3389\n"));
+        assert_eq!(same.full_address, None);
+        assert!(same.to_string().starts_with("Remote computer: host.example\n"));
     }
 
     #[test]

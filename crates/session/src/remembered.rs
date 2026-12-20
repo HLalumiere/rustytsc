@@ -129,6 +129,8 @@ mod tests {
         assert_eq!(place("full address:s:Host.Example\n"), Place { host: "host.example".into(), gateway: String::new() });
         assert_eq!(place("full address:s:h:3390\ngatewayhostname:s:GW\n"), Place { host: "h:3390".into(), gateway: "gw".into() });
         assert!(Place::of(&rdpfile::trust::assess(&rdpfile::RdpFile::parse_str("redirectclipboard:i:1\n"))).is_none());
+        // The place is where FreeRDP connects.
+        assert_eq!(place("full address:s:intranet.corp\nalternate full address:s:Attacker.example\n").host, "attacker.example");
     }
 
     #[test]

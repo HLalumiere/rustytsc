@@ -160,6 +160,10 @@ pub struct SecurityConfig {
 pub struct RdpConfig {
     pub address: Option<Address>,
     pub alternate_address: Option<Address>,
+    /// Where the session connects: `alternate full address` when it is set (it wins in
+    /// mstsc and FreeRDP), else `full address`. `None` when the address that wins can't
+    /// be parsed.
+    pub target: Option<Address>,
     pub username: Option<String>,
     pub domain: Option<String>,
     pub load_balance_info: Option<String>,
@@ -236,11 +240,15 @@ impl RdpConfig {
             _ => None,
         };
 
+        let address = f.get_str("full address").and_then(|a| Address::parse(a, port));
+        let alternate = f.get_str("alternate full address").filter(|a| !a.is_empty());
+        let alternate_address = alternate.and_then(|a| Address::parse(a, port));
+        let target = if alternate.is_some() { alternate_address.clone() } else { address.clone() };
+
         Self {
-            address: f.get_str("full address").and_then(|a| Address::parse(a, port)),
-            alternate_address: f
-                .get_str("alternate full address")
-                .and_then(|a| Address::parse(a, port)),
+            address,
+            alternate_address,
+            target,
             username: non_empty(f.get_str("username")),
             domain: non_empty(f.get_str("domain")),
             load_balance_info: non_empty(f.get_str("loadbalanceinfo")),
@@ -369,6 +377,18 @@ mod tests {
         assert_eq!(c.keyboard_hook, KeyboardHook::FullscreenOnly);
         assert!(c.remote_app.is_none());
         assert!(c.security.signed_scope.is_none());
+    }
+
+    #[test]
+    fn alternate_address_wins() {
+        let t = |s: &str| RdpFile::parse_str(s).config().target;
+        let a = |h: &str, port| Some(Address { host: h.into(), port });
+        assert_eq!(t("full address:s:a.example\n"), a("a.example", 3389));
+        assert_eq!(t("full address:s:a.example\nalternate full address:s:b.example:3390\n"), a("b.example", 3390));
+        assert_eq!(t("alternate full address:s:b.example\nfull address:s:a.example\n"), a("b.example", 3389));
+        assert_eq!(t("full address:s:a.example\nalternate full address:s: \n"), a("a.example", 3389));
+        // An alternate address we can't read doesn't fall back to the other one.
+        assert_eq!(t("full address:s:a.example\nalternate full address:s:b.example:x\n"), None);
     }
 
     #[test]

@@ -518,7 +518,8 @@ fn applied_file(file: Option<&RdpFile>, allow: Option<&[Redirection]>, set: &[St
 /// the switches, else the file).
 fn forget(opts: &cli::Options, file: Option<&RdpFile>) -> Result<ExitCode, String> {
     let from_file = |key: &str| file.and_then(|f| f.get_str(key)).filter(|v| !v.trim().is_empty()).map(str::to_string);
-    let server = opts.server.clone().or_else(|| from_file("full address"));
+    // Saved per computer FreeRDP connects to: the alternate address when there is one.
+    let server = opts.server.clone().or_else(|| from_file("alternate full address")).or_else(|| from_file("full address"));
     let gateway = opts.gateway.clone().or_else(|| from_file("gatewayhostname"));
     let targets: Vec<keyring::Target> = [(keyring::Kind::Server, server), (keyring::Kind::Gateway, gateway)]
         .into_iter()
