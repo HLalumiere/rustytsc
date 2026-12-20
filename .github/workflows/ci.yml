@@ -1,5 +1,11 @@
 # Build, unit tests and clippy on every push and pull request; `cargo audit` too, and
 # once a week for advisories published since.
+#
+# Every action is pinned to a commit and every container image to a digest, the tag or
+# branch they were taken from in a comment or beside the digest: a tag moved upstream
+# can't change what builds the packages or what sees the signing key. Dependabot
+# (.github/dependabot.yml) proposes new action commits; the image digests are updated by
+# hand.
 name: CI
 
 on:
@@ -37,20 +43,20 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           submodules: true
       - name: Build dependencies
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends $APT_PACKAGES
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
       # The target folder holds FreeRDP's CMake build too (about 10 minutes cold), in
       # freerdp-sys's own output: a workspace crate, so kept only with
       # cache-workspace-crates. The smoke job reads the same cache.
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: debug
           cache-workspace-crates: true
@@ -77,7 +83,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           submodules: true
       - name: Build dependencies and the headless desktop
@@ -86,10 +92,10 @@ jobs:
           sudo apt-get install -y -q --no-install-recommends $APT_PACKAGES \
             sway grim wl-clipboard dbus dbus-user-session gnome-keyring gcr \
             pipewire pipewire-pulse wireplumber pulseaudio-utils openssl python3 python3-gi
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       # The same environment as the test job's when the cache is looked up: rust-cache's
       # key covers every CARGO* variable.
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: debug
           cache-workspace-crates: true
@@ -101,7 +107,7 @@ jobs:
       - name: FreeRDP's commit
         id: freerdp
         run: echo "commit=$(git rev-parse HEAD:vendor/FreeRDP)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.cache/rustytsc/test-server
           key: test-server-v2-${{ runner.os }}-${{ steps.freerdp.outputs.commit }}
@@ -192,7 +198,7 @@ jobs:
         run: bash scripts/live-smoke.sh --results-dir "$RUNNER_TEMP/live"
       - name: Logs and pictures
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: smoke-logs
           path: |
@@ -249,8 +255,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v5
-      - uses: taiki-e/install-action@v2
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
         with:
           tool: cargo-audit
       # Fails on vulnerabilities; unmaintained and unsound crates are listed as
@@ -265,25 +271,25 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           submodules: true
       - name: Build dependencies
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends $APT_PACKAGES
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: release
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
         with:
           tool: cargo-about
       - name: Third-party notices
         run: scripts/notices.sh
       - name: Package
         run: scripts/package.sh --deb
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: deb
           path: |
@@ -295,10 +301,10 @@ jobs:
     name: Install the .deb (clean Ubuntu 24.04)
     needs: deb
     runs-on: ubuntu-24.04
-    container: ubuntu:24.04
+    container: ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
     timeout-minutes: 15
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: deb
       - name: Install
@@ -313,13 +319,13 @@ jobs:
           # (Ubuntu's container image leaves /usr/share/doc out when installing.)
           dpkg-deb -c ./*.deb | grep -q /usr/share/doc/rustytsc/THIRD-PARTY-NOTICES.md
 
-  # The .rpm, built and installed on Fedora.
+  # The .rpm, built and installed on Fedora (45: fedora:latest when the digest was taken).
   rpm:
     name: Package (.rpm, Fedora)
     needs: deb
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
-    container: fedora:latest
+    container: fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c
     timeout-minutes: 60
     steps:
       - name: Build dependencies
@@ -331,15 +337,15 @@ jobs:
             libva-devel ffmpeg-free-devel libv4l-devel libfido2-devel libcbor-devel uriparser-devel opus-devel \
             pipewire-devel pulseaudio-libs-devel alsa-lib-devel \
             cairo-devel pango-devel gtk4-devel libadwaita-devel libsecret-devel cjson-devel json-c-devel zlib-ng-compat-devel
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           submodules: true
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: fedora-release
       # The notices come from the .deb job: the same crates and FreeRDP.
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: deb
           path: dist
@@ -362,7 +368,7 @@ jobs:
           rustytsc --version
           # (Fedora's container image leaves documentation out when installing.)
           rpm -qlp dist/*.rpm | grep -q /usr/share/doc/rustytsc/THIRD-PARTY-NOTICES.md
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: rpm
           path: dist/*.rpm
@@ -375,15 +381,15 @@ jobs:
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     container:
-      image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-51
+      image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-51@sha256:5ac08dbf95229a4732aa184218c2dd0b314796cb8f755e61aa1cfe9b9b281da5
       options: --privileged
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           submodules: true
       # The notices come from the .deb job: the same crates and FreeRDP.
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: deb
           path: dist
@@ -393,7 +399,7 @@ jobs:
         run: |
           rm -f dist/*.deb
           python3 -I scripts/cargo-sources.py Cargo.lock packaging/cargo-sources.json
-      - uses: flatpak/flatpak-github-actions/flatpak-builder@v6
+      - uses: flatpak/flatpak-github-actions/flatpak-builder@79327416609af08178ad73b352877e51450790b3 # v6
         with:
           bundle: rustytsc.flatpak
           manifest-path: packaging/io.github.hlalumiere.rustytsc.yml
@@ -420,7 +426,7 @@ jobs:
           bash scripts/flatpak-smoke.sh
       - name: The Flatpak's logs
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: flatpak-smoke-logs
           path: |
@@ -443,7 +449,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
           merge-multiple: true
@@ -478,13 +484,13 @@ jobs:
     needs: release
     runs-on: ubuntu-24.04
     container:
-      image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-51
+      image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-51@sha256:5ac08dbf95229a4732aa184218c2dd0b314796cb8f755e61aa1cfe9b9b281da5
     timeout-minutes: 20
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
           merge-multiple: true
