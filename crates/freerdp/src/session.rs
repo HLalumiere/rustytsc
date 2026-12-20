@@ -78,6 +78,8 @@ enum Command {
     Clip(ClipCommand),
     Resize(u32, u32),
     GfxAck(u32),
+    /// Whether the server may send display updates (Suppress Output).
+    Display(bool),
     Layout(layout::Layout),
     Rail(crate::RailCommand),
     Disconnect,
@@ -182,6 +184,19 @@ impl SessionHandle {
     /// session has ended.
     pub fn ack_gfx_frame(&self, frame_id: u32) -> bool {
         let ok = self.tx.send(Command::GfxAck(frame_id)).is_ok();
+        if ok {
+            unsafe { sys::SetEvent(self.shared.wake.0) };
+        }
+        ok
+    }
+
+    /// Tell the server whether the picture is on screen (Suppress Output, MS-RDPBCGR
+    /// 2.2.11.3): off, it stops sending display updates until it is on again, then
+    /// redraws the desktop. Only sent when the state changes, and only if the server
+    /// supports it and the `rustytsc suppress output` setting is on (FreeRDP's
+    /// `SuppressOutput`). Returns false if the session has ended.
+    pub fn show_output(&self, shown: bool) -> bool {
+        let ok = self.tx.send(Command::Display(shown)).is_ok();
         if ok {
             unsafe { sys::SetEvent(self.shared.wake.0) };
         }
@@ -478,6 +493,8 @@ unsafe fn session_loop(
     // The lock keys the handle last asked for. FreeRDP wants a focus-in after every
     // activation (reconnects and server reactivations too), which sets them on the server.
     let mut locks = 0u16;
+    // The picture isn't on screen (Suppress Output sent).
+    let mut hidden = false;
     loop {
         if sys::freerdp_shall_disconnect_context(ctx) != 0 {
             break;
@@ -506,6 +523,12 @@ unsafe fn session_loop(
                 Ok(Command::Clip(c)) => crate::clipboard::send(ctx, c),
                 Ok(Command::Resize(w, h)) => state(ctx).display.request(w, h),
                 Ok(Command::GfxAck(id)) => crate::gfx::ack(&state(ctx).gfx_acks, id),
+                Ok(Command::Display(on)) => {
+                    if on == hidden {
+                        hidden = !on;
+                        suppress_output(ctx, hidden);
+                    }
+                }
                 Ok(Command::Layout(l)) => state(ctx).display.request_layout(&l),
                 Ok(Command::Rail(c)) => crate::rail::send(ctx, c),
                 Ok(Command::Disconnect) | Err(TryRecvError::Disconnected) => {
@@ -529,9 +552,13 @@ unsafe fn session_loop(
                 break;
             }
             eprintln!("reconnected");
-            match drop_stale_commands(ctx, rx, &mut locks) {
+            match drop_stale_commands(ctx, rx, &mut locks, &mut hidden) {
                 Some(reason) => return reason,
                 None => state(ctx).handler().reconnected(),
+            }
+            // A new connection starts with display updates on.
+            if hidden {
+                suppress_output(ctx, true);
             }
             continue;
         }
@@ -575,11 +602,12 @@ pub fn logged_off(error_info: u32) -> bool {
 ///
 /// # Safety
 /// `ctx` must be the live context, on the session thread.
-unsafe fn drop_stale_commands(ctx: *mut sys::rdpContext, rx: &Receiver<Command>, locks: &mut u16) -> Option<DisconnectReason> {
+unsafe fn drop_stale_commands(ctx: *mut sys::rdpContext, rx: &Receiver<Command>, locks: &mut u16, hidden: &mut bool) -> Option<DisconnectReason> {
     loop {
         match rx.try_recv() {
             Ok(Command::Input(ev, _)) => *locks = ev.toggle_states().unwrap_or(*locks),
             Ok(Command::Clip(_) | Command::GfxAck(_) | Command::Rail(_)) => {}
+            Ok(Command::Display(on)) => *hidden = !on,
             Ok(Command::Resize(w, h)) => state(ctx).display.request(w, h),
             Ok(Command::Layout(l)) => state(ctx).display.request_layout(&l),
             Ok(Command::Disconnect) | Err(TryRecvError::Disconnected) => {
@@ -588,6 +616,23 @@ unsafe fn drop_stale_commands(ctx: *mut sys::rdpContext, rx: &Receiver<Command>,
             }
             Err(TryRecvError::Empty) => return None,
         }
+    }
+}
+
+/// Send Suppress Output: display updates off (`hidden`), or on again for the whole
+/// desktop. FreeRDP sends nothing when the server doesn't support it or the setting is off.
+///
+/// # Safety
+/// `ctx` must be the live, connected context, on the session thread.
+unsafe fn suppress_output(ctx: *mut sys::rdpContext, hidden: bool) {
+    let update = &*(*ctx).update;
+    let Some(send) = update.SuppressOutput else { return };
+    let s = SettingsRef::from_raw((*ctx).settings);
+    let (w, h) = (s.get_u32(sys::FreeRDP_Settings_Keys_UInt32::FreeRDP_DesktopWidth), s.get_u32(sys::FreeRDP_Settings_Keys_UInt32::FreeRDP_DesktopHeight));
+    // An inclusive rectangle.
+    let area = sys::RECTANGLE_16 { left: 0, top: 0, right: w.saturating_sub(1).min(u16::MAX as u32) as u16, bottom: h.saturating_sub(1).min(u16::MAX as u32) as u16 };
+    if send(ctx, u8::from(!hidden), if hidden { std::ptr::null() } else { &area }) == 0 {
+        eprintln!("suppress output: not sent");
     }
 }
 
@@ -1425,7 +1470,8 @@ mod tests {
         tx.send(Command::Input(InputEvent::SyncLocks { toggle_states: 0x6 }, now)).unwrap();
         tx.send(Command::GfxAck(3)).unwrap();
         let mut locks = 0;
-        assert!(unsafe { drop_stale_commands(std::ptr::null_mut(), &rx, &mut locks) }.is_none());
+        let mut hidden = false;
+        assert!(unsafe { drop_stale_commands(std::ptr::null_mut(), &rx, &mut locks, &mut hidden) }.is_none());
         assert_eq!(locks, 0x6);
         assert!(rx.try_recv().is_err());
     }

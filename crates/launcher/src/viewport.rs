@@ -822,6 +822,11 @@ impl Viewport {
                 self.send(&ToSession::Release { pool: inner.pool.get(), buffer: old });
             }
         }
+        // The session's picture is on screen (a tab not shown isn't drawn: the session
+        // then has the server slow down or stop until it is).
+        if let Some(buffer) = inner.held.get() {
+            self.send(&ToSession::Drawn { pool: inner.pool.get(), buffer });
+        }
         let (w, h) = {
             let s = area.scale_factor().max(1);
             (area.width() * s, area.height() * s)

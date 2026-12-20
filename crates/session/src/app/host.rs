@@ -58,6 +58,9 @@ pub struct Hosted {
     polling: bool,
     /// For `--debug=stats`: what drawing for the tab costs.
     pub(super) perf: HostPerf,
+    /// Since when the pictures sent haven't been drawn ([`ToSession::Drawn`]): the app
+    /// isn't showing the tab. None once it draws one.
+    undrawn_since: Option<Instant>,
 }
 
 /// A picture being read back for the app: into buffer `buffer` of pool `pool`, the
@@ -107,6 +110,22 @@ struct Buf {
 }
 
 impl Hosted {
+    /// Moved to a window of our own.
+    pub(super) fn detached(&self) -> bool {
+        self.detached
+    }
+
+    /// Whether the pictures sent have gone undrawn for `after` or more: the tab isn't
+    /// shown (another tab is, or the app is minimized).
+    pub(super) fn stalled(&self, now: Instant, after: std::time::Duration) -> bool {
+        self.undrawn_since.is_some_and(|t| now.saturating_duration_since(t) >= after)
+    }
+
+    /// Whether a picture sent waits for the app to draw it.
+    pub(super) fn waiting(&self) -> bool {
+        self.undrawn_since.is_some()
+    }
+
     /// The tab's rectangle, the whole buffer.
     fn full(&self) -> Option<Rect> {
         self.size.map(|(w, h)| Rect { x: 0, y: 0, width: w as i32, height: h as i32 })
@@ -262,7 +281,7 @@ impl App {
                 Ok(if app.host_readable() { PostAction::Continue } else { PostAction::Remove })
             })
             .map_err(|e| format!("event loop: {e}"))?;
-        self.hosted = Some(Hosted { chan, size: None, scale: 1.0, pool: 0, bufs: Vec::new(), unsent: Vec::new(), at: (0, 0), held_mods: 0, scaling: Scaling::Resize, cursor: None, detached: own_window, returns: own_window && fullscreen, bye: false, reading: Default::default(), polling: false, perf: HostPerf::default() });
+        self.hosted = Some(Hosted { chan, size: None, scale: 1.0, pool: 0, bufs: Vec::new(), unsent: Vec::new(), at: (0, 0), held_mods: 0, scaling: Scaling::Resize, cursor: None, detached: own_window, returns: own_window && fullscreen, bye: false, reading: Default::default(), polling: false, perf: HostPerf::default(), undrawn_since: None });
         if own_window {
             eprintln!("host: this connection shows in windows of its own");
             return Ok(());
@@ -545,6 +564,16 @@ impl App {
                 }
                 self.host_present();
             }
+            ToSession::Drawn { pool, .. } => {
+                if let Some(h) = self.hosted.as_mut().filter(|h| h.pool == pool) {
+                    h.undrawn_since = None;
+                }
+                // On screen (again): everything run so far is acknowledged.
+                if !self.pending_acks.is_empty() {
+                    self.flush_acks();
+                }
+                self.check_shown();
+            }
             ToSession::SendKeys(hostproto::Keys::CtrlAltDel) => self.send_ctrl_alt_del(),
             ToSession::Disconnect => {
                 if let Some(h) = self.hosted.as_mut() {
@@ -819,14 +848,18 @@ impl App {
     fn host_send_frame(&mut self, i: usize, damage: Vec<Rect>) {
         let Some(h) = self.hosted.as_mut() else { return };
         h.perf.sent += 1;
+        h.undrawn_since.get_or_insert_with(Instant::now);
         let damage = damage.into_iter().map(|r| hostproto::Rect { x: r.x.max(0) as u32, y: r.y.max(0) as u32, width: r.width.max(0) as u32, height: r.height.max(0) as u32 }).collect();
         if let Err(e) = h.chan.send(&ToApp::Frame { pool: h.pool, buffer: i as u8, damage }) {
             eprintln!("host: {e}");
         }
         self.shown_once = true;
-        if !self.pending_acks.is_empty() {
+        // Sent is as good as shown, unless the app has stopped drawing them (the tab
+        // isn't shown): then the timer acknowledges them one at a time (HIDDEN_AFTER).
+        if !self.pending_acks.is_empty() && !self.not_shown(Instant::now()) {
             self.flush_acks();
         }
+        self.check_shown();
     }
 
     /// Finish the read-backs in flight that the GPU is done with, oldest first (`wait`:

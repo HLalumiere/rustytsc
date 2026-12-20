@@ -172,7 +172,7 @@ const TIPS: &[(&str, &str)] = &[
     ("rustytsc small cache", "On: fewer pictures are kept for redrawing (about 64 MB here at most), for computers short of memory; more is sent again.\nOff: up to about 100 MB of pictures are kept, so less is sent again and redrawing is quicker."),
     ("rustytsc thin client", "On: the remote computer is asked to send the simplest pictures, sparing this computer's processor.\nOff: the usual pictures."),
     ("rustytsc frame acknowledge", "How many screen updates the remote computer may send before this computer has shown them.\nLower keeps the picture more up to date on slow computers; 0 means no limit."),
-    ("rustytsc suppress output", "On: while the window is minimized, the remote computer stops sending the picture, saving bandwidth."),
+    ("rustytsc suppress output", "On: while the window is minimized or hidden, or its tab isn't shown, the remote computer stops sending the picture, saving bandwidth."),
     // Diagnostics.
     ("rustytsc debug", "Extra detail written to the session's log, for reporting problems: clip, audio, stats, window, frames, rail, host or cursor, separated by commas.\nLeave empty for normal logging."),
     ("rustytsc log level", "FreeRDP's default: warnings and errors.\nTrace: everything, very large logs."),

@@ -102,6 +102,38 @@ const MAX_BUFFERS: usize = 4;
 /// Longest a shown graphics frame waits for a swap before it is acknowledged anyway.
 const ACK_AFTER: Duration = Duration::from_millis(50);
 
+/// The picture isn't on screen once no window has drawn for this long (minimized,
+/// hidden, on another workspace) or the app has held a tab's every buffer for it (a tab
+/// not shown). Frames are then acknowledged one at a time, every [`ACK_HIDDEN_EVERY`]:
+/// a server that waits for acknowledgements (Windows does) slows down to that pace
+/// instead of drawing at full rate for no one, and nothing piles up to catch up on: the
+/// frames still run as they come, and the first window or tab to draw again has the
+/// rest acknowledged at once.
+const HIDDEN_AFTER: Duration = Duration::from_millis(500);
+/// How often a frame is acknowledged while the picture isn't on screen.
+const ACK_HIDDEN_EVERY: Duration = Duration::from_millis(500);
+/// Frames left unacknowledged at most while the picture isn't on screen: a server that
+/// doesn't wait for acknowledgements has the rest acknowledged at once.
+const ACK_HIDDEN_MAX: usize = 8;
+
+/// Whether a window has stopped drawing: it waits for a frame callback the compositor
+/// hasn't sent for [`HIDDEN_AFTER`] since it last drew.
+fn stopped_drawing(frame_pending: bool, drawn_at: Option<Instant>, now: Instant) -> bool {
+    frame_pending && drawn_at.is_some_and(|t| now.saturating_duration_since(t) >= HIDDEN_AFTER)
+}
+
+/// How many of `pending` frames to acknowledge on a turn while the picture isn't on
+/// screen: one, and any past [`ACK_HIDDEN_MAX`].
+fn hidden_acks(pending: usize) -> usize {
+    pending.min(1).max(pending.saturating_sub(ACK_HIDDEN_MAX))
+}
+
+/// When the next frame may be acknowledged while the picture isn't on screen: one
+/// [`ACK_HIDDEN_EVERY`] after the last (now, if none).
+fn next_hidden_ack(last: Option<Instant>, now: Instant) -> Duration {
+    last.map_or(Duration::ZERO, |t| (t + ACK_HIDDEN_EVERY).saturating_duration_since(now))
+}
+
 /// One shm buffer and the regions it is missing compared to the shared desktop.
 struct Buf {
     buffer: Buffer,
@@ -278,6 +310,13 @@ pub struct App {
     signed_in_said: bool,
     /// Fallback for [`pending_acks`](Self::pending_acks) when no window draws.
     ack_timer: Option<smithay_client_toolkit::reexports::calloop::RegistrationToken>,
+    /// The picture isn't on screen: the last frame acknowledged one at a time
+    /// ([`HIDDEN_AFTER`]), None once a window or tab draws again.
+    hidden_ack: Option<Instant>,
+    /// The server was told the picture isn't on screen (Suppress Output).
+    output_hidden: bool,
+    /// Checks again once a window or tab could have stopped drawing ([`HIDDEN_AFTER`]).
+    shown_timer: Option<smithay_client_toolkit::reexports::calloop::RegistrationToken>,
     /// Shown in a tab of the rustytsc app (`--host-fd`) instead of a window of our own.
     hosted: Option<host::Hosted>,
 }
@@ -391,6 +430,9 @@ impl App {
             pending_acks: Vec::new(),
             picture: PictureDelay::default(),
             ack_timer: None,
+            hidden_ack: None,
+            output_hidden: false,
+            shown_timer: None,
             test: testpanel::TestPanel::default(),
             reconnecting: None,
             notice: None,
@@ -645,6 +687,46 @@ impl App {
             self.present_extra(i, qh);
         }
         self.ack_drawn();
+        self.check_shown();
+    }
+
+    /// Tell the server when the picture stops or starts again reaching the screen
+    /// ([`HIDDEN_AFTER`]): with Suppress Output, it stops sending display updates (or the
+    /// slow acknowledgements slow it down, if it doesn't support that or the setting is
+    /// off). Keeps a timer going while a window or tab waits to draw, to notice the
+    /// wait outlasting [`HIDDEN_AFTER`].
+    pub(super) fn check_shown(&mut self) {
+        let now = Instant::now();
+        let hidden = self.not_shown(now);
+        if hidden != self.output_hidden {
+            self.output_hidden = hidden;
+            if crate::flags::debug("frames") {
+                eprintln!("frames: {}", if hidden { "not on screen: display updates suppressed" } else { "on screen: display updates allowed" });
+            }
+            if let Some(s) = &self.session {
+                s.show_output(!hidden);
+            }
+        }
+        if hidden || self.shown_timer.is_some() || !self.waiting_to_draw() {
+            return;
+        }
+        self.shown_timer = self
+            .loop_handle
+            .insert_source(Timer::from_duration(HIDDEN_AFTER), |_, _, app: &mut App| {
+                app.shown_timer = None;
+                app.check_shown();
+                TimeoutAction::Drop
+            })
+            .ok();
+    }
+
+    /// Whether a window waits for a frame callback, or a tab for the app to draw what
+    /// it was sent: either may turn out not to be on screen.
+    fn waiting_to_draw(&self) -> bool {
+        if let Some(h) = self.hosted.as_ref().filter(|h| !h.detached()) {
+            return h.waiting();
+        }
+        self.win.iter().chain(self.extras.iter()).any(|w| w.frame_pending)
     }
 
     /// Acknowledge the frames run once every window has drawn what they changed of its
@@ -659,9 +741,72 @@ impl App {
         };
         let now = Instant::now();
         let owed = self.win.iter().chain(self.extras.iter()).any(|w| owes_draw(w.frame_pending, w.drawn_at, &w.damage, w.view.unwrap_or(full), now));
-        if !owed {
+        // Not on screen: the timer acknowledges them one at a time (see HIDDEN_AFTER).
+        if !owed && !self.not_shown(now) {
             self.flush_acks();
         }
+    }
+
+    /// Whether the picture has stopped reaching the screen ([`HIDDEN_AFTER`]): every
+    /// window of ours has stopped drawing, or the app holds every buffer of the tab.
+    /// RemoteApp windows, and a session with no window yet, are taken as shown.
+    fn not_shown(&self, now: Instant) -> bool {
+        if self.rail.is_some() {
+            return false;
+        }
+        if let Some(h) = self.hosted.as_ref().filter(|h| !h.detached()) {
+            return h.stalled(now, HIDDEN_AFTER);
+        }
+        let mut wins = self.win.iter().chain(self.extras.iter()).peekable();
+        wins.peek().is_some() && wins.all(|w| stopped_drawing(w.frame_pending, w.drawn_at, now))
+    }
+
+    /// The fallback timer for frames no window drew: acknowledge them all, or while the
+    /// picture isn't on screen one at a time ([`HIDDEN_AFTER`]), coming back for the
+    /// rest.
+    fn ack_late(&mut self) {
+        self.ack_timer = None;
+        let now = Instant::now();
+        if self.pending_acks.is_empty() {
+            return;
+        }
+        if !self.not_shown(now) {
+            self.flush_acks();
+            return;
+        }
+        let wait = next_hidden_ack(self.hidden_ack, now);
+        if wait.is_zero() {
+            if self.hidden_ack.is_none() && crate::flags::debug("frames") {
+                eprintln!("frames: not on screen: acknowledging one every {} ms", ACK_HIDDEN_EVERY.as_millis());
+            }
+            self.hidden_ack = Some(now);
+            let n = hidden_acks(self.pending_acks.len());
+            if let Some(s) = &self.session {
+                for id in self.pending_acks.drain(..n) {
+                    s.ack_gfx_frame(id);
+                }
+            } else {
+                self.pending_acks.clear();
+            }
+        }
+        self.arm_ack_timer();
+    }
+
+    /// Start the fallback timer for the frames not yet acknowledged, if it isn't going:
+    /// [`ACK_AFTER`], or while the picture isn't on screen until the next frame's turn.
+    fn arm_ack_timer(&mut self) {
+        if self.pending_acks.is_empty() || self.ack_timer.is_some() {
+            return;
+        }
+        let now = Instant::now();
+        let wait = if self.not_shown(now) { next_hidden_ack(self.hidden_ack, now) } else { ACK_AFTER };
+        self.ack_timer = self
+            .loop_handle
+            .insert_source(Timer::from_duration(wait), |_, _, app: &mut App| {
+                app.ack_late();
+                TimeoutAction::Drop
+            })
+            .ok();
     }
 
     /// Keep the last picture on screen while the server redraws everything (after a
@@ -752,23 +897,18 @@ impl App {
             Err(e) => self.lose_gpu(&format!("graphics pipeline: {e}")),
         }
         // Normally the frame is acknowledged once every window has drawn it; a hidden or
-        // minimized window may not draw, so don't let the server wait longer than this.
-        if !self.pending_acks.is_empty() && self.ack_timer.is_none() {
-            self.ack_timer = self
-                .loop_handle
-                .insert_source(Timer::from_duration(ACK_AFTER), |_, _, app: &mut App| {
-                    app.ack_timer = None;
-                    app.flush_acks();
-                    TimeoutAction::Drop
-                })
-                .ok();
-        }
+        // minimized window may not draw, so don't let the server wait longer than this
+        // (or, the picture not on screen, have it slow down: see HIDDEN_AFTER).
+        self.arm_ack_timer();
     }
 
     /// Acknowledge the frames shown since the last call (they are on screen now).
     fn flush_acks(&mut self) {
         if let Some(t) = self.ack_timer.take() {
             self.loop_handle.remove(t);
+        }
+        if self.hidden_ack.take().is_some() && crate::flags::debug("frames") {
+            eprintln!("frames: on screen again: {} frame(s) acknowledged at once", self.pending_acks.len());
         }
         if let Some(s) = &self.session {
             for id in self.pending_acks.drain(..) {
@@ -1920,6 +2060,35 @@ mod tests {
         // One whose frame callback is late (hidden) doesn't hold the frames back.
         assert!(owes_draw(true, Some(at), &[r(150, 10)], right, at + ACK_AFTER / 2));
         assert!(!owes_draw(true, Some(at), &[r(150, 10)], right, at + ACK_AFTER));
+    }
+
+    #[test]
+    fn a_window_stops_drawing_once_its_frame_callback_is_long_late() {
+        use super::{stopped_drawing, ACK_AFTER, HIDDEN_AFTER};
+        let at = std::time::Instant::now();
+        // Late enough to stop holding frames back is not yet "not on screen".
+        assert!(!stopped_drawing(true, Some(at), at + ACK_AFTER));
+        assert!(!stopped_drawing(true, Some(at), at + HIDDEN_AFTER / 2));
+        assert!(stopped_drawing(true, Some(at), at + HIDDEN_AFTER));
+        // Not waiting for a callback (drawn, or nothing to draw) is on screen.
+        assert!(!stopped_drawing(false, Some(at), at + HIDDEN_AFTER * 4));
+        assert!(!stopped_drawing(true, None, at + HIDDEN_AFTER * 4));
+    }
+
+    #[test]
+    fn frames_not_on_screen_are_acknowledged_one_at_a_time() {
+        use super::{hidden_acks, next_hidden_ack, ACK_HIDDEN_EVERY, ACK_HIDDEN_MAX};
+        use std::time::Duration;
+        assert_eq!(hidden_acks(0), 0);
+        assert_eq!(hidden_acks(1), 1);
+        assert_eq!(hidden_acks(ACK_HIDDEN_MAX), 1);
+        // A server that doesn't wait for them has the rest acknowledged at once.
+        assert_eq!(hidden_acks(ACK_HIDDEN_MAX + 5), 5);
+        let at = std::time::Instant::now();
+        assert_eq!(next_hidden_ack(None, at), Duration::ZERO);
+        assert_eq!(next_hidden_ack(Some(at), at), ACK_HIDDEN_EVERY);
+        assert_eq!(next_hidden_ack(Some(at), at + ACK_HIDDEN_EVERY / 5), ACK_HIDDEN_EVERY * 4 / 5);
+        assert_eq!(next_hidden_ack(Some(at), at + ACK_HIDDEN_EVERY * 2), Duration::ZERO);
     }
 
     #[test]
