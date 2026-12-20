@@ -162,7 +162,7 @@ impl App {
             }
             // A selected monitor went away: use the ones there are.
             eprintln!("monitors changed: {e}; using all monitors");
-            build_plan(outs, h.span, &[])
+            build_plan(outs.clone(), h.span, &[])
         });
         let mut plan = match plan {
             Ok(p) => p,
@@ -175,8 +175,21 @@ impl App {
         let fitted = self.host_size().filter(|_| self.shown_by_app() && self.host_resizes() && !plan.is_span()).map(super::resize::even);
         if let Some((w, h)) = fitted {
             let id = self.shown_monitor.filter(|id| plan.output(*id).is_some()).unwrap_or(plan.primary);
-            if let Some(l) = plan.layout.resized(id, w as i32, h as i32) {
-                plan.layout = l;
+            match plan.layout.resized(id, w as i32, h as i32) {
+                Some(l) => plan.layout = l,
+                None => {
+                    // Moving the others along would make them overlap: lay the same
+                    // monitors out again, that one at the view's size.
+                    let selected: Vec<u32> = plan.layout.outputs.iter().map(|p| p.output_id).collect();
+                    let mut outs = outs;
+                    for o in outs.iter_mut().filter(|o| o.info.id == id) {
+                        (o.info.pixel_width, o.info.pixel_height) = (w as i32, h as i32);
+                    }
+                    match build_plan(outs, false, &selected) {
+                        Ok(p) => plan.layout = p.layout,
+                        Err(e) => eprintln!("monitor layout: {e}; monitors keep their own sizes"),
+                    }
+                }
             }
         }
         let Some(old) = &self.plan else { return };
@@ -307,12 +320,13 @@ impl App {
         win.damage = vec![r];
         win.window.commit();
         self.present_extra(i, qh);
+        self.ack_drawn();
     }
 
     /// Draw extra window `i`'s damage through its own GPU renderer. A window whose
     /// renderer can't be set up stays black (and says so once).
     pub(super) fn present_extra(&mut self, i: usize, qh: &QueueHandle<Self>) {
-        let Self { extras, shared, gpu, .. } = self;
+        let Self { extras, shared, gpu, compositor, .. } = self;
         let Some(g) = gpu.as_mut() else { return };
         let Some(win) = extras.get_mut(i) else { return };
         if !win.configured || win.frame_pending || win.size.0 == 0 || win.size.1 == 0 {
@@ -338,15 +352,21 @@ impl App {
         }
         let Some(t) = win.gl.as_mut() else { return };
         let damage = std::mem::take(&mut win.damage);
-        if damage.is_empty() && t.output_size() == out {
-            return;
-        }
         let full = Rect { x: 0, y: 0, width: desk.width as i32, height: desk.height as i32 };
         drop(desk);
+        // Only what changed on its own monitor redraws it.
+        let view = win.view.unwrap_or(full);
+        if !crate::desktop::touches(&damage, view) && t.output_size() == out {
+            return;
+        }
         let surface = win.window.wl_surface();
+        super::mark_opaque(compositor, surface, t, Some(win.size));
         surface.frame(qh, surface.clone());
-        match g.draw(t, win.view.unwrap_or(full), out) {
-            Ok(()) => win.frame_pending = true,
+        match g.draw(t, view, out) {
+            Ok(()) => {
+                win.frame_pending = true;
+                win.drawn_at = Some(std::time::Instant::now());
+            }
             Err(e) => eprintln!("monitor window: {e}"),
         }
     }

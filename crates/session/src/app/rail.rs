@@ -18,7 +18,7 @@ use smithay_client_toolkit::seat::pointer::{CursorIcon, PointerEvent, PointerEve
 use smithay_client_toolkit::shell::xdg::window::{Window, WindowConfigure, WindowDecorations};
 use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shm::slot::SlotPool;
-use wayland_client::protocol::{wl_shm, wl_subsurface::WlSubsurface, wl_surface::WlSurface};
+use wayland_client::protocol::{wl_output::WlOutput, wl_shm, wl_subsurface::WlSubsurface, wl_surface::WlSurface};
 use wayland_client::QueueHandle;
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 
@@ -61,6 +61,8 @@ pub(crate) struct Remote {
     drawn_size: Option<(u32, u32)>,
     /// Its icons from the server: small, then big.
     icons: [Option<freerdp::RailIcon>; 2],
+    /// Windows cloaked it: hidden, whatever its show state.
+    cloaked: bool,
 }
 
 impl Remote {
@@ -86,11 +88,11 @@ impl Remote {
         }
     }
 
-    /// Whether it should be on screen: shown, of some size, not a child control.
-    /// (A minimized toplevel stays: its Wayland window is minimized, keeping its
-    /// taskbar entry.)
+    /// Whether it should be on screen: shown, not cloaked, of some size, not a child
+    /// control. (A minimized toplevel stays: its Wayland window is minimized, keeping
+    /// its taskbar entry.)
     fn visible(&self, screen: (u32, u32)) -> bool {
-        self.show != SW_HIDE && (self.show != SW_MINIMIZE || !self.is_popup()) && self.size.0 > 0 && self.size.1 > 0 && self.style & WS_CHILD == 0 && !self.is_overlay(screen)
+        self.show != SW_HIDE && !self.cloaked && (self.show != SW_MINIMIZE || !self.is_popup()) && self.size.0 > 0 && self.size.1 > 0 && self.style & WS_CHILD == 0 && !self.is_overlay(screen)
     }
 
     /// A see-through layer as wide or as tall as a whole screen (`screen`: the smallest
@@ -141,6 +143,32 @@ fn work_area_for(monitors: &[Edges], offset: (i32, i32), remote_size: (u32, u32)
     let right = (m.0 + size.0 as i32).min(m.2);
     let bottom = (m.1 + size.1 as i32).min(m.3);
     (right > m.0 && bottom > m.1).then_some((m, (m.0, m.1, right, bottom)))
+}
+
+/// Whether a work area learnt on a local screen whose remote monitor is `on` goes to
+/// remote `monitor`. When the remote desktop covers the local screens (`covers`), only
+/// to that screen's own monitor: another screen's bars aren't its.
+fn takes_work_area(covers: bool, on: Option<Edges>, monitor: Edges) -> bool {
+    !covers || on == Some(monitor)
+}
+
+/// A window's surface entered (`entered`) or left screen `output`: update the screens it
+/// is on (`outputs`) and its screen (`screen`), the one it was last on alone. A window
+/// enters a screen as soon as a pixel touches it, and compositors maximize on the one it
+/// mostly covers, so while it straddles two its screen stays; off every screen too.
+/// True if its screen changed.
+fn on_screens<T: PartialEq + Clone>(outputs: &mut Vec<T>, screen: &mut Option<T>, output: &T, entered: bool) -> bool {
+    outputs.retain(|o| o != output);
+    if entered {
+        outputs.push(output.clone());
+    }
+    match outputs.as_slice() {
+        [only] if screen.as_ref() != Some(only) => {
+            *screen = Some(only.clone());
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Whether a show change takes the window out of maximized. Minimizing doesn't: the
@@ -227,8 +255,14 @@ pub(crate) struct Local {
     opened_at: std::time::Instant,
     /// The buffers of the icons given to its Wayland window (`icons::ToplevelIcons`).
     icon_buffers: Vec<smithay_client_toolkit::shm::slot::Buffer>,
-    /// Maximized as the compositor last said.
+    /// Maximized as the compositor last said, and at what size (remote pixels), if it
+    /// gave one.
     maximized: bool,
+    maximized_size: Option<(u32, u32)>,
+    /// Toplevels: the local screens it is on, and the one it was last on alone (see
+    /// `on_screens`).
+    outputs: Vec<WlOutput>,
+    screen: Option<WlOutput>,
 }
 
 /// A local resize in progress.
@@ -495,16 +529,29 @@ struct Held {
 }
 
 impl Rail {
-    /// Where every remote window is placed, and the area (left, top, right, bottom) it
-    /// may grow into: the largest monitor's top-left corner, and that monitor with the
-    /// neighbours lined up with it right and below. Local positions don't follow remote
-    /// ones, so they can be chosen: from a corner, any local resize is a remote resize of
-    /// the right and bottom edges, with the whole screen to grow into.
-    fn place(&self, desk: (u32, u32)) -> ((i32, i32), (i32, i32, i32, i32)) {
+    /// Where a remote window is placed, and the area (left, top, right, bottom) it may
+    /// grow into: the top-left corner of the remote monitor `on` (that of the local screen
+    /// its window is on), else of the largest, and that monitor with the neighbours lined
+    /// up with it right and below. Local positions don't follow remote ones, so they can
+    /// be chosen: from a corner, any local resize is a remote resize of the right and
+    /// bottom edges, with the whole screen to grow into. On its own screen's monitor, a
+    /// maximized window takes that screen's work area.
+    ///
+    /// A window (at `offset`, of `size`) too big for that monitor's area stays at the
+    /// corner of the monitor it is on if it fits there: moved, it would be cut to the
+    /// smaller area and never grow back (Windows doesn't resize a window moved to a
+    /// smaller monitor either). Only when it fits neither is it cut, as when it opens.
+    fn place(&self, desk: (u32, u32), on: Option<Edges>, offset: (i32, i32), size: (u32, u32)) -> ((i32, i32), (i32, i32, i32, i32)) {
         let monitors = if self.monitors.is_empty() { vec![(0, 0, desk.0 as i32, desk.1 as i32)] } else { self.monitors.clone() };
         let big = monitors.iter().max_by_key(|m| i64::from(m.2 - m.0) * i64::from(m.3 - m.1)).copied().unwrap_or((0, 0, 1, 1));
-        let at = (big.0, big.1);
-        (at, resize_area(&monitors, 8, (at.0, at.1, at.0 + 1, at.1 + 1)))
+        let corner = |m: &Edges| ((m.0, m.1), resize_area(&monitors, 8, (m.0, m.1, m.0 + 1, m.1 + 1)));
+        let fits = |(at, area): &((i32, i32), Edges)| i64::from(at.0) + i64::from(size.0) <= i64::from(area.2) && i64::from(at.1) + i64::from(size.1) <= i64::from(area.3);
+        let wanted = corner(&on.filter(|m| monitors.contains(m)).unwrap_or(big));
+        if fits(&wanted) {
+            return wanted;
+        }
+        let current = monitors.iter().find(|m| (m.0..m.2).contains(&offset.0) && (m.1..m.3).contains(&offset.1));
+        current.map(corner).filter(fits).unwrap_or(wanted)
     }
 
     /// Remote pixels per local logical pixel (see `scale`).
@@ -682,6 +729,17 @@ impl App {
                 }
             }
             RailEvent::MoveSize { id, start: true, kind, x, y } => self.rail_local_move(id, kind, (x, y)),
+            RailEvent::Cloak { id, cloaked } => {
+                if crate::flags::debug("rail") {
+                    rail_log!("window {id} {}", if cloaked { "cloaked" } else { "uncloaked" });
+                }
+                // It may come before the window does.
+                let r = rail.windows.entry(id).or_default();
+                if r.cloaked != cloaked {
+                    r.cloaked = cloaked;
+                    self.rail_sync(id, qh);
+                }
+            }
             RailEvent::Icon { id, big, icon } => {
                 if crate::flags::debug("rail") {
                     rail_log!("window {id}: {} icon {icon:?}", if big { "big" } else { "small" });
@@ -767,7 +825,8 @@ impl App {
     fn rail_start_resize(&mut self, id: u32, kind: u16) -> bool {
         let Some(edge) = resize_edge(kind) else { return false };
         let desk = { let d = self.shared.desktop(); (d.width, d.height) };
-        let Some((_, area)) = self.rail.as_ref().map(|r| r.place(desk)) else { return false };
+        let on = self.rail_monitor(id);
+        let Some((_, area)) = self.rail.as_ref().and_then(|rail| rail.windows.get(&id).map(|r| rail.place(desk, on, r.offset, r.size))) else { return false };
         let scale = self.rail.as_ref().map_or(1.0, Rail::scale);
         let seat = self.seat_state.seats().next();
         let serial = self.last_serial;
@@ -815,6 +874,8 @@ impl App {
                     self.rail_cancel_resize(h.id);
                 }
                 self.rail_end_held();
+                // Moved onto another screen: to that one's monitor now.
+                self.rail_place(h.id);
             } else if matches!(e.kind, PointerEventKind::Motion { .. }) {
                 return true;
             }
@@ -888,13 +949,15 @@ impl App {
     fn rail_place(&mut self, id: u32) {
         const MAX_TRIES: u8 = 3;
         let desk = { let d = self.shared.desktop(); (d.width, d.height) };
+        let on = self.rail_monitor(id);
         let Some(rail) = self.rail.as_mut() else { return };
         if rail.held.is_some_and(|h| h.id == id) {
             return;
         }
-        let (at, area) = rail.place(desk);
+        let Some((offset, size)) = rail.windows.get(&id).map(|r| (r.offset, r.size)) else { return };
+        let (at, area) = rail.place(desk, on, offset, size);
         let Some(r) = rail.windows.get_mut(&id) else { return };
-        let (size, margins) = (r.size, r.margins);
+        let margins = r.margins;
         let at_place = r.offset == at && i64::from(r.offset.0) + i64::from(size.0) <= i64::from(area.2) && i64::from(r.offset.1) + i64::from(size.1) <= i64::from(area.3);
         let Some(l @ Local { role: Role::Toplevel(_), .. }) = r.local.as_mut() else { return };
         if at_place {
@@ -1076,7 +1139,7 @@ impl App {
                         });
                     }
                     let opened_in = frames_run;
-                    entry.local = Some(Local { gl: None, viewport, role, size, configured, frame_pending: false, dirty: true, resize: None, anchor: (false, false), awaiting_size: false, sent: None, sent_at: None, sent_size: None, show: 0, place_tries: 0, shown: (0, 0), unmaximizing: false, maximizing: false, maximized: false, mapped: false, crop: (0, 0, 0, 0), shown_crop: (0, 0, 0, 0), placed, opened_in, opened_at: std::time::Instant::now(), icon_buffers });
+                    entry.local = Some(Local { gl: None, viewport, role, size, configured, frame_pending: false, dirty: true, resize: None, anchor: (false, false), awaiting_size: false, sent: None, sent_at: None, sent_size: None, show: 0, place_tries: 0, shown: (0, 0), unmaximizing: false, maximizing: false, maximized: false, maximized_size: None, mapped: false, crop: (0, 0, 0, 0), shown_crop: (0, 0, 0, 0), placed, opened_in, opened_at: std::time::Instant::now(), icon_buffers, outputs: Vec::new(), screen: None });
                     rail.shown_once = true;
                 }
                 Some(l) => {
@@ -1144,22 +1207,27 @@ impl App {
         self.rail_present(qh);
     }
 
-    /// Mark the windows shown by these surfaces' remote windows as changed (after a
-    /// graphics frame), then draw.
+    /// After a graphics frame: mark the windows whose pictures it changed, then draw.
     pub(super) fn rail_frame_drawn(&mut self, qh: &QueueHandle<Self>) {
-        if let Some(rail) = self.rail.as_mut() {
-            for r in rail.windows.values_mut() {
+        let mut waiting = false;
+        if let (Some(rail), Some(g)) = (self.rail.as_mut(), self.gpu.as_ref()) {
+            for (id, r) in rail.windows.iter_mut() {
                 if let Some(l) = r.local.as_mut() {
-                    l.dirty = true;
+                    l.dirty |= g.window_changed(u64::from(*id));
+                    waiting |= l.dirty;
                 }
             }
+        }
+        // No window has a new picture to show: no swap to acknowledge the frames with.
+        if !waiting && !self.pending_acks.is_empty() {
+            self.flush_acks();
         }
         self.rail_present(qh);
     }
 
     /// Draw every shown window that changed and isn't waiting for a frame callback.
     pub(super) fn rail_present(&mut self, qh: &QueueHandle<Self>) {
-        let Self { rail, gpu, user, host, .. } = self;
+        let Self { rail, gpu, user, host, compositor, .. } = self;
         let (Some(rail), Some(g)) = (rail.as_mut(), gpu.as_mut()) else { return };
         let scale = rail.scale();
         // Title-bar label of who is signed in where, as on the connection bar.
@@ -1269,6 +1337,10 @@ impl App {
             }
             let surface = l.surface().clone();
             let Some(t) = l.gl.as_mut() else { continue };
+            // A toplevel without alpha draws opaque all over (menus are keyed: not).
+            let opaque = matches!(l.role, Role::Toplevel(_)) && (blank || !g.window_alpha(u64::from(*id)));
+            let logical = if l.viewport.is_some() { to_local(out, scale) } else { out };
+            super::mark_opaque(compositor, &surface, t, opaque.then_some(logical));
             surface.frame(qh, surface.clone());
             // While the compositor resizes it, and until the server has the new size, the
             // remote picture is shown unscaled against the edges not dragged.
@@ -1446,29 +1518,19 @@ impl App {
             restore_remote = true;
         }
         // Maximized, the compositor's size; the remote picture shows from the corner.
-        // That is the screen less the desktop's bars (GNOME's top bar and dock): Windows,
-        // which maximized to the whole screen, hears it as the monitor's work area.
-        let mut work_area = None;
+        if !l.maximized {
+            l.maximized_size = None;
+        }
         if let (SW_MAXIMIZE, (Some(w), Some(h))) = (l.show, c.new_size) {
             let size = to_remote((w.get(), h.get()), scale);
             if size != l.size {
                 l.size = size;
             }
             if l.maximized {
-                work_area = Some((r.offset, r.size, size));
+                l.maximized_size = Some(size);
             }
         }
-        if let Some((offset, remote_size, size)) = work_area {
-            let desk = { let d = self.shared.desktop(); (d.width, d.height) };
-            if let Some(rail) = self.rail.as_mut() {
-                let monitors = if rail.monitors.is_empty() { vec![(0, 0, desk.0 as i32, desk.1 as i32)] } else { rail.monitors.clone() };
-                if let Some((monitor, area)) = work_area_for(&monitors, offset, remote_size, size) {
-                    if rail.work_areas.insert(monitor, area) != Some(area) {
-                        self.rail_send(RailCommand::WorkArea { left: area.0 as i16, top: area.1 as i16, right: area.2 as i16, bottom: area.3 as i16 });
-                    }
-                }
-            }
-        }
+        self.rail_learn_work_area(id);
         let Some(r) = self.rail.as_mut().and_then(|rail| rail.windows.get_mut(&id)) else { return true };
         let Some(l) = r.local.as_mut() else { return true };
         if let Some(rs) = l.resize.as_mut() {
@@ -1519,6 +1581,66 @@ impl App {
             self.rail_present(qh);
         }
         true
+    }
+
+    /// Toplevel `id` is maximized: its size is the screen less the desktop's bars
+    /// (GNOME's top bar and dock). Windows, which maximized it to the whole monitor,
+    /// hears that as the monitor's work area, and maximizes windows there to it.
+    fn rail_learn_work_area(&mut self, id: u32) {
+        let desk = { let d = self.shared.desktop(); (d.width, d.height) };
+        let on = self.rail_monitor(id);
+        let Some(rail) = self.rail.as_mut() else { return };
+        let Some(r) = rail.windows.get(&id) else { return };
+        let Some(Local { role: Role::Toplevel(_), show: SW_MAXIMIZE, maximized_size: Some(size), outputs, .. }) = r.local.as_ref() else { return };
+        // Across two screens, which one it was maximized on shows once it is on that one
+        // alone (`rail_surface_output`).
+        if rail.layout.is_some() && outputs.len() != 1 {
+            return;
+        }
+        let monitors = if rail.monitors.is_empty() { vec![(0, 0, desk.0 as i32, desk.1 as i32)] } else { rail.monitors.clone() };
+        let Some((monitor, area)) = work_area_for(&monitors, r.offset, r.size, *size) else { return };
+        // Maximized on another screen than its remote monitor's (moved there maximized):
+        // that screen's area isn't this monitor's.
+        if !takes_work_area(rail.layout.is_some(), on, monitor) {
+            if crate::flags::debug("rail") {
+                rail_log!("window {id}: maximized on another screen than its monitor {monitor:?}; work area not taken");
+            }
+            return;
+        }
+        if rail.work_areas.insert(monitor, area) != Some(area) {
+            self.rail_send(RailCommand::WorkArea { left: area.0 as i16, top: area.1 as i16, right: area.2 as i16, bottom: area.3 as i16 });
+        }
+    }
+
+    /// The remote monitor (left, top, right, bottom) of the local screen toplevel `id`
+    /// is on, when the remote desktop covers the local screens and that screen is at
+    /// the windows' scale (Windows draws them all at one DPI, `Rail::scale`); `None`
+    /// otherwise, or before it is on one.
+    fn rail_monitor(&self, id: u32) -> Option<Edges> {
+        let rail = self.rail.as_ref()?;
+        let (layout, _) = rail.layout.as_ref()?;
+        let output = rail.windows.get(&id)?.local.as_ref()?.screen.as_ref()?;
+        let oid = self.outputs().into_iter().find(|o| &o.wl == output)?.info.id;
+        let m = layout.monitors.iter().find(|m| m.output_id == oid)?;
+        (f64::from(m.desktop_scale_factor) / 100.0 == rail.scale()).then_some((m.left, m.top, m.right, m.bottom))
+    }
+
+    /// A RemoteApp toplevel's `surface` entered (`entered`) or left local screen
+    /// `output`. On another screen (`on_screens`), its remote window goes to that
+    /// screen's monitor (`Rail::place`); on one screen alone, a maximized one learns that
+    /// screen's work area.
+    pub(super) fn rail_surface_output(&mut self, surface: &WlSurface, output: &WlOutput, entered: bool) {
+        let Some(rail) = self.rail.as_mut() else { return };
+        let found = rail.windows.iter_mut().find_map(|(k, r)| r.local.as_mut().filter(|l| matches!(l.role, Role::Toplevel(_)) && l.surface() == surface).map(|l| (*k, l)));
+        let Some((id, l)) = found else { return };
+        if on_screens(&mut l.outputs, &mut l.screen, output, entered) {
+            l.place_tries = 0;
+            if crate::flags::debug("rail") {
+                rail_log!("window {id} moved to another screen, of monitor {:?}", self.rail_monitor(id));
+            }
+            self.rail_place(id);
+        }
+        self.rail_learn_work_area(id);
     }
 
     /// Send window `id`'s local size to the server: from where it is, right and bottom
@@ -1732,6 +1854,17 @@ mod tests {
     }
 
     #[test]
+    fn cloaked_windows_are_hidden() {
+        let mut r = Remote { show: 5, size: (800, 600), style: WS_CAPTION, ..Default::default() };
+        assert!(r.visible((1920, 1080)));
+        r.cloaked = true;
+        assert!(!r.visible((1920, 1080)));
+        r.cloaked = false;
+        r.show = SW_MINIMIZE;
+        assert!(r.visible((1920, 1080)), "a minimized toplevel stays");
+    }
+
+    #[test]
     fn minimizing_keeps_maximized() {
         assert!(!leaves_maximized(SW_MAXIMIZE, SW_MINIMIZE));
         assert!(!leaves_maximized(SW_MINIMIZE, SW_MAXIMIZE));
@@ -1762,6 +1895,64 @@ mod tests {
         // Larger than the screen area: cut to it.
         assert_eq!(placed((0, 0), None, (3000, 900), (0, 0, 2560, 1440)), (0, 0, 2560, 900));
         assert!(resize_edge(9).is_none());
+    }
+
+    #[test]
+    fn windows_go_to_their_screens_monitor() {
+        // A 2560x1440 primary and a 1920x1080 on its left.
+        let rail = Rail { monitors: vec![(-1920, 0, 0, 1080), (0, 0, 2560, 1440)], ..Default::default() };
+        let small = ((0, 0), (800, 600));
+        // Not on a screen yet (or at another scale): the largest monitor.
+        assert_eq!(rail.place((4480, 1440), None, small.0, small.1), ((0, 0), (0, 0, 2560, 1440)));
+        // On the left screen: its corner, growing right across the taller primary.
+        assert_eq!(rail.place((4480, 1440), Some((-1920, 0, 0, 1080)), small.0, small.1), ((-1920, 0), (-1920, 0, 2560, 1080)));
+        // A monitor gone since: the largest again.
+        assert_eq!(rail.place((4480, 1440), Some((5000, 0, 6000, 1000)), small.0, small.1).0, (0, 0));
+        // One work area per monitor, from its own screen.
+        let (left, primary) = (rail.monitors[0], rail.monitors[1]);
+        assert!(takes_work_area(true, Some(left), left));
+        assert!(!takes_work_area(true, Some(primary), left));
+        assert!(!takes_work_area(true, None, left));
+        // A remote desktop of its own size: from whichever screen.
+        assert!(takes_work_area(false, None, primary));
+    }
+
+    #[test]
+    fn windows_too_big_for_their_screens_monitor_stay() {
+        // A 2560x1440 primary and a 1920x1080 on its right.
+        let rail = Rail { monitors: vec![(0, 0, 2560, 1440), (2560, 0, 4480, 1080)], ..Default::default() };
+        let right = Some(rail.monitors[1]);
+        // A window that fits from the right monitor's corner goes there.
+        assert_eq!(rail.place((4480, 1440), right, (0, 0), (1800, 1000)).0, (2560, 0));
+        // One too big for it stays on the primary, uncut.
+        assert_eq!(rail.place((4480, 1440), right, (0, 0), (2400, 1300)), ((0, 0), (0, 0, 2560, 1440)));
+        // Too big for both: to its screen's monitor, cut there, as when it opens.
+        assert_eq!(rail.place((4480, 1440), right, (0, 0), (3000, 1500)).0, (2560, 0));
+        // Off every monitor and too big: likewise.
+        assert_eq!(rail.place((4480, 1440), right, (9000, 0), (2400, 1300)).0, (2560, 0));
+        // Back on the primary's screen: there, whatever its size.
+        assert_eq!(rail.place((4480, 1440), Some(rail.monitors[0]), (2560, 0), (1800, 1000)).0, (0, 0));
+    }
+
+    #[test]
+    fn a_window_across_two_screens_keeps_its_screen() {
+        let (mut outputs, mut screen) = (Vec::new(), None);
+        // Opens on screen 1.
+        assert!(on_screens(&mut outputs, &mut screen, &1, true));
+        assert_eq!(screen, Some(1));
+        // Its edge touches screen 2: still screen 1's, though 2 was entered last.
+        assert!(!on_screens(&mut outputs, &mut screen, &2, true));
+        assert_eq!((outputs.as_slice(), screen), (&[1, 2][..], Some(1)));
+        // Back off screen 2: no change.
+        assert!(!on_screens(&mut outputs, &mut screen, &2, false));
+        assert_eq!(screen, Some(1));
+        // Dragged over to screen 2 and off 1: screen 2's.
+        assert!(!on_screens(&mut outputs, &mut screen, &2, true));
+        assert!(on_screens(&mut outputs, &mut screen, &1, false));
+        assert_eq!((outputs.as_slice(), screen), (&[2][..], Some(2)));
+        // Off every screen (one unplugged): it keeps its screen.
+        assert!(!on_screens(&mut outputs, &mut screen, &2, false));
+        assert_eq!((outputs.is_empty(), screen), (true, Some(2)));
     }
 
     #[test]

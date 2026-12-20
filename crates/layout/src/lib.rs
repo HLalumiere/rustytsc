@@ -145,7 +145,9 @@ impl Layout {
     /// This layout with output `id`'s monitor `width` × `height` (a window showing one
     /// monitor at a time follows its own size so). The monitor keeps the edge facing the
     /// primary monitor (its corner stays at 0,0); monitors beyond the moving edges move
-    /// with them, so neighbours still touch and none overlap. `None` for an unknown id.
+    /// with them, so neighbours still touch. `None` for an unknown id, or when that would
+    /// make monitors overlap (some beyond both edges, as in a grid or an L) or the
+    /// desktop too large: [`build`] from the outputs, that one at this size, then.
     pub fn resized(&self, id: u32, width: i32, height: i32) -> Option<Layout> {
         let i = self.monitors.iter().position(|m| m.output_id == id)?;
         let old = self.monitors[i].clone();
@@ -183,7 +185,14 @@ impl Layout {
         let r = out.monitors.iter().map(|m| m.right).max().unwrap_or(0);
         let b = out.monitors.iter().map(|m| m.bottom).max().unwrap_or(0);
         (out.desktop_left, out.desktop_top, out.desktop_width, out.desktop_height) = (l, t, r - l, b - t);
-        Some(out)
+        let fits = out.desktop_width <= MAX_DESKTOP_DIM && out.desktop_height <= MAX_DESKTOP_DIM;
+        (fits && !out.overlaps()).then_some(out)
+    }
+
+    /// Whether two monitors overlap.
+    fn overlaps(&self) -> bool {
+        let m = &self.monitors;
+        m.iter().enumerate().any(|(i, a)| m[i + 1..].iter().any(|b| a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom))
     }
 
     /// The framebuffer rectangle `(x, y, width, height)` that output `id` shows.
@@ -524,6 +533,27 @@ mod tests {
         // Stacked: the one below moves down.
         let l = layout_of(&[(0, 0, 0, 1920, 1080, true), (1, 0, 1080, 1920, 2160, false)]);
         assert_eq!(monitor_rects(&l.resized(0, 1920, 1200).unwrap()), vec![(0, 0, 1920, 1200), (0, 1200, 1920, 2280)]);
+        // Too wide for Windows.
+        assert_eq!(l.resized(0, MAX_DESKTOP_DIM + 1, 1080), None);
+    }
+
+    #[test]
+    fn resizing_with_neighbours_on_two_sides_rebuilds() {
+        // An L: a monitor right of the primary and a laptop centred below it. Shrunk, the
+        // two would move into each other; a 2x2 grid likewise.
+        let l_shape = vec![out(0, 0, 0, 2560, 1440, 1.0), out(1, 2560, 0, 1920, 1080, 1.0), out(2, 320, 1440, 1920, 1200, 1.0)];
+        let grid = vec![out(0, 0, 0, 1920, 1080, 1.0), out(1, 1920, 0, 1920, 1080, 1.0), out(2, 0, 1080, 1920, 1080, 1.0), out(3, 1920, 1080, 1920, 1080, 1.0)];
+        for o in [l_shape, grid] {
+            let mode = Mode::Multimon { selected: vec![] };
+            let l = build(&o, 0, &mode).unwrap();
+            assert_eq!(l.resized(0, 1600, 900), None);
+            // Built again with the primary at that size instead.
+            let mut o = o.clone();
+            (o[0].pixel_width, o[0].pixel_height) = (1600, 900);
+            let l = build(&o, 0, &mode).unwrap();
+            assert_no_overlap(&l);
+            assert_eq!(monitor_rects(&l)[0], (0, 0, 1600, 900));
+        }
     }
 
     fn out(id: u32, lx: i32, ly: i32, pw: i32, ph: i32, scale: f64) -> Output {

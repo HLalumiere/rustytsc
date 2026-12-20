@@ -27,7 +27,7 @@ pub mod shm;
 pub const OPTION: &str = "--host-fd";
 
 /// The protocol version, sent in [`ToApp::Hello`]; the app refuses another.
-pub const VERSION: u16 = 5;
+pub const VERSION: u16 = 6;
 
 /// The largest message (header excluded): a 512 × 512 cursor, or a clipboard chunk.
 pub const MAX_MESSAGE: usize = 4 * 1024 * 1024;
@@ -35,9 +35,15 @@ pub const MAX_MESSAGE: usize = 4 * 1024 * 1024;
 /// Clipboard data travels in chunks of at most this many bytes.
 pub const CLIP_CHUNK: usize = 1024 * 1024;
 
-/// A MIME type offered with every clipboard that holds remote data (a session's own,
-/// or the app's for one): sessions don't offer it back to their server.
+/// Starts the MIME type offered with every clipboard that holds remote data (a session's
+/// own, or the app's for one). Each session adds an id of its own, so it doesn't offer
+/// its own copy back to its server but does offer another session's.
 pub const OWNER_MIME: &str = "application/x-rustytsc-remote";
+
+/// `mime` marks a clipboard holding some session's remote data (see [`OWNER_MIME`]).
+pub fn is_owner_mime(mime: &str) -> bool {
+    mime.starts_with(OWNER_MIME)
+}
 
 /// The most descriptors one message carries (a pool of buffers).
 pub const MAX_FDS: usize = 4;
@@ -256,6 +262,9 @@ pub enum ToSession {
     Disconnect,
     /// Show the next (`true`) or previous remote monitor (see [`ToApp::Monitor`]).
     Monitor { next: bool },
+    /// Buffer `buffer` of pool `pool` was drawn on screen (a tab not shown draws none):
+    /// the session's frames reached the screen.
+    Drawn { pool: u32, buffer: u8 },
 }
 
 // --- Encoding --------------------------------------------------------------------
@@ -735,6 +744,11 @@ impl Message for ToSession {
                 w.str(mime);
                 21
             }
+            ToSession::Drawn { pool, buffer } => {
+                w.u32(*pool);
+                w.u8(*buffer);
+                22
+            }
         };
         (tag, w.buf, Vec::new())
     }
@@ -810,6 +824,7 @@ impl Message for ToSession {
             19 => ToSession::Disconnect,
             20 => ToSession::Monitor { next: r.bool()? },
             21 => ToSession::ClipFailed { mime: r.str()? },
+            22 => ToSession::Drawn { pool: r.u32()?, buffer: r.u8()? },
             _ => return bad(format!("unknown message {tag}")),
         };
         r.end()?;
@@ -1158,6 +1173,7 @@ mod tests {
             ToSession::Disconnect,
             ToSession::Monitor { next: true },
             ToSession::Monitor { next: false },
+            ToSession::Drawn { pool: 7, buffer: 3 },
         ] {
             round_session(m);
         }

@@ -43,7 +43,7 @@
 [[session]]
 id = "windowed-desktop"
 title = "A 1600×900 window: display, input, clipboard, drives, microphone and sound"
-cases = ["A1", "H5", "B2", "B7", "B9", "D1", "E1", "E2", "E3", "E6", "E7", "F1", "F2", "F4", "F5", "F6", "A10", "I1", "I2", "G1", "D2", "D6", "D7", "D8", "G6", "G5", "A14"]
+cases = ["A1", "H5", "B2", "B7", "B9", "D1", "E1", "E2", "E3", "E6", "E7", "F1", "F2", "F4", "F5", "F6", "I1", "I2", "G1", "D2", "D6", "D7", "D8", "G6", "G5", "A14"]
 rdp = { "redirectclipboard" = "i:1", "redirectprinters" = "i:1", "audiocapturemode" = "i:1", "drivestoredirect" = "s:*;C:\\;/tmp;/no/such/folder" }
 raw = ["some future key:s:whatever", "not a setting line", "screen mode id:i:1", "screen mode id:i:1"]
 args = ["/w:1600", "/h:900", "--allow=clipboard,drives,microphone", "--debug=clip"]
@@ -51,7 +51,7 @@ args = ["/w:1600", "/h:900", "--allow=clipboard,drives,microphone", "--debug=cli
 [[session]]
 id = "test-server-window"
 title = "A 1600×900 window on the test server: decorations, icon, odd file lines, sound"
-cases = ["B8", "B10", "H2", "G8"]
+cases = ["B8", "B10", "H2", "G8", "A10"]
 rdp = { "redirectclipboard" = "i:1", "redirectprinters" = "i:1", "audiocapturemode" = "i:1", "drivestoredirect" = "s:*;C:\\;/tmp;/no/such/folder" }
 raw = ["some future key:s:whatever", "not a setting line", "screen mode id:i:1", "screen mode id:i:1"]
 args = ["/w:1600", "/h:900", "--allow=clipboard,drives,microphone"]
@@ -60,14 +60,14 @@ test_server = true
 [[session]]
 id = "untrusted-file"
 title = "Untrusted file, nothing allowed"
-cases = ["A9", "F3"]
+cases = ["F3"]
 rdp = { "drivestoredirect" = "s:*", "redirectprinters" = "i:1", "redirectclipboard" = "i:1", "audiocapturemode" = "i:1", "audiomode" = "i:2" }
 args = ["/w:1600", "/h:900"]
 
 [[session]]
 id = "untrusted-audio"
 title = "Untrusted file, nothing allowed, audio off (test server)"
-cases = ["G7", "G2"]
+cases = ["G7", "G2", "A9"]
 rdp = { "drivestoredirect" = "s:*", "redirectprinters" = "i:1", "redirectclipboard" = "i:1", "audiocapturemode" = "i:1", "audiomode" = "i:2" }
 args = ["/w:1600", "/h:900"]
 test_server = true
@@ -113,7 +113,7 @@ args = ["/w:1600", "/h:900", "--audio-latency=400", "--allow=printers", "--decod
 [[session]]
 id = "cpu-drawing"
 title = "CPU drawing (shm), FreeRDP's audio backend, TCP only"
-cases = ["H8", "D4", "G4"]
+cases = ["D4", "G4"]
 args = ["/w:1600", "/h:900", "--renderer=shm", "--audio-backend=freerdp", "--tcp-only"]
 
 [[session]]
@@ -146,6 +146,9 @@ answers = [["Connect anyway?", "y"], ["Username for the remote computer", "rusty
 
 # --- A. Connection and sign-in -------------------------------------------------------
 
+# In part unattended: scripts/gfx-smoke.sh on our own test server's graphics pipeline
+# (--gfx): EGL and the GPU pipeline, the title, no bar, the server's desktop 1:1, every
+# pixel. Windows' own pipeline stays live.
 [[case]]
 id = "A1"
 area = "connection"
@@ -158,6 +161,8 @@ expect = [
 ]
 require_log = ["rendering with EGL/GLES", "graphics: GPU pipeline"]
 
+# In part unattended: on our own test server, scripts/rt-server-smoke.sh (one refusal,
+# then the sign-in; three wrong ones end it with exit 1).
 [[case]]
 id = "A2"
 area = "connection"
@@ -183,6 +188,9 @@ expect = [
 ]
 require_log = ["connecting to", "signed in to the remote computer"]
 
+# In part unattended: rt-server sees the console session asked for with /admin and not
+# without it: scripts/rt-server-smoke.sh; the unit test sign_in_switches_reach_freerdp
+# covers the switch and the file key. A real console session stays live.
 [[case]]
 id = "A6"
 area = "connection"
@@ -195,6 +203,8 @@ expect = [
 ]
 exit = "any"
 
+# In part unattended: signs in with no password reaching our own test server; refused,
+# exit 1: scripts/rt-server-smoke.sh. The host's policy stays live.
 [[case]]
 id = "A7"
 area = "connection"
@@ -209,6 +219,8 @@ expect = [
 exit = "any"
 allow_errors = ["RESTRICTED", "restricted", "ERRCONNECT", "nla"]
 
+# In part unattended: asked for, no password asked for or sent, gives up with no
+# Kerberos (exit 1): scripts/rt-server-smoke.sh. A Remote Guard sign-in stays live.
 [[case]]
 id = "A8"
 area = "connection"
@@ -226,30 +238,20 @@ exit = "any"
 # allowed; a panic still fails.
 allow_errors = ["[ERROR]"]
 
+# In untrusted-file, here so the group keeps its place in the run order.
+# In part unattended: scripts/clip-smoke.sh: without --allow the session doesn't join
+# the clipboard channel and nothing crosses either way; with --allow=clipboard (the
+# control) it copies.
 [[case]]
-id = "A9"
-area = "connection"
-title = "Untrusted file: redirections off"
-forbid_log = ["registered [    drive]"]
-auto = true
+id = "F3"
+area = "clipboard"
+title = "Clipboard off without --allow"
 expect = [
-    "The trust summary lists the redirections and says they're off.",
-    "No drive is registered.",
+    "Copying crosses nothing, either way.",
 ]
-require_log = ["Requests access to:", "redirections from this file are off", "signed in to the remote computer"]
 
-[[case]]
-id = "A10"
-area = "connection"
-title = "--allow keeps only what it names"
-forbid_log = ["registered [  printer]"]
-auto = true
-expect = [
-    "--allow named clipboard, drives and microphone.",
-    "No printer is registered.",
-]
-require_log = ["allowed from this file", "signed in to the remote computer"]
-
+# In part unattended: scripts/clip-smoke.sh: --trust-file's redirectclipboard works
+# without --allow; no "redirections from this file are off".
 [[case]]
 id = "A11"
 area = "connection"
@@ -276,6 +278,8 @@ expect = [
     "It connects through the gateway you entered.",
 ]
 
+# In part unattended: the bar shows at the top edge and its Close ends the session at
+# once, exit 0: scripts/session-smoke.sh.
 [[case]]
 id = "A13"
 area = "connection"
@@ -285,6 +289,8 @@ expect = [
     { see = "The client exits at once, with no error.", do = ["Hover the top edge; click the connection bar's × (close)."] },
 ]
 
+# In part unattended: logoff, disconnect and an error from our own test server end the
+# session with exit 0, 0 and 1: scripts/rt-server-smoke.sh.
 [[case]]
 id = "A14"
 area = "connection"
@@ -308,6 +314,12 @@ expect = [
     "The session asks for the file's 1280×720 desktop.",
 ]
 
+# In part unattended on rt-server: the window floating at three sizes, tiled (as
+# maximized) and back, the server's resize about 0.3 s after each, the picture its
+# desktop 1:1, every pixel, within 2 s of the change (a picture the server leaves
+# stretched fails the check); with dynamic resolution off, nothing on Display Control:
+# scripts/display-smoke.sh. Dragging an edge by hand and a real desktop's maximize stay
+# live.
 [[case]]
 id = "B2"
 area = "display"
@@ -317,6 +329,8 @@ expect = [
     "No lasting stretching.",
 ]
 
+# In part unattended: a 1280x720 desktop scaled to the window at three sizes, the
+# pointer mapped, the remote size kept: scripts/session-smoke.sh.
 [[case]]
 id = "B3"
 area = "display"
@@ -328,6 +342,8 @@ expect = [
     "The remote size stays the same.",
 ]
 
+# In part unattended: Ctrl+Alt+Enter out of full screen and back, never black, no
+# reconnection: scripts/session-smoke.sh.
 [[case]]
 id = "B4"
 area = "display"
@@ -338,6 +354,9 @@ expect = [
     "The desktop never goes black.",
 ]
 
+# In part unattended: hides, shows on hover with "user @ host", Pin, Statistics, a
+# sideways drag and Restore, none of its clicks (the drag's press and release included)
+# reaching the server: scripts/input-smoke.sh. Minimize (sway ignores it) stays live.
 [[case]]
 id = "B5"
 area = "display"
@@ -348,6 +367,8 @@ expect = [
     { see = "Every button works.", do = ["Pin, then unpin; minimize, then restore."] },
 ]
 
+# In part unattended: no bar when the file says so; closing the window ends the session
+# cleanly: scripts/session-smoke.sh.
 [[case]]
 id = "B6"
 area = "display"
@@ -357,6 +378,8 @@ expect = [
     { see = "No connection bar appears in full screen.", do = ["Hover the top edge.", "Then Ctrl+Alt+Enter and close the window."] },
 ]
 
+# In part unattended: Ctrl+Alt+Shift+F12 opens the statistics, their figures move, and
+# it closes them: scripts/session-smoke.sh.
 [[case]]
 id = "B7"
 area = "display"
@@ -377,6 +400,9 @@ expect = [
     "The title is right.",
 ]
 
+# In part unattended: one output at 125 %: the desktop at the device size, 1:1 in full
+# screen: scripts/outputs-smoke.sh; in a window once issue #22 is fixed. The remote
+# scale factor stays live.
 [[case]]
 id = "B9"
 area = "display"
@@ -397,8 +423,26 @@ expect = [
     "It's a monitor with an orange badge of two arrows, not a generic icon or the Linux penguin.",
 ]
 
+# In test-server-window: the client loads its drive and printer services whatever the
+# server, so the Sample server shows what --allow kept.
+# scripts/devices-smoke.sh also checks our own test server, without the microphone: the
+# drives reach it, and no printer service loads.
+[[case]]
+id = "A10"
+area = "connection"
+title = "--allow keeps only what it names"
+forbid_log = ["Loading device service printer"]
+auto = true
+expect = [
+    "--allow named clipboard, drives and microphone.",
+    "The drives load; no printer does.",
+]
+require_log = ["allowed from this file", "Loading device service drive", "signed in to the remote computer"]
+
 # --- C. Multi-monitor (the monitors you chose) ------------------------------------------
 
+# In part unattended: /l against sway's outputs, added, moved, scaled and turned:
+# scripts/session-smoke.sh.
 [[case]]
 id = "C1"
 area = "multimon"
@@ -413,6 +457,9 @@ expect = [
 ]
 require_log = ["0:"]
 
+# In part unattended: a window per sway output, each its own monitor, the pointer mapped
+# on both: scripts/outputs-smoke.sh. The remote taskbars and a window dragged across
+# stay live.
 [[case]]
 id = "C2"
 area = "multimon"
@@ -424,6 +471,8 @@ expect = [
 ]
 require_log = ["multi-monitor across"]
 
+# In part unattended: two of three sway outputs, and the primary falling back:
+# scripts/outputs-smoke.sh.
 [[case]]
 id = "C3"
 area = "multimon"
@@ -437,6 +486,8 @@ expect = [
 ]
 require_log = ["multi-monitor across 2 monitors", "signed in to the remote computer"]
 
+# In part unattended: one remote monitor over both sway outputs:
+# scripts/outputs-smoke.sh.
 [[case]]
 id = "C4"
 area = "multimon"
@@ -450,6 +501,8 @@ expect = [
 ]
 require_log = ["spanning across", "signed in to the remote computer"]
 
+# In part unattended: one monitor in a 1000x625 window, named in the title,
+# Ctrl+Alt+PgDn/PgUp, back to both: scripts/outputs-smoke.sh.
 [[case]]
 id = "C5"
 area = "multimon"
@@ -461,6 +514,10 @@ expect = [
     { see = "Full screen brings all of them back.", do = ["Ctrl+Alt+Enter."] },
 ]
 
+# In part unattended: two sway outputs, one unplugged and made again: "monitors
+# changed:", the server's new layout and resize within a second, each output 1:1:
+# scripts/display-smoke.sh (needs EGL). Real monitors and a desktop's display settings
+# stay live.
 [[case]]
 id = "C6"
 area = "multimon"
@@ -474,6 +531,10 @@ require_log = ["monitors changed:"]
 
 # --- D. Graphics and video -----------------------------------------------------------
 
+# In part unattended: scripts/gfx-smoke.sh: a picture drawn in steps (fills,
+# uncompressed and planar pixels, a partial update, a scroll, the cache), compared with
+# the server's own after each. Real menus, tooltips, dragged windows and Windows' codecs
+# stay live.
 [[case]]
 id = "D1"
 area = "graphics"
@@ -496,6 +557,9 @@ expect = [
 ]
 forbid_log = ["decoding in software"]
 
+# In part unattended: scripts/gfx-smoke.sh: AVC420 key and P frames from rt-server
+# (libx264) in the right colours, "Decode: H.264 software (libavcodec)" in the
+# statistics, no decoding error. A real video, AVC444 and GPU decoding stay live.
 [[case]]
 id = "D3"
 area = "graphics"
@@ -506,13 +570,15 @@ expect = [
     "The overlay (already open) says Decode: software.",
 ]
 
+# In part unattended: --renderer=shm draws the desktop and repaints:
+# scripts/session-smoke.sh.
 [[case]]
 id = "D4"
 area = "graphics"
 title = "shm fallback (no GPU)"
 expect = [
     { see = "Everything still draws correctly.", do = ["Use the desktop; play the video."] },
-    { see = "The overlay says Renderer: shm.", do = ["Ctrl+Alt+Shift+F12."] },
+    { see = "The overlay's Renderer line says shm (CPU copy).", do = ["Ctrl+Alt+Shift+F12."] },
 ]
 forbid_log = ["graphics: GPU pipeline"]
 
@@ -529,6 +595,13 @@ expect = [
     { see = "At most 15% of one core (11.5% on the development machine).", do = ["Play the video full screen on the remote.", "Click Sample CPU in the panel (or Enter here): it samples 15 s."] },
 ]
 
+# In part unattended: scripts/gfx-smoke.sh: 30 frames a second for 34 s, all
+# acknowledged, at most 3 in flight, the session's queues at 0; the window hidden 5 s in
+# sway's scratchpad: Suppress Output sent and the server stops drawing, then draws again
+# within a second of the restore; hidden again with the server ignoring Suppress Output:
+# slowed to 1 to 4 frames a second by the client's slow acknowledgements, going on within
+# a second of the restore; no backlog, the last frame shown. A real video during a real
+# minimize, and a tab not shown, stay live.
 [[case]]
 id = "D6"
 area = "graphics"
@@ -537,8 +610,14 @@ requires = ["gpu"]
 expect = [
     { see = "It catches up at once after a restore.", do = ["With the video playing, open the overlay.", "Minimize the window for 5 s, then restore it."] },
     "The overlay's Frames counts stay near 0.",
+    { see = "Shown again, the video catches up at once.", do = ["Start the rustytsc app with RUSTYTSC_DEBUG=frames, connect in a tab and play the video.", "Show another tab for 5 s, then this one again."] },
+    "The session's log says \"display updates suppressed\" while the other tab shows.",
 ]
 
+# In part unattended: rt-server hides the pointer (the null system pointer, a
+# transparent 32-bpp and a 1-bpp shape, hidden until the pointer moves): nothing at the
+# pointer, no black square, the shape back where it moved: scripts/display-smoke.sh. A
+# real video player's pointer stays live.
 [[case]]
 id = "D7"
 area = "graphics"
@@ -559,6 +638,9 @@ expect = [
 
 # --- E. Input ----------------------------------------------------------------------------
 
+# In part unattended: every kind of key reaches the server as its scancode, and nothing
+# sticks after a focus change: scripts/input-smoke.sh. The characters a layout, AltGr or
+# dead keys make stay live.
 [[case]]
 id = "E1"
 area = "input"
@@ -569,6 +651,8 @@ expect = [
     { see = "No key sticks.", do = ["Click outside the window, then back in, and type."] },
 ]
 
+# In part unattended: Num and Caps Lock changed elsewhere reach the server on return:
+# scripts/input-smoke.sh. Scroll Lock (not synced) stays live.
 [[case]]
 id = "E2"
 area = "input"
@@ -577,6 +661,9 @@ expect = [
     { see = "The remote's lock state matches yours.", do = ["Outside the window, toggle Caps Lock and Num Lock.", "Click into the session and type."] },
 ]
 
+# In part unattended: every button, a chord, the wheel both ways and touchpad scrolling
+# reach the server: scripts/input-smoke.sh. What Explorer does with back and forward
+# stays live.
 [[case]]
 id = "E3"
 area = "input"
@@ -587,6 +674,8 @@ expect = [
     { see = "Back and forward buttons work.", do = ["Try them in Explorer."] },
 ]
 
+# In part unattended: full screen with keyboardhook 0 holds no shortcut:
+# scripts/shortcut-smoke.sh, on the Sample.
 [[case]]
 id = "E4"
 area = "input"
@@ -595,6 +684,9 @@ expect = [
     "Alt+Tab switches your local windows.",
 ]
 
+# In part unattended: keyboardhook 2 in full screen and 1 in a window send the shortcuts
+# to the session; Ctrl+Alt+Enter out of full screen gives them back:
+# scripts/shortcut-smoke.sh, on the Sample.
 [[case]]
 id = "E5"
 area = "input"
@@ -607,6 +699,8 @@ expect = [
     { see = "In a window they stay local (mode 2).", do = ["Ctrl+Alt+Enter; try them again."] },
 ]
 
+# In part unattended: Ctrl+Alt+M on sway: deltas at the server, then released:
+# scripts/input-smoke.sh.
 [[case]]
 id = "E6"
 area = "input"
@@ -619,6 +713,11 @@ expect = [
 ]
 require_log = ["relative mouse on"]
 
+# In part unattended: the mouse cursor channel opens and rt-server confirms version 1;
+# its shapes and the main channel's (32 and 24 bpp, cached) reach the local pointer and
+# follow it, and the default arrow comes back pixel for pixel: scripts/display-smoke.sh.
+# Windows' own shapes (I-beam, resize arrows, hand, busy) and how closely the cursor
+# follows stay live.
 [[case]]
 id = "E7"
 area = "input"
@@ -632,6 +731,9 @@ require_log = ["mouse cursor channel: open"]
 
 # --- F. Clipboard ------------------------------------------------------------------------
 
+# In part unattended: scripts/clip-smoke.sh, on our own test server: text with accents,
+# CJK and an emoji both ways, exactly (wl-copy and wl-paste against rt-server's
+# clipboard). Real Windows apps stay live.
 [[case]]
 id = "F1"
 area = "clipboard"
@@ -641,6 +743,8 @@ expect = [
     "Remote text arrives exactly in a local editor.",
 ]
 
+# In part unattended: scripts/clip-smoke.sh: 1 MB of text each way, exactly and within
+# seconds; just over 64 MiB each way refused at once; the clipboard still works after.
 [[case]]
 id = "F2"
 area = "clipboard"
@@ -650,14 +754,10 @@ expect = [
     "Nothing hangs.",
 ]
 
-[[case]]
-id = "F3"
-area = "clipboard"
-title = "Clipboard off without --allow"
-expect = [
-    "Copying crosses nothing, either way.",
-]
-
+# In part unattended: scripts/clip-smoke.sh: a remote 3x2 picture as CF_DIB, as CF_DIBV5
+# (BI_BITFIELDS, top-down) and as "PNG" (preferred when all three are offered, pasted
+# byte for byte) pastes as image/png with its colours and orientation right; a local PNG
+# reaches rt-server as PNG and as a DIB with the same pixels.
 [[case]]
 id = "F4"
 area = "clipboard"
@@ -669,6 +769,9 @@ expect = [
 ]
 require_log = ["remote Image data:", "server pastes format 0xc0f1"]
 
+# In part unattended: scripts/clip-smoke.sh: remote HTML Format and Rich Text Format
+# paste as text/html and text/rtf; local ones reach rt-server, HTML's offsets holding.
+# How Word renders them stays live.
 [[case]]
 id = "F5"
 area = "clipboard"
@@ -680,6 +783,9 @@ expect = [
 ]
 require_log = ["remote Rtf data:", "server pastes format 0xc0f0"]
 
+# In part unattended: scripts/clip-smoke.sh: two remote files paste as text/uri-list and
+# read whole, through FUSE and copied without it (with its one notice); two local files
+# are listed and read whole by rt-server. A real file manager and Explorer stay live.
 [[case]]
 id = "F6"
 area = "clipboard"
@@ -694,6 +800,12 @@ require_log = ["remote Files data:", "server pastes format 0xc0f3"]
 
 # --- G. Audio ------------------------------------------------------------------------------
 
+# In part unattended: on our own test server, scripts/sound-smoke.sh: our backend loads
+# (never FreeRDP's pulse one), nothing opens before the server plays, its 44.1 and 48
+# kHz PCM open a player with a 150 ms buffer, the overlay's Audio line, every block
+# played (a session with no sound server is the control), the server's Close reaching
+# the client, a 400 ms pause counted as an underrun; with the run's own PipeWire (CI) a
+# 440 Hz tone heard steady at its sink. Crackle and the sync with the video need you.
 [[case]]
 id = "G1"
 area = "audio"
@@ -716,6 +828,9 @@ expect = [
 ]
 forbid_log = ["Loaded pulse backend for rdpsnd", "Loaded rustytsc backend for rdpsnd"]
 
+# In part unattended: scripts/sound-smoke.sh: "buffer up to 400 ms", the overlay's
+# buffer at 400 ms first and lower later, the client's delay 150 ms above G1's, no
+# underrun (and no gap heard on CI).
 [[case]]
 id = "G3"
 area = "audio"
@@ -726,6 +841,9 @@ expect = [
 ]
 require_log = ["buffer up to 400 ms"]
 
+# In part unattended, on CI only (the run's own pipewire-pulse): scripts/sound-smoke.sh:
+# FreeRDP's pulse backend loads and plays to the run's own sink; the overlay says not
+# playing.
 [[case]]
 id = "G4"
 area = "audio"
@@ -737,16 +855,24 @@ expect = [
 require_log = ["Loaded pulse backend for rdpsnd"]
 forbid_log = ["Loaded rustytsc backend for rdpsnd"]
 
+# In part unattended: scripts/sound-smoke.sh: 90 s (ten minutes when CI is started by
+# hand) against a server clock 0.3 % fast and slow in 30 s turns: no underrun or
+# overflow, the drift following it, every block played (none dropped by FreeRDP), and
+# after the first minute the buffer down from 150 ms (100 at most), nothing cut, the
+# delay steady (and the tone steady on CI). Ten minutes of music heard need you.
 [[case]]
 id = "G5"
 area = "audio"
 title = "Long playback stays steady"
 expect = [
     { see = "No skips or crackle for 10 minutes; underruns stay at 0.", do = ["Play music with the overlay open; glance at the Audio line now and then."] },
-    "The buffer stays near 150 ms; the drift within ±0.5%.",
+    "The buffer comes down from 150 ms (to 40-100 ms on a steady network); the drift within ±0.5%.",
 ]
 require_log = ["Loaded rustytsc backend for rdpsnd"]
 
+# In part unattended: allowed for an untrusted file, its backend loads, nothing records
+# until asked: scripts/input-smoke.sh. The device opening and the level need a server
+# that opens the channel.
 [[case]]
 id = "G6"
 area = "audio"
@@ -768,6 +894,22 @@ expect = [
 ]
 forbid_log = ["Loaded pulse backend for audin"]
 
+# In untrusted-audio, on the test server: the client loads its drive services whatever
+# the server, so "none loads" means the file's drives stayed off.
+# scripts/devices-smoke.sh also checks our own test server: no device reaches it, while
+# the same server gets the drives of a session that allows them.
+[[case]]
+id = "A9"
+area = "connection"
+title = "Untrusted file: redirections off"
+forbid_log = ["Loading device service drive"]
+auto = true
+expect = [
+    "The trust summary lists the redirections and says they're off.",
+    "No drive loads.",
+]
+require_log = ["Requests access to:", "redirections from this file are off", "signed in to the remote computer"]
+
 [[case]]
 id = "G8"
 area = "audio"
@@ -781,6 +923,10 @@ forbid_log = ["Loaded fake backend"]
 
 # --- I. Drives ----------------------------------------------------------------------------
 
+# In part unattended: on our own test server, scripts/devices-smoke.sh: the home folder
+# (a throwaway HOME), /tmp and the removable media reach the server as drives, C:\ is
+# skipped, never /; once its listing shows a file of the run's there, the server writes
+# a file onto the home drive, finds it there byte for byte, and reads it back.
 [[case]]
 id = "I1"
 area = "drives"
@@ -792,6 +938,9 @@ expect = [
 ]
 require_log = ["drives: sharing your home folder, removable media", "skipped C:\\ (a Windows drive)", "registered [    drive] device #1:  home"]
 
+# In part unattended: scripts/devices-smoke.sh: /tmp reaches our own test server as
+# _tmp, the missing folder is skipped and it connects; the server reads a file of the
+# run's from _tmp.
 [[case]]
 id = "I2"
 area = "drives"
@@ -853,6 +1002,9 @@ expect = [
 ]
 exit = "any"
 
+# In part unattended: scripts/gfx-smoke.sh: ldd shows the system's libfreerdp3, and A1's
+# and D1's checks pass with that build (RUSTYTSC_SYSTEM_TARGET_DIR, else
+# CARGO_TARGET_DIR's folder with -system). Not on CI (it needs a second client build).
 [[case]]
 id = "H4"
 area = "files"
@@ -910,17 +1062,6 @@ expect = [
 require_log = ["the file's signature is invalid", "drivestoredirect"]
 forbid_log = ["signed in to the remote computer"]
 exit = "nonzero"
-
-[[case]]
-id = "H8"
-area = "files"
-title = "--tcp-only declines the UDP tunnel"
-auto = true
-expect = [
-    "It connects over TCP alone: no UDP tunnel comes up.",
-]
-require_log = ["transport: TCP only (--tcp-only)", "signed in to the remote computer"]
-forbid_log = ["transport: reliable UDP tunnel ready"]
 
 # --- Auto-reconnect (last, so the groups before keep their numbers) -----------------
 # --test-drop cuts the connection on purpose (crates/session/src/testdrop.rs).
@@ -1066,14 +1207,20 @@ title = "--title and --stats"
 group = "title-and-stats"
 args = ["/w:1600", "/h:900", "--title=rustytsc live test", "--stats", "--debug=stats"]
 test_server = true
+# The title and the overlay on screen: scripts/session-smoke.sh.
+auto = true
 expect = [
     "The title reads \"rustytsc live test\".",
     "The statistics overlay is open without pressing anything.",
 ]
-require_log = ["stats: "]
+require_log = ["stats: Renderer"]
 
 # --- Channels after a reconnect (last, so earlier groups keep their numbers)
 
+# In part unattended, on our own test server: sound blocks played, text both ways and the
+# home drive listed, before the cut and again on the new connection (by its number),
+# where the text copied before the cut pastes too, the same process all along:
+# scripts/reconnect-smoke.sh. Sound heard again and Windows' own apps stay live.
 [[case]]
 id = "A24"
 area = "connection"
@@ -1148,6 +1295,9 @@ expect = [
 require_log = ["keyring: not used (/public)", "Username for the remote computer", "signed in to the remote computer"]
 forbid_log = ["with the saved credentials", "keyring: saved", "Remember these credentials"]
 
+# In part unattended: the keyring locked through the Secret Service, the session asking
+# to unlock it, a wrong password refused in its prompt, then the right one typed there and
+# the saved credentials used: scripts/consent-smoke.sh (with gcr-prompter).
 [[case]]
 id = "A29"
 area = "connection"
@@ -1158,6 +1308,7 @@ after = ["A25"]
 args = ["/w:1600", "/h:900"]
 credentials = "prompt"
 auto = true
+attended = true
 expect = [
     { see = "The keyring asks to be unlocked.", do = ["Before this case, lock the keyring in another terminal:", "$ busctl --user call org.freedesktop.secrets /org/freedesktop/secrets org.freedesktop.Secret.Service Lock ao 1 /org/freedesktop/secrets/aliases/default", "Then give the keyring its password; type nothing here."] },
     "Then it signs in with the saved credentials, without asking for them.",
@@ -1170,6 +1321,7 @@ area = "connection"
 title = "--forget removes the saved credentials"
 group = "forget-credentials"
 test_server = true
+after = ["A25"]
 args = ["--forget"]
 auto = true
 expect = [
@@ -1317,7 +1469,7 @@ expect = [
 [[session]]
 id = "cameras-usb-location"
 title = "Every camera and every USB device, mstsc style, and a fixed location"
-cases = ["L1", "L2", "L4"]
+cases = ["L1", "L4"]
 rdp = { "camerastoredirect" = "s:*", "usbdevicestoredirect" = "s:*" }
 args = ["/w:1600", "/h:900", "--allow=cameras,usb", "--location=48.8584,2.2945,35"]
 
@@ -1333,18 +1485,6 @@ expect = [
 require_log = ["cameras: sharing all", "Loaded v4l HAL for ecam"]
 # The first frame of a stream can fail to decode; on WSL, so do the frames cut short.
 allow_errors = ["avcodec_send_packet failed", "MJPEG decoding failed"]
-
-[[case]]
-id = "L2"
-area = "devices"
-title = "With cameras shared, USB keeps them local"
-auto = true
-expect = [
-    "USB devices plugged in now and later are shared.",
-    "Not keyboards, mice, sound, storage, hubs, smart cards or cameras (camera channel).",
-    "Devices plugged in later that combine functions (class EF, webcams) stay local.",
-]
-require_log = ["devices plugged in later are shared too (keyboards, mice, sound, storage, hubs, smart cards, cameras and devices combining several functions stay local)"]
 
 [[case]]
 id = "L3"
@@ -1364,6 +1504,10 @@ forbid_log = ["usb: can't open"]
 # A device may stall a control request it doesn't support (LIBUSB_ERROR_PIPE), as USB allows.
 allow_errors = ["udev_get_hub_handle", "LIBUSB_ERROR_PIPE"]
 
+# In part unattended: scripts/devices-smoke.sh: our own test server gets the client's
+# ready, then 48.8584, 2.2945 at 35 m (twice), and the client says it sent it; without
+# --location, or with a server that never says it's ready, nothing is sent. Windows' use
+# of the position stays live.
 [[case]]
 id = "L4"
 area = "devices"
@@ -1379,6 +1523,8 @@ require_log = ["location: sent this computer's position"]
 # FreeRDP's certificate store, the remembered answers, the recent computers and
 # Default.rdp start empty and are never yours.
 
+# In part unattended: Show Options, Save As, Connect, and the certificate and account
+# asked in the session's window, on the Sample: scripts/launcher-smoke.sh.
 [[case]]
 id = "U1"
 area = "launcher"
@@ -1393,17 +1539,19 @@ raw = ["some future key:s:kept"]
 args = ["/prompt", "/edit"]
 credentials = "prompt"
 expect = [
-    "The dialog is titled Remote Desktop Connection, the computer filled in.",
+    "The dialog is titled rustytsc - Remote Desktop Connection, the computer filled in.",
     { see = "mstsc's five pages come first; Display shows 1600 × 900.", do = ["Show Options."] },
     { see = "Save As writes the file.", do = ["☰ › Save As /tmp/rustytsc-u1.rdp."] },
     "The dialog goes on Connect and stays hidden.",
     { see = "The certificate and credentials dialogs name the computer.", do = ["Certificate: tick \"Don't ask me again\"; Yes.", "Credentials: any user name and password, Remember me off; OK."] },
     "It connects, with no consent question.",
-    { see = "The saved file kept the unknown line.", do = ["$ grep future /tmp/rustytsc-u1.rdp"] },
+    { see = "The saved file kept the unknown line.", do = ["$ iconv -f UTF-16 -t UTF-8 /tmp/rustytsc-u1.rdp | grep future"] },
 ]
 require_log = ["asks about a certificate", "asks for credentials (an account)", "session 1: connected", "signed in to the remote computer"]
 forbid_log = ["Requests access to:"]
 
+# In part unattended: Clipboard on, "Don't ask me again", Connect, and the answer
+# remembered: scripts/launcher-smoke.sh.
 [[case]]
 id = "U2"
 area = "launcher"
@@ -1415,17 +1563,21 @@ launcher = true
 rdp = { "screen mode id" = "i:1", "desktopwidth" = "i:1600", "desktopheight" = "i:900", "redirectclipboard" = "i:1", "redirectprinters" = "i:1", "redirectsmartcards" = "i:0", "redirectwebauthn" = "i:0" }
 consent = true
 auto = true
+attended = true
 expect = [
     "\"Connect to <host>?\": the publisher can't be identified; Clipboard and Printers are off.",
     { see = "It connects with the clipboard only.", do = ["Switch Clipboard on; tick \"Don't ask me again for connections to this computer\".", "Connect."] },
 ]
 require_log = ["asks before connecting an untrusted file", "allowed from this file: [Clipboard]", "consent: won't ask again", "signed in to the remote computer"]
 
+# In part unattended: the same computer again, with no question:
+# scripts/launcher-smoke.sh.
 [[case]]
 id = "U3"
 area = "launcher"
 title = "The same computer again, asking for no more: no question"
 group = "launcher-consent-remembered"
+after = ["U2"]
 test_server = true
 requires = ["launcher"]
 launcher = true
@@ -1439,6 +1591,8 @@ expect = [
 require_log = ["consent: not asking", "allowed from this file: [Clipboard]", "signed in to the remote computer"]
 forbid_log = ["asks before connecting an untrusted file"]
 
+# In part unattended: Cancel: nothing connects, nothing is remembered:
+# scripts/launcher-smoke.sh.
 [[case]]
 id = "U4"
 area = "launcher"
@@ -1450,13 +1604,16 @@ launcher = true
 rdp = { "drivestoredirect" = "s:*", "usbdevicestoredirect" = "s:*", "redirectclipboard" = "i:0", "redirectprinters" = "i:0", "redirectsmartcards" = "i:0", "redirectwebauthn" = "i:0" }
 consent = true
 auto = true
+attended = true
 expect = [
     { see = "Nothing connects; no window opens.", do = ["In the consent dialog (Drives and USB devices), click Cancel."] },
     "rustytsc ends without an error dialog.",
 ]
-require_log = ["asks before connecting an untrusted file", "not connecting (the file wasn't accepted)"]
+require_log = ["asks before connecting an untrusted file", "not connecting (the user declined)"]
 forbid_log = ["signed in to the remote computer"]
 
+# In part unattended: the error dialog for a computer that can't be found; OK ends the
+# app: scripts/launcher-smoke.sh.
 [[case]]
 id = "U5"
 area = "launcher"
@@ -1468,6 +1625,7 @@ no_address = true
 rdp = { "full address" = "s:unreachable.invalid" }
 credentials = "none"
 auto = true
+attended = true
 expect = [
     "An error dialog says the connection failed: the DNS name wasn't found.",
     { see = "rustytsc ends.", do = ["Click OK."] },
@@ -1517,7 +1675,8 @@ expect = [
     "It draws on the CPU, opens the statistics overlay and logs it, as the file says.",
 ]
 require_log = ["signed in to the remote computer", "stats: "]
-forbid_log = ["rendering with EGL/GLES"]
+# Not EGL tried and failed: the file chose the CPU, not a machine without a GPU.
+forbid_log = ["rendering with EGL/GLES", "EGL unavailable"]
 
 [[case]]
 id = "S2"
@@ -1532,8 +1691,10 @@ expect = [
     "The renderer still applies; the debug logging doesn't.",
 ]
 require_log = ["signed in to the remote computer"]
-forbid_log = ["rendering with EGL/GLES", "stats: "]
+forbid_log = ["rendering with EGL/GLES", "EGL unavailable", "stats: "]
 
+# In part unattended: later starts hand their command lines to the running app:
+# scripts/launcher-smoke.sh.
 [[case]]
 id = "U7"
 area = "launcher"
@@ -1551,6 +1712,8 @@ expect = [
 ]
 require_log = ["a later start handed over: the dialog for ", "session 1: connected"]
 
+# In part unattended: the project link opens its page, and Dark is kept for the next
+# start: scripts/launcher-smoke.sh (with U11). The look stays live.
 [[case]]
 id = "U8"
 area = "launcher"
@@ -1568,6 +1731,8 @@ expect = [
 ]
 require_log = ["session 1: connected"]
 
+# In part unattended: --import, --connect, --list and --connect=Nope:
+# scripts/launcher-smoke.sh.
 [[case]]
 id = "U9"
 area = "launcher"
@@ -1587,6 +1752,8 @@ expect = [
 ]
 require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: connected"]
 
+# In part unattended: Connections…, a group's account, Active sessions' Disconnect and
+# the dialog's return, on the Sample: scripts/launcher-smoke.sh.
 [[case]]
 id = "U10"
 area = "launcher"
@@ -1612,6 +1779,9 @@ expect = [
 ]
 require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: connected"]
 
+# In part unattended: in the dialog each logo opens its share page (Mastodon's server asked
+# once, then remembered); in Dark and in the manager the logos show, and the manager's X
+# opens its page; through a stand-in handler or portal: scripts/launcher-smoke.sh.
 [[case]]
 id = "U11"
 area = "launcher"
@@ -1652,6 +1822,8 @@ expect = [
     { see = "Identical groups join without a question.", do = ["☰ › Import Files… › All.rtd again: Keep Both.", "Then close the editor, the manager and the dialog."] },
 ]
 
+# In part unattended: --manager opens the manager alone, and closing it ends the app:
+# scripts/launcher-smoke.sh.
 [[case]]
 id = "U13"
 area = "launcher"
@@ -1667,6 +1839,10 @@ expect = [
     { see = "Closing it opens nothing else; the runner goes on (rustytsc has ended).", do = ["Use the manager's window close button."] },
 ]
 
+# In part unattended on rt-server: the tab at its size, sharp; the manager resized:
+# stretched while the server keeps its size, then sharp at the new one; the server's
+# shapes at the pointer, following it and changing; hidden while it rests, back on
+# motion: scripts/display-smoke.sh.
 [[case]]
 id = "U14"
 area = "launcher"
@@ -1700,6 +1876,9 @@ expect = [
 ]
 require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: connected"]
 
+# In part unattended on rt-server: the desktop fills the window, sharp; resized:
+# stretched while the server keeps its size, then sharp at the new one:
+# scripts/display-smoke.sh.
 [[case]]
 id = "U15"
 area = "launcher"
@@ -1731,6 +1910,8 @@ expect = [
 ]
 require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: connected"]
 
+# In part unattended: the app's window on outputs at mixed scales: Next and Previous
+# Monitor, edge clicks, the statistics, full screen and back: scripts/outputs-smoke.sh.
 [[case]]
 id = "U16"
 area = "launcher"
@@ -1759,6 +1940,9 @@ expect = [
 ]
 require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: connected", "multi-monitor across"]
 
+# In part unattended: scripts/clip-smoke.sh: text both ways in the manager's tab, then,
+# after Move to Windows, in the session's own window. Not full screen or the search
+# field.
 [[case]]
 id = "U17"
 area = "launcher"
@@ -1786,6 +1970,12 @@ title = "Classic drawing, without the graphics pipeline"
 cases = ["D9"]
 args = ["/w:1600", "/h:900", "--set=rustytsc graphics pipeline:i:0"]
 
+# In part unattended: on our own test server, scripts/classic-smoke.sh draws with planar
+# bitmaps (32 bpp) and interleaved ones (24 and 16 bpp) with the graphics pipeline off,
+# and checks the picture 1:1, every pixel, at the start and after each resize (smaller,
+# larger, an odd height, the whole output), and the log; a planar bitmap past the
+# desktop is refused and the session reconnects. Windows' own drawing (glyphs, orders,
+# caches: the Start menu, Notepad, scrolling, dragging) stays live.
 [[case]]
 id = "D9"
 area = "graphics"
@@ -1798,6 +1988,9 @@ expect = [
 forbid_log = ["graphics: GPU pipeline", "decompress_planar failed"]
 
 
+# In part unattended: the questions over the window that shows the session, in the
+# manager for a tab and in its own window, Cancel there, and that window gone:
+# scripts/launcher-smoke.sh (one that stays is issue #25).
 [[case]]
 id = "U18"
 area = "launcher"
@@ -1823,6 +2016,8 @@ require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: 
 allow_errors = ["ERRCONNECT_CONNECT_CANCELLED"]
 
 # The Sample server takes any number of connections, so two tabs need no second account.
+# In part unattended: two tabs on the same server, each its own desktop; closing one
+# leaves the other: scripts/launcher-smoke.sh.
 [[case]]
 id = "U20"
 area = "launcher"
@@ -1905,7 +2100,10 @@ require_log = ["2 connections added.", "session 1: connected", "session 2: conne
 
 # The app's own preferences (the PLAN's manager design): the directory's password and
 # lock live here; start mode, files in a tab and the notification area are smoke-tested
-# (scripts/prefs-smoke.sh).
+# (scripts/prefs-smoke.sh; in the Flatpak, the icon by its unique bus name:
+# scripts/flatpak-smoke.sh in CI's flatpak job, R13).
+# In part unattended: the directory's password set, locked, unlocked with it (not the
+# keyring) and removed: scripts/launcher-smoke.sh.
 [[case]]
 id = "U24"
 area = "launcher"
@@ -1930,6 +2128,8 @@ expect = [
 ]
 require_log = ["1 connection added.", "preferences: the directory's password is set", "directory: locked", "directory: unlocked", "preferences: the directory's password is removed"]
 
+# In part unattended: the app's window and tab hold the shortcuts, and give them back
+# for the tab bar: scripts/shortcut-smoke.sh, on the Sample.
 [[case]]
 id = "U19"
 area = "launcher"
@@ -1948,3 +2148,194 @@ expect = [
     { see = "They reach the remote from its own window too.", do = ["Click the remote desktop; Move to its own window.", "Then close the window and the manager."] },
 ]
 require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: connected", "tab: shortcuts asked for the remote computer"]
+
+# --- Moved to the test server, and checks it can make alone (last, so earlier groups keep
+# their numbers). The Sample server asks for UDP and takes a reconnect; the client loads
+# its drive services whatever the server.
+
+[[case]]
+id = "H8"
+area = "files"
+title = "--tcp-only declines the UDP tunnel"
+group = "tcp-only"
+test_server = true
+args = ["/w:1600", "/h:900", "--tcp-only"]
+auto = true
+expect = [
+    "It connects over TCP alone: no UDP tunnel is even tried.",
+]
+require_log = ["transport: TCP only (--tcp-only)", "signed in to the remote computer"]
+forbid_log = ["setting up a reliable UDP tunnel", "transport: reliable UDP tunnel ready"]
+
+[[case]]
+id = "L2"
+area = "devices"
+title = "With cameras shared, USB keeps them local"
+group = "usb-keeps-cameras-local"
+test_server = true
+rdp = { "camerastoredirect" = "s:*", "usbdevicestoredirect" = "s:*" }
+args = ["/w:1600", "/h:900", "--allow=cameras,usb"]
+auto = true
+expect = [
+    "USB devices plugged in now and later are shared.",
+    "Not keyboards, mice, sound, storage, hubs, smart cards or cameras (camera channel).",
+    "Devices plugged in later that combine functions (class EF, webcams) stay local.",
+]
+require_log = ["devices plugged in later are shared too (keyboards, mice, sound, storage, hubs, smart cards, cameras and devices combining several functions stay local)"]
+
+[[case]]
+id = "A30"
+area = "connection"
+title = "Auto-reconnect after the connection breaks (test server)"
+group = "auto-reconnect-test-server"
+test_server = true
+args = ["/w:1600", "/h:900", "--test-drop=tcp:10"]
+auto = true
+expect = [
+    "The runner cuts the connection 10 s in; the session reconnects by itself, with no prompt.",
+]
+require_log = ["test: cut 1 TCP socket", "reconnecting: attempt 1 of 20", "reconnected"]
+# FreeRDP logs a backtrace after "Unsupported BIO_CTRL".
+allow_errors = ["Unsupported BIO_CTRL", "winpr_log_backtrace_ex", "BIO_read returned a system error", "ERRCONNECT_CONNECT_TRANSPORT_FAILED", "ERRINFO_RPC_INITIATED_DISCONNECT"]
+
+[[case]]
+id = "A31"
+area = "connection"
+title = "The consent question names the alternate address it connects to"
+group = "consent-alternate-address"
+test_server = true
+no_address = true
+raw = ["full address:s:intranet.invalid", "alternate full address:s:{host}"]
+rdp = { "drivestoredirect" = "s:*" }
+args = ["/w:1600", "/h:900"]
+consent = true
+answers = [["Allow which?", ""], ["Connect to ", "n"]]
+auto = true
+expect = [
+    "It names the alternate address as the computer, and the full address as not used.",
+    "It asks to connect to the alternate address; the runner says no.",
+]
+require_log = ["Remote computer: {host} (the file's alternate address)", "Full address, not used: intranet.invalid", "Connect to 127.0.0.1?"]
+forbid_log = ["signed in to the remote computer"]
+exit = "nonzero"
+
+[[case]]
+id = "A32"
+area = "connection"
+title = "--check names the alternate address it connects to"
+group = "check-alternate-address"
+test_server = true
+no_address = true
+raw = ["full address:s:intranet.invalid", "alternate full address:s:{host}"]
+args = ["--check"]
+auto = true
+expect = [
+    "The summary names the alternate address as the computer, and the full address as not used.",
+]
+require_log = ["Remote computer: {host} (the file's alternate address)", "Full address, not used: intranet.invalid"]
+forbid_log = ["signed in to the remote computer"]
+
+[[case]]
+id = "I3"
+area = "drives"
+title = "A drive's name can't be a drive itself"
+group = "drive-names"
+test_server = true
+rdp = { "drivestoredirect" = "s:*(/tmp);/tmp(*);%(/tmp);DynamicDrives(/tmp);work(/tmp)" }
+args = ["/w:1600", "/h:900", "--allow=drives"]
+auto = true
+expect = [
+    "Only work(/tmp) is shared; the other four are skipped as not plain names.",
+]
+require_log = ["drives: sharing work(/tmp); skipped *(/tmp) (not a plain name)", "Loading device service drive [work]", "signed in to the remote computer"]
+forbid_log = ["Loading device service drive [home]", "Loading device service drive [_tmp]", "Loading device service drive [*]", "Loading device service drive [gvfs]"]
+
+# --- Remembered consent and the KDC proxy (review finding 11): one settings folder of
+# their own, so "don't ask again" is kept for these three only, never in yours.
+
+[[case]]
+id = "A33"
+area = "connection"
+title = "Untrusted file: allow the clipboard and don't ask again"
+group = "consent-remember"
+test_server = true
+config = "consent-kdc"
+answers = [["Allow which?", "1"], ["Connect to ", "y"], ["Don't ask again", "y"]]
+args = ["/w:1600", "/h:900"]
+rdp = { "drivestoredirect" = "s:*", "redirectclipboard" = "i:1", "redirectprinters" = "i:0", "redirectsmartcards" = "i:0", "redirectwebauthn" = "i:0" }
+consent = true
+auto = true
+expect = [
+    "Asked with a settings folder nobody used, the runner allows 1, connects, and says don't ask again.",
+    "It connects with the clipboard allowed and keeps the answer for this computer.",
+]
+require_log = ["Allow which?", "allowed from this file: [Clipboard]", "consent: won't ask again for {host}", "signed in to the remote computer"]
+forbid_log = ["consent: not asking"]
+
+[[case]]
+id = "A34"
+area = "connection"
+title = "The same file again: no question, the clipboard still allowed"
+group = "consent-remembered"
+test_server = true
+config = "consent-kdc"
+after = ["A33"]
+args = ["/w:1600", "/h:900"]
+rdp = { "drivestoredirect" = "s:*", "redirectclipboard" = "i:1", "redirectprinters" = "i:0", "redirectsmartcards" = "i:0", "redirectwebauthn" = "i:0" }
+consent = true
+auto = true
+expect = [
+    "It connects without asking: A33's answer was kept.",
+    "The clipboard is allowed, the drives stay off.",
+]
+require_log = ["consent: not asking: you said not to ask again for {host}", "allowed from this file: [Clipboard]", "signed in to the remote computer"]
+forbid_log = ["Allow which?", "drives: sharing"]
+
+[[case]]
+id = "A35"
+area = "connection"
+title = "The same file with a KDC proxy added: asked again"
+group = "consent-kdc-proxy"
+test_server = true
+config = "consent-kdc"
+after = ["A33"]
+answers = [["Allow which?", ""], ["Connect to ", "n"]]
+args = ["/w:1600", "/h:900"]
+rdp = { "drivestoredirect" = "s:*", "redirectclipboard" = "i:1", "redirectprinters" = "i:0", "redirectsmartcards" = "i:0", "redirectwebauthn" = "i:0", "kdcproxyname" = "s:https://kdc.invalid/KdcProxy" }
+consent = true
+auto = true
+expect = [
+    "A33's answer doesn't hold: the file sends the Kerberos requests elsewhere.",
+    "The question names the KDC proxy; the runner answers none, then no, and it doesn't connect.",
+]
+require_log = ["KDC proxy: https://kdc.invalid/KdcProxy", "Allow which?", "not connecting: the file wasn't accepted"]
+forbid_log = ["consent: not asking", "signed in to the remote computer"]
+exit = "nonzero"
+
+# --- An .rtd from someone else (review finding 7)
+# In part unattended: the export imported from the command line in the home that wrote it
+# (whole: its drive, its accepted certificate, its log file) and in others (asked; refused,
+# allowed, or with no certificate stored; the log file never), and a copy elsewhere asked
+# about: scripts/consent-smoke.sh.
+[[case]]
+id = "U25"
+area = "launcher"
+title = "Your own export comes back whole; a copy, someone else's, is asked about"
+group = "export-from-elsewhere"
+test_server = true
+requires = ["launcher"]
+launcher = true
+no_connect = true
+before = ["--import={file}", "--allow=drives"]
+args = ["--manager"]
+rdp = { "drivestoredirect" = "s:work(/tmp)" }
+env = { XDG_DATA_HOME = "local/livetest/directory-data" }
+expect = [
+    { see = "The export is written.", do = ["Right-click U25 › Export with a Password…; any password, twice; save ~/U25.rtd."] },
+    { see = "Your own export comes back with no question: U25 (2).", do = ["☰ › Import Files… › ~/U25.rtd (its password); Keep Both."] },
+    { see = "A copy asks \"Allow what these connections ask for?\", naming Drives.", do = ["$ cp ~/U25.rtd ~/U25-copy.rtd", "☰ › Import Files… › ~/U25-copy.rtd (its password)."] },
+    { see = "Cancel Import adds nothing.", do = ["Cancel Import."] },
+    { see = "Don't Allow: U25 (3) comes in without the drive.", do = ["Import ~/U25-copy.rtd again: Don't Allow; Keep Both.", "Compare U25 (2) and U25 (3) in their editors' drives."] },
+    { see = "U25 (3) connects with no drive shared.", do = ["Connect U25 (3); close it.", "Then close the manager; remove ~/U25.rtd and ~/U25-copy.rtd."] },
+]
+require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: connected"]

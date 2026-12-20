@@ -412,10 +412,15 @@ impl Manager {
             });
             // Buttons at the end of the tab bar for the tab shown (no right-click menu).
             tab_bar.set_end_action_widget(Some(&self.tab_buttons()));
-            self.tabs.connect_n_pages_notify(move |_| {
-                if let Some(m) = me.upgrade() {
+            // While tabs show, they stay: the one in front now may have no entry in the
+            // tree (opened from a file, or its entry gone), and nothing would bring it back.
+            self.tabs.connect_n_pages_notify(move |t| {
+                let Some(m) = me.upgrade() else { return };
+                if t.n_pages() == 0 || m.right.visible_child_name().as_deref() != Some("tabs") {
                     m.show_right();
                 }
+                // Which sessions have a tab to show.
+                glib::idle_add_local_once(move || m.refresh_sessions());
             });
             // A tab chosen: its connection is selected in the tree (which shows the tab).
             let me4 = self.me.clone();
@@ -766,7 +771,7 @@ impl Manager {
         self.details.append(&buttons);
     }
 
-    /// The running sessions, with a Disconnect each.
+    /// The running sessions, with a Disconnect each, and a Show for those in a tab.
     pub fn refresh_sessions(self: &Rc<Self>) {
         while let Some(c) = self.sessions.first_child() {
             self.sessions.remove(&c);
@@ -779,6 +784,16 @@ impl Manager {
             let name = r.node.and_then(|n| store.as_ref().and_then(|s| s.dir.get(n).map(|x| s.dir.path(x.id))));
             let title = name.clone().unwrap_or_else(|| r.host.clone());
             let row = adw::ActionRow::builder().title(glib::markup_escape_text(&title).as_str()).subtitle(glib::markup_escape_text(&format!("{} · {}", r.host, if r.connected { "connected" } else { "connecting" })).as_str()).build();
+            if let Some(w) = l.view_widget(r.id).filter(|w| self.page_of(w).is_some()) {
+                let b = gtk::Button::builder().label("Show").valign(gtk::Align::Center).build();
+                let (me, w) = (self.me.clone(), w.downgrade());
+                b.connect_clicked(move |_| {
+                    if let (Some(m), Some(w)) = (me.upgrade(), w.upgrade()) {
+                        m.show_tab_of(&w);
+                    }
+                });
+                row.add_suffix(&b);
+            }
             let b = gtk::Button::builder().label("Disconnect").valign(gtk::Align::Center).build();
             let id = r.id;
             let lw = self.launcher.clone();
@@ -1015,12 +1030,17 @@ impl Manager {
     }
 
     /// The right side: the selected connection's tab if it has one, else the details.
+    /// With nothing selected (the directory locked or closed), the tabs while there are any.
     fn show_right(&self) {
-        match self.selected().and_then(|id| self.tab_of(id)) {
-            Some(page) => {
-                self.tabs.set_selected_page(&page);
-                self.right.set_visible_child_name("tabs");
-            }
+        match self.selected() {
+            Some(id) => match self.tab_of(id) {
+                Some(page) => {
+                    self.tabs.set_selected_page(&page);
+                    self.right.set_visible_child_name("tabs");
+                }
+                None => self.right.set_visible_child_name("details"),
+            },
+            None if self.tabs.n_pages() > 0 => self.right.set_visible_child_name("tabs"),
             None => self.right.set_visible_child_name("details"),
         }
     }
@@ -1072,6 +1092,7 @@ impl Manager {
     pub fn show_tab_of(&self, widget: &gtk::Widget) {
         if let Some(p) = self.page_of(widget) {
             self.tabs.set_selected_page(&p);
+            self.right.set_visible_child_name("tabs");
             self.win.present();
             widget.grab_focus();
         }
@@ -1327,6 +1348,30 @@ impl Manager {
                 let Some(l) = m.launcher() else { return };
                 let parent = into;
                 let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                // A file not exported here is someone else's: its connections bring in only
+                // what the user allows, as an .rdp file from elsewhere does.
+                let other = if crate::store::is_trusted(&p) {
+                    other
+                } else {
+                    let wanted = directory::import::requested(&other);
+                    let mut allowed = Vec::new();
+                    if !wanted.is_empty() {
+                        let names: Vec<&str> = wanted.iter().map(|r| r.label()).collect();
+                        let d = adw::AlertDialog::new(
+                            Some("Allow what these connections ask for?"),
+                            Some(&format!("The connections in {name} ask for access to: {}.\n\nThis file wasn't exported by rustytsc here. What you allow is kept with the connections.", names.join(", "))),
+                        );
+                        d.set_body_use_markup(false);
+                        d.add_responses(&[("cancel", "_Cancel Import"), ("deny", "_Don't Allow"), ("allow", "_Allow")]);
+                        d.set_close_response("cancel");
+                        match d.choose_future(Some(&m.win)).await.as_str() {
+                            "allow" => allowed = wanted,
+                            "deny" => {}
+                            _ => continue 'files,
+                        }
+                    }
+                    directory::import::restrict(&other, &allowed)
+                };
                 // Groups of the same name join; asked only when their own settings differ.
                 let diffs = l.store().as_ref().map(|s| directory::import::group_differences(&s.dir, parent, &other)).unwrap_or_default();
                 let groups = if diffs.is_empty() {
@@ -1411,7 +1456,7 @@ impl Manager {
                 answers.push((f.clone(), if r == "allow" { wanted } else { Vec::new() }));
             }
             let filter = move |p: &std::path::Path, file: &rdpfile::RdpFile| match answers.iter().find(|(a, _)| a == p) {
-                Some((_, allowed)) => rdpfile::trust::restrict(file, allowed),
+                Some((_, allowed)) => rdpfile::trust::restrict_for_import(file, allowed),
                 None => file.clone(),
             };
             let Some(l) = m.launcher() else { return };
@@ -1532,7 +1577,13 @@ impl Manager {
                     .await;
                     let Some(m) = me.upgrade() else { return };
                     match r {
-                        Ok(Ok(())) => m.toast(&format!("Exported to {}", path.display())),
+                        Ok(Ok(())) => {
+                            // Imported again from there, unchanged, it is the user's own.
+                            if let Err(e) = crate::store::record_saved(&path) {
+                                eprintln!("rustytsc: couldn't record the export as trusted: {e}");
+                            }
+                            m.toast(&format!("Exported to {}", path.display()))
+                        }
                         Ok(Err(e)) => m.toast(&format!("Couldn't export: {e}")),
                         Err(_) => m.toast("Couldn't export."),
                     }
@@ -1591,12 +1642,9 @@ fn collect_rdp(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>, depth: 
     }
 }
 
-/// The computer a connection reaches (its effective `full address`).
+/// The computer a connection reaches (see [`model::entry_computer`](crate::model::entry_computer)).
 fn computer(dir: &directory::Directory, id: NodeId) -> String {
-    match resolve::setting(dir, id, "full address") {
-        Some((directory::Value::Str(h), _)) => h,
-        _ => String::new(),
-    }
+    crate::model::entry_computer(dir, id).unwrap_or_default()
 }
 
 /// Whether a connection matches a search (lower case): its name, computer, notes or path.

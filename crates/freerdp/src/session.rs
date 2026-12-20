@@ -62,12 +62,24 @@ pub enum InputEvent {
     SyncLocks { toggle_states: u16 },
 }
 
+impl InputEvent {
+    /// The lock-key state this event sets on the server, if it sets one.
+    fn toggle_states(&self) -> Option<u16> {
+        match *self {
+            InputEvent::FocusIn { toggle_states } | InputEvent::SyncLocks { toggle_states } => Some(toggle_states),
+            _ => None,
+        }
+    }
+}
+
 enum Command {
     /// An input event, and when it was queued.
     Input(InputEvent, std::time::Instant),
     Clip(ClipCommand),
     Resize(u32, u32),
     GfxAck(u32),
+    /// Whether the server may send display updates (Suppress Output).
+    Display(bool),
     Layout(layout::Layout),
     Rail(crate::RailCommand),
     Disconnect,
@@ -172,6 +184,19 @@ impl SessionHandle {
     /// session has ended.
     pub fn ack_gfx_frame(&self, frame_id: u32) -> bool {
         let ok = self.tx.send(Command::GfxAck(frame_id)).is_ok();
+        if ok {
+            unsafe { sys::SetEvent(self.shared.wake.0) };
+        }
+        ok
+    }
+
+    /// Tell the server whether the picture is on screen (Suppress Output, MS-RDPBCGR
+    /// 2.2.11.3): off, it stops sending display updates until it is on again, then
+    /// redraws the desktop. Only sent when the state changes, and only if the server
+    /// supports it and the `rustytsc suppress output` setting is on (FreeRDP's
+    /// `SuppressOutput`). Returns false if the session has ended.
+    pub fn show_output(&self, shown: bool) -> bool {
+        let ok = self.tx.send(Command::Display(shown)).is_ok();
         if ok {
             unsafe { sys::SetEvent(self.shared.wake.0) };
         }
@@ -465,12 +490,17 @@ unsafe fn session_loop(
     }
 
     let mut handles = [std::ptr::null_mut::<c_void>(); sys::MAXIMUM_WAIT_OBJECTS as usize];
+    // The lock keys the handle last asked for. FreeRDP wants a focus-in after every
+    // activation (reconnects and server reactivations too), which sets them on the server.
+    let mut locks = 0u16;
+    // The picture isn't on screen (Suppress Output sent).
+    let mut hidden = false;
     loop {
         if sys::freerdp_shall_disconnect_context(ctx) != 0 {
             break;
         }
         if sys::freerdp_focus_required(instance) != 0 {
-            sys::freerdp_input_send_focus_in_event((*ctx).input, 0);
+            sys::freerdp_input_send_focus_in_event((*ctx).input, locks);
         }
         let n = sys::freerdp_get_event_handles(ctx, handles.as_mut_ptr(), (handles.len() - 1) as u32);
         if n == 0 {
@@ -487,11 +517,18 @@ unsafe fn session_loop(
             match rx.try_recv() {
                 Ok(Command::Input(ev, queued)) => {
                     shared.input_wait.add(queued.elapsed());
+                    locks = ev.toggle_states().unwrap_or(locks);
                     send_input(ctx, ev)
                 }
                 Ok(Command::Clip(c)) => crate::clipboard::send(ctx, c),
                 Ok(Command::Resize(w, h)) => state(ctx).display.request(w, h),
                 Ok(Command::GfxAck(id)) => crate::gfx::ack(&state(ctx).gfx_acks, id),
+                Ok(Command::Display(on)) => {
+                    if on == hidden {
+                        hidden = !on;
+                        suppress_output(ctx, hidden);
+                    }
+                }
                 Ok(Command::Layout(l)) => state(ctx).display.request_layout(&l),
                 Ok(Command::Rail(c)) => crate::rail::send(ctx, c),
                 Ok(Command::Disconnect) | Err(TryRecvError::Disconnected) => {
@@ -515,9 +552,13 @@ unsafe fn session_loop(
                 break;
             }
             eprintln!("reconnected");
-            match drop_stale_commands(ctx, rx) {
+            match drop_stale_commands(ctx, rx, &mut locks, &mut hidden) {
                 Some(reason) => return reason,
                 None => state(ctx).handler().reconnected(),
+            }
+            // A new connection starts with display updates on.
+            if hidden {
+                suppress_output(ctx, true);
             }
             continue;
         }
@@ -556,14 +597,17 @@ pub fn logged_off(error_info: u32) -> bool {
 /// After a reconnect: drop what was queued for the old connection. Input typed while
 /// the session was away isn't replayed into the new one (mstsc drops it too), frame
 /// acknowledgements and clipboard replies answer the old channels. The latest desktop
-/// size and layout still apply. `Some` if the local side ended the session meanwhile.
+/// size and layout still apply, and so do the lock keys (kept in `locks` for the
+/// focus-in the new connection gets). `Some` if the local side ended the session meanwhile.
 ///
 /// # Safety
 /// `ctx` must be the live context, on the session thread.
-unsafe fn drop_stale_commands(ctx: *mut sys::rdpContext, rx: &Receiver<Command>) -> Option<DisconnectReason> {
+unsafe fn drop_stale_commands(ctx: *mut sys::rdpContext, rx: &Receiver<Command>, locks: &mut u16, hidden: &mut bool) -> Option<DisconnectReason> {
     loop {
         match rx.try_recv() {
-            Ok(Command::Input(..) | Command::Clip(_) | Command::GfxAck(_) | Command::Rail(_)) => {}
+            Ok(Command::Input(ev, _)) => *locks = ev.toggle_states().unwrap_or(*locks),
+            Ok(Command::Clip(_) | Command::GfxAck(_) | Command::Rail(_)) => {}
+            Ok(Command::Display(on)) => *hidden = !on,
             Ok(Command::Resize(w, h)) => state(ctx).display.request(w, h),
             Ok(Command::Layout(l)) => state(ctx).display.request_layout(&l),
             Ok(Command::Disconnect) | Err(TryRecvError::Disconnected) => {
@@ -572,6 +616,23 @@ unsafe fn drop_stale_commands(ctx: *mut sys::rdpContext, rx: &Receiver<Command>)
             }
             Err(TryRecvError::Empty) => return None,
         }
+    }
+}
+
+/// Send Suppress Output: display updates off (`hidden`), or on again for the whole
+/// desktop. FreeRDP sends nothing when the server doesn't support it or the setting is off.
+///
+/// # Safety
+/// `ctx` must be the live, connected context, on the session thread.
+unsafe fn suppress_output(ctx: *mut sys::rdpContext, hidden: bool) {
+    let update = &*(*ctx).update;
+    let Some(send) = update.SuppressOutput else { return };
+    let s = SettingsRef::from_raw((*ctx).settings);
+    let (w, h) = (s.get_u32(sys::FreeRDP_Settings_Keys_UInt32::FreeRDP_DesktopWidth), s.get_u32(sys::FreeRDP_Settings_Keys_UInt32::FreeRDP_DesktopHeight));
+    // An inclusive rectangle.
+    let area = sys::RECTANGLE_16 { left: 0, top: 0, right: w.saturating_sub(1).min(u16::MAX as u32) as u16, bottom: h.saturating_sub(1).min(u16::MAX as u32) as u16 };
+    if send(ctx, u8::from(!hidden), if hidden { std::ptr::null() } else { &area }) == 0 {
+        eprintln!("suppress output: not sent");
     }
 }
 
@@ -1072,8 +1133,20 @@ unsafe extern "C" fn present_gateway_message(
             display_mandatory: display_mandatory != 0,
             consent_mandatory: consent_mandatory != 0,
         };
-        state_of(instance).handler().gateway_message(&msg) as sys::BOOL
+        let st = state_of(instance);
+        gateway_answer(&mut **st.handler(), &st.disconnect_requested, &msg) as sys::BOOL
     })
+}
+
+/// The handler's answer to a gateway message. A refusal ends the session: the gateway
+/// sends its terms again with every tunnel, so auto-reconnect would ask again before each
+/// attempt.
+fn gateway_answer(handler: &mut dyn Handler, stop: &AtomicBool, msg: &GatewayMessage) -> bool {
+    let ok = handler.gateway_message(msg);
+    if !ok {
+        stop.store(true, Ordering::SeqCst);
+    }
+    ok
 }
 
 /// Pick a smart card certificate (session thread). Writes `*choice` and returns 1, or
@@ -1330,6 +1403,22 @@ mod tests {
     }
 
     #[test]
+    fn refused_gateway_terms_end_the_session() {
+        struct Answer(bool);
+        impl Handler for Answer {
+            fn gateway_message(&mut self, _: &GatewayMessage) -> bool {
+                self.0
+            }
+        }
+        let msg = GatewayMessage { is_consent: true, text: "Terms".into(), display_mandatory: true, consent_mandatory: true };
+        let stop = AtomicBool::new(false);
+        assert!(gateway_answer(&mut Answer(true), &stop, &msg));
+        assert!(!stop.load(Ordering::SeqCst));
+        assert!(!gateway_answer(&mut Answer(false), &stop, &msg));
+        assert!(stop.load(Ordering::SeqCst), "a refusal must stop auto-reconnect");
+    }
+
+    #[test]
     fn wake_event_stays_set_until_reset() {
         // The session loop depends on this: manual-reset, so a wait doesn't clear it.
         unsafe {
@@ -1360,5 +1449,30 @@ mod tests {
         let step = -120i32;
         let f = sys::PTR_FLAGS_WHEEL | sys::PTR_FLAGS_WHEEL_NEGATIVE | ((step + 0x200) as u32 & sys::WheelRotationMask);
         assert_eq!(f & sys::WheelRotationMask, 0x188);
+    }
+
+    #[test]
+    fn lock_state_comes_from_focus_and_sync() {
+        assert_eq!(InputEvent::FocusIn { toggle_states: 0x2 }.toggle_states(), Some(0x2));
+        assert_eq!(InputEvent::SyncLocks { toggle_states: 0x6 }.toggle_states(), Some(0x6));
+        assert_eq!(InputEvent::SyncLocks { toggle_states: 0 }.toggle_states(), Some(0));
+        assert_eq!(InputEvent::Key { scancode: 0x45, down: true, repeat: false }.toggle_states(), None);
+        assert_eq!(InputEvent::MouseMove { x: 1, y: 2 }.toggle_states(), None);
+    }
+
+    #[test]
+    fn stale_commands_keep_the_lock_state() {
+        // drop_stale_commands only touches the context for Resize/Layout/Disconnect.
+        let (tx, rx) = channel();
+        let now = std::time::Instant::now();
+        tx.send(Command::Input(InputEvent::FocusIn { toggle_states: 0x2 }, now)).unwrap();
+        tx.send(Command::Input(InputEvent::Key { scancode: 0x1e, down: true, repeat: false }, now)).unwrap();
+        tx.send(Command::Input(InputEvent::SyncLocks { toggle_states: 0x6 }, now)).unwrap();
+        tx.send(Command::GfxAck(3)).unwrap();
+        let mut locks = 0;
+        let mut hidden = false;
+        assert!(unsafe { drop_stale_commands(std::ptr::null_mut(), &rx, &mut locks, &mut hidden) }.is_none());
+        assert_eq!(locks, 0x6);
+        assert!(rx.try_recv().is_err());
     }
 }

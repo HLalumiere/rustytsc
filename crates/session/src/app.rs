@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay_client_toolkit::reexports::calloop::LoopHandle;
 use smithay_client_toolkit::{
-    compositor::{CompositorHandler, CompositorState},
+    compositor::{CompositorHandler, CompositorState, Region},
     delegate_compositor, delegate_keyboard, delegate_output, delegate_pointer, delegate_registry,
     delegate_seat, delegate_shm, delegate_simple, delegate_subcompositor, delegate_xdg_shell, delegate_xdg_window,
     subcompositor::SubcompositorState,
@@ -102,6 +102,38 @@ const MAX_BUFFERS: usize = 4;
 /// Longest a shown graphics frame waits for a swap before it is acknowledged anyway.
 const ACK_AFTER: Duration = Duration::from_millis(50);
 
+/// The picture isn't on screen once no window has drawn for this long (minimized,
+/// hidden, on another workspace) or the app has held a tab's every buffer for it (a tab
+/// not shown). Frames are then acknowledged one at a time, every [`ACK_HIDDEN_EVERY`]:
+/// a server that waits for acknowledgements (Windows does) slows down to that pace
+/// instead of drawing at full rate for no one, and nothing piles up to catch up on: the
+/// frames still run as they come, and the first window or tab to draw again has the
+/// rest acknowledged at once.
+const HIDDEN_AFTER: Duration = Duration::from_millis(500);
+/// How often a frame is acknowledged while the picture isn't on screen.
+const ACK_HIDDEN_EVERY: Duration = Duration::from_millis(500);
+/// Frames left unacknowledged at most while the picture isn't on screen: a server that
+/// doesn't wait for acknowledgements has the rest acknowledged at once.
+const ACK_HIDDEN_MAX: usize = 8;
+
+/// Whether a window has stopped drawing: it waits for a frame callback the compositor
+/// hasn't sent for [`HIDDEN_AFTER`] since it last drew.
+fn stopped_drawing(frame_pending: bool, drawn_at: Option<Instant>, now: Instant) -> bool {
+    frame_pending && drawn_at.is_some_and(|t| now.saturating_duration_since(t) >= HIDDEN_AFTER)
+}
+
+/// How many of `pending` frames to acknowledge on a turn while the picture isn't on
+/// screen: one, and any past [`ACK_HIDDEN_MAX`].
+fn hidden_acks(pending: usize) -> usize {
+    pending.min(1).max(pending.saturating_sub(ACK_HIDDEN_MAX))
+}
+
+/// When the next frame may be acknowledged while the picture isn't on screen: one
+/// [`ACK_HIDDEN_EVERY`] after the last (now, if none).
+fn next_hidden_ack(last: Option<Instant>, now: Instant) -> Duration {
+    last.map_or(Duration::ZERO, |t| (t + ACK_HIDDEN_EVERY).saturating_duration_since(now))
+}
+
 /// One shm buffer and the regions it is missing compared to the shared desktop.
 struct Buf {
     buffer: Buffer,
@@ -134,6 +166,8 @@ struct Win {
     activated: bool,
     /// A frame callback is outstanding; wait for it before drawing again.
     frame_pending: bool,
+    /// When the frame it waits for was drawn.
+    drawn_at: Option<Instant>,
     bufs: Vec<Buf>,
     /// Desktop size the buffers were made for.
     buf_size: (u32, u32),
@@ -215,6 +249,10 @@ pub struct App {
     pressed: HashSet<u32>,
     /// evdev keys consumed by a local shortcut, whose release mustn't reach the server.
     swallowed: HashSet<u32>,
+    /// Scancodes still down on the server after keyboard focus left: released by
+    /// `release_timer` unless focus comes back to one of our surfaces with them held.
+    held_on_leave: HashSet<u32>,
+    release_timer: Option<smithay_client_toolkit::reexports::calloop::RegistrationToken>,
     /// Send the lock-key state with the next modifiers event (after keyboard enter).
     sync_locks: bool,
     /// The lock state the server was last told (num, caps), while we have keyboard focus.
@@ -242,6 +280,8 @@ pub struct App {
     /// The GPU (one EGL context for every window), unless shm is used (--renderer=shm,
     /// or EGL failed). Last, so it is dropped after every window's target.
     pub gpu: Option<Gpu>,
+    /// The GPU was lost while the graphics pipeline needed it: the session is ending.
+    gpu_lost: bool,
     /// Graphics frames run but not yet on screen, to acknowledge after the next swap.
     pub(super) pending_acks: Vec<u32>,
     /// How long pictures take from arriving to the screen, for the sound to wait as long.
@@ -270,8 +310,23 @@ pub struct App {
     signed_in_said: bool,
     /// Fallback for [`pending_acks`](Self::pending_acks) when no window draws.
     ack_timer: Option<smithay_client_toolkit::reexports::calloop::RegistrationToken>,
+    /// The picture isn't on screen: the last frame acknowledged one at a time
+    /// ([`HIDDEN_AFTER`]), None once a window or tab draws again.
+    hidden_ack: Option<Instant>,
+    /// The server was told the picture isn't on screen (Suppress Output).
+    output_hidden: bool,
+    /// Checks again once a window or tab could have stopped drawing ([`HIDDEN_AFTER`]).
+    shown_timer: Option<smithay_client_toolkit::reexports::calloop::RegistrationToken>,
     /// Shown in a tab of the rustytsc app (`--host-fd`) instead of a window of our own.
     hosted: Option<host::Hosted>,
+}
+
+/// Whether a window still has to draw `damage` that falls in its `view`: it waits for
+/// a frame callback to draw again. Not once that callback is [`ACK_AFTER`] late since
+/// the frame was drawn (`drawn_at`): a hidden or minimized window may never get it. A
+/// window not waiting has drawn what it could.
+fn owes_draw(frame_pending: bool, drawn_at: Option<Instant>, damage: &[Rect], view: Rect, now: Instant) -> bool {
+    frame_pending && drawn_at.is_some_and(|t| now.saturating_duration_since(t) < ACK_AFTER) && crate::desktop::touches(damage, view)
 }
 
 /// A desktop size in device pixels kept in the protocol's range (even width).
@@ -355,6 +410,8 @@ impl App {
             mods: Modifiers::default(),
             pressed: HashSet::new(),
             swallowed: HashSet::new(),
+            held_on_leave: HashSet::new(),
+            release_timer: None,
             sync_locks: false,
             locks_sent: None,
             conn: conn.clone(),
@@ -369,9 +426,13 @@ impl App {
             tx: None,
             last_serial: 0,
             gpu: gpu(conn),
+            gpu_lost: false,
             pending_acks: Vec::new(),
             picture: PictureDelay::default(),
             ack_timer: None,
+            hidden_ack: None,
+            output_hidden: false,
+            shown_timer: None,
             test: testpanel::TestPanel::default(),
             reconnecting: None,
             notice: None,
@@ -560,6 +621,7 @@ impl App {
             fullscreen: fullscreen.is_some(),
             activated: false,
             frame_pending: false,
+            drawn_at: None,
             bufs: Vec::new(),
             buf_size: (0, 0),
             commit_damage: Vec::new(),
@@ -617,16 +679,134 @@ impl App {
         }
         let shown = self.win.as_ref().map_or(0, |w| w.presented);
         self.present_main(qh);
-        if self.win.as_ref().map_or(0, |w| w.presented) != shown {
+        let swapped = self.win.as_ref().map_or(0, |w| w.presented) != shown;
+        if swapped {
             self.picture.committed();
-            // Frames that reached the screen with this swap are acknowledged now.
-            if !self.pending_acks.is_empty() {
-                self.flush_acks();
-            }
         }
         for i in 0..self.extras.len() {
             self.present_extra(i, qh);
         }
+        self.ack_drawn();
+        self.check_shown();
+    }
+
+    /// Tell the server when the picture stops or starts again reaching the screen
+    /// ([`HIDDEN_AFTER`]): with Suppress Output, it stops sending display updates (or the
+    /// slow acknowledgements slow it down, if it doesn't support that or the setting is
+    /// off). Keeps a timer going while a window or tab waits to draw, to notice the
+    /// wait outlasting [`HIDDEN_AFTER`].
+    pub(super) fn check_shown(&mut self) {
+        let now = Instant::now();
+        let hidden = self.not_shown(now);
+        if hidden != self.output_hidden {
+            self.output_hidden = hidden;
+            if crate::flags::debug("frames") {
+                eprintln!("frames: {}", if hidden { "not on screen: display updates suppressed" } else { "on screen: display updates allowed" });
+            }
+            if let Some(s) = &self.session {
+                s.show_output(!hidden);
+            }
+        }
+        if hidden || self.shown_timer.is_some() || !self.waiting_to_draw() {
+            return;
+        }
+        self.shown_timer = self
+            .loop_handle
+            .insert_source(Timer::from_duration(HIDDEN_AFTER), |_, _, app: &mut App| {
+                app.shown_timer = None;
+                app.check_shown();
+                TimeoutAction::Drop
+            })
+            .ok();
+    }
+
+    /// Whether a window waits for a frame callback, or a tab for the app to draw what
+    /// it was sent: either may turn out not to be on screen.
+    fn waiting_to_draw(&self) -> bool {
+        if let Some(h) = self.hosted.as_ref().filter(|h| !h.detached()) {
+            return h.waiting();
+        }
+        self.win.iter().chain(self.extras.iter()).any(|w| w.frame_pending)
+    }
+
+    /// Acknowledge the frames run once every window has drawn what they changed of its
+    /// part of the desktop (or can't draw it: see [`owes_draw`]).
+    pub(super) fn ack_drawn(&mut self) {
+        if self.win.is_none() || self.pending_acks.is_empty() {
+            return;
+        }
+        let full = {
+            let d = self.shared.desktop();
+            Rect { x: 0, y: 0, width: d.width as i32, height: d.height as i32 }
+        };
+        let now = Instant::now();
+        let owed = self.win.iter().chain(self.extras.iter()).any(|w| owes_draw(w.frame_pending, w.drawn_at, &w.damage, w.view.unwrap_or(full), now));
+        // Not on screen: the timer acknowledges them one at a time (see HIDDEN_AFTER).
+        if !owed && !self.not_shown(now) {
+            self.flush_acks();
+        }
+    }
+
+    /// Whether the picture has stopped reaching the screen ([`HIDDEN_AFTER`]): every
+    /// window of ours has stopped drawing, or the app holds every buffer of the tab.
+    /// RemoteApp windows, and a session with no window yet, are taken as shown.
+    fn not_shown(&self, now: Instant) -> bool {
+        if self.rail.is_some() {
+            return false;
+        }
+        if let Some(h) = self.hosted.as_ref().filter(|h| !h.detached()) {
+            return h.stalled(now, HIDDEN_AFTER);
+        }
+        let mut wins = self.win.iter().chain(self.extras.iter()).peekable();
+        wins.peek().is_some() && wins.all(|w| stopped_drawing(w.frame_pending, w.drawn_at, now))
+    }
+
+    /// The fallback timer for frames no window drew: acknowledge them all, or while the
+    /// picture isn't on screen one at a time ([`HIDDEN_AFTER`]), coming back for the
+    /// rest.
+    fn ack_late(&mut self) {
+        self.ack_timer = None;
+        let now = Instant::now();
+        if self.pending_acks.is_empty() {
+            return;
+        }
+        if !self.not_shown(now) {
+            self.flush_acks();
+            return;
+        }
+        let wait = next_hidden_ack(self.hidden_ack, now);
+        if wait.is_zero() {
+            if self.hidden_ack.is_none() && crate::flags::debug("frames") {
+                eprintln!("frames: not on screen: acknowledging one every {} ms", ACK_HIDDEN_EVERY.as_millis());
+            }
+            self.hidden_ack = Some(now);
+            let n = hidden_acks(self.pending_acks.len());
+            if let Some(s) = &self.session {
+                for id in self.pending_acks.drain(..n) {
+                    s.ack_gfx_frame(id);
+                }
+            } else {
+                self.pending_acks.clear();
+            }
+        }
+        self.arm_ack_timer();
+    }
+
+    /// Start the fallback timer for the frames not yet acknowledged, if it isn't going:
+    /// [`ACK_AFTER`], or while the picture isn't on screen until the next frame's turn.
+    fn arm_ack_timer(&mut self) {
+        if self.pending_acks.is_empty() || self.ack_timer.is_some() {
+            return;
+        }
+        let now = Instant::now();
+        let wait = if self.not_shown(now) { next_hidden_ack(self.hidden_ack, now) } else { ACK_AFTER };
+        self.ack_timer = self
+            .loop_handle
+            .insert_source(Timer::from_duration(wait), |_, _, app: &mut App| {
+                app.ack_late();
+                TimeoutAction::Drop
+            })
+            .ok();
     }
 
     /// Keep the last picture on screen while the server redraws everything (after a
@@ -678,6 +858,10 @@ impl App {
         }
         let Some(g) = self.gpu.as_mut() else {
             self.flush_acks();
+            // A channel set up for the GPU before it was lost: nothing can show it.
+            if self.shared.desktop().gpu_only() {
+                self.end_without_gpu("graphics pipeline frames without the GPU");
+            }
             return;
         };
         match g.run_gfx(frame) {
@@ -712,24 +896,19 @@ impl App {
             }
             Err(e) => self.lose_gpu(&format!("graphics pipeline: {e}")),
         }
-        // Normally the main window's next swap acknowledges the frame; a hidden or
-        // minimized window may not draw, so don't let the server wait longer than this.
-        if !self.pending_acks.is_empty() && self.ack_timer.is_none() {
-            self.ack_timer = self
-                .loop_handle
-                .insert_source(Timer::from_duration(ACK_AFTER), |_, _, app: &mut App| {
-                    app.ack_timer = None;
-                    app.flush_acks();
-                    TimeoutAction::Drop
-                })
-                .ok();
-        }
+        // Normally the frame is acknowledged once every window has drawn it; a hidden or
+        // minimized window may not draw, so don't let the server wait longer than this
+        // (or, the picture not on screen, have it slow down: see HIDDEN_AFTER).
+        self.arm_ack_timer();
     }
 
     /// Acknowledge the frames shown since the last call (they are on screen now).
     fn flush_acks(&mut self) {
         if let Some(t) = self.ack_timer.take() {
             self.loop_handle.remove(t);
+        }
+        if self.hidden_ack.take().is_some() && crate::flags::debug("frames") {
+            eprintln!("frames: on screen again: {} frame(s) acknowledged at once", self.pending_acks.len());
         }
         if let Some(s) = &self.session {
             for id in self.pending_acks.drain(..) {
@@ -741,21 +920,16 @@ impl App {
     }
 
     /// The GPU failed: say why, drop every window's target and then the context, and
-    /// draw with shm from now on (everything again). With the graphics pipeline on the
-    /// GPU there are no CPU pixels to fall back to, so the session ends instead.
+    /// draw with shm from now on (everything again). Once the graphics pipeline has the
+    /// desktop there are no CPU pixels to fall back to, so the session ends instead.
     fn lose_gpu(&mut self, why: &str) {
-        if self.gpu.as_ref().is_some_and(|g| g.pipeline_active()) {
-            eprintln!("{why}; the session can't go on without the GPU");
-            if let Some(s) = &self.session {
-                s.disconnect();
-            }
-            for win in self.win.iter_mut().chain(self.extras.iter_mut()) {
-                win.gl = None;
-            }
-            self.gpu = None;
+        if self.gpu.as_ref().is_some_and(|g| g.pipeline_active()) || self.shared.desktop().gpu_only() {
+            self.end_without_gpu(why);
             return;
         }
         eprintln!("{why}; switching to shm buffers");
+        // A graphics channel that opens from now on draws on the CPU.
+        self.shared.gpu_pipeline.store(false, Ordering::Release);
         let d = self.shared.desktop();
         let full = Rect { x: 0, y: 0, width: d.width as i32, height: d.height as i32 };
         drop(d);
@@ -766,9 +940,30 @@ impl App {
         self.gpu = None;
     }
 
+    /// End the session (once) because the graphics pipeline needs the GPU: drop every
+    /// window's target, the context, and the damage nothing can draw any more.
+    fn end_without_gpu(&mut self, why: &str) {
+        if !self.gpu_lost {
+            self.gpu_lost = true;
+            eprintln!("{why}; the session can't go on without the GPU");
+            if let Some(s) = &self.session {
+                s.disconnect();
+            }
+        }
+        for win in self.win.iter_mut().chain(self.extras.iter_mut()) {
+            win.gl = None;
+            win.damage.clear();
+            win.commit_damage.clear();
+            for b in &mut win.bufs {
+                b.pending.clear();
+            }
+        }
+        self.gpu = None;
+    }
+
     /// Draw the main window: its damage, scaled from its view to its size.
     fn present_main(&mut self, qh: &QueueHandle<Self>) {
-        let Self { win, pool, shared, gpu, loop_handle, .. } = self;
+        let Self { win, pool, shared, gpu, loop_handle, compositor, .. } = self;
         let Some(win) = win.as_mut() else { return };
         if !win.configured || win.frame_pending {
             return;
@@ -807,11 +1002,14 @@ impl App {
                 }
             }
             if let Some(t) = win.gl.as_mut() {
-                // A new window size needs a new frame even if the desktop didn't change.
-                if damage.is_empty() && t.output_size() == out {
+                // A new window size needs a new frame even if the desktop didn't change;
+                // changes outside the part it shows (another monitor's) need none.
+                if !crate::desktop::touches(&damage, win.view.unwrap_or(full)) && t.output_size() == out {
                     return;
                 }
                 let surface = win.window.wl_surface();
+                // The desktop is drawn opaque over the whole surface.
+                mark_opaque(compositor, surface, t, Some(win.size));
                 surface.frame(qh, surface.clone());
                 let started = Instant::now();
                 let drawn = g.draw(t, win.view.unwrap_or(full), out);
@@ -819,6 +1017,7 @@ impl App {
                 match drawn {
                     Ok(()) => {
                         win.frame_pending = true;
+                        win.drawn_at = Some(Instant::now());
                         win.presented += 1;
                         return;
                     }
@@ -830,6 +1029,10 @@ impl App {
             drop(desk);
             self.lose_gpu(&e);
             self.present_main(qh);
+            return;
+        }
+        // Without the GPU, a desktop the graphics pipeline has can't be shown.
+        if !desk.has_pixels() {
             return;
         }
         for b in &mut win.bufs {
@@ -890,6 +1093,7 @@ impl App {
         }
         win.window.commit();
         win.frame_pending = true;
+        win.drawn_at = Some(Instant::now());
         win.presented += 1;
     }
 
@@ -1240,10 +1444,15 @@ impl CompositorHandler for App {
         self.present(qh);
     }
 
-    /// Which output the window is on doesn't matter with one window (M2 uses it).
-    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+    /// Which screen a RemoteApp window is on decides its remote monitor; the desktop
+    /// windows don't need to know.
+    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, surface: &wl_surface::WlSurface, output: &wl_output::WlOutput) {
+        self.rail_surface_output(surface, output, true);
+    }
     /// See `surface_enter`.
-    fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+    fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, surface: &wl_surface::WlSurface, output: &wl_output::WlOutput) {
+        self.rail_surface_output(surface, output, false);
+    }
 }
 
 impl WindowHandler for App {
@@ -1369,20 +1578,43 @@ impl SeatHandler for App {
 
 impl KeyboardHandler for App {
     /// Focus gained: the lock-key state goes out with the modifiers event that follows.
-    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, surface: &wl_surface::WlSurface, serial: u32, _: &[u32], _: &[Keysym]) {
+    /// Coming from another of our surfaces, keys still held aren't released, and the
+    /// modifiers among them are pressed again after that focus-in (see [`lock_sync`]).
+    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, surface: &wl_surface::WlSurface, serial: u32, keys: &[u32], _: &[Keysym]) {
         self.last_serial = serial;
+        if let Some(t) = self.release_timer.take() {
+            self.loop_handle.remove(t);
+        }
+        let (kept, released) = still_held(std::mem::take(&mut self.held_on_leave), keys);
+        for sc in released {
+            self.send(InputEvent::Key { scancode: sc, down: false, repeat: false });
+        }
+        self.pressed.extend(kept);
+        self.swallowed.retain(|k| keys.contains(k));
         self.sync_locks = true;
         self.rail_focus(Some(surface));
         self.shortcuts.focus = Some(surface.clone());
         self.update_shortcuts();
     }
 
-    /// Focus lost: release every key the server thinks is down, so none stays stuck.
+    /// Focus lost: release every key the server thinks is down, so none stays stuck. That
+    /// waits a moment: Wayland sends leave before enter, and focus may only be moving to
+    /// another of our surfaces with the keys still held (Ctrl-click into another window).
     fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {
-        for sc in std::mem::take(&mut self.pressed) {
-            self.send(InputEvent::Key { scancode: sc, down: false, repeat: false });
+        self.held_on_leave.extend(std::mem::take(&mut self.pressed));
+        if let Some(t) = self.release_timer.take() {
+            self.loop_handle.remove(t);
         }
-        self.swallowed.clear();
+        let timer = Timer::from_duration(RELEASE_AFTER);
+        let token = self.loop_handle.insert_source(timer, |_, _, app: &mut App| {
+            app.release_timer = None;
+            app.release_held_on_leave();
+            TimeoutAction::Drop
+        });
+        match token {
+            Ok(t) => self.release_timer = Some(t),
+            Err(_) => self.release_held_on_leave(),
+        }
         self.locks_sent = None;
         self.rail_focus(None);
         // Relative mode needs the keyboard too (Ctrl+Alt+M is how it ends).
@@ -1413,15 +1645,56 @@ impl KeyboardHandler for App {
     fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, m: Modifiers, _: u32) {
         self.mods = m;
         let locks = (m.num_lock, m.caps_lock);
-        let toggle_states = (m.num_lock as u16) << 1 | (m.caps_lock as u16) << 2;
-        if std::mem::take(&mut self.sync_locks) {
-            self.send(InputEvent::FocusIn { toggle_states });
-            self.locks_sent = Some(locks);
-        } else if self.locks_sent.is_some_and(|sent| sent != locks) {
-            self.send(InputEvent::SyncLocks { toggle_states });
+        let events = lock_sync(std::mem::take(&mut self.sync_locks), locks, self.locks_sent, &self.pressed);
+        if !events.is_empty() {
             self.locks_sent = Some(locks);
         }
+        for ev in events {
+            self.send(ev);
+        }
     }
+}
+
+/// What to send for a modifiers event with lock state `locks` (num, caps): a focus-in
+/// after keyboard enter, a synchronize when the locks differ from those `sent`, else
+/// nothing. Both carry a Synchronize, which sets every key up on the server
+/// (MS-RDPBCGR 2.2.8.1.1.3.1.1.5), so the modifiers still `pressed` follow as key-downs.
+/// Other held keys aren't: a key-down would type them again, and their later key-up
+/// does nothing there.
+fn lock_sync(enter: bool, locks: (bool, bool), sent: Option<(bool, bool)>, pressed: &HashSet<u32>) -> Vec<InputEvent> {
+    let toggle_states = (locks.0 as u16) << 1 | (locks.1 as u16) << 2;
+    let sync = if enter {
+        InputEvent::FocusIn { toggle_states }
+    } else if sent.is_some_and(|s| s != locks) {
+        InputEvent::SyncLocks { toggle_states }
+    } else {
+        return Vec::new();
+    };
+    let mut held: Vec<u32> = pressed.iter().copied().filter(|&sc| keymap::is_modifier(sc)).collect();
+    held.sort_unstable();
+    let mut events = vec![sync];
+    events.extend(held.into_iter().map(|scancode| InputEvent::Key { scancode, down: true, repeat: false }));
+    events
+}
+
+impl App {
+    /// Release the keys held when focus left (it didn't come back to us).
+    fn release_held_on_leave(&mut self) {
+        for sc in std::mem::take(&mut self.held_on_leave) {
+            self.send(InputEvent::Key { scancode: sc, down: false, repeat: false });
+        }
+        self.swallowed.clear();
+    }
+}
+
+/// How long keys stay down on the server after keyboard focus leaves our surfaces.
+const RELEASE_AFTER: Duration = Duration::from_millis(100);
+
+/// Split the scancodes down on the server when focus left into those the keyboard still
+/// holds at enter (`keys`, evdev codes) and those to release.
+fn still_held(held: HashSet<u32>, keys: &[u32]) -> (HashSet<u32>, HashSet<u32>) {
+    let now: HashSet<u32> = keys.iter().filter_map(|&k| keymap::scancode(k)).collect();
+    held.into_iter().partition(|sc| now.contains(sc))
 }
 
 impl PointerHandler for App {
@@ -1629,6 +1902,25 @@ fn size_win(win: &mut Win, dw: u32, dh: u32, max: Option<(u32, u32)>) {
     }
 }
 
+/// Tell the compositor `surface` is opaque over `size` logical pixels from its corner
+/// (`None`: not known to be), if that changed since `target` last did. It then needn't
+/// blend it over what is below, nor draw that. (The EGL surface has alpha, for RemoteApp
+/// windows that need it.) Applies with the next commit: the swap.
+pub(crate) fn mark_opaque(compositor: &CompositorState, surface: &wl_surface::WlSurface, target: &mut Target, size: Option<(u32, u32)>) {
+    if target.opaque() == size {
+        return;
+    }
+    match size {
+        Some((w, h)) => {
+            let Ok(region) = Region::new(compositor) else { return };
+            region.add(0, 0, w as i32, h as i32);
+            surface.set_opaque_region(Some(region.wl_region()));
+        }
+        None => surface.set_opaque_region(None),
+    }
+    target.set_opaque(size);
+}
+
 /// Logical pixels per desktop pixel in a window `width` logical pixels wide that shows
 /// `shown` desktop pixels across; 1 until both are known.
 fn logical_per_pixel(width: u32, shown: u32) -> f64 {
@@ -1752,6 +2044,89 @@ fn drawn_area(frame: &freerdp::GfxFrame, desk: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn frames_wait_only_for_windows_that_will_draw_them() {
+        use super::{owes_draw, Rect, ACK_AFTER};
+        let at = std::time::Instant::now();
+        let r = |x, width| Rect { x, y: 0, width, height: 100 };
+        let (left, right) = (r(0, 100), r(100, 100));
+        // A window waiting to draw again owes damage on its part only.
+        assert!(owes_draw(true, Some(at), &[r(150, 10)], right, at));
+        assert!(!owes_draw(true, Some(at), &[r(150, 10)], left, at));
+        // One not waiting has drawn (or can't draw), so owes nothing.
+        assert!(!owes_draw(false, Some(at), &[r(150, 10)], right, at));
+        assert!(!owes_draw(false, None, &[r(150, 10)], right, at));
+        // One whose frame callback is late (hidden) doesn't hold the frames back.
+        assert!(owes_draw(true, Some(at), &[r(150, 10)], right, at + ACK_AFTER / 2));
+        assert!(!owes_draw(true, Some(at), &[r(150, 10)], right, at + ACK_AFTER));
+    }
+
+    #[test]
+    fn a_window_stops_drawing_once_its_frame_callback_is_long_late() {
+        use super::{stopped_drawing, ACK_AFTER, HIDDEN_AFTER};
+        let at = std::time::Instant::now();
+        // Late enough to stop holding frames back is not yet "not on screen".
+        assert!(!stopped_drawing(true, Some(at), at + ACK_AFTER));
+        assert!(!stopped_drawing(true, Some(at), at + HIDDEN_AFTER / 2));
+        assert!(stopped_drawing(true, Some(at), at + HIDDEN_AFTER));
+        // Not waiting for a callback (drawn, or nothing to draw) is on screen.
+        assert!(!stopped_drawing(false, Some(at), at + HIDDEN_AFTER * 4));
+        assert!(!stopped_drawing(true, None, at + HIDDEN_AFTER * 4));
+    }
+
+    #[test]
+    fn frames_not_on_screen_are_acknowledged_one_at_a_time() {
+        use super::{hidden_acks, next_hidden_ack, ACK_HIDDEN_EVERY, ACK_HIDDEN_MAX};
+        use std::time::Duration;
+        assert_eq!(hidden_acks(0), 0);
+        assert_eq!(hidden_acks(1), 1);
+        assert_eq!(hidden_acks(ACK_HIDDEN_MAX), 1);
+        // A server that doesn't wait for them has the rest acknowledged at once.
+        assert_eq!(hidden_acks(ACK_HIDDEN_MAX + 5), 5);
+        let at = std::time::Instant::now();
+        assert_eq!(next_hidden_ack(None, at), Duration::ZERO);
+        assert_eq!(next_hidden_ack(Some(at), at), ACK_HIDDEN_EVERY);
+        assert_eq!(next_hidden_ack(Some(at), at + ACK_HIDDEN_EVERY / 5), ACK_HIDDEN_EVERY * 4 / 5);
+        assert_eq!(next_hidden_ack(Some(at), at + ACK_HIDDEN_EVERY * 2), Duration::ZERO);
+    }
+
+    #[test]
+    fn keys_still_held_at_enter_stay_down() {
+        use std::collections::HashSet;
+        // Left Ctrl and A held when focus left; Ctrl still held at enter.
+        let held: HashSet<u32> = [0x1d, 0x1e].into();
+        let (kept, released) = super::still_held(held.clone(), &[29]);
+        assert_eq!(kept, [0x1d].into());
+        assert_eq!(released, [0x1e].into());
+        // Nothing held at enter: all released.
+        let (kept, released) = super::still_held(held, &[]);
+        assert!(kept.is_empty());
+        assert_eq!(released.len(), 2);
+        // Keys held at enter that weren't down on the server aren't pressed.
+        let (kept, released) = super::still_held(HashSet::new(), &[29, 56]);
+        assert!(kept.is_empty() && released.is_empty());
+    }
+
+    #[test]
+    fn keys_held_are_pressed_again_after_a_sync() {
+        use freerdp::InputEvent::{FocusIn, Key, SyncLocks};
+        use std::collections::HashSet;
+        let down = |scancode| Key { scancode, down: true, repeat: false };
+        // Ctrl kept at enter into another of our windows: down again after the focus-in.
+        let ctrl: HashSet<u32> = [0x1d].into();
+        assert_eq!(super::lock_sync(true, (true, false), None, &ctrl), [FocusIn { toggle_states: 0x2 }, down(0x1d)]);
+        // Focus from another app: nothing held, the focus-in alone.
+        assert_eq!(super::lock_sync(true, (false, true), Some((false, false)), &HashSet::new()), [FocusIn { toggle_states: 0x4 }]);
+        // Caps Lock pressed with Shift, Win and A held: Shift and Win again, not Caps Lock
+        // (that would toggle it) nor A (that would type it again).
+        let held: HashSet<u32> = [0x3a, 0x1e, 0x2a, 0x15b].into();
+        let ev = super::lock_sync(false, (false, true), Some((false, false)), &held);
+        assert_eq!(ev, [SyncLocks { toggle_states: 0x4 }, down(0x2a), down(0x15b)]);
+        // Locks unchanged, or not focused yet: nothing.
+        assert!(super::lock_sync(false, (false, true), Some((false, true)), &held).is_empty());
+        assert!(super::lock_sync(false, (false, true), None, &held).is_empty());
+    }
 
     #[test]
     fn cursor_scale_follows_the_monitor_shown() {

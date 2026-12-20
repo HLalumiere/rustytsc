@@ -47,14 +47,202 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      # The target folder holds FreeRDP's CMake build too (about 10 minutes cold).
+      # The target folder holds FreeRDP's CMake build too (about 10 minutes cold), in
+      # freerdp-sys's own output: a workspace crate, so kept only with
+      # cache-workspace-crates. The smoke job reads the same cache.
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: debug
+          cache-workspace-crates: true
       - name: Build
         run: cargo build --workspace --all-targets --locked
       - name: Unit tests
         run: cargo test --workspace --locked
       - name: Clippy
         run: cargo clippy --no-deps --workspace --all-targets --locked -- -D warnings
+
+  # The smoke tests (docs/SMOKE-PLAN.md), each on a headless sway with a private bus,
+  # keyring and sound server (tests/smoke/headless-env.sh): the test server end to end,
+  # the manager's tabs and the app's preferences with fake sessions, the session's window,
+  # the app's dialogs and questions, shortcuts, input, several outputs, sign-in, the
+  # clipboard, remote sound, the display and the pointer, drives and location, and sound,
+  # clipboard and drives after a reconnect, on our own test server (tests/testserver),
+  # files from elsewhere and the keyring's prompt, and the live cases that need no one
+  # (livetest run --unattended). Each step runs even when an earlier one failed, so one
+  # failure doesn't hide the others. Started by hand (workflow_dispatch), remote sound
+  # plays for ten minutes instead of 90 s.
+  smoke:
+    name: Smoke tests (headless desktop)
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+      - name: Build dependencies and the headless desktop
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends $APT_PACKAGES \
+            sway grim wl-clipboard dbus dbus-user-session gnome-keyring gcr \
+            pipewire pipewire-pulse wireplumber pulseaudio-utils openssl python3 python3-gi
+      - uses: dtolnay/rust-toolchain@stable
+      # The same environment as the test job's when the cache is looked up: rust-cache's
+      # key covers every CARGO* variable.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: debug
+          cache-workspace-crates: true
+          save-if: false
+      # The scripts and the runner look for the build here (else ~/.cache/rustytsc/target).
+      - name: Where the build goes
+        run: echo "CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target" >> "$GITHUB_ENV"
+      # The test server is a FreeRDP build of its own (a few minutes), kept per FreeRDP.
+      - name: FreeRDP's commit
+        id: freerdp
+        run: echo "commit=$(git rev-parse HEAD:vendor/FreeRDP)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/rustytsc/test-server
+          key: test-server-v2-${{ runner.os }}-${{ steps.freerdp.outputs.commit }}
+      - name: Build
+        id: build
+        run: cargo build --workspace --all-targets --locked
+      # The runner has no GPU: the sessions render with EGL on llvmpipe, and a session
+      # that falls back to no EGL fails rather than skipping what needs it.
+      - name: The test server, end to end
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: bash tests/smoke/headless-env.sh bash scripts/test-server.sh
+      - name: The manager's tabs
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: bash tests/smoke/headless-env.sh bash scripts/tabs-smoke.sh
+      - name: The app's preferences
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: bash tests/smoke/headless-env.sh bash scripts/prefs-smoke.sh
+      - name: The session's own window
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          SMOKE_REQUIRE_GPU: 1
+        run: bash tests/smoke/headless-env.sh bash scripts/session-smoke.sh
+      - name: The app's dialogs, manager and questions
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: bash tests/smoke/headless-env.sh bash scripts/launcher-smoke.sh
+      - name: Shortcuts to the remote computer
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: bash tests/smoke/headless-env.sh bash scripts/shortcut-smoke.sh
+      - name: Keys, buttons, locks, the microphone and the bar
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: bash tests/smoke/headless-env.sh bash scripts/input-smoke.sh
+      - name: Several outputs and 125 %
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          SMOKE_REQUIRE_GPU: 1
+        run: bash tests/smoke/headless-env.sh bash scripts/outputs-smoke.sh
+      - name: Sign-in and the server's end, on our own test server
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: bash tests/smoke/headless-env.sh bash scripts/rt-server-smoke.sh
+      # Without FUSE: no new privileges, so fusermount3 can't mount, as in the Flatpak.
+      # The FUSE half skips until a run shows /dev/fuse works here (then fuse3 and
+      # SMOKE_REQUIRE_FUSE).
+      - name: The clipboard, on our own test server
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          SMOKE_REQUIRE_GI: 1
+          SMOKE_REQUIRE_NOFUSE: 1
+          SMOKE_REQUIRE_APP: 1
+        run: bash tests/smoke/headless-env.sh bash scripts/clip-smoke.sh
+      # The tone plays only to the private PipeWire's null sink, recorded there.
+      - name: Remote sound, on our own test server
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          SMOKE_REQUIRE_PIPEWIRE: 1
+          SMOKE_SOAK: ${{ github.event_name == 'workflow_dispatch' && '600' || '90' }}
+        run: bash tests/smoke/headless-env.sh bash scripts/sound-smoke.sh
+      - name: The display and the pointer, on our own test server
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          SMOKE_REQUIRE_GPU: 1
+        run: bash tests/smoke/headless-env.sh bash scripts/display-smoke.sh
+      # H4 (the system FreeRDP build) is skipped here: it needs the client built a second
+      # time, with --features system.
+      - name: The graphics pipeline, on our own test server
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          SMOKE_REQUIRE_GPU: 1
+          SMOKE_REQUIRE_H264: 1
+        run: bash tests/smoke/headless-env.sh bash scripts/gfx-smoke.sh
+      - name: Classic drawing and a hidden tab with video, on our own test server
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: bash tests/smoke/headless-env.sh bash scripts/classic-smoke.sh
+      - name: Drives and location, on our own test server
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: bash tests/smoke/headless-env.sh bash scripts/devices-smoke.sh
+      - name: Files from elsewhere and the keyring's prompt
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          SMOKE_REQUIRE_PROMPTER: 1
+        run: bash tests/smoke/headless-env.sh bash scripts/consent-smoke.sh
+      - name: Sound, clipboard and drives after a reconnect, on our own test server
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          SMOKE_REQUIRE_PIPEWIRE: 1
+        run: bash tests/smoke/headless-env.sh bash scripts/reconnect-smoke.sh
+      - name: The live cases that need no one
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: bash scripts/live-smoke.sh --results-dir "$RUNNER_TEMP/live"
+      - name: Logs and pictures
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-logs
+          path: |
+            local/livetest/logs
+            local/livetest/test-server.log
+            ${{ runner.temp }}/live
+            /tmp/rt-tabs/*.log
+            /tmp/rt-tabs/*.png
+            /tmp/rt-prefs/*.log
+            /tmp/rt-prefs/*.png
+            /tmp/rt-session/*.log
+            /tmp/rt-session/*.ppm
+            /tmp/rt-launcher/*.log
+            /tmp/rt-launcher/*/*.log
+            /tmp/rt-launcher/*/*.png
+            /tmp/rt-launcher/*/*.ppm
+            /tmp/rt-launcher/U11/uris
+            /tmp/rt-launcher/U11/*.runs
+            /tmp/rt-launcher/R7/got
+            /tmp/rt-launcher/R7/out
+            /tmp/rt-sway/*.log
+            /tmp/rt-input/*.log
+            /tmp/rt-input/*.ppm
+            /tmp/rt-input/got
+            /tmp/rt-input/diff
+            /tmp/rt-outputs/*.log
+            /tmp/rt-outputs/*.ppm
+            /tmp/rt-outputs/*.txt
+            /tmp/rt-outputs/*/*.log
+            /tmp/rt-rtserver/*.log
+            /tmp/rt-clip/*.log
+            /tmp/rt-clip/*/*.log
+            /tmp/rt-sound/*.log
+            /tmp/rt-sound/*.wav
+            /tmp/rt-display/*.log
+            /tmp/rt-display/*.ppm
+            /tmp/rt-display/*/*.log
+            /tmp/rt-gfx/*.log
+            /tmp/rt-gfx/*.ppm
+            /tmp/rt-gfx/*/*.log
+            /tmp/rt-classic/*.log
+            /tmp/rt-classic/*.ppm
+            /tmp/rt-classic/*/*.log
+            /tmp/rt-devices/*.log
+            /tmp/rt-consent/*.log
+            /tmp/rt-consent/*/*.log
+            /tmp/rt-consent/*.png
+            /tmp/rt-reconnect/*.log
+          if-no-files-found: ignore
+          retention-days: 7
 
   audit:
     name: Dependency advisories
@@ -199,17 +387,49 @@ jobs:
         with:
           name: deb
           path: dist
+      # From Cargo.lock alone, by our own script: every crate's URL and hash it gives
+      # ends up in the signed bundle, so nothing fetched at build time decides them.
       - name: The Rust crates' sources (no network while building)
         run: |
           rm -f dist/*.deb
-          pip install --quiet aiohttp toml tomlkit
-          curl -sSfL -o /tmp/flatpak-cargo-generator.py https://raw.githubusercontent.com/flatpak/flatpak-builder-tools/master/cargo/flatpak-cargo-generator.py
-          python3 /tmp/flatpak-cargo-generator.py Cargo.lock -o packaging/cargo-sources.json
+          python3 -I scripts/cargo-sources.py Cargo.lock packaging/cargo-sources.json
       - uses: flatpak/flatpak-github-actions/flatpak-builder@v6
         with:
           bundle: rustytsc.flatpak
           manifest-path: packaging/io.github.hlalumiere.rustytsc.yml
           cache-key: flatpak-builder-${{ github.sha }}
+      # R13: the bundle installed for the user, as people install it, and run with
+      # flatpak run (scripts/flatpak-smoke.sh): its notification-area icon registers by its
+      # connection's unique name, which the bus proxy allows (it refuses the well-known
+      # org.kde.StatusNotifierItem-PID-N). The runtime is the image's (system-wide); the
+      # image has no package manager, so the bus, the stand-in watcher and gdbus come from
+      # that runtime, and the display is the image's Xvfb (which flatpak-builder's
+      # xvfb-run uses too).
+      - name: The Flatpak's notification-area icon
+        env:
+          SMOKE_REQUIRE_FLATPAK: 1
+        run: |
+          flatpak --version
+          flatpak --user install -y --noninteractive --bundle rustytsc.flatpak
+          flatpak list --all --columns=application,branch,version,installation,runtime
+          for t in Xvfb xvfb-run dbus-daemon dbus-run-session python3 gdbus sway xdg-dbus-proxy bwrap; do
+            echo "$t: $(command -v "$t" || echo none)"
+          done
+          python3 -c 'import gi; print("python3 gi", gi.__version__)' || true
+          ls -l /etc/machine-id || true
+          bash scripts/flatpak-smoke.sh
+      - name: The Flatpak's logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: flatpak-smoke-logs
+          path: |
+            /tmp/rt-flatpak/*.log
+            /tmp/rt-flatpak/*.conf
+            /tmp/rt-flatpak/*.display
+            /tmp/rt-flatpak/home/.var/app/io.github.hlalumiere.rustytsc/config/rustytsc/app.toml
+          if-no-files-found: ignore
+          retention-days: 7
 
   # A v* tag: once everything above passed, a GitHub release with the packages. Its
   # notes are the annotated tag's message. Before 1.0 every release is a beta (a

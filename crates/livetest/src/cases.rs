@@ -138,6 +138,13 @@ pub struct Case {
     /// runner passes `--connect-untrusted` (the file stays restricted, but no question).
     #[serde(default)]
     pub consent: bool,
+    /// A settings folder of its own (`XDG_CONFIG_HOME`), `local/livetest/config/NAME`:
+    /// emptied at the start of each run and shared by the cases that name it, so what a
+    /// case remembers (a consent answer kept with "don't ask again") is the run's own,
+    /// never yours, and reaches the cases that name the same folder and no other. For a
+    /// launcher case it replaces the launcher cases' shared folder.
+    #[serde(default)]
+    pub config: Option<String>,
     /// Sign the file with the run's throwaway certificate: `valid`, or `tampered` (signed,
     /// then a drive added outside the signature).
     #[serde(default)]
@@ -163,6 +170,11 @@ pub struct Case {
     /// then judges; as a group's last case it closes the session itself.
     #[serde(default)]
     pub auto: bool,
+    /// An automatic case that still needs your hands: a click in a dialog, a password typed
+    /// into the keyring's prompt. `livetest run --unattended` leaves it out (and the cases
+    /// that run after it).
+    #[serde(default)]
+    pub attended: bool,
     /// Cases whose effect this one needs (A26 signs in with what A25 saved). They run
     /// earlier in the catalogue, and the runner adds them when you pick this one alone.
     #[serde(default)]
@@ -267,6 +279,9 @@ impl Target {
     }
 }
 
+/// The launcher's directory options (crates/launcher/src/args.rs): each goes without a file.
+const DIRECTORY_OPTIONS: [&str; 5] = ["--manager", "--list", "--connect", "--import", "--directory-password"];
+
 impl Catalogue {
     /// Parse and check the catalogue: unique ids, known option values, and sessions whose
     /// members exist once each and carry no setup of their own.
@@ -305,10 +320,25 @@ impl Catalogue {
             if let Some(s) = &case.sign {
                 check("sign", s, &["valid", "tampered"])?;
             }
+            if let Some(name) = &case.config {
+                if name.is_empty() || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+                    return Err(format!("case {}: config must be a name of a-z, 0-9 and -, not {name:?}", case.id));
+                }
+            }
+            if case.attended && !case.auto {
+                return Err(format!("case {}: attended is for an automatic case that still needs your hands", case.id));
+            }
             if let Some(k) = &case.kill {
                 check("kill", k, &["app", "session"])?;
                 if !case.launcher || !case.auto || case.session.is_some() || case.no_connect {
                     return Err(format!("case {}: kill is for an automatic launcher case alone that connects its file", case.id));
+                }
+            }
+            // The launcher takes a file or a directory option, not both (U25 once gave
+            // --manager with its file, and the launcher ended at once).
+            if case.launcher && !case.no_connect {
+                if let Some(a) = case.args.iter().find(|a| DIRECTORY_OPTIONS.iter().any(|o| a == o || a.starts_with(&format!("{o}=")))) {
+                    return Err(format!("case {}: {a} goes without the case's file: set no_connect = true", case.id));
                 }
             }
             for v in case.rdp.values() {
@@ -345,6 +375,24 @@ impl Catalogue {
         out
     }
 
+    /// For `--unattended`: the first case `case` runs after, directly or through others,
+    /// that can't run with no one there, if any.
+    pub fn unattended_blocker(&self, case: &Case) -> Option<&str> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut todo: Vec<&str> = case.after.iter().map(String::as_str).collect();
+        while let Some(id) = todo.pop() {
+            let Some(before) = self.cases.iter().find(|c| c.id == id) else { continue };
+            if !seen.insert(id) {
+                continue;
+            }
+            if !before.runs_unattended() {
+                return Some(&before.id);
+            }
+            todo.extend(before.after.iter().map(String::as_str));
+        }
+        None
+    }
+
     /// Copy each session's setup into its members.
     fn join_sessions(&mut self) -> Result<(), String> {
         let mut ids = std::collections::BTreeSet::new();
@@ -375,10 +423,11 @@ impl Catalogue {
                     || case.sign.is_some()
                     || case.test_server
                     || case.certificate_question
-                    || !case.answers.is_empty();
+                    || !case.answers.is_empty()
+                    || case.config.is_some();
                 if own {
                     return Err(format!(
-                        "case {id} is in session {} but sets its own setup (rdp, raw, args, env, encoding, credentials, build, no_connect, sign, test_server, certificate_question or answers)",
+                        "case {id} is in session {} but sets its own setup (rdp, raw, args, env, encoding, credentials, build, no_connect, sign, test_server, certificate_question, answers or config)",
                         s.id
                     ));
                 }
@@ -421,6 +470,17 @@ impl Catalogue {
         out
     }
 
+    /// `{host}` in the log lines the test server's cases require or forbid, filled with
+    /// its address (its port can change: see `testserver::port`). The remote computer's
+    /// cases keep theirs as written: its name is never in a check.
+    pub fn fill_test_server_logs(&mut self, host: &str) {
+        for case in self.cases.iter_mut().filter(|c| c.test_server) {
+            for line in case.require_log.iter_mut().chain(case.forbid_log.iter_mut()) {
+                *line = line.replace("{host}", host);
+            }
+        }
+    }
+
     /// Read `path`.
     pub fn load(path: &Path) -> Result<Self, String> {
         Self::parse(&std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?)
@@ -442,6 +502,12 @@ impl Case {
     /// Whether it needs the test server.
     pub fn needs_test_server(&self) -> bool {
         self.needs_remote() && self.test_server
+    }
+
+    /// Whether `livetest run --unattended` runs it: automatic, needing no hands and no
+    /// remote computer (the test server, or no connection).
+    pub fn runs_unattended(&self) -> bool {
+        self.auto && !self.attended && !self.needs_host()
     }
 
     /// Whether it uses the monitors picked for the multi-monitor cases.
@@ -591,12 +657,37 @@ mod tests {
         assert!(Catalogue::parse(&with("launcher=true\nauto=true\nkill=\"server\"")).is_err());
         assert!(Catalogue::parse(&with("launcher=true\nkill=\"session\"")).is_err(), "not automatic");
         assert!(Catalogue::parse(&with("auto=true\nkill=\"session\"")).is_err(), "not the launcher");
+        // A directory option goes without the case's file: only with no_connect.
+        assert!(Catalogue::parse(&with("launcher=true\nargs=[\"--manager\"]")).is_err());
+        assert!(Catalogue::parse(&with("launcher=true\nargs=[\"--connect=U1\"]")).is_err());
+        assert!(Catalogue::parse(&with("launcher=true\nno_connect=true\nargs=[\"--manager\"]")).is_ok());
+        assert!(Catalogue::parse(&with("launcher=true\nargs=[\"--managerial\"]")).is_ok(), "not a directory option");
         // A session's members take it from the session, and set none of their own.
         let member = one.replace("group=\"g\"\n", "");
         let session = format!("[[session]]\nid=\"s\"\ntitle=\"t\"\ncases=[\"X\"]\ntest_server=true\n{answers}\n");
         let c = Catalogue::parse(&format!("{session}{member}")).unwrap();
         assert!(c.cases[0].test_server && c.cases[0].answers.len() == 1);
         assert!(Catalogue::parse(&format!("{session}{}", member.replace("expect", "test_server=true\nexpect"))).is_err());
+    }
+
+    #[test]
+    fn settings_folders_and_the_test_servers_address() {
+        let one = "[[case]]\nid=\"X\"\narea=\"a\"\ntitle=\"t\"\ngroup=\"g\"\ntest_server=true\nrequire_log=[\"for {host}\"]\nforbid_log=[\"not {host}\"]\nexpect=[\"p\"]\n";
+        let with = |extra: &str| one.replace("expect", &format!("{extra}\nexpect"));
+        assert_eq!(Catalogue::parse(&with("config=\"consent-kdc\"")).unwrap().cases[0].config.as_deref(), Some("consent-kdc"));
+        // A plain name: it becomes a folder under local/livetest/config.
+        for bad in ["\"\"", "\"../x\"", "\"A\"", "\"a/b\""] {
+            assert!(Catalogue::parse(&with(&format!("config={bad}"))).is_err(), "{bad}");
+        }
+        // A session's members take their folder from no one: they share the connection.
+        let member = one.replace("group=\"g\"\n", "").replace("test_server=true\n", "");
+        let session = "[[session]]\nid=\"s\"\ntitle=\"t\"\ncases=[\"X\"]\n";
+        assert!(Catalogue::parse(&format!("{session}{}", member.replace("expect", "config=\"c\"\nexpect"))).is_err());
+        // {host} in the test server's checks is its address; elsewhere it stays.
+        let mut c = Catalogue::parse(&format!("{one}{}", one.replace("\"X\"", "\"Y\"").replace("\"g\"", "\"h\"").replace("test_server=true\n", ""))).unwrap();
+        c.fill_test_server_logs("127.0.0.1:1234");
+        assert_eq!((c.cases[0].require_log[0].as_str(), c.cases[0].forbid_log[0].as_str()), ("for 127.0.0.1:1234", "not 127.0.0.1:1234"));
+        assert_eq!(c.cases[1].require_log[0], "for {host}");
     }
 
     #[test]
@@ -608,6 +699,21 @@ mod tests {
         assert_eq!(picked.into_iter().collect::<Vec<_>>(), ["A", "B", "C"]);
         assert!(Catalogue::parse(&format!("{}{}", case("B", "\"A\""), case("A", ""))).is_err(), "after a later case");
         assert!(Catalogue::parse(&case("B", "\"Z\"")).is_err(), "after no case");
+    }
+
+    #[test]
+    fn unattended_runs_automatic_cases_that_need_no_one() {
+        let case = |id: &str, extra: &str| format!("[[case]]\nid=\"{id}\"\narea=\"a\"\ntitle=\"t\"\ngroup=\"{id}\"\ntest_server=true\n{extra}\nexpect=[\"p\"]\n");
+        let text = [case("A", "auto=true\nattended=true"), case("B", "auto=true\nafter=[\"A\"]"), case("C", "auto=true\nafter=[\"B\"]"), case("D", "auto=true"), case("E", "")].concat();
+        let c = Catalogue::parse(&text).unwrap();
+        let get = |id: &str| c.cases.iter().find(|x| x.id == id).unwrap();
+        let runs: Vec<&str> = c.cases.iter().filter(|x| x.runs_unattended()).map(|x| x.id.as_str()).collect();
+        assert_eq!(runs, ["B", "C", "D"], "not attended A, nor E that asks for a verdict");
+        assert_eq!(c.unattended_blocker(get("C")), Some("A"), "through B");
+        assert_eq!(c.unattended_blocker(get("D")), None);
+        // A case on the remote computer needs someone to name it.
+        assert!(!Catalogue::parse(&case("R", "auto=true").replace("test_server=true\n", "")).unwrap().cases[0].runs_unattended());
+        assert!(Catalogue::parse(&case("X", "attended=true")).is_err(), "attended but not automatic");
     }
 
     #[test]
@@ -679,5 +785,10 @@ mod tests {
             }
         }
         assert!(!guide.contains(&format!("\n## {}. ", units.len() + 1)), "the guide has more groups than the catalogue ({})", units.len());
+        // Its counts at the top, and the runner's "Group N/…".
+        let auto = c.cases.iter().filter(|c| c.auto).count();
+        for said in [format!("{} groups, one connection each", units.len()), format!("The other {auto} cases are **automatic**"), format!("Group N/{}", units.len())] {
+            assert!(guide.contains(&said), "the guide should say {said:?}");
+        }
     }
 }

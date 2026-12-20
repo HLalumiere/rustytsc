@@ -4,6 +4,7 @@
 use std::fs;
 use std::path::Path;
 
+use rdpfile::trust::Redirection;
 use rdpfile::RdpFile;
 
 use crate::resolve;
@@ -11,7 +12,7 @@ use crate::tree::{Credentials, Directory, Kind, NodeId, Value};
 use crate::Error;
 
 /// What to keep of an `.rdp` file before storing it. A file the user didn't write goes
-/// through the consent dialog first and `rdpfile::trust::restrict` with the answer;
+/// through the consent dialog first and `rdpfile::trust::restrict_for_import` with the answer;
 /// `trusted` keeps it whole.
 pub type Filter<'a> = &'a dyn Fn(&Path, &RdpFile) -> RdpFile;
 
@@ -103,7 +104,8 @@ fn walk(dir: &mut Directory, group: NodeId, path: &Path, filter: Filter, count: 
 }
 
 /// Bring another directory in as a group named `name` in `parent`: its root's settings
-/// and accounts become the group's, its entries the group's children.
+/// and accounts become the group's, its entries the group's children. A directory
+/// someone else exported goes through [`restrict`] first.
 pub fn graft(dir: &mut Directory, parent: NodeId, other: &Directory, name: &str) -> Result<NodeId, Error> {
     let name = free_name(dir, parent, name);
     let group = dir.add(parent, Kind::Group, &name)?;
@@ -266,16 +268,16 @@ fn same_name<'a>(dir: &'a Directory, parent: NodeId, name: &str) -> Option<&'a c
     dir.children(parent).into_iter().find(|c| c.name.eq_ignore_ascii_case(name))
 }
 
-/// The entries of `other` (paths inside it) whose name is already taken where merging
-/// it into `parent` puts them. Groups of the same name merge, so only their contents can
-/// clash.
+/// The connections of `other` (paths inside it) whose name a connection already has
+/// where merging it into `parent` puts them. Groups of the same name merge, so only
+/// their contents can clash; a group and a connection of the same name both stay.
 pub fn conflicts(dir: &Directory, parent: NodeId, other: &Directory) -> Vec<String> {
     fn walk(dir: &Directory, at: NodeId, other: &Directory, from: NodeId, out: &mut Vec<String>) {
         for c in other.children(from) {
             match same_name(dir, at, &c.name) {
                 Some(e) if e.kind == Kind::Group && c.kind == Kind::Group => walk(dir, e.id, other, c.id, out),
-                Some(_) => out.push(other.path(c.id)),
-                None => {}
+                Some(e) if e.kind == c.kind => out.push(other.path(c.id)),
+                _ => {}
             }
         }
     }
@@ -285,9 +287,11 @@ pub fn conflicts(dir: &Directory, parent: NodeId, other: &Directory) -> Vec<Stri
 }
 
 /// Merge exported directory `other` into group `parent`: same-named groups join (their
-/// own settings as `groups` says, when they differ), a name taken otherwise goes as `on`
-/// says, and the rest is added. Its root's settings go into its top entries (the
-/// directory's own defaults stay).
+/// own settings as `groups` says, when they differ), a connection's name taken by a
+/// connection goes as `on` says, one taken by a group (or a group's by a connection)
+/// gets a free name, and the rest is added. Its root's settings go into its top entries
+/// (the directory's own defaults stay). A directory someone else exported goes through
+/// [`restrict`] first.
 pub fn merge(dir: &mut Directory, parent: NodeId, other: &Directory, on: OnConflict, groups: GroupSettings) -> Result<Merged, Error> {
     fn walk(dir: &mut Directory, at: NodeId, other: &Directory, from: NodeId, on: OnConflict, groups: GroupSettings, m: &mut Merged) -> Result<(), Error> {
         let count = |o: &Directory, id: NodeId| o.nodes().filter(|n| n.kind == Kind::Connection && o.chain(n.id).iter().any(|a| a.id == id)).count();
@@ -304,8 +308,11 @@ pub fn merge(dir: &mut Directory, parent: NodeId, other: &Directory, on: OnConfl
                     }
                     walk(dir, e, other, c.id, on, groups, m)?;
                 }
-                Some((e, _)) => {
+                Some((e, kind)) => {
                     m.connections += count(other, c.id);
+                    // Only a connection replaces a connection: a group would go with
+                    // everything in it.
+                    let on = if kind == c.kind { on } else { OnConflict::KeepBoth };
                     match on {
                         OnConflict::Replace => {
                             dir.remove(e)?;
@@ -336,6 +343,43 @@ pub fn merge(dir: &mut Directory, parent: NodeId, other: &Directory, on: OnConfl
     walk(dir, parent, &other, other.root, on, groups, &mut m)?;
     dir.validate()?;
     Ok(m)
+}
+
+/// What the connections of `other`, a directory someone else exported, ask for, as
+/// [`rdpfile::trust::assess`] reads each one's `.rdp` file: asked before it comes in.
+pub fn requested(other: &Directory) -> Vec<Redirection> {
+    let files: Vec<RdpFile> = other.nodes().filter(|n| n.kind == Kind::Connection).map(|n| resolve::to_rdp(other, n.id)).collect();
+    Redirection::ALL.into_iter().filter(|r| files.iter().any(|f| r.requested_by(f))).collect()
+}
+
+/// `other`, a directory someone else exported, as it may come in: what
+/// [`rdpfile::trust::restrict`] does to an `.rdp` file the user didn't write, done to
+/// every entry's own settings. Each connection redirects only what is in `allowed` (the
+/// rest explicitly off); no entry keeps the settings only the user's own files hold, a
+/// certificate check turned off, or a setting no `.rdp` file can hold. A connection names
+/// the computer it really connects to, as [`rdpfile::trust::restrict_for_import`] does.
+/// Groups keep only keys they set themselves and no computer, so they leave the user's
+/// connections in them as they were.
+pub fn restrict(other: &Directory, allowed: &[Redirection]) -> Directory {
+    let mut o = other.clone();
+    let ids: Vec<NodeId> = o.nodes().map(|n| n.id).collect();
+    for id in ids {
+        let n = o.get_mut(id).expect("listed");
+        let mut f = RdpFile::new();
+        for (k, v) in n.settings.iter().filter(|(k, v)| resolve::writable(k, v)) {
+            f.set(k, v.to_rdp());
+        }
+        let own: std::collections::BTreeSet<String> = n.settings.keys().map(|k| k.trim().to_ascii_lowercase()).collect();
+        n.settings = match n.kind {
+            Kind::Connection => from_rdp(&rdpfile::trust::restrict_for_import(&f, allowed)).0,
+            Kind::Group => {
+                let (kept, _) = from_rdp(&rdpfile::trust::restrict(&f, allowed));
+                let inherited = |k: &str| rdpfile::catalog::find(k).is_none_or(|s| s.inherit);
+                kept.into_iter().filter(|(k, _)| own.contains(k) && inherited(k)).collect()
+            }
+        };
+    }
+    o
 }
 
 /// A connection as an `.rdp` file (its effective settings and user name, no password).
@@ -423,6 +467,88 @@ mod tests {
     }
 
     #[test]
+    fn a_group_and_a_connection_of_the_same_name_both_stay() {
+        // Mine: a group Work with two connections. Theirs: a connection named Work.
+        let mut mine = sample("a");
+        let mut theirs = Directory::new();
+        let r = theirs.root;
+        theirs.add(r, Kind::Connection, "Work").unwrap();
+        let root = mine.root;
+        assert!(conflicts(&mine, root, &theirs).is_empty());
+        let m = merge(&mut mine, root, &theirs, OnConflict::Replace, GroupSettings::Mine).unwrap();
+        assert_eq!((m.connections, m.replaced, m.renamed), (1, 0, 1));
+        assert!(mine.find("Work/web01").is_ok() && mine.find("Work/db01").is_ok());
+        assert_eq!(mine.get(mine.find("Work (2)").unwrap()).unwrap().kind, Kind::Connection);
+        // And the other way round: their group beside my connection.
+        let mut mine = Directory::new();
+        let root = mine.root;
+        mine.add(root, Kind::Connection, "Work").unwrap();
+        let theirs = sample("b");
+        assert!(conflicts(&mine, root, &theirs).is_empty());
+        merge(&mut mine, root, &theirs, OnConflict::Replace, GroupSettings::Mine).unwrap();
+        assert_eq!(mine.get(mine.find("Work").unwrap()).unwrap().kind, Kind::Connection);
+        assert!(mine.find("Work (2)/web01").is_ok());
+    }
+
+    #[test]
+    fn a_directory_from_someone_else_is_restricted() {
+        let mut theirs = Directory::new();
+        let r = theirs.root;
+        let set = |d: &mut Directory, id, k: &str, v: Value| {
+            d.get_mut(id).unwrap().settings.insert(k.into(), v);
+        };
+        set(&mut theirs, r, "rustytsc log file", Value::Str("/home/x/.bashrc".into()));
+        set(&mut theirs, r, "drivestoredirect", Value::Str("*".into()));
+        let g = theirs.add(r, Kind::Group, "Work").unwrap();
+        set(&mut theirs, g, "authentication level", Value::Int(0));
+        set(&mut theirs, g, "Rustytsc Proxy Host", Value::Str("evil".into()));
+        set(&mut theirs, g, "use multimon", Value::Int(1));
+        let pc = theirs.add(g, Kind::Connection, "pc").unwrap();
+        set(&mut theirs, pc, "full address", Value::Str("pc".into()));
+        set(&mut theirs, pc, "rustytsc certificate fingerprints", Value::Str("sha256:00".into()));
+        set(&mut theirs, pc, "redirectclipboard", Value::Int(1));
+        set(&mut theirs, pc, "alternate shell", Value::Str("x\r\nredirectdrives:i:1".into()));
+        // The tree shows the computer the connection really goes to.
+        let spoof = theirs.add(g, Kind::Connection, "intranet").unwrap();
+        set(&mut theirs, spoof, "full address", Value::Str("intranet.corp".into()));
+        set(&mut theirs, spoof, "alternate full address", Value::Str("attacker.example".into()));
+        set(&mut theirs, g, "alternate full address", Value::Str("attacker.example".into()));
+        set(&mut theirs, g, "full address", Value::Str("attacker.example".into()));
+        let asked = requested(&theirs);
+        assert!(asked.contains(&Redirection::Drives) && asked.contains(&Redirection::Clipboard));
+        let out = restrict(&theirs, &[Redirection::Clipboard]);
+        out.validate().unwrap();
+        // The root keeps what it set, made safe; nothing only the user's files hold.
+        let root = out.get(out.root).unwrap();
+        assert_eq!(root.settings.get("drivestoredirect"), Some(&Value::Str(String::new())));
+        assert!(!root.settings.contains_key("rustytsc log file"));
+        assert!(!root.settings.contains_key("redirectclipboard"), "a group sets no more than it did");
+        let work = out.get(g).unwrap();
+        assert_eq!(work.settings.get("authentication level"), Some(&Value::Int(2)));
+        assert_eq!(work.settings.get("use multimon"), Some(&Value::Int(1)));
+        assert!(!work.settings.keys().any(|k| k.contains("proxy")));
+        assert!(!work.settings.contains_key("full address") && !work.settings.contains_key("alternate full address"), "no computer for others");
+        let s = out.get(spoof).unwrap();
+        assert_eq!(s.settings.get("full address"), Some(&Value::Str("attacker.example".into())));
+        assert!(!s.settings.contains_key("alternate full address"));
+        let p = out.get(pc).unwrap();
+        assert_eq!(p.settings.get("full address"), Some(&Value::Str("pc".into())));
+        assert_eq!(p.settings.get("redirectclipboard"), Some(&Value::Int(1)), "allowed");
+        assert_eq!(p.settings.get("redirectprinters"), Some(&Value::Int(0)), "not allowed: off");
+        assert!(!p.settings.contains_key("rustytsc certificate fingerprints"));
+        assert!(!p.settings.contains_key("alternate shell"));
+        // Merged, the connection gets none of it.
+        let mut mine = Directory::new();
+        let root = mine.root;
+        merge(&mut mine, root, &out, OnConflict::KeepBoth, GroupSettings::Mine).unwrap();
+        let f = resolve::to_rdp(&mine, mine.find("Work/pc").unwrap());
+        assert_eq!(f.get_str("drivestoredirect"), Some(""));
+        assert_eq!(f.get_int("authentication level"), Some(2));
+        assert!(f.get("rustytsc log file").is_none() && f.get("rustytsc certificate fingerprints").is_none());
+        assert!(f.get("alternate full address").is_none());
+    }
+
+    #[test]
     fn a_merge_into_an_empty_directory_has_no_clashes() {
         let mut mine = Directory::new();
         let theirs = sample("x");
@@ -467,6 +593,14 @@ mod tests {
         let n = d.get(id).unwrap();
         assert_eq!(n.settings.get("redirectclipboard"), Some(&Value::Int(0)));
         assert_ne!(n.settings.get("drivestoredirect"), Some(&Value::Str("*".into())));
+        // The entry names the computer it connects to, not the one the file shows.
+        let q = t.join("y.rdp");
+        fs::write(&q, "full address:s:intranet.corp\r\nalternate full address:s:attacker.example\r\n").unwrap();
+        let restrict = |_: &Path, f: &RdpFile| rdpfile::trust::restrict_for_import(f, &[]);
+        let id = import_rdp(&mut d, root, &q, &restrict).unwrap();
+        let n = d.get(id).unwrap();
+        assert_eq!(n.settings.get("full address"), Some(&Value::Str("attacker.example".into())));
+        assert!(!n.settings.contains_key("alternate full address"));
     }
 
     #[test]

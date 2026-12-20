@@ -2,7 +2,7 @@
 //! line over a Unix socket the launcher hands down as `--prompt-fd=N`.
 //!
 //! The session asks ([`ToLauncher`]: credentials, a certificate, consent for an untrusted
-//! `.rdp` file) and waits for the answer ([`ToSession`]), so its prompts show as GTK
+//! `.rdp` file, an RD Gateway's terms) and waits for the answer ([`ToSession`]), so its prompts show as GTK
 //! dialogs while the session itself has no GTK dependency. It also reports how the
 //! connection goes ([`Status`]), so the launcher can show mstsc's error dialogs. Without
 //! `--prompt-fd` the session asks on the terminal, as before.
@@ -109,7 +109,8 @@ pub enum Status {
     Connected,
     /// The connection dropped; trying again.
     Reconnecting { attempt: u32, max: u32 },
-    /// The user declined to connect (the consent prompt): nothing to report.
+    /// The user declined to connect (the file's consent or the gateway's terms): nothing
+    /// to report.
     Cancelled,
     /// The session is ending. `message` is what mstsc would show in a dialog (empty for a
     /// normal end: closed, logged off, disconnected on purpose); `ok` is false for a
@@ -145,6 +146,10 @@ pub enum ToLauncher {
     /// (`--allow`), by [`rdpfile`'s names](https://docs.rs/rdpfile). `remember`: offer
     /// "Don't ask me again for connections to this computer".
     Consent { id: u32, heading: String, summary: String, host: String, requested: Vec<String>, preset: Vec<String>, remember: bool },
+    /// A message from the RD Gateway: its terms of use (`consent`) or a service message.
+    /// `ask`: the gateway needs the user to agree before it connects; otherwise the
+    /// message is only shown, and no answer is sent.
+    Gateway { id: u32, consent: bool, text: String, ask: bool },
     Status(Status),
 }
 
@@ -156,13 +161,15 @@ pub enum ToSession {
     Certificate { id: u32, decision: CertDecision },
     /// `allowed: None`: don't connect.
     Consent { id: u32, allowed: Option<Vec<String>>, remember: bool },
+    /// The answer to the gateway's message: `accepted` is false when its terms were declined.
+    Gateway { id: u32, accepted: bool },
 }
 
 impl ToSession {
     /// The request this answers.
     pub fn id(&self) -> u32 {
         match self {
-            Self::Credentials { id, .. } | Self::Certificate { id, .. } | Self::Consent { id, .. } => *id,
+            Self::Credentials { id, .. } | Self::Certificate { id, .. } | Self::Consent { id, .. } | Self::Gateway { id, .. } => *id,
         }
     }
 }
@@ -297,6 +304,7 @@ impl ToLauncher {
             Self::Consent { id, heading, summary, host, requested, preset, remember } => {
                 line(&["consent", &id.to_string(), heading, summary, host, &requested.join(","), &preset.join(","), b(*remember)])
             }
+            Self::Gateway { id, consent, text, ask } => line(&["gateway", &id.to_string(), b(*consent), text, b(*ask)]),
             Self::Status(s) => match s {
                 Status::Connecting { host } => line(&["connecting", host]),
                 Status::Connected => line(&["connected"]),
@@ -341,6 +349,7 @@ impl ToLauncher {
                 summary: f.take(3),
                 host: f.take(4),
             },
+            ("gateway", 5) => Self::Gateway { id: f.num(1)?, consent: f.flag(2)?, ask: f.flag(4)?, text: f.take(3) },
             ("connecting", 2) => Self::Status(Status::Connecting { host: f.take(1) }),
             ("connected", 1) => Self::Status(Status::Connected),
             ("reconnecting", 3) => Self::Status(Status::Reconnecting { attempt: f.num(1)?, max: f.num(2)? }),
@@ -362,6 +371,7 @@ impl ToSession {
             Self::Certificate { id, decision } => line(&["certificate", &id.to_string(), decision.name()]),
             Self::Consent { id, allowed: None, remember } => line(&["consent", &id.to_string(), "0", "", b(*remember)]),
             Self::Consent { id, allowed: Some(v), remember } => line(&["consent", &id.to_string(), "1", &v.join(","), b(*remember)]),
+            Self::Gateway { id, accepted } => line(&["gateway", &id.to_string(), b(*accepted)]),
         }
     }
 
@@ -376,6 +386,7 @@ impl ToSession {
             },
             ("certificate", 3) => Self::Certificate { id: f.num(1)?, decision: CertDecision::from_name(&f.0[2])? },
             ("consent", 5) => Self::Consent { id: f.num(1)?, allowed: f.flag(2)?.then(|| f.list(3)), remember: f.flag(4)? },
+            ("gateway", 3) => Self::Gateway { id: f.num(1)?, accepted: f.flag(2)? },
             _ => return None,
         })
     }
@@ -532,6 +543,8 @@ mod tests {
                 preset: vec![],
                 remember: true,
             },
+            ToLauncher::Gateway { id: 5, consent: true, text: "Terms:\n\tbe nice \\o/".into(), ask: true },
+            ToLauncher::Gateway { id: 0, consent: false, text: "Maintenance at 6".into(), ask: false },
             ToLauncher::Status(Status::Connecting { host: "h".into() }),
             ToLauncher::Status(Status::Connected),
             ToLauncher::Status(Status::Reconnecting { attempt: 2, max: 20 }),
@@ -555,6 +568,8 @@ mod tests {
             ToSession::Consent { id: 4, allowed: None, remember: false },
             ToSession::Consent { id: 5, allowed: Some(vec![]), remember: true },
             ToSession::Consent { id: 6, allowed: Some(vec!["clipboard".into(), "drives".into()]), remember: false },
+            ToSession::Gateway { id: 7, accepted: true },
+            ToSession::Gateway { id: 8, accepted: false },
         ];
         for m in all {
             let l = m.encode();
@@ -565,7 +580,7 @@ mod tests {
 
     #[test]
     fn junk_is_not_a_message() {
-        for l in ["", "credentials", "credentials\tx\t0", "certificate\t1\tmaybe", "consent\t1\t2\t\t0", "hello\n"] {
+        for l in ["", "credentials", "credentials\tx\t0", "certificate\t1\tmaybe", "consent\t1\t2\t\t0", "gateway\t1\tyes", "hello\n"] {
             assert_eq!(ToSession::decode(l), None, "{l:?}");
         }
         for l in ["", "credentials\t1\tnobody\th\tu\t0\t0", "ended\t1", "certificate\t1"] {

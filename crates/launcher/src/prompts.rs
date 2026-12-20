@@ -1,5 +1,5 @@
 //! The session's questions as dialogs: credentials ("Windows Security"), an unverified
-//! certificate, consent for an untrusted `.rdp` file, and errors. Text from the session
+//! certificate, consent for an untrusted `.rdp` file, an RD Gateway's terms, and errors. Text from the session
 //! is shown as plain text (never markup): it came from a server or an untrusted file.
 //!
 //! Each dialog calls `reply` once with the answer (a cancel when it is closed).
@@ -198,6 +198,42 @@ pub fn consent(
     d.connect_response(None, move |_, resp| {
         let allowed = (resp == "connect").then(|| switches.iter().filter(|(_, r)| r.is_active()).map(|(n, _)| n.clone()).collect());
         reply(ToSession::Consent { id, allowed, remember: remember && keep.is_active() && resp == "connect" });
+    });
+    d
+}
+
+/// An RD Gateway's terms of use or service message. With `ask` the user agrees or
+/// declines (`reply` gets the answer); otherwise it is only shown, and nothing is sent.
+pub fn gateway(id: u32, consent: bool, text: &str, ask: bool, reply: impl Fn(ToSession) + 'static) -> adw::AlertDialog {
+    let (heading, body) = match (consent, ask) {
+        (_, true) => ("RD Gateway terms of use", "The RD Gateway asks you to agree to these terms before it connects."),
+        (true, false) => ("RD Gateway terms of use", "The RD Gateway shows these terms."),
+        (false, false) => ("RD Gateway message", "The RD Gateway sends this message."),
+    };
+    let d = adw::AlertDialog::new(Some(heading), Some(body));
+    d.set_body_use_markup(false);
+    if ask {
+        d.add_responses(&[("decline", "_Decline"), ("accept", "I _Agree")]);
+        d.set_response_appearance("accept", adw::ResponseAppearance::Suggested);
+        d.set_default_response(Some("decline"));
+        d.set_close_response("decline");
+    } else {
+        d.add_response("ok", "_OK");
+        d.set_default_response(Some("ok"));
+        d.set_close_response("ok");
+    }
+    let l = label(text);
+    let scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .propagate_natural_height(true)
+        .max_content_height(360)
+        .child(&l)
+        .build();
+    d.set_extra_child(Some(&scroll));
+    d.connect_response(None, move |_, resp| {
+        if ask {
+            reply(ToSession::Gateway { id, accepted: resp == "accept" });
+        }
     });
     d
 }

@@ -180,19 +180,21 @@ impl SettingsRef {
     pub fn apply_catalog(&mut self, file: &rdpfile::RdpFile) -> Result<(), Error> {
         use rdpfile::catalog::{Applies, SETTINGS};
         for s in SETTINGS {
-            let (Applies::FreeRdp(name), Some(e)) = (s.applies, file.get(s.key)) else { continue };
+            let Applies::FreeRdp(name) = s.applies else { continue };
             let text = match s.ty {
                 rdpfile::ValueType::Int => {
-                    let Some(v) = e.int_value() else { continue };
+                    let Some(v) = file.get_int(s.key) else { continue };
                     if Self::is_bool_setting(name) == Some(true) {
                         (if v != 0 { "TRUE" } else { "FALSE" }).to_string()
                     } else {
                         v.to_string()
                     }
                 }
-                // Empty is "not set": FreeRDP's own choice stays.
-                _ if e.str_value().is_empty() => continue,
-                _ => e.str_value().to_string(),
+                _ => match file.get_str(s.key) {
+                    // Empty is "not set": FreeRDP's own choice stays.
+                    None | Some("") => continue,
+                    Some(v) => v.to_string(),
+                },
             };
             self.set_by_name(name, &text)?;
         }
@@ -261,6 +263,17 @@ impl SettingsRef {
             f.remove("usbdevicestoredirect");
             unmapped = f;
             &unmapped
+        } else {
+            file
+        };
+        // An empty alternate address is no alternate address (as rdpfile reads it), not
+        // an empty computer name for FreeRDP.
+        let no_alternate;
+        let file = if file.get_str("alternate full address") == Some("") {
+            let mut f = file.clone();
+            f.remove("alternate full address");
+            no_alternate = f;
+            &no_alternate
         } else {
             file
         };
@@ -443,7 +456,9 @@ impl SettingsRef {
 ///   removable media as they appear (`%;DynamicDrives`), never `/`;
 /// * `DynamicDrives` and `%` (home): kept;
 /// * a Windows drive (`C:`, `C:\`, `D:\`...): skipped, there is none here;
-/// * a path, or FreeRDP's `name(path)` / `path(name)`: kept if the path exists.
+/// * a path: kept if it exists;
+/// * FreeRDP's `name(path)` / `path(name)`: kept as `name(path)` if the path exists and
+///   the name is a plain name (see [`named_folder`]).
 ///
 /// Returns the rewritten file and a line saying what is shared and what was skipped.
 pub fn drives_for_linux(file: &rdpfile::RdpFile) -> Option<(rdpfile::RdpFile, String)> {
@@ -469,22 +484,17 @@ fn drives_mapped(file: &rdpfile::RdpFile, exists: impl Fn(&str) -> bool) -> Opti
             let b = item.as_bytes();
             b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && item[2..].trim_matches(['\\', '/']).is_empty()
         };
-        // FreeRDP's `name(path)` or `path(name)`: either side may be the path.
-        let path_of = |i: &str| -> Option<String> {
-            let (a, b) = i.split_once('(')?;
-            let b = b.strip_suffix(')')?;
-            [a, b].into_iter().find(|p| p.starts_with('/') && exists(p)).map(str::to_string)
-        };
         match item {
             "*" => {
                 add("%");
                 add("DynamicDrives");
             }
-            "%" | "DynamicDrives" => add(item),
+            "%" => add(item),
+            _ if item.eq_ignore_ascii_case("DynamicDrives") => add("DynamicDrives"),
             _ if windows_drive => skipped.push(format!("{item} (a Windows drive)")),
-            _ if item.contains('(') => match path_of(item) {
-                Some(_) => add(item),
-                None => skipped.push(format!("{item} (no such folder)")),
+            _ if item.contains('(') => match named_folder(item, &exists) {
+                Ok(canonical) => add(&canonical),
+                Err(why) => skipped.push(format!("{item} ({why})")),
             },
             _ if item.starts_with('/') && exists(item) => add(item),
             _ => skipped.push(format!("{item} (no such folder)")),
@@ -507,6 +517,27 @@ fn drives_mapped(file: &rdpfile::RdpFile, exists: impl Fn(&str) -> bool) -> Opti
         note.push_str(&format!("; skipped {}", skipped.join(", ")));
     }
     Some((out, note))
+}
+
+/// FreeRDP's `name(path)` or `path(name)` item, written back as `name(path)`. FreeRDP
+/// shares both sides when both pass for drives (`*`, `%`, `DynamicDrives`, or a path that
+/// exists, relative to here or not), so the name must be none of those: `*(/data)` would
+/// share `/` as well.
+fn named_folder(item: &str, exists: impl Fn(&str) -> bool) -> Result<String, &'static str> {
+    let (a, b) = item.split_once('(').and_then(|(a, b)| Some((a, b.strip_suffix(')')?))).ok_or("not name(folder)")?;
+    if a.contains(['(', ')']) || b.contains(['(', ')']) {
+        return Err("not name(folder)");
+    }
+    let (name, path) = if a.starts_with('/') { (b, a) } else { (a, b) };
+    if !path.starts_with('/') || !exists(path) {
+        return Err("no such folder");
+    }
+    // FreeRDP drops a name that starts with `*` or `%` without a word.
+    let plain = !name.trim().is_empty() && !name.contains('/') && !name.starts_with(['*', '%']) && !name.eq_ignore_ascii_case("DynamicDrives") && !exists(name);
+    if !plain {
+        return Err("not a plain name");
+    }
+    Ok(format!("{name}({path})"))
 }
 
 #[cfg(test)]
@@ -548,17 +579,43 @@ mod tests {
     #[test]
     fn mstsc_drive_values_never_share_the_root() {
         let f = |s: &str| rdpfile::RdpFile::parse_str(s);
-        let exists = |p: &str| p == "/data" || p == "/home/me/work";
-        let map = |s: &str| drives_mapped(&f(s), exists).map(|(file, note)| (file.get_str("drivestoredirect").unwrap_or("").to_string(), note));
+        // `Documents` stands for a folder of that name where the session starts.
+        let exists = |p: &str| p == "/data" || p == "/home/me/work" || p == "Documents";
+        let map = |s: &str| {
+            drives_mapped(&f(s), exists).map(|(file, note)| (file.get_str("drivestoredirect").unwrap_or("").to_string(), note))
+        };
         assert_eq!(map("full address:s:h\n"), None);
-        assert_eq!(map("drivestoredirect:s:*\n").unwrap(), ("%;DynamicDrives".into(), "drives: sharing your home folder, removable media".into()));
+        let all = map("drivestoredirect:s:*\n").unwrap();
+        assert_eq!(all, ("%;DynamicDrives".into(), "drives: sharing your home folder, removable media".into()));
         // redirectdrives alone means all drives too, and is turned off for FreeRDP.
         let (file, _) = drives_mapped(&f("redirectdrives:i:1\n"), exists).unwrap();
         assert_eq!((file.get_str("drivestoredirect"), file.get_int("redirectdrives")), (Some("%;DynamicDrives"), Some(0)));
         let (list, note) = map("drivestoredirect:s:C:\\;D:;DynamicDrives;/data;/nope;work(/home/me/work);x(/gone)\n").unwrap();
         assert_eq!(list, "DynamicDrives;/data;work(/home/me/work)");
-        assert_eq!(note, "drives: sharing removable media, /data, work(/home/me/work); skipped C:\\ (a Windows drive), D: (a Windows drive), /nope (no such folder), x(/gone) (no such folder)");
+        assert_eq!(
+            note,
+            "drives: sharing removable media, /data, work(/home/me/work); skipped C:\\ (a Windows drive), D: (a Windows drive), \
+/nope (no such folder), x(/gone) (no such folder)"
+        );
         assert_eq!(map("drivestoredirect:s:C:\\\n").unwrap(), (String::new(), "drives: none shared; skipped C:\\ (a Windows drive)".into()));
+        // FreeRDP shares both sides of `a(b)` when both are drives: the name must be a plain name.
+        let (list, note) =
+            map("drivestoredirect:s:*(/data);/data(*);%(/data);DynamicDrives(/data);Documents(/data);a/b(/data);/data(/home/me/work)\n").unwrap();
+        assert_eq!(list, "");
+        assert_eq!(
+            note,
+            "drives: none shared; skipped *(/data) (not a plain name), /data(*) (not a plain name), %(/data) (not a plain name), \
+DynamicDrives(/data) (not a plain name), Documents(/data) (not a plain name), a/b(/data) (not a plain name), \
+/data(/home/me/work) (not a plain name)"
+        );
+        // Either order is written back as name(path); specials match in any case, as in FreeRDP.
+        let (list, note) = map("drivestoredirect:s:/data(work);dynamicdrives;(/data);w(/data)x;w(/da(ta))\n").unwrap();
+        assert_eq!(list, "work(/data);DynamicDrives");
+        assert_eq!(
+            note,
+            "drives: sharing work(/data), removable media; skipped (/data) (not a plain name), w(/data)x (not name(folder)), \
+w(/da(ta)) (not name(folder))"
+        );
     }
 
     /// Every setting the catalog applies by FreeRDP name exists, has a type its `.rdp`
@@ -650,6 +707,40 @@ authentication level:i:0x0\nuse multimon:S:1\nauthentication level:i:0junk\n",
         assert_eq!(s.get_u32(U::FreeRDP_AuthenticationLevel), 2);
         assert!(!ours.display.use_multimon);
         assert!(!s.get_bool(B::FreeRDP_UseMultimon));
+
+        // A valid entry followed by a bad or mistyped one: both sides use the valid one.
+        let file = rdpfile::RdpFile::parse_str(
+            "full address:s:good.example\nauthentication level:i:1\nauthentication level:i:x\n\
+gatewayhostname:s:gw.example\ngatewayusagemethod:i:1\ngatewayhostname:i:0\nuse multimon:i:1\nuse multimon:s:0\n",
+        );
+        let ours = file.config();
+        let mut s = Settings::new().unwrap();
+        s.apply_rdp_file(&file, FileTrust::Trusted).unwrap();
+        assert_eq!(ours.security.authentication_level, 1);
+        assert_eq!(s.get_u32(U::FreeRDP_AuthenticationLevel), 1);
+        assert_eq!(ours.gateway.hostname.as_deref(), Some("gw.example"));
+        assert_eq!(s.get_string(S::FreeRDP_GatewayHostname).as_deref(), Some("gw.example"));
+        assert!(ours.display.use_multimon);
+        assert!(s.get_bool(B::FreeRDP_UseMultimon));
+
+        // The alternate address wins on both sides, also for an untrusted file; an empty
+        // one counts as none. A `server port` FreeRDP reads replaces the address's port.
+        for (text, host) in [
+            ("full address:s:intranet.example\nalternate full address:s:other.example:3390\n", "other.example"),
+            ("alternate full address:s:other.example:3390\nfull address:s:intranet.example\n", "other.example"),
+            ("full address:s:intranet.example\nalternate full address:s:other.example\nalternate full address:s:\n", "intranet.example"),
+            ("full address:s:intranet.example:3390\nserver port:i:4000\n", "intranet.example"),
+            ("server port:i:4000\nalternate full address:s:other.example:3390\nfull address:s:intranet.example\n", "other.example"),
+            ("full address:s:intranet.example:3390\nserver port:i:4000\nserver port:i:x\nserver port:s:5000\n", "intranet.example"),
+        ] {
+            let file = rdpfile::RdpFile::parse_str(text);
+            let shown = rdpfile::trust::assess(&file).target.unwrap();
+            assert_eq!(shown.host, host, "{text}");
+            let mut s = Settings::new().unwrap();
+            s.apply_rdp_file(&file, FileTrust::Untrusted { allow: &[] }).unwrap();
+            assert_eq!(s.server_hostname().as_deref(), Some(host), "{text}");
+            assert_eq!(s.get_u32(U::FreeRDP_ServerPort), shown.port as u32, "{text}");
+        }
     }
 
     #[test]

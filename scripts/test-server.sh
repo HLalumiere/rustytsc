@@ -7,20 +7,28 @@
 #
 #   scripts/test-server.sh                the check
 #   scripts/test-server.sh --build-only   only build the server (the live test runner uses it)
+#   scripts/test-server.sh --build-rt-server
+#                                         only build our own test server, rt-server
+#                                         (tests/testserver, tests/smoke/rt-server.sh)
 #
 # The Sample server speaks TLS without NLA and draws with RemoteFX or NSCodec surface
 # bits, not the graphics pipeline: this covers the session's classic drawing path, its
 # host protocol and input, not H.264. Its first run builds the server (a few minutes)
-# into ~/.cache/rustytsc/test-server, apart from the product's FreeRDP.
+# into ~/.cache/rustytsc/test-server, apart from the product's FreeRDP. Runs side by side
+# (other worktrees, other smoke scripts) share that tree: the builds take turns
+# (~/.cache/rustytsc/test-server.lock), and nothing is built while a run holds the lock
+# but its own; servers start after it is let go.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SRC=$ROOT/vendor/FreeRDP
 BUILD=$HOME/.cache/rustytsc/test-server
 SERVER=$BUILD/server/Sample/sfreerdp-server
-BIN=$HOME/.cache/rustytsc/target/debug
+BIN=${CARGO_TARGET_DIR:-$HOME/.cache/rustytsc/target}/debug
 PORT=${PORT:-33890}
 W=$(mktemp -d /tmp/rt-test-server.XXXXXX)
+# Gone at the end, a failed build's too (the server's trap below replaces this one).
+trap '[ -n "${KEEP:-}" ] || rm -rf "$W"' EXIT
 
 fail() { echo "FAIL: $*"; exit 1; }
 pass() { echo "PASS: $*"; }
@@ -28,6 +36,17 @@ for tool in cmake ninja openssl python3; do
     command -v "$tool" > /dev/null || fail "$tool is missing (scripts/setup-wsl.sh installs the rest)"
 done
 
+# One build at a time: two runs that find no server both run cmake and ninja into the
+# same tree otherwise, and spoil each other's build. The check comes again once the lock
+# is held, since the run that held it may have built it. Held through rt-server's build
+# too (its key reads the libraries, which mustn't be half linked), let go before a server
+# starts.
+mkdir -p "$(dirname "$BUILD")"
+exec 7> "$BUILD.lock"
+if ! flock -n 7; then
+    echo "Waiting for another run's build of the test server..."
+    flock -w 1800 7 || fail "another run held $BUILD.lock for 30 minutes"
+fi
 if [ ! -x "$SERVER" ]; then
     echo "Building FreeRDP's Sample server (once)..."
     cmake -S "$SRC" -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
@@ -41,12 +60,80 @@ if [ ! -x "$SERVER" ]; then
         -DWITH_CLANG_FORMAT=OFF -DWITH_INSTALL_CLIENT_DESKTOP_FILES=OFF > "$W/configure.log" 2>&1 \
         || { tail -30 "$W/configure.log"; fail "configuring the server"; }
     ninja -C "$BUILD" sfreerdp-server > "$W/build.log" 2>&1 || { tail -30 "$W/build.log"; fail "building the server"; }
+    # The revision it was built from, for rt-server (below): FreeRDP's own version.h says
+    # "n/a" when the checkout's .git is a file (a submodule as CI and clones make it).
+    git -C "$SRC" rev-parse HEAD > "$BUILD/rustytsc-freerdp-rev" 2> /dev/null || rm -f "$BUILD/rustytsc-freerdp-rev"
+fi
+# rt-server: its C files (tests/testserver) against this tree's libraries and the headers
+# of the FreeRDP they were built from, into a folder of its own (the tree stays as it is:
+# a Sample may be running from it). The binary is named after what it is built from (the
+# sources, the libraries it links and their revision, the command), so another worktree's
+# rt-server, or this tree rebuilt against another FreeRDP, gets a build of its own:
+# seconds. The last line says which: "built: PATH".
+if [ "${1:-}" = --build-rt-server ]; then
+    RT_DIR=$HOME/.cache/rustytsc/rt-server
+    RT_SRCS=("$ROOT"/tests/testserver/*.c)
+    # rt-server reads and writes FreeRDP's structures (the peer, its context and update)
+    # directly, so headers of another FreeRDP than the libraries' would compile and then
+    # misbehave. The tree says which revision it was built from; the headers come from the
+    # checkout it was configured from, else this worktree's, whichever is at that revision.
+    # Neither: no build. (Not covered: headers changed in a checkout at that revision.) The
+    # revision: version.h's, else the one the build above wrote down.
+    REV=$(sed -n 's/^#define FREERDP_GIT_REVISION "\(.*\)"$/\1/p' "$BUILD/include/freerdp/version.h" 2> /dev/null || true)
+    [[ "$REV" =~ ^[0-9a-f]{7,40}$ ]] || REV=$(cat "$BUILD/rustytsc-freerdp-rev" 2> /dev/null || true)
+    [[ "$REV" =~ ^[0-9a-f]{7,40}$ ]] \
+        || fail "can't tell which FreeRDP $BUILD was built from ('$REV'): rm -rf $BUILD to build it again"
+    FSRC=
+    tried=
+    for f in "$(sed -n 's/^CMAKE_HOME_DIRECTORY:INTERNAL=//p' "$BUILD/CMakeCache.txt")" "$SRC"; do
+        [ -f "$f/include/freerdp/freerdp.h" ] || continue
+        head=$(git -C "$f" rev-parse HEAD 2> /dev/null) || head=unknown
+        [[ "$head" == "$REV"* ]] && { FSRC=$f; break; }
+        tried+=" $f (at $head)"
+    done
+    [ -n "$FSRC" ] || fail "the test server's libraries are FreeRDP $REV, but no FreeRDP headers at that revision:${tried:- none found (git submodule update --init)}. rm -rf $BUILD to build it again from $SRC"
+    # The server's channels (cliprdr, rdpsnd, disp, rdpdr, ...) are in libfreerdp-server3.
+    RT_ARGS=(-std=gnu11 -O1 -g -Wall -Wextra -Wno-deprecated-declarations "${RT_SRCS[@]}"
+        -I"$ROOT/tests/testserver" -I"$FSRC/include" -I"$FSRC/winpr/include" -I"$BUILD/include"
+        -I"$BUILD/winpr/include" -L"$BUILD/server/common" -L"$BUILD/libfreerdp" -L"$BUILD/winpr/libwinpr"
+        -Wl,-rpath,"$BUILD/server/common:$BUILD/libfreerdp:$BUILD/winpr/libwinpr"
+        -lfreerdp-server3 -lfreerdp3 -lwinpr3 -lm)
+    # rt-gfx.c's H.264 (AVC420) through libavcodec's libx264, where pkg-config finds it;
+    # without it rt-server says so ("H.264: none: rt-server built without libavcodec").
+    if pkg-config --exists libavcodec libavutil 2> /dev/null; then
+        RT_ARGS+=(-DRT_WITH_AVCODEC $(pkg-config --cflags --libs libavcodec libavutil))
+    fi
+    KEY=$( { cat "${RT_SRCS[@]}" "$ROOT"/tests/testserver/*.h | sha256sum
+             stat -L -c '%d %i %s %Y %n' "$BUILD/libfreerdp/libfreerdp3.so" "$BUILD/winpr/libwinpr/libwinpr3.so" \
+                 "$BUILD/server/common/libfreerdp-server3.so"
+             echo "$REV"
+             printf '%s\n' "${RT_ARGS[@]}"; } | sha256sum | cut -c1-16)
+    RT_OUT=$RT_DIR/rt-server-$KEY
+    if [ ! -x "$RT_OUT" ]; then
+        mkdir -p "$RT_DIR"
+        gcc -o "$RT_OUT.$$" "${RT_ARGS[@]}" > "$W/rt-build.log" 2>&1 \
+            || { cat "$W/rt-build.log"; rm -f "$RT_OUT.$$"; fail "building rt-server"; }
+        cat "$W/rt-build.log"
+        # Moved into place whole: another run may build the same one at the same time.
+        mv -f "$RT_OUT.$$" "$RT_OUT"
+        # Builds of other sources, made over a week ago (one still wanted is made again).
+        find "$RT_DIR" -maxdepth 1 -name 'rt-server-*' ! -name "rt-server-$KEY" -mtime +7 -delete 2> /dev/null || true
+    else
+        # Used again: its date is its last use, so that the prune above means "unused for
+        # a week", not "built a week ago" (a worktree whose sources haven't changed).
+        touch "$RT_OUT"
+    fi
+    rm -rf "$W"
+    echo "built: $RT_OUT"
+    exit 0
 fi
 if [ "${1:-}" = --build-only ]; then
     rm -rf "$W"
     echo "built: $SERVER"
     exit 0
 fi
+# Built: the lock is let go before the server starts (it runs for the whole check).
+exec 7>&-
 [ -x "$BIN/rustytsc-session" ] && [ -x "$BIN/examples/hostprobe" ] \
     || fail "build first: scripts/cargo.sh build -p rustytsc-session -p hostproto --examples"
 

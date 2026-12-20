@@ -6,8 +6,8 @@
 //!   ([`ToApp::ClipRequest`](hostproto::ToApp::ClipRequest)), read here.
 //! * A remote copy: the session's offer becomes the clipboard's content, a
 //!   [`RemoteClip`] that asks that session for the data when something pastes. Other
-//!   sessions are offered it too (without [`OWNER_MIME`], so they take it), and read it
-//!   through us like any local copy.
+//!   sessions are offered it too (without its [`OWNER_MIME`](hostproto::OWNER_MIME)
+//!   mark, so they take it), and read it through us like any local copy.
 
 use std::cell::{Cell, RefCell};
 use std::future::Future;
@@ -17,7 +17,7 @@ use std::time::Duration;
 use gtk::prelude::*;
 use gtk::subclass::prelude::*;
 use gtk::{gdk, gio, glib};
-use hostproto::{ToSession, CLIP_CHUNK, OWNER_MIME};
+use hostproto::{is_owner_mime, ToSession, CLIP_CHUNK};
 
 use crate::viewport::{Viewport, WeakViewport};
 
@@ -51,12 +51,14 @@ pub fn watch(v: &Viewport) {
 }
 
 /// What the clipboard offers, for `v`'s session: a remote copy of another session's
-/// loses [`OWNER_MIME`] (so it is taken); `v`'s own keeps it (so it isn't offered back).
+/// loses its [`OWNER_MIME`](hostproto::OWNER_MIME) mark (so it is taken); `v`'s own
+/// keeps it (so it isn't offered back). One from a session in a window of its own keeps
+/// its mark, which names that session alone.
 fn offer_for(c: &gdk::Clipboard, v: &Viewport) -> Vec<String> {
     let owner = c.content().and_then(|p| p.downcast::<RemoteClip>().ok()).and_then(|r| r.imp().owner.borrow().as_ref().and_then(WeakViewport::upgrade));
     let mimes = c.formats().mime_types().into_iter().map(|m| m.to_string());
     match owner {
-        Some(o) if !o.same(v) => mimes.filter(|m| m != OWNER_MIME).collect(),
+        Some(o) if !o.same(v) => mimes.filter(|m| !is_owner_mime(m)).collect(),
         _ => mimes.collect(),
     }
 }

@@ -4,6 +4,22 @@
 //! thread, and shows the desktop in an xdg_toplevel. Exit status: 0 for a normal end
 //! (local close or server logoff), 1 for a connection error, 2 for bad usage or setup.
 
+/// `eprintln!` as one write a line. std's writes a line in pieces (stderr is unbuffered),
+/// so a line could be split by another process writing to the same log: the app and its
+/// sessions share one with `--session-output=inherit`, and the live test runner reads it.
+/// Defined ahead of the modules, it takes the place of std's in all of this crate.
+macro_rules! eprintln {
+    () => {
+        eprintln!("")
+    };
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let mut line = format!($($arg)*);
+        line.push('\n');
+        let _ = std::io::stderr().lock().write_all(line.as_bytes());
+    }};
+}
+
 /// A `--debug=rail` line, timestamped (seconds since start) and written in one go.
 macro_rules! rail_log {
     ($($arg:tt)*) => {
@@ -201,7 +217,7 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
     let (globals, mut queue) = registry_queue_init::<App>(&conn).map_err(|e| format!("Wayland registry: {e}"))?;
     let qh = queue.handle();
     let mut event_loop: EventLoop<App> = EventLoop::try_new().map_err(|e| format!("event loop: {e}"))?;
-    let shared = Arc::new(Shared { desktop: Mutex::new(Default::default()), paint_queued: AtomicBool::new(false), frames: Default::default(), gfx_queued: Default::default(), gfx_bytes: Default::default(), closing: AtomicBool::new(false), audio: Default::default(), times: Default::default() });
+    let shared = Arc::new(Shared { desktop: Mutex::new(Default::default()), paint_queued: AtomicBool::new(false), frames: Default::default(), gfx_queued: Default::default(), gfx_bytes: Default::default(), closing: AtomicBool::new(false), audio: Default::default(), times: Default::default(), gpu_pipeline: AtomicBool::new(false) });
     let mut app = App::new(&conn, &globals, &qh, event_loop.handle(), shared.clone())?;
     // Two roundtrips: one for the globals' initial events, one for the outputs' details.
     for _ in 0..2 {
@@ -361,14 +377,14 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
         let port = u16::try_from(port).unwrap_or(3389);
         app.test_drop = opts.test_drop.as_deref().and_then(|v| testdrop::parse(v, port));
     }
-    let gpu_pipeline = app.gpu.is_some();
+    shared.gpu_pipeline.store(app.gpu.is_some(), std::sync::atomic::Ordering::Release);
     // Our own player unless --audio-backend=freerdp (FreeRDP's PulseAudio backend, to compare).
     // mstsc's default is to let the server adjust to the connection.
     let audio_quality = applied.as_ref().and_then(|f| f.get_int("audioqualitymode")).filter(|q| (0..=2).contains(q)).unwrap_or(0) as u16;
     shared.audio.hold_ms.store(opts.audio_delay.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
     let audio = (opts.audio_backend == cli::AudioBackend::Native)
         .then(|| (opts.audio_latency.unwrap_or(audio::DEFAULT_TARGET_MS), shared.audio.clone()));
-    let bridge = Bridge { shared: shared.clone(), tx, allow_store: !opts.public, pinned: !opts.cert_fingerprints.is_empty(), auth_count: 0, keyring: bridge::KeyringState { allowed: !opts.public, always_prompt: opts.prompt || cfg.security.prompt_for_credentials, ..Default::default() }, cursors: Default::default(), gpu_pipeline, audio, audio_quality, location: opts.location.map(|(latitude, longitude, altitude)| freerdp::Position { latitude, longitude, altitude }) };
+    let bridge = Bridge { shared: shared.clone(), tx, allow_store: !opts.public, pinned: !opts.cert_fingerprints.is_empty(), auth_count: 0, keyring: bridge::KeyringState { allowed: !opts.public, always_prompt: opts.prompt || cfg.security.prompt_for_credentials, ..Default::default() }, cursors: Default::default(), audio, audio_quality, location: opts.location.map(|(latitude, longitude, altitude)| freerdp::Position { latitude, longitude, altitude }), gateway: Default::default() };
     app.session = Some(Session::start(settings, bridge).map_err(|e| format!("session: {e}"))?);
 
     WaylandSource::new(conn, queue).insert(event_loop.handle()).map_err(|e| format!("event loop: {e}"))?;
@@ -424,7 +440,9 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
 /// `--connect-untrusted`, or the user said not to ask again for this computer: see
 /// `remembered`). The redirections allowed, or an error if the user said no.
 fn file_consent(opts: &cli::Options, f: &RdpFile) -> Result<Vec<Redirection>, String> {
-    let a = rdpfile::trust::assess(f);
+    let mut a = rdpfile::trust::assess(&with_switches(opts, f));
+    // The signature is the file's own; the switches aren't part of it.
+    a.signature = rdpfile::sign::check(f);
     let preset = (!opts.allow.is_empty()).then_some(opts.allow.as_slice());
     // Not with /public: nothing is kept on this machine.
     let place = remembered::Place::of(&a).filter(|_| !opts.public);
@@ -514,11 +532,29 @@ fn applied_file(file: Option<&RdpFile>, allow: Option<&[Redirection]>, set: &[St
     Some(f)
 }
 
+/// `file` with `/v:` and `/g:` written in, as the session applies them over it: `/v:`
+/// takes the place of both of the file's addresses.
+fn with_switches(opts: &cli::Options, file: &RdpFile) -> RdpFile {
+    let mut f = file.clone();
+    if let Some(v) = &opts.server {
+        // The switch gives the port too (see `build_settings`).
+        f.remove("alternate full address");
+        f.remove("server port");
+        f.set_str("full address", v.as_str());
+    }
+    if let Some(g) = &opts.gateway {
+        f.set_str("gatewayhostname", g.as_str());
+        f.set_int("gatewayusagemethod", 1);
+    }
+    f
+}
+
 /// `--forget`: remove what the keyring holds for the computer and its gateway (from
 /// the switches, else the file).
 fn forget(opts: &cli::Options, file: Option<&RdpFile>) -> Result<ExitCode, String> {
     let from_file = |key: &str| file.and_then(|f| f.get_str(key)).filter(|v| !v.trim().is_empty()).map(str::to_string);
-    let server = opts.server.clone().or_else(|| from_file("full address"));
+    // Saved per computer FreeRDP connects to: the alternate address when there is one.
+    let server = opts.server.clone().or_else(|| from_file("alternate full address")).or_else(|| from_file("full address"));
     let gateway = opts.gateway.clone().or_else(|| from_file("gatewayhostname"));
     let targets: Vec<keyring::Target> = [(keyring::Kind::Server, server), (keyring::Kind::Gateway, gateway)]
         .into_iter()
@@ -539,16 +575,7 @@ fn forget(opts: &cli::Options, file: Option<&RdpFile>) -> Result<ExitCode, Strin
 
 /// `--check`: what the file and switches would do, without connecting.
 fn check(opts: &cli::Options, file: Option<&RdpFile>) -> String {
-    let mut f = file.cloned().unwrap_or_default();
-    for (key, v) in [("full address", &opts.server), ("gatewayhostname", &opts.gateway)] {
-        if let Some(v) = v {
-            f.set_str(key, v.as_str());
-        }
-    }
-    let mut eff = applied_file(Some(&f), None, &opts.set).unwrap_or_default();
-    if opts.gateway.is_some() {
-        eff.set_int("gatewayusagemethod", 1);
-    }
+    let eff = with_switches(opts, &applied_file(file, None, &opts.set).unwrap_or_default());
     let mut a = rdpfile::trust::assess(&eff);
     // The signature is the file's own; the switches aren't part of it.
     a.signature = file.map_or(rdpfile::sign::Signature::Unsigned, rdpfile::sign::check);
@@ -660,5 +687,50 @@ mod tests {
         assert_eq!(desktop_size(&o, &cfg, false, None), (1280, 800));
         let o = cli::parse(["/v:h", "/w:1023", "/h:700"].map(String::from)).unwrap();
         assert_eq!(desktop_size(&o, &cfg, false, None), (1022, 700));
+    }
+
+    #[test]
+    fn switches_name_where_the_session_connects() {
+        let f = RdpFile::parse_str("full address:s:file.example\nalternate full address:s:alt.example\nserver port:i:4000\n");
+        let o = cli::parse(["/v:typed.example:3390".to_string()]).unwrap();
+        let out = check(&o, Some(&f));
+        assert!(out.contains("Remote computer: typed.example:3390\n"), "{out}");
+        assert!(!out.contains("alt.example") && !out.contains("file.example"), "{out}");
+        let a = rdpfile::trust::assess(&with_switches(&o, &f));
+        let t = a.target.unwrap();
+        assert_eq!((t.host.as_str(), t.port), ("typed.example", 3390));
+        assert_eq!(a.full_address, None);
+        // Without /v: the alternate address wins, as in FreeRDP.
+        let mut o = cli::parse(["/v:typed.example", "/g:gw.example"].map(String::from)).unwrap();
+        o.server = None;
+        let a = rdpfile::trust::assess(&with_switches(&o, &f));
+        let t = a.target.unwrap();
+        assert_eq!((t.host.as_str(), t.port), ("alt.example", 4000));
+        assert_eq!(a.gateway.as_deref(), Some("gw.example"));
+    }
+
+    // Live case A6's switch half (its server half is scripts/rt-server-smoke.sh): /admin
+    // and the file's "administrative session" reach FreeRDP's ConsoleSession, and A7/A8's
+    // switches theirs; none is on by default.
+    #[test]
+    fn sign_in_switches_reach_freerdp() {
+        let cfg = RdpConfig::default();
+        let built = |args: &[&str], file: Option<&RdpFile>| {
+            build_settings(&cli::parse(args.iter().map(|a| a.to_string())).unwrap(), file, &cfg, 1600, 900).unwrap()
+        };
+        let s = built(&["/v:h"], None);
+        assert!(!s.get_bool(B::FreeRDP_ConsoleSession));
+        assert!(!s.get_bool(B::FreeRDP_RestrictedAdminModeRequired));
+        assert!(!s.get_bool(B::FreeRDP_RemoteCredentialGuard));
+        let s = built(&["/v:h", "/admin"], None);
+        assert!(s.get_bool(B::FreeRDP_ConsoleSession));
+        assert!(!s.get_bool(B::FreeRDP_RestrictedAdminModeRequired) && !s.get_bool(B::FreeRDP_RemoteCredentialGuard));
+        let s = built(&["/v:h", "/restrictedAdmin", "/remoteGuard"], None);
+        assert!(s.get_bool(B::FreeRDP_RestrictedAdminModeRequired) && s.get_bool(B::FreeRDP_RemoteCredentialGuard));
+        assert!(!s.get_bool(B::FreeRDP_ConsoleSession));
+        let f = RdpFile::parse_str("full address:s:h\nadministrative session:i:1\n");
+        assert!(built(&["/v:h"], Some(&f)).get_bool(B::FreeRDP_ConsoleSession));
+        let f = RdpFile::parse_str("full address:s:h\nadministrative session:i:0\n");
+        assert!(!built(&["/v:h"], Some(&f)).get_bool(B::FreeRDP_ConsoleSession));
     }
 }

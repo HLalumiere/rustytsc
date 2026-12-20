@@ -4,8 +4,18 @@
 /// MIME types we read from or offer to other Wayland clients, best first.
 pub const TEXT_MIMES: [&str; 5] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "TEXT", "STRING"];
 
-/// Marks a selection as our own (offered on behalf of the remote side).
-pub const OWNER_MIME: &str = hostproto::OWNER_MIME;
+/// Marks a selection as our own (offered on behalf of the remote side): the shared
+/// [`hostproto::OWNER_MIME`] with this process's id, so another session's copy isn't
+/// taken for ours.
+pub fn owner_mime() -> &'static str {
+    static MIME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    MIME.get_or_init(|| {
+        use std::hash::{BuildHasher, Hasher};
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u32(std::process::id());
+        format!("{}-{:016x}", hostproto::OWNER_MIME, h.finish())
+    })
+}
 
 /// LF (or CRLF) line ends to CRLF.
 fn to_crlf(s: &str) -> String {
@@ -43,6 +53,14 @@ pub fn from_ansi_text(b: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn our_mark_is_ours_alone() {
+        let m = owner_mime();
+        assert!(hostproto::is_owner_mime(m) && m != hostproto::OWNER_MIME);
+        assert_eq!(owner_mime(), m);
+        assert!(!hostproto::is_owner_mime("text/plain"));
+    }
 
     #[test]
     fn unicode_round_trip_with_line_ends() {

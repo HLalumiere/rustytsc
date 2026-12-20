@@ -1,9 +1,9 @@
 # Live test groups
 
-The whole live test in run order: 71 groups, one connection each. Each group lists the cases that need you, by title: the runner shows what to check in each, with the steps where they aren't obvious. The other 45 cases are **automatic**: the runner judges them from the log. The setup of each group is in [`tests/live/cases.toml`](../tests/live/cases.toml); [LIVE-TESTS.md](LIVE-TESTS.md) has the design. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
+The whole live test in run order: 81 groups, one connection each. Each group lists the cases that need you, by title: the runner shows what to check in each, with the steps where they aren't obvious. The other 55 cases are **automatic**: the runner judges them from the log. The setup of each group is in [`tests/live/cases.toml`](../tests/live/cases.toml); [LIVE-TESTS.md](LIVE-TESTS.md) has the design. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
 
 ## How a group runs
-- The runner prints `=== Group N/71: <name> ===` and connects once. The session's output goes to its log; only the certificate question and sign-in prompts show in the terminal.
+- The runner prints `=== Group N/81: <name> ===` and connects once. The session's output goes to its log; only the certificate question and sign-in prompts show in the terminal.
 - **The test panel**, at the top right of the session window, shows each case's checks, with their steps:
   1. go through them, then click **Done** (D5: **Sample CPU**);
   2. the automatic checks show: click **Pass**, **Fail**, **Skip** or **Retry**.
@@ -28,7 +28,8 @@ The whole live test in run order: 71 groups, one connection each. Each group lis
 ## 1. `windowed-desktop`: a 1600×900 window with the everyday redirections
 - Setup: a 1600×900 window, `--allow=clipboard,drives,microphone`; the file also asks for a printer and the drives `*;C:\;/tmp;/no/such/folder`, and has odd lines.
 - About 40 minutes (G5 plays 10 minutes of music).
-- Automatic: H5 (fails if UDP 3389 doesn't get through), A10, I2.
+- Automatic: H5 (fails if UDP 3389 doesn't get through), I2.
+- Without anyone, in part: scripts/input-smoke.sh: E1's scancodes, E2's Num and Caps Lock, E3's buttons and wheels, E6's deltas, G6 up to the device opening; scripts/outputs-smoke.sh: B9 at 125 % in full screen; scripts/rt-server-smoke.sh: A14's three ends; scripts/session-smoke.sh: B7's statistics; on our own test server: scripts/clip-smoke.sh: F1, F2, F4, F5 and F6 (text, 1 MB and the 64 MiB limit, pictures as DIB, DIBV5 and PNG, HTML and RTF, files through FUSE and copied without it); scripts/sound-smoke.sh: G1's backend, player, buffer and the server's Close, G5's 90 s against a drifting server clock; scripts/display-smoke.sh: B2's resizes, E7's mouse cursor channel and shapes, D7's hidden pointer; scripts/devices-smoke.sh: I1's and I2's drives (the home folder, /tmp as _tmp and the removable media announced; a file written onto the home drive, one read from _tmp); scripts/gfx-smoke.sh, on our own test server: A1's EGL and GPU pipeline, the title and no bar, D1's drawing in steps compared pixel for pixel, D6's frames acknowledged, the window hidden 5 s (Suppress Output, then the slow acknowledgements with a server that ignores it) and back.
 - Needs you, in order:
   1. **A1** Basic connection
   2. **B2** Dynamic resolution follows the window
@@ -57,6 +58,7 @@ The whole live test in run order: 71 groups, one connection each. Each group lis
 
 ## 2. `wrong-password`: a wrong password, then the right one
 - Automatic; you sign in at the second prompt (the runner sends a wrong password first).
+- Without anyone, in part: scripts/rt-server-smoke.sh, on our own test server: a refusal, then the sign-in; three wrong ones end it.
 
 ## 3. `fixed-size-utf8-file`: UTF-8 file, fixed 1280×720 desktop, address from /v:
 - On the test server: no remote computer or account needed.
@@ -65,21 +67,25 @@ The whole live test in run order: 71 groups, one connection each. Each group lis
 
 ## 4. `admin-console`: /admin
 - Automatic.
+- Without anyone, in part: scripts/rt-server-smoke.sh: our own test server sees the console session asked for.
 
 ## 5. `restricted-admin`: /restrictedAdmin
 - Automatic.
+- Without anyone, in part: scripts/rt-server-smoke.sh: signs in with no password sent; refused, exit 1.
 
 ## 6. `remote-guard`: /remoteGuard
 - Automatic.
+- Without anyone, in part: scripts/rt-server-smoke.sh: no password asked for or sent; with no Kerberos it gives up.
 
 ## 7. `untrusted-file`: untrusted file, nothing allowed
 - Setup: the file asks for every drive, a printer, the clipboard and the microphone, audio off; no `--allow`.
-- Automatic: A9.
+- Without anyone, in part: scripts/clip-smoke.sh: F3's clipboard channel not joined and nothing crossing, and the control with --allow=clipboard.
 - Needs you, in order:
   1. **F3** Clipboard off without --allow
 
 ## 8. `trust-file`: --trust-file
 - Setup: `--trust-file`.
+- Without anyone, in part: scripts/clip-smoke.sh: A11's clipboard working without --allow.
 - Needs you, in order:
   1. **A11** --trust-file applies the file as written
 
@@ -89,6 +95,7 @@ The whole live test in run order: 71 groups, one connection each. Each group lis
 ## 10. `fullscreen-with-bar`: fullscreen with the connection bar
 - On the test server: no remote computer or account needed.
 - Setup: full screen, bar unpinned, shortcuts to the remote in full screen (keyboardhook 2).
+- Without anyone, in part: scripts/session-smoke.sh: B4 both ways, A13's bar and its Close; scripts/input-smoke.sh: B5's hiding, hover, Pin, drag and Restore, none of its clicks (the drag's press and release included) reaching the server.
 - Needs you, in order:
   1. **B4** Fullscreen and back
   2. **B5** Connection bar
@@ -96,11 +103,13 @@ The whole live test in run order: 71 groups, one connection each. Each group lis
 
 ## 11. `smart-sizing`: a fixed 1280×720 desktop scaled to the window
 - Setup: a 1280×720 desktop with smart sizing, in a window.
+- Without anyone, in part: scripts/session-smoke.sh: B3 at three sizes, the pointer mapped.
 - Needs you: **B3** Smart sizing scales the desktop
 
 ## 12. `fullscreen-no-bar`: fullscreen without the bar, shortcuts stay local
 - On the test server: no remote computer or account needed.
 - Setup: full screen, no connection bar, keyboardhook 0.
+- Without anyone, in part: scripts/session-smoke.sh: B6; scripts/shortcut-smoke.sh: E4, on the Sample.
 - Needs you, in order:
   1. **E4** Shortcuts stay local (keyboardhook 0)
   2. **B6** No connection bar when the file says so *(terminal)*
@@ -108,18 +117,21 @@ The whole live test in run order: 71 groups, one connection each. Each group lis
 ## 13. `test-server-window`: a 1600×900 window, odd lines in the file, sound by default
 - On the test server: no remote computer or account needed.
 - Setup: as `windowed-desktop`: a 1600×900 window, the same redirections and odd lines.
-- Automatic: H2, G8.
+- Automatic: H2, G8, A10.
+- Without anyone, in part: scripts/devices-smoke.sh: A10's drives reach our own test server (without the microphone), and no printer service loads.
 - Needs you, in order:
   1. **B8** Window decorations
   2. **B10** The application's icon
 
 ## 14. `monitor-list`: /l
 - Setup: `/l` (no session).
+- Without anyone, in part: scripts/session-smoke.sh: C1 against sway's outputs.
 - Needs you, in order:
   1. **C1** Monitor list (/l) *(terminal)*
 
 ## 15. `multi-monitor`: fullscreen on the chosen monitors
 - Setup: the monitors you chose (two or more).
+- Without anyone, in part: scripts/outputs-smoke.sh on sway outputs: C2's windows and pointer, C5's one monitor in a window and its switches; scripts/display-smoke.sh: C6's sway output unplugged and back.
 - Needs you, in order:
   1. **C2** Multi-monitor fullscreen
   2. **C5** Windowed multi-monitor
@@ -127,12 +139,15 @@ The whole live test in run order: 71 groups, one connection each. Each group lis
 
 ## 16. `monitor-subset`: selectedmonitors with some of the monitors
 - Automatic. Needs three monitors.
+- Without anyone, in part: scripts/outputs-smoke.sh: two of three sway outputs.
 
 ## 17. `span-monitors`: one desktop stretched over the monitors
 - Automatic. Needs two monitors.
+- Without anyone, in part: scripts/outputs-smoke.sh: one remote monitor over two sway outputs.
 
 ## 18. `software-decoding`: software H.264, a 400 ms audio buffer, a printer
 - Setup: `--decoder=software`, `--audio-latency=400`, a printer with `--allow=printers`, `--stats`.
+- Without anyone, in part: scripts/sound-smoke.sh: G3's 400 ms buffer coming down; scripts/gfx-smoke.sh: D3's AVC420 frames in the right colours, the statistics saying "Decode: H.264 software (libavcodec)".
 - Needs you, in order:
   1. **D3** Software H.264 decoding
   2. **J1** Print to a local printer
@@ -140,7 +155,7 @@ The whole live test in run order: 71 groups, one connection each. Each group lis
 
 ## 19. `cpu-drawing`: drawn on the CPU (shm), FreeRDP's audio backend, TCP only
 - Setup: `--renderer=shm`, `--audio-backend=freerdp`, `--tcp-only`.
-- Automatic: H8.
+- Without anyone, in part: scripts/session-smoke.sh: D4's drawing and repaint; scripts/sound-smoke.sh (CI only): G4's backend playing to the run's own sink.
 - Needs you, in order:
   1. **D4** shm fallback (no GPU)
   2. **G4** FreeRDP's own audio backend
@@ -152,12 +167,14 @@ The whole live test in run order: 71 groups, one connection each. Each group lis
 
 ## 21. `shortcuts-to-remote`: full screen, shortcuts to the remote
 - Setup: full screen with the connection bar, `keyboardhook:i:2`.
+- Without anyone, in part: scripts/shortcut-smoke.sh: E5, on the Sample.
 - Needs you: **E5** Shortcuts go to the remote (keyboardhook 1 and 2)
 
 ## 22. `untrusted-audio`: untrusted file, audio and microphone off
 - On the test server: no remote computer or account needed.
 - Setup: as `untrusted-file`: every redirection asked for, audio off; no `--allow`.
-- Automatic: G7, G2.
+- Automatic: G7, G2, A9.
+- Without anyone, in part: scripts/devices-smoke.sh: A9's server half, no device reaches our own test server.
 
 ## 23. `hostile-file`: hostile values in the file
 - On the test server: no remote computer or account needed.
@@ -165,6 +182,7 @@ The whole live test in run order: 71 groups, one connection each. Each group lis
 
 ## 24. `system-freerdp`: built against the system's FreeRDP
 - Automatic. Needs the system build.
+- Without anyone, in part: scripts/gfx-smoke.sh (not on CI): H4's ldd and A1's and D1's checks with the system build, on our own test server.
 
 ## 25. `signed-file`: a signed file
 - On the test server: no remote computer or account needed.
@@ -179,6 +197,7 @@ The whole live test in run order: 71 groups, one connection each. Each group lis
 - Needs you, in order:
   1. **A15** Auto-reconnect after the connection breaks
   2. **A24** Sound, clipboard and drives after a reconnect
+- Without anyone, in part: scripts/reconnect-smoke.sh, on our own test server: A24's sound played, text both ways and the home drive listed before the cut (`--test-drop=tcp:20`) and again on the new connection, where the text copied before the cut pastes too; the same session process all along.
 
 ## 28. `udp-tunnel-break`: auto-reconnect after the UDP tunnel breaks
 - Automatic. Cuts the UDP tunnel 20 s in; needs UDP 3389 to the host, as H5.
@@ -209,7 +228,7 @@ The whole live test in run order: 71 groups, one connection each. Each group lis
 ## 35. `title-and-stats`: --title and --stats
 - On the test server: no remote computer or account needed.
 - Setup: a 1600×900 window, a title of our own, the statistics open.
-- Needs you: **A23** --title and --stats
+- Automatic: the statistics' lines in the log. scripts/session-smoke.sh checks the title and the overlay on screen.
 
 ## 36. `remember-credentials`: /prompt, then the credentials are saved
 - On the test server: no remote computer or account needed.
@@ -228,6 +247,7 @@ The whole live test in run order: 71 groups, one connection each. Each group lis
 ## 39. `locked-keyring`: saved credentials from a locked keyring
 - On the test server: no remote computer or account needed.
 - Automatic; you unlock the keyring when it asks.
+- Without anyone, in part: scripts/consent-smoke.sh: A29, the prompt typed into on a headless desktop.
 - Lock it just before, in another terminal (WSL also locks it whenever Linux restarts):
 - `busctl --user call org.freedesktop.secrets /org/freedesktop/secrets org.freedesktop.Secret.Service Lock ao 1 /org/freedesktop/secrets/aliases/default`
 
@@ -256,7 +276,7 @@ The whole live test in run order: 71 groups, one connection each. Each group lis
 
 ## 43. `cameras-usb-location`: every camera and USB device, mstsc style, and a fixed location
 - Setup: a 1600×900 window, every camera and USB device (`--allow=cameras,usb`), `--location` at the Eiffel Tower. Needs a camera.
-- Automatic: L2.
+- Without anyone, in part: scripts/devices-smoke.sh: L4's position reaches our own test server (48.8584, 2.2945, 35 m, after the client's ready), and nothing goes without --location or before the server is ready.
 - Needs you, in order:
   1. **L1** Every camera, mstsc style
   2. **L4** A fixed location
@@ -269,23 +289,28 @@ The whole live test in run order: 71 groups, one connection each. Each group lis
 ## 45. `dialog-connect`: the connection dialog, Save As, and its certificate and credentials dialogs
 - On the test server: no remote computer or account needed.
 - Setup: `rustytsc /prompt /edit <file>` with its own settings folder, so the certificate store starts empty.
+- Without anyone, in part: scripts/launcher-smoke.sh: U1 on the Sample.
 - Needs you, in order:
   1. **U1** The connection dialog: Save As, Connect, certificate and credentials dialogs
 
 ## 46. `launcher-consent`: an untrusted file opened with rustytsc, the clipboard allowed
 - On the test server: no remote computer or account needed.
 - Automatic; in the consent dialog you switch Clipboard on, tick "Don't ask me again…", Connect.
+- Without anyone, in part: scripts/launcher-smoke.sh: U2, the clicks included.
 
 ## 47. `launcher-consent-remembered`: the same computer again, no question
 - On the test server: no remote computer or account needed.
 - Automatic. Uses group `launcher-consent`'s answer.
+- Without anyone, in part: scripts/launcher-smoke.sh: U3.
 
 ## 48. `launcher-consent-cancel`: Cancel in the consent dialog
 - On the test server: no remote computer or account needed.
 - Automatic; you click Cancel in the consent dialog.
+- Without anyone, in part: scripts/launcher-smoke.sh: U4, the click included.
 
 ## 49. `launcher-error`: a computer that can't be found
 - Automatic; you click OK in the error dialog.
+- Without anyone, in part: scripts/launcher-smoke.sh: U5, the click included.
 
 ## 50. `dialog-settings`: every setting in the dialog, search, advanced settings, the monitor picker
 - Setup: `rustytsc /edit <file>`, the statistics overlay on and logged.
@@ -303,28 +328,33 @@ The whole live test in run order: 71 groups, one connection each. Each group lis
 ## 53. `single-instance`: a later rustytsc hands its command line to the running one
 - On the test server: no remote computer or account needed.
 - Setup: close every other rustytsc window first; `rustytsc /edit <file>` started as a user would.
+- Without anyone, in part: scripts/launcher-smoke.sh: U7.
 - Needs you, in order:
   1. **U7** One rustytsc: a later start hands its command line to the running one
 
 ## 54. `dialog-look`: the dialog's title, icon, light and dark, the project link
 - Setup: `rustytsc /edit <file>`.
+- Without anyone, in part: scripts/launcher-smoke.sh: the project link, and Dark kept for the next start.
 - Needs you, in order:
   1. **U8** The dialog's look: title, icon, light and dark, the project link
 
 ## 55. `directory`: the connections directory from the command line
 - On the test server: no remote computer or account needed.
 - Setup: the file imported into a throwaway directory, then `rustytsc --connect=U9`.
+- Without anyone, in part: scripts/launcher-smoke.sh: U9.
 - Needs you, in order:
   1. **U9** The connections directory: import, list, connect an entry
 
 ## 56. `manager`: the connection manager
 - On the test server: no remote computer or account needed.
 - Setup: the file imported into the throwaway directory, then a plain `rustytsc`.
+- Without anyone, in part: scripts/launcher-smoke.sh: U10 on the Sample (Connections…, a group's account, Disconnect, the dialog's return).
 - Needs you, in order:
   1. **U10** The connection manager: tree, groups, inheritance, connect, disconnect
 
 ## 57. `share`: share buttons in the footer
 - Setup: a plain `rustytsc`.
+- Without anyone, in part: scripts/launcher-smoke.sh: each logo's share page from the dialog; the logos in Dark and in the manager, and the manager's X.
 - Needs you, in order:
   1. **U11** Share buttons in the footer: X, Bluesky, Reddit, Hacker News, Mastodon
 
@@ -335,43 +365,51 @@ The whole live test in run order: 71 groups, one connection each. Each group lis
 
 ## 59. `manager-cli`: the manager from the command line
 - Setup: `rustytsc --manager` on an empty throwaway directory.
+- Without anyone, in part: scripts/launcher-smoke.sh: U13.
 - Needs you, in order:
   1. **U13** The manager started from the command line closes alone
 
 ## 60. `tabs`: connections in tabs of the manager
 - Setup: `rustytsc --manager`, the file imported into the throwaway directory.
+- Without anyone, in part: scripts/display-smoke.sh: U14's tab at its size, its resize and the pointer, on our own test server.
 - Needs you, in order:
   1. **U14** A connection in a tab of the manager
 
 ## 61. `windows`: a connection in a window like the manager's
 - Setup: `rustytsc --connect=U15`, the file imported into the throwaway directory.
+- Without anyone, in part: scripts/display-smoke.sh: U15 filling its window and its resize, on our own test server.
 - Needs you, in order:
   1. **U15** A connection in a window like the manager's
 
 ## 62. `monitor-windows`: several monitors in a window like the manager's
 - Setup: `rustytsc --connect=U16`, windowed on your chosen monitors. Skipped with one monitor.
+- Without anyone, in part: scripts/outputs-smoke.sh: U16 on sway outputs at mixed scales.
 - Needs you, in order:
   1. **U16** Several monitors in a window like the manager's
 
 ## 63. `tab-clipboard`: the clipboard in a tab and a window like the manager's
 - Setup: `rustytsc --manager`, the file imported with `--allow=clipboard`.
+- Without anyone, in part: scripts/clip-smoke.sh: text both ways in the manager's tab and, after Move to Windows, in the session's own window; and between a session of its own and the tab (review finding 32).
 - Needs you, in order:
   1. **U17** The clipboard in a tab and a window like the manager's
 
 ## 64. `classic-drawing`: classic drawing, without the graphics pipeline
 - Setup: a 1600×900 window, `--set=rustytsc graphics pipeline:i:0`.
+- Without anyone, in part: scripts/classic-smoke.sh, on our own test server: D9's planar and interleaved drawing, every pixel, through four resizes; a planar bitmap past the desktop refused.
 - Needs you, in order:
   1. **D9** Classic drawing, without the graphics pipeline
 
 ## 65. `questions`: questions over the window showing the connection
 - On the test server: no remote computer or account needed.
 - Setup: `rustytsc --manager`, the file (always ask for credentials) imported.
+- Without anyone, in part: scripts/launcher-smoke.sh: U18 (a window that stays after its session is issue #25).
 - Needs you, in order:
   1. **U18** Questions over the window showing the connection
 
 ## 66. `two-tabs`: two connections at once, in two tabs
 - On the test server: no remote computer or account needed.
 - Setup: `rustytsc --manager`, the file imported twice (U20 and U20 (2)).
+- Without anyone, in part: scripts/launcher-smoke.sh: U20.
 - Needs you, in order:
   1. **U20** Two connections at once, in two tabs
 
@@ -392,10 +430,55 @@ The whole live test in run order: 71 groups, one connection each. Each group lis
 ## 70. `preferences`: the app's preferences, the directory's password and lock
 - On the test server: no remote computer or account needed.
 - Setup: `rustytsc --manager`, the file imported.
+- Without anyone, in part: scripts/launcher-smoke.sh: U24's password, lock and unlock; scripts/prefs-smoke.sh: start mode, files in a tab and the notification area; scripts/flatpak-smoke.sh (CI's flatpak job): the Flatpak's notification-area icon registered by its unique name (R13).
 - Needs you, in order:
   1. **U24** The app's preferences: the directory's password and lock
 
 ## 71. `tab-shortcuts`: shortcuts to the remote in a tab and a window like the manager's
 - Setup: `rustytsc --manager`, the file (`keyboardhook:i:1`) imported. Skipped where the compositor can't pass shortcuts on.
+- Without anyone, in part: scripts/shortcut-smoke.sh: U19, on the Sample.
 - Needs you, in order:
   1. **U19** Shortcuts to the remote in a tab and a window like the manager's (keyboardhook 1)
+
+## 72. `tcp-only`: --tcp-only declines the UDP tunnel
+- On the test server: no remote computer or account needed.
+- Automatic. The Sample server asks for UDP; the session mustn't even try.
+
+## 73. `usb-keeps-cameras-local`: with cameras shared, USB keeps them local
+- On the test server: no remote computer or account needed.
+- Automatic. Every camera and USB device asked for and allowed; checks what stays local.
+
+## 74. `auto-reconnect-test-server`: the connection cut, the session comes back
+- On the test server: no remote computer or account needed.
+- Automatic. The runner cuts the connection 10 s in.
+
+## 75. `consent-alternate-address`: the consent question names the alternate address
+- On the test server: no remote computer or account needed.
+- Automatic; the file's alternate address is the test server; the runner answers none, then `n`.
+
+## 76. `check-alternate-address`: --check names the alternate address
+- On the test server: no remote computer or account needed.
+- Automatic. No session opens.
+
+## 77. `drive-names`: a drive's name can't be a drive itself
+- On the test server: no remote computer or account needed.
+- Automatic. `*(/tmp)`, `/tmp(*)`, `%(/tmp)`, `DynamicDrives(/tmp)` and `work(/tmp)`, drives allowed.
+
+## 78. `consent-remember`: allow the clipboard and don't ask again
+- On the test server: no remote computer or account needed.
+- Automatic; the runner answers `1`, `y`, then `y` at "Don't ask again". The answer is kept in a settings folder of these three groups' own (`local/livetest/config/consent-kdc`, emptied each run), never in yours.
+
+## 79. `consent-remembered`: the same file again, no question
+- On the test server: no remote computer or account needed.
+- Automatic; after group 78 (picked alone, the runner adds it). Nothing to answer.
+
+## 80. `consent-kdc-proxy`: the same file with a KDC proxy, asked again
+- On the test server: no remote computer or account needed.
+- Automatic; after group 78. The runner answers none, then `n`.
+
+## 81. `export-from-elsewhere`: your own export comes back whole, someone else's is asked about
+- On the test server: no remote computer or account needed.
+- Setup: `rustytsc --manager`, the file (a drive, `work(/tmp)`) imported with the drive allowed.
+- Without anyone, in part: scripts/consent-smoke.sh: U25 from the command line, in the home that exported it and in others.
+- Needs you, in order:
+  1. **U25** Your own export comes back whole; a copy, someone else's, is asked about

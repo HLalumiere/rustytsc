@@ -7,8 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use freerdp::{
     AuthReason, AuthRequest, CertificateDecision, CertificateInfo, ClipFormat, ClipboardEvent, Credentials, DisconnectReason,
-    Frame, Handler,
-    LogonError, PointerUpdate,
+    Frame, GatewayMessage, Handler, LogonError, PointerUpdate,
 };
 use smithay_client_toolkit::reexports::calloop::channel::Sender;
 
@@ -53,10 +52,12 @@ pub enum ClipEvent {
     Data { format: u32, data: Option<Vec<u8>> },
     /// The server pastes our clipboard in this format.
     Request(u32),
-    /// A helper thread finished reading the local selection for a `Request`.
-    LocalData(Option<Vec<u8>>),
-    /// A helper thread converted remote data of this kind (`None`: it didn't convert).
-    Converted { kind: crate::clipformat::Kind, data: Option<Vec<u8>> },
+    /// A helper thread finished reading the local selection for a `Request` that came
+    /// on the channel's start number `channel`.
+    LocalData { channel: u64, data: Option<Vec<u8>> },
+    /// A helper thread converted remote data of this kind, fetched by request number
+    /// `request` (`None`: it didn't convert).
+    Converted { kind: crate::clipformat::Kind, request: u64, data: Option<Vec<u8>> },
 }
 
 /// State shared by the handler and the Wayland thread.
@@ -78,6 +79,9 @@ pub struct Shared {
     pub audio: Arc<audio::Stats>,
     /// How long drawing's stages take, for `--debug=stats`.
     pub times: DrawTimes,
+    /// Ask for the graphics pipeline as GPU ops (the client draws with the GPU; off
+    /// once it falls back to shm).
+    pub gpu_pipeline: AtomicBool,
 }
 
 /// Drawing's stages without the graphics pipeline (classic bitmaps), timed.
@@ -135,8 +139,6 @@ pub struct Bridge {
     pub keyring: KeyringState,
     /// Server pointer shapes by FreeRDP id, ready to show.
     pub cursors: HashMap<u64, Arc<CursorImage>>,
-    /// Ask for the graphics pipeline as GPU ops (the client has a GPU).
-    pub gpu_pipeline: bool,
     /// Play remote audio through our player: its jitter buffer target and the
     /// statistics it fills (`None`: FreeRDP's own PulseAudio backend).
     pub audio: Option<(u32, Arc<audio::Stats>)>,
@@ -144,6 +146,8 @@ pub struct Bridge {
     pub audio_quality: u16,
     /// `--location`: the position sent when the remote asks.
     pub location: Option<freerdp::Position>,
+    /// The RD Gateway's messages answered so far.
+    pub gateway: prompt::GatewaySeen,
 }
 
 /// The session's use of the keyring (see [`crate::keyring`]).
@@ -169,7 +173,7 @@ impl Handler for Bridge {
     }
 
     fn gpu_pipeline(&self) -> bool {
-        self.gpu_pipeline
+        self.shared.gpu_pipeline.load(Ordering::Acquire)
     }
 
     fn audio_target_ms(&self) -> Option<u32> {
@@ -270,6 +274,18 @@ impl Handler for Bridge {
             return CertificateDecision::Reject;
         }
         prompt::certificate(cert, self.allow_store)
+    }
+
+    /// Show the RD Gateway's terms or message and pass on the answer (once per session
+    /// for the same text). Terms not agreed to end the connection, which counts as the
+    /// user's choice, not a failure.
+    fn gateway_message(&mut self, msg: &GatewayMessage) -> bool {
+        let ok = self.gateway.answer(msg, prompt::gateway_message);
+        if !ok {
+            eprintln!("gateway: its terms of use were not accepted; not connecting");
+            crate::launcher::status(promptproto::Status::Cancelled);
+        }
+        ok
     }
 
     /// Report what matters about the RemoteApp (the program not starting), log the

@@ -598,6 +598,7 @@ impl Viewport {
                         self.send(&ToSession::Release { pool, buffer: b });
                     }
                     all.extend(d);
+                    cap_damage(&mut all);
                 }
                 *inner.pending.borrow_mut() = Some((buffer, all));
                 inner.area.queue_render();
@@ -821,6 +822,11 @@ impl Viewport {
                 self.send(&ToSession::Release { pool: inner.pool.get(), buffer: old });
             }
         }
+        // The session's picture is on screen (a tab not shown isn't drawn: the session
+        // then has the server slow down or stop until it is).
+        if let Some(buffer) = inner.held.get() {
+            self.send(&ToSession::Drawn { pool: inner.pool.get(), buffer });
+        }
         let (w, h) = {
             let s = area.scale_factor().max(1);
             (area.width() * s, area.height() * s)
@@ -943,8 +949,35 @@ impl Viewport {
         });
         area.add_controller(motion);
 
+        // Mouse buttons each on their own: a GestureClick follows one button at a time, and
+        // a second press while one is held cancels it, so neither reaches the session right.
+        let buttons = gtk::EventControllerLegacy::new();
+        let me = self.downgrade();
+        buttons.connect_event(move |c, ev| {
+            use gdk::EventType as E;
+            let pressed = match ev.event_type() {
+                E::ButtonPress => true,
+                E::ButtonRelease => false,
+                _ => return glib::Propagation::Proceed,
+            };
+            let (Some(me), Some(b)) = (me.upgrade(), ev.downcast_ref::<gdk::ButtonEvent>()) else { return glib::Propagation::Proceed };
+            if pressed {
+                me.inner.area.grab_focus();
+            }
+            if let Some((x, y)) = c.widget().and_then(|w| widget_point(&w, ev)) {
+                me.pointer(x, y);
+            }
+            if let Some(code) = evdev_button(b.button()) {
+                me.send(&ToSession::Button { button: code, pressed });
+            }
+            glib::Propagation::Stop
+        });
+        area.add_controller(buttons);
+
+        // A touchscreen tap: the left button.
         let click = gtk::GestureClick::new();
         click.set_button(0);
+        click.set_touch_only(true);
         let me = self.downgrade();
         click.connect_pressed(move |g, _, x, y| {
             let Some(me) = me.upgrade() else { return };
@@ -985,6 +1018,15 @@ impl Viewport {
         let (_, _, scale) = self.inner.size.get();
         self.send(&ToSession::Pointer { x: x * scale, y: y * scale });
     }
+}
+
+/// Where `ev` happened, in `w`'s coordinates (events carry their surface's).
+fn widget_point(w: &gtk::Widget, ev: &gdk::Event) -> Option<(f64, f64)> {
+    let (x, y) = ev.position()?;
+    let native = w.native()?;
+    let (dx, dy) = native.surface_transform();
+    let p = native.upcast_ref::<gtk::Widget>().compute_point(w, &gtk::graphene::Point::new((x - dx) as f32, (y - dy) as f32))?;
+    Some((f64::from(p.x()), f64::from(p.y())))
 }
 
 /// The evdev code of a GDK button (1 left, 2 middle, 3 right, 8 back, 9 forward).
@@ -1104,6 +1146,22 @@ fn panel_rect(at: (u32, u32), size: (u32, u32), k: f64) -> (i32, i32, i32, i32) 
     (px(at.0), px(at.1), px(size.0), px(size.1))
 }
 
+/// Most rectangles kept for one draw. Frames that arrive while the tab isn't drawn
+/// (a background tab never is) add theirs up; past this many, one rectangle around all
+/// of them uploads the same picture at a bounded cost.
+const MAX_DAMAGE: usize = 16;
+
+fn cap_damage(all: &mut Vec<Rect>) {
+    if all.len() <= MAX_DAMAGE {
+        return;
+    }
+    let x = all.iter().map(|r| r.x).min().unwrap_or(0);
+    let y = all.iter().map(|r| r.y).min().unwrap_or(0);
+    let right = all.iter().map(|r| r.x.saturating_add(r.width)).max().unwrap_or(0);
+    let bottom = all.iter().map(|r| r.y.saturating_add(r.height)).max().unwrap_or(0);
+    *all = vec![Rect { x, y, width: right - x, height: bottom - y }];
+}
+
 /// Copy `damage` of buffer `b` into the texture (all of it when the size changed).
 unsafe fn upload(g: &mut Gl, b: &Buf, damage: &[Rect]) {
     let gl = &g.gl;
@@ -1152,6 +1210,27 @@ mod tests {
         let k = 1918.0 / 1199.0;
         assert_eq!(panel_rect((10, 20), (160, 48), k), (16, 32, 256, 77));
         assert_eq!(panel_rect((10, 20), (160, 48), 1.0), (10, 20, 160, 48));
+    }
+
+    #[test]
+    fn damage_stays_bounded() {
+        let r = |x, y, width, height| Rect { x, y, width, height };
+        let mut all: Vec<Rect> = (0..MAX_DAMAGE as u32).map(|i| r(i, 0, 1, 1)).collect();
+        cap_damage(&mut all);
+        assert_eq!(all.len(), MAX_DAMAGE);
+        all.push(r(100, 50, 20, 10));
+        cap_damage(&mut all);
+        assert_eq!(all, vec![r(0, 0, 120, 60)]);
+        // Thousands of frames still end up as one rectangle.
+        for _ in 0..10_000 {
+            all.extend([r(5, 5, 1280, 720); 4]);
+            cap_damage(&mut all);
+            assert!(all.len() <= MAX_DAMAGE);
+        }
+        assert_eq!(all, vec![r(0, 0, 1285, 725)]);
+        let mut big = vec![r(u32::MAX - 1, 0, 10, 1); MAX_DAMAGE + 1];
+        cap_damage(&mut big);
+        assert_eq!(big, vec![r(u32::MAX - 1, 0, 1, 1)]);
     }
 
     #[test]

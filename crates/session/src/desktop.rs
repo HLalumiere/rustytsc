@@ -61,6 +61,18 @@ impl Desktop {
         self.damage.clear();
     }
 
+    /// True if `pixels` holds the whole desktop: not before the first frame, nor once
+    /// the graphics pipeline has it ([`Desktop::set_size`]).
+    pub fn has_pixels(&self) -> bool {
+        self.width > 0 && self.height > 0 && self.pixels.len() == self.width as usize * self.height as usize * 4
+    }
+
+    /// True if the graphics pipeline has the desktop: there is a size but no pixels, so
+    /// only the GPU can show it.
+    pub fn gpu_only(&self) -> bool {
+        self.width > 0 && self.height > 0 && self.pixels.is_empty()
+    }
+
     /// Take the regions changed since the last call.
     pub fn take_damage(&mut self) -> Vec<Rect> {
         std::mem::take(&mut self.damage)
@@ -82,6 +94,11 @@ pub fn add_damage(list: &mut Vec<Rect>, r: Rect) {
     } else {
         list.push(r);
     }
+}
+
+/// Whether any rectangle of `damage` reaches into `view`.
+pub fn touches(damage: &[Rect], view: Rect) -> bool {
+    damage.iter().any(|r| r.x < view.x + view.width && view.x < r.x + r.width && r.y < view.y + view.height && view.y < r.y + r.height)
 }
 
 /// Smallest rect containing both.
@@ -133,6 +150,16 @@ mod tests {
     }
 
     #[test]
+    fn damage_touches_a_view_only_by_overlapping_it() {
+        let view = rect(1920, 0, 1920, 1080);
+        assert!(touches(&[rect(0, 0, 10, 10), rect(3000, 500, 4, 4)], view));
+        // Next to it, on either side, or nothing at all.
+        assert!(!touches(&[rect(0, 0, 1920, 1080), rect(1920, 1080, 100, 100)], view));
+        assert!(!touches(&[], view));
+        assert!(touches(&[rect(1919, 1079, 2, 2)], view));
+    }
+
+    #[test]
     fn first_frame_copies_everything_then_only_damage() {
         let src = source(20);
         let mut d = Desktop::default();
@@ -151,6 +178,19 @@ mod tests {
         assert_eq!(d.pixels[(4 + 1) * 4], 99);
         assert_eq!(d.pixels[0], 0, "undamaged pixels stay");
         assert!(!d.update(&Frame { data: &src2, stride: 20, width: 4, height: 3, damage: &[], decode: None }));
+    }
+
+    #[test]
+    fn pixels_only_until_the_graphics_pipeline_has_the_desktop() {
+        let mut d = Desktop::default();
+        assert!(!d.has_pixels() && !d.gpu_only());
+        d.reset(4, 3);
+        assert!(d.has_pixels() && !d.gpu_only());
+        d.set_size(8, 6);
+        assert!(!d.has_pixels() && d.gpu_only());
+        let src = source(20);
+        d.update(&Frame { data: &src, stride: 20, width: 4, height: 3, damage: &[], decode: None });
+        assert!(d.has_pixels() && !d.gpu_only());
     }
 
     #[test]

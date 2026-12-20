@@ -1109,7 +1109,7 @@ impl Dialog {
                     }
                 }
                 (Row::Number(r), Value::Number(n)) if r.value().round() as i64 != n => r.set_value(n as f64),
-                (Row::Entry(r), Value::Text(t)) if r.text() != t => r.set_text(&t),
+                (Row::Entry(r), Value::Text(t)) if text_differs(&r.text(), &t) => r.set_text(&t),
                 _ => {}
             }
             // Shown while it differs from the default, or for an entry from what it inherits.
@@ -1266,7 +1266,7 @@ Only when {}", why.join(" and "));
 
     /// Connect with the settings as they are: save them as Default.rdp (when that's where
     /// they came from), add the computer to the recent ones, start a session on a copy,
-    /// and step aside.
+    /// and step aside. A directory entry is saved and connected as itself instead.
     fn connect(self: &Rc<Self>) {
         let Some(launcher) = self.launcher.upgrade() else { return };
         let (host, bytes, trusted, from_default) = {
@@ -1278,6 +1278,20 @@ Only when {}", why.join(" and "));
             self.computer.grab_focus();
             return;
         };
+        if let Some(e) = &self.entry {
+            // Saved first, then connected as the entry (with its saved accounts). Not
+            // Default.rdp, the recent ones or a file of its own: those are for files.
+            let node = e.node;
+            let me = Rc::downgrade(self);
+            self.save_then(move |ok| {
+                let (true, Some(d)) = (ok, me.upgrade()) else { return };
+                if let Some(l) = d.launcher.upgrade() {
+                    l.connect_node(node, &[]);
+                }
+                d.win.close();
+            });
+            return;
+        }
         if from_default {
             if let Some(p) = store::default_rdp() {
                 match store::save_rdp(&p, &bytes) {
@@ -1288,7 +1302,9 @@ Only when {}", why.join(" and "));
         }
         {
             let mut r = self.recent.borrow_mut();
-            r.push(&host, &self.user.text());
+            // What the Computer field holds, as typed: choosing it fills that field again.
+            let typed = self.doc.borrow().file.get_str("full address").map(str::to_string);
+            r.push(typed.as_deref().unwrap_or(&host), &self.user.text());
             if let Err(e) = r.save() {
                 eprintln!("rustytsc: couldn't save the recent computers: {e}");
             }
@@ -1301,20 +1317,6 @@ Only when {}", why.join(" and "));
         };
         if let Err(e) = store::write_private(&temp, &bytes) {
             self.toast(&format!("Couldn't write the connection file: {e}"));
-            return;
-        }
-        if let Some(e) = &self.entry {
-            // Saved first, then connected as the entry (with its saved accounts).
-            let node = e.node;
-            let me = Rc::downgrade(self);
-            self.save_then(move |ok| {
-                let (true, Some(d)) = (ok, me.upgrade()) else { return };
-                if let Some(l) = d.launcher.upgrade() {
-                    l.connect_node(node, &[]);
-                }
-                d.win.close();
-            });
-            let _ = std::fs::remove_file(&temp);
             return;
         }
         let launch = Launch { file: Some(temp.clone()), trusted, switches: self.switches.clone() };
@@ -1386,6 +1388,12 @@ Only when {}", why.join(" and "));
     }
 }
 
+/// Whether a text row shows another value than the one stored. The stored one has no
+/// spaces around it, so the space being typed after a word isn't taken back.
+fn text_differs(shown: &str, stored: &str) -> bool {
+    shown.trim() != stored.trim()
+}
+
 /// What an entry sets itself, from the settings shown (`file`) and what it inherits
 /// (`base`): the settings that differ, and its account. A setting its groups give but the
 /// entry took away (back to the catalog's default) is kept as that default. The account
@@ -1421,6 +1429,14 @@ mod entry_tests {
 
     fn rdp(text: &str) -> RdpFile {
         RdpFile::parse_str(text)
+    }
+
+    #[test]
+    fn spaces_being_typed_stay() {
+        assert!(!text_differs("C:\\Program ", "C:\\Program"));
+        assert!(!text_differs(" My", "My"));
+        assert!(text_differs("My Server", "MyServer"));
+        assert!(text_differs("", "host"));
     }
 
     #[test]

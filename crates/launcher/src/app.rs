@@ -462,6 +462,11 @@ impl Launcher {
         win
     }
 
+    /// The widget showing hosted session `id`, if it has one.
+    pub fn view_widget(&self, id: u32) -> Option<gtk::Widget> {
+        self.views.borrow().get(&id).map(|(v, _)| v.widget().clone().upcast())
+    }
+
     /// Bring forward the window of ours showing entry `node`; false if none does.
     pub fn present_window_of(&self, node: directory::NodeId) -> bool {
         let views = self.views.borrow();
@@ -639,7 +644,7 @@ impl Launcher {
         let added = {
             let mut store = self.directory.borrow_mut();
             let Some(s) = store.as_mut() else { return };
-            let stem = file.get_str("full address").unwrap_or("Connection").replace('/', "∕");
+            let stem = crate::model::computer(&file).unwrap_or_else(|| "Connection".into()).replace('/', "∕");
             let root = s.dir.root;
             let taken = |d: &directory::Directory, n: &str| d.children(root).iter().any(|c| c.name.eq_ignore_ascii_case(n));
             let name = (1..).map(|i| if i == 1 { stem.clone() } else { format!("{stem} ({i})") }).find(|n| !taken(&s.dir, n)).unwrap_or(stem);
@@ -745,7 +750,14 @@ impl Launcher {
                             let r = l.directory.borrow().as_ref().map(|s| s.save_copy(&path));
                             match r {
                                 Some(Err(e)) => l.show_error(&format!("Couldn't save a copy: {e}"), None, None),
-                                _ => l.show_error(&format!("This version was saved as {}. The directory shows the other version now.", path.display()), None, None),
+                                Some(Ok(())) => {
+                                    // Imported again, unchanged, it is the user's own.
+                                    if let Err(e) = crate::store::record_saved(&path) {
+                                        eprintln!("rustytsc: couldn't record the copy as trusted: {e}");
+                                    }
+                                    l.show_error(&format!("This version was saved as {}. The directory shows the other version now.", path.display()), None, None)
+                                }
+                                None => l.show_error("Couldn't save a copy: the directory isn't open.", None, None),
                             }
                             l.reload_directory();
                         }
@@ -939,7 +951,7 @@ impl Launcher {
             match s.dir.get(node) {
                 Some(n) if n.kind == Kind::Connection => {
                     let file = resolve::to_rdp(&s.dir, node);
-                    let host = file.get_str("full address").unwrap_or_default().to_string();
+                    let host = crate::model::computer(&file).unwrap_or_default();
                     // "Always ask for credentials" (the file's key or `/prompt`): the computer's
                     // account is asked for, as mstsc does, not given from the directory.
                     let ask = always_asks(&file, pass);
@@ -1016,7 +1028,7 @@ impl Launcher {
                     Status::Reconnecting { attempt, max } => eprintln!("session {id}: reconnecting ({attempt} of {max})"),
                     Status::Cancelled => {
                         r.cancelled = true;
-                        eprintln!("session {id}: not connecting (the file wasn't accepted)");
+                        eprintln!("session {id}: not connecting (the user declined)");
                     }
                     Status::Ended { ok, message } => {
                         eprintln!("session {id}: ended{}", if message.is_empty() { String::new() } else { format!(": {message}") });
@@ -1048,6 +1060,10 @@ impl Launcher {
             ToLauncher::Consent { id: q, heading, summary, host, requested, preset, remember } => {
                 eprintln!("session {id}: asks before connecting an untrusted file");
                 prompts::consent(q, &heading, &summary, &host, &requested, &preset, remember, reply)
+            }
+            ToLauncher::Gateway { id: q, consent, text, ask } => {
+                eprintln!("session {id}: shows the RD Gateway's {}", if consent { "terms of use" } else { "message" });
+                prompts::gateway(q, consent, &text, ask, reply)
             }
         };
         let parent = self.session_parent(id);
@@ -1141,17 +1157,21 @@ impl Launcher {
     }
 
     /// Close the dialogs hidden for a session that has gone (as mstsc's process ends with
-    /// its connection). With no window, session or open error left, the app ends.
+    /// its connection), not those minimized to the notification area. With no window,
+    /// session or open error left, the app ends.
     fn tidy(&self) {
         let mut used: Vec<Weak<Dialog>> = self.sessions.borrow().values().filter_map(|r| r.dialog.clone()).collect();
         // Hidden while the manager stands in for it.
         used.extend(self.manager_from.borrow().as_ref().map(Rc::downgrade));
+        let tray = self.tray.borrow();
+        let in_tray = |d: &Rc<Dialog>| tray.as_ref().is_some_and(|t| t.holds(&d.window()));
         let gone: Vec<Rc<Dialog>> = {
             let mut v = self.dialogs.borrow_mut();
-            let (gone, keep) = v.drain(..).partition(|d| !d.window().is_visible() && !used.iter().any(|w| std::ptr::eq(w.as_ptr(), Rc::as_ptr(d))));
+            let (gone, keep) = v.drain(..).partition(|d| !d.window().is_visible() && !in_tray(d) && !used.iter().any(|w| std::ptr::eq(w.as_ptr(), Rc::as_ptr(d))));
             *v = keep;
             gone
         };
+        drop(tray);
         for d in gone {
             d.window().close();
         }

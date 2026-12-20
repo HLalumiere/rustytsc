@@ -1,22 +1,25 @@
 //! mstsc's "Don't ask me again for remote connections to this computer": the answer to
-//! an untrusted file's consent prompt, kept per remote computer and gateway, so the next
-//! file for the same place that asks for no more than was asked then connects without
-//! the question, with the same redirections allowed.
+//! an untrusted file's consent prompt, kept per remote computer, gateway and KDC proxy,
+//! so the next file for the same place that asks for no more than was asked then
+//! connects without the question, with the same redirections allowed.
 //!
 //! Kept in `$XDG_CONFIG_HOME/rustytsc/consent` (else `~/.config/rustytsc/consent`), one
-//! line per place: host, gateway, what was asked for, what was allowed (tab-separated;
-//! redirections by name, comma-separated). Not read or written with `/public`.
+//! line per place: host, gateway, what was asked for, what was allowed, KDC proxy
+//! (tab-separated; redirections by name, comma-separated; a line without the KDC proxy
+//! has none). Not read or written with `/public`.
 
 use std::path::PathBuf;
 
 use rdpfile::trust::{Assessment, Redirection};
 
-/// Where a file connects: its computer (lower case, with the port unless 3389) and its
-/// gateway (lower case, empty for none).
+/// Where a file connects and signs in: its computer (lower case, with the port unless
+/// 3389), its gateway (lower case, empty for none) and its KDC proxy (as written, empty
+/// for none), which gets the Kerberos requests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Place {
     pub host: String,
     pub gateway: String,
+    pub kdc_proxy: String,
 }
 
 impl Place {
@@ -26,8 +29,10 @@ impl Place {
         let t = a.target.as_ref()?;
         let host = if t.port == rdpfile::DEFAULT_PORT { t.host.to_lowercase() } else { format!("{}:{}", t.host.to_lowercase(), t.port) };
         let gateway = a.gateway.as_deref().unwrap_or("").to_lowercase();
+        let kdc_proxy = a.kdc_proxy.clone().unwrap_or_default();
         let ok = |s: &str| !s.is_empty() && !s.chars().any(char::is_control);
-        (ok(&host) && (gateway.is_empty() || ok(&gateway))).then_some(Self { host, gateway })
+        let ok_or_empty = |s: &str| s.is_empty() || ok(s);
+        (ok(&host) && ok_or_empty(&gateway) && ok_or_empty(&kdc_proxy)).then_some(Self { host, gateway, kdc_proxy })
     }
 }
 
@@ -51,9 +56,13 @@ fn parse(text: &str) -> Vec<Answer> {
     text.lines()
         .filter_map(|l| {
             let f: Vec<&str> = l.split('\t').collect();
-            let [host, gateway, requested, allowed] = f[..] else { return None };
+            let (host, gateway, requested, allowed, kdc_proxy) = match f[..] {
+                [h, g, r, a] => (h, g, r, a, ""),
+                [h, g, r, a, k] => (h, g, r, a, k),
+                _ => return None,
+            };
             Some(Answer {
-                place: Place { host: host.to_string(), gateway: gateway.to_string() },
+                place: Place { host: host.to_string(), gateway: gateway.to_string(), kdc_proxy: kdc_proxy.to_string() },
                 requested: parse_names(requested)?,
                 allowed: parse_names(allowed)?,
             })
@@ -62,7 +71,13 @@ fn parse(text: &str) -> Vec<Answer> {
 }
 
 fn format(answers: &[Answer]) -> String {
-    answers.iter().map(|a| format!("{}\t{}\t{}\t{}\n", a.place.host, a.place.gateway, names(&a.requested), names(&a.allowed))).collect()
+    answers
+        .iter()
+        .map(|a| {
+            let kdc = if a.place.kdc_proxy.is_empty() { String::new() } else { format!("\t{}", a.place.kdc_proxy) };
+            format!("{}\t{}\t{}\t{}{kdc}\n", a.place.host, a.place.gateway, names(&a.requested), names(&a.allowed))
+        })
+        .collect()
 }
 
 /// What to allow for a file asking for `requested` at `place`, from `answers`: the answer
@@ -126,15 +141,30 @@ mod tests {
 
     #[test]
     fn places_are_lower_case_with_odd_ports() {
-        assert_eq!(place("full address:s:Host.Example\n"), Place { host: "host.example".into(), gateway: String::new() });
-        assert_eq!(place("full address:s:h:3390\ngatewayhostname:s:GW\n"), Place { host: "h:3390".into(), gateway: "gw".into() });
+        assert_eq!(place("full address:s:Host.Example\n"), Place { host: "host.example".into(), gateway: String::new(), kdc_proxy: String::new() });
+        assert_eq!(place("full address:s:h:3390\ngatewayhostname:s:GW\n"), Place { host: "h:3390".into(), gateway: "gw".into(), kdc_proxy: String::new() });
         assert!(Place::of(&rdpfile::trust::assess(&rdpfile::RdpFile::parse_str("redirectclipboard:i:1\n"))).is_none());
+        // The place is where FreeRDP connects, and where Kerberos requests go.
+        assert_eq!(place("full address:s:intranet.corp\nalternate full address:s:Attacker.example\n").host, "attacker.example");
+        assert_eq!(place("full address:s:h\nkdcproxyname:s:https://kdc.example/KdcProxy\n").kdc_proxy, "https://kdc.example/KdcProxy");
+    }
+
+    #[test]
+    fn a_new_kdc_proxy_asks_again() {
+        let mut v = Vec::new();
+        let p = place("full address:s:host.corp\n");
+        put(&mut v, p.clone(), &[R::Drives], &[R::Drives]);
+        assert_eq!(find(&v, &p, &[R::Drives]), Some(vec![R::Drives]));
+        let with_kdc = place("full address:s:host.corp\nkdcproxyname:s:https://attacker.example/KdcProxy\n");
+        assert_eq!(find(&v, &with_kdc, &[R::Drives]), None);
+        // Lines kept before the KDC proxy was part of the place have none.
+        assert_eq!(parse("host.corp\t\tdrives\tdrives\n")[0].place, p);
     }
 
     #[test]
     fn an_answer_holds_for_no_more_than_was_asked() {
         let mut v = Vec::new();
-        let p = Place { host: "h".into(), gateway: String::new() };
+        let p = Place { host: "h".into(), gateway: String::new(), kdc_proxy: String::new() };
         put(&mut v, p.clone(), &[R::Clipboard, R::Drives], &[R::Clipboard]);
         // The same request, or less: the same answer, never more than asked.
         assert_eq!(find(&v, &p, &[R::Clipboard, R::Drives]), Some(vec![R::Clipboard]));
@@ -142,8 +172,8 @@ mod tests {
         // More than was asked then: ask again.
         assert_eq!(find(&v, &p, &[R::Clipboard, R::Usb]), None);
         // Another computer, or the same one through a gateway: ask.
-        assert_eq!(find(&v, &Place { host: "h2".into(), gateway: String::new() }, &[R::Clipboard]), None);
-        assert_eq!(find(&v, &Place { host: "h".into(), gateway: "gw".into() }, &[R::Clipboard]), None);
+        assert_eq!(find(&v, &Place { host: "h2".into(), gateway: String::new(), kdc_proxy: String::new() }, &[R::Clipboard]), None);
+        assert_eq!(find(&v, &Place { host: "h".into(), gateway: "gw".into(), kdc_proxy: String::new() }, &[R::Clipboard]), None);
         // A new answer replaces the old one.
         put(&mut v, p.clone(), &[R::Clipboard], &[]);
         assert_eq!(v.len(), 1);
@@ -153,8 +183,9 @@ mod tests {
     #[test]
     fn the_file_round_trips_and_skips_junk() {
         let mut v = Vec::new();
-        put(&mut v, Place { host: "a".into(), gateway: "gw".into() }, &[R::Clipboard, R::Drives], &[R::Drives]);
-        put(&mut v, Place { host: "b:3390".into(), gateway: String::new() }, &[], &[]);
+        put(&mut v, Place { host: "a".into(), gateway: "gw".into(), kdc_proxy: String::new() }, &[R::Clipboard, R::Drives], &[R::Drives]);
+        put(&mut v, Place { host: "b:3390".into(), gateway: String::new(), kdc_proxy: String::new() }, &[], &[]);
+        put(&mut v, Place { host: "c".into(), gateway: String::new(), kdc_proxy: "https://kdc/KdcProxy".into() }, &[R::Usb], &[]);
         let text = format(&v);
         assert_eq!(parse(&text), v);
         assert_eq!(parse("junk\nh\t\tclipboard,floppy\tclipboard\n"), vec![]);

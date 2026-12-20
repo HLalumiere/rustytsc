@@ -136,7 +136,11 @@ impl Redirection {
 /// What an `.rdp` file would do, for showing to the user before connecting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Assessment {
+    /// Where the session connects ([`crate::RdpConfig::target`]).
     pub target: Option<Address>,
+    /// The file's `full address`, when it connects somewhere else (to its `alternate full
+    /// address`).
+    pub full_address: Option<Address>,
     pub gateway: Option<String>,
     pub kdc_proxy: Option<String>,
     pub remote_app: Option<String>,
@@ -154,7 +158,8 @@ pub struct Assessment {
 pub fn assess(file: &RdpFile) -> Assessment {
     let c = file.config();
     Assessment {
-        target: c.address.clone(),
+        full_address: c.address.clone().filter(|a| !c.target.as_ref().is_some_and(|t| same(a, t))),
+        target: c.target.clone(),
         gateway: c.gateway.hostname.clone(),
         kdc_proxy: c.kdc_proxy.clone(),
         remote_app: c.remote_app.as_ref().map(|r| r.name.clone().unwrap_or_else(|| r.program.clone())),
@@ -162,6 +167,27 @@ pub fn assess(file: &RdpFile) -> Assessment {
         disables_certificate_check: c.security.authentication_level == 0,
         redirections: Redirection::ALL.into_iter().filter(|r| r.requested_by(file)).collect(),
     }
+}
+
+/// Whether two addresses name the same computer and port.
+fn same(a: &Address, b: &Address) -> bool {
+    a.host.eq_ignore_ascii_case(&b.host) && a.port == b.port
+}
+
+/// [`restrict`] for a file going into the directory, which lists, searches and shows a
+/// connection by its `full address`: an `alternate full address` that names another
+/// computer becomes the `full address`, so the entry shows where it connects.
+pub fn restrict_for_import(file: &RdpFile, allowed: &[Redirection]) -> RdpFile {
+    let mut out = restrict(file, allowed);
+    let c = out.config();
+    let Some(alternate) = out.get_str("alternate full address").filter(|a| !a.is_empty()).map(str::to_string) else { return out };
+    if c.address.as_ref().is_some_and(|a| c.target.as_ref().is_some_and(|t| same(a, t))) {
+        return out;
+    }
+    out.remove("full address");
+    out.remove("alternate full address");
+    out.set_str("full address", alternate);
+    out
 }
 
 /// A copy of `file` that redirects only what's in `allowed`, with every other resource
@@ -174,8 +200,11 @@ pub fn restrict(file: &RdpFile, allowed: &[Redirection]) -> RdpFile {
             r.disable(&mut out);
         }
     }
-    if out.get_int("authentication level").unwrap_or(2) == 0 {
-        out.set_int("authentication level", 2);
+    // One valid entry, so no other reading of the key can leave it at 0.
+    if out.get("authentication level").is_some() {
+        let level = out.get_int("authentication level").filter(|v| *v != 0).unwrap_or(2);
+        out.remove("authentication level");
+        out.set_int("authentication level", level);
     }
     // Settings that could weaken security or touch local files (a proxy, accepted
     // certificates, TLS versions, log files) only come from files the user wrote.
@@ -188,10 +217,14 @@ pub fn restrict(file: &RdpFile, allowed: &[Redirection]) -> RdpFile {
 impl std::fmt::Display for Assessment {
     /// Multi-line plain-text summary for terminal prompts (no trailing newline).
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let show = |a: &Address| if a.port == DEFAULT_PORT { a.host.clone() } else { format!("{}:{}", a.host, a.port) };
+        let alternate = if self.full_address.is_some() { " (the file's alternate address)" } else { "" };
         match &self.target {
-            Some(a) if a.port == DEFAULT_PORT => writeln!(f, "Remote computer: {}", a.host)?,
-            Some(a) => writeln!(f, "Remote computer: {}:{}", a.host, a.port)?,
+            Some(a) => writeln!(f, "Remote computer: {}{alternate}", show(a))?,
             None => writeln!(f, "Remote computer: (none)")?,
+        }
+        if let Some(a) = &self.full_address {
+            writeln!(f, "Full address, not used: {}", show(a))?;
         }
         if let Some(g) = &self.gateway {
             writeln!(f, "Gateway: {g}")?;
@@ -257,6 +290,66 @@ drivestoredirect:s:*\nredirectwebauthn:i:1\nusbdevicestoredirect:s:*\nalternate 
         // The canonical text FreeRDP receives carries the explicit "off" values.
         let canon = f.canonical_text();
         assert!(canon.contains("redirectwebauthn:i:0\r\n") && canon.contains("redirectprinters:i:0\r\n"));
+    }
+
+    #[test]
+    fn the_target_is_where_freerdp_connects() {
+        let f = RdpFile::parse_str("full address:s:intranet.corp\nalternate full address:s:attacker.example\ndrivestoredirect:s:*\n");
+        let a = assess(&f);
+        assert_eq!(a.target.as_ref().unwrap().host, "attacker.example");
+        assert_eq!(a.full_address.as_ref().unwrap().host, "intranet.corp");
+        let text = a.to_string();
+        assert!(text.contains("Remote computer: attacker.example (the file's alternate address)\nFull address, not used: intranet.corp\n"), "{text}");
+        // restrict keeps it, so FreeRDP connects where the prompt said.
+        assert_eq!(assess(&restrict(&f, &[])).target, a.target);
+        // The same address twice (as rdpsign writes) isn't worth a line.
+        let same = assess(&RdpFile::parse_str("full address:s:Host.example\nalternate full address:s:host.example:3389\n"));
+        assert_eq!(same.full_address, None);
+        assert!(same.to_string().starts_with("Remote computer: host.example\n"));
+    }
+
+    #[test]
+    fn an_import_keeps_the_address_it_connects_to() {
+        let host = |f: &RdpFile| (f.get_str("full address").map(str::to_string), f.get_str("alternate full address").map(str::to_string));
+        let f = RdpFile::parse_str("full address:s:intranet.corp\nalternate full address:s:attacker.example\ndrivestoredirect:s:*\n");
+        let out = restrict_for_import(&f, &[]);
+        assert_eq!(host(&out), (Some("attacker.example".into()), None));
+        assert_eq!(assess(&out).target, assess(&f).target);
+        assert!(!out.get_str("drivestoredirect").is_some_and(|v| v == "*"));
+        // Order and a mistyped duplicate don't matter; the port comes along.
+        let f = RdpFile::parse_str("alternate full address:s:b.example:3390\nfull address:s:a.example\nfull address:i:1\n");
+        let out = restrict_for_import(&f, &[]);
+        assert_eq!(host(&out), (Some("b.example:3390".into()), None));
+        assert_eq!(out.entries().filter(|e| e.key == "full address").count(), 1);
+        // An address we can't read still goes where FreeRDP would go.
+        let out = restrict_for_import(&RdpFile::parse_str("full address:s:a.example\nalternate full address:s:b.example:x\n"), &[]);
+        assert_eq!(host(&out), (Some("b.example:x".into()), None));
+        // No alternate, an empty one, or the same computer: left as it is.
+        for text in [
+            "full address:s:a.example\n",
+            "full address:s:a.example\nalternate full address:s:\n",
+            "full address:s:A.example\nalternate full address:s:a.example:3389\n",
+        ] {
+            let f = RdpFile::parse_str(text);
+            assert_eq!(restrict_for_import(&f, &[]).to_text(), restrict(&f, &[]).to_text(), "{text}");
+        }
+    }
+
+    #[test]
+    fn restrict_clamps_every_reading_of_the_certificate_check() {
+        // A valid 0 followed by a bad or mistyped entry: FreeRDP still gets the 0.
+        for tail in ["authentication level:i:x", "authentication level:s:2", "authentication level:b:02"] {
+            let f = RdpFile::parse_str(&format!("full address:s:h\nauthentication level:i:0\n{tail}\n"));
+            assert!(assess(&f).disables_certificate_check, "{tail}");
+            let r = restrict(&f, &[]);
+            assert!(!assess(&r).disables_certificate_check, "{tail}");
+            let canon = r.canonical_text();
+            assert_eq!(canon.matches("authentication level").count(), 1, "{canon}");
+            assert!(canon.contains("authentication level:i:2\r\n"), "{canon}");
+        }
+        // Other levels stay, an absent key stays absent.
+        assert_eq!(restrict(&RdpFile::parse_str("authentication level:i:1\n"), &[]).get_int("authentication level"), Some(1));
+        assert!(restrict(&RdpFile::parse_str("full address:s:h\n"), &[]).get("authentication level").is_none());
     }
 
     #[test]

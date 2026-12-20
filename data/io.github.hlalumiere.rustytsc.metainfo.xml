@@ -46,6 +46,11 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.86.11" date="2026-12-20" type="development">
+      <description>
+        <p>Fixes from a full code review, among them: the consent question names the computer the session really connects to, lock keys survive a reconnect, and a hidden tab no longer freezes the app when shown again. While a window or tab isn't shown, the remote computer is told to stop drawing, or slowed down if it can't.</p>
+      </description>
+    </release>
     <release version="0.86.10" date="2026-12-19" type="development">
       <description>
         <p>Files copied on the remote computer can be pasted in the Flatpak: they are copied first, and a notification shows how a long copy is going.</p>

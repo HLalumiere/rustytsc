@@ -3,6 +3,22 @@
 //! does, through PipeWire's own API where it runs ([`pipewire`]), else through
 //! PulseAudio from a thread of its own. See docs/PLAN.md, "Audio playback".
 
+/// `eprintln!` as one write a line. std's writes a line in pieces (stderr is unbuffered),
+/// so a line could be split by another process writing to the same log: the app and its
+/// sessions share one with `--session-output=inherit`, and the live test runner reads it.
+/// Defined ahead of the modules, it takes the place of std's in all of this crate.
+macro_rules! eprintln {
+    () => {
+        eprintln!("")
+    };
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let mut line = format!($($arg)*);
+        line.push('\n');
+        let _ = std::io::stderr().lock().write_all(line.as_bytes());
+    }};
+}
+
 pub mod buffer;
 mod capture;
 mod pipewire;
@@ -25,8 +41,11 @@ const DEVICE_MS: u32 = 40;
 /// Samples handed to PulseAudio per write, in milliseconds.
 const CHUNK_MS: u32 = 10;
 /// `RUSTYTSC_AUDIO_OUTPUT=pulse` (or `pipewire`) picks the output; by default PipeWire
-/// if it answers, else PulseAudio.
+/// if a sink plays its stream, else PulseAudio.
 const OUTPUT_ENV: &str = "RUSTYTSC_AUDIO_OUTPUT";
+/// PipeWire had no sink for a stream and PulseAudio played it: later streams try
+/// PulseAudio first (PipeWire's 2 s wait isn't paid again).
+static PULSE_FIRST: AtomicBool = AtomicBool::new(false);
 /// The device delay is read this often for its median, in milliseconds...
 const DELAY_SAMPLE_MS: u32 = 100;
 /// ...over this many readings (10 s).
@@ -171,6 +190,9 @@ enum Output {
 pub struct Player {
     shared: Arc<Shared>,
     output: Option<Output>,
+    /// The PipeWire stream was kept only because PulseAudio failed while nothing played
+    /// it: PulseAudio is worth trying again until a sink takes the stream.
+    unlinked: bool,
 }
 
 impl Player {
@@ -196,25 +218,75 @@ impl Player {
             stats,
             input: Mutex::new(input),
         });
-        let feed = Feed { cfg, opened: Instant::now(), was_playing: false, last: buffer::Counters::default(), output };
-        let choice = std::env::var(OUTPUT_ENV).unwrap_or_default();
-        let output = if choice == "pulse" {
-            Output::Pulse(Self::pulse(&shared, feed)?)
-        } else {
-            match pipewire::Stream::open(shared.clone(), feed, cfg.rate, cfg.channels) {
-                Ok(s) => Output::PipeWire(s),
-                Err(e) if choice == "pipewire" => return Err(e),
-                Err(e) => {
-                    if debug_on() {
-                        eprintln!("audio: {e}; through PulseAudio");
-                    }
-                    let feed = Feed { cfg, opened: Instant::now(), was_playing: false, last: buffer::Counters::default(), output: None };
-                    Output::Pulse(Self::pulse(&shared, feed)?)
-                }
+        // The first output tried gets the debug capture.
+        let mut output = output;
+        let mut feed = || Feed { cfg, opened: Instant::now(), was_playing: false, last: buffer::Counters::default(), output: output.take() };
+        let pipewire = |feed| pipewire::Stream::open(shared.clone(), feed, cfg.rate, cfg.channels);
+        let note = |e: &str| {
+            if debug_on() {
+                eprintln!("audio: {e}");
             }
         };
+        let choice = std::env::var(OUTPUT_ENV).unwrap_or_default();
+        // The bool: an unlinked PipeWire stream kept because PulseAudio failed.
+        let (output, unlinked) = match choice.as_str() {
+            "pulse" => (Output::Pulse(Self::pulse(&shared, feed())?), false),
+            "pipewire" => match pipewire(feed())? {
+                pipewire::Opened::Playing(s) | pipewire::Opened::Unlinked(s) => (Output::PipeWire(s), false),
+            },
+            _ if PULSE_FIRST.load(Ordering::Relaxed) => match Self::pulse(&shared, feed()) {
+                Ok(t) => (Output::Pulse(t), false),
+                Err(e) => {
+                    note(&format!("{e}; through PipeWire"));
+                    match pipewire(feed())? {
+                        pipewire::Opened::Playing(s) => (Output::PipeWire(s), false),
+                        pipewire::Opened::Unlinked(s) => (Output::PipeWire(s), true),
+                    }
+                }
+            },
+            _ => match pipewire(feed()) {
+                Ok(pipewire::Opened::Playing(s)) => (Output::PipeWire(s), false),
+                // Most likely PipeWire runs beside the real sound server (for video, or
+                // with no audio device); PulseAudio may reach it. If not, keep the stream.
+                Ok(pipewire::Opened::Unlinked(s)) => match Self::pulse(&shared, feed()) {
+                    Ok(t) => {
+                        note("PipeWire has no sink for the stream; through PulseAudio");
+                        drop(s);
+                        PULSE_FIRST.store(true, Ordering::Relaxed);
+                        (Output::Pulse(t), false)
+                    }
+                    Err(e) => {
+                        note(&format!("PipeWire has no sink for the stream yet ({e}); through PipeWire"));
+                        (Output::PipeWire(s), true)
+                    }
+                },
+                Err(e) => {
+                    note(&format!("{e}; through PulseAudio"));
+                    (Output::Pulse(Self::pulse(&shared, feed())?), false)
+                }
+            },
+        };
         shared.stats.open.store(true, Ordering::Relaxed);
-        Ok(Self { shared, output: Some(output) })
+        Ok(Self { shared, output: Some(output), unlinked })
+    }
+
+    /// True while the sound goes into a PipeWire stream no sink plays, kept only because
+    /// PulseAudio failed: [`Self::try_pulse`] may do better.
+    pub fn wants_pulse(&self) -> bool {
+        self.unlinked && matches!(&self.output, Some(Output::PipeWire(s)) if !s.is_streaming())
+    }
+
+    /// Move to PulseAudio from a PipeWire stream no sink plays, keeping what is queued.
+    /// On failure the PipeWire stream stays.
+    pub fn try_pulse(&mut self) -> Result<(), String> {
+        let cfg = self.shared.buffer.lock().unwrap_or_else(PoisonError::into_inner).config();
+        let feed = Feed { cfg, opened: Instant::now(), was_playing: false, last: buffer::Counters::default(), output: None };
+        let t = Self::pulse(&self.shared, feed)?;
+        self.output = Some(Output::Pulse(t));
+        self.unlinked = false;
+        PULSE_FIRST.store(true, Ordering::Relaxed);
+        self.shared.stats.open.store(true, Ordering::Relaxed);
+        Ok(())
     }
 
     /// The PulseAudio stream and the thread that writes to it.
@@ -265,6 +337,16 @@ impl Player {
     /// isn't an underrun.
     pub fn end(&self) {
         self.shared.buffer.lock().unwrap_or_else(PoisonError::into_inner).end();
+    }
+
+    /// False once the output stopped for good (the sound server went away): what is
+    /// queued is never heard, and a new player is needed.
+    pub fn is_alive(&self) -> bool {
+        match &self.output {
+            Some(Output::Pulse(t)) => !t.is_finished(),
+            Some(Output::PipeWire(s)) => s.is_alive(),
+            None => false,
+        }
     }
 
     /// The format this player was opened for.

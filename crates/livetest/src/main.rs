@@ -12,6 +12,15 @@
 //! reason. Full results and logs go to `local/livetest/`; a copy without host or account
 //! goes to `docs/live-results/<date>_<time>.md` and `.json`.
 //!
+//! `livetest run --unattended [--results-dir DIR] [--only …] [--area …]`: with no one
+//! there (a smoke test, CI). Only the automatic cases that need no remote computer and no
+//! hands run (`Case::runs_unattended`); nothing is asked and nothing reads the terminal.
+//! Progress goes to stdout, the results to `DIR` (default `local/livetest/`), never to
+//! `docs/live-results`. Monitors come from `RUSTYTSC_LIVE_MONITORS` (ids, comma-separated;
+//! all when unset). It exits 1 if a case failed or the test server didn't start.
+//! `RUSTYTSC_LIVE_PORT` moves the test server off 33890 (either kind of run), so a smoke
+//! run can go on beside another.
+//!
 //! `livetest check`: parse the catalogue and report problems (no connection).
 
 mod cases;
@@ -36,6 +45,9 @@ const WORK: &str = "local/livetest";
 /// run, so their remembered answers, recent computers and Default.rdp are the run's own
 /// and never the user's.
 const LAUNCHER_CONFIG: &str = "local/livetest/launcher-config";
+/// The settings folders cases name with `config` (one under it each): emptied at the
+/// start of each run too.
+const CASE_CONFIGS: &str = "local/livetest/config";
 /// The directory cases' `XDG_DATA_HOME`: emptied at the start of each run, the keyring
 /// entry of the directory it held removed, so a run never touches the user's directory.
 const DIRECTORY_DATA: &str = "local/livetest/directory-data";
@@ -91,7 +103,15 @@ fn main() {
     let code = match args.first().map(String::as_str) {
         Some("check") => match Catalogue::load(Path::new(CATALOGUE)) {
             Ok(c) => {
-                println!("{} cases, all valid", c.cases.len());
+                let count = |f: &dyn Fn(&Case) -> bool| c.cases.iter().filter(|x| f(x)).count();
+                println!(
+                    "{} cases in {} groups, all valid: {} on the test server, {} automatic, {} unattended",
+                    c.cases.len(),
+                    c.units().len(),
+                    count(&|x| x.test_server),
+                    count(&|x| x.auto),
+                    count(&|x| x.runs_unattended() && c.unattended_blocker(x).is_none()),
+                );
                 0
             }
             Err(e) => {
@@ -100,14 +120,15 @@ fn main() {
             }
         },
         Some("run") => match run(&args[1..]) {
-            Ok(()) => 0,
+            // An unattended run fails when a case failed; you read an interactive one.
+            Ok(failed) => i32::from(failed > 0 && unattended()),
             Err(e) => {
                 eprintln!("livetest: {e}");
                 1
             }
         },
         _ => {
-            eprintln!("usage: livetest run [--only IDS] [--area AREA] [--resume] [--force IDS] | livetest check");
+            eprintln!("usage: livetest run [--only IDS] [--area AREA] [--resume] [--force IDS] [--unattended [--results-dir DIR]] | livetest check");
             2
         }
     };
@@ -121,6 +142,9 @@ struct Opts {
     area: Option<String>,
     resume: bool,
     force: Vec<String>,
+    unattended: bool,
+    /// Where an unattended run writes its results.
+    results_dir: Option<PathBuf>,
 }
 
 fn parse_opts(args: &[String]) -> Result<Opts, String> {
@@ -135,10 +159,28 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             "--force" => o.force = list(it.next())?,
             "--area" => o.area = Some(it.next().ok_or("--area needs a value")?.to_lowercase()),
             "--resume" => o.resume = true,
-            other => return Err(format!("unknown option {other}")),
+            "--unattended" => o.unattended = true,
+            "--results-dir" => o.results_dir = Some(PathBuf::from(it.next().ok_or("--results-dir needs a folder")?)),
+            other => match other.strip_prefix("--results-dir=") {
+                Some(dir) => o.results_dir = Some(PathBuf::from(dir)),
+                None => return Err(format!("unknown option {other}")),
+            },
         }
     }
+    if o.results_dir.is_some() && !o.unattended {
+        return Err("--results-dir is for --unattended".into());
+    }
+    if o.unattended && o.resume {
+        return Err("--resume asks nothing of an unattended run: leave it out".into());
+    }
     Ok(o)
+}
+
+/// Set once, by `run --unattended`: say() prints, ask() refuses.
+static UNATTENDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn unattended() -> bool {
+    UNATTENDED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -156,6 +198,9 @@ fn tty() -> Result<std::fs::File, String> {
 /// that still isn't valid UTF-8 is asked again.
 fn ask(label: &str, echo: bool) -> Result<String, String> {
     use std::os::fd::AsRawFd;
+    if unattended() {
+        return Err(format!("an unattended run can't ask {:?}", label.trim()));
+    }
     let mut t = tty()?;
     let fd = t.as_raw_fd();
     unsafe { libc::tcflush(fd, libc::TCIFLUSH) };
@@ -194,7 +239,12 @@ fn ask(label: &str, echo: bool) -> Result<String, String> {
     }
 }
 
+/// Show `text` in the terminal; an unattended run prints it on stdout.
 fn say(text: &str) {
+    if unattended() {
+        println!("{text}");
+        return;
+    }
     if let Ok(mut t) = tty() {
         let _ = writeln!(t, "{text}");
     }
@@ -205,11 +255,19 @@ fn say(text: &str) {
 
 /// Where the session binaries are.
 fn binary(build: &str) -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_default();
-    let target = std::env::var("CARGO_TARGET_DIR").unwrap_or_else(|_| format!("{home}/.cache/rustytsc/target"));
+    let var = |name| std::env::var(name).ok().filter(|v: &String| !v.is_empty());
+    binary_in(build, &var("HOME").unwrap_or_default(), var("CARGO_TARGET_DIR"), var("RUSTYTSC_SYSTEM_TARGET_DIR"))
+}
+
+/// [`binary`] from its environment: the debug and release builds in the target folder
+/// (`CARGO_TARGET_DIR`, else `~/.cache/rustytsc/target`); the `--features system` build in
+/// a folder of its own (the same binary, built otherwise): `RUSTYTSC_SYSTEM_TARGET_DIR`,
+/// else the target folder's name with `-system` (`~/.cache/rustytsc/target-system`).
+fn binary_in(build: &str, home: &str, target: Option<String>, system: Option<String>) -> PathBuf {
+    let target = target.unwrap_or_else(|| format!("{home}/.cache/rustytsc/target"));
     match build {
         "release" => PathBuf::from(format!("{target}/release/rustytsc-session")),
-        "system" => PathBuf::from(format!("{home}/.cache/rustytsc/target-system/debug/rustytsc-session")),
+        "system" => PathBuf::from(format!("{}/debug/rustytsc-session", system.unwrap_or_else(|| format!("{}-system", target.trim_end_matches('/'))))),
         _ => PathBuf::from(format!("{target}/debug/rustytsc-session")),
     }
 }
@@ -658,11 +716,23 @@ fn forget_directory() {
     let _ = std::fs::remove_dir_all(DIRECTORY_DATA);
 }
 
+/// The settings folder (`XDG_CONFIG_HOME`, absolute) a case's launcher or session gets:
+/// its own (`config`), else the launcher cases' shared one; `None` for a session that
+/// keeps the runner's.
+fn settings_folder(case: &Case) -> Option<PathBuf> {
+    let rel = match (&case.config, case.launcher) {
+        (Some(name), _) => Path::new(CASE_CONFIGS).join(name),
+        (None, true) => PathBuf::from(LAUNCHER_CONFIG),
+        (None, false) => return None,
+    };
+    Some(std::env::current_dir().map(|d| d.join(&rel)).unwrap_or(rel))
+}
+
 /// Run a launcher case's `before` command, its output added to the case's log.
 fn prepare(case: &Case, target: &Target, file: &Path, log: &Path) -> Result<(), String> {
     use std::io::Write;
     let args: Vec<String> = case.before.iter().map(|a| target.fill(a).replace("{file}", &file.to_string_lossy())).collect();
-    let config = std::env::current_dir().map(|d| d.join(LAUNCHER_CONFIG)).unwrap_or_else(|_| PathBuf::from(LAUNCHER_CONFIG));
+    let config = settings_folder(case).ok_or("a preparation is for launcher cases")?;
     let out = Command::new(launcher_binary()).args(&args).envs(&case.env).env("XDG_CONFIG_HOME", config).stdin(Stdio::null()).output().map_err(|e| format!("couldn't run the case's preparation: {e}"))?;
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
         let _ = writeln!(f, "before: rustytsc {}", args.join(" "));
@@ -684,12 +754,15 @@ fn launch(case: &Case, target: &Target, file: &Path, log: &Path, account: &str, 
         if !case.shared_instance {
             c.arg("--new-instance");
         }
-        let config = std::env::current_dir().map(|d| d.join(LAUNCHER_CONFIG)).unwrap_or_else(|_| PathBuf::from(LAUNCHER_CONFIG));
-        c.env("XDG_CONFIG_HOME", config);
         c
     } else {
         Command::new(binary(&case.build))
     };
+    let config = settings_folder(case);
+    if let Some(dir) = &config {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        cmd.env("XDG_CONFIG_HOME", dir);
+    }
     if case.launcher && !case.before.is_empty() {
         prepare(case, target, file, log)?;
     }
@@ -702,11 +775,11 @@ fn launch(case: &Case, target: &Target, file: &Path, log: &Path, account: &str, 
         }
     }
     if let (true, Some((fingerprint, pem))) = (case.test_server, &target.server_certificate) {
-        if case.launcher {
+        if let (true, Some(dir)) = (case.launcher, &config) {
             // The launcher's own config folder: its sessions find the certificate in
             // FreeRDP's store there, imported entries included (an import drops a file's
             // accepted certificates).
-            let store = PathBuf::from(LAUNCHER_CONFIG).join("freerdp/server");
+            let store = dir.join("freerdp/server");
             let name = store.join(format!("{}.pem", target.host.replace(':', "_")));
             if case.certificate_question {
                 let _ = std::fs::remove_file(&name);
@@ -720,6 +793,16 @@ fn launch(case: &Case, target: &Target, file: &Path, log: &Path, account: &str, 
     cmd.envs(&case.env).stdout(Stdio::piped()).stderr(Stdio::piped());
     // The runner answers the session's terminal questions: a terminal of its own.
     let tty = if case.answers.is_empty() { None } else { Some(pty()?) };
+    if tty.is_none() && unattended() {
+        // No one to answer: no terminal at all, so a question the case didn't expect
+        // fails at once, as it does in CI, instead of waiting on the terminal it was run from.
+        cmd.stdin(Stdio::null());
+        // SAFETY: setsid only, between fork and exec.
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            cmd.pre_exec(|| if libc::setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+        }
+    }
     if let Some((_, slave)) = &tty {
         let slave = std::os::fd::AsRawFd::as_raw_fd(slave);
         // SAFETY: setsid, ioctl and dup2 only, between fork and exec.
@@ -893,13 +976,14 @@ fn sample_cpu(pid: u32) -> Result<Option<f64>, String> {
 }
 
 /// The exit check for `case`.
+/// `exit` is `None` when a signal ended it: a crash, which no setting allows.
 fn exit_check(case: &Case, exit: Option<i32>) -> Check {
     let ok = match case.exit.as_str() {
         "zero" => exit == Some(0),
         "nonzero" => exit.is_some_and(|c| c != 0),
-        _ => true,
+        _ => exit.is_some(),
     };
-    Check { name: format!("exit {}", case.exit), ok, detail: format!("{exit:?}") }
+    Check { name: format!("exit {}", case.exit), ok, detail: exit.map_or_else(|| "killed by a signal".into(), |c| format!("exit {c}")) }
 }
 
 /// The automatic checks on a case. `log` is the session's whole log so far (for the
@@ -942,18 +1026,42 @@ fn checks(case: &Case, log: &str, window: &str, exit: Option<Option<i32>>, stopp
 // ---------------------------------------------------------------------------------------
 // The run
 
-fn run(args: &[String]) -> Result<(), String> {
+/// Returns how many cases failed.
+fn run(args: &[String]) -> Result<usize, String> {
     let opts = parse_opts(args)?;
-    let catalogue = Catalogue::load(Path::new(CATALOGUE))?;
+    UNATTENDED.store(opts.unattended, std::sync::atomic::Ordering::Relaxed);
+    testserver::check_port()?;
+    let mut catalogue = Catalogue::load(Path::new(CATALOGUE))?;
+    catalogue.fill_test_server_logs(&testserver::TestServer::host());
+    let catalogue = catalogue;
     let work = PathBuf::from(WORK);
     std::fs::create_dir_all(work.join("logs")).map_err(|e| e.to_string())?;
-    let _ = std::fs::remove_dir_all(LAUNCHER_CONFIG);
+    let state = work.join("state.json");
+    // The settings folders hold what a case leaves for those after it (U2's consent for
+    // U3, A33's "don't ask again" for A34): a resumed run keeps them, as its cases done
+    // aren't run again.
+    if !(opts.resume && state.exists()) {
+        let _ = std::fs::remove_dir_all(LAUNCHER_CONFIG);
+        let _ = std::fs::remove_dir_all(CASE_CONFIGS);
+    }
     forget_directory();
 
     // Only what the chosen cases need is asked: the launcher's own cases (the dialog,
     // the share buttons) need no computer, account or monitors.
     // With what they run after (A29 needs A25's saved credentials), added if left out.
-    let asked = |c: &&Case| (opts.only.is_empty() || opts.only.contains(&c.id.to_ascii_uppercase())) && opts.area.as_ref().is_none_or(|a| &c.area == a);
+    // Unattended, only cases that need no one, and not those after one that does.
+    let blocked = |c: &Case| opts.unattended && catalogue.unattended_blocker(c).is_some();
+    let asked = |c: &&Case| {
+        (opts.only.is_empty() || opts.only.contains(&c.id.to_ascii_uppercase()))
+            && opts.area.as_ref().is_none_or(|a| &c.area == a)
+            && (!opts.unattended || c.runs_unattended())
+            && !blocked(c)
+    };
+    if opts.unattended {
+        for c in catalogue.cases.iter().filter(|c| c.runs_unattended() && blocked(c)) {
+            say(&format!("Left out {}: it runs after {}, which needs someone there.", c.id, catalogue.unattended_blocker(c).unwrap_or_default()));
+        }
+    }
     let wanted = catalogue.with_prerequisites(catalogue.cases.iter().filter(asked));
     let added: Vec<&Case> = catalogue.cases.iter().filter(|c| wanted.contains(c.id.as_str()) && !asked(c)).collect();
     let chosen = |c: &Case| wanted.contains(c.id.as_str());
@@ -962,8 +1070,11 @@ fn run(args: &[String]) -> Result<(), String> {
     let remote = picked.iter().any(|c| c.needs_host());
     let local = picked.iter().any(|c| c.needs_test_server());
     let multi = picked.iter().any(|c| c.needs_monitors());
+    if picked.is_empty() {
+        return Err("no case to run (check --only and --area; --unattended runs only automatic cases that need no remote computer)".into());
+    }
 
-    say("rustytsc live test. Nothing you type here is stored or shown to Claude.\n");
+    say(if opts.unattended { "rustytsc live test, unattended.\n" } else { "rustytsc live test. Nothing you type here is stored or shown to Claude.\n" });
     let (host, gateway, account, password) = if remote {
         let host = ask("Remote computer (host or host:port): ", true)?;
         if host.is_empty() {
@@ -987,6 +1098,8 @@ fn run(args: &[String]) -> Result<(), String> {
                 say(&format!("Test server: FreeRDP's Sample server on {} (log: {WORK}/test-server.log).", testserver::TestServer::host()));
                 Ok(s)
             }
+            // With no one there, skipping its cases would pass for nothing.
+            Err(e) if opts.unattended => return Err(format!("the test server didn't start: {e}")),
             Err(e) => {
                 say(&format!("The test server didn't start: {e}. Its cases are skipped."));
                 Err(e)
@@ -997,7 +1110,9 @@ fn run(args: &[String]) -> Result<(), String> {
     };
 
     let list = monitor_list()?;
-    let pick = if multi {
+    let pick = if multi && opts.unattended {
+        std::env::var("RUSTYTSC_LIVE_MONITORS").unwrap_or_default()
+    } else if multi {
         say("\nMonitors (/l):");
         for l in &list {
             say(&format!("  {l}"));
@@ -1026,7 +1141,6 @@ fn run(args: &[String]) -> Result<(), String> {
     };
 
     // Resume: keep the verdicts of the latest unfinished run.
-    let state = work.join("state.json");
     let mut done: Vec<CaseResult> = if opts.resume { std::fs::read_to_string(&state).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default() } else { Vec::new() };
     let total = units.iter().flat_map(|u| &u.cases).filter(|c| chosen(c)).count();
     let cert = if remote { " Answer the remote computer's first certificate question with 'a' (always)." } else { "" };
@@ -1059,6 +1173,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     missing.push(("the test server".into(), e.clone()));
                 }
             }
+            missing.extend(unmet_prerequisites(case, &done));
             if !missing.is_empty() && !opts.force.contains(&case.id.to_ascii_uppercase()) {
                 let reason = missing.iter().map(|(n, why)| format!("needs {n} ({why})")).collect::<Vec<_>>().join("; ");
                 say(&format!("[{n}/{total}] {} — {} ({})\n    skipped: {reason}\n", case.id, case.title, case.area));
@@ -1082,6 +1197,23 @@ fn run(args: &[String]) -> Result<(), String> {
 
     let run = Run { stamp: stamp(), utc_offset: utc_offset(), commit: commit(), capabilities: caps, monitors: chosen_lines, results: done };
     let full = serde_json::to_string_pretty(&run).map_err(|e| e.to_string())?;
+    let count = |s: &str| run.results.iter().filter(|r| r.status == s).count();
+    if opts.unattended {
+        // Nothing to publish: no host or account, and a smoke run isn't a live run.
+        let dir = opts.results_dir.clone().unwrap_or_else(|| work.clone());
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let md = dir.join(format!("results-{}.md", run.stamp));
+        std::fs::write(dir.join(format!("results-{}.json", run.stamp)), &full).map_err(|e| e.to_string())?;
+        std::fs::write(&md, markdown(&run)).map_err(|e| e.to_string())?;
+        for r in run.results.iter().filter(|r| r.status == "fail") {
+            say(&format!("FAIL: {} {}", r.id, r.title));
+            for c in r.checks.iter().filter(|c| !c.ok) {
+                say(&format!("    ✗ {}{}", c.name, if c.detail.is_empty() { String::new() } else { format!(": {}", c.detail) }));
+            }
+        }
+        say(&format!("Done: {} passed, {} failed, {} skipped. Results: {}; logs: {WORK}/logs.", count("pass"), count("fail"), count("skip"), md.display()));
+        return Ok(count("fail"));
+    }
     std::fs::write(work.join(format!("results-{}.json", run.stamp)), &full).map_err(|e| e.to_string())?;
     std::fs::write(work.join(format!("results-{}.md", run.stamp)), markdown(&run)).map_err(|e| e.to_string())?;
     // The committed copy, without host or account.
@@ -1093,7 +1225,6 @@ fn run(args: &[String]) -> Result<(), String> {
     std::fs::write(Path::new(PUBLISHED).join(format!("{}.json", run.stamp)), json).map_err(|e| e.to_string())?;
     std::fs::write(Path::new(PUBLISHED).join(format!("{}.md", run.stamp)), md).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_file(&state);
-    let count = |s: &str| run.results.iter().filter(|r| r.status == s).count();
     say(&format!(
         "Done: {} passed, {} failed, {} skipped. Results: {PUBLISHED}/{}.md (sanitised) and {WORK}/results-{}.md. Tell Claude the run is finished.",
         count("pass"),
@@ -1102,7 +1233,20 @@ fn run(args: &[String]) -> Result<(), String> {
         run.stamp,
         run.stamp
     ));
-    Ok(())
+    Ok(count("fail"))
+}
+
+/// What `case` runs after that didn't pass (in this run, or the one resumed), as a
+/// missing need: a case after one that failed would test nothing (A35 asked again only
+/// because A33 kept no answer) or wait on what was never left for it. `--force` runs it
+/// all the same.
+fn unmet_prerequisites(case: &Case, done: &[CaseResult]) -> Vec<(String, String)> {
+    case.after
+        .iter()
+        .filter_map(|id| done.iter().find(|r| &r.id == id))
+        .filter(|r| r.status != "pass")
+        .map(|r| (format!("{} to pass first", r.id), if r.status == "fail" { "it failed".into() } else { "it was skipped".into() }))
+        .collect()
 }
 
 /// What every group needs.
@@ -1360,8 +1504,12 @@ fn run_group(ctx: &Ctx, unit: &cases::Unit, todo: &[(usize, &Case)], done: &mut 
     Ok(())
 }
 
-/// Write the verdicts so far (for `--resume`).
+/// Write the verdicts so far (for `--resume`). Not in an unattended run: it can't be
+/// resumed, and the file is a live run's, which may be waiting for its `--resume`.
 fn save(path: &Path, done: &[CaseResult]) -> Result<(), String> {
+    if unattended() {
+        return Ok(());
+    }
     std::fs::write(path, serde_json::to_string_pretty(done).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
 }
 
@@ -1449,6 +1597,53 @@ mod tests {
         ];
         assert_eq!(super::checklist(&expect, true), "  Check:\n    • It connects.\n        – Click Connect.\n        – Answer y.\n    • No error.");
         assert_eq!(super::checklist(&expect, false), "  Check:\n    • It connects.\n    • No error.");
+    }
+
+    #[test]
+    fn unattended_options() {
+        let parse = |a: &[&str]| super::parse_opts(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let o = parse(&["--unattended", "--results-dir", "/tmp/r", "--only", "a3,A4"]).unwrap();
+        assert!(o.unattended && o.results_dir.as_deref() == Some(std::path::Path::new("/tmp/r")) && o.only == ["A3", "A4"]);
+        assert_eq!(parse(&["--unattended", "--results-dir=/tmp/s"]).unwrap().results_dir.unwrap(), std::path::Path::new("/tmp/s"));
+        assert!(parse(&["--results-dir", "/tmp/r"]).is_err(), "only unattended runs take it");
+        assert!(parse(&["--unattended", "--resume"]).is_err());
+    }
+
+    /// A crash fails even a case whose exit code doesn't matter.
+    #[test]
+    fn death_by_a_signal_fails_every_exit_check() {
+        let mut case = super::cases::Catalogue::parse("[[case]]\nid=\"X\"\narea=\"a\"\ntitle=\"t\"\ngroup=\"g\"\nexit=\"any\"\nexpect=[\"p\"]\n").unwrap().cases.remove(0);
+        assert!(super::exit_check(&case, Some(3)).ok);
+        assert!(!super::exit_check(&case, None).ok);
+        case.exit = "nonzero".into();
+        assert!(!super::exit_check(&case, None).ok);
+        assert_eq!(super::exit_check(&case, None).detail, "killed by a signal");
+    }
+
+    /// A case after one that didn't pass is skipped, saying which and why.
+    #[test]
+    fn a_case_after_one_that_failed_is_skipped() {
+        let text = "[[case]]\nid=\"A\"\narea=\"a\"\ntitle=\"t\"\ngroup=\"a\"\nexpect=[\"p\"]\n[[case]]\nid=\"B\"\narea=\"a\"\ntitle=\"t\"\ngroup=\"b\"\nafter=[\"A\"]\nexpect=[\"p\"]\n";
+        let c = super::cases::Catalogue::parse(text).unwrap();
+        let result = |status: &str| super::CaseResult { id: "A".into(), area: "a".into(), title: "t".into(), session: None, test_server: false, status: status.into(), reason: None, note: None, checks: Vec::new(), seconds: 0, cpu_percent: None };
+        assert!(super::unmet_prerequisites(&c.cases[1], &[result("pass")]).is_empty());
+        assert!(super::unmet_prerequisites(&c.cases[1], &[]).is_empty(), "not run yet");
+        assert_eq!(super::unmet_prerequisites(&c.cases[1], &[result("fail")]), [("A to pass first".to_string(), "it failed".to_string())]);
+        assert_eq!(super::unmet_prerequisites(&c.cases[1], &[result("skip")])[0].1, "it was skipped");
+        assert!(super::unmet_prerequisites(&c.cases[0], &[result("fail")]).is_empty(), "A runs after nothing");
+    }
+
+    /// The system build follows CARGO_TARGET_DIR (a folder of its own beside it), unless
+    /// RUSTYTSC_SYSTEM_TARGET_DIR says where it is.
+    #[test]
+    fn the_system_build_follows_the_target_folder() {
+        let at = |build, target: Option<&str>, system: Option<&str>| super::binary_in(build, "/h", target.map(Into::into), system.map(Into::into)).display().to_string();
+        assert_eq!(at("system", None, None), "/h/.cache/rustytsc/target-system/debug/rustytsc-session");
+        assert_eq!(at("debug", None, None), "/h/.cache/rustytsc/target/debug/rustytsc-session");
+        assert_eq!(at("system", Some("/w/target/"), None), "/w/target-system/debug/rustytsc-session");
+        assert_eq!(at("release", Some("/w/target"), None), "/w/target/release/rustytsc-session");
+        assert_eq!(at("system", Some("/w/target"), Some("/s")), "/s/debug/rustytsc-session");
+        assert_eq!(at("debug", Some("/w/target"), Some("/s")), "/w/target/debug/rustytsc-session");
     }
 
     #[test]

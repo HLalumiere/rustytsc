@@ -7,7 +7,7 @@
 //! Every op was validated on the channel thread; rectangles are clipped here again only
 //! so that a bug can't make GL read or write outside a texture.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use freerdp::{GfxFrame, GfxOp, Rect};
 use glow::HasContext;
@@ -141,6 +141,9 @@ pub struct Compositor {
     mappings: u64,
     /// Counts graphics frames run.
     frames: u64,
+    /// RemoteApp: the windows whose picture the last graphics frame changed (drew into
+    /// a surface of theirs, mapped another, deleted one, reset).
+    window_changed: HashSet<u64>,
 }
 
 /// A texture of `w`×`h` RGBA8, filled with `fill` (BGRA bytes as stored).
@@ -161,7 +164,7 @@ unsafe fn texture(gl: &glow::Context, w: u32, h: u32) -> Result<glow::Texture, S
 
 impl Compositor {
     pub(super) unsafe fn new(gl: &glow::Context) -> Result<Self, String> {
-        Ok(Self { surfaces: HashMap::new(), cache: HashMap::new(), read: gl.create_framebuffer()?, draw: gl.create_framebuffer()?, temp: None, yuv: None, alpha: None, mappings: 0, frames: 0 })
+        Ok(Self { surfaces: HashMap::new(), cache: HashMap::new(), read: gl.create_framebuffer()?, draw: gl.create_framebuffer()?, temp: None, yuv: None, alpha: None, mappings: 0, frames: 0, window_changed: HashSet::new() })
     }
 
     /// Free every GL object.
@@ -341,6 +344,11 @@ impl Gpu {
         self.compositor.as_ref().is_some_and(|c| c.surfaces.values().any(|s| s.window == Some(window) && s.painted_in > frame))
     }
 
+    /// RemoteApp: whether what remote window `window` shows changed in the last graphics frame run.
+    pub fn window_changed(&self, window: u64) -> bool {
+        self.compositor.as_ref().is_some_and(|c| c.window_changed.contains(&window))
+    }
+
     /// RemoteApp: whether remote window `window` (of `size`) is pure black, judged at
     /// its middle and four points around it. Windows fills a menu's surface black from
     /// its cache each time the menu opens, its picture coming a frame later.
@@ -385,6 +393,7 @@ impl Gpu {
         let mut desktop_damage = Vec::new();
         c.frames += 1;
         let this_frame = c.frames;
+        c.window_changed.clear();
         unsafe {
             for op in &frame.ops {
                 // A surface drawn into: a window's newer surface shows from then on.
@@ -396,6 +405,9 @@ impl Gpu {
                 if let Some(s) = written.and_then(|id| c.surfaces.get_mut(&id)) {
                     s.painted = true;
                     s.painted_in = this_frame;
+                    if let Some(w) = s.window {
+                        c.window_changed.insert(w);
+                    }
                 }
                 match op {
                     GfxOp::Reset { width, height } => {
@@ -406,6 +418,9 @@ impl Gpu {
                         c.clear(gl, self.texture, [0, 0, 0, 0xFF]);
                         for s in c.surfaces.values_mut() {
                             s.damage = vec![Rect { x: 0, y: 0, width: s.size.0 as i32, height: s.size.1 as i32 }];
+                            if let Some(w) = s.window {
+                                c.window_changed.insert(w);
+                            }
                         }
                         let ids: Vec<glow::Texture> = c.surfaces.values().map(|s| s.tex).collect();
                         for t in ids {
@@ -418,11 +433,17 @@ impl Gpu {
                         c.clear(gl, tex, [0xFF; 4]);
                         if let Some(old) = c.surfaces.insert(*id, Surface { tex, size: (*width, *height), map: None, damage: Vec::new(), window: None, mapped_at: 0, painted: false, painted_in: 0, alpha: *alpha }) {
                             gl.delete_texture(old.tex);
+                            if let Some(w) = old.window {
+                                c.window_changed.insert(w);
+                            }
                         }
                     }
                     GfxOp::Delete { id } => {
                         if let Some(s) = c.surfaces.remove(id) {
                             gl.delete_texture(s.tex);
+                            if let Some(w) = s.window {
+                                c.window_changed.insert(w);
+                            }
                         }
                     }
                     GfxOp::Map { id, x, y, width, height, target } => {
@@ -454,9 +475,12 @@ impl Gpu {
                         }
                         if let Some(s) = c.surfaces.get_mut(id) {
                             s.map = None;
-                            s.window = Some(*window);
+                            if let Some(w) = s.window.replace(*window) {
+                                c.window_changed.insert(w);
+                            }
                             s.mapped_at = at;
                             s.painted |= current.is_some();
+                            c.window_changed.insert(*window);
                         }
                     }
                     GfxOp::Upload { id, rect, bgra } => {

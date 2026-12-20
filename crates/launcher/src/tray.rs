@@ -67,7 +67,9 @@ fn icon_pixmap() -> Vec<(i32, i32, Vec<u8>)> {
 pub struct Tray {
     bus: gio::DBusConnection,
     object: Option<gio::RegistrationId>,
-    name: Option<gio::OwnerId>,
+    /// Stops watching the watcher (which brings the windows back if it goes). A closure:
+    /// gio's `WatcherId` for names can't be named.
+    unwatch: Option<Box<dyn FnOnce()>>,
     /// The windows hidden there, brought back together.
     hidden: RefCell<Vec<glib::WeakRef<gtk::Window>>>,
 }
@@ -75,8 +77,12 @@ pub struct Tray {
 impl Tray {
     /// Show the icon; clicking it calls the launcher's `show_from_tray`.
     pub fn new(launcher: Weak<Launcher>) -> Option<Tray> {
-        let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).ok()?;
+        let back = launcher.clone();
         let info = gio::DBusNodeInfo::for_xml(ITEM_XML).ok()?.lookup_interface("org.kde.StatusNotifierItem")?;
+        // A connection of its own: the watcher drops the item when it closes.
+        let address = gio::dbus_address_get_for_bus_sync(gio::BusType::Session, gio::Cancellable::NONE).ok()?;
+        let flags = gio::DBusConnectionFlags::AUTHENTICATION_CLIENT | gio::DBusConnectionFlags::MESSAGE_BUS_CONNECTION;
+        let bus = gio::DBusConnection::for_address_sync(&address, flags, None, gio::Cancellable::NONE).ok()?;
         let object = bus
             .register_object(ITEM_PATH, &info)
             .method_call(move |_, _, _, _, method, _, invocation| {
@@ -101,32 +107,46 @@ impl Tray {
                 "ItemIsMenu" => false.to_variant(),
                 _ => "".to_variant(),
             })
-            .build()
-            .ok()?;
-        // A well-known name, given to the watcher once ours.
-        let name = format!("org.kde.StatusNotifierItem-{}-1", std::process::id());
-        let owner = gio::bus_own_name_on_connection(
-            &bus,
-            &name,
-            gio::BusNameOwnerFlags::NONE,
-            |bus, name| {
-                let args = (name,).to_variant();
-                bus.call(Some(WATCHER), WATCHER_PATH, WATCHER, "RegisterStatusNotifierItem", Some(&args), None, gio::DBusCallFlags::NONE, 2000, gio::Cancellable::NONE, |r| {
-                    if let Err(e) = r {
-                        eprintln!("tray: the notification area didn't take the icon: {e}");
-                    }
-                });
-            },
-            |_, _| {},
-        );
+            .build();
+        let Ok(object) = object else {
+            let _ = bus.close_sync(gio::Cancellable::NONE);
+            return None;
+        };
+        // Given to the watcher by the connection's unique name: owning a well-known one
+        // (org.kde.StatusNotifierItem-<pid>-1) needs a permission the Flatpak doesn't have.
+        // Not taken, the window isn't hidden: nothing would bring it back.
+        let unique = bus.unique_name().unwrap_or_default();
+        let args = (unique.as_str(),).to_variant();
+        if let Err(e) = bus.call_sync(Some(WATCHER), WATCHER_PATH, WATCHER, "RegisterStatusNotifierItem", Some(&args), None, gio::DBusCallFlags::NONE, 2000, gio::Cancellable::NONE) {
+            eprintln!("tray: the notification area didn't take the icon: {e}");
+            let _ = bus.unregister_object(object);
+            let _ = bus.close_sync(gio::Cancellable::NONE);
+            return None;
+        }
+        // The icon goes with the watcher (a panel that quits or crashes): the windows come back.
+        let watch = gio::bus_watch_name_on_connection(&bus, WATCHER, gio::BusNameWatcherFlags::NONE, |_, _, _| {}, move |_, _| {
+            let l = back.clone();
+            glib::idle_add_local_once(move || {
+                if let Some(l) = l.upgrade() {
+                    eprintln!("tray: the notification area went away");
+                    l.show_from_tray();
+                }
+            });
+        });
         eprintln!("tray: icon shown");
-        Some(Tray { bus, object: Some(object), name: Some(owner), hidden: Default::default() })
+        let unwatch: Box<dyn FnOnce()> = Box::new(move || gio::bus_unwatch_name(watch));
+        Some(Tray { bus, object: Some(object), unwatch: Some(unwatch), hidden: Default::default() })
     }
 
     /// Hide `win` there.
     pub fn hide(&self, win: &gtk::Window) {
         crate::surfaces::hide(win);
         self.hidden.borrow_mut().push(win.downgrade());
+    }
+
+    /// Whether `win` is hidden there.
+    pub fn holds(&self, win: &gtk::Window) -> bool {
+        self.hidden.borrow().iter().any(|w| w.upgrade().as_ref() == Some(win))
     }
 
     /// The windows hidden there, still open.
@@ -137,13 +157,14 @@ impl Tray {
 
 impl Drop for Tray {
     fn drop(&mut self) {
-        // The watcher drops the item when its name goes.
-        if let Some(n) = self.name.take() {
-            gio::bus_unown_name(n);
+        if let Some(f) = self.unwatch.take() {
+            f();
         }
         if let Some(o) = self.object.take() {
             let _ = self.bus.unregister_object(o);
         }
+        // The watcher drops the item when its connection goes.
+        self.bus.close(gio::Cancellable::NONE, |_| {});
         eprintln!("tray: icon gone");
     }
 }

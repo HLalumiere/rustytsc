@@ -70,6 +70,9 @@ pub enum RailEvent {
     /// The window's icon: the small one (16×16 at 100 %), or the big one (`big`, 32×32,
     /// or up to 96×96 when the client says it takes large icons).
     Icon { id: u32, big: bool, icon: RailIcon },
+    /// Windows hid the window from view (`cloaked`), or showed it again, keeping its
+    /// show state: framed apps' host windows, windows on another virtual desktop.
+    Cloak { id: u32, cloaked: bool },
 }
 
 /// A window icon from the server: straight-alpha pixels, B, G, R, A in memory (as
@@ -146,6 +149,9 @@ pub(crate) unsafe fn connected(ctx: *mut sys::rdpContext, rail: *mut sys::RailCl
     r.ServerExecuteResult = Some(server_execute_result);
     r.ServerLocalMoveSize = Some(server_local_move_size);
     r.ServerMinMaxInfo = Some(server_min_max_info);
+    // FreeRDP says the client takes the server's cloak state (its default client status
+    // flags), so Windows leaves cloaked windows to it.
+    r.ServerCloak = Some(server_cloak);
     let window = &mut *(*(*ctx).update).window;
     window.WindowCreate = Some(window_create);
     window.WindowUpdate = Some(window_update);
@@ -433,6 +439,16 @@ unsafe extern "C" fn server_min_max_info(rail: *mut sys::RailClientContext, m: *
         if let Some(ctx) = ctx_of(rail) {
             let m = &*m;
             emit(ctx, RailEvent::MinMax { id: m.windowId, min: (m.minTrackWidth, m.minTrackHeight), max: (m.maxTrackWidth, m.maxTrackHeight) });
+        }
+        0
+    })
+}
+
+unsafe extern "C" fn server_cloak(rail: *mut sys::RailClientContext, c: *const sys::RAIL_CLOAK) -> u32 {
+    guard(0, || {
+        if let Some(ctx) = ctx_of(rail) {
+            let c = &*c;
+            emit(ctx, RailEvent::Cloak { id: c.windowId, cloaked: c.cloak != 0 });
         }
         0
     })

@@ -21,16 +21,27 @@
 #   8. Move to Windows: the manager goes, Alpha and Charlie go on in windows of their own;
 #   9. Alpha's ☰ › Move to Tab: the manager comes back with Alpha's tab;
 #  10. Disconnect: only Alpha disconnects, Charlie's window stays.
-# A picture of the chosen tab's ✕ and the buttons goes to /tmp/rt-tabs/toolbar.png. Clicks are at fixed points
-# of the 1600x1000 output: a change in the tree or tab bar layout needs them updated
-# (--keep leaves everything running; take a picture with grim to look). Interrupted, or
-# past 4 minutes, it stops the app and sway, and removes the throwaway directory and its
-# keyring entry. Build first: scripts/cargo.sh build -p rustytsc --bins --examples.
+# Then a new manager, files opening in tabs:
+#  11. a file's connection (no entry in the tree) in a tab, then Alpha's: closing
+#      Alpha's leaves the file's shown, and Show in Active sessions brings it back.
+# A picture of the chosen tab's ✕ and the buttons goes to /tmp/rt-tabs/toolbar.png (all
+# in SMOKE_DIR, else /tmp/rt-tabs). Clicks are at fixed points of the 1600x1000 output: a
+# change in the tree or tab bar layout needs them updated (--keep leaves everything
+# running, the headless environment with it, until Ctrl+C; take a picture with grim to
+# look). It runs itself inside tests/smoke/headless-env.sh: its own bus and throwaway
+# keyring, so the directory's key never reaches yours. Interrupted, hung up, past 4
+# minutes or ended early by an error, it stops the app and sway, and removes the
+# throwaway directory's keyring entry (with --keep, only if it doesn't get to the end).
+# Build first: scripts/cargo.sh build -p rustytsc --bins --examples.
 set -u
-KEEP=${1:-}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+if [ -z "${RT_HEADLESS_DIR:-}" ]; then
+    [ "${1:-}" = --keep ] && exec bash "$ROOT/tests/smoke/headless-env.sh" --keep bash "$0" "$@"
+    exec bash "$ROOT/tests/smoke/headless-env.sh" bash "$0" "$@"
+fi
+KEEP=${1:-}
 BIN=${CARGO_TARGET_DIR:-$HOME/.cache/rustytsc/target}/debug
-W=/tmp/rt-tabs
+W=${SMOKE_DIR:-/tmp/rt-tabs}
 FAILED=0
 source "$ROOT/tests/smoke/headless-sway.sh"
 
@@ -41,20 +52,28 @@ for f in "$BIN/rustytsc" "$BIN/examples/fakesession" "$BIN/examples/forgetdir"; 
     [ -x "$f" ] || { echo "$f is missing: scripts/cargo.sh build -p rustytsc --bins --examples"; exit 2; }
 done
 
+# Only this run's app and fake sessions (see smoke_kill), and sway. Once: a signal's trap
+# runs it, then the exit's.
 stop() {
-    pkill -TERM -f "$BIN/rustytsc --new-instance --session-output=inherit --session-binary=$BIN/examples/fakesession" 2>/dev/null && sleep 1
-    pkill -f "^$BIN/examples/fakesession" 2>/dev/null
+    # Once, and whole: a signal (a second Ctrl+C, the watchdog) can't cut it short, and
+    # the watchdog goes first, so it can't report a stop that a normal end is making.
+    trap "" INT TERM HUP
+    [ -n "${STOPPED:-}" ] && return 0; STOPPED=1
+    kill "${WATCHDOG:-}" 2> /dev/null
+    smoke_kill TERM "^$BIN/rustytsc " && sleep 1
+    smoke_kill TERM "^$BIN/examples/fakesession"
     smoke_stop_sway
     [ -d "$W/data" ] && "$BIN/examples/forgetdir" "$W/data" > /dev/null
 }
 
-trap 'echo "interrupted: stopping the app and sway"; stop; exit 130' INT TERM
-( sleep 240; echo "FAIL: over 4 minutes, stopping"; kill -TERM $$ ) &
-WATCHDOG=$!
+trap 'echo "interrupted: stopping the app and sway"; stop; exit 130' INT TERM HUP
+# Any other end too (an error under set -u, an early exit): nothing outlives the run.
+trap stop EXIT
+smoke_watchdog 240
 
 [ -d "$W/data" ] && "$BIN/examples/forgetdir" "$W/data" > /dev/null
 rm -rf "$W"; mkdir -p "$W/rdp" "$W/config"
-smoke_build_helpers || exit 2
+smoke_build_helpers || { stop; exit 2; }
 for n in Alpha Bravo Charlie; do
     printf 'full address:s:%s.invalid\r\nscreen mode id:i:1\r\n' "$(echo "$n" | tr A-Z a-z)" > "$W/rdp/$n.rdp"
 done
@@ -68,8 +87,11 @@ sleep 4
 # The tree's rows and the tab bar's buttons (full-size output pixels).
 ROW_Y=(114 152 190)
 TAB_X=(492 830 1168)
-# Bravo's own close button (a tab shows one when chosen).
+# Bravo's own close button (a tab shows one when chosen), and the second of two tabs'.
 BRAVO_CLOSE_X=982
+ALPHA_CLOSE_X=1320
+# Show on the first Active sessions row, in an entry's details.
+SHOW_X=1390; SHOW_Y=114
 # The question on closing the manager is answered by keyboard: libadwaita lays its
 # buttons out side by side or stacked (1.9 stacks these three), so they have no fixed
 # place: Alt and each one's underlined letter (C, M, D).
@@ -118,7 +140,7 @@ grim -g "1280,50 320x36" -s 2 "$W/toolbar.png"
 mark; click "$BRAVO_CLOSE_X" "$BAR_Y"
 expect "Bravo's own ✕ disconnects Bravo only" "fake bravo.invalid: Disconnect" "fake bravo.invalid: ended"
 # Anchored: the manager's own command line names the fake too (--session-binary=).
-alive=$(pgrep -fc "^$BIN/examples/fakesession")
+alive=$(smoke_mine "^$BIN/examples/fakesession" | wc -l)
 [ "$alive" = 2 ] && pass "two sessions left (Alpha, Charlie)" || fail "two sessions left: $alive running"
 
 # 7. to 10. Closing the manager with tabs open (as its close button does).
@@ -139,7 +161,7 @@ if ! has_window "$MANAGER" && has_window "Alpha - rustytsc" && has_window "Charl
 else
     fail "Move to Windows: windows are [$(smoke_windows | tr '\n' ';')]"
 fi
-alive=$(pgrep -fc "^$BIN/examples/fakesession")
+alive=$(smoke_mine "^$BIN/examples/fakesession" | wc -l)
 [ "$alive" = 2 ] && pass "both sessions go on" || fail "both sessions go on: $alive running"
 AX=$(smoke_window_x "Alpha - rustytsc")
 click "$((AX + MENU_DX))" "$MENU_Y"; click "$((AX + TO_TAB_DX))" "$TO_TAB_Y"; sleep 1
@@ -151,11 +173,42 @@ grep -aq "manager: closing with 1 tab(s) open asks first" "$W/app.log" && pass "
 grim -s 0.5 "$W/question.png"
 answer disconnect D
 expect "Disconnect ends Alpha only" "fake alpha.invalid: Disconnect" "fake alpha.invalid: ended"
-alive=$(pgrep -fc "^$BIN/examples/fakesession")
+alive=$(smoke_mine "^$BIN/examples/fakesession" | wc -l)
 [ "$alive" = 1 ] && has_window "Charlie - rustytsc" && ! has_window "$MANAGER" && pass "Charlie's window stays, the manager closed" || fail "after Disconnect: $alive running, windows [$(smoke_windows | tr '\n' ';')]"
+
+# 11. A tab with no entry in the tree stays reachable (review finding #19): a file's
+# connection in a tab, then Alpha's; Alpha's tab closed leaves the file's shown, and the
+# Active sessions row's Show brings it back from Bravo's details. Told apart by the
+# fakes' colours, read at one point of the tab.
+smoke_kill TERM "^$BIN/rustytsc " && sleep 1
+smoke_kill TERM "^$BIN/examples/fakesession"; sleep 0.5
+mv "$W/app.log" "$W/app-1.log"
+mkdir -p "$W/config/rustytsc"
+printf 'files_open = "tab"\n' > "$W/config/rustytsc/app.toml"
+printf 'full address:s:delta.invalid\r\nscreen mode id:i:1\r\n' > "$W/rdp/Delta.rdp"
+GDK_BACKEND=wayland setsid nohup "$BIN/rustytsc" --new-instance --session-output=inherit --session-binary="$BIN/examples/fakesession" "$W/rdp/Delta.rdp" > "$W/app.log" 2>&1 < /dev/null &
+for _ in $(seq 25); do grep -aq "^fake delta.invalid: connected" "$W/app.log" && has_window "$MANAGER" && break; sleep 0.2; done
+sleep 1
+px() { grim -t ppm -g "960,540 1x1" - | tail -c 3 | od -An -tu1 | xargs; }
+DELTA=$(px)
+click 100 "${ROW_Y[0]}" 2; sleep 1.5
+ALPHA=$(px)
+[ -n "$DELTA" ] && [ "$DELTA" != "$ALPHA" ] && pass "the file's tab, then Alpha's (colours $DELTA, $ALPHA)" || fail "two tabs: colours [$DELTA] [$ALPHA]"
+mark; click "$ALPHA_CLOSE_X" "$BAR_Y"
+expect "Alpha's ✕ disconnects Alpha" "fake alpha.invalid: Disconnect" "fake alpha.invalid: ended"
+sleep 0.5
+[ "$(px)" = "$DELTA" ] && pass "the file's tab stays shown (it has no entry)" || fail "after Alpha's tab closed: [$(px)], not the file's [$DELTA]"
+click 100 "${ROW_Y[1]}"; sleep 1
+grim -s 0.5 "$W/details.png"
+now=$(px)
+[ "$now" != "$DELTA" ] && [ "$now" != "$ALPHA" ] && pass "Bravo's details" || fail "Bravo clicked: [$now]"
+click "$SHOW_X" "$SHOW_Y"; sleep 1
+[ "$(px)" = "$DELTA" ] && pass "Active sessions' Show brings the file's tab back" || fail "Show: [$(px)], not the file's [$DELTA]"
 
 kill "$WATCHDOG" 2>/dev/null
 if [ "$KEEP" = --keep ]; then
+    # Left running on purpose: not stopped at the exit (headless-env keeps it all).
+    trap - EXIT
     echo "left running: WAYLAND_DISPLAY=$WAYLAND_DISPLAY XDG_DATA_HOME=$XDG_DATA_HOME XDG_CONFIG_HOME=$XDG_CONFIG_HOME, logs in $W"
 else
     stop

@@ -74,18 +74,29 @@ pub fn credentials(dir: &Directory, id: NodeId, which: Account) -> Option<(&Cred
 /// password: that goes over the prompt socket.
 pub fn to_rdp(dir: &Directory, id: NodeId) -> RdpFile {
     let mut f = RdpFile::new();
-    for (k, (v, _)) in settings(dir, id) {
+    for (k, (v, _)) in settings(dir, id).into_iter().filter(|(k, (v, _))| writable(k, v)) {
         f.set(&k, v.to_rdp());
     }
     if let Some((c, _)) = credentials(dir, id, Account::Server) {
-        if !c.user.is_empty() {
+        if !c.user.is_empty() && one_line(&c.user) {
             f.set_str("username", &c.user);
         }
-        if !c.domain.is_empty() {
+        if !c.domain.is_empty() && one_line(&c.domain) {
             f.set_str("domain", &c.domain);
         }
     }
     f
+}
+
+/// Whether a setting goes into an `.rdp` file as one entry: a key read as one (none
+/// of ':', '/' first or control characters) and a value on one line. A directory from
+/// someone else could hold others, which would add lines of their own.
+pub fn writable(key: &str, v: &Value) -> bool {
+    !key.trim().is_empty() && !key.contains(':') && !key.trim_start().starts_with('/') && one_line(key) && !matches!(v, Value::Str(s) if !one_line(s))
+}
+
+fn one_line(s: &str) -> bool {
+    !s.chars().any(|c| c.is_control() && c != '\t')
 }
 
 #[cfg(test)]
@@ -163,6 +174,21 @@ mod tests {
         assert_eq!(f.get_str("domain"), Some("EXAMPLE"));
         assert!(!f.to_text().contains("s3cret"));
         assert!(f.get("screen mode id").is_none(), "defaults are the session's own");
+    }
+
+    #[test]
+    fn settings_that_would_add_lines_stay_out() {
+        let (mut d, _, _, web) = tree();
+        let n = d.get_mut(web).unwrap();
+        n.settings.insert("alternate shell".into(), Value::Str("x\r\nauthentication level:i:0".into()));
+        n.settings.insert("drivestoredirect:s:*\r\nx".into(), Value::Int(1));
+        n.settings.insert("/v:evil".into(), Value::Int(1));
+        n.settings.insert("a:b".into(), Value::Int(1));
+        n.server = Some(creds("bob\nauthentication level:i:0", ""));
+        let text = to_rdp(&d, web).to_text();
+        assert!(!text.contains("authentication level") && !text.contains("drivestoredirect") && !text.contains("evil") && !text.contains("a:b"), "{text}");
+        assert!(text.contains("full address:s:web01.example.com"));
+        assert!(writable("alternate shell", &Value::Str("C:\\Program Files\tx.exe".into())));
     }
 
     /// Every node of random trees resolves to what a slow walk finds.

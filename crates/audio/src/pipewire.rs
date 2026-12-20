@@ -99,6 +99,7 @@ static EVENTS: StreamEvents = StreamEvents {
 };
 
 const STATE_ERROR: i32 = -1;
+const STATE_UNCONNECTED: i32 = 0;
 const STATE_CONNECTING: i32 = 1;
 const STATE_PAUSED: i32 = 2;
 const STATE_STREAMING: i32 = 3;
@@ -182,7 +183,39 @@ unsafe extern "C" fn on_state_changed(data: *mut c_void, _old: c_int, state: c_i
             *ctx.error.lock().unwrap_or_else(PoisonError::into_inner) = Some(e);
         }
         ctx.state.store(state, Ordering::Release);
+        // The sound server went away (a null stream: ours is being destroyed).
+        if is_dead(state) && !ctx.stream.load(Ordering::Acquire).is_null() {
+            ctx.shared.stats.open.store(false, Ordering::Relaxed);
+        }
     });
+}
+
+/// The stream failed or lost the server: it will never play again.
+fn is_dead(state: i32) -> bool {
+    state == STATE_ERROR || state == STATE_UNCONNECTED
+}
+
+/// Where [`Stream::open`]'s wait stands.
+#[derive(Debug, PartialEq, Eq)]
+enum Wait {
+    On,
+    Streaming,
+    /// PipeWire took the stream, but nothing links it to a sink (no audio device, or no
+    /// session manager for audio): what plays into it is never heard.
+    Unlinked,
+    Failed,
+    NoAnswer,
+}
+
+/// What a stream in `state` means for [`Stream::open`], once the wait is over or before.
+fn wait(state: i32, timed_out: bool) -> Wait {
+    match state {
+        STATE_STREAMING => Wait::Streaming,
+        _ if is_dead(state) => Wait::Failed,
+        _ if !timed_out => Wait::On,
+        STATE_PAUSED => Wait::Unlinked,
+        _ => Wait::NoAnswer,
+    }
 }
 
 /// PipeWire wants sound: fill a buffer from the jitter buffer.
@@ -271,6 +304,15 @@ fn format_pod(rate: u32, channels: u32) -> Vec<u8> {
     w.iter().flat_map(|v| v.to_ne_bytes()).collect()
 }
 
+/// A stream [`Stream::open`] made.
+pub enum Opened {
+    /// Linked to a sink and playing.
+    Playing(Stream),
+    /// Taken by PipeWire but linked to nothing within the wait: probably never heard
+    /// (see [`Wait::Unlinked`]), though a sink may still come.
+    Unlinked(Stream),
+}
+
 /// One playback stream; dropping it stops playback.
 pub struct Stream {
     api: &'static Api,
@@ -284,8 +326,9 @@ unsafe impl Send for Stream {}
 
 impl Stream {
     /// Open and connect a stream for `rate`/`channels`, fed from `shared` by `feed`.
-    /// Fails without libpipewire, or if the stream doesn't reach PipeWire within 2 s.
-    pub fn open(shared: Arc<Shared>, feed: Feed, rate: u32, channels: u16) -> Result<Self, String> {
+    /// Fails without libpipewire, or if the stream doesn't reach PipeWire within 2 s;
+    /// [`Opened::Unlinked`] if PipeWire took it but nothing plays it by then.
+    pub fn open(shared: Arc<Shared>, feed: Feed, rate: u32, channels: u16) -> Result<Opened, String> {
         let api = api()?;
         let ctx = Box::into_raw(Box::new(Ctx {
             api,
@@ -333,20 +376,34 @@ impl Stream {
             if !started {
                 return Err(format!("PipeWire: connect failed ({rc})"));
             }
-            // Connected, or paused with nowhere to play yet, is fine; an error isn't.
+            // Paused is only PipeWire having the stream; streaming is a sink playing it.
             let deadline = Instant::now() + Duration::from_secs(2);
             loop {
-                match (*ctx).state.load(Ordering::Acquire) {
-                    STATE_PAUSED | STATE_STREAMING => return Ok(s),
-                    STATE_ERROR => {
+                match wait((*ctx).state.load(Ordering::Acquire), Instant::now() > deadline) {
+                    Wait::On => std::thread::sleep(Duration::from_millis(5)),
+                    Wait::Streaming => return Ok(Opened::Playing(s)),
+                    Wait::Unlinked => return Ok(Opened::Unlinked(s)),
+                    Wait::Failed => {
                         let e = (*ctx).error.lock().unwrap_or_else(PoisonError::into_inner).take();
                         return Err(format!("PipeWire: {}", e.unwrap_or_else(|| "stream error".into())));
                     }
-                    _ if Instant::now() > deadline => return Err("PipeWire: no answer within 2 s".into()),
-                    _ => std::thread::sleep(Duration::from_millis(5)),
+                    Wait::NoAnswer => return Err("PipeWire: no answer within 2 s".into()),
                 }
             }
         }
+    }
+}
+
+impl Stream {
+    /// False once the stream failed or the server went away.
+    pub fn is_alive(&self) -> bool {
+        // The context lives as long as the stream.
+        !is_dead(unsafe { (*self.ctx).state.load(Ordering::Acquire) })
+    }
+
+    /// True once a sink plays the stream.
+    pub fn is_streaming(&self) -> bool {
+        unsafe { (*self.ctx).state.load(Ordering::Acquire) == STATE_STREAMING }
     }
 }
 
@@ -383,6 +440,20 @@ mod tests {
         let mono = format_pod(48000, 1);
         assert_eq!(mono.len() % 8, 0);
         assert_eq!(u32::from_ne_bytes(mono[..4].try_into().unwrap()) as usize, mono.len() - 8);
+    }
+
+    #[test]
+    fn only_a_linked_stream_counts_as_playing() {
+        assert_eq!(wait(STATE_CONNECTING, false), Wait::On);
+        // Paused: PipeWire has it, but no sink may ever link it; wait for one.
+        assert_eq!(wait(STATE_PAUSED, false), Wait::On);
+        assert_eq!(wait(STATE_STREAMING, false), Wait::Streaming);
+        assert_eq!(wait(STATE_PAUSED, true), Wait::Unlinked);
+        assert_eq!(wait(STATE_CONNECTING, true), Wait::NoAnswer);
+        assert_eq!(wait(STATE_ERROR, false), Wait::Failed);
+        assert_eq!(wait(STATE_UNCONNECTED, true), Wait::Failed);
+        assert!(is_dead(STATE_ERROR) && is_dead(STATE_UNCONNECTED));
+        assert!(!is_dead(STATE_PAUSED) && !is_dead(STATE_STREAMING));
     }
 
     #[test]
