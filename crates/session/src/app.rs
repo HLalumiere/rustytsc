@@ -295,6 +295,8 @@ pub struct App {
     /// screen keeps the last picture (the server deletes and recreates every surface,
     /// which would show black meanwhile).
     hold_frames: bool,
+    /// The time limit of the current hold ([`HOLD_MAX`]): a new hold replaces it.
+    hold_timer: Option<smithay_client_toolkit::reexports::calloop::RegistrationToken>,
     /// A picture of the session has reached the screen (a graphics reset before that
     /// has nothing to hold).
     shown_once: bool,
@@ -437,6 +439,7 @@ impl App {
             reconnecting: None,
             notice: None,
             hold_frames: false,
+            hold_timer: None,
             shown_once: false,
             frames_to_log: 0,
             held_area: 0,
@@ -820,7 +823,12 @@ impl App {
             self.frames_to_log = FRAMES_TO_LOG;
             eprintln!("frames: holding the picture ({why})");
         }
-        let _ = self.loop_handle.insert_source(Timer::from_duration(HOLD_MAX), |_, _, app: &mut App| {
+        // Only this hold's limit counts: an earlier one's would release it early.
+        if let Some(t) = self.hold_timer.take() {
+            self.loop_handle.remove(t);
+        }
+        self.hold_timer = self.loop_handle.insert_source(Timer::from_duration(HOLD_MAX), |_, _, app: &mut App| {
+            app.hold_timer = None;
             if app.hold_frames && app.reconnecting.is_none() {
                 app.hold_frames = false;
                 if crate::flags::debug("frames") {
@@ -830,7 +838,7 @@ impl App {
                 app.present(&qh);
             }
             TimeoutAction::Drop
-        });
+        }).ok();
     }
 
     /// One frame of the graphics pipeline: run it on the GPU, then redraw what changed

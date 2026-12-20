@@ -78,13 +78,16 @@ impl Remote {
             self.show = s;
         }
         if let Some(t) = &w.title {
-            self.title = crate::prompt::clean(t, false);
+            self.title = crate::prompt::title(t);
         }
-        if let Some(o) = w.offset {
-            self.offset = o;
+        // The server's numbers, kept to what Wayland's i32 requests and our sums can
+        // take (a size past that would end the connection).
+        let max = layout::MAX_DESKTOP_DIM;
+        if let Some((x, y)) = w.offset {
+            self.offset = (x.clamp(-max, max), y.clamp(-max, max));
         }
-        if let Some(s) = w.size {
-            self.size = s;
+        if let Some((width, height)) = w.size {
+            self.size = (width.min(max as u32), height.min(max as u32));
         }
     }
 
@@ -218,7 +221,8 @@ pub(crate) struct Local {
     /// The corners (right, bottom) the remote picture sits against while its size and
     /// the local one differ: those of the edges the last resize didn't drag.
     anchor: (bool, bool),
-    /// A resize was sent to the server, which hasn't answered with a size yet.
+    /// A resize was sent to the server, which hasn't answered with a size yet (see
+    /// [`Local::awaiting`]).
     awaiting_size: bool,
     /// The rectangle last sent for it, until the server answers, and when.
     sent: Option<(i16, i16, i16, i16)>,
@@ -275,6 +279,12 @@ struct Resize {
 }
 
 impl Local {
+    /// Whether a size sent to the server still waits for its answer: one it doesn't
+    /// answer frees the window again after [`AWAIT_SIZE_MAX`].
+    fn awaiting(&self) -> bool {
+        awaiting(self.awaiting_size, self.sent_at, std::time::Instant::now())
+    }
+
     fn surface(&self) -> &WlSurface {
         match &self.role {
             Role::Toplevel(w) => w.wl_surface(),
@@ -476,6 +486,14 @@ fn drags_top(kind: u16) -> bool {
 /// During a resize, how long to wait for the server's answer to one size before
 /// sending the next anyway.
 const LIVE_RESIZE_WAIT: Duration = Duration::from_millis(200);
+/// The longest a window waits for the server to answer a size or place sent to it:
+/// past that, its local size and show state are handled again.
+const AWAIT_SIZE_MAX: Duration = Duration::from_secs(1);
+
+/// See [`Local::awaiting`].
+fn awaiting(awaiting_size: bool, sent_at: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    awaiting_size && sent_at.is_none_or(|t| now.saturating_duration_since(t) < AWAIT_SIZE_MAX)
+}
 
 /// `RAIL_WMSZ_MOVE`: a move, among the MoveSize kinds (1-8 are edges and corners).
 const RAIL_WMSZ_MOVE: u16 = 9;
@@ -493,6 +511,8 @@ pub(crate) struct Rail {
     /// The last window closed and the session is being logged off (until a window shows
     /// again: a program asking whether to save, say, which holds the logoff up).
     logging_off: bool,
+    /// Counts the logoffs started, so that a LOGOFF_WAIT timer acts only on its own.
+    logoff_round: u32,
     /// The server's windows, top first (its last z-order).
     z_order: Vec<u32>,
     /// The window edge band under the pointer: window and resize kind.
@@ -934,6 +954,7 @@ impl App {
         let rect = with_margins(sent, m);
         if let Some(l) = r.local.as_mut() {
             l.sent = Some(rect);
+            l.sent_at = Some(std::time::Instant::now());
             l.awaiting_size = true;
         }
         if crate::flags::debug("rail") {
@@ -964,12 +985,13 @@ impl App {
             l.place_tries = 0;
             return;
         }
-        if l.resize.is_some() || l.awaiting_size || l.show == SW_MAXIMIZE || l.show == SW_MINIMIZE || r.show == SW_MAXIMIZE || r.show == SW_MINIMIZE || l.place_tries >= MAX_TRIES {
+        if l.resize.is_some() || l.awaiting() || l.show == SW_MAXIMIZE || l.show == SW_MINIMIZE || r.show == SW_MAXIMIZE || r.show == SW_MINIMIZE || l.place_tries >= MAX_TRIES {
             return;
         }
         l.place_tries += 1;
         let rect = placed(at, margins, size, area);
         l.sent = Some(rect);
+        l.sent_at = Some(std::time::Instant::now());
         l.awaiting_size = true;
         self.rail_send(RailCommand::Move { id, left: rect.0, top: rect.1, right: rect.2, bottom: rect.3 });
     }
@@ -1150,7 +1172,7 @@ impl App {
             }
             let Some(l) = entry.local.as_mut() else { return };
             // The local size leads while the compositor resizes it.
-            if l.resize.is_some() || l.awaiting_size {
+            if l.resize.is_some() || l.awaiting() {
                 return self.rail_present(qh);
             }
             if let (Role::Toplevel(w), true) = (&l.role, show != l.show) {
@@ -1691,12 +1713,15 @@ impl App {
                 return TimeoutAction::Drop;
             }
             rail.logging_off = true;
+            rail.logoff_round = rail.logoff_round.wrapping_add(1);
+            let round = rail.logoff_round;
             eprintln!("remoteapp: the last window closed; logging off the remote session");
             let (program, arguments) = LOGOFF_COMMAND;
             app.rail_send(RailCommand::Execute { program: program.into(), arguments: arguments.into() });
             let timer = Timer::from_duration(LOGOFF_WAIT);
-            let _ = app.loop_handle.insert_source(timer, |_, _, app: &mut App| {
-                let waiting = app.rail.as_ref().is_some_and(|r| r.logging_off);
+            let _ = app.loop_handle.insert_source(timer, move |_, _, app: &mut App| {
+                // Still this logoff: not one a window held up, then started again.
+                let waiting = app.rail.as_ref().is_some_and(|r| r.logging_off && r.logoff_round == round);
                 if let (Some(s), true) = (&app.session, waiting) {
                     eprintln!("remoteapp: the server didn't log off; disconnecting");
                     s.disconnect();
@@ -1827,6 +1852,27 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_size_the_server_never_answers_stops_being_awaited() {
+        let at = std::time::Instant::now();
+        assert!(!awaiting(false, Some(at), at));
+        assert!(awaiting(true, Some(at), at + AWAIT_SIZE_MAX / 2));
+        assert!(!awaiting(true, Some(at), at + AWAIT_SIZE_MAX));
+    }
+
+    #[test]
+    fn the_servers_sizes_offsets_and_titles_are_kept_in_bounds() {
+        let mut r = Remote::default();
+        let huge = RailWindow { size: Some((u32::MAX, 70_000)), offset: Some((i32::MIN, i32::MAX)), title: Some("t".repeat(70_000)), ..Default::default() };
+        r.merge(&huge);
+        let max = layout::MAX_DESKTOP_DIM;
+        assert_eq!(r.size, (max as u32, max as u32));
+        assert_eq!(r.offset, (-max, max));
+        assert_eq!(r.title.len(), crate::prompt::MAX_TITLE);
+        r.merge(&RailWindow { size: Some((640, 480)), offset: Some((-8, 20)), ..Default::default() });
+        assert_eq!((r.size, r.offset), ((640, 480), (-8, 20)));
+    }
 
     #[test]
     fn captionless_windows_sort_into_menus_and_dialogs() {
