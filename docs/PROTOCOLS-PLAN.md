@@ -200,6 +200,41 @@ protocols' own options used to the full. None of it at the cost of the specifica
 | Clipboard | Rich formats, and files pasted into the guest as RDP's file paste does | the agent's clipboard and file transfer |
 | Network | Auto-reconnect, and the same statistics overlay | the library's connection signals |
 
+### Several monitors, per protocol
+
+RDP's full screen on chosen monitors (one surface per monitor, each at its own scale,
+monitors added and removed during the session, the remote desktop told where each
+monitor's edges are) is the model. The same settings ("Use all my monitors", the monitor
+picker, span) serve every protocol; what each server allows decides how close we get.
+
+| Case | What the server allows | What we do | Others today |
+|---|---|---|---|
+| VNC, a server that resizes and takes a layout (TigerVNC's `Xvnc`) | ExtendedDesktopSize's SetDesktopSize with one screen per monitor | As RDP: the remote desktop gets our monitors' layout, sizes in device pixels, one full-screen surface per monitor, monitors followed when added or removed | TigerVNC's viewer: all or selected monitors. Remmina: none for VNC |
+| VNC, a fixed desktop that reports its screens (ExtendedDesktopSize without resize) | The server's own screens list, read only | **Each remote screen full screen on a local monitor**, picked in the monitor picker (remote screen 1 on my left monitor, 2 on my right), scaled where sizes differ; the pointer crosses from one to the next as the remote screens touch | Mostly the whole picture on one monitor, or stretched over all; RealVNC shows one remote screen at a time |
+| VNC, a fixed desktop that says nothing of its screens | DesktopSize only | The whole picture, on one monitor or spanned over the chosen ones, scaled as smart sizing does | The same |
+| VNC, QEMU with several heads | One VNC server per head (`head=`), each a connection of its own | **Check first** how QEMU places each head's absolute pointer in the guest. If it holds, one session with one connection per head: one full-screen surface per head on the monitor picked for it, one pointer crossing between them, the keyboard on the head the pointer is over | Separate viewer windows, one per head |
+| SPICE, a guest with the agent | Several displays (heads of one device, or one device each), and the agent's monitor layout | As RDP: the guest gets our monitors' layout, one full-screen surface per monitor (no separate windows to arrange), monitors followed; in client mouse mode each pointer event names its display, so the pointer crosses cleanly | remote-viewer: a window per display, made full screen, with a monitor mapping setting |
+| SPICE, no agent | Fixed-size displays | Each guest display on a picked local monitor, scaled where sizes differ | The same, in separate windows |
+
+The display and monitor code is the session's own and protocol-free: the backend only
+reports its screens and takes the layout (V1's `Backend` gains `screens()` beside
+`send_layout`).
+
+### Several connections at once
+
+What a second connection to the same computer gives depends on the server, and the
+dialog's tips say so in plain words:
+- **Separate sessions** (two `Xvnc` displays, two RDP sessions, two VMs): isolated
+  desktops, each with its own windows. A window can't be dragged from one to the other;
+  only the clipboard (text, pictures, files through file paste) goes between them, and
+  rustytsc's clipboard already crosses tabs.
+- **The same desktop, viewed twice** (VNC's shared flag, most Windows and macOS VNC
+  servers): both show the same screen, not two desktops.
+- **Heads of one machine** (QEMU's heads over VNC, SPICE's displays): one desktop over
+  several monitors, so windows do move between them, inside the guest. That works only
+  when the client treats the heads as one session with one pointer, as the table above
+  does, not as unrelated windows.
+
 ### The app, for every protocol
 
 Everything rustytsc already does around the session comes with each protocol at no extra
@@ -307,9 +342,11 @@ dependency, and rustytsc still builds with RDP alone.
   and FreeRDP still loads only for RDP.
 - Keys: the QEMU extended key event (scancodes, layout independent) when the server
   offers it, else keysyms, with the usual modifier care (AltGr, dead keys).
-- The window's size: ExtendedDesktopSize resizes the server's desktop when it can,
-  otherwise the picture is scaled as smart sizing does (a fixed-size server is the usual
-  VNC case).
+- The window's size and monitors, as "Several monitors, per protocol" says: our layout
+  sent through ExtendedDesktopSize where the server takes it; each remote screen on a
+  picked local monitor where it only reports them; otherwise the picture scaled as smart
+  sizing does (a fixed-size server is the usual VNC case). QEMU's heads as one session
+  come in V6, after the pointer check.
 - Prompts: a new `AuthKind::Password` (no user name) for VNC authentication; the keyring's
   target becomes protocol, host and port.
 - View only, and shared or exclusive (the ClientInit flag), as settings.
@@ -355,6 +392,8 @@ comparison figures:
   link.
 - Relative mouse (QEMU pointer motion change), back and forward buttons, smooth scrolling
   summed into steps.
+- QEMU's heads as one session (one connection per head, one pointer), once a probe
+  against QEMU shows where each head's absolute pointer lands in the guest.
 - QEMU's audio through `crates/audio`.
 - The keepalive and auto-reconnect.
 - `scripts/compare-vnc.sh` and the wiki's figures.
@@ -403,8 +442,9 @@ on a thread of its own, as FreeRDP runs on its own.
 - **Keys:** SPICE takes PC scancodes, the ones `InputEvent::Key` already has: no keysym
   mapping, no layout mismatch.
 - **Size and monitors:** through the guest agent (spice-vdagent): the window's size and
-  each monitor become the guest's, as dynamic resolution and several monitors do for RDP;
-  without the agent, scaled as smart sizing does.
+  each monitor become the guest's, as dynamic resolution and several monitors do for RDP,
+  one full-screen surface per monitor; without the agent, each guest display on a picked
+  local monitor, scaled as smart sizing does (see "Several monitors, per protocol").
 - **Sound** out and in through `crates/audio` (the jitter buffer, PipeWire): the same
   "Remote audio" settings as RDP, the same rows.
 - **Clipboard** through the agent: text, images; mapped onto `clipformat.rs`'s formats.
