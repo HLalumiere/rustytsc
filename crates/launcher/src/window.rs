@@ -1266,7 +1266,7 @@ Only when {}", why.join(" and "));
 
     /// Connect with the settings as they are: save them as Default.rdp (when that's where
     /// they came from), add the computer to the recent ones, start a session on a copy,
-    /// and step aside.
+    /// and step aside. A directory entry is saved and connected as itself instead.
     fn connect(self: &Rc<Self>) {
         let Some(launcher) = self.launcher.upgrade() else { return };
         let (host, bytes, trusted, from_default) = {
@@ -1278,6 +1278,20 @@ Only when {}", why.join(" and "));
             self.computer.grab_focus();
             return;
         };
+        if let Some(e) = &self.entry {
+            // Saved first, then connected as the entry (with its saved accounts). Not
+            // Default.rdp, the recent ones or a file of its own: those are for files.
+            let node = e.node;
+            let me = Rc::downgrade(self);
+            self.save_then(move |ok| {
+                let (true, Some(d)) = (ok, me.upgrade()) else { return };
+                if let Some(l) = d.launcher.upgrade() {
+                    l.connect_node(node, &[]);
+                }
+                d.win.close();
+            });
+            return;
+        }
         if from_default {
             if let Some(p) = store::default_rdp() {
                 match store::save_rdp(&p, &bytes) {
@@ -1301,20 +1315,6 @@ Only when {}", why.join(" and "));
         };
         if let Err(e) = store::write_private(&temp, &bytes) {
             self.toast(&format!("Couldn't write the connection file: {e}"));
-            return;
-        }
-        if let Some(e) = &self.entry {
-            // Saved first, then connected as the entry (with its saved accounts).
-            let node = e.node;
-            let me = Rc::downgrade(self);
-            self.save_then(move |ok| {
-                let (true, Some(d)) = (ok, me.upgrade()) else { return };
-                if let Some(l) = d.launcher.upgrade() {
-                    l.connect_node(node, &[]);
-                }
-                d.win.close();
-            });
-            let _ = std::fs::remove_file(&temp);
             return;
         }
         let launch = Launch { file: Some(temp.clone()), trusted, switches: self.switches.clone() };
