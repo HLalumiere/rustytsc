@@ -12,15 +12,19 @@ The first channel is cut into blocks (50 ms: 22 whole periods of 440 Hz) and eac
 measured at the tone's frequency (Goertzel): a block "has the tone" when its amplitude
 there is above --level (1000 of 32767: -30 dBFS) and the tone is most of the block's
 power (crackle, clicks and noise aren't). It prints one line:
-    blocks N, with the tone T, first F, last L, gaps G (longest X ms), level A dBFS, purity P
-where the gaps are the blocks without the tone between the first and the last with it.
+    blocks N, with the tone T, first F, last L, gaps G (longest X ms), before it B ms,
+    after it E ms, level A dBFS, purity P
+where the gaps are the blocks without the tone between the first and the last with it,
+and before and after are the blocks without it ahead of the first and past the last.
 --want says what to check, the exit status saying whether it holds (0) or not (1):
-    steady   the tone is there from the first block with it to the last, with no gap
-             longer than --tolerance-ms (0: none), and in at least half the blocks
+    steady   the tone is there from the first block to the last (after --skip-ms), with
+             no gap, and nothing before or after it, longer than --tolerance-ms (0:
+             none): a tone that starts late or stops early isn't steady
     none     no block has it
     gap      it has a gap of at least --gap-ms (200)
 Exit 2: the file can't be read. --self-test checks each verdict on made-up recordings
-(a steady tone, one with a 300 ms hole, silence, noise, a click): that each check can fail.
+(a steady tone, one with a 300 ms hole, one that stops, one that starts late, silence,
+noise, a click): that each check can fail.
 """
 
 import math
@@ -95,8 +99,12 @@ def analyse(samples, rate, hz=440.0, block_ms=50, skip_ms=0, level=1000.0):
             run = 0 if f else run + 1
             gaps += 0 if f else 1
             longest = max(longest, run)
+    lead = with_tone[0] if with_tone else len(flags)
+    tail = len(flags) - 1 - with_tone[-1] if with_tone else len(flags)
     return {
         "blocks": len(flags),
+        "lead_ms": lead * block_ms,
+        "tail_ms": tail * block_ms,
         "tone": len(with_tone),
         "first": with_tone[0] if with_tone else -1,
         "last": with_tone[-1] if with_tone else -1,
@@ -109,7 +117,8 @@ def analyse(samples, rate, hz=440.0, block_ms=50, skip_ms=0, level=1000.0):
 
 def verdict(r, want, gap_ms, tolerance_ms=0):
     if want == "steady":
-        return r["tone"] > 0 and r["longest_ms"] <= tolerance_ms and r["tone"] * 2 >= r["blocks"]
+        return (r["tone"] > 0 and r["longest_ms"] <= tolerance_ms and r["lead_ms"] <= tolerance_ms
+                and r["tail_ms"] <= tolerance_ms)
     if want == "none":
         return r["tone"] == 0
     if want == "gap":
@@ -119,8 +128,9 @@ def verdict(r, want, gap_ms, tolerance_ms=0):
 
 def line(r):
     return ("blocks %d, with the tone %d, first %d, last %d, gaps %d (longest %d ms), "
-            "level %.1f dBFS, purity %.2f" % (r["blocks"], r["tone"], r["first"], r["last"],
-                                             r["gaps"], r["longest_ms"], r["level"], r["purity"]))
+            "before it %d ms, after it %d ms, level %.1f dBFS, purity %.2f"
+            % (r["blocks"], r["tone"], r["first"], r["last"], r["gaps"], r["longest_ms"],
+               r["lead_ms"], r["tail_ms"], r["level"], r["purity"]))
 
 
 def self_test():
@@ -134,6 +144,9 @@ def self_test():
     steady = sine(3000)
     hole = sine(1500) + [0] * (rate * 300 // 1000) + sine(1500, phase=1.0)
     silence = [0] * (rate * 2)
+    # The reviewer's: a tone that stops for good, one that starts late (most blocks have it).
+    stops = sine(1700) + [0] * (rate * 1300 // 1000)
+    late = [0] * (rate * 1300 // 1000) + sine(1700)
     noise = [rnd.randint(-8000, 8000) for _ in range(rate * 2)]
     click = sine(1000) + [20000, -20000] * 50 + sine(1000)
     # 0.4 % fast (drift correction's most), as the client may play it.
@@ -151,6 +164,9 @@ def self_test():
         ("a 300 ms hole is past a 50 ms tolerance", hole, "steady 50", False),
         ("a click is within it", click, "steady 50", True),
         ("0.4 % off is still the tone", fast, "steady", True),
+        ("a tone that stops isn't steady", stops, "steady 50", False),
+        ("a tone that starts late isn't steady", late, "steady 50", False),
+        ("silence before the tone is no gap in it", late, "gap", False),
     ]
     bad = 0
     for what, x, want, expected in cases:
