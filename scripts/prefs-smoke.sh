@@ -19,7 +19,10 @@
 #      minimize button then leaves the manager where it was (no icon);
 #   5. files_open = tab: rustytsc FILE opens the manager with the connection in a tab;
 #   6. files_open = window: rustytsc FILE opens the connection in a window, no manager;
-#   7. start = dialog: plain rustytsc opens the connection dialog.
+#   7. start = dialog: plain rustytsc opens the connection dialog;
+#   8. the dialog minimized to the notification area stays there when a session ends
+#      and when the manager closes (the single rustytsc, on this script's own bus), and
+#      its icon brings it back.
 # Pictures of the menu and the preferences go to /tmp/rt-prefs. Clicks are at fixed points
 # of the 1600x1000 output. Past 4 minutes, or interrupted, it stops everything. Build
 # first: scripts/cargo.sh build -p rustytsc --bins --examples.
@@ -45,7 +48,7 @@ for f in "$BIN/rustytsc" "$BIN/examples/fakesession"; do
 done
 
 stop_app() {
-    pkill -TERM -f "^$BIN/rustytsc --new-instance --session-output=inherit" 2>/dev/null && sleep 1
+    pkill -TERM -f "^$BIN/rustytsc (--new-instance )?--session-output=inherit" 2>/dev/null && sleep 1
     pkill -f "^$BIN/examples/fakesession" 2>/dev/null
 }
 stop() {
@@ -125,6 +128,63 @@ if [ -n "$w" ] && [[ "$w" != *"$MANAGER"* ]] && grep -aq "^fake alpha.invalid: c
 run 'start = "dialog"\n'
 w=$(windows)
 [ "$w" = "rustytsc - Remote Desktop Connection;" ] && pass "start = dialog: plain rustytsc opens the dialog" || fail "start = dialog: windows [$w]"
+
+# 8. A dialog minimized to the notification area isn't tidied away (review finding #18):
+# not when a session ends, nor when the manager closes. This one is the single rustytsc
+# (no --new-instance; the bus is this script's own), so later starts hand over to it.
+stop_app
+printf '%b' 'start = "dialog"\nminimize_to_tray = true\nfiles_open = "window"\n' > "$W/config/rustytsc/app.toml"
+GDK_BACKEND=wayland setsid nohup "$BIN/rustytsc" --session-output=inherit --session-binary="$BIN/examples/fakesession" > "$W/app.log" 2>&1 < /dev/null &
+UNIQUE=$!
+sleep 4
+DIALOG="rustytsc - Remote Desktop Connection"
+OBJ=/io/github/hlalumiere/rustytsc
+path=
+for n in $(seq 10); do
+    acts=$(gdbus call --session --dest io.github.hlalumiere.rustytsc --object-path "$OBJ/window/$n" --method org.gtk.Actions.List 2> /dev/null)
+    [[ "$acts" == *"'minimize-to-tray'"* && "$acts" == *"'save-as'"* ]] && { path=$OBJ/window/$n; break; }
+done
+if [ "$(windows)" != "$DIALOG;" ] || [ -z "$path" ]; then
+    fail "the single rustytsc: windows [$(windows)], the dialog's actions at [$path]"
+else
+    registered=$(grep -c "^registered" "$W/watcher.log")
+    # As the dialog's minimize button does.
+    gdbus call --session --dest io.github.hlalumiere.rustytsc --object-path "$path" --method org.gtk.Actions.Activate minimize-to-tray '@av []' '@a{sv} {}' > /dev/null
+    sleep 1.5
+    NAME=$(grep -o '^registered :[0-9.]*' "$W/watcher.log" | tail -1 | cut -d' ' -f2)
+    if [ -z "$(windows)" ] && [ "$(grep -c "^registered" "$W/watcher.log")" -gt "$registered" ] \
+        && grep -aqF "tray: $DIALOG hidden in the notification area" "$W/app.log"; then
+        pass "the dialog minimized to the notification area"
+    else
+        fail "the dialog minimized: windows [$(windows)], icon [$NAME]"
+    fi
+    alive() { kill -0 "$UNIQUE" 2> /dev/null && ! grep -aq "tray: icon gone" "$W/app.log" && ! grep -q "^gone $NAME" "$W/watcher.log"; }
+    timeout 10 "$BIN/rustytsc" "$W/Alpha.rdp" < /dev/null > /dev/null 2>&1
+    for _ in $(seq 25); do smoke_windows | grep -qx "alpha.invalid - rustytsc" && break; sleep 0.2; done
+    swaymsg '[title="^alpha\.invalid - rustytsc$"] kill' > /dev/null
+    for _ in $(seq 25); do grep -aq "session 1: exited" "$W/app.log" && break; sleep 0.2; done
+    sleep 1.5
+    if grep -aq "a later start handed over: connect with" "$W/app.log" && grep -aq "session 1: exited (status 0)" "$W/app.log" && alive && [ -z "$(windows)" ]; then
+        pass "a session ending leaves the dialog in the notification area"
+    else
+        fail "after a session ended: app $(kill -0 "$UNIQUE" 2> /dev/null && echo alive || echo gone), windows [$(windows)]"
+    fi
+    timeout 10 "$BIN/rustytsc" --manager < /dev/null > /dev/null 2>&1
+    for _ in $(seq 25); do [ "$(windows)" = "$MANAGER;" ] && break; sleep 0.2; done
+    click "$((SWAY_W - 24))" 22; sleep 1.5
+    if [ -z "$(windows)" ] && alive; then
+        pass "the manager closing leaves it there too"
+    else
+        fail "after the manager closed: app $(kill -0 "$UNIQUE" 2> /dev/null && echo alive || echo gone), windows [$(windows)]"
+    fi
+    gdbus call --session --dest "$NAME" --object-path /StatusNotifierItem --method org.kde.StatusNotifierItem.Activate 0 0 > /dev/null
+    sleep 1.5
+    if [ "$(windows)" = "$DIALOG;" ] && grep -aq "tray: icon gone" "$W/app.log"; then
+        pass "its icon brings the dialog back"
+    else
+        fail "the icon clicked: windows [$(windows)]"
+    fi
+fi
 
 kill "$WATCHDOG" 2>/dev/null
 if [ "$KEEP" = --keep ]; then
