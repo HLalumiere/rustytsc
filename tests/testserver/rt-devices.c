@@ -184,17 +184,27 @@ static UINT on_device(RdpdrServerContext* ctx, const RdpdrDevice* dev)
 	if (!raw[0])
 		memcpy(raw, dev->PreferredDosName, sizeof(dev->PreferredDosName));
 	shown(name, sizeof(name), raw, strnlen(raw, sizeof(raw) - 1));
+	/* FreeRDP's client announces its whole list again for each removable medium it adds:
+	 * a device announced again takes its own entry's place (one entry an id). */
 	EnterCriticalSection(&d->lock);
-	if (d->ndev < MAX_DEVICES)
+	size_t i = 0;
+	while (i < d->ndev && d->dev[i].id != dev->DeviceId)
+		i++;
+	const BOOL kept = i < MAX_DEVICES;
+	if (kept)
 	{
-		d->dev[d->ndev].id = dev->DeviceId;
-		d->dev[d->ndev].type = dev->DeviceType;
-		(void)snprintf(d->dev[d->ndev].name, sizeof(d->dev[d->ndev].name), "%s", name);
-		d->ndev++;
+		d->dev[i].id = dev->DeviceId;
+		d->dev[i].type = dev->DeviceType;
+		(void)snprintf(d->dev[i].name, sizeof(d->dev[i].name), "%s", name);
+		if (i == d->ndev)
+			d->ndev++;
 	}
 	LeaveCriticalSection(&d->lock);
 	rt_say("connection %u: device %s %s (id %" PRIu32 ")", d->id, type_name(dev->DeviceType), name,
 	       dev->DeviceId);
+	if (!kept)
+		rt_say("connection %u: device table full (%d): id %" PRIu32 " not kept", d->id, MAX_DEVICES,
+		       dev->DeviceId);
 	return CHANNEL_RC_OK;
 }
 
@@ -202,13 +212,13 @@ static UINT on_device_removed(RdpdrServerContext* ctx, UINT32 id, const RdpdrDev
 {
 	rtDevices* d = ctx->data;
 	WINPR_UNUSED(dev);
+	/* Every entry with that id: a command must never reach a device the client dropped. */
 	EnterCriticalSection(&d->lock);
-	for (size_t i = 0; i < d->ndev; i++)
+	for (size_t i = 0; i < d->ndev;)
 		if (d->dev[i].id == id)
-		{
 			d->dev[i] = d->dev[--d->ndev];
-			break;
-		}
+		else
+			i++;
 	LeaveCriticalSection(&d->lock);
 	rt_say("connection %u: device removed (id %" PRIu32 ")", d->id, id);
 	return CHANNEL_RC_OK;
