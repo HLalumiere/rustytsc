@@ -8,6 +8,7 @@ Main is at 0.86.10: about 86 % of the project by the 2026-12-18 count (PLAN.md, 
 ## Left to do
 On this machine:
 - **The code review's fixes (branch review-fixes, below):** the live checks listed there, then merge.
+- **Fewer live tests:** turn live cases into unattended smoke tests on the test server, as planned in [SMOKE-PLAN.md](SMOKE-PLAN.md) (phase 1 first).
 - **Packages:** release the option pages' fix and pasting files in the Flatpak (below) so the Flatpak gets them; check that paste in the built Flatpak. Flathub is out for now: its requirements (read 2026-12-18) forbid AI-written manifests and submission pull requests, take new apps only with a stable release, and generally refuse short histories; the self-hosted Flatpak repository stands in for it. Crates stay `publish = false` until a naming pass.
 
 Needing a setup we don't have here:
