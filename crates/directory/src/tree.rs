@@ -362,22 +362,45 @@ impl Directory {
 
     /// Read the plaintext JSON, bringing older versions up to date.
     pub fn from_json(bytes: &[u8]) -> Result<Directory, Error> {
-        let v: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| Error::Damaged(format!("the contents aren't readable: {e}")))?;
-        let version = v.get("version").and_then(|v| v.as_u64()).ok_or_else(|| Error::Damaged("the contents have no version".into()))?;
-        let v = match version {
-            1 => v,
+        // The version alone first, then the directory straight from the bytes: no
+        // serde_json::Value in between, whose strings (the passwords) would be freed
+        // unwiped.
+        #[derive(serde::Deserialize)]
+        struct Version {
+            version: Option<u64>,
+        }
+        let unreadable = |e: serde_json::Error| Error::Damaged(format!("the contents aren't readable: {e}"));
+        let v: Version = serde_json::from_slice(bytes).map_err(unreadable)?;
+        match v.version.ok_or_else(|| Error::Damaged("the contents have no version".into()))? {
+            1 => {}
             // Later formats are migrated here, one step at a time.
             n => return Err(Error::UnsupportedVersion(n.min(u16::MAX as u64) as u16)),
-        };
-        let mut d: Directory = serde_json::from_value(v).map_err(|e| Error::Damaged(format!("the contents aren't readable: {e}")))?;
+        }
+        let mut d: Directory = serde_json::from_slice(bytes).map_err(unreadable)?;
         d.version = VERSION;
         d.validate()?;
         Ok(d)
     }
 
     /// The plaintext JSON, in a buffer that is wiped when dropped.
+    /// Its size is counted first, so the buffer never regrows (each regrowth would leave
+    /// a copy of the passwords behind).
     pub fn to_json(&self) -> Zeroizing<Vec<u8>> {
-        Zeroizing::new(serde_json::to_vec(self).expect("a directory always serializes"))
+        struct Count(usize);
+        impl std::io::Write for Count {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0 += b.len();
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut size = Count(0);
+        serde_json::to_writer(&mut size, self).expect("a directory always serializes");
+        let mut out = Zeroizing::new(Vec::with_capacity(size.0));
+        serde_json::to_writer(&mut *out, self).expect("a directory always serializes");
+        out
     }
 }
 
@@ -492,7 +515,10 @@ mod tests {
         n.settings.insert("screen mode id".into(), Value::Int(2));
         n.server = Some(Credentials { user: "alice".into(), domain: "EXAMPLE".into(), password: Zeroizing::new("s3cret".into()) });
         n.notes = "the web server".into();
-        let back = Directory::from_json(&d.to_json()).unwrap();
+        let json = d.to_json();
+        // Written in one buffer of the right size (no regrowth leaving copies).
+        assert_eq!(json.capacity(), json.len());
+        let back = Directory::from_json(&json).unwrap();
         assert_eq!(back, d);
     }
 

@@ -28,9 +28,13 @@ pub(crate) unsafe fn cstr_opt(p: *const c_char) -> Option<String> {
     }
 }
 
-/// Interior NULs can't cross into C; strip them rather than failing.
+/// Interior NULs can't cross into C; strip them rather than failing. Built in one buffer
+/// with room for the NUL, so nothing regrows and leaves a copy behind (passwords go
+/// through here).
 pub(crate) fn cstring(s: &str) -> CString {
-    CString::new(s.replace('\0', "")).expect("NULs removed")
+    let mut v = Vec::with_capacity(s.len() + 1);
+    v.extend(s.bytes().filter(|&b| b != 0));
+    CString::new(v).expect("NULs removed")
 }
 
 /// Replace a `char**` out-parameter with a malloc'ed copy of `value` (FreeRDP frees it with `free`).

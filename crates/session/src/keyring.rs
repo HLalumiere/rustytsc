@@ -110,11 +110,12 @@ pub fn save(target: &Target, user: &str, password: &str) -> Result<(), String> {
     let lib = lib().map_err(Clone::clone)?;
     let host = CString::new(target.host.as_str()).map_err(|_| "the host name holds a NUL".to_string())?;
     let account = CString::new(user).map_err(|_| "the user name holds a NUL".to_string())?;
-    let mut secret = password.as_bytes().to_vec();
-    if secret.contains(&0) {
-        secret.zeroize();
+    if password.as_bytes().contains(&0) {
         return Err("the password holds a NUL".into());
     }
+    // Sized for the NUL up front: a push that regrew it would leave a copy behind.
+    let mut secret = Vec::with_capacity(password.len() + 1);
+    secret.extend_from_slice(password.as_bytes());
     secret.push(0);
     let label = CString::new(format!("Remote Desktop: {user} on {}", target.host)).unwrap_or_default();
     // Unlock first, so the clear sees what was saved before (see SEARCH_SCHEMA).
