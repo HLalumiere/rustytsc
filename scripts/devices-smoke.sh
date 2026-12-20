@@ -168,9 +168,11 @@ signed_in() {
     [ "$(wins | wc -l)" = 1 ] || { fail "$CASE: no window"; stop_session; return 1; }
     srv_wait "^rt-server: connection [0-9]+: activated$" || { fail "$CASE: the server didn't activate the session"; stop_session; return 1; }
 }
-# end_session: close the window as its close button does; the session ends, exit 0.
+# end_session: close the window as its close button does; the session ends, exit 0. It
+# came to the server once: a session that dropped and reconnected during its case fails.
 end_session() {
     local i rc
+    counted "$CASE: one connection to the server, no reconnect" 1 "$(count '^rt-server: connection [0-9]+: from ')"
     swaymsg "[app_id=\"$APP_ID\"] kill" > /dev/null 2>&1
     for i in $(seq 50); do kill -0 "$SPID" 2> /dev/null || break; sleep 0.2; done
     if kill -0 "$SPID" 2> /dev/null; then
