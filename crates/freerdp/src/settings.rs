@@ -180,19 +180,21 @@ impl SettingsRef {
     pub fn apply_catalog(&mut self, file: &rdpfile::RdpFile) -> Result<(), Error> {
         use rdpfile::catalog::{Applies, SETTINGS};
         for s in SETTINGS {
-            let (Applies::FreeRdp(name), Some(e)) = (s.applies, file.get(s.key)) else { continue };
+            let Applies::FreeRdp(name) = s.applies else { continue };
             let text = match s.ty {
                 rdpfile::ValueType::Int => {
-                    let Some(v) = e.int_value() else { continue };
+                    let Some(v) = file.get_int(s.key) else { continue };
                     if Self::is_bool_setting(name) == Some(true) {
                         (if v != 0 { "TRUE" } else { "FALSE" }).to_string()
                     } else {
                         v.to_string()
                     }
                 }
-                // Empty is "not set": FreeRDP's own choice stays.
-                _ if e.str_value().is_empty() => continue,
-                _ => e.str_value().to_string(),
+                _ => match file.get_str(s.key) {
+                    // Empty is "not set": FreeRDP's own choice stays.
+                    None | Some("") => continue,
+                    Some(v) => v.to_string(),
+                },
             };
             self.set_by_name(name, &text)?;
         }
@@ -650,6 +652,21 @@ authentication level:i:0x0\nuse multimon:S:1\nauthentication level:i:0junk\n",
         assert_eq!(s.get_u32(U::FreeRDP_AuthenticationLevel), 2);
         assert!(!ours.display.use_multimon);
         assert!(!s.get_bool(B::FreeRDP_UseMultimon));
+
+        // A valid entry followed by a bad or mistyped one: both sides use the valid one.
+        let file = rdpfile::RdpFile::parse_str(
+            "full address:s:good.example\nauthentication level:i:1\nauthentication level:i:x\n\
+gatewayhostname:s:gw.example\ngatewayusagemethod:i:1\ngatewayhostname:i:0\nuse multimon:i:1\nuse multimon:s:0\n",
+        );
+        let ours = file.config();
+        let mut s = Settings::new().unwrap();
+        s.apply_rdp_file(&file, FileTrust::Trusted).unwrap();
+        assert_eq!(ours.security.authentication_level, 1);
+        assert_eq!(s.get_u32(U::FreeRDP_AuthenticationLevel), 1);
+        assert_eq!(ours.gateway.hostname.as_deref(), Some("gw.example"));
+        assert_eq!(s.get_string(S::FreeRDP_GatewayHostname).as_deref(), Some("gw.example"));
+        assert!(ours.display.use_multimon);
+        assert!(s.get_bool(B::FreeRDP_UseMultimon));
     }
 
     #[test]

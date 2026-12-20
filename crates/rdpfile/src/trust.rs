@@ -174,8 +174,11 @@ pub fn restrict(file: &RdpFile, allowed: &[Redirection]) -> RdpFile {
             r.disable(&mut out);
         }
     }
-    if out.get_int("authentication level").unwrap_or(2) == 0 {
-        out.set_int("authentication level", 2);
+    // One valid entry, so no other reading of the key can leave it at 0.
+    if out.get("authentication level").is_some() {
+        let level = out.get_int("authentication level").filter(|v| *v != 0).unwrap_or(2);
+        out.remove("authentication level");
+        out.set_int("authentication level", level);
     }
     // Settings that could weaken security or touch local files (a proxy, accepted
     // certificates, TLS versions, log files) only come from files the user wrote.
@@ -257,6 +260,23 @@ drivestoredirect:s:*\nredirectwebauthn:i:1\nusbdevicestoredirect:s:*\nalternate 
         // The canonical text FreeRDP receives carries the explicit "off" values.
         let canon = f.canonical_text();
         assert!(canon.contains("redirectwebauthn:i:0\r\n") && canon.contains("redirectprinters:i:0\r\n"));
+    }
+
+    #[test]
+    fn restrict_clamps_every_reading_of_the_certificate_check() {
+        // A valid 0 followed by a bad or mistyped entry: FreeRDP still gets the 0.
+        for tail in ["authentication level:i:x", "authentication level:s:2", "authentication level:b:02"] {
+            let f = RdpFile::parse_str(&format!("full address:s:h\nauthentication level:i:0\n{tail}\n"));
+            assert!(assess(&f).disables_certificate_check, "{tail}");
+            let r = restrict(&f, &[]);
+            assert!(!assess(&r).disables_certificate_check, "{tail}");
+            let canon = r.canonical_text();
+            assert_eq!(canon.matches("authentication level").count(), 1, "{canon}");
+            assert!(canon.contains("authentication level:i:2\r\n"), "{canon}");
+        }
+        // Other levels stay, an absent key stays absent.
+        assert_eq!(restrict(&RdpFile::parse_str("authentication level:i:1\n"), &[]).get_int("authentication level"), Some(1));
+        assert!(restrict(&RdpFile::parse_str("full address:s:h\n"), &[]).get("authentication level").is_none());
     }
 
     #[test]

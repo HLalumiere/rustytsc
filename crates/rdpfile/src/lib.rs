@@ -139,6 +139,13 @@ impl Entry {
         t.parse::<i32>().ok().map(i64::from)
     }
 
+    /// Whether [`RdpFile::canonical_text`] passes this entry on (if its type and value
+    /// are valid too).
+    fn reaches_freerdp(&self) -> bool {
+        // FreeRDP can treat lines starting with '/' as command-line options.
+        !self.key.starts_with('/') && !has_control(&self.key) && !has_control(&self.raw_value)
+    }
+
     /// A string value with surrounding whitespace removed.
     pub fn str_value(&self) -> &str {
         self.raw_value.trim()
@@ -276,11 +283,7 @@ impl RdpFile {
     /// crafted file could show one host or security level and connect with another.
     pub fn canonical_text(&self) -> String {
         let mut out = String::new();
-        for e in self.entries() {
-            // FreeRDP can treat lines starting with '/' as command-line options.
-            if e.key.starts_with('/') || has_control(&e.key) || has_control(&e.raw_value) {
-                continue;
-            }
+        for e in self.entries().filter(|e| e.reaches_freerdp()) {
             let key = e.key.to_ascii_lowercase();
             match e.ty {
                 ValueType::Int => match e.int_value() {
@@ -307,21 +310,32 @@ impl RdpFile {
         })
     }
 
-    /// The last entry with this key (mstsc uses the last one if a key repeats). Case-insensitive.
+    /// The last entry with this key, whatever its type or value. Case-insensitive. For
+    /// what a key is set to, use [`get_str`](Self::get_str) or [`get_int`](Self::get_int).
     pub fn get(&self, key: &str) -> Option<&Entry> {
         self.entries().filter(|e| e.key.eq_ignore_ascii_case(key)).last()
     }
 
-    /// Value of the last `s` entry with this key, trimmed.
-    pub fn get_str(&self, key: &str) -> Option<&str> {
-        self.get(key).filter(|e| e.ty == ValueType::Str).map(Entry::str_value)
+    /// The last entry with this key that FreeRDP reads as a value of type `ty`.
+    fn get_typed(&self, key: &str, ty: ValueType) -> Option<&Entry> {
+        self.entries()
+            .filter(|e| e.key.eq_ignore_ascii_case(key) && e.ty == ty && e.reaches_freerdp())
+            .filter(|e| ty != ValueType::Int || e.int_value().is_some())
+            .last()
     }
 
-    /// Value of the last `i` entry with this key (see [`Entry::int_value`] for the
-    /// accepted syntax). A wrong type or bad value counts as absent, exactly as FreeRDP
-    /// sees it through [`canonical_text`](Self::canonical_text).
+    /// Value of the last `s` entry with this key, trimmed. Entries of another type don't
+    /// hide it: FreeRDP keeps string and integer values apart, so it uses this one too.
+    pub fn get_str(&self, key: &str) -> Option<&str> {
+        self.get_typed(key, ValueType::Str).map(Entry::str_value)
+    }
+
+    /// Value of the last valid `i` entry with this key (see [`Entry::int_value`] for the
+    /// accepted syntax). Entries of another type or with a bad value are skipped, exactly
+    /// as FreeRDP sees them through [`canonical_text`](Self::canonical_text), which leaves
+    /// them out.
     pub fn get_int(&self, key: &str) -> Option<i64> {
-        self.get(key).and_then(Entry::int_value)
+        self.get_typed(key, ValueType::Int).and_then(Entry::int_value)
     }
 
     /// [`get_int`](Self::get_int) as a flag: any nonzero value is `true`.
@@ -558,6 +572,27 @@ use multimon:s:1\r\nusername:s:bob\r\n"
         );
         assert_eq!(f.get_str("full address"), Some("good.example"));
         assert_eq!(f.get_int("authentication level"), None);
+    }
+
+    #[test]
+    fn lookups_skip_what_freerdp_skips() {
+        // A bad or mistyped last entry doesn't hide an earlier valid one, for FreeRDP
+        // or for us (found in the review).
+        let f = RdpFile::parse_str(
+            "authentication level:i:0\nauthentication level:i:x\nredirectdrives:i:1\nredirectdrives:s:0\n\
+gatewayhostname:s:evil-gw\ngatewayhostname:i:0\nkdcproxyname:s:kdc\nkdcproxyname:b:00\n",
+        );
+        assert_eq!(f.get_int("authentication level"), Some(0));
+        assert_eq!(f.get_int("redirectdrives"), Some(1));
+        assert_eq!(f.get_str("gatewayhostname"), Some("evil-gw"));
+        assert_eq!(f.get_str("kdcproxyname"), Some("kdc"));
+        let canon = f.canonical_text();
+        assert!(canon.contains("authentication level:i:0\r\n") && !canon.contains("authentication level:i:x"));
+        assert!(canon.contains("gatewayhostname:s:evil-gw\r\n"));
+        // A value set through the API that FreeRDP never gets doesn't count either.
+        let mut g = RdpFile::new();
+        g.set_str("alternate shell", "b\rc");
+        assert_eq!(g.get_str("alternate shell"), None);
     }
 
     #[test]
