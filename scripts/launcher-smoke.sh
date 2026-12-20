@@ -9,6 +9,9 @@
 # the files the app writes and pictures. These are the live cases (tests/live/cases.toml)
 # it stands in for:
 #   U13  --manager opens the manager alone; closing it ends the app;
+#   U11  the footer's share logos, light and dark, in the dialog and the manager: each
+#        opens its share page (Mastodon asks for the server, then remembers it); and U8's
+#        project link, once;
 #   R15  spaces typed in a text setting stay (Window title "My Server", in Default.rdp);
 #   R16  an entry's editor's Connect leaves Default.rdp, recent and saved-files alone;
 #   U5   a computer that can't be found: the error dialog, OK ends the app;
@@ -334,6 +337,10 @@ u11_portal() {
 case_U11() {
     case_dirs U11 no-certificate
     local d=$W/U11 path via found dpath app i n
+    # The bus's portal is stopped below: only ever the headless environment's own.
+    if [ -z "${RT_HEADLESS_BUS:-}" ] || [ -z "${RT_HEADLESS_DIR:-}" ]; then
+        fail "U11: not on the headless environment's private bus: not touching the portal"; return
+    fi
     REPO=$(grep -m1 '^repository' "$ROOT/Cargo.toml" | cut -d'"' -f2)
     bash "$ROOT/tests/smoke/fake-uri-handler.sh" install "$d" || { fail "U11: couldn't set up the stand-in browser"; return; }
     if [ -x "$d/bin/rundll32.exe" ]; then via=rundll32; else via=portal; fi
