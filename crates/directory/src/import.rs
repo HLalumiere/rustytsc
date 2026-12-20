@@ -23,7 +23,10 @@ pub fn trusted(_: &Path, f: &RdpFile) -> RdpFile {
 
 /// A connection node's settings and account from an `.rdp` file. The user name and
 /// domain become the account (without a password: mstsc's are encrypted for Windows
-/// only); every other key is kept as a setting, unknown ones included.
+/// only). A signature is left out: the entry is no longer the signed file, and the file
+/// written back from it would carry a signature that doesn't match (the dialog drops it
+/// the same way when a file is edited). Every other key is kept as a setting, unknown
+/// ones included.
 pub fn from_rdp(file: &RdpFile) -> (std::collections::BTreeMap<String, Value>, Option<Credentials>) {
     let mut settings = std::collections::BTreeMap::new();
     let mut account = Credentials::default();
@@ -35,6 +38,8 @@ pub fn from_rdp(file: &RdpFile) -> (std::collections::BTreeMap<String, Value>, O
             "domain" => account.domain = e.str_value().into(),
             // Windows-only encrypted passwords mean nothing here.
             "password 51" | "password" => {}
+            // A signature covers the file as it was, not the entry made from it.
+            "signature" | "signscope" => {}
             _ => {
                 if let Some(v) = Value::from_rdp(&v) {
                     settings.insert(key, v);
@@ -601,6 +606,30 @@ mod tests {
         let n = d.get(id).unwrap();
         assert_eq!(n.settings.get("full address"), Some(&Value::Str("attacker.example".into())));
         assert!(!n.settings.contains_key("alternate full address"));
+    }
+
+    #[test]
+    fn an_imported_signed_file_leaves_its_signature_behind() {
+        let t = temp_dir("import-signed");
+        let p = t.join("signed.rdp");
+        fs::write(&p, "full address:s:pc.example.com\r\nredirectclipboard:i:1\r\nsignscope:s:Full Address,RedirectClipboard\r\nsignature:s:AAAA\r\n").unwrap();
+        let mut d = Directory::new();
+        let root = d.root;
+        // Restricted as a file from someone else is: a signed key changes.
+        let restrict = |_: &Path, f: &RdpFile| rdpfile::trust::restrict_for_import(f, &[]);
+        let id = import_rdp(&mut d, root, &p, &restrict).unwrap();
+        let n = d.get(id).unwrap();
+        assert!(!n.settings.contains_key("signature") && !n.settings.contains_key("signscope"));
+        assert_eq!(n.settings.get("redirectclipboard"), Some(&Value::Int(0)));
+        let f = to_rdp_file(&d, id);
+        assert!(f.get("signature").is_none() && f.get("signscope").is_none());
+        assert_eq!(rdpfile::sign::check(&f), rdpfile::sign::Signature::Unsigned);
+        // An entry imported before the signature was left out doesn't write it back.
+        d.get_mut(id).unwrap().settings.insert("signature".into(), Value::Str("AAAA".into()));
+        d.get_mut(id).unwrap().settings.insert("signscope".into(), Value::Str("Full Address".into()));
+        let f = to_rdp_file(&d, id);
+        assert!(f.get("signature").is_none() && f.get("signscope").is_none());
+        assert_eq!(f.get_str("full address"), Some("pc.example.com"));
     }
 
     #[test]
