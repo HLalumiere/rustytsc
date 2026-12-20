@@ -15,7 +15,8 @@
 #   C2   multi-monitor full screen: a window per output, each showing its own monitor,
 #        seamless across the edge, the pointer mapped on both;
 #   R6   Ctrl held while clicking into the other monitor's window stays down at the
-#        server until after the click (review #25);
+#        server until after the click (docs/REVIEW-2026-12-19.md, finding 25: it was
+#        released when focus left);
 #   C5   windowed multi-monitor: one monitor, named in the title; Ctrl+Alt+PgDn/PgUp
 #        switch; Ctrl+Alt+Enter brings both back. The window is made floating at
 #        1000x625, so the pointer and the picture are checked through the stretch
@@ -88,13 +89,16 @@ done
 OURS="^($BIN/rustytsc|$BIN/rustytsc-session)( |$)"
 # Once only: the traps below can each run it (a signal, then the exit).
 stop() {
-    [ -n "${STOPPED:-}" ] && return 0; STOPPED=1; trap "" INT TERM HUP
+    # Once, and whole: a signal (a second Ctrl+C, the watchdog) can't cut it short, and
+    # the watchdog goes first, so it can't report a stop that a normal end is making.
+    trap "" INT TERM HUP
+    [ -n "${STOPPED:-}" ] && return 0; STOPPED=1
+    kill "${WATCHDOG:-}" 2> /dev/null
     smoke_kill TERM "^$BIN/rustytsc( |$)" && sleep 1
     smoke_kill TERM "^$BIN/rustytsc-session " && sleep 1
     smoke_kill KILL "$OURS"
     smoke_stop_server
     smoke_stop_sway
-    kill "${WATCHDOG:-}" 2> /dev/null
 }
 # A signal (the watchdog's TERM, a hangup), and any exit, even an early one, stop it all.
 trap 'echo "interrupted: stopping the app, the sessions, the server and sway"; stop; exit 130' INT TERM HUP
@@ -398,7 +402,7 @@ if WINS=$TWO start_session c2 "$W/c2.rdp" --debug=window --log-filter=com.freerd
 
         # R6: Ctrl held from the first output's window into the second's, then a click:
         # Ctrl stays down at the server until after the click (it was released when
-        # keyboard focus left the first window, review #25).
+        # keyboard focus left the first window: docs/REVIEW-2026-12-19.md, finding 25).
         section R6
         C_MAIN=$(field "$(win_on HEADLESS-1)" 7)
         hover 800 500; sleep 0.3

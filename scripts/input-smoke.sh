@@ -75,7 +75,11 @@ done
 # Only this run's sessions, keyboard and pointers (see smoke_kill), the server and sway.
 # Once: a signal's trap runs it, then the exit's.
 stop() {
-    [ -n "${STOPPED:-}" ] && return 0; STOPPED=1; trap "" INT TERM HUP
+    # Once, and whole: a signal (a second Ctrl+C, the watchdog) can't cut it short, and
+    # the watchdog goes first, so it can't report a stop that a normal end is making.
+    trap "" INT TERM HUP
+    [ -n "${STOPPED:-}" ] && return 0; STOPPED=1
+    kill "${WATCHDOG:-}" 2> /dev/null
     smoke_kill TERM "^$BIN/rustytsc-session " && sleep 1
     smoke_kill KILL "^$BIN/rustytsc-session "
     smoke_kill TERM "^(timeout [0-9]+ )?$W/v[kp] "
@@ -83,7 +87,6 @@ stop() {
     kb_stop; drop_pointer
     smoke_stop_server
     smoke_stop_sway
-    kill "${WATCHDOG:-}" 2> /dev/null
 }
 # Interrupted, hung up, timed out (the watchdog's TERM) or ended any other way, even by an
 # error that takes the script down early: nothing of the run is left behind.

@@ -60,12 +60,15 @@ done
 # Only this run's sessions (see smoke_kill), the server and sway. Once: a signal's trap
 # runs it, then the exit's.
 stop() {
-    [ -n "${STOPPED:-}" ] && return 0; STOPPED=1; trap "" INT TERM HUP
+    # Once, and whole: a signal (a second Ctrl+C, the watchdog) can't cut it short, and
+    # the watchdog goes first, so it can't report a stop that a normal end is making.
+    trap "" INT TERM HUP
+    [ -n "${STOPPED:-}" ] && return 0; STOPPED=1
+    kill "${WATCHDOG:-}" 2> /dev/null
     smoke_kill TERM "^$BIN/rustytsc-session " && sleep 1
     smoke_kill KILL "^$BIN/rustytsc-session "
     smoke_stop_server
     smoke_stop_sway
-    kill "${WATCHDOG:-}" 2> /dev/null
 }
 trap 'echo "interrupted: stopping the sessions, the server and sway"; stop; exit 130' INT TERM HUP
 # Any other end too (an error under set -u, an early exit): nothing outlives the run.

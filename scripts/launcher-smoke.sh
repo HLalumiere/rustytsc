@@ -9,9 +9,10 @@
 # the files the app writes and pictures. These are the live cases (tests/live/cases.toml)
 # it stands in for:
 #   U13  --manager opens the manager alone; closing it ends the app;
-#   U11  the footer's share logos, light and dark, in the dialog and the manager: each
-#        opens its share page (Mastodon asks for the server, then remembers it); and U8's
-#        project link, once, and Dark kept for the next start;
+#   U11  the footer's share logos: in the dialog each opens its share page (Mastodon
+#        asks for the server, then remembers it); in Dark and in the manager they show,
+#        and the manager's X opens its page; and U8's project link, once, and Dark kept
+#        for the next start;
 #   R15  spaces typed in a text setting stay (Window title "My Server", in Default.rdp);
 #   R16  an entry's editor's Connect leaves Default.rdp, recent and saved-files alone;
 #   U5   a computer that can't be found: the error dialog, OK ends the app;
@@ -76,13 +77,16 @@ OURS="^($BIN/rustytsc|$BIN/rustytsc-session|$FAKE)( |$)"
 # Once only: the end, a signal and the exit all call it, and a second pass would wait
 # and kill again for nothing.
 stop() {
-    [ -n "${STOPPED:-}" ] && return 0; STOPPED=1; trap "" INT TERM HUP
+    # Once, and whole: a signal (a second Ctrl+C, the watchdog) can't cut it short, and
+    # the watchdog goes first, so it can't report a stop that a normal end is making.
+    trap "" INT TERM HUP
+    [ -n "${STOPPED:-}" ] && return 0; STOPPED=1
+    kill "${WATCHDOG:-}" 2> /dev/null
     smoke_kill TERM "^$BIN/rustytsc( |$)" && sleep 1
     smoke_kill TERM "^($BIN/rustytsc-session|$FAKE) " && sleep 1
     smoke_kill KILL "$OURS"
     smoke_stop_server
     smoke_stop_sway
-    kill "${WATCHDOG:-}" 2> /dev/null
 }
 trap 'echo "interrupted: stopping the app, the sessions, the server and sway"; stop; exit 130' INT TERM HUP
 # Any other way out (set -u on an unset name, an exit of a helper) stops them too.

@@ -52,12 +52,15 @@ source "$ROOT/tests/smoke/sample-server.sh"
 # Only this run's sessions and app (see smoke_kill), the server and sway. Once: a
 # signal's trap runs it, then the exit's.
 stop() {
-    [ -n "${STOPPED:-}" ] && return 0; STOPPED=1; trap "" INT TERM HUP
+    # Once, and whole: a signal (a second Ctrl+C, the watchdog) can't cut it short, and
+    # the watchdog goes first, so it can't report a stop that a normal end is making.
+    trap "" INT TERM HUP
+    [ -n "${STOPPED:-}" ] && return 0; STOPPED=1
+    kill "${WATCHDOG:-}" 2> /dev/null
     smoke_kill TERM "^$BIN/rustytsc-session " && sleep 3
     smoke_kill TERM "^$BIN/rustytsc --new-instance --session-output=inherit /v:" && sleep 1
     smoke_stop_server
     smoke_stop_sway
-    kill "${WATCHDOG:-}" 2> /dev/null
 }
 
 # Interrupted, hung up or out of time: nothing left running (the session disconnects

@@ -55,12 +55,15 @@ done
 # Only this run's app and fake sessions (see smoke_kill), and sway. Once: a signal's trap
 # runs it, then the exit's.
 stop() {
-    [ -n "${STOPPED:-}" ] && return 0; STOPPED=1; trap "" INT TERM HUP
+    # Once, and whole: a signal (a second Ctrl+C, the watchdog) can't cut it short, and
+    # the watchdog goes first, so it can't report a stop that a normal end is making.
+    trap "" INT TERM HUP
+    [ -n "${STOPPED:-}" ] && return 0; STOPPED=1
+    kill "${WATCHDOG:-}" 2> /dev/null
     smoke_kill TERM "^$BIN/rustytsc " && sleep 1
     smoke_kill TERM "^$BIN/examples/fakesession"
     smoke_stop_sway
     [ -d "$W/data" ] && "$BIN/examples/forgetdir" "$W/data" > /dev/null
-    kill "${WATCHDOG:-}" 2>/dev/null
 }
 
 trap 'echo "interrupted: stopping the app and sway"; stop; exit 130' INT TERM HUP
