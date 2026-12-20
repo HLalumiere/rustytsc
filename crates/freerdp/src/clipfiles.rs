@@ -258,7 +258,7 @@ impl ClipFiles {
                 None
             }
             Err(e) => {
-                eprintln!("clipboard: pasting files failed: {e}");
+                eprintln!("clipboard: pasting files failed: {}", crate::devices::printable(&e.to_string()));
                 progress(Copying::Failed(e.to_string()));
                 None
             }

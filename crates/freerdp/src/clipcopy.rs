@@ -13,6 +13,7 @@
 //! This module holds what doesn't touch the channel: the file list, safe local paths,
 //! the copy loop (given a way to ask the server) and the `text/uri-list`.
 
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -42,13 +43,15 @@ pub(crate) enum Ask {
 }
 
 /// An entry from a file descriptor's fields. `None` for a name that isn't a safe
-/// relative path (empty, `.` or `..` parts, `/` or NUL in a part, a drive or root).
+/// relative path (empty, `.` or `..` parts, `/` or NUL in a part, a drive or root), or
+/// holds what Windows never allows in a file name (control characters, `<>"|?*`): those
+/// would only reach the log and the notices as escapes or markup.
 pub(crate) fn entry(name: &[u16], flags: u32, attributes: u32, size: (u32, u32), written: (u32, u32)) -> Option<Entry> {
     use crate::sys::FD_FLAGS::{FD_ATTRIBUTES, FD_FILESIZE, FD_WRITESTIME};
     let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
     let name = String::from_utf16(&name[..end]).ok()?;
     let parts: Vec<String> = name.split('\\').map(str::to_string).collect();
-    let bad = |p: &String| p.is_empty() || p == "." || p == ".." || p.contains(['/', '\0', ':']);
+    let bad = |p: &String| p.is_empty() || p == "." || p == ".." || p.contains(['/', ':', '<', '>', '"', '|', '?', '*']) || p.chars().any(|c| c < ' ');
     if parts.iter().any(bad) {
         return None;
     }
@@ -98,7 +101,7 @@ pub(crate) fn copy(entries: &[Entry], dest: &Path, mut fetch: impl FnMut(u32, As
     // Bytes of the entries not started yet, where the list gives their size.
     let mut ahead: u64 = entries.iter().filter_map(|e| e.size).fold(0, u64::saturating_add);
     room(ahead)?;
-    std::fs::create_dir_all(dest)?;
+    private_dir(dest)?;
     let mut top = Vec::new();
     let mut copied = 0u64;
     for (index, e) in entries.iter().enumerate() {
@@ -108,11 +111,11 @@ pub(crate) fn copy(entries: &[Entry], dest: &Path, mut fetch: impl FnMut(u32, As
             top.push(path.clone());
         }
         if e.dir {
-            std::fs::create_dir_all(&path)?;
+            private_dir(&path)?;
             continue;
         }
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            private_dir(parent)?;
         }
         let index = index as u32;
         let size = match e.size {
@@ -122,7 +125,7 @@ pub(crate) fn copy(entries: &[Entry], dest: &Path, mut fetch: impl FnMut(u32, As
                 u64::from_le_bytes(b.get(..8).and_then(|b| b.try_into().ok()).ok_or_else(|| failed("a size of the wrong length".into()))?)
             }
         };
-        let mut file = std::fs::File::create(&path)?;
+        let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path)?;
         let mut at = 0u64;
         while at < size {
             room((size - at).saturating_add(ahead))?;
@@ -190,7 +193,9 @@ impl Drop for Folder {
 /// its lock file locked. It is made under a hidden name and shows under its own only once
 /// locked: another session's [`clean`] never sees it unlocked.
 pub(crate) fn new_folder(root: &Path) -> std::io::Result<Folder> {
-    std::fs::create_dir_all(root)?;
+    private_dir(root)?;
+    // One made before pastes were private.
+    std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700))?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     for n in 0..1000u32 {
         let name = format!("{}-{}-{n}", now.as_secs(), now.subsec_nanos());
@@ -198,7 +203,7 @@ pub(crate) fn new_folder(root: &Path) -> std::io::Result<Folder> {
         if path.exists() {
             continue;
         }
-        match std::fs::create_dir(&making) {
+        match std::fs::DirBuilder::new().mode(0o700).create(&making) {
             Ok(()) => {
                 let owner = std::fs::File::create(making.join(OWNER)).and_then(|f| if try_lock(&f) { Ok(f) } else { Err(std::io::Error::last_os_error()) });
                 let ready = owner.and_then(|f| std::fs::rename(&making, &path).map(|()| f));
@@ -215,6 +220,12 @@ pub(crate) fn new_folder(root: &Path) -> std::io::Result<Folder> {
         }
     }
     Err(std::io::Error::other("no free folder name"))
+}
+
+/// Make `path` and what is missing above it, for us alone (0700): the pasted files are
+/// the remote computer's, and other local users mustn't read them.
+fn private_dir(path: &Path) -> std::io::Result<()> {
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(path)
 }
 
 /// Lock `f` for us alone, without waiting (`flock`: it holds while the file stays open
@@ -268,7 +279,7 @@ mod tests {
         assert_eq!((e.dir, e.size), (false, Some((1 << 32) + 5)));
         let d = entry(&utf16("dir"), FD_ATTRIBUTES, crate::sys::FILE_ATTRIBUTE_DIRECTORY, (0, 0), (0, 0)).unwrap();
         assert!(d.dir && d.size.is_none());
-        for bad in ["", "..\\x", "a\\..\\b", "a\\\\b", "C:\\x", "a/b", ".", "\\x"] {
+        for bad in ["", "..\\x", "a\\..\\b", "a\\\\b", "C:\\x", "a/b", ".", "\\x", "\x1b]0;x\x07", "<b>x</b>", "a\tb", "what?", "a|b"] {
             assert_eq!(entry(&utf16(bad), 0, 0, (0, 0), (0, 0)), None, "{bad:?}");
         }
     }
@@ -322,6 +333,9 @@ mod tests {
         assert_eq!(last, big.len() as u64 + 5);
         let t = std::fs::metadata(dest.join("note.txt")).unwrap().modified().unwrap();
         assert_eq!(t, UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+        // For us alone, whatever the umask.
+        let mode = |p: &str| std::fs::metadata(dest.join(p)).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(""), mode("dir"), mode("dir/big.bin"), mode("note.txt")), (0o700, 0o700, 0o600, 0o600));
         std::fs::remove_dir_all(&dest).unwrap();
     }
 
@@ -378,9 +392,14 @@ mod tests {
     #[test]
     fn pastes_get_folders_of_their_own_and_those_of_no_session_go() {
         let root = temp("folders");
+        // A root made before pastes were private becomes private.
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
         let a = new_folder(&root).unwrap();
         let b = new_folder(&root).unwrap();
         assert_ne!(a.path, b.path);
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&root), mode(&a.path)), (0o700, 0o700));
         // A session that is gone: its folder is there, its lock file unlocked.
         let gone = root.join("gone");
         std::fs::create_dir_all(&gone).unwrap();
