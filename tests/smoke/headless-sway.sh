@@ -11,7 +11,8 @@ export SMOKE_RUN=${SMOKE_RUN:-$$.$RANDOM}
 smoke_mine() {
     local p
     for p in $(pgrep -u "$(id -u)" -f -- "$1"); do
-        tr '\0' '\n' < "/proc/$p/environ" 2> /dev/null | grep -qxF "SMOKE_RUN=$SMOKE_RUN" && echo "$p"
+        # (2> first, so that a process gone meanwhile fails quietly: the < reports there.)
+        tr '\0' '\n' 2> /dev/null < "/proc/$p/environ" | grep -qxF "SMOKE_RUN=$SMOKE_RUN" && echo "$p"
     done
 }
 # smoke_kill SIGNAL ERE: signal this run's processes whose command line matches (status
@@ -22,16 +23,27 @@ smoke_kill() {
     [ -n "$pids" ] && kill "-$1" $pids 2> /dev/null
 }
 # smoke_watchdog SECS: past SECS, the script is sent TERM (its trap stops what it
-# started). Sets WATCHDOG; `kill $WATCHDOG` takes it away, its sleep with it.
+# started). Sets WATCHDOG; `kill $WATCHDOG` takes it away, its sleep with it. One that
+# outlived its script (killed outright, with no cleanup) signals nothing: by then the
+# script's pid may be another process's.
 smoke_watchdog() {
     local self=$$
     (
-        trap 'kill $s 2> /dev/null; exit 0' TERM
+        trap 'kill $s 2> /dev/null; exit 0' TERM HUP
         sleep "$1" &
         s=$!
         wait $s
-        echo "FAIL: over $(( $1 / 60 )) minutes, stopping"
-        kill -TERM "$self"
+        # (Read here: inside $(...), BASHPID would be that subshell's.)
+        me=$BASHPID
+        # Still the script: it carries this run's SMOKE_RUN (a script inside headless-env
+        # had it from its start), or, run bare (it set SMOKE_RUN itself, so its starting
+        # environment can't show it), it is still this watchdog's parent (a dead parent's
+        # children are adopted at once, so a reused pid never is).
+        if tr '\0' '\n' 2> /dev/null < "/proc/$self/environ" | grep -qxF "SMOKE_RUN=$SMOKE_RUN" \
+            || [ "$(sed 's/.*) //' "/proc/$me/stat" | cut -d' ' -f2)" = "$self" ]; then
+            echo "FAIL: over $(( $1 / 60 )) minutes, stopping"
+            kill -TERM "$self"
+        fi
     ) &
     WATCHDOG=$!
 }

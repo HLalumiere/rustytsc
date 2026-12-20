@@ -24,14 +24,22 @@
 # Then a new manager, files opening in tabs:
 #  11. a file's connection (no entry in the tree) in a tab, then Alpha's: closing
 #      Alpha's leaves the file's shown, and Show in Active sessions brings it back.
-# A picture of the chosen tab's ✕ and the buttons goes to /tmp/rt-tabs/toolbar.png. Clicks are at fixed points
-# of the 1600x1000 output: a change in the tree or tab bar layout needs them updated
-# (--keep leaves everything running; take a picture with grim to look). Interrupted, or
-# past 4 minutes, it stops the app and sway, and removes the throwaway directory and its
-# keyring entry. Build first: scripts/cargo.sh build -p rustytsc --bins --examples.
+# A picture of the chosen tab's ✕ and the buttons goes to /tmp/rt-tabs/toolbar.png (all
+# in SMOKE_DIR, else /tmp/rt-tabs). Clicks are at fixed points of the 1600x1000 output: a
+# change in the tree or tab bar layout needs them updated (--keep leaves everything
+# running, the headless environment with it, until Ctrl+C; take a picture with grim to
+# look). It runs itself inside tests/smoke/headless-env.sh: its own bus and throwaway
+# keyring, so the directory's key never reaches yours. Interrupted, hung up, past 4
+# minutes or ended early by an error, it stops the app and sway, and removes the
+# throwaway directory's keyring entry (with --keep, only if it doesn't get to the end).
+# Build first: scripts/cargo.sh build -p rustytsc --bins --examples.
 set -u
-KEEP=${1:-}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+if [ -z "${RT_HEADLESS_DIR:-}" ]; then
+    [ "${1:-}" = --keep ] && exec bash "$ROOT/tests/smoke/headless-env.sh" --keep bash "$0" "$@"
+    exec bash "$ROOT/tests/smoke/headless-env.sh" bash "$0" "$@"
+fi
+KEEP=${1:-}
 BIN=${CARGO_TARGET_DIR:-$HOME/.cache/rustytsc/target}/debug
 W=${SMOKE_DIR:-/tmp/rt-tabs}
 FAILED=0
@@ -44,8 +52,10 @@ for f in "$BIN/rustytsc" "$BIN/examples/fakesession" "$BIN/examples/forgetdir"; 
     [ -x "$f" ] || { echo "$f is missing: scripts/cargo.sh build -p rustytsc --bins --examples"; exit 2; }
 done
 
-# Only this run's app and fake sessions (see smoke_kill), and sway.
+# Only this run's app and fake sessions (see smoke_kill), and sway. Once: a signal's trap
+# runs it, then the exit's.
 stop() {
+    [ -n "${STOPPED:-}" ] && return 0; STOPPED=1; trap "" INT TERM HUP
     smoke_kill TERM "^$BIN/rustytsc " && sleep 1
     smoke_kill TERM "^$BIN/examples/fakesession"
     smoke_stop_sway
@@ -53,7 +63,9 @@ stop() {
     kill "${WATCHDOG:-}" 2>/dev/null
 }
 
-trap 'echo "interrupted: stopping the app and sway"; stop; exit 130' INT TERM
+trap 'echo "interrupted: stopping the app and sway"; stop; exit 130' INT TERM HUP
+# Any other end too (an error under set -u, an early exit): nothing outlives the run.
+trap stop EXIT
 smoke_watchdog 240
 
 [ -d "$W/data" ] && "$BIN/examples/forgetdir" "$W/data" > /dev/null
@@ -192,6 +204,8 @@ click "$SHOW_X" "$SHOW_Y"; sleep 1
 
 kill "$WATCHDOG" 2>/dev/null
 if [ "$KEEP" = --keep ]; then
+    # Left running on purpose: not stopped at the exit (headless-env keeps it all).
+    trap - EXIT
     echo "left running: WAYLAND_DISPLAY=$WAYLAND_DISPLAY XDG_DATA_HOME=$XDG_DATA_HOME XDG_CONFIG_HOME=$XDG_CONFIG_HOME, logs in $W"
 else
     stop

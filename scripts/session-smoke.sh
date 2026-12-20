@@ -12,19 +12,30 @@
 #   A23  --title sets the window's title exactly, --stats opens the statistics at once;
 #   B7   Ctrl+Alt+Shift+F12 opens the statistics, its figures move, and closes them;
 #   D4   --renderer=shm: the CPU drawing path draws the desktop and repaints;
-#   C1   /l lists the outputs as sway has them, with several, a scale and a rotation.
+#   C1   /l lists the outputs as sway has them, with several, a scale and a rotation;
+#   and, with SMOKE_REQUIRE_GPU set (CI, which has EGL on llvmpipe), that the sessions
+#   draw with EGL: "capability gpu: no" there fails, rather than every case quietly
+#   running on shm.
 # The server's debug log shows what reached it: the size asked for, the pointer, the
 # keys. The Sample draws a 29x64 icon at the pointer (x + 10, y) on a 0xA0 grey desktop:
 # that is what the pictures look for. Never type g, x, r, i, c or s into a session: the
 # Sample acts on them.
 #
 # Usage: scripts/session-smoke.sh [--keep]
-#   run alone, or inside tests/smoke/headless-env.sh (as CI does). Build first:
-#   scripts/cargo.sh build -p rustytsc-session. Logs and pictures in /tmp/rt-session.
-# Interrupted, or past 8 minutes, it stops the sessions, the server and sway.
+#   It runs itself inside tests/smoke/headless-env.sh (its own bus, config folders and
+#   sound server: the sessions never read your consent, settings or FreeRDP store).
+#   Build first: scripts/cargo.sh build -p rustytsc-session. Logs and pictures in
+#   /tmp/rt-session (SMOKE_DIR).
+# Interrupted, hung up, past 8 minutes or ended early by an error, it stops the sessions,
+# the server and sway (--keep leaves sway, and the headless environment, running until
+# Ctrl+C, only when it ends normally).
 set -u
-KEEP=${1:-}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+if [ -z "${RT_HEADLESS_DIR:-}" ]; then
+    [ "${1:-}" = --keep ] && exec bash "$ROOT/tests/smoke/headless-env.sh" --keep bash "$0" "$@"
+    exec bash "$ROOT/tests/smoke/headless-env.sh" bash "$0" "$@"
+fi
+KEEP=${1:-}
 BIN=${CARGO_TARGET_DIR:-$HOME/.cache/rustytsc/target}/debug
 W=${SMOKE_DIR:-/tmp/rt-session}
 FAILED=0
@@ -46,15 +57,19 @@ for tool in grim swaymsg python3 openssl; do
     command -v "$tool" > /dev/null || { echo "$tool is missing"; exit 2; }
 done
 
-# Only this run's sessions (see smoke_kill), the server and sway.
+# Only this run's sessions (see smoke_kill), the server and sway. Once: a signal's trap
+# runs it, then the exit's.
 stop() {
+    [ -n "${STOPPED:-}" ] && return 0; STOPPED=1; trap "" INT TERM HUP
     smoke_kill TERM "^$BIN/rustytsc-session " && sleep 1
     smoke_kill KILL "^$BIN/rustytsc-session "
     smoke_stop_server
     smoke_stop_sway
     kill "${WATCHDOG:-}" 2> /dev/null
 }
-trap 'echo "interrupted: stopping the sessions, the server and sway"; stop; exit 130' INT TERM
+trap 'echo "interrupted: stopping the sessions, the server and sway"; stop; exit 130' INT TERM HUP
+# Any other end too (an error under set -u, an early exit): nothing outlives the run.
+trap stop EXIT
 
 rm -rf "$W"; mkdir -p "$W"
 smoke_build_helpers || exit 2
@@ -166,6 +181,11 @@ PY
 # GPU, or shm), D4 forces shm.
 "$BIN/rustytsc-session" --capabilities < /dev/null > "$W/capabilities.txt" 2>&1
 echo "renderer: $(grep -a 'capability gpu' "$W/capabilities.txt")"
+# Where EGL is known to work (SMOKE_REQUIRE_GPU), its loss fails: else every case below
+# would pass on shm, and D4's renderer checks skip, with the GPU path broken.
+if [ -n "${SMOKE_REQUIRE_GPU:-}" ] && ! grep -aq "capability gpu: yes" "$W/capabilities.txt"; then
+    fail "no EGL where it is required (SMOKE_REQUIRE_GPU): $(grep -a 'capability gpu' "$W/capabilities.txt" || echo "no 'capability gpu' line")"
+fi
 
 # --- B4 and A13: one full-screen session with an unpinned bar -------------------------
 smoke_rdp "$W/fwb.rdp" "screen mode id:i:2" "displayconnectionbar:i:1" "pinconnectionbar:i:0" "keyboardhook:i:2"
@@ -415,6 +435,8 @@ else
 fi
 
 if [ "$KEEP" = --keep ]; then
+    # Left running on purpose: not stopped at the exit (headless-env keeps it all).
+    trap - EXIT
     echo "left running: WAYLAND_DISPLAY=$WAYLAND_DISPLAY, logs and pictures in $W"
     kill "$WATCHDOG" 2> /dev/null
 else

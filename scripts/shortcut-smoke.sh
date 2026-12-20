@@ -23,10 +23,11 @@
 #   6. a window, keyboardhook 1: the keys reach the session.
 # The remote gets Alt+Tab, the Windows key and Esc. Clicks are at fixed points of the
 # 1600x1000 output, so a change in the header or tab bar layout needs them updated
-# (--keep leaves everything running; take a picture with grim to look). Interrupted, or
-# past 5 minutes, it stops the session, the app and sway itself.
+# (--keep leaves everything running, on the test server the headless environment too,
+# until Ctrl+C; take a picture with grim to look). Interrupted, hung up, past 5 minutes
+# or ended early by an error, it stops the session, the app and sway itself.
 # Needs sway, grim (only for looking), gcc and wayland-scanner (tests/smoke/headless-sway.sh).
-# Logs in /tmp/rt-sway.
+# Logs in /tmp/rt-sway (SMOKE_DIR).
 set -u
 HOST=
 case ${1:-} in --keep | "") ;; *) HOST=$1; shift ;; esac
@@ -48,8 +49,10 @@ fail() { echo "FAIL: $*"; FAILED=1; }
 source "$ROOT/tests/smoke/headless-sway.sh"
 source "$ROOT/tests/smoke/sample-server.sh"
 
-# Only this run's sessions and app (see smoke_kill), the server and sway.
+# Only this run's sessions and app (see smoke_kill), the server and sway. Once: a
+# signal's trap runs it, then the exit's.
 stop() {
+    [ -n "${STOPPED:-}" ] && return 0; STOPPED=1; trap "" INT TERM HUP
     smoke_kill TERM "^$BIN/rustytsc-session " && sleep 3
     smoke_kill TERM "^$BIN/rustytsc --new-instance --session-output=inherit /v:" && sleep 1
     smoke_stop_server
@@ -57,8 +60,11 @@ stop() {
     kill "${WATCHDOG:-}" 2> /dev/null
 }
 
-# Interrupted or out of time: nothing left running (the session disconnects first).
-trap 'echo "interrupted: stopping the session, the app and sway"; stop; exit 130' INT TERM
+# Interrupted, hung up or out of time: nothing left running (the session disconnects
+# first).
+trap 'echo "interrupted: stopping the session, the app and sway"; stop; exit 130' INT TERM HUP
+# Any other end too (an error under set -u, an early exit): nothing outlives the run.
+trap stop EXIT
 
 rm -rf "$W"; mkdir -p "$W"
 smoke_build_helpers || exit 2
@@ -219,6 +225,8 @@ walk(json.load(sys.stdin))' "$S"
 fi
 
 if [ "$KEEP" = --keep ]; then
+    # Left running on purpose: not stopped at the exit.
+    trap - EXIT
     echo "left running: WAYLAND_DISPLAY=$WAYLAND_DISPLAY, logs in $W"
 else
     stop

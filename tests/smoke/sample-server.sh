@@ -20,10 +20,16 @@ smoke_build_server() {
         || { echo "building the test server failed (see $W/server-build.log)"; return 2; }
 }
 
-# Start it; sets SAMPLE_FP (sha256:aa:bb:…, for --cert-fingerprint) and SAMPLE_PID, and
-# writes the certificate to $W/server.crt. Its output goes to $W/server.log.
+# Start it; sets SAMPLE_FP (sha256:aa:bb:…, for --cert-fingerprint) and SAMPLE_PID
+# (timeout's, which passes a TERM on), and writes the certificate to $W/server.crt. Its
+# output goes to $W/server.log. It runs SAMPLE_LIFETIME seconds at most: by default a
+# minute over the longest watchdog (launcher- and outputs-smoke's 10 minutes), so a run
+# killed with no cleanup (KILL) doesn't keep the port; an hour when the script was given
+# --keep (its KEEP).
 smoke_start_server() {
     local server=$HOME/.cache/rustytsc/test-server/server/Sample/sfreerdp-server
+    local life=${SAMPLE_LIFETIME:-660}
+    [ "${KEEP:-}" = --keep ] && life=${SAMPLE_LIFETIME:-3600}
     smoke_build_server || return 2
     if (exec 3<>"/dev/tcp/127.0.0.1/$SAMPLE_PORT") 2> /dev/null; then
         echo "port $SAMPLE_PORT is in use (another test server?)"
@@ -34,7 +40,7 @@ smoke_start_server() {
     SAMPLE_FP=sha256:$(openssl x509 -in "$W/server.crt" -noout -fingerprint -sha256 | sed 's/.*=//' | tr 'A-F' 'a-f')
     # It loads its test icon from its own folder, and ends a connection without it. Its log
     # goes through stdio: line-buffered, so the lines come in order and at once.
-    (cd "$ROOT/vendor/FreeRDP/server/Sample" && exec stdbuf -oL -eL "$server" --port="$SAMPLE_PORT" --cert="$W/server.crt" --key="$W/server.key") \
+    (cd "$ROOT/vendor/FreeRDP/server/Sample" && exec timeout "$life" stdbuf -oL -eL "$server" --port="$SAMPLE_PORT" --cert="$W/server.crt" --key="$W/server.key") \
         > "$W/server.log" 2>&1 < /dev/null &
     SAMPLE_PID=$!
     for _ in $(seq 100); do

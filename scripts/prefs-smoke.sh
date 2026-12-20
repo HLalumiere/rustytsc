@@ -5,7 +5,8 @@
 #
 # Usage: scripts/prefs-smoke.sh [--keep]
 #
-# Runs on a private D-Bus session bus (dbus-run-session), with a headless sway
+# Runs inside tests/smoke/headless-env.sh (a private D-Bus session bus whose services get
+# the run's throwaway folders, a throwaway keyring), with a headless sway
 # (tests/smoke/headless-sway.sh), a stand-in notification area
 # (tests/smoke/fake-sni-watcher.py), a throwaway config folder, and the debug rustytsc
 # with the fake session (crates/launcher/examples/fakesession.rs). Each start is a new
@@ -21,19 +22,20 @@
 #   6. files_open = window: rustytsc FILE opens the connection in a window, no manager;
 #   7. start = dialog: plain rustytsc opens the connection dialog;
 #   8. the dialog minimized to the notification area stays there when a session ends
-#      and when the manager closes (the single rustytsc, on this script's own bus), and
+#      and when the manager closes (the single rustytsc, on the run's own bus), and
 #      its icon brings it back.
-# Pictures of the menu and the preferences go to /tmp/rt-prefs. Clicks are at fixed points
-# of the 1600x1000 output. Past 4 minutes, or interrupted, it stops everything. Build
-# first: scripts/cargo.sh build -p rustytsc --bins --examples.
-if [ -z "${RT_PRIVATE_BUS:-}" ]; then
-    # Left out: the bus itself, and desktop services it starts (the portal, gvfs) that
-    # complain once it closes under them, after the result.
-    RT_PRIVATE_BUS=1 exec dbus-run-session -- bash "$0" "$@" 2> >(grep -v "dbus-daemon\|SpiRegistry\|xdg-desktop-portal\|bus can't be made\|fusermount3: failed to access mountpoint\|Failed to open service channel\|^$" >&2)
-fi
+# Pictures of the menu and the preferences go to /tmp/rt-prefs (SMOKE_DIR). Clicks are at
+# fixed points of the 1600x1000 output. Past 4 minutes, interrupted, hung up or ended
+# early by an error, it stops everything; --keep leaves the app, the stand-in and sway
+# running (the headless environment with them, until Ctrl+C) when it ends normally.
+# Build first: scripts/cargo.sh build -p rustytsc --bins --examples.
 set -u
-KEEP=${1:-}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+if [ -z "${RT_HEADLESS_DIR:-}" ]; then
+    [ "${1:-}" = --keep ] && exec bash "$ROOT/tests/smoke/headless-env.sh" --keep bash "$0" "$@"
+    exec bash "$ROOT/tests/smoke/headless-env.sh" bash "$0" "$@"
+fi
+KEEP=${1:-}
 BIN=${CARGO_TARGET_DIR:-$HOME/.cache/rustytsc/target}/debug
 W=${SMOKE_DIR:-/tmp/rt-prefs}
 FAILED=0
@@ -52,14 +54,18 @@ stop_app() {
     smoke_kill TERM "^$BIN/rustytsc " && sleep 1
     smoke_kill TERM "^$BIN/examples/fakesession"
 }
+# Once: a signal's trap runs it, then the exit's.
 stop() {
+    [ -n "${STOPPED:-}" ] && return 0; STOPPED=1; trap "" INT TERM HUP
     stop_app
     [ -n "$WATCH" ] && kill "$WATCH" 2>/dev/null
     smoke_stop_sway
     kill "${WATCHDOG:-}" 2>/dev/null
 }
 
-trap 'echo "interrupted: stopping the app and sway"; stop; exit 130' INT TERM
+trap 'echo "interrupted: stopping the app and sway"; stop; exit 130' INT TERM HUP
+# Any other end too (an error under set -u, an early exit): nothing outlives the run.
+trap stop EXIT
 smoke_watchdog 240
 
 rm -rf "$W"; mkdir -p "$W/config/rustytsc" "$W/data"
@@ -132,7 +138,7 @@ w=$(windows)
 
 # 8. A dialog minimized to the notification area isn't tidied away (review finding #18):
 # not when a session ends, nor when the manager closes. This one is the single rustytsc
-# (no --new-instance; the bus is this script's own), so later starts hand over to it.
+# (no --new-instance; the bus is the run's own), so later starts hand over to it.
 stop_app
 printf '%b' 'start = "dialog"\nminimize_to_tray = true\nfiles_open = "window"\n' > "$W/config/rustytsc/app.toml"
 GDK_BACKEND=wayland setsid nohup "$BIN/rustytsc" --session-output=inherit --session-binary="$BIN/examples/fakesession" > "$W/app.log" 2>&1 < /dev/null &
@@ -194,8 +200,10 @@ fi
 
 kill "$WATCHDOG" 2>/dev/null
 if [ "$KEEP" = --keep ]; then
+    # Left running on purpose: not stopped at the exit. headless-env keeps its bus (which
+    # the app and the stand-in need) until Ctrl+C, so this script needn't wait.
+    trap - EXIT
     echo "left running: WAYLAND_DISPLAY=$WAYLAND_DISPLAY, logs in $W"
-    wait
 else
     stop
 fi
