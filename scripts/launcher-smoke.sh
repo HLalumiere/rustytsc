@@ -778,7 +778,146 @@ case_U7() {
     clean_log
 }
 
-for c in U13 R15 R16 U5 U4 U24 U2 U3 U1 U9 U18 U20 U7; do
+# R7: two buttons held together in a manager's tab, and a wheel notch. The tab took one
+# button at a time: the second press was lost, and with it the first's release (the
+# left button stuck down). The server's own log says what it got (tests/smoke/input.sh).
+case_R7() {
+    source "$ROOT/tests/smoke/input.sh"
+    server_debug_on || { fail "R7: the server didn't start again"; return; }
+    case_dirs R7
+    printf 'full address:s:%s\r\nusername:s:%s\r\n' "$SAMPLE_HOST" "$SAMPLE_USER" > "$W/R7/R7.rdp"
+    in_case "$BIN/rustytsc" --import="$W/R7/R7.rdp" < /dev/null > "$W/R7/import.log" 2>&1
+    grep -aq "1 connection added." "$W/R7/import.log" || { fail "R7: the import:"; cat "$W/R7/import.log"; return; }
+    start_app --manager
+    if ! wait_title '^rustytsc - Connection Manager$' 15; then fail "R7: no manager"; return; fi
+    sleep 1
+    click 100 114 2
+    if ! wait_line "session 1: asks for credentials (an account)" 30; then fail "R7: the session doesn't ask"; return; fi
+    sleep 0.5; type_text pw; key 28
+    wait_line "session 1: connected" 30 || { fail "R7: the session didn't connect"; return; }
+    sleep 2
+    local m
+    m=$(server_mark)
+    # Left down, right down and up, left up; middle down, left down, middle up, left up;
+    # a notch of the wheel; all at one place in the tab.
+    timeout 30 "$W/vp" 1600 1000 @800,500 s300 d272 s150 d273 s150 u273 s150 u272 s300 \
+        d274 s150 d272 s150 u274 s150 u272 s300 v1 s500
+    sevents "$m" mouse ext > "$W/R7/got"
+    python3 - "$W/R7/got" <<'PY' > "$W/R7/out"
+import sys
+ev = [l.split() for l in open(sys.argv[1]).read().splitlines()]
+buttons = [e for e in ev if e[0] == "mouse" and e[1] not in ("0388", "0288") and not (int(e[1], 16) & 0x0200)]
+want = ["9000", "A000", "2000", "1000", "C000", "9000", "4000", "1000"]
+at = {tuple(e[2:]) for e in buttons}
+print("buttons", "PASS" if [e[1] for e in buttons] == want and len(at) == 1 else "FAIL", " ".join(e[1] for e in buttons), "at", " ".join(",".join(a) for a in sorted(at)))
+wheel = [e for e in ev if e[0] == "mouse" and int(e[1], 16) & 0x0200]
+print("wheel", "PASS" if [e[1] for e in wheel] == ["0388"] else "FAIL", " ".join(e[1] for e in wheel) or "none")
+PY
+    grep -q "^buttons PASS" "$W/R7/out" && pass "R7: two buttons held together in a tab both reach the server, each released, at one place ($(grep "^buttons" "$W/R7/out" | cut -d' ' -f3-))" \
+        || fail "R7: the buttons in the tab: $(grep "^buttons" "$W/R7/out" | cut -d' ' -f2-) (want 9000 A000 2000 1000 C000 9000 4000 1000 at one place)"
+    grep -q "^wheel PASS" "$W/R7/out" && pass "R7: one notch of the wheel in a tab is one notch at the server (0388)" \
+        || fail "R7: the wheel in the tab: $(grep "^wheel" "$W/R7/out" | cut -d' ' -f2-) (want 0388 once)"
+    local held
+    held=$(sheld "$m") && pass "R7: no button left down in the tab" || fail "R7: still down at the server: $held"
+    swaymsg '[title="^rustytsc - Connection Manager$"] kill' > /dev/null
+    if wait_line "manager: closing with 1 tab(s) open asks first" 5; then
+        sleep 0.5; alt 32
+        wait_line "session 1: exited" 15
+    fi
+    ends 15
+    never "error shown:"
+    clean_log
+}
+
+# U10: the manager in the dialog's place; U10 dragged onto the group Lab, then connected
+# with Lab's settings (its account: Lab's user name, which U10 hasn't, reaches the server
+# as the automatic sign-in's); the Active sessions row's Disconnect; closing the manager
+# brings the dialog back. Not here: the note the move shows, the size row's "inherited"
+# tooltip and the search (none is logged), and 1280 x 720 (a window's desktop takes the
+# window's size under sway).
+case_U10() {
+    source "$ROOT/tests/smoke/input.sh"
+    server_debug_on || { fail "U10: the server didn't start again"; return; }
+    case_dirs U10
+    # Lab (an empty folder: a group) above U10, which has no account of its own; windowed,
+    # so the manager stays beside it.
+    mkdir -p "$W/U10/Lab"
+    printf 'full address:s:%s\r\nscreen mode id:i:1\r\n' "$SAMPLE_HOST" > "$W/U10/U10.rdp"
+    in_case "$BIN/rustytsc" --import="$W/U10/Lab" --import="$W/U10/U10.rdp" < /dev/null > "$W/U10/import.log" 2>&1
+    in_case "$BIN/rustytsc" --list < /dev/null > "$W/U10/list1" 2>&1
+    printf 'Lab/\nU10  (%s)\n' "$SAMPLE_HOST" > "$W/U10/want1"
+    diff -q "$W/U10/want1" "$W/U10/list1" > /dev/null || { fail "U10: the directory to start with: $(tr '\n' ';' < "$W/U10/list1")"; return; }
+    start_app
+    if ! wait_title '^rustytsc - Remote Desktop Connection$' 15; then fail "U10: no dialog"; return; fi
+    sleep 1
+    [ "$(app_windows | cut -d'|' -f5-)" = "rustytsc - Remote Desktop Connection" ] && pass "U10: the dialog opens, not the manager" \
+        || fail "U10: windows: $(titles | tr '\n' ';')"
+    alt 23                              # Connect_ions…
+    if wait_title '^rustytsc - Connection Manager$' 10 && wait_gone '^rustytsc - Remote Desktop Connection$' 5; then
+        pass "U10: Connections… puts the manager in the dialog's place"
+    else
+        fail "U10: after Connections…: $(titles | tr '\n' ';')"; return
+    fi
+    sleep 1
+    # Lab's account: its editor (the selected row's Edit) opens on the user name.
+    click 100 114
+    local m sm
+    m=$(bus_path lock) || { fail "U10: the manager's actions aren't on the bus"; return; }
+    act "$m" edit
+    wait_title '^rustytsc - Lab$' 10 || { fail "U10: Lab's editor didn't open"; return; }
+    sleep 1
+    type_text lab-user; sleep 0.3
+    alt 31                              # _Save
+    wait_gone '^rustytsc - Lab$' 10 || { fail "U10: Lab's editor didn't close on Save"; return; }
+    sleep 1
+    # U10 (the second row) dragged up onto Lab (the first): past GTK's threshold first.
+    timeout 30 "$W/vp" 1600 1000 @100,152 s300 d272 s150 ~100,140,4,30 s400 ~100,116,8,30 s400 u272 s1000
+    picture 1-dropped
+    in_case "$BIN/rustytsc" --list < /dev/null > "$W/U10/list2" 2>&1
+    printf 'Lab/\n  U10  (%s)\n' "$SAMPLE_HOST" > "$W/U10/want2"
+    diff -q "$W/U10/want2" "$W/U10/list2" > /dev/null && pass "U10: dragged onto Lab, U10 is in Lab (--list)" \
+        || { fail "U10: after the drag: $(tr '\n' ';' < "$W/U10/list2")"; return; }
+    # Connected (the move selected it), it has Lab's account: the server is asked to sign
+    # in lab-user, a name only Lab has.
+    sm=$(server_mark)
+    act "$m" connect-window
+    wait_line "session 1: asks for credentials (an account)" 30 || { fail "U10: the session doesn't ask"; return; }
+    sleep 0.5; type_text pw; key 28
+    wait_line "session 1: connected" 30 || { fail "U10: the session didn't connect"; return; }
+    sleep 1.5
+    tail -n +"$(( sm + 1 ))" "$W/server.log" | grep -aqF ' and wants to login automatically as \lab-user' \
+        && pass "U10: it takes Lab's settings (the server is asked to sign in lab-user)" \
+        || fail "U10: not Lab's account at the server: $(tail -n +"$(( sm + 1 ))" "$W/server.log" | grep -a "login automatically" | sed 's/.*\]: //' || echo none)"
+    # Active sessions lists it (its Disconnect), and the tree marks it (a green dot).
+    ppm 2-connected; picture 2-connected
+    # Its Disconnect where the list's row is: unlike the pane's background, right of the
+    # heading under it.
+    check "U10: Active sessions lists it" $PIX "$W/U10/2-connected.ppm" far 640 100 760 128 $($PIX "$W/U10/2-connected.ppm" at 600 180) 6 500
+    check "U10: the tree marks U10 connected" $PIX "$W/U10/2-connected.ppm" near 298 151 304 157 143 240 164 12 0.9
+    click 698 114                       # its Disconnect
+    if wait_line "session 1: exited" 15; then
+        # The app ends it with SIGTERM (Launcher::disconnect), and says nothing of it.
+        grep -aqE "^session 1: exited \((status 0|signal 15)\)$" "$LOG" && pass "U10: Disconnect ends it ($(grep -a "^session 1: exited" "$LOG"))" \
+            || fail "U10: $(grep -a "session 1: exited" "$LOG")"
+    else
+        fail "U10: Disconnect didn't end it"
+    fi
+    sleep 1
+    ppm 3-disconnected; picture 3-disconnected
+    # The manager alone again, full width: no row there, the background as right of "In Lab".
+    check "U10: and empties the list" $PIX "$W/U10/3-disconnected.ppm" near 640 100 760 128 $($PIX "$W/U10/3-disconnected.ppm" at 1500 110) 4 0.98
+    check "U10: U10 isn't marked any more" bash -c "$PIX '$W/U10/3-disconnected.ppm' near 298 151 304 157 143 240 164 12 0.9; [ \$? = 1 ]"
+    swaymsg '[title="^rustytsc - Connection Manager$"] kill' > /dev/null
+    wait_title '^rustytsc - Remote Desktop Connection$' 10 && wait_gone '^rustytsc - Connection Manager$' 5 \
+        && pass "U10: closing the manager brings the dialog back" || fail "U10: after closing the manager: $(titles | tr '\n' ';')"
+    swaymsg '[title="^rustytsc - Remote Desktop Connection$"] kill' > /dev/null
+    ends 15
+    never "error shown:"
+    clean_log
+}
+
+
+for c in U13 R15 R16 U5 U4 U24 U2 U3 U1 U9 U18 U20 R7 U10 U7; do
     run $c || continue
     echo "--- $c"
     APP= LOG=/dev/null
