@@ -885,7 +885,7 @@ case_U10() {
     sleep 0.5; type_text pw; key 28
     wait_line "session 1: connected" 30 || { fail "U10: the session didn't connect"; return; }
     sleep 1.5
-    tail -n +"$(( sm + 1 ))" "$W/server.log" | grep -aqF ' and wants to login automatically as \lab-user' \
+    tail -n +"$(( sm + 1 ))" "$W/server.log" | grep -aq ' and wants to login automatically as \\lab-user$' \
         && pass "U10: it takes Lab's settings (the server is asked to sign in lab-user)" \
         || fail "U10: not Lab's account at the server: $(tail -n +"$(( sm + 1 ))" "$W/server.log" | grep -a "login automatically" | sed 's/.*\]: //' || echo none)"
     # Active sessions lists it (its Disconnect), and the tree marks it (a green dot).
