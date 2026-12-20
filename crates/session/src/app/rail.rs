@@ -61,6 +61,8 @@ pub(crate) struct Remote {
     drawn_size: Option<(u32, u32)>,
     /// Its icons from the server: small, then big.
     icons: [Option<freerdp::RailIcon>; 2],
+    /// Windows cloaked it: hidden, whatever its show state.
+    cloaked: bool,
 }
 
 impl Remote {
@@ -86,11 +88,11 @@ impl Remote {
         }
     }
 
-    /// Whether it should be on screen: shown, of some size, not a child control.
-    /// (A minimized toplevel stays: its Wayland window is minimized, keeping its
-    /// taskbar entry.)
+    /// Whether it should be on screen: shown, not cloaked, of some size, not a child
+    /// control. (A minimized toplevel stays: its Wayland window is minimized, keeping
+    /// its taskbar entry.)
     fn visible(&self, screen: (u32, u32)) -> bool {
-        self.show != SW_HIDE && (self.show != SW_MINIMIZE || !self.is_popup()) && self.size.0 > 0 && self.size.1 > 0 && self.style & WS_CHILD == 0 && !self.is_overlay(screen)
+        self.show != SW_HIDE && !self.cloaked && (self.show != SW_MINIMIZE || !self.is_popup()) && self.size.0 > 0 && self.size.1 > 0 && self.style & WS_CHILD == 0 && !self.is_overlay(screen)
     }
 
     /// A see-through layer as wide or as tall as a whole screen (`screen`: the smallest
@@ -682,6 +684,17 @@ impl App {
                 }
             }
             RailEvent::MoveSize { id, start: true, kind, x, y } => self.rail_local_move(id, kind, (x, y)),
+            RailEvent::Cloak { id, cloaked } => {
+                if crate::flags::debug("rail") {
+                    rail_log!("window {id} {}", if cloaked { "cloaked" } else { "uncloaked" });
+                }
+                // It may come before the window does.
+                let r = rail.windows.entry(id).or_default();
+                if r.cloaked != cloaked {
+                    r.cloaked = cloaked;
+                    self.rail_sync(id, qh);
+                }
+            }
             RailEvent::Icon { id, big, icon } => {
                 if crate::flags::debug("rail") {
                     rail_log!("window {id}: {} icon {icon:?}", if big { "big" } else { "small" });
@@ -1729,6 +1742,17 @@ mod tests {
         assert_eq!(to_local((1, 1), 2.0), (1, 1));
         assert_eq!(to_local((100, 101), 1.5), (67, 67));
         assert_eq!(offset_to_local((-10, 76), 2.0), (-5, 38));
+    }
+
+    #[test]
+    fn cloaked_windows_are_hidden() {
+        let mut r = Remote { show: 5, size: (800, 600), style: WS_CAPTION, ..Default::default() };
+        assert!(r.visible((1920, 1080)));
+        r.cloaked = true;
+        assert!(!r.visible((1920, 1080)));
+        r.cloaked = false;
+        r.show = SW_MINIMIZE;
+        assert!(r.visible((1920, 1080)), "a minimized toplevel stays");
     }
 
     #[test]
