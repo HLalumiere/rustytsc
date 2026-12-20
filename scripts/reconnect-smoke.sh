@@ -146,6 +146,11 @@ log_wait() {
 }
 # This run's session processes (not timeout's), their pids.
 session_pids() { smoke_mine "^$BIN/rustytsc-session " | tr '\n' ' ' | sed 's/ $//'; }
+# same_process WHAT: one session process after sign-in (PIDS), and it is the one there now.
+same_process() {
+    local now; now=$(session_pids)
+    [[ "$PIDS" =~ ^[0-9]+$ ]] && [ "$now" = "$PIDS" ] && pass "$1 (pid $PIDS)" || fail "$1 (pid '$PIDS' after sign-in, '$now' now)"
+}
 centre() {
     swaymsg -t get_tree | python3 -c '
 import json, sys
@@ -300,6 +305,7 @@ for _ in $(seq 50); do centre > /dev/null && break; sleep 0.2; done
 srv_wait "^rt-server: connection [0-9]+: activated$" 10 || { fail "A24: the server didn't activate the session"; stop; exit 1; }
 C1=$(srv | grep -aoE "^rt-server: connection [0-9]+: activated$" | head -1 | grep -oE "[0-9]+")
 PIDS=$(session_pids)
+[[ "$PIDS" =~ ^[0-9]+$ ]] || fail "A24: one session process after sign-in (found '$PIDS')"
 echo "--- before the break: connection $C1, session pid $PIDS"
 LMARK=$(mark "$LOG")
 sound_plays "$C1" "A24 before"
@@ -338,7 +344,7 @@ else
     fail "A24: no new connection at the server"
 fi
 expect "A24: the old connection $C1 ended" grep -aqE "^rt-server: connection $C1: ended " "$W/rt-server.log"
-expect "A24: the same session process all along (pid $PIDS)" test "$(session_pids)" = "$PIDS"
+same_process "A24: the same session process all along"
 
 # --- After the reconnect: all of it again, on the new connection ---------------------------
 if [ -n "$C2" ]; then
@@ -362,7 +368,7 @@ fi
 FROM=$(grep -anE "^rt-server: connection $C1: from " "$W/rt-server.log" | head -1 | cut -d: -f1)
 FROM=$(( ${FROM:-1} - 1 ))
 counted "A24: one reconnect: two connections at the server in all" 2 "$(srv | grep -acE '^rt-server: connection [0-9]+: from ')"
-counted "A24: still one session process" "$PIDS" "$(session_pids)"
+same_process "A24: still one session process"
 swaymsg "[app_id=\"$APP_ID\"] kill" > /dev/null 2>&1
 for _ in $(seq 50); do kill -0 "$SPID" 2> /dev/null || break; sleep 0.2; done
 if kill -0 "$SPID" 2> /dev/null; then
