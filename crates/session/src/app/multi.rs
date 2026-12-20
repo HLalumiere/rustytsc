@@ -351,14 +351,16 @@ impl App {
         }
         let Some(t) = win.gl.as_mut() else { return };
         let damage = std::mem::take(&mut win.damage);
-        if damage.is_empty() && t.output_size() == out {
-            return;
-        }
         let full = Rect { x: 0, y: 0, width: desk.width as i32, height: desk.height as i32 };
         drop(desk);
+        // Only what changed on its own monitor redraws it.
+        let view = win.view.unwrap_or(full);
+        if !crate::desktop::touches(&damage, view) && t.output_size() == out {
+            return;
+        }
         let surface = win.window.wl_surface();
         surface.frame(qh, surface.clone());
-        match g.draw(t, win.view.unwrap_or(full), out) {
+        match g.draw(t, view, out) {
             Ok(()) => win.frame_pending = true,
             Err(e) => eprintln!("monitor window: {e}"),
         }

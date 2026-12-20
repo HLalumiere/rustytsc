@@ -96,6 +96,11 @@ pub fn add_damage(list: &mut Vec<Rect>, r: Rect) {
     }
 }
 
+/// Whether any rectangle of `damage` reaches into `view`.
+pub fn touches(damage: &[Rect], view: Rect) -> bool {
+    damage.iter().any(|r| r.x < view.x + view.width && view.x < r.x + r.width && r.y < view.y + view.height && view.y < r.y + r.height)
+}
+
 /// Smallest rect containing both.
 fn union(a: Rect, b: Rect) -> Rect {
     let x = a.x.min(b.x);
@@ -142,6 +147,16 @@ mod tests {
             }
         }
         v
+    }
+
+    #[test]
+    fn damage_touches_a_view_only_by_overlapping_it() {
+        let view = rect(1920, 0, 1920, 1080);
+        assert!(touches(&[rect(0, 0, 10, 10), rect(3000, 500, 4, 4)], view));
+        // Next to it, on either side, or nothing at all.
+        assert!(!touches(&[rect(0, 0, 1920, 1080), rect(1920, 1080, 100, 100)], view));
+        assert!(!touches(&[], view));
+        assert!(touches(&[rect(1919, 1079, 2, 2)], view));
     }
 
     #[test]

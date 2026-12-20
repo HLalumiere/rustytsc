@@ -626,12 +626,16 @@ impl App {
         }
         let shown = self.win.as_ref().map_or(0, |w| w.presented);
         self.present_main(qh);
-        if self.win.as_ref().map_or(0, |w| w.presented) != shown {
+        let swapped = self.win.as_ref().map_or(0, |w| w.presented) != shown;
+        if swapped {
             self.picture.committed();
-            // Frames that reached the screen with this swap are acknowledged now.
-            if !self.pending_acks.is_empty() {
-                self.flush_acks();
-            }
+        }
+        // Frames that reached the screen with this swap are acknowledged now; so are
+        // frames that changed nothing it shows (another monitor's part), with no swap
+        // to wait for.
+        let idle = self.win.as_ref().is_some_and(|w| w.configured && !w.frame_pending && w.gl.is_some());
+        if (swapped || idle) && !self.pending_acks.is_empty() {
+            self.flush_acks();
         }
         for i in 0..self.extras.len() {
             self.present_extra(i, qh);
@@ -837,8 +841,9 @@ impl App {
                 }
             }
             if let Some(t) = win.gl.as_mut() {
-                // A new window size needs a new frame even if the desktop didn't change.
-                if damage.is_empty() && t.output_size() == out {
+                // A new window size needs a new frame even if the desktop didn't change;
+                // changes outside the part it shows (another monitor's) need none.
+                if !crate::desktop::touches(&damage, win.view.unwrap_or(full)) && t.output_size() == out {
                     return;
                 }
                 let surface = win.window.wl_surface();
