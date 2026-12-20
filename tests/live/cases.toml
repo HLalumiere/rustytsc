@@ -146,6 +146,9 @@ answers = [["Connect anyway?", "y"], ["Username for the remote computer", "rusty
 
 # --- A. Connection and sign-in -------------------------------------------------------
 
+# In part unattended: scripts/gfx-smoke.sh on our own test server's graphics pipeline
+# (--gfx): EGL and the GPU pipeline, the title, no bar, the server's desktop 1:1, every
+# pixel. Windows' own pipeline stays live.
 [[case]]
 id = "A1"
 area = "connection"
@@ -528,6 +531,10 @@ require_log = ["monitors changed:"]
 
 # --- D. Graphics and video -----------------------------------------------------------
 
+# In part unattended: scripts/gfx-smoke.sh: a picture drawn in steps (fills,
+# uncompressed and planar pixels, a partial update, a scroll, the cache), compared with
+# the server's own after each. Real menus, tooltips, dragged windows and Windows' codecs
+# stay live.
 [[case]]
 id = "D1"
 area = "graphics"
@@ -550,6 +557,9 @@ expect = [
 ]
 forbid_log = ["decoding in software"]
 
+# In part unattended: scripts/gfx-smoke.sh: AVC420 key and P frames from rt-server
+# (libx264) in the right colours, "Decode: H.264 software (libavcodec)" in the
+# statistics, no decoding error. A real video, AVC444 and GPU decoding stay live.
 [[case]]
 id = "D3"
 area = "graphics"
@@ -585,6 +595,10 @@ expect = [
     { see = "At most 15% of one core (11.5% on the development machine).", do = ["Play the video full screen on the remote.", "Click Sample CPU in the panel (or Enter here): it samples 15 s."] },
 ]
 
+# In part unattended: scripts/gfx-smoke.sh: 30 frames a second for 22 s, all
+# acknowledged, at most 3 in flight, the session's queues at 0; the window hidden 5 s in
+# sway's scratchpad and back, no backlog, the last frame shown. A real video during a
+# real minimize stays live.
 [[case]]
 id = "D6"
 area = "graphics"
@@ -983,6 +997,9 @@ expect = [
 ]
 exit = "any"
 
+# In part unattended: scripts/gfx-smoke.sh: ldd shows the system's libfreerdp3, and A1's
+# and D1's checks pass with that build (RUSTYTSC_SYSTEM_TARGET_DIR, else
+# CARGO_TARGET_DIR's folder with -system). Not on CI (it needs a second client build).
 [[case]]
 id = "H4"
 area = "files"
@@ -1948,6 +1965,12 @@ title = "Classic drawing, without the graphics pipeline"
 cases = ["D9"]
 args = ["/w:1600", "/h:900", "--set=rustytsc graphics pipeline:i:0"]
 
+# In part unattended: on our own test server, scripts/classic-smoke.sh draws with planar
+# bitmaps (32 bpp) and interleaved ones (24 and 16 bpp) with the graphics pipeline off,
+# and checks the picture 1:1, every pixel, at the start and after each resize (smaller,
+# larger, an odd height, the whole output), and the log; a planar bitmap past the
+# desktop is refused and the session reconnects. Windows' own drawing (glyphs, orders,
+# caches: the Start menu, Notepad, scrolling, dragging) stays live.
 [[case]]
 id = "D9"
 area = "graphics"
@@ -2072,7 +2095,8 @@ require_log = ["2 connections added.", "session 1: connected", "session 2: conne
 
 # The app's own preferences (the PLAN's manager design): the directory's password and
 # lock live here; start mode, files in a tab and the notification area are smoke-tested
-# (scripts/prefs-smoke.sh).
+# (scripts/prefs-smoke.sh; in the Flatpak, the icon by its unique bus name:
+# scripts/flatpak-smoke.sh in CI's flatpak job, R13).
 # In part unattended: the directory's password set, locked, unlocked with it (not the
 # keyring) and removed: scripts/launcher-smoke.sh.
 [[case]]

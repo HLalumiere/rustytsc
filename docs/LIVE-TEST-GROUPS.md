@@ -29,7 +29,7 @@ The whole live test in run order: 81 groups, one connection each. Each group lis
 - Setup: a 1600×900 window, `--allow=clipboard,drives,microphone`; the file also asks for a printer and the drives `*;C:\;/tmp;/no/such/folder`, and has odd lines.
 - About 40 minutes (G5 plays 10 minutes of music).
 - Automatic: H5 (fails if UDP 3389 doesn't get through), I2.
-- Without anyone, in part: scripts/input-smoke.sh: E1's scancodes, E2's Num and Caps Lock, E3's buttons and wheels, E6's deltas, G6 up to the device opening; scripts/outputs-smoke.sh: B9 at 125 % in full screen; scripts/rt-server-smoke.sh: A14's three ends; scripts/session-smoke.sh: B7's statistics; on our own test server: scripts/clip-smoke.sh: F1, F2, F4, F5 and F6 (text, 1 MB and the 64 MiB limit, pictures as DIB, DIBV5 and PNG, HTML and RTF, files through FUSE and copied without it); scripts/sound-smoke.sh: G1's backend, player, buffer and the server's Close, G5's 90 s against a drifting server clock; scripts/display-smoke.sh: B2's resizes, E7's mouse cursor channel and shapes, D7's hidden pointer; scripts/devices-smoke.sh: I1's and I2's drives (the home folder, /tmp as _tmp and the removable media announced; a file written onto the home drive, one read from _tmp).
+- Without anyone, in part: scripts/input-smoke.sh: E1's scancodes, E2's Num and Caps Lock, E3's buttons and wheels, E6's deltas, G6 up to the device opening; scripts/outputs-smoke.sh: B9 at 125 % in full screen; scripts/rt-server-smoke.sh: A14's three ends; scripts/session-smoke.sh: B7's statistics; on our own test server: scripts/clip-smoke.sh: F1, F2, F4, F5 and F6 (text, 1 MB and the 64 MiB limit, pictures as DIB, DIBV5 and PNG, HTML and RTF, files through FUSE and copied without it); scripts/sound-smoke.sh: G1's backend, player, buffer and the server's Close, G5's 90 s against a drifting server clock; scripts/display-smoke.sh: B2's resizes, E7's mouse cursor channel and shapes, D7's hidden pointer; scripts/devices-smoke.sh: I1's and I2's drives (the home folder, /tmp as _tmp and the removable media announced; a file written onto the home drive, one read from _tmp); scripts/gfx-smoke.sh, on our own test server: A1's EGL and GPU pipeline, the title and no bar, D1's drawing in steps compared pixel for pixel, D6's frames acknowledged with the window hidden 5 s and back.
 - Needs you, in order:
   1. **A1** Basic connection
   2. **B2** Dynamic resolution follows the window
@@ -147,7 +147,7 @@ The whole live test in run order: 81 groups, one connection each. Each group lis
 
 ## 18. `software-decoding`: software H.264, a 400 ms audio buffer, a printer
 - Setup: `--decoder=software`, `--audio-latency=400`, a printer with `--allow=printers`, `--stats`.
-- Without anyone, in part: scripts/sound-smoke.sh: G3's 400 ms buffer coming down.
+- Without anyone, in part: scripts/sound-smoke.sh: G3's 400 ms buffer coming down; scripts/gfx-smoke.sh: D3's AVC420 frames in the right colours, the statistics saying "Decode: H.264 software (libavcodec)".
 - Needs you, in order:
   1. **D3** Software H.264 decoding
   2. **J1** Print to a local printer
@@ -182,6 +182,7 @@ The whole live test in run order: 81 groups, one connection each. Each group lis
 
 ## 24. `system-freerdp`: built against the system's FreeRDP
 - Automatic. Needs the system build.
+- Without anyone, in part: scripts/gfx-smoke.sh (not on CI): H4's ldd and A1's and D1's checks with the system build, on our own test server.
 
 ## 25. `signed-file`: a signed file
 - On the test server: no remote computer or account needed.
@@ -394,6 +395,7 @@ The whole live test in run order: 81 groups, one connection each. Each group lis
 
 ## 64. `classic-drawing`: classic drawing, without the graphics pipeline
 - Setup: a 1600×900 window, `--set=rustytsc graphics pipeline:i:0`.
+- Without anyone, in part: scripts/classic-smoke.sh, on our own test server: D9's planar and interleaved drawing, every pixel, through four resizes; a planar bitmap past the desktop refused.
 - Needs you, in order:
   1. **D9** Classic drawing, without the graphics pipeline
 
@@ -428,7 +430,7 @@ The whole live test in run order: 81 groups, one connection each. Each group lis
 ## 70. `preferences`: the app's preferences, the directory's password and lock
 - On the test server: no remote computer or account needed.
 - Setup: `rustytsc --manager`, the file imported.
-- Without anyone, in part: scripts/launcher-smoke.sh: U24's password, lock and unlock; scripts/prefs-smoke.sh: start mode, files in a tab and the notification area.
+- Without anyone, in part: scripts/launcher-smoke.sh: U24's password, lock and unlock; scripts/prefs-smoke.sh: start mode, files in a tab and the notification area; scripts/flatpak-smoke.sh (CI's flatpak job): the Flatpak's notification-area icon registered by its unique name (R13).
 - Needs you, in order:
   1. **U24** The app's preferences: the directory's password and lock
 
