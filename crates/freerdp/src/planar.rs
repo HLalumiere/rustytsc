@@ -14,6 +14,8 @@ use crate::sys;
 
 /// Growth step, so slightly larger pictures don't each reallocate.
 const STEP: u32 = 64;
+/// Largest picture side (the graphics pipeline's largest surface side).
+const MAX_SIDE: u32 = 8192;
 
 /// The size a planar decoder was last given by us.
 #[derive(Default)]
@@ -42,12 +44,12 @@ impl Fit {
     }
 
     /// Make `planar` able to decode a `width`×`height` picture at (0, 0). False if it
-    /// can't (no memory, or a size past any desktop).
+    /// can't (no memory, or a side past [`MAX_SIDE`]).
     ///
     /// # Safety
     /// As for [`Fit::shrink`].
     pub(crate) unsafe fn fit(&mut self, planar: *mut sys::BITMAP_PLANAR_CONTEXT, width: u32, height: u32) -> bool {
-        if planar.is_null() {
+        if planar.is_null() || width > MAX_SIDE || height > MAX_SIDE {
             return false;
         }
         let known = self.planar == planar as usize;
@@ -119,7 +121,8 @@ pub(crate) unsafe fn hook_bitmaps(ctx: *mut sys::rdpContext) {
 }
 
 /// A classic bitmap: size the planar decoder for it if planar is what GDI will use
-/// (compressed 32-bit, not RemoteFX or NSCodec), then decode it with GDI.
+/// (compressed 32-bit, not RemoteFX or NSCodec), then decode it with GDI. One larger
+/// than the desktop is refused, as FreeRDP's desktop-sized decoder did.
 unsafe extern "C" fn decompress(
     ctx: *mut sys::rdpContext,
     bitmap: *mut sys::rdpBitmap,
@@ -132,9 +135,15 @@ unsafe extern "C" fn decompress(
     codec_id: u32,
 ) -> sys::BOOL {
     guard(0, || {
+        use sys::FreeRDP_Settings_Keys_UInt32 as U;
         use sys::RDP_CODEC_ID as Id;
         let other = [Id::RDP_CODEC_ID_REMOTEFX, Id::RDP_CODEC_ID_IMAGE_REMOTEFX, Id::RDP_CODEC_ID_NSCODEC];
         if compressed != 0 && bpp == 32 && !other.contains(&codec_id) && !ctx.is_null() && !(*ctx).codecs.is_null() {
+            let s = (*ctx).settings;
+            let desktop = (sys::freerdp_settings_get_uint32(s, U::FreeRDP_DesktopWidth), sys::freerdp_settings_get_uint32(s, U::FreeRDP_DesktopHeight));
+            if !within(width, height, desktop) {
+                return 0;
+            }
             let mut fit = state(ctx).planar.lock().unwrap_or_else(PoisonError::into_inner);
             if !fit.fit((*(*ctx).codecs).planar, width, height) {
                 return 0;
@@ -147,9 +156,25 @@ unsafe extern "C" fn decompress(
     })
 }
 
+/// True if a `width`×`height` picture fits a decoder FreeRDP sized to `desktop` (which
+/// it rounds up to 4).
+fn within(width: u32, height: u32, desktop: (u32, u32)) -> bool {
+    let round = |v: u32| v.checked_next_multiple_of(4).unwrap_or(u32::MAX);
+    width <= round(desktop.0) && height <= round(desktop.1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pictures_past_the_desktop_are_refused() {
+        assert!(within(64, 64, (1366, 768)));
+        assert!(within(1368, 768, (1366, 768)));
+        assert!(!within(1369, 64, (1366, 768)));
+        assert!(!within(64, 769, (1366, 768)));
+        assert!(!within(16384, 16384, (2560, 1440)));
+    }
 
     /// A real decoder: grows by steps, never shrinks on smaller pictures, refuses sizes
     /// past u32, and takes over a decoder it didn't size.
@@ -166,6 +191,9 @@ mod tests {
             assert!(f.fit(p, 65, 20));
             assert_eq!((f.width, f.height), (128, 128));
             assert!(!f.fit(p, u32::MAX, 1));
+            assert!(!f.fit(p, MAX_SIDE + 1, 1));
+            assert!(!f.fit(p, 1, 30000));
+            assert_eq!((f.width, f.height), (128, 128));
             f.shrink(p);
             assert_eq!((f.width, f.height), (0, 0));
             let mut g = Fit { planar: 1, width: 4096, height: 4096 };
