@@ -266,16 +266,16 @@ fn same_name<'a>(dir: &'a Directory, parent: NodeId, name: &str) -> Option<&'a c
     dir.children(parent).into_iter().find(|c| c.name.eq_ignore_ascii_case(name))
 }
 
-/// The entries of `other` (paths inside it) whose name is already taken where merging
-/// it into `parent` puts them. Groups of the same name merge, so only their contents can
-/// clash.
+/// The connections of `other` (paths inside it) whose name a connection already has
+/// where merging it into `parent` puts them. Groups of the same name merge, so only
+/// their contents can clash; a group and a connection of the same name both stay.
 pub fn conflicts(dir: &Directory, parent: NodeId, other: &Directory) -> Vec<String> {
     fn walk(dir: &Directory, at: NodeId, other: &Directory, from: NodeId, out: &mut Vec<String>) {
         for c in other.children(from) {
             match same_name(dir, at, &c.name) {
                 Some(e) if e.kind == Kind::Group && c.kind == Kind::Group => walk(dir, e.id, other, c.id, out),
-                Some(_) => out.push(other.path(c.id)),
-                None => {}
+                Some(e) if e.kind == c.kind => out.push(other.path(c.id)),
+                _ => {}
             }
         }
     }
@@ -285,9 +285,10 @@ pub fn conflicts(dir: &Directory, parent: NodeId, other: &Directory) -> Vec<Stri
 }
 
 /// Merge exported directory `other` into group `parent`: same-named groups join (their
-/// own settings as `groups` says, when they differ), a name taken otherwise goes as `on`
-/// says, and the rest is added. Its root's settings go into its top entries (the
-/// directory's own defaults stay).
+/// own settings as `groups` says, when they differ), a connection's name taken by a
+/// connection goes as `on` says, one taken by a group (or a group's by a connection)
+/// gets a free name, and the rest is added. Its root's settings go into its top entries
+/// (the directory's own defaults stay).
 pub fn merge(dir: &mut Directory, parent: NodeId, other: &Directory, on: OnConflict, groups: GroupSettings) -> Result<Merged, Error> {
     fn walk(dir: &mut Directory, at: NodeId, other: &Directory, from: NodeId, on: OnConflict, groups: GroupSettings, m: &mut Merged) -> Result<(), Error> {
         let count = |o: &Directory, id: NodeId| o.nodes().filter(|n| n.kind == Kind::Connection && o.chain(n.id).iter().any(|a| a.id == id)).count();
@@ -304,8 +305,11 @@ pub fn merge(dir: &mut Directory, parent: NodeId, other: &Directory, on: OnConfl
                     }
                     walk(dir, e, other, c.id, on, groups, m)?;
                 }
-                Some((e, _)) => {
+                Some((e, kind)) => {
                     m.connections += count(other, c.id);
+                    // Only a connection replaces a connection: a group would go with
+                    // everything in it.
+                    let on = if kind == c.kind { on } else { OnConflict::KeepBoth };
                     match on {
                         OnConflict::Replace => {
                             dir.remove(e)?;
@@ -420,6 +424,30 @@ mod tests {
         theirs.get_mut(tw).unwrap().notes = "lab".into();
         let d = group_differences(&mine, r1, &theirs);
         assert_eq!(d[0].changes, vec![("account".to_string(), None, Some("EX\\bob (password saved)".to_string())), ("notes".to_string(), None, Some("lab".to_string()))]);
+    }
+
+    #[test]
+    fn a_group_and_a_connection_of_the_same_name_both_stay() {
+        // Mine: a group Work with two connections. Theirs: a connection named Work.
+        let mut mine = sample("a");
+        let mut theirs = Directory::new();
+        let r = theirs.root;
+        theirs.add(r, Kind::Connection, "Work").unwrap();
+        let root = mine.root;
+        assert!(conflicts(&mine, root, &theirs).is_empty());
+        let m = merge(&mut mine, root, &theirs, OnConflict::Replace, GroupSettings::Mine).unwrap();
+        assert_eq!((m.connections, m.replaced, m.renamed), (1, 0, 1));
+        assert!(mine.find("Work/web01").is_ok() && mine.find("Work/db01").is_ok());
+        assert_eq!(mine.get(mine.find("Work (2)").unwrap()).unwrap().kind, Kind::Connection);
+        // And the other way round: their group beside my connection.
+        let mut mine = Directory::new();
+        let root = mine.root;
+        mine.add(root, Kind::Connection, "Work").unwrap();
+        let theirs = sample("b");
+        assert!(conflicts(&mine, root, &theirs).is_empty());
+        merge(&mut mine, root, &theirs, OnConflict::Replace, GroupSettings::Mine).unwrap();
+        assert_eq!(mine.get(mine.find("Work").unwrap()).unwrap().kind, Kind::Connection);
+        assert!(mine.find("Work (2)/web01").is_ok());
     }
 
     #[test]
