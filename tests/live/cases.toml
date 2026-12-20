@@ -2098,7 +2098,7 @@ expect = [
     "It names the alternate address as the computer, and the full address as not used.",
     "It asks to connect to the alternate address; the runner says no.",
 ]
-require_log = ["Remote computer: 127.0.0.1:33890 (the file's alternate address)", "Full address, not used: intranet.invalid", "Connect to 127.0.0.1?"]
+require_log = ["Remote computer: {host} (the file's alternate address)", "Full address, not used: intranet.invalid", "Connect to 127.0.0.1?"]
 forbid_log = ["signed in to the remote computer"]
 exit = "nonzero"
 
@@ -2115,7 +2115,7 @@ auto = true
 expect = [
     "The summary names the alternate address as the computer, and the full address as not used.",
 ]
-require_log = ["Remote computer: 127.0.0.1:33890 (the file's alternate address)", "Full address, not used: intranet.invalid"]
+require_log = ["Remote computer: {host} (the file's alternate address)", "Full address, not used: intranet.invalid"]
 forbid_log = ["signed in to the remote computer"]
 
 [[case]]
@@ -2132,3 +2132,65 @@ expect = [
 ]
 require_log = ["drives: sharing work(/tmp); skipped *(/tmp) (not a plain name)", "Loading device service drive [work]", "signed in to the remote computer"]
 forbid_log = ["Loading device service drive [home]", "Loading device service drive [_tmp]", "Loading device service drive [*]", "Loading device service drive [gvfs]"]
+
+# --- Remembered consent and the KDC proxy (review finding 11): one settings folder of
+# their own, so "don't ask again" is kept for these three only, never in yours.
+
+[[case]]
+id = "A33"
+area = "connection"
+title = "Untrusted file: allow the clipboard and don't ask again"
+group = "consent-remember"
+test_server = true
+config = "consent-kdc"
+answers = [["Allow which?", "1"], ["Connect to ", "y"], ["Don't ask again", "y"]]
+args = ["/w:1600", "/h:900"]
+rdp = { "drivestoredirect" = "s:*", "redirectclipboard" = "i:1", "redirectprinters" = "i:0", "redirectsmartcards" = "i:0", "redirectwebauthn" = "i:0" }
+consent = true
+auto = true
+expect = [
+    "Asked with a settings folder nobody used, the runner allows 1, connects, and says don't ask again.",
+    "It connects with the clipboard allowed and keeps the answer for this computer.",
+]
+require_log = ["Allow which?", "allowed from this file: [Clipboard]", "consent: won't ask again for {host}", "signed in to the remote computer"]
+forbid_log = ["consent: not asking"]
+
+[[case]]
+id = "A34"
+area = "connection"
+title = "The same file again: no question, the clipboard still allowed"
+group = "consent-remembered"
+test_server = true
+config = "consent-kdc"
+after = ["A33"]
+args = ["/w:1600", "/h:900"]
+rdp = { "drivestoredirect" = "s:*", "redirectclipboard" = "i:1", "redirectprinters" = "i:0", "redirectsmartcards" = "i:0", "redirectwebauthn" = "i:0" }
+consent = true
+auto = true
+expect = [
+    "It connects without asking: A33's answer was kept.",
+    "The clipboard is allowed, the drives stay off.",
+]
+require_log = ["consent: not asking: you said not to ask again for {host}", "allowed from this file: [Clipboard]", "signed in to the remote computer"]
+forbid_log = ["Allow which?"]
+
+[[case]]
+id = "A35"
+area = "connection"
+title = "The same file with a KDC proxy added: asked again"
+group = "consent-kdc-proxy"
+test_server = true
+config = "consent-kdc"
+after = ["A33"]
+answers = [["Allow which?", ""], ["Connect to ", "n"]]
+args = ["/w:1600", "/h:900"]
+rdp = { "drivestoredirect" = "s:*", "redirectclipboard" = "i:1", "redirectprinters" = "i:0", "redirectsmartcards" = "i:0", "redirectwebauthn" = "i:0", "kdcproxyname" = "s:https://kdc.invalid/KdcProxy" }
+consent = true
+auto = true
+expect = [
+    "A33's answer doesn't hold: the file sends the Kerberos requests elsewhere.",
+    "The question names the KDC proxy; the runner answers none, then no, and it doesn't connect.",
+]
+require_log = ["KDC proxy: https://kdc.invalid/KdcProxy", "Allow which?", "not connecting: the file wasn't accepted"]
+forbid_log = ["consent: not asking", "signed in to the remote computer"]
+exit = "nonzero"

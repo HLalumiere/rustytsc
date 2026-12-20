@@ -138,6 +138,13 @@ pub struct Case {
     /// runner passes `--connect-untrusted` (the file stays restricted, but no question).
     #[serde(default)]
     pub consent: bool,
+    /// A settings folder of its own (`XDG_CONFIG_HOME`), `local/livetest/config/NAME`:
+    /// emptied at the start of each run and shared by the cases that name it, so what a
+    /// case remembers (a consent answer kept with "don't ask again") is the run's own,
+    /// never yours, and reaches the cases that name the same folder and no other. For a
+    /// launcher case it replaces the launcher cases' shared folder.
+    #[serde(default)]
+    pub config: Option<String>,
     /// Sign the file with the run's throwaway certificate: `valid`, or `tampered` (signed,
     /// then a drive added outside the signature).
     #[serde(default)]
@@ -310,6 +317,11 @@ impl Catalogue {
             if let Some(s) = &case.sign {
                 check("sign", s, &["valid", "tampered"])?;
             }
+            if let Some(name) = &case.config {
+                if name.is_empty() || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+                    return Err(format!("case {}: config must be a name of a-z, 0-9 and -, not {name:?}", case.id));
+                }
+            }
             if case.attended && !case.auto {
                 return Err(format!("case {}: attended is for an automatic case that still needs your hands", case.id));
             }
@@ -401,10 +413,11 @@ impl Catalogue {
                     || case.sign.is_some()
                     || case.test_server
                     || case.certificate_question
-                    || !case.answers.is_empty();
+                    || !case.answers.is_empty()
+                    || case.config.is_some();
                 if own {
                     return Err(format!(
-                        "case {id} is in session {} but sets its own setup (rdp, raw, args, env, encoding, credentials, build, no_connect, sign, test_server, certificate_question or answers)",
+                        "case {id} is in session {} but sets its own setup (rdp, raw, args, env, encoding, credentials, build, no_connect, sign, test_server, certificate_question, answers or config)",
                         s.id
                     ));
                 }
@@ -445,6 +458,17 @@ impl Catalogue {
             }
         }
         out
+    }
+
+    /// `{host}` in the log lines the test server's cases require or forbid, filled with
+    /// its address (its port can change: see `testserver::port`). The remote computer's
+    /// cases keep theirs as written: its name is never in a check.
+    pub fn fill_test_server_logs(&mut self, host: &str) {
+        for case in self.cases.iter_mut().filter(|c| c.test_server) {
+            for line in case.require_log.iter_mut().chain(case.forbid_log.iter_mut()) {
+                *line = line.replace("{host}", host);
+            }
+        }
     }
 
     /// Read `path`.
@@ -629,6 +653,26 @@ mod tests {
         let c = Catalogue::parse(&format!("{session}{member}")).unwrap();
         assert!(c.cases[0].test_server && c.cases[0].answers.len() == 1);
         assert!(Catalogue::parse(&format!("{session}{}", member.replace("expect", "test_server=true\nexpect"))).is_err());
+    }
+
+    #[test]
+    fn settings_folders_and_the_test_servers_address() {
+        let one = "[[case]]\nid=\"X\"\narea=\"a\"\ntitle=\"t\"\ngroup=\"g\"\ntest_server=true\nrequire_log=[\"for {host}\"]\nforbid_log=[\"not {host}\"]\nexpect=[\"p\"]\n";
+        let with = |extra: &str| one.replace("expect", &format!("{extra}\nexpect"));
+        assert_eq!(Catalogue::parse(&with("config=\"consent-kdc\"")).unwrap().cases[0].config.as_deref(), Some("consent-kdc"));
+        // A plain name: it becomes a folder under local/livetest/config.
+        for bad in ["\"\"", "\"../x\"", "\"A\"", "\"a/b\""] {
+            assert!(Catalogue::parse(&with(&format!("config={bad}"))).is_err(), "{bad}");
+        }
+        // A session's members take their folder from no one: they share the connection.
+        let member = one.replace("group=\"g\"\n", "").replace("test_server=true\n", "");
+        let session = "[[session]]\nid=\"s\"\ntitle=\"t\"\ncases=[\"X\"]\n";
+        assert!(Catalogue::parse(&format!("{session}{}", member.replace("expect", "config=\"c\"\nexpect"))).is_err());
+        // {host} in the test server's checks is its address; elsewhere it stays.
+        let mut c = Catalogue::parse(&format!("{one}{}", one.replace("\"X\"", "\"Y\"").replace("\"g\"", "\"h\"").replace("test_server=true\n", ""))).unwrap();
+        c.fill_test_server_logs("127.0.0.1:1234");
+        assert_eq!((c.cases[0].require_log[0].as_str(), c.cases[0].forbid_log[0].as_str()), ("for 127.0.0.1:1234", "not 127.0.0.1:1234"));
+        assert_eq!(c.cases[1].require_log[0], "for {host}");
     }
 
     #[test]

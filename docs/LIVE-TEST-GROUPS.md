@@ -450,3 +450,15 @@ The whole live test in run order: 77 groups, one connection each. Each group lis
 ## 77. `drive-names`: a drive's name can't be a drive itself
 - On the test server: no remote computer or account needed.
 - Automatic. `*(/tmp)`, `/tmp(*)`, `%(/tmp)`, `DynamicDrives(/tmp)` and `work(/tmp)`, drives allowed.
+
+## 78. `consent-remember`: allow the clipboard and don't ask again
+- On the test server: no remote computer or account needed.
+- Automatic; the runner answers `1`, `y`, then `y` at "Don't ask again". The answer is kept in a settings folder of these three groups' own (`local/livetest/config/consent-kdc`, emptied each run), never in yours.
+
+## 79. `consent-remembered`: the same file again, no question
+- On the test server: no remote computer or account needed.
+- Automatic; after group 78 (picked alone, the runner adds it). Nothing to answer.
+
+## 80. `consent-kdc-proxy`: the same file with a KDC proxy, asked again
+- On the test server: no remote computer or account needed.
+- Automatic; after group 78. The runner answers none, then `n`.

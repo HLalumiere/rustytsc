@@ -18,6 +18,8 @@
 //! Progress goes to stdout, the results to `DIR` (default `local/livetest/`), never to
 //! `docs/live-results`. Monitors come from `RUSTYTSC_LIVE_MONITORS` (ids, comma-separated;
 //! all when unset). It exits 1 if a case failed or the test server didn't start.
+//! `RUSTYTSC_LIVE_PORT` moves the test server off 33890 (either kind of run), so a smoke
+//! run can go on beside another.
 //!
 //! `livetest check`: parse the catalogue and report problems (no connection).
 
@@ -43,6 +45,9 @@ const WORK: &str = "local/livetest";
 /// run, so their remembered answers, recent computers and Default.rdp are the run's own
 /// and never the user's.
 const LAUNCHER_CONFIG: &str = "local/livetest/launcher-config";
+/// The settings folders cases name with `config` (one under it each): emptied at the
+/// start of each run too.
+const CASE_CONFIGS: &str = "local/livetest/config";
 /// The directory cases' `XDG_DATA_HOME`: emptied at the start of each run, the keyring
 /// entry of the directory it held removed, so a run never touches the user's directory.
 const DIRECTORY_DATA: &str = "local/livetest/directory-data";
@@ -703,11 +708,23 @@ fn forget_directory() {
     let _ = std::fs::remove_dir_all(DIRECTORY_DATA);
 }
 
+/// The settings folder (`XDG_CONFIG_HOME`, absolute) a case's launcher or session gets:
+/// its own (`config`), else the launcher cases' shared one; `None` for a session that
+/// keeps the runner's.
+fn settings_folder(case: &Case) -> Option<PathBuf> {
+    let rel = match (&case.config, case.launcher) {
+        (Some(name), _) => Path::new(CASE_CONFIGS).join(name),
+        (None, true) => PathBuf::from(LAUNCHER_CONFIG),
+        (None, false) => return None,
+    };
+    Some(std::env::current_dir().map(|d| d.join(&rel)).unwrap_or(rel))
+}
+
 /// Run a launcher case's `before` command, its output added to the case's log.
 fn prepare(case: &Case, target: &Target, file: &Path, log: &Path) -> Result<(), String> {
     use std::io::Write;
     let args: Vec<String> = case.before.iter().map(|a| target.fill(a).replace("{file}", &file.to_string_lossy())).collect();
-    let config = std::env::current_dir().map(|d| d.join(LAUNCHER_CONFIG)).unwrap_or_else(|_| PathBuf::from(LAUNCHER_CONFIG));
+    let config = settings_folder(case).ok_or("a preparation is for launcher cases")?;
     let out = Command::new(launcher_binary()).args(&args).envs(&case.env).env("XDG_CONFIG_HOME", config).stdin(Stdio::null()).output().map_err(|e| format!("couldn't run the case's preparation: {e}"))?;
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
         let _ = writeln!(f, "before: rustytsc {}", args.join(" "));
@@ -729,12 +746,15 @@ fn launch(case: &Case, target: &Target, file: &Path, log: &Path, account: &str, 
         if !case.shared_instance {
             c.arg("--new-instance");
         }
-        let config = std::env::current_dir().map(|d| d.join(LAUNCHER_CONFIG)).unwrap_or_else(|_| PathBuf::from(LAUNCHER_CONFIG));
-        c.env("XDG_CONFIG_HOME", config);
         c
     } else {
         Command::new(binary(&case.build))
     };
+    let config = settings_folder(case);
+    if let Some(dir) = &config {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        cmd.env("XDG_CONFIG_HOME", dir);
+    }
     if case.launcher && !case.before.is_empty() {
         prepare(case, target, file, log)?;
     }
@@ -747,11 +767,11 @@ fn launch(case: &Case, target: &Target, file: &Path, log: &Path, account: &str, 
         }
     }
     if let (true, Some((fingerprint, pem))) = (case.test_server, &target.server_certificate) {
-        if case.launcher {
+        if let (true, Some(dir)) = (case.launcher, &config) {
             // The launcher's own config folder: its sessions find the certificate in
             // FreeRDP's store there, imported entries included (an import drops a file's
             // accepted certificates).
-            let store = PathBuf::from(LAUNCHER_CONFIG).join("freerdp/server");
+            let store = dir.join("freerdp/server");
             let name = store.join(format!("{}.pem", target.host.replace(':', "_")));
             if case.certificate_question {
                 let _ = std::fs::remove_file(&name);
@@ -1002,10 +1022,13 @@ fn checks(case: &Case, log: &str, window: &str, exit: Option<Option<i32>>, stopp
 fn run(args: &[String]) -> Result<usize, String> {
     let opts = parse_opts(args)?;
     UNATTENDED.store(opts.unattended, std::sync::atomic::Ordering::Relaxed);
-    let catalogue = Catalogue::load(Path::new(CATALOGUE))?;
+    let mut catalogue = Catalogue::load(Path::new(CATALOGUE))?;
+    catalogue.fill_test_server_logs(&testserver::TestServer::host());
+    let catalogue = catalogue;
     let work = PathBuf::from(WORK);
     std::fs::create_dir_all(work.join("logs")).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_dir_all(LAUNCHER_CONFIG);
+    let _ = std::fs::remove_dir_all(CASE_CONFIGS);
     forget_directory();
 
     // Only what the chosen cases need is asked: the launcher's own cases (the dialog,

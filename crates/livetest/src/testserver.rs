@@ -12,9 +12,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// The port it listens on (127.0.0.1 only). Fixed, so the credentials the keyring cases
-/// save have the same name every run.
+/// The port it listens on (127.0.0.1 only), unless `RUSTYTSC_LIVE_PORT` names another
+/// (a smoke run beside a live one, or beside another smoke run). The keyring cases'
+/// credentials are saved by host name alone, so they hold on either.
 pub const PORT: u16 = 33890;
+
+/// The port: `RUSTYTSC_LIVE_PORT`, else [`PORT`].
+pub fn port() -> u16 {
+    std::env::var("RUSTYTSC_LIVE_PORT").ok().and_then(|p| p.trim().parse().ok()).filter(|p| *p > 0).unwrap_or(PORT)
+}
 /// The account the cases sign in with: the server takes any.
 pub const ACCOUNT: &str = "rustytsc-test";
 pub const PASSWORD: &str = "test-server";
@@ -38,7 +44,7 @@ fn binary() -> Option<PathBuf> {
 impl TestServer {
     /// `host:port` for the cases' files.
     pub fn host() -> String {
-        format!("127.0.0.1:{PORT}")
+        format!("127.0.0.1:{}", port())
     }
 
     /// Build it if needed, make its certificate in `work` and start it, its output in
@@ -52,8 +58,9 @@ impl TestServer {
                 return Err("building it failed (scripts/test-server.sh --build-only)".into());
             }
         }
-        if TcpListener::bind(("127.0.0.1", PORT)).is_err() {
-            return Err(format!("port {PORT} is in use (another test server?)"));
+        let port = port();
+        if TcpListener::bind(("127.0.0.1", port)).is_err() {
+            return Err(format!("port {port} is in use (another test server?)"));
         }
         let dir = work.join("test-server");
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -70,7 +77,7 @@ impl TestServer {
         let mut cmd = Command::new(&bin);
         // It loads its test icon from its own folder, and ends a connection without it.
         cmd.current_dir(SOURCE)
-            .arg(format!("--port={PORT}"))
+            .arg(format!("--port={port}"))
             .arg(format!("--cert={}", abs(&crt_path)?.display()))
             .arg(format!("--key={}", abs(&key_path)?.display()))
             .stdin(Stdio::null())
@@ -86,7 +93,7 @@ impl TestServer {
         let child = cmd.spawn().map_err(|e| format!("{}: {e}", bin.display()))?;
         let mut server = TestServer { child, fingerprint, pem };
         let t0 = Instant::now();
-        while TcpStream::connect(("127.0.0.1", PORT)).is_err() {
+        while TcpStream::connect(("127.0.0.1", port)).is_err() {
             if let Ok(Some(status)) = server.child.try_wait() {
                 return Err(format!("it ended at once ({status}); see {}", work.join("test-server.log").display()));
             }
