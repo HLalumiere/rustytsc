@@ -1402,8 +1402,8 @@ impl SeatHandler for App {
 
 impl KeyboardHandler for App {
     /// Focus gained: the lock-key state goes out with the modifiers event that follows.
-    /// Coming from another of our surfaces, keys still held aren't released, and are
-    /// pressed again after that focus-in (see [`lock_sync`]).
+    /// Coming from another of our surfaces, keys still held aren't released, and the
+    /// modifiers among them are pressed again after that focus-in (see [`lock_sync`]).
     fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, surface: &wl_surface::WlSurface, serial: u32, keys: &[u32], _: &[Keysym]) {
         self.last_serial = serial;
         if let Some(t) = self.release_timer.take() {
@@ -1482,8 +1482,9 @@ impl KeyboardHandler for App {
 /// What to send for a modifiers event with lock state `locks` (num, caps): a focus-in
 /// after keyboard enter, a synchronize when the locks differ from those `sent`, else
 /// nothing. Both carry a Synchronize, which sets every key up on the server
-/// (MS-RDPBCGR 2.2.8.1.1.3.1.1.5), so the keys still `pressed` follow as key-downs,
-/// modifiers first. Lock keys aren't pressed again: that would toggle them.
+/// (MS-RDPBCGR 2.2.8.1.1.3.1.1.5), so the modifiers still `pressed` follow as key-downs.
+/// Other held keys aren't: a key-down would type them again, and their later key-up
+/// does nothing there.
 fn lock_sync(enter: bool, locks: (bool, bool), sent: Option<(bool, bool)>, pressed: &HashSet<u32>) -> Vec<InputEvent> {
     let toggle_states = (locks.0 as u16) << 1 | (locks.1 as u16) << 2;
     let sync = if enter {
@@ -1493,8 +1494,8 @@ fn lock_sync(enter: bool, locks: (bool, bool), sent: Option<(bool, bool)>, press
     } else {
         return Vec::new();
     };
-    let mut held: Vec<u32> = pressed.iter().copied().filter(|&sc| !keymap::is_lock(sc)).collect();
-    held.sort_by_key(|&sc| (!keymap::is_modifier(sc), sc));
+    let mut held: Vec<u32> = pressed.iter().copied().filter(|&sc| keymap::is_modifier(sc)).collect();
+    held.sort_unstable();
     let mut events = vec![sync];
     events.extend(held.into_iter().map(|scancode| InputEvent::Key { scancode, down: true, repeat: false }));
     events
@@ -1876,10 +1877,11 @@ mod tests {
         assert_eq!(super::lock_sync(true, (true, false), None, &ctrl), [FocusIn { toggle_states: 0x2 }, down(0x1d)]);
         // Focus from another app: nothing held, the focus-in alone.
         assert_eq!(super::lock_sync(true, (false, true), Some((false, false)), &HashSet::new()), [FocusIn { toggle_states: 0x4 }]);
-        // Caps Lock pressed with Shift held: Shift again, not Caps Lock. Modifiers first.
+        // Caps Lock pressed with Shift, Win and A held: Shift and Win again, not Caps Lock
+        // (that would toggle it) nor A (that would type it again).
         let held: HashSet<u32> = [0x3a, 0x1e, 0x2a, 0x15b].into();
         let ev = super::lock_sync(false, (false, true), Some((false, false)), &held);
-        assert_eq!(ev, [SyncLocks { toggle_states: 0x4 }, down(0x2a), down(0x15b), down(0x1e)]);
+        assert_eq!(ev, [SyncLocks { toggle_states: 0x4 }, down(0x2a), down(0x15b)]);
         // Locks unchanged, or not focused yet: nothing.
         assert!(super::lock_sync(false, (false, true), Some((false, true)), &held).is_empty());
         assert!(super::lock_sync(false, (false, true), None, &held).is_empty());
