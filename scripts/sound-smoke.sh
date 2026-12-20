@@ -15,9 +15,10 @@
 #        the overlay's Audio line (the format, a buffer of 150 ms, 0 underruns); every
 #        block confirmed played, with a delay; a server's pause runs it dry (an underrun
 #        and a gap: the controls for the checks that say none); a change of format
-#        (48 kHz) reopens it; a stop and a quick restart keep the player and count no
-#        underrun; the server's time played matches the clock. With PipeWire: the tone
-#        heard steady at the sink, silence heard as none;
+#        (48 kHz) reopens it; a stop and a quick restart keep the player and should count
+#        no underrun (they count one: the server's Close never reaches our backend, a SKIP
+#        naming the issue to file); the server's time played matches the clock. With
+#        PipeWire: the tone heard steady at the sink, silence heard as none;
 #   G3   --audio-latency=400: "buffer up to 400 ms", the overlay's buffer at 400 ms first
 #        and lower later, the server's delay that high at first, no underrun (and no gap
 #        heard as it comes down, with PipeWire);
@@ -29,7 +30,9 @@
 #        (the tone heard, every block confirmed); the overlay says not playing. Only with
 #        the run's own sound server (pipewire-pulse): FreeRDP's backend would otherwise
 #        play to the desktop's;
-#   R9   review finding 12: a PipeWire with no sink (one of the run's own, no session
+#   R9   review finding 12: PULSE_SERVER set (as in the Flatpak) doesn't turn off a
+#        PipeWire whose sink plays the stream (the review's check: its proposed fix was
+#        wrong there). A PipeWire with no sink (a second of the run's own, with no session
 #        manager) doesn't win over a working PulseAudio: through PulseAudio, heard. And
 #        with no PulseAudio at first: the unlinked PipeWire stream is kept ("through
 #        PipeWire", nothing heard) until PulseAudio answers, then PulseAudio, heard
@@ -416,7 +419,7 @@ case_G1() {
     # PipeWire a gap heard.
     if player "G1: the pause"; then
         m=$(mark "$LOG")
-        can_hear "G1: the pause's gap" > /dev/null && record_bg "$W/g1-pause.wav" 3
+        [ -n "$RECORDER" ] && record_bg "$W/g1-pause.wav" 3
         sleep 0.8
         snd "pause 400" "pause 400 ms$"
         expect "G1 (control): a 400 ms pause runs the buffer dry: an underrun ('1 underrun(s)')" \
@@ -658,13 +661,27 @@ case_R9() {
         required "R9" "no PipeWire and pipewire-pulse of the run's own: a bare PipeWire beside a working PulseAudio can't be made"
         return
     fi
+    local pulse=unix:$XDG_RUNTIME_DIR/pulse/native m
+
+    # Finding 12's check: PULSE_SERVER set (as the Flatpak always sets it) doesn't turn
+    # PipeWire off where a sink plays the stream.
+    start_session r9-flatpak PULSE_SERVER="$pulse" || return
+    m=$(mark "$LOG")
+    snd start "start$" || { stop_session; return; }
+    if wait_log "^audio: 44100 Hz, 2 channel\(s\), buffer up to 150 ms, through " 10 "$m"; then
+        expect "R9: PULSE_SERVER set, a PipeWire whose sink plays it still wins ('through PipeWire')" \
+            has "audio: 44100 Hz, 2 channel(s), buffer up to 150 ms, through PipeWire"
+    else
+        fail "R9: no player with PULSE_SERVER set ($(grep -a '^audio: ' "$LOG" | tail -3 | tr '\n' ';'))"
+    fi
+    end_session
+
     mkdir -p "$W/pw-bare"
     PIPEWIRE_RUNTIME_DIR=$W/pw-bare DBUS_SYSTEM_BUS_ADDRESS=unix:path=/nonexistent pipewire > "$W/pw-bare.log" 2>&1 &
     BARE=$!
     local i
     for i in $(seq 25); do [ -S "$W/pw-bare/pipewire-0" ] && break; sleep 0.2; done
     [ -S "$W/pw-bare/pipewire-0" ] || { fail "R9: the bare PipeWire didn't start (see $W/pw-bare.log)"; return; }
-    local pulse=unix:$XDG_RUNTIME_DIR/pulse/native m
 
     # PulseAudio works: it wins.
     start_session r9 PIPEWIRE_RUNTIME_DIR="$W/pw-bare" PULSE_SERVER="$pulse" || return
