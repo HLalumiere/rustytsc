@@ -134,6 +134,8 @@ struct Win {
     activated: bool,
     /// A frame callback is outstanding; wait for it before drawing again.
     frame_pending: bool,
+    /// When the frame it waits for was drawn.
+    drawn_at: Option<Instant>,
     bufs: Vec<Buf>,
     /// Desktop size the buffers were made for.
     buf_size: (u32, u32),
@@ -278,6 +280,14 @@ pub struct App {
     ack_timer: Option<smithay_client_toolkit::reexports::calloop::RegistrationToken>,
     /// Shown in a tab of the rustytsc app (`--host-fd`) instead of a window of our own.
     hosted: Option<host::Hosted>,
+}
+
+/// Whether a window still has to draw `damage` that falls in its `view`: it waits for
+/// a frame callback to draw again. Not once that callback is [`ACK_AFTER`] late since
+/// the frame was drawn (`drawn_at`): a hidden or minimized window may never get it. A
+/// window not waiting has drawn what it could.
+fn owes_draw(frame_pending: bool, drawn_at: Option<Instant>, damage: &[Rect], view: Rect, now: Instant) -> bool {
+    frame_pending && drawn_at.is_some_and(|t| now.saturating_duration_since(t) < ACK_AFTER) && crate::desktop::touches(damage, view)
 }
 
 /// A desktop size in device pixels kept in the protocol's range (even width).
@@ -569,6 +579,7 @@ impl App {
             fullscreen: fullscreen.is_some(),
             activated: false,
             frame_pending: false,
+            drawn_at: None,
             bufs: Vec::new(),
             buf_size: (0, 0),
             commit_damage: Vec::new(),
@@ -630,15 +641,26 @@ impl App {
         if swapped {
             self.picture.committed();
         }
-        // Frames that reached the screen with this swap are acknowledged now; so are
-        // frames that changed nothing it shows (another monitor's part), with no swap
-        // to wait for.
-        let idle = self.win.as_ref().is_some_and(|w| w.configured && !w.frame_pending && w.gl.is_some());
-        if (swapped || idle) && !self.pending_acks.is_empty() {
-            self.flush_acks();
-        }
         for i in 0..self.extras.len() {
             self.present_extra(i, qh);
+        }
+        self.ack_drawn();
+    }
+
+    /// Acknowledge the frames run once every window has drawn what they changed of its
+    /// part of the desktop (or can't draw it: see [`owes_draw`]).
+    pub(super) fn ack_drawn(&mut self) {
+        if self.win.is_none() || self.pending_acks.is_empty() {
+            return;
+        }
+        let full = {
+            let d = self.shared.desktop();
+            Rect { x: 0, y: 0, width: d.width as i32, height: d.height as i32 }
+        };
+        let now = Instant::now();
+        let owed = self.win.iter().chain(self.extras.iter()).any(|w| owes_draw(w.frame_pending, w.drawn_at, &w.damage, w.view.unwrap_or(full), now));
+        if !owed {
+            self.flush_acks();
         }
     }
 
@@ -855,6 +877,7 @@ impl App {
                 match drawn {
                     Ok(()) => {
                         win.frame_pending = true;
+                        win.drawn_at = Some(Instant::now());
                         win.presented += 1;
                         return;
                     }
@@ -930,6 +953,7 @@ impl App {
         }
         win.window.commit();
         win.frame_pending = true;
+        win.drawn_at = Some(Instant::now());
         win.presented += 1;
     }
 
@@ -1880,6 +1904,23 @@ fn drawn_area(frame: &freerdp::GfxFrame, desk: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn frames_wait_only_for_windows_that_will_draw_them() {
+        use super::{owes_draw, Rect, ACK_AFTER};
+        let at = std::time::Instant::now();
+        let r = |x, width| Rect { x, y: 0, width, height: 100 };
+        let (left, right) = (r(0, 100), r(100, 100));
+        // A window waiting to draw again owes damage on its part only.
+        assert!(owes_draw(true, Some(at), &[r(150, 10)], right, at));
+        assert!(!owes_draw(true, Some(at), &[r(150, 10)], left, at));
+        // One not waiting has drawn (or can't draw), so owes nothing.
+        assert!(!owes_draw(false, Some(at), &[r(150, 10)], right, at));
+        assert!(!owes_draw(false, None, &[r(150, 10)], right, at));
+        // One whose frame callback is late (hidden) doesn't hold the frames back.
+        assert!(owes_draw(true, Some(at), &[r(150, 10)], right, at + ACK_AFTER / 2));
+        assert!(!owes_draw(true, Some(at), &[r(150, 10)], right, at + ACK_AFTER));
+    }
 
     #[test]
     fn keys_still_held_at_enter_stay_down() {

@@ -320,6 +320,7 @@ impl App {
         win.damage = vec![r];
         win.window.commit();
         self.present_extra(i, qh);
+        self.ack_drawn();
     }
 
     /// Draw extra window `i`'s damage through its own GPU renderer. A window whose
@@ -362,7 +363,10 @@ impl App {
         super::mark_opaque(compositor, surface, t, Some(win.size));
         surface.frame(qh, surface.clone());
         match g.draw(t, view, out) {
-            Ok(()) => win.frame_pending = true,
+            Ok(()) => {
+                win.frame_pending = true;
+                win.drawn_at = Some(std::time::Instant::now());
+            }
             Err(e) => eprintln!("monitor window: {e}"),
         }
     }
