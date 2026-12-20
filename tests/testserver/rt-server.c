@@ -103,7 +103,8 @@ struct rt_codec
 
 /* The channel modules, in the order their hooks are called (rt-server.h). */
 static const rtModule* const modules[] = { &rt_clip_module, &rt_sound_module,
-	                                       &rt_display_module, &rt_devices_module };
+	                                       &rt_display_module, &rt_devices_module,
+	                                       &rt_classic_module };
 #define MODULE_COUNT (sizeof(modules) / sizeof(modules[0]))
 
 /* Connections that can take a command of their own (@N): signed in, by id. */
@@ -252,6 +253,9 @@ BOOL rt_draw(rtPeerContext* ctx)
 	struct rt_codec* k = c->codec;
 	rdpSettings* settings = client->context->settings;
 	rdpUpdate* update = client->context->update;
+	/* Classic bitmaps instead, when the connection draws that way (rt-classic.c). */
+	if (rt_classic_on(c))
+		return rt_classic_draw(c);
 	const UINT32 w = freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth);
 	const UINT32 h = freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight);
 	if (w != k->width || h != k->height)
