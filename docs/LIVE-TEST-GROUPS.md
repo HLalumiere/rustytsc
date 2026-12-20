@@ -1,9 +1,9 @@
 # Live test groups
 
-The whole live test in run order: 77 groups, one connection each. Each group lists the cases that need you, by title: the runner shows what to check in each, with the steps where they aren't obvious. The other 52 cases are **automatic**: the runner judges them from the log. The setup of each group is in [`tests/live/cases.toml`](../tests/live/cases.toml); [LIVE-TESTS.md](LIVE-TESTS.md) has the design. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
+The whole live test in run order: 81 groups, one connection each. Each group lists the cases that need you, by title: the runner shows what to check in each, with the steps where they aren't obvious. The other 55 cases are **automatic**: the runner judges them from the log. The setup of each group is in [`tests/live/cases.toml`](../tests/live/cases.toml); [LIVE-TESTS.md](LIVE-TESTS.md) has the design. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
 
 ## How a group runs
-- The runner prints `=== Group N/77: <name> ===` and connects once. The session's output goes to its log; only the certificate question and sign-in prompts show in the terminal.
+- The runner prints `=== Group N/81: <name> ===` and connects once. The session's output goes to its log; only the certificate question and sign-in prompts show in the terminal.
 - **The test panel**, at the top right of the session window, shows each case's checks, with their steps:
   1. go through them, then click **Done** (D5: **Sample CPU**);
   2. the automatic checks show: click **Pass**, **Fail**, **Skip** or **Retry**.
@@ -240,6 +240,7 @@ The whole live test in run order: 77 groups, one connection each. Each group lis
 ## 39. `locked-keyring`: saved credentials from a locked keyring
 - On the test server: no remote computer or account needed.
 - Automatic; you unlock the keyring when it asks.
+- Without anyone, in part: scripts/consent-smoke.sh: A29, the prompt typed into on a headless desktop.
 - Lock it just before, in another terminal (WSL also locks it whenever Linux restarts):
 - `busctl --user call org.freedesktop.secrets /org/freedesktop/secrets org.freedesktop.Secret.Service Lock ao 1 /org/freedesktop/secrets/aliases/default`
 
@@ -450,3 +451,22 @@ The whole live test in run order: 77 groups, one connection each. Each group lis
 ## 77. `drive-names`: a drive's name can't be a drive itself
 - On the test server: no remote computer or account needed.
 - Automatic. `*(/tmp)`, `/tmp(*)`, `%(/tmp)`, `DynamicDrives(/tmp)` and `work(/tmp)`, drives allowed.
+
+## 78. `consent-remember`: allow the clipboard and don't ask again
+- On the test server: no remote computer or account needed.
+- Automatic; the runner answers `1`, `y`, then `y` at "Don't ask again". The answer is kept in a settings folder of these three groups' own (`local/livetest/config/consent-kdc`, emptied each run), never in yours.
+
+## 79. `consent-remembered`: the same file again, no question
+- On the test server: no remote computer or account needed.
+- Automatic; after group 78 (picked alone, the runner adds it). Nothing to answer.
+
+## 80. `consent-kdc-proxy`: the same file with a KDC proxy, asked again
+- On the test server: no remote computer or account needed.
+- Automatic; after group 78. The runner answers none, then `n`.
+
+## 81. `export-from-elsewhere`: your own export comes back whole, someone else's is asked about
+- On the test server: no remote computer or account needed.
+- Setup: `rustytsc --manager`, the file (a drive, `work(/tmp)`) imported with the drive allowed.
+- Without anyone, in part: scripts/consent-smoke.sh: U25 from the command line, in the home that exported it and in others.
+- Needs you, in order:
+  1. **U25** Your own export comes back whole; a copy, someone else's, is asked about

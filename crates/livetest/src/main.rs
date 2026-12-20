@@ -18,6 +18,8 @@
 //! Progress goes to stdout, the results to `DIR` (default `local/livetest/`), never to
 //! `docs/live-results`. Monitors come from `RUSTYTSC_LIVE_MONITORS` (ids, comma-separated;
 //! all when unset). It exits 1 if a case failed or the test server didn't start.
+//! `RUSTYTSC_LIVE_PORT` moves the test server off 33890 (either kind of run), so a smoke
+//! run can go on beside another.
 //!
 //! `livetest check`: parse the catalogue and report problems (no connection).
 
@@ -43,6 +45,9 @@ const WORK: &str = "local/livetest";
 /// run, so their remembered answers, recent computers and Default.rdp are the run's own
 /// and never the user's.
 const LAUNCHER_CONFIG: &str = "local/livetest/launcher-config";
+/// The settings folders cases name with `config` (one under it each): emptied at the
+/// start of each run too.
+const CASE_CONFIGS: &str = "local/livetest/config";
 /// The directory cases' `XDG_DATA_HOME`: emptied at the start of each run, the keyring
 /// entry of the directory it held removed, so a run never touches the user's directory.
 const DIRECTORY_DATA: &str = "local/livetest/directory-data";
@@ -703,11 +708,23 @@ fn forget_directory() {
     let _ = std::fs::remove_dir_all(DIRECTORY_DATA);
 }
 
+/// The settings folder (`XDG_CONFIG_HOME`, absolute) a case's launcher or session gets:
+/// its own (`config`), else the launcher cases' shared one; `None` for a session that
+/// keeps the runner's.
+fn settings_folder(case: &Case) -> Option<PathBuf> {
+    let rel = match (&case.config, case.launcher) {
+        (Some(name), _) => Path::new(CASE_CONFIGS).join(name),
+        (None, true) => PathBuf::from(LAUNCHER_CONFIG),
+        (None, false) => return None,
+    };
+    Some(std::env::current_dir().map(|d| d.join(&rel)).unwrap_or(rel))
+}
+
 /// Run a launcher case's `before` command, its output added to the case's log.
 fn prepare(case: &Case, target: &Target, file: &Path, log: &Path) -> Result<(), String> {
     use std::io::Write;
     let args: Vec<String> = case.before.iter().map(|a| target.fill(a).replace("{file}", &file.to_string_lossy())).collect();
-    let config = std::env::current_dir().map(|d| d.join(LAUNCHER_CONFIG)).unwrap_or_else(|_| PathBuf::from(LAUNCHER_CONFIG));
+    let config = settings_folder(case).ok_or("a preparation is for launcher cases")?;
     let out = Command::new(launcher_binary()).args(&args).envs(&case.env).env("XDG_CONFIG_HOME", config).stdin(Stdio::null()).output().map_err(|e| format!("couldn't run the case's preparation: {e}"))?;
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
         let _ = writeln!(f, "before: rustytsc {}", args.join(" "));
@@ -729,12 +746,15 @@ fn launch(case: &Case, target: &Target, file: &Path, log: &Path, account: &str, 
         if !case.shared_instance {
             c.arg("--new-instance");
         }
-        let config = std::env::current_dir().map(|d| d.join(LAUNCHER_CONFIG)).unwrap_or_else(|_| PathBuf::from(LAUNCHER_CONFIG));
-        c.env("XDG_CONFIG_HOME", config);
         c
     } else {
         Command::new(binary(&case.build))
     };
+    let config = settings_folder(case);
+    if let Some(dir) = &config {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        cmd.env("XDG_CONFIG_HOME", dir);
+    }
     if case.launcher && !case.before.is_empty() {
         prepare(case, target, file, log)?;
     }
@@ -747,11 +767,11 @@ fn launch(case: &Case, target: &Target, file: &Path, log: &Path, account: &str, 
         }
     }
     if let (true, Some((fingerprint, pem))) = (case.test_server, &target.server_certificate) {
-        if case.launcher {
+        if let (true, Some(dir)) = (case.launcher, &config) {
             // The launcher's own config folder: its sessions find the certificate in
             // FreeRDP's store there, imported entries included (an import drops a file's
             // accepted certificates).
-            let store = PathBuf::from(LAUNCHER_CONFIG).join("freerdp/server");
+            let store = dir.join("freerdp/server");
             let name = store.join(format!("{}.pem", target.host.replace(':', "_")));
             if case.certificate_question {
                 let _ = std::fs::remove_file(&name);
@@ -1002,10 +1022,20 @@ fn checks(case: &Case, log: &str, window: &str, exit: Option<Option<i32>>, stopp
 fn run(args: &[String]) -> Result<usize, String> {
     let opts = parse_opts(args)?;
     UNATTENDED.store(opts.unattended, std::sync::atomic::Ordering::Relaxed);
-    let catalogue = Catalogue::load(Path::new(CATALOGUE))?;
+    testserver::check_port()?;
+    let mut catalogue = Catalogue::load(Path::new(CATALOGUE))?;
+    catalogue.fill_test_server_logs(&testserver::TestServer::host());
+    let catalogue = catalogue;
     let work = PathBuf::from(WORK);
     std::fs::create_dir_all(work.join("logs")).map_err(|e| e.to_string())?;
-    let _ = std::fs::remove_dir_all(LAUNCHER_CONFIG);
+    let state = work.join("state.json");
+    // The settings folders hold what a case leaves for those after it (U2's consent for
+    // U3, A33's "don't ask again" for A34): a resumed run keeps them, as its cases done
+    // aren't run again.
+    if !(opts.resume && state.exists()) {
+        let _ = std::fs::remove_dir_all(LAUNCHER_CONFIG);
+        let _ = std::fs::remove_dir_all(CASE_CONFIGS);
+    }
     forget_directory();
 
     // Only what the chosen cases need is asked: the launcher's own cases (the dialog,
@@ -1103,7 +1133,6 @@ fn run(args: &[String]) -> Result<usize, String> {
     };
 
     // Resume: keep the verdicts of the latest unfinished run.
-    let state = work.join("state.json");
     let mut done: Vec<CaseResult> = if opts.resume { std::fs::read_to_string(&state).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default() } else { Vec::new() };
     let total = units.iter().flat_map(|u| &u.cases).filter(|c| chosen(c)).count();
     let cert = if remote { " Answer the remote computer's first certificate question with 'a' (always)." } else { "" };
@@ -1136,6 +1165,7 @@ fn run(args: &[String]) -> Result<usize, String> {
                     missing.push(("the test server".into(), e.clone()));
                 }
             }
+            missing.extend(unmet_prerequisites(case, &done));
             if !missing.is_empty() && !opts.force.contains(&case.id.to_ascii_uppercase()) {
                 let reason = missing.iter().map(|(n, why)| format!("needs {n} ({why})")).collect::<Vec<_>>().join("; ");
                 say(&format!("[{n}/{total}] {} — {} ({})\n    skipped: {reason}\n", case.id, case.title, case.area));
@@ -1196,6 +1226,19 @@ fn run(args: &[String]) -> Result<usize, String> {
         run.stamp
     ));
     Ok(count("fail"))
+}
+
+/// What `case` runs after that didn't pass (in this run, or the one resumed), as a
+/// missing need: a case after one that failed would test nothing (A35 asked again only
+/// because A33 kept no answer) or wait on what was never left for it. `--force` runs it
+/// all the same.
+fn unmet_prerequisites(case: &Case, done: &[CaseResult]) -> Vec<(String, String)> {
+    case.after
+        .iter()
+        .filter_map(|id| done.iter().find(|r| &r.id == id))
+        .filter(|r| r.status != "pass")
+        .map(|r| (format!("{} to pass first", r.id), if r.status == "fail" { "it failed".into() } else { "it was skipped".into() }))
+        .collect()
 }
 
 /// What every group needs.
@@ -1567,6 +1610,19 @@ mod tests {
         case.exit = "nonzero".into();
         assert!(!super::exit_check(&case, None).ok);
         assert_eq!(super::exit_check(&case, None).detail, "killed by a signal");
+    }
+
+    /// A case after one that didn't pass is skipped, saying which and why.
+    #[test]
+    fn a_case_after_one_that_failed_is_skipped() {
+        let text = "[[case]]\nid=\"A\"\narea=\"a\"\ntitle=\"t\"\ngroup=\"a\"\nexpect=[\"p\"]\n[[case]]\nid=\"B\"\narea=\"a\"\ntitle=\"t\"\ngroup=\"b\"\nafter=[\"A\"]\nexpect=[\"p\"]\n";
+        let c = super::cases::Catalogue::parse(text).unwrap();
+        let result = |status: &str| super::CaseResult { id: "A".into(), area: "a".into(), title: "t".into(), session: None, test_server: false, status: status.into(), reason: None, note: None, checks: Vec::new(), seconds: 0, cpu_percent: None };
+        assert!(super::unmet_prerequisites(&c.cases[1], &[result("pass")]).is_empty());
+        assert!(super::unmet_prerequisites(&c.cases[1], &[]).is_empty(), "not run yet");
+        assert_eq!(super::unmet_prerequisites(&c.cases[1], &[result("fail")]), [("A to pass first".to_string(), "it failed".to_string())]);
+        assert_eq!(super::unmet_prerequisites(&c.cases[1], &[result("skip")])[0].1, "it was skipped");
+        assert!(super::unmet_prerequisites(&c.cases[0], &[result("fail")]).is_empty(), "A runs after nothing");
     }
 
     #[test]

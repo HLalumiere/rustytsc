@@ -1202,6 +1202,9 @@ expect = [
 require_log = ["keyring: not used (/public)", "Username for the remote computer", "signed in to the remote computer"]
 forbid_log = ["with the saved credentials", "keyring: saved", "Remember these credentials"]
 
+# In part unattended: the keyring locked through the Secret Service, the session asking
+# to unlock it, a wrong password refused in its prompt, then the right one typed there and
+# the saved credentials used: scripts/consent-smoke.sh (with gcr-prompter).
 [[case]]
 id = "A29"
 area = "connection"
@@ -2098,7 +2101,7 @@ expect = [
     "It names the alternate address as the computer, and the full address as not used.",
     "It asks to connect to the alternate address; the runner says no.",
 ]
-require_log = ["Remote computer: 127.0.0.1:33890 (the file's alternate address)", "Full address, not used: intranet.invalid", "Connect to 127.0.0.1?"]
+require_log = ["Remote computer: {host} (the file's alternate address)", "Full address, not used: intranet.invalid", "Connect to 127.0.0.1?"]
 forbid_log = ["signed in to the remote computer"]
 exit = "nonzero"
 
@@ -2115,7 +2118,7 @@ auto = true
 expect = [
     "The summary names the alternate address as the computer, and the full address as not used.",
 ]
-require_log = ["Remote computer: 127.0.0.1:33890 (the file's alternate address)", "Full address, not used: intranet.invalid"]
+require_log = ["Remote computer: {host} (the file's alternate address)", "Full address, not used: intranet.invalid"]
 forbid_log = ["signed in to the remote computer"]
 
 [[case]]
@@ -2132,3 +2135,93 @@ expect = [
 ]
 require_log = ["drives: sharing work(/tmp); skipped *(/tmp) (not a plain name)", "Loading device service drive [work]", "signed in to the remote computer"]
 forbid_log = ["Loading device service drive [home]", "Loading device service drive [_tmp]", "Loading device service drive [*]", "Loading device service drive [gvfs]"]
+
+# --- Remembered consent and the KDC proxy (review finding 11): one settings folder of
+# their own, so "don't ask again" is kept for these three only, never in yours.
+
+[[case]]
+id = "A33"
+area = "connection"
+title = "Untrusted file: allow the clipboard and don't ask again"
+group = "consent-remember"
+test_server = true
+config = "consent-kdc"
+answers = [["Allow which?", "1"], ["Connect to ", "y"], ["Don't ask again", "y"]]
+args = ["/w:1600", "/h:900"]
+rdp = { "drivestoredirect" = "s:*", "redirectclipboard" = "i:1", "redirectprinters" = "i:0", "redirectsmartcards" = "i:0", "redirectwebauthn" = "i:0" }
+consent = true
+auto = true
+expect = [
+    "Asked with a settings folder nobody used, the runner allows 1, connects, and says don't ask again.",
+    "It connects with the clipboard allowed and keeps the answer for this computer.",
+]
+require_log = ["Allow which?", "allowed from this file: [Clipboard]", "consent: won't ask again for {host}", "signed in to the remote computer"]
+forbid_log = ["consent: not asking"]
+
+[[case]]
+id = "A34"
+area = "connection"
+title = "The same file again: no question, the clipboard still allowed"
+group = "consent-remembered"
+test_server = true
+config = "consent-kdc"
+after = ["A33"]
+args = ["/w:1600", "/h:900"]
+rdp = { "drivestoredirect" = "s:*", "redirectclipboard" = "i:1", "redirectprinters" = "i:0", "redirectsmartcards" = "i:0", "redirectwebauthn" = "i:0" }
+consent = true
+auto = true
+expect = [
+    "It connects without asking: A33's answer was kept.",
+    "The clipboard is allowed, the drives stay off.",
+]
+require_log = ["consent: not asking: you said not to ask again for {host}", "allowed from this file: [Clipboard]", "signed in to the remote computer"]
+forbid_log = ["Allow which?", "drives: sharing"]
+
+[[case]]
+id = "A35"
+area = "connection"
+title = "The same file with a KDC proxy added: asked again"
+group = "consent-kdc-proxy"
+test_server = true
+config = "consent-kdc"
+after = ["A33"]
+answers = [["Allow which?", ""], ["Connect to ", "n"]]
+args = ["/w:1600", "/h:900"]
+rdp = { "drivestoredirect" = "s:*", "redirectclipboard" = "i:1", "redirectprinters" = "i:0", "redirectsmartcards" = "i:0", "redirectwebauthn" = "i:0", "kdcproxyname" = "s:https://kdc.invalid/KdcProxy" }
+consent = true
+auto = true
+expect = [
+    "A33's answer doesn't hold: the file sends the Kerberos requests elsewhere.",
+    "The question names the KDC proxy; the runner answers none, then no, and it doesn't connect.",
+]
+require_log = ["KDC proxy: https://kdc.invalid/KdcProxy", "Allow which?", "not connecting: the file wasn't accepted"]
+forbid_log = ["consent: not asking", "signed in to the remote computer"]
+exit = "nonzero"
+
+# --- An .rtd from someone else (review finding 7)
+# In part unattended: the export imported from the command line in the home that wrote it
+# (whole: its drive, its accepted certificate, its log file) and in others (asked; refused,
+# allowed, or with no certificate stored; the log file never), and a copy elsewhere asked
+# about: scripts/consent-smoke.sh.
+[[case]]
+id = "U25"
+area = "launcher"
+title = "Your own export comes back whole; a copy, someone else's, is asked about"
+group = "export-from-elsewhere"
+test_server = true
+requires = ["launcher"]
+launcher = true
+no_connect = true
+before = ["--import={file}", "--allow=drives"]
+args = ["--manager"]
+rdp = { "drivestoredirect" = "s:work(/tmp)" }
+env = { XDG_DATA_HOME = "local/livetest/directory-data" }
+expect = [
+    { see = "The export is written.", do = ["Right-click U25 › Export with a Password…; any password, twice; save ~/U25.rtd."] },
+    { see = "Your own export comes back with no question: U25 (2).", do = ["☰ › Import Files… › ~/U25.rtd (its password); Keep Both."] },
+    { see = "A copy asks \"Allow what these connections ask for?\", naming Drives.", do = ["$ cp ~/U25.rtd ~/U25-copy.rtd", "☰ › Import Files… › ~/U25-copy.rtd (its password)."] },
+    { see = "Cancel Import adds nothing.", do = ["Cancel Import."] },
+    { see = "Don't Allow: U25 (3) comes in without the drive.", do = ["Import ~/U25-copy.rtd again: Don't Allow; Keep Both.", "Compare U25 (2) and U25 (3) in their editors' drives."] },
+    { see = "U25 (3) connects with no drive shared.", do = ["Connect U25 (3); close it.", "Then close the manager; remove ~/U25.rtd and ~/U25-copy.rtd."] },
+]
+require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: connected"]
