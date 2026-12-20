@@ -162,6 +162,8 @@ require_log = ["rendering with EGL/GLES", "graphics: GPU pipeline"]
 id = "A2"
 area = "connection"
 title = "Wrong password, then the right one"
+# Also unattended on our own server (scripts/rt-server-smoke.sh): the server checks the
+# password, one refusal then the sign-in; and three wrong ones end it, exit 1.
 group = "wrong-password"
 args = ["/w:1600", "/h:900"]
 credentials = "wrong-first"
@@ -187,6 +189,9 @@ require_log = ["connecting to", "signed in to the remote computer"]
 id = "A6"
 area = "connection"
 title = "/admin (console session)"
+# Also unattended (scripts/rt-server-smoke.sh): rt-server sees the console session asked
+# for with /admin, not without; the unit test sign_in_switches_reach_freerdp covers the
+# switch and the file key. A real console session needs Windows.
 group = "admin-console"
 args = ["/admin", "/w:1600", "/h:900"]
 auto = true
@@ -199,6 +204,8 @@ exit = "any"
 id = "A7"
 area = "connection"
 title = "/restrictedAdmin"
+# Also unattended (scripts/rt-server-smoke.sh): signs in with no password reaching the
+# server, and fails with exit 1 when the server doesn't offer it.
 group = "restricted-admin"
 args = ["/restrictedAdmin", "/w:1600", "/h:900"]
 auto = true
@@ -213,6 +220,8 @@ allow_errors = ["RESTRICTED", "restricted", "ERRCONNECT", "nla"]
 id = "A8"
 area = "connection"
 title = "/remoteGuard"
+# Also unattended (scripts/rt-server-smoke.sh): asked for, no password asked or sent,
+# and the refusal without Kerberos (exit 1). A Remote Guard sign-in needs Windows.
 group = "remote-guard"
 args = ["/remoteGuard", "/w:1600", "/h:900"]
 auto = true
@@ -274,6 +283,8 @@ expect = [
 id = "A14"
 area = "connection"
 title = "The server ends the session"
+# Also unattended (scripts/rt-server-smoke.sh): rt-server logs off, disconnects and ends
+# with an error; the session says which and exits 0, 0 and 1. Windows's sign-out stays here.
 terminal = true
 expect = [
     { see = "The client exits, saying the remote session was logged off.", do = ["On the remote: Start › your account › Sign out."] },
