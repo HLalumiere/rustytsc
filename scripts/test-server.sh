@@ -18,7 +18,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SRC=$ROOT/vendor/FreeRDP
 BUILD=$HOME/.cache/rustytsc/test-server
 SERVER=$BUILD/server/Sample/sfreerdp-server
-BIN=$HOME/.cache/rustytsc/target/debug
+BIN=${CARGO_TARGET_DIR:-$HOME/.cache/rustytsc/target}/debug
 PORT=${PORT:-33890}
 W=$(mktemp -d /tmp/rt-test-server.XXXXXX)
 
