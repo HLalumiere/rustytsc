@@ -494,8 +494,10 @@ impl App {
     }
 
     fn host_message(&mut self, m: ToSession) {
-        if crate::flags::debug("host") && !matches!(m, ToSession::Pointer { .. } | ToSession::Release { .. } | ToSession::ClipData { .. }) {
-            eprintln!("host: {m:?}");
+        if crate::flags::debug("host") {
+            if let Some(line) = debug_line(&m) {
+                eprintln!("host: {line}");
+            }
         }
         // In its own window: the tab's input and size no longer apply.
         // The clipboard still goes through the app (a paste there of a remote copy).
@@ -1043,5 +1045,30 @@ mod tests {
         assert!(matches!(button(BTN_LEFT), Some(MouseButton::Left)));
         assert!(matches!(button(BTN_EXTRA), Some(MouseButton::X2)));
         assert!(button(0x200).is_none());
+    }
+}
+
+/// A message from the app as `--debug=host` prints it: None for the frequent ones
+/// (pointer motion, the clipboard's data). Keys show no key code, only that one went
+/// down or up: a typed password would otherwise be in the log.
+fn debug_line(m: &ToSession) -> Option<String> {
+    match m {
+        ToSession::Pointer { .. } | ToSession::Release { .. } | ToSession::ClipData { .. } => None,
+        ToSession::Key { pressed, .. } => Some(format!("Key {{ pressed: {pressed} }}")),
+        ToSession::Focus { focused, keys } => Some(format!("Focus {{ focused: {focused}, keys held: {} }}", keys.len())),
+        m => Some(format!("{m:?}")),
+    }
+}
+
+#[cfg(test)]
+mod debug_tests {
+    use super::*;
+
+    #[test]
+    fn the_host_debug_log_shows_no_key_codes() {
+        assert_eq!(debug_line(&ToSession::Key { code: 30, pressed: true }).unwrap(), "Key { pressed: true }");
+        let focus = debug_line(&ToSession::Focus { focused: true, keys: vec![29, 56] }).unwrap();
+        assert!(!focus.contains("29") && !focus.contains("56"), "{focus}");
+        assert_eq!(debug_line(&ToSession::Attach).unwrap(), "Attach");
     }
 }

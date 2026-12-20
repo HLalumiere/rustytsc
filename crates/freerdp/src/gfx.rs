@@ -654,8 +654,12 @@ unsafe extern "C" fn surface_to_cache(gfx: *mut sys::RdpgfxClientContext, pdu: *
         if rect.width == 0 || rect.height == 0 {
             return ERROR_INVALID_DATA;
         }
-        // Replaces whatever the slot held. rdpgfx checks the slot number.
-        free_cache_slot(gfx, p, pdu.cacheSlot);
+        // Replaces whatever the slot held (rdpgfx checks the slot number). Its texture
+        // goes too, even if the new picture is then refused: otherwise it would stay on
+        // the GPU uncounted, past MAX_CACHE_PIXELS.
+        if free_cache_slot(gfx, p, pdu.cacheSlot) {
+            p.ops.push(GfxOp::Evict { slot: pdu.cacheSlot });
+        }
         let px = rect.width as u64 * rect.height as u64;
         if p.cache_pixels + px > MAX_CACHE_PIXELS {
             return ERROR_NOT_ENOUGH_MEMORY;
