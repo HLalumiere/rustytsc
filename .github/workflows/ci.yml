@@ -63,8 +63,11 @@ jobs:
 
   # The smoke tests (docs/SMOKE-PLAN.md), each on a headless sway with a private bus,
   # keyring and sound server (tests/smoke/headless-env.sh): the test server end to end,
-  # the manager's tabs and the app's preferences with fake sessions, and the live cases
-  # that need no one (livetest run --unattended).
+  # the manager's tabs and the app's preferences with fake sessions, the session's window,
+  # the app's dialogs and questions, shortcuts, input, several outputs, sign-in on our own
+  # test server (tests/testserver/rt-server.c), and the live cases that need no one
+  # (livetest run --unattended). Each step runs even when an earlier one failed, so one
+  # failure doesn't hide the others.
   smoke:
     name: Smoke tests (headless desktop)
     if: github.event_name != 'schedule'
@@ -79,7 +82,7 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends $APT_PACKAGES \
             sway grim wl-clipboard dbus dbus-user-session gnome-keyring \
-            pipewire pipewire-pulse wireplumber openssl python3
+            pipewire pipewire-pulse wireplumber pulseaudio-utils openssl python3 python3-gi
       - uses: dtolnay/rust-toolchain@stable
       # The same environment as the test job's when the cache is looked up: rust-cache's
       # key covers every CARGO* variable.
@@ -100,20 +103,43 @@ jobs:
           path: ~/.cache/rustytsc/test-server
           key: test-server-${{ runner.os }}-${{ steps.freerdp.outputs.commit }}
       - name: Build
+        id: build
         run: cargo build --workspace --all-targets --locked
+      # The runner has no GPU: the sessions render with EGL on llvmpipe, and a session
+      # that falls back to no EGL fails rather than skipping what needs it.
       - name: The test server, end to end
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: bash tests/smoke/headless-env.sh bash scripts/test-server.sh
       - name: The manager's tabs
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: bash tests/smoke/headless-env.sh bash scripts/tabs-smoke.sh
       - name: The app's preferences
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: bash tests/smoke/headless-env.sh bash scripts/prefs-smoke.sh
       - name: The session's own window
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          SMOKE_REQUIRE_GPU: 1
         run: bash tests/smoke/headless-env.sh bash scripts/session-smoke.sh
       - name: The app's dialogs, manager and questions
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: bash tests/smoke/headless-env.sh bash scripts/launcher-smoke.sh
       - name: Shortcuts to the remote computer
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: bash tests/smoke/headless-env.sh bash scripts/shortcut-smoke.sh
+      - name: Keys, buttons, locks, the microphone and the bar
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: bash tests/smoke/headless-env.sh bash scripts/input-smoke.sh
+      - name: Several outputs and 125 %
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          SMOKE_REQUIRE_GPU: 1
+        run: bash tests/smoke/headless-env.sh bash scripts/outputs-smoke.sh
+      - name: Sign-in and the server's end, on our own test server
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: bash tests/smoke/headless-env.sh bash scripts/rt-server-smoke.sh
       - name: The live cases that need no one
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: bash scripts/live-smoke.sh --results-dir "$RUNNER_TEMP/live"
       - name: Logs and pictures
         if: failure()
@@ -134,8 +160,22 @@ jobs:
             /tmp/rt-launcher/*/*.log
             /tmp/rt-launcher/*/*.png
             /tmp/rt-launcher/*/*.ppm
+            /tmp/rt-launcher/U11/uris
+            /tmp/rt-launcher/U11/*.runs
+            /tmp/rt-launcher/R7/got
+            /tmp/rt-launcher/R7/out
             /tmp/rt-sway/*.log
+            /tmp/rt-input/*.log
+            /tmp/rt-input/*.ppm
+            /tmp/rt-input/got
+            /tmp/rt-input/diff
+            /tmp/rt-outputs/*.log
+            /tmp/rt-outputs/*.ppm
+            /tmp/rt-outputs/*.txt
+            /tmp/rt-outputs/*/*.log
+            /tmp/rt-rtserver/*.log
           if-no-files-found: ignore
+          retention-days: 7
 
   audit:
     name: Dependency advisories
