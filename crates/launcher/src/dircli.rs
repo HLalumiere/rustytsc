@@ -9,7 +9,7 @@ use std::process::ExitCode;
 use directory::keyring::Keyring;
 use directory::{import, Directory, Error, Kind, NodeId, Store};
 use rdpfile::trust::Redirection;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Whether a person can answer here: standard input is a terminal.
 fn interactive() -> bool {
@@ -35,16 +35,48 @@ pub fn read_password(prompt: &str) -> Option<Zeroizing<String>> {
         t.c_lflag |= libc::ECHONL;
         unsafe { libc::tcsetattr(fd, libc::TCSANOW, &t) == 0 }
     };
-    let mut line = Zeroizing::new(String::new());
-    let read = std::io::BufReader::new(&tty).read_line(&mut line);
+    let mut bytes = Zeroizing::new(Vec::new());
+    let read = read_secret_line(&tty, &mut bytes);
     if echo_off {
         unsafe { libc::tcsetattr(fd, libc::TCSANOW, &old) };
     }
     read.ok()?;
-    while line.ends_with(['\n', '\r']) {
-        line.pop();
+    while bytes.last().is_some_and(|b| matches!(b, b'\n' | b'\r')) {
+        bytes.pop();
     }
-    Some(line)
+    // The same buffer becomes the String (no copy); not text: wiped and refused.
+    match String::from_utf8(std::mem::take(&mut *bytes)) {
+        Ok(s) => Some(Zeroizing::new(s)),
+        Err(e) => {
+            e.into_bytes().zeroize();
+            None
+        }
+    }
+}
+
+/// One line from the terminal into `out`, as the session's prompt reads it: straight
+/// from the descriptor (no BufReader buffer left behind) into a buffer reserved up front
+/// (no regrowth leaving copies), the chunk wiped after.
+fn read_secret_line(mut tty: &std::fs::File, out: &mut Vec<u8>) -> std::io::Result<usize> {
+    const MAX: usize = 4096; // a terminal's line editor holds no more
+    out.reserve_exact(MAX);
+    let mut chunk = [0u8; 256];
+    let res = loop {
+        match std::io::Read::read(&mut tty, &mut chunk) {
+            Ok(0) => break Ok(out.len()),
+            Ok(n) => {
+                let room = MAX - out.len();
+                out.extend_from_slice(&chunk[..n.min(room)]);
+                if chunk[..n].contains(&b'\n') || out.len() == MAX {
+                    break Ok(out.len());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => break Err(e),
+        }
+    };
+    chunk.zeroize();
+    res
 }
 
 /// Ask a yes/no question on the terminal (no terminal: no).
@@ -89,9 +121,9 @@ pub fn describe_group_differences(diffs: &[directory::import::GroupDiff], max: u
 /// Ask whose settings same-named groups keep when they differ: `None` skips the file.
 /// With no terminal, this directory's are kept.
 fn ask_group_settings(file: &Path, diffs: &[import::GroupDiff]) -> Option<import::GroupSettings> {
-    eprintln!("Groups in {} have other settings than the same groups here (here → in the file):", file.display());
+    eprintln!("Groups in {} have other settings than the same groups here (here → in the file):", shown(file.display()));
     for l in describe_group_differences(diffs, 30) {
-        eprintln!("  {l}");
+        eprintln!("  {}", shown(l));
     }
     if !interactive() {
         eprintln!("Keeping this directory's group settings (nobody to ask: standard input isn't a terminal).");
@@ -118,9 +150,9 @@ fn ask_group_settings(file: &Path, diffs: &[import::GroupDiff]) -> Option<import
 /// Ask how to merge entries that are already there: `None` skips the file. With no
 /// terminal, both are kept.
 fn ask_conflict(file: &Path, clash: &[String]) -> Option<import::OnConflict> {
-    eprintln!("{} {} in {} {} already in the directory:", clash.len(), if clash.len() == 1 { "entry" } else { "entries" }, file.display(), if clash.len() == 1 { "is" } else { "are" });
+    eprintln!("{} {} in {} {} already in the directory:", clash.len(), if clash.len() == 1 { "entry" } else { "entries" }, shown(file.display()), if clash.len() == 1 { "is" } else { "are" });
     for c in clash.iter().take(20) {
-        eprintln!("  {c}");
+        eprintln!("  {}", shown(c));
     }
     if clash.len() > 20 {
         eprintln!("  … and {} more", clash.len() - 20);
@@ -205,8 +237,18 @@ fn save(s: &mut Store) -> Result<(), String> {
     }
 }
 
+/// Text from files or the directory as safe to print on a terminal: control characters
+/// (escape sequences, line breaks that would forge lines) and direction-changing ones as
+/// `?`. Names come from imported files, which anyone may have written.
+fn shown(s: impl std::fmt::Display) -> String {
+    s.to_string()
+        .chars()
+        .map(|c| if c.is_control() || matches!(c, '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}') { '?' } else { c })
+        .collect()
+}
+
 fn fail(e: String) -> ExitCode {
-    eprintln!("rustytsc: {e}");
+    eprintln!("rustytsc: {}", shown(e));
     ExitCode::FAILURE
 }
 
@@ -231,12 +273,12 @@ fn print_tree(dir: &Directory, id: NodeId, depth: usize, out: &mut String) {
         let indent = "  ".repeat(depth);
         match n.kind {
             Kind::Group => {
-                out.push_str(&format!("{indent}{}/\n", n.name));
+                out.push_str(&format!("{indent}{}/\n", shown(&n.name)));
                 print_tree(dir, n.id, depth + 1, out);
             }
             Kind::Connection => {
-                let host = crate::model::entry_computer(dir, n.id).map_or_else(String::new, |h| format!("  ({h})"));
-                out.push_str(&format!("{indent}{}{host}\n", n.name));
+                let host = crate::model::entry_computer(dir, n.id).map_or_else(String::new, |h| format!("  ({})", shown(h)));
+                out.push_str(&format!("{indent}{}{host}\n", shown(&n.name)));
             }
         }
     }
@@ -246,14 +288,14 @@ fn print_tree(dir: &Directory, id: NodeId, depth: usize, out: &mut String) {
 /// the session's consent dialog would ask before connecting it. The redirections in
 /// `allow` (`--allow=`) need no asking; without a terminal the others are refused.
 fn consent(path: &Path, file: &rdpfile::RdpFile, allow: &[Redirection]) -> rdpfile::RdpFile {
-    if crate::store::is_trusted(path) {
+    if crate::store::is_trusted_content(path, file) {
         return file.clone();
     }
     let a = rdpfile::trust::assess(file);
     let (mut allowed, asked): (Vec<_>, Vec<_>) = a.redirections.iter().copied().partition(|r| allow.contains(r));
     if !asked.is_empty() {
         let names: Vec<&str> = asked.iter().map(|r| r.label()).collect();
-        if confirm(&format!("{} asks for access to: {}. Allow it for this connection?", path.display(), names.join(", "))) {
+        if confirm(&format!("{} asks for access to: {}. Allow it for this connection?", shown(path.display()), names.join(", "))) {
             allowed.extend(asked);
         }
     }
@@ -292,7 +334,7 @@ pub fn import(paths: &[PathBuf], into: Option<&str>, allow: &[Redirection]) -> E
         let r = if p.is_dir() {
             import::import_folder(&mut s.dir, group, p, &consent).map(|(g, n, skipped)| {
                 for k in skipped {
-                    eprintln!("skipped: {k}");
+                    eprintln!("skipped: {}", shown(k));
                 }
                 Some((g, n))
             })
@@ -304,9 +346,9 @@ pub fn import(paths: &[PathBuf], into: Option<&str>, allow: &[Redirection]) -> E
         match r {
             Ok(Some((id, n))) => {
                 total += n;
-                println!("{} → {}", p.display(), s.dir.path(id));
+                println!("{} → {}", shown(p.display()), shown(s.dir.path(id)));
             }
-            Ok(None) => println!("{}: skipped", p.display()),
+            Ok(None) => println!("{}: skipped", shown(p.display())),
             Err(e) => return fail(format!("{}: {e}", p.display())),
         }
     }
@@ -321,7 +363,7 @@ pub fn import(paths: &[PathBuf], into: Option<&str>, allow: &[Redirection]) -> E
 fn import_rtd(dir: &mut Directory, group: NodeId, p: &Path, allow: &[Redirection]) -> Result<Option<(NodeId, usize)>, Error> {
     let mut other = match Store::open(p, None, None) {
         Err(Error::NeedPassword) => {
-            let pw = read_password(&format!("Password of {}: ", p.display())).ok_or(Error::NeedPassword)?;
+            let pw = read_password(&format!("Password of {}: ", shown(p.display()))).ok_or(Error::NeedPassword)?;
             Store::open(p, None, Some(&pw))?
         }
         other => other?,
@@ -331,7 +373,7 @@ fn import_rtd(dir: &mut Directory, group: NodeId, p: &Path, allow: &[Redirection
         let (mut allowed, asked): (Vec<_>, Vec<_>) = import::requested(&other.dir).into_iter().partition(|r| allow.contains(r));
         if !asked.is_empty() {
             let names: Vec<&str> = asked.iter().map(|r| r.label()).collect();
-            if confirm(&format!("The connections in {} ask for access to: {}. Allow it for them?", p.display(), names.join(", "))) {
+            if confirm(&format!("The connections in {} ask for access to: {}. Allow it for them?", shown(p.display()), names.join(", "))) {
                 allowed.extend(asked);
             }
         }
@@ -360,7 +402,8 @@ pub fn set_password() -> ExitCode {
     };
     let prompt = if s.has_password() { "New directory password (empty removes it): " } else { "Directory password: " };
     let Some(pw) = new_password(prompt) else { return ExitCode::FAILURE };
-    let r = if pw.is_empty() { s.set_password(None) } else { s.set_password(Some(&pw)) };
+    let keyring = Some(&Keyring as &dyn directory::Secrets);
+    let r = if pw.is_empty() { s.set_password(None, keyring) } else { s.set_password(Some(&pw), keyring) };
     if let Err(e) = r.map_err(|e| e.to_string()).and_then(|_| save(&mut s)) {
         return fail(e);
     }
@@ -370,6 +413,12 @@ pub fn set_password() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn names_from_files_reach_the_terminal_without_escapes() {
+        assert_eq!(super::shown("Lab\x1b]52;c;ZWNobw==\x07/pc\n1\u{202E}"), "Lab?]52;c;ZWNobw==?/pc?1?");
+        assert_eq!(super::shown("Büro/web01"), "Büro/web01");
+    }
+
     #[test]
     fn allow_switches_name_redirections() {
         let a = |v: &[&str]| super::allowed(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());

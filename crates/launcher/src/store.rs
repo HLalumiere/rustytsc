@@ -172,6 +172,19 @@ pub fn is_trusted(path: &Path) -> bool {
     SavedFiles::load().trusts(&p, &data)
 }
 
+/// Whether `file`, read from `path`, is the one rustytsc saved there: the bytes on disk
+/// are trusted and read as `file` does. A file swapped after it was read isn't.
+pub fn is_trusted_content(path: &Path, file: &rdpfile::RdpFile) -> bool {
+    let Ok(p) = std::fs::canonicalize(path) else { return false };
+    let Ok(data) = std::fs::read(&p) else { return false };
+    SavedFiles::load().trusts(&p, &data) && same_content(&data, file)
+}
+
+/// Whether `data` reads as `file`.
+fn same_content(data: &[u8], file: &rdpfile::RdpFile) -> bool {
+    rdpfile::RdpFile::parse_bytes(data).is_ok_and(|f| f.to_text() == file.to_text())
+}
+
 /// Record the file at `path`, which rustytsc just wrote, as trusted.
 pub fn record_saved(path: &Path) -> Result<(), String> {
     let p = std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -216,6 +229,16 @@ mod tests {
         r.push("bad\nhost", "");
         r.push("  ", "");
         assert_eq!(r.0[0].0, "PC5");
+    }
+
+    #[test]
+    fn trusted_bytes_must_be_the_file_imported() {
+        let saved = b"full address:s:pc\r\n";
+        let file = rdpfile::RdpFile::parse_bytes(saved).unwrap();
+        assert!(same_content(saved, &file));
+        // Swapped between the trust check and the import's read.
+        let other = rdpfile::RdpFile::parse_bytes(b"full address:s:pc\r\ndrivestoredirect:s:*\r\n").unwrap();
+        assert!(!same_content(saved, &other));
     }
 
     #[test]

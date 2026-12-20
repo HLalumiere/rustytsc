@@ -1455,9 +1455,13 @@ impl Manager {
                 let r = d.choose_future(Some(&m.win)).await;
                 answers.push((f.clone(), if r == "allow" { wanted } else { Vec::new() }));
             }
+            // Fails closed: a file nobody answered for (one that came in after the
+            // questions, or was unreadable then) comes in whole only if it is the very
+            // file rustytsc saved, else restricted.
             let filter = move |p: &std::path::Path, file: &rdpfile::RdpFile| match answers.iter().find(|(a, _)| a == p) {
                 Some((_, allowed)) => rdpfile::trust::restrict_for_import(file, allowed),
-                None => file.clone(),
+                None if crate::store::is_trusted_content(p, file) => file.clone(),
+                None => rdpfile::trust::restrict_for_import(file, &[]),
             };
             let Some(l) = m.launcher() else { return };
             // The group may have gone while the dialogs were up: then the top.
