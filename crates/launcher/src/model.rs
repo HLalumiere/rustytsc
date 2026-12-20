@@ -340,9 +340,26 @@ pub fn fields() -> Vec<Field> {
     [computer_field(), user_field()].into_iter().chain(Page::ALL.into_iter().flat_map(|p| groups(p).into_iter().flat_map(|g| g.fields))).collect()
 }
 
-/// The computer a file connects to (its `full address`, trimmed), if any.
+/// The computer a file connects to, as the session does: its `alternate full address`
+/// when set, else its `full address`, with the port a `server port` gives. An address
+/// that can't be read is named as written. `None` without one.
 pub fn computer(f: &RdpFile) -> Option<String> {
-    f.get_str("full address").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+    if let Some(t) = f.config().target {
+        return Some(t.to_string());
+    }
+    let raw = |k| f.get_str(k).map(str::trim).filter(|s| !s.is_empty());
+    raw("alternate full address").or_else(|| raw("full address")).map(str::to_string)
+}
+
+/// [`computer`] for a directory entry, from the settings it has or inherits.
+pub fn entry_computer(dir: &directory::Directory, id: directory::NodeId) -> Option<String> {
+    let mut f = RdpFile::new();
+    for k in ["full address", "alternate full address", "server port"] {
+        if let Some((v, _)) = directory::resolve::setting(dir, id, k) {
+            f.set(k, v.to_rdp());
+        }
+    }
+    computer(&f)
 }
 
 /// Drop a signature: an edited file no longer matches it (mstsc does the same when it
@@ -494,6 +511,33 @@ mod tests {
         assert!(f.get("gatewayhostname").is_none());
         field("full address").set(&mut f, &Value::Text(" pc.example ".into()));
         assert_eq!(computer(&f).as_deref(), Some("pc.example"));
+    }
+
+    #[test]
+    fn computer_is_where_the_session_connects() {
+        let c = |s: &str| computer(&RdpFile::parse_str(s));
+        assert_eq!(c("full address:s:pc.example\n").as_deref(), Some("pc.example"));
+        assert_eq!(c("full address:s:pc.example:3390\n").as_deref(), Some("pc.example:3390"));
+        assert_eq!(c("full address:s:pc.example\nalternate full address:s:alt.example\n").as_deref(), Some("alt.example"));
+        assert_eq!(c("alternate full address:s:alt.example\n").as_deref(), Some("alt.example"));
+        assert_eq!(c("full address:s:pc.example:3390\nserver port:i:4000\n").as_deref(), Some("pc.example:4000"));
+        assert_eq!(c("full address:s:pc.example\nalternate full address:s: \n").as_deref(), Some("pc.example"));
+        assert_eq!(c("full address:s:pc.example\nalternate full address:s:alt:x\n").as_deref(), Some("alt:x"));
+        assert_eq!(c("full address:s: \n"), None);
+    }
+
+    #[test]
+    fn entry_computer_reads_inherited_settings() {
+        use directory::Value as DV;
+        let mut d = directory::Directory::new();
+        let g = d.add(d.root, directory::Kind::Group, "Work").unwrap();
+        let pc = d.add(g, directory::Kind::Connection, "PC").unwrap();
+        d.get_mut(g).unwrap().settings.insert("server port".into(), DV::Int(4000));
+        d.get_mut(pc).unwrap().settings.insert("full address".into(), DV::Str("pc.example".into()));
+        assert_eq!(entry_computer(&d, pc).as_deref(), Some("pc.example:4000"));
+        d.get_mut(pc).unwrap().settings.insert("alternate full address".into(), DV::Str("alt.example".into()));
+        assert_eq!(entry_computer(&d, pc).as_deref(), Some("alt.example:4000"));
+        assert_eq!(entry_computer(&d, g), None);
     }
 
     #[test]

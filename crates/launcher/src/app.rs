@@ -644,7 +644,7 @@ impl Launcher {
         let added = {
             let mut store = self.directory.borrow_mut();
             let Some(s) = store.as_mut() else { return };
-            let stem = file.get_str("full address").unwrap_or("Connection").replace('/', "∕");
+            let stem = crate::model::computer(&file).unwrap_or_else(|| "Connection".into()).replace('/', "∕");
             let root = s.dir.root;
             let taken = |d: &directory::Directory, n: &str| d.children(root).iter().any(|c| c.name.eq_ignore_ascii_case(n));
             let name = (1..).map(|i| if i == 1 { stem.clone() } else { format!("{stem} ({i})") }).find(|n| !taken(&s.dir, n)).unwrap_or(stem);
@@ -951,7 +951,7 @@ impl Launcher {
             match s.dir.get(node) {
                 Some(n) if n.kind == Kind::Connection => {
                     let file = resolve::to_rdp(&s.dir, node);
-                    let host = file.get_str("full address").unwrap_or_default().to_string();
+                    let host = crate::model::computer(&file).unwrap_or_default();
                     // "Always ask for credentials" (the file's key or `/prompt`): the computer's
                     // account is asked for, as mstsc does, not given from the directory.
                     let ask = always_asks(&file, pass);

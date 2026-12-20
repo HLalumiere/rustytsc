@@ -71,6 +71,17 @@ impl Address {
     }
 }
 
+impl std::fmt::Display for Address {
+    /// `host`, or `host:port` (`[v6]:port`) when the port isn't 3389: what [`Address::parse`] reads back.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (self.port, self.host.contains(':')) {
+            (DEFAULT_PORT, _) => f.write_str(&self.host),
+            (port, true) => write!(f, "[{}]:{port}", self.host),
+            (port, false) => write!(f, "{}:{port}", self.host),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DisplayConfig {
     pub screen_mode: ScreenMode,
@@ -373,6 +384,10 @@ mod tests {
         assert_eq!(p("srv:0"), None);
         assert_eq!(p("[fe80::1]:0"), None);
         assert_eq!(p("  "), None);
+        for s in ["srv", "srv:3390", "[fe80::1]:4000", "fe80::1"] {
+            assert_eq!(p(s).unwrap().to_string(), s);
+        }
+        assert_eq!(p("[fe80::1]").unwrap().to_string(), "fe80::1");
     }
 
     #[test]

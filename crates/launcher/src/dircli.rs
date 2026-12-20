@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use directory::keyring::Keyring;
-use directory::{import, resolve, Directory, Error, Kind, NodeId, Store};
+use directory::{import, Directory, Error, Kind, NodeId, Store};
 use rdpfile::trust::Redirection;
 use zeroize::Zeroizing;
 
@@ -235,10 +235,7 @@ fn print_tree(dir: &Directory, id: NodeId, depth: usize, out: &mut String) {
                 print_tree(dir, n.id, depth + 1, out);
             }
             Kind::Connection => {
-                let host = match resolve::setting(dir, n.id, "full address") {
-                    Some((directory::Value::Str(h), _)) if !h.is_empty() => format!("  ({h})"),
-                    _ => String::new(),
-                };
+                let host = crate::model::entry_computer(dir, n.id).map_or_else(String::new, |h| format!("  ({h})"));
                 out.push_str(&format!("{indent}{}{host}\n", n.name));
             }
         }

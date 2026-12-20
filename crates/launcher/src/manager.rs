@@ -1642,12 +1642,9 @@ fn collect_rdp(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>, depth: 
     }
 }
 
-/// The computer a connection reaches (its effective `full address`).
+/// The computer a connection reaches (see [`model::entry_computer`](crate::model::entry_computer)).
 fn computer(dir: &directory::Directory, id: NodeId) -> String {
-    match resolve::setting(dir, id, "full address") {
-        Some((directory::Value::Str(h), _)) => h,
-        _ => String::new(),
-    }
+    crate::model::entry_computer(dir, id).unwrap_or_default()
 }
 
 /// Whether a connection matches a search (lower case): its name, computer, notes or path.
