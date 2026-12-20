@@ -208,11 +208,11 @@ sound_plays() {
     srv_wait "^rt-server: connection $c: sound: client version [0-9]+, [1-9][0-9]* formats: " 10 \
         || { fail "$what: the client's sound formats never reached connection $c"; return 1; }
     pass "$what: the client joined rdpsnd on connection $c"
-    rt_command "@$c sound start" "^rt-server: (connection $c: sound: start|control: no signed-in connection $c)" 5 > /dev/null
+    rt_command "@$c sound start" "^rt-server: (connection $c: sound: start|control: no signed-in connection $c)" 5
     srv_wait "^rt-server: connection $c: sound: playing format [0-9]+ .*, silence, " 5 \
         || { fail "$what: connection $c doesn't play"; return 1; }
     sleep 3
-    rt_command "@$c sound status" "^rt-server: connection $c: sound: status: " 5 > /dev/null
+    rt_command "@$c sound status" "^rt-server: connection $c: sound: status: " 5
     line=$(srv | grep -aE "^rt-server: connection $c: sound: status: " | tail -1)
     read -r b cf p u d <<< "$(sed -nE 's/.*played [0-9]+ ms, ([0-9]+) blocks, ([0-9]+) confirms, ([0-9]+) blocks played, ([0-9]+) with no delay, (delay ([0-9]+) ms|no delay).*/\1 \2 \3 \4 \6/p' <<< "$line")"
     if [ -z "${b:-}" ]; then
@@ -247,7 +247,7 @@ clip_reaches() {
         sleep 0.2
     done
     m=$(mark "$W/rt-server.log")
-    rt_command "@$c clip get 13" "^rt-server: (connection $c: clip (data |: )|control: no signed-in connection $c)" 10 > /dev/null
+    rt_command "@$c clip get 13" "^rt-server: (connection $c: clip (data |: )|control: no signed-in connection $c)" 10
     got=$(since "$W/rt-server.log" "$m" | grep -aE "^rt-server: (connection $c: clip|control: no signed-in)" | tail -1)
     grep -qF ": $len bytes sha256=$sha text=\"$text\"" <<< "$got" \
         && pass "$what reaches connection $c exactly (\"$text\")" \
@@ -261,7 +261,7 @@ from_server() {
     focus
     m=$(mark "$W/rt-server.log")
     if ! stale "$what"; then
-        rt_command "@$c clip text $text" "^rt-server: (connection $c: clip offered 1 formats|control: no signed-in connection $c)" 5 > /dev/null
+        rt_command "@$c clip text $text" "^rt-server: (connection $c: clip offered 1 formats|control: no signed-in connection $c)" 5
         for _ in $(seq 50); do
             since "$W/rt-server.log" "$m" | grep -aqE "^rt-server: connection $c: clip client took our formats$" && break
             sleep 0.2
@@ -280,7 +280,7 @@ drive_listed() {
     srv_wait "^rt-server: connection $c: device drive home \(id [0-9]+\)$" 10 \
         && pass "$what: the home drive reaches connection $c" \
         || { fail "$what: no home drive at connection $c ($(srv | grep -a "connection $c: \(device\|rdpdr\)" | tail -2 | tr '\n' ';'))"; return 1; }
-    rt_command "@$c drive list home" "^rt-server: (connection $c: drive (list home /: [0-9]+ entries|.*failed|busy|.*no such drive|.*no drives)|control: no signed-in connection $c)" 10 > /dev/null
+    rt_command "@$c drive list home" "^rt-server: (connection $c: drive (list home /: [0-9]+ entries|.*failed|busy|.*no such drive|.*no drives)|control: no signed-in connection $c)" 10
     line=$(srv | grep -aE "^rt-server: connection $c: drive (list home /: |busy|.*failed|.*no such drive|.*no drives)" | tail -1)
     srv_grep "^rt-server: connection $c: drive entry home /: ${file//./\\.}$" \
         && pass "$what: connection $c lists the home drive, $file there (${line#*: drive list home /: })" \
@@ -336,7 +336,7 @@ fi
 
 # --- The break ----------------------------------------------------------------------------
 if [ "$BY" = server ]; then
-    rt_command "@$C1 drop" "^rt-server: connection $C1: drop$" 5 > /dev/null \
+    rt_command "@$C1 drop" "^rt-server: connection $C1: drop$" 5 \
         && pass "A24: the server ends connection $C1 (drop: no PDU)" || fail "A24: the server didn't drop connection $C1"
 else
     expect "A24: 'test: cut 1 TCP socket(s) to the server'" log_wait "^test: cut 1 TCP socket\(s\) to the server$" $(( DROP_AFTER + 10 ))
@@ -381,7 +381,7 @@ if [ -n "$C2" ]; then
     drive_listed "$C2" "after-$TAG.txt" "A24 after"
     # The control: the old connection's number takes no command, so it answered none of
     # the checks above.
-    rt_command "@$C1 drive list home" "^rt-server: control: no signed-in connection $C1$" 5 > /dev/null \
+    rt_command "@$C1 drive list home" "^rt-server: control: no signed-in connection $C1$" 5 \
         && pass "A24 (control): the old connection $C1 takes no command" || fail "A24 (control): the old connection $C1 still takes commands"
 fi
 
