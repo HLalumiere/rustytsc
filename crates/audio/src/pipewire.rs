@@ -400,6 +400,11 @@ impl Stream {
         // The context lives as long as the stream.
         !is_dead(unsafe { (*self.ctx).state.load(Ordering::Acquire) })
     }
+
+    /// True once a sink plays the stream.
+    pub fn is_streaming(&self) -> bool {
+        unsafe { (*self.ctx).state.load(Ordering::Acquire) == STATE_STREAMING }
+    }
 }
 
 impl Drop for Stream {

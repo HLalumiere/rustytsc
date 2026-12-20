@@ -17,7 +17,7 @@ pub struct Output {
     /// The format last asked for, to reopen it when the output stops.
     cfg: Option<Config>,
     volume: Option<(u16, u16)>,
-    /// When a player was last opened.
+    /// When a player was last opened, or PulseAudio last tried for it.
     tried: Option<Instant>,
     /// Reopening failed: say so once, not at every try.
     failing: bool,
@@ -65,6 +65,25 @@ fn due(tried: Option<Instant>, now: Instant) -> bool {
     tried.is_none_or(|t| now.saturating_duration_since(t) >= RETRY)
 }
 
+/// What [`Output::play`] does first.
+#[derive(Debug, PartialEq, Eq)]
+enum Next {
+    Keep,
+    /// No player, or it stopped for good ([`Output::reopen`] paces itself).
+    Reopen,
+    /// The player plays into a PipeWire stream no sink takes: try PulseAudio again.
+    TryPulse,
+}
+
+/// [`Next`] for a player that is `(alive, wants_pulse)`, if any; `due`: may retry now.
+fn next(player: Option<(bool, bool)>, due: bool) -> Next {
+    match player {
+        None | Some((false, _)) => Next::Reopen,
+        Some((true, true)) if due => Next::TryPulse,
+        Some(_) => Next::Keep,
+    }
+}
+
 impl freerdp::AudioOutput for Output {
     /// Keeps the open player when the format is the same (the server reopens often) and
     /// it still plays.
@@ -84,8 +103,16 @@ impl freerdp::AudioOutput for Output {
     }
 
     fn play(&mut self, samples: &[i16]) -> u32 {
-        if !self.player.as_ref().is_some_and(Player::is_alive) {
-            self.reopen();
+        let state = self.player.as_ref().map(|p| (p.is_alive(), p.wants_pulse()));
+        match next(state, due(self.tried, Instant::now())) {
+            Next::Keep => {}
+            Next::Reopen => self.reopen(),
+            Next::TryPulse => {
+                self.tried = Some(Instant::now());
+                if self.player.as_mut().is_some_and(|p| p.try_pulse().is_ok()) {
+                    eprintln!("audio: PulseAudio answers; through PulseAudio");
+                }
+            }
         }
         self.player.as_ref().map_or(0, |p| p.play(samples))
     }
@@ -118,5 +145,14 @@ mod tests {
         assert!(due(Some(now), now + RETRY));
         // A clock that seems to go back doesn't retry at once.
         assert!(!due(Some(now + RETRY), now));
+    }
+
+    #[test]
+    fn a_stream_no_sink_plays_gives_way_to_pulseaudio_now_and_then() {
+        assert_eq!(next(None, false), Next::Reopen);
+        assert_eq!(next(Some((false, true)), false), Next::Reopen);
+        assert_eq!(next(Some((true, false)), true), Next::Keep);
+        assert_eq!(next(Some((true, true)), false), Next::Keep);
+        assert_eq!(next(Some((true, true)), true), Next::TryPulse);
     }
 }

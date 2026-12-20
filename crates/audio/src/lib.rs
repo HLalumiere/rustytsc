@@ -174,6 +174,9 @@ enum Output {
 pub struct Player {
     shared: Arc<Shared>,
     output: Option<Output>,
+    /// The PipeWire stream was kept only because PulseAudio failed while nothing played
+    /// it: PulseAudio is worth trying again until a sink takes the stream.
+    unlinked: bool,
 }
 
 impl Player {
@@ -209,22 +212,24 @@ impl Player {
             }
         };
         let choice = std::env::var(OUTPUT_ENV).unwrap_or_default();
-        let output = match choice.as_str() {
-            "pulse" => Output::Pulse(Self::pulse(&shared, feed())?),
+        // The bool: an unlinked PipeWire stream kept because PulseAudio failed.
+        let (output, unlinked) = match choice.as_str() {
+            "pulse" => (Output::Pulse(Self::pulse(&shared, feed())?), false),
             "pipewire" => match pipewire(feed())? {
-                pipewire::Opened::Playing(s) | pipewire::Opened::Unlinked(s) => Output::PipeWire(s),
+                pipewire::Opened::Playing(s) | pipewire::Opened::Unlinked(s) => (Output::PipeWire(s), false),
             },
             _ if PULSE_FIRST.load(Ordering::Relaxed) => match Self::pulse(&shared, feed()) {
-                Ok(t) => Output::Pulse(t),
+                Ok(t) => (Output::Pulse(t), false),
                 Err(e) => {
                     note(&format!("{e}; through PipeWire"));
                     match pipewire(feed())? {
-                        pipewire::Opened::Playing(s) | pipewire::Opened::Unlinked(s) => Output::PipeWire(s),
+                        pipewire::Opened::Playing(s) => (Output::PipeWire(s), false),
+                        pipewire::Opened::Unlinked(s) => (Output::PipeWire(s), true),
                     }
                 }
             },
             _ => match pipewire(feed()) {
-                Ok(pipewire::Opened::Playing(s)) => Output::PipeWire(s),
+                Ok(pipewire::Opened::Playing(s)) => (Output::PipeWire(s), false),
                 // Most likely PipeWire runs beside the real sound server (for video, or
                 // with no audio device); PulseAudio may reach it. If not, keep the stream.
                 Ok(pipewire::Opened::Unlinked(s)) => match Self::pulse(&shared, feed()) {
@@ -232,21 +237,40 @@ impl Player {
                         note("PipeWire has no sink for the stream; through PulseAudio");
                         drop(s);
                         PULSE_FIRST.store(true, Ordering::Relaxed);
-                        Output::Pulse(t)
+                        (Output::Pulse(t), false)
                     }
                     Err(e) => {
                         note(&format!("PipeWire has no sink for the stream yet ({e}); through PipeWire"));
-                        Output::PipeWire(s)
+                        (Output::PipeWire(s), true)
                     }
                 },
                 Err(e) => {
                     note(&format!("{e}; through PulseAudio"));
-                    Output::Pulse(Self::pulse(&shared, feed())?)
+                    (Output::Pulse(Self::pulse(&shared, feed())?), false)
                 }
             },
         };
         shared.stats.open.store(true, Ordering::Relaxed);
-        Ok(Self { shared, output: Some(output) })
+        Ok(Self { shared, output: Some(output), unlinked })
+    }
+
+    /// True while the sound goes into a PipeWire stream no sink plays, kept only because
+    /// PulseAudio failed: [`Self::try_pulse`] may do better.
+    pub fn wants_pulse(&self) -> bool {
+        self.unlinked && matches!(&self.output, Some(Output::PipeWire(s)) if !s.is_streaming())
+    }
+
+    /// Move to PulseAudio from a PipeWire stream no sink plays, keeping what is queued.
+    /// On failure the PipeWire stream stays.
+    pub fn try_pulse(&mut self) -> Result<(), String> {
+        let cfg = self.shared.buffer.lock().unwrap_or_else(PoisonError::into_inner).config();
+        let feed = Feed { cfg, opened: Instant::now(), was_playing: false, last: buffer::Counters::default(), output: None };
+        let t = Self::pulse(&self.shared, feed)?;
+        self.output = Some(Output::Pulse(t));
+        self.unlinked = false;
+        PULSE_FIRST.store(true, Ordering::Relaxed);
+        self.shared.stats.open.store(true, Ordering::Relaxed);
+        Ok(())
     }
 
     /// The PulseAudio stream and the thread that writes to it.
