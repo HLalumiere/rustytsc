@@ -11,22 +11,29 @@
  *   clip text TEXT       our clipboard holds TEXT (UTF-8 as given) as CF_UNICODETEXT
  *   clip offer KIND...   our clipboard holds these, each a known content (clip-smoke.sh
  *                        knows them too): text (accents and an emoji), big (about 1 MB
- *                        of text), dib (a 3x2 picture), html ("HTML Format"), rtf ("Rich
- *                        Text Format"), files (two files), huge (a file of 1 PiB
+ *                        of text), toobig (text of just over 64 MiB, past the client's
+ *                        limit), dib (a 3x2 picture: CF_DIB, 24 bits, bottom-up), dibv5
+ *                        (the same as CF_DIBV5: 32 bits, BI_BITFIELDS, top-down), png (the
+ *                        same as "PNG"), html ("HTML Format"), rtf ("Rich Text
+ *                        Format"), files (two files), huge (a file of 1 PiB
  *                        declared; huge=BYTES, of that size, over 16 MiB), unsized (a
- *                        file with no size listed, 1 PiB when asked), none (empty).
+ *                        file with no size listed, 1 PiB when asked; unsized=BYTES,
+ *                        that when asked), none (empty).
  *                        Past their first 16 MiB, files' ranges are refused: a client
  *                        that copies a huge one anyway stops there
  *   clip get FORMAT      ask the client for its data in FORMAT: a number (0x.. or
  *                        decimal), a name from its last list, or text (13) or dib (8)
  *   clip read INDEX      read the client's file INDEX (of the last file list it sent us)
  *                        whole: its size, then ranges; logged with its sha256
+ *   clip read cancel     give up the read under way (a new file list does too)
  *   clip withhold on|off the client's data requests go unanswered
  *   clip corrupt on|off  one byte of what is sent or received is changed (a control: the
  *                        checks on it must fail)
  *   clip delay MS        each file range sent waits that long first
  * Each is answered "connection N: clip ...".
  */
+#include <errno.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -52,6 +59,7 @@
 #define ID_RTF 0xC101
 #define ID_FILES 0xC102
 #define ID_CONTENTS 0xC103
+#define ID_PNG 0xC104
 
 #define MAX_FORMATS 32
 #define MAX_FILES 8
@@ -59,13 +67,16 @@
 #define READ_CHUNK (256 * 1024)
 /* The largest client file it reads. */
 #define READ_MAX (256ULL * 1024 * 1024)
-/* The "huge" and "unsized" files: 1 PiB (or huge=BYTES). */
+/* The "huge" and "unsized" files: 1 PiB (or huge=BYTES, unsized=BYTES). */
 #define HUGE_SIZE (1ULL << 50)
 /* Past this, a file's ranges are refused: a client that copies a huge file anyway stops
  * there, and never fills a disk. */
 #define SERVE_MAX (16ULL * 1024 * 1024)
 /* Lines of the "big" text: about 1 MB (68 bytes a line with LF). */
 #define BIG_LINES 15420
+/* The "toobig" text: as many UTF-16 characters, and a NUL: 2 bytes past the client's
+ * 64 MiB. */
+#define TOOBIG_CHARS (32ULL * 1024 * 1024)
 
 /* One format we hold, with its data (the files: their list). */
 typedef struct
@@ -113,6 +124,7 @@ typedef struct
 	UINT32 next_stream;
 	BOOL withhold, corrupt;
 	UINT32 delay_ms;
+	HANDLE stopping; /* set when the connection goes: a "delay" ends at once */
 } rtClip;
 
 static rtClip* clip_of(rtPeerContext* c)
@@ -328,12 +340,14 @@ static BYTE* big_text(size_t* len)
 	return out;
 }
 
-/* The 3x2 picture as a CF_DIB: 24 bits, bottom-up, rows padded to 4 bytes. Top row red,
- * green, blue; bottom row yellow, magenta, cyan. */
+/* The 3x2 picture (RGB): top row red, green, blue; bottom row yellow, magenta, cyan. */
+static const BYTE PICTURE[2][3][3] = { { { 0xFF, 0, 0 }, { 0, 0xFF, 0 }, { 0, 0, 0xFF } },
+	                                   { { 0xFF, 0xFF, 0 }, { 0xFF, 0, 0xFF }, { 0, 0xFF, 0xFF } } };
+
+/* The picture as a CF_DIB: 24 bits, bottom-up, rows padded to 4 bytes. */
 static BYTE* dib_picture(size_t* len)
 {
-	static const BYTE rows[2][3][3] = { { { 0xFF, 0, 0 }, { 0, 0xFF, 0 }, { 0, 0, 0xFF } },
-		                                { { 0xFF, 0xFF, 0 }, { 0xFF, 0, 0xFF }, { 0, 0xFF, 0xFF } } };
+	const BYTE(*rows)[3][3] = PICTURE;
 	const size_t stride = 12;
 	*len = 40 + 2 * stride;
 	BYTE* d = calloc(1, *len);
@@ -358,22 +372,149 @@ static BYTE* dib_picture(size_t* len)
 	return d;
 }
 
+static void put32(BYTE* d, UINT32 v)
+{
+	memcpy(d, &v, 4);
+}
+
+/* The picture as a CF_DIBV5, as Windows puts screenshots on the clipboard: a 124-byte
+ * BITMAPV5HEADER (BI_BITFIELDS, BGRA masks, sRGB), 32 bits, top-down (a negative
+ * height), every pixel opaque. */
+static BYTE* dibv5_picture(size_t* len)
+{
+	*len = 124 + 2 * 12;
+	BYTE* d = calloc(1, *len);
+	if (!d)
+		return NULL;
+	put32(d, 124);
+	put32(d + 4, 3);
+	put32(d + 8, (UINT32)-2); /* top-down */
+	d[12] = 1;
+	d[14] = 32;
+	put32(d + 16, 3); /* BI_BITFIELDS */
+	put32(d + 20, 2 * 12);
+	put32(d + 40, 0x00FF0000);
+	put32(d + 44, 0x0000FF00);
+	put32(d + 48, 0x000000FF);
+	put32(d + 52, 0xFF000000);
+	put32(d + 56, 0x73524742); /* LCS_sRGB */
+	put32(d + 108, 4);         /* LCS_GM_IMAGES */
+	for (size_t y = 0; y < 2; y++)
+		for (size_t x = 0; x < 3; x++)
+		{
+			BYTE* px = d + 124 + y * 12 + x * 4;
+			px[0] = PICTURE[y][x][2];
+			px[1] = PICTURE[y][x][1];
+			px[2] = PICTURE[y][x][0];
+			px[3] = 0xFF;
+		}
+	return d;
+}
+
+static UINT32 crc32_of(const BYTE* d, size_t n)
+{
+	UINT32 c = 0xFFFFFFFF;
+	for (size_t i = 0; i < n; i++)
+	{
+		c ^= d[i];
+		for (int k = 0; k < 8; k++)
+			c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1)));
+	}
+	return ~c;
+}
+
+static void put32be(BYTE* d, UINT32 v)
+{
+	d[0] = (BYTE)(v >> 24);
+	d[1] = (BYTE)(v >> 16);
+	d[2] = (BYTE)(v >> 8);
+	d[3] = (BYTE)v;
+}
+
+/* A PNG chunk at d: length, kind, body (already at d + 8), CRC. Its whole size. */
+static size_t png_chunk(BYTE* d, const char* kind, size_t n)
+{
+	put32be(d, (UINT32)n);
+	memcpy(d + 4, kind, 4);
+	put32be(d + 8 + n, crc32_of(d + 4, n + 4));
+	return n + 12;
+}
+
+/* The picture as a PNG: RGB, 8 bits, its zlib data stored (not compressed), byte for
+ * byte what clipdata.py png makes. */
+static BYTE* png_picture(size_t* len)
+{
+	BYTE raw[2 * 10] = { 0 };
+	for (size_t y = 0; y < 2; y++)
+		memcpy(raw + y * 10 + 1, PICTURE[y], 9); /* filter 0, then the row */
+	UINT32 a = 1, b = 0;
+	for (size_t i = 0; i < sizeof(raw); i++)
+	{
+		a = (a + raw[i]) % 65521;
+		b = (b + a) % 65521;
+	}
+	const size_t zlen = 2 + 5 + sizeof(raw) + 4;
+	*len = 8 + (12 + 13) + (12 + zlen) + 12;
+	BYTE* d = calloc(1, *len);
+	if (!d)
+		return NULL;
+	size_t at = 0;
+	memcpy(d, "\x89PNG\r\n\x1a\n", 8);
+	at = 8;
+	BYTE* h = d + at + 8;
+	put32be(h, 3);
+	put32be(h + 4, 2);
+	h[8] = 8; /* depth */
+	h[9] = 2; /* RGB */
+	at += png_chunk(d + at, "IHDR", 13);
+	BYTE* z = d + at + 8;
+	z[0] = 0x78;
+	z[1] = 0x01;
+	z[2] = 0x01; /* the last block, stored */
+	z[3] = (BYTE)sizeof(raw);
+	z[4] = 0;
+	z[5] = (BYTE)~sizeof(raw);
+	z[6] = 0xFF;
+	memcpy(z + 7, raw, sizeof(raw));
+	put32be(z + 7 + sizeof(raw), (b << 16) | a);
+	at += png_chunk(d + at, "IDAT", zlen);
+	at += png_chunk(d + at, "IEND", 0);
+	*len = at;
+	return d;
+}
+
+/* The "toobig" text: TOOBIG_CHARS of "x" as UTF-16LE, NUL-terminated. */
+static BYTE* toobig_text(size_t* len)
+{
+	*len = (size_t)(TOOBIG_CHARS + 1) * 2;
+	BYTE* d = calloc(1, *len);
+	if (!d)
+		return NULL;
+	for (size_t i = 0; i < TOOBIG_CHARS; i++)
+		d[2 * i] = 'x';
+	return d;
+}
+
 /* CF_HTML of a fragment: the header's offsets, then the document, NUL-terminated. Sets
  * `*frag_at` to where the fragment starts. */
 static BYTE* cf_html(const char* fragment, size_t* len, size_t* frag_at)
 {
 	char body[512] = { 0 };
-	(void)snprintf(body, sizeof(body),
-	               "<html><body>\r\n<!--StartFragment-->%s<!--EndFragment-->\r\n</body></html>",
-	               fragment);
+	const int bn = snprintf(body, sizeof(body),
+	                        "<html><body>\r\n<!--StartFragment-->%s<!--EndFragment-->\r\n</body></html>",
+	                        fragment);
+	const char* start = strstr(body, "<!--StartFragment-->");
+	const char* end = strstr(body, "<!--EndFragment-->");
+	if (bn < 0 || (size_t)bn >= sizeof(body) || !start || !end)
+		return NULL; /* the fragment doesn't fit */
 	const char* fmt = "Version:0.9\r\nStartHTML:%010zu\r\nEndHTML:%010zu\r\nStartFragment:%010zu\r\n"
 	                  "EndFragment:%010zu\r\n";
 	char head[256] = { 0 };
 	const size_t hlen =
 	    (size_t)snprintf(head, sizeof(head), fmt, (size_t)0, (size_t)0, (size_t)0, (size_t)0);
 	const size_t blen = strlen(body);
-	const size_t sf = (size_t)(strstr(body, "<!--StartFragment-->") - body) + 20;
-	const size_t ef = (size_t)(strstr(body, "<!--EndFragment-->") - body);
+	const size_t sf = (size_t)(start - body) + 20;
+	const size_t ef = (size_t)(end - body);
 	(void)snprintf(head, sizeof(head), fmt, hlen, hlen + blen, hlen + sf, hlen + ef);
 	*len = hlen + blen + 1;
 	BYTE* d = malloc(*len);
@@ -430,10 +571,25 @@ static BOOL offer_kind(rtClip* k, const char* kind)
 		BYTE* d = big_text(&len);
 		return hold(k, CF_UNICODE_ID, NULL, d, len, len / 2 & ~(size_t)1);
 	}
+	if (strcmp(kind, "toobig") == 0)
+	{
+		BYTE* d = toobig_text(&len);
+		return hold(k, CF_UNICODE_ID, NULL, d, len, 0);
+	}
 	if (strcmp(kind, "dib") == 0)
 	{
 		BYTE* d = dib_picture(&len);
 		return hold(k, CF_DIB_ID, NULL, d, len, 40);
+	}
+	if (strcmp(kind, "dibv5") == 0)
+	{
+		BYTE* d = dibv5_picture(&len);
+		return hold(k, CF_DIBV5_ID, NULL, d, len, 124);
+	}
+	if (strcmp(kind, "png") == 0)
+	{
+		BYTE* d = png_picture(&len);
+		return hold(k, ID_PNG, "PNG", d, len, 8 + 25 + 8 + 7 + 2); /* a pixel's byte */
 	}
 	if (strcmp(kind, "html") == 0)
 	{
@@ -446,7 +602,8 @@ static BOOL offer_kind(rtClip* k, const char* kind)
 		return hold(k, ID_RTF, "Rich Text Format", copy_of(rtf, sizeof(rtf)), sizeof(rtf), 12);
 	}
 	const BOOL huge = strcmp(kind, "huge") == 0 || strncmp(kind, "huge=", 5) == 0;
-	if (strcmp(kind, "files") == 0 || huge || strcmp(kind, "unsized") == 0)
+	const BOOL unsized = strcmp(kind, "unsized") == 0 || strncmp(kind, "unsized=", 8) == 0;
+	if (strcmp(kind, "files") == 0 || huge || unsized)
 	{
 		if (k->nfiles)
 			return FALSE; /* one list at a time */
@@ -456,22 +613,20 @@ static BOOL offer_kind(rtClip* k, const char* kind)
 			k->files[1] = (rtFile){ "beta é.bin", 1500000, TRUE };
 			k->nfiles = 2;
 		}
-		else if (huge)
-		{
-			UINT64 size = HUGE_SIZE;
-			if (kind[4] == '=')
-			{
-				char* end = NULL;
-				size = strtoull(kind + 5, &end, 10);
-				if (!end || *end || end == kind + 5 || size <= SERVE_MAX)
-					return FALSE;
-			}
-			k->files[0] = (rtFile){ "huge.bin", size, TRUE };
-			k->nfiles = 1;
-		}
 		else
 		{
-			k->files[0] = (rtFile){ "unsized.bin", HUGE_SIZE, FALSE };
+			/* huge[=BYTES], unsized[=BYTES]: over 16 MiB. */
+			UINT64 size = HUGE_SIZE;
+			const char* eq = strchr(kind, '=');
+			if (eq)
+			{
+				char* end = NULL;
+				errno = 0;
+				size = strtoull(eq + 1, &end, 10);
+				if (!end || *end || end == eq + 1 || errno || size <= SERVE_MAX)
+					return FALSE;
+			}
+			k->files[0] = (rtFile){ huge ? "huge.bin" : "unsized.bin", size, huge };
 			k->nfiles = 1;
 		}
 		BYTE* d = file_list(k, &len);
@@ -526,10 +681,20 @@ static UINT on_client_caps(CliprdrServerContext* ctx, const CLIPRDR_CAPABILITIES
 	return CHANNEL_RC_OK;
 }
 
+/* A string the client sent (UTF-8), escaped for a log line (a newline in it can't make a
+ * line of its own). */
+static void escaped(const char* s, size_t max, char* out, size_t cap)
+{
+	if (!text_of_bytes((const BYTE*)s, strnlen(s, max), out, cap))
+		(void)snprintf(out, cap, "(too long)");
+}
+
 static UINT on_temp_dir(CliprdrServerContext* ctx, const CLIPRDR_TEMP_DIRECTORY* t)
 {
 	rtClip* k = ctx->custom;
-	rt_say("connection %u: clip client temp directory \"%.200s\"", k->c->id, t->szTempDir);
+	char dir[300] = { 0 };
+	escaped(t->szTempDir, sizeof(t->szTempDir), dir, sizeof(dir));
+	rt_say("connection %u: clip client temp directory \"%s\"", k->c->id, dir);
 	return CHANNEL_RC_OK;
 }
 
@@ -551,10 +716,13 @@ static UINT on_client_list(CliprdrServerContext* ctx, const CLIPRDR_FORMAT_LIST*
 			               name ? name : "");
 			k->ntheirs++;
 		}
+		char shown[200] = { 0 };
+		if (name)
+			escaped(name, 256, shown, sizeof(shown));
 		if (at < sizeof(line))
 			at += (size_t)snprintf(line + at, sizeof(line) - at, "%s0x%" PRIx32 "%s%s%s",
-			                       i ? ", " : "", f->formatId, name ? " \"" : "",
-			                       name ? name : "", name ? "\"" : "");
+			                       i ? ", " : "", f->formatId, name ? " \"" : "", shown,
+			                       name ? "\"" : "");
 	}
 	LeaveCriticalSection(&k->lock);
 	rt_say("connection %u: clip client formats: %s", k->c->id, list->numFormats ? line : "none");
@@ -671,6 +839,8 @@ static void describe_dib(const BYTE* d, size_t len, char* out, size_t cap)
 	}
 }
 
+static void end_read(rtClip* k, const char* how);
+
 /* The client's file list: kept for "clip read", and described. */
 static void take_file_list(rtClip* k, const BYTE* d, size_t len, char* out, size_t cap)
 {
@@ -695,6 +865,8 @@ static void take_file_list(rtClip* k, const BYTE* d, size_t len, char* out, size
 			                       i ? "," : "", i, name);
 	}
 	EnterCriticalSection(&k->lock);
+	if (k->reading)
+		end_read(k, "given up (a new file list)");
 	free(k->their_files);
 	k->their_files = fd;
 	k->ntheir_files = n;
@@ -853,7 +1025,16 @@ static UINT on_client_contents_request(CliprdrServerContext* ctx,
 		return ctx->ServerFileContentsResponse(ctx, &r);
 	}
 	if (delay)
-		Sleep(delay);
+	{
+		rt_say("connection %u: clip waits before file %" PRIu32 " at=%" PRIu64
+		       ": waiting %" PRIu32 " ms first",
+		       k->c->id, q->listIndex, at, delay);
+		if (WaitForSingleObject(k->stopping, delay) == WAIT_OBJECT_0)
+		{
+			rt_say("connection %u: clip: the wait ends, the connection goes", k->c->id);
+			return CHANNEL_RC_OK;
+		}
+	}
 	BYTE* range = malloc(n ? (size_t)n : 1);
 	if (!range)
 		return CHANNEL_RC_NO_MEMORY;
@@ -985,6 +1166,12 @@ static BOOL clip_init(rtPeerContext* c)
 	if (!k)
 		return FALSE;
 	k->c = c;
+	k->stopping = CreateEvent(NULL, TRUE, FALSE, NULL);
+	if (!k->stopping)
+	{
+		free(k);
+		return FALSE;
+	}
 	InitializeCriticalSection(&k->lock);
 	c->m[RT_CLIP] = k;
 	return TRUE;
@@ -1042,10 +1229,17 @@ static UINT32 format_named(rtClip* k, const char* s)
 		return CF_UNICODE_ID;
 	if (strcmp(s, "dib") == 0)
 		return CF_DIB_ID;
-	char* end = NULL;
-	const unsigned long v = strtoul(s, &end, 0);
-	if (end && *end == '\0' && end != s)
-		return (UINT32)v;
+	if (!s[0])
+		return 0;
+	if (s[0] >= '0' && s[0] <= '9')
+	{
+		char* end = NULL;
+		errno = 0;
+		const unsigned long long v = strtoull(s, &end, 0);
+		if (end && *end == '\0' && errno == 0 && v <= UINT32_MAX)
+			return (UINT32)v;
+		return 0;
+	}
 	UINT32 id = 0;
 	EnterCriticalSection(&k->lock);
 	for (size_t i = 0; i < k->ntheirs && !id; i++)
@@ -1132,9 +1326,20 @@ static BOOL clip_command(rtPeerContext* c, const char* line)
 		       rc == CHANNEL_RC_OK ? "" : ": send failed");
 		return TRUE;
 	}
+	if (strcmp(word, "read") == 0 && strcmp(rest, "cancel") == 0)
+	{
+		EnterCriticalSection(&k->lock);
+		const BOOL was = k->reading;
+		if (was)
+			end_read(k, "cancelled");
+		LeaveCriticalSection(&k->lock);
+		rt_say("connection %u: clip read %s", c->id, was ? "cancelled" : "cancel: none under way");
+		return TRUE;
+	}
 	if (strcmp(word, "read") == 0)
 	{
 		char* end = NULL;
+		WINPR_DIGEST_CTX* digest = NULL;
 		const unsigned long i = strtoul(rest, &end, 10);
 		CLIPRDR_FILE_CONTENTS_REQUEST q = { 0 };
 		const char* why = NULL;
@@ -1143,11 +1348,15 @@ static BOOL clip_command(rtPeerContext* c, const char* line)
 			why = "no such file in the client's list";
 		else if (k->reading)
 			why = "a read is under way";
-		else if (!(k->read_digest = winpr_Digest_New()) ||
-		         !winpr_Digest_Init(k->read_digest, WINPR_MD_SHA256))
+		else if (!(digest = winpr_Digest_New()) || !winpr_Digest_Init(digest, WINPR_MD_SHA256))
+		{
+			winpr_Digest_Free(digest);
 			why = "no digest";
+		}
 		else
 		{
+			winpr_Digest_Free(k->read_digest);
+			k->read_digest = digest;
 			k->reading = TRUE;
 			k->read_index = (UINT32)i;
 			k->read_size = k->read_at = 0;
@@ -1203,6 +1412,7 @@ static void clip_free(rtPeerContext* c)
 	rtClip* k = clip_of(c);
 	if (!k)
 		return;
+	(void)SetEvent(k->stopping);
 	if (k->ctx)
 	{
 		if (k->started)
@@ -1212,6 +1422,7 @@ static void clip_free(rtPeerContext* c)
 	forget_ours(k);
 	free(k->their_files);
 	winpr_Digest_Free(k->read_digest);
+	(void)CloseHandle(k->stopping);
 	DeleteCriticalSection(&k->lock);
 	free(k);
 	c->m[RT_CLIP] = NULL;
