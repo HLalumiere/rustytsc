@@ -22,15 +22,82 @@
 # With --keep, all of it stays once the command ends: the bus, the keyring, PipeWire,
 # sway and the folder, and whatever the command left running (its app, sessions, sway or
 # server), until Ctrl+C (or a TERM or a hangup) ends the lot and leaves only the folder.
-# RT_HEADLESS_DIR names the folder for the command.
+# RT_HEADLESS_DIR names the folder for the command. The command has no terminal of its own
+# (the run is a session of its own, see below): what asks there (a session's credential or
+# certificate question, attended livetest cases) can't, and an interactive shell has no job
+# control. Its stdin, stdout and stderr are still yours.
 # Not isolated: HOME (the build and the test server's cache), the network, and the
 # system bus for what the session bus starts (only PipeWire is kept off it).
 if [ -z "${RT_HEADLESS_BUS:-}" ]; then
     command -v dbus-run-session > /dev/null || { echo "headless-env: dbus-run-session is missing (apt install dbus)"; exit 2; }
-    # Left out: the bus's own chatter, and desktop services it starts for the app (the
-    # portal, accessibility) talking about what this desktop lacks.
-    RT_HEADLESS_BUS=1 exec dbus-run-session -- bash "$0" "$@" \
-        2> >(grep --line-buffered -v "^dbus-daemon\[\|xdg-desktop-portal\|SpiRegistry\|^Gdk-Message: .*Error reading events from display\|^Ignoring invalid max threads\|pw.conf .*client.conf\|^$" >&2)
+    # The run goes in a session of its own (setsid), under this shell, which the caller
+    # waits on. A Ctrl+C, a hangup or a TERM reaches this shell only, which passes it on to
+    # every process of the run but its buses, keyring and sound server (which its stop
+    # ends): each part stops what it started, and this shell exits with the run's status
+    # once all of it is over. (Left in the terminal's group, dbus-run-session, which
+    # handles no signal, would die at once on a Ctrl+C, hand the caller 130 with the
+    # cleanup still going, and take the bus with it.) Started in the background, the run
+    # would ignore Ctrl+C's INT (so its traps couldn't take it): env gives it back, and its
+    # stdin is the caller's again. Killed outright (KILL), this shell passes nothing on: the
+    # run then ends itself (see main's watcher).
+    RUN=
+    PENDING=
+    SIGNALLED=
+    pass_on() {
+        local sid p n tries=20
+        SIGNALLED=1
+        # Not started yet: passed on once it is.
+        [ -n "$RUN" ] || { PENDING=$1; return 0; }
+        while [ $tries -gt 0 ] && kill -0 "$RUN" 2> /dev/null; do
+            n=0
+            # The run's session: setsid's own pid, or its child's if it had to fork.
+            sid=$(ps -o sid= -p "$RUN" 2> /dev/null | tr -d ' ')
+            [ "$sid" = "$RUN" ] || sid=$(pgrep -P "$RUN" | head -n 1)
+            for p in ${sid:+$(pgrep -s "$sid")}; do
+                case "$(cat "/proc/$p/comm" 2> /dev/null)" in
+                    dbus-daemon|dbus-run-sessio*|gnome-keyring-d*|pipewire*|wireplumber|setsid|env) ;;
+                    *) kill "-$1" "$p" 2> /dev/null && n=$((n + 1)) ;;
+                esac
+            done
+            # Just started, the run may not be there yet to take it: again, a moment on.
+            [ $n -gt 0 ] && return 0
+            tries=$((tries - 1))
+            sleep 0.1
+        done
+    }
+    # Left out of the output: the bus's own chatter, and desktop services it starts for the
+    # app (the portal, accessibility) talking about what this desktop lacks. The filter is
+    # this shell's own child, in a session of its own and deaf to the signals from the
+    # start (a Ctrl+C, a Ctrl+\, a cancelled job's KILL to the group), and once the terminal
+    # is gone it reads on into nothing: a run whose stderr broke would die of it (SIGPIPE)
+    # mid-cleanup.
+    trap '' INT TERM HUP QUIT
+    exec 3> >(exec setsid bash -c 'grep --line-buffered -v "$1" >&2; exec cat > /dev/null' filter \
+        "^dbus-daemon\[\|xdg-desktop-portal\|SpiRegistry\|^Gdk-Message: .*Error reading events from display\|^Ignoring invalid max threads\|pw.conf .*client.conf\|^$")
+    # A Ctrl+C goes on as a TERM: bash drops its own INT trap when the command it waits on
+    # (the keyring's unlock, say) takes the INT itself and exits normally; a TERM, every
+    # part's traps take alike.
+    trap 'pass_on TERM' INT
+    trap 'pass_on TERM' TERM
+    trap 'pass_on HUP' HUP
+    trap - QUIT
+    RT_HEADLESS_BUS=1 RT_HEADLESS_OUTER=$$ setsid -w env --default-signal=INT \
+        dbus-run-session -- bash "$0" "$@" 0<&0 2>&3 3>&- &
+    RUN=$!
+    exec 3>&-
+    [ -n "$PENDING" ] && pass_on "$PENDING"
+    while :; do
+        wait "$RUN"
+        # A trap broke the wait: again, until the run is over (still this shell's child, not
+        # a pid used again). A finished run's status stays with bash: waiting again gives it.
+        # Signalled before its traps were up, the run ends by the signal (129, 143): an
+        # interrupt all the same.
+        [ "$(ps -o ppid= -p "$RUN" 2> /dev/null | tr -d ' ')" = "$$" ] && continue
+        wait "$RUN"
+        status=$?
+        [ -n "$SIGNALLED" ] && { [ $status = 129 ] || [ $status = 143 ]; } && status=130
+        exit $status
+    done
 fi
 # All in a function: bash reads it whole before it runs, so the file can change meanwhile.
 main() {
@@ -39,23 +106,11 @@ main() {
     [ "${1:-}" = --keep ] && { KEEP=1; shift; }
     [ $# -gt 0 ] || { echo "usage: tests/smoke/headless-env.sh [--keep] COMMAND [ARGS...]"; exit 2; }
     ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-    # A run of its own, whatever the caller had: what it ends (see stop) is only this run's.
-    export SMOKE_RUN=$$.$RANDOM
-    HEADLESS=$(mktemp -d /tmp/rt-headless.XXXXXX)
-    export RT_HEADLESS_DIR=$HEADLESS
-    mkdir -p "$HEADLESS"/{config,data,state,cache,sway} && mkdir -m 0700 "$HEADLESS/run"
-    export XDG_CONFIG_HOME=$HEADLESS/config XDG_DATA_HOME=$HEADLESS/data XDG_STATE_HOME=$HEADLESS/state
-    export XDG_CACHE_HOME=$HEADLESS/cache XDG_RUNTIME_DIR=$HEADLESS/run
-    unset DISPLAY WAYLAND_DISPLAY SWAYSOCK GNOME_KEYRING_CONTROL SSH_AUTH_SOCK
-    # The bus started with the caller's environment: the services it starts for the app
-    # (the portal, the keyring's prompter, dconf) get these folders and no display instead.
+    PIDS=()
+    KEPT=
+    STATUS=130
+    HEADLESS=
     activation() { dbus-update-activation-environment "$@" 2> /dev/null || echo "headless-env: couldn't set the bus's environment"; }
-    activation XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR DISPLAY= WAYLAND_DISPLAY=
-    # The bus and dbus-run-session (this shell's parent), for a hangup (see stop).
-    DRS=$PPID
-    BUS_PID=$(gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
-        --method org.freedesktop.DBus.GetConnectionUnixProcessID org.freedesktop.DBus 2> /dev/null \
-        | grep -o '[0-9]\+' | tail -n 1)
     # The processes the bus started for the app: they carry the run's runtime folder.
     run_services() {
         local p
@@ -64,13 +119,11 @@ main() {
             tr '\0' '\n' 2> /dev/null < "/proc/$p/environ" | grep -qxF "XDG_RUNTIME_DIR=$HEADLESS/run" && echo "$p"
         done
     }
-    PIDS=()
-    KEPT=
-    STATUS=130
 
     # Once: a signal's trap runs it, then the exit's.
     stop() {
-        [ -n "${STOPPED:-}" ] && return 0; STOPPED=1; trap "" INT TERM HUP
+        trap "" INT TERM HUP
+        [ -n "${STOPPED:-}" ] && return 0; STOPPED=1
         # Kept, then ended: what the command left running goes first, while its bus is
         # still there (every process of this run carries its SMOKE_RUN; this shell's own
         # environment, from before it set one, doesn't).
@@ -80,6 +133,8 @@ main() {
         fi
         [ -n "${W:-}" ] && smoke_stop_sway
         for p in "${PIDS[@]}"; do kill "$p" 2> /dev/null; done
+        # (Stopped before the folder was made: nothing more.)
+        [ -n "$HEADLESS" ] || return 0
         pkill -u "$(id -u)" -f "gnome-keyring-daemon.*$HEADLESS" 2> /dev/null
         # What the bus started for the app (the portal, accessibility's own bus, a keyring
         # asked for late): those got the run's runtime folder (see activation above).
@@ -99,6 +154,39 @@ main() {
     # nothing of the run is left behind.
     trap 'stop; exit 130' INT TERM HUP
     trap stop EXIT
+
+    # A run of its own, whatever the caller had: what it ends (see stop) is only this run's.
+    export SMOKE_RUN=$$.$RANDOM
+    HEADLESS=$(mktemp -d /tmp/rt-headless.XXXXXX)
+    export RT_HEADLESS_DIR=$HEADLESS
+    mkdir -p "$HEADLESS"/{config,data,state,cache,sway} && mkdir -m 0700 "$HEADLESS/run"
+    export XDG_CONFIG_HOME=$HEADLESS/config XDG_DATA_HOME=$HEADLESS/data XDG_STATE_HOME=$HEADLESS/state
+    export XDG_CACHE_HOME=$HEADLESS/cache XDG_RUNTIME_DIR=$HEADLESS/run
+    unset DISPLAY WAYLAND_DISPLAY SWAYSOCK GNOME_KEYRING_CONTROL SSH_AUTH_SOCK
+    # The bus started with the caller's environment: the services it starts for the app
+    # (the portal, the keyring's prompter, dconf) get these folders and no display instead.
+    activation XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR DISPLAY= WAYLAND_DISPLAY=
+    # The bus and dbus-run-session (this shell's parent), for a hangup (see stop).
+    DRS=$PPID
+    BUS_PID=$(gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+        --method org.freedesktop.DBus.GetConnectionUnixProcessID org.freedesktop.DBus 2> /dev/null \
+        | grep -o '[0-9]\+' | tail -n 1)
+    # The shell the caller waits on, killed outright (a KILL passes nothing on): the run
+    # then ends as on a TERM, all of it but the buses, keyring and sound server, which stop
+    # ends. (Polled; the poll is one of PIDS.)
+    if [ -n "${RT_HEADLESS_OUTER:-}" ]; then
+        (
+            while kill -0 "$RT_HEADLESS_OUTER" 2> /dev/null; do sleep 1; done
+            for p in $(pgrep -s 0); do
+                [ "$p" = "$BASHPID" ] && continue
+                case "$(cat "/proc/$p/comm" 2> /dev/null)" in
+                    dbus-daemon|dbus-run-sessio*|gnome-keyring-d*|pipewire*|wireplumber) ;;
+                    *) kill -TERM "$p" 2> /dev/null ;;
+                esac
+            done
+        ) &
+        PIDS+=($!)
+    fi
 
     # The keyring: a new login keyring in the throwaway data folder, unlocked with a password
     # nobody needs to type. Its control socket goes in the private runtime folder.
