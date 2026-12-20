@@ -450,18 +450,18 @@ impl App {
         })
     }
 
-    /// Pixel size of the first output's current mode (rotated if the output is), for
-    /// sizing a fullscreen desktop before any window exists. `None` before outputs are
-    /// known.
+    /// The output a fullscreen start goes on, and is sized from: the primary one (at
+    /// 0,0, else the first), so the size and the place agree.
+    fn start_output(&self) -> Option<crate::outputs::LocalOutput> {
+        let list = self.outputs();
+        let id = crate::outputs::primary(&list);
+        list.into_iter().find(|o| o.info.id == id)
+    }
+
+    /// The start output's size in device pixels (after its transform).
     pub fn output_pixels(&self) -> Option<(u32, u32)> {
-        let info = self.output_state.outputs().find_map(|o| self.output_state.info(&o))?;
-        let mode = info.modes.iter().find(|m| m.current).or(info.modes.first())?;
-        let (w, h) = (mode.dimensions.0.max(0) as u32, mode.dimensions.1.max(0) as u32);
-        use wl_output::Transform as T;
-        Some(match info.transform {
-            T::_90 | T::_270 | T::Flipped90 | T::Flipped270 => (h, w),
-            _ => (w, h),
-        })
+        let o = self.start_output()?;
+        Some((o.info.pixel_width.max(0) as u32, o.info.pixel_height.max(0) as u32))
     }
 
     /// Start the live test panel if the runner asked for it (`--test-fd`).
@@ -582,8 +582,12 @@ impl App {
         if self.win.is_some() {
             return;
         }
-        // In multi-monitor fullscreen the main window goes on the primary monitor.
-        let on = self.plan.as_ref().and_then(|p| p.output(p.primary)).cloned();
+        // In multi-monitor fullscreen the main window goes on the primary monitor;
+        // otherwise on the output the desktop was sized from.
+        let on = match &self.plan {
+            Some(p) => p.output(p.primary).cloned(),
+            None => self.start_output().map(|o| o.wl),
+        };
         let mut win = self.new_win(qh, self.start_fullscreen.then_some(on.as_ref()));
         if self.start_fullscreen {
             win.view = self.plan.as_ref().and_then(|p| p.rect(p.primary));
@@ -1425,6 +1429,10 @@ impl CompositorHandler for App {
                 win.scale = factor.max(1) as f64;
             }
             self.apply_size();
+            // A window the compositor sizes (maximized, full screen) keeps its logical
+            // size: its device pixels change, so the desktop follows, as with a
+            // fractional scale.
+            self.follow_window_size();
             if let Some(win) = &self.win {
                 win.window.commit();
             }
