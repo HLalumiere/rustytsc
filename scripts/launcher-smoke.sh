@@ -9,6 +9,9 @@
 # the files the app writes and pictures. These are the live cases (tests/live/cases.toml)
 # it stands in for:
 #   U13  --manager opens the manager alone; closing it ends the app;
+#   U11  the footer's share logos, light and dark, in the dialog and the manager: each
+#        opens its share page (Mastodon asks for the server, then remembers it); and U8's
+#        project link, once, and Dark kept for the next start;
 #   R15  spaces typed in a text setting stay (Window title "My Server", in Default.rdp);
 #   R16  an entry's editor's Connect leaves Default.rdp, recent and saved-files alone;
 #   U5   a computer that can't be found: the error dialog, OK ends the app;
@@ -254,6 +257,260 @@ case_U13() {
     ends 10
     [ -z "$(titles)" ] && pass "U13: nothing else opens" || fail "U13: left: $(titles | tr '\n' ';')"
     never "error shown:"
+    clean_log
+}
+
+# U11: the share logos end the dialog's footer and the manager's, in the text's colour,
+# light and dark; each opens its network's share page with the text and the project's
+# link; Mastodon asks for the server, then remembers it. (U8's project link too, from the
+# same footer.) Nothing opens a browser. On WSL the app runs rundll32.exe first:
+# tests/smoke/fake-uri-handler.sh stands in for it (and PATH loses Windows' folders).
+# Elsewhere, and on WSL once rundll32.exe can't run, gtk::UriLauncher asks the desktop
+# portal (GTK 4.14 does whenever the bus has one, GDK_DEBUG=no-portals or not), and
+# tests/smoke/fake-uri-portal.py stands in for that. Both write each link down with the
+# process that opened it. The handler is also the case's default browser for GIO, which a
+# GTK without the portal would use.
+# u11_footer NAME WINDOW-ERE: the footer of that window in picture NAME, as share.py
+# finds it; LOGOS, its last five runs ("X0 X1 Y0 Y1 INK", left to right); LINK, the
+# widest run; BG, the background's luma; CAPTION, the ink of its first runs (the
+# "rustytsc 0.86.x" caption, dim-label) furthest from BG.
+u11_footer() {
+    local r x y w h out
+    r=$(rect_of "$2"); read -r x y w h <<< "$r"
+    ppm "$1"
+    out=$(python3 "$ROOT/tests/smoke/share.py" footer "$W/U11/$1.ppm" "$x" "$y" "$w" "$h") || { echo "  ($out)"; return 1; }
+    echo "$out" > "$W/U11/$1.runs"
+    BG=$(head -1 <<< "$out" | cut -d' ' -f1)
+    CAPTION=$(sed -n 2,3p <<< "$out" | awk -v bg="$BG" '{ d = $5 - bg; if (d < 0) d = -d; if (d > far) { far = d; c = $5 } } END { print c + 0 }')
+    LOGOS=$(tail -n +2 <<< "$out" | tail -5)
+    LINK=$(tail -n +2 <<< "$out" | awk '{ print $2 - $1, $0 }' | sort -n | tail -1 | cut -d' ' -f2-)
+    [ "$(tail -n +2 <<< "$out" | wc -l)" -ge 6 ]
+}
+# u11_logos LABEL DARK: five logos, 8 to 16 px wide, evenly 16 to 30 px apart, dark ink on
+# a light background (DARK: light on dark), within 10 of the caption's ink: the text's
+# colour. (Only a fixed grey about halfway between the themes' dim inks, 140 on light and
+# 156 on dark in libadwaita 1.5, would pass both pictures.)
+u11_logos() {
+    local why
+    why=$(awk -v bg="$BG" -v dark="${2:-}" -v cap="$CAPTION" '
+        { w = $2 - $1 + 1; c[NR] = ($1 + $2) / 2; ink[NR] = $5
+          if (w < 8 || w > 16) bad = bad sprintf(" logo %d %d px wide;", NR, w)
+          if (dark ? $5 < bg + 60 : $5 > bg - 60) bad = bad sprintf(" logo %d ink %d on %d;", NR, $5, bg)
+          if ($5 - cap > 10 || cap - $5 > 10) bad = bad sprintf(" logo %d ink %d, caption %d;", NR, $5, cap) }
+        END { if (NR != 5) { print " " NR " logos"; exit }
+              if (dark ? bg > 60 : bg < 200) bad = bad " background " bg ";"
+              for (i = 2; i <= 5; i++) { d = c[i] - c[i - 1]; if (d < 16 || d > 30) bad = bad sprintf(" %d px apart;", d)
+                  if (i > 2 && (d - p > 2 || p - d > 2)) bad = bad sprintf(" uneven (%d, %d);", p, d); p = d }
+              printf "%s", bad }' <<< "$LOGOS")
+    [ -z "$why" ] && pass "$1 (background $BG, caption $CAPTION, ink $(cut -d' ' -f5 <<< "$LOGOS" | tr '\n' ' ' | sed 's/ $//'))" \
+        || fail "$1:$why (runs in $W/U11)"
+}
+# u11_wait_footer NAME WINDOW-ERE [dark]: u11_footer, once the window's background is
+# light (dark: dark), up to 5 s; then as it is.
+u11_wait_footer() {
+    local i
+    for i in $(seq 10); do
+        if u11_footer "$1" "$2" > /dev/null; then
+            if [ -n "${3:-}" ]; then [ "$BG" -le 60 ] && return 0; else [ "$BG" -ge 200 ] && return 0; fi
+        fi
+        sleep 0.3
+    done
+    u11_footer "$1" "$2"
+}
+# u11_popover NAME [gone]: Mastodon's question shows (gone: is gone), up to 5 s. It opens
+# under its logo, out of the dialog, over sway's background (taken left of the dialog).
+u11_popover() {
+    local x y w h a b cx bgc i
+    read -r x y w h <<< "$(rect_of '^rustytsc - Remote Desktop Connection$')"
+    read -r a b _ <<< "$(sed -n 5p <<< "$LOGOS")"
+    cx=$(( (a + b) / 2 ))
+    for i in $(seq 12); do
+        ppm "$1"
+        bgc=$($PIX "$W/U11/$1.ppm" at $(( x - 60 )) $(( y + h + 25 ))) || return 1
+        if $PIX "$W/U11/$1.ppm" far $(( cx - 30 )) $(( y + h + 12 )) $(( cx + 30 )) $(( y + h + 36 )) $bgc 30 1000 > /dev/null; then
+            [ -z "${2:-}" ] && return 0
+        else
+            [ -n "${2:-}" ] && return 0
+        fi
+        sleep 0.3
+    done
+    return 1
+}
+# u11_click RUN: click the middle of a run.
+u11_click() { local a b c e; read -r a b c e _ <<< "$1"; click $(( (a + b) / 2 )) $(( (c + e) / 2 )); }
+# u11_opened LABEL N NETWORK VIA: the stand-ins have exactly N links (it waits up to 5 s
+# for the Nth, then a second for any more), the Nth that network's (share.py uri), opened
+# by the app itself through VIA: rundll32 (url.dll,FileProtocolHandler LINK) or portal
+# (from the app's window: PARENT LINK).
+u11_opened() {
+    local i n line v p a1 a2 more
+    for i in $(seq 25); do [ "$(wc -l < "$W/U11/uris")" -ge "$2" ] && break; sleep 0.2; done
+    sleep 1
+    n=$(wc -l < "$W/U11/uris")
+    [ "$n" = "$2" ] || { fail "$1: $n links opened, not $2 ($W/U11/uris)"; return 1; }
+    line=$(sed -n "${2}p" "$W/U11/uris")
+    IFS=$'\t' read -r v p a1 a2 more <<< "$line"
+    if [ "$v" != "$4" ] || [ "$p" != "$APP" ]; then
+        fail "$1: opened through $v by $p, not through $4 by the app ($APP)"; return 1
+    fi
+    case $v in
+        rundll32) [ "$a1" = url.dll,FileProtocolHandler ] && [ -n "$a2" ] && [ -z "$more" ] ;;
+        portal) [[ "$a1" == wayland:?* ]] && [ -n "$a2" ] && [ -z "$more" ] ;;
+    esac || { fail "$1: $v given '${line#*$'\t'*$'\t'}'"; return 1; }
+    check "$1" python3 "$ROOT/tests/smoke/share.py" uri "$REPO" "$3" "$line"
+}
+# u11_portal: the stand-in portal running (PORTAL), on the bus in the real one's place.
+u11_portal() {
+    local owner pid i
+    python3 "$ROOT/tests/smoke/fake-uri-portal.py" "$W/U11/uris" > "$W/U11/portal.log" 2>&1 &
+    PORTAL=$!
+    # A case before may have started the real one (libadwaita asks it for the settings): it
+    # is this run's, on this run's bus, so it goes; the stand-in has queued for its name.
+    for i in $(seq 50); do
+        grep -qx ready "$W/U11/portal.log" && return 0
+        owner=$(gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+            --method org.freedesktop.DBus.GetNameOwner org.freedesktop.portal.Desktop 2> /dev/null | grep -o ":[0-9.]*")
+        pid=$([ -n "$owner" ] && gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+            --method org.freedesktop.DBus.GetConnectionUnixProcessID "$owner" 2> /dev/null | grep -o '[0-9]*,' | tr -d ,)
+        [ -n "$pid" ] && [ "$pid" != "$PORTAL" ] && [ "$(cat "/proc/$pid/comm" 2> /dev/null)" = xdg-desktop-por ] \
+            && kill "$pid" && echo "  (stopped the bus's portal, pid $pid)"
+        sleep 0.2
+    done
+    return 1
+}
+case_U11() {
+    case_dirs U11 no-certificate
+    local d=$W/U11 path via found dpath app i n
+    # The bus's portal is stopped below: only ever the headless environment's own.
+    if [ -z "${RT_HEADLESS_BUS:-}" ] || [ -z "${RT_HEADLESS_DIR:-}" ]; then
+        fail "U11: not on the headless environment's private bus: not touching the portal"; return
+    fi
+    REPO=$(grep -m1 '^repository' "$ROOT/Cargo.toml" | cut -d'"' -f2)
+    bash "$ROOT/tests/smoke/fake-uri-handler.sh" install "$d" || { fail "U11: couldn't set up the stand-in browser"; return; }
+    if [ -x "$d/bin/rundll32.exe" ]; then via=rundll32; else via=portal; fi
+    # Light to start: Follow the system would ask the desktop (the settings portal), or
+    # Windows on WSL.
+    mkdir -p "$d/config/rustytsc"; printf 'light\n' > "$d/config/rustytsc/appearance"
+    path=$d/bin:$(printf %s "$PATH" | tr : '\n' | grep -v '^/mnt/' | paste -sd:)
+    # Nothing clicked unless rundll32.exe is the stand-in (WSL) or nowhere: a real one
+    # would open a real browser.
+    found=$(env PATH="$path" sh -c 'command -v rundll32.exe')
+    if [ "$found" != "$( [ $via = rundll32 ] && echo "$d/bin/rundll32.exe")" ]; then
+        fail "U11: rundll32.exe is '$found' in the app's PATH: not clicking"; return
+    fi
+    if ! u11_portal; then
+        fail "U11: the stand-in portal didn't get the bus name ($d/portal.log)"; kill "$PORTAL"; return
+    fi
+    PATH=$path SESSION=$FAKE start_app
+    if ! wait_title '^rustytsc - Remote Desktop Connection$' 15; then fail "U11: no dialog"; kill "$PORTAL"; return; fi
+    if ! tr '\0' '\n' < "/proc/$APP/environ" | grep -qxF "PATH=$path"; then
+        fail "U11: the app's PATH isn't the stand-in's: not clicking"; kill "$APP" "$PORTAL"; return
+    fi
+    sleep 1
+    [ ! -s "$d/uris" ] && pass "U11: nothing opens by itself" || fail "U11: opened at the start: $(cat "$d/uris")"
+    if ! u11_wait_footer 1-light '^rustytsc - Remote Desktop Connection$'; then
+        fail "U11: no footer in the dialog (runs in $d)"; swaymsg '[title="^rustytsc - Remote Desktop Connection$"] kill' > /dev/null; ends 10
+        kill "$PORTAL"; return
+    fi
+    u11_logos "U11: five logos end the footer, dark on light" ""
+    # Each logo in turn, as NETWORKS orders them (share.rs).
+    n=0
+    for i in X Bluesky Reddit HackerNews; do
+        n=$(( n + 1 ))
+        u11_click "$(sed -n "${n}p" <<< "$LOGOS")"
+        u11_opened "U11: $i opens its share page" "$n" "$i" "$via"
+    done
+    # Mastodon: the server typed in its question (with a scheme, a capital and a slash,
+    # which go), then Share (Tab from the entry).
+    u11_click "$(sed -n 5p <<< "$LOGOS")"
+    if u11_popover 2-mastodon; then
+        pass "U11: Mastodon asks for the server"
+        type_text 'https://Smoke.invalid/'; key 15 57
+        u11_opened "U11: Mastodon opens its share page there" 5 Mastodon:smoke.invalid "$via"
+        u11_popover 2-shared gone && pass "U11: the question closes on Share" || fail "U11: the question stays after Share"
+    else
+        fail "U11: Mastodon doesn't ask for the server (picture $d/2-mastodon.ppm)"
+    fi
+    [ "$(cat "$d/config/rustytsc/mastodon-server" 2> /dev/null)" = smoke.invalid ] && [ "$(wc -c < "$d/config/rustytsc/mastodon-server")" = 13 ] \
+        && pass "U11: the server is kept as 'smoke.invalid'" || fail "U11: mastodon-server has '$(cat "$d/config/rustytsc/mastodon-server" 2> /dev/null)'"
+    # Again: Share at once, which only works with the server filled in.
+    u11_click "$(sed -n 5p <<< "$LOGOS")"
+    u11_popover 2-again || fail "U11: Mastodon doesn't ask the second time (picture $d/2-again.ppm)"
+    key 15 57
+    if u11_opened "U11: clicked again, Mastodon remembers the server" 6 Mastodon:smoke.invalid "$via"; then
+        [ "$(sed -n 5p "$d/uris" | awk -F'\t' '{ print $NF }')" = "$(sed -n 6p "$d/uris" | awk -F'\t' '{ print $NF }')" ] \
+            && pass "U11: the same page both times" || fail "U11: another page the second time ($d/uris)"
+    fi
+    # U8: the project's link, through the portal also on WSL: without the stand-in,
+    # rundll32.exe can't run and open_uri falls back to gtk::UriLauncher.
+    rm -f "$d/bin/rundll32.exe"
+    found=$(env PATH="$path" sh -c 'command -v rundll32.exe')
+    if [ -n "$found" ]; then
+        fail "U8: rundll32.exe is '$found' in the app's PATH: not clicking"
+    else
+        u11_click "$LINK"
+        u11_opened "U8: the project's link opens its page, once" 7 Link portal
+    fi
+    n=$(wc -l < "$d/uris")
+    # Dark, through the app's action as ☰ › Appearance › Dark does.
+    dpath=$(bus_path save-directory) || { fail "U11: the dialog's actions aren't on the bus"; kill "$APP" "$PORTAL"; return; }
+    app="${dpath% *} /io/github/hlalumiere/rustytsc"
+    gdbus call --session --dest "${app% *}" --object-path "${app#* }" --method org.gtk.Actions.Activate appearance "[<'dark'>]" '@a{sv} {}' > /dev/null
+    for i in $(seq 25); do [ "$(cat "$d/config/rustytsc/appearance")" = dark ] && break; sleep 0.2; done
+    [ "$(cat "$d/config/rustytsc/appearance")" = dark ] && pass "U11: Dark is saved" || fail "U11: the appearance file has '$(cat "$d/config/rustytsc/appearance")'"
+    if u11_wait_footer 3-dark '^rustytsc - Remote Desktop Connection$' dark; then
+        u11_logos "U11: in Dark, the logos are light on dark" dark
+    else
+        fail "U11: no footer in Dark (runs in $d)"
+    fi
+    # The manager's footer: the same logos, its X the same page.
+    act "$dpath" manager
+    if wait_title '^rustytsc - Connection Manager$' 10; then
+        # The dialog goes while the manager stands in for it (so that it can come back).
+        wait_gone '^rustytsc - Remote Desktop Connection$' 5 && pass "U11: the dialog gives way to the manager" \
+            || fail "U11: the dialog stays with the manager ($(titles | tr '\n' ';'))"
+        if u11_wait_footer 4-manager '^rustytsc - Connection Manager$' dark; then
+            u11_logos "U11: the manager's footer has the logos" dark
+            u11_click "$(head -1 <<< "$LOGOS")"
+            u11_opened "U11: the manager's X opens its share page" $(( n + 1 )) X portal
+        else
+            fail "U11: no footer in the manager (runs in $d)"
+        fi
+        swaymsg '[title="^rustytsc - Connection Manager$"] kill' > /dev/null
+        wait_title '^rustytsc - Remote Desktop Connection$' 10 && pass "U11: closing the manager brings the dialog back" \
+            || fail "U11: no dialog after the manager (windows: $(titles | tr '\n' ';'))"
+    else
+        fail "U11: no manager (windows: $(titles | tr '\n' ';'))"
+    fi
+    n=$(wc -l < "$d/uris")
+    swaymsg '[title="^rustytsc - Remote Desktop Connection$"] kill' > /dev/null
+    ends 10
+    # A link sent on the way out reaches the stand-in a little later: 2 s for one.
+    for i in $(seq 10); do [ "$(wc -l < "$d/uris")" = "$n" ] || break; sleep 0.2; done
+    [ "$(wc -l < "$d/uris")" = "$n" ] && pass "U11: nothing more opens on closing" || fail "U11: opened on closing: $(tail -1 "$d/uris")"
+    # U8: Dark stays for the next start. The first start's Light was seeded; this one
+    # reads what the app saved (Follow the system would be light here: the stand-in portal
+    # has no settings, and Windows can't be asked without its folders in PATH).
+    PATH=$path SESSION=$FAKE start_app
+    if wait_title '^rustytsc - Remote Desktop Connection$' 15; then
+        BG=
+        if u11_wait_footer 5-restart '^rustytsc - Remote Desktop Connection$' dark && [ "$BG" -le 60 ]; then
+            pass "U8: Dark stays for the next start (background $BG)"
+        else
+            fail "U8: not dark at the next start (background ${BG:-none}, picture $d/5-restart.ppm)"
+        fi
+        swaymsg '[title="^rustytsc - Remote Desktop Connection$"] kill' > /dev/null
+        ends 10
+    else
+        fail "U8: no dialog at the next start"; kill "$APP"
+    fi
+    for i in $(seq 10); do [ "$(wc -l < "$d/uris")" = "$n" ] || break; sleep 0.2; done
+    [ "$(wc -l < "$d/uris")" = "$n" ] && pass "U11: nothing opens at the next start, nor on its closing" || fail "U11: opened at the next start: $(tail -1 "$d/uris")"
+    kill "$PORTAL"
+    # Neither Tab and Space in the question nor its closing reached the dialog's Connect.
+    never "session 1: started"
+    never "error shown:"
+    never "couldn't save the appearance"
     clean_log
 }
 
@@ -941,7 +1198,7 @@ case_U10() {
 }
 
 
-for c in U13 R15 R16 U5 U4 U24 U2 U3 U1 U9 U18 U20 R7 U10 U7; do
+for c in U13 U11 R15 R16 U5 U4 U24 U2 U3 U1 U9 U18 U20 R7 U10 U7; do
     run $c || continue
     echo "--- $c"
     APP= LOG=/dev/null
