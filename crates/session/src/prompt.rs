@@ -2,6 +2,7 @@
 //! the session (`--prompt-fd`, see `crate::launcher`), else the terminal. Without either
 //! every prompt answers "cancel".
 
+use std::collections::HashSet;
 use std::io::{BufRead, Read, Write};
 
 use freerdp::{AuthReason, AuthRequest, CertificateDecision, CertificateInfo, Credentials, GatewayMessage};
@@ -341,6 +342,33 @@ pub fn gateway_message(msg: &GatewayMessage) -> bool {
     !msg.consent_mandatory || yes("I understand and agree to the terms of this policy. Connect? [y/N]: ")
 }
 
+/// The RD Gateway's messages this session already answered. FreeRDP opens a new tunnel
+/// for each auto-reconnect attempt and the gateway sends its messages with every one.
+#[derive(Default)]
+pub struct GatewaySeen {
+    /// Terms agreed to and messages shown: kind, whether consent was needed, and text.
+    answered: HashSet<(bool, bool, String)>,
+}
+
+impl GatewaySeen {
+    /// `show` the message (see [`gateway_message`]), unless this session already agreed
+    /// to the same terms or showed the same message: then yes without asking again.
+    pub fn answer(&mut self, msg: &GatewayMessage, show: impl FnOnce(&GatewayMessage) -> bool) -> bool {
+        let key = (msg.is_consent, msg.consent_mandatory, msg.text.clone());
+        if self.answered.contains(&key) {
+            if msg.consent_mandatory {
+                eprintln!("gateway: the same terms of use as before; agreed to earlier in this session");
+            }
+            return true;
+        }
+        let ok = show(msg);
+        if ok {
+            self.answered.insert(key);
+        }
+        ok
+    }
+}
+
 /// Most bytes a gateway message's text takes on the launcher's line once escaped, well
 /// under [`promptproto::MAX_LINE`] (the gateway may send 64 KiB of UTF-16).
 const MAX_GATEWAY_TEXT: usize = 48 * 1024;
@@ -364,7 +392,7 @@ fn gateway_text(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{clean, gateway_message, gateway_text, read_credentials};
+    use super::{clean, gateway_message, gateway_text, read_credentials, GatewaySeen};
     use crate::launcher::tests::{detach, fake_launcher, LOCK};
     use freerdp::GatewayMessage;
     use promptproto::{ToLauncher, ToSession};
@@ -406,6 +434,32 @@ mod tests {
             assert!(matches!(&got[0], ToLauncher::Gateway { consent: true, ask: true, text, .. } if text == "Terms\nAgree?"));
             assert!(matches!(&got[1], ToLauncher::Gateway { consent: false, ask: false, .. }));
         }
+    }
+
+    #[test]
+    fn gateway_messages_are_answered_once_per_session() {
+        let terms = GatewayMessage { is_consent: true, text: "Terms".into(), display_mandatory: true, consent_mandatory: true };
+        let notice = GatewayMessage { is_consent: false, text: "Maintenance at 6".into(), display_mandatory: true, consent_mandatory: false };
+        let mut seen = GatewaySeen::default();
+        let mut asked = Vec::new();
+        let mut answer = |seen: &mut GatewaySeen, m: &GatewayMessage, yes: bool| seen.answer(m, |m| {
+            asked.push(m.text.clone());
+            yes
+        });
+        // Declined terms are asked again; agreed ones aren't.
+        assert!(!answer(&mut seen, &terms, false));
+        assert!(answer(&mut seen, &terms, true));
+        assert!(answer(&mut seen, &terms, false));
+        // Other terms are asked.
+        let other = GatewayMessage { text: "New terms".into(), ..terms.clone() };
+        assert!(!answer(&mut seen, &other, false));
+        // A message is shown once.
+        assert!(answer(&mut seen, &notice, true));
+        assert!(answer(&mut seen, &notice, true));
+        // The same text needing consent isn't covered by having been shown.
+        let must = GatewayMessage { consent_mandatory: true, ..notice.clone() };
+        assert!(!answer(&mut seen, &must, false));
+        assert_eq!(asked, ["Terms", "Terms", "New terms", "Maintenance at 6", "Maintenance at 6"]);
     }
 
     #[test]

@@ -147,6 +147,8 @@ pub struct Bridge {
     pub audio_quality: u16,
     /// `--location`: the position sent when the remote asks.
     pub location: Option<freerdp::Position>,
+    /// The RD Gateway's messages answered so far.
+    pub gateway: prompt::GatewaySeen,
 }
 
 /// The session's use of the keyring (see [`crate::keyring`]).
@@ -275,10 +277,11 @@ impl Handler for Bridge {
         prompt::certificate(cert, self.allow_store)
     }
 
-    /// Show the RD Gateway's terms or message and pass on the answer. Terms not agreed
-    /// to end the connection, which counts as the user's choice, not a failure.
+    /// Show the RD Gateway's terms or message and pass on the answer (once per session
+    /// for the same text). Terms not agreed to end the connection, which counts as the
+    /// user's choice, not a failure.
     fn gateway_message(&mut self, msg: &GatewayMessage) -> bool {
-        let ok = prompt::gateway_message(msg);
+        let ok = self.gateway.answer(msg, prompt::gateway_message);
         if !ok {
             eprintln!("gateway: its terms of use were not accepted; not connecting");
             crate::launcher::status(promptproto::Status::Cancelled);
