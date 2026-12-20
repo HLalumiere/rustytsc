@@ -264,7 +264,8 @@ case_U13() {
 # GTK without the portal would use.
 # u11_footer NAME WINDOW-ERE: the footer of that window in picture NAME, as share.py
 # finds it; LOGOS, its last five runs ("X0 X1 Y0 Y1 INK", left to right); LINK, the
-# widest run; BG, the background's luma.
+# widest run; BG, the background's luma; CAPTION, the ink of its first runs (the
+# "rustytsc 0.86.x" caption, dim-label) furthest from BG.
 u11_footer() {
     local r x y w h out
     r=$(rect_of "$2"); read -r x y w h <<< "$r"
@@ -272,24 +273,28 @@ u11_footer() {
     out=$(python3 "$ROOT/tests/smoke/share.py" footer "$W/U11/$1.ppm" "$x" "$y" "$w" "$h") || { echo "  ($out)"; return 1; }
     echo "$out" > "$W/U11/$1.runs"
     BG=$(head -1 <<< "$out" | cut -d' ' -f1)
+    CAPTION=$(sed -n 2,3p <<< "$out" | awk -v bg="$BG" '{ d = $5 - bg; if (d < 0) d = -d; if (d > far) { far = d; c = $5 } } END { print c + 0 }')
     LOGOS=$(tail -n +2 <<< "$out" | tail -5)
     LINK=$(tail -n +2 <<< "$out" | awk '{ print $2 - $1, $0 }' | sort -n | tail -1 | cut -d' ' -f2-)
     [ "$(tail -n +2 <<< "$out" | wc -l)" -ge 6 ]
 }
 # u11_logos LABEL DARK: five logos, 8 to 16 px wide, evenly 16 to 30 px apart, dark ink on
-# a light background (DARK: light on dark).
+# a light background (DARK: light on dark), within 10 of the caption's ink: the text's
+# colour. (Only a fixed grey about halfway between the themes' dim inks, 140 on light and
+# 156 on dark in libadwaita 1.5, would pass both pictures.)
 u11_logos() {
     local why
-    why=$(awk -v bg="$BG" -v dark="${2:-}" '
+    why=$(awk -v bg="$BG" -v dark="${2:-}" -v cap="$CAPTION" '
         { w = $2 - $1 + 1; c[NR] = ($1 + $2) / 2; ink[NR] = $5
           if (w < 8 || w > 16) bad = bad sprintf(" logo %d %d px wide;", NR, w)
-          if (dark ? $5 < bg + 60 : $5 > bg - 60) bad = bad sprintf(" logo %d ink %d on %d;", NR, $5, bg) }
+          if (dark ? $5 < bg + 60 : $5 > bg - 60) bad = bad sprintf(" logo %d ink %d on %d;", NR, $5, bg)
+          if ($5 - cap > 10 || cap - $5 > 10) bad = bad sprintf(" logo %d ink %d, caption %d;", NR, $5, cap) }
         END { if (NR != 5) { print " " NR " logos"; exit }
               if (dark ? bg > 60 : bg < 200) bad = bad " background " bg ";"
               for (i = 2; i <= 5; i++) { d = c[i] - c[i - 1]; if (d < 16 || d > 30) bad = bad sprintf(" %d px apart;", d)
                   if (i > 2 && (d - p > 2 || p - d > 2)) bad = bad sprintf(" uneven (%d, %d);", p, d); p = d }
               printf "%s", bad }' <<< "$LOGOS")
-    [ -z "$why" ] && pass "$1 (background $BG, ink $(cut -d' ' -f5 <<< "$LOGOS" | tr '\n' ' ' | sed 's/ $//'))" \
+    [ -z "$why" ] && pass "$1 (background $BG, caption $CAPTION, ink $(cut -d' ' -f5 <<< "$LOGOS" | tr '\n' ' ' | sed 's/ $//'))" \
         || fail "$1:$why (runs in $W/U11)"
 }
 # u11_wait_footer NAME WINDOW-ERE [dark]: u11_footer, once the window's background is
