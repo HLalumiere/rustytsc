@@ -462,6 +462,11 @@ impl Launcher {
         win
     }
 
+    /// The widget showing hosted session `id`, if it has one.
+    pub fn view_widget(&self, id: u32) -> Option<gtk::Widget> {
+        self.views.borrow().get(&id).map(|(v, _)| v.widget().clone().upcast())
+    }
+
     /// Bring forward the window of ours showing entry `node`; false if none does.
     pub fn present_window_of(&self, node: directory::NodeId) -> bool {
         let views = self.views.borrow();

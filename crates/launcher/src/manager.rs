@@ -412,10 +412,15 @@ impl Manager {
             });
             // Buttons at the end of the tab bar for the tab shown (no right-click menu).
             tab_bar.set_end_action_widget(Some(&self.tab_buttons()));
-            self.tabs.connect_n_pages_notify(move |_| {
-                if let Some(m) = me.upgrade() {
+            // While tabs show, they stay: the one in front now may have no entry in the
+            // tree (opened from a file, or its entry gone), and nothing would bring it back.
+            self.tabs.connect_n_pages_notify(move |t| {
+                let Some(m) = me.upgrade() else { return };
+                if t.n_pages() == 0 || m.right.visible_child_name().as_deref() != Some("tabs") {
                     m.show_right();
                 }
+                // Which sessions have a tab to show.
+                glib::idle_add_local_once(move || m.refresh_sessions());
             });
             // A tab chosen: its connection is selected in the tree (which shows the tab).
             let me4 = self.me.clone();
@@ -766,7 +771,7 @@ impl Manager {
         self.details.append(&buttons);
     }
 
-    /// The running sessions, with a Disconnect each.
+    /// The running sessions, with a Disconnect each, and a Show for those in a tab.
     pub fn refresh_sessions(self: &Rc<Self>) {
         while let Some(c) = self.sessions.first_child() {
             self.sessions.remove(&c);
@@ -779,6 +784,16 @@ impl Manager {
             let name = r.node.and_then(|n| store.as_ref().and_then(|s| s.dir.get(n).map(|x| s.dir.path(x.id))));
             let title = name.clone().unwrap_or_else(|| r.host.clone());
             let row = adw::ActionRow::builder().title(glib::markup_escape_text(&title).as_str()).subtitle(glib::markup_escape_text(&format!("{} · {}", r.host, if r.connected { "connected" } else { "connecting" })).as_str()).build();
+            if let Some(w) = l.view_widget(r.id).filter(|w| self.page_of(w).is_some()) {
+                let b = gtk::Button::builder().label("Show").valign(gtk::Align::Center).build();
+                let (me, w) = (self.me.clone(), w.downgrade());
+                b.connect_clicked(move |_| {
+                    if let (Some(m), Some(w)) = (me.upgrade(), w.upgrade()) {
+                        m.show_tab_of(&w);
+                    }
+                });
+                row.add_suffix(&b);
+            }
             let b = gtk::Button::builder().label("Disconnect").valign(gtk::Align::Center).build();
             let id = r.id;
             let lw = self.launcher.clone();
@@ -1015,12 +1030,17 @@ impl Manager {
     }
 
     /// The right side: the selected connection's tab if it has one, else the details.
+    /// With nothing selected (the directory locked or closed), the tabs while there are any.
     fn show_right(&self) {
-        match self.selected().and_then(|id| self.tab_of(id)) {
-            Some(page) => {
-                self.tabs.set_selected_page(&page);
-                self.right.set_visible_child_name("tabs");
-            }
+        match self.selected() {
+            Some(id) => match self.tab_of(id) {
+                Some(page) => {
+                    self.tabs.set_selected_page(&page);
+                    self.right.set_visible_child_name("tabs");
+                }
+                None => self.right.set_visible_child_name("details"),
+            },
+            None if self.tabs.n_pages() > 0 => self.right.set_visible_child_name("tabs"),
             None => self.right.set_visible_child_name("details"),
         }
     }
@@ -1072,6 +1092,7 @@ impl Manager {
     pub fn show_tab_of(&self, widget: &gtk::Widget) {
         if let Some(p) = self.page_of(widget) {
             self.tabs.set_selected_page(&p);
+            self.right.set_visible_child_name("tabs");
             self.win.present();
             widget.grab_focus();
         }
