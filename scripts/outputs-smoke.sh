@@ -8,13 +8,18 @@
 # (tests/smoke/pix.py). These are the live cases (tests/live/cases.toml) it stands in for:
 #   B9   one output at 125 %: the desktop at the device size, drawn 1:1 in full screen
 #        and in a window (not the remote's scale factor, nor the toggles: the Sample
-#        can't resize);
+#        can't resize). The window half runs only when the session sizes its window
+#        800x480 itself: on sway it keeps the 1000x600 it first mapped at (issue #22),
+#        which is also what a scale regression gives, so that size is a SKIP and the
+#        window's pointer and picture checks don't run; any other size fails;
 #   C2   multi-monitor full screen: a window per output, each showing its own monitor,
 #        seamless across the edge, the pointer mapped on both;
 #   R6   Ctrl held while clicking into the other monitor's window stays down at the
 #        server until after the click (review #25);
 #   C5   windowed multi-monitor: one monitor, named in the title; Ctrl+Alt+PgDn/PgUp
-#        switch; Ctrl+Alt+Enter brings both back;
+#        switch; Ctrl+Alt+Enter brings both back. The window is made floating at
+#        1000x625, so the pointer and the picture are checked through the stretch
+#        (0.625), not 1:1 (only the stretch of the same aspect, not a distorted one);
 #   C4   span: one remote monitor over both outputs;
 #   C3   selectedmonitors: only the two chosen of three outputs (and 1,2: the primary
 #        falls back, a monitor left of it);
@@ -29,10 +34,12 @@
 #   CASES="C3 U16" runs only those (R6 and C5 run in C2's session). It runs itself
 #   inside tests/smoke/headless-env.sh (U16's app needs a private bus). Build first:
 #   scripts/cargo.sh build -p rustytsc --bins -p rustytsc-session. Logs and pictures in
-#   /tmp/rt-outputs (SMOKE_DIR). Interrupted, or past 10 minutes, it stops everything it
-#   started. The window and picture checks need the session's EGL path (its extra
-#   monitor windows draw only through it; on CI, llvmpipe): without it they are skipped.
-#   A line starting KNOWN: is a product fault this script works around, not a failure.
+#   /tmp/rt-outputs (SMOKE_DIR). Interrupted (or hung up), past 10 minutes, or ended
+#   early, it stops everything it started; --keep leaves its own sway, the server and
+#   the logs, and headless-env keeps its bus, keyring and sound server until Ctrl+C.
+#   The window and picture checks need the session's EGL path (its extra monitor windows
+#   draw only through it; on CI, llvmpipe) and B9 a fractional scale: without them they
+#   are skipped, unless SMOKE_REQUIRE_GPU is set (CI sets it), where they fail.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 if [ -z "${RT_HEADLESS_DIR:-}" ]; then
@@ -79,7 +86,9 @@ done
 
 # Only this run's apps and sessions (see smoke_kill), the server and sway.
 OURS="^($BIN/rustytsc|$BIN/rustytsc-session)( |$)"
+# Once only: the traps below can each run it (a signal, then the exit).
 stop() {
+    [ -n "${STOPPED:-}" ] && return 0; STOPPED=1; trap "" INT TERM HUP
     smoke_kill TERM "^$BIN/rustytsc( |$)" && sleep 1
     smoke_kill TERM "^$BIN/rustytsc-session " && sleep 1
     smoke_kill KILL "$OURS"
@@ -87,13 +96,18 @@ stop() {
     smoke_stop_sway
     kill "${WATCHDOG:-}" 2> /dev/null
 }
-trap 'echo "interrupted: stopping the app, the sessions, the server and sway"; stop; exit 130' INT TERM
+# A signal (the watchdog's TERM, a hangup), and any exit, even an early one, stop it all.
+trap 'echo "interrupted: stopping the app, the sessions, the server and sway"; stop; exit 130' INT TERM HUP
+trap stop EXIT
 
 rm -rf "$W"; mkdir -p "$W"
 source "$ROOT/tests/smoke/outputs.sh"
 smoke_build_helpers || exit 2
 smoke_build_server || exit 2
-smoke_start_sway < /dev/null || { stop; exit 2; }
+# No pointer warps: sway's default (output) moves the pointer to the middle of a window
+# focused on another output, a motion the session sends on, which C5 would take for its
+# own hover.
+smoke_start_sway <<< 'mouse_warping none' || { stop; exit 2; }
 SWAY_X0=0 SWAY_Y0=0
 OUT2= OUT3=
 # The server's own lines (the size asked for, the pointer, the keys) are at debug level.
@@ -259,7 +273,18 @@ grep -aq "capability gpu: yes" "$W/capabilities.txt" && GPU=1
 # Windows a multi-monitor session shows in full screen: one per output with the GPU
 # path, else only the main one (the extras never draw, so never map).
 TWO=$([ -n "$GPU" ] && echo 2 || echo 1)
-gpu_only() { [ -n "$GPU" ] || { skip "$1 (no EGL here: the extra monitor windows never show)"; return 1; }; }
+# gpu_only WHAT: whether the checks that need the GPU path run. Without it they are
+# skipped, or fail where SMOKE_REQUIRE_GPU says the machine has it (CI): the log checks
+# around them pass without EGL too, so an EGL regression would otherwise leave all green.
+# required WHAT WHY: a SKIP, or that FAIL where SMOKE_REQUIRE_GPU is set.
+required() {
+    if [ -n "${SMOKE_REQUIRE_GPU:-}" ]; then fail "$1: $2, where SMOKE_REQUIRE_GPU requires it"; else skip "$1 ($2)"; fi
+}
+gpu_only() {
+    [ -n "$GPU" ] && return 0
+    required "$1" "no EGL here ($(grep -a 'capability gpu' "$W/capabilities.txt")): the extra monitor windows never show"
+    return 1
+}
 
 # --- B9: one output at 125 % --------------------------------------------------------------
 if run B9; then
@@ -291,35 +316,40 @@ if grep -aq "capability fractional-scale: yes" "$W/b9-capabilities.txt"; then
     smoke_rdp "$W/b9win.rdp" "screen mode id:i:1" "desktopwidth:i:1000" "desktopheight:i:600" "dynamic resolution:i:0" "smart sizing:i:0"
     if start_session b9win "$W/b9win.rdp" "--title=rustytsc B9 window" --debug=window; then
         want B9 "connecting to 127.0.0.1 (1000x600)"
-        # Its own size is the desktop's over the scale. On sway it often keeps the size it
-        # first mapped at (before the scale came), 1000x600: sway's next configure repeats
-        # that size, and the session takes it (app.rs size_win). That one is known, not
-        # this script's to fail; any other size fails. Then sized by hand, the picture
-        # checks still prove 1:1.
+        # Its own size is the desktop's over the scale. On sway it keeps the size it first
+        # mapped at (before the scale came), 1000x600: sway's next configure repeats that
+        # size, and the session takes it (app.rs size_win; issue #22). A session that
+        # ignored the scale would be 1000x600 too, so that size tells nothing: a SKIP, and
+        # no pointer or picture checks (sized by hand, sway's viewport would draw it 1:1
+        # whatever the session does). Any other size fails.
+        B9_OWN=
         if wait_wins 1 "\|[0-9]+ [0-9]+ 800 480\|" 5; then
             pass "B9: the window is 800x480 logical (1000x600 over 1.25)"
+            B9_OWN=1
         else
             rect=$(wins_out "$APP_ID" | head -1 | cut -d'|' -f4)
             case $rect in
-                *' 1000 600') echo "KNOWN: B9: the window is $rect, not 800x480 (it kept its size from before the scale; sized by hand)" ;;
-                *) fail "B9: the window is '$rect', not 800x480 (nor the known 1000x600)" ;;
+                *' 1000 600') skip "B9: the window's size, and its pointer and 1:1 picture: it is $rect, not 800x480 (issue #22: it keeps its size from before the scale)" ;;
+                *) fail "B9: the window is '$rect', not 800x480 (nor issue #22's 1000x600)" ;;
             esac
-            swaymsg '[title="^rustytsc B9 window$"] resize set 800 480' > /dev/null
         fi
-        swaymsg '[title="^rustytsc B9 window$"] move position 400 260' > /dev/null
-        if wait_wins 1 "\|400 260 800 480\|" 5; then
-            sleep 1
-            hover 800 500
-            wait_server "mouse event (flags:0x0800 pos:500,300)" && pass "B9: the window's middle is the desktop's" \
-                || fail "B9: no 'pos:500,300' at the server ($(server_since 'mouse event' | tail -1))"
-            check_shot "B9: in a window, the icon 1:1 at device 1010,625" "b9-win HEADLESS-1 1.25" icon b9-win 1010 625 1 1 exact
-        else
-            fail "B9: the window didn't move to 400,260 ($(wins_out "$APP_ID"))"
+        # On its own size only: moved to a corner on whole device pixels (multiples of 4).
+        if [ -n "$B9_OWN" ]; then
+            swaymsg '[title="^rustytsc B9 window$"] move position 400 260' > /dev/null
+            if wait_wins 1 "\|400 260 800 480\|" 5; then
+                sleep 1
+                hover 800 500
+                wait_server "mouse event (flags:0x0800 pos:500,300)" && pass "B9: the window's middle is the desktop's" \
+                    || fail "B9: no 'pos:500,300' at the server ($(server_since 'mouse event' | tail -1))"
+                check_shot "B9: in a window, the icon 1:1 at device 1010,625" "b9-win HEADLESS-1 1.25" icon b9-win 1010 625 1 1 exact
+            else
+                fail "B9: the window didn't move to 400,260 ($(wins_out "$APP_ID"))"
+            fi
         fi
         end_session
     fi
 else
-    skip "B9 (no fractional scale: $(grep -a 'capability fractional-scale' "$W/b9-capabilities.txt"))"
+    required B9 "no fractional scale ($(grep -a 'capability fractional-scale' "$W/b9-capabilities.txt"))"
 fi
 fi
 
@@ -412,8 +442,15 @@ PY
         keys "$C_MAIN" 12 28
         if wait_wins 1 "$WINDOWED" 10 "$APP_ID"; then
             pass "C5: Ctrl+Alt+Enter leaves full screen for one window"
+            # Floating, at another size than the output's: tiled, it fills the output, so
+            # the monitor is drawn 1:1 and a pointer or picture check can't tell whether
+            # the session stretches it to the window. At 1000x625 both go through 0.625.
+            con=$(field "$(wins_out "$APP_ID")" 7)
+            swaymsg "[con_id=$con] floating enable, resize set 1000 625, move position 100 100" > /dev/null
+            wait_wins 1 "\|[0-9]+ 100 1000 625\|" 5 "$APP_ID" && pass "C5: the window takes 1000x625, floating" \
+                || fail "C5: the window isn't floating at 1000x625 ($(wins_out "$APP_ID" | tr '\n' ';'))"
             w=$(wins_out "$APP_ID"); read -r wx wy ww wh <<< "$(field "$w" 4)"
-            con=$(field "$w" 7); out=$(field "$w" 1); ox=$(out_x "$out")
+            out=$(field "$w" 1); ox=$(out_x "$out")
             echo "  (the window: $wx $wy $ww $wh on $out)"
             # Where the icon goes in the output's picture: the pointer at window-local
             # (LX, LY) is remote (LX*1600/ww, LY*1000/wh) of the monitor shown, the icon
@@ -426,26 +463,32 @@ PY
                 || fail "C5: the title is '$(field "$(wins_out "$APP_ID")" 2)'"
             since "$LOG" "$l" | grep -aq "window: configure fullscreen=false" && pass "C5: configured windowed" || fail "C5: no 'window: configure fullscreen=false'"
             sleep 1.5
-            hover $(( wx + ww / 2 )) $(( wy + wh / 2 ))
-            want_x=$(( ww / 2 * 1600 / ww )); want_y=$(( wh / 2 * 1000 / wh ))
-            wait_server "mouse event (flags:0x0800 pos:$want_x,$want_y)" "$m" && pass "C5: the window's middle is monitor 1's ($want_x,$want_y)" \
-                || fail "C5: no 'pos:$want_x,$want_y' ($(since "$W/server.log" "$m" | grep -a 'mouse event' | tail -1))"
-            check_shot "C5: monitor 1 drawn, the icon at the pointer" "c5-m1 $out 1" icon c5-m1 $(icon_in_window $(( ww / 2 )) $(( wh / 2 )))
+            # A point off the middle (the middle, 800,500, is where a pointer warp or an
+            # unscaled mapping would put it too), marked just before: only this motion.
+            lx=250 ly=125
+            want_x=$(( lx * 1600 / ww )); want_y=$(( ly * 1000 / wh ))
+            p=$(mark "$W/server.log")
+            hover $(( wx + lx )) $(( wy + ly ))
+            wait_server "mouse event (flags:0x0800 pos:$want_x,$want_y)" "$p" && pass "C5: $lx,$ly in the window is monitor 1's $want_x,$want_y" \
+                || fail "C5: no 'pos:$want_x,$want_y' ($(since "$W/server.log" "$p" | grep -a 'mouse event' | tail -1))"
+            check_shot "C5: monitor 1 drawn, the icon at the pointer, scaled to the window" "c5-m1 $out 1" icon c5-m1 $(icon_in_window "$lx" "$ly")
             keys "$con" 12 109
             wait_wins 1 "\|127\.0\.0\.1 - Remote Desktop Connection \(monitor 2 of 2\)\|" 5 "$APP_ID" && pass "C5: Ctrl+Alt+PgDn shows monitor 2 (the title says so)" \
                 || fail "C5: after Ctrl+Alt+PgDn the title is '$(field "$(wins_out "$APP_ID")" 2)'"
             # Monitor 2 in the window: the pointer hasn't moved since, so the server's icon
             # is still on monitor 1, where it was drawn in the window a moment ago: gone
             # from there now. And the window isn't black.
-            read -r ix iy _ <<< "$(icon_in_window $(( ww / 2 )) $(( wh / 2 )))"
+            read -r ix iy _ <<< "$(icon_in_window "$lx" "$ly")"
             check_shot "C5: monitor 2 drawn in the window (the icon, still on monitor 1, has left it)" "c5-m2a $out 1" no_icon c5-m2a "$ix" "$iy"
             check "C5: and the window isn't black" $PIX "$W/c5-m2a.ppm" black $(( wx - ox )) "$wy" $(( wx - ox + ww )) $(( wy + wh )) 0.005
             sleep 1
-            hover $(( wx + ww / 2 + 1 )) $(( wy + wh / 2 ))
-            want_x=$(( 1600 + (ww / 2 + 1) * 1600 / ww ))
-            wait_server "mouse event (flags:0x0800 pos:$want_x,$want_y)" "$m" && pass "C5: the window's middle is now monitor 2's ($want_x,$want_y)" \
-                || fail "C5: no 'pos:$want_x,$want_y' ($(since "$W/server.log" "$m" | grep -a 'mouse event' | tail -1))"
-            check_shot "C5: on monitor 2, the icon at the pointer" "c5-m2 $out 1" icon c5-m2 $(icon_in_window $(( ww / 2 + 1 )) $(( wh / 2 )))
+            lx=750 ly=500
+            want_x=$(( 1600 + lx * 1600 / ww )); want_y=$(( ly * 1000 / wh ))
+            p=$(mark "$W/server.log")
+            hover $(( wx + lx )) $(( wy + ly ))
+            wait_server "mouse event (flags:0x0800 pos:$want_x,$want_y)" "$p" && pass "C5: $lx,$ly in the window is now monitor 2's $want_x,$want_y" \
+                || fail "C5: no 'pos:$want_x,$want_y' ($(since "$W/server.log" "$p" | grep -a 'mouse event' | tail -1))"
+            check_shot "C5: on monitor 2, the icon at the pointer, scaled to the window" "c5-m2 $out 1" icon c5-m2 $(icon_in_window "$lx" "$ly")
             keys "$con" 12 104
             wait_wins 1 "\|127\.0\.0\.1 - Remote Desktop Connection \(monitor 1 of 2\)\|" 5 "$APP_ID" && pass "C5: Ctrl+Alt+PgUp goes back to monitor 1" \
                 || fail "C5: after Ctrl+Alt+PgUp the title is '$(field "$(wins_out "$APP_ID")" 2)'"
@@ -774,6 +817,8 @@ fi
 smoke_one_output
 
 if [ "$KEEP" = --keep ]; then
+    # Left running on purpose: not stopped at the exit either.
+    trap - EXIT
     echo "left running: WAYLAND_DISPLAY=$WAYLAND_DISPLAY, the server on $SAMPLE_HOST; logs and pictures in $W"
 else
     stop
