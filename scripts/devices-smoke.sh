@@ -8,18 +8,22 @@
 # the server's, and from the files on this side. These are the live cases
 # (tests/live/cases.toml) it stands in for:
 #   I1   all drives, mstsc style (drivestoredirect *;C:\;/tmp;/no/such/folder, as the
-#        windowed-desktop session): the home folder and removable media reach the server
-#        as drives, C:\ is skipped, never the whole file system; a file the server writes
-#        onto the home drive shows in the home folder, with what it wrote. The session's
-#        home is a throwaway folder (HOME), never yours; on WSL the removable media are
-#        the Windows drives (/mnt/c...): the server only counts those, never opens them;
+#        windowed-desktop session, but with no microphone and the sound off): the home
+#        folder and removable media reach the server as drives, C:\ is skipped, never the
+#        whole file system; a file the server writes onto the home drive shows in the
+#        home folder, with what it wrote. The session's home is a throwaway folder (HOME),
+#        never yours: the server writes only once its listing shows a file of this run's
+#        there. On WSL the removable media are the Windows drives (/mnt/c...): the server
+#        only counts those, never opens them;
 #   I2   /tmp shared by path (the remote names it _tmp), the missing folder skipped, and
 #        it connects; the server reads a file of this run's from the _tmp drive;
-#   A10  with --allow naming clipboard and drives, the drives reach the server, and the
-#        client loads no printer service (its log only: a machine without printers, as
-#        this one and CI, would announce none even if it loaded one);
-#   A9   the server's half: an untrusted file with nothing allowed: no device reaches the
-#        server;
+#   A10  the test-server-window file but for the microphone (--allow names clipboard and
+#        drives, not the microphone): the drives reach the server, and the client loads
+#        no printer service (its log only: a machine without printers, as this one and
+#        CI, would announce none even if it loaded one);
+#   A9   an untrusted file with nothing allowed: the trust summary lists what it asks for,
+#        no drive registers, and no device reaches the server; the control is the drives
+#        session above on the same server, where they do (it runs for A9 alone too);
 #   L4   a fixed location (--location=48.8584,2.2945,35): the client says it sent the
 #        position, and the server got those coordinates. Its controls: without
 #        --location the server gets none; with a server that never says it is ready
@@ -29,9 +33,10 @@
 # the position (GeoCoordinateWatcher, Maps).
 #
 # Usage: scripts/devices-smoke.sh [--keep]
-#   CASES="I1 L4" runs only those (I1, I2 and A10 share one session). It runs itself
-#   inside tests/smoke/headless-env.sh. Build first: scripts/cargo.sh build -p
-#   rustytsc-session; rt-server builds itself (scripts/test-server.sh --build-rt-server).
+#   CASES="I1 L4" runs only those (I1, I2, A10 and A9's control share one session). It
+#   runs itself inside tests/smoke/headless-env.sh. Build first: scripts/cargo.sh build
+#   -p rustytsc-session; rt-server builds itself (scripts/test-server.sh
+#   --build-rt-server).
 #   Logs in /tmp/rt-devices (SMOKE_DIR; under /tmp, so that I2's file is on the _tmp
 #   drive), the server on 127.0.0.1:33896 (RT_PORT). Interrupted (INT, TERM, a hangup),
 #   past 3 minutes, or ended early by an error, it stops the sessions, the server and
@@ -219,13 +224,16 @@ for n in sorted(names):
 PY
 }
 
-# --- I1, I2, A10: all drives, mstsc style, on one session --------------------------------
+# --- I1, I2, A10 (and A9's control): all drives, mstsc style, on one session -------------
 # The windowed-desktop session's drives and printers (A10's test-server-window session has
 # the same), with no sound (audiomode 2: nothing of this run's may play on a desktop's sound
-# server) and the microphone left out. Its home is a throwaway folder with one file in it.
-if want I1 I2 A10; then
+# server) and the microphone left out (theirs have audiocapturemode 1 and --allow naming
+# it). Its home is a throwaway folder with one file in it.
+DRIVES_DEVICES=
+if want I1 I2 A10 A9; then
     mkdir -p "$W/home"
-    echo "seeded by devices-smoke" > "$W/home/seeded.txt"
+    SEEDED=seeded-$SMOKE_RUN.txt
+    echo "seeded by devices-smoke" > "$W/home/$SEEDED"
     rt_rdp "$W/drives.rdp" "redirectclipboard:i:1" "redirectprinters:i:1" "audiomode:i:2" 'drivestoredirect:s:*;C:\;/tmp;/no/such/folder'
     session drives "$W/drives.rdp" HOME="$W/home" -- --allow=clipboard,drives
     if signed_in; then
@@ -236,6 +244,7 @@ if want I1 I2 A10; then
         want_list=$( { echo home; echo _tmp; removable; } | sort -u)
         for i in $(seq 50); do [ "$(drives | sort -u)" = "$want_list" ] && break; sleep 0.2; done
         echo "drives at the server: $(drives | sort -u | tr '\n' ' ')"
+        DRIVES_DEVICES=$(count '^rt-server: connection [0-9]+: device ')
         expect "drives: the client joined rdpdr" srv_grep "^rt-server: connection [0-9]+: rdpdr: the client joined the channel$"
         expect "drives: the client answered the drive capability" srv_grep "^rt-server: connection [0-9]+: rdpdr capability drive version "
         if want I1; then
@@ -251,25 +260,32 @@ if want I1 I2 A10; then
                 || fail "I1: the server's drives are '${got_list//$'\n'/ }', not '${want_list//$'\n'/ }'"
             # Announced again, a drive keeps its id: one id a name, one name an id.
             pairs=$(drive_ids | sort -u)
+            [ -n "$pairs" ] || fail "I1: no drive with an id at the server"
             counted "I1: each drive one id, each id one drive ($(tr '\n' ' ' <<< "$pairs"))" "$(wc -l <<< "$pairs")/$(wc -l <<< "$pairs")" \
                 "$(cut -d' ' -f1 <<< "$pairs" | sort -u | wc -l)/$(cut -d' ' -f2 <<< "$pairs" | sort -u | wc -l)"
             counted "I1: never the whole file system" 0 "$(drives | grep -acE '^(_|hotplug-all.*|C_*)$')"
-            # The home drive is the throwaway home: its listing has the seeded file (the
-            # control: it lists what is there).
+            # The home drive is the throwaway home: its listing has the file seeded there,
+            # named after this run (the control: it lists what is there). Only then does
+            # the server write onto it: a home drive that is any other folder (yours, if
+            # the client took the home folder from somewhere else than HOME) gets nothing.
             line=$(drive "drive list home" "drive list home /: ")
             expect "I1: the server lists the home drive ($line)" grep -qE ": [0-9]+ entries$" <<< "$line"
-            expect "I1: the listing has the home folder's file" srv_grep "^rt-server: connection [0-9]+: drive entry home /: seeded\.txt$"
-            TEXT="written by rt-server for devices-smoke $SMOKE_RUN"
-            line=$(drive "drive write home /rt-devices-probe.txt $TEXT" "drive write home /rt-devices-probe.txt: ")
-            counted "I1: the server wrote its file onto the home drive ($line)" "drive write home /rt-devices-probe.txt: ${#TEXT} bytes written" "$(sed 's/^rt-server: connection [0-9]*: //' <<< "$line")"
-            expect "I1: the file shows in the home folder, with what the server wrote" grep -qxF "$TEXT" "$W/home/rt-devices-probe.txt"
-            line=$(drive "drive read home /rt-devices-probe.txt" "drive read home /rt-devices-probe.txt: ")
-            expect "I1: the server reads it back ($line)" grep -qF ": ${#TEXT} bytes \"$TEXT\"" <<< "$line"
-            # The control: into a folder that isn't there, the write fails and no file
-            # appears (the check above can fail).
-            line=$(drive "drive write home /no-such-folder/rt-devices-probe.txt $TEXT" "drive write home /no-such-folder/rt-devices-probe.txt: ")
-            expect "I1 (control): a write into a missing folder fails ($line)" grep -qE ": failed \(open 0x[0-9A-F]+\)$" <<< "$line"
-            counted "I1 (control): it left no file" 0 "$(find "$W/home" -name 'rt-devices-probe.txt' -path '*no-such-folder*' | wc -l)"
+            if srv_grep "^rt-server: connection [0-9]+: drive entry home /: ${SEEDED//./\\.}$"; then
+                pass "I1: the home drive is the throwaway home (its listing has $SEEDED)"
+                TEXT="written by rt-server for devices-smoke $SMOKE_RUN"
+                line=$(drive "drive write home /rt-devices-probe.txt $TEXT" "drive write home /rt-devices-probe.txt: ")
+                counted "I1: the server wrote its file onto the home drive ($line)" "drive write home /rt-devices-probe.txt: ${#TEXT} bytes written" "$(sed 's/^rt-server: connection [0-9]*: //' <<< "$line")"
+                expect "I1: the file shows in the home folder, exactly what the server wrote" cmp -s <(printf %s "$TEXT") "$W/home/rt-devices-probe.txt"
+                line=$(drive "drive read home /rt-devices-probe.txt" "drive read home /rt-devices-probe.txt: ")
+                expect "I1: the server reads it back ($line)" grep -qF ": ${#TEXT} bytes \"$TEXT\"" <<< "$line"
+                # The control: into a folder that isn't there, the write fails and no file
+                # appears (the check above can fail).
+                line=$(drive "drive write home /no-such-folder/rt-devices-probe.txt $TEXT" "drive write home /no-such-folder/rt-devices-probe.txt: ")
+                expect "I1 (control): a write into a missing folder fails ($line)" grep -qE ": failed \(open 0x[0-9A-F]+\)$" <<< "$line"
+                counted "I1 (control): it left no file" 0 "$(find "$W/home" -name 'rt-devices-probe.txt' -path '*no-such-folder*' | wc -l)"
+            else
+                fail "I1: the home drive isn't the throwaway home (no $SEEDED in its listing): nothing written onto it"
+            fi
             expect "I1: nothing written into your home folder" not test -e "$HOME/rt-devices-probe.txt"
         fi
         if want I2; then
@@ -309,8 +325,10 @@ if want A9; then
     rt_rdp "$W/untrusted.rdp" 'drivestoredirect:s:*' "redirectprinters:i:1" "redirectclipboard:i:1" "audiomode:i:2"
     session A9 "$W/untrusted.rdp"
     if signed_in; then
+        expect "A9: 'Requests access to:'" has "Requests access to:"
         expect "A9: 'redirections from this file are off'" has "redirections from this file are off"
         expect "A9: no drive service loaded" not has "Loading device service drive"
+        expect "A9: no 'registered [    drive]'" not has "registered [    drive]"
         # A client announces its drives as soon as the server says the user logged on,
         # right after the client's capabilities (I1: within a second): the capabilities,
         # or the channel not joined, then two seconds more.
@@ -318,6 +336,12 @@ if want A9; then
             || fail "A9: the server saw neither the rdpdr capabilities nor the channel left out"
         sleep 2
         counted "A9: no device at the server" 0 "$(count '^rt-server: connection [0-9]+: device ')"
+        # Only worth something if devices do reach this server when allowed.
+        if [ "${DRIVES_DEVICES:-0}" -gt 0 ]; then
+            pass "A9 (control): $DRIVES_DEVICES device announces reached the same server in the drives session"
+        else
+            fail "A9 (control): no device reached the server in the drives session either: the check above proves nothing"
+        fi
         end_session
     fi
     no_panic
