@@ -21,6 +21,9 @@
 #   8. Move to Windows: the manager goes, Alpha and Charlie go on in windows of their own;
 #   9. Alpha's ☰ › Move to Tab: the manager comes back with Alpha's tab;
 #  10. Disconnect: only Alpha disconnects, Charlie's window stays.
+# Then a new manager, files opening in tabs:
+#  11. a file's connection (no entry in the tree) in a tab, then Alpha's: closing
+#      Alpha's leaves the file's shown, and Show in Active sessions brings it back.
 # A picture of the chosen tab's ✕ and the buttons goes to /tmp/rt-tabs/toolbar.png. Clicks are at fixed points
 # of the 1600x1000 output: a change in the tree or tab bar layout needs them updated
 # (--keep leaves everything running; take a picture with grim to look). Interrupted, or
@@ -68,8 +71,11 @@ sleep 4
 # The tree's rows and the tab bar's buttons (full-size output pixels).
 ROW_Y=(114 152 190)
 TAB_X=(492 830 1168)
-# Bravo's own close button (a tab shows one when chosen).
+# Bravo's own close button (a tab shows one when chosen), and the second of two tabs'.
 BRAVO_CLOSE_X=982
+ALPHA_CLOSE_X=1320
+# Show on the first Active sessions row, in an entry's details.
+SHOW_X=1390; SHOW_Y=114
 # The question on closing the manager is answered by keyboard: libadwaita lays its
 # buttons out side by side or stacked (1.9 stacks these three), so they have no fixed
 # place: Alt and each one's underlined letter (C, M, D).
@@ -153,6 +159,35 @@ answer disconnect D
 expect "Disconnect ends Alpha only" "fake alpha.invalid: Disconnect" "fake alpha.invalid: ended"
 alive=$(pgrep -fc "^$BIN/examples/fakesession")
 [ "$alive" = 1 ] && has_window "Charlie - rustytsc" && ! has_window "$MANAGER" && pass "Charlie's window stays, the manager closed" || fail "after Disconnect: $alive running, windows [$(smoke_windows | tr '\n' ';')]"
+
+# 11. A tab with no entry in the tree stays reachable (review finding #19): a file's
+# connection in a tab, then Alpha's; Alpha's tab closed leaves the file's shown, and the
+# Active sessions row's Show brings it back from Bravo's details. Told apart by the
+# fakes' colours, read at one point of the tab.
+pkill -TERM -f "$BIN/rustytsc --new-instance --session-output=inherit --session-binary=$BIN/examples/fakesession" 2>/dev/null && sleep 1
+pkill -f "^$BIN/examples/fakesession" 2>/dev/null; sleep 0.5
+mv "$W/app.log" "$W/app-1.log"
+mkdir -p "$W/config/rustytsc"
+printf 'files_open = "tab"\n' > "$W/config/rustytsc/app.toml"
+printf 'full address:s:delta.invalid\r\nscreen mode id:i:1\r\n' > "$W/rdp/Delta.rdp"
+GDK_BACKEND=wayland setsid nohup "$BIN/rustytsc" --new-instance --session-output=inherit --session-binary="$BIN/examples/fakesession" "$W/rdp/Delta.rdp" > "$W/app.log" 2>&1 < /dev/null &
+for _ in $(seq 25); do grep -aq "^fake delta.invalid: connected" "$W/app.log" && has_window "$MANAGER" && break; sleep 0.2; done
+sleep 1
+px() { grim -t ppm -g "960,540 1x1" - | tail -c 3 | od -An -tu1 | xargs; }
+DELTA=$(px)
+click 100 "${ROW_Y[0]}" 2; sleep 1.5
+ALPHA=$(px)
+[ -n "$DELTA" ] && [ "$DELTA" != "$ALPHA" ] && pass "the file's tab, then Alpha's (colours $DELTA, $ALPHA)" || fail "two tabs: colours [$DELTA] [$ALPHA]"
+mark; click "$ALPHA_CLOSE_X" "$BAR_Y"
+expect "Alpha's ✕ disconnects Alpha" "fake alpha.invalid: Disconnect" "fake alpha.invalid: ended"
+sleep 0.5
+[ "$(px)" = "$DELTA" ] && pass "the file's tab stays shown (it has no entry)" || fail "after Alpha's tab closed: [$(px)], not the file's [$DELTA]"
+click 100 "${ROW_Y[1]}"; sleep 1
+grim -s 0.5 "$W/details.png"
+now=$(px)
+[ "$now" != "$DELTA" ] && [ "$now" != "$ALPHA" ] && pass "Bravo's details" || fail "Bravo clicked: [$now]"
+click "$SHOW_X" "$SHOW_Y"; sleep 1
+[ "$(px)" = "$DELTA" ] && pass "Active sessions' Show brings the file's tab back" || fail "Show: [$(px)], not the file's [$DELTA]"
 
 kill "$WATCHDOG" 2>/dev/null
 if [ "$KEEP" = --keep ]; then
