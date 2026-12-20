@@ -31,9 +31,10 @@
 #   TMPDIR and XDG_CACHE_HOME are under it. The break comes RECONNECT_DROP_AFTER seconds
 #   (20) after sign-in: the checks before it must be done by then. RECONNECT_BY=server:
 #   rt-server ends the connection instead ("drop": no PDU, its socket closed), once the
-#   checks before are done. The server plays silence only (never --sound-tone). With no
-#   sound server at all the player can't open, and its delay isn't checked: a SKIP, a
-#   FAIL where SMOKE_REQUIRE_PIPEWIRE is set (CI, which has the run's own PipeWire).
+#   checks before are done. The server plays silence only (never --sound-tone), to any
+#   sound server (the run's own PipeWire on CI, WSLg's PulseAudio on WSL). With none at
+#   all the player can't open: whether it opens, and the blocks' delay, are SKIPs, FAILs
+#   where SMOKE_REQUIRE_PIPEWIRE is set (CI: there must be one).
 #   The controls, each of which must fail: RECONNECT_BREAK=oldconn aims the checks after
 #   the reconnect at the old connection's number; =stale copies no new text after it (the
 #   old text is all there is); =nodrop breaks nothing.
@@ -160,10 +161,35 @@ focus() { local xy; xy=$(centre) || return 1; click $xy; }
 # stale WHAT: RECONNECT_BREAK=stale, and a check after the reconnect (nothing new copied).
 stale() { [ "$BREAK" = stale ] && [[ "$1" == *after* ]]; }
 
-# A sound server for the player (silence only: never a tone, even on the run's own sink).
+# A sound server for the player, any (the run's own, or the desktop's on WSL): it gets
+# silence only, never a tone.
 SOUND=
 pactl info > /dev/null 2>&1 && SOUND=1
 [ -S "${XDG_RUNTIME_DIR:-/nonexistent}/pipewire-0" ] && SOUND=1
+NO_SOUND="no sound server at all (pactl info fails): the player can't open"
+# required WHAT WHY: a check that needs a sound server, without one: a SKIP, or a FAIL
+# where SMOKE_REQUIRE_PIPEWIRE says there is one (CI).
+required() {
+    if [ -n "${SMOKE_REQUIRE_PIPEWIRE:-}" ]; then fail "$1: $2, where SMOKE_REQUIRE_PIPEWIRE requires one"; else skip "$1 ($2)"; fi
+}
+# The player's line: "audio: RATE Hz, CH channel(s), buffer up to MS ms, through OUTPUT".
+PLAYER_RE='^audio: [0-9]+ Hz, [0-9]+ channel\(s\), buffer up to [0-9]+ ms, through '
+# player_opens WHAT MARK: in the session's log after MARK, rdpsnd opens our device ("the
+# server sends": its open(), whether or not a player opens), and with a sound server our
+# player opens on it, with no "trying again" (it failed).
+player_opens() {
+    local what=$1 m=$2 line
+    expect "$what: rdpsnd opens our device ('audio: the server sends WAVE_FORMAT_PCM, ...')" \
+        log_wait "^audio: the server sends WAVE_FORMAT_PCM, " 5 "$m"
+    [ -n "$SOUND" ] || { required "$what: our player opens" "$NO_SOUND"; return; }
+    if log_wait "$PLAYER_RE" 8 "$m"; then
+        pass "$what: our player opens ('$(since "$LOG" "$m" | grep -a -m1 -E "$PLAYER_RE")')"
+    else
+        fail "$what: our player doesn't open ($(since "$LOG" "$m" | grep -a '^audio: ' | grep -v ' ms: playing' | tail -2 | tr '\n' ';'))"
+    fi
+    line=$(since "$LOG" "$m" | grep -a -m1 -E '^audio: .*trying again every')
+    [ -z "$line" ] || fail "$what: the player failed ('$line')"
+}
 
 # sound_plays C WHAT: the client's formats reach connection C, the server plays silence,
 # and 3 s later every block sent was confirmed twice and played. FreeRDP's client confirms
@@ -187,11 +213,7 @@ sound_plays() {
         fail "$what: not every block confirmed twice ($b sent, $p confirmed played, $cf confirms)"
     elif [ -z "$SOUND" ]; then
         pass "$what: every block confirmed twice ($b sent, $cf confirms)"
-        if [ -n "${SMOKE_REQUIRE_PIPEWIRE:-}" ]; then
-            fail "$what: played with a delay: no sound server, where SMOKE_REQUIRE_PIPEWIRE requires the run's own"
-        else
-            skip "$what: played with a delay (no sound server here: the player can't open)"
-        fi
+        required "$what: played with a delay" "$NO_SOUND"
     elif [ "$u" -gt 0 ] || [ -z "${d:-}" ] || [ "$d" -lt 100 ]; then
         fail "$what: $u of $p blocks confirmed with no delay (no player), the last delay ${d:-none} ms (100 at least)"
     else
@@ -281,7 +303,7 @@ PIDS=$(session_pids)
 echo "--- before the break: connection $C1, session pid $PIDS"
 LMARK=$(mark "$LOG")
 sound_plays "$C1" "A24 before"
-expect "A24 before: our player opens ('audio: the server sends WAVE_FORMAT_PCM, ...')" log_wait "^audio: the server sends WAVE_FORMAT_PCM, " 5 "$LMARK"
+player_opens "A24 before" "$LMARK"
 srv_wait "^rt-server: connection $C1: clip client formats: " 10 || fail "A24 before: the clipboard channel didn't start on connection $C1"
 to_server "$C1" "before the break, from here: Ça va? $TAG" "A24 before"
 from_server "$C1" "before the break, from there: déjà vu 🦀 $TAG" "A24 before"
@@ -324,7 +346,7 @@ if [ -n "$C2" ]; then
     echo "--- after the reconnect: connection $C2"
     LMARK=$(mark "$LOG")
     sound_plays "$C2" "A24 after"
-    expect "A24 after: our player opens again" log_wait "^audio: the server sends WAVE_FORMAT_PCM, " 5 "$LMARK"
+    player_opens "A24 after" "$LMARK"
     srv_wait "^rt-server: connection $C2: clip client formats: " 10 || fail "A24 after: the clipboard channel didn't start on connection $C2"
     to_server "$C2" "after the reconnect, from here: Grüße $TAG" "A24 after"
     from_server "$C2" "after the reconnect, from there: naïve café 你好 $TAG" "A24 after"
