@@ -47,6 +47,21 @@ Cases marked `test_server = true` (a session's setup, or a lone case) connect to
 - **Which cases:** the automatic ones that need no remote computer (the test server, or no connection) and no hands. `attended = true` marks an automatic case that still needs a click or a typed password (U2, U4, U5, A29); it is left out, with the cases that run after it (U3). `livetest check` counts them.
 - **What changes:** nothing is asked and nothing reads the terminal: a session the runner types no answers to gets no terminal (and no stdin), so a question the case didn't expect fails it at once; progress goes to stdout; if the test server doesn't start, the run fails rather than skipping its cases. Monitors are all of them, or `RUSTYTSC_LIVE_MONITORS=0,1`.
 - **Results:** `--results-dir DIR` (default `local/livetest`), never `docs/live-results`; logs in `local/livetest/logs`. It exits 1 if a case failed. It keeps no resume state, and leaves a stopped live run's `state.json` alone.
+- **The other smoke scripts:** they drive the windows with a virtual keyboard and pointer, and read the session's log, the server's log, sway's window tree and pictures. Each runs itself in `headless-env.sh` and stands in for part of the live cases below, which stay in the catalogue for what only Windows or a real desktop shows (each case's comment in `cases.toml` says which part):
+
+| Script | Cases |
+|---|---|
+| `scripts/session-smoke.sh` | A13, A23's screen, B3, B4, B6, B7, C1, D4 |
+| `scripts/launcher-smoke.sh` | U1, U2, U3, U4, U5, U7, U9, U10, U11 (and U8's link), U13, U18, U20, U24, R7, R15, R16 |
+| `scripts/tabs-smoke.sh`, `scripts/prefs-smoke.sh` | the manager's tabs (R17); the app's preferences: U24's start mode, files in a tab and the notification area (R18) |
+| `scripts/shortcut-smoke.sh` | U19, E4, E5 |
+| `scripts/input-smoke.sh` | E1, E2, E3, E6, G6 (in part), B5, R5 |
+| `scripts/outputs-smoke.sh` | B9, C2, C3, C4, C5, U16, R6 |
+| `scripts/rt-server-smoke.sh` | A2, A6, A7, A8, A14 |
+
+R5, R6, R7 and R15 to R18 aren't cases of the catalogue: they check fixes from the code review of 2026-12-19 ([SMOKE-PLAN.md](SMOKE-PLAN.md) lists them).
+
+- **Our own test server:** `tests/testserver/rt-server.c` (rt-server), for what the Sample can't do: it checks the password with NLA against a SAM file, can offer restricted admin and Remote Credential Guard, and logs a session off, disconnects it or ends it with an error on command. `scripts/test-server.sh --build-rt-server` builds it in seconds once the test server's FreeRDP tree is built (the first time, minutes), against the test server's libraries and the FreeRDP headers of the same revision; `tests/smoke/rt-server.sh` starts it for `rt-server-smoke.sh`.
 
 ### Capabilities and skips
 Before any case runs, the runner calls `rustytsc-session --capabilities` and checks the local build. Each capability is yes or no with a reason:
@@ -148,12 +163,14 @@ You can stop and resume (`run.sh --resume`), or run chosen cases again (`run.sh 
 | A4 `/v:` override | session `fixed-size-utf8-file`: the file's address unreachable, `/v:<host>` | | Connects to the `/v:` host | `connecting to <host>` | |
 | A5 `/public` | session `public-computer` (test server) | | No "always" option; nothing is saved to the known-hosts store | `Connect anyway? [y]es, [N]o:`, never `[a]lways` (auto) | |
 | A6 `/admin` | `/admin` | | Connects to the console session, or the server refuses clearly | | |
-| A7 restricted admin / Remote Guard | `/restrictedAdmin`, then `/remoteGuard` | | Connects, or fails with the server's reason (host policy); no crash | | |
-| A8 untrusted file | adds `drivestoredirect:s:*`, `redirectprinters:i:1` | | The trust summary lists them; "redirections from this file are off"; none reaches the server | `Requests access to:` | |
+| A7 `/restrictedAdmin` | `/restrictedAdmin` | | Connects, or fails with the server's reason (host policy); no crash | | |
+| A8 `/remoteGuard` | `/remoteGuard` | | Connects, or fails with the server's reason (host policy); no crash | | |
 | A9 untrusted file: redirections off | session `untrusted-audio` (test server): every redirection asked for, none allowed | | The trust summary lists them and says they're off; no drive service loads | `Requests access to:`, `redirections from this file are off`; never `Loading device service drive` (auto) | |
 | A10 `--allow` keeps only what it names | session `test-server-window` (test server): `--allow=clipboard,drives,microphone`, a printer asked for | | The drives load; no printer does | `allowed from this file`, `Loading device service drive`; never `Loading device service printer` (auto) | |
-| A11 disconnect | | Close with the bar's × | Exits at once with status 0, no error | exit 0 | |
-| A12 server ends session | | Sign out on the remote (Start → Sign out) | Exits, saying the remote session was logged off | `The remote session was logged off.` | |
+| A11 `--trust-file` | `redirectclipboard:i:1`, `--trust-file` | Copy text both ways | The clipboard works without `--allow`; no "redirections are off" message | never `redirections from this file are off` | |
+| A12 RD Gateway | the gateway you entered | | Connects through the gateway | `signed in to the remote computer` (auto) | gateway |
+| A13 disconnect | | Close with the bar's × | Exits at once with status 0, no error | exit 0 | |
+| A14 server ends session | | Sign out on the remote (Start → Sign out) | Exits, saying the remote session was logged off | `The remote session was logged off.` | |
 | A15 auto-reconnect | session `auto-reconnect`: `--test-drop=tcp:45` (shuts the TCP socket 45 s in; honoured only under the runner) | Type in Notepad, wait | "Reconnecting… Attempt 1 of 20" over the desktop, then the session is back with no prompt, Notepad intact | `test: cut 1 TCP socket`, `reconnecting: attempt 1 of 20`, `reconnected` | |
 | A16 reconnect after UDP breaks | `--test-drop=udp:20` | | The UDP tunnel's socket is cut; the session comes back | `tunnel ready`, `test: cut 1 UDP socket`, `reconnected` (auto) | UDP to the host |
 | A17 reconnect off | `autoreconnection enabled:i:0`, `--test-drop=tcp:15` | | The session ends with an error, no retry | `Connection failed`; never `reconnecting:`; exit ≠ 0 (auto) | |

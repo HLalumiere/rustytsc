@@ -158,6 +158,8 @@ expect = [
 ]
 require_log = ["rendering with EGL/GLES", "graphics: GPU pipeline"]
 
+# In part unattended: on our own test server, scripts/rt-server-smoke.sh (one refusal,
+# then the sign-in; three wrong ones end it with exit 1).
 [[case]]
 id = "A2"
 area = "connection"
@@ -183,6 +185,9 @@ expect = [
 ]
 require_log = ["connecting to", "signed in to the remote computer"]
 
+# In part unattended: rt-server sees the console session asked for with /admin and not
+# without it: scripts/rt-server-smoke.sh; the unit test sign_in_switches_reach_freerdp
+# covers the switch and the file key. A real console session stays live.
 [[case]]
 id = "A6"
 area = "connection"
@@ -195,6 +200,8 @@ expect = [
 ]
 exit = "any"
 
+# In part unattended: signs in with no password reaching our own test server; refused,
+# exit 1: scripts/rt-server-smoke.sh. The host's policy stays live.
 [[case]]
 id = "A7"
 area = "connection"
@@ -209,6 +216,8 @@ expect = [
 exit = "any"
 allow_errors = ["RESTRICTED", "restricted", "ERRCONNECT", "nla"]
 
+# In part unattended: asked for, no password asked for or sent, gives up with no
+# Kerberos (exit 1): scripts/rt-server-smoke.sh. A Remote Guard sign-in stays live.
 [[case]]
 id = "A8"
 area = "connection"
@@ -261,6 +270,8 @@ expect = [
     "It connects through the gateway you entered.",
 ]
 
+# In part unattended: the bar shows at the top edge and its Close ends the session at
+# once, exit 0: scripts/session-smoke.sh.
 [[case]]
 id = "A13"
 area = "connection"
@@ -270,6 +281,8 @@ expect = [
     { see = "The client exits at once, with no error.", do = ["Hover the top edge; click the connection bar's × (close)."] },
 ]
 
+# In part unattended: logoff, disconnect and an error from our own test server end the
+# session with exit 0, 0 and 1: scripts/rt-server-smoke.sh.
 [[case]]
 id = "A14"
 area = "connection"
@@ -302,6 +315,8 @@ expect = [
     "No lasting stretching.",
 ]
 
+# In part unattended: a 1280x720 desktop scaled to the window at three sizes, the
+# pointer mapped, the remote size kept: scripts/session-smoke.sh.
 [[case]]
 id = "B3"
 area = "display"
@@ -313,6 +328,8 @@ expect = [
     "The remote size stays the same.",
 ]
 
+# In part unattended: Ctrl+Alt+Enter out of full screen and back, never black, no
+# reconnection: scripts/session-smoke.sh.
 [[case]]
 id = "B4"
 area = "display"
@@ -323,6 +340,9 @@ expect = [
     "The desktop never goes black.",
 ]
 
+# In part unattended: hides, shows on hover with "user @ host", Pin, Statistics, a
+# sideways drag and Restore, none of its clicks (the drag's press and release included)
+# reaching the server: scripts/input-smoke.sh. Minimize (sway ignores it) stays live.
 [[case]]
 id = "B5"
 area = "display"
@@ -333,6 +353,8 @@ expect = [
     { see = "Every button works.", do = ["Pin, then unpin; minimize, then restore."] },
 ]
 
+# In part unattended: no bar when the file says so; closing the window ends the session
+# cleanly: scripts/session-smoke.sh.
 [[case]]
 id = "B6"
 area = "display"
@@ -342,6 +364,8 @@ expect = [
     { see = "No connection bar appears in full screen.", do = ["Hover the top edge.", "Then Ctrl+Alt+Enter and close the window."] },
 ]
 
+# In part unattended: Ctrl+Alt+Shift+F12 opens the statistics, their figures move, and
+# it closes them: scripts/session-smoke.sh.
 [[case]]
 id = "B7"
 area = "display"
@@ -362,6 +386,9 @@ expect = [
     "The title is right.",
 ]
 
+# In part unattended: one output at 125 %: the desktop at the device size, 1:1 in full
+# screen: scripts/outputs-smoke.sh; in a window once issue #22 is fixed. The remote
+# scale factor stays live.
 [[case]]
 id = "B9"
 area = "display"
@@ -398,6 +425,8 @@ require_log = ["allowed from this file", "Loading device service drive", "signed
 
 # --- C. Multi-monitor (the monitors you chose) ------------------------------------------
 
+# In part unattended: /l against sway's outputs, added, moved, scaled and turned:
+# scripts/session-smoke.sh.
 [[case]]
 id = "C1"
 area = "multimon"
@@ -412,6 +441,9 @@ expect = [
 ]
 require_log = ["0:"]
 
+# In part unattended: a window per sway output, each its own monitor, the pointer mapped
+# on both: scripts/outputs-smoke.sh. The remote taskbars and a window dragged across
+# stay live.
 [[case]]
 id = "C2"
 area = "multimon"
@@ -423,6 +455,8 @@ expect = [
 ]
 require_log = ["multi-monitor across"]
 
+# In part unattended: two of three sway outputs, and the primary falling back:
+# scripts/outputs-smoke.sh.
 [[case]]
 id = "C3"
 area = "multimon"
@@ -436,6 +470,8 @@ expect = [
 ]
 require_log = ["multi-monitor across 2 monitors", "signed in to the remote computer"]
 
+# In part unattended: one remote monitor over both sway outputs:
+# scripts/outputs-smoke.sh.
 [[case]]
 id = "C4"
 area = "multimon"
@@ -449,6 +485,8 @@ expect = [
 ]
 require_log = ["spanning across", "signed in to the remote computer"]
 
+# In part unattended: one monitor in a 1000x625 window, named in the title,
+# Ctrl+Alt+PgDn/PgUp, back to both: scripts/outputs-smoke.sh.
 [[case]]
 id = "C5"
 area = "multimon"
@@ -505,6 +543,8 @@ expect = [
     "The overlay (already open) says Decode: software.",
 ]
 
+# In part unattended: --renderer=shm draws the desktop and repaints:
+# scripts/session-smoke.sh.
 [[case]]
 id = "D4"
 area = "graphics"
@@ -558,6 +598,9 @@ expect = [
 
 # --- E. Input ----------------------------------------------------------------------------
 
+# In part unattended: every kind of key reaches the server as its scancode, and nothing
+# sticks after a focus change: scripts/input-smoke.sh. The characters a layout, AltGr or
+# dead keys make stay live.
 [[case]]
 id = "E1"
 area = "input"
@@ -568,6 +611,8 @@ expect = [
     { see = "No key sticks.", do = ["Click outside the window, then back in, and type."] },
 ]
 
+# In part unattended: Num and Caps Lock changed elsewhere reach the server on return:
+# scripts/input-smoke.sh. Scroll Lock (not synced) stays live.
 [[case]]
 id = "E2"
 area = "input"
@@ -576,6 +621,9 @@ expect = [
     { see = "The remote's lock state matches yours.", do = ["Outside the window, toggle Caps Lock and Num Lock.", "Click into the session and type."] },
 ]
 
+# In part unattended: every button, a chord, the wheel both ways and touchpad scrolling
+# reach the server: scripts/input-smoke.sh. What Explorer does with back and forward
+# stays live.
 [[case]]
 id = "E3"
 area = "input"
@@ -586,6 +634,8 @@ expect = [
     { see = "Back and forward buttons work.", do = ["Try them in Explorer."] },
 ]
 
+# In part unattended: full screen with keyboardhook 0 holds no shortcut:
+# scripts/shortcut-smoke.sh, on the Sample.
 [[case]]
 id = "E4"
 area = "input"
@@ -594,6 +644,9 @@ expect = [
     "Alt+Tab switches your local windows.",
 ]
 
+# In part unattended: keyboardhook 2 in full screen and 1 in a window send the shortcuts
+# to the session; Ctrl+Alt+Enter out of full screen gives them back:
+# scripts/shortcut-smoke.sh, on the Sample.
 [[case]]
 id = "E5"
 area = "input"
@@ -606,6 +659,8 @@ expect = [
     { see = "In a window they stay local (mode 2).", do = ["Ctrl+Alt+Enter; try them again."] },
 ]
 
+# In part unattended: Ctrl+Alt+M on sway: deltas at the server, then released:
+# scripts/input-smoke.sh.
 [[case]]
 id = "E6"
 area = "input"
@@ -738,6 +793,9 @@ expect = [
 ]
 require_log = ["Loaded rustytsc backend for rdpsnd"]
 
+# In part unattended: allowed for an untrusted file, its backend loads, nothing records
+# until asked: scripts/input-smoke.sh. The device opening and the level need a server
+# that opens the channel.
 [[case]]
 id = "G6"
 area = "audio"
@@ -1365,6 +1423,8 @@ require_log = ["location: sent this computer's position"]
 # FreeRDP's certificate store, the remembered answers, the recent computers and
 # Default.rdp start empty and are never yours.
 
+# In part unattended: Show Options, Save As, Connect, and the certificate and account
+# asked in the session's window, on the Sample: scripts/launcher-smoke.sh.
 [[case]]
 id = "U1"
 area = "launcher"
@@ -1390,6 +1450,8 @@ expect = [
 require_log = ["asks about a certificate", "asks for credentials (an account)", "session 1: connected", "signed in to the remote computer"]
 forbid_log = ["Requests access to:"]
 
+# In part unattended: Clipboard on, "Don't ask me again", Connect, and the answer
+# remembered: scripts/launcher-smoke.sh.
 [[case]]
 id = "U2"
 area = "launcher"
@@ -1408,6 +1470,8 @@ expect = [
 ]
 require_log = ["asks before connecting an untrusted file", "allowed from this file: [Clipboard]", "consent: won't ask again", "signed in to the remote computer"]
 
+# In part unattended: the same computer again, with no question:
+# scripts/launcher-smoke.sh.
 [[case]]
 id = "U3"
 area = "launcher"
@@ -1427,6 +1491,8 @@ expect = [
 require_log = ["consent: not asking", "allowed from this file: [Clipboard]", "signed in to the remote computer"]
 forbid_log = ["asks before connecting an untrusted file"]
 
+# In part unattended: Cancel: nothing connects, nothing is remembered:
+# scripts/launcher-smoke.sh.
 [[case]]
 id = "U4"
 area = "launcher"
@@ -1446,6 +1512,8 @@ expect = [
 require_log = ["asks before connecting an untrusted file", "not connecting (the user declined)"]
 forbid_log = ["signed in to the remote computer"]
 
+# In part unattended: the error dialog for a computer that can't be found; OK ends the
+# app: scripts/launcher-smoke.sh.
 [[case]]
 id = "U5"
 area = "launcher"
@@ -1525,6 +1593,8 @@ expect = [
 require_log = ["signed in to the remote computer"]
 forbid_log = ["rendering with EGL/GLES", "EGL unavailable", "stats: "]
 
+# In part unattended: later starts hand their command lines to the running app:
+# scripts/launcher-smoke.sh.
 [[case]]
 id = "U7"
 area = "launcher"
@@ -1542,6 +1612,8 @@ expect = [
 ]
 require_log = ["a later start handed over: the dialog for ", "session 1: connected"]
 
+# In part unattended: the project link opens its page, and Dark is kept for the next
+# start: scripts/launcher-smoke.sh (with U11). The look stays live.
 [[case]]
 id = "U8"
 area = "launcher"
@@ -1559,6 +1631,8 @@ expect = [
 ]
 require_log = ["session 1: connected"]
 
+# In part unattended: --import, --connect, --list and --connect=Nope:
+# scripts/launcher-smoke.sh.
 [[case]]
 id = "U9"
 area = "launcher"
@@ -1578,6 +1652,8 @@ expect = [
 ]
 require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: connected"]
 
+# In part unattended: Connections…, a group's account, Active sessions' Disconnect and
+# the dialog's return, on the Sample: scripts/launcher-smoke.sh.
 [[case]]
 id = "U10"
 area = "launcher"
@@ -1603,6 +1679,9 @@ expect = [
 ]
 require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: connected"]
 
+# In part unattended: in the dialog each logo opens its share page (Mastodon's server asked
+# once, then remembered); in Dark and in the manager the logos show, and the manager's X
+# opens its page; through a stand-in handler or portal: scripts/launcher-smoke.sh.
 [[case]]
 id = "U11"
 area = "launcher"
@@ -1643,6 +1722,8 @@ expect = [
     { see = "Identical groups join without a question.", do = ["☰ › Import Files… › All.rtd again: Keep Both.", "Then close the editor, the manager and the dialog."] },
 ]
 
+# In part unattended: --manager opens the manager alone, and closing it ends the app:
+# scripts/launcher-smoke.sh.
 [[case]]
 id = "U13"
 area = "launcher"
@@ -1722,6 +1803,8 @@ expect = [
 ]
 require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: connected"]
 
+# In part unattended: the app's window on outputs at mixed scales: Next and Previous
+# Monitor, edge clicks, the statistics, full screen and back: scripts/outputs-smoke.sh.
 [[case]]
 id = "U16"
 area = "launcher"
@@ -1789,6 +1872,9 @@ expect = [
 forbid_log = ["graphics: GPU pipeline", "decompress_planar failed"]
 
 
+# In part unattended: the questions over the window that shows the session, in the
+# manager for a tab and in its own window, Cancel there, and that window gone:
+# scripts/launcher-smoke.sh (one that stays is issue #25).
 [[case]]
 id = "U18"
 area = "launcher"
@@ -1814,6 +1900,8 @@ require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: 
 allow_errors = ["ERRCONNECT_CONNECT_CANCELLED"]
 
 # The Sample server takes any number of connections, so two tabs need no second account.
+# In part unattended: two tabs on the same server, each its own desktop; closing one
+# leaves the other: scripts/launcher-smoke.sh.
 [[case]]
 id = "U20"
 area = "launcher"
@@ -1897,6 +1985,8 @@ require_log = ["2 connections added.", "session 1: connected", "session 2: conne
 # The app's own preferences (the PLAN's manager design): the directory's password and
 # lock live here; start mode, files in a tab and the notification area are smoke-tested
 # (scripts/prefs-smoke.sh).
+# In part unattended: the directory's password set, locked, unlocked with it (not the
+# keyring) and removed: scripts/launcher-smoke.sh.
 [[case]]
 id = "U24"
 area = "launcher"
@@ -1921,6 +2011,8 @@ expect = [
 ]
 require_log = ["1 connection added.", "preferences: the directory's password is set", "directory: locked", "directory: unlocked", "preferences: the directory's password is removed"]
 
+# In part unattended: the app's window and tab hold the shortcuts, and give them back
+# for the tab bar: scripts/shortcut-smoke.sh, on the Sample.
 [[case]]
 id = "U19"
 area = "launcher"
