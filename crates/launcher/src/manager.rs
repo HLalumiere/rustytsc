@@ -1411,7 +1411,7 @@ impl Manager {
                 answers.push((f.clone(), if r == "allow" { wanted } else { Vec::new() }));
             }
             let filter = move |p: &std::path::Path, file: &rdpfile::RdpFile| match answers.iter().find(|(a, _)| a == p) {
-                Some((_, allowed)) => rdpfile::trust::restrict(file, allowed),
+                Some((_, allowed)) => rdpfile::trust::restrict_for_import(file, allowed),
                 None => file.clone(),
             };
             let Some(l) = m.launcher() else { return };

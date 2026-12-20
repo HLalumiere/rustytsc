@@ -157,7 +157,6 @@ pub struct Assessment {
 /// so a file that says nothing about the clipboard still lists it.
 pub fn assess(file: &RdpFile) -> Assessment {
     let c = file.config();
-    let same = |a: &Address, b: &Address| a.host.eq_ignore_ascii_case(&b.host) && a.port == b.port;
     Assessment {
         full_address: c.address.clone().filter(|a| !c.target.as_ref().is_some_and(|t| same(a, t))),
         target: c.target.clone(),
@@ -168,6 +167,27 @@ pub fn assess(file: &RdpFile) -> Assessment {
         disables_certificate_check: c.security.authentication_level == 0,
         redirections: Redirection::ALL.into_iter().filter(|r| r.requested_by(file)).collect(),
     }
+}
+
+/// Whether two addresses name the same computer and port.
+fn same(a: &Address, b: &Address) -> bool {
+    a.host.eq_ignore_ascii_case(&b.host) && a.port == b.port
+}
+
+/// [`restrict`] for a file going into the directory, which lists, searches and shows a
+/// connection by its `full address`: an `alternate full address` that names another
+/// computer becomes the `full address`, so the entry shows where it connects.
+pub fn restrict_for_import(file: &RdpFile, allowed: &[Redirection]) -> RdpFile {
+    let mut out = restrict(file, allowed);
+    let c = out.config();
+    let Some(alternate) = out.get_str("alternate full address").filter(|a| !a.is_empty()).map(str::to_string) else { return out };
+    if c.address.as_ref().is_some_and(|a| c.target.as_ref().is_some_and(|t| same(a, t))) {
+        return out;
+    }
+    out.remove("full address");
+    out.remove("alternate full address");
+    out.set_str("full address", alternate);
+    out
 }
 
 /// A copy of `file` that redirects only what's in `allowed`, with every other resource
@@ -286,6 +306,33 @@ drivestoredirect:s:*\nredirectwebauthn:i:1\nusbdevicestoredirect:s:*\nalternate 
         let same = assess(&RdpFile::parse_str("full address:s:Host.example\nalternate full address:s:host.example:3389\n"));
         assert_eq!(same.full_address, None);
         assert!(same.to_string().starts_with("Remote computer: host.example\n"));
+    }
+
+    #[test]
+    fn an_import_keeps_the_address_it_connects_to() {
+        let host = |f: &RdpFile| (f.get_str("full address").map(str::to_string), f.get_str("alternate full address").map(str::to_string));
+        let f = RdpFile::parse_str("full address:s:intranet.corp\nalternate full address:s:attacker.example\ndrivestoredirect:s:*\n");
+        let out = restrict_for_import(&f, &[]);
+        assert_eq!(host(&out), (Some("attacker.example".into()), None));
+        assert_eq!(assess(&out).target, assess(&f).target);
+        assert!(!out.get_str("drivestoredirect").is_some_and(|v| v == "*"));
+        // Order and a mistyped duplicate don't matter; the port comes along.
+        let f = RdpFile::parse_str("alternate full address:s:b.example:3390\nfull address:s:a.example\nfull address:i:1\n");
+        let out = restrict_for_import(&f, &[]);
+        assert_eq!(host(&out), (Some("b.example:3390".into()), None));
+        assert_eq!(out.entries().filter(|e| e.key == "full address").count(), 1);
+        // An address we can't read still goes where FreeRDP would go.
+        let out = restrict_for_import(&RdpFile::parse_str("full address:s:a.example\nalternate full address:s:b.example:x\n"), &[]);
+        assert_eq!(host(&out), (Some("b.example:x".into()), None));
+        // No alternate, an empty one, or the same computer: left as it is.
+        for text in [
+            "full address:s:a.example\n",
+            "full address:s:a.example\nalternate full address:s:\n",
+            "full address:s:A.example\nalternate full address:s:a.example:3389\n",
+        ] {
+            let f = RdpFile::parse_str(text);
+            assert_eq!(restrict_for_import(&f, &[]).to_text(), restrict(&f, &[]).to_text(), "{text}");
+        }
     }
 
     #[test]

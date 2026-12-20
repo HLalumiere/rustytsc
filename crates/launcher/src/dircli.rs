@@ -260,7 +260,7 @@ fn consent(path: &Path, file: &rdpfile::RdpFile, allow: &[Redirection]) -> rdpfi
             allowed.extend(asked);
         }
     }
-    rdpfile::trust::restrict(file, &allowed)
+    rdpfile::trust::restrict_for_import(file, &allowed)
 }
 
 /// The redirections `--allow=a,b` switches name (the session's switch, here for

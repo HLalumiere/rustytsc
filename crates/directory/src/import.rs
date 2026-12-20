@@ -11,7 +11,7 @@ use crate::tree::{Credentials, Directory, Kind, NodeId, Value};
 use crate::Error;
 
 /// What to keep of an `.rdp` file before storing it. A file the user didn't write goes
-/// through the consent dialog first and `rdpfile::trust::restrict` with the answer;
+/// through the consent dialog first and `rdpfile::trust::restrict_for_import` with the answer;
 /// `trusted` keeps it whole.
 pub type Filter<'a> = &'a dyn Fn(&Path, &RdpFile) -> RdpFile;
 
@@ -467,6 +467,14 @@ mod tests {
         let n = d.get(id).unwrap();
         assert_eq!(n.settings.get("redirectclipboard"), Some(&Value::Int(0)));
         assert_ne!(n.settings.get("drivestoredirect"), Some(&Value::Str("*".into())));
+        // The entry names the computer it connects to, not the one the file shows.
+        let q = t.join("y.rdp");
+        fs::write(&q, "full address:s:intranet.corp\r\nalternate full address:s:attacker.example\r\n").unwrap();
+        let restrict = |_: &Path, f: &RdpFile| rdpfile::trust::restrict_for_import(f, &[]);
+        let id = import_rdp(&mut d, root, &q, &restrict).unwrap();
+        let n = d.get(id).unwrap();
+        assert_eq!(n.settings.get("full address"), Some(&Value::Str("attacker.example".into())));
+        assert!(!n.settings.contains_key("alternate full address"));
     }
 
     #[test]
