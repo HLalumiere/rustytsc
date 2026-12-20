@@ -10,7 +10,8 @@
 //!   a cache until the remote clipboard changes again; one request is in flight at a
 //!   time (responses don't name their format), others wait their turn.
 //!
-//! Our own selection carries [`OWNER_MIME`] so its echo isn't mistaken for a local copy.
+//! Our own selection carries [`owner_mime`] so its echo isn't mistaken for a local copy;
+//! another session's (marked with its own) is offered like any local copy.
 //!
 //! Shown by the app (in a tab or its window), the session has no keyboard focus, so no
 //! Wayland selection: the app stands in for it. It says what its clipboard offers
@@ -42,7 +43,7 @@ use wayland_client::{Connection, QueueHandle};
 use super::App;
 use crate::bridge::{ClipEvent, Event};
 use crate::clipformat::{self, Kind, Remote, MAX_DATA};
-use crate::cliptext::OWNER_MIME;
+use crate::cliptext::owner_mime;
 use crate::pipe;
 
 /// Where a local paste of the remote clipboard goes.
@@ -167,7 +168,7 @@ impl App {
             let mimes = offer.as_ref().map(|o| o.with_mime_types(|m| m.to_vec())).unwrap_or_default();
             (offer.map(Local::Wayland), mimes)
         };
-        if mimes.iter().any(|m| m == OWNER_MIME) {
+        if mimes.iter().any(|m| m == owner_mime()) {
             return;
         }
         let kinds: Vec<(Kind, &'static str)> = Kind::ALL.into_iter().filter_map(|k| k.pick(&mimes).map(|m| (k, m))).collect();
@@ -204,7 +205,7 @@ impl App {
         let files_ok = self.session.as_ref().is_some_and(|s| s.clipboard_files().available());
         self.clip.remote.retain(|r| files_ok || r.kind() != Kind::Files);
         debug(|| format!("remote offers {list:?}; using {:?}", self.clip.remote));
-        let mimes: Vec<&str> = self.clip.remote.iter().flat_map(|r| r.kind().mimes().iter().copied()).chain([OWNER_MIME]).collect();
+        let mimes: Vec<&str> = self.clip.remote.iter().flat_map(|r| r.kind().mimes().iter().copied()).chain([owner_mime()]).collect();
         if self.shown_by_app() {
             // The app's clipboard stands for ours (empty: it lets go of it).
             let mimes: Vec<String> = if self.clip.remote.is_empty() { Vec::new() } else { mimes.iter().map(|m| m.to_string()).collect() };
@@ -328,7 +329,7 @@ impl App {
     /// A local app pastes our (remote) selection, or the app's that stands for it.
     fn on_send_request(&mut self, mime: &str, target: Target) {
         debug(|| format!("local paste asks for {mime}"));
-        if mime == OWNER_MIME {
+        if hostproto::is_owner_mime(mime) {
             return self.answer(target, mime, Some(&[]));
         }
         let Some(kind) = Kind::of_mime(mime) else { return self.answer(target, mime, None) };

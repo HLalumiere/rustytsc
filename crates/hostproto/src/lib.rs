@@ -35,9 +35,15 @@ pub const MAX_MESSAGE: usize = 4 * 1024 * 1024;
 /// Clipboard data travels in chunks of at most this many bytes.
 pub const CLIP_CHUNK: usize = 1024 * 1024;
 
-/// A MIME type offered with every clipboard that holds remote data (a session's own,
-/// or the app's for one): sessions don't offer it back to their server.
+/// Starts the MIME type offered with every clipboard that holds remote data (a session's
+/// own, or the app's for one). Each session adds an id of its own, so it doesn't offer
+/// its own copy back to its server but does offer another session's.
 pub const OWNER_MIME: &str = "application/x-rustytsc-remote";
+
+/// `mime` marks a clipboard holding some session's remote data (see [`OWNER_MIME`]).
+pub fn is_owner_mime(mime: &str) -> bool {
+    mime.starts_with(OWNER_MIME)
+}
 
 /// The most descriptors one message carries (a pool of buffers).
 pub const MAX_FDS: usize = 4;
