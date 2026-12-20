@@ -56,6 +56,20 @@ check() {
     shift
     if out=$("$@" 2>&1); then pass "$what${out:+ ($out)}"; else fail "$what${out:+ ($out)}"; fi
 }
+# check_shot WHAT SHOTS COMMAND...: check on pictures taken first (SHOTS: "NAME OUTPUT
+# SCALE" for smoke_shot, more after ';'), taken again every half second for up to 5 s
+# while the check doesn't hold (a frame not drawn yet).
+check_shot() {
+    local what=$1 out s i list
+    IFS=';' read -ra list <<< "$2"
+    shift 2
+    for i in $(seq 10); do
+        for s in "${list[@]}"; do smoke_shot $s; done
+        out=$("$@" 2>&1) && { pass "$what${out:+ ($out)}"; return 0; }
+        sleep 0.5
+    done
+    fail "$what${out:+ ($out)}"
+}
 for f in "$BIN/rustytsc" "$BIN/rustytsc-session"; do
     [ -x "$f" ] || { echo "$f is missing: scripts/cargo.sh build -p rustytsc --bins -p rustytsc-session"; exit 2; }
 done
@@ -106,6 +120,22 @@ never() { has "$2" && fail "$1: '$2'" || pass "$1: no '$2'"; }
 # server_since ERE: the server's lines since the session started that match.
 server_since() { since "$W/server.log" "$SERVER_MARK" | grep -aE -- "$1"; }
 server_has() { since "$W/server.log" "${2:-$SERVER_MARK}" | grep -aqF -- "$1"; }
+# wait_server TEXT [MARK] [SECS]: until the server's log has that line since MARK (the
+# session's start), up to SECS (5).
+wait_server() {
+    local i
+    for i in $(seq $(( ${3:-5} * 5 ))); do server_has "$1" "${2:-}" && return 0; sleep 0.2; done
+    return 1
+}
+# until_ok SECS COMMAND...: the command holds within SECS seconds (tried every 0.2 s).
+until_ok() {
+    local i n=$(( $1 * 5 ))
+    shift
+    for i in $(seq "$n"); do "$@" && return 0; sleep 0.2; done
+    return 1
+}
+# log_has MARK TEXT: the session's log has that line since MARK.
+log_has() { since "$LOG" "$1" | grep -aqF -- "$2"; }
 
 # start_session NAME FILE ARGS...: a session on the server, signed in, its windows there
 # (WINS of them, 1). Sets LOG, SPID (timeout's, which ends with the session's status) and
@@ -164,6 +194,14 @@ FULL='^[^|]*\|[^|]*\|1\|'
 WINDOWED='^[^|]*\|[^|]*\|0\|'
 # The session's window on an output.
 win_on() { wins_out "$APP_ID" | awk -F'|' -v o="$1" -v p="$WPID" '$1 == o && $5 == p' | head -1; }
+# full_on OUTPUT [RECT]: the session's window there is full screen (with that rect).
+full_on() {
+    local w
+    w=$(win_on "$1")
+    [ "$(field "$w" 3)" = 1 ] && { [ -z "${2:-}" ] || [ "$(field "$w" 4)" = "$2" ]; }
+}
+# both_full [RECT1 RECT2]: full-screen windows on HEADLESS-1 and $OUT2 (with those rects).
+both_full() { full_on HEADLESS-1 "${1:-}" && full_on "$OUT2" "${2:-}"; }
 
 # icon NAME X Y [SX SY] [EXACT]: in the picture NAME (pix.py's pixels), the server's icon
 # has its corner at (X, Y), 29x64 scaled by SX SY: within 3 px and 40% of its 960 pixels,
@@ -234,11 +272,10 @@ if grep -aq "capability fractional-scale: yes" "$W/b9-capabilities.txt"; then
         server_has "Client requested desktop: 2000x1250x" && pass "B9: the server is asked for 2000x1250" \
             || fail "B9: the server was asked for $(server_since 'Client requested desktop' | sed 's/.*desktop: //')"
         sleep 1.5
-        hover 800 500; sleep 1
-        server_has "mouse event (flags:0x0800 pos:1000,625)" && pass "B9: the pointer at 800,500 logical is 1000,625 at the server" \
+        hover 800 500
+        wait_server "mouse event (flags:0x0800 pos:1000,625)" && pass "B9: the pointer at 800,500 logical is 1000,625 at the server" \
             || fail "B9: no 'pos:1000,625' at the server ($(server_since 'mouse event' | tail -1))"
-        smoke_shot b9-full HEADLESS-1 1.25
-        check "B9: full screen, the icon 1:1 at device 1010,625" icon b9-full 1010 625 1 1 exact
+        check_shot "B9: full screen, the icon 1:1 at device 1010,625" "b9-full HEADLESS-1 1.25" icon b9-full 1010 625 1 1 exact
         check "B9: full screen, the rest is the desktop" $PIX "$W/b9-full.ppm" near 0 0 2000 1250 $GREY 10 0.97 --not 0 0 1000 700 --not 1000 615 1050 700
         end_session
     fi
@@ -261,11 +298,10 @@ if grep -aq "capability fractional-scale: yes" "$W/b9-capabilities.txt"; then
         swaymsg '[title="^rustytsc B9 window$"] move position 400 260' > /dev/null
         if wait_wins 1 "\|400 260 800 480\|" 5; then
             sleep 1
-            hover 800 500; sleep 1
-            server_has "mouse event (flags:0x0800 pos:500,300)" && pass "B9: the window's middle is the desktop's" \
+            hover 800 500
+            wait_server "mouse event (flags:0x0800 pos:500,300)" && pass "B9: the window's middle is the desktop's" \
                 || fail "B9: no 'pos:500,300' at the server ($(server_since 'mouse event' | tail -1))"
-            smoke_shot b9-win HEADLESS-1 1.25
-            check "B9: in a window, the icon 1:1 at device 1010,625" icon b9-win 1010 625 1 1 exact
+            check_shot "B9: in a window, the icon 1:1 at device 1010,625" "b9-win HEADLESS-1 1.25" icon b9-win 1010 625 1 1 exact
         else
             fail "B9: the window didn't move to 400,260 ($(wins_out "$APP_ID"))"
         fi
@@ -298,28 +334,26 @@ if WINS=$TWO start_session c2 "$W/c2.rdp" --debug=window --log-filter=com.freerd
     [ "$(server_since 'Client requested desktop' | grep -c 'desktop: 3200x1000x')" = 1 ] \
         && pass "C2: the server is asked for 3200x1000 once" || fail "C2: the server was asked for: $(server_since 'Client requested desktop' | sed 's/.*desktop: //' | tr '\n' ' ')"
     if gpu_only "C2's windows and pictures"; then
-        main=$(win_on HEADLESS-1); extra=$(win_on "$OUT2")
-        [ "$(field "$main" 3)|$(field "$main" 4)" = "1|0 0 1600 1000" ] && [ "$(field "$extra" 3)|$(field "$extra" 4)" = "1|1600 0 1600 1000" ] \
+        until_ok 10 both_full "0 0 1600 1000" "1600 0 1600 1000" \
             && pass "C2: one full-screen window on each output" || fail "C2: the windows: $(wins_out "$APP_ID" | tr '\n' ';')"
         sleep 2.5
         m=$(mark "$LOG")
-        hover 2000 300; sleep 1
-        since "$LOG" "$m" | grep -aqF "pointer: into the monitor window (1600x1000 logical, scale 1.00, fullscreen true) showing Some(Rect { x: 1600, y: 0, width: 1600, height: 1000 }) of 3200x1000" \
-            && pass "C2: the second output's window shows the second monitor" || fail "C2: the trace: $(since "$LOG" "$m" | grep -a 'pointer: into' | tail -1)"
-        server_has "mouse event (flags:0x0800 pos:2000,300)" && pass "C2: the pointer on the second output reaches the server (2000,300)" \
+        hover 2000 300
+        wait_server "mouse event (flags:0x0800 pos:2000,300)" && pass "C2: the pointer on the second output reaches the server (2000,300)" \
             || fail "C2: no 'pos:2000,300' at the server ($(server_since 'mouse event' | tail -1))"
-        smoke_shot c2-o1 HEADLESS-1 1; smoke_shot c2-o2 "$OUT2" 1
-        check "C2: the second output draws the icon at the pointer (1:1)" icon c2-o2 410 300 1 1 exact
-        check "C2: the first output shows the desktop" $PIX "$W/c2-o1.ppm" near 0 0 1600 1000 $GREY 10 0.98
+        until_ok 5 log_has "$m" "pointer: into the monitor window (1600x1000 logical, scale 1.00, fullscreen true) showing Some(Rect { x: 1600, y: 0, width: 1600, height: 1000 }) of 3200x1000" \
+            && pass "C2: the second output's window shows the second monitor" || fail "C2: the trace: $(since "$LOG" "$m" | grep -a 'pointer: into' | tail -1)"
+        check_shot "C2: the second output draws the icon at the pointer (1:1)" "c2-o2 $OUT2 1" icon c2-o2 410 300 1 1 exact
         check "C2: the second output isn't black" $PIX "$W/c2-o2.ppm" black 0 0 1600 1000 0.005
+        check_shot "C2: the first output shows the desktop" "c2-o1 HEADLESS-1 1" $PIX "$W/c2-o1.ppm" near 0 0 1600 1000 $GREY 10 0.98
         # Seamless: an icon across the edge, half on each output.
-        hover 1580 500; sleep 1
-        smoke_shot c2-seam-o1 HEADLESS-1 1; smoke_shot c2-seam-o2 "$OUT2" 1
-        check "C2: across the edge, the icon's left part on the first output" icon_edge c2-seam-o1 1540 460 1600 600 1590 500 1599
-        check "C2: and its right part on the second" icon_edge c2-seam-o2 0 460 60 600 0 500 18
-        timeout 20 "$W/vp" "$SWAY_W" "$SWAY_H" 2000 300 272 1; sleep 0.5
-        server_since "mouse event \(flags:0x(9|1)000 pos:2000,300\)" | head -2 | sed 's/.*flags:\(0x[0-9A-F]*\).*/\1/' | tr '\n' ' ' | grep -qx "0x9000 0x1000 " \
-            && pass "C2: a click on the second output reaches the server there" || fail "C2: the click: $(server_since 'flags:0x[91]000' | tr '\n' ';')"
+        hover 1580 500
+        wait_server "mouse event (flags:0x0800 pos:1580,500)" || fail "C2: no 'pos:1580,500' at the server"
+        check_shot "C2: across the edge, the icon's left part on the first output" "c2-seam-o1 HEADLESS-1 1" icon_edge c2-seam-o1 1540 460 1600 600 1590 500 1599
+        check_shot "C2: and its right part on the second" "c2-seam-o2 $OUT2 1" icon_edge c2-seam-o2 0 460 60 600 0 500 18
+        timeout 20 "$W/vp" "$SWAY_W" "$SWAY_H" 2000 300 272 1
+        c2_click() { server_since "mouse event \(flags:0x(9|1)000 pos:2000,300\)" | head -2 | sed 's/.*flags:\(0x[0-9A-F]*\).*/\1/' | tr '\n' ' ' | grep -qx "0x9000 0x1000 "; }
+        until_ok 5 c2_click && pass "C2: a click on the second output reaches the server there" || fail "C2: the click: $(server_since 'flags:0x[91]000' | tr '\n' ';')"
 
         # R6: Ctrl held from the first output's window into the second's, then a click:
         # Ctrl stays down at the server until after the click (it was released when
@@ -333,7 +367,8 @@ if WINS=$TWO start_session c2 "$W/c2.rdp" --debug=window --log-filter=com.freerd
         sleep 0.8
         timeout 20 "$W/vp" "$SWAY_W" "$SWAY_H" 2000 300 272 1
         wait $VK
-        sleep 0.5
+        # Ctrl's release, the last of it, at the server.
+        until_ok 5 server_has "keyboard event (flags:0x8000 code:0x001D)" "$m"
         # Preconditions: the pointer went into the other window, which took the keyboard.
         since "$LOG" "$l" | grep -aq "pointer: into the monitor window" && pass "R6: the pointer went into the second output's window" \
             || fail "R6: the pointer never entered the second output's window"
@@ -371,37 +406,33 @@ PY
                 python3 -c 'import sys; wx, wy, ww, wh, lx, ly = map(int, sys.argv[1:]); X, Y = lx * 1600 // ww, ly * 1000 // wh; print(round(wx + (X + 10) * ww / 1600), round(wy + Y * wh / 1000), ww / 1600, wh / 1000)' \
                     $(( wx - ox )) "$wy" "$ww" "$wh" "$1" "$2"
             }
-            [ "$(field "$w" 2)" = "127.0.0.1 - Remote Desktop Connection (monitor 1 of 2)" ] && pass "C5: its title says monitor 1 of 2" \
-                || fail "C5: the title is '$(field "$w" 2)'"
+            wait_wins 1 "\|127\.0\.0\.1 - Remote Desktop Connection \(monitor 1 of 2\)\|" 5 "$APP_ID" && pass "C5: its title says monitor 1 of 2" \
+                || fail "C5: the title is '$(field "$(wins_out "$APP_ID")" 2)'"
             since "$LOG" "$l" | grep -aq "window: configure fullscreen=false" && pass "C5: configured windowed" || fail "C5: no 'window: configure fullscreen=false'"
             sleep 1.5
-            hover $(( wx + ww / 2 )) $(( wy + wh / 2 )); sleep 1
+            hover $(( wx + ww / 2 )) $(( wy + wh / 2 ))
             want_x=$(( ww / 2 * 1600 / ww )); want_y=$(( wh / 2 * 1000 / wh ))
-            server_has "mouse event (flags:0x0800 pos:$want_x,$want_y)" "$m" && pass "C5: the window's middle is monitor 1's ($want_x,$want_y)" \
+            wait_server "mouse event (flags:0x0800 pos:$want_x,$want_y)" "$m" && pass "C5: the window's middle is monitor 1's ($want_x,$want_y)" \
                 || fail "C5: no 'pos:$want_x,$want_y' ($(since "$W/server.log" "$m" | grep -a 'mouse event' | tail -1))"
-            smoke_shot c5-m1 "$out" 1
-            check "C5: monitor 1 drawn, the icon at the pointer" icon c5-m1 $(icon_in_window $(( ww / 2 )) $(( wh / 2 )))
+            check_shot "C5: monitor 1 drawn, the icon at the pointer" "c5-m1 $out 1" icon c5-m1 $(icon_in_window $(( ww / 2 )) $(( wh / 2 )))
             keys "$con" 12 109
             wait_wins 1 "\|127\.0\.0\.1 - Remote Desktop Connection \(monitor 2 of 2\)\|" 5 "$APP_ID" && pass "C5: Ctrl+Alt+PgDn shows monitor 2 (the title says so)" \
                 || fail "C5: after Ctrl+Alt+PgDn the title is '$(field "$(wins_out "$APP_ID")" 2)'"
             sleep 1
-            hover $(( wx + ww / 2 + 1 )) $(( wy + wh / 2 )); sleep 1
+            hover $(( wx + ww / 2 + 1 )) $(( wy + wh / 2 ))
             want_x=$(( 1600 + (ww / 2 + 1) * 1600 / ww ))
-            server_has "mouse event (flags:0x0800 pos:$want_x,$want_y)" "$m" && pass "C5: the window's middle is now monitor 2's ($want_x,$want_y)" \
+            wait_server "mouse event (flags:0x0800 pos:$want_x,$want_y)" "$m" && pass "C5: the window's middle is now monitor 2's ($want_x,$want_y)" \
                 || fail "C5: no 'pos:$want_x,$want_y' ($(since "$W/server.log" "$m" | grep -a 'mouse event' | tail -1))"
-            smoke_shot c5-m2 "$out" 1
-            check "C5: monitor 2 drawn in the window, the icon at the pointer" icon c5-m2 $(icon_in_window $(( ww / 2 + 1 )) $(( wh / 2 )))
+            check_shot "C5: monitor 2 drawn in the window, the icon at the pointer" "c5-m2 $out 1" icon c5-m2 $(icon_in_window $(( ww / 2 + 1 )) $(( wh / 2 )))
             keys "$con" 12 104
             wait_wins 1 "\|127\.0\.0\.1 - Remote Desktop Connection \(monitor 1 of 2\)\|" 5 "$APP_ID" && pass "C5: Ctrl+Alt+PgUp goes back to monitor 1" \
                 || fail "C5: after Ctrl+Alt+PgUp the title is '$(field "$(wins_out "$APP_ID")" 2)'"
             keys "$con" 12 28
             if wait_wins 2 "$FULL" 10 "$APP_ID"; then
                 pass "C5: Ctrl+Alt+Enter brings both monitors back in full screen"
-                [ -n "$(win_on HEADLESS-1)" ] && [ -n "$(win_on "$OUT2")" ] && pass "C5: one on each output" || fail "C5: the windows: $(wins_out "$APP_ID" | tr '\n' ';')"
-                sleep 1.5
-                smoke_shot c5-back-o1 HEADLESS-1 1; smoke_shot c5-back-o2 "$OUT2" 1
-                check "C5: the first output isn't black" $PIX "$W/c5-back-o1.ppm" black 0 0 1600 1000 0.005
-                check "C5: the second output isn't black" $PIX "$W/c5-back-o2.ppm" black 0 0 1600 1000 0.005
+                until_ok 5 both_full && pass "C5: one on each output" || fail "C5: the windows: $(wins_out "$APP_ID" | tr '\n' ';')"
+                check_shot "C5: the first output isn't black" "c5-back-o1 HEADLESS-1 1" $PIX "$W/c5-back-o1.ppm" black 0 0 1600 1000 0.005
+                check_shot "C5: the second output isn't black" "c5-back-o2 $OUT2 1" $PIX "$W/c5-back-o2.ppm" black 0 0 1600 1000 0.005
             else
                 fail "C5: not back to two full-screen windows ($(wins_out "$APP_ID" | tr '\n' ';'))"
             fi
@@ -437,14 +468,14 @@ if WINS=$TWO start_session c4 "$W/c4.rdp" --debug=window --log-filter=com.freerd
     [ "$(server_since 'Client requested desktop' | grep -c 'desktop: 3200x1000x')" = 1 ] \
         && pass "C4: the server is asked for 3200x1000 once" || fail "C4: the server was asked for: $(server_since 'Client requested desktop' | sed 's/.*desktop: //' | tr '\n' ' ')"
     if gpu_only "C4's windows and pictures"; then
-        [ "$(field "$(win_on HEADLESS-1)" 3)" = 1 ] && [ "$(field "$(win_on "$OUT2")" 3)" = 1 ] \
+        until_ok 10 both_full "0 0 1600 1000" "1600 0 1600 1000" \
             && pass "C4: a full-screen window on each output" || fail "C4: the windows: $(wins_out "$APP_ID" | tr '\n' ';')"
         sleep 2.5
-        hover 2000 300; sleep 1
-        server_has "mouse event (flags:0x0800 pos:2000,300)" && pass "C4: the pointer on the second output is at 2000,300 of the one desktop" \
+        hover 2000 300
+        wait_server "mouse event (flags:0x0800 pos:2000,300)" && pass "C4: the pointer on the second output is at 2000,300 of the one desktop" \
             || fail "C4: no 'pos:2000,300' at the server ($(server_since 'mouse event' | tail -1))"
-        smoke_shot c4-o1 HEADLESS-1 1; smoke_shot c4-o2 "$OUT2" 1
-        check "C4: the second output draws the desktop's right half (the icon at the pointer)" icon c4-o2 410 300 1 1 exact
+        check_shot "C4: the second output draws the desktop's right half (the icon at the pointer)" "c4-o2 $OUT2 1" icon c4-o2 410 300 1 1 exact
+        smoke_shot c4-o1 HEADLESS-1 1
         check "C4: the first output draws its left half" $PIX "$W/c4-o1.ppm" near 0 0 1600 1000 $GREY 10 0.98
     fi
     end_session
@@ -485,11 +516,11 @@ if WINS=$TWO start_session c3 "$W/c3.rdp" --debug=window --log-filter=com.freerd
     server_has "Client requested desktop: 2880x1000x" && pass "C3: the server is asked for 2880x1000" \
         || fail "C3: the server was asked for $(server_since 'Client requested desktop' | sed 's/.*desktop: //')"
     if gpu_only "C3's windows"; then
-        [ -n "$(win_on HEADLESS-1)" ] && [ -n "$(win_on "$OUT2")" ] && [ -z "$(win_on "$OUT3")" ] \
-            && pass "C3: windows on HEADLESS-1 and $OUT2, none on $OUT3" || fail "C3: the windows: $(wins_out "$APP_ID" | tr '\n' ';')"
+        c3_wins() { [ -n "$(win_on HEADLESS-1)" ] && [ -n "$(win_on "$OUT2")" ] && [ -z "$(win_on "$OUT3")" ]; }
+        until_ok 5 c3_wins && pass "C3: windows on HEADLESS-1 and $OUT2, none on $OUT3" || fail "C3: the windows: $(wins_out "$APP_ID" | tr '\n' ';')"
         sleep 1.5
-        hover 2240 360; sleep 1
-        server_has "mouse event (flags:0x0800 pos:2240,360)" && pass "C3: the middle of $OUT2 is 2240,360 at the server" \
+        hover 2240 360
+        wait_server "mouse event (flags:0x0800 pos:2240,360)" && pass "C3: the middle of $OUT2 is 2240,360 at the server" \
             || fail "C3: no 'pos:2240,360' ($(server_since 'mouse event' | tail -1))"
         n=$(server_since 'mouse event' | wc -l)
         hover 500 1300; sleep 1
@@ -508,11 +539,11 @@ if WINS=$TWO start_session c3b "$W/c3b.rdp" --debug=window --log-filter=com.free
     want "C3 (1,2)" "Monitor[0]: top=0, left=0, bottom=719, right=1279, flags=1"
     want "C3 (1,2)" "Monitor[1]: top=720, left=-1024, bottom=1487, right=-1, flags=0"
     if gpu_only "C3b's windows"; then
-        [ -z "$(win_on HEADLESS-1)" ] && [ -n "$(win_on "$OUT2")" ] && [ -n "$(win_on "$OUT3")" ] \
-            && pass "C3 (1,2): windows on $OUT2 and $OUT3, none on HEADLESS-1" || fail "C3 (1,2): the windows: $(wins_out "$APP_ID" | tr '\n' ';')"
+        c3b_wins() { [ -z "$(win_on HEADLESS-1)" ] && [ -n "$(win_on "$OUT2")" ] && [ -n "$(win_on "$OUT3")" ]; }
+        until_ok 5 c3b_wins && pass "C3 (1,2): windows on $OUT2 and $OUT3, none on HEADLESS-1" || fail "C3 (1,2): the windows: $(wins_out "$APP_ID" | tr '\n' ';')"
         sleep 1.5
-        hover 500 1300; sleep 1
-        server_has "mouse event (flags:0x0800 pos:500,1020)" && pass "C3 (1,2): a point on $OUT3 maps left of the primary (500,1020)" \
+        hover 500 1300
+        wait_server "mouse event (flags:0x0800 pos:500,1020)" && pass "C3 (1,2): a point on $OUT3 maps left of the primary (500,1020)" \
             || fail "C3 (1,2): no 'pos:500,1020' ($(server_since 'mouse event' | tail -1))"
     fi
     end_session
@@ -572,6 +603,15 @@ session_wins() { wins_out | awk -F'|' -v p="$WPID" '$5 == p'; }
 last_click() { since "$W/server.log" "$1" | grep -a "mouse event (flags:0x9000 " | tail -1 | sed 's/.*pos:\([0-9]*\),\([0-9]*\)).*/\1 \2/'; }
 # near A B TOL: |A - B| <= TOL.
 near() { [ -n "$1" ] && [ $(( $1 > $2 ? $1 - $2 : $2 - $1 )) -le "$3" ]; }
+# click_server X Y: a click there; cx cy where the server got its press (empty with none
+# within 5 s).
+click_server() {
+    local c
+    c=$(mark "$W/server.log")
+    click "$1" "$2"
+    until_ok 5 eval '[ -n "$(last_click '"$c"')" ]'
+    read -r cx cy <<< "$(last_click "$c")"
+}
 
 U16_OK=
 smoke_outputs MAIN:2000x1250@0,0*1.25 OUT2:1600x1000@1600,0 && U16_OK=1 || fail "U16: the outputs"
@@ -590,32 +630,34 @@ if [ -n "$U16_OK" ]; then
     APP=$!
     if wait_line "session 1: connected" 60 && wait_title '^U16 \(monitor 1 of 2\) - rustytsc$' 15; then
         pass "U16: one window, 'U16 (monitor 1 of 2) - rustytsc'"
-        WPID=$(smoke_mine "^$BIN/rustytsc-session " | head -1)
+        u16_wpid() { WPID=$(smoke_mine "^$BIN/rustytsc-session " | head -1); [ -n "$WPID" ]; }
+        until_ok 5 u16_wpid || fail "U16: no session process of this run"
         want U16 "multi-monitor across 2 monitors"
         want U16 "connecting to 127.0.0.1 (3600x1250)"
         never U16 "asks for credentials"
         since "$W/server.log" "$m" | grep -aq "Client requested desktop: 3600x1250x" && pass "U16: the server is asked for 3600x1250 (2000x1250 and 1600x1000)" \
             || fail "U16: the server was asked for $(since "$W/server.log" "$m" | grep -a 'Client requested desktop' | sed 's/.*desktop: //')"
-        [ -z "$(session_wins)" ] && pass "U16: no window of the session's own" || fail "U16: the session's windows: $(session_wins | tr '\n' ';')"
+        [ -n "$WPID" ] && [ -z "$(session_wins)" ] && pass "U16: no window of the session's own" || fail "U16: the session's windows: $(session_wins | tr '\n' ';')"
         w=$(wins_out | grep '|U16 (monitor 1 of 2) - rustytsc|'); read -r wx wy ww wh <<< "$(field "$w" 4)"
         echo "  (the app's window: $wx $wy $ww $wh on $(field "$w" 1))"
-        sleep 2
         # The size the session gets: the area in device pixels at 1.25, not at GTK's
-        # whole scale 2 (the bug fixed in 435ed80); the area spans the window's width.
-        size=$(grep -a "^host: Size { width: " "$LOG" | tail -1)
-        read -r sw sh <<< "$(sed 's/.*width: \([0-9]*\), height: \([0-9]*\), scale: .*/\1 \2/' <<< "$size")"
-        [[ $size == *"scale: 1.25 }" ]] && near "$sw" $(( ww * 5 / 4 )) 2 && pass "U16: the session gets the area's device size at 1.25 ($size)" \
+        # whole scale 2 (the bug fixed in 435ed80; GTK reports 2 for a moment first); the
+        # area spans the window's width.
+        u16_size() {
+            size=$(grep -a "^host: Size { width: " "$LOG" | tail -1)
+            read -r sw sh <<< "$(sed 's/.*width: \([0-9]*\), height: \([0-9]*\), scale: .*/\1 \2/' <<< "$size")"
+            [[ $size == *"scale: 1.25 }" ]] && near "$sw" $(( ww * 5 / 4 )) 2
+        }
+        until_ok 10 u16_size && pass "U16: the session gets the area's device size at 1.25 ($size)" \
             || fail "U16: the size the session gets: '$size' (the window is $ww wide: $(( ww * 5 / 4 )) at 1.25)"
         sh=${sh:-0}
         ym=$(( wy + wh - sh * 4 / 5 / 2 ))
         # Clicks near both edges land near both edges of monitor 1 (2000 wide).
-        click $(( wx + ww - 6 )) $ym
-        read -r cx cy <<< "$(last_click "$m")"
+        click_server $(( wx + ww - 6 )) $ym
         want_x=$(python3 -c "print(int(($ww - 6) * 1.25 * 2000 / ${sw:-1}))")
         near "${cx:-}" "$want_x" 3 && pass "U16: a click 6 px from the right edge lands at $cx (about $want_x) of monitor 1" \
             || fail "U16: the right-edge click landed at '${cx:-none}', not about $want_x"
-        click $(( wx + 5 )) $ym
-        read -r cx cy <<< "$(last_click "$m")"
+        click_server $(( wx + 5 )) $ym
         want_x=$(python3 -c "print(int(5 * 1.25 * 2000 / ${sw:-1}))")
         near "${cx:-}" "$want_x" 3 && pass "U16: a click 5 px from the left edge lands at $cx (about $want_x)" \
             || fail "U16: the left-edge click landed at '${cx:-none}', not about $want_x"
@@ -624,8 +666,7 @@ if [ -n "$U16_OK" ]; then
         wait_title '^U16 \(monitor 2 of 2\) - rustytsc$' 5 && pass "U16: Next Monitor shows monitor 2 (the title says so)" \
             || fail "U16: after Next Monitor: $(app_titles | tr '\n' ';')"
         sleep 1
-        click $(( wx + ww - 6 )) $ym
-        read -r cx cy <<< "$(last_click "$m")"
+        click_server $(( wx + ww - 6 )) $ym
         want_x=$(python3 -c "print(2000 + int(($ww - 6) * 1.25 * 1600 / ${sw:-1}))")
         near "${cx:-}" "$want_x" 3 && pass "U16: on monitor 2, the right-edge click lands at $cx (about $want_x)" \
             || fail "U16: on monitor 2, the right-edge click landed at '${cx:-none}', not about $want_x"
@@ -666,20 +707,23 @@ if [ -n "$U16_OK" ]; then
                 fail "U16: full screen: $(session_wins | tr '\n' ';')"
             fi
             sleep 2
-            hover 1590 990; sleep 0.7
-            hover 3190 990; sleep 0.7
-            since "$W/server.log" "$m" | grep -aq "mouse event (flags:0x0800 pos:1987,1237)" && pass "U16: in full screen, 1590,990 at 125 % is 1987,1237" \
+            hover 1590 990
+            wait_server "mouse event (flags:0x0800 pos:1987,1237)" "$m" && pass "U16: in full screen, 1590,990 at 125 % is 1987,1237" \
                 || fail "U16: in full screen, no 'pos:1987,1237' ($(since "$W/server.log" "$m" | grep -a 'mouse event' | tail -2 | tr '\n' ';'))"
-            since "$W/server.log" "$m" | grep -aq "mouse event (flags:0x0800 pos:3590,990)" && pass "U16: and 1590,990 on the second output is 3590,990" \
+            hover 3190 990
+            wait_server "mouse event (flags:0x0800 pos:3590,990)" "$m" && pass "U16: and 1590,990 on the second output is 3590,990" \
                 || fail "U16: in full screen, no 'pos:3590,990' ($(since "$W/server.log" "$m" | grep -a 'mouse event' | tail -1))"
-            since "$LOG" "$l" | grep -aqF "pointer: into the monitor window (1600x1000 logical, scale 1.00, fullscreen true) showing Some(Rect { x: 2000, y: 0, width: 1600, height: 1000 }) of 3600x1250" \
+            until_ok 5 log_has "$l" "pointer: into the monitor window (1600x1000 logical, scale 1.00, fullscreen true) showing Some(Rect { x: 2000, y: 0, width: 1600, height: 1000 }) of 3600x1250" \
                 && pass "U16: the second output's window shows monitor 2 at scale 1" || fail "U16: the trace: $(since "$LOG" "$l" | grep -a 'pointer: into' | tail -1)"
             for _ in $(seq 25); do since "$LOG" "$l" | grep -aq "^stats: Window     1600×1000 at scale 1.25, fullscreen" && break; sleep 0.2; done
             # (The app's window, and its menu's check mark, are hidden meanwhile.)
             since "$LOG" "$l" | grep -aq "^stats: Window     1600×1000 at scale 1.25, fullscreen" \
                 && pass "U16: the statistics kept in full screen (1600×1000 at 1.25)" || fail "U16: the statistics in full screen: $(since "$LOG" "$l" | grep -a '^stats: Window' | tail -1)"
             timeout 10 "$W/vk" m0 s300 +29 m4 s100 +56 m12 s100 +28 -28 s100 -56 m4 s50 -29 m0 s300
-            if wait_title '^U16 \(monitor [12] of 2\) - rustytsc$' 10 && [ -z "$(session_wins)" ]; then
+            # The app's window back, and the session's own gone (it drops them after
+            # telling the app).
+            u16_back() { app_titles | grep -qE '^U16 \(monitor [12] of 2\) - rustytsc$' && [ -n "$WPID" ] && [ -z "$(session_wins)" ]; }
+            if until_ok 10 u16_back; then
                 pass "U16: Ctrl+Alt+Enter goes back to the app's window ($(app_titles | grep '^U16'))"
                 wait_state "$P" statistics true && pass "U16: the statistics still checked" || fail "U16: back in the window, Statistics is $(state "$P" statistics)"
             else
