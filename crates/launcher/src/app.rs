@@ -61,9 +61,10 @@ pub struct Launcher {
     directory: RefCell<Option<directory::Store>>,
     /// The connection manager window, while open.
     manager: RefCell<Option<Rc<crate::manager::Manager>>>,
-    /// The dialog the manager was opened from: hidden meanwhile, shown again when the
-    /// manager closes.
-    manager_from: RefCell<Option<Rc<Dialog>>>,
+    /// The dialogs the manager was opened from, in the order they hid: hidden meanwhile,
+    /// shown again when the manager closes. A second dialog can open it while it stands
+    /// in for a first one, so there can be more than one.
+    manager_from: RefCell<Vec<Rc<Dialog>>>,
     /// Set while the manager is being built: it shows a missing directory itself.
     manager_opening: Cell<bool>,
     /// Each hosted session's viewport, wherever it shows (a tab, a window of ours, or
@@ -571,7 +572,7 @@ impl Launcher {
         self.show_manager();
         if self.manager.borrow().is_some() {
             crate::surfaces::hide(&dialog.window());
-            *self.manager_from.borrow_mut() = Some(dialog.clone());
+            stand_in_for(&mut self.manager_from.borrow_mut(), dialog, &self.dialogs.borrow());
         }
     }
 
@@ -597,9 +598,11 @@ impl Launcher {
                         if let Some(m) = m {
                             m.disconnect_tabs();
                         }
-                        // Back to the dialog it replaced, unless that one went meanwhile.
-                        let from = l.manager_from.borrow_mut().take();
-                        if let Some(d) = from.filter(|d| l.dialogs.borrow().iter().any(|x| Rc::ptr_eq(x, d))) {
+                        // Back to the dialogs it replaced, unless they went meanwhile. The
+                        // last one hidden comes last, so it is on top.
+                        let from = std::mem::take(&mut *l.manager_from.borrow_mut());
+                        let back = still_open(from, &l.dialogs.borrow());
+                        for d in back {
                             d.window().present();
                         }
                         glib::idle_add_local_once(move || l.tidy());
@@ -1170,8 +1173,8 @@ impl Launcher {
     /// session or open error left, the app ends.
     fn tidy(&self) {
         let mut used: Vec<Weak<Dialog>> = self.sessions.borrow().values().filter_map(|r| r.dialog.clone()).collect();
-        // Hidden while the manager stands in for it.
-        used.extend(self.manager_from.borrow().as_ref().map(Rc::downgrade));
+        // Hidden while the manager stands in for them.
+        used.extend(self.manager_from.borrow().iter().map(Rc::downgrade));
         let tray = self.tray.borrow();
         let in_tray = |d: &Rc<Dialog>| tray.as_ref().is_some_and(|t| t.holds(&d.window()));
         let gone: Vec<Rc<Dialog>> = {
@@ -1198,6 +1201,20 @@ fn always_asks(file: &rdpfile::RdpFile, switches: &[String]) -> bool {
 /// (a plain `rustytsc /edit pc.rdp` brings forward the dialog opened with `/f`).
 fn same_dialog(open: Option<&std::path::Path>, open_switches: &[String], file: Option<&std::path::Path>, switches: &[String]) -> bool {
     open == file && (switches.is_empty() || switches == open_switches)
+}
+
+/// Add `dialog` to those the manager stands in for (`from`), once, after it: the dialogs
+/// hidden earlier stay, as long as they are still `open`. A second dialog that opens the
+/// manager must not leave the first one hidden with nothing to bring it back.
+fn stand_in_for<T>(from: &mut Vec<Rc<T>>, dialog: &Rc<T>, open: &[Rc<T>]) {
+    from.retain(|d| !Rc::ptr_eq(d, dialog) && open.iter().any(|o| Rc::ptr_eq(o, d)));
+    from.push(dialog.clone());
+}
+
+/// The dialogs to show again when the manager closes: those it stood in for that are
+/// still `open`, in the order they were hidden.
+fn still_open<T>(from: Vec<Rc<T>>, open: &[Rc<T>]) -> Vec<Rc<T>> {
+    from.into_iter().filter(|d| open.iter().any(|o| Rc::ptr_eq(o, d))).collect()
 }
 
 /// How an account is written for the session: `DOMAIN\user` when the domain is apart.
@@ -1248,8 +1265,30 @@ fn file_size(file: &rdpfile::RdpFile) -> Option<(u32, u32)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{always_asks, same_dialog};
+    use super::{always_asks, same_dialog, stand_in_for, still_open};
     use std::path::Path;
+    use std::rc::Rc;
+
+    #[test]
+    fn the_manager_brings_back_every_dialog_it_stood_in_for() {
+        let (a, b, c) = (Rc::new("A"), Rc::new("B"), Rc::new("C"));
+        let mut open = vec![a.clone(), b.clone(), c.clone()];
+        let mut from = Vec::new();
+        // A opens the manager, then B (from the manager's New Connection Dialog) does too.
+        stand_in_for(&mut from, &a, &open);
+        stand_in_for(&mut from, &b, &open);
+        assert_eq!(from.iter().map(|d| **d).collect::<Vec<_>>(), ["A", "B"]);
+        // A again: once, and now the last one hidden.
+        stand_in_for(&mut from, &a, &open);
+        assert_eq!(from.iter().map(|d| **d).collect::<Vec<_>>(), ["B", "A"]);
+        // B closed meanwhile: only A comes back.
+        open.retain(|d| !Rc::ptr_eq(d, &b));
+        assert_eq!(still_open(from.clone(), &open).iter().map(|d| **d).collect::<Vec<_>>(), ["A"]);
+        // A closed dialog is dropped when another hides.
+        stand_in_for(&mut from, &c, &open);
+        assert_eq!(from.iter().map(|d| **d).collect::<Vec<_>>(), ["A", "C"]);
+        assert_eq!(still_open(from, &open).len(), 2);
+    }
 
     #[test]
     fn always_ask_comes_from_the_file_or_the_switch() {
