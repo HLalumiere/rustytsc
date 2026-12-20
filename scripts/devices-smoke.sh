@@ -343,6 +343,13 @@ if want L4; then
         expect "L4: 'location: sent this computer's position'" rt_wait "$LOG" "location: sent this computer's position" 10
         expect "L4: the client said it is ready (version 2)" srv_wait "^rt-server: connection [0-9]+: location: client ready \(version 0x00020000, "
         expect "L4: the server got the position" srv_wait "^rt-server: connection [0-9]+: location: position " 5
+        # The client says it is ready before its first position (crates/freerdp's location.rs
+        # sends them in that order).
+        ready_at=$(srv | grep -anE "^rt-server: connection [0-9]+: location: client ready " | head -1 | cut -d: -f1)
+        pos_at=$(srv | grep -anE "^rt-server: connection [0-9]+: location: position " | head -1 | cut -d: -f1)
+        [ -n "$ready_at" ] && [ -n "$pos_at" ] && [ "$ready_at" -lt "$pos_at" ] \
+            && pass "L4: client ready first, then the position (lines $ready_at, $pos_at)" \
+            || fail "L4: client ready (line ${ready_at:-none}) isn't before the first position (line ${pos_at:-none})"
         expect "L4: it is $LAT, $LON at $ALT m ($(srv | grep -a -m1 'location: position' | sed 's/.*position //'))" position_ok
         # Sent again 2 s later, the same.
         for i in $(seq 25); do [ "$(count '^rt-server: connection [0-9]+: location: position ')" -ge 2 ] && break; sleep 0.2; done
