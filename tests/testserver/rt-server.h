@@ -1,7 +1,7 @@
 /**
  * rt-server's parts (docs/SMOKE-PLAN.md): the connection's context, the log, and the
- * channel modules (rt-clip.c, rt-sound.c, rt-display.c, rt-devices.c), each its own
- * file. Licensed as rt-server.c (Apache-2.0).
+ * channel modules (rt-clip.c, rt-sound.c, rt-display.c, rt-devices.c, rt-gfx.c), each its
+ * own file. Licensed as rt-server.c (Apache-2.0).
  *
  * A module is a table of hooks rt-server.c calls in the connection's own thread, in the
  * order of modules[] (rt-server.c), each optional (NULL):
@@ -38,6 +38,7 @@ enum
 	RT_SOUND,
 	RT_DISPLAY,
 	RT_DEVICES,
+	RT_GFX,
 	RT_MODULES
 };
 
@@ -78,6 +79,7 @@ extern const rtModule rt_clip_module;
 extern const rtModule rt_sound_module;
 extern const rtModule rt_display_module;
 extern const rtModule rt_devices_module;
+extern const rtModule rt_gfx_module;
 
 /* One line on stdout, "rt-server: ...", whole and at once (the smoke scripts read it as it
  * grows), from any thread. Cut at 1000 characters. */
@@ -90,5 +92,10 @@ void rt_wake(rtPeerContext* c);
 /* The desktop drawn again whole, at its size now (after a resize): the connection's
  * thread only. */
 BOOL rt_draw(rtPeerContext* c);
+
+/* rt-gfx.c: whether the graphics pipeline is up (capabilities confirmed), and the desktop
+ * drawn there instead of as surface bits (the connection's thread only). */
+BOOL rt_gfx_active(rtPeerContext* c);
+BOOL rt_gfx_draw(rtPeerContext* c);
 
 #endif
