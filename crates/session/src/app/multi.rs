@@ -162,7 +162,7 @@ impl App {
             }
             // A selected monitor went away: use the ones there are.
             eprintln!("monitors changed: {e}; using all monitors");
-            build_plan(outs, h.span, &[])
+            build_plan(outs.clone(), h.span, &[])
         });
         let mut plan = match plan {
             Ok(p) => p,
@@ -175,8 +175,21 @@ impl App {
         let fitted = self.host_size().filter(|_| self.shown_by_app() && self.host_resizes() && !plan.is_span()).map(super::resize::even);
         if let Some((w, h)) = fitted {
             let id = self.shown_monitor.filter(|id| plan.output(*id).is_some()).unwrap_or(plan.primary);
-            if let Some(l) = plan.layout.resized(id, w as i32, h as i32) {
-                plan.layout = l;
+            match plan.layout.resized(id, w as i32, h as i32) {
+                Some(l) => plan.layout = l,
+                None => {
+                    // Moving the others along would make them overlap: lay the same
+                    // monitors out again, that one at the view's size.
+                    let selected: Vec<u32> = plan.layout.outputs.iter().map(|p| p.output_id).collect();
+                    let mut outs = outs;
+                    for o in outs.iter_mut().filter(|o| o.info.id == id) {
+                        (o.info.pixel_width, o.info.pixel_height) = (w as i32, h as i32);
+                    }
+                    match build_plan(outs, false, &selected) {
+                        Ok(p) => plan.layout = p.layout,
+                        Err(e) => eprintln!("monitor layout: {e}; monitors keep their own sizes"),
+                    }
+                }
             }
         }
         let Some(old) = &self.plan else { return };
