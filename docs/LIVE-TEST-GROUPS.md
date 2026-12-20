@@ -1,6 +1,6 @@
 # Live test groups
 
-The whole live test in run order: 77 groups, one connection each. Each group lists the cases that need you, by title: the runner shows what to check in each, with the steps where they aren't obvious. The other 51 cases are **automatic**: the runner judges them from the log. The setup of each group is in [`tests/live/cases.toml`](../tests/live/cases.toml); [LIVE-TESTS.md](LIVE-TESTS.md) has the design. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
+The whole live test in run order: 77 groups, one connection each. Each group lists the cases that need you, by title: the runner shows what to check in each, with the steps where they aren't obvious. The other 52 cases are **automatic**: the runner judges them from the log. The setup of each group is in [`tests/live/cases.toml`](../tests/live/cases.toml); [LIVE-TESTS.md](LIVE-TESTS.md) has the design. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
 
 ## How a group runs
 - The runner prints `=== Group N/77: <name> ===` and connects once. The session's output goes to its log; only the certificate question and sign-in prompts show in the terminal.
@@ -207,7 +207,7 @@ The whole live test in run order: 77 groups, one connection each. Each group lis
 ## 35. `title-and-stats`: --title and --stats
 - On the test server: no remote computer or account needed.
 - Setup: a 1600×900 window, a title of our own, the statistics open.
-- Needs you: **A23** --title and --stats
+- Automatic: the statistics' lines in the log. scripts/session-smoke.sh checks the title and the overlay on screen.
 
 ## 36. `remember-credentials`: /prompt, then the credentials are saved
 - On the test server: no remote computer or account needed.

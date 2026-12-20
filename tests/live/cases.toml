@@ -511,7 +511,7 @@ area = "graphics"
 title = "shm fallback (no GPU)"
 expect = [
     { see = "Everything still draws correctly.", do = ["Use the desktop; play the video."] },
-    { see = "The overlay says Renderer: shm.", do = ["Ctrl+Alt+Shift+F12."] },
+    { see = "The overlay's Renderer line says shm (CPU copy).", do = ["Ctrl+Alt+Shift+F12."] },
 ]
 forbid_log = ["graphics: GPU pipeline"]
 
@@ -1060,11 +1060,13 @@ title = "--title and --stats"
 group = "title-and-stats"
 args = ["/w:1600", "/h:900", "--title=rustytsc live test", "--stats", "--debug=stats"]
 test_server = true
+# The title and the overlay on screen: scripts/session-smoke.sh.
+auto = true
 expect = [
     "The title reads \"rustytsc live test\".",
     "The statistics overlay is open without pressing anything.",
 ]
-require_log = ["stats: "]
+require_log = ["stats: Renderer"]
 
 # --- Channels after a reconnect (last, so earlier groups keep their numbers)
 
@@ -1377,13 +1379,13 @@ raw = ["some future key:s:kept"]
 args = ["/prompt", "/edit"]
 credentials = "prompt"
 expect = [
-    "The dialog is titled Remote Desktop Connection, the computer filled in.",
+    "The dialog is titled rustytsc - Remote Desktop Connection, the computer filled in.",
     { see = "mstsc's five pages come first; Display shows 1600 × 900.", do = ["Show Options."] },
     { see = "Save As writes the file.", do = ["☰ › Save As /tmp/rustytsc-u1.rdp."] },
     "The dialog goes on Connect and stays hidden.",
     { see = "The certificate and credentials dialogs name the computer.", do = ["Certificate: tick \"Don't ask me again\"; Yes.", "Credentials: any user name and password, Remember me off; OK."] },
     "It connects, with no consent question.",
-    { see = "The saved file kept the unknown line.", do = ["$ grep future /tmp/rustytsc-u1.rdp"] },
+    { see = "The saved file kept the unknown line.", do = ["$ iconv -f UTF-16 -t UTF-8 /tmp/rustytsc-u1.rdp | grep future"] },
 ]
 require_log = ["asks about a certificate", "asks for credentials (an account)", "session 1: connected", "signed in to the remote computer"]
 forbid_log = ["Requests access to:"]

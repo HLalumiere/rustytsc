@@ -110,7 +110,7 @@ A `[[session]]` in the catalogue holds one setup (keys, switches, environment, c
 
 A case joins a session only if its checks hold in that setup. `kill = "app"` or `"session"` has the runner kill that part (SIGKILL) once the app says the session connected, then check that the other one still runs when the case's lines have come (P6: the app and its sessions survive each other); after a killed app it ends the session left behind itself. A case that needs what an earlier one left (A26, A27 and A29 sign in with the credentials A25 saved) names it in `after`; picked without it, the runner adds it and says so. When a log check depends on the setup, it is worded for the shared one (I1 and I2 share one drive line).
 
-**Automatic cases** (`auto = true`, 51 of the 131; 34 of them run unattended) are those the log decides alone: a sign-in, a log line, a backend that must or mustn't load, a skipped drive. The runner asks no verdict for them. It waits until the session signs in (its own `signed in to the remote computer` line, which shows whatever FreeRDP's log levels are) and the case's required lines appear, or the session ends, or 2 minutes pass, then judges from the checks. When the case is the group's last, it closes the session itself. They aren't in the group guide.
+**Automatic cases** (`auto = true`, 52 of the 131; 35 of them run unattended) are those the log decides alone: a sign-in, a log line, a backend that must or mustn't load, a skipped drive. The runner asks no verdict for them. It waits until the session signs in (its own `signed in to the remote computer` line, which shows whatever FreeRDP's log levels are) and the case's required lines appear, or the session ends, or 2 minutes pass, then judges from the checks. When the case is the group's last, it closes the session itself. They aren't in the group guide.
 
 **Quiet console:** the session's output goes only to the log. The certificate question, its details, and the sign-in prompts write to the terminal directly, so they still show. When a session ends unexpectedly, the runner prints how it ended (exit code or signal) and its last non-INFO log lines.
 
@@ -162,7 +162,7 @@ You can stop and resume (`run.sh --resume`), or run chosen cases again (`run.sh 
 | A20 `--check` | `redirectclipboard:i:1`, `drivestoredirect:s:*`; `--check --allow=clipboard --set=audiomode:i:2` | | Prints the summary and exits without connecting | `Requests access to: Clipboard`, `Untrusted: allowed with --allow: Clipboard.`, `Set: audiomode:i:2`, no `signed in` (auto) |
 | A21 `--set` | `--set="autoreconnection enabled:i:0"`, `--test-drop=tcp:15` | | As A17: the session ends with an error, no retry | `Connection failed`, no `reconnecting: attempt`, exit nonzero (auto) |
 | A22 `--version` | no connection | | Prints both versions | `rustytsc-session 0.`, `(FreeRDP 3.` (auto) |
-| A23 `--title`, `--stats` | `--title="rustytsc live test" --stats --debug=stats` (test server) | Look without pressing anything | The title reads "rustytsc live test"; the overlay is already open | `stats: ` |
+| A23 `--title`, `--stats` | `--title="rustytsc live test" --stats --debug=stats` (test server) | Nothing (automatic; session-smoke checks the screen) | The title reads "rustytsc live test"; the overlay is already open | `stats: Renderer` |
 | A24 channels after a reconnect | session `auto-reconnect`, after A15 | Play sound before the cut; afterwards listen (reload the page if silent), copy both ways, open This PC | Sound plays again; clipboard both ways; the home drive is listed | `test: cut 1 TCP socket`, `reconnected` |
 | A25 remember credentials | session `remember-credentials` (test server) | Give the keyring a password if it asks (only the first time) | Connects; the credentials are saved | `signed in`, `keyring: saved the credentials for the remote computer` (auto) |
 | A26 saved credentials | the runner sends none | Nothing (after A25) | Connects without asking | `with the saved credentials`, `signed in` (auto) |
@@ -178,7 +178,7 @@ You can stop and resume (`run.sh --resume`), or run chosen cases again (`run.sh 
 |---|---|---|---|---|---|
 | B1 file size | `desktopwidth:i:1280`, `desktopheight:i:720`, `screen mode id:i:1` | | Window and desktop are 1280×720 | | |
 | B2 dynamic resolution | session `windowed-desktop` (dynamic resolution on, no smart sizing) | Resize, maximise, restore | The remote desktop follows the window each time (no stretching after about 0.3 s) | | |
-| B3 smart sizing | session `fixed-size-utf8-file` (`smart sizing:i:1`) | Resize the window | The desktop scales, smooth and not blocky; the remote size doesn't change | | |
+| B3 smart sizing | a 1280×720 window, `smart sizing:i:1`, `dynamic resolution:i:0` (group `smart-sizing`) | Resize the window | The desktop scales, smooth and not blocky; the remote size doesn't change | | |
 | B4 fullscreen | `screen mode id:i:2` | Ctrl+Alt+Enter twice | Fullscreen, then a window with decorations reachable, then fullscreen again; desktop never black | | |
 | B5 connection bar | fullscreen, `displayconnectionbar:i:1`, `pinconnectionbar:i:0` | Wait, hover the top edge, drag the bar, use the pin, minimise, restore and close buttons | Hides after 1.5 s with a slide; reveals on hover; drags sideways; every button works; shows "user @ host" | | |
 | B6 bar off | fullscreen, `displayconnectionbar:i:0` | | No bar in fullscreen | | |
@@ -203,7 +203,7 @@ You can stop and resume (`run.sh --resume`), or run chosen cases again (`run.sh 
 | D1 desktop codecs | windowed | Use the desktop normally: menus, text, dragging, scrolling | Correct, no garbage or stale regions (Progressive, Planar, ClearCodec, cache, copies) | `graphics: GPU pipeline` | gpu |
 | D2 AVC444 video, GPU decode | windowed | Play YouTube fullscreen on the remote for 30 s | Smooth, correct colours; overlay Codec "H.264 AVC444v2" (needs the host's AVC444 policy) and Decode on the GPU | no `failed; decoding in software` | gpu, decode-cuda or decode-vaapi |
 | D3 software decode | `--decoder=software` | Same video | Same picture; overlay Decode "software" | | gpu |
-| D4 shm fallback | `--renderer=shm` | Desktop and video | Everything still correct (FreeRDP GDI path); overlay Renderer "shm" | no `graphics: GPU pipeline` | |
+| D4 shm fallback | `--renderer=shm` | Desktop and video | Everything still correct (FreeRDP GDI path); overlay Renderer "shm (CPU copy)" | no `graphics: GPU pipeline` | |
 | D5 performance | release build, D2 setup | Runner samples CPU for 15 s | ≤ 15% of one core here (baseline 11.5% on the dev machine); the figure is shown before your verdict | numeric | gpu |
 | D6 frame pacing | D2 setup | Minimise for 5 s, restore | Catches up at once; overlay Frames near 0 | | gpu |
 | D7 hidden cursor | D2 setup | Stay idle until YouTube hides its UI | Cursor vanishes, no black square | | |
