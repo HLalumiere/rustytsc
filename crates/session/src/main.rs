@@ -424,7 +424,9 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
 /// `--connect-untrusted`, or the user said not to ask again for this computer: see
 /// `remembered`). The redirections allowed, or an error if the user said no.
 fn file_consent(opts: &cli::Options, f: &RdpFile) -> Result<Vec<Redirection>, String> {
-    let a = rdpfile::trust::assess(f);
+    let mut a = rdpfile::trust::assess(&with_switches(opts, f));
+    // The signature is the file's own; the switches aren't part of it.
+    a.signature = rdpfile::sign::check(f);
     let preset = (!opts.allow.is_empty()).then_some(opts.allow.as_slice());
     // Not with /public: nothing is kept on this machine.
     let place = remembered::Place::of(&a).filter(|_| !opts.public);
@@ -514,6 +516,21 @@ fn applied_file(file: Option<&RdpFile>, allow: Option<&[Redirection]>, set: &[St
     Some(f)
 }
 
+/// `file` with `/v:` and `/g:` written in, as the session applies them over it: `/v:`
+/// takes the place of both of the file's addresses.
+fn with_switches(opts: &cli::Options, file: &RdpFile) -> RdpFile {
+    let mut f = file.clone();
+    if let Some(v) = &opts.server {
+        f.remove("alternate full address");
+        f.set_str("full address", v.as_str());
+    }
+    if let Some(g) = &opts.gateway {
+        f.set_str("gatewayhostname", g.as_str());
+        f.set_int("gatewayusagemethod", 1);
+    }
+    f
+}
+
 /// `--forget`: remove what the keyring holds for the computer and its gateway (from
 /// the switches, else the file).
 fn forget(opts: &cli::Options, file: Option<&RdpFile>) -> Result<ExitCode, String> {
@@ -540,16 +557,7 @@ fn forget(opts: &cli::Options, file: Option<&RdpFile>) -> Result<ExitCode, Strin
 
 /// `--check`: what the file and switches would do, without connecting.
 fn check(opts: &cli::Options, file: Option<&RdpFile>) -> String {
-    let mut f = file.cloned().unwrap_or_default();
-    for (key, v) in [("full address", &opts.server), ("gatewayhostname", &opts.gateway)] {
-        if let Some(v) = v {
-            f.set_str(key, v.as_str());
-        }
-    }
-    let mut eff = applied_file(Some(&f), None, &opts.set).unwrap_or_default();
-    if opts.gateway.is_some() {
-        eff.set_int("gatewayusagemethod", 1);
-    }
+    let eff = with_switches(opts, &applied_file(file, None, &opts.set).unwrap_or_default());
     let mut a = rdpfile::trust::assess(&eff);
     // The signature is the file's own; the switches aren't part of it.
     a.signature = file.map_or(rdpfile::sign::Signature::Unsigned, rdpfile::sign::check);
@@ -661,5 +669,24 @@ mod tests {
         assert_eq!(desktop_size(&o, &cfg, false, None), (1280, 800));
         let o = cli::parse(["/v:h", "/w:1023", "/h:700"].map(String::from)).unwrap();
         assert_eq!(desktop_size(&o, &cfg, false, None), (1022, 700));
+    }
+
+    #[test]
+    fn switches_name_where_the_session_connects() {
+        let f = RdpFile::parse_str("full address:s:file.example\nalternate full address:s:alt.example\n");
+        let o = cli::parse(["/v:typed.example:3390".to_string()]).unwrap();
+        let out = check(&o, Some(&f));
+        assert!(out.contains("Remote computer: typed.example:3390\n"), "{out}");
+        assert!(!out.contains("alt.example") && !out.contains("file.example"), "{out}");
+        let a = rdpfile::trust::assess(&with_switches(&o, &f));
+        let t = a.target.unwrap();
+        assert_eq!((t.host.as_str(), t.port), ("typed.example", 3390));
+        assert_eq!(a.full_address, None);
+        // Without /v: the alternate address wins, as in FreeRDP.
+        let mut o = cli::parse(["/v:typed.example", "/g:gw.example"].map(String::from)).unwrap();
+        o.server = None;
+        let a = rdpfile::trust::assess(&with_switches(&o, &f));
+        assert_eq!(a.target.unwrap().host, "alt.example");
+        assert_eq!(a.gateway.as_deref(), Some("gw.example"));
     }
 }
