@@ -617,7 +617,19 @@ impl App {
         r.screen = Some((m.iter().map(|m| (m.2 - m.0).max(1) as u32).min().unwrap_or(1), m.iter().map(|m| (m.3 - m.1).max(1) as u32).min().unwrap_or(1)));
         r.monitors = monitors;
         // New monitors: Windows starts from their whole screens again.
+        self.rail_relearn_work_areas();
+    }
+
+    /// Forget the work areas sent, and send them again from the windows maximized now:
+    /// Windows started over (new monitors, or the desktop hooked again after a
+    /// reconnect), and a window that stays maximized gets no configure to send its own.
+    fn rail_relearn_work_areas(&mut self) {
+        let Some(r) = self.rail.as_mut() else { return };
         r.work_areas.clear();
+        let ids: Vec<u32> = r.windows.keys().copied().collect();
+        for id in ids {
+            self.rail_learn_work_area(id);
+        }
     }
 
     /// The remote desktop covers the local screens with `layout` (from `selected`, as
@@ -806,6 +818,7 @@ impl App {
                     w.commit();
                 }
             }
+            RailEvent::Rehooked => self.rail_relearn_work_areas(),
             _ => {}
         }
     }

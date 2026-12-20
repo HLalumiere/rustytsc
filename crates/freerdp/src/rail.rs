@@ -58,6 +58,9 @@ pub enum RailEvent {
     Desktop { active: Option<u32>, z_order: Option<Vec<u32>> },
     /// The desktop is hooked and the program was asked to start.
     Started,
+    /// The desktop is hooked again (after a monitor layout, or a reconnect), the program
+    /// still running: Windows may have started its work areas over.
+    Rehooked,
     /// The program could not be started (MS-RDPERP `RAIL_EXEC_E_*`), or started (0).
     ExecResult { code: u16, raw: u32, program: String },
     /// The user started moving or resizing a window from its remote frame (`start`), or
@@ -401,6 +404,7 @@ unsafe extern "C" fn monitored_desktop(ctx: *mut sys::rdpContext, info: *const s
                 return 0;
             }
             if channel.started.swap(true, Ordering::AcqRel) {
+                emit(ctx, RailEvent::Rehooked);
                 return 1;
             }
             let rc = sys::client_rail_server_start_cmd(rail);
