@@ -60,17 +60,19 @@ const DELAY_WINDOW: usize = 100;
 #[derive(Debug, Default)]
 pub(crate) struct DelayFilter {
     readings: VecDeque<u32>,
-    /// Milliseconds since the last reading was kept.
-    since: u32,
+    /// Microseconds since the last reading was kept (finer than the steps, which can be
+    /// under a millisecond).
+    since_us: u32,
     median: Option<u32>,
 }
 
 impl DelayFilter {
-    /// A new reading `dt_ms` after the previous one; returns the delay to report.
-    pub(crate) fn update(&mut self, measured_ms: u32, dt_ms: u32) -> u32 {
-        self.since = self.since.saturating_add(dt_ms);
-        if self.median.is_none() || self.since >= DELAY_SAMPLE_MS {
-            self.since = 0;
+    /// A new reading `dt_us` microseconds after the previous one; returns the delay to
+    /// report.
+    pub(crate) fn update(&mut self, measured_ms: u32, dt_us: u32) -> u32 {
+        self.since_us = self.since_us.saturating_add(dt_us);
+        if self.median.is_none() || self.since_us >= DELAY_SAMPLE_MS * 1000 {
+            self.since_us = 0;
             if self.readings.len() == DELAY_WINDOW {
                 self.readings.pop_front();
             }
@@ -307,7 +309,7 @@ impl Player {
                         break;
                     }
                     let measured = (stream.latency_us() / 1000) as u32;
-                    s.stats.device_ms.store(delay.update(measured, CHUNK_MS), Ordering::Relaxed);
+                    s.stats.device_ms.store(delay.update(measured, CHUNK_MS * 1000), Ordering::Relaxed);
                 }
                 s.stats.open.store(false, Ordering::Relaxed);
             })
@@ -392,14 +394,14 @@ mod tests {
 
     /// Feed `ms` readings of `value`, one per chunk; the last reported delay.
     fn feed(f: &mut DelayFilter, value: u32, ms: u32) -> u32 {
-        (0..ms / CHUNK_MS).map(|_| f.update(value, CHUNK_MS)).last().unwrap()
+        (0..ms / CHUNK_MS).map(|_| f.update(value, CHUNK_MS * 1000)).last().unwrap()
     }
 
     #[test]
     fn the_reported_delay_ignores_swings_and_follows_lasting_changes() {
         let mut f = DelayFilter::default();
         // The first reading counts at once.
-        assert_eq!(f.update(60, CHUNK_MS), 60);
+        assert_eq!(f.update(60, CHUNK_MS * 1000), 60);
         assert_eq!(feed(&mut f, 60, 10_000), 60);
         // A 4 s jump to 500 ms (WSLg's start-up bump, an enhancer's swing) doesn't show.
         assert_eq!(feed(&mut f, 500, 4_000), 60);

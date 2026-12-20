@@ -250,24 +250,34 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
         chunk.offset = 0;
         chunk.stride = stride as i32;
         chunk.size = (frames * stride) as u32;
+        // PipeWire sums the size of the buffers still queued into pw_time.queued; for
+        // audio its stream.h advises frames.
+        (*b).size = frames as u64;
         (ctx.api.stream_queue_buffer)(stream, b);
         // How long until a sample queued now is heard: the graph and the card's delay,
         // plus what waits in the stream and its resampler.
         let mut t = PwTime::default();
         if (ctx.api.stream_get_time_n)(stream, &mut t, std::mem::size_of::<PwTime>()) == 0 {
-            let step_ms = (frames as u64 * 1000 / u64::from(ctx.rate)) as u32;
-            let ms = delay_ms(&t, ctx.rate, stride);
-            let reported = ctx.delay.lock().unwrap_or_else(PoisonError::into_inner).update(ms, step_ms);
+            let ms = delay_ms(&t, ctx.rate);
+            let reported = ctx.delay.lock().unwrap_or_else(PoisonError::into_inner).update(ms, step_us(frames, ctx.rate));
             ctx.shared.stats.device_ms.store(reported, Ordering::Relaxed);
         }
     });
 }
 
+/// How long `frames` play at `rate`, in microseconds. Not milliseconds: the graph may
+/// ask for as few as 32 frames a cycle (under 1 ms at 48 kHz), and whole milliseconds
+/// would round every step to 0, so the delay filter would never take another reading.
+fn step_us(frames: usize, rate: u32) -> u32 {
+    (frames as u64 * 1_000_000 / u64::from(rate.max(1))).min(u64::from(u32::MAX)) as u32
+}
+
 /// Milliseconds until a sample queued now is heard, from `pw_stream_get_time_n`: the
-/// graph's delay (in its rate's ticks) plus what is queued and buffered at ours.
-fn delay_ms(t: &PwTime, rate: u32, stride: usize) -> u32 {
+/// graph's delay (in its rate's ticks) plus what is queued and buffered at ours, both in
+/// frames (`queued` is the sum of the queued buffers' `size`, which we set to frames).
+fn delay_ms(t: &PwTime, rate: u32) -> u32 {
     let graph = if t.rate_denom > 0 { t.delay.max(0) as f64 * f64::from(t.rate_num) / f64::from(t.rate_denom) * 1000.0 } else { 0.0 };
-    let ours = (t.queued as f64 / stride as f64 + t.buffered as f64) * 1000.0 / f64::from(rate);
+    let ours = (t.queued as f64 + t.buffered as f64) * 1000.0 / f64::from(rate);
     (graph + ours).round() as u32
 }
 
@@ -458,11 +468,32 @@ mod tests {
 
     #[test]
     fn the_delay_adds_the_graph_and_what_waits_at_our_rate() {
-        // 9216 ticks at 48 kHz (192 ms), 4410 bytes queued (1102 stereo frames: 25 ms
-        // at 44.1 kHz) and 441 frames in the resampler (10 ms).
-        let t = PwTime { rate_num: 1, rate_denom: 48_000, delay: 9216, queued: 4410, buffered: 441, ..PwTime::default() };
-        assert_eq!(delay_ms(&t, 44_100, 4), 227);
+        // 9216 ticks at 48 kHz (192 ms), 1102 frames queued (25 ms at 44.1 kHz: what
+        // on_process sets as the buffers' size) and 441 frames in the resampler (10 ms).
+        let t = PwTime { rate_num: 1, rate_denom: 48_000, delay: 9216, queued: 1102, buffered: 441, ..PwTime::default() };
+        assert_eq!(delay_ms(&t, 44_100), 227);
+        // One 1024-frame quantum queued at 48 kHz counts 21 ms.
+        let quantum = PwTime { queued: 1024, ..PwTime::default() };
+        assert_eq!(delay_ms(&quantum, 48_000), 21);
         let none = PwTime::default();
-        assert_eq!(delay_ms(&none, 44_100, 4), 0);
+        assert_eq!(delay_ms(&none, 44_100), 0);
+    }
+
+    #[test]
+    fn small_quanta_still_advance_the_delay_filter() {
+        assert_eq!(step_us(32, 48_000), 666);
+        assert_eq!(step_us(64, 48_000), 1333);
+        assert_eq!(step_us(441, 44_100), 10_000);
+        assert_eq!(step_us(32, 0), 32_000_000);
+        // 32 frames a cycle at 48 kHz: a lasting change shows within the filter's half
+        // window, measured in the time those cycles play (not frozen at the first reading).
+        let mut f = DelayFilter::default();
+        assert_eq!(f.update(40, step_us(32, 48_000)), 40);
+        let cycles_per_s = 48_000 / 32;
+        let mut last = 0;
+        for _ in 0..6 * cycles_per_s {
+            last = f.update(90, step_us(32, 48_000));
+        }
+        assert_eq!(last, 90);
     }
 }
