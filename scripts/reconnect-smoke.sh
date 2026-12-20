@@ -29,7 +29,8 @@
 #   (scripts/test-server.sh --build-rt-server). Needs wl-clipboard. Logs in
 #   /tmp/rt-reconnect (SMOKE_DIR), the server on 127.0.0.1:33897 (RT_PORT); the session's
 #   TMPDIR and XDG_CACHE_HOME are under it. The break comes RECONNECT_DROP_AFTER seconds
-#   (20) after sign-in: the checks before it must be done by then. RECONNECT_BY=server:
+#   (20, 15 at least) after sign-in, on a timer (the panel has no "cut now"): the checks
+#   before it, about 7 s here, must be done by then, else FAILs. RECONNECT_BY=server:
 #   rt-server ends the connection instead ("drop": no PDU, its socket closed), once the
 #   checks before are done. The server plays silence only (never --sound-tone), to any
 #   sound server (the run's own PipeWire on CI, WSLg's PulseAudio on WSL). With none at
@@ -70,8 +71,8 @@ case "$BY/$BREAK" in
     client/ | server/ | client/oldconn | client/stale | client/nodrop) ;;
     *) echo "RECONNECT_BY is client or server; RECONNECT_BREAK oldconn, stale or nodrop (with client)"; exit 2 ;;
 esac
-[[ "$DROP_AFTER" =~ ^[0-9]+$ ]] && [ "$DROP_AFTER" -ge 5 ] && [ "$DROP_AFTER" -le 120 ] \
-    || { echo "RECONNECT_DROP_AFTER is seconds, 5 to 120"; exit 2; }
+[[ "$DROP_AFTER" =~ ^[0-9]+$ ]] && [ "$DROP_AFTER" -ge 15 ] && [ "$DROP_AFTER" -le 120 ] \
+    || { echo "RECONNECT_DROP_AFTER is seconds, 15 to 120 (the checks before take about 7)"; exit 2; }
 [ -x "$BIN/rustytsc-session" ] || { echo "$BIN/rustytsc-session is missing: scripts/cargo.sh build -p rustytsc-session"; exit 2; }
 for tool in swaymsg python3 openssl gcc stdbuf wl-copy wl-paste; do
     command -v "$tool" > /dev/null || { echo "$tool is missing"; exit 2; }
@@ -297,10 +298,11 @@ env HOME="$W/home" TMPDIR="$W/tmp" XDG_CACHE_HOME="$W/cache" setsid timeout $(( 
     --credentials-fd=9 --test-fd=4,5 "${DROP[@]}" \
     9< <(printf '%s\n%s\n' "$RT_USER" "$RT_PASSWORD") 4<> "$W/panel-in" 5<> "$W/panel-out" < /dev/null > "$LOG" 2>&1 &
 SPID=$!
-T0=$SECONDS
 if ! rt_wait "$LOG" "signed in to the remote computer|^Connection failed|panicked" 40 || ! has "signed in to the remote computer"; then
     fail "A24: no sign-in"; tail -5 "$LOG"; stop; exit 1
 fi
+# --test-drop's timer starts at sign-in (crates/session/src/app.rs, schedule_test_drop).
+T0=$SECONDS
 for _ in $(seq 50); do centre > /dev/null && break; sleep 0.2; done
 srv_wait "^rt-server: connection [0-9]+: activated$" 10 || { fail "A24: the server didn't activate the session"; stop; exit 1; }
 C1=$(srv | grep -aoE "^rt-server: connection [0-9]+: activated$" | head -1 | grep -oE "[0-9]+")
@@ -314,8 +316,13 @@ srv_wait "^rt-server: connection $C1: clip client formats: " 10 || fail "A24 bef
 to_server "$C1" "before the break, from here: Ça va? $TAG" "A24 before"
 from_server "$C1" "before the break, from there: déjà vu 🦀 $TAG" "A24 before"
 drive_listed "$C1" "before-$TAG.txt" "A24 before"
-# All before the break, so that it falls in the middle of no check.
-expect "A24: the checks before the break done in time ($(( SECONDS - T0 )) s of $DROP_AFTER after sign-in)" not has "test: cut"
+# All before the client's own cut, so that it falls in the middle of no check (the
+# server's drop and =nodrop wait for them).
+if [ ${#DROP[@]} -gt 0 ]; then
+    expect "A24: the checks before the break done in time ($(( SECONDS - T0 )) s of $DROP_AFTER after sign-in)" not has "test: cut"
+else
+    echo "--- the checks before the break took $(( SECONDS - T0 )) s after sign-in"
+fi
 
 # --- The break ----------------------------------------------------------------------------
 if [ "$BY" = server ]; then
@@ -324,8 +331,9 @@ if [ "$BY" = server ]; then
 else
     expect "A24: 'test: cut 1 TCP socket(s) to the server'" log_wait "^test: cut 1 TCP socket\(s\) to the server$" $(( DROP_AFTER + 10 ))
 fi
+expect "A24: it tries to reconnect ('reconnecting: attempt 1 of 20')" log_wait "^reconnecting: attempt 1 of 20$" 30 "$LMARK"
 if log_wait "^reconnected$" 30 "$LMARK"; then
-    pass "A24: it reconnects by itself ('$(grep -a -m1 '^reconnecting: attempt' "$LOG")', 'reconnected')"
+    pass "A24: it reconnects by itself ('reconnected')"
 else
     fail "A24: no reconnection ($(grep -aE 'reconnect|Connection failed' "$LOG" | tail -2 | tr '\n' ';'))"
 fi
