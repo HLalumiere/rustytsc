@@ -341,10 +341,25 @@ pub fn gateway_message(msg: &GatewayMessage) -> bool {
     !msg.consent_mandatory || yes("I understand and agree to the terms of this policy. Connect? [y/N]: ")
 }
 
+/// Most bytes a gateway message's text takes on the launcher's line once escaped, well
+/// under [`promptproto::MAX_LINE`] (the gateway may send 64 KiB of UTF-16).
+const MAX_GATEWAY_TEXT: usize = 48 * 1024;
+
 /// A gateway message's text, safe to show: Windows line ends become newlines, and other
-/// control characters are defused (see [`clean`]).
+/// control characters are defused (see [`clean`]). Cut short past [`MAX_GATEWAY_TEXT`].
 fn gateway_text(text: &str) -> String {
-    clean(text.replace("\r\n", "\n").trim(), true)
+    let mut s = clean(text.replace("\r\n", "\n").trim(), true);
+    let mut size = 0;
+    // A newline or backslash is escaped as two bytes.
+    let cut = s.char_indices().find(|&(_, c)| {
+        size += c.len_utf8() + usize::from(matches!(c, '\n' | '\\'));
+        size > MAX_GATEWAY_TEXT
+    });
+    if let Some((at, _)) = cut {
+        s.truncate(at);
+        s.push_str("\n[...]");
+    }
+    s
 }
 
 #[cfg(test)]
@@ -357,6 +372,20 @@ mod tests {
     #[test]
     fn gateway_text_keeps_lines_and_defuses_escapes() {
         assert_eq!(gateway_text("Terms\r\n\r\n1. Be nice\x1b[2J\r\n"), "Terms\n\n1. Be nice?[2J");
+    }
+
+    #[test]
+    fn long_gateway_text_fits_on_a_line() {
+        for unit in ["\u{6761}", "\u{1F600}", "a\\\r\n", "xx"] {
+            let text = gateway_text(&unit.repeat(32 * 1024));
+            assert!(text.ends_with("\n[...]"), "{unit:?}");
+            let m = ToLauncher::Gateway { id: 1, consent: true, text: text.clone(), ask: true };
+            let line = m.encode();
+            assert!(line.len() < promptproto::MAX_LINE, "{unit:?}: {}", line.len());
+            assert_eq!(ToLauncher::decode(&line), Some(m), "{unit:?}");
+        }
+        let short = "\u{6761}".repeat(1000);
+        assert_eq!(gateway_text(&short), short);
     }
 
     #[test]
