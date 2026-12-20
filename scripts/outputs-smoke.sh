@@ -385,7 +385,7 @@ if WINS=$TWO start_session c2 "$W/c2.rdp" --debug=window --log-filter=com.freerd
             || fail "R6: the pointer never entered the second output's window"
         [ "$(field "$(win_on "$OUT2")" 6)" = 1 ] && pass "R6: the keyboard went with it" || fail "R6: focus: $(wins_out "$APP_ID" | tr '\n' ';')"
         since "$W/server.log" "$m" > "$W/r6-server.log"
-        python3 - "$W/r6-server.log" <<'PY' && pass "R6: Ctrl went down, came up once, and only after the click" || fail "R6: Ctrl and the click at the server"
+        if r6=$(python3 - "$W/r6-server.log" <<'PY'
 import re, sys
 ev = []
 for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
@@ -399,6 +399,11 @@ print(" ".join(ev))
 ok = ev and "click" in ev and "ctrl-up" in ev and ev.index("ctrl-down") < ev.index("click") < ev.index("ctrl-up") and ev.count("ctrl-up") == 1 if "ctrl-down" in ev else False
 sys.exit(0 if ok else 1)
 PY
+        ); then
+            pass "R6: Ctrl went down, came up once, and only after the click ($r6)"
+        else
+            fail "R6: Ctrl and the click at the server ($r6)"
+        fi
 
         # C5: Ctrl+Alt+Enter leaves full screen for one window showing one monitor, named
         # in its title; Ctrl+Alt+PgDn and PgUp switch it; Ctrl+Alt+Enter brings both back.
