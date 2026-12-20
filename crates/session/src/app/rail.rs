@@ -1207,14 +1207,13 @@ impl App {
         self.rail_present(qh);
     }
 
-    /// After a graphics frame (the first after frame number `before`): mark the windows
-    /// whose pictures it changed, then draw.
-    pub(super) fn rail_frame_drawn(&mut self, before: u64, qh: &QueueHandle<Self>) {
+    /// After a graphics frame: mark the windows whose pictures it changed, then draw.
+    pub(super) fn rail_frame_drawn(&mut self, qh: &QueueHandle<Self>) {
         let mut waiting = false;
         if let (Some(rail), Some(g)) = (self.rail.as_mut(), self.gpu.as_ref()) {
             for (id, r) in rail.windows.iter_mut() {
                 if let Some(l) = r.local.as_mut() {
-                    l.dirty |= g.window_changed_since(u64::from(*id), before);
+                    l.dirty |= g.window_changed(u64::from(*id));
                     waiting |= l.dirty;
                 }
             }

@@ -697,9 +697,8 @@ impl App {
             }
             return;
         };
-        let before = g.frames_run();
         match g.run_gfx(frame) {
-            Ok(_) if self.rail.is_some() => self.rail_frame_drawn(before, qh),
+            Ok(_) if self.rail.is_some() => self.rail_frame_drawn(qh),
             Ok(damage) => {
                 self.picture.drawn(frame.started);
                 for win in self.win.iter_mut().chain(self.extras.iter_mut()) {
