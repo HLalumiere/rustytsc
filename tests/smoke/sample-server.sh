@@ -1,0 +1,68 @@
+# Shared by the smoke scripts that connect (session-smoke, launcher-smoke, shortcut-smoke),
+# sourced after headless-sway.sh: FreeRDP's Sample server on this machine, as the live
+# test runner starts it (crates/livetest/src/testserver.rs), with a certificate made for
+# the run. Set W (the script's scratch folder) and ROOT first. Needs openssl, and the
+# server built (scripts/test-server.sh --build-only, which this calls the first time).
+
+# 33891, not the runner's 33890: a live run can go on beside a smoke script.
+SAMPLE_PORT=${SAMPLE_PORT:-33891}
+SAMPLE_HOST=127.0.0.1:$SAMPLE_PORT
+# The server takes any account; these are the runner's.
+SAMPLE_USER=rustytsc-test
+SAMPLE_PASSWORD=test-server
+
+# Start it; sets SAMPLE_FP (sha256:aa:bb:…, for --cert-fingerprint) and SAMPLE_PID, and
+# writes the certificate to $W/server.crt. Its output goes to $W/server.log.
+smoke_start_server() {
+    local server=$HOME/.cache/rustytsc/test-server/server/Sample/sfreerdp-server
+    if [ ! -x "$server" ]; then
+        bash "$ROOT/scripts/test-server.sh" --build-only > "$W/server-build.log" 2>&1 \
+            || { echo "building the test server failed (see $W/server-build.log)"; return 2; }
+    fi
+    if (exec 3<>"/dev/tcp/127.0.0.1/$SAMPLE_PORT") 2> /dev/null; then
+        echo "port $SAMPLE_PORT is in use (another test server?)"
+        return 2
+    fi
+    openssl req -x509 -newkey rsa:2048 -nodes -keyout "$W/server.key" -out "$W/server.crt" -days 2 \
+        -subj /CN=127.0.0.1 -addext subjectAltName=IP:127.0.0.1 2> /dev/null || { echo "openssl failed"; return 2; }
+    SAMPLE_FP=sha256:$(openssl x509 -in "$W/server.crt" -noout -fingerprint -sha256 | sed 's/.*=//' | tr 'A-F' 'a-f')
+    # It loads its test icon from its own folder, and ends a connection without it. Its log
+    # goes through stdio: line-buffered, so the lines come in order and at once.
+    (cd "$ROOT/vendor/FreeRDP/server/Sample" && exec stdbuf -oL -eL "$server" --port="$SAMPLE_PORT" --cert="$W/server.crt" --key="$W/server.key") \
+        > "$W/server.log" 2>&1 < /dev/null &
+    SAMPLE_PID=$!
+    for _ in $(seq 100); do
+        (exec 3<>"/dev/tcp/127.0.0.1/$SAMPLE_PORT") 2> /dev/null && return 0
+        sleep 0.1
+    done
+    echo "the test server didn't start (see $W/server.log)"
+    return 2
+}
+
+smoke_stop_server() {
+    [ -n "${SAMPLE_PID:-}" ] && kill "$SAMPLE_PID" 2> /dev/null
+    SAMPLE_PID=
+}
+
+# smoke_trust_server CONFIG_DIR: put the certificate in FreeRDP's store in that config
+# folder (XDG_CONFIG_HOME), where the app's sessions find it: no certificate question.
+smoke_trust_server() {
+    mkdir -p "$1/freerdp/server" && cp "$W/server.crt" "$1/freerdp/server/127.0.0.1_$SAMPLE_PORT.pem"
+}
+
+# smoke_rdp FILE [LINE...]: a connection file for the server, with the lines given added.
+smoke_rdp() {
+    local f=$1
+    shift
+    { printf 'full address:s:%s\r\nusername:s:%s\r\n' "$SAMPLE_HOST" "$SAMPLE_USER"; [ $# = 0 ] || printf '%s\r\n' "$@"; } > "$f"
+}
+
+# smoke_wait FILE PATTERN [SECONDS]: wait until the file has a line matching it (grep -E).
+smoke_wait() {
+    local i
+    for i in $(seq $(( ${3:-30} * 5 ))); do
+        grep -aqE "$2" "$1" 2> /dev/null && return 0
+        sleep 0.2
+    done
+    return 1
+}

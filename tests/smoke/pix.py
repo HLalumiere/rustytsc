@@ -1,0 +1,107 @@
+"""Pixel checks on a picture of the output (grim -t ppm), for the smoke scripts. Plain
+python3, no PIL. Boxes are X0 Y0 X1 Y1 in the picture's pixels, X1 and Y1 left out.
+
+  pix.py FILE near X0 Y0 X1 Y1 R G B TOL MINFRAC [--not X0 Y0 X1 Y1]...
+      the share of pixels within TOL of (R, G, B) on every channel is MINFRAC or more
+  pix.py FILE far X0 Y0 X1 Y1 R G B TOL MINCOUNT
+      at least MINCOUNT pixels differ from (R, G, B) by more than TOL on some channel
+  pix.py FILE icon X0 Y0 X1 Y1
+      prints the count and box of the test server's icon pixels there (teal: B - R > 40),
+      as "COUNT X0 Y0 X1 Y1" (X1, Y1 included), or "0" with none
+  pix.py FILE black X0 Y0 X1 Y1 MAXFRAC
+      the share of black pixels (every channel under 16) is MAXFRAC or less
+  pix.py FILE at X Y
+      prints the pixel there as "R G B"
+
+The checks exit 0 when they hold, 1 when they don't (printing what they found), 2 on a
+bad picture or arguments.
+"""
+
+import sys
+
+
+def load(path):
+    data = open(path, "rb").read()
+    # P6, then width and height, then the maximum value, then the pixels; grim writes one
+    # field a line, with no comments.
+    magic, size, _, pixels = data.split(b"\n", 3)
+    if magic != b"P6":
+        sys.exit(f"{path}: not a binary PPM")
+    w, h = map(int, size.split())
+    return w, h, pixels
+
+
+def boxes_from(args):
+    """The --not boxes after the main arguments."""
+    out = []
+    while args:
+        if args[0] != "--not" or len(args) < 5:
+            sys.exit(f"unexpected arguments: {args}")
+        out.append(tuple(int(a) for a in args[1:5]))
+        args = args[5:]
+    return out
+
+
+def main():
+    if len(sys.argv) < 3:
+        print(__doc__)
+        sys.exit(2)
+    w, h, px = load(sys.argv[1])
+    cmd, args = sys.argv[2], sys.argv[3:]
+
+    def pixel(x, y):
+        i = (y * w + x) * 3
+        return px[i], px[i + 1], px[i + 2]
+
+    def box(a):
+        x0, y0, x1, y1 = (int(v) for v in a[:4])
+        x0, y0 = max(x0, 0), max(y0, 0)
+        x1, y1 = min(x1, w), min(y1, h)
+        if x0 >= x1 or y0 >= y1:
+            sys.exit(f"empty box {a[:4]} in a {w}x{h} picture")
+        return x0, y0, x1, y1
+
+    def inside(x, y, skip):
+        return any(a <= x < c and b <= y < d for a, b, c, d in skip)
+
+    if cmd == "at":
+        print(*pixel(int(args[0]), int(args[1])))
+        return
+    x0, y0, x1, y1 = box(args)
+    if cmd in ("near", "far"):
+        ref = tuple(int(v) for v in args[4:7])
+        tol = int(args[7])
+        skip = boxes_from(args[9:]) if cmd == "near" else []
+        total = close = 0
+        for y in range(y0, y1):
+            for x in range(x0, x1):
+                if skip and inside(x, y, skip):
+                    continue
+                total += 1
+                p = pixel(x, y)
+                close += all(abs(p[i] - ref[i]) <= tol for i in range(3))
+        if cmd == "near":
+            share = close / total if total else 0
+            ok = share >= float(args[8])
+            print(f"{share:.3f} of {total} pixels within {tol} of {ref}")
+        else:
+            ok = total - close >= int(args[8])
+            print(f"{total - close} of {total} pixels differ from {ref} by more than {tol}")
+        sys.exit(0 if ok else 1)
+    if cmd == "icon":
+        found = [(x, y) for y in range(y0, y1) for x in range(x0, x1) if pixel(x, y)[2] - pixel(x, y)[0] > 40]
+        if not found:
+            print(0)
+            return
+        xs, ys = [p[0] for p in found], [p[1] for p in found]
+        print(len(found), min(xs), min(ys), max(xs), max(ys))
+        return
+    if cmd == "black":
+        total = (x1 - x0) * (y1 - y0)
+        black = sum(max(pixel(x, y)) < 16 for y in range(y0, y1) for x in range(x0, x1))
+        print(f"{black / total:.4f} of {total} pixels black")
+        sys.exit(0 if black / total <= float(args[4]) else 1)
+    sys.exit(f"unknown command {cmd}")
+
+
+main()
