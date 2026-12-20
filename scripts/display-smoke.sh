@@ -339,7 +339,7 @@ stretched() {
 # odd WHAT NAME MODE [INSET]: an odd width: the desktop is a pixel narrower (an even width,
 # as MS-RDPEDISP wants) and the picture is stretched by that pixel. Reported as a SKIP
 # naming the issue, while the layout, the size and the place hold; fixed, a PASS.
-ODD_ISSUE="issue to file: An odd-width window or tab shows the remote desktop stretched by one pixel"
+ODD_ISSUE="issue #28: an odd-width window or tab shows the remote desktop stretched by one pixel"
 odd() {
     local rc t0
     WIN_T0=

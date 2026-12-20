@@ -105,7 +105,7 @@ for tool in swaymsg python3 openssl gcc stdbuf wl-copy wl-paste setpriv; do
     command -v "$tool" > /dev/null || { echo "$tool is missing"; exit 2; }
 done
 
-# FUSE mounts in the run's folder (a session killed outright leaves its own).
+# FUSE mounts in the run's folder (a session killed outright leaves its own: issue #23).
 unmount_ours() {
     local m
     for m in $(awk -v w="$W/" 'index($2, w) == 1 { print $2 }' /proc/mounts); do
@@ -354,9 +354,9 @@ printf 'alpha.txt\t70000\t%s\nbeta é.bin\t1500000\t%s\n' "$(sha "$W/data/alpha.
 
 # check_remote_files URIS HOW [fuse]: the pasted list names the two remote files, whole,
 # and is a clean uri-list. Through FUSE (fuse), the known fault (spaces and non-ASCII not
-# encoded, a NUL at the end) is a SKIP with the issue to file; anything else not clean, or
+# encoded, a NUL at the end) is a SKIP with issue #29; anything else not clean, or
 # any of it in the copy without FUSE, is a FAIL.
-FUSE_ISSUE="Files pasted through the FUSE mount list as text/uri-list with spaces and accents unencoded and a NUL at the end"
+FUSE_ISSUE="issue #29: files pasted through the FUSE mount list unencoded, with a NUL at the end"
 KNOWN_NOTE="^note: (a NUL in the list|not encoded \((space|non-ASCII|space, non-ASCII)\): .*)$"
 check_remote_files() {
     local uris=$1 how=$2 mode=${3:-}
@@ -375,7 +375,7 @@ check_remote_files() {
     if [ -z "$notes" ]; then
         pass "F6: $how: the list is a clean text/uri-list (encoded, no NUL)"
     elif [ "$mode" = fuse ] && ! grep "^note: " "$uris.got" | grep -qvE "$KNOWN_NOTE"; then
-        skip "F6: $how: the list isn't a clean text/uri-list ($notes): issue to file: $FUSE_ISSUE"
+        skip "F6: $how: the list isn't a clean text/uri-list ($notes): $FUSE_ISSUE"
     else
         fail "F6: $how: the list isn't a clean text/uri-list ($notes)"
     fi

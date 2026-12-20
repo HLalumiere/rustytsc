@@ -20,7 +20,7 @@
 #        reopens it; the server's Close reaches the client's rdpsnd ("Closing device",
 #        its debug line); a stop and a restart once the buffer ran dry keep the player,
 #        play again, and should count no underrun (they count one: rdpsnd never passes
-#        the Close on to our backend, a SKIP naming the issue to file); the server's time
+#        the Close on to our backend, a SKIP naming issue #26); the server's time
 #        played matches the clock. With PipeWire: the tone heard steady at the sink,
 #        silence heard as none;
 #   G3   --audio-latency=400: "buffer up to 400 ms", the overlay's buffer at 400 ms first
@@ -563,7 +563,7 @@ case_G1() {
             # FreeRDP's client doesn't pass the server's Close on to the device (its
             # rdpsnd_recv_close_pdu only logs, as checked above): our backend never hears
             # the stream ended.
-            skip "G1: the stop and the quick restart counted as one underrun (issue to file: The server's Close never reaches our audio backend: a sound's end counts as an underrun)"
+            skip "G1: the stop and the quick restart counted as one underrun (issue #26: the server's Close never reaches our audio backend)"
         else
             fail "G1: the stop and the restart: ${over_n:-no} underrun(s) in the overlay, ${own_n:-0} in the player's lines ($(sed -n "${line%% *}p" "$LOG" 2> /dev/null))"
         fi
