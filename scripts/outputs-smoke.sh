@@ -242,6 +242,12 @@ print(f"{count} px from {x0} to {x1}, from {y0} down; expected {want[0]} to {wan
 sys.exit(0 if abs(x0 - want[0]) <= 1 and abs(y0 - want[1]) <= 1 and abs(x1 - want[2]) <= 1 else 1)
 PY
 }
+# no_icon NAME X Y: none of the icon's pixels where icon NAME X Y would look for them.
+no_icon() {
+    local f
+    f=$($PIX "$W/$1.ppm" icon $(( $2 - 60 )) $(( $3 - 60 )) $(( $2 + 100 )) $(( $3 + 140 )))
+    [ "$f" = 0 ] && echo "no icon near $2,$3" || { echo "icon pixels near $2,$3: $f"; return 1; }
+}
 # out_x NAME: the output's left edge in the layout.
 out_x() { swaymsg -t get_outputs -r | python3 -c 'import json, sys; print(next(o["rect"]["x"] for o in json.load(sys.stdin) if o["name"] == sys.argv[1]))' "$1"; }
 
@@ -418,12 +424,18 @@ PY
             keys "$con" 12 109
             wait_wins 1 "\|127\.0\.0\.1 - Remote Desktop Connection \(monitor 2 of 2\)\|" 5 "$APP_ID" && pass "C5: Ctrl+Alt+PgDn shows monitor 2 (the title says so)" \
                 || fail "C5: after Ctrl+Alt+PgDn the title is '$(field "$(wins_out "$APP_ID")" 2)'"
+            # Monitor 2 in the window: the pointer hasn't moved since, so the server's icon
+            # is still on monitor 1, where it was drawn in the window a moment ago: gone
+            # from there now. And the window isn't black.
+            read -r ix iy _ <<< "$(icon_in_window $(( ww / 2 )) $(( wh / 2 )))"
+            check_shot "C5: monitor 2 drawn in the window (the icon, still on monitor 1, has left it)" "c5-m2a $out 1" no_icon c5-m2a "$ix" "$iy"
+            check "C5: and the window isn't black" $PIX "$W/c5-m2a.ppm" black $(( wx - ox )) "$wy" $(( wx - ox + ww )) $(( wy + wh )) 0.005
             sleep 1
             hover $(( wx + ww / 2 + 1 )) $(( wy + wh / 2 ))
             want_x=$(( 1600 + (ww / 2 + 1) * 1600 / ww ))
             wait_server "mouse event (flags:0x0800 pos:$want_x,$want_y)" "$m" && pass "C5: the window's middle is now monitor 2's ($want_x,$want_y)" \
                 || fail "C5: no 'pos:$want_x,$want_y' ($(since "$W/server.log" "$m" | grep -a 'mouse event' | tail -1))"
-            check_shot "C5: monitor 2 drawn in the window, the icon at the pointer" "c5-m2 $out 1" icon c5-m2 $(icon_in_window $(( ww / 2 + 1 )) $(( wh / 2 )))
+            check_shot "C5: on monitor 2, the icon at the pointer" "c5-m2 $out 1" icon c5-m2 $(icon_in_window $(( ww / 2 + 1 )) $(( wh / 2 )))
             keys "$con" 12 104
             wait_wins 1 "\|127\.0\.0\.1 - Remote Desktop Connection \(monitor 1 of 2\)\|" 5 "$APP_ID" && pass "C5: Ctrl+Alt+PgUp goes back to monitor 1" \
                 || fail "C5: after Ctrl+Alt+PgUp the title is '$(field "$(wins_out "$APP_ID")" 2)'"
