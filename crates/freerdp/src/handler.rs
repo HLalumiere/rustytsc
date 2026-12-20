@@ -340,8 +340,8 @@ pub trait Handler: Send + 'static {
     }
 
     /// Show an RD Gateway message. Return `true` to continue. When `consent_mandatory`
-    /// is set, `true` means the user accepted the terms. The default accepts only
-    /// messages that need no consent.
+    /// is set, `true` means the user accepted the terms. `false` ends the session (no
+    /// auto-reconnect). The default accepts only messages that need no consent.
     fn gateway_message(&mut self, msg: &GatewayMessage) -> bool {
         !msg.consent_mandatory
     }

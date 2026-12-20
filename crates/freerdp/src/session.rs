@@ -1088,8 +1088,20 @@ unsafe extern "C" fn present_gateway_message(
             display_mandatory: display_mandatory != 0,
             consent_mandatory: consent_mandatory != 0,
         };
-        state_of(instance).handler().gateway_message(&msg) as sys::BOOL
+        let st = state_of(instance);
+        gateway_answer(&mut **st.handler(), &st.disconnect_requested, &msg) as sys::BOOL
     })
+}
+
+/// The handler's answer to a gateway message. A refusal ends the session: the gateway
+/// sends its terms again with every tunnel, so auto-reconnect would ask again before each
+/// attempt.
+fn gateway_answer(handler: &mut dyn Handler, stop: &AtomicBool, msg: &GatewayMessage) -> bool {
+    let ok = handler.gateway_message(msg);
+    if !ok {
+        stop.store(true, Ordering::SeqCst);
+    }
+    ok
 }
 
 /// Pick a smart card certificate (session thread). Writes `*choice` and returns 1, or
@@ -1343,6 +1355,22 @@ mod tests {
             "{reason:?}"
         );
         h.join();
+    }
+
+    #[test]
+    fn refused_gateway_terms_end_the_session() {
+        struct Answer(bool);
+        impl Handler for Answer {
+            fn gateway_message(&mut self, _: &GatewayMessage) -> bool {
+                self.0
+            }
+        }
+        let msg = GatewayMessage { is_consent: true, text: "Terms".into(), display_mandatory: true, consent_mandatory: true };
+        let stop = AtomicBool::new(false);
+        assert!(gateway_answer(&mut Answer(true), &stop, &msg));
+        assert!(!stop.load(Ordering::SeqCst));
+        assert!(!gateway_answer(&mut Answer(false), &stop, &msg));
+        assert!(stop.load(Ordering::SeqCst), "a refusal must stop auto-reconnect");
     }
 
     #[test]
