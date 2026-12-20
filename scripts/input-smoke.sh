@@ -575,7 +575,7 @@ bar_at() {
     fi
 }
 case_B5() {
-    local m l t0 t1 n
+    local m l t
     smoke_rdp "$W/b5.rdp" "screen mode id:i:2" "displayconnectionbar:i:1" "pinconnectionbar:i:0" "keyboardhook:i:2"
     start_session b5 "$W/b5.rdp" --debug=window,stats || return
     m=$SERVER_MARK
@@ -583,15 +583,33 @@ case_B5() {
     hover 1200 800
     bar_hidden 0 "at the start" || { end_session 0; return; }
 
-    # It hides about 1.5 s after it showed.
+    # It hides about 1.5 s after it showed: the time between the two lines' arrival in the
+    # log, watched from before the pointer moves (so the pointer's own time counts on
+    # neither side).
     l=$(mark "$LOG")
+    python3 - "$LOG" "$l" <<'PY' > "$W/b5-hide" & t=$!
+import sys, time
+path, mark = sys.argv[1], int(sys.argv[2])
+t0 = t1 = None
+end = time.monotonic() + 8
+while time.monotonic() < end and t1 is None:
+    lines = open(path, "rb").read().splitlines()[mark:]
+    now = time.monotonic()
+    down = next((i for i, x in enumerate(lines) if b"window: bar slides down" in x), None)
+    if down is not None and t0 is None:
+        t0 = now
+    if down is not None and any(b"window: bar slides up" in x for x in lines[down + 1:]):
+        t1 = now
+    time.sleep(0.02)
+if t0 is None or t1 is None:
+    print("no 'slides down'" if t0 is None else "no 'slides up' within 8 s"); sys.exit(1)
+d = t1 - t0
+print("%.2f s" % d)
+sys.exit(0 if 1.2 <= d <= 2.5 else 1)
+PY
+    sleep 0.2
     pointer @300,40 s100 @300,0
-    for _ in $(seq 30); do since "$LOG" "$l" | grep -aqF "window: bar slides down" && break; sleep 0.1; done
-    t0=$(date +%s.%N)
-    for _ in $(seq 40); do since "$LOG" "$l" | grep -aqF "window: bar slides up" && break; sleep 0.1; done
-    t1=$(date +%s.%N)
-    python3 -c "import sys; d = $t1 - $t0; print('%.1f s' % d); sys.exit(0 if 1.2 <= d <= 2.5 else 1)" > "$W/b5-hide" \
-        && pass "B5: the top edge brings the bar, which hides again after about 1.5 s ($(cat "$W/b5-hide"))" \
+    wait "$t" && pass "B5: the top edge brings the bar, which hides again after about 1.5 s ($(cat "$W/b5-hide"))" \
         || fail "B5: the bar hid after $(cat "$W/b5-hide"), not about 1.5 s"
     sleep 0.7
 
@@ -625,15 +643,28 @@ PY
     hover 1200 800
     bar_hidden "$l" "after unpinning" && pass "B5: unpinned, it hides again"
 
-    # Statistics: the button opens them, again closes them.
+    # Statistics: the button opens them, again closes them. With --debug=stats an overlay
+    # logs its figures as it opens, then only every 5 s: so the close shows as a third
+    # click opening them anew at once (had the second not closed them, the third would,
+    # and nothing would come before the next 5 s). A fourth closes them.
     reveal 300 "for Statistics" || true
     l=$(mark "$LOG")
     timeout 20 "$W/vp" "$SWAY_W" "$SWAY_H" 564 17 272 1
     if wait_log "stats: Renderer" 3 "$l"; then
+        t=$(date +%s.%N)
+        pass "B5: the Statistics button opens the statistics"
         timeout 20 "$W/vp" "$SWAY_W" "$SWAY_H" 564 17 272 1
-        sleep 1.5; n=$(grep -ac "^stats: Renderer" "$LOG"); sleep 2.5
-        [ "$(grep -ac "^stats: Renderer" "$LOG")" = "$n" ] && pass "B5: the Statistics button opens the statistics, and closes them" \
-            || fail "B5: the statistics go on after the second click"
+        l=$(mark "$LOG")
+        timeout 20 "$W/vp" "$SWAY_W" "$SWAY_H" 564 17 272 1
+        if ! wait_log "stats: Renderer" 2 "$l"; then
+            fail "B5: the second click didn't close the statistics (the third opened nothing)"
+        else
+            # Before the open overlay's next figures were due (5 s on), or it tells nothing.
+            t=$(python3 -c "print('%.1f' % ($(date +%s.%N) - $t))")
+            python3 -c "import sys; sys.exit(0 if $t < 4.5 else 1)" && pass "B5: and closes them (a click after opens them anew, $t s after the first)" \
+                || fail "B5: the statistics' close: the third click's figures came $t s after the first, too late to tell from the open overlay's"
+        fi
+        timeout 20 "$W/vp" "$SWAY_W" "$SWAY_H" 564 17 272 1
     else
         fail "B5: the Statistics button opened nothing"
     fi
