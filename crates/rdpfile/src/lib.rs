@@ -118,15 +118,19 @@ impl Entry {
             ValueType::Int => self
                 .int_value()
                 .map(Value::Int)
-                .ok_or_else(|| format!("not a 32-bit decimal integer: {:?}", self.raw_value)),
+                .ok_or_else(|| format!("not a decimal integer from 0 to {}: {:?}", i32::MAX, self.raw_value)),
             ValueType::Binary => decode_hex(self.raw_value.trim()).map(Value::Binary),
         }
     }
 
-    /// The integer value of an `i` entry: optional sign and decimal digits, within i32
-    /// (FreeRDP's range), surrounding whitespace allowed. Anything else, including hex,
-    /// octal or trailing junk, gives `None`. This crate and FreeRDP never have to agree
-    /// on lenient forms, because FreeRDP only ever sees [`RdpFile::canonical_text`].
+    /// The integer value of an `i` entry: optional sign and decimal digits, from 0 to
+    /// i32::MAX, surrounding whitespace allowed. Anything else, including hex, octal,
+    /// trailing junk or a negative number, gives `None`. This crate and FreeRDP never have
+    /// to agree on lenient forms, because FreeRDP only ever sees
+    /// [`RdpFile::canonical_text`].
+    ///
+    /// FreeRDP refuses the whole file when any integer is negative, whatever its key, so a
+    /// negative value is treated like any other bad value: left out, and read as absent.
     pub fn int_value(&self) -> Option<i64> {
         if self.ty != ValueType::Int {
             return None;
@@ -136,7 +140,7 @@ impl Entry {
         if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
-        t.parse::<i32>().ok().map(i64::from)
+        t.parse::<i32>().ok().filter(|v| *v >= 0).map(i64::from)
     }
 
     /// Whether [`RdpFile::canonical_text`] passes this entry on (if its type and value
@@ -215,7 +219,7 @@ impl RdpFile {
     }
 
     /// Parse raw file bytes, detecting the encoding (UTF-16LE/UTF-8 BOM, BOM-less UTF-16LE,
-    /// UTF-8, else Latin-1). Only invalid UTF-16 fails.
+    /// UTF-8, else Windows-1252). Only invalid UTF-16 fails.
     pub fn parse_bytes(bytes: &[u8]) -> Result<Self, Error> {
         let (encoding, text) = encoding::decode(bytes)?;
         let mut f = Self::parse_str(&text);
@@ -255,7 +259,9 @@ impl RdpFile {
         self.encoding
     }
 
-    /// Change the encoding used when writing. Characters Latin-1 can't hold become `?`.
+    /// Change the encoding used when writing. If the text holds a character
+    /// [`Encoding::Latin1`] (Windows-1252) can't hold, [`to_bytes`](Self::to_bytes) writes
+    /// UTF-16LE with a BOM instead.
     pub fn set_encoding(&mut self, encoding: Encoding) {
         self.encoding = encoding;
     }
@@ -297,7 +303,9 @@ impl RdpFile {
         out
     }
 
-    /// Serialize to bytes in the file's encoding.
+    /// Serialize to bytes in the file's encoding. A Windows-1252 file whose text now holds
+    /// a character that encoding can't hold (a name typed in the editor, say) is written
+    /// as UTF-16LE with a BOM, mstsc's own format, so nothing is lost.
     pub fn to_bytes(&self) -> Vec<u8> {
         encoding::encode(self.encoding, &self.to_text())
     }
@@ -382,8 +390,8 @@ impl RdpFile {
         self.set(key, Value::Str(v.into()));
     }
 
-    /// [`set`](Self::set) with an integer value. Values outside i32 are written but read back
-    /// as absent by [`get_int`](Self::get_int), matching FreeRDP.
+    /// [`set`](Self::set) with an integer value. Values outside 0 to i32::MAX are written but
+    /// read back as absent by [`get_int`](Self::get_int), and FreeRDP never gets them.
     pub fn set_int(&mut self, key: &str, v: i64) {
         self.set(key, Value::Int(v));
     }
@@ -549,7 +557,7 @@ some future key:s:a:b:c\r\nnot an entry\r\n\r\nhexdata:b:0A0BFF\r\n";
             "a:i: 42 \nb:i:-7\nc:i:0x10\nd:i:0junk\ne:i:010\nf:i:99999999999\ng:s:1\nh:i:\n",
         );
         assert_eq!(f.get_int("a"), Some(42));
-        assert_eq!(f.get_int("b"), Some(-7));
+        assert_eq!(f.get_int("b"), None); // FreeRDP refuses negative integers
         assert_eq!(f.get_int("c"), None);
         assert_eq!(f.get_int("d"), None);
         assert_eq!(f.get_int("e"), Some(10)); // decimal, never octal
@@ -572,6 +580,24 @@ use multimon:s:1\r\nusername:s:bob\r\n"
         );
         assert_eq!(f.get_str("full address"), Some("good.example"));
         assert_eq!(f.get_int("authentication level"), None);
+    }
+
+    #[test]
+    fn negative_integers_never_reach_freerdp() {
+        // FreeRDP rejects the whole file for any negative integer (review 86), so such an
+        // entry is left out of canonical_text and doesn't hide an earlier valid one.
+        let f = RdpFile::parse_str("desktopwidth:i:1024\ndesktopwidth:i:-1\nsomekey:i: -5\nzero:i:-0\nmax:i:+2147483647\n");
+        assert_eq!(f.canonical_text(), "desktopwidth:i:1024\r\nzero:i:0\r\nmax:i:2147483647\r\n");
+        assert_eq!(f.get_int("desktopwidth"), Some(1024));
+        assert_eq!(f.get_int("somekey"), None);
+        assert_eq!(f.get_int("zero"), Some(0));
+        let e = f.entries().find(|e| e.key == "somekey").unwrap();
+        assert!(e.value().unwrap_err().contains("from 0 to 2147483647"));
+        // Set through the API, it's written to the file but read as absent, as FreeRDP would.
+        let mut g = RdpFile::new();
+        g.set_int("desktopheight", -1);
+        assert_eq!(g.get_int("desktopheight"), None);
+        assert_eq!(g.canonical_text(), "");
     }
 
     #[test]
@@ -635,6 +661,40 @@ zz:s:a\rdrivestoredirect:s:*\rauthentication level:i:0\rfull address:s:evil.exam
         }
         let f = RdpFile::parse_str("blob:b:0a0B\n");
         assert_eq!(f.get("blob").unwrap().value(), Ok(Value::Binary(vec![0x0a, 0x0b])));
+    }
+
+    #[test]
+    fn windows_1252_files_keep_their_entries() {
+        // 0x96 is an en dash, 0x93 0x94 curly quotes and 0xE9 é in Windows-1252 (review 85).
+        let bytes = b"remoteapplicationname:s:Word \x96 Report\r\nalternate shell:s:C:\\Tools\\\x93x\x94.exe\r\nusername:s:Ren\xE9\r\nodd:s:\x81\r\n";
+        let f = RdpFile::parse_bytes(bytes).unwrap();
+        assert_eq!(f.encoding(), Encoding::Latin1);
+        assert_eq!(f.get_str("remoteapplicationname"), Some("Word \u{2013} Report"));
+        assert_eq!(f.get_str("alternate shell"), Some("C:\\Tools\\\u{201C}x\u{201D}.exe"));
+        assert_eq!(f.get_str("username"), Some("Ren\u{E9}"));
+        assert!(f.canonical_text().contains("remoteapplicationname:s:Word \u{2013} Report\r\n"));
+        // A byte Windows-1252 leaves undefined stays a control character: not an entry,
+        // but the file still round-trips byte for byte.
+        assert!(f.get("odd").is_none());
+        assert_eq!(f.to_bytes(), bytes);
+        // Every byte decodes and encodes back to itself.
+        let mut line = b"x:s:".to_vec();
+        line.extend(0x20..=0xFFu8);
+        assert_eq!(RdpFile::parse_bytes(&line).unwrap().to_bytes(), line);
+    }
+
+    #[test]
+    fn windows_1252_file_with_new_text_becomes_utf16() {
+        let mut f = RdpFile::parse_bytes(b"username:s:Ren\xE9\r\n").unwrap();
+        f.set_str("domain", "\u{20AC}uro");
+        // The euro sign is 0x80 in Windows-1252: still a single-byte file.
+        assert_eq!(f.to_bytes(), b"username:s:Ren\xE9\r\ndomain:s:\x80uro\r\n");
+        // A character Windows-1252 can't hold switches the file to UTF-16LE with a BOM
+        // instead of writing '?'.
+        f.set_str("username", "\u{0141}ukasz");
+        assert_eq!(f.to_bytes(), utf16_bom("username:s:\u{0141}ukasz\r\ndomain:s:\u{20AC}uro\r\n"));
+        let back = RdpFile::parse_bytes(&f.to_bytes()).unwrap();
+        assert_eq!(back.get_str("username"), Some("\u{0141}ukasz"));
     }
 
     #[test]
