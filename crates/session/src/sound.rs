@@ -48,9 +48,13 @@ impl Output {
             eprintln!("audio: the output stopped; reopening it");
         }
         let Some(cfg) = self.cfg else { return };
-        if !due(self.tried, Instant::now()) {
-            return;
+        if due(self.tried, Instant::now()) {
+            self.try_start(cfg);
         }
+    }
+
+    /// [`Self::start`], saying once that it fails.
+    fn try_start(&mut self, cfg: Config) {
         if let Err(e) = self.start(cfg) {
             if !self.failing {
                 eprintln!("audio: {e}; trying again every {} s", RETRY.as_secs());
@@ -84,22 +88,38 @@ fn next(player: Option<(bool, bool)>, due: bool) -> Next {
     }
 }
 
+/// What [`Output::open`] does.
+#[derive(Debug, PartialEq, Eq)]
+enum OnOpen {
+    Keep,
+    /// The player plays another format: open the new one now.
+    Start,
+    /// No player, or it stopped for good: [`Output::reopen`], which paces itself.
+    Reopen,
+}
+
+/// [`OnOpen`] for a player that is `(same_format, alive)`, if any.
+fn on_open(player: Option<(bool, bool)>) -> OnOpen {
+    match player {
+        Some((true, true)) => OnOpen::Keep,
+        Some((false, true)) => OnOpen::Start,
+        None | Some((_, false)) => OnOpen::Reopen,
+    }
+}
+
 impl freerdp::AudioOutput for Output {
     /// Keeps the open player when the format is the same (the server reopens often) and
-    /// it still plays.
+    /// it still plays. Says yes even when no output opens, so that rdpsnd stays open and
+    /// [`Self::play`] tries again now and then, rather than at every sound.
     fn open(&mut self, rate: u32, channels: u16) -> bool {
         let cfg = Config { rate, channels, target_ms: self.target_ms };
-        if self.player.as_ref().is_some_and(|p| p.config() == cfg && p.is_alive()) {
-            return true;
-        }
         self.cfg = Some(cfg);
-        match self.start(cfg) {
-            Ok(()) => true,
-            Err(e) => {
-                eprintln!("audio: {e}");
-                false
-            }
+        match on_open(self.player.as_ref().map(|p| (p.config() == cfg, p.is_alive()))) {
+            OnOpen::Keep => {}
+            OnOpen::Start => self.try_start(cfg),
+            OnOpen::Reopen => self.reopen(),
         }
+        true
     }
 
     fn play(&mut self, samples: &[i16]) -> u32 {
@@ -145,6 +165,15 @@ mod tests {
         assert!(due(Some(now), now + RETRY));
         // A clock that seems to go back doesn't retry at once.
         assert!(!due(Some(now + RETRY), now));
+    }
+
+    #[test]
+    fn opening_again_keeps_a_live_player_and_paces_a_dead_one() {
+        assert_eq!(on_open(Some((true, true))), OnOpen::Keep);
+        assert_eq!(on_open(Some((false, true))), OnOpen::Start);
+        assert_eq!(on_open(Some((true, false))), OnOpen::Reopen);
+        assert_eq!(on_open(Some((false, false))), OnOpen::Reopen);
+        assert_eq!(on_open(None), OnOpen::Reopen);
     }
 
     #[test]
