@@ -390,8 +390,56 @@ unsafe extern "C" fn on_open(gfx: *mut sys::RdpgfxClientContext, caps: *mut sys:
         let mut a = state(ctx).gfx_acks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         a.channel = Channel(gfx);
         a.acked = 0;
+        drop(a);
+        wrap_close(gfx);
         OK
     })
+}
+
+/// A channel callback's OnClose.
+type CloseFn = unsafe extern "C" fn(*mut sys::IWTSVirtualChannelCallback) -> u32;
+
+/// The OnClose [`on_close`] stands in front of (FreeRDP's generic one, which ends in
+/// rdpgfx's; the same for every channel).
+static CLOSE: Mutex<Option<CloseFn>> = Mutex::new(None);
+
+/// Put [`on_close`] in front of the open channel's OnClose. rdpgfx frees the channel
+/// callback there, which [`ack`] writes through, and only reports the channel
+/// disconnected afterwards (on the channel thread, while acks come from the session's).
+unsafe fn wrap_close(gfx: *mut sys::RdpgfxClientContext) {
+    let plugin = (*gfx).handle as *mut sys::GENERIC_DYNVC_PLUGIN;
+    if plugin.is_null() || (*plugin).listener_callback.is_null() {
+        return;
+    }
+    let callback = (*(*plugin).listener_callback).channel_callback;
+    if callback.is_null() {
+        return;
+    }
+    let iface = &mut (*callback).iface;
+    if let Some(close) = iface.OnClose.filter(|&f| f as usize != on_close as CloseFn as usize) {
+        *CLOSE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(close);
+        iface.OnClose = Some(on_close);
+    }
+}
+
+/// The channel is closing: forget it for [`ack`] (an ack in flight finishes first, and
+/// none starts after), then close it as before.
+unsafe extern "C" fn on_close(callback: *mut sys::IWTSVirtualChannelCallback) -> u32 {
+    guard((), || {
+        let plugin = (*(callback as *mut sys::GENERIC_CHANNEL_CALLBACK)).plugin;
+        if plugin.is_null() {
+            return;
+        }
+        let gfx = (*plugin).pInterface as *mut sys::RdpgfxClientContext;
+        if let Some(ctx) = (!gfx.is_null()).then(|| context(gfx)).flatten() {
+            let mut a = state(ctx).gfx_acks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if a.channel.0 == gfx {
+                a.channel = Channel::default();
+            }
+        }
+    });
+    let close = *CLOSE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    close.map_or(OK, |f| f(callback))
 }
 
 /// Acknowledge frame `frame_id` (session thread). Nothing if the channel is gone.
@@ -411,8 +459,7 @@ pub(crate) fn ack(acks: &Mutex<Acks>, frame_id: u32) {
     }
 }
 
-/// The channel closed: forget it (under the Acks lock first, so no acknowledgement is
-/// in flight on a closing channel).
+/// The channel closed: forget it ([`on_close`] already has, before rdpgfx freed it).
 pub(crate) fn disconnected(pipeline: &Mutex<Pipeline>, acks: &Mutex<Acks>) {
     acks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).channel = Channel::default();
     let mut p = pipeline.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1091,6 +1138,35 @@ mod tests {
         let many = vec![r(2, 3, 10, 10); 1000];
         assert_eq!(coalesce(many, 16, 16), vec![r(2, 3, 10, 10)]);
         assert_eq!(coalesce(vec![r(0, 0, 16, 16), r(4, 4, 8, 12)], 16, 16), vec![r(0, 0, 16, 16)]);
+    }
+
+    /// The channel's close goes through ours once however often it opens, and on to the
+    /// one it had.
+    #[test]
+    fn channel_close_is_wrapped_once() {
+        static CLOSED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        unsafe extern "C" fn generic(_: *mut sys::IWTSVirtualChannelCallback) -> u32 {
+            CLOSED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            7
+        }
+        let mut gfx = sys::RdpgfxClientContext::default();
+        let mut plugin = sys::GENERIC_DYNVC_PLUGIN::default();
+        let mut listener = sys::GENERIC_LISTENER_CALLBACK::default();
+        let mut callback = sys::GENERIC_CHANNEL_CALLBACK::default();
+        callback.iface.OnClose = Some(generic);
+        callback.plugin = &mut plugin.iface;
+        listener.channel_callback = &mut callback;
+        plugin.listener_callback = &mut listener;
+        plugin.iface.pInterface = (&mut gfx as *mut sys::RdpgfxClientContext).cast();
+        gfx.handle = (&mut plugin as *mut sys::GENERIC_DYNVC_PLUGIN).cast();
+        unsafe {
+            wrap_close(&mut gfx);
+            wrap_close(&mut gfx);
+            let close = callback.iface.OnClose.unwrap();
+            assert_eq!(close as usize, on_close as CloseFn as usize);
+            assert_eq!(close(&mut callback.iface), 7);
+        }
+        assert_eq!(CLOSED.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]
