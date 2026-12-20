@@ -8,7 +8,10 @@
 //! * Remote copy: we become the selection owner, offering the MIME types of what the
 //!   server has. A local paste fetches that kind from the server once and serves it from
 //!   a cache until the remote clipboard changes again; one request is in flight at a
-//!   time (responses don't name their format), others wait their turn.
+//!   time (responses don't name their format), others wait their turn. A request the
+//!   server doesn't answer in time fails its pastes, and a channel that starts again
+//!   (a reconnection) starts with nothing remote: what was asked on the old one is
+//!   dropped, and so is our selection.
 //!
 //! Our own selection carries [`owner_mime`] so its echo isn't mistaken for a local copy;
 //! another session's (marked with its own) is offered like any local copy.
@@ -88,6 +91,11 @@ pub struct Clip {
     cache: HashMap<Kind, Option<Vec<u8>>>,
     /// The kind of the data request in flight to the server.
     fetching: Option<Kind>,
+    /// Counts our data requests and the remote clipboard's changes: a conversion that
+    /// finishes for an older one is dropped.
+    request: u64,
+    /// Gives up on the request in flight after [`FETCH_TIMEOUT`], until its data comes.
+    fetch_timer: Option<RegistrationToken>,
     /// Local pastes waiting for the server's data.
     waiting: Vec<(Kind, String, Target)>,
     /// The local selection and the MIME type to read each kind it holds as.
@@ -100,6 +108,8 @@ pub struct Clip {
     offered: bool,
     /// A helper thread is reading the local selection for the server.
     reading: bool,
+    /// Counts the channel's starts: a read for an older one isn't sent on.
+    channel: u64,
     /// Server data requests that came in during that read, in order (`None`: answer
     /// with a failure, past [`MAX_QUEUED_REQUESTS`]). CLIPRDR replies carry no request
     /// id, so each must be answered in turn, never ahead of an earlier one.
@@ -122,18 +132,26 @@ impl App {
         match ev {
             ClipEvent::Ready => {
                 self.clip.ready = true;
+                // A new channel (a reconnection): what the old one asked of either side
+                // won't be answered there, and the server's clipboard was emptied (we
+                // sent it an empty list), so ours lets go of the old remote copy.
+                self.clip.channel += 1;
+                self.clip.reading = false;
                 self.clip.queued.clear();
-                // A read of the app's clipboard for the old channel: none to answer.
-                if self.end_app_read().is_some() {
-                    self.clip.reading = false;
-                }
+                self.end_app_read();
+                self.clip.offered = false;
+                self.forget_remote();
+                self.drop_remote_selection();
                 self.offer_local();
             }
             ClipEvent::Formats(f) => self.on_remote_formats(&f),
             ClipEvent::Data { format, data } => self.on_remote_data(format, data),
-            ClipEvent::Converted { kind, data } => self.serve_remote(kind, data),
+            ClipEvent::Converted { kind, request, data } => self.serve_remote(kind, request, data),
             ClipEvent::Request(format) => self.on_data_request(format),
-            ClipEvent::LocalData(data) => {
+            ClipEvent::LocalData { channel, data } => {
+                if channel != self.clip.channel {
+                    return; // read for a channel that is gone
+                }
                 self.clip.reading = false;
                 if let Some(s) = &self.session {
                     s.clipboard_respond(data);
@@ -192,11 +210,7 @@ impl App {
     /// handle, else give it up if we held it. Pending local pastes of the old content get
     /// nothing.
     fn on_remote_formats(&mut self, formats: &[ClipFormat]) {
-        self.clip.cache.clear();
-        self.clip.fetching = None;
-        for (_, mime, target) in std::mem::take(&mut self.clip.waiting) {
-            self.answer(target, &mime, None);
-        }
+        self.forget_remote();
         self.clip.offered = false;
         let list: Vec<(u32, Option<&str>)> = formats.iter().map(|f| (f.id, f.name.as_deref())).collect();
         self.clip.remote = clipformat::remote_formats(&list);
@@ -226,12 +240,40 @@ impl App {
         self.clip.source = Some(source);
     }
 
+    /// The remote clipboard's content is gone: forget what was fetched of it (a request
+    /// in flight, or a conversion, is dropped when it ends), and the pastes waiting for
+    /// it get nothing.
+    fn forget_remote(&mut self) {
+        self.clip.request += 1;
+        self.clip.cache.clear();
+        self.clip.fetching = None;
+        self.end_fetch_timer();
+        for (_, mime, target) in std::mem::take(&mut self.clip.waiting) {
+            self.answer(target, &mime, None);
+        }
+    }
+
+    /// The channel started again: let go of our selection (or the app's that stands for
+    /// it), whose data the server no longer has.
+    fn drop_remote_selection(&mut self) {
+        self.clip.remote.clear();
+        if self.clip.app_offer.iter().any(|m| m == owner_mime()) {
+            self.clip.app_offer.clear();
+            self.host_send(ToApp::ClipOffer { mimes: Vec::new() });
+        }
+        if let (Some(_), Some(device)) = (self.clip.source.take(), &self.clip.device) {
+            device.unset_selection(self.last_serial);
+        }
+    }
+
     /// The server's data for the request in flight. Text and HTML convert here; images
     /// (a bitmap to PNG can take a moment) on a helper thread.
     fn on_remote_data(&mut self, format: u32, data: Option<Vec<u8>>) {
         let Some(kind) = self.clip.fetching else { return };
+        self.end_fetch_timer();
+        let request = self.clip.request;
         let Some(remote) = self.clip.remote.iter().copied().find(|r| r.kind() == kind && r.id() == format) else {
-            self.serve_remote(kind, None);
+            self.serve_remote(kind, request, None);
             return;
         };
         let files = self.session.as_ref().map(|s| s.clipboard_files());
@@ -246,21 +288,22 @@ impl App {
                         }),
                         _ => remote.to_local(&d),
                     };
-                    let _ = tx.send(Event::Clip(ClipEvent::Converted { kind, data }));
+                    let _ = tx.send(Event::Clip(ClipEvent::Converted { kind, request, data }));
                 });
             }
-            (_, data, _) => self.serve_remote(kind, data.and_then(|d| remote.to_local(&d))),
+            (_, data, _) => self.serve_remote(kind, request, data.and_then(|d| remote.to_local(&d))),
         }
     }
 
-    /// Remote data of `kind` is ready: cache it, serve the pastes waiting for it, and
-    /// fetch the next kind someone waits for.
-    fn serve_remote(&mut self, kind: Kind, data: Option<Vec<u8>>) {
-        if self.clip.fetching != Some(kind) {
+    /// Remote data of `kind`, fetched by request number `request`, is ready: cache it,
+    /// serve the pastes waiting for it, and fetch the next kind someone waits for.
+    fn serve_remote(&mut self, kind: Kind, request: u64, data: Option<Vec<u8>>) {
+        if self.clip.fetching != Some(kind) || self.clip.request != request {
             return; // the remote clipboard changed meanwhile
         }
         debug(|| format!("remote {kind:?} data: {}", data.as_ref().map_or("failed".to_string(), |d| format!("{} bytes", d.len()))));
         self.clip.fetching = None;
+        self.end_fetch_timer();
         let waiting = std::mem::take(&mut self.clip.waiting);
         for (k, mime, target) in waiting {
             if k != kind {
@@ -285,11 +328,41 @@ impl App {
         };
         if let Some(s) = &self.session {
             if s.clipboard_request(remote.id()) {
+                self.clip.request += 1;
                 self.clip.fetching = Some(kind);
+                let request = self.clip.request;
+                self.clip.fetch_timer = self
+                    .loop_handle
+                    .insert_source(Timer::from_duration(FETCH_TIMEOUT), move |_, _, app: &mut App| {
+                        if app.clip.request == request {
+                            app.clip.fetch_timer = None;
+                            debug(|| "the server didn't give its clipboard in time".to_string());
+                            app.give_up_fetch();
+                        }
+                        TimeoutAction::Drop
+                    })
+                    .ok();
                 return;
             }
         }
         self.fail_waiting(kind);
+    }
+
+    /// The request in flight wasn't answered: its pastes get nothing (and nothing is
+    /// cached, so the next paste asks again).
+    fn give_up_fetch(&mut self) {
+        self.end_fetch_timer();
+        let Some(kind) = self.clip.fetching.take() else { return };
+        self.clip.request += 1;
+        self.fail_waiting(kind);
+        self.fetch_next();
+    }
+
+    /// Stop the timer on the request in flight, if any.
+    fn end_fetch_timer(&mut self) {
+        if let Some(t) = self.clip.fetch_timer.take() {
+            self.loop_handle.remove(t);
+        }
     }
 
     /// The pastes waiting for `kind` get nothing.
@@ -371,15 +444,16 @@ impl App {
     /// (images take a moment) and answer the server as for a Wayland read.
     fn finish_app_read(&mut self, ok: bool) {
         let Some(r) = self.end_app_read() else { return };
+        let channel = self.clip.channel;
         let Some(tx) = self.tx.clone().filter(|_| ok) else {
-            return self.clip_event(ClipEvent::LocalData(None));
+            return self.clip_event(ClipEvent::LocalData { channel, data: None });
         };
         std::thread::spawn(move || {
             let mut data = (r.convert)(&r.data);
             if let Some(f) = &r.files {
                 data = data.and_then(|uris| f.files_for_server(&uris));
             }
-            let _ = tx.send(Event::Clip(ClipEvent::LocalData(data)));
+            let _ = tx.send(Event::Clip(ClipEvent::LocalData { channel, data }));
         });
     }
 
@@ -440,13 +514,14 @@ impl App {
             return;
         };
         self.clip.reading = true;
+        let channel = self.clip.channel;
         std::thread::spawn(move || {
             let mut data = pipe::read_all(&mut pipe, MAX_DATA, READ_TIMEOUT).ok().and_then(|b| convert(&b));
             // A file list: the server's packed descriptors (FreeRDP then serves the contents).
             if let Some(f) = &files {
                 data = data.and_then(|uris| f.files_for_server(&uris));
             }
-            let _ = tx.send(Event::Clip(ClipEvent::LocalData(data)));
+            let _ = tx.send(Event::Clip(ClipEvent::LocalData { channel, data }));
         });
     }
 }
@@ -469,6 +544,8 @@ fn for_mime(mime: &str, data: &[u8]) -> Vec<u8> {
 
 /// How long the source app gets to hand over the local selection.
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the server gets to answer a data request (large images take a while).
+const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a pasting app gets to take the remote data.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Most paste writes in flight; further pastes get nothing until one finishes.

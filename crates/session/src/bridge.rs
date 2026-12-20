@@ -53,10 +53,12 @@ pub enum ClipEvent {
     Data { format: u32, data: Option<Vec<u8>> },
     /// The server pastes our clipboard in this format.
     Request(u32),
-    /// A helper thread finished reading the local selection for a `Request`.
-    LocalData(Option<Vec<u8>>),
-    /// A helper thread converted remote data of this kind (`None`: it didn't convert).
-    Converted { kind: crate::clipformat::Kind, data: Option<Vec<u8>> },
+    /// A helper thread finished reading the local selection for a `Request` that came
+    /// on the channel's start number `channel`.
+    LocalData { channel: u64, data: Option<Vec<u8>> },
+    /// A helper thread converted remote data of this kind, fetched by request number
+    /// `request` (`None`: it didn't convert).
+    Converted { kind: crate::clipformat::Kind, request: u64, data: Option<Vec<u8>> },
 }
 
 /// State shared by the handler and the Wayland thread.
