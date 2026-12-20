@@ -112,6 +112,7 @@ SECS=480
 RT_LIFETIME=$(( SECS + 60 ))
 [ "$KEEP" = --keep ] && RT_LIFETIME=3600
 rt_start_server --display-grid || { stop; exit 2; }
+SRV_T0=$(date +%s)
 smoke_watchdog "$SECS"
 
 # What draws: one window per output (C6) needs the GPU path.
@@ -736,6 +737,19 @@ if want C6; then
         fail "C6: no second output"
     fi
     smoke_one_output > /dev/null
+fi
+
+# The server waits between events: its CPU time over the run, a small share of its length
+# (a loop that never waits, as with a wake event left set, takes a whole core).
+SRV_PID=$(pgrep -P "${RT_PID:-0}" | head -1)
+if [ -n "$SRV_PID" ] && [ -r "/proc/$SRV_PID/stat" ]; then
+    ticks=$(awk '{ print $14 + $15 }' "/proc/$SRV_PID/stat")
+    secs=$(( $(date +%s) - SRV_T0 ))
+    share=$(( ticks * 100 / ( $(getconf CLK_TCK) * (secs > 0 ? secs : 1) ) ))
+    [ "$share" -le 20 ] && pass "rt-server: $share % of a core over the run's $secs s (it waits between events)" \
+        || fail "rt-server: $share % of a core over the run's $secs s: a loop that doesn't wait?"
+else
+    fail "rt-server: no process to measure (RT_PID ${RT_PID:-none})"
 fi
 
 if [ "$KEEP" = --keep ]; then
