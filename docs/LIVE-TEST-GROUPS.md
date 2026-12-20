@@ -240,6 +240,7 @@ The whole live test in run order: 77 groups, one connection each. Each group lis
 ## 39. `locked-keyring`: saved credentials from a locked keyring
 - On the test server: no remote computer or account needed.
 - Automatic; you unlock the keyring when it asks.
+- Without anyone, in part: scripts/consent-smoke.sh: A29, the prompt typed into on a headless desktop.
 - Lock it just before, in another terminal (WSL also locks it whenever Linux restarts):
 - `busctl --user call org.freedesktop.secrets /org/freedesktop/secrets org.freedesktop.Secret.Service Lock ao 1 /org/freedesktop/secrets/aliases/default`
 
@@ -462,3 +463,10 @@ The whole live test in run order: 77 groups, one connection each. Each group lis
 ## 80. `consent-kdc-proxy`: the same file with a KDC proxy, asked again
 - On the test server: no remote computer or account needed.
 - Automatic; after group 78. The runner answers none, then `n`.
+
+## 81. `export-from-elsewhere`: your own export comes back whole, someone else's is asked about
+- On the test server: no remote computer or account needed.
+- Setup: `rustytsc --manager`, the file (a drive, `work(/tmp)`) imported with the drive allowed.
+- Without anyone, in part: scripts/consent-smoke.sh: U25 from the command line, in the home that exported it and in others.
+- Needs you, in order:
+  1. **U25** Your own export comes back whole; a copy, someone else's, is asked about

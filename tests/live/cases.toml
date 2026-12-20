@@ -1202,6 +1202,9 @@ expect = [
 require_log = ["keyring: not used (/public)", "Username for the remote computer", "signed in to the remote computer"]
 forbid_log = ["with the saved credentials", "keyring: saved", "Remember these credentials"]
 
+# In part unattended: the keyring locked through the Secret Service, the session asking
+# to unlock it, a wrong password refused in its prompt, then the right one typed there and
+# the saved credentials used: scripts/consent-smoke.sh (with gcr-prompter).
 [[case]]
 id = "A29"
 area = "connection"
@@ -2194,3 +2197,29 @@ expect = [
 require_log = ["KDC proxy: https://kdc.invalid/KdcProxy", "Allow which?", "not connecting: the file wasn't accepted"]
 forbid_log = ["consent: not asking", "signed in to the remote computer"]
 exit = "nonzero"
+
+# --- An .rtd from someone else (review finding 7)
+# In part unattended: the export imported from the command line in the home that wrote it
+# (whole: its drive, its accepted certificate) and in others (asked; refused, allowed, or
+# with no certificate stored), and a copy elsewhere asked about: scripts/consent-smoke.sh.
+[[case]]
+id = "U25"
+area = "launcher"
+title = "Your own export comes back whole; a copy, someone else's, is asked about"
+group = "export-from-elsewhere"
+test_server = true
+requires = ["launcher"]
+launcher = true
+before = ["--import={file}", "--allow=drives"]
+args = ["--manager"]
+rdp = { "drivestoredirect" = "s:work(/tmp)" }
+env = { XDG_DATA_HOME = "local/livetest/directory-data" }
+expect = [
+    { see = "The export is written.", do = ["Right-click U25 › Export with a Password…; any password, twice; save ~/U25.rtd."] },
+    { see = "Your own export comes back with no question: U25 (2).", do = ["☰ › Import Files… › ~/U25.rtd (its password); Keep Both."] },
+    { see = "A copy asks \"Allow what these connections ask for?\", naming Drives.", do = ["$ cp ~/U25.rtd ~/U25-copy.rtd", "☰ › Import Files… › ~/U25-copy.rtd (its password)."] },
+    { see = "Cancel Import adds nothing.", do = ["Cancel Import."] },
+    { see = "Don't Allow: U25 (3) comes in without the drive.", do = ["Import ~/U25-copy.rtd again: Don't Allow; Keep Both.", "Compare U25 (2) and U25 (3) in their editors' drives."] },
+    { see = "U25 (3) connects with no drive shared.", do = ["Connect U25 (3); close it.", "Then close the manager; remove ~/U25.rtd and ~/U25-copy.rtd."] },
+]
+require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: connected"]
