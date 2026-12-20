@@ -20,7 +20,8 @@
 #   G6   the microphone, partly: allowed for an untrusted file, its backend loads, and
 #        nothing records until a server asks (the Sample never opens its AUDIO_INPUT
 #        channel: the device opening, sound flowing, the source and closing with the
-#        channel wait for a server of our own);
+#        channel wait for a server of our own). The streams are checked only with the
+#        run's own virtual microphone (headless-env's PipeWire), never a desktop's;
 #   B5   the full-screen connection bar: hides 1.5 s on, shows "user @ host", Pin holds
 #        it, Statistics, back with the window, drags sideways and stays there, Restore.
 # Not covered here (Windows judges them): the characters a layout, AltGr or dead keys
@@ -480,16 +481,32 @@ PY
 # WTSVirtualChannelManagerOpen, before the client has joined it, and never again), so its
 # AUDIO_INPUT never opens: the device opening, sound flowing, the stream being this
 # computer's microphone and closing with the channel wait for a server of our own.
+# Recording is only ever from the run's own virtual microphone (headless-env's smoke-mic,
+# PULSE_SOURCE): where there is none, such as on WSLg, the sound server is the desktop's
+# and its microphone is real, so nothing here records (the stream checks are skipped).
 case_G6() {
     local sess probe
-    if ! pactl info > /dev/null 2>&1; then skip "G6: no sound server (pactl info fails)"; return; fi
     smoke_rdp "$W/g6.rdp" "screen mode id:i:1" "audiocapturemode:i:1"
-    TRUST=--connect-untrusted start_session g6 "$W/g6.rdp" /w:1600 /h:900 --allow=microphone || return
+    export PULSE_SOURCE=smoke-mic
+    TRUST=--connect-untrusted start_session g6 "$W/g6.rdp" /w:1600 /h:900 --allow=microphone
+    local up=$?
+    unset PULSE_SOURCE
+    [ "$up" = 0 ] || return
     has "allowed from this file: [Microphone]" && pass "G6: --allow=microphone lets an untrusted file have it ('allowed from this file: [Microphone]')" \
         || fail "G6: $(grep -a "allowed from this file" "$LOG" || echo "no 'allowed from this file'")"
+    # The pulse backend connects to a sound server as it loads: none, no backend.
+    if ! pactl info > /dev/null 2>&1; then
+        skip "G6: no sound server (pactl info fails, or no pactl): the microphone's backend can't load, nor record"
+        end_session 0; return
+    fi
     has "Loaded pulse backend for audin" && pass "G6: the microphone's backend loads ('Loaded pulse backend for audin')" \
         || fail "G6: no 'Loaded pulse backend for audin' ($(grep -a "audin" "$LOG" | head -3 | tr '\n' ';'))"
-    # A process's recording streams at the sound server: the names of their sources.
+    if ! pactl list short sources 2> /dev/null | grep -q "smoke-mic"; then
+        skip "G6: no private sound server with its virtual microphone (smoke-mic: PipeWire and WirePlumber, see headless-env.sh): the recording streams aren't checked"
+        end_session 0; return
+    fi
+    # A process's recording streams at the sound server: the names of their sources;
+    # status 1 when the sound server can't be asked.
     cat > "$W/streams.py" <<'PY'
 import json, sys
 outs, srcs = json.load(open(sys.argv[1])), {s["index"]: s["name"] for s in json.load(open(sys.argv[2]))}
@@ -499,19 +516,33 @@ PY
         pactl -f json list source-outputs > "$W/so.json" 2> /dev/null && pactl -f json list sources > "$W/src.json" 2> /dev/null \
             && python3 "$W/streams.py" "$W/so.json" "$W/src.json" "$1"
     }
-    # That this sees a stream at all: parec's, recording for a moment.
-    if command -v parec > /dev/null; then
-        parec > /dev/null 2>&1 & probe=$!
-        for _ in $(seq 15); do [ -n "$(streams "$probe")" ] && break; sleep 0.2; done
-        [ -n "$(streams "$probe")" ] && pass "G6: a recording stream is seen with its process (parec's, from $(streams "$probe"))" \
-            || fail "G6: parec's recording stream isn't seen: the check below couldn't fail"
-        kill "$probe" 2> /dev/null; wait "$probe" 2> /dev/null
+    # That this sees a stream at all: parec's, recording smoke-mic for a moment. Without
+    # parec, nothing shows the check below could fail: it isn't made.
+    if ! command -v parec > /dev/null; then
+        skip "G6: no parec to show a recording stream is seen: the session's isn't checked"
+        end_session 0; return
     fi
+    parec -d smoke-mic > /dev/null 2>&1 & probe=$!
+    seen() { local s; s=$(streams "$probe") && [ -n "$s" ]; }
+    if settled 3 seen; then
+        pass "G6: a recording stream is seen with its process (parec's, from $(streams "$probe"))"
+    else
+        fail "G6: parec's recording stream isn't seen ($(streams "$probe" || echo "pactl failed")): the session's check couldn't fail"
+    fi
+    kill "$probe" 2> /dev/null; wait "$probe" 2> /dev/null
     sleep 2
     # The session's own process (start_session's SPID is its timeout's).
     sess=$(smoke_mine "^$BIN/rustytsc-session " | head -1)
-    [ -n "$sess" ] && [ -z "$(streams "$sess")" ] && pass "G6: connected, the session doesn't record until the server asks" \
-        || fail "G6: the session records with nothing asking (${sess:-no session}: $(streams "${sess:-0}"))"
+    local found
+    if [ -z "$sess" ]; then
+        fail "G6: the session's process isn't found"
+    elif ! found=$(streams "$sess"); then
+        fail "G6: the sound server can't be asked for the session's streams (pactl failed)"
+    elif [ -n "$found" ]; then
+        fail "G6: the session records with nothing asking ($sess: $found)"
+    else
+        pass "G6: connected, the session doesn't record until the server asks"
+    fi
     end_session 0
 }
 
