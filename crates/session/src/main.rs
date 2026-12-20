@@ -4,6 +4,22 @@
 //! thread, and shows the desktop in an xdg_toplevel. Exit status: 0 for a normal end
 //! (local close or server logoff), 1 for a connection error, 2 for bad usage or setup.
 
+/// `eprintln!` as one write a line. std's writes a line in pieces (stderr is unbuffered),
+/// so a line could be split by another process writing to the same log: the app and its
+/// sessions share one with `--session-output=inherit`, and the live test runner reads it.
+/// Defined ahead of the modules, it takes the place of std's in all of this crate.
+macro_rules! eprintln {
+    () => {
+        eprintln!("")
+    };
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let mut line = format!($($arg)*);
+        line.push('\n');
+        let _ = std::io::stderr().lock().write_all(line.as_bytes());
+    }};
+}
+
 /// A `--debug=rail` line, timestamped (seconds since start) and written in one go.
 macro_rules! rail_log {
     ($($arg:tt)*) => {

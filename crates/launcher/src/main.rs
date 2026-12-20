@@ -5,6 +5,22 @@
 //! `rustytsc` opens the dialog; `rustytsc file.rdp` and `rustytsc /v:host` connect at
 //! once; `rustytsc /edit file.rdp` opens the file in the dialog (see [`args`]).
 
+/// `eprintln!` as one write a line. std's writes a line in pieces (stderr is unbuffered),
+/// so a line could be split by another process writing to the same log: the app and its
+/// sessions share one with `--session-output=inherit`, and the live test runner reads it.
+/// Defined ahead of the modules, it takes the place of std's in all of this crate.
+macro_rules! eprintln {
+    () => {
+        eprintln!("")
+    };
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let mut line = format!($($arg)*);
+        line.push('\n');
+        let _ = std::io::stderr().lock().write_all(line.as_bytes());
+    }};
+}
+
 mod app;
 mod appearance;
 mod clipboard;

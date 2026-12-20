@@ -9,6 +9,22 @@
 //! Every FreeRDP call happens on the session thread. The handle only queues input and
 //! signals events, which is thread-safe in WinPR.
 
+/// `eprintln!` as one write a line. std's writes a line in pieces (stderr is unbuffered),
+/// so a line could be split by another process writing to the same log: the app and its
+/// sessions share one with `--session-output=inherit`, and the live test runner reads it.
+/// Defined ahead of the modules, it takes the place of std's in all of this crate.
+macro_rules! eprintln {
+    () => {
+        eprintln!("")
+    };
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let mut line = format!($($arg)*);
+        line.push('\n');
+        let _ = std::io::stderr().lock().write_all(line.as_bytes());
+    }};
+}
+
 mod addins;
 mod audio;
 pub mod devices;
