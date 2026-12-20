@@ -351,12 +351,15 @@ pub fn computer(f: &RdpFile) -> Option<String> {
     raw("alternate full address").or_else(|| raw("full address")).map(str::to_string)
 }
 
-/// [`computer`] for a directory entry, from the settings it has or inherits.
+/// [`computer`] for a directory entry, from the settings it has or inherits. Not the
+/// catalog's defaults, as connecting it leaves them out: a default `server port` (3389)
+/// would override the port in the address.
 pub fn entry_computer(dir: &directory::Directory, id: directory::NodeId) -> Option<String> {
     let mut f = RdpFile::new();
     for k in ["full address", "alternate full address", "server port"] {
-        if let Some((v, _)) = directory::resolve::setting(dir, id, k) {
-            f.set(k, v.to_rdp());
+        match directory::resolve::setting(dir, id, k) {
+            Some((_, directory::resolve::Origin::Default)) | None => {}
+            Some((v, _)) => f.set(k, v.to_rdp()),
         }
     }
     computer(&f)
@@ -538,6 +541,15 @@ mod tests {
         d.get_mut(pc).unwrap().settings.insert("alternate full address".into(), DV::Str("alt.example".into()));
         assert_eq!(entry_computer(&d, pc).as_deref(), Some("alt.example:4000"));
         assert_eq!(entry_computer(&d, g), None);
+    }
+
+    #[test]
+    fn entry_computer_keeps_the_port_in_the_address() {
+        use directory::Value as DV;
+        let mut d = directory::Directory::new();
+        let pc = d.add(d.root, directory::Kind::Connection, "PC").unwrap();
+        d.get_mut(pc).unwrap().settings.insert("full address".into(), DV::Str("127.0.0.1:33891".into()));
+        assert_eq!(entry_computer(&d, pc).as_deref(), Some("127.0.0.1:33891"), "the default server port mustn't override it");
     }
 
     #[test]
