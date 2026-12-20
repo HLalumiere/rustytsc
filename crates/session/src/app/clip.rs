@@ -9,9 +9,10 @@
 //!   server has. A local paste fetches that kind from the server once and serves it from
 //!   a cache until the remote clipboard changes again; one request is in flight at a
 //!   time (responses don't name their format), others wait their turn. A request the
-//!   server doesn't answer in time fails its pastes, and a channel that starts again
-//!   (a reconnection) starts with nothing remote: what was asked on the old one is
-//!   dropped, and so is our selection.
+//!   server doesn't answer in time fails its pastes; until its data comes (and is
+//!   cached), nothing else is asked and pastes of what isn't cached fail at once. A
+//!   channel that starts again (a reconnection) starts with nothing remote: what was
+//!   asked on the old one is dropped, and so is our selection.
 //!
 //! Our own selection carries [`owner_mime`] so its echo isn't mistaken for a local copy;
 //! another session's (marked with its own) is offered like any local copy.
@@ -96,6 +97,9 @@ pub struct Clip {
     request: u64,
     /// Gives up on the request in flight after [`FETCH_TIMEOUT`], until its data comes.
     fetch_timer: Option<RegistrationToken>,
+    /// The request in flight was given up on: its pastes failed, but the server may
+    /// still answer it, so no other is sent (its reply would be read as this one's).
+    gave_up: bool,
     /// Local pastes waiting for the server's data.
     waiting: Vec<(Kind, String, Target)>,
     /// The local selection and the MIME type to read each kind it holds as.
@@ -247,10 +251,9 @@ impl App {
         self.clip.request += 1;
         self.clip.cache.clear();
         self.clip.fetching = None;
+        self.clip.gave_up = false;
         self.end_fetch_timer();
-        for (_, mime, target) in std::mem::take(&mut self.clip.waiting) {
-            self.answer(target, &mime, None);
-        }
+        self.fail_all_waiting();
     }
 
     /// The channel started again: let go of our selection (or the app's that stands for
@@ -271,6 +274,8 @@ impl App {
     fn on_remote_data(&mut self, format: u32, data: Option<Vec<u8>>) {
         let Some(kind) = self.clip.fetching else { return };
         self.end_fetch_timer();
+        // Late or not, this is the answer to the request in flight: it is cached.
+        self.clip.gave_up = false;
         let request = self.clip.request;
         let Some(remote) = self.clip.remote.iter().copied().find(|r| r.kind() == kind && r.id() == format) else {
             self.serve_remote(kind, request, None);
@@ -348,14 +353,16 @@ impl App {
         self.fail_waiting(kind);
     }
 
-    /// The request in flight wasn't answered: its pastes get nothing (and nothing is
-    /// cached, so the next paste asks again).
+    /// The request in flight wasn't answered in time: the pastes waiting get nothing.
+    /// It stays in flight (a reply to it may still come, and is cached then), and until
+    /// then pastes of what isn't cached fail at once.
     fn give_up_fetch(&mut self) {
         self.end_fetch_timer();
-        let Some(kind) = self.clip.fetching.take() else { return };
-        self.clip.request += 1;
-        self.fail_waiting(kind);
-        self.fetch_next();
+        if self.clip.fetching.is_none() {
+            return;
+        }
+        self.clip.gave_up = true;
+        self.fail_all_waiting();
     }
 
     /// Stop the timer on the request in flight, if any.
@@ -370,6 +377,13 @@ impl App {
         let (failed, kept) = std::mem::take(&mut self.clip.waiting).into_iter().partition(|(k, _, _)| *k == kind);
         self.clip.waiting = kept;
         for (_, mime, target) in failed {
+            self.answer(target, &mime, None);
+        }
+    }
+
+    /// Every paste waiting gets nothing.
+    fn fail_all_waiting(&mut self) {
+        for (_, mime, target) in std::mem::take(&mut self.clip.waiting) {
             self.answer(target, &mime, None);
         }
     }
@@ -409,6 +423,10 @@ impl App {
         if let Some(cached) = self.clip.cache.get(&kind) {
             let cached = cached.clone();
             return self.answer(target, mime, cached.as_deref());
+        }
+        if self.clip.gave_up {
+            debug(|| "the server still owes its last clipboard data".to_string());
+            return self.answer(target, mime, None);
         }
         self.clip.waiting.push((kind, mime.to_string(), target));
         self.fetch_next();
@@ -544,7 +562,8 @@ fn for_mime(mime: &str, data: &[u8]) -> Vec<u8> {
 
 /// How long the source app gets to hand over the local selection.
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long the server gets to answer a data request (large images take a while).
+/// How long pastes wait for the server to answer a data request (large images take a
+/// while); its data is still cached if it comes later.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a pasting app gets to take the remote data.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
