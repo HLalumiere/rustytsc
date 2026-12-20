@@ -750,7 +750,14 @@ impl Launcher {
                             let r = l.directory.borrow().as_ref().map(|s| s.save_copy(&path));
                             match r {
                                 Some(Err(e)) => l.show_error(&format!("Couldn't save a copy: {e}"), None, None),
-                                _ => l.show_error(&format!("This version was saved as {}. The directory shows the other version now.", path.display()), None, None),
+                                Some(Ok(())) => {
+                                    // Imported again, unchanged, it is the user's own.
+                                    if let Err(e) = crate::store::record_saved(&path) {
+                                        eprintln!("rustytsc: couldn't record the copy as trusted: {e}");
+                                    }
+                                    l.show_error(&format!("This version was saved as {}. The directory shows the other version now.", path.display()), None, None)
+                                }
+                                None => l.show_error("Couldn't save a copy: the directory isn't open.", None, None),
                             }
                             l.reload_directory();
                         }
