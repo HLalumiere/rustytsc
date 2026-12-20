@@ -1,0 +1,357 @@
+#!/usr/bin/env bash
+# Smoke test for a reconnect, without a remote computer: rustytsc-session against
+# rt-server, our own test server on this machine (tests/smoke/rt-server.sh), with its
+# sound, clipboard and devices modules (tests/testserver/rt-sound.c, rt-clip.c,
+# rt-devices.c). The connection breaks under the session, as on a network failure, and
+# every channel is checked again on the connection that comes back. Checked from the
+# session's log, the server's, the headless sway's clipboard (wl-copy, wl-paste) and the
+# session's processes. This is the live case (tests/live/cases.toml) it stands in for:
+#   A24  sound, clipboard and drives after a reconnect, with the auto-reconnect session's
+#        file (the clipboard and all drives, --allow=clipboard,drives) on a throwaway
+#        home folder (HOME). Before the break: the server's sound blocks (silence) are
+#        confirmed played by the client, text crosses both ways exactly, and the home
+#        drive is announced and listed. Then --test-drop=tcp:N shuts the session's TCP
+#        socket down N seconds after sign-in, as in the live runner's session ("test:
+#        cut 1 TCP socket(s) to the server"), and the session reconnects by itself
+#        ("reconnected"): exactly one new connection reaches the server, the same process
+#        all along. On the new connection, by its number (@N) and from its own lines
+#        only: sound plays again, new text crosses both ways, the home drive is announced
+#        again and a file made after the break is in its listing. The old connection's
+#        number takes no command any more. It ends cleanly (exit 0), with no panic.
+# What stays live: sound heard again (a browser keeps its old audio device), Windows'
+# clipboard and Explorer's This PC, a real network break (Wi-Fi, a VPN), and a server that
+# keeps the session for an auto-reconnect cookie (rt-server has none: each reconnect signs
+# in again).
+#
+# Usage: scripts/reconnect-smoke.sh [--keep]
+#   CASES=A24 (its only case). It runs itself inside tests/smoke/headless-env.sh. Build
+#   first: scripts/cargo.sh build -p rustytsc-session; rt-server builds itself
+#   (scripts/test-server.sh --build-rt-server). Needs wl-clipboard. Logs in
+#   /tmp/rt-reconnect (SMOKE_DIR), the server on 127.0.0.1:33897 (RT_PORT); the session's
+#   TMPDIR and XDG_CACHE_HOME are under it. The break comes RECONNECT_DROP_AFTER seconds
+#   (20) after sign-in: the checks before it must be done by then. RECONNECT_BY=server:
+#   rt-server ends the connection instead ("drop": no PDU, its socket closed), once the
+#   checks before are done. The server plays silence only (never --sound-tone).
+#   The controls, each of which must fail: RECONNECT_BREAK=oldconn aims the checks after
+#   the reconnect at the old connection's number; =stale copies no new text after it (the
+#   old text is all there is); =nodrop breaks nothing.
+#   Interrupted (INT, TERM, a hangup), past 4 minutes, or ended early by an error, it
+#   stops the session, wl-copy, the keyboard and pointer, the server and sway, and
+#   unmounts what FUSE mounts a session killed outright leaves in its folder.
+set -u
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+# Inside the headless environment; --keep keeps it too (its bus, folders and sway).
+if [ -z "${RT_HEADLESS_DIR:-}" ]; then
+    [ "${1:-}" = --keep ] && exec bash "$ROOT/tests/smoke/headless-env.sh" --keep bash "$0" "$@"
+    exec bash "$ROOT/tests/smoke/headless-env.sh" bash "$0" "$@"
+fi
+KEEP=${1:-}
+BIN=${CARGO_TARGET_DIR:-$HOME/.cache/rustytsc/target}/debug
+W=${SMOKE_DIR:-/tmp/rt-reconnect}
+FAILED=0
+APP_ID=io.github.hlalumiere.rustytsc
+DROP_AFTER=${RECONNECT_DROP_AFTER:-20}
+BY=${RECONNECT_BY:-client}
+BREAK=${RECONNECT_BREAK:-}
+source "$ROOT/tests/smoke/headless-sway.sh"
+RT_PORT=${RT_PORT:-33897}
+source "$ROOT/tests/smoke/rt-server.sh"
+source "$ROOT/tests/smoke/input.sh"
+DATA="python3 $ROOT/tests/smoke/clipdata.py"
+
+pass() { echo "PASS: $*"; }
+fail() { echo "FAIL: $*"; FAILED=1; }
+skip() { echo "SKIP: $*"; }
+for c in ${CASES:-}; do [ "$c" = A24 ] || { echo "CASES: no case $c here (this one is: A24)"; exit 2; }; done
+case "$BY/$BREAK" in
+    client/ | server/ | client/oldconn | client/stale | client/nodrop) ;;
+    *) echo "RECONNECT_BY is client or server; RECONNECT_BREAK oldconn, stale or nodrop (with client)"; exit 2 ;;
+esac
+[[ "$DROP_AFTER" =~ ^[0-9]+$ ]] && [ "$DROP_AFTER" -ge 5 ] && [ "$DROP_AFTER" -le 120 ] \
+    || { echo "RECONNECT_DROP_AFTER is seconds, 5 to 120"; exit 2; }
+[ -x "$BIN/rustytsc-session" ] || { echo "$BIN/rustytsc-session is missing: scripts/cargo.sh build -p rustytsc-session"; exit 2; }
+for tool in swaymsg python3 openssl gcc stdbuf wl-copy wl-paste; do
+    command -v "$tool" > /dev/null || { echo "$tool is missing"; exit 2; }
+done
+
+# FUSE mounts in the run's folder (the clipboard's: a session killed outright leaves its own).
+unmount_ours() {
+    local m
+    for m in $(awk -v w="$W/" 'index($2, w) == 1 { print $2 }' /proc/mounts); do
+        fusermount3 -u -z "$m" 2> /dev/null || fusermount -u -z "$m" 2> /dev/null
+    done
+}
+# Only this run's session (see smoke_kill), wl-copy's, the keyboard and pointer, the
+# server and sway. Once, and whole: the signal traps run it, then the exit trap again.
+stop() {
+    trap "" INT TERM HUP
+    [ -n "${STOPPED:-}" ] && return 0; STOPPED=1
+    kill "${WATCHDOG:-}" 2> /dev/null
+    smoke_kill TERM "^$BIN/rustytsc-session " && sleep 1
+    smoke_kill KILL "^$BIN/rustytsc-session "
+    smoke_kill TERM "^wl-(copy|paste)( |$)"
+    kb_stop; drop_pointer
+    smoke_kill TERM "^(timeout [0-9]+ )?$W/v[kp] "
+    rt_stop_server
+    unmount_ours
+    smoke_stop_sway
+}
+trap 'echo "interrupted: stopping the session, the server and sway"; stop; exit 130' INT TERM HUP
+trap stop EXIT
+
+unmount_ours
+rm -rf "$W"; mkdir -p "$W/home" "$W/tmp" "$W/cache"
+smoke_build_helpers || exit 2
+rt_build_server || exit 2
+smoke_start_sway < /dev/null || { stop; exit 2; }
+SECS=240
+RT_LIFETIME=$(( SECS + 60 ))
+[ "$KEEP" = --keep ] && RT_LIFETIME=3600
+rt_start_server --nla || { stop; exit 2; }
+smoke_watchdog "$SECS"
+# A keyboard and a pointer that stay: the focused session hears of the local selection,
+# and a click gives it the input serial its own selection needs.
+kb_start || { echo "vk didn't start"; stop; exit 2; }
+keep_pointer
+
+# --- Helpers -----------------------------------------------------------------------------
+
+expect() {
+    local what=$1
+    shift
+    if "$@"; then pass "$what"; else fail "$what"; fi
+}
+not() { ! "$@"; }
+counted() { [ "$3" = "$2" ] && pass "$1" || fail "$1 ($3, not $2)"; }
+mark() { wc -l < "$1"; }
+since() { tail -n +"$(( $2 + 1 ))" "$1"; }
+# The server's lines since FROM (the session's start; after the reconnect, the new
+# connection's first line): no check after it can be met by the old connection's lines.
+srv() { since "$W/rt-server.log" "$FROM"; }
+srv_grep() { srv | grep -aqE -- "$1"; }
+srv_wait() {
+    local i
+    for i in $(seq $(( ${2:-10} * 5 ))); do srv_grep "$1" && return 0; sleep 0.2; done
+    return 1
+}
+has() { grep -aqF -- "$1" "$LOG"; }
+# log_wait RE SECS [MARK]: the session's log has a line matching after MARK.
+log_wait() {
+    local i
+    for i in $(seq $(( $2 * 5 ))); do since "$LOG" "${3:-0}" | grep -aqE -- "$1" && return 0; sleep 0.2; done
+    return 1
+}
+# This run's session processes (not timeout's), their pids.
+session_pids() { smoke_mine "^$BIN/rustytsc-session " | tr '\n' ' ' | sed 's/ $//'; }
+centre() {
+    swaymsg -t get_tree | python3 -c '
+import json, sys
+def walk(n):
+    if n.get("app_id") == sys.argv[1]:
+        r = n["rect"]; print(r["x"] + r["width"] // 2, r["y"] + r["height"] // 2); sys.exit(0)
+    for c in n.get("nodes", []) + n.get("floating_nodes", []):
+        walk(c)
+walk(json.load(sys.stdin)); sys.exit(1)' "$APP_ID"
+}
+# focus: a click in the session's window (the keyboard, and a fresh input serial).
+focus() { local xy; xy=$(centre) || return 1; click $xy; }
+# stale WHAT: RECONNECT_BREAK=stale, and a check after the reconnect (nothing new copied).
+stale() { [ "$BREAK" = stale ] && [[ "$1" == *after* ]]; }
+
+# A sound server for the player (silence only: never a tone, even on the run's own sink).
+SOUND=
+pactl info > /dev/null 2>&1 && SOUND=1
+[ -S "${XDG_RUNTIME_DIR:-/nonexistent}/pipewire-0" ] && SOUND=1
+
+# sound_plays C WHAT: the client's formats reach connection C, the server plays silence,
+# and 3 s later every block sent was confirmed twice and played. FreeRDP's client confirms
+# a block it has no player for too, but with no delay (rt-sound.c counts those), so with
+# a sound server: none of those, and the last delay a buffer's (100 ms at least).
+sound_plays() {
+    local c=$1 what=$2 line b cf p u d
+    srv_wait "^rt-server: connection $c: sound: client version [0-9]+, [1-9][0-9]* formats: " 10 \
+        || { fail "$what: the client's sound formats never reached connection $c"; return 1; }
+    pass "$what: the client joined rdpsnd on connection $c"
+    rt_command "@$c sound start" "^rt-server: (connection $c: sound: start|control: no signed-in connection $c)" 5 > /dev/null
+    srv_wait "^rt-server: connection $c: sound: playing format [0-9]+ .*, silence, " 5 \
+        || { fail "$what: connection $c doesn't play"; return 1; }
+    sleep 3
+    rt_command "@$c sound status" "^rt-server: connection $c: sound: status: " 5 > /dev/null
+    line=$(srv | grep -aE "^rt-server: connection $c: sound: status: " | tail -1)
+    read -r b cf p u d <<< "$(sed -nE 's/.*played [0-9]+ ms, ([0-9]+) blocks, ([0-9]+) confirms, ([0-9]+) blocks played, ([0-9]+) with no delay, (delay ([0-9]+) ms|no delay).*/\1 \2 \3 \4 \6/p' <<< "$line")"
+    if [ -z "${b:-}" ]; then
+        fail "$what: no status from connection $c ('${line#*sound: }')"
+    elif [ "$b" -le 3 ] || [ "$p" -lt $(( b - 3 )) ] || [ "$cf" -lt $(( 2 * p )) ]; then
+        fail "$what: not every block confirmed twice ($b sent, $p confirmed played, $cf confirms)"
+    elif [ -z "$SOUND" ]; then
+        pass "$what: every block confirmed twice ($b sent, $cf confirms)"
+        skip "$what: played with a delay (no sound server here: the player can't open)"
+    elif [ "$u" -gt 0 ] || [ -z "${d:-}" ] || [ "$d" -lt 100 ]; then
+        fail "$what: $u of $p blocks confirmed with no delay (no player), the last delay ${d:-none} ms (100 at least)"
+    else
+        pass "$what: every block confirmed twice and played ($b sent, $cf confirms, the last delay $d ms)"
+    fi
+}
+# to_server C TEXT WHAT: TEXT copied here (wl-copy) reaches connection C exactly: the
+# session offers it, and the server's paste gets those UTF-16 bytes (length and sha256).
+to_server() {
+    local c=$1 text=$2 what=$3 m sha len got
+    printf '%s' "$text" > "$W/clip.txt"
+    read -r sha len < <($DATA unicode-sha "$W/clip.txt")
+    focus
+    m=$(mark "$W/rt-server.log")
+    stale "$what" || printf '%s' "$text" | wl-copy
+    for _ in $(seq 50); do
+        since "$W/rt-server.log" "$m" | grep -aqE "^rt-server: connection $c: clip client formats: (.*, )?0xd(,|$)" && break
+        sleep 0.2
+    done
+    m=$(mark "$W/rt-server.log")
+    rt_command "@$c clip get 13" "^rt-server: (connection $c: clip (data |: )|control: no signed-in connection $c)" 10 > /dev/null
+    got=$(since "$W/rt-server.log" "$m" | grep -aE "^rt-server: (connection $c: clip|control: no signed-in)" | tail -1)
+    grep -qF ": $len bytes sha256=$sha text=\"$text\"" <<< "$got" \
+        && pass "$what: local text reaches connection $c exactly (\"$text\")" \
+        || fail "$what: local text at connection $c: ${got:-nothing} (want $len bytes sha256=$sha)"
+}
+# from_server C TEXT WHAT: connection C's clipboard holds TEXT ("clip text"); the session
+# takes it, and a local paste (wl-paste) has exactly those bytes.
+from_server() {
+    local c=$1 text=$2 what=$3 m
+    printf '%s' "$text" > "$W/want.txt"
+    focus
+    m=$(mark "$W/rt-server.log")
+    if ! stale "$what"; then
+        rt_command "@$c clip text $text" "^rt-server: (connection $c: clip offered 1 formats|control: no signed-in connection $c)" 5 > /dev/null
+        for _ in $(seq 50); do
+            since "$W/rt-server.log" "$m" | grep -aqE "^rt-server: connection $c: clip client took our formats$" && break
+            sleep 0.2
+        done
+    fi
+    for _ in $(seq 25); do [ "$(timeout 5 wl-paste -n -t 'text/plain;charset=utf-8' 2> /dev/null)" = "$text" ] && break; sleep 0.2; done
+    timeout 20 wl-paste -n -t 'text/plain;charset=utf-8' > "$W/paste.txt" 2> "$W/paste.err"
+    cmp -s "$W/want.txt" "$W/paste.txt" \
+        && pass "$what: connection $c's text pastes here exactly (\"$text\")" \
+        || fail "$what: connection $c's text pasted as \"$(head -c 200 "$W/paste.txt")\" (want \"$text\"; $(head -c 200 "$W/paste.err"))"
+}
+# drive_listed C FILE WHAT: the home drive reaches connection C, and its listing there
+# has FILE.
+drive_listed() {
+    local c=$1 file=$2 what=$3 line
+    srv_wait "^rt-server: connection $c: device drive home \(id [0-9]+\)$" 10 \
+        && pass "$what: the home drive reaches connection $c" \
+        || { fail "$what: no home drive at connection $c ($(srv | grep -a "connection $c: \(device\|rdpdr\)" | tail -2 | tr '\n' ';'))"; return 1; }
+    rt_command "@$c drive list home" "^rt-server: (connection $c: drive (list home /: [0-9]+ entries|.*failed|busy|.*no such drive|.*no drives)|control: no signed-in connection $c)" 10 > /dev/null
+    line=$(srv | grep -aE "^rt-server: connection $c: drive (list home /: |busy|.*failed|.*no such drive|.*no drives)" | tail -1)
+    srv_grep "^rt-server: connection $c: drive entry home /: ${file//./\\.}$" \
+        && pass "$what: connection $c lists the home drive, $file there (${line#*: drive list home /: })" \
+        || fail "$what: connection $c's listing of the home drive has no $file (${line:-no listing})"
+}
+
+# --- A24: sound, clipboard and drives after a reconnect ----------------------------------
+LOG=$W/A24.log
+TAG=${SMOKE_RUN//./-}
+echo "seeded before the session" > "$W/home/before-$TAG.txt"
+# The auto-reconnect session's file and arguments (tests/live/cases.toml), the sound on
+# (audiomode 0, the default), as the live runner starts it: untrusted, --connect-untrusted,
+# the account on descriptor 9, and its panel's pipes (--test-fd: --test-drop needs them;
+# opened read-write, they never end and need no process at their other end).
+rt_rdp "$W/a24.rdp" "redirectclipboard:i:1" "drivestoredirect:s:*"
+DROP=(--test-drop=tcp:"$DROP_AFTER")
+{ [ "$BY" = server ] || [ "$BREAK" = nodrop ]; } && DROP=()
+mkfifo "$W/panel-in" "$W/panel-out"
+FROM=$(mark "$W/rt-server.log")
+env HOME="$W/home" TMPDIR="$W/tmp" XDG_CACHE_HOME="$W/cache" setsid timeout $(( SECS - 20 )) "$BIN/rustytsc-session" "$W/a24.rdp" \
+    --connect-untrusted --allow=clipboard,drives --cert-fingerprint="$RT_FP" /w:1280 /h:800 --debug=audio,clip \
+    --credentials-fd=9 --test-fd=4,5 "${DROP[@]}" \
+    9< <(printf '%s\n%s\n' "$RT_USER" "$RT_PASSWORD") 4<> "$W/panel-in" 5<> "$W/panel-out" < /dev/null > "$LOG" 2>&1 &
+SPID=$!
+T0=$SECONDS
+if ! rt_wait "$LOG" "signed in to the remote computer|^Connection failed|panicked" 40 || ! has "signed in to the remote computer"; then
+    fail "A24: no sign-in"; tail -5 "$LOG"; stop; exit 1
+fi
+for _ in $(seq 50); do centre > /dev/null && break; sleep 0.2; done
+srv_wait "^rt-server: connection [0-9]+: activated$" 10 || { fail "A24: the server didn't activate the session"; stop; exit 1; }
+C1=$(srv | grep -aoE "^rt-server: connection [0-9]+: activated$" | head -1 | grep -oE "[0-9]+")
+PIDS=$(session_pids)
+echo "--- before the break: connection $C1, session pid $PIDS"
+LMARK=$(mark "$LOG")
+sound_plays "$C1" "A24 before"
+expect "A24 before: our player opens ('audio: the server sends WAVE_FORMAT_PCM, ...')" log_wait "^audio: the server sends WAVE_FORMAT_PCM, " 5 "$LMARK"
+srv_wait "^rt-server: connection $C1: clip client formats: " 10 || fail "A24 before: the clipboard channel didn't start on connection $C1"
+to_server "$C1" "before the break, from here: Ça va? $TAG" "A24 before"
+from_server "$C1" "before the break, from there: déjà vu 🦀 $TAG" "A24 before"
+drive_listed "$C1" "before-$TAG.txt" "A24 before"
+# All before the break, so that it falls in the middle of no check.
+expect "A24: the checks before the break done in time ($(( SECONDS - T0 )) s of $DROP_AFTER after sign-in)" not has "test: cut"
+
+# --- The break ----------------------------------------------------------------------------
+if [ "$BY" = server ]; then
+    rt_command "@$C1 drop" "^rt-server: connection $C1: drop$" 5 > /dev/null \
+        && pass "A24: the server ends connection $C1 (drop: no PDU)" || fail "A24: the server didn't drop connection $C1"
+else
+    expect "A24: 'test: cut 1 TCP socket(s) to the server'" log_wait "^test: cut 1 TCP socket\(s\) to the server$" $(( DROP_AFTER + 10 ))
+fi
+if log_wait "^reconnected$" 30 "$LMARK"; then
+    pass "A24: it reconnects by itself ('$(grep -a -m1 '^reconnecting: attempt' "$LOG")', 'reconnected')"
+else
+    fail "A24: no reconnection ($(grep -aE 'reconnect|Connection failed' "$LOG" | tail -2 | tr '\n' ';'))"
+fi
+# The new connection: from the server's next "connection N: from" line on.
+C2= at=
+for _ in $(seq 50); do
+    at=$(srv | grep -anE "^rt-server: connection [0-9]+: from " | sed -n 2p | cut -d: -f1)
+    [ -n "$at" ] && break; sleep 0.2
+done
+if [ -n "$at" ]; then
+    C2=$(srv | sed -n "${at}p" | grep -oE "connection [0-9]+" | grep -oE "[0-9]+")
+    FROM=$(( FROM + at - 1 ))
+    srv_wait "^rt-server: connection $C2: activated$" 15 && pass "A24: the new connection $C2 is signed in and activated" \
+        || fail "A24: connection $C2 isn't activated"
+else
+    fail "A24: no new connection at the server"
+fi
+expect "A24: the old connection $C1 ended" grep -aqE "^rt-server: connection $C1: ended " "$W/rt-server.log"
+expect "A24: the same session process all along (pid $PIDS)" test "$(session_pids)" = "$PIDS"
+
+# --- After the reconnect: all of it again, on the new connection ---------------------------
+if [ -n "$C2" ]; then
+    [ "$BREAK" = oldconn ] && C2=$C1
+    echo "--- after the reconnect: connection $C2"
+    LMARK=$(mark "$LOG")
+    sound_plays "$C2" "A24 after"
+    expect "A24 after: our player opens again" log_wait "^audio: the server sends WAVE_FORMAT_PCM, " 5 "$LMARK"
+    srv_wait "^rt-server: connection $C2: clip client formats: " 10 || fail "A24 after: the clipboard channel didn't start on connection $C2"
+    to_server "$C2" "after the reconnect, from here: Grüße $TAG" "A24 after"
+    from_server "$C2" "after the reconnect, from there: naïve café 你好 $TAG" "A24 after"
+    echo "seeded after the reconnect" > "$W/home/after-$TAG.txt"
+    drive_listed "$C2" "after-$TAG.txt" "A24 after"
+    # The control: the old connection's number takes no command, so it answered none of
+    # the checks above.
+    rt_command "@$C1 drive list home" "^rt-server: control: no signed-in connection $C1$" 5 > /dev/null \
+        && pass "A24 (control): the old connection $C1 takes no command" || fail "A24 (control): the old connection $C1 still takes commands"
+fi
+
+# --- The end -------------------------------------------------------------------------------
+FROM=$(grep -anE "^rt-server: connection $C1: from " "$W/rt-server.log" | head -1 | cut -d: -f1)
+FROM=$(( ${FROM:-1} - 1 ))
+counted "A24: one reconnect: two connections at the server in all" 2 "$(srv | grep -acE '^rt-server: connection [0-9]+: from ')"
+counted "A24: still one session process" "$PIDS" "$(session_pids)"
+swaymsg "[app_id=\"$APP_ID\"] kill" > /dev/null 2>&1
+for _ in $(seq 50); do kill -0 "$SPID" 2> /dev/null || break; sleep 0.2; done
+if kill -0 "$SPID" 2> /dev/null; then
+    fail "A24: still running 10 s after closing the window"
+else
+    wait "$SPID"; rc=$?
+    counted "A24: ended after closing the window (exit 0)" 0 "$rc"
+fi
+has "panicked" && fail "A24: a panic ($(grep -a -m1 panicked "$LOG"))" || pass "A24: no panic"
+expect "A24: no 'Connection failed'" not has "Connection failed"
+
+if [ "$KEEP" = --keep ]; then
+    trap - EXIT
+    echo "left running: WAYLAND_DISPLAY=$WAYLAND_DISPLAY, rt-server on $RT_HOST, logs in $W"
+    kill "$WATCHDOG" 2> /dev/null
+else
+    stop
+fi
+[ $FAILED = 0 ] && echo "all passed (logs in $W)" || echo "some failed (logs in $W)"
+exit $FAILED
