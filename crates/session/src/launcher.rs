@@ -48,8 +48,13 @@ fn send(l: &Link, m: &ToLauncher) -> bool {
 
 /// Tell the launcher how the connection goes (nothing without one).
 pub fn status(s: Status) {
+    notify(&ToLauncher::Status(s));
+}
+
+/// Tell the launcher something that needs no answer (nothing without one).
+pub fn notify(m: &ToLauncher) {
     if let Some(l) = link() {
-        send(&l, &ToLauncher::Status(s));
+        send(&l, m);
     }
 }
 

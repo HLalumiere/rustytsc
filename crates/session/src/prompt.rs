@@ -4,7 +4,7 @@
 
 use std::io::{BufRead, Read, Write};
 
-use freerdp::{AuthReason, AuthRequest, CertificateDecision, CertificateInfo, Credentials};
+use freerdp::{AuthReason, AuthRequest, CertificateDecision, CertificateInfo, Credentials, GatewayMessage};
 use zeroize::Zeroize;
 
 /// Make text from the server or an untrusted file safe to print on a terminal. Control
@@ -318,9 +318,77 @@ pub fn certificate(cert: &CertificateInfo, allow_store: bool) -> CertificateDeci
     }
 }
 
+/// Show an RD Gateway's terms of use or service message: in the launcher's dialog when
+/// it started us, else on the terminal. When the gateway needs consent, only a clear yes
+/// agrees (no terminal: no). A message the gateway doesn't need shown is only logged.
+pub fn gateway_message(msg: &GatewayMessage) -> bool {
+    let text = gateway_text(&msg.text);
+    let what = if msg.is_consent { "terms of use" } else { "message" };
+    if !msg.display_mandatory && !msg.consent_mandatory {
+        eprintln!("gateway: its {what}:\n{text}");
+        return true;
+    }
+    if crate::launcher::present() {
+        let consent = msg.is_consent;
+        if !msg.consent_mandatory {
+            crate::launcher::notify(&promptproto::ToLauncher::Gateway { id: 0, consent, text, ask: false });
+            return true;
+        }
+        let answer = crate::launcher::ask(|id| promptproto::ToLauncher::Gateway { id, consent, text, ask: true });
+        return matches!(answer, Some(promptproto::ToSession::Gateway { accepted: true, .. }));
+    }
+    tell(&format!("\nThe RD Gateway's {what}:\n{text}"));
+    !msg.consent_mandatory || yes("I understand and agree to the terms of this policy. Connect? [y/N]: ")
+}
+
+/// A gateway message's text, safe to show: Windows line ends become newlines, and other
+/// control characters are defused (see [`clean`]).
+fn gateway_text(text: &str) -> String {
+    clean(text.replace("\r\n", "\n").trim(), true)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{clean, read_credentials};
+    use super::{clean, gateway_message, gateway_text, read_credentials};
+    use crate::launcher::tests::{detach, fake_launcher, LOCK};
+    use freerdp::GatewayMessage;
+    use promptproto::{ToLauncher, ToSession};
+
+    #[test]
+    fn gateway_text_keeps_lines_and_defuses_escapes() {
+        assert_eq!(gateway_text("Terms\r\n\r\n1. Be nice\x1b[2J\r\n"), "Terms\n\n1. Be nice?[2J");
+    }
+
+    #[test]
+    fn gateway_consent_takes_the_launchers_answer() {
+        let _g = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let consent = GatewayMessage { is_consent: true, text: "Terms\r\nAgree?".into(), display_mandatory: true, consent_mandatory: true };
+        let notice = GatewayMessage { is_consent: false, text: "Maintenance at 6".into(), display_mandatory: true, consent_mandatory: false };
+        for accepted in [true, false] {
+            let t = fake_launcher(move |m| match m {
+                ToLauncher::Gateway { id, ask: true, .. } => Some(ToSession::Gateway { id: *id, accepted }),
+                _ => None,
+            });
+            assert_eq!(gateway_message(&consent), accepted);
+            // Shown without waiting for an answer.
+            assert!(gateway_message(&notice));
+            detach();
+            let got = t.join().unwrap();
+            assert!(matches!(&got[0], ToLauncher::Gateway { consent: true, ask: true, text, .. } if text == "Terms\nAgree?"));
+            assert!(matches!(&got[1], ToLauncher::Gateway { consent: false, ask: false, .. }));
+        }
+    }
+
+    #[test]
+    fn gateway_consent_fails_closed_when_the_launcher_goes_away() {
+        let _g = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        crate::launcher::attach(ours);
+        drop(theirs);
+        let consent = GatewayMessage { is_consent: true, text: "Terms".into(), display_mandatory: true, consent_mandatory: true };
+        assert!(!gateway_message(&consent));
+        detach();
+    }
 
     #[test]
     fn runner_credentials_split_domain_and_need_a_password() {

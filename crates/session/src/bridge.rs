@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use freerdp::{
     AuthReason, AuthRequest, CertificateDecision, CertificateInfo, ClipFormat, ClipboardEvent, Credentials, DisconnectReason,
-    Frame, Handler,
+    Frame, GatewayMessage, Handler,
     LogonError, PointerUpdate,
 };
 use smithay_client_toolkit::reexports::calloop::channel::Sender;
@@ -273,6 +273,17 @@ impl Handler for Bridge {
             return CertificateDecision::Reject;
         }
         prompt::certificate(cert, self.allow_store)
+    }
+
+    /// Show the RD Gateway's terms or message and pass on the answer. Terms not agreed
+    /// to end the connection, which counts as the user's choice, not a failure.
+    fn gateway_message(&mut self, msg: &GatewayMessage) -> bool {
+        let ok = prompt::gateway_message(msg);
+        if !ok {
+            eprintln!("gateway: its terms of use were not accepted; not connecting");
+            crate::launcher::status(promptproto::Status::Cancelled);
+        }
+        ok
     }
 
     /// Report what matters about the RemoteApp (the program not starting), log the

@@ -1028,7 +1028,7 @@ impl Launcher {
                     Status::Reconnecting { attempt, max } => eprintln!("session {id}: reconnecting ({attempt} of {max})"),
                     Status::Cancelled => {
                         r.cancelled = true;
-                        eprintln!("session {id}: not connecting (the file wasn't accepted)");
+                        eprintln!("session {id}: not connecting (the user declined)");
                     }
                     Status::Ended { ok, message } => {
                         eprintln!("session {id}: ended{}", if message.is_empty() { String::new() } else { format!(": {message}") });
@@ -1060,6 +1060,10 @@ impl Launcher {
             ToLauncher::Consent { id: q, heading, summary, host, requested, preset, remember } => {
                 eprintln!("session {id}: asks before connecting an untrusted file");
                 prompts::consent(q, &heading, &summary, &host, &requested, &preset, remember, reply)
+            }
+            ToLauncher::Gateway { id: q, consent, text, ask } => {
+                eprintln!("session {id}: shows the RD Gateway's {}", if consent { "terms of use" } else { "message" });
+                prompts::gateway(q, consent, &text, ask, reply)
             }
         };
         let parent = self.session_parent(id);
