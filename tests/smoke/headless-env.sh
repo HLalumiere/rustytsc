@@ -144,10 +144,11 @@ main() {
         # a dbus-daemon reload): then this shell has another parent, and ends the bus itself.
         [ -n "${BUS_PID:-}" ] && [ "$(sed 's/.*) //' /proc/$$/stat | cut -d' ' -f2)" != "$DRS" ] \
             && kill "$BUS_PID" 2> /dev/null
-        # The document portal mounts its folder in the runtime folder.
-        if mountpoint -q "$HEADLESS/run/doc" 2> /dev/null; then
-            fusermount3 -u -z "$HEADLESS/run/doc" 2> /dev/null || fusermount -u -z "$HEADLESS/run/doc" 2> /dev/null
-        fi
+        # FUSE mounts in the run's folders: the document portal's in the runtime folder,
+        # and the clipboard's of a session ended by a signal in its TMPDIR (issue #23).
+        for m in $(awk -v h="$HEADLESS/" 'index($2, h) == 1 { print $2 }' /proc/mounts); do
+            fusermount3 -u -z "$m" 2> /dev/null || fusermount -u -z "$m" 2> /dev/null
+        done
         if [ -n "$KEEP" ]; then echo "headless-env: kept $HEADLESS"; else rm -rf "$HEADLESS"; fi
     }
     # Interrupted, hung up, or ended any other way (an error under set -u, an exit):
@@ -159,13 +160,16 @@ main() {
     export SMOKE_RUN=$$.$RANDOM
     HEADLESS=$(mktemp -d /tmp/rt-headless.XXXXXX)
     export RT_HEADLESS_DIR=$HEADLESS
-    mkdir -p "$HEADLESS"/{config,data,state,cache,sway} && mkdir -m 0700 "$HEADLESS/run"
+    mkdir -p "$HEADLESS"/{config,data,state,cache,sway,tmp} && mkdir -m 0700 "$HEADLESS/run"
     export XDG_CONFIG_HOME=$HEADLESS/config XDG_DATA_HOME=$HEADLESS/data XDG_STATE_HOME=$HEADLESS/state
     export XDG_CACHE_HOME=$HEADLESS/cache XDG_RUNTIME_DIR=$HEADLESS/run
+    # A session's clipboard mounts its files under TMPDIR: here, stop can unmount what one
+    # killed outright left (issue #23), not in the machine's /tmp.
+    export TMPDIR=$HEADLESS/tmp
     unset DISPLAY WAYLAND_DISPLAY SWAYSOCK GNOME_KEYRING_CONTROL SSH_AUTH_SOCK
     # The bus started with the caller's environment: the services it starts for the app
     # (the portal, the keyring's prompter, dconf) get these folders and no display instead.
-    activation XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR DISPLAY= WAYLAND_DISPLAY=
+    activation XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR TMPDIR DISPLAY= WAYLAND_DISPLAY=
     # The bus and dbus-run-session (this shell's parent), for a hangup (see stop).
     DRS=$PPID
     BUS_PID=$(gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
