@@ -44,20 +44,21 @@ for f in "$BIN/rustytsc" "$BIN/examples/fakesession" "$BIN/examples/forgetdir"; 
     [ -x "$f" ] || { echo "$f is missing: scripts/cargo.sh build -p rustytsc --bins --examples"; exit 2; }
 done
 
+# Only this run's app and fake sessions (see smoke_kill), and sway.
 stop() {
-    pkill -TERM -f "$BIN/rustytsc --new-instance --session-output=inherit --session-binary=$BIN/examples/fakesession" 2>/dev/null && sleep 1
-    pkill -f "^$BIN/examples/fakesession" 2>/dev/null
+    smoke_kill TERM "^$BIN/rustytsc " && sleep 1
+    smoke_kill TERM "^$BIN/examples/fakesession"
     smoke_stop_sway
     [ -d "$W/data" ] && "$BIN/examples/forgetdir" "$W/data" > /dev/null
+    kill "${WATCHDOG:-}" 2>/dev/null
 }
 
 trap 'echo "interrupted: stopping the app and sway"; stop; exit 130' INT TERM
-( sleep 240; echo "FAIL: over 4 minutes, stopping"; kill -TERM $$ ) &
-WATCHDOG=$!
+smoke_watchdog 240
 
 [ -d "$W/data" ] && "$BIN/examples/forgetdir" "$W/data" > /dev/null
 rm -rf "$W"; mkdir -p "$W/rdp" "$W/config"
-smoke_build_helpers || exit 2
+smoke_build_helpers || { stop; exit 2; }
 for n in Alpha Bravo Charlie; do
     printf 'full address:s:%s.invalid\r\nscreen mode id:i:1\r\n' "$(echo "$n" | tr A-Z a-z)" > "$W/rdp/$n.rdp"
 done
@@ -124,7 +125,7 @@ grim -g "1280,50 320x36" -s 2 "$W/toolbar.png"
 mark; click "$BRAVO_CLOSE_X" "$BAR_Y"
 expect "Bravo's own ✕ disconnects Bravo only" "fake bravo.invalid: Disconnect" "fake bravo.invalid: ended"
 # Anchored: the manager's own command line names the fake too (--session-binary=).
-alive=$(pgrep -fc "^$BIN/examples/fakesession")
+alive=$(smoke_mine "^$BIN/examples/fakesession" | wc -l)
 [ "$alive" = 2 ] && pass "two sessions left (Alpha, Charlie)" || fail "two sessions left: $alive running"
 
 # 7. to 10. Closing the manager with tabs open (as its close button does).
@@ -145,7 +146,7 @@ if ! has_window "$MANAGER" && has_window "Alpha - rustytsc" && has_window "Charl
 else
     fail "Move to Windows: windows are [$(smoke_windows | tr '\n' ';')]"
 fi
-alive=$(pgrep -fc "^$BIN/examples/fakesession")
+alive=$(smoke_mine "^$BIN/examples/fakesession" | wc -l)
 [ "$alive" = 2 ] && pass "both sessions go on" || fail "both sessions go on: $alive running"
 AX=$(smoke_window_x "Alpha - rustytsc")
 click "$((AX + MENU_DX))" "$MENU_Y"; click "$((AX + TO_TAB_DX))" "$TO_TAB_Y"; sleep 1
@@ -157,15 +158,15 @@ grep -aq "manager: closing with 1 tab(s) open asks first" "$W/app.log" && pass "
 grim -s 0.5 "$W/question.png"
 answer disconnect D
 expect "Disconnect ends Alpha only" "fake alpha.invalid: Disconnect" "fake alpha.invalid: ended"
-alive=$(pgrep -fc "^$BIN/examples/fakesession")
+alive=$(smoke_mine "^$BIN/examples/fakesession" | wc -l)
 [ "$alive" = 1 ] && has_window "Charlie - rustytsc" && ! has_window "$MANAGER" && pass "Charlie's window stays, the manager closed" || fail "after Disconnect: $alive running, windows [$(smoke_windows | tr '\n' ';')]"
 
 # 11. A tab with no entry in the tree stays reachable (review finding #19): a file's
 # connection in a tab, then Alpha's; Alpha's tab closed leaves the file's shown, and the
 # Active sessions row's Show brings it back from Bravo's details. Told apart by the
 # fakes' colours, read at one point of the tab.
-pkill -TERM -f "$BIN/rustytsc --new-instance --session-output=inherit --session-binary=$BIN/examples/fakesession" 2>/dev/null && sleep 1
-pkill -f "^$BIN/examples/fakesession" 2>/dev/null; sleep 0.5
+smoke_kill TERM "^$BIN/rustytsc " && sleep 1
+smoke_kill TERM "^$BIN/examples/fakesession"; sleep 0.5
 mv "$W/app.log" "$W/app-1.log"
 mkdir -p "$W/config/rustytsc"
 printf 'files_open = "tab"\n' > "$W/config/rustytsc/app.toml"

@@ -37,7 +37,11 @@
 #   pictures).
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-[ -n "${RT_HEADLESS_DIR:-}" ] || exec bash "$ROOT/tests/smoke/headless-env.sh" bash "$0" "$@"
+# Inside the headless environment; --keep keeps it too (its bus, folders and sway).
+if [ -z "${RT_HEADLESS_DIR:-}" ]; then
+    [ "${1:-}" = --keep ] && exec bash "$ROOT/tests/smoke/headless-env.sh" --keep bash "$0" "$@"
+    exec bash "$ROOT/tests/smoke/headless-env.sh" bash "$0" "$@"
+fi
 KEEP=${1:-}
 BIN=${CARGO_TARGET_DIR:-$HOME/.cache/rustytsc/target}/debug
 FAKE=$BIN/examples/fakesession
@@ -52,21 +56,24 @@ for f in "$BIN/rustytsc" "$BIN/rustytsc-session" "$FAKE"; do
     [ -x "$f" ] || { echo "$f is missing: scripts/cargo.sh build -p rustytsc --bins --examples -p rustytsc-session"; exit 2; }
 done
 
+# This run's apps and sessions (see smoke_kill), the server and sway.
+OURS="^($BIN/rustytsc|$BIN/rustytsc-session|$FAKE)( |$)"
 stop() {
-    pkill -TERM -f "^$BIN/rustytsc( |$)" 2> /dev/null && sleep 1
-    pkill -TERM -f "^($BIN/rustytsc-session|$FAKE) " 2> /dev/null && sleep 1
-    pkill -KILL -f "^($BIN/rustytsc|$BIN/rustytsc-session|$FAKE)( |$)" 2> /dev/null
+    smoke_kill TERM "^$BIN/rustytsc( |$)" && sleep 1
+    smoke_kill TERM "^($BIN/rustytsc-session|$FAKE) " && sleep 1
+    smoke_kill KILL "$OURS"
     smoke_stop_server
     smoke_stop_sway
+    kill "${WATCHDOG:-}" 2> /dev/null
 }
 trap 'echo "interrupted: stopping the app, the sessions, the server and sway"; stop; exit 130' INT TERM
-( sleep 600; echo "FAIL: over 10 minutes, stopping"; kill -TERM $$ ) &
-WATCHDOG=$!
 
 rm -rf "$W"; mkdir -p "$W"
 smoke_build_helpers || exit 2
-smoke_start_sway < /dev/null || exit 2
+smoke_build_server || exit 2
+smoke_start_sway < /dev/null || { stop; exit 2; }
 smoke_start_server || { stop; exit 2; }
+smoke_watchdog 600
 
 # --- Helpers -----------------------------------------------------------------------------
 
@@ -205,8 +212,8 @@ ends() {
 # settle: nothing of the last case left running (a case that failed may leave some).
 settle() {
     local i
-    for i in $(seq 25); do pgrep -f "^($BIN/rustytsc|$BIN/rustytsc-session|$FAKE)( |$)" > /dev/null || return 0; sleep 0.2; done
-    pkill -KILL -f "^($BIN/rustytsc|$BIN/rustytsc-session|$FAKE)( |$)"; sleep 0.5
+    for i in $(seq 25); do [ -z "$(smoke_mine "$OURS")" ] && return 0; sleep 0.2; done
+    smoke_kill KILL "$OURS"; sleep 0.5
 }
 # rdp FILE LINE...: a connection file as the live test runner writes them (UTF-16, CRLF).
 rdp() {
@@ -701,14 +708,15 @@ case_U20() {
     click 576 68; sleep 1.5
     ppm 2-tab1; picture 2-tab1
     check "U20: U20 (2)'s tab: its icon where its pointer was" $PIX "$W/U20/1-tab2.ppm" far 800 390 870 480 160 160 160 12 200
-    check "U20: U20 (2)'s tab: not U20's" bash -c "! $PIX '$W/U20/1-tab2.ppm' far 450 190 520 280 160 160 160 12 200"
+    check "U20: U20 (2)'s tab: not U20's" bash -c "$PIX '$W/U20/1-tab2.ppm' far 450 190 520 280 160 160 160 12 200; [ \$? = 1 ]"
     check "U20: U20's tab: its icon where its pointer was" $PIX "$W/U20/2-tab1.ppm" far 450 190 520 280 160 160 160 12 200
-    check "U20: U20's tab: not U20 (2)'s" bash -c "! $PIX '$W/U20/2-tab1.ppm' far 800 390 870 480 160 160 160 12 200"
+    check "U20: U20's tab: not U20 (2)'s" bash -c "$PIX '$W/U20/2-tab1.ppm' far 800 390 870 480 160 160 160 12 200; [ \$? = 1 ]"
     click 813 68
     wait_line "session 1: exited" 15 && pass "U20: U20's ✕ ends session 1" || { fail "U20: U20's ✕ didn't end session 1"; picture 3-close-missed; }
     sleep 1
     has "session 2: ended" && fail "U20: session 2 ended too" || pass "U20: session 2 goes on"
-    [ "$(pgrep -fc "^$BIN/rustytsc-session ")" = 1 ] && pass "U20: one session left" || fail "U20: $(pgrep -fc "^$BIN/rustytsc-session ") sessions"
+    n=$(smoke_mine "^$BIN/rustytsc-session " | wc -l)
+    [ "$n" = 1 ] && pass "U20: one session left" || fail "U20: $n sessions"
     timeout 10 "$W/vp" 1600 1000 600 300 272 0; sleep 1.5
     ppm 3-left; picture 3-left
     check "U20: U20 (2) still draws" $PIX "$W/U20/3-left.ppm" far 600 290 670 380 160 160 160 12 200

@@ -32,6 +32,12 @@ HOST=
 case ${1:-} in --keep | "") ;; *) HOST=$1; shift ;; esac
 KEEP=${1:-}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+# On the test server, inside the headless environment (its own bus and keyring: the app's
+# manager opens the run's connections directory, never yours).
+if [ -z "$HOST" ] && [ -z "${RT_HEADLESS_DIR:-}" ]; then
+    [ "$KEEP" = --keep ] && exec bash "$ROOT/tests/smoke/headless-env.sh" --keep bash "$0" "$@"
+    exec bash "$ROOT/tests/smoke/headless-env.sh" bash "$0" "$@"
+fi
 BIN=${CARGO_TARGET_DIR:-$HOME/.cache/rustytsc/target}/debug
 W=/tmp/rt-sway
 FAILED=0
@@ -42,30 +48,32 @@ fail() { echo "FAIL: $*"; FAILED=1; }
 source "$ROOT/tests/smoke/headless-sway.sh"
 source "$ROOT/tests/smoke/sample-server.sh"
 
+# Only this run's sessions and app (see smoke_kill), the server and sway.
 stop() {
-    pkill -TERM -f "^$BIN/rustytsc-session " 2>/dev/null && sleep 3
-    pkill -TERM -f "^$BIN/rustytsc --new-instance --session-output=inherit /v:" 2>/dev/null && sleep 1
+    smoke_kill TERM "^$BIN/rustytsc-session " && sleep 3
+    smoke_kill TERM "^$BIN/rustytsc --new-instance --session-output=inherit /v:" && sleep 1
     smoke_stop_server
     smoke_stop_sway
+    kill "${WATCHDOG:-}" 2> /dev/null
 }
 
 # Interrupted or out of time: nothing left running (the session disconnects first).
 trap 'echo "interrupted: stopping the session, the app and sway"; stop; exit 130' INT TERM
-( sleep 300; echo "FAIL: over 5 minutes, stopping"; kill -TERM $$ ) &
-WATCHDOG=$!
 
 rm -rf "$W"; mkdir -p "$W"
 smoke_build_helpers || exit 2
-smoke_start_sway <<CFG || exit 2
+[ -n "$HOST" ] || smoke_build_server || exit 2
+smoke_start_sway <<CFG || { stop; exit 2; }
 bindsym Mod1+Tab exec touch $W/alttab
 bindsym --release Super_L exec touch $W/super
 CFG
+smoke_watchdog 300
 CREDS=()
 ACCOUNT=/dev/null
 if [ -z "$HOST" ]; then
     smoke_start_server || { stop; exit 2; }
     HOST=$SAMPLE_HOST
-    export XDG_CONFIG_HOME=$W/config
+    export XDG_CONFIG_HOME=$W/config XDG_DATA_HOME=$W/data
     smoke_trust_server "$XDG_CONFIG_HOME"
     printf '%s\n%s\n' "$SAMPLE_USER" "$SAMPLE_PASSWORD" > "$W/account"
     ACCOUNT=$W/account
@@ -130,8 +138,8 @@ click "$STATS_X" "$BAR_Y"  # the statistics off again
 
 # 4. to 6. The session on its own, on the Sample server.
 if [ -n "${SAMPLE_PID:-}" ]; then
-    pkill -TERM -f "^$BIN/rustytsc --new-instance --session-output=inherit /v:" 2>/dev/null
-    for _ in $(seq 25); do pgrep -f "^$BIN/rustytsc(-session)? " > /dev/null || break; sleep 0.2; done
+    smoke_kill TERM "^$BIN/rustytsc --new-instance --session-output=inherit /v:"
+    for _ in $(seq 25); do [ -z "$(smoke_mine "^$BIN/rustytsc(-session)? ")" ] && break; sleep 0.2; done
     # session NAME LINE...: rustytsc-session on a file with those lines, signed in.
     session() {
         local name=$1
@@ -141,7 +149,7 @@ if [ -n "${SAMPLE_PID:-}" ]; then
             --credentials-fd=3 3< <(cat "$ACCOUNT") > "$W/$name.log" 2>&1 < /dev/null &
         S=$!
         SLOG=$W/$name.log
-        smoke_wait "$SLOG" "signed in to the remote computer" 60 || { fail "$name: no sign-in (see $SLOG)"; return 1; }
+        smoke_wait "$SLOG" "signed in to the remote computer" 60 || { fail "$name: no sign-in (see $SLOG)"; end_session; return 1; }
         sleep 2
     }
     # fullscreen: the session's window's fullscreen_mode (0 or 1).
@@ -172,7 +180,14 @@ walk(json.load(sys.stdin))' "$S"
         fi
         rm -f "$W/alttab" "$W/super"
     }
-    end_session() { swaymsg "[pid=$S] kill" > /dev/null; for _ in $(seq 50); do kill -0 "$S" 2> /dev/null || break; sleep 0.2; done; }
+    # end_session: closed as its window's button does; stopped if it doesn't end, so the
+    # next case's clicks and keys can't reach it.
+    end_session() {
+        swaymsg "[pid=$S] kill" > /dev/null 2>&1
+        for _ in $(seq 50); do kill -0 "$S" 2> /dev/null || return 0; sleep 0.2; done
+        fail "$(basename "$SLOG" .log): still running 10 s after closing its window"
+        kill -TERM "$S" 2> /dev/null; sleep 2; kill -KILL "$S" 2> /dev/null
+    }
 
     if session e4 "screen mode id:i:2" "displayconnectionbar:i:0" "keyboardhook:i:0"; then
         [ "$(fullscreen)" = 1 ] && pass "E4: full screen" || fail "E4: not in full screen"

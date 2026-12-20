@@ -47,22 +47,23 @@ for f in "$BIN/rustytsc" "$BIN/examples/fakesession"; do
     [ -x "$f" ] || { echo "$f is missing: scripts/cargo.sh build -p rustytsc --bins --examples"; exit 2; }
 done
 
+# Only this run's app and fake sessions (see smoke_kill).
 stop_app() {
-    pkill -TERM -f "^$BIN/rustytsc (--new-instance )?--session-output=inherit" 2>/dev/null && sleep 1
-    pkill -f "^$BIN/examples/fakesession" 2>/dev/null
+    smoke_kill TERM "^$BIN/rustytsc " && sleep 1
+    smoke_kill TERM "^$BIN/examples/fakesession"
 }
 stop() {
     stop_app
     [ -n "$WATCH" ] && kill "$WATCH" 2>/dev/null
     smoke_stop_sway
+    kill "${WATCHDOG:-}" 2>/dev/null
 }
 
 trap 'echo "interrupted: stopping the app and sway"; stop; exit 130' INT TERM
-( sleep 240; echo "FAIL: over 4 minutes, stopping"; kill -TERM $$ ) &
-WATCHDOG=$!
+smoke_watchdog 240
 
 rm -rf "$W"; mkdir -p "$W/config/rustytsc" "$W/data"
-smoke_build_helpers || exit 2
+smoke_build_helpers || { stop; exit 2; }
 printf 'full address:s:alpha.invalid\r\nscreen mode id:i:1\r\n' > "$W/Alpha.rdp"
 export XDG_DATA_HOME=$W/data XDG_CONFIG_HOME=$W/config
 # start_watcher: the stand-in notification area, its lines added to watcher.log.
@@ -171,11 +172,16 @@ else
     fi
     timeout 10 "$BIN/rustytsc" --manager < /dev/null > /dev/null 2>&1
     for _ in $(seq 25); do [ "$(windows)" = "$MANAGER;" ] && break; sleep 0.2; done
-    click "$((SWAY_W - 24))" 22; sleep 1.5
-    if [ -z "$(windows)" ] && alive; then
-        pass "the manager closing leaves it there too"
+    # The manager must have come, alone, before its close can mean anything.
+    if [ "$(windows)" = "$MANAGER;" ] && grep -aq "a later start handed over: the connection manager" "$W/app.log"; then
+        click "$((SWAY_W - 24))" 22; sleep 1.5
+        if [ -z "$(windows)" ] && alive; then
+            pass "the manager closing leaves it there too"
+        else
+            fail "after the manager closed: app $(kill -0 "$UNIQUE" 2> /dev/null && echo alive || echo gone), windows [$(windows)]"
+        fi
     else
-        fail "after the manager closed: app $(kill -0 "$UNIQUE" 2> /dev/null && echo alive || echo gone), windows [$(windows)]"
+        fail "rustytsc --manager handed over no manager: windows [$(windows)]"
     fi
     gdbus call --session --dest "$NAME" --object-path /StatusNotifierItem --method org.kde.StatusNotifierItem.Activate 0 0 > /dev/null
     sleep 1.5

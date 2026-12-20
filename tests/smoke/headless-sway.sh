@@ -3,6 +3,39 @@
 # folder, wiped) and ROOT (the repository) first. Needs sway, gcc, wayland-scanner, and
 # grim to take pictures of the output.
 
+# Every process a smoke run starts carries its SMOKE_RUN (inherited), so the run's
+# cleanup signals only those: not your own rustytsc, nor a live run's, though they come
+# from the same build folder.
+export SMOKE_RUN=${SMOKE_RUN:-$$.$RANDOM}
+# smoke_mine ERE: this run's processes whose command line matches.
+smoke_mine() {
+    local p
+    for p in $(pgrep -u "$(id -u)" -f -- "$1"); do
+        tr '\0' '\n' < "/proc/$p/environ" 2> /dev/null | grep -qxF "SMOKE_RUN=$SMOKE_RUN" && echo "$p"
+    done
+}
+# smoke_kill SIGNAL ERE: signal this run's processes whose command line matches (status
+# 1 when there were none).
+smoke_kill() {
+    local pids
+    pids=$(smoke_mine "$2")
+    [ -n "$pids" ] && kill "-$1" $pids 2> /dev/null
+}
+# smoke_watchdog SECS: past SECS, the script is sent TERM (its trap stops what it
+# started). Sets WATCHDOG; `kill $WATCHDOG` takes it away, its sleep with it.
+smoke_watchdog() {
+    local self=$$
+    (
+        trap 'kill $s 2> /dev/null; exit 0' TERM
+        sleep "$1" &
+        s=$!
+        wait $s
+        echo "FAIL: over $(( $1 / 60 )) minutes, stopping"
+        kill -TERM "$self"
+    ) &
+    WATCHDOG=$!
+}
+
 # The output's size; clicks are in its pixels.
 SWAY_W=1600
 SWAY_H=1000

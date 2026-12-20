@@ -20,13 +20,19 @@ bad picture or arguments.
 import sys
 
 
+def die(message):
+    """A picture or arguments it can't use: status 2 (1 is a check that doesn't hold)."""
+    print(f"pix.py: {message}", file=sys.stderr)
+    sys.exit(2)
+
+
 def load(path):
     data = open(path, "rb").read()
     # P6, then width and height, then the maximum value, then the pixels; grim writes one
     # field a line, with no comments.
     magic, size, _, pixels = data.split(b"\n", 3)
     if magic != b"P6":
-        sys.exit(f"{path}: not a binary PPM")
+        die(f"{path}: not a binary PPM")
     w, h = map(int, size.split())
     return w, h, pixels
 
@@ -36,7 +42,7 @@ def boxes_from(args):
     out = []
     while args:
         if args[0] != "--not" or len(args) < 5:
-            sys.exit(f"unexpected arguments: {args}")
+            die(f"unexpected arguments: {args}")
         out.append(tuple(int(a) for a in args[1:5]))
         args = args[5:]
     return out
@@ -58,7 +64,7 @@ def main():
         x0, y0 = max(x0, 0), max(y0, 0)
         x1, y1 = min(x1, w), min(y1, h)
         if x0 >= x1 or y0 >= y1:
-            sys.exit(f"empty box {a[:4]} in a {w}x{h} picture")
+            die(f"empty box {a[:4]} in a {w}x{h} picture")
         return x0, y0, x1, y1
 
     def inside(x, y, skip):
@@ -101,7 +107,10 @@ def main():
         black = sum(max(pixel(x, y)) < 16 for y in range(y0, y1) for x in range(x0, x1))
         print(f"{black / total:.4f} of {total} pixels black")
         sys.exit(0 if black / total <= float(args[4]) else 1)
-    sys.exit(f"unknown command {cmd}")
+    die(f"unknown command {cmd}")
 
 
-main()
+try:
+    main()
+except (OSError, ValueError, IndexError) as e:
+    die(e)

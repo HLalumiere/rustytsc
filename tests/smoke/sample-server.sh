@@ -11,14 +11,20 @@ SAMPLE_HOST=127.0.0.1:$SAMPLE_PORT
 SAMPLE_USER=rustytsc-test
 SAMPLE_PASSWORD=test-server
 
+# smoke_build_server: build it if it isn't (minutes, the first time): before a script
+# starts its watchdog, so the build doesn't eat the test's time.
+smoke_build_server() {
+    [ -x "$HOME/.cache/rustytsc/test-server/server/Sample/sfreerdp-server" ] && return 0
+    echo "building the test server (once; see $W/server-build.log)"
+    bash "$ROOT/scripts/test-server.sh" --build-only > "$W/server-build.log" 2>&1 \
+        || { echo "building the test server failed (see $W/server-build.log)"; return 2; }
+}
+
 # Start it; sets SAMPLE_FP (sha256:aa:bb:…, for --cert-fingerprint) and SAMPLE_PID, and
 # writes the certificate to $W/server.crt. Its output goes to $W/server.log.
 smoke_start_server() {
     local server=$HOME/.cache/rustytsc/test-server/server/Sample/sfreerdp-server
-    if [ ! -x "$server" ]; then
-        bash "$ROOT/scripts/test-server.sh" --build-only > "$W/server-build.log" 2>&1 \
-            || { echo "building the test server failed (see $W/server-build.log)"; return 2; }
-    fi
+    smoke_build_server || return 2
     if (exec 3<>"/dev/tcp/127.0.0.1/$SAMPLE_PORT") 2> /dev/null; then
         echo "port $SAMPLE_PORT is in use (another test server?)"
         return 2

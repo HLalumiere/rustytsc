@@ -46,23 +46,25 @@ for tool in grim swaymsg python3 openssl; do
     command -v "$tool" > /dev/null || { echo "$tool is missing"; exit 2; }
 done
 
+# Only this run's sessions (see smoke_kill), the server and sway.
 stop() {
-    pkill -TERM -f "^$BIN/rustytsc-session " 2> /dev/null && sleep 1
-    pkill -KILL -f "^$BIN/rustytsc-session " 2> /dev/null
+    smoke_kill TERM "^$BIN/rustytsc-session " && sleep 1
+    smoke_kill KILL "^$BIN/rustytsc-session "
     smoke_stop_server
     smoke_stop_sway
+    kill "${WATCHDOG:-}" 2> /dev/null
 }
 trap 'echo "interrupted: stopping the sessions, the server and sway"; stop; exit 130' INT TERM
-( sleep 480; echo "FAIL: over 8 minutes, stopping"; kill -TERM $$ ) &
-WATCHDOG=$!
 
 rm -rf "$W"; mkdir -p "$W"
 smoke_build_helpers || exit 2
-smoke_start_sway < /dev/null || exit 2
+smoke_build_server || exit 2
+smoke_start_sway < /dev/null || { stop; exit 2; }
 # The server's own lines (the size asked for, the pointer, the keys) are at debug level.
 export WLOG_FILTER=com.freerdp.server.sample:DEBUG
 smoke_start_server || { stop; exit 2; }
 unset WLOG_FILTER
+smoke_watchdog 480
 PIX="python3 $ROOT/tests/smoke/pix.py"
 GREY="160 160 160"
 
@@ -173,7 +175,8 @@ if start_session fwb "$W/fwb.rdp" --debug=window; then
     sleep 2.5
     hover 1200 800; sleep 1
     picture b4-full
-    check "B4: full screen, the desktop drawn (grey, the icon at the pointer)" $PIX "$W/b4-full.ppm" near 0 40 1600 1000 $GREY 10 0.95 --not 1200 790 1260 880
+    check "B4: full screen, the desktop drawn" $PIX "$W/b4-full.ppm" near 0 40 1600 1000 $GREY 10 0.95 --not 1200 790 1260 880
+    check "B4: the server's icon at the pointer (the pointer reaches it)" icon_at b4-full 0 0 1600 1000 1200 800 1600 1000
     m=$(mark "$LOG")
     keys 12 28
     if wait_win '\|0\|' 5; then
@@ -197,11 +200,15 @@ if start_session fwb "$W/fwb.rdp" --debug=window; then
         fail "B4: not back in full screen ($(wins))"
     fi
     since "$W/server.log" "$SERVER_MARK" | grep -aq "code:0x001C" && fail "B4: Enter reached the server" || pass "B4: the keys stayed local (no Enter at the server)"
-    [ "$(grep -ac "connecting to 127.0.0.1" "$LOG")" = 1 ] && pass "B4: no reconnection" || fail "B4: it connected again"
+    # One connection all along: the server was asked for a desktop once, nothing reconnected.
+    n=$(since "$W/server.log" "$SERVER_MARK" | grep -ac "Client requested desktop")
+    [ "$n" = 1 ] && ! has "reconnected" && pass "B4: no reconnection" || fail "B4: $n connections at the server, or a reconnection"
 
-    # A13: the bar hides, the top edge brings it back, its Close ends the session.
+    # A13: the bar hides, the top edge brings it back, its Close ends the session. The
+    # bar made anew in full screen hides 1.5 s on, sliding for 0.5 s.
     hover 1200 800
-    smoke_wait "$LOG" "window: bar slides up" 5; sleep 0.8
+    for _ in $(seq 25); do since "$LOG" "$m" | grep -aq "window: bar slides up" && break; sleep 0.2; done
+    sleep 0.8
     picture a13-hidden
     check "A13: the bar hides" $PIX "$W/a13-hidden.ppm" near 600 1 960 6 $GREY 10 0.9
     m=$(mark "$LOG")
@@ -331,19 +338,29 @@ PY
 fi
 
 # --- D4: the CPU drawing path ------------------------------------------------------------
-"$BIN/rustytsc-session" --renderer=shm --capabilities < /dev/null 2>&1 | grep -aq "capability gpu: no" \
-    && pass "D4: --renderer=shm: no GPU" || fail "D4: --renderer=shm still offers the GPU"
+# Without a GPU path here, shm is what every session uses: the renderer checks then tell
+# nothing apart, and are skipped (the drawing checks stand).
+SHM_TELLS=
+grep -aq "capability gpu: yes" "$W/capabilities.txt" && SHM_TELLS=1
+if [ -n "$SHM_TELLS" ]; then
+    "$BIN/rustytsc-session" --renderer=shm --capabilities < /dev/null 2>&1 | grep -aq "capability gpu: no" \
+        && pass "D4: --renderer=shm: no GPU" || fail "D4: --renderer=shm still offers the GPU"
+else
+    echo "SKIP: D4's renderer checks (no GPU path on this machine: every session draws with shm)"
+fi
 smoke_rdp "$W/d4.rdp" "screen mode id:i:1"
 if start_session d4 "$W/d4.rdp" /w:1600 /h:1000 --renderer=shm --stats --debug=stats,window; then
     sleep 1.5
     hover 1000 600; sleep 1; picture d4-a
     hover 300 700; sleep 1; picture d4-b
-    for want in "stats: Renderer   shm (CPU copy)" "stats: Decode     FreeRDP on the CPU (GDI)" "stats: Codec      legacy bitmaps (no graphics pipeline)"; do
-        has "$want" && pass "D4: '$want'" || fail "D4: no '$want'"
-    done
-    for not in "rendering with EGL/GLES" "EGL unavailable" "switching to shm buffers" "graphics: GPU pipeline"; do
-        has "$not" && fail "D4: '$not'" || pass "D4: no '$not'"
-    done
+    if [ -n "$SHM_TELLS" ]; then
+        has "stats: Renderer   shm (CPU copy)" && pass "D4: 'stats: Renderer   shm (CPU copy)'" || fail "D4: no 'stats: Renderer   shm (CPU copy)'"
+        # (The Sample has no graphics pipeline: the Codec and Decode lines read the same
+        # whatever draws, so they prove nothing here.)
+        for not in "rendering with EGL/GLES" "EGL unavailable" "switching to shm buffers"; do
+            has "$not" && fail "D4: '$not'" || pass "D4: no '$not'"
+        done
+    fi
     check "D4: the icon where the pointer is" icon_at d4-a 0 0 1600 1000 1000 600 1600 1000
     check "D4: the rest is the desktop" $PIX "$W/d4-a.ppm" near 0 0 1600 1000 $GREY 10 0.98 --not 0 0 800 270 --not 1000 590 1050 675
     check "D4: where the icon was is repainted" $PIX "$W/d4-b.ppm" near 1010 600 1039 664 $GREY 10 0.98
