@@ -13,7 +13,8 @@ RT_HOST=127.0.0.1:$RT_PORT
 # The one account it signs in.
 RT_USER=rustytsc-test
 RT_PASSWORD=test-server
-RT_BIN=$HOME/.cache/rustytsc/rt-server/rt-server
+# Set by rt_build_server.
+RT_BIN=
 
 # rt_wait FILE PATTERN [SECONDS]: wait until the file has a line matching it (grep -E).
 rt_wait() {
@@ -25,13 +26,15 @@ rt_wait() {
     return 1
 }
 
-# rt_build_server: build it if it isn't, or if its source is newer (seconds; the first
-# time FreeRDP's tree too, minutes): before a script starts its watchdog.
+# rt_build_server: sets RT_BIN, the build of this worktree's rt-server.c against the
+# FreeRDP tree as it is now, built if there is none (seconds; the first time FreeRDP's
+# tree too, minutes): before a script starts its watchdog.
 rt_build_server() {
-    [ -x "$RT_BIN" ] && [ ! "$ROOT/tests/testserver/rt-server.c" -nt "$RT_BIN" ] && return 0
-    echo "building rt-server (see $W/rt-build.log)"
+    [ -n "${RT_BIN:-}" ] && return 0
     bash "$ROOT/scripts/test-server.sh" --build-rt-server > "$W/rt-build.log" 2>&1 \
         || { echo "building rt-server failed (see $W/rt-build.log)"; return 2; }
+    RT_BIN=$(sed -n 's/^built: //p' "$W/rt-build.log" | tail -1)
+    [ -x "$RT_BIN" ] || { echo "no rt-server built (see $W/rt-build.log)"; RT_BIN=; return 2; }
 }
 
 # rt_start_server [--nla] [--restricted-admin] [--remote-guard]: start it with the account
@@ -60,18 +63,29 @@ rt_start_server() {
 
 # rt_command LINE EXPECTED [SECONDS]: give it a command, and wait (5 s, or SECONDS) for
 # its answer, a line matching EXPECTED (grep -E), among the lines after it. A write to a
-# FIFO nobody reads blocks: hence the timeout.
+# FIFO nobody reads blocks: hence the timeout. Unanswered, the command is cancelled (and
+# the cancel answered before it returns), so that a connection command no session took
+# doesn't end the next case's session.
 rt_command() {
-    local m
+    local m i
     m=$(wc -l < "$W/rt-server.log")
-    timeout 5 bash -c 'printf "%s\n" "$1" > "$2"' _ "$1" "$W/rt-control" || { echo "rt-server took no command"; return 1; }
-    local i
+    rt_send "$1" || return 1
     for i in $(seq $(( ${3:-5} * 5 ))); do
         tail -n +"$(( m + 1 ))" "$W/rt-server.log" | grep -aqE "$2" && return 0
         sleep 0.2
     done
-    echo "rt-server didn't answer '$1' with /$2/"
+    echo "rt-server didn't answer '$1' with /$2/: cancelled"
+    m=$(wc -l < "$W/rt-server.log")
+    rt_send cancel || return 1
+    for i in $(seq 25); do
+        tail -n +"$(( m + 1 ))" "$W/rt-server.log" | grep -aqE "^rt-server: control: (cancelled|nothing queued)" && return 1
+        sleep 0.2
+    done
+    echo "rt-server didn't answer 'cancel'"
     return 1
+}
+rt_send() {
+    timeout 5 bash -c 'printf "%s\n" "$1" > "$2"' _ "$1" "$W/rt-control" || { echo "rt-server took no command"; return 1; }
 }
 
 rt_stop_server() {
