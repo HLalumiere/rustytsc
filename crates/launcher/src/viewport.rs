@@ -598,6 +598,7 @@ impl Viewport {
                         self.send(&ToSession::Release { pool, buffer: b });
                     }
                     all.extend(d);
+                    cap_damage(&mut all);
                 }
                 *inner.pending.borrow_mut() = Some((buffer, all));
                 inner.area.queue_render();
@@ -1140,6 +1141,22 @@ fn panel_rect(at: (u32, u32), size: (u32, u32), k: f64) -> (i32, i32, i32, i32) 
     (px(at.0), px(at.1), px(size.0), px(size.1))
 }
 
+/// Most rectangles kept for one draw. Frames that arrive while the tab isn't drawn
+/// (a background tab never is) add theirs up; past this many, one rectangle around all
+/// of them uploads the same picture at a bounded cost.
+const MAX_DAMAGE: usize = 16;
+
+fn cap_damage(all: &mut Vec<Rect>) {
+    if all.len() <= MAX_DAMAGE {
+        return;
+    }
+    let x = all.iter().map(|r| r.x).min().unwrap_or(0);
+    let y = all.iter().map(|r| r.y).min().unwrap_or(0);
+    let right = all.iter().map(|r| r.x.saturating_add(r.width)).max().unwrap_or(0);
+    let bottom = all.iter().map(|r| r.y.saturating_add(r.height)).max().unwrap_or(0);
+    *all = vec![Rect { x, y, width: right - x, height: bottom - y }];
+}
+
 /// Copy `damage` of buffer `b` into the texture (all of it when the size changed).
 unsafe fn upload(g: &mut Gl, b: &Buf, damage: &[Rect]) {
     let gl = &g.gl;
@@ -1188,6 +1205,27 @@ mod tests {
         let k = 1918.0 / 1199.0;
         assert_eq!(panel_rect((10, 20), (160, 48), k), (16, 32, 256, 77));
         assert_eq!(panel_rect((10, 20), (160, 48), 1.0), (10, 20, 160, 48));
+    }
+
+    #[test]
+    fn damage_stays_bounded() {
+        let r = |x, y, width, height| Rect { x, y, width, height };
+        let mut all: Vec<Rect> = (0..MAX_DAMAGE as u32).map(|i| r(i, 0, 1, 1)).collect();
+        cap_damage(&mut all);
+        assert_eq!(all.len(), MAX_DAMAGE);
+        all.push(r(100, 50, 20, 10));
+        cap_damage(&mut all);
+        assert_eq!(all, vec![r(0, 0, 120, 60)]);
+        // Thousands of frames still end up as one rectangle.
+        for _ in 0..10_000 {
+            all.extend([r(5, 5, 1280, 720); 4]);
+            cap_damage(&mut all);
+            assert!(all.len() <= MAX_DAMAGE);
+        }
+        assert_eq!(all, vec![r(0, 0, 1285, 725)]);
+        let mut big = vec![r(u32::MAX - 1, 0, 10, 1); MAX_DAMAGE + 1];
+        cap_damage(&mut big);
+        assert_eq!(big, vec![r(u32::MAX - 1, 0, 1, 1)]);
     }
 
     #[test]
