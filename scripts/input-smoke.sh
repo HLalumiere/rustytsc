@@ -219,8 +219,7 @@ case_E3() {
     local m
     m=$(server_mark)
     pointer @800,600 s300 c272 s150 c273 s150 c274 s150 c275 s150 c276 s150 \
-        d272 s100 d273 s100 u273 s100 u272 s150 v1 s150 v-1 s150 h1 s150 h-1 s150 V7.5 s150 H-15 s500
-    sevents "$m" mouse ext > "$W/got"
+        d272 s100 d273 s100 u273 s100 u272 s150 v1 s150 v-1 s150 h1 s150 h-1 s150 V7.5 s150 H-15 s300
     cat > "$W/e3.want" <<'EOF'
 mouse 9000 800 500
 mouse 1000 800 500
@@ -243,6 +242,7 @@ mouse 0588 0 0
 mouse 03C4 0 0
 mouse 0588 0 0
 EOF
+    settled 5 events_are "$W/e3.want" "$m" mouse ext
     same "E3: every button, the chord and the wheels reach the server, at the pointer's place in the window" "$W/e3.want"
     sevents "$m" mouse --moves | grep -q "^mouse 0800 800 500$" && pass "E3: the pointer is at window-local 800,500 (not the output's 800,600)" \
         || fail "E3: no move to 800,500 ($(sevents "$m" mouse --moves | grep 0800 | head -3 | tr '\n' ';'))"
@@ -271,8 +271,8 @@ case_E6() {
     grim -c -t ppm -o HEADLESS-1 "$W/e6-locked.ppm"
     m=$(server_mark)
     pointer '>30,0' s100 '>0,20' s100 '>2.5,0' s100 '>2.5,0' s100 c272 s300
-    sevents "$m" mouse rel > "$W/got"
     printf '%s\n' "rel 0800 30 0" "rel 0800 0 20" "rel 0800 2 0" "rel 0800 3 0" "rel 9000 0 0" "rel 1000 0 0" > "$W/e6.want"
+    settled 5 events_are "$W/e6.want" "$m" mouse rel
     same "E6: locked, motion goes as deltas (2.5 + 2.5 as 2 then 3) and the click as a relative button, nothing absolute" "$W/e6.want"
     sevents "$m" mouse --moves | grep -q . && fail "E6: absolute moves while locked: $(sevents "$m" mouse --moves | head -3 | tr '\n' ';')" \
         || pass "E6: no absolute move while locked (the remote cursor stays put)"
@@ -282,7 +282,8 @@ case_E6() {
     m=$(server_mark)
     pointer @1000,600 s300
     grim -c -t ppm -o HEADLESS-1 "$W/e6-released.ppm"
-    sevents "$m" mouse --moves | grep -q "^mouse 0800 1000 500$" && pass "E6: released, moves are absolute again" \
+    moved() { sevents "$m" mouse --moves | grep -q "^mouse 0800 1000 500$"; }
+    settled 3 moved && pass "E6: released, moves are absolute again" \
         || fail "E6: no absolute move to 1000,500 after the release ($(sevents "$m" mouse rel --moves | head -3 | tr '\n' ';'))"
     nothing_held "E6: no button left down" "$m"
     # The cursor where the pointer is: drawn when free, gone when locked. Without a
@@ -328,19 +329,22 @@ case_E1() {
         "key 0200 001D" "key 0000 0045" "key 8200 001D" "key 8000 0045" \
         "key 0000 001D" "key 0100 0046" "key 8100 0046" "key 8000 001D" >> "$W/e1.want"
     m=$(server_mark)
-    kb "${a[@]}" s300 +42 m1 +30 -30 +3 -3 +53 -53 m0 -42 s300 +119 -119 s300 +29 m4 s100 +119 -119 m0 -29 s500
-    sevents "$m" key unicode sync > "$W/got"
+    kb "${a[@]}" s300 +42 m1 +30 -30 +3 -3 +53 -53 m0 -42 s300 +119 -119 s300 +29 m4 s100 +119 -119 m0 -29 s300
+    settled 5 events_are "$W/e1.want" "$m" key unicode sync
     same "E1: every key reaches the server as its scancode, pressed then released (Shift held over A, 2 and /; Pause; Ctrl+Break)" "$W/e1.want"
     nothing_held "E1: no key left down after typing" "$m"
 
     m=$(server_mark)
     kb +42 m1 s200 +30 s250
     wait_server "code:0x001E)" 3 "$m" || fail "E1: the held A didn't reach the server"
-    swaymsg workspace 2 > /dev/null; sleep 0.6
-    swaymsg workspace 1 > /dev/null; sleep 0.6
+    # Away until the server has Shift let go, and a while more (a repeat would show).
+    swaymsg workspace 2 > /dev/null
+    wait_server "(flags:0x8000 code:0x002A)" 3 "$m"; sleep 0.6
+    # Back once the focus-in has reached it.
+    swaymsg workspace 1 > /dev/null
+    wait_server "Client sent a synchronize event" 3 "$m"
     kb -30 -42 m0 s300 +30 -30 s300     # let go of A and Shift, then A again
-    sevents "$m" key sync > "$W/e1b.got"
-    python3 - "$W/e1b.got" <<'PY' > "$W/e1b.out"
+    cat > "$W/e1b.py" <<'PY'
 import sys
 ev = [l.split() for l in open(sys.argv[1]).read().splitlines()]
 down = lambda e: e[0] == "key" and not int(e[1], 16) & 0x8000
@@ -360,6 +364,13 @@ res["nothing pressed"] = (last > s and not any(down(e) for e in ev[s:last]) and 
 for k, (ok, what) in res.items():
     print(("PASS" if ok else "FAIL"), k + ":", what)
 PY
+    # Once the last A has reached the server (or 5 s).
+    e1b_read() {
+        sevents "$m" key sync > "$W/e1b.got"
+        python3 "$W/e1b.py" "$W/e1b.got" > "$W/e1b.out"
+        ! grep -q "^FAIL" "$W/e1b.out" && [ "$(tail -n 1 "$W/e1b.got")" = "key 8000 001E" ]
+    }
+    settled 5 e1b_read
     e1b() { grep -q "^PASS $1:" "$W/e1b.out" && pass "E1: $2 ($(grep "^.... $1:" "$W/e1b.out" | cut -d: -f2-))" || fail "E1: $2: $(grep "$1:" "$W/e1b.out" || cat "$W/e1b.out")"; }
     e1b released "Shift and A held when focus leaves are released on the server"
     e1b "no repeat" "no repeat once focus left"
@@ -371,20 +382,26 @@ PY
 # them in the focus-in on return, before the next key; Caps turned off while focused: at
 # once; both off elsewhere: off on return. (sync: Num Lock 2, Caps Lock 4.)
 case_E2() {
-    local m
+    local m r
     focus_session
     kb l0 s300
     m=$(server_mark)
     swaymsg workspace 2 > /dev/null; sleep 0.5
     kb l18 s300                         # Caps (2) and Num (16) locked elsewhere
-    swaymsg workspace 1 > /dev/null; sleep 0.8
+    # Back, and the focus-in at the server (up to 3 s: a session that held it back until
+    # the next key would still send it before that key).
+    r=$(server_mark); swaymsg workspace 1 > /dev/null
+    wait_server "Client sent a synchronize event" 3 "$r"
     kb +30 -30 s300 l16 s500            # A, then Caps off here
     swaymsg workspace 2 > /dev/null; sleep 0.5
     kb l0 s300                          # both off elsewhere
-    swaymsg workspace 1 > /dev/null; sleep 0.8
+    r=$(server_mark); swaymsg workspace 1 > /dev/null
+    wait_server "Client sent a synchronize event" 3 "$r"
     kb +30 -30 s300
-    sevents "$m" key sync | grep -vE "^key 8" > "$W/got"
     printf '%s\n' "sync 6" "key 0000 001E" "sync 2" "sync 0" "key 0000 001E" > "$W/e2.want"
+    # The presses and the syncs (once the last A is there, or 5 s).
+    e2_read() { sevents "$m" key sync > "$W/e2.all"; grep -vE "^key 8" "$W/e2.all" > "$W/got"; cmp -s "$W/e2.want" "$W/got"; }
+    settled 5 e2_read
     same "E2: locks set elsewhere reach the server on return before the next key (sync 6), Caps off while focused at once (2), both off elsewhere on return (0)" "$W/e2.want"
 }
 
@@ -414,12 +431,8 @@ case_R5() {
         kb l0 s300; end_session 0; return
     fi
     sleep 1
-    kb +34 -34 s1500                    # g: the server deactivates and reactivates
-    sleep 1
-    sevents "$m0" sync key desktop > "$W/r5.got"
-    grep -c "^desktop " "$W/r5.got" | grep -qx 2 && pass "R5: two connections at the server (the first, the reconnected one)" \
-        || fail "R5: $(grep -c "^desktop " "$W/r5.got") connection(s) at the server, not 2"
-    python3 - "$W/r5.got" <<'PY' > "$W/r5.out"
+    kb +34 -34 s300                     # g: the server deactivates and reactivates
+    cat > "$W/r5.py" <<'PY'
 import sys
 ev = open(sys.argv[1]).read().splitlines()
 desk = [i for i, e in enumerate(ev) if e.startswith("desktop ")]
@@ -432,15 +445,30 @@ print("reconnect", "PASS" if len(desk) > 1 and first_sync(d2) == "sync 6" else "
 g = next((i for i, e in enumerate(ev) if i > d2 and e == "key 0000 0022"), None)
 print("reactivation", "PASS" if g is not None and first_sync(g) == "sync 6" else "FAIL",
       "no g at the server" if g is None else first_sync(g))
+# And no focus-in after the reconnect says otherwise (the locks sent, then all off).
+after = [e for e in ev[d2 + 1:] if e.startswith("sync ")]
+print("kept", "PASS" if after and set(after) == {"sync 6"} else "FAIL", "; ".join(after) or "none")
 PY
+    # Once the reactivation's focus-in is there (or 10 s), and a second more for one that
+    # might follow it.
+    r5_read() {
+        sevents "$m0" sync key desktop > "$W/r5.got"
+        python3 "$W/r5.py" "$W/r5.got" > "$W/r5.out"
+        ! grep -q " FAIL" "$W/r5.out"
+    }
+    settled 10 r5_read; sleep 1; r5_read
+    grep -c "^desktop " "$W/r5.got" | grep -qx 2 && pass "R5: two connections at the server (the first, the reconnected one)" \
+        || fail "R5: $(grep -c "^desktop " "$W/r5.got") connection(s) at the server, not 2"
     r5() { grep -q "^$1 PASS" "$W/r5.out" && pass "R5: $2 ($(grep "^$1 " "$W/r5.out" | cut -d' ' -f3-))" || fail "R5: $2: $(grep "^$1 " "$W/r5.out" | cut -d' ' -f2-)"; }
     r5 locks "the locks reach the server (sync 6)"
     r5 reconnect "after the reconnect, the focus-in keeps them (sync 6)"
     r5 reactivation "after the server's reactivation too (sync 6)"
+    r5 kept "and no focus-in since turns them off (every sync 6)"
     # Still there, and still typing: the locks off go at once.
     g=$(server_mark)
-    kb l0 s500
-    sevents "$g" sync | grep -qx "sync 0" && kill -0 "$SPID" 2> /dev/null && pass "R5: the session goes on after both (the locks off reach the server)" \
+    kb l0 s300
+    off() { sevents "$g" sync | grep -qx "sync 0"; }
+    settled 5 off && kill -0 "$SPID" 2> /dev/null && pass "R5: the session goes on after both (the locks off reach the server)" \
         || fail "R5: the session didn't go on ($(tail -2 "$LOG" | tr '\n' ';'))"
     end_session 0
 }
