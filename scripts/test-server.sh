@@ -13,7 +13,8 @@
 #
 # The Sample server speaks TLS without NLA and draws with RemoteFX or NSCodec surface
 # bits, not the graphics pipeline: this covers the session's classic drawing path, its
-# host protocol and input, not H.264. Its first run builds the server (a few minutes)
+# host protocol and input, not H.264. It takes any account, so the copy built here
+# listens on 127.0.0.1 only. Its first run builds the server (a few minutes)
 # into ~/.cache/rustytsc/test-server, apart from the product's FreeRDP. Runs side by side
 # (other worktrees, other smoke scripts) share that tree: the builds take turns
 # (~/.cache/rustytsc/test-server.lock), and nothing is built while a run holds the lock
@@ -23,7 +24,9 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SRC=$ROOT/vendor/FreeRDP
 BUILD=$HOME/.cache/rustytsc/test-server
-SERVER=$BUILD/server/Sample/sfreerdp-server
+# FreeRDP's own build of the Sample, and the copy of it that is run (see below).
+SAMPLE=$BUILD/server/Sample/sfreerdp-server
+SERVER=$BUILD/rustytsc-loopback/sfreerdp-server
 BIN=${CARGO_TARGET_DIR:-$HOME/.cache/rustytsc/target}/debug
 PORT=${PORT:-33890}
 W=$(mktemp -d /tmp/rt-test-server.XXXXXX)
@@ -47,7 +50,7 @@ if ! flock -n 7; then
     echo "Waiting for another run's build of the test server..."
     flock -w 1800 7 || fail "another run held $BUILD.lock for 30 minutes"
 fi
-if [ ! -x "$SERVER" ]; then
+if [ ! -x "$SAMPLE" ]; then
     echo "Building FreeRDP's Sample server (once)..."
     cmake -S "$SRC" -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
         -DWITH_CLIENT=OFF -DWITH_CLIENT_COMMON=OFF -DWITH_CLIENT_CHANNELS=OFF \
@@ -63,6 +66,37 @@ if [ ! -x "$SERVER" ]; then
     # The revision it was built from, for rt-server (below): FreeRDP's own version.h says
     # "n/a" when the checkout's .git is a file (a submodule as CI and clones make it).
     git -C "$SRC" rev-parse HEAD > "$BUILD/rustytsc-freerdp-rev" 2> /dev/null || rm -f "$BUILD/rustytsc-freerdp-rev"
+fi
+# The Sample opens its listener with no address, which binds every interface: anyone on
+# the network could reach a server that takes any account. What runs is a copy that binds
+# 127.0.0.1 only: the Sample's own sources, copied from those ninja built it from, with
+# that one call changed, then compiled and linked by the commands ninja has for the
+# original (the same flags and libraries). FreeRDP's sources and its own build of the
+# Sample stay as they are. Seconds; again only when the Sample is built again.
+if [ ! -x "$SERVER" ] || [ "$SAMPLE" -nt "$SERVER" ]; then
+    echo "Building the test server's copy that listens on 127.0.0.1 only..."
+    OBJ=server/Sample/CMakeFiles/sfreerdp-server.dir/
+    CMDS=$(ninja -C "$BUILD" -t commands sfreerdp-server | grep -F "$OBJ") || fail "no build commands for the Sample in $BUILD"
+    SDIR=$(sed -n 's#.* -c \(/[^ ]*\)/sfreerdp\.c$#\1#p' <<< "$CMDS")
+    [ -n "$SDIR" ] && [ -f "$SDIR/sfreerdp.c" ] \
+        || fail "the sources $BUILD was built from ('$SDIR') are gone: rm -rf $BUILD to build it again"
+    LOOP=$BUILD/rustytsc-loopback
+    rm -rf "$LOOP/obj" "$LOOP"/*.[ch]
+    mkdir -p "$LOOP/obj"
+    cp "$SDIR"/*.c "$SDIR"/*.h "$LOOP/"
+    sed -i 's/instance->Open(instance, nullptr, /instance->Open(instance, "127.0.0.1", /' "$LOOP/sfreerdp.c"
+    grep -qF 'instance->Open(instance, "127.0.0.1", ' "$LOOP/sfreerdp.c" \
+        || fail "the Sample's sfreerdp.c no longer opens its listener as expected: change the patch above"
+    while IFS= read -r c; do
+        c=${c//"$OBJ"/rustytsc-loopback/obj/}
+        c=${c//"$SDIR/"/"$LOOP/"}
+        c=${c//"-o server/Sample/sfreerdp-server "/"-o rustytsc-loopback/sfreerdp-server.$$ "}
+        (cd "$BUILD" && sh -c "$c") >> "$W/loopback.log" 2>&1 \
+            || { tail -30 "$W/loopback.log"; rm -f "$SERVER.$$"; fail "building the test server's copy"; }
+    done <<< "$CMDS"
+    [ -x "$SERVER.$$" ] || fail "no link command for the Sample in $BUILD"
+    # Moved into place whole: another run may be starting the one there.
+    mv -f "$SERVER.$$" "$SERVER"
 fi
 # rt-server: its C files (tests/testserver) against this tree's libraries and the headers
 # of the FreeRDP they were built from, into a folder of its own (the tree stays as it is:

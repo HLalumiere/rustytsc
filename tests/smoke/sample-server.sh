@@ -14,7 +14,7 @@ SAMPLE_PASSWORD=test-server
 # smoke_build_server: build it if it isn't (minutes, the first time): before a script
 # starts its watchdog, so the build doesn't eat the test's time.
 smoke_build_server() {
-    [ -x "$HOME/.cache/rustytsc/test-server/server/Sample/sfreerdp-server" ] && return 0
+    [ -x "$HOME/.cache/rustytsc/test-server/rustytsc-loopback/sfreerdp-server" ] && return 0
     echo "building the test server (once; see $W/server-build.log)"
     bash "$ROOT/scripts/test-server.sh" --build-only > "$W/server-build.log" 2>&1 \
         || { echo "building the test server failed (see $W/server-build.log)"; return 2; }
@@ -27,7 +27,8 @@ smoke_build_server() {
 # killed with no cleanup (KILL) doesn't keep the port; an hour when the script was given
 # --keep (its KEEP).
 smoke_start_server() {
-    local server=$HOME/.cache/rustytsc/test-server/server/Sample/sfreerdp-server
+    # The copy that listens on 127.0.0.1 only (scripts/test-server.sh builds it).
+    local server=$HOME/.cache/rustytsc/test-server/rustytsc-loopback/sfreerdp-server
     local life=${SAMPLE_LIFETIME:-660}
     [ "${KEEP:-}" = --keep ] && life=${SAMPLE_LIFETIME:-3600}
     smoke_build_server || return 2

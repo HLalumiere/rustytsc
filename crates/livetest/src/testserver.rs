@@ -4,7 +4,9 @@
 //! offers sound and the microphone, but no clipboard, drives, printers or RemoteApp. Its
 //! certificate is made for the run and thrown away after.
 //!
-//! `scripts/test-server.sh --build-only` builds it once, outside the product's FreeRDP.
+//! `scripts/test-server.sh --build-only` builds it once, outside the product's FreeRDP,
+//! and with it the copy that is run: the Sample's sources with its listener bound to
+//! 127.0.0.1 instead of every interface, since it takes any account.
 
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::process::CommandExt;
@@ -12,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// The port it listens on (127.0.0.1 only), unless `RUSTYTSC_LIVE_PORT` names another
+/// The port it listens on (on 127.0.0.1 only: see `binary`), unless `RUSTYTSC_LIVE_PORT` names another
 /// (a smoke run beside a live one, or beside another smoke run). The keyring cases'
 /// credentials are saved by host name alone, so they hold on either.
 pub const PORT: u16 = 33890;
@@ -49,10 +51,11 @@ pub struct TestServer {
     pub pem: String,
 }
 
-/// The built server.
+/// The built server: the copy of the Sample that binds 127.0.0.1 only (the Sample itself
+/// binds every interface; `scripts/test-server.sh` builds the copy).
 fn binary() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    Some(Path::new(&home).join(".cache/rustytsc/test-server/server/Sample/sfreerdp-server"))
+    Some(Path::new(&home).join(".cache/rustytsc/test-server/rustytsc-loopback/sfreerdp-server"))
 }
 
 impl TestServer {
