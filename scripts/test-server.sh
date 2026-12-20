@@ -9,7 +9,7 @@
 #   scripts/test-server.sh --build-only   only build the server (the live test runner uses it)
 #   scripts/test-server.sh --build-rt-server
 #                                         only build our own test server, rt-server
-#                                         (tests/testserver/rt-server.c, tests/smoke/rt-server.sh)
+#                                         (tests/testserver, tests/smoke/rt-server.sh)
 #
 # The Sample server speaks TLS without NLA and draws with RemoteFX or NSCodec surface
 # bits, not the graphics pipeline: this covers the session's classic drawing path, its
@@ -64,15 +64,15 @@ if [ ! -x "$SERVER" ]; then
     # "n/a" when the checkout's .git is a file (a submodule as CI and clones make it).
     git -C "$SRC" rev-parse HEAD > "$BUILD/rustytsc-freerdp-rev" 2> /dev/null || rm -f "$BUILD/rustytsc-freerdp-rev"
 fi
-# rt-server: one C file against this tree's libraries and the headers of the FreeRDP they
-# were built from, into a folder of its own (the tree stays as it is: a Sample may be
-# running from it). The binary is named after what it is built from (the source, the
-# libraries it links and their revision, the command), so another worktree's rt-server.c,
-# or this tree rebuilt against another FreeRDP, gets a build of its own: seconds. The last
-# line says which: "built: PATH".
+# rt-server: its C files (tests/testserver) against this tree's libraries and the headers
+# of the FreeRDP they were built from, into a folder of its own (the tree stays as it is:
+# a Sample may be running from it). The binary is named after what it is built from (the
+# sources, the libraries it links and their revision, the command), so another worktree's
+# rt-server, or this tree rebuilt against another FreeRDP, gets a build of its own:
+# seconds. The last line says which: "built: PATH".
 if [ "${1:-}" = --build-rt-server ]; then
     RT_DIR=$HOME/.cache/rustytsc/rt-server
-    RT_SRC=$ROOT/tests/testserver/rt-server.c
+    RT_SRCS=("$ROOT"/tests/testserver/*.c)
     # rt-server reads and writes FreeRDP's structures (the peer, its context and update)
     # directly, so headers of another FreeRDP than the libraries' would compile and then
     # misbehave. The tree says which revision it was built from; the headers come from the
@@ -92,12 +92,15 @@ if [ "${1:-}" = --build-rt-server ]; then
         tried+=" $f (at $head)"
     done
     [ -n "$FSRC" ] || fail "the test server's libraries are FreeRDP $REV, but no FreeRDP headers at that revision:${tried:- none found (git submodule update --init)}. rm -rf $BUILD to build it again from $SRC"
-    RT_ARGS=(-std=gnu11 -O1 -g -Wall -Wextra -Wno-deprecated-declarations "$RT_SRC"
-        -I"$FSRC/include" -I"$FSRC/winpr/include" -I"$BUILD/include" -I"$BUILD/winpr/include"
-        -L"$BUILD/libfreerdp" -L"$BUILD/winpr/libwinpr" -Wl,-rpath,"$BUILD/libfreerdp:$BUILD/winpr/libwinpr"
-        -lfreerdp3 -lwinpr3)
-    KEY=$( { sha256sum < "$RT_SRC"
-             stat -L -c '%d %i %s %Y %n' "$BUILD/libfreerdp/libfreerdp3.so" "$BUILD/winpr/libwinpr/libwinpr3.so"
+    # The server's channels (cliprdr, rdpsnd, disp, rdpdr, ...) are in libfreerdp-server3.
+    RT_ARGS=(-std=gnu11 -O1 -g -Wall -Wextra -Wno-deprecated-declarations "${RT_SRCS[@]}"
+        -I"$ROOT/tests/testserver" -I"$FSRC/include" -I"$FSRC/winpr/include" -I"$BUILD/include"
+        -I"$BUILD/winpr/include" -L"$BUILD/server/common" -L"$BUILD/libfreerdp" -L"$BUILD/winpr/libwinpr"
+        -Wl,-rpath,"$BUILD/server/common:$BUILD/libfreerdp:$BUILD/winpr/libwinpr"
+        -lfreerdp-server3 -lfreerdp3 -lwinpr3 -lm)
+    KEY=$( { cat "${RT_SRCS[@]}" "$ROOT"/tests/testserver/*.h | sha256sum
+             stat -L -c '%d %i %s %Y %n' "$BUILD/libfreerdp/libfreerdp3.so" "$BUILD/winpr/libwinpr/libwinpr3.so" \
+                 "$BUILD/server/common/libfreerdp-server3.so"
              echo "$REV"
              printf '%s\n' "${RT_ARGS[@]}"; } | sha256sum | cut -c1-16)
     RT_OUT=$RT_DIR/rt-server-$KEY
@@ -112,7 +115,7 @@ if [ "${1:-}" = --build-rt-server ]; then
         find "$RT_DIR" -maxdepth 1 -name 'rt-server-*' ! -name "rt-server-$KEY" -mtime +7 -delete 2> /dev/null || true
     else
         # Used again: its date is its last use, so that the prune above means "unused for
-        # a week", not "built a week ago" (a worktree whose rt-server.c hasn't changed).
+        # a week", not "built a week ago" (a worktree whose sources haven't changed).
         touch "$RT_OUT"
     fi
     rm -rf "$W"

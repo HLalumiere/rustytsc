@@ -1,5 +1,5 @@
 # Shared by the smoke scripts that sign in for real, sourced after headless-sway.sh:
-# rt-server, our own test server (tests/testserver/rt-server.c), on this machine. Unlike
+# rt-server, our own test server (tests/testserver), on this machine. Unlike
 # FreeRDP's Sample it checks the password (NLA against the one account it is given), can
 # offer restricted admin and Remote Credential Guard, logs what reached it in plain
 # lines ("rt-server: ..."), and takes commands through a FIFO: ending the session as a
@@ -29,7 +29,7 @@ rt_wait() {
     return 1
 }
 
-# rt_build_server: sets RT_BIN, the build of this worktree's rt-server.c against the
+# rt_build_server: sets RT_BIN, the build of this worktree's tests/testserver against the
 # FreeRDP tree as it is now, built if there is none (seconds; the first time FreeRDP's
 # tree too, minutes): before a script starts its watchdog.
 rt_build_server() {

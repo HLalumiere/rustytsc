@@ -1,5 +1,5 @@
 /**
- * rt-server: rustytsc's own test server (docs/SMOKE-PLAN.md), stage 1.
+ * rt-server: rustytsc's own test server (docs/SMOKE-PLAN.md).
  *
  * Derived from FreeRDP's Test Server, vendor/FreeRDP/server/Sample/sfreerdp.c:
  *
@@ -23,10 +23,12 @@
  * grey desktop (RemoteFX or NSCodec surface bits), and drops the icon, replay, the debug
  * channel, sound, the microphone and the hot keys. It adds sign-in through NLA against a
  * SAM file it writes itself, restricted admin and Remote Credential Guard support, one
- * plain line per event on stdout ("rt-server: ..."), and a FIFO of commands.
+ * plain line per event on stdout ("rt-server: ..."), a FIFO of commands, and channel
+ * modules of their own files (rt-server.h: the clipboard, sound, the display and the
+ * devices).
  *
  *   rt-server --port=N --cert=FILE --key=FILE [--nla --account=USER:PASSWORD]
- *             [--restricted-admin] [--remote-guard] [--control=FIFO]
+ *             [--restricted-admin] [--remote-guard] [--control=FIFO] [module options]
  *
  * It listens on 127.0.0.1 only. With --nla, NLA is the only security offered (no TLS to
  * fall back to), and the account is the only one that signs in. The FIFO takes one
@@ -39,6 +41,15 @@
  *   cancel                                         drops a queued command no connection
  *                                                  took; answered "control: cancelled
  *                                                  "COMMAND"" or "control: nothing queued"
+ *   WORD ...                                       a module's command (its `words`), for
+ *                                                  the next (or current) signed-in
+ *                                                  connection, queued as above
+ *   @N COMMAND                                     a connection command or a module's, for
+ *                                                  connection N only, signed in: answered
+ *                                                  "control: queued "COMMAND" for N", or
+ *                                                  "control: no signed-in connection N",
+ *                                                  or "control: connection N is busy" (it
+ *                                                  hasn't taken the one before)
  *   quit                                           the server exits
  * Anything else is answered "control: unknown command ...".
  * The password is never printed: only whether one reached the server.
@@ -75,23 +86,27 @@
 #include <freerdp/crypto/certificate.h>
 #include <freerdp/crypto/privatekey.h>
 
+#include "rt-server.h"
+
 /* How long a connection waits for the client to hang up after its Close. */
 #define CLOSE_WAIT_MS 10000
 
-typedef struct
+/* The desktop's drawing: RemoteFX or NSCodec surface bits, at the size it was set for. */
+struct rt_codec
 {
-	rdpContext _p;
 	RFX_CONTEXT* rfx;
 	NSC_CONTEXT* nsc;
 	wStream* s;
-	HANDLE vcm;
-	BOOL activated;
-	BOOL logged_on;
-	BOOL closing;          /* Close sent: wait for the client to hang up */
-	UINT64 close_deadline; /* GetTickCount64() past which it stops waiting */
-	unsigned id;
-	UINT32 frame_id;
-} rtPeerContext;
+	UINT32 width, height;
+};
+
+/* The channel modules, in the order their hooks are called (rt-server.h). */
+static const rtModule* const modules[] = { &rt_clip_module, &rt_sound_module,
+	                                       &rt_display_module, &rt_devices_module };
+#define MODULE_COUNT (sizeof(modules) / sizeof(modules[0]))
+
+/* Connections that can take a command of their own (@N): signed in, by id. */
+#define MAX_PEERS 64
 
 static struct
 {
@@ -99,23 +114,56 @@ static struct
 	const char* key;
 	char sam[MAX_PATH];
 	BOOL nla, restricted_admin, remote_guard;
-	CRITICAL_SECTION lock; /* guards the flags above (set) and the pending command */
-	char pending[128];
+	CRITICAL_SECTION lock; /* guards the flags above (set), the pending commands and peers */
+	char pending[RT_COMMAND_MAX];
 	HANDLE command; /* manual reset: a command waits in `pending` */
 	unsigned connections;
+	rtPeerContext* peers[MAX_PEERS];
 } rt;
 
-/* One line per event, whole, at once (the smoke scripts read it as it grows). */
-WINPR_ATTR_FORMAT_ARG(1, 2)
-static void say(WINPR_FORMAT_ARG const char* fmt, ...)
+void rt_say(const char* fmt, ...)
 {
-	char line[512];
+	char line[1000];
 	va_list ap;
 	va_start(ap, fmt);
 	(void)vsnprintf(line, sizeof(line), fmt, ap);
 	va_end(ap);
 	(void)fprintf(stdout, "rt-server: %s\n", line);
 	(void)fflush(stdout);
+}
+#define say rt_say
+
+void rt_wake(rtPeerContext* c)
+{
+	(void)SetEvent(c->wake);
+}
+
+/* The module whose `words` include the line's first word, or NULL. */
+static const rtModule* module_for(const char* line)
+{
+	const size_t n = strcspn(line, " ");
+	for (size_t i = 0; i < MODULE_COUNT; i++)
+	{
+		const char* w = modules[i]->words;
+		while (w && *w)
+		{
+			const size_t k = strcspn(w, " ");
+			if (k == n && n > 0 && strncmp(w, line, n) == 0)
+				return modules[i];
+			w += k;
+			w += strspn(w, " ");
+		}
+	}
+	return NULL;
+}
+
+/* A connection command (not a module's): logoff, disconnect, drop, errinfo HEX. */
+static BOOL connection_command(const char* line)
+{
+	unsigned long code = 0;
+	char extra[2] = { 0 };
+	return strcmp(line, "logoff") == 0 || strcmp(line, "disconnect") == 0 ||
+	       strcmp(line, "drop") == 0 || sscanf(line, "errinfo %lx %1s", &code, extra) == 1;
 }
 
 static const char* on_off(BOOL b)
@@ -152,35 +200,64 @@ static void rt_context_free(freerdp_peer* client, rdpContext* ctx)
 	WINPR_UNUSED(client);
 	if (!c)
 		return;
-	Stream_Free(c->s, TRUE);
-	rfx_context_free(c->rfx);
-	nsc_context_free(c->nsc);
+	for (size_t i = MODULE_COUNT; i-- > 0;)
+		if (modules[i]->free)
+			modules[i]->free(c);
+	if (c->codec)
+	{
+		Stream_Free(c->codec->s, TRUE);
+		rfx_context_free(c->codec->rfx);
+		nsc_context_free(c->codec->nsc);
+		free(c->codec);
+	}
 	if (c->vcm && c->vcm != INVALID_HANDLE_VALUE)
 		WTSCloseServer(c->vcm);
+	if (c->wake)
+		(void)CloseHandle(c->wake);
 }
 
 static BOOL rt_context_new(freerdp_peer* client, rdpContext* ctx)
 {
 	rtPeerContext* c = (rtPeerContext*)ctx;
-	if (!(c->rfx = rfx_context_new_ex(TRUE, freerdp_settings_get_uint32(ctx->settings,
+	struct rt_codec* k = c->codec = calloc(1, sizeof(*c->codec));
+	if (!k || !(c->wake = CreateEvent(NULL, FALSE, FALSE, NULL)))
+		return FALSE;
+	if (!(k->rfx = rfx_context_new_ex(TRUE, freerdp_settings_get_uint32(ctx->settings,
 	                                                                     FreeRDP_ThreadingFlags))))
 		return FALSE;
-	if (!rfx_context_reset(c->rfx, 1024, 768))
+	if (!rfx_context_reset(k->rfx, 1024, 768))
 		return FALSE;
-	if (!(c->nsc = nsc_context_new()) || !(c->s = Stream_New(NULL, 65536)))
+	k->width = 1024;
+	k->height = 768;
+	if (!(k->nsc = nsc_context_new()) || !(k->s = Stream_New(NULL, 65536)))
 		return FALSE;
 	c->vcm = WTSOpenServerA((LPSTR)client->context);
-	return c->vcm && c->vcm != INVALID_HANDLE_VALUE;
+	if (!c->vcm || c->vcm == INVALID_HANDLE_VALUE)
+		return FALSE;
+	for (size_t i = 0; i < MODULE_COUNT; i++)
+		if (modules[i]->init && !modules[i]->init(c))
+			return FALSE;
+	return TRUE;
 }
 
-/* The Sample's background: 0xA0 grey, RemoteFX surface bits or NSCodec. */
-static BOOL draw_background(freerdp_peer* client)
+/* The Sample's background: 0xA0 grey, RemoteFX surface bits or NSCodec, at the desktop's
+ * size now. */
+BOOL rt_draw(rtPeerContext* ctx)
 {
-	rtPeerContext* c = (rtPeerContext*)client->context;
+	freerdp_peer* client = ctx->_p.peer;
+	rtPeerContext* c = ctx;
+	struct rt_codec* k = c->codec;
 	rdpSettings* settings = client->context->settings;
 	rdpUpdate* update = client->context->update;
 	const UINT32 w = freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth);
 	const UINT32 h = freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight);
+	if (w != k->width || h != k->height)
+	{
+		if (!rfx_context_reset(k->rfx, w, h))
+			return FALSE;
+		k->width = w;
+		k->height = h;
+	}
 	const UINT32 fmt = PIXEL_FORMAT_RGB24;
 	const size_t bpp = FreeRDPGetBytesPerPixel(fmt);
 	SURFACE_BITS_COMMAND cmd = { 0 };
@@ -190,22 +267,22 @@ static BOOL draw_background(freerdp_peer* client)
 	if (!rgb)
 		return FALSE;
 	memset(rgb, 0xA0, bpp * w * h);
-	Stream_ResetPosition(c->s);
+	Stream_ResetPosition(k->s);
 	if (freerdp_settings_get_bool(settings, FreeRDP_RemoteFxCodec) &&
 	    (freerdp_settings_get_uint32(settings, FreeRDP_SurfaceCommandsSupported) &
 	     SURFCMDS_STREAM_SURFACE_BITS))
 	{
 		RFX_RECT r = { 0, 0, (UINT16)w, (UINT16)h };
-		rfx_context_set_pixel_format(c->rfx, fmt);
-		if (!rfx_compose_message(c->rfx, c->s, &r, 1, rgb, w, h, (UINT32)(bpp * w)))
+		rfx_context_set_pixel_format(k->rfx, fmt);
+		if (!rfx_compose_message(k->rfx, k->s, &r, 1, rgb, w, h, (UINT32)(bpp * w)))
 			goto out;
 		cmd.bmp.codecID = (UINT16)freerdp_settings_get_uint32(settings, FreeRDP_RemoteFxCodecId);
 		cmd.cmdType = CMDTYPE_STREAM_SURFACE_BITS;
 	}
 	else
 	{
-		if (!nsc_context_set_parameters(c->nsc, NSC_COLOR_FORMAT, fmt) ||
-		    !nsc_compose_message(c->nsc, c->s, rgb, w, h, (UINT32)(bpp * w)))
+		if (!nsc_context_set_parameters(k->nsc, NSC_COLOR_FORMAT, fmt) ||
+		    !nsc_compose_message(k->nsc, k->s, rgb, w, h, (UINT32)(bpp * w)))
 			goto out;
 		cmd.bmp.codecID = (UINT16)freerdp_settings_get_uint32(settings, FreeRDP_NSCodecId);
 		cmd.cmdType = CMDTYPE_SET_SURFACE_BITS;
@@ -215,8 +292,8 @@ static BOOL draw_background(freerdp_peer* client)
 	cmd.bmp.bpp = 32;
 	cmd.bmp.width = (UINT16)w;
 	cmd.bmp.height = (UINT16)h;
-	cmd.bmp.bitmapDataLength = (UINT32)Stream_GetPosition(c->s);
-	cmd.bmp.bitmapData = Stream_Buffer(c->s);
+	cmd.bmp.bitmapDataLength = (UINT32)Stream_GetPosition(k->s);
+	cmd.bmp.bitmapData = Stream_Buffer(k->s);
 	fm.frameAction = SURFACECMD_FRAMEACTION_BEGIN;
 	fm.frameId = c->frame_id;
 	ok = update->SurfaceFrameMarker(update->context, &fm) && update->SurfaceBits(update->context, &cmd);
@@ -256,9 +333,6 @@ static BOOL rt_post_connect(freerdp_peer* client)
 {
 	rtPeerContext* c = (rtPeerContext*)client->context;
 	rdpSettings* s = client->context->settings;
-	if (!rfx_context_reset(c->rfx, freerdp_settings_get_uint32(s, FreeRDP_DesktopWidth),
-	                       freerdp_settings_get_uint32(s, FreeRDP_DesktopHeight)))
-		return FALSE;
 	say("connection %u: post-connect console=%s session-id=%" PRIu32 " desktop=%" PRIu32
 	    "x%" PRIu32 " monitors=%" PRIu32 " password=%s",
 	    c->id, freerdp_settings_get_bool(s, FreeRDP_ConsoleSession) ? "yes" : "no",
@@ -266,15 +340,25 @@ static BOOL rt_post_connect(freerdp_peer* client)
 	    freerdp_settings_get_uint32(s, FreeRDP_DesktopWidth),
 	    freerdp_settings_get_uint32(s, FreeRDP_DesktopHeight),
 	    freerdp_settings_get_uint32(s, FreeRDP_MonitorCount), password_state(s));
+	for (size_t i = 0; i < MODULE_COUNT; i++)
+		if (modules[i]->post_connect && !modules[i]->post_connect(c))
+			return FALSE;
 	return TRUE;
 }
 
 static BOOL rt_activate(freerdp_peer* client)
 {
 	rtPeerContext* c = (rtPeerContext*)client->context;
+	EnterCriticalSection(&rt.lock);
 	c->activated = TRUE;
+	LeaveCriticalSection(&rt.lock);
 	say("connection %u: activated", c->id);
-	return draw_background(client);
+	if (!rt_draw(c))
+		return FALSE;
+	for (size_t i = 0; i < MODULE_COUNT; i++)
+		if (modules[i]->activate && !modules[i]->activate(c))
+			return FALSE;
+	return TRUE;
 }
 
 /* Set on the server's side (else these PDUs would be echoed to the client): logged, for
@@ -298,6 +382,9 @@ static BOOL run_command(freerdp_peer* client, const char* cmd)
 {
 	rtPeerContext* c = (rtPeerContext*)client->context;
 	unsigned long code = 0;
+	const rtModule* m = module_for(cmd);
+	if (m)
+		return m->command ? m->command(c, cmd) : TRUE;
 	if (strcmp(cmd, "drop") == 0)
 	{
 		say("connection %u: drop", c->id);
@@ -325,7 +412,9 @@ static BOOL run_command(freerdp_peer* client, const char* cmd)
 	 * drop the PDUs just written. The client hangs up (as after the Sample's 'x'). */
 	c->closing = closed;
 	c->close_deadline = GetTickCount64() + CLOSE_WAIT_MS;
+	EnterCriticalSection(&rt.lock);
 	c->activated = FALSE;
+	LeaveCriticalSection(&rt.lock);
 	return closed;
 }
 
@@ -345,6 +434,13 @@ static DWORD WINAPI peer_main(LPVOID arg)
 	EnterCriticalSection(&rt.lock);
 	c->id = ++rt.connections;
 	const BOOL nla = rt.nla, ra = rt.restricted_admin, rcg = rt.remote_guard;
+	BOOL listed = FALSE;
+	for (size_t i = 0; i < MAX_PEERS && !listed; i++)
+		if (!rt.peers[i])
+		{
+			rt.peers[i] = c;
+			listed = TRUE;
+		}
 	LeaveCriticalSection(&rt.lock);
 	say("connection %u: from %s (nla=%s restricted-admin=%s remote-guard=%s)", c->id,
 	    client->hostname, on_off(nla), on_off(ra), on_off(rcg));
@@ -373,6 +469,9 @@ static DWORD WINAPI peer_main(LPVOID arg)
 	     * the client would spend 3 s on each sign-in waiting for one that never opens. */
 	    !freerdp_settings_set_bool(s, FreeRDP_SupportMultitransport, FALSE))
 		goto fail;
+	for (size_t i = 0; i < MODULE_COUNT; i++)
+		if (modules[i]->settings && !modules[i]->settings(c, s))
+			goto fail;
 	client->Logon = rt_logon;
 	client->PostConnect = rt_post_connect;
 	client->Activate = rt_activate;
@@ -389,6 +488,7 @@ static DWORD WINAPI peer_main(LPVOID arg)
 		if (count == 0)
 			break;
 		handles[count++] = WTSVirtualChannelManagerGetEventHandle(c->vcm);
+		handles[count++] = c->wake;
 		/* Only a signed-in connection waits on commands (the event stays set until one
 		 * takes it: another connection, still signing in, would spin on it). */
 		if (c->activated)
@@ -427,12 +527,33 @@ static DWORD WINAPI peer_main(LPVOID arg)
 			if (cmd[0] && !run_command(client, cmd))
 				break;
 		}
+		/* A command for this connection only (@N). */
+		char own[RT_COMMAND_MAX] = { 0 };
+		EnterCriticalSection(&rt.lock);
+		strncpy(own, c->pending, sizeof(own) - 1);
+		c->pending[0] = '\0';
+		LeaveCriticalSection(&rt.lock);
+		if (own[0] && !run_command(client, own))
+			break;
+		BOOL ok = TRUE;
+		for (size_t i = 0; i < MODULE_COUNT && ok; i++)
+			if (modules[i]->poll && !c->closing)
+				ok = modules[i]->poll(c);
+		if (!ok)
+			break;
 	}
 	say("connection %u: ended (signed in: %s%s)", c->id, c->logged_on ? "yes" : "no",
 	    hung_up ? ", the client hung up after the close"
 	            : (c->closing && !timed_out ? ", not by the client's hang-up" : ""));
 	client->Disconnect(client);
 fail:
+	/* Off the list first: the control thread no longer reaches it. */
+	EnterCriticalSection(&rt.lock);
+	for (size_t i = 0; i < MAX_PEERS; i++)
+		if (rt.peers[i] == c)
+			rt.peers[i] = NULL;
+	c->activated = FALSE;
+	LeaveCriticalSection(&rt.lock);
 	freerdp_peer_context_free(client);
 	freerdp_peer_free(client);
 	return 0;
@@ -443,7 +564,7 @@ fail:
 static DWORD WINAPI control_main(LPVOID arg)
 {
 	FILE* f = fopen((const char*)arg, "r+");
-	char line[128];
+	char line[RT_COMMAND_MAX + 16];
 	if (!f)
 	{
 		say("control: can't open %s", (const char*)arg);
@@ -451,9 +572,19 @@ static DWORD WINAPI control_main(LPVOID arg)
 	}
 	while (fgets(line, sizeof(line), f))
 	{
+		/* Longer than the buffer: the rest of it goes too, not read as a line of its own. */
+		if (!strchr(line, '\n') && !feof(f))
+		{
+			int ch;
+			while ((ch = fgetc(f)) != EOF && ch != '\n')
+				;
+			say("control: too long a command (%u characters at most)", RT_COMMAND_MAX - 1);
+			continue;
+		}
 		line[strcspn(line, "\r\n")] = '\0';
 		char what[32] = { 0 }, value[8] = { 0 }, extra[2] = { 0 };
-		unsigned long code = 0;
+		unsigned target = 0;
+		int used = 0;
 		if (strcmp(line, "quit") == 0)
 		{
 			say("control: quitting");
@@ -494,10 +625,42 @@ static DWORD WINAPI control_main(LPVOID arg)
 				say("control: nothing queued");
 			continue;
 		}
-		if (strcmp(line, "logoff") != 0 && strcmp(line, "disconnect") != 0 &&
-		    strcmp(line, "drop") != 0 && sscanf(line, "errinfo %lx %1s", &code, extra) != 1)
+		/* @N COMMAND: for connection N only. */
+		const char* cmd = line;
+		if (line[0] == '@' && sscanf(line, "@%u %n", &target, &used) == 1 && used > 0)
+			cmd = line + used;
+		if (!connection_command(cmd) && !module_for(cmd))
 		{
 			say("control: unknown command \"%s\"", line);
+			continue;
+		}
+		if (strlen(cmd) >= RT_COMMAND_MAX)
+		{
+			say("control: too long a command (%u characters at most)", RT_COMMAND_MAX - 1);
+			continue;
+		}
+		if (target)
+		{
+			rtPeerContext* to = NULL;
+			BOOL busy = FALSE;
+			EnterCriticalSection(&rt.lock);
+			for (size_t i = 0; i < MAX_PEERS && !to; i++)
+				if (rt.peers[i] && rt.peers[i]->id == target && rt.peers[i]->activated)
+					to = rt.peers[i];
+			if (to && to->pending[0])
+				busy = TRUE;
+			else if (to)
+			{
+				strncpy(to->pending, cmd, sizeof(to->pending) - 1);
+				rt_wake(to);
+			}
+			LeaveCriticalSection(&rt.lock);
+			if (busy)
+				say("control: connection %u is busy", target);
+			else if (to)
+				say("control: queued \"%s\" for %u", cmd, target);
+			else
+				say("control: no signed-in connection %u", target);
 			continue;
 		}
 		EnterCriticalSection(&rt.lock);
@@ -545,6 +708,11 @@ int main(int argc, char* argv[])
 			rt.remote_guard = TRUE;
 		else
 		{
+			BOOL taken = FALSE;
+			for (size_t m = 0; m < MODULE_COUNT && !taken; m++)
+				taken = modules[m]->option && modules[m]->option(a);
+			if (taken)
+				continue;
 			(void)fprintf(stderr, "rt-server: unknown argument %s\n", a);
 			return 2;
 		}
