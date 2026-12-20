@@ -233,8 +233,11 @@ signed_in() {
     local i
     for i in $(seq 50); do centre > /dev/null && break; sleep 0.2; done
     centre > /dev/null || { fail "$CASE: no window"; stop_session; return 1; }
-    srv_wait "$SMARK" "^rt-server: connection [0-9]+: activated$" 10 || { fail "$CASE: not activated"; stop_session; return 1; }
-    CONN=$(srv "$SMARK" | grep -aoE "^rt-server: connection [0-9]+: activated$" | head -1 | grep -oE "[0-9]+")
+    # The connection is the one that came in after the mark: another one's "activated" can
+    # come after it too (the display module reactivates a session it resizes).
+    srv_wait "$SMARK" "^rt-server: connection [0-9]+: from " 10 || { fail "$CASE: no connection"; stop_session; return 1; }
+    CONN=$(srv "$SMARK" | grep -aoE "^rt-server: connection [0-9]+: from " | head -1 | grep -oE "[0-9]+")
+    srv_wait "$SMARK" "^rt-server: connection $CONN: activated$" 10 || { fail "$CASE: not activated"; stop_session; return 1; }
     [ "${1:-}" = nochannel ] && return 0
     srv_wait "$SMARK" "^rt-server: connection $CONN: clip client formats: " 10 \
         || { fail "$CASE: the clipboard channel didn't start"; stop_session; return 1; }
@@ -945,7 +948,7 @@ if want U17; then
             elif ! srv_wait "$SMARK" "^rt-server: connection [0-9]+: clip client formats: " 15; then
                 fail "U17: the tab's session didn't start the clipboard channel"
             else
-                T_CONN=$(srv "$SMARK" | grep -aoE "^rt-server: connection [0-9]+: activated$" | head -1 | grep -oE "[0-9]+")
+                T_CONN=$(srv "$SMARK" | grep -aoE "^rt-server: connection [0-9]+: from " | head -1 | grep -oE "[0-9]+")
                 breakit "$T_CONN"
                 pass "U17: the connection opens in the manager's tab, with the clipboard"
                 # The tab's content, right of the tree, while the manager fills the output.
