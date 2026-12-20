@@ -6,10 +6,13 @@ runner does for a case's `answers` (crates/livetest/src/main.rs, fn answer).
 
 COMMAND gets a new session with a pseudo-terminal as its controlling terminal and its
 stdin; its stdout and stderr go to LOG (appended). What it writes on the terminal goes to
-LOG too, as `tty: LINE` lines. Each --answer is used once, in the order given: once
-PROMPT (part of the question) has appeared since the last answer, REPLY and a newline are
-typed, and LOG gets `tty: QUESTION [typed "REPLY"]` (this script's own format: the
-runner's is `[the runner typed "..."]`). Descriptor 9, when open, is passed on (the
+LOG too, as `tty: LINE` lines. Each --answer is used once, strictly in the order given:
+once the next one's PROMPT (part of the question) has appeared since the last answer,
+REPLY and a newline are typed, and LOG gets `tty: QUESTION [typed "REPLY"]` (this
+script's own format: the runner's is `[the runner typed "..."]`). A later answer's
+question coming first is left unanswered, with `pty-run: out of order (expected
+"PROMPT"): QUESTION` in LOG, so the command waits until SECONDS and the case fails, as
+it would for a question nobody expected. Descriptor 9, when open, is passed on (the
 session's --credentials-fd). Past SECONDS the command is sent TERM, then KILL 5 s later.
 It exits with the command's status, or 128 + the signal that ended it.
 
@@ -45,6 +48,7 @@ def main():
     if keep:
         os.close(9)
     line, since, signalled = "", "", 0
+    out_of_order = set()  # later answers whose question came first, said once
     deadline = time.monotonic() + seconds
     ended_at = None  # when the command was seen gone, the terminal still open
 
@@ -57,12 +61,18 @@ def main():
                 line = ""
             elif c != "\r":
                 line += c
-        for a in answers:
-            if not a[2] and a[0] in since:
-                log.write(("tty: %s [typed %s]\n" % (line.rstrip(), json.dumps(a[1]))).encode())
-                line, since, a[2] = "", "", True
-                os.write(master, (a[1] + "\n").encode())
-                break
+        nxt = next((a for a in answers if not a[2]), None)
+        if nxt is None:
+            return
+        if nxt[0] in since:
+            log.write(("tty: %s [typed %s]\n" % (line.rstrip(), json.dumps(nxt[1]))).encode())
+            line, since, nxt[2] = "", "", True
+            os.write(master, (nxt[1] + "\n").encode())
+            return
+        for i, a in enumerate(answers):
+            if not a[2] and a is not nxt and a[0] != nxt[0] and a[0] in since and i not in out_of_order:
+                out_of_order.add(i)
+                log.write(("pty-run: out of order (expected %s): %s\n" % (json.dumps(nxt[0]), line.rstrip())).encode())
 
     while True:
         now = time.monotonic()
