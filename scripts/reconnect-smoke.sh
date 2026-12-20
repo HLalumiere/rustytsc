@@ -31,7 +31,9 @@
 #   TMPDIR and XDG_CACHE_HOME are under it. The break comes RECONNECT_DROP_AFTER seconds
 #   (20) after sign-in: the checks before it must be done by then. RECONNECT_BY=server:
 #   rt-server ends the connection instead ("drop": no PDU, its socket closed), once the
-#   checks before are done. The server plays silence only (never --sound-tone).
+#   checks before are done. The server plays silence only (never --sound-tone). With no
+#   sound server at all the player can't open, and its delay isn't checked: a SKIP, a
+#   FAIL where SMOKE_REQUIRE_PIPEWIRE is set (CI, which has the run's own PipeWire).
 #   The controls, each of which must fail: RECONNECT_BREAK=oldconn aims the checks after
 #   the reconnect at the old connection's number; =stale copies no new text after it (the
 #   old text is all there is); =nodrop breaks nothing.
@@ -185,7 +187,11 @@ sound_plays() {
         fail "$what: not every block confirmed twice ($b sent, $p confirmed played, $cf confirms)"
     elif [ -z "$SOUND" ]; then
         pass "$what: every block confirmed twice ($b sent, $cf confirms)"
-        skip "$what: played with a delay (no sound server here: the player can't open)"
+        if [ -n "${SMOKE_REQUIRE_PIPEWIRE:-}" ]; then
+            fail "$what: played with a delay: no sound server, where SMOKE_REQUIRE_PIPEWIRE requires the run's own"
+        else
+            skip "$what: played with a delay (no sound server here: the player can't open)"
+        fi
     elif [ "$u" -gt 0 ] || [ -z "${d:-}" ] || [ "$d" -lt 100 ]; then
         fail "$what: $u of $p blocks confirmed with no delay (no player), the last delay ${d:-none} ms (100 at least)"
     else
