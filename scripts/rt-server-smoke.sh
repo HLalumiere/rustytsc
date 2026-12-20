@@ -22,7 +22,8 @@
 #   throwaway keyring: the session's "remember these credentials?" never reaches yours).
 #   Build first: scripts/cargo.sh build -p rustytsc-session; rt-server builds itself
 #   (scripts/test-server.sh --build-rt-server). Logs in /tmp/rt-rtserver (SMOKE_DIR), the
-#   server on 127.0.0.1:33892 (RT_PORT). Interrupted, or past 6 minutes, it stops the
+#   server on 127.0.0.1:33892 (RT_PORT, else SAMPLE_PORT: this script runs no Sample, so
+#   the port a run is given for it serves). Interrupted, or past 6 minutes, it stops the
 #   sessions, the server and sway.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -37,6 +38,7 @@ W=${SMOKE_DIR:-/tmp/rt-rtserver}
 FAILED=0
 APP_ID=io.github.hlalumiere.rustytsc
 source "$ROOT/tests/smoke/headless-sway.sh"
+RT_PORT=${RT_PORT:-${SAMPLE_PORT:-33892}}
 source "$ROOT/tests/smoke/rt-server.sh"
 
 pass() { echo "PASS: $*"; }
@@ -168,6 +170,28 @@ end_session() {
     gone 0 "closing the window"
 }
 no_panic() { has "panicked" && fail "$CASE: a panic ($(grep -a -m1 panicked "$LOG"))" || pass "$CASE: no panic"; }
+# refusals: how many passwords the server's NLA refused since the mark. A wrong password
+# fails NTLM's integrity check (the MIC, keyed by the password); not "client authentication
+# failure", which FreeRDP logs for any NLA that doesn't finish, a hang-up too.
+refusals() { count '\[credssp_auth_authenticate\]: AcceptSecurityContext status SEC_E_MESSAGE_ALTERED '; }
+# logon_failures: how many times the session was told the sign-in failed.
+logon_failures() { grep -acF -- "[nla_recv_pdu]: ERRCONNECT_LOGON_FAILURE [0x00020014]" "$LOG"; }
+
+# The controls for A6 and A7: the server's post-connect line for a plain sign-in (no
+# /admin, no /restrictedAdmin): A2's, or, when A2 isn't run, one of its own (ID-control).
+CONTROL_POST=
+control_post() {
+    [ -n "$CONTROL_POST" ] && return 0
+    session "$1-control" "$RT_PASSWORD"
+    if signed_in; then
+        CONTROL_POST=$(srv | grep -a "^rt-server: connection [0-9]*: post-connect ")
+        end_session
+    fi
+    no_panic
+}
+control_has() { grep -qE -- "$1" <<< "$CONTROL_POST"; }
+# cancelled_since MARK COMMAND: rt-server cancelled that command, queued but not taken.
+cancelled_since() { since "$W/rt-server.log" "$1" | grep -aqxF "rt-server: control: cancelled \"$2\""; }
 
 # The server knows the account by its NT hash (MD4, from OpenSSL's legacy provider): if
 # it couldn't make it, no password would ever pass, and A2's refusals would mean nothing.
@@ -189,15 +213,13 @@ if want A2; then
         counted "A2: the second prompt says the credentials weren't accepted" 1 "$(tty_count "The credentials were not accepted. Try again.")"
         counted "A2: asked for the password once" 1 "$(asked_count "$P")"
         expect "A2: the right password typed there" has "tty: $P [typed \"$RT_PASSWORD\"]"
-        counted "A2: the server refused one password" 1 "$(count 'client authentication failure')"
+        counted "A2: the session was told the sign-in failed once" 1 "$(logon_failures)"
+        counted "A2: the server refused one password" 1 "$(refusals)"
         counted "A2: two connections at the server" 2 "$(count '^rt-server: connection [0-9]+: from 127\.0\.0\.1 \(nla=on ')"
         expect "A2: the first connection didn't sign in" first_not_signed_in
         expect "A2: the server signed in $RT_USER by NLA, the password delegated" \
             srv_grep "^rt-server: connection [0-9]+: logon nla=yes user=\"$RT_USER\" domain=\"[^\"]*\" password=delegated$"
-        # The controls for A6 and A7: without /admin, no console session; without
-        # /restrictedAdmin, the password reaches the server (so A7's probe sees one).
-        expect "A6 (control): without /admin the server isn't asked for the console" srv_grep "^rt-server: connection [0-9]+: post-connect console=no "
-        expect "A7 (control): without /restrictedAdmin the Client Info PDU has the password" srv_grep "^rt-server: connection [0-9]+: post-connect .* password=present$"
+        CONTROL_POST=$(srv | grep -a "^rt-server: connection [0-9]*: post-connect ")
         end_session
     fi
     no_panic
@@ -211,7 +233,8 @@ if want A2; then
     counted "A2b: asked for the password twice, not a third time" 2 "$(asked_count "$P")"
     expect "A2b: never signed in" not has "signed in to the remote computer"
     counted "A2b: three tries at the server" 3 "$(count '^rt-server: connection [0-9]+: from ')"
-    counted "A2b: three refusals at the server" 3 "$(count 'client authentication failure')"
+    counted "A2b: told three times the sign-in failed" 3 "$(logon_failures)"
+    counted "A2b: three refusals at the server" 3 "$(refusals)"
     counted "A2b: no logon at the server" 0 "$(count ': logon ')"
     no_panic
 fi
@@ -220,8 +243,10 @@ fi
 # The client says so in its cluster data (REDIRECTED_SESSIONID_FIELD_VALID), which the
 # server reads as ConsoleSession: rt-server logs it at post-connect. (That the switch and
 # the file's "administrative session" set it: the session's unit test
-# sign_in_switches_reach_freerdp. The control without /admin: A2.)
+# sign_in_switches_reach_freerdp.) The control: without /admin, no console session.
 if want A6; then
+    control_post A6
+    expect "A6 (control): without /admin the server isn't asked for the console" control_has "^rt-server: connection [0-9]+: post-connect console=no "
     session A6 "$RT_PASSWORD" -- /admin
     if signed_in; then
         expect "A6: the server is asked for the console session" srv_grep "^rt-server: connection [0-9]+: post-connect console=yes session-id=0 "
@@ -232,10 +257,13 @@ fi
 
 # --- A7: /restrictedAdmin --------------------------------------------------------------
 # Offered: it signs in, and no password reaches the server, neither in NLA's credentials
-# (the logon line) nor in the Client Info PDU (post-connect; the control: A2). Refused
-# (the server stops offering it): it fails, exit 1, with no fallback to a normal sign-in.
-# That needs the server NLA-only (no TLS without NLA to fall back to), as it is here.
+# (the logon line) nor in the Client Info PDU (post-connect; the control: a plain sign-in,
+# where one does, so the probe tells them apart). Refused (the server stops offering it):
+# it fails, exit 1, with no fallback to a normal sign-in. That needs the server NLA-only
+# (no TLS without NLA to fall back to), as it is here.
 if want A7; then
+    control_post A7
+    expect "A7 (control): without /restrictedAdmin the Client Info PDU has the password" control_has "^rt-server: connection [0-9]+: post-connect .* password=present$"
     session A7 "$RT_PASSWORD" -- /restrictedAdmin
     if signed_in; then
         expect "A7: the server offers restricted admin" srv_grep "^rt-server: connection [0-9]+: from 127\.0\.0\.1 \(nla=on restricted-admin=on "
@@ -323,10 +351,17 @@ server_ends() {
 after_end() {
     expect "$CASE: no reconnection" not has_re "^reconnect"
     expect "$CASE: the client hung up after the server's close" srv_grep "^rt-server: connection [0-9]+: ended \(signed in: yes, the client hung up after the close\)$"
-    expect "$CASE: no window left" [ -z "$(wins)" ]
     no_panic
 }
 if want A14; then
+    # First, with no session signed in: a logoff nobody takes is cancelled once unanswered
+    # (rt_command), so that it doesn't end A14's session as soon as it signs in.
+    m=$(mark "$W/rt-server.log")
+    if rt_command logoff "^rt-server: connection [0-9]+: logoff " 1 > /dev/null; then
+        fail "A14 (setup): a logoff ran with no session signed in"
+    else
+        expect "A14 (setup): a command no session took is cancelled" cancelled_since "$m" logoff
+    fi
     if server_ends A14 logoff "^rt-server: connection [0-9]+: logoff \(errinfo 0x0000000C\), close sent$"; then
         gone 0 "the server's logoff"
         expect "A14: 'The remote session was logged off.'" has "The remote session was logged off."
