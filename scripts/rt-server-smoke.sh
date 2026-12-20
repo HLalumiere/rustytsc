@@ -11,7 +11,9 @@
 #   A6   /admin: the server is asked for the console session (and not without it);
 #   A7   /restrictedAdmin: signs in with no password sent to the server; refused, exit 1;
 #   A8   /remoteGuard: asked for, never asks for or sends a password, and gives up here
-#        (no Kerberos); refused by the server, exit 1;
+#        (no Kerberos); refused by the server, exit 1. Both run with no credentials given
+#        (no descriptor 9) and no answers, so a single request for them shows on the
+#        terminal;
 #   A14  the server logs the session off: "logged off", exit 0; disconnects it:
 #        "disconnected", exit 0; ends it with an error: "Connection failed", exit 1.
 # A Remote Guard sign-in and a real console session need Windows (Kerberos, a console):
@@ -23,8 +25,9 @@
 #   Build first: scripts/cargo.sh build -p rustytsc-session; rt-server builds itself
 #   (scripts/test-server.sh --build-rt-server). Logs in /tmp/rt-rtserver (SMOKE_DIR), the
 #   server on 127.0.0.1:33892 (RT_PORT, else SAMPLE_PORT: this script runs no Sample, so
-#   the port a run is given for it serves). Interrupted, or past 6 minutes, it stops the
-#   sessions, the server and sway.
+#   the port a run is given for it serves). Interrupted (INT, TERM, a hangup), past 6
+#   minutes, or ended early by an error, it stops the sessions, the server and sway; killed
+#   outright (KILL), the server still ends a minute after the watchdog would have fired.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 # Inside the headless environment; --keep keeps it too (its bus, folders and sway).
@@ -52,7 +55,10 @@ for tool in swaymsg python3 openssl gcc stdbuf; do
 done
 
 # Only this run's sessions (see smoke_kill) and their terminals, the server and sway.
+# Once: the signal traps run it, then the exit trap again.
 stop() {
+    [ -n "${STOPPED:-}" ] && return 0
+    STOPPED=1; trap "" INT TERM HUP
     smoke_kill TERM "^$BIN/rustytsc-session " && sleep 1
     smoke_kill KILL "^$BIN/rustytsc-session "
     smoke_kill TERM "tests/smoke/pty-run\.py "
@@ -60,14 +66,22 @@ stop() {
     smoke_stop_sway
     kill "${WATCHDOG:-}" 2> /dev/null
 }
-trap 'echo "interrupted: stopping the sessions, the server and sway"; stop; exit 130' INT TERM
+trap 'echo "interrupted: stopping the sessions, the server and sway"; stop; exit 130' INT TERM HUP
+# Any other end too (an error under set -u, an early exit): nothing outlives the run.
+trap stop EXIT
 
 rm -rf "$W"; mkdir -p "$W"
 rt_build_server || exit 2
 smoke_start_sway < /dev/null || { stop; exit 2; }
+# The watchdog's time, and the server's: a minute more, as its own end if the run is
+# killed with no cleanup.
+SECS=360
+RT_LIFETIME=$(( SECS + 60 ))
+# Kept (--keep), an hour.
+[ "$KEEP" = --keep ] && RT_LIFETIME=3600
 # NLA (the password checked), restricted admin offered, Remote Guard not.
 rt_start_server --nla --restricted-admin || { stop; exit 2; }
-smoke_watchdog 360
+smoke_watchdog "$SECS"
 rt_rdp "$W/rt.rdp"
 
 # --- Helpers -----------------------------------------------------------------------------
@@ -118,18 +132,24 @@ asked_count() { grep -acF -- "tty: $1" "$LOG"; }
 # session ID PASSWORD [--answer PROMPT REPLY]... [-- ARGS...]: a session on rt-server, on
 # a terminal of its own that answers its questions (pty-run.py, 90 s at most), with the
 # account and PASSWORD on descriptor 9 as the live test runner gives them (the first try
-# only). In the background: sets SPID, LOG ($W/ID.log) and SERVER_MARK.
+# only). PASSWORD --no-credentials: none, and no descriptor 9 at all, so that even a first
+# request for them reaches the terminal (descriptor 9 would answer it unseen). In the
+# background: sets SPID, LOG ($W/ID.log) and SERVER_MARK.
 session() {
-    local id=$1 pw=$2 ans=()
+    local id=$1 pw=$2 ans=() cmd
     shift 2
     while [ "${1:-}" = --answer ]; do ans+=("$1" "$2" "$3"); shift 3; done
     [ "${1:-}" = -- ] && shift
     CASE=$id
     LOG=$W/$id.log
     SERVER_MARK=$(mark "$W/rt-server.log")
-    python3 "$ROOT/tests/smoke/pty-run.py" "$LOG" 90 "${ans[@]}" -- \
-        "$BIN/rustytsc-session" "$W/rt.rdp" --trust-file --cert-fingerprint="$RT_FP" --credentials-fd=9 /w:1600 /h:900 "$@" \
-        9< <(printf '%s\n%s\n' "$RT_USER" "$pw") < /dev/null &
+    cmd=(python3 "$ROOT/tests/smoke/pty-run.py" "$LOG" 90 "${ans[@]}" --
+        "$BIN/rustytsc-session" "$W/rt.rdp" --trust-file --cert-fingerprint="$RT_FP" /w:1600 /h:900)
+    if [ "$pw" = --no-credentials ]; then
+        "${cmd[@]}" "$@" 9<&- < /dev/null &
+    else
+        "${cmd[@]}" --credentials-fd=9 "$@" 9< <(printf '%s\n%s\n' "$RT_USER" "$pw") < /dev/null &
+    fi
     SPID=$!
 }
 # stop_session: a session that went wrong is stopped before the next one.
@@ -296,11 +316,12 @@ fi
 # ticket, FreeRDP falls back to NTLM with no password and refuses on its own side
 # (SEC_E_NO_CREDENTIALS). As recorded: two tries (FreeRDP reconnects once after a
 # transport failure), "Connection failed: ERRCONNECT_CONNECT_TRANSPORT_FAILED", exit 1. It
-# never asks for a password (no answers given: a prompt would show on the terminal) and
-# none reaches the server. Refused by the server: it fails, exit 1. NLA-only, as A7b.
+# never asks for a password and none reaches the server: it is given none (no descriptor
+# 9, whose credentials would answer a first request unseen) and no answers, so any request
+# shows on the terminal. Refused by the server: it fails, exit 1. NLA-only, as A7b.
 if want A8; then
     if rt_command "set remote-guard on" "^rt-server: control: remote-guard is on$"; then
-        session A8 "$RT_PASSWORD" -- /remoteGuard
+        session A8 --no-credentials -- /remoteGuard
         rt_wait "$LOG" "^Connection failed|signed in to the remote computer|panicked" 40
         gone 1 "a Remote Guard sign-in without Kerberos"
         expect "A8: the server offers Remote Guard" srv_grep "^rt-server: connection [0-9]+: from 127\.0\.0\.1 \(nla=on restricted-admin=on remote-guard=on\)$"
@@ -318,7 +339,7 @@ if want A8; then
         fail "A8: rt-server didn't offer Remote Guard"
     fi
     if rt_command "set remote-guard off" "^rt-server: control: remote-guard is off$"; then
-        session A8b "$RT_PASSWORD" -- /remoteGuard
+        session A8b --no-credentials -- /remoteGuard
         rt_wait "$LOG" "^Connection failed|signed in to the remote computer|panicked" 40
         gone 1 "the server's refusal"
         expect "A8b: the server didn't offer it" srv_grep "^rt-server: connection [0-9]+: from 127\.0\.0\.1 \(.* remote-guard=off\)$"
@@ -326,6 +347,7 @@ if want A8; then
         expect "A8b: 'Connection failed: ERRCONNECT_CONNECT_TRANSPORT_FAILED'" has "Connection failed: ERRCONNECT_CONNECT_TRANSPORT_FAILED (0x0002000D)"
         counted "A8b: no sign-in at the server" 0 "$(count ': logon ')"
         expect "A8b: never signed in" not has "signed in to the remote computer"
+        counted "A8b: never asked for an account or a password" 0 "$(grep -acE "^tty: ($U|$P|The credentials were not accepted)" "$LOG")"
         no_panic
     else
         fail "A8b: rt-server didn't stop offering Remote Guard"
@@ -390,6 +412,8 @@ grep -aq "^rt-server: connection [0-9]*: the client didn't hang up" "$W/rt-serve
     && fail "rt-server: a client didn't hang up after the close" || pass "rt-server: every client hung up after its close"
 
 if [ "$KEEP" = --keep ]; then
+    # Left running on purpose: not stopped at the exit.
+    trap - EXIT
     echo "left running: WAYLAND_DISPLAY=$WAYLAND_DISPLAY, rt-server on $RT_HOST, logs in $W"
     kill "$WATCHDOG" 2> /dev/null
 else

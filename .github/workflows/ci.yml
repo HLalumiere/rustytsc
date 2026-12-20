@@ -101,7 +101,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ~/.cache/rustytsc/test-server
-          key: test-server-${{ runner.os }}-${{ steps.freerdp.outputs.commit }}
+          key: test-server-v2-${{ runner.os }}-${{ steps.freerdp.outputs.commit }}
       - name: Build
         id: build
         run: cargo build --workspace --all-targets --locked

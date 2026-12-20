@@ -15,6 +15,9 @@ RT_USER=rustytsc-test
 RT_PASSWORD=test-server
 # Set by rt_build_server.
 RT_BIN=
+# How long the server runs at most (seconds): set it a little above the script's watchdog,
+# so that a run that dies without its cleanup (SIGKILL) doesn't keep the port.
+RT_LIFETIME=${RT_LIFETIME:-600}
 
 # rt_wait FILE PATTERN [SECONDS]: wait until the file has a line matching it (grep -E).
 rt_wait() {
@@ -38,9 +41,12 @@ rt_build_server() {
 }
 
 # rt_start_server [--nla] [--restricted-admin] [--remote-guard]: start it with the account
-# and a certificate made for the run. Sets RT_FP (sha256:aa:bb:…, for --cert-fingerprint)
-# and RT_PID; its output (and FreeRDP's negotiation lines) goes to $W/rt-server.log.
+# and a certificate made for the run, for RT_LIFETIME seconds at most. Sets RT_FP
+# (sha256:aa:bb:…, for --cert-fingerprint) and RT_PID (timeout's, which passes a TERM on);
+# its output (and FreeRDP's negotiation lines) goes to $W/rt-server.log.
 rt_start_server() {
+    # Built again if another worktree's prune took it since rt_build_server.
+    [ -x "${RT_BIN:-}" ] || RT_BIN=
     rt_build_server || return 2
     if (exec 3<>"/dev/tcp/127.0.0.1/$RT_PORT") 2> /dev/null; then
         echo "port $RT_PORT is in use (another test server?)"
@@ -51,7 +57,7 @@ rt_start_server() {
     RT_FP=sha256:$(openssl x509 -in "$W/rt.crt" -noout -fingerprint -sha256 | sed 's/.*=//' | tr 'A-F' 'a-f')
     rm -f "$W/rt-control"
     mkfifo "$W/rt-control" || return 2
-    WLOG_FILTER=com.freerdp.core.nego:INFO stdbuf -oL -eL "$RT_BIN" --port="$RT_PORT" --cert="$W/rt.crt" \
+    WLOG_FILTER=com.freerdp.core.nego:INFO timeout "$RT_LIFETIME" stdbuf -oL -eL "$RT_BIN" --port="$RT_PORT" --cert="$W/rt.crt" \
         --key="$W/rt.key" --account="$RT_USER:$RT_PASSWORD" --control="$W/rt-control" "$@" \
         > "$W/rt-server.log" 2>&1 < /dev/null &
     RT_PID=$!
