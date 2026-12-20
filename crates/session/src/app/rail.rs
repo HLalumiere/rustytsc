@@ -1157,15 +1157,21 @@ impl App {
         self.rail_present(qh);
     }
 
-    /// Mark the windows shown by these surfaces' remote windows as changed (after a
-    /// graphics frame), then draw.
-    pub(super) fn rail_frame_drawn(&mut self, qh: &QueueHandle<Self>) {
-        if let Some(rail) = self.rail.as_mut() {
-            for r in rail.windows.values_mut() {
+    /// After a graphics frame (the first after frame number `before`): mark the windows
+    /// whose pictures it changed, then draw.
+    pub(super) fn rail_frame_drawn(&mut self, before: u64, qh: &QueueHandle<Self>) {
+        let mut waiting = false;
+        if let (Some(rail), Some(g)) = (self.rail.as_mut(), self.gpu.as_ref()) {
+            for (id, r) in rail.windows.iter_mut() {
                 if let Some(l) = r.local.as_mut() {
-                    l.dirty = true;
+                    l.dirty |= g.window_changed_since(u64::from(*id), before);
+                    waiting |= l.dirty;
                 }
             }
+        }
+        // No window has a new picture to show: no swap to acknowledge the frames with.
+        if !waiting && !self.pending_acks.is_empty() {
+            self.flush_acks();
         }
         self.rail_present(qh);
     }
