@@ -39,7 +39,7 @@ if [ -z "$HOST" ] && [ -z "${RT_HEADLESS_DIR:-}" ]; then
     exec bash "$ROOT/tests/smoke/headless-env.sh" bash "$0" "$@"
 fi
 BIN=${CARGO_TARGET_DIR:-$HOME/.cache/rustytsc/target}/debug
-W=/tmp/rt-sway
+W=${SMOKE_DIR:-/tmp/rt-sway}
 FAILED=0
 
 pass() { echo "PASS: $*"; }

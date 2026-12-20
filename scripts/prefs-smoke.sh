@@ -35,7 +35,7 @@ set -u
 KEEP=${1:-}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 BIN=${CARGO_TARGET_DIR:-$HOME/.cache/rustytsc/target}/debug
-W=/tmp/rt-prefs
+W=${SMOKE_DIR:-/tmp/rt-prefs}
 FAILED=0
 WATCH=
 source "$ROOT/tests/smoke/headless-sway.sh"

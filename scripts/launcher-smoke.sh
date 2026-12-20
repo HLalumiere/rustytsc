@@ -45,7 +45,7 @@ fi
 KEEP=${1:-}
 BIN=${CARGO_TARGET_DIR:-$HOME/.cache/rustytsc/target}/debug
 FAKE=$BIN/examples/fakesession
-W=/tmp/rt-launcher
+W=${SMOKE_DIR:-/tmp/rt-launcher}
 FAILED=0
 source "$ROOT/tests/smoke/headless-sway.sh"
 source "$ROOT/tests/smoke/sample-server.sh"

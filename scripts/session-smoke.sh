@@ -26,7 +26,7 @@ set -u
 KEEP=${1:-}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 BIN=${CARGO_TARGET_DIR:-$HOME/.cache/rustytsc/target}/debug
-W=/tmp/rt-session
+W=${SMOKE_DIR:-/tmp/rt-session}
 FAILED=0
 APP_ID=io.github.hlalumiere.rustytsc
 source "$ROOT/tests/smoke/headless-sway.sh"
