@@ -11,7 +11,7 @@
 #   U13  --manager opens the manager alone; closing it ends the app;
 #   U11  the footer's share logos, light and dark, in the dialog and the manager: each
 #        opens its share page (Mastodon asks for the server, then remembers it); and U8's
-#        project link, once;
+#        project link, once, and Dark kept for the next start;
 #   R15  spaces typed in a text setting stay (Window title "My Server", in Default.rdp);
 #   R16  an entry's editor's Connect leaves Default.rdp, recent and saved-files alone;
 #   U5   a computer that can't be found: the error dialog, OK ends the app;
@@ -449,7 +449,7 @@ case_U11() {
     app="${dpath% *} /io/github/hlalumiere/rustytsc"
     gdbus call --session --dest "${app% *}" --object-path "${app#* }" --method org.gtk.Actions.Activate appearance "[<'dark'>]" '@a{sv} {}' > /dev/null
     for i in $(seq 25); do [ "$(cat "$d/config/rustytsc/appearance")" = dark ] && break; sleep 0.2; done
-    [ "$(cat "$d/config/rustytsc/appearance")" = dark ] && pass "U11: Dark is kept" || fail "U11: the appearance file has '$(cat "$d/config/rustytsc/appearance")'"
+    [ "$(cat "$d/config/rustytsc/appearance")" = dark ] && pass "U11: Dark is saved" || fail "U11: the appearance file has '$(cat "$d/config/rustytsc/appearance")'"
     if u11_wait_footer 3-dark '^rustytsc - Remote Desktop Connection$' dark; then
         u11_logos "U11: in Dark, the logos are light on dark" dark
     else
@@ -480,6 +480,24 @@ case_U11() {
     # A link sent on the way out reaches the stand-in a little later: 2 s for one.
     for i in $(seq 10); do [ "$(wc -l < "$d/uris")" = "$n" ] || break; sleep 0.2; done
     [ "$(wc -l < "$d/uris")" = "$n" ] && pass "U11: nothing more opens on closing" || fail "U11: opened on closing: $(tail -1 "$d/uris")"
+    # U8: Dark stays for the next start. The first start's Light was seeded; this one
+    # reads what the app saved (Follow the system would be light here: the stand-in portal
+    # has no settings, and Windows can't be asked without its folders in PATH).
+    PATH=$path SESSION=$FAKE start_app
+    if wait_title '^rustytsc - Remote Desktop Connection$' 15; then
+        BG=
+        if u11_wait_footer 5-restart '^rustytsc - Remote Desktop Connection$' dark && [ "$BG" -le 60 ]; then
+            pass "U8: Dark stays for the next start (background $BG)"
+        else
+            fail "U8: not dark at the next start (background ${BG:-none}, picture $d/5-restart.ppm)"
+        fi
+        swaymsg '[title="^rustytsc - Remote Desktop Connection$"] kill' > /dev/null
+        ends 10
+    else
+        fail "U8: no dialog at the next start"; kill "$APP"
+    fi
+    for i in $(seq 10); do [ "$(wc -l < "$d/uris")" = "$n" ] || break; sleep 0.2; done
+    [ "$(wc -l < "$d/uris")" = "$n" ] && pass "U11: nothing opens at the next start, nor on its closing" || fail "U11: opened at the next start: $(tail -1 "$d/uris")"
     kill "$PORTAL"
     # Neither Tab and Space in the question nor its closing reached the dialog's Connect.
     never "session 1: started"
