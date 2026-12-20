@@ -1281,10 +1281,15 @@ impl CompositorHandler for App {
         self.present(qh);
     }
 
-    /// Which output the window is on doesn't matter with one window (M2 uses it).
-    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+    /// Which screen a RemoteApp window is on decides its remote monitor; the desktop
+    /// windows don't need to know.
+    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, surface: &wl_surface::WlSurface, output: &wl_output::WlOutput) {
+        self.rail_surface_output(surface, output, true);
+    }
     /// See `surface_enter`.
-    fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+    fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, surface: &wl_surface::WlSurface, output: &wl_output::WlOutput) {
+        self.rail_surface_output(surface, output, false);
+    }
 }
 
 impl WindowHandler for App {
