@@ -25,8 +25,11 @@ const DEVICE_MS: u32 = 40;
 /// Samples handed to PulseAudio per write, in milliseconds.
 const CHUNK_MS: u32 = 10;
 /// `RUSTYTSC_AUDIO_OUTPUT=pulse` (or `pipewire`) picks the output; by default PipeWire
-/// if it answers, else PulseAudio.
+/// if a sink plays its stream, else PulseAudio.
 const OUTPUT_ENV: &str = "RUSTYTSC_AUDIO_OUTPUT";
+/// PipeWire had no sink for a stream and PulseAudio played it: later streams try
+/// PulseAudio first (PipeWire's 2 s wait isn't paid again).
+static PULSE_FIRST: AtomicBool = AtomicBool::new(false);
 /// The device delay is read this often for its median, in milliseconds...
 const DELAY_SAMPLE_MS: u32 = 100;
 /// ...over this many readings (10 s).
@@ -196,22 +199,51 @@ impl Player {
             stats,
             input: Mutex::new(input),
         });
-        let feed = Feed { cfg, opened: Instant::now(), was_playing: false, last: buffer::Counters::default(), output };
-        let choice = std::env::var(OUTPUT_ENV).unwrap_or_default();
-        let output = if choice == "pulse" {
-            Output::Pulse(Self::pulse(&shared, feed)?)
-        } else {
-            match pipewire::Stream::open(shared.clone(), feed, cfg.rate, cfg.channels) {
-                Ok(s) => Output::PipeWire(s),
-                Err(e) if choice == "pipewire" => return Err(e),
-                Err(e) => {
-                    if debug_on() {
-                        eprintln!("audio: {e}; through PulseAudio");
-                    }
-                    let feed = Feed { cfg, opened: Instant::now(), was_playing: false, last: buffer::Counters::default(), output: None };
-                    Output::Pulse(Self::pulse(&shared, feed)?)
-                }
+        // The first output tried gets the debug capture.
+        let mut output = output;
+        let mut feed = || Feed { cfg, opened: Instant::now(), was_playing: false, last: buffer::Counters::default(), output: output.take() };
+        let pipewire = |feed| pipewire::Stream::open(shared.clone(), feed, cfg.rate, cfg.channels);
+        let note = |e: &str| {
+            if debug_on() {
+                eprintln!("audio: {e}");
             }
+        };
+        let choice = std::env::var(OUTPUT_ENV).unwrap_or_default();
+        let output = match choice.as_str() {
+            "pulse" => Output::Pulse(Self::pulse(&shared, feed())?),
+            "pipewire" => match pipewire(feed())? {
+                pipewire::Opened::Playing(s) | pipewire::Opened::Unlinked(s) => Output::PipeWire(s),
+            },
+            _ if PULSE_FIRST.load(Ordering::Relaxed) => match Self::pulse(&shared, feed()) {
+                Ok(t) => Output::Pulse(t),
+                Err(e) => {
+                    note(&format!("{e}; through PipeWire"));
+                    match pipewire(feed())? {
+                        pipewire::Opened::Playing(s) | pipewire::Opened::Unlinked(s) => Output::PipeWire(s),
+                    }
+                }
+            },
+            _ => match pipewire(feed()) {
+                Ok(pipewire::Opened::Playing(s)) => Output::PipeWire(s),
+                // Most likely PipeWire runs beside the real sound server (for video, or
+                // with no audio device); PulseAudio may reach it. If not, keep the stream.
+                Ok(pipewire::Opened::Unlinked(s)) => match Self::pulse(&shared, feed()) {
+                    Ok(t) => {
+                        note("PipeWire has no sink for the stream; through PulseAudio");
+                        drop(s);
+                        PULSE_FIRST.store(true, Ordering::Relaxed);
+                        Output::Pulse(t)
+                    }
+                    Err(e) => {
+                        note(&format!("PipeWire has no sink for the stream yet ({e}); through PipeWire"));
+                        Output::PipeWire(s)
+                    }
+                },
+                Err(e) => {
+                    note(&format!("{e}; through PulseAudio"));
+                    Output::Pulse(Self::pulse(&shared, feed())?)
+                }
+            },
         };
         shared.stats.open.store(true, Ordering::Relaxed);
         Ok(Self { shared, output: Some(output) })
