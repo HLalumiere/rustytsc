@@ -264,7 +264,7 @@ fn change_password(l: &Rc<Launcher>, over: &adw::PreferencesDialog, set: bool, d
                 let (lw, ow) = (Rc::downgrade(&l), over.downgrade());
                 move |pw: Option<zeroize::Zeroizing<String>>| {
                     let Some(l) = lw.upgrade() else { return };
-                    let r = l.store_mut().as_mut().map(|s| s.set_password(pw.as_deref().map(String::as_str)));
+                    let r = l.store_mut().as_mut().map(|s| s.set_password(pw.as_deref().map(String::as_str), Some(&directory::keyring::Keyring)));
                     match r {
                         Some(Ok(())) => {
                             let line = format!("preferences: the directory's password {}\n", if pw.is_some() { "is set" } else { "is removed" });
