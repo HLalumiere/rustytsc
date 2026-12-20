@@ -10,13 +10,17 @@
 # it stands in for:
 #   F1   text with accents and an emoji, both ways, exactly;
 #   F2   about 1 MB of text each way, exactly, each in time, the clipboard still working
-#        after;
+#        after; just over 64 MiB each way, past the client's limit, refused at once (the
+#        server's paste fails, a local paste is empty), and the clipboard working after;
 #   F3   an untrusted file without --allow: the session doesn't join the clipboard
 #        channel, nothing crosses either way; the same file with --allow=clipboard (the
 #        control) joins it and copies;
 #   F4   a remote 3x2 bitmap (CF_DIB, 24 bits, bottom-up, padded rows) pastes locally as
-#        image/png with the right colours and orientation; a local PNG reaches the server
-#        as "PNG" (whole) and as a DIB with the same pixels;
+#        image/png with the right colours and orientation; so does one as CF_DIBV5 (32
+#        bits, BI_BITFIELDS, top-down, as Windows puts screenshots); offered as all three
+#        (CF_DIB, CF_DIBV5 and "PNG", as Windows apps do), the session asks for "PNG" and
+#        pastes it byte for byte; a local PNG reaches the server as "PNG" (whole) and as a
+#        DIB with the same pixels;
 #   F5   remote "HTML Format" and "Rich Text Format" paste locally as text/html and
 #        text/rtf; local HTML and RTF reach the server, HTML with offsets that hold;
 #   F6   two remote files (one with an accent in its name, one over 1 MB) list as
@@ -27,19 +31,22 @@
 #        FileGroupDescriptorW and are read whole from it; the mount goes with the session;
 #   A11  --trust-file: the file's redirectclipboard works without --allow, and no
 #        "redirections from this file are off";
-#   R3   (review finding 32) two session processes on two connections: text copied in one
-#        pastes in the other, both ways, and neither takes its own copy for the other's;
+#   R3   (review finding 32) two session processes on two connections, both running: text
+#        copied in one pastes in the other, both ways, and neither takes its own copy for
+#        the other's; and the same between a session of its own and the manager's tab
+#        (with U17: the app passes the session's copy on to its tab, and back);
 #   R4   (review findings 5 and 8) a remote file of a huge declared size, or with no size
 #        and a huge one when asked: a paste (or a file manager's probe, the same read) is
 #        refused for lack of space at once, with a notice, and not one byte is asked for
-#        or written; so is one that would fit on the disk but leave less than the 1 GB the
-#        copy keeps free; through FUSE, listing it reads nothing;
+#        or written (the cache's pasted folder watched all along); so is one that would
+#        fit on the disk but leave less than the 1 GB the copy keeps free; through FUSE,
+#        listing it reads nothing;
 #   U17  (in part) the manager (rustytsc --manager, the file imported with
 #        --allow=clipboard): in its tab, local text reaches the server and a remote copy
-#        pastes locally (wl-paste).
+#        pastes locally (wl-paste); then, the manager closed with Move to Windows, the same
+#        in the session's own window.
 # Not covered (live, Windows): what Notepad, Word, Paint and Explorer do with the formats,
-# a real file manager's paste, U17's own window, its full screen and the manager's search
-# field.
+# a real file manager's paste, U17's full screen and the manager's search field.
 #
 # Usage: scripts/clip-smoke.sh [--keep]
 #   CASES="F1 R4" runs only those. It runs itself inside tests/smoke/headless-env.sh (its
@@ -49,11 +56,13 @@
 #   the server on 127.0.0.1:33893 (RT_PORT). Sessions keep FreeRDP's FUSE mount (TMPDIR)
 #   and their copies of pasted files (XDG_CACHE_HOME) in it. Where a part can't run here
 #   it says SKIP and why; on CI these turn a SKIP into a FAIL: SMOKE_REQUIRE_FUSE=1 (the
-#   FUSE mount works), SMOKE_REQUIRE_GI=1 (python3-gi, for the notification daemon).
+#   FUSE mount works), SMOKE_REQUIRE_NOFUSE=1 (a session with no new privileges can't
+#   mount, so the copy without FUSE runs), SMOKE_REQUIRE_GI=1 (python3-gi, for the
+#   notification daemon), SMOKE_REQUIRE_APP=1 (rustytsc is built, for U17).
 #   The controls: CLIP_BREAK=corrupt runs it with the server changing a byte of all it
 #   sends and gets ("clip corrupt on"): the content checks must fail. CLIP_BREAK=r4 makes
-#   R4's large files 20 MB, which fit: the client copies them (the server serves 16 MB at
-#   most) and R4's checks must fail.
+#   R4's large files 20 MB (declared, or given when asked), which fit: the client copies
+#   them (the server serves 16 MB at most) and R4's checks must fail.
 #   Interrupted (INT, TERM, a hangup), past 10 minutes, or ended early by an error, it
 #   stops the sessions, wl-copy, the stand-in daemon, the server and sway, and unmounts
 #   what FUSE mounts a session killed outright leaves in its folder.
@@ -80,6 +89,10 @@ skip() { echo "SKIP: $*"; }
 # skip_unless VAR WHAT: a SKIP, or a FAIL where VAR (SMOKE_REQUIRE_...) is 1.
 skip_unless() { if [ "${!1:-}" = 1 ]; then fail "$2 ($1=1)"; else skip "$2"; fi; }
 want() { [ -z "${CASES:-}" ] || [[ " $CASES " == *" $1 "* ]]; }
+ALL_CASES="F1 F2 F3 F4 F5 F6 A11 R3 R4 U17"
+for c in ${CASES:-}; do
+    [[ " $ALL_CASES " == *" $c "* ]] || { echo "CASES: no case $c here (these are: $ALL_CASES)"; exit 2; }
+done
 expect() {
     local what=$1
     shift
@@ -109,7 +122,7 @@ stop() {
     smoke_kill KILL "^$BIN/rustytsc-session "
     smoke_kill TERM "^$BIN/rustytsc "
     smoke_kill TERM "^wl-(copy|paste)( |$)"
-    smoke_kill TERM "tests/smoke/fake-notifications\.py"
+    smoke_kill TERM "tests/smoke/(fake-notifications|clipdata)\.py"
     kb_stop; drop_pointer
     smoke_kill TERM "^(timeout [0-9]+ )?$W/v[kp] "
     rt_stop_server
@@ -119,6 +132,8 @@ stop() {
 trap 'echo "interrupted: stopping the sessions, the server and sway"; stop; exit 130' INT TERM HUP
 trap stop EXIT
 
+# A run killed outright may have left a mount here: rm can't remove it.
+unmount_ours
 rm -rf "$W"; mkdir -p "$W/tmp" "$W/cache"
 smoke_build_helpers || exit 2
 rt_build_server || exit 2
@@ -155,6 +170,12 @@ srv_count() { srv "$1" | grep -acE -- "$2"; }
 # its line ANSWER (after "connection N: ").
 cmd() { rt_command "@$1 $2" "^rt-server: connection $1: $3" "${4:-5}"; }
 has() { grep -aqF -- "$1" "$LOG"; }
+# log_wait MARK PATTERN [SECS]: until the session's log has a line since MARK matching it.
+log_wait() {
+    local i
+    for i in $(seq $(( ${3:-10} * 5 ))); do since "$LOG" "$1" | grep -aqE -- "$2" && return 0; sleep 0.2; done
+    return 1
+}
 has_re() { grep -aqE -- "$1" "$LOG"; }
 
 # The session's window's centre, by its pid.
@@ -328,11 +349,14 @@ UP1=$(sha "$W/data/up/two é.bin")
 # The remote files as they should arrive: name, size, sha256.
 printf 'alpha.txt\t70000\t%s\nbeta é.bin\t1500000\t%s\n' "$(sha "$W/data/alpha.txt")" "$(sha "$W/data/beta.bin")" > "$W/data/files.want"
 
-# check_remote_files URIS HOW: the pasted list names the two remote files, whole. Notes
-# (what isn't a clean uri-list: FUSE's isn't encoded) are a SKIP with the issue to file.
+# check_remote_files URIS HOW [fuse]: the pasted list names the two remote files, whole,
+# and is a clean uri-list. Through FUSE (fuse), the known fault (spaces and non-ASCII not
+# encoded, a NUL at the end) is a SKIP with the issue to file; anything else not clean, or
+# any of it in the copy without FUSE, is a FAIL.
 FUSE_ISSUE="Files pasted through the FUSE mount list as text/uri-list with spaces and accents unencoded and a NUL at the end"
+KNOWN_NOTE="^note: (a NUL in the list|not encoded \((space|non-ASCII|space, non-ASCII)\): .*)$"
 check_remote_files() {
-    local uris=$1 how=$2
+    local uris=$1 how=$2 mode=${3:-}
     if ! $DATA uris "$uris" > "$uris.got" 2> "$uris.err"; then
         fail "F6: $how: the pasted list doesn't read ($(cat "$uris.err"); list: $(head -c 300 "$uris" | tr '\0\r\n' '@  '))"
         return
@@ -343,24 +367,43 @@ check_remote_files() {
     else
         fail "F6: $how: the pasted files: $(tr '\t\n' ' ;' < "$uris.files") (want $(tr '\t\n' ' ;' < "$W/data/files.want"))"
     fi
-    if grep -q "^note: " "$uris.got"; then
-        skip "F6: $how: the list isn't a clean text/uri-list ($(grep "^note: " "$uris.got" | cut -c7- | tr '\n' ';')): issue to file: $FUSE_ISSUE"
-    else
+    local notes
+    notes=$(grep "^note: " "$uris.got" | cut -c7- | tr '\n' ';')
+    if [ -z "$notes" ]; then
         pass "F6: $how: the list is a clean text/uri-list (encoded, no NUL)"
+    elif [ "$mode" = fuse ] && ! grep "^note: " "$uris.got" | grep -qvE "$KNOWN_NOTE"; then
+        skip "F6: $how: the list isn't a clean text/uri-list ($notes): issue to file: $FUSE_ISSUE"
+    else
+        fail "F6: $how: the list isn't a clean text/uri-list ($notes)"
     fi
 }
 mounted() { awk -v w="$W/tmp/" 'index($2, w) == 1' /proc/mounts | grep -q .; }
+# fuse_state: whether the session's FUSE mount was made: "yes" (mounted in $W/tmp), "no"
+# (FreeRDP said "cannot mount", from its own thread, so it is waited for), "none" (neither
+# in 5 s: a FreeRDP without FUSE, or a mount made elsewhere).
+fuse_state() {
+    local i
+    for i in $(seq 25); do
+        has "cannot mount" && { echo no; return; }
+        mounted && { echo yes; return; }
+        sleep 0.2
+    done
+    echo none
+}
 
 # --- F1 F2 F4 F5 F6 (FUSE) R4 (FUSE): one session; the file untrusted, --allow=clipboard
 
 if want F1 || want F2 || want F4 || want F5 || want F6 || want R4; then
     session F "$W/rt.rdp" --connect-untrusted --allow=clipboard --debug=clip
+    # Its checks are labelled with the cases run.
+    CASE=$(for c in F1 F2 F4 F5 F6 R4; do want $c && printf '%s,' $c; done); CASE=${CASE%,}
     if signed_in; then
         breakit "$CONN"
-        expect "F: the clipboard channel opens (the client's capabilities: long names, files)" \
+        expect "$CASE: the clipboard channel opens (the client's capabilities: long names, files)" \
             grep -aqE "^rt-server: connection $CONN: clip client capabilities flags=0x[0-9a-f]+ long-names=yes files=yes" "$W/rt-server.log"
-        FUSE=yes
-        has "cannot mount" && FUSE=no
+        FUSE=$(fuse_state)
+        FUSE_WHY=$(grep -a -m1 "cannot mount" "$LOG" | sed 's/.*\]: //')
+        [ "$FUSE" = none ] && FUSE_WHY="neither a mount in $W/tmp nor \"cannot mount\" in 5 s"
         focus
 
         if want F1; then
@@ -409,6 +452,43 @@ if want F1 || want F2 || want F4 || want F5 || want F6 || want R4; then
             else
                 fail "F2: after the big text, a short one pasted as \"$(cat "$W/F2.after" 2> /dev/null)\""
             fi
+            # Past the client's limit (64 MiB either way): a clean refusal, at once. Local:
+            # 64 MiB and a byte of text (wl-copy keeps it in the run's folder a moment).
+            focus
+            t0=$(date +%s%N)
+            if head -c $(( (64 << 20) + 1 )) /dev/zero | tr '\0' x | TMPDIR=$W/tmp local_copy "$CONN" "0xd" \
+                && get "$CONN" 13 30; then
+                t=$(( ($(date +%s%N) - t0) / 1000000 ))
+                [[ "$GOT" == *"clip data 0xd: failed" ]] \
+                    && pass "F2: local text over 64 MiB is refused to the server (its paste fails, $t ms)" \
+                    || fail "F2: local text over 64 MiB at the server: $(cut -c1-160 <<< "$GOT") (want a failed paste)"
+            else
+                fail "F2: no answer to the server's paste of local text over 64 MiB in 30 s: ${GOT:-no format list}"
+            fi
+            # Remote: the server's text of 64 MiB and 2 bytes (UTF-16) pastes as nothing.
+            t0=$(date +%s%N)
+            m=$(mark "$W/rt-server.log"); lm=$(mark "$LOG")
+            if remote_copy "$CONN" offer toobig && paste 'text/plain;charset=utf-8' "$W/F2.toobig" 90; then
+                t=$(( ($(date +%s%N) - t0) / 1000000 ))
+                if [ -s "$W/F2.toobig" ]; then
+                    fail "F2: remote text over 64 MiB pasted as $(stat -c %s "$W/F2.toobig") bytes (want none)"
+                elif ! srv "$m" | grep -aq "clip client pastes 0xd: sent 67108866 bytes"; then
+                    fail "F2: remote text over 64 MiB: the server didn't send it all ($(srv_line "$m" "clip client pastes"))"
+                elif ! since "$LOG" "$lm" | grep -aq "remote Text data: failed"; then
+                    fail "F2: remote text over 64 MiB: the session doesn't say it refused it"
+                else
+                    pass "F2: remote text over 64 MiB (all sent) pastes as nothing, refused ($t ms)"
+                fi
+            else
+                fail "F2: the paste of remote text over 64 MiB: no end in 90 s, or it failed ($(cat "$W/F2.toobig.err" 2> /dev/null))"
+            fi
+            rm -f "$W/F2.toobig"
+            if remote_copy "$CONN" text after the refusals && paste 'text/plain;charset=utf-8' "$W/F2.after2" \
+                && [ "$(cat "$W/F2.after2")" = "after the refusals" ]; then
+                pass "F2: the clipboard still works after the refusals (a short remote text pastes)"
+            else
+                fail "F2: after the refusals, a short remote text pasted as \"$(cat "$W/F2.after2" 2> /dev/null)\""
+            fi
         fi
 
         if want F4; then
@@ -418,6 +498,26 @@ if want F1 || want F2 || want F4 || want F5 || want F6 || want R4; then
                     || fail "F4: the remote DIB pasted as $px (want $PICTURE)"
             else
                 fail "F4: the remote picture didn't paste as image/png ($(cat "$W/F4.png.err" 2> /dev/null))"
+            fi
+            # CF_DIBV5 alone: 32 bits, BI_BITFIELDS masks, top-down.
+            if remote_copy "$CONN" offer dibv5 && paste image/png "$W/F4v5.png"; then
+                px=$($DATA pixels "$W/F4v5.png" 2>&1)
+                [ "$px" = "$PICTURE" ] && pass "F4: a remote CF_DIBV5 (32 bits, BI_BITFIELDS, top-down) pastes as image/png, its colours and orientation right ($px)" \
+                    || fail "F4: the remote CF_DIBV5 pasted as $px (want $PICTURE)"
+            else
+                fail "F4: the remote CF_DIBV5 didn't paste as image/png ($(cat "$W/F4v5.png.err" 2> /dev/null))"
+            fi
+            # All three, as Windows apps offer a picture: the session takes "PNG", whole.
+            m=$(mark "$W/rt-server.log")
+            if remote_copy "$CONN" offer dib dibv5 png && paste image/png "$W/F4p.png"; then
+                asked=$(srv "$m" | grep -aoE "^rt-server: connection $CONN: clip client pastes 0x[0-9a-f]+" | grep -oE "0x[0-9a-f]+$" | sort -u | tr '\n' ' ')
+                [ "$asked" = "0xc104 " ] && pass "F4: offered CF_DIB, CF_DIBV5 and \"PNG\", the session asks for \"PNG\" only" \
+                    || fail "F4: offered CF_DIB, CF_DIBV5 and \"PNG\", the session asked for: ${asked:-nothing} (want 0xc104, \"PNG\")"
+                cmp -s "$W/data/picture.png" "$W/F4p.png" \
+                    && pass "F4: a remote \"PNG\" pastes as image/png byte for byte" \
+                    || fail "F4: the remote \"PNG\" pasted as $(stat -c %s "$W/F4p.png") bytes, not as sent ($($DATA pixels "$W/F4p.png" 2>&1))"
+            else
+                fail "F4: the remote \"PNG\" didn't paste as image/png ($(cat "$W/F4p.png.err" 2> /dev/null))"
             fi
             focus
             if local_copy "$CONN" '.*0xc0f1 "PNG"' -t image/png < "$W/data/picture.png"; then
@@ -479,12 +579,12 @@ if want F1 || want F2 || want F4 || want F5 || want F6 || want R4; then
         if want F6; then
             if [ "$FUSE" = yes ]; then
                 if remote_copy "$CONN" offer files && paste text/uri-list "$W/F6.uris" 30; then
-                    check_remote_files "$W/F6.uris" "through FUSE"
+                    check_remote_files "$W/F6.uris" "through FUSE" fuse
                 else
                     fail "F6: the remote files didn't paste as text/uri-list ($(cat "$W/F6.uris.err" 2> /dev/null))"
                 fi
             else
-                skip_unless SMOKE_REQUIRE_FUSE "F6: no FUSE mount here ($(grep -a -m1 "cannot mount" "$LOG" | sed 's/.*\]: //')): only the copy without it is checked"
+                skip_unless SMOKE_REQUIRE_FUSE "F6: no FUSE mount here ($FUSE_WHY): only the copy without it is checked"
             fi
             focus
             if local_copy "$CONN" '.*0xc0f3 "FileGroupDescriptorW"' -t text/uri-list < "$W/data/up.uris"; then
@@ -516,6 +616,7 @@ if want F1 || want F2 || want F4 || want F5 || want F6 || want R4; then
                 grep -qP "/huge\.bin\t1125899906842624$" "$W/R4f.got" \
                     && pass "R4: through FUSE, a remote file of 1 PiB lists at its size" \
                     || fail "R4: through FUSE, the huge file: $(tr '\t\n' ' ;' < "$W/R4f.got")"
+                # (A read would follow the listing at once: a second for it to show.)
                 sleep 1
                 n=$(srv_count "$m" "^rt-server: connection $CONN: clip client reads file 0 range")
                 [ "$n" = 0 ] && pass "R4: through FUSE, listing it reads none of it" \
@@ -527,12 +628,13 @@ if want F1 || want F2 || want F4 || want F5 || want F6 || want R4; then
 
         no_panic
         end_session
-        if [ "$FUSE" = yes ]; then
+        if [ "$FUSE" = yes ] && { want F6 || want R4; }; then
+            l=$(for c in F6 R4; do want $c && printf '%s,' $c; done)
             if mounted; then
-                fail "F6: the session's FUSE mount stays after it ends: $(awk -v w="$W/tmp/" 'index($2, w) == 1 { print $2 }' /proc/mounts)"
+                fail "${l%,}: the session's FUSE mount stays after it ends: $(awk -v w="$W/tmp/" 'index($2, w) == 1 { print $2 }' /proc/mounts)"
                 unmount_ours
             else
-                pass "F6: the FUSE mount goes with the session"
+                pass "${l%,}: the FUSE mount goes with the session"
             fi
         fi
     fi
@@ -542,13 +644,17 @@ fi
 
 if want F6 || want R4; then
     session N "$W/rt.rdp" --nofuse --connect-untrusted --allow=clipboard --debug=clip
+    CASE=$(for c in F6 R4; do want $c && printf '%s,' $c; done); CASE=${CASE%,}
     if signed_in; then
         breakit "$CONN"
         PASTED=$W/cache/rustytsc/pasted
-        if ! has "cannot mount"; then
-            skip "F6, R4: the session made its FUSE mount even with no new privileges: no copy without it to check here"
+        NOFUSE=$(fuse_state)
+        if [ "$NOFUSE" != no ]; then
+            why="the session made its FUSE mount even with no new privileges (as root?)"
+            [ "$NOFUSE" = none ] && why="neither a mount nor \"cannot mount\" in 5 s"
+            skip_unless SMOKE_REQUIRE_NOFUSE "$CASE: $why: no copy without FUSE to check here"
         else
-            pass "F6: with no new privileges the FUSE mount fails (\"cannot mount\"): files are copied to paste"
+            pass "$CASE: with no new privileges the FUSE mount fails (\"cannot mount\"): files are copied to paste"
             if want F6; then
                 # A delay on each range: the copy takes over a second, so its notice shows.
                 cmd "$CONN" "clip delay 800" "clip delay 800"
@@ -563,9 +669,15 @@ if want F6 || want R4; then
                 expect "F6: the session logs its copy (\"copying 2 file(s), 1.6 MB\")" \
                     has_re "clipboard: copying 2 file\(s\), 1\.6 MB, from the remote computer to paste them \(no FUSE mount here\)"
                 if notifier; then
-                    sleep 0.5
+                    # The notice and its close (the copy is done by the paste's end; its
+                    # close may come a moment later).
+                    id=
+                    for _ in $(seq 50); do
+                        id=$(notices "$nm" | grep -m1 'summary="Copying from the remote computer to paste"' | cut -d' ' -f2)
+                        [ -n "$id" ] && notices "$nm" | grep -q "^close $id$" && break
+                        sleep 0.2
+                    done
                     shown=$(notices "$nm" | grep -c '^notify [0-9]* replaces=0 .*summary="Copying from the remote computer to paste"')
-                    id=$(notices "$nm" | grep -m1 'summary="Copying from the remote computer to paste"' | cut -d' ' -f2)
                     [ "$shown" = 1 ] && pass "F6: one notice while the files copy ($(notices "$nm" | grep -m1 'Copying from' | sed 's/.*body=//'))" \
                         || fail "F6: $shown notices for the copy (want one): $(notices "$nm" | tr '\n' ';')"
                     if [ -n "$id" ] && notices "$nm" | grep -q "^close $id$"; then
@@ -585,17 +697,24 @@ if want F6 || want R4; then
                 # r4_refused HOW KIND: the remote clipboard holds KIND; a paste of it is
                 # refused at once, not a byte asked for or written, a notice says why.
                 r4_refused() {
-                    local how=$1 kind=$2 m nm lm t0 t n bytes
+                    local how=$1 kind=$2 m nm lm t0 t n bytes peak
                     m=$(mark "$W/rt-server.log"); nm=$(mark "$NOTES"); lm=$(mark "$LOG")
                     remote_copy "$CONN" offer "$kind" || { fail "R4: $how: the session didn't take it"; return; }
-                    # A probe that lists the types reads nothing.
+                    # A probe that lists the types reads nothing. (A copy would start at
+                    # once: half a second for it to show.)
                     wl-paste -l > /dev/null 2>&1
                     sleep 0.5
                     since "$LOG" "$lm" | grep -aq "clipboard: copying" && fail "R4: $how: listing the types started a copy"
+                    # The pasted folder watched from before the paste to its end: the most
+                    # it ever held (a failed copy removes its folder after).
+                    rm -f "$W/peak.stop"
+                    $DATA peak "$PASTED" "$W/peak.stop" > "$W/peak.out" 2>&1 &
+                    local peaker=$!
                     t0=$(date +%s)
                     paste text/uri-list "$W/R4.uris" 30
                     t=$(( $(date +%s) - t0 ))
-                    sleep 1
+                    log_wait "$lm" "pasting files failed|clipboard: copied" 10
+                    : > "$W/peak.stop"; wait "$peaker"
                     if since "$LOG" "$lm" | grep -aq "pasting files failed: not enough disk space"; then
                         pass "R4: $how: refused for lack of space in $t s ($(since "$LOG" "$lm" | grep -a -m1 "not enough disk space" | sed 's/.*failed: //'))"
                     else
@@ -604,21 +723,28 @@ if want F6 || want R4; then
                     [ -s "$W/R4.uris" ] && fail "R4: $how: the paste got a list: $(head -c 200 "$W/R4.uris")"
                     n=$(srv_count "$m" "^rt-server: connection $CONN: clip client reads file [0-9]+ range")
                     [ "$n" = 0 ] && pass "R4: $how: not a byte of it asked for" || fail "R4: $how: $n ranges asked for"
+                    peak=$(cat "$W/peak.out")
+                    [ "$peak" = 0 ] && pass "R4: $how: nothing written in the cache's pasted folder, all along (0 bytes at most)" \
+                        || fail "R4: $how: up to ${peak:-?} bytes in $PASTED during the paste"
                     bytes=$(find "$PASTED" -type f -printf '%s\n' 2> /dev/null | awk '{ s += $1 } END { print s + 0 }')
-                    [ "$bytes" = 0 ] && pass "R4: $how: nothing written in the cache's pasted folder" \
-                        || fail "R4: $how: $bytes bytes in $PASTED"
+                    [ "$bytes" = 0 ] && pass "R4: $how: nothing left in the cache's pasted folder" \
+                        || fail "R4: $how: $bytes bytes left in $PASTED"
                     if notifier; then
-                        if notices "$nm" | grep -q "summary=\"Files from the remote computer weren't pasted\" body=\"Copying them failed: not enough disk space"; then
+                        local want_note="summary=\"Files from the remote computer weren't pasted\" body=\"Copying them failed: not enough disk space"
+                        for _ in $(seq 25); do notices "$nm" | grep -qF "$want_note" && break; sleep 0.2; done
+                        if notices "$nm" | grep -qF "$want_note"; then
                             pass "R4: $how: a notice says the files weren't pasted, for lack of space"
                         else
                             fail "R4: $how: no notice of the failure ($(notices "$nm" | tr '\n' ';'))"
                         fi
+                    else
+                        skip_unless SMOKE_REQUIRE_GI "R4: $how: the failure's notice: no python3-gi for the stand-in notification daemon"
                     fi
                 }
                 r4_refused "a file of 1 PiB declared" "huge${R4_SIZE:+=$R4_SIZE}"
-                r4_refused "a file listed with no size, 1 PiB when asked" unsized
+                r4_refused "a file listed with no size, $([ -n "$R4_SIZE" ] && echo "$R4_SIZE bytes" || echo "1 PiB") when asked" "unsized${R4_SIZE:+=$R4_SIZE}"
                 expect "R4: the unsized file's size was asked for" \
-                    grep -aqE "^rt-server: connection $CONN: clip client reads file 0 size: 1125899906842624$" "$W/rt-server.log"
+                    grep -aqE "^rt-server: connection $CONN: clip client reads file 0 size: ${R4_SIZE:-1125899906842624}$" "$W/rt-server.log"
                 # One that fits on the disk but would leave less than the 1 GB kept free.
                 free=$(df -B1 --output=avail "$W/cache" | tail -1 | tr -d ' ')
                 fits=$(( free - (512 << 20) ))
@@ -706,7 +832,6 @@ if want R3; then
         if signed_in; then
             B_PID=$SPID B_CONN=$CONN B_LOG=$LOG
             breakit "$A_CONN"; breakit "$B_CONN"
-            [ "$A_CONN" != "$B_CONN" ] && pass "R3: two sessions on two connections ($A_CONN, $B_CONN)" || fail "R3: one connection for both"
             # r3 FROM_PID FROM_CONN TO_PID TO_CONN TEXT: copied on FROM's server, pasted
             # on TO's: TO offers it like any local copy (it isn't its own).
             r3() {
@@ -726,6 +851,13 @@ if want R3; then
             r3 "$A_PID" "$A_CONN" "$B_PID" "$B_CONN" "from A's server"
             GOT=
             r3 "$B_PID" "$B_CONN" "$A_PID" "$A_CONN" "from B's server"
+            # Both were there all along: two processes, two connections, neither ended.
+            if kill -0 "$A_PID" 2> /dev/null && kill -0 "$B_PID" 2> /dev/null \
+                && ! grep -aqE "^rt-server: connection ($A_CONN|$B_CONN): ended" "$W/rt-server.log"; then
+                pass "R3: both sessions ran at once throughout (connections $A_CONN and $B_CONN)"
+            else
+                fail "R3: a session or its connection ended during the copies ($(grep -aE "^rt-server: connection ($A_CONN|$B_CONN): ended" "$W/rt-server.log" | tr '\n' ';'))"
+            fi
             SPID=$B_PID LOG=$B_LOG CASE=R3b
             no_panic; end_session
         fi
@@ -734,7 +866,48 @@ if want R3; then
     fi
 fi
 
-# --- U17: the clipboard in the manager's tab ---------------------------------------------
+# --- U17: the clipboard in the manager's tab, then in the session's own window -----------
+# (and R3's other path: a session of its own and the tab, through the app)
+
+# centre_of TITLE: the centre of the window with that title.
+centre_of() {
+    swaymsg -t get_tree | python3 -c '
+import json, sys
+def walk(n):
+    if n.get("name") == sys.argv[1] and n.get("pid"):
+        r = n["rect"]; print(r["x"] + r["width"] // 2, r["y"] + r["height"] // 2); sys.exit(0)
+    for c in n.get("nodes", []) + n.get("floating_nodes", []):
+        walk(c)
+walk(json.load(sys.stdin)); sys.exit(1)' "$1"
+}
+# app_text WHERE CONN XY: text both ways with the app's session on CONN, shown at XY (a
+# tab or its window): a click there, local text reaches the server; a click (the app's
+# input serial, newer than wl-copy's), a remote copy pastes locally.
+app_text() {
+    local where=$1 conn=$2 xy=$3 m
+    # shellcheck disable=SC2086
+    click $xy
+    GOT=
+    if printf '%s local ü' "$where" | local_copy "$conn" 0xd && get "$conn" 13 && got_has "text=\"$where local ü\""; then
+        pass "U17: in the $where, local text reaches the server"
+    else
+        fail "U17: in the $where, local text at the server: ${GOT:-no format list}"
+    fi
+    # shellcheck disable=SC2086
+    click $xy
+    m=$(mark "$W/rt-server.log")
+    if cmd "$conn" "clip text $where remote 🦀" "clip offered 1 formats" \
+        && srv_wait "$m" "^rt-server: connection $conn: clip client took our formats$" 10; then
+        for _ in $(seq 25); do [ "$(wl-paste -n 2> /dev/null)" = "$where remote 🦀" ] && break; sleep 0.2; done
+        if [ "$(wl-paste -n 2> /dev/null)" = "$where remote 🦀" ]; then
+            pass "U17: in the $where, remote text pastes locally (wl-paste)"
+        else
+            fail "U17: in the $where, remote text pasted as \"$(wl-paste -n 2>&1 | head -c 100)\""
+        fi
+    else
+        fail "U17: the $where's session didn't take the remote text"
+    fi
+}
 
 if want U17; then
     U=$W/U17
@@ -742,17 +915,19 @@ if want U17; then
     cp "$W/rt.crt" "$U/config/freerdp/server/127.0.0.1_$RT_PORT.pem"
     rt_rdp "$U/U17.rdp" "redirectclipboard:i:1"
     in_u17() { env XDG_CONFIG_HOME="$U/config" XDG_DATA_HOME="$U/data" TMPDIR="$W/tmp" XDG_CACHE_HOME="$W/cache" GDK_BACKEND=wayland "$@"; }
+    MANAGER="rustytsc - Connection Manager"
     if [ ! -x "$BIN/rustytsc" ]; then
-        skip "U17: $BIN/rustytsc isn't built"
+        skip_unless SMOKE_REQUIRE_APP "U17: $BIN/rustytsc isn't built (scripts/cargo.sh build -p rustytsc)"
     elif ! in_u17 "$BIN/rustytsc" --import="$U/U17.rdp" --allow=clipboard < /dev/null > "$U/import.log" 2>&1 \
         || ! grep -aq "1 connection added." "$U/import.log"; then
         fail "U17: the import: $(tr '\n' ';' < "$U/import.log")"
     else
         CASE=U17 LOG=$U/app.log SMARK=$(mark "$W/rt-server.log")
+        APP_LOG=$LOG
         in_u17 "$BIN/rustytsc" --new-instance --session-binary="$BIN/rustytsc-session" --session-output=inherit --manager \
             --credentials-fd=3 3< <(printf '%s\n%s\n' "$RT_USER" "$RT_PASSWORD") > "$LOG" 2>&1 < /dev/null &
         APP=$!
-        manager() { swaymsg -t get_tree | grep -q '"name": "rustytsc - Connection Manager"'; }
+        manager() { smoke_windows | grep -qxF "$MANAGER"; }
         for _ in $(seq 75); do manager && break; sleep 0.2; done
         if ! manager; then
             fail "U17: no manager"
@@ -770,28 +945,81 @@ if want U17; then
             elif ! srv_wait "$SMARK" "^rt-server: connection [0-9]+: clip client formats: " 15; then
                 fail "U17: the tab's session didn't start the clipboard channel"
             else
-                CONN=$(srv "$SMARK" | grep -aoE "^rt-server: connection [0-9]+: activated$" | head -1 | grep -oE "[0-9]+")
-                breakit "$CONN"
+                T_CONN=$(srv "$SMARK" | grep -aoE "^rt-server: connection [0-9]+: activated$" | head -1 | grep -oE "[0-9]+")
+                breakit "$T_CONN"
                 pass "U17: the connection opens in the manager's tab, with the clipboard"
-                GOT=
-                if printf 'U17 local ü' | local_copy "$CONN" 0xd && get "$CONN" 13 && got_has 'text="U17 local ü"'; then
-                    pass "U17: in the tab, local text reaches the server"
-                else
-                    fail "U17: in the tab, local text at the server: ${GOT:-no format list}"
-                fi
-                # A click in the tab: the app's input serial, newer than wl-copy's.
-                click 800 600
-                m=$(mark "$W/rt-server.log")
-                if cmd "$CONN" "clip text U17 remote 🦀" "clip offered 1 formats" \
-                    && srv_wait "$m" "^rt-server: connection $CONN: clip client took our formats$" 10; then
-                    for _ in $(seq 25); do [ "$(wl-paste -n 2> /dev/null)" = "U17 remote 🦀" ] && break; sleep 0.2; done
-                    if [ "$(wl-paste -n 2> /dev/null)" = "U17 remote 🦀" ]; then
-                        pass "U17: in the tab, remote text pastes locally (wl-paste)"
-                    else
-                        fail "U17: in the tab, remote text pasted as \"$(wl-paste -n 2>&1 | head -c 100)\""
+                # The tab's content, right of the tree, while the manager fills the output.
+                TAB_XY="800 600"
+                app_text tab "$T_CONN" "$TAB_XY"
+
+                if want R3; then
+                    # A session of its own, on workspace 2 (the manager keeps its size).
+                    swaymsg workspace 2 > /dev/null
+                    session R3d "$W/rt.rdp" --connect-untrusted --allow=clipboard --debug=clip
+                    if signed_in; then
+                        D_CONN=$CONN
+                        breakit "$D_CONN"
+                        # Its copy: the app, focused, passes it on to its tab.
+                        if remote_copy "$D_CONN" text from the session of its own; then
+                            m=$(mark "$W/rt-server.log")
+                            swaymsg workspace 1 > /dev/null
+                            # shellcheck disable=SC2086
+                            click $TAB_XY
+                            GOT=
+                            if srv_wait "$m" "^rt-server: connection $T_CONN: clip client formats: 0xd" 10 && get "$T_CONN" 13 \
+                                && got_has 'text="from the session of its own"'; then
+                                pass "R3: text copied in a session of its own pastes in the manager's tab (connection $D_CONN to $T_CONN)"
+                            else
+                                fail "R3: the tab didn't get the copy of the session of its own: ${GOT:-no format list}"
+                            fi
+                        else
+                            fail "R3: the session of its own didn't take its server's copy"
+                        fi
+                        # The tab's copy: the session of its own, focused, takes it.
+                        swaymsg workspace 1 > /dev/null
+                        # shellcheck disable=SC2086
+                        click $TAB_XY
+                        m=$(mark "$W/rt-server.log")
+                        if cmd "$T_CONN" "clip text from the tab" "clip offered 1 formats" \
+                            && srv_wait "$m" "^rt-server: connection $T_CONN: clip client took our formats$" 10; then
+                            for _ in $(seq 25); do [ "$(wl-paste -n 2> /dev/null)" = "from the tab" ] && break; sleep 0.2; done
+                            m=$(mark "$W/rt-server.log")
+                            swaymsg workspace 2 > /dev/null
+                            focus
+                            GOT=
+                            if srv_wait "$m" "^rt-server: connection $D_CONN: clip client formats: 0xd" 10 && get "$D_CONN" 13 \
+                                && got_has 'text="from the tab"'; then
+                                pass "R3: text copied in the manager's tab pastes in a session of its own (connection $T_CONN to $D_CONN)"
+                            else
+                                fail "R3: the session of its own didn't get the tab's copy: ${GOT:-no format list}"
+                            fi
+                        else
+                            fail "R3: the tab's session didn't take its server's copy"
+                        fi
+                        no_panic; end_session
                     fi
+                    swaymsg workspace 1 > /dev/null
+                    CASE=U17 LOG=$APP_LOG
+                    sleep 0.5
+                fi
+
+                # The manager closed with Move to Windows: the session goes on in a window
+                # of its own (the app's), with the same clipboard.
+                am=$(mark "$LOG")
+                click "$(( SWAY_W - 24 ))" 22
+                if ! since "$LOG" "$am" | grep -aq "manager: closing with 1 tab(s) open asks first"; then
+                    fail "U17: closing the manager didn't ask (its close button at $(( SWAY_W - 24 )),22)"
                 else
-                    fail "U17: the tab's session didn't take the remote text"
+                    alt 50
+                    sleep 1
+                    title=$(smoke_windows | grep -E " - rustytsc$" | grep -vxF "$MANAGER" | head -1)
+                    if ! since "$LOG" "$am" | grep -aq "manager: closing answered: windows" || manager || [ -z "$title" ]; then
+                        fail "U17: Move to Windows: windows are [$(smoke_windows | tr '\n' ';')]"
+                    else
+                        pass "U17: Move to Windows: the session goes on in its own window (\"$title\")"
+                        WIN_XY=$(centre_of "$title")
+                        app_text window "$T_CONN" "$WIN_XY"
+                    fi
                 fi
             fi
         fi
@@ -807,6 +1035,8 @@ fi
 # --- The end ------------------------------------------------------------------------------
 
 if [ "$KEEP" = --keep ]; then
+    # The watchdog goes: a kept run lasts until Ctrl+C (or the server's RT_LIFETIME).
+    kill "$WATCHDOG" 2> /dev/null
     echo "kept: the server on 127.0.0.1:$RT_PORT (fingerprint $RT_FP), logs in $W; Ctrl+C ends it"
     wait "$RT_PID"
 fi
