@@ -388,7 +388,7 @@ fi
 # --- The end -------------------------------------------------------------------------------
 FROM=$(grep -anE "^rt-server: connection $C1: from " "$W/rt-server.log" | head -1 | cut -d: -f1)
 FROM=$(( ${FROM:-1} - 1 ))
-echo "--- connections at the server: $(srv | grep -acE '^rt-server: connection [0-9]+: from '), activated: $(activated | tr '\n' ' ')"
+echo "--- connections at the server: $(srv | grep -acE '^rt-server: connection [0-9]+: from '), activated: $(activated | paste -sd ' ')"
 counted "A24: one reconnect: two connections activated at the server in all" 2 "$(activated | wc -l)"
 same_process "A24: still one session process"
 swaymsg "[app_id=\"$APP_ID\"] kill" > /dev/null 2>&1
