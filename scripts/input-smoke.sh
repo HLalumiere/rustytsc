@@ -17,15 +17,17 @@
 #        return; a change while focused goes at once;
 #   R5   the locks survive an auto-reconnect and a server's reactivation (the session
 #        used to turn Num and Caps Lock off on the server after either);
-#   G6   the microphone: the server opens it, the session records from this computer's
-#        microphone, sound flows, and closing the channel closes the microphone;
+#   G6   the microphone, partly: allowed for an untrusted file, its backend loads, and
+#        nothing records until a server asks (the Sample never opens its AUDIO_INPUT
+#        channel: the device opening, sound flowing, the source and closing with the
+#        channel wait for a server of our own);
 #   B5   the full-screen connection bar: hides 1.5 s on, shows "user @ host", Pin holds
 #        it, Statistics, back with the window, drags sideways and stays there, Restore.
 # Not covered here (Windows judges them): the characters a layout, AltGr or dead keys
 # make, what Explorer does with back and forward, a microphone's level, Scroll Lock (the
 # session syncs Num and Caps only), and Minimize itself (sway ignores it).
 # Never type g, x, r, i, c or s into a session (the Sample acts on them) but where a case
-# means to: R5's g (a reactivation), G6's r (the microphone).
+# means to: R5's g (a reactivation).
 #
 # Usage: scripts/input-smoke.sh [--keep]
 #   CASES="E3 E1" runs only those. It runs itself inside tests/smoke/headless-env.sh (G6
