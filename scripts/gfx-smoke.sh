@@ -24,10 +24,14 @@
 #        controls: before any H.264 the statistics say otherwise; inverted colours fail the
 #        comparison; with H.264 and AVC444 off in the file the server isn't allowed
 #        AVC420 (H.264 alone off: a SKIP naming the issue, the 10.x sets still allow it);
-#   D6   frame pacing: 30 frames a second for 22 s; the client acknowledges them, 3 at
+#   D6   frame pacing: 30 frames a second for 34 s; the client acknowledges them, 3 at
 #        most in flight, none held, its own queues ("waiting", "unacknowledged" in --debug=stats) near 0; the
-#        window hidden 5 s (sway's scratchpad) and shown again: acknowledgements go on (or
-#        come back within a second), no backlog after. The control: the server ignoring
+#        window hidden 5 s (sway's scratchpad): the client sends Suppress Output within
+#        1.5 s and the server stops drawing; shown again, display updates are allowed and
+#        the server draws within a second, no backlog after. Hidden again with the server
+#        ignoring Suppress Output ("gfx suppress ignore"): the client's slow
+#        acknowledgements (one every 500 ms) slow it to 1 to 4 frames a second, and it
+#        goes on within a second of the restore. The control: the server ignoring
 #        acknowledgements ("gfx acks ignore") holds frames, and the check sees it;
 #   H4   the --features system build (FreeRDP from the system, freerdp3-dev): ldd shows
 #        the system's libfreerdp3, not a vendored one (the control: the vendored build's
@@ -451,36 +455,75 @@ if want D6; then
             cmd "gfx codec $codec" "gfx codec $codec$"
             lm=$(mark "$LOG")
             m0=$(mark "$W/rt-server.log")
-            if cmd "gfx play 22 30" "gfx play 22 30: playing"; then
+            if cmd "gfx play 34 30" "gfx play 34 30: playing"; then
                 sleep 6
                 paced "D6: 30 frames a second, shown and acknowledged" "$(play_lines "$m0")"
-                # Hidden for 5 s (sway's scratchpad: off every output), then shown again.
+                # Hidden for 5 s (sway's scratchpad: off every output): the client tells the
+                # server (Suppress Output), which stops drawing; shown again, it says so and
+                # the server draws again at once.
                 mh=$(mark "$W/rt-server.log")
+                t0=$(now_ms)
                 swaymsg "[app_id=\"$APP_ID\"] move scratchpad" > /dev/null
                 sleep 0.5
                 wins_out "$APP_ID" | grep -q '^__i3' && pass "D6: the window hidden (in the scratchpad)" || fail "D6: not hidden: $(wins_out "$APP_ID")"
-                sleep 4.5
+                off=
+                for i in $(seq 40); do
+                    since "$W/rt-server.log" "$mh" | grep -aq "^rt-server: connection $CONN: suppress-output allow=0" && { off=$(( $(now_ms) - t0 )); break; }
+                    sleep 0.05
+                done
+                [ -n "$off" ] && [ "$off" -le 1500 ] && pass "D6: hidden: display updates suppressed after $off ms" \
+                    || fail "D6: hidden, and ${off:+Suppress Output only after $off ms}${off:-no Suppress Output 2.5 s after}"
+                sleep $(( 5 - (off + 500) / 1000 > 1 ? 5 - (off + 500) / 1000 : 1 ))
                 mr=$(mark "$W/rt-server.log")
+                hidden=$(since "$W/rt-server.log" "$mh" | grep -a "^rt-server: connection $CONN: graphics: play" | sed "s/^rt-server: connection $CONN: graphics: //")
+                drawn=$(grep -aE '^play: [0-9]+ s: ' <<< "$hidden" | tail -n +3 | awk '{ s += $4 } END { print s + 0 }')
+                grep -aq "display updates off: not drawing" <<< "$hidden" && [ "$drawn" -eq 0 ] \
+                    && pass "D6: the server stopped drawing while hidden" || fail "D6: while hidden: $drawn frames sent: $(tr '\n' ';' <<< "$hidden")"
                 t0=$(now_ms)
                 swaymsg "[app_id=\"$APP_ID\"] scratchpad show" > /dev/null
-                hidden=$(since "$W/rt-server.log" "$mh" | head -n $(( mr - mh )) | grep -a "^rt-server: connection $CONN: graphics: play" | sed "s/^rt-server: connection $CONN: graphics: //")
-                if grep -aq "holding" <<< "$hidden"; then
-                    # Held while hidden: acknowledgements must come back at once.
-                    back=
-                    for i in $(seq 40); do
-                        play_lines "$mr" | grep -aqE "going on after|acknowledged after" && { back=$(( $(now_ms) - t0 )); break; }
-                        sleep 0.05
-                    done
-                    [ -n "$back" ] && [ "$back" -le 1000 ] && pass "D6: held while hidden, acknowledged again $back ms after the window came back" \
-                        || fail "D6: held while hidden, and ${back:+only $back ms after the restore}${back:-nothing 2 s after the restore}: $(play_lines "$mr" | tr '\n' ';')"
-                else
-                    paced "D6: hidden, frames still acknowledged (the client's own timer: no backlog builds)" "$hidden"
-                fi
+                back=
+                for i in $(seq 40); do
+                    play_lines "$mr" | grep -aq "drawing again after" && since "$W/rt-server.log" "$mr" | grep -aq "^rt-server: connection $CONN: suppress-output allow=1" \
+                        && { back=$(( $(now_ms) - t0 )); break; }
+                    sleep 0.05
+                done
+                [ -n "$back" ] && [ "$back" -le 1000 ] && pass "D6: shown again: display updates allowed, the server drawing $back ms after" \
+                    || fail "D6: shown again, and ${back:+drawing only $back ms after}${back:-not drawing 2 s after}: $(play_lines "$mr" | tr '\n' ';')"
                 wins_out "$APP_ID" | grep -q '^HEADLESS' && pass "D6: the window shown again" || fail "D6: not shown again: $(wins_out "$APP_ID")"
                 sleep 3
                 ma=$(mark "$W/rt-server.log")
-                sleep 3
+                sleep 2
                 paced "D6: after the restore, no backlog" "$(since "$W/rt-server.log" "$ma" | grep -a "^rt-server: connection $CONN: graphics: play" | sed "s/^rt-server: connection $CONN: graphics: //")"
+                # A server that ignores Suppress Output (or lacks it): hidden, the client
+                # acknowledges a frame every 500 ms, so the server, holding at 4 in flight,
+                # slows to about 2 a second (not 30, and not stopped), and catches up at once
+                # when shown again.
+                if cmd "gfx suppress ignore" "gfx suppress ignore$"; then
+                    mh=$(mark "$W/rt-server.log")
+                    swaymsg "[app_id=\"$APP_ID\"] move scratchpad" > /dev/null
+                    sleep 5
+                    mr=$(mark "$W/rt-server.log")
+                    hidden=$(since "$W/rt-server.log" "$mh" | grep -a "^rt-server: connection $CONN: graphics: play" | sed "s/^rt-server: connection $CONN: graphics: //")
+                    rates=$(grep -aE '^play: [0-9]+ s: ' <<< "$hidden" | tail -n +3 | awk '{ printf "%s ", $4 }')
+                    slow=$(awk '{ ok = NF >= 2; for (i = 1; i <= NF; i++) if ($i < 1 || $i > 4) ok = 0; print ok }' <<< "$rates")
+                    [ "$slow" = 1 ] && grep -aq "holding" <<< "$hidden" \
+                        && pass "D6: hidden, Suppress Output ignored: the server slowed to ${rates% }frames a second (held at 4 in flight)" \
+                        || fail "D6: hidden, Suppress Output ignored: frames a second ${rates:-none}: $(tr '\n' ';' <<< "$hidden")"
+                    t0=$(now_ms)
+                    swaymsg "[app_id=\"$APP_ID\"] scratchpad show" > /dev/null
+                    back=
+                    for i in $(seq 40); do
+                        play_lines "$mr" | grep -aq "going on after" && { back=$(( $(now_ms) - t0 )); break; }
+                        sleep 0.05
+                    done
+                    [ -n "$back" ] && [ "$back" -le 1000 ] && pass "D6: shown again: the server going on $back ms after" \
+                        || fail "D6: shown again, and ${back:+going on only $back ms after}${back:-still held 2 s after}: $(play_lines "$mr" | tr '\n' ';')"
+                    sleep 2
+                    ma=$(mark "$W/rt-server.log")
+                    sleep 2
+                    paced "D6: after that restore, no backlog" "$(since "$W/rt-server.log" "$ma" | grep -a "^rt-server: connection $CONN: graphics: play" | sed "s/^rt-server: connection $CONN: graphics: //")"
+                    cmd "gfx suppress honour" "gfx suppress honour$"
+                fi
                 srv_wait "^graphics: play done: " 15
                 done_line=$(mine | grep -a "^graphics: play done: " | tail -1)
                 read -r sent acked < <(sed -E 's/.*: ([0-9]+) frames in .* s, ([0-9]+) acknowledged.*/\1 \2/' <<< "$done_line")

@@ -595,10 +595,13 @@ expect = [
     { see = "At most 15% of one core (11.5% on the development machine).", do = ["Play the video full screen on the remote.", "Click Sample CPU in the panel (or Enter here): it samples 15 s."] },
 ]
 
-# In part unattended: scripts/gfx-smoke.sh: 30 frames a second for 22 s, all
+# In part unattended: scripts/gfx-smoke.sh: 30 frames a second for 34 s, all
 # acknowledged, at most 3 in flight, the session's queues at 0; the window hidden 5 s in
-# sway's scratchpad and back, no backlog, the last frame shown. A real video during a
-# real minimize stays live.
+# sway's scratchpad: Suppress Output sent and the server stops drawing, then draws again
+# within a second of the restore; hidden again with the server ignoring Suppress Output:
+# slowed to 1 to 4 frames a second by the client's slow acknowledgements, going on within
+# a second of the restore; no backlog, the last frame shown. A real video during a real
+# minimize, and a tab not shown, stay live.
 [[case]]
 id = "D6"
 area = "graphics"
@@ -607,6 +610,8 @@ requires = ["gpu"]
 expect = [
     { see = "It catches up at once after a restore.", do = ["With the video playing, open the overlay.", "Minimize the window for 5 s, then restore it."] },
     "The overlay's Frames counts stay near 0.",
+    { see = "Shown again, the video catches up at once.", do = ["Start the rustytsc app with RUSTYTSC_DEBUG=frames, connect in a tab and play the video.", "Show another tab for 5 s, then this one again."] },
+    "The session's log says \"display updates suppressed\" while the other tab shows.",
 ]
 
 # In part unattended: rt-server hides the pointer (the null system pointer, a

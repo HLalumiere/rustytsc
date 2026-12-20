@@ -242,7 +242,7 @@ You can stop and resume (`run.sh --resume`), or run chosen cases again (`run.sh 
 | D3 software decode | `--decoder=software` | Same video | Same picture; overlay Decode "software" | | gpu |
 | D4 shm fallback | `--renderer=shm` | Desktop and video | Everything still correct (FreeRDP GDI path); overlay Renderer "shm (CPU copy)" | no `graphics: GPU pipeline` | |
 | D5 performance | release build, D2 setup | Runner samples CPU for 15 s | ≤ 15% of one core here (baseline 11.5% on the dev machine); the figure is shown before your verdict | numeric | gpu |
-| D6 frame pacing | D2 setup | Minimise for 5 s, restore | Catches up at once; overlay Frames near 0 | | gpu |
+| D6 frame pacing | D2 setup | Minimise for 5 s, restore; in a tab, show another tab for 5 s and back | Catches up at once; overlay Frames near 0; the tab's session suppresses display updates meanwhile | | gpu |
 | D7 hidden cursor | D2 setup | Stay idle until YouTube hides its UI | Cursor vanishes, no black square | | |
 | D8 zero-copy | D2 setup | | Overlay Decode shows zero-copy; no copy-back in the profile (issue #2) | | bare-metal, not built yet |
 | D9 classic drawing | 1600×900 window, `--set=rustytsc graphics pipeline:i:0` | Use the desktop; resize the window and use it again | Correct before and after the resize (classic bitmaps; the planar decoder grows with the pictures) | no `graphics: GPU pipeline`, no `decompress_planar failed` | |

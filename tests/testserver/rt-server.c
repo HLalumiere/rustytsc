@@ -383,6 +383,8 @@ static BOOL rt_refresh_rect(rdpContext* context, BYTE count, const RECTANGLE_16*
 static BOOL rt_suppress_output(rdpContext* context, BYTE allow, const RECTANGLE_16* area)
 {
 	WINPR_UNUSED(area);
+	/* Kept for rt-gfx.c's play, which stops drawing meanwhile as Windows does. */
+	((rtPeerContext*)context)->output_off = !allow;
 	say("connection %u: suppress-output allow=%u", ((rtPeerContext*)context)->id, (unsigned)allow);
 	return TRUE;
 }

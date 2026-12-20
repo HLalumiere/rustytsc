@@ -48,6 +48,10 @@
  *     connection N: graphics: play: frame F acknowledged after D ms without one
  *     connection N: graphics: play: holding: K frames in flight
  *     connection N: graphics: play: going on after D ms held
+ *     connection N: graphics: play: display updates off: not drawing
+ *     connection N: graphics: play: drawing again after D ms off
+ *                                 (the client's Suppress Output, honoured as Windows does:
+ *                                 no frames while the display updates are off)
  *     connection N: graphics: play done: X frames in S s, Y acknowledged, at most M in
  *                   flight, H held
  *   gfx stop                      the play ends now
@@ -60,6 +64,9 @@
  *                                 wrong, and the checks must see it
  *   gfx acks count|ignore         acknowledgements counted, or not (a control: in flight
  *                                 grows as if the client never acknowledged)
+ *   gfx suppress honour|ignore    the play stops while the client has display updates
+ *                                 off (Suppress Output), or goes on as a server without it
+ *                                 does: paced by the acknowledgements alone
  */
 #include <stdio.h>
 #include <string.h>
@@ -110,7 +117,8 @@ typedef struct
 	UINT32 w, h;  /* the surface's size; 0 before it is made */
 	BYTE* ref;    /* the reference, BGRX, w x h */
 	enum codec codec;
-	BOOL broken, ignore_acks;
+	BOOL broken, ignore_acks, ignore_suppress, off;
+	UINT64 off_ms;
 	UINT32 frame; /* the next frame's id */
 	UINT64 sent, acked, max_in_flight;
 	UINT32 last_queue;
@@ -721,6 +729,23 @@ static void play_tick(rtGfx* g)
 	}
 	if (now < g->next_ms)
 		return;
+	if (g->c->output_off && !g->ignore_suppress)
+	{
+		if (!g->off)
+		{
+			g->off = TRUE;
+			g->off_ms = now;
+			rt_say("connection %u: graphics: play: display updates off: not drawing", g->c->id);
+		}
+		g->next_ms = now + 1000 / g->fps;
+		return;
+	}
+	if (g->off)
+	{
+		g->off = FALSE;
+		rt_say("connection %u: graphics: play: drawing again after %" PRIu64 " ms off", g->c->id,
+		       now - g->off_ms);
+	}
 	g->next_ms += 1000 / g->fps;
 	if (g->next_ms < now)
 		g->next_ms = now + 1000 / g->fps;
@@ -952,6 +977,7 @@ static BOOL gfx_command(rtPeerContext* c, const char* line)
 		g->fps = (w > 0 && w <= 120) ? w : 30;
 		g->play_start = g->sec_ms = g->next_ms = now_ms();
 		g->play_end = g->play_start + 1000ull * n;
+		g->off = FALSE;
 		g->p_sent = g->p_acked = g->p_held = g->s_sent = g->s_acked = g->s_held = 0;
 		g->p_max = g->s_max = in_flight(g);
 		g->holding = FALSE;
@@ -1002,6 +1028,13 @@ static BOOL gfx_command(rtPeerContext* c, const char* line)
 	         (strcmp(word, "count") == 0 || strcmp(word, "ignore") == 0))
 	{
 		g->ignore_acks = strcmp(word, "ignore") == 0;
+		rt_say("connection %u: %s", c->id, line);
+		return TRUE;
+	}
+	else if (sscanf(what, "suppress %6s %1s", word, extra) == 1 &&
+	         (strcmp(word, "honour") == 0 || strcmp(word, "ignore") == 0))
+	{
+		g->ignore_suppress = strcmp(word, "ignore") == 0;
 		rt_say("connection %u: %s", c->id, line);
 		return TRUE;
 	}

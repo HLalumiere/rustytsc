@@ -59,6 +59,7 @@ typedef struct
 	UINT64 close_deadline; /* GetTickCount64() past which it stops waiting */
 	unsigned id;
 	UINT32 frame_id;
+	volatile BOOL output_off; /* the client sent Suppress Output (display updates off) */
 	char pending[RT_COMMAND_MAX]; /* a command for this connection (under the lock) */
 	void* m[RT_MODULES];          /* each module's own state */
 } rtPeerContext;
