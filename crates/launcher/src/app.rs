@@ -499,6 +499,15 @@ impl Launcher {
         let pid = started.child.id();
         eprintln!("session {id}: started {} (pid {pid}){}", self.binary.display(), log.as_ref().map_or(String::new(), |l| format!(", log {}", l.display())));
         let Ok(reader) = started.socket.try_clone() else {
+            // The session is already running, but without its socket nothing could answer
+            // it or learn that it ended. Stop it and reap it here, and remove its settings
+            // file as the spawn error above does.
+            let mut child = started.child;
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(t) = &temp {
+                let _ = std::fs::remove_file(t);
+            }
             self.show_error("Couldn't set up the session's socket.", log, dialog.as_ref());
             return None;
         };
@@ -977,7 +986,7 @@ impl Launcher {
                 return None;
             }
         };
-        let Some(temp) = store::runtime_dir().map(|d| d.join(format!("entry-{}-{}.rdp", std::process::id(), self.next.get()))) else {
+        let Some(temp) = store::temp_rdp("entry") else {
             self.show_error("There is no private folder to write the connection's settings to.", None, None);
             return None;
         };

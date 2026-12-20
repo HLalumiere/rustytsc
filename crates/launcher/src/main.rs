@@ -185,7 +185,7 @@ pub(crate) fn connect_now(launcher: &Rc<app::Launcher>, file: Option<&Path>, pas
             let default = store::default_rdp().filter(|p| store::is_trusted(p));
             let temp = default.and_then(|p| {
                 let bytes = std::fs::read(p).ok()?;
-                let t = store::runtime_dir()?.join(format!("connect-{}-0.rdp", std::process::id()));
+                let t = store::temp_rdp("connect")?;
                 store::write_private(&t, &bytes).ok()?;
                 Some(t)
             });

@@ -35,6 +35,21 @@ pub fn runtime_dir() -> Option<PathBuf> {
     std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_absolute()).map(|p| p.join("rustytsc")).or_else(config_dir)
 }
 
+/// A file name for a session's connection file, `{what}-{pid}-{n}.rdp`, never the same
+/// twice in this process. The number is counted for the whole launcher, not per dialog:
+/// two starts sharing a name could replace or delete each other's file before the
+/// session reads it.
+pub fn temp_name(what: &str) -> String {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    format!("{what}-{}-{}.rdp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Where to write a session's connection file: [`temp_name`] in [`runtime_dir`].
+pub fn temp_rdp(what: &str) -> Option<PathBuf> {
+    runtime_dir().map(|d| d.join(temp_name(what)))
+}
+
 /// Default.rdp's path.
 pub fn default_rdp() -> Option<PathBuf> {
     config_dir().map(|d| d.join("Default.rdp"))
@@ -257,6 +272,22 @@ mod tests {
         assert_eq!(s.0.len(), 1);
         assert_eq!(SavedFiles::parse(&s.to_text()), s);
         assert_eq!(SavedFiles::parse("junk\nzz\t/x\n"), SavedFiles::default());
+    }
+
+    #[test]
+    fn temp_names_are_never_reused() {
+        // Review 84: every dialog's first Connect, and every /v: start, used the same name.
+        let pid = std::process::id();
+        let names: Vec<String> = (0..4).map(|i| temp_name(if i % 2 == 0 { "connect" } else { "entry" })).collect();
+        let mut unique = names.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), names.len(), "{names:?}");
+        assert!(names[0].starts_with(&format!("connect-{pid}-")) && names[0].ends_with(".rdp"));
+        assert!(names[1].starts_with(&format!("entry-{pid}-")));
+        let a = temp_name("connect");
+        let b = temp_name("connect");
+        assert_ne!(a, b);
     }
 
     #[test]

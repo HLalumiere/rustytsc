@@ -276,7 +276,7 @@ fn change_password(l: &Rc<Launcher>, over: &adw::PreferencesDialog, set: bool, d
                         }
                         Some(Err(e)) => {
                             if let Some(o) = ow.upgrade() {
-                                o.add_toast(adw::Toast::new(&format!("Couldn't change the password: {e}")));
+                                o.add_toast(crate::prompts::toast(&format!("Couldn't change the password: {e}")));
                             }
                         }
                         None => {}

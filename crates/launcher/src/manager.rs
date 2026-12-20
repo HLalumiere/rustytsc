@@ -135,8 +135,9 @@ impl Manager {
         self.launcher.upgrade()
     }
 
+    /// Show `text` in a toast, as plain text.
     pub fn toast(&self, text: &str) {
-        self.toasts.add_toast(adw::Toast::new(text));
+        self.toasts.add_toast(crate::prompts::toast(text));
     }
 
     fn action(self: &Rc<Self>, name: &str, f: fn(&Rc<Self>)) {
@@ -850,12 +851,13 @@ impl Manager {
         pop.popup();
     }
 
-    /// Change the directory, save it, and show the result.
-    fn change(self: &Rc<Self>, f: impl FnOnce(&mut directory::Directory) -> Result<Option<NodeId>, directory::Error>) {
-        let Some(l) = self.launcher() else { return };
+    /// Change the directory, save it, and show the result. Returns whether the change was
+    /// made; when it wasn't, the error has been shown.
+    fn change(self: &Rc<Self>, f: impl FnOnce(&mut directory::Directory) -> Result<Option<NodeId>, directory::Error>) -> bool {
+        let Some(l) = self.launcher() else { return false };
         let r = match l.store_mut().as_mut() {
             Some(s) => f(&mut s.dir),
-            None => return,
+            None => return false,
         };
         match r {
             Ok(select) => {
@@ -866,8 +868,12 @@ impl Manager {
                         m.select(select);
                     }
                 });
+                true
             }
-            Err(e) => self.toast(&e.to_string()),
+            Err(e) => {
+                self.toast(&e.to_string());
+                false
+            }
         }
     }
 
@@ -974,14 +980,10 @@ impl Manager {
             }
         };
         let before = l.store().as_ref().and_then(|s| s.dir.get(dragged).and_then(|n| n.parent));
-        self.change(|d| d.move_to(dragged, parent, index).map(|_| Some(dragged)));
-        if before != Some(parent) {
-            let text = l.store().as_ref().and_then(|s| {
-                let n = s.dir.get(dragged)?;
-                let g = s.dir.get(parent)?;
-                Some(if parent == s.dir.root { format!("“{}” now takes the directory's defaults", n.name) } else { format!("“{}” now takes the settings of “{}”", n.name, g.name) })
-            });
-            if let Some(t) = text {
+        // A refused move (a group onto its own subgroup, say) has shown its error: it
+        // mustn't also say where the entry now takes its settings from.
+        if self.change(|d| d.move_to(dragged, parent, index).map(|_| Some(dragged))) {
+            if let Some(t) = l.store().as_ref().and_then(|s| new_parent_text(&s.dir, dragged, before)) {
                 self.toast(&t);
             }
         }
@@ -1565,7 +1567,7 @@ impl Manager {
             file.save(Some(&m.win), gio::Cancellable::NONE, move |r| {
                 let (Ok(f), Some(m)) = (r, me.upgrade()) else { return };
                 let Some(path) = f.path() else { return };
-                if path == directory::default_path() {
+                if same_file(&path, &directory::default_path()) {
                     return m.toast("That is your connections directory itself: pick another file.");
                 }
                 let me = m.me.clone();
@@ -1595,6 +1597,20 @@ impl Manager {
             });
         });
         d.present(Some(&self.win));
+    }
+}
+
+/// Whether `a` and `b` name the same file: the same text, the same path once symbolic
+/// links are resolved, or (both existing) the same device and inode, which also catches a
+/// hard link.
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    if a == b || a.canonicalize().ok().zip(b.canonicalize().ok()).is_some_and(|(x, y)| x == y) {
+        return true;
+    }
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
+        _ => false,
     }
 }
 
@@ -1649,6 +1665,18 @@ fn collect_rdp(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>, depth: 
 /// The computer a connection reaches (see [`model::entry_computer`](crate::model::entry_computer)).
 fn computer(dir: &directory::Directory, id: NodeId) -> String {
     crate::model::entry_computer(dir, id).unwrap_or_default()
+}
+
+/// After a move, what entry `id` now takes its settings from, if its parent is no longer
+/// `before`. Read from where the entry is, not where it was dropped, so a move that
+/// didn't happen says nothing.
+fn new_parent_text(dir: &directory::Directory, id: NodeId, before: Option<NodeId>) -> Option<String> {
+    let n = dir.get(id)?;
+    let parent = n.parent?;
+    if Some(parent) == before {
+        return None;
+    }
+    Some(if parent == dir.root { format!("“{}” now takes the directory's defaults", n.name) } else { format!("“{}” now takes the settings of “{}”", n.name, dir.get(parent)?.name) })
 }
 
 /// Whether a connection matches a search (lower case): its name, computer, notes or path.
@@ -1756,5 +1784,49 @@ mod tests {
         assert!(matches(&d, c, "front end"));
         assert!(matches(&d, c, "production web"));
         assert!(!matches(&d, c, "database"));
+    }
+
+    #[test]
+    fn the_directory_file_is_recognised_by_any_path() {
+        // Review 81: a symlinked folder, another spelling or a hard link still name the
+        // directory file, which an export must not replace.
+        let dir = std::env::temp_dir().join(format!("rustytsc-samefile-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let real = dir.join("data/connections.rtd");
+        std::fs::write(&real, b"x").unwrap();
+        std::os::unix::fs::symlink(dir.join("data"), dir.join("link")).unwrap();
+        std::fs::hard_link(&real, dir.join("hard.rtd")).unwrap();
+        std::fs::write(dir.join("other.rtd"), b"x").unwrap();
+        assert!(same_file(&real, &real));
+        assert!(same_file(&dir.join("link/connections.rtd"), &real));
+        assert!(same_file(&dir.join("data/./../data//connections.rtd"), &real));
+        assert!(same_file(&dir.join("hard.rtd"), &real));
+        assert!(!same_file(&dir.join("other.rtd"), &real));
+        assert!(!same_file(&dir.join("new.rtd"), &real));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_refused_move_says_nothing_about_settings() {
+        // Review 80: a group dropped onto its own subgroup stays where it was.
+        let mut d = directory::Directory::new();
+        let g = d.add(d.root, Kind::Group, "R&D").unwrap();
+        let sub = d.add(g, Kind::Group, "Lab").unwrap();
+        let before = d.get(g).unwrap().parent;
+        assert!(d.move_to(g, sub, usize::MAX).is_err());
+        assert_eq!(new_parent_text(&d, g, before), None);
+        // A real move says where the settings now come from.
+        let c = d.add(d.root, Kind::Connection, "web01").unwrap();
+        let before = d.get(c).unwrap().parent;
+        d.move_to(c, g, usize::MAX).unwrap();
+        assert_eq!(new_parent_text(&d, c, before).as_deref(), Some("“web01” now takes the settings of “R&D”"));
+        let before = d.get(c).unwrap().parent;
+        d.move_to(c, d.root, usize::MAX).unwrap();
+        assert_eq!(new_parent_text(&d, c, before).as_deref(), Some("“web01” now takes the directory's defaults"));
+        // A move within the same group says nothing.
+        let before = d.get(c).unwrap().parent;
+        d.move_to(c, d.root, 0).unwrap();
+        assert_eq!(new_parent_text(&d, c, before), None);
     }
 }

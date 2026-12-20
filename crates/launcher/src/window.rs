@@ -109,7 +109,6 @@ pub struct Dialog {
     switches: Vec<String>,
     launcher: Weak<Launcher>,
     toasts: adw::ToastOverlay,
-    next_temp: Cell<u32>,
     /// The options are shown (the window then fits them).
     options_open: Cell<bool>,
     /// The size `fit` last gave the window: a different one now means the user resized
@@ -339,7 +338,6 @@ impl Dialog {
             switches,
             launcher: Rc::downgrade(launcher),
             toasts,
-            next_temp: Cell::new(1),
             options_open: Cell::new(false),
             fitted: Cell::new((0, 0)),
             entry,
@@ -366,8 +364,9 @@ impl Dialog {
         &self.switches
     }
 
+    /// Show `text` in a toast, as plain text.
     fn toast(&self, text: &str) {
-        self.toasts.add_toast(adw::Toast::new(text));
+        self.toasts.add_toast(crate::prompts::toast(text));
     }
 
     fn build(self: &Rc<Self>) {
@@ -1309,9 +1308,7 @@ Only when {}", why.join(" and "));
                 eprintln!("rustytsc: couldn't save the recent computers: {e}");
             }
         }
-        let n = self.next_temp.get();
-        self.next_temp.set(n + 1);
-        let Some(temp) = store::runtime_dir().map(|d| d.join(format!("connect-{}-{n}.rdp", std::process::id()))) else {
+        let Some(temp) = store::temp_rdp("connect") else {
             self.toast("No folder to write the connection file to.");
             return;
         };
