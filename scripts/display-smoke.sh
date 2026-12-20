@@ -46,7 +46,8 @@
 #   Interrupted (INT, TERM, a hangup), past 8 minutes, or ended early by an error, it
 #   stops the app, the sessions, the server and sway; killed outright (KILL), the server
 #   still ends a minute after the watchdog would have fired. Every session's log is checked
-#   for FreeRDP's [ERROR] lines too (none in a good run).
+#   for FreeRDP's [ERROR] lines too (none in a good run), and at the end rt-server's CPU
+#   time over the run (it waits between events: a small share).
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 # Inside the headless environment; --keep keeps it too (its bus, folders and sway).
