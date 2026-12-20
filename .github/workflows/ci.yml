@@ -64,15 +64,17 @@ jobs:
   # The smoke tests (docs/SMOKE-PLAN.md), each on a headless sway with a private bus,
   # keyring and sound server (tests/smoke/headless-env.sh): the test server end to end,
   # the manager's tabs and the app's preferences with fake sessions, the session's window,
-  # the app's dialogs and questions, shortcuts, input, several outputs, sign-in on our own
-  # test server (tests/testserver/rt-server.c), and the live cases that need no one
-  # (livetest run --unattended). Each step runs even when an earlier one failed, so one
-  # failure doesn't hide the others.
+  # the app's dialogs and questions, shortcuts, input, several outputs, sign-in, the
+  # clipboard, remote sound, the display and the pointer, drives and location on our own
+  # test server (tests/testserver), files from elsewhere and the keyring's prompt, and the
+  # live cases that need no one (livetest run --unattended). Each step runs even when an
+  # earlier one failed, so one failure doesn't hide the others. Started by hand
+  # (workflow_dispatch), remote sound plays for ten minutes instead of 90 s.
   smoke:
     name: Smoke tests (headless desktop)
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v5
         with:
@@ -81,7 +83,7 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends $APT_PACKAGES \
-            sway grim wl-clipboard dbus dbus-user-session gnome-keyring \
+            sway grim wl-clipboard dbus dbus-user-session gnome-keyring gcr \
             pipewire pipewire-pulse wireplumber pulseaudio-utils openssl python3 python3-gi
       - uses: dtolnay/rust-toolchain@stable
       # The same environment as the test job's when the cache is looked up: rust-cache's
@@ -138,6 +140,36 @@ jobs:
       - name: Sign-in and the server's end, on our own test server
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: bash tests/smoke/headless-env.sh bash scripts/rt-server-smoke.sh
+      # Without FUSE: no new privileges, so fusermount3 can't mount, as in the Flatpak.
+      # The FUSE half skips until a run shows /dev/fuse works here (then fuse3 and
+      # SMOKE_REQUIRE_FUSE).
+      - name: The clipboard, on our own test server
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          SMOKE_REQUIRE_GI: 1
+          SMOKE_REQUIRE_NOFUSE: 1
+          SMOKE_REQUIRE_APP: 1
+        run: bash tests/smoke/headless-env.sh bash scripts/clip-smoke.sh
+      # The tone plays only to the private PipeWire's null sink, recorded there.
+      - name: Remote sound, on our own test server
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          SMOKE_REQUIRE_PIPEWIRE: 1
+          SMOKE_SOAK: ${{ github.event_name == 'workflow_dispatch' && '600' || '90' }}
+        run: bash tests/smoke/headless-env.sh bash scripts/sound-smoke.sh
+      - name: The display and the pointer, on our own test server
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          SMOKE_REQUIRE_GPU: 1
+        run: bash tests/smoke/headless-env.sh bash scripts/display-smoke.sh
+      - name: Drives and location, on our own test server
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: bash tests/smoke/headless-env.sh bash scripts/devices-smoke.sh
+      - name: Files from elsewhere and the keyring's prompt
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          SMOKE_REQUIRE_PROMPTER: 1
+        run: bash tests/smoke/headless-env.sh bash scripts/consent-smoke.sh
       - name: The live cases that need no one
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: bash scripts/live-smoke.sh --results-dir "$RUNNER_TEMP/live"
@@ -174,6 +206,17 @@ jobs:
             /tmp/rt-outputs/*.txt
             /tmp/rt-outputs/*/*.log
             /tmp/rt-rtserver/*.log
+            /tmp/rt-clip/*.log
+            /tmp/rt-clip/*/*.log
+            /tmp/rt-sound/*.log
+            /tmp/rt-sound/*.wav
+            /tmp/rt-display/*.log
+            /tmp/rt-display/*.ppm
+            /tmp/rt-display/*/*.log
+            /tmp/rt-devices/*.log
+            /tmp/rt-consent/*.log
+            /tmp/rt-consent/*/*.log
+            /tmp/rt-consent/*.png
           if-no-files-found: ignore
           retention-days: 7
 
