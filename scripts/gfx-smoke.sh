@@ -1,0 +1,554 @@
+#!/usr/bin/env bash
+# Smoke test for the graphics pipeline, without a remote computer: rustytsc-session against
+# rt-server, our own test server on this machine (tests/smoke/rt-server.sh), started with
+# --gfx: it opens the graphics channel (MS-RDPEGFX), confirms the client's highest version,
+# draws its desktop on a surface, and on command draws with SolidFill, SurfaceToSurface,
+# the cache, uncompressed and planar pixels and H.264 (AVC420, libx264), or plays moving
+# frames paced by the client's acknowledgements (tests/testserver/rt-gfx.c). It keeps the
+# picture the surface should show; "gfx dump" writes it out, and the pictures of the output
+# (grim) are compared with it pixel by pixel (tests/smoke/grid.py, within a tolerance for
+# H.264). Checked too from the session's log and the server's. These are the live cases
+# (tests/live/cases.toml) it stands in for, in part:
+#   A1   EGL and the GPU pipeline ("rendering with EGL/GLES", "graphics: GPU pipeline"),
+#        the server's desktop shown, the title "127.0.0.1 - Remote Desktop Connection", no
+#        connection bar (a window). The control: the pipeline off in the file and full
+#        screen with the bar: the same checks see neither line and a bar;
+#   D1   a known picture drawn in steps (fills, uncompressed and planar pixels, a partial
+#        update, a scroll-like SurfaceToSurface, the cache): after each, the window is the
+#        server's picture, pixel for pixel: no garbage, black or stale area. The control:
+#        a fill the server keeps but doesn't send ("gfx break on"): the check sees the
+#        stale area;
+#   D3   software H.264 (--decoder=software): AVC420 pictures, a key frame then a P frame,
+#        shown in the right colours (within 24, 99 %); the statistics say "Decode: H.264
+#        software (libavcodec)" (--stats, --debug=stats), no decoding error in the log. The
+#        controls: before any H.264 the statistics say otherwise; inverted colours fail the
+#        comparison; with H.264 and AVC444 off in the file the server isn't allowed
+#        AVC420 (H.264 alone off: a SKIP naming the issue, the 10.x sets still allow it);
+#   D6   frame pacing: 30 frames a second for 22 s; the client acknowledges them, 3 at
+#        most in flight, none held, its own queues ("waiting", "unacknowledged" in --debug=stats) near 0; the
+#        window hidden 5 s (sway's scratchpad) and shown again: acknowledgements go on (or
+#        come back within a second), no backlog after. The control: the server ignoring
+#        acknowledgements ("gfx acks ignore") holds frames, and the check sees it;
+#   H4   the --features system build (FreeRDP from the system, freerdp3-dev): ldd shows
+#        the system's libfreerdp3, not a vendored one (the control: the vendored build's
+#        ldd); A1's and D1's checks with it.
+# What stays live: Windows' own pipeline (AVC444, progressive, ClearCodec, its caching and
+# its frame pacing), a real video and how it looks, a real GPU's decoding (D2, D8), the
+# CPU budget (D5), and real menus, tooltips and dragged windows (D1's look).
+#
+# Usage: scripts/gfx-smoke.sh [--keep]
+#   CASES="A1 D1" runs only those. It runs itself inside tests/smoke/headless-env.sh.
+#   Build first: scripts/cargo.sh build -p rustytsc-session; rt-server builds itself
+#   (scripts/test-server.sh --build-rt-server, with libavcodec for H.264 where pkg-config
+#   finds it). H4 needs the system build: CARGO_TARGET_DIR=<target>-system
+#   scripts/cargo.sh build -p rustytsc-session --features system (or say where it is with
+#   RUSTYTSC_SYSTEM_TARGET_DIR, as crates/livetest does). Logs and pictures in /tmp/rt-gfx
+#   (SMOKE_DIR), the server on 127.0.0.1:33901 (RT_PORT). Every case needs the GPU path
+#   (EGL): without it they are skipped, unless SMOKE_REQUIRE_GPU is set (CI), where they
+#   fail; the same for H.264 (SMOKE_REQUIRE_H264) and the system build
+#   (SMOKE_REQUIRE_SYSTEM).
+#   Interrupted (INT, TERM, a hangup), past 10 minutes, or ended early by an error, it
+#   stops the sessions, the server and sway; killed outright (KILL), the server still ends
+#   a minute after the watchdog would have fired.
+set -u
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+if [ -z "${RT_HEADLESS_DIR:-}" ]; then
+    [ "${1:-}" = --keep ] && exec bash "$ROOT/tests/smoke/headless-env.sh" --keep bash "$0" "$@"
+    exec bash "$ROOT/tests/smoke/headless-env.sh" bash "$0" "$@"
+fi
+KEEP=${1:-}
+TARGET=${CARGO_TARGET_DIR:-$HOME/.cache/rustytsc/target}
+BIN=$TARGET/debug
+# The system build: as crates/livetest's binary("system") finds it.
+SYS_BIN=${RUSTYTSC_SYSTEM_TARGET_DIR:-${TARGET%/}-system}/debug
+W=${SMOKE_DIR:-/tmp/rt-gfx}
+FAILED=0
+APP_ID=io.github.hlalumiere.rustytsc
+source "$ROOT/tests/smoke/headless-sway.sh"
+RT_PORT=${RT_PORT:-33901}
+source "$ROOT/tests/smoke/rt-server.sh"
+PIX="python3 $ROOT/tests/smoke/pix.py"
+GRID="python3 $ROOT/tests/smoke/grid.py"
+
+pass() { echo "PASS: $*"; }
+fail() { echo "FAIL: $*"; FAILED=1; }
+skip() { echo "SKIP: $*"; }
+want() { [ -z "${CASES:-}" ] || [[ " $CASES " == *" $1 "* ]]; }
+# required VAR WHAT WHY: a SKIP, or a FAIL where VAR (SMOKE_REQUIRE_...) says the machine
+# has it.
+required() {
+    if [ -n "${!1:-}" ]; then fail "$2: $3, where $1 requires it"; else skip "$2 ($3)"; fi
+}
+
+[ -x "$BIN/rustytsc-session" ] || { echo "$BIN/rustytsc-session is missing: scripts/cargo.sh build -p rustytsc-session"; exit 2; }
+for tool in swaymsg python3 openssl gcc stdbuf grim ldd; do
+    command -v "$tool" > /dev/null || { echo "$tool is missing"; exit 2; }
+done
+
+# Only this run's sessions (see smoke_kill), the server and sway. Once: the signal traps
+# run it, then the exit trap again.
+SESSIONS="^($BIN|$SYS_BIN)/rustytsc-session "
+stop() {
+    trap "" INT TERM HUP
+    [ -n "${STOPPED:-}" ] && return 0; STOPPED=1
+    kill "${WATCHDOG:-}" 2> /dev/null
+    smoke_kill TERM "$SESSIONS" && sleep 1
+    smoke_kill KILL "$SESSIONS"
+    rt_stop_server
+    smoke_stop_sway
+}
+trap 'echo "interrupted: stopping the sessions, the server and sway"; stop; exit 130' INT TERM HUP
+trap stop EXIT
+
+rm -rf "$W"; mkdir -p "$W"
+rt_build_server || exit 2
+smoke_start_sway <<< 'default_floating_border none' || { stop; exit 2; }
+source "$ROOT/tests/smoke/outputs.sh"
+smoke_box
+SECS=600
+RT_LIFETIME=$(( SECS + 60 ))
+[ "$KEEP" = --keep ] && RT_LIFETIME=3600
+rt_start_server --gfx || { stop; exit 2; }
+smoke_watchdog "$SECS"
+
+# What draws: every case here needs the GPU path (the pipeline's own drawing).
+"$BIN/rustytsc-session" --capabilities < /dev/null > "$W/capabilities.txt" 2>&1
+echo "renderer: $(grep -a 'capability gpu' "$W/capabilities.txt")"
+GPU=
+grep -aq "capability gpu: yes" "$W/capabilities.txt" && GPU=1
+NO_GPU="no EGL here ($(grep -a 'capability gpu' "$W/capabilities.txt" || echo "no 'capability gpu' line")): the GPU pipeline needs it"
+# H.264: rt-server built with libavcodec (scripts/test-server.sh, where pkg-config finds
+# it); whether it has libx264 the server says at each sign-in ("H.264: libx264").
+H264=
+ldd "$RT_BIN" | grep -q libavcodec && H264=1
+
+# --- Helpers -----------------------------------------------------------------------------
+
+now_ms() { echo $(( $(date +%s%N) / 1000000 )); }
+mark() { wc -l < "$1"; }
+since() { tail -n +"$(( $2 + 1 ))" "$1"; }
+# The server's lines since the case's session started; those of its connection (CONN).
+srv() { since "$W/rt-server.log" "$SERVER_MARK"; }
+mine() { srv | grep -a "^rt-server: connection $CONN: " | sed "s/^rt-server: connection $CONN: //"; }
+# srv_wait ERE SECS: one of the connection's lines matches (grep -E).
+srv_wait() {
+    local i
+    for i in $(seq $(( $2 * 10 ))); do mine | grep -aqE -- "$1" && return 0; sleep 0.1; done
+    mine | grep -aqE -- "$1"
+}
+has() { grep -aqF -- "$1" "$LOG"; }
+# log_wait MARK ERE SECS: a line of the case's log after MARK matches.
+log_wait() {
+    local i
+    for i in $(seq $(( $3 * 10 ))); do since "$LOG" "$1" | grep -aqE -- "$2" && return 0; sleep 0.1; done
+    return 1
+}
+# The desktop's size at the server now, WxH.
+desk() { mine | grep -aoE 'desktop=[0-9]+x[0-9]+ |resized to [0-9]+x[0-9]+$|already [0-9]+x[0-9]+$' | tail -1 | grep -oE '[0-9]+x[0-9]+'; }
+# cmd LINE ANSWER: a command for the case's connection only, and its answer (grep -E,
+# after "connection N: ").
+cmd() { rt_command "@$CONN $1" "^rt-server: connection $CONN: $2" > /dev/null || { fail "$CASE: no answer to '$1'"; return 1; }; }
+# gfx LINE: a drawing command, answered "... sent (frame F)"; then its frame acknowledged
+# (5 s at most).
+gfx() {
+    local f
+    cmd "gfx $1" "gfx $1 (sent|failed)" || return 1
+    f=$(mine | grep -aE "^gfx $1 (sent|failed)" | tail -1)
+    [[ $f == *" sent "* ]] || { fail "$CASE: 'gfx $1': $f"; return 1; }
+    f=$(grep -oE 'frame [0-9]+' <<< "$f" | grep -oE '[0-9]+')
+    srv_wait "^graphics: frame $f acknowledged" 5 || { fail "$CASE: frame $f ('gfx $1') not acknowledged in 5 s"; return 1; }
+}
+WIN_RE='127\.0\.0\.1 - Remote Desktop Connection'
+
+# session ID [RDP LINE...]: a session on rt-server, the account on descriptor 9, in the
+# background, with SESSION_BIN (else the debug build) and SESSION_ARGS. Sets SPID, LOG,
+# CASE and SERVER_MARK.
+session() {
+    CASE=$1
+    LOG=$W/$1.log
+    shift
+    CONN=
+    rt_rdp "$W/$CASE.rdp" "$@"
+    SERVER_MARK=$(mark "$W/rt-server.log")
+    "${SESSION_BIN:-$BIN}/rustytsc-session" "$W/$CASE.rdp" --trust-file --cert-fingerprint="$RT_FP" ${SESSION_ARGS:-} \
+        --credentials-fd=9 9< <(printf '%s\n%s\n' "$RT_USER" "$RT_PASSWORD") < /dev/null > "$LOG" 2>&1 &
+    SPID=$!
+}
+# connected: the session signs in (40 s at most) and shows its window; the server names
+# its connection (CONN).
+connected() {
+    if ! rt_wait "$LOG" "signed in to the remote computer|^Connection failed|panicked" 40 || ! has "signed in to the remote computer"; then
+        fail "$CASE: no sign-in"; tail -5 "$LOG"; return 1
+    fi
+    wait_wins 1 . 10 "$APP_ID" || { fail "$CASE: windows: $(wins_out "$APP_ID" | tr '\n' ';')"; return 1; }
+    CONN=$(srv | grep -aoE '^rt-server: connection [0-9]+: from ' | tail -1 | grep -oE '[0-9]+')
+    [ -n "$CONN" ] || { fail "$CASE: no connection at the server"; return 1; }
+}
+# gfx_up [RESIZE]: the pipeline confirmed and the desktop drawn on it at the desktop's
+# size now, its frame acknowledged. RESIZE: after Display Control's first layout answered
+# (the window's size: the desktop shown 1:1).
+gfx_up() {
+    local d i f
+    srv_wait "^graphics: version .* confirmed" 15 || { fail "$CASE: no graphics pipeline: $(mine | grep -a 'graphics' | tr '\n' ';')"; return 1; }
+    if [ -n "${1:-}" ]; then
+        srv_wait "^display control: open, capabilities sent$" 10 && srv_wait "^(resized to|already) [0-9]+x[0-9]+$" 5 \
+            || { fail "$CASE: the desktop didn't take the window's size: $(mine | grep -aE 'display|layout|resized' | tr '\n' ';')"; return 1; }
+    fi
+    for i in $(seq 50); do
+        d=$(desk)
+        f=$(mine | grep -aE "^graphics: desktop " | tail -1)
+        [[ $f == "graphics: desktop $d on surface 1 (frame "* ]] && break
+        sleep 0.1
+    done
+    [[ $f == "graphics: desktop $d on surface 1 (frame "* ]] || { fail "$CASE: no desktop drawn at $d: ${f:-nothing}"; return 1; }
+    f=$(grep -oE 'frame [0-9]+' <<< "$f" | grep -oE '[0-9]+')
+    srv_wait "^graphics: frame $f acknowledged" 5 || { fail "$CASE: the desktop's frame $f not acknowledged"; return 1; }
+    D=$d
+    sleep 0.5
+}
+# end_session: its window closed as its close button does; it ends (10 s), the server sees
+# the connection end; no panic, no FreeRDP [ERROR] line in its log.
+end_session() {
+    local i
+    swaymsg "[app_id=\"$APP_ID\"] kill" > /dev/null 2>&1
+    for i in $(seq 50); do kill -0 "$SPID" 2> /dev/null || break; sleep 0.2; done
+    if kill -0 "$SPID" 2> /dev/null; then
+        fail "$CASE: still running 10 s after its window closed"
+        smoke_kill TERM "$SESSIONS"; sleep 1; smoke_kill KILL "$SESSIONS"
+    fi
+    wait "$SPID" 2> /dev/null
+    srv_wait "^ended " 10 || fail "$CASE: the server didn't see the connection end"
+    has panicked && fail "$CASE: a panic ($(grep -a -m1 panicked "$LOG"))"
+    grep -aq '\[ERROR\]' "$LOG" && fail "$CASE: an error in its log: $(grep -a -m2 '\[ERROR\]' "$LOG" | tr '\n' ';')"
+    return 0
+}
+
+# shown NAME [X Y W H TOL MINFRAC]: the output's picture ($CASE-NAME.ppm) is the server's
+# picture ($CASE-NAME-ref.ppm, "gfx dump"): the desktop found by its green frame at the
+# window's content rect, 1:1 (its size the desktop's), and the pixels (all of them, or the
+# box X Y W H of the desktop) the same, within 12 (or TOL, MINFRAC of them). The drawing
+# may land a moment later: tried for 3 s. SHOWN_OUT: what grid.py said; status 1 when
+# not the same, 2 when the desktop isn't found where it should be.
+shown() {
+    local name=$1 x=${2:-0} y=${3:-0} w=${4:-} h=${5:-} t0 rect rc
+    cmd "gfx dump $W/$CASE-$name-ref.ppm" "gfx dump .*: [0-9]+x[0-9]+ written$" || { SHOWN_OUT="no dump"; return 2; }
+    [ -n "$w" ] || { w=${D%x*}; h=${D#*x}; }
+    t0=$(now_ms)
+    while :; do
+        grim -t ppm "$W/$CASE-$name.ppm"
+        BOX=$($GRID "$W/$CASE-$name.ppm" find 0 0 "$SWAY_W" "$SWAY_H")
+        rect=$(wins_out "$APP_ID" | head -1 | cut -d'|' -f4)
+        if [ "$BOX" != "$rect" ] || [ "$(cut -d' ' -f3,4 <<< "$BOX" | tr ' ' x)" != "$D" ]; then
+            SHOWN_OUT="the desktop ($D) not found 1:1 at the window's content ($rect): the frame at ${BOX:-none}"; rc=2
+        else
+            read -r BX BY _ <<< "$BOX"
+            SHOWN_OUT=$($GRID "$W/$CASE-$name.ppm" same $(( BX + x )) $(( BY + y )) "$W/$CASE-$name-ref.ppm" "$x" "$y" "$w" "$h" ${6:-} ${7:-}); rc=$?
+        fi
+        [ $rc = 0 ] && break
+        [ $(( $(now_ms) - t0 )) -ge 3000 ] && break
+        sleep 0.3
+    done
+    SHOWN_OUT+="; looked for $(( $(now_ms) - t0 )) ms"
+    return $rc
+}
+# same WHAT NAME [X Y W H TOL MINFRAC]: shown, a PASS or a FAIL.
+same() {
+    local what=$1
+    shift
+    if shown "$@"; then pass "$what ($SHOWN_OUT)"; else fail "$what: $SHOWN_OUT"; fi
+}
+# differs WHAT NAME [...]: the control: shown sees the picture differ (status 1).
+differs() {
+    local what=$1 rc
+    shift
+    shown "$@"; rc=$?
+    if [ $rc = 1 ]; then pass "$what: the check sees it ($SHOWN_OUT)"; else fail "$what: wanted a difference: $SHOWN_OUT"; fi
+}
+
+# --- A1: EGL, the GPU pipeline, the title, no bar ----------------------------------------
+# a1 PREFIX: A1's checks on the case's session (a window, --debug=window).
+a1() {
+    local p=$1
+    has "rendering with EGL/GLES" && pass "$p: 'rendering with EGL/GLES' ($(grep -a -m1 'rendering with EGL' "$LOG"))" || fail "$p: no 'rendering with EGL/GLES'"
+    has "graphics: GPU pipeline" && pass "$p: 'graphics: GPU pipeline'" || fail "$p: no 'graphics: GPU pipeline'"
+    mine | grep -aq "^graphics: version .* confirmed" && pass "$p: the server confirmed $(mine | grep -aoE '^graphics: version .* confirmed.*' | sed 's/^graphics: //')"
+    wait_wins 1 "\|$WIN_RE\|0\|" 2 "$APP_ID" && pass "$p: the title is '127.0.0.1 - Remote Desktop Connection', not full screen" \
+        || fail "$p: the window: $(wins_out "$APP_ID" | tr '\n' ';')"
+    grep -aq "^window: bar created" "$LOG" && fail "$p: a connection bar was made" || pass "$p: no connection bar (a window)"
+    same "$p: the server's desktop shows, 1:1" a1
+}
+a1_case() {
+    local p=$1
+    SESSION_ARGS="--debug=window" session "$p" "screen mode id:i:1"
+    if connected && gfx_up resize; then
+        a1 "$p"
+    fi
+    [ -n "$CONN" ] && end_session
+}
+if want A1; then
+    if [ -z "$GPU" ]; then
+        required SMOKE_REQUIRE_GPU A1 "$NO_GPU"
+    else
+        a1_case A1
+        # The control: the pipeline off in the file, full screen with the bar: the server
+        # sees no pipeline, the session neither line, and there is a bar.
+        SESSION_ARGS="--debug=window" session A1b "screen mode id:i:2" "displayconnectionbar:i:1" "rustytsc graphics pipeline:i:0"
+        if connected; then
+            srv_wait "^graphics: offered, the client supports it: no;" 5 && pass "A1b (control): the pipeline off: the server sees the client without it" \
+                || fail "A1b (control): $(mine | grep -a 'graphics' | tr '\n' ';')"
+            rt_wait "$LOG" "^window: bar created" 5
+            sleep 2
+            has "graphics: GPU pipeline" && fail "A1b (control): 'graphics: GPU pipeline' all the same" || pass "A1b (control): no 'graphics: GPU pipeline'"
+            grep -aq "^window: bar created" "$LOG" && pass "A1b (control): full screen with the bar: the check sees a bar" || fail "A1b (control): no 'window: bar created'"
+            wait_wins 1 "\|$WIN_RE\|0\|" 1 "$APP_ID" && fail "A1b (control): a window, not full screen" || pass "A1b (control): full screen: the window check sees it"
+            end_session
+        fi
+    fi
+fi
+
+# --- D1: drawing in steps, compared with the server's picture -------------------------------
+# d1 PREFIX: the steps on the case's session, each compared.
+d1() {
+    local p=$1
+    same "$p: the desktop (two SolidFills)" base
+    cmd "gfx codec uncompressed" "gfx codec uncompressed$" \
+        && gfx "image 100 100 320 160 0" && same "$p: uncompressed pixels" uncompressed
+    gfx "fill 460 100 200 160 FF8000" && same "$p: a SolidFill" fill
+    cmd "gfx codec planar" "gfx codec planar$" \
+        && gfx "image 700 100 400 240 3" && same "$p: planar pixels" planar
+    gfx "fill 760 164 64 64 0000FF" && same "$p: a partial update (a fill inside the planar picture)" partial
+    # A scroll: the band from 120 to 340 moved up 20 pixels (over itself), then the rows
+    # it uncovered filled.
+    gfx "move 100 120 1000 220 100 100" && gfx "fill 100 320 1000 20 A0A0A0" && same "$p: a scroll (SurfaceToSurface over itself)" scroll
+    gfx "cache 700 100 128 96 1300 500" && gfx "cache 700 100 128 96 1300 650" && same "$p: the cache (SurfaceToCache, CacheToSurface twice)" cache
+    # The control: a fill kept by the server, not sent: the check sees the stale area.
+    if cmd "gfx break on" "gfx break on$"; then
+        gfx "fill 200 500 300 200 00C0C0" && differs "$p (control): a fill not sent" stale 200 500 300 200
+        cmd "gfx break off" "gfx break off$"
+        gfx "redraw" && same "$p: whole again after a redraw (planar, the whole desktop)" redraw
+    fi
+}
+d1_case() {
+    local p=$1
+    session "$p" "screen mode id:i:1"
+    if connected && gfx_up resize; then
+        d1 "$p"
+    fi
+    [ -n "$CONN" ] && end_session
+}
+if want D1; then
+    if [ -z "$GPU" ]; then required SMOKE_REQUIRE_GPU D1 "$NO_GPU"; else d1_case D1; fi
+fi
+
+# --- D3: software H.264 -------------------------------------------------------------------
+# decode_line MARK: the statistics' last Decode line after MARK, waited for (they come
+# every 5 s).
+decode_line() {
+    log_wait "$1" "^stats: Decode " 12
+    since "$LOG" "$1" | grep -a "^stats: Decode " | tail -1 | sed 's/^stats: Decode *//'
+}
+if want D3; then
+    if [ -z "$GPU" ]; then
+        required SMOKE_REQUIRE_GPU D3 "$NO_GPU"
+    elif [ -z "$H264" ]; then
+        required SMOKE_REQUIRE_H264 D3 "rt-server built without libavcodec (no libavcodec-dev?): no H.264 to send"
+    else
+        # The statistics (--stats) cover the window's top left corner: the pictures are
+        # compared away from it.
+        SESSION_ARGS="--stats --debug=stats --decoder=software" session D3 "screen mode id:i:1"
+        if connected && gfx_up resize; then
+            m=$(mark "$LOG")
+            dec=$(decode_line "$m")
+            [[ $dec == "H.264 software"* ]] && fail "D3 (control): before any H.264: '$dec'" \
+                || pass "D3 (control): before any H.264 the statistics say '$dec'"
+            if mine | grep -aq "^graphics: offered, .*; H.264: none"; then
+                required SMOKE_REQUIRE_H264 D3 "$(mine | grep -aoE 'H.264: none.*')"
+            elif cmd "gfx codec avc420" "gfx codec avc420"; then
+                if mine | grep -aqx "gfx codec avc420"; then
+                    m=$(mark "$LOG")
+                    gfx "image 700 400 640 384 5" && same "D3: an H.264 key frame, the right colours (within 24, 99 %)" key 700 400 640 384 24 0.99
+                    gfx "image 700 400 640 384 6" && same "D3: an H.264 P frame, the right colours" pframe 700 400 640 384 24 0.99
+                    gfx "fill 760 460 256 128 40C040" && gfx "image 900 500 320 192 1" && same "D3: a fill, then H.264 over part of it" mixed 700 400 640 384 24 0.99
+                    dec=$(decode_line "$m")
+                    [[ $dec == "H.264 software (libavcodec)"* ]] && pass "D3: the statistics say 'Decode: $dec'" || fail "D3: Decode: '${dec:-no line}'"
+                    codec=$(since "$LOG" "$m" | grep -a "^stats: Codec " | tail -1 | sed 's/^stats: Codec *//')
+                    [[ $codec == "H.264 AVC420"* ]] && pass "D3: 'Codec: $codec'" || fail "D3: Codec: '${codec:-no line}'"
+                    # The control: the colours inverted: the comparison sees it.
+                    if cmd "gfx break on" "gfx break on$"; then
+                        gfx "image 700 400 640 384 6" && differs "D3 (control): inverted colours" inverted 700 400 640 384 24 0.99
+                        cmd "gfx break off" "gfx break off$"
+                        gfx "image 700 400 640 384 7" && same "D3: right again" again 700 400 640 384 24 0.99
+                    fi
+                    errs=$(grep -aiE "H\.264|decod|graphics pipeline:|switching to shm" "$LOG" | grep -avE "^stats: | perf: " | head -3)
+                    [ -z "$errs" ] && pass "D3: no decoding error in the log" || fail "D3: in the log: $(tr '\n' ';' <<< "$errs")"
+                else
+                    fail "D3: $(mine | grep -a '^gfx codec avc420' | tail -1)"
+                fi
+            fi
+        fi
+        [ -n "$CONN" ] && end_session
+        # H.264 off in the file: the client's capabilities say so (8.1 without AVC420; 10.x
+        # with AVC disabled), and the server may not send it. With "rustytsc h264:i:0" alone
+        # the 10.x sets still allow it (FreeRDP disables AVC there only with AVC444 off too):
+        # a SKIP naming the issue while the 8.1 set holds; with AVC444 off as well, the
+        # control.
+        session D3b "screen mode id:i:1" "rustytsc h264:i:0"
+        if connected && gfx_up; then
+            adv=$(mine | grep -a "^graphics: the client advertises ")
+            if mine | grep -aq "^graphics: version .* confirmed .*AVC420 no$"; then
+                pass "D3b: H.264 off in the file: $(mine | grep -aoE '^graphics: version .*' | sed 's/^graphics: //')"
+            elif [[ $adv == *"8.1 (flags 0x0)"* ]]; then
+                skip "D3b: H.264 off in the file: 8.1 says no AVC420, but 10.7 is confirmed with AVC allowed (issue to file: 'rustytsc h264:i:0' leaves H.264 allowed on the 10.x capability sets)"
+            else
+                fail "D3b: H.264 off in the file: $adv"
+            fi
+        fi
+        [ -n "$CONN" ] && end_session
+        session D3c "screen mode id:i:1" "rustytsc h264:i:0" "rustytsc avc444:i:0"
+        if connected && gfx_up; then
+            mine | grep -aq "^graphics: version .* confirmed .*AVC420 no$" && pass "D3c (control): H.264 and AVC444 off: $(mine | grep -aoE '^graphics: version .*' | sed 's/^graphics: //')" \
+                || fail "D3c (control): $(mine | grep -a 'confirmed')"
+            cmd "gfx codec avc420" "gfx codec avc420: not allowed by the client's capabilities$" && pass "D3c (control): AVC420 refused at the server"
+        fi
+        [ -n "$CONN" ] && end_session
+    fi
+fi
+
+# --- D6: frame pacing ---------------------------------------------------------------------
+# play_lines MARK: the play's lines after the server's log's MARK (of the connection).
+play_lines() { since "$W/rt-server.log" "$1" | grep -a "^rt-server: connection $CONN: graphics: play" | sed "s/^rt-server: connection $CONN: graphics: //"; }
+# unpaced LINES: the seconds' lines (play: S s: X frames sent, Y acknowledged, K in flight
+# (at most M), H held) with more than 3 in flight (a frame's way there and back at 30 a
+# second: 1 or 2; the server holds at 4), any held, or acknowledged short of sent by more
+# than 2; "no play lines" with none.
+unpaced() {
+    grep -aqE '^play: [0-9]+ s: ' <<< "$1" || { echo "no play lines"; return; }
+    grep -aE '^play: [0-9]+ s: ' <<< "$1" | awk '{ s=$4; a=$7; m=$14; sub(/\),?/, "", m); h=$15
+        if (m + 0 > 3 || h + 0 > 0 || a + 2 < s) print }' | head -2
+}
+# paced WHAT LINES: none unpaced.
+paced() {
+    local bad
+    bad=$(unpaced "$2")
+    if [ -z "$bad" ]; then
+        pass "$1 ($(grep -aE '^play: [0-9]+ s: ' <<< "$2" | awk '{ s+=$4; a+=$7 } END { print s " sent, " a " acknowledged" }'), at most $(grep -aoE 'at most [0-9]+' <<< "$2" | sort -k3 -n | tail -1 | grep -oE '[0-9]+') in flight)"
+        return 0
+    fi
+    fail "$1: ${bad:-no play lines}"; return 1
+}
+if want D6; then
+    if [ -z "$GPU" ]; then
+        required SMOKE_REQUIRE_GPU D6 "$NO_GPU"
+    else
+        # No Display Control: the window's changes bring no resize (and no new desktop)
+        # during the play; the desktop the output's size, as the window is when tiled.
+        SESSION_ARGS="--debug=stats --decoder=software" session D6 "screen mode id:i:1" "dynamic resolution:i:0" \
+            "desktopwidth:i:$SWAY_W" "desktopheight:i:$SWAY_H"
+        if connected && gfx_up; then
+            codec=planar
+            if [ -n "$H264" ] && mine | grep -aq "AVC420 yes$"; then codec=avc420
+            else required SMOKE_REQUIRE_H264 "D6: H.264" "no H.264 here: planar frames instead"; fi
+            cmd "gfx codec $codec" "gfx codec $codec$"
+            lm=$(mark "$LOG")
+            m0=$(mark "$W/rt-server.log")
+            if cmd "gfx play 22 30" "gfx play 22 30: playing"; then
+                sleep 6
+                paced "D6: 30 frames a second, shown and acknowledged" "$(play_lines "$m0")"
+                # Hidden for 5 s (sway's scratchpad: off every output), then shown again.
+                mh=$(mark "$W/rt-server.log")
+                swaymsg "[app_id=\"$APP_ID\"] move scratchpad" > /dev/null
+                sleep 0.5
+                wins_out "$APP_ID" | grep -q '^__i3' && pass "D6: the window hidden (in the scratchpad)" || fail "D6: not hidden: $(wins_out "$APP_ID")"
+                sleep 4.5
+                mr=$(mark "$W/rt-server.log")
+                t0=$(now_ms)
+                swaymsg "[app_id=\"$APP_ID\"] scratchpad show" > /dev/null
+                hidden=$(since "$W/rt-server.log" "$mh" | head -n $(( mr - mh )) | grep -a "^rt-server: connection $CONN: graphics: play" | sed "s/^rt-server: connection $CONN: graphics: //")
+                if grep -aq "holding" <<< "$hidden"; then
+                    # Held while hidden: acknowledgements must come back at once.
+                    back=
+                    for i in $(seq 40); do
+                        play_lines "$mr" | grep -aqE "going on after|acknowledged after" && { back=$(( $(now_ms) - t0 )); break; }
+                        sleep 0.05
+                    done
+                    [ -n "$back" ] && [ "$back" -le 1000 ] && pass "D6: held while hidden, acknowledged again $back ms after the window came back" \
+                        || fail "D6: held while hidden, and ${back:+only $back ms after the restore}${back:-nothing 2 s after the restore}: $(play_lines "$mr" | tr '\n' ';')"
+                else
+                    paced "D6: hidden, frames still acknowledged (the client's own timer: no backlog builds)" "$hidden"
+                fi
+                wins_out "$APP_ID" | grep -q '^HEADLESS' && pass "D6: the window shown again" || fail "D6: not shown again: $(wins_out "$APP_ID")"
+                sleep 3
+                ma=$(mark "$W/rt-server.log")
+                sleep 3
+                paced "D6: after the restore, no backlog" "$(since "$W/rt-server.log" "$ma" | grep -a "^rt-server: connection $CONN: graphics: play" | sed "s/^rt-server: connection $CONN: graphics: //")"
+                srv_wait "^graphics: play done: " 15
+                done_line=$(mine | grep -a "^graphics: play done: " | tail -1)
+                read -r sent acked < <(sed -E 's/.*: ([0-9]+) frames in .* s, ([0-9]+) acknowledged.*/\1 \2/' <<< "$done_line")
+                [ -n "${sent:-}" ] && [ "${acked:-0}" -ge $(( sent - 2 )) ] && [ "$sent" -ge 400 ] \
+                    && pass "D6: $done_line" || fail "D6: ${done_line:-no 'play done'}"
+                # Tiled again (the scratchpad left it floating): the last frame is what shows,
+                # nothing stale from before the window was hidden.
+                swaymsg "[app_id=\"$APP_ID\"] floating disable" > /dev/null
+                sleep 1
+                same "D6: the play's last frame shows, whole (within 24)" final 0 0 "${D%x*}" "${D#*x}" 24 0.995
+                # The session's own queues (--debug=stats): frames waiting to be drawn, and
+                # drawn but not acknowledged, near 0 in every perf line of the play.
+                perf=$(since "$LOG" "$lm" | grep -aoE 'perf: .*waiting [0-9]+, unacknowledged [0-9]+' | grep -oE 'waiting [0-9]+, unacknowledged [0-9]+')
+                worst=$(grep -oE '[0-9]+' <<< "$perf" | sort -n | tail -1)
+                if [ -n "$perf" ] && [ "${worst:-9}" -le 2 ]; then
+                    pass "D6: the session's queues near 0 in its $(grep -c . <<< "$perf") perf lines (at most $worst)"
+                else
+                    fail "D6: the session's queues: $(tr '\n' ';' <<< "${perf:-no perf lines}")"
+                fi
+                # The control: the server ignoring acknowledgements: it holds after 4 in
+                # flight, and the same check sees it.
+                if cmd "gfx acks ignore" "gfx acks ignore$"; then
+                    m1=$(mark "$W/rt-server.log")
+                    cmd "gfx play 3 30" "gfx play 3 30: playing"
+                    for i in $(seq 80); do play_lines "$m1" | grep -aq "^play done" && break; sleep 0.1; done
+                    lines=$(play_lines "$m1")
+                    bad=$(unpaced "$lines")
+                    if grep -aq "holding: 4 frames in flight" <<< "$lines" && [ -n "$bad" ] && [ "$bad" != "no play lines" ]; then
+                        pass "D6b (control): acknowledgements ignored: the server holds, and the check sees it ($(head -1 <<< "$bad"))"
+                    else
+                        fail "D6b (control): $(tr '\n' ';' <<< "$lines")"
+                    fi
+                    cmd "gfx acks count" "gfx acks count$"
+                fi
+            fi
+        fi
+        [ -n "$CONN" ] && end_session
+    fi
+fi
+
+# --- H4: the system FreeRDP build -----------------------------------------------------------
+if want H4; then
+    if [ ! -x "$SYS_BIN/rustytsc-session" ]; then
+        required SMOKE_REQUIRE_SYSTEM H4 "no system build at $SYS_BIN (CARGO_TARGET_DIR=${TARGET%/}-system scripts/cargo.sh build -p rustytsc-session --features system)"
+    elif [ -z "$GPU" ]; then
+        required SMOKE_REQUIRE_GPU H4 "$NO_GPU"
+    else
+        sys=$(ldd "$SYS_BIN/rustytsc-session" | grep -E 'libfreerdp3\.so' | awk '{ print $3 }')
+        own=$(ldd "$BIN/rustytsc-session" | grep -E 'libfreerdp3\.so' | awk '{ print $3 }')
+        if [ -n "$sys" ] && [[ $sys != "$HOME"* ]] && [[ $sys != *target* ]]; then
+            pass "H4: the system build links the system's libfreerdp3 ($sys)"
+        else
+            fail "H4: the system build's libfreerdp3: ${sys:-not found} ($(ldd "$SYS_BIN/rustytsc-session" | grep -i freerdp | tr '\n' ';'))"
+        fi
+        # The control: the same check on the vendored build sees its own copy.
+        [ -n "$own" ] && [ "$own" != "$sys" ] && [[ $own == *target* || $own == "$HOME"* ]] \
+            && pass "H4 (control): the vendored build's libfreerdp3 is its own ($own)" || fail "H4 (control): the vendored build's libfreerdp3: ${own:-not found}"
+        SESSION_BIN=$SYS_BIN a1_case H4-A1
+        SESSION_BIN=$SYS_BIN d1_case H4-D1
+    fi
+fi
+
+if [ "$KEEP" = --keep ]; then
+    trap - EXIT
+    echo "left running: WAYLAND_DISPLAY=$WAYLAND_DISPLAY, rt-server on $RT_HOST, logs in $W"
+    kill "$WATCHDOG" 2> /dev/null
+else
+    stop
+fi
+[ $FAILED = 0 ] && echo "all passed (logs in $W)" || echo "some failed (logs in $W)"
+exit $FAILED
