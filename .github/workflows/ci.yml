@@ -381,6 +381,38 @@ jobs:
           bundle: rustytsc.flatpak
           manifest-path: packaging/io.github.hlalumiere.rustytsc.yml
           cache-key: flatpak-builder-${{ github.sha }}
+      # R13: the bundle installed for the user, as people install it, and run with
+      # flatpak run (scripts/flatpak-smoke.sh): its notification-area icon registers by its
+      # connection's unique name, which the bus proxy allows (it refuses the well-known
+      # org.kde.StatusNotifierItem-PID-N). The runtime is the image's (system-wide); the
+      # image has no package manager, so the bus, the stand-in watcher and gdbus come from
+      # that runtime, and the display is the image's Xvfb (which flatpak-builder's
+      # xvfb-run uses too).
+      - name: The Flatpak's notification-area icon
+        env:
+          SMOKE_REQUIRE_FLATPAK: 1
+        run: |
+          flatpak --version
+          flatpak --user install -y --noninteractive --bundle rustytsc.flatpak
+          flatpak list --all --columns=application,branch,version,installation,runtime
+          for t in Xvfb xvfb-run dbus-daemon dbus-run-session python3 gdbus sway xdg-dbus-proxy bwrap; do
+            echo "$t: $(command -v "$t" || echo none)"
+          done
+          python3 -c 'import gi; print("python3 gi", gi.__version__)' || true
+          ls -l /etc/machine-id || true
+          bash scripts/flatpak-smoke.sh
+      - name: The Flatpak's logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: flatpak-smoke-logs
+          path: |
+            /tmp/rt-flatpak/*.log
+            /tmp/rt-flatpak/*.conf
+            /tmp/rt-flatpak/*.display
+            /tmp/rt-flatpak/home/.var/app/io.github.hlalumiere.rustytsc/config/rustytsc/app.toml
+          if-no-files-found: ignore
+          retention-days: 7
 
   # A v* tag: once everything above passed, a GitHub release with the packages. Its
   # notes are the annotated tag's message. Before 1.0 every release is a beta (a
