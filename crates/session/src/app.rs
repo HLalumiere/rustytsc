@@ -215,6 +215,10 @@ pub struct App {
     pressed: HashSet<u32>,
     /// evdev keys consumed by a local shortcut, whose release mustn't reach the server.
     swallowed: HashSet<u32>,
+    /// Scancodes still down on the server after keyboard focus left: released by
+    /// `release_timer` unless focus comes back to one of our surfaces with them held.
+    held_on_leave: HashSet<u32>,
+    release_timer: Option<smithay_client_toolkit::reexports::calloop::RegistrationToken>,
     /// Send the lock-key state with the next modifiers event (after keyboard enter).
     sync_locks: bool,
     /// The lock state the server was last told (num, caps), while we have keyboard focus.
@@ -357,6 +361,8 @@ impl App {
             mods: Modifiers::default(),
             pressed: HashSet::new(),
             swallowed: HashSet::new(),
+            held_on_leave: HashSet::new(),
+            release_timer: None,
             sync_locks: false,
             locks_sent: None,
             conn: conn.clone(),
@@ -1396,20 +1402,42 @@ impl SeatHandler for App {
 
 impl KeyboardHandler for App {
     /// Focus gained: the lock-key state goes out with the modifiers event that follows.
-    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, surface: &wl_surface::WlSurface, serial: u32, _: &[u32], _: &[Keysym]) {
+    /// Coming from another of our surfaces, keys still held stay down on the server.
+    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, surface: &wl_surface::WlSurface, serial: u32, keys: &[u32], _: &[Keysym]) {
         self.last_serial = serial;
+        if let Some(t) = self.release_timer.take() {
+            self.loop_handle.remove(t);
+        }
+        let (kept, released) = still_held(std::mem::take(&mut self.held_on_leave), keys);
+        for sc in released {
+            self.send(InputEvent::Key { scancode: sc, down: false, repeat: false });
+        }
+        self.pressed.extend(kept);
+        self.swallowed.retain(|k| keys.contains(k));
         self.sync_locks = true;
         self.rail_focus(Some(surface));
         self.shortcuts.focus = Some(surface.clone());
         self.update_shortcuts();
     }
 
-    /// Focus lost: release every key the server thinks is down, so none stays stuck.
+    /// Focus lost: release every key the server thinks is down, so none stays stuck. That
+    /// waits a moment: Wayland sends leave before enter, and focus may only be moving to
+    /// another of our surfaces with the keys still held (Ctrl-click into another window).
     fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {
-        for sc in std::mem::take(&mut self.pressed) {
-            self.send(InputEvent::Key { scancode: sc, down: false, repeat: false });
+        self.held_on_leave.extend(std::mem::take(&mut self.pressed));
+        if let Some(t) = self.release_timer.take() {
+            self.loop_handle.remove(t);
         }
-        self.swallowed.clear();
+        let timer = Timer::from_duration(RELEASE_AFTER);
+        let token = self.loop_handle.insert_source(timer, |_, _, app: &mut App| {
+            app.release_timer = None;
+            app.release_held_on_leave();
+            TimeoutAction::Drop
+        });
+        match token {
+            Ok(t) => self.release_timer = Some(t),
+            Err(_) => self.release_held_on_leave(),
+        }
         self.locks_sent = None;
         self.rail_focus(None);
         // Relative mode needs the keyboard too (Ctrl+Alt+M is how it ends).
@@ -1449,6 +1477,26 @@ impl KeyboardHandler for App {
             self.locks_sent = Some(locks);
         }
     }
+}
+
+impl App {
+    /// Release the keys held when focus left (it didn't come back to us).
+    fn release_held_on_leave(&mut self) {
+        for sc in std::mem::take(&mut self.held_on_leave) {
+            self.send(InputEvent::Key { scancode: sc, down: false, repeat: false });
+        }
+        self.swallowed.clear();
+    }
+}
+
+/// How long keys stay down on the server after keyboard focus leaves our surfaces.
+const RELEASE_AFTER: Duration = Duration::from_millis(100);
+
+/// Split the scancodes down on the server when focus left into those the keyboard still
+/// holds at enter (`keys`, evdev codes) and those to release.
+fn still_held(held: HashSet<u32>, keys: &[u32]) -> (HashSet<u32>, HashSet<u32>) {
+    let now: HashSet<u32> = keys.iter().filter_map(|&k| keymap::scancode(k)).collect();
+    held.into_iter().partition(|sc| now.contains(sc))
 }
 
 impl PointerHandler for App {
@@ -1779,6 +1827,23 @@ fn drawn_area(frame: &freerdp::GfxFrame, desk: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn keys_still_held_at_enter_stay_down() {
+        use std::collections::HashSet;
+        // Left Ctrl and A held when focus left; Ctrl still held at enter.
+        let held: HashSet<u32> = [0x1d, 0x1e].into();
+        let (kept, released) = super::still_held(held.clone(), &[29]);
+        assert_eq!(kept, [0x1d].into());
+        assert_eq!(released, [0x1e].into());
+        // Nothing held at enter: all released.
+        let (kept, released) = super::still_held(held, &[]);
+        assert!(kept.is_empty());
+        assert_eq!(released.len(), 2);
+        // Keys held at enter that weren't down on the server aren't pressed.
+        let (kept, released) = super::still_held(HashSet::new(), &[29, 56]);
+        assert!(kept.is_empty() && released.is_empty());
+    }
 
     #[test]
     fn cursor_scale_follows_the_monitor_shown() {
