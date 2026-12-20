@@ -411,6 +411,9 @@ impl App {
     /// and keeps running (PLAN.md "The app" §1).
     fn host_gone(&mut self) -> bool {
         let Some(h) = self.hosted.take() else { return false };
+        if let Some(g) = self.gpu.as_mut() {
+            g.drop_host();
+        }
         if h.detached || h.bye {
             return false;
         }
@@ -482,6 +485,12 @@ impl App {
         h.returns = fullscreen;
         h.bufs.clear();
         h.unsent.clear();
+        // Full screen comes back to the tab when it ends: the tab's drawing stays for it.
+        if !fullscreen {
+            if let Some(g) = self.gpu.as_mut() {
+                g.drop_host();
+            }
+        }
         if let Err(e) = h.chan.send(&ToApp::Detached) {
             eprintln!("host: {e}");
         }
