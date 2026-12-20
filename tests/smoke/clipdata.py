@@ -5,7 +5,8 @@
   clipdata.py big FILE               the "big" text as a local paste has it (UTF-8, LF)
   clipdata.py content INDEX SIZE FILE  the bytes of rt-server's file INDEX (or a local
                                      file made the same way), SIZE of them
-  clipdata.py png FILE               the 3x2 picture as a PNG (RGB, 8 bits)
+  clipdata.py png FILE               the 3x2 picture as a PNG (RGB, 8 bits, its zlib data
+                                     stored: byte for byte rt-server's "png")
   clipdata.py pixels FILE            a PNG's size and pixels, top row first, as rt-server
                                      logs a DIB's: "3x2 rows=ff0000,00ff00,.../..." (with
                                      an "alpha=" part when a pixel isn't opaque)
@@ -15,7 +16,13 @@
   clipdata.py uris [--stat] FILE     a text/uri-list: one line a file, "PATH<TAB>SIZE<TAB>SHA"
                                      (--stat: "PATH<TAB>SIZE", the files not read);
                                      before them, "note: ..." lines for what isn't a clean
-                                     list (a NUL, a character a URI must encode)
+                                     list: "note: a NUL in the list", "note: not encoded
+                                     (WHAT): 'LINE'", WHAT naming each kind found (space,
+                                     tab, control, non-ASCII, other: a character outside
+                                     RFC 3986's)
+  clipdata.py peak DIR STOP          until the file STOP exists, the most bytes seen in
+                                     the files under DIR (looked at every 10 ms), printed
+                                     at the end
 
 Status 0, 1 when a file it reads isn't what it should be (said on stderr), 2 on bad
 arguments.
@@ -53,7 +60,7 @@ def png(rows):
     def chunk(kind, data):
         return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
 
-    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw, 0)) + chunk(b"IEND", b"")
 
 
 def unpng(data):
@@ -100,6 +107,39 @@ def unpng(data):
     return w, h, rows
 
 
+# What a URI may hold as it is (RFC 3986: unreserved, reserved, and % for escapes).
+URI_CHARS = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~:/?#[]@!$&'()*+,;=%")
+
+
+def unencoded(line):
+    """The kinds of character in `line` a URI must encode, in a fixed order."""
+    kinds = set()
+    for ch in line:
+        if ch in URI_CHARS:
+            continue
+        kinds.add("space" if ch == " " else "tab" if ch == "\t" else "control" if ord(ch) < 0x20 or ord(ch) == 0x7F else "non-ASCII" if ord(ch) > 0x7F else "other")
+    return [k for k in ("space", "tab", "control", "non-ASCII", "other") if k in kinds]
+
+
+def peak(top, stop):
+    import time
+    most = 0
+    while True:
+        done = os.path.exists(stop)
+        total = 0
+        for d, _, names in os.walk(top):
+            for n in names:
+                try:
+                    total += os.lstat(os.path.join(d, n)).st_size
+                except OSError:
+                    pass
+        most = max(most, total)
+        if done:
+            break
+        time.sleep(0.01)
+    print(most)
+
+
 def main():
     a = sys.argv[1:]
     if not a:
@@ -117,6 +157,8 @@ def main():
         out = f"{w}x{h} rows=" + "/".join(",".join("%02x%02x%02x" % px[:3] for px in row) for row in rows)
         alpha = {px[3] for row in rows for px in row}
         print(out + ("" if alpha == {0xFF} else " alpha=" + ",".join("%02x" % v for v in sorted(alpha))))
+    elif cmd == "peak" and len(a) == 3:
+        peak(a[1], a[2])
     elif cmd == "unicode-sha" and len(a) == 2:
         text = open(a[1], "rb").read().decode()
         data = text.replace("\r\n", "\n").replace("\n", "\r\n").encode("utf-16-le") + b"\0\0"
@@ -132,8 +174,9 @@ def main():
                 continue
             if not line.startswith("file://"):
                 die(f"not a file URI: {line!r}")
-            if any(ch in line for ch in " \t") or any(ord(ch) > 0x7E for ch in line):
-                print(f"note: not encoded: {line!r}")
+            bad = unencoded(line)
+            if bad:
+                print(f"note: not encoded ({', '.join(bad)}): {line!r}")
             path = urllib.parse.unquote(line[7:])
             try:
                 if stat_only:
