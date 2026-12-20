@@ -13,11 +13,13 @@
 #        drive is announced and listed. Then --test-drop=tcp:N shuts the session's TCP
 #        socket down N seconds after sign-in, as in the live runner's session ("test:
 #        cut 1 TCP socket(s) to the server"), and the session reconnects by itself
-#        ("reconnected"): exactly one new connection reaches the server, the same process
-#        all along. On the new connection, by its number (@N) and from its own lines
-#        only: sound plays again, new text crosses both ways, the home drive is announced
-#        again and a file made after the break is in its listing. The old connection's
-#        number takes no command any more. It ends cleanly (exit 0), with no panic.
+#        ("reconnecting: attempt 1 of 20", "reconnected"): exactly one new connection is
+#        activated at the server (an attempt that ends before that would not count), the
+#        same process all along. On the new connection, by its number (@N) and from its
+#        own lines only: sound plays again, new text crosses both ways, the home drive
+#        is announced again and a file made after the break is in its listing. The old
+#        connection's number takes no command any more. It ends cleanly (exit 0), with no
+#        panic.
 # What stays live: sound heard again (a browser keeps its old audio device), Windows'
 # clipboard and Explorer's This PC, a real network break (Wi-Fi, a VPN), and a server that
 # keeps the session for an auto-reconnect cookie (rt-server has none: each reconnect signs
@@ -337,19 +339,20 @@ if log_wait "^reconnected$" 30 "$LMARK"; then
 else
     fail "A24: no reconnection ($(grep -aE 'reconnect|Connection failed' "$LOG" | tail -2 | tr '\n' ';'))"
 fi
-# The new connection: from the server's next "connection N: from" line on.
-C2= at=
-for _ in $(seq 50); do
-    at=$(srv | grep -anE "^rt-server: connection [0-9]+: from " | sed -n 2p | cut -d: -f1)
-    [ -n "$at" ] && break; sleep 0.2
+# activated: the connections the server activated since FROM, each once, in order.
+activated() { srv | grep -aE "^rt-server: connection [0-9]+: activated$" | grep -oE "[0-9]+" | awk '!seen[$0]++'; }
+# The new connection: the first one after C1 that the server activates (an attempt that
+# ends before that is not it), from its "connection N: from" line on.
+C2=
+for _ in $(seq 75); do
+    C2=$(activated | grep -vx "$C1" | head -1)
+    [ -n "$C2" ] && break; sleep 0.2
 done
-if [ -n "$at" ]; then
-    C2=$(srv | sed -n "${at}p" | grep -oE "connection [0-9]+" | grep -oE "[0-9]+")
-    FROM=$(( FROM + at - 1 ))
-    srv_wait "^rt-server: connection $C2: activated$" 15 && pass "A24: the new connection $C2 is signed in and activated" \
-        || fail "A24: connection $C2 isn't activated"
+if [ -n "$C2" ]; then
+    FROM=$(( FROM + $(srv | grep -anE "^rt-server: connection $C2: from " | head -1 | cut -d: -f1) - 1 ))
+    pass "A24: the new connection $C2 is signed in and activated"
 else
-    fail "A24: no new connection at the server"
+    fail "A24: no new connection activated at the server ($(srv | grep -aE '^rt-server: connection [0-9]+: (from|ended)' | tail -2 | tr '\n' ';'))"
 fi
 expect "A24: the old connection $C1 ended" grep -aqE "^rt-server: connection $C1: ended " "$W/rt-server.log"
 same_process "A24: the same session process all along"
@@ -375,7 +378,8 @@ fi
 # --- The end -------------------------------------------------------------------------------
 FROM=$(grep -anE "^rt-server: connection $C1: from " "$W/rt-server.log" | head -1 | cut -d: -f1)
 FROM=$(( ${FROM:-1} - 1 ))
-counted "A24: one reconnect: two connections at the server in all" 2 "$(srv | grep -acE '^rt-server: connection [0-9]+: from ')"
+echo "--- connections at the server: $(srv | grep -acE '^rt-server: connection [0-9]+: from '), activated: $(activated | tr '\n' ' ')"
+counted "A24: one reconnect: two connections activated at the server in all" 2 "$(activated | wc -l)"
 same_process "A24: still one session process"
 swaymsg "[app_id=\"$APP_ID\"] kill" > /dev/null 2>&1
 for _ in $(seq 50); do kill -0 "$SPID" 2> /dev/null || break; sleep 0.2; done
