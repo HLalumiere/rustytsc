@@ -19,8 +19,9 @@
 #        1:1 (needs the GPU path: one window per output);
 #   E7   the mouse cursor channel: opened, version 1 confirmed; its shapes and the main
 #        channel's reach the local pointer (the session's lines, and the shape's pixels at
-#        the pointer), follow it, and the default arrow comes back. The control: with the
-#        channel left out (RUSTYTSC_MOUSE_CURSOR_CHANNEL=0) the server sees it isn't open;
+#        the pointer), follow it, and the default arrow comes back (the same pixels as at
+#        first). The control: with the channel left out (RUSTYTSC_MOUSE_CURSOR_CHANNEL=0)
+#        the server sees it isn't open;
 #   D7   the server hides the pointer (the null system pointer, a fully transparent
 #        shape, a 1-bpp one): nothing at the pointer, no black square; hidden until the
 #        pointer moves ("cursor idle", as a video player does), the shape comes back where
@@ -406,10 +407,20 @@ hidden() {
         fail "$1: something at the pointer: $AROUND"
     fi
 }
-# arrow WHAT NAME: the control for hidden: something is drawn at the pointer (the local
-# arrow), and the check around it sees it.
+# arrow WHAT NAME [REF]: the control for hidden: something is drawn at the pointer (the
+# local arrow), and the check around it sees it. REF: a picture NAME taken by arrow
+# before, with the pointer at REF_X REF_Y (kept by arrow as ARROW_REF ARROW_X ARROW_Y,
+# at the same place in the grid's 100-pixel pattern): the 56x56 pixels around the pointer
+# are the same as there, pixel for pixel (the local arrow, not a shape of the server's).
 arrow() {
-    if around "$2"; then fail "$1: nothing at the pointer ($AROUND)"; else pass "$1: a pointer drawn there, seen ($AROUND)"; fi
+    local same
+    if around "$2"; then fail "$1: nothing at the pointer ($AROUND)"; return 1; fi
+    if [ -z "${3:-}" ]; then
+        ARROW_REF=$2 ARROW_X=$PX ARROW_Y=$PY
+        pass "$1: a pointer drawn there, seen ($AROUND)"; return 0
+    fi
+    same=$($GRID "$W/$CASE-$2.ppm" same $(( PX - 8 )) $(( PY - 8 )) "$W/$CASE-$3.ppm" $(( ARROW_X - 8 )) $(( ARROW_Y - 8 )) 56 56) \
+        && pass "$1: the local arrow, as at first ($same)" || fail "$1: not the arrow seen at first: $same"
 }
 
 # The launcher's cases: their own folders (the certificate trusted), the app with its
@@ -518,13 +529,16 @@ fi
 
 # --- E7: cursor shapes, and the mouse cursor channel ------------------------------------
 if want E7; then
+    CONN= ARROW_REF=
     session E7 "screen mode id:i:1"
     if connected; then
         srv_wait "^mouse cursor channel: version 1 confirmed$" 5 \
             && pass "E7: the server confirmed version 1 ($(mine | grep -a 'advertises'))" || fail "E7: the channel: $(mine | grep -a 'mouse cursor' | tr '\n' ';')"
         has "mouse cursor channel: open, asking for version 1" && pass "E7: 'mouse cursor channel: open'" || fail "E7: no 'mouse cursor channel: open'"
         has "mouse cursor channel: the server confirmed version 1" && pass "E7: the session took the confirmation" || fail "E7: no 'the server confirmed version 1'"
-        look start
+    fi
+    # The pointer's checks need the grid's place (BX BY D).
+    if [ -n "${CONN:-}" ] && kill -0 "$SPID" 2> /dev/null && sharp "E7: the desktop, before the pointer" start window; then
         keep_pointer
         point $(( BX + 130 )) $(( BY + 130 ))
         arrow "E7 (control): the local arrow at first" arrow
@@ -540,14 +554,14 @@ if want E7; then
         point $(( BX + 330 )) $(( BY + 330 ))
         at_pointer "E7: the shape follows the pointer" moved 255 255 0
         cursor_cmd "cursor channel default" "cursor channel default sent" "^cursor: [0-9.]+ s: the server's default pointer \(the local arrow\)$" \
-            && arrow "E7: the default arrow again" default
+            && arrow "E7: the default arrow again" default "${ARROW_REF:-none}"
         cursor_cmd "cursor channel cached 0" "cursor channel cached 0 sent" '^cursor: [0-9.]+ s: show [0-9]+, shown$' \
             && at_pointer "E7: the channel's cached shape" channel-cached 255 255 0
         cursor_cmd "cursor channel hide" "cursor channel hide sent" "^cursor: [0-9.]+ s: the server hides the pointer$" \
             && hidden "E7: hidden on the channel" channel-hide
         drop_pointer
-        end_session
     fi
+    [ -n "${CONN:-}" ] && end_session
     # The control: the channel left out, the server sees it isn't open, and says so.
     SESSION_ENV=RUSTYTSC_MOUSE_CURSOR_CHANNEL=0 session E7b "screen mode id:i:1"
     if connected; then
@@ -561,9 +575,9 @@ fi
 
 # --- D7: the server hides the pointer -----------------------------------------------------
 if want D7; then
+    CONN=
     session D7 "screen mode id:i:1"
-    if connected; then
-        look start
+    if connected && sharp "D7: the desktop, before the pointer" start window; then
         keep_pointer
         point $(( BX + 130 )) $(( BY + 130 ))
         # The control: with a shape, the check around the pointer sees it.
@@ -582,8 +596,8 @@ if want D7; then
         sleep 0.5
         at_pointer "D7: back where the pointer moved" moved 255 0 255
         drop_pointer
-        end_session
     fi
+    [ -n "${CONN:-}" ] && end_session
 fi
 
 # --- U15: in its own window ---------------------------------------------------------------
@@ -613,10 +627,16 @@ if want U14 && case_dirs U14; then
     WIN='^rustytsc - Connection Manager$'
     for i in $(seq 75); do win_rect | grep -q . && break; sleep 0.2; done
     sleep 1
-    # The connection, as a double click in the list does; the session asks for the
-    # password in the tab (as U20 in launcher-smoke.sh).
-    click 100 114 2
-    wait_line "session 1: asks for credentials (an account)" 20 && { sleep 0.5; type_text "$RT_PASSWORD"; key 28; }
+    # The connection, as a double click in the list does: its first entry, at (100, 114)
+    # in the manager's window (under the search; as R16 in launcher-smoke.sh). The session
+    # asks for the password in the tab (as U20 there).
+    read -r MX MY _ <<< "$(win_rect)"
+    click $(( ${MX:-0} + 100 )) $(( ${MY:-0} + 114 )) 2
+    if wait_line "session 1: asks for credentials (an account)" 20; then
+        sleep 0.5; type_text "$RT_PASSWORD"; key 28
+    else
+        fail "U14: a double click at $(( ${MX:-0} + 100 )),$(( ${MY:-0} + 114 )) (the manager at ${MX:-?},${MY:-?}) started no connection: has the list's first entry moved?"
+    fi
     if app_connected; then
         # The tab's width as the manager opens: odd here (the 1600-px output), even
         # elsewhere maybe.
@@ -657,26 +677,28 @@ if want U14 && case_dirs U14; then
 fi
 
 # --- C6: monitor hotplug ------------------------------------------------------------------
-# shot_out NAME OUTPUT DX: that output's picture is the desktop from DX,0, 1:1.
+# shot_out NAME OUTPUT DX: that output's picture ($CASE-NAME.ppm) is the desktop from DX,0,
+# 1:1.
 shot_out() {
     smoke_shot "$CASE-$1" "$2" 1
     GRID_OUT=$($GRID "$W/$CASE-$1.ppm" check 0 0 1600 1000 "${D%x*}" "${D#*x}" "$3" 0)
 }
-# outs WHAT: each output shows its part of the desktop D, 1:1.
+# outs WHAT STAGE: each output shows its part of the desktop D, 1:1 (pictures
+# $CASE-STAGE-OUTPUT.ppm).
 outs() {
     local o x=0 all=1
     for o in HEADLESS-1 ${OUT2:-}; do
-        shot_out "$o" "$o" "$x" || { fail "$1: $o: $GRID_OUT"; all=; }
+        shot_out "$2-$o" "$o" "$x" || { fail "$1: $o: $GRID_OUT"; all=; }
         x=$(( x + 1600 ))
     done
     [ -n "$all" ] && pass "$1: each output shows its part of the $D desktop, 1:1"
 }
-# hotplug MARK T0 WHAT N LAYOUT SIZE: after a change of outputs at T0 (ms; MARK, the
-# server log's), the session's "monitors changed:", the server's layout and its resize
-# within 2 s, N windows, each output 1:1.
+# hotplug MARK LOG_MARK T0 STAGE WHAT N LAYOUT SIZE: after a change of outputs at T0 (ms;
+# MARK, the server log's; LOG_MARK, the session's), the session's "monitors changed:",
+# the server's layout and its resize within 2 s, N windows, each output 1:1.
 hotplug() {
-    local m=$1 t0=$2 i took
-    shift 2
+    local m=$1 lm=$2 t0=$3 stage=$4 i took
+    shift 4
     for i in $(seq 50); do since "$W/rt-server.log" "$m" | grep -aqxF "rt-server: connection $CONN: resized to $4" && break; sleep 0.1; done
     took=$(( $(now_ms) - t0 ))
     if since "$W/rt-server.log" "$m" | grep -aqxF "rt-server: connection $CONN: resized to $4"; then
@@ -685,28 +707,29 @@ hotplug() {
         fail "$1: no 'resized to $4': $(mine | tail -3 | tr '\n' ';')"
     fi
     since "$W/rt-server.log" "$m" | grep -aqxF "rt-server: connection $CONN: layout $3" && pass "$1: the server's layout: $3" || fail "$1: no 'layout $3'"
-    grep -aqF "monitors changed: $2 monitor(s), $4 desktop" "$LOG" && pass "$1: 'monitors changed: $2 monitor(s), $4 desktop'" || fail "$1: no 'monitors changed: $2 monitor(s), $4 desktop': $(grep -a 'monitor' "$LOG" | tail -2 | tr '\n' ';')"
+    log_wait "$lm" "monitors changed: $2 monitor\(s\), $4 desktop" 1 && pass "$1: 'monitors changed: $2 monitor(s), $4 desktop'" || fail "$1: no 'monitors changed: $2 monitor(s), $4 desktop': $(grep -a 'monitor' "$LOG" | tail -2 | tr '\n' ';')"
     wait_wins "$2" . 10 "$APP_ID" && pass "$1: $2 window(s)" || fail "$1: windows: $(wins_out "$APP_ID" | tr '\n' ';')"
     sleep 1
     D=$(desk)
-    outs "$1"
+    outs "$1" "$stage"
 }
 if want C6; then
     if [ -z "$GPU" ]; then
         required C6 "no EGL here ($(grep -a 'capability gpu' "$W/capabilities.txt")): one window per output needs it"
     elif smoke_outputs MAIN:1600x1000@0,0 OUT2:1600x1000@1600,0; then
         # No connection bar: its strip at the top would cover the desktop's frame.
+        CONN=
         session C6 "screen mode id:i:2" "use multimon:i:1" "displayconnectionbar:i:0"
         if connected 2; then
             mine | grep -aq "post-connect .* desktop=3200x1000 monitors=2 " && pass "C6: two monitors at the start, 3200x1000" || fail "C6: $(mine | grep -a post-connect)"
             D=$(desk)
-            outs "C6: at the start"
-            m=$(mark "$W/rt-server.log"); t0=$(now_ms)
+            outs "C6: at the start" start
+            m=$(mark "$W/rt-server.log"); lm=$(mark "$LOG"); t0=$(now_ms)
             smoke_unplug OUT2
-            hotplug "$m" "$t0" "C6: an output unplugged" 1 "1 monitor(s): 1600x1000 at 0,0 primary" 1600x1000
-            m=$(mark "$W/rt-server.log"); t0=$(now_ms)
+            hotplug "$m" "$lm" "$t0" unplugged "C6: an output unplugged" 1 "1 monitor(s): 1600x1000 at 0,0 primary" 1600x1000
+            m=$(mark "$W/rt-server.log"); lm=$(mark "$LOG"); t0=$(now_ms)
             smoke_outputs MAIN:1600x1000@0,0 OUT2:1600x1000@1600,0 || fail "C6: the output not made again"
-            hotplug "$m" "$t0" "C6: the output back" 2 "2 monitor(s): 1600x1000 at 0,0 primary; 1600x1000 at 1600,0" 3200x1000
+            hotplug "$m" "$lm" "$t0" back "C6: the output back" 2 "2 monitor(s): 1600x1000 at 0,0 primary; 1600x1000 at 1600,0" 3200x1000
             end_session
         fi
     else
