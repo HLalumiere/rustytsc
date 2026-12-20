@@ -697,7 +697,9 @@ if [ -n "$U16_OK" ]; then
             && pass "U16: the statistics show, the window ${sw}×$sh device pixels at 1.25" || fail "U16: the statistics' window line: $(since "$LOG" "$l" | grep -a '^stats: Window' | tail -1)"
         timeout 10 "$W/vk" m0 s300 +29 m4 s100 +56 m12 s100 +42 m13 s100 +88 -88 s100 -42 m12 s50 -56 m4 s50 -29 m0 s300
         wait_state "$P" statistics false && pass "U16: Ctrl+Alt+Shift+F12 hides them and unchecks the item" || fail "U16: after Ctrl+Alt+Shift+F12 the state is $(state "$P" statistics)"
-        n1=$(grep -ac "^stats: Renderer" "$LOG"); sleep 3
+        # A session writes its statistics at most every 5 s (overlay.rs, WINDOW): wait
+        # longer than that.
+        n1=$(grep -ac "^stats: Renderer" "$LOG"); sleep 6
         [ "$(grep -ac "^stats: Renderer" "$LOG")" = "$n1" ] && pass "U16: hidden, they stop" || fail "U16: the statistics go on after hiding"
         for code in 0049 0058; do
             since "$W/server.log" "$k" | grep -aq "code:0x$code" && fail "U16: the key 0x$code reached the server" || pass "U16: 0x$code stayed local"
