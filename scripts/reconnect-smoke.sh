@@ -16,10 +16,10 @@
 #        ("reconnecting: attempt 1 of 20", "reconnected"): exactly one new connection is
 #        activated at the server (an attempt that ends before that would not count), the
 #        same process all along. On the new connection, by its number (@N) and from its
-#        own lines only: sound plays again, new text crosses both ways, the home drive
-#        is announced again and a file made after the break is in its listing. The old
-#        connection's number takes no command any more. It ends cleanly (exit 0), with no
-#        panic.
+#        own lines only: sound plays again, the text copied here before the break pastes
+#        there with no new copy, new text crosses both ways, the home drive is announced
+#        again and a file made after the break is in its listing. The old connection's
+#        number takes no command any more. It ends cleanly (exit 0), with no panic.
 # What stays live: sound heard again (a browser keeps its old audio device), Windows'
 # clipboard and Explorer's This PC, a real network break (Wi-Fi, a VPN), and a server that
 # keeps the session for an auto-reconnect cookie (rt-server has none: each reconnect signs
@@ -228,15 +228,20 @@ sound_plays() {
         pass "$what: every block confirmed twice and played ($b sent, $cf confirms, the last delay $d ms)"
     fi
 }
-# to_server C TEXT WHAT: TEXT copied here (wl-copy) reaches connection C exactly: the
-# session offers it, and the server's paste gets those UTF-16 bytes (length and sha256).
+# to_server C TEXT WHAT: TEXT copied here (wl-copy) reaches connection C exactly.
 to_server() {
-    local c=$1 text=$2 what=$3 m sha len got
-    printf '%s' "$text" > "$W/clip.txt"
-    read -r sha len < <($DATA unicode-sha "$W/clip.txt")
+    local m
     focus
     m=$(mark "$W/rt-server.log")
-    stale "$what" || printf '%s' "$text" | wl-copy
+    stale "$3" || printf '%s' "$2" | wl-copy
+    clip_reaches "$1" "$2" "$3: local text" "$m"
+}
+# clip_reaches C TEXT WHAT MARK: the session offers text to connection C (in the server's
+# log after MARK), and the server's paste gets TEXT's UTF-16 bytes (length and sha256).
+clip_reaches() {
+    local c=$1 text=$2 what=$3 m=$4 sha len got
+    printf '%s' "$text" > "$W/clip.txt"
+    read -r sha len < <($DATA unicode-sha "$W/clip.txt")
     for _ in $(seq 50); do
         since "$W/rt-server.log" "$m" | grep -aqE "^rt-server: connection $c: clip client formats: (.*, )?0xd(,|$)" && break
         sleep 0.2
@@ -245,8 +250,8 @@ to_server() {
     rt_command "@$c clip get 13" "^rt-server: (connection $c: clip (data |: )|control: no signed-in connection $c)" 10 > /dev/null
     got=$(since "$W/rt-server.log" "$m" | grep -aE "^rt-server: (connection $c: clip|control: no signed-in)" | tail -1)
     grep -qF ": $len bytes sha256=$sha text=\"$text\"" <<< "$got" \
-        && pass "$what: local text reaches connection $c exactly (\"$text\")" \
-        || fail "$what: local text at connection $c: ${got:-nothing} (want $len bytes sha256=$sha)"
+        && pass "$what reaches connection $c exactly (\"$text\")" \
+        || fail "$what at connection $c: ${got:-nothing} (want $len bytes sha256=$sha)"
 }
 # from_server C TEXT WHAT: connection C's clipboard holds TEXT ("clip text"); the session
 # takes it, and a local paste (wl-paste) has exactly those bytes.
@@ -315,8 +320,11 @@ LMARK=$(mark "$LOG")
 sound_plays "$C1" "A24 before"
 player_opens "A24 before" "$LMARK"
 srv_wait "^rt-server: connection $C1: clip client formats: " 10 || fail "A24 before: the clipboard channel didn't start on connection $C1"
-to_server "$C1" "before the break, from here: Ça va? $TAG" "A24 before"
+# The server's text first, then ours: what is copied here at the break is wl-copy's,
+# for the new connection to be offered with no new copy.
 from_server "$C1" "before the break, from there: déjà vu 🦀 $TAG" "A24 before"
+COPIED="before the break, from here: Ça va? $TAG"
+to_server "$C1" "$COPIED" "A24 before"
 drive_listed "$C1" "before-$TAG.txt" "A24 before"
 # All before the client's own cut, so that it falls in the middle of no check (the
 # server's drop and =nodrop wait for them).
@@ -365,6 +373,8 @@ if [ -n "$C2" ]; then
     sound_plays "$C2" "A24 after"
     player_opens "A24 after" "$LMARK"
     srv_wait "^rt-server: connection $C2: clip client formats: " 10 || fail "A24 after: the clipboard channel didn't start on connection $C2"
+    # Copied before the break, pasted there after it, nothing done here in between.
+    clip_reaches "$C2" "$COPIED" "A24 after: the text copied here before the break" "$FROM"
     to_server "$C2" "after the reconnect, from here: Grüße $TAG" "A24 after"
     from_server "$C2" "after the reconnect, from there: naïve café 你好 $TAG" "A24 after"
     echo "seeded after the reconnect" > "$W/home/after-$TAG.txt"
