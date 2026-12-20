@@ -536,12 +536,22 @@ impl Rail {
     /// be chosen: from a corner, any local resize is a remote resize of the right and
     /// bottom edges, with the whole screen to grow into. On its own screen's monitor, a
     /// maximized window takes that screen's work area.
-    fn place(&self, desk: (u32, u32), on: Option<Edges>) -> ((i32, i32), (i32, i32, i32, i32)) {
+    ///
+    /// A window (at `offset`, of `size`) too big for that monitor's area stays at the
+    /// corner of the monitor it is on if it fits there: moved, it would be cut to the
+    /// smaller area and never grow back (Windows doesn't resize a window moved to a
+    /// smaller monitor either). Only when it fits neither is it cut, as when it opens.
+    fn place(&self, desk: (u32, u32), on: Option<Edges>, offset: (i32, i32), size: (u32, u32)) -> ((i32, i32), (i32, i32, i32, i32)) {
         let monitors = if self.monitors.is_empty() { vec![(0, 0, desk.0 as i32, desk.1 as i32)] } else { self.monitors.clone() };
         let big = monitors.iter().max_by_key(|m| i64::from(m.2 - m.0) * i64::from(m.3 - m.1)).copied().unwrap_or((0, 0, 1, 1));
-        let m = on.filter(|m| monitors.contains(m)).unwrap_or(big);
-        let at = (m.0, m.1);
-        (at, resize_area(&monitors, 8, (at.0, at.1, at.0 + 1, at.1 + 1)))
+        let corner = |m: &Edges| ((m.0, m.1), resize_area(&monitors, 8, (m.0, m.1, m.0 + 1, m.1 + 1)));
+        let fits = |(at, area): &((i32, i32), Edges)| i64::from(at.0) + i64::from(size.0) <= i64::from(area.2) && i64::from(at.1) + i64::from(size.1) <= i64::from(area.3);
+        let wanted = corner(&on.filter(|m| monitors.contains(m)).unwrap_or(big));
+        if fits(&wanted) {
+            return wanted;
+        }
+        let current = monitors.iter().find(|m| (m.0..m.2).contains(&offset.0) && (m.1..m.3).contains(&offset.1));
+        current.map(corner).filter(fits).unwrap_or(wanted)
     }
 
     /// Remote pixels per local logical pixel (see `scale`).
@@ -816,7 +826,7 @@ impl App {
         let Some(edge) = resize_edge(kind) else { return false };
         let desk = { let d = self.shared.desktop(); (d.width, d.height) };
         let on = self.rail_monitor(id);
-        let Some((_, area)) = self.rail.as_ref().map(|r| r.place(desk, on)) else { return false };
+        let Some((_, area)) = self.rail.as_ref().and_then(|rail| rail.windows.get(&id).map(|r| rail.place(desk, on, r.offset, r.size))) else { return false };
         let scale = self.rail.as_ref().map_or(1.0, Rail::scale);
         let seat = self.seat_state.seats().next();
         let serial = self.last_serial;
@@ -944,9 +954,10 @@ impl App {
         if rail.held.is_some_and(|h| h.id == id) {
             return;
         }
-        let (at, area) = rail.place(desk, on);
+        let Some((offset, size)) = rail.windows.get(&id).map(|r| (r.offset, r.size)) else { return };
+        let (at, area) = rail.place(desk, on, offset, size);
         let Some(r) = rail.windows.get_mut(&id) else { return };
-        let (size, margins) = (r.size, r.margins);
+        let margins = r.margins;
         let at_place = r.offset == at && i64::from(r.offset.0) + i64::from(size.0) <= i64::from(area.2) && i64::from(r.offset.1) + i64::from(size.1) <= i64::from(area.3);
         let Some(l @ Local { role: Role::Toplevel(_), .. }) = r.local.as_mut() else { return };
         if at_place {
@@ -1891,12 +1902,13 @@ mod tests {
     fn windows_go_to_their_screens_monitor() {
         // A 2560x1440 primary and a 1920x1080 on its left.
         let rail = Rail { monitors: vec![(-1920, 0, 0, 1080), (0, 0, 2560, 1440)], ..Default::default() };
+        let small = ((0, 0), (800, 600));
         // Not on a screen yet (or at another scale): the largest monitor.
-        assert_eq!(rail.place((4480, 1440), None), ((0, 0), (0, 0, 2560, 1440)));
+        assert_eq!(rail.place((4480, 1440), None, small.0, small.1), ((0, 0), (0, 0, 2560, 1440)));
         // On the left screen: its corner, growing right across the taller primary.
-        assert_eq!(rail.place((4480, 1440), Some((-1920, 0, 0, 1080))), ((-1920, 0), (-1920, 0, 2560, 1080)));
+        assert_eq!(rail.place((4480, 1440), Some((-1920, 0, 0, 1080)), small.0, small.1), ((-1920, 0), (-1920, 0, 2560, 1080)));
         // A monitor gone since: the largest again.
-        assert_eq!(rail.place((4480, 1440), Some((5000, 0, 6000, 1000))).0, (0, 0));
+        assert_eq!(rail.place((4480, 1440), Some((5000, 0, 6000, 1000)), small.0, small.1).0, (0, 0));
         // One work area per monitor, from its own screen.
         let (left, primary) = (rail.monitors[0], rail.monitors[1]);
         assert!(takes_work_area(true, Some(left), left));
@@ -1904,6 +1916,23 @@ mod tests {
         assert!(!takes_work_area(true, None, left));
         // A remote desktop of its own size: from whichever screen.
         assert!(takes_work_area(false, None, primary));
+    }
+
+    #[test]
+    fn windows_too_big_for_their_screens_monitor_stay() {
+        // A 2560x1440 primary and a 1920x1080 on its right.
+        let rail = Rail { monitors: vec![(0, 0, 2560, 1440), (2560, 0, 4480, 1080)], ..Default::default() };
+        let right = Some(rail.monitors[1]);
+        // A window that fits from the right monitor's corner goes there.
+        assert_eq!(rail.place((4480, 1440), right, (0, 0), (1800, 1000)).0, (2560, 0));
+        // One too big for it stays on the primary, uncut.
+        assert_eq!(rail.place((4480, 1440), right, (0, 0), (2400, 1300)), ((0, 0), (0, 0, 2560, 1440)));
+        // Too big for both: to its screen's monitor, cut there, as when it opens.
+        assert_eq!(rail.place((4480, 1440), right, (0, 0), (3000, 1500)).0, (2560, 0));
+        // Off every monitor and too big: likewise.
+        assert_eq!(rail.place((4480, 1440), right, (9000, 0), (2400, 1300)).0, (2560, 0));
+        // Back on the primary's screen: there, whatever its size.
+        assert_eq!(rail.place((4480, 1440), Some(rail.monitors[0]), (2560, 0), (1800, 1000)).0, (0, 0));
     }
 
     #[test]
