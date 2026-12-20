@@ -183,6 +183,10 @@ unsafe extern "C" fn on_state_changed(data: *mut c_void, _old: c_int, state: c_i
             *ctx.error.lock().unwrap_or_else(PoisonError::into_inner) = Some(e);
         }
         ctx.state.store(state, Ordering::Release);
+        // The sound server went away (a null stream: ours is being destroyed).
+        if is_dead(state) && !ctx.stream.load(Ordering::Acquire).is_null() {
+            ctx.shared.stats.open.store(false, Ordering::Relaxed);
+        }
     });
 }
 
@@ -387,6 +391,14 @@ impl Stream {
                 }
             }
         }
+    }
+}
+
+impl Stream {
+    /// False once the stream failed or the server went away.
+    pub fn is_alive(&self) -> bool {
+        // The context lives as long as the stream.
+        !is_dead(unsafe { (*self.ctx).state.load(Ordering::Acquire) })
     }
 }
 

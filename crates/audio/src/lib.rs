@@ -299,6 +299,16 @@ impl Player {
         self.shared.buffer.lock().unwrap_or_else(PoisonError::into_inner).end();
     }
 
+    /// False once the output stopped for good (the sound server went away): what is
+    /// queued is never heard, and a new player is needed.
+    pub fn is_alive(&self) -> bool {
+        match &self.output {
+            Some(Output::Pulse(t)) => !t.is_finished(),
+            Some(Output::PipeWire(s)) => s.is_alive(),
+            None => false,
+        }
+    }
+
     /// The format this player was opened for.
     pub fn config(&self) -> Config {
         self.shared.buffer.lock().unwrap_or_else(PoisonError::into_inner).config()
