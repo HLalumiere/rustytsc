@@ -292,13 +292,18 @@ if grep -aq "capability fractional-scale: yes" "$W/b9-capabilities.txt"; then
     if start_session b9win "$W/b9win.rdp" "--title=rustytsc B9 window" --debug=window; then
         want B9 "connecting to 127.0.0.1 (1000x600)"
         # Its own size is the desktop's over the scale. On sway it often keeps the size it
-        # first mapped at (before the scale came): sway's next configure repeats that
-        # size, and the session takes it (app.rs size_win). Known, not this script's to
-        # fail: then sized by hand, the picture checks still prove 1:1.
+        # first mapped at (before the scale came), 1000x600: sway's next configure repeats
+        # that size, and the session takes it (app.rs size_win). That one is known, not
+        # this script's to fail; any other size fails. Then sized by hand, the picture
+        # checks still prove 1:1.
         if wait_wins 1 "\|[0-9]+ [0-9]+ 800 480\|" 5; then
             pass "B9: the window is 800x480 logical (1000x600 over 1.25)"
         else
-            echo "KNOWN: B9: the window is $(wins_out "$APP_ID" | cut -d'|' -f4), not 800x480 (it kept its size from before the scale; sized by hand)"
+            rect=$(wins_out "$APP_ID" | head -1 | cut -d'|' -f4)
+            case $rect in
+                *' 1000 600') echo "KNOWN: B9: the window is $rect, not 800x480 (it kept its size from before the scale; sized by hand)" ;;
+                *) fail "B9: the window is '$rect', not 800x480 (nor the known 1000x600)" ;;
+            esac
             swaymsg '[title="^rustytsc B9 window$"] resize set 800 480' > /dev/null
         fi
         swaymsg '[title="^rustytsc B9 window$"] move position 400 260' > /dev/null
