@@ -40,7 +40,18 @@
  * the block's own timestamp, and once played (handed to its player), with the timestamp
  * moved on by how long that took plus the delay its player reports (its jitter buffer and
  * the device's). That second confirm's distance from the block's timestamp is the "delay"
- * logged: how long until the client says the block is heard.
+ * logged: how long until the client says the block is heard. A block its player never got
+ * (FreeRDP's client drops a block that comes too far ahead of its own clock, and confirms
+ * blocks with no player as well) is confirmed played all the same, with no delay: those
+ * are counted apart ("N with no delay"), the stream's only sign that the client didn't
+ * play them.
+ *
+ * The player thread sends (SelectFormat, SendSamples, Close) itself, against rt-server.h's
+ * rule that a module's threads touch the connection only through rt_wake: rdpsnd's PDUs
+ * go through WTSVirtualChannelWrite, which only queues them for the channel manager (whose
+ * event the connection's loop waits on), and only this thread uses rdpsnd's own output
+ * stream. A steady clock needs it: the loop's turns come at no fixed time. Once the client
+ * is gone its sends fail ("SendSamples failed", said once) and it stops, until sound_free.
  */
 #include <math.h>
 #include <stdlib.h>
@@ -69,6 +80,11 @@
 #define LATE_MS 500
 /* The FreeRDP client wraps its timestamps at this (rdpsnd_treat_wave: % UINT16_MAX). */
 #define TS_WRAP 65535u
+/* A played confirm with less delay than this (ms) is a block no player took: our player's
+ * delay is at least the block itself (20 ms) plus the device's. */
+#define NO_DELAY_MS 10u
+/* confirmed[] of a block not sent in this stream: its confirms are ignored. */
+#define NOT_OURS 0xFF
 
 /* The options: set before any connection, only read afterwards. */
 static double tone_hz; /* 0: zeros only */
@@ -91,6 +107,8 @@ typedef struct
 	UINT32 blocks;   /* sent */
 	UINT32 confirms; /* all the client's confirms */
 	UINT32 played;   /* blocks confirmed as played (the second confirm) */
+	UINT32 undelayed; /* of those, with less than NO_DELAY_MS of delay: no player took them */
+	UINT32 late_most; /* the player thread's latest wake against a block's due time (ms) */
 	UINT32 delay_first, delay_last, delay_most;
 	BOOL any_delay;
 	/* Since the last report. */
@@ -119,7 +137,7 @@ typedef struct
 	UINT64 report_us; /* the next summary */
 	UINT64 total_ms;  /* played, over every stream */
 	UINT16 sent_ts[256];
-	BYTE confirmed[256];
+	BYTE confirmed[256]; /* confirms of each block of this stream, NOT_OURS for others */
 	rtStream st;
 	BOOL failed; /* sending failed: said once */
 } rtSound;
@@ -182,15 +200,16 @@ static void report(rtSound* s, const char* what)
 	const rtStream* t = &s->st;
 	if (t->win_n)
 		rt_say("connection %u: sound: %s: played %" PRIu64 " ms, %" PRIu32 " blocks, %" PRIu32
-		       " confirms, %" PRIu32 " blocks played, delay %" PRIu32 " ms (since the last: %" PRIu32
-		       " to %" PRIu32 " ms)",
+		       " confirms, %" PRIu32 " blocks played, %" PRIu32 " with no delay, delay %" PRIu32
+		       " ms (since the last: %" PRIu32 " to %" PRIu32 " ms)",
 		       s->c->id, what, ms_of(t->frames, s->src.nSamplesPerSec), t->blocks, t->confirms,
-		       t->played, t->delay_last, t->win_min, t->win_max);
+		       t->played, t->undelayed, t->delay_last, t->win_min, t->win_max);
 	else
 		rt_say("connection %u: sound: %s: played %" PRIu64 " ms, %" PRIu32 " blocks, %" PRIu32
-		       " confirms, %" PRIu32 " blocks played, no delay since the last",
+		       " confirms, %" PRIu32 " blocks played, %" PRIu32
+		       " with no delay, no delay since the last",
 		       s->c->id, what, ms_of(t->frames, s->src.nSamplesPerSec), t->blocks, t->confirms,
-		       t->played);
+		       t->played, t->undelayed);
 	s->st.win_n = 0;
 }
 
@@ -200,15 +219,16 @@ static void summary(rtSound* s, const char* what)
 	const rtStream* t = &s->st;
 	if (t->any_delay)
 		rt_say("connection %u: sound: %s: played %" PRIu64 " ms in %" PRIu32 " blocks, %" PRIu32
-		       " confirms, %" PRIu32 " blocks played, delay first %" PRIu32 " ms, last %" PRIu32
-		       " ms, most %" PRIu32 " ms",
+		       " confirms, %" PRIu32 " blocks played, %" PRIu32 " with no delay, delay first %" PRIu32
+		       " ms, last %" PRIu32 " ms, most %" PRIu32 " ms, late at most %" PRIu32 " ms",
 		       s->c->id, what, ms_of(t->frames, s->src.nSamplesPerSec), t->blocks, t->confirms,
-		       t->played, t->delay_first, t->delay_last, t->delay_most);
+		       t->played, t->undelayed, t->delay_first, t->delay_last, t->delay_most, t->late_most);
 	else
 		rt_say("connection %u: sound: %s: played %" PRIu64 " ms in %" PRIu32 " blocks, %" PRIu32
-		       " confirms, %" PRIu32 " blocks played, no delay known",
+		       " confirms, %" PRIu32 " blocks played, %" PRIu32
+		       " with no delay, no delay known, late at most %" PRIu32 " ms",
 		       s->c->id, what, ms_of(t->frames, s->src.nSamplesPerSec), t->blocks, t->confirms,
-		       t->played);
+		       t->played, t->undelayed, t->late_most);
 }
 
 /* rdpsnd's thread: the client's formats are in. */
@@ -239,12 +259,25 @@ static UINT sound_confirm(RdpsndServerContext* snd, BYTE block, UINT16 ts)
 	rtSound* s = snd->data;
 	EnterCriticalSection(&s->lock);
 	rtStream* t = &s->st;
+	/* A block of the stream before (still on its way at a change of format) isn't this
+	 * one's, nor is a third confirm. */
+	if (s->confirmed[block] >= 2)
+	{
+		LeaveCriticalSection(&s->lock);
+		return CHANNEL_RC_OK;
+	}
 	t->confirms++;
 	/* The second is the played one (see the top). */
 	if (++s->confirmed[block] == 2)
 	{
 		const UINT32 d = ((UINT32)ts + TS_WRAP - s->sent_ts[block]) % TS_WRAP;
 		t->played++;
+		if (d < NO_DELAY_MS)
+		{
+			t->undelayed++;
+			LeaveCriticalSection(&s->lock);
+			return CHANNEL_RC_OK;
+		}
 		if (!t->any_delay)
 			t->delay_first = d;
 		t->any_delay = TRUE;
@@ -296,7 +329,7 @@ static BOOL start_stream(rtSound* s)
 	char d[64];
 	describe(f, d, sizeof(d));
 	memset(&s->st, 0, sizeof(s->st));
-	memset(s->confirmed, 0, sizeof(s->confirmed));
+	memset(s->confirmed, NOT_OURS, sizeof(s->confirmed));
 	s->playing = TRUE;
 	s->playing_format = want;
 	s->failed = FALSE;
@@ -400,6 +433,8 @@ static DWORD WINAPI player_main(LPVOID arg)
 			/* The period, on the server's clock as skewed. */
 			const UINT64 period =
 			    (UINT64)llround(block_ms * 1000.0 * 1e6 / (1e6 + (double)s->skew_ppm));
+			if (now > s->next_us && (now - s->next_us) / 1000u > s->st.late_most)
+				s->st.late_most = (UINT32)((now - s->next_us) / 1000u);
 			if (now > s->next_us + LATE_MS * 1000u)
 			{
 				rt_say("connection %u: sound: %" PRIu64 " ms late: the clock starts again",
@@ -501,9 +536,28 @@ static BOOL sound_activate(rtPeerContext* c)
 static BOOL sound_command(rtPeerContext* c, const char* line)
 {
 	rtSound* s = S(c);
-	char word[16] = { 0 }, extra[2] = { 0 };
+	/* "sound WORD [NUMBER]", nothing after: got is 1 or 2, else 0 (unknown). */
+	char word[16] = { 0 };
 	long n = 0;
-	const int got = sscanf(line, "sound %15s %ld %1s", word, &n, extra);
+	int got = 0, at = 0;
+	if (sscanf(line, "sound %15s%n", word, &at) == 1 && at > 0)
+	{
+		const char* rest = line + at;
+		char* end = NULL;
+		while (*rest == ' ' || *rest == '\t')
+			rest++;
+		got = 1;
+		if (*rest)
+		{
+			n = strtol(rest, &end, 10);
+			got = end != rest ? 2 : 0;
+			rest = end;
+			while (got && (*rest == ' ' || *rest == '\t'))
+				rest++;
+			if (*rest)
+				got = 0;
+		}
+	}
 	if (!s || !s->snd)
 	{
 		rt_say("connection %u: sound: no sound channel (\"%s\")", c->id, line);
