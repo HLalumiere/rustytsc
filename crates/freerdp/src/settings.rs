@@ -279,6 +279,12 @@ impl SettingsRef {
         for key in ["camerastoredirect", "usbdevicestoredirect", "full address", "alternate full address", "server port"] {
             file.remove(key);
         }
+        // Nor the keys rustytsc doesn't act on (`password`, `pcb`, Azure Virtual Desktop's),
+        // whoever wrote the file: the docs say so, and the credentials come from the
+        // keyring, a prompt or the app.
+        for (key, _) in rdpfile::catalog::LEFT_OUT {
+            file.remove(key);
+        }
         // mstsc's old "never redirect" keys win over the switches; FreeRDP parses them but
         // never applies them.
         for (old, key) in rdpfile::trust::NEVER_REDIRECT {
@@ -821,6 +827,21 @@ gatewayhostname:s:gw.example\ngatewayusagemethod:i:1\ngatewayhostname:i:0\nuse m
         ] {
             let want = Some((host.to_string(), port));
             assert_eq!(applied(text), (want.clone(), want), "{text}");
+        }
+    }
+
+    /// Review 2026-12-20 #27: a file's `password` and `pcb` never reach FreeRDP, trusted
+    /// or not.
+    #[test]
+    fn left_out_keys_never_reach_freerdp() {
+        for trust in [FileTrust::Trusted, FileTrust::Untrusted { allow: &[] }] {
+            let mut s = Settings::new().unwrap();
+            let file = rdpfile::RdpFile::parse_str("full address:s:h\nusername:s:x\npassword:s:y\npcb:s:vm\n");
+            s.apply_rdp_file(&file, trust).unwrap();
+            assert_eq!(s.get_string(S::FreeRDP_Password), None, "{trust:?}");
+            assert_eq!(s.get_string(S::FreeRDP_PreconnectionBlob), None, "{trust:?}");
+            assert!(!s.get_bool(B::FreeRDP_SendPreconnectionPdu), "{trust:?}");
+            assert_eq!(s.get_string(S::FreeRDP_Username).as_deref(), Some("x"));
         }
     }
 

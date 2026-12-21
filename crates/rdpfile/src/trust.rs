@@ -198,7 +198,9 @@ pub fn restrict_for_import(file: &RdpFile, allowed: &[Redirection]) -> RdpFile {
 
 /// A copy of `file` that redirects only what's in `allowed`, with every other resource
 /// explicitly off, and that never skips the server certificate check (level 0 becomes 2,
-/// "warn"). Everything else, including unknown keys and formatting, is kept.
+/// "warn"). Settings only the user's own files may have, and the keys the catalog leaves
+/// out ([`crate::catalog::LEFT_OUT`], `password` among them), are dropped. Everything
+/// else, including unknown keys and formatting, is kept.
 pub fn restrict(file: &RdpFile, allowed: &[Redirection]) -> RdpFile {
     let mut out = file.clone();
     for r in Redirection::ALL {
@@ -216,6 +218,12 @@ pub fn restrict(file: &RdpFile, allowed: &[Redirection]) -> RdpFile {
     // certificates, TLS versions, log files) only come from files the user wrote.
     for s in crate::catalog::SETTINGS.iter().filter(|s| s.trust == crate::catalog::Trust::Trusted) {
         out.remove(s.key);
+    }
+    // Keys rustytsc doesn't act on, which FreeRDP would: `password` signs in with no
+    // question to an account the file chose, `pcb` and the Azure keys change how it
+    // connects.
+    for (key, _) in crate::catalog::LEFT_OUT {
+        out.remove(key);
     }
     out
 }
@@ -313,6 +321,17 @@ drivestoredirect:s:*\nredirectwebauthn:i:1\nusbdevicestoredirect:s:*\nalternate 
         let same = assess(&RdpFile::parse_str("full address:s:Host.example\nalternate full address:s:host.example:3389\n"));
         assert_eq!(same.full_address, None);
         assert!(same.to_string().starts_with("Remote computer: host.example\n"));
+    }
+
+    /// Review 2026-12-20 #27: keys the docs call "not acted on" never leave restrict.
+    #[test]
+    fn restrict_drops_the_keys_rustytsc_leaves_out() {
+        let f = RdpFile::parse_str("full address:s:h\nusername:s:x\npassword:s:y\npcb:s:vm\nresourceprovider:s:arm\nPassword:s:z\n");
+        let canon = restrict(&f, &Redirection::ALL).canonical_text();
+        for (key, _) in crate::catalog::LEFT_OUT {
+            assert!(!canon.contains(&format!("{key}:")), "{key}: {canon}");
+        }
+        assert!(canon.contains("username:s:x\r\n"), "{canon}");
     }
 
     /// Review 2026-12-20 #4: the old "never redirect" keys turn the redirection off.
