@@ -115,8 +115,118 @@ pub struct Credentials {
     pub user: String,
     #[serde(default)]
     pub domain: String,
-    #[serde(default)]
+    #[serde(default, with = "password")]
     pub password: Zeroizing<String>,
+}
+
+/// How a password is written in the file. One that JSON must escape (holding `"`, `\` or
+/// a control character) is written as `{"hex":"…"}`: serde_json reads an escaped string
+/// through a scratch buffer of its own, which is freed unwiped, so the password would be
+/// left in freed memory after every open. Hex needs no escape, and is read straight from
+/// the (wiped) plaintext. Any other password stays a plain string, as files have always
+/// had it, and a plain string (older files) is still read.
+mod password {
+    use std::fmt;
+
+    use serde::de::{self, MapAccess, Visitor};
+    use serde::ser::SerializeMap;
+    use serde::{Deserializer, Serialize, Serializer};
+    use zeroize::Zeroizing;
+
+    fn needs_escape(s: &str) -> bool {
+        s.bytes().any(|b| b == b'"' || b == b'\\' || b < 0x20)
+    }
+
+    /// Bytes as hex, written straight to the serializer (no string in between).
+    struct Hex<'a>(&'a [u8]);
+
+    impl fmt::Display for Hex<'_> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            self.0.iter().try_for_each(|b| write!(f, "{b:02x}"))
+        }
+    }
+
+    impl Serialize for Hex<'_> {
+        fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            s.collect_str(self)
+        }
+    }
+
+    pub fn serialize<S: Serializer>(p: &Zeroizing<String>, s: S) -> Result<S::Ok, S::Error> {
+        if !needs_escape(p) {
+            return s.serialize_str(p);
+        }
+        let mut m = s.serialize_map(Some(1))?;
+        m.serialize_entry("hex", &Hex(p.as_bytes()))?;
+        m.end()
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Zeroizing<String>, D::Error> {
+        d.deserialize_any(Password)
+    }
+
+    struct Password;
+
+    impl<'de> Visitor<'de> for Password {
+        type Value = Zeroizing<String>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a password: a string, or {\"hex\": its UTF-8 bytes in hex}")
+        }
+
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Zeroizing::new(v.to_owned()))
+        }
+
+        fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+            Ok(Zeroizing::new(v))
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<Self::Value, A::Error> {
+            let mut out = None;
+            while let Some(k) = m.next_key::<String>()? {
+                match k.as_str() {
+                    "hex" if out.is_none() => out = Some(m.next_value::<FromHex>()?.0),
+                    _ => return Err(de::Error::custom("a password holds only \"hex\", once")),
+                }
+            }
+            out.ok_or_else(|| de::Error::custom("a password without its \"hex\""))
+        }
+    }
+
+    /// A password read from its hex form, into a buffer of exactly its size.
+    struct FromHex(Zeroizing<String>);
+
+    impl<'de> serde::Deserialize<'de> for FromHex {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl Visitor<'_> for V {
+                type Value = FromHex;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("hex digits")
+                }
+                fn visit_str<E: de::Error>(self, v: &str) -> Result<FromHex, E> {
+                    // The errors never quote the value: it is the password.
+                    let bad = || E::custom("a password's hex isn't valid");
+                    if v.len() % 2 != 0 {
+                        return Err(bad());
+                    }
+                    let mut bytes = Zeroizing::new(Vec::with_capacity(v.len() / 2));
+                    for pair in v.as_bytes().chunks(2) {
+                        let digit = |c: u8| (c as char).to_digit(16);
+                        let (Some(hi), Some(lo)) = (digit(pair[0]), digit(pair[1])) else { return Err(bad()) };
+                        bytes.push((hi * 16 + lo) as u8);
+                    }
+                    if std::str::from_utf8(&bytes).is_err() {
+                        return Err(E::custom("a password's hex isn't UTF-8"));
+                    }
+                    let s = String::from_utf8(std::mem::take(&mut *bytes)).expect("checked");
+                    Ok(FromHex(Zeroizing::new(s)))
+                }
+            }
+            d.deserialize_str(V)
+        }
+    }
 }
 
 impl fmt::Debug for Credentials {
@@ -702,6 +812,37 @@ mod tests {
         assert_eq!(json.capacity(), json.len());
         let back = Directory::from_json(&json).unwrap();
         assert_eq!(back, d);
+    }
+
+    /// A password JSON must escape is written as hex (no escape, so serde_json never
+    /// copies it to its unwiped scratch buffer when read); others stay plain strings, and
+    /// plain strings (older files) still read (review 2026-12-20 #37).
+    #[test]
+    fn passwords_that_need_escaping_are_written_as_hex() {
+        let (mut d, _, eu, web) = sample();
+        let tricky = "Pa\"ss\\wörd\n\t";
+        d.get_mut(web).unwrap().server = Some(Credentials { user: "alice".into(), domain: String::new(), password: Zeroizing::new(tricky.into()) });
+        d.get_mut(eu).unwrap().gateway = Some(Credentials { user: "gw".into(), domain: String::new(), password: Zeroizing::new("plain-ü".into()) });
+        let json = d.to_json();
+        assert_eq!(json.capacity(), json.len());
+        let text = std::str::from_utf8(&json).unwrap();
+        assert!(text.contains(r#""password":{"hex":"50612273735c77c3b672640a09"}"#), "{text}");
+        assert!(!text.contains("Pa\\\"ss") && !text.contains(r#""hex":"Pa"#));
+        assert!(text.contains(r#""password":"plain-ü""#), "{text}");
+        let back = Directory::from_json(&json).unwrap();
+        assert_eq!(back, d);
+        assert_eq!(back.get(web).unwrap().server.as_ref().unwrap().password.capacity(), tricky.len());
+        // The plain form an older file has.
+        let old = text.replace(r#"{"hex":"50612273735c77c3b672640a09"}"#, r#""Pa\"ss\\wörd\n\t""#);
+        assert_eq!(Directory::from_json(old.as_bytes()).unwrap(), d);
+        // Damaged hex is refused, without the password in the message.
+        for bad in [r#"{"hex":"506"}"#, r#"{"hex":"zz"}"#, r#"{"hex":"ff"}"#, r#"{}"#, r#"{"hex":"50","x":1}"#] {
+            let text = text.replace(r#"{"hex":"50612273735c77c3b672640a09"}"#, bad);
+            match Directory::from_json(text.as_bytes()) {
+                Err(Error::Damaged(m)) => assert!(!m.contains("506") && !m.contains("zz"), "{m}"),
+                other => panic!("{bad}: {other:?}"),
+            }
+        }
     }
 
     #[test]
