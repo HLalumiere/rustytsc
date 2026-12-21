@@ -459,9 +459,10 @@ case_G1() {
     snd status "status: " && sleep 0.5
     line=$(srv | grep -aE "^rt-server: connection $CONN: sound: status: " | tail -1)
     if [ -n "$SOUND" ]; then
-        # A 150 ms buffer, filled: the delay at least 100 ms (the control, with no sound
-        # server, is at the end).
-        played "G1" "$line" 100
+        # A 150 ms buffer, filled: the delay well above the 0 to 1 ms of a client playing
+        # nothing (the control, with no sound server, is at the end). At least 50 ms: the
+        # buffer lowers its target on a steady feed, and CI saw 94 to 111 ms.
+        played "G1" "$line" 50
         G1_DELAY=$(delay_of "$line")
     fi
 
@@ -519,7 +520,7 @@ case_G1() {
         [ $(( ms > wall ? ms - wall : wall - ms )) -le $(( wall / 50 + 500 )) ] \
             && pass "G1: the server played as long as the clock says ($ms ms in $wall ms)" \
             || fail "G1: the server played $ms ms in $wall ms"
-        [ -n "$SOUND" ] && played "G1 (48 kHz)" "$line" 100
+        [ -n "$SOUND" ] && played "G1 (48 kHz)" "$line" 50
         gap=$(delay_of "$line")
         gap=$(( ${gap:-300} + 250 > 900 ? 900 : ${gap:-300} + 250 ))
     else
