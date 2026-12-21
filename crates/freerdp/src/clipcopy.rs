@@ -46,16 +46,22 @@ pub(crate) enum Ask {
 }
 
 /// An entry from a file descriptor's fields. `None` for a name that isn't a safe
-/// relative path (empty, `.` or `..` parts, `/` or NUL in a part, a drive or root), or
-/// holds what Windows never allows in a file name (control characters, `<>"|?*`): those
-/// would only reach the log and the notices as escapes or markup.
+/// relative path: empty, `.` or `..` parts, `/` in a part, a drive or a root, or control
+/// characters (below U+0020: NUL, line breaks, escapes), which would end a name early or
+/// break a `text/uri-list` line. Whatever else Linux allows in a file name is kept,
+/// `:<>"|?*` too (a server that isn't Windows sends them): local paths take them as they
+/// are, both uri-lists percent-encode what needs it, and where a name is shown (the log,
+/// a notice) it is escaped there.
 pub(crate) fn entry(name: &[u16], flags: u32, attributes: u32, size: (u32, u32), written: (u32, u32)) -> Option<Entry> {
     use crate::sys::FD_FLAGS::{FD_ATTRIBUTES, FD_FILESIZE, FD_WRITESTIME};
     let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
     let name = String::from_utf16(&name[..end]).ok()?;
     let parts: Vec<String> = name.split('\\').map(str::to_string).collect();
-    let bad = |p: &String| p.is_empty() || p == "." || p == ".." || p.contains(['/', ':', '<', '>', '"', '|', '?', '*']) || p.chars().any(|c| c < ' ');
-    if parts.iter().any(bad) {
+    let bad = |p: &String| p.is_empty() || p == "." || p == ".." || p.contains('/') || p.chars().any(|c| c < ' ');
+    // A drive (`C:`) would be an ordinary name here, but a list of relative names never
+    // starts with one.
+    let drive = |p: &str| matches!(p.as_bytes(), [l, b':'] if l.is_ascii_alphabetic());
+    if parts.iter().any(bad) || drive(&parts[0]) {
         return None;
     }
     let dir = flags & FD_ATTRIBUTES != 0 && attributes & crate::sys::FILE_ATTRIBUTE_DIRECTORY != 0;
@@ -303,8 +309,14 @@ mod tests {
         assert_eq!((e.dir, e.size), (false, Some((1 << 32) + 5)));
         let d = entry(&utf16("dir"), FD_ATTRIBUTES, crate::sys::FILE_ATTRIBUTE_DIRECTORY, (0, 0), (0, 0)).unwrap();
         assert!(d.dir && d.size.is_none());
-        for bad in ["", "..\\x", "a\\..\\b", "a\\\\b", "C:\\x", "a/b", ".", "\\x", "\x1b]0;x\x07", "<b>x</b>", "a\tb", "what?", "a|b"] {
+        for bad in ["", "..\\x", "a\\..\\b", "a\\\\b", "C:\\x", "C:", "a/b", ".", "\\x", "x\\", "\x1b]0;x\x07", "a\tb", "x\nfile:///etc/passwd", "x\r"] {
             assert_eq!(entry(&utf16(bad), 0, 0, (0, 0), (0, 0)), None, "{bad:?}");
+        }
+        // Review 2026-12-20 #17 (fix review): what Linux allows in a name and Windows
+        // doesn't is kept, as it is.
+        for good in ["what?.md", "notes: v2.txt", "a:b", "<b>x", "a|b", "\"q\"", "*", "dir\\x?y", "C:x", "1:", "..x", "~"] {
+            let e = entry(&utf16(good), 0, 0, (0, 0), (0, 0)).unwrap_or_else(|| panic!("{good:?}"));
+            assert_eq!(e.parts.join("\\"), good);
         }
     }
 
@@ -440,6 +452,9 @@ mod tests {
     fn uris_are_percent_encoded() {
         let list = uri_list(&[PathBuf::from("/home/u/a b%c/é.txt"), PathBuf::from("/x")]);
         assert_eq!(list, b"file:///home/u/a%20b%25c/%C3%A9.txt\r\nfile:///x\r\n");
+        // Names a server that isn't Windows gives (review 2026-12-20 #17).
+        let list = uri_list(&[PathBuf::from("/p/what?: <a>|\"*\"#!.txt")]);
+        assert_eq!(list, b"file:///p/what%3F%3A%20%3Ca%3E%7C%22%2A%22%23%21.txt\r\n");
     }
 
     #[test]

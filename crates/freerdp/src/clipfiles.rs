@@ -741,6 +741,26 @@ file:///tmp/FreeRDP.123.0x55d0/4294967296/50%25%20off%20%23%201%3F%2A%21.txt\r\n
         assert_eq!(f.uris_from_server(&packed(&[("..", DIR)]), 0, &mut |_| {}), None);
     }
 
+    /// Review 2026-12-20 #17 (fix review): names Linux allows and Windows doesn't (from a
+    /// server that isn't Windows) paste either way: the list is taken, the FUSE helper can
+    /// place it, WinPR's list of it is read back to the same names, and the copied files'
+    /// list encodes them. Paths out of the folder stay refused with them in.
+    #[test]
+    fn names_linux_allows_are_pasted() {
+        let list = packed(&[("what?.txt", 0), ("a:b", DIR), ("a:b\\<x> \"y\" | *.md", 0), ("notes: v2.txt", 0)]);
+        let listed = parse_list(&list).unwrap();
+        assert!(fuse_tree_ok(&listed));
+        let parts: Vec<_> = listed.iter().map(|l| l.entry.parts.join("/")).collect();
+        assert_eq!(parts, ["what?.txt", "a:b", "a:b/<x> \"y\" | *.md", "notes: v2.txt"]);
+        // WinPR's list of the top-level entries, as it writes it ("%%%x").
+        let winpr = "file:///b/what%3f.txt\r\nfile:///b/a:b\r\nfile:///b/notes: v2.txt\r\n\0";
+        let got = clean_fuse_list(winpr.as_bytes(), Some(b"/b"), &["what?.txt", "a:b", "notes: v2.txt"]).unwrap();
+        assert_eq!(got, b"file:///b/what%3F.txt\r\nfile:///b/a%3Ab\r\nfile:///b/notes%3A%20v2.txt\r\n");
+        for bad in ["a:b\\..\\..\\x", "what?\\.\\x", "a:b/../x", "a?\nfile:///etc/passwd", "C:\\x"] {
+            assert!(parse_list(&packed(&[("ok.txt", 0), (bad, 0)])).is_none(), "{bad:?}");
+        }
+    }
+
     /// Review 2026-12-20 #62: a local list converts for the server without the helper or
     /// its locks (folders walked), and the flags are read without them.
     #[test]
