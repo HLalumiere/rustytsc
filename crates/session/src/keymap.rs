@@ -78,6 +78,17 @@ pub fn is_pause(scancode: u32) -> bool {
     scancode == PAUSE
 }
 
+/// Whether a Pause press or release goes out as an ordinary key (Ctrl+Break): a press
+/// with Ctrl down, or the release of a press that went out so (`sent_down`), whatever
+/// Ctrl is by then. Otherwise a press is the pause sequence and a release nothing.
+pub fn pause_as_key(down: bool, ctrl: bool, sent_down: bool) -> bool {
+    if down {
+        ctrl
+    } else {
+        sent_down
+    }
+}
+
 /// True for Shift, Ctrl, Alt and the Windows keys, left or right.
 pub fn is_modifier(scancode: u32) -> bool {
     matches!(scancode, 0x2A | 0x36 | 0x1D | 0x38 | 0x11D | 0x138 | 0x15B | 0x15C)
@@ -110,6 +121,18 @@ mod tests {
         assert_eq!(scancode(122), Some(0x72)); // RDP_SCANCODE_HANGUL
         assert_eq!(scancode(193), Some(0x6E)); // RDP_SCANCODE_F23
         assert!(is_pause(scancode(119).unwrap()));
+    }
+
+    #[test]
+    fn ctrl_break_is_released_after_ctrl() {
+        // Ctrl down, Pause down: Ctrl+Break goes down.
+        assert!(pause_as_key(true, true, false));
+        // Ctrl up first, then Pause up: it still goes up.
+        assert!(pause_as_key(false, false, true));
+        // Plain Pause: the sequence on press, nothing on release, even with Ctrl down
+        // by then.
+        assert!(!pause_as_key(true, false, false));
+        assert!(!pause_as_key(false, true, false));
     }
 
     #[test]

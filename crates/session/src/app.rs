@@ -1342,7 +1342,7 @@ impl App {
             }
             return;
         };
-        if keymap::is_pause(sc) && !self.mods.ctrl {
+        if keymap::is_pause(sc) && !keymap::pause_as_key(down, self.mods.ctrl, self.pressed.contains(&sc)) {
             if down && !repeat {
                 self.send(InputEvent::Pause);
             }
