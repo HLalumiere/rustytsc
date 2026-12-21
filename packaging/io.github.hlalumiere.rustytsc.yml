@@ -93,7 +93,9 @@ modules:
       - /lib/systemd
     sources:
       - type: git
-        url: https://salsa.debian.org/rousseau/PCSC.git
+        # The GitHub mirror of salsa.debian.org/rousseau/PCSC, same commits: salsa
+        # returned 503 for hours on 2026-12-21 and failed CI.
+        url: https://github.com/LudovicRousseau/PCSC.git
         tag: 2.5.5
         commit: ef322f6dd1483e4596fc8fc994a06ade55e7fb8b
 
