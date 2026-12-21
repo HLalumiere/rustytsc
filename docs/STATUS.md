@@ -110,6 +110,7 @@ Every CI run since 0.86.11 failed in the smoke job; the checks, not rustytsc, in
 - **gfx-smoke D6:** the play's first second may reach 4 frames in flight, none held (CI draws in software); the session's queues are checked only while the window shows (hidden from a server ignoring Suppress Output, it holds 4 by design).
 - **A25 in the live cases:** credentials are saved only once the sign-in is known to work (review finding 99), and FreeRDP's Sample server has neither NLA nor a logon notice. The credential groups (A3, A25, A26, A28, A29) now run on the remote computer, A3 and A25 with the account typed by you; consent-smoke checks the same on rt-server, now with /public (A27) and --forget (A28) after its save. 52 of the 135 cases are on the test server, and live-smoke runs 34 unattended (38 before).
 - **Once each, left alone:** launcher-smoke's R15 (Default.rdp's title) and sound-smoke's G3 (a 100 ms gap).
+- **A regression in 0.86.14, found by its CI run (branch fix-monitor-windows):** #22's fix dropped a floating window's size on a scale event, and the per-monitor windows never marked themselves as full screen, so they shrank to the windowed size until the next configure: the pointer and the picture off on the other outputs (outputs-smoke C2-C4, U16; display-smoke C6). Fixed, and those and B9 pass here. The same run passed 0.86.14's newly required U10, U18, D3b, F6 and G1.
 
 ## Live cases as smoke tests (2026-12-20, merged at 0.86.11)
 Phase 1 of [SMOKE-PLAN.md](SMOKE-PLAN.md), first part: the cases that need no one now run with no one there.
