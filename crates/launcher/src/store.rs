@@ -58,23 +58,62 @@ pub fn default_rdp() -> Option<PathBuf> {
 /// Write `data` to `path` through a new file renamed over it, mode 0600, making the
 /// folder (0700) if needed.
 pub fn write_private(path: &Path, data: &[u8]) -> Result<(), String> {
-    use std::io::Write;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use std::os::unix::fs::DirBuilderExt;
     let dir = path.parent().ok_or("no folder")?;
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let name = path.file_name().ok_or("no file name")?.to_string_lossy();
+    replace(path, data, 0o600, false).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Write `data` over the user's document at `path` through a new file renamed over it,
+/// so a full disk or a crash leaves the old file whole. The new file takes the old one's
+/// permissions. Where a rename would change more than the bytes, the file is written in
+/// place as before: a symlink (the rename would replace the link, not its target), a
+/// file with other hard links (they would keep the old bytes), one the user doesn't own
+/// (the new one would be theirs), and a folder where no new file can be made.
+pub fn write_document(path: &Path, data: &[u8]) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let in_place = || std::fs::write(path, data).map_err(|e| format!("{}: {e}", path.display()));
+    let old = std::fs::symlink_metadata(path).ok();
+    // SAFETY: geteuid only reads the process's user id.
+    let uid = unsafe { libc::geteuid() };
+    if let Some(m) = &old {
+        if !m.is_file() || m.nlink() > 1 || m.uid() != uid {
+            return in_place();
+        }
+    }
+    let mode = old.as_ref().map(|m| m.mode() & 0o7777);
+    match replace(path, data, mode.unwrap_or(0o666), mode.is_some()) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => in_place(),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// Write `data` to a new file beside `path`, created with `mode` (less the umask, unless
+/// `exact`), synced, and renamed over `path`.
+fn replace(path: &Path, data: &[u8], mode: u32, exact: bool) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    let name = path.file_name().ok_or_else(|| std::io::Error::other("no file name"))?.to_string_lossy();
     let tmp = dir.join(format!(".{name}.new{}", std::process::id()));
-    let res = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)
-        .and_then(|mut f| f.write_all(data).and_then(|_| f.sync_all()))
-        .and_then(|_| std::fs::rename(&tmp, path));
-    res.map_err(|e| {
+    let f = std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp)?;
+    let res = (|| {
+        let mut f = f;
+        if exact {
+            f.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        }
+        f.write_all(data)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if res.is_err() {
         let _ = std::fs::remove_file(&tmp);
-        format!("{}: {e}", path.display())
-    })
+    }
+    res
 }
 
 /// The recent computers, newest first, with the user name last used for each.
@@ -216,7 +255,7 @@ pub fn save_rdp(path: &Path, data: &[u8]) -> Result<(), String> {
     if inside {
         write_private(path, data)?;
     } else {
-        std::fs::write(path, data).map_err(|e| format!("{}: {e}", path.display()))?;
+        write_document(path, data)?;
     }
     let p = std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut s = SavedFiles::load();
@@ -299,6 +338,38 @@ mod tests {
         write_private(&f, b"two").unwrap();
         assert_eq!(std::fs::read(&f).unwrap(), b"two");
         assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn documents_are_replaced_whole_keeping_their_mode_and_links() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("rustytsc-document-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("office.rdp");
+        write_document(&f, b"one").unwrap();
+        assert_eq!(std::fs::read(&f).unwrap(), b"one");
+        // The old file's mode is kept, and the write is a new file renamed over it.
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let held = std::fs::File::open(&f).unwrap();
+        write_document(&f, b"two").unwrap();
+        assert_eq!(std::fs::read(&f).unwrap(), b"two");
+        assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o7777, 0o640);
+        let mut old = String::new();
+        std::io::Read::read_to_string(&mut &held, &mut old).unwrap();
+        assert_eq!(old, "one", "the old file was replaced, not truncated");
+        // A symlink is written through, and stays a link.
+        let link = dir.join("link.rdp");
+        std::os::unix::fs::symlink(&f, &link).unwrap();
+        write_document(&link, b"three").unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read(&f).unwrap(), b"three");
+        // A hard link keeps sharing the bytes.
+        let hard = dir.join("hard.rdp");
+        std::fs::hard_link(&f, &hard).unwrap();
+        write_document(&f, b"four").unwrap();
+        assert_eq!(std::fs::read(&hard).unwrap(), b"four");
+        assert!(std::fs::read_dir(&dir).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().contains(".new")), "no temporary file left");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
