@@ -1546,12 +1546,12 @@ expect = [
     { see = "mstsc's five pages come first; Display shows 1600 × 900.", do = ["Show Options."] },
     { see = "Save As writes the file.", do = ["☰ › Save As /tmp/rustytsc-u1.rdp."] },
     "The dialog goes on Connect and stays hidden.",
+    { see = "It asks about the file's clipboard: the file came from elsewhere, and Save As doesn't make it rustytsc's own.", do = ["Consent: Connect."] },
     { see = "The certificate and credentials dialogs name the computer.", do = ["Certificate: tick \"Don't ask me again\"; Yes.", "Credentials: any user name and password, Remember me off; OK."] },
-    "It connects, with no consent question.",
+    "It connects.",
     { see = "The saved file kept the unknown line.", do = ["$ iconv -f UTF-16 -t UTF-8 /tmp/rustytsc-u1.rdp | grep future"] },
 ]
-require_log = ["asks about a certificate", "asks for credentials (an account)", "session 1: connected", "signed in to the remote computer"]
-forbid_log = ["Requests access to:"]
+require_log = ["asks before connecting an untrusted file", "Requests access to: Clipboard", "asks about a certificate", "asks for credentials (an account)", "session 1: connected", "signed in to the remote computer"]
 
 # In part unattended: Clipboard on, "Don't ask me again", Connect, and the answer
 # remembered: scripts/launcher-smoke.sh.
