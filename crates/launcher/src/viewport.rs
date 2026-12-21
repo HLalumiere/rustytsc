@@ -534,8 +534,9 @@ impl Viewport {
 
     fn closed(&self) -> bool {
         if !self.inner.closed.replace(true) {
-            // Pastes waiting for it get nothing.
+            // Pastes waiting for it get nothing, and its remote copy leaves the clipboard.
             self.inner.clip_waits.borrow_mut().clear();
+            crate::clipboard::session_closed(self);
             // Its tab or window goes next: not with the remote cursor (often hidden as
             // the session ends) left on the pointer.
             self.reset_cursor();
