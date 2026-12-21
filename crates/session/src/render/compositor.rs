@@ -48,6 +48,8 @@ struct Mapping {
 /// One cache slot's contents.
 struct Slot {
     tex: glow::Texture,
+    /// The texture's size: a store of the same size reuses it.
+    size: (u32, u32),
 }
 
 /// Full-viewport quad for the YUV pass.
@@ -317,7 +319,7 @@ impl Compositor {
     unsafe fn blit(&self, gl: &glow::Context, src: glow::Texture, r: Rect, dst: glow::Texture, x: i32, y: i32) {
         self.bind_read(gl, src);
         self.bind_draw(gl, dst);
-        gl.blit_framebuffer(r.x, r.y, r.x + r.width, r.y + r.height, x, y, x + r.width, y + r.height, glow::COLOR_BUFFER_BIT, glow::NEAREST);
+        blit_bound(gl, r, x, y);
     }
 }
 
@@ -565,13 +567,16 @@ impl Gpu {
                         } else {
                             (stex, r)
                         };
+                        // Attached once for all the points.
+                        c.bind_read(gl, from);
+                        c.bind_draw(gl, dtex);
                         let mut done = Vec::new();
                         for &(x, y) in to {
                             let d = clip_rect(Rect { x, y, width: r.width, height: r.height }, dsize.0, dsize.1);
                             if d.width != r.width || d.height != r.height {
                                 continue;
                             }
-                            c.blit(gl, from, at, dtex, x, y);
+                            blit_bound(gl, at, x, y);
                             done.push(d);
                         }
                         if let Some(d) = c.surfaces.get_mut(dst) {
@@ -585,23 +590,33 @@ impl Gpu {
                             continue;
                         }
                         let stex = s.tex;
-                        let tex = texture(gl, r.width as u32, r.height as u32)?;
+                        let size = (r.width as u32, r.height as u32);
+                        // A slot stored again at the same size keeps its texture.
+                        let tex = match c.cache.get(slot) {
+                            Some(e) if e.size == size => e.tex,
+                            _ => {
+                                let tex = texture(gl, size.0, size.1)?;
+                                if let Some(old) = c.cache.insert(*slot, Slot { tex, size }) {
+                                    gl.delete_texture(old.tex);
+                                }
+                                tex
+                            }
+                        };
                         c.blit(gl, stex, r, tex, 0, 0);
-                        if let Some(old) = c.cache.insert(*slot, Slot { tex }) {
-                            gl.delete_texture(old.tex);
-                        }
                     }
                     GfxOp::FromCache { slot, id, width, height, to } => {
                         let (Some(e), Some(s)) = (c.cache.get(slot), c.surfaces.get(id)) else { continue };
                         let (etex, stex, size) = (e.tex, s.tex, s.size);
                         let src = Rect { x: 0, y: 0, width: *width as i32, height: *height as i32 };
+                        c.bind_read(gl, etex);
+                        c.bind_draw(gl, stex);
                         let mut done = Vec::new();
                         for &(x, y) in to {
                             let d = clip_rect(Rect { x, y, width: src.width, height: src.height }, size.0, size.1);
                             if d.width != src.width || d.height != src.height {
                                 continue;
                             }
-                            c.blit(gl, etex, src, stex, x, y);
+                            blit_bound(gl, src, x, y);
                             done.push(d);
                         }
                         if let Some(s) = c.surfaces.get_mut(id) {
@@ -640,9 +655,17 @@ impl Gpu {
                     blits.push((s.tex, r, d, m.target != (m.width, m.height)));
                 }
             }
-            for (tex, r, d, scaled) in blits {
-                c.bind_read(gl, tex);
+            // The desktop attached once; each surface's texture once for its rectangles
+            // (they come grouped by surface).
+            if !blits.is_empty() {
                 c.bind_draw(gl, self.texture);
+            }
+            let mut reading = None;
+            for (tex, r, d, scaled) in blits {
+                if reading != Some(tex) {
+                    c.bind_read(gl, tex);
+                    reading = Some(tex);
+                }
                 let filter = if scaled { glow::LINEAR } else { glow::NEAREST };
                 gl.blit_framebuffer(r.x, r.y, r.x + r.width, r.y + r.height, d.x, d.y, d.x + d.width, d.y + d.height, glow::COLOR_BUFFER_BIT, filter);
                 let d = clip_rect(d, dw, dh);
@@ -657,6 +680,12 @@ impl Gpu {
         }
         Ok(desktop_damage)
     }
+}
+
+/// Copy `r` of the read framebuffer's texture to (`x`, `y`) of the draw framebuffer's,
+/// 1:1, both already attached.
+unsafe fn blit_bound(gl: &glow::Context, r: Rect, x: i32, y: i32) {
+    gl.blit_framebuffer(r.x, r.y, r.x + r.width, r.y + r.height, x, y, x + r.width, y + r.height, glow::COLOR_BUFFER_BIT, glow::NEAREST);
 }
 
 #[cfg(test)]
