@@ -15,14 +15,23 @@ WIKI=${1:?usage: wiki-options.sh WIKI_DIR}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 bash scripts/cargo.sh run -q -p rdpfile --example options-pages -- tables "$tmp" > /dev/null
-cp "$tmp/Unsupported-Options.md" "$WIKI/"
+# Every page is checked before any is written: one opening and one closing marker, in
+# that order (without the closing one, everything below the table would be dropped).
 for table in "$tmp"/*.table.md; do
     page="$WIKI/$(basename "$table" .table.md).md"
     if [ ! -f "$page" ]; then
         echo "no page for $(basename "$table"): $page" >&2
         exit 1
     fi
-    grep -q '^<!-- generated -->$' "$page" || { echo "no <!-- generated --> marker in $page" >&2; exit 1; }
+    awk '/^<!-- generated -->$/ { o++; if (c) bad = 1 } /^<!-- \/generated -->$/ { c++; if (!o) bad = 1 }
+         END { exit !(o == 1 && c == 1 && !bad) }' "$page" || {
+        echo "$page needs one <!-- generated --> line and one <!-- /generated --> line after it" >&2
+        exit 1
+    }
+done
+cp "$tmp/Unsupported-Options.md" "$WIKI/"
+for table in "$tmp"/*.table.md; do
+    page="$WIKI/$(basename "$table" .table.md).md"
     awk -v table="$table" '
         /^<!-- generated -->$/ { print; while ((getline line < table) > 0) print line; skip = 1; next }
         /^<!-- \/generated -->$/ { skip = 0 }
