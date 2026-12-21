@@ -1599,10 +1599,11 @@ fn text_differs(shown: &str, stored: &str) -> bool {
 /// (`base`): the settings that differ, and its account. A setting its groups give but the
 /// entry took away (back to the catalog's default) is kept as that default. The account
 /// is its own when it names someone else than the inherited one, has a password typed or
-/// kept, or the entry had one of its own that still names the same user (unless `forget`);
+/// kept, or the entry had one of its own that still names the same user or no user;
 /// a saved password stays unless `forget` or a new one is typed. The last rule keeps the
 /// empty account Import gives a file from someone else, which stops it inheriting a
-/// group's saved one, when nothing above has an account yet.
+/// group's saved one (when nothing above has an account yet, after Forget, or with the
+/// user name cleared). Naming the inherited user (when there is one) inherits again.
 pub fn entry_changes(file: &RdpFile, base: &RdpFile, own: Option<&directory::Credentials>, typed: &str, forget: bool) -> EntryChanges {
     use directory::import::from_rdp;
     let (mine, account) = from_rdp(file);
@@ -1621,8 +1622,11 @@ pub fn entry_changes(file: &RdpFile, base: &RdpFile, own: Option<&directory::Cre
     }
     let who = |c: Option<&directory::Credentials>| c.map(|c| (c.user.clone(), c.domain.clone())).unwrap_or_default();
     let (user, domain) = who(account.as_ref());
-    let still_own = own.filter(|c| !forget && (c.user.as_str(), c.domain.as_str()) == (user.as_str(), domain.as_str()));
-    let kept = still_own.map(|c| c.password.clone()).unwrap_or_default();
+    let same = |c: &&directory::Credentials| (c.user.as_str(), c.domain.as_str()) == (user.as_str(), domain.as_str());
+    // Forget takes only the password: the account stays the entry's own, so it is asked
+    // for. A user name cleared leaves an empty account of its own too.
+    let still_own = own.filter(|c| same(c) || (user.is_empty() && domain.is_empty()));
+    let kept = own.filter(|c| !forget && same(c)).map(|c| c.password.clone()).unwrap_or_default();
     let password = if typed.is_empty() { kept } else { zeroize::Zeroizing::new(typed.to_string()) };
     let account = if still_own.is_some() || (user.clone(), domain.clone()) != who(base_account.as_ref()) || !password.is_empty() { Some(directory::Credentials { user, domain, password }) } else { None };
     (out, account)
@@ -1746,10 +1750,12 @@ mod entry_tests {
         let alice = rdp("username:s:alice\r\n");
         let c = entry_changes(&alice, &base, None, "pw", false).1.unwrap();
         assert_eq!((c.user.as_str(), c.password.as_str()), ("alice", "pw"));
-        // A saved password stays, unless forgotten.
+        // A saved password stays, unless forgotten: then it is asked for, not inherited
+        // (review 2026-12-20 #41, fix review 2).
         let saved = directory::Credentials { user: "alice".into(), domain: String::new(), password: zeroize::Zeroizing::new("old".into()) };
         assert_eq!(entry_changes(&alice, &base, Some(&saved), "", false).1.map(|c| c.password.to_string()), Some("old".into()));
-        assert!(entry_changes(&alice, &base, Some(&saved), "", true).1.is_none());
+        let forgot = entry_changes(&alice, &base, Some(&saved), "", true).1.unwrap();
+        assert_eq!((forgot.user.as_str(), forgot.password.as_str()), ("alice", ""));
         // Another user: the old password doesn't follow.
         assert_eq!(entry_changes(&bob, &base, Some(&saved), "", false).1.map(|c| c.password.to_string()), Some(String::new()));
     }
@@ -1773,6 +1779,15 @@ mod entry_tests {
         assert!(entry_changes(&file, &none, None, "", false).1.is_none());
         let carol = directory::Credentials { user: "carol".into(), ..Default::default() };
         assert!(entry_changes(&bob, &base, Some(&carol), "", false).1.is_none());
+        // Fix review 2: Forget kept no account when the user was the group's, so the
+        // entry signed in with the group's saved password.
+        let typed = directory::Credentials { user: "bob".into(), password: zeroize::Zeroizing::new("typed".into()), ..Default::default() };
+        assert_eq!(entry_changes(&bob, &base, Some(&typed), "", true).1, Some(own.clone()));
+        // Nor when the user name is cleared with nothing above to inherit: a group's
+        // account, given later, would then be used.
+        let carol_pw = directory::Credentials { user: "carol".into(), password: zeroize::Zeroizing::new("pw".into()), ..Default::default() };
+        assert_eq!(entry_changes(&file, &none, Some(&carol_pw), "", false).1, Some(marker.clone()));
+        assert_eq!(entry_changes(&file, &none, Some(&carol_pw), "", true).1, Some(marker));
     }
 }
 
