@@ -9,8 +9,11 @@ use zeroize::Zeroizing;
 
 use crate::Error;
 
-/// The plaintext's format version (the JSON's `version`).
-pub const VERSION: u32 = 1;
+/// The newest plaintext format version (the JSON's `version`) read and written. 2 may
+/// hold passwords written as hex (see `password`), which a reader of 1 can't read: it
+/// says the file is from a newer rustytsc instead of calling it damaged. A directory
+/// without such a password is written as 1, which every release reads.
+pub const VERSION: u32 = 2;
 
 /// A node's id: 16 random bytes, written as a UUID (version 4).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -133,7 +136,7 @@ mod password {
     use serde::{Deserializer, Serialize, Serializer};
     use zeroize::Zeroizing;
 
-    fn needs_escape(s: &str) -> bool {
+    pub(super) fn needs_escape(s: &str) -> bool {
         s.bytes().any(|b| b == b'"' || b == b'\\' || b < 0x20)
     }
 
@@ -298,7 +301,7 @@ impl Node {
 }
 
 /// The whole tree. The root is a group whose settings are the directory's defaults.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Directory {
     pub version: u32,
     pub root: NodeId,
@@ -319,6 +322,21 @@ impl PartialEq for Directory {
 }
 
 impl Eq for Directory {}
+
+/// Written with the oldest format version that holds it (see [`VERSION`]), whatever
+/// `version` says: a file only an older release can read stays readable to it.
+impl Serialize for Directory {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Written<'a> {
+            version: u32,
+            root: NodeId,
+            nodes: &'a [Node],
+        }
+        let hex = self.nodes.iter().flat_map(|n| [&n.server, &n.gateway]).flatten().any(|c| password::needs_escape(&c.password));
+        Written { version: if hex { 2 } else { 1 }, root: self.root, nodes: &self.nodes }.serialize(s)
+    }
+}
 
 impl fmt::Debug for Directory {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -642,7 +660,8 @@ impl Directory {
         let unreadable = |e: serde_json::Error| Error::Damaged(format!("the contents aren't readable: {e}"));
         let v: Version = serde_json::from_slice(bytes).map_err(unreadable)?;
         match v.version.ok_or_else(|| Error::Damaged("the contents have no version".into()))? {
-            1 => {}
+            // 2 only adds the hex form of a password, which is read from either.
+            1 | 2 => {}
             // Later formats are migrated here, one step at a time.
             n => return Err(Error::UnsupportedVersion(n.min(u16::MAX as u64) as u16)),
         }
@@ -843,6 +862,25 @@ mod tests {
                 other => panic!("{bad}: {other:?}"),
             }
         }
+    }
+
+    /// A directory with a hex password is written as format 2, which an older release
+    /// (it reads 1 only, and checks the version first) calls newer, not damaged; one
+    /// without stays 1, readable by every release (review 2026-12-20 #37, fix review).
+    #[test]
+    fn hex_passwords_are_a_newer_format() {
+        let (mut d, _, eu, web) = sample();
+        d.get_mut(eu).unwrap().gateway = Some(Credentials { user: "gw".into(), domain: String::new(), password: Zeroizing::new("plain".into()) });
+        assert!(d.to_json().starts_with(br#"{"version":1,"#));
+        d.get_mut(web).unwrap().server = Some(Credentials { user: "alice".into(), domain: String::new(), password: Zeroizing::new("a\\b".into()) });
+        let json = d.to_json();
+        assert!(json.starts_with(br#"{"version":2,"#));
+        assert_eq!(Directory::from_json(&json).unwrap(), d);
+        // The password changed back: version 1 again.
+        d.get_mut(web).unwrap().server = None;
+        let json = d.to_json();
+        assert!(json.starts_with(br#"{"version":1,"#));
+        assert_eq!(Directory::from_json(&json).unwrap(), d);
     }
 
     #[test]
