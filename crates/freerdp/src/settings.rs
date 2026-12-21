@@ -246,19 +246,19 @@ impl SettingsRef {
     /// `trust` decides what an untrusted file may redirect (see [`rdpfile::trust`]).
     pub fn apply_rdp_file(&mut self, file: &rdpfile::RdpFile, trust: FileTrust<'_>) -> Result<(), Error> {
         let restricted;
-        let file = match trust {
-            FileTrust::Trusted => file,
+        let (file, drives) = match trust {
+            FileTrust::Trusted => (file, drives_for_linux(file)),
             FileTrust::Untrusted { allow } => {
                 restricted = rdpfile::trust::restrict(file, allow);
-                &restricted
+                (&restricted, drives_for_untrusted(&restricted))
             }
         };
         // Drives as Linux understands them (FreeRDP would share `/` for `*`).
         let mapped;
-        let file = match drives_for_linux(file) {
-            Some((f, note)) => {
-                eprintln!("{note}");
-                mapped = f;
+        let file = match drives {
+            Some(d) => {
+                eprintln!("{}", d.note());
+                mapped = d.file;
                 &mapped
             }
             None => file,
@@ -477,18 +477,69 @@ impl SettingsRef {
 /// * FreeRDP's `name(path)` / `path(name)`: kept as `name(path)` if the path exists and
 ///   the name is a plain name (see [`named_folder`]).
 ///
-/// Returns the rewritten file and a line saying what is shared and what was skipped.
-pub fn drives_for_linux(file: &rdpfile::RdpFile) -> Option<(rdpfile::RdpFile, String)> {
-    drives_mapped(file, |p| std::path::Path::new(p).exists())
+/// Returns the rewritten file, with what is shared and what was skipped.
+pub fn drives_for_linux(file: &rdpfile::RdpFile) -> Option<Drives> {
+    drives_mapped(file, false, |p| std::path::Path::new(p).exists().then(|| p.to_string()))
 }
 
-fn drives_mapped(file: &rdpfile::RdpFile, exists: impl Fn(&str) -> bool) -> Option<(rdpfile::RdpFile, String)> {
+/// [`drives_for_linux`] for a file the user didn't write: each folder by its real path
+/// (links and `..` resolved), and never `/`, the whole file system, which `*` doesn't
+/// give either. The consent prompt and the remembered answer name these folders.
+pub fn drives_for_untrusted(file: &rdpfile::RdpFile) -> Option<Drives> {
+    drives_mapped(file, true, |p| std::fs::canonicalize(p).ok().and_then(|c| c.to_str().map(str::to_string)))
+}
+
+/// The drives a file shares on Linux ([`drives_for_linux`]).
+#[derive(Debug, Clone)]
+pub struct Drives {
+    /// The file with `drivestoredirect` rewritten (`shared`) and `redirectdrives` off.
+    pub file: rdpfile::RdpFile,
+    /// What is shared, as FreeRDP gets it: `%` (the home folder), `DynamicDrives`
+    /// (removable media), a folder, or `name(folder)`.
+    pub shared: Vec<String>,
+    /// What was left out, each with the reason.
+    pub skipped: Vec<String>,
+}
+
+impl Drives {
+    /// One line saying what is shared and what was skipped.
+    pub fn note(&self) -> String {
+        let shared: Vec<&str> = self
+            .shared
+            .iter()
+            .map(|k| match k.as_str() {
+                "%" => "your home folder",
+                "DynamicDrives" => "removable media",
+                other => other,
+            })
+            .collect();
+        let mut note = if shared.is_empty() { "drives: none shared".to_string() } else { format!("drives: sharing {}", shared.join(", ")) };
+        if !self.skipped.is_empty() {
+            note.push_str(&format!("; skipped {}", self.skipped.join(", ")));
+        }
+        note
+    }
+}
+
+/// `resolve` gives a path's real form, `None` when it doesn't exist. `strict` (a file the
+/// user didn't write) shares folders by their real path and never `/`.
+fn drives_mapped(file: &rdpfile::RdpFile, strict: bool, resolve: impl Fn(&str) -> Option<String>) -> Option<Drives> {
     let list = file.get_str("drivestoredirect").unwrap_or("").trim();
     let all = file.get_int("redirectdrives").is_some_and(|v| v != 0);
     if list.is_empty() && !all {
         return None;
     }
     let source = if list.is_empty() { "*" } else { list };
+    // The folder FreeRDP gets for an absolute path, or why it gets none.
+    let folder = |p: &str| -> Result<String, &'static str> {
+        let real = resolve(p).ok_or("no such folder")?;
+        match strict {
+            false => Ok(p.to_string()),
+            true if real == "/" => Err("the whole file system"),
+            true => Ok(real),
+        }
+    };
+    let exists = |p: &str| resolve(p).is_some();
     let mut keep: Vec<String> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
     let mut add = |v: &str| {
@@ -509,11 +560,14 @@ fn drives_mapped(file: &rdpfile::RdpFile, exists: impl Fn(&str) -> bool) -> Opti
             "%" => add(item),
             _ if item.eq_ignore_ascii_case("DynamicDrives") => add("DynamicDrives"),
             _ if windows_drive => skipped.push(format!("{item} (a Windows drive)")),
-            _ if item.contains('(') => match named_folder(item, &exists) {
+            _ if item.contains('(') => match named_folder(item, &exists, &folder) {
                 Ok(canonical) => add(&canonical),
                 Err(why) => skipped.push(format!("{item} ({why})")),
             },
-            _ if item.starts_with('/') && exists(item) => add(item),
+            _ if item.starts_with('/') => match folder(item) {
+                Ok(f) => add(&f),
+                Err(why) => skipped.push(format!("{item} ({why})")),
+            },
             _ => skipped.push(format!("{item} (no such folder)")),
         }
     }
@@ -521,34 +575,23 @@ fn drives_mapped(file: &rdpfile::RdpFile, exists: impl Fn(&str) -> bool) -> Opti
     out.set_str("drivestoredirect", keep.join(";"));
     // FreeRDP's own meaning of redirectdrives:i:1 is "share /".
     out.set_int("redirectdrives", 0);
-    let shared: Vec<&str> = keep
-        .iter()
-        .map(|k| match k.as_str() {
-            "%" => "your home folder",
-            "DynamicDrives" => "removable media",
-            other => other,
-        })
-        .collect();
-    let mut note = if shared.is_empty() { "drives: none shared".to_string() } else { format!("drives: sharing {}", shared.join(", ")) };
-    if !skipped.is_empty() {
-        note.push_str(&format!("; skipped {}", skipped.join(", ")));
-    }
-    Some((out, note))
+    Some(Drives { file: out, shared: keep, skipped })
 }
 
-/// FreeRDP's `name(path)` or `path(name)` item, written back as `name(path)`. FreeRDP
-/// shares both sides when both pass for drives (`*`, `%`, `DynamicDrives`, or a path that
-/// exists, relative to here or not), so the name must be none of those: `*(/data)` would
-/// share `/` as well.
-fn named_folder(item: &str, exists: impl Fn(&str) -> bool) -> Result<String, &'static str> {
+/// FreeRDP's `name(path)` or `path(name)` item, written back as `name(path)` with the
+/// path as `folder` gives it. FreeRDP shares both sides when both pass for drives (`*`,
+/// `%`, `DynamicDrives`, or a path that exists, relative to here or not), so the name
+/// must be none of those: `*(/data)` would share `/` as well.
+fn named_folder(item: &str, exists: impl Fn(&str) -> bool, folder: impl Fn(&str) -> Result<String, &'static str>) -> Result<String, &'static str> {
     let (a, b) = item.split_once('(').and_then(|(a, b)| Some((a, b.strip_suffix(')')?))).ok_or("not name(folder)")?;
     if a.contains(['(', ')']) || b.contains(['(', ')']) {
         return Err("not name(folder)");
     }
     let (name, path) = if a.starts_with('/') { (b, a) } else { (a, b) };
-    if !path.starts_with('/') || !exists(path) {
+    if !path.starts_with('/') {
         return Err("no such folder");
     }
+    let path = folder(path)?;
     // FreeRDP drops a name that starts with `*` or `%` without a word.
     let plain = !name.trim().is_empty() && !name.contains('/') && !name.starts_with(['*', '%']) && !name.eq_ignore_ascii_case("DynamicDrives") && !exists(name);
     if !plain {
@@ -598,14 +641,15 @@ mod tests {
         let f = |s: &str| rdpfile::RdpFile::parse_str(s);
         // `Documents` stands for a folder of that name where the session starts.
         let exists = |p: &str| p == "/data" || p == "/home/me/work" || p == "Documents";
+        let resolve = |p: &str| exists(p).then(|| p.to_string());
         let map = |s: &str| {
-            drives_mapped(&f(s), exists).map(|(file, note)| (file.get_str("drivestoredirect").unwrap_or("").to_string(), note))
+            drives_mapped(&f(s), false, resolve).map(|d| (d.file.get_str("drivestoredirect").unwrap_or("").to_string(), d.note()))
         };
         assert_eq!(map("full address:s:h\n"), None);
         let all = map("drivestoredirect:s:*\n").unwrap();
         assert_eq!(all, ("%;DynamicDrives".into(), "drives: sharing your home folder, removable media".into()));
         // redirectdrives alone means all drives too, and is turned off for FreeRDP.
-        let (file, _) = drives_mapped(&f("redirectdrives:i:1\n"), exists).unwrap();
+        let file = drives_mapped(&f("redirectdrives:i:1\n"), false, resolve).unwrap().file;
         assert_eq!((file.get_str("drivestoredirect"), file.get_int("redirectdrives")), (Some("%;DynamicDrives"), Some(0)));
         let (list, note) = map("drivestoredirect:s:C:\\;D:;DynamicDrives;/data;/nope;work(/home/me/work);x(/gone)\n").unwrap();
         assert_eq!(list, "DynamicDrives;/data;work(/home/me/work)");
@@ -633,6 +677,34 @@ DynamicDrives(/data) (not a plain name), Documents(/data) (not a plain name), a/
             "drives: sharing work(/data), removable media; skipped (/data) (not a plain name), w(/data)x (not name(folder)), \
 w(/da(ta)) (not name(folder))"
         );
+        // A file the user wrote may share `/` itself; review 2026-12-20 #69.
+        let exists = |p: &str| p == "/" || p == "/data";
+        let resolve = |p: &str| exists(p).then(|| p.to_string());
+        assert_eq!(drives_mapped(&f("drivestoredirect:s:/;x(/)\n"), false, resolve).unwrap().shared, ["/", "x(/)"]);
+    }
+
+    /// Review 2026-12-20 #69: a file the user didn't write shares folders by their real
+    /// path, and never `/`, however it is written.
+    #[test]
+    fn an_untrusted_file_never_shares_the_root() {
+        let f = |s: &str| rdpfile::RdpFile::parse_str(s);
+        // The real paths: `..` and a link resolved.
+        let resolve = |p: &str| match p {
+            "/" | "/data/.." | "/link-to-root" => Some("/".to_string()),
+            "/data" | "/data/" | "/link-to-data" => Some("/data".to_string()),
+            _ => None,
+        };
+        let d = drives_mapped(&f("drivestoredirect:s:/;x(/);/(x);/data/..;/link-to-root;/link-to-data;w(/data/);*\n"), true, resolve).unwrap();
+        assert_eq!(d.shared, ["/data", "w(/data)", "%", "DynamicDrives"]);
+        assert_eq!(
+            d.note(),
+            "drives: sharing /data, w(/data), your home folder, removable media; skipped / (the whole file system), \
+x(/) (the whole file system), /(x) (the whole file system), /data/.. (the whole file system), /link-to-root (the whole file system)"
+        );
+        assert_eq!(d.file.get_str("drivestoredirect"), Some("/data;w(/data);%;DynamicDrives"));
+        // What the mapping gives maps to itself, as the session applies it again.
+        let again = drives_mapped(&d.file, true, |p| resolve(p).or_else(|| (p == "Documents").then(|| p.to_string()))).unwrap();
+        assert_eq!(again.shared, d.shared);
     }
 
     /// Every setting the catalog applies by FreeRDP name exists, has a type its `.rdp`

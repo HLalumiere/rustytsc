@@ -117,6 +117,49 @@ impl Redirection {
         }
     }
 
+    /// What `file` asks this redirection to share, item by item, for the redirections
+    /// that share a list (drives, Plug and Play devices, USB devices, cameras); `None` for
+    /// the others and when it isn't requested. `*` stands for everything. Drives as
+    /// rustytsc shares them (`*` and `redirectdrives:i:1` are `%` and `DynamicDrives`, the
+    /// home folder and removable media); the session replaces them with the folders that
+    /// exist here. The other lists are lower case, as their IDs are compared.
+    pub fn scope(self, file: &RdpFile) -> Option<Vec<String>> {
+        let items = |k: &str| -> Vec<String> {
+            file.get_str(k).unwrap_or("").split(';').map(str::trim).filter(|x| !x.is_empty()).map(str::to_string).collect()
+        };
+        if !self.requested_by(file) {
+            return None;
+        }
+        let mut out = match self {
+            Self::Drives => {
+                let mut d = items("drivestoredirect");
+                if d.is_empty() {
+                    d.push("*".into());
+                }
+                let mut out: Vec<String> = Vec::new();
+                for item in d {
+                    let expanded: Vec<String> = match item.as_str() {
+                        "*" => vec!["%".into(), "DynamicDrives".into()],
+                        x if x.eq_ignore_ascii_case("DynamicDrives") => vec!["DynamicDrives".into()],
+                        _ => vec![item],
+                    };
+                    out.extend(expanded);
+                }
+                out
+            }
+            Self::PlugAndPlay => items("devicestoredirect"),
+            Self::Usb => items("usbdevicestoredirect"),
+            Self::Cameras => items("camerastoredirect"),
+            _ => return None,
+        };
+        if self != Self::Drives {
+            out.iter_mut().for_each(|x| *x = x.to_lowercase());
+        }
+        let mut seen = std::collections::HashSet::new();
+        out.retain(|x| seen.insert(x.clone()));
+        Some(out)
+    }
+
     /// Rewrite `file` so this redirection is off.
     fn disable(self, file: &mut RdpFile) {
         match self {
@@ -157,6 +200,45 @@ pub struct Assessment {
     /// `authentication level:i:0`: connect without checking the server certificate.
     pub disables_certificate_check: bool,
     pub redirections: Vec<Redirection>,
+    /// What each requested list redirection shares ([`Redirection::scope`]), shown with
+    /// it and kept with a remembered answer.
+    pub scopes: Vec<(Redirection, Vec<String>)>,
+}
+
+impl Assessment {
+    /// What `r` shares, when it shares a list.
+    pub fn scope(&self, r: Redirection) -> Option<&[String]> {
+        self.scopes.iter().find(|(s, _)| *s == r).map(|(_, v)| v.as_slice())
+    }
+
+    /// Replace what `r` shares (the session gives the folders that exist here).
+    pub fn set_scope(&mut self, r: Redirection, items: Vec<String>) {
+        match self.scopes.iter_mut().find(|(s, _)| *s == r) {
+            Some((_, v)) => *v = items,
+            None => self.scopes.push((r, items)),
+        }
+    }
+}
+
+/// A scope in words, for prompts: "all", or the items, with the home folder, removable
+/// media and devices plugged in later named.
+pub fn describe_scope(items: &[String]) -> String {
+    if items.iter().any(|i| i == "*") {
+        return "all".into();
+    }
+    if items.is_empty() {
+        return "nothing that can be shared here".into();
+    }
+    items
+        .iter()
+        .map(|i| match i.as_str() {
+            "%" => "home folder".to_string(),
+            x if x.eq_ignore_ascii_case("DynamicDrives") => "removable media".to_string(),
+            x if x.eq_ignore_ascii_case("DynamicDevices") => "devices plugged in later".to_string(),
+            x => x.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Summarize what `file` would do. Never fails. Absent keys count with mstsc defaults,
@@ -172,6 +254,7 @@ pub fn assess(file: &RdpFile) -> Assessment {
         signature: crate::sign::check(file),
         disables_certificate_check: c.security.authentication_level == 0,
         redirections: Redirection::ALL.into_iter().filter(|r| r.requested_by(file)).collect(),
+        scopes: Redirection::ALL.into_iter().filter_map(|r| Some((r, r.scope(file)?))).collect(),
     }
 }
 
@@ -262,7 +345,14 @@ impl std::fmt::Display for Assessment {
         if self.disables_certificate_check {
             writeln!(f, "WARNING: the file disables server certificate checks")?;
         }
-        let r: Vec<_> = self.redirections.iter().map(|r| r.label()).collect();
+        let r: Vec<String> = self
+            .redirections
+            .iter()
+            .map(|r| match self.scope(*r) {
+                Some(items) => format!("{} ({})", r.label(), describe_scope(items)),
+                None => r.label().to_string(),
+            })
+            .collect();
         write!(f, "Requests access to: {}", if r.is_empty() { "nothing".into() } else { r.join(", ") })
     }
 }
@@ -321,6 +411,18 @@ drivestoredirect:s:*\nredirectwebauthn:i:1\nusbdevicestoredirect:s:*\nalternate 
         let same = assess(&RdpFile::parse_str("full address:s:Host.example\nalternate full address:s:host.example:3389\n"));
         assert_eq!(same.full_address, None);
         assert!(same.to_string().starts_with("Remote computer: host.example\n"));
+    }
+
+    /// Review 2026-12-20 #7, #69: the summary says what each list redirection shares.
+    #[test]
+    fn the_summary_names_what_lists_share() {
+        let shown = |text: &str| assess(&RdpFile::parse_str(text)).to_string();
+        let text = shown("full address:s:h\nredirectclipboard:i:0\nredirectprinters:i:0\nredirectsmartcards:i:0\nredirectwebauthn:i:0\n\
+drivestoredirect:s:*\nusbdevicestoredirect:s:*\ncamerastoredirect:s:\\\\?\\usb#vid_046d\n");
+        assert!(text.ends_with("Requests access to: Drives (home folder, removable media), USB devices (all), Cameras (\\\\?\\usb#vid_046d)"), "{text}");
+        let mut a = assess(&RdpFile::parse_str("full address:s:h\nredirectclipboard:i:0\nredirectprinters:i:0\nredirectsmartcards:i:0\nredirectwebauthn:i:0\ndrivestoredirect:s:/\n"));
+        a.set_scope(Redirection::Drives, vec![]);
+        assert!(a.to_string().ends_with("Requests access to: Drives (nothing that can be shared here)"), "{a}");
     }
 
     /// Review 2026-12-20 #27: keys the docs call "not acted on" never leave restrict.

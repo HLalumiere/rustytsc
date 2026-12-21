@@ -52,7 +52,7 @@ pub use handler::*;
 pub use session::{ended_on_purpose, logged_off, InputEvent, MouseButton, Session, SessionHandle};
 pub use clipboard::{CF_OEMTEXT, CF_TEXT, CF_UNICODETEXT};
 pub use clipfiles::{ClipFiles, Copying, FILE_LIST_FORMAT};
-pub use settings::{FileTrust, Settings, SettingsRef};
+pub use settings::{drives_for_linux, drives_for_untrusted, Drives, FileTrust, Settings, SettingsRef};
 pub use stats::{codec_name, Stats, Timing, Transport};
 pub use gfx::{GfxFrame, GfxOp, MAX_BATCH_BYTES};
 pub use rail::{exec_error, RailCommand, RailEvent, RailIcon, RailWindow};
