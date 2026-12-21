@@ -38,6 +38,8 @@ pub enum Error {
     Keyring(String),
     #[error("the directory file changed on disk since it was opened")]
     ChangedOnDisk,
+    #[error("the directory's password was changed elsewhere since it was opened here, so this version wasn't saved; open the directory again")]
+    KeysChangedOnDisk,
     #[error("{0} already exists")]
     Exists(PathBuf),
     #[error("nothing in the directory is called {0:?}")]

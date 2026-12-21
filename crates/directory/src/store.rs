@@ -38,6 +38,9 @@ pub struct Store {
     key: Zeroizing<[u8; KEY_LEN]>,
     /// The file's hash when read or last saved; `None` before it is first written.
     on_disk: Option<[u8; 32]>,
+    /// The file's header (its id and key slots) when read or last saved, apart from
+    /// `header`, which this process may have changed since (a password set here).
+    header_on_disk: Option<Header>,
     /// The data key before the password was changed or removed, until the next save
     /// moves the backups off it (see [`Store::rekey`]).
     rekeyed_from: Option<Zeroizing<[u8; KEY_LEN]>>,
@@ -64,7 +67,7 @@ impl Store {
         if keyring.is_none() && password.is_none() {
             return Err(Error::Invalid("a directory needs the keyring or a password to open it".into()));
         }
-        let mut s = Store { path: path.into(), header: Header { id: crypto::random(), slots: Vec::new() }, key: crypto::new_key(), on_disk: None, rekeyed_from: None, dir };
+        let mut s = Store { path: path.into(), header: Header { id: crypto::random(), slots: Vec::new() }, key: crypto::new_key(), on_disk: None, header_on_disk: None, rekeyed_from: None, dir };
         if let Some(k) = keyring {
             s.add_keyring(k)?;
         }
@@ -102,7 +105,7 @@ impl Store {
         let key = key.ok_or(Error::Keyring("the keyring's key doesn't open this directory".into()))?;
         let plain = format::decrypt_body(&bytes, body_at, &key)?;
         let dir = Directory::from_json(&plain)?;
-        Ok(Store { path: path.into(), header, key, on_disk: Some(crypto::sha256(&bytes)), rekeyed_from: None, dir })
+        Ok(Store { path: path.into(), header_on_disk: Some(header.clone()), header, key, on_disk: Some(crypto::sha256(&bytes)), rekeyed_from: None, dir })
     }
 
     pub fn path(&self) -> &Path {
@@ -200,26 +203,49 @@ impl Store {
     }
 
     /// Save, unless the file changed on disk since it was read or last saved
-    /// (`ChangedOnDisk`: reload, `save_anyway`, or `save_copy`).
+    /// (`ChangedOnDisk`: reload, `save_anyway`, or `save_copy`; `KeysChangedOnDisk` when
+    /// its password or keyring slot changed: reload or `save_copy` only).
     pub fn save(&mut self) -> Result<(), Error> {
         // The check and the write as one: another writer (the app, `rustytsc --import`)
         // can't save between them.
         let _lock = lock(&self.path)?;
         let now = match fs::read(&self.path) {
-            Ok(b) => Some(crypto::sha256(&b)),
+            Ok(b) => Some(b),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(Error::Io(self.path.clone(), e)),
         };
-        if now != self.on_disk {
+        if now.as_deref().map(crypto::sha256) != self.on_disk {
+            self.check_keys(now.as_deref())?;
             return Err(Error::ChangedOnDisk);
         }
         self.write()
     }
 
-    /// Save over whatever is on disk (keeping it as the newest backup).
+    /// Save over whatever is on disk (keeping it as the newest backup), unless its keys
+    /// changed (`KeysChangedOnDisk`).
     pub fn save_anyway(&mut self) -> Result<(), Error> {
         let _lock = lock(&self.path)?;
+        let now = match fs::read(&self.path) {
+            Ok(b) => Some(b),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(Error::Io(self.path.clone(), e)),
+        };
+        self.check_keys(now.as_deref())?;
         self.write()
+    }
+
+    /// `KeysChangedOnDisk` if `on_disk` (the file as it is now) has another id or other
+    /// key slots than when it was read or last saved here: its password was changed (or
+    /// its keyring slot added or removed) elsewhere, by `rustytsc --directory-password`,
+    /// say. Writing this version over it would bring back the slots, and so the
+    /// password, it had before, without a word. A file that is gone, or isn't a directory
+    /// file any more, changed no password.
+    fn check_keys(&self, on_disk: Option<&[u8]>) -> Result<(), Error> {
+        let Some(read) = &self.header_on_disk else { return Ok(()) };
+        match on_disk.map(format::parse_header) {
+            Some(Ok((now, _))) if now != *read => Err(Error::KeysChangedOnDisk),
+            _ => Ok(()),
+        }
     }
 
     /// The save itself, under [`lock`].
@@ -228,6 +254,7 @@ impl Store {
         rotate_backups(&self.path)?;
         write_atomic(&self.path, &bytes)?;
         self.on_disk = Some(crypto::sha256(&bytes));
+        self.header_on_disk = Some(self.header.clone());
         if let Some(old) = self.rekeyed_from.take() {
             self.rekey_backups(&old)?;
         }
@@ -542,6 +569,42 @@ pub(crate) mod tests {
         // A file removed under us counts as changed too.
         fs::remove_file(&path).unwrap();
         assert!(matches!(a.save(), Err(Error::ChangedOnDisk)));
+    }
+
+    /// A password changed elsewhere (`rustytsc --directory-password` while the app holds
+    /// the directory open) is never undone by saving this version over it; a password
+    /// changed here, whose save then found the file changed, still saves (review
+    /// 2026-12-20 #5).
+    #[test]
+    fn a_password_changed_elsewhere_is_not_undone() {
+        let t = temp_dir("keys-changed");
+        let path = t.join("c.rtd");
+        let k = FakeKeyring::default();
+        let mut app = Store::create_with_cost(&path, sample(), Some(&k), Some("leaked"), TEST_COST).unwrap();
+        app.save().unwrap();
+        let mut cli = Store::open(&path, Some(&k), None).unwrap();
+        cli.set_password_with_cost(Some("new"), TEST_COST, Some(&k)).unwrap();
+        cli.save().unwrap();
+        app.dir.add(app.dir.root, Kind::Group, "edited").unwrap();
+        assert!(matches!(app.save(), Err(Error::KeysChangedOnDisk)));
+        assert!(matches!(app.save_anyway(), Err(Error::KeysChangedOnDisk)));
+        assert!(matches!(Store::open(&path, None, Some("leaked")), Err(Error::WrongPassword)));
+        Store::open(&path, None, Some("new")).unwrap();
+        // A copy of this version can still be saved.
+        app.save_copy(&t.join("copy.rtd")).unwrap();
+        // The password changed here, an ordinary change elsewhere: Keep Mine saves.
+        let mut app = Store::open(&path, Some(&k), None).unwrap();
+        let mut other = Store::open(&path, Some(&k), None).unwrap();
+        other.dir.add(other.dir.root, Kind::Group, "other").unwrap();
+        other.save().unwrap();
+        app.set_password_with_cost(Some("mine"), TEST_COST, Some(&k)).unwrap();
+        assert!(matches!(app.save(), Err(Error::ChangedOnDisk)));
+        app.save_anyway().unwrap();
+        Store::open(&path, None, Some("mine")).unwrap();
+        // A file removed under us changed no password.
+        fs::remove_file(&path).unwrap();
+        assert!(matches!(app.save(), Err(Error::ChangedOnDisk)));
+        app.save_anyway().unwrap();
     }
 
     #[test]
