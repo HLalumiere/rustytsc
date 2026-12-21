@@ -80,10 +80,11 @@ impl Prefs {
         crate::store::config_dir().and_then(|d| std::fs::read_to_string(d.join("app.toml")).ok()).map_or_else(Prefs::default, |t| Prefs::parse(&t))
     }
 
+    /// Through a new file renamed over the old one: a partial `app.toml` would read as
+    /// the defaults.
     pub fn save(self) -> std::io::Result<()> {
         let d = crate::store::config_dir().ok_or_else(|| std::io::Error::other("no home folder"))?;
-        std::fs::DirBuilder::new().recursive(true).create(&d)?;
-        std::fs::write(d.join("app.toml"), self.to_toml())
+        crate::store::write_private(&d.join("app.toml"), self.to_toml().as_bytes()).map_err(std::io::Error::other)
     }
 }
 
