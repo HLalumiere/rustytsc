@@ -42,6 +42,7 @@ mod planar;
 mod pointer;
 mod rail;
 mod settings;
+mod sndclose;
 mod stats;
 mod gfx;
 

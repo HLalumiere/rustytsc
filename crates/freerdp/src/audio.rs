@@ -8,6 +8,8 @@
 //! `sys:rustytsc`.
 
 use std::ffi::CStr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use crate::session::{guard, state};
 use crate::sys;
@@ -26,7 +28,8 @@ pub trait AudioOutput: Send {
     fn play(&mut self, samples: &[i16]) -> u32;
     /// The server's volume, 0..=0xFFFF per side.
     fn set_volume(&mut self, left: u16, right: u16);
-    /// The server stopped playing.
+    /// The server stopped playing: its Close (noted ahead of the blocks before it, which
+    /// may still come), or rdpsnd closing the device to open it again.
     fn close(&mut self);
 }
 
@@ -42,6 +45,10 @@ struct Device {
     /// the one last reported, to say once which the server sends.
     asked: Option<(u16, u32, u16, u32)>,
     told: Option<(u16, u32, u16, u32)>,
+    /// The server's Close PDUs counted so far (FreeRDP's rdpsnd doesn't pass them on:
+    /// see [`crate::sndclose`]), and the count the output was last told of.
+    closes: Arc<AtomicU64>,
+    closes_told: u64,
 }
 
 /// What rdpsnd's `latency` gets beyond the player's target, in milliseconds (issue #27).
@@ -97,7 +104,9 @@ pub(crate) unsafe extern "C" fn device_entry(ep: sys::PFREERDP_RDPSND_DEVICE_ENT
         base.PlayEx = Some(play_ex);
         base.Close = Some(close);
         base.Free = Some(free);
-        let dev = Box::into_raw(Box::new(Device { base, output, open: None, volume: u32::MAX, asked: None, told: None }));
+        let closes = state(ctx).sound_close.closes();
+        let closes_told = closes.load(Ordering::Acquire);
+        let dev = Box::into_raw(Box::new(Device { base, output, open: None, volume: u32::MAX, asked: None, told: None, closes, closes_told }));
         // rdpsnd owns it from here and calls Free.
         register(ep.rdpsnd, dev.cast());
         OK
@@ -134,6 +143,8 @@ unsafe fn ensure_open(dev: &mut Device, f: &sys::AUDIO_FORMAT) -> bool {
     }
     let ok = dev.output.open(want.0, want.1);
     dev.open = ok.then_some(want);
+    // A Close before this opening ended what played before it.
+    dev.closes_told = dev.closes.load(Ordering::Acquire);
     if ok && dev.volume != u32::MAX {
         dev.output.set_volume(dev.volume as u16, (dev.volume >> 16) as u16);
     }
@@ -156,9 +167,22 @@ unsafe extern "C" fn open(d: *mut sys::rdpsndDevicePlugin, f: *const sys::AUDIO_
     })
 }
 
+/// Tell the output of a Close noted since it was last told (before the block that comes
+/// with this call: the end must be known when the buffer refills after running dry).
+fn tell_closes(dev: &mut Device) {
+    let closes = dev.closes.load(Ordering::Acquire);
+    if closes != dev.closes_told {
+        dev.closes_told = closes;
+        if dev.open.is_some() {
+            dev.output.close();
+        }
+    }
+}
+
 unsafe extern "C" fn play_ex(d: *mut sys::rdpsndDevicePlugin, f: *const sys::AUDIO_FORMAT, data: *const u8, size: usize) -> u32 {
     guard(0, || {
         let (Some(dev), Some(f)) = (device(d), f.as_ref()) else { return 0 };
+        tell_closes(dev);
         if data.is_null() || size < 2 || !ensure_open(dev, f) {
             return 0;
         }
@@ -227,6 +251,58 @@ mod tests {
             assert_eq!(args(sys::freerdp_static_channel_collection_find(p, c"rdpsnd".as_ptr())), want);
             assert_eq!(args(sys::freerdp_dynamic_channel_collection_find(p, c"rdpsnd".as_ptr())), want);
         }
+    }
+
+    /// What an output was told, in order.
+    #[derive(Clone, Default)]
+    struct Told(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl AudioOutput for Told {
+        fn open(&mut self, rate: u32, channels: u16) -> bool {
+            self.0.lock().unwrap().push(format!("open {rate} {channels}"));
+            true
+        }
+        fn play(&mut self, samples: &[i16]) -> u32 {
+            self.0.lock().unwrap().push(format!("play {}", samples.len()));
+            0
+        }
+        fn set_volume(&mut self, _: u16, _: u16) {}
+        fn close(&mut self) {
+            self.0.lock().unwrap().push("close".into());
+        }
+    }
+
+    /// Issue #26: a Close noted on the channel reaches the output before the next block,
+    /// once, and only while it is open; one from before an opening doesn't.
+    #[test]
+    fn a_noted_close_reaches_the_output_before_the_next_block() {
+        let told = Told::default();
+        let closes = Arc::new(AtomicU64::new(3));
+        let mut dev = Box::new(Device {
+            base: unsafe { std::mem::zeroed() },
+            output: Box::new(told.clone()),
+            open: None,
+            volume: u32::MAX,
+            asked: None,
+            told: None,
+            closes: closes.clone(),
+            closes_told: 3,
+        });
+        let d = (&mut *dev as *mut Device).cast::<sys::rdpsndDevicePlugin>();
+        let mut f: sys::AUDIO_FORMAT = unsafe { std::mem::zeroed() };
+        f.wFormatTag = WAVE_FORMAT_PCM;
+        f.wBitsPerSample = 16;
+        f.nChannels = 2;
+        f.nSamplesPerSec = 48_000;
+        let block = [0u8; 16];
+        let play = || unsafe { play_ex(d, &f, block.as_ptr(), block.len()) };
+        closes.fetch_add(1, Ordering::AcqRel); // before the first opening: nothing to end
+        play();
+        play();
+        closes.fetch_add(1, Ordering::AcqRel);
+        play();
+        play();
+        assert_eq!(*told.0.lock().unwrap(), ["open 48000 2", "play 8", "play 8", "close", "play 8", "play 8"]);
     }
 
     #[test]
