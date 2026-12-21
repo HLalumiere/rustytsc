@@ -1508,7 +1508,21 @@ impl PictureDelay {
 
 impl CompositorHandler for App {
     /// Integer scale; used only when fractional scale isn't available.
-    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, surface: &wl_surface::WlSurface, factor: i32) {
+    fn scale_factor_changed(&mut self, _: &Connection, qh: &QueueHandle<Self>, surface: &wl_surface::WlSurface, factor: i32) {
+        // A monitor's window of a multi-monitor full screen: drawn again at its scale.
+        if let (None, Some(i)) = (&self.fractional, self.extras.iter().position(|w| w.window.wl_surface() == surface)) {
+            let full = {
+                let d = self.shared.desktop();
+                Rect { x: 0, y: 0, width: d.width as i32, height: d.height as i32 }
+            };
+            let win = &mut self.extras[i];
+            win.scale = factor.max(1) as f64;
+            forget_floating_size(win);
+            win.damage = vec![win.view.unwrap_or(full)];
+            self.apply_size();
+            self.present_extra(i, qh);
+            return;
+        }
         let ours = self.win.as_ref().is_some_and(|w| w.window.wl_surface() == surface);
         if ours && self.fractional.is_none() {
             if let Some(win) = self.win.as_mut() {
