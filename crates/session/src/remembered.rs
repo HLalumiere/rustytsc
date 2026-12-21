@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use rdpfile::trust::{Assessment, Redirection};
 
 /// Where a file connects and signs in: its computer (lower case, with the port unless
-/// 3389, an IPv6 address then in brackets), its gateway (lower case, empty for none)
+/// 3389, an IPv6 address always in brackets), its gateway (lower case, empty for none)
 /// and its KDC proxy (as written, empty for none), which gets the Kerberos requests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Place {
@@ -30,10 +30,17 @@ impl Place {
     /// stored on one line (control characters: nothing is remembered for those).
     pub fn of(a: &Assessment) -> Option<Self> {
         let t = a.target.as_ref()?;
-        // As the address is written: an IPv6 host with a port is bracketed, so
-        // `[fd00::5]:3390` and the host `fd00::5:3390` on 3389 are two places. Names and
-        // IPv4 addresses keep the form they were kept in before.
-        let host = t.to_string().to_lowercase();
+        // An IPv6 host is always bracketed, its port after it unless 3389, so
+        // `[fd00::5]:3390` and the host `fd00::5:3390` on 3389 (`[fd00::5:3390]`) are two
+        // places. Older builds kept IPv6 places unbracketed, as `fd00::5:3390` for either
+        // of them: no key made now equals one of those, so they ask again. Names and IPv4
+        // addresses keep the form they were kept in before.
+        let host = match (t.host.contains(':'), t.port) {
+            (true, rdpfile::DEFAULT_PORT) => format!("[{}]", t.host),
+            (true, port) => format!("[{}]:{port}", t.host),
+            (false, _) => t.to_string(),
+        }
+        .to_lowercase();
         let gateway = a.gateway.as_deref().unwrap_or("").to_lowercase();
         let kdc_proxy = a.kdc_proxy.clone().unwrap_or_default();
         let ok = |s: &str| !s.is_empty() && !s.chars().any(char::is_control);
@@ -258,8 +265,9 @@ mod tests {
     #[test]
     fn ipv6_places_are_bracketed() {
         assert_eq!(place("full address:s:[FD00::5]:3390\n").host, "[fd00::5]:3390");
-        assert_eq!(place("full address:s:fd00::5:3390\n").host, "fd00::5:3390");
-        assert_eq!(place("full address:s:[fd00::5]\n").host, "fd00::5");
+        assert_eq!(place("full address:s:fd00::5:3390\n").host, "[fd00::5:3390]");
+        assert_eq!(place("full address:s:[fd00::5]\n").host, "[fd00::5]");
+        assert_eq!(place("full address:s:[fd00::5]:3389\n").host, "[fd00::5]");
         assert_eq!(place("full address:s:10.0.0.5:3390\n").host, "10.0.0.5:3390");
         assert_eq!(place("full address:s:10.0.0.5:3389\n").host, "10.0.0.5");
         assert_eq!(place("full address:s:Host.Corp:3390\n").host, "host.corp:3390");
@@ -272,6 +280,18 @@ mod tests {
         let old = parse("host.corp:3390\t\tclipboard\tclipboard\n10.0.0.5\t\tclipboard\tclipboard\n");
         assert_eq!(find(&old, &place("full address:s:HOST.corp:3390\n"), &[R::Clipboard], &[]), Some(vec![R::Clipboard]));
         assert_eq!(find(&old, &place("full address:s:10.0.0.5\n"), &[R::Clipboard], &[]), Some(vec![R::Clipboard]));
+        // Review 2026-12-20 #26 (fix review 2): an IPv6 answer kept unbracketed by an
+        // older build (`fd00::5:3390` stood for `[fd00::5]:3390`) can't be told from the
+        // host `fd00::5:3390` on 3389: it matches neither, and both ask again.
+        let old = parse("fd00::5:3390\t\tdrives\tdrives\nfd00::5\t\tdrives\tdrives\n");
+        assert_eq!(old.len(), 2);
+        for file in ["full address:s:fd00::5:3390\n", "full address:s:[fd00::5]:3390\n", "full address:s:[fd00::5]\n", "full address:s:fd00::5\n"] {
+            assert_eq!(find(&old, &place(file), &[R::Drives], &[]), None, "{file}");
+        }
+        // An answer kept bracketed with its port (as the first fix kept it) still holds.
+        let kept = parse("[fd00::5]:3390\t\tclipboard\tclipboard\n");
+        assert_eq!(find(&kept, &place("full address:s:[fd00::5]:3390\n"), &[R::Clipboard], &[]), Some(vec![R::Clipboard]));
+        assert_eq!(find(&kept, &place("full address:s:fd00::5:3390\n"), &[R::Clipboard], &[]), None);
     }
 
     #[test]

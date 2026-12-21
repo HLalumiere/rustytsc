@@ -1092,6 +1092,15 @@ impl Viewport {
 
     /// Tell the session when a lock key changes while we have the keyboard (once set
     /// up, it follows that keyboard for good).
+    ///
+    /// The change is told after the key that made it. GDK's Wayland backend notifies a
+    /// lock change while it reads the compositor's events, but only queues the key
+    /// press that came just before it, to be handed out after that read (gdkseat-wayland.c
+    /// `keyboard_handle_modifiers`, `deliver_key_event`; gdkeventsource.c). Told at
+    /// once, the session would set the server's lock before the key reached it, and the
+    /// key would then turn it back off: in a tab, a lock key could never turn a lock on.
+    /// An idle callback runs after the queued key, whose event source has a higher
+    /// priority, so the session hears the key and then the lock, as in its own window.
     fn watch_locks(&self) {
         let Some(d) = self.keyboard() else { return };
         if self.inner.lock_watch.borrow().as_ref().is_some_and(|(w, _)| *w == d) {
@@ -1102,9 +1111,12 @@ impl Viewport {
             .map(|name| {
                 let me = self.downgrade();
                 d.connect_notify_local(Some(name), move |_, _| {
-                    if let Some(me) = me.upgrade().filter(|me| me.inner.focused.get()) {
-                        me.send(&ToSession::Locks(me.locks()));
-                    }
+                    let me = me.clone();
+                    glib::idle_add_local_once(move || {
+                        if let Some(me) = me.upgrade().filter(|me| me.inner.focused.get()) {
+                            me.send(&ToSession::Locks(me.locks()));
+                        }
+                    });
                 })
             })
             .collect();
