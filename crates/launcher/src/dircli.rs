@@ -477,7 +477,7 @@ fn import_line(dir: &Directory, file: &str, added: Added) -> String {
 fn import_rtd(dir: &mut Directory, group: NodeId, p: &Path, allow: &[Redirection]) -> Result<Option<(NodeId, usize)>, Error> {
     // One read: whether it is an export of ours is decided on the bytes opened, not on a
     // second read that may find another file.
-    let (bytes, trusted) = crate::store::read_trusted(p).map_err(|e| Error::Io(p.into(), e))?;
+    let (bytes, trusted) = crate::store::read_trusted(p, crate::store::RTD_MAX).map_err(|e| Error::Io(p.into(), e))?;
     let mut other = match Store::open_bytes(p, &bytes, None, None) {
         Err(Error::NeedPassword) => {
             let pw = read_password(&format!("Password of {}: ", shown(p.display()))).ok_or(Error::NeedPassword)?;

@@ -309,8 +309,7 @@ fn parse_path(text: &str) -> Option<PathBuf> {
 /// another file. Decide on the bytes used with [`is_trusted_bytes`] or
 /// [`is_trusted_content`].
 pub fn is_trusted(path: &Path) -> bool {
-    let Ok(data) = std::fs::read(path) else { return false };
-    is_trusted_bytes(path, &data)
+    read_trusted(path, RDP_MAX).is_ok_and(|(_, trusted)| trusted)
 }
 
 /// Whether `data`, read from `path`, is what rustytsc saved there.
@@ -319,19 +318,30 @@ pub fn is_trusted_bytes(path: &Path, data: &[u8]) -> bool {
     SavedFiles::load().trusts(&p, data)
 }
 
-/// The most [`read_trusted`] reads: a directory export's own cap.
-pub const READ_MAX: u64 = directory::store::MAX_FILE;
+/// The most [`read_trusted`] reads of an `.rdp` file: the most `rdpfile` reads.
+pub const RDP_MAX: u64 = rdpfile::MAX_FILE_SIZE;
 
-/// The bytes of the file at `path`, and whether they are what rustytsc saved there:
-/// one read, so the answer is about the bytes returned. A file past [`READ_MAX`] (no
-/// `.rdp` file or directory export is near it) is refused rather than read whole.
-pub fn read_trusted(path: &Path) -> std::io::Result<(Vec<u8>, bool)> {
+/// The most [`read_trusted`] reads of a directory export (`.rtd`): the most the
+/// directory opens.
+pub const RTD_MAX: u64 = directory::store::MAX_FILE;
+
+/// At most `max` bytes of the file at `path`; a larger file is refused rather than
+/// read whole (a folder someone else shares could hold one of gigabytes).
+fn read_capped(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
     let mut data = Vec::new();
-    std::fs::File::open(path)?.take(READ_MAX + 1).read_to_end(&mut data)?;
-    if data.len() as u64 > READ_MAX {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("larger than {} MiB", READ_MAX >> 20)));
+    std::fs::File::open(path)?.take(max + 1).read_to_end(&mut data)?;
+    if data.len() as u64 > max {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("larger than {} KiB", max >> 10)));
     }
+    Ok(data)
+}
+
+/// The bytes of the file at `path`, at most `max` ([`RDP_MAX`] or [`RTD_MAX`]), and
+/// whether they are what rustytsc saved there: one read, so the answer is about the
+/// bytes returned.
+pub fn read_trusted(path: &Path, max: u64) -> std::io::Result<(Vec<u8>, bool)> {
+    let data = read_capped(path, max)?;
     let trusted = is_trusted_bytes(path, &data);
     Ok((data, trusted))
 }
@@ -340,7 +350,7 @@ pub fn read_trusted(path: &Path) -> std::io::Result<(Vec<u8>, bool)> {
 /// are trusted and read as `file` does. A file swapped after it was read isn't.
 pub fn is_trusted_content(path: &Path, file: &rdpfile::RdpFile) -> bool {
     let Ok(p) = std::fs::canonicalize(path) else { return false };
-    let Ok(data) = std::fs::read(&p) else { return false };
+    let Ok(data) = read_capped(&p, RDP_MAX) else { return false };
     SavedFiles::load().trusts(&p, &data) && same_content(&data, file)
 }
 
@@ -532,7 +542,6 @@ mod tests {
         assert!(std::fs::read_dir(&dir).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().contains(".new")), "no temporary file left");
         std::fs::remove_dir_all(&dir).unwrap();
     }
-}
 
     #[test]
     fn documents_keep_their_group() {
@@ -560,6 +569,22 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[test]
+    fn rdp_files_are_read_up_to_rdpfiles_cap() {
+        // Fix review of 2026-12-20: an .rdp file was read up to the directory's 64 MiB.
+        let dir = std::env::temp_dir().join(format!("rustytsc-cap-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("big.rdp");
+        std::fs::write(&f, vec![b'\n'; RDP_MAX as usize]).unwrap();
+        assert_eq!(read_trusted(&f, RDP_MAX).unwrap().0.len() as u64, RDP_MAX);
+        std::fs::OpenOptions::new().append(true).open(&f).and_then(|mut h| std::io::Write::write_all(&mut h, b"\n")).unwrap();
+        assert_eq!(read_trusted(&f, RDP_MAX).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        assert!(!is_trusted(&f));
+        assert!(read_trusted(&f, RTD_MAX).is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn settings_keep_a_symlink() {
         // Review 2026-12-20 #86 (fix review): app.toml linked into ~/dotfiles became a
         // regular file, and the dotfiles copy stopped getting the changes.
@@ -584,3 +609,4 @@ mod tests {
         assert_eq!(std::fs::read(&plain).unwrap(), b"dark\n");
         std::fs::remove_dir_all(&dir).unwrap();
     }
+}
