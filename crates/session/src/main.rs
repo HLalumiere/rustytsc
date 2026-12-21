@@ -171,7 +171,8 @@ fn apply_process_options(o: &cli::Options) -> Result<(), String> {
         std::env::set_var("WLOG_FILTER", f);
     }
     flags::set(o);
-    audio::set_debug(o.debug("audio"));
+    // After flags::set: RUSTYTSC_DEBUG=audio records too.
+    audio::set_debug(flags::debug("audio"));
     if let Some(b) = o.decoder {
         media::prefer(b);
     }

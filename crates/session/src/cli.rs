@@ -9,8 +9,10 @@
 //!   `--`.
 //!
 //! These replace the environment variables earlier builds read (`RUSTYTSC_RENDERER`,
-//! `RUSTYTSC_DEBUG`, ...): a setting a stray shell variable could change is now always on
-//! the command line.
+//! ...): a setting a stray shell variable could change is now always on the command
+//! line. One stays: `RUSTYTSC_DEBUG` adds `--debug` topics (see `crate::flags`), for
+//! sessions the launcher starts, which take no switches of the user's; it only adds log
+//! lines, and the session logs which topics came from it.
 
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
@@ -211,8 +213,9 @@ Window:
 
 Diagnostics:
   --debug=TOPICS           log details: clip, audio, stats, window, frames, rail, host, cursor
-                           (comma-separated)
-  --log-level=LEVEL        FreeRDP's log level: trace, debug, info, warn, error, fatal, off
+                           (comma-separated); the RUSTYTSC_DEBUG environment
+                           variable adds topics the same way
+  --log-level=LEVEL       FreeRDP's log level: trace, debug, info, warn, error, fatal, off
   --log-filter=FILTER      FreeRDP's log filter (com.freerdp.channels.rdpsnd:DEBUG,...)
   --log-file=PATH          write the log to this file instead of the terminal
   --list-devices           list the monitors and USB devices to choose from, and exit
