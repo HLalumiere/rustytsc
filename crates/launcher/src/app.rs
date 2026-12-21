@@ -74,12 +74,19 @@ pub struct Launcher {
     prefs: Cell<crate::prefs::Prefs>,
     /// The directory was locked: only its password opens it again (not the keyring).
     locked: Cell<bool>,
+    /// While the directory is opened or created with a password off the main thread:
+    /// the calls that came meanwhile, run again in order once that is done.
+    opening: RefCell<Option<Vec<Waiting>>>,
     /// The last input in one of our windows, for the auto-lock.
     active: Cell<std::time::Instant>,
     /// The notification area's icon, while windows are hidden there.
     tray: RefCell<Option<crate::tray::Tray>>,
     me: Weak<Launcher>,
 }
+
+/// A call that needs the directory, made while it is being opened or created off the
+/// main thread.
+type Waiting = Box<dyn FnOnce(&Rc<Launcher>)>;
 
 /// Where a hosted session first shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,6 +122,7 @@ impl Launcher {
             views: Default::default(),
             prefs: Cell::new(crate::prefs::Prefs::load()),
             locked: Cell::new(false),
+            opening: Default::default(),
             active: Cell::new(std::time::Instant::now()),
             tray: Default::default(),
             me: me.clone(),
@@ -809,6 +817,9 @@ impl Launcher {
     /// else created. `then(true)` once it is open; `then(false)` if it wasn't (the user
     /// cancelled, or was told why).
     pub fn ensure_directory(self: &Rc<Self>, then: impl FnOnce(bool) + 'static) {
+        if self.opening.borrow().is_some() {
+            return self.after_opening(Box::new(move |l| l.ensure_directory(then)));
+        }
         if self.directory.borrow().is_some() {
             then(true);
         } else if directory::default_path().exists() {
@@ -837,16 +848,7 @@ impl Launcher {
                 let d = prompts::new_directory_password(&why, move |pw| {
                     let Some(l) = me.upgrade() else { return };
                     let Some(pw) = pw else { return then(false) };
-                    match directory::Store::create(&path, directory::Directory::new(), None, Some(&pw)).and_then(|mut s| s.save().map(|_| s)) {
-                        Ok(s) => {
-                            *l.directory.borrow_mut() = Some(s);
-                            then(true)
-                        }
-                        Err(e) => {
-                            l.show_error(&format!("Couldn't create the connections directory: {e}"), None, None);
-                            then(false)
-                        }
-                    }
+                    l.create_with_password(path, pw, Box::new(then));
                 });
                 prompts::present(&d, self.parent(None).as_ref());
             }
@@ -878,6 +880,9 @@ impl Launcher {
     /// (the user was told why, or cancelled). With no directory yet, `then(false)`
     /// without a word (the manager offers to create one).
     pub fn open_directory(self: &Rc<Self>, password: Option<Zeroizing<String>>, then: Box<dyn FnOnce(bool)>) {
+        if self.opening.borrow().is_some() {
+            return self.after_opening(Box::new(move |l| l.open_directory(password, then)));
+        }
         if self.directory.borrow().is_some() {
             return then(true);
         }
@@ -890,8 +895,70 @@ impl Launcher {
         }
         // Once locked, only its password opens it again.
         let locked = self.locked.get();
-        let keyring = (!locked).then_some(&directory::keyring::Keyring as &dyn directory::Secrets);
-        match directory::Store::open(&path, keyring, password.as_deref().map(String::as_str)) {
+        let open = move |password: Option<&str>| {
+            let keyring = (!locked).then_some(&directory::keyring::Keyring as &dyn directory::Secrets);
+            directory::Store::open(&path, keyring, password)
+        };
+        match password {
+            // A password typed: its key derivation runs off the main thread.
+            Some(pw) => self.off_main(move || open(Some(pw.as_str())), move |l, r| l.opened(r, locked, then)),
+            // The keyring alone is still asked here: it answers at once unless it must
+            // be unlocked first, and callers (the manager filling its tree as it opens,
+            // among others) expect the directory open when this returns.
+            None => self.opened(open(None), locked, then),
+        }
+    }
+
+    /// While the directory is being opened or created off the main thread, keep `call`
+    /// to run once that is done.
+    fn after_opening(&self, call: Waiting) {
+        if let Some(waiting) = self.opening.borrow_mut().as_mut() {
+            waiting.push(call);
+        }
+    }
+
+    /// Run `work` (opening or creating the directory with a password: Argon2id, 64 MiB,
+    /// a few hundred milliseconds) off the main thread, which draws the sessions shown
+    /// in tabs, then `done` with its result here. Calls that need the directory
+    /// meanwhile wait, and run in order after `done`, as they would have run after a
+    /// main loop blocked for that long.
+    fn off_main<T: Send + 'static>(self: &Rc<Self>, work: impl FnOnce() -> Result<T, directory::Error> + Send + 'static, done: impl FnOnce(&Rc<Self>, Result<T, directory::Error>) + 'static) {
+        *self.opening.borrow_mut() = Some(Vec::new());
+        let me = self.me.clone();
+        glib::spawn_future_local(async move {
+            let r = gio::spawn_blocking(work).await.unwrap_or_else(|_| Err(directory::Error::Invalid("it stopped unexpectedly".into())));
+            let Some(l) = me.upgrade() else { return };
+            let waiting = l.opening.borrow_mut().take().unwrap_or_default();
+            done(&l, r);
+            for call in waiting {
+                call(&l);
+            }
+        });
+    }
+
+    /// A new directory opened by `password` only (the keyring can't keep its key),
+    /// created and first saved off the main thread.
+    fn create_with_password(self: &Rc<Self>, path: PathBuf, password: Zeroizing<String>, then: Box<dyn FnOnce(bool)>) {
+        if self.opening.borrow().is_some() {
+            return self.after_opening(Box::new(move |l| l.create_with_password(path, password, then)));
+        }
+        let work = move || directory::Store::create(&path, directory::Directory::new(), None, Some(&password)).and_then(|mut s| s.save().map(|_| s));
+        self.off_main(work, move |l, r| match r {
+            Ok(s) => {
+                *l.directory.borrow_mut() = Some(s);
+                then(true)
+            }
+            Err(e) => {
+                l.show_error(&format!("Couldn't create the connections directory: {e}"), None, None);
+                then(false)
+            }
+        });
+    }
+
+    /// What opening the directory came to: open it, ask for its password, or say why
+    /// it can't be opened.
+    fn opened(self: &Rc<Self>, r: Result<directory::Store, directory::Error>, locked: bool, then: Box<dyn FnOnce(bool)>) {
+        match r {
             Ok(s) => {
                 *self.directory.borrow_mut() = Some(s);
                 if locked {
