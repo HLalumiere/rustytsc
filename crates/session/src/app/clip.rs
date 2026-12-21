@@ -463,7 +463,7 @@ impl App {
                     self.host_send(ToApp::ClipData { mime: mime.to_string(), data: Vec::new(), more: false });
                 }
                 while let Some(c) = chunks.next() {
-                    self.host_send(ToApp::ClipData { mime: mime.to_string(), data: c.to_vec(), more: chunks.peek().is_some() });
+                    self.host_send_any(&ToApp::clip_chunk(mime, c, chunks.peek().is_some()));
                 }
             }
         }

@@ -755,8 +755,14 @@ impl App {
 
     /// Send `m` to the app, if there is one.
     pub(super) fn host_send(&self, m: ToApp) {
+        self.host_send_any(&m);
+    }
+
+    /// [`host_send`](Self::host_send) for any message, a borrowed clipboard chunk
+    /// (`ToApp::clip_chunk`) among them.
+    pub(super) fn host_send_any<M: hostproto::Encode + ?Sized>(&self, m: &M) {
         if let Some(h) = self.hosted.as_ref() {
-            if let Err(e) = h.chan.send(&m) {
+            if let Err(e) = h.chan.send(m) {
                 eprintln!("host: {e}");
             }
         }
