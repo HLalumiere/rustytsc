@@ -142,6 +142,8 @@ jobs:
         run: bash tests/smoke/headless-env.sh bash scripts/shortcut-smoke.sh
       - name: Keys, buttons, locks, the microphone and the bar
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          SMOKE_REQUIRE_PIPEWIRE: 1
         run: bash tests/smoke/headless-env.sh bash scripts/input-smoke.sh
       - name: Several outputs and 125 %
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
