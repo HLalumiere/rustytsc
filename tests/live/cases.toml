@@ -1546,7 +1546,7 @@ expect = [
     { see = "mstsc's five pages come first; Display shows 1600 × 900.", do = ["Show Options."] },
     { see = "Save As writes the file.", do = ["☰ › Save As /tmp/rustytsc-u1.rdp."] },
     "The dialog goes on Connect and stays hidden.",
-    { see = "It asks about the file's clipboard: the file came from elsewhere, and Save As doesn't make it rustytsc's own.", do = ["Consent: Connect."] },
+    { see = "It asks about the clipboard: Save As doesn't make a file from elsewhere trusted.", do = ["Consent: Connect."] },
     { see = "The certificate and credentials dialogs name the computer.", do = ["Certificate: tick \"Don't ask me again\"; Yes.", "Credentials: any user name and password, Remember me off; OK."] },
     "It connects.",
     { see = "The saved file kept the unknown line.", do = ["$ iconv -f UTF-16 -t UTF-8 /tmp/rustytsc-u1.rdp | grep future"] },
