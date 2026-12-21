@@ -158,7 +158,13 @@ pub(crate) struct Pipeline {
     started: Option<std::time::Instant>,
     /// The size of the graphics channel's planar decoder (see [`crate::planar`]).
     planar: crate::planar::Fit,
+    /// A copy's source, for a copy to several points of its own surface (kept up to
+    /// [`SCRATCH_KEPT`] bytes between copies).
+    scratch: Vec<u8>,
 }
+
+/// Most bytes [`Pipeline::scratch`] keeps after a copy.
+const SCRATCH_KEPT: usize = 16 << 20;
 
 impl Pipeline {
     /// Surface `s` is going: give back what it counted against the budgets.
@@ -372,15 +378,59 @@ impl Surface {
 
     /// The staging buffer's pixels of `r` (inside the surface), row after row.
     fn read_staging(&mut self, r: Rect) -> Vec<u8> {
+        let mut bgra = Vec::new();
+        self.read_staging_into(r, &mut bgra);
+        bgra
+    }
+
+    /// [`Surface::read_staging`] into `bgra` (emptied first), to reuse its memory.
+    fn read_staging_into(&mut self, r: Rect, bgra: &mut Vec<u8>) {
         let stride = self.stride as usize;
         let row = r.width.max(0) as usize * 4;
         let s = self.staging();
-        let mut bgra = Vec::with_capacity(row * r.height.max(0) as usize);
+        bgra.clear();
+        bgra.reserve(row * r.height.max(0) as usize);
         for y in r.y as usize..(r.y + r.height.max(0)) as usize {
             let at = y * stride + r.x as usize * 4;
             bgra.extend_from_slice(&s[at..at + row]);
         }
-        bgra
+    }
+
+    /// Copy `r` to `(x, y)` within the staging buffer (both inside the surface), rows
+    /// moved in place in the order that reads each source row before it is overwritten:
+    /// a scroll needs no copy of the rectangle on the side.
+    fn move_staging(&mut self, r: Rect, x: i32, y: i32) {
+        let stride = self.stride as usize;
+        let (row, rows) = (r.width.max(0) as usize * 4, r.height.max(0) as usize);
+        if row == 0 {
+            return;
+        }
+        let s = self.staging();
+        let mut step = |i: usize| {
+            let from = (r.y as usize + i) * stride + r.x as usize * 4;
+            s.copy_within(from..from + row, (y as usize + i) * stride + x as usize * 4);
+        };
+        if y > r.y {
+            (0..rows).rev().for_each(&mut step);
+        } else {
+            (0..rows).for_each(&mut step);
+        }
+    }
+
+    /// Copy `r` of this surface's staging buffer to `(x, y)` of `dst`'s (another
+    /// surface; both inside their surface), row by row.
+    fn copy_staging_to(&mut self, r: Rect, dst: &mut Surface, x: i32, y: i32) {
+        let (stride, to_stride) = (self.stride as usize, dst.stride as usize);
+        let row = r.width.max(0) as usize * 4;
+        if row == 0 {
+            return;
+        }
+        let (s, d) = (self.staging(), dst.staging());
+        for i in 0..r.height.max(0) as usize {
+            let from = (r.y as usize + i) * stride + r.x as usize * 4;
+            let to = (y as usize + i) * to_stride + x as usize * 4;
+            d[to..to + row].copy_from_slice(&s[from..from + row]);
+        }
     }
 
     // Fills and copies run on the GPU, and in the staging buffer too: a codec that
@@ -771,15 +821,29 @@ unsafe extern "C" fn surface_to_surface(gfx: *mut sys::RdpgfxClientContext, pdu:
             }
             to.push((x as i32, y as i32));
         }
-        // The source's pixels first, then written at each point (one surface at a time:
-        // source and destination may be the same).
-        let rows = match surface(gfx, pdu.surfaceIdSrc) {
-            Some(src) => src.read_staging(rect),
-            None => return ERROR_NOT_FOUND,
-        };
-        if let Some(dst) = surface(gfx, pdu.surfaceIdDest) {
+        // Every point gets the source's pixels as they were before this PDU.
+        if pdu.surfaceIdSrc == pdu.surfaceIdDest {
+            let Some(s) = surface(gfx, pdu.surfaceIdSrc) else { return ERROR_NOT_FOUND };
+            if let [(x, y)] = to[..] {
+                // A scroll: rows moved in place.
+                s.move_staging(rect, x, y);
+            } else {
+                // A copy may overwrite the source the next one reads: copied out first.
+                s.read_staging_into(rect, &mut p.scratch);
+                for &(x, y) in &to {
+                    s.write_staging(x, y, rect.width, &p.scratch);
+                }
+                if p.scratch.capacity() > SCRATCH_KEPT {
+                    p.scratch = Vec::new();
+                }
+            }
+        } else {
+            // Two surfaces: two boxes in rdpgfx's table, so both can be borrowed.
+            let (Some(src), Some(dst)) = (surface(gfx, pdu.surfaceIdSrc), surface(gfx, pdu.surfaceIdDest)) else {
+                return ERROR_NOT_FOUND;
+            };
             for &(x, y) in &to {
-                dst.write_staging(x, y, rect.width, &rows);
+                src.copy_staging_to(rect, dst, x, y);
             }
         }
         p.ops.push(GfxOp::Copy { src: pdu.surfaceIdSrc, dst: pdu.surfaceIdDest, rect, to });
@@ -1523,6 +1587,33 @@ mod tests {
         p.pixels += 32 * 32;
         p.release(&c);
         assert_eq!((p.h264_pixels, p.pixels), (MAX_H264_PIXELS - 64 * 64, 0), "a surface without a decoder gives back only its pixels");
+    }
+
+    /// Copies in place and between surfaces give what copying the source out first gives,
+    /// for every direction a scroll can take.
+    #[test]
+    fn copies_without_a_temporary_match_copying_out_first() {
+        let painted = |id| {
+            let mut s = surface16(id, 32, 16);
+            for (i, b) in s.staging().iter_mut().enumerate() {
+                *b = (i * 31 + usize::from(id)) as u8;
+            }
+            s
+        };
+        let rect = Rect { x: 6, y: 4, width: 13, height: 7 };
+        for (x, y) in [(6, 4), (6, 0), (6, 9), (0, 4), (19, 4), (2, 1), (10, 8), (0, 9), (19, 0)] {
+            let (mut moved, mut reference) = (painted(1), painted(1));
+            moved.move_staging(rect, x, y);
+            let rows = reference.read_staging(rect);
+            reference.write_staging(x, y, rect.width, &rows);
+            assert!(moved.staging == reference.staging, "in place to ({x}, {y})");
+
+            let (mut src, mut dst, mut expected) = (painted(2), painted(3), painted(3));
+            src.copy_staging_to(rect, &mut dst, x, y);
+            expected.write_staging(x, y, rect.width, &painted(2).read_staging(rect));
+            assert!(dst.staging == expected.staging, "between surfaces to ({x}, {y})");
+            assert!(src.staging == painted(2).staging, "the source is left alone");
+        }
     }
 
     #[test]
