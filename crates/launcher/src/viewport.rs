@@ -548,9 +548,16 @@ impl Viewport {
             // Its tab or window goes next: not with the remote cursor (often hidden as
             // the session ends) left on the pointer.
             self.reset_cursor();
-            if let Some(f) = self.inner.on_closed.borrow().as_ref() {
-                f();
-            }
+            // Called from the main loop, not from here: this may run inside a handler
+            // (render, with the GL state borrowed, sends a Release), and the tab or
+            // window going now would unrealize the area under it, whose handler then
+            // can't borrow that state (a panic across GTK's C frames ends the app).
+            let me = self.clone();
+            glib::idle_add_local_once(move || {
+                if let Some(f) = me.inner.on_closed.borrow().as_ref() {
+                    f();
+                }
+            });
         }
         false
     }
