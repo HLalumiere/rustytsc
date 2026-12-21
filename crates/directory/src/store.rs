@@ -65,6 +65,7 @@ impl Store {
     }
 
     pub fn create_with_cost(path: &Path, dir: Directory, keyring: Option<&dyn Secrets>, password: Option<&str>, cost: Cost) -> Result<Store, Error> {
+        let path = &real_path(path);
         if path.exists() {
             return Err(Error::Exists(path.into()));
         }
@@ -84,6 +85,7 @@ impl Store {
     /// Open `path`: by the keyring if it has a keyring slot and the key is there, else
     /// by `password`. `NeedPassword` when a password would open it but none was given.
     pub fn open(path: &Path, keyring: Option<&dyn Secrets>, password: Option<&str>) -> Result<Store, Error> {
+        let path = &real_path(path);
         let bytes = fs::read(path).map_err(|e| Error::Io(path.into(), e))?;
         let (header, body_at) = format::parse_header(&bytes)?;
         let mut keyring_error = None;
@@ -313,6 +315,26 @@ impl Store {
         let s = Self::create_with_cost(path, dir, None, Some(password), cost)?;
         write_atomic(path, &format::encode(&s.header, &s.key, &s.dir.to_json()))
     }
+}
+
+/// The file a symbolic link at `path` leads to (through any number of links), else
+/// `path`. The directory is saved by renaming a new file over it, which would replace
+/// the link itself: the file it leads to (in a synced folder, say) would no longer get
+/// the changes. Saving, backups and the lock go beside the real file instead.
+fn real_path(path: &Path) -> PathBuf {
+    let mut at = path.to_path_buf();
+    // As many links as the kernel follows (MAXSYMLINKS); a loop ends there.
+    for _ in 0..40 {
+        if !fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink()) {
+            break;
+        }
+        let Ok(to) = fs::read_link(&at) else { break };
+        at = match at.parent() {
+            Some(dir) if to.is_relative() => dir.join(to),
+            _ => to,
+        };
+    }
+    at
 }
 
 fn backup(path: &Path, n: usize) -> PathBuf {
@@ -589,6 +611,31 @@ pub(crate) mod tests {
         // A file removed under us counts as changed too.
         fs::remove_file(&path).unwrap();
         assert!(matches!(a.save(), Err(Error::ChangedOnDisk)));
+    }
+
+    /// A `connections.rtd` that is a link into another folder stays one: saves, backups
+    /// and the lock go beside the file it leads to (review 2026-12-20 #40).
+    #[test]
+    fn a_symlinked_directory_file_stays_a_link() {
+        let t = temp_dir("symlink");
+        let synced = t.join("synced");
+        fs::create_dir(&synced).unwrap();
+        let real = synced.join("connections.rtd");
+        let link = t.join("connections.rtd");
+        std::os::unix::fs::symlink("synced/connections.rtd", &link).unwrap();
+        let k = FakeKeyring::default();
+        // Created through a link that leads nowhere yet.
+        let mut s = Store::create(&link, sample(), Some(&k), None).unwrap();
+        s.save().unwrap();
+        s.dir.add(s.dir.root, Kind::Group, "second").unwrap();
+        s.save().unwrap();
+        assert_eq!(s.path(), real);
+        let mut s = Store::open(&link, Some(&k), None).unwrap();
+        s.dir.add(s.dir.root, Kind::Group, "third").unwrap();
+        s.save().unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert!(Store::open(&real, Some(&k), None).unwrap().dir.find("third").is_ok());
+        assert!(backup(&real, 2).exists() && !backup(&link, 1).exists());
     }
 
     /// Whether the old password opens any backup of `path`.
