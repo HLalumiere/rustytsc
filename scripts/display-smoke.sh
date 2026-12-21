@@ -272,18 +272,19 @@ look() {
 # placed MODE: the frame's box sits where the desktop goes. window: the window's content
 # rect exactly; own: the window's width, down to its bottom (under the launcher's header
 # bar); tab: inside the window, at its right edge. Where it does, its margins in the
-# window are kept (MARGINS: left top right bottom), for stretched.
+# window are kept (MARGINS: left top right bottom), for stretched. PAD=1: the picture is
+# the parity pixel narrower than its place (an odd width), the black column at its right.
 placed() {
-    local x y w h ok
+    local x y w h ok pad=${PAD:-0}
     RECT=$(win_rect)
     read -r x y w h <<< "$RECT"
     case $1 in
-        window) [ "$BOX" = "$RECT" ] ;;
-        own) [ "$BX" = "$x" ] && [ "$BW" = "$w" ] && [ $(( BY + BH )) = $(( y + h )) ] ;;
-        tab) [ $(( BX + BW )) = $(( x + w )) ] && [ "$BY" -ge "$y" ] && [ $(( BY + BH )) -le $(( y + h )) ] ;;
+        window) [ "$BOX" = "$x $y $(( w - pad )) $h" ] ;;
+        own) [ "$BX" = "$x" ] && [ $(( BW + pad )) = "$w" ] && [ $(( BY + BH )) = $(( y + h )) ] ;;
+        tab) [ $(( BX + BW + pad )) = $(( x + w )) ] && [ "$BY" -ge "$y" ] && [ $(( BY + BH )) -le $(( y + h )) ] ;;
     esac
     ok=$?
-    [ $ok = 0 ] && MARGINS="$(( BX - x )) $(( BY - y )) $(( x + w - BX - BW )) $(( y + h - BY - BH ))"
+    [ $ok = 0 ] && MARGINS="$(( BX - x )) $(( BY - y )) $(( x + w - BX - BW - pad )) $(( y + h - BY - BH ))"
     return $ok
 }
 # sharp WHAT NAME MODE [INSET]: the picture is the server's desktop, as big as the frame
@@ -340,28 +341,30 @@ stretched() {
     fi
 }
 # odd WHAT NAME MODE [INSET]: an odd width: the desktop is a pixel narrower (an even width,
-# as MS-RDPEDISP wants) and the picture is stretched by that pixel. Reported as a SKIP
-# naming the issue, while the layout, the size and the place hold; fixed, a PASS.
-ODD_ISSUE="issue #28: an odd-width window or tab shows the remote desktop stretched by one pixel"
+# as MS-RDPEDISP wants), shown 1:1 from the left with a black column at the right, not
+# stretched by that pixel (issue #28). ODD_W: the place's width (the picture's, plus one).
 odd() {
-    local rc t0
+    local rc t0 col
     WIN_T0=
     t0=$(now_ms)
     while :; do
         look "$2" "${4:-0}"; rc=$?
-        [ $rc = 0 ] && break
+        [ $rc = 0 ] && [ "${BW}x${BH}" = "$D" ] && PAD=1 placed "$3" && break
         [ $(( $(now_ms) - t0 )) -ge 3000 ] && break
         sleep 0.25
     done
+    ODD_W=$(( BW + 1 ))
     [ $rc = 2 ] && { fail "$1: $GRID_OUT"; return 1; }
-    placed "$3" || { fail "$1: the picture at $BOX, the window's content at $RECT"; return 1; }
-    if [ $rc = 0 ] && [ "${BW}x${BH}" = "$D" ]; then
-        pass "$1: the $D desktop, 1:1 ($GRID_OUT)"
-    elif [ "$(( BW - 1 ))x$BH" = "$D" ]; then
-        skip "$1: the $D desktop stretched over ${BW}x${BH} ($ODD_ISSUE)"
-    else
-        fail "$1: a ${BW}x${BH} picture for the $D desktop: $GRID_OUT"
+    if [ "$(( BW - 1 ))x$BH" = "$D" ] && placed "$3"; then
+        fail "$1: the $D desktop stretched over ${BW}x${BH}, not 1:1 with a black column"
+        return 1
     fi
+    PAD=1 placed "$3" || { fail "$1: the picture at $BOX, the window's content at $RECT (wanted one pixel narrower)"; return 1; }
+    [ $rc = 0 ] && [ "${BW}x${BH}" = "$D" ] || { fail "$1: a ${BW}x${BH} picture for the $D desktop: $GRID_OUT"; return 1; }
+    # The column at its right, but for the launcher's rounded bottom corner.
+    col=$($PIX "$W/$CASE-$2.ppm" near $(( BX + BW )) "$BY" $(( BX + BW + 1 )) $(( BY + BH - 8 )) 0 0 0 15 0.99) \
+        && pass "$1: the $D desktop, 1:1, and a black column at its right ($GRID_OUT; $col)" \
+        || fail "$1: the $D desktop 1:1, but the column at its right isn't black: $col"
 }
 
 # A pointer that stays (vp waiting): sway hides the pointer when no pointer device is
@@ -645,12 +648,16 @@ if want U14 && case_dirs U14; then
     if app_connected; then
         # The tab's width as the manager opens: odd here (the 1600-px output), even
         # elsewhere maybe.
+        # An odd tab shows the picture one pixel short of its right edge.
         look start 1
-        if [ $(( BW % 2 )) = 1 ]; then odd "U14: the tab as the manager opens (${BW} px wide)" start tab 1
-        else sharp "U14: the tab as the manager opens" start tab 1; fi
+        if PAD=1 placed tab; then
+            odd "U14: the tab as the manager opens ($(( BW + 1 )) px wide)" start tab 1; TABW=$ODD_W
+        else
+            sharp "U14: the tab as the manager opens" start tab 1; TABW=$BW
+        fi
         read -r _ _ MW MH <<< "$(win_rect)"
-        # The manager's size for a 900x600 tab (BW BH: the tab's area now).
-        TW=$(( MW - BW + 900 )) TH=$(( MH - BH + 600 ))
+        # The manager's size for a 900x600 tab (TABW BH: the tab's area now).
+        TW=$(( MW - TABW + 900 )) TH=$(( MH - BH + 600 ))
         if cmd "disp hold on" "disp hold on$"; then
             WHAT="U14: the manager resized, the server holding its size"
             win_cmd "floating enable, resize set $TW $TH"

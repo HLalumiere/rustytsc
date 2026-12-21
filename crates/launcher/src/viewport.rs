@@ -681,8 +681,8 @@ impl Viewport {
     /// Tell the session the area's size, unless it already knows.
     fn send_size(&self) {
         let (w, h, scale) = self.inner.size.get();
-        // An even width, as the desktop needs one (the picture then fills the area to
-        // within a pixel).
+        // An even width, as the desktop needs one: in an odd-width area the picture is
+        // drawn 1:1 with a black column at the right (`picture_size`).
         let want = ((w & !1).max(2), h.max(1));
         if w == 0 || h == 0 || want == self.inner.sent_size.get() {
             return;
@@ -834,20 +834,28 @@ impl Viewport {
         let (fw, fh) = inner.fb.get();
         let (vw, vh) = if fw > 0 && fh > 0 { (fw, fh) } else { (w, h) };
         // Panels come in the session's pixels: framebuffer pixels per one of them.
-        let (dw, _, _) = inner.size.get();
+        let (dw, dh, _) = inner.size.get();
         let k = if dw > 0 { vw as f64 / dw as f64 } else { 1.0 };
+        // The picture's part of the framebuffer, at the top left: all of it, unless the
+        // desktop is a column narrower than the area (see `picture_size`).
+        let (pw, ph) = picture_size(g.size, (dw, dh));
+        let part = |v: i32, p: u32, d: u32| if p == d || d == 0 { v } else { (f64::from(v) * f64::from(p) / f64::from(d)).round() as i32 };
+        let (pw, ph) = (part(vw, pw, dw), part(vh, ph, dh));
         unsafe {
             let gl = &g.gl;
             gl.viewport(0, 0, vw, vh);
             gl.clear_color(0.0, 0.0, 0.0, 1.0);
             gl.clear(glow::COLOR_BUFFER_BIT);
             if g.size != (0, 0) {
+                // GL counts rows from the bottom; what is left of the area stays black.
+                gl.viewport(0, vh - ph, pw, ph);
                 gl.use_program(Some(g.program));
                 gl.uniform_1_i32(g.panel_loc.as_ref(), 0);
                 gl.active_texture(glow::TEXTURE0);
                 gl.bind_texture(glow::TEXTURE_2D, Some(g.texture));
                 gl.bind_vertex_array(Some(g.vao));
                 gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+                gl.viewport(0, 0, vw, vh);
             }
             if let Some(p) = inner.panel.borrow_mut().as_mut() {
                 draw_panel(g, false, p, (vw, vh), k);
@@ -1013,10 +1021,14 @@ impl Viewport {
         area.add_controller(scroll);
     }
 
-    /// The pointer at `x`, `y` (logical pixels in the area): to device pixels.
+    /// The pointer at `x`, `y` (logical pixels in the area): to device pixels, then to the
+    /// pixels of the session's picture where it is drawn (see `render`), which is what
+    /// the session places on the desktop.
     fn pointer(&self, x: f64, y: f64) {
-        let (_, _, scale) = self.inner.size.get();
-        self.send(&ToSession::Pointer { x: x * scale, y: y * scale });
+        let (dw, dh, scale) = self.inner.size.get();
+        let tex = self.inner.gl.borrow().as_ref().map_or((0, 0), |g| g.size);
+        let (x, y) = to_picture((x * scale, y * scale), tex, picture_size(tex, (dw, dh)));
+        self.send(&ToSession::Pointer { x, y });
     }
 }
 
@@ -1133,6 +1145,25 @@ unsafe fn draw_panel(g: &mut Gl, test: bool, p: &mut Panel, view: (i32, i32), k:
     gl.viewport(0, 0, view.0, view.1);
 }
 
+/// The device pixels, from the top left, that the session's picture (`tex` pixels) is
+/// drawn over in an area of `area` device pixels. The session is asked for the area's
+/// width rounded down to even (`send_size`: the desktop needs one), so in an odd-width
+/// area a picture of that width is drawn 1:1, its last column left black, rather than
+/// stretched by one pixel and blurred (#28). Any other difference (a resize the session
+/// hasn't followed yet, a desktop too small or too large for the area) scales it over
+/// the whole area. The height is asked for as it is.
+fn picture_size(tex: (u32, u32), area: (u32, u32)) -> (u32, u32) {
+    let w = if area.0 % 2 == 1 && tex.0 > 0 && tex.0 == area.0 - 1 { tex.0 } else { area.0 };
+    (w, area.1)
+}
+
+/// A point `p` in the area's device pixels as one of the session's picture (`tex`
+/// pixels), drawn over `pic` device pixels from the top left.
+fn to_picture(p: (f64, f64), tex: (u32, u32), pic: (u32, u32)) -> (f64, f64) {
+    let along = |v: f64, t: u32, d: u32| if t == 0 || d == 0 || t == d { v } else { v * f64::from(t) / f64::from(d) };
+    (along(p.0, tex.0, pic.0), along(p.1, tex.1, pic.1))
+}
+
 /// A size in logical pixels as device pixels at `scale`.
 fn device_size((w, h): (i32, i32), scale: f64) -> (u32, u32) {
     let px = |v: i32| (v.max(0) as f64 * scale).round() as u32;
@@ -1231,6 +1262,35 @@ mod tests {
         let mut big = vec![r(u32::MAX - 1, 0, 10, 1); MAX_DAMAGE + 1];
         cap_damage(&mut big);
         assert_eq!(big, vec![r(u32::MAX - 1, 0, 1, 1)]);
+    }
+
+    #[test]
+    fn an_odd_width_shows_the_even_desktop_one_to_one() {
+        // U14: a 1279-px tab, the desktop asked for at 1278.
+        assert_eq!(picture_size((1278, 873), (1279, 873)), (1278, 873));
+        assert_eq!(picture_size((1280, 873), (1280, 873)), (1280, 873));
+        // Any other difference scales over the whole area: a resize not followed yet,
+        // a desktop wider than the area, an even area with an odd-width picture.
+        assert_eq!(picture_size((1000, 700), (1279, 873)), (1279, 873));
+        assert_eq!(picture_size((1280, 873), (1279, 873)), (1279, 873));
+        assert_eq!(picture_size((1279, 873), (1280, 873)), (1280, 873));
+        // The height is asked for as it is: a picture a row shorter is scaled.
+        assert_eq!(picture_size((1278, 872), (1279, 873)), (1278, 873));
+        assert_eq!(picture_size((0, 0), (1, 1)), (1, 1));
+        assert_eq!(picture_size((0, 0), (0, 0)), (0, 0));
+    }
+
+    #[test]
+    fn the_pointer_follows_the_picture() {
+        // Drawn 1:1: the same pixel, the black column past the desktop's last.
+        let pic = picture_size((1278, 873), (1279, 873));
+        assert_eq!(to_picture((100.0, 50.0), (1278, 873), pic), (100.0, 50.0));
+        assert_eq!(to_picture((1278.5, 872.5), (1278, 873), pic), (1278.5, 872.5));
+        // Scaled: the same place on the picture.
+        let pic = picture_size((640, 400), (1280, 800));
+        assert_eq!(to_picture((1000.0, 600.0), (640, 400), pic), (500.0, 300.0));
+        // No picture yet: as it is.
+        assert_eq!(to_picture((7.0, 9.0), (0, 0), (1280, 800)), (7.0, 9.0));
     }
 
     #[test]
