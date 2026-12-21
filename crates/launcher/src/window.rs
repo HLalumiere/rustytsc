@@ -340,7 +340,8 @@ impl Dialog {
     /// Whether the directory entry it edits has changes Save would write.
     pub fn has_changes(&self) -> bool {
         let Some(e) = &self.entry else { return false };
-        let typed = zeroize::Zeroizing::new(e.password.text().to_string());
+        // Read without an unwiped copy (`text()` makes one).
+        let typed = crate::prompts::secret_text(&e.password);
         entry_changes(&self.doc.borrow().file, &e.base, e.own_account.as_ref(), &typed, e.forget.get()) != e.initial
     }
 
