@@ -101,8 +101,8 @@ impl Remote {
         self.show != SW_HIDE && !self.cloaked && (self.show != SW_MINIMIZE || !self.is_popup()) && self.size.0 > 0 && self.size.1 > 0 && self.style & WS_CHILD == 0 && !self.is_overlay(screen)
     }
 
-    /// A see-through layer as wide or as tall as a whole screen (`screen`: the smallest
-    /// monitor): Windows' invisible overlays, such as Windows 11's Snap Layouts bar while
+    /// A see-through layer as wide or as tall as a whole screen (`screen`: its monitor's,
+    /// see [`overlay_screen`]): Windows' invisible overlays, such as Windows 11's Snap Layouts bar while
     /// a window is dragged. Menus and tooltips are never that big. Without alpha they
     /// would show black or white, so they aren't shown.
     fn is_overlay(&self, screen: (u32, u32)) -> bool {
@@ -140,12 +140,23 @@ fn is_popup_style(style: u32, ex_style: u32, owner: u32) -> bool {
 /// A rectangle by its edges: left, top, right, bottom.
 type Edges = (i32, i32, i32, i32);
 
+/// The monitor under the middle of a remote window at `offset`, of `size`.
+fn monitor_at(monitors: &[Edges], offset: (i32, i32), size: (u32, u32)) -> Option<Edges> {
+    let mid = (offset.0 + (size.0 / 2) as i32, offset.1 + (size.1 / 2) as i32);
+    monitors.iter().find(|m| (m.0..m.2).contains(&mid.0) && (m.1..m.3).contains(&mid.1)).copied()
+}
+
+/// The screen a window at `offset`, of `size`, is measured against as an overlay: its
+/// monitor, else `smallest` (the smallest monitor's size, or the desktop's).
+fn overlay_screen(monitors: &[Edges], offset: (i32, i32), size: (u32, u32), smallest: (u32, u32)) -> (u32, u32) {
+    monitor_at(monitors, offset, size).map_or(smallest, |m| ((m.2 - m.0).max(1) as u32, (m.3 - m.1).max(1) as u32))
+}
+
 /// The work area for a window maximized locally at `size` (remote pixels): the monitor
 /// under the remote window's middle (at `offset`, of `remote_size`), cut to `size` from
 /// its top-left corner. The monitor and the area; `None` if no monitor holds it.
 fn work_area_for(monitors: &[Edges], offset: (i32, i32), remote_size: (u32, u32), size: (u32, u32)) -> Option<(Edges, Edges)> {
-    let mid = (offset.0 + (remote_size.0 / 2) as i32, offset.1 + (remote_size.1 / 2) as i32);
-    let m = *monitors.iter().find(|m| (m.0..m.2).contains(&mid.0) && (m.1..m.3).contains(&mid.1))?;
+    let m = monitor_at(monitors, offset, remote_size)?;
     let right = (m.0 + size.0 as i32).min(m.2);
     let bottom = (m.1 + size.1 as i32).min(m.3);
     (right > m.0 && bottom > m.1).then_some((m, (m.0, m.1, right, bottom)))
@@ -1168,8 +1179,8 @@ impl App {
             let Self { rail, compositor, xdg_shell, subcompositor, viewporter, title: app_title, loop_handle, toplevel_icons, pool, .. } = self;
             let Some(rail) = rail.as_mut() else { return };
             let scale = rail.scale();
-            let screen = rail.screen.unwrap_or(desk);
             let Some(r) = rail.windows.get(&id) else { return };
+            let screen = overlay_screen(&rail.monitors, r.offset, r.size, rail.screen.unwrap_or(desk));
             let (visible, is_popup, size, offset, owner, show) = (r.visible(screen), r.is_popup(), r.size, r.offset, r.owner, r.show);
             let title = if r.title.is_empty() { app_title.clone() } else { r.title.clone() };
             // The toplevel it is on now, if a popup, with that one's remote position.
@@ -2079,6 +2090,24 @@ mod tests {
         // Never maximized locally, nothing asked: nothing to undo.
         assert!(!unmaximize_now(SW_MAXIMIZE, 5, false, false));
         assert!(!unmaximize_now(SW_MAXIMIZE, SW_MINIMIZE, true, false));
+    }
+
+    #[test]
+    fn overlays_are_measured_against_their_own_monitor() {
+        // 2560x1440 beside a portrait 1080x1920: the smallest sides are 1080 and 1440.
+        let mons = [(0, 0, 2560, 1440), (2560, 0, 3640, 1920)];
+        let smallest = (1080, 1440);
+        let layered = |offset, size| Remote { show: 5, style: WS_POPUP, ex_style: 0x0008_0000, offset, size, ..Default::default() };
+        // A 1200 px wide layered drop-down on the big monitor shows.
+        let menu = layered((100, 100), (1200, 400));
+        assert!(menu.visible(overlay_screen(&mons, menu.offset, menu.size, smallest)));
+        // Snap Layouts' overlay, as wide as its monitor, doesn't.
+        let snap = layered((0, 0), (2560, 200));
+        assert!(!snap.visible(overlay_screen(&mons, snap.offset, snap.size, smallest)));
+        let snap = layered((2560, 0), (1080, 200));
+        assert!(!snap.visible(overlay_screen(&mons, snap.offset, snap.size, smallest)));
+        // Off every monitor: against the smallest.
+        assert_eq!(overlay_screen(&mons, (9000, 0), (10, 10), smallest), smallest);
     }
 
     #[test]
