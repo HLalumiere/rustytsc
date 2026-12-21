@@ -582,7 +582,7 @@ unsafe fn session_loop(
                     send_input(ctx, ev)
                 }
                 Ok(Command::Clip(c)) => crate::clipboard::send(ctx, c),
-                Ok(Command::Resize(w, h)) => state(ctx).display.request(w, h),
+                Ok(Command::Resize(w, h)) => state(ctx).display.request(w, h, crate::display::Scale::of(&SettingsRef::from_raw((*ctx).settings))),
                 Ok(Command::GfxAck(id)) => crate::gfx::ack(&state(ctx).gfx_acks, id),
                 Ok(Command::Display(on)) => {
                     if on == hidden {
@@ -669,7 +669,7 @@ unsafe fn drop_stale_commands(ctx: *mut sys::rdpContext, rx: &Receiver<Command>,
             Ok(Command::Input(ev, _)) => *locks = ev.toggle_states().unwrap_or(*locks),
             Ok(Command::Clip(_) | Command::GfxAck(_) | Command::Rail(_)) => {}
             Ok(Command::Display(on)) => *hidden = !on,
-            Ok(Command::Resize(w, h)) => state(ctx).display.request(w, h),
+            Ok(Command::Resize(w, h)) => state(ctx).display.request(w, h, crate::display::Scale::of(&SettingsRef::from_raw((*ctx).settings))),
             Ok(Command::Layout(l)) => state(ctx).display.request_layout(&l),
             Ok(Command::Disconnect) | Err(TryRecvError::Disconnected) => {
                 state(ctx).request_disconnect();
