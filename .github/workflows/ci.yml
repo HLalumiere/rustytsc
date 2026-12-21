@@ -1,5 +1,7 @@
-# Build, unit tests and clippy on every push and pull request; `cargo audit` too, and
-# once a week for advisories published since.
+# Build, unit tests, clippy, the smoke tests and the packages when main changes (a merge)
+# and for a release tag; `cargo audit` too, and once a week for advisories published
+# since. Pushes to other branches and pull requests run nothing; a run on another branch
+# can still be started by hand (workflow_dispatch).
 #
 # Every action is pinned to a commit and every container image to a digest, the tag or
 # branch they were taken from in a comment or beside the digest: a tag moved upstream
@@ -10,7 +12,9 @@ name: CI
 
 on:
   push:
-  pull_request:
+    branches: [main]
+    # The release jobs run for these.
+    tags: ["v*"]
   schedule:
     - cron: "17 5 * * 1"
   workflow_dispatch:
