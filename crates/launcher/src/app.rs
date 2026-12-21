@@ -543,16 +543,26 @@ impl Launcher {
         // Lines from the session, read on a thread and handled here.
         let (tx, rx) = async_channel::unbounded::<ToLauncher>();
         std::thread::spawn(move || {
+            // When reading stops, the socket closes: the session's questions then fail
+            // closed instead of waiting for answers that would never come.
+            let closer = reader.try_clone().ok();
             let mut r = LineReader::new(reader);
             while let Ok(Some(line)) = r.read_line() {
-                match ToLauncher::decode(&line) {
-                    Some(m) => {
+                match promptproto::from_session(&line) {
+                    Ok(Some(m)) => {
                         if tx.send_blocking(m).is_err() {
                             break;
                         }
                     }
-                    None => eprintln!("session {id}: a line that isn't a message"),
+                    Ok(None) => {}
+                    Err(e) => {
+                        eprintln!("session {id}: {e}; its prompts are closed");
+                        break;
+                    }
                 }
+            }
+            if let Some(s) = closer {
+                let _ = s.shutdown(std::net::Shutdown::Both);
             }
         });
         let me = self.me.clone();

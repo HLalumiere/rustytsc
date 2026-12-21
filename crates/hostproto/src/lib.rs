@@ -27,7 +27,8 @@ pub mod shm;
 /// The session's option naming its end of the host socket.
 pub const OPTION: &str = "--host-fd";
 
-/// The protocol version, sent in [`ToApp::Hello`]; the app refuses another.
+/// The protocol version, sent in [`ToApp::Hello`]; the app refuses another. Hello's
+/// payload starts with it whatever the version, so another's Hello still reads as one.
 pub const VERSION: u16 = 6;
 
 /// The largest message (header excluded): a 512 × 512 cursor, or a clipboard chunk.
@@ -602,7 +603,15 @@ impl Message for ToApp {
             no_fds(&fds)?;
         }
         let m = match tag {
-            1 => ToApp::Hello { version: r.u16()?, dmabuf: r.bool()?, own_window: r.bool()?, fullscreen: r.bool()? },
+            1 => {
+                let version = r.u16()?;
+                if version != VERSION {
+                    // The rest may have another shape: only the version, for the app to
+                    // refuse by name rather than as a malformed message.
+                    return Ok(ToApp::Hello { version, dmabuf: false, own_window: false, fullscreen: false });
+                }
+                ToApp::Hello { version, dmabuf: r.bool()?, own_window: r.bool()?, fullscreen: r.bool()? }
+            }
             2 => {
                 let serial = r.u32()?;
                 let kind = match r.u8()? {
@@ -1273,6 +1282,18 @@ mod tests {
         ] {
             round_session(m);
         }
+    }
+
+    /// Another version's Hello, whatever else it holds, reads as a Hello of that version.
+    #[test]
+    fn another_versions_hello_still_says_its_version() {
+        for rest in [&[][..], &[1][..], &[1, 0, 1, 1, 9, 9][..]] {
+            let payload: Vec<u8> = (VERSION + 1).to_le_bytes().iter().chain(rest).copied().collect();
+            assert!(matches!(ToApp::decode(1, &payload, Vec::new()), Ok(ToApp::Hello { version, .. }) if version == VERSION + 1), "{rest:?}");
+        }
+        // This version's is checked as before.
+        let payload: Vec<u8> = VERSION.to_le_bytes().iter().chain(&[1, 0]).copied().collect();
+        assert!(ToApp::decode(1, &payload, Vec::new()).is_err());
     }
 
     #[test]
