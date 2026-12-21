@@ -149,6 +149,7 @@ impl App {
         }
         if let (Some(icon), Some(p)) = (cursor, &self.pointer) {
             let _ = p.set_cursor(&self.conn, icon);
+            self.cursor_shown = None;
         }
         if let Some((a, serial)) = action {
             self.frame_action(a, serial);

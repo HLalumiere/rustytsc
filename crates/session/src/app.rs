@@ -266,6 +266,9 @@ pub struct App {
     pointer_serial: Option<u32>,
     /// Surface (and viewport) for server cursor images, made on first use.
     cursor_surface: Option<(wl_surface::WlSurface, Option<WpViewport>)>,
+    /// What the cursor surface shows, as set: the pointer serial, the image (`None`:
+    /// hidden) and the scale ratio. The same again needs no new buffer.
+    cursor_shown: Option<(u32, Option<Arc<CursorImage>>, u64)>,
     /// Keeps the shown cursor's shm buffer alive.
     cursor_buf: Option<Buffer>,
     clip: clip::Clip,
@@ -422,6 +425,7 @@ impl App {
             cursor: CursorShape::Default,
             pointer_serial: None,
             cursor_surface: None,
+            cursor_shown: None,
             cursor_buf: None,
             clip: clip::Clip::new(DataDeviceManagerState::bind(globals, qh).ok()),
             shortcuts: shortcuts::Shortcuts::new(globals, qh),
@@ -1128,6 +1132,7 @@ impl App {
         let (Some(serial), Some(p)) = (self.pointer_serial, &self.pointer) else { return };
         if let Some(icon) = self.rail_edge_cursor() {
             let _ = p.set_cursor(&self.conn, icon);
+            self.cursor_shown = None;
             return;
         }
         // Relative mouse mode hides the local cursor while the pointer is locked.
@@ -1135,6 +1140,7 @@ impl App {
         let img = match &shape {
             CursorShape::Default => {
                 let _ = p.set_cursor(&self.conn, CursorIcon::Default);
+                self.cursor_shown = None;
                 return;
             }
             // A single transparent pixel, on every compositor: WSLg ignores "no cursor"
@@ -1165,6 +1171,17 @@ impl App {
         // viewport doesn't count), and the hotspot as given: a RemoteApp cursor drawn at
         // 200 % goes in halved, with its hotspot in screen pixels: the full-size image's
         // hotspot, not the halved one's doubled again (which loses its odd pixel).
+        let shown = (serial, matches!(shape, CursorShape::Image(_)).then(|| img.clone()), ratio.to_bits());
+        let same = |a: &(u32, Option<Arc<CursorImage>>, u64)| {
+            a.0 == shown.0 && a.2 == shown.2 && match (&a.1, &shown.1) {
+                (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+                (None, None) => true,
+                _ => false,
+            }
+        };
+        if self.cursor_shown.as_ref().is_some_and(same) {
+            return;
+        }
         let hotspot = (img.hotspot_x, img.hotspot_y);
         let (img, ratio) = match (self.rail_scale(), caps::is_wslg()) {
             (Some(s), true) if s.round() >= 2.0 => (Arc::new(img.shrunk(s.round() as u32)), 1.0),
@@ -1203,6 +1220,7 @@ impl App {
         let hy = (hotspot.1 as f64 * scale).round() as i32;
         p.pointer().set_cursor(serial, Some(surface), hx, hy);
         self.cursor_buf = Some(buffer);
+        self.cursor_shown = Some(shown);
     }
 
     /// Surface-local logical coordinates to framebuffer pixels (the surface may be
