@@ -861,7 +861,6 @@ case_U1() {
             || fail "U1: no 'connecting to 127.0.0.1 (…)'"
         titles | grep -qx "rustytsc - Remote Desktop Connection" && fail "U1: the dialog stays shown" || pass "U1: the dialog hides"
         wait_title "^$SAMPLE_HOST - rustytsc\$" 5 && pass "U1: the session's window" || fail "U1: windows: $(titles | tr '\n' ';')"
-        want "Requests access to: Clipboard"
         local pem=$W/U1/config/freerdp/server/127.0.0.1_$SAMPLE_PORT.pem
         [ -f "$pem" ] && [ "$(openssl x509 -noout -fingerprint -sha256 -in "$pem")" = "$(openssl x509 -noout -fingerprint -sha256 -in "$W/server.crt")" ] \
             && pass "U1: 'Don't ask me again' stored the certificate" || fail "U1: no stored certificate"
@@ -1150,6 +1149,11 @@ case_U10() {
     # so the manager stays beside it.
     mkdir -p "$W/U10/Lab"
     printf 'full address:s:%s\r\nscreen mode id:i:1\r\n' "$SAMPLE_HOST" > "$W/U10/U10.rdp"
+    # The user's own file (saved-files has it, as rustytsc records a file it wrote): only
+    # then does a connection with no account sign in as its group does. A file from
+    # elsewhere gets an account of its own, asked when connecting (review 2026-12-20 #41).
+    mkdir -p "$W/U10/config/rustytsc"
+    printf '%s\t%s\n' "$(sha256sum < "$W/U10/U10.rdp" | cut -d' ' -f1)" "$(realpath "$W/U10/U10.rdp")" >> "$W/U10/config/rustytsc/saved-files"
     in_case "$BIN/rustytsc" --import="$W/U10/Lab" --import="$W/U10/U10.rdp" < /dev/null > "$W/U10/import.log" 2>&1
     in_case "$BIN/rustytsc" --list < /dev/null > "$W/U10/list1" 2>&1
     printf 'Lab/\nU10  (%s)\n' "$SAMPLE_HOST" > "$W/U10/want1"

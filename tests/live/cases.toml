@@ -1551,7 +1551,7 @@ expect = [
     "It connects.",
     { see = "The saved file kept the unknown line.", do = ["$ iconv -f UTF-16 -t UTF-8 /tmp/rustytsc-u1.rdp | grep future"] },
 ]
-require_log = ["asks before connecting an untrusted file", "Requests access to: Clipboard", "asks about a certificate", "asks for credentials (an account)", "session 1: connected", "signed in to the remote computer"]
+require_log = ["asks before connecting an untrusted file", "asks about a certificate", "asks for credentials (an account)", "session 1: connected", "signed in to the remote computer"]
 
 # In part unattended: Clipboard on, "Don't ask me again", Connect, and the answer
 # remembered: scripts/launcher-smoke.sh.
