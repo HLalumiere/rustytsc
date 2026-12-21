@@ -25,6 +25,30 @@ pub trait Secrets {
     fn clear(&self, id: &[u8; 16]) -> Result<(), String>;
 }
 
+/// A new password's salt and the key Argon2id derives from it: the slow part of setting
+/// a password (64 MiB, a few hundred milliseconds), which needs no store, so that it can
+/// run off a thread that must stay responsive. See [`Store::set_derived_password`].
+pub struct DerivedPassword {
+    salt: [u8; 16],
+    cost: Cost,
+    key: Zeroizing<[u8; KEY_LEN]>,
+}
+
+impl DerivedPassword {
+    pub fn new(password: &str) -> Result<DerivedPassword, Error> {
+        DerivedPassword::with_cost(password, Cost::DEFAULT)
+    }
+
+    pub fn with_cost(password: &str, cost: Cost) -> Result<DerivedPassword, Error> {
+        if password.is_empty() {
+            return Err(Error::Invalid("the password can't be empty".into()));
+        }
+        let salt: [u8; 16] = crypto::random();
+        let key = crypto::derive(password, &salt, cost).map_err(Error::Invalid)?;
+        Ok(DerivedPassword { salt, cost, key })
+    }
+}
+
 /// `$XDG_DATA_HOME/rustytsc/connections.rtd` (`~/.local/share/...` by default).
 pub fn default_path() -> PathBuf {
     let base = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share"));
@@ -147,30 +171,22 @@ impl Store {
     }
 
     pub fn set_password_with_cost(&mut self, password: Option<&str>, cost: Cost, keyring: Option<&dyn Secrets>) -> Result<(), Error> {
-        match password {
-            Some("") => return Err(Error::Invalid("the password can't be empty".into())),
-            None if !self.has_keyring() => return Err(Error::Invalid("without a password, only the keyring opens the directory; add it first".into())),
-            _ => {}
+        let derived = password.map(|p| DerivedPassword::with_cost(p, cost)).transpose()?;
+        self.set_derived_password(derived, keyring)
+    }
+
+    /// As [`set_password`](Self::set_password), with the new password's key derived
+    /// beforehand ([`DerivedPassword::new`], which may run on another thread).
+    pub fn set_derived_password(&mut self, password: Option<DerivedPassword>, keyring: Option<&dyn Secrets>) -> Result<(), Error> {
+        if password.is_none() && !self.has_keyring() {
+            return Err(Error::Invalid("without a password, only the keyring opens the directory; add it first".into()));
         }
         if self.has_password() {
             self.rekey(keyring)?;
         }
-        match password {
-            Some(p) => {
-                if p.is_empty() {
-                    return Err(Error::Invalid("the password can't be empty".into()));
-                }
-                let salt: [u8; 16] = crypto::random();
-                let w = crypto::derive(p, &salt, cost).map_err(Error::Invalid)?;
-                self.header.slots.retain(|s| !matches!(s.kind, SlotKind::Password { .. }));
-                self.header.slots.push(Slot::wrap(&self.header.id, SlotKind::Password { salt, cost }, &w, &self.key));
-            }
-            None => {
-                if !self.has_keyring() {
-                    return Err(Error::Invalid("without a password, only the keyring opens the directory; add it first".into()));
-                }
-                self.header.slots.retain(|s| !matches!(s.kind, SlotKind::Password { .. }));
-            }
+        self.header.slots.retain(|s| !matches!(s.kind, SlotKind::Password { .. }));
+        if let Some(p) = password {
+            self.header.slots.push(Slot::wrap(&self.header.id, SlotKind::Password { salt: p.salt, cost: p.cost }, &p.key, &self.key));
         }
         Ok(())
     }
@@ -482,6 +498,23 @@ pub(crate) mod tests {
         s.set_password(None, Some(&k)).unwrap();
         s.save().unwrap();
         Store::open(&path, Some(&k), None).unwrap();
+    }
+
+    #[test]
+    fn a_password_derived_ahead_opens_the_directory() {
+        let t = temp_dir("derived");
+        let path = t.join("c.rtd");
+        let k = FakeKeyring::default();
+        let mut s = Store::create(&path, sample(), Some(&k), None).unwrap();
+        assert!(DerivedPassword::with_cost("", TEST_COST).is_err(), "no empty password");
+        // Derived on another thread, as the app does, then set here.
+        let d = std::thread::spawn(|| DerivedPassword::with_cost("ahead", TEST_COST)).join().unwrap().unwrap();
+        s.set_derived_password(Some(d), Some(&k)).unwrap();
+        s.save().unwrap();
+        Store::open(&path, None, Some("ahead")).unwrap();
+        assert!(matches!(Store::open(&path, None, Some("other")), Err(Error::WrongPassword)));
+        s.remove_keyring(&k).unwrap();
+        assert!(s.set_derived_password(None, None).is_err(), "the password is now the only way in");
     }
 
     #[test]
