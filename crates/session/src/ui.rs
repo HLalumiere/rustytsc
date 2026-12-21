@@ -526,7 +526,7 @@ mod tests {
         for scale in [1.0, 2.5, 4.5, 6.0] {
             let img = text_panel(&["x".to_string()], buffer_scale(scale)).unwrap();
             let b = buffer_scale(scale) as u32;
-            assert!(img.width % b == 0 && img.height % b == 0, "{scale}");
+            assert!(img.width.is_multiple_of(b) && img.height.is_multiple_of(b), "{scale}");
         }
     }
 
