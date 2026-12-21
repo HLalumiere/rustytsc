@@ -55,7 +55,7 @@ All of these clients build on FreeRDP, as rustytsc does. What each one does, as 
 December 2026, from each project's source and release notes (links below). Corrections
 are welcome.
 
-| | **rustytsc 0.86** | Remmina 1.4.44 | xfreerdp 3.35 | GNOME Connections 51 | KRDC 26.12 |
+| | **rustytsc 1.0** | Remmina 1.4.44 | xfreerdp 3.35 | GNOME Connections 51 | KRDC 26.12 |
 |---|---|---|---|---|---|
 | Runs natively on Wayland | **Yes (GTK4)** | Yes (GTK3) | No, through XWayland [^sdl] | Yes (GTK3) | Yes (Qt 6) |
 | Full screen on several monitors | **Yes, with the monitors you pick, or spanned** | Yes, since 1.4.44 | Yes | No | Yes, since 26.12 |
