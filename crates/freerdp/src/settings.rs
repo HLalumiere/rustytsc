@@ -530,12 +530,16 @@ fn drives_mapped(file: &rdpfile::RdpFile, strict: bool, resolve: impl Fn(&str) -
         return None;
     }
     let source = if list.is_empty() { "*" } else { list };
-    // The folder FreeRDP gets for an absolute path, or why it gets none.
+    // The folder FreeRDP gets for an absolute path, or why it gets none. A real path comes
+    // from the links on disk, not the file's list, so it may hold what the list is made
+    // of: `;` splits items, `name(path)` names one, and a control character could reach
+    // the remembered answer. Shared, it would be read again as some other list.
     let folder = |p: &str| -> Result<String, &'static str> {
         let real = resolve(p).ok_or("no such folder")?;
         match strict {
             false => Ok(p.to_string()),
             true if real == "/" => Err("the whole file system"),
+            true if real.contains([';', '(', ')']) || real.chars().any(char::is_control) => Err("its real path holds ';', '(', ')' or a control character"),
             true => Ok(real),
         }
     };
@@ -705,6 +709,27 @@ x(/) (the whole file system), /(x) (the whole file system), /data/.. (the whole 
         // What the mapping gives maps to itself, as the session applies it again.
         let again = drives_mapped(&d.file, true, |p| resolve(p).or_else(|| (p == "Documents").then(|| p.to_string()))).unwrap();
         assert_eq!(again.shared, d.shared);
+    }
+
+    /// Review 2026-12-20 #69 (fix review): a link whose real path holds list syntax or a
+    /// control character isn't shared, since the list would read it as something else
+    /// (`/srv/a(b)` as `/srv/a` named `b`).
+    #[test]
+    fn an_untrusted_file_shares_no_real_path_the_list_would_split() {
+        let f = |s: &str| rdpfile::RdpFile::parse_str(s);
+        let resolve = |p: &str| match p {
+            "/l1" => Some("/srv/a(b)".to_string()),
+            "/l2" => Some("/srv/x;/".to_string()),
+            "/l3" => Some("/srv/x\nevil.example\t\tdrives".to_string()),
+            "/l4" => Some("/srv/ok".to_string()),
+            _ => None,
+        };
+        let d = drives_mapped(&f("drivestoredirect:s:/l1;/l2;/l3;n(/l3);/l4;m(/l4)\n"), true, resolve).unwrap();
+        assert_eq!(d.shared, ["/srv/ok", "m(/srv/ok)"]);
+        assert_eq!(d.skipped.len(), 4, "{:?}", d.skipped);
+        assert!(d.skipped.iter().all(|s| s.contains("its real path holds")), "{:?}", d.skipped);
+        // A file the user wrote names its folders as written.
+        assert_eq!(drives_mapped(&f("drivestoredirect:s:/l1\n"), false, resolve).unwrap().shared, ["/l1"]);
     }
 
     /// Every setting the catalog applies by FreeRDP name exists, has a type its `.rdp`
