@@ -215,7 +215,7 @@ Diagnostics:
   --debug=TOPICS           log details: clip, audio, stats, window, frames, rail, host, cursor
                            (comma-separated); the RUSTYTSC_DEBUG environment
                            variable adds topics the same way
-  --log-level=LEVEL       FreeRDP's log level: trace, debug, info, warn, error, fatal, off
+  --log-level=LEVEL        FreeRDP's log level: trace, debug, info, warn, error, fatal, off
   --log-filter=FILTER      FreeRDP's log filter (com.freerdp.channels.rdpsnd:DEBUG,...)
   --log-file=PATH          write the log to this file instead of the terminal
   --list-devices           list the monitors and USB devices to choose from, and exit
@@ -589,6 +589,26 @@ fn fingerprint(v: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review 2026-12-20 #45 (fix review): every `--` option's text starts in the same
+    /// column, as do mstsc's switches' in theirs.
+    #[test]
+    fn the_help_columns_line_up() {
+        for line in USAGE.lines() {
+            let (prefix, column) = match line {
+                l if l.starts_with("  --") => ("  --", 27),
+                l if l.starts_with("  /") => ("  /", 23),
+                _ => continue,
+            };
+            // The text follows two spaces or more (one after an option that fills its
+            // column, as `--location`'s); `/w:width /h:height` holds one in its name.
+            let gap = line[prefix.len()..].find("  ").or_else(|| line[prefix.len()..].find(' ')).map(|i| i + prefix.len());
+            if let Some(gap) = gap {
+                let text = line[gap..].trim_start();
+                assert_eq!(line.len() - text.len(), column, "{line}");
+            }
+        }
+    }
 
     #[test]
     fn file_options_come_before_the_command_line() {

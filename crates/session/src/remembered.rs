@@ -6,7 +6,8 @@
 //! Kept in `$XDG_CONFIG_HOME/rustytsc/consent` (else `~/.config/rustytsc/consent`), one
 //! line per place: host, gateway, what was asked for, what was allowed, KDC proxy, then
 //! `scope` and what each list redirection shared then, as `name=item;item` (tab-separated;
-//! redirections by name, comma-separated; a line without the KDC proxy has none). A line
+//! redirections by name, comma-separated; a line without the KDC proxy has none; an
+//! answer whose items hold a tab, a line break or a `;` isn't kept). A line
 //! from before scopes were kept holds for no list redirection: a file asking for drives,
 //! devices or cameras is asked about again. Not read or written with `/public`.
 
@@ -15,8 +16,8 @@ use std::path::PathBuf;
 use rdpfile::trust::{Assessment, Redirection};
 
 /// Where a file connects and signs in: its computer (lower case, with the port unless
-/// 3389), its gateway (lower case, empty for none) and its KDC proxy (as written, empty
-/// for none), which gets the Kerberos requests.
+/// 3389, an IPv6 address then in brackets), its gateway (lower case, empty for none)
+/// and its KDC proxy (as written, empty for none), which gets the Kerberos requests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Place {
     pub host: String,
@@ -29,7 +30,10 @@ impl Place {
     /// stored on one line (control characters: nothing is remembered for those).
     pub fn of(a: &Assessment) -> Option<Self> {
         let t = a.target.as_ref()?;
-        let host = if t.port == rdpfile::DEFAULT_PORT { t.host.to_lowercase() } else { format!("{}:{}", t.host.to_lowercase(), t.port) };
+        // As the address is written: an IPv6 host with a port is bracketed, so
+        // `[fd00::5]:3390` and the host `fd00::5:3390` on 3389 are two places. Names and
+        // IPv4 addresses keep the form they were kept in before.
+        let host = t.to_string().to_lowercase();
         let gateway = a.gateway.as_deref().unwrap_or("").to_lowercase();
         let kdc_proxy = a.kdc_proxy.clone().unwrap_or_default();
         let ok = |s: &str| !s.is_empty() && !s.chars().any(char::is_control);
@@ -55,6 +59,14 @@ type Scopes = Vec<(Redirection, Vec<String>)>;
 /// The field that starts the scopes on a line.
 const SCOPE: &str = "scope";
 
+/// Whether a scope item can be kept on a line: tabs and line breaks end fields and
+/// lines, and `;` separates items, so an item holding one would read back as other
+/// items, or as another redirection's scope (a device named `x<TAB>usb=*` would widen
+/// the USB answer to every device). Such an answer isn't remembered.
+fn storable(item: &str) -> bool {
+    !item.contains(';') && !item.chars().any(char::is_control)
+}
+
 /// Whether a file asking for `asked` stays within `kept`: `*` covers everything.
 fn within(asked: &[String], kept: &[String]) -> bool {
     kept.iter().any(|k| k == "*") || asked.iter().all(|a| kept.contains(a))
@@ -78,6 +90,7 @@ fn parse(text: &str) -> Vec<Answer> {
                 [h, g, r, a, k, SCOPE, ref rest @ ..] => (h, g, r, a, k, Some(rest)),
                 _ => return None,
             };
+            let requested = parse_names(requested)?;
             let scopes = match scopes {
                 Some(rest) => Some(
                     rest.iter()
@@ -89,9 +102,21 @@ fn parse(text: &str) -> Vec<Answer> {
                 ),
                 None => None,
             };
+            // Each scope belongs to a redirection that was asked for, once: a line that
+            // names one twice, or one not asked for, wasn't written by `format`, and
+            // `find` would read the first as the answer.
+            if let Some(scopes) = &scopes {
+                let mut seen = Vec::new();
+                for (r, _) in scopes {
+                    if seen.contains(r) || !requested.contains(r) {
+                        return None;
+                    }
+                    seen.push(*r);
+                }
+            }
             Some(Answer {
                 place: Place { host: host.to_string(), gateway: gateway.to_string(), kdc_proxy: kdc_proxy.to_string() },
-                requested: parse_names(requested)?,
+                requested,
                 allowed: parse_names(allowed)?,
                 scopes,
             })
@@ -133,11 +158,16 @@ fn find(answers: &[Answer], place: &Place, requested: &[Redirection], scopes: &[
     Some(requested.iter().copied().filter(|r| a.allowed.contains(r)).collect())
 }
 
-/// Keep (or replace) the answer for a place.
-fn put(answers: &mut Vec<Answer>, place: Place, requested: &[Redirection], scopes: &[(Redirection, Vec<String>)], allowed: &[Redirection]) {
+/// Keep (or replace) the answer for a place; an error, and nothing changed, when a
+/// scope item can't be kept (see [`storable`]).
+fn put(answers: &mut Vec<Answer>, place: Place, requested: &[Redirection], scopes: &[(Redirection, Vec<String>)], allowed: &[Redirection]) -> Result<(), String> {
+    let scopes: Scopes = scopes.iter().filter(|(r, _)| requested.contains(r)).cloned().collect();
+    if let Some((r, _)) = scopes.iter().find(|(_, items)| !items.iter().all(|i| storable(i))) {
+        return Err(format!("a name in the {} list holds a tab, a line break or a ';', which the kept answers can't hold", r.label()));
+    }
     answers.retain(|a| a.place != place);
-    let scopes = scopes.iter().filter(|(r, _)| requested.contains(r)).cloned().collect();
     answers.push(Answer { place, requested: requested.to_vec(), allowed: allowed.to_vec(), scopes: Some(scopes) });
+    Ok(())
 }
 
 fn path() -> Option<PathBuf> {
@@ -181,7 +211,7 @@ pub fn save(place: Place, requested: &[Redirection], scopes: &[(Redirection, Vec
     let dir = p.parent().ok_or("no folder")?;
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut answers = load();
-    put(&mut answers, place, requested, scopes, allowed);
+    put(&mut answers, place, requested, scopes, allowed)?;
     let tmp = p.with_extension(format!("new{}", std::process::id()));
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
     let res = f.write_all(format(&answers).as_bytes()).and_then(|_| f.sync_all()).and_then(|_| std::fs::rename(&tmp, &p));
@@ -223,11 +253,32 @@ mod tests {
         assert_eq!(place("full address:s:h\nkdcproxyname:s:https://kdc.example/KdcProxy\n").kdc_proxy, "https://kdc.example/KdcProxy");
     }
 
+    /// Review 2026-12-20 #26 (fix review): two IPv6 addresses that connect to different
+    /// computers are two places; names and IPv4 addresses keep the key they had.
+    #[test]
+    fn ipv6_places_are_bracketed() {
+        assert_eq!(place("full address:s:[FD00::5]:3390\n").host, "[fd00::5]:3390");
+        assert_eq!(place("full address:s:fd00::5:3390\n").host, "fd00::5:3390");
+        assert_eq!(place("full address:s:[fd00::5]\n").host, "fd00::5");
+        assert_eq!(place("full address:s:10.0.0.5:3390\n").host, "10.0.0.5:3390");
+        assert_eq!(place("full address:s:10.0.0.5:3389\n").host, "10.0.0.5");
+        assert_eq!(place("full address:s:Host.Corp:3390\n").host, "host.corp:3390");
+        // An answer kept for one doesn't hold for the other.
+        let mut v = Vec::new();
+        put(&mut v, place("full address:s:[fd00::5]:3390\n"), &[R::Clipboard], &[], &[R::Clipboard]).unwrap();
+        assert_eq!(find(&v, &place("full address:s:fd00::5:3390\n"), &[R::Clipboard], &[]), None);
+        assert_eq!(find(&v, &place("full address:s:[fd00::5]:3390\n"), &[R::Clipboard], &[]), Some(vec![R::Clipboard]));
+        // Answers kept before still match names and IPv4 addresses.
+        let old = parse("host.corp:3390\t\tclipboard\tclipboard\n10.0.0.5\t\tclipboard\tclipboard\n");
+        assert_eq!(find(&old, &place("full address:s:HOST.corp:3390\n"), &[R::Clipboard], &[]), Some(vec![R::Clipboard]));
+        assert_eq!(find(&old, &place("full address:s:10.0.0.5\n"), &[R::Clipboard], &[]), Some(vec![R::Clipboard]));
+    }
+
     #[test]
     fn a_new_kdc_proxy_asks_again() {
         let mut v = Vec::new();
         let p = place("full address:s:host.corp\n");
-        put(&mut v, p.clone(), &[R::Drives], &[], &[R::Drives]);
+        put(&mut v, p.clone(), &[R::Drives], &[], &[R::Drives]).unwrap();
         assert_eq!(find(&v, &p, &[R::Drives], &[]), Some(vec![R::Drives]));
         let with_kdc = place("full address:s:host.corp\nkdcproxyname:s:https://attacker.example/KdcProxy\n");
         assert_eq!(find(&v, &with_kdc, &[R::Drives], &[]), None);
@@ -239,7 +290,7 @@ mod tests {
     fn an_answer_holds_for_no_more_than_was_asked() {
         let mut v = Vec::new();
         let p = Place { host: "h".into(), gateway: String::new(), kdc_proxy: String::new() };
-        put(&mut v, p.clone(), &[R::Clipboard, R::Drives], &[], &[R::Clipboard]);
+        put(&mut v, p.clone(), &[R::Clipboard, R::Drives], &[], &[R::Clipboard]).unwrap();
         // The same request, or less: the same answer, never more than asked.
         assert_eq!(find(&v, &p, &[R::Clipboard, R::Drives], &[]), Some(vec![R::Clipboard]));
         assert_eq!(find(&v, &p, &[R::Drives], &[]), Some(vec![]));
@@ -249,7 +300,7 @@ mod tests {
         assert_eq!(find(&v, &Place { host: "h2".into(), gateway: String::new(), kdc_proxy: String::new() }, &[R::Clipboard], &[]), None);
         assert_eq!(find(&v, &Place { host: "h".into(), gateway: "gw".into(), kdc_proxy: String::new() }, &[R::Clipboard], &[]), None);
         // A new answer replaces the old one.
-        put(&mut v, p.clone(), &[R::Clipboard], &[], &[]);
+        put(&mut v, p.clone(), &[R::Clipboard], &[], &[]).unwrap();
         assert_eq!(v.len(), 1);
         assert_eq!(find(&v, &p, &[R::Clipboard, R::Drives], &[]), None);
     }
@@ -257,9 +308,9 @@ mod tests {
     #[test]
     fn the_file_round_trips_and_skips_junk() {
         let mut v = Vec::new();
-        put(&mut v, Place { host: "a".into(), gateway: "gw".into(), kdc_proxy: String::new() }, &[R::Clipboard, R::Drives], &[], &[R::Drives]);
-        put(&mut v, Place { host: "b:3390".into(), gateway: String::new(), kdc_proxy: String::new() }, &[], &[], &[]);
-        put(&mut v, Place { host: "c".into(), gateway: String::new(), kdc_proxy: "https://kdc/KdcProxy".into() }, &[R::Usb], &[], &[]);
+        put(&mut v, Place { host: "a".into(), gateway: "gw".into(), kdc_proxy: String::new() }, &[R::Clipboard, R::Drives], &[], &[R::Drives]).unwrap();
+        put(&mut v, Place { host: "b:3390".into(), gateway: String::new(), kdc_proxy: String::new() }, &[], &[], &[]).unwrap();
+        put(&mut v, Place { host: "c".into(), gateway: String::new(), kdc_proxy: "https://kdc/KdcProxy".into() }, &[R::Usb], &[], &[]).unwrap();
         let text = format(&v);
         assert_eq!(parse(&text), v);
         assert_eq!(parse("junk\nh\t\tclipboard,floppy\tclipboard\n"), vec![]);
@@ -272,15 +323,15 @@ mod tests {
         let mut v = Vec::new();
         let p = place("full address:s:host.corp\n");
         let drives = |items: &[&str]| vec![(R::Drives, items.iter().map(|s| s.to_string()).collect::<Vec<_>>())];
-        put(&mut v, p.clone(), &[R::Drives], &drives(&["DynamicDrives"]), &[R::Drives]);
+        put(&mut v, p.clone(), &[R::Drives], &drives(&["DynamicDrives"]), &[R::Drives]).unwrap();
         assert_eq!(find(&v, &p, &[R::Drives], &drives(&["DynamicDrives"])), Some(vec![R::Drives]));
         assert_eq!(find(&v, &p, &[R::Drives], &drives(&["%", "/home/u/.ssh"])), None);
         assert_eq!(find(&v, &p, &[R::Drives], &drives(&["DynamicDrives", "/"])), None);
         // Less is fine; `*` covers everything.
-        put(&mut v, p.clone(), &[R::Drives, R::Usb], &[(R::Drives, vec!["%".into(), "DynamicDrives".into()]), (R::Usb, vec!["*".into()])], &[R::Drives, R::Usb]);
+        put(&mut v, p.clone(), &[R::Drives, R::Usb], &[(R::Drives, vec!["%".into(), "DynamicDrives".into()]), (R::Usb, vec!["*".into()])], &[R::Drives, R::Usb]).unwrap();
         assert_eq!(find(&v, &p, &[R::Drives], &drives(&["%"])), Some(vec![R::Drives]));
         assert_eq!(find(&v, &p, &[R::Usb], &[(R::Usb, vec!["0x046d:0x0825".into()])]), Some(vec![R::Usb]));
-        put(&mut v, p.clone(), &[R::Usb], &[(R::Usb, vec!["0x046d:0x0825".into()])], &[R::Usb]);
+        put(&mut v, p.clone(), &[R::Usb], &[(R::Usb, vec!["0x046d:0x0825".into()])], &[R::Usb]).unwrap();
         assert_eq!(find(&v, &p, &[R::Usb], &[(R::Usb, vec!["*".into()])]), None);
         // The scopes round-trip through the file.
         assert_eq!(parse(&format(&v)), v);
@@ -298,5 +349,31 @@ mod tests {
         assert_eq!(scope("redirectdrives:i:1\n"), Some(vec!["%".to_string(), "DynamicDrives".to_string()]));
         assert_eq!(scope("drivestoredirect:s:dynamicdrives;%;/data\n"), Some(vec!["DynamicDrives".to_string(), "%".to_string(), "/data".to_string()]));
         assert_eq!(scope("redirectclipboard:i:1\n"), None);
+    }
+
+    /// Review 2026-12-20 #7 (fix review): a device name holding a tab can't add a wider
+    /// scope to the answer kept, and a line naming a scope twice isn't read.
+    #[test]
+    fn a_hostile_name_cant_widen_the_scope() {
+        let a = rdpfile::trust::assess(&rdpfile::RdpFile::parse_str("full address:s:host.corp\ndevicestoredirect:s:x\tusb=*\nusbdevicestoredirect:s:0x046d:0x0825\n"));
+        assert_eq!(a.scope(R::PlugAndPlay), Some(&["x\tusb=*".to_string()][..]));
+        let p = Place::of(&a).unwrap();
+        let mut v = Vec::new();
+        assert!(put(&mut v, p.clone(), &a.redirections, &a.scopes, &a.redirections).is_err());
+        assert!(v.is_empty());
+        // A line break or a `;` in a name (a folder's real path) isn't kept either.
+        for item in ["/srv/x\nevil.example", "/srv/a;b"] {
+            assert!(put(&mut v, p.clone(), &[R::Drives], &[(R::Drives, vec![item.into()])], &[R::Drives]).is_err());
+        }
+        assert!(v.is_empty());
+        // What the hostile name would have written: USB named twice, the first wider.
+        let line = "host.corp\t\tpnp,usb\tpnp,usb\t\tscope\tpnp=x\tusb=*\tusb=0x046d:0x0825\n";
+        assert_eq!(parse(line), vec![]);
+        // A scope for a redirection that wasn't asked for isn't read either.
+        assert_eq!(parse("host.corp\t\tpnp\tpnp\t\tscope\tpnp=x\tcameras=*\n"), vec![]);
+        // Without the tab, the same answer is kept and read back, and holds for no more.
+        put(&mut v, p.clone(), &[R::PlugAndPlay, R::Usb], &[(R::PlugAndPlay, vec!["x".into()]), (R::Usb, vec!["0x046d:0x0825".into()])], &[R::PlugAndPlay, R::Usb]).unwrap();
+        assert_eq!(parse(&format(&v)), v);
+        assert_eq!(find(&v, &p, &[R::Usb], &[(R::Usb, vec!["*".into()])]), None);
     }
 }

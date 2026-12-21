@@ -251,10 +251,12 @@ fn verify_der(message: &[u8], der: &[u8]) -> Signature {
     if p7.verify(&none, &empty, Some(message), None, Pkcs7Flags::NOVERIFY | Pkcs7Flags::BINARY).is_err() {
         return invalid("the signature doesn't match the file (changed after signing?)");
     }
-    // Then whether the certificate chains to an authority this machine trusts.
-    let trusted = X509StoreBuilder::new()
-        .and_then(|mut b| b.set_default_paths().map(|_| b))
-        .is_ok_and(|b| chains_to(&p7, message, b));
+    // Then whether the certificate is one a publisher signs files with and chains to an
+    // authority this machine trusts.
+    let trusted = may_sign_files(&signer)
+        && X509StoreBuilder::new()
+            .and_then(|mut b| b.set_default_paths().map(|_| b))
+            .is_ok_and(|b| chains_to(&p7, message, b));
     let name = |nid| signer.subject_name().entries_by_nid(nid).next().map(|e| String::from_utf8_lossy(e.data().as_slice()).into_owned());
     let signer_name = name(openssl::nid::Nid::COMMONNAME)
         .or_else(|| name(openssl::nid::Nid::ORGANIZATIONNAME))
@@ -276,6 +278,19 @@ fn chains_to(p7: &openssl::pkcs7::Pkcs7Ref, message: &[u8], mut store: openssl::
     let Ok(none) = openssl::stack::Stack::<openssl::x509::X509>::new() else { return false };
     store.set_purpose(openssl::x509::X509PurposeId::ANY).is_ok()
         && p7.verify(&none, &store.build(), Some(message), None, Pkcs7Flags::BINARY).is_ok()
+}
+
+/// Whether the signer's own certificate is meant for what rdpsign is run with: a server
+/// or code-signing certificate. chains_to checks the chain for any purpose, which looks
+/// at no key usage at all, so without this a client, email, OCSP or time-stamping
+/// certificate from a trusted authority would also read as a trusted publisher. As in
+/// OpenSSL's own purposes, a missing extension restricts nothing.
+#[cfg(feature = "verify")]
+fn may_sign_files(cert: &openssl::x509::X509Ref) -> bool {
+    use openssl::x509::{X509ExtendedKeyUsage, X509KeyUsage};
+    let purpose = X509ExtendedKeyUsage::SSL_SERVER | X509ExtendedKeyUsage::CODE_SIGN;
+    cert.extended_key_usage().is_none_or(|u| u.intersects(purpose))
+        && cert.key_usage().is_none_or(|u| u.contains(X509KeyUsage::DIGITAL_SIGNATURE))
 }
 
 /// Sign `file` as rdpsign does: every secure setting it has goes into the scope (in
@@ -445,6 +460,52 @@ mod tests {
         let mut b = trusting(&ca);
         b.add_cert(leaf.clone()).unwrap();
         assert!(!chains_to(&p7, &parts.message, b), "a server certificate isn't an authority");
+    }
+
+    /// Review 2026-12-20 #29 (fix review): the signer's certificate must be one meant for
+    /// servers or code signing, not just any certificate a trusted authority issued.
+    #[cfg(feature = "verify")]
+    #[test]
+    fn only_server_and_code_signing_certificates_sign_files() {
+        use openssl::x509::extension::{ExtendedKeyUsage, KeyUsage};
+        use openssl::{asn1::Asn1Time, hash::MessageDigest, pkey::PKey, rsa::Rsa, x509};
+        let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+        let cert = |eku: Option<ExtendedKeyUsage>, ku: Option<KeyUsage>| {
+            let mut b = x509::X509Builder::new().unwrap();
+            b.set_version(2).unwrap();
+            b.set_pubkey(&key).unwrap();
+            b.set_not_before(&Asn1Time::days_from_now(0).unwrap()).unwrap();
+            b.set_not_after(&Asn1Time::days_from_now(1).unwrap()).unwrap();
+            if let Some(e) = eku {
+                b.append_extension(e.build().unwrap()).unwrap();
+            }
+            if let Some(mut k) = ku {
+                b.append_extension(k.critical().build().unwrap()).unwrap();
+            }
+            b.sign(&key, MessageDigest::sha256()).unwrap();
+            may_sign_files(&b.build())
+        };
+        let eku = |f: fn(&mut ExtendedKeyUsage) -> &mut ExtendedKeyUsage| {
+            let mut e = ExtendedKeyUsage::new();
+            f(&mut e);
+            Some(e)
+        };
+        let signing = || {
+            let mut k = KeyUsage::new();
+            k.digital_signature();
+            Some(k)
+        };
+        assert!(cert(None, None), "no extension restricts nothing");
+        assert!(cert(eku(|e| e.server_auth()), signing()));
+        assert!(cert(eku(|e| e.code_signing()), None));
+        assert!(cert(eku(|e| e.client_auth().server_auth()), signing()));
+        assert!(!cert(eku(|e| e.client_auth()), signing()), "client authentication only");
+        assert!(!cert(eku(|e| e.email_protection()), None), "email only");
+        assert!(!cert(eku(|e| e.time_stamping()), None), "time stamping only");
+        assert!(!cert(eku(|e| e.other("1.3.6.1.5.5.7.3.9")), None), "OCSP signing only");
+        let mut encipher = KeyUsage::new();
+        encipher.key_encipherment();
+        assert!(!cert(eku(|e| e.server_auth()), Some(encipher)), "a key that can't sign");
     }
 
     #[cfg(feature = "verify")]
