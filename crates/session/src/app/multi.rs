@@ -409,14 +409,20 @@ impl App {
             }
         }
         if let Some(win) = self.win.as_mut() {
-            win.window.set_title(title.clone());
+            let changed = win.title != title;
+            if changed {
+                win.window.set_title(title.clone());
+            }
             if let Some(f) = win.frame.as_mut() {
                 use smithay_client_toolkit::reexports::csd_frame::DecorationsFrame;
-                f.set_title(title);
+                if changed {
+                    f.set_title(title.clone());
+                }
                 if f.is_dirty() && !f.is_hidden() {
                     f.draw();
                 }
             }
+            win.title = title;
         }
     }
 }

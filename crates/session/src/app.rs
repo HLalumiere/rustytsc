@@ -144,6 +144,8 @@ struct Buf {
 struct Win {
     /// The window's EGL surface, when the GPU is used; dropped before the window.
     gl: Option<Target>,
+    /// The title last given the window and its frame (set again only when it changes).
+    title: String,
     /// Our own decorations, when the compositor doesn't draw them (dropped before the
     /// window, like the renderer).
     frame: Option<frame::Frame>,
@@ -615,6 +617,7 @@ impl App {
         window.commit();
         Win {
             gl: None,
+            title: self.title.clone(),
             frame: None,
             frame_failed: false,
             frame_maximized: false,
@@ -980,8 +983,12 @@ impl App {
         if !win.configured || win.frame_pending {
             return;
         }
-        let desk = shared.desktop();
-        let (w, h) = (desk.width, desk.height);
+        // The size only: the GPU draws without the desktop's lock (`present` uploaded
+        // its pixels under their own), so the session thread isn't kept waiting.
+        let (w, h) = {
+            let d = shared.desktop();
+            (d.width, d.height)
+        };
         if w == 0 || h == 0 {
             return;
         }
@@ -1038,9 +1045,14 @@ impl App {
             }
         }
         if let Some(e) = gpu_failed {
-            drop(desk);
             self.lose_gpu(&e);
             self.present_main(qh);
+            return;
+        }
+        // The shm copy reads the desktop: the lock again. Resized meanwhile, it isn't
+        // the size the buffers were checked for; the next paint sees the new one.
+        let desk = shared.desktop();
+        if (desk.width, desk.height) != (w, h) {
             return;
         }
         // Without the GPU, a desktop the graphics pipeline has can't be shown.

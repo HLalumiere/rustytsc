@@ -48,7 +48,7 @@ impl App {
         if win.frame.is_none() {
             match AdwaitaFrame::new(&win.window, &self.shm, self.compositor.clone(), sc.clone(), self.qh.clone(), FrameConfig::auto()) {
                 Ok(mut f) => {
-                    f.set_title(self.title.clone());
+                    f.set_title(win.title.clone());
                     win.frame = Some(f);
                 }
                 Err(e) => {

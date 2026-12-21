@@ -247,6 +247,8 @@ pub(crate) struct Local {
     /// still be a toplevel, when there was no toplevel to go on. Made again only when
     /// the style changes, not when a toplevel to go on turns up.
     style_popup: bool,
+    /// The title last given the toplevel (it is set again only when it changes).
+    title: String,
     /// A popup's parts cut off (left, top, right, bottom), as shown: where it leaves its
     /// parent window left or above (see `popup_crop`), and right and bottom to an even
     /// size at 200 % (see `popup_cut`).
@@ -1188,7 +1190,7 @@ impl App {
                         _ => {
                             let surface = compositor.create_surface(qh);
                             let window = xdg_shell.create_window(surface, WindowDecorations::RequestClient, qh);
-                            window.set_title(title);
+                            window.set_title(title.clone());
                             window.set_app_id(super::caps::app_id());
                             // Remote windows resize themselves (from their own frames),
                             // so the compositor keeps them at the server's size.
@@ -1223,12 +1225,15 @@ impl App {
                         });
                     }
                     let opened_in = frames_run;
-                    entry.local = Some(Local { gl: None, viewport, role, size, configured, frame_pending: false, dirty: true, resize: None, anchor: (false, false), awaiting_size: false, sent: None, sent_at: None, sent_size: None, show: 0, place_tries: 0, shown: (0, 0), unmaximizing: false, maximizing: false, maximized: false, maximized_size: None, mapped: false, crop: (0, 0, 0, 0), shown_crop: (0, 0, 0, 0), placed, opened_in, opened_at: std::time::Instant::now(), icon_buffers, outputs: Vec::new(), screen: None, style_popup: is_popup });
+                    entry.local = Some(Local { gl: None, viewport, role, size, configured, frame_pending: false, dirty: true, resize: None, anchor: (false, false), awaiting_size: false, sent: None, sent_at: None, sent_size: None, show: 0, place_tries: 0, shown: (0, 0), unmaximizing: false, maximizing: false, maximized: false, maximized_size: None, mapped: false, crop: (0, 0, 0, 0), shown_crop: (0, 0, 0, 0), placed, opened_in, opened_at: std::time::Instant::now(), icon_buffers, outputs: Vec::new(), screen: None, style_popup: is_popup, title });
                     rail.shown_once = true;
                 }
                 Some(l) => {
                     if let Role::Toplevel(w) = &l.role {
-                        w.set_title(title);
+                        if l.title != title {
+                            w.set_title(title.clone());
+                            l.title = title;
+                        }
                     }
                 }
             }
