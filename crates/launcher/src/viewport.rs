@@ -533,6 +533,12 @@ impl Viewport {
             }
         };
         loop {
+            // Nothing more is read once the tab is closed, by a message or before: what a
+            // session of another version sends after its Hello would be read with this
+            // version's layouts, and obeyed.
+            if self.inner.closed.get() {
+                return false;
+            }
             let next = self.inner.chan.borrow_mut().try_next::<ToApp>();
             match next {
                 Ok(Some(m)) => self.message(m),
