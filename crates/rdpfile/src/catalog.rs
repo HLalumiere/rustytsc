@@ -284,6 +284,10 @@ const S: Setting = Setting { ty: Str, default: Default::Str(""), widget: Widget:
 
 const ON: Default = Default::Int(1);
 
+/// The largest `i` value a file can hold ([`crate::Entry::int_value`]): larger ones are
+/// read as absent, so no widget offers them.
+const MAX_INT: i64 = i32::MAX as i64;
+
 const BPP: &[(i64, &str)] = &[(15, "High Color (15 bit)"), (16, "High Color (16 bit)"), (24, "True Color (24 bit)"), (32, "Highest Quality (32 bit)")];
 const AUDIO: &[(i64, &str)] = &[(0, "Play on this computer"), (1, "Play on remote computer"), (2, "Do not play")];
 const RECORD: &[(i64, &str)] = &[(0, "Do not record"), (1, "Record from this computer")];
@@ -354,7 +358,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting { key: "rustytsc audio backend", page: Page::LocalResources, section: "Remote audio", label: "Audio output", help: "rustytsc's own player, or FreeRDP's PulseAudio output", default: Default::Str("native"), widget: Widget::Words(AUDIO_BACKEND), option: Some("--audio-backend"), applies: Applies::Rustytsc, advanced: true, needs: &[Need::Is("audiomode", &[0])], ..S },
     Setting { key: "keyboardhook", page: Page::LocalResources, section: "Keyboard", label: "Apply Windows key combinations", help: "Such as Alt+Tab", default: Default::Int(2), widget: Widget::Choice(HOOK), ..BASE },
     Setting { key: "disable ctrl+alt+del", page: Page::LocalResources, section: "Keyboard", label: "No Ctrl+Alt+Del before signing in", help: "Sign in without pressing Ctrl+Alt+Del first", default: ON, applies: Applies::Ignored("FreeRDP always tells the computer that Ctrl+Alt+Del isn't needed"), advanced: true, ..BASE },
-    Setting { key: "rustytsc keyboard layout", page: Page::LocalResources, section: "Keyboard", label: "Keyboard layout", help: "A Windows layout ID such as 0x409; 0 keeps the remote user's", default: Default::Int(0), widget: Widget::Number { min: 0, max: 0xFFFF_FFFF, unit: "" }, applies: Applies::FreeRdp("KeyboardLayout"), advanced: true, ..BASE },
+    Setting { key: "rustytsc keyboard layout", page: Page::LocalResources, section: "Keyboard", label: "Keyboard layout", help: "A Windows layout ID such as 0x409; 0 keeps the remote user's", default: Default::Int(0), widget: Widget::Number { min: 0, max: MAX_INT, unit: "" }, applies: Applies::FreeRdp("KeyboardLayout"), advanced: true, ..BASE },
     Setting { key: "rustytsc keyboard type", page: Page::LocalResources, section: "Keyboard", label: "Keyboard type", help: "The kind of keyboard the remote computer is told about", default: Default::Int(4), widget: Widget::Choice(KEYBOARD_TYPE), applies: Applies::FreeRdp("KeyboardType"), advanced: true, ..BASE },
     Setting { key: "rustytsc keyboard subtype", page: Page::LocalResources, section: "Keyboard", label: "Keyboard subtype", help: "An OEM keyboard subtype; 0 for most keyboards", default: Default::Int(0), widget: Widget::Number { min: 0, max: 255, unit: "" }, applies: Applies::FreeRdp("KeyboardSubType"), advanced: true, ..BASE },
     Setting { key: "rustytsc keyboard function keys", page: Page::LocalResources, section: "Keyboard", label: "Function keys", help: "How many function keys the keyboard has", default: Default::Int(12), widget: Widget::Number { min: 0, max: 24, unit: "" }, applies: Applies::FreeRdp("KeyboardFunctionKey"), advanced: true, ..BASE },
@@ -671,7 +675,10 @@ mod tests {
             match (s.widget, s.ty, s.default) {
                 (Widget::Switch | Widget::ShownSwitch, Int, Default::Int(d)) => assert!(d == 0 || d == 1, "{}", s.key),
                 (Widget::Choice(o), Int, Default::Int(d)) => assert!(o.iter().any(|(v, _)| *v == d), "{}: default {d} isn't a choice", s.key),
-                (Widget::Number { min, max, .. }, Int, Default::Int(d)) => assert!(min <= max && (d == 0 || (min..=max).contains(&d)), "{}", s.key),
+                // Review 2026-12-20 #31: nothing above what a file can hold.
+                (Widget::Number { min, max, .. }, Int, Default::Int(d)) => {
+                    assert!(min <= max && max <= MAX_INT && (d == 0 || (min..=max).contains(&d)), "{}", s.key)
+                }
                 (Widget::Words(o), Str, Default::Str(d)) => assert!(o.iter().any(|(v, _)| *v == d), "{}: default {d:?} isn't a choice", s.key),
                 (Widget::Text | Widget::Path | Widget::Devices(_) | Widget::Monitors | Widget::Hidden, Str, Default::Str(_)) => {}
                 (Widget::Size | Widget::Speed | Widget::Part | Widget::Hidden, Int, Default::Int(_)) => {}
