@@ -121,7 +121,12 @@ pub struct Dialog {
     fitted: Cell<(i32, i32)>,
     /// Editing a directory entry rather than a file.
     entry: Option<Entry>,
+    /// A refresh is due after text typed in a setting (see [`refresh_soon`](Self::refresh_soon)).
+    refresh_due: Cell<bool>,
 }
+
+/// While a text setting is typed in, its rows are filled again at most this often.
+const TYPING_REFRESH: std::time::Duration = std::time::Duration::from_millis(150);
 
 /// Whether `w`'s scrolled window asks for its content's full height (`on`: the window
 /// fits it) or almost nothing (it scrolls in what the rest leaves). It also expands:
@@ -371,8 +376,10 @@ impl Dialog {
             options_open: Cell::new(false),
             fitted: Cell::new((0, 0)),
             entry,
+            refresh_due: Cell::new(false),
         });
         d.build();
+        d.fill_recent();
         d
     }
 
@@ -723,10 +730,16 @@ impl Dialog {
             if d.loading.get() {
                 return;
             }
+            let typed = matches!(v, Value::Text(_));
             d.edit(|file| field.kind.set(file, &v));
             // A speed preset sets other switches, a size may add a choice, and a copy on
-            // the search page shows in its page too: fill every row again.
-            d.refresh();
+            // the search page shows in its page too: fill every row again. Text comes a
+            // key at a time: then once in a while, not for every key.
+            if typed {
+                d.refresh_soon();
+            } else {
+                d.refresh();
+            }
         };
         let (row, widget): (Row, gtk::Widget) = match f.kind {
             Kind::Flag { .. } | Kind::Devices { .. } => {
@@ -1111,8 +1124,26 @@ impl Dialog {
         model::edit(&mut self.doc.borrow_mut().file, f);
     }
 
-    /// Fill every row from the file.
+    /// [`refresh`](Self::refresh) shortly, once for all the keys typed meanwhile.
+    fn refresh_soon(self: &Rc<Self>) {
+        if self.refresh_due.replace(true) {
+            return;
+        }
+        let me = Rc::downgrade(self);
+        glib::timeout_add_local_once(TYPING_REFRESH, move || {
+            if let Some(d) = me.upgrade() {
+                // Not if a refresh came meanwhile.
+                if d.refresh_due.get() {
+                    d.refresh();
+                }
+            }
+        });
+    }
+
+    /// Fill every row from the file. (The recent computers are filled apart: they
+    /// change only when one is connected.)
     fn refresh(&self) {
+        self.refresh_due.set(false);
         self.loading.set(true);
         let doc = self.doc.borrow();
         let f = &doc.file;
@@ -1187,7 +1218,6 @@ Only when {}", why.join(" and "));
         };
         self.file_row.set_subtitle(&glib::markup_escape_text(&shown));
         drop(doc);
-        self.fill_recent();
         self.loading.set(false);
     }
 
