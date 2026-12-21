@@ -183,6 +183,13 @@ fn leaves_maximized(from: u32, to: u32) -> bool {
     matches!(from, SW_MAXIMIZE | SW_MINIMIZE) && !matches!(to, SW_MAXIMIZE | SW_MINIMIZE)
 }
 
+/// Whether a toplevel going from show state `from` to `to` must be unmaximized locally:
+/// it is maximized, or a maximize is asked and not yet confirmed (taken back by the
+/// server within one compositor round trip, it would stay maximized otherwise).
+fn unmaximize_now(from: u32, to: u32, maximized: bool, maximizing: bool) -> bool {
+    leaves_maximized(from, to) && (maximized || maximizing)
+}
+
 /// A size in remote pixels as local logical pixels, at `scale` remote pixels each.
 fn to_local(size: (u32, u32), scale: f64) -> (u32, u32) {
     let f = |v: u32| ((f64::from(v) / scale).round() as u32).max(1);
@@ -1297,7 +1304,7 @@ impl App {
                 // (If the compositor already left maximized, as when the window is
                 // dragged, there is nothing to wait for.) Minimized from maximized stays
                 // maximized underneath, as on Windows: restoring brings it back maximized.
-                if leaves_maximized(l.show, show) && l.maximized {
+                if unmaximize_now(l.show, show, l.maximized, l.maximizing) {
                     w.unset_maximized();
                     l.unmaximizing = true;
                 }
@@ -1724,6 +1731,15 @@ impl App {
             self.rail_send(RailCommand::SysCommand { id, command: SC_RESTORE });
         }
         if unmaximized {
+            // Held at the remote window's size again. rail_sync does that only for a new
+            // size, and a maximize taken back before it was confirmed changed none.
+            if let Some(r) = self.rail.as_ref().and_then(|rail| rail.windows.get(&id)) {
+                if let Some(Local { role: Role::Toplevel(w), .. }) = &r.local {
+                    w.set_min_size(Some(to_local(r.size, scale)));
+                    w.set_max_size(Some(to_local(r.size, scale)));
+                    w.commit();
+                }
+            }
             // Back to the remote window's size (rail_sync draws).
             self.rail_sync(id, qh);
         } else {
@@ -2052,6 +2068,17 @@ mod tests {
         rail.heard(9); // a new one
         assert_eq!(rail.resync_end(), [2, 4]);
         assert!(rail.resync.is_none() && rail.resync_end().is_empty());
+    }
+
+    #[test]
+    fn a_maximize_taken_back_unmaximizes() {
+        // Maximized, then restored.
+        assert!(unmaximize_now(SW_MAXIMIZE, 5, true, false));
+        // Restored before the compositor confirmed the maximize.
+        assert!(unmaximize_now(SW_MAXIMIZE, 5, false, true));
+        // Never maximized locally, nothing asked: nothing to undo.
+        assert!(!unmaximize_now(SW_MAXIMIZE, 5, false, false));
+        assert!(!unmaximize_now(SW_MAXIMIZE, SW_MINIMIZE, true, false));
     }
 
     #[test]
