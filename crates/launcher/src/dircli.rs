@@ -25,22 +25,37 @@ pub fn read_password(prompt: &str) -> Option<Zeroizing<String>> {
     let tty = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").ok()?;
     let fd = std::os::fd::AsRawFd::as_raw_fd(&tty);
     let mut out = &tty;
-    let _ = write!(out, "{prompt}");
-    let _ = out.flush();
     // SAFETY: termios on our own terminal descriptor; restored below.
     let mut old: libc::termios = unsafe { std::mem::zeroed() };
-    let echo_off = unsafe { libc::tcgetattr(fd, &mut old) } == 0 && {
-        let mut t = old;
-        t.c_lflag &= !libc::ECHO;
-        t.c_lflag |= libc::ECHONL;
-        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &t) == 0 }
-    };
+    let have_old = unsafe { libc::tcgetattr(fd, &mut old) } == 0;
     let mut bytes = Zeroizing::new(Vec::new());
-    let read = read_secret_line(&tty, &mut bytes);
-    if echo_off {
-        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &old) };
+    loop {
+        let _ = write!(out, "{prompt}");
+        let _ = out.flush();
+        // Echo off, and Ctrl+C and Ctrl+Z read as keys: as signals, the terminal would
+        // stop or end rustytsc with echo still off, and bring it back (fg) with echo on.
+        let echo_off = have_old && unsafe { libc::tcsetattr(fd, libc::TCSANOW, &prompt_mode(&old)) } == 0;
+        let ends = if echo_off { [old.c_cc[libc::VINTR], old.c_cc[libc::VSUSP]] } else { [b'\n'; 2] };
+        let read = read_secret_line(&tty, &mut bytes, &ends.map(|c| if c == 0 { b'\n' } else { c }));
+        if echo_off {
+            unsafe { libc::tcsetattr(fd, libc::TCSANOW, &old) };
+        }
+        read.ok()?;
+        let end = if echo_off { line_end(&bytes, &old) } else { End::Line };
+        if end == End::Line {
+            break;
+        }
+        // With echo back on, the signal the key stands for: Ctrl+C ends rustytsc as it
+        // would have; after Ctrl+Z and fg, the prompt is asked again.
+        bytes.zeroize();
+        let _ = writeln!(out);
+        // SAFETY: raise only sends this process a signal.
+        unsafe { libc::raise(if end == End::Interrupt { libc::SIGINT } else { libc::SIGTSTP }) };
+        if end == End::Interrupt {
+            // SIGINT ignored here (nohup, a parent's choice): a cancel.
+            return None;
+        }
     }
-    read.ok()?;
     while bytes.last().is_some_and(|b| matches!(b, b'\n' | b'\r')) {
         bytes.pop();
     }
@@ -54,10 +69,44 @@ pub fn read_password(prompt: &str) -> Option<Zeroizing<String>> {
     }
 }
 
+/// How a line typed at the password prompt ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    Line,
+    /// The terminal's interrupt key (Ctrl+C).
+    Interrupt,
+    /// Its suspend key (Ctrl+Z).
+    Suspend,
+}
+
+/// The terminal's mode at the password prompt, from its mode `old`: no echo (but the
+/// final newline), no signals from keys, and the interrupt and suspend keys ending the
+/// line, so that [`line_end`] sees them as soon as they are typed.
+fn prompt_mode(old: &libc::termios) -> libc::termios {
+    let mut t = *old;
+    t.c_lflag &= !(libc::ECHO | libc::ISIG);
+    t.c_lflag |= libc::ECHONL;
+    t.c_cc[libc::VEOL] = old.c_cc[libc::VINTR];
+    t.c_cc[libc::VEOL2] = old.c_cc[libc::VSUSP];
+    t
+}
+
+/// How `line`, read in [`prompt_mode`] made from `old`, ended.
+fn line_end(line: &[u8], old: &libc::termios) -> End {
+    // A key set to 0 is disabled (_POSIX_VDISABLE on Linux).
+    let key = |i: usize| Some(old.c_cc[i]).filter(|&c| c != 0);
+    match line.last().copied() {
+        Some(c) if Some(c) == key(libc::VINTR) => End::Interrupt,
+        Some(c) if Some(c) == key(libc::VSUSP) => End::Suspend,
+        _ => End::Line,
+    }
+}
+
 /// One line from the terminal into `out`, as the session's prompt reads it: straight
 /// from the descriptor (no BufReader buffer left behind) into a buffer reserved up front
 /// (no regrowth leaving copies), the chunk wiped after.
-fn read_secret_line(mut tty: &std::fs::File, out: &mut Vec<u8>) -> std::io::Result<usize> {
+/// `ends`: other bytes that end a line ([`prompt_mode`]'s keys).
+fn read_secret_line(mut tty: &std::fs::File, out: &mut Vec<u8>, ends: &[u8]) -> std::io::Result<usize> {
     const MAX: usize = 4096; // a terminal's line editor holds no more
     out.reserve_exact(MAX);
     let mut chunk = [0u8; 256];
@@ -67,7 +116,9 @@ fn read_secret_line(mut tty: &std::fs::File, out: &mut Vec<u8>) -> std::io::Resu
             Ok(n) => {
                 let room = MAX - out.len();
                 out.extend_from_slice(&chunk[..n.min(room)]);
-                if chunk[..n].contains(&b'\n') || out.len() == MAX {
+                // A read in canonical mode returns at most one line, so whatever ended
+                // it (a newline, or a key `ends` names) is its last byte.
+                if chunk[..n].contains(&b'\n') || ends.contains(&chunk[n - 1]) || out.len() == MAX {
                     break Ok(out.len());
                 }
             }
@@ -329,34 +380,51 @@ pub fn import(paths: &[PathBuf], into: Option<&str>, allow: &[Redirection]) -> E
         Some(Ok(_)) => return fail(format!("{:?} is a connection, not a group", into.unwrap_or_default())),
         Some(Err(e)) => return fail(e.to_string()),
     };
-    let mut total = 0;
-    for p in paths {
-        let r = if p.is_dir() {
-            import::import_folder(&mut s.dir, group, p, &consent).map(|(g, n, skipped)| {
+    let one = |dir: &mut Directory, p: &Path| {
+        if p.is_dir() {
+            import::import_folder(dir, group, p, &consent).map(|(g, n, skipped)| {
                 for k in skipped {
                     eprintln!("skipped: {}", shown(k));
                 }
                 Some(Added::Group(g, n))
             })
         } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("rtd")) {
-            import_rtd(&mut s.dir, group, p, allow).map(|r| r.map(|(g, n)| Added::Merged(g, n)))
+            import_rtd(dir, group, p, allow).map(|r| r.map(|(g, n)| Added::Merged(g, n)))
         } else {
-            import::import_rdp(&mut s.dir, group, p, &consent).map(|c| Some(Added::Connection(c)))
-        };
-        match r {
-            Ok(Some(added)) => {
-                total += added.connections();
-                println!("{}", import_line(&s.dir, &p.display().to_string(), added));
-            }
-            Ok(None) => println!("{}: skipped", shown(p.display())),
-            Err(e) => return fail(format!("{}: {e}", p.display())),
+            import::import_rdp(dir, group, p, &consent).map(|c| Some(Added::Connection(c)))
         }
-    }
+    };
+    // All or nothing: a path that fails saves none of them, so no line says otherwise.
+    let (lines, total) = match import_all(&mut s.dir, paths, one) {
+        Ok(done) => done,
+        Err(e) => return fail(e),
+    };
     if let Err(e) = save(&mut s) {
-        return fail(e);
+        return fail(format!("{e} (nothing was imported)"));
+    }
+    for l in lines {
+        println!("{l}");
     }
     println!("{total} connection{} added.", if total == 1 { "" } else { "s" });
     ExitCode::SUCCESS
+}
+
+/// Each of `paths` into `dir` by `one`: the line to print for each, and how many
+/// connections came in; on the first failure, why, saying that nothing was imported.
+fn import_all(dir: &mut Directory, paths: &[PathBuf], mut one: impl FnMut(&mut Directory, &Path) -> Result<Option<Added>, Error>) -> Result<(Vec<String>, usize), String> {
+    let mut lines = Vec::new();
+    let mut total = 0;
+    for p in paths {
+        match one(dir, p) {
+            Ok(Some(added)) => {
+                total += added.connections();
+                lines.push(import_line(dir, &p.display().to_string(), added));
+            }
+            Ok(None) => lines.push(format!("{}: skipped", shown(p.display()))),
+            Err(e) => return Err(format!("{}: {e} (nothing was imported)", p.display())),
+        }
+    }
+    Ok((lines, total))
 }
 
 /// What one path given to `--import` added.
@@ -455,6 +523,25 @@ pub fn set_password() -> ExitCode {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn ctrl_c_and_ctrl_z_end_the_password_line_as_keys() {
+        let mut old: libc::termios = unsafe { std::mem::zeroed() };
+        old.c_lflag = libc::ECHO | libc::ISIG | libc::ICANON;
+        old.c_cc[libc::VINTR] = 0x03;
+        old.c_cc[libc::VSUSP] = 0x1a;
+        let t = super::prompt_mode(&old);
+        assert_eq!(t.c_lflag & (libc::ECHO | libc::ISIG), 0, "no echo, no signals from keys");
+        assert_ne!(t.c_lflag & libc::ECHONL, 0);
+        assert_ne!(t.c_lflag & libc::ICANON, 0, "still a line editor");
+        assert_eq!((t.c_cc[libc::VEOL], t.c_cc[libc::VEOL2]), (0x03, 0x1a));
+        assert_eq!(super::line_end(b"secret\n", &old), super::End::Line);
+        assert_eq!(super::line_end(b"secr\x03", &old), super::End::Interrupt);
+        assert_eq!(super::line_end(b"\x1a", &old), super::End::Suspend);
+        // A disabled key ends nothing.
+        old.c_cc[libc::VSUSP] = 0;
+        assert_eq!(super::line_end(b"a\0", &old), super::End::Line);
+    }
+
+    #[test]
     fn names_from_files_reach_the_terminal_without_escapes() {
         assert_eq!(super::shown("Lab\x1b]52;c;ZWNobw==\x07/pc\n1\u{202E}"), "Lab?]52;c;ZWNobw==?/pc?1?");
         assert_eq!(super::shown("Büro/web01"), "Büro/web01");
@@ -506,5 +593,22 @@ mod tests {
         assert_eq!(import_line(&d, "/tmp/U25.rtd", Added::Merged(sub, 2)), "/tmp/U25.rtd: 2 connections merged into the group Lab/Servers.");
         assert_eq!(import_line(&d, "/tmp/a\nb.rtd", Added::Merged(lab, 0)), "/tmp/a?b.rtd: 0 connections merged into the group Lab.");
         assert_eq!(Added::Merged(lab, 4).connections() + Added::Connection(c).connections(), 5);
+    }
+
+    #[test]
+    fn an_import_that_fails_reports_nothing_as_imported() {
+        let one = |d: &mut Directory, p: &Path| match p.to_str() {
+            Some("broken.rtd") => Err(Error::Invalid("not a directory".into())),
+            Some("skip.rtd") => Ok(None),
+            _ => d.add(d.root, Kind::Connection, &p.display().to_string()).map(|c| Some(Added::Connection(c))),
+        };
+        let paths = |v: &[&str]| v.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let mut d = Directory::new();
+        let (lines, total) = import_all(&mut d, &paths(&["a.rdp", "skip.rtd", "b.rdp"]), one).unwrap();
+        assert_eq!(lines, ["a.rdp → a.rdp", "skip.rtd: skipped", "b.rdp → b.rdp"]);
+        assert_eq!(total, 2);
+        // A later failure: no lines to print, only why, and that nothing was imported.
+        let e = import_all(&mut Directory::new(), &paths(&["a.rdp", "b.rdp", "broken.rtd"]), one).unwrap_err();
+        assert!(e.starts_with("broken.rtd: ") && e.ends_with("(nothing was imported)"), "{e}");
     }
 }
