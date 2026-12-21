@@ -2,7 +2,7 @@
 
 What it would take for rustytsc to connect with VNC and then SPICE. Decided (the user,
 2026-12-20):
-- **It comes after 1.0.**
+- **It comes after 1.0** (1.0.0 was released 2026-12-21).
 - **RDP becomes the first of several protocol modules** (V1), each a crate chosen when
   rustytsc is built.
 - **VNC is our own RFB client** (V2).
@@ -254,7 +254,7 @@ rate. The wiki's Graphics and Performance page gets their figures, as it has RDP
 
 ## Phases
 
-Sizes are weights in the Versions table's units (the whole of RDP so far is 100).
+Sizes are relative weights (the whole of RDP up to 1.0 is 100).
 
 ### V1. Protocol modules (weight 3, no change in behavior)
 
@@ -511,8 +511,8 @@ what checks V1's shape), then V3, V4, V5 and V6, about 19 in all, with V7 as pat
 merges after. Then SPICE: S1 to S6, about 14. V1 isn't done before 1.0: M4 and M5 still
 change the RDP code it would move.
 
-After 1.0 these get a Versions table of their own, by the same rule (the minor version is
-the share done), counting VNC and SPICE together: 33 in all.
+Each phase lands as minor versions (semantic versioning: PLAN.md, "Versions"): VNC
+and SPICE are features added, so 1.x.0, not a new major version.
 
 ## Risks
 

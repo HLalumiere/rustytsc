@@ -1,6 +1,6 @@
 # Contributing to rustytsc
 
-Thanks for your interest. rustytsc is young (a beta), so the most useful help right now
+Thanks for your interest. rustytsc is young (1.0 came out 2026-12-21), so the most useful help right now
 is trying it on your own desktop and telling us what breaks.
 
 ## How this project is made
