@@ -583,6 +583,9 @@ pub(crate) struct Rail {
     /// Every window we showed was hidden, not closed, and the session was disconnected
     /// for it (see `rail_last_hidden`).
     backgrounded: bool,
+    /// Counts the hides that left no window on screen, so that only the last one's
+    /// LOGOFF_AFTER timer acts.
+    hidden_round: u32,
     /// The server's windows, top first (its last z-order).
     z_order: Vec<u32>,
     /// The window edge band under the pointer: window and resize kind.
@@ -698,8 +701,13 @@ impl Rail {
     /// not even one waiting for its first frame): a program gone to the notification
     /// area, which shows none of its icons here.
     fn all_hidden(&self) -> bool {
-        let shown: Vec<&Remote> = self.windows.values().filter(|r| r.was_shown).collect();
-        self.toplevels() == 0 && !shown.is_empty() && shown.iter().all(|r| !matches!(&r.local, Some(Local { role: Role::Toplevel(_), .. })))
+        self.windows.values().any(|r| r.was_shown) && !self.windows.values().any(|r| matches!(&r.local, Some(Local { role: Role::Toplevel(_), .. })))
+    }
+
+    /// No toplevel is on screen, but one is waiting for its first frame (a program
+    /// swapping its splash for its main window, on a slow link, say).
+    fn first_frame_awaited(&self) -> bool {
+        self.toplevels() == 0 && self.windows.values().any(|r| matches!(&r.local, Some(Local { role: Role::Toplevel(_), mapped: false, .. })))
     }
 }
 
@@ -709,11 +717,23 @@ impl Rail {
 /// which logs off as usual: see `rail_last_closed`), a desktop notice says so and the
 /// session is disconnected, not logged off: the program isn't ended by us, and the
 /// server's policy for disconnected sessions decides whether it goes on.
-fn rail_last_hidden(loop_handle: &LoopHandle<'static, App>) {
+///
+/// The time counts from the last such hide (a window hidden, shown and hidden again
+/// waits the whole LOGOFF_AFTER again), and while a window waits for its first frame
+/// the check waits with it: it may never come, and the session then stays connected.
+fn rail_last_hidden(rail: &mut Rail, loop_handle: &LoopHandle<'static, App>) {
+    rail.hidden_round = rail.hidden_round.wrapping_add(1);
+    let round = rail.hidden_round;
     let timer = Timer::from_duration(LOGOFF_AFTER);
-    let _ = loop_handle.insert_source(timer, |_, _, app: &mut App| {
+    let _ = loop_handle.insert_source(timer, move |_, _, app: &mut App| {
         let Some(rail) = app.rail.as_mut() else { return TimeoutAction::Drop };
-        if !rail.all_hidden() || rail.logging_off || rail.backgrounded || app.session.is_none() {
+        if rail.hidden_round != round || rail.logging_off || rail.backgrounded || app.session.is_none() {
+            return TimeoutAction::Drop;
+        }
+        if rail.first_frame_awaited() {
+            return TimeoutAction::ToDuration(LOGOFF_AFTER);
+        }
+        if !rail.all_hidden() {
             return TimeoutAction::Drop;
         }
         rail.backgrounded = true;
@@ -1299,14 +1319,17 @@ impl App {
                 // Hidden, or changed kind (a popup becoming a dialog): starts over. Its
                 // popups go with its surface, as when it is deleted; they come back on
                 // it when it shows again.
-                let hid_toplevel = matches!(entry.local.take(), Some(Local { role: Role::Toplevel(_), .. })) && entry.was_shown && !visible;
+                // One still waiting for its first frame counts too: the check after
+                // LOGOFF_AFTER then counts from its hide, and acts only if a window
+                // was shown.
+                let hid_toplevel = matches!(entry.local.take(), Some(Local { role: Role::Toplevel(_), .. })) && !visible;
                 for w in rail.windows.values_mut() {
                     if matches!(&w.local, Some(Local { role: Role::Popup { parent, .. }, .. }) if *parent == id) {
                         w.local = None;
                     }
                 }
                 if hid_toplevel && rail.toplevels() == 0 {
-                    rail_last_hidden(loop_handle);
+                    rail_last_hidden(rail, loop_handle);
                 }
                 if !visible {
                     return;
@@ -2232,6 +2255,23 @@ mod tests {
         assert_eq!(Rail::default().extent((2560, 1440)), (2560, 1440));
     }
 
+    /// A resize holds the dimension not dragged at the window's size, capped as its
+    /// buffer is, whatever the server names; the dragged one grows to the screen area.
+    #[test]
+    fn resize_limits_stay_about_the_desktop() {
+        let area = (0, 0, 1920, 1080);
+        let huge = Some(((16384, 100), (16384, 10000)));
+        // The bottom edge: the width is held, at the capped size.
+        let wide = 1920 + PAST_DESKTOP;
+        assert_eq!(resize_limits(6, (0, 0), (16384, 600), area, (1920, 1080), huge), ((wide, 100), (wide, 1080)));
+        // The right edge: the height is held, at the capped size.
+        let tall = Some(((100, 16384), (10000, 16384)));
+        let high = 1080 + PAST_DESKTOP;
+        assert_eq!(resize_limits(2, (0, 0), (800, 16384), area, (1920, 1080), tall), ((100, high), (1920, high)));
+        // A window within the desktop is held at its own size.
+        assert_eq!(resize_limits(6, (100, 100), (800, 600), area, (1920, 1080), None), ((1, 1), (800, 980)));
+    }
+
     #[test]
     fn minimizing_keeps_maximized() {
         assert!(!leaves_maximized(SW_MAXIMIZE, SW_MINIMIZE));
@@ -2254,23 +2294,6 @@ mod tests {
         // Never past the monitor; nowhere when no monitor holds the window.
         assert_eq!(work_area_for(&one, (0, 0), (1920, 1200), (2000, 1300)), Some((one[0], (0, 0, 1920, 1200))));
         assert_eq!(work_area_for(&one, (3000, 0), (100, 100), (1853, 1168)), None);
-    }
-
-    /// A resize holds the dimension not dragged at the window's size, capped as its
-    /// buffer is, whatever the server names; the dragged one grows to the screen area.
-    #[test]
-    fn resize_limits_stay_about_the_desktop() {
-        let area = (0, 0, 1920, 1080);
-        let huge = Some(((16384, 100), (16384, 10000)));
-        // The bottom edge: the width is held, at the capped size.
-        let wide = 1920 + PAST_DESKTOP;
-        assert_eq!(resize_limits(6, (0, 0), (16384, 600), area, (1920, 1080), huge), ((wide, 100), (wide, 1080)));
-        // The right edge: the height is held, at the capped size.
-        let tall = Some(((100, 16384), (10000, 16384)));
-        let high = 1080 + PAST_DESKTOP;
-        assert_eq!(resize_limits(2, (0, 0), (800, 16384), area, (1920, 1080), tall), ((100, high), (1920, high)));
-        // A window within the desktop is held at its own size.
-        assert_eq!(resize_limits(6, (100, 100), (800, 600), area, (1920, 1080), None), ((1, 1), (800, 980)));
     }
 
     #[test]
