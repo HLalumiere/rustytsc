@@ -709,16 +709,15 @@ impl Gpu {
     /// pixels) offscreen, and start reading back `rects` (in `out`'s pixels, top-left
     /// origin) into a pixel buffer, without waiting for the GPU. Only those rectangles
     /// are read, as only they changed. [`finish_read`](Self::finish_read) copies them
-    /// out once the GPU is done. False if [`READS`] reads are in flight already.
+    /// out once the GPU is done. True if a read is now in flight, which the caller
+    /// pairs with it; false if none started: [`READS`] are in flight already, or there
+    /// is no desktop texture yet (before the first upload or graphics reset).
     /// The picture goes into `place` (in `out`, from the top left); black around it.
     pub fn start_read(&mut self, src: Rect, out: (u32, u32), place: Rect, rects: &[Rect]) -> Result<bool, String> {
         let (dw, dh) = self.size;
         let out = (out.0.max(1), out.1.max(1));
-        if !self.can_start_read() {
+        if !self.can_start_read() || dw == 0 || dh == 0 {
             return Ok(false);
-        }
-        if dw == 0 || dh == 0 {
-            return Ok(true);
         }
         self.make_current()?;
         let gl = &self.gl;
@@ -831,7 +830,12 @@ impl Gpu {
 
     /// A read started by [`start_read`](Self::start_read) is in flight.
     pub fn reading(&self) -> bool {
-        self.host.as_ref().is_some_and(|h| !h.reads.is_empty())
+        self.reads() > 0
+    }
+
+    /// How many reads are in flight.
+    pub fn reads(&self) -> usize {
+        self.host.as_ref().map_or(0, |h| h.reads.len())
     }
 
     /// Another read can start: fewer than [`READS`] are in flight.

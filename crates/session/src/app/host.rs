@@ -485,10 +485,13 @@ impl App {
         h.bufs.clear();
         h.unsent.clear();
         // Full screen comes back to the tab when it ends: the tab's drawing stays for it.
+        // Otherwise the reads in flight go with it, and so do their Readings (their
+        // buffers went above): the two lists start again empty together.
         if !fullscreen {
             if let Some(g) = self.gpu.as_mut() {
                 g.drop_host();
             }
+            h.reading.clear();
         }
         if let Err(e) = h.chan.send(&ToApp::Detached) {
             eprintln!("host: {e}");
@@ -840,17 +843,21 @@ impl App {
         h.bufs[i].busy = true;
         if let Some(g) = gpu.as_mut() {
             drop(desk);
-            match g.start_read(src, size, place, &rects) {
-                Ok(_) => {
-                    h.reading.push_back(Reading { pool: h.pool, buffer: i, rects, damage, started, spent_ns: started.elapsed().as_nanos() as u64 });
-                    self.host_poll_soon();
-                }
-                Err(e) => {
-                    eprintln!("host: drawing the tab: {e}");
-                    h.bufs[i].busy = false;
-                    h.bufs[i].stale = rects;
-                    h.unsent = damage;
-                }
+            // A Reading only for a read that started, so that each GPU read stays paired
+            // with its own buffer and damage (host_finish_one takes the oldest of each).
+            let started_read = g.start_read(src, size, place, &rects);
+            if let Err(e) = &started_read {
+                eprintln!("host: drawing the tab: {e}");
+            }
+            if let Ok(true) = started_read {
+                h.reading.push_back(Reading { pool: h.pool, buffer: i, rects, damage, started, spent_ns: started.elapsed().as_nanos() as u64 });
+                self.host_poll_soon();
+            } else {
+                // Nothing in flight (no desktop texture yet, or a failure): the buffer
+                // and what it lacks stay as they were, for the next present.
+                h.bufs[i].busy = false;
+                h.bufs[i].stale = rects;
+                h.unsent = damage;
             }
             return;
         }
@@ -891,6 +898,26 @@ impl App {
     /// start.
     fn host_finish_read(&mut self, wait: bool) -> bool {
         while self.gpu.as_ref().is_some_and(|g| g.reading()) && self.host_finish_one(wait) {}
+        // Readings left with no read in flight (the GPU was lost, and its reads with it):
+        // their buffers are free again and lack what those reads were to bring.
+        if self.gpu.as_ref().is_none_or(|g| !g.reading()) {
+            if let Some(h) = self.hosted.as_mut() {
+                for r in std::mem::take(&mut h.reading) {
+                    if r.pool != h.pool {
+                        continue;
+                    }
+                    if let Some(b) = h.bufs.get_mut(r.buffer) {
+                        b.busy = false;
+                        for x in r.rects {
+                            add_damage(&mut b.stale, x);
+                        }
+                    }
+                    for x in r.damage {
+                        add_damage(&mut h.unsent, x);
+                    }
+                }
+            }
+        }
         self.gpu.as_ref().is_none_or(|g| g.can_start_read())
     }
 
@@ -900,6 +927,8 @@ impl App {
     fn host_finish_one(&mut self, wait: bool) -> bool {
         let Self { hosted, gpu, .. } = self;
         let Some(g) = gpu.as_mut().filter(|g| g.reading()) else { return true };
+        // Each GPU read has its Reading, in the same order.
+        debug_assert_eq!(hosted.as_ref().map_or(0, |h| h.reading.len()), g.reads(), "the tab's Readings and the GPU's reads out of step");
         let started = Instant::now();
         let target = hosted.as_mut().and_then(|h| {
             let r = h.reading.front()?;
