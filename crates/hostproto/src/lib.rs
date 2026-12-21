@@ -28,7 +28,7 @@ pub mod shm;
 pub const OPTION: &str = "--host-fd";
 
 /// The protocol version, sent in [`ToApp::Hello`]; the app refuses another.
-pub const VERSION: u16 = 6;
+pub const VERSION: u16 = 7;
 
 /// The largest message (header excluded): a 512 × 512 cursor, or a clipboard chunk.
 pub const MAX_MESSAGE: usize = 4 * 1024 * 1024;
@@ -237,8 +237,9 @@ pub enum Detach {
 pub enum ToSession {
     /// The tab's size in device pixels, and the scale (device pixels per logical one).
     Size { width: u32, height: u32, scale: f64 },
-    /// The viewport got or lost the keyboard; `keys` are evdev codes held on entering.
-    Focus { focused: bool, keys: Vec<u32> },
+    /// The viewport got or lost the keyboard; `keys` are evdev codes held on entering,
+    /// `locks` the lock keys' state then (the remote computer's follow them).
+    Focus { focused: bool, keys: Vec<u32>, locks: Locks },
     /// A key by evdev code.
     Key { code: u32, pressed: bool },
     /// The pointer at device pixels inside the viewport.
@@ -274,6 +275,31 @@ pub enum ToSession {
     /// Buffer `buffer` of pool `pool` was drawn on screen (a tab not shown draws none):
     /// the session's frames reached the screen.
     Drawn { pool: u32, buffer: u8 },
+    /// The lock keys changed while the viewport has the keyboard.
+    Locks(Locks),
+}
+
+/// The keyboard's lock keys: on or off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Locks {
+    pub caps: bool,
+    pub num: bool,
+    pub scroll: bool,
+}
+
+impl Locks {
+    /// As RDP's toggle flags (MS-RDPBCGR 2.2.8.1.1.3.1.1.5): bit 0 Scroll Lock, bit 1
+    /// Num Lock, bit 2 Caps Lock; also the byte on the wire.
+    pub fn toggle_flags(self) -> u8 {
+        u8::from(self.scroll) | u8::from(self.num) << 1 | u8::from(self.caps) << 2
+    }
+
+    fn from_flags(f: u8) -> Result<Self, Error> {
+        if f & !7 != 0 {
+            return bad("unknown lock keys");
+        }
+        Ok(Locks { scroll: f & 1 != 0, num: f & 2 != 0, caps: f & 4 != 0 })
+    }
 }
 
 // --- Encoding --------------------------------------------------------------------
@@ -700,12 +726,13 @@ impl Encode for ToSession {
                 w.f64(*scale);
                 1
             }
-            ToSession::Focus { focused, keys } => {
+            ToSession::Focus { focused, keys, locks } => {
                 w.bool(*focused);
                 w.u32(keys.len() as u32);
                 for k in keys {
                     w.u32(*k);
                 }
+                w.u8(locks.toggle_flags());
                 2
             }
             ToSession::Key { code, pressed } => {
@@ -814,6 +841,10 @@ impl Encode for ToSession {
                 w.u8(*buffer);
                 22
             }
+            ToSession::Locks(l) => {
+                w.u8(l.toggle_flags());
+                23
+            }
         };
         *out = w.buf;
         (tag, Vec::new())
@@ -839,7 +870,7 @@ impl Message for ToSession {
                     return bad("too many keys held");
                 }
                 let keys = (0..n).map(|_| r.u32()).collect::<Result<_, _>>()?;
-                ToSession::Focus { focused, keys }
+                ToSession::Focus { focused, keys, locks: Locks::from_flags(r.u8()?)? }
             }
             3 => ToSession::Key { code: r.u32()?, pressed: r.bool()? },
             4 => ToSession::Pointer { x: r.f64()?, y: r.f64()? },
@@ -893,6 +924,7 @@ impl Message for ToSession {
             20 => ToSession::Monitor { next: r.bool()? },
             21 => ToSession::ClipFailed { mime: r.str()? },
             22 => ToSession::Drawn { pool: r.u32()?, buffer: r.u8()? },
+            23 => ToSession::Locks(Locks::from_flags(r.u8()?)?),
             _ => return bad(format!("unknown message {tag}")),
         };
         r.end()?;
@@ -1245,7 +1277,9 @@ mod tests {
     fn every_message_to_the_session_round_trips() {
         for m in [
             ToSession::Size { width: 1920, height: 1080, scale: 1.25 },
-            ToSession::Focus { focused: true, keys: vec![29, 56] },
+            ToSession::Focus { focused: true, keys: vec![29, 56], locks: Locks { caps: false, num: true, scroll: false } },
+            ToSession::Focus { focused: false, keys: vec![], locks: Locks::default() },
+            ToSession::Locks(Locks { caps: true, num: true, scroll: true }),
             ToSession::Key { code: 30, pressed: true },
             ToSession::Pointer { x: 10.5, y: 20.25 },
             ToSession::Button { button: 0x110, pressed: false },
@@ -1457,7 +1491,7 @@ mod tests {
             0 => ToSession::Pointer { x: f64::from(i), y: 0.5 },
             1 => ToSession::Key { code: i, pressed: i.is_multiple_of(2) },
             2 => ToSession::ClipOffer { mimes: vec![format!("type/{i}")] },
-            3 => ToSession::Focus { focused: true, keys: (0..i % 40).collect() },
+            3 => ToSession::Focus { focused: true, keys: (0..i % 40).collect(), locks: Locks { num: i.is_multiple_of(2), ..Locks::default() } },
             // Larger than one read, now and then.
             _ => ToSession::ClipData { mime: "m".into(), data: vec![i as u8; if i % 25 == 4 { 3 * READ + 11 } else { 300 }], more: false },
         }

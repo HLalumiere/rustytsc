@@ -64,6 +64,12 @@ pub struct Hosted {
     /// Since when the pictures sent haven't been drawn ([`ToSession::Drawn`]): the app
     /// isn't showing the tab. None once it draws one.
     undrawn_since: Option<Instant>,
+    /// The app's lock keys (RDP toggle flags) while its view has the keyboard.
+    locks: Option<u16>,
+    /// The lock keys last set on the server from the app's, and whether a focus-in
+    /// waits to go (it goes once there is a session to take it).
+    locks_sent: Option<u16>,
+    focus_in: bool,
 }
 
 /// A picture being read back for the app: into buffer `buffer` of pool `pool`, the
@@ -283,7 +289,7 @@ impl App {
                 Ok(if app.host_readable() { PostAction::Continue } else { PostAction::Remove })
             })
             .map_err(|e| format!("event loop: {e}"))?;
-        self.hosted = Some(Hosted { chan, size: None, scale: 1.0, pool: 0, bufs: Vec::new(), unsent: Vec::new(), at: (0, 0), held_mods: 0, held_keys: Vec::new(), scaling: Scaling::Resize, cursor: None, detached: own_window, returns: own_window && fullscreen, bye: false, reading: Default::default(), polling: false, perf: HostPerf::default(), undrawn_since: None });
+        self.hosted = Some(Hosted { chan, size: None, scale: 1.0, pool: 0, bufs: Vec::new(), unsent: Vec::new(), at: (0, 0), held_mods: 0, held_keys: Vec::new(), scaling: Scaling::Resize, cursor: None, detached: own_window, returns: own_window && fullscreen, bye: false, reading: Default::default(), polling: false, perf: HostPerf::default(), undrawn_since: None, locks: None, locks_sent: None, focus_in: false });
         if own_window {
             eprintln!("host: this connection shows in windows of its own");
             return Ok(());
@@ -401,6 +407,8 @@ impl App {
                 }
             }
         }
+        // A focus-in that came before there was a session goes now.
+        self.host_sync_locks();
         open || self.host_gone()
     }
 
@@ -452,6 +460,17 @@ impl App {
             self.toggle_overlay();
         }
         self.update_bar();
+        // Our window's keyboard set the modifiers until now; from here the app's keys do,
+        // starting with none held (Ctrl and Alt of Ctrl+Alt+Enter may have been let go
+        // where neither saw it).
+        self.host_modifiers(None);
+        if let Some(h) = self.hosted.as_mut() {
+            h.held_keys.clear();
+            // The lock keys too start over: our window set them; the view's next focus-in does.
+            h.locks = None;
+            h.locks_sent = None;
+            h.focus_in = false;
+        }
         self.shortcuts.release();
         if self.rel.active() {
             self.release_pointer();
@@ -544,9 +563,28 @@ impl App {
                 self.host_modifiers(None);
                 if let Some(h) = self.hosted.as_mut() {
                     h.held_keys.clear();
+                    h.locks = None;
+                    h.locks_sent = None;
+                    h.focus_in = false;
                 }
             }
-            ToSession::Focus { focused: true, .. } => {}
+            ToSession::Focus { focused: true, locks, .. } => {
+                // Our shortcuts read the modifiers the app's keys left held (our own
+                // window's keyboard may have set others meanwhile).
+                self.host_apply_modifiers();
+                // The server's lock keys follow the app's, also on later reconnects.
+                if let Some(h) = self.hosted.as_mut() {
+                    h.locks = Some(u16::from(locks.toggle_flags()));
+                    h.focus_in = true;
+                }
+                self.host_sync_locks();
+            }
+            ToSession::Locks(locks) => {
+                if let Some(h) = self.hosted.as_mut() {
+                    h.locks = Some(u16::from(locks.toggle_flags()));
+                }
+                self.host_sync_locks();
+            }
             ToSession::Key { code, pressed } => {
                 self.host_modifiers(Some((code, pressed)));
                 // A repeat is passed as one, so shortcuts held down act once.
@@ -710,11 +748,34 @@ impl App {
                 }
             }
         }
+        self.host_apply_modifiers();
+    }
+
+    /// Our shortcuts' modifiers from those held in the app.
+    fn host_apply_modifiers(&mut self) {
+        let Some(h) = self.hosted.as_ref() else { return };
         let (ctrl, alt, shift, logo) = modifiers(h.held_mods);
         self.mods.ctrl = ctrl;
         self.mods.alt = alt;
         self.mods.shift = shift;
         self.mods.logo = logo;
+    }
+
+    /// Set the server's lock keys to the app's, if they changed (a focus-in after the
+    /// view got the keyboard). Waits while there is no session yet.
+    fn host_sync_locks(&mut self) {
+        if self.session.is_none() {
+            return;
+        }
+        let Some(h) = self.hosted.as_mut().filter(|h| !h.detached) else { return };
+        let Some(locks) = h.locks else { return };
+        let events = host_lock_events(std::mem::take(&mut h.focus_in), locks, h.locks_sent, &self.pressed);
+        if !events.is_empty() {
+            h.locks_sent = Some(locks);
+        }
+        for ev in events {
+            self.send(ev);
+        }
     }
 
     /// How the desktop fits the app's view, when the app shows us or may again.
@@ -1127,6 +1188,25 @@ mod tests {
     }
 }
 
+/// What sets the server's lock keys to the app's `locks` (RDP toggle flags): a focus-in
+/// when the view just got the keyboard, a synchronize when they differ from those
+/// `sent`, else nothing. Both carry a Synchronize, which sets every key up on the server,
+/// so the modifiers still `pressed` (scancodes) follow as key-downs, as in our window.
+fn host_lock_events(focus_in: bool, locks: u16, sent: Option<u16>, pressed: &std::collections::HashSet<u32>) -> Vec<InputEvent> {
+    let sync = if focus_in {
+        InputEvent::FocusIn { toggle_states: locks }
+    } else if sent != Some(locks) {
+        InputEvent::SyncLocks { toggle_states: locks }
+    } else {
+        return Vec::new();
+    };
+    let mut held: Vec<u32> = pressed.iter().copied().filter(|&sc| crate::keymap::is_modifier(sc)).collect();
+    held.sort_unstable();
+    let mut events = vec![sync];
+    events.extend(held.into_iter().map(|scancode| InputEvent::Key { scancode, down: true, repeat: false }));
+    events
+}
+
 /// Whether the app's key event is an auto-repeat (a press of a key already held),
 /// keeping `held` up to date.
 fn is_repeat(held: &mut Vec<u32>, code: u32, pressed: bool) -> bool {
@@ -1148,7 +1228,7 @@ fn debug_line(m: &ToSession) -> Option<String> {
     match m {
         ToSession::Pointer { .. } | ToSession::Release { .. } | ToSession::ClipData { .. } => None,
         ToSession::Key { pressed, .. } => Some(format!("Key {{ pressed: {pressed} }}")),
-        ToSession::Focus { focused, keys } => Some(format!("Focus {{ focused: {focused}, keys held: {} }}", keys.len())),
+        ToSession::Focus { focused, keys, locks } => Some(format!("Focus {{ focused: {focused}, keys held: {}, locks: {locks:?} }}", keys.len())),
         m => Some(format!("{m:?}")),
     }
 }
@@ -1171,8 +1251,24 @@ mod debug_tests {
     #[test]
     fn the_host_debug_log_shows_no_key_codes() {
         assert_eq!(debug_line(&ToSession::Key { code: 30, pressed: true }).unwrap(), "Key { pressed: true }");
-        let focus = debug_line(&ToSession::Focus { focused: true, keys: vec![29, 56] }).unwrap();
+        let focus = debug_line(&ToSession::Focus { focused: true, keys: vec![29, 56], locks: Default::default() }).unwrap();
         assert!(!focus.contains("29") && !focus.contains("56"), "{focus}");
         assert_eq!(debug_line(&ToSession::Attach).unwrap(), "Attach");
+    }
+
+    #[test]
+    fn the_servers_lock_keys_follow_the_apps() {
+        use std::collections::HashSet;
+        let none = HashSet::new();
+        let num = u16::from(hostproto::Locks { num: true, ..Default::default() }.toggle_flags());
+        assert_eq!(num, 0x2);
+        // The view gets the keyboard: a focus-in with the app's locks, whatever was sent.
+        assert_eq!(host_lock_events(true, num, None, &none), [InputEvent::FocusIn { toggle_states: num }]);
+        assert_eq!(host_lock_events(true, num, Some(num), &none), [InputEvent::FocusIn { toggle_states: num }]);
+        // A change while it has it: a synchronize, held modifiers pressed again after.
+        let ctrl: HashSet<u32> = [0x1d, 0x1e].into();
+        assert_eq!(host_lock_events(false, 0x6, Some(num), &ctrl), [InputEvent::SyncLocks { toggle_states: 0x6 }, InputEvent::Key { scancode: 0x1d, down: true, repeat: false }]);
+        // No change: nothing.
+        assert!(host_lock_events(false, num, Some(num), &ctrl).is_empty());
     }
 }

@@ -16,7 +16,7 @@ use std::rc::{Rc, Weak};
 use glow::HasContext;
 use gtk::prelude::*;
 use gtk::{gdk, glib};
-use hostproto::{shm, Channel, Rect, Scaling, ToApp, ToSession};
+use hostproto::{shm, Channel, Locks, Rect, Scaling, ToApp, ToSession};
 
 const VERTEX: &str = "#version 300 es
 out vec2 uv;
@@ -178,6 +178,8 @@ struct Inner {
     focused: Cell<bool>,
     /// The window whose shortcuts we hold, to give them back.
     inhibited: RefCell<Option<gdk::Toplevel>>,
+    /// The keyboard whose lock keys the session follows, and our watches on them.
+    lock_watch: RefCell<Option<(gdk::Device, Vec<glib::SignalHandlerId>)>>,
 }
 
 impl Drop for Inner {
@@ -185,6 +187,11 @@ impl Drop for Inner {
     fn drop(&mut self) {
         if let Some(t) = self.inhibited.get_mut().take() {
             t.restore_system_shortcuts();
+        }
+        if let Some((d, ids)) = self.lock_watch.get_mut().take() {
+            for id in ids {
+                d.disconnect(id);
+            }
         }
     }
 }
@@ -256,6 +263,7 @@ impl Viewport {
             capture: Cell::new(false),
             focused: Cell::new(false),
             inhibited: RefCell::new(None),
+            lock_watch: RefCell::new(None),
         });
         let v = Viewport { inner };
         if std::env::var_os("RUSTYTSC_TAB_STATS").is_some_and(|s| s == "1") {
@@ -619,6 +627,11 @@ impl Viewport {
             ToApp::Attached => {
                 inner.detached.set(false);
                 self.update_shortcuts();
+                // It ignored our focus while in its own windows: it has the keyboard here
+                // again, with the lock keys as they are now.
+                if inner.focused.get() {
+                    self.send(&ToSession::Focus { focused: true, keys: Vec::new(), locks: self.locks() });
+                }
                 // A new pool comes once the session knows the tab's size.
                 inner.sent_size.set((0, 0));
                 self.send_size();
@@ -928,7 +941,9 @@ impl Viewport {
         let me = self.downgrade();
         focus.connect_enter(move |_| {
             if let Some(me) = me.upgrade() {
-                me.send(&ToSession::Focus { focused: true, keys: Vec::new() });
+                // The remote computer's Num, Caps and Scroll Lock follow ours.
+                me.watch_locks();
+                me.send(&ToSession::Focus { focused: true, keys: Vec::new(), locks: me.locks() });
                 me.inner.focused.set(true);
                 me.update_shortcuts();
             }
@@ -936,7 +951,7 @@ impl Viewport {
         let me = self.downgrade();
         focus.connect_leave(move |_| {
             if let Some(me) = me.upgrade() {
-                me.send(&ToSession::Focus { focused: false, keys: Vec::new() });
+                me.send(&ToSession::Focus { focused: false, keys: Vec::new(), locks: me.locks() });
                 me.inner.focused.set(false);
                 me.update_shortcuts();
             }
@@ -1020,6 +1035,42 @@ impl Viewport {
             glib::Propagation::Stop
         });
         area.add_controller(scroll);
+    }
+
+    /// The seat's keyboard, whose lock keys the session follows.
+    fn keyboard(&self) -> Option<gdk::Device> {
+        self.inner.area.display().default_seat()?.keyboard()
+    }
+
+    /// The lock keys of the seat's keyboard now (all off if there is none).
+    fn locks(&self) -> Locks {
+        let d = self.inner.lock_watch.borrow().as_ref().map(|(d, _)| d.clone()).or_else(|| self.keyboard());
+        d.map_or_else(Locks::default, |d| Locks { caps: d.is_caps_locked(), num: d.is_num_locked(), scroll: d.is_scroll_locked() })
+    }
+
+    /// Tell the session when a lock key changes while we have the keyboard (once set
+    /// up, it follows that keyboard for good).
+    fn watch_locks(&self) {
+        let Some(d) = self.keyboard() else { return };
+        if self.inner.lock_watch.borrow().as_ref().is_some_and(|(w, _)| *w == d) {
+            return;
+        }
+        let ids = ["caps-lock-state", "num-lock-state", "scroll-lock-state"]
+            .into_iter()
+            .map(|name| {
+                let me = self.downgrade();
+                d.connect_notify_local(Some(name), move |_, _| {
+                    if let Some(me) = me.upgrade().filter(|me| me.inner.focused.get()) {
+                        me.send(&ToSession::Locks(me.locks()));
+                    }
+                })
+            })
+            .collect();
+        if let Some((old, ids)) = self.inner.lock_watch.replace(Some((d, ids))) {
+            for id in ids {
+                old.disconnect(id);
+            }
+        }
     }
 
     /// The pointer at `x`, `y` (logical pixels in the area): to device pixels, then to the
