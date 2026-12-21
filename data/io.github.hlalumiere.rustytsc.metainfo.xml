@@ -46,6 +46,11 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.0.1" date="2026-12-21" type="stable">
+      <description>
+        <p>Documentation: how versions and releases work since 1.0.0, and which versions get security fixes; the app itself is unchanged.</p>
+      </description>
+    </release>
     <release version="1.0.0" date="2026-12-21" type="stable">
       <description>
         <p>The first release. Connect to Windows computers in a window, a tab of the connection manager or full screen, on one or several monitors, with GPU rendering and H.264 video; share sound, the microphone, the clipboard (text, images and files), drives, printers, cameras and USB devices; run remote programs in windows of their own (RemoteApp); keep your connections in an encrypted directory.</p>

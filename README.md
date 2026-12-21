@@ -107,7 +107,7 @@ mind, and please report bugs, especially security ones.
 
 ## Status
 
-Version **1.0.0**, the first release. Today you can:
+Version **1.0.1**; the first release, 1.0.0, came out 2026-12-21 ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.0.0)). Today you can:
 - connect in a window, a tab or full screen, on one or several monitors, with GPU rendering and H.264 video;
 - redirect sound, the microphone, the clipboard (text, HTML, RTF, images and files), drives, printers, cameras and USB devices;
 - run remote programs in windows of their own (RemoteApp);
@@ -117,7 +117,7 @@ Still to come: smart cards, the RD Gateway (built, not tested yet), enterprise s
 
 ## Installing
 
-The [releases](https://github.com/HLalumiere/rustytsc/releases) have packages for x86-64:
+The [releases](https://github.com/HLalumiere/rustytsc/releases) have packages for x86-64. Versions follow [semantic versioning](https://semver.org): a fix raises the last number, a new feature the middle one.
 
 ```sh
 sudo apt install ./rustytsc_VERSION_amd64.deb             # Ubuntu 24.04

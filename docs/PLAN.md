@@ -232,6 +232,8 @@ Cheapest layer first. Every live finding becomes a unit test, a recorded replay 
 - **Major** (2.0.0): a change that breaks what users have: a command-line option, a setting or a file format older versions wrote that no longer works as before.
 - **Releases:** a release is a `vX.Y.Z` tag on main, made when the maintainer asks; CI builds the packages and publishes it. Merges in between raise the version and get no tag.
 
+Since 1.0.0: 1.0.1 (the docs on releases and supported versions; CI no longer marks a release as a beta).
+
 Before 1.0.0 the minor version was the share of the plan done (0.64.0 meant about 64 %); that ended with 1.0.0, and the tags and pre-releases from then were removed.
 
 ### What is left
