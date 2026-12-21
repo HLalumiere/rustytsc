@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use adw::prelude::*;
 use gtk::{gio, glib};
+use zeroize::Zeroizing;
 
 use crate::app::Launcher;
 
@@ -85,7 +86,7 @@ impl Prefs {
     /// the defaults.
     pub fn save(self) -> std::io::Result<()> {
         let d = crate::store::config_dir().ok_or_else(|| std::io::Error::other("no home folder"))?;
-        crate::store::write_private(&d.join("app.toml"), self.to_toml().as_bytes()).map_err(std::io::Error::other)
+        crate::store::write_setting(&d.join("app.toml"), self.to_toml().as_bytes()).map_err(std::io::Error::other)
     }
 }
 
@@ -272,6 +273,31 @@ pub fn show(l: &Rc<Launcher>, parent: &impl IsA<gtk::Widget>) {
     d.present(Some(parent));
 }
 
+/// The keyring's answer for the directory's key, asked beforehand off the main thread:
+/// what [`directory::Store::set_derived_password`] asks the keyring for, given to it on
+/// the main thread. It only reads.
+struct Fetched(Result<Option<Zeroizing<[u8; directory::crypto::KEY_LEN]>>, String>);
+
+impl directory::Secrets for Fetched {
+    fn get(&self, _: &[u8; 16]) -> Result<Option<Zeroizing<[u8; directory::crypto::KEY_LEN]>>, String> {
+        self.0.clone()
+    }
+
+    fn put(&self, _: &[u8; 16], _: &[u8; directory::crypto::KEY_LEN]) -> Result<(), String> {
+        Err("the keyring isn't written while the password changes".into())
+    }
+
+    fn clear(&self, _: &[u8; 16]) -> Result<(), String> {
+        Err("the keyring isn't written while the password changes".into())
+    }
+}
+
+/// Whether changing or removing the password asks the keyring: a directory with a
+/// password gets a new data key, which its keyring slot's key then wraps.
+fn needs_keyring(has_password: bool, has_keyring: bool) -> bool {
+    has_password && has_keyring
+}
+
 /// Set or change (`set`), or remove, the directory's password, opening the directory
 /// first if need be; then save it and `done`.
 fn change_password(l: &Rc<Launcher>, over: &adw::PreferencesDialog, set: bool, done: Rc<dyn Fn()>) {
@@ -283,12 +309,17 @@ fn change_password(l: &Rc<Launcher>, over: &adw::PreferencesDialog, set: bool, d
             done();
             let apply = {
                 let (lw, ow) = (Rc::downgrade(&l), over.downgrade());
-                move |derived: Option<Result<directory::DerivedPassword, directory::Error>>| {
+                move |derived: Option<Result<directory::DerivedPassword, directory::Error>>, keyring: Fetched| {
                     let Some(l) = lw.upgrade() else { return };
                     let is_set = derived.is_some();
                     let r = match derived.transpose() {
-                        Ok(derived) => l.store_mut().as_mut().map(|s| s.set_derived_password(derived, Some(&directory::keyring::Keyring))),
+                        Ok(derived) => l.store_mut().as_mut().map(|s| s.set_derived_password(derived, Some(&keyring))),
                         Err(e) => Some(Err(e)),
+                    };
+                    let toast = |text: &str| {
+                        if let Some(o) = ow.upgrade() {
+                            o.add_toast(crate::prompts::toast(text));
+                        }
                     };
                     match r {
                         Some(Ok(())) => {
@@ -299,13 +330,40 @@ fn change_password(l: &Rc<Launcher>, over: &adw::PreferencesDialog, set: bool, d
                             let parent = ow.upgrade().and_then(|o| o.root()).and_downcast::<gtk::Window>();
                             l.save_directory(parent.as_ref(), move |_| done());
                         }
-                        Some(Err(e)) => {
-                            if let Some(o) = ow.upgrade() {
-                                o.add_toast(crate::prompts::toast(&format!("Couldn't change the password: {e}")));
-                            }
+                        Some(Err(e)) => toast(&format!("Couldn't change the password: {e}")),
+                        // Locked (or closed) while the password's key was being made.
+                        None => {
+                            eprintln!("preferences: the directory locked before its password was changed");
+                            toast("The connections directory locked meanwhile, so its password wasn't changed.");
                         }
-                        None => {}
                     }
+                }
+            };
+            // The slow parts, off the main thread, which draws the sessions shown in
+            // tabs: the new password's key derivation (Argon2id, 64 MiB, a few hundred
+            // milliseconds), and the keyring's key that changing the data key needs
+            // (libsecret's lookup waits for its unlock prompt to be answered).
+            let prepare = {
+                let lw = Rc::downgrade(&l);
+                move |pw: Option<Zeroizing<String>>| {
+                    let Some(l) = lw.upgrade() else { return };
+                    let id = l.store().as_ref().filter(|s| needs_keyring(s.has_password(), s.has_keyring())).map(|s| s.id());
+                    let apply = apply.clone();
+                    glib::spawn_future_local(async move {
+                        let r = gio::spawn_blocking(move || {
+                            let derived = pw.map(|pw| directory::DerivedPassword::new(&pw));
+                            let keyring = match (&derived, id) {
+                                (Some(Err(_)), _) | (_, None) => Fetched(Ok(None)),
+                                (_, Some(id)) => Fetched(directory::Secrets::get(&directory::keyring::Keyring, &id)),
+                            };
+                            (derived, keyring)
+                        })
+                        .await;
+                        match r {
+                            Ok((derived, keyring)) => apply(derived, keyring),
+                            Err(_) => apply(Some(Err(directory::Error::Invalid("it stopped unexpectedly".into()))), Fetched(Ok(None))),
+                        }
+                    });
                 }
             };
             if set {
@@ -314,14 +372,9 @@ fn change_password(l: &Rc<Launcher>, over: &adw::PreferencesDialog, set: bool, d
                     "rustytsc asks for it when the desktop keyring can't open your connections directory, and after the directory locks. Type it twice.",
                     "_Set",
                     move |pw| {
-                        let Some(pw) = pw else { return };
-                        // Its key derivation (Argon2id, 64 MiB, a few hundred
-                        // milliseconds) runs off the main thread, which draws the
-                        // sessions shown in tabs.
-                        glib::spawn_future_local(async move {
-                            let derived = gio::spawn_blocking(move || directory::DerivedPassword::new(&pw)).await.unwrap_or_else(|_| Err(directory::Error::Invalid("it stopped unexpectedly".into())));
-                            apply(Some(derived));
-                        });
+                        if let Some(pw) = pw {
+                            prepare(Some(pw));
+                        }
                     },
                 );
                 d.present(Some(&over));
@@ -332,7 +385,7 @@ fn change_password(l: &Rc<Launcher>, over: &adw::PreferencesDialog, set: bool, d
                 d.set_close_response("cancel");
                 d.connect_response(None, move |_, r| {
                     if r == "remove" {
-                        apply(None);
+                        prepare(None);
                     }
                 });
                 d.present(Some(&over));
@@ -378,5 +431,50 @@ mod tests {
         assert!(!should_lock(0, 600 * min, true, false), "never");
         assert!(!should_lock(5, 600 * min, false, false), "the keyring alone");
         assert!(!should_lock(5, 600 * min, true, true), "an entry being edited");
+    }
+
+    #[test]
+    fn a_password_change_takes_the_keyring_key_fetched_beforehand() {
+        // Review 2026-12-20 #42 (fix review): the change asked the keyring (and its
+        // unlock prompt) on the main thread. The key fetched off it does the same work.
+        use directory::crypto::{Cost, KEY_LEN};
+        struct Mem(RefCell<Option<Zeroizing<[u8; KEY_LEN]>>>);
+        impl directory::Secrets for Mem {
+            fn get(&self, _: &[u8; 16]) -> Result<Option<Zeroizing<[u8; KEY_LEN]>>, String> {
+                Ok(self.0.borrow().clone())
+            }
+            fn put(&self, _: &[u8; 16], key: &[u8; KEY_LEN]) -> Result<(), String> {
+                *self.0.borrow_mut() = Some(Zeroizing::new(*key));
+                Ok(())
+            }
+            fn clear(&self, _: &[u8; 16]) -> Result<(), String> {
+                *self.0.borrow_mut() = None;
+                Ok(())
+            }
+        }
+        let cheap = Cost { m_kib: 8, t: 1, p: 1 };
+        let dir = std::env::temp_dir().join(format!("rustytsc-prefs-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("connections.rtd");
+        let mem = Mem(RefCell::new(None));
+        let mut s = directory::Store::create_with_cost(&path, directory::Directory::new(), Some(&mem), Some("old"), cheap).unwrap();
+        assert!(needs_keyring(s.has_password(), s.has_keyring()));
+        assert!(!needs_keyring(false, true) && !needs_keyring(true, false));
+        // Nothing fetched: the change fails rather than ask the keyring itself.
+        let new = || Some(directory::DerivedPassword::with_cost("new", cheap).unwrap());
+        assert!(matches!(s.set_derived_password(new(), Some(&Fetched(Ok(None)))), Err(directory::Error::Keyring(_))));
+        // Fetched: the keyring slot wraps the new data key, and the new password opens it.
+        let fetched = Fetched(directory::Secrets::get(&mem, &s.id()));
+        s.set_derived_password(new(), Some(&fetched)).unwrap();
+        s.save().unwrap();
+        assert!(directory::Store::open(&path, Some(&mem), None).is_ok());
+        assert!(directory::Store::open(&path, None, Some("new")).is_ok());
+        assert!(matches!(directory::Store::open(&path, None, Some("old")), Err(directory::Error::WrongPassword)));
+        // Removed the same way.
+        let fetched = Fetched(directory::Secrets::get(&mem, &s.id()));
+        s.set_derived_password(None, Some(&fetched)).unwrap();
+        assert!(!s.has_password());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

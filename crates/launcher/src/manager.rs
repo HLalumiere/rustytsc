@@ -1379,7 +1379,7 @@ impl Manager {
                     // One read: whether it is an export of ours is decided on the bytes
                     // opened, not on a second read that may find another file.
                     let r = gio::spawn_blocking(move || {
-                        let (bytes, trusted) = crate::store::read_trusted(&path).map_err(|e| directory::Error::Io(path.clone(), e))?;
+                        let (bytes, trusted) = crate::store::read_trusted(&path, crate::store::RTD_MAX).map_err(|e| directory::Error::Io(path.clone(), e))?;
                         directory::Store::open_bytes(&path, &bytes, None, Some(&pw)).map(|s| (s.dir, trusted))
                     })
                     .await;

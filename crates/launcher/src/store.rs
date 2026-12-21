@@ -61,15 +61,32 @@ pub fn write_private(path: &Path, data: &[u8]) -> Result<(), String> {
     use std::os::unix::fs::DirBuilderExt;
     let dir = path.parent().ok_or("no folder")?;
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    replace(path, data, 0o600, false).map_err(|e| format!("{}: {e}", path.display()))
+    replace(path, data, 0o600, false, None).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Write a settings file the user may edit or keep elsewhere (`app.toml`, the
+/// appearance, the Mastodon server) as [`write_private`] does, but keep a symlink to it:
+/// a dotfile manager (stow) links these into `~/dotfiles`, and a new file renamed over
+/// the link would leave the dotfiles copy behind. The file the link points to is
+/// replaced, as a document is; a link to nothing yet is written through, which makes it.
+pub fn write_setting(path: &Path, data: &[u8]) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => match std::fs::canonicalize(path) {
+            Ok(target) => write_document(&target, data),
+            Err(_) => std::fs::write(path, data).map_err(|e| format!("{}: {e}", path.display())),
+        },
+        _ => write_private(path, data),
+    }
 }
 
 /// Write `data` over the user's document at `path` through a new file renamed over it,
 /// so a full disk or a crash leaves the old file whole. The new file takes the old one's
-/// permissions. Where a rename would change more than the bytes, the file is written in
-/// place as before: a symlink (the rename would replace the link, not its target), a
-/// file with other hard links (they would keep the old bytes), one the user doesn't own
-/// (the new one would be theirs), and a folder where no new file can be made.
+/// permissions and group. Where a rename would change more than the bytes, the file is
+/// written in place as before: a symlink (the rename would replace the link, not its
+/// target), a file with other hard links (they would keep the old bytes), one the user
+/// doesn't own (the new one would be theirs), one with an access control list (the new
+/// one wouldn't have it), one whose group the new file can't be given (the user isn't
+/// in that group), and a folder where no new file can be made.
 pub fn write_document(path: &Path, data: &[u8]) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
     let in_place = || std::fs::write(path, data).map_err(|e| format!("{}: {e}", path.display()));
@@ -77,23 +94,34 @@ pub fn write_document(path: &Path, data: &[u8]) -> Result<(), String> {
     // SAFETY: geteuid only reads the process's user id.
     let uid = unsafe { libc::geteuid() };
     if let Some(m) = &old {
-        if !m.is_file() || m.nlink() > 1 || m.uid() != uid {
+        if !m.is_file() || m.nlink() > 1 || m.uid() != uid || has_acl(path) {
             return in_place();
         }
     }
     let mode = old.as_ref().map(|m| m.mode() & 0o7777);
-    match replace(path, data, mode.unwrap_or(0o666), mode.is_some()) {
+    match replace(path, data, mode.unwrap_or(0o666), mode.is_some(), old.as_ref().map(|m| m.gid())) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => in_place(),
         Err(e) => Err(format!("{}: {e}", path.display())),
     }
 }
 
+/// Whether the file at `path` has an access control list beyond its mode bits. Other
+/// extended attributes (an SELinux label) are given to a new file by the system.
+fn has_acl(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(p) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return true };
+    // SAFETY: both strings are NUL-terminated; a null buffer of size 0 only asks the size.
+    let n = unsafe { libc::lgetxattr(p.as_ptr(), c"system.posix_acl_access".as_ptr(), std::ptr::null_mut(), 0) };
+    n >= 0
+}
+
 /// Write `data` to a new file beside `path`, created with `mode` (less the umask, unless
-/// `exact`), synced, and renamed over `path`.
-fn replace(path: &Path, data: &[u8], mode: u32, exact: bool) -> std::io::Result<()> {
+/// `exact`) and given the group `gid` when set, synced, and renamed over `path`. A group
+/// the user isn't in fails as PermissionDenied.
+fn replace(path: &Path, data: &[u8], mode: u32, exact: bool, gid: Option<u32>) -> std::io::Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     let dir = match path.parent() {
         Some(d) if !d.as_os_str().is_empty() => d,
         _ => Path::new("."),
@@ -103,6 +131,10 @@ fn replace(path: &Path, data: &[u8], mode: u32, exact: bool) -> std::io::Result<
     let f = std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp)?;
     let res = (|| {
         let mut f = f;
+        // Before the mode: a change of group clears the setgid bit.
+        if let Some(g) = gid.filter(|&g| f.metadata().is_ok_and(|m| m.gid() != g)) {
+            std::os::unix::fs::fchown(&f, None, Some(g))?;
+        }
         if exact {
             f.set_permissions(std::fs::Permissions::from_mode(mode))?;
         }
@@ -277,8 +309,7 @@ fn parse_path(text: &str) -> Option<PathBuf> {
 /// another file. Decide on the bytes used with [`is_trusted_bytes`] or
 /// [`is_trusted_content`].
 pub fn is_trusted(path: &Path) -> bool {
-    let Ok(data) = std::fs::read(path) else { return false };
-    is_trusted_bytes(path, &data)
+    read_trusted(path, RDP_MAX).is_ok_and(|(_, trusted)| trusted)
 }
 
 /// Whether `data`, read from `path`, is what rustytsc saved there.
@@ -287,19 +318,30 @@ pub fn is_trusted_bytes(path: &Path, data: &[u8]) -> bool {
     SavedFiles::load().trusts(&p, data)
 }
 
-/// The most [`read_trusted`] reads: a directory export's own cap.
-pub const READ_MAX: u64 = directory::store::MAX_FILE;
+/// The most [`read_trusted`] reads of an `.rdp` file: the most `rdpfile` reads.
+pub const RDP_MAX: u64 = rdpfile::MAX_FILE_SIZE;
 
-/// The bytes of the file at `path`, and whether they are what rustytsc saved there:
-/// one read, so the answer is about the bytes returned. A file past [`READ_MAX`] (no
-/// `.rdp` file or directory export is near it) is refused rather than read whole.
-pub fn read_trusted(path: &Path) -> std::io::Result<(Vec<u8>, bool)> {
+/// The most [`read_trusted`] reads of a directory export (`.rtd`): the most the
+/// directory opens.
+pub const RTD_MAX: u64 = directory::store::MAX_FILE;
+
+/// At most `max` bytes of the file at `path`; a larger file is refused rather than
+/// read whole (a folder someone else shares could hold one of gigabytes).
+fn read_capped(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
     let mut data = Vec::new();
-    std::fs::File::open(path)?.take(READ_MAX + 1).read_to_end(&mut data)?;
-    if data.len() as u64 > READ_MAX {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("larger than {} MiB", READ_MAX >> 20)));
+    std::fs::File::open(path)?.take(max + 1).read_to_end(&mut data)?;
+    if data.len() as u64 > max {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("larger than {} KiB", max >> 10)));
     }
+    Ok(data)
+}
+
+/// The bytes of the file at `path`, at most `max` ([`RDP_MAX`] or [`RTD_MAX`]), and
+/// whether they are what rustytsc saved there: one read, so the answer is about the
+/// bytes returned.
+pub fn read_trusted(path: &Path, max: u64) -> std::io::Result<(Vec<u8>, bool)> {
+    let data = read_capped(path, max)?;
     let trusted = is_trusted_bytes(path, &data);
     Ok((data, trusted))
 }
@@ -308,7 +350,7 @@ pub fn read_trusted(path: &Path) -> std::io::Result<(Vec<u8>, bool)> {
 /// are trusted and read as `file` does. A file swapped after it was read isn't.
 pub fn is_trusted_content(path: &Path, file: &rdpfile::RdpFile) -> bool {
     let Ok(p) = std::fs::canonicalize(path) else { return false };
-    let Ok(data) = std::fs::read(&p) else { return false };
+    let Ok(data) = read_capped(&p, RDP_MAX) else { return false };
     SavedFiles::load().trusts(&p, &data) && same_content(&data, file)
 }
 
@@ -498,6 +540,73 @@ mod tests {
         write_document(&f, b"four").unwrap();
         assert_eq!(std::fs::read(&hard).unwrap(), b"four");
         assert!(std::fs::read_dir(&dir).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().contains(".new")), "no temporary file left");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn documents_keep_their_group() {
+        // Review 2026-12-20 #86 (fix review): the new file took the user's primary group.
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // SAFETY: getgroups fills at most the buffer's length; getegid only reads.
+        let mut groups = [0 as libc::gid_t; 64];
+        let n = unsafe { libc::getgroups(groups.len() as libc::c_int, groups.as_mut_ptr()) };
+        let primary = unsafe { libc::getegid() };
+        let Some(&other) = groups[..n.max(0) as usize].iter().find(|&&g| g != primary) else {
+            eprintln!("skipped: the user is in no group but their own");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("rustytsc-group-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("office.rdp");
+        std::fs::write(&f, b"one").unwrap();
+        std::os::unix::fs::chown(&f, None, Some(other)).unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o660)).unwrap();
+        let held = std::fs::File::open(&f).unwrap();
+        write_document(&f, b"two").unwrap();
+        let m = std::fs::metadata(&f).unwrap();
+        assert_eq!((m.gid(), m.mode() & 0o7777), (other, 0o660));
+        assert_ne!(held.metadata().unwrap().ino(), m.ino(), "still replaced through a new file");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rdp_files_are_read_up_to_rdpfiles_cap() {
+        // Fix review of 2026-12-20: an .rdp file was read up to the directory's 64 MiB.
+        let dir = std::env::temp_dir().join(format!("rustytsc-cap-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("big.rdp");
+        std::fs::write(&f, vec![b'\n'; RDP_MAX as usize]).unwrap();
+        assert_eq!(read_trusted(&f, RDP_MAX).unwrap().0.len() as u64, RDP_MAX);
+        std::fs::OpenOptions::new().append(true).open(&f).and_then(|mut h| std::io::Write::write_all(&mut h, b"\n")).unwrap();
+        assert_eq!(read_trusted(&f, RDP_MAX).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        assert!(!is_trusted(&f));
+        assert!(read_trusted(&f, RTD_MAX).is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn settings_keep_a_symlink() {
+        // Review 2026-12-20 #86 (fix review): app.toml linked into ~/dotfiles became a
+        // regular file, and the dotfiles copy stopped getting the changes.
+        let dir = std::env::temp_dir().join(format!("rustytsc-setting-test-{}", std::process::id()));
+        let dotfiles = dir.join("dotfiles");
+        std::fs::create_dir_all(&dotfiles).unwrap();
+        let target = dotfiles.join("app.toml");
+        std::fs::write(&target, b"one").unwrap();
+        let link = dir.join("config").join("app.toml");
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        write_setting(&link, b"two").unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read(&target).unwrap(), b"two");
+        // A link to nothing yet makes the file it names.
+        std::fs::remove_file(&target).unwrap();
+        write_setting(&link, b"three").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"three");
+        // A plain file is still replaced, private.
+        let plain = dir.join("config").join("appearance");
+        write_setting(&plain, b"dark\n").unwrap();
+        assert_eq!(std::fs::read(&plain).unwrap(), b"dark\n");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
