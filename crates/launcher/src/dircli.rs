@@ -81,11 +81,12 @@ enum End {
 
 /// The terminal's mode at the password prompt, from its mode `old`: no echo (but the
 /// final newline), no signals from keys, and the interrupt and suspend keys ending the
-/// line, so that [`line_end`] sees them as soon as they are typed.
+/// line, so that [`line_end`] sees them as soon as they are typed. The second line end
+/// (VEOL2) counts only with IEXTEN, which a terminal set to `-iexten` doesn't have.
 fn prompt_mode(old: &libc::termios) -> libc::termios {
     let mut t = *old;
     t.c_lflag &= !(libc::ECHO | libc::ISIG);
-    t.c_lflag |= libc::ECHONL;
+    t.c_lflag |= libc::ECHONL | libc::IEXTEN;
     t.c_cc[libc::VEOL] = old.c_cc[libc::VINTR];
     t.c_cc[libc::VEOL2] = old.c_cc[libc::VSUSP];
     t
@@ -98,6 +99,10 @@ fn line_end(line: &[u8], old: &libc::termios) -> End {
     match line.last().copied() {
         Some(c) if Some(c) == key(libc::VINTR) => End::Interrupt,
         Some(c) if Some(c) == key(libc::VSUSP) => End::Suspend,
+        // The quit key (Ctrl+\) has no line end left to take it, so it is seen when the
+        // line ends: it cancels as the interrupt key does, rather than going into the
+        // password. Not SIGQUIT: its core dump would hold what was typed before.
+        _ if key(libc::VQUIT).is_some_and(|q| line.contains(&q)) => End::Interrupt,
         _ => End::Line,
     }
 }
@@ -528,19 +533,26 @@ mod tests {
     #[test]
     fn ctrl_c_and_ctrl_z_end_the_password_line_as_keys() {
         let mut old: libc::termios = unsafe { std::mem::zeroed() };
+        // A terminal set to -iexten.
         old.c_lflag = libc::ECHO | libc::ISIG | libc::ICANON;
         old.c_cc[libc::VINTR] = 0x03;
+        old.c_cc[libc::VQUIT] = 0x1c;
         old.c_cc[libc::VSUSP] = 0x1a;
         let t = super::prompt_mode(&old);
         assert_eq!(t.c_lflag & (libc::ECHO | libc::ISIG), 0, "no echo, no signals from keys");
         assert_ne!(t.c_lflag & libc::ECHONL, 0);
+        // Review 2026-12-20 #91 (fix review): VEOL2 ends a line only with IEXTEN.
+        assert_ne!(t.c_lflag & libc::IEXTEN, 0, "Ctrl+Z (VEOL2) ends the line");
         assert_ne!(t.c_lflag & libc::ICANON, 0, "still a line editor");
         assert_eq!((t.c_cc[libc::VEOL], t.c_cc[libc::VEOL2]), (0x03, 0x1a));
         assert_eq!(super::line_end(b"secret\n", &old), super::End::Line);
         assert_eq!(super::line_end(b"secr\x03", &old), super::End::Interrupt);
         assert_eq!(super::line_end(b"\x1a", &old), super::End::Suspend);
+        // Ctrl+\ doesn't go into the password: the line it is in cancels.
+        assert_eq!(super::line_end(b"se\x1ccret\n", &old), super::End::Interrupt);
         // A disabled key ends nothing.
         old.c_cc[libc::VSUSP] = 0;
+        old.c_cc[libc::VQUIT] = 0;
         assert_eq!(super::line_end(b"a\0", &old), super::End::Line);
     }
 
