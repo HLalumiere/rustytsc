@@ -12,6 +12,8 @@
 //! `RUSTYTSC_DEBUG`, ...): a setting a stray shell variable could change is now always on
 //! the command line.
 
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
 use rdpfile::trust::Redirection;
@@ -272,13 +274,24 @@ pub fn file_arguments(file: &rdpfile::RdpFile, trusted: bool) -> Vec<String> {
     out
 }
 
-pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Options, String> {
+/// Parse the arguments (without the program's name). They needn't be valid UTF-8 (they
+/// come from `args_os`): the connection file's name may be anything a path can be, while
+/// a switch or its value that isn't valid text is a usage error.
+pub fn parse<A: Into<OsString>, I: IntoIterator<Item = A>>(args: I) -> Result<Options, String> {
     let mut o = Options::default();
-    let mut args = args.into_iter();
+    let mut args = args.into_iter().map(Into::into);
     let mut only_files = false;
-    while let Some(arg) = args.next() {
+    while let Some(raw) = args.next() {
+        let arg = match raw.into_string() {
+            Ok(a) => a,
+            Err(raw) if only_files || !is_switch(raw.as_bytes()) => {
+                file(&mut o, raw)?;
+                continue;
+            }
+            Err(raw) => return Err(format!("an option that isn't valid text: {}", raw.to_string_lossy())),
+        };
         if only_files {
-            file(&mut o, arg)?;
+            file(&mut o, arg.into())?;
         } else if arg == "--" {
             only_files = true;
         } else if let Some(long) = arg.strip_prefix("--") {
@@ -293,7 +306,11 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Options, String>
                 Some(true) => {
                     let value = match inline {
                         Some(v) => v,
-                        None => args.next().ok_or_else(|| format!("--{name} needs a value"))?,
+                        None => args
+                            .next()
+                            .ok_or_else(|| format!("--{name} needs a value"))?
+                            .into_string()
+                            .map_err(|v| format!("--{name}: the value isn't valid text: {}", v.to_string_lossy()))?,
                     };
                     if value.is_empty() {
                         return Err(format!("--{name} needs a value"));
@@ -306,13 +323,13 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Options, String>
                 Some((n, v)) => (n, Some(v)),
                 None => (switch, None),
             };
-            if arg.starts_with('/') && (name.contains('/') || name.contains('.')) {
-                file(&mut o, arg)?; // an absolute path, not a switch
+            if !is_switch(arg.as_bytes()) {
+                file(&mut o, arg.into())?; // an absolute path, not a switch
             } else {
                 mstsc(&mut o, &arg, &name.to_ascii_lowercase(), value)?;
             }
         } else {
-            file(&mut o, arg)?;
+            file(&mut o, arg.into())?;
         }
     }
     if o.exits_early() {
@@ -356,9 +373,20 @@ fn position(v: &str) -> Option<(f64, f64, i32)> {
     freerdp::Position { latitude: lat, longitude: lon, altitude: alt }.is_valid().then_some((lat, lon, alt))
 }
 
-fn file(o: &mut Options, arg: String) -> Result<(), String> {
+/// Whether an argument (before `--`) is a switch rather than the connection file: it
+/// starts with `-`, or with `/` and its name part (up to a `:`) has no `/` or `.`, which
+/// a path's has and no switch's does.
+fn is_switch(arg: &[u8]) -> bool {
+    match arg.first() {
+        Some(b'-') => true,
+        Some(b'/') => !arg[1..].split(|&b| b == b':').next().unwrap_or_default().iter().any(|&b| b == b'/' || b == b'.'),
+        _ => false,
+    }
+}
+
+fn file(o: &mut Options, arg: OsString) -> Result<(), String> {
     if o.file.is_some() {
-        return Err(format!("more than one connection file: {arg}"));
+        return Err(format!("more than one connection file: {}", arg.to_string_lossy()));
     }
     o.file = Some(PathBuf::from(arg));
     Ok(())
@@ -577,6 +605,21 @@ rustytsc certificate fingerprints:s:sha256:aa, sha256:bb\nrustytsc decoder:s:\n"
         assert_eq!((o.renderer, o.audio_latency, o.tcp_only, o.title.as_deref()), (Renderer::Gpu, Some(300), true, Some("Build box")));
     }
 
+    /// Review 2026-12-20 #44: a file name needn't be valid UTF-8; a switch or a value
+    /// that isn't is a usage error, not a panic.
+    #[test]
+    fn arguments_that_arent_utf8() {
+        use std::os::unix::ffi::OsStringExt;
+        let bad = |b: &[u8]| OsString::from_vec(b.to_vec());
+        let o = parse([bad(b"caf\xE9.rdp"), "/f".into()]).unwrap();
+        assert_eq!(o.file, Some(PathBuf::from(bad(b"caf\xE9.rdp"))));
+        assert_eq!(parse([bad(b"/home/caf\xE9/w.rdp")]).unwrap().file, Some(PathBuf::from(bad(b"/home/caf\xE9/w.rdp"))));
+        assert_eq!(parse([OsString::from("--"), bad(b"-caf\xE9.rdp")]).unwrap().file, Some(PathBuf::from(bad(b"-caf\xE9.rdp"))));
+        assert!(parse([bad(b"/v:caf\xE9")]).unwrap_err().contains("isn't valid text"));
+        assert!(parse([bad(b"--title=caf\xE9"), "/v:h".into()]).unwrap_err().contains("isn't valid text"));
+        assert!(parse(["--title".into(), bad(b"caf\xE9"), OsString::from("/v:h")]).unwrap_err().contains("isn't valid text"));
+    }
+
     /// Every session option a file can set is one this parser takes.
     #[test]
     fn every_catalog_option_is_a_session_option() {
@@ -727,7 +770,7 @@ rustytsc certificate fingerprints:s:sha256:aa, sha256:bb\nrustytsc decoder:s:\n"
         assert!(p("a.rdp --set=audiomode").is_err());
         // A full address in --set is a target.
         assert!(p("--set=full\u{20}address:s:h").is_err(), "split on the space by the test helper");
-        assert!(parse(["--set".into(), "full address:s:h".into()]).is_ok());
+        assert!(parse(["--set", "full address:s:h"]).is_ok());
     }
 
     #[test]

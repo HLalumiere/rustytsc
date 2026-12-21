@@ -89,7 +89,7 @@ fn line_buffered_stdout() {
 fn main() -> ExitCode {
     // Parsing opens nothing, so the runner's pipes are still the only descriptors we
     // didn't open ourselves when they are claimed, first thing, on this only thread.
-    let parsed = cli::parse(std::env::args().skip(1));
+    let parsed = cli::parse(std::env::args_os().skip(1));
     if let Ok(o) = &parsed {
         pipe::claim_inherited(o.credentials_fd, o.test_fd, o.prompt_fd, o.host_fd);
     }
@@ -139,7 +139,7 @@ fn with_file_options(o: cli::Options) -> Result<cli::Options, String> {
         return Ok(o);
     }
     let file = o.file.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
-    cli::parse(extra.into_iter().chain(std::env::args().skip(1))).map_err(|e| format!("{file}: {e}"))
+    cli::parse(extra.into_iter().map(std::ffi::OsString::from).chain(std::env::args_os().skip(1))).map_err(|e| format!("{file}: {e}"))
 }
 
 /// The options that act on the whole process: the log's destination and level, debug
