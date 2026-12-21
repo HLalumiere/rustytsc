@@ -1204,11 +1204,11 @@ case_U10() {
     check "U10: the tree marks U10 connected (the $style style's green)" $PIX "$W/U10/2-connected.ppm" near 298 151 304 157 $dot 12 0.9
     click 698 114                       # its Disconnect
     if wait_line "session 1: exited" 15; then
-        # The app ends it with SIGTERM (Launcher::disconnect), and says nothing of it.
-        # The session has no handler for it: the process just ends, without an RDP
-        # disconnect (closing its window disconnects, then exits 0).
-        grep -aqE "^session 1: exited \((status 0|signal 15)\)$" "$LOG" && pass "U10: Active sessions lists it: its Disconnect ends it ($(grep -a "^session 1: exited" "$LOG"))" \
-            || fail "U10: $(grep -a "session 1: exited" "$LOG")"
+        # The app asks the session over its host socket, as closing its tab does
+        # (Launcher::disconnect): it disconnects from the server and exits 0. A signal
+        # comes only if it is still running 5 s later, which the app logs.
+        grep -aqx "session 1: exited (status 0)" "$LOG" && ! grep -aq "^session 1: still running" "$LOG" && pass "U10: Active sessions lists it: its Disconnect ends it ($(grep -a "^session 1: exited" "$LOG"))" \
+            || fail "U10: $(grep -a "^session 1: \(exited\|still running\)" "$LOG" | tr '\n' ';')"
     else
         fail "U10: Disconnect didn't end it"
     fi

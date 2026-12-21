@@ -1776,7 +1776,8 @@ expect = [
     { see = "Disconnect ends it and empties the list.", do = ["Active sessions › Disconnect."] },
     { see = "Closing the manager brings the dialog back.", do = ["Then close the dialog."] },
 ]
-require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: connected"]
+# Disconnect asks the session to disconnect, as closing its tab does: it exits cleanly.
+require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: connected", "session 1: exited (status 0)"]
 
 # In part unattended: in the dialog each logo opens its share page (Mastodon's server asked
 # once, then remembered); in Dark and in the manager the logos show, and the manager's X
