@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use freerdp::{GfxFrame, GfxOp, Rect};
 use glow::HasContext;
 
-use super::{clip_rect, Gpu};
+use super::{clear_errors, clip_rect, gl_error, texture_fits, Gpu};
 
 /// A GFX surface on the GPU.
 struct Surface {
@@ -102,7 +102,7 @@ void main() {
 /// Writes alpha only (with the colour mask), from a single-channel texture holding
 /// the values of the rectangle drawn.
 const ALPHA_FRAGMENT: &str = "#version 300 es
-precision mediump float;
+precision highp float;
 uniform sampler2D atex;
 uniform ivec2 origin;
 out vec4 color;
@@ -148,11 +148,18 @@ pub struct Compositor {
     window_changed: HashSet<u64>,
 }
 
-/// A texture of `w`×`h` RGBA8, filled with `fill` (BGRA bytes as stored).
-unsafe fn texture(gl: &glow::Context, w: u32, h: u32) -> Result<glow::Texture, String> {
+/// A texture of `w`×`h` RGBA8 (at most `max` each way). Err if the GPU can't make it
+/// (too large, out of memory): drawn into, it would only show black.
+unsafe fn texture(gl: &glow::Context, w: u32, h: u32, max: u32) -> Result<glow::Texture, String> {
+    texture_fits(w, h, max, "a graphics surface")?;
     let t = gl.create_texture()?;
     gl.bind_texture(glow::TEXTURE_2D, Some(t));
+    clear_errors(gl);
     gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, w as i32, h as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, None);
+    if let Some(e) = gl_error(gl) {
+        gl.delete_texture(t);
+        return Err(format!("a {w}x{h} texture: {e}"));
+    }
     for (p, v) in [
         (glow::TEXTURE_MIN_FILTER, glow::LINEAR),
         (glow::TEXTURE_MAG_FILTER, glow::LINEAR),
@@ -391,6 +398,7 @@ impl Gpu {
         if self.compositor.is_none() {
             self.compositor = Some(unsafe { Compositor::new(gl)? });
         }
+        let max = self.max_texture;
         let c = self.compositor.as_mut().expect("just set");
         let mut desktop_damage = Vec::new();
         c.frames += 1;
@@ -414,8 +422,15 @@ impl Gpu {
                 match op {
                     GfxOp::Reset { width, height } => {
                         // A new desktop texture, black; every surface starts over white.
+                        // One the GPU can't make would show black: the session ends with
+                        // the reason instead (the caller loses the GPU).
+                        texture_fits(*width, *height, max, "the desktop")?;
                         gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
+                        clear_errors(gl);
                         gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, *width as i32, *height as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, None);
+                        if let Some(e) = gl_error(gl) {
+                            return Err(format!("the {width}x{height} desktop texture: {e}"));
+                        }
                         self.size = (*width, *height);
                         c.clear(gl, self.texture, [0, 0, 0, 0xFF]);
                         for s in c.surfaces.values_mut() {
@@ -431,7 +446,7 @@ impl Gpu {
                         desktop_damage.push(Rect { x: 0, y: 0, width: *width as i32, height: *height as i32 });
                     }
                     GfxOp::Create { id, width, height, alpha } => {
-                        let tex = texture(gl, *width, *height)?;
+                        let tex = texture(gl, *width, *height, max)?;
                         c.clear(gl, tex, [0xFF; 4]);
                         if let Some(old) = c.surfaces.insert(*id, Surface { tex, size: (*width, *height), map: None, damage: Vec::new(), window: None, mapped_at: 0, painted: false, painted_in: 0, alpha: *alpha }) {
                             gl.delete_texture(old.tex);
@@ -559,7 +574,7 @@ impl Gpu {
                                     gl.delete_texture(t);
                                 }
                                 let sz = (need.0.max(256), need.1.max(256));
-                                c.temp = Some((texture(gl, sz.0, sz.1)?, sz));
+                                c.temp = Some((texture(gl, sz.0, sz.1, max)?, sz));
                             }
                             let tmp = c.temp.expect("just set").0;
                             c.blit(gl, stex, r, tmp, 0, 0);
@@ -595,7 +610,7 @@ impl Gpu {
                         let tex = match c.cache.get(slot) {
                             Some(e) if e.size == size => e.tex,
                             _ => {
-                                let tex = texture(gl, size.0, size.1)?;
+                                let tex = texture(gl, size.0, size.1, max)?;
                                 if let Some(old) = c.cache.insert(*slot, Slot { tex, size }) {
                                     gl.delete_texture(old.tex);
                                 }

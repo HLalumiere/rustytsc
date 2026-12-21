@@ -147,7 +147,7 @@ This is a second socket pair, `--host-fd`, binary with descriptor passing (SCM_R
   - `WantRelativePointer`; `Detached` and `Attached`.
 - **App → session:**
   - `Size` (device pixels and scale);
-  - `Focus` (with the keys held);
+  - `Focus` (with the keys held and the lock keys' state) and `Locks` (a lock key changed while focused);
   - `Key` (evdev code), `Pointer`, `Button`, `Axis` (value120), `Relative`, `Touch` and `Tablet`;
   - `Release` (buffer index);
   - `ClipOffer`, `ClipRequest` and `ClipData`;

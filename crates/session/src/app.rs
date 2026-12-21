@@ -1040,6 +1040,8 @@ impl App {
                 surface.frame(qh, surface.clone());
                 let started = Instant::now();
                 let src = win.view.unwrap_or(full);
+                // Only that part of the window goes to the compositor again.
+                t.set_damage(&damage);
                 let drawn = if parity_only((src.width as u32, src.height as u32), out) {
                     g.draw_unscaled(t, src, out)
                 } else {
