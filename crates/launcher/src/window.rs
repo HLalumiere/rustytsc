@@ -115,6 +115,9 @@ pub struct Dialog {
     switches: Vec<String>,
     launcher: Weak<Launcher>,
     toasts: adw::ToastOverlay,
+    /// Under the header bar while the settings are untrusted: why Connect asks, and a
+    /// button to trust them (a toast's one line cut the sentence short).
+    untrusted: adw::Banner,
     /// The options are shown (the window then fits them).
     options_open: Cell<bool>,
     /// The size `fit` last gave the window: a different one now means the user resized
@@ -375,6 +378,7 @@ impl Dialog {
             switches,
             launcher: Rc::downgrade(launcher),
             toasts,
+            untrusted: untrusted_banner(),
             options_open: Cell::new(false),
             fitted: Cell::new((0, 0)),
             entry,
@@ -713,6 +717,7 @@ impl Dialog {
         self.toasts.set_child(Some(&content));
         let view = adw::ToolbarView::new();
         view.add_top_bar(&header);
+        view.add_top_bar(&self.untrusted);
         view.set_content(Some(&self.toasts));
         self.win.set_content(Some(&crate::resize::with_grips(self.win.upcast_ref(), &view)));
         self.win.set_default_widget(Some(&connect));
@@ -1155,6 +1160,15 @@ impl Dialog {
         if let Some(a) = self.win.lookup_action("trust").and_downcast::<gio::SimpleAction>() {
             a.set_enabled(!doc.trust.trusted());
         }
+        // A directory entry's editor has no trust to give: its settings are the entry's.
+        let untrusted = self.entry.is_none() && !doc.trust.trusted();
+        if self.untrusted.get_visible() != untrusted {
+            self.untrusted.set_visible(untrusted);
+            // The dialog's height follows, unless the user sized it by hand.
+            if self.win.is_mapped() && (self.fitted.get() == (0, 0) || !self.resized_by_hand()) {
+                self.fit();
+            }
+        }
         let f = &doc.file;
         for s in self.rows.borrow().iter() {
             match (&s.row, s.field.kind.get(f)) {
@@ -1265,13 +1279,9 @@ Only when {}", why.join(" and "));
             },
             None => Doc { file: RdpFile::new(), path: None, trust: Trust::Own },
         };
-        let trusted = doc.trust.trusted();
         *self.doc.borrow_mut() = doc;
         self.user_typed.set(false);
         self.refresh();
-        if !trusted {
-            self.toast(UNTRUSTED);
-        }
     }
 
     /// Open a file into the dialog.
@@ -1283,9 +1293,6 @@ Only when {}", why.join(" and "));
                 *self.doc.borrow_mut() = Doc { file, path: Some(abs), trust };
                 self.user_typed.set(true);
                 self.refresh();
-                if !trust.trusted() {
-                    self.toast(UNTRUSTED);
-                }
             }
             Err(e) => self.toast(&format!("Couldn't open {}: {e}", path.display())),
         }
@@ -1578,9 +1585,16 @@ fn set_computer(f: &mut RdpFile, text: &str) -> bool {
     had
 }
 
-/// Shown when the dialog opens settings it doesn't trust: otherwise nothing says why
-/// Connect asks about them every time.
-const UNTRUSTED: &str = "These settings come from a file rustytsc didn't save, so Connect asks before using what they share. If they are yours, “Trust These Settings…” in the menu stops that.";
+/// Shown while the dialog holds settings it doesn't trust: otherwise nothing says why
+/// Connect asks about them every time. Its button is "Trust These Settings…".
+const UNTRUSTED: &str = "These settings come from a file rustytsc didn't save, so Connect asks before using what they share.";
+
+/// The banner that says so ([`UNTRUSTED`]), hidden until the dialog holds such settings.
+/// Shown and hidden rather than revealed: a reveal slides, and the dialog's height is
+/// fitted at once.
+fn untrusted_banner() -> adw::Banner {
+    adw::Banner::builder().title(UNTRUSTED).use_markup(false).button_label("Trust…").action_name("win.trust").revealed(true).visible(false).build()
+}
 
 /// What "Trust These Settings…" makes of untrusted settings: what Save to Directory
 /// would keep of them, with only the redirections in `allowed`.

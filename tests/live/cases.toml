@@ -2359,17 +2359,20 @@ config = "trust-settings"
 rdp = { "drivestoredirect" = "s:work(/tmp)" }
 args = ["/edit"]
 env = { XDG_DATA_HOME = "local/livetest/directory-data" }
+# Connect asks as it would for a user (no --connect-untrusted from the runner).
+consent = true
 expect = [
-    "A notice says why Connect asks, and points to \"Trust These Settings…\" in the menu.",
-    { see = "It asks \"Trust these settings?\" and names Drives.", do = ["☰ › Trust These Settings…"] },
+    "A banner under the title says why Connect asks, with a Trust… button.",
+    { see = "It asks \"Trust these settings?\" and names Drives.", do = ["Trust… in the banner."] },
     "It says that saved to the directory, they get accounts of their own.",
-    { see = "Cancel changes nothing: the menu item is still there.", do = ["Cancel; open ☰."] },
-    { see = "Trust and Allow: \"Trust These Settings…\" is greyed now.", do = ["☰ › Trust These Settings… › Trust and Allow; open ☰ again."] },
-    { see = "It connects with no question, the drive \"work\" shared.", do = ["Connect; in the session, open File Explorer; close the session."] },
+    { see = "Cancel changes nothing: the banner stays.", do = ["Cancel."] },
+    { see = "Trust and Allow: the banner goes, \"Trust These Settings…\" is greyed.", do = ["☰ › Trust These Settings… › Trust and Allow; open ☰."] },
+    { see = "It connects with no question (the log: the drive \"work\" shared).", do = ["Connect; close the session."] },
     { see = "The manager opens on it; its Account says \"asked when connecting\".", do = ["☰ › Save to Directory."] },
-    { see = "Opened again after a save, it shows no notice and \"Trust These Settings…\" stays greyed.", do = ["Back in the dialog: ☰ › Save (a file's answer is kept when it is saved).", "☰ › Open… › the same file (its name is in the title bar)."] },
+    { see = "Opened again after a save: no banner, \"Trust These Settings…\" greyed.", do = ["Back in the dialog: ☰ › Save (a file's answer is kept when it is saved).", "☰ › Open… › the same file (its name is in the title bar)."] },
 ]
-require_log = ["session 1: connected"]
+require_log = ["session 1: connected", "drives: sharing work(/tmp)"]
+forbid_log = ["asks before connecting an untrusted file"]
 
 # --- The hardware decoder failing mid-stream (review 2026-12-20 #74). Last: it resets the
 # GPU, which may disturb the desktop. Nothing unattended: only a real failure of the

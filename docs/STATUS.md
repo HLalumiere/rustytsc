@@ -41,6 +41,7 @@ Open from the security audit of 2026-12-02 ([archive](archive/STATUS-REVIEWS.md#
 
 ## Known problems
 - Set aside by the user (2026-12-17), back on the list if they show up again: the app's one Wayland error 71 on leaving multi-monitor full screen (seen once, not reproduced under a trace), and the pointer gone for about 10 s after closing a tab while its session disconnects (U14).
+- Seen once (2026-12-21, U24's first try at 0.86.21, WSLg): the app crashed (SIGSEGV) inside GTK 4.14.5's frame clock, `gdk_surface_request_motion` on a near-null surface, a few seconds after the manager opened; no rustytsc frame on the stack, and the retry passed. The core dump is in `%LOCALAPPDATA%\Temp\wsl-crashes` (pid 6529). If it comes back: a backtrace with GTK's debug symbols (Ubuntu's debuginfod) to see which widget's surface was gone.
 - Cameras on WSL: over USB/IP, some frames at 1280×720 and every one at 1920×1080 arrive cut short, so the picture stays black at large sizes (Windows' Camera app picks 1080p); 960×540 works. Bare metal isn't affected.
 - Remote audio crackling ([issue #1](https://github.com/HLalumiere/rustytsc/issues/1)) is fixed by our own rdpsnd device (see "M4 audio diagnosis" and PLAN.md, "Audio playback").
 - Left open by the user (2026-12-20): the manager's "Save as .rdp File" records the file it writes as rustytsc's own, so an entry that came from someone else's file, exported and imported again, signs in with the directory's saved accounts again. Recording such an export as trusted by answer would close it.
