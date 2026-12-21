@@ -227,8 +227,8 @@ pub struct App {
     pub dynamic_resolution: bool,
     /// Pending dynamic-resolution request (see `resize.rs`).
     resize_timer: Option<smithay_client_toolkit::reexports::calloop::RegistrationToken>,
-    /// The last desktop size asked of the server.
-    resize_sent: Option<(u32, u32)>,
+    /// What was asked of the server, and what it answered.
+    resize_asked: resize::Asked,
     /// Follow monitor changes in a multi-monitor session (see `multi.rs`).
     pub hotplug: Option<multi::Hotplug>,
     /// Pending re-layout after a monitor change.
@@ -406,7 +406,7 @@ impl App {
             perf: Default::default(),
             dynamic_resolution: true,
             resize_timer: None,
-            resize_sent: None,
+            resize_asked: Default::default(),
             hotplug: None,
             hotplug_timer: None,
             bar_enabled: true,
@@ -563,6 +563,7 @@ impl App {
             }
             Event::Reconnected => {
                 self.pending_acks.clear();
+                self.resize_asked.reconnected();
                 self.reconnecting = None;
                 self.update_notice();
                 self.hold_picture("reconnected");
@@ -674,7 +675,10 @@ impl App {
             self.shared.times.to_draw.add(t.elapsed());
         }
         // Every window needs the new damage; each draws it when its frame is due.
-        let fresh = self.shared.desktop().take_damage();
+        let (fresh, size) = {
+            let mut d = self.shared.desktop();
+            (d.take_damage(), (d.width, d.height))
+        };
         for win in self.win.iter_mut().chain(self.extras.iter_mut()) {
             for r in &fresh {
                 add_damage(&mut win.damage, *r);
@@ -706,6 +710,10 @@ impl App {
         }
         self.ack_drawn();
         self.check_shown();
+        // A classic (not graphics pipeline) desktop changes size with its frames.
+        if size.0 > 0 && size.1 > 0 {
+            self.desktop_size_seen(size);
+        }
     }
 
     /// Tell the server when the picture stops or starts again reaching the screen
@@ -862,6 +870,7 @@ impl App {
         for op in &frame.ops {
             if let freerdp::GfxOp::Reset { width, height } = op {
                 self.shared.desktop().set_size(*width, *height);
+                self.desktop_size_seen((*width, *height));
                 // A resize (fullscreen and back, a dynamic resolution change) resets
                 // the pipeline: the desktop would show black until it is redrawn.
                 if self.shown_once && !self.hold_frames {
