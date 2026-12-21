@@ -483,7 +483,12 @@ impl Dialog {
                 if d.loading.get() {
                     return;
                 }
-                d.edit(|f| model::computer_field().kind.set(f, &Value::Text(e.text().to_string())));
+                let mut dropped = false;
+                d.edit(|f| dropped = set_computer(f, &e.text()));
+                if dropped {
+                    // The advanced row that showed it follows.
+                    d.refresh();
+                }
                 // mstsc's username hint: the user last used for this computer.
                 if !d.user_typed.get() {
                     if let Some(u) = d.recent.borrow().user_for(&e.text()).map(str::to_string) {
@@ -1170,7 +1175,8 @@ Only when {}", why.join(" and "));
         }
         for (row, field) in [(&self.computer, model::computer_field()), (&self.user, model::user_field())] {
             if let Value::Text(t) = field.kind.get(f) {
-                if row.text() != t {
+                // As the text rows: a space being typed isn't taken back.
+                if text_differs(&row.text(), &t) {
                     row.set_text(&t);
                 }
             }
@@ -1446,6 +1452,16 @@ Only when {}", why.join(" and "));
     }
 }
 
+/// The Computer field typed: `text` becomes the `full address`, and an `alternate full
+/// address`, which the session would connect to instead (the advanced settings hide it),
+/// goes. Returns whether one went.
+fn set_computer(f: &mut RdpFile, text: &str) -> bool {
+    model::computer_field().kind.set(f, &Value::Text(text.to_string()));
+    let had = f.get("alternate full address").is_some();
+    f.remove("alternate full address");
+    had
+}
+
 /// What Save to Directory keeps of `file`: all of it when it is rustytsc's own
 /// (`trusted`), else, as an imported file, only the redirections in `allowed`.
 fn for_directory(file: &RdpFile, trusted: bool, allowed: &[rdpfile::trust::Redirection]) -> RdpFile {
@@ -1511,6 +1527,17 @@ mod entry_tests {
         let some = for_directory(&file, false, &[Redirection::Clipboard]);
         assert_eq!(rdpfile::trust::assess(&some).redirections, [Redirection::Clipboard]);
         assert_eq!(for_directory(&file, true, &[]).to_text(), file.to_text());
+    }
+
+    #[test]
+    fn the_computer_typed_is_where_connect_goes() {
+        // Review 2026-12-20 #79: a hidden alternate full address took Connect elsewhere.
+        let mut f = rdp("full address:s:old-host\r\nalternate full address:s:old-host\r\n");
+        assert!(set_computer(&mut f, "new-host"));
+        assert_eq!(model::computer(&f).as_deref(), Some("new-host"));
+        assert!(f.get("alternate full address").is_none());
+        assert!(!set_computer(&mut f, "new-host2"));
+        assert_eq!(model::computer(&f).as_deref(), Some("new-host2"));
     }
 
     #[test]
