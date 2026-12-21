@@ -773,14 +773,30 @@ impl Launcher {
         let Some(r) = r else { return done(false) };
         match r {
             Ok(()) => done(true),
-            Err(directory::Error::ChangedOnDisk) => {
-                let d = adw::AlertDialog::new(
-                    Some("The directory changed meanwhile"),
-                    Some("Another rustytsc (or a sync) changed the connections directory since it was opened here. Reload it to see that version, keep this one (the other becomes the newest backup), or save this one as a copy."),
-                );
-                d.add_responses(&[("copy", "Save a _Copy…"), ("reload", "_Reload"), ("keep", "_Keep Mine")]);
-                d.set_response_appearance("keep", adw::ResponseAppearance::Suggested);
-                d.set_default_response(Some("keep"));
+            Err(e @ (directory::Error::ChangedOnDisk | directory::Error::KeysChangedOnDisk)) => {
+                // A password changed elsewhere: keeping this version would bring the old
+                // password back, so it is not offered.
+                let keys = matches!(e, directory::Error::KeysChangedOnDisk);
+                let d = if keys {
+                    adw::AlertDialog::new(
+                        Some("The directory's password changed meanwhile"),
+                        Some("Another rustytsc changed the connections directory's password since it was opened here. Reload it to see that version (it opens with the new password), or save this one as a copy."),
+                    )
+                } else {
+                    adw::AlertDialog::new(
+                        Some("The directory changed meanwhile"),
+                        Some("Another rustytsc (or a sync) changed the connections directory since it was opened here. Reload it to see that version, keep this one (the other becomes the newest backup), or save this one as a copy."),
+                    )
+                };
+                if keys {
+                    d.add_responses(&[("copy", "Save a _Copy…"), ("reload", "_Reload")]);
+                    d.set_response_appearance("reload", adw::ResponseAppearance::Suggested);
+                    d.set_default_response(Some("reload"));
+                } else {
+                    d.add_responses(&[("copy", "Save a _Copy…"), ("reload", "_Reload"), ("keep", "_Keep Mine")]);
+                    d.set_response_appearance("keep", adw::ResponseAppearance::Suggested);
+                    d.set_default_response(Some("keep"));
+                }
                 d.set_close_response("reload");
                 let me = self.me.clone();
                 let parent2 = parent.cloned();
