@@ -29,6 +29,11 @@ const MAX_SIDE: u32 = 8192;
 const MAX_PIXELS: u64 = 3 * 8192 * 8192;
 /// Largest total of cached pixels (each slot is a GPU texture): 256 MB.
 const MAX_CACHE_PIXELS: u64 = 64 * 1024 * 1024;
+/// Most pixels one fill, copy, cache blit or H.264 update may cover, in surfaces of its
+/// size: rdpgfx takes up to 65535 rectangles or points a PDU, each up to the whole
+/// surface, which would keep the channel's thread (and the GPU) busy for many minutes.
+/// Real updates cover a surface at most once or twice.
+const MAX_COVER: u64 = 16;
 /// Largest total of pixels in surfaces with an H.264 decoder: one 8K desktop, or eight
 /// 4K monitors. Each decoder keeps up to 17 pictures of its surface's size (16 references
 /// and the one being decoded, 1.5 bytes a pixel) plus our 4:4:4 planes (3 bytes a pixel),
@@ -721,6 +726,7 @@ unsafe extern "C" fn solid_fill(gfx: *mut sys::RdpgfxClientContext, pdu: *const 
         let Some(s) = surface(gfx, pdu.surfaceId) else { return ERROR_NOT_FOUND };
         let rects = slice(pdu.fillRects, pdu.fillRectCount);
         let mut out = Vec::with_capacity(rects.len());
+        let mut cover = Cover::new(s.width, s.height);
         for r in rects {
             // Clipped to the surface, as GDI's `intersect_rect` does.
             let right = u32::from(r.right).min(s.width);
@@ -728,6 +734,9 @@ unsafe extern "C" fn solid_fill(gfx: *mut sys::RdpgfxClientContext, pdu: *const 
             let Some(c) = checked(u32::from(r.left), u32::from(r.top), right, bottom, s.width, s.height) else {
                 return ERROR_INVALID_DATA;
             };
+            if !cover.add(c.width as u32, c.height as u32, 1) {
+                return ERROR_INVALID_DATA;
+            }
             if c.width > 0 && c.height > 0 {
                 out.push(c);
             }
@@ -750,8 +759,12 @@ unsafe extern "C" fn surface_to_surface(gfx: *mut sys::RdpgfxClientContext, pdu:
         let Some(rect) = checked(r.left.into(), r.top.into(), r.right.into(), r.bottom.into(), sw, sh) else {
             return ERROR_INVALID_DATA;
         };
+        let points = slice(pdu.destPts, pdu.destPtsCount);
+        if !Cover::new(dw, dh).add(rect.width as u32, rect.height as u32, points.len() as u64) {
+            return ERROR_INVALID_DATA;
+        }
         let mut to = Vec::new();
-        for pt in slice(pdu.destPts, pdu.destPtsCount) {
+        for pt in points {
             let (x, y) = (u32::from(pt.x), u32::from(pt.y));
             if checked(x, y, x + rect.width as u32, y + rect.height as u32, dw, dh).is_none() {
                 return ERROR_INVALID_DATA;
@@ -817,8 +830,12 @@ unsafe extern "C" fn cache_to_surface(gfx: *mut sys::RdpgfxClientContext, pdu: *
         let (sw, sh) = (s.width, s.height);
         let Some(get) = (*gfx).GetCacheSlotData else { return ERROR_INTERNAL_ERROR };
         let Some(e) = (get(gfx, pdu.cacheSlot) as *const CacheEntry).as_ref() else { return ERROR_NOT_FOUND };
+        let points = slice(pdu.destPts, pdu.destPtsCount);
+        if !Cover::new(sw, sh).add(e.width, e.height, points.len() as u64) {
+            return ERROR_INVALID_DATA;
+        }
         let mut to = Vec::new();
-        for pt in slice(pdu.destPts, pdu.destPtsCount) {
+        for pt in points {
             let (x, y) = (u32::from(pt.x), u32::from(pt.y));
             if checked(x, y, x + e.width, y + e.height, sw, sh).is_none() {
                 return ERROR_INVALID_DATA;
@@ -1078,11 +1095,16 @@ unsafe fn avc(s: &mut Surface, cmd: &sys::RDPGFX_SURFACE_COMMAND) -> Result<Vec<
     let prims = sys::primitives_get();
     let combine = prims.as_ref().and_then(|p| p.YUV420CombineToYUV444).ok_or(ERROR_INTERNAL_ERROR)?;
     let mut updated = Vec::new();
+    let mut cover = Cover::new(w, h);
     for (data, len, rects, n, ty) in streams {
         if data.is_null() || len == 0 {
             continue;
         }
         let rects = rects16(rects, n, w, h);
+        // Each rectangle is combined in turn: their count comes from the server.
+        if !rects.iter().all(|r| cover.add(r.width as u32, r.height as u32, 1)) {
+            return Err(ERROR_INVALID_DATA);
+        }
         let Surface { h264, yuv, .. } = &mut *s;
         // Made by the caller, within the decoders' budget.
         let dec = h264.as_mut().ok_or(ERROR_INTERNAL_ERROR)?;
@@ -1217,6 +1239,29 @@ fn coalesce(rects: Vec<Rect>, w: u32, h: u32) -> Vec<Rect> {
     vec![Rect { x: x0, y: y0, width: x1 - x0, height: y1 - y0 }]
 }
 
+/// The pixels an update covers, rectangle by rectangle, against [`MAX_COVER`] surfaces of
+/// its size (a sum, in time linear in the rectangles).
+struct Cover {
+    left: u64,
+}
+
+impl Cover {
+    fn new(w: u32, h: u32) -> Self {
+        Self { left: MAX_COVER * u64::from(w) * u64::from(h) }
+    }
+
+    /// `times` rectangles of `w`×`h` more; false once past the limit.
+    fn add(&mut self, w: u32, h: u32, times: u64) -> bool {
+        match (u64::from(w) * u64::from(h)).checked_mul(times).and_then(|px| self.left.checked_sub(px)) {
+            Some(left) => {
+                self.left = left;
+                true
+            }
+            None => false,
+        }
+    }
+}
+
 /// Most rectangles [`disjoint`] unions into a region (each union costs up to the region's
 /// bands, so a hostile count would cost its square).
 const MAX_UNION_RECTS: usize = 256;
@@ -1305,6 +1350,22 @@ mod tests {
         let many = vec![r(2, 3, 10, 10); 1000];
         assert_eq!(coalesce(many, 16, 16), vec![r(2, 3, 10, 10)]);
         assert_eq!(coalesce(vec![r(0, 0, 16, 16), r(4, 4, 8, 12)], 16, 16), vec![r(0, 0, 16, 16)]);
+    }
+
+    /// Fills, copies and blits may cover their surface MAX_COVER times per PDU, not the
+    /// 65535 whole surfaces rdpgfx lets through.
+    #[test]
+    fn updates_cover_their_surface_a_bounded_number_of_times() {
+        let mut c = Cover::new(64, 32);
+        for _ in 0..MAX_COVER {
+            assert!(c.add(64, 32, 1));
+        }
+        assert!(c.add(0, 32, 65535), "empty rectangles cost nothing");
+        assert!(!c.add(1, 1, 1));
+        assert!(Cover::new(64, 32).add(8, 8, 16 * 32));
+        assert!(!Cover::new(64, 32).add(8, 8, 16 * 32 + 1));
+        assert!(!Cover::new(8192, 8192).add(8192, 8192, 65535));
+        assert!(!Cover::new(1, 1).add(u32::MAX, u32::MAX, u64::MAX), "no overflow");
     }
 
     /// AVC444's two streams naming the same rectangles upload each once, and rectangles
