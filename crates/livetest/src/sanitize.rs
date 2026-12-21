@@ -158,7 +158,7 @@ impl Secrets {
             let found = [value.as_str(), json, table.as_str()].into_iter().any(|form| match form.chars().count() {
                 0 => false,
                 // As short as that, it is in many words: only a whole word counts.
-                1 | 2 => replace_word_ci(text, form, "") != text,
+                1 | 2 => !word_matches(text, form).is_empty(),
                 _ => text.contains(form),
             });
             found
@@ -179,27 +179,91 @@ impl Secrets {
         pairs.sort_by_key(|p| std::cmp::Reverse(p.0.len()));
         let mut words: Vec<&(String, &str)> = self.words.iter().collect();
         words.sort_by_key(|p| std::cmp::Reverse(p.0.len()));
-        // Certificate subjects and issuers name the host even when it was typed as an IP.
-        let mut out = scrub_cn(text);
+        // Everything is found in the text as it came, in one pass, and replaced at the
+        // end: a value is never looked for inside a placeholder put in for another (a
+        // user named "user" in `<local-user>`). Certificate subjects and issuers first:
+        // they name the host even when it was typed as an IP.
+        let lower = text.to_ascii_lowercase();
+        let mut spans = cn_spans(text);
         for (secret, placeholder) in &pairs {
-            out = replace_ci(&out, secret, placeholder);
+            mark(&mut spans, &lower, text, secret, false, placeholder);
         }
         for (word, placeholder) in &words {
-            out = replace_word_ci(&out, word, placeholder);
+            mark(&mut spans, &lower, text, word, true, placeholder);
         }
+        // Whatever is left is looked for in the text that stays as it was.
         let what = |placeholder: &str| if placeholder == "~" { "home folder".to_string() } else { format!("{placeholder} value") };
+        let left = |v: &str, whole: bool| matches(&lower, text, v, whole).any(|(at, end)| !overlaps(&spans, at, end));
         for (secret, placeholder) in &pairs {
-            if contains_ci(&out, secret) {
+            if left(secret, false) {
                 return Err(format!("a {} is still in the results; not writing them", what(placeholder)));
             }
         }
         for (word, placeholder) in &words {
-            if replace_word_ci(&out, word, "") != out {
+            if left(word, true) {
                 return Err(format!("a {} is still in the results; not writing them", what(placeholder)));
             }
         }
+        spans.sort_by_key(|s| s.0);
+        let mut out = String::with_capacity(text.len());
+        let mut i = 0;
+        for (at, end, with) in &spans {
+            out.push_str(&text[i..*at]);
+            out.push_str(with);
+            i = *end;
+        }
+        out.push_str(&text[i..]);
         Ok(out)
     }
+}
+
+/// A part of the text to replace: start, end (bytes) and what goes in its place.
+type Span = (usize, usize, &'static str);
+
+fn overlaps(spans: &[Span], at: usize, end: usize) -> bool {
+    spans.iter().any(|&(a, e, _)| at < e && a < end)
+}
+
+/// Every place `needle` is in `text` (case-insensitively, ASCII; `lower` is `text` in
+/// lower case), overlapping ones too; with `whole`, only where it stands alone: not next
+/// to a letter or digit on either side.
+fn matches<'a>(lower: &'a str, text: &'a str, needle: &str, whole: bool) -> impl Iterator<Item = (usize, usize)> + 'a {
+    let needle = needle.to_ascii_lowercase();
+    let step = needle.chars().next().map_or(1, char::len_utf8);
+    let alnum = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+    let mut from = 0;
+    std::iter::from_fn(move || {
+        if needle.is_empty() {
+            return None;
+        }
+        while let Some(pos) = lower.get(from..)?.find(&needle) {
+            let at = from + pos;
+            let end = at + needle.len();
+            from = at + step;
+            if !whole || (!alnum(text[..at].chars().next_back()) && !alnum(text[end..].chars().next())) {
+                return Some((at, end));
+            }
+        }
+        None
+    })
+}
+
+/// Mark each place `needle` is that no other mark covers yet, to be replaced by `with`.
+fn mark(spans: &mut Vec<Span>, lower: &str, text: &str, needle: &str, whole: bool, with: &'static str) {
+    for (at, end) in matches(lower, text, needle, whole) {
+        if !overlaps(spans, at, end) {
+            spans.push((at, end, with));
+        }
+    }
+}
+
+/// The places `word` stands alone in `text` (case-insensitively, ASCII), none
+/// overlapping another.
+fn word_matches(text: &str, word: &str) -> Vec<(usize, usize)> {
+    let lower = text.to_ascii_lowercase();
+    let mut found: Vec<Span> = Vec::new();
+    mark(&mut found, &lower, text, word, true, "");
+    found.into_iter().map(|(at, end, _)| (at, end)).collect()
 }
 
 /// The first label of a dotted name (DEV-HOST of DEV-HOST.corp.example); none for an IP
@@ -255,67 +319,27 @@ fn host_name(host: &str) -> &str {
     }
 }
 
-/// Case-insensitive (ASCII) replacement of `word` in `hay` where it stands alone: not
-/// next to a letter or digit on either side.
-fn replace_word_ci(hay: &str, word: &str, with: &str) -> String {
-    let (lh, lw) = (hay.to_ascii_lowercase(), word.to_ascii_lowercase());
-    let alnum = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
-    let mut out = String::with_capacity(hay.len());
-    let mut i = 0;
+/// Every `CN = value` / `CN=value`: what follows `CN`, through its value (up to a comma,
+/// quote, bracket or line end), to be replaced by ` = <name>`.
+fn cn_spans(text: &str) -> Vec<Span> {
+    let mut spans = Vec::new();
     let mut from = 0;
-    while let Some(pos) = lh[from..].find(&lw) {
-        let at = from + pos;
-        let end = at + lw.len();
-        if !alnum(hay[..at].chars().next_back()) && !alnum(hay[end..].chars().next()) {
-            out.push_str(&hay[i..at]);
-            out.push_str(with);
-            i = end;
-        }
-        from = at + lw.chars().next().map_or(1, char::len_utf8);
-    }
-    out.push_str(&hay[i..]);
-    out
-}
-
-/// Every `CN = value` / `CN=value` with its value (up to a comma, quote, bracket or line
-/// end) replaced by `<name>`.
-fn scrub_cn(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(pos) = rest.find("CN") {
-        let after = &rest[pos + 2..];
+    while let Some(pos) = text[from..].find("CN") {
+        let start = from + pos + 2;
+        let after = &text[start..];
         let trimmed = after.trim_start_matches(' ');
-        if let Some(value) = trimmed.strip_prefix('=') {
-            let value = value.trim_start_matches(' ');
-            let end = value.find([',', '"', '\n', '\r', ')', ']', '|', '\\']).unwrap_or(value.len());
-            out.push_str(&rest[..pos]);
-            out.push_str("CN = <name>");
-            rest = &value[end..];
-        } else {
-            out.push_str(&rest[..pos + 2]);
-            rest = after;
+        match trimmed.strip_prefix('=') {
+            Some(value) => {
+                let value = value.trim_start_matches(' ');
+                let len = value.find([',', '"', '\n', '\r', ')', ']', '|', '\\']).unwrap_or(value.len());
+                let end = text.len() - value.len() + len;
+                spans.push((start, end, " = <name>"));
+                from = end;
+            }
+            None => from = start,
         }
     }
-    out.push_str(rest);
-    out
-}
-
-/// Case-insensitive (ASCII) replacement of every `needle` in `hay`.
-fn replace_ci(hay: &str, needle: &str, with: &str) -> String {
-    let (lh, ln) = (hay.to_ascii_lowercase(), needle.to_ascii_lowercase());
-    let mut out = String::with_capacity(hay.len());
-    let mut i = 0;
-    while let Some(pos) = lh[i..].find(&ln) {
-        out.push_str(&hay[i..i + pos]);
-        out.push_str(with);
-        i += pos + ln.len();
-    }
-    out.push_str(&hay[i..]);
-    out
-}
-
-fn contains_ci(hay: &str, needle: &str) -> bool {
-    hay.to_ascii_lowercase().contains(&needle.to_ascii_lowercase())
+    spans
 }
 
 #[cfg(test)]
@@ -428,6 +452,35 @@ mod tests {
         // A dotted domain typed as DOMAIN\user: its first label too.
         let s = Secrets::new("192.0.2.44", None, "corp.example\\alice");
         assert_eq!(s.scrub("CORP\\alice").unwrap(), "<domain>\\<user>");
+    }
+
+    /// Review 2026-12-20 #103: names that are also words in the placeholders ("user",
+    /// "host", "name") are removed, not refused for being found in the placeholders.
+    #[test]
+    fn names_found_in_the_placeholders_dont_block_the_results() {
+        let s = Secrets::new("host", None, "DESKTOP-1\\user");
+        let out = s.scrub("another user as DESKTOP-1\\user on host, a username").unwrap();
+        assert_eq!(out, "another <user> as <account> on <host>, a <user>name");
+        // A local login "user" against the remote account's placeholder and its own.
+        let mut s = Secrets::new("192.0.2.44", None, "CORP\\alice");
+        s.add_local(&[], &[Some("user".into())], Some("name"));
+        let out = s.scrub("user alice on name; CN = box, users").unwrap();
+        assert_eq!(out, "<local-user> <user> on <local-host>; CN = <name>, users");
+        let mut s = Secrets::new("192.0.2.44", None, "CORP\\local");
+        s.add_local(&[], &[Some("local".into())], Some("host"));
+        assert_eq!(s.scrub("local host").unwrap(), "<user> <local-host>");
+    }
+
+    /// Review 2026-12-20 #104: a word holding punctuation, found overlapping itself.
+    #[test]
+    fn overlapping_words_with_punctuation_dont_panic() {
+        let mut s = Secrets::new("192.0.2.44", None, "CORP\\alice");
+        s.add_local(&[], &[Some("x-x".into())], Some("pc-pc"));
+        assert_eq!(s.scrub("pc-pc-pc and x-x-x").unwrap(), "<local-host>-pc and <local-user>-x");
+        assert_eq!(word_matches("a-a-a", "a-a"), [(0, 3)]);
+        let s = Secrets::new("192.0.2.44", None, "CORP\\alice").with_password("!!");
+        assert!(s.scrub("typed !!! there").is_err());
+        assert!(s.scrub("typed !? there").is_ok());
     }
 
     #[test]
