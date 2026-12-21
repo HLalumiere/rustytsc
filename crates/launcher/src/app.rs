@@ -166,18 +166,48 @@ impl Launcher {
     /// Lock the directory once the app went the preferences' time without use.
     fn check_lock(&self) {
         let has_password = self.directory.borrow().as_ref().is_some_and(|s| s.has_password());
-        // An entry being edited keeps it open.
-        let busy = self.dialogs.borrow().iter().any(|d| d.node().is_some() && d.window().is_visible());
+        // An entry being edited keeps it open (also one hidden in the notification area).
+        let busy = self.dialogs.borrow().iter().any(|d| d.node().is_some());
         if crate::prefs::should_lock(self.prefs.get().lock_minutes, self.active.get().elapsed(), has_password, busy) {
             self.lock_directory();
         }
     }
 
+    /// ☰ › Lock Directory: lock it, closing the entry editors, after asking if one has
+    /// changes that aren't saved.
+    pub fn request_lock(self: &Rc<Self>, parent: &gtk::Window) {
+        let unsaved = self.dialogs.borrow().iter().any(|d| d.has_changes());
+        if !unsaved {
+            return self.lock_directory();
+        }
+        let d = adw::AlertDialog::new(
+            Some("Lock the directory?"),
+            Some("An entry being edited has changes that aren't saved. Locking closes its editor, and those changes are lost."),
+        );
+        d.add_responses(&[("cancel", "_Cancel"), ("lock", "_Lock")]);
+        d.set_response_appearance("lock", adw::ResponseAppearance::Destructive);
+        d.set_default_response(Some("cancel"));
+        d.set_close_response("cancel");
+        let me = self.me.clone();
+        d.connect_response(None, move |_, resp| {
+            if let (Some(l), "lock") = (me.upgrade(), resp) {
+                l.lock_directory();
+            }
+        });
+        prompts::present(&d, Some(parent));
+    }
+
     /// Forget the open directory (it has a password, which opens it again); sessions
-    /// stay connected.
+    /// stay connected. The entry editors close: what they show (settings, and a copy of
+    /// a saved password) goes with it.
     pub fn lock_directory(&self) {
         if !self.directory.borrow().as_ref().is_some_and(|s| s.has_password()) {
             return;
+        }
+        // Not borrowed while they close: their close handler takes them out of the list.
+        let editors: Vec<Rc<Dialog>> = self.dialogs.borrow().iter().filter(|d| d.node().is_some()).cloned().collect();
+        for d in editors {
+            d.window().close();
         }
         // Its decrypted contents are wiped as it drops.
         drop(self.directory.borrow_mut().take());

@@ -54,7 +54,12 @@ pub struct Entry {
     pub password: adw::PasswordEntryRow,
     /// Set by Forget: the saved password goes on save.
     pub forget: Cell<bool>,
+    /// What Save would write when the editor opened: anything else is a change.
+    pub initial: EntryChanges,
 }
+
+/// What an entry sets itself: its settings and its account (see [`entry_changes`]).
+pub type EntryChanges = (std::collections::BTreeMap<String, directory::Value>, Option<directory::Credentials>);
 
 /// A row on screen.
 struct Shown {
@@ -309,7 +314,8 @@ impl Dialog {
                 None => (RdpFile::new(), Default::default()),
             };
             let password = adw::PasswordEntryRow::builder().title(if n.server.as_ref().is_some_and(|c| !c.password.is_empty()) { "Password (saved; type to replace)" } else { "Password (asked when connecting if empty)" }).build();
-            let entry = Entry { node, group: n.kind == NodeKind::Group, base, from, own_account: n.server.clone(), password, forget: Cell::new(false) };
+            let initial = entry_changes(&file, &base, n.server.as_ref(), "", false);
+            let entry = Entry { node, group: n.kind == NodeKind::Group, base, from, own_account: n.server.clone(), password, forget: Cell::new(false), initial };
             let name = if n.parent.is_none() { "Directory defaults".to_string() } else { n.name.clone() };
             (file, entry, name)
         };
@@ -324,6 +330,13 @@ impl Dialog {
     /// The directory entry it edits, if any.
     pub fn node(&self) -> Option<directory::NodeId> {
         self.entry.as_ref().map(|e| e.node)
+    }
+
+    /// Whether the directory entry it edits has changes Save would write.
+    pub fn has_changes(&self) -> bool {
+        let Some(e) = &self.entry else { return false };
+        let typed = zeroize::Zeroizing::new(e.password.text().to_string());
+        entry_changes(&self.doc.borrow().file, &e.base, e.own_account.as_ref(), &typed, e.forget.get()) != e.initial
     }
 
     fn create(launcher: &Rc<Launcher>, switches: Vec<String>, entry: Option<Entry>) -> Rc<Self> {
@@ -1419,7 +1432,7 @@ Only when {}", why.join(" and "));
             let mut store = l.store_mut();
             let Some(n) = store.as_mut().and_then(|s| s.dir.get_mut(e.node)) else {
                 drop(store);
-                self.toast("This entry is no longer in the directory.");
+                self.toast(if l.is_locked() { "The directory is locked: unlock it in the connection manager, then save again." } else { "This entry is no longer in the directory." });
                 return then(false);
             };
             n.settings = own;
@@ -1454,7 +1467,7 @@ fn text_differs(shown: &str, stored: &str) -> bool {
 /// entry took away (back to the catalog's default) is kept as that default. The account
 /// is its own when it names someone else than the inherited one, or has a password typed
 /// or kept; a saved password stays unless `forget` or a new one is typed.
-pub fn entry_changes(file: &RdpFile, base: &RdpFile, own: Option<&directory::Credentials>, typed: &str, forget: bool) -> (std::collections::BTreeMap<String, directory::Value>, Option<directory::Credentials>) {
+pub fn entry_changes(file: &RdpFile, base: &RdpFile, own: Option<&directory::Credentials>, typed: &str, forget: bool) -> EntryChanges {
     use directory::import::from_rdp;
     let (mine, account) = from_rdp(file);
     let (inherited, base_account) = from_rdp(base);
@@ -1498,6 +1511,21 @@ mod entry_tests {
         let some = for_directory(&file, false, &[Redirection::Clipboard]);
         assert_eq!(rdpfile::trust::assess(&some).redirections, [Redirection::Clipboard]);
         assert_eq!(for_directory(&file, true, &[]).to_text(), file.to_text());
+    }
+
+    #[test]
+    fn an_entry_unchanged_has_no_changes() {
+        // Review 2026-12-20 #77: Lock Directory asks before closing an editor only when
+        // Save would write something.
+        let base = rdp("username:s:alice\r\naudiomode:i:2\r\n");
+        let file = rdp("username:s:alice\r\naudiomode:i:2\r\nfull address:s:web01\r\n");
+        let saved = directory::Credentials { user: "alice".into(), domain: String::new(), password: zeroize::Zeroizing::new("old".into()) };
+        let initial = entry_changes(&file, &base, Some(&saved), "", false);
+        assert_eq!(entry_changes(&file, &base, Some(&saved), "", false), initial);
+        assert_ne!(entry_changes(&file, &base, Some(&saved), "new", false), initial);
+        assert_ne!(entry_changes(&file, &base, Some(&saved), "", true), initial);
+        let moved = rdp("username:s:alice\r\naudiomode:i:2\r\nfull address:s:web02\r\n");
+        assert_ne!(entry_changes(&moved, &base, Some(&saved), "", false), initial);
     }
 
     #[test]

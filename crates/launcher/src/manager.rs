@@ -192,7 +192,7 @@ impl Manager {
         });
         self.action("lock", |m| {
             if let Some(l) = m.launcher() {
-                l.lock_directory();
+                l.request_lock(&m.window());
             }
         });
         self.action("unlock", |m| {
