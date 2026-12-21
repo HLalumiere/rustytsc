@@ -41,9 +41,13 @@ pub struct Store {
     /// The file's header (its id and key slots) when read or last saved, apart from
     /// `header`, which this process may have changed since (a password set here).
     header_on_disk: Option<Header>,
-    /// The data key before the password was changed or removed, until the next save
-    /// moves the backups off it (see [`Store::rekey`]).
-    rekeyed_from: Option<Zeroizing<[u8; KEY_LEN]>>,
+    /// The data keys used before the password was changed or removed here, until a save
+    /// has moved every backup off them (see [`Store::rekey`]).
+    rekeyed_from: Vec<Zeroizing<[u8; KEY_LEN]>>,
+    /// Whether the next save checks that every backup is under this file's header: once
+    /// per opening (a crash may have stopped the last rekeying), after a rekey, and
+    /// again after a save that couldn't rekey them all.
+    backups_unchecked: bool,
     pub dir: Directory,
 }
 
@@ -67,7 +71,7 @@ impl Store {
         if keyring.is_none() && password.is_none() {
             return Err(Error::Invalid("a directory needs the keyring or a password to open it".into()));
         }
-        let mut s = Store { path: path.into(), header: Header { id: crypto::random(), slots: Vec::new() }, key: crypto::new_key(), on_disk: None, header_on_disk: None, rekeyed_from: None, dir };
+        let mut s = Store { path: path.into(), header: Header { id: crypto::random(), slots: Vec::new() }, key: crypto::new_key(), on_disk: None, header_on_disk: None, rekeyed_from: Vec::new(), backups_unchecked: true, dir };
         if let Some(k) = keyring {
             s.add_keyring(k)?;
         }
@@ -105,7 +109,7 @@ impl Store {
         let key = key.ok_or(Error::Keyring("the keyring's key doesn't open this directory".into()))?;
         let plain = format::decrypt_body(&bytes, body_at, &key)?;
         let dir = Directory::from_json(&plain)?;
-        Ok(Store { path: path.into(), header_on_disk: Some(header.clone()), header, key, on_disk: Some(crypto::sha256(&bytes)), rekeyed_from: None, dir })
+        Ok(Store { path: path.into(), header_on_disk: Some(header.clone()), header, key, on_disk: Some(crypto::sha256(&bytes)), rekeyed_from: Vec::new(), backups_unchecked: true, dir })
     }
 
     pub fn path(&self) -> &Path {
@@ -198,7 +202,8 @@ impl Store {
         }
         self.header.slots = slots;
         let old = std::mem::replace(&mut self.key, new);
-        self.rekeyed_from.get_or_insert(old);
+        self.rekeyed_from.push(old);
+        self.backups_unchecked = true;
         Ok(())
     }
 
@@ -255,22 +260,37 @@ impl Store {
         write_atomic(&self.path, &bytes)?;
         self.on_disk = Some(crypto::sha256(&bytes));
         self.header_on_disk = Some(self.header.clone());
-        if let Some(old) = self.rekeyed_from.take() {
-            self.rekey_backups(&old)?;
+        if self.backups_unchecked {
+            // Kept for the next save to try again if this fails: the file itself is
+            // saved, but a backup left behind would still open with the old password.
+            self.rekey_backups().map_err(|e| Error::BackupsNotRekeyed(e.to_string()))?;
+            self.backups_unchecked = false;
+            self.rekeyed_from.clear();
         }
         Ok(())
     }
 
-    /// The backups under this file's header and key: those under `old` re-encrypted, any
-    /// other (unreadable to us now) removed.
-    fn rekey_backups(&self, old: &[u8; KEY_LEN]) -> Result<(), Error> {
+    /// Every backup of this directory under this file's header and key. One under other
+    /// slots (from before a password change here, whether the save after it failed or
+    /// the process ended first) is re-encrypted when a key held here opens it, else
+    /// removed: the old password could still open it. Backups of another directory (an
+    /// id of their own) or that aren't directory files are left as they are.
+    fn rekey_backups(&self) -> Result<(), Error> {
         for n in 1..=BACKUPS {
             let b = backup(&self.path, n);
-            let Ok(bytes) = fs::read(&b) else { continue };
-            let plain = format::parse_header(&bytes).and_then(|(_, at)| format::decrypt_body(&bytes, at, old));
+            let bytes = match fs::read(&b) {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(Error::Io(b, e)),
+            };
+            let Ok((header, at)) = format::parse_header(&bytes) else { continue };
+            if header.id != self.header.id || header == self.header {
+                continue;
+            }
+            let plain = std::iter::once(&self.key).chain(&self.rekeyed_from).find_map(|k| format::decrypt_body(&bytes, at, k).ok());
             match plain {
-                Ok(plain) => write_atomic(&b, &format::encode(&self.header, &self.key, &plain))?,
-                Err(_) => fs::remove_file(&b).map_err(|e| Error::Io(b.clone(), e))?,
+                Some(plain) => write_atomic(&b, &format::encode(&self.header, &self.key, &plain))?,
+                None => fs::remove_file(&b).map_err(|e| Error::Io(b.clone(), e))?,
             }
         }
         Ok(())
@@ -569,6 +589,72 @@ pub(crate) mod tests {
         // A file removed under us counts as changed too.
         fs::remove_file(&path).unwrap();
         assert!(matches!(a.save(), Err(Error::ChangedOnDisk)));
+    }
+
+    /// Whether the old password opens any backup of `path`.
+    fn old_password_opens_a_backup(path: &Path, old: &str) -> Vec<usize> {
+        (1..=BACKUPS).filter(|n| backup(path, *n).exists() && Store::open(&backup(path, *n), None, Some(old)).is_ok()).collect()
+    }
+
+    /// A save that couldn't move every backup to the new password says so, and the next
+    /// save tries again (review 2026-12-20 #33).
+    #[test]
+    fn rekeying_the_backups_is_retried_after_an_error() {
+        let t = temp_dir("rekey-retry");
+        let path = t.join("c.rtd");
+        let mut s = Store::create_with_cost(&path, sample(), None, Some("old"), TEST_COST).unwrap();
+        for _ in 0..4 {
+            s.save().unwrap();
+        }
+        assert_eq!(old_password_opens_a_backup(&path, "old"), [1, 2, 3]);
+        s.set_password_with_cost(Some("new"), TEST_COST, None).unwrap();
+        // A backup that can't be read: the save rotates it to .2 and stops there.
+        fs::remove_file(backup(&path, 1)).unwrap();
+        fs::create_dir(backup(&path, 1)).unwrap();
+        assert!(matches!(s.save(), Err(Error::BackupsNotRekeyed(_))));
+        Store::open(&path, None, Some("new")).unwrap();
+        assert!(!old_password_opens_a_backup(&path, "old").is_empty());
+        fs::remove_dir(backup(&path, 2)).unwrap();
+        s.save().unwrap();
+        assert_eq!(old_password_opens_a_backup(&path, "old"), Vec::<usize>::new());
+        assert!(Store::open(&backup(&path, 4), None, Some("new")).is_ok(), "re-encrypted, not removed");
+    }
+
+    /// A process that ended between saving the file and rekeying its backups leaves
+    /// them under the old password: the next process's first save moves them, or
+    /// removes them when no key it holds opens them. Another directory's backups stay.
+    #[test]
+    fn rekeying_the_backups_is_finished_after_a_crash() {
+        let t = temp_dir("rekey-crash");
+        let path = t.join("c.rtd");
+        let k = FakeKeyring::default();
+        let mut s = Store::create_with_cost(&path, sample(), Some(&k), Some("old"), TEST_COST).unwrap();
+        for _ in 0..3 {
+            s.save().unwrap();
+        }
+        let before: Vec<Vec<u8>> = (1..=2).map(|n| fs::read(backup(&path, n)).unwrap()).collect();
+        s.set_password_with_cost(Some("new"), TEST_COST, Some(&k)).unwrap();
+        s.save().unwrap();
+        // As if the process had ended before the backups were rekeyed.
+        for (n, b) in before.iter().enumerate() {
+            fs::write(backup(&path, n + 1), b).unwrap();
+        }
+        let other = t.join("other.rtd");
+        Store::create_with_cost(&other, Directory::new(), None, Some("old"), TEST_COST).unwrap().save().unwrap();
+        fs::copy(&other, backup(&path, 5)).unwrap();
+        assert_eq!(old_password_opens_a_backup(&path, "old"), [1, 2, 5]);
+        // Opened by the password alone: only the new data key is held.
+        let mut s = Store::open(&path, None, Some("new")).unwrap();
+        s.save().unwrap();
+        // Only the other directory's file still opens with it: not this one's to change.
+        assert_eq!(old_password_opens_a_backup(&path, "old"), [5]);
+        assert!(!backup(&path, 2).exists() && !backup(&path, 3).exists());
+        assert_eq!(fs::read(backup(&path, 5)).unwrap(), fs::read(&other).unwrap());
+        // Opened by the keyring, with nothing stale: the next save changes no backup.
+        let mut s = Store::open(&path, Some(&k), None).unwrap();
+        let kept: Vec<Option<Vec<u8>>> = (2..=BACKUPS).map(|n| fs::read(backup(&path, n - 1)).ok()).collect();
+        s.save().unwrap();
+        assert_eq!((2..=BACKUPS).map(|n| fs::read(backup(&path, n)).ok()).collect::<Vec<_>>(), kept);
     }
 
     /// A password changed elsewhere (`rustytsc --directory-password` while the app holds
