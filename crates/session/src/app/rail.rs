@@ -1403,13 +1403,24 @@ impl App {
         self.rail_present(qh);
     }
 
-    /// After a graphics frame: mark the windows whose pictures it changed, then draw.
+    /// After a graphics frame: mark the windows whose pictures it changed, with what
+    /// changed (their next swap gives the compositor only that), then draw.
     pub(super) fn rail_frame_drawn(&mut self, qh: &QueueHandle<Self>) {
         let mut waiting = false;
         if let (Some(rail), Some(g)) = (self.rail.as_mut(), self.gpu.as_ref()) {
             for (id, r) in rail.windows.iter_mut() {
                 if let Some(l) = r.local.as_mut() {
-                    l.dirty |= g.window_changed(u64::from(*id));
+                    let window = u64::from(*id);
+                    if g.window_changed(window) {
+                        l.dirty = true;
+                        // A window without a target yet draws its first frame whole.
+                        if let Some(t) = l.gl.as_mut() {
+                            match g.window_damage(window) {
+                                Some(damage) => t.set_damage(damage),
+                                None => t.damage_all(),
+                            }
+                        }
+                    }
                     waiting |= l.dirty;
                 }
             }

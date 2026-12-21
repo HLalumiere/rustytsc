@@ -175,6 +175,8 @@ pub struct Gpu {
     label: Option<(String, glow::Texture, (u32, u32))>,
     /// The scale the label was drawn at.
     label_scale: f64,
+    /// Counts the labels made, so that a frame drawn under another one counts whole.
+    label_made: u64,
     /// Offscreen drawing for a hosting app (`--host-fd`), made on first use.
     host: Option<HostDraw>,
     /// eglSwapBuffersWithDamage (KHR or EXT), when the driver has it: the compositor
@@ -191,6 +193,10 @@ type SwapWithDamage = unsafe extern "system" fn(*mut c_void, *mut c_void, *const
 #[derive(Clone, Copy, PartialEq)]
 struct DrawKey {
     window: Option<u64>,
+    /// The texture drawn from (a RemoteApp window shows another surface from time to time).
+    texture: glow::Texture,
+    /// The label drawn over it, if any (see `Gpu::label_made`).
+    label: Option<u64>,
     src: Rect,
     out: (u32, u32),
     place: (i32, i32, i32, i32),
@@ -376,6 +382,7 @@ impl Gpu {
             key_locs,
             label: None,
             label_scale: 1.0,
+            label_made: 0,
             host: None,
             swap_damage: None,
         })
@@ -579,6 +586,7 @@ impl Gpu {
         }
         let Some(img) = crate::ui::label(text, scale) else { return };
         self.label_scale = scale;
+        self.label_made += 1;
         let _ = self.egl.make_current(self.display, None, None, Some(self.context));
         let gl = &self.gl;
         unsafe {
@@ -725,10 +733,11 @@ impl Gpu {
         unsafe { self.decorate(target) };
         // The whole frame is drawn either way; drawn as the last one was, only the
         // picture's damage differs from it, which is all the compositor needs to take
-        // again. A label (its text may change) or a keyed edge (it reaches into
-        // neighbouring pixels) always counts whole.
-        let key = DrawKey { window, src, out, place, outline: target.outline, scale: target.scale, alpha };
-        let base = target.last.replace(key) == Some(key) && !target.labelled && !target.keyed;
+        // again. Another label (its text or scale changed) counts whole, as does a keyed
+        // edge (it reaches into neighbouring pixels).
+        let label = target.labelled.then_some(self.label_made);
+        let key = DrawKey { window, texture, label, src, out, place, outline: target.outline, scale: target.scale, alpha };
+        let base = target.last.replace(key) == Some(key) && !target.keyed;
         let damage = target.damage.take().filter(|_| base && self.swap_damage.is_some()).map(|d| swap_rects(&d, src, place, out));
         self.swap(target, damage.as_deref())
     }
@@ -755,6 +764,13 @@ impl Target {
         for r in damage {
             crate::desktop::add_damage(list, *r);
         }
+    }
+
+    /// The whole picture changed since this target's last frame (a RemoteApp window
+    /// mapped another surface, or the graphics pipeline was reset): the next frame
+    /// counts whole, whatever damage is added before it.
+    pub fn damage_all(&mut self) {
+        self.last = None;
     }
 
     /// Show the [`Gpu`]'s label (see [`Gpu::set_label`]) over the title bar of every
