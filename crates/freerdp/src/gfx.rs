@@ -1043,7 +1043,16 @@ unsafe extern "C" fn surface_command(gfx: *mut sys::RdpgfxClientContext, cmd: *c
                 if !p.decoder(s) {
                     return OK;
                 }
-                if let Ok(rects) = avc(s, cmd).map(|r| disjoint(r, s.width, s.height)) {
+                let updated = avc(s, cmd);
+                // A decoder that fell back to software without its reference pictures
+                // shows wrong pictures until a keyframe, which a server sends mainly when a
+                // stream starts: have it draw the desktop afresh (once per fall back).
+                if s.h264.as_mut().is_some_and(|d| d.take_keyframe_request()) {
+                    if let Some(ctx) = context(gfx) {
+                        state(ctx).request_refresh();
+                    }
+                }
+                if let Ok(rects) = updated.map(|r| disjoint(r, s.width, s.height)) {
                     p.ops.extend(rects.into_iter().filter_map(|r| s.upload_yuv(r, filter)));
                 }
                 return OK;
@@ -1208,8 +1217,10 @@ unsafe fn avc(s: &mut Surface, cmd: &sys::RDPGFX_SURFACE_COMMAND) -> Result<Vec<
             Ok(Some(p)) => p,
             Ok(None) => continue,
             // Skipped like GDI skips an undecodable update. The decoder goes on with the
-            // next unit: libavcodec conceals what it lost, and a hardware decoder that
-            // failed was replaced by a software one given the stream since its keyframe.
+            // next unit: libavcodec conceals what it lost. A hardware decoder that failed
+            // was replaced by a software one, given the stream since its keyframe when it
+            // was kept and replays quickly enough; otherwise the caller asks the server
+            // for a fresh picture (see `surface_command`).
             Err(_) => return Err(ERROR_INTERNAL_ERROR),
         };
         // FreeRDP's alignment for the combine: width to 32 (but within the decoded
