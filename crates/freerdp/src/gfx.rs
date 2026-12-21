@@ -30,10 +30,11 @@ const MAX_PIXELS: u64 = 3 * 8192 * 8192;
 /// Largest total of cached pixels (each slot is a GPU texture): 256 MB.
 const MAX_CACHE_PIXELS: u64 = 64 * 1024 * 1024;
 
-/// Most pixel bytes batched before they go out, even mid-frame. A frame's ops are held
-/// until EndFrame, and a server that never sends it (or packs a frame with updates that
-/// decompress to far more than they cost on the wire) would otherwise grow the batch
-/// without bound. Splitting a frame only shows it in two parts.
+/// Most bytes batched before they go out, even mid-frame (as [`GfxOp::bytes`] counts
+/// them: pixels, fill rectangles and copy points, plus the ops themselves). A frame's ops
+/// are held until EndFrame, and a server that never sends it (or packs a frame with
+/// updates that decompress to far more than they cost on the wire) would otherwise grow
+/// the batch without bound. Splitting a frame only shows it in two parts.
 pub const MAX_BATCH_BYTES: usize = 64 << 20;
 
 /// Win32 error codes rdpgfx expects.
@@ -80,14 +81,26 @@ pub enum GfxOp {
 }
 
 impl GfxOp {
-    /// Pixel bytes this op holds (what a queue of ops costs in memory).
+    /// Bytes this op holds: the op itself plus its pixels, rectangles or points (what a
+    /// queue of ops costs in memory). Every op counts, so a server that streams fills or
+    /// copies without ever ending the frame is bounded as one that streams bitmaps is.
     pub fn bytes(&self) -> usize {
-        match self {
+        use std::mem::size_of;
+        let held = match self {
             Self::Upload { bgra, .. } => bgra.len(),
             Self::UploadAlpha { alpha, .. } => alpha.len(),
             Self::UploadYuv { yuv, .. } => yuv.len(),
-            _ => 0,
-        }
+            Self::Fill { rects, .. } => rects.len() * size_of::<Rect>(),
+            Self::Copy { to, .. } | Self::FromCache { to, .. } => to.len() * size_of::<(i32, i32)>(),
+            Self::Reset { .. }
+            | Self::Create { .. }
+            | Self::Delete { .. }
+            | Self::Map { .. }
+            | Self::MapWindow { .. }
+            | Self::ToCache { .. }
+            | Self::Evict { .. } => 0,
+        };
+        size_of::<Self>() + held
     }
 }
 
@@ -106,7 +119,7 @@ pub struct GfxFrame {
 }
 
 impl GfxFrame {
-    /// Pixel bytes the frame holds.
+    /// Bytes the frame's ops hold (see [`GfxOp::bytes`]).
     pub fn bytes(&self) -> usize {
         self.ops.iter().map(GfxOp::bytes).sum()
     }
@@ -118,7 +131,7 @@ pub(crate) struct Pipeline {
     in_frame: bool,
     frame_id: u32,
     ops: Vec<GfxOp>,
-    /// Pixel bytes in `ops` (for [`MAX_BATCH_BYTES`]).
+    /// Bytes in `ops` (for [`MAX_BATCH_BYTES`]).
     bytes: usize,
     /// Pixels in all live surfaces (for [`MAX_PIXELS`]).
     pixels: u64,
@@ -1274,5 +1287,40 @@ mod tests {
         assert_eq!(px(&mut s, 7, 5), red);
         assert_eq!(px(&mut s, 8, 5), [0xFF; 4]);
         assert_eq!(px(&mut s, 2, 3), red, "the source keeps its pixels");
+    }
+
+    #[test]
+    fn every_op_counts_toward_the_batch_limit() {
+        use std::mem::size_of;
+        let op = size_of::<GfxOp>();
+        let r = Rect { x: 0, y: 0, width: 4, height: 4 };
+        // Ops that hold nothing besides themselves.
+        for o in [
+            GfxOp::Reset { width: 800, height: 600 },
+            GfxOp::Create { id: 1, width: 64, height: 64, alpha: false },
+            GfxOp::Delete { id: 1 },
+            GfxOp::Map { id: 1, x: 0, y: 0, width: 64, height: 64, target: (64, 64) },
+            GfxOp::MapWindow { id: 1, window: 7, width: 64, height: 64, target: (64, 64) },
+            GfxOp::ToCache { id: 1, rect: r, slot: 2 },
+            GfxOp::Evict { slot: 2 },
+        ] {
+            assert_eq!(o.bytes(), op, "{o:?}");
+        }
+        // Pixels, as before.
+        assert_eq!(GfxOp::Upload { id: 1, rect: r, bgra: vec![0; 64] }.bytes(), op + 64);
+        assert_eq!(GfxOp::UploadAlpha { id: 1, rect: r, alpha: vec![0; 16] }.bytes(), op + 16);
+        assert_eq!(GfxOp::UploadYuv { id: 1, rect: r, yuv: vec![0; 48], filter: false }.bytes(), op + 48);
+        // Fill rectangles and copy points: a server can send 65535 of them per PDU.
+        assert_eq!(size_of::<Rect>(), 16);
+        assert_eq!(GfxOp::Fill { id: 1, rects: vec![r; 3], bgra: [0; 4] }.bytes(), op + 3 * 16);
+        assert_eq!(GfxOp::Copy { src: 1, dst: 1, rect: r, to: vec![(0, 0); 5] }.bytes(), op + 5 * 8);
+        assert_eq!(GfxOp::FromCache { slot: 2, id: 1, width: 4, height: 4, to: vec![(0, 0); 7] }.bytes(), op + 7 * 8);
+        // A frame (and so the session's queue) counts them too.
+        let frame = GfxFrame {
+            ops: vec![GfxOp::Fill { id: 1, rects: vec![r; 65535], bgra: [0; 4] }, GfxOp::Delete { id: 1 }],
+            frame_id: None,
+            started: None,
+        };
+        assert_eq!(frame.bytes(), 2 * op + 65535 * 16);
     }
 }
