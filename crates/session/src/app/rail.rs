@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use freerdp::{RailCommand, RailEvent, RailWindow, Rect};
 use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
+use smithay_client_toolkit::reexports::calloop::LoopHandle;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel::ResizeEdge;
 use smithay_client_toolkit::seat::pointer::{CursorIcon, PointerEvent, PointerEventKind, BTN_LEFT};
 use smithay_client_toolkit::shell::xdg::window::{Window, WindowConfigure, WindowDecorations};
@@ -211,6 +212,13 @@ const PAST_DESKTOP: u32 = 256;
 fn cap_size(size: (u32, u32), extent: (u32, u32)) -> (u32, u32) {
     let cap = |s: u32, e: u32| if e == 0 { s } else { s.min(e.saturating_add(PAST_DESKTOP)) };
     (cap(size.0, extent.0), cap(size.1, extent.1))
+}
+
+/// The local window's min and max size (logical pixels, at `scale`) that hold it at a
+/// remote window's `size`: capped about the remote desktop's `extent` as its buffer and
+/// geometry are ([`cap_size`]), so the hints never contradict them.
+fn held_local(size: (u32, u32), extent: (u32, u32), scale: f64) -> (u32, u32) {
+    to_local(cap_size(size, extent), scale)
 }
 
 /// A size in remote pixels as local logical pixels, at `scale` remote pixels each.
@@ -552,6 +560,9 @@ pub(crate) struct Rail {
     logging_off: bool,
     /// Counts the logoffs started, so that a LOGOFF_WAIT timer acts only on its own.
     logoff_round: u32,
+    /// Every window we showed was hidden, not closed, and the session was disconnected
+    /// for it (see `rail_last_hidden`).
+    backgrounded: bool,
     /// The server's windows, top first (its last z-order).
     z_order: Vec<u32>,
     /// The window edge band under the pointer: window and resize kind.
@@ -662,6 +673,37 @@ impl Rail {
     fn toplevels(&self) -> usize {
         self.windows.values().filter(|r| matches!(&r.local, Some(Local { role: Role::Toplevel(_), mapped: true, .. }))).count()
     }
+
+    /// Every window we showed is still there, hidden (none closed, none showing again,
+    /// not even one waiting for its first frame): a program gone to the notification
+    /// area, which shows none of its icons here.
+    fn all_hidden(&self) -> bool {
+        let shown: Vec<&Remote> = self.windows.values().filter(|r| r.was_shown).collect();
+        self.toplevels() == 0 && !shown.is_empty() && shown.iter().all(|r| !matches!(&r.local, Some(Local { role: Role::Toplevel(_), .. })))
+    }
+}
+
+/// The last window we showed was hidden, not closed: a program gone to the notification
+/// area, say, which shows none of its icons here, so nothing would be left to reach it
+/// by. Unless a window shows again within LOGOFF_AFTER (or the hidden ones are closed,
+/// which logs off as usual: see `rail_last_closed`), a desktop notice says so and the
+/// session is disconnected, not logged off: the program isn't ended by us, and the
+/// server's policy for disconnected sessions decides whether it goes on.
+fn rail_last_hidden(loop_handle: &LoopHandle<'static, App>) {
+    let timer = Timer::from_duration(LOGOFF_AFTER);
+    let _ = loop_handle.insert_source(timer, |_, _, app: &mut App| {
+        let Some(rail) = app.rail.as_mut() else { return TimeoutAction::Drop };
+        if !rail.all_hidden() || rail.logging_off || rail.backgrounded || app.session.is_none() {
+            return TimeoutAction::Drop;
+        }
+        rail.backgrounded = true;
+        eprintln!("remoteapp: the last window was hidden, not closed; disconnecting");
+        crate::notify::program_hidden();
+        if let Some(s) = &app.session {
+            s.disconnect();
+        }
+        TimeoutAction::Drop
+    });
 }
 
 impl App {
@@ -702,7 +744,9 @@ impl App {
         let big = layout.monitors.iter().max_by_key(|m| i64::from(m.right - m.left) * i64::from(m.bottom - m.top));
         let scale = big.map_or(1.0, |m| f64::from(m.desktop_scale_factor) / 100.0);
         let mut rescaled = Vec::new();
+        let desk = { let d = self.shared.desktop(); (d.width, d.height) };
         if let Some(r) = self.rail.as_mut() {
+            let extent = r.extent(desk);
             if r.scale != scale && crate::flags::debug("rail") {
                 rail_log!("windows show at scale {scale}");
             }
@@ -717,8 +761,8 @@ impl App {
                     }
                     if let Role::Toplevel(win) = &l.role {
                         if l.show != SW_MAXIMIZE && l.show != SW_MINIMIZE {
-                            win.set_min_size(Some(to_local(l.size, s)));
-                            win.set_max_size(Some(to_local(l.size, s)));
+                            win.set_min_size(Some(held_local(l.size, extent, s)));
+                            win.set_max_size(Some(held_local(l.size, extent, s)));
                             win.commit();
                         }
                     }
@@ -1133,10 +1177,12 @@ impl App {
 
     /// A resize the compositor never started: back to the window's own size.
     fn rail_cancel_resize(&mut self, id: u32) {
+        let desk = { let d = self.shared.desktop(); (d.width, d.height) };
         let Some(rail) = self.rail.as_mut() else { return };
         let scale = rail.scale();
+        let extent = rail.extent(desk);
         let Some(r) = rail.windows.get_mut(&id) else { return };
-        let size = to_local(r.size, scale);
+        let size = held_local(r.size, extent, scale);
         let Some(l) = r.local.as_mut() else { return };
         l.resize = None;
         if let Role::Toplevel(w) = &l.role {
@@ -1243,11 +1289,14 @@ impl App {
                 // Hidden, or changed kind (a popup becoming a dialog): starts over. Its
                 // popups go with its surface, as when it is deleted; they come back on
                 // it when it shows again.
-                entry.local = None;
+                let hid_toplevel = matches!(entry.local.take(), Some(Local { role: Role::Toplevel(_), .. })) && entry.was_shown && !visible;
                 for w in rail.windows.values_mut() {
                     if matches!(&w.local, Some(Local { role: Role::Popup { parent, .. }, .. }) if *parent == id) {
                         w.local = None;
                     }
+                }
+                if hid_toplevel && rail.toplevels() == 0 {
+                    rail_last_hidden(loop_handle);
                 }
                 if !visible {
                     return;
@@ -1392,13 +1441,24 @@ impl App {
         self.rail_present(qh);
     }
 
-    /// After a graphics frame: mark the windows whose pictures it changed, then draw.
+    /// After a graphics frame: mark the windows whose pictures it changed, with what
+    /// changed (their next swap gives the compositor only that), then draw.
     pub(super) fn rail_frame_drawn(&mut self, qh: &QueueHandle<Self>) {
         let mut waiting = false;
         if let (Some(rail), Some(g)) = (self.rail.as_mut(), self.gpu.as_ref()) {
             for (id, r) in rail.windows.iter_mut() {
                 if let Some(l) = r.local.as_mut() {
-                    l.dirty |= g.window_changed(u64::from(*id));
+                    let window = u64::from(*id);
+                    if g.window_changed(window) {
+                        l.dirty = true;
+                        // A window without a target yet draws its first frame whole.
+                        if let Some(t) = l.gl.as_mut() {
+                            match g.window_damage(window) {
+                                Some(damage) => t.set_damage(damage),
+                                None => t.damage_all(),
+                            }
+                        }
+                    }
                     waiting |= l.dirty;
                 }
             }
@@ -1681,8 +1741,10 @@ impl App {
     /// A toplevel was configured: it can be drawn now, at the compositor's size while it
     /// resizes it. True if it is a RemoteApp window.
     pub(super) fn rail_configure(&mut self, window: &Window, c: &WindowConfigure, qh: &QueueHandle<Self>) -> bool {
+        let desk = { let d = self.shared.desktop(); (d.width, d.height) };
         let Some(rail) = self.rail.as_mut() else { return false };
         let scale = rail.scale();
+        let extent = rail.extent(desk);
         let found = rail.windows.iter_mut().find(|(_, r)| matches!(&r.local, Some(Local { role: Role::Toplevel(w), .. }) if w == window));
         let Some((&id, r)) = found else { return false };
         let Some(l) = r.local.as_mut() else { return false };
@@ -1750,8 +1812,8 @@ impl App {
             l.awaiting_size = l.size != r.size;
             // Held at this size again; the server's answer may still change it.
             if let Role::Toplevel(w) = &l.role {
-                w.set_min_size(Some(to_local(l.size, scale)));
-                w.set_max_size(Some(to_local(l.size, scale)));
+                w.set_min_size(Some(held_local(l.size, extent, scale)));
+                w.set_max_size(Some(held_local(l.size, extent, scale)));
                 w.commit();
             }
             if let Some(h) = held {
@@ -1767,8 +1829,8 @@ impl App {
             // size, and a maximize taken back before it was confirmed changed none.
             if let Some(r) = self.rail.as_ref().and_then(|rail| rail.windows.get(&id)) {
                 if let Some(Local { role: Role::Toplevel(w), .. }) = &r.local {
-                    w.set_min_size(Some(to_local(r.size, scale)));
-                    w.set_max_size(Some(to_local(r.size, scale)));
+                    w.set_min_size(Some(held_local(r.size, extent, scale)));
+                    w.set_max_size(Some(held_local(r.size, extent, scale)));
                     w.commit();
                 }
             }
@@ -1884,7 +1946,7 @@ impl App {
         let timer = Timer::from_duration(LOGOFF_AFTER);
         let _ = self.loop_handle.insert_source(timer, |_, _, app: &mut App| {
             let Some(rail) = app.rail.as_mut() else { return TimeoutAction::Drop };
-            if rail.toplevels() > 0 || rail.logging_off || app.session.is_none() {
+            if rail.toplevels() > 0 || rail.logging_off || rail.backgrounded || app.session.is_none() {
                 return TimeoutAction::Drop;
             }
             rail.logging_off = true;
@@ -2075,6 +2137,21 @@ mod tests {
     }
 
     #[test]
+    fn a_program_whose_shown_windows_are_all_hidden_went_to_the_background() {
+        let mut rail = Rail::default();
+        assert!(!rail.all_hidden(), "no window yet");
+        rail.windows.insert(1, Remote { was_shown: true, ..Default::default() });
+        assert!(rail.all_hidden(), "its one window hidden");
+        rail.windows.insert(2, Remote::default());
+        assert!(rail.all_hidden(), "a window never shown doesn't count");
+        rail.windows.insert(3, Remote { was_shown: true, ..Default::default() });
+        assert!(rail.all_hidden(), "two shown windows, both hidden");
+        rail.windows.remove(&1);
+        rail.windows.remove(&3);
+        assert!(!rail.all_hidden(), "closed, not hidden: a logoff instead");
+    }
+
+    #[test]
     fn cloaked_windows_are_hidden() {
         let mut r = Remote { show: 5, size: (800, 600), style: WS_CAPTION, ..Default::default() };
         assert!(r.visible((1920, 1080)));
@@ -2137,6 +2214,9 @@ mod tests {
         assert_eq!(cap_size((1940, 1100), (1920, 1080)), (1940, 1100), "a maximized window's borders");
         assert_eq!(cap_size((16384, 16384), (1920, 1080)), (1920 + PAST_DESKTOP, 1080 + PAST_DESKTOP));
         assert_eq!(cap_size((16384, 600), (0, 0)), (16384, 600), "the desktop not known yet");
+        // The min and max size hints are capped as the buffer is, then made logical.
+        assert_eq!(held_local((16384, 16384), (1920, 1080), 2.0), ((1920 + PAST_DESKTOP) / 2, (1080 + PAST_DESKTOP) / 2));
+        assert_eq!(held_local((800, 600), (1920, 1080), 2.0), (400, 300));
         let rail = Rail { bounds: Some((-1920, 0, 2560, 1440)), ..Default::default() };
         assert_eq!(rail.extent((2560, 1440)), (4480, 1440));
         assert_eq!(Rail::default().extent((2560, 1440)), (2560, 1440));

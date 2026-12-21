@@ -175,6 +175,8 @@ pub struct Gpu {
     label: Option<(String, glow::Texture, (u32, u32))>,
     /// The scale the label was drawn at.
     label_scale: f64,
+    /// Counts the labels made, so that a frame drawn under another one counts whole.
+    label_made: u64,
     /// Offscreen drawing for a hosting app (`--host-fd`), made on first use.
     host: Option<HostDraw>,
     /// eglSwapBuffersWithDamage (KHR or EXT), when the driver has it: the compositor
@@ -191,6 +193,10 @@ type SwapWithDamage = unsafe extern "system" fn(*mut c_void, *mut c_void, *const
 #[derive(Clone, Copy, PartialEq)]
 struct DrawKey {
     window: Option<u64>,
+    /// The texture drawn from (a RemoteApp window shows another surface from time to time).
+    texture: glow::Texture,
+    /// The label drawn over it, if any (see `Gpu::label_made`).
+    label: Option<u64>,
     src: Rect,
     out: (u32, u32),
     place: (i32, i32, i32, i32),
@@ -376,6 +382,7 @@ impl Gpu {
             key_locs,
             label: None,
             label_scale: 1.0,
+            label_made: 0,
             host: None,
             swap_damage: None,
         })
@@ -579,6 +586,7 @@ impl Gpu {
         }
         let Some(img) = crate::ui::label(text, scale) else { return };
         self.label_scale = scale;
+        self.label_made += 1;
         let _ = self.egl.make_current(self.display, None, None, Some(self.context));
         let gl = &self.gl;
         unsafe {
@@ -725,10 +733,11 @@ impl Gpu {
         unsafe { self.decorate(target) };
         // The whole frame is drawn either way; drawn as the last one was, only the
         // picture's damage differs from it, which is all the compositor needs to take
-        // again. A label (its text may change) or a keyed edge (it reaches into
-        // neighbouring pixels) always counts whole.
-        let key = DrawKey { window, src, out, place, outline: target.outline, scale: target.scale, alpha };
-        let base = target.last.replace(key) == Some(key) && !target.labelled && !target.keyed;
+        // again. Another label (its text or scale changed) counts whole, as does a keyed
+        // edge (it reaches into neighbouring pixels).
+        let label = target.labelled.then_some(self.label_made);
+        let key = DrawKey { window, texture, label, src, out, place, outline: target.outline, scale: target.scale, alpha };
+        let base = target.last.replace(key) == Some(key) && !target.keyed;
         let damage = target.damage.take().filter(|_| base && self.swap_damage.is_some()).map(|d| swap_rects(&d, src, place, out));
         self.swap(target, damage.as_deref())
     }
@@ -755,6 +764,13 @@ impl Target {
         for r in damage {
             crate::desktop::add_damage(list, *r);
         }
+    }
+
+    /// The whole picture changed since this target's last frame (a RemoteApp window
+    /// mapped another surface, or the graphics pipeline was reset): the next frame
+    /// counts whole, whatever damage is added before it.
+    pub fn damage_all(&mut self) {
+        self.last = None;
     }
 
     /// Show the [`Gpu`]'s label (see [`Gpu::set_label`]) over the title bar of every
@@ -820,8 +836,18 @@ impl Gpu {
             }
             let h = self.host.as_mut().expect("just made");
             if h.size != out {
+                // Checked like every other texture: one larger than the GPU takes, or
+                // one it has no memory for, is an error (the session falls back to
+                // the CPU copy), not a tab that stays black. Its size counts only once
+                // it is really made, so a failed one is made again rather than used.
+                h.size = (0, 0);
+                texture_fits(out.0, out.1, self.max_texture, "the tab's picture")?;
                 gl.bind_texture(glow::TEXTURE_2D, Some(h.texture));
+                clear_errors(gl);
                 gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, out.0 as i32, out.1 as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, None);
+                if let Some(e) = gl_error(gl) {
+                    return Err(format!("the tab's picture, {}x{}: {e}", out.0, out.1));
+                }
                 gl.bind_framebuffer(glow::FRAMEBUFFER, Some(h.fbo));
                 gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(h.texture), 0);
                 if gl.check_framebuffer_status(glow::FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE {
@@ -926,12 +952,18 @@ impl Gpu {
 
     /// Copy the oldest read's rectangles into `dst` (XRGB8888, `stride` bytes a row, the
     /// read's size), once the GPU is done: false if it isn't yet (with `wait`, waits for
-    /// it). Without `dst`, the read is dropped.
+    /// it). Without `dst`, the read is dropped; on an error it is gone too.
     pub fn finish_read(&mut self, dst: Option<&mut [u8]>, stride: usize, wait: bool) -> Result<bool, String> {
         let Some(h) = self.host.as_mut() else { return Ok(true) };
         let Some(read) = h.reads.front() else { return Ok(true) };
         let egl = &self.egl;
-        egl.make_current(self.display, NO_SURFACE, NO_SURFACE, Some(self.context)).map_err(|e| format!("eglMakeCurrent: {e}"))?;
+        if let Err(e) = egl.make_current(self.display, NO_SURFACE, NO_SURFACE, Some(self.context)) {
+            // An error finishes the read, as it does the caller's Reading for it: both
+            // stay in step. Its fence goes with the context (it can't be deleted
+            // without it).
+            h.reads.pop_front();
+            return Err(format!("eglMakeCurrent: {e}"));
+        }
         let gl = &self.gl;
         unsafe {
             let timeout = if wait { 1_000_000_000 } else { 0 };
