@@ -695,14 +695,15 @@ impl Launcher {
         self.dialogs.borrow_mut().push(d);
     }
 
-    /// Add `file` as a connection at the top of the directory (opened, or created, first),
-    /// named after its computer, then show it in the manager.
-    pub fn add_to_directory(self: &Rc<Self>, file: rdpfile::RdpFile) {
+    /// Add what was kept of a file as a connection at the top of the directory (opened, or
+    /// created, first), named after its computer, then show it in the manager. Someone
+    /// else's file gets accounts of its own, as Import gives it.
+    pub fn add_to_directory(self: &Rc<Self>, kept: directory::import::Kept) {
         if self.directory.borrow().is_none() {
             let me = self.me.clone();
             self.ensure_directory(move |ok| {
                 if let (true, Some(l)) = (ok, me.upgrade()) {
-                    l.add_to_directory(file);
+                    l.add_to_directory(kept);
                 }
             });
             return;
@@ -710,17 +711,10 @@ impl Launcher {
         let added = {
             let mut store = self.directory.borrow_mut();
             let Some(s) = store.as_mut() else { return };
-            let stem = crate::model::computer(&file).unwrap_or_else(|| "Connection".into()).replace('/', "∕");
+            let (directory::import::Kept::Own(file) | directory::import::Kept::Foreign(file)) = &kept;
+            let stem = crate::model::computer(file).unwrap_or_else(|| "Connection".into());
             let root = s.dir.root;
-            let taken = |d: &directory::Directory, n: &str| d.children(root).iter().any(|c| c.name.eq_ignore_ascii_case(n));
-            let name = (1..).map(|i| if i == 1 { stem.clone() } else { format!("{stem} ({i})") }).find(|n| !taken(&s.dir, n)).unwrap_or(stem);
-            s.dir.add(root, directory::Kind::Connection, &name).inspect(|&id| {
-                let (settings, account) = directory::import::from_rdp(&file);
-                if let Some(n) = s.dir.get_mut(id) {
-                    n.settings = settings;
-                    n.server = account;
-                }
-            })
+            directory::import::add_connection(&mut s.dir, root, &stem, &kept)
         };
         match added {
             Ok(id) => {
@@ -823,10 +817,20 @@ impl Launcher {
                 // A password changed elsewhere: keeping this version would bring the old
                 // password back, so it is not offered.
                 let keys = matches!(e, directory::Error::KeysChangedOnDisk);
-                let d = if keys {
+                // The password may have been changed because it leaked: the copy is
+                // then opened by the keyring alone, under a key of its own. Without a
+                // keyring slot, only the password from before can open it, and the
+                // dialog says so.
+                let keyring_copy = keys && self.directory.borrow().as_ref().is_some_and(|s| s.has_keyring());
+                let d = if keyring_copy {
                     adw::AlertDialog::new(
                         Some("The directory's password changed meanwhile"),
-                        Some("Another rustytsc changed the connections directory's password since it was opened here. Reload it to see that version (it opens with the new password), or save this one as a copy."),
+                        Some("Another rustytsc changed the connections directory's password since it was opened here. Reload it to see that version (it opens with the new password), or save this one as a copy, which only your desktop keyring opens."),
+                    )
+                } else if keys {
+                    adw::AlertDialog::new(
+                        Some("The directory's password changed meanwhile"),
+                        Some("Another rustytsc changed the connections directory's password since it was opened here. Reload it to see that version (it opens with the new password), or save this one as a copy. The copy opens with the password the directory had before, not with the new one."),
                     )
                 } else {
                     adw::AlertDialog::new(
@@ -851,13 +855,16 @@ impl Launcher {
                     match resp {
                         "keep" => {
                             let r = l.directory.borrow_mut().as_mut().map(|s| s.save_anyway());
-                            if let Some(Err(e)) = r {
-                                l.show_error(&format!("Couldn't save the connections directory: {e}"), None, None);
+                            match r {
+                                // Saved, as below: only its older backups wait.
+                                Some(Err(e @ directory::Error::BackupsNotRekeyed(_))) => l.show_error(&format!("Couldn't finish saving the connections directory: {e}"), None, None),
+                                Some(Err(e)) => l.show_error(&format!("Couldn't save the connections directory: {e}"), None, None),
+                                _ => {}
                             }
                         }
                         "copy" => {
                             let path = directory::default_path().with_extension(format!("copy-{}.rtd", glib::DateTime::now_local().ok().and_then(|t| t.format("%Y%m%d-%H%M%S").ok()).unwrap_or_default()));
-                            let r = l.directory.borrow().as_ref().map(|s| s.save_copy(&path));
+                            let r = l.directory.borrow().as_ref().map(|s| if keyring_copy { s.save_copy_keyring_only(&path, &directory::keyring::Keyring) } else { s.save_copy(&path) });
                             match r {
                                 Some(Err(e)) => l.show_error(&format!("Couldn't save a copy: {e}"), None, None),
                                 Some(Ok(written)) => {
@@ -865,7 +872,14 @@ impl Launcher {
                                     if let Err(e) = crate::store::record_saved(&path, &written) {
                                         eprintln!("rustytsc: couldn't record the copy as trusted: {e}");
                                     }
-                                    l.show_error(&format!("This version was saved as {}. The directory shows the other version now.", path.display()), None, None)
+                                    let text = if keyring_copy {
+                                        format!("This version was saved as {}, which only your desktop keyring opens. The directory shows the other version now.", path.display())
+                                    } else if keys {
+                                        format!("This version was saved as {}, which opens with the password the directory had before. The directory shows the other version now.", path.display())
+                                    } else {
+                                        format!("This version was saved as {}. The directory shows the other version now.", path.display())
+                                    };
+                                    l.show_error(&text, None, None)
                                 }
                                 None => l.show_error("Couldn't save a copy: the directory isn't open.", None, None),
                             }

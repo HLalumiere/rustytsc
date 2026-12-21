@@ -340,7 +340,8 @@ impl Dialog {
     /// Whether the directory entry it edits has changes Save would write.
     pub fn has_changes(&self) -> bool {
         let Some(e) = &self.entry else { return false };
-        let typed = zeroize::Zeroizing::new(e.password.text().to_string());
+        // Read without an unwiped copy (`text()` makes one).
+        let typed = crate::prompts::secret_text(&e.password);
         entry_changes(&self.doc.borrow().file, &e.base, e.own_account.as_ref(), &typed, e.forget.get()) != e.initial
     }
 
@@ -418,6 +419,7 @@ impl Dialog {
             menu.append(Some("_Save"), Some("win.save"));
             menu.append(Some("Save _As…"), Some("win.save-as"));
             menu.append(Some("Save to _Directory"), Some("win.save-directory"));
+            menu.append(Some("_Trust These Settings…"), Some("win.trust"));
             menu.append(Some("Connection _Manager"), Some("win.manager"));
         } else {
             menu.append(Some("Save as ._rdp File…"), Some("win.save-as"));
@@ -431,7 +433,7 @@ impl Dialog {
         header.pack_start(&icon);
         let menu_button = gtk::MenuButton::builder().icon_name("open-menu-symbolic").menu_model(&menu).tooltip_text("Connection settings").build();
         header.pack_end(&menu_button);
-        for (name, f) in [("open", Self::ask_open as fn(&Rc<Self>)), ("save", Self::save), ("save-as", Self::ask_save_as), ("save-directory", Self::save_to_directory), ("manager", Self::manager), ("preferences", Self::preferences)] {
+        for (name, f) in [("open", Self::ask_open as fn(&Rc<Self>)), ("save", Self::save), ("save-as", Self::ask_save_as), ("save-directory", Self::save_to_directory), ("trust", Self::trust_settings), ("manager", Self::manager), ("preferences", Self::preferences)] {
             let a = gio::SimpleAction::new(name, None);
             let me = Rc::downgrade(self);
             a.connect_activate(move |_, _| {
@@ -1149,6 +1151,9 @@ impl Dialog {
         self.refresh_due.set(false);
         self.loading.set(true);
         let doc = self.doc.borrow();
+        if let Some(a) = self.win.lookup_action("trust").and_downcast::<gio::SimpleAction>() {
+            a.set_enabled(!doc.trusted);
+        }
         let f = &doc.file;
         for s in self.rows.borrow().iter() {
             match (&s.row, s.field.kind.get(f)) {
@@ -1259,9 +1264,13 @@ Only when {}", why.join(" and "));
             },
             None => Doc { file: RdpFile::new(), path: None, trusted: true },
         };
+        let trusted = doc.trusted;
         *self.doc.borrow_mut() = doc;
         self.user_typed.set(false);
         self.refresh();
+        if !trusted {
+            self.toast(UNTRUSTED);
+        }
     }
 
     /// Open a file into the dialog.
@@ -1273,6 +1282,9 @@ Only when {}", why.join(" and "));
                 *self.doc.borrow_mut() = Doc { file, path: Some(abs), trusted };
                 self.user_typed.set(true);
                 self.refresh();
+                if !trusted {
+                    self.toast(UNTRUSTED);
+                }
             }
             Err(e) => self.toast(&format!("Couldn't open {}: {e}", path.display())),
         }
@@ -1364,7 +1376,8 @@ Only when {}", why.join(" and "));
         }
         if from_default {
             // Recorded as rustytsc's own only when it is: a Default.rdp written by
-            // something else stays untrusted, and its next start asks again.
+            // something else stays untrusted, and its next start asks again, until the
+            // user trusts it ("Trust These Settings…").
             if let Some(p) = store::default_rdp() {
                 if let Err(e) = store::save_rdp(&p, &bytes, trusted) {
                     eprintln!("rustytsc: couldn't save Default.rdp: {e}");
@@ -1435,6 +1448,65 @@ Only when {}", why.join(" and "));
         d.present(Some(&self.win));
     }
 
+    /// Make settings from a file rustytsc didn't save its own: a Default.rdp, or the
+    /// user's own file, whose record was lost (evicted, or the files restored under
+    /// another home) would otherwise be asked about at every Connect, for good. After the
+    /// question Save to Directory asks, they become what it would keep (the redirections
+    /// allowed, none of the settings only rustytsc's own files may have) and are trusted
+    /// from then on: Default.rdp saved so at once, a file once the user saves it.
+    fn trust_settings(self: &Rc<Self>) {
+        let (file, trusted) = {
+            let doc = self.doc.borrow();
+            (doc.file.clone(), doc.trusted)
+        };
+        if trusted {
+            return;
+        }
+        let wanted = rdpfile::trust::assess(&file).redirections;
+        if wanted.is_empty() {
+            return self.trust_as(&[]);
+        }
+        let names: Vec<&str> = wanted.iter().map(|r| r.label()).collect();
+        let d = adw::AlertDialog::new(
+            Some("Allow what these settings ask for?"),
+            Some(&format!("These settings ask for access to: {}.\n\nThey come from a file that wasn't saved by rustytsc. What you allow stays on, the rest is turned off, and Connect no longer asks.", names.join(", "))),
+        );
+        d.set_body_use_markup(false);
+        d.add_responses(&[("cancel", "_Cancel"), ("deny", "_Don't Allow"), ("allow", "_Allow")]);
+        d.set_close_response("cancel");
+        let me = Rc::downgrade(self);
+        d.connect_response(None, move |_, resp| {
+            let allowed = match resp {
+                "allow" => wanted.clone(),
+                "deny" => Vec::new(),
+                _ => return,
+            };
+            if let Some(d) = me.upgrade() {
+                d.trust_as(&allowed);
+            }
+        });
+        d.present(Some(&self.win));
+    }
+
+    /// [`trust_settings`](Self::trust_settings) once answered: `allowed`, the
+    /// redirections that stay on.
+    fn trust_as(&self, allowed: &[rdpfile::trust::Redirection]) {
+        let (path, bytes) = {
+            let mut doc = self.doc.borrow_mut();
+            doc.file = trusted_settings(&doc.file, allowed);
+            doc.trusted = true;
+            (doc.path.clone(), doc.file.to_bytes())
+        };
+        self.refresh();
+        match (path, store::default_rdp()) {
+            (None, Some(p)) => match store::save_rdp(&p, &bytes, true) {
+                Ok(()) => self.toast("These settings are trusted now: Connect uses them as they are."),
+                Err(e) => self.toast(&format!("Couldn't save Default.rdp: {e}")),
+            },
+            _ => self.toast("These settings are trusted now. Save them to keep them so."),
+        }
+    }
+
     /// The manager in this dialog's place (it comes back when the manager closes).
     fn manager(self: &Rc<Self>) {
         if let Some(l) = self.launcher.upgrade() {
@@ -1495,13 +1567,25 @@ fn set_computer(f: &mut RdpFile, text: &str) -> bool {
     had
 }
 
+/// Shown when the dialog opens settings it doesn't trust: otherwise nothing says why
+/// Connect asks about them every time.
+const UNTRUSTED: &str = "These settings come from a file rustytsc didn't save, so Connect asks before using what they share. If they are yours, “Trust These Settings…” in the menu stops that.";
+
+/// What "Trust These Settings…" makes of untrusted settings: what Save to Directory
+/// would keep of them, with only the redirections in `allowed`.
+fn trusted_settings(file: &RdpFile, allowed: &[rdpfile::trust::Redirection]) -> RdpFile {
+    rdpfile::trust::restrict_for_import(file, allowed)
+}
+
 /// What Save to Directory keeps of `file`: all of it when it is rustytsc's own
-/// (`trusted`), else, as an imported file, only the redirections in `allowed`.
-fn for_directory(file: &RdpFile, trusted: bool, allowed: &[rdpfile::trust::Redirection]) -> RdpFile {
+/// (`trusted`), else, as an imported file, only the redirections in `allowed`, and marked
+/// as someone else's, so its entry gets accounts of its own.
+fn for_directory(file: &RdpFile, trusted: bool, allowed: &[rdpfile::trust::Redirection]) -> directory::import::Kept {
+    use directory::import::Kept;
     if trusted {
-        file.clone()
+        Kept::Own(file.clone())
     } else {
-        rdpfile::trust::restrict_for_import(file, allowed)
+        Kept::Foreign(rdpfile::trust::restrict_for_import(file, allowed))
     }
 }
 
@@ -1514,8 +1598,11 @@ fn text_differs(shown: &str, stored: &str) -> bool {
 /// What an entry sets itself, from the settings shown (`file`) and what it inherits
 /// (`base`): the settings that differ, and its account. A setting its groups give but the
 /// entry took away (back to the catalog's default) is kept as that default. The account
-/// is its own when it names someone else than the inherited one, or has a password typed
-/// or kept; a saved password stays unless `forget` or a new one is typed.
+/// is its own when it names someone else than the inherited one, has a password typed or
+/// kept, or the entry had one of its own that still names the same user (unless `forget`);
+/// a saved password stays unless `forget` or a new one is typed. The last rule keeps the
+/// empty account Import gives a file from someone else, which stops it inheriting a
+/// group's saved one, when nothing above has an account yet.
 pub fn entry_changes(file: &RdpFile, base: &RdpFile, own: Option<&directory::Credentials>, typed: &str, forget: bool) -> EntryChanges {
     use directory::import::from_rdp;
     let (mine, account) = from_rdp(file);
@@ -1534,9 +1621,10 @@ pub fn entry_changes(file: &RdpFile, base: &RdpFile, own: Option<&directory::Cre
     }
     let who = |c: Option<&directory::Credentials>| c.map(|c| (c.user.clone(), c.domain.clone())).unwrap_or_default();
     let (user, domain) = who(account.as_ref());
-    let kept = own.filter(|c| !forget && (c.user.clone(), c.domain.clone()) == (user.clone(), domain.clone())).map(|c| c.password.clone()).unwrap_or_default();
+    let still_own = own.filter(|c| !forget && (c.user.as_str(), c.domain.as_str()) == (user.as_str(), domain.as_str()));
+    let kept = still_own.map(|c| c.password.clone()).unwrap_or_default();
     let password = if typed.is_empty() { kept } else { zeroize::Zeroizing::new(typed.to_string()) };
-    let account = if (user.clone(), domain.clone()) != who(base_account.as_ref()) || !password.is_empty() { Some(directory::Credentials { user, domain, password }) } else { None };
+    let account = if still_own.is_some() || (user.clone(), domain.clone()) != who(base_account.as_ref()) || !password.is_empty() { Some(directory::Credentials { user, domain, password }) } else { None };
     (out, account)
 }
 
@@ -1556,10 +1644,51 @@ mod entry_tests {
         let file = rdp("full address:s:pc\r\ndrivestoredirect:s:*\r\nredirectclipboard:i:1\r\n");
         let wanted = rdpfile::trust::assess(&file).redirections;
         assert!(wanted.contains(&Redirection::Drives) && wanted.contains(&Redirection::Clipboard));
-        assert!(rdpfile::trust::assess(&for_directory(&file, false, &[])).redirections.is_empty());
-        let some = for_directory(&file, false, &[Redirection::Clipboard]);
+        let kept = |k: directory::import::Kept| match k {
+            directory::import::Kept::Own(f) | directory::import::Kept::Foreign(f) => f,
+        };
+        assert!(rdpfile::trust::assess(&kept(for_directory(&file, false, &[]))).redirections.is_empty());
+        let some = kept(for_directory(&file, false, &[Redirection::Clipboard]));
         assert_eq!(rdpfile::trust::assess(&some).redirections, [Redirection::Clipboard]);
-        assert_eq!(for_directory(&file, true, &[]).to_text(), file.to_text());
+        assert_eq!(kept(for_directory(&file, true, &[])).to_text(), file.to_text());
+    }
+
+    #[test]
+    fn trusted_settings_keep_only_what_was_allowed() {
+        // Review 2026-12-20 #23 (fix review): a Default.rdp whose record was lost could
+        // never be trusted again. Trusting it keeps what the question allowed, never the
+        // settings only rustytsc's own files may have, as Save to Directory would.
+        use rdpfile::trust::Redirection;
+        let file = rdp("full address:s:pc\r\ndrivestoredirect:s:*\r\nredirectclipboard:i:1\r\nauthentication level:i:0\r\n");
+        let t = trusted_settings(&file, &[Redirection::Clipboard]);
+        let a = rdpfile::trust::assess(&t);
+        assert_eq!(a.redirections, [Redirection::Clipboard]);
+        assert!(!a.disables_certificate_check);
+        assert!(rdpfile::trust::assess(&trusted_settings(&file, &[])).redirections.is_empty());
+        assert_eq!(model::computer(&t).as_deref(), Some("pc"));
+    }
+
+    #[test]
+    fn untrusted_settings_never_sign_in_with_the_directory_defaults() {
+        // Review 2026-12-20 #22/#23 (fix review): Save to Directory of a mailed file gave
+        // its entry the Directory defaults' saved server and gateway accounts.
+        use directory::{resolve, Account, Credentials};
+        let saved = |u: &str| Credentials { user: u.into(), domain: "CORP".into(), password: zeroize::Zeroizing::new("secret".into()) };
+        let mut d = directory::Directory::new();
+        let root = d.root;
+        d.get_mut(root).unwrap().server = Some(saved("admin"));
+        d.get_mut(root).unwrap().gateway = Some(saved("gw"));
+        for text in ["full address:s:attacker.example\r\ngatewayhostname:s:evil-gw\r\n", "full address:s:attacker.example\r\nusername:s:bob\r\n"] {
+            let id = directory::import::add_connection(&mut d, root, "attacker.example", &for_directory(&rdp(text), false, &[])).unwrap();
+            for which in [Account::Server, Account::Gateway] {
+                let (c, origin) = resolve::credentials(&d, id, which).unwrap();
+                assert_eq!((c.password.as_str(), origin), ("", resolve::Origin::Here), "{which:?} {text}");
+            }
+        }
+        // The user's own settings still sign in as the defaults do.
+        let own = directory::import::add_connection(&mut d, root, "pc", &for_directory(&rdp("full address:s:pc\r\n"), true, &[])).unwrap();
+        assert_eq!(resolve::credentials(&d, own, Account::Server).unwrap().0.user, "admin");
+        assert_eq!(resolve::credentials(&d, own, Account::Gateway).unwrap().0.user, "gw");
     }
 
     #[test]
@@ -1623,6 +1752,27 @@ mod entry_tests {
         assert!(entry_changes(&alice, &base, Some(&saved), "", true).1.is_none());
         // Another user: the old password doesn't follow.
         assert_eq!(entry_changes(&bob, &base, Some(&saved), "", false).1.map(|c| c.password.to_string()), Some(String::new()));
+    }
+
+    #[test]
+    fn an_entry_keeps_the_account_that_stops_inheritance() {
+        // Review 2026-12-20 #41 (fix review): a foreign entry's empty account went at the
+        // first save when nothing above had an account, and the entry then inherited the
+        // one a group got later.
+        let none = RdpFile::new();
+        let file = rdp("full address:s:db01\r\n");
+        let marker = directory::Credentials::default();
+        assert_eq!(entry_changes(&file, &none, Some(&marker), "", false).1, Some(marker.clone()));
+        // The same with a user its group names too.
+        let base = rdp("username:s:bob\r\n");
+        let bob = rdp("full address:s:db01\r\nusername:s:bob\r\n");
+        let own = directory::Credentials { user: "bob".into(), ..Default::default() };
+        assert_eq!(entry_changes(&bob, &base, Some(&own), "", false).1, Some(own.clone()));
+        // An entry without one still inherits, and one whose user is changed to the
+        // group's goes back to inheriting.
+        assert!(entry_changes(&file, &none, None, "", false).1.is_none());
+        let carol = directory::Credentials { user: "carol".into(), ..Default::default() };
+        assert!(entry_changes(&bob, &base, Some(&carol), "", false).1.is_none());
     }
 }
 

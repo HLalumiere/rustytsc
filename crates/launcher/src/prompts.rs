@@ -382,9 +382,15 @@ pub fn new_password(heading: &str, body: &str, ok: &str, answer: impl FnOnce(Opt
     d.set_extra_child(Some(&list));
     d.set_focus(Some(&a));
     {
-        let (d2, a2, b2) = (d.clone(), a.clone(), b.clone());
+        // Held weakly: the rows are inside the dialog, so strong references here would
+        // keep the dialog and its rows alive after it closes.
+        let (d2, a2, b2) = (d.downgrade(), a.downgrade(), b.downgrade());
         // Compared where GTK keeps them, without copies.
-        let check = move || d2.set_response_enabled("ok", same_password(&a2, &b2));
+        let check = move || {
+            if let (Some(d), Some(a), Some(b)) = (d2.upgrade(), a2.upgrade(), b2.upgrade()) {
+                d.set_response_enabled("ok", same_password(&a, &b));
+            }
+        };
         let c2 = check.clone();
         a.connect_changed(move |_| check());
         b.connect_changed(move |_| c2());

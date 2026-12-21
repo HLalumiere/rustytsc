@@ -289,6 +289,11 @@ fn open_or_create(path: &Path) -> Result<Store, String> {
 fn save(s: &mut Store) -> Result<(), String> {
     match s.save() {
         Err(Error::ChangedOnDisk) => Err("the directory changed on disk meanwhile (another rustytsc?); nothing was saved, try again".into()),
+        // The directory itself was saved: what the caller did stands, and says so.
+        Err(e @ Error::BackupsNotRekeyed(_)) => {
+            eprintln!("rustytsc: warning: {}", shown(e));
+            Ok(())
+        }
         other => other.map_err(|e| e.to_string()),
     }
 }
