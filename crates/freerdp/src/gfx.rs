@@ -1361,9 +1361,12 @@ const MAX_UNION_RECTS: usize = 256;
 /// Updated rectangles (inside a `w`×`h` surface) as disjoint ones covering the same
 /// pixels, as GDI's invalid region keeps them: AVC444's two streams usually name the same
 /// rectangles, which would be uploaded twice, and their doubled area would make
-/// [`coalesce`] upload the bounding box, pixels the frame didn't update included. Past
-/// [`MAX_UNION_RECTS`], [`coalesce`] as before.
-fn disjoint(rects: Vec<Rect>, w: u32, h: u32) -> Vec<Rect> {
+/// [`coalesce`] upload the bounding box, pixels the frame didn't update included. Exact
+/// duplicates go first (in O(n log n)), so the two streams' lists reach the union at any
+/// count it takes. Past [`MAX_UNION_RECTS`] different ones, [`coalesce`] as before.
+fn disjoint(mut rects: Vec<Rect>, w: u32, h: u32) -> Vec<Rect> {
+    rects.sort_unstable_by_key(|r| (r.y, r.x, r.width, r.height));
+    rects.dedup();
     if rects.len() <= 1 || rects.len() > MAX_UNION_RECTS {
         return coalesce(rects, w, h);
     }
@@ -1484,8 +1487,31 @@ mod tests {
         assert!(covered.values().all(|&n| n == 1), "each pixel once: {out:?}");
         assert_eq!(covered.keys().collect::<Vec<_>>(), pixels(&one).keys().collect::<Vec<_>>(), "the same pixels, no bounding box");
         assert_eq!(disjoint(vec![r(2, 3, 4, 5)], 16, 16), vec![r(2, 3, 4, 5)]);
-        // A hostile count: the bounding box, as before.
-        assert_eq!(disjoint(vec![r(1, 1, 2, 2); MAX_UNION_RECTS + 1], 16, 16), vec![r(1, 1, 2, 2)]);
+        // A hostile count of different rectangles: the bounding box, as before.
+        let hostile: Vec<Rect> = (0..MAX_UNION_RECTS as i32 + 1).map(|i| r(i % 16, i / 16, 16, 16)).collect();
+        assert_eq!(disjoint(hostile, 32, 33), vec![r(0, 0, 31, 32)]);
+    }
+
+    /// Two streams that each name more rectangles than the union takes, the same ones,
+    /// together over more than the surface: each pixel is still uploaded once, and no
+    /// bounding box takes in pixels the frame didn't update.
+    #[test]
+    fn many_avc_rects_named_by_both_streams_are_uploaded_once() {
+        let r = |x, y, width, height| Rect { x, y, width, height };
+        // 150 disjoint 4×4 cells of a 64×64 surface: 2400 pixels, more than half of it.
+        let one: Vec<Rect> = (0..150).map(|i| r(i % 16 * 4, i / 16 * 4, 4, 4)).collect();
+        let mut both = one.clone();
+        both.extend(one.iter().rev());
+        assert!(both.len() > MAX_UNION_RECTS);
+        let out = disjoint(both, 64, 64);
+        let area: i32 = out.iter().map(|q| q.width * q.height).sum();
+        assert_eq!(area, 2400, "each cell once, no bounding box: {out:?}");
+        for (i, a) in out.iter().enumerate() {
+            for b in &out[i + 1..] {
+                let apart = a.x + a.width <= b.x || b.x + b.width <= a.x || a.y + a.height <= b.y || b.y + b.height <= a.y;
+                assert!(apart, "{a:?} overlaps {b:?}");
+            }
+        }
     }
 
     /// A frame's ops are held until it ends; a channel closing mid-frame hands them on,
