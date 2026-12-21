@@ -315,7 +315,8 @@ impl Store {
     /// the process ended first) is re-encrypted when a key held here opens it, else
     /// removed: the old password could still open it. Backups of another directory (an
     /// id of their own) or that aren't directory files are left as they are. One that
-    /// can't be read is removed too: it can't be checked.
+    /// can't be read is left too, with a warning: it can't be checked, and deleting a
+    /// file the user didn't ask to delete isn't ours to do; rotation drops it in time.
     fn rekey_backups(&self) -> Result<(), Error> {
         #[cfg(test)]
         if tests::REKEY_FAILS.with(|f| f.take()) {
@@ -334,10 +335,9 @@ impl Store {
                 Ok(bytes) => bytes,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 // Another user's (after a `sudo rustytsc`), say. This runs on the first
-                // save of every opening, which must not fail for such a file every time;
-                // removing it needs only the folder, which is the user's.
-                Err(_) => {
-                    fs::remove_file(&b).map_err(|e| Error::Io(b.clone(), e))?;
+                // save of every opening, which must not fail for such a file every time.
+                Err(e) => {
+                    eprintln!("rustytsc: warning: the directory's backup {} can't be read, so it wasn't checked: {e}", b.display());
                     continue;
                 }
             };
@@ -771,8 +771,8 @@ pub(crate) mod tests {
     }
 
     /// An ordinary save, which checks the backups once per opening, isn't failed by one it
-    /// can't read (removed, as it can't be checked) or by a folder among them (left
-    /// alone); a new directory's first save checks none (review 2026-12-20 #33, #90).
+    /// can't read (left with a warning, as it can't be checked) or by a folder among them
+    /// (left alone); a new directory's first save checks none (review 2026-12-20 #33, #90).
     #[test]
     fn backups_that_cant_be_read_dont_fail_a_save() {
         let t = temp_dir("rekey-unreadable");
@@ -787,7 +787,7 @@ pub(crate) mod tests {
         fs::create_dir(backup(&path, 2)).unwrap();
         let mut s = Store::open(&path, None, Some("pw")).unwrap();
         s.save().unwrap();
-        assert!(!backup(&path, 2).exists(), "the unreadable backup is removed");
+        assert!(backup(&path, 2).is_file(), "the unreadable backup stays, unchecked");
         assert!(backup(&path, 3).is_dir(), "the folder stays");
         s.save().unwrap();
         // A file the user can't read where a new directory's backups go.
