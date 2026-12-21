@@ -27,6 +27,11 @@ pub struct Manager {
     expanded: RefCell<HashSet<NodeId>>,
     /// Set while the tree is rebuilt, so selection changes stay quiet.
     rebuilding: Cell<bool>,
+    /// The entries with a connected session: their rows show the green dot.
+    connected: RefCell<HashSet<NodeId>>,
+    /// Every row widget the tree made (bound to an entry or waiting to be), so a change
+    /// in the sessions redraws only the dots, not the whole tree.
+    rows: RefCell<Vec<glib::WeakRef<gtk::TreeExpander>>>,
     /// The right side: the selected entry's details, or the tabs once any is open.
     right: gtk::Stack,
     /// Sessions shown in tabs.
@@ -101,6 +106,8 @@ impl Manager {
             toasts: adw::ToastOverlay::new(),
             expanded: Default::default(),
             rebuilding: Cell::new(false),
+            connected: Default::default(),
+            rows: Default::default(),
             right: gtk::Stack::new(),
             tabs: adw::TabView::new(),
             close_answered: Cell::new(false),
@@ -120,6 +127,9 @@ impl Manager {
             }),
         );
         m.refresh_sessions();
+        // The left side's page (the tree, or locked, closed, empty), also while the
+        // directory's password is being asked for.
+        m.reload();
         m
     }
 
@@ -533,7 +543,25 @@ impl Manager {
             });
         }
         expander.add_controller(drop);
+        let mut rows = self.rows.borrow_mut();
+        rows.retain(|r| r.upgrade().is_some());
+        rows.push(expander.downgrade());
         expander
+    }
+
+    /// The entries whose session is connected now.
+    fn connected_nodes(running: &[crate::app::SessionInfo]) -> HashSet<NodeId> {
+        running.iter().filter(|r| r.connected).filter_map(|r| r.node).collect()
+    }
+
+    /// Show or hide the green dots of the rows there are, as `connected` says. A row
+    /// waiting to be bound again keeps its last entry's name; binding sets its dot anew.
+    fn redraw_dots(&self) {
+        let connected = self.connected.borrow();
+        for exp in self.rows.borrow().iter().filter_map(|r| r.upgrade()) {
+            let (Some(id), Some(dot)) = (NodeId::parse(&exp.widget_name()), exp.child().and_then(|b| b.last_child())) else { continue };
+            dot.set_visible(connected.contains(&id));
+        }
     }
 
     fn bind_row(&self, item: &gtk::ListItem) {
@@ -577,12 +605,14 @@ impl Manager {
             t.set_text(&detail);
         }
         drop(store);
-        state.set_visible(l.sessions().iter().any(|r| r.node == Some(id) && r.connected));
+        state.set_visible(self.connected.borrow().contains(&id));
     }
 
     /// Rebuild the tree from the directory (keeping what was expanded and selected).
     pub fn reload(self: &Rc<Self>) {
         let Some(l) = self.launcher() else { return };
+        // The rows bound below show the sessions as they are now.
+        *self.connected.borrow_mut() = Self::connected_nodes(&l.sessions());
         let selected = self.selected();
         // Remember what is expanded now.
         if let Some(tree) = self.selection.model().and_downcast::<gtk::TreeListModel>() {
@@ -756,7 +786,9 @@ impl Manager {
                 buttons.append(&connect);
             }
             Kind::Group => {
-                let conns = s.dir.nodes().filter(|x| x.kind == Kind::Connection && s.dir.chain(x.id).iter().skip(1).any(|a| a.id == id)).count();
+                // The connections below it, found in one pass over the tree.
+                let under = s.dir.under(id);
+                let conns = s.dir.nodes().filter(|x| x.kind == Kind::Connection && x.id != id && under.contains(&x.id)).count();
                 row("Connections", &conns.to_string(), None);
                 row("Settings", &format!("{} set here, for everything in it", n.settings.len()), None);
             }
@@ -807,8 +839,10 @@ impl Manager {
             self.sessions.append(&row);
         }
         drop(store);
-        // The tree's connected marks.
-        self.reload();
+        // The tree's connected marks: only the dots change, so the tree keeps its
+        // scroll position, keyboard focus and details pane.
+        *self.connected.borrow_mut() = Self::connected_nodes(&running);
+        self.redraw_dots();
     }
 
     fn context_menu(self: &Rc<Self>, at: &gtk::TreeExpander, x: f64, y: f64) {
@@ -944,7 +978,8 @@ impl Manager {
             let store = l.store();
             let Some(s) = store.as_ref() else { return };
             let Some(n) = s.dir.get(id) else { return };
-            (n.name.clone(), s.dir.nodes().filter(|x| x.id != id && s.dir.chain(x.id).iter().any(|a| a.id == id)).count())
+            let under = s.dir.under(id);
+            (n.name.clone(), s.dir.nodes().filter(|x| x.id != id && under.contains(&x.id)).count())
         };
         let body = if inside > 0 { format!("“{name}” and the {inside} entries in it will be deleted, with their saved passwords. The directory's backups keep the last five versions.") } else { format!("“{name}” will be deleted, with its saved password. The directory's backups keep the last five versions.") };
         let d = adw::AlertDialog::new(Some("Delete?"), Some(&body));

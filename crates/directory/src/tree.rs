@@ -158,11 +158,32 @@ impl Node {
 }
 
 /// The whole tree. The root is a group whose settings are the directory's defaults.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Directory {
     pub version: u32,
     pub root: NodeId,
     nodes: Vec<Node>,
+    /// Where each id's node is in `nodes` (the first one with that id), so `get` needn't
+    /// scan the whole tree. Only a guide: `get` checks the node it points at and scans
+    /// when it is wrong or missing, so a stale entry (an id changed through `get_mut`,
+    /// say) costs time, never a wrong answer while each id is there once, as `validate`
+    /// requires. Not part of the file, and not compared.
+    #[serde(skip)]
+    at: HashMap<NodeId, usize>,
+}
+
+impl PartialEq for Directory {
+    fn eq(&self, other: &Self) -> bool {
+        self.version == other.version && self.root == other.root && self.nodes == other.nodes
+    }
+}
+
+impl Eq for Directory {}
+
+impl fmt::Debug for Directory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Directory").field("version", &self.version).field("root", &self.root).field("nodes", &self.nodes).finish()
+    }
 }
 
 impl Default for Directory {
@@ -171,10 +192,44 @@ impl Default for Directory {
     }
 }
 
+/// Each node's children, in order, gathered in one pass: [`Directory::children`] scans
+/// the whole tree on every call, which a walk over a subtree would do once per node.
+pub(crate) type ChildLists<'a> = HashMap<NodeId, Vec<&'a Node>>;
+
+/// Siblings' order: by position, then by name (a stable sort keeps the rest as stored).
+fn sibling_order(a: &&Node, b: &&Node) -> std::cmp::Ordering {
+    a.order.cmp(&b.order).then_with(|| a.name.cmp(&b.name))
+}
+
 impl Directory {
     pub fn new() -> Directory {
         let root = Node::new(None, Kind::Group, "");
-        Directory { version: VERSION, root: root.id, nodes: vec![root] }
+        let mut d = Directory { version: VERSION, root: root.id, nodes: Vec::new(), at: HashMap::new() };
+        d.push(root);
+        d
+    }
+
+    /// Add `n` at the end of `nodes`, and to the index.
+    fn push(&mut self, n: Node) {
+        self.at.entry(n.id).or_insert(self.nodes.len());
+        self.nodes.push(n);
+    }
+
+    /// The index again from `nodes` (after nodes were removed, or the file was read).
+    fn reindex(&mut self) {
+        self.at.clear();
+        self.at.reserve(self.nodes.len());
+        for (i, n) in self.nodes.iter().enumerate() {
+            self.at.entry(n.id).or_insert(i);
+        }
+    }
+
+    /// Where `id`'s node is in `nodes`: the index's answer if it holds, else a scan.
+    fn position(&self, id: NodeId) -> Option<usize> {
+        match self.at.get(&id) {
+            Some(&i) if self.nodes.get(i).is_some_and(|n| n.id == id) => Some(i),
+            _ => self.nodes.iter().position(|n| n.id == id),
+        }
     }
 
     pub fn nodes(&self) -> impl Iterator<Item = &Node> {
@@ -182,18 +237,71 @@ impl Directory {
     }
 
     pub fn get(&self, id: NodeId) -> Option<&Node> {
-        self.nodes.iter().find(|n| n.id == id)
+        self.position(id).map(|i| &self.nodes[i])
     }
 
     pub fn get_mut(&mut self, id: NodeId) -> Option<&mut Node> {
-        self.nodes.iter_mut().find(|n| n.id == id)
+        self.position(id).map(|i| &mut self.nodes[i])
     }
 
     /// The children of `id`, in order.
     pub fn children(&self, id: NodeId) -> Vec<&Node> {
         let mut c: Vec<&Node> = self.nodes.iter().filter(|n| n.parent == Some(id)).collect();
-        c.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.name.cmp(&b.name)));
+        c.sort_by(sibling_order);
         c
+    }
+
+    /// Every node's children, in the order [`children`](Self::children) gives them.
+    pub(crate) fn child_lists(&self) -> ChildLists<'_> {
+        let mut kids: ChildLists<'_> = HashMap::new();
+        for n in &self.nodes {
+            if let Some(p) = n.parent {
+                kids.entry(p).or_default().push(n);
+            }
+        }
+        for c in kids.values_mut() {
+            c.sort_by(sibling_order);
+        }
+        kids
+    }
+
+    /// The ids whose [`chain`](Self::chain) holds `id`: `id` itself (if it is there) and
+    /// everything under it. One pass over the tree however deep it is, where asking
+    /// `chain` for each node would take time growing with the square of the depth.
+    pub fn under(&self, id: NodeId) -> HashSet<NodeId> {
+        // Per id: `Some(answer)` once known, `None` while on the path being walked.
+        let mut state: HashMap<NodeId, Option<bool>> = HashMap::with_capacity(self.nodes.len());
+        let mut path = Vec::new();
+        for n in &self.nodes {
+            let mut at = n.id;
+            let found = loop {
+                let Some(node) = self.get(at) else { break false };
+                if at == id {
+                    break true;
+                }
+                match state.get(&at) {
+                    Some(Some(known)) => break *known,
+                    // Back on this walk's own path: a loop of groups, without `id` in it
+                    // (the walk would have stopped there), as `chain` walks it too.
+                    Some(None) => break false,
+                    None => {}
+                }
+                state.insert(at, None);
+                path.push(at);
+                match node.parent {
+                    Some(p) => at = p,
+                    None => break false,
+                }
+            };
+            for p in path.drain(..) {
+                state.insert(p, Some(found));
+            }
+        }
+        let mut out: HashSet<NodeId> = state.into_iter().filter_map(|(k, v)| (v == Some(true)).then_some(k)).collect();
+        if self.get(id).is_some() {
+            out.insert(id);
+        }
+        out
     }
 
     /// `id` and its ancestors, nearest first, ending with the root.
@@ -242,7 +350,7 @@ impl Directory {
         let mut n = Node::new(Some(parent), kind, name);
         n.order = self.children(parent).last().map_or(0, |l| l.order + 1);
         let id = n.id;
-        self.nodes.push(n);
+        self.push(n);
         Ok(id)
     }
 
@@ -284,45 +392,46 @@ impl Directory {
         if id == self.root {
             return Err(Error::Invalid("the root can't be removed".into()));
         }
-        let gone: HashSet<NodeId> = self.nodes.iter().filter(|n| self.chain(n.id).iter().any(|a| a.id == id)).map(|n| n.id).collect();
+        let gone = self.under(id);
         self.nodes.retain(|n| !gone.contains(&n.id));
+        self.reindex();
         Ok(())
     }
 
     /// A copy of `id` and its subtree with fresh ids, placed after it.
     pub fn duplicate(&mut self, id: NodeId) -> Result<NodeId, Error> {
         let parent = self.get(id).and_then(|n| n.parent).ok_or_else(|| Error::Invalid("the root can't be copied".into()))?;
-        let copy = self.copy_subtree(self.clone(), id, parent)?;
+        // Only the subtree is copied, not the whole directory.
+        let copies = copies(self, &self.child_lists(), id, parent)?;
+        let copy = self.place_copies(copies, parent);
         let index = self.children(parent).iter().position(|n| n.id == id).map_or(usize::MAX, |i| i + 1);
         self.move_to(copy, parent, index)?;
         Ok(copy)
     }
 
-
     /// Copy `from`'s node `id` and everything under it into `parent` here, with fresh ids.
-    pub fn copy_subtree(&mut self, from: Directory, id: NodeId, parent: NodeId) -> Result<NodeId, Error> {
-        let mut map: HashMap<NodeId, NodeId> = HashMap::new();
-        let mut queue = vec![(id, parent)];
-        let mut top = None;
-        while let Some((old, new_parent)) = queue.pop() {
-            let src = from.get(old).ok_or_else(|| Error::Invalid("no such entry".into()))?;
-            let mut n = src.clone();
-            n.id = NodeId::new();
-            n.parent = Some(new_parent);
-            if n.name.is_empty() {
-                n.name = "Imported".into();
-            }
-            map.insert(old, n.id);
-            top.get_or_insert(n.id);
-            for c in from.children(old) {
-                queue.push((c.id, n.id));
-            }
-            self.nodes.push(n);
+    pub fn copy_subtree(&mut self, from: &Directory, id: NodeId, parent: NodeId) -> Result<NodeId, Error> {
+        self.copy_from(from, &from.child_lists(), id, parent)
+    }
+
+    /// As [`copy_subtree`](Self::copy_subtree), with `from`'s children already gathered
+    /// (for many copies from one directory).
+    pub(crate) fn copy_from(&mut self, from: &Directory, kids: &ChildLists<'_>, id: NodeId, parent: NodeId) -> Result<NodeId, Error> {
+        let copies = copies(from, kids, id, parent)?;
+        Ok(self.place_copies(copies, parent))
+    }
+
+    /// Add the nodes [`copies`] made, the first (the copied node) after `parent`'s
+    /// children.
+    fn place_copies(&mut self, copies: Vec<Node>, parent: NodeId) -> NodeId {
+        let top = copies.first().expect("at least the node itself").id;
+        for n in copies {
+            self.push(n);
         }
-        let top = top.expect("at least the node itself");
-        let order = self.children(parent).iter().filter(|n| n.id != top).map(|n| n.order + 1).max().unwrap_or(0);
+        // The largest order among its siblings: the same as from `children`, without sorting.
+        let order = self.nodes.iter().filter(|n| n.parent == Some(parent) && n.id != top).map(|n| n.order + 1).max().unwrap_or(0);
         self.get_mut(top).expect("just added").order = order;
-        Ok(top)
+        top
     }
 
     /// Check what a file held: one root group, known parents, no cycles, no duplicate
@@ -339,6 +448,9 @@ impl Directory {
             Some(r) if r.parent.is_none() && r.kind == Kind::Group => {}
             _ => return bad("no root group".into()),
         }
+        // Which nodes reach the root, worked out once: asking `chain` for every node
+        // would take time growing with the cube of a crafted file's depth.
+        let reach_root = self.under(self.root);
         for n in &self.nodes {
             if n.id != self.root && n.parent.is_none() {
                 return bad(format!("{:?} has no group", n.name));
@@ -353,7 +465,8 @@ impl Directory {
             if n.id != self.root && check_name(&n.name).is_err() {
                 return bad(format!("{:?} isn't a usable name", n.name));
             }
-            if self.chain(n.id).last().map(|r| r.id) != Some(self.root) {
+            // The root has no parent, so a chain that holds it ends there.
+            if !reach_root.contains(&n.id) {
                 return bad(format!("{:?} is in a loop of groups", n.name));
             }
         }
@@ -378,6 +491,7 @@ impl Directory {
         }
         let mut d: Directory = serde_json::from_slice(bytes).map_err(unreadable)?;
         d.version = VERSION;
+        d.reindex();
         d.validate()?;
         Ok(d)
     }
@@ -402,6 +516,27 @@ impl Directory {
         serde_json::to_writer(&mut *out, self).expect("a directory always serializes");
         out
     }
+}
+
+/// Copies of `from`'s node `id` and everything under it, with fresh ids, the first one
+/// (the copy of `id`) in `parent`, the rest under it. Nothing is added anywhere yet.
+fn copies(from: &Directory, kids: &ChildLists<'_>, id: NodeId, parent: NodeId) -> Result<Vec<Node>, Error> {
+    let mut out = Vec::new();
+    let mut queue = vec![(id, parent)];
+    while let Some((old, new_parent)) = queue.pop() {
+        let src = from.get(old).ok_or_else(|| Error::Invalid("no such entry".into()))?;
+        let mut n = src.clone();
+        n.id = NodeId::new();
+        n.parent = Some(new_parent);
+        if n.name.is_empty() {
+            n.name = "Imported".into();
+        }
+        for c in kids.get(&old).into_iter().flatten() {
+            queue.push((c.id, n.id));
+        }
+        out.push(n);
+    }
+    Ok(out)
 }
 
 fn check_name(name: &str) -> Result<(), Error> {
@@ -543,6 +678,277 @@ mod tests {
         assert!(matches!(Directory::from_json(b"{"), Err(Error::Damaged(_))));
         assert!(matches!(Directory::from_json(b"{}"), Err(Error::Damaged(_))));
         assert!(matches!(Directory::from_json(br#"{"version":7}"#), Err(Error::UnsupportedVersion(7))));
+    }
+
+    /// A small random source for the tests below (xorshift): no dependency, the same
+    /// trees on every run.
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n as u64) as usize
+        }
+    }
+
+    /// `chain` as it was before the index: each parent found by a scan of the nodes.
+    fn chain_by_scan(d: &Directory, id: NodeId) -> Vec<NodeId> {
+        let find = |id: NodeId| d.nodes.iter().find(|n| n.id == id);
+        let mut out = Vec::new();
+        let mut at = find(id);
+        while let Some(n) = at {
+            out.push(n.id);
+            if out.len() > d.nodes.len() {
+                break;
+            }
+            at = n.parent.and_then(find);
+        }
+        out
+    }
+
+    /// `validate` as it was before: every node's chain walked from scratch.
+    fn validate_by_chains(d: &Directory) -> Result<(), String> {
+        let mut seen = HashSet::new();
+        for n in &d.nodes {
+            if !seen.insert(n.id) {
+                return Err(format!("entry {} appears twice", n.id));
+            }
+        }
+        let find = |id: NodeId| d.nodes.iter().find(|n| n.id == id);
+        match find(d.root) {
+            Some(r) if r.parent.is_none() && r.kind == Kind::Group => {}
+            _ => return Err("no root group".into()),
+        }
+        for n in &d.nodes {
+            if n.id != d.root && n.parent.is_none() {
+                return Err(format!("{:?} has no group", n.name));
+            }
+            if let Some(p) = n.parent {
+                match find(p) {
+                    Some(g) if g.kind == Kind::Group => {}
+                    Some(_) => return Err(format!("{:?} is inside a connection", n.name)),
+                    None => return Err(format!("{:?} is in a group that isn't there", n.name)),
+                }
+            }
+            if n.id != d.root && check_name(&n.name).is_err() {
+                return Err(format!("{:?} isn't a usable name", n.name));
+            }
+            if chain_by_scan(d, n.id).last() != Some(&d.root) {
+                return Err(format!("{:?} is in a loop of groups", n.name));
+            }
+        }
+        Ok(())
+    }
+
+    /// A tree of `n` nodes as a file may hold one: mostly sound, but with loops, missing
+    /// parents, entries inside connections, bad names and repeated ids mixed in.
+    fn crafted(rng: &mut Rng, n: usize) -> Directory {
+        let ids: Vec<NodeId> = (0..n).map(|_| NodeId::new()).collect();
+        let mut nodes = Vec::new();
+        let mut groups = Vec::new();
+        for i in 0..n {
+            let id = if i > 0 && rng.below(150) == 0 { ids[rng.below(i)] } else { ids[i] };
+            let parent = match (i, rng.below(100)) {
+                (0, 0..=3) => Some(ids[rng.below(n)]),
+                (0, _) => None,
+                (_, 0) => None,
+                (_, 1) => Some(NodeId::new()),
+                // Anywhere, loops included.
+                (_, 2..=6) => Some(ids[rng.below(n)]),
+                // A group above it, mostly: a sound tree.
+                (_, 7..=16) => Some(ids[rng.below(i)]),
+                _ => Some(ids[groups[rng.below(groups.len())]]),
+            };
+            let kind = match (i, rng.below(100)) {
+                (0, 0..=3) => Kind::Connection,
+                (0, _) => Kind::Group,
+                (_, 0..=24) => Kind::Connection,
+                _ => Kind::Group,
+            };
+            if kind == Kind::Group || groups.is_empty() {
+                groups.push(i);
+            }
+            let name = match rng.below(150) {
+                0 => String::new(),
+                1 => "a/b".into(),
+                _ => format!("n{i}"),
+            };
+            let mut node = Node::new(parent, kind, &name);
+            node.id = id;
+            nodes.push(node);
+        }
+        let mut d = Directory { version: VERSION, root: ids[0], nodes, at: HashMap::new() };
+        d.reindex();
+        d
+    }
+
+    /// `get` finds what a scan finds, and the index holds every node where it is.
+    fn assert_indexed(d: &Directory) {
+        for (i, n) in d.nodes.iter().enumerate() {
+            assert_eq!(d.at.get(&n.id), Some(&i), "the index lost {}", n.id);
+            assert!(std::ptr::eq(d.get(n.id).unwrap(), n));
+        }
+        assert_eq!(d.at.len(), d.nodes.len());
+        assert!(d.get(NodeId::new()).is_none());
+    }
+
+    /// The checks, `under` and `remove` with the index give what the chain walks gave,
+    /// on hundreds of trees, damaged ones included.
+    #[test]
+    fn the_one_pass_checks_agree_with_walking_every_chain() {
+        let mut rng = Rng(0x5eed_1234_abcd_0001);
+        let mut sound = 0;
+        for round in 0..600 {
+            let d = crafted(&mut rng, 1 + round % 40);
+            let ours = d.validate().map_err(|e| match e {
+                Error::Damaged(m) => m,
+                other => panic!("{other:?}"),
+            });
+            assert_eq!(ours, validate_by_chains(&d), "round {round}: {d:?}");
+            sound += usize::from(ours.is_ok());
+            let chains: Vec<(NodeId, Vec<NodeId>)> = d.nodes.iter().map(|n| (n.id, chain_by_scan(&d, n.id))).collect();
+            let mut targets: Vec<NodeId> = d.nodes.iter().map(|n| n.id).collect();
+            targets.push(NodeId::new());
+            for t in targets {
+                let by_chains: HashSet<NodeId> = chains.iter().filter(|(_, c)| c.contains(&t)).map(|(x, _)| *x).collect();
+                assert_eq!(d.under(t), by_chains, "round {round}");
+                if t != d.root {
+                    let mut removed = d.clone();
+                    removed.remove(t).unwrap();
+                    let left: Vec<NodeId> = d.nodes.iter().map(|n| n.id).filter(|x| !by_chains.contains(x)).collect();
+                    assert_eq!(removed.nodes.iter().map(|n| n.id).collect::<Vec<_>>(), left);
+                    assert!(removed.nodes.iter().all(|n| removed.get(n.id).is_some_and(|g| g.id == n.id)));
+                }
+            }
+        }
+        assert!(sound > 50, "only {sound} sound trees: the generator should make more");
+    }
+
+    /// A crafted file holding a chain of 20,000 groups: once about N³/2 steps to check
+    /// (it never finished), now read, walked, copied and removed at once, with the same
+    /// answers.
+    #[test]
+    fn a_very_deep_chain_of_groups_is_read_in_one_pass() {
+        const N: usize = 20_000;
+        let ids: Vec<NodeId> = (0..=N).map(|_| NodeId::new()).collect();
+        let file = |looped: bool| {
+            let mut json = format!(r#"{{"version":1,"root":"{}","nodes":[{{"id":"{}","parent":null,"kind":"group","name":""}}"#, ids[0], ids[0]);
+            for i in 1..=N {
+                // Looped: the middle group's parent is the deepest one.
+                let parent = if looped && i == N / 2 { ids[N] } else { ids[i - 1] };
+                json += &format!(r#",{{"id":"{}","parent":"{parent}","kind":"group","name":"g{i}"}}"#, ids[i]);
+            }
+            json + "]}"
+        };
+        let d = Directory::from_json(file(false).as_bytes()).unwrap();
+        assert_indexed(&d);
+        assert_eq!(d.chain(ids[N]).len(), N + 1);
+        assert!(d.path(ids[N]).ends_with("/g19999/g20000"));
+        assert_eq!(d.under(ids[1]).len(), N);
+        assert_eq!(d.under(ids[N - 9]).len(), 10);
+        match Directory::from_json(file(true).as_bytes()) {
+            Err(Error::Damaged(m)) => assert_eq!(m, format!("{:?} is in a loop of groups", format!("g{}", N / 2))),
+            other => panic!("{other:?}"),
+        }
+        // A deep copy and a removal.
+        let mut e = d.clone();
+        let copy = e.duplicate(ids[N - 99]).unwrap();
+        assert_eq!(e.under(copy).len(), 100);
+        assert_eq!(e.path(copy), e.path(ids[N - 99]));
+        e.validate().unwrap();
+        assert_indexed(&e);
+        e.remove(ids[1]).unwrap();
+        assert_eq!(e.nodes().count(), 1);
+        assert_indexed(&e);
+    }
+
+    /// `copy_subtree` as it was: a whole copy of the source passed in, and a scan of it
+    /// for each node's children.
+    fn copy_by_clone(to: &mut Directory, from: Directory, id: NodeId, parent: NodeId) -> NodeId {
+        let mut queue = vec![(id, parent)];
+        let mut top = None;
+        while let Some((old, new_parent)) = queue.pop() {
+            let mut n = from.get(old).unwrap().clone();
+            n.id = NodeId::new();
+            n.parent = Some(new_parent);
+            if n.name.is_empty() {
+                n.name = "Imported".into();
+            }
+            top.get_or_insert(n.id);
+            for c in from.children(old) {
+                queue.push((c.id, n.id));
+            }
+            to.push(n);
+        }
+        let top = top.unwrap();
+        let order = to.children(parent).iter().filter(|n| n.id != top).map(|n| n.order + 1).max().unwrap_or(0);
+        to.get_mut(top).unwrap().order = order;
+        top
+    }
+
+    /// A directory with its ids replaced by positions: two copies made with different
+    /// fresh ids compare equal when they hold the same nodes in the same places.
+    type Shape = Vec<(Option<usize>, Kind, String, u32, BTreeMap<String, Value>)>;
+
+    fn shape(d: &Directory) -> Shape {
+        let pos = |id: Option<NodeId>| id.and_then(|id| d.nodes.iter().position(|n| n.id == id));
+        d.nodes.iter().map(|n| (pos(n.parent), n.kind, n.name.clone(), n.order, n.settings.clone())).collect()
+    }
+
+    /// A sound random tree, with siblings sharing positions and names (the order then
+    /// falls back on how the nodes are stored, which a copy must keep).
+    fn sound(rng: &mut Rng, n: usize) -> Directory {
+        let mut d = Directory::new();
+        let mut groups = vec![d.root];
+        for i in 0..n {
+            let parent = groups[rng.below(groups.len())];
+            let kind = if rng.below(3) == 0 { Kind::Group } else { Kind::Connection };
+            let id = d.add(parent, kind, &format!("e{}", rng.below(4))).unwrap();
+            let node = d.get_mut(id).unwrap();
+            node.order = rng.below(3) as u32;
+            node.settings.insert("full address".into(), Value::Str(format!("pc{i}")));
+            if kind == Kind::Group {
+                groups.push(id);
+            }
+        }
+        d.validate().unwrap();
+        d
+    }
+
+    #[test]
+    fn copies_and_duplicates_come_out_as_before() {
+        let mut rng = Rng(0x0dd_ba11_c0ff_ee42);
+        for round in 0..200 {
+            let src = sound(&mut rng, 1 + round % 30);
+            let mut dst = sound(&mut rng, round % 7);
+            let ids: Vec<NodeId> = src.nodes().map(|n| n.id).filter(|id| *id != src.root).collect();
+            let Some(&id) = ids.get(rng.below(ids.len().max(1))) else { continue };
+            // Into another directory.
+            let mut before = dst.clone();
+            let parent = dst.root;
+            copy_by_clone(&mut before, src.clone(), id, parent);
+            dst.copy_subtree(&src, id, parent).unwrap();
+            assert_eq!(shape(&dst), shape(&before), "round {round}");
+            assert_indexed(&dst);
+            // Within one.
+            let mut before = src.clone();
+            let parent = src.get(id).unwrap().parent.unwrap();
+            let copy = copy_by_clone(&mut before, src.clone(), id, parent);
+            let index = before.children(parent).iter().position(|n| n.id == id).map_or(usize::MAX, |i| i + 1);
+            before.move_to(copy, parent, index).unwrap();
+            let mut after = src.clone();
+            after.duplicate(id).unwrap();
+            assert_eq!(shape(&after), shape(&before), "round {round}");
+            after.validate().unwrap();
+            assert_indexed(&after);
+        }
+        // A copy of an entry that isn't there changes nothing.
+        let mut d = Directory::new();
+        let root = d.root;
+        assert!(d.copy_subtree(&Directory::new(), NodeId::new(), root).is_err());
+        assert_eq!(d.nodes().count(), 1);
     }
 
     /// A version 1 file written with only the required fields (as an early or hand-made
