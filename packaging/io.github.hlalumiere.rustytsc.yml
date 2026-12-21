@@ -30,13 +30,18 @@ finish-args:
   - --filesystem=xdg-run/pipewire-0
   - --socket=pcsc
   - --socket=cups
-  # Drives you share with the remote computer.
+  # Drives you share with the remote computer. A trade-off, kept on purpose: the whole
+  # home folder is readable and writable, so the sandbox doesn't keep a compromised
+  # session out of it. To narrow it, for example to Downloads only:
+  #   flatpak override --user --nofilesystem=home --filesystem=xdg-download io.github.hlalumiere.rustytsc
+  # Drives outside what is left then can't be shared.
   - --filesystem=home
   - --filesystem=/media
   - --filesystem=/run/media
   - --filesystem=/mnt
   # Saved credentials and the directory's key (the Secret Service), and the
-  # notification area's icon.
+  # notification area's icon. A known exposure: the Secret Service has no per-app
+  # limit, so this reaches every item in the unlocked keyring, not only the app's own.
   - --talk-name=org.freedesktop.secrets
   - --talk-name=org.kde.StatusNotifierWatcher
   # Notices: a paste of files copied on the remote shows how its copy is going.

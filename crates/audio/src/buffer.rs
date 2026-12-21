@@ -58,6 +58,11 @@ pub const TRIM_MATCH: f32 = 0.9;
 const QUIET_RMS: f32 = 64.0;
 /// The most [`Buffer::set_align_ms`] holds, in milliseconds.
 pub const MAX_ALIGN_MS: u32 = 1000;
+/// How much sound the player's queue to the thread that plays holds, in milliseconds:
+/// that thread takes what is queued every few milliseconds, so this rides out a long
+/// stall of it without holding seconds of sound at every format (at 384 kHz and eight
+/// channels each second is 6 MB).
+pub(crate) const QUEUE_MS: u32 = 1000;
 /// How fast a steady feed lowers the target, at least, in milliseconds a second (it
 /// comes a quarter of the way down each second where that is more).
 pub const SHRINK_MS_PER_S: u32 = 10;
@@ -169,7 +174,7 @@ impl Buffer {
         // Pushes come on the thread that plays (the player queues its blocks for it), so
         // the room is made here: the most held, the frames around the read position, and
         // a block as long as the player's queue on top before it is cut.
-        b.q.reserve((2 * b.most_frames() + 3) * b.ch());
+        b.q.reserve((b.most_frames() + b.queue_frames() + 3) * b.ch());
         b
     }
 
@@ -225,6 +230,11 @@ impl Buffer {
     /// The most [`Self::max_frames`] can be, whatever lining up asks.
     pub fn most_frames(&self) -> usize {
         3 * self.ceiling().max(self.frames_for_ms(MAX_ALIGN_MS)) + self.frames_for_ms(200)
+    }
+
+    /// Frames the player's queue holds ([`QUEUE_MS`]): the longest block it passes on.
+    pub(crate) fn queue_frames(&self) -> usize {
+        self.frames_for_ms(QUEUE_MS).max(1)
     }
 
     /// Frames waiting to be played.
