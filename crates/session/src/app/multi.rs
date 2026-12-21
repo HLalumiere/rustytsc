@@ -308,6 +308,9 @@ impl App {
         };
         let Some(win) = self.extras.get_mut(i) else { return };
         win.fullscreen = c.is_fullscreen();
+        // A monitor's window is full screen: a scale change keeps its size (#22's fix
+        // dropped the size of floating windows only, and this was never marked).
+        win.floating = super::floating(c);
         win.suggested = match c.new_size {
             (Some(w), Some(h)) => Some((w.get(), h.get())),
             _ => None,
