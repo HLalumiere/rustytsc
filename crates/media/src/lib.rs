@@ -6,7 +6,8 @@
 //! interleaved chroma split, so every backend hands out the same three planes.
 //! `--decoder=software|cuda|vaapi` ([`prefer`]) picks one (default: the first that works). A
 //! decoder whose hardware fails mid-stream switches to software for good, and replays the
-//! stream since its last keyframe so the software decoder has its reference pictures.
+//! stream since its last keyframe so the software decoder has its reference pictures; when
+//! it can't (too long since the keyframe), it asks its caller to request a fresh picture.
 
 #![allow(non_camel_case_types, non_snake_case, non_upper_case_globals, dead_code)]
 
@@ -142,6 +143,9 @@ pub struct H264Decoder {
     /// What a hardware decoder has decoded since the stream's last keyframe, to replay into
     /// the software decoder that replaces it if the hardware fails.
     history: History,
+    /// A fall back to software couldn't rebuild the stream's reference pictures (see
+    /// [`take_keyframe_request`](Self::take_keyframe_request)).
+    keyframe_wanted: bool,
     ctx: *mut sys::AVCodecContext,
     /// The hardware device, when one is used (shared: [`DEVICES`]).
     device: *mut sys::AVBufferRef,
@@ -246,6 +250,7 @@ impl H264Decoder {
             let mut d = Self {
                 max_pixels,
                 history: History::new(backend != Backend::Software),
+                keyframe_wanted: false,
                 ctx,
                 device: std::ptr::null_mut(),
                 frame: sys::av_frame_alloc(),
@@ -302,12 +307,13 @@ impl H264Decoder {
         let got = match self.receive(data) {
             Err(e) if self.backend != Backend::Software => {
                 eprintln!("H.264 on the {} failed ({e}); decoding in software", self.backend.name());
-                self.fall_back()?;
-                self.receive(data)?
+                self.fall_back(REPLAY_BUDGET)?;
+                self.receive(data).inspect_err(|_| self.keyframe_wanted = true)?
             }
             r => r?,
         };
-        self.history.record(data);
+        let (w, h) = unsafe { ((*self.ctx).coded_width, (*self.ctx).coded_height) };
+        self.history.record(data, u64::try_from(w).unwrap_or(0) * u64::try_from(h).unwrap_or(0));
         if !got {
             return Ok(None);
         }
@@ -322,20 +328,41 @@ impl H264Decoder {
         unsafe { self.picture(rows).map(Some) }
     }
 
+    /// True once after this decoder fell back to software without the stream's reference
+    /// pictures (the stream since its keyframe wasn't kept, or its replay failed or ran
+    /// past [`REPLAY_BUDGET`]). Its pictures stay wrong until the next keyframe, which a
+    /// server sends mainly when a stream starts, so the caller should ask the server to
+    /// draw the picture afresh.
+    pub fn take_keyframe_request(&mut self) -> bool {
+        std::mem::take(&mut self.keyframe_wanted)
+    }
+
     /// Replace this decoder with a software one, given what the stream has sent since its
-    /// last keyframe (its parameter sets and reference pictures). Without them the software
-    /// decoder could show nothing until the server's next keyframe, which may never come.
-    fn fall_back(&mut self) -> Result<(), String> {
+    /// last keyframe (its parameter sets and reference pictures), replayed within `budget`.
+    /// Without them the software decoder could show nothing until the server's next
+    /// keyframe, which may never come: then a keyframe is wanted.
+    fn fall_back(&mut self, budget: std::time::Duration) -> Result<(), String> {
         let history = std::mem::replace(&mut self.history, History::new(false));
         *self = Self::open_limited(Backend::Software, self.max_pixels)?;
         if !history.complete() {
-            eprintln!("H.264: the stream since its last keyframe wasn't kept; the picture waits for the next keyframe");
+            eprintln!("H.264: the stream since its last keyframe wasn't kept; asking for a fresh picture");
+            self.keyframe_wanted = true;
             return Ok(());
         }
-        for unit in history.units() {
+        let started = std::time::Instant::now();
+        for (i, unit) in history.units().enumerate() {
+            // Within the budget, checked between units (one takes milliseconds): the
+            // replay holds the graphics channel's thread. The keyframe goes in whatever
+            // the budget, so a refresh that isn't a keyframe has a picture to start from.
+            if i > 0 && started.elapsed() > budget {
+                eprintln!("H.264: replaying the stream in software took too long; asking for a fresh picture");
+                self.keyframe_wanted = true;
+                break;
+            }
             // Pictures that come out are dropped: they were shown when hardware decoded them.
             if let Err(e) = self.receive(unit) {
-                eprintln!("H.264: replaying the stream in software failed ({e}); the picture waits for the next keyframe");
+                eprintln!("H.264: replaying the stream in software failed ({e}); asking for a fresh picture");
+                self.keyframe_wanted = true;
                 break;
             }
         }
@@ -438,14 +465,21 @@ fn chroma_rows(rows: Range<u32>, ch: usize) -> Range<usize> {
     top.saturating_sub(1).min(ch)..bottom.saturating_add(1).min(ch)
 }
 
-/// Bytes of access units all decoders together keep for replay ([`History`]); past it, a
-/// decoder stops keeping its stream until the next keyframe.
+/// Bytes all decoders' histories together may hold allocated for replay ([`History`]);
+/// past it, a decoder stops keeping its stream until the next keyframe.
 const HISTORY_TOTAL: usize = 64 << 20;
-/// Most bytes and access units one decoder keeps: replaying them takes the channel's thread
-/// a while (a few seconds at most), once, when hardware decoding fails.
+/// Most bytes, access units and pixels one decoder keeps. The replay runs once, when
+/// hardware decoding fails, on the graphics channel's thread, single-threaded: its time
+/// goes with the pixels decoded, so they are capped (about 250 pictures at 4K, 1000 at
+/// 1080p: under a second when they are mostly unchanged), and [`REPLAY_BUDGET`] stops a
+/// replay of busy pictures. Past either, the server is asked for a fresh picture instead
+/// ([`H264Decoder::take_keyframe_request`]).
 const HISTORY_BYTES: usize = 32 << 20;
 const HISTORY_UNITS: usize = 1800;
-/// Bytes kept by all decoders' histories (for [`HISTORY_TOTAL`]).
+const HISTORY_PIXELS: u64 = 2 << 30;
+/// Longest a replay may hold the graphics channel's thread (and the pipeline's lock).
+const REPLAY_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+/// Bytes allocated by all decoders' histories (for [`HISTORY_TOTAL`]).
 static HISTORY_KEPT: AtomicUsize = AtomicUsize::new(0);
 
 /// The access units a hardware decoder has decoded since the stream's last keyframe (IDR),
@@ -458,15 +492,21 @@ struct History {
     bytes: Vec<u8>,
     /// Where each unit ends in `bytes`.
     ends: Vec<usize>,
+    /// The units' pictures' pixels (for [`HISTORY_PIXELS`]).
+    pixels: u64,
+    /// What this history added to [`HISTORY_KEPT`]: `bytes`' capacity, not its length,
+    /// since a growing buffer holds up to twice what it uses.
+    counted: usize,
 }
 
 impl History {
     fn new(on: bool) -> Self {
-        Self { on, complete: false, bytes: Vec::new(), ends: Vec::new() }
+        Self { on, complete: false, bytes: Vec::new(), ends: Vec::new(), pixels: 0, counted: 0 }
     }
 
-    /// Keep access unit `unit`, just decoded. A keyframe starts the history over.
-    fn record(&mut self, unit: &[u8]) {
+    /// Keep access unit `unit`, just decoded into a picture of `pixels`. A keyframe starts
+    /// the history over.
+    fn record(&mut self, unit: &[u8], pixels: u64) {
         if !self.on {
             return;
         }
@@ -477,25 +517,47 @@ impl History {
         if !self.complete {
             return;
         }
-        let n = unit.len();
-        let room = self.bytes.len() + n <= HISTORY_BYTES && self.ends.len() < HISTORY_UNITS;
-        if !room || HISTORY_KEPT.fetch_add(n, Ordering::Relaxed) + n > HISTORY_TOTAL {
-            if room {
-                // Counted, but past the total: give it back.
-                HISTORY_KEPT.fetch_sub(n, Ordering::Relaxed);
-            }
+        let len = self.bytes.len() + unit.len();
+        let pixels = self.pixels.saturating_add(pixels);
+        if len > HISTORY_BYTES || self.ends.len() >= HISTORY_UNITS || pixels > HISTORY_PIXELS || !self.reserve(len) {
             self.clear();
             return;
         }
         self.bytes.extend_from_slice(unit);
         self.ends.push(self.bytes.len());
+        self.pixels = pixels;
+    }
+
+    /// Room for `len` bytes in all, within [`HISTORY_TOTAL`]. The buffer grows by doubling,
+    /// as a Vec does (so a long history isn't copied at every unit), but never past
+    /// [`HISTORY_BYTES`], and what it allocates is what is counted.
+    fn reserve(&mut self, len: usize) -> bool {
+        let cap = self.bytes.capacity();
+        if len <= cap {
+            return true;
+        }
+        let want = len.max(cap.saturating_mul(2)).min(HISTORY_BYTES);
+        let more = want - cap;
+        if HISTORY_KEPT.fetch_add(more, Ordering::Relaxed) + more > HISTORY_TOTAL {
+            HISTORY_KEPT.fetch_sub(more, Ordering::Relaxed);
+            return false;
+        }
+        self.counted += more;
+        self.bytes.reserve_exact(want - self.bytes.len());
+        // The allocator may give a little more than asked: count that too.
+        let extra = self.bytes.capacity() - want;
+        HISTORY_KEPT.fetch_add(extra, Ordering::Relaxed);
+        self.counted += extra;
+        true
     }
 
     /// Forget the units kept; the history is incomplete until the next keyframe.
     fn clear(&mut self) {
-        HISTORY_KEPT.fetch_sub(self.bytes.len(), Ordering::Relaxed);
+        HISTORY_KEPT.fetch_sub(self.counted, Ordering::Relaxed);
         self.bytes = Vec::new();
         self.ends = Vec::new();
+        self.pixels = 0;
+        self.counted = 0;
         self.complete = false;
     }
 
@@ -512,7 +574,7 @@ impl History {
 
 impl Drop for History {
     fn drop(&mut self) {
-        HISTORY_KEPT.fetch_sub(self.bytes.len(), Ordering::Relaxed);
+        HISTORY_KEPT.fetch_sub(self.counted, Ordering::Relaxed);
     }
 }
 
@@ -760,27 +822,69 @@ mod tests {
             d.decode(u).unwrap();
         }
         assert!(d.history.complete() && d.history.units().count() == 4);
-        d.fall_back().unwrap();
+        d.fall_back(REPLAY_BUDGET).unwrap();
+        assert!(!d.take_keyframe_request(), "the replay rebuilt the reference pictures");
         assert_eq!(luma(&d.decode(units[4]).unwrap().unwrap()), expected);
+    }
+
+    /// A fall back that can't rebuild the reference pictures asks for a keyframe, once:
+    /// when the stream since the keyframe wasn't kept, and when its replay runs out of
+    /// time (it still decodes the keyframe).
+    #[test]
+    fn falling_back_without_the_stream_wants_a_keyframe() {
+        let units = units();
+        let mut d = H264Decoder::open(Backend::Software).unwrap();
+        d.history = History::new(true);
+        d.fall_back(REPLAY_BUDGET).unwrap();
+        assert!(d.take_keyframe_request());
+        assert!(!d.take_keyframe_request(), "asked once");
+
+        let mut d = H264Decoder::open(Backend::Software).unwrap();
+        d.history = History::new(true);
+        for u in &units[..4] {
+            d.decode(u).unwrap();
+        }
+        d.fall_back(std::time::Duration::ZERO).unwrap();
+        assert!(d.take_keyframe_request());
+        assert!(matches!(d.decode(units[4]), Ok(Some(_))), "the keyframe was replayed");
     }
 
     #[test]
     fn history_starts_at_a_keyframe_and_has_limits() {
         let units = units();
         let mut h = History::new(true);
-        h.record(units[1]);
+        h.record(units[1], 1);
         assert!(!h.complete(), "no keyframe yet");
-        h.record(units[0]);
-        h.record(units[1]);
+        h.record(units[0], 1);
+        h.record(units[1], 1);
         assert_eq!(h.units().collect::<Vec<_>>(), [units[0], units[1]]);
         for _ in 0..HISTORY_UNITS {
-            h.record(units[2]);
+            h.record(units[2], 1);
         }
         assert!(!h.complete() && h.units().count() == 0, "past the limit it is dropped");
-        h.record(units[0]);
+        h.record(units[0], 1);
         assert!(h.complete() && h.units().count() == 1);
+        h.record(units[1], HISTORY_PIXELS);
+        assert!(!h.complete() && h.units().count() == 0, "past the pixels' limit it is dropped");
         let mut off = History::new(false);
-        off.record(units[0]);
+        off.record(units[0], 1);
         assert!(!off.complete());
+    }
+
+    /// What a history counts against the total is what its buffer holds allocated, which a
+    /// growing buffer makes more than the units' bytes; it gives all of it back.
+    #[test]
+    fn history_counts_its_allocation() {
+        let units = units();
+        let mut h = History::new(true);
+        h.record(units[0], 1);
+        for i in 0..200 {
+            h.record(units[1 + i % 5], 1);
+            assert_eq!(h.counted, h.bytes.capacity());
+            assert!(h.counted >= h.bytes.len() && h.counted <= HISTORY_BYTES);
+        }
+        assert!(h.complete() && h.counted > 0);
+        h.clear();
+        assert_eq!((h.counted, h.bytes.capacity()), (0, 0));
     }
 }
