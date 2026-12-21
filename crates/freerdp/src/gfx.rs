@@ -29,6 +29,12 @@ const MAX_SIDE: u32 = 8192;
 const MAX_PIXELS: u64 = 3 * 8192 * 8192;
 /// Largest total of cached pixels (each slot is a GPU texture): 256 MB.
 const MAX_CACHE_PIXELS: u64 = 64 * 1024 * 1024;
+/// Largest total of pixels in surfaces with an H.264 decoder: one 8K desktop, or eight
+/// 4K monitors. Each decoder keeps up to 17 pictures of its surface's size (16 references
+/// and the one being decoded, 1.5 bytes a pixel) plus our 4:4:4 planes (3 bytes a pixel),
+/// so this bounds what a server's streams can make us hold to about 2 GB, where the
+/// surface budget alone would allow several times that.
+const MAX_H264_PIXELS: u64 = 8192 * 8192;
 
 /// Most bytes batched before they go out, even mid-frame (as [`GfxOp::bytes`] counts
 /// them: pixels, fill rectangles and copy points, plus the ops themselves). A frame's ops
@@ -137,12 +143,53 @@ pub(crate) struct Pipeline {
     pixels: u64,
     /// Pixels in all cache slots (for [`MAX_CACHE_PIXELS`]).
     cache_pixels: u64,
+    /// Pixels in all surfaces with an H.264 decoder (for [`MAX_H264_PIXELS`]).
+    h264_pixels: u64,
+    /// A decoder was refused for [`MAX_H264_PIXELS`] (said once).
+    h264_refused: bool,
     /// A frame just ended: hand its ops on with this id, even if there are none.
     ended: Option<u32>,
     /// When the frame being batched began to arrive.
     started: Option<std::time::Instant>,
     /// The size of the graphics channel's planar decoder (see [`crate::planar`]).
     planar: crate::planar::Fit,
+}
+
+impl Pipeline {
+    /// Surface `s` is going: give back what it counted against the budgets.
+    fn release(&mut self, s: &Surface) {
+        let px = u64::from(s.width) * u64::from(s.height);
+        self.pixels -= px;
+        if s.h264.is_some() {
+            self.h264_pixels -= px;
+        }
+    }
+
+    /// Give surface `s` an H.264 decoder if it has none, within [`MAX_H264_PIXELS`]. False
+    /// if it has none after all.
+    fn decoder(&mut self, s: &mut Surface) -> bool {
+        if s.h264.is_some() {
+            return true;
+        }
+        let px = u64::from(s.width) * u64::from(s.height);
+        if self.h264_pixels + px > MAX_H264_PIXELS {
+            if !std::mem::replace(&mut self.h264_refused, true) {
+                eprintln!("H.264: surface {} ({}×{}) gets no decoder: the surfaces decoding H.264 would hold more than {MAX_H264_PIXELS} pixels", s.id, s.width, s.height);
+            }
+            return false;
+        }
+        match media::H264Decoder::new(s.width, s.height) {
+            Ok(d) => {
+                s.h264 = Some(d);
+                self.h264_pixels += px;
+                true
+            }
+            Err(e) => {
+                eprintln!("H.264: {e}");
+                false
+            }
+        }
+    }
 }
 
 /// What acknowledging frames needs, behind its own lock: the pipeline's is held while
@@ -554,7 +601,7 @@ unsafe extern "C" fn create_surface(gfx: *mut sys::RdpgfxClientContext, pdu: *co
         }
         // A surface with this id already exists: drop it first.
         if let Some(old) = surface(gfx, pdu.surfaceId) {
-            p.pixels -= u64::from(old.width) * u64::from(old.height);
+            p.release(old);
             drop_surface(gfx, pdu.surfaceId);
             p.ops.push(GfxOp::Delete { id: pdu.surfaceId });
         }
@@ -597,7 +644,7 @@ unsafe extern "C" fn delete_surface(gfx: *mut sys::RdpgfxClientContext, pdu: *co
     let id = (*pdu).surfaceId;
     with_pipeline(gfx, |p| {
         if let Some(s) = surface(gfx, id) {
-            p.pixels -= u64::from(s.width) * u64::from(s.height);
+            p.release(s);
             drop_surface(gfx, id);
             p.ops.push(GfxOp::Delete { id });
         }
@@ -884,6 +931,9 @@ unsafe extern "C" fn surface_command(gfx: *mut sys::RdpgfxClientContext, cmd: *c
                 // YUV goes to the GPU as is; a failed update is skipped (see below).
                 // FreeRDP converts AVC444 with its reverse chroma filter, AVC420 without.
                 let filter = cmd.codecId != C::RDPGFX_CODECID_AVC420;
+                if !p.decoder(s) {
+                    return OK;
+                }
                 if let Ok(rects) = avc(s, cmd).map(|r| coalesce(r, s.width, s.height)) {
                     p.ops.extend(rects.into_iter().filter_map(|r| s.upload_yuv(r, filter)));
                 }
@@ -1021,12 +1071,6 @@ unsafe fn avc(s: &mut Surface, cmd: &sys::RDPGFX_SURFACE_COMMAND) -> Result<Vec<
         }
     }
     let (w, h) = (s.width, s.height);
-    if s.h264.is_none() {
-        s.h264 = Some(media::H264Decoder::new().map_err(|e| {
-            eprintln!("H.264: {e}");
-            ERROR_INTERNAL_ERROR
-        })?);
-    }
     let (ystride, rows) = yuv_layout(w, h);
     if s.yuv.is_empty() {
         s.yuv = vec![0; ystride * rows * 3];
@@ -1040,11 +1084,18 @@ unsafe fn avc(s: &mut Surface, cmd: &sys::RDPGFX_SURFACE_COMMAND) -> Result<Vec<
         }
         let rects = rects16(rects, n, w, h);
         let Surface { h264, yuv, .. } = &mut *s;
-        let dec = h264.as_mut().expect("made above");
-        let pic = match dec.decode(std::slice::from_raw_parts(data, len as usize)) {
+        // Made by the caller, within the decoders' budget.
+        let dec = h264.as_mut().ok_or(ERROR_INTERNAL_ERROR)?;
+        // The combine reads only the rectangles' rows: a hardware picture's chroma is
+        // split only there.
+        let top = rects.iter().map(|r| r.y as u32).min().unwrap_or(0);
+        let bottom = rects.iter().map(|r| (r.y + r.height) as u32).max().unwrap_or(0);
+        let pic = match dec.decode_rows(std::slice::from_raw_parts(data, len as usize), top..bottom) {
             Ok(Some(p)) => p,
             Ok(None) => continue,
-            // Skipped like GDI skips an undecodable update; the next one recovers.
+            // Skipped like GDI skips an undecodable update. The decoder goes on with the
+            // next unit: libavcodec conceals what it lost, and a hardware decoder that
+            // failed was replaced by a software one given the stream since its keyframe.
             Err(_) => return Err(ERROR_INTERNAL_ERROR),
         };
         // FreeRDP's alignment for the combine: width to 32 (but within the decoded
@@ -1330,6 +1381,31 @@ mod tests {
         assert_eq!(px(&mut s, 7, 5), red);
         assert_eq!(px(&mut s, 8, 5), [0xFF; 4]);
         assert_eq!(px(&mut s, 2, 3), red, "the source keeps its pixels");
+    }
+
+    fn surface16(id: u16, width: u32, height: u32) -> Surface {
+        let stride = (width * 4).div_ceil(16) * 16 + 16;
+        Surface { id, width, height, mapped: (width, height), staging: Vec::new(), stride, h264: None, yuv: Vec::new(), progressive: false, alpha: false }
+    }
+
+    /// H.264 decoders count against their own budget, given back with their surface.
+    #[test]
+    fn decoders_are_bounded_by_their_surfaces_pixels() {
+        let mut p = Pipeline { pixels: 2 * 64 * 64, ..Default::default() };
+        let (mut a, mut b) = (surface16(1, 64, 64), surface16(2, 64, 64));
+        p.h264_pixels = MAX_H264_PIXELS - 64 * 64;
+        assert!(p.decoder(&mut a), "fits");
+        assert!(p.decoder(&mut a), "already has one");
+        assert_eq!(p.h264_pixels, MAX_H264_PIXELS);
+        assert!(!p.decoder(&mut b) && b.h264.is_none(), "past the budget");
+        p.release(&a);
+        assert_eq!((p.h264_pixels, p.pixels), (MAX_H264_PIXELS - 64 * 64, 64 * 64));
+        assert!(p.decoder(&mut b));
+        p.release(&b);
+        let c = surface16(3, 32, 32);
+        p.pixels += 32 * 32;
+        p.release(&c);
+        assert_eq!((p.h264_pixels, p.pixels), (MAX_H264_PIXELS - 64 * 64, 0), "a surface without a decoder gives back only its pixels");
     }
 
     #[test]
