@@ -72,10 +72,12 @@ impl Asked {
         }
         self.seen = Some(size);
         let newest = self.in_flight.last().copied();
+        // The oldest request of that size: the same size asked twice (B, A, B) lands
+        // first as the older one, with the rest still on their way.
         match self.in_flight.iter().position(|&s| s == size) {
             // The newest request landed (any older ones in it were coalesced): nothing
             // is on its way any more.
-            Some(_) if newest == Some(size) => {
+            Some(i) if i + 1 == self.in_flight.len() => {
                 self.in_flight.clear();
                 self.answered = None;
             }
@@ -226,6 +228,27 @@ mod tests {
         assert!(a.desktop((1800, 900)));
         assert!(a.desktop((1700, 900)));
         assert!(a.needs((1800, 900), (1700, 900)), "the server's own change: asked again");
+    }
+
+    /// One size asked twice with another between (a tab toggling full screen twice):
+    /// its first landing is the older request, so the rest is still on its way and
+    /// nothing is asked again as the others land in order.
+    #[test]
+    fn a_size_asked_twice_lands_as_the_older_first() {
+        let (a_size, b_size) = ((1600, 900), (2560, 1440));
+        let mut a = Asked::default();
+        a.desktop(a_size);
+        for s in [b_size, a_size, b_size] {
+            a.sent(s);
+        }
+        assert!(a.desktop(b_size));
+        assert!(!a.needs(b_size, b_size), "the newest B is still on its way");
+        assert!(a.desktop(a_size));
+        assert!(!a.needs(b_size, a_size), "the newest B is still on its way");
+        assert!(a.desktop(b_size));
+        assert!(!a.needs(b_size, b_size));
+        // Nothing is in flight any more: another size is asked.
+        assert!(a.needs(a_size, b_size));
     }
 
     /// A size already asked for isn't asked again; one the server answered with
