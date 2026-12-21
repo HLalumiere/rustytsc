@@ -398,18 +398,19 @@ fn run(settings: Settings, handler: Box<dyn Handler>, rx: Receiver<Command>, sha
     // A rejected sign-in tries again with a fresh context, the password cleared so FreeRDP
     // asks for credentials, as mstsc does (up to MAX_LOGON_ATTEMPTS in all). A fresh
     // context, because pre-connect (channels, the audio device) runs once per context.
+    // run_inner carries the typed account and a certificate accepted for this session
+    // into `next` (see carry_to_retry), as the context's own settings are freed with it.
     let mut settings = settings;
     let mut attempt = 1;
     let reason = loop {
-        let next = if attempt < MAX_LOGON_ATTEMPTS { settings.try_clone().ok() } else { None };
-        let reason = unsafe { run_inner(settings, state, &rx, &shared) };
+        let mut next = if attempt < MAX_LOGON_ATTEMPTS { settings.try_clone().ok() } else { None };
+        let reason = unsafe { run_inner(settings, state, &rx, &shared, next.as_deref_mut()) };
         let st = unsafe { &*state };
         let retry = matches!(&reason, DisconnectReason::Error(e) if e.is_auth_failure())
             && !st.disconnect_requested()
             && !st.connected_once.load(Ordering::SeqCst);
         match next {
-            Some(mut s) if retry => {
-                let _ = s.set_string(sys::FreeRDP_Settings_Keys_String::FreeRDP_Password, None);
+            Some(s) if retry => {
                 st.logon_retry.store(true, Ordering::SeqCst);
                 settings = s;
                 attempt += 1;
@@ -425,6 +426,8 @@ fn run(settings: Settings, handler: Box<dyn Handler>, rx: Receiver<Command>, sha
 
 /// Create the context (taking ownership of `settings`), run [`session_loop`], then
 /// disconnect and free everything. `shared.ctx` is set only while the context is alive.
+/// `next`, the settings for a sign-in retry if there may be one, gets what this attempt
+/// learned before the context's settings are freed (see [`carry_to_retry`]).
 ///
 /// # Safety
 /// `state` must stay valid until this returns; nothing else may free it meanwhile.
@@ -433,6 +436,7 @@ unsafe fn run_inner(
     state: *const State,
     rx: &Receiver<Command>,
     shared: &Shared,
+    next: Option<&mut SettingsRef>,
 ) -> DisconnectReason {
     let mut ep = sys::RDP_CLIENT_ENTRY_POINTS {
         Size: std::mem::size_of::<sys::RDP_CLIENT_ENTRY_POINTS>() as u32,
@@ -455,8 +459,38 @@ unsafe fn run_inner(
 
     *shared.ctx.lock().unwrap() = None;
     sys::freerdp_disconnect(instance);
+    if let Some(next) = next {
+        if let Err(e) = carry_to_retry(&SettingsRef::from_raw((*ctx).settings), next) {
+            eprintln!("logon retry: the typed account or an accepted certificate may not carry over ({e})");
+        }
+    }
     sys::freerdp_client_context_free(ctx);
     reason
+}
+
+/// Make `next` the settings for another sign-in attempt after `attempt`'s: the account
+/// typed into the credentials prompt (FreeRDP writes it into the context's settings) and
+/// a server or gateway certificate accepted for this session only (FreeRDP keeps it there
+/// too) carry over, so the retry neither asks about the certificate again nor prefills the
+/// file's account instead of the one typed. The password is cleared first, so FreeRDP asks
+/// for credentials again even if a later step fails.
+fn carry_to_retry(attempt: &SettingsRef, next: &mut SettingsRef) -> Result<(), Error> {
+    use sys::FreeRDP_Settings_Keys_String as S;
+    use sys::FreeRDP_Settings_Keys_UInt32 as U;
+    next.set_string(S::FreeRDP_Password, None)?;
+    for key in [S::FreeRDP_Username, S::FreeRDP_Domain] {
+        next.set_string(key, attempt.get_string(key).as_deref())?;
+    }
+    for (cert, len) in [
+        (S::FreeRDP_AcceptedCert, U::FreeRDP_AcceptedCertLength),
+        (S::FreeRDP_GatewayAcceptedCert, U::FreeRDP_GatewayAcceptedCertLength),
+    ] {
+        // The certificate is PEM text, so it reads back whole as a string.
+        let pem = attempt.get_string(cert).filter(|p| p.len() == attempt.get_u32(len) as usize);
+        next.set_string(cert, pem.as_deref())?;
+        next.set_u32(len, pem.as_ref().map_or(0, |p| p.len() as u32))?;
+    }
+    Ok(())
 }
 
 /// The context's last FreeRDP error plus the server's ERRINFO code.
@@ -1462,6 +1496,49 @@ mod tests {
         assert!(!stop.load(Ordering::SeqCst));
         assert!(!gateway_answer(&mut Answer(false), &stop, &msg));
         assert!(stop.load(Ordering::SeqCst), "a refusal must stop auto-reconnect");
+    }
+
+    #[test]
+    fn retry_keeps_the_typed_account_and_accepted_certificates() {
+        use sys::FreeRDP_Settings_Keys_String as S;
+        use sys::FreeRDP_Settings_Keys_UInt32 as U;
+        // Before attempt 1: the file's account and password, nothing accepted yet.
+        let mut next = settings_for("192.0.2.1", 3389);
+        next.set_string(S::FreeRDP_Username, Some("alice")).unwrap();
+        next.set_string(S::FreeRDP_Domain, Some("FILE")).unwrap();
+        next.set_string(S::FreeRDP_Password, Some("from the file")).unwrap();
+        // During attempt 1: another account typed, the certificates accepted for this session.
+        let mut attempt = next.try_clone().unwrap();
+        attempt.set_string(S::FreeRDP_Username, Some("bob")).unwrap();
+        attempt.set_string(S::FreeRDP_Domain, Some("CORP")).unwrap();
+        attempt.set_string(S::FreeRDP_Password, Some("mistyped")).unwrap();
+        let pem = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+        attempt.set_string(S::FreeRDP_AcceptedCert, Some(pem)).unwrap();
+        attempt.set_u32(U::FreeRDP_AcceptedCertLength, pem.len() as u32).unwrap();
+        attempt.set_string(S::FreeRDP_GatewayAcceptedCert, Some(pem)).unwrap();
+        attempt.set_u32(U::FreeRDP_GatewayAcceptedCertLength, pem.len() as u32).unwrap();
+
+        carry_to_retry(&attempt, &mut next).unwrap();
+        assert_eq!(next.get_string(S::FreeRDP_Username).as_deref(), Some("bob"));
+        assert_eq!(next.get_string(S::FreeRDP_Domain).as_deref(), Some("CORP"));
+        assert_eq!(next.get_string(S::FreeRDP_Password), None, "the password is asked again");
+        for (cert, len) in [
+            (S::FreeRDP_AcceptedCert, U::FreeRDP_AcceptedCertLength),
+            (S::FreeRDP_GatewayAcceptedCert, U::FreeRDP_GatewayAcceptedCertLength),
+        ] {
+            assert_eq!(next.get_string(cert).as_deref(), Some(pem));
+            assert_eq!(next.get_u32(len) as usize, pem.len());
+        }
+        // The rest stays as it was before attempt 1.
+        assert_eq!(next.server_hostname().as_deref(), Some("192.0.2.1"));
+
+        // Nothing accepted (or a length that doesn't match): nothing carried over.
+        let mut attempt = settings_for("192.0.2.1", 3389);
+        attempt.set_string(S::FreeRDP_GatewayAcceptedCert, Some(pem)).unwrap();
+        attempt.set_u32(U::FreeRDP_GatewayAcceptedCertLength, 3).unwrap();
+        carry_to_retry(&attempt, &mut next).unwrap();
+        assert_eq!((next.get_string(S::FreeRDP_AcceptedCert), next.get_u32(U::FreeRDP_AcceptedCertLength)), (None, 0));
+        assert_eq!((next.get_string(S::FreeRDP_GatewayAcceptedCert), next.get_u32(U::FreeRDP_GatewayAcceptedCertLength)), (None, 0));
     }
 
     #[test]
