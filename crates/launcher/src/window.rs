@@ -1196,7 +1196,10 @@ Only when {}", why.join(" and "));
         let path = store::default_rdp();
         let doc = match path.as_ref().filter(|p| p.exists()) {
             Some(p) => match RdpFile::read(p) {
-                Ok(file) => Doc { file, path: None, trusted: store::is_trusted(p) },
+                Ok(file) => {
+                    let trusted = store::is_trusted_content(p, &file);
+                    Doc { file, path: None, trusted }
+                }
                 Err(e) => {
                     eprintln!("rustytsc: {}: {e}; starting from mstsc's defaults", p.display());
                     Doc { file: RdpFile::new(), path: None, trusted: true }
@@ -1214,7 +1217,7 @@ Only when {}", why.join(" and "));
         let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         match RdpFile::read(&abs) {
             Ok(file) => {
-                let trusted = store::is_trusted(&abs);
+                let trusted = store::is_trusted_content(&abs, &file);
                 *self.doc.borrow_mut() = Doc { file, path: Some(abs), trusted };
                 self.user_typed.set(true);
                 self.refresh();

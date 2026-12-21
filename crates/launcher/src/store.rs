@@ -125,7 +125,11 @@ impl Recent {
 }
 
 fn sha256_hex(data: &[u8]) -> String {
-    directory::crypto::sha256(data).iter().map(|b| format!("{b:02x}")).collect()
+    hex(&directory::crypto::sha256(data))
+}
+
+fn hex(digest: &[u8; 32]) -> String {
+    digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// The files rustytsc saved: absolute path and the SHA-256 of what was written.
@@ -152,12 +156,17 @@ impl SavedFiles {
 
     /// Note that rustytsc wrote `data` to `path` (absolute; no newline or tab in it).
     pub fn record(&mut self, path: &Path, data: &[u8]) {
+        self.record_digest(path, &directory::crypto::sha256(data));
+    }
+
+    /// As [`record`](Self::record), with the SHA-256 of what was written.
+    pub fn record_digest(&mut self, path: &Path, digest: &[u8; 32]) {
         let s = path.to_string_lossy();
         if !path.is_absolute() || s.contains(['\n', '\t', '\r']) {
             return;
         }
         self.0.retain(|(_, p)| p != path);
-        self.0.insert(0, (sha256_hex(data), path.to_path_buf()));
+        self.0.insert(0, (hex(digest), path.to_path_buf()));
         self.0.truncate(SAVED_MAX);
     }
 
@@ -199,11 +208,27 @@ impl SavedFiles {
     }
 }
 
-/// Whether the file at `path` is one rustytsc saved and nobody changed since.
+/// Whether the file at `path` is one rustytsc saved and nobody changed since. Only for
+/// a question that is asked again where the file is used: what is then read may be
+/// another file. Decide on the bytes used with [`is_trusted_bytes`] or
+/// [`is_trusted_content`].
 pub fn is_trusted(path: &Path) -> bool {
+    let Ok(data) = std::fs::read(path) else { return false };
+    is_trusted_bytes(path, &data)
+}
+
+/// Whether `data`, read from `path`, is what rustytsc saved there.
+pub fn is_trusted_bytes(path: &Path, data: &[u8]) -> bool {
     let Ok(p) = std::fs::canonicalize(path) else { return false };
-    let Ok(data) = std::fs::read(&p) else { return false };
-    SavedFiles::load().trusts(&p, &data)
+    SavedFiles::load().trusts(&p, data)
+}
+
+/// The bytes of the file at `path`, and whether they are what rustytsc saved there:
+/// one read, so the answer is about the bytes returned.
+pub fn read_trusted(path: &Path) -> std::io::Result<(Vec<u8>, bool)> {
+    let data = std::fs::read(path)?;
+    let trusted = is_trusted_bytes(path, &data);
+    Ok((data, trusted))
 }
 
 /// Whether `file`, read from `path`, is the one rustytsc saved there: the bytes on disk
@@ -219,12 +244,13 @@ fn same_content(data: &[u8], file: &rdpfile::RdpFile) -> bool {
     rdpfile::RdpFile::parse_bytes(data).is_ok_and(|f| f.to_text() == file.to_text())
 }
 
-/// Record the file at `path`, which rustytsc just wrote, as trusted.
-pub fn record_saved(path: &Path) -> Result<(), String> {
+/// Record the file at `path`, which rustytsc just wrote, as trusted: `digest` is the
+/// SHA-256 of the bytes it wrote, not of what is there now, which may already be
+/// another file.
+pub fn record_saved(path: &Path, digest: &[u8; 32]) -> Result<(), String> {
     let p = std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let data = std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
     let mut s = SavedFiles::load();
-    s.record(&p, &data);
+    s.record_digest(&p, digest);
     s.save()
 }
 
@@ -296,6 +322,16 @@ mod tests {
         assert_eq!(s.0.len(), 1);
         assert_eq!(SavedFiles::parse(&s.to_text()), s);
         assert_eq!(SavedFiles::parse("junk\nzz\t/x\n"), SavedFiles::default());
+    }
+
+    #[test]
+    fn a_record_is_of_the_bytes_written() {
+        // Review 2026-12-20 #85: the record was of what was read back from disk.
+        let mut s = SavedFiles::default();
+        let p = Path::new("/home/me/Work.rtd");
+        s.record_digest(p, &directory::crypto::sha256(b"exported"));
+        assert!(s.trusts(p, b"exported"));
+        assert!(!s.trusts(p, b"swapped in after the export"));
     }
 
     #[test]

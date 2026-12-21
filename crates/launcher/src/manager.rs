@@ -1376,10 +1376,16 @@ impl Manager {
                         break;
                     }
                     let path = p.clone();
-                    let r = gio::spawn_blocking(move || directory::Store::open(&path, None, Some(&pw)).map(|s| s.dir)).await;
+                    // One read: whether it is an export of ours is decided on the bytes
+                    // opened, not on a second read that may find another file.
+                    let r = gio::spawn_blocking(move || {
+                        let (bytes, trusted) = crate::store::read_trusted(&path).map_err(|e| directory::Error::Io(path.clone(), e))?;
+                        directory::Store::open_bytes(&path, &bytes, None, Some(&pw)).map(|s| (s.dir, trusted))
+                    })
+                    .await;
                     match r {
-                        Ok(Ok(dir)) => {
-                            opened.push((p.clone(), dir));
+                        Ok(Ok((dir, trusted))) => {
+                            opened.push((p.clone(), dir, trusted));
                             break;
                         }
                         Ok(Err(directory::Error::WrongPassword)) => wrong = true,
@@ -1394,13 +1400,13 @@ impl Manager {
             // Each file merges into the directory: entries already there are replaced or
             // kept beside, as the user says (asked once per file that has any).
             let mut merging: Vec<(std::path::PathBuf, directory::Directory, directory::import::OnConflict, directory::import::GroupSettings)> = Vec::new();
-            'files: for (p, other) in opened {
+            'files: for (p, other, trusted) in opened {
                 let Some(l) = m.launcher() else { return };
                 let parent = into;
                 let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 // A file not exported here is someone else's: its connections bring in only
                 // what the user allows, as an .rdp file from elsewhere does.
-                let other = if crate::store::is_trusted(&p) {
+                let other = if trusted {
                     other
                 } else {
                     let wanted = directory::import::requested(&other);
@@ -1621,19 +1627,14 @@ impl Manager {
                 let me = m.me.clone();
                 glib::spawn_future_local(async move {
                     let target = path.clone();
-                    // The file dialog asked before replacing it; the export writes a new one.
-                    let r = gio::spawn_blocking(move || {
-                        if target.exists() {
-                            std::fs::remove_file(&target).map_err(|e| directory::Error::Io(target.clone(), e))?;
-                        }
-                        directory::Store::export(&target, dir, &pw)
-                    })
-                    .await;
+                    // The file dialog asked before replacing it. The export writes a new
+                    // file and renames it over the old one, which stays if it fails.
+                    let r = gio::spawn_blocking(move || directory::Store::export(&target, dir, &pw)).await;
                     let Some(m) = me.upgrade() else { return };
                     match r {
-                        Ok(Ok(())) => {
+                        Ok(Ok(written)) => {
                             // Imported again from there, unchanged, it is the user's own.
-                            if let Err(e) = crate::store::record_saved(&path) {
+                            if let Err(e) = crate::store::record_saved(&path, &written) {
                                 eprintln!("rustytsc: couldn't record the export as trusted: {e}");
                             }
                             m.toast(&format!("Exported to {}", path.display()))
