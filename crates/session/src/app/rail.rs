@@ -8,7 +8,7 @@
 //! The remote desktop's coordinates stay the server's: input on a window goes to its
 //! remote position plus the pointer's place in it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use freerdp::{RailCommand, RailEvent, RailWindow, Rect};
@@ -543,6 +543,9 @@ pub(crate) struct Rail {
     /// The work area sent for each monitor (by its rectangle): Windows maximizes windows
     /// to it. Learnt from the compositor's maximized size, the screen less its bars.
     work_areas: HashMap<Edges, Edges>,
+    /// While the server sends every window again (after an auto-reconnect): the windows
+    /// named since it began. The others are gone ([`Rail::resync_end`]).
+    resync: Option<HashSet<u32>>,
 }
 
 /// A server move or size loop kept running while the compositor moves or resizes.
@@ -596,6 +599,23 @@ impl Rail {
     fn draw_order(&self) -> Vec<u32> {
         let shown: Vec<(u32, bool)> = self.windows.iter().filter_map(|(k, r)| r.local.as_ref().map(|l| (*k, matches!(l.role, Role::Popup { .. })))).collect();
         draw_order(&shown, &self.z_order)
+    }
+
+    /// The server named window `id` (an order for it): it is still there.
+    fn heard(&mut self, id: u32) {
+        if let Some(seen) = self.resync.as_mut() {
+            seen.insert(id);
+        }
+    }
+
+    /// The server finished sending every window again: those it didn't send, which
+    /// closed while the connection was down (no delete comes for them). None if it
+    /// never began.
+    fn resync_end(&mut self) -> Vec<u32> {
+        let Some(seen) = self.resync.take() else { return Vec::new() };
+        let mut gone: Vec<u32> = self.windows.keys().copied().filter(|k| !seen.contains(k)).collect();
+        gone.sort_unstable();
+        gone
     }
 
     /// How many toplevels are on screen (minimized ones included): drawn at least once.
@@ -730,6 +750,12 @@ impl App {
     /// A RemoteApp event: track the window and show, move or hide its Wayland window.
     pub(super) fn rail_event(&mut self, ev: RailEvent, qh: &QueueHandle<Self>) {
         let Some(rail) = self.rail.as_mut() else { return };
+        match &ev {
+            RailEvent::Window { window, .. } => rail.heard(window.id),
+            RailEvent::Cloak { id, .. } | RailEvent::Icon { id, .. } | RailEvent::MinMax { id, .. } => rail.heard(*id),
+            RailEvent::Desktop { z_order: Some(z), .. } => z.iter().for_each(|&id| rail.heard(id)),
+            _ => {}
+        }
         match ev {
             RailEvent::Window { window, .. } => {
                 let id = window.id;
@@ -758,26 +784,14 @@ impl App {
                 }
                 self.rail_sync(id, qh);
             }
-            RailEvent::WindowDeleted(id) => {
-                let was_toplevel = rail.windows.remove(&id).is_some_and(|r| matches!(r.local, Some(Local { role: Role::Toplevel(_), mapped: true, .. })));
-                if was_toplevel && rail.toplevels() == 0 {
-                    self.rail_last_closed();
-                }
-                let Some(rail) = self.rail.as_mut() else { return };
-                // Its popups go with it.
-                let orphans: Vec<u32> = rail
-                    .windows
-                    .iter()
-                    .filter(|(_, r)| matches!(&r.local, Some(Local { role: Role::Popup { parent, .. }, .. }) if *parent == id))
-                    .map(|(k, _)| *k)
-                    .collect();
-                for o in orphans {
-                    if let Some(r) = rail.windows.get_mut(&o) {
-                        r.local = None;
+            RailEvent::WindowDeleted(id) => self.rail_window_deleted(id),
+            RailEvent::Resync { begin: true } => rail.resync = Some(HashSet::new()),
+            RailEvent::Resync { begin: false } => {
+                for id in rail.resync_end() {
+                    if crate::flags::debug("rail") {
+                        rail_log!("window {id} closed while the connection was down");
                     }
-                }
-                if rail.focused == Some(id) {
-                    rail.focused = None;
+                    self.rail_window_deleted(id);
                 }
             }
             RailEvent::Desktop { active, z_order } => {
@@ -822,6 +836,32 @@ impl App {
             }
             RailEvent::Rehooked => self.rail_relearn_work_areas(),
             _ => {}
+        }
+    }
+
+    /// Window `id` is gone: its Wayland window and popups go, and with the last
+    /// toplevel, the session.
+    fn rail_window_deleted(&mut self, id: u32) {
+        let Some(rail) = self.rail.as_mut() else { return };
+        let was_toplevel = rail.windows.remove(&id).is_some_and(|r| matches!(r.local, Some(Local { role: Role::Toplevel(_), mapped: true, .. })));
+        if was_toplevel && rail.toplevels() == 0 {
+            self.rail_last_closed();
+        }
+        let Some(rail) = self.rail.as_mut() else { return };
+        // Its popups go with it.
+        let orphans: Vec<u32> = rail
+            .windows
+            .iter()
+            .filter(|(_, r)| matches!(&r.local, Some(Local { role: Role::Popup { parent, .. }, .. }) if *parent == id))
+            .map(|(k, _)| *k)
+            .collect();
+        for o in orphans {
+            if let Some(r) = rail.windows.get_mut(&o) {
+                r.local = None;
+            }
+        }
+        if rail.focused == Some(id) {
+            rail.focused = None;
         }
     }
 
@@ -1989,6 +2029,23 @@ mod tests {
         r.cloaked = false;
         r.show = SW_MINIMIZE;
         assert!(r.visible((1920, 1080)), "a minimized toplevel stays");
+    }
+
+    #[test]
+    fn windows_not_sent_again_after_a_reconnect_are_gone() {
+        let mut rail = Rail::default();
+        for id in [1, 2, 3, 4] {
+            rail.windows.insert(id, Remote::default());
+        }
+        // Nothing began: nothing is gone.
+        rail.heard(1);
+        assert!(rail.resync_end().is_empty());
+        rail.resync = Some(HashSet::new());
+        rail.heard(1);
+        rail.heard(3);
+        rail.heard(9); // a new one
+        assert_eq!(rail.resync_end(), [2, 4]);
+        assert!(rail.resync.is_none() && rail.resync_end().is_empty());
     }
 
     #[test]

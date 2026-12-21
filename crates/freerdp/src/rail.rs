@@ -61,6 +61,10 @@ pub enum RailEvent {
     /// The desktop is hooked again (after a monitor layout, or a reconnect), the program
     /// still running: Windows may have started its work areas over.
     Rehooked,
+    /// After an auto-reconnect the server sends every window again: it began (`begin`)
+    /// or finished (MS-RDPERP's ARC began and completed). A window it didn't send is
+    /// gone, closed while the connection was down.
+    Resync { begin: bool },
     /// The program could not be started (MS-RDPERP `RAIL_EXEC_E_*`), or started (0).
     ExecResult { code: u16, raw: u32, program: String },
     /// The user started moving or resizing a window from its remote frame (`start`), or
@@ -391,13 +395,22 @@ unsafe extern "C" fn monitored_desktop(ctx: *mut sys::rdpContext, info: *const s
     guard(1, || {
         let f = (*info).fieldFlags;
         let d = &*d;
+        let began = f & sys::WINDOW_ORDER_FIELD_DESKTOP_ARC_BEGAN != 0;
+        let completed = f & sys::WINDOW_ORDER_FIELD_DESKTOP_ARC_COMPLETED != 0;
+        // Both in one order: no window was sent in between, so none can be told gone.
+        if began && !completed {
+            emit(ctx, RailEvent::Resync { begin: true });
+        }
         let active = (f & sys::WINDOW_ORDER_FIELD_DESKTOP_ACTIVE_WND != 0).then_some(d.activeWindowId);
         let z_order = (f & sys::WINDOW_ORDER_FIELD_DESKTOP_ZORDER != 0 && !d.windowIds.is_null())
             .then(|| std::slice::from_raw_parts(d.windowIds, (d.numWindowIds as usize).min(MAX_RECTS)).to_vec());
         if active.is_some() || z_order.is_some() {
             emit(ctx, RailEvent::Desktop { active, z_order });
         }
-        if f & sys::WINDOW_ORDER_FIELD_DESKTOP_ARC_COMPLETED != 0 {
+        if completed && !began {
+            emit(ctx, RailEvent::Resync { begin: false });
+        }
+        if completed {
             let channel = &state(ctx).rail;
             let rail = channel.ptr.load(Ordering::Acquire);
             if rail.is_null() {
