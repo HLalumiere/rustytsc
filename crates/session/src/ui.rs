@@ -9,6 +9,12 @@ pub struct Image {
     pub pixels: Vec<u8>,
 }
 
+/// The buffer scale for a [`text_panel`] drawn for a window at `scale`: whole, and
+/// the panel's own limit (1 to 4), so its sides divide by it as Wayland requires.
+pub fn buffer_scale(scale: f64) -> f64 {
+    scale.ceil().clamp(1.0, 4.0)
+}
+
 /// Text panel for the statistics overlay: `lines` in a monospace font on a translucent
 /// dark rounded box, drawn at `scale` device pixels per logical pixel. `None` only if
 /// Cairo fails to allocate.
@@ -508,6 +514,21 @@ fn rounded_rect(cr: &cairo::Context, w: f64, h: f64, r: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Above 4 the buffer scale stays at the panel's 4: a 5 would not divide its sides.
+    #[test]
+    fn buffer_scale_is_whole_and_capped() {
+        assert_eq!(buffer_scale(0.5), 1.0);
+        assert_eq!(buffer_scale(1.25), 2.0);
+        assert_eq!(buffer_scale(4.0), 4.0);
+        assert_eq!(buffer_scale(4.01), 4.0);
+        assert_eq!(buffer_scale(5.0), 4.0);
+        for scale in [1.0, 2.5, 4.5, 6.0] {
+            let img = text_panel(&["x".to_string()], buffer_scale(scale)).unwrap();
+            let b = buffer_scale(scale) as u32;
+            assert!(img.width.is_multiple_of(b) && img.height.is_multiple_of(b), "{scale}");
+        }
+    }
 
     /// Text is laid out, the panel grows with it, and something is drawn.
     #[test]

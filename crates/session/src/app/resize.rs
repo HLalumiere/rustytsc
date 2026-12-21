@@ -28,6 +28,53 @@ pub(super) fn even(px: (u32, u32)) -> (u32, u32) {
     (px.0.clamp(200, 8192) & !1, px.1.clamp(200, 8192))
 }
 
+/// What was asked of the server, to tell whether a size still needs asking.
+#[derive(Default)]
+pub(super) struct Asked {
+    /// The size last asked for, the desktop not at it yet.
+    pending: Option<(u32, u32)>,
+    /// The last request the server answered with another size: (asked, got). Asking
+    /// for it again while the desktop is still at that size would only loop.
+    answered: Option<((u32, u32), (u32, u32))>,
+    /// The desktop size last seen.
+    seen: Option<(u32, u32)>,
+}
+
+impl Asked {
+    /// Whether `want` needs asking, the desktop being `current`: not if it is the size
+    /// already on the way (or, nothing being on the way, the desktop's), nor if the
+    /// server just answered that request with the current size.
+    fn needs(&self, want: (u32, u32), current: (u32, u32)) -> bool {
+        want != self.pending.unwrap_or(current) && (self.pending.is_some() || self.answered != Some((want, current)))
+    }
+
+    /// `want` was asked of the server.
+    fn sent(&mut self, want: (u32, u32)) {
+        self.pending = Some(want);
+    }
+
+    /// The desktop is `size` now. True if it changed: what the window wants is then
+    /// compared again (the server may have applied an older request after a newer one
+    /// was skipped, or chosen another size).
+    pub(super) fn desktop(&mut self, size: (u32, u32)) -> bool {
+        if self.seen == Some(size) {
+            return false;
+        }
+        self.seen = Some(size);
+        match self.pending.take() {
+            Some(asked) if asked != size => self.answered = Some((asked, size)),
+            _ => self.answered = None,
+        }
+        true
+    }
+
+    /// The connection was lost and made again: a request in flight went with it, and
+    /// the new connection's first size is compared again, even if it is the old one.
+    pub(super) fn reconnected(&mut self) {
+        *self = Self::default();
+    }
+}
+
 impl App {
     /// The window's size or scale may have changed: ask for a matching desktop once
     /// things settle. Does nothing if the desktop already matches or that size was
@@ -60,7 +107,7 @@ impl App {
         if let Some(t) = self.resize_timer.take() {
             self.loop_handle.remove(t);
         }
-        if want == current || Some(want) == self.resize_sent {
+        if !self.resize_asked.needs(want, current) {
             return;
         }
         self.resize_timer = self
@@ -69,17 +116,32 @@ impl App {
                 app.resize_timer = None;
                 if let Some(s) = &app.session {
                     s.resize_desktop(want.0, want.1);
-                    app.resize_sent = Some(want);
+                    app.resize_asked.sent(want);
                 }
                 TimeoutAction::Drop
             })
             .ok();
     }
+
+    /// The desktop's size is `size` now (a graphics reset, or a classic frame): if it
+    /// changed, ask again for what the window or tab wants, should it differ.
+    pub(super) fn desktop_size_seen(&mut self, size: (u32, u32)) {
+        if !self.resize_asked.desktop(size) || self.plan.is_some() {
+            return;
+        }
+        if self.shown_by_app() {
+            if let Some(tab) = self.host_size().filter(|_| self.host_resizes()) {
+                self.follow_size_after(even(tab), Duration::ZERO);
+            }
+        } else {
+            self.follow_window_size();
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::target;
+    use super::{target, Asked};
 
     #[test]
     fn device_pixels_in_range() {
@@ -88,5 +150,53 @@ mod tests {
         assert_eq!(target((1280, 720), 1.5), (1920, 1080));
         assert_eq!(target((100, 100), 1.0), (200, 200));
         assert_eq!(target((6000, 6000), 2.0), (8192, 8192));
+    }
+
+    /// Back to the current size while a request is in flight: that is asked too, and
+    /// when the older request lands, nothing loops.
+    #[test]
+    fn back_to_the_current_size_is_asked() {
+        let mut a = Asked::default();
+        a.desktop((1600, 900));
+        assert!(a.needs((2560, 1380), (1600, 900)));
+        a.sent((2560, 1380));
+        // Restored before the server applied it.
+        assert!(a.needs((1600, 900), (1600, 900)));
+        a.sent((1600, 900));
+        // The older request lands, then the newer one.
+        assert!(a.desktop((2560, 1380)));
+        assert!(!a.needs((1600, 900), (2560, 1380)), "the newer request is still on its way");
+        assert!(a.desktop((1600, 900)));
+        assert!(!a.needs((1600, 900), (1600, 900)));
+    }
+
+    /// A size already asked for isn't asked again; one the server answered with
+    /// another size isn't asked again while the desktop stays at its answer.
+    #[test]
+    fn no_repeats_and_no_loop() {
+        let mut a = Asked::default();
+        a.desktop((1600, 900));
+        a.sent((8000, 8000));
+        assert!(!a.needs((8000, 8000), (1600, 900)));
+        assert!(a.desktop((4096, 4096)));
+        assert!(!a.needs((8000, 8000), (4096, 4096)));
+        assert!(!a.desktop((4096, 4096)), "the same size again is no change");
+        // Another size is asked; so is the refused one once the desktop moved on.
+        assert!(a.needs((1600, 900), (4096, 4096)));
+        a.sent((1600, 900));
+        a.desktop((1600, 900));
+        assert!(a.needs((8000, 8000), (1600, 900)));
+    }
+
+    /// After a reconnect, the window's size is asked again: the request in flight was
+    /// lost, whatever size the new connection starts at.
+    #[test]
+    fn reconnect_forgets_the_request() {
+        let mut a = Asked::default();
+        a.desktop((1600, 900));
+        a.sent((1920, 1080));
+        a.reconnected();
+        assert!(a.desktop((1600, 900)));
+        assert!(a.needs((1920, 1080), (1600, 900)));
     }
 }

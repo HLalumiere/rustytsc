@@ -8,7 +8,7 @@
 //! The remote desktop's coordinates stay the server's: input on a window goes to its
 //! remote position plus the pointer's place in it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use freerdp::{RailCommand, RailEvent, RailWindow, Rect};
@@ -63,6 +63,9 @@ pub(crate) struct Remote {
     icons: [Option<freerdp::RailIcon>; 2],
     /// Windows cloaked it: hidden, whatever its show state.
     cloaked: bool,
+    /// Its toplevel was on screen once: deleted, even hidden first, it may have been the
+    /// last.
+    was_shown: bool,
 }
 
 impl Remote {
@@ -98,8 +101,8 @@ impl Remote {
         self.show != SW_HIDE && !self.cloaked && (self.show != SW_MINIMIZE || !self.is_popup()) && self.size.0 > 0 && self.size.1 > 0 && self.style & WS_CHILD == 0 && !self.is_overlay(screen)
     }
 
-    /// A see-through layer as wide or as tall as a whole screen (`screen`: the smallest
-    /// monitor): Windows' invisible overlays, such as Windows 11's Snap Layouts bar while
+    /// A see-through layer as wide or as tall as a whole screen (`screen`: its monitor's,
+    /// see [`overlay_screen`]): Windows' invisible overlays, such as Windows 11's Snap Layouts bar while
     /// a window is dragged. Menus and tooltips are never that big. Without alpha they
     /// would show black or white, so they aren't shown.
     fn is_overlay(&self, screen: (u32, u32)) -> bool {
@@ -137,12 +140,23 @@ fn is_popup_style(style: u32, ex_style: u32, owner: u32) -> bool {
 /// A rectangle by its edges: left, top, right, bottom.
 type Edges = (i32, i32, i32, i32);
 
+/// The monitor under the middle of a remote window at `offset`, of `size`.
+fn monitor_at(monitors: &[Edges], offset: (i32, i32), size: (u32, u32)) -> Option<Edges> {
+    let mid = (offset.0 + (size.0 / 2) as i32, offset.1 + (size.1 / 2) as i32);
+    monitors.iter().find(|m| (m.0..m.2).contains(&mid.0) && (m.1..m.3).contains(&mid.1)).copied()
+}
+
+/// The screen a window at `offset`, of `size`, is measured against as an overlay: its
+/// monitor, else `smallest` (the smallest monitor's size, or the desktop's).
+fn overlay_screen(monitors: &[Edges], offset: (i32, i32), size: (u32, u32), smallest: (u32, u32)) -> (u32, u32) {
+    monitor_at(monitors, offset, size).map_or(smallest, |m| ((m.2 - m.0).max(1) as u32, (m.3 - m.1).max(1) as u32))
+}
+
 /// The work area for a window maximized locally at `size` (remote pixels): the monitor
 /// under the remote window's middle (at `offset`, of `remote_size`), cut to `size` from
 /// its top-left corner. The monitor and the area; `None` if no monitor holds it.
 fn work_area_for(monitors: &[Edges], offset: (i32, i32), remote_size: (u32, u32), size: (u32, u32)) -> Option<(Edges, Edges)> {
-    let mid = (offset.0 + (remote_size.0 / 2) as i32, offset.1 + (remote_size.1 / 2) as i32);
-    let m = *monitors.iter().find(|m| (m.0..m.2).contains(&mid.0) && (m.1..m.3).contains(&mid.1))?;
+    let m = monitor_at(monitors, offset, remote_size)?;
     let right = (m.0 + size.0 as i32).min(m.2);
     let bottom = (m.1 + size.1 as i32).min(m.3);
     (right > m.0 && bottom > m.1).then_some((m, (m.0, m.1, right, bottom)))
@@ -178,6 +192,25 @@ fn on_screens<T: PartialEq + Clone>(outputs: &mut Vec<T>, screen: &mut Option<T>
 /// window stays maximized underneath and comes back that way.
 fn leaves_maximized(from: u32, to: u32) -> bool {
     matches!(from, SW_MAXIMIZE | SW_MINIMIZE) && !matches!(to, SW_MAXIMIZE | SW_MINIMIZE)
+}
+
+/// Whether a toplevel going from show state `from` to `to` must be unmaximized locally:
+/// it is maximized, or a maximize is asked and not yet confirmed (taken back by the
+/// server within one compositor round trip, it would stay maximized otherwise).
+fn unmaximize_now(from: u32, to: u32, maximized: bool, maximizing: bool) -> bool {
+    leaves_maximized(from, to) && (maximized || maximizing)
+}
+
+/// How far a window's buffer may reach past the remote desktop, in remote pixels:
+/// Windows keeps windows about its screens (a maximized one overhangs by its borders).
+const PAST_DESKTOP: u32 = 256;
+
+/// `size` (remote pixels) kept within `extent` (the remote desktop's size; 0: not
+/// known) plus [`PAST_DESKTOP`]. A server may name sizes up to 32766 each way, whose
+/// buffers would take gigabytes; input still maps by the real size.
+fn cap_size(size: (u32, u32), extent: (u32, u32)) -> (u32, u32) {
+    let cap = |s: u32, e: u32| if e == 0 { s } else { s.min(e.saturating_add(PAST_DESKTOP)) };
+    (cap(size.0, extent.0), cap(size.1, extent.1))
 }
 
 /// A size in remote pixels as local logical pixels, at `scale` remote pixels each.
@@ -543,6 +576,9 @@ pub(crate) struct Rail {
     /// The work area sent for each monitor (by its rectangle): Windows maximizes windows
     /// to it. Learnt from the compositor's maximized size, the screen less its bars.
     work_areas: HashMap<Edges, Edges>,
+    /// While the server sends every window again (after an auto-reconnect): the windows
+    /// named since it began. The others are gone ([`Rail::resync_end`]).
+    resync: Option<HashSet<u32>>,
 }
 
 /// A server move or size loop kept running while the compositor moves or resizes.
@@ -580,6 +616,11 @@ impl Rail {
         current.map(corner).filter(fits).unwrap_or(wanted)
     }
 
+    /// The remote desktop's size: its extent over several monitors, else `desk`.
+    fn extent(&self, desk: (u32, u32)) -> (u32, u32) {
+        self.bounds.map_or(desk, |b| ((b.2 - b.0).max(0) as u32, (b.3 - b.1).max(0) as u32))
+    }
+
     /// Remote pixels per local logical pixel (see `scale`).
     fn scale(&self) -> f64 {
         if self.scale > 0.0 { self.scale } else { 1.0 }
@@ -596,6 +637,23 @@ impl Rail {
     fn draw_order(&self) -> Vec<u32> {
         let shown: Vec<(u32, bool)> = self.windows.iter().filter_map(|(k, r)| r.local.as_ref().map(|l| (*k, matches!(l.role, Role::Popup { .. })))).collect();
         draw_order(&shown, &self.z_order)
+    }
+
+    /// The server named window `id` (an order for it): it is still there.
+    fn heard(&mut self, id: u32) {
+        if let Some(seen) = self.resync.as_mut() {
+            seen.insert(id);
+        }
+    }
+
+    /// The server finished sending every window again: those it didn't send, which
+    /// closed while the connection was down (no delete comes for them). None if it
+    /// never began.
+    fn resync_end(&mut self) -> Vec<u32> {
+        let Some(seen) = self.resync.take() else { return Vec::new() };
+        let mut gone: Vec<u32> = self.windows.keys().copied().filter(|k| !seen.contains(k)).collect();
+        gone.sort_unstable();
+        gone
     }
 
     /// How many toplevels are on screen (minimized ones included): drawn at least once.
@@ -730,6 +788,12 @@ impl App {
     /// A RemoteApp event: track the window and show, move or hide its Wayland window.
     pub(super) fn rail_event(&mut self, ev: RailEvent, qh: &QueueHandle<Self>) {
         let Some(rail) = self.rail.as_mut() else { return };
+        match &ev {
+            RailEvent::Window { window, .. } => rail.heard(window.id),
+            RailEvent::Cloak { id, .. } | RailEvent::Icon { id, .. } | RailEvent::MinMax { id, .. } => rail.heard(*id),
+            RailEvent::Desktop { z_order: Some(z), .. } => z.iter().for_each(|&id| rail.heard(id)),
+            _ => {}
+        }
         match ev {
             RailEvent::Window { window, .. } => {
                 let id = window.id;
@@ -758,26 +822,14 @@ impl App {
                 }
                 self.rail_sync(id, qh);
             }
-            RailEvent::WindowDeleted(id) => {
-                let was_toplevel = rail.windows.remove(&id).is_some_and(|r| matches!(r.local, Some(Local { role: Role::Toplevel(_), mapped: true, .. })));
-                if was_toplevel && rail.toplevels() == 0 {
-                    self.rail_last_closed();
-                }
-                let Some(rail) = self.rail.as_mut() else { return };
-                // Its popups go with it.
-                let orphans: Vec<u32> = rail
-                    .windows
-                    .iter()
-                    .filter(|(_, r)| matches!(&r.local, Some(Local { role: Role::Popup { parent, .. }, .. }) if *parent == id))
-                    .map(|(k, _)| *k)
-                    .collect();
-                for o in orphans {
-                    if let Some(r) = rail.windows.get_mut(&o) {
-                        r.local = None;
+            RailEvent::WindowDeleted(id) => self.rail_window_deleted(id),
+            RailEvent::Resync { begin: true } => rail.resync = Some(HashSet::new()),
+            RailEvent::Resync { begin: false } => {
+                for id in rail.resync_end() {
+                    if crate::flags::debug("rail") {
+                        rail_log!("window {id} closed while the connection was down");
                     }
-                }
-                if rail.focused == Some(id) {
-                    rail.focused = None;
+                    self.rail_window_deleted(id);
                 }
             }
             RailEvent::Desktop { active, z_order } => {
@@ -825,6 +877,34 @@ impl App {
         }
     }
 
+    /// Window `id` is gone: its Wayland window and popups go, and with the last
+    /// toplevel, the session.
+    fn rail_window_deleted(&mut self, id: u32) {
+        let Some(rail) = self.rail.as_mut() else { return };
+        // Hidden before its delete, it has no Wayland window by then; the check after
+        // LOGOFF_AFTER still sees any other window shown.
+        let was_toplevel = rail.windows.remove(&id).is_some_and(|r| r.was_shown);
+        if was_toplevel && rail.toplevels() == 0 {
+            self.rail_last_closed();
+        }
+        let Some(rail) = self.rail.as_mut() else { return };
+        // Its popups go with it.
+        let orphans: Vec<u32> = rail
+            .windows
+            .iter()
+            .filter(|(_, r)| matches!(&r.local, Some(Local { role: Role::Popup { parent, .. }, .. }) if *parent == id))
+            .map(|(k, _)| *k)
+            .collect();
+        for o in orphans {
+            if let Some(r) = rail.windows.get_mut(&o) {
+                r.local = None;
+            }
+        }
+        if rail.focused == Some(id) {
+            rail.focused = None;
+        }
+    }
+
     /// The user started moving a window from its remote title bar (the server asks the
     /// client to do it, `ALLOWLOCALMOVESIZE`). The compositor moves the Wayland window;
     /// the server is told at once that the move is over with the window where it was,
@@ -867,6 +947,9 @@ impl App {
         let at = if kind == RAIL_WMSZ_MOVE { (offset.0 + i32::from(at.0), offset.1 + i32::from(at.1)) } else { (i32::from(at.0), i32::from(at.1)) };
         if let Some(rail) = self.rail.as_mut() {
             rail.held = Some(Held { id, kind, at });
+            // The compositor takes the pointer for the move: the leave that follows
+            // mustn't end Windows' loop, `rail_end_held` does.
+            self.buttons_down.retain(|&(b, _)| b != freerdp::MouseButton::Left);
         }
     }
 
@@ -883,6 +966,7 @@ impl App {
     /// sent, as xfreerdp: Windows reads one as including the invisible resize borders,
     /// and would shrink the window by them.)
     fn rail_release(&mut self, at: (i32, i32)) {
+        self.buttons_down.retain(|&(b, _)| b != freerdp::MouseButton::Left);
         let (ox, oy) = self.rail.as_ref().map_or((0, 0), Rail::origin);
         let (x, y) = (at.0 - ox, at.1 - oy);
         self.send(freerdp::InputEvent::MouseMove { x, y });
@@ -1112,9 +1196,11 @@ impl App {
             let Self { rail, compositor, xdg_shell, subcompositor, viewporter, title: app_title, loop_handle, toplevel_icons, pool, .. } = self;
             let Some(rail) = rail.as_mut() else { return };
             let scale = rail.scale();
-            let screen = rail.screen.unwrap_or(desk);
             let Some(r) = rail.windows.get(&id) else { return };
+            let screen = overlay_screen(&rail.monitors, r.offset, r.size, rail.screen.unwrap_or(desk));
             let (visible, is_popup, size, offset, owner, show) = (r.visible(screen), r.is_popup(), r.size, r.offset, r.owner, r.show);
+            // The local window's limits and viewport, kept about the remote desktop.
+            let held = cap_size(size, rail.extent(desk));
             let title = if r.title.is_empty() { app_title.clone() } else { r.title.clone() };
             // The toplevel it is on now, if a popup, with that one's remote position.
             let on_now = r.local.as_ref().and_then(|l| match &l.role {
@@ -1194,8 +1280,8 @@ impl App {
                             window.set_app_id(super::caps::app_id());
                             // Remote windows resize themselves (from their own frames),
                             // so the compositor keeps them at the server's size.
-                            window.set_min_size(Some(to_local(size, scale)));
-                            window.set_max_size(Some(to_local(size, scale)));
+                            window.set_min_size(Some(to_local(held, scale)));
+                            window.set_max_size(Some(to_local(held, scale)));
                             icon_buffers = toplevel_icons.set(&window, &icons, pool, qh);
                             window.commit();
                             made_toplevel = true;
@@ -1210,7 +1296,7 @@ impl App {
                             Role::Popup { surface, .. } => surface,
                         };
                         let v = vp.get_viewport(surface, qh, ());
-                        let local = to_local(size, scale);
+                        let local = to_local(held, scale);
                         v.set_destination(local.0 as i32, local.1 as i32);
                         v
                     });
@@ -1248,7 +1334,7 @@ impl App {
                 // (If the compositor already left maximized, as when the window is
                 // dragged, there is nothing to wait for.) Minimized from maximized stays
                 // maximized underneath, as on Windows: restoring brings it back maximized.
-                if leaves_maximized(l.show, show) && l.maximized {
+                if unmaximize_now(l.show, show, l.maximized, l.maximizing) {
                     w.unset_maximized();
                     l.unmaximizing = true;
                 }
@@ -1271,8 +1357,8 @@ impl App {
             // minimized (Windows parks it, tiny, far off-screen).
             if l.show != SW_MAXIMIZE && l.show != SW_MINIMIZE && !l.unmaximizing && l.size != size {
                 if let Role::Toplevel(w) = &l.role {
-                    w.set_min_size(Some(to_local(size, scale)));
-                    w.set_max_size(Some(to_local(size, scale)));
+                    w.set_min_size(Some(to_local(held, scale)));
+                    w.set_max_size(Some(to_local(held, scale)));
                     w.commit();
                 }
                 l.size = size;
@@ -1326,9 +1412,11 @@ impl App {
 
     /// Draw every shown window that changed and isn't waiting for a frame callback.
     pub(super) fn rail_present(&mut self, qh: &QueueHandle<Self>) {
+        let desk = { let d = self.shared.desktop(); (d.width, d.height) };
         let Self { rail, gpu, user, host, compositor, .. } = self;
         let (Some(rail), Some(g)) = (rail.as_mut(), gpu.as_mut()) else { return };
         let scale = rail.scale();
+        let extent = rail.extent(desk);
         // Title-bar label of who is signed in where, as on the connection bar.
         let label = match user {
             Some(u) => format!("{u} @ {host}"),
@@ -1394,7 +1482,7 @@ impl App {
             // A cropped popup's surface is only the part shown, drawn from the crop's
             // corner (a viewport source crop on a subsurface brought WSLg down).
             let (cl, ct, cr, cb) = l.crop;
-            let out = (l.size.0.saturating_sub(cl + cr).max(1), l.size.1.saturating_sub(ct + cb).max(1));
+            let out = cap_size((l.size.0.saturating_sub(cl + cr).max(1), l.size.1.saturating_sub(ct + cb).max(1)), extent);
             if l.gl.is_none() {
                 match g.target(l.surface(), out.0, out.1) {
                     Ok(mut t) => {
@@ -1470,6 +1558,7 @@ impl App {
                     l.mapped = true;
                     if matches!(l.role, Role::Toplevel(_)) {
                         committed.push(*id);
+                        r.was_shown = true;
                     }
                 }
                 Err(e) => eprintln!("remoteapp: {e}"),
@@ -1674,6 +1763,15 @@ impl App {
             self.rail_send(RailCommand::SysCommand { id, command: SC_RESTORE });
         }
         if unmaximized {
+            // Held at the remote window's size again. rail_sync does that only for a new
+            // size, and a maximize taken back before it was confirmed changed none.
+            if let Some(r) = self.rail.as_ref().and_then(|rail| rail.windows.get(&id)) {
+                if let Some(Local { role: Role::Toplevel(w), .. }) = &r.local {
+                    w.set_min_size(Some(to_local(r.size, scale)));
+                    w.set_max_size(Some(to_local(r.size, scale)));
+                    w.commit();
+                }
+            }
             // Back to the remote window's size (rail_sync draws).
             self.rail_sync(id, qh);
         } else {
@@ -1985,6 +2083,63 @@ mod tests {
         r.cloaked = false;
         r.show = SW_MINIMIZE;
         assert!(r.visible((1920, 1080)), "a minimized toplevel stays");
+    }
+
+    #[test]
+    fn windows_not_sent_again_after_a_reconnect_are_gone() {
+        let mut rail = Rail::default();
+        for id in [1, 2, 3, 4] {
+            rail.windows.insert(id, Remote::default());
+        }
+        // Nothing began: nothing is gone.
+        rail.heard(1);
+        assert!(rail.resync_end().is_empty());
+        rail.resync = Some(HashSet::new());
+        rail.heard(1);
+        rail.heard(3);
+        rail.heard(9); // a new one
+        assert_eq!(rail.resync_end(), [2, 4]);
+        assert!(rail.resync.is_none() && rail.resync_end().is_empty());
+    }
+
+    #[test]
+    fn a_maximize_taken_back_unmaximizes() {
+        // Maximized, then restored.
+        assert!(unmaximize_now(SW_MAXIMIZE, 5, true, false));
+        // Restored before the compositor confirmed the maximize.
+        assert!(unmaximize_now(SW_MAXIMIZE, 5, false, true));
+        // Never maximized locally, nothing asked: nothing to undo.
+        assert!(!unmaximize_now(SW_MAXIMIZE, 5, false, false));
+        assert!(!unmaximize_now(SW_MAXIMIZE, SW_MINIMIZE, true, false));
+    }
+
+    #[test]
+    fn overlays_are_measured_against_their_own_monitor() {
+        // 2560x1440 beside a portrait 1080x1920: the smallest sides are 1080 and 1440.
+        let mons = [(0, 0, 2560, 1440), (2560, 0, 3640, 1920)];
+        let smallest = (1080, 1440);
+        let layered = |offset, size| Remote { show: 5, style: WS_POPUP, ex_style: 0x0008_0000, offset, size, ..Default::default() };
+        // A 1200 px wide layered drop-down on the big monitor shows.
+        let menu = layered((100, 100), (1200, 400));
+        assert!(menu.visible(overlay_screen(&mons, menu.offset, menu.size, smallest)));
+        // Snap Layouts' overlay, as wide as its monitor, doesn't.
+        let snap = layered((0, 0), (2560, 200));
+        assert!(!snap.visible(overlay_screen(&mons, snap.offset, snap.size, smallest)));
+        let snap = layered((2560, 0), (1080, 200));
+        assert!(!snap.visible(overlay_screen(&mons, snap.offset, snap.size, smallest)));
+        // Off every monitor: against the smallest.
+        assert_eq!(overlay_screen(&mons, (9000, 0), (10, 10), smallest), smallest);
+    }
+
+    #[test]
+    fn window_buffers_stay_about_the_desktop() {
+        assert_eq!(cap_size((800, 600), (1920, 1080)), (800, 600));
+        assert_eq!(cap_size((1940, 1100), (1920, 1080)), (1940, 1100), "a maximized window's borders");
+        assert_eq!(cap_size((16384, 16384), (1920, 1080)), (1920 + PAST_DESKTOP, 1080 + PAST_DESKTOP));
+        assert_eq!(cap_size((16384, 600), (0, 0)), (16384, 600), "the desktop not known yet");
+        let rail = Rail { bounds: Some((-1920, 0, 2560, 1440)), ..Default::default() };
+        assert_eq!(rail.extent((2560, 1440)), (4480, 1440));
+        assert_eq!(Rail::default().extent((2560, 1440)), (2560, 1440));
     }
 
     #[test]
