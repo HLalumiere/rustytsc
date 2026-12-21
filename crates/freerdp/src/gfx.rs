@@ -227,11 +227,26 @@ pub(crate) unsafe fn install(gfx: *mut sys::RdpgfxClientContext) {
     // the export (on close, with a persist file set) fails with only a log line.
     g.ImportCacheEntry = None;
     g.ExportCacheEntry = None;
+    // FreeRDP's H.264 decoder, opened by GDI, is never used: each surface decodes with
+    // its own (media::H264Decoder). It goes, and with it a reset's reopening it.
+    if !g.codecs.is_null() && !(*g.codecs).h264.is_null() {
+        sys::h264_context_free((*g.codecs).h264);
+        (*g.codecs).h264 = std::ptr::null_mut();
+    }
     // GDI sized the planar decoder to the desktop; ours grows with the pictures.
     if let (Some(ctx), false) = (context(gfx), g.codecs.is_null()) {
         state(ctx).gfx.lock().unwrap_or_else(std::sync::PoisonError::into_inner).planar.shrink((*g.codecs).planar);
         crate::planar::trim();
     }
+}
+
+/// Of the codecs `flags` names, the ones a graphics reset sizes anew: those our surface
+/// commands take from `gfx->codecs`, but planar, which keeps the size of its pictures
+/// (see crate::planar). H.264 is decoded by each surface's own decoder, so FreeRDP's
+/// isn't reopened at every reset; NSCodec and interleaved aren't graphics pipeline codecs.
+fn reset_flags(flags: u32) -> u32 {
+    use sys::FreeRDP_CodecFlags as F;
+    flags & !(F::FREERDP_CODEC_PLANAR | F::FREERDP_CODEC_AVC420 | F::FREERDP_CODEC_AVC444 | F::FREERDP_CODEC_NSCODEC | F::FREERDP_CODEC_INTERLEAVED)
 }
 
 /// The session context behind an rdpgfx context (GDI's, which we keep as `custom`).
@@ -401,8 +416,7 @@ unsafe extern "C" fn reset_graphics(gfx: *mut sys::RdpgfxClientContext, pdu: *co
             }
         }
         if !(*gfx).codecs.is_null() {
-            // All but planar, which keeps the size of its pictures (see crate::planar).
-            let flags = sys::freerdp_settings_get_codecs_flags(settings) & !sys::FreeRDP_CodecFlags::FREERDP_CODEC_PLANAR;
+            let flags = reset_flags(sys::freerdp_settings_get_codecs_flags(settings));
             if sys::freerdp_client_codecs_reset((*gfx).codecs, flags, w, h) == 0 {
                 return ERROR_INTERNAL_ERROR;
             }
@@ -1257,6 +1271,35 @@ mod tests {
         unsafe { install(&mut gfx) };
         assert!(gfx.ImportCacheEntry.is_none() && gfx.ExportCacheEntry.is_none());
         assert!(gfx.SolidFill.is_some() && gfx.CacheToSurface.is_some());
+    }
+
+    /// A graphics reset sizes the codecs our surface commands use, and not FreeRDP's
+    /// H.264 decoder (each surface has its own), which install frees.
+    #[test]
+    fn resets_leave_out_the_codecs_the_pipeline_doesnt_use() {
+        use sys::FreeRDP_CodecFlags as F;
+        let all = F::FREERDP_CODEC_ALL;
+        let kept = reset_flags(all);
+        for used in [F::FREERDP_CODEC_REMOTEFX, F::FREERDP_CODEC_CLEARCODEC, F::FREERDP_CODEC_PROGRESSIVE] {
+            assert_eq!(kept & used, used);
+        }
+        for unused in [F::FREERDP_CODEC_PLANAR, F::FREERDP_CODEC_AVC420, F::FREERDP_CODEC_AVC444, F::FREERDP_CODEC_NSCODEC, F::FREERDP_CODEC_INTERLEAVED] {
+            assert_eq!(kept & unused, 0);
+        }
+        // As GDI makes them for the pipeline, then installed and reset.
+        unsafe {
+            let codecs = sys::freerdp_client_codecs_new(0);
+            assert!(!codecs.is_null());
+            assert!(sys::freerdp_client_codecs_prepare(codecs, all, 640, 480) != 0);
+            // The vendored FreeRDP (built with FFmpeg) made an H.264 decoder; a system one
+            // built without H.264 has none.
+            let mut gfx = sys::RdpgfxClientContext { codecs, ..Default::default() };
+            install(&mut gfx);
+            assert!((*codecs).h264.is_null());
+            assert!(!(*codecs).rfx.is_null() && !(*codecs).clear.is_null() && !(*codecs).progressive.is_null());
+            assert!(sys::freerdp_client_codecs_reset(codecs, kept, 1920, 1080) != 0);
+            sys::freerdp_client_codecs_free(codecs);
+        }
     }
 
     #[test]
