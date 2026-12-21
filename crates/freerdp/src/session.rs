@@ -965,6 +965,10 @@ unsafe extern "C" fn pre_connect(instance: *mut sys::freerdp) -> sys::BOOL {
         if s.set_u32(sys::FreeRDP_Settings_Keys_UInt32::FreeRDP_OsMajorType, sys::OSMAJORTYPE_UNIX).is_err() {
             return 0;
         }
+        // H.264 off means AVC444 off, whichever source of settings came last (issue #32).
+        if s.no_avc444_without_h264().is_err() {
+            return 0;
+        }
         // Like Windows: Kerberos needs a host name for the TERMSRV/<host> SPN, so for an IP
         // literal Negotiate goes straight to NTLM. Otherwise every attempt waits out KDC
         // discovery (around 30 s) before falling back.
