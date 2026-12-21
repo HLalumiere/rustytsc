@@ -155,6 +155,8 @@ pub struct Gpu {
     texture: glow::Texture,
     /// Desktop (texture) size.
     size: (u32, u32),
+    /// The largest texture the GPU takes (GL_MAX_TEXTURE_SIZE), each way.
+    max_texture: u32,
     /// Uploads since mipmaps were last built.
     mips_stale: bool,
     /// Our graphics pipeline, once the server uses it (then the desktop texture is
@@ -313,6 +315,7 @@ impl Gpu {
             }
             gl.get_uniform_location(with_alpha, "src")
         };
+        let max_texture = unsafe { gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE) }.max(0) as u32;
         let keyed = unsafe { self::program(&gl, VERTEX, FRAGMENT_KEY)? };
         let key_locs = unsafe {
             gl.use_program(Some(keyed));
@@ -332,6 +335,7 @@ impl Gpu {
             vao,
             texture,
             size: (0, 0),
+            max_texture,
             mips_stale: true,
             compositor: None,
             blend,
@@ -397,6 +401,9 @@ impl Gpu {
         if damage.is_empty() && self.size == (w, h) {
             return Ok(());
         }
+        if self.size != (w, h) {
+            texture_fits(w, h, self.max_texture, "the desktop")?;
+        }
         self.make_current()?;
         let at = |x: i32, y: i32| (y as usize * w as usize + x as usize) * 4;
         let gl = &self.gl;
@@ -405,6 +412,7 @@ impl Gpu {
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
             gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, w as i32);
             if self.size != (w, h) {
+                clear_errors(gl);
                 gl.tex_image_2d(
                     glow::TEXTURE_2D,
                     0,
@@ -416,6 +424,11 @@ impl Gpu {
                     glow::UNSIGNED_BYTE,
                     Some(&desk.pixels),
                 );
+                // A texture the GPU couldn't make shows black: fall back (shm) instead.
+                if let Some(e) = gl_error(gl) {
+                    gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
+                    return Err(format!("the {w}x{h} desktop texture: {e}"));
+                }
                 self.size = (w, h);
             } else {
                 for r in damage {
@@ -1017,6 +1030,15 @@ fn read_parts(rects: &[Rect], out: (u32, u32)) -> (Vec<(Rect, usize)>, usize) {
     (parts, at)
 }
 
+/// Err if a `w`×`h` texture (`what`) is larger than the GPU takes (`max` each way; 0:
+/// unknown): it would stay incomplete and show black, with nothing said.
+fn texture_fits(w: u32, h: u32, max: u32, what: &str) -> Result<(), String> {
+    if max > 0 && (w > max || h > max) {
+        return Err(format!("{what}, {w}x{h}, is larger than this GPU's textures ({max} pixels at most each way)"));
+    }
+    Ok(())
+}
+
 /// Forget GL errors left by earlier calls, so that [`gl_error`] names the next one's.
 unsafe fn clear_errors(gl: &glow::Context) {
     // Bounded: a lost context may report errors for good.
@@ -1069,6 +1091,15 @@ mod tests {
         assert_eq!(clip_rect(r(0, 0, 100, 50), 80, 40), r(0, 0, 80, 40));
         assert_eq!(clip_rect(r(-10, 5, 30, 10), 80, 40), r(0, 5, 20, 10));
         assert_eq!(clip_rect(r(90, 50, 10, 10), 80, 40), r(80, 40, 0, 0));
+    }
+
+    #[test]
+    fn textures_past_the_gpus_limit_are_refused() {
+        assert!(texture_fits(4096, 2160, 4096, "the desktop").is_ok());
+        let e = texture_fits(5120, 1440, 4096, "the desktop").unwrap_err();
+        assert!(e.contains("5120x1440") && e.contains("4096"), "{e}");
+        assert!(texture_fits(1920, 4097, 4096, "a surface").is_err());
+        assert!(texture_fits(20000, 20000, 0, "unknown limit").is_ok());
     }
 
     #[test]
