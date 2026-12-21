@@ -104,6 +104,13 @@ The eleven issues the smoke phases filed ([#22](https://github.com/HLalumiere/ru
 - **FreeRDP:** `h264:i:0` turns AVC444 and AVC444v2 off too, from every source of settings (#32; gfx-smoke's D3b). Files pasted from the remote: the text/uri-list is percent-encoded like a local copy's, without WinPR's NUL (#29; clip-smoke's F6).
 - **Sound:** the server's Close of a stream reaches our player, seen by wrapping the instance's public `ReceiveChannelData` on rdpsnd's static channel and the audio DVCs (no vendor change), so a sound's end isn't counted as an underrun; compressed DVC data and UDP tunnels still miss it (#26; sound-smoke's G1 requires no underrun). rdpsnd's `latency` is the target plus 2 s, so its overrun check no longer drops blocks from a server whose clock runs fast (#27).
 
+## CI's smoke failures (2026-12-21, branch ci-fixes)
+Every CI run since 0.86.11 failed in the smoke job; the checks, not rustytsc, in all but U18 (#25, fixed in 0.86.14):
+- **tabs-smoke:** a tab's `Drawn` acknowledgements (Suppress Output) counted as commands to the fakes; now left out with focus, size and the pointer.
+- **gfx-smoke D6:** the play's first second may reach 4 frames in flight, none held (CI draws in software); the session's queues are checked only while the window shows (hidden from a server ignoring Suppress Output, it holds 4 by design).
+- **A25 in the live cases:** credentials are saved only once the sign-in is known to work (review finding 99), and FreeRDP's Sample server has neither NLA nor a logon notice. The credential groups (A3, A25, A26, A28, A29) now run on the remote computer, A3 and A25 with the account typed by you; consent-smoke checks the same on rt-server, now with /public (A27) and --forget (A28) after its save. 52 of the 135 cases are on the test server.
+- **Once each, left alone:** launcher-smoke's R15 (Default.rdp's title) and sound-smoke's G3 (a 100 ms gap).
+
 ## Live cases as smoke tests (2026-12-20, merged at 0.86.11)
 Phase 1 of [SMOKE-PLAN.md](SMOKE-PLAN.md), first part: the cases that need no one now run with no one there.
 - **`livetest run --unattended [--results-dir DIR]`** runs the automatic cases that need no remote computer and no hands, asks nothing, prints its progress, writes its results to DIR (never `docs/live-results`) and exits 1 when a case failed or the test server didn't start. `attended = true` marks the automatic cases that still need a click or a password (U2, U4, U5, A29); U3 is left out with U2. A case's exit check now fails when a signal ended the session, even with `exit = "any"` (H3 passed a crash). `livetest check` counts the cases on the test server, automatic and unattended.
