@@ -85,8 +85,15 @@ impl Desktop {
     }
 }
 
-/// Add `r` to a damage list, collapsing to the bounding box past [`MAX_RECTS`].
+/// Add `r` to a damage list, collapsing to the bounding box past [`MAX_RECTS`]. A
+/// rectangle already covered by one listed adds nothing, and the listed ones it covers
+/// go: the same rectangle damaged frame after frame (video, a scaled tab's whole view)
+/// stays one entry, so what is read or copied for the list isn't counted many times.
 pub fn add_damage(list: &mut Vec<Rect>, r: Rect) {
+    if list.iter().any(|l| contains(*l, r)) {
+        return;
+    }
+    list.retain(|l| !contains(r, *l));
     if list.len() >= MAX_RECTS {
         let b = list.iter().copied().fold(r, union);
         list.clear();
@@ -99,6 +106,13 @@ pub fn add_damage(list: &mut Vec<Rect>, r: Rect) {
 /// Whether any rectangle of `damage` reaches into `view`.
 pub fn touches(damage: &[Rect], view: Rect) -> bool {
     damage.iter().any(|r| r.x < view.x + view.width && view.x < r.x + r.width && r.y < view.y + view.height && view.y < r.y + r.height)
+}
+
+/// Whether `outer` covers all of `inner` (an empty `inner` counts as covered).
+fn contains(outer: Rect, inner: Rect) -> bool {
+    inner.width <= 0
+        || inner.height <= 0
+        || (outer.x <= inner.x && outer.y <= inner.y && inner.x + inner.width <= outer.x + outer.width && inner.y + inner.height <= outer.y + outer.height)
 }
 
 /// Smallest rect containing both.
@@ -200,6 +214,27 @@ mod tests {
             add_damage(&mut l, rect(i, 0, 1, 1));
         }
         assert_eq!(l, vec![rect(0, 0, MAX_RECTS as i32 + 1, 1)]);
+    }
+
+    #[test]
+    fn covered_rects_are_listed_once() {
+        let mut l = Vec::new();
+        // The same rectangle frame after frame: one entry.
+        for _ in 0..100 {
+            add_damage(&mut l, rect(0, 0, 1280, 720));
+        }
+        assert_eq!(l, vec![rect(0, 0, 1280, 720)]);
+        // Inside it: nothing new.
+        add_damage(&mut l, rect(10, 10, 5, 5));
+        assert_eq!(l, vec![rect(0, 0, 1280, 720)]);
+        // Elsewhere: kept apart; one covering both replaces them.
+        add_damage(&mut l, rect(2000, 0, 10, 10));
+        assert_eq!(l, vec![rect(0, 0, 1280, 720), rect(2000, 0, 10, 10)]);
+        add_damage(&mut l, rect(0, 0, 2010, 720));
+        assert_eq!(l, vec![rect(0, 0, 2010, 720)]);
+        // Overlapping without covering: both stay.
+        add_damage(&mut l, rect(2000, 700, 100, 100));
+        assert_eq!(l.len(), 2);
     }
 
     #[test]

@@ -449,8 +449,8 @@ impl Gpu {
         self.draw_from(target, None, src, out, None)
     }
 
-    /// As [`draw`](Self::draw), but at one texel per pixel from the top left corner, the
-    /// rest black: for an `out` one pixel wider than `src` (an odd width, the desktop's
+    /// As [`draw`](Self::draw), but at one texel per pixel from `src`'s top left corner,
+    /// the rest black: for an `out` one pixel wider than `src` (an odd width, the desktop's
     /// even), which scaling would blur (issue #28).
     pub fn draw_unscaled(&mut self, target: &mut Target, src: Rect, out: (u32, u32)) -> Result<(), String> {
         self.draw_from(target, None, src, out, Some((false, false)))
@@ -609,15 +609,7 @@ impl Gpu {
         }
         // Unscaled: the part of the picture that fits, at one texel per pixel.
         let (src, place) = match unscaled {
-            Some((right, bottom)) => {
-                let (pw, ph) = ((src.width.max(1) as u32).min(out.0), (src.height.max(1) as u32).min(out.1));
-                let sx = if right { src.width - pw as i32 } else { 0 };
-                let sy = if bottom { src.height - ph as i32 } else { 0 };
-                // GL's origin is the bottom-left corner.
-                let vx = if right { out.0 - pw } else { 0 };
-                let vy = if bottom { 0 } else { out.1 - ph };
-                (Rect { x: sx, y: sy, width: pw as i32, height: ph as i32 }, (vx as i32, vy as i32, pw as i32, ph as i32))
-            }
+            Some(anchor) => unscaled_part(src, out, anchor),
             None => (src, (0, 0, out.0 as i32, out.1 as i32)),
         };
         let (w, h) = (src.width.max(1) as u32, src.height.max(1) as u32);
@@ -784,25 +776,21 @@ impl Gpu {
             // Each rectangle into the pixel buffer, one after another. GL's rows go
             // bottom-up: read each at its mirrored place (its rows are turned round
             // when copied out).
-            let parts: Vec<(Rect, usize)> = {
-                let mut at = 0;
-                rects
-                    .iter()
-                    .map(|r| clip_rect(*r, out.0, out.1))
-                    .filter(|r| r.width > 0 && r.height > 0)
-                    .map(|r| {
-                        let p = (r, at);
-                        at += r.width as usize * 4 * r.height as usize;
-                        p
-                    })
-                    .collect()
-            };
-            let len = parts.last().map_or(0, |(r, at)| at + r.width as usize * 4 * r.height as usize);
+            let (parts, len) = read_parts(rects, out);
             let slot = (0..READS).find(|s| !h.reads.iter().any(|r| r.slot == *s)).expect("fewer than READS in flight");
             let pbo = &mut h.pbos[slot];
             gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(pbo.0));
             if len > pbo.1 {
+                // Its size counts only once it is really allocated: a failed one is
+                // tried again next time rather than read past.
+                clear_errors(gl);
                 gl.buffer_data_size(glow::PIXEL_PACK_BUFFER, len as i32, glow::STREAM_READ);
+                if let Some(e) = gl_error(gl) {
+                    pbo.1 = 0;
+                    gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
+                    gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+                    return Err(format!("a {len}-byte pixel buffer: {e}"));
+                }
                 pbo.1 = len;
             }
             gl.pixel_store_i32(glow::PACK_ALIGNMENT, 4);
@@ -997,6 +985,69 @@ impl Drop for Target {
     }
 }
 
+/// What a read-back reads of `rects` (in an `out`-sized picture): each one clipped, at
+/// its offset in the pixel buffer one after another, and the bytes in all. If they add
+/// up to more than the box around them (they overlap), the box alone: every pixel read
+/// once, and the buffer never larger than the picture.
+fn read_parts(rects: &[Rect], out: (u32, u32)) -> (Vec<(Rect, usize)>, usize) {
+    let clipped: Vec<Rect> = rects.iter().map(|r| clip_rect(*r, out.0, out.1)).filter(|r| r.width > 0 && r.height > 0).collect();
+    let area = |r: &Rect| r.width as usize * r.height as usize;
+    let sum: usize = clipped.iter().map(area).sum();
+    let boxed = clipped.iter().copied().reduce(|a, b| {
+        let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+        Rect { x, y, width: (a.x + a.width).max(b.x + b.width) - x, height: (a.y + a.height).max(b.y + b.height) - y }
+    });
+    let list = match boxed {
+        Some(b) if sum > area(&b) => vec![b],
+        _ => clipped,
+    };
+    let mut at = 0;
+    let parts = list
+        .into_iter()
+        .map(|r| {
+            let p = (r, at);
+            at += area(&r) * 4;
+            p
+        })
+        .collect();
+    (parts, at)
+}
+
+/// Forget GL errors left by earlier calls, so that [`gl_error`] names the next one's.
+unsafe fn clear_errors(gl: &glow::Context) {
+    // Bounded: a lost context may report errors for good.
+    for _ in 0..16 {
+        if gl.get_error() == glow::NO_ERROR {
+            break;
+        }
+    }
+}
+
+/// The error the calls since [`clear_errors`] raised, if any, in words.
+unsafe fn gl_error(gl: &glow::Context) -> Option<String> {
+    match gl.get_error() {
+        glow::NO_ERROR => None,
+        glow::OUT_OF_MEMORY => Some("the GPU is out of memory".into()),
+        glow::INVALID_VALUE => Some("larger than the GPU allows".into()),
+        e => Some(format!("GL error 0x{e:x}")),
+    }
+}
+
+/// For an unscaled draw: the part of `src` (already clipped to its texture) that fits in
+/// `out` at one texel per pixel, kept against the corners `anchor` names (right, bottom),
+/// and where it goes in `out` as GL's viewport (x, y from the bottom left, width,
+/// height). The part keeps `src`'s origin: a view of another monitor than the top-left
+/// one shows that monitor's pixels.
+fn unscaled_part(src: Rect, out: (u32, u32), (right, bottom): (bool, bool)) -> (Rect, (i32, i32, i32, i32)) {
+    let (pw, ph) = ((src.width.max(1) as u32).min(out.0), (src.height.max(1) as u32).min(out.1));
+    let sx = src.x + if right { src.width - pw as i32 } else { 0 };
+    let sy = src.y + if bottom { src.height - ph as i32 } else { 0 };
+    // GL's origin is the bottom-left corner.
+    let vx = if right { out.0 - pw } else { 0 };
+    let vy = if bottom { 0 } else { out.1 - ph };
+    (Rect { x: sx, y: sy, width: pw as i32, height: ph as i32 }, (vx as i32, vy as i32, pw as i32, ph as i32))
+}
+
 /// `r` clipped to a `w`×`h` desktop (empty rectangles stay empty, at the origin).
 pub fn clip_rect(r: Rect, w: u32, h: u32) -> Rect {
     let (x0, y0) = (r.x.clamp(0, w as i32), r.y.clamp(0, h as i32));
@@ -1014,5 +1065,35 @@ mod tests {
         assert_eq!(clip_rect(r(0, 0, 100, 50), 80, 40), r(0, 0, 80, 40));
         assert_eq!(clip_rect(r(-10, 5, 30, 10), 80, 40), r(0, 5, 20, 10));
         assert_eq!(clip_rect(r(90, 50, 10, 10), 80, 40), r(80, 40, 0, 0));
+    }
+
+    #[test]
+    fn read_backs_read_each_pixel_once() {
+        let r = |x, y, width, height| Rect { x, y, width, height };
+        // Apart: each read, one after another, clipped to the picture.
+        let (parts, len) = read_parts(&[r(0, 0, 10, 10), r(20, 0, 10, 10), r(95, 95, 10, 10)], (100, 100));
+        assert_eq!(parts, vec![(r(0, 0, 10, 10), 0), (r(20, 0, 10, 10), 400), (r(95, 95, 5, 5), 800)]);
+        assert_eq!(len, 900);
+        // The whole tab listed many times (a scaled tab, frames merged): read once.
+        let (parts, len) = read_parts(&[r(0, 0, 2560, 1440); 64], (2560, 1440));
+        assert_eq!(parts, vec![(r(0, 0, 2560, 1440), 0)]);
+        assert_eq!(len, 2560 * 1440 * 4);
+        // Overlapping more than the box holds: the box.
+        let (parts, _) = read_parts(&[r(0, 0, 10, 10), r(5, 0, 10, 10), r(0, 5, 15, 5)], (100, 100));
+        assert_eq!(parts, vec![(r(0, 0, 15, 10), 0)]);
+        assert_eq!(read_parts(&[r(200, 0, 5, 5)], (100, 100)), (Vec::new(), 0));
+    }
+
+    #[test]
+    fn an_unscaled_view_keeps_its_origin() {
+        let r = |x, y, width, height| Rect { x, y, width, height };
+        // The second monitor, 1366x768 at x = 2560, in a window one pixel wider: its
+        // own columns, 1:1 from the top left, the last column black.
+        assert_eq!(unscaled_part(r(2560, 0, 1366, 768), (1367, 768), (false, false)), (r(2560, 0, 1366, 768), (0, 0, 1366, 768)));
+        // A monitor below the primary, in a window a row shorter: against the bottom
+        // edge, its bottom rows; GL's viewport at the bottom.
+        assert_eq!(unscaled_part(r(0, 1080, 1920, 1080), (1920, 1079), (false, true)), (r(0, 1081, 1920, 1079), (0, 0, 1920, 1079)));
+        // A RemoteApp window, from its surface's corner, against the right edge.
+        assert_eq!(unscaled_part(r(0, 0, 800, 600), (700, 650), (true, false)), (r(100, 0, 700, 600), (0, 50, 700, 600)));
     }
 }
