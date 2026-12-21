@@ -30,7 +30,7 @@ pub enum Account {
 /// One setting's effective value for `id`, and where it comes from. `None` when no node
 /// sets it and the catalog has no default for it (an unknown key).
 pub fn setting(dir: &Directory, id: NodeId, key: &str) -> Option<(Value, Origin)> {
-    let key = key.trim().to_ascii_lowercase();
+    let key = crate::tree::canonical_key(key);
     for n in dir.chain(id) {
         if let Some(v) = n.settings.get(&key) {
             return Some((v.clone(), if n.id == id { Origin::Here } else { Origin::From(n.id) }));

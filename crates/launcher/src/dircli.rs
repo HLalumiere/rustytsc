@@ -287,9 +287,9 @@ fn print_tree(dir: &Directory, id: NodeId, depth: usize, out: &mut String) {
 /// What an `.rdp` file the user didn't save in rustytsc may bring in: asked here, as
 /// the session's consent dialog would ask before connecting it. The redirections in
 /// `allow` (`--allow=`) need no asking; without a terminal the others are refused.
-fn consent(path: &Path, file: &rdpfile::RdpFile, allow: &[Redirection]) -> rdpfile::RdpFile {
+fn consent(path: &Path, file: &rdpfile::RdpFile, allow: &[Redirection]) -> import::Kept {
     if crate::store::is_trusted_content(path, file) {
-        return file.clone();
+        return import::Kept::Own(file.clone());
     }
     let a = rdpfile::trust::assess(file);
     let (mut allowed, asked): (Vec<_>, Vec<_>) = a.redirections.iter().copied().partition(|r| allow.contains(r));
@@ -299,7 +299,7 @@ fn consent(path: &Path, file: &rdpfile::RdpFile, allow: &[Redirection]) -> rdpfi
             allowed.extend(asked);
         }
     }
-    rdpfile::trust::restrict_for_import(file, &allowed)
+    import::Kept::Foreign(rdpfile::trust::restrict_for_import(file, &allowed))
 }
 
 /// The redirections `--allow=a,b` switches name (the session's switch, here for
