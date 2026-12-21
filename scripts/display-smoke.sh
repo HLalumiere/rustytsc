@@ -270,17 +270,22 @@ look() {
     GRID_OUT=$($GRID "$W/$CASE-$1.ppm" check $(( BX + inset )) "$BY" $(( BW - 2 * inset )) $(( BH - inset )) "${D%x*}" "${D#*x}" "$inset" 0 "$corner")
 }
 # placed MODE: the frame's box sits where the desktop goes. window: the window's content
-# rect exactly; own: the window's width, down to its bottom (under the launcher's header
-# bar); tab: inside the window, at its right edge. Where it does, its margins in the
-# window are kept (MARGINS: left top right bottom), for stretched. PAD=1: the picture is
-# the parity pixel narrower than its place (an odd width), the black column at its right.
+# rect exactly; own: the window's width less the launcher's frame, down to that frame
+# (under the header bar); tab: inside the window, at its right edge. Where it does, its
+# margins in the window are kept (MARGINS: left top right bottom), for stretched. PAD=1:
+# the picture is the parity pixel narrower than its place (an odd width), the black
+# column at its right.
+# EDGE: the frame a session window keeps around the picture, on its sides and bottom,
+# while it isn't maximized (resize.rs's EDGE: the resize grips lie over it, not over the
+# desktop).
+EDGE=4
 placed() {
     local x y w h ok pad=${PAD:-0}
     RECT=$(win_rect)
     read -r x y w h <<< "$RECT"
     case $1 in
         window) [ "$BOX" = "$x $y $(( w - pad )) $h" ] ;;
-        own) [ "$BX" = "$x" ] && [ $(( BW + pad )) = "$w" ] && [ $(( BY + BH )) = $(( y + h )) ] ;;
+        own) [ "$BX" = $(( x + EDGE )) ] && [ $(( BW + pad + 2 * EDGE )) = "$w" ] && [ $(( BY + BH )) = $(( y + h - EDGE )) ] ;;
         tab) [ $(( BX + BW + pad )) = $(( x + w )) ] && [ "$BY" -ge "$y" ] && [ $(( BY + BH )) -le $(( y + h )) ] ;;
     esac
     ok=$?

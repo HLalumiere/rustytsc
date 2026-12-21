@@ -752,7 +752,9 @@ case_U2() {
         want "allowed from this file: [Clipboard]"
         has "consent: won't ask again for $SAMPLE_HOST while a file asks for no more than this" \
             && pass "U2: it won't ask again" || fail "U2: no 'consent: won't ask again for $SAMPLE_HOST …'"
-        printf '%s\t\tclipboard,printers\tclipboard\n' "$SAMPLE_HOST" | cmp -s - "$W/U2/config/rustytsc/consent" \
+        # host, gateway, asked for, allowed, KDC proxy, then the list redirections' scopes
+        # (none here): remembered.rs.
+        printf '%s\t\tclipboard,printers\tclipboard\t\tscope\n' "$SAMPLE_HOST" | cmp -s - "$W/U2/config/rustytsc/consent" \
             && pass "U2: the answer is remembered" || fail "U2: the consent file: $(cat -A "$W/U2/config/rustytsc/consent" 2> /dev/null)"
         [ "$(stat -c %a "$W/U2/config/rustytsc/consent" 2> /dev/null)" = 600 ] && pass "U2: only you can read it" || fail "U2: the consent file isn't 600"
         sleep 1; picture connected
@@ -793,7 +795,8 @@ case_U3() {
     clean_log
 }
 
-# U1: the dialog, Save As, Connect; the certificate and the account asked in the window.
+# U1: the dialog, Save As, Connect; the file's clipboard (Save As keeps a file from
+# elsewhere untrusted), the certificate and the account asked in the window.
 U1_BOX_DX=-232 U1_BOX_DY=72
 case_U1() {
     case_dirs U1 no-certificate
@@ -816,43 +819,48 @@ case_U1() {
     sleep 0.5
     [ -f "$W/U1/saved.rdp" ] && pass "U1: Save As writes the file" || fail "U1: no saved.rdp"
     decoded "$W/U1/saved.rdp" | grep -qx "some future key:s:kept" && pass "U1: it keeps the line it doesn't know" || fail "U1: the unknown line is lost"
-    local sum
-    sum=$(sha256sum < "$W/U1/saved.rdp" | cut -c1-64)
-    grep -qxF "$sum	$W/U1/saved.rdp" "$W/U1/config/rustytsc/saved-files" 2> /dev/null && pass "U1: and records it as yours (trusted)" \
-        || fail "U1: saved-files: $(cat "$W/U1/config/rustytsc/saved-files" 2> /dev/null)"
+    # The file came from elsewhere: Save As doesn't make its settings rustytsc's own
+    # (review 2026-12-20 #23), so saved-files has no line for it and Connect asks first.
+    grep -qF "$W/U1/saved.rdp" "$W/U1/config/rustytsc/saved-files" 2> /dev/null \
+        && fail "U1: Save As recorded a file rustytsc didn't make as trusted: $(cat "$W/U1/config/rustytsc/saved-files")" \
+        || pass "U1: and doesn't record it as yours (it came from elsewhere)"
     swaymsg '[title="^rustytsc - Remote Desktop Connection$"] focus' > /dev/null; sleep 0.5
     alt 49
     wait_line "session 1: started" 10 || { fail "U1: Connect didn't start a session"; return; }
-    local i cert= cred=
+    local i consent= cert= cred=
     for i in $(seq 150); do
+        if [ -z "$consent" ] && has "session 1: asks before connecting an untrusted file"; then
+            # Its Connect, as it opens (U2 is the one about the question's switches).
+            consent=1; sleep 1; picture 4-consent
+            alt 24
+        fi
         if [ -z "$cert" ] && has "session 1: asks about a certificate"; then
             cert=1; sleep 1
             # "Don't ask me again…", clicked (the question is centred in the window).
             local sx sy sw sh
             read -r sx sy sw sh <<< "$(rect_of " - rustytsc\$")"
             click $(( sx + sw / 2 + U1_BOX_DX )) $(( sy + sh / 2 + U1_BOX_DY )); sleep 0.5
-            picture 4-certificate
+            picture 5-certificate
             alt 21
         fi
         if [ -z "$cred" ] && has "session 1: asks for credentials (an account)"; then
-            cred=1; sleep 1; picture 5-account
+            cred=1; sleep 1; picture 6-account
             type_text "$SAMPLE_USER"; key 15; type_text "$SAMPLE_PASSWORD"; alt 24
         fi
         has "session 1: connected" && break
         has "session 1: ended" && break
         sleep 0.4
     done
+    [ -n "$consent" ] && pass "U1: the file's clipboard is asked about" || fail "U1: no consent question"
     [ -n "$cert" ] && pass "U1: the certificate is asked about" || fail "U1: no certificate question"
     [ -n "$cred" ] && pass "U1: the account is asked for" || fail "U1: no account question"
     if wait_line "session 1: connected" 5; then
         pass "U1: it connects"
-        sleep 1; picture 6-connected
+        sleep 1; picture 7-connected
         grep -aqE "connecting to 127\.0\.0\.1 \([0-9]+x[0-9]+\)" "$LOG" && pass "U1: the session connects to the file's computer" \
             || fail "U1: no 'connecting to 127.0.0.1 (…)'"
         titles | grep -qx "rustytsc - Remote Desktop Connection" && fail "U1: the dialog stays shown" || pass "U1: the dialog hides"
         wait_title "^$SAMPLE_HOST - rustytsc\$" 5 && pass "U1: the session's window" || fail "U1: windows: $(titles | tr '\n' ';')"
-        never "Requests access to:"
-        never "asks before connecting an untrusted file"
         local pem=$W/U1/config/freerdp/server/127.0.0.1_$SAMPLE_PORT.pem
         [ -f "$pem" ] && [ "$(openssl x509 -noout -fingerprint -sha256 -in "$pem")" = "$(openssl x509 -noout -fingerprint -sha256 -in "$W/server.crt")" ] \
             && pass "U1: 'Don't ask me again' stored the certificate" || fail "U1: no stored certificate"
@@ -1141,6 +1149,11 @@ case_U10() {
     # so the manager stays beside it.
     mkdir -p "$W/U10/Lab"
     printf 'full address:s:%s\r\nscreen mode id:i:1\r\n' "$SAMPLE_HOST" > "$W/U10/U10.rdp"
+    # The user's own file (saved-files has it, as rustytsc records a file it wrote): only
+    # then does a connection with no account sign in as its group does. A file from
+    # elsewhere gets an account of its own, asked when connecting (review 2026-12-20 #41).
+    mkdir -p "$W/U10/config/rustytsc"
+    printf '%s\t%s\n' "$(sha256sum < "$W/U10/U10.rdp" | cut -d' ' -f1)" "$(realpath "$W/U10/U10.rdp")" >> "$W/U10/config/rustytsc/saved-files"
     in_case "$BIN/rustytsc" --import="$W/U10/Lab" --import="$W/U10/U10.rdp" < /dev/null > "$W/U10/import.log" 2>&1
     in_case "$BIN/rustytsc" --list < /dev/null > "$W/U10/list1" 2>&1
     printf 'Lab/\nU10  (%s)\n' "$SAMPLE_HOST" > "$W/U10/want1"

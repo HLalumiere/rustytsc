@@ -145,9 +145,11 @@ record() {
     printf '%s\t%s\n' "$(sha256sum < "$1" | cut -d' ' -f1)" "$(realpath "$1")" >> "$H_CONFIG/rustytsc/saved-files"
 }
 # import_rtd FILE LOG [ANSWER]: --import of an exported directory, on a terminal of its own
-# that types its password and, given ANSWER, answers "Allow it for them?".
+# that, given ANSWER, answers "Allow it for them?". No password is asked: every home here
+# shares the private bus's one keyring, and the import tries the keyring's slot first
+# (dircli.rs, import_rtd), which opens A's directory file wherever it is copied.
 import_rtd() {
-    local a=(--answer "Password of" "$RTD_PASSWORD")
+    local a=()
     [ -n "${3:-}" ] && a+=(--answer "Allow it for them?" "$3")
     in_home python3 "$ROOT/tests/smoke/pty-run.py" "$2" 30 "${a[@]}" -- "$BIN/rustytsc" --import="$1"
 }
@@ -227,7 +229,7 @@ u25_export() {
     has "asks for access to" "$W/A/import-rdp.log" && { fail "U25: A's own file was asked about (see $W/A/import-rdp.log)"; return 1; }
     # The export: the directory with a password (an export is one: Store::export writes
     # a directory file that only the password opens; this one has the keyring's slot too,
-    # which an import elsewhere can't use), recorded in A as the manager records its
+    # which the other homes, sharing this keyring, open it by), recorded in A as the manager records its
     # exports.
     in_home python3 "$ROOT/tests/smoke/pty-run.py" "$W/A/password.log" 30 --answer "Directory password" "$RTD_PASSWORD" \
         --answer "Again" "$RTD_PASSWORD" -- "$BIN/rustytsc" --directory-password; rc=$?

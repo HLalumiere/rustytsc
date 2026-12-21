@@ -711,22 +711,24 @@ if [ -n "$U16_OK" ]; then
         echo "  (the app's window: $wx $wy $ww $wh on $(field "$w" 1))"
         # The size the session gets: the area in device pixels at 1.25, not at GTK's
         # whole scale 2 (the bug fixed in 435ed80; GTK reports 2 for a moment first); the
-        # area spans the window's width.
+        # area spans the window's width less the frame around it (EDGE px on each side
+        # while the window isn't maximized: resize.rs's EDGE, under the resize grips).
+        EDGE=4 ax=$(( wx + 4 )) aw=$(( ww - 8 ))
         u16_size() {
             size=$(grep -a "^host: Size { width: " "$LOG" | tail -1)
             read -r sw sh <<< "$(sed 's/.*width: \([0-9]*\), height: \([0-9]*\), scale: .*/\1 \2/' <<< "$size")"
-            [[ $size == *"scale: 1.25 }" ]] && near "$sw" $(( ww * 5 / 4 )) 2
+            [[ $size == *"scale: 1.25 }" ]] && near "$sw" $(( aw * 5 / 4 )) 2
         }
         until_ok 10 u16_size && pass "U16: the session gets the area's device size at 1.25 ($size)" \
-            || fail "U16: the size the session gets: '$size' (the window is $ww wide: $(( ww * 5 / 4 )) at 1.25)"
+            || fail "U16: the size the session gets: '$size' (the area is $aw wide in a $ww-wide window: $(( aw * 5 / 4 )) at 1.25)"
         sh=${sh:-0}
-        ym=$(( wy + wh - sh * 4 / 5 / 2 ))
-        # Clicks near both edges land near both edges of monitor 1 (2000 wide).
-        click_server $(( wx + ww - 6 )) $ym
-        want_x=$(python3 -c "print(int(($ww - 6) * 1.25 * 2000 / ${sw:-1}))")
+        ym=$(( wy + wh - EDGE - sh * 4 / 5 / 2 ))
+        # Clicks near both edges of the area land near both edges of monitor 1 (2000 wide).
+        click_server $(( ax + aw - 6 )) $ym
+        want_x=$(python3 -c "print(int(($aw - 6) * 1.25 * 2000 / ${sw:-1}))")
         near "${cx:-}" "$want_x" 3 && pass "U16: a click 6 px from the right edge lands at $cx (about $want_x) of monitor 1" \
             || fail "U16: the right-edge click landed at '${cx:-none}', not about $want_x"
-        click_server $(( wx + 5 )) $ym
+        click_server $(( ax + 5 )) $ym
         want_x=$(python3 -c "print(int(5 * 1.25 * 2000 / ${sw:-1}))")
         near "${cx:-}" "$want_x" 3 && pass "U16: a click 5 px from the left edge lands at $cx (about $want_x)" \
             || fail "U16: the left-edge click landed at '${cx:-none}', not about $want_x"
@@ -735,8 +737,8 @@ if [ -n "$U16_OK" ]; then
         wait_title '^U16 \(monitor 2 of 2\) - rustytsc$' 5 && pass "U16: Next Monitor shows monitor 2 (the title says so)" \
             || fail "U16: after Next Monitor: $(app_titles | tr '\n' ';')"
         sleep 1
-        click_server $(( wx + ww - 6 )) $ym
-        want_x=$(python3 -c "print(2000 + int(($ww - 6) * 1.25 * 1600 / ${sw:-1}))")
+        click_server $(( ax + aw - 6 )) $ym
+        want_x=$(python3 -c "print(2000 + int(($aw - 6) * 1.25 * 1600 / ${sw:-1}))")
         near "${cx:-}" "$want_x" 3 && pass "U16: on monitor 2, the right-edge click lands at $cx (about $want_x)" \
             || fail "U16: on monitor 2, the right-edge click landed at '${cx:-none}', not about $want_x"
         # The keys, pressed for real (the app forwards key codes; the session counts the
