@@ -205,10 +205,19 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
         }
         eprintln!("warning: the file's signature is invalid: {why}; connecting anyway (--trust-file)");
     }
+    let connects = !opts.list && !opts.list_devices && !opts.capabilities;
+    // FreeRDP connects only where rdpfile reads the address (see apply_rdp_file), so an
+    // address it can't read is refused here, before anyone is asked about it.
+    if let Some(f) = file.as_ref().filter(|_| connects) {
+        let effective = with_switches(&opts, &applied_file(Some(f), None, &opts.set).unwrap_or_default());
+        if let Some(a) = unreadable_address(&effective) {
+            return Err(format!("the file's address can't be read ({}). Not connecting", prompt::clean(&a, false)));
+        }
+    }
     // Ask before an untrusted file connects (see `consent`). `None`: the file is applied
     // as written (--trust-file, or no file).
     let allow = match &file {
-        Some(f) if !opts.trust_file && !opts.list && !opts.list_devices && !opts.capabilities => Some(file_consent(&opts, f)?),
+        Some(f) if !opts.trust_file && connects => Some(file_consent(&opts, f)?),
         _ => None,
     };
     // What FreeRDP gets: the file (restricted unless trusted), then `--set` on top, which
@@ -559,6 +568,21 @@ fn applied_file(file: Option<&RdpFile>, allow: Option<&[Redirection]>, set: &[St
     Some(f)
 }
 
+/// The address `f` connects to when rdpfile can't read it (the alternate address when
+/// there is one, as it wins, with any `server port`); `None` when it reads, or when the
+/// file names no computer.
+fn unreadable_address(f: &RdpFile) -> Option<String> {
+    if f.config().target.is_some() {
+        return None;
+    }
+    let given = |key: &str| f.get_str(key).filter(|a| !a.is_empty());
+    let address = given("alternate full address").or_else(|| given("full address"))?;
+    Some(match f.get_int("server port") {
+        Some(p) => format!("{address}, server port {p}"),
+        None => address.to_string(),
+    })
+}
+
 /// `file` with `/v:` and `/g:` written in, as the session applies them over it: `/v:`
 /// takes the place of both of the file's addresses.
 fn with_switches(opts: &cli::Options, file: &RdpFile) -> RdpFile {
@@ -734,6 +758,22 @@ mod tests {
         let t = a.target.unwrap();
         assert_eq!((t.host.as_str(), t.port), ("alt.example", 4000));
         assert_eq!(a.gateway.as_deref(), Some("gw.example"));
+    }
+
+    /// Review 2026-12-20 #2: an address FreeRDP would read but rdpfile can't is refused
+    /// before the consent prompt; /v: replaces it.
+    #[test]
+    fn an_unreadable_address_is_refused() {
+        let unreadable = |text: &str, args: &[&str]| {
+            let o = cli::parse(std::iter::once("f.rdp").chain(args.iter().copied()).map(String::from)).unwrap();
+            unreadable_address(&with_switches(&o, &RdpFile::parse_str(text)))
+        };
+        assert_eq!(unreadable("full address:s:a.example:3389x\n", &[]).as_deref(), Some("a.example:3389x"));
+        assert_eq!(unreadable("full address:s:a.example\nalternate full address:s:b.example:0xD3D\n", &[]).as_deref(), Some("b.example:0xD3D"));
+        assert_eq!(unreadable("full address:s:a.example\nserver port:i:70000\n", &[]).as_deref(), Some("a.example, server port 70000"));
+        assert_eq!(unreadable("full address:s:a.example:3389x\n", &["/v:b.example"]), None);
+        assert_eq!(unreadable("full address:s:a.example:3390\n", &[]), None);
+        assert_eq!(unreadable("full address:s:\n", &[]), None, "no computer: reported later as none given");
     }
 
     // Live case A6's switch half (its server half is scripts/rt-server-smoke.sh): /admin

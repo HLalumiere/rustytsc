@@ -13,7 +13,7 @@
 //! certificate check can't be disabled.
 
 use crate::sign::Signature;
-use crate::{Address, RdpFile, DEFAULT_PORT};
+use crate::{Address, RdpFile};
 
 /// A local resource an `.rdp` file can hand to the server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -217,7 +217,8 @@ pub fn restrict(file: &RdpFile, allowed: &[Redirection]) -> RdpFile {
 impl std::fmt::Display for Assessment {
     /// Multi-line plain-text summary for terminal prompts (no trailing newline).
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let show = |a: &Address| if a.port == DEFAULT_PORT { a.host.clone() } else { format!("{}:{}", a.host, a.port) };
+        // Address's own form: an IPv6 host with a port is bracketed.
+        let show = |a: &Address| a.to_string();
         let alternate = if self.full_address.is_some() { " (the file's alternate address)" } else { "" };
         match &self.target {
             Some(a) => writeln!(f, "Remote computer: {}{alternate}", show(a))?,
@@ -306,6 +307,15 @@ drivestoredirect:s:*\nredirectwebauthn:i:1\nusbdevicestoredirect:s:*\nalternate 
         let same = assess(&RdpFile::parse_str("full address:s:Host.example\nalternate full address:s:host.example:3389\n"));
         assert_eq!(same.full_address, None);
         assert!(same.to_string().starts_with("Remote computer: host.example\n"));
+    }
+
+    #[test]
+    fn an_ipv6_address_with_a_port_is_shown_bracketed() {
+        let shown = |text: &str| assess(&RdpFile::parse_str(text)).to_string();
+        assert!(shown("full address:s:[fe80::1]:4000\n").starts_with("Remote computer: [fe80::1]:4000\n"));
+        assert!(shown("full address:s:fe80::1\n").starts_with("Remote computer: fe80::1\n"));
+        let text = shown("full address:s:[fd00::1]:3390\nalternate full address:s:[fd00::2]:3391\n");
+        assert!(text.contains("Remote computer: [fd00::2]:3391 (the file's alternate address)\nFull address, not used: [fd00::1]:3390\n"), "{text}");
     }
 
     #[test]

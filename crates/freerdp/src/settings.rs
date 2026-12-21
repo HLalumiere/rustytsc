@@ -269,44 +269,35 @@ impl SettingsRef {
         for note in &devices.notes {
             eprintln!("{note}");
         }
-        let unmapped;
-        let file = if file.get("camerastoredirect").is_some() || file.get("usbdevicestoredirect").is_some() {
-            let mut f = file.clone();
-            f.remove("camerastoredirect");
-            f.remove("usbdevicestoredirect");
-            unmapped = f;
-            &unmapped
-        } else {
-            file
-        };
-        // An empty alternate address is no alternate address (as rdpfile reads it), not
-        // an empty computer name for FreeRDP.
-        let no_alternate;
-        let file = if file.get_str("alternate full address") == Some("") {
-            let mut f = file.clone();
-            f.remove("alternate full address");
-            no_alternate = f;
-            &no_alternate
-        } else {
-            file
-        };
-        let text = file.canonical_text();
-        // FreeRDP refuses an empty file (as when `--set` named only these keys).
-        if text.trim().is_empty() {
-            self.apply_catalog(file)?;
-            return self.add_devices(&devices, &present);
+        // Where to connect is rdpfile's reading of the address, the one the consent prompt
+        // shows, so FreeRDP never gets the address keys: its own parser takes ports rdpfile
+        // refuses (`3389x`, ` 3389`, `0xD3D`, `010` as octal 8) and splits IPv6 literals at
+        // their last colon. An address rdpfile can't read sets no computer, so the session
+        // refuses to connect for want of one.
+        let target = file.config().target;
+        let mut file = file.clone();
+        for key in ["camerastoredirect", "usbdevicestoredirect", "full address", "alternate full address", "server port"] {
+            file.remove(key);
         }
-        unsafe {
-            let f = sys::freerdp_client_rdp_file_new();
-            if f.is_null() {
-                return Err(Error::RdpFile);
+        let file = &file;
+        let text = file.canonical_text();
+        // FreeRDP refuses an empty file (as when `--set` named only keys it never sees).
+        if !text.trim().is_empty() {
+            unsafe {
+                let f = sys::freerdp_client_rdp_file_new();
+                if f.is_null() {
+                    return Err(Error::RdpFile);
+                }
+                let ok = sys::freerdp_client_parse_rdp_file_buffer(f, text.as_ptr(), text.len()) != 0
+                    && sys::freerdp_client_populate_settings_from_rdp_file(f, self.ptr) != 0;
+                sys::freerdp_client_rdp_file_free(f);
+                if !ok {
+                    return Err(Error::RdpFile);
+                }
             }
-            let ok = sys::freerdp_client_parse_rdp_file_buffer(f, text.as_ptr(), text.len()) != 0
-                && sys::freerdp_client_populate_settings_from_rdp_file(f, self.ptr) != 0;
-            sys::freerdp_client_rdp_file_free(f);
-            if !ok {
-                return Err(Error::RdpFile);
-            }
+        }
+        if let Some(t) = &target {
+            self.set_server(&t.host, t.port)?;
         }
         self.apply_catalog(file)?;
         self.add_devices(&devices, &present)
@@ -784,6 +775,45 @@ gatewayhostname:s:gw.example\ngatewayusagemethod:i:1\ngatewayhostname:i:0\nuse m
             s.apply_rdp_file(&file, FileTrust::Untrusted { allow: &[] }).unwrap();
             assert_eq!(s.server_hostname().as_deref(), Some(host), "{text}");
             assert_eq!(s.get_u32(U::FreeRDP_ServerPort), shown.port as u32, "{text}");
+        }
+    }
+
+    /// Review 2026-12-20 #2 and #26: FreeRDP connects to the address rdpfile shows, or to
+    /// none at all, never to its own reading of the file's address.
+    #[test]
+    fn freerdp_connects_where_rdpfile_reads_the_address() {
+        let applied = |text: &str| {
+            let file = rdpfile::RdpFile::parse_str(text);
+            let mut s = Settings::new().unwrap();
+            s.apply_client_defaults().unwrap();
+            s.apply_rdp_file(&file, FileTrust::Untrusted { allow: &[] }).unwrap();
+            let host = s.server_hostname().filter(|h| !h.is_empty());
+            let shown = rdpfile::trust::assess(&file).target;
+            (host.map(|h| (h, s.get_u32(U::FreeRDP_ServerPort))), shown.map(|a| (a.host, a.port as u32)))
+        };
+        // Ports FreeRDP's strtoll would take: no computer at all, as rdpfile shows none.
+        for text in [
+            "full address:s:attacker.example:3389x\n",
+            "full address:s:attacker.example: 3389\n",
+            "full address:s:attacker.example:0xD3D\n",
+            "full address:s:intranet.example\nalternate full address:s:attacker.example:3389x\n",
+            "full address:s:attacker.example\nserver port:i:70000\n",
+            "full address:s:attacker.example\nserver port:i:0\n",
+        ] {
+            assert_eq!(applied(text), (None, None), "{text}");
+        }
+        // What rdpfile reads, FreeRDP gets: an octal-looking port is decimal, IPv6 literals
+        // keep their colons and lose their brackets.
+        for (text, host, port) in [
+            ("full address:s:intranet.example:010\n", "intranet.example", 10),
+            ("full address:s:[fd00::5]:3390\n", "fd00::5", 3390),
+            ("full address:s:[fd00::5]\n", "fd00::5", 3389),
+            ("full address:s:fd00::5\n", "fd00::5", 3389),
+            ("full address:s:fd00::10:3389\n", "fd00::10:3389", 3389),
+            ("full address:s:a.example:3390\nserver port:i:4000\n", "a.example", 4000),
+        ] {
+            let want = Some((host.to_string(), port));
+            assert_eq!(applied(text), (want.clone(), want), "{text}");
         }
     }
 
