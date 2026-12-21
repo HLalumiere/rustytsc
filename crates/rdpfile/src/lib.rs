@@ -663,12 +663,23 @@ zz:s:a\rdrivestoredirect:s:*\rauthentication level:i:0\rfull address:s:evil.exam
         assert_eq!(f.get("blob").unwrap().value(), Ok(Value::Binary(vec![0x0a, 0x0b])));
     }
 
+    /// was, not as U+FFFD, and the first line's key still reads.
+    #[test]
+    fn a_utf8_bom_file_with_a_stray_byte_round_trips() {
+        let bytes = b"\xEF\xBB\xBFfull address:s:host\r\nusername:s:Ren\xE9\r\n";
+        let f = RdpFile::parse_bytes(bytes).unwrap();
+        assert_eq!(f.encoding(), Encoding::Latin1 { bom: true });
+        assert_eq!(f.get_str("full address"), Some("host"));
+        assert_eq!(f.get_str("username"), Some("Ren\u{E9}"));
+        assert_eq!(f.to_bytes(), bytes);
+    }
+
     #[test]
     fn windows_1252_files_keep_their_entries() {
         // 0x96 is an en dash, 0x93 0x94 curly quotes and 0xE9 é in Windows-1252 (review 85).
         let bytes = b"remoteapplicationname:s:Word \x96 Report\r\nalternate shell:s:C:\\Tools\\\x93x\x94.exe\r\nusername:s:Ren\xE9\r\nodd:s:\x81\r\n";
         let f = RdpFile::parse_bytes(bytes).unwrap();
-        assert_eq!(f.encoding(), Encoding::Latin1);
+        assert_eq!(f.encoding(), Encoding::Latin1 { bom: false });
         assert_eq!(f.get_str("remoteapplicationname"), Some("Word \u{2013} Report"));
         assert_eq!(f.get_str("alternate shell"), Some("C:\\Tools\\\u{201C}x\u{201D}.exe"));
         assert_eq!(f.get_str("username"), Some("Ren\u{E9}"));

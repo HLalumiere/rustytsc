@@ -5,10 +5,13 @@ use crate::Error;
 pub enum Encoding {
     Utf16Le { bom: bool },
     Utf8 { bom: bool },
-    /// Not valid UTF-8 and no BOM: read as Windows-1252 (old tools write this), which is
-    /// Latin-1 except that 0x80-0x9F hold characters such as €, ’, “ ” and –.
-    Latin1,
+    /// Not valid UTF-8: read as Windows-1252 (old tools write this), which is Latin-1
+    /// except that 0x80-0x9F hold characters such as €, ’, “ ” and –. `bom`: behind a
+    /// UTF-8 BOM all the same (a stray byte in a UTF-8 file), kept when written.
+    Latin1 { bom: bool },
 }
+
+const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
 
 /// What Windows-1252 puts at 0x80-0x9F. The five bytes it leaves undefined (0x81, 0x8D,
 /// 0x8F, 0x90, 0x9D) keep the C1 control character of the same value, as Windows does.
@@ -37,20 +40,24 @@ fn cp1252_byte(c: char) -> Option<u8> {
 
 /// Detect the encoding and decode. Order: UTF-16LE BOM, UTF-8 BOM, BOM-less UTF-16LE
 /// (heuristic), valid UTF-8, else Windows-1252. Fails only on invalid UTF-16 (odd length
-/// or unpaired surrogates); invalid UTF-8 after a UTF-8 BOM is replaced, not rejected.
+/// or unpaired surrogates); after a UTF-8 BOM, text that isn't valid UTF-8 is read as
+/// Windows-1252 behind the BOM, so it is written back byte for byte.
 pub(crate) fn decode(bytes: &[u8]) -> Result<(Encoding, String), Error> {
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
         return Ok((Encoding::Utf16Le { bom: true }, decode_utf16le(rest)?));
     }
-    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-        return Ok((Encoding::Utf8 { bom: true }, String::from_utf8_lossy(rest).into_owned()));
+    if let Some(rest) = bytes.strip_prefix(&UTF8_BOM) {
+        return Ok(match std::str::from_utf8(rest) {
+            Ok(s) => (Encoding::Utf8 { bom: true }, s.to_string()),
+            Err(_) => (Encoding::Latin1 { bom: true }, rest.iter().map(|&b| cp1252_char(b)).collect()),
+        });
     }
     if looks_like_utf16le(bytes) {
         return Ok((Encoding::Utf16Le { bom: false }, decode_utf16le(bytes)?));
     }
     match std::str::from_utf8(bytes) {
         Ok(s) => Ok((Encoding::Utf8 { bom: false }, s.to_string())),
-        Err(_) => Ok((Encoding::Latin1, bytes.iter().map(|&b| cp1252_char(b)).collect())),
+        Err(_) => Ok((Encoding::Latin1 { bom: false }, bytes.iter().map(|&b| cp1252_char(b)).collect())),
     }
 }
 
@@ -59,7 +66,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<(Encoding, String), Error> {
 /// characters.
 pub(crate) fn effective(enc: Encoding, text: &str) -> Encoding {
     match enc {
-        Encoding::Latin1 if text.chars().any(|c| cp1252_byte(c).is_none()) => Encoding::Utf16Le { bom: true },
+        Encoding::Latin1 { .. } if text.chars().any(|c| cp1252_byte(c).is_none()) => Encoding::Utf16Le { bom: true },
         _ => enc,
     }
 }
@@ -87,7 +94,10 @@ pub(crate) fn encode(enc: Encoding, text: &str) -> Vec<u8> {
             v
         }
         // effective() has checked that every character has a byte.
-        Encoding::Latin1 => text.chars().filter_map(cp1252_byte).collect(),
+        Encoding::Latin1 { bom } => {
+            let bom: &[u8] = if bom { &UTF8_BOM } else { &[] };
+            bom.iter().copied().chain(text.chars().filter_map(cp1252_byte)).collect()
+        }
     }
 }
 
