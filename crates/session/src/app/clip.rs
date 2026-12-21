@@ -350,8 +350,9 @@ impl App {
         }
     }
 
-    /// The server's data for the request in flight. Text and HTML convert here; images
-    /// (a bitmap to PNG can take a moment) on a helper thread.
+    /// The server's data for the request in flight. Small text and HTML convert here;
+    /// images (a bitmap to PNG can take a moment), file lists and large text on a helper
+    /// thread ([`Remote::converts_on_helper`]).
     fn on_remote_data(&mut self, format: u32, data: Option<Vec<u8>>) {
         // Late or not, this is the answer to the request in flight: it is cached.
         let Some(kind) = self.clip.reply() else { return };
@@ -362,8 +363,8 @@ impl App {
             return;
         };
         let files = self.session.as_ref().map(|s| s.clipboard_files());
-        match (remote, data, &self.tx) {
-            (Remote::Dib(_) | Remote::Files(_), Some(d), Some(tx)) => {
+        match (data, &self.tx) {
+            (Some(d), Some(tx)) if remote.converts_on_helper(d.len()) => {
                 let tx = tx.clone();
                 std::thread::spawn(move || {
                     // An answer always goes back, None if the conversion panicked: the
@@ -373,7 +374,7 @@ impl App {
                             let mut notice = crate::notify::Paste::default();
                             f.uris_from_server(&d, &mut |c| notice.update(c))
                         }),
-                        _ => remote.to_local(&d),
+                        _ => remote.to_local(d),
                     }))
                     .unwrap_or_else(|_| {
                         eprintln!("clipboard: converting the remote data failed");
@@ -382,7 +383,7 @@ impl App {
                     let _ = tx.send(Event::Clip(ClipEvent::Converted { kind, request, data }));
                 });
             }
-            (_, data, _) => self.serve_remote(kind, request, data.and_then(|d| remote.to_local(&d))),
+            (data, _) => self.serve_remote(kind, request, data.and_then(|d| remote.to_local(d))),
         }
     }
 

@@ -40,14 +40,33 @@ pub fn to_ansi_text(s: &str) -> Vec<u8> {
 /// CF_UNICODETEXT bytes to UTF-8 with LF line ends. Stops at the first NUL; an odd
 /// trailing byte and invalid surrogates are replaced, never rejected.
 pub fn from_unicode_text(b: &[u8]) -> String {
-    let units: Vec<u16> =
-        b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
-    String::from_utf16_lossy(&units).replace("\r\n", "\n")
+    let units = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0);
+    lf_lines(char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)))
 }
 
 /// CF_TEXT bytes (read as Latin-1) to UTF-8 with LF line ends. Stops at the first NUL.
 pub fn from_ansi_text(b: &[u8]) -> String {
-    b.iter().take_while(|&&c| c != 0).map(|&c| c as char).collect::<String>().replace("\r\n", "\n")
+    lf_lines(b.iter().take_while(|&&c| c != 0).map(|&c| c as char))
+}
+
+/// `chars` as a string with each CRLF made LF, in one pass (as `replace("\r\n", "\n")`
+/// would, without building the string twice: remote text can be tens of MB).
+fn lf_lines(chars: impl Iterator<Item = char>) -> String {
+    let mut out = String::new();
+    let mut cr = false;
+    for c in chars {
+        if cr && c != '\n' {
+            out.push('\r');
+        }
+        cr = c == '\r';
+        if !cr {
+            out.push(c);
+        }
+    }
+    if cr {
+        out.push('\r');
+    }
+    out
 }
 
 #[cfg(test)]
@@ -86,6 +105,17 @@ mod tests {
     fn ansi() {
         assert_eq!(to_ansi_text("é\n€"), vec![0xE9, b'\r', b'\n', b'?', 0]);
         assert_eq!(from_ansi_text(&[0xE9, b'\r', b'\n', b'x', 0, b'y']), "é\nx");
+    }
+
+    /// Review 2026-12-20 #68: the one-pass CRLF to LF gives what `replace` gives, lone
+    /// CRs and runs of them included.
+    #[test]
+    fn line_ends_as_replace_makes_them() {
+        for s in ["", "\r", "\n", "\r\n", "\r\r\n", "\r\n\r\n", "a\rb", "a\r\r", "x\r\n\ry\r", "\n\r", "é\r\n🎉\r"] {
+            assert_eq!(lf_lines(s.chars()), s.replace("\r\n", "\n"), "{s:?}");
+            let w: Vec<u8> = s.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            assert_eq!(from_unicode_text(&w), s.replace("\r\n", "\n"), "{s:?}");
+        }
     }
 
 }

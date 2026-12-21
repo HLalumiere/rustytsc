@@ -26,6 +26,10 @@ const MAX_PIXELS: u64 = 64 * 1024 * 1024;
 /// screenshot is about 33 MB).
 pub const MAX_DATA: usize = 64 << 20;
 
+/// Remote text and HTML up to this size convert where they arrive (a few ms at most);
+/// larger, on a helper thread.
+const CONVERT_HERE: usize = 1 << 20;
+
 /// Our ids for the registered formats we offer the server (any unused id ≥ 0xC000).
 pub const OUR_HTML: u32 = 0xC0F0;
 pub const OUR_PNG: u32 = 0xC0F1;
@@ -101,16 +105,31 @@ impl Remote {
     }
 
     /// The server's data in this format, as bytes for a local paste (UTF-8 text, HTML,
-    /// PNG). `None` if it doesn't convert.
-    pub fn to_local(self, data: &[u8]) -> Option<Vec<u8>> {
+    /// PNG). `None` if it doesn't convert. PNG and RTF are the server's bytes, kept
+    /// (up to [`MAX_DATA`]: not copied).
+    pub fn to_local(self, mut data: Vec<u8>) -> Option<Vec<u8>> {
         match self {
-            Remote::Unicode => Some(crate::cliptext::from_unicode_text(data).into_bytes()),
-            Remote::Ansi(_) => Some(crate::cliptext::from_ansi_text(data).into_bytes()),
-            Remote::Html(_) => cf_to_html(data).map(String::into_bytes),
-            Remote::Rtf(_) => Some(until_nul(data).to_vec()).filter(|d| d.starts_with(br"{\rtf")),
-            Remote::Png(_) => data.starts_with(b"\x89PNG").then(|| data.to_vec()),
-            Remote::Dib(_) => dib_to_png(data),
+            Remote::Unicode => Some(crate::cliptext::from_unicode_text(&data).into_bytes()),
+            Remote::Ansi(_) => Some(crate::cliptext::from_ansi_text(&data).into_bytes()),
+            Remote::Html(_) => cf_to_html(&data).map(String::into_bytes),
+            Remote::Rtf(_) => {
+                data.truncate(until_nul(&data).len());
+                data.starts_with(br"{\rtf").then_some(data)
+            }
+            Remote::Png(_) => data.starts_with(b"\x89PNG").then_some(data),
+            Remote::Dib(_) => dib_to_png(&data),
             Remote::Files(_) => None,
+        }
+    }
+
+    /// Whether converting `len` bytes of this format is left to a helper thread: images
+    /// (a bitmap to PNG takes a moment), file lists (they may be copied first), and text
+    /// or HTML large enough to hold up drawing and input. PNG and RTF need no work.
+    pub fn converts_on_helper(self, len: usize) -> bool {
+        match self {
+            Remote::Dib(_) | Remote::Files(_) => true,
+            Remote::Unicode | Remote::Ansi(_) | Remote::Html(_) => len > CONVERT_HERE,
+            Remote::Rtf(_) | Remote::Png(_) => false,
         }
     }
 }
@@ -452,13 +471,30 @@ mod tests {
         assert_eq!(Kind::of_mime("UTF8_STRING"), Some(Kind::Text));
         assert_eq!(Kind::Text.pick(&["STRING".into(), "text/plain;charset=utf-8".into()]), Some("text/plain;charset=utf-8"));
         // RTF passes through, without Windows' NUL; NUL-terminated again for the server.
-        assert_eq!(Remote::Rtf(1).to_local(b"{\\rtf1 hi}\0junk").as_deref(), Some(&b"{\\rtf1 hi}"[..]));
-        assert_eq!(Remote::Rtf(1).to_local(b"not rtf"), None);
+        assert_eq!(Remote::Rtf(1).to_local(b"{\\rtf1 hi}\0junk".to_vec()).as_deref(), Some(&b"{\\rtf1 hi}"[..]));
+        assert_eq!(Remote::Rtf(1).to_local(b"not rtf".to_vec()), None);
         let (kind, to_rtf) = local_request(OUR_RTF).unwrap();
         assert_eq!((kind, to_rtf(b"{\\rtf1 x}").unwrap()), (Kind::Rtf, b"{\\rtf1 x}\0".to_vec()));
         assert_eq!(Kind::of_mime("text/rtf"), Some(Kind::Rtf));
         // A PNG that isn't one is refused both ways.
-        assert_eq!(Remote::Png(1).to_local(b"GIF89a"), None);
+        assert_eq!(Remote::Png(1).to_local(b"GIF89a".to_vec()), None);
+        assert_eq!(Remote::Png(1).to_local(b"\x89PNG\r\n".to_vec()).as_deref(), Some(&b"\x89PNG\r\n"[..]));
+    }
+
+    /// Review 2026-12-20 #68: what takes work, or may be large, converts off the
+    /// Wayland thread.
+    #[test]
+    fn large_or_slow_conversions_go_to_a_helper() {
+        for r in [Remote::Dib(8), Remote::Files(0xC0A1)] {
+            assert!(r.converts_on_helper(0));
+        }
+        for r in [Remote::Unicode, Remote::Ansi(1), Remote::Html(0xC0A0)] {
+            assert!(!r.converts_on_helper(CONVERT_HERE));
+            assert!(r.converts_on_helper(CONVERT_HERE + 1));
+        }
+        for r in [Remote::Png(0xC0A2), Remote::Rtf(0xC0A3)] {
+            assert!(!r.converts_on_helper(MAX_DATA));
+        }
     }
 
     #[test]
