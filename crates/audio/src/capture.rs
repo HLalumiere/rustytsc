@@ -2,11 +2,18 @@
 //! once as the server sent it and once as it went to the sound server, to see (and hear)
 //! where a sound problem comes from. Recording starts at the first audible sample (the
 //! server may send silence for a long time first), with half a second before it.
+//!
+//! What is played is added from the sound server's real-time callback, so nothing there
+//! may wait: the room is made up front, and the file is written by a thread of the
+//! capture's own, made with it. Writing 1.7 MB in the callback made PipeWire play a
+//! quantum of silence (sound-smoke's G3 heard it on CI).
 
 use std::collections::VecDeque;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{sync_channel, SyncSender};
+use std::thread::JoinHandle;
 
 /// Seconds kept per stream.
 pub const SECONDS: u32 = 10;
@@ -25,6 +32,15 @@ pub struct Capture {
     /// Before the first audible sample: the last [`PRE_MS`], then `None` once started.
     pre: Option<VecDeque<i16>>,
     written: bool,
+    /// The thread that writes the file, and how the samples get to it.
+    writer: Option<(SyncSender<Vec<i16>>, JoinHandle<()>)>,
+}
+
+/// What the writer thread needs to write and name the file.
+struct Target {
+    path: PathBuf,
+    rate: u32,
+    channels: u16,
 }
 
 impl Capture {
@@ -40,7 +56,30 @@ impl Capture {
 
     pub fn new(path: PathBuf, rate: u32, channels: u16) -> Self {
         let max = rate as usize * usize::from(channels) * SECONDS as usize;
-        Self { path, rate, channels, max, data: Vec::new(), pre: Some(VecDeque::new()), written: false }
+        let keep = (rate * PRE_MS / 1000) as usize * usize::from(channels);
+        // One file's samples at most: the channel holds them without allocating.
+        let (tx, rx) = sync_channel::<Vec<i16>>(1);
+        let target = Target { path: path.clone(), rate, channels };
+        let writer = std::thread::Builder::new()
+            .name("audio-capture".into())
+            .spawn(move || {
+                if let Ok(data) = rx.recv() {
+                    target.write(&data);
+                }
+            })
+            .ok()
+            .map(|h| (tx, h));
+        Self {
+            path,
+            rate,
+            channels,
+            max,
+            data: Vec::with_capacity(max),
+            // Room for what is kept, and for a callback's block on top before it's cut.
+            pre: Some(VecDeque::with_capacity(keep + 16_384)),
+            written: false,
+            writer,
+        }
     }
 
     /// Add samples; the file is written once [`SECONDS`] are in.
@@ -76,26 +115,37 @@ impl Capture {
         }
     }
 
+    /// Hand the samples to the writer thread (without waiting), or write them here if
+    /// there is none.
     fn write(&mut self) {
         self.written = true;
-        match self.save() {
-            Ok(()) => eprintln!("audio: captured {:.1} s to {}", self.seconds(), self.path.display()),
+        let data = std::mem::take(&mut self.data);
+        match &self.writer {
+            Some((tx, _)) => {
+                let _ = tx.try_send(data);
+            }
+            None => Target { path: self.path.clone(), rate: self.rate, channels: self.channels }.write(&data),
+        }
+    }
+}
+
+impl Target {
+    fn write(&self, data: &[i16]) {
+        let seconds = data.len() as f64 / f64::from(self.rate) / f64::from(self.channels);
+        match self.save(data) {
+            Ok(()) => eprintln!("audio: captured {seconds:.1} s to {}", self.path.display()),
             Err(e) => eprintln!("audio: couldn't write {}: {e}", self.path.display()),
         }
     }
 
-    fn seconds(&self) -> f64 {
-        self.data.len() as f64 / f64::from(self.rate) / f64::from(self.channels)
-    }
-
     /// A new file only (never through a link someone left at the name, in a shared
     /// temporary directory), readable by us alone: it holds the session's sound.
-    fn save(&self) -> std::io::Result<()> {
+    fn save(&self, data: &[i16]) -> std::io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         let file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&self.path)?;
         let mut f = std::io::BufWriter::new(file);
-        f.write_all(&wav_header(self.rate, self.channels, self.data.len()))?;
-        for s in &self.data {
+        f.write_all(&wav_header(self.rate, self.channels, data.len()))?;
+        for s in data {
             f.write_all(&s.to_le_bytes())?;
         }
         f.flush()
@@ -103,10 +153,15 @@ impl Capture {
 }
 
 impl Drop for Capture {
-    /// A stream shorter than [`SECONDS`] is written when it closes.
+    /// A stream shorter than [`SECONDS`] is written when it closes; either way the file
+    /// is complete when this returns (the stream closes outside the real-time callback).
     fn drop(&mut self) {
         if !self.written && !self.data.is_empty() {
             self.write();
+        }
+        if let Some((tx, h)) = self.writer.take() {
+            drop(tx);
+            let _ = h.join();
         }
     }
 }
@@ -134,6 +189,29 @@ fn wav_header(rate: u32, channels: u16, samples: usize) -> [u8; 44] {
 mod tests {
     use super::*;
 
+    /// On the real-time thread: adding, up to the block that fills it, allocates nothing,
+    /// and the file is written by the capture's own thread, not the caller.
+    #[test]
+    fn a_full_capture_is_written_off_the_callers_thread() {
+        let path = std::env::temp_dir().join(format!("rustytsc-capture-test-{}-rt.wav", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut c = Capture::new(path.clone(), 1000, 2);
+        let block = [500i16; 256];
+        let (silence, loud) = ([0i16; 256], &block[..]);
+        let made = crate::alloc_count::allocations(|| {
+            c.add(&silence);
+            for _ in 0..80 {
+                c.add(loud); // 20,000 samples fill it (1000 Hz × 2 ch × 10 s) by the 79th
+            }
+        });
+        assert_eq!(made, 0, "allocations while adding");
+        assert!(c.written);
+        drop(c);
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(bytes.len(), 44 + 2 * 20_000);
+        std::fs::remove_file(&path).unwrap();
+    }
+
     #[test]
     fn writes_a_wav_once_full_or_dropped() {
         let dir = std::env::temp_dir();
@@ -142,6 +220,8 @@ mod tests {
         c.add(&[0; 40]); // silence: only the last 0.5 s (5 frames) is kept
         c.add(&[1000; 150]);
         c.add(&[2000; 100]); // only 40 more fit (10 Hz × 2 ch × 10 s = 200)
+        c.add(&[3000; 10]); // full: nothing more
+        drop(c); // the writer thread is done once it's dropped
         let bytes = std::fs::read(&path).unwrap();
         assert_eq!(&bytes[0..4], b"RIFF");
         assert_eq!(&bytes[8..12], b"WAVE");
