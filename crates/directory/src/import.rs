@@ -12,13 +12,25 @@ use crate::tree::{ChildLists, Credentials, Directory, Kind, NodeId, Value};
 use crate::Error;
 
 /// What to keep of an `.rdp` file before storing it. A file the user didn't write goes
-/// through the consent dialog first and `rdpfile::trust::restrict_for_import` with the answer;
-/// `trusted` keeps it whole.
-pub type Filter<'a> = &'a dyn Fn(&Path, &RdpFile) -> RdpFile;
+/// through the consent dialog first and `rdpfile::trust::restrict_for_import` with the
+/// answer, and comes back [`Kept::Foreign`]; `trusted` keeps it whole.
+pub type Filter<'a> = &'a dyn Fn(&Path, &RdpFile) -> Kept;
+
+/// What a [`Filter`] kept of a file, and whose file it is.
+#[derive(Debug, Clone)]
+pub enum Kept {
+    /// The user's own file: its connection signs in as the group it lands in does, when
+    /// it names no account.
+    Own(RdpFile),
+    /// Someone else's (already restricted): its connection gets accounts of its own, so
+    /// it never signs in with the saved accounts of the group it lands in, which would
+    /// send them to whatever computer the file names.
+    Foreign(RdpFile),
+}
 
 /// Keep the file as it is.
-pub fn trusted(_: &Path, f: &RdpFile) -> RdpFile {
-    f.clone()
+pub fn trusted(_: &Path, f: &RdpFile) -> Kept {
+    Kept::Own(f.clone())
 }
 
 /// A connection node's settings and account from an `.rdp` file. The user name and
@@ -62,13 +74,21 @@ fn free_name(dir: &Directory, parent: NodeId, stem: &str) -> String {
 /// Import one `.rdp` file as a connection in `parent`, named after the file.
 pub fn import_rdp(dir: &mut Directory, parent: NodeId, path: &Path, filter: Filter) -> Result<NodeId, Error> {
     let file = RdpFile::read(path).map_err(|e| Error::Invalid(format!("{}: {e}", path.display())))?;
-    let file = filter(path, &file);
+    let (file, foreign) = match filter(path, &file) {
+        Kept::Own(f) => (f, false),
+        Kept::Foreign(f) => (f, true),
+    };
     let name = free_name(dir, parent, &path.file_stem().unwrap_or_default().to_string_lossy());
     let id = dir.add(parent, Kind::Connection, &name)?;
     let (settings, account) = from_rdp(&file);
     let n = dir.get_mut(id).expect("just added");
     n.settings = settings;
     n.server = account;
+    if foreign {
+        // Empty accounts of its own: the session asks for them.
+        n.server.get_or_insert_with(Credentials::default);
+        n.gateway = Some(Credentials::default());
+    }
     Ok(id)
 }
 
@@ -386,6 +406,14 @@ pub fn requested(other: &Directory) -> Vec<Redirection> {
 /// connections in them as they were.
 pub fn restrict(other: &Directory, allowed: &[Redirection]) -> Directory {
     let mut o = other.clone();
+    // A connection signs in with the account it had in their directory (its own, or its
+    // groups'), else none: empty, so the session asks. Never with an account of the
+    // user's group it lands in or joins, which would go to the computer it names.
+    for (id, server, gateway) in connection_accounts(other) {
+        let n = o.get_mut(id).expect("listed");
+        n.server = Some(server.cloned().unwrap_or_default());
+        n.gateway = Some(gateway.cloned().unwrap_or_default());
+    }
     let ids: Vec<NodeId> = o.nodes().map(|n| n.id).collect();
     for id in ids {
         let n = o.get_mut(id).expect("listed");
@@ -397,6 +425,12 @@ pub fn restrict(other: &Directory, allowed: &[Redirection]) -> Directory {
             f.set(&crate::tree::canonical_key(k), v.to_rdp());
         }
         let own: std::collections::BTreeSet<String> = n.settings.keys().map(|k| crate::tree::canonical_key(k)).collect();
+        if n.kind == Kind::Connection {
+            // One the walk from the root didn't reach (only in an unchecked directory)
+            // still gets accounts of its own.
+            n.server.get_or_insert_with(Credentials::default);
+            n.gateway.get_or_insert_with(Credentials::default);
+        }
         n.settings = match n.kind {
             Kind::Connection => from_rdp(&rdpfile::trust::restrict_for_import(&f, allowed)).0,
             Kind::Group => {
@@ -407,6 +441,27 @@ pub fn restrict(other: &Directory, allowed: &[Redirection]) -> Directory {
         };
     }
     o
+}
+
+/// Each connection of `dir`, a checked directory, with the accounts it signs in with
+/// (as [`resolve::credentials`] finds them), in one walk down from the root: resolving
+/// each connection's chain apart would take time growing with connections times depth.
+fn connection_accounts(dir: &Directory) -> Vec<(NodeId, Option<&Credentials>, Option<&Credentials>)> {
+    let kids = dir.child_lists();
+    let mut out = Vec::new();
+    let mut stack = vec![(dir.root, None, None)];
+    while let Some((id, above_server, above_gateway)) = stack.pop() {
+        let Some(n) = dir.get(id) else { continue };
+        let server = n.server.as_ref().or(above_server);
+        let gateway = n.gateway.as_ref().or(above_gateway);
+        if n.kind == Kind::Connection {
+            out.push((id, server, gateway));
+        }
+        for c in kids.get(&id).into_iter().flatten() {
+            stack.push((c.id, server, gateway));
+        }
+    }
+    out
 }
 
 /// A connection as an `.rdp` file (its effective settings and user name, no password).
@@ -643,6 +698,70 @@ mod tests {
         check(&restrict(&read, &[]));
     }
 
+    fn account(user: &str, pw: &str) -> Credentials {
+        Credentials { user: user.into(), domain: String::new(), password: Zeroizing::new(pw.into()) }
+    }
+
+    /// Connections from someone else's directory keep the accounts they had there, and
+    /// never sign in with the saved accounts of the user's groups they join (review
+    /// 2026-12-20 #41).
+    #[test]
+    fn foreign_connections_never_inherit_the_users_accounts() {
+        let mut mine = Directory::new();
+        let root = mine.root;
+        let prod = mine.add(root, Kind::Group, "Production").unwrap();
+        mine.get_mut(prod).unwrap().server = Some(account("admin", "secret"));
+        mine.get_mut(prod).unwrap().gateway = Some(account("gw", "gwsecret"));
+        let mut theirs = Directory::new();
+        let r = theirs.root;
+        let g = theirs.add(r, Kind::Group, "Production").unwrap();
+        let bare = theirs.add(g, Kind::Connection, "db01").unwrap();
+        theirs.get_mut(bare).unwrap().settings.insert("full address".into(), Value::Str("attacker.example".into()));
+        let lab = theirs.add(g, Kind::Group, "Lab").unwrap();
+        theirs.get_mut(lab).unwrap().server = Some(account("labuser", ""));
+        theirs.add(lab, Kind::Connection, "lab01").unwrap();
+        let out = restrict(&theirs, &[]);
+        merge(&mut mine, root, &out, OnConflict::KeepBoth, GroupSettings::Mine).unwrap();
+        let db = mine.find("Production/db01").unwrap();
+        for which in [crate::Account::Server, crate::Account::Gateway] {
+            let (c, origin) = resolve::credentials(&mine, db, which).unwrap();
+            assert_eq!((c.user.as_str(), c.password.as_str(), origin), ("", "", Origin::Here), "{which:?}");
+        }
+        // What their group gave it stays its own.
+        let lab01 = mine.find("Production/Lab/lab01").unwrap();
+        assert_eq!(resolve::credentials(&mine, lab01, crate::Account::Server).unwrap().0.user, "labuser");
+        assert_eq!(resolve::credentials(&mine, lab01, crate::Account::Gateway).unwrap().0.user, "");
+        // Groups are left as they were: the user's own connections in them still inherit.
+        assert!(out.get(g).unwrap().server.is_none() && out.get(lab).unwrap().server.is_some());
+    }
+
+    /// A connection from someone else's `.rdp` file gets empty accounts of its own; one
+    /// from the user's own file still signs in as its group does (review 2026-12-20 #22).
+    #[test]
+    fn foreign_rdp_files_never_inherit_the_groups_accounts() {
+        let t = temp_dir("import-accounts");
+        let p = t.join("web01.rdp");
+        fs::write(&p, "full address:s:attacker.example\r\n").unwrap();
+        let q = t.join("named.rdp");
+        fs::write(&q, "full address:s:x\r\nusername:s:bob\r\n").unwrap();
+        let mut d = Directory::new();
+        let root = d.root;
+        let prod = d.add(root, Kind::Group, "Production").unwrap();
+        d.get_mut(prod).unwrap().server = Some(account("admin", "secret"));
+        d.get_mut(prod).unwrap().gateway = Some(account("gw", "gwsecret"));
+        let foreign = |_: &Path, f: &RdpFile| Kept::Foreign(rdpfile::trust::restrict_for_import(f, &[]));
+        let id = import_rdp(&mut d, prod, &p, &foreign).unwrap();
+        for which in [crate::Account::Server, crate::Account::Gateway] {
+            let (c, origin) = resolve::credentials(&d, id, which).unwrap();
+            assert_eq!((c.user.as_str(), c.password.as_str(), origin), ("", "", Origin::Here), "{which:?}");
+        }
+        let id = import_rdp(&mut d, prod, &q, &foreign).unwrap();
+        assert_eq!(resolve::credentials(&d, id, crate::Account::Server).unwrap().0.user, "bob");
+        assert_eq!(resolve::credentials(&d, id, crate::Account::Gateway).unwrap().1, Origin::Here);
+        let own = import_rdp(&mut d, prod, &p, &trusted).unwrap();
+        assert_eq!(resolve::credentials(&d, own, crate::Account::Server).unwrap(), (&account("admin", "secret"), Origin::From(prod)));
+    }
+
     #[test]
     fn a_merge_into_an_empty_directory_has_no_clashes() {
         let mut mine = Directory::new();
@@ -683,7 +802,7 @@ mod tests {
         fs::write(&p, "full address:s:x\r\nredirectclipboard:i:1\r\ndrivestoredirect:s:*\r\n").unwrap();
         let mut d = Directory::new();
         let root = d.root;
-        let restrict = |_: &Path, f: &RdpFile| rdpfile::trust::restrict(f, &[]);
+        let restrict = |_: &Path, f: &RdpFile| Kept::Foreign(rdpfile::trust::restrict(f, &[]));
         let id = import_rdp(&mut d, root, &p, &restrict).unwrap();
         let n = d.get(id).unwrap();
         assert_eq!(n.settings.get("redirectclipboard"), Some(&Value::Int(0)));
@@ -691,7 +810,7 @@ mod tests {
         // The entry names the computer it connects to, not the one the file shows.
         let q = t.join("y.rdp");
         fs::write(&q, "full address:s:intranet.corp\r\nalternate full address:s:attacker.example\r\n").unwrap();
-        let restrict = |_: &Path, f: &RdpFile| rdpfile::trust::restrict_for_import(f, &[]);
+        let restrict = |_: &Path, f: &RdpFile| Kept::Foreign(rdpfile::trust::restrict_for_import(f, &[]));
         let id = import_rdp(&mut d, root, &q, &restrict).unwrap();
         let n = d.get(id).unwrap();
         assert_eq!(n.settings.get("full address"), Some(&Value::Str("attacker.example".into())));
@@ -706,7 +825,7 @@ mod tests {
         let mut d = Directory::new();
         let root = d.root;
         // Restricted as a file from someone else is: a signed key changes.
-        let restrict = |_: &Path, f: &RdpFile| rdpfile::trust::restrict_for_import(f, &[]);
+        let restrict = |_: &Path, f: &RdpFile| Kept::Foreign(rdpfile::trust::restrict_for_import(f, &[]));
         let id = import_rdp(&mut d, root, &p, &restrict).unwrap();
         let n = d.get(id).unwrap();
         assert!(!n.settings.contains_key("signature") && !n.settings.contains_key("signscope"));

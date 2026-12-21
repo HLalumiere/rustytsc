@@ -1496,9 +1496,9 @@ impl Manager {
             // questions, or was unreadable then) comes in whole only if it is the very
             // file rustytsc saved, else restricted.
             let filter = move |p: &std::path::Path, file: &rdpfile::RdpFile| match answers.iter().find(|(a, _)| a == p) {
-                Some((_, allowed)) => rdpfile::trust::restrict_for_import(file, allowed),
-                None if crate::store::is_trusted_content(p, file) => file.clone(),
-                None => rdpfile::trust::restrict_for_import(file, &[]),
+                Some((_, allowed)) => directory::import::Kept::Foreign(rdpfile::trust::restrict_for_import(file, allowed)),
+                None if crate::store::is_trusted_content(p, file) => directory::import::Kept::Own(file.clone()),
+                None => directory::import::Kept::Foreign(rdpfile::trust::restrict_for_import(file, &[])),
             };
             let Some(l) = m.launcher() else { return };
             // The group may have gone while the dialogs were up: then the top.
