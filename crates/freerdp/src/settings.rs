@@ -410,6 +410,10 @@ impl SettingsRef {
         // with the RD Gateway's credentials: one question, and a mistyped password gets
         // the retry. FreeRDP's default is off.
         self.set_bool(B::FreeRDP_GatewayUseSameCredentials, true)?;
+        // And without `redirectprinters` it shares the printers, as mstsc does and the
+        // consent prompt asks about; FreeRDP's default is off. An untrusted file gets them
+        // only if allowed: rdpfile::trust::restrict writes `redirectprinters:i:0` otherwise.
+        self.set_bool(B::FreeRDP_RedirectPrinters, true)?;
         self.set_u32(U::FreeRDP_OsMajorType, sys::OSMAJORTYPE_UNIX)?;
         // Keyboard layout 0 ("none"): the session keeps the input languages of the remote
         // user's profile instead of adding ours, so the server's culture decides how keys
@@ -647,6 +651,29 @@ mod tests {
         assert!(with(&format!("{gateway}promptcredentialonce:i:1\n"), FileTrust::Trusted));
         assert!(!with(&format!("{gateway}promptcredentialonce:i:0\n"), FileTrust::Trusted));
         assert!(!with(&format!("{gateway}promptcredentialonce:i:0\n"), FileTrust::Untrusted { allow: &[] }));
+    }
+
+    /// Review 2026-12-20 consent follow-up: a file without `redirectprinters` shares the
+    /// printers, as mstsc does and the editor shows; an untrusted one only when allowed.
+    #[test]
+    fn printers_are_shared_unless_the_file_says_not() {
+        use rdpfile::trust::Redirection;
+        let with = |text: &str, trust: FileTrust<'_>| {
+            let mut s = Settings::new().unwrap();
+            s.apply_client_defaults().unwrap();
+            s.apply_rdp_file(&rdpfile::RdpFile::parse_str(text), trust).unwrap();
+            s.get_bool(B::FreeRDP_RedirectPrinters)
+        };
+        let file = "full address:s:h\n";
+        assert!(with(file, FileTrust::Trusted), "mstsc's default");
+        assert!(!with(&format!("{file}redirectprinters:i:0\n"), FileTrust::Trusted));
+        assert!(!with(&format!("{file}disableprinterredirection:i:1\n"), FileTrust::Trusted), "the old key wins");
+        // What the consent prompt asks about, and what an answer gives.
+        assert!(Redirection::Printers.requested_by(&rdpfile::RdpFile::parse_str(file)));
+        assert!(!with(file, FileTrust::Untrusted { allow: &[] }), "not allowed");
+        assert!(!with(file, FileTrust::Untrusted { allow: &[Redirection::Clipboard] }));
+        assert!(with(file, FileTrust::Untrusted { allow: &[Redirection::Printers] }));
+        assert!(!with(&format!("{file}redirectprinters:i:0\n"), FileTrust::Untrusted { allow: &[Redirection::Printers] }));
     }
 
     #[test]
