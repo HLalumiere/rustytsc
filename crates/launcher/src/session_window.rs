@@ -30,7 +30,8 @@ pub fn open(l: &Rc<Launcher>, v: &Viewport, size: Option<(u32, u32)>) -> adw::Ap
     let win = adw::ApplicationWindow::builder().application(&l.app).title(title(&v.name(), v.monitor())).build();
     win.set_widget_name(WINDOW_NAME);
     let (w, h) = logical_size(size);
-    win.set_default_size(w, h + HEADER);
+    // The frame around the picture (sides and bottom) while the window isn't maximized.
+    win.set_default_size(w + 2 * crate::resize::EDGE, h + HEADER + crate::resize::EDGE);
 
     let header = crate::manager::header_bar();
     let menu = gio::Menu::new();
@@ -53,19 +54,22 @@ pub fn open(l: &Rc<Launcher>, v: &Viewport, size: Option<(u32, u32)>) -> adw::Ap
 
     let view = adw::ToolbarView::new();
     view.add_top_bar(&header);
-    view.set_content(Some(v.widget()));
-    // Resize grips just inside the edges, as the manager has.
-    win.set_content(Some(&crate::resize::with_grips(win.upcast_ref(), &view)));
+    // Resize grips just inside the edges, as the manager has, but over a thin frame
+    // around the picture rather than over it: the pointer must reach the desktop's
+    // last rows and columns (an auto-hide taskbar, the Start button's corner).
+    let frame = crate::resize::frame(win.upcast_ref(), v.widget());
+    view.set_content(Some(&frame));
+    win.set_content(Some(&crate::resize::with_thin_grips(win.upcast_ref(), &view)));
 
     // The window's actions hold it and the viewport weakly: GTK keeps a window's
     // actions after the window goes, and they would keep the viewport (its textures,
     // its shared picture buffers) alive for good.
     {
-        let (l, view, win2) = (l.clone(), view.downgrade(), win.downgrade());
+        let (l, frame, win2) = (l.clone(), frame.downgrade(), win.downgrade());
         add_action(&win, v, "to-tab", move |v| {
             // Taken out, the window goes without ending the session, and a tab shows it.
-            if let Some(view) = view.upgrade() {
-                view.set_content(None::<&gtk::Widget>);
+            if let Some(frame) = frame.upgrade() {
+                frame.set_child(None::<&gtk::Widget>);
             }
             if let Some(w) = win2.upgrade() {
                 w.destroy();
