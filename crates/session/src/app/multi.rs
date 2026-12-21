@@ -365,6 +365,8 @@ impl App {
         let surface = win.window.wl_surface();
         super::mark_opaque(compositor, surface, t, Some(win.size));
         surface.frame(qh, surface.clone());
+        // Only that part of the window goes to the compositor again.
+        t.set_damage(&damage);
         match g.draw(t, view, out) {
             Ok(()) => {
                 win.frame_pending = true;
