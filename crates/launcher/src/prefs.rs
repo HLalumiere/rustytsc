@@ -7,7 +7,7 @@ use std::rc::{Rc, Weak};
 use std::time::Duration;
 
 use adw::prelude::*;
-use gtk::glib;
+use gtk::{gio, glib};
 
 use crate::app::Launcher;
 
@@ -262,12 +262,16 @@ fn change_password(l: &Rc<Launcher>, over: &adw::PreferencesDialog, set: bool, d
             done();
             let apply = {
                 let (lw, ow) = (Rc::downgrade(&l), over.downgrade());
-                move |pw: Option<zeroize::Zeroizing<String>>| {
+                move |derived: Option<Result<directory::DerivedPassword, directory::Error>>| {
                     let Some(l) = lw.upgrade() else { return };
-                    let r = l.store_mut().as_mut().map(|s| s.set_password(pw.as_deref().map(String::as_str), Some(&directory::keyring::Keyring)));
+                    let is_set = derived.is_some();
+                    let r = match derived.transpose() {
+                        Ok(derived) => l.store_mut().as_mut().map(|s| s.set_derived_password(derived, Some(&directory::keyring::Keyring))),
+                        Err(e) => Some(Err(e)),
+                    };
                     match r {
                         Some(Ok(())) => {
-                            let line = format!("preferences: the directory's password {}\n", if pw.is_some() { "is set" } else { "is removed" });
+                            let line = format!("preferences: the directory's password {}\n", if is_set { "is set" } else { "is removed" });
                             eprint!("{line}");
                             l.directory_slots_changed();
                             let (done, ow) = (done.clone(), ow.clone());
@@ -289,9 +293,14 @@ fn change_password(l: &Rc<Launcher>, over: &adw::PreferencesDialog, set: bool, d
                     "rustytsc asks for it when the desktop keyring can't open your connections directory, and after the directory locks. Type it twice.",
                     "_Set",
                     move |pw| {
-                        if let Some(pw) = pw {
-                            apply(Some(pw));
-                        }
+                        let Some(pw) = pw else { return };
+                        // Its key derivation (Argon2id, 64 MiB, a few hundred
+                        // milliseconds) runs off the main thread, which draws the
+                        // sessions shown in tabs.
+                        glib::spawn_future_local(async move {
+                            let derived = gio::spawn_blocking(move || directory::DerivedPassword::new(&pw)).await.unwrap_or_else(|_| Err(directory::Error::Invalid("it stopped unexpectedly".into())));
+                            apply(Some(derived));
+                        });
                     },
                 );
                 d.present(Some(&over));
