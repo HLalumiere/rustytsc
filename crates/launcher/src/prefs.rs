@@ -3,11 +3,12 @@
 //! from a file or the command line show, how long the connections directory stays open
 //! without use, and the directory's password.
 
+use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 
 use adw::prelude::*;
-use gtk::glib;
+use gtk::{gio, glib};
 
 use crate::app::Launcher;
 
@@ -80,10 +81,11 @@ impl Prefs {
         crate::store::config_dir().and_then(|d| std::fs::read_to_string(d.join("app.toml")).ok()).map_or_else(Prefs::default, |t| Prefs::parse(&t))
     }
 
+    /// Through a new file renamed over the old one: a partial `app.toml` would read as
+    /// the defaults.
     pub fn save(self) -> std::io::Result<()> {
         let d = crate::store::config_dir().ok_or_else(|| std::io::Error::other("no home folder"))?;
-        std::fs::DirBuilder::new().recursive(true).create(&d)?;
-        std::fs::write(d.join("app.toml"), self.to_toml())
+        crate::store::write_private(&d.join("app.toml"), self.to_toml().as_bytes()).map_err(std::io::Error::other)
     }
 }
 
@@ -110,25 +112,42 @@ pub fn watch(win: &impl IsA<gtk::Widget>, launcher: Weak<Launcher>) {
     win.add_controller(c);
 }
 
-/// `text` as `row`'s tooltip, over its title and subtitle only (not its controls).
-fn tip(row: &impl IsA<gtk::Widget>, text: &str) {
-    let text = text.to_owned();
+/// `text` as `row`'s tooltip, over its title and subtitle only (not its controls). The
+/// text returned can be changed later: a row gets one handler, as the first one that
+/// answers wins.
+fn tip(row: &impl IsA<gtk::Widget>, text: &str) -> Rc<RefCell<String>> {
+    let text = Rc::new(RefCell::new(text.to_owned()));
+    let shown = text.clone();
     row.set_has_tooltip(true);
     row.connect_query_tooltip(move |w, x, y, keyboard, t| {
         if !keyboard && crate::window::over_control(w.upcast_ref(), x, y) {
             return false;
         }
-        t.set_text(Some(&text));
+        t.set_text(Some(&shown.borrow()));
         true
     });
+    text
 }
 
 fn lock_label(minutes: u32) -> String {
     match minutes {
         0 => "Never".into(),
         60 => "1 hour".into(),
+        m if m % 60 == 0 => format!("{} hours", m / 60),
+        1 => "1 minute".into(),
         m => format!("{m} minutes"),
     }
+}
+
+/// The idle times to offer: [`LOCK_CHOICES`], and `current` among them in its place when
+/// it isn't one (a time typed in app.toml), so the list shows what the lock uses.
+fn lock_choices(current: u32) -> Vec<u32> {
+    let mut v = LOCK_CHOICES.to_vec();
+    if !v.contains(&current) {
+        v.push(current);
+        v.sort_unstable();
+    }
+    v
 }
 
 /// The preferences dialog, over `parent`.
@@ -164,10 +183,11 @@ pub fn show(l: &Rc<Launcher>, parent: &impl IsA<gtk::Widget>) {
     page.add(&windows);
 
     let directory = adw::PreferencesGroup::builder().title("Connections directory").build();
-    let labels: Vec<String> = LOCK_CHOICES.iter().map(|&m| lock_label(m)).collect();
+    let choices = lock_choices(p.lock_minutes);
+    let labels: Vec<String> = choices.iter().map(|&m| lock_label(m)).collect();
     let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
     let lock = adw::ComboRow::builder().title("Lock it after").subtitle("This long without using rustytsc's windows").model(&gtk::StringList::new(&labels)).build();
-    lock.set_selected(LOCK_CHOICES.iter().position(|&m| m == p.lock_minutes).unwrap_or(0) as u32);
+    lock.set_selected(choices.iter().position(|&m| m == p.lock_minutes).unwrap_or(0) as u32);
     let password = adw::ActionRow::builder().title("Password").build();
     let set = gtk::Button::builder().valign(gtk::Align::Center).build();
     let remove = gtk::Button::builder().label("_Remove").use_underline(true).valign(gtk::Align::Center).tooltip_text("Only the keyring opens the directory").build();
@@ -180,6 +200,7 @@ pub fn show(l: &Rc<Launcher>, parent: &impl IsA<gtk::Widget>) {
     page.add(&directory);
     d.add(&page);
 
+    let lock_tip = tip(&lock, "");
     // The rows that follow the directory: whether it exists, has a password, has a keyring slot.
     let refresh = {
         let (lock, password, set, remove, lw) = (lock.clone(), password.clone(), set.clone(), remove.clone(), Rc::downgrade(l));
@@ -188,12 +209,12 @@ pub fn show(l: &Rc<Launcher>, parent: &impl IsA<gtk::Widget>) {
             let exists = directory::default_path().exists();
             let (has_password, has_keyring) = l.store().as_ref().map_or((l.is_locked(), false), |s| (s.has_password(), s.has_keyring()));
             lock.set_sensitive(has_password);
-            let lock_tip = "Never: it stays open while rustytsc runs.\nA time: after that long without a key or click in rustytsc's windows, the directory is forgotten until you type its password; connections stay connected.";
-            if has_password {
-                tip(&lock, lock_tip);
+            let text = "Never: it stays open while rustytsc runs.\nA time: after that long without a key or click in rustytsc's windows, the directory is forgotten until you type its password; connections stay connected.";
+            *lock_tip.borrow_mut() = if has_password {
+                text.to_string()
             } else {
-                tip(&lock, &format!("{lock_tip}\n\nOnly when the directory has a password: the keyring would open it again without asking."));
-            }
+                format!("{text}\n\nOnly when the directory has a password: the keyring would open it again without asking.")
+            };
             password.set_sensitive(exists);
             password.set_subtitle(if !exists {
                 "No connections directory yet"
@@ -233,7 +254,7 @@ pub fn show(l: &Rc<Launcher>, parent: &impl IsA<gtk::Widget>) {
         let save = save.clone();
         tray.connect_active_notify(move |r| save(&|p| p.tray = r.is_active()));
     }
-    lock.connect_selected_notify(move |r| save(&|p| p.lock_minutes = LOCK_CHOICES.get(r.selected() as usize).copied().unwrap_or(0)));
+    lock.connect_selected_notify(move |r| save(&|p| p.lock_minutes = choices.get(r.selected() as usize).copied().unwrap_or(0)));
     {
         let (lw, dw, refresh) = (Rc::downgrade(l), d.downgrade(), refresh.clone());
         set.connect_clicked(move |_| {
@@ -262,12 +283,16 @@ fn change_password(l: &Rc<Launcher>, over: &adw::PreferencesDialog, set: bool, d
             done();
             let apply = {
                 let (lw, ow) = (Rc::downgrade(&l), over.downgrade());
-                move |pw: Option<zeroize::Zeroizing<String>>| {
+                move |derived: Option<Result<directory::DerivedPassword, directory::Error>>| {
                     let Some(l) = lw.upgrade() else { return };
-                    let r = l.store_mut().as_mut().map(|s| s.set_password(pw.as_deref().map(String::as_str), Some(&directory::keyring::Keyring)));
+                    let is_set = derived.is_some();
+                    let r = match derived.transpose() {
+                        Ok(derived) => l.store_mut().as_mut().map(|s| s.set_derived_password(derived, Some(&directory::keyring::Keyring))),
+                        Err(e) => Some(Err(e)),
+                    };
                     match r {
                         Some(Ok(())) => {
-                            let line = format!("preferences: the directory's password {}\n", if pw.is_some() { "is set" } else { "is removed" });
+                            let line = format!("preferences: the directory's password {}\n", if is_set { "is set" } else { "is removed" });
                             eprint!("{line}");
                             l.directory_slots_changed();
                             let (done, ow) = (done.clone(), ow.clone());
@@ -289,9 +314,14 @@ fn change_password(l: &Rc<Launcher>, over: &adw::PreferencesDialog, set: bool, d
                     "rustytsc asks for it when the desktop keyring can't open your connections directory, and after the directory locks. Type it twice.",
                     "_Set",
                     move |pw| {
-                        if let Some(pw) = pw {
-                            apply(Some(pw));
-                        }
+                        let Some(pw) = pw else { return };
+                        // Its key derivation (Argon2id, 64 MiB, a few hundred
+                        // milliseconds) runs off the main thread, which draws the
+                        // sessions shown in tabs.
+                        glib::spawn_future_local(async move {
+                            let derived = gio::spawn_blocking(move || directory::DerivedPassword::new(&pw)).await.unwrap_or_else(|_| Err(directory::Error::Invalid("it stopped unexpectedly".into())));
+                            apply(Some(derived));
+                        });
                     },
                 );
                 d.present(Some(&over));
@@ -327,6 +357,17 @@ mod tests {
         assert_eq!(Prefs::parse("auto_lock_minutes = 100000").lock_minutes, 24 * 60);
         assert!(!Prefs::parse("minimize_to_tray = \"yes\"").tray);
         assert_eq!(Prefs::default(), Prefs { start: Start::Dialog, files_open: FilesOpen::Window, lock_minutes: 0, tray: false });
+    }
+
+    #[test]
+    fn a_time_from_app_toml_is_offered_as_it_is() {
+        assert_eq!(lock_choices(15), LOCK_CHOICES);
+        assert_eq!(lock_choices(20), [0, 5, 10, 15, 20, 30, 60]);
+        assert_eq!(lock_choices(24 * 60), [0, 5, 10, 15, 30, 60, 24 * 60]);
+        assert_eq!(lock_label(20), "20 minutes");
+        assert_eq!(lock_label(24 * 60), "24 hours");
+        assert_eq!(lock_label(1), "1 minute");
+        assert_eq!(lock_label(60), "1 hour");
     }
 
     #[test]

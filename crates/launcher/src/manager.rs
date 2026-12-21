@@ -1370,7 +1370,7 @@ impl Manager {
                 loop {
                     let (d, row) = crate::prompts::file_password(&name, wrong);
                     let answer = d.choose_future(Some(&m.win)).await;
-                    let pw = zeroize::Zeroizing::new(row.text().to_string());
+                    let pw = crate::prompts::secret_text(&row);
                     row.set_text("");
                     if answer != "ok" {
                         break;

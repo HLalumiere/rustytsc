@@ -207,6 +207,47 @@ fn line(fields: &[&str]) -> Zeroizing<String> {
     out
 }
 
+/// Marks a field [`line_within`] cut short.
+const CUT: &str = "[...]";
+
+/// The bytes `c` takes in a line once escaped.
+fn escaped_len(c: char) -> usize {
+    match c {
+        '\\' | '\t' | '\n' => 2,
+        '\r' => 0,
+        c => c.len_utf8(),
+    }
+}
+
+/// [`line`], its longest fields cut short (ending in [`CUT`]) until it fits in
+/// [`MAX_LINE`]: the reader refuses a longer line, and the question in it would go
+/// unanswered. The text comes from the server (a certificate's names can print to
+/// tens of kilobytes) or from a file.
+fn line_within(fields: &[&str]) -> Zeroizing<String> {
+    let size = |f: &str| f.chars().map(escaped_len).sum::<usize>();
+    let mut fields: Vec<std::borrow::Cow<str>> = fields.iter().map(|f| std::borrow::Cow::Borrowed(*f)).collect();
+    loop {
+        // The fields, a tab between each, and the newline.
+        let total = fields.iter().map(|f| size(f)).sum::<usize>() + fields.len();
+        if total <= MAX_LINE {
+            break;
+        }
+        let Some((i, longest)) = fields.iter().enumerate().map(|(i, f)| (i, size(f))).max_by_key(|&(_, n)| n) else { break };
+        // What the longest keeps, on a character boundary, with room for the mark.
+        let mut room = longest.saturating_sub(total - MAX_LINE + CUT.len());
+        let mut cut = String::new();
+        for c in fields[i].chars() {
+            let Some(left) = room.checked_sub(escaped_len(c)) else { break };
+            room = left;
+            cut.push(c);
+        }
+        cut.push_str(CUT);
+        fields[i] = std::borrow::Cow::Owned(cut);
+    }
+    let refs: Vec<&str> = fields.iter().map(|f| f.as_ref()).collect();
+    line(&refs)
+}
+
 /// Undo [`line`]'s escaping of one field (never longer than its input, so sized once).
 fn unescape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -285,9 +326,9 @@ impl ToLauncher {
     pub fn encode(&self) -> Zeroizing<String> {
         match self {
             Self::Credentials { id, kind, host, user, retry, remember } => {
-                line(&["credentials", &id.to_string(), kind.name(), host, user, b(*retry), b(*remember)])
+                line_within(&["credentials", &id.to_string(), kind.name(), host, user, b(*retry), b(*remember)])
             }
-            Self::Certificate { id, host, port, gateway, subject, issuer, fingerprint, previous, changed, mismatch, allow_always } => line(&[
+            Self::Certificate { id, host, port, gateway, subject, issuer, fingerprint, previous, changed, mismatch, allow_always } => line_within(&[
                 "certificate",
                 &id.to_string(),
                 host,
@@ -302,15 +343,15 @@ impl ToLauncher {
                 b(*allow_always),
             ]),
             Self::Consent { id, heading, summary, host, requested, preset, remember } => {
-                line(&["consent", &id.to_string(), heading, summary, host, &requested.join(","), &preset.join(","), b(*remember)])
+                line_within(&["consent", &id.to_string(), heading, summary, host, &requested.join(","), &preset.join(","), b(*remember)])
             }
-            Self::Gateway { id, consent, text, ask } => line(&["gateway", &id.to_string(), b(*consent), text, b(*ask)]),
+            Self::Gateway { id, consent, text, ask } => line_within(&["gateway", &id.to_string(), b(*consent), text, b(*ask)]),
             Self::Status(s) => match s {
-                Status::Connecting { host } => line(&["connecting", host]),
-                Status::Connected => line(&["connected"]),
-                Status::Reconnecting { attempt, max } => line(&["reconnecting", &attempt.to_string(), &max.to_string()]),
-                Status::Cancelled => line(&["cancelled"]),
-                Status::Ended { ok, message } => line(&["ended", b(*ok), message]),
+                Status::Connecting { host } => line_within(&["connecting", host]),
+                Status::Connected => line_within(&["connected"]),
+                Status::Reconnecting { attempt, max } => line_within(&["reconnecting", &attempt.to_string(), &max.to_string()]),
+                Status::Cancelled => line_within(&["cancelled"]),
+                Status::Ended { ok, message } => line_within(&["ended", b(*ok), message]),
             },
         }
     }
@@ -440,6 +481,13 @@ impl<R: Read> LineReader<R> {
                 Err(e) => return Err(e),
             }
         }
+    }
+}
+
+impl<R> LineReader<R> {
+    /// The stream read from (to shut it down when reading stops).
+    pub fn get_ref(&self) -> &R {
+        &self.inner
     }
 }
 
@@ -592,6 +640,44 @@ mod tests {
     fn debug_hides_the_password() {
         let a = CredAnswer { user: "u".into(), password: Secret::new("hunter2".into()), remember: false };
         assert!(!format!("{a:?}").contains("hunter2"));
+    }
+
+    #[test]
+    fn requests_too_long_for_a_line_are_cut_to_fit() {
+        // A certificate whose names print to more than a line holds.
+        let subject = format!("CN={}", "s".repeat(40 * 1024));
+        let issuer = format!("O={}", "i\\".repeat(20 * 1024));
+        let m = ToLauncher::Certificate {
+            id: 3,
+            host: "pc.example".into(),
+            port: 3389,
+            gateway: false,
+            subject: subject.clone(),
+            issuer: issuer.clone(),
+            fingerprint: "ab:cd".into(),
+            previous: String::new(),
+            changed: false,
+            mismatch: true,
+            allow_always: true,
+        };
+        let line = m.encode();
+        assert!(line.len() <= MAX_LINE, "{}", line.len());
+        let read = LineReader::new(line.as_bytes()).read_line().unwrap().unwrap();
+        let Some(ToLauncher::Certificate { host, subject: s, issuer: i, fingerprint, mismatch, .. }) = ToLauncher::decode(&read) else { panic!("not a certificate") };
+        assert_eq!((host.as_str(), fingerprint.as_str(), mismatch), ("pc.example", "ab:cd", true));
+        // The longest (the issuer, its backslashes escaped) is cut, the other kept whole.
+        assert_eq!(s, subject);
+        assert!(i.ends_with(CUT) && issuer.starts_with(&i[..i.len() - CUT.len()]), "{}", i.len());
+        // Cut no more than needed: the line is nearly full.
+        assert!(line.len() > MAX_LINE - 16, "{}", line.len());
+        // Multi-byte characters are cut on a boundary.
+        let m = ToLauncher::Gateway { id: 1, consent: true, text: "é".repeat(MAX_LINE), ask: true };
+        let line = m.encode();
+        assert!(line.len() <= MAX_LINE);
+        assert!(matches!(ToLauncher::decode(&line), Some(ToLauncher::Gateway { text, .. }) if text.ends_with(CUT)));
+        // A line that fits is left alone.
+        let m = ToLauncher::Gateway { id: 1, consent: true, text: "terms".into(), ask: true };
+        assert_eq!(m.encode().as_str(), "gateway\t1\t1\tterms\t1\n");
     }
 
     #[test]

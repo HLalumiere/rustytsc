@@ -70,14 +70,31 @@ pub struct Tray {
     /// Stops watching the watcher (which brings the windows back if it goes). A closure:
     /// gio's `WatcherId` for names can't be named.
     unwatch: Option<Box<dyn FnOnce()>>,
-    /// The windows hidden there, brought back together.
-    hidden: RefCell<Vec<glib::WeakRef<gtk::Window>>>,
+    /// The windows hidden there, brought back together, each with its handler that
+    /// notices when something else shows it again.
+    hidden: Rc<RefCell<Vec<Hidden>>>,
+    launcher: Weak<Launcher>,
+}
+
+struct Hidden {
+    win: glib::WeakRef<gtk::Window>,
+    shown: glib::SignalHandlerId,
+}
+
+impl Hidden {
+    /// The window, still open, and no longer watched.
+    fn release(self) -> Option<gtk::Window> {
+        let w = self.win.upgrade()?;
+        w.disconnect(self.shown);
+        Some(w)
+    }
 }
 
 impl Tray {
     /// Show the icon; clicking it calls the launcher's `show_from_tray`.
     pub fn new(launcher: Weak<Launcher>) -> Option<Tray> {
         let back = launcher.clone();
+        let owner = launcher.clone();
         let info = gio::DBusNodeInfo::for_xml(ITEM_XML).ok()?.lookup_interface("org.kde.StatusNotifierItem")?;
         // A connection of its own: the watcher drops the item when it closes.
         let address = gio::dbus_address_get_for_bus_sync(gio::BusType::Session, gio::Cancellable::NONE).ok()?;
@@ -135,23 +152,52 @@ impl Tray {
         });
         eprintln!("tray: icon shown");
         let unwatch: Box<dyn FnOnce()> = Box::new(move || gio::bus_unwatch_name(watch));
-        Some(Tray { bus, object: Some(object), unwatch: Some(unwatch), hidden: Default::default() })
+        Some(Tray { bus, object: Some(object), unwatch: Some(unwatch), hidden: Default::default(), launcher: owner })
     }
 
-    /// Hide `win` there.
+    /// Hide `win` there. Shown again by something else (`rustytsc --manager`, a
+    /// session's end), it is no longer the tray's; with none left there, the icon goes.
     pub fn hide(&self, win: &gtk::Window) {
         crate::surfaces::hide(win);
-        self.hidden.borrow_mut().push(win.downgrade());
+        let (hidden, launcher) = (Rc::downgrade(&self.hidden), self.launcher.clone());
+        let shown = win.connect_visible_notify(move |w| {
+            let Some(hidden) = hidden.upgrade() else { return };
+            if !w.is_visible() {
+                return;
+            }
+            let mine = {
+                let mut list = hidden.borrow_mut();
+                let at = list.iter().position(|h| h.win.upgrade().as_ref() == Some(w));
+                at.map(|i| list.remove(i))
+            };
+            // Disconnected after the borrow: this handler is the one it removes.
+            if let Some(h) = mine {
+                h.release();
+            }
+            if hidden.borrow().is_empty() {
+                let (hidden, launcher) = (Rc::downgrade(&hidden), launcher.clone());
+                glib::idle_add_local_once(move || {
+                    // Still this tray, and still nothing in it (no window hidden meanwhile).
+                    if let (Some(hidden), Some(l)) = (hidden.upgrade(), launcher.upgrade()) {
+                        if hidden.borrow().is_empty() {
+                            l.show_from_tray();
+                        }
+                    }
+                });
+            }
+        });
+        self.hidden.borrow_mut().push(Hidden { win: win.downgrade(), shown });
     }
 
     /// Whether `win` is hidden there.
     pub fn holds(&self, win: &gtk::Window) -> bool {
-        self.hidden.borrow().iter().any(|w| w.upgrade().as_ref() == Some(win))
+        !win.is_visible() && self.hidden.borrow().iter().any(|h| h.win.upgrade().as_ref() == Some(win))
     }
 
     /// The windows hidden there, still open.
     pub fn take_hidden(&self) -> Vec<gtk::Window> {
-        self.hidden.borrow_mut().drain(..).filter_map(|w| w.upgrade()).collect()
+        let taken: Vec<Hidden> = self.hidden.borrow_mut().drain(..).collect();
+        taken.into_iter().filter_map(Hidden::release).collect()
     }
 }
 
@@ -163,15 +209,23 @@ impl Drop for Tray {
         if let Some(o) = self.object.take() {
             let _ = self.bus.unregister_object(o);
         }
+        for h in self.hidden.borrow_mut().drain(..) {
+            h.release();
+        }
         // The watcher drops the item when its connection goes.
         self.bus.close(gio::Cancellable::NONE, |_| {});
         eprintln!("tray: icon gone");
     }
 }
 
+/// The window properties whose change makes GTK's window controls rebuild their buttons
+/// (gtkwindowcontrols.c), the minimize one with its own action again.
+const REBUILDS: [&str; 6] = ["deletable", "icon-name", "modal", "resizable", "scale-factor", "transient-for"];
+
 /// Make `win`'s minimize button (GTK's, in its header bar) call `win.minimize-to-tray`
 /// instead, which the launcher gives it. GTK rebuilds the buttons when the layout
-/// changes, so this runs again then.
+/// changes, when the desktop's button layout changes, and when one of [`REBUILDS`]
+/// changes (the dialog's Show Options makes it resizable), so this runs again then.
 pub fn hook_minimize(win: &gtk::Window) {
     fn apply(w: &gtk::Widget) {
         if w.is::<gtk::WindowControls>() {
@@ -204,6 +258,43 @@ pub fn hook_minimize(win: &gtk::Window) {
             hook_controls(&child);
             c = child.next_sibling();
         }
+    }
+    // After GTK's rebuild, once however many changes come together.
+    let pending = Rc::new(Cell::new(false));
+    let again = move |w: &gtk::Window| {
+        if !pending.replace(true) {
+            let (pending, w) = (pending.clone(), w.downgrade());
+            glib::idle_add_local_once(move || {
+                pending.set(false);
+                if let Some(w) = w.upgrade() {
+                    apply(w.upcast_ref());
+                }
+            });
+        }
+    };
+    {
+        let again = again.clone();
+        win.connect_notify_local(None, move |w, p| {
+            if REBUILDS.contains(&p.name()) {
+                again(w);
+            }
+        });
+    }
+    {
+        let w = win.downgrade();
+        let settings = win.settings();
+        let id = settings.connect_gtk_decoration_layout_notify(move |_| {
+            if let Some(w) = w.upgrade() {
+                again(&w);
+            }
+        });
+        // The settings outlive the window.
+        let id = RefCell::new(Some(id));
+        win.connect_destroy(move |_| {
+            if let Some(id) = id.take() {
+                settings.disconnect(id);
+            }
+        });
     }
     let hooked = Rc::new(Cell::new(false));
     win.connect_map(move |w| {

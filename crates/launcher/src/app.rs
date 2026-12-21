@@ -574,7 +574,15 @@ impl Launcher {
         let (tx, rx) = async_channel::unbounded::<ToLauncher>();
         std::thread::spawn(move || {
             let mut r = LineReader::new(reader);
-            while let Ok(Some(line)) = r.read_line() {
+            loop {
+                let line = match r.read_line() {
+                    Ok(Some(line)) => line,
+                    Ok(None) => break,
+                    Err(e) => {
+                        eprintln!("session {id}: its socket stops here: {e}");
+                        break;
+                    }
+                };
                 match ToLauncher::decode(&line) {
                     Some(m) => {
                         if tx.send_blocking(m).is_err() {
@@ -584,6 +592,10 @@ impl Launcher {
                     None => eprintln!("session {id}: a line that isn't a message"),
                 }
             }
+            // Nothing more is read: the session's question would wait for good on a
+            // socket the launcher still holds open. Shut down, it reads the end, cancels
+            // and ends, which the child watch still sees.
+            let _ = r.get_ref().shutdown(std::net::Shutdown::Both);
         });
         let me = self.me.clone();
         glib::spawn_future_local(async move {

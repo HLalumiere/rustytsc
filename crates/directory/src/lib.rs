@@ -11,7 +11,7 @@ pub mod store;
 pub mod tree;
 
 pub use resolve::{Account, Origin};
-pub use store::{default_path, Secrets, Store};
+pub use store::{default_path, DerivedPassword, Secrets, Store};
 pub use tree::{Credentials, Directory, Kind, Node, NodeId, Value};
 
 use std::path::{Path, PathBuf};
