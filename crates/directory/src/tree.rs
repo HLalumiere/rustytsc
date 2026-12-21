@@ -378,10 +378,28 @@ impl Directory {
             None => return Err(Error::Invalid("no such group".into())),
         }
         let mut n = Node::new(Some(parent), kind, name);
-        n.order = self.children(parent).last().map_or(0, |l| l.order + 1);
+        n.order = self.next_order(parent, None);
         let id = n.id;
         self.push(n);
         Ok(id)
+    }
+
+    /// The position after the last of `parent`'s children (`except` left out). When the
+    /// last one's is u32::MAX (only a crafted file's), the children are renumbered 0..n
+    /// first, keeping their order, so the next one still goes last.
+    fn next_order(&mut self, parent: NodeId, except: Option<NodeId>) -> u32 {
+        let max = self.nodes.iter().filter(|n| n.parent == Some(parent) && Some(n.id) != except).map(|n| n.order).max();
+        match max {
+            None => 0,
+            Some(m) if m < u32::MAX => m + 1,
+            Some(_) => {
+                let ids: Vec<NodeId> = self.children(parent).iter().map(|n| n.id).filter(|id| Some(*id) != except).collect();
+                for (i, id) in ids.iter().enumerate() {
+                    self.get_mut(*id).expect("a sibling").order = i as u32;
+                }
+                ids.len() as u32
+            }
+        }
     }
 
     pub fn rename(&mut self, id: NodeId, name: &str) -> Result<(), Error> {
@@ -458,8 +476,7 @@ impl Directory {
         for n in copies {
             self.push(n);
         }
-        // The largest order among its siblings: the same as from `children`, without sorting.
-        let order = self.nodes.iter().filter(|n| n.parent == Some(parent) && n.id != top).map(|n| n.order + 1).max().unwrap_or(0);
+        let order = self.next_order(parent, Some(top));
         self.get_mut(top).expect("just added").order = order;
         top
     }
@@ -992,6 +1009,25 @@ mod tests {
         let n = d.get(c).unwrap();
         assert_eq!(n.settings.get("use multimon"), Some(&Value::Int(1)));
         assert!(n.server.is_none() && n.notes.is_empty());
+    }
+
+    /// A crafted position of u32::MAX neither overflows nor puts the next entry first:
+    /// it goes last, after the others renumbered in their order (review 2026-12-20 #38).
+    #[test]
+    fn the_largest_position_still_adds_at_the_end() {
+        let (mut d, prod, eu, _) = sample();
+        let z = d.add(prod, Kind::Connection, "a-last").unwrap();
+        d.get_mut(z).unwrap().order = u32::MAX;
+        let d = Directory::from_json(&d.to_json()).unwrap();
+        let mut e = d.clone();
+        e.add(prod, Kind::Connection, "0-new").unwrap();
+        let names = |d: &Directory, g| d.children(g).iter().map(|n| n.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&e, prod), ["EU", "a-last", "0-new"]);
+        // A copy placed after them, too.
+        let mut e = d.clone();
+        let copy = e.copy_subtree(&d, eu, prod).unwrap();
+        assert_eq!(e.children(prod).last().unwrap().id, copy);
+        assert_eq!(names(&e, prod)[..2], ["EU", "a-last"]);
     }
 
     /// Setting keys come out of a file trimmed and in lower case; of two spellings of
