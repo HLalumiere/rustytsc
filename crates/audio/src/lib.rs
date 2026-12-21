@@ -164,8 +164,8 @@ enum Event {
     End,
 }
 
-/// Room for this many events: blocks under a millisecond long would be needed to fill it
-/// before the samples' queue.
+/// Room for this many events: blocks under a quarter of a millisecond long would be
+/// needed to fill it before the samples' queue ([`buffer::QUEUE_MS`]).
 const EVENTS: usize = 4096;
 /// Room for this many `--debug=audio` lines not printed yet.
 const LOG_LINES: usize = 64;
@@ -236,9 +236,11 @@ pub(crate) struct Feed {
 /// The player's queue and the feed at its other end, around a new jitter buffer.
 fn queue(cfg: Config, log: Option<ring::Producer<Snapshot>>, output: Option<Capture>) -> (Queue, Feed) {
     let buffer = Buffer::new(cfg);
-    // As much as the buffer itself holds at most: a burst it would have cut back to its
-    // target still reaches it whole, and is cut the same way.
-    let (samples_in, samples) = ring::ring(buffer.most_frames() * usize::from(cfg.channels));
+    // A second of sound, a long stall of the thread that plays: a burst up to that long
+    // still reaches the buffer whole, and is cut back to its target the same way. More
+    // waiting between two fills is dropped with all that waits (an overflow). The buffer
+    // makes its room for a block that long.
+    let (samples_in, samples) = ring::ring(buffer.queue_frames() * usize::from(cfg.channels));
     let (events_in, events) = ring::ring(EVENTS);
     let feed = Feed { cfg, opened: Instant::now(), was_playing: false, last: buffer::Counters::default(), buffer, samples, events, log, output };
     (Queue { samples: samples_in, events: events_in }, feed)
@@ -806,6 +808,18 @@ mod tests {
         assert!(q.put(&[3; 2 * 150]));
         feed.fill(&s, &mut out);
         assert!(out[2 * 6..].iter().all(|&v| v == 3) && feed.buffer.is_playing(), "{out:?}");
+    }
+
+    /// The player's queue holds a second of sound at any format, not as much as the
+    /// buffer may hold (3.2 s): at the largest format accepted that is 6 MB, written when
+    /// the queue is made.
+    #[test]
+    fn the_queue_holds_a_second_at_any_format() {
+        for (rate, channels, target_ms) in [(8_000u32, 1u16, 100u32), (48_000, 2, 200), (384_000, 8, 1000)] {
+            let (q, feed) = queue(Config { rate, channels, target_ms }, None, None);
+            assert_eq!(q.samples.free(), rate as usize * usize::from(channels));
+            assert_eq!(feed.buffer.queue_frames(), rate as usize);
+        }
     }
 
     /// `--debug=audio`: the feed logs a change of state for another thread to print, in
