@@ -419,6 +419,7 @@ impl Dialog {
             menu.append(Some("_Save"), Some("win.save"));
             menu.append(Some("Save _As…"), Some("win.save-as"));
             menu.append(Some("Save to _Directory"), Some("win.save-directory"));
+            menu.append(Some("_Trust These Settings…"), Some("win.trust"));
             menu.append(Some("Connection _Manager"), Some("win.manager"));
         } else {
             menu.append(Some("Save as ._rdp File…"), Some("win.save-as"));
@@ -432,7 +433,7 @@ impl Dialog {
         header.pack_start(&icon);
         let menu_button = gtk::MenuButton::builder().icon_name("open-menu-symbolic").menu_model(&menu).tooltip_text("Connection settings").build();
         header.pack_end(&menu_button);
-        for (name, f) in [("open", Self::ask_open as fn(&Rc<Self>)), ("save", Self::save), ("save-as", Self::ask_save_as), ("save-directory", Self::save_to_directory), ("manager", Self::manager), ("preferences", Self::preferences)] {
+        for (name, f) in [("open", Self::ask_open as fn(&Rc<Self>)), ("save", Self::save), ("save-as", Self::ask_save_as), ("save-directory", Self::save_to_directory), ("trust", Self::trust_settings), ("manager", Self::manager), ("preferences", Self::preferences)] {
             let a = gio::SimpleAction::new(name, None);
             let me = Rc::downgrade(self);
             a.connect_activate(move |_, _| {
@@ -1150,6 +1151,9 @@ impl Dialog {
         self.refresh_due.set(false);
         self.loading.set(true);
         let doc = self.doc.borrow();
+        if let Some(a) = self.win.lookup_action("trust").and_downcast::<gio::SimpleAction>() {
+            a.set_enabled(!doc.trusted);
+        }
         let f = &doc.file;
         for s in self.rows.borrow().iter() {
             match (&s.row, s.field.kind.get(f)) {
@@ -1260,9 +1264,13 @@ Only when {}", why.join(" and "));
             },
             None => Doc { file: RdpFile::new(), path: None, trusted: true },
         };
+        let trusted = doc.trusted;
         *self.doc.borrow_mut() = doc;
         self.user_typed.set(false);
         self.refresh();
+        if !trusted {
+            self.toast(UNTRUSTED);
+        }
     }
 
     /// Open a file into the dialog.
@@ -1274,6 +1282,9 @@ Only when {}", why.join(" and "));
                 *self.doc.borrow_mut() = Doc { file, path: Some(abs), trusted };
                 self.user_typed.set(true);
                 self.refresh();
+                if !trusted {
+                    self.toast(UNTRUSTED);
+                }
             }
             Err(e) => self.toast(&format!("Couldn't open {}: {e}", path.display())),
         }
@@ -1365,7 +1376,8 @@ Only when {}", why.join(" and "));
         }
         if from_default {
             // Recorded as rustytsc's own only when it is: a Default.rdp written by
-            // something else stays untrusted, and its next start asks again.
+            // something else stays untrusted, and its next start asks again, until the
+            // user trusts it ("Trust These Settings…").
             if let Some(p) = store::default_rdp() {
                 if let Err(e) = store::save_rdp(&p, &bytes, trusted) {
                     eprintln!("rustytsc: couldn't save Default.rdp: {e}");
@@ -1436,6 +1448,65 @@ Only when {}", why.join(" and "));
         d.present(Some(&self.win));
     }
 
+    /// Make settings from a file rustytsc didn't save its own: a Default.rdp, or the
+    /// user's own file, whose record was lost (evicted, or the files restored under
+    /// another home) would otherwise be asked about at every Connect, for good. After the
+    /// question Save to Directory asks, they become what it would keep (the redirections
+    /// allowed, none of the settings only rustytsc's own files may have) and are trusted
+    /// from then on: Default.rdp saved so at once, a file once the user saves it.
+    fn trust_settings(self: &Rc<Self>) {
+        let (file, trusted) = {
+            let doc = self.doc.borrow();
+            (doc.file.clone(), doc.trusted)
+        };
+        if trusted {
+            return;
+        }
+        let wanted = rdpfile::trust::assess(&file).redirections;
+        if wanted.is_empty() {
+            return self.trust_as(&[]);
+        }
+        let names: Vec<&str> = wanted.iter().map(|r| r.label()).collect();
+        let d = adw::AlertDialog::new(
+            Some("Allow what these settings ask for?"),
+            Some(&format!("These settings ask for access to: {}.\n\nThey come from a file that wasn't saved by rustytsc. What you allow stays on, the rest is turned off, and Connect no longer asks.", names.join(", "))),
+        );
+        d.set_body_use_markup(false);
+        d.add_responses(&[("cancel", "_Cancel"), ("deny", "_Don't Allow"), ("allow", "_Allow")]);
+        d.set_close_response("cancel");
+        let me = Rc::downgrade(self);
+        d.connect_response(None, move |_, resp| {
+            let allowed = match resp {
+                "allow" => wanted.clone(),
+                "deny" => Vec::new(),
+                _ => return,
+            };
+            if let Some(d) = me.upgrade() {
+                d.trust_as(&allowed);
+            }
+        });
+        d.present(Some(&self.win));
+    }
+
+    /// [`trust_settings`](Self::trust_settings) once answered: `allowed`, the
+    /// redirections that stay on.
+    fn trust_as(&self, allowed: &[rdpfile::trust::Redirection]) {
+        let (path, bytes) = {
+            let mut doc = self.doc.borrow_mut();
+            doc.file = trusted_settings(&doc.file, allowed);
+            doc.trusted = true;
+            (doc.path.clone(), doc.file.to_bytes())
+        };
+        self.refresh();
+        match (path, store::default_rdp()) {
+            (None, Some(p)) => match store::save_rdp(&p, &bytes, true) {
+                Ok(()) => self.toast("These settings are trusted now: Connect uses them as they are."),
+                Err(e) => self.toast(&format!("Couldn't save Default.rdp: {e}")),
+            },
+            _ => self.toast("These settings are trusted now. Save them to keep them so."),
+        }
+    }
+
     /// The manager in this dialog's place (it comes back when the manager closes).
     fn manager(self: &Rc<Self>) {
         if let Some(l) = self.launcher.upgrade() {
@@ -1494,6 +1565,16 @@ fn set_computer(f: &mut RdpFile, text: &str) -> bool {
     let had = f.get("alternate full address").is_some();
     f.remove("alternate full address");
     had
+}
+
+/// Shown when the dialog opens settings it doesn't trust: otherwise nothing says why
+/// Connect asks about them every time.
+const UNTRUSTED: &str = "These settings come from a file rustytsc didn't save, so Connect asks before using what they share. If they are yours, “Trust These Settings…” in the menu stops that.";
+
+/// What "Trust These Settings…" makes of untrusted settings: what Save to Directory
+/// would keep of them, with only the redirections in `allowed`.
+fn trusted_settings(file: &RdpFile, allowed: &[rdpfile::trust::Redirection]) -> RdpFile {
+    rdpfile::trust::restrict_for_import(file, allowed)
 }
 
 /// What Save to Directory keeps of `file`: all of it when it is rustytsc's own
@@ -1570,6 +1651,21 @@ mod entry_tests {
         let some = kept(for_directory(&file, false, &[Redirection::Clipboard]));
         assert_eq!(rdpfile::trust::assess(&some).redirections, [Redirection::Clipboard]);
         assert_eq!(kept(for_directory(&file, true, &[])).to_text(), file.to_text());
+    }
+
+    #[test]
+    fn trusted_settings_keep_only_what_was_allowed() {
+        // Review 2026-12-20 #23 (fix review): a Default.rdp whose record was lost could
+        // never be trusted again. Trusting it keeps what the question allowed, never the
+        // settings only rustytsc's own files may have, as Save to Directory would.
+        use rdpfile::trust::Redirection;
+        let file = rdp("full address:s:pc\r\ndrivestoredirect:s:*\r\nredirectclipboard:i:1\r\nauthentication level:i:0\r\n");
+        let t = trusted_settings(&file, &[Redirection::Clipboard]);
+        let a = rdpfile::trust::assess(&t);
+        assert_eq!(a.redirections, [Redirection::Clipboard]);
+        assert!(!a.disables_certificate_check);
+        assert!(rdpfile::trust::assess(&trusted_settings(&file, &[])).redirections.is_empty());
+        assert_eq!(model::computer(&t).as_deref(), Some("pc"));
     }
 
     #[test]
