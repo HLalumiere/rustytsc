@@ -2344,6 +2344,33 @@ expect = [
 ]
 require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: connected"]
 
+# --- Settings from a file rustytsc didn't save, trusted by the user's answer (review
+# 2026-12-20 #23): a settings folder of its own, so no saved-files record trusts the file
+# beforehand; saved to the directory, it keeps accounts of its own.
+[[case]]
+id = "U26"
+area = "launcher"
+title = "Trust These Settings…: settings from a file rustytsc didn't save, trusted after a question"
+group = "trust-settings"
+test_server = true
+requires = ["launcher"]
+launcher = true
+config = "trust-settings"
+rdp = { "drivestoredirect" = "s:work(/tmp)" }
+args = ["/edit"]
+env = { XDG_DATA_HOME = "local/livetest/directory-data" }
+expect = [
+    "A notice says why Connect asks, and points to \"Trust These Settings…\" in the menu.",
+    { see = "It asks \"Trust these settings?\" and names Drives.", do = ["☰ › Trust These Settings…"] },
+    "It says that saved to the directory, they get accounts of their own.",
+    { see = "Cancel changes nothing: the menu item is still there.", do = ["Cancel; open ☰."] },
+    { see = "Trust and Allow: \"Trust These Settings…\" is greyed now.", do = ["☰ › Trust These Settings… › Trust and Allow; open ☰ again."] },
+    { see = "It connects with no question, the drive \"work\" shared.", do = ["Connect; in the session, open File Explorer; close the session."] },
+    { see = "The manager opens on it; its Account says \"asked when connecting\".", do = ["☰ › Save to Directory."] },
+    { see = "Opened again after a save, it shows no notice and \"Trust These Settings…\" stays greyed.", do = ["Back in the dialog: ☰ › Save (a file's answer is kept when it is saved).", "☰ › Open… › the same file (its name is in the title bar)."] },
+]
+require_log = ["session 1: connected"]
+
 # --- The hardware decoder failing mid-stream (review 2026-12-20 #74). Last: it resets the
 # GPU, which may disturb the desktop. Nothing unattended: only a real failure of the
 # hardware decoder starts the fallback, and only Windows' answer matters. The fallback

@@ -1,9 +1,9 @@
 # Live test groups
 
-The whole live test in run order: 82 groups, one connection each. Each group lists the cases that need you, by title: the runner shows what to check in each, with the steps where they aren't obvious. The other 55 cases are **automatic**: the runner judges them from the log. The setup of each group is in [`tests/live/cases.toml`](../tests/live/cases.toml); [LIVE-TESTS.md](LIVE-TESTS.md) has the design. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
+The whole live test in run order: 83 groups, one connection each. Each group lists the cases that need you, by title: the runner shows what to check in each, with the steps where they aren't obvious. The other 55 cases are **automatic**: the runner judges them from the log. The setup of each group is in [`tests/live/cases.toml`](../tests/live/cases.toml); [LIVE-TESTS.md](LIVE-TESTS.md) has the design. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
 
 ## How a group runs
-- The runner prints `=== Group N/82: <name> ===` and connects once. The session's output goes to its log; only the certificate question and sign-in prompts show in the terminal.
+- The runner prints `=== Group N/83: <name> ===` and connects once. The session's output goes to its log; only the certificate question and sign-in prompts show in the terminal.
 - **The test panel**, at the top right of the session window, shows each case's checks, with their steps:
   1. go through them, then click **Done** (D5: **Sample CPU**);
   2. the automatic checks show: click **Pass**, **Fail**, **Skip** or **Retry**.
@@ -484,7 +484,13 @@ The whole live test in run order: 82 groups, one connection each. Each group lis
 - Needs you, in order:
   1. **U25** Your own export comes back whole; a copy, someone else's, is asked about
 
-## 82. `decoder-fallback`: the hardware decoder fails mid-stream
+## 82. `trust-settings`: settings from a file rustytsc didn't save, trusted after a question
+- On the test server: no remote computer or account needed.
+- Setup: `rustytsc /edit` with the file (a drive, `work(/tmp)`), in a settings folder of its own, so nothing trusts the file beforehand.
+- Needs you, in order:
+  1. **U26** Trust These Settings…: settings from a file rustytsc didn't save, trusted after a question
+
+## 83. `decoder-fallback`: the hardware decoder fails mid-stream
 - Setup: a 1600×900 window, `--decoder=vaapi`, `--stats`. Needs a GPU decoding with VA-API, on bare metal, and sudo: you reset the GPU, so this group runs last.
 - Needs you, in order:
   1. **D10** The picture recovers when the hardware decoder fails
