@@ -153,8 +153,7 @@ fn ask_mastodon(b: &gtk::Button) {
         move || {
             let Some(host) = server_host(&entry.text()) else { return };
             if let Some(p) = mastodon_file() {
-                let _ = std::fs::create_dir_all(p.parent().unwrap_or(&p));
-                let _ = std::fs::write(&p, &host);
+                let _ = crate::store::write_setting(&p, host.as_bytes());
             }
             let uri = format!("https://{host}/share?text={}", escape(&format!("{TEXT} {URL}")));
             open_uri(&uri, &pop);

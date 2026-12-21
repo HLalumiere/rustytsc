@@ -246,19 +246,19 @@ impl SettingsRef {
     /// `trust` decides what an untrusted file may redirect (see [`rdpfile::trust`]).
     pub fn apply_rdp_file(&mut self, file: &rdpfile::RdpFile, trust: FileTrust<'_>) -> Result<(), Error> {
         let restricted;
-        let file = match trust {
-            FileTrust::Trusted => file,
+        let (file, drives) = match trust {
+            FileTrust::Trusted => (file, drives_for_linux(file)),
             FileTrust::Untrusted { allow } => {
                 restricted = rdpfile::trust::restrict(file, allow);
-                &restricted
+                (&restricted, drives_for_untrusted(&restricted))
             }
         };
         // Drives as Linux understands them (FreeRDP would share `/` for `*`).
         let mapped;
-        let file = match drives_for_linux(file) {
-            Some((f, note)) => {
-                eprintln!("{note}");
-                mapped = f;
+        let file = match drives {
+            Some(d) => {
+                eprintln!("{}", d.note());
+                mapped = d.file;
                 &mapped
             }
             None => file,
@@ -269,44 +269,48 @@ impl SettingsRef {
         for note in &devices.notes {
             eprintln!("{note}");
         }
-        let unmapped;
-        let file = if file.get("camerastoredirect").is_some() || file.get("usbdevicestoredirect").is_some() {
-            let mut f = file.clone();
-            f.remove("camerastoredirect");
-            f.remove("usbdevicestoredirect");
-            unmapped = f;
-            &unmapped
-        } else {
-            file
-        };
-        // An empty alternate address is no alternate address (as rdpfile reads it), not
-        // an empty computer name for FreeRDP.
-        let no_alternate;
-        let file = if file.get_str("alternate full address") == Some("") {
-            let mut f = file.clone();
-            f.remove("alternate full address");
-            no_alternate = f;
-            &no_alternate
-        } else {
-            file
-        };
-        let text = file.canonical_text();
-        // FreeRDP refuses an empty file (as when `--set` named only these keys).
-        if text.trim().is_empty() {
-            self.apply_catalog(file)?;
-            return self.add_devices(&devices, &present);
+        // Where to connect is rdpfile's reading of the address, the one the consent prompt
+        // shows, so FreeRDP never gets the address keys: its own parser takes ports rdpfile
+        // refuses (`3389x`, ` 3389`, `0xD3D`, `010` as octal 8) and splits IPv6 literals at
+        // their last colon. An address rdpfile can't read sets no computer, so the session
+        // refuses to connect for want of one.
+        let target = file.config().target;
+        let mut file = file.clone();
+        for key in ["camerastoredirect", "usbdevicestoredirect", "full address", "alternate full address", "server port"] {
+            file.remove(key);
         }
-        unsafe {
-            let f = sys::freerdp_client_rdp_file_new();
-            if f.is_null() {
-                return Err(Error::RdpFile);
+        // Nor the keys rustytsc doesn't act on (`password`, `pcb`, Azure Virtual Desktop's),
+        // whoever wrote the file: the docs say so, and the credentials come from the
+        // keyring, a prompt or the app.
+        for (key, _) in rdpfile::catalog::LEFT_OUT {
+            file.remove(key);
+        }
+        // mstsc's old "never redirect" keys win over the switches; FreeRDP parses them but
+        // never applies them.
+        for (old, key) in rdpfile::trust::NEVER_REDIRECT {
+            if file.get_int(old).is_some_and(|v| v != 0) {
+                file.set_int(key, 0);
             }
-            let ok = sys::freerdp_client_parse_rdp_file_buffer(f, text.as_ptr(), text.len()) != 0
-                && sys::freerdp_client_populate_settings_from_rdp_file(f, self.ptr) != 0;
-            sys::freerdp_client_rdp_file_free(f);
-            if !ok {
-                return Err(Error::RdpFile);
+        }
+        let file = &file;
+        let text = file.canonical_text();
+        // FreeRDP refuses an empty file (as when `--set` named only keys it never sees).
+        if !text.trim().is_empty() {
+            unsafe {
+                let f = sys::freerdp_client_rdp_file_new();
+                if f.is_null() {
+                    return Err(Error::RdpFile);
+                }
+                let ok = sys::freerdp_client_parse_rdp_file_buffer(f, text.as_ptr(), text.len()) != 0
+                    && sys::freerdp_client_populate_settings_from_rdp_file(f, self.ptr) != 0;
+                sys::freerdp_client_rdp_file_free(f);
+                if !ok {
+                    return Err(Error::RdpFile);
+                }
             }
+        }
+        if let Some(t) = &target {
+            self.set_server(&t.host, t.port)?;
         }
         self.apply_catalog(file)?;
         self.add_devices(&devices, &present)
@@ -402,6 +406,14 @@ impl SettingsRef {
         // mstsc plays remote audio here unless the file says otherwise (`audiomode` 0 is
         // its default); FreeRDP's default is off.
         self.set_bool(B::FreeRDP_AudioPlayback, true)?;
+        // As mstsc does, a file without `promptcredentialonce` signs in to the computer
+        // with the RD Gateway's credentials: one question, and a mistyped password gets
+        // the retry. FreeRDP's default is off.
+        self.set_bool(B::FreeRDP_GatewayUseSameCredentials, true)?;
+        // And without `redirectprinters` it shares the printers, as mstsc does and the
+        // consent prompt asks about; FreeRDP's default is off. An untrusted file gets them
+        // only if allowed: rdpfile::trust::restrict writes `redirectprinters:i:0` otherwise.
+        self.set_bool(B::FreeRDP_RedirectPrinters, true)?;
         self.set_u32(U::FreeRDP_OsMajorType, sys::OSMAJORTYPE_UNIX)?;
         // Keyboard layout 0 ("none"): the session keeps the input languages of the remote
         // user's profile instead of adding ours, so the server's culture decides how keys
@@ -473,18 +485,73 @@ impl SettingsRef {
 /// * FreeRDP's `name(path)` / `path(name)`: kept as `name(path)` if the path exists and
 ///   the name is a plain name (see [`named_folder`]).
 ///
-/// Returns the rewritten file and a line saying what is shared and what was skipped.
-pub fn drives_for_linux(file: &rdpfile::RdpFile) -> Option<(rdpfile::RdpFile, String)> {
-    drives_mapped(file, |p| std::path::Path::new(p).exists())
+/// Returns the rewritten file, with what is shared and what was skipped.
+pub fn drives_for_linux(file: &rdpfile::RdpFile) -> Option<Drives> {
+    drives_mapped(file, false, |p| std::path::Path::new(p).exists().then(|| p.to_string()))
 }
 
-fn drives_mapped(file: &rdpfile::RdpFile, exists: impl Fn(&str) -> bool) -> Option<(rdpfile::RdpFile, String)> {
+/// [`drives_for_linux`] for a file the user didn't write: each folder by its real path
+/// (links and `..` resolved), and never `/`, the whole file system, which `*` doesn't
+/// give either. The consent prompt and the remembered answer name these folders.
+pub fn drives_for_untrusted(file: &rdpfile::RdpFile) -> Option<Drives> {
+    drives_mapped(file, true, |p| std::fs::canonicalize(p).ok().and_then(|c| c.to_str().map(str::to_string)))
+}
+
+/// The drives a file shares on Linux ([`drives_for_linux`]).
+#[derive(Debug, Clone)]
+pub struct Drives {
+    /// The file with `drivestoredirect` rewritten (`shared`) and `redirectdrives` off.
+    pub file: rdpfile::RdpFile,
+    /// What is shared, as FreeRDP gets it: `%` (the home folder), `DynamicDrives`
+    /// (removable media), a folder, or `name(folder)`.
+    pub shared: Vec<String>,
+    /// What was left out, each with the reason.
+    pub skipped: Vec<String>,
+}
+
+impl Drives {
+    /// One line saying what is shared and what was skipped.
+    pub fn note(&self) -> String {
+        let shared: Vec<&str> = self
+            .shared
+            .iter()
+            .map(|k| match k.as_str() {
+                "%" => "your home folder",
+                "DynamicDrives" => "removable media",
+                other => other,
+            })
+            .collect();
+        let mut note = if shared.is_empty() { "drives: none shared".to_string() } else { format!("drives: sharing {}", shared.join(", ")) };
+        if !self.skipped.is_empty() {
+            note.push_str(&format!("; skipped {}", self.skipped.join(", ")));
+        }
+        note
+    }
+}
+
+/// `resolve` gives a path's real form, `None` when it doesn't exist. `strict` (a file the
+/// user didn't write) shares folders by their real path and never `/`.
+fn drives_mapped(file: &rdpfile::RdpFile, strict: bool, resolve: impl Fn(&str) -> Option<String>) -> Option<Drives> {
     let list = file.get_str("drivestoredirect").unwrap_or("").trim();
     let all = file.get_int("redirectdrives").is_some_and(|v| v != 0);
     if list.is_empty() && !all {
         return None;
     }
     let source = if list.is_empty() { "*" } else { list };
+    // The folder FreeRDP gets for an absolute path, or why it gets none. A real path comes
+    // from the links on disk, not the file's list, so it may hold what the list is made
+    // of: `;` splits items, `name(path)` names one, and a control character could reach
+    // the remembered answer. Shared, it would be read again as some other list.
+    let folder = |p: &str| -> Result<String, &'static str> {
+        let real = resolve(p).ok_or("no such folder")?;
+        match strict {
+            false => Ok(p.to_string()),
+            true if real == "/" => Err("the whole file system"),
+            true if real.contains([';', '(', ')']) || real.chars().any(char::is_control) => Err("its real path holds ';', '(', ')' or a control character"),
+            true => Ok(real),
+        }
+    };
+    let exists = |p: &str| resolve(p).is_some();
     let mut keep: Vec<String> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
     let mut add = |v: &str| {
@@ -505,11 +572,14 @@ fn drives_mapped(file: &rdpfile::RdpFile, exists: impl Fn(&str) -> bool) -> Opti
             "%" => add(item),
             _ if item.eq_ignore_ascii_case("DynamicDrives") => add("DynamicDrives"),
             _ if windows_drive => skipped.push(format!("{item} (a Windows drive)")),
-            _ if item.contains('(') => match named_folder(item, &exists) {
+            _ if item.contains('(') => match named_folder(item, exists, folder) {
                 Ok(canonical) => add(&canonical),
                 Err(why) => skipped.push(format!("{item} ({why})")),
             },
-            _ if item.starts_with('/') && exists(item) => add(item),
+            _ if item.starts_with('/') => match folder(item) {
+                Ok(f) => add(&f),
+                Err(why) => skipped.push(format!("{item} ({why})")),
+            },
             _ => skipped.push(format!("{item} (no such folder)")),
         }
     }
@@ -517,34 +587,23 @@ fn drives_mapped(file: &rdpfile::RdpFile, exists: impl Fn(&str) -> bool) -> Opti
     out.set_str("drivestoredirect", keep.join(";"));
     // FreeRDP's own meaning of redirectdrives:i:1 is "share /".
     out.set_int("redirectdrives", 0);
-    let shared: Vec<&str> = keep
-        .iter()
-        .map(|k| match k.as_str() {
-            "%" => "your home folder",
-            "DynamicDrives" => "removable media",
-            other => other,
-        })
-        .collect();
-    let mut note = if shared.is_empty() { "drives: none shared".to_string() } else { format!("drives: sharing {}", shared.join(", ")) };
-    if !skipped.is_empty() {
-        note.push_str(&format!("; skipped {}", skipped.join(", ")));
-    }
-    Some((out, note))
+    Some(Drives { file: out, shared: keep, skipped })
 }
 
-/// FreeRDP's `name(path)` or `path(name)` item, written back as `name(path)`. FreeRDP
-/// shares both sides when both pass for drives (`*`, `%`, `DynamicDrives`, or a path that
-/// exists, relative to here or not), so the name must be none of those: `*(/data)` would
-/// share `/` as well.
-fn named_folder(item: &str, exists: impl Fn(&str) -> bool) -> Result<String, &'static str> {
+/// FreeRDP's `name(path)` or `path(name)` item, written back as `name(path)` with the
+/// path as `folder` gives it. FreeRDP shares both sides when both pass for drives (`*`,
+/// `%`, `DynamicDrives`, or a path that exists, relative to here or not), so the name
+/// must be none of those: `*(/data)` would share `/` as well.
+fn named_folder(item: &str, exists: impl Fn(&str) -> bool, folder: impl Fn(&str) -> Result<String, &'static str>) -> Result<String, &'static str> {
     let (a, b) = item.split_once('(').and_then(|(a, b)| Some((a, b.strip_suffix(')')?))).ok_or("not name(folder)")?;
     if a.contains(['(', ')']) || b.contains(['(', ')']) {
         return Err("not name(folder)");
     }
     let (name, path) = if a.starts_with('/') { (b, a) } else { (a, b) };
-    if !path.starts_with('/') || !exists(path) {
+    if !path.starts_with('/') {
         return Err("no such folder");
     }
+    let path = folder(path)?;
     // FreeRDP drops a name that starts with `*` or `%` without a word.
     let plain = !name.trim().is_empty() && !name.contains('/') && !name.starts_with(['*', '%']) && !name.eq_ignore_ascii_case("DynamicDrives") && !exists(name);
     if !plain {
@@ -576,6 +635,47 @@ mod tests {
         assert!(!has("usbdevicestoredirect:s:{36fc9e60-c465-11cf-8056-444553540000}\n", c"urbdrc"));
     }
 
+    /// Review 2026-12-20 consent follow-up: a file without `promptcredentialonce` uses the
+    /// gateway's credentials for the computer, as mstsc does and the editor shows.
+    #[test]
+    fn the_gateway_credentials_sign_in_to_the_computer_unless_the_file_says_not() {
+        let with = |text: &str, trust: FileTrust<'_>| {
+            let mut s = Settings::new().unwrap();
+            s.apply_client_defaults().unwrap();
+            s.apply_rdp_file(&rdpfile::RdpFile::parse_str(text), trust).unwrap();
+            s.get_bool(B::FreeRDP_GatewayUseSameCredentials)
+        };
+        let gateway = "full address:s:h\ngatewayhostname:s:gw\ngatewayusagemethod:i:1\n";
+        assert!(with(gateway, FileTrust::Trusted), "mstsc's default");
+        assert!(with(gateway, FileTrust::Untrusted { allow: &[] }));
+        assert!(with(&format!("{gateway}promptcredentialonce:i:1\n"), FileTrust::Trusted));
+        assert!(!with(&format!("{gateway}promptcredentialonce:i:0\n"), FileTrust::Trusted));
+        assert!(!with(&format!("{gateway}promptcredentialonce:i:0\n"), FileTrust::Untrusted { allow: &[] }));
+    }
+
+    /// Review 2026-12-20 consent follow-up: a file without `redirectprinters` shares the
+    /// printers, as mstsc does and the editor shows; an untrusted one only when allowed.
+    #[test]
+    fn printers_are_shared_unless_the_file_says_not() {
+        use rdpfile::trust::Redirection;
+        let with = |text: &str, trust: FileTrust<'_>| {
+            let mut s = Settings::new().unwrap();
+            s.apply_client_defaults().unwrap();
+            s.apply_rdp_file(&rdpfile::RdpFile::parse_str(text), trust).unwrap();
+            s.get_bool(B::FreeRDP_RedirectPrinters)
+        };
+        let file = "full address:s:h\n";
+        assert!(with(file, FileTrust::Trusted), "mstsc's default");
+        assert!(!with(&format!("{file}redirectprinters:i:0\n"), FileTrust::Trusted));
+        assert!(!with(&format!("{file}disableprinterredirection:i:1\n"), FileTrust::Trusted), "the old key wins");
+        // What the consent prompt asks about, and what an answer gives.
+        assert!(Redirection::Printers.requested_by(&rdpfile::RdpFile::parse_str(file)));
+        assert!(!with(file, FileTrust::Untrusted { allow: &[] }), "not allowed");
+        assert!(!with(file, FileTrust::Untrusted { allow: &[Redirection::Clipboard] }));
+        assert!(with(file, FileTrust::Untrusted { allow: &[Redirection::Printers] }));
+        assert!(!with(&format!("{file}redirectprinters:i:0\n"), FileTrust::Untrusted { allow: &[Redirection::Printers] }));
+    }
+
     #[test]
     fn audio_plays_locally_unless_the_file_turns_it_off() {
         let with = |text: &str| {
@@ -594,14 +694,15 @@ mod tests {
         let f = |s: &str| rdpfile::RdpFile::parse_str(s);
         // `Documents` stands for a folder of that name where the session starts.
         let exists = |p: &str| p == "/data" || p == "/home/me/work" || p == "Documents";
+        let resolve = |p: &str| exists(p).then(|| p.to_string());
         let map = |s: &str| {
-            drives_mapped(&f(s), exists).map(|(file, note)| (file.get_str("drivestoredirect").unwrap_or("").to_string(), note))
+            drives_mapped(&f(s), false, resolve).map(|d| (d.file.get_str("drivestoredirect").unwrap_or("").to_string(), d.note()))
         };
         assert_eq!(map("full address:s:h\n"), None);
         let all = map("drivestoredirect:s:*\n").unwrap();
         assert_eq!(all, ("%;DynamicDrives".into(), "drives: sharing your home folder, removable media".into()));
         // redirectdrives alone means all drives too, and is turned off for FreeRDP.
-        let (file, _) = drives_mapped(&f("redirectdrives:i:1\n"), exists).unwrap();
+        let file = drives_mapped(&f("redirectdrives:i:1\n"), false, resolve).unwrap().file;
         assert_eq!((file.get_str("drivestoredirect"), file.get_int("redirectdrives")), (Some("%;DynamicDrives"), Some(0)));
         let (list, note) = map("drivestoredirect:s:C:\\;D:;DynamicDrives;/data;/nope;work(/home/me/work);x(/gone)\n").unwrap();
         assert_eq!(list, "DynamicDrives;/data;work(/home/me/work)");
@@ -629,6 +730,55 @@ DynamicDrives(/data) (not a plain name), Documents(/data) (not a plain name), a/
             "drives: sharing work(/data), removable media; skipped (/data) (not a plain name), w(/data)x (not name(folder)), \
 w(/da(ta)) (not name(folder))"
         );
+        // A file the user wrote may share `/` itself; review 2026-12-20 #69.
+        let exists = |p: &str| p == "/" || p == "/data";
+        let resolve = |p: &str| exists(p).then(|| p.to_string());
+        assert_eq!(drives_mapped(&f("drivestoredirect:s:/;x(/)\n"), false, resolve).unwrap().shared, ["/", "x(/)"]);
+    }
+
+    /// Review 2026-12-20 #69: a file the user didn't write shares folders by their real
+    /// path, and never `/`, however it is written.
+    #[test]
+    fn an_untrusted_file_never_shares_the_root() {
+        let f = |s: &str| rdpfile::RdpFile::parse_str(s);
+        // The real paths: `..` and a link resolved.
+        let resolve = |p: &str| match p {
+            "/" | "/data/.." | "/link-to-root" => Some("/".to_string()),
+            "/data" | "/data/" | "/link-to-data" => Some("/data".to_string()),
+            _ => None,
+        };
+        let d = drives_mapped(&f("drivestoredirect:s:/;x(/);/(x);/data/..;/link-to-root;/link-to-data;w(/data/);*\n"), true, resolve).unwrap();
+        assert_eq!(d.shared, ["/data", "w(/data)", "%", "DynamicDrives"]);
+        assert_eq!(
+            d.note(),
+            "drives: sharing /data, w(/data), your home folder, removable media; skipped / (the whole file system), \
+x(/) (the whole file system), /(x) (the whole file system), /data/.. (the whole file system), /link-to-root (the whole file system)"
+        );
+        assert_eq!(d.file.get_str("drivestoredirect"), Some("/data;w(/data);%;DynamicDrives"));
+        // What the mapping gives maps to itself, as the session applies it again.
+        let again = drives_mapped(&d.file, true, |p| resolve(p).or_else(|| (p == "Documents").then(|| p.to_string()))).unwrap();
+        assert_eq!(again.shared, d.shared);
+    }
+
+    /// Review 2026-12-20 #69 (fix review): a link whose real path holds list syntax or a
+    /// control character isn't shared, since the list would read it as something else
+    /// (`/srv/a(b)` as `/srv/a` named `b`).
+    #[test]
+    fn an_untrusted_file_shares_no_real_path_the_list_would_split() {
+        let f = |s: &str| rdpfile::RdpFile::parse_str(s);
+        let resolve = |p: &str| match p {
+            "/l1" => Some("/srv/a(b)".to_string()),
+            "/l2" => Some("/srv/x;/".to_string()),
+            "/l3" => Some("/srv/x\nevil.example\t\tdrives".to_string()),
+            "/l4" => Some("/srv/ok".to_string()),
+            _ => None,
+        };
+        let d = drives_mapped(&f("drivestoredirect:s:/l1;/l2;/l3;n(/l3);/l4;m(/l4)\n"), true, resolve).unwrap();
+        assert_eq!(d.shared, ["/srv/ok", "m(/srv/ok)"]);
+        assert_eq!(d.skipped.len(), 4, "{:?}", d.skipped);
+        assert!(d.skipped.iter().all(|s| s.contains("its real path holds")), "{:?}", d.skipped);
+        // A file the user wrote names its folders as written.
+        assert_eq!(drives_mapped(&f("drivestoredirect:s:/l1\n"), false, resolve).unwrap().shared, ["/l1"]);
     }
 
     /// Every setting the catalog applies by FreeRDP name exists, has a type its `.rdp`
@@ -785,6 +935,77 @@ gatewayhostname:s:gw.example\ngatewayusagemethod:i:1\ngatewayhostname:i:0\nuse m
             assert_eq!(s.server_hostname().as_deref(), Some(host), "{text}");
             assert_eq!(s.get_u32(U::FreeRDP_ServerPort), shown.port as u32, "{text}");
         }
+    }
+
+    /// Review 2026-12-20 #2 and #26: FreeRDP connects to the address rdpfile shows, or to
+    /// none at all, never to its own reading of the file's address.
+    #[test]
+    fn freerdp_connects_where_rdpfile_reads_the_address() {
+        let applied = |text: &str| {
+            let file = rdpfile::RdpFile::parse_str(text);
+            let mut s = Settings::new().unwrap();
+            s.apply_client_defaults().unwrap();
+            s.apply_rdp_file(&file, FileTrust::Untrusted { allow: &[] }).unwrap();
+            let host = s.server_hostname().filter(|h| !h.is_empty());
+            let shown = rdpfile::trust::assess(&file).target;
+            (host.map(|h| (h, s.get_u32(U::FreeRDP_ServerPort))), shown.map(|a| (a.host, a.port as u32)))
+        };
+        // Ports FreeRDP's strtoll would take: no computer at all, as rdpfile shows none.
+        for text in [
+            "full address:s:attacker.example:3389x\n",
+            "full address:s:attacker.example: 3389\n",
+            "full address:s:attacker.example:0xD3D\n",
+            "full address:s:intranet.example\nalternate full address:s:attacker.example:3389x\n",
+            "full address:s:attacker.example\nserver port:i:70000\n",
+            "full address:s:attacker.example\nserver port:i:0\n",
+        ] {
+            assert_eq!(applied(text), (None, None), "{text}");
+        }
+        // What rdpfile reads, FreeRDP gets: an octal-looking port is decimal, IPv6 literals
+        // keep their colons and lose their brackets.
+        for (text, host, port) in [
+            ("full address:s:intranet.example:010\n", "intranet.example", 10),
+            ("full address:s:[fd00::5]:3390\n", "fd00::5", 3390),
+            ("full address:s:[fd00::5]\n", "fd00::5", 3389),
+            ("full address:s:fd00::5\n", "fd00::5", 3389),
+            ("full address:s:fd00::10:3389\n", "fd00::10:3389", 3389),
+            ("full address:s:a.example:3390\nserver port:i:4000\n", "a.example", 4000),
+        ] {
+            let want = Some((host.to_string(), port));
+            assert_eq!(applied(text), (want.clone(), want), "{text}");
+        }
+    }
+
+    /// Review 2026-12-20 #27: a file's `password` and `pcb` never reach FreeRDP, trusted
+    /// or not.
+    #[test]
+    fn left_out_keys_never_reach_freerdp() {
+        for trust in [FileTrust::Trusted, FileTrust::Untrusted { allow: &[] }] {
+            let mut s = Settings::new().unwrap();
+            let file = rdpfile::RdpFile::parse_str("full address:s:h\nusername:s:x\npassword:s:y\npcb:s:vm\n");
+            s.apply_rdp_file(&file, trust).unwrap();
+            assert_eq!(s.get_string(S::FreeRDP_Password), None, "{trust:?}");
+            assert_eq!(s.get_string(S::FreeRDP_PreconnectionBlob), None, "{trust:?}");
+            assert!(!s.get_bool(B::FreeRDP_SendPreconnectionPdu), "{trust:?}");
+            assert_eq!(s.get_string(S::FreeRDP_Username).as_deref(), Some("x"));
+        }
+    }
+
+    /// Review 2026-12-20 #4: FreeRDP parses mstsc's old "never redirect" keys but never
+    /// applies them, so they reach it as the switches they override.
+    #[test]
+    fn the_old_never_redirect_keys_turn_sharing_off() {
+        let with = |text: &str| {
+            let mut s = Settings::new().unwrap();
+            s.apply_client_defaults().unwrap();
+            let text = format!("full address:s:h\nredirectclipboard:i:1\nredirectprinters:i:1\n{text}");
+            s.apply_rdp_file(&rdpfile::RdpFile::parse_str(&text), FileTrust::Trusted).unwrap();
+            (s.get_bool(B::FreeRDP_RedirectClipboard), s.get_bool(B::FreeRDP_RedirectPrinters))
+        };
+        assert_eq!(with(""), (true, true));
+        assert_eq!(with("disableclipboardredirection:i:1\n"), (false, true));
+        assert_eq!(with("disableprinterredirection:i:1\n"), (true, false));
+        assert_eq!(with("disableclipboardredirection:i:0\ndisableprinterredirection:i:0\n"), (true, true));
     }
 
     #[test]

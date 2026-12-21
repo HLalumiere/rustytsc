@@ -25,22 +25,37 @@ pub fn read_password(prompt: &str) -> Option<Zeroizing<String>> {
     let tty = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").ok()?;
     let fd = std::os::fd::AsRawFd::as_raw_fd(&tty);
     let mut out = &tty;
-    let _ = write!(out, "{prompt}");
-    let _ = out.flush();
     // SAFETY: termios on our own terminal descriptor; restored below.
     let mut old: libc::termios = unsafe { std::mem::zeroed() };
-    let echo_off = unsafe { libc::tcgetattr(fd, &mut old) } == 0 && {
-        let mut t = old;
-        t.c_lflag &= !libc::ECHO;
-        t.c_lflag |= libc::ECHONL;
-        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &t) == 0 }
-    };
+    let have_old = unsafe { libc::tcgetattr(fd, &mut old) } == 0;
     let mut bytes = Zeroizing::new(Vec::new());
-    let read = read_secret_line(&tty, &mut bytes);
-    if echo_off {
-        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &old) };
+    loop {
+        let _ = write!(out, "{prompt}");
+        let _ = out.flush();
+        // Echo off, and Ctrl+C and Ctrl+Z read as keys: as signals, the terminal would
+        // stop or end rustytsc with echo still off, and bring it back (fg) with echo on.
+        let echo_off = have_old && unsafe { libc::tcsetattr(fd, libc::TCSANOW, &prompt_mode(&old)) } == 0;
+        let ends = if echo_off { [old.c_cc[libc::VINTR], old.c_cc[libc::VSUSP]] } else { [b'\n'; 2] };
+        let read = read_secret_line(&tty, &mut bytes, &ends.map(|c| if c == 0 { b'\n' } else { c }));
+        if echo_off {
+            unsafe { libc::tcsetattr(fd, libc::TCSANOW, &old) };
+        }
+        read.ok()?;
+        let end = if echo_off { line_end(&bytes, &old) } else { End::Line };
+        if end == End::Line {
+            break;
+        }
+        // With echo back on, the signal the key stands for: Ctrl+C ends rustytsc as it
+        // would have; after Ctrl+Z and fg, the prompt is asked again.
+        bytes.zeroize();
+        let _ = writeln!(out);
+        // SAFETY: raise only sends this process a signal.
+        unsafe { libc::raise(if end == End::Interrupt { libc::SIGINT } else { libc::SIGTSTP }) };
+        if end == End::Interrupt {
+            // SIGINT ignored here (nohup, a parent's choice): a cancel.
+            return None;
+        }
     }
-    read.ok()?;
     while bytes.last().is_some_and(|b| matches!(b, b'\n' | b'\r')) {
         bytes.pop();
     }
@@ -54,10 +69,49 @@ pub fn read_password(prompt: &str) -> Option<Zeroizing<String>> {
     }
 }
 
+/// How a line typed at the password prompt ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    Line,
+    /// The terminal's interrupt key (Ctrl+C).
+    Interrupt,
+    /// Its suspend key (Ctrl+Z).
+    Suspend,
+}
+
+/// The terminal's mode at the password prompt, from its mode `old`: no echo (but the
+/// final newline), no signals from keys, and the interrupt and suspend keys ending the
+/// line, so that [`line_end`] sees them as soon as they are typed. The second line end
+/// (VEOL2) counts only with IEXTEN, which a terminal set to `-iexten` doesn't have.
+fn prompt_mode(old: &libc::termios) -> libc::termios {
+    let mut t = *old;
+    t.c_lflag &= !(libc::ECHO | libc::ISIG);
+    t.c_lflag |= libc::ECHONL | libc::IEXTEN;
+    t.c_cc[libc::VEOL] = old.c_cc[libc::VINTR];
+    t.c_cc[libc::VEOL2] = old.c_cc[libc::VSUSP];
+    t
+}
+
+/// How `line`, read in [`prompt_mode`] made from `old`, ended.
+fn line_end(line: &[u8], old: &libc::termios) -> End {
+    // A key set to 0 is disabled (_POSIX_VDISABLE on Linux).
+    let key = |i: usize| Some(old.c_cc[i]).filter(|&c| c != 0);
+    match line.last().copied() {
+        Some(c) if Some(c) == key(libc::VINTR) => End::Interrupt,
+        Some(c) if Some(c) == key(libc::VSUSP) => End::Suspend,
+        // The quit key (Ctrl+\) has no line end left to take it, so it is seen when the
+        // line ends: it cancels as the interrupt key does, rather than going into the
+        // password. Not SIGQUIT: its core dump would hold what was typed before.
+        _ if key(libc::VQUIT).is_some_and(|q| line.contains(&q)) => End::Interrupt,
+        _ => End::Line,
+    }
+}
+
 /// One line from the terminal into `out`, as the session's prompt reads it: straight
 /// from the descriptor (no BufReader buffer left behind) into a buffer reserved up front
 /// (no regrowth leaving copies), the chunk wiped after.
-fn read_secret_line(mut tty: &std::fs::File, out: &mut Vec<u8>) -> std::io::Result<usize> {
+/// `ends`: other bytes that end a line ([`prompt_mode`]'s keys).
+fn read_secret_line(mut tty: &std::fs::File, out: &mut Vec<u8>, ends: &[u8]) -> std::io::Result<usize> {
     const MAX: usize = 4096; // a terminal's line editor holds no more
     out.reserve_exact(MAX);
     let mut chunk = [0u8; 256];
@@ -67,7 +121,9 @@ fn read_secret_line(mut tty: &std::fs::File, out: &mut Vec<u8>) -> std::io::Resu
             Ok(n) => {
                 let room = MAX - out.len();
                 out.extend_from_slice(&chunk[..n.min(room)]);
-                if chunk[..n].contains(&b'\n') || out.len() == MAX {
+                // A read in canonical mode returns at most one line, so whatever ended
+                // it (a newline, or a key `ends` names) is its last byte.
+                if chunk[..n].contains(&b'\n') || ends.contains(&chunk[n - 1]) || out.len() == MAX {
                     break Ok(out.len());
                 }
             }
@@ -233,6 +289,11 @@ fn open_or_create(path: &Path) -> Result<Store, String> {
 fn save(s: &mut Store) -> Result<(), String> {
     match s.save() {
         Err(Error::ChangedOnDisk) => Err("the directory changed on disk meanwhile (another rustytsc?); nothing was saved, try again".into()),
+        // The directory itself was saved: what the caller did stands, and says so.
+        Err(e @ Error::BackupsNotRekeyed(_)) => {
+            eprintln!("rustytsc: warning: {}", shown(e));
+            Ok(())
+        }
         other => other.map_err(|e| e.to_string()),
     }
 }
@@ -287,9 +348,9 @@ fn print_tree(dir: &Directory, id: NodeId, depth: usize, out: &mut String) {
 /// What an `.rdp` file the user didn't save in rustytsc may bring in: asked here, as
 /// the session's consent dialog would ask before connecting it. The redirections in
 /// `allow` (`--allow=`) need no asking; without a terminal the others are refused.
-fn consent(path: &Path, file: &rdpfile::RdpFile, allow: &[Redirection]) -> rdpfile::RdpFile {
-    if crate::store::is_trusted_content(path, file) {
-        return file.clone();
+fn consent(path: &Path, file: &rdpfile::RdpFile, allow: &[Redirection]) -> import::Kept {
+    if let Some(kept) = crate::store::kept(crate::store::trust_of_content(path, file), file) {
+        return kept;
     }
     let a = rdpfile::trust::assess(file);
     let (mut allowed, asked): (Vec<_>, Vec<_>) = a.redirections.iter().copied().partition(|r| allow.contains(r));
@@ -299,7 +360,7 @@ fn consent(path: &Path, file: &rdpfile::RdpFile, allow: &[Redirection]) -> rdpfi
             allowed.extend(asked);
         }
     }
-    rdpfile::trust::restrict_for_import(file, &allowed)
+    import::Kept::Foreign(rdpfile::trust::restrict_for_import(file, &allowed))
 }
 
 /// The redirections `--allow=a,b` switches name (the session's switch, here for
@@ -329,34 +390,51 @@ pub fn import(paths: &[PathBuf], into: Option<&str>, allow: &[Redirection]) -> E
         Some(Ok(_)) => return fail(format!("{:?} is a connection, not a group", into.unwrap_or_default())),
         Some(Err(e)) => return fail(e.to_string()),
     };
-    let mut total = 0;
-    for p in paths {
-        let r = if p.is_dir() {
-            import::import_folder(&mut s.dir, group, p, &consent).map(|(g, n, skipped)| {
+    let one = |dir: &mut Directory, p: &Path| {
+        if p.is_dir() {
+            import::import_folder(dir, group, p, &consent).map(|(g, n, skipped)| {
                 for k in skipped {
                     eprintln!("skipped: {}", shown(k));
                 }
                 Some(Added::Group(g, n))
             })
         } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("rtd")) {
-            import_rtd(&mut s.dir, group, p, allow).map(|r| r.map(|(g, n)| Added::Merged(g, n)))
+            import_rtd(dir, group, p, allow, &Keyring).map(|r| r.map(|(g, n)| Added::Merged(g, n)))
         } else {
-            import::import_rdp(&mut s.dir, group, p, &consent).map(|c| Some(Added::Connection(c)))
-        };
-        match r {
-            Ok(Some(added)) => {
-                total += added.connections();
-                println!("{}", import_line(&s.dir, &p.display().to_string(), added));
-            }
-            Ok(None) => println!("{}: skipped", shown(p.display())),
-            Err(e) => return fail(format!("{}: {e}", p.display())),
+            import::import_rdp(dir, group, p, &consent).map(|c| Some(Added::Connection(c)))
         }
-    }
+    };
+    // All or nothing: a path that fails saves none of them, so no line says otherwise.
+    let (lines, total) = match import_all(&mut s.dir, paths, one) {
+        Ok(done) => done,
+        Err(e) => return fail(e),
+    };
     if let Err(e) = save(&mut s) {
-        return fail(e);
+        return fail(format!("{e} (nothing was imported)"));
+    }
+    for l in lines {
+        println!("{l}");
     }
     println!("{total} connection{} added.", if total == 1 { "" } else { "s" });
     ExitCode::SUCCESS
+}
+
+/// Each of `paths` into `dir` by `one`: the line to print for each, and how many
+/// connections came in; on the first failure, why, saying that nothing was imported.
+fn import_all(dir: &mut Directory, paths: &[PathBuf], mut one: impl FnMut(&mut Directory, &Path) -> Result<Option<Added>, Error>) -> Result<(Vec<String>, usize), String> {
+    let mut lines = Vec::new();
+    let mut total = 0;
+    for p in paths {
+        match one(dir, p) {
+            Ok(Some(added)) => {
+                total += added.connections();
+                lines.push(import_line(dir, &p.display().to_string(), added));
+            }
+            Ok(None) => lines.push(format!("{}: skipped", shown(p.display()))),
+            Err(e) => return Err(format!("{}: {e} (nothing was imported)", p.display())),
+        }
+    }
+    Ok((lines, total))
 }
 
 /// What one path given to `--import` added.
@@ -400,17 +478,24 @@ fn import_line(dir: &Directory, file: &str, added: Added) -> String {
     }
 }
 
-/// Another directory (exported with a password), merged into `group`; `None` if skipped.
-fn import_rtd(dir: &mut Directory, group: NodeId, p: &Path, allow: &[Redirection]) -> Result<Option<(NodeId, usize)>, Error> {
-    let mut other = match Store::open(p, None, None) {
+/// Another directory (exported with a password, or a copy of this one), merged into
+/// `group`; `None` if skipped.
+fn import_rtd(dir: &mut Directory, group: NodeId, p: &Path, allow: &[Redirection], keyring: &dyn directory::Secrets) -> Result<Option<(NodeId, usize)>, Error> {
+    // One read: whether it is an export of ours is decided on the bytes opened, not on a
+    // second read that may find another file.
+    let (bytes, trust) = crate::store::read_trusted(p, crate::store::RTD_MAX).map_err(|e| Error::Io(p.into(), e))?;
+    // The keyring first: a copy saved when the password changed elsewhere opens only by
+    // it. It opens no one else's file: a keyring slot must unwrap under the key this
+    // user's keyring keeps. An export has no keyring slot, so the keyring isn't asked.
+    let mut other = match Store::open_bytes(p, &bytes, Some(keyring), None) {
         Err(Error::NeedPassword) => {
             let pw = read_password(&format!("Password of {}: ", shown(p.display()))).ok_or(Error::NeedPassword)?;
-            Store::open(p, None, Some(&pw))?
+            Store::open_bytes(p, &bytes, None, Some(&pw))?
         }
         other => other?,
     };
     // Not exported here: someone else's, so asked about as an .rdp file from elsewhere.
-    if !crate::store::is_trusted(p) {
+    if trust != crate::store::Trust::Own {
         let (mut allowed, asked): (Vec<_>, Vec<_>) = import::requested(&other.dir).into_iter().partition(|r| allow.contains(r));
         if !asked.is_empty() {
             let names: Vec<&str> = asked.iter().map(|r| r.label()).collect();
@@ -454,6 +539,32 @@ pub fn set_password() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ctrl_c_and_ctrl_z_end_the_password_line_as_keys() {
+        let mut old: libc::termios = unsafe { std::mem::zeroed() };
+        // A terminal set to -iexten.
+        old.c_lflag = libc::ECHO | libc::ISIG | libc::ICANON;
+        old.c_cc[libc::VINTR] = 0x03;
+        old.c_cc[libc::VQUIT] = 0x1c;
+        old.c_cc[libc::VSUSP] = 0x1a;
+        let t = super::prompt_mode(&old);
+        assert_eq!(t.c_lflag & (libc::ECHO | libc::ISIG), 0, "no echo, no signals from keys");
+        assert_ne!(t.c_lflag & libc::ECHONL, 0);
+        // Review 2026-12-20 #91 (fix review): VEOL2 ends a line only with IEXTEN.
+        assert_ne!(t.c_lflag & libc::IEXTEN, 0, "Ctrl+Z (VEOL2) ends the line");
+        assert_ne!(t.c_lflag & libc::ICANON, 0, "still a line editor");
+        assert_eq!((t.c_cc[libc::VEOL], t.c_cc[libc::VEOL2]), (0x03, 0x1a));
+        assert_eq!(super::line_end(b"secret\n", &old), super::End::Line);
+        assert_eq!(super::line_end(b"secr\x03", &old), super::End::Interrupt);
+        assert_eq!(super::line_end(b"\x1a", &old), super::End::Suspend);
+        // Ctrl+\ doesn't go into the password: the line it is in cancels.
+        assert_eq!(super::line_end(b"se\x1ccret\n", &old), super::End::Interrupt);
+        // A disabled key ends nothing.
+        old.c_cc[libc::VSUSP] = 0;
+        old.c_cc[libc::VQUIT] = 0;
+        assert_eq!(super::line_end(b"a\0", &old), super::End::Line);
+    }
+
     #[test]
     fn names_from_files_reach_the_terminal_without_escapes() {
         assert_eq!(super::shown("Lab\x1b]52;c;ZWNobw==\x07/pc\n1\u{202E}"), "Lab?]52;c;ZWNobw==?/pc?1?");
@@ -506,5 +617,61 @@ mod tests {
         assert_eq!(import_line(&d, "/tmp/U25.rtd", Added::Merged(sub, 2)), "/tmp/U25.rtd: 2 connections merged into the group Lab/Servers.");
         assert_eq!(import_line(&d, "/tmp/a\nb.rtd", Added::Merged(lab, 0)), "/tmp/a?b.rtd: 0 connections merged into the group Lab.");
         assert_eq!(Added::Merged(lab, 4).connections() + Added::Connection(c).connections(), 5);
+    }
+
+    /// A keyring in memory.
+    #[derive(Default)]
+    struct MemKeyring(std::cell::RefCell<std::collections::HashMap<[u8; 16], [u8; directory::crypto::KEY_LEN]>>);
+
+    impl directory::Secrets for MemKeyring {
+        fn get(&self, id: &[u8; 16]) -> Result<Option<zeroize::Zeroizing<[u8; directory::crypto::KEY_LEN]>>, String> {
+            Ok(self.0.borrow().get(id).map(|k| zeroize::Zeroizing::new(*k)))
+        }
+        fn put(&self, id: &[u8; 16], key: &[u8; directory::crypto::KEY_LEN]) -> Result<(), String> {
+            self.0.borrow_mut().insert(*id, *key);
+            Ok(())
+        }
+        fn clear(&self, id: &[u8; 16]) -> Result<(), String> {
+            self.0.borrow_mut().remove(id);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_copy_only_the_keyring_opens_can_be_imported() {
+        // Review 2026-12-20 #5 (fix review 2): the copy saved when the password changed
+        // elsewhere was opened without the keyring, so no import could bring it back.
+        let t = std::env::temp_dir().join(format!("rustytsc-dircli-copy-{}", std::process::id()));
+        std::fs::create_dir_all(&t).unwrap();
+        let k = MemKeyring::default();
+        let mut mine = Directory::new();
+        mine.add(mine.root, Kind::Connection, "web01").unwrap();
+        let s = Store::create(&t.join("connections.rtd"), mine, Some(&k), None).unwrap();
+        let copy = t.join("connections.copy.rtd");
+        s.save_copy_keyring_only(&copy, &k).unwrap();
+        let mut d = Directory::new();
+        let root = d.root;
+        assert_eq!(import_rtd(&mut d, root, &copy, &[], &k).unwrap(), Some((root, 1)));
+        assert!(d.find("web01").is_ok());
+        // Another keyring doesn't open it (and no password is asked for: it has none).
+        assert!(matches!(import_rtd(&mut Directory::new(), root, &copy, &[], &MemKeyring::default()), Err(Error::Keyring(_))));
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[test]
+    fn an_import_that_fails_reports_nothing_as_imported() {
+        let one = |d: &mut Directory, p: &Path| match p.to_str() {
+            Some("broken.rtd") => Err(Error::Invalid("not a directory".into())),
+            Some("skip.rtd") => Ok(None),
+            _ => d.add(d.root, Kind::Connection, &p.display().to_string()).map(|c| Some(Added::Connection(c))),
+        };
+        let paths = |v: &[&str]| v.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let mut d = Directory::new();
+        let (lines, total) = import_all(&mut d, &paths(&["a.rdp", "skip.rtd", "b.rdp"]), one).unwrap();
+        assert_eq!(lines, ["a.rdp → a.rdp", "skip.rtd: skipped", "b.rdp → b.rdp"]);
+        assert_eq!(total, 2);
+        // A later failure: no lines to print, only why, and that nothing was imported.
+        let e = import_all(&mut Directory::new(), &paths(&["a.rdp", "b.rdp", "broken.rtd"]), one).unwrap_err();
+        assert!(e.starts_with("broken.rtd: ") && e.ends_with("(nothing was imported)"), "{e}");
     }
 }

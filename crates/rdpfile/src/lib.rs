@@ -24,6 +24,9 @@ pub use encoding::Encoding;
 
 use std::fmt;
 
+/// The largest file [`RdpFile::read`] reads: real `.rdp` files are a few kilobytes.
+pub const MAX_FILE_SIZE: u64 = 1024 * 1024;
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("i/o error: {0}")]
@@ -182,6 +185,20 @@ enum Line {
 struct Row {
     line: Line,
     end: &'static str,
+    /// The line's bytes as read (without terminator), kept only for a line of a UTF-8 file
+    /// with a BOM that holds a byte that isn't UTF-8: its text can't be encoded back to
+    /// them. See [`Row::unchanged_bytes`].
+    bytes: Option<Vec<u8>>,
+}
+
+impl Row {
+    /// The bytes the line was read from, while it is unchanged.
+    fn unchanged_bytes(&self) -> Option<&[u8]> {
+        match &self.line {
+            Line::Entry(e) if e.raw.is_none() => None,
+            _ => self.bytes.as_deref(),
+        }
+    }
 }
 
 /// A parsed `.rdp` file that can be written back losslessly.
@@ -206,10 +223,29 @@ impl RdpFile {
         Self::default()
     }
 
-    /// Read and parse a file. Fails on I/O errors or invalid UTF-16; anything else parses
-    /// (unrecognized lines are kept as-is).
+    /// Read and parse a file. Fails on I/O errors, on a folder or a device (`/dev/zero`
+    /// never ends), on more than [`MAX_FILE_SIZE`] bytes, or on invalid UTF-16; anything
+    /// else parses (unrecognized lines are kept as-is). A pipe is read, as far as the
+    /// limit (a shell's `<(…)`).
     pub fn read(path: impl AsRef<std::path::Path>) -> Result<Self, Error> {
-        Self::parse_bytes(&std::fs::read(path)?)
+        use std::io::Read;
+        #[cfg(unix)]
+        use std::os::unix::fs::FileTypeExt;
+        let file = std::fs::File::open(path)?;
+        let kind = file.metadata()?.file_type();
+        #[cfg(unix)]
+        let pipe = kind.is_fifo();
+        #[cfg(not(unix))]
+        let pipe = false;
+        if !(kind.is_file() || pipe) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a file").into());
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_FILE_SIZE + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_FILE_SIZE {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "larger than an .rdp file can be (1 MiB)").into());
+        }
+        Self::parse_bytes(&bytes)
     }
 
     /// Write the file in its original encoding, replacing `path`. Fails only on I/O errors.
@@ -221,9 +257,20 @@ impl RdpFile {
     /// Parse raw file bytes, detecting the encoding (UTF-16LE/UTF-8 BOM, BOM-less UTF-16LE,
     /// UTF-8, else Windows-1252). Only invalid UTF-16 fails.
     pub fn parse_bytes(bytes: &[u8]) -> Result<Self, Error> {
-        let (encoding, text) = encoding::decode(bytes)?;
+        let (encoding, text, stray) = encoding::decode(bytes)?;
         let mut f = Self::parse_str(&text);
         f.encoding = encoding;
+        if stray {
+            // Only a UTF-8 file with a BOM has stray bytes. Line breaks are the same bytes
+            // in the text and in the file, so the file's lines pair up with the rows.
+            let body = bytes.strip_prefix(&encoding::UTF8_BOM).unwrap_or(bytes);
+            for (row, piece) in f.rows.iter_mut().zip(body.split_inclusive(|&b| b == b'\n')) {
+                let line = piece.strip_suffix(row.end.as_bytes()).unwrap_or(piece);
+                if std::str::from_utf8(line).is_err() {
+                    row.bytes = Some(line.to_vec());
+                }
+            }
+        }
         Ok(f)
     }
 
@@ -248,7 +295,7 @@ impl RdpFile {
                 } else {
                     (piece, "")
                 };
-                Row { line: parse_line(content), end }
+                Row { line: parse_line(content), end, bytes: None }
             })
             .collect();
         Self { encoding: Encoding::Utf8 { bom: false }, line_ending, rows }
@@ -306,8 +353,23 @@ impl RdpFile {
     /// Serialize to bytes in the file's encoding. A Windows-1252 file whose text now holds
     /// a character that encoding can't hold (a name typed in the editor, say) is written
     /// as UTF-16LE with a BOM, mstsc's own format, so nothing is lost.
+    ///
+    /// A UTF-8 file with a BOM whose lines hold bytes that aren't UTF-8 gets those lines
+    /// back as they were read while they are unchanged; every other line is UTF-8.
     pub fn to_bytes(&self) -> Vec<u8> {
-        encoding::encode(self.encoding, &self.to_text())
+        if self.encoding != (Encoding::Utf8 { bom: true }) || self.rows.iter().all(|r| r.bytes.is_none()) {
+            return encoding::encode(self.encoding, &self.to_text());
+        }
+        let mut out = encoding::UTF8_BOM.to_vec();
+        for row in &self.rows {
+            match (row.unchanged_bytes(), &row.line) {
+                (Some(b), _) => out.extend_from_slice(b),
+                (None, Line::Entry(e)) => out.extend_from_slice(e.render().as_bytes()),
+                (None, Line::Other(s)) => out.extend_from_slice(s.as_bytes()),
+            }
+            out.extend_from_slice(row.end.as_bytes());
+        }
+        out
     }
 
     /// Iterate over all entries in file order.
@@ -380,7 +442,7 @@ impl RdpFile {
                     _ => le,
                 };
                 let entry = Entry { key: key.to_string(), ty, raw_value, raw: None };
-                self.rows.push(Row { line: Line::Entry(entry), end });
+                self.rows.push(Row { line: Line::Entry(entry), end, bytes: None });
             }
         }
     }
@@ -661,6 +723,76 @@ zz:s:a\rdrivestoredirect:s:*\rauthentication level:i:0\rfull address:s:evil.exam
         }
         let f = RdpFile::parse_str("blob:b:0a0B\n");
         assert_eq!(f.get("blob").unwrap().value(), Ok(Value::Binary(vec![0x0a, 0x0b])));
+    }
+
+    /// Review 2026-12-20 #32: a file too large to be an `.rdp` file, or something that
+    /// isn't a regular file, is refused instead of read whole (or waited on for ever).
+    #[test]
+    fn read_refuses_huge_files_and_non_files() {
+        let dir = std::env::temp_dir().join(format!("rdpfile-read-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fits = dir.join("fits.rdp");
+        let mut text = b"full address:s:host\r\n".to_vec();
+        text.resize(MAX_FILE_SIZE as usize, b'\n');
+        std::fs::write(&fits, &text).unwrap();
+        assert_eq!(RdpFile::read(&fits).unwrap().get_str("full address"), Some("host"));
+        let huge = dir.join("huge.rdp");
+        text.push(b'\n');
+        std::fs::write(&huge, &text).unwrap();
+        assert!(matches!(RdpFile::read(&huge), Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidData));
+        assert!(matches!(RdpFile::read(&dir), Err(Error::Io(_))), "a folder");
+        // /dev/zero never ends: a device is refused before it is read.
+        assert!(matches!(RdpFile::read("/dev/zero"), Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Review 2026-12-20 #30: a stray byte in a UTF-8 file with a BOM comes back as it
+    /// was, not as U+FFFD, and the first line's key still reads.
+    #[test]
+    fn a_utf8_bom_file_with_a_stray_byte_round_trips() {
+        let bytes = b"\xEF\xBB\xBFfull address:s:host\r\nusername:s:Ren\xE9\r\n";
+        let f = RdpFile::parse_bytes(bytes).unwrap();
+        assert_eq!(f.encoding(), Encoding::Utf8 { bom: true });
+        assert_eq!(f.get_str("full address"), Some("host"));
+        assert_eq!(f.get_str("username"), Some("Ren\u{E9}"));
+        assert_eq!(f.to_bytes(), bytes);
+    }
+
+    /// Review 2026-12-20 #30 (fix review): a stray byte changes only how its own line
+    /// reads. The file's valid UTF-8 (Cyrillic and CJK hold bytes such as 0x81 and 0x90,
+    /// which Windows-1252 would read as control characters) still reads as UTF-8, and the
+    /// file is written back byte for byte, with a changed line in UTF-8.
+    #[test]
+    fn a_stray_byte_after_a_utf8_bom_leaves_the_other_lines_alone() {
+        let app = "\u{0421}\u{0435}\u{0440}\u{0433}\u{0435}\u{0439} \u{6587}\u{66F8}";
+        let mut bytes = format!(
+            "\u{FEFF}username:s:Ren\u{E9}e\r\nremoteapplicationname:s:{app}\r\nalternate shell:s:C:\\STRAY.exe\r\nkdcproxyname:s:\u{0150}\r\nzz:s:tail"
+        )
+        .into_bytes();
+        let at = bytes.windows(5).position(|w| w == b"STRAY").unwrap();
+        bytes.splice(at..at + 5, [b'x', 0xE9, 0x81, b'y']);
+        let f = RdpFile::parse_bytes(&bytes).unwrap();
+        assert_eq!(f.encoding(), Encoding::Utf8 { bom: true });
+        assert_eq!(f.get_str("username"), Some("Ren\u{E9}e"));
+        assert_eq!(f.get_str("remoteapplicationname"), Some(app));
+        assert_eq!(f.get_str("kdcproxyname"), Some("\u{0150}"));
+        assert_eq!(f.get_str("zz"), Some("tail"));
+        // The stray line itself: 0xE9 is é, and 0x81, undefined in Windows-1252, a
+        // control character, so that line is no entry.
+        assert!(f.get("alternate shell").is_none());
+        assert_eq!(f.to_bytes(), bytes);
+        // Changing other lines keeps the stray one's bytes; the changes are UTF-8.
+        let mut g = f.clone();
+        g.set_str("username", "\u{0421}");
+        g.set_str("new", "\u{E9}");
+        let mut want = bytes.clone();
+        want.splice(3..3 + "username:s:Ren\u{E9}e".len(), "username:s:\u{0421}".bytes());
+        want.extend_from_slice("\r\nnew:s:\u{E9}".as_bytes());
+        assert_eq!(g.to_bytes(), want);
+        // Written in another encoding, the text is what counts.
+        let mut u = f.clone();
+        u.set_encoding(Encoding::Utf16Le { bom: true });
+        assert_eq!(RdpFile::parse_bytes(&u.to_bytes()).unwrap().to_text(), f.to_text());
     }
 
     #[test]

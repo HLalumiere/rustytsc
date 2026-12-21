@@ -23,8 +23,6 @@ use crate::viewport::{Viewport, WeakViewport};
 
 /// How long the clipboard's owner gets to give data a session asked for.
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long a session gets to give its remote data for a paste.
-const PASTE_TIMEOUT: Duration = Duration::from_secs(10);
 /// The most clipboard data taken either way (as the session's own limit).
 pub const MAX_DATA: usize = 64 << 20;
 
@@ -50,15 +48,24 @@ pub fn watch(v: &Viewport) {
     }
 }
 
+/// The session whose remote copy the clipboard holds: `None` if it holds none, `Some(None)`
+/// if that session has ended (its copy can't be pasted any more).
+fn remote_owner(c: &gdk::Clipboard) -> Option<Option<Viewport>> {
+    let r = c.content().and_then(|p| p.downcast::<RemoteClip>().ok())?;
+    let owner = r.imp().owner.borrow().as_ref().and_then(WeakViewport::upgrade).filter(|o| !o.is_closed());
+    Some(owner)
+}
+
 /// What the clipboard offers, for `v`'s session: a remote copy of another session's
 /// loses its [`OWNER_MIME`](hostproto::OWNER_MIME) mark (so it is taken); `v`'s own
 /// keeps it (so it isn't offered back). One from a session in a window of its own keeps
-/// its mark, which names that session alone.
+/// its mark, which names that session alone. One from a session that has ended offers
+/// nothing.
 fn offer_for(c: &gdk::Clipboard, v: &Viewport) -> Vec<String> {
-    let owner = c.content().and_then(|p| p.downcast::<RemoteClip>().ok()).and_then(|r| r.imp().owner.borrow().as_ref().and_then(WeakViewport::upgrade));
     let mimes = c.formats().mime_types().into_iter().map(|m| m.to_string());
-    match owner {
-        Some(o) if !o.same(v) => mimes.filter(|m| !is_owner_mime(m)).collect(),
+    match remote_owner(c) {
+        Some(None) => Vec::new(),
+        Some(Some(o)) if !o.same(v) => mimes.filter(|m| !is_owner_mime(m)).collect(),
         _ => mimes.collect(),
     }
 }
@@ -89,14 +96,28 @@ pub fn remote_offer(v: &Viewport, mimes: Vec<String>) {
         // Let go of it, if it is still that session's.
         let ours = c.content().and_then(|p| p.downcast::<RemoteClip>().ok()).is_some_and(|r| r.imp().owner.borrow().as_ref().and_then(WeakViewport::upgrade).is_some_and(|o| o.same(v)));
         if ours {
-            if let Err(e) = c.set_content(None::<&gdk::ContentProvider>) {
-                eprintln!("clipboard: {e}");
-            }
+            clear(&c);
         }
         return;
     }
     let provider = RemoteClip::new(v, mimes);
     if let Err(e) = c.set_content(Some(provider.upcast_ref::<gdk::ContentProvider>())) {
+        eprintln!("clipboard: {e}");
+    }
+}
+
+/// `v`'s session has ended: the clipboard lets go of its remote copy (or of one whose
+/// session is gone), which can't be pasted any more; the change tells the other sessions.
+pub fn session_closed(v: &Viewport) {
+    let Some(c) = clipboard() else { return };
+    if remote_owner(&c).is_some_and(|o| o.is_none_or(|o| o.same(v))) {
+        clear(&c);
+    }
+}
+
+/// Empty the clipboard (we own it).
+fn clear(c: &gdk::Clipboard) {
+    if let Err(e) = c.set_content(None::<&gdk::ContentProvider>) {
         eprintln!("clipboard: {e}");
     }
 }
@@ -172,7 +193,13 @@ mod imp {
             gdk::ContentFormats::new(&mimes.iter().map(String::as_str).collect::<Vec<_>>())
         }
 
-        /// Something pastes: ask the session, then write what it gives.
+        /// Something pastes: ask the session, then write what it gives. The paste waits as
+        /// long as the session does, as one into a session's own window does: no limit
+        /// here. The session's own time limit only starts when the server is asked, which
+        /// may be after another paste's fetch, or after a file copy that takes as long as
+        /// the files do; the session always answers (with the data, or a failure when the
+        /// server doesn't give it in time, the copy fails or the remote clipboard
+        /// changes), and the paste fails at once if the session ends.
         fn write_mime_type_future(&self, mime_type: &str, stream: &gio::OutputStream, io_priority: glib::Priority) -> Pin<Box<dyn Future<Output = Result<(), glib::Error>> + 'static>> {
             let owner = self.owner.borrow().clone();
             let mime = mime_type.to_string();
@@ -180,8 +207,7 @@ mod imp {
             Box::pin(async move {
                 let failed = || glib::Error::new(gio::IOErrorEnum::Failed, "the remote clipboard didn't give it");
                 let v = owner.and_then(|o| o.upgrade()).ok_or_else(failed)?;
-                let rx = v.request_clip(&mime);
-                let Ok(Ok(Some(data))) = glib::future_with_timeout(PASTE_TIMEOUT, rx.recv()).await else { return Err(failed()) };
+                let Ok(Some(data)) = v.request_clip(&mime).recv().await else { return Err(failed()) };
                 stream.write_all_future(data, io_priority).await.map_err(|(_, e)| e)?;
                 stream.close_future(io_priority).await
             })

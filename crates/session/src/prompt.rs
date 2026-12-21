@@ -54,7 +54,8 @@ pub fn line(label: &str, echo: bool) -> Option<String> {
         out.flush().ok()?;
         let mode = TtyMode::set(tty.as_raw_fd(), echo);
         let mut buf = Vec::new();
-        let res = read_line(&tty, &mut buf);
+        // A signal asking the session to end cancels the question (see `signals`).
+        let res = read_line(&tty, &mut buf, crate::signals::cancel_fd());
         drop(mode);
         if !echo {
             let _ = writeln!(out);
@@ -81,11 +82,30 @@ pub fn line(label: &str, echo: bool) -> Option<String> {
 /// front so it never reallocates and leaves a copy behind. No `BufReader`: its buffer
 /// would keep a password after it is freed, while this one is wiped. In canonical mode a
 /// terminal read returns at most one line, so nothing past the newline is consumed.
-fn read_line(mut tty: &std::fs::File, out: &mut Vec<u8>) -> std::io::Result<usize> {
+/// Once `cancel` is readable, it gives up with an error instead of waiting.
+fn read_line(mut tty: &std::fs::File, out: &mut Vec<u8>, cancel: Option<std::os::fd::RawFd>) -> std::io::Result<usize> {
+    use std::os::fd::AsRawFd;
     const MAX: usize = 4096; // a terminal's line editor holds no more
     out.reserve_exact(MAX);
     let mut chunk = [0u8; 256];
     let res = loop {
+        if let Some(c) = cancel {
+            let mut fds = [
+                libc::pollfd { fd: tty.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+                libc::pollfd { fd: c, events: libc::POLLIN, revents: 0 },
+            ];
+            // Safety: two valid pollfd entries.
+            if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break Err(e);
+            }
+            if fds[1].revents != 0 {
+                break Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled: the session is ending"));
+            }
+        }
         match tty.read(&mut chunk) {
             Ok(0) => break Ok(out.len()),
             Ok(n) => {
@@ -123,6 +143,8 @@ impl TtyMode {
         if !echo {
             t.c_lflag &= !libc::ECHO;
         }
+        // Put back by the signal handlers too, should the process end during the prompt.
+        crate::signals::tty_changed(fd, &saved);
         unsafe { libc::tcsetattr(fd, libc::TCSANOW, &t) };
         Some(Self { fd, saved })
     }
@@ -131,6 +153,7 @@ impl TtyMode {
 impl Drop for TtyMode {
     fn drop(&mut self) {
         unsafe { libc::tcsetattr(self.fd, libc::TCSANOW, &self.saved) };
+        crate::signals::tty_restored();
     }
 }
 
@@ -413,6 +436,32 @@ mod tests {
     use crate::launcher::tests::{detach, fake_launcher, LOCK};
     use freerdp::GatewayMessage;
     use promptproto::{ToLauncher, ToSession};
+
+    /// Review 2026-12-20 #6: a question waiting for a line gives up once the cancel pipe
+    /// is readable (a signal asked the session to end), and reads the line otherwise.
+    #[test]
+    fn a_waiting_question_is_cancelled() {
+        use std::io::Write;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        let pipe = || {
+            let mut fds = [0; 2];
+            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+            unsafe { (std::fs::File::from(OwnedFd::from_raw_fd(fds[0])), std::fs::File::from(OwnedFd::from_raw_fd(fds[1]))) }
+        };
+        let (tty, mut typed) = pipe();
+        let (cancel, mut signal) = pipe();
+        // Nothing typed: without the cancel it would wait for ever.
+        signal.write_all(b"\x02").unwrap();
+        let mut buf = Vec::new();
+        let err = super::read_line(&tty, &mut buf, Some(cancel.as_raw_fd())).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+        // No cancel: the line is read.
+        typed.write_all(b"secret\n").unwrap();
+        let (quiet, _keep) = pipe();
+        let mut buf = Vec::new();
+        assert_eq!(super::read_line(&tty, &mut buf, Some(quiet.as_raw_fd())).unwrap(), 7);
+        assert_eq!(buf, b"secret\n");
+    }
 
     #[test]
     fn gateway_text_keeps_lines_and_defuses_escapes() {

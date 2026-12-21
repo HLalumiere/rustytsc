@@ -166,18 +166,48 @@ impl Launcher {
     /// Lock the directory once the app went the preferences' time without use.
     fn check_lock(&self) {
         let has_password = self.directory.borrow().as_ref().is_some_and(|s| s.has_password());
-        // An entry being edited keeps it open.
-        let busy = self.dialogs.borrow().iter().any(|d| d.node().is_some() && d.window().is_visible());
+        // An entry being edited keeps it open (also one hidden in the notification area).
+        let busy = self.dialogs.borrow().iter().any(|d| d.node().is_some());
         if crate::prefs::should_lock(self.prefs.get().lock_minutes, self.active.get().elapsed(), has_password, busy) {
             self.lock_directory();
         }
     }
 
+    /// ☰ › Lock Directory: lock it, closing the entry editors, after asking if one has
+    /// changes that aren't saved.
+    pub fn request_lock(self: &Rc<Self>, parent: &gtk::Window) {
+        let unsaved = self.dialogs.borrow().iter().any(|d| d.has_changes());
+        if !unsaved {
+            return self.lock_directory();
+        }
+        let d = adw::AlertDialog::new(
+            Some("Lock the directory?"),
+            Some("An entry being edited has changes that aren't saved. Locking closes its editor, and those changes are lost."),
+        );
+        d.add_responses(&[("cancel", "_Cancel"), ("lock", "_Lock")]);
+        d.set_response_appearance("lock", adw::ResponseAppearance::Destructive);
+        d.set_default_response(Some("cancel"));
+        d.set_close_response("cancel");
+        let me = self.me.clone();
+        d.connect_response(None, move |_, resp| {
+            if let (Some(l), "lock") = (me.upgrade(), resp) {
+                l.lock_directory();
+            }
+        });
+        prompts::present(&d, Some(parent));
+    }
+
     /// Forget the open directory (it has a password, which opens it again); sessions
-    /// stay connected.
+    /// stay connected. The entry editors close: what they show (settings, and a copy of
+    /// a saved password) goes with it.
     pub fn lock_directory(&self) {
         if !self.directory.borrow().as_ref().is_some_and(|s| s.has_password()) {
             return;
+        }
+        // Not borrowed while they close: their close handler takes them out of the list.
+        let editors: Vec<Rc<Dialog>> = self.dialogs.borrow().iter().filter(|d| d.node().is_some()).cloned().collect();
+        for d in editors {
+            d.window().close();
         }
         // Its decrypted contents are wiped as it drops.
         drop(self.directory.borrow_mut().take());
@@ -544,16 +574,32 @@ impl Launcher {
         let (tx, rx) = async_channel::unbounded::<ToLauncher>();
         std::thread::spawn(move || {
             let mut r = LineReader::new(reader);
-            while let Ok(Some(line)) = r.read_line() {
-                match ToLauncher::decode(&line) {
-                    Some(m) => {
+            loop {
+                let line = match r.read_line() {
+                    Ok(Some(line)) => line,
+                    Ok(None) => break,
+                    Err(e) => {
+                        eprintln!("session {id}: its socket stops here: {e}");
+                        break;
+                    }
+                };
+                match promptproto::from_session(&line) {
+                    Ok(Some(m)) => {
                         if tx.send_blocking(m).is_err() {
                             break;
                         }
                     }
-                    None => eprintln!("session {id}: a line that isn't a message"),
+                    Ok(None) => {}
+                    Err(e) => {
+                        eprintln!("session {id}: {e}; its prompts are closed");
+                        break;
+                    }
                 }
             }
+            // Nothing more is read: the session's question would wait for good on a
+            // socket the launcher still holds open. Shut down, it reads the end, cancels
+            // and ends, which the child watch still sees.
+            let _ = r.get_ref().shutdown(std::net::Shutdown::Both);
         });
         let me = self.me.clone();
         glib::spawn_future_local(async move {
@@ -649,14 +695,15 @@ impl Launcher {
         self.dialogs.borrow_mut().push(d);
     }
 
-    /// Add `file` as a connection at the top of the directory (opened, or created, first),
-    /// named after its computer, then show it in the manager.
-    pub fn add_to_directory(self: &Rc<Self>, file: rdpfile::RdpFile) {
+    /// Add what was kept of a file as a connection at the top of the directory (opened, or
+    /// created, first), named after its computer, then show it in the manager. Someone
+    /// else's file gets accounts of its own, as Import gives it.
+    pub fn add_to_directory(self: &Rc<Self>, kept: directory::import::Kept) {
         if self.directory.borrow().is_none() {
             let me = self.me.clone();
             self.ensure_directory(move |ok| {
                 if let (true, Some(l)) = (ok, me.upgrade()) {
-                    l.add_to_directory(file);
+                    l.add_to_directory(kept);
                 }
             });
             return;
@@ -664,17 +711,10 @@ impl Launcher {
         let added = {
             let mut store = self.directory.borrow_mut();
             let Some(s) = store.as_mut() else { return };
-            let stem = crate::model::computer(&file).unwrap_or_else(|| "Connection".into()).replace('/', "∕");
+            let (directory::import::Kept::Own(file) | directory::import::Kept::Foreign(file)) = &kept;
+            let stem = crate::model::computer(file).unwrap_or_else(|| "Connection".into());
             let root = s.dir.root;
-            let taken = |d: &directory::Directory, n: &str| d.children(root).iter().any(|c| c.name.eq_ignore_ascii_case(n));
-            let name = (1..).map(|i| if i == 1 { stem.clone() } else { format!("{stem} ({i})") }).find(|n| !taken(&s.dir, n)).unwrap_or(stem);
-            s.dir.add(root, directory::Kind::Connection, &name).inspect(|&id| {
-                let (settings, account) = directory::import::from_rdp(&file);
-                if let Some(n) = s.dir.get_mut(id) {
-                    n.settings = settings;
-                    n.server = account;
-                }
-            })
+            directory::import::add_connection(&mut s.dir, root, &stem, &kept)
         };
         match added {
             Ok(id) => {
@@ -773,14 +813,40 @@ impl Launcher {
         let Some(r) = r else { return done(false) };
         match r {
             Ok(()) => done(true),
-            Err(directory::Error::ChangedOnDisk) => {
-                let d = adw::AlertDialog::new(
-                    Some("The directory changed meanwhile"),
-                    Some("Another rustytsc (or a sync) changed the connections directory since it was opened here. Reload it to see that version, keep this one (the other becomes the newest backup), or save this one as a copy."),
-                );
-                d.add_responses(&[("copy", "Save a _Copy…"), ("reload", "_Reload"), ("keep", "_Keep Mine")]);
-                d.set_response_appearance("keep", adw::ResponseAppearance::Suggested);
-                d.set_default_response(Some("keep"));
+            Err(e @ (directory::Error::ChangedOnDisk | directory::Error::KeysChangedOnDisk)) => {
+                // A password changed elsewhere: keeping this version would bring the old
+                // password back, so it is not offered.
+                let keys = matches!(e, directory::Error::KeysChangedOnDisk);
+                // The password may have been changed because it leaked: the copy is
+                // then opened by the keyring alone, under a key of its own. Without a
+                // keyring slot, only the password from before can open it, and the
+                // dialog says so.
+                let keyring_copy = keys && self.directory.borrow().as_ref().is_some_and(|s| s.has_keyring());
+                let d = if keyring_copy {
+                    adw::AlertDialog::new(
+                        Some("The directory's password changed meanwhile"),
+                        Some("Another rustytsc changed the connections directory's password since it was opened here. Reload it to see that version (it opens with the new password), or save this one as a copy, which only your desktop keyring opens."),
+                    )
+                } else if keys {
+                    adw::AlertDialog::new(
+                        Some("The directory's password changed meanwhile"),
+                        Some("Another rustytsc changed the connections directory's password since it was opened here. Reload it to see that version (it opens with the new password), or save this one as a copy. The copy opens with the password the directory had before, not with the new one."),
+                    )
+                } else {
+                    adw::AlertDialog::new(
+                        Some("The directory changed meanwhile"),
+                        Some("Another rustytsc (or a sync) changed the connections directory since it was opened here. Reload it to see that version, keep this one (the other becomes the newest backup), or save this one as a copy."),
+                    )
+                };
+                if keys {
+                    d.add_responses(&[("copy", "Save a _Copy…"), ("reload", "_Reload")]);
+                    d.set_response_appearance("reload", adw::ResponseAppearance::Suggested);
+                    d.set_default_response(Some("reload"));
+                } else {
+                    d.add_responses(&[("copy", "Save a _Copy…"), ("reload", "_Reload"), ("keep", "_Keep Mine")]);
+                    d.set_response_appearance("keep", adw::ResponseAppearance::Suggested);
+                    d.set_default_response(Some("keep"));
+                }
                 d.set_close_response("reload");
                 let me = self.me.clone();
                 let parent2 = parent.cloned();
@@ -789,26 +855,16 @@ impl Launcher {
                     match resp {
                         "keep" => {
                             let r = l.directory.borrow_mut().as_mut().map(|s| s.save_anyway());
-                            if let Some(Err(e)) = r {
-                                l.show_error(&format!("Couldn't save the connections directory: {e}"), None, None);
-                            }
-                        }
-                        "copy" => {
-                            let path = directory::default_path().with_extension(format!("copy-{}.rtd", glib::DateTime::now_local().ok().and_then(|t| t.format("%Y%m%d-%H%M%S").ok()).unwrap_or_default()));
-                            let r = l.directory.borrow().as_ref().map(|s| s.save_copy(&path));
                             match r {
-                                Some(Err(e)) => l.show_error(&format!("Couldn't save a copy: {e}"), None, None),
-                                Some(Ok(())) => {
-                                    // Imported again, unchanged, it is the user's own.
-                                    if let Err(e) = crate::store::record_saved(&path) {
-                                        eprintln!("rustytsc: couldn't record the copy as trusted: {e}");
-                                    }
-                                    l.show_error(&format!("This version was saved as {}. The directory shows the other version now.", path.display()), None, None)
-                                }
-                                None => l.show_error("Couldn't save a copy: the directory isn't open.", None, None),
+                                // Saved, as below: only its older backups wait.
+                                Some(Err(e @ directory::Error::BackupsNotRekeyed(_))) => l.show_error(&format!("Couldn't finish saving the connections directory: {e}"), None, None),
+                                Some(Err(e)) => l.show_error(&format!("Couldn't save the connections directory: {e}"), None, None),
+                                _ => {}
                             }
-                            l.reload_directory();
                         }
+                        // Saved, and reloaded, once the keyring gave its key.
+                        "copy" if keyring_copy => return l.save_keyring_copy(parent2.clone()),
+                        "copy" => l.save_copy_then_reload(if keys { CopyKeys::OldPassword } else { CopyKeys::Same }),
                         _ => l.reload_directory(),
                     }
                     if let Some(m) = l.manager.borrow().clone() {
@@ -819,11 +875,84 @@ impl Launcher {
                 prompts::present(&d, parent);
                 done(false);
             }
+            // The directory itself was saved: what is on disk is what is shown, and only
+            // its older backups wait for the next save.
+            Err(e @ directory::Error::BackupsNotRekeyed(_)) => {
+                self.show_error(&format!("Couldn't finish saving the connections directory: {e}"), None, None);
+                done(true)
+            }
             Err(e) => {
                 self.show_error(&format!("Couldn't save the connections directory: {e}"), None, None);
                 done(false)
             }
         }
+    }
+
+    /// The copy "Save a Copy…" makes when the directory's password changed elsewhere and
+    /// it has a keyring slot: one only the keyring opens. The keyring's key is asked off
+    /// the main thread (unlocking it may wait for the user), then the copy is saved and
+    /// the directory reloaded. When the keyring can't give it, the user may still keep
+    /// the changes in a copy that the password from before opens.
+    fn save_keyring_copy(self: &Rc<Self>, parent: Option<gtk::Window>) {
+        let Some(id) = self.directory.borrow().as_ref().map(|s| s.id()) else {
+            return self.save_copy_then_reload(CopyKeys::OldPassword);
+        };
+        let me = self.me.clone();
+        glib::spawn_future_local(async move {
+            let fetched = gio::spawn_blocking(move || directory::Secrets::get(&directory::keyring::Keyring, &id)).await.unwrap_or_else(|_| Err("it stopped unexpectedly".into()));
+            let Some(l) = me.upgrade() else { return };
+            let why = match fetched {
+                Ok(Some(key)) => return l.save_copy_then_reload(CopyKeys::KeyringOnly(id, crate::prefs::Fetched(Ok(Some(key))))),
+                Ok(None) => "the keyring doesn't have this directory's key".to_string(),
+                Err(e) => e,
+            };
+            let d = adw::AlertDialog::new(
+                Some("The keyring can't open a copy"),
+                Some(&format!("Couldn't get the connections directory's key from the desktop keyring ({why}), so no copy only the keyring opens can be saved.\n\nSave this version as a copy that opens with the password the directory had before, or reload the directory and lose the changes made here.")),
+            );
+            d.set_body_use_markup(false);
+            d.add_responses(&[("reload", "_Reload"), ("copy", "Save a _Copy")]);
+            d.set_default_response(Some("copy"));
+            d.set_close_response("reload");
+            let me = l.me.clone();
+            d.connect_response(None, move |_, resp| {
+                let Some(l) = me.upgrade() else { return };
+                if resp == "copy" {
+                    l.save_copy_then_reload(CopyKeys::OldPassword);
+                } else {
+                    l.reload_directory();
+                }
+            });
+            prompts::present(&d, parent.as_ref());
+        });
+    }
+
+    /// Save the open directory as a copy beside it, say where, and reload the directory.
+    fn save_copy_then_reload(self: &Rc<Self>, copy: CopyKeys) {
+        let path = directory::default_path().with_extension(format!("copy-{}.rtd", glib::DateTime::now_local().ok().and_then(|t| t.format("%Y%m%d-%H%M%S").ok()).unwrap_or_default()));
+        let r = self.directory.borrow().as_ref().map(|s| match &copy {
+            // Another directory open meanwhile: its key would wrap this one's.
+            CopyKeys::KeyringOnly(id, _) if *id != s.id() => Err(directory::Error::Invalid("another connections directory is open now".into())),
+            CopyKeys::KeyringOnly(_, key) => s.save_copy_keyring_only(&path, key),
+            CopyKeys::OldPassword | CopyKeys::Same => s.save_copy(&path),
+        });
+        match r {
+            Some(Err(e)) => self.show_error(&format!("Couldn't save a copy: {e}"), None, None),
+            Some(Ok(written)) => {
+                // Imported again, unchanged, it is the user's own.
+                if let Err(e) = crate::store::record_saved(&path, &written) {
+                    eprintln!("rustytsc: couldn't record the copy as trusted: {e}");
+                }
+                let text = match copy {
+                    CopyKeys::KeyringOnly(..) => format!("This version was saved as {}, which only your desktop keyring opens. The directory shows the other version now.", path.display()),
+                    CopyKeys::OldPassword => format!("This version was saved as {}, which opens with the password the directory had before. The directory shows the other version now.", path.display()),
+                    CopyKeys::Same => format!("This version was saved as {}. The directory shows the other version now.", path.display()),
+                };
+                self.show_error(&text, None, None)
+            }
+            None => self.show_error("Couldn't save a copy: the directory isn't open.", None, None),
+        }
+        self.reload_directory();
     }
 
     /// Read the directory again from disk (it was opened, so the keyring or the password
@@ -858,33 +987,38 @@ impl Launcher {
     }
 
     /// A new, empty directory: opened by the keyring, else by a password asked for here.
+    /// The keyring is asked off the main thread (see [`open_directory`](Self::open_directory)).
     pub fn create_directory(self: &Rc<Self>, then: impl FnOnce(bool) + 'static) {
+        if self.opening.borrow().is_some() {
+            return self.after_opening(Box::new(move |l| l.ensure_directory(then)));
+        }
         let path = directory::default_path();
-        match directory::Store::create(&path, directory::Directory::new(), Some(&directory::keyring::Keyring), None) {
-            Ok(mut s) => match s.save() {
-                Ok(()) => {
-                    *self.directory.borrow_mut() = Some(s);
-                    then(true)
-                }
-                Err(e) => {
-                    self.show_error(&format!("Couldn't create the connections directory: {e}"), None, None);
-                    then(false)
-                }
-            },
+        let work = {
+            let path = path.clone();
+            move || directory::Store::create(&path, directory::Directory::new(), Some(&directory::keyring::Keyring), None).and_then(|mut s| s.save().map(|_| s))
+        };
+        self.off_main(work, move |l, r| match r {
+            Ok(s) => {
+                *l.directory.borrow_mut() = Some(s);
+                then(true)
+            }
             Err(directory::Error::Keyring(why)) => {
-                let me = self.me.clone();
+                // As in [`opened`](Self::opened): the manager stops saying the keyring
+                // is being asked.
+                l.refresh_manager();
+                let me = l.me.clone();
                 let d = prompts::new_directory_password(&why, move |pw| {
                     let Some(l) = me.upgrade() else { return };
                     let Some(pw) = pw else { return then(false) };
                     l.create_with_password(path, pw, Box::new(then));
                 });
-                prompts::present(&d, self.parent(None).as_ref());
+                prompts::present(&d, l.parent(None).as_ref());
             }
             Err(e) => {
-                self.show_error(&format!("Couldn't create the connections directory: {e}"), None, None);
+                l.show_error(&format!("Couldn't create the connections directory: {e}"), None, None);
                 then(false)
             }
-        }
+        });
     }
 
     /// `--connect=Group/Name`: open the directory (asking for its password if the
@@ -930,11 +1064,19 @@ impl Launcher {
         match password {
             // A password typed: its key derivation runs off the main thread.
             Some(pw) => self.off_main(move || open(Some(pw.as_str())), move |l, r| l.opened(r, locked, then)),
-            // The keyring alone is still asked here: it answers at once unless it must
-            // be unlocked first, and callers (the manager filling its tree as it opens,
-            // among others) expect the directory open when this returns.
-            None => self.opened(open(None), locked, then),
+            // Locked: the keyring isn't asked, so the answer (its password is needed)
+            // comes at once.
+            None if locked => self.opened(open(None), locked, then),
+            // The keyring, off the main thread too: libsecret's calls return only once
+            // an unlock prompt it shows is answered, and the main loop draws the
+            // sessions shown here meanwhile.
+            None => self.off_main(move || open(None), move |l, r| l.opened(r, locked, then)),
         }
+    }
+
+    /// Whether the directory is being opened or created off the main thread.
+    pub fn is_opening(&self) -> bool {
+        self.opening.borrow().is_some()
     }
 
     /// While the directory is being opened or created off the main thread, keep `call`
@@ -945,9 +1087,10 @@ impl Launcher {
         }
     }
 
-    /// Run `work` (opening or creating the directory with a password: Argon2id, 64 MiB,
-    /// a few hundred milliseconds) off the main thread, which draws the sessions shown
-    /// in tabs, then `done` with its result here. Calls that need the directory
+    /// Run `work` (opening or creating the directory: the keyring, which may wait for
+    /// its unlock prompt, or a password's Argon2id, 64 MiB, a few hundred milliseconds)
+    /// off the main thread, which draws the sessions shown in tabs and windows, then
+    /// `done` with its result here. Calls that need the directory
     /// meanwhile wait, and run in order after `done`, as they would have run after a
     /// main loop blocked for that long.
     fn off_main<T: Send + 'static>(self: &Rc<Self>, work: impl FnOnce() -> Result<T, directory::Error> + Send + 'static, done: impl FnOnce(&Rc<Self>, Result<T, directory::Error>) + 'static) {
@@ -997,6 +1140,9 @@ impl Launcher {
                 then(true)
             }
             Err(e @ (directory::Error::NeedPassword | directory::Error::WrongPassword)) => {
+                // The manager's left side no longer says the keyring is being asked:
+                // closed, or locked, while the password is.
+                self.refresh_manager();
                 let me = self.me.clone();
                 let d = prompts::directory_password(matches!(e, directory::Error::WrongPassword), locked, move |pw| match (pw, me.upgrade()) {
                     (Some(pw), Some(l)) => l.open_directory(Some(pw), then),
@@ -1224,7 +1370,7 @@ impl Launcher {
             (Some(_), _) => None,
             (None, _) if code == Some(0) => None,
             (None, _) => {
-                let tail = r.log.as_ref().and_then(|l| std::fs::read_to_string(l).ok()).map(|t| spawn::tail(&t, 4)).unwrap_or_default();
+                let tail = r.log.as_ref().and_then(|l| log_end(l, LOG_END)).map(|t| spawn::tail(&t, 4)).unwrap_or_default();
                 Some(if tail.is_empty() {
                     format!("The connection to {} ended unexpectedly.", r.host)
                 } else {
@@ -1296,6 +1442,16 @@ impl Launcher {
 /// sent a signal: a disconnect from the server takes a moment, a session still connecting
 /// (or stuck) may not end at all.
 const DISCONNECT_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// What opens a copy "Save a Copy…" saves when the directory changed on disk meanwhile.
+enum CopyKeys {
+    /// What opens the directory: nothing about its keys changed.
+    Same,
+    /// The password the directory had before it changed elsewhere.
+    OldPassword,
+    /// Only the keyring, by its key for the directory with this id, fetched beforehand.
+    KeyringOnly([u8; 16], crate::prefs::Fetched),
+}
 
 /// How Disconnect in the manager ends a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1382,6 +1538,25 @@ fn own_windows(launch: &Launch) -> bool {
     file.get_int("screen mode id") == Some(2) || file.get_int("remoteapplicationmode") == Some(1)
 }
 
+/// How much of a session's log the error dialog reads for its last lines.
+const LOG_END: u64 = 16 * 1024;
+
+/// The last `max` bytes of the log at `path`, from the first whole line in them, as
+/// text (bytes that aren't UTF-8 shown as U+FFFD). Read on the main thread, so only the
+/// end: a long `--debug` session's log can be large.
+fn log_end(path: &std::path::Path, max: u64) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let from = len.saturating_sub(max);
+    f.seek(SeekFrom::Start(from)).ok()?;
+    let mut bytes = Vec::with_capacity((len - from) as usize);
+    f.take(max).read_to_end(&mut bytes).ok()?;
+    // Started inside a line: that part of it goes.
+    let start = if from == 0 { 0 } else { bytes.iter().position(|&b| b == b'\n').map_or(bytes.len(), |i| i + 1) };
+    Some(String::from_utf8_lossy(&bytes[start..]).into_owned())
+}
+
 /// A connection file's windowed desktop size.
 fn file_size(file: &rdpfile::RdpFile) -> Option<(u32, u32)> {
     if file.get_int("screen mode id") == Some(2) {
@@ -1394,9 +1569,34 @@ fn file_size(file: &rdpfile::RdpFile) -> Option<(u32, u32)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{always_asks, ending, same_dialog, stand_in_for, still_open, Ending, DISCONNECT_GRACE};
+    use super::{always_asks, ending, log_end, same_dialog, stand_in_for, still_open, Ending, DISCONNECT_GRACE};
     use std::path::Path;
     use std::rc::Rc;
+
+    #[test]
+    fn the_error_dialog_reads_only_the_logs_end() {
+        // Review 2026-12-20 #81/#95: the whole log was read as UTF-8, and one byte that
+        // isn't lost the tail.
+        let dir = std::env::temp_dir().join(format!("rustytsc-log-end-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("s.log");
+        let mut data = b"first \xff line\n".to_vec();
+        for i in 0..2000 {
+            data.extend_from_slice(format!("debug line {i}\n").as_bytes());
+        }
+        data.extend_from_slice(b"error: \xc3 the server went away\n\n");
+        std::fs::write(&log, &data).unwrap();
+        let end = log_end(&log, 256).unwrap();
+        assert!(end.len() <= 256 * 3, "{}", end.len());
+        // From a whole line, not the middle of one.
+        assert!(end.starts_with("debug line "), "{end}");
+        assert_eq!(crate::spawn::tail(&end, 2), "debug line 1999\nerror: \u{fffd} the server went away");
+        // A short log is read whole, its first line included.
+        std::fs::write(&log, b"only \xff line\n").unwrap();
+        assert_eq!(log_end(&log, 256).unwrap(), "only \u{fffd} line\n");
+        assert!(log_end(&dir.join("missing.log"), 256).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn the_manager_brings_back_every_dialog_it_stood_in_for() {

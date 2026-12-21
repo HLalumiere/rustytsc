@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use freerdp::{GfxFrame, GfxOp, Rect};
 use glow::HasContext;
 
-use super::{clip_rect, Gpu};
+use super::{clear_errors, clip_rect, gl_error, texture_fits, Gpu};
 
 /// A GFX surface on the GPU.
 struct Surface {
@@ -102,7 +102,7 @@ void main() {
 /// Writes alpha only (with the colour mask), from a single-channel texture holding
 /// the values of the rectangle drawn.
 const ALPHA_FRAGMENT: &str = "#version 300 es
-precision mediump float;
+precision highp float;
 uniform sampler2D atex;
 uniform ivec2 origin;
 out vec4 color;
@@ -146,13 +146,26 @@ pub struct Compositor {
     /// RemoteApp: the windows whose picture the last graphics frame changed (drew into
     /// a surface of theirs, mapped another, deleted one, reset).
     window_changed: HashSet<u64>,
+    /// Of those, the ones that changed whole (a surface mapped, deleted or replaced, a
+    /// reset); the others changed only in `window_damage`.
+    window_whole: HashSet<u64>,
+    /// RemoteApp: what the last graphics frame drew into each window's surfaces
+    /// (surface pixels).
+    window_damage: HashMap<u64, Vec<Rect>>,
 }
 
-/// A texture of `w`×`h` RGBA8, filled with `fill` (BGRA bytes as stored).
-unsafe fn texture(gl: &glow::Context, w: u32, h: u32) -> Result<glow::Texture, String> {
+/// A texture of `w`×`h` RGBA8 (at most `max` each way). Err if the GPU can't make it
+/// (too large, out of memory): drawn into, it would only show black.
+unsafe fn texture(gl: &glow::Context, w: u32, h: u32, max: u32) -> Result<glow::Texture, String> {
+    texture_fits(w, h, max, "a graphics surface")?;
     let t = gl.create_texture()?;
     gl.bind_texture(glow::TEXTURE_2D, Some(t));
+    clear_errors(gl);
     gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, w as i32, h as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, None);
+    if let Some(e) = gl_error(gl) {
+        gl.delete_texture(t);
+        return Err(format!("a {w}x{h} texture: {e}"));
+    }
     for (p, v) in [
         (glow::TEXTURE_MIN_FILTER, glow::LINEAR),
         (glow::TEXTURE_MAG_FILTER, glow::LINEAR),
@@ -166,7 +179,7 @@ unsafe fn texture(gl: &glow::Context, w: u32, h: u32) -> Result<glow::Texture, S
 
 impl Compositor {
     pub(super) unsafe fn new(gl: &glow::Context) -> Result<Self, String> {
-        Ok(Self { surfaces: HashMap::new(), cache: HashMap::new(), read: gl.create_framebuffer()?, draw: gl.create_framebuffer()?, temp: None, yuv: None, alpha: None, mappings: 0, frames: 0, window_changed: HashSet::new() })
+        Ok(Self { surfaces: HashMap::new(), cache: HashMap::new(), read: gl.create_framebuffer()?, draw: gl.create_framebuffer()?, temp: None, yuv: None, alpha: None, mappings: 0, frames: 0, window_changed: HashSet::new(), window_whole: HashSet::new(), window_damage: HashMap::new() })
     }
 
     /// Free every GL object.
@@ -351,6 +364,17 @@ impl Gpu {
         self.compositor.as_ref().is_some_and(|c| c.window_changed.contains(&window))
     }
 
+    /// RemoteApp: what the last graphics frame run changed of window `window`'s picture
+    /// (surface pixels), if it [changed](Self::window_changed) only in part; `None` if
+    /// it changed whole.
+    pub fn window_damage(&self, window: u64) -> Option<&[Rect]> {
+        let c = self.compositor.as_ref()?;
+        if c.window_whole.contains(&window) {
+            return None;
+        }
+        Some(c.window_damage.get(&window).map_or(&[], Vec::as_slice))
+    }
+
     /// RemoteApp: whether remote window `window` (of `size`) is pure black, judged at
     /// its middle and four points around it. Windows fills a menu's surface black from
     /// its cache each time the menu opens, its picture coming a frame later.
@@ -391,11 +415,14 @@ impl Gpu {
         if self.compositor.is_none() {
             self.compositor = Some(unsafe { Compositor::new(gl)? });
         }
+        let max = self.max_texture;
         let c = self.compositor.as_mut().expect("just set");
         let mut desktop_damage = Vec::new();
         c.frames += 1;
         let this_frame = c.frames;
         c.window_changed.clear();
+        c.window_whole.clear();
+        c.window_damage.clear();
         unsafe {
             for op in &frame.ops {
                 // A surface drawn into: a window's newer surface shows from then on.
@@ -414,14 +441,22 @@ impl Gpu {
                 match op {
                     GfxOp::Reset { width, height } => {
                         // A new desktop texture, black; every surface starts over white.
+                        // One the GPU can't make would show black: the session ends with
+                        // the reason instead (the caller loses the GPU).
+                        texture_fits(*width, *height, max, "the desktop")?;
                         gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
+                        clear_errors(gl);
                         gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, *width as i32, *height as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, None);
+                        if let Some(e) = gl_error(gl) {
+                            return Err(format!("the {width}x{height} desktop texture: {e}"));
+                        }
                         self.size = (*width, *height);
                         c.clear(gl, self.texture, [0, 0, 0, 0xFF]);
                         for s in c.surfaces.values_mut() {
                             s.damage = vec![Rect { x: 0, y: 0, width: s.size.0 as i32, height: s.size.1 as i32 }];
                             if let Some(w) = s.window {
                                 c.window_changed.insert(w);
+                                c.window_whole.insert(w);
                             }
                         }
                         let ids: Vec<glow::Texture> = c.surfaces.values().map(|s| s.tex).collect();
@@ -431,12 +466,13 @@ impl Gpu {
                         desktop_damage.push(Rect { x: 0, y: 0, width: *width as i32, height: *height as i32 });
                     }
                     GfxOp::Create { id, width, height, alpha } => {
-                        let tex = texture(gl, *width, *height)?;
+                        let tex = texture(gl, *width, *height, max)?;
                         c.clear(gl, tex, [0xFF; 4]);
                         if let Some(old) = c.surfaces.insert(*id, Surface { tex, size: (*width, *height), map: None, damage: Vec::new(), window: None, mapped_at: 0, painted: false, painted_in: 0, alpha: *alpha }) {
                             gl.delete_texture(old.tex);
                             if let Some(w) = old.window {
                                 c.window_changed.insert(w);
+                                c.window_whole.insert(w);
                             }
                         }
                     }
@@ -445,6 +481,7 @@ impl Gpu {
                             gl.delete_texture(s.tex);
                             if let Some(w) = s.window {
                                 c.window_changed.insert(w);
+                                c.window_whole.insert(w);
                             }
                         }
                     }
@@ -479,10 +516,12 @@ impl Gpu {
                             s.map = None;
                             if let Some(w) = s.window.replace(*window) {
                                 c.window_changed.insert(w);
+                                c.window_whole.insert(w);
                             }
                             s.mapped_at = at;
                             s.painted |= current.is_some();
                             c.window_changed.insert(*window);
+                            c.window_whole.insert(*window);
                         }
                     }
                     GfxOp::Upload { id, rect, bgra } => {
@@ -559,7 +598,7 @@ impl Gpu {
                                     gl.delete_texture(t);
                                 }
                                 let sz = (need.0.max(256), need.1.max(256));
-                                c.temp = Some((texture(gl, sz.0, sz.1)?, sz));
+                                c.temp = Some((texture(gl, sz.0, sz.1, max)?, sz));
                             }
                             let tmp = c.temp.expect("just set").0;
                             c.blit(gl, stex, r, tmp, 0, 0);
@@ -595,7 +634,7 @@ impl Gpu {
                         let tex = match c.cache.get(slot) {
                             Some(e) if e.size == size => e.tex,
                             _ => {
-                                let tex = texture(gl, size.0, size.1)?;
+                                let tex = texture(gl, size.0, size.1, max)?;
                                 if let Some(old) = c.cache.insert(*slot, Slot { tex, size }) {
                                     gl.delete_texture(old.tex);
                                 }
@@ -636,6 +675,10 @@ impl Gpu {
             let mut blits = Vec::new();
             for s in c.surfaces.values_mut() {
                 let damage = std::mem::take(&mut s.damage);
+                // A RemoteApp window's surface: what changed of its picture.
+                if let (Some(w), false) = (s.window, damage.is_empty()) {
+                    c.window_damage.entry(w).or_default().extend_from_slice(&damage);
+                }
                 let Some(m) = s.map else { continue };
                 if dw == 0 || dh == 0 {
                     continue;

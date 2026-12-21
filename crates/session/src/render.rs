@@ -39,8 +39,10 @@ void main() {
 }";
 
 // The texture holds BGRA bytes uploaded as RGBA, so swap red and blue here.
+// Every fragment shader samples at highp: a driver may run mediump as 16-bit floats,
+// whose step past 0.5 (1/2048) is coarser than a texel of a picture wider than 2048.
 const FRAGMENT: &str = "#version 300 es
-precision mediump float;
+precision highp float;
 in vec2 uv;
 uniform sampler2D tex;
 out vec4 color;
@@ -51,7 +53,7 @@ void main() {
 // As FRAGMENT, keeping the texture's (straight) alpha, premultiplied as Wayland wants:
 // RemoteApp windows with an alpha channel.
 const FRAGMENT_ALPHA: &str = "#version 300 es
-precision mediump float;
+precision highp float;
 in vec2 uv;
 uniform sampler2D tex;
 out vec4 color;
@@ -112,7 +114,7 @@ const MENU_BORDER: f32 = 1.0;
 
 // Premultiplied BGRA (Cairo's ARGB32 bytes), blended over what is drawn.
 const FRAGMENT_BLEND: &str = "#version 300 es
-precision mediump float;
+precision highp float;
 in vec2 uv;
 uniform sampler2D tex;
 out vec4 color;
@@ -153,6 +155,8 @@ pub struct Gpu {
     texture: glow::Texture,
     /// Desktop (texture) size.
     size: (u32, u32),
+    /// The largest texture the GPU takes (GL_MAX_TEXTURE_SIZE), each way.
+    max_texture: u32,
     /// Uploads since mipmaps were last built.
     mips_stale: bool,
     /// Our graphics pipeline, once the server uses it (then the desktop texture is
@@ -171,8 +175,34 @@ pub struct Gpu {
     label: Option<(String, glow::Texture, (u32, u32))>,
     /// The scale the label was drawn at.
     label_scale: f64,
+    /// Counts the labels made, so that a frame drawn under another one counts whole.
+    label_made: u64,
     /// Offscreen drawing for a hosting app (`--host-fd`), made on first use.
     host: Option<HostDraw>,
+    /// eglSwapBuffersWithDamage (KHR or EXT), when the driver has it: the compositor
+    /// is told which part of a window changed, not all of it.
+    swap_damage: Option<SwapWithDamage>,
+}
+
+/// eglSwapBuffersWithDamageKHR/EXT: display, surface, rectangles (x, y, width, height
+/// from the bottom left), how many.
+type SwapWithDamage = unsafe extern "system" fn(*mut c_void, *mut c_void, *const egl::Int, egl::Int) -> egl::Boolean;
+
+/// What a window's last frame was drawn from and how: a frame drawn the same way can
+/// tell the compositor only what changed in the picture.
+#[derive(Clone, Copy, PartialEq)]
+struct DrawKey {
+    window: Option<u64>,
+    /// The texture drawn from (a RemoteApp window shows another surface from time to time).
+    texture: glow::Texture,
+    /// The label drawn over it, if any (see `Gpu::label_made`).
+    label: Option<u64>,
+    src: Rect,
+    out: (u32, u32),
+    place: (i32, i32, i32, i32),
+    outline: Option<[f32; 3]>,
+    scale: f64,
+    alpha: bool,
 }
 
 /// What [`Gpu::start_read`] draws with: a program keeping the texture's byte order, and
@@ -206,7 +236,7 @@ struct Read {
 // As FRAGMENT without the swap: the texture's BGRA bytes come back from glReadPixels in
 // the same order, which is XRGB8888 in memory (what a hosting app is sent).
 const FRAGMENT_RAW: &str = "#version 300 es
-precision mediump float;
+precision highp float;
 in vec2 uv;
 uniform sampler2D tex;
 out vec4 color;
@@ -237,6 +267,10 @@ pub struct Target {
     scale: f64,
     /// The opaque region last given its surface (see [`Target::set_opaque`]).
     opaque: Option<(u32, u32)>,
+    /// What changed in the picture since the last frame (see [`Target::set_damage`]).
+    damage: Option<Vec<Rect>>,
+    /// How the last frame was drawn, if it can be the base for the next one's damage.
+    last: Option<DrawKey>,
 }
 
 impl Gpu {
@@ -278,10 +312,16 @@ impl Gpu {
             .map_err(|e| format!("eglCreateContext: {e}"))?;
         // A later step that fails leaves no context behind, current or not (the GL
         // objects made go with it).
-        Self::with_context(egl.clone(), display, config, context).inspect_err(|_| {
+        let mut gpu = Self::with_context(egl.clone(), display, config, context).inspect_err(|_| {
             let _ = egl.make_current(display, NO_SURFACE, NO_SURFACE, None);
             let _ = egl.destroy_context(display, context);
-        })
+        })?;
+        gpu.swap_damage = ["KHR", "EXT"].into_iter().find_map(|v| {
+            exts.split(' ').any(|e| e == format!("EGL_{v}_swap_buffers_with_damage")).then(|| egl.get_proc_address(&format!("eglSwapBuffersWithDamage{v}"))).flatten()
+                // SAFETY: the extension's entry point, with the signature it defines.
+                .map(|f| unsafe { std::mem::transmute::<extern "system" fn(), SwapWithDamage>(f) })
+        });
+        Ok(gpu)
     }
 
     /// [`Gpu::new`] once its context exists: make it current, then set up GL.
@@ -311,6 +351,7 @@ impl Gpu {
             }
             gl.get_uniform_location(with_alpha, "src")
         };
+        let max_texture = unsafe { gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE) }.max(0) as u32;
         let keyed = unsafe { self::program(&gl, VERTEX, FRAGMENT_KEY)? };
         let key_locs = unsafe {
             gl.use_program(Some(keyed));
@@ -330,6 +371,7 @@ impl Gpu {
             vao,
             texture,
             size: (0, 0),
+            max_texture,
             mips_stale: true,
             compositor: None,
             blend,
@@ -340,7 +382,9 @@ impl Gpu {
             key_locs,
             label: None,
             label_scale: 1.0,
+            label_made: 0,
             host: None,
+            swap_damage: None,
         })
     }
 
@@ -379,7 +423,23 @@ impl Gpu {
             keyed: false,
             scale: 1.0,
             opaque: None,
+            damage: None,
+            last: None,
         })
+    }
+
+    /// Swap `target`'s buffers, telling the compositor that `damage` changed (GL's
+    /// rectangles, from the bottom left) when the driver can, else all of it.
+    fn swap(&self, target: &Target, damage: Option<&[egl::Int]>) -> Result<(), String> {
+        if let (Some(swap), Some(rects)) = (self.swap_damage, damage.filter(|d| !d.is_empty())) {
+            // SAFETY: the display and surface are live; `rects` holds len / 4 rectangles.
+            let ok = unsafe { swap(self.display.as_ptr(), target.surface.as_ptr(), rects.as_ptr(), (rects.len() / 4) as egl::Int) };
+            if ok == egl::TRUE {
+                return Ok(());
+            }
+            return Err(format!("eglSwapBuffersWithDamage: {}", self.egl.get_error().map_or_else(|| "failed".into(), |e| e.to_string())));
+        }
+        self.egl.swap_buffers(self.display, target.surface).map_err(|e| format!("eglSwapBuffers: {e}"))
     }
 
     /// Copy `damage` from the desktop into the texture (all of it after a size change).
@@ -395,6 +455,9 @@ impl Gpu {
         if damage.is_empty() && self.size == (w, h) {
             return Ok(());
         }
+        if self.size != (w, h) {
+            texture_fits(w, h, self.max_texture, "the desktop")?;
+        }
         self.make_current()?;
         let at = |x: i32, y: i32| (y as usize * w as usize + x as usize) * 4;
         let gl = &self.gl;
@@ -403,6 +466,7 @@ impl Gpu {
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
             gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, w as i32);
             if self.size != (w, h) {
+                clear_errors(gl);
                 gl.tex_image_2d(
                     glow::TEXTURE_2D,
                     0,
@@ -414,6 +478,11 @@ impl Gpu {
                     glow::UNSIGNED_BYTE,
                     Some(&desk.pixels),
                 );
+                // A texture the GPU couldn't make shows black: fall back (shm) instead.
+                if let Some(e) = gl_error(gl) {
+                    gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
+                    return Err(format!("the {w}x{h} desktop texture: {e}"));
+                }
                 self.size = (w, h);
             } else {
                 for r in damage {
@@ -447,8 +516,8 @@ impl Gpu {
         self.draw_from(target, None, src, out, None)
     }
 
-    /// As [`draw`](Self::draw), but at one texel per pixel from the top left corner, the
-    /// rest black: for an `out` one pixel wider than `src` (an odd width, the desktop's
+    /// As [`draw`](Self::draw), but at one texel per pixel from `src`'s top left corner,
+    /// the rest black: for an `out` one pixel wider than `src` (an odd width, the desktop's
     /// even), which scaling would blur (issue #28).
     pub fn draw_unscaled(&mut self, target: &mut Target, src: Rect, out: (u32, u32)) -> Result<(), String> {
         self.draw_from(target, None, src, out, Some((false, false)))
@@ -503,7 +572,10 @@ impl Gpu {
             self.gl.clear(glow::COLOR_BUFFER_BIT);
         }
         unsafe { self.decorate(target) };
-        self.egl.swap_buffers(self.display, target.surface).map_err(|e| format!("eglSwapBuffers: {e}"))
+        // No picture to base the next frame's damage on.
+        target.damage = None;
+        target.last = None;
+        self.swap(target, None)
     }
 
     /// The text labelled targets show over their title bar (drawn once, here; the
@@ -514,6 +586,7 @@ impl Gpu {
         }
         let Some(img) = crate::ui::label(text, scale) else { return };
         self.label_scale = scale;
+        self.label_made += 1;
         let _ = self.egl.make_current(self.display, None, None, Some(self.context));
         let gl = &self.gl;
         unsafe {
@@ -607,15 +680,7 @@ impl Gpu {
         }
         // Unscaled: the part of the picture that fits, at one texel per pixel.
         let (src, place) = match unscaled {
-            Some((right, bottom)) => {
-                let (pw, ph) = ((src.width.max(1) as u32).min(out.0), (src.height.max(1) as u32).min(out.1));
-                let sx = if right { src.width - pw as i32 } else { 0 };
-                let sy = if bottom { src.height - ph as i32 } else { 0 };
-                // GL's origin is the bottom-left corner.
-                let vx = if right { out.0 - pw } else { 0 };
-                let vy = if bottom { 0 } else { out.1 - ph };
-                (Rect { x: sx, y: sy, width: pw as i32, height: ph as i32 }, (vx as i32, vy as i32, pw as i32, ph as i32))
-            }
+            Some(anchor) => unscaled_part(src, out, anchor),
             None => (src, (0, 0, out.0 as i32, out.1 as i32)),
         };
         let (w, h) = (src.width.max(1) as u32, src.height.max(1) as u32);
@@ -666,7 +731,15 @@ impl Gpu {
             gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
         }
         unsafe { self.decorate(target) };
-        self.egl.swap_buffers(self.display, target.surface).map_err(|e| format!("eglSwapBuffers: {e}"))
+        // The whole frame is drawn either way; drawn as the last one was, only the
+        // picture's damage differs from it, which is all the compositor needs to take
+        // again. Another label (its text or scale changed) counts whole, as does a keyed
+        // edge (it reaches into neighbouring pixels).
+        let label = target.labelled.then_some(self.label_made);
+        let key = DrawKey { window, texture, label, src, out, place, outline: target.outline, scale: target.scale, alpha };
+        let base = target.last.replace(key) == Some(key) && !target.keyed;
+        let damage = target.damage.take().filter(|_| base && self.swap_damage.is_some()).map(|d| swap_rects(&d, src, place, out));
+        self.swap(target, damage.as_deref())
     }
 }
 
@@ -680,6 +753,24 @@ impl Target {
     /// Remote pixels per logical pixel: the outline and label grow with it.
     pub fn set_scale(&mut self, scale: f64) {
         self.scale = scale;
+    }
+
+    /// The picture's pixels that changed (`damage`, in the picture drawn from: the
+    /// desktop, or a RemoteApp window's surface) since this target's last frame, for
+    /// the next one: the compositor then takes only that part again. Added up until a
+    /// frame is swapped; without it the whole surface counts as changed.
+    pub fn set_damage(&mut self, damage: &[Rect]) {
+        let list = self.damage.get_or_insert_with(Vec::new);
+        for r in damage {
+            crate::desktop::add_damage(list, *r);
+        }
+    }
+
+    /// The whole picture changed since this target's last frame (a RemoteApp window
+    /// mapped another surface, or the graphics pipeline was reset): the next frame
+    /// counts whole, whatever damage is added before it.
+    pub fn damage_all(&mut self) {
+        self.last = None;
     }
 
     /// Show the [`Gpu`]'s label (see [`Gpu::set_label`]) over the title bar of every
@@ -715,16 +806,15 @@ impl Gpu {
     /// pixels) offscreen, and start reading back `rects` (in `out`'s pixels, top-left
     /// origin) into a pixel buffer, without waiting for the GPU. Only those rectangles
     /// are read, as only they changed. [`finish_read`](Self::finish_read) copies them
-    /// out once the GPU is done. False if [`READS`] reads are in flight already.
+    /// out once the GPU is done. True if a read is now in flight, which the caller
+    /// pairs with it; false if none started: [`READS`] are in flight already, or there
+    /// is no desktop texture yet (before the first upload or graphics reset).
     /// The picture goes into `place` (in `out`, from the top left); black around it.
     pub fn start_read(&mut self, src: Rect, out: (u32, u32), place: Rect, rects: &[Rect]) -> Result<bool, String> {
         let (dw, dh) = self.size;
         let out = (out.0.max(1), out.1.max(1));
-        if !self.can_start_read() {
+        if !self.can_start_read() || dw == 0 || dh == 0 {
             return Ok(false);
-        }
-        if dw == 0 || dh == 0 {
-            return Ok(true);
         }
         self.make_current()?;
         let gl = &self.gl;
@@ -746,8 +836,18 @@ impl Gpu {
             }
             let h = self.host.as_mut().expect("just made");
             if h.size != out {
+                // Checked like every other texture: one larger than the GPU takes, or
+                // one it has no memory for, is an error (the session falls back to
+                // the CPU copy), not a tab that stays black. Its size counts only once
+                // it is really made, so a failed one is made again rather than used.
+                h.size = (0, 0);
+                texture_fits(out.0, out.1, self.max_texture, "the tab's picture")?;
                 gl.bind_texture(glow::TEXTURE_2D, Some(h.texture));
+                clear_errors(gl);
                 gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, out.0 as i32, out.1 as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, None);
+                if let Some(e) = gl_error(gl) {
+                    return Err(format!("the tab's picture, {}x{}: {e}", out.0, out.1));
+                }
                 gl.bind_framebuffer(glow::FRAMEBUFFER, Some(h.fbo));
                 gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(h.texture), 0);
                 if gl.check_framebuffer_status(glow::FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE {
@@ -782,25 +882,21 @@ impl Gpu {
             // Each rectangle into the pixel buffer, one after another. GL's rows go
             // bottom-up: read each at its mirrored place (its rows are turned round
             // when copied out).
-            let parts: Vec<(Rect, usize)> = {
-                let mut at = 0;
-                rects
-                    .iter()
-                    .map(|r| clip_rect(*r, out.0, out.1))
-                    .filter(|r| r.width > 0 && r.height > 0)
-                    .map(|r| {
-                        let p = (r, at);
-                        at += r.width as usize * 4 * r.height as usize;
-                        p
-                    })
-                    .collect()
-            };
-            let len = parts.last().map_or(0, |(r, at)| at + r.width as usize * 4 * r.height as usize);
+            let (parts, len) = read_parts(rects, out);
             let slot = (0..READS).find(|s| !h.reads.iter().any(|r| r.slot == *s)).expect("fewer than READS in flight");
             let pbo = &mut h.pbos[slot];
             gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(pbo.0));
             if len > pbo.1 {
+                // Its size counts only once it is really allocated: a failed one is
+                // tried again next time rather than read past.
+                clear_errors(gl);
                 gl.buffer_data_size(glow::PIXEL_PACK_BUFFER, len as i32, glow::STREAM_READ);
+                if let Some(e) = gl_error(gl) {
+                    pbo.1 = 0;
+                    gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
+                    gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+                    return Err(format!("a {len}-byte pixel buffer: {e}"));
+                }
                 pbo.1 = len;
             }
             gl.pixel_store_i32(glow::PACK_ALIGNMENT, 4);
@@ -841,7 +937,12 @@ impl Gpu {
 
     /// A read started by [`start_read`](Self::start_read) is in flight.
     pub fn reading(&self) -> bool {
-        self.host.as_ref().is_some_and(|h| !h.reads.is_empty())
+        self.reads() > 0
+    }
+
+    /// How many reads are in flight.
+    pub fn reads(&self) -> usize {
+        self.host.as_ref().map_or(0, |h| h.reads.len())
     }
 
     /// Another read can start: fewer than [`READS`] are in flight.
@@ -851,12 +952,18 @@ impl Gpu {
 
     /// Copy the oldest read's rectangles into `dst` (XRGB8888, `stride` bytes a row, the
     /// read's size), once the GPU is done: false if it isn't yet (with `wait`, waits for
-    /// it). Without `dst`, the read is dropped.
+    /// it). Without `dst`, the read is dropped; on an error it is gone too.
     pub fn finish_read(&mut self, dst: Option<&mut [u8]>, stride: usize, wait: bool) -> Result<bool, String> {
         let Some(h) = self.host.as_mut() else { return Ok(true) };
         let Some(read) = h.reads.front() else { return Ok(true) };
         let egl = &self.egl;
-        egl.make_current(self.display, NO_SURFACE, NO_SURFACE, Some(self.context)).map_err(|e| format!("eglMakeCurrent: {e}"))?;
+        if let Err(e) = egl.make_current(self.display, NO_SURFACE, NO_SURFACE, Some(self.context)) {
+            // An error finishes the read, as it does the caller's Reading for it: both
+            // stay in step. Its fence goes with the context (it can't be deleted
+            // without it).
+            h.reads.pop_front();
+            return Err(format!("eglMakeCurrent: {e}"));
+        }
         let gl = &self.gl;
         unsafe {
             let timeout = if wait { 1_000_000_000 } else { 0 };
@@ -995,6 +1102,115 @@ impl Drop for Target {
     }
 }
 
+/// What a read-back reads of `rects` (in an `out`-sized picture): each one clipped, at
+/// its offset in the pixel buffer one after another, and the bytes in all. If they add
+/// up to more than the box around them (they overlap), the box alone: every pixel read
+/// once, and the buffer never larger than the picture.
+fn read_parts(rects: &[Rect], out: (u32, u32)) -> (Vec<(Rect, usize)>, usize) {
+    let clipped: Vec<Rect> = rects.iter().map(|r| clip_rect(*r, out.0, out.1)).filter(|r| r.width > 0 && r.height > 0).collect();
+    let area = |r: &Rect| r.width as usize * r.height as usize;
+    let sum: usize = clipped.iter().map(area).sum();
+    let boxed = clipped.iter().copied().reduce(|a, b| {
+        let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+        Rect { x, y, width: (a.x + a.width).max(b.x + b.width) - x, height: (a.y + a.height).max(b.y + b.height) - y }
+    });
+    let list = match boxed {
+        Some(b) if sum > area(&b) => vec![b],
+        _ => clipped,
+    };
+    let mut at = 0;
+    let parts = list
+        .into_iter()
+        .map(|r| {
+            let p = (r, at);
+            at += area(&r) * 4;
+            p
+        })
+        .collect();
+    (parts, at)
+}
+
+/// Err if a `w`×`h` texture (`what`) is larger than the GPU takes (`max` each way; 0:
+/// unknown): it would stay incomplete and show black, with nothing said.
+fn texture_fits(w: u32, h: u32, max: u32, what: &str) -> Result<(), String> {
+    if max > 0 && (w > max || h > max) {
+        return Err(format!("{what}, {w}x{h}, is larger than this GPU's textures ({max} pixels at most each way)"));
+    }
+    Ok(())
+}
+
+/// Forget GL errors left by earlier calls, so that [`gl_error`] names the next one's.
+unsafe fn clear_errors(gl: &glow::Context) {
+    // Bounded: a lost context may report errors for good.
+    for _ in 0..16 {
+        if gl.get_error() == glow::NO_ERROR {
+            break;
+        }
+    }
+}
+
+/// The error the calls since [`clear_errors`] raised, if any, in words.
+unsafe fn gl_error(gl: &glow::Context) -> Option<String> {
+    match gl.get_error() {
+        glow::NO_ERROR => None,
+        glow::OUT_OF_MEMORY => Some("the GPU is out of memory".into()),
+        glow::INVALID_VALUE => Some("larger than the GPU allows".into()),
+        e => Some(format!("GL error 0x{e:x}")),
+    }
+}
+
+/// The surface pixels a change of the picture's `damage` reaches, `src` of the picture
+/// being drawn at `place` (GL's viewport) in an `out` surface: as rectangles for
+/// eglSwapBuffersWithDamage (x, y from the bottom left, width, height). Each is grown
+/// for the filtering: by the texels one output pixel's samples span (mipmaps when
+/// shrinking take a texel of the next level, up to twice the shrink each way), then by
+/// two pixels for the linear blend, and kept within `place`.
+fn swap_rects(damage: &[Rect], src: Rect, place: (i32, i32, i32, i32), out: (u32, u32)) -> Vec<egl::Int> {
+    let (px, py, pw, ph) = place;
+    if src.width <= 0 || src.height <= 0 || pw <= 0 || ph <= 0 {
+        return Vec::new();
+    }
+    let (kx, ky) = (f64::from(pw) / f64::from(src.width), f64::from(ph) / f64::from(src.height));
+    let shrink = (1.0 / kx).max(1.0 / ky);
+    let m = if shrink > 1.0 { 2.0 * shrink.ceil() + 1.0 } else { 1.0 };
+    // `place` from the top left.
+    let top = out.1 as i32 - py - ph;
+    let mut rects = Vec::new();
+    for r in damage {
+        let (x0, y0) = (r.x.max(src.x), r.y.max(src.y));
+        let (x1, y1) = ((r.x + r.width).min(src.x + src.width), (r.y + r.height).min(src.y + src.height));
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        let map = |v: i32, from: i32, k: f64, grow: f64, at: i32, len: i32, up: bool| {
+            let t = (f64::from(v - from) + grow) * k;
+            let p = if up { t.ceil() as i32 + 2 } else { t.floor() as i32 - 2 };
+            (at + p).clamp(at, at + len)
+        };
+        let (ox0, ox1) = (map(x0, src.x, kx, -m, px, pw, false), map(x1, src.x, kx, m, px, pw, true));
+        let (oy0, oy1) = (map(y0, src.y, ky, -m, top, ph, false), map(y1, src.y, ky, m, top, ph, true));
+        if ox1 > ox0 && oy1 > oy0 {
+            rects.extend([ox0, out.1 as i32 - oy1, ox1 - ox0, oy1 - oy0]);
+        }
+    }
+    rects
+}
+
+/// For an unscaled draw: the part of `src` (already clipped to its texture) that fits in
+/// `out` at one texel per pixel, kept against the corners `anchor` names (right, bottom),
+/// and where it goes in `out` as GL's viewport (x, y from the bottom left, width,
+/// height). The part keeps `src`'s origin: a view of another monitor than the top-left
+/// one shows that monitor's pixels.
+fn unscaled_part(src: Rect, out: (u32, u32), (right, bottom): (bool, bool)) -> (Rect, (i32, i32, i32, i32)) {
+    let (pw, ph) = ((src.width.max(1) as u32).min(out.0), (src.height.max(1) as u32).min(out.1));
+    let sx = src.x + if right { src.width - pw as i32 } else { 0 };
+    let sy = src.y + if bottom { src.height - ph as i32 } else { 0 };
+    // GL's origin is the bottom-left corner.
+    let vx = if right { out.0 - pw } else { 0 };
+    let vy = if bottom { 0 } else { out.1 - ph };
+    (Rect { x: sx, y: sy, width: pw as i32, height: ph as i32 }, (vx as i32, vy as i32, pw as i32, ph as i32))
+}
+
 /// `r` clipped to a `w`×`h` desktop (empty rectangles stay empty, at the origin).
 pub fn clip_rect(r: Rect, w: u32, h: u32) -> Rect {
     let (x0, y0) = (r.x.clamp(0, w as i32), r.y.clamp(0, h as i32));
@@ -1012,5 +1228,60 @@ mod tests {
         assert_eq!(clip_rect(r(0, 0, 100, 50), 80, 40), r(0, 0, 80, 40));
         assert_eq!(clip_rect(r(-10, 5, 30, 10), 80, 40), r(0, 5, 20, 10));
         assert_eq!(clip_rect(r(90, 50, 10, 10), 80, 40), r(80, 40, 0, 0));
+    }
+
+    #[test]
+    fn swap_damage_covers_what_the_filtering_reaches() {
+        let r = |x, y, width, height| Rect { x, y, width, height };
+        // 1:1: the rectangle, a texel and two pixels around it, from the bottom left.
+        assert_eq!(swap_rects(&[r(10, 20, 5, 5)], r(0, 0, 100, 100), (0, 0, 100, 100), (100, 100)), [7, 72, 11, 11]);
+        // Shrunk by 2 (mipmaps): five texels around it, then two pixels.
+        assert_eq!(swap_rects(&[r(100, 100, 2, 2)], r(0, 0, 200, 200), (0, 0, 100, 100), (100, 100)), [45, 44, 11, 11]);
+        // The second monitor shown: another monitor's change reaches nothing; one at
+        // its corner stays within the surface.
+        let view = r(1920, 0, 1920, 1080);
+        assert!(swap_rects(&[r(0, 0, 1920, 1080)], view, (0, 0, 1920, 1080), (1920, 1080)).is_empty());
+        assert_eq!(swap_rects(&[r(1920, 0, 10, 10)], view, (0, 0, 1920, 1080), (1920, 1080)), [0, 1067, 13, 13]);
+        // Unscaled in a surface a column wider: within the picture's place.
+        assert_eq!(swap_rects(&[r(0, 0, 1366, 768)], r(0, 0, 1366, 768), (0, 0, 1366, 768), (1367, 768)), [0, 0, 1366, 768]);
+    }
+
+    #[test]
+    fn textures_past_the_gpus_limit_are_refused() {
+        assert!(texture_fits(4096, 2160, 4096, "the desktop").is_ok());
+        let e = texture_fits(5120, 1440, 4096, "the desktop").unwrap_err();
+        assert!(e.contains("5120x1440") && e.contains("4096"), "{e}");
+        assert!(texture_fits(1920, 4097, 4096, "a surface").is_err());
+        assert!(texture_fits(20000, 20000, 0, "unknown limit").is_ok());
+    }
+
+    #[test]
+    fn read_backs_read_each_pixel_once() {
+        let r = |x, y, width, height| Rect { x, y, width, height };
+        // Apart: each read, one after another, clipped to the picture.
+        let (parts, len) = read_parts(&[r(0, 0, 10, 10), r(20, 0, 10, 10), r(95, 95, 10, 10)], (100, 100));
+        assert_eq!(parts, vec![(r(0, 0, 10, 10), 0), (r(20, 0, 10, 10), 400), (r(95, 95, 5, 5), 800)]);
+        assert_eq!(len, 900);
+        // The whole tab listed many times (a scaled tab, frames merged): read once.
+        let (parts, len) = read_parts(&[r(0, 0, 2560, 1440); 64], (2560, 1440));
+        assert_eq!(parts, vec![(r(0, 0, 2560, 1440), 0)]);
+        assert_eq!(len, 2560 * 1440 * 4);
+        // Overlapping more than the box holds: the box.
+        let (parts, _) = read_parts(&[r(0, 0, 10, 10), r(5, 0, 10, 10), r(0, 5, 15, 5)], (100, 100));
+        assert_eq!(parts, vec![(r(0, 0, 15, 10), 0)]);
+        assert_eq!(read_parts(&[r(200, 0, 5, 5)], (100, 100)), (Vec::new(), 0));
+    }
+
+    #[test]
+    fn an_unscaled_view_keeps_its_origin() {
+        let r = |x, y, width, height| Rect { x, y, width, height };
+        // The second monitor, 1366x768 at x = 2560, in a window one pixel wider: its
+        // own columns, 1:1 from the top left, the last column black.
+        assert_eq!(unscaled_part(r(2560, 0, 1366, 768), (1367, 768), (false, false)), (r(2560, 0, 1366, 768), (0, 0, 1366, 768)));
+        // A monitor below the primary, in a window a row shorter: against the bottom
+        // edge, its bottom rows; GL's viewport at the bottom.
+        assert_eq!(unscaled_part(r(0, 1080, 1920, 1080), (1920, 1079), (false, true)), (r(0, 1081, 1920, 1079), (0, 0, 1920, 1079)));
+        // A RemoteApp window, from its surface's corner, against the right edge.
+        assert_eq!(unscaled_part(r(0, 0, 800, 600), (700, 650), (true, false)), (r(100, 0, 700, 600), (0, 50, 700, 600)));
     }
 }

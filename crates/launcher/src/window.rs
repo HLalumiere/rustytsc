@@ -18,16 +18,17 @@ use crate::devices::{self, Devices};
 use crate::model::{self, Field, Kind, Value};
 use rdpfile::catalog::{DeviceKind, Page, Widget};
 use crate::spawn::Launch;
-use crate::store::{self, Recent};
+use crate::store::{self, Recent, Trust};
 
 /// The settings being edited.
 struct Doc {
     file: RdpFile,
     /// The file they came from (`None`: Default.rdp, or nothing yet).
     path: Option<PathBuf>,
-    /// Applied as written when connecting: Default.rdp or a file rustytsc saved, and
-    /// nobody changed since. Otherwise the session asks first, as for any file.
-    trusted: bool,
+    /// Applied as written when connecting when trusted: Default.rdp or a file rustytsc
+    /// saved, and nobody changed since, or settings the user trusted. Otherwise the
+    /// session asks first, as for any file.
+    trust: Trust,
 }
 
 /// A settings row and how to set it without echoing the change back.
@@ -54,7 +55,12 @@ pub struct Entry {
     pub password: adw::PasswordEntryRow,
     /// Set by Forget: the saved password goes on save.
     pub forget: Cell<bool>,
+    /// What Save would write when the editor opened: anything else is a change.
+    pub initial: EntryChanges,
 }
+
+/// What an entry sets itself: its settings and its account (see [`entry_changes`]).
+pub type EntryChanges = (std::collections::BTreeMap<String, directory::Value>, Option<directory::Credentials>);
 
 /// A row on screen.
 struct Shown {
@@ -116,7 +122,12 @@ pub struct Dialog {
     fitted: Cell<(i32, i32)>,
     /// Editing a directory entry rather than a file.
     entry: Option<Entry>,
+    /// A refresh is due after text typed in a setting (see [`refresh_soon`](Self::refresh_soon)).
+    refresh_due: Cell<bool>,
 }
+
+/// While a text setting is typed in, its rows are filled again at most this often.
+const TYPING_REFRESH: std::time::Duration = std::time::Duration::from_millis(150);
 
 /// Whether `w`'s scrolled window asks for its content's full height (`on`: the window
 /// fits it) or almost nothing (it scrolls in what the rest leaves). It also expands:
@@ -309,13 +320,14 @@ impl Dialog {
                 None => (RdpFile::new(), Default::default()),
             };
             let password = adw::PasswordEntryRow::builder().title(if n.server.as_ref().is_some_and(|c| !c.password.is_empty()) { "Password (saved; type to replace)" } else { "Password (asked when connecting if empty)" }).build();
-            let entry = Entry { node, group: n.kind == NodeKind::Group, base, from, own_account: n.server.clone(), password, forget: Cell::new(false) };
+            let initial = entry_changes(&file, &base, n.server.as_ref(), "", false);
+            let entry = Entry { node, group: n.kind == NodeKind::Group, base, from, own_account: n.server.clone(), password, forget: Cell::new(false), initial };
             let name = if n.parent.is_none() { "Directory defaults".to_string() } else { n.name.clone() };
             (file, entry, name)
         };
         let d = Self::create(launcher, Vec::new(), Some(entry));
         d.win.set_title(Some(&format!("rustytsc - {name}")));
-        *d.doc.borrow_mut() = Doc { file, path: None, trusted: true };
+        *d.doc.borrow_mut() = Doc { file, path: None, trust: Trust::Own };
         d.user_typed.set(true);
         d.refresh();
         Some(d)
@@ -324,6 +336,14 @@ impl Dialog {
     /// The directory entry it edits, if any.
     pub fn node(&self) -> Option<directory::NodeId> {
         self.entry.as_ref().map(|e| e.node)
+    }
+
+    /// Whether the directory entry it edits has changes Save would write.
+    pub fn has_changes(&self) -> bool {
+        let Some(e) = &self.entry else { return false };
+        // Read without an unwiped copy (`text()` makes one).
+        let typed = crate::prompts::secret_text(&e.password);
+        entry_changes(&self.doc.borrow().file, &e.base, e.own_account.as_ref(), &typed, e.forget.get()) != e.initial
     }
 
     fn create(launcher: &Rc<Launcher>, switches: Vec<String>, entry: Option<Entry>) -> Rc<Self> {
@@ -340,7 +360,7 @@ impl Dialog {
         let file_row = adw::ActionRow::builder().title("Connection settings").build();
         let d = Rc::new(Self {
             win,
-            doc: RefCell::new(Doc { file: RdpFile::new(), path: None, trusted: true }),
+            doc: RefCell::new(Doc { file: RdpFile::new(), path: None, trust: Trust::Own }),
             rows: RefCell::new(Vec::new()),
             groups: RefCell::new(Vec::new()),
             pages: RefCell::new(Vec::new()),
@@ -358,8 +378,10 @@ impl Dialog {
             options_open: Cell::new(false),
             fitted: Cell::new((0, 0)),
             entry,
+            refresh_due: Cell::new(false),
         });
         d.build();
+        d.fill_recent();
         d
     }
 
@@ -398,6 +420,7 @@ impl Dialog {
             menu.append(Some("_Save"), Some("win.save"));
             menu.append(Some("Save _As…"), Some("win.save-as"));
             menu.append(Some("Save to _Directory"), Some("win.save-directory"));
+            menu.append(Some("_Trust These Settings…"), Some("win.trust"));
             menu.append(Some("Connection _Manager"), Some("win.manager"));
         } else {
             menu.append(Some("Save as ._rdp File…"), Some("win.save-as"));
@@ -411,7 +434,7 @@ impl Dialog {
         header.pack_start(&icon);
         let menu_button = gtk::MenuButton::builder().icon_name("open-menu-symbolic").menu_model(&menu).tooltip_text("Connection settings").build();
         header.pack_end(&menu_button);
-        for (name, f) in [("open", Self::ask_open as fn(&Rc<Self>)), ("save", Self::save), ("save-as", Self::ask_save_as), ("save-directory", Self::save_to_directory), ("manager", Self::manager), ("preferences", Self::preferences)] {
+        for (name, f) in [("open", Self::ask_open as fn(&Rc<Self>)), ("save", Self::save), ("save-as", Self::ask_save_as), ("save-directory", Self::save_to_directory), ("trust", Self::trust_settings), ("manager", Self::manager), ("preferences", Self::preferences)] {
             let a = gio::SimpleAction::new(name, None);
             let me = Rc::downgrade(self);
             a.connect_activate(move |_, _| {
@@ -470,7 +493,12 @@ impl Dialog {
                 if d.loading.get() {
                     return;
                 }
-                d.edit(|f| model::computer_field().kind.set(f, &Value::Text(e.text().to_string())));
+                let mut dropped = false;
+                d.edit(|f| dropped = set_computer(f, &e.text()));
+                if dropped {
+                    // The advanced row that showed it follows.
+                    d.refresh();
+                }
                 // mstsc's username hint: the user last used for this computer.
                 if !d.user_typed.get() {
                     if let Some(u) = d.recent.borrow().user_for(&e.text()).map(str::to_string) {
@@ -705,10 +733,16 @@ impl Dialog {
             if d.loading.get() {
                 return;
             }
+            let typed = matches!(v, Value::Text(_));
             d.edit(|file| field.kind.set(file, &v));
             // A speed preset sets other switches, a size may add a choice, and a copy on
-            // the search page shows in its page too: fill every row again.
-            d.refresh();
+            // the search page shows in its page too: fill every row again. Text comes a
+            // key at a time: then once in a while, not for every key.
+            if typed {
+                d.refresh_soon();
+            } else {
+                d.refresh();
+            }
         };
         let (row, widget): (Row, gtk::Widget) = match f.kind {
             Kind::Flag { .. } | Kind::Devices { .. } => {
@@ -1001,10 +1035,13 @@ impl Dialog {
             let row = adw::ActionRow::builder().title(glib::markup_escape_text(p).as_str()).build();
             let remove = gtk::Button::builder().icon_name("list-remove-symbolic").tooltip_text("Don't share this folder").valign(gtk::Align::Center).build();
             remove.add_css_class("flat");
-            let (list2, folders2) = (list.clone(), folders.clone());
+            // The list held weakly: it holds this button, and a strong hold would keep
+            // both alive for good.
+            let (list2, folders2) = (list.downgrade(), folders.clone());
             remove.connect_clicked(move |_| {
+                let Some(list) = list2.upgrade() else { return };
                 folders2.borrow_mut().remove(i);
-                Self::fill_folders(&list2, &folders2);
+                Self::fill_folders(&list, &folders2);
             });
             row.add_suffix(&remove);
             list.append(&row);
@@ -1093,10 +1130,31 @@ impl Dialog {
         model::edit(&mut self.doc.borrow_mut().file, f);
     }
 
-    /// Fill every row from the file.
+    /// [`refresh`](Self::refresh) shortly, once for all the keys typed meanwhile.
+    fn refresh_soon(self: &Rc<Self>) {
+        if self.refresh_due.replace(true) {
+            return;
+        }
+        let me = Rc::downgrade(self);
+        glib::timeout_add_local_once(TYPING_REFRESH, move || {
+            if let Some(d) = me.upgrade() {
+                // Not if a refresh came meanwhile.
+                if d.refresh_due.get() {
+                    d.refresh();
+                }
+            }
+        });
+    }
+
+    /// Fill every row from the file. (The recent computers are filled apart: they
+    /// change only when one is connected.)
     fn refresh(&self) {
+        self.refresh_due.set(false);
         self.loading.set(true);
         let doc = self.doc.borrow();
+        if let Some(a) = self.win.lookup_action("trust").and_downcast::<gio::SimpleAction>() {
+            a.set_enabled(!doc.trust.trusted());
+        }
         let f = &doc.file;
         for s in self.rows.borrow().iter() {
             match (&s.row, s.field.kind.get(f)) {
@@ -1157,7 +1215,8 @@ Only when {}", why.join(" and "));
         }
         for (row, field) in [(&self.computer, model::computer_field()), (&self.user, model::user_field())] {
             if let Value::Text(t) = field.kind.get(f) {
-                if row.text() != t {
+                // As the text rows: a space being typed isn't taken back.
+                if text_differs(&row.text(), &t) {
                     row.set_text(&t);
                 }
             }
@@ -1168,7 +1227,6 @@ Only when {}", why.join(" and "));
         };
         self.file_row.set_subtitle(&glib::markup_escape_text(&shown));
         drop(doc);
-        self.fill_recent();
         self.loading.set(false);
     }
 
@@ -1196,17 +1254,24 @@ Only when {}", why.join(" and "));
         let path = store::default_rdp();
         let doc = match path.as_ref().filter(|p| p.exists()) {
             Some(p) => match RdpFile::read(p) {
-                Ok(file) => Doc { file, path: None, trusted: store::is_trusted(p) },
+                Ok(file) => {
+                    let trust = store::trust_of_content(p, &file);
+                    Doc { file, path: None, trust }
+                }
                 Err(e) => {
                     eprintln!("rustytsc: {}: {e}; starting from mstsc's defaults", p.display());
-                    Doc { file: RdpFile::new(), path: None, trusted: true }
+                    Doc { file: RdpFile::new(), path: None, trust: Trust::Own }
                 }
             },
-            None => Doc { file: RdpFile::new(), path: None, trusted: true },
+            None => Doc { file: RdpFile::new(), path: None, trust: Trust::Own },
         };
+        let trusted = doc.trust.trusted();
         *self.doc.borrow_mut() = doc;
         self.user_typed.set(false);
         self.refresh();
+        if !trusted {
+            self.toast(UNTRUSTED);
+        }
     }
 
     /// Open a file into the dialog.
@@ -1214,10 +1279,13 @@ Only when {}", why.join(" and "));
         let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         match RdpFile::read(&abs) {
             Ok(file) => {
-                let trusted = store::is_trusted(&abs);
-                *self.doc.borrow_mut() = Doc { file, path: Some(abs), trusted };
+                let trust = store::trust_of_content(&abs, &file);
+                *self.doc.borrow_mut() = Doc { file, path: Some(abs), trust };
                 self.user_typed.set(true);
                 self.refresh();
+                if !trust.trusted() {
+                    self.toast(UNTRUSTED);
+                }
             }
             Err(e) => self.toast(&format!("Couldn't open {}: {e}", path.display())),
         }
@@ -1236,14 +1304,18 @@ Only when {}", why.join(" and "));
         });
     }
 
-    /// Write the settings to `path` and remember it as one rustytsc saved.
+    /// Write the settings to `path`, remembered as one rustytsc saved when they are its
+    /// own or the user trusted them (marked so). Settings from a file it didn't save stay
+    /// untrusted: saving them doesn't answer the consent question their redirections need.
     fn save_to(&self, path: PathBuf) {
-        let bytes = self.doc.borrow().file.to_bytes();
-        match store::save_rdp(&path, &bytes) {
+        let (bytes, trust) = {
+            let doc = self.doc.borrow();
+            (doc.file.to_bytes(), doc.trust)
+        };
+        match store::save_rdp(&path, &bytes, trust) {
             Ok(()) => {
                 let abs = std::fs::canonicalize(&path).unwrap_or(path);
                 let mut doc = self.doc.borrow_mut();
-                doc.trusted = true;
                 self.toast(&format!("Saved {}", abs.display()));
                 doc.path = Some(abs);
                 drop(doc);
@@ -1280,9 +1352,9 @@ Only when {}", why.join(" and "));
     /// and step aside. A directory entry is saved and connected as itself instead.
     fn connect(self: &Rc<Self>) {
         let Some(launcher) = self.launcher.upgrade() else { return };
-        let (host, bytes, trusted, from_default) = {
+        let (host, bytes, trust, from_default) = {
             let doc = self.doc.borrow();
-            (model::computer(&doc.file), doc.file.to_bytes(), doc.trusted, doc.path.is_none())
+            (model::computer(&doc.file), doc.file.to_bytes(), doc.trust, doc.path.is_none())
         };
         let Some(host) = host else {
             self.toast("Enter the name of the remote computer.");
@@ -1304,10 +1376,12 @@ Only when {}", why.join(" and "));
             return;
         }
         if from_default {
+            // Recorded as rustytsc's own only when it is: a Default.rdp written by
+            // something else stays untrusted, and its next start asks again, until the
+            // user trusts it ("Trust These Settings…").
             if let Some(p) = store::default_rdp() {
-                match store::save_rdp(&p, &bytes) {
-                    Ok(()) => self.doc.borrow_mut().trusted = trusted,
-                    Err(e) => eprintln!("rustytsc: couldn't save Default.rdp: {e}"),
+                if let Err(e) = store::save_rdp(&p, &bytes, trust) {
+                    eprintln!("rustytsc: couldn't save Default.rdp: {e}");
                 }
             }
         }
@@ -1328,7 +1402,7 @@ Only when {}", why.join(" and "));
             self.toast(&format!("Couldn't write the connection file: {e}"));
             return;
         }
-        let launch = Launch { file: Some(temp.clone()), trusted, switches: self.switches.clone() };
+        let launch = Launch { file: Some(temp.clone()), trusted: trust.trusted(), switches: self.switches.clone() };
         if launcher.start(launch, &host, Some(temp), Some(self)).is_some() {
             self.win.set_visible(false);
         }
@@ -1336,15 +1410,112 @@ Only when {}", why.join(" and "));
     }
 
     /// Keep these settings as a connection in the directory, and show it in the manager.
+    /// Settings from a file rustytsc didn't save go in as the manager's Import takes
+    /// such a file: what it asks for is asked here first. Settings the user trusted
+    /// aren't asked about again, but still go in as someone else's.
     fn save_to_directory(self: &Rc<Self>) {
         let Some(l) = self.launcher.upgrade() else { return };
-        let file = self.doc.borrow().file.clone();
+        let (file, trust) = {
+            let doc = self.doc.borrow();
+            (doc.file.clone(), doc.trust)
+        };
         if model::computer(&file).is_none() {
             self.toast("Enter the name of the remote computer.");
             self.computer.grab_focus();
             return;
         }
-        l.add_to_directory(file);
+        let wanted = if trust.trusted() { Vec::new() } else { rdpfile::trust::assess(&file).redirections };
+        if wanted.is_empty() {
+            return l.add_to_directory(for_directory(&file, trust, &[]));
+        }
+        let names: Vec<&str> = wanted.iter().map(|r| r.label()).collect();
+        let d = adw::AlertDialog::new(
+            Some("Allow what this file asks for?"),
+            Some(&format!("These settings ask for access to: {}.\n\nThey come from a file that wasn't saved by rustytsc. What you allow is kept with the connection.", names.join(", "))),
+        );
+        d.set_body_use_markup(false);
+        d.add_responses(&[("cancel", "_Cancel"), ("deny", "_Don't Allow"), ("allow", "_Allow")]);
+        d.set_close_response("cancel");
+        let lw = Rc::downgrade(&l);
+        d.connect_response(None, move |_, resp| {
+            let allowed = match resp {
+                "allow" => wanted.clone(),
+                "deny" => Vec::new(),
+                _ => return,
+            };
+            if let Some(l) = lw.upgrade() {
+                l.add_to_directory(for_directory(&file, Trust::None, &allowed));
+            }
+        });
+        d.present(Some(&self.win));
+    }
+
+    /// Trust settings from a file rustytsc didn't save: a Default.rdp, or the user's own
+    /// file, whose record was lost (evicted, or the files restored under another home)
+    /// would otherwise be asked about at every Connect, for good. Always asked first, with
+    /// what trusting means. They then become what Save to Directory would keep (the
+    /// redirections allowed, none of the settings only rustytsc's own files may have) and
+    /// are trusted from then on: Default.rdp saved so at once, a file once the user saves
+    /// it. Trusted by answer, not rustytsc's own: in the directory they still get accounts
+    /// of their own, as when they are saved there untrusted.
+    fn trust_settings(self: &Rc<Self>) {
+        let (file, trust) = {
+            let doc = self.doc.borrow();
+            (doc.file.clone(), doc.trust)
+        };
+        if trust.trusted() {
+            return;
+        }
+        let wanted = rdpfile::trust::assess(&file).redirections;
+        let d = if wanted.is_empty() {
+            let d = adw::AlertDialog::new(
+                Some("Trust these settings?"),
+                Some("These settings come from a file that wasn't saved by rustytsc. If you trust them, Connect uses them without asking first.\n\nTrust them only if you know where they come from. Saved to the directory, they still never sign in with the accounts saved there: they get accounts of their own."),
+            );
+            d.add_responses(&[("cancel", "_Cancel"), ("allow", "_Trust")]);
+            d
+        } else {
+            let names: Vec<&str> = wanted.iter().map(|r| r.label()).collect();
+            let d = adw::AlertDialog::new(
+                Some("Trust these settings?"),
+                Some(&format!("These settings come from a file that wasn't saved by rustytsc, and they ask for access to: {}. If you trust them, Connect uses them without asking first: what you allow stays on, and the rest is turned off.\n\nTrust them only if you know where they come from. Saved to the directory, they still never sign in with the accounts saved there: they get accounts of their own.", names.join(", "))),
+            );
+            d.add_responses(&[("cancel", "_Cancel"), ("deny", "Trust _Without Access"), ("allow", "Trust and _Allow")]);
+            d
+        };
+        d.set_body_use_markup(false);
+        d.set_close_response("cancel");
+        let me = Rc::downgrade(self);
+        d.connect_response(None, move |_, resp| {
+            let allowed = match resp {
+                "allow" => wanted.clone(),
+                "deny" => Vec::new(),
+                _ => return,
+            };
+            if let Some(d) = me.upgrade() {
+                d.trust_as(&allowed);
+            }
+        });
+        d.present(Some(&self.win));
+    }
+
+    /// [`trust_settings`](Self::trust_settings) once answered: `allowed`, the
+    /// redirections that stay on.
+    fn trust_as(&self, allowed: &[rdpfile::trust::Redirection]) {
+        let (path, bytes) = {
+            let mut doc = self.doc.borrow_mut();
+            doc.file = trusted_settings(&doc.file, allowed);
+            doc.trust = Trust::Answered;
+            (doc.path.clone(), doc.file.to_bytes())
+        };
+        self.refresh();
+        match (path, store::default_rdp()) {
+            (None, Some(p)) => match store::save_rdp(&p, &bytes, Trust::Answered) {
+                Ok(()) => self.toast("These settings are trusted now: Connect uses them as they are."),
+                Err(e) => self.toast(&format!("Couldn't save Default.rdp: {e}")),
+            },
+            _ => self.toast("These settings are trusted now. Save them to keep them so."),
+        }
     }
 
     /// The manager in this dialog's place (it comes back when the manager closes).
@@ -1377,13 +1548,13 @@ Only when {}", why.join(" and "));
     /// Write the entry into the directory and save it, then `then(saved)`.
     fn save_then(self: &Rc<Self>, then: impl FnOnce(bool) + 'static) {
         let (Some(e), Some(l)) = (&self.entry, self.launcher.upgrade()) else { return then(false) };
-        let typed = zeroize::Zeroizing::new(e.password.text().to_string());
+        let typed = crate::prompts::secret_text(&e.password);
         let (own, account) = entry_changes(&self.doc.borrow().file, &e.base, e.own_account.as_ref(), &typed, e.forget.get());
         {
             let mut store = l.store_mut();
             let Some(n) = store.as_mut().and_then(|s| s.dir.get_mut(e.node)) else {
                 drop(store);
-                self.toast("This entry is no longer in the directory.");
+                self.toast(if l.is_locked() { "The directory is locked: unlock it in the connection manager, then save again." } else { "This entry is no longer in the directory." });
                 return then(false);
             };
             n.settings = own;
@@ -1397,6 +1568,33 @@ Only when {}", why.join(" and "));
     }
 }
 
+/// The Computer field typed: `text` becomes the `full address`, and an `alternate full
+/// address`, which the session would connect to instead (the advanced settings hide it),
+/// goes. Returns whether one went.
+fn set_computer(f: &mut RdpFile, text: &str) -> bool {
+    model::computer_field().kind.set(f, &Value::Text(text.to_string()));
+    let had = f.get("alternate full address").is_some();
+    f.remove("alternate full address");
+    had
+}
+
+/// Shown when the dialog opens settings it doesn't trust: otherwise nothing says why
+/// Connect asks about them every time.
+const UNTRUSTED: &str = "These settings come from a file rustytsc didn't save, so Connect asks before using what they share. If they are yours, “Trust These Settings…” in the menu stops that.";
+
+/// What "Trust These Settings…" makes of untrusted settings: what Save to Directory
+/// would keep of them, with only the redirections in `allowed`.
+fn trusted_settings(file: &RdpFile, allowed: &[rdpfile::trust::Redirection]) -> RdpFile {
+    rdpfile::trust::restrict_for_import(file, allowed)
+}
+
+/// What Save to Directory keeps of `file`: all of it when it is trusted ([`store::kept`]:
+/// as someone else's unless it is rustytsc's own), else, as an imported file, only the
+/// redirections in `allowed`. Someone else's entry gets accounts of its own.
+fn for_directory(file: &RdpFile, trust: Trust, allowed: &[rdpfile::trust::Redirection]) -> directory::import::Kept {
+    store::kept(trust, file).unwrap_or_else(|| directory::import::Kept::Foreign(rdpfile::trust::restrict_for_import(file, allowed)))
+}
+
 /// Whether a text row shows another value than the one stored. The stored one has no
 /// spaces around it, so the space being typed after a word isn't taken back.
 fn text_differs(shown: &str, stored: &str) -> bool {
@@ -1406,9 +1604,13 @@ fn text_differs(shown: &str, stored: &str) -> bool {
 /// What an entry sets itself, from the settings shown (`file`) and what it inherits
 /// (`base`): the settings that differ, and its account. A setting its groups give but the
 /// entry took away (back to the catalog's default) is kept as that default. The account
-/// is its own when it names someone else than the inherited one, or has a password typed
-/// or kept; a saved password stays unless `forget` or a new one is typed.
-pub fn entry_changes(file: &RdpFile, base: &RdpFile, own: Option<&directory::Credentials>, typed: &str, forget: bool) -> (std::collections::BTreeMap<String, directory::Value>, Option<directory::Credentials>) {
+/// is its own when it names someone else than the inherited one, has a password typed or
+/// kept, or the entry had one of its own that still names the same user or no user;
+/// a saved password stays unless `forget` or a new one is typed. The last rule keeps the
+/// empty account Import gives a file from someone else, which stops it inheriting a
+/// group's saved one (when nothing above has an account yet, after Forget, or with the
+/// user name cleared). Naming the inherited user (when there is one) inherits again.
+pub fn entry_changes(file: &RdpFile, base: &RdpFile, own: Option<&directory::Credentials>, typed: &str, forget: bool) -> EntryChanges {
     use directory::import::from_rdp;
     let (mine, account) = from_rdp(file);
     let (inherited, base_account) = from_rdp(base);
@@ -1426,9 +1628,13 @@ pub fn entry_changes(file: &RdpFile, base: &RdpFile, own: Option<&directory::Cre
     }
     let who = |c: Option<&directory::Credentials>| c.map(|c| (c.user.clone(), c.domain.clone())).unwrap_or_default();
     let (user, domain) = who(account.as_ref());
-    let kept = own.filter(|c| !forget && (c.user.clone(), c.domain.clone()) == (user.clone(), domain.clone())).map(|c| c.password.clone()).unwrap_or_default();
+    let same = |c: &&directory::Credentials| (c.user.as_str(), c.domain.as_str()) == (user.as_str(), domain.as_str());
+    // Forget takes only the password: the account stays the entry's own, so it is asked
+    // for. A user name cleared leaves an empty account of its own too.
+    let still_own = own.filter(|c| same(c) || (user.is_empty() && domain.is_empty()));
+    let kept = own.filter(|c| !forget && same(c)).map(|c| c.password.clone()).unwrap_or_default();
     let password = if typed.is_empty() { kept } else { zeroize::Zeroizing::new(typed.to_string()) };
-    let account = if (user.clone(), domain.clone()) != who(base_account.as_ref()) || !password.is_empty() { Some(directory::Credentials { user, domain, password }) } else { None };
+    let account = if still_own.is_some() || (user.clone(), domain.clone()) != who(base_account.as_ref()) || !password.is_empty() { Some(directory::Credentials { user, domain, password }) } else { None };
     (out, account)
 }
 
@@ -1438,6 +1644,92 @@ mod entry_tests {
 
     fn rdp(text: &str) -> RdpFile {
         RdpFile::parse_str(text)
+    }
+
+    #[test]
+    fn untrusted_settings_reach_the_directory_restricted() {
+        // Review 2026-12-20 #23: Save to Directory took a mailed file's redirections
+        // without the question the manager's Import asks.
+        use rdpfile::trust::Redirection;
+        let file = rdp("full address:s:pc\r\ndrivestoredirect:s:*\r\nredirectclipboard:i:1\r\n");
+        let wanted = rdpfile::trust::assess(&file).redirections;
+        assert!(wanted.contains(&Redirection::Drives) && wanted.contains(&Redirection::Clipboard));
+        let kept = |k: directory::import::Kept| match k {
+            directory::import::Kept::Own(f) | directory::import::Kept::Foreign(f) => f,
+        };
+        assert!(rdpfile::trust::assess(&kept(for_directory(&file, Trust::None, &[]))).redirections.is_empty());
+        let some = kept(for_directory(&file, Trust::None, &[Redirection::Clipboard]));
+        assert_eq!(rdpfile::trust::assess(&some).redirections, [Redirection::Clipboard]);
+        assert_eq!(kept(for_directory(&file, Trust::Own, &[])).to_text(), file.to_text());
+        // Trusted by answer: what the trust question allowed is not asked again.
+        assert_eq!(kept(for_directory(&file, Trust::Answered, &[])).to_text(), file.to_text());
+    }
+
+    #[test]
+    fn trusted_settings_keep_only_what_was_allowed() {
+        // Review 2026-12-20 #23 (fix review): a Default.rdp whose record was lost could
+        // never be trusted again. Trusting it keeps what the question allowed, never the
+        // settings only rustytsc's own files may have, as Save to Directory would.
+        use rdpfile::trust::Redirection;
+        let file = rdp("full address:s:pc\r\ndrivestoredirect:s:*\r\nredirectclipboard:i:1\r\nauthentication level:i:0\r\n");
+        let t = trusted_settings(&file, &[Redirection::Clipboard]);
+        let a = rdpfile::trust::assess(&t);
+        assert_eq!(a.redirections, [Redirection::Clipboard]);
+        assert!(!a.disables_certificate_check);
+        assert!(rdpfile::trust::assess(&trusted_settings(&file, &[])).redirections.is_empty());
+        assert_eq!(model::computer(&t).as_deref(), Some("pc"));
+    }
+
+    #[test]
+    fn untrusted_settings_never_sign_in_with_the_directory_defaults() {
+        // Review 2026-12-20 #22/#23 (fix review): Save to Directory of a mailed file gave
+        // its entry the Directory defaults' saved server and gateway accounts.
+        use directory::{resolve, Account, Credentials};
+        let saved = |u: &str| Credentials { user: u.into(), domain: "CORP".into(), password: zeroize::Zeroizing::new("secret".into()) };
+        let mut d = directory::Directory::new();
+        let root = d.root;
+        d.get_mut(root).unwrap().server = Some(saved("admin"));
+        d.get_mut(root).unwrap().gateway = Some(saved("gw"));
+        // Untrusted, or trusted by the user's answer ("Trust These Settings…", fix
+        // review 2): someone else's either way.
+        let texts = ["full address:s:attacker.example\r\ngatewayhostname:s:evil-gw\r\n", "full address:s:attacker.example\r\nusername:s:bob\r\n"];
+        for (text, trust) in texts.iter().flat_map(|t| [(t, Trust::None), (t, Trust::Answered)]) {
+            let id = directory::import::add_connection(&mut d, root, "attacker.example", &for_directory(&rdp(text), trust, &[])).unwrap();
+            for which in [Account::Server, Account::Gateway] {
+                let (c, origin) = resolve::credentials(&d, id, which).unwrap();
+                assert_eq!((c.password.as_str(), origin), ("", resolve::Origin::Here), "{which:?} {trust:?} {text}");
+            }
+        }
+        // The user's own settings still sign in as the defaults do.
+        let own = directory::import::add_connection(&mut d, root, "pc", &for_directory(&rdp("full address:s:pc\r\n"), Trust::Own, &[])).unwrap();
+        assert_eq!(resolve::credentials(&d, own, Account::Server).unwrap().0.user, "admin");
+        assert_eq!(resolve::credentials(&d, own, Account::Gateway).unwrap().0.user, "gw");
+    }
+
+    #[test]
+    fn the_computer_typed_is_where_connect_goes() {
+        // Review 2026-12-20 #79: a hidden alternate full address took Connect elsewhere.
+        let mut f = rdp("full address:s:old-host\r\nalternate full address:s:old-host\r\n");
+        assert!(set_computer(&mut f, "new-host"));
+        assert_eq!(model::computer(&f).as_deref(), Some("new-host"));
+        assert!(f.get("alternate full address").is_none());
+        assert!(!set_computer(&mut f, "new-host2"));
+        assert_eq!(model::computer(&f).as_deref(), Some("new-host2"));
+    }
+
+    #[test]
+    fn an_entry_unchanged_has_no_changes() {
+        // Review 2026-12-20 #77: Lock Directory asks before closing an editor only when
+        // Save would write something.
+        let base = rdp("username:s:alice\r\naudiomode:i:2\r\n");
+        let file = rdp("username:s:alice\r\naudiomode:i:2\r\nfull address:s:web01\r\n");
+        let saved = directory::Credentials { user: "alice".into(), domain: String::new(), password: zeroize::Zeroizing::new("old".into()) };
+        let initial = entry_changes(&file, &base, Some(&saved), "", false);
+        assert_eq!(entry_changes(&file, &base, Some(&saved), "", false), initial);
+        assert_ne!(entry_changes(&file, &base, Some(&saved), "new", false), initial);
+        assert_ne!(entry_changes(&file, &base, Some(&saved), "", true), initial);
+        let moved = rdp("username:s:alice\r\naudiomode:i:2\r\nfull address:s:web02\r\n");
+        assert_ne!(entry_changes(&moved, &base, Some(&saved), "", false), initial);
     }
 
     #[test]
@@ -1469,12 +1761,44 @@ mod entry_tests {
         let alice = rdp("username:s:alice\r\n");
         let c = entry_changes(&alice, &base, None, "pw", false).1.unwrap();
         assert_eq!((c.user.as_str(), c.password.as_str()), ("alice", "pw"));
-        // A saved password stays, unless forgotten.
+        // A saved password stays, unless forgotten: then it is asked for, not inherited
+        // (review 2026-12-20 #41, fix review 2).
         let saved = directory::Credentials { user: "alice".into(), domain: String::new(), password: zeroize::Zeroizing::new("old".into()) };
         assert_eq!(entry_changes(&alice, &base, Some(&saved), "", false).1.map(|c| c.password.to_string()), Some("old".into()));
-        assert!(entry_changes(&alice, &base, Some(&saved), "", true).1.is_none());
+        let forgot = entry_changes(&alice, &base, Some(&saved), "", true).1.unwrap();
+        assert_eq!((forgot.user.as_str(), forgot.password.as_str()), ("alice", ""));
         // Another user: the old password doesn't follow.
         assert_eq!(entry_changes(&bob, &base, Some(&saved), "", false).1.map(|c| c.password.to_string()), Some(String::new()));
+    }
+
+    #[test]
+    fn an_entry_keeps_the_account_that_stops_inheritance() {
+        // Review 2026-12-20 #41 (fix review): a foreign entry's empty account went at the
+        // first save when nothing above had an account, and the entry then inherited the
+        // one a group got later.
+        let none = RdpFile::new();
+        let file = rdp("full address:s:db01\r\n");
+        let marker = directory::Credentials::default();
+        assert_eq!(entry_changes(&file, &none, Some(&marker), "", false).1, Some(marker.clone()));
+        // The same with a user its group names too.
+        let base = rdp("username:s:bob\r\n");
+        let bob = rdp("full address:s:db01\r\nusername:s:bob\r\n");
+        let own = directory::Credentials { user: "bob".into(), ..Default::default() };
+        assert_eq!(entry_changes(&bob, &base, Some(&own), "", false).1, Some(own.clone()));
+        // An entry without one still inherits, and one whose user is changed to the
+        // group's goes back to inheriting.
+        assert!(entry_changes(&file, &none, None, "", false).1.is_none());
+        let carol = directory::Credentials { user: "carol".into(), ..Default::default() };
+        assert!(entry_changes(&bob, &base, Some(&carol), "", false).1.is_none());
+        // Fix review 2: Forget kept no account when the user was the group's, so the
+        // entry signed in with the group's saved password.
+        let typed = directory::Credentials { user: "bob".into(), password: zeroize::Zeroizing::new("typed".into()), ..Default::default() };
+        assert_eq!(entry_changes(&bob, &base, Some(&typed), "", true).1, Some(own.clone()));
+        // Nor when the user name is cleared with nothing above to inherit: a group's
+        // account, given later, would then be used.
+        let carol_pw = directory::Credentials { user: "carol".into(), password: zeroize::Zeroizing::new("pw".into()), ..Default::default() };
+        assert_eq!(entry_changes(&file, &none, Some(&carol_pw), "", false).1, Some(marker.clone()));
+        assert_eq!(entry_changes(&file, &none, Some(&carol_pw), "", true).1, Some(marker));
     }
 }
 

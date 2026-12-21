@@ -9,8 +9,11 @@ use zeroize::Zeroizing;
 
 use crate::Error;
 
-/// The plaintext's format version (the JSON's `version`).
-pub const VERSION: u32 = 1;
+/// The newest plaintext format version (the JSON's `version`) read and written. 2 may
+/// hold passwords written as hex (see `password`), which a reader of 1 can't read: it
+/// says the file is from a newer rustytsc instead of calling it damaged. A directory
+/// without such a password is written as 1, which every release reads.
+pub const VERSION: u32 = 2;
 
 /// A node's id: 16 random bytes, written as a UUID (version 4).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -115,8 +118,118 @@ pub struct Credentials {
     pub user: String,
     #[serde(default)]
     pub domain: String,
-    #[serde(default)]
+    #[serde(default, with = "password")]
     pub password: Zeroizing<String>,
+}
+
+/// How a password is written in the file. One that JSON must escape (holding `"`, `\` or
+/// a control character) is written as `{"hex":"…"}`: serde_json reads an escaped string
+/// through a scratch buffer of its own, which is freed unwiped, so the password would be
+/// left in freed memory after every open. Hex needs no escape, and is read straight from
+/// the (wiped) plaintext. Any other password stays a plain string, as files have always
+/// had it, and a plain string (older files) is still read.
+mod password {
+    use std::fmt;
+
+    use serde::de::{self, MapAccess, Visitor};
+    use serde::ser::SerializeMap;
+    use serde::{Deserializer, Serialize, Serializer};
+    use zeroize::Zeroizing;
+
+    pub(super) fn needs_escape(s: &str) -> bool {
+        s.bytes().any(|b| b == b'"' || b == b'\\' || b < 0x20)
+    }
+
+    /// Bytes as hex, written straight to the serializer (no string in between).
+    struct Hex<'a>(&'a [u8]);
+
+    impl fmt::Display for Hex<'_> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            self.0.iter().try_for_each(|b| write!(f, "{b:02x}"))
+        }
+    }
+
+    impl Serialize for Hex<'_> {
+        fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            s.collect_str(self)
+        }
+    }
+
+    pub fn serialize<S: Serializer>(p: &Zeroizing<String>, s: S) -> Result<S::Ok, S::Error> {
+        if !needs_escape(p) {
+            return s.serialize_str(p);
+        }
+        let mut m = s.serialize_map(Some(1))?;
+        m.serialize_entry("hex", &Hex(p.as_bytes()))?;
+        m.end()
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Zeroizing<String>, D::Error> {
+        d.deserialize_any(Password)
+    }
+
+    struct Password;
+
+    impl<'de> Visitor<'de> for Password {
+        type Value = Zeroizing<String>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a password: a string, or {\"hex\": its UTF-8 bytes in hex}")
+        }
+
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Zeroizing::new(v.to_owned()))
+        }
+
+        fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+            Ok(Zeroizing::new(v))
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<Self::Value, A::Error> {
+            let mut out = None;
+            while let Some(k) = m.next_key::<String>()? {
+                match k.as_str() {
+                    "hex" if out.is_none() => out = Some(m.next_value::<FromHex>()?.0),
+                    _ => return Err(de::Error::custom("a password holds only \"hex\", once")),
+                }
+            }
+            out.ok_or_else(|| de::Error::custom("a password without its \"hex\""))
+        }
+    }
+
+    /// A password read from its hex form, into a buffer of exactly its size.
+    struct FromHex(Zeroizing<String>);
+
+    impl<'de> serde::Deserialize<'de> for FromHex {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl Visitor<'_> for V {
+                type Value = FromHex;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("hex digits")
+                }
+                fn visit_str<E: de::Error>(self, v: &str) -> Result<FromHex, E> {
+                    // The errors never quote the value: it is the password.
+                    let bad = || E::custom("a password's hex isn't valid");
+                    if !v.len().is_multiple_of(2) {
+                        return Err(bad());
+                    }
+                    let mut bytes = Zeroizing::new(Vec::with_capacity(v.len() / 2));
+                    for pair in v.as_bytes().chunks(2) {
+                        let digit = |c: u8| (c as char).to_digit(16);
+                        let (Some(hi), Some(lo)) = (digit(pair[0]), digit(pair[1])) else { return Err(bad()) };
+                        bytes.push((hi * 16 + lo) as u8);
+                    }
+                    if std::str::from_utf8(&bytes).is_err() {
+                        return Err(E::custom("a password's hex isn't UTF-8"));
+                    }
+                    let s = String::from_utf8(std::mem::take(&mut *bytes)).expect("checked");
+                    Ok(FromHex(Zeroizing::new(s)))
+                }
+            }
+            d.deserialize_str(V)
+        }
+    }
 }
 
 impl fmt::Debug for Credentials {
@@ -141,14 +254,44 @@ pub struct Node {
     pub colour: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub notes: String,
-    /// `.rdp` keys (lower case) this node sets; the rest it inherits.
-    #[serde(default)]
+    /// `.rdp` keys (trimmed, lower case: see [`canonical_key`]) this node sets; the rest
+    /// it inherits.
+    #[serde(default, deserialize_with = "canonical_settings")]
     pub settings: BTreeMap<String, Value>,
     /// `None`: inherited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<Credentials>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gateway: Option<Credentials>,
+}
+
+/// A setting's key as the directory keeps it: trimmed (Unicode white space, so a
+/// no-break space too, as `.rdp` files are read) and in ASCII lower case, the way
+/// `rdpfile` compares keys. Every rule that reads or drops a key (`restrict`,
+/// inheritance, the session's file) looks for that spelling only.
+pub fn canonical_key(key: &str) -> String {
+    key.trim().to_ascii_lowercase()
+}
+
+/// A node's settings as a file holds them, with every key made canonical. A file someone
+/// else wrote could otherwise hide a key from those rules behind a space before it, or
+/// let a key in another case override the same key above it. Two spellings of one key:
+/// the canonical one wins, else the first in the map's (sorted) order.
+fn canonical_settings<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<String, Value>, D::Error> {
+    let read = BTreeMap::<String, Value>::deserialize(d)?;
+    if read.keys().all(|k| *k == canonical_key(k)) {
+        return Ok(read);
+    }
+    let mut out = BTreeMap::new();
+    for (k, v) in read {
+        let c = canonical_key(&k);
+        if c == k {
+            out.insert(c, v);
+        } else {
+            out.entry(c).or_insert(v);
+        }
+    }
+    Ok(out)
 }
 
 impl Node {
@@ -158,7 +301,7 @@ impl Node {
 }
 
 /// The whole tree. The root is a group whose settings are the directory's defaults.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Directory {
     pub version: u32,
     pub root: NodeId,
@@ -179,6 +322,21 @@ impl PartialEq for Directory {
 }
 
 impl Eq for Directory {}
+
+/// Written with the oldest format version that holds it (see [`VERSION`]), whatever
+/// `version` says: a file only an older release can read stays readable to it.
+impl Serialize for Directory {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Written<'a> {
+            version: u32,
+            root: NodeId,
+            nodes: &'a [Node],
+        }
+        let hex = self.nodes.iter().flat_map(|n| [&n.server, &n.gateway]).flatten().any(|c| password::needs_escape(&c.password));
+        Written { version: if hex { 2 } else { 1 }, root: self.root, nodes: &self.nodes }.serialize(s)
+    }
+}
 
 impl fmt::Debug for Directory {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -348,10 +506,28 @@ impl Directory {
             None => return Err(Error::Invalid("no such group".into())),
         }
         let mut n = Node::new(Some(parent), kind, name);
-        n.order = self.children(parent).last().map_or(0, |l| l.order + 1);
+        n.order = self.next_order(parent, None);
         let id = n.id;
         self.push(n);
         Ok(id)
+    }
+
+    /// The position after the last of `parent`'s children (`except` left out). When the
+    /// last one's is u32::MAX (only a crafted file's), the children are renumbered 0..n
+    /// first, keeping their order, so the next one still goes last.
+    fn next_order(&mut self, parent: NodeId, except: Option<NodeId>) -> u32 {
+        let max = self.nodes.iter().filter(|n| n.parent == Some(parent) && Some(n.id) != except).map(|n| n.order).max();
+        match max {
+            None => 0,
+            Some(m) if m < u32::MAX => m + 1,
+            Some(_) => {
+                let ids: Vec<NodeId> = self.children(parent).iter().map(|n| n.id).filter(|id| Some(*id) != except).collect();
+                for (i, id) in ids.iter().enumerate() {
+                    self.get_mut(*id).expect("a sibling").order = i as u32;
+                }
+                ids.len() as u32
+            }
+        }
     }
 
     pub fn rename(&mut self, id: NodeId, name: &str) -> Result<(), Error> {
@@ -428,8 +604,7 @@ impl Directory {
         for n in copies {
             self.push(n);
         }
-        // The largest order among its siblings: the same as from `children`, without sorting.
-        let order = self.nodes.iter().filter(|n| n.parent == Some(parent) && n.id != top).map(|n| n.order + 1).max().unwrap_or(0);
+        let order = self.next_order(parent, Some(top));
         self.get_mut(top).expect("just added").order = order;
         top
     }
@@ -485,7 +660,8 @@ impl Directory {
         let unreadable = |e: serde_json::Error| Error::Damaged(format!("the contents aren't readable: {e}"));
         let v: Version = serde_json::from_slice(bytes).map_err(unreadable)?;
         match v.version.ok_or_else(|| Error::Damaged("the contents have no version".into()))? {
-            1 => {}
+            // 2 only adds the hex form of a password, which is read from either.
+            1 | 2 => {}
             // Later formats are migrated here, one step at a time.
             n => return Err(Error::UnsupportedVersion(n.min(u16::MAX as u64) as u16)),
         }
@@ -655,6 +831,56 @@ mod tests {
         assert_eq!(json.capacity(), json.len());
         let back = Directory::from_json(&json).unwrap();
         assert_eq!(back, d);
+    }
+
+    /// A password JSON must escape is written as hex (no escape, so serde_json never
+    /// copies it to its unwiped scratch buffer when read); others stay plain strings, and
+    /// plain strings (older files) still read (review 2026-12-20 #37).
+    #[test]
+    fn passwords_that_need_escaping_are_written_as_hex() {
+        let (mut d, _, eu, web) = sample();
+        let tricky = "Pa\"ss\\wörd\n\t";
+        d.get_mut(web).unwrap().server = Some(Credentials { user: "alice".into(), domain: String::new(), password: Zeroizing::new(tricky.into()) });
+        d.get_mut(eu).unwrap().gateway = Some(Credentials { user: "gw".into(), domain: String::new(), password: Zeroizing::new("plain-ü".into()) });
+        let json = d.to_json();
+        assert_eq!(json.capacity(), json.len());
+        let text = std::str::from_utf8(&json).unwrap();
+        assert!(text.contains(r#""password":{"hex":"50612273735c77c3b672640a09"}"#), "{text}");
+        assert!(!text.contains("Pa\\\"ss") && !text.contains(r#""hex":"Pa"#));
+        assert!(text.contains(r#""password":"plain-ü""#), "{text}");
+        let back = Directory::from_json(&json).unwrap();
+        assert_eq!(back, d);
+        assert_eq!(back.get(web).unwrap().server.as_ref().unwrap().password.capacity(), tricky.len());
+        // The plain form an older file has.
+        let old = text.replace(r#"{"hex":"50612273735c77c3b672640a09"}"#, r#""Pa\"ss\\wörd\n\t""#);
+        assert_eq!(Directory::from_json(old.as_bytes()).unwrap(), d);
+        // Damaged hex is refused, without the password in the message.
+        for bad in [r#"{"hex":"506"}"#, r#"{"hex":"zz"}"#, r#"{"hex":"ff"}"#, r#"{}"#, r#"{"hex":"50","x":1}"#] {
+            let text = text.replace(r#"{"hex":"50612273735c77c3b672640a09"}"#, bad);
+            match Directory::from_json(text.as_bytes()) {
+                Err(Error::Damaged(m)) => assert!(!m.contains("506") && !m.contains("zz"), "{m}"),
+                other => panic!("{bad}: {other:?}"),
+            }
+        }
+    }
+
+    /// A directory with a hex password is written as format 2, which an older release
+    /// (it reads 1 only, and checks the version first) calls newer, not damaged; one
+    /// without stays 1, readable by every release (review 2026-12-20 #37, fix review).
+    #[test]
+    fn hex_passwords_are_a_newer_format() {
+        let (mut d, _, eu, web) = sample();
+        d.get_mut(eu).unwrap().gateway = Some(Credentials { user: "gw".into(), domain: String::new(), password: Zeroizing::new("plain".into()) });
+        assert!(d.to_json().starts_with(br#"{"version":1,"#));
+        d.get_mut(web).unwrap().server = Some(Credentials { user: "alice".into(), domain: String::new(), password: Zeroizing::new("a\\b".into()) });
+        let json = d.to_json();
+        assert!(json.starts_with(br#"{"version":2,"#));
+        assert_eq!(Directory::from_json(&json).unwrap(), d);
+        // The password changed back: version 1 again.
+        d.get_mut(web).unwrap().server = None;
+        let json = d.to_json();
+        assert!(json.starts_with(br#"{"version":1,"#));
+        assert_eq!(Directory::from_json(&json).unwrap(), d);
     }
 
     #[test]
@@ -962,5 +1188,42 @@ mod tests {
         let n = d.get(c).unwrap();
         assert_eq!(n.settings.get("use multimon"), Some(&Value::Int(1)));
         assert!(n.server.is_none() && n.notes.is_empty());
+    }
+
+    /// A crafted position of u32::MAX neither overflows nor puts the next entry first:
+    /// it goes last, after the others renumbered in their order (review 2026-12-20 #38).
+    #[test]
+    fn the_largest_position_still_adds_at_the_end() {
+        let (mut d, prod, eu, _) = sample();
+        let z = d.add(prod, Kind::Connection, "a-last").unwrap();
+        d.get_mut(z).unwrap().order = u32::MAX;
+        let d = Directory::from_json(&d.to_json()).unwrap();
+        let mut e = d.clone();
+        e.add(prod, Kind::Connection, "0-new").unwrap();
+        let names = |d: &Directory, g| d.children(g).iter().map(|n| n.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&e, prod), ["EU", "a-last", "0-new"]);
+        // A copy placed after them, too.
+        let mut e = d.clone();
+        let copy = e.copy_subtree(&d, eu, prod).unwrap();
+        assert_eq!(e.children(prod).last().unwrap().id, copy);
+        assert_eq!(names(&e, prod)[..2], ["EU", "a-last"]);
+    }
+
+    /// Setting keys come out of a file trimmed and in lower case; of two spellings of
+    /// one key, the canonical one wins. An entry's own key in another case no longer
+    /// loses to the same key above it (review 2026-12-20 #39).
+    #[test]
+    fn setting_keys_are_canonical_once_read() {
+        let root = NodeId::new();
+        let c = NodeId::new();
+        let json = format!(
+            r#"{{"version":1,"root":"{root}","nodes":[{{"id":"{root}","parent":null,"kind":"group","name":"","settings":{{"full address":"b"}}}},{{"id":"{c}","parent":"{root}","kind":"connection","name":"pc","settings":{{"Full Address":"a"," Use Multimon\u00a0":1,"audiomode":2,"AudioMode":1}}}}]}}"#
+        );
+        let d = Directory::from_json(json.as_bytes()).unwrap();
+        let n = d.get(c).unwrap();
+        assert_eq!(n.settings.keys().map(String::as_str).collect::<Vec<_>>(), ["audiomode", "full address", "use multimon"]);
+        assert_eq!(n.settings.get("audiomode"), Some(&Value::Int(2)));
+        assert_eq!(crate::resolve::to_rdp(&d, c).get_str("full address"), Some("a"));
+        assert_eq!(crate::resolve::setting(&d, c, "full address").map(|s| s.0), Some(Value::Str("a".into())));
     }
 }

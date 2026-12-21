@@ -227,8 +227,8 @@ pub struct App {
     pub dynamic_resolution: bool,
     /// Pending dynamic-resolution request (see `resize.rs`).
     resize_timer: Option<smithay_client_toolkit::reexports::calloop::RegistrationToken>,
-    /// The last desktop size asked of the server.
-    resize_sent: Option<(u32, u32)>,
+    /// What was asked of the server, and what it answered.
+    resize_asked: resize::Asked,
     /// Follow monitor changes in a multi-monitor session (see `multi.rs`).
     pub hotplug: Option<multi::Hotplug>,
     /// Pending re-layout after a monitor change.
@@ -260,13 +260,23 @@ pub struct App {
     release_timer: Option<smithay_client_toolkit::reexports::calloop::RegistrationToken>,
     /// Send the lock-key state with the next modifiers event (after keyboard enter).
     sync_locks: bool,
-    /// The lock state the server was last told (num, caps), while we have keyboard focus.
-    locks_sent: Option<(bool, bool)>,
+    /// The lock state the server was last told (num, caps, scroll), while we have
+    /// keyboard focus.
+    locks_sent: Option<(bool, bool, bool)>,
+    /// Scroll Lock as the server has it: toggled by each Scroll Lock press sent. The
+    /// Wayland keyboard doesn't report it (many keymaps have no Scroll Lock modifier).
+    scroll_lock: bool,
     conn: Connection,
     /// The shape the server wants; applied whenever the pointer enters the window.
     cursor: CursorShape,
     /// Serial of the last pointer enter on our window; `None` while the pointer is elsewhere.
     pointer_serial: Option<u32>,
+    /// The pointer's last position sent, in desktop pixels.
+    pointer_at: (i32, i32),
+    /// Mouse buttons sent down and not yet up (each with whether it went as a relative
+    /// one). A compositor grab (its overview, a screenshot tool) can take the pointer
+    /// mid-drag and keep the release: they are released when the pointer leaves.
+    buttons_down: Vec<(MouseButton, bool)>,
     /// Surface (and viewport) for server cursor images, made on first use.
     cursor_surface: Option<(wl_surface::WlSurface, Option<WpViewport>)>,
     /// What the cursor surface shows, as set: the pointer serial, the image (`None`:
@@ -406,7 +416,7 @@ impl App {
             perf: Default::default(),
             dynamic_resolution: true,
             resize_timer: None,
-            resize_sent: None,
+            resize_asked: Default::default(),
             hotplug: None,
             hotplug_timer: None,
             bar_enabled: true,
@@ -424,9 +434,12 @@ impl App {
             release_timer: None,
             sync_locks: false,
             locks_sent: None,
+            scroll_lock: false,
             conn: conn.clone(),
             cursor: CursorShape::Default,
             pointer_serial: None,
+            pointer_at: (0, 0),
+            buttons_down: Vec::new(),
             cursor_surface: None,
             cursor_shown: None,
             cursor_buf: None,
@@ -563,6 +576,7 @@ impl App {
             }
             Event::Reconnected => {
                 self.pending_acks.clear();
+                self.resize_asked.reconnected();
                 self.reconnecting = None;
                 self.update_notice();
                 self.hold_picture("reconnected");
@@ -674,7 +688,10 @@ impl App {
             self.shared.times.to_draw.add(t.elapsed());
         }
         // Every window needs the new damage; each draws it when its frame is due.
-        let fresh = self.shared.desktop().take_damage();
+        let (fresh, size) = {
+            let mut d = self.shared.desktop();
+            (d.take_damage(), (d.width, d.height))
+        };
         for win in self.win.iter_mut().chain(self.extras.iter_mut()) {
             for r in &fresh {
                 add_damage(&mut win.damage, *r);
@@ -706,6 +723,10 @@ impl App {
         }
         self.ack_drawn();
         self.check_shown();
+        // A classic (not graphics pipeline) desktop changes size with its frames.
+        if size.0 > 0 && size.1 > 0 {
+            self.desktop_size_seen(size);
+        }
     }
 
     /// Tell the server when the picture stops or starts again reaching the screen
@@ -862,6 +883,7 @@ impl App {
         for op in &frame.ops {
             if let freerdp::GfxOp::Reset { width, height } = op {
                 self.shared.desktop().set_size(*width, *height);
+                self.desktop_size_seen((*width, *height));
                 // A resize (fullscreen and back, a dynamic resolution change) resets
                 // the pipeline: the desktop would show black until it is redrawn.
                 if self.shown_once && !self.hold_frames {
@@ -1040,6 +1062,8 @@ impl App {
                 surface.frame(qh, surface.clone());
                 let started = Instant::now();
                 let src = win.view.unwrap_or(full);
+                // Only that part of the window goes to the compositor again.
+                t.set_damage(&damage);
                 let drawn = if parity_only((src.width as u32, src.height as u32), out) {
                     g.draw_unscaled(t, src, out)
                 } else {
@@ -1333,7 +1357,7 @@ impl App {
             }
             return;
         };
-        if keymap::is_pause(sc) && !self.mods.ctrl {
+        if keymap::is_pause(sc) && !keymap::pause_as_key(down, self.mods.ctrl, self.pressed.contains(&sc)) {
             if down && !repeat {
                 self.send(InputEvent::Pause);
             }
@@ -1345,6 +1369,31 @@ impl App {
             self.pressed.remove(&sc);
         }
         self.send(InputEvent::Key { scancode: sc, down, repeat });
+        // The press toggled the server's Scroll Lock. Telling the session loop too keeps
+        // it on when the server asks for the lock state again (reconnect, reactivation).
+        // One count serves the tab and our window; the tab's other lock keys are the
+        // app's, so its press is told with those.
+        if down && !repeat && sc == keymap::SCROLL_LOCK {
+            if self.shown_by_app() {
+                self.host_scroll_lock_pressed();
+            } else {
+                self.scroll_lock = !self.scroll_lock;
+                self.send_locks(false);
+            }
+        }
+    }
+
+    /// Send the lock state when keyboard focus came in (`enter`), or when it differs
+    /// from what the server was told (see [`lock_sync`]).
+    fn send_locks(&mut self, enter: bool) {
+        let locks = (self.mods.num_lock, self.mods.caps_lock, self.scroll_lock);
+        let events = lock_sync(enter, locks, self.locks_sent, &self.pressed);
+        if !events.is_empty() {
+            self.locks_sent = Some(locks);
+        }
+        for ev in events {
+            self.send(ev);
+        }
     }
 
     /// Ctrl+Alt+Del: left Ctrl, left Alt, Delete (evdev), pressed then released.
@@ -1401,6 +1450,8 @@ impl App {
         self.shortcuts.focus = None;
         self.drop_test_panel();
         self.drop_notice();
+        // The surface under the pointer goes: no leave or release will come from it.
+        self.release_buttons();
         self.win = None; // renderer, frame and toplevel, in that order
         self.pointer_serial = None;
         let qh = self.qh();
@@ -1465,7 +1516,21 @@ impl PictureDelay {
 
 impl CompositorHandler for App {
     /// Integer scale; used only when fractional scale isn't available.
-    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, surface: &wl_surface::WlSurface, factor: i32) {
+    fn scale_factor_changed(&mut self, _: &Connection, qh: &QueueHandle<Self>, surface: &wl_surface::WlSurface, factor: i32) {
+        // A monitor's window of a multi-monitor full screen: drawn again at its scale.
+        if let (None, Some(i)) = (&self.fractional, self.extras.iter().position(|w| w.window.wl_surface() == surface)) {
+            let full = {
+                let d = self.shared.desktop();
+                Rect { x: 0, y: 0, width: d.width as i32, height: d.height as i32 }
+            };
+            let win = &mut self.extras[i];
+            win.scale = factor.max(1) as f64;
+            forget_floating_size(win);
+            win.damage = vec![win.view.unwrap_or(full)];
+            self.apply_size();
+            self.present_extra(i, qh);
+            return;
+        }
         let ours = self.win.as_ref().is_some_and(|w| w.window.wl_surface() == surface);
         if ours && self.fractional.is_none() {
             if let Some(win) = self.win.as_mut() {
@@ -1688,6 +1753,10 @@ impl KeyboardHandler for App {
             Err(_) => self.release_held_on_leave(),
         }
         self.locks_sent = None;
+        // A grab that took the keyboard and the pointer.
+        if self.pointer_serial.is_none() {
+            self.release_buttons();
+        }
         self.rail_focus(None);
         // Relative mode needs the keyboard too (Ctrl+Alt+M is how it ends).
         if self.rel.active() {
@@ -1708,7 +1777,8 @@ impl KeyboardHandler for App {
         self.key(ev.raw_code, None, false, false);
     }
 
-    /// Remember modifiers for shortcuts, and keep the server's Num/Caps Lock in step:
+    /// Remember modifiers for shortcuts, and keep the server's Num/Caps Lock in step
+    /// (Scroll Lock with them, as tracked from its key presses):
     /// sent with the focus-in after keyboard enter, and again whenever the local state
     /// changes while focused. A compositor may learn the real lock state only after
     /// focus comes back (WSLg: Windows handles the lock keys while another app has
@@ -1716,25 +1786,20 @@ impl KeyboardHandler for App {
     /// then carries a stale state.
     fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, m: Modifiers, _: u32) {
         self.mods = m;
-        let locks = (m.num_lock, m.caps_lock);
-        let events = lock_sync(std::mem::take(&mut self.sync_locks), locks, self.locks_sent, &self.pressed);
-        if !events.is_empty() {
-            self.locks_sent = Some(locks);
-        }
-        for ev in events {
-            self.send(ev);
-        }
+        let enter = std::mem::take(&mut self.sync_locks);
+        self.send_locks(enter);
     }
 }
 
-/// What to send for a modifiers event with lock state `locks` (num, caps): a focus-in
+/// What to send for a modifiers event with lock state `locks` (num, caps, scroll): a focus-in
 /// after keyboard enter, a synchronize when the locks differ from those `sent`, else
 /// nothing. Both carry a Synchronize, which sets every key up on the server
 /// (MS-RDPBCGR 2.2.8.1.1.3.1.1.5), so the modifiers still `pressed` follow as key-downs.
 /// Other held keys aren't: a key-down would type them again, and their later key-up
 /// does nothing there.
-fn lock_sync(enter: bool, locks: (bool, bool), sent: Option<(bool, bool)>, pressed: &HashSet<u32>) -> Vec<InputEvent> {
-    let toggle_states = (locks.0 as u16) << 1 | (locks.1 as u16) << 2;
+fn lock_sync(enter: bool, locks: (bool, bool, bool), sent: Option<(bool, bool, bool)>, pressed: &HashSet<u32>) -> Vec<InputEvent> {
+    // TS_SYNC_SCROLL_LOCK 1, TS_SYNC_NUM_LOCK 2, TS_SYNC_CAPS_LOCK 4.
+    let toggle_states = locks.2 as u16 | (locks.0 as u16) << 1 | (locks.1 as u16) << 2;
     let sync = if enter {
         InputEvent::FocusIn { toggle_states }
     } else if sent.is_some_and(|s| s != locks) {
@@ -1756,6 +1821,30 @@ impl App {
             self.send(InputEvent::Key { scancode: sc, down: false, repeat: false });
         }
         self.swallowed.clear();
+    }
+}
+
+/// Record in `held` a mouse button sent `down` (or up), and whether it went as a
+/// `relative` one.
+fn note_button(held: &mut Vec<(MouseButton, bool)>, button: MouseButton, down: bool, relative: bool) {
+    held.retain(|&(b, _)| b != button);
+    if down {
+        held.push((button, relative));
+    }
+}
+
+impl App {
+    /// Release on the server the mouse buttons still down there, where the pointer
+    /// last was.
+    pub(super) fn release_buttons(&mut self) {
+        let (x, y) = self.pointer_at;
+        for (button, relative) in std::mem::take(&mut self.buttons_down) {
+            if relative {
+                self.send(InputEvent::RelButton { button, down: false });
+            } else {
+                self.send(InputEvent::MouseButton { button, down: false, x, y });
+            }
+        }
     }
 }
 
@@ -1804,15 +1893,22 @@ impl PointerHandler for App {
                     self.apply_cursor(qh);
                     // Locked, the remote pointer belongs to the program, not to us.
                     if !self.rel.locked {
+                        self.pointer_at = (x, y);
                         self.send(InputEvent::MouseMove { x, y });
                     }
                 }
                 PointerEventKind::Leave { .. } => {
+                    // With a button still down, a compositor grab took the pointer (an
+                    // implicit grab would have kept it here): the release went elsewhere.
+                    self.release_buttons();
                     self.pointer_serial = None;
                     self.rel.focus = None;
                 }
                 PointerEventKind::Motion { .. } if self.rel.locked => {}
-                PointerEventKind::Motion { .. } => self.send(InputEvent::MouseMove { x, y }),
+                PointerEventKind::Motion { .. } => {
+                    self.pointer_at = (x, y);
+                    self.send(InputEvent::MouseMove { x, y });
+                }
                 PointerEventKind::Press { button, .. } | PointerEventKind::Release { button, .. } => {
                     if let PointerEventKind::Press { serial, .. } = e.kind {
                         self.last_serial = serial;
@@ -1826,6 +1922,7 @@ impl PointerHandler for App {
                         BTN_EXTRA => MouseButton::X2,
                         _ => continue,
                     };
+                    note_button(&mut self.buttons_down, button, down, self.rel.locked);
                     if self.rel.locked {
                         self.relative_button(button, down);
                     } else {
@@ -1835,6 +1932,7 @@ impl PointerHandler for App {
                         if self.rail.is_some() && crate::flags::debug("rail") {
                             rail_log!("button {button:?} {} at {x},{y}", if down { "down" } else { "up" });
                         }
+                        self.pointer_at = (x, y);
                         self.send(InputEvent::MouseButton { button, down, x, y });
                     }
                 }
@@ -2223,23 +2321,51 @@ mod tests {
     }
 
     #[test]
+    fn buttons_down_are_tracked() {
+        use freerdp::MouseButton::{Left, Right};
+        let mut held = Vec::new();
+        super::note_button(&mut held, Left, true, false);
+        super::note_button(&mut held, Right, true, true);
+        assert_eq!(held, [(Left, false), (Right, true)]);
+        super::note_button(&mut held, Left, false, false);
+        assert_eq!(held, [(Right, true)]);
+        // A repeated press is kept once; a release of a button not down changes nothing.
+        super::note_button(&mut held, Right, true, true);
+        super::note_button(&mut held, Left, false, false);
+        assert_eq!(held, [(Right, true)]);
+    }
+
+    #[test]
     fn keys_held_are_pressed_again_after_a_sync() {
         use freerdp::InputEvent::{FocusIn, Key, SyncLocks};
         use std::collections::HashSet;
         let down = |scancode| Key { scancode, down: true, repeat: false };
         // Ctrl kept at enter into another of our windows: down again after the focus-in.
         let ctrl: HashSet<u32> = [0x1d].into();
-        assert_eq!(super::lock_sync(true, (true, false), None, &ctrl), [FocusIn { toggle_states: 0x2 }, down(0x1d)]);
+        assert_eq!(super::lock_sync(true, (true, false, false), None, &ctrl), [FocusIn { toggle_states: 0x2 }, down(0x1d)]);
         // Focus from another app: nothing held, the focus-in alone.
-        assert_eq!(super::lock_sync(true, (false, true), Some((false, false)), &HashSet::new()), [FocusIn { toggle_states: 0x4 }]);
+        assert_eq!(super::lock_sync(true, (false, true, false), Some((false, false, false)), &HashSet::new()), [FocusIn { toggle_states: 0x4 }]);
         // Caps Lock pressed with Shift, Win and A held: Shift and Win again, not Caps Lock
         // (that would toggle it) nor A (that would type it again).
         let held: HashSet<u32> = [0x3a, 0x1e, 0x2a, 0x15b].into();
-        let ev = super::lock_sync(false, (false, true), Some((false, false)), &held);
+        let ev = super::lock_sync(false, (false, true, false), Some((false, false, false)), &held);
         assert_eq!(ev, [SyncLocks { toggle_states: 0x4 }, down(0x2a), down(0x15b)]);
         // Locks unchanged, or not focused yet: nothing.
-        assert!(super::lock_sync(false, (false, true), Some((false, true)), &held).is_empty());
-        assert!(super::lock_sync(false, (false, true), None, &held).is_empty());
+        assert!(super::lock_sync(false, (false, true, false), Some((false, true, false)), &held).is_empty());
+        assert!(super::lock_sync(false, (false, true, false), None, &held).is_empty());
+    }
+
+    /// Scroll Lock, once on, stays on through focus-ins and the other locks' changes.
+    #[test]
+    fn scroll_lock_is_kept() {
+        use freerdp::InputEvent::{FocusIn, SyncLocks};
+        use std::collections::HashSet;
+        let none = HashSet::new();
+        assert_eq!(super::lock_sync(true, (true, false, true), None, &none), [FocusIn { toggle_states: 0x3 }]);
+        // Turned on by its key while focused: the session loop is told.
+        assert_eq!(super::lock_sync(false, (true, false, true), Some((true, false, false)), &none), [SyncLocks { toggle_states: 0x3 }]);
+        // Caps Lock changes: Scroll Lock stays on.
+        assert_eq!(super::lock_sync(false, (true, true, true), Some((true, false, true)), &none), [SyncLocks { toggle_states: 0x7 }]);
     }
 
     #[test]

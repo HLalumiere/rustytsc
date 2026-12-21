@@ -64,6 +64,15 @@ pub struct Hosted {
     /// Since when the pictures sent haven't been drawn ([`ToSession::Drawn`]): the app
     /// isn't showing the tab. None once it draws one.
     undrawn_since: Option<Instant>,
+    /// The app's lock keys (RDP toggle flags) while its view has the keyboard.
+    locks: Option<u16>,
+    /// The lock keys last set on the server from the app's, and whether a focus-in
+    /// waits to go (it goes once there is a session to take it).
+    locks_sent: Option<u16>,
+    focus_in: bool,
+    /// The app has reported Scroll Lock on: its keymap has a Scroll Lock LED, so its
+    /// Scroll Lock is right and our count follows it (see [`tab_locks`]).
+    scroll_led: bool,
 }
 
 /// A picture being read back for the app: into buffer `buffer` of pool `pool`, the
@@ -283,7 +292,7 @@ impl App {
                 Ok(if app.host_readable() { PostAction::Continue } else { PostAction::Remove })
             })
             .map_err(|e| format!("event loop: {e}"))?;
-        self.hosted = Some(Hosted { chan, size: None, scale: 1.0, pool: 0, bufs: Vec::new(), unsent: Vec::new(), at: (0, 0), held_mods: 0, held_keys: Vec::new(), scaling: Scaling::Resize, cursor: None, detached: own_window, returns: own_window && fullscreen, bye: false, reading: Default::default(), polling: false, perf: HostPerf::default(), undrawn_since: None });
+        self.hosted = Some(Hosted { chan, size: None, scale: 1.0, pool: 0, bufs: Vec::new(), unsent: Vec::new(), at: (0, 0), held_mods: 0, held_keys: Vec::new(), scaling: Scaling::Resize, cursor: None, detached: own_window, returns: own_window && fullscreen, bye: false, reading: Default::default(), polling: false, perf: HostPerf::default(), undrawn_since: None, locks: None, locks_sent: None, focus_in: false, scroll_led: false });
         if own_window {
             eprintln!("host: this connection shows in windows of its own");
             return Ok(());
@@ -401,6 +410,8 @@ impl App {
                 }
             }
         }
+        // A focus-in that came before there was a session goes now.
+        self.host_sync_locks();
         open || self.host_gone()
     }
 
@@ -452,6 +463,17 @@ impl App {
             self.toggle_overlay();
         }
         self.update_bar();
+        // Our window's keyboard set the modifiers until now; from here the app's keys do,
+        // starting with none held (Ctrl and Alt of Ctrl+Alt+Enter may have been let go
+        // where neither saw it).
+        self.host_modifiers(None);
+        if let Some(h) = self.hosted.as_mut() {
+            h.held_keys.clear();
+            // The lock keys too start over: our window set them; the view's next focus-in does.
+            h.locks = None;
+            h.locks_sent = None;
+            h.focus_in = false;
+        }
         self.shortcuts.release();
         if self.rel.active() {
             self.release_pointer();
@@ -462,6 +484,8 @@ impl App {
         self.test_panel_detached();
         self.drop_notice();
         self.extras.clear();
+        // The surface under the pointer goes: no leave or release will come from it.
+        self.release_buttons();
         self.win = None;
         self.pointer_serial = None;
         if stats {
@@ -485,10 +509,13 @@ impl App {
         h.bufs.clear();
         h.unsent.clear();
         // Full screen comes back to the tab when it ends: the tab's drawing stays for it.
+        // Otherwise the reads in flight go with it, and so do their Readings (their
+        // buffers went above): the two lists start again empty together.
         if !fullscreen {
             if let Some(g) = self.gpu.as_mut() {
                 g.drop_host();
             }
+            h.reading.clear();
         }
         if let Err(e) = h.chan.send(&ToApp::Detached) {
             eprintln!("host: {e}");
@@ -497,8 +524,12 @@ impl App {
         // The monitors' own sizes again (one followed the app's view).
         self.relayout();
         self.start_fullscreen = fullscreen;
-        let qh = self.qh();
-        self.create_window(&qh);
+        // Not connected yet (the app's view can't draw and sent us off at once): the
+        // window comes when it connects, as without a tab.
+        if self.shared.desktop().width > 0 {
+            let qh = self.qh();
+            self.create_window(&qh);
+        }
         if stats {
             self.toggle_overlay();
         }
@@ -541,9 +572,29 @@ impl App {
                 self.host_modifiers(None);
                 if let Some(h) = self.hosted.as_mut() {
                     h.held_keys.clear();
+                    h.locks = None;
+                    h.locks_sent = None;
+                    h.focus_in = false;
                 }
             }
-            ToSession::Focus { focused: true, .. } => {}
+            ToSession::Focus { focused: true, locks, .. } => {
+                // Our shortcuts read the modifiers the app's keys left held (our own
+                // window's keyboard may have set others meanwhile).
+                self.host_apply_modifiers();
+                // The server's lock keys follow the app's, also on later reconnects;
+                // Scroll Lock is our count, shared with our own window (tab_locks).
+                if let Some(h) = self.hosted.as_mut() {
+                    h.locks = Some(tab_locks(locks, &mut h.scroll_led, &mut self.scroll_lock));
+                    h.focus_in = true;
+                }
+                self.host_sync_locks();
+            }
+            ToSession::Locks(locks) => {
+                if let Some(h) = self.hosted.as_mut() {
+                    h.locks = Some(tab_locks(locks, &mut h.scroll_led, &mut self.scroll_lock));
+                }
+                self.host_sync_locks();
+            }
             ToSession::Key { code, pressed } => {
                 self.host_modifiers(Some((code, pressed)));
                 // A repeat is passed as one, so shortcuts held down act once.
@@ -707,11 +758,47 @@ impl App {
                 }
             }
         }
+        self.host_apply_modifiers();
+    }
+
+    /// Our shortcuts' modifiers from those held in the app.
+    fn host_apply_modifiers(&mut self) {
+        let Some(h) = self.hosted.as_ref() else { return };
         let (ctrl, alt, shift, logo) = modifiers(h.held_mods);
         self.mods.ctrl = ctrl;
         self.mods.alt = alt;
         self.mods.shift = shift;
         self.mods.logo = logo;
+    }
+
+    /// Set the server's lock keys to the app's, if they changed (a focus-in after the
+    /// view got the keyboard). Waits while there is no session yet.
+    fn host_sync_locks(&mut self) {
+        if self.session.is_none() {
+            return;
+        }
+        let Some(h) = self.hosted.as_mut().filter(|h| !h.detached) else { return };
+        let Some(locks) = h.locks else { return };
+        let events = host_lock_events(std::mem::take(&mut h.focus_in), locks, h.locks_sent, &self.pressed);
+        if !events.is_empty() {
+            h.locks_sent = Some(locks);
+        }
+        for ev in events {
+            self.send(ev);
+        }
+    }
+
+    /// A Scroll Lock press from the app's view went to the server, toggling its Scroll
+    /// Lock: count it as our own window does, unless the app's keymap reports Scroll
+    /// Lock (then its Locks message follows with the new state). The session loop is
+    /// told too, so it keeps the state when the server asks for it again.
+    pub(super) fn host_scroll_lock_pressed(&mut self) {
+        let Some(h) = self.hosted.as_mut().filter(|h| !h.detached && !h.scroll_led) else { return };
+        self.scroll_lock = !self.scroll_lock;
+        if let Some(locks) = h.locks.as_mut() {
+            *locks = *locks & !1 | u16::from(self.scroll_lock);
+        }
+        self.host_sync_locks();
     }
 
     /// How the desktop fits the app's view, when the app shows us or may again.
@@ -840,16 +927,27 @@ impl App {
         h.bufs[i].busy = true;
         if let Some(g) = gpu.as_mut() {
             drop(desk);
-            match g.start_read(src, size, place, &rects) {
-                Ok(_) => {
-                    h.reading.push_back(Reading { pool: h.pool, buffer: i, rects, damage, started, spent_ns: started.elapsed().as_nanos() as u64 });
-                    self.host_poll_soon();
-                }
-                Err(e) => {
-                    eprintln!("host: drawing the tab: {e}");
-                    h.bufs[i].busy = false;
-                    h.bufs[i].stale = rects;
-                    h.unsent = damage;
+            // A Reading only for a read that started, so that each GPU read stays paired
+            // with its own buffer and damage (host_finish_one takes the oldest of each).
+            let started_read = g.start_read(src, size, place, &rects);
+            if let Ok(true) = started_read {
+                h.reading.push_back(Reading { pool: h.pool, buffer: i, rects, damage, started, spent_ns: started.elapsed().as_nanos() as u64 });
+                self.host_poll_soon();
+                return;
+            }
+            // Nothing in flight (no desktop texture yet, or a failure): the buffer and
+            // what it lacks stay as they were, for the next present.
+            h.bufs[i].busy = false;
+            h.bufs[i].stale = rects;
+            h.unsent = damage;
+            if let Err(e) = started_read {
+                // A failure would come back with every change (a tab larger than the
+                // GPU's textures, no memory for its buffers): the CPU copy draws the
+                // tab from now on, as shm does for a window (once the graphics
+                // pipeline has the desktop, the session ends instead).
+                self.lose_gpu(&format!("host: drawing the tab: {e}"));
+                if self.gpu.is_none() {
+                    self.host_present();
                 }
             }
             return;
@@ -891,6 +989,26 @@ impl App {
     /// start.
     fn host_finish_read(&mut self, wait: bool) -> bool {
         while self.gpu.as_ref().is_some_and(|g| g.reading()) && self.host_finish_one(wait) {}
+        // Readings left with no read in flight (the GPU was lost, and its reads with it):
+        // their buffers are free again and lack what those reads were to bring.
+        if self.gpu.as_ref().is_none_or(|g| !g.reading()) {
+            if let Some(h) = self.hosted.as_mut() {
+                for r in std::mem::take(&mut h.reading) {
+                    if r.pool != h.pool {
+                        continue;
+                    }
+                    if let Some(b) = h.bufs.get_mut(r.buffer) {
+                        b.busy = false;
+                        for x in r.rects {
+                            add_damage(&mut b.stale, x);
+                        }
+                    }
+                    for x in r.damage {
+                        add_damage(&mut h.unsent, x);
+                    }
+                }
+            }
+        }
         self.gpu.as_ref().is_none_or(|g| g.can_start_read())
     }
 
@@ -900,6 +1018,8 @@ impl App {
     fn host_finish_one(&mut self, wait: bool) -> bool {
         let Self { hosted, gpu, .. } = self;
         let Some(g) = gpu.as_mut().filter(|g| g.reading()) else { return true };
+        // Each GPU read has its Reading, in the same order.
+        debug_assert_eq!(hosted.as_ref().map_or(0, |h| h.reading.len()), g.reads(), "the tab's Readings and the GPU's reads out of step");
         let started = Instant::now();
         let target = hosted.as_mut().and_then(|h| {
             let r = h.reading.front()?;
@@ -914,18 +1034,16 @@ impl App {
         if matches!(done, Ok(false)) {
             return false;
         }
+        if let Err(e) = done {
+            // The GPU failed (lost context, no memory): the CPU copy draws the tab from
+            // now on. The read is gone (finish_read drops it on an error); its Reading
+            // and the others are given back by host_finish_read once no read is left.
+            self.lose_gpu(&format!("host: reading the tab's picture: {e}"));
+            return true;
+        }
         let Some(h) = hosted.as_mut() else { return true };
         let Some(r) = h.reading.pop_front() else { return true };
         if h.detached || r.pool != h.pool {
-            return true;
-        }
-        if let Err(e) = done {
-            eprintln!("host: reading the tab's picture: {e}");
-            if let Some(b) = h.bufs.get_mut(r.buffer) {
-                b.busy = false;
-                b.stale.extend(r.rects);
-            }
-            h.unsent.extend(r.damage);
             return true;
         }
         let spent = r.spent_ns + started.elapsed().as_nanos() as u64;
@@ -1098,6 +1216,39 @@ mod tests {
     }
 }
 
+/// What sets the server's lock keys to the app's `locks` (RDP toggle flags): a focus-in
+/// when the view just got the keyboard, a synchronize when they differ from those
+/// `sent`, else nothing. Both carry a Synchronize, which sets every key up on the server,
+/// so the modifiers still `pressed` (scancodes) follow as key-downs, as in our window.
+fn host_lock_events(focus_in: bool, locks: u16, sent: Option<u16>, pressed: &std::collections::HashSet<u32>) -> Vec<InputEvent> {
+    let sync = if focus_in {
+        InputEvent::FocusIn { toggle_states: locks }
+    } else if sent != Some(locks) {
+        InputEvent::SyncLocks { toggle_states: locks }
+    } else {
+        return Vec::new();
+    };
+    let mut held: Vec<u32> = pressed.iter().copied().filter(|&sc| crate::keymap::is_modifier(sc)).collect();
+    held.sort_unstable();
+    let mut events = vec![sync];
+    events.extend(held.into_iter().map(|scancode| InputEvent::Key { scancode, down: true, repeat: false }));
+    events
+}
+
+/// The server's lock keys (RDP toggle flags) for the app's `locks`: Num and Caps Lock as
+/// the app has them, Scroll Lock as our count `scroll` has it. The app reads Scroll Lock
+/// from its keymap's LED, which many keymaps don't have (it then stays off whatever the
+/// key did), so the count is what holds, as in our own window. Once the app reports it
+/// on, its keymap has the LED (`led`): from then on the app's Scroll Lock is right, and
+/// the count takes it.
+fn tab_locks(locks: hostproto::Locks, led: &mut bool, scroll: &mut bool) -> u16 {
+    *led |= locks.scroll;
+    if *led {
+        *scroll = locks.scroll;
+    }
+    u16::from(hostproto::Locks { scroll: *scroll, ..locks }.toggle_flags())
+}
+
 /// Whether the app's key event is an auto-repeat (a press of a key already held),
 /// keeping `held` up to date.
 fn is_repeat(held: &mut Vec<u32>, code: u32, pressed: bool) -> bool {
@@ -1119,7 +1270,7 @@ fn debug_line(m: &ToSession) -> Option<String> {
     match m {
         ToSession::Pointer { .. } | ToSession::Release { .. } | ToSession::ClipData { .. } => None,
         ToSession::Key { pressed, .. } => Some(format!("Key {{ pressed: {pressed} }}")),
-        ToSession::Focus { focused, keys } => Some(format!("Focus {{ focused: {focused}, keys held: {} }}", keys.len())),
+        ToSession::Focus { focused, keys, locks } => Some(format!("Focus {{ focused: {focused}, keys held: {}, locks: {locks:?} }}", keys.len())),
         m => Some(format!("{m:?}")),
     }
 }
@@ -1142,8 +1293,51 @@ mod debug_tests {
     #[test]
     fn the_host_debug_log_shows_no_key_codes() {
         assert_eq!(debug_line(&ToSession::Key { code: 30, pressed: true }).unwrap(), "Key { pressed: true }");
-        let focus = debug_line(&ToSession::Focus { focused: true, keys: vec![29, 56] }).unwrap();
+        let focus = debug_line(&ToSession::Focus { focused: true, keys: vec![29, 56], locks: Default::default() }).unwrap();
         assert!(!focus.contains("29") && !focus.contains("56"), "{focus}");
         assert_eq!(debug_line(&ToSession::Attach).unwrap(), "Attach");
+    }
+
+    #[test]
+    fn the_servers_lock_keys_follow_the_apps() {
+        use std::collections::HashSet;
+        let none = HashSet::new();
+        let num = u16::from(hostproto::Locks { num: true, ..Default::default() }.toggle_flags());
+        assert_eq!(num, 0x2);
+        // The view gets the keyboard: a focus-in with the app's locks, whatever was sent.
+        assert_eq!(host_lock_events(true, num, None, &none), [InputEvent::FocusIn { toggle_states: num }]);
+        assert_eq!(host_lock_events(true, num, Some(num), &none), [InputEvent::FocusIn { toggle_states: num }]);
+        // A change while it has it: a synchronize, held modifiers pressed again after.
+        let ctrl: HashSet<u32> = [0x1d, 0x1e].into();
+        assert_eq!(host_lock_events(false, 0x6, Some(num), &ctrl), [InputEvent::SyncLocks { toggle_states: 0x6 }, InputEvent::Key { scancode: 0x1d, down: true, repeat: false }]);
+        // No change: nothing.
+        assert!(host_lock_events(false, num, Some(num), &ctrl).is_empty());
+    }
+
+    /// Scroll Lock in a tab is our count while the app's keymap has no Scroll Lock LED
+    /// (its Scroll Lock always off): a focus-in or a Num Lock change keeps it on.
+    #[test]
+    fn the_tabs_scroll_lock_is_counted() {
+        use hostproto::Locks;
+        let (mut led, mut scroll) = (false, false);
+        assert_eq!(tab_locks(Locks { num: true, ..Default::default() }, &mut led, &mut scroll), 0x2);
+        // A press counted (host_scroll_lock_pressed), then the app's next focus-in and
+        // Num Lock change, both with its Scroll Lock off.
+        scroll = true;
+        assert_eq!(tab_locks(Locks { num: true, ..Default::default() }, &mut led, &mut scroll), 0x3);
+        assert_eq!(tab_locks(Locks::default(), &mut led, &mut scroll), 0x1);
+        assert!(scroll && !led, "the count holds, for our own window too");
+    }
+
+    /// Once the app reports Scroll Lock on, its keymap has the LED: its Scroll Lock is
+    /// taken from then on, off included, and the count follows it.
+    #[test]
+    fn the_apps_scroll_lock_holds_once_it_reports_one() {
+        use hostproto::Locks;
+        let (mut led, mut scroll) = (false, false);
+        assert_eq!(tab_locks(Locks { scroll: true, ..Default::default() }, &mut led, &mut scroll), 0x1);
+        assert!(led && scroll);
+        assert_eq!(tab_locks(Locks { caps: true, ..Default::default() }, &mut led, &mut scroll), 0x4);
+        assert!(!scroll, "our window starts from the app's Scroll Lock");
     }
 }

@@ -7,7 +7,8 @@
 //!   may take a while to write, and images convert there).
 //! * Remote copy: we become the selection owner, offering the MIME types of what the
 //!   server has. A local paste fetches that kind from the server once and serves it from
-//!   a cache until the remote clipboard changes again; one request is in flight at a
+//!   a cache until the remote clipboard changes again (a fetch that failed is asked
+//!   again after [`FAILED_FOR`]); one request is in flight at a
 //!   time (responses don't name their format), others wait their turn. A request the
 //!   server doesn't answer in time fails its pastes; until its data comes (and is
 //!   cached), nothing else is asked and pastes of what isn't cached fail at once. The
@@ -91,9 +92,11 @@ pub struct Clip {
     ready: bool,
     /// What the remote clipboard offers, one format per kind.
     remote: Vec<Remote>,
-    /// Remote data already fetched (and converted) for the current remote clipboard;
-    /// `None` if the server failed it or it didn't convert.
-    cache: HashMap<Kind, Option<Arc<Vec<u8>>>>,
+    /// Remote data already fetched (and converted) for the current remote clipboard.
+    cache: HashMap<Kind, Arc<Vec<u8>>>,
+    /// Kinds whose fetch failed (the server refused it, it didn't convert, a file copy
+    /// failed), and when: pastes of them fail at once for [`FAILED_FOR`], then ask again.
+    failed: HashMap<Kind, Instant>,
     /// The kind of the data request in flight to the server, until its data is cached.
     fetching: Option<Kind>,
     /// When the server was sent the data request it hasn't answered yet.
@@ -163,6 +166,35 @@ impl Clip {
         self.gave_up = self.awaiting.is_some();
     }
 
+    /// What a paste of `kind` gets without asking the server: `Some(Some(data))` from the
+    /// cache, `Some(None)` if its fetch failed less than [`FAILED_FOR`] ago (file managers
+    /// read the clipboard again and again, and a copy that fails late mustn't start over
+    /// on each), `None` if it is to be fetched.
+    fn cached(&mut self, kind: Kind, now: Instant) -> Option<Option<Arc<Vec<u8>>>> {
+        if let Some(d) = self.cache.get(&kind) {
+            return Some(Some(d.clone()));
+        }
+        let failed = *self.failed.get(&kind)?;
+        if now.saturating_duration_since(failed) < FAILED_FOR {
+            return Some(None);
+        }
+        self.failed.remove(&kind);
+        None
+    }
+
+    /// Keep what a fetch of `kind` gave: its data, or that it failed (`None`) at `now`.
+    fn store(&mut self, kind: Kind, data: Option<Arc<Vec<u8>>>, now: Instant) {
+        match data {
+            Some(d) => {
+                self.failed.remove(&kind);
+                self.cache.insert(kind, d);
+            }
+            None => {
+                self.failed.insert(kind, now);
+            }
+        }
+    }
+
     /// Whether the server owes a reply no paste waits for (see [`Clip::gave_up`]). Past
     /// [`OWED_LIMIT`] the reply is taken to be lost and forgotten.
     fn owes_reply(&mut self, now: Instant) -> bool {
@@ -199,7 +231,7 @@ impl App {
                 self.offer_local();
             }
             ClipEvent::Formats(f) => self.on_remote_formats(&f),
-            ClipEvent::Data { format, data } => self.on_remote_data(format, data),
+            ClipEvent::Data { format, data, list } => self.on_remote_data(format, data, list),
             ClipEvent::Converted { kind, request, data } => self.serve_remote(kind, request, data),
             ClipEvent::Request(format) => self.on_data_request(format),
             ClipEvent::LocalData { channel, data } => {
@@ -300,6 +332,7 @@ impl App {
     fn forget_remote(&mut self) {
         self.clip.drop_request();
         self.clip.cache.clear();
+        self.clip.failed.clear();
         self.end_fetch_timer();
         self.fail_all_waiting();
     }
@@ -317,9 +350,11 @@ impl App {
         }
     }
 
-    /// The server's data for the request in flight. Text and HTML convert here; images
-    /// (a bitmap to PNG can take a moment) on a helper thread.
-    fn on_remote_data(&mut self, format: u32, data: Option<Vec<u8>>) {
+    /// The server's data for the request in flight. Small text and HTML convert here;
+    /// images (a bitmap to PNG can take a moment), file lists and large text on a helper
+    /// thread ([`Remote::converts_on_helper`]). `list` names the server's format list the
+    /// data is of (a file list's files are asked for by their place in it).
+    fn on_remote_data(&mut self, format: u32, data: Option<Vec<u8>>, list: u64) {
         // Late or not, this is the answer to the request in flight: it is cached.
         let Some(kind) = self.clip.reply() else { return };
         self.end_fetch_timer();
@@ -329,8 +364,8 @@ impl App {
             return;
         };
         let files = self.session.as_ref().map(|s| s.clipboard_files());
-        match (remote, data, &self.tx) {
-            (Remote::Dib(_) | Remote::Files(_), Some(d), Some(tx)) => {
+        match (data, &self.tx) {
+            (Some(d), Some(tx)) if remote.converts_on_helper(d.len()) => {
                 let tx = tx.clone();
                 std::thread::spawn(move || {
                     // An answer always goes back, None if the conversion panicked: the
@@ -338,9 +373,9 @@ impl App {
                     let data = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match remote {
                         Remote::Files(_) => files.and_then(|f| {
                             let mut notice = crate::notify::Paste::default();
-                            f.uris_from_server(&d, &mut |c| notice.update(c))
+                            f.uris_from_server(&d, list, &mut |c| notice.update(c))
                         }),
-                        _ => remote.to_local(&d),
+                        _ => remote.to_local(d),
                     }))
                     .unwrap_or_else(|_| {
                         eprintln!("clipboard: converting the remote data failed");
@@ -349,7 +384,7 @@ impl App {
                     let _ = tx.send(Event::Clip(ClipEvent::Converted { kind, request, data }));
                 });
             }
-            (_, data, _) => self.serve_remote(kind, request, data.and_then(|d| remote.to_local(&d))),
+            (data, _) => self.serve_remote(kind, request, data.and_then(|d| remote.to_local(d))),
         }
     }
 
@@ -371,7 +406,7 @@ impl App {
                 self.answer_shared(target, &mime, data.clone());
             }
         }
-        self.clip.cache.insert(kind, data);
+        self.clip.store(kind, data, Instant::now());
         self.fetch_next();
     }
 
@@ -485,8 +520,8 @@ impl App {
             return self.answer(target, mime, Some(&[]));
         }
         let Some(kind) = Kind::of_mime(mime) else { return self.answer(target, mime, None) };
-        if let Some(cached) = self.clip.cache.get(&kind) {
-            return self.answer_shared(target, mime, cached.clone());
+        if let Some(cached) = self.clip.cached(kind, Instant::now()) {
+            return self.answer_shared(target, mime, cached);
         }
         if self.clip.owes_reply(Instant::now()) {
             debug(|| "the server still owes its last clipboard data".to_string());
@@ -636,6 +671,8 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a reply the server owes keeps other requests from going out, from when its
 /// request was sent; then it is taken to be lost.
 const OWED_LIMIT: Duration = Duration::from_secs(300);
+/// How long a failed fetch fails the pastes of its kind at once before it is asked again.
+const FAILED_FOR: Duration = Duration::from_secs(5);
 /// How long a pasting app gets to take the remote data.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Most paste writes in flight; further pastes get nothing until one finishes.
@@ -728,6 +765,27 @@ mod tests {
         assert!(!c.owes_reply(t0 + FETCH_TIMEOUT));
         c.sent(Kind::Text, t0);
         assert_eq!(c.reply(), Some(Kind::Text));
+    }
+
+    /// Review 2026-12-20 #63: a failed fetch fails the pastes of its kind only briefly,
+    /// then it is asked again; data stays until the remote clipboard changes.
+    #[test]
+    fn failures_are_kept_briefly_and_data_until_a_change() {
+        let t0 = Instant::now();
+        let mut c = Clip::default();
+        assert_eq!(c.cached(Kind::Files, t0), None);
+        c.store(Kind::Files, None, t0);
+        assert_eq!(c.cached(Kind::Files, t0 + FAILED_FOR - Duration::from_millis(1)), Some(None));
+        assert_eq!(c.cached(Kind::Text, t0), None, "only that kind failed");
+        assert_eq!(c.cached(Kind::Files, t0 + FAILED_FOR), None, "asked again");
+        assert_eq!(c.cached(Kind::Files, t0), None, "and forgotten until it fails again");
+        let data = Arc::new(b"file:///x\r\n".to_vec());
+        c.store(Kind::Files, Some(data.clone()), t0);
+        assert_eq!(c.cached(Kind::Files, t0 + OWED_LIMIT), Some(Some(data)));
+        // A success after a failure replaces it.
+        c.store(Kind::Text, None, t0);
+        c.store(Kind::Text, Some(Arc::new(b"x".to_vec())), t0);
+        assert!(matches!(c.cached(Kind::Text, t0), Some(Some(_))));
     }
 
     #[test]

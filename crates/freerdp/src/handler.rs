@@ -223,7 +223,9 @@ pub enum ClipboardEvent<'a> {
     /// Something was copied on the remote side; these formats are available.
     RemoteFormats(&'a [ClipFormat]),
     /// The answer to `SessionHandle::clipboard_request`; `None` if the server failed it.
-    RemoteData { format: u32, data: Option<&'a [u8]> },
+    /// `list` names the server's format list it belongs to: a file list is passed to
+    /// [`ClipFiles::uris_from_server`](crate::ClipFiles::uris_from_server) with it.
+    RemoteData { format: u32, data: Option<&'a [u8]>, list: u64 },
     /// The remote side pastes our clipboard: answer with `SessionHandle::clipboard_respond`.
     DataRequest { format: u32 },
 }
@@ -243,6 +245,14 @@ pub trait Handler: Send + 'static {
     fn authenticate(&mut self, req: &AuthRequest) -> Option<Credentials> {
         let _ = req;
         None
+    }
+
+    /// Asked after [`authenticate`](Self::authenticate) returned `None`: whether that was
+    /// giving up after too many rejected sign-ins, which ends the session as a failure
+    /// ([`Error::TooManyAttempts`](crate::Error::TooManyAttempts)), rather than the user
+    /// cancelling, a local end.
+    fn gave_up(&self) -> bool {
+        false
     }
 
     /// Decide whether to trust a server (or gateway) certificate.

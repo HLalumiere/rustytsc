@@ -29,6 +29,17 @@ const MAX_SIDE: u32 = 8192;
 const MAX_PIXELS: u64 = 3 * 8192 * 8192;
 /// Largest total of cached pixels (each slot is a GPU texture): 256 MB.
 const MAX_CACHE_PIXELS: u64 = 64 * 1024 * 1024;
+/// Most pixels one fill, copy, cache blit or H.264 update may cover, in surfaces of its
+/// size: rdpgfx takes up to 65535 rectangles or points a PDU, each up to the whole
+/// surface, which would keep the channel's thread (and the GPU) busy for many minutes.
+/// Real updates cover a surface at most once or twice.
+const MAX_COVER: u64 = 16;
+/// Largest total of pixels in surfaces with an H.264 decoder: one 8K desktop, or eight
+/// 4K monitors. Each decoder keeps up to 17 pictures of its surface's size (16 references
+/// and the one being decoded, 1.5 bytes a pixel) plus our 4:4:4 planes (3 bytes a pixel),
+/// so this bounds what a server's streams can make us hold to about 2 GB, where the
+/// surface budget alone would allow several times that.
+const MAX_H264_PIXELS: u64 = 8192 * 8192;
 
 /// Most bytes batched before they go out, even mid-frame (as [`GfxOp::bytes`] counts
 /// them: pixels, fill rectangles and copy points, plus the ops themselves). A frame's ops
@@ -137,12 +148,82 @@ pub(crate) struct Pipeline {
     pixels: u64,
     /// Pixels in all cache slots (for [`MAX_CACHE_PIXELS`]).
     cache_pixels: u64,
+    /// Pixels in all surfaces with an H.264 decoder (for [`MAX_H264_PIXELS`]).
+    h264_pixels: u64,
+    /// A decoder was refused for [`MAX_H264_PIXELS`] (said once).
+    h264_refused: bool,
     /// A frame just ended: hand its ops on with this id, even if there are none.
     ended: Option<u32>,
     /// When the frame being batched began to arrive.
     started: Option<std::time::Instant>,
     /// The size of the graphics channel's planar decoder (see [`crate::planar`]).
     planar: crate::planar::Fit,
+    /// A copy's source, for a copy to several points of its own surface (kept up to
+    /// [`SCRATCH_KEPT`] bytes between copies).
+    scratch: Vec<u8>,
+}
+
+/// Most bytes [`Pipeline::scratch`] keeps after a copy.
+const SCRATCH_KEPT: usize = 16 << 20;
+
+impl Pipeline {
+    /// The ops to hand on now, if any. A frame that ended goes out (to be acknowledged
+    /// once shown), and updates outside a frame go out at once (as GDI's inter-frame
+    /// update). A batch past MAX_BATCH_BYTES goes out mid-frame (unacknowledged; the
+    /// frame's end will be).
+    fn batch(&mut self) -> Option<GfxFrame> {
+        if !((!self.in_frame && (!self.ops.is_empty() || self.ended.is_some())) || self.bytes > MAX_BATCH_BYTES) {
+            return None;
+        }
+        let ops = std::mem::take(&mut self.ops);
+        self.bytes = 0;
+        let (frame_id, started) = if self.in_frame { (None, None) } else { (self.ended.take(), self.started.take()) };
+        Some(GfxFrame { ops, frame_id, started })
+    }
+
+    /// The channel is closing: a frame it started will never end. Its ops go out as
+    /// updates outside a frame, and so do the deletes and evictions of the close, which
+    /// would otherwise be held for an EndFrame and dropped when the channel disconnects:
+    /// the compositor would keep those surfaces and cache slots, uncounted.
+    fn close_frame(&mut self) {
+        self.in_frame = false;
+        self.started = None;
+    }
+
+    /// Surface `s` is going: give back what it counted against the budgets.
+    fn release(&mut self, s: &Surface) {
+        let px = u64::from(s.width) * u64::from(s.height);
+        self.pixels -= px;
+        if s.h264.is_some() {
+            self.h264_pixels -= px;
+        }
+    }
+
+    /// Give surface `s` an H.264 decoder if it has none, within [`MAX_H264_PIXELS`]. False
+    /// if it has none after all.
+    fn decoder(&mut self, s: &mut Surface) -> bool {
+        if s.h264.is_some() {
+            return true;
+        }
+        let px = u64::from(s.width) * u64::from(s.height);
+        if self.h264_pixels + px > MAX_H264_PIXELS {
+            if !std::mem::replace(&mut self.h264_refused, true) {
+                eprintln!("H.264: surface {} ({}×{}) gets no decoder: the surfaces decoding H.264 would hold more than {MAX_H264_PIXELS} pixels", s.id, s.width, s.height);
+            }
+            return false;
+        }
+        match media::H264Decoder::new(s.width, s.height) {
+            Ok(d) => {
+                s.h264 = Some(d);
+                self.h264_pixels += px;
+                true
+            }
+            Err(e) => {
+                eprintln!("H.264: {e}");
+                false
+            }
+        }
+    }
 }
 
 /// What acknowledging frames needs, behind its own lock: the pipeline's is held while
@@ -267,15 +348,10 @@ unsafe fn with_pipeline(gfx: *mut sys::RdpgfxClientContext, f: impl FnOnce(&mut 
         let before = p.ops.len();
         let rc = f(&mut p);
         p.bytes += p.ops.get(before..).map_or(0, |new| new.iter().map(GfxOp::bytes).sum());
-        // A frame that ended goes out (to be acknowledged once shown), and updates
-        // outside a frame go out at once (as GDI's inter-frame update). A batch past
-        // MAX_BATCH_BYTES goes out mid-frame (unacknowledged; the frame's end will be).
-        if (!p.in_frame && (!p.ops.is_empty() || p.ended.is_some())) || p.bytes > MAX_BATCH_BYTES {
-            let ops = std::mem::take(&mut p.ops);
-            p.bytes = 0;
-            let (frame_id, started) = if p.in_frame { (None, None) } else { (p.ended.take(), p.started.take()) };
-            drop(p);
-            state(ctx).handler().gfx_frame(GfxFrame { ops, frame_id, started });
+        let batch = p.batch();
+        drop(p);
+        if let Some(frame) = batch {
+            state(ctx).handler().gfx_frame(frame);
         }
         rc
     })
@@ -320,15 +396,59 @@ impl Surface {
 
     /// The staging buffer's pixels of `r` (inside the surface), row after row.
     fn read_staging(&mut self, r: Rect) -> Vec<u8> {
+        let mut bgra = Vec::new();
+        self.read_staging_into(r, &mut bgra);
+        bgra
+    }
+
+    /// [`Surface::read_staging`] into `bgra` (emptied first), to reuse its memory.
+    fn read_staging_into(&mut self, r: Rect, bgra: &mut Vec<u8>) {
         let stride = self.stride as usize;
         let row = r.width.max(0) as usize * 4;
         let s = self.staging();
-        let mut bgra = Vec::with_capacity(row * r.height.max(0) as usize);
+        bgra.clear();
+        bgra.reserve(row * r.height.max(0) as usize);
         for y in r.y as usize..(r.y + r.height.max(0)) as usize {
             let at = y * stride + r.x as usize * 4;
             bgra.extend_from_slice(&s[at..at + row]);
         }
-        bgra
+    }
+
+    /// Copy `r` to `(x, y)` within the staging buffer (both inside the surface), rows
+    /// moved in place in the order that reads each source row before it is overwritten:
+    /// a scroll needs no copy of the rectangle on the side.
+    fn move_staging(&mut self, r: Rect, x: i32, y: i32) {
+        let stride = self.stride as usize;
+        let (row, rows) = (r.width.max(0) as usize * 4, r.height.max(0) as usize);
+        if row == 0 {
+            return;
+        }
+        let s = self.staging();
+        let mut step = |i: usize| {
+            let from = (r.y as usize + i) * stride + r.x as usize * 4;
+            s.copy_within(from..from + row, (y as usize + i) * stride + x as usize * 4);
+        };
+        if y > r.y {
+            (0..rows).rev().for_each(&mut step);
+        } else {
+            (0..rows).for_each(&mut step);
+        }
+    }
+
+    /// Copy `r` of this surface's staging buffer to `(x, y)` of `dst`'s (another
+    /// surface; both inside their surface), row by row.
+    fn copy_staging_to(&mut self, r: Rect, dst: &mut Surface, x: i32, y: i32) {
+        let (stride, to_stride) = (self.stride as usize, dst.stride as usize);
+        let row = r.width.max(0) as usize * 4;
+        if row == 0 {
+            return;
+        }
+        let (s, d) = (self.staging(), dst.staging());
+        for i in 0..r.height.max(0) as usize {
+            let from = (r.y as usize + i) * stride + r.x as usize * 4;
+            let to = (y as usize + i) * to_stride + x as usize * 4;
+            d[to..to + row].copy_from_slice(&s[from..from + row]);
+        }
     }
 
     // Fills and copies run on the GPU, and in the staging buffer too: a codec that
@@ -495,12 +615,13 @@ unsafe fn wrap_close(gfx: *mut sys::RdpgfxClientContext) {
 }
 
 /// The channel is closing: forget it for [`ack`] (an ack in flight finishes first, and
-/// none starts after), then close it as before.
+/// none starts after), leave any frame it started ([`Pipeline::close_frame`]), then close
+/// it as before.
 unsafe extern "C" fn on_close(callback: *mut sys::IWTSVirtualChannelCallback) -> u32 {
-    guard((), || {
+    let gfx = guard(std::ptr::null_mut(), || {
         let plugin = (*(callback as *mut sys::GENERIC_CHANNEL_CALLBACK)).plugin;
         if plugin.is_null() {
-            return;
+            return std::ptr::null_mut();
         }
         let gfx = (*plugin).pInterface as *mut sys::RdpgfxClientContext;
         if let Some(ctx) = (!gfx.is_null()).then(|| context(gfx)).flatten() {
@@ -509,7 +630,14 @@ unsafe extern "C" fn on_close(callback: *mut sys::IWTSVirtualChannelCallback) ->
                 a.channel = Channel::default();
             }
         }
+        gfx
     });
+    if !gfx.is_null() {
+        with_pipeline(gfx, |p| {
+            p.close_frame();
+            OK
+        });
+    }
     let close = *CLOSE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     close.map_or(OK, |f| f(callback))
 }
@@ -531,11 +659,13 @@ pub(crate) fn ack(acks: &Mutex<Acks>, frame_id: u32) {
     }
 }
 
-/// The channel closed: forget it ([`on_close`] already has, before rdpgfx freed it).
+/// The channel closed: forget it ([`on_close`] already has, before rdpgfx freed it, and
+/// handed on the ops of the frame it left and the deletes of the close, so none are
+/// left to drop here).
 pub(crate) fn disconnected(pipeline: &Mutex<Pipeline>, acks: &Mutex<Acks>) {
     acks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).channel = Channel::default();
     let mut p = pipeline.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    p.in_frame = false;
+    p.close_frame();
     p.ops.clear();
     p.bytes = 0;
     p.ended = None;
@@ -554,7 +684,7 @@ unsafe extern "C" fn create_surface(gfx: *mut sys::RdpgfxClientContext, pdu: *co
         }
         // A surface with this id already exists: drop it first.
         if let Some(old) = surface(gfx, pdu.surfaceId) {
-            p.pixels -= u64::from(old.width) * u64::from(old.height);
+            p.release(old);
             drop_surface(gfx, pdu.surfaceId);
             p.ops.push(GfxOp::Delete { id: pdu.surfaceId });
         }
@@ -597,7 +727,7 @@ unsafe extern "C" fn delete_surface(gfx: *mut sys::RdpgfxClientContext, pdu: *co
     let id = (*pdu).surfaceId;
     with_pipeline(gfx, |p| {
         if let Some(s) = surface(gfx, id) {
-            p.pixels -= u64::from(s.width) * u64::from(s.height);
+            p.release(s);
             drop_surface(gfx, id);
             p.ops.push(GfxOp::Delete { id });
         }
@@ -674,6 +804,7 @@ unsafe extern "C" fn solid_fill(gfx: *mut sys::RdpgfxClientContext, pdu: *const 
         let Some(s) = surface(gfx, pdu.surfaceId) else { return ERROR_NOT_FOUND };
         let rects = slice(pdu.fillRects, pdu.fillRectCount);
         let mut out = Vec::with_capacity(rects.len());
+        let mut cover = Cover::new(s.width, s.height);
         for r in rects {
             // Clipped to the surface, as GDI's `intersect_rect` does.
             let right = u32::from(r.right).min(s.width);
@@ -681,6 +812,9 @@ unsafe extern "C" fn solid_fill(gfx: *mut sys::RdpgfxClientContext, pdu: *const 
             let Some(c) = checked(u32::from(r.left), u32::from(r.top), right, bottom, s.width, s.height) else {
                 return ERROR_INVALID_DATA;
             };
+            if !cover.add(c.width as u32, c.height as u32, 1) {
+                return ERROR_INVALID_DATA;
+            }
             if c.width > 0 && c.height > 0 {
                 out.push(c);
             }
@@ -703,23 +837,41 @@ unsafe extern "C" fn surface_to_surface(gfx: *mut sys::RdpgfxClientContext, pdu:
         let Some(rect) = checked(r.left.into(), r.top.into(), r.right.into(), r.bottom.into(), sw, sh) else {
             return ERROR_INVALID_DATA;
         };
+        let points = slice(pdu.destPts, pdu.destPtsCount);
+        if !Cover::new(dw, dh).add(rect.width as u32, rect.height as u32, points.len() as u64) {
+            return ERROR_INVALID_DATA;
+        }
         let mut to = Vec::new();
-        for pt in slice(pdu.destPts, pdu.destPtsCount) {
+        for pt in points {
             let (x, y) = (u32::from(pt.x), u32::from(pt.y));
             if checked(x, y, x + rect.width as u32, y + rect.height as u32, dw, dh).is_none() {
                 return ERROR_INVALID_DATA;
             }
             to.push((x as i32, y as i32));
         }
-        // The source's pixels first, then written at each point (one surface at a time:
-        // source and destination may be the same).
-        let rows = match surface(gfx, pdu.surfaceIdSrc) {
-            Some(src) => src.read_staging(rect),
-            None => return ERROR_NOT_FOUND,
-        };
-        if let Some(dst) = surface(gfx, pdu.surfaceIdDest) {
+        // Every point gets the source's pixels as they were before this PDU.
+        if pdu.surfaceIdSrc == pdu.surfaceIdDest {
+            let Some(s) = surface(gfx, pdu.surfaceIdSrc) else { return ERROR_NOT_FOUND };
+            if let [(x, y)] = to[..] {
+                // A scroll: rows moved in place.
+                s.move_staging(rect, x, y);
+            } else {
+                // A copy may overwrite the source the next one reads: copied out first.
+                s.read_staging_into(rect, &mut p.scratch);
+                for &(x, y) in &to {
+                    s.write_staging(x, y, rect.width, &p.scratch);
+                }
+                if p.scratch.capacity() > SCRATCH_KEPT {
+                    p.scratch = Vec::new();
+                }
+            }
+        } else {
+            // Two surfaces: two boxes in rdpgfx's table, so both can be borrowed.
+            let (Some(src), Some(dst)) = (surface(gfx, pdu.surfaceIdSrc), surface(gfx, pdu.surfaceIdDest)) else {
+                return ERROR_NOT_FOUND;
+            };
             for &(x, y) in &to {
-                dst.write_staging(x, y, rect.width, &rows);
+                src.copy_staging_to(rect, dst, x, y);
             }
         }
         p.ops.push(GfxOp::Copy { src: pdu.surfaceIdSrc, dst: pdu.surfaceIdDest, rect, to });
@@ -770,8 +922,12 @@ unsafe extern "C" fn cache_to_surface(gfx: *mut sys::RdpgfxClientContext, pdu: *
         let (sw, sh) = (s.width, s.height);
         let Some(get) = (*gfx).GetCacheSlotData else { return ERROR_INTERNAL_ERROR };
         let Some(e) = (get(gfx, pdu.cacheSlot) as *const CacheEntry).as_ref() else { return ERROR_NOT_FOUND };
+        let points = slice(pdu.destPts, pdu.destPtsCount);
+        if !Cover::new(sw, sh).add(e.width, e.height, points.len() as u64) {
+            return ERROR_INVALID_DATA;
+        }
         let mut to = Vec::new();
-        for pt in slice(pdu.destPts, pdu.destPtsCount) {
+        for pt in points {
             let (x, y) = (u32::from(pt.x), u32::from(pt.y));
             if checked(x, y, x + e.width, y + e.height, sw, sh).is_none() {
                 return ERROR_INVALID_DATA;
@@ -884,7 +1040,19 @@ unsafe extern "C" fn surface_command(gfx: *mut sys::RdpgfxClientContext, cmd: *c
                 // YUV goes to the GPU as is; a failed update is skipped (see below).
                 // FreeRDP converts AVC444 with its reverse chroma filter, AVC420 without.
                 let filter = cmd.codecId != C::RDPGFX_CODECID_AVC420;
-                if let Ok(rects) = avc(s, cmd).map(|r| coalesce(r, s.width, s.height)) {
+                if !p.decoder(s) {
+                    return OK;
+                }
+                let updated = avc(s, cmd);
+                // A decoder that fell back to software without its reference pictures
+                // shows wrong pictures until a keyframe, which a server sends mainly when a
+                // stream starts: have it draw the desktop afresh (once per fall back).
+                if s.h264.as_mut().is_some_and(|d| d.take_keyframe_request()) {
+                    if let Some(ctx) = context(gfx) {
+                        state(ctx).request_refresh();
+                    }
+                }
+                if let Ok(rects) = updated.map(|r| disjoint(r, s.width, s.height)) {
                     p.ops.extend(rects.into_iter().filter_map(|r| s.upload_yuv(r, filter)));
                 }
                 return OK;
@@ -1021,12 +1189,6 @@ unsafe fn avc(s: &mut Surface, cmd: &sys::RDPGFX_SURFACE_COMMAND) -> Result<Vec<
         }
     }
     let (w, h) = (s.width, s.height);
-    if s.h264.is_none() {
-        s.h264 = Some(media::H264Decoder::new().map_err(|e| {
-            eprintln!("H.264: {e}");
-            ERROR_INTERNAL_ERROR
-        })?);
-    }
     let (ystride, rows) = yuv_layout(w, h);
     if s.yuv.is_empty() {
         s.yuv = vec![0; ystride * rows * 3];
@@ -1034,17 +1196,31 @@ unsafe fn avc(s: &mut Surface, cmd: &sys::RDPGFX_SURFACE_COMMAND) -> Result<Vec<
     let prims = sys::primitives_get();
     let combine = prims.as_ref().and_then(|p| p.YUV420CombineToYUV444).ok_or(ERROR_INTERNAL_ERROR)?;
     let mut updated = Vec::new();
+    let mut cover = Cover::new(w, h);
     for (data, len, rects, n, ty) in streams {
         if data.is_null() || len == 0 {
             continue;
         }
         let rects = rects16(rects, n, w, h);
+        // Each rectangle is combined in turn: their count comes from the server.
+        if !rects.iter().all(|r| cover.add(r.width as u32, r.height as u32, 1)) {
+            return Err(ERROR_INVALID_DATA);
+        }
         let Surface { h264, yuv, .. } = &mut *s;
-        let dec = h264.as_mut().expect("made above");
-        let pic = match dec.decode(std::slice::from_raw_parts(data, len as usize)) {
+        // Made by the caller, within the decoders' budget.
+        let dec = h264.as_mut().ok_or(ERROR_INTERNAL_ERROR)?;
+        // The combine reads only the rectangles' rows: a hardware picture's chroma is
+        // split only there.
+        let top = rects.iter().map(|r| r.y as u32).min().unwrap_or(0);
+        let bottom = rects.iter().map(|r| (r.y + r.height) as u32).max().unwrap_or(0);
+        let pic = match dec.decode_rows(std::slice::from_raw_parts(data, len as usize), top..bottom) {
             Ok(Some(p)) => p,
             Ok(None) => continue,
-            // Skipped like GDI skips an undecodable update; the next one recovers.
+            // Skipped like GDI skips an undecodable update. The decoder goes on with the
+            // next unit: libavcodec conceals what it lost. A hardware decoder that failed
+            // was replaced by a software one, given the stream since its keyframe when it
+            // was kept and replays quickly enough; otherwise the caller asks the server
+            // for a fresh picture (see `surface_command`).
             Err(_) => return Err(ERROR_INTERNAL_ERROR),
         };
         // FreeRDP's alignment for the combine: width to 32 (but within the decoded
@@ -1166,6 +1342,60 @@ fn coalesce(rects: Vec<Rect>, w: u32, h: u32) -> Vec<Rect> {
     vec![Rect { x: x0, y: y0, width: x1 - x0, height: y1 - y0 }]
 }
 
+/// The pixels an update covers, rectangle by rectangle, against [`MAX_COVER`] surfaces of
+/// its size (a sum, in time linear in the rectangles).
+struct Cover {
+    left: u64,
+}
+
+impl Cover {
+    fn new(w: u32, h: u32) -> Self {
+        Self { left: MAX_COVER * u64::from(w) * u64::from(h) }
+    }
+
+    /// `times` rectangles of `w`×`h` more; false once past the limit.
+    fn add(&mut self, w: u32, h: u32, times: u64) -> bool {
+        match (u64::from(w) * u64::from(h)).checked_mul(times).and_then(|px| self.left.checked_sub(px)) {
+            Some(left) => {
+                self.left = left;
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// Most rectangles [`disjoint`] unions into a region (each union costs up to the region's
+/// bands, so a hostile count would cost its square).
+const MAX_UNION_RECTS: usize = 256;
+
+/// Updated rectangles (inside a `w`×`h` surface) as disjoint ones covering the same
+/// pixels, as GDI's invalid region keeps them: AVC444's two streams usually name the same
+/// rectangles, which would be uploaded twice, and their doubled area would make
+/// [`coalesce`] upload the bounding box, pixels the frame didn't update included. Exact
+/// duplicates go first (in O(n log n)), so the two streams' lists reach the union at any
+/// count it takes. Past [`MAX_UNION_RECTS`] different ones, [`coalesce`] as before.
+fn disjoint(mut rects: Vec<Rect>, w: u32, h: u32) -> Vec<Rect> {
+    rects.sort_unstable_by_key(|r| (r.y, r.x, r.width, r.height));
+    rects.dedup();
+    if rects.len() <= 1 || rects.len() > MAX_UNION_RECTS {
+        return coalesce(rects, w, h);
+    }
+    unsafe {
+        let mut region: sys::REGION16 = std::mem::zeroed();
+        sys::region16_init(&mut region);
+        let at: *mut sys::REGION16 = &mut region;
+        let mut ok = true;
+        for r in &rects {
+            let r16 = sys::RECTANGLE_16 { left: r.x as u16, top: r.y as u16, right: (r.x + r.width) as u16, bottom: (r.y + r.height) as u16 };
+            ok &= sys::region16_union_rect(at, at, &r16) != 0;
+        }
+        let out = if ok { region_rects(&region, w, h) } else { coalesce(rects, w, h) };
+        sys::region16_uninit(&mut region);
+        out
+    }
+}
+
 /// `r` clipped to a `w`×`h` surface; `None` if nothing is left.
 fn clip16(r: &sys::RECTANGLE_16, w: u32, h: u32) -> Option<Rect> {
     let (l, t) = (u32::from(r.left).min(w), u32::from(r.top).min(h));
@@ -1226,6 +1456,91 @@ mod tests {
         let many = vec![r(2, 3, 10, 10); 1000];
         assert_eq!(coalesce(many, 16, 16), vec![r(2, 3, 10, 10)]);
         assert_eq!(coalesce(vec![r(0, 0, 16, 16), r(4, 4, 8, 12)], 16, 16), vec![r(0, 0, 16, 16)]);
+    }
+
+    /// Fills, copies and blits may cover their surface MAX_COVER times per PDU, not the
+    /// 65535 whole surfaces rdpgfx lets through.
+    #[test]
+    fn updates_cover_their_surface_a_bounded_number_of_times() {
+        let mut c = Cover::new(64, 32);
+        for _ in 0..MAX_COVER {
+            assert!(c.add(64, 32, 1));
+        }
+        assert!(c.add(0, 32, 65535), "empty rectangles cost nothing");
+        assert!(!c.add(1, 1, 1));
+        assert!(Cover::new(64, 32).add(8, 8, 16 * 32));
+        assert!(!Cover::new(64, 32).add(8, 8, 16 * 32 + 1));
+        assert!(!Cover::new(8192, 8192).add(8192, 8192, 65535));
+        assert!(!Cover::new(1, 1).add(u32::MAX, u32::MAX, u64::MAX), "no overflow");
+    }
+
+    /// AVC444's two streams naming the same rectangles upload each once, and rectangles
+    /// that overlap become disjoint ones over the same pixels, never a bounding box.
+    #[test]
+    fn avc_updates_are_made_disjoint() {
+        let r = |x, y, width, height| Rect { x, y, width, height };
+        let pixels = |rects: &[Rect]| {
+            let mut set = std::collections::BTreeMap::new();
+            for q in rects {
+                for y in q.y..q.y + q.height {
+                    for x in q.x..q.x + q.width {
+                        *set.entry((x, y)).or_insert(0) += 1;
+                    }
+                }
+            }
+            set
+        };
+        // Opposite quadrants, named by both streams: more than half the surface each time.
+        let one = [r(0, 0, 9, 9), r(7, 7, 9, 9)];
+        let both: Vec<Rect> = one.iter().chain(one.iter()).copied().collect();
+        let out = disjoint(both, 16, 16);
+        let covered = pixels(&out);
+        assert!(covered.values().all(|&n| n == 1), "each pixel once: {out:?}");
+        assert_eq!(covered.keys().collect::<Vec<_>>(), pixels(&one).keys().collect::<Vec<_>>(), "the same pixels, no bounding box");
+        assert_eq!(disjoint(vec![r(2, 3, 4, 5)], 16, 16), vec![r(2, 3, 4, 5)]);
+        // A hostile count of different rectangles: the bounding box, as before.
+        let hostile: Vec<Rect> = (0..MAX_UNION_RECTS as i32 + 1).map(|i| r(i % 16, i / 16, 16, 16)).collect();
+        assert_eq!(disjoint(hostile, 32, 33), vec![r(0, 0, 31, 32)]);
+    }
+
+    /// Two streams that each name more rectangles than the union takes, the same ones,
+    /// together over more than the surface: each pixel is still uploaded once, and no
+    /// bounding box takes in pixels the frame didn't update.
+    #[test]
+    fn many_avc_rects_named_by_both_streams_are_uploaded_once() {
+        let r = |x, y, width, height| Rect { x, y, width, height };
+        // 150 disjoint 4×4 cells of a 64×64 surface: 2400 pixels, more than half of it.
+        let one: Vec<Rect> = (0..150).map(|i| r(i % 16 * 4, i / 16 * 4, 4, 4)).collect();
+        let mut both = one.clone();
+        both.extend(one.iter().rev());
+        assert!(both.len() > MAX_UNION_RECTS);
+        let out = disjoint(both, 64, 64);
+        let area: i32 = out.iter().map(|q| q.width * q.height).sum();
+        assert_eq!(area, 2400, "each cell once, no bounding box: {out:?}");
+        for (i, a) in out.iter().enumerate() {
+            for b in &out[i + 1..] {
+                let apart = a.x + a.width <= b.x || b.x + b.width <= a.x || a.y + a.height <= b.y || b.y + b.height <= a.y;
+                assert!(apart, "{a:?} overlaps {b:?}");
+            }
+        }
+    }
+
+    /// A frame's ops are held until it ends; a channel closing mid-frame hands them on,
+    /// and the deletes of its close go out at once instead of waiting for an EndFrame
+    /// that never comes.
+    #[test]
+    fn closing_mid_frame_hands_the_held_ops_on() {
+        let mut p = Pipeline { in_frame: true, frame_id: 9, started: Some(std::time::Instant::now()), ..Default::default() };
+        p.ops.push(GfxOp::Fill { id: 1, rects: Vec::new(), bgra: [0; 4] });
+        assert!(p.batch().is_none(), "held for the frame's end");
+        p.close_frame();
+        let frame = p.batch().expect("handed on");
+        assert_eq!(frame.ops.len(), 1);
+        assert!(frame.frame_id.is_none() && frame.started.is_none(), "not acknowledged: the frame never ended");
+        // The close then deletes the surfaces: each goes out at once.
+        p.ops.push(GfxOp::Delete { id: 1 });
+        assert_eq!(p.batch().map(|f| f.ops), Some(vec![GfxOp::Delete { id: 1 }]));
+        assert!(p.batch().is_none());
     }
 
     /// The channel's close goes through ours once however often it opens, and on to the
@@ -1330,6 +1645,58 @@ mod tests {
         assert_eq!(px(&mut s, 7, 5), red);
         assert_eq!(px(&mut s, 8, 5), [0xFF; 4]);
         assert_eq!(px(&mut s, 2, 3), red, "the source keeps its pixels");
+    }
+
+    fn surface16(id: u16, width: u32, height: u32) -> Surface {
+        let stride = (width * 4).div_ceil(16) * 16 + 16;
+        Surface { id, width, height, mapped: (width, height), staging: Vec::new(), stride, h264: None, yuv: Vec::new(), progressive: false, alpha: false }
+    }
+
+    /// H.264 decoders count against their own budget, given back with their surface.
+    #[test]
+    fn decoders_are_bounded_by_their_surfaces_pixels() {
+        let mut p = Pipeline { pixels: 2 * 64 * 64, ..Default::default() };
+        let (mut a, mut b) = (surface16(1, 64, 64), surface16(2, 64, 64));
+        p.h264_pixels = MAX_H264_PIXELS - 64 * 64;
+        assert!(p.decoder(&mut a), "fits");
+        assert!(p.decoder(&mut a), "already has one");
+        assert_eq!(p.h264_pixels, MAX_H264_PIXELS);
+        assert!(!p.decoder(&mut b) && b.h264.is_none(), "past the budget");
+        p.release(&a);
+        assert_eq!((p.h264_pixels, p.pixels), (MAX_H264_PIXELS - 64 * 64, 64 * 64));
+        assert!(p.decoder(&mut b));
+        p.release(&b);
+        let c = surface16(3, 32, 32);
+        p.pixels += 32 * 32;
+        p.release(&c);
+        assert_eq!((p.h264_pixels, p.pixels), (MAX_H264_PIXELS - 64 * 64, 0), "a surface without a decoder gives back only its pixels");
+    }
+
+    /// Copies in place and between surfaces give what copying the source out first gives,
+    /// for every direction a scroll can take.
+    #[test]
+    fn copies_without_a_temporary_match_copying_out_first() {
+        let painted = |id| {
+            let mut s = surface16(id, 32, 16);
+            for (i, b) in s.staging().iter_mut().enumerate() {
+                *b = (i * 31 + usize::from(id)) as u8;
+            }
+            s
+        };
+        let rect = Rect { x: 6, y: 4, width: 13, height: 7 };
+        for (x, y) in [(6, 4), (6, 0), (6, 9), (0, 4), (19, 4), (2, 1), (10, 8), (0, 9), (19, 0)] {
+            let (mut moved, mut reference) = (painted(1), painted(1));
+            moved.move_staging(rect, x, y);
+            let rows = reference.read_staging(rect);
+            reference.write_staging(x, y, rect.width, &rows);
+            assert!(moved.staging == reference.staging, "in place to ({x}, {y})");
+
+            let (mut src, mut dst, mut expected) = (painted(2), painted(3), painted(3));
+            src.copy_staging_to(rect, &mut dst, x, y);
+            expected.write_staging(x, y, rect.width, &painted(2).read_staging(rect));
+            assert!(dst.staging == expected.staging, "between surfaces to ({x}, {y})");
+            assert!(src.staging == painted(2).staging, "the source is left alone");
+        }
     }
 
     #[test]

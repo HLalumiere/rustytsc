@@ -78,15 +78,25 @@ pub fn log_name(stamp: &str, host: &str) -> String {
 }
 
 /// Remove all but the newest `keep` `.log` files in `dir` (names start with the time, so
-/// they sort by age).
+/// they sort by age), except the logs of sessions still running, of this launcher or
+/// another: the session holds a lock on its log ([`start`]).
 pub fn prune_logs(dir: &Path, keep: usize) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     let mut logs: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|e| e == "log")).collect();
     logs.sort();
     let n = logs.len().saturating_sub(keep);
     for p in &logs[..n] {
-        let _ = std::fs::remove_file(p);
+        if !in_use(p) {
+            let _ = std::fs::remove_file(p);
+        }
     }
+}
+
+/// Whether a running session holds the log at `p` (its shared lock is taken).
+fn in_use(p: &Path) -> bool {
+    let Ok(f) = std::fs::File::open(p) else { return false };
+    // SAFETY: flock on a descriptor we own; the lock goes with `f`.
+    unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK) }
 }
 
 /// The last `n` lines of a log, for an error dialog when the session stopped without
@@ -105,7 +115,8 @@ pub struct Started {
 }
 
 /// Start the session: our end of a socket pair stays here, the other becomes the
-/// child's descriptor [`prompt_fd`]; stdout and stderr go to `log` (created 0600).
+/// child's descriptor [`prompt_fd`]; stdout and stderr go to `log` (created 0600), with
+/// a shared lock the session holds as long as it runs, so that [`prune_logs`] keeps it.
 /// `hosted`: a second pair for the host socket too (`--host-fd`, a session in a tab).
 pub fn start(binary: &Path, launch: &Launch, log: Option<&Path>, hosted: bool) -> std::io::Result<Started> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -127,6 +138,10 @@ pub fn start(binary: &Path, launch: &Launch, log: Option<&Path>, hosted: bool) -
     cmd.args(launch.args_hosted(target, host_target)).stdin(Stdio::null());
     if let Some(log) = log {
         let f = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(log)?;
+        // The lock belongs to the open file, which the session's stdout and stderr share:
+        // it stays while the session (or anything it started with them) runs.
+        // SAFETY: flock on a descriptor we own.
+        unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
         cmd.stdout(f.try_clone()?).stderr(f);
     }
     let fd = theirs.as_raw_fd();
@@ -210,6 +225,21 @@ mod tests {
         let mut left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
         left.sort();
         assert_eq!(left, ["20261203-x.log", "20261204-x.log", "keep.txt"]);
+        // A running session's log stays, however old: a process holding the lock as the
+        // session does (its stdout and stderr), then gone.
+        let log = dir.join("20261201-x.log");
+        let mut child = {
+            let f = std::fs::OpenOptions::new().create(true).append(true).open(&log).unwrap();
+            unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
+            // The command goes with this block, and its copy of the log with it.
+            Command::new("/bin/bash").args(["-c", "read _"]).stdin(Stdio::piped()).stdout(f).spawn().unwrap()
+        };
+        prune_logs(&dir, 2);
+        assert!(log.exists(), "the running session's log was removed");
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        prune_logs(&dir, 2);
+        assert!(!log.exists(), "once it ended, its log goes");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

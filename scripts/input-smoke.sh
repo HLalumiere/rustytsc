@@ -37,7 +37,8 @@
 #
 # Usage: scripts/input-smoke.sh [--keep]
 #   CASES="E3 E1" runs only those. It runs itself inside tests/smoke/headless-env.sh (G6
-#   needs its PipeWire and virtual microphone). Build first: scripts/cargo.sh build -p
+#   needs its PipeWire and virtual microphone: its checks are skipped without them, or
+#   fail where SMOKE_REQUIRE_PIPEWIRE is set, as in CI). Build first: scripts/cargo.sh build -p
 #   rustytsc-session. Logs and pictures in /tmp/rt-input (SMOKE_DIR). Interrupted, hung
 #   up, past 6 minutes or ended early by an error, it stops the sessions, the server and
 #   sway (--keep leaves them running only when it ends normally).
@@ -59,6 +60,11 @@ source "$ROOT/tests/smoke/input.sh"
 pass() { echo "PASS: $*"; }
 fail() { echo "FAIL: $*"; FAILED=1; }
 skip() { echo "SKIP: $*"; }
+# required WHAT WHY: a SKIP, or that FAIL where SMOKE_REQUIRE_PIPEWIRE says the machine
+# has the run's own PipeWire (CI).
+required() {
+    if [ -n "${SMOKE_REQUIRE_PIPEWIRE:-}" ]; then fail "$1: $2, where SMOKE_REQUIRE_PIPEWIRE requires it"; else skip "$1: $2"; fi
+}
 # check WHAT COMMAND...: pass or fail on the command's status, with its output.
 check() {
     local what=$1 out
@@ -529,13 +535,13 @@ case_G6() {
         || fail "G6: $(grep -a "allowed from this file" "$LOG" || echo "no 'allowed from this file'")"
     # The pulse backend connects to a sound server as it loads: none, no backend.
     if ! pactl info > /dev/null 2>&1; then
-        skip "G6: no sound server (pactl info fails, or no pactl): the microphone's backend can't load, nor record"
+        required "G6" "no sound server (pactl info fails, or no pactl): the microphone's backend can't load, nor record"
         end_session 0; return
     fi
     has "Loaded pulse backend for audin" && pass "G6: the microphone's backend loads ('Loaded pulse backend for audin')" \
         || fail "G6: no 'Loaded pulse backend for audin' ($(grep -a "audin" "$LOG" | head -3 | tr '\n' ';'))"
     if ! pactl list short sources 2> /dev/null | grep -q "smoke-mic"; then
-        skip "G6: no private sound server with its virtual microphone (smoke-mic: PipeWire and WirePlumber, see headless-env.sh): the recording streams aren't checked"
+        required "G6" "no private sound server with its virtual microphone (smoke-mic: PipeWire and WirePlumber, see headless-env.sh): the recording streams aren't checked"
         end_session 0; return
     fi
     # A process's recording streams at the sound server: the names of their sources;
@@ -552,7 +558,7 @@ PY
     # That this sees a stream at all: parec's, recording smoke-mic for a moment. Without
     # parec, nothing shows the check below could fail: it isn't made.
     if ! command -v parec > /dev/null; then
-        skip "G6: no parec to show a recording stream is seen: the session's isn't checked"
+        required "G6" "no parec to show a recording stream is seen: the session's isn't checked"
         end_session 0; return
     fi
     parec -d smoke-mic > /dev/null 2>&1 & probe=$!

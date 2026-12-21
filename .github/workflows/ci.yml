@@ -142,6 +142,8 @@ jobs:
         run: bash tests/smoke/headless-env.sh bash scripts/shortcut-smoke.sh
       - name: Keys, buttons, locks, the microphone and the bar
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          SMOKE_REQUIRE_PIPEWIRE: 1
         run: bash tests/smoke/headless-env.sh bash scripts/input-smoke.sh
       - name: Several outputs and 125 %
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
@@ -441,13 +443,13 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  # A v* tag: once everything above passed, a GitHub release with the packages. Its
-  # notes are the annotated tag's message. Before 1.0 every release is a beta (a
-  # pre-release on GitHub).
+  # A v* tag: once everything above passed, the smoke tests included, a GitHub release
+  # with the packages. Its notes are the annotated tag's message. Before 1.0 every
+  # release is a beta (a pre-release on GitHub).
   release:
     name: Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [test, audit, deb-install, rpm, flatpak]
+    needs: [test, smoke, audit, deb-install, rpm, flatpak]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -457,6 +459,16 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      # The packages carry Cargo.toml's version (scripts/package.sh), the release the
+      # tag's: a tag on a commit whose version wasn't bumped stops here.
+      - name: The tag names the packages' version
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          if ! ls dist/rustytsc_"$version"_*.deb dist/rustytsc-"$version"-*.rpm >/dev/null 2>&1; then
+            echo "::error::The tag $GITHUB_REF_NAME doesn't match the packages' version (Cargo.toml):"
+            ls dist
+            exit 1
+          fi
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}

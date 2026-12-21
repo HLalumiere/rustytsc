@@ -42,8 +42,9 @@ impl Handler for Headless {
         let user = std::env::var("RUSTYTSC_USER")
             .ok()
             .or(req.username.clone())
-            .or_else(|| prompt("Username (DOMAIN\\user): ", true));
-        let password = std::env::var("RUSTYTSC_PASSWORD").ok().or_else(|| prompt("Password: ", false));
+            .or_else(|| prompt("Username (DOMAIN\\user): ", true).map(|u| u.to_string()));
+        // Moved, not copied, out of the wiped buffer; Credentials wipes it when dropped.
+        let password = std::env::var("RUSTYTSC_PASSWORD").ok().or_else(|| prompt("Password: ", false).map(|mut p| std::mem::take(&mut *p)));
         let (domain, username) = match user.as_deref().and_then(|u| u.split_once('\\')) {
             Some((d, u)) => (Some(d.to_string()), Some(u.to_string())),
             None => (std::env::var("RUSTYTSC_DOMAIN").ok().or(req.domain.clone()), user),
@@ -51,15 +52,16 @@ impl Handler for Headless {
         Some(Credentials { username, domain, password })
     }
 
-    /// Print the certificate; accept it for this run only with `--accept-cert`.
+    /// Print the certificate; accept it for this run only with `--accept-cert`. Its text
+    /// comes from the server, so control characters are shown as `?`.
     fn verify_certificate(&mut self, cert: &CertificateInfo) -> CertificateDecision {
         eprintln!(
             "certificate for {}:{}\n  subject: {}\n  issuer:  {}\n  sha256:  {}{}",
-            cert.host,
+            clean(&cert.host),
             cert.port,
-            cert.subject,
-            cert.issuer,
-            cert.fingerprint,
+            clean(&cert.subject),
+            clean(&cert.issuer),
+            clean(&cert.fingerprint),
             if cert.changed { "\n  (CHANGED since last connection)" } else { "" }
         );
         if self.accept_cert {
@@ -92,29 +94,56 @@ impl Handler for Headless {
     }
 }
 
+/// Text from the server with control characters (which start escape sequences that could
+/// repaint the terminal) and bidi controls shown as `?`.
+fn clean(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() || matches!(c, '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}') { '?' } else { c })
+        .collect()
+}
+
 /// Read a line from the controlling terminal. With `echo` false the typed text isn't shown.
-/// `None` without a terminal, on read errors, or for an empty answer.
-fn prompt(label: &str, echo: bool) -> Option<String> {
-    use std::io::{BufRead, Write};
-    let tty = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").ok()?;
-    let stty = |arg: &str| {
+/// `None` without a terminal, on read errors, or for an empty answer. The answer may be
+/// a password: it is read without a `BufReader` (whose buffer would be freed unwiped)
+/// into a buffer that is wiped, and returned wiped on drop.
+fn prompt(label: &str, echo: bool) -> Option<zeroize::Zeroizing<String>> {
+    use std::io::{Read, Write};
+    use zeroize::{Zeroize, Zeroizing};
+    let mut tty = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").ok()?;
+    let stty = |arg: &str, tty: &std::fs::File| {
         let _ = std::process::Command::new("stty").arg(arg).stdin(tty.try_clone().unwrap()).status();
     };
-    let mut out = tty.try_clone().ok()?;
-    write!(out, "{label}").ok()?;
-    out.flush().ok()?;
+    write!(tty, "{label}").ok()?;
+    tty.flush().ok()?;
     if !echo {
-        stty("-echo");
+        stty("-echo", &tty);
     }
-    let mut line = String::new();
-    let res = std::io::BufReader::new(tty.try_clone().ok()?).read_line(&mut line);
+    // In canonical mode a read returns at most one line; 4096 bytes is all a terminal's
+    // line editor holds.
+    let mut buf = Zeroizing::new([0u8; 4096]);
+    let mut len = 0;
+    let res = loop {
+        match tty.read(&mut buf[len..]) {
+            Ok(0) => break Ok(()),
+            Ok(n) => {
+                len += n;
+                if buf[..len].contains(&b'\n') || len == buf.len() {
+                    break Ok(());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => break Err(e),
+        }
+    };
     if !echo {
-        stty("echo");
-        let _ = writeln!(out);
+        stty("echo", &tty);
+        let _ = writeln!(tty);
     }
-    let value = line.trim_end_matches(['\r', '\n']).to_string();
-    zeroize::Zeroize::zeroize(&mut line); // may be a password
     res.ok()?;
+    let text = std::str::from_utf8(&buf[..len]).ok()?.trim_end_matches(['\r', '\n']);
+    let mut value = Zeroizing::new(String::with_capacity(text.len()));
+    value.push_str(text);
+    buf.zeroize();
     (!value.is_empty()).then_some(value)
 }
 

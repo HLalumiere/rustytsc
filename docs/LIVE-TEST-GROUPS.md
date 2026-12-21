@@ -1,9 +1,9 @@
 # Live test groups
 
-The whole live test in run order: 81 groups, one connection each. Each group lists the cases that need you, by title: the runner shows what to check in each, with the steps where they aren't obvious. The other 55 cases are **automatic**: the runner judges them from the log. The setup of each group is in [`tests/live/cases.toml`](../tests/live/cases.toml); [LIVE-TESTS.md](LIVE-TESTS.md) has the design. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
+The whole live test in run order: 83 groups, one connection each. Each group lists the cases that need you, by title: the runner shows what to check in each, with the steps where they aren't obvious. The other 55 cases are **automatic**: the runner judges them from the log. The setup of each group is in [`tests/live/cases.toml`](../tests/live/cases.toml); [LIVE-TESTS.md](LIVE-TESTS.md) has the design. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
 
 ## How a group runs
-- The runner prints `=== Group N/81: <name> ===` and connects once. The session's output goes to its log; only the certificate question and sign-in prompts show in the terminal.
+- The runner prints `=== Group N/83: <name> ===` and connects once. The session's output goes to its log; only the certificate question and sign-in prompts show in the terminal.
 - **The test panel**, at the top right of the session window, shows each case's checks, with their steps:
   1. go through them, then click **Done** (D5: **Sample CPU**);
   2. the automatic checks show: click **Pass**, **Fail**, **Skip** or **Retry**.
@@ -13,13 +13,14 @@ The whole live test in run order: 81 groups, one connection each. Each group lis
 - **Retry** repeats the case, reconnecting if the session had ended.
 - A session that ends too soon fails that case's "session still open" check; the runner reconnects for the rest.
 - Groups marked *On the test server* connect to FreeRDP's Sample server, which the runner starts on 127.0.0.1:33890: any account signs in and its certificate is accepted ahead (except where a case asks about it). The runner answers the session's terminal questions where a case says so. A run of only these cases asks for no computer or account: `bash tests/live/run.sh --only …`.
-- A case this machine can't do is skipped with the reason. On WSLg: B9, D8, E6, E5, K11, the multi-monitor groups with one monitor.
+- A case this machine can't do is skipped with the reason. On WSLg: B9, D8, D10, E6, E5, K11, the multi-monitor groups with one monitor.
 
 ## Have ready
 - Nothing for the test-server groups: the runner builds the server the first time (`scripts/test-server.sh --build-only`, a few minutes).
-- The launcher, for groups 45 to 71: `bash scripts/cargo.sh build -p rustytsc`.
+- The launcher, for groups 45 to 71 and for the tab steps of E2 and D6: `bash scripts/cargo.sh build -p rustytsc`.
 - For B10, rustytsc's desktop entry: `sudo bash scripts/install-desktop.sh` (on WSL, then `wsl --shutdown` once).
 - For J1, a local printer: on WSL, `sudo apt-get install cups printer-driver-cups-pdf` (a `PDF` printer writing to `~/PDF`).
+- For D10, a GPU decoding with VA-API (Intel or AMD) and sudo: it resets the GPU, so it runs last.
 - For L1 a camera; for L3 a USB device your user can write to (on WSL through usbipd-win; see LIVE-TESTS.md, section L).
 - For groups 36 to 40, a keyring service (on WSLg: `sudo apt install gnome-keyring`).
 - On the remote: a YouTube video, music for 10 minutes, Word with a formatted table, two files in Explorer.
@@ -482,3 +483,14 @@ The whole live test in run order: 81 groups, one connection each. Each group lis
 - Without anyone, in part: scripts/consent-smoke.sh: U25 from the command line, in the home that exported it and in others.
 - Needs you, in order:
   1. **U25** Your own export comes back whole; a copy, someone else's, is asked about
+
+## 82. `trust-settings`: settings from a file rustytsc didn't save, trusted after a question
+- On the test server: no remote computer or account needed.
+- Setup: `rustytsc /edit` with the file (a drive, `work(/tmp)`), in a settings folder of its own, so nothing trusts the file beforehand.
+- Needs you, in order:
+  1. **U26** Trust These Settings…: settings from a file rustytsc didn't save, trusted after a question
+
+## 83. `decoder-fallback`: the hardware decoder fails mid-stream
+- Setup: a 1600×900 window, `--decoder=vaapi`, `--stats`. Needs a GPU decoding with VA-API, on bare metal, and sudo: you reset the GPU, so this group runs last.
+- Needs you, in order:
+  1. **D10** The picture recovers when the hardware decoder fails

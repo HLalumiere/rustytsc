@@ -332,7 +332,7 @@ impl App {
             return;
         }
         // The scale the panel is drawn at (it draws at 4 at most): the buffer must say the same.
-        let bscale = self.win.as_ref().map_or(1.0, |w| w.scale.ceil().clamp(1.0, 4.0));
+        let bscale = self.win.as_ref().map_or(1.0, |w| ui::buffer_scale(w.scale));
         let Some(img) = ui::text_panel(&lines, bscale) else { return };
         let Self { pool, overlay, .. } = self;
         let Some(o) = overlay.as_mut() else { return };

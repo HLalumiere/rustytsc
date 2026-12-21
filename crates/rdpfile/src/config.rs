@@ -316,8 +316,9 @@ impl RdpConfig {
             },
             remote_app,
             redirection: RedirectionConfig {
-                clipboard: b("redirectclipboard", true),
-                printers: b("redirectprinters", true),
+                // mstsc's old "never redirect" keys win (see trust::NEVER_REDIRECT).
+                clipboard: b("redirectclipboard", true) && !b("disableclipboardredirection", false),
+                printers: b("redirectprinters", true) && !b("disableprinterredirection", false),
                 com_ports: b("redirectcomports", false),
                 smartcards: b("redirectsmartcards", true),
                 webauthn: b("redirectwebauthn", true),

@@ -24,6 +24,26 @@ pub fn toast(text: &str) -> adw::Toast {
     t
 }
 
+/// `f` of the text of `e`, borrowed from the field itself: `EditableExt::text` copies
+/// it into a string that is freed without being wiped, which matters for a password.
+fn with_text<R>(e: &impl IsA<gtk::Editable>, f: impl FnOnce(&str) -> R) -> R {
+    use gtk::glib::translate::ToGlibPtr;
+    // SAFETY: gtk_editable_get_text returns the field's own buffer (never NULL), valid
+    // until its text changes; it is only read here, before GTK runs again.
+    let bytes = unsafe { std::ffi::CStr::from_ptr(gtk::ffi::gtk_editable_get_text(e.as_ref().to_glib_none().0)) }.to_bytes();
+    // GTK keeps its text as UTF-8.
+    f(std::str::from_utf8(bytes).unwrap_or(""))
+}
+
+/// The text of a password field `e`, copied once into memory that is wiped when it goes.
+pub fn secret_text(e: &impl IsA<gtk::Editable>) -> zeroize::Zeroizing<String> {
+    with_text(e, |t| {
+        let mut s = zeroize::Zeroizing::new(String::with_capacity(t.len()));
+        s.push_str(t);
+        s
+    })
+}
+
 /// A plain-text label that wraps and can be selected.
 fn label(text: &str) -> gtk::Label {
     let l = gtk::Label::new(Some(text));
@@ -90,7 +110,7 @@ pub fn credentials(
     d.connect_response(None, move |_, resp| {
         let answer = (resp == "ok").then(|| CredAnswer {
             user: if kind.is_pin() { String::new() } else { user_row.text().trim().to_string() },
-            password: Secret::new(pass_row.text().to_string()),
+            password: Secret(secret_text(&pass_row)),
             remember: remember && keep.is_active(),
         });
         pass_row.set_text("");
@@ -295,7 +315,7 @@ pub fn directory_password(wrong: bool, locked: bool, answer: impl FnOnce(Option<
     d.set_focus(Some(&pass_row));
     let answer = std::cell::RefCell::new(Some(answer));
     d.connect_response(None, move |_, resp| {
-        let pw = (resp == "ok").then(|| zeroize::Zeroizing::new(pass_row.text().to_string()));
+        let pw = (resp == "ok").then(|| secret_text(&pass_row));
         pass_row.set_text("");
         if let Some(a) = answer.borrow_mut().take() {
             a(pw);
@@ -336,6 +356,11 @@ pub fn file_password(name: &str, wrong: bool) -> (adw::AlertDialog, adw::Passwor
     (d, pass_row)
 }
 
+/// Whether `a` and `b` hold the same password, not empty.
+fn same_password(a: &impl IsA<gtk::Editable>, b: &impl IsA<gtk::Editable>) -> bool {
+    with_text(a, |a| with_text(b, |b| !a.is_empty() && a == b))
+}
+
 /// Ask for a new password, typed twice (`heading`, `body`, the OK button's label).
 /// `answer` gets it, or `None` for a cancel.
 pub fn new_password(heading: &str, body: &str, ok: &str, answer: impl FnOnce(Option<zeroize::Zeroizing<String>>) + 'static) -> adw::AlertDialog {
@@ -357,15 +382,22 @@ pub fn new_password(heading: &str, body: &str, ok: &str, answer: impl FnOnce(Opt
     d.set_extra_child(Some(&list));
     d.set_focus(Some(&a));
     {
-        let (d2, a2, b2) = (d.clone(), a.clone(), b.clone());
-        let check = move || d2.set_response_enabled("ok", !a2.text().is_empty() && a2.text() == b2.text());
+        // Held weakly: the rows are inside the dialog, so strong references here would
+        // keep the dialog and its rows alive after it closes.
+        let (d2, a2, b2) = (d.downgrade(), a.downgrade(), b.downgrade());
+        // Compared where GTK keeps them, without copies.
+        let check = move || {
+            if let (Some(d), Some(a), Some(b)) = (d2.upgrade(), a2.upgrade(), b2.upgrade()) {
+                d.set_response_enabled("ok", same_password(&a, &b));
+            }
+        };
         let c2 = check.clone();
         a.connect_changed(move |_| check());
         b.connect_changed(move |_| c2());
     }
     let answer = std::cell::RefCell::new(Some(answer));
     d.connect_response(None, move |_, resp| {
-        let pw = (resp == "ok" && a.text() == b.text()).then(|| zeroize::Zeroizing::new(a.text().to_string()));
+        let pw = (resp == "ok" && same_password(&a, &b)).then(|| secret_text(&a));
         a.set_text("");
         b.set_text("");
         if let Some(f) = answer.borrow_mut().take() {

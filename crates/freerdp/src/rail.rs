@@ -12,12 +12,11 @@
 
 use std::sync::atomic::{AtomicPtr, Ordering};
 
-use crate::handler::Rect;
 use crate::session::{guard, state};
 use crate::sys;
 
-/// Most rectangles a window order may carry that we pass on (Windows sends a handful).
-const MAX_RECTS: usize = 256;
+/// Most window ids a z-order may carry that we pass on.
+const MAX_Z_ORDER: usize = 256;
 
 /// A remote window's state, as one order describes it: fields the order doesn't carry
 /// are `None` (they keep their earlier values).
@@ -37,11 +36,13 @@ pub struct RailWindow {
     /// The client area: its top-left (remote desktop coordinates) and its size.
     pub client_offset: Option<(i32, i32)>,
     pub client_size: Option<(u32, u32)>,
-    /// The window's shape (rectangles relative to the window); empty: none sent.
-    pub window_rects: Option<Vec<Rect>>,
-    /// What of it is visible, relative to `visible_offset`.
+    /// How many rectangles the window's shape has (they aren't used: only counted, for
+    /// the `--debug=rail` log).
+    pub window_rects: Option<u32>,
+    /// What of it is visible: relative to `visible_offset`, and how many rectangles
+    /// (counted only, as `window_rects`).
     pub visible_offset: Option<(i32, i32)>,
-    pub visibility_rects: Option<Vec<Rect>>,
+    pub visibility_rects: Option<u32>,
     /// Field flags of the order (`WINDOW_ORDER_FIELD_*`), for diagnostics.
     pub fields: u32,
 }
@@ -61,6 +62,10 @@ pub enum RailEvent {
     /// The desktop is hooked again (after a monitor layout, or a reconnect), the program
     /// still running: Windows may have started its work areas over.
     Rehooked,
+    /// After an auto-reconnect the server sends every window again: it began (`begin`)
+    /// or finished (MS-RDPERP's ARC began and completed). A window it didn't send is
+    /// gone, closed while the connection was down.
+    Resync { begin: bool },
     /// The program could not be started (MS-RDPERP `RAIL_EXEC_E_*`), or started (0).
     ExecResult { code: u16, raw: u32, program: String },
     /// The user started moving or resizing a window from its remote frame (`start`), or
@@ -243,16 +248,6 @@ unsafe fn text(s: &sys::RAIL_UNICODE_STRING) -> String {
     String::from_utf16_lossy(&units[..end])
 }
 
-unsafe fn rects(p: *const sys::RECTANGLE_16, n: u32) -> Vec<Rect> {
-    if p.is_null() {
-        return Vec::new();
-    }
-    std::slice::from_raw_parts(p, (n as usize).min(MAX_RECTS))
-        .iter()
-        .map(|r| Rect { x: r.left as i32, y: r.top as i32, width: r.right.saturating_sub(r.left) as i32, height: r.bottom.saturating_sub(r.top) as i32 })
-        .collect()
-}
-
 /// The order's fields as a [`RailWindow`].
 unsafe fn window(info: &sys::WINDOW_ORDER_INFO, s: &sys::WINDOW_STATE_ORDER) -> RailWindow {
     let f = info.fieldFlags;
@@ -267,9 +262,9 @@ unsafe fn window(info: &sys::WINDOW_ORDER_INFO, s: &sys::WINDOW_STATE_ORDER) -> 
         size: has(sys::WINDOW_ORDER_FIELD_WND_SIZE).then_some((s.windowWidth, s.windowHeight)),
         client_offset: has(sys::WINDOW_ORDER_FIELD_CLIENT_AREA_OFFSET).then_some((s.clientOffsetX, s.clientOffsetY)),
         client_size: has(sys::WINDOW_ORDER_FIELD_CLIENT_AREA_SIZE).then_some((s.clientAreaWidth, s.clientAreaHeight)),
-        window_rects: has(sys::WINDOW_ORDER_FIELD_WND_RECTS).then(|| rects(s.windowRects, s.numWindowRects)),
+        window_rects: has(sys::WINDOW_ORDER_FIELD_WND_RECTS).then_some(s.numWindowRects),
         visible_offset: has(sys::WINDOW_ORDER_FIELD_VIS_OFFSET).then_some((s.visibleOffsetX, s.visibleOffsetY)),
-        visibility_rects: has(sys::WINDOW_ORDER_FIELD_VISIBILITY).then(|| rects(s.visibilityRects, s.numVisibilityRects)),
+        visibility_rects: has(sys::WINDOW_ORDER_FIELD_VISIBILITY).then_some(s.numVisibilityRects),
         fields: f,
     }
 }
@@ -391,13 +386,22 @@ unsafe extern "C" fn monitored_desktop(ctx: *mut sys::rdpContext, info: *const s
     guard(1, || {
         let f = (*info).fieldFlags;
         let d = &*d;
+        let began = f & sys::WINDOW_ORDER_FIELD_DESKTOP_ARC_BEGAN != 0;
+        let completed = f & sys::WINDOW_ORDER_FIELD_DESKTOP_ARC_COMPLETED != 0;
+        // Both in one order: no window was sent in between, so none can be told gone.
+        if began && !completed {
+            emit(ctx, RailEvent::Resync { begin: true });
+        }
         let active = (f & sys::WINDOW_ORDER_FIELD_DESKTOP_ACTIVE_WND != 0).then_some(d.activeWindowId);
         let z_order = (f & sys::WINDOW_ORDER_FIELD_DESKTOP_ZORDER != 0 && !d.windowIds.is_null())
-            .then(|| std::slice::from_raw_parts(d.windowIds, (d.numWindowIds as usize).min(MAX_RECTS)).to_vec());
+            .then(|| std::slice::from_raw_parts(d.windowIds, (d.numWindowIds as usize).min(MAX_Z_ORDER)).to_vec());
         if active.is_some() || z_order.is_some() {
             emit(ctx, RailEvent::Desktop { active, z_order });
         }
-        if f & sys::WINDOW_ORDER_FIELD_DESKTOP_ARC_COMPLETED != 0 {
+        if completed && !began {
+            emit(ctx, RailEvent::Resync { begin: false });
+        }
+        if completed {
             let channel = &state(ctx).rail;
             let rail = channel.ptr.load(Ordering::Acquire);
             if rail.is_null() {

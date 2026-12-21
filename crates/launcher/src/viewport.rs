@@ -16,7 +16,7 @@ use std::rc::{Rc, Weak};
 use glow::HasContext;
 use gtk::prelude::*;
 use gtk::{gdk, glib};
-use hostproto::{shm, Channel, Rect, Scaling, ToApp, ToSession};
+use hostproto::{shm, Channel, Locks, Rect, Scaling, ToApp, ToSession};
 
 const VERTEX: &str = "#version 300 es
 out vec2 uv;
@@ -27,9 +27,10 @@ void main() {
 }";
 
 // The buffers hold BGRX bytes, uploaded as RGBA: swap red and blue back here. The
-// statistics panel (`panel`) keeps its alpha, premultiplied.
+// statistics panel (`panel`) keeps its alpha, premultiplied. Sampled at highp: mediump
+// may be 16-bit floats, too coarse for a texture wider than 2048 pixels.
 const FRAGMENT: &str = "#version 300 es
-precision mediump float;
+precision highp float;
 in vec2 uv;
 uniform sampler2D tex;
 uniform bool panel;
@@ -177,6 +178,11 @@ struct Inner {
     focused: Cell<bool>,
     /// The window whose shortcuts we hold, to give them back.
     inhibited: RefCell<Option<gdk::Toplevel>>,
+    /// The area got no GLES 3 context (or couldn't set it up): the session is asked to
+    /// show itself in a window of its own instead.
+    gl_failed: Cell<bool>,
+    /// The keyboard whose lock keys the session follows, and our watches on them.
+    lock_watch: RefCell<Option<(gdk::Device, Vec<glib::SignalHandlerId>)>>,
 }
 
 impl Drop for Inner {
@@ -184,6 +190,11 @@ impl Drop for Inner {
     fn drop(&mut self) {
         if let Some(t) = self.inhibited.get_mut().take() {
             t.restore_system_shortcuts();
+        }
+        if let Some((d, ids)) = self.lock_watch.get_mut().take() {
+            for id in ids {
+                d.disconnect(id);
+            }
         }
     }
 }
@@ -255,6 +266,8 @@ impl Viewport {
             capture: Cell::new(false),
             focused: Cell::new(false),
             inhibited: RefCell::new(None),
+            gl_failed: Cell::new(false),
+            lock_watch: RefCell::new(None),
         });
         let v = Viewport { inner };
         if std::env::var_os("RUSTYTSC_TAB_STATS").is_some_and(|s| s == "1") {
@@ -304,7 +317,8 @@ impl Viewport {
 
     /// Called with the session's first message: whether it shows itself in windows of
     /// its own (several monitors, RemoteApp) rather than here, and whether it asks for
-    /// full screen.
+    /// full screen. Called again with `true` once the session has moved to a window of
+    /// its own because this view can't draw (no OpenGL ES 3): its place can go.
     pub fn on_hello(&self, f: impl Fn(bool, bool) + 'static) {
         *self.inner.on_hello.borrow_mut() = Some(Box::new(f));
     }
@@ -519,6 +533,12 @@ impl Viewport {
             }
         };
         loop {
+            // Nothing more is read once the tab is closed, by a message or before: what a
+            // session of another version sends after its Hello would be read with this
+            // version's layouts, and obeyed.
+            if self.inner.closed.get() {
+                return false;
+            }
             let next = self.inner.chan.borrow_mut().try_next::<ToApp>();
             match next {
                 Ok(Some(m)) => self.message(m),
@@ -534,14 +554,22 @@ impl Viewport {
 
     fn closed(&self) -> bool {
         if !self.inner.closed.replace(true) {
-            // Pastes waiting for it get nothing.
+            // Pastes waiting for it get nothing, and its remote copy leaves the clipboard.
             self.inner.clip_waits.borrow_mut().clear();
+            crate::clipboard::session_closed(self);
             // Its tab or window goes next: not with the remote cursor (often hidden as
             // the session ends) left on the pointer.
             self.reset_cursor();
-            if let Some(f) = self.inner.on_closed.borrow().as_ref() {
-                f();
-            }
+            // Called from the main loop, not from here: this may run inside a handler
+            // (render, with the GL state borrowed, sends a Release), and the tab or
+            // window going now would unrealize the area under it, whose handler then
+            // can't borrow that state (a panic across GTK's C frames ends the app).
+            let me = self.clone();
+            glib::idle_add_local_once(move || {
+                if let Some(f) = me.inner.on_closed.borrow().as_ref() {
+                    f();
+                }
+            });
         }
         false
     }
@@ -618,6 +646,11 @@ impl Viewport {
             ToApp::Attached => {
                 inner.detached.set(false);
                 self.update_shortcuts();
+                // It ignored our focus while in its own windows: it has the keyboard here
+                // again, with the lock keys as they are now.
+                if inner.focused.get() {
+                    self.send(&ToSession::Focus { focused: true, keys: Vec::new(), locks: self.locks() });
+                }
                 // A new pool comes once the session knows the tab's size.
                 inner.sent_size.set((0, 0));
                 self.send_size();
@@ -630,6 +663,16 @@ impl Viewport {
                 if inner.panel.borrow_mut().take().is_some() {
                     if let Some(f) = inner.on_stats.borrow().as_ref() {
                         f(false);
+                    }
+                }
+                // Moved because we can't draw it: its blank tab or window goes, the link
+                // stays (as for a session that shows itself from the start).
+                if inner.gl_failed.get() {
+                    if let Some(f) = inner.on_hello.borrow().as_ref() {
+                        f(true, false);
+                    }
+                    if let Some(w) = crate::session_window::window_of(inner.area.upcast_ref::<gtk::Widget>()) {
+                        w.destroy();
                     }
                 }
             }
@@ -696,14 +739,27 @@ impl Viewport {
         let weak = Rc::downgrade(&self.inner);
         area.connect_realize(move |a| {
             a.make_current();
-            if let Some(e) = a.error() {
-                eprintln!("tab: no OpenGL ES for the tab: {e}");
-                return;
-            }
             let Some(inner) = weak.upgrade() else { return };
-            match unsafe { setup() } {
-                Ok(gl) => *inner.gl.borrow_mut() = Some(gl),
-                Err(e) => eprintln!("tab: {e}"),
+            let failed = match a.error() {
+                Some(e) => Some(format!("no OpenGL ES 3 for the tab: {e}")),
+                None => match unsafe { setup() } {
+                    Ok(gl) => {
+                        *inner.gl.borrow_mut() = Some(gl);
+                        None
+                    }
+                    Err(e) => Some(e),
+                },
+            };
+            if let Some(e) = failed {
+                // Nothing could be drawn here: the session shows itself in a window of
+                // its own, which falls back to shared memory by itself.
+                eprintln!("tab: {e}; the session moves to a window of its own");
+                inner.gl_failed.set(true);
+                let me = Viewport { inner };
+                if !me.inner.detached.get() {
+                    me.send(&ToSession::Detach(hostproto::Detach::Window));
+                }
+                return;
             }
             // A new texture (the widget moved to another window): draw the picture on
             // screen again, whole, unless a newer one waits.
@@ -927,7 +983,9 @@ impl Viewport {
         let me = self.downgrade();
         focus.connect_enter(move |_| {
             if let Some(me) = me.upgrade() {
-                me.send(&ToSession::Focus { focused: true, keys: Vec::new() });
+                // The remote computer's Num, Caps and Scroll Lock follow ours.
+                me.watch_locks();
+                me.send(&ToSession::Focus { focused: true, keys: Vec::new(), locks: me.locks() });
                 me.inner.focused.set(true);
                 me.update_shortcuts();
             }
@@ -935,7 +993,7 @@ impl Viewport {
         let me = self.downgrade();
         focus.connect_leave(move |_| {
             if let Some(me) = me.upgrade() {
-                me.send(&ToSession::Focus { focused: false, keys: Vec::new() });
+                me.send(&ToSession::Focus { focused: false, keys: Vec::new(), locks: me.locks() });
                 me.inner.focused.set(false);
                 me.update_shortcuts();
             }
@@ -1019,6 +1077,54 @@ impl Viewport {
             glib::Propagation::Stop
         });
         area.add_controller(scroll);
+    }
+
+    /// The seat's keyboard, whose lock keys the session follows.
+    fn keyboard(&self) -> Option<gdk::Device> {
+        self.inner.area.display().default_seat()?.keyboard()
+    }
+
+    /// The lock keys of the seat's keyboard now (all off if there is none).
+    fn locks(&self) -> Locks {
+        let d = self.inner.lock_watch.borrow().as_ref().map(|(d, _)| d.clone()).or_else(|| self.keyboard());
+        d.map_or_else(Locks::default, |d| Locks { caps: d.is_caps_locked(), num: d.is_num_locked(), scroll: d.is_scroll_locked() })
+    }
+
+    /// Tell the session when a lock key changes while we have the keyboard (once set
+    /// up, it follows that keyboard for good).
+    ///
+    /// The change is told after the key that made it. GDK's Wayland backend notifies a
+    /// lock change while it reads the compositor's events, but only queues the key
+    /// press that came just before it, to be handed out after that read (gdkseat-wayland.c
+    /// `keyboard_handle_modifiers`, `deliver_key_event`; gdkeventsource.c). Told at
+    /// once, the session would set the server's lock before the key reached it, and the
+    /// key would then turn it back off: in a tab, a lock key could never turn a lock on.
+    /// An idle callback runs after the queued key, whose event source has a higher
+    /// priority, so the session hears the key and then the lock, as in its own window.
+    fn watch_locks(&self) {
+        let Some(d) = self.keyboard() else { return };
+        if self.inner.lock_watch.borrow().as_ref().is_some_and(|(w, _)| *w == d) {
+            return;
+        }
+        let ids = ["caps-lock-state", "num-lock-state", "scroll-lock-state"]
+            .into_iter()
+            .map(|name| {
+                let me = self.downgrade();
+                d.connect_notify_local(Some(name), move |_, _| {
+                    let me = me.clone();
+                    glib::idle_add_local_once(move || {
+                        if let Some(me) = me.upgrade().filter(|me| me.inner.focused.get()) {
+                            me.send(&ToSession::Locks(me.locks()));
+                        }
+                    });
+                })
+            })
+            .collect();
+        if let Some((old, ids)) = self.inner.lock_watch.replace(Some((d, ids))) {
+            for id in ids {
+                old.disconnect(id);
+            }
+        }
     }
 
     /// The pointer at `x`, `y` (logical pixels in the area): to device pixels, then to the
@@ -1182,15 +1288,34 @@ fn panel_rect(at: (u32, u32), size: (u32, u32), k: f64) -> (i32, i32, i32, i32) 
 /// of them uploads the same picture at a bounded cost.
 const MAX_DAMAGE: usize = 16;
 
+/// Keep merged damage cheap to upload: a rectangle inside another goes (the same one,
+/// frame after frame, is the usual case), and the box around them all replaces them
+/// once they are more than [`MAX_DAMAGE`] or cover at least its area together. Every
+/// pixel listed before is still covered.
 fn cap_damage(all: &mut Vec<Rect>) {
-    if all.len() <= MAX_DAMAGE {
-        return;
+    let inside = |a: &Rect, b: &Rect| {
+        let (ax1, ay1) = (u64::from(a.x) + u64::from(a.width), u64::from(a.y) + u64::from(a.height));
+        let (bx1, by1) = (u64::from(b.x) + u64::from(b.width), u64::from(b.y) + u64::from(b.height));
+        b.x <= a.x && b.y <= a.y && ax1 <= bx1 && ay1 <= by1
+    };
+    let mut kept: Vec<Rect> = Vec::with_capacity(all.len());
+    for r in all.drain(..) {
+        if r.width == 0 || r.height == 0 || kept.iter().any(|k| inside(&r, k)) {
+            continue;
+        }
+        kept.retain(|k| !inside(k, &r));
+        kept.push(r);
     }
+    *all = kept;
+    let area: u64 = all.iter().map(|r| u64::from(r.width) * u64::from(r.height)).sum();
     let x = all.iter().map(|r| r.x).min().unwrap_or(0);
     let y = all.iter().map(|r| r.y).min().unwrap_or(0);
     let right = all.iter().map(|r| r.x.saturating_add(r.width)).max().unwrap_or(0);
     let bottom = all.iter().map(|r| r.y.saturating_add(r.height)).max().unwrap_or(0);
-    *all = vec![Rect { x, y, width: right - x, height: bottom - y }];
+    let boxed = Rect { x, y, width: right - x, height: bottom - y };
+    if all.len() > MAX_DAMAGE || (all.len() > 1 && area >= u64::from(boxed.width) * u64::from(boxed.height)) {
+        *all = vec![boxed];
+    }
 }
 
 /// Copy `damage` of buffer `b` into the texture (all of it when the size changed).
@@ -1246,22 +1371,43 @@ mod tests {
     #[test]
     fn damage_stays_bounded() {
         let r = |x, y, width, height| Rect { x, y, width, height };
-        let mut all: Vec<Rect> = (0..MAX_DAMAGE as u32).map(|i| r(i, 0, 1, 1)).collect();
+        let mut all: Vec<Rect> = (0..MAX_DAMAGE as u32).map(|i| r(2 * i, 0, 1, 1)).collect();
         cap_damage(&mut all);
         assert_eq!(all.len(), MAX_DAMAGE);
         all.push(r(100, 50, 20, 10));
         cap_damage(&mut all);
         assert_eq!(all, vec![r(0, 0, 120, 60)]);
-        // Thousands of frames still end up as one rectangle.
+        // Thousands of frames stay a couple of rectangles: the same one each time.
         for _ in 0..10_000 {
             all.extend([r(5, 5, 1280, 720); 4]);
             cap_damage(&mut all);
             assert!(all.len() <= MAX_DAMAGE);
         }
-        assert_eq!(all, vec![r(0, 0, 1285, 725)]);
-        let mut big = vec![r(u32::MAX - 1, 0, 10, 1); MAX_DAMAGE + 1];
+        assert_eq!(all, vec![r(0, 0, 120, 60), r(5, 5, 1280, 720)]);
+        let mut big: Vec<Rect> = (0..=MAX_DAMAGE as u32).map(|i| r(u32::MAX - 1 - i, 0, 10, 1)).collect();
         cap_damage(&mut big);
-        assert_eq!(big, vec![r(u32::MAX - 1, 0, 1, 1)]);
+        assert_eq!(big, vec![r(u32::MAX - 1 - MAX_DAMAGE as u32, 0, MAX_DAMAGE as u32 + 1, 1)]);
+    }
+
+    #[test]
+    fn merged_damage_lists_each_area_once() {
+        let r = |x, y, width, height| Rect { x, y, width, height };
+        // A scaled tab in the background: the whole view, frame after frame.
+        let mut all = vec![r(0, 0, 3840, 2160); 16];
+        cap_damage(&mut all);
+        assert_eq!(all, vec![r(0, 0, 3840, 2160)]);
+        // Inside another: gone, whichever came first.
+        let mut all = vec![r(10, 10, 5, 5), r(0, 0, 100, 100), r(20, 20, 1, 1), r(500, 500, 10, 10)];
+        cap_damage(&mut all);
+        assert_eq!(all, vec![r(0, 0, 100, 100), r(500, 500, 10, 10)]);
+        // Overlapping halves that cover their box together: the box.
+        let mut all = vec![r(0, 0, 60, 100), r(40, 0, 60, 100)];
+        cap_damage(&mut all);
+        assert_eq!(all, vec![r(0, 0, 100, 100)]);
+        // Empty ones carry nothing.
+        let mut all = vec![r(5, 5, 0, 10), r(1, 1, 2, 2)];
+        cap_damage(&mut all);
+        assert_eq!(all, vec![r(1, 1, 2, 2)]);
     }
 
     #[test]

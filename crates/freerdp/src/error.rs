@@ -20,6 +20,9 @@ pub enum Error {
     Context,
     #[error("session thread failed: {0}")]
     Thread(String),
+    /// The handler stopped asking for credentials after too many rejected sign-ins.
+    #[error("the sign-in was rejected too many times")]
+    TooManyAttempts,
 }
 
 impl Error {
