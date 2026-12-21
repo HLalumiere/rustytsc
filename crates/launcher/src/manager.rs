@@ -116,7 +116,8 @@ impl Manager {
         m.build();
         crate::window::fix_app_id(m.win.upcast_ref());
         crate::surfaces::fix_popups(m.win.upcast_ref());
-        // Open the directory (the keyring, else its password), then fill the tree.
+        // Open the directory (the keyring, else its password), then fill the tree. The
+        // keyring is asked off the main thread: until it answers, the left side says so.
         let me = Rc::downgrade(&m);
         launcher.open_directory(
             None,
@@ -205,6 +206,8 @@ impl Manager {
                     }
                 }),
             );
+            // Shows that it is being opened, while the keyring is asked.
+            m.reload();
         });
         self.action("new-connection", |m| m.new_entry(Kind::Connection));
         self.action("new-group", |m| m.new_entry(Kind::Group));
@@ -375,6 +378,14 @@ impl Manager {
         open.set_action_name(Some("win.unlock"));
         closed.set_child(Some(&open));
         self.left.add_named(&closed, Some("closed"));
+        // Being opened off the main thread (the keyring may be showing its unlock prompt).
+        let opening = adw::StatusPage::builder().icon_name("folder-remote-symbolic").title("Opening the directory").description("Your connections directory is being opened. If your desktop keyring asks to be unlocked, answer it there.").build();
+        let spinner = gtk::Spinner::new();
+        spinner.set_spinning(true);
+        spinner.set_size_request(32, 32);
+        spinner.set_halign(gtk::Align::Center);
+        opening.set_child(Some(&spinner));
+        self.left.add_named(&opening, Some("opening"));
         self.left.set_size_request(300, -1);
 
         // The right side: running sessions, then the selected entry.
@@ -636,7 +647,9 @@ impl Manager {
         }
         let Some(s) = store.as_ref() else {
             drop(store);
-            let page = if l.is_locked() {
+            let page = if l.is_opening() {
+                "opening"
+            } else if l.is_locked() {
                 "locked"
             } else if directory::default_path().exists() {
                 "closed"

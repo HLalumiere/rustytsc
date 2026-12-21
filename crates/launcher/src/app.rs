@@ -858,33 +858,35 @@ impl Launcher {
     }
 
     /// A new, empty directory: opened by the keyring, else by a password asked for here.
+    /// The keyring is asked off the main thread (see [`open_directory`](Self::open_directory)).
     pub fn create_directory(self: &Rc<Self>, then: impl FnOnce(bool) + 'static) {
+        if self.opening.borrow().is_some() {
+            return self.after_opening(Box::new(move |l| l.ensure_directory(then)));
+        }
         let path = directory::default_path();
-        match directory::Store::create(&path, directory::Directory::new(), Some(&directory::keyring::Keyring), None) {
-            Ok(mut s) => match s.save() {
-                Ok(()) => {
-                    *self.directory.borrow_mut() = Some(s);
-                    then(true)
-                }
-                Err(e) => {
-                    self.show_error(&format!("Couldn't create the connections directory: {e}"), None, None);
-                    then(false)
-                }
-            },
+        let work = {
+            let path = path.clone();
+            move || directory::Store::create(&path, directory::Directory::new(), Some(&directory::keyring::Keyring), None).and_then(|mut s| s.save().map(|_| s))
+        };
+        self.off_main(work, move |l, r| match r {
+            Ok(s) => {
+                *l.directory.borrow_mut() = Some(s);
+                then(true)
+            }
             Err(directory::Error::Keyring(why)) => {
-                let me = self.me.clone();
+                let me = l.me.clone();
                 let d = prompts::new_directory_password(&why, move |pw| {
                     let Some(l) = me.upgrade() else { return };
                     let Some(pw) = pw else { return then(false) };
                     l.create_with_password(path, pw, Box::new(then));
                 });
-                prompts::present(&d, self.parent(None).as_ref());
+                prompts::present(&d, l.parent(None).as_ref());
             }
             Err(e) => {
-                self.show_error(&format!("Couldn't create the connections directory: {e}"), None, None);
+                l.show_error(&format!("Couldn't create the connections directory: {e}"), None, None);
                 then(false)
             }
-        }
+        });
     }
 
     /// `--connect=Group/Name`: open the directory (asking for its password if the
@@ -930,11 +932,19 @@ impl Launcher {
         match password {
             // A password typed: its key derivation runs off the main thread.
             Some(pw) => self.off_main(move || open(Some(pw.as_str())), move |l, r| l.opened(r, locked, then)),
-            // The keyring alone is still asked here: it answers at once unless it must
-            // be unlocked first, and callers (the manager filling its tree as it opens,
-            // among others) expect the directory open when this returns.
-            None => self.opened(open(None), locked, then),
+            // Locked: the keyring isn't asked, so the answer (its password is needed)
+            // comes at once.
+            None if locked => self.opened(open(None), locked, then),
+            // The keyring, off the main thread too: libsecret's calls return only once
+            // an unlock prompt it shows is answered, and the main loop draws the
+            // sessions shown here meanwhile.
+            None => self.off_main(move || open(None), move |l, r| l.opened(r, locked, then)),
         }
+    }
+
+    /// Whether the directory is being opened or created off the main thread.
+    pub fn is_opening(&self) -> bool {
+        self.opening.borrow().is_some()
     }
 
     /// While the directory is being opened or created off the main thread, keep `call`
@@ -945,9 +955,10 @@ impl Launcher {
         }
     }
 
-    /// Run `work` (opening or creating the directory with a password: Argon2id, 64 MiB,
-    /// a few hundred milliseconds) off the main thread, which draws the sessions shown
-    /// in tabs, then `done` with its result here. Calls that need the directory
+    /// Run `work` (opening or creating the directory: the keyring, which may wait for
+    /// its unlock prompt, or a password's Argon2id, 64 MiB, a few hundred milliseconds)
+    /// off the main thread, which draws the sessions shown in tabs and windows, then
+    /// `done` with its result here. Calls that need the directory
     /// meanwhile wait, and run in order after `done`, as they would have run after a
     /// main loop blocked for that long.
     fn off_main<T: Send + 'static>(self: &Rc<Self>, work: impl FnOnce() -> Result<T, directory::Error> + Send + 'static, done: impl FnOnce(&Rc<Self>, Result<T, directory::Error>) + 'static) {
