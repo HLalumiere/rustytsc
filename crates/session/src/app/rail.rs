@@ -63,6 +63,9 @@ pub(crate) struct Remote {
     icons: [Option<freerdp::RailIcon>; 2],
     /// Windows cloaked it: hidden, whatever its show state.
     cloaked: bool,
+    /// Its toplevel was on screen once: deleted, even hidden first, it may have been the
+    /// last.
+    was_shown: bool,
 }
 
 impl Remote {
@@ -843,7 +846,9 @@ impl App {
     /// toplevel, the session.
     fn rail_window_deleted(&mut self, id: u32) {
         let Some(rail) = self.rail.as_mut() else { return };
-        let was_toplevel = rail.windows.remove(&id).is_some_and(|r| matches!(r.local, Some(Local { role: Role::Toplevel(_), mapped: true, .. })));
+        // Hidden before its delete, it has no Wayland window by then; the check after
+        // LOGOFF_AFTER still sees any other window shown.
+        let was_toplevel = rail.windows.remove(&id).is_some_and(|r| r.was_shown);
         if was_toplevel && rail.toplevels() == 0 {
             self.rail_last_closed();
         }
@@ -1514,6 +1519,7 @@ impl App {
                     l.mapped = true;
                     if matches!(l.role, Role::Toplevel(_)) {
                         committed.push(*id);
+                        r.was_shown = true;
                     }
                 }
                 Err(e) => eprintln!("remoteapp: {e}"),
