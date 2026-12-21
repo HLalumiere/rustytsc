@@ -179,20 +179,20 @@ impl SavedFiles {
         Self(
             text.lines()
                 .filter_map(|l| l.split_once('\t'))
-                .filter(|(h, p)| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()) && p.starts_with('/'))
-                .map(|(h, p)| (h.to_string(), PathBuf::from(p)))
+                .filter(|(h, _)| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+                .filter_map(|(h, p)| Some((h.to_string(), parse_path(p)?)))
                 .collect(),
         )
     }
 
     pub fn to_text(&self) -> String {
-        self.0.iter().map(|(h, p)| format!("{h}\t{}\n", p.display())).collect()
+        self.0.iter().map(|(h, p)| format!("{h}\t{}\n", path_text(p))).collect()
     }
 
     /// Note that rustytsc wrote `data` to `path` (absolute; no newline or tab in it).
     pub fn record(&mut self, path: &Path, data: &[u8]) {
-        let s = path.to_string_lossy();
-        if !path.is_absolute() || s.contains(['\n', '\t', '\r']) {
+        use std::os::unix::ffi::OsStrExt;
+        if !path.is_absolute() || path.as_os_str().as_bytes().iter().any(|b| matches!(b, b'\n' | b'\t' | b'\r')) {
             return;
         }
         self.0.retain(|(_, p)| p != path);
@@ -217,6 +217,31 @@ impl SavedFiles {
     pub fn save(&self) -> Result<(), String> {
         write_private(&Self::file().ok_or("no home folder")?, self.to_text().as_bytes())
     }
+}
+
+/// A path as `saved-files` keeps it: as it is when it is text, else (a name that isn't
+/// UTF-8, from a Latin-1 share) `%` and the hex of its bytes, which no absolute path
+/// starts with.
+fn path_text(p: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    match p.to_str() {
+        Some(s) if !s.chars().any(char::is_control) => s.to_string(),
+        _ => format!("%{}", p.as_os_str().as_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>()),
+    }
+}
+
+/// A path from [`path_text`]; absolute only.
+fn parse_path(text: &str) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let p = match text.strip_prefix('%') {
+        None => PathBuf::from(text),
+        Some(hex) if hex.len() % 2 == 0 => {
+            let bytes = (0..hex.len()).step_by(2).map(|i| hex.get(i..i + 2).and_then(|b| u8::from_str_radix(b, 16).ok())).collect::<Option<Vec<u8>>>()?;
+            PathBuf::from(std::ffi::OsString::from_vec(bytes))
+        }
+        Some(_) => return None,
+    };
+    p.starts_with("/").then_some(p)
 }
 
 /// Whether the file at `path` is one rustytsc saved and nobody changed since.
@@ -311,6 +336,24 @@ mod tests {
         assert_eq!(s.0.len(), 1);
         assert_eq!(SavedFiles::parse(&s.to_text()), s);
         assert_eq!(SavedFiles::parse("junk\nzz\t/x\n"), SavedFiles::default());
+    }
+
+    #[test]
+    fn saved_files_keep_names_that_are_not_text() {
+        use std::os::unix::ffi::OsStrExt;
+        let mut s = SavedFiles::default();
+        // "Büro.rdp" in Latin-1, as on an old share.
+        let latin1 = Path::new(std::ffi::OsStr::from_bytes(b"/mnt/share/B\xfcro.rdp"));
+        s.record(latin1, b"full address:s:pc\n");
+        s.record(Path::new("/home/me/100%.rdp"), b"x");
+        let back = SavedFiles::parse(&s.to_text());
+        assert_eq!(back, s);
+        assert!(back.trusts(latin1, b"full address:s:pc\n"));
+        assert!(!back.trusts(Path::new("/mnt/share/B\u{FFFD}ro.rdp"), b"full address:s:pc\n"));
+        // Paths written before keep reading as they were; a bad or relative one is dropped.
+        let h = "0".repeat(64);
+        assert_eq!(SavedFiles::parse(&format!("{h}\t/a b.rdp\n")).0, [(h.clone(), PathBuf::from("/a b.rdp"))]);
+        assert_eq!(SavedFiles::parse(&format!("{h}\t%2\n{h}\t%zz\n{h}\t%78\n")), SavedFiles::default());
     }
 
     #[test]
