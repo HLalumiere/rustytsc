@@ -160,6 +160,9 @@ struct Win {
     scale: f64,
     /// Size the compositor asked for, if any (maximized, tiled, fullscreen).
     suggested: Option<(u32, u32)>,
+    /// The last configure left the window floating: not maximized, tiled or full
+    /// screen, so its size is ours to choose.
+    floating: bool,
     /// Current surface size in logical (compositor) pixels.
     size: (u32, u32),
     configured: bool,
@@ -630,6 +633,7 @@ impl App {
             _fractional: fractional,
             scale: 1.0,
             suggested: None,
+            floating: true,
             size: (0, 0),
             configured: false,
             fullscreen: fullscreen.is_some(),
@@ -1035,7 +1039,12 @@ impl App {
                 mark_opaque(compositor, surface, t, Some(win.size));
                 surface.frame(qh, surface.clone());
                 let started = Instant::now();
-                let drawn = g.draw(t, win.view.unwrap_or(full), out);
+                let src = win.view.unwrap_or(full);
+                let drawn = if parity_only((src.width as u32, src.height as u32), out) {
+                    g.draw_unscaled(t, src, out)
+                } else {
+                    g.draw(t, src, out)
+                };
                 shared.times.swap.add(started.elapsed());
                 match drawn {
                     Ok(()) => {
@@ -1236,7 +1245,11 @@ impl App {
         // The window shows its view (all of the desktop, or one monitor's area) scaled to
         // its size.
         let v = win.view.unwrap_or(Rect { x: 0, y: 0, width: dw as i32, height: dh as i32 });
-        let (sw, sh) = (win.size.0.max(1) as f64, win.size.1.max(1) as f64);
+        let (mut sw, mut sh) = (win.size.0.max(1) as f64, win.size.1.max(1) as f64);
+        // Only a parity pixel wider: drawn 1:1 (on the GPU path), so mapped 1:1.
+        if self.gpu.is_some() && win.gl.is_some() && parity_only((v.width as u32, v.height as u32), device_size(win)) {
+            (sw, sh) = (v.width as f64 / win.scale, v.height as f64 / win.scale);
+        }
         let cx = (v.x as f64 + x * v.width as f64 / sw).floor().clamp(0.0, (dw - 1.0).max(0.0));
         let cy = (v.y as f64 + y * v.height as f64 / sh).floor().clamp(0.0, (dh - 1.0).max(0.0));
         (cx as i32, cy as i32)
@@ -1457,6 +1470,7 @@ impl CompositorHandler for App {
         if ours && self.fractional.is_none() {
             if let Some(win) = self.win.as_mut() {
                 win.scale = factor.max(1) as f64;
+                forget_floating_size(win);
             }
             self.apply_size();
             // A window the compositor sizes (maximized, full screen) keeps its logical
@@ -1501,6 +1515,17 @@ impl CompositorHandler for App {
     }
 }
 
+impl App {
+    /// A signal asked the session to end (`signals`): disconnect, as closing the window
+    /// does, or end at once before there is a session.
+    pub fn end_by_signal(&mut self) {
+        match &self.session {
+            Some(s) => s.disconnect(),
+            None => self.ended = Some(DisconnectReason::Local),
+        }
+    }
+}
+
 impl WindowHandler for App {
     /// Closing the window disconnects; the loop exits when the session reports it ended.
     fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, window: &Window) {
@@ -1532,6 +1557,7 @@ impl WindowHandler for App {
         let came_back = activated && !win.activated && win.configured && win.fullscreen;
         win.activated = activated;
         win.suggested = suggested;
+        win.floating = !(c.is_fullscreen() || c.is_maximized() || c.is_tiled_left() || c.is_tiled_right() || c.is_tiled_top() || c.is_tiled_bottom());
         let first = !win.configured;
         // A configure (for example leaving fullscreen) can come with the compositor dropping
         // the frame callback we wait for; never stay blocked on it.
@@ -1904,6 +1930,7 @@ impl Dispatch<WpFractionalScaleV1, wl_surface::WlSurface> for App {
             let win = app.win.iter_mut().chain(app.extras.iter_mut()).find(|w| w.window.wl_surface() == surface);
             if let Some(win) = win {
                 win.scale = scale.max(1) as f64 / 120.0;
+                forget_floating_size(win);
             }
             app.apply_size();
             app.follow_window_size();
@@ -1934,6 +1961,28 @@ delegate_simple!(App, WpFractionalScaleManagerV1, 1);
 /// pixels, shrunk (keeping its shape) to fit `max` (logical) if given, so a window that
 /// leaves fullscreen keeps its title bar on screen. Without a viewport the surface can
 /// only be the buffer size.
+/// The window is only the parity pixel wider than the picture it shows (`view`), in
+/// device pixels: MS-RDPEDISP wants an even desktop width, so an odd-width window gets a
+/// desktop one pixel narrower. That is drawn 1:1 with a black column, not stretched by a
+/// pixel, which blurs every column (issue #28).
+fn parity_only(view: (u32, u32), out: (u32, u32)) -> bool {
+    view.0.is_multiple_of(2) && out.0 == view.0 + 1 && out.1 == view.1
+}
+
+/// The window's size in device pixels, as the GPU path draws it.
+fn device_size(win: &Win) -> (u32, u32) {
+    (((win.size.0 as f64 * win.scale).round() as u32).max(1), ((win.size.1 as f64 * win.scale).round() as u32).max(1))
+}
+
+/// A new scale: a floating window's last configured size was for the old one (sway
+/// keeps repeating the size it first mapped at), so the desktop's size over the new
+/// scale takes its place, 1:1 (issue #22). A window the compositor sizes keeps its size.
+fn forget_floating_size(win: &mut Win) {
+    if win.floating {
+        win.suggested = None;
+    }
+}
+
 fn size_win(win: &mut Win, dw: u32, dh: u32, max: Option<(u32, u32)>) {
     let (vw, vh) = win.view.map_or((dw, dh), |v| (v.width.max(1) as u32, v.height.max(1) as u32));
     match &win.viewport {
@@ -2090,6 +2139,19 @@ fn drawn_area(frame: &freerdp::GfxFrame, desk: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn only_the_parity_pixel_is_drawn_one_to_one() {
+        use super::parity_only;
+        // B2: a 1001x701 window, a 1000x701 desktop.
+        assert!(parity_only((1000, 701), (1001, 701)));
+        // Same size, or really different: scaled as before.
+        assert!(!parity_only((1000, 700), (1000, 700)));
+        assert!(!parity_only((1000, 700), (1002, 700)));
+        assert!(!parity_only((1000, 700), (1001, 701)));
+        // An odd desktop (not one we asked for) one narrower isn't the parity pixel.
+        assert!(!parity_only((999, 700), (1000, 700)));
+    }
 
     #[test]
     fn frames_wait_only_for_windows_that_will_draw_them() {

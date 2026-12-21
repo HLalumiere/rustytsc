@@ -329,6 +329,12 @@ pub(crate) struct State {
     logon_retry: AtomicBool,
     /// The connection got as far as post-connect at least once.
     connected_once: AtomicBool,
+    /// The server's Close of a sound stream, noted as channel data comes in (see
+    /// [`crate::sndclose`]).
+    pub(crate) sound_close: crate::sndclose::Watch,
+    /// FreeRDP's own handler of incoming channel data, which [`receive_channel_data`]
+    /// passes everything on to.
+    receive_next: Mutex<sys::pReceiveChannelData>,
 }
 
 impl State {
@@ -394,6 +400,8 @@ fn run(settings: Settings, handler: Box<dyn Handler>, rx: Receiver<Command>, sha
         files: shared.files.clone(),
         logon_retry: AtomicBool::new(false),
         connected_once: AtomicBool::new(false),
+        sound_close: Default::default(),
+        receive_next: Mutex::new(None),
     }));
     // A rejected sign-in tries again with a fresh context, the password cleared so FreeRDP
     // asks for credentials, as mstsc does (up to MAX_LOGON_ATTEMPTS in all). A fresh
@@ -856,6 +864,16 @@ unsafe fn install_callbacks(ctx: *mut sys::rdpContext, instance: *mut sys::freer
         i.PostDisconnect = Some(post_disconnect);
     }
 
+    // Incoming channel data passes us first, for the server's Close of a sound stream,
+    // which FreeRDP's rdpsnd doesn't pass on to its device (issue #26).
+    let st = state(ctx);
+    st.sound_close.reset();
+    // (Each attempt has a fresh instance; one already ours mustn't chain to itself.)
+    if i.ReceiveChannelData.map(|f| f as *const ()) != Some(receive_channel_data as *const ()) {
+        *st.receive_next.lock().unwrap_or_else(PoisonError::into_inner) = i.ReceiveChannelData;
+        i.ReceiveChannelData = Some(receive_channel_data);
+    }
+
     // Replace every interactive default. FreeRDP's are terminal prompts on stdin, which
     // would bypass the Handler.
     i.AuthenticateEx = Some(authenticate_ex);
@@ -869,6 +887,26 @@ unsafe fn install_callbacks(ctx: *mut sys::rdpContext, instance: *mut sys::freer
     // FreeRDP's versions fall back to a stdin prompt. Leaving it unset makes Entra ID
     // (AAD) sign-in fail cleanly until the browser flow exists (milestone M5).
     i.GetAccessToken = None;
+}
+
+/// The instance's `ReceiveChannelData` (transport thread): note a sound stream's Close
+/// (see [`crate::sndclose`]), then hand the chunk to FreeRDP's own handler.
+unsafe extern "C" fn receive_channel_data(instance: *mut sys::freerdp, channel: u16, data: *const u8, size: usize, flags: u32, total: usize) -> sys::BOOL {
+    let st = state_of(instance);
+    guard((), || {
+        if data.is_null() {
+            return;
+        }
+        let name = sys::freerdp_channels_get_name_by_id(instance, channel);
+        if !name.is_null() {
+            st.sound_close.chunk(std::ffi::CStr::from_ptr(name).to_bytes(), std::slice::from_raw_parts(data, size), flags, total);
+        }
+    });
+    let next = *st.receive_next.lock().unwrap_or_else(PoisonError::into_inner);
+    match next {
+        Some(f) => f(instance, channel, data, size, flags, total),
+        None => 0,
+    }
 }
 
 /// Panics must not unwind into C.
@@ -963,6 +1001,10 @@ unsafe extern "C" fn pre_connect(instance: *mut sys::freerdp) -> sys::BOOL {
         }
         let mut s = SettingsRef::from_raw((*ctx).settings);
         if s.set_u32(sys::FreeRDP_Settings_Keys_UInt32::FreeRDP_OsMajorType, sys::OSMAJORTYPE_UNIX).is_err() {
+            return 0;
+        }
+        // H.264 off means AVC444 off, whichever source of settings came last (issue #32).
+        if s.no_avc444_without_h264().is_err() {
             return 0;
         }
         // Like Windows: Kerberos needs a host name for the TERMSRV/<host> SPN, so for an IP

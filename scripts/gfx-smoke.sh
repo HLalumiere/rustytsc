@@ -395,19 +395,16 @@ if want D3; then
         fi
         [ -n "$CONN" ] && end_session
         # H.264 off in the file: the client's capabilities say so (8.1 without AVC420; 10.x
-        # with AVC disabled), and the server may not send it. With "rustytsc h264:i:0" alone
-        # the 10.x sets still allow it (FreeRDP disables AVC there only with AVC444 off too):
-        # a SKIP naming the issue while the 8.1 set holds; with AVC444 off as well, the
-        # control.
+        # with AVC disabled), and the server may not send it. "rustytsc h264:i:0" alone
+        # turns AVC444 off too, since FreeRDP disables AVC on the 10.x sets only with
+        # AVC444 off (issue #32); with AVC444 off as well in the file, the control.
         session D3b "screen mode id:i:1" "rustytsc h264:i:0"
         if connected && gfx_up; then
-            adv=$(mine | grep -a "^graphics: the client advertises ")
             if mine | grep -aq "^graphics: version .* confirmed .*AVC420 no$"; then
                 pass "D3b: H.264 off in the file: $(mine | grep -aoE '^graphics: version .*' | sed 's/^graphics: //')"
-            elif [[ $adv == *"8.1 (flags 0x0)"* ]]; then
-                skip "D3b: H.264 off in the file: 8.1 says no AVC420, but 10.7 is confirmed with AVC allowed (issue #32: 'rustytsc h264:i:0' leaves H.264 allowed on the 10.x capability sets)"
+                cmd "gfx codec avc420" "gfx codec avc420: not allowed by the client's capabilities$" && pass "D3b: AVC420 refused at the server"
             else
-                fail "D3b: H.264 off in the file: $adv"
+                fail "D3b: H.264 off in the file: $(mine | grep -a '^graphics: the client advertises ') / $(mine | grep -a 'confirmed')"
             fi
         fi
         [ -n "$CONN" ] && end_session

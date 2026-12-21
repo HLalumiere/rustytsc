@@ -19,8 +19,8 @@
 #        gap: the controls for the checks that say none); a change of format (48 kHz)
 #        reopens it; the server's Close reaches the client's rdpsnd ("Closing device",
 #        its debug line); a stop and a restart once the buffer ran dry keep the player,
-#        play again, and should count no underrun (they count one: rdpsnd never passes
-#        the Close on to our backend, a SKIP naming issue #26); the server's time
+#        play again, and count no underrun (rdpsnd never passes the Close on to our
+#        backend: the session notes it on the channel, issue #26); the server's time
 #        played matches the clock. With PipeWire: the tone heard steady at the sink,
 #        silence heard as none;
 #   G3   --audio-latency=400: "buffer up to 400 ms", the overlay's buffer at 400 ms first
@@ -548,7 +548,7 @@ case_G1() {
         fail "G1: not playing again after the stop ($(since "$W/rt-server.log" "$sm" | grep -a 'sound:' | tail -2 | tr '\n' ';'))"
         sleep 2
     fi
-    # No wait: it came before the restart (a FAIL here makes the SKIP below unfounded).
+    # No wait: it came before the restart (a FAIL here makes the check below unfounded).
     expect "G1: the stop's Close reached the client's rdpsnd ('Closing device')" has_since "$CLOSE_RE" "$m"
     if [ -n "$restarted" ]; then
         local players
@@ -560,13 +560,12 @@ case_G1() {
         line=$(audio_stats "$m" | grep -vE ' (off|unread)$' | tail -1)
         read -r _ _ _ _ _ over_n _ <<< "$line"
         own_n=$(since "$LOG" "$m" | sed -nE 's/^audio: [0-9]+ ms: .* ([0-9]+) underrun\(s\).*/\1/p' | sort -n | tail -1)
+        # FreeRDP's client doesn't pass the server's Close on to the device (its
+        # rdpsnd_recv_close_pdu only logs, as checked above): the session notes it as the
+        # channel's data comes in, and the player takes running dry after it for the
+        # sound's end (issue #26).
         if [ "${over_n:-x}" = 0 ] && [ "${own_n:-0}" = 0 ]; then
             pass "G1: no underrun from the stop and the quick restart (overlay: 0)"
-        elif [ "${over_n:-x}" = 1 ] && [ "${own_n:-0}" -le 1 ]; then
-            # FreeRDP's client doesn't pass the server's Close on to the device (its
-            # rdpsnd_recv_close_pdu only logs, as checked above): our backend never hears
-            # the stream ended.
-            skip "G1: the stop and the quick restart counted as one underrun (issue #26: the server's Close never reaches our audio backend)"
         else
             fail "G1: the stop and the restart: ${over_n:-no} underrun(s) in the overlay, ${own_n:-0} in the player's lines ($(sed -n "${line%% *}p" "$LOG" 2> /dev/null))"
         fi

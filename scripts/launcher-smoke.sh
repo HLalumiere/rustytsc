@@ -25,9 +25,7 @@
 #   U9   the connections directory: --import, --connect, --list, --connect=Nope;
 #   U18  questions show over the window showing the session: in the manager for a tab,
 #        in its own window otherwise; Cancel there ends it, its window goes (within
-#        10 s) and nothing else shows. Not covered: a session that ends while the app is
-#        busy (both its exit and its socket's end waiting) leaves its window for good, a
-#        bug (issue #25) the case only catches when the timing falls that way, as in CI;
+#        10 s) and nothing else shows;
 #   U20  two tabs on the same server, each its own desktop; closing one leaves the other;
 #   R7   two buttons held together in a manager's tab both reach the server, each
 #        released, at one place; one wheel notch is one notch;
@@ -943,19 +941,17 @@ case_U18() {
     mark=$(wc -l < "$LOG")
     alt 46
     wait_line "session 2: exited (status 0)" 15 && pass "U18: Cancel there ends it" || fail "U18: Cancel didn't end session 2"
-    # Its window goes when the app reads the end of the session's host socket, not when
-    # it reaps the process: polled, as a loaded machine (CI) reads late. A window still
-    # there after 10 s stays for good: when the app reaps the session first, it drops the
-    # viewport, and the socket's end is never read (app.rs on_exit, viewport.rs readable).
-    # That is a bug of the app (issue #25), kept a FAIL; its window is closed then, so
-    # that session 3 below is judged on a window of its own.
+    # Its window goes when the app reads the end of the session's host socket or reaps
+    # the process, whichever comes first (app.rs on_exit closes it too): polled, as a
+    # loaded machine (CI) is slow to show it. A window still there after 10 s is a FAIL;
+    # it is closed then, so that session 3 below is judged on a window of its own.
     if wait_gone '^U18 - rustytsc$' 10; then
         # A moment for anything else the exit would open (an error, the dialog).
         sleep 1
         [ "$(app_windows | cut -d'|' -f5-)" = "rustytsc - Connection Manager" ] && pass "U18: nothing else opens" \
             || fail "U18: windows after Cancel: $(titles | tr '\n' ';')"
     else
-        fail "U18: its window outlived the session by 10 s (issue #25): $(titles | tr '\n' ';')"
+        fail "U18: its window outlived the session by 10 s: $(titles | tr '\n' ';')"
         picture 5-window-left
         swaymsg '[title="^U18 - rustytsc$"] kill' > /dev/null
         wait_gone '^U18 - rustytsc$' 5 || { fail "U18: the window left over doesn't close"; return; }
@@ -1208,11 +1204,11 @@ case_U10() {
     check "U10: the tree marks U10 connected (the $style style's green)" $PIX "$W/U10/2-connected.ppm" near 298 151 304 157 $dot 12 0.9
     click 698 114                       # its Disconnect
     if wait_line "session 1: exited" 15; then
-        # The app ends it with SIGTERM (Launcher::disconnect), and says nothing of it.
-        # The session has no handler for it: the process just ends, without an RDP
-        # disconnect (closing its window disconnects, then exits 0).
-        grep -aqE "^session 1: exited \((status 0|signal 15)\)$" "$LOG" && pass "U10: Active sessions lists it: its Disconnect ends it ($(grep -a "^session 1: exited" "$LOG"))" \
-            || fail "U10: $(grep -a "session 1: exited" "$LOG")"
+        # The app asks the session over its host socket, as closing its tab does
+        # (Launcher::disconnect): it disconnects from the server and exits 0. A signal
+        # comes only if it is still running 5 s later, which the app logs.
+        grep -aqx "session 1: exited (status 0)" "$LOG" && ! grep -aq "^session 1: still running" "$LOG" && pass "U10: Active sessions lists it: its Disconnect ends it ($(grep -a "^session 1: exited" "$LOG"))" \
+            || fail "U10: $(grep -a "^session 1: \(exited\|still running\)" "$LOG" | tr '\n' ';')"
     else
         fail "U10: Disconnect didn't end it"
     fi

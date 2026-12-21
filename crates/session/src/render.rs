@@ -447,6 +447,13 @@ impl Gpu {
         self.draw_from(target, None, src, out, None)
     }
 
+    /// As [`draw`](Self::draw), but at one texel per pixel from the top left corner, the
+    /// rest black: for an `out` one pixel wider than `src` (an odd width, the desktop's
+    /// even), which scaling would blur (issue #28).
+    pub fn draw_unscaled(&mut self, target: &mut Target, src: Rect, out: (u32, u32)) -> Result<(), String> {
+        self.draw_from(target, None, src, out, Some((false, false)))
+    }
+
     /// As [`draw`](Self::draw), from the surface that shows RemoteApp window `window`
     /// (`src` in surface pixels). Call only once [`has_window`](Self::has_window).
     pub fn draw_window(&mut self, target: &mut Target, window: u64, src: Rect, out: (u32, u32)) -> Result<(), String> {

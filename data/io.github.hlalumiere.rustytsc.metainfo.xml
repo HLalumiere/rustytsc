@@ -46,6 +46,11 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.86.14" date="2026-12-20" type="development">
+      <description>
+        <p>Fixes from the unattended tests: a window keeps the picture sharp at odd widths and after a scale change on sway, the session ends cleanly when signalled or disconnected from the app, a sound's end is no longer taken for a gap, and file lists pasted from the remote match local ones.</p>
+      </description>
+    </release>
     <release version="0.86.13" date="2026-12-20" type="development">
       <description>
         <p>The code review's remaining findings are fixed: crashes and hangs, security, bugs, gaps and speed-ups, across the session, the app and the connections directory.</p>

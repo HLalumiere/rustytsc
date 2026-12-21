@@ -401,8 +401,7 @@ expect = [
 ]
 
 # In part unattended: one output at 125 %: the desktop at the device size, 1:1 in full
-# screen: scripts/outputs-smoke.sh; in a window once issue #22 is fixed. The remote
-# scale factor stays live.
+# screen and in a window: scripts/outputs-smoke.sh. The remote scale factor stays live.
 [[case]]
 id = "B9"
 area = "display"
@@ -1777,7 +1776,8 @@ expect = [
     { see = "Disconnect ends it and empties the list.", do = ["Active sessions › Disconnect."] },
     { see = "Closing the manager brings the dialog back.", do = ["Then close the dialog."] },
 ]
-require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: connected"]
+# Disconnect asks the session to disconnect, as closing its tab does: it exits cleanly.
+require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: connected", "session 1: exited (status 0)"]
 
 # In part unattended: in the dialog each logo opens its share page (Mastodon's server asked
 # once, then remembered); in Dark and in the manager the logos show, and the manager's X
@@ -1990,7 +1990,7 @@ forbid_log = ["graphics: GPU pipeline", "decompress_planar failed"]
 
 # In part unattended: the questions over the window that shows the session, in the
 # manager for a tab and in its own window, Cancel there, and that window gone:
-# scripts/launcher-smoke.sh (one that stays is issue #25).
+# scripts/launcher-smoke.sh.
 [[case]]
 id = "U18"
 area = "launcher"

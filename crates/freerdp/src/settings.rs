@@ -198,6 +198,19 @@ impl SettingsRef {
             };
             self.set_by_name(name, &text)?;
         }
+        self.no_avc444_without_h264()
+    }
+
+    /// With H.264 off, turn AVC444 (both versions) off too, since it is H.264. FreeRDP's
+    /// graphics channel marks its 10.x capability sets AVC_DISABLED only when AVC444 is
+    /// off, so H.264 off alone would still let the server send it (issue #32). Applying a
+    /// file or catalog settings calls this, and so does the connection just before it
+    /// starts, after every other source of settings.
+    pub fn no_avc444_without_h264(&mut self) -> Result<(), Error> {
+        if !self.get_bool(B::FreeRDP_GfxH264) {
+            self.set_bool(B::FreeRDP_GfxAVC444, false)?;
+            self.set_bool(B::FreeRDP_GfxAVC444v2, false)?;
+        }
         Ok(())
     }
 
@@ -670,6 +683,37 @@ rustytsc avc444:i:0\nrestricted administrative mode:i:1\nrustytsc tls min versio
         assert_eq!(s.get_by_name("GfxAVC444").as_deref(), Some("FALSE"));
     }
 
+    /// Issue #32: H.264 off turns AVC444 off as well, whatever turned it on (the client's
+    /// defaults, the file's own AVC444 keys, FreeRDP's reading of auto-detect) and
+    /// whatever turned H.264 off (the file, `--set` alone, a later setting).
+    #[test]
+    fn h264_off_turns_avc444_off() {
+        let avc = |s: &Settings| (s.get_bool(B::FreeRDP_GfxH264), s.get_bool(B::FreeRDP_GfxAVC444), s.get_bool(B::FreeRDP_GfxAVC444v2));
+        let with = |text: &str| {
+            let mut s = Settings::new().unwrap();
+            s.apply_client_defaults().unwrap();
+            s.apply_rdp_file(&rdpfile::RdpFile::parse_str(text), FileTrust::Trusted).unwrap();
+            avc(&s)
+        };
+        assert_eq!(with("full address:s:h\n"), (true, true, true), "the defaults stay");
+        assert_eq!(with("full address:s:h\nrustytsc avc444:i:0\n"), (true, false, true), "AVC444 off alone keeps H.264");
+        assert_eq!(with("full address:s:h\nrustytsc h264:i:0\n"), (false, false, false));
+        // `--set` without a file: only the key, so FreeRDP's parser has nothing to read.
+        assert_eq!(with("rustytsc h264:i:0\n"), (false, false, false));
+        // Asked for in the file, AVC444 still needs H.264.
+        assert_eq!(with("full address:s:h\nrustytsc h264:i:0\nrustytsc avc444:i:1\nrustytsc avc444v2:i:1\n"), (false, false, false));
+        // Auto-detect makes FreeRDP's file parser turn all three on; the catalog comes after.
+        assert_eq!(with("full address:s:h\nconnection type:i:7\nrustytsc h264:i:0\n"), (false, false, false));
+        assert_eq!(with("full address:s:h\nconnection type:i:7\n"), (true, true, true));
+        // A setting changed after the file, as the connection's last check sees it.
+        let mut s = Settings::new().unwrap();
+        s.apply_client_defaults().unwrap();
+        s.set_bool(B::FreeRDP_GfxH264, false).unwrap();
+        assert_eq!(avc(&s), (false, true, true));
+        s.no_avc444_without_h264().unwrap();
+        assert_eq!(avc(&s), (false, false, false));
+    }
+
     #[test]
     fn rdp_file_populates_settings() {
         let file = rdpfile::RdpFile::parse_str(
@@ -802,6 +846,7 @@ redirectsmartcards:i:1\nredirectclipboard:i:1\nredirectprinters:i:1\nredirectweb
         s.apply_client_defaults().unwrap();
         assert!(s.get_bool(B::FreeRDP_SupportGraphicsPipeline));
         assert!(s.get_bool(B::FreeRDP_GfxAVC444v2));
+        assert!(s.get_bool(B::FreeRDP_GfxH264) && s.get_bool(B::FreeRDP_GfxAVC444));
         s.set_server("h", 3389).unwrap();
         s.set_string(S::FreeRDP_Domain, None).unwrap();
         assert_eq!(s.get_string(S::FreeRDP_Domain), None);

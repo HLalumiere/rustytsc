@@ -717,10 +717,38 @@ impl Launcher {
         v
     }
 
-    /// End session `id` (as closing its window does).
+    /// End session `id` (as closing its window does): asked over its host socket where it
+    /// has one, so that it disconnects from the server and exits on its own; with a
+    /// signal if it has none, or is still running [`DISCONNECT_GRACE`] later (#23).
     pub fn disconnect(&self, id: u32) {
-        if let Some(r) = self.sessions.borrow_mut().get_mut(&id) {
+        let view = self.views.borrow().get(&id).map(|(v, _)| v.clone()).filter(|v| !v.is_closed());
+        let how = {
+            let mut sessions = self.sessions.borrow_mut();
+            let Some(r) = sessions.get_mut(&id) else { return };
+            let how = ending(r.stopped, view.is_some());
             r.stopped = true;
+            how
+        };
+        match (how, view) {
+            (Ending::Ask, Some(v)) => {
+                v.disconnect();
+                let me = self.me.clone();
+                glib::timeout_add_local_once(DISCONNECT_GRACE, move || {
+                    let Some(l) = me.upgrade() else { return };
+                    if l.sessions.borrow().contains_key(&id) {
+                        eprintln!("session {id}: still running {} s after Disconnect; ended with a signal", DISCONNECT_GRACE.as_secs());
+                        l.terminate(id);
+                    }
+                });
+            }
+            (Ending::Ask, None) | (Ending::Signal, _) => self.terminate(id),
+            (Ending::Already, _) => {}
+        }
+    }
+
+    /// Send session `id` SIGTERM, while it runs.
+    fn terminate(&self, id: u32) {
+        if let Some(r) = self.sessions.borrow().get(&id) {
             // SAFETY: a signal to our own child, which GLib hasn't reaped yet (it is
             // still in the table).
             unsafe { libc::kill(r.pid as i32, libc::SIGTERM) };
@@ -1172,7 +1200,14 @@ impl Launcher {
         // Taken while it is still known: a failure shows where its questions would.
         // Not over its own window, which goes with it.
         let over = self.session_parent(id).filter(|w| !crate::session_window::is_session_window(w));
-        self.views.borrow_mut().remove(&id);
+        let view = self.views.borrow_mut().remove(&id);
+        // Its window of ours goes with it. The viewport closes it too once it reads the
+        // end of the session's socket, but this was the viewport's last hold (a tab's is
+        // the manager's): when the exit comes first, it is gone before that is read, and
+        // the window would stay, empty, for good (#25).
+        if let Some(win) = view.and_then(|(v, _)| crate::session_window::window_of(v.widget().upcast_ref())) {
+            win.destroy();
+        }
         let Some(r) = self.sessions.borrow_mut().remove(&id) else { return };
         self.notify_manager();
         for d in r.dialogs.iter().filter(|d| d.root().is_some()) {
@@ -1257,6 +1292,33 @@ impl Launcher {
     }
 }
 
+/// How long a session asked to disconnect over its host socket has to end before it is
+/// sent a signal: a disconnect from the server takes a moment, a session still connecting
+/// (or stuck) may not end at all.
+const DISCONNECT_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How Disconnect in the manager ends a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ending {
+    /// Asked over its host socket, as closing its tab or window does; a signal only if
+    /// it is still running [`DISCONNECT_GRACE`] later.
+    Ask,
+    /// SIGTERM at once: it has no host socket open to ask over.
+    Signal,
+    /// A Disconnect before already ends it (its signal, if needed, is on the way).
+    Already,
+}
+
+/// How to end a session: `stopped`, Disconnect was already clicked for it; `socket`, its
+/// host socket is open.
+fn ending(stopped: bool, socket: bool) -> Ending {
+    match (stopped, socket) {
+        (true, _) => Ending::Already,
+        (false, true) => Ending::Ask,
+        (false, false) => Ending::Signal,
+    }
+}
+
 /// "Always ask for credentials": the file's `prompt for credentials:i:1`, or `/prompt` among the
 /// switches.
 fn always_asks(file: &rdpfile::RdpFile, switches: &[String]) -> bool {
@@ -1332,7 +1394,7 @@ fn file_size(file: &rdpfile::RdpFile) -> Option<(u32, u32)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{always_asks, same_dialog, stand_in_for, still_open};
+    use super::{always_asks, ending, same_dialog, stand_in_for, still_open, Ending, DISCONNECT_GRACE};
     use std::path::Path;
     use std::rc::Rc;
 
@@ -1385,5 +1447,14 @@ prompt for credentials:i:0
         assert!(!same_dialog(None, &[], pc, &[]));
         assert!(same_dialog(None, &[], None, &[]));
     }
-}
 
+    #[test]
+    fn disconnect_asks_first_and_signals_only_without_a_socket() {
+        assert_eq!(ending(false, true), Ending::Ask);
+        assert_eq!(ending(false, false), Ending::Signal);
+        // A second click while the first one's grace runs: nothing more.
+        assert_eq!(ending(true, true), Ending::Already);
+        assert_eq!(ending(true, false), Ending::Already);
+        assert!((2..=10).contains(&DISCONNECT_GRACE.as_secs()));
+    }
+}

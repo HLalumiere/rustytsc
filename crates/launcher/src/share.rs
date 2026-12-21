@@ -58,9 +58,11 @@ fn mastodon_file() -> Option<std::path::PathBuf> {
     crate::store::config_dir().map(|d| d.join("mastodon-server"))
 }
 
-/// Open `uri` in the browser (on WSL, Windows' own: WSLg has none). Windows' URL handler
-/// takes it as given; explorer.exe opened an Explorer window for a link with a query.
-pub fn open_uri(uri: &str, parent: Option<&gtk::Window>) {
+/// Open `uri` in the browser (on WSL, Windows' own: WSLg has none), for a click on
+/// `from`. Windows' URL handler takes it as given; explorer.exe opened an Explorer window
+/// for a link with a query. When nothing can open it, the log says why and a toast in
+/// `from`'s window offers to copy the link (#24: the click did nothing, silently).
+pub fn open_uri(uri: &str, from: &impl IsA<gtk::Widget>) {
     if promptproto::is_wsl() && (uri.starts_with("https://") || uri.starts_with("http://")) {
         if let Ok(mut child) = std::process::Command::new("rundll32.exe").arg("url.dll,FileProtocolHandler").arg(uri).spawn() {
             // Reaped on a thread: explorer.exe ends as soon as it hands the page over.
@@ -68,7 +70,32 @@ pub fn open_uri(uri: &str, parent: Option<&gtk::Window>) {
             return;
         }
     }
-    gtk::UriLauncher::new(uri).launch(parent, gtk::gio::Cancellable::NONE, |_| {});
+    let parent = from.root().and_downcast::<gtk::Window>();
+    // Found now: a popover's button is still its parent before it closes.
+    let toasts = from.ancestor(adw::ToastOverlay::static_type()).and_downcast::<adw::ToastOverlay>();
+    let link = uri.to_string();
+    // GTK asks the desktop's portal, else GIO's default handler for the scheme.
+    gtk::UriLauncher::new(uri).launch(parent.as_ref(), gtk::gio::Cancellable::NONE, move |r| {
+        if let Err(e) = r {
+            not_opened(&link, &e, toasts.as_ref());
+        }
+    });
+}
+
+/// `uri` couldn't be opened: say so in the log, and unless the user closed the portal's
+/// question themselves, offer the link in a toast to copy.
+fn not_opened(uri: &str, e: &glib::Error, toasts: Option<&adw::ToastOverlay>) {
+    eprintln!("share: couldn't open {uri}: {e}");
+    if e.matches(gtk::DialogError::Dismissed) || e.matches(gtk::gio::IOErrorEnum::Cancelled) {
+        return;
+    }
+    let Some(toasts) = toasts else { return };
+    let t = crate::prompts::toast("The link couldn't be opened in a browser. Copy it to open it yourself.");
+    t.set_button_label(Some("Copy Link"));
+    t.set_timeout(10);
+    let (clip, link) = (toasts.clipboard(), uri.to_string());
+    t.connect_button_clicked(move |_| clip.set_text(&link));
+    toasts.add_toast(t);
 }
 
 /// The share buttons, in a row.
@@ -87,7 +114,7 @@ pub fn buttons() -> gtk::Box {
         match n.share {
             Some(f) => {
                 let uri = f(&escape(if n.short { TITLE } else { TEXT }), &escape(URL));
-                b.connect_clicked(move |b| open_uri(&uri, b.root().and_downcast_ref::<gtk::Window>()));
+                b.connect_clicked(move |b| open_uri(&uri, b));
             }
             None => {
                 b.connect_clicked(ask_mastodon);
@@ -130,7 +157,7 @@ fn ask_mastodon(b: &gtk::Button) {
                 let _ = std::fs::write(&p, &host);
             }
             let uri = format!("https://{host}/share?text={}", escape(&format!("{TEXT} {URL}")));
-            open_uri(&uri, pop.root().and_downcast_ref::<gtk::Window>());
+            open_uri(&uri, &pop);
             pop.popdown();
         }
     };

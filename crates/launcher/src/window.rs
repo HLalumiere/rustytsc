@@ -181,7 +181,7 @@ pub fn footer() -> gtk::Box {
     link.add_css_class("footer-link");
     style_once(&link.display(), "button.footer-link { padding: 0; min-height: 0; }");
     link.connect_activate_link(|l| {
-        crate::share::open_uri(l.uri().as_str(), l.root().and_downcast_ref::<gtk::Window>());
+        crate::share::open_uri(l.uri().as_str(), l);
         l.set_visited(true);
         glib::Propagation::Stop
     });

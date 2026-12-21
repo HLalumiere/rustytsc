@@ -30,6 +30,11 @@ use std::collections::VecDeque;
 
 /// Largest correction of the playback rate (0.5%).
 pub const MAX_DRIFT: f64 = 0.005;
+/// How much sound may still come after the server's Close is noted, in milliseconds,
+/// before the stream is taken to go on (a new sound started at once): the end then no
+/// longer excuses running dry. The Close may be noted before the last blocks it follows
+/// reach the buffer (see [`Buffer::end`]).
+pub const END_TAIL_MS: u32 = 500;
 /// The lowest target, in milliseconds (or the configured one, if lower).
 pub const MIN_TARGET_MS: u32 = 40;
 /// Kept above half again the deepest dip, in milliseconds.
@@ -96,8 +101,10 @@ pub struct Buffer {
     /// Smoothed fill error (fill / target - 1).
     err: f64,
     counters: Counters,
-    /// The server closed the stream: running dry is then its end, not an underrun.
-    ended: bool,
+    /// The server closed the stream (see [`Buffer::end`]): the next time the buffer runs
+    /// dry is its end, not an underrun. The frames pushed since, which end it after
+    /// [`END_TAIL_MS`].
+    ended: Option<usize>,
     /// Frames played since the last push, while priming (a sound shorter than the target
     /// starts once this reaches the target).
     idle: usize,
@@ -143,7 +150,7 @@ impl Buffer {
             ratio: 1.0,
             err: 0.0,
             counters: Counters::default(),
-            ended: false,
+            ended: None,
             idle: 0,
             dry: None,
             target: 0,
@@ -248,12 +255,16 @@ impl Buffer {
     pub fn push(&mut self, samples: &[i16]) {
         let whole = samples.len() - samples.len() % self.ch();
         if let Some(ago) = self.dry.take() {
-            if !self.ended && ago < self.cfg.rate as usize {
+            // The server's Close makes this dry spell the sound's end, once.
+            if self.ended.take().is_none() && ago < self.cfg.rate as usize {
                 self.counters.underruns += 1;
                 self.grow();
             }
         }
-        self.ended = false;
+        if let Some(pushed) = self.ended {
+            let pushed = pushed + whole / self.ch();
+            self.ended = (pushed <= self.frames_for_ms(END_TAIL_MS)).then_some(pushed);
+        }
         self.idle = 0;
         self.q.extend(&samples[..whole]);
         if self.frames() > self.max_frames() {
@@ -269,9 +280,12 @@ impl Buffer {
     }
 
     /// The stream ended (the server closed it): play out what is left, and don't count
-    /// running dry afterwards as an underrun.
+    /// the next time the buffer runs dry as an underrun. The last blocks before the
+    /// Close may still come after this (it can be noted on its way in, ahead of them):
+    /// up to [`END_TAIL_MS`] of them. More than that, without running dry, is a new
+    /// sound that started at once, and the end no longer counts.
     pub fn end(&mut self) {
-        self.ended = true;
+        self.ended = Some(0);
     }
 
     /// Drop everything and prime again (the server stopped or changed format).
@@ -579,6 +593,59 @@ mod tests {
         }
         b2.push(&[1, 1]);
         assert_eq!((b.counters().underruns, b2.counters().underruns), (0, 0));
+    }
+
+    /// Issue #26: the Close may be noted before the stream's last blocks are pushed.
+    /// The dry spell after them is still the end; the next one, with no Close, isn't.
+    #[test]
+    fn a_close_noted_before_the_last_blocks_still_ends_the_sound() {
+        let mut b = Buffer::new(cfg());
+        let mut out = vec![0i16; 2 * 150];
+        b.push(&vec![5; 2 * 100]);
+        b.pull(&mut out[..2 * 50]);
+        assert!(b.is_playing());
+        b.end();
+        b.push(&[5; 2 * 40]); // the last 40 ms, after the Close was noted
+        b.pull(&mut out);
+        assert!(!b.is_playing());
+        b.push(&vec![5; 2 * 100]); // a new sound
+        assert_eq!(b.counters().underruns, 0);
+        // Its own dry spell, with no Close, is an underrun again.
+        b.pull(&mut out);
+        b.pull(&mut out);
+        b.push(&[1, 1]);
+        assert_eq!(b.counters().underruns, 1);
+    }
+
+    /// A new sound that starts right after the Close, before the buffer ran dry: once
+    /// more than END_TAIL_MS came, a dry spell is an underrun again.
+    #[test]
+    fn a_sound_right_after_a_close_counts_its_underruns() {
+        let mut b = Buffer::new(cfg());
+        let mut out = vec![0i16; 2 * 10];
+        b.push(&vec![5; 2 * 100]);
+        b.end();
+        for _ in 0..60 {
+            b.pull(&mut out);
+            b.push(&[5; 2 * 10]); // 600 ms more, the buffer never dry
+        }
+        assert!(b.is_playing());
+        let mut long = vec![0i16; 2 * 400];
+        b.pull(&mut long);
+        assert!(!b.is_playing());
+        b.push(&[1, 1]);
+        assert_eq!(b.counters().underruns, 1);
+        // Within END_TAIL_MS, the end still holds.
+        let mut b = Buffer::new(cfg());
+        b.push(&vec![5; 2 * 100]);
+        b.end();
+        for _ in 0..40 {
+            b.pull(&mut out);
+            b.push(&[5; 2 * 10]); // 400 ms
+        }
+        b.pull(&mut long);
+        b.push(&[1, 1]);
+        assert_eq!(b.counters().underruns, 0);
     }
 
     #[test]
