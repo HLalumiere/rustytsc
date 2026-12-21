@@ -114,8 +114,9 @@ TO_TAB_DX=584
 TO_TAB_Y=74
 
 mark() { MARK=$(wc -l < "$W/app.log"); }
-# What the fakes were told since the mark (not focus, clipboard, size or the pointer).
-told() { tail -n +"$((MARK + 1))" "$W/app.log" | grep -a "^fake " | grep -avE ": (Focus|ClipOffer|Size|Key|Button|Axis) "; }
+# What the fakes were told since the mark (not focus, clipboard, size, the pointer, or a
+# tab's frames drawn: Drawn, with Suppress Output).
+told() { tail -n +"$((MARK + 1))" "$W/app.log" | grep -a "^fake " | grep -avE ": (Focus|ClipOffer|Size|Key|Button|Axis|Drawn) "; }
 # expect WHAT LINE...: the fakes were told exactly these lines since the mark.
 expect() {
     local what=$1 got want
