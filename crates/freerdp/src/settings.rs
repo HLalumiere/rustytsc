@@ -406,6 +406,10 @@ impl SettingsRef {
         // mstsc plays remote audio here unless the file says otherwise (`audiomode` 0 is
         // its default); FreeRDP's default is off.
         self.set_bool(B::FreeRDP_AudioPlayback, true)?;
+        // As mstsc does, a file without `promptcredentialonce` signs in to the computer
+        // with the RD Gateway's credentials: one question, and a mistyped password gets
+        // the retry. FreeRDP's default is off.
+        self.set_bool(B::FreeRDP_GatewayUseSameCredentials, true)?;
         self.set_u32(U::FreeRDP_OsMajorType, sys::OSMAJORTYPE_UNIX)?;
         // Keyboard layout 0 ("none"): the session keeps the input languages of the remote
         // user's profile instead of adding ours, so the server's culture decides how keys
@@ -625,6 +629,24 @@ mod tests {
         assert!(unsafe { !sys::freerdp_dynamic_channel_collection_find(s.ptr, c"rdpecam".as_ptr()).is_null() });
         // A Windows class alone shares nothing, so no USB channel either.
         assert!(!has("usbdevicestoredirect:s:{36fc9e60-c465-11cf-8056-444553540000}\n", c"urbdrc"));
+    }
+
+    /// Review 2026-12-20 consent follow-up: a file without `promptcredentialonce` uses the
+    /// gateway's credentials for the computer, as mstsc does and the editor shows.
+    #[test]
+    fn the_gateway_credentials_sign_in_to_the_computer_unless_the_file_says_not() {
+        let with = |text: &str, trust: FileTrust<'_>| {
+            let mut s = Settings::new().unwrap();
+            s.apply_client_defaults().unwrap();
+            s.apply_rdp_file(&rdpfile::RdpFile::parse_str(text), trust).unwrap();
+            s.get_bool(B::FreeRDP_GatewayUseSameCredentials)
+        };
+        let gateway = "full address:s:h\ngatewayhostname:s:gw\ngatewayusagemethod:i:1\n";
+        assert!(with(gateway, FileTrust::Trusted), "mstsc's default");
+        assert!(with(gateway, FileTrust::Untrusted { allow: &[] }));
+        assert!(with(&format!("{gateway}promptcredentialonce:i:1\n"), FileTrust::Trusted));
+        assert!(!with(&format!("{gateway}promptcredentialonce:i:0\n"), FileTrust::Trusted));
+        assert!(!with(&format!("{gateway}promptcredentialonce:i:0\n"), FileTrust::Untrusted { allow: &[] }));
     }
 
     #[test]
