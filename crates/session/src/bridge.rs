@@ -133,6 +133,10 @@ pub struct Bridge {
     /// `--cert-fingerprint` was given: FreeRDP accepts those certificates itself, and any
     /// other that would need a question is refused without one.
     pub pinned: bool,
+    /// FreeRDP's AuthenticationLevel as the connection uses it (the file's `authentication
+    /// level`, after `restrict` and `--set`): 1, "Do not connect", refuses a certificate
+    /// that can't be verified without asking.
+    pub authentication_level: u32,
     /// Authentication requests answered so far; the fourth one gives up.
     pub auth_count: u32,
     /// Saved credentials: what may be used and what waits to be saved.
@@ -266,11 +270,12 @@ impl Handler for Bridge {
         Some(c)
     }
 
-    /// Prompt on the terminal; rejects without one.
+    /// Prompt on the terminal; rejects without one. FreeRDP calls this only for a
+    /// certificate it couldn't verify and that no accepted fingerprint names.
     fn verify_certificate(&mut self, cert: &CertificateInfo) -> CertificateDecision {
-        if self.pinned {
+        if let Some(why) = refuse_without_asking(self.pinned, self.authentication_level) {
             let fp = if cert.fingerprint_is_pem { "(PEM)".into() } else { prompt::clean(&cert.fingerprint, false) };
-            eprintln!("certificate refused: {}'s certificate (sha256 {fp}) isn't one --cert-fingerprint names", prompt::clean(&cert.host, false));
+            eprintln!("certificate refused: {}'s certificate (sha256 {fp}) {why}", prompt::clean(&cert.host, false));
             return CertificateDecision::Reject;
         }
         prompt::certificate(cert, self.allow_store)
@@ -455,6 +460,20 @@ impl Handler for Bridge {
     }
 }
 
+/// Why a certificate FreeRDP couldn't verify is refused without a question, if it is:
+/// `--cert-fingerprint` names the only ones to accept, and `authentication level:i:1`
+/// ("Do not connect") means not connecting to a computer whose identity doesn't check
+/// out, as in mstsc.
+fn refuse_without_asking(pinned: bool, authentication_level: u32) -> Option<&'static str> {
+    if pinned {
+        Some("isn't one --cert-fingerprint names")
+    } else if authentication_level == 1 {
+        Some("can't be verified, and the connection's authentication level says not to connect then")
+    } else {
+        None
+    }
+}
+
 /// Whether a server's logon notice says the credentials may be wrong: anything but a
 /// warning, or a session going on (MS-RDPBCGR 2.2.10.1.1.4.1, Logon Errors Info).
 fn logon_failed(err: &LogonError) -> bool {
@@ -466,6 +485,16 @@ fn logon_failed(err: &LogonError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review 2026-12-20 #3: "Do not connect" refuses without asking; the other levels ask.
+    #[test]
+    fn authentication_level_1_refuses_without_asking() {
+        assert!(refuse_without_asking(false, 1).is_some());
+        assert!(refuse_without_asking(true, 2).is_some());
+        for level in [0, 2, 3] {
+            assert_eq!(refuse_without_asking(false, level), None, "level {level}");
+        }
+    }
 
     #[test]
     fn a_bad_password_notice_stops_the_save() {
