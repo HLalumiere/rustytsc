@@ -1172,7 +1172,14 @@ impl Launcher {
         // Taken while it is still known: a failure shows where its questions would.
         // Not over its own window, which goes with it.
         let over = self.session_parent(id).filter(|w| !crate::session_window::is_session_window(w));
-        self.views.borrow_mut().remove(&id);
+        let view = self.views.borrow_mut().remove(&id);
+        // Its window of ours goes with it. The viewport closes it too once it reads the
+        // end of the session's socket, but this was the viewport's last hold (a tab's is
+        // the manager's): when the exit comes first, it is gone before that is read, and
+        // the window would stay, empty, for good (#25).
+        if let Some(win) = view.and_then(|(v, _)| crate::session_window::window_of(v.widget().upcast_ref())) {
+            win.destroy();
+        }
         let Some(r) = self.sessions.borrow_mut().remove(&id) else { return };
         self.notify_manager();
         for d in r.dialogs.iter().filter(|d| d.root().is_some()) {

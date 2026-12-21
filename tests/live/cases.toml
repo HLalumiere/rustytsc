@@ -1989,7 +1989,7 @@ forbid_log = ["graphics: GPU pipeline", "decompress_planar failed"]
 
 # In part unattended: the questions over the window that shows the session, in the
 # manager for a tab and in its own window, Cancel there, and that window gone:
-# scripts/launcher-smoke.sh (one that stays is issue #25).
+# scripts/launcher-smoke.sh.
 [[case]]
 id = "U18"
 area = "launcher"
