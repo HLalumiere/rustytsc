@@ -98,7 +98,8 @@ pub(crate) fn free_space(path: &Path) -> Option<u64> {
 /// there (the answers to the ranges already asked are dropped), and once it gives the
 /// same short size twice in a row, it is asked for ranges of that size for the rest of
 /// the file (one short read, from a slow disk, changes nothing). A server that fails a
-/// request asked beside others is asked one range at a time from then on, from where the
+/// request while ranges are asked several at a time (the first of them too: the others
+/// went out before its answer) is asked one range at a time from then on, from where the
 /// copy is, before the copy fails (it may not take several at once).
 /// Returns the paths of the top-level entries, the ones a paste names. `progress` hears
 /// the bytes copied so far. `free` tells the space left on `dest`'s disk: the copy fails
@@ -120,8 +121,8 @@ pub(crate) fn copy<R>(entries: &[Entry], dest: &Path, mut send: impl FnMut(u32, 
     private_dir(dest)?;
     let mut top = Vec::new();
     let mut copied = 0u64;
-    // Ranges asked at once: one from the first time the server fails a request asked
-    // beside others.
+    // Ranges asked at once: one from the first time the server fails a request while
+    // several are asked.
     let mut depth = IN_FLIGHT;
     let mut flight = std::collections::VecDeque::with_capacity(IN_FLIGHT);
     for (index, e) in entries.iter().enumerate() {
@@ -147,8 +148,7 @@ pub(crate) fn copy<R>(entries: &[Entry], dest: &Path, mut send: impl FnMut(u32, 
         };
         let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path)?;
         let stopped = |at: u64| failed(format!("{} stopped at {at} of {size} bytes", path.display()));
-        // Written up to `at`; asked up to `next`, in the ranges in `flight`, in order, each
-        // with whether it was asked alone (nothing else in flight).
+        // Written up to `at`; asked up to `next`, in the ranges in `flight`, in order.
         let (mut at, mut next) = (0u64, 0u64);
         // The range asked for, and the last short answer's size, if the last was short.
         let (mut chunk, mut short) = (u64::from(CHUNK), None);
@@ -156,17 +156,18 @@ pub(crate) fn copy<R>(entries: &[Entry], dest: &Path, mut send: impl FnMut(u32, 
             while flight.len() < depth && next < size {
                 room((size - at).saturating_add(ahead))?;
                 let len = (size - next).min(chunk) as u32;
-                let alone = flight.is_empty();
-                flight.push_back((len, send(index, Ask::Range { at: next, len }).ok_or_else(|| stopped(at))?, alone));
+                flight.push_back((len, send(index, Ask::Range { at: next, len }).ok_or_else(|| stopped(at))?));
                 next += u64::from(len);
             }
-            let Some((len, asked, alone)) = flight.pop_front() else { break };
+            let Some((len, asked)) = flight.pop_front() else { break };
             let Some(data) = wait(asked) else {
-                if alone {
+                if depth == 1 {
                     return Err(stopped(at));
                 }
-                // Perhaps it takes one request at a time: the rest in flight is dropped
-                // unanswered (a late answer goes nowhere), and asked again one by one.
+                // Perhaps it takes one request at a time (even the first of several may
+                // fail, or go unanswered, once the next arrives): the rest in flight is
+                // dropped unanswered (a late answer goes nowhere), and asked again one by
+                // one.
                 depth = 1;
                 flight.clear();
                 next = at;
@@ -186,7 +187,7 @@ pub(crate) fn copy<R>(entries: &[Entry], dest: &Path, mut send: impl FnMut(u32, 
                     chunk = n;
                 }
                 short = Some(n);
-                for (_, asked, _) in flight.drain(..) {
+                for (_, asked) in flight.drain(..) {
                     let _ = wait(asked);
                 }
                 next = at;
@@ -491,8 +492,33 @@ mod tests {
         assert_eq!(std::fs::read(dest.join("f")).unwrap(), data);
         // All 4 ranges at once (only the first answered), then the 3 left one by one.
         assert_eq!((sent.get(), open.get()), (4 + 3, 0));
-        // One asked alone that fails still fails the copy.
+        // One that fails asked alone still fails the copy.
         assert!(copy(&entries, &dest, |_, a| Some(a), |_| None, || None, |_| {}).is_err());
+        std::fs::remove_dir_all(&dest).unwrap();
+    }
+
+    /// Review 2026-12-20 #67 (fix review 2): a server that keeps only the newest request
+    /// fails the first of several, asked before the others: it too gets one range at a
+    /// time from then on.
+    #[test]
+    fn a_server_keeping_only_the_newest_request_gets_one() {
+        use std::cell::Cell;
+        let dest = temp("newest");
+        let size = 3 * CHUNK as usize + 5;
+        let data: Vec<u8> = (0..size).map(|i| (i * 17 % 239) as u8).collect();
+        let entries = vec![Entry { parts: vec!["f".into()], dir: false, size: Some(size as u64), modified: None }];
+        let (newest, sent) = (Cell::new(0usize), Cell::new(0usize));
+        let send = |_, ask| {
+            let Ask::Range { at, len } = ask else { return None };
+            sent.set(sent.get() + 1);
+            newest.set(sent.get());
+            Some((sent.get(), at, len))
+        };
+        let wait = |(n, at, len): (usize, u64, u32)| (n == newest.get()).then(|| data[at as usize..][..len as usize].to_vec());
+        copy(&entries, &dest, send, wait, || None, |_| {}).unwrap();
+        assert_eq!(std::fs::read(dest.join("f")).unwrap(), data);
+        // All 4 ranges at once (none answered), then the 4 one by one.
+        assert_eq!(sent.get(), 4 + 4);
         std::fs::remove_dir_all(&dest).unwrap();
     }
 
