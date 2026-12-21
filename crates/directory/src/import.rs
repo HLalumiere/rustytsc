@@ -81,18 +81,28 @@ pub const MAX_RDP_FILE: u64 = 1 << 20;
 pub fn import_rdp(dir: &mut Directory, parent: NodeId, path: &Path, filter: Filter) -> Result<NodeId, Error> {
     let bytes = crate::read_capped(path, MAX_RDP_FILE, "an .rdp file")?;
     let file = RdpFile::parse_bytes(&bytes).map_err(|e| Error::Invalid(format!("{}: {e}", path.display())))?;
-    let (file, foreign) = match filter(path, &file) {
+    let kept = filter(path, &file);
+    add_connection(dir, parent, &path.file_stem().unwrap_or_default().to_string_lossy(), &kept)
+}
+
+/// Add what a [`Filter`] kept of a file as a connection in `parent`, named `stem` (or
+/// "stem (2)", ... when taken). Every way a file becomes an entry (Import, the dialog's
+/// Save to Directory) goes through here, so someone else's file always gets accounts of
+/// its own.
+pub fn add_connection(dir: &mut Directory, parent: NodeId, stem: &str, kept: &Kept) -> Result<NodeId, Error> {
+    let name = free_name(dir, parent, stem);
+    let id = dir.add(parent, Kind::Connection, &name)?;
+    let (file, foreign) = match kept {
         Kept::Own(f) => (f, false),
         Kept::Foreign(f) => (f, true),
     };
-    let name = free_name(dir, parent, &path.file_stem().unwrap_or_default().to_string_lossy());
-    let id = dir.add(parent, Kind::Connection, &name)?;
-    let (settings, account) = from_rdp(&file);
+    let (settings, account) = from_rdp(file);
     let n = dir.get_mut(id).expect("just added");
     n.settings = settings;
     n.server = account;
     if foreign {
-        // Empty accounts of its own: the session asks for them.
+        // Empty accounts of its own: the session asks for them, and the saved ones of
+        // the groups above never go to the computer the file names.
         n.server.get_or_insert_with(Credentials::default);
         n.gateway = Some(Credentials::default());
     }

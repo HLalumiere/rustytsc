@@ -695,14 +695,15 @@ impl Launcher {
         self.dialogs.borrow_mut().push(d);
     }
 
-    /// Add `file` as a connection at the top of the directory (opened, or created, first),
-    /// named after its computer, then show it in the manager.
-    pub fn add_to_directory(self: &Rc<Self>, file: rdpfile::RdpFile) {
+    /// Add what was kept of a file as a connection at the top of the directory (opened, or
+    /// created, first), named after its computer, then show it in the manager. Someone
+    /// else's file gets accounts of its own, as Import gives it.
+    pub fn add_to_directory(self: &Rc<Self>, kept: directory::import::Kept) {
         if self.directory.borrow().is_none() {
             let me = self.me.clone();
             self.ensure_directory(move |ok| {
                 if let (true, Some(l)) = (ok, me.upgrade()) {
-                    l.add_to_directory(file);
+                    l.add_to_directory(kept);
                 }
             });
             return;
@@ -710,17 +711,10 @@ impl Launcher {
         let added = {
             let mut store = self.directory.borrow_mut();
             let Some(s) = store.as_mut() else { return };
-            let stem = crate::model::computer(&file).unwrap_or_else(|| "Connection".into()).replace('/', "∕");
+            let (directory::import::Kept::Own(file) | directory::import::Kept::Foreign(file)) = &kept;
+            let stem = crate::model::computer(file).unwrap_or_else(|| "Connection".into());
             let root = s.dir.root;
-            let taken = |d: &directory::Directory, n: &str| d.children(root).iter().any(|c| c.name.eq_ignore_ascii_case(n));
-            let name = (1..).map(|i| if i == 1 { stem.clone() } else { format!("{stem} ({i})") }).find(|n| !taken(&s.dir, n)).unwrap_or(stem);
-            s.dir.add(root, directory::Kind::Connection, &name).inspect(|&id| {
-                let (settings, account) = directory::import::from_rdp(&file);
-                if let Some(n) = s.dir.get_mut(id) {
-                    n.settings = settings;
-                    n.server = account;
-                }
-            })
+            directory::import::add_connection(&mut s.dir, root, &stem, &kept)
         };
         match added {
             Ok(id) => {
