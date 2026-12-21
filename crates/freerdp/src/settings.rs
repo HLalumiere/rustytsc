@@ -560,7 +560,7 @@ fn drives_mapped(file: &rdpfile::RdpFile, strict: bool, resolve: impl Fn(&str) -
             "%" => add(item),
             _ if item.eq_ignore_ascii_case("DynamicDrives") => add("DynamicDrives"),
             _ if windows_drive => skipped.push(format!("{item} (a Windows drive)")),
-            _ if item.contains('(') => match named_folder(item, &exists, &folder) {
+            _ if item.contains('(') => match named_folder(item, exists, folder) {
                 Ok(canonical) => add(&canonical),
                 Err(why) => skipped.push(format!("{item} ({why})")),
             },
