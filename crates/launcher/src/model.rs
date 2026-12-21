@@ -374,6 +374,17 @@ pub fn unsign(f: &mut RdpFile) {
     f.remove("signscope");
 }
 
+/// Change `file` through `f`; a signed file that changed loses its signature. The file is
+/// written out to compare only when it was signed before: an unsigned one (the usual
+/// case) that has a signature afterwards changed, so needs no comparing.
+pub fn edit(file: &mut RdpFile, f: impl FnOnce(&mut RdpFile)) {
+    let before = file.get("signature").is_some().then(|| file.to_text());
+    f(file);
+    if file.get("signature").is_some() && before.is_none_or(|b| file.to_text() != b) {
+        unsign(file);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -567,5 +578,45 @@ mod tests {
         unsign(&mut f);
         assert!(f.get("signature").is_none() && f.get("signscope").is_none());
         assert_eq!(computer(&f).as_deref(), Some("h"));
+    }
+
+    /// `edit` as it was: the file written out before and after every change.
+    fn edit_by_text(file: &mut RdpFile, f: impl FnOnce(&mut RdpFile)) {
+        let before = file.to_text();
+        f(file);
+        if file.to_text() != before && file.get("signature").is_some() {
+            unsign(file);
+        }
+    }
+
+    #[test]
+    fn an_edit_drops_a_signature_only_when_the_file_changed() {
+        let signed = "full address:s:h\nsignscope:s:Full Address\nsignature:s:AAAA\n";
+        type Change = fn(&mut RdpFile);
+        let changes: [(&str, Change); 6] = [
+            ("a new value", |f| f.set("full address", rdpfile::Value::Str("other".into()))),
+            ("the same value again", |f| f.set("full address", rdpfile::Value::Str("h".into()))),
+            ("nothing", |_| {}),
+            ("a new key", |f| f.set("audiomode", rdpfile::Value::Int(2))),
+            ("the signature itself", |f| f.set("signature", rdpfile::Value::Str("BBBB".into()))),
+            ("the signature removed", |f| {
+                f.remove("signature");
+            }),
+        ];
+        for start in [signed, "full address:s:h\n"] {
+            for (what, change) in changes {
+                let mut ours = RdpFile::parse_str(start);
+                let mut theirs = RdpFile::parse_str(start);
+                edit(&mut ours, change);
+                edit_by_text(&mut theirs, change);
+                assert_eq!(ours.to_text(), theirs.to_text(), "{what}, from {start:?}");
+            }
+        }
+        // Unchanged, a signed file keeps its signature; changed, it loses it.
+        let mut f = RdpFile::parse_str(signed);
+        edit(&mut f, |_| {});
+        assert!(f.get("signature").is_some());
+        edit(&mut f, |f| f.set("audiomode", rdpfile::Value::Int(2)));
+        assert!(f.get("signature").is_none() && f.get("signscope").is_none());
     }
 }
