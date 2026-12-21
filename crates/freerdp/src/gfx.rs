@@ -934,7 +934,7 @@ unsafe extern "C" fn surface_command(gfx: *mut sys::RdpgfxClientContext, cmd: *c
                 if !p.decoder(s) {
                     return OK;
                 }
-                if let Ok(rects) = avc(s, cmd).map(|r| coalesce(r, s.width, s.height)) {
+                if let Ok(rects) = avc(s, cmd).map(|r| disjoint(r, s.width, s.height)) {
                     p.ops.extend(rects.into_iter().filter_map(|r| s.upload_yuv(r, filter)));
                 }
                 return OK;
@@ -1217,6 +1217,34 @@ fn coalesce(rects: Vec<Rect>, w: u32, h: u32) -> Vec<Rect> {
     vec![Rect { x: x0, y: y0, width: x1 - x0, height: y1 - y0 }]
 }
 
+/// Most rectangles [`disjoint`] unions into a region (each union costs up to the region's
+/// bands, so a hostile count would cost its square).
+const MAX_UNION_RECTS: usize = 256;
+
+/// Updated rectangles (inside a `w`×`h` surface) as disjoint ones covering the same
+/// pixels, as GDI's invalid region keeps them: AVC444's two streams usually name the same
+/// rectangles, which would be uploaded twice, and their doubled area would make
+/// [`coalesce`] upload the bounding box, pixels the frame didn't update included. Past
+/// [`MAX_UNION_RECTS`], [`coalesce`] as before.
+fn disjoint(rects: Vec<Rect>, w: u32, h: u32) -> Vec<Rect> {
+    if rects.len() <= 1 || rects.len() > MAX_UNION_RECTS {
+        return coalesce(rects, w, h);
+    }
+    unsafe {
+        let mut region: sys::REGION16 = std::mem::zeroed();
+        sys::region16_init(&mut region);
+        let at: *mut sys::REGION16 = &mut region;
+        let mut ok = true;
+        for r in &rects {
+            let r16 = sys::RECTANGLE_16 { left: r.x as u16, top: r.y as u16, right: (r.x + r.width) as u16, bottom: (r.y + r.height) as u16 };
+            ok &= sys::region16_union_rect(at, at, &r16) != 0;
+        }
+        let out = if ok { region_rects(&region, w, h) } else { coalesce(rects, w, h) };
+        sys::region16_uninit(&mut region);
+        out
+    }
+}
+
 /// `r` clipped to a `w`×`h` surface; `None` if nothing is left.
 fn clip16(r: &sys::RECTANGLE_16, w: u32, h: u32) -> Option<Rect> {
     let (l, t) = (u32::from(r.left).min(w), u32::from(r.top).min(h));
@@ -1277,6 +1305,34 @@ mod tests {
         let many = vec![r(2, 3, 10, 10); 1000];
         assert_eq!(coalesce(many, 16, 16), vec![r(2, 3, 10, 10)]);
         assert_eq!(coalesce(vec![r(0, 0, 16, 16), r(4, 4, 8, 12)], 16, 16), vec![r(0, 0, 16, 16)]);
+    }
+
+    /// AVC444's two streams naming the same rectangles upload each once, and rectangles
+    /// that overlap become disjoint ones over the same pixels, never a bounding box.
+    #[test]
+    fn avc_updates_are_made_disjoint() {
+        let r = |x, y, width, height| Rect { x, y, width, height };
+        let pixels = |rects: &[Rect]| {
+            let mut set = std::collections::BTreeMap::new();
+            for q in rects {
+                for y in q.y..q.y + q.height {
+                    for x in q.x..q.x + q.width {
+                        *set.entry((x, y)).or_insert(0) += 1;
+                    }
+                }
+            }
+            set
+        };
+        // Opposite quadrants, named by both streams: more than half the surface each time.
+        let one = [r(0, 0, 9, 9), r(7, 7, 9, 9)];
+        let both: Vec<Rect> = one.iter().chain(one.iter()).copied().collect();
+        let out = disjoint(both, 16, 16);
+        let covered = pixels(&out);
+        assert!(covered.values().all(|&n| n == 1), "each pixel once: {out:?}");
+        assert_eq!(covered.keys().collect::<Vec<_>>(), pixels(&one).keys().collect::<Vec<_>>(), "the same pixels, no bounding box");
+        assert_eq!(disjoint(vec![r(2, 3, 4, 5)], 16, 16), vec![r(2, 3, 4, 5)]);
+        // A hostile count: the bounding box, as before.
+        assert_eq!(disjoint(vec![r(1, 1, 2, 2); MAX_UNION_RECTS + 1], 16, 16), vec![r(1, 1, 2, 2)]);
     }
 
     /// The channel's close goes through ours once however often it opens, and on to the
