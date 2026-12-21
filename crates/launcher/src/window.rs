@@ -1236,14 +1236,18 @@ Only when {}", why.join(" and "));
         });
     }
 
-    /// Write the settings to `path` and remember it as one rustytsc saved.
+    /// Write the settings to `path`, remembered as one rustytsc saved when they are its
+    /// own. Settings from a file it didn't save stay untrusted: saving them doesn't
+    /// answer the consent question their redirections need.
     fn save_to(&self, path: PathBuf) {
-        let bytes = self.doc.borrow().file.to_bytes();
-        match store::save_rdp(&path, &bytes) {
+        let (bytes, trusted) = {
+            let doc = self.doc.borrow();
+            (doc.file.to_bytes(), doc.trusted)
+        };
+        match store::save_rdp(&path, &bytes, trusted) {
             Ok(()) => {
                 let abs = std::fs::canonicalize(&path).unwrap_or(path);
                 let mut doc = self.doc.borrow_mut();
-                doc.trusted = true;
                 self.toast(&format!("Saved {}", abs.display()));
                 doc.path = Some(abs);
                 drop(doc);
@@ -1304,10 +1308,11 @@ Only when {}", why.join(" and "));
             return;
         }
         if from_default {
+            // Recorded as rustytsc's own only when it is: a Default.rdp written by
+            // something else stays untrusted, and its next start asks again.
             if let Some(p) = store::default_rdp() {
-                match store::save_rdp(&p, &bytes) {
-                    Ok(()) => self.doc.borrow_mut().trusted = trusted,
-                    Err(e) => eprintln!("rustytsc: couldn't save Default.rdp: {e}"),
+                if let Err(e) = store::save_rdp(&p, &bytes, trusted) {
+                    eprintln!("rustytsc: couldn't save Default.rdp: {e}");
                 }
             }
         }
@@ -1336,15 +1341,43 @@ Only when {}", why.join(" and "));
     }
 
     /// Keep these settings as a connection in the directory, and show it in the manager.
+    /// Settings from a file rustytsc didn't save go in as the manager's Import takes
+    /// such a file: what it asks for is asked here first.
     fn save_to_directory(self: &Rc<Self>) {
         let Some(l) = self.launcher.upgrade() else { return };
-        let file = self.doc.borrow().file.clone();
+        let (file, trusted) = {
+            let doc = self.doc.borrow();
+            (doc.file.clone(), doc.trusted)
+        };
         if model::computer(&file).is_none() {
             self.toast("Enter the name of the remote computer.");
             self.computer.grab_focus();
             return;
         }
-        l.add_to_directory(file);
+        let wanted = if trusted { Vec::new() } else { rdpfile::trust::assess(&file).redirections };
+        if wanted.is_empty() {
+            return l.add_to_directory(for_directory(&file, trusted, &[]));
+        }
+        let names: Vec<&str> = wanted.iter().map(|r| r.label()).collect();
+        let d = adw::AlertDialog::new(
+            Some("Allow what this file asks for?"),
+            Some(&format!("These settings ask for access to: {}.\n\nThey come from a file that wasn't saved by rustytsc. What you allow is kept with the connection.", names.join(", "))),
+        );
+        d.set_body_use_markup(false);
+        d.add_responses(&[("cancel", "_Cancel"), ("deny", "_Don't Allow"), ("allow", "_Allow")]);
+        d.set_close_response("cancel");
+        let lw = Rc::downgrade(&l);
+        d.connect_response(None, move |_, resp| {
+            let allowed = match resp {
+                "allow" => wanted.clone(),
+                "deny" => Vec::new(),
+                _ => return,
+            };
+            if let Some(l) = lw.upgrade() {
+                l.add_to_directory(for_directory(&file, false, &allowed));
+            }
+        });
+        d.present(Some(&self.win));
     }
 
     /// The manager in this dialog's place (it comes back when the manager closes).
@@ -1397,6 +1430,16 @@ Only when {}", why.join(" and "));
     }
 }
 
+/// What Save to Directory keeps of `file`: all of it when it is rustytsc's own
+/// (`trusted`), else, as an imported file, only the redirections in `allowed`.
+fn for_directory(file: &RdpFile, trusted: bool, allowed: &[rdpfile::trust::Redirection]) -> RdpFile {
+    if trusted {
+        file.clone()
+    } else {
+        rdpfile::trust::restrict_for_import(file, allowed)
+    }
+}
+
 /// Whether a text row shows another value than the one stored. The stored one has no
 /// spaces around it, so the space being typed after a word isn't taken back.
 fn text_differs(shown: &str, stored: &str) -> bool {
@@ -1438,6 +1481,20 @@ mod entry_tests {
 
     fn rdp(text: &str) -> RdpFile {
         RdpFile::parse_str(text)
+    }
+
+    #[test]
+    fn untrusted_settings_reach_the_directory_restricted() {
+        // Review 2026-12-20 #23: Save to Directory took a mailed file's redirections
+        // without the question the manager's Import asks.
+        use rdpfile::trust::Redirection;
+        let file = rdp("full address:s:pc\r\ndrivestoredirect:s:*\r\nredirectclipboard:i:1\r\n");
+        let wanted = rdpfile::trust::assess(&file).redirections;
+        assert!(wanted.contains(&Redirection::Drives) && wanted.contains(&Redirection::Clipboard));
+        assert!(rdpfile::trust::assess(&for_directory(&file, false, &[])).redirections.is_empty());
+        let some = for_directory(&file, false, &[Redirection::Clipboard]);
+        assert_eq!(rdpfile::trust::assess(&some).redirections, [Redirection::Clipboard]);
+        assert_eq!(for_directory(&file, true, &[]).to_text(), file.to_text());
     }
 
     #[test]

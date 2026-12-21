@@ -1301,7 +1301,7 @@ impl Manager {
         fd.save(Some(&self.win), gio::Cancellable::NONE, move |r| {
             let (Ok(f), Some(m)) = (r, me.upgrade()) else { return };
             let Some(path) = f.path() else { return };
-            match crate::store::save_rdp(&path, &bytes) {
+            match crate::store::save_rdp(&path, &bytes, true) {
                 Ok(()) => {
                     m.toast(&format!("Saved as {} (without the password)", path.display()));
                 }

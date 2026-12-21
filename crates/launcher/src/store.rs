@@ -161,6 +161,25 @@ impl SavedFiles {
         self.0.truncate(SAVED_MAX);
     }
 
+    /// Forget what rustytsc saved at `path` (it wrote something it doesn't vouch for).
+    pub fn forget(&mut self, path: &Path) -> bool {
+        let n = self.0.len();
+        self.0.retain(|(_, p)| p != path);
+        self.0.len() != n
+    }
+
+    /// Note that rustytsc wrote `data` to `path`: as its own (`trusted`), else as
+    /// nothing it vouches for, which also takes back an earlier record of that path.
+    /// Returns whether the list changed.
+    pub fn note(&mut self, path: &Path, data: &[u8], trusted: bool) -> bool {
+        if trusted {
+            self.record(path, data);
+            true
+        } else {
+            self.forget(path)
+        }
+    }
+
     /// Whether `data`, read from `path`, is what rustytsc saved there.
     pub fn trusts(&self, path: &Path, data: &[u8]) -> bool {
         let h = sha256_hex(data);
@@ -209,9 +228,12 @@ pub fn record_saved(path: &Path) -> Result<(), String> {
     s.save()
 }
 
-/// Save `data` to `path` and record it as trusted. Files outside the config folder keep
-/// the folder's usual permissions (they are the user's documents).
-pub fn save_rdp(path: &Path, data: &[u8]) -> Result<(), String> {
+/// Save `data` to `path`, recorded as trusted when it is (`trusted`: settings rustytsc
+/// made, or a file it saved). Settings from a file it didn't save stay untrusted where
+/// they are written: their redirections still pass the consent question at Connect.
+/// Files outside the config folder keep the folder's usual permissions (they are the
+/// user's documents).
+pub fn save_rdp(path: &Path, data: &[u8], trusted: bool) -> Result<(), String> {
     let inside = config_dir().is_some_and(|d| path.starts_with(d));
     if inside {
         write_private(path, data)?;
@@ -220,8 +242,10 @@ pub fn save_rdp(path: &Path, data: &[u8]) -> Result<(), String> {
     }
     let p = std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut s = SavedFiles::load();
-    s.record(&p, data);
-    s.save()
+    if s.note(&p, data, trusted) {
+        s.save()?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -272,6 +296,22 @@ mod tests {
         assert_eq!(s.0.len(), 1);
         assert_eq!(SavedFiles::parse(&s.to_text()), s);
         assert_eq!(SavedFiles::parse("junk\nzz\t/x\n"), SavedFiles::default());
+    }
+
+    #[test]
+    fn untrusted_saves_are_not_vouched_for() {
+        // Review 2026-12-20 #23: Save made a mailed file rustytsc's own.
+        let mut s = SavedFiles::default();
+        let p = Path::new("/home/me/invoice.rdp");
+        assert!(!s.note(p, b"drivestoredirect:s:*\n", false));
+        assert!(!s.trusts(p, b"drivestoredirect:s:*\n"));
+        // A file rustytsc saved there before, overwritten with untrusted settings that
+        // happen to read the same, is no longer its own either.
+        assert!(s.note(p, b"full address:s:pc\n", true));
+        assert!(s.trusts(p, b"full address:s:pc\n"));
+        assert!(s.note(p, b"full address:s:pc\n", false));
+        assert!(!s.trusts(p, b"full address:s:pc\n"));
+        assert!(s.0.is_empty());
     }
 
     #[test]
