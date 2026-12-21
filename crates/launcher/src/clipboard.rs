@@ -51,15 +51,24 @@ pub fn watch(v: &Viewport) {
     }
 }
 
+/// The session whose remote copy the clipboard holds: `None` if it holds none, `Some(None)`
+/// if that session has ended (its copy can't be pasted any more).
+fn remote_owner(c: &gdk::Clipboard) -> Option<Option<Viewport>> {
+    let r = c.content().and_then(|p| p.downcast::<RemoteClip>().ok())?;
+    let owner = r.imp().owner.borrow().as_ref().and_then(WeakViewport::upgrade).filter(|o| !o.is_closed());
+    Some(owner)
+}
+
 /// What the clipboard offers, for `v`'s session: a remote copy of another session's
 /// loses its [`OWNER_MIME`](hostproto::OWNER_MIME) mark (so it is taken); `v`'s own
 /// keeps it (so it isn't offered back). One from a session in a window of its own keeps
-/// its mark, which names that session alone.
+/// its mark, which names that session alone. One from a session that has ended offers
+/// nothing.
 fn offer_for(c: &gdk::Clipboard, v: &Viewport) -> Vec<String> {
-    let owner = c.content().and_then(|p| p.downcast::<RemoteClip>().ok()).and_then(|r| r.imp().owner.borrow().as_ref().and_then(WeakViewport::upgrade));
     let mimes = c.formats().mime_types().into_iter().map(|m| m.to_string());
-    match owner {
-        Some(o) if !o.same(v) => mimes.filter(|m| !is_owner_mime(m)).collect(),
+    match remote_owner(c) {
+        Some(None) => Vec::new(),
+        Some(Some(o)) if !o.same(v) => mimes.filter(|m| !is_owner_mime(m)).collect(),
         _ => mimes.collect(),
     }
 }
@@ -90,14 +99,28 @@ pub fn remote_offer(v: &Viewport, mimes: Vec<String>) {
         // Let go of it, if it is still that session's.
         let ours = c.content().and_then(|p| p.downcast::<RemoteClip>().ok()).is_some_and(|r| r.imp().owner.borrow().as_ref().and_then(WeakViewport::upgrade).is_some_and(|o| o.same(v)));
         if ours {
-            if let Err(e) = c.set_content(None::<&gdk::ContentProvider>) {
-                eprintln!("clipboard: {e}");
-            }
+            clear(&c);
         }
         return;
     }
     let provider = RemoteClip::new(v, mimes);
     if let Err(e) = c.set_content(Some(provider.upcast_ref::<gdk::ContentProvider>())) {
+        eprintln!("clipboard: {e}");
+    }
+}
+
+/// `v`'s session has ended: the clipboard lets go of its remote copy (or of one whose
+/// session is gone), which can't be pasted any more; the change tells the other sessions.
+pub fn session_closed(v: &Viewport) {
+    let Some(c) = clipboard() else { return };
+    if remote_owner(&c).is_some_and(|o| o.is_none_or(|o| o.same(v))) {
+        clear(&c);
+    }
+}
+
+/// Empty the clipboard (we own it).
+fn clear(c: &gdk::Clipboard) {
+    if let Err(e) = c.set_content(None::<&gdk::ContentProvider>) {
         eprintln!("clipboard: {e}");
     }
 }
