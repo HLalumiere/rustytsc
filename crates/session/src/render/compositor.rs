@@ -102,7 +102,7 @@ void main() {
 /// Writes alpha only (with the colour mask), from a single-channel texture holding
 /// the values of the rectangle drawn.
 const ALPHA_FRAGMENT: &str = "#version 300 es
-precision mediump float;
+precision highp float;
 uniform sampler2D atex;
 uniform ivec2 origin;
 out vec4 color;

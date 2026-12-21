@@ -39,8 +39,10 @@ void main() {
 }";
 
 // The texture holds BGRA bytes uploaded as RGBA, so swap red and blue here.
+// Every fragment shader samples at highp: a driver may run mediump as 16-bit floats,
+// whose step past 0.5 (1/2048) is coarser than a texel of a picture wider than 2048.
 const FRAGMENT: &str = "#version 300 es
-precision mediump float;
+precision highp float;
 in vec2 uv;
 uniform sampler2D tex;
 out vec4 color;
@@ -51,7 +53,7 @@ void main() {
 // As FRAGMENT, keeping the texture's (straight) alpha, premultiplied as Wayland wants:
 // RemoteApp windows with an alpha channel.
 const FRAGMENT_ALPHA: &str = "#version 300 es
-precision mediump float;
+precision highp float;
 in vec2 uv;
 uniform sampler2D tex;
 out vec4 color;
@@ -112,7 +114,7 @@ const MENU_BORDER: f32 = 1.0;
 
 // Premultiplied BGRA (Cairo's ARGB32 bytes), blended over what is drawn.
 const FRAGMENT_BLEND: &str = "#version 300 es
-precision mediump float;
+precision highp float;
 in vec2 uv;
 uniform sampler2D tex;
 out vec4 color;
@@ -206,7 +208,7 @@ struct Read {
 // As FRAGMENT without the swap: the texture's BGRA bytes come back from glReadPixels in
 // the same order, which is XRGB8888 in memory (what a hosting app is sent).
 const FRAGMENT_RAW: &str = "#version 300 es
-precision mediump float;
+precision highp float;
 in vec2 uv;
 uniform sampler2D tex;
 out vec4 color;

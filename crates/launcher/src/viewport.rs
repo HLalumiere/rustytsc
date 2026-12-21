@@ -27,9 +27,10 @@ void main() {
 }";
 
 // The buffers hold BGRX bytes, uploaded as RGBA: swap red and blue back here. The
-// statistics panel (`panel`) keeps its alpha, premultiplied.
+// statistics panel (`panel`) keeps its alpha, premultiplied. Sampled at highp: mediump
+// may be 16-bit floats, too coarse for a texture wider than 2048 pixels.
 const FRAGMENT: &str = "#version 300 es
-precision mediump float;
+precision highp float;
 in vec2 uv;
 uniform sampler2D tex;
 uniform bool panel;
