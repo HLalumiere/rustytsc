@@ -1750,9 +1750,15 @@ fn ask_name(parent: &gtk::Window, heading: &str, current: &str, done: impl Fn(St
     list.append(&e);
     d.set_extra_child(Some(&list));
     d.set_focus(Some(&e));
+    // The dialog held weakly: the entry (inside it) holds this, and a strong hold would
+    // keep both alive for good.
     let check = {
-        let d = d.clone();
-        move |t: &str| d.set_response_enabled("ok", !t.trim().is_empty() && !t.contains('/'))
+        let d = d.downgrade();
+        move |t: &str| {
+            if let Some(d) = d.upgrade() {
+                d.set_response_enabled("ok", !t.trim().is_empty() && !t.contains('/'));
+            }
+        }
     };
     check(current);
     e.connect_changed(move |e| check(&e.text()));

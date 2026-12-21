@@ -1032,10 +1032,13 @@ impl Dialog {
             let row = adw::ActionRow::builder().title(glib::markup_escape_text(p).as_str()).build();
             let remove = gtk::Button::builder().icon_name("list-remove-symbolic").tooltip_text("Don't share this folder").valign(gtk::Align::Center).build();
             remove.add_css_class("flat");
-            let (list2, folders2) = (list.clone(), folders.clone());
+            // The list held weakly: it holds this button, and a strong hold would keep
+            // both alive for good.
+            let (list2, folders2) = (list.downgrade(), folders.clone());
             remove.connect_clicked(move |_| {
+                let Some(list) = list2.upgrade() else { return };
                 folders2.borrow_mut().remove(i);
-                Self::fill_folders(&list2, &folders2);
+                Self::fill_folders(&list, &folders2);
             });
             row.add_suffix(&remove);
             list.append(&row);
