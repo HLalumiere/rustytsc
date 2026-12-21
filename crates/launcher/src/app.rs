@@ -942,6 +942,9 @@ impl Launcher {
                 then(true)
             }
             Err(directory::Error::Keyring(why)) => {
+                // As in [`opened`](Self::opened): the manager stops saying the keyring
+                // is being asked.
+                l.refresh_manager();
                 let me = l.me.clone();
                 let d = prompts::new_directory_password(&why, move |pw| {
                     let Some(l) = me.upgrade() else { return };
@@ -1076,6 +1079,9 @@ impl Launcher {
                 then(true)
             }
             Err(e @ (directory::Error::NeedPassword | directory::Error::WrongPassword)) => {
+                // The manager's left side no longer says the keyring is being asked:
+                // closed, or locked, while the password is.
+                self.refresh_manager();
                 let me = self.me.clone();
                 let d = prompts::directory_password(matches!(e, directory::Error::WrongPassword), locked, move |pw| match (pw, me.upgrade()) {
                     (Some(pw), Some(l)) => l.open_directory(Some(pw), then),
