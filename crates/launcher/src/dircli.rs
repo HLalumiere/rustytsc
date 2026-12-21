@@ -336,17 +336,17 @@ pub fn import(paths: &[PathBuf], into: Option<&str>, allow: &[Redirection]) -> E
                 for k in skipped {
                     eprintln!("skipped: {}", shown(k));
                 }
-                Some((g, n))
+                Some(Added::Group(g, n))
             })
         } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("rtd")) {
-            import_rtd(&mut s.dir, group, p, allow)
+            import_rtd(&mut s.dir, group, p, allow).map(|r| r.map(|(g, n)| Added::Merged(g, n)))
         } else {
-            import::import_rdp(&mut s.dir, group, p, &consent).map(|c| Some((c, 1)))
+            import::import_rdp(&mut s.dir, group, p, &consent).map(|c| Some(Added::Connection(c)))
         };
         match r {
-            Ok(Some((id, n))) => {
-                total += n;
-                println!("{} → {}", shown(p.display()), shown(s.dir.path(id)));
+            Ok(Some(added)) => {
+                total += added.connections();
+                println!("{}", import_line(&s.dir, &p.display().to_string(), added));
             }
             Ok(None) => println!("{}: skipped", shown(p.display())),
             Err(e) => return fail(format!("{}: {e}", p.display())),
@@ -357,6 +357,47 @@ pub fn import(paths: &[PathBuf], into: Option<&str>, allow: &[Redirection]) -> E
     }
     println!("{total} connection{} added.", if total == 1 { "" } else { "s" });
     ExitCode::SUCCESS
+}
+
+/// What one path given to `--import` added.
+#[derive(Debug, Clone, Copy)]
+enum Added {
+    /// An `.rdp` file: its new connection.
+    Connection(NodeId),
+    /// A folder: its new group, and how many connections came in.
+    Group(NodeId, usize),
+    /// An `.rtd` file: the group it was merged into (one already there, the top level
+    /// without `--into`), and how many connections came in.
+    Merged(NodeId, usize),
+}
+
+impl Added {
+    fn connections(self) -> usize {
+        match self {
+            Added::Connection(_) => 1,
+            Added::Group(_, n) | Added::Merged(_, n) => n,
+        }
+    }
+}
+
+/// The line `--import` prints for `file`. A file or folder that made an entry of its own
+/// names it, a group with a slash as `--list` shows it. An `.rtd` file is merged into a
+/// group that was already there: a sentence names that group, or the top level, which
+/// has no name (#31: the line used to end in an arrow with nothing after it).
+fn import_line(dir: &Directory, file: &str, added: Added) -> String {
+    let file = shown(file);
+    match added {
+        Added::Connection(c) => format!("{file} → {}", shown(dir.path(c))),
+        Added::Group(g, _) => format!("{file} → {}/", shown(dir.path(g))),
+        Added::Merged(g, n) => {
+            let what = if n == 1 { "1 connection".to_string() } else { format!("{n} connections") };
+            if g == dir.root {
+                format!("{file}: {what} merged into the top level.")
+            } else {
+                format!("{file}: {what} merged into the group {}.", shown(dir.path(g)))
+            }
+        }
+    }
 }
 
 /// Another directory (exported with a password), merged into `group`; `None` if skipped.
@@ -450,5 +491,20 @@ mod tests {
         let mut out = String::new();
         print_tree(&d, d.root, 0, &mut out);
         assert_eq!(out, "Production/\n  web01  (web01.example.com)\nlaptop\n");
+    }
+
+    #[test]
+    fn each_import_names_what_it_added() {
+        let mut d = Directory::new();
+        let lab = d.add(d.root, Kind::Group, "Lab").unwrap();
+        let sub = d.add(lab, Kind::Group, "Servers").unwrap();
+        let c = d.add(lab, Kind::Connection, "U25").unwrap();
+        assert_eq!(import_line(&d, "/tmp/U25.rdp", Added::Connection(c)), "/tmp/U25.rdp → Lab/U25");
+        assert_eq!(import_line(&d, "/tmp/Servers", Added::Group(sub, 3)), "/tmp/Servers → Lab/Servers/");
+        // An .rtd file names the group it was merged into, the top level included.
+        assert_eq!(import_line(&d, "/tmp/U25.rtd", Added::Merged(d.root, 1)), "/tmp/U25.rtd: 1 connection merged into the top level.");
+        assert_eq!(import_line(&d, "/tmp/U25.rtd", Added::Merged(sub, 2)), "/tmp/U25.rtd: 2 connections merged into the group Lab/Servers.");
+        assert_eq!(import_line(&d, "/tmp/a\nb.rtd", Added::Merged(lab, 0)), "/tmp/a?b.rtd: 0 connections merged into the group Lab.");
+        assert_eq!(Added::Merged(lab, 4).connections() + Added::Connection(c).connections(), 5);
     }
 }
