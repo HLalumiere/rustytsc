@@ -247,6 +247,14 @@ pub trait Handler: Send + 'static {
         None
     }
 
+    /// Asked after [`authenticate`](Self::authenticate) returned `None`: whether that was
+    /// giving up after too many rejected sign-ins, which ends the session as a failure
+    /// ([`Error::TooManyAttempts`](crate::Error::TooManyAttempts)), rather than the user
+    /// cancelling, a local end.
+    fn gave_up(&self) -> bool {
+        false
+    }
+
     /// Decide whether to trust a server (or gateway) certificate.
     fn verify_certificate(&mut self, cert: &CertificateInfo) -> CertificateDecision {
         let _ = cert;

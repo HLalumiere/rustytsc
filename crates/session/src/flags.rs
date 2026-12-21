@@ -13,18 +13,29 @@ struct Flags {
 static FLAGS: OnceLock<Flags> = OnceLock::new();
 
 /// Record the options' flags (the first call counts). `RUSTYTSC_DEBUG` adds `--debug`
-/// topics too, for sessions started by rustytsc (the manager passes no switches).
+/// topics too, for sessions started by rustytsc (the manager passes no switches); the
+/// log names the ones it added, so a variable left in a profile shows.
 pub fn set(o: &Options) {
-    let mut debug = o.debug.clone();
-    if let Some(v) = std::env::var_os("RUSTYTSC_DEBUG") {
-        for t in env_topics(&v.to_string_lossy()) {
-            if !debug.contains(&t) {
-                debug.push(t);
-            }
-        }
+    let env = std::env::var_os("RUSTYTSC_DEBUG").map(|v| env_topics(&v.to_string_lossy())).unwrap_or_default();
+    let (debug, added) = merge_topics(&o.debug, env);
+    if !added.is_empty() {
+        eprintln!("RUSTYTSC_DEBUG adds the debug topics {}", added.join(", "));
     }
     let _ = FLAGS.set(Flags { shm: o.renderer == Renderer::Shm, debug });
     elapsed(); // timestamps count from here
+}
+
+/// The command line's topics and the environment's, and those only the environment named.
+fn merge_topics(switches: &[String], env: Vec<String>) -> (Vec<String>, Vec<String>) {
+    let mut debug = switches.to_vec();
+    let mut added = Vec::new();
+    for t in env {
+        if !debug.contains(&t) {
+            debug.push(t.clone());
+            added.push(t);
+        }
+    }
+    (debug, added)
 }
 
 /// The known topics in `RUSTYTSC_DEBUG` (comma-separated); unknown ones are named and
@@ -66,5 +77,12 @@ mod tests {
     fn topics_from_the_environment() {
         assert_eq!(super::env_topics(" cursor, host ,,nope"), ["cursor", "host"]);
         assert!(super::env_topics("").is_empty());
+    }
+
+    /// Review 2026-12-20 #45: the topics only the environment named are the ones logged.
+    #[test]
+    fn the_environment_adds_to_the_switches() {
+        let (all, added) = super::merge_topics(&["host".into()], vec!["host".into(), "audio".into()]);
+        assert_eq!((all, added), (vec!["host".to_string(), "audio".into()], vec!["audio".to_string()]));
     }
 }

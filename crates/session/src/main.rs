@@ -89,7 +89,7 @@ fn line_buffered_stdout() {
 fn main() -> ExitCode {
     // Parsing opens nothing, so the runner's pipes are still the only descriptors we
     // didn't open ourselves when they are claimed, first thing, on this only thread.
-    let parsed = cli::parse(std::env::args().skip(1));
+    let parsed = cli::parse(std::env::args_os().skip(1));
     if let Ok(o) = &parsed {
         pipe::claim_inherited(o.credentials_fd, o.test_fd, o.prompt_fd, o.host_fd);
     }
@@ -139,7 +139,7 @@ fn with_file_options(o: cli::Options) -> Result<cli::Options, String> {
         return Ok(o);
     }
     let file = o.file.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
-    cli::parse(extra.into_iter().chain(std::env::args().skip(1))).map_err(|e| format!("{file}: {e}"))
+    cli::parse(extra.into_iter().map(std::ffi::OsString::from).chain(std::env::args_os().skip(1))).map_err(|e| format!("{file}: {e}"))
 }
 
 /// The options that act on the whole process: the log's destination and level, debug
@@ -171,7 +171,8 @@ fn apply_process_options(o: &cli::Options) -> Result<(), String> {
         std::env::set_var("WLOG_FILTER", f);
     }
     flags::set(o);
-    audio::set_debug(o.debug("audio"));
+    // After flags::set: RUSTYTSC_DEBUG=audio records too.
+    audio::set_debug(flags::debug("audio"));
     if let Some(b) = o.decoder {
         media::prefer(b);
     }
@@ -205,10 +206,19 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
         }
         eprintln!("warning: the file's signature is invalid: {why}; connecting anyway (--trust-file)");
     }
+    let connects = !opts.list && !opts.list_devices && !opts.capabilities;
+    // FreeRDP connects only where rdpfile reads the address (see apply_rdp_file), so an
+    // address it can't read is refused here, before anyone is asked about it.
+    if let Some(f) = file.as_ref().filter(|_| connects) {
+        let effective = with_switches(&opts, &applied_file(Some(f), None, &opts.set).unwrap_or_default());
+        if let Some(a) = unreadable_address(&effective) {
+            return Err(format!("the file's address can't be read ({}). Not connecting", prompt::clean(&a, false)));
+        }
+    }
     // Ask before an untrusted file connects (see `consent`). `None`: the file is applied
     // as written (--trust-file, or no file).
     let allow = match &file {
-        Some(f) if !opts.trust_file && !opts.list && !opts.list_devices && !opts.capabilities => Some(file_consent(&opts, f)?),
+        Some(f) if !opts.trust_file && connects => Some(file_consent(&opts, f)?),
         _ => None,
     };
     // What FreeRDP gets: the file (restricted unless trusted), then `--set` on top, which
@@ -406,7 +416,7 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
     shared.audio.hold_ms.store(opts.audio_delay.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
     let audio = (opts.audio_backend == cli::AudioBackend::Native)
         .then(|| (opts.audio_latency.unwrap_or(audio::DEFAULT_TARGET_MS), shared.audio.clone()));
-    let bridge = Bridge { shared: shared.clone(), tx, allow_store: !opts.public, pinned: !opts.cert_fingerprints.is_empty(), auth_count: 0, keyring: bridge::KeyringState { allowed: !opts.public, always_prompt: opts.prompt || cfg.security.prompt_for_credentials, ..Default::default() }, cursors: Default::default(), audio, audio_quality, location: opts.location.map(|(latitude, longitude, altitude)| freerdp::Position { latitude, longitude, altitude }), gateway: Default::default() };
+    let bridge = Bridge { shared: shared.clone(), tx, allow_store: !opts.public, pinned: !opts.cert_fingerprints.is_empty(), authentication_level: settings.get_u32(U::FreeRDP_AuthenticationLevel), attempts: Default::default(), keyring: bridge::KeyringState { allowed: !opts.public, always_prompt: opts.prompt || cfg.security.prompt_for_credentials, ..Default::default() }, cursors: Default::default(), audio, audio_quality, location: opts.location.map(|(latitude, longitude, altitude)| freerdp::Position { latitude, longitude, altitude }), gateway: Default::default() };
     app.session = Some(Session::start(settings, bridge).map_err(|e| format!("session: {e}"))?);
 
     WaylandSource::new(conn, queue).insert(event_loop.handle()).map_err(|e| format!("event loop: {e}"))?;
@@ -467,27 +477,28 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
 /// `--connect-untrusted`, or the user said not to ask again for this computer: see
 /// `remembered`). The redirections allowed, or an error if the user said no.
 fn file_consent(opts: &cli::Options, f: &RdpFile) -> Result<Vec<Redirection>, String> {
-    let mut a = rdpfile::trust::assess(&with_switches(opts, f));
-    // The signature is the file's own; the switches aren't part of it.
-    a.signature = rdpfile::sign::check(f);
+    let a = untrusted_assessment(opts, f);
     let preset = (!opts.allow.is_empty()).then_some(opts.allow.as_slice());
     // Not with /public: nothing is kept on this machine.
     let place = remembered::Place::of(&a).filter(|_| !opts.public);
-    let kept = place.as_ref().and_then(|p| remembered::lookup(p, &a.redirections));
+    let kept = place.as_ref().and_then(|p| remembered::lookup(p, &a.redirections, &a.scopes));
     let allowed = if opts.connect_untrusted {
         // The live tests look for these lines.
         eprintln!("{}", prompt::clean(&a.to_string(), true));
-        a.redirections.iter().copied().filter(|r| preset.is_some_and(|p| p.contains(r))).collect()
+        preset_allows(&a, preset)
     } else if let (Some(p), Some(v)) = (&place, kept) {
         eprintln!("{}", prompt::clean(&a.to_string(), true));
         eprintln!("consent: not asking: you said not to ask again for {} (in {})", prompt::clean(&p.host, false), prompt::clean(&remembered::shown_path(), false));
-        v
+        if preset.is_some() {
+            eprintln!("consent: --allow decides what this file may use, not the answer kept");
+        }
+        kept_allows(&a, preset, v)
     } else {
         match consent::ask(&a, preset, place.is_some()) {
             consent::Consent::Connect { allowed, remember } => {
                 if let (true, Some(p)) = (remember, place) {
                     let host = prompt::clean(&p.host, false);
-                    match remembered::save(p, &a.redirections, &allowed) {
+                    match remembered::save(p, &a.redirections, &a.scopes, &allowed) {
                         Ok(()) => eprintln!("consent: won't ask again for {host} while a file asks for no more than this (kept in {})", prompt::clean(&remembered::shown_path(), false)),
                         Err(e) => eprintln!("consent: couldn't remember the answer: {}", prompt::clean(&e, false)),
                     }
@@ -506,6 +517,36 @@ fn file_consent(opts: &cli::Options, f: &RdpFile) -> Result<Vec<Redirection>, St
         eprintln!("allowed from this file: {:?}", allowed);
     }
     Ok(allowed)
+}
+
+/// What an untrusted file asks for (with `/v:` and `/g:` written in), its own signature,
+/// and the drives it would share here: folders by their real path, never `/` (see
+/// [`freerdp::drives_for_untrusted`]). The prompts and the remembered answer use this.
+fn untrusted_assessment(opts: &cli::Options, f: &RdpFile) -> rdpfile::trust::Assessment {
+    let effective = with_switches(opts, f);
+    let mut a = rdpfile::trust::assess(&effective);
+    // The signature is the file's own; the switches aren't part of it.
+    a.signature = rdpfile::sign::check(f);
+    if a.redirections.contains(&Redirection::Drives) {
+        let shared = freerdp::drives_for_untrusted(&effective).map(|d| d.shared).unwrap_or_default();
+        a.set_scope(Redirection::Drives, shared);
+    }
+    a
+}
+
+/// What `--allow` lets the file use of what it asks for (nothing without it).
+fn preset_allows(a: &rdpfile::trust::Assessment, preset: Option<&[Redirection]>) -> Vec<Redirection> {
+    a.redirections.iter().copied().filter(|r| preset.is_some_and(|p| p.contains(r))).collect()
+}
+
+/// What a file the user said not to ask about again may use: what the answer kept
+/// allows, unless `--allow`, typed for this connection, says otherwise (in both
+/// directions: it can widen or narrow it).
+fn kept_allows(a: &rdpfile::trust::Assessment, preset: Option<&[Redirection]>, kept: Vec<Redirection>) -> Vec<Redirection> {
+    match preset {
+        Some(_) => preset_allows(a, preset),
+        None => kept,
+    }
 }
 
 /// The monitor layout for `use multimon` / `span monitors`: the local outputs (only the
@@ -543,7 +584,18 @@ fn desktop_size(opts: &cli::Options, cfg: &RdpConfig, fullscreen: bool, output: 
 /// `--set` lines on top. `None` without a file or `--set`.
 fn applied_file(file: Option<&RdpFile>, allow: Option<&[Redirection]>, set: &[String]) -> Option<RdpFile> {
     let mut f = match (file, allow) {
-        (Some(f), Some(allow)) => rdpfile::trust::restrict(f, allow),
+        // An untrusted file's drives are the ones its prompt named (real paths, no `/`).
+        (Some(f), Some(allow)) => {
+            let f = rdpfile::trust::restrict(f, allow);
+            match freerdp::drives_for_untrusted(&f) {
+                Some(d) if !d.skipped.is_empty() => {
+                    eprintln!("{}", prompt::clean(&d.note(), false));
+                    d.file
+                }
+                Some(d) => d.file,
+                None => f,
+            }
+        }
         (Some(f), None) => f.clone(),
         (None, _) if set.is_empty() => return None,
         (None, _) => RdpFile::new(),
@@ -557,6 +609,21 @@ fn applied_file(file: Option<&RdpFile>, allow: Option<&[Redirection]>, set: &[St
         }
     }
     Some(f)
+}
+
+/// The address `f` connects to when rdpfile can't read it (the alternate address when
+/// there is one, as it wins, with any `server port`); `None` when it reads, or when the
+/// file names no computer.
+fn unreadable_address(f: &RdpFile) -> Option<String> {
+    if f.config().target.is_some() {
+        return None;
+    }
+    let given = |key: &str| f.get_str(key).filter(|a| !a.is_empty());
+    let address = given("alternate full address").or_else(|| given("full address"))?;
+    Some(match f.get_int("server port") {
+        Some(p) => format!("{address}, server port {p}"),
+        None => address.to_string(),
+    })
 }
 
 /// `file` with `/v:` and `/g:` written in, as the session applies them over it: `/v:`
@@ -606,6 +673,12 @@ fn check(opts: &cli::Options, file: Option<&RdpFile>) -> String {
     let mut a = rdpfile::trust::assess(&eff);
     // The signature is the file's own; the switches aren't part of it.
     a.signature = file.map_or(rdpfile::sign::Signature::Unsigned, rdpfile::sign::check);
+    // An untrusted file's drives as the consent prompt shows them.
+    if let Some(f) = file.filter(|_| !opts.trust_file) {
+        if let Some(items) = untrusted_assessment(opts, f).scope(Redirection::Drives) {
+            a.set_scope(Redirection::Drives, items.to_vec());
+        }
+    }
     let mut summary = prompt::clean(&a.to_string(), true);
     if file.is_none() {
         // What an empty file would request isn't what the client's defaults turn on.
@@ -619,10 +692,30 @@ fn check(opts: &cli::Options, file: Option<&RdpFile>) -> String {
     } else if opts.trust_file {
         out += "Trusted (--trust-file): the file is applied as written.\n";
     } else {
-        let on: Vec<&str> = a.redirections.iter().filter(|r| opts.allow.contains(r)).map(|r| r.label()).collect();
-        let on = if on.is_empty() { "nothing".to_string() } else { on.join(", ") };
-        out += &format!("Untrusted: allowed with --allow: {on}. ");
-        out += if opts.connect_untrusted { "Connects without asking (--connect-untrusted).\n" } else { "Asks before connecting.\n" };
+        let labels = |v: &[Redirection]| if v.is_empty() { "nothing".to_string() } else { v.iter().map(|r| r.label()).collect::<Vec<_>>().join(", ") };
+        let preset = (!opts.allow.is_empty()).then_some(opts.allow.as_slice());
+        // The same answer kept as the connection would find (see `file_consent`).
+        let kept = file.filter(|_| !opts.connect_untrusted && !opts.public).and_then(|f| {
+            let u = untrusted_assessment(opts, f);
+            let place = remembered::Place::of(&u)?;
+            remembered::lookup(&place, &u.redirections, &u.scopes).map(|v| (place.host, v))
+        });
+        match kept {
+            Some((host, v)) => {
+                let why = if preset.is_some() { "--allow, over the answer kept" } else { "the answer kept" };
+                let on = kept_allows(&a, preset, v);
+                out += &format!(
+                    "Untrusted: allowed by {why}: {}. Connects without asking: you said not to ask again for {} (in {}).\n",
+                    labels(&on),
+                    prompt::clean(&host, false),
+                    prompt::clean(&remembered::shown_path(), false)
+                );
+            }
+            None => {
+                out += &format!("Untrusted: allowed with --allow: {}. ", labels(&preset_allows(&a, preset)));
+                out += if opts.connect_untrusted { "Connects without asking (--connect-untrusted).\n" } else { "Asks before connecting.\n" };
+            }
+        }
     }
     for line in &opts.set {
         out += &format!("Set: {}\n", prompt::clean(line, false));
@@ -734,6 +827,49 @@ mod tests {
         let t = a.target.unwrap();
         assert_eq!((t.host.as_str(), t.port), ("alt.example", 4000));
         assert_eq!(a.gateway.as_deref(), Some("gw.example"));
+    }
+
+    /// Review 2026-12-20 #2: an address FreeRDP would read but rdpfile can't is refused
+    /// before the consent prompt; /v: replaces it.
+    #[test]
+    fn an_unreadable_address_is_refused() {
+        let unreadable = |text: &str, args: &[&str]| {
+            let o = cli::parse(std::iter::once("f.rdp").chain(args.iter().copied()).map(String::from)).unwrap();
+            unreadable_address(&with_switches(&o, &RdpFile::parse_str(text)))
+        };
+        assert_eq!(unreadable("full address:s:a.example:3389x\n", &[]).as_deref(), Some("a.example:3389x"));
+        assert_eq!(unreadable("full address:s:a.example\nalternate full address:s:b.example:0xD3D\n", &[]).as_deref(), Some("b.example:0xD3D"));
+        assert_eq!(unreadable("full address:s:a.example\nserver port:i:70000\n", &[]).as_deref(), Some("a.example, server port 70000"));
+        assert_eq!(unreadable("full address:s:a.example:3389x\n", &["/v:b.example"]), None);
+        assert_eq!(unreadable("full address:s:a.example:3390\n", &[]), None);
+        assert_eq!(unreadable("full address:s:\n", &[]), None, "no computer: reported later as none given");
+    }
+
+    /// Review 2026-12-20 #43: `--allow` wins over a remembered answer, both ways.
+    #[test]
+    fn allow_wins_over_the_answer_kept() {
+        let a = rdpfile::trust::assess(&RdpFile::parse_str("full address:s:h\nredirectprinters:i:0\nredirectsmartcards:i:0\nredirectwebauthn:i:0\ndrivestoredirect:s:%\n"));
+        assert_eq!(a.redirections, [Redirection::Clipboard, Redirection::Drives]);
+        let kept = vec![Redirection::Drives];
+        assert_eq!(kept_allows(&a, None, kept.clone()), [Redirection::Drives]);
+        assert_eq!(kept_allows(&a, Some(&[Redirection::Clipboard]), kept.clone()), [Redirection::Clipboard]);
+        assert_eq!(kept_allows(&a, Some(&[Redirection::Usb]), kept), []);
+    }
+
+    /// Review 2026-12-20 #69: the prompt names the folders an untrusted file shares, and
+    /// `/` is none of them.
+    #[test]
+    fn the_prompt_names_the_folders_shared() {
+        let o = cli::parse(["f.rdp".to_string()]).unwrap();
+        let f = RdpFile::parse_str("full address:s:h\nredirectclipboard:i:0\nredirectprinters:i:0\nredirectsmartcards:i:0\nredirectwebauthn:i:0\ndrivestoredirect:s:/;x(/);/tmp/..\n");
+        let a = untrusted_assessment(&o, &f);
+        assert_eq!(a.scope(Redirection::Drives), Some(&[][..]));
+        assert!(a.to_string().ends_with("Requests access to: Drives (nothing that can be shared here)"), "{a}");
+        // What reaches FreeRDP is that list, not the file's.
+        let applied = applied_file(Some(&f), Some(&[Redirection::Drives]), &[]).unwrap();
+        assert_eq!(applied.get_str("drivestoredirect"), Some(""));
+        let f = RdpFile::parse_str("full address:s:h\ndrivestoredirect:s:*;/tmp/.\n");
+        assert_eq!(untrusted_assessment(&o, &f).scope(Redirection::Drives), Some(&["%".to_string(), "DynamicDrives".to_string(), "/tmp".to_string()][..]));
     }
 
     // Live case A6's switch half (its server half is scripts/rt-server-smoke.sh): /admin

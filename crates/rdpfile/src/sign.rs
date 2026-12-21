@@ -253,8 +253,8 @@ fn verify_der(message: &[u8], der: &[u8]) -> Signature {
     }
     // Then whether the certificate chains to an authority this machine trusts.
     let trusted = X509StoreBuilder::new()
-        .and_then(|mut b| b.set_default_paths().map(|_| b.build()))
-        .is_ok_and(|store| p7.verify(&none, &store, Some(message), None, Pkcs7Flags::BINARY).is_ok());
+        .and_then(|mut b| b.set_default_paths().map(|_| b))
+        .is_ok_and(|b| chains_to(&p7, message, b));
     let name = |nid| signer.subject_name().entries_by_nid(nid).next().map(|e| String::from_utf8_lossy(e.data().as_slice()).into_owned());
     let signer_name = name(openssl::nid::Nid::COMMONNAME)
         .or_else(|| name(openssl::nid::Nid::ORGANIZATIONNAME))
@@ -264,6 +264,18 @@ fn verify_der(message: &[u8], der: &[u8]) -> Signature {
         .map(|d| d.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":"))
         .unwrap_or_default();
     Signature::Valid { signer: signer_name, trusted, sha256 }
+}
+
+/// Whether the signer's certificate chains to an authority in `store`. Any purpose: left
+/// unset, PKCS7_verify checks for S/MIME signing, which refuses the server-authentication
+/// and code-signing certificates rdpsign is run with. The authorities' own constraints
+/// (basicConstraints) are still checked.
+#[cfg(feature = "verify")]
+fn chains_to(p7: &openssl::pkcs7::Pkcs7Ref, message: &[u8], mut store: openssl::x509::store::X509StoreBuilder) -> bool {
+    use openssl::pkcs7::Pkcs7Flags;
+    let Ok(none) = openssl::stack::Stack::<openssl::x509::X509>::new() else { return false };
+    store.set_purpose(openssl::x509::X509PurposeId::ANY).is_ok()
+        && p7.verify(&none, &store.build(), Some(message), None, Pkcs7Flags::BINARY).is_ok()
 }
 
 /// Sign `file` as rdpsign does: every secure setting it has goes into the scope (in
@@ -375,6 +387,64 @@ mod tests {
         let header = base.replace(&blob, &encode_base64(b"0123456789abcdef"));
         assert!(signed_parts(&RdpFile::parse_str(&header)).unwrap_err().contains("header"));
         assert_eq!(check(&RdpFile::parse_str("full address:s:x\r\n")), Signature::Unsigned);
+    }
+
+    /// Review 2026-12-20 #29: a file signed with a server-authentication certificate that
+    /// a trusted authority issued is trusted; a leaf posing as the authority is not.
+    #[cfg(feature = "verify")]
+    #[test]
+    fn a_server_certificate_from_a_trusted_authority_is_trusted() {
+        use openssl::x509::extension::{BasicConstraints, ExtendedKeyUsage, KeyUsage};
+        use openssl::x509::store::X509StoreBuilder;
+        use openssl::{asn1::Asn1Time, bn::BigNum, hash::MessageDigest, pkey::PKey, rsa::Rsa, x509};
+        let issue = |cn: &str, ca: bool, by: Option<(&x509::X509, &PKey<openssl::pkey::Private>)>| {
+            let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+            let mut name = x509::X509NameBuilder::new().unwrap();
+            name.append_entry_by_text("CN", cn).unwrap();
+            let name = name.build();
+            let mut b = x509::X509Builder::new().unwrap();
+            b.set_version(2).unwrap();
+            b.set_serial_number(&BigNum::from_u32(if ca { 1 } else { 2 }).unwrap().to_asn1_integer().unwrap()).unwrap();
+            b.set_subject_name(&name).unwrap();
+            b.set_issuer_name(by.map_or(&*name, |(c, _)| c.subject_name())).unwrap();
+            b.set_pubkey(&key).unwrap();
+            b.set_not_before(&Asn1Time::days_from_now(0).unwrap()).unwrap();
+            b.set_not_after(&Asn1Time::days_from_now(1).unwrap()).unwrap();
+            if ca {
+                b.append_extension(BasicConstraints::new().critical().ca().build().unwrap()).unwrap();
+                b.append_extension(KeyUsage::new().critical().key_cert_sign().build().unwrap()).unwrap();
+            } else {
+                b.append_extension(KeyUsage::new().critical().digital_signature().key_encipherment().build().unwrap()).unwrap();
+                b.append_extension(ExtendedKeyUsage::new().server_auth().build().unwrap()).unwrap();
+            }
+            b.sign(by.map_or(&key, |(_, k)| k), MessageDigest::sha256()).unwrap();
+            (b.build(), key)
+        };
+        let (ca, ca_key) = issue("rustytsc test authority", true, None);
+        let (leaf, leaf_key) = issue("rds.example", false, Some((&ca, &ca_key)));
+        let signed = sign(&RdpFile::parse_str("full address:s:rds.example\r\n"), &leaf, &leaf_key).unwrap();
+        let parts = signed_parts(&signed).unwrap().unwrap();
+        let p7 = openssl::pkcs7::Pkcs7::from_der(&parts.der).unwrap();
+        let trusting = |cert: &x509::X509| {
+            let mut b = X509StoreBuilder::new().unwrap();
+            b.add_cert(cert.clone()).unwrap();
+            b
+        };
+        assert!(chains_to(&p7, &parts.message, trusting(&ca)), "issued by a trusted authority");
+        // What chains_to prevents: with no purpose set, PKCS7_verify wants S/MIME signing.
+        let none = openssl::stack::Stack::<x509::X509>::new().unwrap();
+        let smime = p7.verify(&none, &trusting(&ca).build(), Some(&parts.message), None, openssl::pkcs7::Pkcs7Flags::BINARY);
+        assert!(smime.is_err(), "OpenSSL's default purpose refuses a server certificate");
+        let (other, _) = issue("someone else", true, None);
+        assert!(!chains_to(&p7, &parts.message, trusting(&other)), "not by this one");
+        // The leaf can't act as an authority for a certificate it signs.
+        let (child, child_key) = issue("child.example", false, Some((&leaf, &leaf_key)));
+        let signed = sign(&RdpFile::parse_str("full address:s:child.example\r\n"), &child, &child_key).unwrap();
+        let parts = signed_parts(&signed).unwrap().unwrap();
+        let p7 = openssl::pkcs7::Pkcs7::from_der(&parts.der).unwrap();
+        let mut b = trusting(&ca);
+        b.add_cert(leaf.clone()).unwrap();
+        assert!(!chains_to(&p7, &parts.message, b), "a server certificate isn't an authority");
     }
 
     #[cfg(feature = "verify")]

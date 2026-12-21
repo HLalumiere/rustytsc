@@ -284,6 +284,10 @@ const S: Setting = Setting { ty: Str, default: Default::Str(""), widget: Widget:
 
 const ON: Default = Default::Int(1);
 
+/// The largest `i` value a file can hold ([`crate::Entry::int_value`]): larger ones are
+/// read as absent, so no widget offers them.
+const MAX_INT: i64 = i32::MAX as i64;
+
 const BPP: &[(i64, &str)] = &[(15, "High Color (15 bit)"), (16, "High Color (16 bit)"), (24, "True Color (24 bit)"), (32, "Highest Quality (32 bit)")];
 const AUDIO: &[(i64, &str)] = &[(0, "Play on this computer"), (1, "Play on remote computer"), (2, "Do not play")];
 const RECORD: &[(i64, &str)] = &[(0, "Do not record"), (1, "Record from this computer")];
@@ -312,12 +316,12 @@ const LOG_LEVEL: &[(&str, &str)] = &[("", "FreeRDP's default"), ("trace", "Trace
 /// Every setting, page by page.
 pub const SETTINGS: &[Setting] = &[
     // General.
-    Setting { key: "full address", page: Page::General, section: "Logon settings", label: "Computer", help: "The remote computer's name or address, with :port if it isn't 3389", switch: Some("/v"), inherit: false, ..S },
+    Setting { key: "full address", page: Page::General, section: "Logon settings", label: "Computer", help: "The remote computer's name or address, with :port if it isn't 3389", switch: Some("/v"), applies: Applies::Rustytsc, inherit: false, ..S },
     Setting { key: "username", page: Page::General, section: "Logon settings", label: "User name", help: "DOMAIN\\user or user@domain", option: Some("--user"), ..S },
     Setting { key: "domain", page: Page::General, section: "Logon settings", label: "Domain", help: "Used when the user name names none", option: Some("--domain"), advanced: true, ..S },
     Setting { key: "prompt for credentials", page: Page::General, section: "Logon settings", label: "Always ask for credentials", help: "Ask even when credentials are saved", switch: Some("/prompt"), ..BASE },
-    Setting { key: "alternate full address", page: Page::General, section: "Connection", label: "Alternate address", help: "Connect here instead; the certificate is checked against this address", advanced: true, inherit: false, ..S },
-    Setting { key: "server port", page: Page::General, section: "Connection", label: "Port", help: "Old style; replaces a port in the computer's address", default: Default::Int(3389), widget: Widget::Number { min: 1, max: 65535, unit: "" }, advanced: true, ..BASE },
+    Setting { key: "alternate full address", page: Page::General, section: "Connection", label: "Alternate address", help: "Connect here instead; the certificate is checked against this address", applies: Applies::Rustytsc, advanced: true, inherit: false, ..S },
+    Setting { key: "server port", page: Page::General, section: "Connection", label: "Port", help: "Old style; replaces a port in the computer's address", default: Default::Int(3389), widget: Widget::Number { min: 1, max: 65535, unit: "" }, applies: Applies::Rustytsc, advanced: true, ..BASE },
     Setting { key: "loadbalanceinfo", page: Page::General, section: "Connection", label: "Load balancing info", help: "The RD Connection Broker's routing token or cookie", advanced: true, ..S },
     Setting { key: "administrative session", page: Page::General, section: "Connection", label: "Connect to the console session", help: "mstsc's /admin", switch: Some("/admin"), advanced: true, ..BASE },
     Setting { key: "connect to console", page: Page::General, section: "Connection", label: "Connect to the console (old key)", help: "Older files' name for the console session", advanced: true, ..BASE },
@@ -353,16 +357,16 @@ pub const SETTINGS: &[Setting] = &[
     Setting { key: "rustytsc audio delay", page: Page::LocalResources, section: "Remote audio", label: "Sound delay", help: "Hold the sound back at least this long, so it lines up with video (Windows sends the sound sooner than the pictures)", default: Default::Int(0), widget: Widget::Number { min: 0, max: 1000, unit: "ms" }, option: Some("--audio-delay"), applies: Applies::Rustytsc, advanced: true, needs: &[Need::Is("audiomode", &[0])], ..BASE },
     Setting { key: "rustytsc audio backend", page: Page::LocalResources, section: "Remote audio", label: "Audio output", help: "rustytsc's own player, or FreeRDP's PulseAudio output", default: Default::Str("native"), widget: Widget::Words(AUDIO_BACKEND), option: Some("--audio-backend"), applies: Applies::Rustytsc, advanced: true, needs: &[Need::Is("audiomode", &[0])], ..S },
     Setting { key: "keyboardhook", page: Page::LocalResources, section: "Keyboard", label: "Apply Windows key combinations", help: "Such as Alt+Tab", default: Default::Int(2), widget: Widget::Choice(HOOK), ..BASE },
-    Setting { key: "disable ctrl+alt+del", page: Page::LocalResources, section: "Keyboard", label: "No Ctrl+Alt+Del before signing in", help: "Sign in without pressing Ctrl+Alt+Del first", default: ON, advanced: true, ..BASE },
-    Setting { key: "rustytsc keyboard layout", page: Page::LocalResources, section: "Keyboard", label: "Keyboard layout", help: "A Windows layout ID such as 0x409; 0 keeps the remote user's", default: Default::Int(0), widget: Widget::Number { min: 0, max: 0xFFFF_FFFF, unit: "" }, applies: Applies::FreeRdp("KeyboardLayout"), advanced: true, ..BASE },
+    Setting { key: "disable ctrl+alt+del", page: Page::LocalResources, section: "Keyboard", label: "No Ctrl+Alt+Del before signing in", help: "Sign in without pressing Ctrl+Alt+Del first", default: ON, applies: Applies::Ignored("FreeRDP always tells the computer that Ctrl+Alt+Del isn't needed"), advanced: true, ..BASE },
+    Setting { key: "rustytsc keyboard layout", page: Page::LocalResources, section: "Keyboard", label: "Keyboard layout", help: "A Windows layout ID such as 0x409; 0 keeps the remote user's", default: Default::Int(0), widget: Widget::Number { min: 0, max: MAX_INT, unit: "" }, applies: Applies::FreeRdp("KeyboardLayout"), advanced: true, ..BASE },
     Setting { key: "rustytsc keyboard type", page: Page::LocalResources, section: "Keyboard", label: "Keyboard type", help: "The kind of keyboard the remote computer is told about", default: Default::Int(4), widget: Widget::Choice(KEYBOARD_TYPE), applies: Applies::FreeRdp("KeyboardType"), advanced: true, ..BASE },
     Setting { key: "rustytsc keyboard subtype", page: Page::LocalResources, section: "Keyboard", label: "Keyboard subtype", help: "An OEM keyboard subtype; 0 for most keyboards", default: Default::Int(0), widget: Widget::Number { min: 0, max: 255, unit: "" }, applies: Applies::FreeRdp("KeyboardSubType"), advanced: true, ..BASE },
     Setting { key: "rustytsc keyboard function keys", page: Page::LocalResources, section: "Keyboard", label: "Function keys", help: "How many function keys the keyboard has", default: Default::Int(12), widget: Widget::Number { min: 0, max: 24, unit: "" }, applies: Applies::FreeRdp("KeyboardFunctionKey"), advanced: true, ..BASE },
     Setting { key: "rustytsc unicode input", page: Page::LocalResources, section: "Keyboard", label: "Unicode input", help: "Lets the session send characters no key makes", default: ON, applies: Applies::FreeRdp("UnicodeInput"), advanced: true, ..BASE },
     Setting { key: "redirectprinters", page: Page::LocalResources, section: "Local devices and resources", label: "Printers", help: "Print from the remote computer to printers here", default: ON, trust: Trust::Redirection(Redirection::Printers), ..BASE },
-    Setting { key: "disableprinterredirection", page: Page::LocalResources, section: "Local devices and resources", label: "Never redirect printers (old key)", help: "An old key that turns printer sharing off", advanced: true, ..BASE },
+    Setting { key: "disableprinterredirection", page: Page::LocalResources, section: "Local devices and resources", label: "Never redirect printers (old key)", help: "An old key that turns printer sharing off", applies: Applies::Rustytsc, advanced: true, ..BASE },
     Setting { key: "redirectclipboard", page: Page::LocalResources, section: "Local devices and resources", label: "Clipboard", help: "Copy and paste text, pictures and files both ways", default: ON, trust: Trust::Redirection(Redirection::Clipboard), ..BASE },
-    Setting { key: "disableclipboardredirection", page: Page::LocalResources, section: "Local devices and resources", label: "Never redirect the clipboard (old key)", help: "An old key that turns clipboard sharing off", advanced: true, ..BASE },
+    Setting { key: "disableclipboardredirection", page: Page::LocalResources, section: "Local devices and resources", label: "Never redirect the clipboard (old key)", help: "An old key that turns clipboard sharing off", applies: Applies::Rustytsc, advanced: true, ..BASE },
     Setting { key: "redirectsmartcards", page: Page::LocalResources, section: "Local devices and resources", label: "Smart cards", help: "Use smart cards in this computer's readers on the remote computer", default: ON, trust: Trust::Redirection(Redirection::SmartCards), ..BASE },
     Setting { key: "redirectwebauthn", page: Page::LocalResources, section: "Local devices and resources", label: "Security keys (WebAuthn)", help: "Use this computer's security keys and passkeys on the remote computer", default: ON, trust: Trust::Redirection(Redirection::WebAuthn), ..BASE },
     Setting { key: "drivestoredirect", page: Page::LocalResources, section: "Local devices and resources", label: "Drives", help: "Folders to share, or all drives", widget: Widget::Devices(DeviceKind::Drives), trust: Trust::Redirection(Redirection::Drives), ..S },
@@ -370,8 +374,8 @@ pub const SETTINGS: &[Setting] = &[
     Setting { key: "camerastoredirect", page: Page::LocalResources, section: "Local devices and resources", label: "Cameras", help: "Cameras the remote computer can use", widget: Widget::Devices(DeviceKind::Cameras), applies: Applies::Rustytsc, trust: Trust::Redirection(Redirection::Cameras), ..S },
     Setting { key: "usbdevicestoredirect", page: Page::LocalResources, section: "Local devices and resources", label: "USB devices", help: "USB devices handed over to the remote computer", widget: Widget::Devices(DeviceKind::Usb), applies: Applies::Rustytsc, trust: Trust::Redirection(Redirection::Usb), ..S },
     Setting { key: "devicestoredirect", page: Page::LocalResources, section: "Local devices and resources", label: "Plug and Play devices", help: "Media players and other Plug and Play devices", widget: Widget::Devices(DeviceKind::PlugAndPlay), trust: Trust::Redirection(Redirection::PlugAndPlay), advanced: true, ..S },
-    Setting { key: "redirectcomports", page: Page::LocalResources, section: "Local devices and resources", label: "Serial ports", help: "Serial ports the remote computer can use", trust: Trust::Redirection(Redirection::SerialPorts), ..BASE },
-    Setting { key: "redirectposdevices", page: Page::LocalResources, section: "Local devices and resources", label: "Point of Service devices", help: "Barcode scanners, receipt printers and other point-of-sale devices", trust: Trust::Redirection(Redirection::PointOfService), advanced: true, ..BASE },
+    Setting { key: "redirectcomports", page: Page::LocalResources, section: "Local devices and resources", label: "Serial ports", help: "Serial ports the remote computer can use", applies: Applies::Ignored("serial ports can't be shared yet"), trust: Trust::Redirection(Redirection::SerialPorts), ..BASE },
+    Setting { key: "redirectposdevices", page: Page::LocalResources, section: "Local devices and resources", label: "Point of Service devices", help: "Barcode scanners, receipt printers and other point-of-sale devices", applies: Applies::Ignored("Point of Service devices can't be shared yet"), trust: Trust::Redirection(Redirection::PointOfService), advanced: true, ..BASE },
     Setting { key: "redirectlocation", page: Page::LocalResources, section: "Local devices and resources", label: "Location", help: "Tell the remote computer where this computer is", trust: Trust::Redirection(Redirection::Location), ..BASE },
     Setting { key: "rustytsc location", page: Page::LocalResources, section: "Local devices and resources", label: "Position to send", help: "LAT,LON or LAT,LON,ALT, when location is on", option: Some("--location"), applies: Applies::Rustytsc, trust: Trust::Trusted, advanced: true, ..S },
     Setting { key: "redirectdirectx", page: Page::LocalResources, section: "Local devices and resources", label: "DirectX", help: "Let the remote computer use DirectX through this computer", default: ON, applies: Applies::Ignored("no DirectX on Linux"), advanced: true, ..BASE },
@@ -385,9 +389,9 @@ pub const SETTINGS: &[Setting] = &[
     Setting { key: "disable full window drag", page: Page::Experience, section: "Performance", label: "Show window contents while dragging", help: "Draw windows while they move, not just their outline", widget: Widget::ShownSwitch, needs: &[Need::Not("connection type", &[7])], ..BASE },
     Setting { key: "disable menu anims", page: Page::Experience, section: "Performance", label: "Menu and window animation", help: "Animate menus and windows as they open and close", widget: Widget::ShownSwitch, needs: &[Need::Not("connection type", &[7])], ..BASE },
     Setting { key: "disable themes", page: Page::Experience, section: "Performance", label: "Visual styles", help: "Draw windows and buttons with the remote computer's theme", widget: Widget::ShownSwitch, needs: &[Need::Not("connection type", &[7])], ..BASE },
-    Setting { key: "disable cursor setting", page: Page::Experience, section: "Performance", label: "Cursor shadow and blinking", help: "The remote pointer's shadow and the text cursor's blinking", widget: Widget::ShownSwitch, advanced: true, needs: &[Need::Not("connection type", &[7])], ..BASE },
+    Setting { key: "disable cursor setting", page: Page::Experience, section: "Performance", label: "Cursor shadow and blinking", help: "The remote pointer's shadow and the text cursor's blinking", widget: Widget::ShownSwitch, applies: Applies::Ignored("FreeRDP doesn't pass it on"), advanced: true, needs: &[Need::Not("connection type", &[7])], ..BASE },
     Setting { key: "bitmapcachepersistenable", page: Page::Experience, section: "Performance", label: "Persistent bitmap caching", help: "Keep pictures on this computer between sessions to redraw faster", default: ON, ..BASE },
-    Setting { key: "bitmapcachesize", page: Page::Experience, section: "Performance", label: "Bitmap cache size", help: "How much memory the bitmap cache may use, in KB", default: Default::Int(1500), widget: Widget::Number { min: 0, max: 32000, unit: "KB" }, advanced: true, ..BASE },
+    Setting { key: "bitmapcachesize", page: Page::Experience, section: "Performance", label: "Bitmap cache size", help: "How much memory the bitmap cache may use, in KB", default: Default::Int(1500), widget: Widget::Number { min: 0, max: 32000, unit: "KB" }, applies: Applies::Ignored("FreeRDP sizes its caches itself"), advanced: true, ..BASE },
     Setting { key: "networkautodetect", page: Page::Experience, section: "Performance", label: "Detect network quality", help: "Measure the connection and pick the experience to match", default: ON, advanced: true, ..BASE },
     Setting { key: "bandwidthautodetect", page: Page::Experience, section: "Performance", label: "Detect bandwidth", help: "Measure the bandwidth when connecting", default: ON, advanced: true, ..BASE },
     Setting { key: "compression", page: Page::Experience, section: "Performance", label: "Compression", help: "Compress the data sent between the computers", default: ON, widget: Widget::Choice(COMPRESSION), advanced: true, ..BASE },
@@ -411,9 +415,9 @@ pub const SETTINGS: &[Setting] = &[
     Setting { key: "gatewayusagemethod", page: Page::Gateway, section: "Connection settings", label: "Use an RD Gateway server", help: "Whether to connect through an RD Gateway server", widget: Widget::Choice(GW_USAGE), ..BASE },
     Setting { key: "gatewayhostname", page: Page::Gateway, section: "Connection settings", label: "Server name", help: "The RD Gateway server's name", switch: Some("/g"), needs: &[Need::Not("gatewayusagemethod", &[0, 3])], ..S },
     Setting { key: "gatewaycredentialssource", page: Page::Gateway, section: "Connection settings", label: "Logon method", help: "How to sign in to the gateway", default: Default::Int(4), widget: Widget::Choice(GW_CREDS), needs: &[Need::Not("gatewayusagemethod", &[0, 3])], ..BASE },
-    Setting { key: "gatewayprofileusagemethod", page: Page::Gateway, section: "Connection settings", label: "Settings", help: "Use these gateway settings, or the defaults", widget: Widget::Choice(GW_PROFILE), advanced: true, needs: &[Need::Not("gatewayusagemethod", &[0, 3])], ..BASE },
+    Setting { key: "gatewayprofileusagemethod", page: Page::Gateway, section: "Connection settings", label: "Settings", help: "Use these gateway settings, or the defaults", widget: Widget::Choice(GW_PROFILE), applies: Applies::Ignored("the settings on this page are always used"), advanced: true, needs: &[Need::Not("gatewayusagemethod", &[0, 3])], ..BASE },
     Setting { key: "promptcredentialonce", page: Page::Gateway, section: "Logon settings", label: "Use my RD Gateway credentials for the remote computer", help: "Sign in once for both the gateway and the computer", default: ON, needs: &[Need::Not("gatewayusagemethod", &[0, 3])], ..BASE },
-    Setting { key: "use redirection server name", page: Page::Gateway, section: "Connection settings", label: "Use the redirection server name", help: "Follow a connection broker's redirection by name", advanced: true, ..BASE },
+    Setting { key: "use redirection server name", page: Page::Gateway, section: "Connection settings", label: "Use the redirection server name", help: "Follow a connection broker's redirection by name", applies: Applies::Ignored("FreeRDP follows the broker's choice"), advanced: true, ..BASE },
     Setting { key: "rdgiskdcproxy", page: Page::Gateway, section: "Connection settings", label: "The gateway is a KDC proxy", help: "Send Kerberos sign-ins through the gateway", advanced: true, needs: &[Need::Not("gatewayusagemethod", &[0, 3])], ..BASE },
     Setting { key: "rustytsc gateway http", page: Page::Gateway, section: "Transport", label: "HTTP transport", help: "Reach the gateway over HTTP (the usual way)", default: ON, applies: Applies::FreeRdp("GatewayHttpTransport"), advanced: true, needs: &[Need::Not("gatewayusagemethod", &[0, 3])], ..BASE },
     Setting { key: "rustytsc gateway websocket", page: Page::Gateway, section: "Transport", label: "WebSocket over HTTP", help: "Reach the gateway through a WebSocket", default: ON, applies: Applies::FreeRdp("GatewayHttpUseWebsockets"), advanced: true, needs: &[Need::Not("gatewayusagemethod", &[0, 3])], ..BASE },
@@ -427,8 +431,8 @@ pub const SETTINGS: &[Setting] = &[
     Setting { key: "remoteapplicationcmdline", page: Page::RemoteApp, section: "Program", label: "Arguments", help: "Arguments for the program", option: Some("--app-args"), needs: &[Need::On("remoteapplicationmode")], ..S },
     Setting { key: "remoteapplicationname", page: Page::RemoteApp, section: "Program", label: "Name", help: "Shown while it starts", needs: &[Need::On("remoteapplicationmode")], ..S },
     Setting { key: "remoteapplicationfile", page: Page::RemoteApp, section: "Program", label: "File to open", help: "A file the program opens", advanced: true, needs: &[Need::On("remoteapplicationmode")], ..S },
-    Setting { key: "remoteapplicationexpandcmdline", page: Page::RemoteApp, section: "Program", label: "Expand variables in the arguments on the server", help: "Expand %VARIABLES% in the arguments on the remote computer", default: ON, advanced: true, needs: &[Need::On("remoteapplicationmode")], ..BASE },
-    Setting { key: "remoteapplicationexpandworkingdir", page: Page::RemoteApp, section: "Program", label: "Expand variables in the working folder on the server", help: "Expand %VARIABLES% in the working folder on the remote computer", default: ON, advanced: true, needs: &[Need::On("remoteapplicationmode")], ..BASE },
+    Setting { key: "remoteapplicationexpandcmdline", page: Page::RemoteApp, section: "Program", label: "Expand variables in the arguments on the server", help: "Expand %VARIABLES% in the arguments on the remote computer", default: ON, applies: Applies::Ignored("the program gets its arguments as written"), advanced: true, needs: &[Need::On("remoteapplicationmode")], ..BASE },
+    Setting { key: "remoteapplicationexpandworkingdir", page: Page::RemoteApp, section: "Program", label: "Expand variables in the working folder on the server", help: "Expand %VARIABLES% in the working folder on the remote computer", default: ON, applies: Applies::Ignored("the program gets its working folder as written"), advanced: true, needs: &[Need::On("remoteapplicationmode")], ..BASE },
     Setting { key: "remoteapplicationguid", page: Page::RemoteApp, section: "Program", label: "Program ID", help: "The published program's ID", advanced: true, needs: &[Need::On("remoteapplicationmode")], ..S },
     Setting { key: "remoteapplicationicon", page: Page::RemoteApp, section: "Program", label: "Icon", help: "", widget: Widget::Hidden, applies: Applies::Ignored("window icons come from the server"), ..S },
     Setting { key: "remoteapplicationfileextensions", page: Page::RemoteApp, section: "Program", label: "File types", help: "", widget: Widget::Hidden, applies: Applies::Ignored("RD Web feeds aren't supported yet"), ..S },
@@ -615,6 +619,43 @@ mod tests {
         assert!(missing.is_empty(), "FreeRDP reads keys the catalog lacks: {missing:?}");
     }
 
+    /// Review 2026-12-20 #28: a key the catalog says FreeRDP applies ([`Applies::File`])
+    /// is one whose field FreeRDP's populate step reads, not one it only parses. Skipped
+    /// when the vendored FreeRDP isn't there (a system build).
+    #[test]
+    fn keys_freerdp_applies_are_read_by_its_populate_step() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendor/FreeRDP/client/common/file.c");
+        let Ok(src) = std::fs::read_to_string(path) else { return };
+        // `static const char key_int_server_port[] = "server port";`
+        let mut names = std::collections::HashMap::new();
+        for line in src.lines() {
+            let Some(rest) = line.trim().strip_prefix("static const char ") else { continue };
+            let (Some(ident), Some(name)) = (rest.split('[').next(), rest.split('"').nth(1)) else { continue };
+            names.insert(ident.to_string(), name.to_ascii_lowercase());
+        }
+        // `if (_stricmp(name, key_int_server_port) == 0)` then `*outValue = &file->ServerPort;`
+        let mut fields = std::collections::HashMap::new();
+        let mut key = None;
+        for line in src.lines() {
+            if let Some(i) = line.find("_stricmp(name, ") {
+                key = line[i + 15..].split(')').next().and_then(|k| names.get(k.trim())).cloned();
+            } else if let (Some(k), Some(i)) = (key.take(), line.find("*outValue = &file->")) {
+                fields.insert(k, line[i + 19..].trim_end_matches(';').trim().to_string());
+            }
+        }
+        let start = src.find("BOOL freerdp_client_populate_settings_from_rdp_file_unchecked").expect("populate");
+        let end = start + src[start..].find("\nBOOL freerdp_client_populate_settings_from_rdp_file(").expect("its end");
+        let populate = &src[start..end];
+        let unread: Vec<&str> = SETTINGS
+            .iter()
+            .filter(|s| s.applies == Applies::File)
+            .filter(|s| fields.get(s.key).is_some_and(|f| !populate.contains(&format!("file->{f}"))))
+            .map(|s| s.key)
+            .collect();
+        assert!(!fields.is_empty(), "file.c's key table wasn't found");
+        assert!(unread.is_empty(), "FreeRDP parses these but never applies them: {unread:?}");
+    }
+
     #[test]
     fn our_keys_have_the_prefix_and_others_dont() {
         for s in SETTINGS {
@@ -634,7 +675,10 @@ mod tests {
             match (s.widget, s.ty, s.default) {
                 (Widget::Switch | Widget::ShownSwitch, Int, Default::Int(d)) => assert!(d == 0 || d == 1, "{}", s.key),
                 (Widget::Choice(o), Int, Default::Int(d)) => assert!(o.iter().any(|(v, _)| *v == d), "{}: default {d} isn't a choice", s.key),
-                (Widget::Number { min, max, .. }, Int, Default::Int(d)) => assert!(min <= max && (d == 0 || (min..=max).contains(&d)), "{}", s.key),
+                // Review 2026-12-20 #31: nothing above what a file can hold.
+                (Widget::Number { min, max, .. }, Int, Default::Int(d)) => {
+                    assert!(min <= max && max <= MAX_INT && (d == 0 || (min..=max).contains(&d)), "{}", s.key)
+                }
                 (Widget::Words(o), Str, Default::Str(d)) => assert!(o.iter().any(|(v, _)| *v == d), "{}: default {d:?} isn't a choice", s.key),
                 (Widget::Text | Widget::Path | Widget::Devices(_) | Widget::Monitors | Widget::Hidden, Str, Default::Str(_)) => {}
                 (Widget::Size | Widget::Speed | Widget::Part | Widget::Hidden, Int, Default::Int(_)) => {}

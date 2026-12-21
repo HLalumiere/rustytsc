@@ -46,10 +46,11 @@ impl Display {
         }
     }
 
-    /// Queue a desktop size; [`flush`](Self::flush) sends it when the channel is ready.
-    pub(crate) fn request(&self, width: u32, height: u32) {
+    /// Queue a desktop size at the connection's `scale`; [`flush`](Self::flush) sends it
+    /// when the channel is ready.
+    pub(crate) fn request(&self, width: u32, height: u32, scale: Scale) {
         let (w, h) = clamp(width, height);
-        self.set_pending(vec![monitor(w, h)]);
+        self.set_pending(vec![monitor(w, h, scale)]);
         // A plain size replaces any layout: a reconnect keeps the size it was given.
         *self.latest.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
@@ -143,9 +144,39 @@ impl Display {
     }
 }
 
-/// One primary monitor of `width`×`height` pixels at 100%, with a physical size for 96
-/// DPI (servers ignore sizes outside 10..=10000 mm, so it's kept in range).
-fn monitor(width: u32, height: u32) -> sys::DISPLAY_CONTROL_MONITOR_LAYOUT {
+/// The scale a resize asks for: the connection's own (a file's `desktopscalefactor` and
+/// `devicescalefactor`), so resizing the window keeps the remote desktop's scale.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Scale {
+    desktop: u32,
+    device: u32,
+}
+
+impl Scale {
+    /// From the connection's settings; 100% for values Display Control doesn't allow
+    /// (0, "follow this computer", leaves FreeRDP's setting at 0).
+    pub(crate) fn of(settings: &crate::SettingsRef) -> Self {
+        use sys::FreeRDP_Settings_Keys_UInt32 as U;
+        Self::from_factors(settings.get_u32(U::FreeRDP_DesktopScaleFactor), settings.get_u32(U::FreeRDP_DeviceScaleFactor))
+    }
+
+    fn from_factors(desktop: u32, device: u32) -> Self {
+        Self {
+            desktop: if (100..=500).contains(&desktop) { desktop } else { 100 },
+            device: if matches!(device, 100 | 140 | 180) { device } else { 100 },
+        }
+    }
+}
+
+impl Default for Scale {
+    fn default() -> Self {
+        Self { desktop: 100, device: 100 }
+    }
+}
+
+/// One primary monitor of `width`×`height` pixels at `scale`, with a physical size for
+/// 96 DPI (servers ignore sizes outside 10..=10000 mm, so it's kept in range).
+fn monitor(width: u32, height: u32, scale: Scale) -> sys::DISPLAY_CONTROL_MONITOR_LAYOUT {
     let mm = |px: u32| ((px as f64 * 25.4 / 96.0).round() as u32).clamp(10, 10_000);
     sys::DISPLAY_CONTROL_MONITOR_LAYOUT {
         Flags: sys::DISPLAY_CONTROL_MONITOR_PRIMARY,
@@ -156,8 +187,8 @@ fn monitor(width: u32, height: u32) -> sys::DISPLAY_CONTROL_MONITOR_LAYOUT {
         PhysicalWidth: mm(width),
         PhysicalHeight: mm(height),
         Orientation: 0,
-        DesktopScaleFactor: 100,
-        DeviceScaleFactor: 100,
+        DesktopScaleFactor: scale.desktop,
+        DeviceScaleFactor: scale.device,
     }
 }
 
@@ -209,19 +240,36 @@ mod tests {
         assert_eq!(clamp(1601, 901), (1600, 901));
         assert_eq!(clamp(100, 50), (200, 200));
         assert_eq!(clamp(9000, 9000), (8192, 8192));
-        let m = monitor(2560, 1440);
+        let m = monitor(2560, 1440, Scale::default());
         assert_eq!((m.Width, m.Height, m.Flags), (2560, 1440, sys::DISPLAY_CONTROL_MONITOR_PRIMARY));
         assert_eq!((m.PhysicalWidth, m.PhysicalHeight), (677, 381));
+        assert_eq!((m.DesktopScaleFactor, m.DeviceScaleFactor), (100, 100));
+    }
+
+    /// Review 2026-12-20 #70: a resize keeps the connection's scale; values Display
+    /// Control doesn't allow ask for 100%.
+    #[test]
+    fn a_resize_keeps_the_connections_scale() {
+        let mut s = crate::Settings::new().unwrap();
+        s.set_u32(sys::FreeRDP_Settings_Keys_UInt32::FreeRDP_DesktopScaleFactor, 150).unwrap();
+        s.set_u32(sys::FreeRDP_Settings_Keys_UInt32::FreeRDP_DeviceScaleFactor, 140).unwrap();
+        let d = Display::new(std::ptr::null_mut());
+        d.request(1280, 720, Scale::of(&s));
+        let m = d.pending().unwrap()[0];
+        assert_eq!((m.DesktopScaleFactor, m.DeviceScaleFactor), (150, 140));
+        assert_eq!(Scale::from_factors(0, 0), Scale::default());
+        assert_eq!(Scale::from_factors(501, 120), Scale::default());
+        assert_eq!(Scale::from_factors(500, 180), Scale { desktop: 500, device: 180 });
     }
 
     #[test]
     fn requests_wait_for_capabilities() {
         let d = Display::new(std::ptr::null_mut());
-        d.request(1280, 720);
+        d.request(1280, 720, Scale::default());
         unsafe { d.flush() }; // not ready: kept
         let size = |d: &Display| d.pending().map(|v| v.iter().map(|m| (m.Width, m.Height)).collect::<Vec<_>>());
         assert_eq!(size(&d), Some(vec![(1280, 720)]));
-        d.request(1920, 1080); // newest wins
+        d.request(1920, 1080, Scale::default()); // newest wins
         assert_eq!(size(&d), Some(vec![(1920, 1080)]));
     }
 
