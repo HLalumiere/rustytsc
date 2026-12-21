@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use freerdp::{RailCommand, RailEvent, RailWindow, Rect};
 use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
+use smithay_client_toolkit::reexports::calloop::LoopHandle;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel::ResizeEdge;
 use smithay_client_toolkit::seat::pointer::{CursorIcon, PointerEvent, PointerEventKind, BTN_LEFT};
 use smithay_client_toolkit::shell::xdg::window::{Window, WindowConfigure, WindowDecorations};
@@ -559,6 +560,9 @@ pub(crate) struct Rail {
     logging_off: bool,
     /// Counts the logoffs started, so that a LOGOFF_WAIT timer acts only on its own.
     logoff_round: u32,
+    /// Every window we showed was hidden, not closed, and the session was disconnected
+    /// for it (see `rail_last_hidden`).
+    backgrounded: bool,
     /// The server's windows, top first (its last z-order).
     z_order: Vec<u32>,
     /// The window edge band under the pointer: window and resize kind.
@@ -669,6 +673,37 @@ impl Rail {
     fn toplevels(&self) -> usize {
         self.windows.values().filter(|r| matches!(&r.local, Some(Local { role: Role::Toplevel(_), mapped: true, .. }))).count()
     }
+
+    /// Every window we showed is still there, hidden (none closed, none showing again,
+    /// not even one waiting for its first frame): a program gone to the notification
+    /// area, which shows none of its icons here.
+    fn all_hidden(&self) -> bool {
+        let shown: Vec<&Remote> = self.windows.values().filter(|r| r.was_shown).collect();
+        self.toplevels() == 0 && !shown.is_empty() && shown.iter().all(|r| !matches!(&r.local, Some(Local { role: Role::Toplevel(_), .. })))
+    }
+}
+
+/// The last window we showed was hidden, not closed: a program gone to the notification
+/// area, say, which shows none of its icons here, so nothing would be left to reach it
+/// by. Unless a window shows again within LOGOFF_AFTER (or the hidden ones are closed,
+/// which logs off as usual: see `rail_last_closed`), a desktop notice says so and the
+/// session is disconnected, not logged off: the program isn't ended by us, and the
+/// server's policy for disconnected sessions decides whether it goes on.
+fn rail_last_hidden(loop_handle: &LoopHandle<'static, App>) {
+    let timer = Timer::from_duration(LOGOFF_AFTER);
+    let _ = loop_handle.insert_source(timer, |_, _, app: &mut App| {
+        let Some(rail) = app.rail.as_mut() else { return TimeoutAction::Drop };
+        if !rail.all_hidden() || rail.logging_off || rail.backgrounded || app.session.is_none() {
+            return TimeoutAction::Drop;
+        }
+        rail.backgrounded = true;
+        eprintln!("remoteapp: the last window was hidden, not closed; disconnecting");
+        crate::notify::program_hidden();
+        if let Some(s) = &app.session {
+            s.disconnect();
+        }
+        TimeoutAction::Drop
+    });
 }
 
 impl App {
@@ -1254,11 +1289,14 @@ impl App {
                 // Hidden, or changed kind (a popup becoming a dialog): starts over. Its
                 // popups go with its surface, as when it is deleted; they come back on
                 // it when it shows again.
-                entry.local = None;
+                let hid_toplevel = matches!(entry.local.take(), Some(Local { role: Role::Toplevel(_), .. })) && entry.was_shown && !visible;
                 for w in rail.windows.values_mut() {
                     if matches!(&w.local, Some(Local { role: Role::Popup { parent, .. }, .. }) if *parent == id) {
                         w.local = None;
                     }
+                }
+                if hid_toplevel && rail.toplevels() == 0 {
+                    rail_last_hidden(loop_handle);
                 }
                 if !visible {
                     return;
@@ -1908,7 +1946,7 @@ impl App {
         let timer = Timer::from_duration(LOGOFF_AFTER);
         let _ = self.loop_handle.insert_source(timer, |_, _, app: &mut App| {
             let Some(rail) = app.rail.as_mut() else { return TimeoutAction::Drop };
-            if rail.toplevels() > 0 || rail.logging_off || app.session.is_none() {
+            if rail.toplevels() > 0 || rail.logging_off || rail.backgrounded || app.session.is_none() {
                 return TimeoutAction::Drop;
             }
             rail.logging_off = true;
@@ -2096,6 +2134,21 @@ mod tests {
         assert_eq!(to_local((1, 1), 2.0), (1, 1));
         assert_eq!(to_local((100, 101), 1.5), (67, 67));
         assert_eq!(offset_to_local((-10, 76), 2.0), (-5, 38));
+    }
+
+    #[test]
+    fn a_program_whose_shown_windows_are_all_hidden_went_to_the_background() {
+        let mut rail = Rail::default();
+        assert!(!rail.all_hidden(), "no window yet");
+        rail.windows.insert(1, Remote { was_shown: true, ..Default::default() });
+        assert!(rail.all_hidden(), "its one window hidden");
+        rail.windows.insert(2, Remote::default());
+        assert!(rail.all_hidden(), "a window never shown doesn't count");
+        rail.windows.insert(3, Remote { was_shown: true, ..Default::default() });
+        assert!(rail.all_hidden(), "two shown windows, both hidden");
+        rail.windows.remove(&1);
+        rail.windows.remove(&3);
+        assert!(!rail.all_hidden(), "closed, not hidden: a logoff instead");
     }
 
     #[test]

@@ -1,8 +1,8 @@
-//! Desktop notifications (org.freedesktop.Notifications): for now, how a paste of files
-//! copied on the remote is going, where they are copied before the paste goes ahead (see
+//! Desktop notifications (org.freedesktop.Notifications): how a paste of files copied on
+//! the remote is going, where they are copied before the paste goes ahead (see
 //! `freerdp::ClipFiles::uris_from_server`). The local app shows nothing while it waits,
 //! so a copy that takes more than a moment says so here, and the notice goes when the
-//! paste does.
+//! paste does. And why a RemoteApp session ended with no window left to say it in.
 
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -184,6 +184,19 @@ impl Paste {
             }
         }
     }
+}
+
+/// The notice when a RemoteApp program hid its last window (to the notification area,
+/// say) and the session was disconnected for it: its summary and body.
+pub const PROGRAM_HIDDEN: (&str, &str) = (
+    "The remote program went to the background",
+    "Its last window was hidden rather than closed, so the session was disconnected instead of logged off. Connect again to get back to the program, if the remote computer keeps disconnected sessions.",
+);
+
+/// Show [`PROGRAM_HIDDEN`] (a banner: there is no window left to say it in).
+pub fn program_hidden() {
+    let (summary, body) = PROGRAM_HIDDEN;
+    show(0, true, summary, body, None);
 }
 
 /// Whether the notice may be shown or updated `now`, first shown at `first` and last at `last`.
