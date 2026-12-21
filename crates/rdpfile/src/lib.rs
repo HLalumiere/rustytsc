@@ -24,6 +24,9 @@ pub use encoding::Encoding;
 
 use std::fmt;
 
+/// The largest file [`RdpFile::read`] reads: real `.rdp` files are a few kilobytes.
+pub const MAX_FILE_SIZE: u64 = 1024 * 1024;
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("i/o error: {0}")]
@@ -206,10 +209,29 @@ impl RdpFile {
         Self::default()
     }
 
-    /// Read and parse a file. Fails on I/O errors or invalid UTF-16; anything else parses
-    /// (unrecognized lines are kept as-is).
+    /// Read and parse a file. Fails on I/O errors, on a folder or a device (`/dev/zero`
+    /// never ends), on more than [`MAX_FILE_SIZE`] bytes, or on invalid UTF-16; anything
+    /// else parses (unrecognized lines are kept as-is). A pipe is read, as far as the
+    /// limit (a shell's `<(…)`).
     pub fn read(path: impl AsRef<std::path::Path>) -> Result<Self, Error> {
-        Self::parse_bytes(&std::fs::read(path)?)
+        use std::io::Read;
+        #[cfg(unix)]
+        use std::os::unix::fs::FileTypeExt;
+        let file = std::fs::File::open(path)?;
+        let kind = file.metadata()?.file_type();
+        #[cfg(unix)]
+        let pipe = kind.is_fifo();
+        #[cfg(not(unix))]
+        let pipe = false;
+        if !(kind.is_file() || pipe) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a file").into());
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_FILE_SIZE + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_FILE_SIZE {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "larger than an .rdp file can be (1 MiB)").into());
+        }
+        Self::parse_bytes(&bytes)
     }
 
     /// Write the file in its original encoding, replacing `path`. Fails only on I/O errors.
@@ -663,6 +685,28 @@ zz:s:a\rdrivestoredirect:s:*\rauthentication level:i:0\rfull address:s:evil.exam
         assert_eq!(f.get("blob").unwrap().value(), Ok(Value::Binary(vec![0x0a, 0x0b])));
     }
 
+    /// Review 2026-12-20 #32: a file too large to be an `.rdp` file, or something that
+    /// isn't a regular file, is refused instead of read whole (or waited on for ever).
+    #[test]
+    fn read_refuses_huge_files_and_non_files() {
+        let dir = std::env::temp_dir().join(format!("rdpfile-read-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fits = dir.join("fits.rdp");
+        let mut text = b"full address:s:host\r\n".to_vec();
+        text.resize(MAX_FILE_SIZE as usize, b'\n');
+        std::fs::write(&fits, &text).unwrap();
+        assert_eq!(RdpFile::read(&fits).unwrap().get_str("full address"), Some("host"));
+        let huge = dir.join("huge.rdp");
+        text.push(b'\n');
+        std::fs::write(&huge, &text).unwrap();
+        assert!(matches!(RdpFile::read(&huge), Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidData));
+        assert!(matches!(RdpFile::read(&dir), Err(Error::Io(_))), "a folder");
+        // /dev/zero never ends: a device is refused before it is read.
+        assert!(matches!(RdpFile::read("/dev/zero"), Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Review 2026-12-20 #30: a stray byte in a UTF-8 file with a BOM comes back as it
     /// was, not as U+FFFD, and the first line's key still reads.
     #[test]
     fn a_utf8_bom_file_with_a_stray_byte_round_trips() {
