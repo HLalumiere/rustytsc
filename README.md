@@ -8,7 +8,7 @@ of [FreeRDP 3](https://github.com/FreeRDP/FreeRDP).
 
 A one-minute tour, from mstsc's dialog to the connection manager, sessions in tabs and RemoteApp:
 
-https://github.com/user-attachments/assets/fb202fca-97b4-4d3e-b44f-2399590167fa
+https://github.com/user-attachments/assets/86a855bd-2f3c-41e3-b9fd-2f2bfb0ae464
 
 <sub>The remote desktops in these pictures and this video are made up, drawn for them;
 everything around them is rustytsc as it runs.</sub>
