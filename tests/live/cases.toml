@@ -2343,3 +2343,27 @@ expect = [
     { see = "U25 (3) connects with no drive shared.", do = ["Connect U25 (3); close it.", "Then close the manager; remove ~/U25.rtd and ~/U25-copy.rtd."] },
 ]
 require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: connected"]
+
+# --- The hardware decoder failing mid-stream (review 2026-12-20 #74). Last: it resets the
+# GPU, which may disturb the desktop. Nothing unattended: only a real failure of the
+# hardware decoder starts the fallback, and only Windows' answer matters. The fallback
+# replays the stream since its last keyframe in software when it can; past what it keeps
+# (about 1500 pictures at 1600×900, 1800 at most, 32 MB) it asks the server to draw the
+# desktop afresh instead (Suppress Output off and on, or Refresh Rect), which is what this
+# checks: that Windows answers with a keyframe (an IDR), not a frame that only patches
+# what changed, so the parts that stay still come back right too.
+[[case]]
+id = "D10"
+area = "graphics"
+title = "The picture recovers when the hardware decoder fails"
+group = "decoder-fallback"
+requires = ["gpu", "decode-vaapi", "bare-metal"]
+args = ["/w:1600", "/h:900", "--decoder=vaapi", "--stats"]
+expect = [
+    { see = "The overlay says Decode: H.264 GPU (VA-API).", do = ["Open Notepad and type a line; beside it, play a YouTube video in a window."] },
+    { see = "The log says \"decoding in software\", then \"asking for a fresh picture\".", do = ["Let the video play 2 minutes (past what the fallback can replay).", "Reset the GPU (the desktop may flicker; if your compositor restarts, Skip):", "$ sudo cat /sys/kernel/debug/dri/0/amdgpu_gpu_recover  # AMD", "$ echo 0xffffffff | sudo tee /sys/kernel/debug/dri/0/i915_wedged  # Intel", "(dri/0 is the first GPU; use the one the session decodes on.)"] },
+    "Within a second or two the whole desktop is right again, the video going on.",
+    { see = "The still parts are right too, with nothing moved over them.", do = ["Look at Notepad, the taskbar and the wallpaper: not grey, smeared or old."] },
+    "The overlay now says Decode: H.264 software (libavcodec).",
+]
+require_log = ["decoding in software", "graphics: asking the server to draw the desktop afresh"]
