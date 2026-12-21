@@ -23,8 +23,10 @@ pub mod buffer;
 mod capture;
 mod pipewire;
 mod pulse;
+mod ring;
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -138,60 +140,190 @@ pub struct Stats {
 }
 
 pub(crate) struct Shared {
-    buffer: Mutex<Buffer>,
     stop: AtomicBool,
     /// Server volume, 0..=0xFFFF per channel (left, right).
     volume: AtomicU32,
     pub(crate) stats: Arc<Stats>,
     /// `--debug=audio`: the samples as they arrive.
     input: Mutex<Option<Capture>>,
+    /// [`Player::play`] found no room for a block: the feed is a whole queue behind, and
+    /// drops what it holds when it next runs ([`Buffer::overflowed`]).
+    overflow: AtomicBool,
+    /// Samples taken from the queue that have since been played or cut, as of the last
+    /// fill: what was queued less this is what waits to be heard.
+    gone: AtomicU64,
+}
+
+/// What [`Player`] queues for the feed, in order.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+enum Event {
+    /// A block of this many samples (whole frames), in the sample queue.
+    Block(usize),
+    /// The server closed the stream ([`Buffer::end`]).
+    #[default]
+    End,
+}
+
+/// Room for this many events: blocks under a millisecond long would be needed to fill it
+/// before the samples' queue.
+const EVENTS: usize = 4096;
+/// Room for this many `--debug=audio` lines not printed yet.
+const LOG_LINES: usize = 64;
+
+/// The player's end of the queues to the feed.
+struct Queue {
+    samples: ring::Producer<i16>,
+    events: ring::Producer<Event>,
+}
+
+impl Queue {
+    /// Queue a block of whole frames, or nothing if it doesn't fit: false then.
+    fn put(&mut self, block: &[i16]) -> bool {
+        if self.samples.free() < block.len() || self.events.free() == 0 {
+            return false;
+        }
+        // The samples first: the feed takes a block's samples once it sees its event.
+        self.samples.push_slice(block) && self.events.push(Event::Block(block.len()))
+    }
+}
+
+/// What playback is doing, as `--debug=audio` logs it: taken on the thread that plays,
+/// printed by another (see [`Feed::fill`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Snapshot {
+    /// Since the feed started, in milliseconds.
+    ms: u64,
+    playing: bool,
+    fill_ms: u32,
+    target_ms: u32,
+    counters: buffer::Counters,
+    device_ms: u32,
+}
+
+impl Snapshot {
+    fn line(&self) -> String {
+        format!(
+            "audio: {} ms: {}, buffer {} of {} ms, {} underrun(s), {} overflow(s), device {} ms",
+            self.ms,
+            if self.playing { "playing" } else { "priming" },
+            self.fill_ms,
+            self.target_ms,
+            self.counters.underruns,
+            self.counters.overflows,
+            self.device_ms
+        )
+    }
 }
 
 /// What fills each block for the sound card, on whichever thread the output plays from.
+/// It owns the jitter buffer: [`Player::play`] never touches it, but queues its blocks
+/// through [`ring`]s, so the thread that plays (PipeWire's real-time one) never waits for
+/// the session's.
 pub(crate) struct Feed {
     cfg: Config,
     opened: Instant,
     was_playing: bool,
     last: buffer::Counters,
+    buffer: Buffer,
+    samples: ring::Consumer<i16>,
+    events: ring::Consumer<Event>,
+    /// `--debug=audio`: what to log, for the thread that prints it.
+    log: Option<ring::Producer<Snapshot>>,
     /// `--debug=audio`: the samples as they are played.
     output: Option<Capture>,
 }
 
+/// The player's queue and the feed at its other end, around a new jitter buffer.
+fn queue(cfg: Config, log: Option<ring::Producer<Snapshot>>, output: Option<Capture>) -> (Queue, Feed) {
+    let buffer = Buffer::new(cfg);
+    // As much as the buffer itself holds at most: a burst it would have cut back to its
+    // target still reaches it whole, and is cut the same way.
+    let (samples_in, samples) = ring::ring(buffer.most_frames() * usize::from(cfg.channels));
+    let (events_in, events) = ring::ring(EVENTS);
+    let feed = Feed { cfg, opened: Instant::now(), was_playing: false, last: buffer::Counters::default(), buffer, samples, events, log, output };
+    (Queue { samples: samples_in, events: events_in }, feed)
+}
+
 impl Feed {
+    /// Start over as a new output's feed: its time, and what is logged, from now; no
+    /// capture. What is queued and the buffer stay.
+    fn restart(&mut self) {
+        self.opened = Instant::now();
+        self.was_playing = false;
+        self.last = buffer::Counters::default();
+        self.output = None;
+    }
+
+    /// Bring in what the player queued since the last fill, in its order.
+    fn take_queued(&mut self, s: &Shared) {
+        let Self { buffer, samples, events, .. } = self;
+        let flood = s.overflow.swap(false, Ordering::Acquire);
+        while let Some(e) = events.pop() {
+            match e {
+                Event::Block(n) if flood => samples.skip(n),
+                Event::Block(n) => samples.pop_slices(n, |a, b| buffer.push_parts(a, b)),
+                Event::End => buffer.end(),
+            }
+        }
+        if flood {
+            buffer.overflowed();
+        }
+    }
+
     /// The next `out.len()` samples from the jitter buffer, at the server's volume;
-    /// statistics updated.
+    /// statistics updated. Neither waits nor allocates.
     pub(crate) fn fill(&mut self, s: &Shared, out: &mut [i16]) {
-        {
-            let mut b = s.buffer.lock().unwrap_or_else(PoisonError::into_inner);
-            let wait = s.stats.picture_ms.load(Ordering::Relaxed).max(s.stats.hold_ms.load(Ordering::Relaxed));
-            b.set_align_ms(wait.saturating_sub(s.stats.device_ms.load(Ordering::Relaxed)));
-            b.pull(out);
-            let c = b.counters();
-            if debug_on() && (b.is_playing() != self.was_playing || c != self.last) {
-                eprintln!(
-                    "audio: {} ms: {}, buffer {} of {} ms, {} underrun(s), {} overflow(s), device {} ms",
-                    self.opened.elapsed().as_millis(),
-                    if b.is_playing() { "playing" } else { "priming" },
-                    b.fill_ms(),
-                    b.target_ms(),
-                    c.underruns,
-                    c.overflows,
-                    s.stats.device_ms.load(Ordering::Relaxed)
-                );
+        self.take_queued(s);
+        let b = &mut self.buffer;
+        let wait = s.stats.picture_ms.load(Ordering::Relaxed).max(s.stats.hold_ms.load(Ordering::Relaxed));
+        b.set_align_ms(wait.saturating_sub(s.stats.device_ms.load(Ordering::Relaxed)));
+        b.pull(out);
+        let c = b.counters();
+        if let Some(log) = &mut self.log {
+            if b.is_playing() != self.was_playing || c != self.last {
+                // Printed by the player's thread for it: writing to stderr here could wait.
+                log.push(Snapshot {
+                    ms: self.opened.elapsed().as_millis() as u64,
+                    playing: b.is_playing(),
+                    fill_ms: b.fill_ms(),
+                    target_ms: b.target_ms(),
+                    counters: c,
+                    device_ms: s.stats.device_ms.load(Ordering::Relaxed),
+                });
                 (self.was_playing, self.last) = (b.is_playing(), c);
             }
-            s.stats.fill_ms.store(b.fill_ms(), Ordering::Relaxed);
-            s.stats.target_ms.store(b.target_ms(), Ordering::Relaxed);
-            s.stats.drift_ppm.store(b.drift_ppm(), Ordering::Relaxed);
-            s.stats.underruns.store(c.underruns, Ordering::Relaxed);
-            s.stats.overflows.store(c.overflows, Ordering::Relaxed);
-            s.stats.trimmed_ms.store(b.trimmed_ms(), Ordering::Relaxed);
         }
+        s.stats.fill_ms.store(b.fill_ms(), Ordering::Relaxed);
+        s.stats.target_ms.store(b.target_ms(), Ordering::Relaxed);
+        s.stats.drift_ppm.store(b.drift_ppm(), Ordering::Relaxed);
+        s.stats.underruns.store(c.underruns, Ordering::Relaxed);
+        s.stats.overflows.store(c.overflows, Ordering::Relaxed);
+        s.stats.trimmed_ms.store(b.trimmed_ms(), Ordering::Relaxed);
+        let held = (b.frames() * usize::from(self.cfg.channels)) as u64;
+        s.gone.store(self.samples.read().saturating_sub(held), Ordering::Release);
         apply_volume(out, self.cfg.channels, s.volume.load(Ordering::Relaxed));
         if let Some(o) = &mut self.output {
             o.add(out);
         }
     }
+}
+
+/// `--debug=audio`: print what the feed logs until it is gone, from a thread of its own.
+fn logger(mut log: ring::Consumer<Snapshot>) -> Option<JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("audio-log".into())
+        .spawn(move || loop {
+            // Closed first, then what is left: nothing logged before the feed went is lost.
+            let closed = log.is_closed();
+            while let Some(s) = log.pop() {
+                eprintln!("{}", s.line());
+            }
+            if closed {
+                break;
+            }
+            std::thread::park_timeout(std::time::Duration::from_millis(50));
+        })
+        .ok()
 }
 
 /// Where the sound goes.
@@ -204,10 +336,15 @@ enum Output {
 /// One open playback stream. Dropping it stops playback.
 pub struct Player {
     shared: Arc<Shared>,
+    cfg: Config,
+    /// Only the session's thread takes this lock; the thread that plays never does.
+    queue: Mutex<Queue>,
     output: Option<Output>,
     /// The PipeWire stream was kept only because PulseAudio failed while nothing played
     /// it: PulseAudio is worth trying again until a sink takes the stream.
     unlinked: bool,
+    /// `--debug=audio`: the thread printing what the feed logs.
+    logger: Option<JoinHandle<()>>,
 }
 
 impl Player {
@@ -220,53 +357,63 @@ impl Player {
         stats.channels.store(u32::from(cfg.channels), Ordering::Relaxed);
         stats.target_ms.store(cfg.target_ms, Ordering::Relaxed);
         stats.device_ms.store(0, Ordering::Relaxed);
-        let (input, output) = if debug_on() {
+        let (input, output, log, logger) = if debug_on() {
             let (i, o) = Capture::pair(cfg.rate, cfg.channels);
-            (Some(i), Some(o))
+            let (log, printed) = ring::ring(LOG_LINES);
+            (Some(i), Some(o), Some(log), logger(printed))
         } else {
-            (None, None)
+            (None, None, None, None)
         };
         let shared = Arc::new(Shared {
-            buffer: Mutex::new(Buffer::new(cfg)),
             stop: AtomicBool::new(false),
             volume: AtomicU32::new(u32::MAX),
             stats,
             input: Mutex::new(input),
+            overflow: AtomicBool::new(false),
+            gone: AtomicU64::new(0),
         });
-        // The first output tried gets the debug capture.
-        let mut output = output;
-        let mut feed = || Feed { cfg, opened: Instant::now(), was_playing: false, last: buffer::Counters::default(), output: output.take() };
+        // One feed, handed on to whichever output plays (with the debug capture).
+        let (queue, feed) = queue(cfg, log, output);
         let pipewire = |feed| pipewire::Stream::open(shared.clone(), feed, cfg.rate, cfg.channels);
         let note = |e: &str| {
             if debug_on() {
                 eprintln!("audio: {e}");
             }
         };
+        let pulse = |feed| -> Result<Output, String> {
+            let (t, give) = Self::pulse(&shared, cfg)?;
+            let _ = give.send(feed);
+            Ok(Output::Pulse(t))
+        };
         let choice = std::env::var(OUTPUT_ENV).unwrap_or_default();
         // The bool: an unlinked PipeWire stream kept because PulseAudio failed.
         let (output, unlinked) = match choice.as_str() {
-            "pulse" => (Output::Pulse(Self::pulse(&shared, feed())?), false),
-            "pipewire" => match pipewire(feed())? {
+            "pulse" => (pulse(feed)?, false),
+            "pipewire" => match pipewire(feed).map_err(|(e, _)| e)? {
                 pipewire::Opened::Playing(s) | pipewire::Opened::Unlinked(s) => (Output::PipeWire(s), false),
             },
-            _ if PULSE_FIRST.load(Ordering::Relaxed) => match Self::pulse(&shared, feed()) {
-                Ok(t) => (Output::Pulse(t), false),
+            _ if PULSE_FIRST.load(Ordering::Relaxed) => match Self::pulse(&shared, cfg) {
+                Ok((t, give)) => {
+                    let _ = give.send(feed);
+                    (Output::Pulse(t), false)
+                }
                 Err(e) => {
                     note(&format!("{e}; through PipeWire"));
-                    match pipewire(feed())? {
+                    match pipewire(feed).map_err(|(e, _)| e)? {
                         pipewire::Opened::Playing(s) => (Output::PipeWire(s), false),
                         pipewire::Opened::Unlinked(s) => (Output::PipeWire(s), true),
                     }
                 }
             },
-            _ => match pipewire(feed()) {
+            _ => match pipewire(feed) {
                 Ok(pipewire::Opened::Playing(s)) => (Output::PipeWire(s), false),
                 // Most likely PipeWire runs beside the real sound server (for video, or
                 // with no audio device); PulseAudio may reach it. If not, keep the stream.
-                Ok(pipewire::Opened::Unlinked(s)) => match Self::pulse(&shared, feed()) {
-                    Ok(t) => {
+                Ok(pipewire::Opened::Unlinked(s)) => match Self::pulse(&shared, cfg) {
+                    Ok((t, give)) => {
                         note("PipeWire has no sink for the stream; through PulseAudio");
-                        drop(s);
+                        // The stream is gone before the feed moves: one reader at a time.
+                        let _ = give.send(s.into_feed());
                         PULSE_FIRST.store(true, Ordering::Relaxed);
                         (Output::Pulse(t), false)
                     }
@@ -275,14 +422,14 @@ impl Player {
                         (Output::PipeWire(s), true)
                     }
                 },
-                Err(e) => {
+                Err((e, feed)) => {
                     note(&format!("{e}; through PulseAudio"));
-                    (Output::Pulse(Self::pulse(&shared, feed())?), false)
+                    (pulse(*feed)?, false)
                 }
             },
         };
         shared.stats.open.store(true, Ordering::Relaxed);
-        Ok(Self { shared, output: Some(output), unlinked })
+        Ok(Self { shared, cfg, queue: Mutex::new(queue), output: Some(output), unlinked, logger })
     }
 
     /// True while the sound goes into a PipeWire stream no sink plays, kept only because
@@ -294,9 +441,16 @@ impl Player {
     /// Move to PulseAudio from a PipeWire stream no sink plays, keeping what is queued.
     /// On failure the PipeWire stream stays.
     pub fn try_pulse(&mut self) -> Result<(), String> {
-        let cfg = self.shared.buffer.lock().unwrap_or_else(PoisonError::into_inner).config();
-        let feed = Feed { cfg, opened: Instant::now(), was_playing: false, last: buffer::Counters::default(), output: None };
-        let t = Self::pulse(&self.shared, feed)?;
+        if !matches!(self.output, Some(Output::PipeWire(_))) {
+            return Err("not playing through PipeWire".into());
+        }
+        let (t, give) = Self::pulse(&self.shared, self.cfg)?;
+        if let Some(Output::PipeWire(s)) = self.output.take() {
+            // The stream is gone before the feed moves: one reader at a time.
+            let mut feed = s.into_feed();
+            feed.restart();
+            let _ = give.send(feed);
+        }
         self.output = Some(Output::Pulse(t));
         self.unlinked = false;
         PULSE_FIRST.store(true, Ordering::Relaxed);
@@ -304,14 +458,17 @@ impl Player {
         Ok(())
     }
 
-    /// The PulseAudio stream and the thread that writes to it.
-    fn pulse(shared: &Arc<Shared>, mut feed: Feed) -> Result<JoinHandle<()>, String> {
-        let cfg = feed.cfg;
+    /// The PulseAudio stream and the thread that writes to it, which plays once it is
+    /// sent its feed. Made before it has the feed, so that if either fails, the caller
+    /// still has it.
+    fn pulse(shared: &Arc<Shared>, cfg: Config) -> Result<(JoinHandle<()>, SyncSender<Feed>), String> {
         let mut stream = pulse::Stream::open(cfg.rate, cfg.channels, DEVICE_MS)?;
         let s = shared.clone();
-        std::thread::Builder::new()
+        let (give, feed) = sync_channel::<Feed>(1);
+        let t = std::thread::Builder::new()
             .name("audio".into())
             .spawn(move || {
+                let Ok(mut feed) = feed.recv() else { return };
                 let frames = (cfg.rate * CHUNK_MS / 1000).max(1) as usize;
                 let mut chunk = vec![0i16; frames * usize::from(cfg.channels)];
                 let mut delay = DelayFilter::default();
@@ -326,7 +483,8 @@ impl Player {
                 }
                 s.stats.open.store(false, Ordering::Relaxed);
             })
-            .map_err(|e| format!("audio thread: {e}"))
+            .map_err(|e| format!("audio thread: {e}"))?;
+        Ok((t, give))
     }
 
     /// Which output plays the sound: "PipeWire" or "PulseAudio".
@@ -343,15 +501,22 @@ impl Player {
         if let Some(c) = self.shared.input.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
             c.add(samples);
         }
-        let mut b = self.shared.buffer.lock().unwrap_or_else(PoisonError::into_inner);
-        b.push(samples);
-        b.fill_ms() + self.shared.stats.device_ms.load(Ordering::Relaxed)
+        let ch = usize::from(self.cfg.channels);
+        let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        // A trailing partial frame is dropped here, as the buffer would.
+        if !q.put(&samples[..samples.len() - samples.len() % ch]) {
+            self.shared.overflow.store(true, Ordering::Release);
+        }
+        let waiting = q.samples.written().saturating_sub(self.shared.gone.load(Ordering::Acquire));
+        (waiting / ch as u64 * 1000 / u64::from(self.cfg.rate)) as u32 + self.shared.stats.device_ms.load(Ordering::Relaxed)
     }
 
     /// The server closed the stream: what is queued plays out, and the silence after it
     /// isn't an underrun.
     pub fn end(&self) {
-        self.shared.buffer.lock().unwrap_or_else(PoisonError::into_inner).end();
+        if !self.queue.lock().unwrap_or_else(PoisonError::into_inner).events.push(Event::End) {
+            self.shared.overflow.store(true, Ordering::Release);
+        }
     }
 
     /// False once the output stopped for good (the sound server went away): what is
@@ -366,7 +531,7 @@ impl Player {
 
     /// The format this player was opened for.
     pub fn config(&self) -> Config {
-        self.shared.buffer.lock().unwrap_or_else(PoisonError::into_inner).config()
+        self.cfg
     }
 
     /// The server's volume: `left` and `right`, 0..=0xFFFF.
@@ -386,6 +551,11 @@ impl Drop for Player {
             None => {}
         }
         self.shared.stats.open.store(false, Ordering::Relaxed);
+        // The feed is gone with its output: the log thread prints what is left and ends.
+        if let Some(t) = self.logger.take() {
+            t.thread().unpark();
+            let _ = t.join();
+        }
     }
 }
 
@@ -513,20 +683,26 @@ mod tests {
         assert_eq!(f.count, DELAY_WINDOW);
     }
 
-    /// What runs on PipeWire's real-time thread for each buffer, Feed::fill (the jitter
-    /// buffer's pull, its trims, running dry and starting again, the volume) and the delay
-    /// filter, allocates nothing.
+    fn shared() -> Shared {
+        Shared {
+            stop: AtomicBool::new(false),
+            volume: AtomicU32::new(u32::MAX),
+            stats: Arc::default(),
+            input: Mutex::new(None),
+            overflow: AtomicBool::new(false),
+            gone: AtomicU64::new(0),
+        }
+    }
+
+    /// What runs on PipeWire's real-time thread for each buffer, Feed::fill (taking in
+    /// what the player queued, the jitter buffer's pull, its trims, running dry and
+    /// starting again, the volume, the debug log) and the delay filter, allocates nothing.
     #[test]
     fn feeding_the_sound_card_allocates_nothing() {
         let cfg = Config { rate: 48_000, channels: 2, target_ms: 200 };
-        let s = Shared {
-            buffer: Mutex::new(Buffer::new(cfg)),
-            stop: AtomicBool::new(false),
-            volume: AtomicU32::new(0x8000 | (0x9000 << 16)),
-            stats: Arc::default(),
-            input: Mutex::new(None),
-        };
-        let mut feed = Feed { cfg, opened: Instant::now(), was_playing: false, last: buffer::Counters::default(), output: None };
+        let s = Shared { volume: AtomicU32::new(0x8000 | (0x9000 << 16)), ..shared() };
+        let (log, mut printed) = ring::ring(LOG_LINES);
+        let (mut q, mut feed) = queue(cfg, Some(log), None);
         let mut delay = DelayFilter::default();
         let mut out = vec![0i16; 2 * 1024];
         let tone = |n: usize, at: usize| -> Vec<i16> {
@@ -535,24 +711,126 @@ mod tests {
         let (mut at, mut allocations) = (0, 0);
         // More than the target to start with, and the target comes down on the steady
         // feed after it: whole periods are cut.
-        s.buffer.lock().unwrap().push(&tone(24_000, 0));
+        assert!(q.put(&tone(24_000, 0)));
         for k in 0..3_000 {
             // Under half a second without sound now and then: it runs dry and starts
             // again (an underrun).
             if k % 1_000 < 980 {
-                s.buffer.lock().unwrap().push(&tone(1024, at));
+                assert!(q.put(&tone(1024, at)));
                 at += 1024;
+            }
+            // A burst as long as the whole queue, once: the buffer cuts it back.
+            if k == 2_500 {
+                let room = q.samples.free() / 2;
+                assert!(q.put(&tone(room, at)));
+                at += room;
+            }
+            if k % 700 == 0 {
+                q.events.push(Event::End);
             }
             allocations += alloc_count::allocations(|| {
                 feed.fill(&s, &mut out);
                 s.stats.device_ms.store(delay.update(30 + k % 7, 21_333), Ordering::Relaxed);
             });
+            while printed.pop().is_some() {}
         }
-        let b = s.buffer.lock().unwrap();
-        assert!(b.trimmed_ms() > 0 && b.counters().underruns > 0, "{} ms cut, {:?}", b.trimmed_ms(), b.counters());
+        let b = &feed.buffer;
+        assert!(b.trimmed_ms() > 0 && b.counters().underruns > 0 && b.counters().overflows > 0, "{} ms cut, {:?}", b.trimmed_ms(), b.counters());
         assert_eq!(allocations, 0);
         // The count does see an allocation.
         assert_eq!(alloc_count::allocations(|| drop(std::hint::black_box(Vec::<u8>::with_capacity(64)))), 1);
+    }
+
+    /// The jitter buffer behind the queue does what it did when the player pushed into
+    /// it directly: the same sound out, and the same counts, block for block.
+    #[test]
+    fn the_queue_keeps_the_buffers_behaviour() {
+        for channels in [1u16, 2] {
+            let cfg = Config { rate: 8_000, channels, target_ms: 100 };
+            let ch = usize::from(channels);
+            let s = shared();
+            let (mut q, mut feed) = queue(cfg, None, None);
+            let mut direct = Buffer::new(cfg);
+            let (mut z, mut n) = (7u64, 0i16);
+            let (mut got, mut want) = (vec![0i16; 4096], vec![0i16; 4096]);
+            for step in 0..20_000 {
+                z = z.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                // Between two pulls: no block, one, or a burst of them, now and then a
+                // Close among them, and now and then a long gap (it runs dry).
+                let blocks = if step % 400 < 30 { 0 } else { [0, 1, 1, 1, 2, 3, 9][(z >> 60) as usize % 7] };
+                for b in 0..blocks {
+                    let frames = 20 + ((z >> (20 + 4 * b)) % 160) as usize;
+                    let block: Vec<i16> = (0..frames * ch).map(|_| { n = n.wrapping_add(37); n }).collect();
+                    assert!(q.put(&block));
+                    direct.push(&block);
+                    if (z >> 40) % 23 == 0 {
+                        q.events.push(Event::End);
+                        direct.end();
+                    }
+                }
+                let wait = ((z >> 30) % 4) as u32 * 60;
+                s.stats.picture_ms.store(wait, Ordering::Relaxed);
+                let frames = [80, 160, 171, 256][(z >> 50) as usize % 4];
+                feed.fill(&s, &mut got[..frames * ch]);
+                direct.set_align_ms(wait);
+                direct.pull(&mut want[..frames * ch]);
+                assert_eq!(got[..frames * ch], want[..frames * ch], "{channels} channel(s), step {step}");
+                assert_eq!(feed.buffer.counters(), direct.counters());
+                assert_eq!(feed.buffer.target_ms(), direct.target_ms());
+            }
+            assert!(direct.counters().underruns > 0 && direct.counters().overflows > 0 && direct.trimmed_ms() > 0, "{:?}", direct.counters());
+        }
+    }
+
+    /// The player says how long until a block is heard, from what waits in its queue and
+    /// in the buffer; a block that finds no room (the feed stopped taking them) is dropped
+    /// with everything before it.
+    #[test]
+    fn a_full_queue_drops_what_is_waiting() {
+        let cfg = Config { rate: 1_000, channels: 2, target_ms: 100 };
+        let s = shared();
+        let (mut q, mut feed) = queue(cfg, None, None);
+        let fill = |q: &Queue, s: &Shared| (q.samples.written() - s.gone.load(Ordering::Acquire)) / 2;
+        assert!(q.put(&[1; 2 * 150]));
+        assert_eq!(fill(&q, &s), 150);
+        let mut out = [0i16; 2 * 20];
+        feed.fill(&s, &mut out);
+        assert_eq!((fill(&q, &s) as usize, feed.buffer.frames()), (130, 130));
+        // Nothing taken for a long while: the queue fills, the next block finds no room.
+        while q.put(&[2; 2 * 100]) {}
+        s.overflow.store(true, Ordering::Release);
+        feed.fill(&s, &mut out);
+        assert_eq!(feed.buffer.counters().overflows, 1);
+        assert_eq!((feed.samples.len(), feed.buffer.frames(), fill(&q, &s)), (0, 0, 0));
+        // It starts again from the next block.
+        assert!(q.put(&[3; 2 * 150]));
+        feed.fill(&s, &mut out);
+        assert!(out[2 * 6..].iter().all(|&v| v == 3) && feed.buffer.is_playing(), "{out:?}");
+    }
+
+    /// `--debug=audio`: the feed logs a change of state for another thread to print, in
+    /// the words the log always had.
+    #[test]
+    fn the_feed_logs_changes_for_another_thread() {
+        let cfg = Config { rate: 1_000, channels: 1, target_ms: 50 };
+        let s = shared();
+        let (log, mut printed) = ring::ring(LOG_LINES);
+        let (mut q, mut feed) = queue(cfg, Some(log), None);
+        let mut out = [0i16; 10];
+        feed.fill(&s, &mut out);
+        assert_eq!(printed.pop(), None);
+        assert!(q.put(&[1; 60]));
+        feed.fill(&s, &mut out);
+        let started = printed.pop().unwrap();
+        assert!(started.playing && printed.pop().is_none());
+        let line = Snapshot { ms: 12, ..started }.line();
+        assert_eq!(line, "audio: 12 ms: playing, buffer 50 of 50 ms, 0 underrun(s), 0 overflow(s), device 0 ms");
+        for _ in 0..6 {
+            feed.fill(&s, &mut out);
+        }
+        assert!(!printed.pop().unwrap().playing);
+        drop(feed);
+        assert!(printed.is_closed());
     }
 
     #[test]

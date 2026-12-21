@@ -583,13 +583,17 @@ impl Launcher {
                         break;
                     }
                 };
-                match ToLauncher::decode(&line) {
-                    Some(m) => {
+                match promptproto::from_session(&line) {
+                    Ok(Some(m)) => {
                         if tx.send_blocking(m).is_err() {
                             break;
                         }
                     }
-                    None => eprintln!("session {id}: a line that isn't a message"),
+                    Ok(None) => {}
+                    Err(e) => {
+                        eprintln!("session {id}: {e}; its prompts are closed");
+                        break;
+                    }
                 }
             }
             // Nothing more is read: the session's question would wait for good on a

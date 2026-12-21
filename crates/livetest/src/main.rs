@@ -197,6 +197,12 @@ fn tty() -> Result<std::fs::File, String> {
 /// under WSL start with it off and would erase one byte of an accented letter); a line
 /// that still isn't valid UTF-8 is asked again.
 fn ask(label: &str, echo: bool) -> Result<String, String> {
+    ask_wiped(label, echo).map(|a| a.to_string())
+}
+
+/// [`ask`], for a password: the answer, and every copy made of it on the way, is wiped
+/// once dropped.
+fn ask_wiped(label: &str, echo: bool) -> Result<Zeroizing<String>, String> {
     use std::os::fd::AsRawFd;
     if unattended() {
         return Err(format!("an unattended run can't ask {:?}", label.trim()));
@@ -204,7 +210,7 @@ fn ask(label: &str, echo: bool) -> Result<String, String> {
     let mut t = tty()?;
     let fd = t.as_raw_fd();
     unsafe { libc::tcflush(fd, libc::TCIFLUSH) };
-    let mut reader = std::io::BufReader::new(tty()?);
+    let mut reader = tty()?;
     loop {
         let _ = write!(t, "{label}");
         let _ = t.flush();
@@ -220,23 +226,51 @@ fn ask(label: &str, echo: bool) -> Result<String, String> {
             }
             unsafe { libc::tcsetattr(fd, libc::TCSANOW, &m) };
         }
-        let mut bytes = Vec::new();
-        let r = reader.read_until(b'\n', &mut bytes);
+        let r = read_line(&mut reader);
         if have {
             unsafe { libc::tcsetattr(fd, libc::TCSANOW, &saved) };
         }
         if !echo {
             let _ = writeln!(t);
         }
-        r.map_err(|e| e.to_string())?;
-        match String::from_utf8(bytes) {
-            Ok(line) => return Ok(line.trim_end_matches(['\r', '\n']).to_string()),
+        let mut bytes = r.map_err(|e| e.to_string())?;
+        // Moved, not copied, into the string (and back out if it isn't text).
+        match String::from_utf8(std::mem::take(&mut *bytes)) {
+            Ok(line) => return Ok(Zeroizing::new(line)),
             Err(e) => {
-                zeroize::Zeroize::zeroize(&mut e.into_bytes());
+                drop(Zeroizing::new(e.into_bytes()));
                 let _ = writeln!(t, "That wasn't valid text (part of a character left after erasing?). Type it again.");
             }
         }
     }
+}
+
+/// One line from `from`, without its line end, in a buffer wiped when dropped. Read a
+/// byte at a time, with no reader's buffer to keep a copy, into room made up front; a
+/// longer line moves to a bigger buffer, and the one it leaves is wiped too.
+fn read_line(from: &mut impl Read) -> std::io::Result<Zeroizing<Vec<u8>>> {
+    let mut line = Zeroizing::new(Vec::with_capacity(1024));
+    let mut byte = Zeroizing::new([0u8; 1]);
+    loop {
+        match from.read(&mut *byte) {
+            Ok(0) => break,
+            Ok(_) if byte[0] == b'\n' => break,
+            Ok(_) => {
+                if line.len() == line.capacity() {
+                    let mut bigger = Zeroizing::new(Vec::with_capacity(2 * line.capacity()));
+                    bigger.extend_from_slice(&line);
+                    line = bigger;
+                }
+                line.push(byte[0]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    while line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    Ok(line)
 }
 
 /// Show `text` in the terminal; an unattended run prints it on stdout.
@@ -1090,7 +1124,7 @@ fn run(args: &[String]) -> Result<usize, String> {
         }
         let gateway = Some(ask("RD Gateway (Enter for none): ", true)?).filter(|g| !g.is_empty());
         let account = ask("Username (DOMAIN\\user): ", true)?;
-        let password = Zeroizing::new(ask("Password: ", false)?);
+        let password = ask_wiped("Password: ", false)?;
         if account.is_empty() || password.is_empty() {
             return Err("username and password are needed".into());
         }
@@ -1636,6 +1670,20 @@ fn checklist(expect: &[cases::Check], steps: bool) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// An answer is read up to its line end and no further (nothing of the next line is
+    /// left in a buffer), its line end dropped, however long it is.
+    #[test]
+    fn a_typed_line_is_read_to_its_end_only() {
+        let mut typed = std::io::Cursor::new(b"p\xc3\xa9ss\r\nnext\n".to_vec());
+        assert_eq!(super::read_line(&mut typed).unwrap().as_slice(), "péss".as_bytes());
+        assert_eq!(typed.position(), 7);
+        assert_eq!(super::read_line(&mut typed).unwrap().as_slice(), b"next");
+        assert!(super::read_line(&mut typed).unwrap().is_empty());
+        let long = vec![b'x'; 5000];
+        let mut typed = std::io::Cursor::new([long.as_slice(), b"\n"].concat());
+        assert_eq!(*super::read_line(&mut typed).unwrap(), long);
+    }
+
     #[test]
     fn the_first_sessions_pid_comes_from_the_apps_log() {
         let log = "x\nsession 1: started /a/rustytsc-session (pid 42)\nsession 2: started /a/rustytsc-session (pid 7)\n";

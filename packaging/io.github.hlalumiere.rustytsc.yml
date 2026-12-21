@@ -22,7 +22,8 @@ finish-args:
   # Cameras, USB devices and FIDO keys passed to the remote computer.
   - --device=all
   - --share=network
-  - --share=ipc
+  # No --share=ipc: SysV shared memory is X11's (MIT-SHM), and there is no X11 socket;
+  # Wayland, PipeWire and PulseAudio share memory through file descriptors.
   - --socket=pulseaudio
   # Remote sound played through PipeWire itself, which adds less delay than its
   # PulseAudio service; without it the session falls back to PulseAudio.

@@ -83,9 +83,12 @@ found="$(LD_LIBRARY_PATH= ldd "$stage/usr/bin/rustytsc-session" | grep -c "$stag
     echo "rustytsc-session loads $found of FreeRDP's 3 libraries from the staged /usr/lib/rustytsc" >&2
     exit 1
 }
-if readelf -d "$stage"/usr/bin/* "$stage"/usr/lib/rustytsc/* | grep -E 'R(UN)?PATH' | grep -v -F '[$ORIGIN' | grep -q .; then
-    echo "a staged file has an rpath other than \$ORIGIN:" >&2
-    readelf -d "$stage"/usr/bin/* "$stage"/usr/lib/rustytsc/* | grep -E 'R(UN)?PATH' >&2
+# Every entry of every rpath, not only the first: one naming a build folder (or an empty
+# one, the current directory) would have the installed files search there.
+rpaths="$(readelf -d "$stage"/usr/bin/* "$stage"/usr/lib/rustytsc/* | grep -E 'R(UN)?PATH' || true)"
+if sed -n 's/.*R\(UN\)\{0,1\}PATH.*\[\(.*\)\]/\2/p' <<<"$rpaths" | tr ':' '\n' | grep -qv '^\$ORIGIN\(/\|$\)'; then
+    echo "a staged file has an rpath entry other than \$ORIGIN:" >&2
+    echo "$rpaths" >&2
     exit 1
 fi
 

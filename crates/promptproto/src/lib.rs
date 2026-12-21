@@ -25,6 +25,33 @@ pub const OPTION: &str = "--prompt-fd";
 /// The longest line either side accepts.
 pub const MAX_LINE: usize = 64 * 1024;
 
+/// The protocol's version. The session's first line says it ([`hello`]); a launcher that
+/// speaks another, or that reads a line it can't decode, closes the socket, so the
+/// session's questions fail closed rather than wait for answers that never come.
+pub const VERSION: u32 = 1;
+
+/// The session's first line: the protocol version it speaks.
+pub fn hello() -> Zeroizing<String> {
+    line(&["hello", &VERSION.to_string()])
+}
+
+/// The version a [`hello`] line says; `None` if the line isn't one.
+pub fn hello_version(l: &str) -> Option<u32> {
+    let f = Fields::parse(l);
+    (f.tag() == "hello" && f.len() == 2).then(|| f.num(1)).flatten()
+}
+
+/// What the launcher makes of a line from the session: a message, nothing (this
+/// version's [`hello`]), or why it stops reading and closes the socket.
+pub fn from_session(l: &str) -> Result<Option<ToLauncher>, String> {
+    match (hello_version(l), ToLauncher::decode(l)) {
+        (Some(VERSION), _) => Ok(None),
+        (Some(v), _) => Err(format!("it speaks prompt protocol {v}, not {VERSION}")),
+        (None, Some(m)) => Ok(Some(m)),
+        (None, None) => Err("a line that isn't a message".into()),
+    }
+}
+
 /// A password, wiped when dropped, never shown by `Debug`.
 #[derive(Clone, PartialEq, Eq, Default)]
 pub struct Secret(pub Zeroizing<String>);
@@ -634,6 +661,27 @@ mod tests {
         for l in ["", "credentials\t1\tnobody\th\tu\t0\t0", "ended\t1", "certificate\t1"] {
             assert_eq!(ToLauncher::decode(l), None, "{l:?}");
         }
+    }
+
+    #[test]
+    fn the_first_line_says_the_version() {
+        assert_eq!(hello().as_str(), format!("hello\t{VERSION}\n"));
+        assert_eq!(hello_version(&hello()), Some(VERSION));
+        assert_eq!(hello_version("hello\t7\n"), Some(7));
+        for l in ["hello", "hello\t", "hello\tx", "hello\t1\t2", "connected"] {
+            assert_eq!(hello_version(l), None, "{l:?}");
+        }
+        // Not a message either side handles: launchers from before it skip it.
+        assert_eq!(ToLauncher::decode(&hello()), None);
+    }
+
+    #[test]
+    fn the_launcher_stops_at_another_version_or_a_line_it_cant_read() {
+        assert_eq!(from_session(&hello()), Ok(None));
+        let m = ToLauncher::Status(Status::Connected);
+        assert_eq!(from_session(&m.encode()), Ok(Some(m)));
+        assert_eq!(from_session("hello\t99\n"), Err("it speaks prompt protocol 99, not 1".into()));
+        assert!(from_session("certificate\t1\n").is_err());
     }
 
     #[test]

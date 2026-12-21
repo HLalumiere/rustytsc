@@ -26,10 +26,13 @@ fn link() -> Option<std::sync::Arc<Link>> {
 
 /// Take over the socket the launcher handed down (claimed in `main`), if any.
 pub fn attach(stream: UnixStream) {
-    let Ok(writer) = stream.try_clone() else {
+    let Ok(mut writer) = stream.try_clone() else {
         eprintln!("launcher: couldn't use its socket; asking on the terminal");
         return;
     };
+    // The version first: a launcher that speaks another closes the socket, and our
+    // questions then count as cancelled.
+    let _ = writer.write_all(promptproto::hello().as_bytes());
     let l = Link { reader: Mutex::new(LineReader::new(stream)), writer: Mutex::new(writer), next_id: 1.into() };
     *LINK.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::sync::Arc::new(l));
 }
@@ -105,6 +108,8 @@ pub(crate) mod tests {
             let mut w = theirs.try_clone().unwrap();
             let mut r = LineReader::new(theirs);
             let mut got = Vec::new();
+            let hello = r.read_line().unwrap().expect("the version first");
+            assert_eq!(promptproto::hello_version(&hello), Some(promptproto::VERSION));
             while let Ok(Some(l)) = r.read_line() {
                 let m = ToLauncher::decode(&l).expect("a message");
                 if let Some(a) = answer(&m) {
