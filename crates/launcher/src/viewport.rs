@@ -1234,15 +1234,34 @@ fn panel_rect(at: (u32, u32), size: (u32, u32), k: f64) -> (i32, i32, i32, i32) 
 /// of them uploads the same picture at a bounded cost.
 const MAX_DAMAGE: usize = 16;
 
+/// Keep merged damage cheap to upload: a rectangle inside another goes (the same one,
+/// frame after frame, is the usual case), and the box around them all replaces them
+/// once they are more than [`MAX_DAMAGE`] or cover at least its area together. Every
+/// pixel listed before is still covered.
 fn cap_damage(all: &mut Vec<Rect>) {
-    if all.len() <= MAX_DAMAGE {
-        return;
+    let inside = |a: &Rect, b: &Rect| {
+        let (ax1, ay1) = (u64::from(a.x) + u64::from(a.width), u64::from(a.y) + u64::from(a.height));
+        let (bx1, by1) = (u64::from(b.x) + u64::from(b.width), u64::from(b.y) + u64::from(b.height));
+        b.x <= a.x && b.y <= a.y && ax1 <= bx1 && ay1 <= by1
+    };
+    let mut kept: Vec<Rect> = Vec::with_capacity(all.len());
+    for r in all.drain(..) {
+        if r.width == 0 || r.height == 0 || kept.iter().any(|k| inside(&r, k)) {
+            continue;
+        }
+        kept.retain(|k| !inside(k, &r));
+        kept.push(r);
     }
+    *all = kept;
+    let area: u64 = all.iter().map(|r| u64::from(r.width) * u64::from(r.height)).sum();
     let x = all.iter().map(|r| r.x).min().unwrap_or(0);
     let y = all.iter().map(|r| r.y).min().unwrap_or(0);
     let right = all.iter().map(|r| r.x.saturating_add(r.width)).max().unwrap_or(0);
     let bottom = all.iter().map(|r| r.y.saturating_add(r.height)).max().unwrap_or(0);
-    *all = vec![Rect { x, y, width: right - x, height: bottom - y }];
+    let boxed = Rect { x, y, width: right - x, height: bottom - y };
+    if all.len() > MAX_DAMAGE || (all.len() > 1 && area >= u64::from(boxed.width) * u64::from(boxed.height)) {
+        *all = vec![boxed];
+    }
 }
 
 /// Copy `damage` of buffer `b` into the texture (all of it when the size changed).
@@ -1298,22 +1317,43 @@ mod tests {
     #[test]
     fn damage_stays_bounded() {
         let r = |x, y, width, height| Rect { x, y, width, height };
-        let mut all: Vec<Rect> = (0..MAX_DAMAGE as u32).map(|i| r(i, 0, 1, 1)).collect();
+        let mut all: Vec<Rect> = (0..MAX_DAMAGE as u32).map(|i| r(2 * i, 0, 1, 1)).collect();
         cap_damage(&mut all);
         assert_eq!(all.len(), MAX_DAMAGE);
         all.push(r(100, 50, 20, 10));
         cap_damage(&mut all);
         assert_eq!(all, vec![r(0, 0, 120, 60)]);
-        // Thousands of frames still end up as one rectangle.
+        // Thousands of frames stay a couple of rectangles: the same one each time.
         for _ in 0..10_000 {
             all.extend([r(5, 5, 1280, 720); 4]);
             cap_damage(&mut all);
             assert!(all.len() <= MAX_DAMAGE);
         }
-        assert_eq!(all, vec![r(0, 0, 1285, 725)]);
-        let mut big = vec![r(u32::MAX - 1, 0, 10, 1); MAX_DAMAGE + 1];
+        assert_eq!(all, vec![r(0, 0, 120, 60), r(5, 5, 1280, 720)]);
+        let mut big: Vec<Rect> = (0..=MAX_DAMAGE as u32).map(|i| r(u32::MAX - 1 - i, 0, 10, 1)).collect();
         cap_damage(&mut big);
-        assert_eq!(big, vec![r(u32::MAX - 1, 0, 1, 1)]);
+        assert_eq!(big, vec![r(u32::MAX - 1 - MAX_DAMAGE as u32, 0, MAX_DAMAGE as u32 + 1, 1)]);
+    }
+
+    #[test]
+    fn merged_damage_lists_each_area_once() {
+        let r = |x, y, width, height| Rect { x, y, width, height };
+        // A scaled tab in the background: the whole view, frame after frame.
+        let mut all = vec![r(0, 0, 3840, 2160); 16];
+        cap_damage(&mut all);
+        assert_eq!(all, vec![r(0, 0, 3840, 2160)]);
+        // Inside another: gone, whichever came first.
+        let mut all = vec![r(10, 10, 5, 5), r(0, 0, 100, 100), r(20, 20, 1, 1), r(500, 500, 10, 10)];
+        cap_damage(&mut all);
+        assert_eq!(all, vec![r(0, 0, 100, 100), r(500, 500, 10, 10)]);
+        // Overlapping halves that cover their box together: the box.
+        let mut all = vec![r(0, 0, 60, 100), r(40, 0, 60, 100)];
+        cap_damage(&mut all);
+        assert_eq!(all, vec![r(0, 0, 100, 100)]);
+        // Empty ones carry nothing.
+        let mut all = vec![r(5, 5, 0, 10), r(1, 1, 2, 2)];
+        cap_damage(&mut all);
+        assert_eq!(all, vec![r(1, 1, 2, 2)]);
     }
 
     #[test]
