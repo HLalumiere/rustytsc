@@ -44,9 +44,22 @@ struct Device {
     told: Option<(u16, u32, u16, u32)>,
 }
 
+/// What rdpsnd's `latency` gets beyond the player's target, in milliseconds (issue #27).
+/// rdpsnd uses it only when it opens the device (ours ignores it) and in its overrun
+/// check, which drops a block once the server is more than twice a block plus the larger
+/// of `latency` and 200 ms ahead of the client's clock since the stream began. That
+/// clock (CLOCK_MONOTONIC_RAW) isn't corrected by NTP, so a server whose clock runs fast
+/// gets there in continuous playback, though our player follows the server's clock and
+/// caps what it holds itself. With the target plus 2 s (2150 ms for the default 150), a
+/// block is dropped once the server is 2170 ms ahead rather than 220: a server 100 ppm
+/// fast loses its first after about 6 hours of unbroken playback instead of 37 minutes
+/// (0.3 % fast: 12 minutes instead of 73 seconds).
+const OVERRUN_SLACK_MS: u32 = 2000;
+
 /// Before the channels load (pre-connect): with playback on, have rdpsnd (static and
-/// dynamic) play through our device with a `latency` of `target_ms`, unless the settings
-/// already name rdpsnd's arguments. Returns false if FreeRDP refuses.
+/// dynamic) play through our device with a `latency` of `target_ms` plus
+/// [`OVERRUN_SLACK_MS`], unless the settings already name rdpsnd's arguments. Returns
+/// false if FreeRDP refuses.
 ///
 /// # Safety
 /// `settings` must be the live settings of a context being connected.
@@ -56,7 +69,7 @@ pub(crate) unsafe fn install(settings: *mut sys::rdpSettings, target_ms: u32, qu
         return true;
     }
     crate::addins::register();
-    let latency = std::ffi::CString::new(format!("latency:{target_ms}")).expect("no NUL");
+    let latency = std::ffi::CString::new(format!("latency:{}", target_ms.saturating_add(OVERRUN_SLACK_MS))).expect("no NUL");
     // rdpsnd tells the server this quality mode; left alone it says "high" whatever the
     // file asked for.
     let quality = std::ffi::CString::new(format!("quality:{}", quality.min(2))).expect("no NUL");
@@ -210,7 +223,7 @@ mod tests {
         unsafe {
             assert_ne!(sys::freerdp_settings_set_bool(p, sys::FreeRDP_Settings_Keys_Bool::FreeRDP_AudioPlayback, 1), 0);
             assert!(install(p, 150, 0));
-            let want = ["rdpsnd", "sys:rustytsc", "latency:150", "quality:0"];
+            let want = ["rdpsnd", "sys:rustytsc", "latency:2150", "quality:0"];
             assert_eq!(args(sys::freerdp_static_channel_collection_find(p, c"rdpsnd".as_ptr())), want);
             assert_eq!(args(sys::freerdp_dynamic_channel_collection_find(p, c"rdpsnd".as_ptr())), want);
         }
