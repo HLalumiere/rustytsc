@@ -6,7 +6,9 @@
 //!   name last used for each (mstsc's MRU list and username hints).
 //! - `saved-files`: the files rustytsc saved (path and SHA-256 of what it wrote). A file
 //!   still matching its record is trusted: it connects without the consent prompt, its
-//!   redirections as written. Any change made elsewhere makes it untrusted again.
+//!   redirections as written. Any change made elsewhere makes it untrusted again. A
+//!   record marked `answered` is of settings the user trusted ("Trust These Settings…")
+//!   rather than rustytsc's own: in the directory they still get accounts of their own.
 
 use std::path::{Path, PathBuf};
 
@@ -203,26 +205,75 @@ fn hex(digest: &[u8; 32]) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The files rustytsc saved: absolute path and the SHA-256 of what was written.
+/// How far settings are trusted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trust {
+    /// From a file rustytsc didn't save: Connect asks before using what they share.
+    None,
+    /// From such a file, trusted by the user's answer ("Trust These Settings…"): Connect
+    /// uses them as they are, but they are still someone else's, so in the directory
+    /// they get accounts of their own, as an imported file's do.
+    Answered,
+    /// rustytsc's own: made in it, or a file it saved them to.
+    Own,
+}
+
+impl Trust {
+    /// Whether Connect uses them as they are.
+    pub fn trusted(self) -> bool {
+        self != Trust::None
+    }
+}
+
+/// What the directory keeps of settings trusted as `trust`: rustytsc's own as they are,
+/// signing in as the group they land in does; settings the user trusted as they are too,
+/// but as someone else's, so the entry gets accounts of its own and never signs in with
+/// the saved accounts above it; `None` for untrusted ones, which first need the question
+/// about what they share.
+pub fn kept(trust: Trust, file: &rdpfile::RdpFile) -> Option<directory::import::Kept> {
+    use directory::import::Kept;
+    match trust {
+        Trust::Own => Some(Kept::Own(file.clone())),
+        Trust::Answered => Some(Kept::Foreign(file.clone())),
+        Trust::None => None,
+    }
+}
+
+/// The files rustytsc saved: the SHA-256 of what was written, the absolute path, and
+/// whether the settings were trusted by the user's answer rather than its own.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SavedFiles(pub Vec<(String, PathBuf)>);
+pub struct SavedFiles(pub Vec<(String, PathBuf, bool)>);
 
 /// How many saved files are remembered.
 const SAVED_MAX: usize = 200;
+
+/// The third field of a record of settings trusted by the user's answer. Releases
+/// before it read such a line as a record of another path, so they don't trust it.
+const ANSWERED: &str = "answered";
 
 impl SavedFiles {
     pub fn parse(text: &str) -> Self {
         Self(
             text.lines()
-                .filter_map(|l| l.split_once('\t'))
-                .filter(|(h, _)| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
-                .filter_map(|(h, p)| Some((h.to_string(), parse_path(p)?)))
+                .filter_map(|l| {
+                    let mut f = l.split('\t');
+                    let (h, p) = (f.next()?, f.next()?);
+                    let answered = match f.next() {
+                        None => false,
+                        Some(ANSWERED) => true,
+                        Some(_) => return None,
+                    };
+                    if f.next().is_some() || h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return None;
+                    }
+                    Some((h.to_string(), parse_path(p)?, answered))
+                })
                 .collect(),
         )
     }
 
     pub fn to_text(&self) -> String {
-        self.0.iter().map(|(h, p)| format!("{h}\t{}\n", path_text(p))).collect()
+        self.0.iter().map(|(h, p, a)| format!("{h}\t{}{}\n", path_text(p), if *a { format!("\t{ANSWERED}") } else { String::new() })).collect()
     }
 
     /// Note that rustytsc wrote `data` to `path` (absolute; no newline or tab in it).
@@ -232,38 +283,58 @@ impl SavedFiles {
 
     /// As [`record`](Self::record), with the SHA-256 of what was written.
     pub fn record_digest(&mut self, path: &Path, digest: &[u8; 32]) {
+        self.insert(path, digest, false);
+    }
+
+    /// Record `digest` at `path`, `answered` or as rustytsc's own.
+    fn insert(&mut self, path: &Path, digest: &[u8; 32], answered: bool) {
         use std::os::unix::ffi::OsStrExt;
         if !path.is_absolute() || path.as_os_str().as_bytes().iter().any(|b| matches!(b, b'\n' | b'\t' | b'\r')) {
             return;
         }
-        self.0.retain(|(_, p)| p != path);
-        self.0.insert(0, (hex(digest), path.to_path_buf()));
+        self.0.retain(|(_, p, _)| p != path);
+        self.0.insert(0, (hex(digest), path.to_path_buf(), answered));
         self.0.truncate(SAVED_MAX);
     }
 
     /// Forget what rustytsc saved at `path` (it wrote something it doesn't vouch for).
     pub fn forget(&mut self, path: &Path) -> bool {
         let n = self.0.len();
-        self.0.retain(|(_, p)| p != path);
+        self.0.retain(|(_, p, _)| p != path);
         self.0.len() != n
     }
 
-    /// Note that rustytsc wrote `data` to `path`: as its own (`trusted`), else as
-    /// nothing it vouches for, which also takes back an earlier record of that path.
-    /// Returns whether the list changed.
-    pub fn note(&mut self, path: &Path, data: &[u8], trusted: bool) -> bool {
-        if trusted {
-            self.record(path, data);
-            true
-        } else {
-            self.forget(path)
+    /// Note that rustytsc wrote `data` to `path`, trusted as `trust`: untrusted takes
+    /// back an earlier record of that path. Returns whether the list changed.
+    pub fn note(&mut self, path: &Path, data: &[u8], trust: Trust) -> bool {
+        match trust {
+            Trust::None => self.forget(path),
+            Trust::Own => {
+                self.record(path, data);
+                true
+            }
+            Trust::Answered => {
+                self.insert(path, &directory::crypto::sha256(data), true);
+                true
+            }
+        }
+    }
+
+    /// How far `data`, read from `path`, is trusted: as recorded when it is what
+    /// rustytsc saved there, else not at all.
+    pub fn trust(&self, path: &Path, data: &[u8]) -> Trust {
+        let h = sha256_hex(data);
+        match self.0.iter().find(|(rh, p, _)| p == path && *rh == h) {
+            Some((_, _, true)) => Trust::Answered,
+            Some((_, _, false)) => Trust::Own,
+            None => Trust::None,
         }
     }
 
     /// Whether `data`, read from `path`, is what rustytsc saved there.
+    #[cfg(test)]
     pub fn trusts(&self, path: &Path, data: &[u8]) -> bool {
-        let h = sha256_hex(data);
-        self.0.iter().any(|(rh, p)| p == path && *rh == h)
+        self.trust(path, data).trusted()
     }
 
     fn file() -> Option<PathBuf> {
@@ -304,18 +375,10 @@ fn parse_path(text: &str) -> Option<PathBuf> {
     p.starts_with("/").then_some(p)
 }
 
-/// Whether the file at `path` is one rustytsc saved and nobody changed since. Only for
-/// a question that is asked again where the file is used: what is then read may be
-/// another file. Decide on the bytes used with [`is_trusted_bytes`] or
-/// [`is_trusted_content`].
-pub fn is_trusted(path: &Path) -> bool {
-    read_trusted(path, RDP_MAX).is_ok_and(|(_, trusted)| trusted)
-}
-
-/// Whether `data`, read from `path`, is what rustytsc saved there.
-pub fn is_trusted_bytes(path: &Path, data: &[u8]) -> bool {
-    let Ok(p) = std::fs::canonicalize(path) else { return false };
-    SavedFiles::load().trusts(&p, data)
+/// How far `data`, read from `path`, is trusted (see [`SavedFiles::trust`]).
+pub fn trust_of_bytes(path: &Path, data: &[u8]) -> Trust {
+    let Ok(p) = std::fs::canonicalize(path) else { return Trust::None };
+    SavedFiles::load().trust(&p, data)
 }
 
 /// The most [`read_trusted`] reads of an `.rdp` file: the most `rdpfile` reads.
@@ -326,32 +389,34 @@ pub const RDP_MAX: u64 = rdpfile::MAX_FILE_SIZE;
 pub const RTD_MAX: u64 = directory::store::MAX_FILE;
 
 /// At most `max` bytes of the file at `path`; a larger file is refused rather than
-/// read whole (a folder someone else shares could hold one of gigabytes).
-fn read_capped(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
-    use std::io::Read;
-    let mut data = Vec::new();
-    std::fs::File::open(path)?.take(max + 1).read_to_end(&mut data)?;
-    if data.len() as u64 > max {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("larger than {} KiB", max >> 10)));
-    }
-    Ok(data)
+/// read whole (a folder someone else shares could hold one of gigabytes), and so is
+/// anything but a regular file. Read as the directory reads its files: opened without
+/// blocking, so a FIFO put in a file's place doesn't hang the launcher's main thread.
+pub fn read_capped(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
+    directory::read_capped(path, max, "a connection file").map_err(|e| match e {
+        directory::Error::Io(_, e) => e,
+        e => std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()),
+    })
 }
 
 /// The bytes of the file at `path`, at most `max` ([`RDP_MAX`] or [`RTD_MAX`]), and
-/// whether they are what rustytsc saved there: one read, so the answer is about the
-/// bytes returned.
-pub fn read_trusted(path: &Path, max: u64) -> std::io::Result<(Vec<u8>, bool)> {
+/// how far they are trusted: one read, so the answer is about the bytes returned.
+pub fn read_trusted(path: &Path, max: u64) -> std::io::Result<(Vec<u8>, Trust)> {
     let data = read_capped(path, max)?;
-    let trusted = is_trusted_bytes(path, &data);
-    Ok((data, trusted))
+    let trust = trust_of_bytes(path, &data);
+    Ok((data, trust))
 }
 
-/// Whether `file`, read from `path`, is the one rustytsc saved there: the bytes on disk
-/// are trusted and read as `file` does. A file swapped after it was read isn't.
-pub fn is_trusted_content(path: &Path, file: &rdpfile::RdpFile) -> bool {
-    let Ok(p) = std::fs::canonicalize(path) else { return false };
-    let Ok(data) = read_capped(&p, RDP_MAX) else { return false };
-    SavedFiles::load().trusts(&p, &data) && same_content(&data, file)
+/// How far `file`, read from `path`, is trusted: as recorded when the bytes on disk are
+/// what rustytsc saved there and read as `file` does. A file swapped after it was read
+/// isn't trusted.
+pub fn trust_of_content(path: &Path, file: &rdpfile::RdpFile) -> Trust {
+    let Ok(p) = std::fs::canonicalize(path) else { return Trust::None };
+    let Ok(data) = read_capped(&p, RDP_MAX) else { return Trust::None };
+    if !same_content(&data, file) {
+        return Trust::None;
+    }
+    SavedFiles::load().trust(&p, &data)
 }
 
 /// Whether `data` reads as `file`.
@@ -369,12 +434,12 @@ pub fn record_saved(path: &Path, digest: &[u8; 32]) -> Result<(), String> {
     s.save()
 }
 
-/// Save `data` to `path`, recorded as trusted when it is (`trusted`: settings rustytsc
-/// made, or a file it saved). Settings from a file it didn't save stay untrusted where
-/// they are written: their redirections still pass the consent question at Connect.
-/// Files outside the config folder keep the folder's usual permissions (they are the
-/// user's documents).
-pub fn save_rdp(path: &Path, data: &[u8], trusted: bool) -> Result<(), String> {
+/// Save `data` to `path`, recorded as trusted as far as it is (`trust`: settings
+/// rustytsc made, or a file it saved, are its own; settings the user trusted stay marked
+/// so). Settings from a file it didn't save stay untrusted where they are written: their
+/// redirections still pass the consent question at Connect. Files outside the config
+/// folder keep the folder's usual permissions (they are the user's documents).
+pub fn save_rdp(path: &Path, data: &[u8], trust: Trust) -> Result<(), String> {
     let inside = config_dir().is_some_and(|d| path.starts_with(d));
     if inside {
         write_private(path, data)?;
@@ -383,7 +448,7 @@ pub fn save_rdp(path: &Path, data: &[u8], trusted: bool) -> Result<(), String> {
     }
     let p = std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut s = SavedFiles::load();
-    if s.note(&p, data, trusted) {
+    if s.note(&p, data, trust) {
         s.save()?;
     }
     Ok(())
@@ -454,13 +519,13 @@ mod tests {
         // Review 2026-12-20 #23: Save made a mailed file rustytsc's own.
         let mut s = SavedFiles::default();
         let p = Path::new("/home/me/invoice.rdp");
-        assert!(!s.note(p, b"drivestoredirect:s:*\n", false));
+        assert!(!s.note(p, b"drivestoredirect:s:*\n", Trust::None));
         assert!(!s.trusts(p, b"drivestoredirect:s:*\n"));
         // A file rustytsc saved there before, overwritten with untrusted settings that
         // happen to read the same, is no longer its own either.
-        assert!(s.note(p, b"full address:s:pc\n", true));
+        assert!(s.note(p, b"full address:s:pc\n", Trust::Own));
         assert!(s.trusts(p, b"full address:s:pc\n"));
-        assert!(s.note(p, b"full address:s:pc\n", false));
+        assert!(s.note(p, b"full address:s:pc\n", Trust::None));
         assert!(!s.trusts(p, b"full address:s:pc\n"));
         assert!(s.0.is_empty());
     }
@@ -479,7 +544,7 @@ mod tests {
         assert!(!back.trusts(Path::new("/mnt/share/B\u{FFFD}ro.rdp"), b"full address:s:pc\n"));
         // Paths written before keep reading as they were; a bad or relative one is dropped.
         let h = "0".repeat(64);
-        assert_eq!(SavedFiles::parse(&format!("{h}\t/a b.rdp\n")).0, [(h.clone(), PathBuf::from("/a b.rdp"))]);
+        assert_eq!(SavedFiles::parse(&format!("{h}\t/a b.rdp\n")).0, [(h.clone(), PathBuf::from("/a b.rdp"), false)]);
         assert_eq!(SavedFiles::parse(&format!("{h}\t%2\n{h}\t%zz\n{h}\t%78\n")), SavedFiles::default());
     }
 
@@ -579,9 +644,52 @@ mod tests {
         assert_eq!(read_trusted(&f, RDP_MAX).unwrap().0.len() as u64, RDP_MAX);
         std::fs::OpenOptions::new().append(true).open(&f).and_then(|mut h| std::io::Write::write_all(&mut h, b"\n")).unwrap();
         assert_eq!(read_trusted(&f, RDP_MAX).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
-        assert!(!is_trusted(&f));
         assert!(read_trusted(&f, RTD_MAX).is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn only_regular_files_are_read_and_a_fifo_never_blocks() {
+        // Review 2026-12-20 #36 (fix review 2): the manager's import opened the files it
+        // collected again with a blocking open, so a FIFO renamed over one hung the
+        // launcher's main thread.
+        let dir = std::env::temp_dir().join(format!("rustytsc-fifo-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("x.rdp");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        // With a blocking open this would wait for a writer for good.
+        assert!(read_capped(&fifo, RDP_MAX).is_err());
+        assert!(read_trusted(&fifo, RDP_MAX).is_err());
+        assert_eq!(trust_of_content(&fifo, &rdpfile::RdpFile::new()), Trust::None);
+        assert!(read_capped(&dir, RDP_MAX).is_err(), "a folder isn't read either");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn settings_trusted_by_answer_stay_someone_elses() {
+        // Review 2026-12-20 #23 (fix review 2): "Trust These Settings…" made a mailed
+        // file rustytsc's own, so Save to Directory gave its entry the saved accounts
+        // above it. The record keeps that the user trusted it, across a reopen.
+        let mut s = SavedFiles::default();
+        let (mine, mailed) = (Path::new("/home/me/pc.rdp"), Path::new("/home/me/invoice.rdp"));
+        s.note(mine, b"full address:s:pc\n", Trust::Own);
+        s.note(mailed, b"full address:s:attacker.example\n", Trust::Answered);
+        let back = SavedFiles::parse(&s.to_text());
+        assert_eq!(back, s);
+        assert_eq!(back.trust(mine, b"full address:s:pc\n"), Trust::Own);
+        assert_eq!(back.trust(mailed, b"full address:s:attacker.example\n"), Trust::Answered);
+        assert_eq!(back.trust(mailed, b"full address:s:other\n"), Trust::None);
+        // An unknown marker isn't trusted at all.
+        let h = "0".repeat(64);
+        assert_eq!(SavedFiles::parse(&format!("{h}\t/x.rdp\tsomething\n{h}\t/y.rdp\tanswered\tmore\n")), SavedFiles::default());
+        // In the directory: rustytsc's own settings as they are; trusted ones as
+        // someone else's, so their entry gets accounts of its own.
+        let file = rdpfile::RdpFile::parse_str("full address:s:attacker.example\r\n");
+        assert!(matches!(kept(Trust::Own, &file), Some(directory::import::Kept::Own(_))));
+        assert!(matches!(kept(Trust::Answered, &file), Some(directory::import::Kept::Foreign(f)) if f.to_text() == file.to_text()));
+        assert!(kept(Trust::None, &file).is_none());
     }
 
     #[test]

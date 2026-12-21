@@ -862,29 +862,9 @@ impl Launcher {
                                 _ => {}
                             }
                         }
-                        "copy" => {
-                            let path = directory::default_path().with_extension(format!("copy-{}.rtd", glib::DateTime::now_local().ok().and_then(|t| t.format("%Y%m%d-%H%M%S").ok()).unwrap_or_default()));
-                            let r = l.directory.borrow().as_ref().map(|s| if keyring_copy { s.save_copy_keyring_only(&path, &directory::keyring::Keyring) } else { s.save_copy(&path) });
-                            match r {
-                                Some(Err(e)) => l.show_error(&format!("Couldn't save a copy: {e}"), None, None),
-                                Some(Ok(written)) => {
-                                    // Imported again, unchanged, it is the user's own.
-                                    if let Err(e) = crate::store::record_saved(&path, &written) {
-                                        eprintln!("rustytsc: couldn't record the copy as trusted: {e}");
-                                    }
-                                    let text = if keyring_copy {
-                                        format!("This version was saved as {}, which only your desktop keyring opens. The directory shows the other version now.", path.display())
-                                    } else if keys {
-                                        format!("This version was saved as {}, which opens with the password the directory had before. The directory shows the other version now.", path.display())
-                                    } else {
-                                        format!("This version was saved as {}. The directory shows the other version now.", path.display())
-                                    };
-                                    l.show_error(&text, None, None)
-                                }
-                                None => l.show_error("Couldn't save a copy: the directory isn't open.", None, None),
-                            }
-                            l.reload_directory();
-                        }
+                        // Saved, and reloaded, once the keyring gave its key.
+                        "copy" if keyring_copy => return l.save_keyring_copy(parent2.clone()),
+                        "copy" => l.save_copy_then_reload(if keys { CopyKeys::OldPassword } else { CopyKeys::Same }),
                         _ => l.reload_directory(),
                     }
                     if let Some(m) = l.manager.borrow().clone() {
@@ -906,6 +886,73 @@ impl Launcher {
                 done(false)
             }
         }
+    }
+
+    /// The copy "Save a Copy…" makes when the directory's password changed elsewhere and
+    /// it has a keyring slot: one only the keyring opens. The keyring's key is asked off
+    /// the main thread (unlocking it may wait for the user), then the copy is saved and
+    /// the directory reloaded. When the keyring can't give it, the user may still keep
+    /// the changes in a copy that the password from before opens.
+    fn save_keyring_copy(self: &Rc<Self>, parent: Option<gtk::Window>) {
+        let Some(id) = self.directory.borrow().as_ref().map(|s| s.id()) else {
+            return self.save_copy_then_reload(CopyKeys::OldPassword);
+        };
+        let me = self.me.clone();
+        glib::spawn_future_local(async move {
+            let fetched = gio::spawn_blocking(move || directory::Secrets::get(&directory::keyring::Keyring, &id)).await.unwrap_or_else(|_| Err("it stopped unexpectedly".into()));
+            let Some(l) = me.upgrade() else { return };
+            let why = match fetched {
+                Ok(Some(key)) => return l.save_copy_then_reload(CopyKeys::KeyringOnly(id, crate::prefs::Fetched(Ok(Some(key))))),
+                Ok(None) => "the keyring doesn't have this directory's key".to_string(),
+                Err(e) => e,
+            };
+            let d = adw::AlertDialog::new(
+                Some("The keyring can't open a copy"),
+                Some(&format!("Couldn't get the connections directory's key from the desktop keyring ({why}), so no copy only the keyring opens can be saved.\n\nSave this version as a copy that opens with the password the directory had before, or reload the directory and lose the changes made here.")),
+            );
+            d.set_body_use_markup(false);
+            d.add_responses(&[("reload", "_Reload"), ("copy", "Save a _Copy")]);
+            d.set_default_response(Some("copy"));
+            d.set_close_response("reload");
+            let me = l.me.clone();
+            d.connect_response(None, move |_, resp| {
+                let Some(l) = me.upgrade() else { return };
+                if resp == "copy" {
+                    l.save_copy_then_reload(CopyKeys::OldPassword);
+                } else {
+                    l.reload_directory();
+                }
+            });
+            prompts::present(&d, parent.as_ref());
+        });
+    }
+
+    /// Save the open directory as a copy beside it, say where, and reload the directory.
+    fn save_copy_then_reload(self: &Rc<Self>, copy: CopyKeys) {
+        let path = directory::default_path().with_extension(format!("copy-{}.rtd", glib::DateTime::now_local().ok().and_then(|t| t.format("%Y%m%d-%H%M%S").ok()).unwrap_or_default()));
+        let r = self.directory.borrow().as_ref().map(|s| match &copy {
+            // Another directory open meanwhile: its key would wrap this one's.
+            CopyKeys::KeyringOnly(id, _) if *id != s.id() => Err(directory::Error::Invalid("another connections directory is open now".into())),
+            CopyKeys::KeyringOnly(_, key) => s.save_copy_keyring_only(&path, key),
+            CopyKeys::OldPassword | CopyKeys::Same => s.save_copy(&path),
+        });
+        match r {
+            Some(Err(e)) => self.show_error(&format!("Couldn't save a copy: {e}"), None, None),
+            Some(Ok(written)) => {
+                // Imported again, unchanged, it is the user's own.
+                if let Err(e) = crate::store::record_saved(&path, &written) {
+                    eprintln!("rustytsc: couldn't record the copy as trusted: {e}");
+                }
+                let text = match copy {
+                    CopyKeys::KeyringOnly(..) => format!("This version was saved as {}, which only your desktop keyring opens. The directory shows the other version now.", path.display()),
+                    CopyKeys::OldPassword => format!("This version was saved as {}, which opens with the password the directory had before. The directory shows the other version now.", path.display()),
+                    CopyKeys::Same => format!("This version was saved as {}. The directory shows the other version now.", path.display()),
+                };
+                self.show_error(&text, None, None)
+            }
+            None => self.show_error("Couldn't save a copy: the directory isn't open.", None, None),
+        }
+        self.reload_directory();
     }
 
     /// Read the directory again from disk (it was opened, so the keyring or the password
@@ -1395,6 +1442,16 @@ impl Launcher {
 /// sent a signal: a disconnect from the server takes a moment, a session still connecting
 /// (or stuck) may not end at all.
 const DISCONNECT_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// What opens a copy "Save a Copy…" saves when the directory changed on disk meanwhile.
+enum CopyKeys {
+    /// What opens the directory: nothing about its keys changed.
+    Same,
+    /// The password the directory had before it changed elsewhere.
+    OldPassword,
+    /// Only the keyring, by its key for the directory with this id, fetched beforehand.
+    KeyringOnly([u8; 16], crate::prefs::Fetched),
+}
 
 /// How Disconnect in the manager ends a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

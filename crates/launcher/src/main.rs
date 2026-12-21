@@ -181,7 +181,7 @@ pub(crate) fn connect_now(launcher: &Rc<app::Launcher>, file: Option<&Path>, pas
             // session as a private copy of them, not as a path it would read again.
             let read = store::read_trusted(&abs, store::RDP_MAX).ok();
             let host = server.clone().or_else(|| read.as_ref().and_then(|(b, _)| rdpfile::RdpFile::parse_bytes(b).ok()).and_then(|r| model::computer(&r))).unwrap_or_default();
-            match read.filter(|(_, trusted)| *trusted).and_then(|(bytes, _)| private_copy(&bytes)) {
+            match read.filter(|(_, trust)| trust.trusted()).and_then(|(bytes, _)| private_copy(&bytes)) {
                 Some(t) => (Launch { file: Some(t.clone()), trusted: true, switches: pass.to_vec() }, host, Some(t)),
                 // Not trusted (or no copy could be written): the session reads the file
                 // and asks first.
@@ -189,7 +189,7 @@ pub(crate) fn connect_now(launcher: &Rc<app::Launcher>, file: Option<&Path>, pas
             }
         }
         None => {
-            let temp = store::default_rdp().and_then(|p| store::read_trusted(&p, store::RDP_MAX).ok()).filter(|(_, trusted)| *trusted).and_then(|(bytes, _)| private_copy(&bytes));
+            let temp = store::default_rdp().and_then(|p| store::read_trusted(&p, store::RDP_MAX).ok()).filter(|(_, trust)| trust.trusted()).and_then(|(bytes, _)| private_copy(&bytes));
             let launch = Launch { file: temp.clone(), trusted: temp.is_some(), switches: pass.to_vec() };
             (launch, server.clone().unwrap_or_default(), temp)
         }

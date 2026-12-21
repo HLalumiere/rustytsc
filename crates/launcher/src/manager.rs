@@ -1314,7 +1314,7 @@ impl Manager {
         fd.save(Some(&self.win), gio::Cancellable::NONE, move |r| {
             let (Ok(f), Some(m)) = (r, me.upgrade()) else { return };
             let Some(path) = f.path() else { return };
-            match crate::store::save_rdp(&path, &bytes, true) {
+            match crate::store::save_rdp(&path, &bytes, crate::store::Trust::Own) {
                 Ok(()) => {
                     m.toast(&format!("Saved as {} (without the password)", path.display()));
                 }
@@ -1366,6 +1366,35 @@ impl Manager {
             let mut opened = Vec::new();
             for p in &exported {
                 let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                // One read: whether it is an export of ours is decided on the bytes
+                // opened, not on a second read that may find another file. The keyring
+                // first: a copy saved when the password changed elsewhere opens only by
+                // it. It opens no one else's file (a keyring slot must unwrap under the
+                // key this user's keyring keeps), and an export has no keyring slot, so
+                // the keyring isn't asked for one.
+                let path = p.clone();
+                let first = gio::spawn_blocking(move || {
+                    let (bytes, trust) = crate::store::read_trusted(&path, crate::store::RTD_MAX).map_err(|e| directory::Error::Io(path.clone(), e))?;
+                    let trusted = trust == crate::store::Trust::Own;
+                    match directory::Store::open_bytes(&path, &bytes, Some(&directory::keyring::Keyring), None) {
+                        Ok(s) => Ok(Ok((s.dir, trusted))),
+                        Err(directory::Error::NeedPassword) => Ok(Err((std::sync::Arc::new(bytes), trusted))),
+                        Err(e) => Err(e),
+                    }
+                })
+                .await;
+                let (bytes, trusted) = match first {
+                    Ok(Ok(Ok((dir, trusted)))) => {
+                        opened.push((p.clone(), dir, trusted));
+                        continue;
+                    }
+                    Ok(Ok(Err(needs_password))) => needs_password,
+                    Ok(Err(e)) => {
+                        m.toast(&format!("Couldn't open {name}: {e}"));
+                        continue;
+                    }
+                    Err(_) => continue,
+                };
                 let mut wrong = false;
                 loop {
                     let (d, row) = crate::prompts::file_password(&name, wrong);
@@ -1375,16 +1404,10 @@ impl Manager {
                     if answer != "ok" {
                         break;
                     }
-                    let path = p.clone();
-                    // One read: whether it is an export of ours is decided on the bytes
-                    // opened, not on a second read that may find another file.
-                    let r = gio::spawn_blocking(move || {
-                        let (bytes, trusted) = crate::store::read_trusted(&path, crate::store::RTD_MAX).map_err(|e| directory::Error::Io(path.clone(), e))?;
-                        directory::Store::open_bytes(&path, &bytes, None, Some(&pw)).map(|s| (s.dir, trusted))
-                    })
-                    .await;
+                    let (path, bytes) = (p.clone(), bytes.clone());
+                    let r = gio::spawn_blocking(move || directory::Store::open_bytes(&path, &bytes, None, Some(&pw)).map(|s| s.dir)).await;
                     match r {
-                        Ok(Ok((dir, trusted))) => {
+                        Ok(Ok(dir)) => {
                             opened.push((p.clone(), dir, trusted));
                             break;
                         }
@@ -1490,9 +1513,16 @@ impl Manager {
                 }
             }
             let mut answers: Vec<(std::path::PathBuf, Vec<rdpfile::trust::Redirection>)> = Vec::new();
+            // The trusted ones, as read here: a file still reading the same at import
+            // comes in as its trust says, without a second look at the disk.
+            let mut trusted: Vec<(std::path::PathBuf, String, crate::store::Trust)> = Vec::new();
             for f in &files {
-                let Ok(file) = rdpfile::RdpFile::read(f) else { continue };
-                if crate::store::is_trusted(f) {
+                // One read, opened without blocking and only of a regular file: these
+                // folders may be someone else's, and this is the main thread.
+                let Ok((bytes, trust)) = crate::store::read_trusted(f, crate::store::RDP_MAX) else { continue };
+                let Ok(file) = rdpfile::RdpFile::parse_bytes(&bytes) else { continue };
+                if trust.trusted() {
+                    trusted.push((f.clone(), file.to_text(), trust));
                     continue;
                 }
                 let wanted = rdpfile::trust::assess(&file).redirections;
@@ -1512,12 +1542,16 @@ impl Manager {
                 answers.push((f.clone(), if r == "allow" { wanted } else { Vec::new() }));
             }
             // Fails closed: a file nobody answered for (one that came in after the
-            // questions, or was unreadable then) comes in whole only if it is the very
-            // file rustytsc saved, else restricted.
-            let filter = move |p: &std::path::Path, file: &rdpfile::RdpFile| match answers.iter().find(|(a, _)| a == p) {
-                Some((_, allowed)) => directory::import::Kept::Foreign(rdpfile::trust::restrict_for_import(file, allowed)),
-                None if crate::store::is_trusted_content(p, file) => directory::import::Kept::Own(file.clone()),
-                None => directory::import::Kept::Foreign(rdpfile::trust::restrict_for_import(file, &[])),
+            // questions, or was unreadable then) comes in as it is only if it reads as
+            // the trusted file read above, else restricted. Settings the user trusted
+            // come in as someone else's (accounts of their own).
+            let filter = move |p: &std::path::Path, file: &rdpfile::RdpFile| {
+                let restricted = |allowed: &[rdpfile::trust::Redirection]| directory::import::Kept::Foreign(rdpfile::trust::restrict_for_import(file, allowed));
+                if let Some((_, allowed)) = answers.iter().find(|(a, _)| a == p) {
+                    return restricted(allowed);
+                }
+                let trust = trusted.iter().find(|(t, text, _)| t == p && *text == file.to_text()).map_or(crate::store::Trust::None, |(_, _, trust)| *trust);
+                crate::store::kept(trust, file).unwrap_or_else(|| restricted(&[]))
             };
             let Some(l) = m.launcher() else { return };
             // The group may have gone while the dialogs were up: then the top.

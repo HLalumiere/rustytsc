@@ -274,9 +274,9 @@ pub fn show(l: &Rc<Launcher>, parent: &impl IsA<gtk::Widget>) {
 }
 
 /// The keyring's answer for the directory's key, asked beforehand off the main thread:
-/// what [`directory::Store::set_derived_password`] asks the keyring for, given to it on
-/// the main thread. It only reads.
-struct Fetched(Result<Option<Zeroizing<[u8; directory::crypto::KEY_LEN]>>, String>);
+/// what [`directory::Store::set_derived_password`] (or the copy only the keyring opens)
+/// asks the keyring for, given to it on the main thread. It only reads.
+pub(crate) struct Fetched(pub(crate) Result<Option<Zeroizing<[u8; directory::crypto::KEY_LEN]>>, String>);
 
 impl directory::Secrets for Fetched {
     fn get(&self, _: &[u8; 16]) -> Result<Option<Zeroizing<[u8; directory::crypto::KEY_LEN]>>, String> {
