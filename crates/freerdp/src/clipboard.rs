@@ -263,7 +263,9 @@ unsafe extern "C" fn server_format_data_response(
         let ok = r.common.msgFlags as u32 & sys::CB_RESPONSE_OK != 0 && !r.requestedFormatData.is_null();
         let data = ok.then(|| std::slice::from_raw_parts(r.requestedFormatData, r.common.dataLen as usize));
         let format = state(ctx).cliprdr.requested.load(Ordering::Acquire);
-        state(ctx).handler().clipboard(ClipboardEvent::RemoteData { format, data });
+        // Format lists come on this thread, in order, so this is the list the data is of.
+        let list = state(ctx).files.list();
+        state(ctx).handler().clipboard(ClipboardEvent::RemoteData { format, data, list });
         sys::CHANNEL_RC_OK
     })
 }
