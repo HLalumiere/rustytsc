@@ -123,11 +123,18 @@ pub struct Buffer {
     since_trim: usize,
     /// Frames cut out so far to catch up.
     trimmed: u64,
+    /// Room for [`Buffer::trim`]'s mono mix and [`best_period`]'s coarse copy of it, made
+    /// once: [`Buffer::pull`] runs on PipeWire's real-time thread, where it allocates
+    /// nothing.
+    mono: Vec<f32>,
+    coarse: Vec<f32>,
 }
 
 impl Buffer {
     pub fn new(cfg: Config) -> Self {
         assert!(cfg.rate > 0 && cfg.channels > 0, "audio format");
+        // Two of the longest periods trim looks at (see `trim`).
+        let scratch = 2 * (cfg.rate as usize * 15 / 1000).max(3);
         let mut b = Self {
             cfg,
             q: VecDeque::new(),
@@ -141,13 +148,15 @@ impl Buffer {
             dry: None,
             target: 0,
             avg: 0.0,
-            dips: VecDeque::new(),
+            dips: VecDeque::with_capacity(WINDOW_S),
             dip: 0,
             counted: 0,
             hold: 0,
             align: 0,
             since_trim: 0,
             trimmed: 0,
+            mono: Vec::with_capacity(scratch),
+            coarse: Vec::with_capacity(scratch),
         };
         b.target = b.ceiling();
         b
@@ -254,6 +263,9 @@ impl Buffer {
             self.q.drain(..drop.min(self.q.len()));
             self.counters.overflows += 1;
         }
+        // Room for the frame `pull` puts in front when playback starts, made here (on
+        // the session's thread), not there.
+        self.q.reserve(self.ch());
     }
 
     /// The stream ended (the server closed it): play out what is left, and don't count
@@ -283,9 +295,11 @@ impl Buffer {
                 out.fill(0);
                 return;
             }
-            // Start: the first frame doubles as the one behind the read position.
-            let first: Vec<i16> = self.q.iter().take(ch).copied().collect();
-            for &s in first.iter().rev() {
+            // Start: the first frame doubles as the one behind the read position. Its
+            // samples are copied to the front last first: after each copy, the sample
+            // before the one copied has moved up to index ch - 1.
+            for _ in 0..ch {
+                let s = self.q[ch - 1];
                 self.q.push_front(s);
             }
             self.pos = 1.0;
@@ -350,12 +364,14 @@ impl Buffer {
             return;
         }
         let ch = self.ch();
-        let mono: Vec<f32> = (0..2 * hi).map(|i| (0..ch).map(|c| f32::from(self.q[(start + i) * ch + c])).sum::<f32>() / ch as f32).collect();
+        let (q, mono) = (&self.q, &mut self.mono);
+        mono.clear();
+        mono.extend((0..2 * hi).map(|i| (0..ch).map(|c| f32::from(q[(start + i) * ch + c])).sum::<f32>() / ch as f32));
         let rms = (mono.iter().map(|v| v * v).sum::<f32>() / mono.len() as f32).sqrt();
         let len = if rms < QUIET_RMS {
             hi.min(excess)
         } else {
-            match best_period(&mono, lo, hi.min(excess), (rate / 8000).max(1)) {
+            match best_period(mono, lo, hi.min(excess), (rate / 8000).max(1), &mut self.coarse) {
                 Some((l, c)) if c >= TRIM_MATCH => l,
                 _ => return,
             }
@@ -452,8 +468,9 @@ impl Buffer {
 
 /// The period `l` in `lo..=hi` (frames) over which `x` repeats best: the normalized
 /// correlation of `x[..l]` with `x[l..2l]`, searched on `x` averaged in groups of `step`
-/// and then refined around the best. `x` holds at least `2 * hi` frames.
-fn best_period(x: &[f32], lo: usize, hi: usize, step: usize) -> Option<(usize, f32)> {
+/// and then refined around the best (in `coarse`, which keeps its room for the next
+/// call). `x` holds at least `2 * hi` frames.
+fn best_period(x: &[f32], lo: usize, hi: usize, step: usize, coarse: &mut Vec<f32>) -> Option<(usize, f32)> {
     fn corr(x: &[f32], l: usize) -> f32 {
         let (mut xy, mut xx, mut yy) = (0.0f32, 0.0f32, 0.0f32);
         for i in 0..l {
@@ -471,8 +488,10 @@ fn best_period(x: &[f32], lo: usize, hi: usize, step: usize) -> Option<(usize, f
     if lo > hi {
         return None;
     }
-    let coarse: Vec<f32> = x[..2 * hi].chunks(step).map(|c| c.iter().sum::<f32>() / c.len() as f32).collect();
-    let around = (lo / step..=hi / step).filter(|&l| l > 0 && 2 * l <= coarse.len()).max_by(|&a, &b| corr(&coarse, a).total_cmp(&corr(&coarse, b)))? * step;
+    coarse.clear();
+    coarse.extend(x[..2 * hi].chunks(step).map(|c| c.iter().sum::<f32>() / c.len() as f32));
+    let coarse = &coarse[..];
+    let around = (lo / step..=hi / step).filter(|&l| l > 0 && 2 * l <= coarse.len()).max_by(|&a, &b| corr(coarse, a).total_cmp(&corr(coarse, b)))? * step;
     (around.saturating_sub(step).max(lo)..=(around + step).min(hi)).map(|l| (l, corr(x, l))).max_by(|a, b| a.1.total_cmp(&b.1))
 }
 
@@ -508,6 +527,21 @@ mod tests {
         assert!(b.is_playing());
         // After the 5-frame fade-in the samples come in order (no drift yet: ratio ~1).
         assert_eq!(&out[10..16], &[105, -105, 106, -106, 107, -107]);
+    }
+
+    #[test]
+    fn starting_doubles_the_first_frame_whatever_the_channels() {
+        for ch in 1..=6u16 {
+            let mut b = Buffer::new(Config { rate: 1000, channels: ch, target_ms: 10 });
+            let samples: Vec<i16> = (0..20 * ch as i16).collect();
+            b.push(&samples);
+            b.pull(&mut []);
+            assert!(b.is_playing());
+            let ch = usize::from(ch);
+            let front: Vec<i16> = b.q.iter().take(3 * ch).copied().collect();
+            let want: Vec<i16> = samples[..ch].iter().chain(&samples[..2 * ch]).copied().collect();
+            assert_eq!(front, want, "{ch} channel(s)");
+        }
     }
 
     #[test]

@@ -24,7 +24,6 @@ mod capture;
 mod pipewire;
 mod pulse;
 
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -57,13 +56,27 @@ const DELAY_WINDOW: usize = 100;
 /// step. PulseAudio's figure includes everything behind the sound server, and some of that
 /// swings: WSLg's hop to Windows bumps to about 200 ms for a few seconds when sound starts.
 /// The median ignores swings shorter than 5 s and follows a lasting change within 5 s.
-#[derive(Debug, Default)]
+///
+/// It runs on PipeWire's real-time thread, so it allocates nothing: the readings are a
+/// ring of fixed size, sorted in a copy on the stack.
+#[derive(Debug)]
 pub(crate) struct DelayFilter {
-    readings: VecDeque<u32>,
+    /// The last readings (the first `count` of them until the ring is full), in no order
+    /// the median depends on.
+    readings: [u32; DELAY_WINDOW],
+    count: usize,
+    /// Where the next reading goes: the oldest, once the ring is full.
+    next: usize,
     /// Microseconds since the last reading was kept (finer than the steps, which can be
     /// under a millisecond).
     since_us: u32,
     median: Option<u32>,
+}
+
+impl Default for DelayFilter {
+    fn default() -> Self {
+        Self { readings: [0; DELAY_WINDOW], count: 0, next: 0, since_us: 0, median: None }
+    }
 }
 
 impl DelayFilter {
@@ -73,11 +86,11 @@ impl DelayFilter {
         self.since_us = self.since_us.saturating_add(dt_us);
         if self.median.is_none() || self.since_us >= DELAY_SAMPLE_MS * 1000 {
             self.since_us = 0;
-            if self.readings.len() == DELAY_WINDOW {
-                self.readings.pop_front();
-            }
-            self.readings.push_back(measured_ms);
-            let mut sorted: Vec<u32> = self.readings.iter().copied().collect();
+            self.readings[self.next] = measured_ms;
+            self.next = (self.next + 1) % DELAY_WINDOW;
+            self.count = (self.count + 1).min(DELAY_WINDOW);
+            let mut sorted = self.readings;
+            let sorted = &mut sorted[..self.count];
             sorted.sort_unstable();
             self.median = Some(sorted[sorted.len() / 2]);
         }
@@ -388,6 +401,55 @@ fn apply_volume(samples: &mut [i16], channels: u16, volume: u32) {
     }
 }
 
+/// Counts the allocations a test makes, to show that what runs on PipeWire's real-time
+/// thread makes none.
+#[cfg(test)]
+pub(crate) mod alloc_count {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    /// The system's allocator, counting the allocations (and reallocations) of each
+    /// thread: tests run side by side, each counts only its own.
+    struct Counting;
+
+    thread_local! {
+        static COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn count() {
+        let _ = COUNT.try_with(|c| c.set(c.get() + 1));
+    }
+
+    // SAFETY: each call goes on to the system's allocator unchanged.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            count();
+            System.alloc(layout)
+        }
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            count();
+            System.alloc_zeroed(layout)
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            count();
+            System.realloc(ptr, layout, new_size)
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            System.dealloc(ptr, layout)
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: Counting = Counting;
+
+    /// How many allocations `f` makes on this thread.
+    pub(crate) fn allocations(f: impl FnOnce()) -> usize {
+        let before = COUNT.with(Cell::get);
+        f();
+        COUNT.with(Cell::get) - before
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -409,6 +471,88 @@ mod tests {
         // A lasting change is followed within half the window.
         assert_eq!(feed(&mut f, 140, 4_000), 60);
         assert_eq!(feed(&mut f, 140, 1_500), 140);
+    }
+
+    /// The median as it was taken before the ring: the window in a queue, sorted in a
+    /// new vector each time.
+    struct Reference {
+        readings: std::collections::VecDeque<u32>,
+        since_us: u32,
+        median: Option<u32>,
+    }
+
+    impl Reference {
+        fn update(&mut self, measured_ms: u32, dt_us: u32) -> u32 {
+            self.since_us = self.since_us.saturating_add(dt_us);
+            if self.median.is_none() || self.since_us >= DELAY_SAMPLE_MS * 1000 {
+                self.since_us = 0;
+                if self.readings.len() == DELAY_WINDOW {
+                    self.readings.pop_front();
+                }
+                self.readings.push_back(measured_ms);
+                let mut sorted: Vec<u32> = self.readings.iter().copied().collect();
+                sorted.sort_unstable();
+                self.median = Some(sorted[sorted.len() / 2]);
+            }
+            self.median.unwrap_or(measured_ms)
+        }
+    }
+
+    #[test]
+    fn the_delay_filter_reports_what_it_did_before_its_ring() {
+        let mut f = DelayFilter::default();
+        let mut r = Reference { readings: Default::default(), since_us: 0, median: None };
+        let mut z = 1u64;
+        for k in 0..20_000u32 {
+            // A wandering delay with jumps, at steps of PipeWire's sizes and PulseAudio's.
+            z = z.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            let ms = 20 + (k / 500) % 40 + (z >> 59) as u32 * if k % 3_000 < 400 { 30 } else { 1 };
+            let dt = [666, 10_000, 21_333][(z >> 40) as usize % 3];
+            assert_eq!(f.update(ms, dt), r.update(ms, dt), "reading {k}");
+        }
+        assert_eq!(f.count, DELAY_WINDOW);
+    }
+
+    /// What runs on PipeWire's real-time thread for each buffer, Feed::fill (the jitter
+    /// buffer's pull, its trims, running dry and starting again, the volume) and the delay
+    /// filter, allocates nothing.
+    #[test]
+    fn feeding_the_sound_card_allocates_nothing() {
+        let cfg = Config { rate: 48_000, channels: 2, target_ms: 200 };
+        let s = Shared {
+            buffer: Mutex::new(Buffer::new(cfg)),
+            stop: AtomicBool::new(false),
+            volume: AtomicU32::new(0x8000 | (0x9000 << 16)),
+            stats: Arc::default(),
+            input: Mutex::new(None),
+        };
+        let mut feed = Feed { cfg, opened: Instant::now(), was_playing: false, last: buffer::Counters::default(), output: None };
+        let mut delay = DelayFilter::default();
+        let mut out = vec![0i16; 2 * 1024];
+        let tone = |n: usize, at: usize| -> Vec<i16> {
+            (at..at + n).flat_map(|i| [(6000.0 * (i as f64 * 0.03).sin()) as i16; 2]).collect()
+        };
+        let (mut at, mut allocations) = (0, 0);
+        // More than the target to start with, and the target comes down on the steady
+        // feed after it: whole periods are cut.
+        s.buffer.lock().unwrap().push(&tone(24_000, 0));
+        for k in 0..3_000 {
+            // Under half a second without sound now and then: it runs dry and starts
+            // again (an underrun).
+            if k % 1_000 < 980 {
+                s.buffer.lock().unwrap().push(&tone(1024, at));
+                at += 1024;
+            }
+            allocations += alloc_count::allocations(|| {
+                feed.fill(&s, &mut out);
+                s.stats.device_ms.store(delay.update(30 + k % 7, 21_333), Ordering::Relaxed);
+            });
+        }
+        let b = s.buffer.lock().unwrap();
+        assert!(b.trimmed_ms() > 0 && b.counters().underruns > 0, "{} ms cut, {:?}", b.trimmed_ms(), b.counters());
+        assert_eq!(allocations, 0);
+        // The count does see an allocation.
+        assert_eq!(alloc_count::allocations(|| drop(std::hint::black_box(Vec::<u8>::with_capacity(64)))), 1);
     }
 
     #[test]
