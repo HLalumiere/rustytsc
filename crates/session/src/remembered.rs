@@ -101,6 +101,20 @@ fn path() -> Option<PathBuf> {
     Some(base.join("rustytsc").join("consent"))
 }
 
+/// Where the answers are kept, for telling the user (the home folder as `~`): the
+/// Flatpak and `XDG_CONFIG_HOME` put the file elsewhere than `~/.config`.
+pub fn shown_path() -> String {
+    let Some(p) = path() else { return "rustytsc/consent in the settings folder".into() };
+    shown(&p, std::env::var_os("HOME").map(PathBuf::from).as_deref())
+}
+
+fn shown(p: &std::path::Path, home: Option<&std::path::Path>) -> String {
+    match home.filter(|h| h.is_absolute() && h.parent().is_some()).and_then(|h| p.strip_prefix(h).ok()) {
+        Some(rest) => format!("~/{}", rest.display()),
+        None => p.display().to_string(),
+    }
+}
+
 fn load() -> Vec<Answer> {
     path().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| parse(&t)).unwrap_or_default()
 }
@@ -132,6 +146,18 @@ pub fn save(place: Place, requested: &[Redirection], allowed: &[Redirection]) ->
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_file_is_named_where_it_is() {
+        use std::path::Path;
+        let home = Some(Path::new("/home/someone"));
+        assert_eq!(shown(Path::new("/home/someone/.config/rustytsc/consent"), home), "~/.config/rustytsc/consent");
+        assert_eq!(shown(Path::new("/home/someone/.var/app/io.github.hlalumiere.rustytsc/config/rustytsc/consent"), home), "~/.var/app/io.github.hlalumiere.rustytsc/config/rustytsc/consent");
+        assert_eq!(shown(Path::new("/srv/cfg/rustytsc/consent"), home), "/srv/cfg/rustytsc/consent");
+        // A home of "/" (or none) isn't abbreviated.
+        assert_eq!(shown(Path::new("/cfg/rustytsc/consent"), Some(Path::new("/"))), "/cfg/rustytsc/consent");
+        assert_eq!(shown(Path::new("/cfg/rustytsc/consent"), None), "/cfg/rustytsc/consent");
+    }
+
     use super::*;
     use Redirection as R;
 

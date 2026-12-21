@@ -460,7 +460,7 @@ fn file_consent(opts: &cli::Options, f: &RdpFile) -> Result<Vec<Redirection>, St
         a.redirections.iter().copied().filter(|r| preset.is_some_and(|p| p.contains(r))).collect()
     } else if let (Some(p), Some(v)) = (&place, kept) {
         eprintln!("{}", prompt::clean(&a.to_string(), true));
-        eprintln!("consent: not asking: you said not to ask again for {} (in ~/.config/rustytsc/consent)", prompt::clean(&p.host, false));
+        eprintln!("consent: not asking: you said not to ask again for {} (in {})", prompt::clean(&p.host, false), prompt::clean(&remembered::shown_path(), false));
         v
     } else {
         match consent::ask(&a, preset, place.is_some()) {
@@ -468,7 +468,7 @@ fn file_consent(opts: &cli::Options, f: &RdpFile) -> Result<Vec<Redirection>, St
                 if let (true, Some(p)) = (remember, place) {
                     let host = prompt::clean(&p.host, false);
                     match remembered::save(p, &a.redirections, &allowed) {
-                        Ok(()) => eprintln!("consent: won't ask again for {host} while a file asks for no more than this"),
+                        Ok(()) => eprintln!("consent: won't ask again for {host} while a file asks for no more than this (kept in {})", prompt::clean(&remembered::shown_path(), false)),
                         Err(e) => eprintln!("consent: couldn't remember the answer: {}", prompt::clean(&e, false)),
                     }
                 }
