@@ -67,7 +67,7 @@ impl App {
         }
         let scale = win.scale;
         let size = (win.size.0 as i32, win.size.1 as i32);
-        let bscale = scale.ceil().max(1.0);
+        let bscale = ui::buffer_scale(scale);
         let Some(img) = ui::text_panel(&lines(&self.host, attempt, max), bscale) else { return };
         if self.notice.is_none() {
             let Some(sc) = &self.subcompositor else { return };
