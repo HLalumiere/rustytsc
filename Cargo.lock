@@ -327,6 +327,7 @@ name = "directory"
 version = "0.86.17"
 dependencies = [
  "argon2",
+ "libc",
  "libloading",
  "openssl",
  "rdpfile",
