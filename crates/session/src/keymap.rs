@@ -8,6 +8,8 @@
 pub const EXT: u32 = 0x100;
 /// Pause/Break. It isn't an ordinary make/break key; see [`is_pause`].
 pub const PAUSE: u32 = 0x46 | EXT;
+/// Scroll Lock.
+pub const SCROLL_LOCK: u32 = 0x46;
 
 /// RDP scancode for an evdev key code, or `None` for keys RDP has no code for (most
 /// multimedia and vendor keys).

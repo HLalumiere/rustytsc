@@ -260,8 +260,12 @@ pub struct App {
     release_timer: Option<smithay_client_toolkit::reexports::calloop::RegistrationToken>,
     /// Send the lock-key state with the next modifiers event (after keyboard enter).
     sync_locks: bool,
-    /// The lock state the server was last told (num, caps), while we have keyboard focus.
-    locks_sent: Option<(bool, bool)>,
+    /// The lock state the server was last told (num, caps, scroll), while we have
+    /// keyboard focus.
+    locks_sent: Option<(bool, bool, bool)>,
+    /// Scroll Lock as the server has it: toggled by each Scroll Lock press sent. The
+    /// Wayland keyboard doesn't report it (many keymaps have no Scroll Lock modifier).
+    scroll_lock: bool,
     conn: Connection,
     /// The shape the server wants; applied whenever the pointer enters the window.
     cursor: CursorShape,
@@ -424,6 +428,7 @@ impl App {
             release_timer: None,
             sync_locks: false,
             locks_sent: None,
+            scroll_lock: false,
             conn: conn.clone(),
             cursor: CursorShape::Default,
             pointer_serial: None,
@@ -1354,6 +1359,25 @@ impl App {
             self.pressed.remove(&sc);
         }
         self.send(InputEvent::Key { scancode: sc, down, repeat });
+        // The press toggled the server's Scroll Lock. Telling the session loop too keeps
+        // it on when the server asks for the lock state again (reconnect, reactivation).
+        if down && !repeat && sc == keymap::SCROLL_LOCK {
+            self.scroll_lock = !self.scroll_lock;
+            self.send_locks(false);
+        }
+    }
+
+    /// Send the lock state when keyboard focus came in (`enter`), or when it differs
+    /// from what the server was told (see [`lock_sync`]).
+    fn send_locks(&mut self, enter: bool) {
+        let locks = (self.mods.num_lock, self.mods.caps_lock, self.scroll_lock);
+        let events = lock_sync(enter, locks, self.locks_sent, &self.pressed);
+        if !events.is_empty() {
+            self.locks_sent = Some(locks);
+        }
+        for ev in events {
+            self.send(ev);
+        }
     }
 
     /// Ctrl+Alt+Del: left Ctrl, left Alt, Delete (evdev), pressed then released.
@@ -1717,7 +1741,8 @@ impl KeyboardHandler for App {
         self.key(ev.raw_code, None, false, false);
     }
 
-    /// Remember modifiers for shortcuts, and keep the server's Num/Caps Lock in step:
+    /// Remember modifiers for shortcuts, and keep the server's Num/Caps Lock in step
+    /// (Scroll Lock with them, as tracked from its key presses):
     /// sent with the focus-in after keyboard enter, and again whenever the local state
     /// changes while focused. A compositor may learn the real lock state only after
     /// focus comes back (WSLg: Windows handles the lock keys while another app has
@@ -1725,25 +1750,20 @@ impl KeyboardHandler for App {
     /// then carries a stale state.
     fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, m: Modifiers, _: u32) {
         self.mods = m;
-        let locks = (m.num_lock, m.caps_lock);
-        let events = lock_sync(std::mem::take(&mut self.sync_locks), locks, self.locks_sent, &self.pressed);
-        if !events.is_empty() {
-            self.locks_sent = Some(locks);
-        }
-        for ev in events {
-            self.send(ev);
-        }
+        let enter = std::mem::take(&mut self.sync_locks);
+        self.send_locks(enter);
     }
 }
 
-/// What to send for a modifiers event with lock state `locks` (num, caps): a focus-in
+/// What to send for a modifiers event with lock state `locks` (num, caps, scroll): a focus-in
 /// after keyboard enter, a synchronize when the locks differ from those `sent`, else
 /// nothing. Both carry a Synchronize, which sets every key up on the server
 /// (MS-RDPBCGR 2.2.8.1.1.3.1.1.5), so the modifiers still `pressed` follow as key-downs.
 /// Other held keys aren't: a key-down would type them again, and their later key-up
 /// does nothing there.
-fn lock_sync(enter: bool, locks: (bool, bool), sent: Option<(bool, bool)>, pressed: &HashSet<u32>) -> Vec<InputEvent> {
-    let toggle_states = (locks.0 as u16) << 1 | (locks.1 as u16) << 2;
+fn lock_sync(enter: bool, locks: (bool, bool, bool), sent: Option<(bool, bool, bool)>, pressed: &HashSet<u32>) -> Vec<InputEvent> {
+    // TS_SYNC_SCROLL_LOCK 1, TS_SYNC_NUM_LOCK 2, TS_SYNC_CAPS_LOCK 4.
+    let toggle_states = locks.2 as u16 | (locks.0 as u16) << 1 | (locks.1 as u16) << 2;
     let sync = if enter {
         InputEvent::FocusIn { toggle_states }
     } else if sent.is_some_and(|s| s != locks) {
@@ -2238,17 +2258,30 @@ mod tests {
         let down = |scancode| Key { scancode, down: true, repeat: false };
         // Ctrl kept at enter into another of our windows: down again after the focus-in.
         let ctrl: HashSet<u32> = [0x1d].into();
-        assert_eq!(super::lock_sync(true, (true, false), None, &ctrl), [FocusIn { toggle_states: 0x2 }, down(0x1d)]);
+        assert_eq!(super::lock_sync(true, (true, false, false), None, &ctrl), [FocusIn { toggle_states: 0x2 }, down(0x1d)]);
         // Focus from another app: nothing held, the focus-in alone.
-        assert_eq!(super::lock_sync(true, (false, true), Some((false, false)), &HashSet::new()), [FocusIn { toggle_states: 0x4 }]);
+        assert_eq!(super::lock_sync(true, (false, true, false), Some((false, false, false)), &HashSet::new()), [FocusIn { toggle_states: 0x4 }]);
         // Caps Lock pressed with Shift, Win and A held: Shift and Win again, not Caps Lock
         // (that would toggle it) nor A (that would type it again).
         let held: HashSet<u32> = [0x3a, 0x1e, 0x2a, 0x15b].into();
-        let ev = super::lock_sync(false, (false, true), Some((false, false)), &held);
+        let ev = super::lock_sync(false, (false, true, false), Some((false, false, false)), &held);
         assert_eq!(ev, [SyncLocks { toggle_states: 0x4 }, down(0x2a), down(0x15b)]);
         // Locks unchanged, or not focused yet: nothing.
-        assert!(super::lock_sync(false, (false, true), Some((false, true)), &held).is_empty());
-        assert!(super::lock_sync(false, (false, true), None, &held).is_empty());
+        assert!(super::lock_sync(false, (false, true, false), Some((false, true, false)), &held).is_empty());
+        assert!(super::lock_sync(false, (false, true, false), None, &held).is_empty());
+    }
+
+    /// Scroll Lock, once on, stays on through focus-ins and the other locks' changes.
+    #[test]
+    fn scroll_lock_is_kept() {
+        use freerdp::InputEvent::{FocusIn, SyncLocks};
+        use std::collections::HashSet;
+        let none = HashSet::new();
+        assert_eq!(super::lock_sync(true, (true, false, true), None, &none), [FocusIn { toggle_states: 0x3 }]);
+        // Turned on by its key while focused: the session loop is told.
+        assert_eq!(super::lock_sync(false, (true, false, true), Some((true, false, false)), &none), [SyncLocks { toggle_states: 0x3 }]);
+        // Caps Lock changes: Scroll Lock stays on.
+        assert_eq!(super::lock_sync(false, (true, true, true), Some((true, false, true)), &none), [SyncLocks { toggle_states: 0x7 }]);
     }
 
     #[test]
