@@ -61,6 +61,11 @@ impl Store {
         if path.exists() {
             return Err(Error::Exists(path.into()));
         }
+        Self::new_at(path, dir, keyring, password, cost)
+    }
+
+    /// [`create_with_cost`](Self::create_with_cost) without its check that `path` is new.
+    fn new_at(path: &Path, dir: Directory, keyring: Option<&dyn Secrets>, password: Option<&str>, cost: Cost) -> Result<Store, Error> {
         if keyring.is_none() && password.is_none() {
             return Err(Error::Invalid("a directory needs the keyring or a password to open it".into()));
         }
@@ -78,7 +83,14 @@ impl Store {
     /// by `password`. `NeedPassword` when a password would open it but none was given.
     pub fn open(path: &Path, keyring: Option<&dyn Secrets>, password: Option<&str>) -> Result<Store, Error> {
         let bytes = fs::read(path).map_err(|e| Error::Io(path.into(), e))?;
-        let (header, body_at) = format::parse_header(&bytes)?;
+        Self::open_bytes(path, &bytes, keyring, password)
+    }
+
+    /// [`open`](Self::open) on `bytes`, already read from `path`: a caller that also
+    /// decides something on them (whether they are what it exported) opens those very
+    /// bytes, not a second read that may find another file.
+    pub fn open_bytes(path: &Path, bytes: &[u8], keyring: Option<&dyn Secrets>, password: Option<&str>) -> Result<Store, Error> {
+        let (header, body_at) = format::parse_header(bytes)?;
         let mut keyring_error = None;
         let mut key = None;
         if let (Some(slot), Some(k)) = (header.keyring_slot(), keyring) {
@@ -100,9 +112,9 @@ impl Store {
             }
         }
         let key = key.ok_or(Error::Keyring("the keyring's key doesn't open this directory".into()))?;
-        let plain = format::decrypt_body(&bytes, body_at, &key)?;
+        let plain = format::decrypt_body(bytes, body_at, &key)?;
         let dir = Directory::from_json(&plain)?;
-        Ok(Store { path: path.into(), header, key, on_disk: Some(crypto::sha256(&bytes)), rekeyed_from: None, dir })
+        Ok(Store { path: path.into(), header, key, on_disk: Some(crypto::sha256(bytes)), rekeyed_from: None, dir })
     }
 
     pub fn path(&self) -> &Path {
@@ -249,22 +261,30 @@ impl Store {
         Ok(())
     }
 
-    /// Save to another file (same keys), leaving this one as it is.
-    pub fn save_copy(&self, path: &Path) -> Result<(), Error> {
+    /// Save to another file (same keys), leaving this one as it is. Returns the SHA-256
+    /// of what was written, for a caller that records it.
+    pub fn save_copy(&self, path: &Path) -> Result<[u8; 32], Error> {
         if path.exists() {
             return Err(Error::Exists(path.into()));
         }
-        write_atomic(path, &format::encode(&self.header, &self.key, &self.dir.to_json()))
+        let bytes = format::encode(&self.header, &self.key, &self.dir.to_json());
+        write_atomic(path, &bytes)?;
+        Ok(crypto::sha256(&bytes))
     }
 
-    /// A new file holding `dir`, opened by `password` only (for export).
-    pub fn export(path: &Path, dir: Directory, password: &str) -> Result<(), Error> {
+    /// A file holding `dir`, opened by `password` only (for export), written through a
+    /// new file renamed over `path`: a file already there is replaced only once the new
+    /// one is complete, and stays as it was if the export fails. Returns the SHA-256 of
+    /// what was written, for a caller that records it.
+    pub fn export(path: &Path, dir: Directory, password: &str) -> Result<[u8; 32], Error> {
         Self::export_with_cost(path, dir, password, Cost::DEFAULT)
     }
 
-    pub fn export_with_cost(path: &Path, dir: Directory, password: &str, cost: Cost) -> Result<(), Error> {
-        let s = Self::create_with_cost(path, dir, None, Some(password), cost)?;
-        write_atomic(path, &format::encode(&s.header, &s.key, &s.dir.to_json()))
+    pub fn export_with_cost(path: &Path, dir: Directory, password: &str, cost: Cost) -> Result<[u8; 32], Error> {
+        let s = Self::new_at(path, dir, None, Some(password), cost)?;
+        let bytes = format::encode(&s.header, &s.key, &s.dir.to_json());
+        write_atomic(path, &bytes)?;
+        Ok(crypto::sha256(&bytes))
     }
 }
 
@@ -622,9 +642,36 @@ pub(crate) mod tests {
     fn export_has_a_password_slot_only() {
         let t = temp_dir("export");
         let path = t.join("e.rtd");
-        Store::export_with_cost(&path, sample(), "pw", TEST_COST).unwrap();
+        let written = Store::export_with_cost(&path, sample(), "pw", TEST_COST).unwrap();
+        assert_eq!(written, crypto::sha256(&fs::read(&path).unwrap()));
         let s = Store::open(&path, Some(&FakeKeyring::default()), Some("pw")).unwrap();
         assert!(s.has_password() && !s.has_keyring());
+    }
+
+    #[test]
+    fn export_replaces_a_file_through_a_new_one() {
+        // Review 2026-12-20 #80: export refused a file already there, so the launcher
+        // deleted the old export first, and lost it when the new one then failed. Now
+        // the new file is renamed over the old one, and nothing else is left beside it.
+        let t = temp_dir("export-over");
+        let path = t.join("e.rtd");
+        fs::write(&path, b"the earlier export").unwrap();
+        Store::export_with_cost(&path, sample(), "pw", TEST_COST).unwrap();
+        assert!(Store::open(&path, None, Some("pw")).is_ok());
+        assert_eq!(fs::read_dir(&t).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn open_bytes_opens_the_bytes_given() {
+        // Review 2026-12-20 #85: a caller checks the bytes it read, then opens those.
+        let t = temp_dir("open-bytes");
+        let path = t.join("e.rtd");
+        Store::export_with_cost(&path, sample(), "pw", TEST_COST).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        fs::write(&path, b"swapped").unwrap();
+        let s = Store::open_bytes(&path, &bytes, None, Some("pw")).unwrap();
+        assert!(s.dir.find("Servers/pc").is_ok());
+        assert!(Store::open(&path, None, Some("pw")).is_err());
     }
 
     #[test]
