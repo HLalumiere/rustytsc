@@ -1,6 +1,7 @@
 //! Bringing connections in and out: `.rdp` files and folders of them, other `.rtd`
 //! directories, and a connection written back as an `.rdp` file.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
@@ -322,10 +323,15 @@ pub fn merge(dir: &mut Directory, parent: NodeId, other: &Directory, on: OnConfl
     #[allow(clippy::too_many_arguments)]
     fn walk(dir: &mut Directory, at: NodeId, other: &Directory, kids: &ChildLists<'_>, from: NodeId, on: OnConflict, groups: GroupSettings, m: &mut Merged) -> Result<(), Error> {
         let count = |id: NodeId| connections_under(kids, other, id);
+        // What was here before this merge: only that is replaced or joined. A file can
+        // hold two entries whose names differ only in case ("db", "DB"): the second one
+        // gets a free name instead of replacing the first one's copy.
+        let before: HashSet<NodeId> = dir.children(at).iter().map(|n| n.id).collect();
         for &c in kids.get(&from).into_iter().flatten() {
-            let existing = same_name(dir, at, &c.name).map(|e| (e.id, e.kind));
+            let named: Vec<&crate::tree::Node> = dir.children(at).into_iter().filter(|n| n.name.eq_ignore_ascii_case(&c.name)).collect();
+            let existing = named.iter().find(|n| before.contains(&n.id)).or(named.first()).map(|e| (e.id, e.kind, before.contains(&e.id)));
             match existing {
-                Some((e, Kind::Group)) if c.kind == Kind::Group => {
+                Some((e, Kind::Group, true)) if c.kind == Kind::Group => {
                     if groups == GroupSettings::Theirs {
                         let g = dir.get_mut(e).expect("found");
                         g.settings = c.settings.clone();
@@ -335,11 +341,11 @@ pub fn merge(dir: &mut Directory, parent: NodeId, other: &Directory, on: OnConfl
                     }
                     walk(dir, e, other, kids, c.id, on, groups, m)?;
                 }
-                Some((e, kind)) => {
+                Some((e, kind, was_here)) => {
                     m.connections += count(c.id);
                     // Only a connection replaces a connection: a group would go with
                     // everything in it.
-                    let on = if kind == c.kind { on } else { OnConflict::KeepBoth };
+                    let on = if kind == c.kind && was_here { on } else { OnConflict::KeepBoth };
                     match on {
                         OnConflict::Replace => {
                             dir.remove(e)?;
@@ -569,6 +575,30 @@ mod tests {
         theirs.get_mut(tw).unwrap().notes = "lab".into();
         let d = group_differences(&mine, r1, &theirs);
         assert_eq!(d[0].changes, vec![("account".to_string(), None, Some("EX\\bob (password saved)".to_string())), ("notes".to_string(), None, Some("lab".to_string()))]);
+    }
+
+    /// Two entries of the file whose names differ only in case both come in under
+    /// Replace: the second one doesn't replace the first one's copy (review 2026-12-20
+    /// #34).
+    #[test]
+    fn replace_only_replaces_what_was_there_before() {
+        let mut mine = Directory::new();
+        let root = mine.root;
+        let work = mine.add(root, Kind::Group, "Work").unwrap();
+        mine.add(work, Kind::Connection, "db").unwrap();
+        let mut theirs = Directory::new();
+        let r = theirs.root;
+        let tw = theirs.add(r, Kind::Group, "Work").unwrap();
+        for (name, host) in [("db", "a"), ("DB", "b"), ("new", "c"), ("NEW", "d")] {
+            let id = theirs.add(tw, Kind::Connection, name).unwrap();
+            theirs.get_mut(id).unwrap().settings.insert("full address".into(), Value::Str(host.into()));
+        }
+        assert_eq!(conflicts(&mine, root, &theirs), ["Work/db", "Work/DB"]);
+        let m = merge(&mut mine, root, &theirs, OnConflict::Replace, GroupSettings::Mine).unwrap();
+        assert_eq!((m.connections, m.replaced, m.renamed), (4, 1, 2));
+        let hosts: Vec<(String, Value)> = mine.children(work).iter().map(|n| (n.name.clone(), n.settings["full address"].clone())).collect();
+        let want = [("db", "a"), ("DB (2)", "b"), ("new", "c"), ("NEW (2)", "d")];
+        assert_eq!(hosts, want.map(|(n, h)| (n.to_string(), Value::Str(h.into()))));
     }
 
     #[test]
