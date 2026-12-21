@@ -170,7 +170,8 @@ struct Ctx {
     shared: Arc<Shared>,
     rate: u32,
     channels: usize,
-    /// Only the processing thread uses these.
+    /// Only the processing thread locks these while the stream runs, so it never waits
+    /// for them (the feed's jitter buffer is its own: see [`Feed`]).
     feed: Mutex<Feed>,
     delay: Mutex<DelayFilter>,
 }
@@ -336,10 +337,14 @@ unsafe impl Send for Stream {}
 
 impl Stream {
     /// Open and connect a stream for `rate`/`channels`, fed from `shared` by `feed`.
-    /// Fails without libpipewire, or if the stream doesn't reach PipeWire within 2 s;
-    /// [`Opened::Unlinked`] if PipeWire took it but nothing plays it by then.
-    pub fn open(shared: Arc<Shared>, feed: Feed, rate: u32, channels: u16) -> Result<Opened, String> {
-        let api = api()?;
+    /// Fails without libpipewire, or if the stream doesn't reach PipeWire within 2 s,
+    /// giving back the feed; [`Opened::Unlinked`] if PipeWire took it but nothing plays it
+    /// by then.
+    pub fn open(shared: Arc<Shared>, feed: Feed, rate: u32, channels: u16) -> Result<Opened, (String, Box<Feed>)> {
+        let api = match api() {
+            Ok(api) => api,
+            Err(e) => return Err((e, Box::new(feed))),
+        };
         let ctx = Box::into_raw(Box::new(Ctx {
             api,
             stream: AtomicPtr::new(std::ptr::null_mut()),
@@ -354,8 +359,8 @@ impl Stream {
         unsafe {
             let thread_loop = (api.thread_loop_new)(c"rustytsc-audio".as_ptr(), std::ptr::null());
             if thread_loop.is_null() {
-                drop(Box::from_raw(ctx));
-                return Err("PipeWire: no thread loop".into());
+                let feed = Box::from_raw(ctx).feed.into_inner().unwrap_or_else(PoisonError::into_inner);
+                return Err(("PipeWire: no thread loop".into(), Box::new(feed)));
             }
             // A 10 ms cycle asked for; the graph may run a longer one (1024 frames on a VM).
             let props = CString::new(format!(
@@ -374,7 +379,7 @@ impl Stream {
             );
             if stream.is_null() {
                 (api.thread_loop_unlock)(thread_loop);
-                return Err("PipeWire: no stream".into());
+                return Err(("PipeWire: no stream".into(), Box::new(s.into_feed())));
             }
             s.stream = stream;
             (*ctx).stream.store(stream, Ordering::Release);
@@ -384,7 +389,7 @@ impl Stream {
             let started = rc >= 0 && (api.thread_loop_start)(thread_loop) >= 0;
             (api.thread_loop_unlock)(thread_loop);
             if !started {
-                return Err(format!("PipeWire: connect failed ({rc})"));
+                return Err((format!("PipeWire: connect failed ({rc})"), Box::new(s.into_feed())));
             }
             // Paused is only PipeWire having the stream; streaming is a sink playing it.
             let deadline = Instant::now() + Duration::from_secs(2);
@@ -395,9 +400,9 @@ impl Stream {
                     Wait::Unlinked => return Ok(Opened::Unlinked(s)),
                     Wait::Failed => {
                         let e = (*ctx).error.lock().unwrap_or_else(PoisonError::into_inner).take();
-                        return Err(format!("PipeWire: {}", e.unwrap_or_else(|| "stream error".into())));
+                        return Err((format!("PipeWire: {}", e.unwrap_or_else(|| "stream error".into())), Box::new(s.into_feed())));
                     }
-                    Wait::NoAnswer => return Err("PipeWire: no answer within 2 s".into()),
+                    Wait::NoAnswer => return Err(("PipeWire: no answer within 2 s".into(), Box::new(s.into_feed()))),
                 }
             }
         }
@@ -417,8 +422,18 @@ impl Stream {
     }
 }
 
-impl Drop for Stream {
-    fn drop(&mut self) {
+impl Stream {
+    /// Stop the stream and give back its feed (with what is queued and buffered), for
+    /// another output: nothing reads from it here any more.
+    pub fn into_feed(mut self) -> Feed {
+        self.shut().expect("a stream holds its feed until it is shut")
+    }
+
+    /// Destroy the stream and its loop, then free the context, returning its feed (once).
+    fn shut(&mut self) -> Option<Feed> {
+        if self.ctx.is_null() {
+            return None;
+        }
         unsafe {
             (self.api.thread_loop_lock)(self.thread_loop);
             if !self.stream.is_null() {
@@ -428,8 +443,15 @@ impl Drop for Stream {
             (self.api.thread_loop_unlock)(self.thread_loop);
             (self.api.thread_loop_stop)(self.thread_loop);
             (self.api.thread_loop_destroy)(self.thread_loop);
-            drop(Box::from_raw(self.ctx));
+            let ctx = Box::from_raw(std::mem::replace(&mut self.ctx, std::ptr::null_mut()));
+            Some(ctx.feed.into_inner().unwrap_or_else(PoisonError::into_inner))
         }
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        self.shut();
     }
 }
 

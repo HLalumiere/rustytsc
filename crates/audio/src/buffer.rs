@@ -166,6 +166,10 @@ impl Buffer {
             coarse: Vec::with_capacity(scratch),
         };
         b.target = b.ceiling();
+        // Pushes come on the thread that plays (the player queues its blocks for it), so
+        // the room is made here: the most held, the frames around the read position, and
+        // a block as long as the player's queue on top before it is cut.
+        b.q.reserve((2 * b.most_frames() + 3) * b.ch());
         b
     }
 
@@ -218,6 +222,11 @@ impl Buffer {
         3 * self.top() + self.frames_for_ms(200)
     }
 
+    /// The most [`Self::max_frames`] can be, whatever lining up asks.
+    pub fn most_frames(&self) -> usize {
+        3 * self.ceiling().max(self.frames_for_ms(MAX_ALIGN_MS)) + self.frames_for_ms(200)
+    }
+
     /// Frames waiting to be played.
     pub fn frames(&self) -> usize {
         let n = self.q.len() / self.ch();
@@ -253,7 +262,14 @@ impl Buffer {
 
     /// Add samples (interleaved; a trailing partial frame is ignored).
     pub fn push(&mut self, samples: &[i16]) {
-        let whole = samples.len() - samples.len() % self.ch();
+        self.push_parts(samples, &[]);
+    }
+
+    /// [`Self::push`] for a block that comes in two pieces (where it wraps around the end
+    /// of the player's queue): the same as pushing them joined.
+    pub(crate) fn push_parts(&mut self, a: &[i16], b: &[i16]) {
+        let len = a.len() + b.len();
+        let whole = len - len % self.ch();
         if let Some(ago) = self.dry.take() {
             // The server's Close makes this dry spell the sound's end, once.
             if self.ended.take().is_none() && ago < self.cfg.rate as usize {
@@ -266,7 +282,9 @@ impl Buffer {
             self.ended = (pushed <= self.frames_for_ms(END_TAIL_MS)).then_some(pushed);
         }
         self.idle = 0;
-        self.q.extend(&samples[..whole]);
+        let from_a = whole.min(a.len());
+        self.q.extend(&a[..from_a]);
+        self.q.extend(&b[..whole - from_a]);
         if self.frames() > self.max_frames() {
             // Back to the target, from the oldest end (the target can be past the cap
             // for a moment, while it follows a lower hold: then nothing goes).
@@ -293,6 +311,13 @@ impl Buffer {
         self.q.clear();
         self.state = State::Priming;
         self.pos = 1.0;
+    }
+
+    /// The feed fell so far behind that blocks were lost before reaching the buffer:
+    /// what it holds is older than they were, so it goes too (an overflow, counted).
+    pub(crate) fn overflowed(&mut self) {
+        self.clear();
+        self.counters.overflows += 1;
     }
 
     /// Fill `out` (interleaved, whole frames) with what to play next.
