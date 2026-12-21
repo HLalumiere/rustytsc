@@ -845,8 +845,11 @@ impl Launcher {
                     match resp {
                         "keep" => {
                             let r = l.directory.borrow_mut().as_mut().map(|s| s.save_anyway());
-                            if let Some(Err(e)) = r {
-                                l.show_error(&format!("Couldn't save the connections directory: {e}"), None, None);
+                            match r {
+                                // Saved, as below: only its older backups wait.
+                                Some(Err(e @ directory::Error::BackupsNotRekeyed(_))) => l.show_error(&format!("Couldn't finish saving the connections directory: {e}"), None, None),
+                                Some(Err(e)) => l.show_error(&format!("Couldn't save the connections directory: {e}"), None, None),
+                                _ => {}
                             }
                         }
                         "copy" => {

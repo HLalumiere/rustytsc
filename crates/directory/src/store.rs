@@ -73,7 +73,7 @@ pub struct Store {
     /// has moved every backup off them (see [`Store::rekey`]).
     rekeyed_from: Vec<Zeroizing<[u8; KEY_LEN]>>,
     /// Whether the next save checks that every backup is under this file's header: once
-    /// per opening (a crash may have stopped the last rekeying), after a rekey, and
+    /// per opening of a file (a crash may have stopped the last rekeying), after a rekey, and
     /// again after a save that couldn't rekey them all.
     backups_unchecked: bool,
     pub dir: Directory,
@@ -105,7 +105,8 @@ impl Store {
         if keyring.is_none() && password.is_none() {
             return Err(Error::Invalid("a directory needs the keyring or a password to open it".into()));
         }
-        let mut s = Store { path: path.into(), header: Header { id: crypto::random(), slots: Vec::new() }, key: crypto::new_key(), on_disk: None, header_on_disk: None, rekeyed_from: Vec::new(), backups_unchecked: true, dir };
+        // A new id: no backup there is this directory's, so none needs checking.
+        let mut s = Store { path: path.into(), header: Header { id: crypto::random(), slots: Vec::new() }, key: crypto::new_key(), on_disk: None, header_on_disk: None, rekeyed_from: Vec::new(), backups_unchecked: false, dir };
         if let Some(k) = keyring {
             s.add_keyring(k)?;
         }
@@ -313,14 +314,32 @@ impl Store {
     /// slots (from before a password change here, whether the save after it failed or
     /// the process ended first) is re-encrypted when a key held here opens it, else
     /// removed: the old password could still open it. Backups of another directory (an
-    /// id of their own) or that aren't directory files are left as they are.
+    /// id of their own) or that aren't directory files are left as they are. One that
+    /// can't be read is removed too: it can't be checked.
     fn rekey_backups(&self) -> Result<(), Error> {
+        #[cfg(test)]
+        if tests::REKEY_FAILS.with(|f| f.take()) {
+            return Err(Error::Io(backup(&self.path, 1), std::io::Error::other("a test's failure")));
+        }
         for n in 1..=BACKUPS {
             let b = backup(&self.path, n);
+            match fs::metadata(&b) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                // A folder, say: no password opens it. Not read either, which a FIFO
+                // would hang.
+                Ok(m) if !m.is_file() => continue,
+                _ => {}
+            }
             let bytes = match fs::read(&b) {
                 Ok(bytes) => bytes,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(Error::Io(b, e)),
+                // Another user's (after a `sudo rustytsc`), say. This runs on the first
+                // save of every opening, which must not fail for such a file every time;
+                // removing it needs only the folder, which is the user's.
+                Err(_) => {
+                    fs::remove_file(&b).map_err(|e| Error::Io(b.clone(), e))?;
+                    continue;
+                }
             };
             let Ok((header, at)) = format::parse_header(&bytes) else { continue };
             if header.id != self.header.id || header == self.header {
@@ -463,6 +482,11 @@ pub(crate) mod tests {
     use crate::tree::{Credentials, Kind, Value};
     use std::cell::RefCell;
     use std::collections::HashMap;
+
+    thread_local! {
+        /// Makes this thread's next rekeying of the backups fail, as a full disk would.
+        pub(super) static REKEY_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
 
     /// A keyring in memory.
     #[derive(Default)]
@@ -717,16 +741,41 @@ pub(crate) mod tests {
         }
         assert_eq!(old_password_opens_a_backup(&path, "old"), [1, 2, 3]);
         s.set_password_with_cost(Some("new"), TEST_COST, None).unwrap();
-        // A backup that can't be read: the save rotates it to .2 and stops there.
-        fs::remove_file(backup(&path, 1)).unwrap();
-        fs::create_dir(backup(&path, 1)).unwrap();
+        REKEY_FAILS.with(|f| f.set(true));
         assert!(matches!(s.save(), Err(Error::BackupsNotRekeyed(_))));
         Store::open(&path, None, Some("new")).unwrap();
         assert!(!old_password_opens_a_backup(&path, "old").is_empty());
-        fs::remove_dir(backup(&path, 2)).unwrap();
         s.save().unwrap();
         assert_eq!(old_password_opens_a_backup(&path, "old"), Vec::<usize>::new());
         assert!(Store::open(&backup(&path, 4), None, Some("new")).is_ok(), "re-encrypted, not removed");
+    }
+
+    /// An ordinary save, which checks the backups once per opening, isn't failed by one it
+    /// can't read (removed, as it can't be checked) or by a folder among them (left
+    /// alone); a new directory's first save checks none (review 2026-12-20 #33, #90).
+    #[test]
+    fn backups_that_cant_be_read_dont_fail_a_save() {
+        let t = temp_dir("rekey-unreadable");
+        let path = t.join("c.rtd");
+        let mut s = Store::create_with_cost(&path, sample(), None, Some("pw"), TEST_COST).unwrap();
+        for _ in 0..3 {
+            s.save().unwrap();
+        }
+        // .1 and .2 become .2 and .3 on the next save.
+        fs::set_permissions(backup(&path, 1), fs::Permissions::from_mode(0o000)).unwrap();
+        fs::remove_file(backup(&path, 2)).unwrap();
+        fs::create_dir(backup(&path, 2)).unwrap();
+        let mut s = Store::open(&path, None, Some("pw")).unwrap();
+        s.save().unwrap();
+        assert!(!backup(&path, 2).exists(), "the unreadable backup is removed");
+        assert!(backup(&path, 3).is_dir(), "the folder stays");
+        s.save().unwrap();
+        // A file the user can't read where a new directory's backups go.
+        let fresh = t.join("fresh.rtd");
+        fs::write(backup(&fresh, 1), b"").unwrap();
+        fs::set_permissions(backup(&fresh, 1), fs::Permissions::from_mode(0o000)).unwrap();
+        Store::create_with_cost(&fresh, sample(), None, Some("pw"), TEST_COST).unwrap().save().unwrap();
+        assert!(backup(&fresh, 1).exists());
     }
 
     /// A process that ended between saving the file and rekeying its backups leaves

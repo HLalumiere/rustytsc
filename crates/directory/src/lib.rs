@@ -69,7 +69,7 @@ pub enum Error {
     ChangedOnDisk,
     #[error("the directory's password was changed elsewhere since it was opened here, so this version wasn't saved; open the directory again")]
     KeysChangedOnDisk,
-    #[error("its older backups couldn't be moved to its new password, so the old one may still open them (the directory itself was saved, and the next save tries again): {0}")]
+    #[error("some of its older backups couldn't be checked or re-encrypted, so a password it had before may still open them (the directory itself was saved, and the next save tries again): {0}")]
     BackupsNotRekeyed(String),
     #[error("{0} already exists")]
     Exists(PathBuf),
