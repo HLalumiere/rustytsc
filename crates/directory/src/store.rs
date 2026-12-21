@@ -16,6 +16,10 @@ use crate::Error;
 /// Backups kept: `connections.rtd.1` (the newest) to `.5`.
 pub const BACKUPS: usize = 5;
 
+/// The largest directory file opened (tens of thousands of connections fit in a few
+/// MiB): an `.rtd` from someone else is otherwise read whole, whatever its size.
+pub const MAX_FILE: u64 = 64 << 20;
+
 /// Where the wrapping key of a keyring slot is kept (the desktop keyring, or a stand-in
 /// in tests).
 pub trait Secrets {
@@ -86,7 +90,7 @@ impl Store {
     /// by `password`. `NeedPassword` when a password would open it but none was given.
     pub fn open(path: &Path, keyring: Option<&dyn Secrets>, password: Option<&str>) -> Result<Store, Error> {
         let path = &real_path(path);
-        let bytes = fs::read(path).map_err(|e| Error::Io(path.into(), e))?;
+        let bytes = crate::read_capped(path, MAX_FILE, "a connections directory")?;
         let (header, body_at) = format::parse_header(&bytes)?;
         let mut keyring_error = None;
         let mut key = None;
@@ -804,6 +808,19 @@ pub(crate) mod tests {
         fs::write(&path, b"").unwrap();
         assert!(matches!(Store::open(&path, Some(&k), None), Err(Error::NotADirectory)));
         Store::open(&backup(&path, 1), Some(&k), None).unwrap();
+    }
+
+    /// A file too large to be a directory is refused before it is read (review
+    /// 2026-12-20 #36).
+    #[test]
+    fn a_huge_file_is_not_read() {
+        let t = temp_dir("huge");
+        let path = t.join("huge.rtd");
+        fs::File::create(&path).unwrap().set_len(MAX_FILE + 1).unwrap();
+        match Store::open(&path, None, Some("pw")) {
+            Err(Error::Invalid(m)) => assert!(m.contains("too large"), "{m}"),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

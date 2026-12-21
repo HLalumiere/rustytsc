@@ -72,9 +72,15 @@ fn free_name(dir: &Directory, parent: NodeId, stem: &str) -> String {
     (1..).map(|i| if i == 1 { stem.clone() } else { format!("{stem} ({i})") }).find(|n| !taken(n)).expect("some name is free")
 }
 
+/// The largest `.rdp` file imported. Real ones are a few KiB; a folder someone else
+/// shares could hold one of gigabytes, which would otherwise be read whole (and copied
+/// again while decoded) on the launcher's main thread.
+pub const MAX_RDP_FILE: u64 = 1 << 20;
+
 /// Import one `.rdp` file as a connection in `parent`, named after the file.
 pub fn import_rdp(dir: &mut Directory, parent: NodeId, path: &Path, filter: Filter) -> Result<NodeId, Error> {
-    let file = RdpFile::read(path).map_err(|e| Error::Invalid(format!("{}: {e}", path.display())))?;
+    let bytes = crate::read_capped(path, MAX_RDP_FILE, "an .rdp file")?;
+    let file = RdpFile::parse_bytes(&bytes).map_err(|e| Error::Invalid(format!("{}: {e}", path.display())))?;
     let (file, foreign) = match filter(path, &file) {
         Kept::Own(f) => (f, false),
         Kept::Foreign(f) => (f, true),
@@ -97,28 +103,46 @@ pub fn import_rdp(dir: &mut Directory, parent: NodeId, path: &Path, filter: Filt
 /// groups. Returns the group and how many connections came in. Files that can't be read
 /// are listed in the third value and skipped.
 pub fn import_folder(dir: &mut Directory, parent: NodeId, path: &Path, filter: Filter) -> Result<(NodeId, usize, Vec<String>), Error> {
+    // Read before anything is added: a folder that can't be read leaves no empty group.
+    let entries = list(path)?;
     let name = free_name(dir, parent, &path.file_name().unwrap_or_default().to_string_lossy());
     let group = dir.add(parent, Kind::Group, &name)?;
     let mut count = 0;
     let mut skipped = Vec::new();
-    walk(dir, group, path, filter, &mut count, &mut skipped, 0)?;
+    walk(dir, group, entries, filter, &mut count, &mut skipped, 0)?;
     Ok((group, count, skipped))
 }
 
-fn walk(dir: &mut Directory, group: NodeId, path: &Path, filter: Filter, count: &mut usize, skipped: &mut Vec<String>, depth: usize) -> Result<(), Error> {
-    if depth > 32 {
-        skipped.push(format!("{}: folders nested too deep", path.display()));
-        return Ok(());
-    }
+/// What a folder holds, sorted.
+fn list(path: &Path) -> Result<Vec<std::path::PathBuf>, Error> {
     let mut entries: Vec<_> = fs::read_dir(path).map_err(|e| Error::Io(path.into(), e))?.filter_map(Result::ok).map(|e| e.path()).collect();
     entries.sort();
+    Ok(entries)
+}
+
+/// Import `entries` (a folder's, as [`list`] gives them) into `group`, `depth` folders
+/// down. A subfolder that can't be read is skipped and listed, as a file that can't be
+/// read is: one of them doesn't fail the whole import, which would leave the part
+/// already added in the directory with nothing said about it.
+fn walk(dir: &mut Directory, group: NodeId, entries: Vec<std::path::PathBuf>, filter: Filter, count: &mut usize, skipped: &mut Vec<String>, depth: usize) -> Result<(), Error> {
     for p in entries {
         // Symbolic links are skipped: they could loop or leave the folder.
         let Ok(meta) = fs::symlink_metadata(&p) else { continue };
         if meta.is_dir() {
+            let inner = if depth + 1 > 32 { Ok(None) } else { list(&p).map(Some) };
+            let inner = match inner {
+                Ok(inner) => inner,
+                Err(e) => {
+                    skipped.push(e.to_string());
+                    continue;
+                }
+            };
             let name = free_name(dir, group, &p.file_name().unwrap_or_default().to_string_lossy());
             let sub = dir.add(group, Kind::Group, &name)?;
-            walk(dir, sub, &p, filter, count, skipped, depth + 1)?;
+            match inner {
+                Some(inner) => walk(dir, sub, inner, filter, count, skipped, depth + 1)?,
+                None => skipped.push(format!("{}: folders nested too deep", p.display())),
+            }
         } else if meta.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("rdp")) {
             match import_rdp(dir, group, &p, filter) {
                 Ok(_) => *count += 1,
@@ -890,6 +914,42 @@ mod tests {
         assert!(d.find("Servers/EU/b").is_ok());
         assert!(d.find("Servers/loop").is_err());
         d.validate().unwrap();
+    }
+
+    /// A subfolder that can't be read is skipped and listed; a top folder that can't be
+    /// read adds nothing (review 2026-12-20 #35). An `.rdp` file too large to be one is
+    /// skipped unread (#36).
+    #[test]
+    fn what_cant_be_read_is_skipped_and_listed() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = temp_dir("import-unreadable");
+        let top = t.join("Servers");
+        fs::create_dir_all(top.join("a-locked")).unwrap();
+        fs::create_dir_all(top.join("b-open")).unwrap();
+        fs::write(top.join("a-locked").join("x.rdp"), "full address:s:x\r\n").unwrap();
+        fs::write(top.join("b-open").join("y.rdp"), "full address:s:y\r\n").unwrap();
+        fs::write(top.join("z.rdp"), "full address:s:z\r\n").unwrap();
+        fs::File::create(top.join("huge.rdp")).unwrap().set_len(MAX_RDP_FILE + 1).unwrap();
+        fs::set_permissions(top.join("a-locked"), fs::Permissions::from_mode(0o000)).unwrap();
+        let locked = fs::read_dir(top.join("a-locked")).is_err();
+        let mut d = Directory::new();
+        let root = d.root;
+        let r = import_folder(&mut d, root, &top, &trusted);
+        fs::set_permissions(top.join("a-locked"), fs::Permissions::from_mode(0o755)).unwrap();
+        let (_, count, skipped) = r.unwrap();
+        assert!(d.find("Servers/b-open/y").is_ok() && d.find("Servers/z").is_ok());
+        assert!(d.find("Servers/huge").is_err());
+        assert!(skipped.iter().any(|s| s.contains("huge.rdp") && s.contains("too large")), "{skipped:?}");
+        if locked {
+            // (Root reads it anyway.)
+            assert_eq!(count, 2);
+            assert!(d.find("Servers/a-locked").is_err(), "no empty group for it");
+            assert!(skipped.iter().any(|s| s.contains("a-locked")), "{skipped:?}");
+        }
+        // A top folder that isn't there: an error, and the directory as it was.
+        let before = d.clone();
+        assert!(matches!(import_folder(&mut d, root, &t.join("gone"), &trusted), Err(Error::Io(..))));
+        assert_eq!(d, before);
     }
 
     #[test]
