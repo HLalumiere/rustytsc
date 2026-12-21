@@ -365,6 +365,26 @@ impl Store {
         Ok(crypto::sha256(&bytes))
     }
 
+    /// [`save_copy`](Self::save_copy) under a new data key that only the keyring opens,
+    /// with the key it holds now: for a copy saved because the password changed elsewhere
+    /// (`KeysChangedOnDisk`), which the password from before, perhaps one that leaked,
+    /// must not open. `Invalid` when the directory has no keyring slot.
+    pub fn save_copy_keyring_only(&self, path: &Path, keyring: &dyn Secrets) -> Result<[u8; 32], Error> {
+        if path.exists() {
+            return Err(Error::Exists(path.into()));
+        }
+        if !self.has_keyring() {
+            return Err(Error::Invalid("only a password opens this directory, not the keyring".into()));
+        }
+        let id = self.header.id;
+        let w = keyring.get(&id).map_err(Error::Keyring)?.ok_or_else(|| Error::Keyring("the keyring doesn't have this directory's key".into()))?;
+        let key = crypto::new_key();
+        let header = Header { id, slots: vec![Slot::wrap(&id, SlotKind::Keyring, &w, &key)] };
+        let bytes = format::encode(&header, &key, &self.dir.to_json());
+        write_atomic(path, &bytes)?;
+        Ok(crypto::sha256(&bytes))
+    }
+
     /// A file holding `dir`, opened by `password` only (for export), written through a
     /// new file renamed over `path`: a file already there is replaced only once the new
     /// one is complete, and stays as it was if the export fails. Returns the SHA-256 of
@@ -834,8 +854,15 @@ pub(crate) mod tests {
         assert!(matches!(app.save_anyway(), Err(Error::KeysChangedOnDisk)));
         assert!(matches!(Store::open(&path, None, Some("leaked")), Err(Error::WrongPassword)));
         Store::open(&path, None, Some("new")).unwrap();
-        // A copy of this version can still be saved.
-        app.save_copy(&t.join("copy.rtd")).unwrap();
+        // A copy of this version can still be saved, which the leaked password doesn't
+        // open: only the keyring does (review 2026-12-20 #5, fix review).
+        let copy = t.join("copy.rtd");
+        app.save_copy_keyring_only(&copy, &k).unwrap();
+        assert!(matches!(Store::open(&copy, None, Some("leaked")), Err(Error::Keyring(_))));
+        assert!(Store::open(&copy, Some(&k), None).unwrap().dir.find("edited").is_ok());
+        assert!(matches!(app.save_copy_keyring_only(&copy, &k), Err(Error::Exists(_))));
+        let alone = Store::create_with_cost(&t.join("alone.rtd"), sample(), None, Some("pw"), TEST_COST).unwrap();
+        assert!(matches!(alone.save_copy_keyring_only(&t.join("alone-copy.rtd"), &k), Err(Error::Invalid(_))));
         // The password changed here, an ordinary change elsewhere: Keep Mine saves.
         let mut app = Store::open(&path, Some(&k), None).unwrap();
         let mut other = Store::open(&path, Some(&k), None).unwrap();
