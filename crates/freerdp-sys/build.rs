@@ -68,11 +68,12 @@ fn vendored() -> Vec<PathBuf> {
         src.join("CMakeLists.txt").exists(),
         "vendor/FreeRDP is missing: run `git submodule update --init`"
     );
-    // Rebuild only when the pinned submodule commit changes, not on every source file.
-    let git_head = manifest.join("../../.git/modules/vendor/FreeRDP/HEAD");
-    if git_head.exists() {
-        println!("cargo:rerun-if-changed={}", git_head.display());
-    }
+    // Rebuild only when the checked-out FreeRDP commit changes, not on every source file.
+    // Without a git HEAD to watch (a source tree with no .git, or a gitdir this build can't
+    // reach), watch the sources instead: with no trigger on them at all, cargo would never
+    // notice a new FreeRDP.
+    let watch = git_dir(&src).map(|d| d.join("HEAD")).filter(|h| h.is_file()).unwrap_or_else(|| src.clone());
+    println!("cargo:rerun-if-changed={}", watch.display());
 
     let mut cfg = cmake::Config::new(&src);
     cfg.generator("Ninja").profile("RelWithDebInfo");
@@ -184,6 +185,26 @@ fn vendored() -> Vec<PathBuf> {
 
     let inc = dst.join("include");
     vec![inc.join("freerdp3"), inc.join("winpr3")]
+}
+
+/// The git directory of the checkout at `tree`, if it has one: `tree/.git` itself when it
+/// is a directory (a clone of its own), else the directory its `gitdir: <path>` file names
+/// (a submodule, in the main checkout or a worktree, or a linked worktree).
+#[cfg(feature = "vendored")]
+fn git_dir(tree: &std::path::Path) -> Option<PathBuf> {
+    let dot_git = tree.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git);
+    }
+    gitdir_from_file(&std::fs::read_to_string(&dot_git).ok()?, tree)
+}
+
+/// The path a `.git` file names (`gitdir: <path>`), relative to `tree`, the directory that
+/// holds the file, unless it is absolute. `None` if the text names no path.
+#[cfg(feature = "vendored")]
+fn gitdir_from_file(text: &str, tree: &std::path::Path) -> Option<PathBuf> {
+    let path = text.lines().find_map(|l| l.strip_prefix("gitdir:"))?.trim();
+    (!path.is_empty()).then(|| tree.join(path))
 }
 
 /// Neither feature enabled: fail the build with a clear message.
