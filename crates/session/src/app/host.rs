@@ -70,6 +70,9 @@ pub struct Hosted {
     /// waits to go (it goes once there is a session to take it).
     locks_sent: Option<u16>,
     focus_in: bool,
+    /// The app has reported Scroll Lock on: its keymap has a Scroll Lock LED, so its
+    /// Scroll Lock is right and our count follows it (see [`tab_locks`]).
+    scroll_led: bool,
 }
 
 /// A picture being read back for the app: into buffer `buffer` of pool `pool`, the
@@ -289,7 +292,7 @@ impl App {
                 Ok(if app.host_readable() { PostAction::Continue } else { PostAction::Remove })
             })
             .map_err(|e| format!("event loop: {e}"))?;
-        self.hosted = Some(Hosted { chan, size: None, scale: 1.0, pool: 0, bufs: Vec::new(), unsent: Vec::new(), at: (0, 0), held_mods: 0, held_keys: Vec::new(), scaling: Scaling::Resize, cursor: None, detached: own_window, returns: own_window && fullscreen, bye: false, reading: Default::default(), polling: false, perf: HostPerf::default(), undrawn_since: None, locks: None, locks_sent: None, focus_in: false });
+        self.hosted = Some(Hosted { chan, size: None, scale: 1.0, pool: 0, bufs: Vec::new(), unsent: Vec::new(), at: (0, 0), held_mods: 0, held_keys: Vec::new(), scaling: Scaling::Resize, cursor: None, detached: own_window, returns: own_window && fullscreen, bye: false, reading: Default::default(), polling: false, perf: HostPerf::default(), undrawn_since: None, locks: None, locks_sent: None, focus_in: false, scroll_led: false });
         if own_window {
             eprintln!("host: this connection shows in windows of its own");
             return Ok(());
@@ -578,21 +581,18 @@ impl App {
                 // Our shortcuts read the modifiers the app's keys left held (our own
                 // window's keyboard may have set others meanwhile).
                 self.host_apply_modifiers();
-                // The server's lock keys follow the app's, also on later reconnects.
+                // The server's lock keys follow the app's, also on later reconnects;
+                // Scroll Lock is our count, shared with our own window (tab_locks).
                 if let Some(h) = self.hosted.as_mut() {
-                    h.locks = Some(u16::from(locks.toggle_flags()));
+                    h.locks = Some(tab_locks(locks, &mut h.scroll_led, &mut self.scroll_lock));
                     h.focus_in = true;
                 }
-                // Our own window, if the session moves to one, starts from the same
-                // Scroll Lock (its keyboard reports only Num and Caps Lock).
-                self.scroll_lock = locks.scroll;
                 self.host_sync_locks();
             }
             ToSession::Locks(locks) => {
                 if let Some(h) = self.hosted.as_mut() {
-                    h.locks = Some(u16::from(locks.toggle_flags()));
+                    h.locks = Some(tab_locks(locks, &mut h.scroll_led, &mut self.scroll_lock));
                 }
-                self.scroll_lock = locks.scroll;
                 self.host_sync_locks();
             }
             ToSession::Key { code, pressed } => {
@@ -786,6 +786,19 @@ impl App {
         for ev in events {
             self.send(ev);
         }
+    }
+
+    /// A Scroll Lock press from the app's view went to the server, toggling its Scroll
+    /// Lock: count it as our own window does, unless the app's keymap reports Scroll
+    /// Lock (then its Locks message follows with the new state). The session loop is
+    /// told too, so it keeps the state when the server asks for it again.
+    pub(super) fn host_scroll_lock_pressed(&mut self) {
+        let Some(h) = self.hosted.as_mut().filter(|h| !h.detached && !h.scroll_led) else { return };
+        self.scroll_lock = !self.scroll_lock;
+        if let Some(locks) = h.locks.as_mut() {
+            *locks = *locks & !1 | u16::from(self.scroll_lock);
+        }
+        self.host_sync_locks();
     }
 
     /// How the desktop fits the app's view, when the app shows us or may again.
@@ -1222,6 +1235,20 @@ fn host_lock_events(focus_in: bool, locks: u16, sent: Option<u16>, pressed: &std
     events
 }
 
+/// The server's lock keys (RDP toggle flags) for the app's `locks`: Num and Caps Lock as
+/// the app has them, Scroll Lock as our count `scroll` has it. The app reads Scroll Lock
+/// from its keymap's LED, which many keymaps don't have (it then stays off whatever the
+/// key did), so the count is what holds, as in our own window. Once the app reports it
+/// on, its keymap has the LED (`led`): from then on the app's Scroll Lock is right, and
+/// the count takes it.
+fn tab_locks(locks: hostproto::Locks, led: &mut bool, scroll: &mut bool) -> u16 {
+    *led |= locks.scroll;
+    if *led {
+        *scroll = locks.scroll;
+    }
+    u16::from(hostproto::Locks { scroll: *scroll, ..locks }.toggle_flags())
+}
+
 /// Whether the app's key event is an auto-repeat (a press of a key already held),
 /// keeping `held` up to date.
 fn is_repeat(held: &mut Vec<u32>, code: u32, pressed: bool) -> bool {
@@ -1285,5 +1312,32 @@ mod debug_tests {
         assert_eq!(host_lock_events(false, 0x6, Some(num), &ctrl), [InputEvent::SyncLocks { toggle_states: 0x6 }, InputEvent::Key { scancode: 0x1d, down: true, repeat: false }]);
         // No change: nothing.
         assert!(host_lock_events(false, num, Some(num), &ctrl).is_empty());
+    }
+
+    /// Scroll Lock in a tab is our count while the app's keymap has no Scroll Lock LED
+    /// (its Scroll Lock always off): a focus-in or a Num Lock change keeps it on.
+    #[test]
+    fn the_tabs_scroll_lock_is_counted() {
+        use hostproto::Locks;
+        let (mut led, mut scroll) = (false, false);
+        assert_eq!(tab_locks(Locks { num: true, ..Default::default() }, &mut led, &mut scroll), 0x2);
+        // A press counted (host_scroll_lock_pressed), then the app's next focus-in and
+        // Num Lock change, both with its Scroll Lock off.
+        scroll = true;
+        assert_eq!(tab_locks(Locks { num: true, ..Default::default() }, &mut led, &mut scroll), 0x3);
+        assert_eq!(tab_locks(Locks::default(), &mut led, &mut scroll), 0x1);
+        assert!(scroll && !led, "the count holds, for our own window too");
+    }
+
+    /// Once the app reports Scroll Lock on, its keymap has the LED: its Scroll Lock is
+    /// taken from then on, off included, and the count follows it.
+    #[test]
+    fn the_apps_scroll_lock_holds_once_it_reports_one() {
+        use hostproto::Locks;
+        let (mut led, mut scroll) = (false, false);
+        assert_eq!(tab_locks(Locks { scroll: true, ..Default::default() }, &mut led, &mut scroll), 0x1);
+        assert!(led && scroll);
+        assert_eq!(tab_locks(Locks { caps: true, ..Default::default() }, &mut led, &mut scroll), 0x4);
+        assert!(!scroll, "our window starts from the app's Scroll Lock");
     }
 }
