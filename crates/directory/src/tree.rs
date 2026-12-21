@@ -208,7 +208,7 @@ mod password {
                 fn visit_str<E: de::Error>(self, v: &str) -> Result<FromHex, E> {
                     // The errors never quote the value: it is the password.
                     let bad = || E::custom("a password's hex isn't valid");
-                    if v.len() % 2 != 0 {
+                    if !v.len().is_multiple_of(2) {
                         return Err(bad());
                     }
                     let mut bytes = Zeroizing::new(Vec::with_capacity(v.len() / 2));
