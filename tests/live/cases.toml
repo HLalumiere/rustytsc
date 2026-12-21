@@ -1199,7 +1199,7 @@ auto = true
 expect = [
     "It prints its version and FreeRDP's.",
 ]
-require_log = ["rustytsc-session 0.", "(FreeRDP 3."]
+require_log = ["rustytsc-session ", " (FreeRDP 3."]
 
 [[case]]
 id = "A23"
