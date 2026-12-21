@@ -61,15 +61,32 @@ pub fn write_private(path: &Path, data: &[u8]) -> Result<(), String> {
     use std::os::unix::fs::DirBuilderExt;
     let dir = path.parent().ok_or("no folder")?;
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    replace(path, data, 0o600, false).map_err(|e| format!("{}: {e}", path.display()))
+    replace(path, data, 0o600, false, None).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Write a settings file the user may edit or keep elsewhere (`app.toml`, the
+/// appearance, the Mastodon server) as [`write_private`] does, but keep a symlink to it:
+/// a dotfile manager (stow) links these into `~/dotfiles`, and a new file renamed over
+/// the link would leave the dotfiles copy behind. The file the link points to is
+/// replaced, as a document is; a link to nothing yet is written through, which makes it.
+pub fn write_setting(path: &Path, data: &[u8]) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => match std::fs::canonicalize(path) {
+            Ok(target) => write_document(&target, data),
+            Err(_) => std::fs::write(path, data).map_err(|e| format!("{}: {e}", path.display())),
+        },
+        _ => write_private(path, data),
+    }
 }
 
 /// Write `data` over the user's document at `path` through a new file renamed over it,
 /// so a full disk or a crash leaves the old file whole. The new file takes the old one's
-/// permissions. Where a rename would change more than the bytes, the file is written in
-/// place as before: a symlink (the rename would replace the link, not its target), a
-/// file with other hard links (they would keep the old bytes), one the user doesn't own
-/// (the new one would be theirs), and a folder where no new file can be made.
+/// permissions and group. Where a rename would change more than the bytes, the file is
+/// written in place as before: a symlink (the rename would replace the link, not its
+/// target), a file with other hard links (they would keep the old bytes), one the user
+/// doesn't own (the new one would be theirs), one with an access control list (the new
+/// one wouldn't have it), one whose group the new file can't be given (the user isn't
+/// in that group), and a folder where no new file can be made.
 pub fn write_document(path: &Path, data: &[u8]) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
     let in_place = || std::fs::write(path, data).map_err(|e| format!("{}: {e}", path.display()));
@@ -77,23 +94,34 @@ pub fn write_document(path: &Path, data: &[u8]) -> Result<(), String> {
     // SAFETY: geteuid only reads the process's user id.
     let uid = unsafe { libc::geteuid() };
     if let Some(m) = &old {
-        if !m.is_file() || m.nlink() > 1 || m.uid() != uid {
+        if !m.is_file() || m.nlink() > 1 || m.uid() != uid || has_acl(path) {
             return in_place();
         }
     }
     let mode = old.as_ref().map(|m| m.mode() & 0o7777);
-    match replace(path, data, mode.unwrap_or(0o666), mode.is_some()) {
+    match replace(path, data, mode.unwrap_or(0o666), mode.is_some(), old.as_ref().map(|m| m.gid())) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => in_place(),
         Err(e) => Err(format!("{}: {e}", path.display())),
     }
 }
 
+/// Whether the file at `path` has an access control list beyond its mode bits. Other
+/// extended attributes (an SELinux label) are given to a new file by the system.
+fn has_acl(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(p) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return true };
+    // SAFETY: both strings are NUL-terminated; a null buffer of size 0 only asks the size.
+    let n = unsafe { libc::lgetxattr(p.as_ptr(), c"system.posix_acl_access".as_ptr(), std::ptr::null_mut(), 0) };
+    n >= 0
+}
+
 /// Write `data` to a new file beside `path`, created with `mode` (less the umask, unless
-/// `exact`), synced, and renamed over `path`.
-fn replace(path: &Path, data: &[u8], mode: u32, exact: bool) -> std::io::Result<()> {
+/// `exact`) and given the group `gid` when set, synced, and renamed over `path`. A group
+/// the user isn't in fails as PermissionDenied.
+fn replace(path: &Path, data: &[u8], mode: u32, exact: bool, gid: Option<u32>) -> std::io::Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     let dir = match path.parent() {
         Some(d) if !d.as_os_str().is_empty() => d,
         _ => Path::new("."),
@@ -103,6 +131,10 @@ fn replace(path: &Path, data: &[u8], mode: u32, exact: bool) -> std::io::Result<
     let f = std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp)?;
     let res = (|| {
         let mut f = f;
+        // Before the mode: a change of group clears the setgid bit.
+        if let Some(g) = gid.filter(|&g| f.metadata().is_ok_and(|m| m.gid() != g)) {
+            std::os::unix::fs::fchown(&f, None, Some(g))?;
+        }
         if exact {
             f.set_permissions(std::fs::Permissions::from_mode(mode))?;
         }
@@ -501,3 +533,54 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
+
+    #[test]
+    fn documents_keep_their_group() {
+        // Review 2026-12-20 #86 (fix review): the new file took the user's primary group.
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // SAFETY: getgroups fills at most the buffer's length; getegid only reads.
+        let mut groups = [0 as libc::gid_t; 64];
+        let n = unsafe { libc::getgroups(groups.len() as libc::c_int, groups.as_mut_ptr()) };
+        let primary = unsafe { libc::getegid() };
+        let Some(&other) = groups[..n.max(0) as usize].iter().find(|&&g| g != primary) else {
+            eprintln!("skipped: the user is in no group but their own");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("rustytsc-group-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("office.rdp");
+        std::fs::write(&f, b"one").unwrap();
+        std::os::unix::fs::chown(&f, None, Some(other)).unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o660)).unwrap();
+        let held = std::fs::File::open(&f).unwrap();
+        write_document(&f, b"two").unwrap();
+        let m = std::fs::metadata(&f).unwrap();
+        assert_eq!((m.gid(), m.mode() & 0o7777), (other, 0o660));
+        assert_ne!(held.metadata().unwrap().ino(), m.ino(), "still replaced through a new file");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn settings_keep_a_symlink() {
+        // Review 2026-12-20 #86 (fix review): app.toml linked into ~/dotfiles became a
+        // regular file, and the dotfiles copy stopped getting the changes.
+        let dir = std::env::temp_dir().join(format!("rustytsc-setting-test-{}", std::process::id()));
+        let dotfiles = dir.join("dotfiles");
+        std::fs::create_dir_all(&dotfiles).unwrap();
+        let target = dotfiles.join("app.toml");
+        std::fs::write(&target, b"one").unwrap();
+        let link = dir.join("config").join("app.toml");
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        write_setting(&link, b"two").unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read(&target).unwrap(), b"two");
+        // A link to nothing yet makes the file it names.
+        std::fs::remove_file(&target).unwrap();
+        write_setting(&link, b"three").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"three");
+        // A plain file is still replaced, private.
+        let plain = dir.join("config").join("appearance");
+        write_setting(&plain, b"dark\n").unwrap();
+        assert_eq!(std::fs::read(&plain).unwrap(), b"dark\n");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }

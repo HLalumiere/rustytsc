@@ -85,7 +85,7 @@ impl Prefs {
     /// the defaults.
     pub fn save(self) -> std::io::Result<()> {
         let d = crate::store::config_dir().ok_or_else(|| std::io::Error::other("no home folder"))?;
-        crate::store::write_private(&d.join("app.toml"), self.to_toml().as_bytes()).map_err(std::io::Error::other)
+        crate::store::write_setting(&d.join("app.toml"), self.to_toml().as_bytes()).map_err(std::io::Error::other)
     }
 }
 

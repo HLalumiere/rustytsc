@@ -36,7 +36,7 @@ impl Appearance {
 
     fn save(self) {
         let Some(d) = crate::store::config_dir() else { return };
-        let saved = crate::store::write_private(&d.join("appearance"), format!("{}\n", self.name()).as_bytes());
+        let saved = crate::store::write_setting(&d.join("appearance"), format!("{}\n", self.name()).as_bytes());
         if let Err(e) = saved {
             eprintln!("rustytsc: couldn't save the appearance: {e}");
         }
