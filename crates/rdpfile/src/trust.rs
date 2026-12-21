@@ -15,6 +15,11 @@
 use crate::sign::Signature;
 use crate::{Address, RdpFile};
 
+/// mstsc's old keys that turn a redirection off whatever its own key says, with that key:
+/// a nonzero value means the redirection is off.
+pub const NEVER_REDIRECT: [(&str, &str); 2] =
+    [("disableclipboardredirection", "redirectclipboard"), ("disableprinterredirection", "redirectprinters")];
+
 /// A local resource an `.rdp` file can hand to the server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Redirection {
@@ -95,9 +100,10 @@ impl Redirection {
     pub fn requested_by(self, file: &RdpFile) -> bool {
         let flag = |k: &str, default: bool| file.get_int(k).map_or(default, |v| v != 0);
         let list = |k: &str| file.get_str(k).is_some_and(|v| v.split(';').any(|x| !x.trim().is_empty()));
+        let never = |k: &str| flag(k, false);
         match self {
-            Self::Clipboard => flag("redirectclipboard", true),
-            Self::Printers => flag("redirectprinters", true),
+            Self::Clipboard => flag("redirectclipboard", true) && !never("disableclipboardredirection"),
+            Self::Printers => flag("redirectprinters", true) && !never("disableprinterredirection"),
             Self::Drives => list("drivestoredirect") || flag("redirectdrives", false),
             Self::SmartCards => flag("redirectsmartcards", true),
             Self::WebAuthn => flag("redirectwebauthn", true),
@@ -307,6 +313,18 @@ drivestoredirect:s:*\nredirectwebauthn:i:1\nusbdevicestoredirect:s:*\nalternate 
         let same = assess(&RdpFile::parse_str("full address:s:Host.example\nalternate full address:s:host.example:3389\n"));
         assert_eq!(same.full_address, None);
         assert!(same.to_string().starts_with("Remote computer: host.example\n"));
+    }
+
+    /// Review 2026-12-20 #4: the old "never redirect" keys turn the redirection off.
+    #[test]
+    fn the_old_never_redirect_keys_win() {
+        let f = RdpFile::parse_str("full address:s:h\ndisableclipboardredirection:i:1\ndisableprinterredirection:i:1\nredirectprinters:i:1\n");
+        let a = assess(&f);
+        assert!(!a.redirections.contains(&Redirection::Clipboard) && !a.redirections.contains(&Redirection::Printers));
+        let c = f.config();
+        assert!(!c.redirection.clipboard && !c.redirection.printers);
+        let f = RdpFile::parse_str("full address:s:h\ndisableclipboardredirection:i:0\n");
+        assert!(assess(&f).redirections.contains(&Redirection::Clipboard) && f.config().redirection.clipboard);
     }
 
     #[test]

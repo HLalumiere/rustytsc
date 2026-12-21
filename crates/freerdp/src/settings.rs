@@ -279,6 +279,13 @@ impl SettingsRef {
         for key in ["camerastoredirect", "usbdevicestoredirect", "full address", "alternate full address", "server port"] {
             file.remove(key);
         }
+        // mstsc's old "never redirect" keys win over the switches; FreeRDP parses them but
+        // never applies them.
+        for (old, key) in rdpfile::trust::NEVER_REDIRECT {
+            if file.get_int(old).is_some_and(|v| v != 0) {
+                file.set_int(key, 0);
+            }
+        }
         let file = &file;
         let text = file.canonical_text();
         // FreeRDP refuses an empty file (as when `--set` named only keys it never sees).
@@ -815,6 +822,23 @@ gatewayhostname:s:gw.example\ngatewayusagemethod:i:1\ngatewayhostname:i:0\nuse m
             let want = Some((host.to_string(), port));
             assert_eq!(applied(text), (want.clone(), want), "{text}");
         }
+    }
+
+    /// Review 2026-12-20 #4: FreeRDP parses mstsc's old "never redirect" keys but never
+    /// applies them, so they reach it as the switches they override.
+    #[test]
+    fn the_old_never_redirect_keys_turn_sharing_off() {
+        let with = |text: &str| {
+            let mut s = Settings::new().unwrap();
+            s.apply_client_defaults().unwrap();
+            let text = format!("full address:s:h\nredirectclipboard:i:1\nredirectprinters:i:1\n{text}");
+            s.apply_rdp_file(&rdpfile::RdpFile::parse_str(&text), FileTrust::Trusted).unwrap();
+            (s.get_bool(B::FreeRDP_RedirectClipboard), s.get_bool(B::FreeRDP_RedirectPrinters))
+        };
+        assert_eq!(with(""), (true, true));
+        assert_eq!(with("disableclipboardredirection:i:1\n"), (false, true));
+        assert_eq!(with("disableprinterredirection:i:1\n"), (true, false));
+        assert_eq!(with("disableclipboardredirection:i:0\ndisableprinterredirection:i:0\n"), (true, true));
     }
 
     #[test]
