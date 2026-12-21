@@ -20,6 +20,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Asked of the server per request. Windows answers large ranges in one response.
 pub(crate) const CHUNK: u32 = 1 << 20;
+/// Range requests kept in flight for one file, so the copy isn't bounded by one chunk
+/// per round trip (FreeRDP's own FUSE reads leave several outstanding too).
+pub(crate) const IN_FLIGHT: usize = 4;
 
 /// One entry of the server's file list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,14 +85,17 @@ pub(crate) fn free_space(path: &Path) -> Option<u64> {
     Some((s.f_bavail as u64).saturating_mul(s.f_frsize as u64))
 }
 
-/// Copy `entries` into `dest` (made if needed), asking the server through `fetch`
-/// (entry index, what): `None` from it fails the copy. Returns the paths of the
-/// top-level entries, the ones a paste names. `progress` hears the bytes copied so far.
-/// `free` tells the space left on `dest`'s disk: the copy fails before what it still has
-/// to write (as far as sizes are known) would leave less than [`RESERVE`], checked again
-/// for each chunk.
-pub(crate) fn copy(entries: &[Entry], dest: &Path, mut fetch: impl FnMut(u32, Ask) -> Option<Vec<u8>>, mut free: impl FnMut() -> Option<u64>,
-    mut progress: impl FnMut(u64)) -> std::io::Result<Vec<PathBuf>> {
+/// Copy `entries` into `dest` (made if needed), asking the server through `send` (entry
+/// index, what), whose request `wait` waits for the answer to: `None` from either fails
+/// the copy. Up to [`IN_FLIGHT`] ranges of a file are asked before the first answer is
+/// waited for; a server that answers less than a range asked for is then asked for
+/// ranges of the size it gave (the answers to the ranges already asked are dropped).
+/// Returns the paths of the top-level entries, the ones a paste names. `progress` hears
+/// the bytes copied so far. `free` tells the space left on `dest`'s disk: the copy fails
+/// before what it still has to write (as far as sizes are known) would leave less than
+/// [`RESERVE`], checked again before each range is asked.
+pub(crate) fn copy<R>(entries: &[Entry], dest: &Path, mut send: impl FnMut(u32, Ask) -> Option<R>, mut wait: impl FnMut(R) -> Option<Vec<u8>>,
+    mut free: impl FnMut() -> Option<u64>, mut progress: impl FnMut(u64)) -> std::io::Result<Vec<PathBuf>> {
     let failed = |what: String| std::io::Error::other(what);
     let mb = |b: u64| (b as f64 / 1e6).ceil();
     let mut room = |need: u64| match free() {
@@ -104,6 +110,9 @@ pub(crate) fn copy(entries: &[Entry], dest: &Path, mut fetch: impl FnMut(u32, As
     private_dir(dest)?;
     let mut top = Vec::new();
     let mut copied = 0u64;
+    // The range asked for, until the server answers less.
+    let mut chunk = u64::from(CHUNK);
+    let mut flight = std::collections::VecDeque::with_capacity(IN_FLIGHT);
     for (index, e) in entries.iter().enumerate() {
         ahead = ahead.saturating_sub(e.size.unwrap_or(0));
         let path = e.parts.iter().fold(dest.to_path_buf(), |p, c| p.join(c));
@@ -121,16 +130,23 @@ pub(crate) fn copy(entries: &[Entry], dest: &Path, mut fetch: impl FnMut(u32, As
         let size = match e.size {
             Some(s) => s,
             None => {
-                let b = fetch(index, Ask::Size).ok_or_else(|| failed(format!("no size for {}", path.display())))?;
+                let b = send(index, Ask::Size).and_then(&mut wait).ok_or_else(|| failed(format!("no size for {}", path.display())))?;
                 u64::from_le_bytes(b.get(..8).and_then(|b| b.try_into().ok()).ok_or_else(|| failed("a size of the wrong length".into()))?)
             }
         };
         let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path)?;
-        let mut at = 0u64;
+        let stopped = |at: u64| failed(format!("{} stopped at {at} of {size} bytes", path.display()));
+        // Written up to `at`; asked up to `next`, in the ranges in `flight`, in order.
+        let (mut at, mut next) = (0u64, 0u64);
         while at < size {
-            room((size - at).saturating_add(ahead))?;
-            let len = (size - at).min(u64::from(CHUNK)) as u32;
-            let data = fetch(index, Ask::Range { at, len }).ok_or_else(|| failed(format!("{} stopped at {at} of {size} bytes", path.display())))?;
+            while flight.len() < IN_FLIGHT && next < size {
+                room((size - at).saturating_add(ahead))?;
+                let len = (size - next).min(chunk) as u32;
+                flight.push_back((len, send(index, Ask::Range { at: next, len }).ok_or_else(|| stopped(at))?));
+                next += u64::from(len);
+            }
+            let Some((len, asked)) = flight.pop_front() else { break };
+            let data = wait(asked).ok_or_else(|| stopped(at))?;
             if data.is_empty() || data.len() > len as usize {
                 return Err(failed(format!("{}: the server sent {} bytes for {len}", path.display(), data.len())));
             }
@@ -138,6 +154,14 @@ pub(crate) fn copy(entries: &[Entry], dest: &Path, mut fetch: impl FnMut(u32, As
             at += data.len() as u64;
             copied += data.len() as u64;
             progress(copied);
+            if data.len() < len as usize {
+                // Less than asked: what is in flight was asked from the wrong places.
+                chunk = data.len() as u64;
+                for (_, asked) in flight.drain(..) {
+                    let _ = wait(asked);
+                }
+                next = at;
+            }
         }
         if let Some(t) = e.modified {
             let _ = file.set_modified(t);
@@ -325,7 +349,7 @@ mod tests {
         let files = vec![Vec::new(), big.clone(), b"hello".to_vec(), Vec::new()];
         let mut last = 0;
         // The server answers at most 300 000 bytes at a time: the rest is asked again.
-        let top = copy(&entries, &dest, server(files, 300_000), || None, |n| last = n).unwrap();
+        let top = copy(&entries, &dest, server(files, 300_000), Some, || None, |n| last = n).unwrap();
         assert_eq!(top, [dest.join("dir"), dest.join("note.txt"), dest.join("empty")]);
         assert_eq!(std::fs::read(dest.join("dir/big.bin")).unwrap(), big);
         assert_eq!(std::fs::read(dest.join("note.txt")).unwrap(), b"hello");
@@ -339,13 +363,42 @@ mod tests {
         std::fs::remove_dir_all(&dest).unwrap();
     }
 
+    /// Review 2026-12-20 #67: ranges are asked [`IN_FLIGHT`] at a time, written in order,
+    /// and a server that answers less than asked is then asked for what it gives.
+    #[test]
+    fn ranges_are_asked_ahead_and_written_in_order() {
+        use std::cell::Cell;
+        let dest = temp("ahead");
+        for (size, most, requests) in [(5 * CHUNK as usize + 3, usize::MAX, 6), (3 * CHUNK as usize, CHUNK as usize / 4, 3 + 11)] {
+            let data: Vec<u8> = (0..size).map(|i| (i * 13 % 251) as u8).collect();
+            let entries = vec![Entry { parts: vec!["f".into()], dir: false, size: Some(size as u64), modified: None }];
+            // Requests are answered only when waited for: (at, len) of each sent.
+            let (outstanding, most_out, sent) = (Cell::new(0usize), Cell::new(0usize), Cell::new(0usize));
+            let send = |_, ask| {
+                let Ask::Range { at, len } = ask else { return None };
+                outstanding.set(outstanding.get() + 1);
+                most_out.set(most_out.get().max(outstanding.get()));
+                sent.set(sent.get() + 1);
+                Some((at, len))
+            };
+            let wait = |(at, len): (u64, u32)| {
+                outstanding.set(outstanding.get() - 1);
+                Some(data[at as usize..][..(len as usize).min(most)].to_vec())
+            };
+            copy(&entries, &dest, send, wait, || None, |_| {}).unwrap();
+            assert_eq!(std::fs::read(dest.join("f")).unwrap(), data);
+            assert_eq!((most_out.get(), sent.get(), outstanding.get()), (IN_FLIGHT, requests, 0), "{size} {most}");
+        }
+        std::fs::remove_dir_all(&dest).unwrap();
+    }
+
     #[test]
     fn a_server_that_stops_fails_the_copy() {
         let dest = temp("stops");
         let entries = vec![Entry { parts: vec!["f".into()], dir: false, size: Some(10), modified: None }];
-        assert!(copy(&entries, &dest, server(vec![b"short".to_vec()], 100), || None, |_| {}).is_err());
-        assert!(copy(&entries, &dest, |_, _| None, || None, |_| {}).is_err());
-        assert!(copy(&entries, &dest, |_, _| Some(vec![0; 11]), || None, |_| {}).is_err());
+        assert!(copy(&entries, &dest, server(vec![b"short".to_vec()], 100), Some, || None, |_| {}).is_err());
+        assert!(copy(&entries, &dest, |_, _| None, Some, || None, |_| {}).is_err());
+        assert!(copy(&entries, &dest, |_, _| Some(vec![0; 11]), Some, || None, |_| {}).is_err());
         std::fs::remove_dir_all(&dest).unwrap();
     }
 
@@ -362,23 +415,23 @@ mod tests {
             asked += 1;
             server(files.clone(), 100)(i, a)
         };
-        assert!(copy(&entries, &dest, &mut counted, || Some(RESERVE + 9), |_| {}).is_err());
+        assert!(copy(&entries, &dest, &mut counted, Some, || Some(RESERVE + 9), |_| {}).is_err());
         assert_eq!(asked, 0);
         assert!(!dest.exists());
         // They fit, but the file whose size comes in a reply doesn't.
-        assert!(copy(&entries, &dest, server(files.clone(), 100), || Some(RESERVE + 20), |_| {}).is_err());
+        assert!(copy(&entries, &dest, server(files.clone(), 100), Some, || Some(RESERVE + 20), |_| {}).is_err());
         assert_eq!(std::fs::read(dest.join("f10")).unwrap().len(), 10);
         assert_eq!(std::fs::read(dest.join("u")).unwrap(), b"");
         // All fit.
-        assert!(copy(&entries, &dest, server(files, 100), || Some(RESERVE + 30), |_| {}).is_ok());
+        assert!(copy(&entries, &dest, server(files, 100), Some, || Some(RESERVE + 30), |_| {}).is_ok());
         assert_eq!(std::fs::read(dest.join("u")).unwrap().len(), 30);
         // The disk fills up from elsewhere midway (checked before the copy, then per chunk).
         let mut left = [RESERVE + 30, RESERVE + 30, RESERVE].into_iter();
         let two = [sized(10), sized(20)];
-        assert!(copy(&two, &dest, server(vec![vec![1; 10], vec![2; 20]], 100), || left.next(), |_| {}).is_err());
+        assert!(copy(&two, &dest, server(vec![vec![1; 10], vec![2; 20]], 100), Some, || left.next(), |_| {}).is_err());
         assert_eq!(std::fs::read(dest.join("f20")).unwrap(), b"");
         // Free space that can't be told doesn't stop it.
-        assert!(copy(&two, &dest, server(vec![vec![1; 10], vec![2; 20]], 100), || None, |_| {}).is_ok());
+        assert!(copy(&two, &dest, server(vec![vec![1; 10], vec![2; 20]], 100), Some, || None, |_| {}).is_ok());
         std::fs::remove_dir_all(&dest).unwrap();
         assert!(free_space(Path::new("/")).is_some());
     }

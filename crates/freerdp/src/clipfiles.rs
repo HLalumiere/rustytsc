@@ -317,9 +317,9 @@ impl ClipFiles {
         progress(Copying::Started { files, bytes: known, first });
         let started = Instant::now();
         let current = || self.0.lists.load(Ordering::Acquire) == list_now;
-        let fetch = |i, ask| if current() { self.ask(i, ask, list_now) } else { None };
+        let send = |i, ask| if current() { self.ask(i, ask, list_now) } else { None };
         let free = || clipcopy::free_space(&dest.path);
-        match clipcopy::copy(&entries, &dest.path, fetch, free, |done| progress(Copying::Progress { done })) {
+        match clipcopy::copy(&entries, &dest.path, send, Asked::answer, free, |done| progress(Copying::Progress { done })) {
             Ok(top) => {
                 eprintln!("clipboard: copied in {:.1} s", started.elapsed().as_secs_f64());
                 *last = Some(dest);
@@ -340,15 +340,15 @@ impl ClipFiles {
     }
 
     /// Ask the server for part of entry `index` of its file list (the format list
-    /// `list_now` counted), and wait for it. None at once if the list moved on or the
-    /// channel went: registered first, then checked, so a `detach` in between either is
-    /// seen here or drops the request with the rest.
-    fn ask(&self, index: u32, ask: Ask, list_now: u64) -> Option<Vec<u8>> {
+    /// `list_now` counted); [`Asked::answer`] waits for it. None at once if the list moved
+    /// on or the channel went: registered first, then checked, so a `detach` in between
+    /// either is seen here or drops the request with the rest.
+    fn ask(&self, index: u32, ask: Ask, list_now: u64) -> Option<Asked> {
         let id = NEXT_STREAM.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = sync_channel(1);
         pending(|p| p.insert(id, tx));
+        let asked = Asked { id, rx };
         if self.0.lists.load(Ordering::Acquire) != list_now {
-            pending(|p| p.remove(&id));
             return None;
         }
         let (flags, at, len) = match ask {
@@ -368,9 +368,7 @@ impl ClipFiles {
                 (*i.cliprdr).ClientFileContentsRequest.is_some_and(|f| f(i.cliprdr, &r) == sys::CHANNEL_RC_OK)
             })
         };
-        let answer = if sent { rx.recv_timeout(ANSWER_WAIT).ok().flatten() } else { None };
-        pending(|p| p.remove(&id));
-        answer
+        sent.then_some(asked)
     }
 
     /// A local `text/uri-list` as the packed file list the server asks for; the helper
@@ -428,6 +426,28 @@ fn packed_list(uri_list: &[u8], flags: u32) -> Option<Vec<u8>> {
         })();
         sys::ClipboardDestroy(clip);
         out
+    }
+}
+
+/// One of our FileContents requests, sent: its answer comes on `rx`. Dropped unanswered
+/// (a copy that failed or stopped with requests in flight), it is forgotten, and a late
+/// answer goes to the helper, which ignores a stream id it didn't ask for.
+struct Asked {
+    id: u32,
+    rx: std::sync::mpsc::Receiver<Option<Vec<u8>>>,
+}
+
+impl Asked {
+    /// Wait for the answer (`None`: the server said no, didn't answer in time, or the
+    /// list moved on or the channel went, which drops every request).
+    fn answer(self) -> Option<Vec<u8>> {
+        self.rx.recv_timeout(ANSWER_WAIT).ok().flatten()
+    }
+}
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        pending(|p| p.remove(&self.id));
     }
 }
 
