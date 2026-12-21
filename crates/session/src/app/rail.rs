@@ -221,6 +221,26 @@ fn held_local(size: (u32, u32), extent: (u32, u32), scale: f64) -> (u32, u32) {
     to_local(cap_size(size, extent), scale)
 }
 
+/// The min and max size (remote pixels) a resize from edge `kind` (`RAIL_WMSZ_*`) holds
+/// a remote window at `offset`, of `size`, to: within the server's `min_max` and the
+/// screen `area` it may grow into. Remotely every resize moves the right and bottom
+/// edges (the window sits at its place), so it may grow to the area's right and bottom,
+/// whichever edge is dragged here; Windows draws nothing off-screen, so that part would
+/// show white. The dimension not dragged is held at the size, capped about the remote
+/// desktop's `extent` as the window's buffer and geometry are ([`cap_size`]).
+fn resize_limits(kind: u16, offset: (i32, i32), size: (u32, u32), area: Edges, extent: (u32, u32), min_max: Option<((u32, u32), (u32, u32))>) -> ((u32, u32), (u32, u32)) {
+    let size = cap_size(size, extent);
+    let (min, max) = min_max.unwrap_or(((1, 1), (u32::MAX, u32::MAX)));
+    let room = |v: i32| v.max(1) as u32;
+    let horizontal = !matches!(kind, 3 | 6);
+    let vertical = !matches!(kind, 1 | 2);
+    let max_w = if horizontal { room(area.2 - offset.0) } else { size.0 };
+    let max_h = if vertical { room(area.3 - offset.1) } else { size.1 };
+    let max_size = (max_w.min(max.0).max(1), max_h.min(max.1).max(1));
+    let min_size = (min.0.clamp(1, max_size.0), min.1.clamp(1, max_size.1));
+    (min_size, max_size)
+}
+
 /// A size in remote pixels as local logical pixels, at `scale` remote pixels each.
 fn to_local(size: (u32, u32), scale: f64) -> (u32, u32) {
     let f = |v: u32| ((f64::from(v) / scale).round() as u32).max(1);
@@ -1027,24 +1047,14 @@ impl App {
         let on = self.rail_monitor(id);
         let Some((_, area)) = self.rail.as_ref().and_then(|rail| rail.windows.get(&id).map(|r| rail.place(desk, on, r.offset, r.size))) else { return false };
         let scale = self.rail.as_ref().map_or(1.0, Rail::scale);
+        let extent = self.rail.as_ref().map_or(desk, |rail| rail.extent(desk));
         let seat = self.seat_state.seats().next();
         let serial = self.last_serial;
         let Some(r) = self.rail.as_mut().and_then(|rail| rail.windows.get_mut(&id)) else { return false };
-        let (offset, size) = (r.offset, r.size);
-        let (min, max) = r.min_max.unwrap_or(((1, 1), (u32::MAX, u32::MAX)));
+        let (min_size, max_size) = resize_limits(kind, r.offset, r.size, area, extent, r.min_max);
         let Some(l @ Local { role: Role::Toplevel(_), .. }) = r.local.as_mut() else { return false };
         let Role::Toplevel(w) = &l.role else { return false };
         let Some(seat) = seat else { return false };
-        // Remotely every resize moves the right and bottom edges (the window sits at its
-        // place), so it may grow to the screen area's right and bottom, whichever edge
-        // is dragged here. Windows draws nothing off-screen: that part would show white.
-        let room = |v: i32| v.max(1) as u32;
-        let horizontal = !matches!(kind, 3 | 6);
-        let vertical = !matches!(kind, 1 | 2);
-        let max_w = if horizontal { room(area.2 - offset.0) } else { size.0 };
-        let max_h = if vertical { room(area.3 - offset.1) } else { size.1 };
-        let max_size = (max_w.min(max.0).max(1), max_h.min(max.1).max(1));
-        let min_size = (min.0.clamp(1, max_size.0), min.1.clamp(1, max_size.1));
         w.set_min_size(Some(to_local(min_size, scale)));
         w.set_max_size(Some(to_local(max_size, scale)));
         w.commit();
@@ -2244,6 +2254,23 @@ mod tests {
         // Never past the monitor; nowhere when no monitor holds the window.
         assert_eq!(work_area_for(&one, (0, 0), (1920, 1200), (2000, 1300)), Some((one[0], (0, 0, 1920, 1200))));
         assert_eq!(work_area_for(&one, (3000, 0), (100, 100), (1853, 1168)), None);
+    }
+
+    /// A resize holds the dimension not dragged at the window's size, capped as its
+    /// buffer is, whatever the server names; the dragged one grows to the screen area.
+    #[test]
+    fn resize_limits_stay_about_the_desktop() {
+        let area = (0, 0, 1920, 1080);
+        let huge = Some(((16384, 100), (16384, 10000)));
+        // The bottom edge: the width is held, at the capped size.
+        let wide = 1920 + PAST_DESKTOP;
+        assert_eq!(resize_limits(6, (0, 0), (16384, 600), area, (1920, 1080), huge), ((wide, 100), (wide, 1080)));
+        // The right edge: the height is held, at the capped size.
+        let tall = Some(((100, 16384), (10000, 16384)));
+        let high = 1080 + PAST_DESKTOP;
+        assert_eq!(resize_limits(2, (0, 0), (800, 16384), area, (1920, 1080), tall), ((100, high), (1920, high)));
+        // A window within the desktop is held at its own size.
+        assert_eq!(resize_limits(6, (100, 100), (800, 600), area, (1920, 1080), None), ((1, 1), (800, 980)));
     }
 
     #[test]
