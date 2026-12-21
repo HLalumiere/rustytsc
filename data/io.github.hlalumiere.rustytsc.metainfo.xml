@@ -46,6 +46,11 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.86.20" date="2026-12-21" type="development">
+      <description>
+        <p>The smoke tests follow 0.86.19's changes; the app itself is unchanged.</p>
+      </description>
+    </release>
     <release version="0.86.19" date="2026-12-21" type="development">
       <description>
         <p>Fixes from a full code review, security first: a connections directory from someone else can no longer get past the import's restrictions, and consent, signed files, the clipboard, video decoding, lock keys in tabs and RemoteApp windows are fixed. New: "Trust These Settings…" in the dialog's menu. Printers are shared and the RD Gateway's credentials are used for the computer when a file doesn't say, as mstsc does.</p>
