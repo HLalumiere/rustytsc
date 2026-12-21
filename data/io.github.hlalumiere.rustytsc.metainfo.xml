@@ -46,6 +46,11 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.86.17" date="2026-12-21" type="development">
+      <description>
+        <p>With sound debugging on, saving the recorded sound no longer interrupts playback for a moment.</p>
+      </description>
+    </release>
     <release version="0.86.16" date="2026-12-21" type="development">
       <description>
         <p>With several monitors in full screen, the windows on the other monitors keep their size when the scale is set, so the pointer and the picture line up there again.</p>
