@@ -46,16 +46,22 @@ pub(crate) enum Ask {
 }
 
 /// An entry from a file descriptor's fields. `None` for a name that isn't a safe
-/// relative path (empty, `.` or `..` parts, `/` or NUL in a part, a drive or root), or
-/// holds what Windows never allows in a file name (control characters, `<>"|?*`): those
-/// would only reach the log and the notices as escapes or markup.
+/// relative path: empty, `.` or `..` parts, `/` in a part, a drive or a root, or control
+/// characters (below U+0020: NUL, line breaks, escapes), which would end a name early or
+/// break a `text/uri-list` line. Whatever else Linux allows in a file name is kept,
+/// `:<>"|?*` too (a server that isn't Windows sends them): local paths take them as they
+/// are, both uri-lists percent-encode what needs it, and where a name is shown (the log,
+/// a notice) it is escaped there.
 pub(crate) fn entry(name: &[u16], flags: u32, attributes: u32, size: (u32, u32), written: (u32, u32)) -> Option<Entry> {
     use crate::sys::FD_FLAGS::{FD_ATTRIBUTES, FD_FILESIZE, FD_WRITESTIME};
     let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
     let name = String::from_utf16(&name[..end]).ok()?;
     let parts: Vec<String> = name.split('\\').map(str::to_string).collect();
-    let bad = |p: &String| p.is_empty() || p == "." || p == ".." || p.contains(['/', ':', '<', '>', '"', '|', '?', '*']) || p.chars().any(|c| c < ' ');
-    if parts.iter().any(bad) {
+    let bad = |p: &String| p.is_empty() || p == "." || p == ".." || p.contains('/') || p.chars().any(|c| c < ' ');
+    // A drive (`C:`) would be an ordinary name here, but a list of relative names never
+    // starts with one.
+    let drive = |p: &str| matches!(p.as_bytes(), [l, b':'] if l.is_ascii_alphabetic());
+    if parts.iter().any(bad) || drive(&parts[0]) {
         return None;
     }
     let dir = flags & FD_ATTRIBUTES != 0 && attributes & crate::sys::FILE_ATTRIBUTE_DIRECTORY != 0;
@@ -88,8 +94,12 @@ pub(crate) fn free_space(path: &Path) -> Option<u64> {
 /// Copy `entries` into `dest` (made if needed), asking the server through `send` (entry
 /// index, what), whose request `wait` waits for the answer to: `None` from either fails
 /// the copy. Up to [`IN_FLIGHT`] ranges of a file are asked before the first answer is
-/// waited for; a server that answers less than a range asked for is then asked for
-/// ranges of the size it gave (the answers to the ranges already asked are dropped).
+/// waited for. A server that answers less than a range asked for is asked again from
+/// there (the answers to the ranges already asked are dropped), and once it gives the
+/// same short size twice in a row, it is asked for ranges of that size for the rest of
+/// the file (one short read, from a slow disk, changes nothing). A server that fails a
+/// request asked beside others is asked one range at a time from then on, from where the
+/// copy is, before the copy fails (it may not take several at once).
 /// Returns the paths of the top-level entries, the ones a paste names. `progress` hears
 /// the bytes copied so far. `free` tells the space left on `dest`'s disk: the copy fails
 /// before what it still has to write (as far as sizes are known) would leave less than
@@ -110,8 +120,9 @@ pub(crate) fn copy<R>(entries: &[Entry], dest: &Path, mut send: impl FnMut(u32, 
     private_dir(dest)?;
     let mut top = Vec::new();
     let mut copied = 0u64;
-    // The range asked for, until the server answers less.
-    let mut chunk = u64::from(CHUNK);
+    // Ranges asked at once: one from the first time the server fails a request asked
+    // beside others.
+    let mut depth = IN_FLIGHT;
     let mut flight = std::collections::VecDeque::with_capacity(IN_FLIGHT);
     for (index, e) in entries.iter().enumerate() {
         ahead = ahead.saturating_sub(e.size.unwrap_or(0));
@@ -136,17 +147,31 @@ pub(crate) fn copy<R>(entries: &[Entry], dest: &Path, mut send: impl FnMut(u32, 
         };
         let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path)?;
         let stopped = |at: u64| failed(format!("{} stopped at {at} of {size} bytes", path.display()));
-        // Written up to `at`; asked up to `next`, in the ranges in `flight`, in order.
+        // Written up to `at`; asked up to `next`, in the ranges in `flight`, in order, each
+        // with whether it was asked alone (nothing else in flight).
         let (mut at, mut next) = (0u64, 0u64);
+        // The range asked for, and the last short answer's size, if the last was short.
+        let (mut chunk, mut short) = (u64::from(CHUNK), None);
         while at < size {
-            while flight.len() < IN_FLIGHT && next < size {
+            while flight.len() < depth && next < size {
                 room((size - at).saturating_add(ahead))?;
                 let len = (size - next).min(chunk) as u32;
-                flight.push_back((len, send(index, Ask::Range { at: next, len }).ok_or_else(|| stopped(at))?));
+                let alone = flight.is_empty();
+                flight.push_back((len, send(index, Ask::Range { at: next, len }).ok_or_else(|| stopped(at))?, alone));
                 next += u64::from(len);
             }
-            let Some((len, asked)) = flight.pop_front() else { break };
-            let data = wait(asked).ok_or_else(|| stopped(at))?;
+            let Some((len, asked, alone)) = flight.pop_front() else { break };
+            let Some(data) = wait(asked) else {
+                if alone {
+                    return Err(stopped(at));
+                }
+                // Perhaps it takes one request at a time: the rest in flight is dropped
+                // unanswered (a late answer goes nowhere), and asked again one by one.
+                depth = 1;
+                flight.clear();
+                next = at;
+                continue;
+            };
             if data.is_empty() || data.len() > len as usize {
                 return Err(failed(format!("{}: the server sent {} bytes for {len}", path.display(), data.len())));
             }
@@ -156,11 +181,17 @@ pub(crate) fn copy<R>(entries: &[Entry], dest: &Path, mut send: impl FnMut(u32, 
             progress(copied);
             if data.len() < len as usize {
                 // Less than asked: what is in flight was asked from the wrong places.
-                chunk = data.len() as u64;
-                for (_, asked) in flight.drain(..) {
+                let n = data.len() as u64;
+                if short == Some(n) {
+                    chunk = n;
+                }
+                short = Some(n);
+                for (_, asked, _) in flight.drain(..) {
                     let _ = wait(asked);
                 }
                 next = at;
+            } else {
+                short = None;
             }
         }
         if let Some(t) = e.modified {
@@ -303,8 +334,14 @@ mod tests {
         assert_eq!((e.dir, e.size), (false, Some((1 << 32) + 5)));
         let d = entry(&utf16("dir"), FD_ATTRIBUTES, crate::sys::FILE_ATTRIBUTE_DIRECTORY, (0, 0), (0, 0)).unwrap();
         assert!(d.dir && d.size.is_none());
-        for bad in ["", "..\\x", "a\\..\\b", "a\\\\b", "C:\\x", "a/b", ".", "\\x", "\x1b]0;x\x07", "<b>x</b>", "a\tb", "what?", "a|b"] {
+        for bad in ["", "..\\x", "a\\..\\b", "a\\\\b", "C:\\x", "C:", "a/b", ".", "\\x", "x\\", "\x1b]0;x\x07", "a\tb", "x\nfile:///etc/passwd", "x\r"] {
             assert_eq!(entry(&utf16(bad), 0, 0, (0, 0), (0, 0)), None, "{bad:?}");
+        }
+        // Review 2026-12-20 #17 (fix review): what Linux allows in a name and Windows
+        // doesn't is kept, as it is.
+        for good in ["what?.md", "notes: v2.txt", "a:b", "<b>x", "a|b", "\"q\"", "*", "dir\\x?y", "C:x", "1:", "..x", "~"] {
+            let e = entry(&utf16(good), 0, 0, (0, 0), (0, 0)).unwrap_or_else(|| panic!("{good:?}"));
+            assert_eq!(e.parts.join("\\"), good);
         }
     }
 
@@ -364,12 +401,13 @@ mod tests {
     }
 
     /// Review 2026-12-20 #67: ranges are asked [`IN_FLIGHT`] at a time, written in order,
-    /// and a server that answers less than asked is then asked for what it gives.
+    /// and a server that answers less than asked twice in a row is then asked for what it
+    /// gives (3 ranges, asked again from its first answer, then 10 of its size).
     #[test]
     fn ranges_are_asked_ahead_and_written_in_order() {
         use std::cell::Cell;
         let dest = temp("ahead");
-        for (size, most, requests) in [(5 * CHUNK as usize + 3, usize::MAX, 6), (3 * CHUNK as usize, CHUNK as usize / 4, 3 + 11)] {
+        for (size, most, requests) in [(5 * CHUNK as usize + 3, usize::MAX, 6), (3 * CHUNK as usize, CHUNK as usize / 4, 3 + 3 + 10)] {
             let data: Vec<u8> = (0..size).map(|i| (i * 13 % 251) as u8).collect();
             let entries = vec![Entry { parts: vec!["f".into()], dir: false, size: Some(size as u64), modified: None }];
             // Requests are answered only when waited for: (at, len) of each sent.
@@ -389,6 +427,72 @@ mod tests {
             assert_eq!(std::fs::read(dest.join("f")).unwrap(), data);
             assert_eq!((most_out.get(), sent.get(), outstanding.get()), (IN_FLIGHT, requests, 0), "{size} {most}");
         }
+        std::fs::remove_dir_all(&dest).unwrap();
+    }
+
+    /// Review 2026-12-20 #67 (fix review): one short answer (a slow disk on the server)
+    /// doesn't make the ranges small: the copy asks again from there in whole ranges (4,
+    /// then 5), not in 4 KiB ones (over a thousand).
+    #[test]
+    fn one_short_answer_keeps_the_range_size() {
+        use std::cell::Cell;
+        let dest = temp("oneshort");
+        let size = 5 * CHUNK as usize;
+        let data: Vec<u8> = (0..size).map(|i| (i * 7 % 253) as u8).collect();
+        let entries = vec![Entry { parts: vec!["f".into()], dir: false, size: Some(size as u64), modified: None }];
+        let (sent, cut) = (Cell::new(0usize), Cell::new(true));
+        let send = |_, ask| {
+            let Ask::Range { at, len } = ask else { return None };
+            sent.set(sent.get() + 1);
+            Some((at, len))
+        };
+        let wait = |(at, len): (u64, u32)| {
+            let len = if cut.replace(false) { 4096 } else { len as usize };
+            Some(data[at as usize..][..len].to_vec())
+        };
+        copy(&entries, &dest, send, wait, || None, |_| {}).unwrap();
+        assert_eq!(std::fs::read(dest.join("f")).unwrap(), data);
+        assert_eq!(sent.get(), 4 + 5);
+        std::fs::remove_dir_all(&dest).unwrap();
+    }
+
+    /// Review 2026-12-20 #67 (fix review): a server that fails a request while another is
+    /// in flight is asked one range at a time from then on, and the copy goes through.
+    #[test]
+    fn a_server_taking_one_request_at_a_time_gets_one() {
+        use std::cell::Cell;
+        let dest = temp("serial");
+        let size = 3 * CHUNK as usize + 5;
+        let data: Vec<u8> = (0..size).map(|i| (i * 11 % 241) as u8).collect();
+        let entries = vec![Entry { parts: vec!["f".into()], dir: false, size: Some(size as u64), modified: None }];
+        // A request the server has, until answered or dropped; it fails those asked while
+        // it had another.
+        struct Req<'a> {
+            at: u64,
+            len: u32,
+            beside: bool,
+            open: &'a Cell<usize>,
+        }
+        impl Drop for Req<'_> {
+            fn drop(&mut self) {
+                self.open.set(self.open.get() - 1);
+            }
+        }
+        let (open, sent) = (Cell::new(0usize), Cell::new(0usize));
+        let send = |_, ask| {
+            let Ask::Range { at, len } = ask else { return None };
+            sent.set(sent.get() + 1);
+            let beside = open.get() > 0;
+            open.set(open.get() + 1);
+            Some(Req { at, len, beside, open: &open })
+        };
+        let wait = |r: Req| (!r.beside).then(|| data[r.at as usize..][..r.len as usize].to_vec());
+        copy(&entries, &dest, send, wait, || None, |_| {}).unwrap();
+        assert_eq!(std::fs::read(dest.join("f")).unwrap(), data);
+        // All 4 ranges at once (only the first answered), then the 3 left one by one.
+        assert_eq!((sent.get(), open.get()), (4 + 3, 0));
+        // One asked alone that fails still fails the copy.
+        assert!(copy(&entries, &dest, |_, a| Some(a), |_| None, || None, |_| {}).is_err());
         std::fs::remove_dir_all(&dest).unwrap();
     }
 
@@ -440,6 +544,9 @@ mod tests {
     fn uris_are_percent_encoded() {
         let list = uri_list(&[PathBuf::from("/home/u/a b%c/é.txt"), PathBuf::from("/x")]);
         assert_eq!(list, b"file:///home/u/a%20b%25c/%C3%A9.txt\r\nfile:///x\r\n");
+        // Names a server that isn't Windows gives (review 2026-12-20 #17).
+        let list = uri_list(&[PathBuf::from("/p/what?: <a>|\"*\"#!.txt")]);
+        assert_eq!(list, b"file:///p/what%3F%3A%20%3Ca%3E%7C%22%2A%22%23%21.txt\r\n");
     }
 
     #[test]

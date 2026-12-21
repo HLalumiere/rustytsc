@@ -84,6 +84,11 @@ pub(crate) struct Files {
     last_paste: Mutex<Option<clipcopy::Folder>>,
     /// Counts the server's format lists: a copy under way stops when it moves on.
     lists: AtomicU64,
+    /// The server's format list the helper holds a place for, the one a list of its files
+    /// can go in: its count in `lists` plus one, 0 for none (before the first, and once we
+    /// sent a list of ours, which drops it: FreeRDP's helper would then fail an assertion
+    /// on the server's files, which ends the process). Changed and read under `remote`.
+    ready: AtomicU64,
 }
 
 impl Files {
@@ -121,6 +126,7 @@ impl Files {
         (*cliprdr).ServerFileContentsResponse = Some(file_contents_response);
         let mut g = self.inner.write().unwrap_or_else(PoisonError::into_inner);
         self.remote_flags.store(0, Ordering::Release);
+        self.ready.store(0, Ordering::Release);
         self.flags.store(sys::cliprdr_file_context_current_flags(file), Ordering::Release);
         *g = Some(Inner { file, clip, cliprdr });
         true
@@ -171,10 +177,17 @@ impl Files {
         pending(|p| p.clear());
         if let Some(i) = self.lock().as_ref() {
             let _r = self.remote();
-            unsafe {
-                let _ = sys::cliprdr_file_context_notify_new_server_format_list(i.file);
-            }
+            // Counted before the lock: the latest list, if two raced to it.
+            let now = self.list();
+            let made = unsafe { sys::cliprdr_file_context_notify_new_server_format_list(i.file) } == sys::CHANNEL_RC_OK;
+            self.ready.store(if made { now + 1 } else { 0 }, Ordering::Release);
         }
+    }
+
+    /// The helper holds a place for the files of the server's list `of` (call under
+    /// `remote`; see `ready`).
+    fn ready_for(&self, of: u64) -> bool {
+        self.ready.load(Ordering::Acquire) == of.wrapping_add(1)
     }
 
     /// The count of the server's format lists (see [`Files::server_list_changed`]): read
@@ -185,10 +198,13 @@ impl Files {
 
     /// We sent a new format list (forget the old local files).
     pub(crate) fn client_list_changed(&self) {
-        if let Some(i) = self.lock().as_ref() {
-            // It clears the helper's entries for the server's files (its remote side),
-            // not the list of local files a walk may be filling.
-            let _r = self.remote();
+        // It clears the helper's entries for the server's files (its remote side), not
+        // the list of local files a walk may be filling. They aren't made again until the
+        // server's next list, so its files can't go in them until then.
+        let g = self.lock();
+        let _r = self.remote();
+        self.ready.store(0, Ordering::Release);
+        if let Some(i) = g.as_ref() {
             unsafe {
                 let _ = sys::cliprdr_file_context_notify_new_client_format_list(i.file);
             }
@@ -262,8 +278,9 @@ impl ClipFiles {
         let i = g.as_ref()?;
         let _r = self.0.remote();
         // Checked again under the lock: a new list counted after this is told to the
-        // helper only once the lock is free, and then drops what is set here.
-        if self.0.list() != of {
+        // helper only once the lock is free, and then drops what is set here. A list of
+        // ours sent since the server's dropped the helper's place for its files.
+        if self.0.list() != of || !self.0.ready_for(of) {
             return None;
         }
         unsafe {
@@ -741,6 +758,26 @@ file:///tmp/FreeRDP.123.0x55d0/4294967296/50%25%20off%20%23%201%3F%2A%21.txt\r\n
         assert_eq!(f.uris_from_server(&packed(&[("..", DIR)]), 0, &mut |_| {}), None);
     }
 
+    /// Review 2026-12-20 #17 (fix review): names Linux allows and Windows doesn't (from a
+    /// server that isn't Windows) paste either way: the list is taken, the FUSE helper can
+    /// place it, WinPR's list of it is read back to the same names, and the copied files'
+    /// list encodes them. Paths out of the folder stay refused with them in.
+    #[test]
+    fn names_linux_allows_are_pasted() {
+        let list = packed(&[("what?.txt", 0), ("a:b", DIR), ("a:b\\<x> \"y\" | *.md", 0), ("notes: v2.txt", 0)]);
+        let listed = parse_list(&list).unwrap();
+        assert!(fuse_tree_ok(&listed));
+        let parts: Vec<_> = listed.iter().map(|l| l.entry.parts.join("/")).collect();
+        assert_eq!(parts, ["what?.txt", "a:b", "a:b/<x> \"y\" | *.md", "notes: v2.txt"]);
+        // WinPR's list of the top-level entries, as it writes it ("%%%x").
+        let winpr = "file:///b/what%3f.txt\r\nfile:///b/a:b\r\nfile:///b/notes: v2.txt\r\n\0";
+        let got = clean_fuse_list(winpr.as_bytes(), Some(b"/b"), &["what?.txt", "a:b", "notes: v2.txt"]).unwrap();
+        assert_eq!(got, b"file:///b/what%3F.txt\r\nfile:///b/a%3Ab\r\nfile:///b/notes%3A%20v2.txt\r\n");
+        for bad in ["a:b\\..\\..\\x", "what?\\.\\x", "a:b/../x", "a?\nfile:///etc/passwd", "C:\\x"] {
+            assert!(parse_list(&packed(&[("ok.txt", 0), (bad, 0)])).is_none(), "{bad:?}");
+        }
+    }
+
     /// Review 2026-12-20 #62: a local list converts for the server without the helper or
     /// its locks (folders walked), and the flags are read without them.
     #[test]
@@ -776,6 +813,22 @@ file:///tmp/FreeRDP.123.0x55d0/4294967296/50%25%20off%20%23%201%3F%2A%21.txt\r\n
         let mut told = Vec::new();
         assert_eq!(f.uris_from_server(&packed(&[("a.txt", 0)]), of, &mut |c| told.push(c)), None);
         assert_eq!(told, []);
+    }
+
+    /// Review 2026-12-20 #65 (fix review): a list of ours, sent after the server's, drops
+    /// the helper's place for the server's files until its next list; the server's list
+    /// isn't handed to the helper meanwhile (FreeRDP would end the process on an assertion).
+    #[test]
+    fn a_list_of_ours_stops_the_servers_files_going_to_the_helper() {
+        let f = ClipFiles(Arc::default());
+        assert!(!f.0.ready_for(f.0.list()), "nothing before the server's first list");
+        // As the server's list sets it with the helper there.
+        let of = f.0.list();
+        f.0.ready.store(of + 1, Ordering::Release);
+        assert!(f.0.ready_for(of) && !f.0.ready_for(of + 1));
+        f.0.client_list_changed();
+        assert_eq!(f.0.list(), of, "the server's list is still the same");
+        assert!(!f.0.ready_for(of));
     }
 
     /// Review 2026-12-20 #17: lists FreeRDP's FUSE helper can't place every entry of
