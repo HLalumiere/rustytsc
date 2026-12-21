@@ -402,15 +402,18 @@ fn import_line(dir: &Directory, file: &str, added: Added) -> String {
 
 /// Another directory (exported with a password), merged into `group`; `None` if skipped.
 fn import_rtd(dir: &mut Directory, group: NodeId, p: &Path, allow: &[Redirection]) -> Result<Option<(NodeId, usize)>, Error> {
-    let mut other = match Store::open(p, None, None) {
+    // One read: whether it is an export of ours is decided on the bytes opened, not on a
+    // second read that may find another file.
+    let (bytes, trusted) = crate::store::read_trusted(p).map_err(|e| Error::Io(p.into(), e))?;
+    let mut other = match Store::open_bytes(p, &bytes, None, None) {
         Err(Error::NeedPassword) => {
             let pw = read_password(&format!("Password of {}: ", shown(p.display()))).ok_or(Error::NeedPassword)?;
-            Store::open(p, None, Some(&pw))?
+            Store::open_bytes(p, &bytes, None, Some(&pw))?
         }
         other => other?,
     };
     // Not exported here: someone else's, so asked about as an .rdp file from elsewhere.
-    if !crate::store::is_trusted(p) {
+    if !trusted {
         let (mut allowed, asked): (Vec<_>, Vec<_>) = import::requested(&other.dir).into_iter().partition(|r| allow.contains(r));
         if !asked.is_empty() {
             let names: Vec<&str> = asked.iter().map(|r| r.label()).collect();

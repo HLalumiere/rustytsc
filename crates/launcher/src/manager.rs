@@ -116,7 +116,8 @@ impl Manager {
         m.build();
         crate::window::fix_app_id(m.win.upcast_ref());
         crate::surfaces::fix_popups(m.win.upcast_ref());
-        // Open the directory (the keyring, else its password), then fill the tree.
+        // Open the directory (the keyring, else its password), then fill the tree. The
+        // keyring is asked off the main thread: until it answers, the left side says so.
         let me = Rc::downgrade(&m);
         launcher.open_directory(
             None,
@@ -191,7 +192,7 @@ impl Manager {
         });
         self.action("lock", |m| {
             if let Some(l) = m.launcher() {
-                l.lock_directory();
+                l.request_lock(&m.window());
             }
         });
         self.action("unlock", |m| {
@@ -205,6 +206,8 @@ impl Manager {
                     }
                 }),
             );
+            // Shows that it is being opened, while the keyring is asked.
+            m.reload();
         });
         self.action("new-connection", |m| m.new_entry(Kind::Connection));
         self.action("new-group", |m| m.new_entry(Kind::Group));
@@ -375,6 +378,14 @@ impl Manager {
         open.set_action_name(Some("win.unlock"));
         closed.set_child(Some(&open));
         self.left.add_named(&closed, Some("closed"));
+        // Being opened off the main thread (the keyring may be showing its unlock prompt).
+        let opening = adw::StatusPage::builder().icon_name("folder-remote-symbolic").title("Opening the directory").description("Your connections directory is being opened. If your desktop keyring asks to be unlocked, answer it there.").build();
+        let spinner = gtk::Spinner::new();
+        spinner.set_spinning(true);
+        spinner.set_size_request(32, 32);
+        spinner.set_halign(gtk::Align::Center);
+        opening.set_child(Some(&spinner));
+        self.left.add_named(&opening, Some("opening"));
         self.left.set_size_request(300, -1);
 
         // The right side: running sessions, then the selected entry.
@@ -636,7 +647,9 @@ impl Manager {
         }
         let Some(s) = store.as_ref() else {
             drop(store);
-            let page = if l.is_locked() {
+            let page = if l.is_opening() {
+                "opening"
+            } else if l.is_locked() {
                 "locked"
             } else if directory::default_path().exists() {
                 "closed"
@@ -1301,7 +1314,7 @@ impl Manager {
         fd.save(Some(&self.win), gio::Cancellable::NONE, move |r| {
             let (Ok(f), Some(m)) = (r, me.upgrade()) else { return };
             let Some(path) = f.path() else { return };
-            match crate::store::save_rdp(&path, &bytes) {
+            match crate::store::save_rdp(&path, &bytes, true) {
                 Ok(()) => {
                     m.toast(&format!("Saved as {} (without the password)", path.display()));
                 }
@@ -1363,10 +1376,16 @@ impl Manager {
                         break;
                     }
                     let path = p.clone();
-                    let r = gio::spawn_blocking(move || directory::Store::open(&path, None, Some(&pw)).map(|s| s.dir)).await;
+                    // One read: whether it is an export of ours is decided on the bytes
+                    // opened, not on a second read that may find another file.
+                    let r = gio::spawn_blocking(move || {
+                        let (bytes, trusted) = crate::store::read_trusted(&path).map_err(|e| directory::Error::Io(path.clone(), e))?;
+                        directory::Store::open_bytes(&path, &bytes, None, Some(&pw)).map(|s| (s.dir, trusted))
+                    })
+                    .await;
                     match r {
-                        Ok(Ok(dir)) => {
-                            opened.push((p.clone(), dir));
+                        Ok(Ok((dir, trusted))) => {
+                            opened.push((p.clone(), dir, trusted));
                             break;
                         }
                         Ok(Err(directory::Error::WrongPassword)) => wrong = true,
@@ -1381,13 +1400,13 @@ impl Manager {
             // Each file merges into the directory: entries already there are replaced or
             // kept beside, as the user says (asked once per file that has any).
             let mut merging: Vec<(std::path::PathBuf, directory::Directory, directory::import::OnConflict, directory::import::GroupSettings)> = Vec::new();
-            'files: for (p, other) in opened {
+            'files: for (p, other, trusted) in opened {
                 let Some(l) = m.launcher() else { return };
                 let parent = into;
                 let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 // A file not exported here is someone else's: its connections bring in only
                 // what the user allows, as an .rdp file from elsewhere does.
-                let other = if crate::store::is_trusted(&p) {
+                let other = if trusted {
                     other
                 } else {
                     let wanted = directory::import::requested(&other);
@@ -1608,19 +1627,14 @@ impl Manager {
                 let me = m.me.clone();
                 glib::spawn_future_local(async move {
                     let target = path.clone();
-                    // The file dialog asked before replacing it; the export writes a new one.
-                    let r = gio::spawn_blocking(move || {
-                        if target.exists() {
-                            std::fs::remove_file(&target).map_err(|e| directory::Error::Io(target.clone(), e))?;
-                        }
-                        directory::Store::export(&target, dir, &pw)
-                    })
-                    .await;
+                    // The file dialog asked before replacing it. The export writes a new
+                    // file and renames it over the old one, which stays if it fails.
+                    let r = gio::spawn_blocking(move || directory::Store::export(&target, dir, &pw)).await;
                     let Some(m) = me.upgrade() else { return };
                     match r {
-                        Ok(Ok(())) => {
+                        Ok(Ok(written)) => {
                             // Imported again from there, unchanged, it is the user's own.
-                            if let Err(e) = crate::store::record_saved(&path) {
+                            if let Err(e) = crate::store::record_saved(&path, &written) {
                                 eprintln!("rustytsc: couldn't record the export as trusted: {e}");
                             }
                             m.toast(&format!("Exported to {}", path.display()))
@@ -1736,9 +1750,15 @@ fn ask_name(parent: &gtk::Window, heading: &str, current: &str, done: impl Fn(St
     list.append(&e);
     d.set_extra_child(Some(&list));
     d.set_focus(Some(&e));
+    // The dialog held weakly: the entry (inside it) holds this, and a strong hold would
+    // keep both alive for good.
     let check = {
-        let d = d.clone();
-        move |t: &str| d.set_response_enabled("ok", !t.trim().is_empty() && !t.contains('/'))
+        let d = d.downgrade();
+        move |t: &str| {
+            if let Some(d) = d.upgrade() {
+                d.set_response_enabled("ok", !t.trim().is_empty() && !t.contains('/'));
+            }
+        }
     };
     check(current);
     e.connect_changed(move |e| check(&e.text()));
