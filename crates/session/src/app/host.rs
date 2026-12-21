@@ -248,6 +248,9 @@ fn copy_scaled(src: &[u8], desk: (u32, u32), view: Rect, dst: &mut [u8], out: (u
     }
     let place = crate::render::clip_rect(place, out.0, out.1);
     let (px, py, pw, ph) = (place.x as usize, place.y as usize, place.width.max(1) as usize, place.height.max(1) as usize);
+    // Each placed column's source column, worked out once rather than per pixel.
+    let (x0, x1) = (px.min(ow), (px + pw).min(ow));
+    let columns: Vec<usize> = (x0..x1).map(|x| vx + ((x - px) * vw / pw).min(vw - 1)).collect();
     for y in 0..oh {
         let row = &mut dst[y * stride..y * stride + ow * 4];
         if y < py || y >= py + ph {
@@ -255,15 +258,11 @@ fn copy_scaled(src: &[u8], desk: (u32, u32), view: Rect, dst: &mut [u8], out: (u
             continue;
         }
         let sy = vy + ((y - py) * vh / ph).min(vh - 1);
-        for x in 0..ow {
-            let d = x * 4;
-            if x < px || x >= px + pw {
-                row[d..d + 4].fill(0);
-                continue;
-            }
-            let sx = vx + ((x - px) * vw / pw).min(vw - 1);
-            let s = (sy * dw + sx) * 4;
-            row[d..d + 4].copy_from_slice(&src[s..s + 4]);
+        let line = &src[sy * dw * 4..(sy + 1) * dw * 4];
+        row[..x0 * 4].fill(0);
+        row[x1 * 4..].fill(0);
+        for (px, &sx) in row[x0 * 4..x1 * 4].chunks_exact_mut(4).zip(&columns) {
+            px.copy_from_slice(&line[sx * 4..sx * 4 + 4]);
         }
     }
 }
@@ -1046,6 +1045,34 @@ mod tests {
         assert_eq!(big[0], 1);
         assert_eq!(big[3 * 4], 2);
         assert_eq!(big[3 * 16 + 3 * 4], 4);
+    }
+
+    #[test]
+    fn the_scaled_copy_samples_as_the_per_pixel_formula_did() {
+        // A 7x5 desktop of distinct pixels, a 5x4 view of it from (1, 1), shown in a
+        // 9x8 output with margins on every side (placed at 2,1, 6x5), and a row stride
+        // wider than the output.
+        let (dw, dh) = (7usize, 5usize);
+        let src: Vec<u8> = (0..dw * dh).flat_map(|i| [i as u8, (i * 3) as u8, (i * 7) as u8, 0xFF]).collect();
+        let view = Rect { x: 1, y: 1, width: 5, height: 4 };
+        let place = Rect { x: 2, y: 1, width: 6, height: 5 };
+        let (ow, oh, stride) = (9usize, 8usize, 9 * 4 + 8);
+        let mut dst = vec![0xAA; stride * oh];
+        copy_scaled(&src, (dw as u32, dh as u32), view, &mut dst, (ow as u32, oh as u32), stride, place, &[]);
+        let (vx, vy, vw, vh, px, py, pw, ph) = (1, 1, 5, 4, 2, 1, 6, 5);
+        for y in 0..oh {
+            for x in 0..ow {
+                let got = &dst[y * stride + x * 4..][..4];
+                if y < py || y >= py + ph || x < px || x >= px + pw {
+                    assert_eq!(got, [0; 4], "margin at {x},{y}");
+                } else {
+                    let sy = vy + ((y - py) * vh / ph).min(vh - 1);
+                    let sx = vx + ((x - px) * vw / pw).min(vw - 1);
+                    assert_eq!(got, &src[(sy * dw + sx) * 4..][..4], "pixel {x},{y}");
+                }
+            }
+            assert_eq!(dst[y * stride + ow * 4..(y + 1) * stride], [0xAA; 8], "past the row, untouched");
+        }
     }
 
     #[test]
