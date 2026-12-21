@@ -28,11 +28,17 @@ pub(super) fn even(px: (u32, u32)) -> (u32, u32) {
     (px.0.clamp(200, 8192) & !1, px.1.clamp(200, 8192))
 }
 
+/// The most requests kept in flight; an older one landing after that counts as the
+/// server's own size.
+const IN_FLIGHT: usize = 8;
+
 /// What was asked of the server, to tell whether a size still needs asking.
 #[derive(Default)]
 pub(super) struct Asked {
-    /// The size last asked for, the desktop not at it yet.
-    pending: Option<(u32, u32)>,
+    /// The sizes asked for since the desktop last reached the newest, oldest first
+    /// (the tab and slow drags send several before the first lands). The last one is
+    /// the size on its way.
+    in_flight: Vec<(u32, u32)>,
     /// The last request the server answered with another size: (asked, got). Asking
     /// for it again while the desktop is still at that size would only loop.
     answered: Option<((u32, u32), (u32, u32))>,
@@ -45,12 +51,16 @@ impl Asked {
     /// already on the way (or, nothing being on the way, the desktop's), nor if the
     /// server just answered that request with the current size.
     fn needs(&self, want: (u32, u32), current: (u32, u32)) -> bool {
-        want != self.pending.unwrap_or(current) && (self.pending.is_some() || self.answered != Some((want, current)))
+        let pending = self.in_flight.last().copied();
+        want != pending.unwrap_or(current) && (pending.is_some() || self.answered != Some((want, current)))
     }
 
     /// `want` was asked of the server.
     fn sent(&mut self, want: (u32, u32)) {
-        self.pending = Some(want);
+        if self.in_flight.len() == IN_FLIGHT {
+            self.in_flight.remove(0);
+        }
+        self.in_flight.push(want);
     }
 
     /// The desktop is `size` now. True if it changed: what the window wants is then
@@ -61,9 +71,24 @@ impl Asked {
             return false;
         }
         self.seen = Some(size);
-        match self.pending.take() {
-            Some(asked) if asked != size => self.answered = Some((asked, size)),
-            _ => self.answered = None,
+        let newest = self.in_flight.last().copied();
+        match self.in_flight.iter().position(|&s| s == size) {
+            // The newest request landed (any older ones in it were coalesced): nothing
+            // is on its way any more.
+            Some(_) if newest == Some(size) => {
+                self.in_flight.clear();
+                self.answered = None;
+            }
+            // An older request landed: the newer ones are still on their way.
+            Some(i) => {
+                self.in_flight.drain(..=i);
+            }
+            // A size never asked for: the server's answer to the newest request (or a
+            // change of its own, with nothing asked).
+            None => {
+                self.answered = newest.map(|asked| (asked, size));
+                self.in_flight.clear();
+            }
         }
         true
     }
@@ -168,6 +193,39 @@ mod tests {
         assert!(!a.needs((1600, 900), (2560, 1380)), "the newer request is still on its way");
         assert!(a.desktop((1600, 900)));
         assert!(!a.needs((1600, 900), (1600, 900)));
+    }
+
+    /// Several requests in flight that land in order: the newest isn't asked again
+    /// while the older ones land.
+    #[test]
+    fn requests_landing_in_order_ask_nothing_more() {
+        let mut a = Asked::default();
+        a.desktop((1600, 900));
+        let sizes = [(1700, 900), (1800, 900), (1900, 900), (2000, 900), (2100, 900)];
+        for s in sizes {
+            assert!(a.needs(s, (1600, 900)));
+            a.sent(s);
+        }
+        let newest = sizes[4];
+        for s in sizes {
+            assert!(a.desktop(s));
+            assert!(!a.needs(newest, s), "{newest:?} is on its way or there at {s:?}");
+        }
+        // Back at a size asked before, now that nothing is in flight: asked again.
+        assert!(a.needs(sizes[0], newest));
+    }
+
+    /// The server coalesced the older requests: the newest landing ends them all, and
+    /// a size it then answers with is its own.
+    #[test]
+    fn the_newest_landing_ends_the_older_ones() {
+        let mut a = Asked::default();
+        a.desktop((1600, 900));
+        a.sent((1700, 900));
+        a.sent((1800, 900));
+        assert!(a.desktop((1800, 900)));
+        assert!(a.desktop((1700, 900)));
+        assert!(a.needs((1800, 900), (1700, 900)), "the server's own change: asked again");
     }
 
     /// A size already asked for isn't asked again; one the server answered with
