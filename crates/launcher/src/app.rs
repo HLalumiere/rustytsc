@@ -1235,7 +1235,7 @@ impl Launcher {
             (Some(_), _) => None,
             (None, _) if code == Some(0) => None,
             (None, _) => {
-                let tail = r.log.as_ref().and_then(|l| std::fs::read_to_string(l).ok()).map(|t| spawn::tail(&t, 4)).unwrap_or_default();
+                let tail = r.log.as_ref().and_then(|l| log_end(l, LOG_END)).map(|t| spawn::tail(&t, 4)).unwrap_or_default();
                 Some(if tail.is_empty() {
                     format!("The connection to {} ended unexpectedly.", r.host)
                 } else {
@@ -1393,6 +1393,25 @@ fn own_windows(launch: &Launch) -> bool {
     file.get_int("screen mode id") == Some(2) || file.get_int("remoteapplicationmode") == Some(1)
 }
 
+/// How much of a session's log the error dialog reads for its last lines.
+const LOG_END: u64 = 16 * 1024;
+
+/// The last `max` bytes of the log at `path`, from the first whole line in them, as
+/// text (bytes that aren't UTF-8 shown as U+FFFD). Read on the main thread, so only the
+/// end: a long `--debug` session's log can be large.
+fn log_end(path: &std::path::Path, max: u64) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let from = len.saturating_sub(max);
+    f.seek(SeekFrom::Start(from)).ok()?;
+    let mut bytes = Vec::with_capacity((len - from) as usize);
+    f.take(max).read_to_end(&mut bytes).ok()?;
+    // Started inside a line: that part of it goes.
+    let start = if from == 0 { 0 } else { bytes.iter().position(|&b| b == b'\n').map_or(bytes.len(), |i| i + 1) };
+    Some(String::from_utf8_lossy(&bytes[start..]).into_owned())
+}
+
 /// A connection file's windowed desktop size.
 fn file_size(file: &rdpfile::RdpFile) -> Option<(u32, u32)> {
     if file.get_int("screen mode id") == Some(2) {
@@ -1405,9 +1424,34 @@ fn file_size(file: &rdpfile::RdpFile) -> Option<(u32, u32)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{always_asks, ending, same_dialog, stand_in_for, still_open, Ending, DISCONNECT_GRACE};
+    use super::{always_asks, ending, log_end, same_dialog, stand_in_for, still_open, Ending, DISCONNECT_GRACE};
     use std::path::Path;
     use std::rc::Rc;
+
+    #[test]
+    fn the_error_dialog_reads_only_the_logs_end() {
+        // Review 2026-12-20 #81/#95: the whole log was read as UTF-8, and one byte that
+        // isn't lost the tail.
+        let dir = std::env::temp_dir().join(format!("rustytsc-log-end-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("s.log");
+        let mut data = b"first \xff line\n".to_vec();
+        for i in 0..2000 {
+            data.extend_from_slice(format!("debug line {i}\n").as_bytes());
+        }
+        data.extend_from_slice(b"error: \xc3 the server went away\n\n");
+        std::fs::write(&log, &data).unwrap();
+        let end = log_end(&log, 256).unwrap();
+        assert!(end.len() <= 256 * 3, "{}", end.len());
+        // From a whole line, not the middle of one.
+        assert!(end.starts_with("debug line "), "{end}");
+        assert_eq!(crate::spawn::tail(&end, 2), "debug line 1999\nerror: \u{fffd} the server went away");
+        // A short log is read whole, its first line included.
+        std::fs::write(&log, b"only \xff line\n").unwrap();
+        assert_eq!(log_end(&log, 256).unwrap(), "only \u{fffd} line\n");
+        assert!(log_end(&dir.join("missing.log"), 256).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn the_manager_brings_back_every_dialog_it_stood_in_for() {
