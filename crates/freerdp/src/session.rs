@@ -338,9 +338,21 @@ pub(crate) struct State {
     /// FreeRDP's own handler of incoming channel data, which [`receive_channel_data`]
     /// passes everything on to.
     receive_next: Mutex<sys::pReceiveChannelData>,
+    /// A graphics decoder lost its reference pictures: the session loop asks the server
+    /// to draw the desktop afresh ([`State::request_refresh`]).
+    refresh: AtomicBool,
+    /// The session loop's command event, to wake it for that.
+    wake: Handle,
 }
 
 impl State {
+    /// Have the session thread ask the server to draw the whole desktop afresh (from any
+    /// thread; see [`refresh`]).
+    pub(crate) fn request_refresh(&self) {
+        self.refresh.store(true, Ordering::SeqCst);
+        unsafe { sys::SetEvent(self.wake.0) };
+    }
+
     /// Lock the handler. A panic in an earlier callback must not wedge the session.
     pub(crate) fn handler(&self) -> MutexGuard<'_, Box<dyn Handler>> {
         self.handler.lock().unwrap_or_else(PoisonError::into_inner)
@@ -406,6 +418,8 @@ fn run(settings: Settings, handler: Box<dyn Handler>, rx: Receiver<Command>, sha
         connected_once: AtomicBool::new(false),
         sound_close: Default::default(),
         receive_next: Mutex::new(None),
+        refresh: AtomicBool::new(false),
+        wake: Handle(shared.wake.0),
     }));
     // A rejected sign-in tries again with a fresh context, the password cleared so FreeRDP
     // asks for credentials, as mstsc does (up to MAX_LOGON_ATTEMPTS in all). A fresh
@@ -599,6 +613,10 @@ unsafe fn session_loop(
                 Err(TryRecvError::Empty) => break,
             }
         }
+        // While hidden, the picture is redrawn when display updates are allowed again.
+        if state(ctx).refresh.swap(false, Ordering::SeqCst) && !hidden {
+            refresh(ctx);
+        }
 
         if sys::freerdp_check_event_handles(ctx) == 0 {
             // FreeRDP tries again only after a network break with auto-reconnect on (the
@@ -688,12 +706,42 @@ unsafe fn drop_stale_commands(ctx: *mut sys::rdpContext, rx: &Receiver<Command>,
 unsafe fn suppress_output(ctx: *mut sys::rdpContext, hidden: bool) {
     let update = &*(*ctx).update;
     let Some(send) = update.SuppressOutput else { return };
-    let s = SettingsRef::from_raw((*ctx).settings);
-    let (w, h) = (s.get_u32(sys::FreeRDP_Settings_Keys_UInt32::FreeRDP_DesktopWidth), s.get_u32(sys::FreeRDP_Settings_Keys_UInt32::FreeRDP_DesktopHeight));
-    // An inclusive rectangle.
-    let area = sys::RECTANGLE_16 { left: 0, top: 0, right: w.saturating_sub(1).min(u16::MAX as u32) as u16, bottom: h.saturating_sub(1).min(u16::MAX as u32) as u16 };
+    let area = desktop_area(ctx);
     if send(ctx, u8::from(!hidden), if hidden { std::ptr::null() } else { &area }) == 0 {
         eprintln!("suppress output: not sent");
+    }
+}
+
+/// The whole desktop, as an inclusive rectangle.
+///
+/// # Safety
+/// As for [`suppress_output`].
+unsafe fn desktop_area(ctx: *mut sys::rdpContext) -> sys::RECTANGLE_16 {
+    let s = SettingsRef::from_raw((*ctx).settings);
+    let (w, h) = (s.get_u32(sys::FreeRDP_Settings_Keys_UInt32::FreeRDP_DesktopWidth), s.get_u32(sys::FreeRDP_Settings_Keys_UInt32::FreeRDP_DesktopHeight));
+    sys::RECTANGLE_16 { left: 0, top: 0, right: w.saturating_sub(1).min(u16::MAX as u32) as u16, bottom: h.saturating_sub(1).min(u16::MAX as u32) as u16 }
+}
+
+/// Ask the server to draw the whole desktop afresh, for a graphics decoder that lost its
+/// reference pictures (an H.264 stream whose hardware decoder failed, see
+/// `media::H264Decoder::take_keyframe_request`): display updates off and on again, as
+/// when the picture comes back on screen, or a Refresh Rect where the server or the
+/// settings leave Suppress Output out.
+///
+/// # Safety
+/// As for [`suppress_output`].
+unsafe fn refresh(ctx: *mut sys::rdpContext) {
+    eprintln!("graphics: asking the server to draw the desktop afresh");
+    if SettingsRef::from_raw((*ctx).settings).get_bool(sys::FreeRDP_Settings_Keys_Bool::FreeRDP_SuppressOutput) {
+        suppress_output(ctx, true);
+        suppress_output(ctx, false);
+        return;
+    }
+    let update = &*(*ctx).update;
+    let Some(send) = update.RefreshRect else { return };
+    let area = desktop_area(ctx);
+    if send(ctx, 1, &area) == 0 {
+        eprintln!("refresh rect: not sent");
     }
 }
 
