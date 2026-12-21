@@ -46,6 +46,11 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.86.22" date="2026-12-21" type="development">
+      <description>
+        <p>The connection dialog says in a banner why Connect asks about settings from a file rustytsc didn't save, with a Trust… button; the notice before was cut off.</p>
+      </description>
+    </release>
     <release version="0.86.21" date="2026-12-21" type="development">
       <description>
         <p>A live test's text shortened; the app itself is unchanged.</p>
