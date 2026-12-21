@@ -23,8 +23,9 @@ use crate::viewport::{Viewport, WeakViewport};
 
 /// How long the clipboard's owner gets to give data a session asked for.
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long a session gets to give its remote data for a paste.
-const PASTE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a session gets to give its remote data for a paste: the 60 s it waits for
+/// the server itself, and time to convert what came.
+const PASTE_TIMEOUT: Duration = Duration::from_secs(75);
 /// The most clipboard data taken either way (as the session's own limit).
 pub const MAX_DATA: usize = 64 << 20;
 
@@ -130,6 +131,15 @@ pub fn send_chunks(data: &[u8], mut send: impl FnMut(&[u8], bool)) {
     }
 }
 
+/// How long a paste as `mime` waits for the session, `None` for no limit. A file list
+/// may be copied from the server first (where FreeRDP's FUSE mount can't be made), for
+/// as long as the files take: the session always answers it (with the list, or a
+/// failure when the copy fails, the server doesn't give the list in time or the
+/// clipboard changes), and the paste fails at once if the session ends.
+fn paste_timeout(mime: &str) -> Option<Duration> {
+    (!matches!(mime, "text/uri-list" | "x-special/gnome-copied-files")).then_some(PASTE_TIMEOUT)
+}
+
 /// All of the clipboard as `mime`, up to [`MAX_DATA`].
 async fn read_all(c: &gdk::Clipboard, mime: &str) -> Option<Vec<u8>> {
     let (stream, _) = c.read_future(&[mime], glib::Priority::DEFAULT).await.ok()?;
@@ -181,7 +191,11 @@ mod imp {
                 let failed = || glib::Error::new(gio::IOErrorEnum::Failed, "the remote clipboard didn't give it");
                 let v = owner.and_then(|o| o.upgrade()).ok_or_else(failed)?;
                 let rx = v.request_clip(&mime);
-                let Ok(Ok(Some(data))) = glib::future_with_timeout(PASTE_TIMEOUT, rx.recv()).await else { return Err(failed()) };
+                let answer = match paste_timeout(&mime) {
+                    Some(t) => glib::future_with_timeout(t, rx.recv()).await.ok(),
+                    None => Some(rx.recv().await),
+                };
+                let Some(Ok(Some(data))) = answer else { return Err(failed()) };
                 stream.write_all_future(data, io_priority).await.map_err(|(_, e)| e)?;
                 stream.close_future(io_priority).await
             })
@@ -211,6 +225,16 @@ mod tests {
         let mut out = Vec::new();
         send_chunks(&vec![0u8; n], |d, more| out.push((d.len(), more)));
         out
+    }
+
+    /// Review 2026-12-20 #18: a paste waits at least as long as the session waits for
+    /// the server, and a file list as long as its copy takes.
+    #[test]
+    fn pastes_wait_as_long_as_the_session() {
+        assert!(paste_timeout("text/plain;charset=utf-8").is_some_and(|t| t > Duration::from_secs(60)));
+        assert_eq!(paste_timeout("image/png"), Some(PASTE_TIMEOUT));
+        assert_eq!(paste_timeout("text/uri-list"), None);
+        assert_eq!(paste_timeout("x-special/gnome-copied-files"), None);
     }
 
     #[test]
