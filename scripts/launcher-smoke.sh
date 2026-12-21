@@ -534,6 +534,10 @@ case_R15() {
     case_dirs R15
     mkdir -p "$W/R15/config/rustytsc"
     printf 'full address:s:alpha.invalid\r\nscreen mode id:i:1\r\n' > "$W/R15/config/rustytsc/Default.rdp"
+    # Recorded as rustytsc records a Default.rdp it wrote: a hand-written one is not
+    # trusted (review 2026-12-20 #23), and the dialog's banner would move the rows below.
+    printf '%s\t%s\n' "$(sha256sum < "$W/R15/config/rustytsc/Default.rdp" | cut -d' ' -f1)" \
+        "$(realpath "$W/R15/config/rustytsc/Default.rdp")" > "$W/R15/config/rustytsc/saved-files"
     SESSION=$FAKE start_app
     if ! wait_title '^rustytsc - Remote Desktop Connection$' 15; then fail "R15: no dialog"; return; fi
     sleep 1
