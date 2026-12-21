@@ -271,6 +271,12 @@ pub struct App {
     cursor: CursorShape,
     /// Serial of the last pointer enter on our window; `None` while the pointer is elsewhere.
     pointer_serial: Option<u32>,
+    /// The pointer's last position sent, in desktop pixels.
+    pointer_at: (i32, i32),
+    /// Mouse buttons sent down and not yet up (each with whether it went as a relative
+    /// one). A compositor grab (its overview, a screenshot tool) can take the pointer
+    /// mid-drag and keep the release: they are released when the pointer leaves.
+    buttons_down: Vec<(MouseButton, bool)>,
     /// Surface (and viewport) for server cursor images, made on first use.
     cursor_surface: Option<(wl_surface::WlSurface, Option<WpViewport>)>,
     /// What the cursor surface shows, as set: the pointer serial, the image (`None`:
@@ -432,6 +438,8 @@ impl App {
             conn: conn.clone(),
             cursor: CursorShape::Default,
             pointer_serial: None,
+            pointer_at: (0, 0),
+            buttons_down: Vec::new(),
             cursor_surface: None,
             cursor_shown: None,
             cursor_buf: None,
@@ -1434,6 +1442,8 @@ impl App {
         self.shortcuts.focus = None;
         self.drop_test_panel();
         self.drop_notice();
+        // The surface under the pointer goes: no leave or release will come from it.
+        self.release_buttons();
         self.win = None; // renderer, frame and toplevel, in that order
         self.pointer_serial = None;
         let qh = self.qh();
@@ -1721,6 +1731,10 @@ impl KeyboardHandler for App {
             Err(_) => self.release_held_on_leave(),
         }
         self.locks_sent = None;
+        // A grab that took the keyboard and the pointer.
+        if self.pointer_serial.is_none() {
+            self.release_buttons();
+        }
         self.rail_focus(None);
         // Relative mode needs the keyboard too (Ctrl+Alt+M is how it ends).
         if self.rel.active() {
@@ -1788,6 +1802,30 @@ impl App {
     }
 }
 
+/// Record in `held` a mouse button sent `down` (or up), and whether it went as a
+/// `relative` one.
+fn note_button(held: &mut Vec<(MouseButton, bool)>, button: MouseButton, down: bool, relative: bool) {
+    held.retain(|&(b, _)| b != button);
+    if down {
+        held.push((button, relative));
+    }
+}
+
+impl App {
+    /// Release on the server the mouse buttons still down there, where the pointer
+    /// last was.
+    pub(super) fn release_buttons(&mut self) {
+        let (x, y) = self.pointer_at;
+        for (button, relative) in std::mem::take(&mut self.buttons_down) {
+            if relative {
+                self.send(InputEvent::RelButton { button, down: false });
+            } else {
+                self.send(InputEvent::MouseButton { button, down: false, x, y });
+            }
+        }
+    }
+}
+
 /// How long keys stay down on the server after keyboard focus leaves our surfaces.
 const RELEASE_AFTER: Duration = Duration::from_millis(100);
 
@@ -1833,15 +1871,22 @@ impl PointerHandler for App {
                     self.apply_cursor(qh);
                     // Locked, the remote pointer belongs to the program, not to us.
                     if !self.rel.locked {
+                        self.pointer_at = (x, y);
                         self.send(InputEvent::MouseMove { x, y });
                     }
                 }
                 PointerEventKind::Leave { .. } => {
+                    // With a button still down, a compositor grab took the pointer (an
+                    // implicit grab would have kept it here): the release went elsewhere.
+                    self.release_buttons();
                     self.pointer_serial = None;
                     self.rel.focus = None;
                 }
                 PointerEventKind::Motion { .. } if self.rel.locked => {}
-                PointerEventKind::Motion { .. } => self.send(InputEvent::MouseMove { x, y }),
+                PointerEventKind::Motion { .. } => {
+                    self.pointer_at = (x, y);
+                    self.send(InputEvent::MouseMove { x, y });
+                }
                 PointerEventKind::Press { button, .. } | PointerEventKind::Release { button, .. } => {
                     if let PointerEventKind::Press { serial, .. } = e.kind {
                         self.last_serial = serial;
@@ -1855,6 +1900,7 @@ impl PointerHandler for App {
                         BTN_EXTRA => MouseButton::X2,
                         _ => continue,
                     };
+                    note_button(&mut self.buttons_down, button, down, self.rel.locked);
                     if self.rel.locked {
                         self.relative_button(button, down);
                     } else {
@@ -1864,6 +1910,7 @@ impl PointerHandler for App {
                         if self.rail.is_some() && crate::flags::debug("rail") {
                             rail_log!("button {button:?} {} at {x},{y}", if down { "down" } else { "up" });
                         }
+                        self.pointer_at = (x, y);
                         self.send(InputEvent::MouseButton { button, down, x, y });
                     }
                 }
@@ -2249,6 +2296,21 @@ mod tests {
         // Keys held at enter that weren't down on the server aren't pressed.
         let (kept, released) = super::still_held(HashSet::new(), &[29, 56]);
         assert!(kept.is_empty() && released.is_empty());
+    }
+
+    #[test]
+    fn buttons_down_are_tracked() {
+        use freerdp::MouseButton::{Left, Right};
+        let mut held = Vec::new();
+        super::note_button(&mut held, Left, true, false);
+        super::note_button(&mut held, Right, true, true);
+        assert_eq!(held, [(Left, false), (Right, true)]);
+        super::note_button(&mut held, Left, false, false);
+        assert_eq!(held, [(Right, true)]);
+        // A repeated press is kept once; a release of a button not down changes nothing.
+        super::note_button(&mut held, Right, true, true);
+        super::note_button(&mut held, Left, false, false);
+        assert_eq!(held, [(Right, true)]);
     }
 
     #[test]

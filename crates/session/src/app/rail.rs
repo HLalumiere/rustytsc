@@ -867,6 +867,9 @@ impl App {
         let at = if kind == RAIL_WMSZ_MOVE { (offset.0 + i32::from(at.0), offset.1 + i32::from(at.1)) } else { (i32::from(at.0), i32::from(at.1)) };
         if let Some(rail) = self.rail.as_mut() {
             rail.held = Some(Held { id, kind, at });
+            // The compositor takes the pointer for the move: the leave that follows
+            // mustn't end Windows' loop, `rail_end_held` does.
+            self.buttons_down.retain(|&(b, _)| b != freerdp::MouseButton::Left);
         }
     }
 
@@ -883,6 +886,7 @@ impl App {
     /// sent, as xfreerdp: Windows reads one as including the invisible resize borders,
     /// and would shrink the window by them.)
     fn rail_release(&mut self, at: (i32, i32)) {
+        self.buttons_down.retain(|&(b, _)| b != freerdp::MouseButton::Left);
         let (ox, oy) = self.rail.as_ref().map_or((0, 0), Rail::origin);
         let (x, y) = (at.0 - ox, at.1 - oy);
         self.send(freerdp::InputEvent::MouseMove { x, y });
