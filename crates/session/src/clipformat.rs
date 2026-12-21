@@ -239,8 +239,9 @@ pub fn html_to_cf(html: &str) -> Vec<u8> {
         format!("Version:0.9\r\nStartHTML:{sh:010}\r\nEndHTML:{eh:010}\r\nStartFragment:{sf:010}\r\nEndFragment:{ef:010}\r\n")
     };
     let len = header(0, 0, 0, 0).len();
-    let start_mark = "<!--StartFragment-->";
-    let sf = body.find(start_mark).map_or(0, |i| {
+    // Found by its prefix, like the check above and the end mark: `<!--StartFragment -->`
+    // and other spellings count.
+    let sf = body.find("<!--StartFragment").map_or(0, |i| {
         // After the mark's closing `-->`, whatever the mark's exact spelling.
         body[i..].find("-->").map_or(i, |e| i + e + 3)
     });
@@ -484,6 +485,17 @@ mod tests {
         assert!(cf[field("StartHTML")..].starts_with(b"<html>"));
         let back = cf_to_html(&cf).unwrap();
         assert!(back.contains("<!--StartFragment--><b>bold</b> é<!--EndFragment-->"), "{back}");
+    }
+
+    /// Review 2026-12-20 #66: a fragment mark spelt otherwise than `<!--StartFragment-->`
+    /// still starts the fragment after its closing `-->`.
+    #[test]
+    fn other_spellings_of_the_fragment_marks_count() {
+        let html = "<html><head><style>p{}</style></head><body><!--StartFragment --><p>x</p><!--EndFragment --></body></html>";
+        let cf = html_to_cf(html);
+        let text = String::from_utf8_lossy(&cf);
+        let field = |n: &str| text[text.find(n).unwrap() + n.len() + 1..][..10].parse::<usize>().unwrap();
+        assert_eq!(&cf[field("StartFragment")..field("EndFragment")], b"<p>x</p>");
     }
 
     #[test]
