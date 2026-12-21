@@ -45,6 +45,7 @@ mod pipe;
 mod prompt;
 mod remembered;
 mod render;
+mod signals;
 mod sound;
 mod testdrop;
 mod ui;
@@ -219,6 +220,25 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
     let (globals, mut queue) = registry_queue_init::<App>(&conn).map_err(|e| format!("Wayland registry: {e}"))?;
     let qh = queue.handle();
     let mut event_loop: EventLoop<App> = EventLoop::try_new().map_err(|e| format!("event loop: {e}"))?;
+    // SIGTERM, SIGINT and SIGHUP disconnect, as closing the window does (issue #23).
+    match signals::install() {
+        Ok(fd) => {
+            use smithay_client_toolkit::reexports::calloop::generic::Generic;
+            use smithay_client_toolkit::reexports::calloop::{Interest, Mode, PostAction};
+            use std::os::fd::AsRawFd;
+            event_loop
+                .handle()
+                .insert_source(Generic::new(fd, Interest::READ, Mode::Level), |_, fd, app: &mut App| {
+                    for sig in signals::drain(fd.as_raw_fd()) {
+                        eprintln!("{}: disconnecting (ended within {} s)", signals::name(sig), signals::GRACE_S);
+                        app.end_by_signal();
+                    }
+                    Ok(PostAction::Continue)
+                })
+                .map_err(|e| format!("event loop: {e}"))?;
+        }
+        Err(e) => eprintln!("warning: signals end the session at once: {e}"),
+    }
     let shared = Arc::new(Shared { desktop: Mutex::new(Default::default()), paint_queued: AtomicBool::new(false), frames: Default::default(), gfx_queued: Default::default(), gfx_bytes: Default::default(), closing: AtomicBool::new(false), audio: Default::default(), times: Default::default(), gpu_pipeline: AtomicBool::new(false) });
     let mut app = App::new(&conn, &globals, &qh, event_loop.handle(), shared.clone())?;
     // Two roundtrips: one for the globals' initial events, one for the outputs' details.

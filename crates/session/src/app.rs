@@ -1501,6 +1501,17 @@ impl CompositorHandler for App {
     }
 }
 
+impl App {
+    /// A signal asked the session to end (`signals`): disconnect, as closing the window
+    /// does, or end at once before there is a session.
+    pub fn end_by_signal(&mut self) {
+        match &self.session {
+            Some(s) => s.disconnect(),
+            None => self.ended = Some(DisconnectReason::Local),
+        }
+    }
+}
+
 impl WindowHandler for App {
     /// Closing the window disconnects; the loop exits when the session reports it ended.
     fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, window: &Window) {
