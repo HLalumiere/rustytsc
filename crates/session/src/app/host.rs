@@ -1013,9 +1013,14 @@ impl App {
             eprintln!("host: reading the tab's picture: {e}");
             if let Some(b) = h.bufs.get_mut(r.buffer) {
                 b.busy = false;
-                b.stale.extend(r.rects);
+                for x in r.rects {
+                    add_damage(&mut b.stale, x);
+                }
             }
-            h.unsent.extend(r.damage);
+            // Through add_damage, so a frame never lists more than the app takes.
+            for x in r.damage {
+                add_damage(&mut h.unsent, x);
+            }
             return true;
         }
         let spent = r.spent_ns + started.elapsed().as_nanos() as u64;

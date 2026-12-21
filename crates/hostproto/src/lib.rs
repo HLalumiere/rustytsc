@@ -52,6 +52,15 @@ pub const MAX_FDS: usize = 4;
 /// The longest string (a MIME type, a title, a cursor name).
 pub const MAX_STRING: usize = 4096;
 
+/// The most rectangles a [`ToApp::Frame`] lists: a session collapses more into the box
+/// around them, and the app makes a GL upload of each.
+pub const MAX_DAMAGE: usize = 64;
+
+/// The most MIME types a session's clipboard offers ([`ToApp::ClipOffer`]): its few
+/// kinds and the owner mark. The app keeps each one for the process's life (GDK
+/// interns them) and offers them all on the desktop's clipboard.
+pub const MAX_MIMES: usize = 64;
+
 const HEADER: usize = 6;
 
 /// The tags of [`ToApp::ClipData`] and [`ToSession::ClipData`], which [`ClipChunk`] also
@@ -654,6 +663,9 @@ impl Message for ToApp {
                 let pool = r.u32()?;
                 let buffer = r.u8()?;
                 let n = r.count(16)?;
+                if n > MAX_DAMAGE {
+                    return bad("too many damaged rectangles");
+                }
                 let damage = (0..n).map(|_| r.rect()).collect::<Result<_, _>>()?;
                 ToApp::Frame { pool, buffer, damage }
             }
@@ -679,7 +691,13 @@ impl Message for ToApp {
                 check_image(width, height, &pixels)?;
                 ToApp::Overlay { x, y, width, height, pixels }
             }
-            8 => ToApp::ClipOffer { mimes: r.strs()? },
+            8 => {
+                let mimes = r.strs()?;
+                if mimes.len() > MAX_MIMES || mimes.iter().any(String::is_empty) {
+                    return bad("too many clipboard types, or an empty one");
+                }
+                ToApp::ClipOffer { mimes }
+            }
             APP_CLIP_DATA => {
                 let (mime, data, more) = (r.str()?, r.bytes()?, r.bool()?);
                 if data.len() > CLIP_CHUNK {
@@ -1093,6 +1111,7 @@ impl Channel {
     pub fn try_next<M: Message>(&mut self) -> Result<Option<M>, Error> {
         let rest = &self.buf[self.at..];
         if rest.len() < HEADER {
+            self.check_spare_fds()?;
             return Ok(None);
         }
         let len = u32::from_le_bytes(rest[..4].try_into().expect("4 bytes")) as usize;
@@ -1100,6 +1119,7 @@ impl Channel {
             return bad("message length out of range");
         }
         if rest.len() < 4 + len {
+            self.check_spare_fds()?;
             return Ok(None);
         }
         let (tag, nfds) = (rest[4], rest[5] as usize);
@@ -1117,6 +1137,19 @@ impl Channel {
             self.at = 0;
         }
         m.map(Some)
+    }
+
+    /// With no whole message left: refuse descriptors no message can take. A message's
+    /// descriptors arrive with its first bytes (Linux's stream recvmsg stops after the
+    /// piece that carries them, and a pool goes in one sendmsg), so only the message not
+    /// read whole yet may own pending ones, at most [`MAX_FDS`]; with nothing unread,
+    /// none. Without this, descriptors sent beside messages that claim none would pile
+    /// up for the channel's life, until the process runs out.
+    fn check_spare_fds(&self) -> Result<(), Error> {
+        if self.fds.len() > MAX_FDS || (self.at == self.buf.len() && !self.fds.is_empty()) {
+            return bad("descriptors no message carries");
+        }
+        Ok(())
     }
 
     /// The next message, reading as needed (blocking).
@@ -1384,6 +1417,57 @@ mod tests {
         let info = BufferInfo { width: 4, height: 4, stride: 16, format: fourcc::XRGB8888, offset: 0, modifier: 0 };
         let (bytes, _) = frame(&ToApp::Buffers { serial: 1, kind: BufferKind::Shm, buffers: vec![info], fds: vec![b.into()] }).unwrap();
         assert!(ToApp::decode(2, &bytes[HEADER..], Vec::new()).is_err());
+    }
+
+    /// A frame or clipboard offer longer than an honest session sends is refused.
+    #[test]
+    fn long_lists_to_the_app_are_refused() {
+        let rects = |n| ToApp::Frame { pool: 1, buffer: 0, damage: vec![Rect { x: 0, y: 0, width: 1, height: 1 }; n] };
+        let decode = |m: &ToApp| {
+            let (b, _) = frame(m).unwrap();
+            ToApp::decode(b[4], &b[HEADER..], Vec::new())
+        };
+        assert!(decode(&rects(MAX_DAMAGE)).is_ok());
+        assert!(decode(&rects(MAX_DAMAGE + 1)).is_err());
+        let mimes = |n: usize| ToApp::ClipOffer { mimes: (0..n).map(|i| format!("type/{i}")).collect() };
+        assert!(decode(&mimes(MAX_MIMES)).is_ok());
+        assert!(decode(&mimes(0)).is_ok(), "an empty offer lets the clipboard go");
+        assert!(decode(&mimes(MAX_MIMES + 1)).is_err());
+        assert!(decode(&ToApp::ClipOffer { mimes: vec!["text/plain".into(), String::new()] }).is_err());
+    }
+
+    /// Descriptors beside a message that claims none are refused once no message can
+    /// take them, and so are more than one message carries.
+    #[test]
+    fn descriptors_no_message_takes_are_refused() {
+        let (mut app, sess) = Channel::pair().unwrap();
+        let (bytes, _) = frame(&ToApp::CursorHidden).unwrap();
+        let fd = shm::create("test", 64).unwrap();
+        assert_eq!(send_with_fds(sess.as_raw_fd(), &bytes, &[fd.as_raw_fd()]).unwrap(), bytes.len());
+        assert!(app.fill().unwrap());
+        assert!(matches!(app.try_next::<ToApp>(), Ok(Some(ToApp::CursorHidden))));
+        assert!(matches!(app.try_next::<ToApp>(), Err(Error::Malformed(_))));
+
+        // Part of a message, with more descriptors than any message carries.
+        let (mut app, sess) = Channel::pair().unwrap();
+        let fds: Vec<OwnedFd> = (0..=MAX_FDS).map(|_| shm::create("test", 64).unwrap()).collect();
+        let raw: Vec<RawFd> = fds.iter().map(|f| f.as_raw_fd()).collect();
+        send_with_fds(sess.as_raw_fd(), &bytes[..3], &raw).unwrap();
+        assert!(app.fill().unwrap());
+        assert!(matches!(app.try_next::<ToApp>(), Err(Error::Malformed(_))));
+
+        // A pool's descriptors with the first bytes of its message: they wait for the rest.
+        let (mut app, sess) = Channel::pair().unwrap();
+        let info = BufferInfo { width: 4, height: 4, stride: 16, format: fourcc::XRGB8888, offset: 0, modifier: 0 };
+        let pool = ToApp::Buffers { serial: 1, kind: BufferKind::Shm, buffers: vec![info], fds: vec![shm::create("test", 64).unwrap()] };
+        let (bytes, raw) = frame(&pool).unwrap();
+        send_with_fds(sess.as_raw_fd(), &bytes[..3], &raw).unwrap();
+        assert!(app.fill().unwrap());
+        assert!(matches!(app.try_next::<ToApp>(), Ok(None)));
+        (&sess).write_all(&bytes[3..]).unwrap();
+        assert!(app.fill().unwrap());
+        assert!(matches!(app.try_next::<ToApp>(), Ok(Some(ToApp::Buffers { .. }))));
+        assert!(matches!(app.try_next::<ToApp>(), Ok(None)));
     }
 
     #[test]

@@ -4,8 +4,9 @@
 use freerdp::{Frame, Rect};
 
 /// Above this many pending rectangles they collapse into their bounding box: copying a
-/// few extra pixels is cheaper than tracking hundreds of tiny rects.
-const MAX_RECTS: usize = 64;
+/// few extra pixels is cheaper than tracking hundreds of tiny rects. The tab's frames
+/// list as many at most, which the app holds them to.
+const MAX_RECTS: usize = hostproto::MAX_DAMAGE;
 
 /// Tightly packed BGRA pixels (stride = width * 4) plus the regions changed since the
 /// Wayland side last took them.
