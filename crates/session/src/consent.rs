@@ -22,7 +22,7 @@ pub enum Consent {
 /// The sentence above the summary, by what the signature says.
 fn heading(a: &Assessment) -> &'static str {
     match &a.signature {
-        Signature::Valid { trusted: true, .. } => "This connection file is signed by a publisher this machine trusts. Check that you expected it.",
+        Signature::Valid { trusted: true, .. } => "This connection file is signed by a publisher this machine trusts. A signature says who made the file, not that its remote computer is safe: check that you expected to connect there.",
         Signature::Invalid(_) => "This connection file's signature doesn't hold: it was changed after signing. Don't connect unless you made the change.",
         _ => "The publisher of this connection file can't be identified. A file from an email or a download can send your session, and what you let it reach, to someone else's computer.",
     }
