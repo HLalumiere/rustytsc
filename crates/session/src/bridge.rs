@@ -137,8 +137,8 @@ pub struct Bridge {
     /// level`, after `restrict` and `--set`): 1, "Do not connect", refuses a certificate
     /// that can't be verified without asking.
     pub authentication_level: u32,
-    /// Authentication requests answered so far; the fourth one gives up.
-    pub auth_count: u32,
+    /// Authentication requests answered so far, by kind.
+    pub attempts: Attempts,
     /// Saved credentials: what may be used and what waits to be saved.
     pub keyring: KeyringState,
     /// Server pointer shapes by FreeRDP id, ready to show.
@@ -152,6 +152,34 @@ pub struct Bridge {
     pub location: Option<freerdp::Position>,
     /// The RD Gateway's messages answered so far.
     pub gateway: prompt::GatewaySeen,
+}
+
+/// Credentials requests answered so far, counted apart for the RD Gateway and the remote
+/// computer: the gateway may ask once in every sign-in attempt, and that mustn't use up
+/// the computer's tries. FreeRDP's retries (three attempts) bound the computer's
+/// requests; this only stops a loop.
+#[derive(Debug, Default)]
+pub struct Attempts {
+    server: u32,
+    gateway: u32,
+    /// A request was refused for being one too many.
+    pub gave_up: bool,
+}
+
+impl Attempts {
+    /// Requests of one kind answered before giving up.
+    const MAX: u32 = 3;
+
+    /// Count a request (`gateway`: for the RD Gateway). False, and given up, once it is
+    /// one more than [`Self::MAX`] of its kind.
+    fn admit(&mut self, gateway: bool) -> bool {
+        let n = if gateway { &mut self.gateway } else { &mut self.server };
+        *n += 1;
+        if *n > Self::MAX {
+            self.gave_up = true;
+        }
+        !self.gave_up
+    }
 }
 
 /// The session's use of the keyring (see [`crate::keyring`]).
@@ -223,8 +251,7 @@ impl Handler for Bridge {
     /// The runner's credentials, else the keyring's (once per host), else a prompt that
     /// offers to remember what was typed; give up after two rejected attempts.
     fn authenticate(&mut self, req: &AuthRequest) -> Option<Credentials> {
-        self.auth_count += 1;
-        if self.auth_count > 3 {
+        if !self.attempts.admit(req.reason == AuthReason::Gateway) {
             eprintln!("Too many failed attempts.");
             return None;
         }
@@ -268,6 +295,11 @@ impl Handler for Bridge {
             self.keyring.to_save.push((t, keyring::Saved { user, password: password.clone() }));
         }
         Some(c)
+    }
+
+    /// A `None` from `authenticate` was too many attempts, not the user cancelling.
+    fn gave_up(&self) -> bool {
+        self.attempts.gave_up
     }
 
     /// Prompt on the terminal; rejects without one. FreeRDP calls this only for a
@@ -485,6 +517,25 @@ fn logon_failed(err: &LogonError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review 2026-12-20 #8, #19: the gateway's requests don't use up the remote
+    /// computer's tries; one too many of either gives up.
+    #[test]
+    fn gateway_and_server_requests_are_counted_apart() {
+        let mut a = Attempts::default();
+        // Three attempts that each ask the gateway and then the computer.
+        for _ in 0..3 {
+            assert!(a.admit(true) && a.admit(false));
+        }
+        assert!(!a.gave_up);
+        assert!(!a.admit(false));
+        assert!(a.gave_up);
+        let mut a = Attempts::default();
+        for _ in 0..3 {
+            assert!(a.admit(true));
+        }
+        assert!(!a.admit(true) && a.gave_up);
+    }
 
     /// Review 2026-12-20 #3: "Do not connect" refuses without asking; the other levels ask.
     #[test]
