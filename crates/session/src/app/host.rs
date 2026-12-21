@@ -481,6 +481,8 @@ impl App {
         self.test_panel_detached();
         self.drop_notice();
         self.extras.clear();
+        // The surface under the pointer goes: no leave or release will come from it.
+        self.release_buttons();
         self.win = None;
         self.pointer_serial = None;
         if stats {
@@ -581,12 +583,16 @@ impl App {
                     h.locks = Some(u16::from(locks.toggle_flags()));
                     h.focus_in = true;
                 }
+                // Our own window, if the session moves to one, starts from the same
+                // Scroll Lock (its keyboard reports only Num and Caps Lock).
+                self.scroll_lock = locks.scroll;
                 self.host_sync_locks();
             }
             ToSession::Locks(locks) => {
                 if let Some(h) = self.hosted.as_mut() {
                     h.locks = Some(u16::from(locks.toggle_flags()));
                 }
+                self.scroll_lock = locks.scroll;
                 self.host_sync_locks();
             }
             ToSession::Key { code, pressed } => {

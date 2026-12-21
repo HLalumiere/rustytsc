@@ -1371,7 +1371,10 @@ impl App {
         self.send(InputEvent::Key { scancode: sc, down, repeat });
         // The press toggled the server's Scroll Lock. Telling the session loop too keeps
         // it on when the server asks for the lock state again (reconnect, reactivation).
-        if down && !repeat && sc == keymap::SCROLL_LOCK {
+        // Keys from the app's view are not ours to count: the app sends its lock state
+        // after the press (ToSession::Locks), Scroll Lock included.
+        let from_app = self.hosted.as_ref().is_some_and(|h| !h.detached());
+        if down && !repeat && sc == keymap::SCROLL_LOCK && !from_app {
             self.scroll_lock = !self.scroll_lock;
             self.send_locks(false);
         }
