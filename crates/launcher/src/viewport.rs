@@ -178,6 +178,9 @@ struct Inner {
     focused: Cell<bool>,
     /// The window whose shortcuts we hold, to give them back.
     inhibited: RefCell<Option<gdk::Toplevel>>,
+    /// The area got no GLES 3 context (or couldn't set it up): the session is asked to
+    /// show itself in a window of its own instead.
+    gl_failed: Cell<bool>,
     /// The keyboard whose lock keys the session follows, and our watches on them.
     lock_watch: RefCell<Option<(gdk::Device, Vec<glib::SignalHandlerId>)>>,
 }
@@ -263,6 +266,7 @@ impl Viewport {
             capture: Cell::new(false),
             focused: Cell::new(false),
             inhibited: RefCell::new(None),
+            gl_failed: Cell::new(false),
             lock_watch: RefCell::new(None),
         });
         let v = Viewport { inner };
@@ -313,7 +317,8 @@ impl Viewport {
 
     /// Called with the session's first message: whether it shows itself in windows of
     /// its own (several monitors, RemoteApp) rather than here, and whether it asks for
-    /// full screen.
+    /// full screen. Called again with `true` once the session has moved to a window of
+    /// its own because this view can't draw (no OpenGL ES 3): its place can go.
     pub fn on_hello(&self, f: impl Fn(bool, bool) + 'static) {
         *self.inner.on_hello.borrow_mut() = Some(Box::new(f));
     }
@@ -653,6 +658,16 @@ impl Viewport {
                         f(false);
                     }
                 }
+                // Moved because we can't draw it: its blank tab or window goes, the link
+                // stays (as for a session that shows itself from the start).
+                if inner.gl_failed.get() {
+                    if let Some(f) = inner.on_hello.borrow().as_ref() {
+                        f(true, false);
+                    }
+                    if let Some(w) = crate::session_window::window_of(inner.area.upcast_ref::<gtk::Widget>()) {
+                        w.destroy();
+                    }
+                }
             }
             ToApp::WantAttach => {
                 if let Some(f) = inner.on_want_attach.borrow().as_ref() {
@@ -717,14 +732,27 @@ impl Viewport {
         let weak = Rc::downgrade(&self.inner);
         area.connect_realize(move |a| {
             a.make_current();
-            if let Some(e) = a.error() {
-                eprintln!("tab: no OpenGL ES for the tab: {e}");
-                return;
-            }
             let Some(inner) = weak.upgrade() else { return };
-            match unsafe { setup() } {
-                Ok(gl) => *inner.gl.borrow_mut() = Some(gl),
-                Err(e) => eprintln!("tab: {e}"),
+            let failed = match a.error() {
+                Some(e) => Some(format!("no OpenGL ES 3 for the tab: {e}")),
+                None => match unsafe { setup() } {
+                    Ok(gl) => {
+                        *inner.gl.borrow_mut() = Some(gl);
+                        None
+                    }
+                    Err(e) => Some(e),
+                },
+            };
+            if let Some(e) = failed {
+                // Nothing could be drawn here: the session shows itself in a window of
+                // its own, which falls back to shared memory by itself.
+                eprintln!("tab: {e}; the session moves to a window of its own");
+                inner.gl_failed.set(true);
+                let me = Viewport { inner };
+                if !me.inner.detached.get() {
+                    me.send(&ToSession::Detach(hostproto::Detach::Window));
+                }
+                return;
             }
             // A new texture (the widget moved to another window): draw the picture on
             // screen again, whole, unless a newer one waits.

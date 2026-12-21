@@ -519,8 +519,12 @@ impl App {
         // The monitors' own sizes again (one followed the app's view).
         self.relayout();
         self.start_fullscreen = fullscreen;
-        let qh = self.qh();
-        self.create_window(&qh);
+        // Not connected yet (the app's view can't draw and sent us off at once): the
+        // window comes when it connects, as without a tab.
+        if self.shared.desktop().width > 0 {
+            let qh = self.qh();
+            self.create_window(&qh);
+        }
         if stats {
             self.toggle_overlay();
         }
