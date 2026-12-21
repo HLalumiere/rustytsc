@@ -689,6 +689,9 @@ fn check(opts: &cli::Options, file: Option<&RdpFile>) -> String {
     let mut out = format!("{summary}\n");
     if file.is_none() {
         out += "No connection file: the client's defaults apply.\n";
+    } else if let Some(address) = unreadable_address(&eff) {
+        // As `run` refuses it, trusted or not, before anyone is asked.
+        out += &format!("Refused: the file's address can't be read ({}), so it doesn't connect.\n", prompt::clean(&address, false));
     } else if opts.trust_file {
         out += "Trusted (--trust-file): the file is applied as written.\n";
     } else {
@@ -843,6 +846,16 @@ mod tests {
         assert_eq!(unreadable("full address:s:a.example:3389x\n", &["/v:b.example"]), None);
         assert_eq!(unreadable("full address:s:a.example:3390\n", &[]), None);
         assert_eq!(unreadable("full address:s:\n", &[]), None, "no computer: reported later as none given");
+        // --check says so too, in place of what the consent would do, trusted or not.
+        let f = RdpFile::parse_str("full address:s:host:3389x\n");
+        for args in [&["f.rdp", "--check"][..], &["f.rdp", "--check", "--trust-file"], &["f.rdp", "--check", "--connect-untrusted"]] {
+            let out = check(&cli::parse(args.iter().map(|a| a.to_string())).unwrap(), Some(&f));
+            assert!(out.contains("Refused: the file's address can't be read (host:3389x), so it doesn't connect.\n"), "{out}");
+            assert!(!out.contains("Asks before connecting") && !out.contains("Trusted (--trust-file)") && !out.contains("without asking"), "{out}");
+        }
+        // (/public: no answer kept on this machine is looked up.)
+        let o = cli::parse(["f.rdp", "--check", "/public", "/v:b.example"].map(String::from)).unwrap();
+        assert!(check(&o, Some(&f)).contains("Asks before connecting.\n"));
     }
 
     /// Review 2026-12-20 #43: `--allow` wins over a remembered answer, both ways.
