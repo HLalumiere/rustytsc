@@ -17,7 +17,7 @@ The whole live test in run order: 81 groups, one connection each. Each group lis
 
 ## Have ready
 - Nothing for the test-server groups: the runner builds the server the first time (`scripts/test-server.sh --build-only`, a few minutes).
-- The launcher, for groups 45 to 71: `bash scripts/cargo.sh build -p rustytsc`.
+- The launcher, for groups 45 to 71 and for the tab steps of E2 and D6: `bash scripts/cargo.sh build -p rustytsc`.
 - For B10, rustytsc's desktop entry: `sudo bash scripts/install-desktop.sh` (on WSL, then `wsl --shutdown` once).
 - For J1, a local printer: on WSL, `sudo apt-get install cups printer-driver-cups-pdf` (a `PDF` printer writing to `~/PDF`).
 - For L1 a camera; for L3 a USB device your user can write to (on WSL through usbipd-win; see LIVE-TESTS.md, section L).

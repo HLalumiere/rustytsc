@@ -251,7 +251,7 @@ You can stop and resume (`run.sh --resume`), or run chosen cases again (`run.sh 
 | Id | Setup | You do | Pass when | Auto | Requires |
 |---|---|---|---|---|---|
 | E1 keyboard | windowed | Type in Notepad: letters, symbols, AltGr characters, dead keys, arrows, function keys | The server's layout produces the right characters; nothing sticks after switching focus | | |
-| E2 lock keys | | Toggle Caps, Num and Scroll Lock locally, then click into the window | Remote lock state matches | | |
+| E2 lock keys | | Toggle Caps, Num and Scroll Lock locally, then click into the window; then in a tab of the rustytsc app (`RUSTYTSC_DEBUG=host`), press each lock key twice, typing after each | Remote lock state matches; in the tab each key turns its lock on, then off, on the remote too, and the log shows each `host: Locks` line after its key's `host: Key` lines | | |
 | E3 mouse | | Left, right and middle click; vertical and horizontal wheel; back and forward buttons | All work in the remote (Explorer back and forward too) | | |
 | E4 shortcuts local | `keyboardhook:i:0` | Alt+Tab | Goes to the local desktop | | |
 | E5 shortcuts remote | `keyboardhook:i:1`, then `:2` in fullscreen | Alt+Tab, the Windows key | They reach the remote; with `:2` only in fullscreen | | shortcut-inhibit |

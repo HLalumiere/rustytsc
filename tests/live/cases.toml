@@ -649,13 +649,17 @@ expect = [
 ]
 
 # In part unattended: Num and Caps Lock changed elsewhere reach the server on return:
-# scripts/input-smoke.sh. Scroll Lock (not synced) stays live.
+# scripts/input-smoke.sh. Scroll Lock (not synced) stays live, and so do lock keys
+# pressed in a tab: the app tells the session of the change after the key (review
+# 2026-12-20 #10, #50), which input-smoke.sh doesn't drive.
 [[case]]
 id = "E2"
 area = "input"
 title = "Lock keys"
 expect = [
     { see = "The remote's lock state matches yours.", do = ["Outside the window, toggle Caps Lock and Num Lock.", "Click into the session and type."] },
+    { see = "In a tab, each lock key turns its lock on, then off, on the remote too.", do = ["Start the rustytsc app with RUSTYTSC_DEBUG=host, connect in a tab, open Notepad.", "Press Caps Lock, type; press it again, type.", "The same with Num Lock (keypad digits) and Scroll Lock (osk.exe lights ScrLk)."] },
+    "The session's log shows each \"host: Locks\" line after the \"host: Key\" lines of its key.",
 ]
 
 # In part unattended: every button, a chord, the wheel both ways and touchpad scrolling
