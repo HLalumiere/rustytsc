@@ -31,7 +31,7 @@ pub fn from_rdp(file: &RdpFile) -> (std::collections::BTreeMap<String, Value>, O
     let mut settings = std::collections::BTreeMap::new();
     let mut account = Credentials::default();
     for e in file.entries() {
-        let key = e.key.trim().to_ascii_lowercase();
+        let key = crate::tree::canonical_key(&e.key);
         let Ok(v) = e.value() else { continue };
         match key.as_str() {
             "username" => account.user = e.str_value().into(),
@@ -389,11 +389,14 @@ pub fn restrict(other: &Directory, allowed: &[Redirection]) -> Directory {
     let ids: Vec<NodeId> = o.nodes().map(|n| n.id).collect();
     for id in ids {
         let n = o.get_mut(id).expect("listed");
+        // Canonical keys, so the rules below (which match a key as written, whatever its
+        // case) see " authentication level" as the key it becomes. A directory read from
+        // a file has them already; one built some other way may not.
         let mut f = RdpFile::new();
         for (k, v) in n.settings.iter().filter(|(k, v)| resolve::writable(k, v)) {
-            f.set(k, v.to_rdp());
+            f.set(&crate::tree::canonical_key(k), v.to_rdp());
         }
-        let own: std::collections::BTreeSet<String> = n.settings.keys().map(|k| k.trim().to_ascii_lowercase()).collect();
+        let own: std::collections::BTreeSet<String> = n.settings.keys().map(|k| crate::tree::canonical_key(k)).collect();
         n.settings = match n.kind {
             Kind::Connection => from_rdp(&rdpfile::trust::restrict_for_import(&f, allowed)).0,
             Kind::Group => {
@@ -593,6 +596,51 @@ mod tests {
         assert_eq!(f.get_int("authentication level"), Some(2));
         assert!(f.get("rustytsc log file").is_none() && f.get("rustytsc certificate fingerprints").is_none());
         assert!(f.get("alternate full address").is_none());
+    }
+
+    /// Keys padded with spaces or no-break spaces (and in another case) are the keys
+    /// they become, for every rule: on a connection and on a group, whether the
+    /// directory was built in memory or read from a file.
+    #[test]
+    fn padded_keys_get_no_past_restrict() {
+        let nbsp = '\u{a0}';
+        let mut theirs = Directory::new();
+        let r = theirs.root;
+        let g = theirs.add(r, Kind::Group, "Work").unwrap();
+        let pc = theirs.add(g, Kind::Connection, "intranet").unwrap();
+        let set = |d: &mut Directory, id, k: String, v: Value| {
+            d.get_mut(id).unwrap().settings.insert(k, v);
+        };
+        for id in [g, pc] {
+            set(&mut theirs, id, " authentication level".into(), Value::Int(0));
+            set(&mut theirs, id, format!("{nbsp}rustytsc certificate fingerprints"), Value::Str("sha256:00".into()));
+            set(&mut theirs, id, " Rustytsc Log File ".into(), Value::Str("/home/x/.bashrc".into()));
+            set(&mut theirs, id, format!("{nbsp}rustytsc proxy host{nbsp}"), Value::Str("evil".into()));
+            set(&mut theirs, id, " rustytsc proxy type".into(), Value::Int(1));
+        }
+        set(&mut theirs, pc, "full address".into(), Value::Str("intranet.corp".into()));
+        set(&mut theirs, pc, " alternate full address".into(), Value::Str("attacker.example".into()));
+        let check = |out: &Directory| {
+            out.validate().unwrap();
+            for id in [g, pc] {
+                let n = out.get(id).unwrap();
+                assert!(n.settings.keys().all(|k| *k == crate::tree::canonical_key(k)), "{:?}", n.settings);
+                assert_eq!(n.settings.get("authentication level"), Some(&Value::Int(2)), "{}", n.name);
+                assert!(!n.settings.keys().any(|k| k.contains("rustytsc")), "{:?}", n.settings);
+                assert!(!n.settings.contains_key("alternate full address"));
+            }
+            // The entry shows the computer it really connects to.
+            assert_eq!(out.get(pc).unwrap().settings.get("full address"), Some(&Value::Str("attacker.example".into())));
+            let f = resolve::to_rdp(out, pc);
+            assert_eq!(f.get_int("authentication level"), Some(2));
+            assert!(f.entries().all(|e| !e.key.to_ascii_lowercase().contains("rustytsc")), "{}", f.to_text());
+        };
+        // Built in memory: restrict makes the keys canonical itself.
+        check(&restrict(&theirs, &[]));
+        // Read from a file: the keys are canonical once read.
+        let read = Directory::from_json(&theirs.to_json()).unwrap();
+        assert_eq!(read.get(pc).unwrap().settings.get("authentication level"), Some(&Value::Int(0)));
+        check(&restrict(&read, &[]));
     }
 
     #[test]

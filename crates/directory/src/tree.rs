@@ -141,14 +141,44 @@ pub struct Node {
     pub colour: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub notes: String,
-    /// `.rdp` keys (lower case) this node sets; the rest it inherits.
-    #[serde(default)]
+    /// `.rdp` keys (trimmed, lower case: see [`canonical_key`]) this node sets; the rest
+    /// it inherits.
+    #[serde(default, deserialize_with = "canonical_settings")]
     pub settings: BTreeMap<String, Value>,
     /// `None`: inherited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<Credentials>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gateway: Option<Credentials>,
+}
+
+/// A setting's key as the directory keeps it: trimmed (Unicode white space, so a
+/// no-break space too, as `.rdp` files are read) and in ASCII lower case, the way
+/// `rdpfile` compares keys. Every rule that reads or drops a key (`restrict`,
+/// inheritance, the session's file) looks for that spelling only.
+pub fn canonical_key(key: &str) -> String {
+    key.trim().to_ascii_lowercase()
+}
+
+/// A node's settings as a file holds them, with every key made canonical. A file someone
+/// else wrote could otherwise hide a key from those rules behind a space before it, or
+/// let a key in another case override the same key above it. Two spellings of one key:
+/// the canonical one wins, else the first in the map's (sorted) order.
+fn canonical_settings<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<String, Value>, D::Error> {
+    let read = BTreeMap::<String, Value>::deserialize(d)?;
+    if read.keys().all(|k| *k == canonical_key(k)) {
+        return Ok(read);
+    }
+    let mut out = BTreeMap::new();
+    for (k, v) in read {
+        let c = canonical_key(&k);
+        if c == k {
+            out.insert(c, v);
+        } else {
+            out.entry(c).or_insert(v);
+        }
+    }
+    Ok(out)
 }
 
 impl Node {
@@ -962,5 +992,23 @@ mod tests {
         let n = d.get(c).unwrap();
         assert_eq!(n.settings.get("use multimon"), Some(&Value::Int(1)));
         assert!(n.server.is_none() && n.notes.is_empty());
+    }
+
+    /// Setting keys come out of a file trimmed and in lower case; of two spellings of
+    /// one key, the canonical one wins. An entry's own key in another case no longer
+    /// loses to the same key above it (review 2026-12-20 #39).
+    #[test]
+    fn setting_keys_are_canonical_once_read() {
+        let root = NodeId::new();
+        let c = NodeId::new();
+        let json = format!(
+            r#"{{"version":1,"root":"{root}","nodes":[{{"id":"{root}","parent":null,"kind":"group","name":"","settings":{{"full address":"b"}}}},{{"id":"{c}","parent":"{root}","kind":"connection","name":"pc","settings":{{"Full Address":"a"," Use Multimon\u00a0":1,"audiomode":2,"AudioMode":1}}}}]}}"#
+        );
+        let d = Directory::from_json(json.as_bytes()).unwrap();
+        let n = d.get(c).unwrap();
+        assert_eq!(n.settings.keys().map(String::as_str).collect::<Vec<_>>(), ["audiomode", "full address", "use multimon"]);
+        assert_eq!(n.settings.get("audiomode"), Some(&Value::Int(2)));
+        assert_eq!(crate::resolve::to_rdp(&d, c).get_str("full address"), Some("a"));
+        assert_eq!(crate::resolve::setting(&d, c, "full address").map(|s| s.0), Some(Value::Str("a".into())));
     }
 }
