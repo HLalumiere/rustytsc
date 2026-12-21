@@ -107,13 +107,13 @@ mind, and please report bugs, especially security ones.
 
 ## Status
 
-Version **0.86.22**, a beta: about 86 % of the whole project is done. Today you can:
+Version **1.0.0**, the first release. Today you can:
 - connect in a window, a tab or full screen, on one or several monitors, with GPU rendering and H.264 video;
 - redirect sound, the microphone, the clipboard (text, HTML, RTF, images and files), drives, printers, cameras and USB devices;
 - run remote programs in windows of their own (RemoteApp);
 - keep your connections in the manager's encrypted directory.
 
-Still to come: smart cards, the RD Gateway (built, not tested yet), enterprise sign-in and Flathub; after 1.0, VNC and SPICE connections. Some features are built but still need a check on a Linux desktop without WSL. The [Roadmap](https://github.com/HLalumiere/rustytsc/wiki/Roadmap) has the details.
+Still to come: smart cards, the RD Gateway (built, not tested yet), enterprise sign-in and Flathub; later, VNC and SPICE connections. Some features are built but still need a check on a Linux desktop without WSL. The [Roadmap](https://github.com/HLalumiere/rustytsc/wiki/Roadmap) has the details.
 
 ## Installing
 
@@ -149,7 +149,7 @@ The [wiki](https://github.com/HLalumiere/rustytsc/wiki) is the manual:
 - **Help:** [Troubleshooting](https://github.com/HLalumiere/rustytsc/wiki/Troubleshooting), [Roadmap](https://github.com/HLalumiere/rustytsc/wiki/Roadmap).
 - **Project:** [Development](https://github.com/HLalumiere/rustytsc/wiki/Development), [Credits](https://github.com/HLalumiere/rustytsc/wiki/Credits).
 
-The design and progress notes stay in the repository: [docs/PLAN.md](docs/PLAN.md), [docs/STATUS.md](docs/STATUS.md), [docs/LIVE-TESTS.md](docs/LIVE-TESTS.md) and, for after 1.0, [docs/PROTOCOLS-PLAN.md](docs/PROTOCOLS-PLAN.md).
+The design and progress notes stay in the repository: [docs/PLAN.md](docs/PLAN.md), [docs/STATUS.md](docs/STATUS.md), [docs/LIVE-TESTS.md](docs/LIVE-TESTS.md) and, for VNC and SPICE, [docs/PROTOCOLS-PLAN.md](docs/PROTOCOLS-PLAN.md).
 
 ## Contributing
 

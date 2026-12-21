@@ -425,11 +425,11 @@ play_lines() { since "$W/rt-server.log" "$1" | grep -a "^rt-server: connection $
 # (at most M), H held) with more than 3 in flight (a frame's way there and back at 30 a
 # second: 1 or 2; the server holds at 4), any held, or acknowledged short of sent by more
 # than 2; "no play lines" with none. The play's first second may reach 4 in flight
-# (none held): its first frames are the slowest to draw (CI draws in software).
+# and hold there: its first frames are the slowest to draw (CI draws in software).
 unpaced() {
     grep -aqE '^play: [0-9]+ s: ' <<< "$1" || { echo "no play lines"; return; }
     grep -aE '^play: [0-9]+ s: ' <<< "$1" | awk '{ s=$4; a=$7; m=$14; sub(/\),?/, "", m); h=$15
-        if ((m + 0 > 3 && !($2 == 1 && m + 0 <= 4)) || h + 0 > 0 || a + 2 < s) print }' | head -2
+        if ((m + 0 > 3 && !($2 == 1 && m + 0 <= 4)) || (h + 0 > 0 && $2 != 1) || a + 2 < s) print }' | head -2
 }
 # paced WHAT LINES: none unpaced.
 paced() {
