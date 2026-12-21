@@ -930,18 +930,25 @@ impl App {
             // A Reading only for a read that started, so that each GPU read stays paired
             // with its own buffer and damage (host_finish_one takes the oldest of each).
             let started_read = g.start_read(src, size, place, &rects);
-            if let Err(e) = &started_read {
-                eprintln!("host: drawing the tab: {e}");
-            }
             if let Ok(true) = started_read {
                 h.reading.push_back(Reading { pool: h.pool, buffer: i, rects, damage, started, spent_ns: started.elapsed().as_nanos() as u64 });
                 self.host_poll_soon();
-            } else {
-                // Nothing in flight (no desktop texture yet, or a failure): the buffer
-                // and what it lacks stay as they were, for the next present.
-                h.bufs[i].busy = false;
-                h.bufs[i].stale = rects;
-                h.unsent = damage;
+                return;
+            }
+            // Nothing in flight (no desktop texture yet, or a failure): the buffer and
+            // what it lacks stay as they were, for the next present.
+            h.bufs[i].busy = false;
+            h.bufs[i].stale = rects;
+            h.unsent = damage;
+            if let Err(e) = started_read {
+                // A failure would come back with every change (a tab larger than the
+                // GPU's textures, no memory for its buffers): the CPU copy draws the
+                // tab from now on, as shm does for a window (once the graphics
+                // pipeline has the desktop, the session ends instead).
+                self.lose_gpu(&format!("host: drawing the tab: {e}"));
+                if self.gpu.is_none() {
+                    self.host_present();
+                }
             }
             return;
         }
@@ -1027,23 +1034,16 @@ impl App {
         if matches!(done, Ok(false)) {
             return false;
         }
+        if let Err(e) = done {
+            // The GPU failed (lost context, no memory): the CPU copy draws the tab from
+            // now on. The read is gone (finish_read drops it on an error); its Reading
+            // and the others are given back by host_finish_read once no read is left.
+            self.lose_gpu(&format!("host: reading the tab's picture: {e}"));
+            return true;
+        }
         let Some(h) = hosted.as_mut() else { return true };
         let Some(r) = h.reading.pop_front() else { return true };
         if h.detached || r.pool != h.pool {
-            return true;
-        }
-        if let Err(e) = done {
-            eprintln!("host: reading the tab's picture: {e}");
-            if let Some(b) = h.bufs.get_mut(r.buffer) {
-                b.busy = false;
-                for x in r.rects {
-                    add_damage(&mut b.stale, x);
-                }
-            }
-            // Through add_damage, so a frame never lists more than the app takes.
-            for x in r.damage {
-                add_damage(&mut h.unsent, x);
-            }
             return true;
         }
         let spent = r.spent_ns + started.elapsed().as_nanos() as u64;
