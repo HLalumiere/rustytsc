@@ -13,13 +13,17 @@
 //!
 //! One [`Files`] lives in the session state; it holds the helper and a WinPR clipboard
 //! while the channel is connected. [`ClipFiles`] is a cloneable handle for the front end's
-//! helper threads; every use takes the lock, so the channel can't go away mid-call.
+//! helper threads; every use holds the helper (a read lock), so the channel can't go away
+//! mid-call, and only the channel's end waits for them all. The helper's calls on the
+//! remote files are made one at a time, as FreeRDP's own clients make them on the channel
+//! thread; a local folder walk (its tables are its own, locked by FreeRDP) runs beside
+//! them, so a large paste to the server holds up neither the channel nor the session.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
 use crate::clipcopy::{self, Ask};
@@ -55,14 +59,26 @@ fn pending<T>(f: impl FnOnce(&mut Waiting) -> T) -> T {
     f(PENDING.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_with(HashMap::new))
 }
 
-// Both are used only under the Files mutex (and by FreeRDP's own threads, which lock
-// what they share themselves).
+// Freed only under the write lock. Under the read lock, the helper's calls on the remote
+// files and the WinPR clipboard are made under `remote` (one at a time, as FreeRDP's own
+// clients make them on one thread), its local walks under `local`; the two touch
+// different tables of the helper, each locked by FreeRDP itself (and FreeRDP's own
+// threads lock what they share).
 unsafe impl Send for Inner {}
+unsafe impl Sync for Inner {}
 
 /// The file helper for one session (see the module docs).
 #[derive(Default)]
 pub(crate) struct Files {
-    inner: Mutex<Option<Inner>>,
+    inner: RwLock<Option<Inner>>,
+    /// Held for the helper's calls on the server's files and lists (and its flags).
+    remote: Mutex<()>,
+    /// Held for the helper's calls on the local files (a walk of the folders copied).
+    local: Mutex<()>,
+    /// The capability flags to announce, 0 without the helper (read without a lock).
+    flags: AtomicU32,
+    /// The server's general capability flags.
+    remote_flags: AtomicU32,
     /// The folder of the last paste copied here (removed at the next, and when the
     /// channel goes).
     last_paste: Mutex<Option<clipcopy::Folder>>,
@@ -71,8 +87,14 @@ pub(crate) struct Files {
 }
 
 impl Files {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Inner>> {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    /// The helper, held (shared) for a call.
+    fn lock(&self) -> RwLockReadGuard<'_, Option<Inner>> {
+        self.inner.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Held for a call of the helper on the server's files (see `remote`).
+    fn remote(&self) -> MutexGuard<'_, ()> {
+        self.remote.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The channel connected: make the helper and hook it into `cliprdr` (which takes
@@ -97,7 +119,10 @@ impl Files {
         // The helper's response callback, behind ours (see the module docs).
         *HELPER_RESPONSE.lock().unwrap_or_else(PoisonError::into_inner) = (*cliprdr).ServerFileContentsResponse;
         (*cliprdr).ServerFileContentsResponse = Some(file_contents_response);
-        *self.lock() = Some(Inner { file, clip, cliprdr });
+        let mut g = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        self.remote_flags.store(0, Ordering::Release);
+        self.flags.store(sys::cliprdr_file_context_current_flags(file), Ordering::Release);
+        *g = Some(Inner { file, clip, cliprdr });
         true
     }
 
@@ -111,7 +136,8 @@ impl Files {
         // helper's lock for each request, so neither lock is held while waiting for it.
         self.lists.fetch_add(1, Ordering::AcqRel);
         pending(|p| p.clear());
-        let taken = self.lock().take();
+        self.flags.store(0, Ordering::Release);
+        let taken = self.inner.write().unwrap_or_else(PoisonError::into_inner).take();
         if let Some(i) = taken {
             sys::cliprdr_file_context_uninit(i.file, cliprdr);
             sys::cliprdr_file_context_free(i.file);
@@ -123,14 +149,17 @@ impl Files {
 
     /// Capability flags to announce (stream file clipping and friends), 0 without files.
     pub(crate) fn flags(&self) -> u32 {
-        self.lock().as_ref().map_or(0, |i| unsafe { sys::cliprdr_file_context_current_flags(i.file) })
+        self.flags.load(Ordering::Acquire)
     }
 
     /// The server's general capability flags.
     pub(crate) fn set_remote_flags(&self, flags: u32) {
         if let Some(i) = self.lock().as_ref() {
+            let _r = self.remote();
             unsafe {
                 let _ = sys::cliprdr_file_context_remote_set_flags(i.file, flags);
+                self.remote_flags.store(flags, Ordering::Release);
+                self.flags.store(sys::cliprdr_file_context_current_flags(i.file), Ordering::Release);
             }
         }
     }
@@ -141,6 +170,7 @@ impl Files {
         self.lists.fetch_add(1, Ordering::AcqRel);
         pending(|p| p.clear());
         if let Some(i) = self.lock().as_ref() {
+            let _r = self.remote();
             unsafe {
                 let _ = sys::cliprdr_file_context_notify_new_server_format_list(i.file);
             }
@@ -156,6 +186,9 @@ impl Files {
     /// We sent a new format list (forget the old local files).
     pub(crate) fn client_list_changed(&self) {
         if let Some(i) = self.lock().as_ref() {
+            // It clears the helper's entries for the server's files (its remote side),
+            // not the list of local files a walk may be filling.
+            let _r = self.remote();
             unsafe {
                 let _ = sys::cliprdr_file_context_notify_new_client_format_list(i.file);
             }
@@ -187,7 +220,7 @@ impl ClipFiles {
     /// Files can be pasted locally: the channel is up and both sides do file copy
     /// (through FreeRDP's FUSE mount, or copied when pasted where it can't be made).
     pub fn available(&self) -> bool {
-        self.0.lock().as_ref().is_some_and(|i| unsafe { sys::cliprdr_file_context_current_flags(i.file) != 0 })
+        self.0.flags() != 0
     }
 
     /// The server's file list (its "FileGroupDescriptorW" data) as a local
@@ -227,6 +260,7 @@ impl ClipFiles {
         let names: Vec<&str> = listed.iter().filter(|l| l.entry.parts.len() == 1).map(|l| l.entry.parts[0].as_str()).collect();
         let g = self.0.lock();
         let i = g.as_ref()?;
+        let _r = self.0.remote();
         // Checked again under the lock: a new list counted after this is told to the
         // helper only once the lock is free, and then drops what is set here.
         if self.0.list() != of {
@@ -341,46 +375,59 @@ impl ClipFiles {
 
     /// A local `text/uri-list` as the packed file list the server asks for; the helper
     /// keeps the files to answer the server's reads. `None` if no local file converts.
+    /// Both walk the folders listed, which can take long: neither holds up the helper's
+    /// other calls (see the module docs).
     pub fn files_for_server(&self, uri_list: &[u8]) -> Option<Vec<u8>> {
         if uri_list.is_empty() || uri_list.len() > MAX_LIST {
             return None;
         }
-        let g = self.0.lock();
-        let i = g.as_ref()?;
-        unsafe {
-            sys::ClipboardLock(i.clip);
-            let out = (|| {
-                if sys::cliprdr_file_context_update_client_data(i.file, uri_list.as_ptr().cast(), uri_list.len()) == 0 {
-                    return None;
-                }
-                let from = sys::ClipboardRegisterFormat(i.clip, c"text/uri-list".as_ptr());
-                let to = sys::ClipboardRegisterFormat(i.clip, c"FileGroupDescriptorW".as_ptr());
-                if sys::ClipboardSetData(i.clip, from, uri_list.as_ptr().cast(), uri_list.len() as u32) == 0 {
-                    return None;
-                }
-                let descriptors = take(i.clip, to)?;
-                let size = std::mem::size_of::<sys::FILEDESCRIPTORW>();
-                let count = descriptors.len() / size;
-                if count == 0 {
-                    return None;
-                }
-                let flags = sys::cliprdr_file_context_remote_get_flags(i.file);
-                let mut data: *mut u8 = std::ptr::null_mut();
-                let mut len = 0u32;
-                // The descriptors are copied out of WinPR's buffer, so they may be unaligned.
-                let aligned: Vec<sys::FILEDESCRIPTORW> =
-                    descriptors.chunks_exact(size).map(|c| std::ptr::read_unaligned(c.as_ptr().cast())).collect();
-                if sys::cliprdr_serialize_file_list_ex(flags, aligned.as_ptr(), count as u32, &mut data, &mut len) != 0 || data.is_null() {
-                    return None;
-                }
-                let v = std::slice::from_raw_parts(data, len as usize).to_vec();
-                libc_free(data.cast());
-                Some(v)
-            })();
-            sys::ClipboardEmpty(i.clip);
-            sys::ClipboardUnlock(i.clip);
-            out
+        {
+            let g = self.0.lock();
+            let i = g.as_ref()?;
+            let _l = self.0.local.lock().unwrap_or_else(PoisonError::into_inner);
+            if unsafe { sys::cliprdr_file_context_update_client_data(i.file, uri_list.as_ptr().cast(), uri_list.len()) } == 0 {
+                return None;
+            }
         }
+        packed_list(uri_list, self.0.remote_flags.load(Ordering::Acquire))
+    }
+}
+
+/// A local `text/uri-list` as the packed file list for a server with general capability
+/// flags `flags`, by a WinPR clipboard of this call's own (it needs nothing of the
+/// helper, so no lock). `None` if no local file converts.
+fn packed_list(uri_list: &[u8], flags: u32) -> Option<Vec<u8>> {
+    unsafe {
+        let clip = sys::ClipboardCreate();
+        if clip.is_null() {
+            return None;
+        }
+        let out = (|| {
+            let from = sys::ClipboardRegisterFormat(clip, c"text/uri-list".as_ptr());
+            let to = sys::ClipboardRegisterFormat(clip, c"FileGroupDescriptorW".as_ptr());
+            if sys::ClipboardSetData(clip, from, uri_list.as_ptr().cast(), uri_list.len() as u32) == 0 {
+                return None;
+            }
+            let descriptors = take(clip, to)?;
+            let size = std::mem::size_of::<sys::FILEDESCRIPTORW>();
+            let count = descriptors.len() / size;
+            if count == 0 {
+                return None;
+            }
+            let mut data: *mut u8 = std::ptr::null_mut();
+            let mut len = 0u32;
+            // The descriptors are copied out of WinPR's buffer, so they may be unaligned.
+            let aligned: Vec<sys::FILEDESCRIPTORW> =
+                descriptors.chunks_exact(size).map(|c| std::ptr::read_unaligned(c.as_ptr().cast())).collect();
+            if sys::cliprdr_serialize_file_list_ex(flags, aligned.as_ptr(), count as u32, &mut data, &mut len) != 0 || data.is_null() {
+                return None;
+            }
+            let v = std::slice::from_raw_parts(data, len as usize).to_vec();
+            libc_free(data.cast());
+            Some(v)
+        })();
+        sys::ClipboardDestroy(clip);
+        out
     }
 }
 
@@ -672,6 +719,30 @@ file:///tmp/FreeRDP.123.0x55d0/4294967296/50%25%20off%20%23%201%3F%2A%21.txt\r\n
         // Without a channel nothing converts either way.
         let f = ClipFiles(Arc::default());
         assert_eq!(f.uris_from_server(&packed(&[("..", DIR)]), 0, &mut |_| {}), None);
+    }
+
+    /// Review 2026-12-20 #62: a local list converts for the server without the helper or
+    /// its locks (folders walked), and the flags are read without them.
+    #[test]
+    fn local_lists_convert_without_the_helper() {
+        let dir = std::env::temp_dir().join(format!("rustytsc-packed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/b.txt"), b"bee").unwrap();
+        let uris = clipcopy::uri_list(&[dir.join("sub")]);
+        let packed = packed_list(&uris, sys::CB_STREAM_FILECLIP_ENABLED).unwrap();
+        let listed = parse_list(&packed).unwrap();
+        let parts: Vec<_> = listed.iter().map(|l| (l.entry.parts.join("/"), l.folder, l.entry.size)).collect();
+        assert_eq!(parts, [("sub".to_string(), true, Some(0)), ("sub/b.txt".to_string(), false, Some(3))]);
+        assert!(fuse_tree_ok(&listed));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(packed_list(b"file:///nonexistent-rustytsc/x\r\n", sys::CB_STREAM_FILECLIP_ENABLED), None);
+        // Flags come from what the helper said last, not from it.
+        let f = ClipFiles(Arc::default());
+        let _r = f.0.remote();
+        let _l = f.0.local.lock().unwrap();
+        assert!(!f.available());
+        assert_eq!(f.0.flags(), 0);
     }
 
     /// Review 2026-12-20 #65: a file list whose remote clipboard has moved on starts no
