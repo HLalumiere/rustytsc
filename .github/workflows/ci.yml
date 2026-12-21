@@ -444,8 +444,8 @@ jobs:
           retention-days: 7
 
   # A v* tag: once everything above passed, the smoke tests included, a GitHub release
-  # with the packages. Its notes are the annotated tag's message. Before 1.0 every
-  # release is a beta (a pre-release on GitHub).
+  # with the packages. Its notes are the annotated tag's message, less its first line:
+  # make the tag with `git tag -a --cleanup=verbatim`, or git drops its `## ` headings.
   release:
     name: Release
     if: startsWith(github.ref, 'refs/tags/v')
@@ -477,15 +477,13 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           cp dist/rustytsc.flatpak "dist/rustytsc-$version-x86_64.flatpak"
           title="rustytsc $version"
-          beta=()
-          case "$version" in 0.*) title="$title (beta)"; beta=(--prerelease) ;; esac
           # The annotated tag's message, less its first line (the title) and the blank
           # line after it. (gh's --notes-from-tag needs a checkout.)
           tag="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" --jq .object.sha)"
           gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag" --jq .message | tail -n +3 >notes.md
           test -s notes.md
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "$title" "${beta[@]}" --notes-file notes.md \
+            --title "$title" --notes-file notes.md \
             dist/*.deb dist/*.rpm "dist/rustytsc-$version-x86_64.flatpak" dist/THIRD-PARTY-NOTICES.md
 
   # A v* tag, after the release: rustytsc's own Flatpak repository, made from the release's

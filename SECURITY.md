@@ -4,6 +4,12 @@ rustytsc handles credentials, certificates and connection files from other peopl
 its code is written with an AI model (see the README), so security reports are
 especially welcome.
 
+## Supported versions
+
+Security fixes go into a new release of the latest version; older releases get none. Since
+1.0.0 (2026-12-21) versions follow semantic versioning, so moving to the latest 1.x
+release changes nothing you rely on.
+
 ## Reporting a vulnerability
 
 Please report it **privately**, not in an issue or discussion: use **Report a
