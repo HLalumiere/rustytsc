@@ -177,6 +177,26 @@ pub struct Gpu {
     label_scale: f64,
     /// Offscreen drawing for a hosting app (`--host-fd`), made on first use.
     host: Option<HostDraw>,
+    /// eglSwapBuffersWithDamage (KHR or EXT), when the driver has it: the compositor
+    /// is told which part of a window changed, not all of it.
+    swap_damage: Option<SwapWithDamage>,
+}
+
+/// eglSwapBuffersWithDamageKHR/EXT: display, surface, rectangles (x, y, width, height
+/// from the bottom left), how many.
+type SwapWithDamage = unsafe extern "system" fn(*mut c_void, *mut c_void, *const egl::Int, egl::Int) -> egl::Boolean;
+
+/// What a window's last frame was drawn from and how: a frame drawn the same way can
+/// tell the compositor only what changed in the picture.
+#[derive(Clone, Copy, PartialEq)]
+struct DrawKey {
+    window: Option<u64>,
+    src: Rect,
+    out: (u32, u32),
+    place: (i32, i32, i32, i32),
+    outline: Option<[f32; 3]>,
+    scale: f64,
+    alpha: bool,
 }
 
 /// What [`Gpu::start_read`] draws with: a program keeping the texture's byte order, and
@@ -241,6 +261,10 @@ pub struct Target {
     scale: f64,
     /// The opaque region last given its surface (see [`Target::set_opaque`]).
     opaque: Option<(u32, u32)>,
+    /// What changed in the picture since the last frame (see [`Target::set_damage`]).
+    damage: Option<Vec<Rect>>,
+    /// How the last frame was drawn, if it can be the base for the next one's damage.
+    last: Option<DrawKey>,
 }
 
 impl Gpu {
@@ -282,10 +306,16 @@ impl Gpu {
             .map_err(|e| format!("eglCreateContext: {e}"))?;
         // A later step that fails leaves no context behind, current or not (the GL
         // objects made go with it).
-        Self::with_context(egl.clone(), display, config, context).inspect_err(|_| {
+        let mut gpu = Self::with_context(egl.clone(), display, config, context).inspect_err(|_| {
             let _ = egl.make_current(display, NO_SURFACE, NO_SURFACE, None);
             let _ = egl.destroy_context(display, context);
-        })
+        })?;
+        gpu.swap_damage = ["KHR", "EXT"].into_iter().find_map(|v| {
+            exts.split(' ').any(|e| e == format!("EGL_{v}_swap_buffers_with_damage")).then(|| egl.get_proc_address(&format!("eglSwapBuffersWithDamage{v}"))).flatten()
+                // SAFETY: the extension's entry point, with the signature it defines.
+                .map(|f| unsafe { std::mem::transmute::<extern "system" fn(), SwapWithDamage>(f) })
+        });
+        Ok(gpu)
     }
 
     /// [`Gpu::new`] once its context exists: make it current, then set up GL.
@@ -347,6 +377,7 @@ impl Gpu {
             label: None,
             label_scale: 1.0,
             host: None,
+            swap_damage: None,
         })
     }
 
@@ -385,7 +416,23 @@ impl Gpu {
             keyed: false,
             scale: 1.0,
             opaque: None,
+            damage: None,
+            last: None,
         })
+    }
+
+    /// Swap `target`'s buffers, telling the compositor that `damage` changed (GL's
+    /// rectangles, from the bottom left) when the driver can, else all of it.
+    fn swap(&self, target: &Target, damage: Option<&[egl::Int]>) -> Result<(), String> {
+        if let (Some(swap), Some(rects)) = (self.swap_damage, damage.filter(|d| !d.is_empty())) {
+            // SAFETY: the display and surface are live; `rects` holds len / 4 rectangles.
+            let ok = unsafe { swap(self.display.as_ptr(), target.surface.as_ptr(), rects.as_ptr(), (rects.len() / 4) as egl::Int) };
+            if ok == egl::TRUE {
+                return Ok(());
+            }
+            return Err(format!("eglSwapBuffersWithDamage: {}", self.egl.get_error().map_or_else(|| "failed".into(), |e| e.to_string())));
+        }
+        self.egl.swap_buffers(self.display, target.surface).map_err(|e| format!("eglSwapBuffers: {e}"))
     }
 
     /// Copy `damage` from the desktop into the texture (all of it after a size change).
@@ -518,7 +565,10 @@ impl Gpu {
             self.gl.clear(glow::COLOR_BUFFER_BIT);
         }
         unsafe { self.decorate(target) };
-        self.egl.swap_buffers(self.display, target.surface).map_err(|e| format!("eglSwapBuffers: {e}"))
+        // No picture to base the next frame's damage on.
+        target.damage = None;
+        target.last = None;
+        self.swap(target, None)
     }
 
     /// The text labelled targets show over their title bar (drawn once, here; the
@@ -673,7 +723,14 @@ impl Gpu {
             gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
         }
         unsafe { self.decorate(target) };
-        self.egl.swap_buffers(self.display, target.surface).map_err(|e| format!("eglSwapBuffers: {e}"))
+        // The whole frame is drawn either way; drawn as the last one was, only the
+        // picture's damage differs from it, which is all the compositor needs to take
+        // again. A label (its text may change) or a keyed edge (it reaches into
+        // neighbouring pixels) always counts whole.
+        let key = DrawKey { window, src, out, place, outline: target.outline, scale: target.scale, alpha };
+        let base = target.last.replace(key) == Some(key) && !target.labelled && !target.keyed;
+        let damage = target.damage.take().filter(|_| base && self.swap_damage.is_some()).map(|d| swap_rects(&d, src, place, out));
+        self.swap(target, damage.as_deref())
     }
 }
 
@@ -687,6 +744,17 @@ impl Target {
     /// Remote pixels per logical pixel: the outline and label grow with it.
     pub fn set_scale(&mut self, scale: f64) {
         self.scale = scale;
+    }
+
+    /// The picture's pixels that changed (`damage`, in the picture drawn from: the
+    /// desktop, or a RemoteApp window's surface) since this target's last frame, for
+    /// the next one: the compositor then takes only that part again. Added up until a
+    /// frame is swapped; without it the whole surface counts as changed.
+    pub fn set_damage(&mut self, damage: &[Rect]) {
+        let list = self.damage.get_or_insert_with(Vec::new);
+        for r in damage {
+            crate::desktop::add_damage(list, *r);
+        }
     }
 
     /// Show the [`Gpu`]'s label (see [`Gpu::set_label`]) over the title bar of every
@@ -1059,6 +1127,43 @@ unsafe fn gl_error(gl: &glow::Context) -> Option<String> {
     }
 }
 
+/// The surface pixels a change of the picture's `damage` reaches, `src` of the picture
+/// being drawn at `place` (GL's viewport) in an `out` surface: as rectangles for
+/// eglSwapBuffersWithDamage (x, y from the bottom left, width, height). Each is grown
+/// for the filtering: by the texels one output pixel's samples span (mipmaps when
+/// shrinking take a texel of the next level, up to twice the shrink each way), then by
+/// two pixels for the linear blend, and kept within `place`.
+fn swap_rects(damage: &[Rect], src: Rect, place: (i32, i32, i32, i32), out: (u32, u32)) -> Vec<egl::Int> {
+    let (px, py, pw, ph) = place;
+    if src.width <= 0 || src.height <= 0 || pw <= 0 || ph <= 0 {
+        return Vec::new();
+    }
+    let (kx, ky) = (f64::from(pw) / f64::from(src.width), f64::from(ph) / f64::from(src.height));
+    let shrink = (1.0 / kx).max(1.0 / ky);
+    let m = if shrink > 1.0 { 2.0 * shrink.ceil() + 1.0 } else { 1.0 };
+    // `place` from the top left.
+    let top = out.1 as i32 - py - ph;
+    let mut rects = Vec::new();
+    for r in damage {
+        let (x0, y0) = (r.x.max(src.x), r.y.max(src.y));
+        let (x1, y1) = ((r.x + r.width).min(src.x + src.width), (r.y + r.height).min(src.y + src.height));
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        let map = |v: i32, from: i32, k: f64, grow: f64, at: i32, len: i32, up: bool| {
+            let t = (f64::from(v - from) + grow) * k;
+            let p = if up { t.ceil() as i32 + 2 } else { t.floor() as i32 - 2 };
+            (at + p).clamp(at, at + len)
+        };
+        let (ox0, ox1) = (map(x0, src.x, kx, -m, px, pw, false), map(x1, src.x, kx, m, px, pw, true));
+        let (oy0, oy1) = (map(y0, src.y, ky, -m, top, ph, false), map(y1, src.y, ky, m, top, ph, true));
+        if ox1 > ox0 && oy1 > oy0 {
+            rects.extend([ox0, out.1 as i32 - oy1, ox1 - ox0, oy1 - oy0]);
+        }
+    }
+    rects
+}
+
 /// For an unscaled draw: the part of `src` (already clipped to its texture) that fits in
 /// `out` at one texel per pixel, kept against the corners `anchor` names (right, bottom),
 /// and where it goes in `out` as GL's viewport (x, y from the bottom left, width,
@@ -1091,6 +1196,22 @@ mod tests {
         assert_eq!(clip_rect(r(0, 0, 100, 50), 80, 40), r(0, 0, 80, 40));
         assert_eq!(clip_rect(r(-10, 5, 30, 10), 80, 40), r(0, 5, 20, 10));
         assert_eq!(clip_rect(r(90, 50, 10, 10), 80, 40), r(80, 40, 0, 0));
+    }
+
+    #[test]
+    fn swap_damage_covers_what_the_filtering_reaches() {
+        let r = |x, y, width, height| Rect { x, y, width, height };
+        // 1:1: the rectangle, a texel and two pixels around it, from the bottom left.
+        assert_eq!(swap_rects(&[r(10, 20, 5, 5)], r(0, 0, 100, 100), (0, 0, 100, 100), (100, 100)), [7, 72, 11, 11]);
+        // Shrunk by 2 (mipmaps): five texels around it, then two pixels.
+        assert_eq!(swap_rects(&[r(100, 100, 2, 2)], r(0, 0, 200, 200), (0, 0, 100, 100), (100, 100)), [45, 44, 11, 11]);
+        // The second monitor shown: another monitor's change reaches nothing; one at
+        // its corner stays within the surface.
+        let view = r(1920, 0, 1920, 1080);
+        assert!(swap_rects(&[r(0, 0, 1920, 1080)], view, (0, 0, 1920, 1080), (1920, 1080)).is_empty());
+        assert_eq!(swap_rects(&[r(1920, 0, 10, 10)], view, (0, 0, 1920, 1080), (1920, 1080)), [0, 1067, 13, 13]);
+        // Unscaled in a surface a column wider: within the picture's place.
+        assert_eq!(swap_rects(&[r(0, 0, 1366, 768)], r(0, 0, 1366, 768), (0, 0, 1366, 768), (1367, 768)), [0, 0, 1366, 768]);
     }
 
     #[test]
