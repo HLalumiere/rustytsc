@@ -1377,7 +1377,7 @@ Only when {}", why.join(" and "));
     /// Write the entry into the directory and save it, then `then(saved)`.
     fn save_then(self: &Rc<Self>, then: impl FnOnce(bool) + 'static) {
         let (Some(e), Some(l)) = (&self.entry, self.launcher.upgrade()) else { return then(false) };
-        let typed = zeroize::Zeroizing::new(e.password.text().to_string());
+        let typed = crate::prompts::secret_text(&e.password);
         let (own, account) = entry_changes(&self.doc.borrow().file, &e.base, e.own_account.as_ref(), &typed, e.forget.get());
         {
             let mut store = l.store_mut();
