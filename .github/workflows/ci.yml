@@ -441,13 +441,13 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  # A v* tag: once everything above passed, a GitHub release with the packages. Its
-  # notes are the annotated tag's message. Before 1.0 every release is a beta (a
-  # pre-release on GitHub).
+  # A v* tag: once everything above passed, the smoke tests included, a GitHub release
+  # with the packages. Its notes are the annotated tag's message. Before 1.0 every
+  # release is a beta (a pre-release on GitHub).
   release:
     name: Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [test, audit, deb-install, rpm, flatpak]
+    needs: [test, smoke, audit, deb-install, rpm, flatpak]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
