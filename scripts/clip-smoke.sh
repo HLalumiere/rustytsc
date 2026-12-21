@@ -356,14 +356,11 @@ UP1=$(sha "$W/data/up/two é.bin")
 # The remote files as they should arrive: name, size, sha256.
 printf 'alpha.txt\t70000\t%s\nbeta é.bin\t1500000\t%s\n' "$(sha "$W/data/alpha.txt")" "$(sha "$W/data/beta.bin")" > "$W/data/files.want"
 
-# check_remote_files URIS HOW [fuse]: the pasted list names the two remote files, whole,
-# and is a clean uri-list. Through FUSE (fuse), the known fault (spaces and non-ASCII not
-# encoded, a NUL at the end) is a SKIP with issue #29; anything else not clean, or
-# any of it in the copy without FUSE, is a FAIL.
-FUSE_ISSUE="issue #29: files pasted through the FUSE mount list unencoded, with a NUL at the end"
-KNOWN_NOTE="^note: (a NUL in the list|not encoded \((space|non-ASCII|space, non-ASCII)\): .*)$"
+# check_remote_files URIS HOW: the pasted list names the two remote files, whole, and is a
+# clean uri-list, through FUSE as in the copy without it (issue #29): a list not clean
+# (spaces or non-ASCII not encoded, a NUL at the end) is a FAIL.
 check_remote_files() {
-    local uris=$1 how=$2 mode=${3:-}
+    local uris=$1 how=$2
     if ! $DATA uris "$uris" > "$uris.got" 2> "$uris.err"; then
         fail "F6: $how: the pasted list doesn't read ($(cat "$uris.err"); list: $(head -c 300 "$uris" | tr '\0\r\n' '@  '))"
         return
@@ -378,8 +375,6 @@ check_remote_files() {
     notes=$(grep "^note: " "$uris.got" | cut -c7- | tr '\n' ';')
     if [ -z "$notes" ]; then
         pass "F6: $how: the list is a clean text/uri-list (encoded, no NUL)"
-    elif [ "$mode" = fuse ] && ! grep "^note: " "$uris.got" | grep -qvE "$KNOWN_NOTE"; then
-        skip "F6: $how: the list isn't a clean text/uri-list ($notes): $FUSE_ISSUE"
     else
         fail "F6: $how: the list isn't a clean text/uri-list ($notes)"
     fi
@@ -586,7 +581,7 @@ if want F1 || want F2 || want F4 || want F5 || want F6 || want R4; then
         if want F6; then
             if [ "$FUSE" = yes ]; then
                 if remote_copy "$CONN" offer files && paste text/uri-list "$W/F6.uris" 30; then
-                    check_remote_files "$W/F6.uris" "through FUSE" fuse
+                    check_remote_files "$W/F6.uris" "through FUSE"
                 else
                     fail "F6: the remote files didn't paste as text/uri-list ($(cat "$W/F6.uris.err" 2> /dev/null))"
                 fi

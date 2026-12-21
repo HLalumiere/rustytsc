@@ -209,7 +209,15 @@ impl ClipFiles {
                 if sys::ClipboardSetData(i.clip, from, list.as_ptr().cast(), list.len() as u32) == 0 {
                     return None;
                 }
-                take(i.clip, to)
+                let winpr = take(i.clip, to)?;
+                // The folder WinPR put in front of each name, as long as the lock is held.
+                let delegate = sys::ClipboardGetDelegate(i.clip);
+                let base = if delegate.is_null() || (*delegate).basePath.is_null() {
+                    None
+                } else {
+                    Some(std::ffi::CStr::from_ptr((*delegate).basePath).to_bytes().to_vec())
+                };
+                Some(clean_fuse_list(&winpr, base.as_deref()))
             })();
             sys::ClipboardEmpty(i.clip);
             sys::ClipboardUnlock(i.clip);
@@ -379,6 +387,62 @@ fn parse_list(list: &[u8]) -> Option<Vec<clipcopy::Entry>> {
     }
 }
 
+/// WinPR's `text/uri-list` of the files under the FUSE mount, made like the one of
+/// copied files ([`clipcopy::uri_list`]), so both ways give the same clean list (issue
+/// #29). WinPR writes each line as `file://`, its base folder `base` as it is, `/`, and
+/// the file name with only `#`, `?`, `*`, `!` and `%` percent-encoded, ends each line
+/// with CRLF, and counts its string's NUL in the size. A list that isn't of that shape
+/// is handed on as WinPR made it, without that NUL.
+fn clean_fuse_list(winpr: &[u8], base: Option<&[u8]>) -> Vec<u8> {
+    let text = winpr.strip_suffix(b"\0").unwrap_or(winpr);
+    match base.and_then(|b| fuse_paths(text, b)) {
+        Some(paths) => clipcopy::uri_list(&paths),
+        None => {
+            eprintln!("clipboard: the file list from FreeRDP isn't of the expected shape; passed on as it is");
+            text.to_vec()
+        }
+    }
+}
+
+/// The paths in WinPR's list `text` (see [`clean_fuse_list`]); `None` if a line isn't
+/// one WinPR writes under `base`.
+fn fuse_paths(text: &[u8], base: &[u8]) -> Option<Vec<std::path::PathBuf>> {
+    use std::os::unix::ffi::OsStringExt;
+    // Every line ends with CRLF, the last too.
+    let body = text.strip_suffix(b"\n")?;
+    let mut paths = Vec::new();
+    for line in body.split(|&b| b == b'\n') {
+        let line = line.strip_suffix(b"\r")?;
+        let name = line.strip_prefix(b"file://")?.strip_prefix(base)?.strip_prefix(b"/")?;
+        if name.is_empty() || name.contains(&b'\r') || name.contains(&0) {
+            return None;
+        }
+        let mut path = base.to_vec();
+        path.push(b'/');
+        let mut at = 0;
+        while at < name.len() {
+            if name[at] == b'%' {
+                // Only what WinPR encodes, as it writes it ("%%%x" of an ASCII byte).
+                let hex = name.get(at + 1..at + 3)?;
+                if !hex.iter().all(u8::is_ascii_hexdigit) {
+                    return None;
+                }
+                let b = u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?;
+                if !b"#?*!%".contains(&b) {
+                    return None;
+                }
+                path.push(b);
+                at += 3;
+            } else {
+                path.push(name[at]);
+                at += 1;
+            }
+        }
+        paths.push(std::path::PathBuf::from(std::ffi::OsString::from_vec(path)));
+    }
+    Some(paths)
+}
+
 /// `clip`'s data in format `id`, copied out (and WinPR's buffer freed).
 unsafe fn take(clip: *mut sys::wClipboard, id: u32) -> Option<Vec<u8>> {
     let mut len = 0u32;
@@ -407,5 +471,60 @@ mod tests {
         assert_eq!(f.uris_from_server(&[1, 0, 0, 0], &mut |_| {}), None);
         assert_eq!(f.files_for_server(b"file:///etc/hostname\r\n"), None);
         assert_eq!(f.0.flags(), 0);
+    }
+
+    /// Issue #29: WinPR's list of the files under the FUSE mount (names encoded only in
+    /// `# ? * ! %`, the base folder as it is, a NUL after the last CRLF) comes out as the
+    /// list of copied files would: everything outside the unreserved set encoded, no NUL.
+    #[test]
+    fn fuse_lists_come_out_like_copied_ones() {
+        use std::path::PathBuf;
+        let base = b"/tmp/FreeRDP.123.0x55d0/4294967296";
+        let winpr = "file:///tmp/FreeRDP.123.0x55d0/4294967296/alpha.txt\r\n\
+file:///tmp/FreeRDP.123.0x55d0/4294967296/beta \u{e9}.bin\r\n\
+file:///tmp/FreeRDP.123.0x55d0/4294967296/50%25 off %23 1%3f%2a%21.txt\r\n\0";
+        let want = clipcopy::uri_list(&[
+            PathBuf::from("/tmp/FreeRDP.123.0x55d0/4294967296/alpha.txt"),
+            PathBuf::from("/tmp/FreeRDP.123.0x55d0/4294967296/beta \u{e9}.bin"),
+            PathBuf::from("/tmp/FreeRDP.123.0x55d0/4294967296/50% off # 1?*!.txt"),
+        ]);
+        let got = clean_fuse_list(winpr.as_bytes(), Some(base));
+        assert_eq!(String::from_utf8_lossy(&got), String::from_utf8_lossy(&want));
+        assert_eq!(
+            String::from_utf8(got).unwrap(),
+            "file:///tmp/FreeRDP.123.0x55d0/4294967296/alpha.txt\r\n\
+file:///tmp/FreeRDP.123.0x55d0/4294967296/beta%20%C3%A9.bin\r\n\
+file:///tmp/FreeRDP.123.0x55d0/4294967296/50%25%20off%20%23%201%3F%2A%21.txt\r\n"
+        );
+        // A TMPDIR with a space, '#' and '%' in it: WinPR leaves the base folder as it is,
+        // so it is taken as it is, not decoded.
+        let base = "/tmp/my dir#2%41/FreeRDP.1.0x1/4294967296";
+        let winpr = format!("file://{base}/a%25b.txt\r\n\0");
+        let got = clean_fuse_list(winpr.as_bytes(), Some(base.as_bytes()));
+        assert_eq!(got, clipcopy::uri_list(&[PathBuf::from(format!("{base}/a%b.txt"))]));
+        assert_eq!(String::from_utf8(got).unwrap(), "file:///tmp/my%20dir%232%2541/FreeRDP.1.0x1/4294967296/a%25b.txt\r\n");
+        // Without the NUL (a WinPR that doesn't count it) the same.
+        let winpr = "file:///b/c%23.txt\r\n";
+        assert_eq!(clean_fuse_list(winpr.as_bytes(), Some(b"/b")), b"file:///b/c%23.txt\r\n");
+    }
+
+    /// Not WinPR's shape (another base, an encoding WinPR never writes, no CRLF, no base):
+    /// handed on as it came, without the NUL.
+    #[test]
+    fn other_fuse_lists_pass_on_without_their_nul() {
+        for (list, base) in [
+            ("file:///elsewhere/a.txt\r\n\0", Some("/b")),
+            ("file:///b/a%20b.txt\r\n\0", Some("/b")),
+            ("file:///b/a%2\r\n\0", Some("/b")),
+            ("file:///b/a%+1.txt\r\n\0", Some("/b")),
+            ("file:///b/a.txt\0", Some("/b")),
+            ("file:///b/a.txt\n\0", Some("/b")),
+            ("file:///b/\r\n\0", Some("/b")),
+            ("\0", Some("/b")),
+            ("file:///b/a.txt\r\n\0", None),
+        ] {
+            let got = clean_fuse_list(list.as_bytes(), base.map(str::as_bytes));
+            assert_eq!(got, list.strip_suffix('\0').unwrap().as_bytes(), "{list:?}");
+        }
     }
 }
