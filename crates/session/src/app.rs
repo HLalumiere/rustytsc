@@ -1557,7 +1557,7 @@ impl WindowHandler for App {
         let came_back = activated && !win.activated && win.configured && win.fullscreen;
         win.activated = activated;
         win.suggested = suggested;
-        win.floating = !(c.is_fullscreen() || c.is_maximized() || c.is_tiled_left() || c.is_tiled_right() || c.is_tiled_top() || c.is_tiled_bottom());
+        win.floating = floating(&c);
         let first = !win.configured;
         // A configure (for example leaving fullscreen) can come with the compositor dropping
         // the frame callback we wait for; never stay blocked on it.
@@ -1974,11 +1974,17 @@ fn device_size(win: &Win) -> (u32, u32) {
     (((win.size.0 as f64 * win.scale).round() as u32).max(1), ((win.size.1 as f64 * win.scale).round() as u32).max(1))
 }
 
+/// The configure leaves the window floating: not maximized, tiled or full screen, so its
+/// size is ours to choose.
+pub(super) fn floating(c: &WindowConfigure) -> bool {
+    !(c.is_fullscreen() || c.is_maximized() || c.is_tiled_left() || c.is_tiled_right() || c.is_tiled_top() || c.is_tiled_bottom())
+}
+
 /// A new scale: a floating window's last configured size was for the old one (sway
 /// keeps repeating the size it first mapped at), so the desktop's size over the new
 /// scale takes its place, 1:1 (issue #22). A window the compositor sizes keeps its size.
 fn forget_floating_size(win: &mut Win) {
-    if win.floating {
+    if win.floating && !win.fullscreen {
         win.suggested = None;
     }
 }
