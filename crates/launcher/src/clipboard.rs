@@ -112,7 +112,7 @@ pub fn read_for(v: &Viewport, mime: String) {
         let data = glib::future_with_timeout(READ_TIMEOUT, read_all(&c, &mime)).await.ok().flatten();
         let Some(v) = v.upgrade() else { return };
         match data {
-            Some(d) => send_chunks(&d, |data, more| v.send(&ToSession::ClipData { mime: mime.clone(), data, more })),
+            Some(d) => send_chunks(&d, |data, more| v.send(&ToSession::clip_chunk(&mime, data, more))),
             None => v.send(&ToSession::ClipFailed { mime }),
         }
     });
@@ -120,13 +120,13 @@ pub fn read_for(v: &Viewport, mime: String) {
 
 /// `data` in chunks of at most [`CLIP_CHUNK`] (one empty chunk if there is none), each
 /// with whether more follow.
-pub fn send_chunks(data: &[u8], mut send: impl FnMut(Vec<u8>, bool)) {
+pub fn send_chunks(data: &[u8], mut send: impl FnMut(&[u8], bool)) {
     if data.is_empty() {
-        return send(Vec::new(), false);
+        return send(&[], false);
     }
     let mut chunks = data.chunks(CLIP_CHUNK).peekable();
     while let Some(c) = chunks.next() {
-        send(c.to_vec(), chunks.peek().is_some());
+        send(c, chunks.peek().is_some());
     }
 }
 
