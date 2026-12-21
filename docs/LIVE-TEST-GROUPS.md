@@ -231,12 +231,12 @@ The whole live test in run order: 81 groups, one connection each. Each group lis
 - Automatic: the statistics' lines in the log. scripts/session-smoke.sh checks the title and the overlay on screen.
 
 ## 36. `remember-credentials`: /prompt, then the credentials are saved
-- On the test server: no remote computer or account needed.
-- Automatic; the runner types an account at `/prompt` (the file names `someone-else`), then `y` to remember it.
+- On the remote computer, not the test server: credentials are saved only once the sign-in is known to work (NLA, or the server's logon notice), and the Sample server has neither. Without anyone, in part: scripts/consent-smoke.sh: A29, on rt-server.
+- Automatic; you type the account at `/prompt` (the file names `someone-else`), then `y` to remember it.
 - The first time, the keyring asks for a password of its own.
 
 ## 37. `saved-credentials`: signing in with the saved credentials
-- On the test server: no remote computer or account needed.
+- On the remote computer, as group `remember-credentials`.
 - Automatic. Signs in with what group `remember-credentials` saved.
 
 ## 38. `public-computer`: /public
@@ -245,14 +245,14 @@ The whole live test in run order: 81 groups, one connection each. Each group lis
 - Automatic: A5, A27. The runner says yes once to the certificate question (it offers no "always") and types an account.
 
 ## 39. `locked-keyring`: saved credentials from a locked keyring
-- On the test server: no remote computer or account needed.
+- On the remote computer, as group `remember-credentials`.
 - Automatic; you unlock the keyring when it asks.
 - Without anyone, in part: scripts/consent-smoke.sh: A29, the prompt typed into on a headless desktop.
 - Lock it just before, in another terminal (WSL also locks it whenever Linux restarts):
 - `busctl --user call org.freedesktop.secrets /org/freedesktop/secrets org.freedesktop.Secret.Service Lock ao 1 /org/freedesktop/secrets/aliases/default`
 
 ## 40. `forget-credentials`: --forget
-- On the test server: no remote computer or account needed.
+- On the remote computer's name, as group `remember-credentials`. Without anyone: scripts/consent-smoke.sh (A28, after A29's save).
 - Automatic. No session opens; removes what group `remember-credentials` saved.
 
 ## 41. `remoteapp-notepad`: RemoteApp, Notepad in windows of its own

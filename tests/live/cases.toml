@@ -131,8 +131,6 @@ cases = ["A3", "A25"]
 rdp = { "username" = "s:someone-else" }
 args = ["/w:1600", "/h:900", "/prompt"]
 credentials = "prompt"
-test_server = true
-answers = [["Username for the remote computer", "rustytsc-test"], ["Password:", "test-server"], ["Remember these credentials", "y"]]
 
 [[session]]
 id = "public-computer"
@@ -1239,16 +1237,21 @@ area = "connection"
 title = "/prompt asks even with a username in the file"
 require_log = ["Username for the remote computer [someone-else]", "Password:", "signed in to the remote computer"]
 auto = true
+attended = true
 expect = [
-    "It asks for both although the file names another user (someone-else).",
-    "It connects with the account the runner types (and saves it, for A25).",
+    { see = "It asks for both although the file names another user (someone-else).", do = ["Type the remote computer's account at the prompt, and y to remember it (for A25)."] },
+    "It connects with that account.",
 ]
 
+# Not on the test server: credentials are saved only once the sign-in is known to work
+# (NLA, or the server's logon notice), and FreeRDP's Sample server has neither. In part
+# unattended on rt-server, which sends the notice: scripts/consent-smoke.sh (A29).
 [[case]]
 id = "A25"
 area = "connection"
 title = "Remember the credentials in the keyring"
 auto = true
+attended = true
 expect = [
     { see = "It connects.", do = ["If the keyring asks for a new password (only the first time), give it one."] },
     "The log says the credentials were saved.",
@@ -1260,7 +1263,6 @@ id = "A26"
 area = "connection"
 title = "Saved credentials sign in without asking"
 group = "saved-credentials"
-test_server = true
 after = ["A25"]
 args = ["/w:1600", "/h:900"]
 credentials = "prompt"
@@ -1281,14 +1283,14 @@ expect = [
 require_log = ["Connect anyway? [y]es, [N]o:", "signed in to the remote computer"]
 forbid_log = ["[a]lways"]
 
+# In part unattended after a save, on rt-server: scripts/consent-smoke.sh (with A28).
 [[case]]
 id = "A27"
 area = "connection"
 title = "/public ignores the keyring"
-after = ["A25"]
 auto = true
 expect = [
-    "It asks for credentials although they're saved (A25).",
+    "It asks for credentials, and neither reads nor saves the keyring.",
     "It doesn't offer to remember them.",
 ]
 require_log = ["keyring: not used (/public)", "Username for the remote computer", "signed in to the remote computer"]
@@ -1302,7 +1304,6 @@ id = "A29"
 area = "connection"
 title = "Saved credentials from a locked keyring"
 group = "locked-keyring"
-test_server = true
 after = ["A25"]
 args = ["/w:1600", "/h:900"]
 credentials = "prompt"
@@ -1319,7 +1320,6 @@ id = "A28"
 area = "connection"
 title = "--forget removes the saved credentials"
 group = "forget-credentials"
-test_server = true
 after = ["A25"]
 args = ["--forget"]
 auto = true

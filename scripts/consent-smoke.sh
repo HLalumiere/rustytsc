@@ -30,8 +30,9 @@
 #        saved); then locked through the Secret Service, the session's lookup brings up
 #        the keyring's prompt; a wrong password is refused
 #        there and nothing is read; the right one, and it signs in with them, asking
-#        nothing. Its Cancel isn't tried: neither Esc nor the virtual pointer's click
-#        reached it here. Needs gcr-prompter (the keyring's prompter): skipped without
+#        nothing; then /public asks again and leaves the keyring alone (A27), and
+#        --forget removes them, a second saying none are left (A28). Its Cancel isn't
+#        tried: neither Esc nor the virtual pointer's click reached it here. Needs gcr-prompter (the keyring's prompter): skipped without
 #        it, unless SMOKE_REQUIRE_PROMPTER is set (CI), where it fails. It touches only
 #        headless-env.sh's throwaway keyring, and fails rather than lock another.
 # Not covered here: the manager's import (☰ › Import Files…: its "Allow what these
@@ -483,6 +484,29 @@ case_A29() {
         fail "A29: not signed in after the unlock (see $LOG)"
     fi
     end_session
+
+    # A27: /public asks for an account although one is saved, neither reads nor saves the
+    # keyring, and doesn't offer to remember.
+    python3 "$ROOT/tests/smoke/pty-run.py" "$W/A27.log" 60 --answer "Username for the remote computer" "$RT_USER" \
+        --answer "Password:" "$RT_PASSWORD" --answer "Connect anyway?" y \
+        -- "$BIN/rustytsc-session" "/v:$RT_HOST" /w:800 /h:600 /public --cert-fingerprint="$RT_FP" &
+    pid=$!
+    if wait_line "signed in to the remote computer" 40 "$W/A27.log"; then
+        want "A27: /public asks for an account although one is saved" "Username for the remote computer" "$W/A27.log"
+        want "A27: /public leaves the keyring alone" "keyring: not used (/public)" "$W/A27.log"
+        never "A27: the saved credentials aren't read" "with the saved credentials" "$W/A27.log"
+        never "A27: nothing offered to remember, nothing saved" "Remember these credentials" "$W/A27.log"
+        never "A27: nothing saved" "keyring: saved" "$W/A27.log"
+    else
+        fail "A27: /public didn't sign in (see $W/A27.log)"
+    fi
+    smoke_kill TERM "^$BIN/rustytsc-session "; wait "$pid" 2> /dev/null; settle
+
+    # A28: --forget removes them; a second finds none.
+    "$BIN/rustytsc-session" --forget "/v:$RT_HOST" > "$W/A28.log" 2>&1 < /dev/null
+    want "A28: --forget removes the saved credentials" "Removed the saved credentials for" "$W/A28.log"
+    "$BIN/rustytsc-session" --forget "/v:$RT_HOST" > "$W/A28-again.log" 2>&1 < /dev/null
+    want "A28: a second --forget finds none" "No credentials were saved for" "$W/A28-again.log"
 }
 
 for c in U25 A29; do

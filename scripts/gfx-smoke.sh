@@ -424,11 +424,12 @@ play_lines() { since "$W/rt-server.log" "$1" | grep -a "^rt-server: connection $
 # unpaced LINES: the seconds' lines (play: S s: X frames sent, Y acknowledged, K in flight
 # (at most M), H held) with more than 3 in flight (a frame's way there and back at 30 a
 # second: 1 or 2; the server holds at 4), any held, or acknowledged short of sent by more
-# than 2; "no play lines" with none.
+# than 2; "no play lines" with none. The play's first second may reach 4 in flight
+# (none held): its first frames are the slowest to draw (CI draws in software).
 unpaced() {
     grep -aqE '^play: [0-9]+ s: ' <<< "$1" || { echo "no play lines"; return; }
     grep -aE '^play: [0-9]+ s: ' <<< "$1" | awk '{ s=$4; a=$7; m=$14; sub(/\),?/, "", m); h=$15
-        if (m + 0 > 3 || h + 0 > 0 || a + 2 < s) print }' | head -2
+        if ((m + 0 > 3 && !($2 == 1 && m + 0 <= 4)) || h + 0 > 0 || a + 2 < s) print }' | head -2
 }
 # paced WHAT LINES: none unpaced.
 paced() {
@@ -453,7 +454,7 @@ if want D6; then
             if [ -n "$H264" ] && mine | grep -aq "AVC420 yes$"; then codec=avc420
             else required SMOKE_REQUIRE_H264 "D6: H.264" "no H.264 here: planar frames instead"; fi
             cmd "gfx codec $codec" "gfx codec $codec$"
-            lm=$(mark "$LOG")
+            lm=$(mark "$LOG") lh= la=
             m0=$(mark "$W/rt-server.log")
             if cmd "gfx play 34 30" "gfx play 34 30: playing"; then
                 sleep 6
@@ -499,6 +500,9 @@ if want D6; then
                 # slows to about 2 a second (not 30, and not stopped), and catches up at once
                 # when shown again.
                 if cmd "gfx suppress ignore" "gfx suppress ignore$"; then
+                    # The session's queues hold 4 unacknowledged here by design: left out
+                    # of their check below (from lh to la).
+                    lh=$(mark "$LOG")
                     mh=$(mark "$W/rt-server.log")
                     swaymsg "[app_id=\"$APP_ID\"] move scratchpad" > /dev/null
                     sleep 5
@@ -507,7 +511,7 @@ if want D6; then
                     rates=$(grep -aE '^play: [0-9]+ s: ' <<< "$hidden" | tail -n +3 | awk '{ printf "%s ", $4 }')
                     slow=$(awk '{ ok = NF >= 2; for (i = 1; i <= NF; i++) if ($i < 1 || $i > 4) ok = 0; print ok }' <<< "$rates")
                     [ "$slow" = 1 ] && grep -aq "holding" <<< "$hidden" \
-                        && pass "D6: hidden, Suppress Output ignored: the server slowed to ${rates% }frames a second (held at 4 in flight)" \
+                        && pass "D6: hidden, Suppress Output ignored: the server slowed to ${rates% } frames a second (held at 4 in flight)" \
                         || fail "D6: hidden, Suppress Output ignored: frames a second ${rates:-none}: $(tr '\n' ';' <<< "$hidden")"
                     t0=$(now_ms)
                     swaymsg "[app_id=\"$APP_ID\"] scratchpad show" > /dev/null
@@ -520,6 +524,7 @@ if want D6; then
                         || fail "D6: shown again, and ${back:+going on only $back ms after}${back:-still held 2 s after}: $(play_lines "$mr" | tr '\n' ';')"
                     sleep 2
                     ma=$(mark "$W/rt-server.log")
+                    la=$(mark "$LOG")
                     sleep 2
                     paced "D6: after that restore, no backlog" "$(since "$W/rt-server.log" "$ma" | grep -a "^rt-server: connection $CONN: graphics: play" | sed "s/^rt-server: connection $CONN: graphics: //")"
                     cmd "gfx suppress honour" "gfx suppress honour$"
@@ -535,8 +540,14 @@ if want D6; then
                 sleep 1
                 same "D6: the play's last frame shows, whole (within 24)" final 0 0 "${D%x*}" "${D#*x}" 24 0.995
                 # The session's own queues (--debug=stats): frames waiting to be drawn, and
-                # drawn but not acknowledged, near 0 in every perf line of the play.
-                perf=$(since "$LOG" "$lm" | grep -aoE 'perf: .*waiting [0-9]+, unacknowledged [0-9]+' | grep -oE 'waiting [0-9]+, unacknowledged [0-9]+')
+                # drawn but not acknowledged, near 0 in every perf line of the play (but while
+                # hidden from a server ignoring Suppress Output, which holds them at 4).
+                if [ -n "${lh:-}" ] && [ -n "${la:-}" ]; then
+                    perf_from() { sed -n "$(( lm + 1 )),${lh}p" "$LOG"; since "$LOG" "$la"; }
+                else
+                    perf_from() { since "$LOG" "$lm"; }
+                fi
+                perf=$(perf_from | grep -aoE 'perf: .*waiting [0-9]+, unacknowledged [0-9]+' | grep -oE 'waiting [0-9]+, unacknowledged [0-9]+')
                 worst=$(grep -oE '[0-9]+' <<< "$perf" | sort -n | tail -1)
                 if [ -n "$perf" ] && [ "${worst:-9}" -le 2 ]; then
                     pass "D6: the session's queues near 0 in its $(grep -c . <<< "$perf") perf lines (at most $worst)"
