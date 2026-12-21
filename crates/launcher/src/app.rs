@@ -881,6 +881,12 @@ impl Launcher {
                 prompts::present(&d, parent);
                 done(false);
             }
+            // The directory itself was saved: what is on disk is what is shown, and only
+            // its older backups wait for the next save.
+            Err(e @ directory::Error::BackupsNotRekeyed(_)) => {
+                self.show_error(&format!("Couldn't finish saving the connections directory: {e}"), None, None);
+                done(true)
+            }
             Err(e) => {
                 self.show_error(&format!("Couldn't save the connections directory: {e}"), None, None);
                 done(false)
