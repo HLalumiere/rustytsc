@@ -160,6 +160,9 @@ struct Win {
     scale: f64,
     /// Size the compositor asked for, if any (maximized, tiled, fullscreen).
     suggested: Option<(u32, u32)>,
+    /// The last configure left the window floating: not maximized, tiled or full
+    /// screen, so its size is ours to choose.
+    floating: bool,
     /// Current surface size in logical (compositor) pixels.
     size: (u32, u32),
     configured: bool,
@@ -630,6 +633,7 @@ impl App {
             _fractional: fractional,
             scale: 1.0,
             suggested: None,
+            floating: true,
             size: (0, 0),
             configured: false,
             fullscreen: fullscreen.is_some(),
@@ -1457,6 +1461,7 @@ impl CompositorHandler for App {
         if ours && self.fractional.is_none() {
             if let Some(win) = self.win.as_mut() {
                 win.scale = factor.max(1) as f64;
+                forget_floating_size(win);
             }
             self.apply_size();
             // A window the compositor sizes (maximized, full screen) keeps its logical
@@ -1543,6 +1548,7 @@ impl WindowHandler for App {
         let came_back = activated && !win.activated && win.configured && win.fullscreen;
         win.activated = activated;
         win.suggested = suggested;
+        win.floating = !(c.is_fullscreen() || c.is_maximized() || c.is_tiled_left() || c.is_tiled_right() || c.is_tiled_top() || c.is_tiled_bottom());
         let first = !win.configured;
         // A configure (for example leaving fullscreen) can come with the compositor dropping
         // the frame callback we wait for; never stay blocked on it.
@@ -1915,6 +1921,7 @@ impl Dispatch<WpFractionalScaleV1, wl_surface::WlSurface> for App {
             let win = app.win.iter_mut().chain(app.extras.iter_mut()).find(|w| w.window.wl_surface() == surface);
             if let Some(win) = win {
                 win.scale = scale.max(1) as f64 / 120.0;
+                forget_floating_size(win);
             }
             app.apply_size();
             app.follow_window_size();
@@ -1945,6 +1952,15 @@ delegate_simple!(App, WpFractionalScaleManagerV1, 1);
 /// pixels, shrunk (keeping its shape) to fit `max` (logical) if given, so a window that
 /// leaves fullscreen keeps its title bar on screen. Without a viewport the surface can
 /// only be the buffer size.
+/// A new scale: a floating window's last configured size was for the old one (sway
+/// keeps repeating the size it first mapped at), so the desktop's size over the new
+/// scale takes its place, 1:1 (issue #22). A window the compositor sizes keeps its size.
+fn forget_floating_size(win: &mut Win) {
+    if win.floating {
+        win.suggested = None;
+    }
+}
+
 fn size_win(win: &mut Win, dw: u32, dh: u32, max: Option<(u32, u32)>) {
     let (vw, vh) = win.view.map_or((dw, dh), |v| (v.width.max(1) as u32, v.height.max(1) as u32));
     match &win.viewport {

@@ -401,8 +401,7 @@ expect = [
 ]
 
 # In part unattended: one output at 125 %: the desktop at the device size, 1:1 in full
-# screen: scripts/outputs-smoke.sh; in a window once issue #22 is fixed. The remote
-# scale factor stays live.
+# screen and in a window: scripts/outputs-smoke.sh. The remote scale factor stays live.
 [[case]]
 id = "B9"
 area = "display"

@@ -8,10 +8,8 @@
 # (tests/smoke/pix.py). These are the live cases (tests/live/cases.toml) it stands in for:
 #   B9   one output at 125 %: the desktop at the device size, drawn 1:1 in full screen
 #        and in a window (not the remote's scale factor, nor the toggles: the Sample
-#        can't resize). The window half runs only when the session sizes its window
-#        800x480 itself: on sway it keeps the 1000x600 it first mapped at (issue #22),
-#        which is also what a scale regression gives, so that size is a SKIP and the
-#        window's pointer and picture checks don't run; any other size fails;
+#        can't resize). The window must size itself 800x480 (1000x600 over 1.25),
+#        though sway first maps it at 1000x600 before the scale comes;
 #   C2   multi-monitor full screen: a window per output, each showing its own monitor,
 #        seamless across the edge, the pointer mapped on both;
 #   R6   Ctrl held while clicking into the other monitor's window stays down at the
@@ -323,22 +321,14 @@ if grep -aq "capability fractional-scale: yes" "$W/b9-capabilities.txt"; then
     smoke_rdp "$W/b9win.rdp" "screen mode id:i:1" "desktopwidth:i:1000" "desktopheight:i:600" "dynamic resolution:i:0" "smart sizing:i:0"
     if start_session b9win "$W/b9win.rdp" "--title=rustytsc B9 window" --debug=window; then
         want B9 "connecting to 127.0.0.1 (1000x600)"
-        # Its own size is the desktop's over the scale. On sway it keeps the size it first
-        # mapped at (before the scale came), 1000x600: sway's next configure repeats that
-        # size, and the session takes it (app.rs size_win; issue #22). A session that
-        # ignored the scale would be 1000x600 too, so that size tells nothing: a SKIP, and
-        # no pointer or picture checks (sized by hand, sway's viewport would draw it 1:1
-        # whatever the session does). Any other size fails.
+        # Its own size is the desktop's over the scale, though sway first maps it at
+        # 1000x600, before the scale comes (it kept that size until issue #22's fix).
         B9_OWN=
         if wait_wins 1 "\|[0-9]+ [0-9]+ 800 480\|" 5; then
             pass "B9: the window is 800x480 logical (1000x600 over 1.25)"
             B9_OWN=1
         else
-            rect=$(wins_out "$APP_ID" | head -1 | cut -d'|' -f4)
-            case $rect in
-                *' 1000 600') skip "B9: the window's size, and its pointer and 1:1 picture: it is $rect, not 800x480 (issue #22: it keeps its size from before the scale)" ;;
-                *) fail "B9: the window is '$rect', not 800x480 (nor issue #22's 1000x600)" ;;
-            esac
+            fail "B9: the window is '$(wins_out "$APP_ID" | head -1 | cut -d'|' -f4)', not 800x480 (1000x600 over 1.25)"
         fi
         # On its own size only: moved to a corner on whole device pixels (multiples of 4).
         if [ -n "$B9_OWN" ]; then
