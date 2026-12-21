@@ -147,6 +147,12 @@ impl Files {
         }
     }
 
+    /// The count of the server's format lists (see [`Files::server_list_changed`]): read
+    /// on the channel thread as data comes, it names the list the data belongs to.
+    pub(crate) fn list(&self) -> u64 {
+        self.lists.load(Ordering::Acquire)
+    }
+
     /// We sent a new format list (forget the old local files).
     pub(crate) fn client_list_changed(&self) {
         if let Some(i) = self.lock().as_ref() {

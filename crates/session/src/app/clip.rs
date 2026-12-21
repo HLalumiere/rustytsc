@@ -231,7 +231,7 @@ impl App {
                 self.offer_local();
             }
             ClipEvent::Formats(f) => self.on_remote_formats(&f),
-            ClipEvent::Data { format, data } => self.on_remote_data(format, data),
+            ClipEvent::Data { format, data, .. } => self.on_remote_data(format, data),
             ClipEvent::Converted { kind, request, data } => self.serve_remote(kind, request, data),
             ClipEvent::Request(format) => self.on_data_request(format),
             ClipEvent::LocalData { channel, data } => {

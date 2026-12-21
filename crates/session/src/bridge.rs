@@ -48,8 +48,9 @@ pub enum ClipEvent {
     Ready,
     /// The remote clipboard now offers these formats.
     Formats(Vec<ClipFormat>),
-    /// Remote data we asked for (`None`: the server failed the request).
-    Data { format: u32, data: Option<Vec<u8>> },
+    /// Remote data we asked for (`None`: the server failed the request), and the server's
+    /// format list it belongs to (see `freerdp::ClipboardEvent::RemoteData`).
+    Data { format: u32, data: Option<Vec<u8>>, list: u64 },
     /// The server pastes our clipboard in this format.
     Request(u32),
     /// A helper thread finished reading the local selection for a `Request` that came
@@ -419,9 +420,10 @@ impl Handler for Bridge {
         let ev = match ev {
             ClipboardEvent::Ready => ClipEvent::Ready,
             ClipboardEvent::RemoteFormats(f) => ClipEvent::Formats(f.to_vec()),
-            ClipboardEvent::RemoteData { format, data } => ClipEvent::Data {
+            ClipboardEvent::RemoteData { format, data, list } => ClipEvent::Data {
                 format,
                 data: data.filter(|d| d.len() <= MAX_DATA).map(<[u8]>::to_vec),
+                list,
             },
             ClipboardEvent::DataRequest { format } => ClipEvent::Request(format),
         };

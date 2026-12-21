@@ -223,7 +223,9 @@ pub enum ClipboardEvent<'a> {
     /// Something was copied on the remote side; these formats are available.
     RemoteFormats(&'a [ClipFormat]),
     /// The answer to `SessionHandle::clipboard_request`; `None` if the server failed it.
-    RemoteData { format: u32, data: Option<&'a [u8]> },
+    /// `list` names the server's format list it belongs to: a file list is passed to
+    /// [`ClipFiles::uris_from_server`](crate::ClipFiles::uris_from_server) with it.
+    RemoteData { format: u32, data: Option<&'a [u8]>, list: u64 },
     /// The remote side pastes our clipboard: answer with `SessionHandle::clipboard_respond`.
     DataRequest { format: u32 },
 }
