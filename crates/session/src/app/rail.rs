@@ -201,6 +201,18 @@ fn unmaximize_now(from: u32, to: u32, maximized: bool, maximizing: bool) -> bool
     leaves_maximized(from, to) && (maximized || maximizing)
 }
 
+/// How far a window's buffer may reach past the remote desktop, in remote pixels:
+/// Windows keeps windows about its screens (a maximized one overhangs by its borders).
+const PAST_DESKTOP: u32 = 256;
+
+/// `size` (remote pixels) kept within `extent` (the remote desktop's size; 0: not
+/// known) plus [`PAST_DESKTOP`]. A server may name sizes up to 32766 each way, whose
+/// buffers would take gigabytes; input still maps by the real size.
+fn cap_size(size: (u32, u32), extent: (u32, u32)) -> (u32, u32) {
+    let cap = |s: u32, e: u32| if e == 0 { s } else { s.min(e.saturating_add(PAST_DESKTOP)) };
+    (cap(size.0, extent.0), cap(size.1, extent.1))
+}
+
 /// A size in remote pixels as local logical pixels, at `scale` remote pixels each.
 fn to_local(size: (u32, u32), scale: f64) -> (u32, u32) {
     let f = |v: u32| ((f64::from(v) / scale).round() as u32).max(1);
@@ -602,6 +614,11 @@ impl Rail {
         }
         let current = monitors.iter().find(|m| (m.0..m.2).contains(&offset.0) && (m.1..m.3).contains(&offset.1));
         current.map(corner).filter(fits).unwrap_or(wanted)
+    }
+
+    /// The remote desktop's size: its extent over several monitors, else `desk`.
+    fn extent(&self, desk: (u32, u32)) -> (u32, u32) {
+        self.bounds.map_or(desk, |b| ((b.2 - b.0).max(0) as u32, (b.3 - b.1).max(0) as u32))
     }
 
     /// Remote pixels per local logical pixel (see `scale`).
@@ -1182,6 +1199,8 @@ impl App {
             let Some(r) = rail.windows.get(&id) else { return };
             let screen = overlay_screen(&rail.monitors, r.offset, r.size, rail.screen.unwrap_or(desk));
             let (visible, is_popup, size, offset, owner, show) = (r.visible(screen), r.is_popup(), r.size, r.offset, r.owner, r.show);
+            // The local window's limits and viewport, kept about the remote desktop.
+            let held = cap_size(size, rail.extent(desk));
             let title = if r.title.is_empty() { app_title.clone() } else { r.title.clone() };
             // The toplevel it is on now, if a popup, with that one's remote position.
             let on_now = r.local.as_ref().and_then(|l| match &l.role {
@@ -1261,8 +1280,8 @@ impl App {
                             window.set_app_id(super::caps::app_id());
                             // Remote windows resize themselves (from their own frames),
                             // so the compositor keeps them at the server's size.
-                            window.set_min_size(Some(to_local(size, scale)));
-                            window.set_max_size(Some(to_local(size, scale)));
+                            window.set_min_size(Some(to_local(held, scale)));
+                            window.set_max_size(Some(to_local(held, scale)));
                             icon_buffers = toplevel_icons.set(&window, &icons, pool, qh);
                             window.commit();
                             made_toplevel = true;
@@ -1277,7 +1296,7 @@ impl App {
                             Role::Popup { surface, .. } => surface,
                         };
                         let v = vp.get_viewport(surface, qh, ());
-                        let local = to_local(size, scale);
+                        let local = to_local(held, scale);
                         v.set_destination(local.0 as i32, local.1 as i32);
                         v
                     });
@@ -1338,8 +1357,8 @@ impl App {
             // minimized (Windows parks it, tiny, far off-screen).
             if l.show != SW_MAXIMIZE && l.show != SW_MINIMIZE && !l.unmaximizing && l.size != size {
                 if let Role::Toplevel(w) = &l.role {
-                    w.set_min_size(Some(to_local(size, scale)));
-                    w.set_max_size(Some(to_local(size, scale)));
+                    w.set_min_size(Some(to_local(held, scale)));
+                    w.set_max_size(Some(to_local(held, scale)));
                     w.commit();
                 }
                 l.size = size;
@@ -1393,9 +1412,11 @@ impl App {
 
     /// Draw every shown window that changed and isn't waiting for a frame callback.
     pub(super) fn rail_present(&mut self, qh: &QueueHandle<Self>) {
+        let desk = { let d = self.shared.desktop(); (d.width, d.height) };
         let Self { rail, gpu, user, host, compositor, .. } = self;
         let (Some(rail), Some(g)) = (rail.as_mut(), gpu.as_mut()) else { return };
         let scale = rail.scale();
+        let extent = rail.extent(desk);
         // Title-bar label of who is signed in where, as on the connection bar.
         let label = match user {
             Some(u) => format!("{u} @ {host}"),
@@ -1461,7 +1482,7 @@ impl App {
             // A cropped popup's surface is only the part shown, drawn from the crop's
             // corner (a viewport source crop on a subsurface brought WSLg down).
             let (cl, ct, cr, cb) = l.crop;
-            let out = (l.size.0.saturating_sub(cl + cr).max(1), l.size.1.saturating_sub(ct + cb).max(1));
+            let out = cap_size((l.size.0.saturating_sub(cl + cr).max(1), l.size.1.saturating_sub(ct + cb).max(1)), extent);
             if l.gl.is_none() {
                 match g.target(l.surface(), out.0, out.1) {
                     Ok(mut t) => {
@@ -2108,6 +2129,17 @@ mod tests {
         assert!(!snap.visible(overlay_screen(&mons, snap.offset, snap.size, smallest)));
         // Off every monitor: against the smallest.
         assert_eq!(overlay_screen(&mons, (9000, 0), (10, 10), smallest), smallest);
+    }
+
+    #[test]
+    fn window_buffers_stay_about_the_desktop() {
+        assert_eq!(cap_size((800, 600), (1920, 1080)), (800, 600));
+        assert_eq!(cap_size((1940, 1100), (1920, 1080)), (1940, 1100), "a maximized window's borders");
+        assert_eq!(cap_size((16384, 16384), (1920, 1080)), (1920 + PAST_DESKTOP, 1080 + PAST_DESKTOP));
+        assert_eq!(cap_size((16384, 600), (0, 0)), (16384, 600), "the desktop not known yet");
+        let rail = Rail { bounds: Some((-1920, 0, 2560, 1440)), ..Default::default() };
+        assert_eq!(rail.extent((2560, 1440)), (4480, 1440));
+        assert_eq!(Rail::default().extent((2560, 1440)), (2560, 1440));
     }
 
     #[test]
