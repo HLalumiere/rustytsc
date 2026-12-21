@@ -16,8 +16,8 @@ use std::path::PathBuf;
 use rdpfile::trust::{Assessment, Redirection};
 
 /// Where a file connects and signs in: its computer (lower case, with the port unless
-/// 3389), its gateway (lower case, empty for none) and its KDC proxy (as written, empty
-/// for none), which gets the Kerberos requests.
+/// 3389, an IPv6 address then in brackets), its gateway (lower case, empty for none)
+/// and its KDC proxy (as written, empty for none), which gets the Kerberos requests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Place {
     pub host: String,
@@ -30,7 +30,10 @@ impl Place {
     /// stored on one line (control characters: nothing is remembered for those).
     pub fn of(a: &Assessment) -> Option<Self> {
         let t = a.target.as_ref()?;
-        let host = if t.port == rdpfile::DEFAULT_PORT { t.host.to_lowercase() } else { format!("{}:{}", t.host.to_lowercase(), t.port) };
+        // As the address is written: an IPv6 host with a port is bracketed, so
+        // `[fd00::5]:3390` and the host `fd00::5:3390` on 3389 are two places. Names and
+        // IPv4 addresses keep the form they were kept in before.
+        let host = t.to_string().to_lowercase();
         let gateway = a.gateway.as_deref().unwrap_or("").to_lowercase();
         let kdc_proxy = a.kdc_proxy.clone().unwrap_or_default();
         let ok = |s: &str| !s.is_empty() && !s.chars().any(char::is_control);
@@ -248,6 +251,27 @@ mod tests {
         // The place is where FreeRDP connects, and where Kerberos requests go.
         assert_eq!(place("full address:s:intranet.corp\nalternate full address:s:Attacker.example\n").host, "attacker.example");
         assert_eq!(place("full address:s:h\nkdcproxyname:s:https://kdc.example/KdcProxy\n").kdc_proxy, "https://kdc.example/KdcProxy");
+    }
+
+    /// Review 2026-12-20 #26 (fix review): two IPv6 addresses that connect to different
+    /// computers are two places; names and IPv4 addresses keep the key they had.
+    #[test]
+    fn ipv6_places_are_bracketed() {
+        assert_eq!(place("full address:s:[FD00::5]:3390\n").host, "[fd00::5]:3390");
+        assert_eq!(place("full address:s:fd00::5:3390\n").host, "fd00::5:3390");
+        assert_eq!(place("full address:s:[fd00::5]\n").host, "fd00::5");
+        assert_eq!(place("full address:s:10.0.0.5:3390\n").host, "10.0.0.5:3390");
+        assert_eq!(place("full address:s:10.0.0.5:3389\n").host, "10.0.0.5");
+        assert_eq!(place("full address:s:Host.Corp:3390\n").host, "host.corp:3390");
+        // An answer kept for one doesn't hold for the other.
+        let mut v = Vec::new();
+        put(&mut v, place("full address:s:[fd00::5]:3390\n"), &[R::Clipboard], &[], &[R::Clipboard]).unwrap();
+        assert_eq!(find(&v, &place("full address:s:fd00::5:3390\n"), &[R::Clipboard], &[]), None);
+        assert_eq!(find(&v, &place("full address:s:[fd00::5]:3390\n"), &[R::Clipboard], &[]), Some(vec![R::Clipboard]));
+        // Answers kept before still match names and IPv4 addresses.
+        let old = parse("host.corp:3390\t\tclipboard\tclipboard\n10.0.0.5\t\tclipboard\tclipboard\n");
+        assert_eq!(find(&old, &place("full address:s:HOST.corp:3390\n"), &[R::Clipboard], &[]), Some(vec![R::Clipboard]));
+        assert_eq!(find(&old, &place("full address:s:10.0.0.5\n"), &[R::Clipboard], &[]), Some(vec![R::Clipboard]));
     }
 
     #[test]
