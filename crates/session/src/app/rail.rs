@@ -213,6 +213,13 @@ fn cap_size(size: (u32, u32), extent: (u32, u32)) -> (u32, u32) {
     (cap(size.0, extent.0), cap(size.1, extent.1))
 }
 
+/// The local window's min and max size (logical pixels, at `scale`) that hold it at a
+/// remote window's `size`: capped about the remote desktop's `extent` as its buffer and
+/// geometry are ([`cap_size`]), so the hints never contradict them.
+fn held_local(size: (u32, u32), extent: (u32, u32), scale: f64) -> (u32, u32) {
+    to_local(cap_size(size, extent), scale)
+}
+
 /// A size in remote pixels as local logical pixels, at `scale` remote pixels each.
 fn to_local(size: (u32, u32), scale: f64) -> (u32, u32) {
     let f = |v: u32| ((f64::from(v) / scale).round() as u32).max(1);
@@ -702,7 +709,9 @@ impl App {
         let big = layout.monitors.iter().max_by_key(|m| i64::from(m.right - m.left) * i64::from(m.bottom - m.top));
         let scale = big.map_or(1.0, |m| f64::from(m.desktop_scale_factor) / 100.0);
         let mut rescaled = Vec::new();
+        let desk = { let d = self.shared.desktop(); (d.width, d.height) };
         if let Some(r) = self.rail.as_mut() {
+            let extent = r.extent(desk);
             if r.scale != scale && crate::flags::debug("rail") {
                 rail_log!("windows show at scale {scale}");
             }
@@ -717,8 +726,8 @@ impl App {
                     }
                     if let Role::Toplevel(win) = &l.role {
                         if l.show != SW_MAXIMIZE && l.show != SW_MINIMIZE {
-                            win.set_min_size(Some(to_local(l.size, s)));
-                            win.set_max_size(Some(to_local(l.size, s)));
+                            win.set_min_size(Some(held_local(l.size, extent, s)));
+                            win.set_max_size(Some(held_local(l.size, extent, s)));
                             win.commit();
                         }
                     }
@@ -1133,10 +1142,12 @@ impl App {
 
     /// A resize the compositor never started: back to the window's own size.
     fn rail_cancel_resize(&mut self, id: u32) {
+        let desk = { let d = self.shared.desktop(); (d.width, d.height) };
         let Some(rail) = self.rail.as_mut() else { return };
         let scale = rail.scale();
+        let extent = rail.extent(desk);
         let Some(r) = rail.windows.get_mut(&id) else { return };
-        let size = to_local(r.size, scale);
+        let size = held_local(r.size, extent, scale);
         let Some(l) = r.local.as_mut() else { return };
         l.resize = None;
         if let Role::Toplevel(w) = &l.role {
@@ -1681,8 +1692,10 @@ impl App {
     /// A toplevel was configured: it can be drawn now, at the compositor's size while it
     /// resizes it. True if it is a RemoteApp window.
     pub(super) fn rail_configure(&mut self, window: &Window, c: &WindowConfigure, qh: &QueueHandle<Self>) -> bool {
+        let desk = { let d = self.shared.desktop(); (d.width, d.height) };
         let Some(rail) = self.rail.as_mut() else { return false };
         let scale = rail.scale();
+        let extent = rail.extent(desk);
         let found = rail.windows.iter_mut().find(|(_, r)| matches!(&r.local, Some(Local { role: Role::Toplevel(w), .. }) if w == window));
         let Some((&id, r)) = found else { return false };
         let Some(l) = r.local.as_mut() else { return false };
@@ -1750,8 +1763,8 @@ impl App {
             l.awaiting_size = l.size != r.size;
             // Held at this size again; the server's answer may still change it.
             if let Role::Toplevel(w) = &l.role {
-                w.set_min_size(Some(to_local(l.size, scale)));
-                w.set_max_size(Some(to_local(l.size, scale)));
+                w.set_min_size(Some(held_local(l.size, extent, scale)));
+                w.set_max_size(Some(held_local(l.size, extent, scale)));
                 w.commit();
             }
             if let Some(h) = held {
@@ -1767,8 +1780,8 @@ impl App {
             // size, and a maximize taken back before it was confirmed changed none.
             if let Some(r) = self.rail.as_ref().and_then(|rail| rail.windows.get(&id)) {
                 if let Some(Local { role: Role::Toplevel(w), .. }) = &r.local {
-                    w.set_min_size(Some(to_local(r.size, scale)));
-                    w.set_max_size(Some(to_local(r.size, scale)));
+                    w.set_min_size(Some(held_local(r.size, extent, scale)));
+                    w.set_max_size(Some(held_local(r.size, extent, scale)));
                     w.commit();
                 }
             }
@@ -2137,6 +2150,9 @@ mod tests {
         assert_eq!(cap_size((1940, 1100), (1920, 1080)), (1940, 1100), "a maximized window's borders");
         assert_eq!(cap_size((16384, 16384), (1920, 1080)), (1920 + PAST_DESKTOP, 1080 + PAST_DESKTOP));
         assert_eq!(cap_size((16384, 600), (0, 0)), (16384, 600), "the desktop not known yet");
+        // The min and max size hints are capped as the buffer is, then made logical.
+        assert_eq!(held_local((16384, 16384), (1920, 1080), 2.0), ((1920 + PAST_DESKTOP) / 2, (1080 + PAST_DESKTOP) / 2));
+        assert_eq!(held_local((800, 600), (1920, 1080), 2.0), (400, 300));
         let rail = Rail { bounds: Some((-1920, 0, 2560, 1440)), ..Default::default() };
         assert_eq!(rail.extent((2560, 1440)), (4480, 1440));
         assert_eq!(Rail::default().extent((2560, 1440)), (2560, 1440));
