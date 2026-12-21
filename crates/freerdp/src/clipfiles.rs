@@ -199,7 +199,12 @@ impl ClipFiles {
     /// the server's names become local paths, and FreeRDP's FUSE path takes `..`, `/` and
     /// line breaks in them as they are (a path out of the mount to any local file, or a
     /// URI line of the server's choosing).
-    pub fn uris_from_server(&self, list: &[u8], progress: &mut dyn FnMut(Copying)) -> Option<Vec<u8>> {
+    ///
+    /// `of` is the server's format list the data belongs to, as
+    /// [`ClipboardEvent::RemoteData`](crate::ClipboardEvent::RemoteData) gave it: files
+    /// are asked for by their place in that list, so once the remote clipboard has moved
+    /// on, nothing is asked (another list's files would come under these names).
+    pub fn uris_from_server(&self, list: &[u8], of: u64, progress: &mut dyn FnMut(Copying)) -> Option<Vec<u8>> {
         if list.len() < 4 || list.len() > MAX_LIST {
             return None;
         }
@@ -207,9 +212,12 @@ impl ClipFiles {
             eprintln!("clipboard: the remote file list is malformed or names a path that isn't safe here; not pasted");
             return None;
         };
+        if self.0.list() != of {
+            return None; // the remote clipboard changed since
+        }
         let fuse = self.0.lock().as_ref().is_some_and(|i| unsafe { sys::cliprdr_file_context_has_local_support(i.file) != 0 });
         if !fuse {
-            return self.copy_from_server(listed.into_iter().map(|l| l.entry).collect(), progress);
+            return self.copy_from_server(listed.into_iter().map(|l| l.entry).collect(), of, progress);
         }
         if !fuse_tree_ok(&listed) {
             eprintln!("clipboard: the remote file list isn't a tree of folders and files; not pasted");
@@ -219,6 +227,11 @@ impl ClipFiles {
         let names: Vec<&str> = listed.iter().filter(|l| l.entry.parts.len() == 1).map(|l| l.entry.parts[0].as_str()).collect();
         let g = self.0.lock();
         let i = g.as_ref()?;
+        // Checked again under the lock: a new list counted after this is told to the
+        // helper only once the lock is free, and then drops what is set here.
+        if self.0.list() != of {
+            return None;
+        }
         unsafe {
             sys::ClipboardLock(i.clip);
             let out = (|| {
@@ -246,11 +259,10 @@ impl ClipFiles {
         }
     }
 
-    /// Copy the listed files from the server into a new folder and name them (see
-    /// [`crate::clipcopy`]).
-    fn copy_from_server(&self, entries: Vec<clipcopy::Entry>, progress: &mut dyn FnMut(Copying)) -> Option<Vec<u8>> {
+    /// Copy the listed files (of the server's format list `list_now`) from the server
+    /// into a new folder and name them (see [`crate::clipcopy`]).
+    fn copy_from_server(&self, entries: Vec<clipcopy::Entry>, list_now: u64, progress: &mut dyn FnMut(Copying)) -> Option<Vec<u8>> {
         let root = clipcopy::root()?;
-        let list_now = self.0.lists.load(Ordering::Acquire);
         let mut last = self.0.last_paste.lock().unwrap_or_else(PoisonError::into_inner);
         // The last copy goes (its folder with it), and those of sessions that are gone.
         last.take();
@@ -531,7 +543,7 @@ mod tests {
     fn without_a_channel_nothing_converts() {
         let f = ClipFiles(Arc::default());
         assert!(!f.available());
-        assert_eq!(f.uris_from_server(&[1, 0, 0, 0], &mut |_| {}), None);
+        assert_eq!(f.uris_from_server(&[1, 0, 0, 0], 0, &mut |_| {}), None);
         assert_eq!(f.files_for_server(b"file:///etc/hostname\r\n"), None);
         assert_eq!(f.0.flags(), 0);
     }
@@ -659,7 +671,20 @@ file:///tmp/FreeRDP.123.0x55d0/4294967296/50%25%20off%20%23%201%3F%2A%21.txt\r\n
         }
         // Without a channel nothing converts either way.
         let f = ClipFiles(Arc::default());
-        assert_eq!(f.uris_from_server(&packed(&[("..", DIR)]), &mut |_| {}), None);
+        assert_eq!(f.uris_from_server(&packed(&[("..", DIR)]), 0, &mut |_| {}), None);
+    }
+
+    /// Review 2026-12-20 #65: a file list whose remote clipboard has moved on starts no
+    /// copy (it would ask the new clipboard for its files by the old list's places).
+    #[test]
+    fn a_list_of_an_older_clipboard_copies_nothing() {
+        let f = ClipFiles(Arc::default());
+        let of = f.0.list();
+        f.0.server_list_changed();
+        assert_eq!(f.0.list(), of + 1);
+        let mut told = Vec::new();
+        assert_eq!(f.uris_from_server(&packed(&[("a.txt", 0)]), of, &mut |c| told.push(c)), None);
+        assert_eq!(told, []);
     }
 
     /// Review 2026-12-20 #17: lists FreeRDP's FUSE helper can't place every entry of

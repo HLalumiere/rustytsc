@@ -231,7 +231,7 @@ impl App {
                 self.offer_local();
             }
             ClipEvent::Formats(f) => self.on_remote_formats(&f),
-            ClipEvent::Data { format, data, .. } => self.on_remote_data(format, data),
+            ClipEvent::Data { format, data, list } => self.on_remote_data(format, data, list),
             ClipEvent::Converted { kind, request, data } => self.serve_remote(kind, request, data),
             ClipEvent::Request(format) => self.on_data_request(format),
             ClipEvent::LocalData { channel, data } => {
@@ -352,8 +352,9 @@ impl App {
 
     /// The server's data for the request in flight. Small text and HTML convert here;
     /// images (a bitmap to PNG can take a moment), file lists and large text on a helper
-    /// thread ([`Remote::converts_on_helper`]).
-    fn on_remote_data(&mut self, format: u32, data: Option<Vec<u8>>) {
+    /// thread ([`Remote::converts_on_helper`]). `list` names the server's format list the
+    /// data is of (a file list's files are asked for by their place in it).
+    fn on_remote_data(&mut self, format: u32, data: Option<Vec<u8>>, list: u64) {
         // Late or not, this is the answer to the request in flight: it is cached.
         let Some(kind) = self.clip.reply() else { return };
         self.end_fetch_timer();
@@ -372,7 +373,7 @@ impl App {
                     let data = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match remote {
                         Remote::Files(_) => files.and_then(|f| {
                             let mut notice = crate::notify::Paste::default();
-                            f.uris_from_server(&d, &mut |c| notice.update(c))
+                            f.uris_from_server(&d, list, &mut |c| notice.update(c))
                         }),
                         _ => remote.to_local(d),
                     }))
