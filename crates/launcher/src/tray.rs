@@ -169,9 +169,14 @@ impl Drop for Tray {
     }
 }
 
+/// The window properties whose change makes GTK's window controls rebuild their buttons
+/// (gtkwindowcontrols.c), the minimize one with its own action again.
+const REBUILDS: [&str; 6] = ["deletable", "icon-name", "modal", "resizable", "scale-factor", "transient-for"];
+
 /// Make `win`'s minimize button (GTK's, in its header bar) call `win.minimize-to-tray`
 /// instead, which the launcher gives it. GTK rebuilds the buttons when the layout
-/// changes, so this runs again then.
+/// changes, when the desktop's button layout changes, and when one of [`REBUILDS`]
+/// changes (the dialog's Show Options makes it resizable), so this runs again then.
 pub fn hook_minimize(win: &gtk::Window) {
     fn apply(w: &gtk::Widget) {
         if w.is::<gtk::WindowControls>() {
@@ -204,6 +209,43 @@ pub fn hook_minimize(win: &gtk::Window) {
             hook_controls(&child);
             c = child.next_sibling();
         }
+    }
+    // After GTK's rebuild, once however many changes come together.
+    let pending = Rc::new(Cell::new(false));
+    let again = move |w: &gtk::Window| {
+        if !pending.replace(true) {
+            let (pending, w) = (pending.clone(), w.downgrade());
+            glib::idle_add_local_once(move || {
+                pending.set(false);
+                if let Some(w) = w.upgrade() {
+                    apply(w.upcast_ref());
+                }
+            });
+        }
+    };
+    {
+        let again = again.clone();
+        win.connect_notify_local(None, move |w, p| {
+            if REBUILDS.contains(&p.name()) {
+                again(w);
+            }
+        });
+    }
+    {
+        let w = win.downgrade();
+        let settings = win.settings();
+        let id = settings.connect_gtk_decoration_layout_notify(move |_| {
+            if let Some(w) = w.upgrade() {
+                again(&w);
+            }
+        });
+        // The settings outlive the window.
+        let id = RefCell::new(Some(id));
+        win.connect_destroy(move |_| {
+            if let Some(id) = id.take() {
+                settings.disconnect(id);
+            }
+        });
     }
     let hooked = Rc::new(Cell::new(false));
     win.connect_map(move |w| {
