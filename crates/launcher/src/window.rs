@@ -18,16 +18,17 @@ use crate::devices::{self, Devices};
 use crate::model::{self, Field, Kind, Value};
 use rdpfile::catalog::{DeviceKind, Page, Widget};
 use crate::spawn::Launch;
-use crate::store::{self, Recent};
+use crate::store::{self, Recent, Trust};
 
 /// The settings being edited.
 struct Doc {
     file: RdpFile,
     /// The file they came from (`None`: Default.rdp, or nothing yet).
     path: Option<PathBuf>,
-    /// Applied as written when connecting: Default.rdp or a file rustytsc saved, and
-    /// nobody changed since. Otherwise the session asks first, as for any file.
-    trusted: bool,
+    /// Applied as written when connecting when trusted: Default.rdp or a file rustytsc
+    /// saved, and nobody changed since, or settings the user trusted. Otherwise the
+    /// session asks first, as for any file.
+    trust: Trust,
 }
 
 /// A settings row and how to set it without echoing the change back.
@@ -326,7 +327,7 @@ impl Dialog {
         };
         let d = Self::create(launcher, Vec::new(), Some(entry));
         d.win.set_title(Some(&format!("rustytsc - {name}")));
-        *d.doc.borrow_mut() = Doc { file, path: None, trusted: true };
+        *d.doc.borrow_mut() = Doc { file, path: None, trust: Trust::Own };
         d.user_typed.set(true);
         d.refresh();
         Some(d)
@@ -359,7 +360,7 @@ impl Dialog {
         let file_row = adw::ActionRow::builder().title("Connection settings").build();
         let d = Rc::new(Self {
             win,
-            doc: RefCell::new(Doc { file: RdpFile::new(), path: None, trusted: true }),
+            doc: RefCell::new(Doc { file: RdpFile::new(), path: None, trust: Trust::Own }),
             rows: RefCell::new(Vec::new()),
             groups: RefCell::new(Vec::new()),
             pages: RefCell::new(Vec::new()),
@@ -1152,7 +1153,7 @@ impl Dialog {
         self.loading.set(true);
         let doc = self.doc.borrow();
         if let Some(a) = self.win.lookup_action("trust").and_downcast::<gio::SimpleAction>() {
-            a.set_enabled(!doc.trusted);
+            a.set_enabled(!doc.trust.trusted());
         }
         let f = &doc.file;
         for s in self.rows.borrow().iter() {
@@ -1254,17 +1255,17 @@ Only when {}", why.join(" and "));
         let doc = match path.as_ref().filter(|p| p.exists()) {
             Some(p) => match RdpFile::read(p) {
                 Ok(file) => {
-                    let trusted = store::is_trusted_content(p, &file);
-                    Doc { file, path: None, trusted }
+                    let trust = store::trust_of_content(p, &file);
+                    Doc { file, path: None, trust }
                 }
                 Err(e) => {
                     eprintln!("rustytsc: {}: {e}; starting from mstsc's defaults", p.display());
-                    Doc { file: RdpFile::new(), path: None, trusted: true }
+                    Doc { file: RdpFile::new(), path: None, trust: Trust::Own }
                 }
             },
-            None => Doc { file: RdpFile::new(), path: None, trusted: true },
+            None => Doc { file: RdpFile::new(), path: None, trust: Trust::Own },
         };
-        let trusted = doc.trusted;
+        let trusted = doc.trust.trusted();
         *self.doc.borrow_mut() = doc;
         self.user_typed.set(false);
         self.refresh();
@@ -1278,11 +1279,11 @@ Only when {}", why.join(" and "));
         let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         match RdpFile::read(&abs) {
             Ok(file) => {
-                let trusted = store::is_trusted_content(&abs, &file);
-                *self.doc.borrow_mut() = Doc { file, path: Some(abs), trusted };
+                let trust = store::trust_of_content(&abs, &file);
+                *self.doc.borrow_mut() = Doc { file, path: Some(abs), trust };
                 self.user_typed.set(true);
                 self.refresh();
-                if !trusted {
+                if !trust.trusted() {
                     self.toast(UNTRUSTED);
                 }
             }
@@ -1304,14 +1305,14 @@ Only when {}", why.join(" and "));
     }
 
     /// Write the settings to `path`, remembered as one rustytsc saved when they are its
-    /// own. Settings from a file it didn't save stay untrusted: saving them doesn't
-    /// answer the consent question their redirections need.
+    /// own or the user trusted them (marked so). Settings from a file it didn't save stay
+    /// untrusted: saving them doesn't answer the consent question their redirections need.
     fn save_to(&self, path: PathBuf) {
-        let (bytes, trusted) = {
+        let (bytes, trust) = {
             let doc = self.doc.borrow();
-            (doc.file.to_bytes(), doc.trusted)
+            (doc.file.to_bytes(), doc.trust)
         };
-        match store::save_rdp(&path, &bytes, trusted) {
+        match store::save_rdp(&path, &bytes, trust) {
             Ok(()) => {
                 let abs = std::fs::canonicalize(&path).unwrap_or(path);
                 let mut doc = self.doc.borrow_mut();
@@ -1351,9 +1352,9 @@ Only when {}", why.join(" and "));
     /// and step aside. A directory entry is saved and connected as itself instead.
     fn connect(self: &Rc<Self>) {
         let Some(launcher) = self.launcher.upgrade() else { return };
-        let (host, bytes, trusted, from_default) = {
+        let (host, bytes, trust, from_default) = {
             let doc = self.doc.borrow();
-            (model::computer(&doc.file), doc.file.to_bytes(), doc.trusted, doc.path.is_none())
+            (model::computer(&doc.file), doc.file.to_bytes(), doc.trust, doc.path.is_none())
         };
         let Some(host) = host else {
             self.toast("Enter the name of the remote computer.");
@@ -1379,7 +1380,7 @@ Only when {}", why.join(" and "));
             // something else stays untrusted, and its next start asks again, until the
             // user trusts it ("Trust These Settings…").
             if let Some(p) = store::default_rdp() {
-                if let Err(e) = store::save_rdp(&p, &bytes, trusted) {
+                if let Err(e) = store::save_rdp(&p, &bytes, trust) {
                     eprintln!("rustytsc: couldn't save Default.rdp: {e}");
                 }
             }
@@ -1401,7 +1402,7 @@ Only when {}", why.join(" and "));
             self.toast(&format!("Couldn't write the connection file: {e}"));
             return;
         }
-        let launch = Launch { file: Some(temp.clone()), trusted, switches: self.switches.clone() };
+        let launch = Launch { file: Some(temp.clone()), trusted: trust.trusted(), switches: self.switches.clone() };
         if launcher.start(launch, &host, Some(temp), Some(self)).is_some() {
             self.win.set_visible(false);
         }
@@ -1410,21 +1411,22 @@ Only when {}", why.join(" and "));
 
     /// Keep these settings as a connection in the directory, and show it in the manager.
     /// Settings from a file rustytsc didn't save go in as the manager's Import takes
-    /// such a file: what it asks for is asked here first.
+    /// such a file: what it asks for is asked here first. Settings the user trusted
+    /// aren't asked about again, but still go in as someone else's.
     fn save_to_directory(self: &Rc<Self>) {
         let Some(l) = self.launcher.upgrade() else { return };
-        let (file, trusted) = {
+        let (file, trust) = {
             let doc = self.doc.borrow();
-            (doc.file.clone(), doc.trusted)
+            (doc.file.clone(), doc.trust)
         };
         if model::computer(&file).is_none() {
             self.toast("Enter the name of the remote computer.");
             self.computer.grab_focus();
             return;
         }
-        let wanted = if trusted { Vec::new() } else { rdpfile::trust::assess(&file).redirections };
+        let wanted = if trust.trusted() { Vec::new() } else { rdpfile::trust::assess(&file).redirections };
         if wanted.is_empty() {
-            return l.add_to_directory(for_directory(&file, trusted, &[]));
+            return l.add_to_directory(for_directory(&file, trust, &[]));
         }
         let names: Vec<&str> = wanted.iter().map(|r| r.label()).collect();
         let d = adw::AlertDialog::new(
@@ -1442,37 +1444,46 @@ Only when {}", why.join(" and "));
                 _ => return,
             };
             if let Some(l) = lw.upgrade() {
-                l.add_to_directory(for_directory(&file, false, &allowed));
+                l.add_to_directory(for_directory(&file, Trust::None, &allowed));
             }
         });
         d.present(Some(&self.win));
     }
 
-    /// Make settings from a file rustytsc didn't save its own: a Default.rdp, or the
-    /// user's own file, whose record was lost (evicted, or the files restored under
-    /// another home) would otherwise be asked about at every Connect, for good. After the
-    /// question Save to Directory asks, they become what it would keep (the redirections
-    /// allowed, none of the settings only rustytsc's own files may have) and are trusted
-    /// from then on: Default.rdp saved so at once, a file once the user saves it.
+    /// Trust settings from a file rustytsc didn't save: a Default.rdp, or the user's own
+    /// file, whose record was lost (evicted, or the files restored under another home)
+    /// would otherwise be asked about at every Connect, for good. Always asked first, with
+    /// what trusting means. They then become what Save to Directory would keep (the
+    /// redirections allowed, none of the settings only rustytsc's own files may have) and
+    /// are trusted from then on: Default.rdp saved so at once, a file once the user saves
+    /// it. Trusted by answer, not rustytsc's own: in the directory they still get accounts
+    /// of their own, as when they are saved there untrusted.
     fn trust_settings(self: &Rc<Self>) {
-        let (file, trusted) = {
+        let (file, trust) = {
             let doc = self.doc.borrow();
-            (doc.file.clone(), doc.trusted)
+            (doc.file.clone(), doc.trust)
         };
-        if trusted {
+        if trust.trusted() {
             return;
         }
         let wanted = rdpfile::trust::assess(&file).redirections;
-        if wanted.is_empty() {
-            return self.trust_as(&[]);
-        }
-        let names: Vec<&str> = wanted.iter().map(|r| r.label()).collect();
-        let d = adw::AlertDialog::new(
-            Some("Allow what these settings ask for?"),
-            Some(&format!("These settings ask for access to: {}.\n\nThey come from a file that wasn't saved by rustytsc. What you allow stays on, the rest is turned off, and Connect no longer asks.", names.join(", "))),
-        );
+        let d = if wanted.is_empty() {
+            let d = adw::AlertDialog::new(
+                Some("Trust these settings?"),
+                Some("These settings come from a file that wasn't saved by rustytsc. If you trust them, Connect uses them without asking first.\n\nTrust them only if you know where they come from. Saved to the directory, they still never sign in with the accounts saved there: they get accounts of their own."),
+            );
+            d.add_responses(&[("cancel", "_Cancel"), ("allow", "_Trust")]);
+            d
+        } else {
+            let names: Vec<&str> = wanted.iter().map(|r| r.label()).collect();
+            let d = adw::AlertDialog::new(
+                Some("Trust these settings?"),
+                Some(&format!("These settings come from a file that wasn't saved by rustytsc, and they ask for access to: {}. If you trust them, Connect uses them without asking first: what you allow stays on, and the rest is turned off.\n\nTrust them only if you know where they come from. Saved to the directory, they still never sign in with the accounts saved there: they get accounts of their own.", names.join(", "))),
+            );
+            d.add_responses(&[("cancel", "_Cancel"), ("deny", "Trust _Without Access"), ("allow", "Trust and _Allow")]);
+            d
+        };
         d.set_body_use_markup(false);
-        d.add_responses(&[("cancel", "_Cancel"), ("deny", "_Don't Allow"), ("allow", "_Allow")]);
         d.set_close_response("cancel");
         let me = Rc::downgrade(self);
         d.connect_response(None, move |_, resp| {
@@ -1494,12 +1505,12 @@ Only when {}", why.join(" and "));
         let (path, bytes) = {
             let mut doc = self.doc.borrow_mut();
             doc.file = trusted_settings(&doc.file, allowed);
-            doc.trusted = true;
+            doc.trust = Trust::Answered;
             (doc.path.clone(), doc.file.to_bytes())
         };
         self.refresh();
         match (path, store::default_rdp()) {
-            (None, Some(p)) => match store::save_rdp(&p, &bytes, true) {
+            (None, Some(p)) => match store::save_rdp(&p, &bytes, Trust::Answered) {
                 Ok(()) => self.toast("These settings are trusted now: Connect uses them as they are."),
                 Err(e) => self.toast(&format!("Couldn't save Default.rdp: {e}")),
             },
@@ -1577,16 +1588,11 @@ fn trusted_settings(file: &RdpFile, allowed: &[rdpfile::trust::Redirection]) -> 
     rdpfile::trust::restrict_for_import(file, allowed)
 }
 
-/// What Save to Directory keeps of `file`: all of it when it is rustytsc's own
-/// (`trusted`), else, as an imported file, only the redirections in `allowed`, and marked
-/// as someone else's, so its entry gets accounts of its own.
-fn for_directory(file: &RdpFile, trusted: bool, allowed: &[rdpfile::trust::Redirection]) -> directory::import::Kept {
-    use directory::import::Kept;
-    if trusted {
-        Kept::Own(file.clone())
-    } else {
-        Kept::Foreign(rdpfile::trust::restrict_for_import(file, allowed))
-    }
+/// What Save to Directory keeps of `file`: all of it when it is trusted ([`store::kept`]:
+/// as someone else's unless it is rustytsc's own), else, as an imported file, only the
+/// redirections in `allowed`. Someone else's entry gets accounts of its own.
+fn for_directory(file: &RdpFile, trust: Trust, allowed: &[rdpfile::trust::Redirection]) -> directory::import::Kept {
+    store::kept(trust, file).unwrap_or_else(|| directory::import::Kept::Foreign(rdpfile::trust::restrict_for_import(file, allowed)))
 }
 
 /// Whether a text row shows another value than the one stored. The stored one has no
@@ -1651,10 +1657,12 @@ mod entry_tests {
         let kept = |k: directory::import::Kept| match k {
             directory::import::Kept::Own(f) | directory::import::Kept::Foreign(f) => f,
         };
-        assert!(rdpfile::trust::assess(&kept(for_directory(&file, false, &[]))).redirections.is_empty());
-        let some = kept(for_directory(&file, false, &[Redirection::Clipboard]));
+        assert!(rdpfile::trust::assess(&kept(for_directory(&file, Trust::None, &[]))).redirections.is_empty());
+        let some = kept(for_directory(&file, Trust::None, &[Redirection::Clipboard]));
         assert_eq!(rdpfile::trust::assess(&some).redirections, [Redirection::Clipboard]);
-        assert_eq!(kept(for_directory(&file, true, &[])).to_text(), file.to_text());
+        assert_eq!(kept(for_directory(&file, Trust::Own, &[])).to_text(), file.to_text());
+        // Trusted by answer: what the trust question allowed is not asked again.
+        assert_eq!(kept(for_directory(&file, Trust::Answered, &[])).to_text(), file.to_text());
     }
 
     #[test]
@@ -1682,15 +1690,18 @@ mod entry_tests {
         let root = d.root;
         d.get_mut(root).unwrap().server = Some(saved("admin"));
         d.get_mut(root).unwrap().gateway = Some(saved("gw"));
-        for text in ["full address:s:attacker.example\r\ngatewayhostname:s:evil-gw\r\n", "full address:s:attacker.example\r\nusername:s:bob\r\n"] {
-            let id = directory::import::add_connection(&mut d, root, "attacker.example", &for_directory(&rdp(text), false, &[])).unwrap();
+        // Untrusted, or trusted by the user's answer ("Trust These Settings…", fix
+        // review 2): someone else's either way.
+        let texts = ["full address:s:attacker.example\r\ngatewayhostname:s:evil-gw\r\n", "full address:s:attacker.example\r\nusername:s:bob\r\n"];
+        for (text, trust) in texts.iter().flat_map(|t| [(t, Trust::None), (t, Trust::Answered)]) {
+            let id = directory::import::add_connection(&mut d, root, "attacker.example", &for_directory(&rdp(text), trust, &[])).unwrap();
             for which in [Account::Server, Account::Gateway] {
                 let (c, origin) = resolve::credentials(&d, id, which).unwrap();
-                assert_eq!((c.password.as_str(), origin), ("", resolve::Origin::Here), "{which:?} {text}");
+                assert_eq!((c.password.as_str(), origin), ("", resolve::Origin::Here), "{which:?} {trust:?} {text}");
             }
         }
         // The user's own settings still sign in as the defaults do.
-        let own = directory::import::add_connection(&mut d, root, "pc", &for_directory(&rdp("full address:s:pc\r\n"), true, &[])).unwrap();
+        let own = directory::import::add_connection(&mut d, root, "pc", &for_directory(&rdp("full address:s:pc\r\n"), Trust::Own, &[])).unwrap();
         assert_eq!(resolve::credentials(&d, own, Account::Server).unwrap().0.user, "admin");
         assert_eq!(resolve::credentials(&d, own, Account::Gateway).unwrap().0.user, "gw");
     }

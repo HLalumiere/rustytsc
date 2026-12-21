@@ -18,8 +18,8 @@ use std::path::{Path, PathBuf};
 
 /// The file at `path`, refused (`Invalid`, naming `what` it should have been) when it is
 /// larger than `cap` bytes, without reading more than that, or when it isn't a regular
-/// file.
-pub(crate) fn read_capped(path: &Path, cap: u64, what: &str) -> Result<Vec<u8>, Error> {
+/// file. The launcher reads the files it imports through it too.
+pub fn read_capped(path: &Path, cap: u64, what: &str) -> Result<Vec<u8>, Error> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
     let io = |e| Error::Io(path.into(), e);

@@ -349,8 +349,8 @@ fn print_tree(dir: &Directory, id: NodeId, depth: usize, out: &mut String) {
 /// the session's consent dialog would ask before connecting it. The redirections in
 /// `allow` (`--allow=`) need no asking; without a terminal the others are refused.
 fn consent(path: &Path, file: &rdpfile::RdpFile, allow: &[Redirection]) -> import::Kept {
-    if crate::store::is_trusted_content(path, file) {
-        return import::Kept::Own(file.clone());
+    if let Some(kept) = crate::store::kept(crate::store::trust_of_content(path, file), file) {
+        return kept;
     }
     let a = rdpfile::trust::assess(file);
     let (mut allowed, asked): (Vec<_>, Vec<_>) = a.redirections.iter().copied().partition(|r| allow.contains(r));
@@ -399,7 +399,7 @@ pub fn import(paths: &[PathBuf], into: Option<&str>, allow: &[Redirection]) -> E
                 Some(Added::Group(g, n))
             })
         } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("rtd")) {
-            import_rtd(dir, group, p, allow).map(|r| r.map(|(g, n)| Added::Merged(g, n)))
+            import_rtd(dir, group, p, allow, &Keyring).map(|r| r.map(|(g, n)| Added::Merged(g, n)))
         } else {
             import::import_rdp(dir, group, p, &consent).map(|c| Some(Added::Connection(c)))
         }
@@ -478,12 +478,16 @@ fn import_line(dir: &Directory, file: &str, added: Added) -> String {
     }
 }
 
-/// Another directory (exported with a password), merged into `group`; `None` if skipped.
-fn import_rtd(dir: &mut Directory, group: NodeId, p: &Path, allow: &[Redirection]) -> Result<Option<(NodeId, usize)>, Error> {
+/// Another directory (exported with a password, or a copy of this one), merged into
+/// `group`; `None` if skipped.
+fn import_rtd(dir: &mut Directory, group: NodeId, p: &Path, allow: &[Redirection], keyring: &dyn directory::Secrets) -> Result<Option<(NodeId, usize)>, Error> {
     // One read: whether it is an export of ours is decided on the bytes opened, not on a
     // second read that may find another file.
-    let (bytes, trusted) = crate::store::read_trusted(p, crate::store::RTD_MAX).map_err(|e| Error::Io(p.into(), e))?;
-    let mut other = match Store::open_bytes(p, &bytes, None, None) {
+    let (bytes, trust) = crate::store::read_trusted(p, crate::store::RTD_MAX).map_err(|e| Error::Io(p.into(), e))?;
+    // The keyring first: a copy saved when the password changed elsewhere opens only by
+    // it. It opens no one else's file: a keyring slot must unwrap under the key this
+    // user's keyring keeps. An export has no keyring slot, so the keyring isn't asked.
+    let mut other = match Store::open_bytes(p, &bytes, Some(keyring), None) {
         Err(Error::NeedPassword) => {
             let pw = read_password(&format!("Password of {}: ", shown(p.display()))).ok_or(Error::NeedPassword)?;
             Store::open_bytes(p, &bytes, None, Some(&pw))?
@@ -491,7 +495,7 @@ fn import_rtd(dir: &mut Directory, group: NodeId, p: &Path, allow: &[Redirection
         other => other?,
     };
     // Not exported here: someone else's, so asked about as an .rdp file from elsewhere.
-    if !trusted {
+    if trust != crate::store::Trust::Own {
         let (mut allowed, asked): (Vec<_>, Vec<_>) = import::requested(&other.dir).into_iter().partition(|r| allow.contains(r));
         if !asked.is_empty() {
             let names: Vec<&str> = asked.iter().map(|r| r.label()).collect();
@@ -613,6 +617,45 @@ mod tests {
         assert_eq!(import_line(&d, "/tmp/U25.rtd", Added::Merged(sub, 2)), "/tmp/U25.rtd: 2 connections merged into the group Lab/Servers.");
         assert_eq!(import_line(&d, "/tmp/a\nb.rtd", Added::Merged(lab, 0)), "/tmp/a?b.rtd: 0 connections merged into the group Lab.");
         assert_eq!(Added::Merged(lab, 4).connections() + Added::Connection(c).connections(), 5);
+    }
+
+    /// A keyring in memory.
+    #[derive(Default)]
+    struct MemKeyring(std::cell::RefCell<std::collections::HashMap<[u8; 16], [u8; directory::crypto::KEY_LEN]>>);
+
+    impl directory::Secrets for MemKeyring {
+        fn get(&self, id: &[u8; 16]) -> Result<Option<zeroize::Zeroizing<[u8; directory::crypto::KEY_LEN]>>, String> {
+            Ok(self.0.borrow().get(id).map(|k| zeroize::Zeroizing::new(*k)))
+        }
+        fn put(&self, id: &[u8; 16], key: &[u8; directory::crypto::KEY_LEN]) -> Result<(), String> {
+            self.0.borrow_mut().insert(*id, *key);
+            Ok(())
+        }
+        fn clear(&self, id: &[u8; 16]) -> Result<(), String> {
+            self.0.borrow_mut().remove(id);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_copy_only_the_keyring_opens_can_be_imported() {
+        // Review 2026-12-20 #5 (fix review 2): the copy saved when the password changed
+        // elsewhere was opened without the keyring, so no import could bring it back.
+        let t = std::env::temp_dir().join(format!("rustytsc-dircli-copy-{}", std::process::id()));
+        std::fs::create_dir_all(&t).unwrap();
+        let k = MemKeyring::default();
+        let mut mine = Directory::new();
+        mine.add(mine.root, Kind::Connection, "web01").unwrap();
+        let s = Store::create(&t.join("connections.rtd"), mine, Some(&k), None).unwrap();
+        let copy = t.join("connections.copy.rtd");
+        s.save_copy_keyring_only(&copy, &k).unwrap();
+        let mut d = Directory::new();
+        let root = d.root;
+        assert_eq!(import_rtd(&mut d, root, &copy, &[], &k).unwrap(), Some((root, 1)));
+        assert!(d.find("web01").is_ok());
+        // Another keyring doesn't open it (and no password is asked for: it has none).
+        assert!(matches!(import_rtd(&mut Directory::new(), root, &copy, &[], &MemKeyring::default()), Err(Error::Keyring(_))));
+        std::fs::remove_dir_all(&t).unwrap();
     }
 
     #[test]
