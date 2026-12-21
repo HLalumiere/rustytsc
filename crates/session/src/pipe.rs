@@ -25,13 +25,35 @@ static INHERITED: std::sync::Mutex<Inherited> = std::sync::Mutex::new(Inherited 
 /// kind (a pipe, a socket), so a mistyped number can't make us read and close something
 /// else.
 pub fn claim_inherited(credentials: Option<i32>, test: Option<(i32, i32)>, prompt: Option<i32>, host: Option<i32>) {
+    // A descriptor named twice would have two owners, each closing it: keep only the
+    // first use of each.
+    let (credentials, test, prompt, host) = distinct(credentials, test, prompt, host);
     let credentials = credentials.and_then(|fd| inherited(fd, libc::S_IFIFO));
-    let test = test.filter(|(a, b)| a != b).and_then(|(a, b)| Some((inherited(a, libc::S_IFIFO)?, inherited(b, libc::S_IFIFO)?)));
-    // One descriptor can't be both sockets.
-    let host = host.filter(|h| Some(*h) != prompt);
+    let test = test.and_then(|(a, b)| Some((inherited(a, libc::S_IFIFO)?, inherited(b, libc::S_IFIFO)?)));
     let prompt = prompt.and_then(|fd| inherited(fd, libc::S_IFSOCK)).map(|f| std::os::unix::net::UnixStream::from(std::os::fd::OwnedFd::from(f)));
     let host = host.and_then(|fd| inherited(fd, libc::S_IFSOCK)).map(|f| std::os::unix::net::UnixStream::from(std::os::fd::OwnedFd::from(f)));
     *INHERITED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Inherited { credentials, test, prompt, host };
+}
+
+/// The descriptors named: credentials, the test pair, the prompt and host sockets.
+type Fds = (Option<i32>, Option<(i32, i32)>, Option<i32>, Option<i32>);
+
+/// The descriptors to claim, each number once: a later use of a number named before is
+/// dropped (the test pair whole, its two ends being one pair).
+fn distinct(credentials: Option<i32>, test: Option<(i32, i32)>, prompt: Option<i32>, host: Option<i32>) -> Fds {
+    let mut seen = Vec::new();
+    let mut take = |fds: &[i32]| {
+        let fresh = fds.iter().enumerate().all(|(i, fd)| !seen.contains(fd) && !fds[..i].contains(fd));
+        if fresh {
+            seen.extend_from_slice(fds);
+        }
+        fresh
+    };
+    let credentials = credentials.filter(|fd| take(&[*fd]));
+    let test = test.filter(|(a, b)| take(&[*a, *b]));
+    let prompt = prompt.filter(|fd| take(&[*fd]));
+    let host = host.filter(|fd| take(&[*fd]));
+    (credentials, test, prompt, host)
 }
 
 /// The runner's credentials pipe, once.
@@ -148,6 +170,18 @@ pub fn write_all<W: Write + AsFd>(w: &mut W, mut data: &[u8], timeout: Duration)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_descriptor_named_twice_is_claimed_once() {
+        // Credentials and a test pipe on one descriptor: the test pair goes.
+        assert_eq!(distinct(Some(5), Some((5, 6)), None, None), (Some(5), None, None, None));
+        assert_eq!(distinct(Some(5), Some((6, 5)), None, None), (Some(5), None, None, None));
+        // A test pair with both ends the same.
+        assert_eq!(distinct(None, Some((7, 7)), None, None), (None, None, None, None));
+        // The host socket can't be the prompt socket, nor a pipe.
+        assert_eq!(distinct(None, Some((6, 7)), Some(8), Some(8)), (None, Some((6, 7)), Some(8), None));
+        assert_eq!(distinct(Some(3), Some((4, 5)), Some(6), Some(7)), (Some(3), Some((4, 5)), Some(6), Some(7)));
+    }
 
     #[test]
     fn only_pipes_are_taken_over() {

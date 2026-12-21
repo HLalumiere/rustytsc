@@ -61,9 +61,10 @@ pub struct Launcher {
     directory: RefCell<Option<directory::Store>>,
     /// The connection manager window, while open.
     manager: RefCell<Option<Rc<crate::manager::Manager>>>,
-    /// The dialog the manager was opened from: hidden meanwhile, shown again when the
-    /// manager closes.
-    manager_from: RefCell<Option<Rc<Dialog>>>,
+    /// The dialogs the manager was opened from, in the order they hid: hidden meanwhile,
+    /// shown again when the manager closes. A second dialog can open it while it stands
+    /// in for a first one, so there can be more than one.
+    manager_from: RefCell<Vec<Rc<Dialog>>>,
     /// Set while the manager is being built: it shows a missing directory itself.
     manager_opening: Cell<bool>,
     /// Each hosted session's viewport, wherever it shows (a tab, a window of ours, or
@@ -73,12 +74,19 @@ pub struct Launcher {
     prefs: Cell<crate::prefs::Prefs>,
     /// The directory was locked: only its password opens it again (not the keyring).
     locked: Cell<bool>,
+    /// While the directory is opened or created with a password off the main thread:
+    /// the calls that came meanwhile, run again in order once that is done.
+    opening: RefCell<Option<Vec<Waiting>>>,
     /// The last input in one of our windows, for the auto-lock.
     active: Cell<std::time::Instant>,
     /// The notification area's icon, while windows are hidden there.
     tray: RefCell<Option<crate::tray::Tray>>,
     me: Weak<Launcher>,
 }
+
+/// A call that needs the directory, made while it is being opened or created off the
+/// main thread.
+type Waiting = Box<dyn FnOnce(&Rc<Launcher>)>;
 
 /// Where a hosted session first shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,6 +122,7 @@ impl Launcher {
             views: Default::default(),
             prefs: Cell::new(crate::prefs::Prefs::load()),
             locked: Cell::new(false),
+            opening: Default::default(),
             active: Cell::new(std::time::Instant::now()),
             tray: Default::default(),
             me: me.clone(),
@@ -499,6 +508,15 @@ impl Launcher {
         let pid = started.child.id();
         eprintln!("session {id}: started {} (pid {pid}){}", self.binary.display(), log.as_ref().map_or(String::new(), |l| format!(", log {}", l.display())));
         let Ok(reader) = started.socket.try_clone() else {
+            // The session is already running, but without its socket nothing could answer
+            // it or learn that it ended. Stop it and reap it here, and remove its settings
+            // file as the spawn error above does.
+            let mut child = started.child;
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(t) = &temp {
+                let _ = std::fs::remove_file(t);
+            }
             self.show_error("Couldn't set up the session's socket.", log, dialog.as_ref());
             return None;
         };
@@ -562,7 +580,7 @@ impl Launcher {
         self.show_manager();
         if self.manager.borrow().is_some() {
             crate::surfaces::hide(&dialog.window());
-            *self.manager_from.borrow_mut() = Some(dialog.clone());
+            stand_in_for(&mut self.manager_from.borrow_mut(), dialog, &self.dialogs.borrow());
         }
     }
 
@@ -588,9 +606,11 @@ impl Launcher {
                         if let Some(m) = m {
                             m.disconnect_tabs();
                         }
-                        // Back to the dialog it replaced, unless that one went meanwhile.
-                        let from = l.manager_from.borrow_mut().take();
-                        if let Some(d) = from.filter(|d| l.dialogs.borrow().iter().any(|x| Rc::ptr_eq(x, d))) {
+                        // Back to the dialogs it replaced, unless they went meanwhile. The
+                        // last one hidden comes last, so it is on top.
+                        let from = std::mem::take(&mut *l.manager_from.borrow_mut());
+                        let back = still_open(from, &l.dialogs.borrow());
+                        for d in back {
                             d.window().present();
                         }
                         glib::idle_add_local_once(move || l.tidy());
@@ -797,6 +817,9 @@ impl Launcher {
     /// else created. `then(true)` once it is open; `then(false)` if it wasn't (the user
     /// cancelled, or was told why).
     pub fn ensure_directory(self: &Rc<Self>, then: impl FnOnce(bool) + 'static) {
+        if self.opening.borrow().is_some() {
+            return self.after_opening(Box::new(move |l| l.ensure_directory(then)));
+        }
         if self.directory.borrow().is_some() {
             then(true);
         } else if directory::default_path().exists() {
@@ -825,16 +848,7 @@ impl Launcher {
                 let d = prompts::new_directory_password(&why, move |pw| {
                     let Some(l) = me.upgrade() else { return };
                     let Some(pw) = pw else { return then(false) };
-                    match directory::Store::create(&path, directory::Directory::new(), None, Some(&pw)).and_then(|mut s| s.save().map(|_| s)) {
-                        Ok(s) => {
-                            *l.directory.borrow_mut() = Some(s);
-                            then(true)
-                        }
-                        Err(e) => {
-                            l.show_error(&format!("Couldn't create the connections directory: {e}"), None, None);
-                            then(false)
-                        }
-                    }
+                    l.create_with_password(path, pw, Box::new(then));
                 });
                 prompts::present(&d, self.parent(None).as_ref());
             }
@@ -866,6 +880,9 @@ impl Launcher {
     /// (the user was told why, or cancelled). With no directory yet, `then(false)`
     /// without a word (the manager offers to create one).
     pub fn open_directory(self: &Rc<Self>, password: Option<Zeroizing<String>>, then: Box<dyn FnOnce(bool)>) {
+        if self.opening.borrow().is_some() {
+            return self.after_opening(Box::new(move |l| l.open_directory(password, then)));
+        }
         if self.directory.borrow().is_some() {
             return then(true);
         }
@@ -878,8 +895,70 @@ impl Launcher {
         }
         // Once locked, only its password opens it again.
         let locked = self.locked.get();
-        let keyring = (!locked).then_some(&directory::keyring::Keyring as &dyn directory::Secrets);
-        match directory::Store::open(&path, keyring, password.as_deref().map(String::as_str)) {
+        let open = move |password: Option<&str>| {
+            let keyring = (!locked).then_some(&directory::keyring::Keyring as &dyn directory::Secrets);
+            directory::Store::open(&path, keyring, password)
+        };
+        match password {
+            // A password typed: its key derivation runs off the main thread.
+            Some(pw) => self.off_main(move || open(Some(pw.as_str())), move |l, r| l.opened(r, locked, then)),
+            // The keyring alone is still asked here: it answers at once unless it must
+            // be unlocked first, and callers (the manager filling its tree as it opens,
+            // among others) expect the directory open when this returns.
+            None => self.opened(open(None), locked, then),
+        }
+    }
+
+    /// While the directory is being opened or created off the main thread, keep `call`
+    /// to run once that is done.
+    fn after_opening(&self, call: Waiting) {
+        if let Some(waiting) = self.opening.borrow_mut().as_mut() {
+            waiting.push(call);
+        }
+    }
+
+    /// Run `work` (opening or creating the directory with a password: Argon2id, 64 MiB,
+    /// a few hundred milliseconds) off the main thread, which draws the sessions shown
+    /// in tabs, then `done` with its result here. Calls that need the directory
+    /// meanwhile wait, and run in order after `done`, as they would have run after a
+    /// main loop blocked for that long.
+    fn off_main<T: Send + 'static>(self: &Rc<Self>, work: impl FnOnce() -> Result<T, directory::Error> + Send + 'static, done: impl FnOnce(&Rc<Self>, Result<T, directory::Error>) + 'static) {
+        *self.opening.borrow_mut() = Some(Vec::new());
+        let me = self.me.clone();
+        glib::spawn_future_local(async move {
+            let r = gio::spawn_blocking(work).await.unwrap_or_else(|_| Err(directory::Error::Invalid("it stopped unexpectedly".into())));
+            let Some(l) = me.upgrade() else { return };
+            let waiting = l.opening.borrow_mut().take().unwrap_or_default();
+            done(&l, r);
+            for call in waiting {
+                call(&l);
+            }
+        });
+    }
+
+    /// A new directory opened by `password` only (the keyring can't keep its key),
+    /// created and first saved off the main thread.
+    fn create_with_password(self: &Rc<Self>, path: PathBuf, password: Zeroizing<String>, then: Box<dyn FnOnce(bool)>) {
+        if self.opening.borrow().is_some() {
+            return self.after_opening(Box::new(move |l| l.create_with_password(path, password, then)));
+        }
+        let work = move || directory::Store::create(&path, directory::Directory::new(), None, Some(&password)).and_then(|mut s| s.save().map(|_| s));
+        self.off_main(work, move |l, r| match r {
+            Ok(s) => {
+                *l.directory.borrow_mut() = Some(s);
+                then(true)
+            }
+            Err(e) => {
+                l.show_error(&format!("Couldn't create the connections directory: {e}"), None, None);
+                then(false)
+            }
+        });
+    }
+
+    /// What opening the directory came to: open it, ask for its password, or say why
+    /// it can't be opened.
+    fn opened(self: &Rc<Self>, r: Result<directory::Store, directory::Error>, locked: bool, then: Box<dyn FnOnce(bool)>) {
+        match r {
             Ok(s) => {
                 *self.directory.borrow_mut() = Some(s);
                 if locked {
@@ -977,7 +1056,7 @@ impl Launcher {
                 return None;
             }
         };
-        let Some(temp) = store::runtime_dir().map(|d| d.join(format!("entry-{}-{}.rdp", std::process::id(), self.next.get()))) else {
+        let Some(temp) = store::temp_rdp("entry") else {
             self.show_error("There is no private folder to write the connection's settings to.", None, None);
             return None;
         };
@@ -1161,8 +1240,8 @@ impl Launcher {
     /// session or open error left, the app ends.
     fn tidy(&self) {
         let mut used: Vec<Weak<Dialog>> = self.sessions.borrow().values().filter_map(|r| r.dialog.clone()).collect();
-        // Hidden while the manager stands in for it.
-        used.extend(self.manager_from.borrow().as_ref().map(Rc::downgrade));
+        // Hidden while the manager stands in for them.
+        used.extend(self.manager_from.borrow().iter().map(Rc::downgrade));
         let tray = self.tray.borrow();
         let in_tray = |d: &Rc<Dialog>| tray.as_ref().is_some_and(|t| t.holds(&d.window()));
         let gone: Vec<Rc<Dialog>> = {
@@ -1189,6 +1268,20 @@ fn always_asks(file: &rdpfile::RdpFile, switches: &[String]) -> bool {
 /// (a plain `rustytsc /edit pc.rdp` brings forward the dialog opened with `/f`).
 fn same_dialog(open: Option<&std::path::Path>, open_switches: &[String], file: Option<&std::path::Path>, switches: &[String]) -> bool {
     open == file && (switches.is_empty() || switches == open_switches)
+}
+
+/// Add `dialog` to those the manager stands in for (`from`), once, after it: the dialogs
+/// hidden earlier stay, as long as they are still `open`. A second dialog that opens the
+/// manager must not leave the first one hidden with nothing to bring it back.
+fn stand_in_for<T>(from: &mut Vec<Rc<T>>, dialog: &Rc<T>, open: &[Rc<T>]) {
+    from.retain(|d| !Rc::ptr_eq(d, dialog) && open.iter().any(|o| Rc::ptr_eq(o, d)));
+    from.push(dialog.clone());
+}
+
+/// The dialogs to show again when the manager closes: those it stood in for that are
+/// still `open`, in the order they were hidden.
+fn still_open<T>(from: Vec<Rc<T>>, open: &[Rc<T>]) -> Vec<Rc<T>> {
+    from.into_iter().filter(|d| open.iter().any(|o| Rc::ptr_eq(o, d))).collect()
 }
 
 /// How an account is written for the session: `DOMAIN\user` when the domain is apart.
@@ -1239,8 +1332,30 @@ fn file_size(file: &rdpfile::RdpFile) -> Option<(u32, u32)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{always_asks, same_dialog};
+    use super::{always_asks, same_dialog, stand_in_for, still_open};
     use std::path::Path;
+    use std::rc::Rc;
+
+    #[test]
+    fn the_manager_brings_back_every_dialog_it_stood_in_for() {
+        let (a, b, c) = (Rc::new("A"), Rc::new("B"), Rc::new("C"));
+        let mut open = vec![a.clone(), b.clone(), c.clone()];
+        let mut from = Vec::new();
+        // A opens the manager, then B (from the manager's New Connection Dialog) does too.
+        stand_in_for(&mut from, &a, &open);
+        stand_in_for(&mut from, &b, &open);
+        assert_eq!(from.iter().map(|d| **d).collect::<Vec<_>>(), ["A", "B"]);
+        // A again: once, and now the last one hidden.
+        stand_in_for(&mut from, &a, &open);
+        assert_eq!(from.iter().map(|d| **d).collect::<Vec<_>>(), ["B", "A"]);
+        // B closed meanwhile: only A comes back.
+        open.retain(|d| !Rc::ptr_eq(d, &b));
+        assert_eq!(still_open(from.clone(), &open).iter().map(|d| **d).collect::<Vec<_>>(), ["A"]);
+        // A closed dialog is dropped when another hides.
+        stand_in_for(&mut from, &c, &open);
+        assert_eq!(from.iter().map(|d| **d).collect::<Vec<_>>(), ["A", "C"]);
+        assert_eq!(still_open(from, &open).len(), 2);
+    }
 
     #[test]
     fn always_ask_comes_from_the_file_or_the_switch() {

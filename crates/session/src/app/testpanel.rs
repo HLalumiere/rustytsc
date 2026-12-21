@@ -304,6 +304,7 @@ impl App {
                 if let Some(p) = &self.pointer {
                     let _ = p.set_cursor(&self.conn, CursorIcon::Default);
                 }
+                self.cursor_shown = None;
                 self.test_input(Input::Move(x, y));
             }
             PointerEventKind::Leave { .. } => self.test_input(Input::Leave),

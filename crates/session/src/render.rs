@@ -276,6 +276,16 @@ impl Gpu {
         let context = egl
             .create_context(display, config, None, &[egl::CONTEXT_CLIENT_VERSION, 3, egl::NONE])
             .map_err(|e| format!("eglCreateContext: {e}"))?;
+        // A later step that fails leaves no context behind, current or not (the GL
+        // objects made go with it).
+        Self::with_context(egl.clone(), display, config, context).inspect_err(|_| {
+            let _ = egl.make_current(display, NO_SURFACE, NO_SURFACE, None);
+            let _ = egl.destroy_context(display, context);
+        })
+    }
+
+    /// [`Gpu::new`] once its context exists: make it current, then set up GL.
+    fn with_context(egl: Rc<Egl>, display: egl::Display, config: egl::Config, context: egl::Context) -> Result<Self, String> {
         egl.make_current(display, NO_SURFACE, NO_SURFACE, Some(context))
             .map_err(|e| format!("eglMakeCurrent (no surface): {e}"))?;
         let gl = unsafe {
@@ -455,10 +465,23 @@ impl Gpu {
 
     /// Fill `target` with black at `out` (a RemoteApp window with no picture yet, so its
     /// Wayland window can map).
-    pub fn draw_blank(&mut self, target: &mut Target, out: (u32, u32)) -> Result<(), String> {
+    /// Make `target` current, with swap interval 0 from its first use: pacing comes from
+    /// our own frame callbacks, and a swap at the default interval would have Mesa wait
+    /// for a frame callback before the next one (a window minimized before it was ever
+    /// shown gets none, and the session's thread would hang there).
+    fn make_target_current(&mut self, target: &mut Target) -> Result<(), String> {
         self.egl
             .make_current(self.display, Some(target.surface), Some(target.surface), Some(self.context))
             .map_err(|e| format!("eglMakeCurrent: {e}"))?;
+        if !target.interval_set {
+            let _ = self.egl.swap_interval(self.display, 0);
+            target.interval_set = true;
+        }
+        Ok(())
+    }
+
+    pub fn draw_blank(&mut self, target: &mut Target, out: (u32, u32)) -> Result<(), String> {
+        self.make_target_current(target)?;
         let out = (out.0.max(1), out.1.max(1));
         if out != target.out {
             if let Some(win) = &target.window {
@@ -567,14 +590,7 @@ impl Gpu {
             return Ok(());
         }
         let src = clip_rect(src, dw, dh);
-        self.egl
-            .make_current(self.display, Some(target.surface), Some(target.surface), Some(self.context))
-            .map_err(|e| format!("eglMakeCurrent: {e}"))?;
-        if !target.interval_set {
-            // Pacing comes from our own frame callbacks; never block in eglSwapBuffers.
-            let _ = self.egl.swap_interval(self.display, 0);
-            target.interval_set = true;
-        }
+        self.make_target_current(target)?;
         let out = (out.0.max(1), out.1.max(1));
         if out != target.out {
             if let Some(win) = &target.window {
@@ -792,6 +808,28 @@ impl Gpu {
             h.reads.push_back(Read { fence, slot, parts, len });
         }
         Ok(true)
+    }
+
+    /// Free the offscreen drawing for the tab (its framebuffer, texture, program and
+    /// pixel buffers, as large as the tab), dropping the reads in flight: the session
+    /// left the tab. Made again on the next read, if it comes back.
+    pub fn drop_host(&mut self) {
+        let Some(h) = self.host.take() else { return };
+        if self.make_current().is_err() {
+            return;
+        }
+        let gl = &self.gl;
+        unsafe {
+            for r in h.reads {
+                gl.delete_sync(r.fence);
+            }
+            for (b, _) in h.pbos {
+                gl.delete_buffer(b);
+            }
+            gl.delete_framebuffer(h.fbo);
+            gl.delete_texture(h.texture);
+            gl.delete_program(h.program);
+        }
     }
 
     /// A read started by [`start_read`](Self::start_read) is in flight.

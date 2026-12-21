@@ -24,6 +24,13 @@ pub fn fix_popups(root: &gtk::Window) {
             }
         }
     });
+    // GTK keeps only a weak pointer to the list it returns, so this reference is the only
+    // one: dropped here, the list would go at once and the handler above never run. The
+    // window's destroy handler holds it, and lets it go with the window.
+    let keep = std::cell::RefCell::new(Some(children));
+    root.connect_destroy(move |_| {
+        keep.borrow_mut().take();
+    });
 }
 
 /// The popovers under `w` (drop-downs', menu buttons'), for rows added later too.

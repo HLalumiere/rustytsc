@@ -18,6 +18,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::io::{self, Write};
+use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 
@@ -52,6 +53,14 @@ pub const MAX_FDS: usize = 4;
 pub const MAX_STRING: usize = 4096;
 
 const HEADER: usize = 6;
+
+/// The tags of [`ToApp::ClipData`] and [`ToSession::ClipData`], which [`ClipChunk`] also
+/// writes.
+const APP_CLIP_DATA: u8 = 9;
+const SESSION_CLIP_DATA: u8 = 13;
+
+/// [`Channel::fill`] reads at least this much at a time.
+const READ: usize = 64 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -269,11 +278,16 @@ pub enum ToSession {
 
 // --- Encoding --------------------------------------------------------------------
 
-/// A message being written: its payload, and the descriptors going with it.
+/// A message being written: its payload, appended to what `buf` holds (the header's
+/// room, in [`frame`]).
 #[derive(Default)]
 struct Writer {
     buf: Vec<u8>,
 }
+
+/// Room [`Writer::bytes`] leaves after a byte string for the fixed-size fields that may
+/// follow it (ClipData's flag), so they don't make a large buffer grow, and copy, again.
+const AFTER_BYTES: usize = 16;
 
 impl Writer {
     fn u8(&mut self, v: u8) {
@@ -298,6 +312,7 @@ impl Writer {
         self.u64(v.to_bits());
     }
     fn bytes(&mut self, v: &[u8]) {
+        self.buf.reserve(4 + v.len() + AFTER_BYTES);
         self.u32(v.len() as u32);
         self.buf.extend_from_slice(v);
     }
@@ -314,6 +329,12 @@ impl Writer {
         for v in [r.x, r.y, r.width, r.height] {
             self.u32(v);
         }
+    }
+    /// A clipboard chunk's payload, the same in both directions.
+    fn clip_data(&mut self, mime: &str, data: &[u8], more: bool) {
+        self.str(mime);
+        self.bytes(data);
+        self.bool(more);
     }
 }
 
@@ -395,12 +416,57 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// What [`Channel::send`] and [`Channel::queue`] take: a [`Message`] of either direction,
+/// or a [`ClipChunk`].
+pub trait Encode {
+    /// Append the payload to `out`; the tag, and the descriptors to pass with it.
+    fn encode_to(&self, out: &mut Vec<u8>) -> (u8, Vec<RawFd>);
+}
+
 /// A message of either direction.
-pub trait Message: Sized {
+pub trait Message: Encode + Sized {
     /// The tag and payload, and the descriptors to pass with it.
-    fn encode(&self) -> (u8, Vec<u8>, Vec<RawFd>);
+    fn encode(&self) -> (u8, Vec<u8>, Vec<RawFd>) {
+        let mut payload = Vec::new();
+        let (tag, fds) = self.encode_to(&mut payload);
+        (tag, payload, fds)
+    }
     /// The message from its tag, payload and descriptors.
     fn decode(tag: u8, payload: &[u8], fds: Vec<OwnedFd>) -> Result<Self, Error>;
+}
+
+/// A clipboard chunk sent from data the caller keeps: on the wire the same as
+/// [`ToApp::ClipData`] or [`ToSession::ClipData`], without copying the data into one
+/// first. Made by [`ToApp::clip_chunk`] or [`ToSession::clip_chunk`].
+#[derive(Debug, Clone, Copy)]
+pub struct ClipChunk<'a> {
+    tag: u8,
+    mime: &'a str,
+    data: &'a [u8],
+    more: bool,
+}
+
+impl Encode for ClipChunk<'_> {
+    fn encode_to(&self, out: &mut Vec<u8>) -> (u8, Vec<RawFd>) {
+        let mut w = Writer { buf: std::mem::take(out) };
+        w.clip_data(self.mime, self.data, self.more);
+        *out = w.buf;
+        (self.tag, Vec::new())
+    }
+}
+
+impl ToApp {
+    /// [`ToApp::ClipData`] of `data`, borrowed.
+    pub fn clip_chunk<'a>(mime: &'a str, data: &'a [u8], more: bool) -> ClipChunk<'a> {
+        ClipChunk { tag: APP_CLIP_DATA, mime, data, more }
+    }
+}
+
+impl ToSession {
+    /// [`ToSession::ClipData`] of `data`, borrowed.
+    pub fn clip_chunk<'a>(mime: &'a str, data: &'a [u8], more: bool) -> ClipChunk<'a> {
+        ClipChunk { tag: SESSION_CLIP_DATA, mime, data, more }
+    }
 }
 
 fn no_fds(fds: &[OwnedFd]) -> Result<(), Error> {
@@ -419,9 +485,9 @@ fn check_image(width: u32, height: u32, pixels: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
-impl Message for ToApp {
-    fn encode(&self) -> (u8, Vec<u8>, Vec<RawFd>) {
-        let mut w = Writer::default();
+impl Encode for ToApp {
+    fn encode_to(&self, out: &mut Vec<u8>) -> (u8, Vec<RawFd>) {
+        let mut w = Writer { buf: std::mem::take(out) };
         let mut fds = Vec::new();
         let tag = match self {
             ToApp::Hello { version, dmabuf, own_window, fullscreen } => {
@@ -487,10 +553,8 @@ impl Message for ToApp {
                 8
             }
             ToApp::ClipData { mime, data, more } => {
-                w.str(mime);
-                w.bytes(data);
-                w.bool(*more);
-                9
+                w.clip_data(mime, data, *more);
+                APP_CLIP_DATA
             }
             ToApp::ClipFailed { mime } => {
                 w.str(mime);
@@ -526,9 +590,12 @@ impl Message for ToApp {
                 20
             }
         };
-        (tag, w.buf, fds)
+        *out = w.buf;
+        (tag, fds)
     }
+}
 
+impl Message for ToApp {
     fn decode(tag: u8, payload: &[u8], fds: Vec<OwnedFd>) -> Result<Self, Error> {
         let mut r = Reader { buf: payload };
         if tag != 2 {
@@ -587,7 +654,7 @@ impl Message for ToApp {
                 ToApp::Overlay { x, y, width, height, pixels }
             }
             8 => ToApp::ClipOffer { mimes: r.strs()? },
-            9 => {
+            APP_CLIP_DATA => {
                 let (mime, data, more) = (r.str()?, r.bytes()?, r.bool()?);
                 if data.len() > CLIP_CHUNK {
                     return bad("clipboard chunk too large");
@@ -623,9 +690,9 @@ impl Message for ToApp {
     }
 }
 
-impl Message for ToSession {
-    fn encode(&self) -> (u8, Vec<u8>, Vec<RawFd>) {
-        let mut w = Writer::default();
+impl Encode for ToSession {
+    fn encode_to(&self, out: &mut Vec<u8>) -> (u8, Vec<RawFd>) {
+        let mut w = Writer { buf: std::mem::take(out) };
         let tag = match self {
             ToSession::Size { width, height, scale } => {
                 w.u32(*width);
@@ -699,10 +766,8 @@ impl Message for ToSession {
                 12
             }
             ToSession::ClipData { mime, data, more } => {
-                w.str(mime);
-                w.bytes(data);
-                w.bool(*more);
-                13
+                w.clip_data(mime, data, *more);
+                SESSION_CLIP_DATA
             }
             ToSession::Detach(d) => {
                 match d {
@@ -750,9 +815,12 @@ impl Message for ToSession {
                 22
             }
         };
-        (tag, w.buf, Vec::new())
+        *out = w.buf;
+        (tag, Vec::new())
     }
+}
 
+impl Message for ToSession {
     fn decode(tag: u8, payload: &[u8], fds: Vec<OwnedFd>) -> Result<Self, Error> {
         no_fds(&fds)?;
         let mut r = Reader { buf: payload };
@@ -793,7 +861,7 @@ impl Message for ToSession {
             10 => ToSession::Release { pool: r.u32()?, buffer: r.u8()? },
             11 => ToSession::ClipOffer { mimes: r.strs()? },
             12 => ToSession::ClipRequest { mime: r.str()? },
-            13 => {
+            SESSION_CLIP_DATA => {
                 let (mime, data, more) = (r.str()?, r.bytes()?, r.bool()?);
                 if data.len() > CLIP_CHUNK {
                     return bad("clipboard chunk too large");
@@ -833,19 +901,21 @@ impl Message for ToSession {
 }
 
 /// A message as it goes on the wire: header and payload, with its descriptors.
-pub fn frame<M: Message>(m: &M) -> Result<(Vec<u8>, Vec<RawFd>), Error> {
-    let (tag, payload, fds) = m.encode();
-    if payload.len() + 2 > MAX_MESSAGE {
+pub fn frame<M: Encode + ?Sized>(m: &M) -> Result<(Vec<u8>, Vec<RawFd>), Error> {
+    // The payload is written after room for the header, which is filled in once its
+    // length is known: the payload is copied once, not again behind a header.
+    let mut out = vec![0; HEADER];
+    let (tag, fds) = m.encode_to(&mut out);
+    let payload = out.len() - HEADER;
+    if payload + 2 > MAX_MESSAGE {
         return bad("message too large");
     }
     if fds.len() > MAX_FDS {
         return bad("too many descriptors");
     }
-    let mut out = Vec::with_capacity(HEADER + payload.len());
-    out.extend_from_slice(&((payload.len() + 2) as u32).to_le_bytes());
-    out.push(tag);
-    out.push(fds.len() as u8);
-    out.extend_from_slice(&payload);
+    out[..4].copy_from_slice(&((payload + 2) as u32).to_le_bytes());
+    out[4] = tag;
+    out[5] = fds.len() as u8;
     Ok((out, fds))
 }
 
@@ -856,7 +926,9 @@ pub const MAX_QUEUED: usize = 256 << 20;
 /// One end of the host socket: sends messages of one direction, reads the other's.
 pub struct Channel {
     sock: UnixStream,
+    /// Bytes read; the first `at` of them are messages [`Channel::try_next`] took.
     buf: Vec<u8>,
+    at: usize,
     fds: VecDeque<OwnedFd>,
     eof: bool,
     /// Messages [`Channel::queue`] framed and the socket hasn't taken yet, whole; the
@@ -867,7 +939,7 @@ pub struct Channel {
 
 impl Channel {
     pub fn new(sock: UnixStream) -> Channel {
-        Channel { sock, buf: Vec::new(), fds: VecDeque::new(), eof: false, out: RefCell::default(), out_at: Cell::new(0) }
+        Channel { sock, buf: Vec::new(), at: 0, fds: VecDeque::new(), eof: false, out: RefCell::default(), out_at: Cell::new(0) }
     }
 
     /// A connected pair: (the app's end, the session's end).
@@ -883,7 +955,7 @@ impl Channel {
 
     /// Send `m`: its descriptors go with its first bytes. Blocks until it is all written
     /// (after anything [`Channel::queue`] left).
-    pub fn send<M: Message>(&self, m: &M) -> Result<(), Error> {
+    pub fn send<M: Encode + ?Sized>(&self, m: &M) -> Result<(), Error> {
         while !self.flush()? {
             wait_writable(self.sock.as_raw_fd())?;
         }
@@ -906,7 +978,7 @@ impl Channel {
     /// nothing is left; else [`Channel::flush`] goes on once the socket is writable.
     /// Messages with descriptors can't be queued; past [`MAX_QUEUED`] the peer has
     /// stopped ([`Error::Stalled`]).
-    pub fn queue<M: Message>(&self, m: &M) -> Result<bool, Error> {
+    pub fn queue<M: Encode + ?Sized>(&self, m: &M) -> Result<bool, Error> {
         let (bytes, fds) = frame(m)?;
         if !fds.is_empty() {
             return bad("descriptors can't be queued");
@@ -958,30 +1030,47 @@ impl Channel {
         if self.eof {
             return Ok(false);
         }
-        let mut chunk = vec![0u8; 64 * 1024];
-        let (n, fds) = recv_with_fds(self.sock.as_raw_fd(), &mut chunk)?;
+        // What try_next took goes once a read, not once a message: only the part of a
+        // message not read whole yet moves to the front.
+        if self.at > 0 {
+            self.buf.drain(..self.at);
+            self.at = 0;
+        }
+        // Read straight into the buffer's spare room: at least READ bytes, or all that
+        // is missing of a message whose header has come.
+        let missing = match self.buf.get(..4) {
+            Some(len) => {
+                let len = u32::from_le_bytes(len.try_into().expect("4 bytes")) as usize;
+                if len <= MAX_MESSAGE { (4 + len).saturating_sub(self.buf.len()) } else { 0 }
+            }
+            None => 0,
+        };
+        self.buf.reserve(missing.max(READ));
+        let (n, fds) = recv_with_fds(self.sock.as_raw_fd(), self.buf.spare_capacity_mut())?;
         self.fds.extend(fds);
         if n == 0 {
             self.eof = true;
             return Ok(false);
         }
-        self.buf.extend_from_slice(&chunk[..n]);
+        // SAFETY: recvmsg wrote the first `n` bytes of the spare room.
+        unsafe { self.buf.set_len(self.buf.len() + n) };
         Ok(true)
     }
 
     /// The next whole message already read, if any.
     pub fn try_next<M: Message>(&mut self) -> Result<Option<M>, Error> {
-        if self.buf.len() < HEADER {
+        let rest = &self.buf[self.at..];
+        if rest.len() < HEADER {
             return Ok(None);
         }
-        let len = u32::from_le_bytes(self.buf[..4].try_into().expect("4 bytes")) as usize;
+        let len = u32::from_le_bytes(rest[..4].try_into().expect("4 bytes")) as usize;
         if !(2..=MAX_MESSAGE).contains(&len) {
             return bad("message length out of range");
         }
-        if self.buf.len() < 4 + len {
+        if rest.len() < 4 + len {
             return Ok(None);
         }
-        let (tag, nfds) = (self.buf[4], self.buf[5] as usize);
+        let (tag, nfds) = (rest[4], rest[5] as usize);
         if nfds > MAX_FDS {
             return bad("too many descriptors");
         }
@@ -989,8 +1078,12 @@ impl Channel {
             return bad("descriptors missing");
         }
         let fds: Vec<OwnedFd> = self.fds.drain(..nfds).collect();
-        let m = M::decode(tag, &self.buf[HEADER..4 + len], fds);
-        self.buf.drain(..4 + len);
+        let m = M::decode(tag, &rest[HEADER..4 + len], fds);
+        self.at += 4 + len;
+        if self.at == self.buf.len() {
+            self.buf.clear();
+            self.at = 0;
+        }
         m.map(Some)
     }
 
@@ -1056,19 +1149,22 @@ fn send_with_fds(sock: RawFd, bytes: &[u8], fds: &[RawFd]) -> io::Result<usize> 
     }
 }
 
-/// `recvmsg` into `buf`: the bytes read and any descriptors (close-on-exec).
-fn recv_with_fds(sock: RawFd, buf: &mut [u8]) -> io::Result<(usize, Vec<OwnedFd>)> {
+/// `recvmsg` into `buf`: the bytes read (the first ones of `buf`, now written) and any
+/// descriptors (close-on-exec).
+fn recv_with_fds(sock: RawFd, buf: &mut [MaybeUninit<u8>]) -> io::Result<(usize, Vec<OwnedFd>)> {
     let mut iov = libc::iovec { iov_base: buf.as_mut_ptr() as *mut _, iov_len: buf.len() };
-    // Room for a few messages' worth of descriptors in one read.
+    // Room for a few messages' worth of descriptors in one read, on the stack (u64s, for
+    // the alignment a cmsghdr needs).
     // SAFETY: CMSG_SPACE is a size computation.
     let space = unsafe { libc::CMSG_SPACE((4 * MAX_FDS * std::mem::size_of::<RawFd>()) as u32) } as usize;
-    let mut control = vec![0u8; space];
+    let mut control = [0u64; 16];
+    assert!(space <= std::mem::size_of_val(&control), "control buffer");
     // SAFETY: as above.
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
     msg.msg_control = control.as_mut_ptr() as *mut _;
-    msg.msg_controllen = control.len() as _;
+    msg.msg_controllen = space as _;
     let n = loop {
         // SAFETY: msg points at live buffers for the call.
         let n = unsafe { libc::recvmsg(sock, &mut msg, libc::MSG_CMSG_CLOEXEC) };
@@ -1328,5 +1424,156 @@ mod tests {
             other => panic!("{other:?}"),
         }
         sender.join().unwrap();
+    }
+
+    /// The wire format, byte for byte: the header in front of the payload, and a borrowed
+    /// clipboard chunk the same as the message it stands for.
+    #[test]
+    fn frames_are_laid_out_as_documented() {
+        let (b, fds) = frame(&ToSession::Key { code: 30, pressed: true }).unwrap();
+        assert!(fds.is_empty());
+        assert_eq!(b, [7, 0, 0, 0, 3, 0, 30, 0, 0, 0, 1]);
+        let (b, _) = frame(&ToApp::CursorHidden).unwrap();
+        assert_eq!(b, [2, 0, 0, 0, 6, 0]);
+        // ClipData: the MIME type, the data and the flag, each direction with its tag.
+        let want = |tag| vec![14, 0, 0, 0, tag, 0, 1, 0, 0, 0, b'a', 2, 0, 0, 0, 1, 2, 1];
+        assert_eq!(frame(&ToApp::ClipData { mime: "a".into(), data: vec![1, 2], more: true }).unwrap().0, want(9));
+        assert_eq!(frame(&ToApp::clip_chunk("a", &[1, 2], true)).unwrap().0, want(9));
+        assert_eq!(frame(&ToSession::ClipData { mime: "a".into(), data: vec![1, 2], more: true }).unwrap().0, want(13));
+        assert_eq!(frame(&ToSession::clip_chunk("a", &[1, 2], true)).unwrap().0, want(13));
+        // A full chunk as well, and the payload alone from encode().
+        let data: Vec<u8> = (0..CLIP_CHUNK).map(|i| (i * 7) as u8).collect();
+        let owned = frame(&ToApp::ClipData { mime: "image/png".into(), data: data.clone(), more: false }).unwrap().0;
+        assert_eq!(owned, frame(&ToApp::clip_chunk("image/png", &data, false)).unwrap().0);
+        let (tag, payload, _) = ToApp::Title("x".into()).encode();
+        assert_eq!((tag, payload), (11, vec![1, 0, 0, 0, b'x']));
+        // Too large through the borrowed chunk too.
+        assert!(frame(&ToSession::clip_chunk("a", &vec![0; MAX_MESSAGE], false)).is_err());
+    }
+
+    /// A message of each kind and size, `i` choosing.
+    fn varied(i: u32) -> ToSession {
+        match i % 5 {
+            0 => ToSession::Pointer { x: f64::from(i), y: 0.5 },
+            1 => ToSession::Key { code: i, pressed: i.is_multiple_of(2) },
+            2 => ToSession::ClipOffer { mimes: vec![format!("type/{i}")] },
+            3 => ToSession::Focus { focused: true, keys: (0..i % 40).collect() },
+            // Larger than one read, now and then.
+            _ => ToSession::ClipData { mime: "m".into(), data: vec![i as u8; if i % 25 == 4 { 3 * READ + 11 } else { 300 }], more: false },
+        }
+    }
+
+    /// Thousands of messages written in large batches, so one read holds many of them
+    /// and breaks others anywhere, come out whole and in order.
+    #[test]
+    fn many_messages_cross_a_socketpair_in_order() {
+        const N: u32 = 5000;
+        let (app, sess) = Channel::pair().unwrap();
+        let mut sess = Channel::new(sess);
+        let writer = std::thread::spawn(move || {
+            let mut batch = Vec::new();
+            for i in 0..N {
+                batch.extend_from_slice(&frame(&varied(i)).unwrap().0);
+                if batch.len() > 200_000 || i == N - 1 {
+                    (&app.sock).write_all(&batch).unwrap();
+                    batch.clear();
+                }
+            }
+            app
+        });
+        for i in 0..N {
+            assert_eq!(sess.recv::<ToSession>().unwrap(), varied(i), "message {i}");
+        }
+        drop(writer.join().unwrap());
+        assert!(matches!(sess.recv::<ToSession>(), Err(Error::Closed)));
+    }
+
+    /// Bytes arriving a few at a time, in pieces of every size, a message's header split
+    /// too: each read keeps what came, and each message comes once whole.
+    #[test]
+    fn split_reads_keep_partial_messages() {
+        let (app, sess) = Channel::pair().unwrap();
+        let mut sess = Channel::new(sess);
+        let msgs: Vec<ToSession> = (0..60).map(varied).collect();
+        let bytes: Vec<u8> = msgs.iter().flat_map(|m| frame(m).unwrap().0).collect();
+        let mut got = Vec::new();
+        let (mut at, mut piece) = (0, 1usize);
+        while at < bytes.len() {
+            // Small pieces, and now and then one larger than a read.
+            let n = if piece.is_multiple_of(9) { READ + 5 * piece } else { piece % 13 + 1 }.min(bytes.len() - at);
+            (&app.sock).write_all(&bytes[at..at + n]).unwrap();
+            at += n;
+            piece += 1;
+            // Everything written is readable now: read until it is all in, as a main loop
+            // would on each readable event.
+            let mut read = 0;
+            while read < n {
+                let before = sess.buf.len() - sess.at;
+                assert!(sess.fill().unwrap());
+                read += sess.buf.len() - sess.at - before;
+                while let Some(m) = sess.try_next::<ToSession>().unwrap() {
+                    got.push(m);
+                }
+            }
+        }
+        assert_eq!(got, msgs);
+        assert!(sess.buf.is_empty() && sess.at == 0, "nothing left over");
+    }
+
+    /// A large clipboard sent in chunks from borrowed data, blocking and queued, comes out
+    /// the same.
+    #[test]
+    fn clipboard_chunks_from_borrowed_data_round_trip() {
+        let (app, sess) = Channel::pair().unwrap();
+        let data: Vec<u8> = (0..3 * CLIP_CHUNK + 123).map(|i| (i % 251) as u8).collect();
+        let sent = data.clone();
+        let session = std::thread::spawn(move || {
+            let sess = Channel::new(sess);
+            let mut chunks = sent.chunks(CLIP_CHUNK).peekable();
+            while let Some(c) = chunks.next() {
+                sess.send(&ToApp::clip_chunk("image/png", c, chunks.peek().is_some())).unwrap();
+            }
+            sess.send(&ToApp::clip_chunk("text/plain", &[], false)).unwrap();
+            let mut sess = sess;
+            let mut back = Vec::new();
+            loop {
+                match sess.recv::<ToSession>().unwrap() {
+                    ToSession::ClipData { mime, data, more } => {
+                        assert_eq!(mime, "text/html");
+                        back.extend_from_slice(&data);
+                        if !more {
+                            break back;
+                        }
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+        });
+        let mut app = app;
+        let mut got = Vec::new();
+        loop {
+            match app.recv::<ToApp>().unwrap() {
+                ToApp::ClipData { mime, data, more } => {
+                    assert_eq!(mime, "image/png");
+                    assert!(data.len() <= CLIP_CHUNK);
+                    got.extend_from_slice(&data);
+                    if !more {
+                        break;
+                    }
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(got == data, "the clipboard came out the same");
+        assert!(matches!(app.recv::<ToApp>().unwrap(), ToApp::ClipData { mime, data, more: false } if mime == "text/plain" && data.is_empty()));
+        // The other way through the queue, as the app sends.
+        let mut chunks = data.chunks(CLIP_CHUNK).peekable();
+        while let Some(c) = chunks.next() {
+            app.queue(&ToSession::clip_chunk("text/html", c, chunks.peek().is_some())).unwrap();
+        }
+        while !app.flush().unwrap() {
+            wait_writable(app.sock.as_raw_fd()).unwrap();
+        }
+        assert!(session.join().unwrap() == data, "and back the same");
     }
 }

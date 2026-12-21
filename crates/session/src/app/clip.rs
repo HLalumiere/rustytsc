@@ -26,8 +26,10 @@
 //! [`ToSession::ClipRequest`]. The rest (formats, conversions, the server's order) is
 //! the same either way.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use freerdp::ClipFormat;
@@ -91,7 +93,7 @@ pub struct Clip {
     remote: Vec<Remote>,
     /// Remote data already fetched (and converted) for the current remote clipboard;
     /// `None` if the server failed it or it didn't convert.
-    cache: HashMap<Kind, Option<Vec<u8>>>,
+    cache: HashMap<Kind, Option<Arc<Vec<u8>>>>,
     /// The kind of the data request in flight to the server, until its data is cached.
     fetching: Option<Kind>,
     /// When the server was sent the data request it hasn't answered yet.
@@ -331,13 +333,19 @@ impl App {
             (Remote::Dib(_) | Remote::Files(_), Some(d), Some(tx)) => {
                 let tx = tx.clone();
                 std::thread::spawn(move || {
-                    let data = match remote {
+                    // An answer always goes back, None if the conversion panicked: the
+                    // fetch would otherwise wait for it forever.
+                    let data = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match remote {
                         Remote::Files(_) => files.and_then(|f| {
                             let mut notice = crate::notify::Paste::default();
                             f.uris_from_server(&d, &mut |c| notice.update(c))
                         }),
                         _ => remote.to_local(&d),
-                    };
+                    }))
+                    .unwrap_or_else(|_| {
+                        eprintln!("clipboard: converting the remote data failed");
+                        None
+                    });
                     let _ = tx.send(Event::Clip(ClipEvent::Converted { kind, request, data }));
                 });
             }
@@ -354,12 +362,13 @@ impl App {
         debug(|| format!("remote {kind:?} data: {}", data.as_ref().map_or("failed".to_string(), |d| format!("{} bytes", d.len()))));
         self.clip.fetching = None;
         self.end_fetch_timer();
+        let data = data.map(Arc::new);
         let waiting = std::mem::take(&mut self.clip.waiting);
         for (k, mime, target) in waiting {
             if k != kind {
                 self.clip.waiting.push((k, mime, target));
             } else {
-                self.answer(target, &mime, data.as_deref());
+                self.answer_shared(target, &mime, data.clone());
             }
         }
         self.clip.cache.insert(kind, data);
@@ -440,7 +449,7 @@ impl App {
         match target {
             Target::Pipe(fd) => {
                 if let Some(d) = data {
-                    write_async(fd, for_mime(mime, d));
+                    write_async(fd, Arc::new(for_mime(mime, d).into_owned()));
                 }
             }
             Target::App => {
@@ -454,9 +463,18 @@ impl App {
                     self.host_send(ToApp::ClipData { mime: mime.to_string(), data: Vec::new(), more: false });
                 }
                 while let Some(c) = chunks.next() {
-                    self.host_send(ToApp::ClipData { mime: mime.to_string(), data: c.to_vec(), more: chunks.peek().is_some() });
+                    self.host_send_any(&ToApp::clip_chunk(mime, c, chunks.peek().is_some()));
                 }
             }
+        }
+    }
+
+    /// [`answer`](Self::answer) with data the cache keeps: a paste into a pipe shares it
+    /// with the writing thread instead of copying it (up to 64 MB).
+    fn answer_shared(&self, target: Target, mime: &str, data: Option<Arc<Vec<u8>>>) {
+        match (target, data) {
+            (Target::Pipe(fd), Some(d)) if mime != GNOME_FILES => write_async(fd, d),
+            (target, data) => self.answer(target, mime, data.as_deref().map(Vec::as_slice)),
         }
     }
 
@@ -468,8 +486,7 @@ impl App {
         }
         let Some(kind) = Kind::of_mime(mime) else { return self.answer(target, mime, None) };
         if let Some(cached) = self.clip.cache.get(&kind) {
-            let cached = cached.clone();
-            return self.answer(target, mime, cached.as_deref());
+            return self.answer_shared(target, mime, cached.clone());
         }
         if self.clip.owes_reply(Instant::now()) {
             debug(|| "the server still owes its last clipboard data".to_string());
@@ -598,12 +615,16 @@ fn debug(msg: impl FnOnce() -> String) {
     }
 }
 
-/// Cached remote data in the shape `mime` wants (GNOME's file list differs from a uri-list).
-fn for_mime(mime: &str, data: &[u8]) -> Vec<u8> {
-    if mime == "x-special/gnome-copied-files" {
-        clipformat::gnome_copied_files(data)
+/// GNOME's file list, which [`for_mime`] builds from the remote data.
+const GNOME_FILES: &str = "x-special/gnome-copied-files";
+
+/// Cached remote data in the shape `mime` wants (GNOME's file list differs from a
+/// uri-list): borrowed, unless it is that list.
+fn for_mime<'a>(mime: &str, data: &'a [u8]) -> Cow<'a, [u8]> {
+    if mime == GNOME_FILES {
+        Cow::Owned(clipformat::gnome_copied_files(data))
     } else {
-        data.to_vec()
+        Cow::Borrowed(data)
     }
 }
 
@@ -625,7 +646,7 @@ static WRITERS: AtomicUsize = AtomicUsize::new(0);
 
 /// Write `data` to a paste target on a helper thread (it may read slowly), then close
 /// it. Gives up after [`WRITE_TIMEOUT`]; beyond [`MAX_WRITERS`] the paste is dropped.
-fn write_async(mut fd: WritePipe, data: Vec<u8>) {
+fn write_async(mut fd: WritePipe, data: Arc<Vec<u8>>) {
     if WRITERS.fetch_add(1, Ordering::AcqRel) >= MAX_WRITERS {
         WRITERS.fetch_sub(1, Ordering::AcqRel);
         return;

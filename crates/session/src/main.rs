@@ -186,6 +186,15 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
         Some(p) => Some(RdpFile::read(p).map_err(|e| format!("{}: {e}", p.display()))?),
         None => None,
     };
+    // --check and --forget connect to nothing: they work for any file (--check reports
+    // its signature).
+    if opts.check {
+        print!("{}", check(&opts, file.as_ref()));
+        return Ok(ExitCode::SUCCESS);
+    }
+    if opts.forget {
+        return forget(&opts, file.as_ref());
+    }
     // Like mstsc, a signed file whose signature doesn't hold (changed after signing, or
     // a setting slipped in outside the signature) isn't used, unless you vouch for it.
     if let Some(rdpfile::sign::Signature::Invalid(why)) = file.as_ref().map(rdpfile::sign::check) {
@@ -194,13 +203,6 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
             return Err(format!("the file's signature is invalid: {why}. Not connecting (--trust-file connects anyway, for a file you made yourself)"));
         }
         eprintln!("warning: the file's signature is invalid: {why}; connecting anyway (--trust-file)");
-    }
-    if opts.check {
-        print!("{}", check(&opts, file.as_ref()));
-        return Ok(ExitCode::SUCCESS);
-    }
-    if opts.forget {
-        return forget(&opts, file.as_ref());
     }
     // Ask before an untrusted file connects (see `consent`). `None`: the file is applied
     // as written (--trust-file, or no file).
@@ -346,8 +348,8 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
     // The cleaned name: the host comes from a possibly untrusted file, and the title is
     // shown by the compositor and our own title bar.
     app.title = match &opts.title {
-        Some(t) => prompt::clean(t, false),
-        None => format!("{shown} - Remote Desktop Connection"),
+        Some(t) => prompt::title(t),
+        None => prompt::title(&format!("{shown} - Remote Desktop Connection")),
     };
     app.stats_at_start = opts.stats;
     app.host = shown.clone();
@@ -398,9 +400,12 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
         })
         .map_err(|e| format!("event loop: {e}"))?;
 
+    // The compositor's connection gone: not an end the user chose, so reported as a failure.
+    let mut lost = None;
     while app.ended.is_none() {
         if let Err(e) = event_loop.dispatch(None, &mut app) {
             eprintln!("Wayland connection lost: {e}");
+            lost = Some(format!("Wayland connection lost: {e}"));
             break;
         }
     }
@@ -412,7 +417,9 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
         s.join();
     }
     // What the launcher shows in a dialog: failures and unexpected ends, as mstsc does.
-    let (code, ok, message) = match app.ended.take().unwrap_or(DisconnectReason::Local) {
+    let ended = app.ended.take();
+    let (code, ok, message) = match ended.unwrap_or(DisconnectReason::Local) {
+        DisconnectReason::Local if lost.is_some() => (ExitCode::from(1), false, lost.unwrap_or_default()),
         DisconnectReason::Local => (ExitCode::SUCCESS, true, String::new()),
         DisconnectReason::Server { error_info } => {
             let mut message = String::new();

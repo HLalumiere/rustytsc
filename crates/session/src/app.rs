@@ -144,6 +144,8 @@ struct Buf {
 struct Win {
     /// The window's EGL surface, when the GPU is used; dropped before the window.
     gl: Option<Target>,
+    /// The title last given the window and its frame (set again only when it changes).
+    title: String,
     /// Our own decorations, when the compositor doesn't draw them (dropped before the
     /// window, like the renderer).
     frame: Option<frame::Frame>,
@@ -264,6 +266,9 @@ pub struct App {
     pointer_serial: Option<u32>,
     /// Surface (and viewport) for server cursor images, made on first use.
     cursor_surface: Option<(wl_surface::WlSurface, Option<WpViewport>)>,
+    /// What the cursor surface shows, as set: the pointer serial, the image (`None`:
+    /// hidden) and the scale ratio. The same again needs no new buffer.
+    cursor_shown: Option<(u32, Option<Arc<CursorImage>>, u64)>,
     /// Keeps the shown cursor's shm buffer alive.
     cursor_buf: Option<Buffer>,
     clip: clip::Clip,
@@ -295,6 +300,8 @@ pub struct App {
     /// screen keeps the last picture (the server deletes and recreates every surface,
     /// which would show black meanwhile).
     hold_frames: bool,
+    /// The time limit of the current hold ([`HOLD_MAX`]): a new hold replaces it.
+    hold_timer: Option<smithay_client_toolkit::reexports::calloop::RegistrationToken>,
     /// A picture of the session has reached the screen (a graphics reset before that
     /// has nothing to hold).
     shown_once: bool,
@@ -418,6 +425,7 @@ impl App {
             cursor: CursorShape::Default,
             pointer_serial: None,
             cursor_surface: None,
+            cursor_shown: None,
             cursor_buf: None,
             clip: clip::Clip::new(DataDeviceManagerState::bind(globals, qh).ok()),
             shortcuts: shortcuts::Shortcuts::new(globals, qh),
@@ -437,6 +445,7 @@ impl App {
             reconnecting: None,
             notice: None,
             hold_frames: false,
+            hold_timer: None,
             shown_once: false,
             frames_to_log: 0,
             held_area: 0,
@@ -447,18 +456,18 @@ impl App {
         })
     }
 
-    /// Pixel size of the first output's current mode (rotated if the output is), for
-    /// sizing a fullscreen desktop before any window exists. `None` before outputs are
-    /// known.
+    /// The output a fullscreen start goes on, and is sized from: the primary one (at
+    /// 0,0, else the first), so the size and the place agree.
+    fn start_output(&self) -> Option<crate::outputs::LocalOutput> {
+        let list = self.outputs();
+        let id = crate::outputs::primary(&list);
+        list.into_iter().find(|o| o.info.id == id)
+    }
+
+    /// The start output's size in device pixels (after its transform).
     pub fn output_pixels(&self) -> Option<(u32, u32)> {
-        let info = self.output_state.outputs().find_map(|o| self.output_state.info(&o))?;
-        let mode = info.modes.iter().find(|m| m.current).or(info.modes.first())?;
-        let (w, h) = (mode.dimensions.0.max(0) as u32, mode.dimensions.1.max(0) as u32);
-        use wl_output::Transform as T;
-        Some(match info.transform {
-            T::_90 | T::_270 | T::Flipped90 | T::Flipped270 => (h, w),
-            _ => (w, h),
-        })
+        let o = self.start_output()?;
+        Some((o.info.pixel_width.max(0) as u32, o.info.pixel_height.max(0) as u32))
     }
 
     /// Start the live test panel if the runner asked for it (`--test-fd`).
@@ -579,8 +588,12 @@ impl App {
         if self.win.is_some() {
             return;
         }
-        // In multi-monitor fullscreen the main window goes on the primary monitor.
-        let on = self.plan.as_ref().and_then(|p| p.output(p.primary)).cloned();
+        // In multi-monitor fullscreen the main window goes on the primary monitor;
+        // otherwise on the output the desktop was sized from.
+        let on = match &self.plan {
+            Some(p) => p.output(p.primary).cloned(),
+            None => self.start_output().map(|o| o.wl),
+        };
         let mut win = self.new_win(qh, self.start_fullscreen.then_some(on.as_ref()));
         if self.start_fullscreen {
             win.view = self.plan.as_ref().and_then(|p| p.rect(p.primary));
@@ -608,6 +621,7 @@ impl App {
         window.commit();
         Win {
             gl: None,
+            title: self.title.clone(),
             frame: None,
             frame_failed: false,
             frame_maximized: false,
@@ -820,7 +834,12 @@ impl App {
             self.frames_to_log = FRAMES_TO_LOG;
             eprintln!("frames: holding the picture ({why})");
         }
-        let _ = self.loop_handle.insert_source(Timer::from_duration(HOLD_MAX), |_, _, app: &mut App| {
+        // Only this hold's limit counts: an earlier one's would release it early.
+        if let Some(t) = self.hold_timer.take() {
+            self.loop_handle.remove(t);
+        }
+        self.hold_timer = self.loop_handle.insert_source(Timer::from_duration(HOLD_MAX), |_, _, app: &mut App| {
+            app.hold_timer = None;
             if app.hold_frames && app.reconnecting.is_none() {
                 app.hold_frames = false;
                 if crate::flags::debug("frames") {
@@ -830,7 +849,7 @@ impl App {
                 app.present(&qh);
             }
             TimeoutAction::Drop
-        });
+        }).ok();
     }
 
     /// One frame of the graphics pipeline: run it on the GPU, then redraw what changed
@@ -968,8 +987,12 @@ impl App {
         if !win.configured || win.frame_pending {
             return;
         }
-        let desk = shared.desktop();
-        let (w, h) = (desk.width, desk.height);
+        // The size only: the GPU draws without the desktop's lock (`present` uploaded
+        // its pixels under their own), so the session thread isn't kept waiting.
+        let (w, h) = {
+            let d = shared.desktop();
+            (d.width, d.height)
+        };
         if w == 0 || h == 0 {
             return;
         }
@@ -1026,9 +1049,14 @@ impl App {
             }
         }
         if let Some(e) = gpu_failed {
-            drop(desk);
             self.lose_gpu(&e);
             self.present_main(qh);
+            return;
+        }
+        // The shm copy reads the desktop: the lock again. Resized meanwhile, it isn't
+        // the size the buffers were checked for; the next paint sees the new one.
+        let desk = shared.desktop();
+        if (desk.width, desk.height) != (w, h) {
             return;
         }
         // Without the GPU, a desktop the graphics pipeline has can't be shown.
@@ -1104,6 +1132,7 @@ impl App {
         let (Some(serial), Some(p)) = (self.pointer_serial, &self.pointer) else { return };
         if let Some(icon) = self.rail_edge_cursor() {
             let _ = p.set_cursor(&self.conn, icon);
+            self.cursor_shown = None;
             return;
         }
         // Relative mouse mode hides the local cursor while the pointer is locked.
@@ -1111,6 +1140,7 @@ impl App {
         let img = match &shape {
             CursorShape::Default => {
                 let _ = p.set_cursor(&self.conn, CursorIcon::Default);
+                self.cursor_shown = None;
                 return;
             }
             // A single transparent pixel, on every compositor: WSLg ignores "no cursor"
@@ -1141,6 +1171,17 @@ impl App {
         // viewport doesn't count), and the hotspot as given: a RemoteApp cursor drawn at
         // 200 % goes in halved, with its hotspot in screen pixels: the full-size image's
         // hotspot, not the halved one's doubled again (which loses its odd pixel).
+        let shown = (serial, matches!(shape, CursorShape::Image(_)).then(|| img.clone()), ratio.to_bits());
+        let same = |a: &(u32, Option<Arc<CursorImage>>, u64)| {
+            a.0 == shown.0 && a.2 == shown.2 && match (&a.1, &shown.1) {
+                (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+                (None, None) => true,
+                _ => false,
+            }
+        };
+        if self.cursor_shown.as_ref().is_some_and(same) {
+            return;
+        }
         let hotspot = (img.hotspot_x, img.hotspot_y);
         let (img, ratio) = match (self.rail_scale(), caps::is_wslg()) {
             (Some(s), true) if s.round() >= 2.0 => (Arc::new(img.shrunk(s.round() as u32)), 1.0),
@@ -1179,6 +1220,7 @@ impl App {
         let hy = (hotspot.1 as f64 * scale).round() as i32;
         p.pointer().set_cursor(serial, Some(surface), hx, hy);
         self.cursor_buf = Some(buffer);
+        self.cursor_shown = Some(shown);
     }
 
     /// Surface-local logical coordinates to framebuffer pixels (the surface may be
@@ -1417,6 +1459,10 @@ impl CompositorHandler for App {
                 win.scale = factor.max(1) as f64;
             }
             self.apply_size();
+            // A window the compositor sizes (maximized, full screen) keeps its logical
+            // size: its device pixels change, so the desktop follows, as with a
+            // fractional scale.
+            self.follow_window_size();
             if let Some(win) = &self.win {
                 win.window.commit();
             }

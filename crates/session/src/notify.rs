@@ -31,7 +31,8 @@ fn bus() -> Option<&'static gio::DBusConnection> {
 /// normal urgency (it pops up), else low (GNOME shows it only in its list).
 fn show(replaces: u32, banner: bool, summary: &str, body: &str, percent: Option<i32>) -> u32 {
     let Some(bus) = bus() else { return 0 };
-    let args = notify_args(replaces, banner, summary, body, percent);
+    let (summary, body) = (crate::prompt::clean(summary, false), body_text(body, markup(bus)));
+    let args = notify_args(replaces, banner, &summary, &body, percent);
     let reply = bus.call_sync(
         Some("org.freedesktop.Notifications"),
         "/org/freedesktop/Notifications",
@@ -49,6 +50,42 @@ fn show(replaces: u32, banner: bool, summary: &str, body: &str, percent: Option<
             eprintln!("notify: {e}");
             0
         }
+    }
+}
+
+/// Whether the notification server reads the body as markup (its "body-markup"
+/// capability), asked once.
+fn markup(bus: &gio::DBusConnection) -> bool {
+    static MARKUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *MARKUP.get_or_init(|| {
+        bus.call_sync(
+            Some("org.freedesktop.Notifications"),
+            "/org/freedesktop/Notifications",
+            "org.freedesktop.Notifications",
+            "GetCapabilities",
+            None,
+            Some(glib::VariantTy::new("(as)").expect("a valid type")),
+            gio::DBusCallFlags::NONE,
+            2000,
+            gio::Cancellable::NONE,
+        )
+        .ok()
+        .and_then(|r| r.child_value(0).get::<Vec<String>>())
+        .is_some_and(|caps| caps.iter().any(|c| c == "body-markup"))
+    })
+}
+
+/// A notice's body as plain text: names in it come from the server, so control and
+/// direction-changing characters go, and where the server reads markup, `&`, `<` and
+/// `>` are escaped (a file name can't make a link, or break the text).
+fn body_text(body: &str, markup: bool) -> String {
+    let clean = crate::prompt::clean(body, false);
+    if markup {
+        // These three only: quotes need none in text, and `&apos;` isn't HTML, which
+        // some servers' markup is.
+        clean.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    } else {
+        clean
     }
 }
 
@@ -164,7 +201,8 @@ pub fn progress_text(files: usize, first: &str, done: u64, bytes: u64) -> (Strin
     if bytes == 0 {
         return (summary, format!("{what}: {} copied", mb(done)), None);
     }
-    let percent = (done.min(bytes) * 100 / bytes) as i32;
+    // In u128: the sizes are the server's, any u64.
+    let percent = (u128::from(done.min(bytes)) * 100 / u128::from(bytes)) as i32;
     (summary, format!("{what}: {} of {} ({percent}%)", mb(done), mb(bytes)), Some(percent))
 }
 
@@ -190,8 +228,18 @@ mod tests {
         let (_, b, p) = progress_text(3, "dir", 20_000_000_000, 40_000_000_000);
         assert_eq!(b, "3 files, starting with dir: 20.0 GB of 40.0 GB (50%)");
         assert_eq!(p, Some(50));
+        // The server's sizes can be anything: no overflow.
+        let (_, _, p) = progress_text(1, "a", u64::MAX / 2, u64::MAX);
+        assert_eq!(p, Some(49));
         let (_, b, p) = progress_text(2, "a", 5_000_000, 0);
         assert_eq!((b.as_str(), p), ("2 files, starting with a: 5 MB copied", None));
+    }
+
+    #[test]
+    fn a_servers_file_name_is_plain_text_in_the_notice() {
+        let body = "Copying them failed: <a href='https://x'>Q&A</a>\x1b[2J\u{202E}.docx";
+        assert_eq!(body_text(body, true), "Copying them failed: &lt;a href='https://x'&gt;Q&amp;A&lt;/a&gt;?[2J?.docx");
+        assert_eq!(body_text(body, false), "Copying them failed: <a href='https://x'>Q&A</a>?[2J?.docx");
     }
 
     #[test]

@@ -35,6 +35,21 @@ pub fn runtime_dir() -> Option<PathBuf> {
     std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_absolute()).map(|p| p.join("rustytsc")).or_else(config_dir)
 }
 
+/// A file name for a session's connection file, `{what}-{pid}-{n}.rdp`, never the same
+/// twice in this process. The number is counted for the whole launcher, not per dialog:
+/// two starts sharing a name could replace or delete each other's file before the
+/// session reads it.
+pub fn temp_name(what: &str) -> String {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    format!("{what}-{}-{}.rdp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Where to write a session's connection file: [`temp_name`] in [`runtime_dir`].
+pub fn temp_rdp(what: &str) -> Option<PathBuf> {
+    runtime_dir().map(|d| d.join(temp_name(what)))
+}
+
 /// Default.rdp's path.
 pub fn default_rdp() -> Option<PathBuf> {
     config_dir().map(|d| d.join("Default.rdp"))
@@ -172,6 +187,19 @@ pub fn is_trusted(path: &Path) -> bool {
     SavedFiles::load().trusts(&p, &data)
 }
 
+/// Whether `file`, read from `path`, is the one rustytsc saved there: the bytes on disk
+/// are trusted and read as `file` does. A file swapped after it was read isn't.
+pub fn is_trusted_content(path: &Path, file: &rdpfile::RdpFile) -> bool {
+    let Ok(p) = std::fs::canonicalize(path) else { return false };
+    let Ok(data) = std::fs::read(&p) else { return false };
+    SavedFiles::load().trusts(&p, &data) && same_content(&data, file)
+}
+
+/// Whether `data` reads as `file`.
+fn same_content(data: &[u8], file: &rdpfile::RdpFile) -> bool {
+    rdpfile::RdpFile::parse_bytes(data).is_ok_and(|f| f.to_text() == file.to_text())
+}
+
 /// Record the file at `path`, which rustytsc just wrote, as trusted.
 pub fn record_saved(path: &Path) -> Result<(), String> {
     let p = std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -219,6 +247,16 @@ mod tests {
     }
 
     #[test]
+    fn trusted_bytes_must_be_the_file_imported() {
+        let saved = b"full address:s:pc\r\n";
+        let file = rdpfile::RdpFile::parse_bytes(saved).unwrap();
+        assert!(same_content(saved, &file));
+        // Swapped between the trust check and the import's read.
+        let other = rdpfile::RdpFile::parse_bytes(b"full address:s:pc\r\ndrivestoredirect:s:*\r\n").unwrap();
+        assert!(!same_content(saved, &other));
+    }
+
+    #[test]
     fn saved_files_trust_only_what_was_written() {
         let mut s = SavedFiles::default();
         let p = Path::new("/home/me/pc.rdp");
@@ -234,6 +272,22 @@ mod tests {
         assert_eq!(s.0.len(), 1);
         assert_eq!(SavedFiles::parse(&s.to_text()), s);
         assert_eq!(SavedFiles::parse("junk\nzz\t/x\n"), SavedFiles::default());
+    }
+
+    #[test]
+    fn temp_names_are_never_reused() {
+        // Review 84: every dialog's first Connect, and every /v: start, used the same name.
+        let pid = std::process::id();
+        let names: Vec<String> = (0..4).map(|i| temp_name(if i % 2 == 0 { "connect" } else { "entry" })).collect();
+        let mut unique = names.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), names.len(), "{names:?}");
+        assert!(names[0].starts_with(&format!("connect-{pid}-")) && names[0].ends_with(".rdp"));
+        assert!(names[1].starts_with(&format!("entry-{pid}-")));
+        let a = temp_name("connect");
+        let b = temp_name("connect");
+        assert_ne!(a, b);
     }
 
     #[test]

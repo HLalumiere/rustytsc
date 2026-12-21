@@ -69,7 +69,10 @@ trap 'echo "interrupted: stopping the session, the app and sway"; stop; exit 130
 # Any other end too (an error under set -u, an early exit): nothing outlives the run.
 trap stop EXIT
 
-rm -rf "$W"; mkdir -p "$W"
+rm -rf "$W"
+# Made afresh and ours alone: a folder of that name that someone else made first
+# (rm can't remove it from /tmp) stops the run instead of being used.
+mkdir -m 700 "$W" || { echo "can't make $W afresh (someone else's?): remove it or set SMOKE_DIR"; exit 2; }
 smoke_build_helpers || exit 2
 [ -n "$HOST" ] || smoke_build_server || exit 2
 smoke_start_sway <<CFG || { stop; exit 2; }

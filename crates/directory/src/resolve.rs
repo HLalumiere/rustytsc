@@ -71,10 +71,12 @@ pub fn credentials(dir: &Directory, id: NodeId, which: Account) -> Option<(&Cred
 
 /// The `.rdp` file a session gets for `id`: every setting the chain sets (the catalog's
 /// defaults are the session's own), and the computer's user name and domain. No
-/// password: that goes over the prompt socket.
+/// password: that goes over the prompt socket. No signature either: one a directory
+/// imported before it left them out covers a file the entry no longer is.
 pub fn to_rdp(dir: &Directory, id: NodeId) -> RdpFile {
     let mut f = RdpFile::new();
-    for (k, (v, _)) in settings(dir, id).into_iter().filter(|(k, (v, _))| writable(k, v)) {
+    let signed = |k: &str| k.eq_ignore_ascii_case("signature") || k.eq_ignore_ascii_case("signscope");
+    for (k, (v, _)) in settings(dir, id).into_iter().filter(|(k, (v, _))| writable(k, v) && !signed(k.trim())) {
         f.set(&k, v.to_rdp());
     }
     if let Some((c, _)) = credentials(dir, id, Account::Server) {

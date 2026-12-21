@@ -27,6 +27,11 @@ pub struct Manager {
     expanded: RefCell<HashSet<NodeId>>,
     /// Set while the tree is rebuilt, so selection changes stay quiet.
     rebuilding: Cell<bool>,
+    /// The entries with a connected session: their rows show the green dot.
+    connected: RefCell<HashSet<NodeId>>,
+    /// Every row widget the tree made (bound to an entry or waiting to be), so a change
+    /// in the sessions redraws only the dots, not the whole tree.
+    rows: RefCell<Vec<glib::WeakRef<gtk::TreeExpander>>>,
     /// The right side: the selected entry's details, or the tabs once any is open.
     right: gtk::Stack,
     /// Sessions shown in tabs.
@@ -101,6 +106,8 @@ impl Manager {
             toasts: adw::ToastOverlay::new(),
             expanded: Default::default(),
             rebuilding: Cell::new(false),
+            connected: Default::default(),
+            rows: Default::default(),
             right: gtk::Stack::new(),
             tabs: adw::TabView::new(),
             close_answered: Cell::new(false),
@@ -120,6 +127,9 @@ impl Manager {
             }),
         );
         m.refresh_sessions();
+        // The left side's page (the tree, or locked, closed, empty), also while the
+        // directory's password is being asked for.
+        m.reload();
         m
     }
 
@@ -135,8 +145,9 @@ impl Manager {
         self.launcher.upgrade()
     }
 
+    /// Show `text` in a toast, as plain text.
     pub fn toast(&self, text: &str) {
-        self.toasts.add_toast(adw::Toast::new(text));
+        self.toasts.add_toast(crate::prompts::toast(text));
     }
 
     fn action(self: &Rc<Self>, name: &str, f: fn(&Rc<Self>)) {
@@ -532,7 +543,25 @@ impl Manager {
             });
         }
         expander.add_controller(drop);
+        let mut rows = self.rows.borrow_mut();
+        rows.retain(|r| r.upgrade().is_some());
+        rows.push(expander.downgrade());
         expander
+    }
+
+    /// The entries whose session is connected now.
+    fn connected_nodes(running: &[crate::app::SessionInfo]) -> HashSet<NodeId> {
+        running.iter().filter(|r| r.connected).filter_map(|r| r.node).collect()
+    }
+
+    /// Show or hide the green dots of the rows there are, as `connected` says. A row
+    /// waiting to be bound again keeps its last entry's name; binding sets its dot anew.
+    fn redraw_dots(&self) {
+        let connected = self.connected.borrow();
+        for exp in self.rows.borrow().iter().filter_map(|r| r.upgrade()) {
+            let (Some(id), Some(dot)) = (NodeId::parse(&exp.widget_name()), exp.child().and_then(|b| b.last_child())) else { continue };
+            dot.set_visible(connected.contains(&id));
+        }
     }
 
     fn bind_row(&self, item: &gtk::ListItem) {
@@ -576,12 +605,14 @@ impl Manager {
             t.set_text(&detail);
         }
         drop(store);
-        state.set_visible(l.sessions().iter().any(|r| r.node == Some(id) && r.connected));
+        state.set_visible(self.connected.borrow().contains(&id));
     }
 
     /// Rebuild the tree from the directory (keeping what was expanded and selected).
     pub fn reload(self: &Rc<Self>) {
         let Some(l) = self.launcher() else { return };
+        // The rows bound below show the sessions as they are now.
+        *self.connected.borrow_mut() = Self::connected_nodes(&l.sessions());
         let selected = self.selected();
         // Remember what is expanded now.
         if let Some(tree) = self.selection.model().and_downcast::<gtk::TreeListModel>() {
@@ -755,7 +786,9 @@ impl Manager {
                 buttons.append(&connect);
             }
             Kind::Group => {
-                let conns = s.dir.nodes().filter(|x| x.kind == Kind::Connection && s.dir.chain(x.id).iter().skip(1).any(|a| a.id == id)).count();
+                // The connections below it, found in one pass over the tree.
+                let under = s.dir.under(id);
+                let conns = s.dir.nodes().filter(|x| x.kind == Kind::Connection && x.id != id && under.contains(&x.id)).count();
                 row("Connections", &conns.to_string(), None);
                 row("Settings", &format!("{} set here, for everything in it", n.settings.len()), None);
             }
@@ -806,8 +839,10 @@ impl Manager {
             self.sessions.append(&row);
         }
         drop(store);
-        // The tree's connected marks.
-        self.reload();
+        // The tree's connected marks: only the dots change, so the tree keeps its
+        // scroll position, keyboard focus and details pane.
+        *self.connected.borrow_mut() = Self::connected_nodes(&running);
+        self.redraw_dots();
     }
 
     fn context_menu(self: &Rc<Self>, at: &gtk::TreeExpander, x: f64, y: f64) {
@@ -850,12 +885,13 @@ impl Manager {
         pop.popup();
     }
 
-    /// Change the directory, save it, and show the result.
-    fn change(self: &Rc<Self>, f: impl FnOnce(&mut directory::Directory) -> Result<Option<NodeId>, directory::Error>) {
-        let Some(l) = self.launcher() else { return };
+    /// Change the directory, save it, and show the result. Returns whether the change was
+    /// made; when it wasn't, the error has been shown.
+    fn change(self: &Rc<Self>, f: impl FnOnce(&mut directory::Directory) -> Result<Option<NodeId>, directory::Error>) -> bool {
+        let Some(l) = self.launcher() else { return false };
         let r = match l.store_mut().as_mut() {
             Some(s) => f(&mut s.dir),
-            None => return,
+            None => return false,
         };
         match r {
             Ok(select) => {
@@ -866,8 +902,12 @@ impl Manager {
                         m.select(select);
                     }
                 });
+                true
             }
-            Err(e) => self.toast(&e.to_string()),
+            Err(e) => {
+                self.toast(&e.to_string());
+                false
+            }
         }
     }
 
@@ -938,7 +978,8 @@ impl Manager {
             let store = l.store();
             let Some(s) = store.as_ref() else { return };
             let Some(n) = s.dir.get(id) else { return };
-            (n.name.clone(), s.dir.nodes().filter(|x| x.id != id && s.dir.chain(x.id).iter().any(|a| a.id == id)).count())
+            let under = s.dir.under(id);
+            (n.name.clone(), s.dir.nodes().filter(|x| x.id != id && under.contains(&x.id)).count())
         };
         let body = if inside > 0 { format!("“{name}” and the {inside} entries in it will be deleted, with their saved passwords. The directory's backups keep the last five versions.") } else { format!("“{name}” will be deleted, with its saved password. The directory's backups keep the last five versions.") };
         let d = adw::AlertDialog::new(Some("Delete?"), Some(&body));
@@ -974,14 +1015,10 @@ impl Manager {
             }
         };
         let before = l.store().as_ref().and_then(|s| s.dir.get(dragged).and_then(|n| n.parent));
-        self.change(|d| d.move_to(dragged, parent, index).map(|_| Some(dragged)));
-        if before != Some(parent) {
-            let text = l.store().as_ref().and_then(|s| {
-                let n = s.dir.get(dragged)?;
-                let g = s.dir.get(parent)?;
-                Some(if parent == s.dir.root { format!("“{}” now takes the directory's defaults", n.name) } else { format!("“{}” now takes the settings of “{}”", n.name, g.name) })
-            });
-            if let Some(t) = text {
+        // A refused move (a group onto its own subgroup, say) has shown its error: it
+        // mustn't also say where the entry now takes its settings from.
+        if self.change(|d| d.move_to(dragged, parent, index).map(|_| Some(dragged))) {
+            if let Some(t) = l.store().as_ref().and_then(|s| new_parent_text(&s.dir, dragged, before)) {
                 self.toast(&t);
             }
         }
@@ -1455,9 +1492,13 @@ impl Manager {
                 let r = d.choose_future(Some(&m.win)).await;
                 answers.push((f.clone(), if r == "allow" { wanted } else { Vec::new() }));
             }
+            // Fails closed: a file nobody answered for (one that came in after the
+            // questions, or was unreadable then) comes in whole only if it is the very
+            // file rustytsc saved, else restricted.
             let filter = move |p: &std::path::Path, file: &rdpfile::RdpFile| match answers.iter().find(|(a, _)| a == p) {
                 Some((_, allowed)) => rdpfile::trust::restrict_for_import(file, allowed),
-                None => file.clone(),
+                None if crate::store::is_trusted_content(p, file) => file.clone(),
+                None => rdpfile::trust::restrict_for_import(file, &[]),
             };
             let Some(l) = m.launcher() else { return };
             // The group may have gone while the dialogs were up: then the top.
@@ -1561,7 +1602,7 @@ impl Manager {
             file.save(Some(&m.win), gio::Cancellable::NONE, move |r| {
                 let (Ok(f), Some(m)) = (r, me.upgrade()) else { return };
                 let Some(path) = f.path() else { return };
-                if path == directory::default_path() {
+                if same_file(&path, &directory::default_path()) {
                     return m.toast("That is your connections directory itself: pick another file.");
                 }
                 let me = m.me.clone();
@@ -1591,6 +1632,20 @@ impl Manager {
             });
         });
         d.present(Some(&self.win));
+    }
+}
+
+/// Whether `a` and `b` name the same file: the same text, the same path once symbolic
+/// links are resolved, or (both existing) the same device and inode, which also catches a
+/// hard link.
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    if a == b || a.canonicalize().ok().zip(b.canonicalize().ok()).is_some_and(|(x, y)| x == y) {
+        return true;
+    }
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
+        _ => false,
     }
 }
 
@@ -1645,6 +1700,18 @@ fn collect_rdp(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>, depth: 
 /// The computer a connection reaches (see [`model::entry_computer`](crate::model::entry_computer)).
 fn computer(dir: &directory::Directory, id: NodeId) -> String {
     crate::model::entry_computer(dir, id).unwrap_or_default()
+}
+
+/// After a move, what entry `id` now takes its settings from, if its parent is no longer
+/// `before`. Read from where the entry is, not where it was dropped, so a move that
+/// didn't happen says nothing.
+fn new_parent_text(dir: &directory::Directory, id: NodeId, before: Option<NodeId>) -> Option<String> {
+    let n = dir.get(id)?;
+    let parent = n.parent?;
+    if Some(parent) == before {
+        return None;
+    }
+    Some(if parent == dir.root { format!("“{}” now takes the directory's defaults", n.name) } else { format!("“{}” now takes the settings of “{}”", n.name, dir.get(parent)?.name) })
 }
 
 /// Whether a connection matches a search (lower case): its name, computer, notes or path.
@@ -1752,5 +1819,49 @@ mod tests {
         assert!(matches(&d, c, "front end"));
         assert!(matches(&d, c, "production web"));
         assert!(!matches(&d, c, "database"));
+    }
+
+    #[test]
+    fn the_directory_file_is_recognised_by_any_path() {
+        // Review 81: a symlinked folder, another spelling or a hard link still name the
+        // directory file, which an export must not replace.
+        let dir = std::env::temp_dir().join(format!("rustytsc-samefile-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let real = dir.join("data/connections.rtd");
+        std::fs::write(&real, b"x").unwrap();
+        std::os::unix::fs::symlink(dir.join("data"), dir.join("link")).unwrap();
+        std::fs::hard_link(&real, dir.join("hard.rtd")).unwrap();
+        std::fs::write(dir.join("other.rtd"), b"x").unwrap();
+        assert!(same_file(&real, &real));
+        assert!(same_file(&dir.join("link/connections.rtd"), &real));
+        assert!(same_file(&dir.join("data/./../data//connections.rtd"), &real));
+        assert!(same_file(&dir.join("hard.rtd"), &real));
+        assert!(!same_file(&dir.join("other.rtd"), &real));
+        assert!(!same_file(&dir.join("new.rtd"), &real));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_refused_move_says_nothing_about_settings() {
+        // Review 80: a group dropped onto its own subgroup stays where it was.
+        let mut d = directory::Directory::new();
+        let g = d.add(d.root, Kind::Group, "R&D").unwrap();
+        let sub = d.add(g, Kind::Group, "Lab").unwrap();
+        let before = d.get(g).unwrap().parent;
+        assert!(d.move_to(g, sub, usize::MAX).is_err());
+        assert_eq!(new_parent_text(&d, g, before), None);
+        // A real move says where the settings now come from.
+        let c = d.add(d.root, Kind::Connection, "web01").unwrap();
+        let before = d.get(c).unwrap().parent;
+        d.move_to(c, g, usize::MAX).unwrap();
+        assert_eq!(new_parent_text(&d, c, before).as_deref(), Some("“web01” now takes the settings of “R&D”"));
+        let before = d.get(c).unwrap().parent;
+        d.move_to(c, d.root, usize::MAX).unwrap();
+        assert_eq!(new_parent_text(&d, c, before).as_deref(), Some("“web01” now takes the directory's defaults"));
+        // A move within the same group says nothing.
+        let before = d.get(c).unwrap().parent;
+        d.move_to(c, d.root, 0).unwrap();
+        assert_eq!(new_parent_text(&d, c, before), None);
     }
 }

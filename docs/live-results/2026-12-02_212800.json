@@ -120,7 +120,7 @@
         {
           "name": "no unexpected ERROR lines",
           "ok": false,
-          "detail": "[21:25:38:010] [655:0000029c] [ERROR][com.freerdp.core.transport] - [transport_layer_bio_ctrl]: Unsupported BIO_CTRL 2 | [21:25:38:010] [655:0000029c] [ERROR][com.freerdp.core.transport] - [winpr_log_backtrace_ex]: 0: address=0x78ea84d0d505 dli_fname=/home/hugo/.cache/rustytsc/target/debug/build/freerdp-sys/51bf286ef2c21970/out/lib/libwinpr3.so.3 [0x78ea84c92000], dli_sname=(null) [(nil)] | [21:25:38:010] [655:0000029c] [ERROR][com.freerdp.core.transport] - [winpr_log_backtrace_ex]: 1: address=0x78ea84d0feaa dli_fname=/home/hugo/.cache/rustytsc/target/debug/build/freerdp-sys/51bf286ef2c21970/out/lib/libwinpr3.so.3 [0x78ea84c92000], dli_sname=winpr_log_backtrace_ex [0x78ea84d0fe40]"
+          "detail": "[21:25:38:010] [655:0000029c] [ERROR][com.freerdp.core.transport] - [transport_layer_bio_ctrl]: Unsupported BIO_CTRL 2 | [21:25:38:010] [655:0000029c] [ERROR][com.freerdp.core.transport] - [winpr_log_backtrace_ex]: 0: address=0x78ea84d0d505 dli_fname=~/.cache/rustytsc/target/debug/build/freerdp-sys/51bf286ef2c21970/out/lib/libwinpr3.so.3 [0x78ea84c92000], dli_sname=(null) [(nil)] | [21:25:38:010] [655:0000029c] [ERROR][com.freerdp.core.transport] - [winpr_log_backtrace_ex]: 1: address=0x78ea84d0feaa dli_fname=~/.cache/rustytsc/target/debug/build/freerdp-sys/51bf286ef2c21970/out/lib/libwinpr3.so.3 [0x78ea84c92000], dli_sname=winpr_log_backtrace_ex [0x78ea84d0fe40]"
         },
         {
           "name": "exit zero",
@@ -209,7 +209,7 @@
         {
           "name": "no unexpected ERROR lines",
           "ok": false,
-          "detail": "[21:28:00:047] [735:000002ec] [ERROR][com.freerdp.core.transport] - [transport_layer_bio_ctrl]: Unsupported BIO_CTRL 2 | [21:28:00:047] [735:000002ec] [ERROR][com.freerdp.core.transport] - [winpr_log_backtrace_ex]: 0: address=0x7c5f4eb0d505 dli_fname=/home/hugo/.cache/rustytsc/target/debug/build/freerdp-sys/51bf286ef2c21970/out/lib/libwinpr3.so.3 [0x7c5f4ea92000], dli_sname=(null) [(nil)] | [21:28:00:047] [735:000002ec] [ERROR][com.freerdp.core.transport] - [winpr_log_backtrace_ex]: 1: address=0x7c5f4eb0feaa dli_fname=/home/hugo/.cache/rustytsc/target/debug/build/freerdp-sys/51bf286ef2c21970/out/lib/libwinpr3.so.3 [0x7c5f4ea92000], dli_sname=winpr_log_backtrace_ex [0x7c5f4eb0fe40]"
+          "detail": "[21:28:00:047] [735:000002ec] [ERROR][com.freerdp.core.transport] - [transport_layer_bio_ctrl]: Unsupported BIO_CTRL 2 | [21:28:00:047] [735:000002ec] [ERROR][com.freerdp.core.transport] - [winpr_log_backtrace_ex]: 0: address=0x7c5f4eb0d505 dli_fname=~/.cache/rustytsc/target/debug/build/freerdp-sys/51bf286ef2c21970/out/lib/libwinpr3.so.3 [0x7c5f4ea92000], dli_sname=(null) [(nil)] | [21:28:00:047] [735:000002ec] [ERROR][com.freerdp.core.transport] - [winpr_log_backtrace_ex]: 1: address=0x7c5f4eb0feaa dli_fname=~/.cache/rustytsc/target/debug/build/freerdp-sys/51bf286ef2c21970/out/lib/libwinpr3.so.3 [0x7c5f4ea92000], dli_sname=winpr_log_backtrace_ex [0x7c5f4eb0fe40]"
         },
         {
           "name": "exit nonzero",

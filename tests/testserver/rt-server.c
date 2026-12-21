@@ -28,8 +28,11 @@
  * devices and the graphics pipeline).
  *
  *   rt-server --port=N --cert=FILE --key=FILE [--nla --account=USER:PASSWORD]
- *             [--restricted-admin] [--remote-guard] [--control=FIFO] [module options]
+ *             [--restricted-admin] [--remote-guard] [--no-logon-info] [--control=FIFO]
+ *             [module options]
  *
+ * Once a connection is activated it tells the client the user is signed in (Save
+ * Session Info, a plain logon notice), as Windows does; not with --no-logon-info.
  * It listens on 127.0.0.1 only. With --nla, NLA is the only security offered (no TLS to
  * fall back to), and the account is the only one that signs in. The FIFO takes one
  * command a line:
@@ -78,6 +81,7 @@
 #include <freerdp/settings.h>
 #include <freerdp/constants.h>
 #include <freerdp/error.h>
+#include <freerdp/session.h>
 #include <freerdp/codec/rfx.h>
 #include <freerdp/codec/nsc.h>
 #include <freerdp/codec/color.h>
@@ -116,6 +120,7 @@ static struct
 	const char* key;
 	char sam[MAX_PATH];
 	BOOL nla, restricted_admin, remote_guard;
+	BOOL no_logon_info; /* set once, before the listener */
 	CRITICAL_SECTION lock; /* guards the flags above (set), the pending commands and peers */
 	char pending[RT_COMMAND_MAX];
 	HANDLE command; /* manual reset: a command waits in `pending` */
@@ -365,6 +370,16 @@ static BOOL rt_activate(freerdp_peer* client)
 	say("connection %u: activated", c->id);
 	if (!rt_draw(c))
 		return FALSE;
+	/* Signed in: without NLA, the client learns from this that its password worked. */
+	if (!rt.no_logon_info)
+	{
+		rdpUpdate* update = client->context->update;
+		if (!update->SaveSessionInfo ||
+		    !update->SaveSessionInfo(client->context, INFO_TYPE_LOGON_PLAIN_NOTIFY, NULL))
+			say("connection %u: sending the logon notice failed", c->id);
+		else
+			say("connection %u: logon notice sent", c->id);
+	}
 	for (size_t i = 0; i < MODULE_COUNT; i++)
 		if (modules[i]->activate && !modules[i]->activate(c))
 			return FALSE;
@@ -728,6 +743,8 @@ int main(int argc, char* argv[])
 			rt.restricted_admin = TRUE;
 		else if (strcmp(a, "--remote-guard") == 0)
 			rt.remote_guard = TRUE;
+		else if (strcmp(a, "--no-logon-info") == 0)
+			rt.no_logon_info = TRUE;
 		else
 		{
 			BOOL taken = FALSE;
@@ -743,7 +760,7 @@ int main(int argc, char* argv[])
 	{
 		(void)fprintf(stderr, "usage: rt-server --port=N --cert=FILE --key=FILE [--nla "
 		                      "--account=USER:PASSWORD] [--restricted-admin] [--remote-guard] "
-		                      "[--control=FIFO]\n");
+		                      "[--no-logon-info] [--control=FIFO]\n");
 		return 2;
 	}
 	/* First: the SAM file's MD4 needs OpenSSL's legacy provider, which this loads. */

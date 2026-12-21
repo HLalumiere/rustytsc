@@ -7,7 +7,7 @@ use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::crypto::KEY_LEN;
 use crate::store::Secrets;
@@ -32,23 +32,13 @@ impl Secrets for Keyring {
         let attr = id_attr(id);
         lib.unlock(&attr)?;
         let Some(hex) = lib.lookup(&attr)? else { return Ok(None) };
-        let mut key = Zeroizing::new([0u8; KEY_LEN]);
-        if hex.len() != KEY_LEN * 2 {
-            return Err("the keyring's entry for this directory isn't a key".into());
-        }
-        for (i, out) in key.iter_mut().enumerate() {
-            *out = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).map_err(|_| "the keyring's entry for this directory isn't a key".to_string())?;
-        }
-        Ok(Some(key))
+        decode_key(hex.as_bytes()).map(Some).ok_or_else(|| "the keyring's entry for this directory isn't a key".into())
     }
 
     fn put(&self, id: &[u8; 16], key: &[u8; KEY_LEN]) -> Result<(), String> {
         let lib = lib().map_err(|e| e.clone())?;
-        let mut secret: Vec<u8> = key.iter().flat_map(|b| format!("{b:02x}").into_bytes()).collect();
-        secret.push(0);
-        let r = lib.store(&id_attr(id), c"rustytsc connections directory", &secret);
-        secret.zeroize();
-        r
+        let secret = encode_key(key);
+        lib.store(&id_attr(id), c"rustytsc connections directory", &secret)
     }
 
     fn clear(&self, id: &[u8; 16]) -> Result<(), String> {
@@ -232,5 +222,59 @@ impl Lib {
             return Err(self.take_error(err));
         }
         Ok(removed != 0)
+    }
+}
+
+/// A key as the keyring keeps it: lower-case hex and a NUL, in one buffer sized up front
+/// (no temporaries or regrowth leave copies behind) and wiped when dropped.
+fn encode_key(key: &[u8; KEY_LEN]) -> Zeroizing<Vec<u8>> {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = Zeroizing::new(Vec::with_capacity(KEY_LEN * 2 + 1));
+    for &b in key {
+        out.push(DIGITS[usize::from(b >> 4)]);
+        out.push(DIGITS[usize::from(b & 15)]);
+    }
+    out.push(0);
+    out
+}
+
+/// A key as the keyring keeps it, hex (any case): None if it isn't one. Works on bytes:
+/// another program can store anything under the same attributes.
+fn decode_key(hex: &[u8]) -> Option<Zeroizing<[u8; KEY_LEN]>> {
+    let nibble = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    if hex.len() != KEY_LEN * 2 {
+        return None;
+    }
+    let mut key = Zeroizing::new([0u8; KEY_LEN]);
+    for (out, pair) in key.iter_mut().zip(hex.chunks_exact(2)) {
+        *out = (nibble(pair[0])? << 4) | nibble(pair[1])?;
+    }
+    Some(key)
+}
+
+#[cfg(test)]
+mod decode_tests {
+    use super::{decode_key, encode_key, KEY_LEN};
+
+    #[test]
+    fn a_key_is_written_as_hex_in_one_buffer_and_read_back() {
+        let key: [u8; KEY_LEN] = std::array::from_fn(|i| (i * 37 + 5) as u8);
+        let hex = encode_key(&key);
+        assert_eq!(hex.len(), KEY_LEN * 2 + 1);
+        assert_eq!(hex.capacity(), KEY_LEN * 2 + 1);
+        assert_eq!(hex.last(), Some(&0));
+        assert_eq!(*decode_key(&hex[..KEY_LEN * 2]).unwrap(), key);
+    }
+
+    #[test]
+    fn a_keyring_entry_that_isnt_a_key_is_refused_not_a_panic() {
+        let good = "0aF1".repeat(KEY_LEN / 2);
+        assert_eq!(decode_key(good.as_bytes()).map(|k| k[..2].to_vec()), Some(vec![0x0a, 0xf1]));
+        // Multi-byte characters where a hex digit should be, the right length in bytes.
+        let odd = format!("é{}", "0".repeat(KEY_LEN * 2 - 2));
+        assert_eq!(odd.len(), KEY_LEN * 2);
+        assert!(decode_key(odd.as_bytes()).is_none());
+        assert!(decode_key(b"00").is_none());
+        assert!(decode_key("zz".repeat(KEY_LEN).as_bytes()).is_none());
     }
 }

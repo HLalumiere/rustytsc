@@ -467,7 +467,7 @@ impl Viewport {
 
     /// Send `m` without ever blocking the main loop: what the socket can't take now is
     /// written once it can (a session that stops reading mustn't freeze the app, #13).
-    pub fn send(&self, m: &ToSession) {
+    pub fn send<M: hostproto::Encode + ?Sized>(&self, m: &M) {
         if self.inner.closed.get() {
             return;
         }

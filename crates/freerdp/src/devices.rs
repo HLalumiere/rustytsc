@@ -198,7 +198,7 @@ fn describe(d: &UsbDevice) -> String {
 
 /// A device's own name as safe to print: its control and direction-changing characters
 /// (a device could send terminal escapes) as `?`.
-fn printable(s: &str) -> String {
+pub(crate) fn printable(s: &str) -> String {
     s.chars()
         .map(|c| if c.is_control() || matches!(c, '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}') { '?' } else { c })
         .collect()

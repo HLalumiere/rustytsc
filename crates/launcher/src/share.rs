@@ -95,9 +95,8 @@ pub fn buttons() -> gtk::Box {
         }
         row.append(&b);
     }
-    let css = gtk::CssProvider::new();
-    css.load_from_string("button.share-button { padding: 2px 4px; min-height: 0; min-width: 0; }");
-    gtk::style_context_add_provider_for_display(&row.display(), &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+    // Once per display, not once per footer.
+    crate::window::style_once(&row.display(), "button.share-button { padding: 2px 4px; min-height: 0; min-width: 0; }");
     row
 }
 

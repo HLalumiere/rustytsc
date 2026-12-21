@@ -398,18 +398,19 @@ fn run(settings: Settings, handler: Box<dyn Handler>, rx: Receiver<Command>, sha
     // A rejected sign-in tries again with a fresh context, the password cleared so FreeRDP
     // asks for credentials, as mstsc does (up to MAX_LOGON_ATTEMPTS in all). A fresh
     // context, because pre-connect (channels, the audio device) runs once per context.
+    // run_inner carries the typed account and a certificate accepted for this session
+    // into `next` (see carry_to_retry), as the context's own settings are freed with it.
     let mut settings = settings;
     let mut attempt = 1;
     let reason = loop {
-        let next = if attempt < MAX_LOGON_ATTEMPTS { settings.try_clone().ok() } else { None };
-        let reason = unsafe { run_inner(settings, state, &rx, &shared) };
+        let mut next = if attempt < MAX_LOGON_ATTEMPTS { settings.try_clone().ok() } else { None };
+        let reason = unsafe { run_inner(settings, state, &rx, &shared, next.as_deref_mut()) };
         let st = unsafe { &*state };
         let retry = matches!(&reason, DisconnectReason::Error(e) if e.is_auth_failure())
             && !st.disconnect_requested()
             && !st.connected_once.load(Ordering::SeqCst);
         match next {
-            Some(mut s) if retry => {
-                let _ = s.set_string(sys::FreeRDP_Settings_Keys_String::FreeRDP_Password, None);
+            Some(s) if retry => {
                 st.logon_retry.store(true, Ordering::SeqCst);
                 settings = s;
                 attempt += 1;
@@ -425,6 +426,8 @@ fn run(settings: Settings, handler: Box<dyn Handler>, rx: Receiver<Command>, sha
 
 /// Create the context (taking ownership of `settings`), run [`session_loop`], then
 /// disconnect and free everything. `shared.ctx` is set only while the context is alive.
+/// `next`, the settings for a sign-in retry if there may be one, gets what this attempt
+/// learned before the context's settings are freed (see [`carry_to_retry`]).
 ///
 /// # Safety
 /// `state` must stay valid until this returns; nothing else may free it meanwhile.
@@ -433,6 +436,7 @@ unsafe fn run_inner(
     state: *const State,
     rx: &Receiver<Command>,
     shared: &Shared,
+    next: Option<&mut SettingsRef>,
 ) -> DisconnectReason {
     let mut ep = sys::RDP_CLIENT_ENTRY_POINTS {
         Size: std::mem::size_of::<sys::RDP_CLIENT_ENTRY_POINTS>() as u32,
@@ -455,8 +459,38 @@ unsafe fn run_inner(
 
     *shared.ctx.lock().unwrap() = None;
     sys::freerdp_disconnect(instance);
+    if let Some(next) = next {
+        if let Err(e) = carry_to_retry(&SettingsRef::from_raw((*ctx).settings), next) {
+            eprintln!("logon retry: the typed account or an accepted certificate may not carry over ({e})");
+        }
+    }
     sys::freerdp_client_context_free(ctx);
     reason
+}
+
+/// Make `next` the settings for another sign-in attempt after `attempt`'s: the account
+/// typed into the credentials prompt (FreeRDP writes it into the context's settings) and
+/// a server or gateway certificate accepted for this session only (FreeRDP keeps it there
+/// too) carry over, so the retry neither asks about the certificate again nor prefills the
+/// file's account instead of the one typed. The password is cleared first, so FreeRDP asks
+/// for credentials again even if a later step fails.
+fn carry_to_retry(attempt: &SettingsRef, next: &mut SettingsRef) -> Result<(), Error> {
+    use sys::FreeRDP_Settings_Keys_String as S;
+    use sys::FreeRDP_Settings_Keys_UInt32 as U;
+    next.set_string(S::FreeRDP_Password, None)?;
+    for key in [S::FreeRDP_Username, S::FreeRDP_Domain] {
+        next.set_string(key, attempt.get_string(key).as_deref())?;
+    }
+    for (cert, len) in [
+        (S::FreeRDP_AcceptedCert, U::FreeRDP_AcceptedCertLength),
+        (S::FreeRDP_GatewayAcceptedCert, U::FreeRDP_GatewayAcceptedCertLength),
+    ] {
+        // The certificate is PEM text, so it reads back whole as a string.
+        let pem = attempt.get_string(cert).filter(|p| p.len() == attempt.get_u32(len) as usize);
+        next.set_string(cert, pem.as_deref())?;
+        next.set_u32(len, pem.as_ref().map_or(0, |p| p.len() as u32))?;
+    }
+    Ok(())
 }
 
 /// The context's last FreeRDP error plus the server's ERRINFO code.
@@ -847,6 +881,13 @@ pub(crate) fn guard<T>(fallback: T, f: impl FnOnce() -> T) -> T {
 unsafe extern "C" fn on_channel_connected(context: *mut c_void, e: *const sys::ChannelConnectedEventArgs) {
     // FreeRDP's common handler wires rdpgfx/video/geometry to GDI, plus rdpei/ainput/encomsp.
     sys::freerdp_client_OnChannelConnectedEventHandler(context, e);
+    // A panic in our part (or in the front end's gpu_pipeline) leaves only this channel
+    // without our hooks; unwinding into C would abort the whole process.
+    guard((), || channel_connected(context, e));
+}
+
+/// Our part of [`on_channel_connected`], after FreeRDP's.
+unsafe fn channel_connected(context: *mut c_void, e: *const sys::ChannelConnectedEventArgs) {
     if is_cliprdr(e) {
         crate::clipboard::connected(context as *mut sys::rdpContext, (*e).pInterface as *mut _);
     } else if is_channel(e, sys::RAIL_SVC_CHANNEL_NAME) {
@@ -869,6 +910,13 @@ unsafe extern "C" fn on_channel_connected(context: *mut c_void, e: *const sys::C
 
 /// PubSub `ChannelDisconnected`: counterpart of [`on_channel_connected`].
 unsafe extern "C" fn on_channel_disconnected(context: *mut c_void, e: *const sys::ChannelDisconnectedEventArgs) {
+    // FreeRDP's handler still runs if our part panics, so the channel is torn down.
+    guard((), || channel_disconnected(context, e));
+    sys::freerdp_client_OnChannelDisconnectedEventHandler(context, e);
+}
+
+/// Our part of [`on_channel_disconnected`], before FreeRDP's.
+unsafe fn channel_disconnected(context: *mut c_void, e: *const sys::ChannelDisconnectedEventArgs) {
     if is_cliprdr(e as *const sys::ChannelConnectedEventArgs) {
         crate::clipboard::disconnected(context as *mut sys::rdpContext, (*e).pInterface as *mut _);
     } else if is_channel(e as *const sys::ChannelConnectedEventArgs, sys::RAIL_SVC_CHANNEL_NAME) {
@@ -879,7 +927,6 @@ unsafe extern "C" fn on_channel_disconnected(context: *mut c_void, e: *const sys
         let st = state(context as *mut sys::rdpContext);
         crate::gfx::disconnected(&st.gfx, &st.gfx_acks);
     }
-    sys::freerdp_client_OnChannelDisconnectedEventHandler(context, e);
 }
 
 /// True if a channel event is for cliprdr with an interface attached. Both event
@@ -900,6 +947,12 @@ unsafe fn is_channel(e: *const sys::ChannelConnectedEventArgs, name: &[u8]) -> b
 unsafe extern "C" fn pre_connect(instance: *mut sys::freerdp) -> sys::BOOL {
     guard(0, || {
         let ctx = (*instance).context;
+        // Ended before this connect got going (the abort event is reset when it starts,
+        // and isn't set before the context is known): stop here, before any prompt. The
+        // session loop takes the failed connect for a local end.
+        if state(ctx).disconnect_requested() {
+            return 0;
+        }
         let ps = (*ctx).pubSub;
         let connected: sys::pChannelConnectedEventHandler = Some(on_channel_connected);
         let disconnected: sys::pChannelDisconnectedEventHandler = Some(on_channel_disconnected);
@@ -999,6 +1052,7 @@ unsafe extern "C" fn post_connect(instance: *mut sys::freerdp) -> sys::BOOL {
         update.EndPaint = Some(end_paint);
         update.DesktopResize = Some(desktop_resize);
         update.SetKeyboardIndicators = Some(keyboard_indicators);
+        update.SaveSessionInfo = Some(save_session_info);
         crate::pointer::register(ctx);
         crate::planar::hook_bitmaps(ctx);
         let gdi = &*(*ctx).gdi;
@@ -1009,6 +1063,11 @@ unsafe extern "C" fn post_connect(instance: *mut sys::freerdp) -> sys::BOOL {
         let mut h = state(ctx).handler();
         if let Some(u) = user {
             h.signed_in(&u);
+        }
+        // With NLA the server checked the credentials before letting us in.
+        let protocol = sys::freerdp_settings_get_uint32((*ctx).settings, sys::FreeRDP_Settings_Keys_UInt32::FreeRDP_SelectedProtocol);
+        if checked_by_nla(protocol) {
+            h.logged_on();
         }
         h.connected(gdi.width as u32, gdi.height as u32);
         1
@@ -1121,11 +1180,12 @@ unsafe extern "C" fn present_gateway_message(
 ) -> sys::BOOL {
     // Fail closed: a panic or bad data never counts as consent.
     guard(0, || {
-        // `length` is in bytes.
+        // `length` is in bytes. The text may start at an odd address (it follows a string
+        // of the gateway's chosen length), so it is read as bytes, never as a &[u16].
         let text = if message.is_null() {
             String::new()
         } else {
-            String::from_utf16_lossy(std::slice::from_raw_parts(message, length / 2))
+            crate::ffi_util::utf16le_lossy(std::slice::from_raw_parts(message as *const u8, length))
         };
         let msg = GatewayMessage {
             is_consent: kind == sys::GATEWAY_MESSAGE_CONSENT,
@@ -1184,6 +1244,26 @@ unsafe extern "C" fn choose_smartcard(
             }
             _ => 0,
         }
+    })
+}
+
+/// Whether the negotiated security protocol checked the credentials before the
+/// connection: CredSSP (`PROTOCOL_HYBRID`, `PROTOCOL_HYBRID_EX`).
+fn checked_by_nla(selected_protocol: u32) -> bool {
+    const PROTOCOL_HYBRID: u32 = 0x2;
+    const PROTOCOL_HYBRID_EX: u32 = 0x8;
+    selected_protocol & (PROTOCOL_HYBRID | PROTOCOL_HYBRID_EX) != 0
+}
+
+/// Save Session Info (session thread): a logon notice says the user is signed in
+/// (`INFO_TYPE_LOGON`, `_LONG`, `_PLAIN_NOTIFY`); the auto-reconnect cookie and logon
+/// errors (`INFO_TYPE_LOGON_EXTENDED_INF`) are FreeRDP's to keep. Always returns TRUE.
+unsafe extern "C" fn save_session_info(ctx: *mut sys::rdpContext, kind: u32, _data: *const c_void) -> sys::BOOL {
+    guard(1, || {
+        if kind <= 2 {
+            state(ctx).handler().logged_on();
+        }
+        1
     })
 }
 
@@ -1419,6 +1499,49 @@ mod tests {
     }
 
     #[test]
+    fn retry_keeps_the_typed_account_and_accepted_certificates() {
+        use sys::FreeRDP_Settings_Keys_String as S;
+        use sys::FreeRDP_Settings_Keys_UInt32 as U;
+        // Before attempt 1: the file's account and password, nothing accepted yet.
+        let mut next = settings_for("192.0.2.1", 3389);
+        next.set_string(S::FreeRDP_Username, Some("alice")).unwrap();
+        next.set_string(S::FreeRDP_Domain, Some("FILE")).unwrap();
+        next.set_string(S::FreeRDP_Password, Some("from the file")).unwrap();
+        // During attempt 1: another account typed, the certificates accepted for this session.
+        let mut attempt = next.try_clone().unwrap();
+        attempt.set_string(S::FreeRDP_Username, Some("bob")).unwrap();
+        attempt.set_string(S::FreeRDP_Domain, Some("CORP")).unwrap();
+        attempt.set_string(S::FreeRDP_Password, Some("mistyped")).unwrap();
+        let pem = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+        attempt.set_string(S::FreeRDP_AcceptedCert, Some(pem)).unwrap();
+        attempt.set_u32(U::FreeRDP_AcceptedCertLength, pem.len() as u32).unwrap();
+        attempt.set_string(S::FreeRDP_GatewayAcceptedCert, Some(pem)).unwrap();
+        attempt.set_u32(U::FreeRDP_GatewayAcceptedCertLength, pem.len() as u32).unwrap();
+
+        carry_to_retry(&attempt, &mut next).unwrap();
+        assert_eq!(next.get_string(S::FreeRDP_Username).as_deref(), Some("bob"));
+        assert_eq!(next.get_string(S::FreeRDP_Domain).as_deref(), Some("CORP"));
+        assert_eq!(next.get_string(S::FreeRDP_Password), None, "the password is asked again");
+        for (cert, len) in [
+            (S::FreeRDP_AcceptedCert, U::FreeRDP_AcceptedCertLength),
+            (S::FreeRDP_GatewayAcceptedCert, U::FreeRDP_GatewayAcceptedCertLength),
+        ] {
+            assert_eq!(next.get_string(cert).as_deref(), Some(pem));
+            assert_eq!(next.get_u32(len) as usize, pem.len());
+        }
+        // The rest stays as it was before attempt 1.
+        assert_eq!(next.server_hostname().as_deref(), Some("192.0.2.1"));
+
+        // Nothing accepted (or a length that doesn't match): nothing carried over.
+        let mut attempt = settings_for("192.0.2.1", 3389);
+        attempt.set_string(S::FreeRDP_GatewayAcceptedCert, Some(pem)).unwrap();
+        attempt.set_u32(U::FreeRDP_GatewayAcceptedCertLength, 3).unwrap();
+        carry_to_retry(&attempt, &mut next).unwrap();
+        assert_eq!((next.get_string(S::FreeRDP_AcceptedCert), next.get_u32(U::FreeRDP_AcceptedCertLength)), (None, 0));
+        assert_eq!((next.get_string(S::FreeRDP_GatewayAcceptedCert), next.get_u32(U::FreeRDP_GatewayAcceptedCertLength)), (None, 0));
+    }
+
+    #[test]
     fn wake_event_stays_set_until_reset() {
         // The session loop depends on this: manual-reset, so a wait doesn't clear it.
         unsafe {
@@ -1432,6 +1555,13 @@ mod tests {
             assert_eq!(sys::WaitForMultipleObjects(1, &ev, 0, 0), sys::WAIT_TIMEOUT);
             sys::CloseHandle(ev);
         }
+    }
+
+    #[test]
+    fn only_credssp_counts_as_checked_credentials() {
+        // PROTOCOL_RDP, _SSL, _HYBRID, _RDSTLS, _HYBRID_EX, _RDSAAD.
+        assert!(!checked_by_nla(0) && !checked_by_nla(0x1) && !checked_by_nla(0x4) && !checked_by_nla(0x10));
+        assert!(checked_by_nla(0x2) && checked_by_nla(0x8) && checked_by_nla(0x1 | 0x8));
     }
 
     #[test]

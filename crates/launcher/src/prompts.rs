@@ -16,6 +16,14 @@ pub fn present(d: &adw::AlertDialog, parent: Option<&gtk::Window>) {
     }
 }
 
+/// A toast showing `text` as plain text. AdwToast reads its title as markup by default,
+/// and toasts name entries, groups, files and paths, which can hold `&` or `<`.
+pub fn toast(text: &str) -> adw::Toast {
+    let t = adw::Toast::new(text);
+    t.set_use_markup(false);
+    t
+}
+
 /// A plain-text label that wraps and can be selected.
 fn label(text: &str) -> gtk::Label {
     let l = gtk::Label::new(Some(text));

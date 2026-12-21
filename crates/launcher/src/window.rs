@@ -109,7 +109,6 @@ pub struct Dialog {
     switches: Vec<String>,
     launcher: Weak<Launcher>,
     toasts: adw::ToastOverlay,
-    next_temp: Cell<u32>,
     /// The options are shown (the window then fits them).
     options_open: Cell<bool>,
     /// The size `fit` last gave the window: a different one now means the user resized
@@ -180,9 +179,7 @@ pub fn footer() -> gtk::Box {
     // No padding of its own, so it sits against the globe without negative margins
     // (GTK warns when a margin takes a widget below its minimum size).
     link.add_css_class("footer-link");
-    let css = gtk::CssProvider::new();
-    css.load_from_string("button.footer-link { padding: 0; min-height: 0; }");
-    gtk::style_context_add_provider_for_display(&link.display(), &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+    style_once(&link.display(), "button.footer-link { padding: 0; min-height: 0; }");
     link.connect_activate_link(|l| {
         crate::share::open_uri(l.uri().as_str(), l.root().and_downcast_ref::<gtk::Window>());
         l.set_visited(true);
@@ -195,6 +192,25 @@ pub fn footer() -> gtk::Box {
     row.append(&dim("·"));
     row.append(&crate::share::buttons());
     row
+}
+
+/// Style `display` with `css`, once: the app is one long-lived instance, and a provider
+/// added for every footer built (each dialog, entry editor and manager) would pile up,
+/// identical ones that every style lookup in every window then checks.
+pub fn style_once(display: &gdk::Display, css: &'static str) {
+    thread_local! {
+        static ADDED: RefCell<Vec<(glib::WeakRef<gdk::Display>, &'static str)>> = const { RefCell::new(Vec::new()) };
+    }
+    ADDED.with_borrow_mut(|added| {
+        added.retain(|(d, _)| d.upgrade().is_some());
+        if added.iter().any(|(d, c)| *c == css && d.upgrade().as_ref() == Some(display)) {
+            return;
+        }
+        let provider = gtk::CssProvider::new();
+        provider.load_from_string(css);
+        gtk::style_context_add_provider_for_display(display, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+        added.push((display.downgrade(), css));
+    });
 }
 
 /// A globe, drawn in the text's colour (the icon themes have none: Adwaita's
@@ -339,7 +355,6 @@ impl Dialog {
             switches,
             launcher: Rc::downgrade(launcher),
             toasts,
-            next_temp: Cell::new(1),
             options_open: Cell::new(false),
             fitted: Cell::new((0, 0)),
             entry,
@@ -366,8 +381,9 @@ impl Dialog {
         &self.switches
     }
 
+    /// Show `text` in a toast, as plain text.
     fn toast(&self, text: &str) {
-        self.toasts.add_toast(adw::Toast::new(text));
+        self.toasts.add_toast(crate::prompts::toast(text));
     }
 
     fn build(self: &Rc<Self>) {
@@ -1074,12 +1090,7 @@ impl Dialog {
 
     /// Change the file through `f`. A signed file loses its signature once edited.
     fn edit(&self, f: impl FnOnce(&mut RdpFile)) {
-        let mut doc = self.doc.borrow_mut();
-        let before = doc.file.to_text();
-        f(&mut doc.file);
-        if doc.file.to_text() != before && doc.file.get("signature").is_some() {
-            model::unsign(&mut doc.file);
-        }
+        model::edit(&mut self.doc.borrow_mut().file, f);
     }
 
     /// Fill every row from the file.
@@ -1309,9 +1320,7 @@ Only when {}", why.join(" and "));
                 eprintln!("rustytsc: couldn't save the recent computers: {e}");
             }
         }
-        let n = self.next_temp.get();
-        self.next_temp.set(n + 1);
-        let Some(temp) = store::runtime_dir().map(|d| d.join(format!("connect-{}-{n}.rdp", std::process::id()))) else {
+        let Some(temp) = store::temp_rdp("connect") else {
             self.toast("No folder to write the connection file to.");
             return;
         };

@@ -46,6 +46,11 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.86.13" date="2026-12-20" type="development">
+      <description>
+        <p>The code review's remaining findings are fixed: crashes and hangs, security, bugs, gaps and speed-ups, across the session, the app and the connections directory.</p>
+      </description>
+    </release>
     <release version="0.86.12" date="2026-12-20" type="development">
       <description>
         <p>No change to the app itself: the plan for connecting with VNC and SPICE after version 1.0 is written down.</p>

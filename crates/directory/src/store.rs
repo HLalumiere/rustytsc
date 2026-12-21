@@ -38,6 +38,9 @@ pub struct Store {
     key: Zeroizing<[u8; KEY_LEN]>,
     /// The file's hash when read or last saved; `None` before it is first written.
     on_disk: Option<[u8; 32]>,
+    /// The data key before the password was changed or removed, until the next save
+    /// moves the backups off it (see [`Store::rekey`]).
+    rekeyed_from: Option<Zeroizing<[u8; KEY_LEN]>>,
     pub dir: Directory,
 }
 
@@ -61,12 +64,12 @@ impl Store {
         if keyring.is_none() && password.is_none() {
             return Err(Error::Invalid("a directory needs the keyring or a password to open it".into()));
         }
-        let mut s = Store { path: path.into(), header: Header { id: crypto::random(), slots: Vec::new() }, key: crypto::new_key(), on_disk: None, dir };
+        let mut s = Store { path: path.into(), header: Header { id: crypto::random(), slots: Vec::new() }, key: crypto::new_key(), on_disk: None, rekeyed_from: None, dir };
         if let Some(k) = keyring {
             s.add_keyring(k)?;
         }
         if let Some(p) = password {
-            s.set_password_with_cost(Some(p), cost)?;
+            s.set_password_with_cost(Some(p), cost, keyring)?;
         }
         Ok(s)
     }
@@ -99,7 +102,7 @@ impl Store {
         let key = key.ok_or(Error::Keyring("the keyring's key doesn't open this directory".into()))?;
         let plain = format::decrypt_body(&bytes, body_at, &key)?;
         let dir = Directory::from_json(&plain)?;
-        Ok(Store { path: path.into(), header, key, on_disk: Some(crypto::sha256(&bytes)), dir })
+        Ok(Store { path: path.into(), header, key, on_disk: Some(crypto::sha256(&bytes)), rekeyed_from: None, dir })
     }
 
     pub fn path(&self) -> &Path {
@@ -137,11 +140,21 @@ impl Store {
     }
 
     /// Set or change the password (`Some`) or remove it (`None`, only with a keyring slot).
-    pub fn set_password(&mut self, password: Option<&str>) -> Result<(), Error> {
-        self.set_password_with_cost(password, Cost::DEFAULT)
+    /// Changing or removing one also changes the data key (see [`Store::rekey`]); with a
+    /// keyring slot, `keyring` must hold its key then.
+    pub fn set_password(&mut self, password: Option<&str>, keyring: Option<&dyn Secrets>) -> Result<(), Error> {
+        self.set_password_with_cost(password, Cost::DEFAULT, keyring)
     }
 
-    pub fn set_password_with_cost(&mut self, password: Option<&str>, cost: Cost) -> Result<(), Error> {
+    pub fn set_password_with_cost(&mut self, password: Option<&str>, cost: Cost, keyring: Option<&dyn Secrets>) -> Result<(), Error> {
+        match password {
+            Some("") => return Err(Error::Invalid("the password can't be empty".into())),
+            None if !self.has_keyring() => return Err(Error::Invalid("without a password, only the keyring opens the directory; add it first".into())),
+            _ => {}
+        }
+        if self.has_password() {
+            self.rekey(keyring)?;
+        }
         match password {
             Some(p) => {
                 if p.is_empty() {
@@ -162,9 +175,36 @@ impl Store {
         Ok(())
     }
 
+    /// A new data key, for when the password changes or goes: anyone who had the old
+    /// password (or a copy of the file from then) could otherwise take the data key from
+    /// an old copy and read every later version. The password slot goes (the caller sets
+    /// the new one); the keyring slot keeps its key, from `keyring`, around the new data
+    /// key. The next save re-encrypts the backups under the new key (they would still
+    /// open with the old password).
+    fn rekey(&mut self, keyring: Option<&dyn Secrets>) -> Result<(), Error> {
+        let new = crypto::new_key();
+        let id = self.header.id;
+        let mut slots = Vec::new();
+        if let Some(slot) = self.header.keyring_slot() {
+            let k = keyring.ok_or_else(|| Error::Keyring("the keyring is needed to change the password".into()))?;
+            let w = k.get(&id).map_err(Error::Keyring)?.ok_or_else(|| Error::Keyring("the keyring doesn't have this directory's key".into()))?;
+            if slot.unwrap(&id, &w).as_deref() != Some(&*self.key) {
+                return Err(Error::Keyring("the keyring's key doesn't open this directory".into()));
+            }
+            slots.push(Slot::wrap(&id, SlotKind::Keyring, &w, &new));
+        }
+        self.header.slots = slots;
+        let old = std::mem::replace(&mut self.key, new);
+        self.rekeyed_from.get_or_insert(old);
+        Ok(())
+    }
+
     /// Save, unless the file changed on disk since it was read or last saved
     /// (`ChangedOnDisk`: reload, `save_anyway`, or `save_copy`).
     pub fn save(&mut self) -> Result<(), Error> {
+        // The check and the write as one: another writer (the app, `rustytsc --import`)
+        // can't save between them.
+        let _lock = lock(&self.path)?;
         let now = match fs::read(&self.path) {
             Ok(b) => Some(crypto::sha256(&b)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -173,18 +213,39 @@ impl Store {
         if now != self.on_disk {
             return Err(Error::ChangedOnDisk);
         }
-        self.save_anyway()
+        self.write()
     }
 
     /// Save over whatever is on disk (keeping it as the newest backup).
     pub fn save_anyway(&mut self) -> Result<(), Error> {
+        let _lock = lock(&self.path)?;
+        self.write()
+    }
+
+    /// The save itself, under [`lock`].
+    fn write(&mut self) -> Result<(), Error> {
         let bytes = format::encode(&self.header, &self.key, &self.dir.to_json());
-        if let Some(dir) = self.path.parent() {
-            fs::create_dir_all(dir).map_err(|e| Error::Io(dir.into(), e))?;
-        }
         rotate_backups(&self.path)?;
         write_atomic(&self.path, &bytes)?;
         self.on_disk = Some(crypto::sha256(&bytes));
+        if let Some(old) = self.rekeyed_from.take() {
+            self.rekey_backups(&old)?;
+        }
+        Ok(())
+    }
+
+    /// The backups under this file's header and key: those under `old` re-encrypted, any
+    /// other (unreadable to us now) removed.
+    fn rekey_backups(&self, old: &[u8; KEY_LEN]) -> Result<(), Error> {
+        for n in 1..=BACKUPS {
+            let b = backup(&self.path, n);
+            let Ok(bytes) = fs::read(&b) else { continue };
+            let plain = format::parse_header(&bytes).and_then(|(_, at)| format::decrypt_body(&bytes, at, old));
+            match plain {
+                Ok(plain) => write_atomic(&b, &format::encode(&self.header, &self.key, &plain))?,
+                Err(_) => fs::remove_file(&b).map_err(|e| Error::Io(b.clone(), e))?,
+            }
+        }
         Ok(())
     }
 
@@ -229,22 +290,52 @@ fn rotate_backups(path: &Path) -> Result<(), Error> {
     fs::set_permissions(&to, fs::Permissions::from_mode(0o600)).map_err(|e| Error::Io(to, e))
 }
 
-/// Write to a temporary file beside `path` (mode 0600), flush it to disk, then rename
-/// it over `path`: a crash leaves either the old file or the new one.
+/// Hold the lock of the directory at `path` (`path.lock` beside it, an flock) until the
+/// returned file is dropped: one save at a time, across processes.
+fn lock(path: &Path) -> Result<fs::File, Error> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|e| Error::Io(dir.into(), e))?;
+    }
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    let name = PathBuf::from(name);
+    let f = fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(&name).map_err(|e| Error::Io(name.clone(), e))?;
+    // flock(2), waiting (File::lock is newer than the MSRV): it goes with the file.
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    const LOCK_EX: i32 = 2;
+    use std::os::fd::AsRawFd;
+    loop {
+        if unsafe { flock(f.as_raw_fd(), LOCK_EX) } == 0 {
+            return Ok(f);
+        }
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::Interrupted {
+            return Err(Error::Io(name, e));
+        }
+    }
+}
+
+/// Write to a temporary file beside `path` (mode 0600, a name of this write's own, so
+/// two writers never share one), flush it to disk, then rename it over `path`: a crash
+/// leaves either the old file or the new one.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
+    tmp.push(format!(".{}-{}.tmp", std::process::id(), WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     let tmp = PathBuf::from(tmp);
     let io = |p: &Path| {
         let p = p.to_path_buf();
         move |e| Error::Io(p, e)
     };
-    let _ = fs::remove_file(&tmp);
     let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).map_err(io(&tmp))?;
-    f.write_all(bytes).map_err(io(&tmp))?;
-    f.sync_all().map_err(io(&tmp))?;
+    let written = f.write_all(bytes).and_then(|()| f.sync_all());
     drop(f);
-    fs::rename(&tmp, path).map_err(io(path))?;
+    if let Err(e) = written.and_then(|()| fs::rename(&tmp, path)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(Error::Io(path.into(), e));
+    }
     if let Some(dir) = path.parent().and_then(|d| fs::File::open(d).ok()) {
         let _ = dir.sync_all();
     }
@@ -373,23 +464,60 @@ pub(crate) mod tests {
         let path = t.join("c.rtd");
         let k = FakeKeyring::default();
         let mut s = Store::create(&path, sample(), Some(&k), None).unwrap();
-        assert!(s.set_password(None).is_ok(), "removing no password is fine with the keyring");
+        assert!(s.set_password(None, Some(&k)).is_ok(), "removing no password is fine with the keyring");
         assert!(s.remove_keyring(&k).is_err(), "the keyring is the only way in");
-        s.set_password_with_cost(Some("first"), TEST_COST).unwrap();
+        s.set_password_with_cost(Some("first"), TEST_COST, Some(&k)).unwrap();
         s.save().unwrap();
-        s.set_password_with_cost(Some("second"), TEST_COST).unwrap();
+        s.set_password_with_cost(Some("second"), TEST_COST, Some(&k)).unwrap();
         s.save().unwrap();
         assert!(matches!(Store::open(&path, None, Some("first")), Err(Error::WrongPassword)));
         Store::open(&path, None, Some("second")).unwrap();
+        Store::open(&path, Some(&k), None).unwrap();
         s.remove_keyring(&k).unwrap();
         s.save().unwrap();
         assert!(k.0.borrow().is_empty(), "the key left the keyring");
         assert!(matches!(Store::open(&path, Some(&k), None), Err(Error::NeedPassword)));
-        assert!(s.set_password(None).is_err(), "the password is now the only way in");
+        assert!(s.set_password(None, None).is_err(), "the password is now the only way in");
         s.add_keyring(&k).unwrap();
-        s.set_password(None).unwrap();
+        s.set_password(None, Some(&k)).unwrap();
         s.save().unwrap();
         Store::open(&path, Some(&k), None).unwrap();
+    }
+
+    #[test]
+    fn a_changed_password_leaves_nothing_the_old_one_opens() {
+        let t = temp_dir("rekey");
+        let path = t.join("c.rtd");
+        let k = FakeKeyring::default();
+        let mut s = Store::create_with_cost(&path, sample(), Some(&k), Some("old"), TEST_COST).unwrap();
+        s.save().unwrap();
+        s.dir.add(s.dir.root, Kind::Group, "g").unwrap();
+        s.save().unwrap();
+        assert!(backup(&path, 1).exists());
+        // The old data key, as anyone with the old password could take it.
+        let header = |p: &Path| format::parse_header(&fs::read(p).unwrap()).unwrap();
+        let (h, _) = header(&path);
+        let SlotKind::Password { salt, cost } = &h.password_slot().unwrap().kind else { unreachable!() };
+        let old_key = h.password_slot().unwrap().unwrap(&h.id, &crypto::derive("old", salt, *cost).unwrap()).unwrap();
+        // Without the keyring's key, the change is refused and nothing changes.
+        assert!(matches!(s.set_password_with_cost(Some("new"), TEST_COST, None), Err(Error::Keyring(_))));
+        Store::open(&path, None, Some("old")).unwrap();
+        s.set_password_with_cost(Some("new"), TEST_COST, Some(&k)).unwrap();
+        s.save().unwrap();
+        for p in [path.clone(), backup(&path, 1), backup(&path, 2)] {
+            assert!(matches!(Store::open(&p, None, Some("old")), Err(Error::WrongPassword)), "{p:?}");
+            Store::open(&p, None, Some("new")).unwrap();
+            Store::open(&p, Some(&k), None).unwrap();
+            let bytes = fs::read(&p).unwrap();
+            let (_, at) = header(&p);
+            assert!(format::decrypt_body(&bytes, at, &old_key).is_err(), "the old data key still reads {p:?}");
+        }
+        // The backups keep what they held: the first save, then the one with "g".
+        let top = |n| {
+            let b = Store::open(&backup(&path, n), None, Some("new")).unwrap();
+            b.dir.children(b.dir.root).len()
+        };
+        assert_eq!((top(2), top(1)), (1, 2));
     }
 
     #[test]
@@ -432,7 +560,34 @@ pub(crate) mod tests {
             assert_eq!(fs::metadata(backup(&path, n)).unwrap().permissions().mode() & 0o777, 0o600);
         }
         assert!(!backup(&path, BACKUPS + 1).exists());
-        assert!(!t.join("c.rtd.tmp").exists());
+        let left: Vec<_> = fs::read_dir(&t).unwrap().filter_map(Result::ok).map(|e| e.file_name()).filter(|n| n.to_string_lossy().ends_with(".tmp")).collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn two_writers_never_share_a_temporary_file() {
+        let t = temp_dir("writers");
+        let path = t.join("c.rtd");
+        let k = FakeKeyring::default();
+        Store::create(&path, Directory::new(), Some(&k), None).unwrap();
+        // Two writers at once (the app and `rustytsc --import`, say): each file written
+        // is whole, and the last one is what stays.
+        let writers: Vec<_> = (0..4)
+            .map(|i| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for j in 0..20 {
+                        write_atomic(&path, format!("writer {i} write {j} ").repeat(500).as_bytes()).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        let text = String::from_utf8(fs::read(&path).unwrap()).unwrap();
+        let first = text.split(' ').take(4).collect::<Vec<_>>().join(" ") + " ";
+        assert_eq!(text, first.repeat(500));
     }
 
     #[test]

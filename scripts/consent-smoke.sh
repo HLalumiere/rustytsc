@@ -24,8 +24,11 @@
 #        details tell them apart), values with line breaks left out, the authentication
 #        level clamped, the other trusted-only keys (proxy, TLS level), groups keeping
 #        only the keys they set;
-#   A29  saved credentials from a locked keyring: locked through the Secret Service, the
-#        session's lookup brings up the keyring's prompt; a wrong password is refused
+#   A29  saved credentials from a locked keyring, on rt-server without NLA (our own test
+#        server, tests/smoke/rt-server.sh): saved only once the server says the user is
+#        signed in (its logon notice; the control: a server sending none, and nothing is
+#        saved); then locked through the Secret Service, the session's lookup brings up
+#        the keyring's prompt; a wrong password is refused
 #        there and nothing is read; the right one, and it signs in with them, asking
 #        nothing. Its Cancel isn't tried: neither Esc nor the virtual pointer's click
 #        reached it here. Needs gcr-prompter (the keyring's prompter): skipped without
@@ -58,6 +61,7 @@ FAILED=0
 SKIPPED=0
 source "$ROOT/tests/smoke/headless-sway.sh"
 source "$ROOT/tests/smoke/sample-server.sh"
+source "$ROOT/tests/smoke/rt-server.sh"
 
 pass() { echo "PASS: $*"; }
 fail() { echo "FAIL: $*"; FAILED=1; }
@@ -84,18 +88,24 @@ stop() {
     smoke_kill KILL "$OURS"
     smoke_kill TERM "tests/smoke/pty-run\.py "
     smoke_stop_server
+    rt_stop_server
     smoke_stop_sway
 }
 trap 'echo "interrupted: stopping the app, the sessions, the server and sway"; stop; exit 130' INT TERM HUP
 # Any other way out (set -u on an unset name, an exit of a helper) stops them too.
 trap stop EXIT
 
-rm -rf "$W"; mkdir -p "$W"
+rm -rf "$W"
+# Made afresh and ours alone: a folder of that name that someone else made first
+# (rm can't remove it from /tmp) stops the run instead of being used.
+mkdir -m 700 "$W" || { echo "can't make $W afresh (someone else's?): remove it or set SMOKE_DIR"; exit 2; }
 smoke_build_helpers || exit 2
 smoke_build_server || exit 2
+if run A29; then rt_build_server || exit 2; fi
 smoke_start_sway < /dev/null || { stop; exit 2; }
 SECS=300
 SAMPLE_LIFETIME=$(( SECS + 60 ))
+RT_LIFETIME=$(( SECS + 60 ))
 smoke_start_server || { stop; exit 2; }
 smoke_watchdog "$SECS"
 
@@ -336,7 +346,7 @@ lock() {
 # can sign it in. Sets SPID.
 a29_session() {
     LOG=$1
-    setsid "$BIN/rustytsc-session" "/v:$SAMPLE_HOST" /w:800 /h:600 --cert-fingerprint="$SAMPLE_FP" > "$LOG" 2>&1 < /dev/null &
+    setsid "$BIN/rustytsc-session" "/v:$RT_HOST" /w:800 /h:600 --cert-fingerprint="$RT_FP" > "$LOG" 2>&1 < /dev/null &
     SPID=$!
 }
 # prompt_rect: the keyring prompt's "FOCUSED X Y W H" (FOCUSED 1 or 0), nothing without it.
@@ -403,13 +413,31 @@ case_A29() {
         "$RT_HEADLESS_DIR"/*) ;;
         *) fail "A29: the keyring isn't headless-env's throwaway one (GNOME_KEYRING_CONTROL=${GNOME_KEYRING_CONTROL:-unset}): not touching it"; return ;;
     esac
-    # Saved as A25 saves them: typed at the session's prompt, "remember" answered yes.
-    python3 "$ROOT/tests/smoke/pty-run.py" "$W/A29-save.log" 60 --answer "Username for the remote computer" "$SAMPLE_USER" \
-        --answer "Password:" "$SAMPLE_PASSWORD" --answer "Remember these credentials" y \
-        -- "$BIN/rustytsc-session" "/v:$SAMPLE_HOST" /w:800 /h:600 /prompt --cert-fingerprint="$SAMPLE_FP" &
-    pid=$!
+    # Saved as A25 saves them: typed at the session's prompt, "remember" answered yes. With
+    # no NLA nothing checks the password before the session starts: it is saved only once
+    # the server says the user is signed in. The control first: a server that never says.
+    a29_save() {
+        python3 "$ROOT/tests/smoke/pty-run.py" "$1" 60 --answer "Username for the remote computer" "$RT_USER" \
+            --answer "Password:" "$RT_PASSWORD" --answer "Remember these credentials" y \
+            -- "$BIN/rustytsc-session" "/v:$RT_HOST" /w:800 /h:600 /prompt --cert-fingerprint="$RT_FP" &
+        pid=$!
+    }
+    rt_start_server --no-logon-info || { fail "A29: rt-server didn't start"; return; }
+    a29_save "$W/A29-unconfirmed.log"
+    if wait_line "signed in to the remote computer" 40 "$W/A29-unconfirmed.log"; then
+        sleep 3
+        never "A29 (control): no logon notice, without NLA: nothing saved" "keyring: saved the credentials" "$W/A29-unconfirmed.log"
+    else
+        fail "A29 (control): not signed in (see $W/A29-unconfirmed.log)"
+    fi
+    smoke_kill TERM "^$BIN/rustytsc-session "; wait "$pid" 2> /dev/null; settle
+    rt_stop_server
+    for i in $(seq 25); do (exec 3<>"/dev/tcp/127.0.0.1/$RT_PORT") 2> /dev/null || break; sleep 0.2; done
+    rt_start_server || { fail "A29: rt-server didn't start again"; return; }
+    a29_save "$W/A29-save.log"
     if wait_line "keyring: saved the credentials for the remote computer" 40 "$W/A29-save.log"; then
-        pass "A29: the credentials are saved"
+        pass "A29: the credentials are saved once the server says the user is signed in"
+        grep -aq "^rt-server: connection [0-9]*: logon notice sent" "$W/rt-server.log" || fail "A29: rt-server didn't log its logon notice"
     else
         fail "A29: the credentials weren't saved (see $W/A29-save.log)"
     fi
@@ -464,7 +492,7 @@ done
 if [ "$KEEP" = --keep ]; then
     # Left running on purpose: not stopped at the exit.
     trap - EXIT
-    echo "left running: WAYLAND_DISPLAY=$WAYLAND_DISPLAY, the Sample on $SAMPLE_HOST, logs in $W"
+    echo "left running: WAYLAND_DISPLAY=$WAYLAND_DISPLAY, the Sample on $SAMPLE_HOST, rt-server on $RT_HOST, logs in $W"
     kill "$WATCHDOG" 2> /dev/null
 else
     stop

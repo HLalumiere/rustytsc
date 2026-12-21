@@ -8,7 +8,7 @@ use rdpfile::trust::Redirection;
 use rdpfile::RdpFile;
 
 use crate::resolve;
-use crate::tree::{Credentials, Directory, Kind, NodeId, Value};
+use crate::tree::{ChildLists, Credentials, Directory, Kind, NodeId, Value};
 use crate::Error;
 
 /// What to keep of an `.rdp` file before storing it. A file the user didn't write goes
@@ -23,7 +23,10 @@ pub fn trusted(_: &Path, f: &RdpFile) -> RdpFile {
 
 /// A connection node's settings and account from an `.rdp` file. The user name and
 /// domain become the account (without a password: mstsc's are encrypted for Windows
-/// only); every other key is kept as a setting, unknown ones included.
+/// only). A signature is left out: the entry is no longer the signed file, and the file
+/// written back from it would carry a signature that doesn't match (the dialog drops it
+/// the same way when a file is edited). Every other key is kept as a setting, unknown
+/// ones included.
 pub fn from_rdp(file: &RdpFile) -> (std::collections::BTreeMap<String, Value>, Option<Credentials>) {
     let mut settings = std::collections::BTreeMap::new();
     let mut account = Credentials::default();
@@ -35,6 +38,8 @@ pub fn from_rdp(file: &RdpFile) -> (std::collections::BTreeMap<String, Value>, O
             "domain" => account.domain = e.str_value().into(),
             // Windows-only encrypted passwords mean nothing here.
             "password 51" | "password" => {}
+            // A signature covers the file as it was, not the entry made from it.
+            "signature" | "signscope" => {}
             _ => {
                 if let Some(v) = Value::from_rdp(&v) {
                     settings.insert(key, v);
@@ -117,8 +122,9 @@ pub fn graft(dir: &mut Directory, parent: NodeId, other: &Directory, name: &str)
         g.gateway = root.gateway.clone();
         g.notes = root.notes.clone();
     }
-    for c in other.children(other.root) {
-        dir.copy_subtree(other.clone(), c.id, group)?;
+    let kids = other.child_lists();
+    for c in kids.get(&other.root).into_iter().flatten() {
+        dir.copy_from(other, &kids, c.id, group)?;
     }
     Ok(group)
 }
@@ -148,7 +154,7 @@ pub fn subtree(dir: &Directory, id: NodeId) -> Result<Directory, Error> {
     if id == dir.root {
         return Ok(dir.clone());
     }
-    out.copy_subtree(dir.clone(), id, root)?;
+    out.copy_subtree(dir, id, root)?;
     Ok(out)
 }
 
@@ -293,9 +299,10 @@ pub fn conflicts(dir: &Directory, parent: NodeId, other: &Directory) -> Vec<Stri
 /// (the directory's own defaults stay). A directory someone else exported goes through
 /// [`restrict`] first.
 pub fn merge(dir: &mut Directory, parent: NodeId, other: &Directory, on: OnConflict, groups: GroupSettings) -> Result<Merged, Error> {
-    fn walk(dir: &mut Directory, at: NodeId, other: &Directory, from: NodeId, on: OnConflict, groups: GroupSettings, m: &mut Merged) -> Result<(), Error> {
-        let count = |o: &Directory, id: NodeId| o.nodes().filter(|n| n.kind == Kind::Connection && o.chain(n.id).iter().any(|a| a.id == id)).count();
-        for c in other.children(from) {
+    #[allow(clippy::too_many_arguments)]
+    fn walk(dir: &mut Directory, at: NodeId, other: &Directory, kids: &ChildLists<'_>, from: NodeId, on: OnConflict, groups: GroupSettings, m: &mut Merged) -> Result<(), Error> {
+        let count = |id: NodeId| connections_under(kids, other, id);
+        for &c in kids.get(&from).into_iter().flatten() {
             let existing = same_name(dir, at, &c.name).map(|e| (e.id, e.kind));
             match existing {
                 Some((e, Kind::Group)) if c.kind == Kind::Group => {
@@ -306,30 +313,30 @@ pub fn merge(dir: &mut Directory, parent: NodeId, other: &Directory, on: OnConfl
                         g.gateway = c.gateway.clone();
                         g.notes = c.notes.clone();
                     }
-                    walk(dir, e, other, c.id, on, groups, m)?;
+                    walk(dir, e, other, kids, c.id, on, groups, m)?;
                 }
                 Some((e, kind)) => {
-                    m.connections += count(other, c.id);
+                    m.connections += count(c.id);
                     // Only a connection replaces a connection: a group would go with
                     // everything in it.
                     let on = if kind == c.kind { on } else { OnConflict::KeepBoth };
                     match on {
                         OnConflict::Replace => {
                             dir.remove(e)?;
-                            dir.copy_subtree(other.clone(), c.id, at)?;
+                            dir.copy_from(other, kids, c.id, at)?;
                             m.replaced += 1;
                         }
                         OnConflict::KeepBoth => {
                             let name = free_name(dir, at, &c.name);
-                            let id = dir.copy_subtree(other.clone(), c.id, at)?;
+                            let id = dir.copy_from(other, kids, c.id, at)?;
                             dir.rename(id, &name)?;
                             m.renamed += 1;
                         }
                     }
                 }
                 None => {
-                    m.connections += count(other, c.id);
-                    dir.copy_subtree(other.clone(), c.id, at)?;
+                    m.connections += count(c.id);
+                    dir.copy_from(other, kids, c.id, at)?;
                 }
             }
         }
@@ -339,10 +346,27 @@ pub fn merge(dir: &mut Directory, parent: NodeId, other: &Directory, on: OnConfl
         return Err(Error::Invalid("import into a group".into()));
     }
     let other = folded(other);
+    // Gathered once: each copy and count below walks only its own subtree.
+    let kids = other.child_lists();
     let mut m = Merged::default();
-    walk(dir, parent, &other, other.root, on, groups, &mut m)?;
+    walk(dir, parent, &other, &kids, other.root, on, groups, &mut m)?;
     dir.validate()?;
     Ok(m)
+}
+
+/// The connections in `id`'s subtree (itself included) in `other`, a checked directory
+/// whose children `kids` holds: those whose chain holds `id`, found without walking each
+/// one's chain.
+fn connections_under(kids: &ChildLists<'_>, other: &Directory, id: NodeId) -> usize {
+    let mut n = usize::from(other.get(id).is_some_and(|x| x.kind == Kind::Connection));
+    let mut stack = vec![id];
+    while let Some(at) = stack.pop() {
+        for c in kids.get(&at).into_iter().flatten() {
+            n += usize::from(c.kind == Kind::Connection);
+            stack.push(c.id);
+        }
+    }
+    n
 }
 
 /// What the connections of `other`, a directory someone else exported, ask for, as
@@ -430,6 +454,29 @@ mod tests {
         // Their default came along on Work; mine stays the directory's.
         assert_eq!(mine.get(root).unwrap().settings.get("use multimon"), Some(&Value::Int(0)));
         assert_eq!(setting(&mine, web, "use multimon").unwrap().0, Value::Int(1));
+    }
+
+    /// The count of connections a merge reports, from the gathered children, is what
+    /// walking every connection's chain counted.
+    #[test]
+    fn connections_under_an_entry_count_as_before() {
+        let mut d = Directory::new();
+        let mut groups = vec![d.root];
+        // A fixed scatter of groups and connections, some deep.
+        for i in 0..300usize {
+            let parent = groups[(i * 7919 + i / 3) % groups.len()];
+            let kind = if i % 3 == 0 { Kind::Group } else { Kind::Connection };
+            let id = d.add(parent, kind, &format!("e{i}")).unwrap();
+            if kind == Kind::Group {
+                groups.push(id);
+            }
+        }
+        let kids = d.child_lists();
+        for n in d.nodes() {
+            let by_chains = d.nodes().filter(|x| x.kind == Kind::Connection && d.chain(x.id).iter().any(|a| a.id == n.id)).count();
+            assert_eq!(connections_under(&kids, &d, n.id), by_chains, "{}", d.path(n.id));
+        }
+        assert_eq!(connections_under(&kids, &d, d.root), 200);
     }
 
     #[test]
@@ -601,6 +648,30 @@ mod tests {
         let n = d.get(id).unwrap();
         assert_eq!(n.settings.get("full address"), Some(&Value::Str("attacker.example".into())));
         assert!(!n.settings.contains_key("alternate full address"));
+    }
+
+    #[test]
+    fn an_imported_signed_file_leaves_its_signature_behind() {
+        let t = temp_dir("import-signed");
+        let p = t.join("signed.rdp");
+        fs::write(&p, "full address:s:pc.example.com\r\nredirectclipboard:i:1\r\nsignscope:s:Full Address,RedirectClipboard\r\nsignature:s:AAAA\r\n").unwrap();
+        let mut d = Directory::new();
+        let root = d.root;
+        // Restricted as a file from someone else is: a signed key changes.
+        let restrict = |_: &Path, f: &RdpFile| rdpfile::trust::restrict_for_import(f, &[]);
+        let id = import_rdp(&mut d, root, &p, &restrict).unwrap();
+        let n = d.get(id).unwrap();
+        assert!(!n.settings.contains_key("signature") && !n.settings.contains_key("signscope"));
+        assert_eq!(n.settings.get("redirectclipboard"), Some(&Value::Int(0)));
+        let f = to_rdp_file(&d, id);
+        assert!(f.get("signature").is_none() && f.get("signscope").is_none());
+        assert_eq!(rdpfile::sign::check(&f), rdpfile::sign::Signature::Unsigned);
+        // An entry imported before the signature was left out doesn't write it back.
+        d.get_mut(id).unwrap().settings.insert("signature".into(), Value::Str("AAAA".into()));
+        d.get_mut(id).unwrap().settings.insert("signscope".into(), Value::Str("Full Address".into()));
+        let f = to_rdp_file(&d, id);
+        assert!(f.get("signature").is_none() && f.get("signscope").is_none());
+        assert_eq!(f.get_str("full address"), Some("pc.example.com"));
     }
 
     #[test]

@@ -265,6 +265,7 @@ impl App {
                 if p.set_cursor(&self.conn, icon).is_err() {
                     let _ = p.set_cursor(&self.conn, CursorIcon::Default);
                 }
+                self.cursor_shown = None;
             }
         }
         if let Some(x) = moved_to {

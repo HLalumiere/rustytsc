@@ -1,0 +1,17 @@
+# The workflows' actions are pinned to commits (.github/workflows/ci.yml): Dependabot
+# proposes the commit of each newer release, once a week.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+    ignore:
+      # Pinned to a commit of its "stable" branch, whose action.yml installs the stable
+      # toolchain by default; the repository's only tag (v1) and its default branch
+      # require a toolchain input the jobs don't give, so an update proposed from them
+      # would break the jobs. Updated by hand.
+      - dependency-name: dtolnay/rust-toolchain

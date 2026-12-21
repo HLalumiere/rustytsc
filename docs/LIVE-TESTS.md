@@ -36,7 +36,7 @@ Status: **built** (2026-11-30): `crates/livetest` (generator, runner, sanitiser)
 
 ### The test server: no host or account for what only our side decides
 Cases marked `test_server = true` (a session's setup, or a lone case) connect to FreeRDP's Sample server instead of the remote computer: 57 of the 135, listed as *On the test server* in [LIVE-TEST-GROUPS.md](LIVE-TEST-GROUPS.md) and marked "(test server)" in the results. A run of only those asks for no host or account.
-- **What it is:** `vendor/FreeRDP/server/Sample`, built once into `~/.cache/rustytsc/test-server` (`scripts/test-server.sh --build-only`, which the runner calls the first time). The runner starts it on 127.0.0.1:33890 with a certificate made for the run, and stops it at the end (it also dies with the runner). Its output goes to `local/livetest/test-server.log`.
+- **What it is:** `vendor/FreeRDP/server/Sample`, built once into `~/.cache/rustytsc/test-server` (`scripts/test-server.sh --build-only`, which the runner calls the first time). It takes any account, so what runs is a copy built beside it that listens on 127.0.0.1 only (the Sample itself listens on every interface); FreeRDP's sources are not changed. The runner starts it on 127.0.0.1:33890 with a certificate made for the run, and stops it at the end (it also dies with the runner). Its output goes to `local/livetest/test-server.log`.
 - **What it offers:** TLS without NLA, so any account signs in (the runner uses `rustytsc-test`); RemoteFX or NSCodec drawing, not the graphics pipeline; sound and the microphone. No clipboard, drives, printers, USB, RemoteApp or Display Control: the client still loads what it shares, but nothing is registered. It does ask for UDP (the multitransport request), which the client then tries. Its desktop is a grey background with an icon that follows the pointer.
 - **Which cases go there:** those whose every check means the same against it: file parsing and trust, consent, credentials and the keyring, options, the window and full screen, the launcher's dialogs. Not those about remote content (video, Notepad, the security screen) or a channel it lacks. A check that would pass for nothing there keeps its case on the remote computer, or is worded for what the client does alone: no drive is *registered* there (the Sample server never asks for devices), but the client still *loads* the drives and printers it shares (`Loading device service drive`), which A9 and A10 check.
 - **Its certificate:** accepted ahead, so no question: `--cert-fingerprint` for a session the runner starts, and for the launcher's cases a copy in FreeRDP's store in the launcher's own config folder (`freerdp/server/127.0.0.1_33890.pem`), which its sessions and imported entries find. `certificate_question = true` leaves it out where a case is about the question (A5, U1).
@@ -67,7 +67,7 @@ Cases marked `test_server = true` (a session's setup, or a lone case) connect to
 | `scripts/classic-smoke.sh` | D9 (classic drawing at 32, 24 and 16 bpp, resizes, the planar fix), R8 (a hidden tab with video: the switch back, memory, the app answering) |
 | `scripts/devices-smoke.sh` | I1, I2, L4, and the server's half of A9 and A10 |
 | `scripts/reconnect-smoke.sh` | A24 (sound, the clipboard both ways and the home drive, before the cut and on the connection that comes back) |
-| `scripts/consent-smoke.sh` | U25 (R19: an .rtd from someone else, from the command line), A29 (the keyring unlocked through its prompt) |
+| `scripts/consent-smoke.sh` | U25 (R19: an .rtd from someone else, from the command line), A29 (on rt-server without NLA: saved only once the server says the user is signed in; the keyring unlocked through its prompt) |
 | `scripts/flatpak-smoke.sh` | R13, in CI's flatpak job: the bundle's notification-area icon registered by its unique bus name, which the Flatpak's bus proxy allows (locally: the debug build behind the same proxy rules) |
 
 R3 to R9, R13 and R15 to R18 aren't cases of the catalogue: they check fixes from the code review of 2026-12-19 ([SMOKE-PLAN.md](SMOKE-PLAN.md) lists them). Two more are cases now: R19 (an `.rtd` from someone else comes in restricted, review finding 7) is U25, and R20 (a remembered consent answer holds only for the same KDC proxy, finding 11) is A33 to A35, which the unattended run covers whole.
@@ -115,7 +115,7 @@ After the probe, the runner runs `rustytsc-session /l` and shows the list (id, s
   - the monitor layout (sizes and positions only);
   - the client's commit hash and build type.
 
-  The sanitiser removes the host, port, gateway, domain and username (and the host's DNS name and IP addresses) from every field, including your notes and any log excerpt. It fails the write rather than commit something it can't clean. A unit test feeds it a results file seeded with those values.
+  The sanitiser removes the host, port, gateway, domain and username (and the host's and the gateway's DNS names, short names and IP addresses, and a `user@realm` account's short domain, `CORP` of `corp.example`) from every field, including your notes and any log excerpt. It also removes this machine's own names, which log lines and skip reasons carry: your home folder (written `~`), your login name and the machine's host name. It fails the write rather than commit something it can't clean, and it never writes results that hold the password (typed into a note, say): it stops instead, and the full results stay in `local/livetest/`. Unit tests feed it text seeded with those values.
 - Claude commits and pushes the sanitised files after each full run.
 
 ### Groups
@@ -154,7 +154,7 @@ Ctrl+Alt+Shift+F11 moves it to the bottom right or hides it. After the verdict o
 
 ### Each group, as the runner runs it
 1. **Check `requires`** for each case against the probe; skip with the reason if one is missing. If every case is skipped, nothing connects.
-2. **Launch once:** `rustytsc-session local/livetest/<id>.rdp <switches>`, with the group's environment and the credentials pipe, output captured to `local/livetest/logs/session-<group>.log` (a case alone: `<id>.log`).
+2. **Launch once:** `rustytsc-session local/livetest/<id>.rdp <switches>`, with the group's environment and the credentials pipe, output captured to `local/livetest/logs/session-<group>.log` (a case alone: `<id>.log`). If the session can't start (its file can't be written, a launcher case's `before` command fails, the program doesn't run), the case fails with the reason as its check "the session started", and the run goes on: the next case connects anew, and `--resume` doesn't stop at that case again.
 3. **Each case in turn:** the runner shows its title, what you'll do and the pass criteria. You test, then:
    - **not the last case:** press Enter in the runner, with the session still open;
    - **the last case:** close the session (the bar's close button, the window's close, or Ctrl+C in the tab), or let it end itself (a server disconnect, an expected failure).

@@ -12,6 +12,23 @@ use zeroize::Zeroize;
 /// characters (which start escape sequences that could repaint a prompt) and Unicode
 /// bidi controls (which reorder what is shown) become `?`. Newlines survive only with
 /// `multiline`.
+/// The longest window title we pass on, in bytes: the compositor's messages are at most
+/// 4 KB, and a longer title (a server can send 64 KB) ends the connection.
+pub const MAX_TITLE: usize = 1024;
+
+/// [`clean`] for a window title: one line, cut at [`MAX_TITLE`] bytes on a character.
+pub fn title(s: &str) -> String {
+    let mut t = clean(s, false);
+    if t.len() > MAX_TITLE {
+        let mut end = MAX_TITLE;
+        while !t.is_char_boundary(end) {
+            end -= 1;
+        }
+        t.truncate(end);
+    }
+    t
+}
+
 pub fn clean(s: &str, multiline: bool) -> String {
     s.chars()
         .map(|c| {
@@ -490,5 +507,10 @@ mod tests {
         assert_eq!(clean("l1\nl2\r", true), "l1\nl2?");
         assert_eq!(clean("l1\nl2", false), "l1?l2");
         assert_eq!(clean("héllo 日本", false), "héllo 日本");
+        // Titles are cut on a character, under the compositor's message size.
+        let long = "é".repeat(super::MAX_TITLE);
+        let t = super::title(&long);
+        assert!(t.len() <= super::MAX_TITLE && t.len() >= super::MAX_TITLE - 1);
+        assert_eq!(super::title("a\nb"), "a?b");
     }
 }

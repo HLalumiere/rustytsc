@@ -71,7 +71,11 @@ trap 'echo "interrupted: stopping the app and sway"; stop; exit 130' INT TERM HU
 trap stop EXIT
 smoke_watchdog 240
 
-rm -rf "$W"; mkdir -p "$W/config/rustytsc" "$W/data"
+rm -rf "$W"
+# Made afresh and ours alone: a folder of that name that someone else made first
+# (rm can't remove it from /tmp) stops the run instead of being used.
+mkdir -m 700 "$W" || { echo "can't make $W afresh (someone else's?): remove it or set SMOKE_DIR"; stop; exit 2; }
+mkdir -p "$W/config/rustytsc" "$W/data"
 smoke_build_helpers || { stop; exit 2; }
 printf 'full address:s:alpha.invalid\r\nscreen mode id:i:1\r\n' > "$W/Alpha.rdp"
 export XDG_DATA_HOME=$W/data XDG_CONFIG_HOME=$W/config

@@ -30,10 +30,11 @@ const MAX_PIXELS: u64 = 3 * 8192 * 8192;
 /// Largest total of cached pixels (each slot is a GPU texture): 256 MB.
 const MAX_CACHE_PIXELS: u64 = 64 * 1024 * 1024;
 
-/// Most pixel bytes batched before they go out, even mid-frame. A frame's ops are held
-/// until EndFrame, and a server that never sends it (or packs a frame with updates that
-/// decompress to far more than they cost on the wire) would otherwise grow the batch
-/// without bound. Splitting a frame only shows it in two parts.
+/// Most bytes batched before they go out, even mid-frame (as [`GfxOp::bytes`] counts
+/// them: pixels, fill rectangles and copy points, plus the ops themselves). A frame's ops
+/// are held until EndFrame, and a server that never sends it (or packs a frame with
+/// updates that decompress to far more than they cost on the wire) would otherwise grow
+/// the batch without bound. Splitting a frame only shows it in two parts.
 pub const MAX_BATCH_BYTES: usize = 64 << 20;
 
 /// Win32 error codes rdpgfx expects.
@@ -80,14 +81,26 @@ pub enum GfxOp {
 }
 
 impl GfxOp {
-    /// Pixel bytes this op holds (what a queue of ops costs in memory).
+    /// Bytes this op holds: the op itself plus its pixels, rectangles or points (what a
+    /// queue of ops costs in memory). Every op counts, so a server that streams fills or
+    /// copies without ever ending the frame is bounded as one that streams bitmaps is.
     pub fn bytes(&self) -> usize {
-        match self {
+        use std::mem::size_of;
+        let held = match self {
             Self::Upload { bgra, .. } => bgra.len(),
             Self::UploadAlpha { alpha, .. } => alpha.len(),
             Self::UploadYuv { yuv, .. } => yuv.len(),
-            _ => 0,
-        }
+            Self::Fill { rects, .. } => rects.len() * size_of::<Rect>(),
+            Self::Copy { to, .. } | Self::FromCache { to, .. } => to.len() * size_of::<(i32, i32)>(),
+            Self::Reset { .. }
+            | Self::Create { .. }
+            | Self::Delete { .. }
+            | Self::Map { .. }
+            | Self::MapWindow { .. }
+            | Self::ToCache { .. }
+            | Self::Evict { .. } => 0,
+        };
+        size_of::<Self>() + held
     }
 }
 
@@ -106,7 +119,7 @@ pub struct GfxFrame {
 }
 
 impl GfxFrame {
-    /// Pixel bytes the frame holds.
+    /// Bytes the frame's ops hold (see [`GfxOp::bytes`]).
     pub fn bytes(&self) -> usize {
         self.ops.iter().map(GfxOp::bytes).sum()
     }
@@ -118,7 +131,7 @@ pub(crate) struct Pipeline {
     in_frame: bool,
     frame_id: u32,
     ops: Vec<GfxOp>,
-    /// Pixel bytes in `ops` (for [`MAX_BATCH_BYTES`]).
+    /// Bytes in `ops` (for [`MAX_BATCH_BYTES`]).
     bytes: usize,
     /// Pixels in all live surfaces (for [`MAX_PIXELS`]).
     pixels: u64,
@@ -209,11 +222,31 @@ pub(crate) unsafe fn install(gfx: *mut sys::RdpgfxClientContext) {
     // GDI's output path is no longer used.
     g.UpdateSurfaces = None;
     g.UpdateSurfaceArea = None;
+    // GDI's persistent cache import and export would take our CacheEntry for its own
+    // gdiGfxCacheEntry, and the other way round. rdpgfx skips the import without one, and
+    // the export (on close, with a persist file set) fails with only a log line.
+    g.ImportCacheEntry = None;
+    g.ExportCacheEntry = None;
+    // FreeRDP's H.264 decoder, opened by GDI, is never used: each surface decodes with
+    // its own (media::H264Decoder). It goes, and with it a reset's reopening it.
+    if !g.codecs.is_null() && !(*g.codecs).h264.is_null() {
+        sys::h264_context_free((*g.codecs).h264);
+        (*g.codecs).h264 = std::ptr::null_mut();
+    }
     // GDI sized the planar decoder to the desktop; ours grows with the pictures.
     if let (Some(ctx), false) = (context(gfx), g.codecs.is_null()) {
         state(ctx).gfx.lock().unwrap_or_else(std::sync::PoisonError::into_inner).planar.shrink((*g.codecs).planar);
         crate::planar::trim();
     }
+}
+
+/// Of the codecs `flags` names, the ones a graphics reset sizes anew: those our surface
+/// commands take from `gfx->codecs`, but planar, which keeps the size of its pictures
+/// (see crate::planar). H.264 is decoded by each surface's own decoder, so FreeRDP's
+/// isn't reopened at every reset; NSCodec and interleaved aren't graphics pipeline codecs.
+fn reset_flags(flags: u32) -> u32 {
+    use sys::FreeRDP_CodecFlags as F;
+    flags & !(F::FREERDP_CODEC_PLANAR | F::FREERDP_CODEC_AVC420 | F::FREERDP_CODEC_AVC444 | F::FREERDP_CODEC_NSCODEC | F::FREERDP_CODEC_INTERLEAVED)
 }
 
 /// The session context behind an rdpgfx context (GDI's, which we keep as `custom`).
@@ -282,15 +315,55 @@ impl Surface {
         if r.width <= 0 || r.height <= 0 {
             return None;
         }
+        Some(GfxOp::Upload { id: self.id, rect: r, bgra: self.read_staging(r) })
+    }
+
+    /// The staging buffer's pixels of `r` (inside the surface), row after row.
+    fn read_staging(&mut self, r: Rect) -> Vec<u8> {
         let stride = self.stride as usize;
-        let row = r.width as usize * 4;
+        let row = r.width.max(0) as usize * 4;
         let s = self.staging();
-        let mut bgra = Vec::with_capacity(row * r.height as usize);
-        for y in r.y as usize..(r.y + r.height) as usize {
+        let mut bgra = Vec::with_capacity(row * r.height.max(0) as usize);
+        for y in r.y as usize..(r.y + r.height.max(0)) as usize {
             let at = y * stride + r.x as usize * 4;
             bgra.extend_from_slice(&s[at..at + row]);
         }
-        Some(GfxOp::Upload { id: self.id, rect: r, bgra })
+        bgra
+    }
+
+    // Fills and copies run on the GPU, and in the staging buffer too: a codec that
+    // writes only part of its rectangle (ClearCodec without its residual layer) uploads
+    // the rest from there, which must be what the surface shows. Not mirrored: cache
+    // blits, H.264 and alpha updates (the GPU's alone; ClearCodec rarely shares a surface
+    // with them).
+
+    /// `rects` (inside the surface) filled with `bgra` in the staging buffer.
+    fn fill_staging(&mut self, rects: &[Rect], bgra: [u8; 4]) {
+        let stride = self.stride as usize;
+        let s = self.staging();
+        for r in rects {
+            for y in r.y as usize..(r.y + r.height.max(0)) as usize {
+                let at = y * stride + r.x as usize * 4;
+                for px in s[at..at + r.width.max(0) as usize * 4].chunks_exact_mut(4) {
+                    px.copy_from_slice(&bgra);
+                }
+            }
+        }
+    }
+
+    /// `rows` (from [`Surface::read_staging`], `width` pixels a row) written to the
+    /// staging buffer at `(x, y)`, inside the surface.
+    fn write_staging(&mut self, x: i32, y: i32, width: i32, rows: &[u8]) {
+        let stride = self.stride as usize;
+        let row = width.max(0) as usize * 4;
+        if row == 0 {
+            return;
+        }
+        let s = self.staging();
+        for (i, src) in rows.chunks_exact(row).enumerate() {
+            let at = (y as usize + i) * stride + x as usize * 4;
+            s[at..at + row].copy_from_slice(src);
+        }
     }
 
     /// Copy `r` out of the YUV 4:4:4 planes as an upload (Y, then U, then V rows).
@@ -343,8 +416,7 @@ unsafe extern "C" fn reset_graphics(gfx: *mut sys::RdpgfxClientContext, pdu: *co
             }
         }
         if !(*gfx).codecs.is_null() {
-            // All but planar, which keeps the size of its pictures (see crate::planar).
-            let flags = sys::freerdp_settings_get_codecs_flags(settings) & !sys::FreeRDP_CodecFlags::FREERDP_CODEC_PLANAR;
+            let flags = reset_flags(sys::freerdp_settings_get_codecs_flags(settings));
             if sys::freerdp_client_codecs_reset((*gfx).codecs, flags, w, h) == 0 {
                 return ERROR_INTERNAL_ERROR;
             }
@@ -615,6 +687,7 @@ unsafe extern "C" fn solid_fill(gfx: *mut sys::RdpgfxClientContext, pdu: *const 
         }
         let c = pdu.fillPixel;
         let a = if s.alpha { c.XA } else { 0xFF };
+        s.fill_staging(&out, [c.B, c.G, c.R, a]);
         p.ops.push(GfxOp::Fill { id: pdu.surfaceId, rects: out, bgra: [c.B, c.G, c.R, a] });
         OK
     })
@@ -638,6 +711,17 @@ unsafe extern "C" fn surface_to_surface(gfx: *mut sys::RdpgfxClientContext, pdu:
             }
             to.push((x as i32, y as i32));
         }
+        // The source's pixels first, then written at each point (one surface at a time:
+        // source and destination may be the same).
+        let rows = match surface(gfx, pdu.surfaceIdSrc) {
+            Some(src) => src.read_staging(rect),
+            None => return ERROR_NOT_FOUND,
+        };
+        if let Some(dst) = surface(gfx, pdu.surfaceIdDest) {
+            for &(x, y) in &to {
+                dst.write_staging(x, y, rect.width, &rows);
+            }
+        }
         p.ops.push(GfxOp::Copy { src: pdu.surfaceIdSrc, dst: pdu.surfaceIdDest, rect, to });
         OK
     })
@@ -654,8 +738,12 @@ unsafe extern "C" fn surface_to_cache(gfx: *mut sys::RdpgfxClientContext, pdu: *
         if rect.width == 0 || rect.height == 0 {
             return ERROR_INVALID_DATA;
         }
-        // Replaces whatever the slot held. rdpgfx checks the slot number.
-        free_cache_slot(gfx, p, pdu.cacheSlot);
+        // Replaces whatever the slot held (rdpgfx checks the slot number). Its texture
+        // goes too, even if the new picture is then refused: otherwise it would stay on
+        // the GPU uncounted, past MAX_CACHE_PIXELS.
+        if free_cache_slot(gfx, p, pdu.cacheSlot) {
+            p.ops.push(GfxOp::Evict { slot: pdu.cacheSlot });
+        }
         let px = rect.width as u64 * rect.height as u64;
         if p.cache_pixels + px > MAX_CACHE_PIXELS {
             return ERROR_NOT_ENOUGH_MEMORY;
@@ -1169,6 +1257,51 @@ mod tests {
         assert_eq!(CLOSED.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
+    /// GDI's persistent cache callbacks don't stay behind ours: they would read our cache
+    /// entries as GDI's.
+    #[test]
+    fn gdi_cache_import_and_export_are_removed() {
+        unsafe extern "C" fn gdi_import(_: *mut sys::RdpgfxClientContext, _: u16, _: *const sys::PERSISTENT_CACHE_ENTRY) -> u32 {
+            OK
+        }
+        unsafe extern "C" fn gdi_export(_: *mut sys::RdpgfxClientContext, _: u16, _: *mut sys::PERSISTENT_CACHE_ENTRY) -> u32 {
+            OK
+        }
+        let mut gfx = sys::RdpgfxClientContext { ImportCacheEntry: Some(gdi_import),ExportCacheEntry: Some(gdi_export), ..Default::default() };
+        unsafe { install(&mut gfx) };
+        assert!(gfx.ImportCacheEntry.is_none() && gfx.ExportCacheEntry.is_none());
+        assert!(gfx.SolidFill.is_some() && gfx.CacheToSurface.is_some());
+    }
+
+    /// A graphics reset sizes the codecs our surface commands use, and not FreeRDP's
+    /// H.264 decoder (each surface has its own), which install frees.
+    #[test]
+    fn resets_leave_out_the_codecs_the_pipeline_doesnt_use() {
+        use sys::FreeRDP_CodecFlags as F;
+        let all = F::FREERDP_CODEC_ALL;
+        let kept = reset_flags(all);
+        for used in [F::FREERDP_CODEC_REMOTEFX, F::FREERDP_CODEC_CLEARCODEC, F::FREERDP_CODEC_PROGRESSIVE] {
+            assert_eq!(kept & used, used);
+        }
+        for unused in [F::FREERDP_CODEC_PLANAR, F::FREERDP_CODEC_AVC420, F::FREERDP_CODEC_AVC444, F::FREERDP_CODEC_NSCODEC, F::FREERDP_CODEC_INTERLEAVED] {
+            assert_eq!(kept & unused, 0);
+        }
+        // As GDI makes them for the pipeline, then installed and reset.
+        unsafe {
+            let codecs = sys::freerdp_client_codecs_new(0);
+            assert!(!codecs.is_null());
+            assert!(sys::freerdp_client_codecs_prepare(codecs, all, 640, 480) != 0);
+            // The vendored FreeRDP (built with FFmpeg) made an H.264 decoder; a system one
+            // built without H.264 has none.
+            let mut gfx = sys::RdpgfxClientContext { codecs, ..Default::default() };
+            install(&mut gfx);
+            assert!((*codecs).h264.is_null());
+            assert!(!(*codecs).rfx.is_null() && !(*codecs).clear.is_null() && !(*codecs).progressive.is_null());
+            assert!(sys::freerdp_client_codecs_reset(codecs, kept, 1920, 1080) != 0);
+            sys::freerdp_client_codecs_free(codecs);
+        }
+    }
+
     #[test]
     fn uploads_copy_the_rect_out_of_staging() {
         let mut s = Surface { id: 3, width: 16, height: 16, mapped: (16, 16), staging: Vec::new(), stride: 16 * 4 + 16, h264: None, yuv: Vec::new(), progressive: false, alpha: false };
@@ -1179,5 +1312,58 @@ mod tests {
         assert_eq!((id, rect.width, rect.height), (3, 2, 1));
         assert_eq!(&bgra, &[7, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
         assert!(s.upload(Rect { x: 0, y: 0, width: 0, height: 4 }).is_none());
+    }
+
+    #[test]
+    fn fills_and_copies_reach_the_staging_buffer_too() {
+        let mut s = Surface { id: 1, width: 16, height: 16, mapped: (16, 16), staging: Vec::new(), stride: 16 * 4 + 16, h264: None, yuv: Vec::new(), progressive: false, alpha: false };
+        let px = |s: &mut Surface, x, y| s.read_staging(Rect { x, y, width: 1, height: 1 });
+        let red = [0, 0, 0xFF, 0xFF];
+        s.fill_staging(&[Rect { x: 2, y: 3, width: 4, height: 2 }], red);
+        assert_eq!(px(&mut s, 2, 3), red);
+        assert_eq!(px(&mut s, 5, 4), red);
+        assert_eq!(px(&mut s, 6, 4), [0xFF; 4], "only the rectangle");
+        assert_eq!(px(&mut s, 2, 5), [0xFF; 4]);
+        // A copy within the surface, overlapping its source, as a scroll does.
+        let rows = s.read_staging(Rect { x: 2, y: 3, width: 4, height: 2 });
+        s.write_staging(4, 4, 4, &rows);
+        assert_eq!(px(&mut s, 7, 5), red);
+        assert_eq!(px(&mut s, 8, 5), [0xFF; 4]);
+        assert_eq!(px(&mut s, 2, 3), red, "the source keeps its pixels");
+    }
+
+    #[test]
+    fn every_op_counts_toward_the_batch_limit() {
+        use std::mem::size_of;
+        let op = size_of::<GfxOp>();
+        let r = Rect { x: 0, y: 0, width: 4, height: 4 };
+        // Ops that hold nothing besides themselves.
+        for o in [
+            GfxOp::Reset { width: 800, height: 600 },
+            GfxOp::Create { id: 1, width: 64, height: 64, alpha: false },
+            GfxOp::Delete { id: 1 },
+            GfxOp::Map { id: 1, x: 0, y: 0, width: 64, height: 64, target: (64, 64) },
+            GfxOp::MapWindow { id: 1, window: 7, width: 64, height: 64, target: (64, 64) },
+            GfxOp::ToCache { id: 1, rect: r, slot: 2 },
+            GfxOp::Evict { slot: 2 },
+        ] {
+            assert_eq!(o.bytes(), op, "{o:?}");
+        }
+        // Pixels, as before.
+        assert_eq!(GfxOp::Upload { id: 1, rect: r, bgra: vec![0; 64] }.bytes(), op + 64);
+        assert_eq!(GfxOp::UploadAlpha { id: 1, rect: r, alpha: vec![0; 16] }.bytes(), op + 16);
+        assert_eq!(GfxOp::UploadYuv { id: 1, rect: r, yuv: vec![0; 48], filter: false }.bytes(), op + 48);
+        // Fill rectangles and copy points: a server can send 65535 of them per PDU.
+        assert_eq!(size_of::<Rect>(), 16);
+        assert_eq!(GfxOp::Fill { id: 1, rects: vec![r; 3], bgra: [0; 4] }.bytes(), op + 3 * 16);
+        assert_eq!(GfxOp::Copy { src: 1, dst: 1, rect: r, to: vec![(0, 0); 5] }.bytes(), op + 5 * 8);
+        assert_eq!(GfxOp::FromCache { slot: 2, id: 1, width: 4, height: 4, to: vec![(0, 0); 7] }.bytes(), op + 7 * 8);
+        // A frame (and so the session's queue) counts them too.
+        let frame = GfxFrame {
+            ops: vec![GfxOp::Fill { id: 1, rects: vec![r; 65535], bgra: [0; 4] }, GfxOp::Delete { id: 1 }],
+            frame_id: None,
+            started: None,
+        };
+        assert_eq!(frame.bytes(), 2 * op + 65535 * 16);
     }
 }
