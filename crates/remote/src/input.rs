@@ -21,8 +21,11 @@ pub enum MouseButton {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputEvent {
     /// A key by its scancode: XT set 1 with the 0x100 extended bit (RDP's scancodes, as
-    /// FreeRDP's `RDP_SCANCODE_*`).
-    Key { scancode: u32, down: bool, repeat: bool },
+    /// FreeRDP's `RDP_SCANCODE_*`). `keysym` is what the key types in the local layout,
+    /// as an X keysym, or 0 where that isn't known: a protocol that names keys by what
+    /// they type (RFB) goes by it, one that names them by their place (RDP) ignores it.
+    /// A release needs none: the module remembers what it pressed.
+    Key { scancode: u32, down: bool, repeat: bool, keysym: u32 },
     /// The Pause key (press only), sent as its special E1-prefixed sequence. Ctrl+Pause
     /// is Ctrl+Break: send that as an ordinary `Key` with Pause's scancode instead.
     Pause,
@@ -63,7 +66,7 @@ mod tests {
         assert_eq!(InputEvent::FocusIn { toggle_states: 0x2 }.toggle_states(), Some(0x2));
         assert_eq!(InputEvent::SyncLocks { toggle_states: 0x6 }.toggle_states(), Some(0x6));
         assert_eq!(InputEvent::SyncLocks { toggle_states: 0 }.toggle_states(), Some(0));
-        assert_eq!(InputEvent::Key { scancode: 0x45, down: true, repeat: false }.toggle_states(), None);
+        assert_eq!(InputEvent::Key { scancode: 0x45, down: true, repeat: false, keysym: 0 }.toggle_states(), None);
         assert_eq!(InputEvent::MouseMove { x: 1, y: 2 }.toggle_states(), None);
     }
 }

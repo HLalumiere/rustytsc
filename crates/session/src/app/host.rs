@@ -566,7 +566,7 @@ impl App {
             }
             ToSession::Focus { focused: false, .. } => {
                 for sc in std::mem::take(&mut self.pressed) {
-                    self.send(InputEvent::Key { scancode: sc, down: false, repeat: false });
+                    self.send(InputEvent::Key { scancode: sc, down: false, repeat: false, keysym: 0 });
                 }
                 self.swallowed.clear();
                 self.host_modifiers(None);
@@ -1268,7 +1268,7 @@ fn host_lock_events(focus_in: bool, locks: u16, sent: Option<u16>, pressed: &std
     let mut held: Vec<u32> = pressed.iter().copied().filter(|&sc| crate::keymap::is_modifier(sc)).collect();
     held.sort_unstable();
     let mut events = vec![sync];
-    events.extend(held.into_iter().map(|scancode| InputEvent::Key { scancode, down: true, repeat: false }));
+    events.extend(held.into_iter().map(|scancode| InputEvent::Key { scancode, down: true, repeat: false, keysym: 0 }));
     events
 }
 
@@ -1346,7 +1346,7 @@ mod debug_tests {
         assert_eq!(host_lock_events(true, num, Some(num), &none), [InputEvent::FocusIn { toggle_states: num }]);
         // A change while it has it: a synchronize, held modifiers pressed again after.
         let ctrl: HashSet<u32> = [0x1d, 0x1e].into();
-        assert_eq!(host_lock_events(false, 0x6, Some(num), &ctrl), [InputEvent::SyncLocks { toggle_states: 0x6 }, InputEvent::Key { scancode: 0x1d, down: true, repeat: false }]);
+        assert_eq!(host_lock_events(false, 0x6, Some(num), &ctrl), [InputEvent::SyncLocks { toggle_states: 0x6 }, InputEvent::Key { scancode: 0x1d, down: true, repeat: false, keysym: 0 }]);
         // No change: nothing.
         assert!(host_lock_events(false, num, Some(num), &ctrl).is_empty());
     }

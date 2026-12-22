@@ -811,7 +811,7 @@ unsafe fn send_input(ctx: *mut sys::rdpContext, ev: InputEvent) {
     let input = (*ctx).input;
     let clamp = |v: i32| v.clamp(0, u16::MAX as i32);
     match ev {
-        InputEvent::Key { scancode, down, repeat } => {
+        InputEvent::Key { scancode, down, repeat, .. } => {
             sys::freerdp_input_send_keyboard_event_ex(input, down as i32, repeat as i32, scancode);
         }
         InputEvent::Pause => {
@@ -1770,7 +1770,7 @@ mod tests {
         let (tx, rx) = channel();
         let now = std::time::Instant::now();
         tx.send(Command::Input(InputEvent::FocusIn { toggle_states: 0x2 }, now)).unwrap();
-        tx.send(Command::Input(InputEvent::Key { scancode: 0x1e, down: true, repeat: false }, now)).unwrap();
+        tx.send(Command::Input(InputEvent::Key { scancode: 0x1e, down: true, repeat: false, keysym: 0 }, now)).unwrap();
         tx.send(Command::Input(InputEvent::SyncLocks { toggle_states: 0x6 }, now)).unwrap();
         tx.send(Command::GfxAck(3)).unwrap();
         let mut locks = 0;

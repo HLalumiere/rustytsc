@@ -1373,7 +1373,7 @@ impl App {
         } else {
             self.pressed.remove(&sc);
         }
-        self.send(InputEvent::Key { scancode: sc, down, repeat });
+        self.send(InputEvent::Key { scancode: sc, down, repeat, keysym: 0 });
         // The press toggled the server's Scroll Lock. Telling the session loop too keeps
         // it on when the server asks for the lock state again (reconnect, reactivation).
         // One count serves the tab and our window; the tab's other lock keys are the
@@ -1729,7 +1729,7 @@ impl KeyboardHandler for App {
         }
         let (kept, released) = still_held(std::mem::take(&mut self.held_on_leave), keys);
         for sc in released {
-            self.send(InputEvent::Key { scancode: sc, down: false, repeat: false });
+            self.send(InputEvent::Key { scancode: sc, down: false, repeat: false, keysym: 0 });
         }
         self.pressed.extend(kept);
         self.swallowed.retain(|k| keys.contains(k));
@@ -1815,7 +1815,7 @@ fn lock_sync(enter: bool, locks: (bool, bool, bool), sent: Option<(bool, bool, b
     let mut held: Vec<u32> = pressed.iter().copied().filter(|&sc| keymap::is_modifier(sc)).collect();
     held.sort_unstable();
     let mut events = vec![sync];
-    events.extend(held.into_iter().map(|scancode| InputEvent::Key { scancode, down: true, repeat: false }));
+    events.extend(held.into_iter().map(|scancode| InputEvent::Key { scancode, down: true, repeat: false, keysym: 0 }));
     events
 }
 
@@ -1823,7 +1823,7 @@ impl App {
     /// Release the keys held when focus left (it didn't come back to us).
     fn release_held_on_leave(&mut self) {
         for sc in std::mem::take(&mut self.held_on_leave) {
-            self.send(InputEvent::Key { scancode: sc, down: false, repeat: false });
+            self.send(InputEvent::Key { scancode: sc, down: false, repeat: false, keysym: 0 });
         }
         self.swallowed.clear();
     }
@@ -2344,7 +2344,7 @@ mod tests {
     fn keys_held_are_pressed_again_after_a_sync() {
         use remote::InputEvent::{FocusIn, Key, SyncLocks};
         use std::collections::HashSet;
-        let down = |scancode| Key { scancode, down: true, repeat: false };
+        let down = |scancode| Key { scancode, down: true, repeat: false, keysym: 0 };
         // Ctrl kept at enter into another of our windows: down again after the focus-in.
         let ctrl: HashSet<u32> = [0x1d].into();
         assert_eq!(super::lock_sync(true, (true, false, false), None, &ctrl), [FocusIn { toggle_states: 0x2 }, down(0x1d)]);
