@@ -28,6 +28,12 @@ pub enum Error {
     /// The server's certificate didn't verify and the user didn't accept it.
     #[error("the server's certificate wasn't accepted")]
     Untrusted,
+    /// The server's RSA key wasn't accepted.
+    #[error("the server's key wasn't accepted")]
+    KeyUntrusted,
+    /// The name or the password doesn't fit the sign-in's message.
+    #[error("the name or the password is too long: {0}")]
+    Credentials(String),
     /// The server turned the sign-in down (a wrong password, mostly), in its own words.
     /// RFB has no second try: a new connection is one.
     #[error("the server didn't accept the sign-in: {0}")]

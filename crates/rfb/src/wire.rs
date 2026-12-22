@@ -27,7 +27,7 @@ impl<S: Read> Wire<S> {
     pub fn fill(&mut self, buf: &mut [u8], what: &'static str) -> Result<()> {
         self.stream.read_exact(buf).map_err(|e| match e.kind() {
             ErrorKind::UnexpectedEof => Error::Closed(what),
-            _ => Error::Io(e),
+            _ => failed(e),
         })
     }
     pub fn array<const N: usize>(&mut self, what: &'static str) -> Result<[u8; N]> {
@@ -56,7 +56,7 @@ impl<S: Read> Wire<S> {
                 Ok(0) => Ok(None),
                 Ok(_) => Ok(Some(b[0])),
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) => Err(Error::Io(e)),
+                Err(e) => Err(failed(e)),
             };
         }
     }
@@ -84,6 +84,15 @@ impl<S: Write> Wire<S> {
         self.stream.write_all(message)?;
         self.stream.flush()?;
         Ok(())
+    }
+}
+
+/// A read's error. Bytes the stream itself refused (an encrypted message that fails its
+/// check) are the server's doing, not the network's.
+fn failed(e: std::io::Error) -> Error {
+    match e.kind() {
+        ErrorKind::InvalidData => Error::Protocol(e.to_string()),
+        _ => Error::Io(e),
     }
 }
 

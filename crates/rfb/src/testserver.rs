@@ -92,6 +92,18 @@ pub enum Fault {
     TlsRefused,
     /// The server says TLS starts, and sends something else.
     TlsGarbage,
+    /// An RSA key of 512 bits.
+    Ra2SmallKey,
+    /// AES-EAX messages under another key than the exchange gave.
+    Ra2WrongKey,
+    /// A proof of the server's key that is a bit off.
+    Ra2BadProof,
+    /// A sign-in that is neither a name and a password nor a password.
+    Ra2BadKind,
+    /// A Diffie-Hellman prime of 256 bits.
+    DhSmallPrime,
+    /// A Diffie-Hellman half of 1: the secret is 1 too.
+    DhTrap,
     /// A SecurityResult that is none of the values there are.
     BadResult,
     /// A desktop name that claims 2 GiB.
@@ -188,8 +200,15 @@ pub struct Server {
     /// ones with `identity`, Plain within with `user`.
     pub vencrypt: Vec<u32>,
     pub identity: Option<Identity>,
-    /// The name and the password of VeNCrypt's Plain.
+    /// The name and the password of VeNCrypt's Plain, of the RSA-AES types when
+    /// `ra2_named`, and of Diffie-Hellman authentication.
     pub user: Option<(Vec<u8>, Vec<u8>)>,
+    /// The key of the RSA-AES types (5 and 6), which the server can do when it has one.
+    /// They ask for `user`'s name and password, or for `password` alone.
+    pub rsa: Option<RsaKey>,
+    pub ra2_named: bool,
+    /// Diffie-Hellman authentication (type 30), with `user`.
+    pub diffie_hellman: bool,
     pub width: u16,
     pub height: u16,
     pub name: Vec<u8>,
@@ -213,6 +232,9 @@ impl Default for Server {
             vencrypt: Vec::new(),
             identity: None,
             user: None,
+            rsa: None,
+            ra2_named: false,
+            diffie_hellman: false,
             width: 64,
             height: 48,
             name: b"test desktop".to_vec(),
@@ -306,6 +328,30 @@ impl Identity {
     }
 }
 
+/// An RSA key, made for the test.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RsaKey {
+    /// The private key, DER.
+    pub der: Vec<u8>,
+}
+
+impl RsaKey {
+    pub fn new(bits: u32) -> Self {
+        Self { der: openssl::rsa::Rsa::generate(bits).expect("an RSA key").private_key_to_der().expect("DER") }
+    }
+
+    /// Its public half as the RSA-AES types send it: what a client shows the fingerprint of.
+    pub fn message(&self) -> Vec<u8> {
+        let key = openssl::rsa::Rsa::private_key_from_der(&self.der).expect("the key");
+        let size = key.size() as i32;
+        crate::security::ra2::key_message(
+            key.n().num_bits() as u32,
+            &key.n().to_vec_padded(size).expect("the modulus"),
+            &key.e().to_vec_padded(size).expect("the exponent"),
+        )
+    }
+}
+
 /// Why the server stopped serving.
 enum Stop {
     /// The client broke a rule.
@@ -336,6 +382,7 @@ impl<S: Read + Write> Io<S> {
                 Ok(0) => return violation(format!("hung up in the middle of {what}")),
                 Ok(n) => got += n,
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == ErrorKind::InvalidData => return violation(format!("sent {e}")),
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
                     return violation(format!("neither sent {what} nor hung up"));
                 }
@@ -657,6 +704,8 @@ impl Server {
             }
             2 if self.password.is_some() => self.vnc_authentication(io)?,
             19 if !self.vencrypt.is_empty() => self.vencrypt(io, report)?,
+            5 | 6 if self.rsa.is_some() => self.ra2(io, chosen)?,
+            30 if self.diffie_hellman => self.diffie_hellman(io)?,
             // A 3.3 client that won't do the type hangs up, which is its right.
             _ if minor == 3 => return io.drain(),
             _ => return violation(format!("chose security type {chosen}, which the test server can't do")),
@@ -750,6 +799,146 @@ impl Server {
             }
             _ => violation(format!("chose VeNCrypt type {chosen}, which the test server can't do")),
         }
+    }
+
+    /// The RSA-AES types, 5 and 6 (the community specification). Whether the sign-in
+    /// was right.
+    fn ra2<S: Read + Write>(&self, io: &mut Io<S>, chosen: u8) -> Served<bool> {
+        use crate::security::ra2::{key_message, session_keys, KEY_BITS};
+        use openssl::bn::BigNum;
+        use openssl::rsa::{Padding, Rsa};
+        let key = self.rsa.as_ref().expect("the script has an RSA-AES type without a key");
+        let ours = Rsa::private_key_from_der(&key.der).expect("the server's key");
+        let size = ours.size() as usize;
+        let mine = key.message();
+        if self.fault == Some(Fault::Ra2SmallKey) {
+            io.send(&key_message(512, &[0xff; 64], &[1; 64]))?;
+            return io.drain();
+        }
+        io.send(&mine)?;
+
+        // The client's key. One that doesn't trust ours hangs up instead.
+        let bits = u32::from_be_bytes(io.array(true, "its RSA key")?);
+        if !KEY_BITS.contains(&bits) {
+            return violation(format!("sent an RSA key of {bits} bits"));
+        }
+        let their_size = bits.div_ceil(8) as usize;
+        let mut numbers = vec![0; their_size * 2];
+        io.need(&mut numbers, false, "its RSA key")?;
+        let (n, e) = numbers.split_at(their_size);
+        let theirs = key_message(bits, n, e);
+        let modulus = BigNum::from_slice(n).expect("a number");
+        if modulus.num_bits() as u32 != bits {
+            return violation(format!("sent an RSA key said to be of {bits} bits whose modulus has {}", modulus.num_bits()));
+        }
+        let Ok(client) = Rsa::from_public_components(modulus, BigNum::from_slice(e).expect("a number")) else {
+            return violation("sent an RSA key that isn't one");
+        };
+
+        // Its random number under our key, ours under its.
+        let length = usize::from(u16::from_be_bytes(io.array(false, "its random number")?));
+        if length != size {
+            return violation(format!("sent its random number in {length} bytes, where the server's key makes {size}"));
+        }
+        let mut sealed = vec![0; size];
+        io.need(&mut sealed, false, "its random number")?;
+        let mut opened = vec![0; size];
+        let client_random: [u8; 16] = match ours.private_decrypt(&sealed, &mut opened, Padding::PKCS1) {
+            Ok(16) => opened[..16].try_into().expect("16 bytes"),
+            _ => return violation("sent a random number that the server's key doesn't open to 16 bytes"),
+        };
+        let server_random: [u8; 16] = std::array::from_fn(|i| (i as u8).wrapping_mul(91) ^ self.seed as u8);
+        let mut sealed = vec![0; their_size];
+        let length = client.public_encrypt(&server_random, &mut sealed, Padding::PKCS1).expect("the client's key encrypts");
+        io.send(&[&(length as u16).to_be_bytes()[..], &sealed[..length]].concat())?;
+
+        // AES-EAX from here: the client's key to read with, the server's to send with.
+        let (from_client, mut to_client) = session_keys(&server_random, &client_random);
+        if self.fault == Some(Fault::Ra2WrongKey) {
+            to_client[0] ^= 1;
+        }
+        io.stream.start_aes(to_client, from_client).map_err(|_| Stop::End)?;
+        let mut proof = openssl::sha::sha1(&[&mine[..], &theirs].concat());
+        if self.fault == Some(Fault::Ra2BadProof) {
+            proof[19] ^= 1;
+        }
+        io.send(&proof)?;
+        if matches!(self.fault, Some(Fault::Ra2WrongKey | Fault::Ra2BadProof)) {
+            return io.drain();
+        }
+        let their_proof: [u8; 20] = io.array(true, "its proof of its key")?;
+        if their_proof != openssl::sha::sha1(&[&theirs[..], &mine].concat()) {
+            return violation("sent a proof of its key that isn't one");
+        }
+
+        // What the sign-in needs, and it.
+        if self.fault == Some(Fault::Ra2BadKind) {
+            io.send(&[3])?;
+            return io.drain();
+        }
+        io.send(&[if self.ra2_named { 1 } else { 2 }])?;
+        // A client whose user gives up hangs up.
+        let [length] = io.array(true, "its name and password")?;
+        let mut name = vec![0; usize::from(length)];
+        io.need(&mut name, length == 0, "its name and password")?;
+        let [length] = io.array(false, "its name and password")?;
+        let mut password = vec![0; usize::from(length)];
+        io.need(&mut password, length == 0, "its name and password")?;
+        if !self.ra2_named && !name.is_empty() {
+            return violation("sent a name where the server asked for a password alone");
+        }
+        let right = if self.ra2_named {
+            self.user.as_ref().is_some_and(|u| u.0 == name && u.1 == password)
+        } else {
+            self.password.as_ref().is_some_and(|p| *p == password)
+        };
+        // Type 6 encrypts the sign-in alone.
+        if chosen == 6 && io.stream.end_aes().is_err() {
+            return violation("put more in its last encrypted message than the sign-in");
+        }
+        Ok(right)
+    }
+
+    /// Diffie-Hellman authentication, type 30 (the community specification), with the
+    /// 1024-bit prime of RFC 2409. Whether the sign-in was right.
+    fn diffie_hellman<S: Read + Write>(&self, io: &mut Io<S>) -> Served<bool> {
+        use crate::security::dh::{aes_blocks, key};
+        use openssl::bn::{BigNum, BigNumContext, MsbOption};
+        const SIZE: usize = 128;
+        if self.fault == Some(Fault::DhSmallPrime) {
+            io.send(&[&[0, 2, 0, 32][..], &[0xff; 32], &[2; 32]].concat())?;
+            return io.drain();
+        }
+        let big = |n: u32| BigNum::from_u32(n).expect("a number");
+        let p = BigNum::get_rfc2409_prime_1024().expect("the prime");
+        let mut ctx = BigNumContext::new().expect("a context");
+        let mut secret = big(0);
+        secret.rand(1024, MsbOption::MAYBE_ZERO, false).expect("a random number");
+        let (mut ours, mut shared, mut top) = (big(0), big(0), big(0));
+        ours.mod_exp(&big(2), &secret, &p, &mut ctx).expect("our half");
+        if self.fault == Some(Fault::DhTrap) {
+            ours = big(1);
+        }
+        let padded = |n: &BigNum| n.to_vec_padded(SIZE as i32).expect("128 bytes");
+        io.send(&[&[0, 2, 0, SIZE as u8][..], &padded(&p), &padded(&ours)].concat())?;
+        if self.fault == Some(Fault::DhTrap) {
+            return io.drain();
+        }
+        // The name and the password under AES, then the client's half. A client whose
+        // user gives up hangs up.
+        let message: [u8; 2 * SIZE] = io.array(true, "its name and password")?;
+        let theirs = BigNum::from_slice(&message[SIZE..]).expect("a number");
+        top.checked_sub(&p, &big(1)).expect("p - 1");
+        if theirs <= big(1) || theirs >= top {
+            return violation("sent a Diffie-Hellman number that gives the secret away");
+        }
+        shared.mod_exp(&theirs, &secret, &p, &mut ctx).expect("the secret");
+        let fields = aes_blocks(&key(&shared, SIZE), &message[..SIZE], openssl::symm::Mode::Decrypt);
+        let text = |field: &[u8]| field.iter().position(|&b| b == 0).map(|end| field[..end].to_vec());
+        let (Some(name), Some(password)) = (text(&fields[..64]), text(&fields[64..])) else {
+            return violation("sent a name or a password with no end in its 64 bytes");
+        };
+        Ok(self.user.as_ref().is_some_and(|u| u.0 == name && u.1 == password))
     }
 
     /// One message of the client's (RFC 6143, 7.5), checked and answered.

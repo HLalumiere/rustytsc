@@ -462,9 +462,7 @@ into main when V2 is complete, on the user's go, as V1 was):
     the highest of 3.3, 3.7 and 3.8 not above the server's (3.4 to 3.6 are 3.3, as the
     RFC says; above 3.8 is 3.8); 3.3's server decides the security type, later ones list
     theirs; SecurityResult after None comes in 3.8 only; a refusal carries the server's
-    reason. Security type None is taken only when `Options::allow_none` is set; the
-    other types are named in the error ("which this version of rustytsc can't do yet")
-    until step 2.
+    reason. Security type None is taken only when `Options::allow_none` is set.
   - **The client's messages** (`client.rs`; 7.5): SetPixelFormat (ours is 32 bits,
     little-endian, blue lowest: `PixelFormat::BGRX`, the bytes `GfxOp::Upload` takes),
     SetEncodings, FramebufferUpdateRequest, KeyEvent, PointerEvent (kept inside the
@@ -492,16 +490,57 @@ into main when V2 is complete, on the user's go, as V1 was):
     request or a pointer outside the desktop, a message type it doesn't know. `Canvas`
     draws the client's `GfxOp`s in memory, and the test compares it with the server's
     framebuffer to the byte.
-  - **Its misbehaving mode:** 18 faults (not RFB, RFB 3.2, half a version, a reason cut
+  - **Its misbehaving mode:** 18 faults at that step (not RFB, RFB 3.2, half a version, a reason cut
     short, a reason or a name of gigabytes, a SecurityResult of 7, 24 bits per pixel, a
     desktop of 65535×65535 or of no width, a rectangle or a copy outside, an encoding not
     asked for, an unknown message, pixels, an update, a colour map or a clipboard text
     cut short), each refused with its own sentence and without waiting.
-  - **Checked by:** 28 tests in the crate: each message's bytes against the RFC's
+  - **Checked by:** 28 tests in the crate at that step: each message's bytes against the RFC's
     layout; a whole session against the strict server (every message we sent, in order,
     and the picture); the six version answers, shared and not; the refusals in each
     version; None refused unless allowed; the 18 faults; an update in parts; strips; and
     the strict server itself, with 16 rules broken by hand, each caught.
+- **Step 2 is built:** the five security types, taken in the order of the list above,
+  each against the strict server. The crate now uses `openssl` (as `directory` does) and
+  `zeroize`.
+  - **What the user is asked** goes through `trait Ask`, which the crate's caller
+    implements (V3: the session's prompts, keyring and pins): a password, or a name and
+    a password; a certificate that didn't verify; an RSA key. A question refused ends
+    the connection (`Error::Cancelled`, `Untrusted`, `KeyUntrusted`) with nothing of the
+    user's sent. A sign-in the server turns down is `Error::SignIn` with its reason; RFB
+    has no second try on the same connection.
+  - **VNC authentication** (`security/vnc.rs`; RFC 6143, 7.2.2): DES through OpenSSL's
+    triple DES with one key three times, since DES alone is in OpenSSL 3's legacy
+    provider. Checked against FIPS 81's example.
+  - **VeNCrypt** (`security/vencrypt.rs`): version 0.2; X509Plain, X509Vnc and X509None
+    first, then the plain types it may list within (VNC authentication, None). The rest
+    of the session runs inside TLS (`stream.rs`). The certificate is checked against the
+    system's authorities, `Options::roots` and the host's name; one that doesn't verify
+    goes to `Ask::certificate`, with OpenSSL's reason, before any password is asked for.
+    **Not taken:** the TLS types without a certificate (TLSNone, TLSVnc, TLSPlain: nothing
+    says who the server is) and Plain without TLS (the password as it is); the error
+    names each. TigerVNC's default list has TLSVnc before VncAuth, so such a server gets
+    VNC authentication from us, within VeNCrypt.
+  - **RSA-AES** (`security/ra2.rs`, types 5 and 6): the server's key (1024 to 8192 bits)
+    goes to `Ask::server_key` with its SHA-1 and SHA-256 fingerprints before ours (2048
+    bits, made per connection) is sent; remembering an accepted key is the caller's.
+    AES-EAX isn't in OpenSSL: `security/eax.rs` builds it from OpenSSL's AES (CTR and
+    CMAC), checked against RFC 4493's and the EAX paper's vectors. Type 5 stays
+    encrypted, type 6 encrypts the sign-in alone. The 256 variants (129, 130) and the
+    two-step ones (13, 133) are not done: the specification leaves their details open.
+  - **Diffie-Hellman authentication** (`security/dh.rs`, type 30: what the plan calls
+    Apple Remote Desktop's; the community specification describes it under that name): a
+    prime of 1024 to 8192 bits, numbers that would give the secret away refused, a name
+    and a password of up to 63 bytes each.
+  - **`Connection::encrypted()`** says whether the session's bytes are (TLS, or type 5):
+    V3's warning reads it.
+  - **The test server** does all five (a certificate and an authority made for the test,
+    an RSA key, RFC 2409's prime) and has 12 more faults: 30 in all.
+  - **Checked by:** 42 tests in the crate. **Not checked:** any real server. The DES,
+    CMAC and EAX parts have published vectors; the order of RA2's hashes and keys, the
+    padding of the Diffie-Hellman secret and VeNCrypt's bytes are read from the
+    specification (and TigerVNC's behaviour as remembered), and our server was written
+    from the same reading. A TigerVNC server and a Mac settle it (step 6, and V3).
 - **Decided on the way:**
   - The crate blocks on `Read` and gives events one at a time; its thread, and sending
     from other threads, come with step 5 (the stream must then be split or cloned: a

@@ -1,6 +1,7 @@
 //! The connection's bytes, as they are or inside TLS: a security type may wrap the
 //! stream in the middle of the handshake.
-use crate::error::{Error, Result};
+use crate::error::{protocol, Error, Result};
+use crate::security::eax::{AesStream, Key};
 use openssl::ssl::{HandshakeError, SslConnector, SslMethod, SslStream, SslVerifyMode};
 use openssl::x509::{X509VerifyResult, X509};
 use std::io::{self, Read, Write};
@@ -10,6 +11,8 @@ pub enum Stream<S> {
     Plain(S),
     /// Inside TLS (VeNCrypt's X509 types).
     Tls(Box<SslStream<S>>),
+    /// As AES-EAX messages (the RSA-AES types).
+    Aes(Box<AesStream<S>>),
     /// Between the two, while TLS is being set up; and after it failed.
     Gone,
 }
@@ -41,6 +44,7 @@ impl<S: Read + Write> Read for Stream<S> {
         match self {
             Stream::Plain(s) => s.read(buf),
             Stream::Tls(s) => s.read(buf),
+            Stream::Aes(s) => s.read(buf),
             Stream::Gone => Err(gone()),
         }
     }
@@ -51,6 +55,7 @@ impl<S: Read + Write> Write for Stream<S> {
         match self {
             Stream::Plain(s) => s.write(buf),
             Stream::Tls(s) => s.write(buf),
+            Stream::Aes(s) => s.write(buf),
             Stream::Gone => Err(gone()),
         }
     }
@@ -58,6 +63,7 @@ impl<S: Read + Write> Write for Stream<S> {
         match self {
             Stream::Plain(s) => s.flush(),
             Stream::Tls(s) => s.flush(),
+            Stream::Aes(s) => s.flush(),
             Stream::Gone => Err(gone()),
         }
     }
@@ -90,7 +96,28 @@ fn one_line(name: &openssl::x509::X509NameRef) -> String {
 impl<S: Read + Write> Stream<S> {
     /// Whether the session's bytes are encrypted.
     pub fn encrypted(&self) -> bool {
-        matches!(self, Stream::Tls(_))
+        matches!(self, Stream::Tls(_) | Stream::Aes(_))
+    }
+
+    /// From here, AES-EAX messages, with a key for each direction.
+    pub(crate) fn start_aes(&mut self, sending: Key, receiving: Key) -> Result<()> {
+        let Stream::Plain(plain) = std::mem::replace(self, Stream::Gone) else {
+            return protocol("encryption started twice");
+        };
+        *self = Stream::Aes(Box::new(AesStream::new(plain, sending, receiving)));
+        Ok(())
+    }
+
+    /// From here, the stream as it is again (the type that encrypts the sign-in alone).
+    pub(crate) fn end_aes(&mut self) -> Result<()> {
+        let Stream::Aes(aes) = std::mem::replace(self, Stream::Gone) else {
+            return protocol("encryption ended that never started");
+        };
+        match aes.into_inner() {
+            Some(plain) => *self = Stream::Plain(plain),
+            None => return protocol("more in its last encrypted message than the sign-in"),
+        }
+        Ok(())
     }
 
     /// Start TLS as its client, for the server `host`. The server's certificate is

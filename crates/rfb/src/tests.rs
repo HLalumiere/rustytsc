@@ -1,8 +1,8 @@
 //! The client against the strict server ([`crate::testserver`]): whole sessions, every
 //! version's handshake, the refusals, and each fault of the misbehaving mode.
 use crate::security::vencrypt::{X509_NONE, X509_PLAIN, X509_VNC};
-use crate::testserver::{Canvas, Draw, Fault, Identity, Message, Refuse, Report, Server, Step};
-use crate::{Ask, Certificate, Connection, Error, Event, Options, PixelFormat, Version, ENCODINGS};
+use crate::testserver::{Canvas, Draw, Fault, Identity, Message, Refuse, Report, RsaKey, Server, Step};
+use crate::{Ask, Certificate, Connection, ServerKey, Error, Event, Options, PixelFormat, Version, ENCODINGS};
 use remote::Credentials;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
@@ -19,6 +19,15 @@ impl Ask for Nobody {
     fn certificate(&mut self, certificate: &Certificate) -> bool {
         panic!("asked about {certificate:?}")
     }
+    fn server_key(&mut self, key: &ServerKey) -> bool {
+        panic!("asked about {key:?}")
+    }
+}
+
+/// An RSA key for the test server: one for all the tests, since making it takes a while.
+fn rsa() -> RsaKey {
+    static KEY: std::sync::OnceLock<RsaKey> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| RsaKey::new(1024)).clone()
 }
 
 /// The user's answers, and what was asked.
@@ -26,10 +35,11 @@ impl Ask for Nobody {
 struct User {
     name: Option<&'static str>,
     password: Option<&'static str>,
-    /// Certificates that don't verify are accepted.
+    /// Certificates that don't verify, and keys, are accepted.
     trusting: bool,
     asked: Vec<(u8, bool)>,
     shown: Vec<Certificate>,
+    keys: Vec<ServerKey>,
 }
 
 impl Ask for User {
@@ -39,6 +49,10 @@ impl Ask for User {
     }
     fn certificate(&mut self, certificate: &Certificate) -> bool {
         self.shown.push(certificate.clone());
+        self.trusting
+    }
+    fn server_key(&mut self, key: &ServerKey) -> bool {
+        self.keys.push(key.clone());
         self.trusting
     }
 }
@@ -199,8 +213,8 @@ fn no_sign_in_is_used_only_when_the_settings_allow_it() {
         (b"RFB 003.007\n", vec![1], closed.clone()),
         (b"RFB 003.003\n", vec![1], closed),
         // Types we don't do yet, and one nobody documents.
-        (b"RFB 003.008\n", vec![30, 5, 6], OPEN),
-        (b"RFB 003.003\n", vec![30], OPEN),
+        (b"RFB 003.008\n", vec![16, 20, 129], OPEN),
+        (b"RFB 003.003\n", vec![16], OPEN),
         (b"RFB 003.008\n", vec![129], OPEN),
     ] {
         let server = Server { version: *version, security: security.clone(), ..Server::default() };
@@ -386,6 +400,98 @@ fn vencrypt_without_a_certificate_falls_back_to_the_plain_types_or_says_why_not(
 }
 
 #[test]
+fn the_rsa_aes_types_sign_in_under_a_key_the_user_accepted() {
+    let key = rsa();
+    let colons = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":");
+    let opts = Options { host: "rfb.test".into(), ..Options::default() };
+    let server = |security: u8, named: bool| Server {
+        security: vec![security, 30, 2],
+        rsa: Some(key.clone()),
+        ra2_named: named,
+        password: Some(b"a password of some length".to_vec()),
+        user: Some((b"ada".to_vec(), b"a longer password".to_vec())),
+        ..Server::default()
+    };
+    // Type 5 encrypts the session, type 6 the sign-in alone; each with a name or without.
+    for (security, named) in [(5, true), (5, false), (6, true), (6, false)] {
+        let password = if named { "a longer password" } else { "a password of some length" };
+        let mut user = User { name: Some("ada"), password: Some(password), trusting: true, ..User::default() };
+        let (result, report) = one_frame(server(security, named), &opts, &mut user);
+        assert_eq!(result.unwrap(), (security, None, security == 5), "{security} {named}");
+        assert_eq!(report.strict().signed_in, Some(true));
+        assert_eq!(user.asked, [(security, named)]);
+        // The key shown is the server's, by both fingerprints.
+        let [shown] = &user.keys[..] else { panic!("asked about the key {} times", user.keys.len()) };
+        assert_eq!((shown.host.as_str(), shown.bits), ("rfb.test", 1024));
+        assert_eq!(shown.sha256, colons(&openssl::sha::sha256(&key.message())));
+        assert_eq!(shown.sha1, colons(&openssl::sha::sha1(&key.message())));
+
+        // A wrong password: the server's "no", which type 5 sends encrypted.
+        let mut user = User { name: Some("ada"), password: Some("not it"), trusting: true, ..User::default() };
+        let (result, report) = one_frame(server(security, named), &opts, &mut user);
+        assert_eq!(report.strict().signed_in, Some(false));
+        assert_eq!(result.unwrap_err().to_string(), "the server didn't accept the sign-in: Authentication failed");
+    }
+
+    // A key the user doesn't accept: our key isn't sent, and no password is asked for.
+    let mut user = User { password: Some("a password of some length"), ..User::default() };
+    let (result, report) = one_frame(server(5, false), &opts, &mut user);
+    assert!(matches!(result, Err(Error::KeyUntrusted)), "{result:?}");
+    assert_eq!((user.keys.len(), user.asked.len(), report.strict().signed_in), (1, 0, None));
+
+    // A password the message has no room for isn't cut short: it isn't sent.
+    let long: &'static str = Box::leak("x".repeat(256).into_boxed_str());
+    let mut user = User { password: Some(long), trusting: true, ..User::default() };
+    let (result, report) = one_frame(server(5, false), &opts, &mut user);
+    assert_eq!(result.unwrap_err().to_string(), "the name or the password is too long: this server's sign-in carries 255 bytes of each");
+    assert_eq!(report.strict().signed_in, None);
+
+    // Nobody answers: cancelled.
+    let mut user = User { trusting: true, ..User::default() };
+    let (result, report) = one_frame(server(6, true), &opts, &mut user);
+    assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+    report.strict();
+}
+
+#[test]
+fn diffie_hellman_authentication_signs_in_with_a_name_and_a_password() {
+    let server = || Server {
+        security: vec![2, 30],
+        diffie_hellman: true,
+        password: Some(b"sesame12".to_vec()),
+        user: Some((b"ada".to_vec(), b"a longer password".to_vec())),
+        ..Server::default()
+    };
+    // Taken before VNC authentication; the session after it isn't encrypted.
+    let mut user = User { name: Some("ada"), password: Some("a longer password"), ..User::default() };
+    let (result, report) = one_frame(server(), &Options::default(), &mut user);
+    assert_eq!(result.unwrap(), (30, None, false));
+    assert_eq!(report.strict().signed_in, Some(true));
+    assert_eq!(user.asked, [(30, true)]);
+
+    let mut user = User { name: Some("ada"), password: Some("a longer passwor"), ..User::default() };
+    let (result, report) = one_frame(server(), &Options::default(), &mut user);
+    assert_eq!(report.strict().signed_in, Some(false));
+    assert!(matches!(result, Err(Error::SignIn(_))), "{result:?}");
+
+    // 63 bytes fit a field, 64 don't.
+    let fits: &'static str = Box::leak("n".repeat(63).into_boxed_str());
+    let mut user = User { name: Some(fits), password: Some("a longer password"), ..User::default() };
+    let (result, report) = one_frame(server(), &Options::default(), &mut user);
+    assert_eq!(report.strict().signed_in, Some(false));
+    assert!(matches!(result, Err(Error::SignIn(_))), "{result:?}");
+    let long: &'static str = Box::leak("n".repeat(64).into_boxed_str());
+    let mut user = User { name: Some(long), password: Some("a longer password"), ..User::default() };
+    let (result, report) = one_frame(server(), &Options::default(), &mut user);
+    assert_eq!(result.unwrap_err().to_string(), "the name or the password is too long: this server's sign-in carries 63 bytes of each");
+    assert_eq!(report.strict().signed_in, None);
+
+    let (result, report) = one_frame(server(), &Options::default(), &mut User::default());
+    assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+    report.strict();
+}
+
+#[test]
 fn what_isnt_tls_where_tls_starts_is_refused() {
     let server = Server {
         security: vec![19],
@@ -401,7 +507,7 @@ fn what_isnt_tls_where_tls_starts_is_refused() {
 /// What the client makes of a misbehaving server: the error of a whole session.
 fn session(server: Server) -> Error {
     let (result, _) = against(server, |stream| {
-        let mut c = Connection::open(stream, &OPEN, &mut User { password: Some("secret"), ..User::default() })?;
+        let mut c = Connection::open(stream, &OPEN, &mut User { name: Some("ada"), password: Some("secret"), trusting: true, ..User::default() })?;
         c.request_update(false)?;
         loop {
             if let Event::Closed = c.read()? {
@@ -429,6 +535,15 @@ fn a_misbehaving_server_is_refused_cleanly() {
         (VeNCryptRefused, "the server didn't follow the RFB protocol: it offered VeNCrypt 0.2 or later and then refused 0.2"),
         (VeNCryptNoTypes, "the server didn't follow the RFB protocol: a VeNCrypt list with no types in it"),
         (TlsRefused, "the encrypted connection couldn't be set up (the server couldn't start it)"),
+        (Ra2SmallKey, "the server didn't follow the RFB protocol: an RSA key of 512 bits (1024 to 8192 are taken)"),
+        (Ra2WrongKey, "the server didn't follow the RFB protocol: an encrypted message that doesn't pass its check"),
+        (Ra2BadProof, "the server didn't follow the RFB protocol: a proof of its key that isn't one"),
+        (
+            Ra2BadKind,
+            "the server didn't follow the RFB protocol: a sign-in of kind 3, where 1 is a name and a password and 2 a password",
+        ),
+        (DhSmallPrime, "the server didn't follow the RFB protocol: a Diffie-Hellman prime of 256 bits (1024 to 8192 are taken)"),
+        (DhTrap, "the server didn't follow the RFB protocol: Diffie-Hellman numbers that give the secret away"),
         (HugeName, "the server didn't follow the RFB protocol: 2147483647 bytes for the desktop's name"),
         (BadPixelFormat, "the server didn't follow the RFB protocol: its pixel format has 24 bits per pixel (8, 16 or 32 are allowed)"),
         (HugeDesktop, "the server's desktop is 65535×65535 pixels, more than rustytsc draws (16384 a side, 67108864 in all)"),
@@ -450,6 +565,12 @@ fn a_misbehaving_server_is_refused_cleanly() {
         let mut server = Server { fault: Some(fault), ..Server::default() };
         if fault == TruncatedChallenge {
             (server.security, server.password) = (vec![2], Some(b"secret".to_vec()));
+        }
+        if matches!(fault, Ra2SmallKey | Ra2WrongKey | Ra2BadProof | Ra2BadKind) {
+            (server.security, server.rsa) = (vec![5], Some(rsa()));
+        }
+        if matches!(fault, DhSmallPrime | DhTrap) {
+            (server.security, server.diffie_hellman) = (vec![30], true);
         }
         if matches!(fault, VeNCryptOld | VeNCryptRefused | VeNCryptNoTypes | TlsRefused) {
             (server.security, server.vencrypt, server.identity) = (vec![19], vec![X509_NONE], Some(Identity::self_signed("rfb.test")));
