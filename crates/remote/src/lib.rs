@@ -16,6 +16,7 @@
 //! * [`ClipFormat`], [`ClipboardEvent`]: clipboard traffic from the remote side.
 //! * [`Credentials`], [`CertificateInfo`], [`CertificateDecision`]: what prompts answer.
 //! * [`EndReason`]: why a session ended.
+//! * [`Timing`]: time spent in a stage, for the session's debug statistics.
 
 mod backend;
 mod clipboard;
@@ -24,6 +25,7 @@ mod gfx;
 mod input;
 mod pointer;
 mod prompt;
+mod timing;
 
 pub use backend::Backend;
 pub use clipboard::{ClipFormat, ClipboardEvent};
@@ -32,6 +34,7 @@ pub use gfx::{GfxFrame, GfxOp, MAX_BATCH_BYTES};
 pub use input::{InputEvent, MouseButton};
 pub use pointer::{PointerImage, PointerSource, PointerUpdate};
 pub use prompt::{CertificateDecision, CertificateInfo, Credentials};
+pub use timing::Timing;
 
 /// A rectangle in pixels: of the remote desktop (damage) or of one of its surfaces
 /// (graphics operations).

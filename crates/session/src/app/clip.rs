@@ -50,7 +50,7 @@ use wayland_client::protocol::{wl_data_device::WlDataDevice, wl_data_device_mana
 use wayland_client::{Connection, QueueHandle};
 
 use super::App;
-use crate::bridge::{ClipEvent, Event};
+use crate::events::{ClipEvent, Event};
 use crate::clipformat::{self, Kind, Remote, MAX_DATA};
 use crate::cliptext::owner_mime;
 use crate::pipe;

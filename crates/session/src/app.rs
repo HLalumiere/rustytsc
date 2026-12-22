@@ -51,7 +51,7 @@ use wayland_protocols::wp::fractional_scale::v1::client::{
 };
 use wayland_protocols::wp::viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter};
 
-use crate::bridge::{Event, Shared};
+use crate::events::{Event, Shared};
 use smithay_client_toolkit::reexports::calloop::channel::Sender;
 use smithay_client_toolkit::data_device_manager::DataDeviceManagerState;
 use crate::cursor::{CursorImage, CursorShape};

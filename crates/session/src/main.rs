@@ -35,6 +35,7 @@ mod consent;
 mod cliptext;
 mod cursor;
 mod desktop;
+mod events;
 mod flags;
 mod keymap;
 mod keyring;
@@ -66,7 +67,8 @@ use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use wayland_client::{globals::registry_queue_init, Connection};
 
 use crate::app::App;
-use crate::bridge::{Bridge, Shared};
+use crate::bridge::Bridge;
+use crate::events::Shared;
 
 /// Make C's stdout line-buffered. FreeRDP writes its INFO and DEBUG lines there; into a
 /// pipe or file (the live test runner's log, `| tee`) the C library would otherwise hold

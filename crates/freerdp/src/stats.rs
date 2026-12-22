@@ -13,6 +13,8 @@ use std::sync::Mutex;
 
 use crate::sys;
 
+pub use remote::Timing;
+
 /// "No codec seen yet" in [`Counters::last_codec`].
 const NO_CODEC: u32 = u32::MAX;
 
@@ -225,33 +227,5 @@ mod tests {
         let s = Counters::new().snapshot();
         assert_eq!(s, Stats::default());
         assert_eq!(s.codec, None);
-    }
-}
-
-/// Time spent in one stage (of drawing, of sending input): sums since the last `take`.
-#[derive(Default)]
-pub struct Timing {
-    n: std::sync::atomic::AtomicU64,
-    ns: std::sync::atomic::AtomicU64,
-    max_ns: std::sync::atomic::AtomicU64,
-}
-
-impl Timing {
-    pub fn add(&self, d: std::time::Duration) {
-        let ns = u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
-        self.n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.ns.fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
-        self.max_ns.fetch_max(ns, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// "average/most ms ×count" since the last call, and start again.
-    pub fn take(&self) -> String {
-        let n = self.n.swap(0, std::sync::atomic::Ordering::Relaxed);
-        let ns = self.ns.swap(0, std::sync::atomic::Ordering::Relaxed);
-        let max = self.max_ns.swap(0, std::sync::atomic::Ordering::Relaxed);
-        if n == 0 {
-            return "-".into();
-        }
-        format!("{:.2}/{:.2} ms ×{n}", ns as f64 / n as f64 / 1e6, max as f64 / 1e6)
     }
 }

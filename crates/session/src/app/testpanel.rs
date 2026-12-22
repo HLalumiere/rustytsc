@@ -17,7 +17,7 @@ use smithay_client_toolkit::shm::slot::Buffer;
 use wayland_client::protocol::{wl_shm, wl_subsurface::WlSubsurface, wl_surface::WlSurface};
 
 use super::{App, BTN_LEFT};
-use crate::bridge::Event;
+use crate::events::Event;
 use crate::ui::{self, PanelButton, PanelLook};
 
 /// Gap between the panel and the window's edges, logical pixels.

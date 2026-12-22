@@ -1,127 +1,25 @@
-//! The FreeRDP [`Handler`]: runs on FreeRDP's threads, answers prompts on the terminal,
-//! copies paints into the shared [`Desktop`] and wakes the Wayland thread.
+//! RDP's glue: the FreeRDP [`Handler`]. It runs on FreeRDP's threads, answers prompts on
+//! the terminal, copies paints into the shared [`Desktop`](crate::desktop::Desktop) and
+//! tells the Wayland thread what happened in the session's own terms
+//! ([`crate::events`]).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, PoisonError};
 
 use freerdp::{AuthReason, AuthRequest, DisconnectReason, Frame, GatewayMessage, Handler, LogonError};
-use remote::{CertificateDecision, CertificateInfo, ClipFormat, ClipboardEvent, Credentials, EndReason, PointerUpdate};
+use remote::{CertificateDecision, CertificateInfo, ClipboardEvent, Credentials, EndReason, PointerUpdate};
 use smithay_client_toolkit::reexports::calloop::channel::Sender;
 
 use crate::clipformat::MAX_DATA;
 use crate::cursor::{CursorImage, CursorShape};
-use crate::desktop::Desktop;
+use crate::events::{ClipEvent, Event, Shared, MAX_QUEUED_BYTES, MAX_QUEUED_FRAMES};
 use crate::keyring::{self, Found, Kind, Target};
 use crate::prompt;
-
-/// What the session tells the Wayland thread.
-pub enum Event {
-    /// Signed in as this user (as typed at logon, untrusted until cleaned).
-    SignedIn(String),
-    /// Connected with this desktop size.
-    Connected(u32, u32),
-    /// New pixels in the shared desktop.
-    Paint,
-    /// One frame of graphics-pipeline ops for the GPU.
-    Gfx(remote::GfxFrame),
-    /// The server changed the pointer shape.
-    Cursor(CursorShape),
-    Clip(ClipEvent),
-    /// The connection broke; auto-reconnect tries again (attempt, of at most).
-    Reconnecting(u32, u32),
-    /// Auto-reconnect brought the session back.
-    Reconnected,
-    /// RemoteApp: a window or channel event.
-    Rail(freerdp::RailEvent),
-    /// The session is over; the process should exit.
-    Ended(EndReason),
-    /// A message from the live test runner, for the test panel.
-    Test(panelproto::ToSession),
-}
-
-/// Clipboard messages for the Wayland thread (owned copies of the channel's data).
-pub enum ClipEvent {
-    /// The clipboard channel is up.
-    Ready,
-    /// The remote clipboard now offers these formats.
-    Formats(Vec<ClipFormat>),
-    /// Remote data we asked for (`None`: the server failed the request), and the server's
-    /// format list it belongs to (see `remote::ClipboardEvent::RemoteData`).
-    Data { format: u32, data: Option<Vec<u8>>, list: u64 },
-    /// The server pastes our clipboard in this format.
-    Request(u32),
-    /// A helper thread finished reading the local selection for a `Request` that came
-    /// on the channel's start number `channel`.
-    LocalData { channel: u64, data: Option<Vec<u8>> },
-    /// A helper thread converted remote data of this kind, fetched by request number
-    /// `request` (`None`: it didn't convert).
-    Converted { kind: crate::clipformat::Kind, request: u64, data: Option<Vec<u8>> },
-}
-
-/// State shared by the handler and the Wayland thread.
-pub struct Shared {
-    pub desktop: Mutex<Desktop>,
-    /// A `Paint` is queued and not yet handled, so further paints needn't send another.
-    pub paint_queued: AtomicBool,
-    /// Server frames received so far (for the statistics overlay).
-    pub frames: AtomicU64,
-    /// Graphics-pipeline frames sent to the Wayland thread and not yet run.
-    pub gfx_queued: std::sync::atomic::AtomicUsize,
-    /// Pixel bytes in those frames.
-    pub gfx_bytes: std::sync::atomic::AtomicUsize,
-    /// The Wayland thread no longer runs frames (it is shutting down): queuing one must
-    /// not wait for room, or the channel thread (and so the session's teardown) would
-    /// wait forever.
-    pub closing: AtomicBool,
-    /// Remote audio playback, for the statistics overlay.
-    pub audio: Arc<audio::Stats>,
-    /// How long drawing's stages take, for `--debug=stats`.
-    pub times: DrawTimes,
-    /// Ask for the graphics pipeline as GPU ops (the client draws with the GPU; off
-    /// once it falls back to shm).
-    pub gpu_pipeline: AtomicBool,
-}
-
-/// Drawing's stages without the graphics pipeline (classic bitmaps), timed.
-#[derive(Default)]
-pub struct DrawTimes {
-    /// FreeRDP decoding a paint batch (session thread).
-    pub decode: freerdp::Timing,
-    /// The session thread waiting for the desktop lock to copy a batch in.
-    pub lock_wait: freerdp::Timing,
-    /// Copying a batch's damage into the desktop.
-    pub copy: freerdp::Timing,
-    /// From the first paint not yet drawn to the Wayland thread drawing it.
-    pub to_draw: freerdp::Timing,
-    /// Uploading damage to the GPU (desktop lock held).
-    pub upload: freerdp::Timing,
-    /// The main window's draw and swap.
-    pub swap: freerdp::Timing,
-    /// When the first paint not yet drawn came.
-    pub paint_since: std::sync::Mutex<Option<std::time::Instant>>,
-}
-
-impl Shared {
-    /// Lock the desktop. A panic while it was held (caught at the FFI boundary) leaves
-    /// at worst a partly copied frame, so a poisoned lock is used anyway rather than
-    /// turning that panic into a crash of the Wayland thread.
-    pub fn desktop(&self) -> MutexGuard<'_, Desktop> {
-        self.desktop.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
 
 /// Most server cursor shapes kept. FreeRDP's pointer cache already bounds them; this
 /// only guards against a server that never frees.
 const MAX_CURSORS: usize = 512;
-
-/// Graphics frames that may wait for the Wayland thread before the channel thread waits
-/// too (each holds the pixels of its updates).
-pub const MAX_QUEUED_FRAMES: usize = 32;
-
-/// Pixel bytes that may wait in queued frames before the channel thread waits too (a
-/// frame may be big: see [`remote::MAX_BATCH_BYTES`]).
-pub const MAX_QUEUED_BYTES: usize = 256 << 20;
 
 /// The handler behind the session: state for prompts, cursors and the shared desktop.
 pub struct Bridge {
