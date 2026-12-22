@@ -46,6 +46,11 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.0.3" date="2026-12-21" type="stable">
+      <description>
+        <p>How releases are published: a release is the packages that were tested. The app itself is unchanged.</p>
+      </description>
+    </release>
     <release version="1.0.2" date="2026-12-21" type="stable">
       <description>
         <p>Fixes a crash after a tooltip closed under the pointer. Closing the connection manager brings back only the dialog it was opened from. Locking the directory also closes connection editors in the notification area.</p>
