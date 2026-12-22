@@ -48,7 +48,7 @@
   <releases>
     <release version="1.0.2" date="2026-12-21" type="stable">
       <description>
-        <p>Fixes a crash after a tooltip closed under the pointer. Closing the connection manager brings back only the dialog it was opened from, and dialogs hidden behind it no longer keep the app running. Locking the directory also closes connection editors in the notification area.</p>
+        <p>Fixes a crash after a tooltip closed under the pointer. Closing the connection manager brings back only the dialog it was opened from. Locking the directory also closes connection editors in the notification area.</p>
       </description>
     </release>
     <release version="1.0.1" date="2026-12-21" type="stable">

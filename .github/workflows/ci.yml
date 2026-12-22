@@ -334,15 +334,24 @@ jobs:
     container: fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c
     timeout-minutes: 60
     steps:
+      # Up to three tries of 8 minutes (it takes about two): a mirror that stalled held
+      # the job for over half an hour (2026-12-21).
       - name: Build dependencies
+        timeout-minutes: 26
         run: |
-          dnf install -y -q git gcc gcc-c++ clang clang-devel cmake ninja-build pkgconf-pkg-config \
+          for try in 1 2 3; do
+          timeout -k 10 480 dnf install -y -q git gcc gcc-c++ clang clang-devel cmake ninja-build pkgconf-pkg-config \
             binutils findutils which rpm-build \
             openssl-devel krb5-devel pcsc-lite-devel libusb1-devel cups-devel fuse3-devel \
             wayland-devel wayland-protocols-devel libxkbcommon-devel mesa-libEGL-devel mesa-libGLES-devel libdrm-devel \
             libva-devel ffmpeg-free-devel libv4l-devel libfido2-devel libcbor-devel uriparser-devel opus-devel \
             pipewire-devel pulseaudio-libs-devel alsa-lib-devel \
-            cairo-devel pango-devel gtk4-devel libadwaita-devel libsecret-devel cjson-devel json-c-devel zlib-ng-compat-devel
+            cairo-devel pango-devel gtk4-devel libadwaita-devel libsecret-devel cjson-devel json-c-devel zlib-ng-compat-devel \
+            && exit 0
+          echo "::warning::dnf didn't finish (try $try)"
+          dnf clean all -q || true
+          done
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: true
