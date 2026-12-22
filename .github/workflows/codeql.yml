@@ -1,0 +1,81 @@
+# CodeQL on every push, feature branches included: they are merged without a pull
+# request, so GitHub's default setup would see their code only once it is on main. It
+# replaces that setup, which must be off (Settings, Advanced Security): GitHub refuses
+# these results while it is on.
+#
+# Left out: C, whose only sources are the test server's; tests/ and Rust's test code
+# (below); vendor/FreeRDP, a submodule that isn't checked out here.
+#
+# Pinned as in ci.yml; Dependabot proposes the newer commits.
+name: CodeQL
+
+on:
+  push:
+    branches: ["**", "!gh-pages", "!dependabot/**"]
+  # Forks' and Dependabot's only (see the job): a branch of ours is scanned by its push.
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "43 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codeql-${{ github.ref }}
+  # A scan of main always finishes: branches are compared with it.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    if: >-
+      github.event_name != 'pull_request'
+      || github.event.pull_request.head.repo.full_name != github.repository
+      || startsWith(github.head_ref, 'dependabot/')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [rust, python, actions]
+    env:
+      # No #[cfg(test)] code: its made-up passwords and salts were most of the alerts.
+      CODEQL_EXTRACTOR_RUST_OPTION_CARGO_CFG_OVERRIDES: "-test"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+          config: |
+            paths-ignore:
+              - tests
+      # Waits until GitHub has processed the results, which the next job reads.
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: /language:${{ matrix.language }}
+
+  # GitHub compares alerts with main's only in a pull request; this does for a push.
+  new-alerts:
+    name: No new alerts
+    needs: analyze
+    if: github.event_name == 'push' && github.ref != 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      security-events: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/codeql-new-alerts.sh "$GITHUB_REF"
