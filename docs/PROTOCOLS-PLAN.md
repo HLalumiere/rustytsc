@@ -301,8 +301,8 @@ when V1 is complete: the user, 2026-12-21):
 **Done when** every unit test and smoke script passes unchanged, with no new outside
 dependency, and rustytsc still builds with RDP alone.
 
-**Progress** (branch `v1-protocol-modules`): all five steps built 2026-12-21. Not
-merged: the merge waits for the user's word (2026-12-21).
+**Progress:** all five steps built 2026-12-21 on the branch `v1-protocol-modules`,
+merged 2026-12-22 as 1.0.6 (a patch: nothing changes for the user).
 
 - **Step 1:** `crates/remote`, with no protocol in it, has what a session shares with
   any protocol: `InputEvent`, `MouseButton`, `Rect`, `GfxOp`, `GfxFrame`, `Frame` (the
