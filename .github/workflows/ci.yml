@@ -1,8 +1,9 @@
 # Build, unit tests, clippy, the smoke tests and the packages when main changes (a merge);
 # `cargo audit` too, and once a week for advisories published since. A release tag builds
 # and tests nothing again: it publishes the packages of main's run on the same commit,
-# which has to have passed. Pushes to other branches and pull requests run nothing; a run on another branch
-# can still be started by hand (workflow_dispatch).
+# which has to have passed, as CodeQL has (codeql.yml). Pushes to other branches and pull
+# requests run nothing here; a run on another branch can still be started by hand
+# (workflow_dispatch).
 #
 # Every action is pinned to a commit and every container image to a digest, the tag or
 # branch they were taken from in a comment or beside the digest: a tag moved upstream
@@ -461,7 +462,8 @@ jobs:
 
   # A v* tag (or release_tag, by hand: a release whose publishing failed, say): main's run
   # on the tag's commit, passed whole, the smoke tests included, and its packages still
-  # kept (scripts/release-run.sh). Without one, nothing is released.
+  # kept; and CodeQL passed on it, with no open high or critical alert on main
+  # (scripts/release-run.sh). Otherwise nothing is released.
   tested:
     name: The run to release
     if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag
@@ -470,6 +472,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      security-events: read
     outputs:
       tag: ${{ steps.find.outputs.tag }}
       run: ${{ steps.find.outputs.run }}
