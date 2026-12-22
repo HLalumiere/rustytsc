@@ -16,10 +16,7 @@ use crate::handler::{ClipFormat, ClipboardEvent};
 use crate::session::{guard, state};
 use crate::sys;
 
-/// Standard Windows clipboard format ids used by text.
-pub const CF_TEXT: u32 = 1;
-pub const CF_OEMTEXT: u32 = 7;
-pub const CF_UNICODETEXT: u32 = 13;
+pub use remote::{CF_OEMTEXT, CF_TEXT, CF_UNICODETEXT};
 
 /// Largest format list or name we accept from the server; MS-RDPECLIP has no limit, but
 /// real lists are a few dozen entries.

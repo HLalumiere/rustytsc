@@ -31,7 +31,7 @@ mod timing;
 
 pub use backend::Backend;
 pub use capabilities::Capabilities;
-pub use clipboard::{ClipFormat, ClipboardEvent};
+pub use clipboard::{ClipFormat, ClipboardEvent, CF_OEMTEXT, CF_TEXT, CF_UNICODETEXT};
 pub use end::EndReason;
 pub use gfx::{GfxFrame, GfxOp, MAX_BATCH_BYTES};
 pub use input::{InputEvent, MouseButton};

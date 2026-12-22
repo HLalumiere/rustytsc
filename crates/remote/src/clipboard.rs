@@ -1,6 +1,11 @@
 //! Clipboard traffic from the remote side. Formats are Windows clipboard formats for
 //! every protocol: a module whose protocol names them otherwise maps them onto these.
 
+/// Standard Windows clipboard format ids used by text.
+pub const CF_TEXT: u32 = 1;
+pub const CF_OEMTEXT: u32 = 7;
+pub const CF_UNICODETEXT: u32 = 13;
+
 /// A clipboard format: a standard Windows id (`CF_UNICODETEXT` = 13, ...) or a
 /// registered one, which the sender numbers itself and identifies by name.
 #[derive(Debug, Clone, PartialEq, Eq)]

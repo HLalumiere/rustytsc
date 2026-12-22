@@ -599,7 +599,7 @@ impl App {
             }
             Event::Ended(reason) => self.ended = Some(reason),
             Event::Test(m) => self.test_message(m),
-            Event::Rail(ev) => self.rail_event(ev, qh),
+            Event::Rdp(ev) => self.rdp_event(ev, qh),
         }
     }
 

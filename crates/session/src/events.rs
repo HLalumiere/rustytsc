@@ -27,8 +27,8 @@ pub enum Event {
     Reconnecting(u32, u32),
     /// Auto-reconnect brought the session back.
     Reconnected,
-    /// RemoteApp: a window or channel event.
-    Rail(freerdp::RailEvent),
+    /// What only RDP has, in its module's own terms (RemoteApp's windows).
+    Rdp(crate::bridge::RdpEvent),
     /// The session is over; the process should exit.
     Ended(EndReason),
     /// A message from the live test runner, for the test panel.

@@ -21,6 +21,13 @@ use crate::prompt;
 /// only guards against a server that never frees.
 const MAX_CURSORS: usize = 512;
 
+/// What only RDP tells the Wayland thread ([`Event::Rdp`]): the session's shared code
+/// hands it to RDP's own (RemoteApp's windows are `app/rail.rs`).
+pub enum RdpEvent {
+    /// RemoteApp: a window or channel event.
+    Rail(freerdp::RailEvent),
+}
+
 /// The handler behind the session: state for prompts, cursors and the shared desktop.
 pub struct Bridge {
     pub shared: Arc<Shared>,
@@ -236,7 +243,7 @@ impl Handler for Bridge {
         if crate::flags::debug("rail") {
             rail_log!("{}", prompt::clean(&format!("{ev:?}"), false));
         }
-        let _ = self.tx.send(Event::Rail(ev));
+        let _ = self.tx.send(Event::Rdp(RdpEvent::Rail(ev)));
     }
 
     /// Pass the signed-in user on (the bar shows it).

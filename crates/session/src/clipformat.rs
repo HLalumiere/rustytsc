@@ -89,7 +89,7 @@ pub enum Remote {
 impl Remote {
     pub fn id(self) -> u32 {
         match self {
-            Remote::Unicode => freerdp::CF_UNICODETEXT,
+            Remote::Unicode => remote::CF_UNICODETEXT,
             Remote::Ansi(id) | Remote::Html(id) | Remote::Rtf(id) | Remote::Png(id) | Remote::Dib(id) | Remote::Files(id) => id,
         }
     }
@@ -141,7 +141,7 @@ fn until_nul(data: &[u8]) -> &[u8] {
 
 /// The best format of each kind in the server's list (`(id, name)` pairs).
 pub fn remote_formats(list: &[(u32, Option<&str>)]) -> Vec<Remote> {
-    use freerdp::{CF_OEMTEXT, CF_TEXT, CF_UNICODETEXT};
+    use remote::{CF_OEMTEXT, CF_TEXT, CF_UNICODETEXT};
     let has = |id| list.iter().any(|(i, _)| *i == id);
     let named = |n: &str| list.iter().find(|(_, name)| *name == Some(n)).map(|(i, _)| *i);
     let mut out = Vec::new();
@@ -173,7 +173,7 @@ pub type Convert = fn(&[u8]) -> Option<Vec<u8>>;
 /// What the server asks for when it pastes our format `id`: the kind to read locally
 /// and how to convert it. `None` for formats we didn't offer.
 pub fn local_request(id: u32) -> Option<(Kind, Convert)> {
-    use freerdp::{CF_OEMTEXT, CF_TEXT, CF_UNICODETEXT};
+    use remote::{CF_OEMTEXT, CF_TEXT, CF_UNICODETEXT};
     fn unicode(b: &[u8]) -> Option<Vec<u8>> {
         Some(crate::cliptext::to_unicode_text(&String::from_utf8_lossy(b)))
     }
@@ -229,7 +229,7 @@ pub fn offer_for(kinds: &[Kind]) -> Vec<(u32, Option<&'static str>)> {
     let mut out = Vec::new();
     for k in kinds {
         match k {
-            Kind::Text => out.push((freerdp::CF_UNICODETEXT, None)),
+            Kind::Text => out.push((remote::CF_UNICODETEXT, None)),
             Kind::Html => out.push((OUR_HTML, Some(HTML_FORMAT))),
             Kind::Rtf => out.push((OUR_RTF, Some(RTF_FORMAT))),
             Kind::Image => {

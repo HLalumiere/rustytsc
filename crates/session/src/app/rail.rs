@@ -870,8 +870,17 @@ impl App {
         self.set_remote_app_layout(plan.layout, selected);
     }
 
+    /// What only RDP sends. RemoteApp's events run only for a connection that has
+    /// RemoteApp, as its capabilities say.
+    pub(super) fn rdp_event(&mut self, ev: crate::bridge::RdpEvent, qh: &QueueHandle<Self>) {
+        match ev {
+            crate::bridge::RdpEvent::Rail(ev) if self.caps.remote_app => self.rail_event(ev, qh),
+            crate::bridge::RdpEvent::Rail(_) => {}
+        }
+    }
+
     /// A RemoteApp event: track the window and show, move or hide its Wayland window.
-    pub(super) fn rail_event(&mut self, ev: RailEvent, qh: &QueueHandle<Self>) {
+    fn rail_event(&mut self, ev: RailEvent, qh: &QueueHandle<Self>) {
         let Some(rail) = self.rail.as_mut() else { return };
         match &ev {
             RailEvent::Window { window, .. } => rail.heard(window.id),
