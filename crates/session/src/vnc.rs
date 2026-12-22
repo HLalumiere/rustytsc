@@ -360,7 +360,7 @@ impl rfb::Handler for Glue {
     }
 
     fn screens(&mut self, layout: &rfb::Layout) {
-        trace!("the server's screens: {layout:?}");
+        trace!("{}", screens_in_words(layout));
     }
 
     fn pointer(&mut self, update: PointerUpdate<'_>) {
@@ -397,6 +397,28 @@ fn can(caps: Capabilities) -> String {
         "the picture, the keyboard and the mouse".into()
     } else {
         on.join(", ")
+    }
+}
+
+/// The server's word on its desktop's size and screens, for the trace.
+fn screens_in_words(layout: &rfb::Layout) -> String {
+    let screens = layout.screens.iter().map(|s| format!("{}x{} at {},{}", s.width, s.height, s.x, s.y)).collect::<Vec<_>>().join("; ");
+    let desktop = format!("{}x{}, {} screen(s): {screens}", layout.width, layout.height, layout.screens.len());
+    match (layout.cause, layout.outcome) {
+        (rfb::Cause::Us, rfb::Outcome::Done) => format!("the server took the size we asked for: {desktop}"),
+        (rfb::Cause::Us, outcome) => {
+            let why = match outcome {
+                rfb::Outcome::Prohibited => "its settings don't allow it".to_string(),
+                rfb::Outcome::OutOfResources => "it is out of resources".to_string(),
+                rfb::Outcome::InvalidLayout => "it can't have those screens".to_string(),
+                rfb::Outcome::Forwarded => "passed on, its answer follows".to_string(),
+                rfb::Outcome::Failed(status) => format!("status {status}"),
+                rfb::Outcome::Done => unreachable!("matched above"),
+            };
+            format!("the server didn't take the size we asked for: {why}")
+        }
+        (rfb::Cause::Other, _) => format!("another client changed the desktop: {desktop}"),
+        (rfb::Cause::Server, _) => format!("the server's desktop: {desktop}"),
     }
 }
 
@@ -561,6 +583,19 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn the_servers_screens_in_words() {
+        let screen = |x, width| rfb::Screen { id: 1, x, y: 0, width, height: 600, flags: 0 };
+        let mut layout = rfb::Layout { cause: rfb::Cause::Server, outcome: rfb::Outcome::Done, width: 1600, height: 600, screens: vec![screen(0, 800), screen(800, 800)] };
+        assert_eq!(screens_in_words(&layout), "the server's desktop: 1600x600, 2 screen(s): 800x600 at 0,0; 800x600 at 800,0");
+        layout.cause = rfb::Cause::Us;
+        assert!(screens_in_words(&layout).starts_with("the server took the size we asked for: 1600x600, 2 screen(s)"));
+        layout.outcome = rfb::Outcome::Prohibited;
+        assert_eq!(screens_in_words(&layout), "the server didn't take the size we asked for: its settings don't allow it");
+        layout.outcome = rfb::Outcome::Failed(9);
+        assert_eq!(screens_in_words(&layout), "the server didn't take the size we asked for: status 9");
     }
 
     #[test]

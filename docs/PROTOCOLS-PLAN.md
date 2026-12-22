@@ -1086,6 +1086,38 @@ into main when V3 is complete, on the user's go, as V1 and V2 were):
     other's protocol version, rightly. `scripts/smoke.sh` now builds the programs
     before it runs anything (`--no-build`, and `--ci`, leave that out), and lists
     `vnc-smoke.sh` among the scripts CI doesn't run yet, with the reason.
+- **Step 6, the window's size, is built** (monitors follow):
+  - **Resizing follows the server's answer.** A VNC server says whether its desktop
+    takes a size with its first picture, not before; it may also refuse the first
+    size asked for. The session keeps what the settings ask (dynamic resolution, no
+    smart sizing; in a tab, the scaling the app's menu chose) apart from what the
+    connection can do just now, and puts the two together each time the capability
+    changes: the desktop follows the window or the tab from the moment the server
+    says it can, and is scaled to its view before that and after a refusal. The app
+    is told both ways, so its menu offers "resize" only while it works.
+  - **The size at the start.** The window opens at the desktop's own size (within the
+    screen), and nothing is asked of the server: a desktop someone else may be
+    looking at isn't resized by connecting to it. A size asked for by name (`/w:` and
+    `/h:`, or the file's `desktopwidth` and `desktopheight`) is the window's first,
+    where its size is ours to choose, and is asked of the server once it takes one.
+    A window the compositor sizes (tiled, maximized, full screen) is the size to
+    follow, as with RDP.
+  - **A server that takes no size** (most do not; TigerVNC with
+    `AcceptSetDesktopSize=0`): asked once, it says no, the crate stops asking and the
+    desktop is scaled. The trace says each of these in words (`--debug=vnc`).
+  - **Checked by:** 2 more tests (810 in all): which window takes a start size, and
+    the server's word on its screens. `scripts/vnc-smoke.sh` has 91 checks: its first
+    server takes no size, so the picture, the pointer and the keys are checked
+    through the scaling, with the refusal said once and not asked again; a second
+    server takes them: the desktop becomes the tiled window's 1600x1000 and is shown
+    pixel for pixel; a floating window with no size asked for takes the desktop's
+    800x600 and asks nothing, then the desktop follows the window to 900x700, to the
+    output's size in full screen, and back; a file asking for 1024x640 gets that
+    window and that desktop; in a tab (`hostprobe`, the test host, which now sends
+    keys too) the desktop follows the tab's two sizes, the app is told "scaled" and
+    then "resizes", and the tab's keys arrive as what they type (the E key typed as
+    `eacute`): step 5's keysyms from the app's side, end to end. RDP's 18 smoke
+    scripts pass: the resize path is shared.
 
 ### V4. Connections: catalog, directory, app (weight 3)
 

@@ -4,9 +4,11 @@
 # log, pictures of the output (tests/smoke/pix.py) and what an X client on the server's
 # desktop saw (xev's log). No remote computer.
 #
-# The server's desktop is 800x600: one colour all over (#205080), a red rectangle
-# (xmessage, 300x200 at 400,300) and xev's window (200x200 at 20,20), which writes down
-# every pointer move, button and key that reaches it.
+# The server's desktop is 800x600 at its start: one colour all over (#205080), a red
+# rectangle (xmessage, 300x200 at 400,300) and xev's window (200x200 at 20,20), which
+# writes down every pointer move, button and key that reaches it. The first server takes
+# no size from its clients (-AcceptSetDesktopSize=0), as most VNC servers don't: its
+# desktop is scaled to the window, which sway makes as large as the output.
 #
 # What it checks (docs/PROTOCOLS-PLAN.md, V3):
 #   - a VNC connection named by its address (vnc://) signs in and shows the server's
@@ -16,6 +18,12 @@
 #     the dead key it is, AltGr's level (on a second keyboard with the "us(intl)"
 #     layout), and Caps Lock turning the server's lock once, on and off;
 #   - text copied on either side can be pasted on the other;
+#   - sizes: a server that takes none has its desktop scaled to the window, and the
+#     session says why; one that does gets the window's size once it says so, and again
+#     when the window's size changes or it goes full screen; a size asked for in the file
+#     is the window's and the desktop's; without one the desktop keeps its own; in the
+#     app's tab (hostprobe, the test host) the desktop follows the tab, and the tab's
+#     keys arrive as what they type;
 #   - closing the window ends the session with exit 0; a server that goes away ends it
 #     with a sentence; a port nobody listens on fails with one, and exit 1;
 #   - a session that isn't encrypted says so: in the log, in the password's question and
@@ -31,9 +39,9 @@
 #
 # Usage: scripts/vnc-smoke.sh [--keep]
 #   It runs itself inside tests/smoke/headless-env.sh. Build first:
-#   scripts/cargo.sh build -p rustytsc-session. Logs and pictures in /tmp/rt-vnc
+#   scripts/cargo.sh build -p rustytsc-session -p hostproto --bins --examples. Logs and pictures in /tmp/rt-vnc
 #   (SMOKE_DIR). Needs tigervnc-standalone-server (Xtigervnc, vncpasswd), xsetroot,
-#   xmessage, xev, grim, openssl, and wl-clipboard and Python with GTK 4 for the clipboard checks
+#   xmessage, xev, xdpyinfo, grim, openssl, and wl-clipboard and Python with GTK 4 for the clipboard checks
 #   (skipped without them). Without Xtigervnc the whole script is skipped.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -65,7 +73,7 @@ check() {
 
 command -v Xtigervnc > /dev/null || { skip "no Xtigervnc on this machine (tigervnc-standalone-server): nothing checked"; exit 0; }
 [ -x "$BIN/rustytsc-session" ] || { echo "$BIN/rustytsc-session is missing: scripts/cargo.sh build -p rustytsc-session"; exit 2; }
-for tool in grim swaymsg python3 vncpasswd xsetroot xmessage xev stdbuf openssl; do
+for tool in grim swaymsg python3 vncpasswd xsetroot xmessage xev xdpyinfo stdbuf openssl; do
     command -v "$tool" > /dev/null || { echo "$tool is missing"; exit 2; }
 done
 
@@ -240,6 +248,14 @@ typed() {
     for i in $(seq 25); do got=$(xkeys "$m"); [ "$got" = "$want" ] && break; sleep 0.2; done
     [ "$got" = "$want" ] && pass "$what ($got)" || fail "$what: xev saw '$got', not '$want'"
 }
+# desk: the server's desktop as it is now, "WIDTHxHEIGHT".
+desk() { on_x xdpyinfo 2> /dev/null | awk '/dimensions:/ { print $2 }'; }
+# desk_is WIDTHxHEIGHT SECS WHAT: it becomes that within SECS seconds.
+desk_is() {
+    local i got=
+    for i in $(seq $(( $2 * 5 ))); do got=$(desk); [ "$got" = "$1" ] && break; sleep 0.2; done
+    [ "$got" = "$1" ] && pass "$3 ($got)" || fail "$3: the server's desktop is $got, not $1"
+}
 # The window's content on the output: sets WX WY WW WH.
 window_box() { IFS='| ' read -r _ _ WX WY WW WH _ <<< "$(wins | sed 's/^[^|]*|//; s/^/x|/')"; }
 # at LX LY: the output's pixel for the desktop's pixel (LX, LY), in the window as it is.
@@ -250,7 +266,7 @@ box() { echo "$(at "$1" "$2") $(at "$3" "$4")"; }
 "$BIN/rustytsc-session" --capabilities < /dev/null > "$W/capabilities.txt" 2>&1
 echo "renderer: $(grep -a 'capability gpu' "$W/capabilities.txt")"
 
-start_server -SecurityTypes VncAuth -PasswordFile "$W/passwd" || { stop; exit 2; }
+start_server -AcceptSetDesktopSize=0 -SecurityTypes VncAuth -PasswordFile "$W/passwd" || { stop; exit 2; }
 
 # --- A desktop in a window: the picture, the pointer, keys, the end ---------------------
 printf 'full address:s:vnc://127.0.0.1:%s\nscreen mode id:i:1\n' "$VNC_PORT" > "$W/win.rustytsc"
@@ -263,6 +279,10 @@ if start_session win "$W/win.rustytsc"; then
     sleep 1.5
     window_box
     echo "window: $(wins)"
+    # The window is the output's size and the server takes none: asked once, refused,
+    # and the desktop is scaled to the window from then on.
+    has "vnc: the server didn't take the size we asked for: its settings don't allow it" && pass "a server that takes no size says so, once asked" || fail "no word on the size the server refused"
+    [ "$(grep -ac "the server didn't take the size" "$LOG")" = 1 ] && [ "$(desk)" = "${DW}x${DH}" ] && pass "it isn't asked again, and its desktop stays ${DW}x${DH}" || fail "asked $(grep -ac "the server didn't take the size" "$LOG") times; the desktop is $(desk)"
     picture win
     check "the desktop's colour fills the window" $PIX "$W/win.ppm" near $(box 0 0 $DW $DH) $BLUE 6 0.70
     check "the red rectangle is where the server has it" $PIX "$W/win.ppm" near $(box 410 310 690 490) $RED 6 0.95
@@ -459,6 +479,73 @@ if signed_in key-asked; then
     end_session 0
 fi
 refused key-again "Connection failed: the server's key wasn't accepted"
+
+stop_server
+
+# --- Sizes: the desktop follows the window, where the server takes a size -------------------
+start_server -SecurityTypes VncAuth -PasswordFile "$W/passwd" || { stop; exit 2; }
+# As sway makes a new window, as large as the output: the desktop takes that size, and
+# is shown pixel for pixel.
+if start_session tiled "$W/win.rustytsc"; then
+    desk_is "${SWAY_W}x${SWAY_H}" 10 "the desktop takes the window's size once the server says it can"
+    has "vnc: the server took the size we asked for: ${SWAY_W}x${SWAY_H}, 1 screen(s)" && pass "and the trace says so" || fail "no word in the trace on the size taken"
+    sleep 1
+    window_box
+    DW=$SWAY_W DH=$SWAY_H
+    picture tiled
+    check "the red rectangle is where the server has it, pixel for pixel" $PIX "$W/tiled.ppm" near $(box 410 310 690 490) $RED 6 0.95
+    check "and the desktop's colour is all over the new size" $PIX "$W/tiled.ppm" near $(box 800 610 $(( SWAY_W - 10 )) $(( SWAY_H - 10 ))) $BLUE 6 0.99
+    DW=800 DH=600
+    end_session 0
+fi
+stop_server
+start_server -SecurityTypes VncAuth -PasswordFile "$W/passwd" || { stop; exit 2; }
+# From here on the session's windows float: their size is theirs to choose.
+swaymsg "for_window [app_id=\"$APP_ID\"] floating enable" > /dev/null
+# No size asked for: the desktop keeps its own, and the window takes it.
+if start_session own "$W/win.rustytsc"; then
+    sleep 2
+    window_box
+    [ "$WW $WH" = "$DW $DH" ] && pass "with no size asked for, the window takes the desktop's (${WW}x$WH)" || fail "the window is ${WW}x$WH, the desktop ${DW}x$DH"
+    [ "$(desk)" = "${DW}x${DH}" ] && ! has "the size we asked for" && pass "and nothing is asked of the server" || fail "the desktop is $(desk), or a size was asked for"
+    # The window resized (as a user drags its edge): the desktop follows.
+    swaymsg "[app_id=\"$APP_ID\"] resize set 900 700" > /dev/null
+    desk_is 900x700 10 "the window resized: the desktop follows"
+    swaymsg "[app_id=\"$APP_ID\"] fullscreen enable" > /dev/null
+    desk_is "${SWAY_W}x${SWAY_H}" 10 "full screen: the desktop is the output's size"
+    swaymsg "[app_id=\"$APP_ID\"] fullscreen disable" > /dev/null
+    desk_is 900x700 10 "and back in its window, the window's again"
+    end_session 0
+fi
+# A size asked for in the file: the window's, then the desktop's. (The server kept 900x700.)
+printf 'full address:s:vnc://127.0.0.1:%s\nscreen mode id:i:1\ndesktopwidth:i:1024\ndesktopheight:i:640\n' "$VNC_PORT" > "$W/sized.rustytsc"
+if start_session sized "$W/sized.rustytsc"; then
+    desk_is 1024x640 10 "a size asked for in the file is asked of the server"
+    has "the desktop can take a size: asking for 1024x640" && pass "once the server says it takes one" || fail "no line on the size asked for at the start"
+    wait_win "\|[0-9]+ [0-9]+ 1024 640\|" 5 && pass "and the window has that size" || fail "the window: $(wins)"
+    end_session 0
+fi
+# In the app's tab (the test host): the desktop follows the tab's size, and the tab's
+# keys arrive as what they type there (the E key typed as an e with an acute accent).
+if [ -x "$BIN/examples/hostprobe" ]; then
+    XM=$(mark "$W/xev.log")
+    LOG=$W/tab.log
+    timeout 60 "$BIN/examples/hostprobe" "$BIN/rustytsc-session" 12 1000x640,880x660 --pointer 120,150 --keys 30:0x61,18:0xe9 -- \
+        "$W/win.rustytsc" --trust-file --credentials-fd=9 --debug=vnc 9< <(printf 'vnc\n%s\n' "$PASSWORD") < /dev/null > "$LOG" 2>&1 &
+    TAB_PID=$!
+    : > "$W/tab-sizes.txt"
+    while kill -0 "$TAB_PID" 2> /dev/null; do desk >> "$W/tab-sizes.txt"; sleep 0.3; done
+    wait "$TAB_PID"
+    has "signed in to the remote computer" && pass "in a tab: signed in" || { fail "in a tab: no sign-in"; tail -5 "$LOG"; }
+    grep -qx 1000x640 "$W/tab-sizes.txt" && pass "the desktop takes the tab's size (1000x640)" || fail "the desktop never was 1000x640: $(sort -u "$W/tab-sizes.txt" | tr '\n' ' ')"
+    [ "$(tail -1 "$W/tab-sizes.txt")" = 880x660 ] && pass "and its next one (880x660)" || fail "the desktop ended at $(tail -1 "$W/tab-sizes.txt"), not 880x660"
+    grep -a "Scaling(" "$LOG" | tr -d '\n' | grep -q "Scaling(Stretch).*Scaling(Resize)" && pass "the app is told the desktop is scaled, then that it follows the tab" || { fail "what the app was told of the scaling:"; grep -a "Scaling(\|Capabilities" "$LOG"; }
+    got=$(xkeys "$XM")
+    [ "$got" = "+a -a +eacute -eacute " ] && pass "the tab's keys arrive as what they type ($got)" || fail "the tab's keys: xev saw '$got', not '+a -a +eacute -eacute '"
+    grep -aq "session exited: exit status: 0" "$LOG" && pass "and the session ends when the app says so (exit 0)" || { fail "the tab's session didn't end with 0"; tail -3 "$LOG"; }
+else
+    skip "no hostprobe (scripts/cargo.sh build -p hostproto --examples): the tab's sizes and keys"
+fi
 
 [ "$FAILED" = 0 ] && echo "vnc-smoke: all passed" || echo "vnc-smoke: FAILED"
 if [ "${1:-}" = --keep ] && [ "$FAILED" = 0 ]; then

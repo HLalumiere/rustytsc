@@ -414,7 +414,8 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
         let k = 0.85;
         ((o.info.logical_width as f64 * k) as u32, (o.info.logical_height as f64 * k) as u32)
     });
-    app.dynamic_resolution = cfg.display.dynamic_resolution && !cfg.display.smart_sizing && app.plan.is_none();
+    app.resize_wanted = cfg.display.dynamic_resolution && !cfg.display.smart_sizing;
+    app.dynamic_resolution = app.resize_wanted && app.plan.is_none();
     // Shown by the app: as the file says (smart sizing, or without dynamic resolution,
     // the picture scales); the app's menus change it.
     app.set_host_scaling(if cfg.display.dynamic_resolution && !cfg.display.smart_sizing { hostproto::Scaling::Resize } else { hostproto::Scaling::Stretch });
@@ -432,7 +433,14 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
     shared.gpu_pipeline.store(app.gpu.is_some(), std::sync::atomic::Ordering::Release);
     shared.audio.hold_ms.store(opts.audio_delay.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
     let session = module.start(shared.clone(), tx)?;
-    app.set_capabilities(session.capabilities());
+    let caps = session.capabilities();
+    // A connection that says only later whether its desktop takes a size (the size above
+    // was no part of its start): one that was asked for by name is asked of it then.
+    if !caps.resize && !fullscreen && app.plan.is_none() {
+        let asked = opts.width.zip(opts.height).or(cfg.display.width.zip(cfg.display.height));
+        app.start_size = asked.map(|(w, h)| (w.clamp(200, 8192) & !1, h.clamp(200, 8192)));
+    }
+    app.set_capabilities(caps);
     app.session = Some(session);
 
     WaylandSource::new(conn, queue).insert(event_loop.handle()).map_err(|e| format!("event loop: {e}"))?;

@@ -160,6 +160,10 @@ struct Win {
     scale: f64,
     /// Size the compositor asked for, if any (maximized, tiled, fullscreen).
     suggested: Option<(u32, u32)>,
+    /// The size the window takes where it is ours to choose, in desktop pixels, when
+    /// that isn't its view's: a size asked for at the start that the desktop takes
+    /// only later (the window has it first, and the desktop follows the window).
+    natural: Option<(u32, u32)>,
     /// The last configure left the window floating: not maximized, tiled or full
     /// screen, so its size is ours to choose.
     floating: bool,
@@ -223,8 +227,16 @@ pub struct App {
     /// `--debug=stats`: the counters at the last `perf:` line.
     perf: overlay::PerfMark,
     /// Show the bar in fullscreen (`displayconnectionbar`).
-    /// Keep the remote desktop the window's size (`dynamic resolution`, no smart sizing).
+    /// Keep the remote desktop the window's size (`dynamic resolution`, no smart sizing),
+    /// where the connection can and no layout of monitors fixes the sizes.
     pub dynamic_resolution: bool,
+    /// What the settings ask of that (`dynamic resolution`, no smart sizing), whatever
+    /// the connection can do just now: a server may say only later, or take it back.
+    pub resize_wanted: bool,
+    /// The desktop's size as the command line or the file asks, in pixels, for a
+    /// connection that says only later whether its desktop takes one: asked of it once
+    /// it does (the window takes the size first). `None`: the desktop keeps its own.
+    pub start_size: Option<(u32, u32)>,
     /// What the connection can do (everything until its module says: see
     /// [`App::set_capabilities`]).
     pub caps: remote::Capabilities,
@@ -423,6 +435,8 @@ impl App {
             bar: None,
             perf: Default::default(),
             dynamic_resolution: true,
+            resize_wanted: true,
+            start_size: None,
             caps: remote::Capabilities::ALL,
             resize_timer: None,
             resize_asked: Default::default(),
@@ -666,6 +680,7 @@ impl App {
             _fractional: fractional,
             scale: 1.0,
             suggested: None,
+            natural: None,
             floating: true,
             size: (0, 0),
             configured: false,
@@ -2111,7 +2126,11 @@ fn forget_floating_size(win: &mut Win) {
 }
 
 fn size_win(win: &mut Win, dw: u32, dh: u32, max: Option<(u32, u32)>) {
-    let (vw, vh) = win.view.map_or((dw, dh), |v| (v.width.max(1) as u32, v.height.max(1) as u32));
+    let (vw, vh) = match (win.natural, win.view) {
+        (Some(natural), _) => natural,
+        (None, Some(v)) => (v.width.max(1) as u32, v.height.max(1) as u32),
+        (None, None) => (dw, dh),
+    };
     match &win.viewport {
         Some(vp) => {
             let natural = fit(((vw as f64 / win.scale).round() as u32, (vh as f64 / win.scale).round() as u32), max);

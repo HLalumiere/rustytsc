@@ -4,15 +4,27 @@
 //! much of the last picture isn't black. No window, no screenshot.
 //!
 //! ```text
-//! hostprobe SESSION SECONDS WIDTHxHEIGHT[,WIDTHxHEIGHT] [--ppm FILE] -- SESSION-ARGS...
+//! hostprobe SESSION SECONDS WIDTHxHEIGHT[,WIDTHxHEIGHT] [--ppm FILE] [--pointer X,Y]
+//!           [--keys CODE:KEYSYM,...] -- SESSION-ARGS...
 //! ```
+//!
+//! `--pointer`: where the pointer goes once a picture came, in the tab (10,10 without).
+//! `--keys`: keys typed a second after that, each pressed and released: its evdev code
+//! and what it types as an X keysym (decimal or 0x hex), as the app's tab sends them.
 
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use hostproto::{shm, Channel, ToApp, ToSession};
+use hostproto::{shm, Channel, Locks, ToApp, ToSession};
+
+fn number(s: &str) -> u32 {
+    match s.strip_prefix("0x") {
+        Some(hex) => u32::from_str_radix(hex, 16).expect("a hex number"),
+        None => s.parse().expect("a number"),
+    }
+}
 
 fn size(s: &str) -> (u32, u32) {
     let (w, h) = s.split_once('x').expect("WIDTHxHEIGHT");
@@ -27,7 +39,16 @@ fn main() {
     let session = &ours[0];
     let seconds: u64 = ours[1].parse().expect("seconds");
     let sizes: Vec<(u32, u32)> = ours[2].split(',').map(size).collect();
-    let ppm = ours.iter().position(|a| a == "--ppm").map(|i| ours[i + 1].clone());
+    let option = |name: &str| ours.iter().position(|a| a == name).map(|i| ours[i + 1].clone());
+    let ppm = option("--ppm");
+    let pointer = option("--pointer").map_or((10.0, 10.0), |p| {
+        let (x, y) = p.split_once(',').expect("X,Y");
+        (x.parse().expect("x"), y.parse().expect("y"))
+    });
+    let keys: Vec<(u32, u32)> = option("--keys").map_or(Vec::new(), |k| {
+        k.split(',').map(|k| k.split_once(':').expect("CODE:KEYSYM")).map(|(code, keysym)| (number(code), number(keysym))).collect()
+    });
+    let mut keys_at: Option<Instant> = None;
 
     let (mut app, child_end) = Channel::pair().expect("socket pair");
     let fd = child_end.as_raw_fd();
@@ -64,7 +85,18 @@ fn main() {
         }
         if !pointer_sent && frames > 0 {
             pointer_sent = true;
-            app.send(&ToSession::Pointer { x: 10.0, y: 10.0 }).expect("send pointer");
+            app.send(&ToSession::Pointer { x: pointer.0, y: pointer.1 }).expect("send pointer");
+            keys_at = (!keys.is_empty()).then(|| Instant::now() + Duration::from_secs(1));
+        }
+        if keys_at.is_some_and(|at| Instant::now() >= at) {
+            keys_at = None;
+            // As the app's tab does: the keyboard comes to the view, then the keys.
+            app.send(&ToSession::Focus { focused: true, keys: Vec::new(), locks: Locks::default() }).expect("send focus");
+            for &(code, keysym) in &keys {
+                app.send(&ToSession::Key { code, pressed: true, keysym }).expect("send key");
+                app.send(&ToSession::Key { code, pressed: false, keysym: 0 }).expect("send key");
+            }
+            println!("{:7.3} sent {} key(s)", start.elapsed().as_secs_f64(), keys.len());
         }
         let mut p = libc::pollfd { fd: app.socket().as_raw_fd(), events: libc::POLLIN, revents: 0 };
         // SAFETY: one valid pollfd.
