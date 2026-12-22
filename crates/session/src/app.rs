@@ -8,8 +8,7 @@ use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use freerdp::DisconnectReason;
-use remote::{Backend, InputEvent, MouseButton, Rect};
+use remote::{Backend, EndReason, InputEvent, MouseButton, Rect};
 use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
@@ -205,7 +204,7 @@ pub struct App {
     shared: Arc<Shared>,
     pub session: Option<Box<dyn Backend>>,
     /// Set once the session has ended; the main loop exits on it.
-    pub ended: Option<DisconnectReason>,
+    pub ended: Option<EndReason>,
     pub title: String,
     pub start_fullscreen: bool,
     win: Option<Win>,
@@ -1593,7 +1592,7 @@ impl App {
     pub fn end_by_signal(&mut self) {
         match &self.session {
             Some(s) => s.disconnect(),
-            None => self.ended = Some(DisconnectReason::Local),
+            None => self.ended = Some(EndReason::Local),
         }
     }
 }
@@ -1606,7 +1605,7 @@ impl WindowHandler for App {
         }
         match &self.session {
             Some(s) => s.disconnect(),
-            None => self.ended = Some(DisconnectReason::Local),
+            None => self.ended = Some(EndReason::Local),
         }
     }
 

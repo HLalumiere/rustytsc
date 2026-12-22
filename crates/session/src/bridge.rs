@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use freerdp::{AuthReason, AuthRequest, DisconnectReason, Frame, GatewayMessage, Handler, LogonError};
-use remote::{CertificateDecision, CertificateInfo, ClipFormat, ClipboardEvent, Credentials, PointerUpdate};
+use remote::{CertificateDecision, CertificateInfo, ClipFormat, ClipboardEvent, Credentials, EndReason, PointerUpdate};
 use smithay_client_toolkit::reexports::calloop::channel::Sender;
 
 use crate::clipformat::MAX_DATA;
@@ -35,7 +35,7 @@ pub enum Event {
     /// RemoteApp: a window or channel event.
     Rail(freerdp::RailEvent),
     /// The session is over; the process should exit.
-    Ended(DisconnectReason),
+    Ended(EndReason),
     /// A message from the live test runner, for the test panel.
     Test(panelproto::ToSession),
 }
@@ -486,9 +486,31 @@ impl Handler for Bridge {
         let _ = self.tx.send(Event::Reconnected);
     }
 
-    /// Forward the reason; the Wayland loop exits on it.
+    /// Forward the reason, in the session's terms; the Wayland loop exits on it.
     fn disconnected(&mut self, reason: DisconnectReason) {
-        let _ = self.tx.send(Event::Ended(reason));
+        let _ = self.tx.send(Event::Ended(end_reason(reason)));
+    }
+}
+
+/// RDP's reason for a session's end in the session's terms: what the server's ERRINFO
+/// code says in words, and whether someone ended the session on purpose (a logoff, a
+/// disconnect by the user or an administrator), which needs no message.
+fn end_reason(reason: DisconnectReason) -> EndReason {
+    match reason {
+        DisconnectReason::Local => EndReason::Local,
+        DisconnectReason::Server { error_info } => {
+            let (note, unexpected) = if freerdp::logged_off(error_info) {
+                (Some("The remote session was logged off.".to_string()), false)
+            } else if freerdp::ended_on_purpose(error_info) {
+                (Some("The remote session was disconnected.".to_string()), false)
+            } else if error_info != 0 {
+                (Some(format!("The remote session ended (error info {error_info:#x}).")), true)
+            } else {
+                (None, false)
+            };
+            EndReason::Server { note, unexpected }
+        }
+        DisconnectReason::Error(e) => EndReason::Error(e.to_string()),
     }
 }
 
@@ -517,6 +539,27 @@ fn logon_failed(err: &LogonError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rdps_end_reasons_in_the_sessions_terms() {
+        let server = |error_info| end_reason(DisconnectReason::Server { error_info });
+        let on_purpose = |note: &str| EndReason::Server { note: Some(note.into()), unexpected: false };
+        assert_eq!(end_reason(DisconnectReason::Local), EndReason::Local);
+        // A logoff (by an administrator's tool, by the user) and a disconnect on purpose:
+        // a line for the log, nothing to tell the user.
+        for logoff in [0x2, 0xC] {
+            assert_eq!(server(logoff), on_purpose("The remote session was logged off."));
+        }
+        for disconnect in [0x1, 0xB] {
+            assert_eq!(server(disconnect), on_purpose("The remote session was disconnected."));
+        }
+        // No code at all: an ordinary end, with nothing to say.
+        assert_eq!(server(0), EndReason::Server { note: None, unexpected: false });
+        // Any other code is shown, as mstsc shows it.
+        assert_eq!(server(0x5), EndReason::Server { note: Some("The remote session ended (error info 0x5).".into()), unexpected: true });
+        // A failure keeps FreeRDP's words.
+        assert_eq!(end_reason(DisconnectReason::Error(freerdp::Error::TooManyAttempts)), EndReason::Error("the sign-in was rejected too many times".into()));
+    }
 
     /// Review 2026-12-20 #8, #19: the gateway's requests don't use up the remote
     /// computer's tries; one too many of either gives up.

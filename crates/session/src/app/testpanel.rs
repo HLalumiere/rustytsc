@@ -175,7 +175,7 @@ impl App {
                 self.test.content = None;
                 match &self.session {
                     Some(s) => s.disconnect(),
-                    None => self.ended = Some(freerdp::DisconnectReason::Local),
+                    None => self.ended = Some(remote::EndReason::Local),
                 }
             }
         }

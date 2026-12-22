@@ -15,9 +15,11 @@
 //! * [`PointerUpdate`], [`PointerImage`]: the remote pointer's shapes.
 //! * [`ClipFormat`], [`ClipboardEvent`]: clipboard traffic from the remote side.
 //! * [`Credentials`], [`CertificateInfo`], [`CertificateDecision`]: what prompts answer.
+//! * [`EndReason`]: why a session ended.
 
 mod backend;
 mod clipboard;
+mod end;
 mod gfx;
 mod input;
 mod pointer;
@@ -25,6 +27,7 @@ mod prompt;
 
 pub use backend::Backend;
 pub use clipboard::{ClipFormat, ClipboardEvent};
+pub use end::EndReason;
 pub use gfx::{GfxFrame, GfxOp, MAX_BATCH_BYTES};
 pub use input::{InputEvent, MouseButton};
 pub use pointer::{PointerImage, PointerSource, PointerUpdate};

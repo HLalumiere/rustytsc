@@ -57,7 +57,8 @@ use std::sync::{Arc, Mutex};
 use freerdp::sys::{
     FreeRDP_Settings_Keys_Bool as B, FreeRDP_Settings_Keys_String as S, FreeRDP_Settings_Keys_UInt32 as U,
 };
-use freerdp::{DisconnectReason, FileTrust, Session, Settings};
+use freerdp::{FileTrust, Session, Settings};
+use remote::EndReason;
 use rdpfile::trust::Redirection;
 use rdpfile::{RdpConfig, RdpFile, ScreenMode};
 use smithay_client_toolkit::reexports::calloop::{channel, EventLoop};
@@ -452,22 +453,17 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
     }
     // What the launcher shows in a dialog: failures and unexpected ends, as mstsc does.
     let ended = app.ended.take();
-    let (code, ok, message) = match ended.unwrap_or(DisconnectReason::Local) {
-        DisconnectReason::Local if lost.is_some() => (ExitCode::from(1), false, lost.unwrap_or_default()),
-        DisconnectReason::Local => (ExitCode::SUCCESS, true, String::new()),
-        DisconnectReason::Server { error_info } => {
-            let mut message = String::new();
-            if freerdp::logged_off(error_info) {
-                eprintln!("The remote session was logged off.");
-            } else if freerdp::ended_on_purpose(error_info) {
-                eprintln!("The remote session was disconnected.");
-            } else if error_info != 0 {
-                message = format!("The remote session ended (error info {error_info:#x}).");
-                eprintln!("{message}");
+    let (code, ok, message) = match ended.unwrap_or(EndReason::Local) {
+        EndReason::Local if lost.is_some() => (ExitCode::from(1), false, lost.unwrap_or_default()),
+        EndReason::Local => (ExitCode::SUCCESS, true, String::new()),
+        EndReason::Server { note, unexpected } => {
+            if let Some(note) = &note {
+                eprintln!("{note}");
             }
-            (ExitCode::SUCCESS, true, message)
+            // Only an end nobody asked for is shown; a logoff or a disconnect isn't.
+            (ExitCode::SUCCESS, true, note.filter(|_| unexpected).unwrap_or_default())
         }
-        DisconnectReason::Error(e) => {
+        EndReason::Error(e) => {
             let message = format!("Connection failed: {e}");
             eprintln!("{message}");
             (ExitCode::from(1), false, message)
