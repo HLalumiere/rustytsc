@@ -14,6 +14,8 @@
 #                 something can fail on a busy one. Run such a script again alone.
 #   --ci          what CI's runner has is required, script by script (SMOKE_REQUIRE_*):
 #                 a check that would skip for want of it fails instead
+#   SMOKE_SOUND_SOAK=600  remote sound plays that many seconds (90), as SMOKE_SOAK does
+#                 for sound-smoke.sh alone
 #   --shard NAME  the scripts of one of CI's parallel jobs
 #   --logs DIR    each script's output goes to DIR/NAME.log (default /tmp/rt-smoke)
 #   --list        the list: name, shard, script
@@ -175,6 +177,9 @@ run_one() {
     if [ -n "$CI_MODE" ] && [ "$requires" != - ]; then
         for r in ${requires//,/ }; do vars+=("SMOKE_REQUIRE_$r=1"); done
     fi
+    # Remote sound's long playback, for it alone: SMOKE_SOAK is also the hidden tab's
+    # (classic), which keeps its own length.
+    [ "$name" != sound ] || [ -z "${SMOKE_SOUND_SOAK:-}" ] || vars+=("SMOKE_SOAK=$SMOKE_SOUND_SOAK")
     if [ "$script" = live-smoke.sh ]; then
         # The live runner makes its own headless desktop.
         cmd=(bash "$ROOT/scripts/live-smoke.sh")

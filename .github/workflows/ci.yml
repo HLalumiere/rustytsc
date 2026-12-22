@@ -148,7 +148,7 @@ jobs:
       # sink, recorded there.
       - name: The smoke tests
         env:
-          SMOKE_SOAK: ${{ github.event_name == 'workflow_dispatch' && '600' || '90' }}
+          SMOKE_SOUND_SOAK: ${{ github.event_name == 'workflow_dispatch' && '600' || '90' }}
         run: bash scripts/smoke.sh --ci --shard ${{ matrix.shard }} --logs "$RUNNER_TEMP/smoke"
       - name: Logs and pictures
         if: failure()
