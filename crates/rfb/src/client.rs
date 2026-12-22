@@ -14,6 +14,8 @@ pub mod encoding {
     /// The lowest of the ten JPEG quality levels (a pseudo-encoding: a wish, not an
     /// encoding); the highest is nine above it.
     pub const JPEG_QUALITY_0: i32 = -32;
+    /// The lowest of the ten compression levels (a wish too); the highest is nine above.
+    pub const COMPRESS_LEVEL_0: i32 = -256;
 
     // Pseudo-encodings (the community specification): each says we have an extension.
     /// The desktop's size changed.

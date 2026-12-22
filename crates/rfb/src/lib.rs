@@ -57,7 +57,7 @@ mod wire;
 pub use client::{encoding, latin1};
 pub use connection::{Connection, Event, ENCODINGS, MAX_CUT_TEXT, MAX_PIXELS, MAX_SIDE, SURFACE};
 pub use error::{Error, Result};
-pub use handshake::{Options, Version};
+pub use handshake::{Options, Require, Version};
 pub use security::ra2::ServerKey;
 pub use security::Ask;
 pub use session::{Handler, Session, SessionHandle};

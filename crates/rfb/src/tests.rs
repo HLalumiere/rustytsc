@@ -8,7 +8,7 @@ use remote::Credentials;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 
-const OPEN: Options = Options { shared: true, allow_none: true, host: String::new(), roots: Vec::new(), jpeg: None, cursor: true, view_only: false, clipboard: true };
+const OPEN: Options = Options { shared: true, allow_none: true, require: crate::Require::Any, host: String::new(), roots: Vec::new(), jpeg: None, compress: None, encoding: None, cursor: true, view_only: false, clipboard: true };
 
 /// A sign-in nobody should be asked about.
 pub(crate) struct Nobody;
@@ -394,6 +394,46 @@ fn no_sign_in_is_used_only_when_the_settings_allow_it() {
             other => panic!("{security:?}: {other:?}"),
         }
     }
+}
+
+#[test]
+fn settings_that_ask_for_encryption_end_a_connection_that_has_none_before_anything_is_sent() {
+    use crate::Require;
+    // Only types that leave the session as it is: nothing is chosen, nobody is asked.
+    for (security, vencrypt, require) in [
+        (vec![2u8, 1], vec![], Require::Encrypted),
+        (vec![2, 6, 30], vec![], Require::Checked),
+        // VeNCrypt is taken for what it may hold, and left when it holds nothing that will do.
+        (vec![19, 2], vec![2u32, 1], Require::Encrypted),
+        (vec![19, 2], vec![258, 259, 2], Require::Checked),
+    ] {
+        let server = Server { security: security.clone(), vencrypt: vencrypt.clone(), password: Some(b"secret".to_vec()), ..Server::default() };
+        let (result, report) = against(server, |stream| Connection::open(stream, &Options { require, ..OPEN }, &mut Nobody).map(|_| ()));
+        assert_eq!(report.strict().shared, None, "{security:?} {vencrypt:?}");
+        let Err(Error::NoSecurity { why, .. }) = result else { panic!("{security:?} {vencrypt:?}: {result:?}") };
+        assert!(why.contains("as this connection's settings ask"), "{why}");
+    }
+}
+
+#[test]
+fn the_encoding_asked_for_first_and_the_compression_level_are_in_set_encodings() {
+    use crate::encoding::{COMPRESS_LEVEL_0, COPY_RECT, HEXTILE, RAW, RRE, TIGHT, TIGHT_PNG, ZRLE};
+    let asked = |opts: Options| {
+        let (_, report) = against(Server::default(), |stream| Connection::open(stream, &opts, &mut Nobody).map(|_| ()).unwrap());
+        report.strict().encodings().unwrap().to_vec()
+    };
+    // Our own order, and no level: the server's.
+    let plain = asked(OPEN);
+    assert_eq!(plain[..7], [COPY_RECT, TIGHT, TIGHT_PNG, ZRLE, HEXTILE, RRE, RAW]);
+    assert!(!plain.iter().any(|e| (COMPRESS_LEVEL_0..COMPRESS_LEVEL_0 + 10).contains(e)));
+    // One before the others, CopyRect where it was; a level, held to 0..=9.
+    let chosen = asked(Options { encoding: Some(ZRLE), compress: Some(6), ..OPEN });
+    assert_eq!(chosen[..7], [COPY_RECT, ZRLE, TIGHT, TIGHT_PNG, HEXTILE, RRE, RAW]);
+    assert_eq!(chosen.iter().filter(|e| (COMPRESS_LEVEL_0..COMPRESS_LEVEL_0 + 10).contains(*e)).collect::<Vec<_>>(), [&(COMPRESS_LEVEL_0 + 6)]);
+    assert!(asked(Options { compress: Some(200), ..OPEN }).contains(&(COMPRESS_LEVEL_0 + 9)));
+    // What isn't an encoding of ours changes nothing.
+    assert_eq!(asked(Options { encoding: Some(99), ..OPEN }), plain);
+    assert_eq!(asked(Options { encoding: Some(COPY_RECT), ..OPEN }), plain);
 }
 
 #[test]

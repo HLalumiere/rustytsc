@@ -1273,6 +1273,41 @@ All of it as "One user interface for every protocol" says.
   The command line takes `rustytsc file.rustytsc`, `rustytsc file.vnc` (an import) and
   `rustytsc vnc://host:5901`.
 
+**Steps, each with every test passing** (commits on the branch v4-vnc-connections; one
+merge into main when V4 is complete, on the user's go):
+1. What the rows need from the crate and the session: which sign-ins a connection takes
+   (`vnc security`: any, only encrypted, only with a server that shows who it is), the
+   compression level, the encoding asked for first. `vnc quality` gets a value that
+   means "no JPEG", so its row has a default; looking only, the pointer is the server's.
+2. The catalog: the "Protocol" row, VNC's own rows with their tips and risks, VNC added
+   to the shared rows the session already reads for it, `--check`'s lines, and the
+   wiki's generated tables with a "Protocols" column.
+3. The dialog: the Protocol row redraws the pages, `vnc://` typed in "Computer" picks
+   VNC, Save As writes `.rustytsc` for what isn't RDP, Open reads it.
+4. The directory: a connection's protocol is its own (never inherited: moving it changes
+   nothing), a group's is what its new connections start with; the file's format number
+   goes up only when a connection isn't RDP; the manager's label and search, `--list`.
+5. Imports: TigerVNC's and RealVNC's `.vnc`, Remmina's `.remmina` (RDP and VNC), in the
+   manager's Import, `--import` and Open.
+6. The command line and the desktop: `rustytsc vnc://host:5901`, `rustytsc
+   file.rustytsc`, `rustytsc file.vnc`; the MIME type and the desktop entry, in every
+   package.
+7. The app's sessions: a VNC connection in a tab and in a window of its own, the bar's
+   menu by what the connection can do, the prompts; then the docs and the wiki.
+
+**How V4 is checked**, cheapest first:
+- **Unit tests** for all that is decided without a window: the catalog's rules (every
+  row of a protocol has a tip; a row never depends on one its protocol doesn't show),
+  the dialog's model (which rows and pages a protocol shows, the Protocol row and the
+  address kept in step), the directory's format and inheritance, each import against
+  files written by the programs themselves.
+- **The crate's tests** against the strict server for step 1's options.
+- **The smoke scripts:** the launcher's (the dialog and the manager on the headless
+  desktop, with their test names) gains the Protocol row, a VNC entry and its label;
+  `scripts/vnc-smoke.sh` gains a connection started from the app (a tab, a window, the
+  prompt), against Xvnc, by hand until V5.
+- **Live cases** are V5's.
+
 ### V5. Tests, smoke and docs (weight 1)
 
 - **Smoke in CI:** `scripts/vnc-smoke.sh` on the runner, as the RDP smoke scripts run on

@@ -37,6 +37,8 @@ pub const DOCUMENTED: &[i32] = &[
     0, 1, 2, 5, 7, 16, 50, -223, -224, -239, -258, -260, -261, -308, -312, -313, -314, -316, 0x574d5664, -1063131698,
     // The JPEG quality levels.
     -23, -24, -25, -26, -27, -28, -29, -30, -31, -32,
+    // The compression levels.
+    -247, -248, -249, -250, -251, -252, -253, -254, -255, -256,
 ];
 
 /// How the server answers a client it turns away.

@@ -47,6 +47,22 @@ impl Version {
     }
 }
 
+/// What a connection asks of the security type it signs in with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Require {
+    /// Whatever the server offers that we do: the user is told what it leaves open.
+    #[default]
+    Any,
+    /// The session is encrypted: TLS (VeNCrypt's types that have it) or RA2. Not VNC
+    /// authentication, RA2ne or Diffie-Hellman authentication, which protect the sign-in
+    /// at most.
+    Encrypted,
+    /// Encrypted, with a server that shows who it is: a certificate (VeNCrypt's X509
+    /// types) or its RSA key (RA2), each asked about where nothing vouches for it. Not
+    /// TLS without a certificate.
+    Checked,
+}
+
 /// What the connection's settings say about the handshake.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
@@ -56,6 +72,9 @@ pub struct Options {
     /// Security type None may be used: no sign-in and no encryption. Off unless the
     /// connection's file says so.
     pub allow_none: bool,
+    /// What the security type must give. A server that offers nothing of the kind is
+    /// left before anything is sent.
+    pub require: Require,
     /// The server's name or address, as the user gave it: what its certificate must be
     /// for.
     pub host: String,
@@ -64,6 +83,12 @@ pub struct Options {
     /// The JPEG quality to ask of Tight, 0 (the lowest) to 9. `None`: no JPEG, and
     /// every picture is the server's to the bit.
     pub jpeg: Option<u8>,
+    /// The compression level to ask of Tight and ZRLE, 0 (none, the fastest) to 9.
+    /// `None`: the server's own.
+    pub compress: Option<u8>,
+    /// The encoding asked for before the others (one of [`crate::ENCODINGS`]): servers
+    /// take the first they have. `None`: our own order.
+    pub encoding: Option<i32>,
     /// The pointer's shape comes to us, to draw here. Off: the server draws it into
     /// the picture.
     pub cursor: bool,
@@ -79,7 +104,7 @@ impl Default for Options {
     /// Shared, no connection without a sign-in, and the keyboard, the mouse and the
     /// clipboard ours to use.
     fn default() -> Self {
-        Self { shared: true, allow_none: false, host: String::new(), roots: Vec::new(), jpeg: None, cursor: true, view_only: false, clipboard: true }
+        Self { shared: true, allow_none: false, require: Require::Any, host: String::new(), roots: Vec::new(), jpeg: None, compress: None, encoding: None, cursor: true, view_only: false, clipboard: true }
     }
 }
 
@@ -137,8 +162,8 @@ pub fn handshake<S: Read + Write>(wire: &mut Wire<Stream<S>>, opts: &Options, as
             0 => return refused(wire),
             t => {
                 let Ok(t) = u8::try_from(t) else { return protocol(format!("a security type of {t}")) };
-                if security::choose(&[t], opts.allow_none).is_none() {
-                    return security::none_usable(&[t], opts.allow_none);
+                if security::choose(&[t], opts.allow_none, opts.require).is_none() {
+                    return security::none_usable(&[t], opts.allow_none, opts.require);
                 }
                 t
             }
@@ -150,12 +175,12 @@ pub fn handshake<S: Read + Write>(wire: &mut Wire<Stream<S>>, opts: &Options, as
         }
         let mut offered = vec![0; usize::from(count)];
         wire.fill(&mut offered, "its security types")?;
-        match security::choose(&offered, opts.allow_none) {
+        match security::choose(&offered, opts.allow_none, opts.require) {
             Some(t) => {
                 wire.send(&[t])?;
                 t
             }
-            None => return security::none_usable(&offered, opts.allow_none),
+            None => return security::none_usable(&offered, opts.allow_none, opts.require),
         }
     };
     let signed = security::run(wire, chosen, opts, ask)?;

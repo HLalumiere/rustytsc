@@ -44,6 +44,11 @@ pub fn notes(opts: &cli::Options, file: &RdpFile) -> Vec<String> {
     if !on("vnc shared", true) {
         notes.push("Not shared: the server ends its other viewers' connections, or refuses this one.".to_string());
     }
+    match require(file) {
+        rfb::Require::Any => {}
+        rfb::Require::Encrypted => notes.push("Encrypted only: a server that leaves the session unencrypted isn't connected to.".to_string()),
+        rfb::Require::Checked => notes.push("Checked only: a server is connected to only when the session is encrypted and it shows who it is (a certificate, or its key).".to_string()),
+    }
     if on("vnc allow none", false) {
         // As `prepare` reads it.
         notes.push(if opts.file.is_none() || opts.trust_file {
@@ -53,6 +58,28 @@ pub fn notes(opts: &cli::Options, file: &RdpFile) -> Vec<String> {
         });
     }
     notes
+}
+
+/// `vnc security`: what the sign-in must give (0 whatever the server has, 1 an
+/// encrypted session, 2 one with a server that shows who it is). A number that is none
+/// of these asks for the most: a file never gets less than it says by a typing mistake.
+fn require(file: &RdpFile) -> rfb::Require {
+    match file.get_int("vnc security") {
+        None | Some(0) => rfb::Require::Any,
+        Some(1) => rfb::Require::Encrypted,
+        Some(_) => rfb::Require::Checked,
+    }
+}
+
+/// `vnc encoding`: the encoding asked for before the others, by its name.
+fn encoding(file: &RdpFile) -> Option<i32> {
+    match file.get_str("vnc encoding")?.trim().to_ascii_lowercase().as_str() {
+        "tight" => Some(rfb::encoding::TIGHT),
+        "zrle" => Some(rfb::encoding::ZRLE),
+        "hextile" => Some(rfb::encoding::HEXTILE),
+        "raw" => Some(rfb::encoding::RAW),
+        _ => None,
+    }
 }
 
 /// A VNC connection ready to start.
@@ -75,12 +102,17 @@ pub fn prepare(opts: &cli::Options, file: Option<&RdpFile>) -> Result<Start, Str
         host: address.as_ref().map(|a| a.host.clone()).unwrap_or_default(),
         shared: on("vnc shared", true),
         allow_none: own && on("vnc allow none", false),
-        // JPEG where the file asks for it, by its quality (0, the least, to 9). Without,
-        // every picture is the server's to the bit.
-        jpeg: named.get_int("vnc quality").map(|q| q.clamp(0, 9) as u8),
+        require: require(&named),
+        // JPEG where the file asks for it, by its quality (0, the least, to 9). Without
+        // the key, or with a number above (10 is how the dialog writes "exact"), every
+        // picture is the server's to the bit.
+        jpeg: named.get_int("vnc quality").filter(|q| (0..=9).contains(q)).map(|q| q as u8),
+        // The same for how hard the server packs what it sends: 0 to 9, else its own.
+        compress: named.get_int("vnc compression").filter(|l| (0..=9).contains(l)).map(|l| l as u8),
+        encoding: encoding(&named),
         // The pointer in its remote shape, drawn here. Looking only, the pointer to see
         // is the remote one, where it is: the server draws it into the picture.
-        cursor: on("vnc local cursor", !view_only),
+        cursor: !view_only && on("vnc local cursor", true),
         view_only,
         // As for every protocol: a file from elsewhere shares it only if allowed to.
         clipboard: rdpfile::trust::Redirection::Clipboard.requested_by(&named),
@@ -127,8 +159,15 @@ impl Module for Start {
             eprintln!("vnc: view only: nothing typed, clicked or copied here is sent");
         }
         trace!(
-            "the picture {}; the pointer {}; the clipboard {}",
+            "the sign-in {}; the picture {}{}{}; the pointer {}; the clipboard {}",
+            match o.require {
+                rfb::Require::Any => "whatever the server offers",
+                rfb::Require::Encrypted => "encrypted only",
+                rfb::Require::Checked => "encrypted, with a server that shows who it is",
+            },
             o.jpeg.map_or("to the bit".to_string(), |q| format!("as JPEG where the server likes, quality {q} of 9")),
+            o.compress.map_or(String::new(), |l| format!(", compression {l} of 9")),
+            o.encoding.map_or(String::new(), |e| format!(", encoding {e} first")),
             if o.cursor { "in its remote shape, drawn here" } else { "drawn by the server, into the picture" },
             match (o.clipboard, o.view_only) {
                 (false, _) => "not shared",
@@ -526,11 +565,22 @@ mod tests {
         assert_eq!((d.jpeg, d.cursor, d.clipboard, d.view_only), (None, true, true, false));
         let more = options(&["f.rdp"], "full address:s:vnc://h\nvnc quality:i:6\nvnc local cursor:i:0\nredirectclipboard:i:0\n");
         assert_eq!((more.jpeg, more.cursor, more.clipboard), (Some(6), false, false));
-        assert_eq!(options(&["f.rdp"], "full address:s:vnc://h\nvnc quality:i:40\n").jpeg, Some(9));
-        // Looking only: the server draws its own pointer, unless the file says otherwise.
+        // A quality above 9 is "exact", as no key is; the compression level the same.
+        assert_eq!(options(&["f.rdp"], "full address:s:vnc://h\nvnc quality:i:10\n").jpeg, None);
+        assert_eq!(options(&["f.rdp"], "full address:s:vnc://h\nvnc quality:i:0\nvnc compression:i:9\n").jpeg, Some(0));
+        let packed = |text: &str| options(&["f.rdp"], &format!("full address:s:vnc://h\n{text}"));
+        assert_eq!((packed("").compress, packed("vnc compression:i:0\n").compress, packed("vnc compression:i:9\n").compress, packed("vnc compression:i:10\n").compress), (None, Some(0), Some(9), None));
+        // The encoding asked for first, by name; a name that is none of ours asks nothing.
+        assert_eq!((packed("").encoding, packed("vnc encoding:s:\n").encoding, packed("vnc encoding:s:lzw\n").encoding), (None, None, None));
+        assert_eq!((packed("vnc encoding:s:ZRLE\n").encoding, packed("vnc encoding:s: tight \n").encoding, packed("vnc encoding:s:hextile\n").encoding, packed("vnc encoding:s:raw\n").encoding), (Some(16), Some(7), Some(5), Some(0)));
+        // What the sign-in must give; a number that isn't one of the three asks the most.
+        use rfb::Require::{Any, Checked, Encrypted};
+        assert_eq!((packed("").require, packed("vnc security:i:0\n").require, packed("vnc security:i:1\n").require, packed("vnc security:i:2\n").require, packed("vnc security:i:7\n").require), (Any, Any, Encrypted, Checked, Checked));
+        // Looking only: the server draws its own pointer.
         let look = made(&["f.rdp"], "full address:s:vnc://h\nvnc view only:i:1\n");
         assert!(look.view_only() && look.options.view_only && !look.options.cursor && look.options.clipboard);
-        assert!(options(&["f.rdp"], "full address:s:vnc://h\nvnc view only:i:1\nvnc local cursor:i:1\n").cursor);
+        // Looking only, the pointer is the server's whatever the file says: ours moves nothing there.
+        assert!(!options(&["f.rdp"], "full address:s:vnc://h\nvnc view only:i:1\nvnc local cursor:i:1\n").cursor);
         assert!(!made(&["f.rdp"], "full address:s:vnc://h\n").view_only());
         // "No sign-in will do" is for a file of one's own to say.
         let none = "full address:s:vnc://h\nvnc allow none:i:1\n";
@@ -550,6 +600,8 @@ mod tests {
         assert_eq!(said(&["f.rdp"], all), ["View only", "Not shared", "Ignored"]);
         assert_eq!(said(&["f.rdp", "--trust-file"], all), ["View only", "Not shared", "WARNING"]);
         assert_eq!(said(&["/v:vnc://h"], "vnc allow none:i:1\n"), ["WARNING"]);
+        assert_eq!(said(&["f.rdp"], "full address:s:vnc://h\nvnc security:i:1\n"), ["Encrypted only"]);
+        assert_eq!(said(&["f.rdp"], "full address:s:vnc://h\nvnc security:i:2\nvnc view only:i:1\n"), ["View only", "Checked only"]);
     }
 
     #[test]

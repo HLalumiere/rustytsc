@@ -1,7 +1,7 @@
 //! The security types (RFC 6143, 7.2; the community specification for the rest): which
 //! we take, strongest first, and each one's exchange.
 use crate::error::{protocol, Error, Result};
-use crate::handshake::Options;
+use crate::handshake::{Options, Require};
 use crate::stream::{Certificate, Stream};
 use crate::wire::Wire;
 use remote::Credentials;
@@ -98,20 +98,33 @@ fn done(t: u8) -> bool {
     matches!(t, NONE | VNC_AUTHENTICATION | RA2 | RA2NE | VENCRYPT | DIFFIE_HELLMAN)
 }
 
-/// The strongest of `offered` that we do and may use: the order of the plan's list
-/// (VeNCrypt, RA2, RA2ne, Diffie-Hellman authentication, VNC authentication, None).
-pub(crate) fn choose(offered: &[u8], allow_none: bool) -> Option<u8> {
-    [VENCRYPT, RA2, RA2NE, DIFFIE_HELLMAN, VNC_AUTHENTICATION, NONE]
-        .into_iter()
-        .find(|&t| offered.contains(&t) && done(t) && (t != NONE || allow_none))
+/// Whether a type can give what the settings ask for: only VeNCrypt (by its type
+/// within, settled there) and RA2 encrypt the session, and each shows who the server is
+/// or can.
+fn meets(t: u8, require: Require) -> bool {
+    require == Require::Any || matches!(t, VENCRYPT | RA2)
 }
 
+/// The strongest of `offered` that we do and may use: the order of the plan's list
+/// (VeNCrypt, RA2, RA2ne, Diffie-Hellman authentication, VNC authentication, None).
+/// (One type is taken per connection: a VeNCrypt that then has nothing the settings
+/// allow ends it, even beside an RA2 that would have done.)
+pub(crate) fn choose(offered: &[u8], allow_none: bool, require: Require) -> Option<u8> {
+    [VENCRYPT, RA2, RA2NE, DIFFIE_HELLMAN, VNC_AUTHENTICATION, NONE]
+        .into_iter()
+        .find(|&t| offered.contains(&t) && done(t) && (t != NONE || allow_none) && meets(t, require))
+}
+
+/// What the settings ask for that a type doesn't give, as the end of "X, which ...".
+pub(crate) const NOT_ENCRYPTED: &str = "which doesn't encrypt the session, as this connection's settings ask";
+
 /// Why none of `offered` can be used: each type with what stands in its way.
-pub(crate) fn none_usable<T>(offered: &[u8], allow_none: bool) -> Result<T> {
+pub(crate) fn none_usable<T>(offered: &[u8], allow_none: bool, require: Require) -> Result<T> {
     let why = offered
         .iter()
         .map(|&t| match t {
             NONE if !allow_none => format!("{}, which this connection's settings don't allow", name(t)),
+            t if done(t) && !meets(t, require) => format!("{}, {NOT_ENCRYPTED}", name(t)),
             _ => format!("{}, which rustytsc doesn't do", name(t)),
         })
         .collect::<Vec<_>>()
@@ -150,20 +163,38 @@ mod tests {
 
     #[test]
     fn the_strongest_type_we_do_is_chosen() {
-        assert_eq!(choose(&[1, 2, 30, 6, 5, 19], true), Some(VENCRYPT));
-        assert_eq!(choose(&[1, 2, 30, 6, 5], true), Some(RA2));
-        assert_eq!(choose(&[1, 2, 30, 6], true), Some(RA2NE));
-        assert_eq!(choose(&[1, 2, 30], true), Some(DIFFIE_HELLMAN));
-        assert_eq!(choose(&[1, 2], true), Some(VNC_AUTHENTICATION));
-        assert_eq!(choose(&[2, 1], false), Some(VNC_AUTHENTICATION));
-        assert_eq!(choose(&[1], true), Some(NONE));
-        assert_eq!(choose(&[1], false), None);
-        assert_eq!(choose(&[16, 129], true), None);
+        assert_eq!(choose(&[1, 2, 30, 6, 5, 19], true, Require::Any), Some(VENCRYPT));
+        assert_eq!(choose(&[1, 2, 30, 6, 5], true, Require::Any), Some(RA2));
+        assert_eq!(choose(&[1, 2, 30, 6], true, Require::Any), Some(RA2NE));
+        assert_eq!(choose(&[1, 2, 30], true, Require::Any), Some(DIFFIE_HELLMAN));
+        assert_eq!(choose(&[1, 2], true, Require::Any), Some(VNC_AUTHENTICATION));
+        assert_eq!(choose(&[2, 1], false, Require::Any), Some(VNC_AUTHENTICATION));
+        assert_eq!(choose(&[1], true, Require::Any), Some(NONE));
+        assert_eq!(choose(&[1], false, Require::Any), None);
+        assert_eq!(choose(&[16, 129], true, Require::Any), None);
+    }
+
+    #[test]
+    fn settings_that_ask_for_encryption_leave_the_plain_types_out() {
+        for require in [Require::Encrypted, Require::Checked] {
+            assert_eq!(choose(&[1, 2, 30, 6, 5, 19], true, require), Some(VENCRYPT));
+            assert_eq!(choose(&[1, 2, 30, 6, 5], true, require), Some(RA2));
+            assert_eq!(choose(&[1, 2, 30, 6], true, require), None);
+        }
+        match none_usable::<()>(&[2, 6, 1, 77], false, Require::Encrypted) {
+            Err(Error::NoSecurity { why, .. }) => assert_eq!(
+                why,
+                "the server offers VNC authentication (2), which doesn't encrypt the session, as this connection's settings ask; RA2ne (6), \
+                 which doesn't encrypt the session, as this connection's settings ask; None (1), which this connection's settings don't \
+                 allow; type 77, which rustytsc doesn't do"
+            ),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
     fn what_stands_in_the_way_of_each_type_is_said() {
-        match none_usable::<()>(&[1, 129, 77], false) {
+        match none_usable::<()>(&[1, 129, 77], false, Require::Any) {
             Err(Error::NoSecurity { offered, why }) => {
                 assert_eq!(offered, [1, 129, 77]);
                 assert_eq!(

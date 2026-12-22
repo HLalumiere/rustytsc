@@ -29,6 +29,14 @@ pub const MAX_CUT_TEXT: usize = 16 << 20;
 pub const ENCODINGS: &[i32] =
     &[encoding::COPY_RECT, encoding::TIGHT, encoding::TIGHT_PNG, encoding::ZRLE, encoding::HEXTILE, encoding::RRE, encoding::RAW];
 
+/// [`ENCODINGS`] with `first` before the others. CopyRect stays where it is: it is no
+/// way to send pixels, and a server takes as its own the first encoding that is.
+fn ordered(first: Option<i32>) -> Vec<i32> {
+    let first = first.filter(|e| *e != encoding::COPY_RECT && ENCODINGS.contains(e));
+    let rest = ENCODINGS.iter().copied().filter(|e| *e != encoding::COPY_RECT && Some(*e) != first);
+    std::iter::once(encoding::COPY_RECT).chain(first).chain(rest).collect()
+}
+
 /// What the server sent.
 #[derive(Debug)]
 pub enum Event {
@@ -156,7 +164,8 @@ impl<S: Read + Write> Connection<S> {
         }
         extras.extend(pseudo::PSEUDO);
         extras.extend(opts.jpeg.iter().map(|q| encoding::JPEG_QUALITY_0 + i32::from((*q).min(9))));
-        wire.send(&client::set_encodings(&[ENCODINGS, &extras[..]].concat()))?;
+        extras.extend(opts.compress.iter().map(|l| encoding::COMPRESS_LEVEL_0 + i32::from((*l).min(9))));
+        wire.send(&client::set_encodings(&[&ordered(opts.encoding)[..], &extras[..]].concat()))?;
         Ok(Self {
             wire,
             version: h.version,
