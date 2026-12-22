@@ -714,6 +714,53 @@ into main when V2 is complete, on the user's go, as V1 was):
     refused and dropped, pointer shapes made and freed, each way a session ends,
     `disconnect` during a sign-in that waits and in the middle of a rectangle, and a
     session inside TLS.
+- **Step 6 is built:** the recorded streams, the tool that records them, and the fuzz
+  targets. With it V2's six steps are done; the merge waits for the user's go.
+  - **A session read from memory** (`replay.rs`, behind the test server's feature):
+    `replay(bytes, options)` runs the crate against a server's side of a session, with
+    what we write thrown away, and draws it. A recording is checked by its desktop's
+    size, its count of updates and the SHA-256 of the picture at its end.
+  - **The recorder** is the probe: `--record FILE` keeps every byte it reads (the
+    parser reads a field at a time, so a session that falls silent between two
+    messages leaves a file that ends there) and prints the file's line for the list.
+    A session inside TLS or RSA-AES can't be replayed, its keys being new each time:
+    the recordings sign in with VNC authentication or not at all.
+  - **Nine recorded streams** (`crates/rfb/tests/streams`, 544 KB, listed in
+    `streams.txt`), made by `scripts/rfb-record.sh` from Xvnc 1.13.1 and x11vnc
+    0.9.16 on a display of 320×240: a plaid root that changes colour twice while the
+    session runs, a window of text, a small fractal. Xvnc through Tight (with the
+    pointer's shape, a size of our asking and LastRect), ZRLE, Hextile, RRE, and JPEG
+    inside Tight; x11vnc (libvncserver's encoders, signed in to with VNC
+    authentication) through ZRLE (the pointer as pixels and a mask), Hextile, RRE,
+    and Tight with the display's own change of size. A recording is kept only if its
+    picture at the end is the one a new Raw connection then reads (x11vnc, which looks
+    at the screen from time to time, was once a change behind), and the script stops
+    if the machine's or the user's name is in a file. `cargo test` replays them all:
+    a decoder that draws something else is caught where no VNC server runs.
+  - **Bytes gone wrong, in `cargo test`:** fixed dice spoil a strict-server session
+    that has one of everything, and the smaller recordings (a byte changed, a piece
+    gone, said twice or made up, the end come early), and dice alone go to each
+    decoder and extension by its name, plain and inside zlib: some twenty thousand
+    sessions in two seconds, each of which must end in a picture or an error, with
+    every drawing step inside the surface. None panicked.
+  - **Fourteen fuzz targets** (`crates/rfb/fuzz`, run by `scripts/rfb-fuzz.sh`): a
+    package of its own for `cargo fuzz` (nightly Rust, libFuzzer), outside the
+    workspace, so the project's builds never see it. A whole session from the
+    server's first byte (seeded with the recorded streams), the messages after a
+    given handshake, one rectangle each of RRE, Hextile, ZRLE, Tight and TightPNG,
+    the pointer both ways, the screens, a message of the Extended Clipboard; and
+    three that put the fuzzer's bytes inside zlib (ZRLE's tiles, Tight's filtered
+    pixels, the clipboard's data), since a fuzzer finds its way by what each byte
+    reaches and rarely through a compressor's own format first (the plain ZRLE
+    target kept 18 inputs in 20 seconds, the one with its tiles inside zlib 604 in
+    30). A finding is a panic, 20 seconds on one input, memory past 3 GiB, or a
+    drawing step outside the surface. First run (2026-12-22): two minutes a target,
+    @@FUZZ@@.
+  - **Not done:** recordings from wayvnc and QEMU (neither is installed), so TightPNG
+    has none. The fuzzer is run by hand: it needs nightly Rust, which CI doesn't have.
+    The whole-session target says no to a certificate or a key nobody vouches for, so
+    what follows the server's key in RSA-AES, and everything inside TLS, isn't fuzzed
+    (the bytes there are OpenSSL's to read first).
 - **Checked against real servers (2026-12-22):** `scripts/rfb-servers.sh` starts
   TigerVNC's Xvnc (1.13.1) on a display of its own, with a still screen (a plaid root, a
   window with text, a fractal of many colours), and x11vnc (0.9.16, libvncserver's
@@ -780,7 +827,9 @@ into main when V2 is complete, on the user's go, as V1 was):
     by a reader that waits would hold the input back. So the one thread waits for the
     socket and the commands together, and reads in steps. A write still blocks it: a
     server that stops reading while we send holds the session until `disconnect` ends
-    the socket.
+    the socket. And the stream must be one descriptor, to wait on and to end
+    (`AsFd`): a TCP socket is one; an SSH child's two pipes, when they come, get a
+    socket pair in between.
   - A frame's id is our own count: RFB has none. Acknowledging it is what lets the next
     FramebufferUpdateRequest go out.
   - Zero padding, a true-colour format and each encoding once are our rules, stricter
