@@ -47,8 +47,9 @@ impl Ask for Printer {
         println!("asked: {} for {}", if name { "a name and a password" } else { "a password" }, rfb::security::name(security));
         Some(Credentials { username: self.user.clone(), domain: None, password: Some(self.password.clone()?) })
     }
-    fn certificate(&mut self, c: &Certificate) -> bool {
-        println!("asked: whether to go on with a certificate that didn't verify ({})", c.problem);
+    fn certificate(&mut self, _certificate: &Certificate) -> bool {
+        // (What the certificate says is the probe's to print.)
+        println!("asked: whether to go on with a certificate that didn't verify");
         self.trust
     }
     fn server_key(&mut self, k: &ServerKey) -> bool {
