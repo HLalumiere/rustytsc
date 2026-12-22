@@ -230,7 +230,7 @@ Cheapest layer first. Every live finding becomes a unit test, a recorded replay 
 - **Patch** (1.0.1, 1.0.2, ...): a merge that fixes or tidies without changing what rustytsc does for the user: bug fixes, optimizations, tests, docs.
 - **Minor** (1.1.0, 1.2.0, ...): a merge that adds something: a feature, a setting, a protocol, a new package.
 - **Major** (2.0.0): a change that breaks what users have: a command-line option, a setting or a file format older versions wrote that no longer works as before.
-- **Releases:** a release is a `vX.Y.Z` tag on main, made when the maintainer asks; CI builds the packages and publishes it. Merges in between raise the version and get no tag.
+- **Releases:** a release is a `vX.Y.Z` tag on main, made when the maintainer asks; CI publishes the packages main's run on that commit built and tested, and nothing if that run didn't pass. Merges in between raise the version and get no tag.
 
 Since 1.0.0: 1.0.1 (the docs on releases and supported versions; CI no longer marks a release as a beta; not tagged), 1.0.2 (the crash after a tooltip closed under the pointer, dialogs hidden behind the manager, the reviews' live checks).
 
