@@ -25,6 +25,8 @@
 #        session its protocol, and an RDP connection beside it stays RDP; other
 #        programs' files (TigerVNC's .vnc, Remmina's .remmina) come in by --import, and
 #        a .vnc file opens in the dialog as a new VNC connection;
+#   V3   (V5's too) the command line: rustytsc vnc://host:port, a .rustytsc file (as a
+#        file:// link too), a viewer's .vnc file, and a file rustytsc can't use;
 #   U5   a computer that can't be found: the error dialog, OK ends the app;
 #   U4   Cancel in the consent dialog: nothing connects, nothing is remembered;
 #   U24  the directory's password: set, lock, unlock with it (not the keyring), remove;
@@ -796,6 +798,47 @@ case_V2() {
     clean_log
 }
 
+# V3: connections of another protocol started from the command line (the fake session).
+# v3_run LABEL LINE TITLE ARG: the app started with ARG logs LINE and shows TITLE.
+v3_run() {
+    SESSION=$FAKE start_app "$4"
+    if wait_line "$2: connected" 15; then
+        pass "V3: $1 starts its session"
+        want "$2: its protocol is vnc"
+        wait_title "$3" 10 && pass "V3: $1: its window is named for the computer" || fail "V3: $1: windows: $(titles | tr '\n' ';')"
+        titles | grep -qx "rustytsc - Remote Desktop Connection" && fail "V3: $1: the connection dialog showed" || pass "V3: $1: no connection dialog"
+        close_session
+        ends 15
+    else
+        fail "V3: $1 didn't start a session"; tail -5 "$LOG"
+        kill "$APP" 2> /dev/null; ends 10
+    fi
+    clean_log
+}
+case_V3() {
+    case_dirs V3
+    printf 'rustytsc protocol:s:vnc\r\nfull address:s:iota.invalid:5901\r\nscreen mode id:i:1\r\n' > "$W/V3/wall one.rustytsc"
+    printf 'TigerVNC Configuration file Version 1.0\n\nServerName=kappa.invalid:4\n' > "$W/V3/tiger.vnc"
+    printf '[remmina]\nname=Shell\nprotocol=SSH\nserver=lambda.invalid\n' > "$W/V3/shell.remmina"
+    v3_run "vnc://theta.invalid:5902" "fake vnc://theta.invalid:5902" '^theta\.invalid:5902 - rustytsc$' "vnc://theta.invalid:5902"
+    cut -f1 "$W/V3/config/rustytsc/recent" 2> /dev/null | grep -qx "vnc://theta.invalid:5902" && pass "V3: the link is among the recent computers, with its protocol" \
+        || fail "V3: recent has $(tr '\n\t' ';|' < "$W/V3/config/rustytsc/recent" 2> /dev/null)"
+    v3_run "a .rustytsc file" "fake iota.invalid:5901" '^iota\.invalid:5901 - rustytsc$' "$W/V3/wall one.rustytsc"
+    v3_run "a file:// link to it" "fake iota.invalid:5901" '^iota\.invalid:5901 - rustytsc$' "file://$W/V3/wall%20one.rustytsc"
+    v3_run "a viewer's .vnc file" "fake kappa.invalid:5904" '^kappa\.invalid:5904 - rustytsc$' "$W/V3/tiger.vnc"
+    # A profile for a protocol rustytsc doesn't have: said, and nothing starts.
+    SESSION=$FAKE start_app "$W/V3/shell.remmina"
+    if wait_line "error shown: $W/V3/shell.remmina can't be used: it is a Remmina profile for SSH" 15 && wait_app_window 10; then
+        pass "V3: a Remmina profile for SSH says why it can't be used"
+        never "lambda.invalid: connected"
+        key 28
+        ends 10
+    else
+        fail "V3: no error for the SSH profile"; tail -5 "$LOG"; kill "$APP" 2> /dev/null; ends 10
+    fi
+    clean_log
+}
+
 # R16: Connect in an entry's editor leaves Default.rdp, recent and saved-files alone.
 case_R16() {
     case_dirs R16
@@ -1471,7 +1514,7 @@ case_U10() {
 }
 
 
-for c in U13 R21 U28 U11 R15 V1 V2 R16 U5 U4 U24 U2 U3 U1 U9 U18 U20 R7 U10 U7; do
+for c in U13 R21 U28 U11 R15 V1 V2 V3 R16 U5 U4 U24 U2 U3 U1 U9 U18 U20 R7 U10 U7; do
     run $c || continue
     echo "--- $c"
     APP= LOG=/dev/null

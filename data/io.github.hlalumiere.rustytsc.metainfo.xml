@@ -39,6 +39,8 @@
     <binary>rustytsc</binary>
     <binary>rustytsc-session</binary>
     <mediatype>application/x-rdp</mediatype>
+    <mediatype>application/x-rustytsc</mediatype>
+    <mediatype>x-scheme-handler/vnc</mediatype>
   </provides>
   <supports>
     <control>pointing</control>

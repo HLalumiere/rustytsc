@@ -6,7 +6,8 @@
 #   bash scripts/install-desktop.sh --user          # into ~/.local (desktops other than WSLg)
 #   sudo bash scripts/install-desktop.sh --uninstall
 #
-# The entry runs `rustytsc %f` (the launcher: the connection dialog, or with a file, a
+# The entry runs `rustytsc %u` (the launcher: the connection dialog, or with a file or a
+# vnc:// link, a
 # connection at once), so `rustytsc` must be on PATH, with `rustytsc-session` next to it
 # or on PATH too, for it to start anything (opening an .rdp file from a file manager).
 #

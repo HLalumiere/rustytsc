@@ -1,10 +1,18 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- .rdp files, so the desktop entry's MimeType opens them (shared-mime-info has no such type). -->
+<!-- .rdp files, so the desktop entry's MimeType opens them (shared-mime-info has no such
+     type), and rustytsc's own .rustytsc files: the same syntax, for a connection that
+     isn't RDP, which mstsc couldn't use. -->
 <mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
   <mime-type type="application/x-rdp">
     <comment>Remote Desktop Connection file</comment>
     <generic-icon name="text-x-generic"/>
     <sub-class-of type="text/plain"/>
     <glob pattern="*.rdp"/>
+  </mime-type>
+  <mime-type type="application/x-rustytsc">
+    <comment>rustytsc connection file</comment>
+    <generic-icon name="text-x-generic"/>
+    <sub-class-of type="text/plain"/>
+    <glob pattern="*.rustytsc"/>
   </mime-type>
 </mime-info>
