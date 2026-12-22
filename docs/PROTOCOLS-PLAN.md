@@ -55,6 +55,8 @@ All three are taken (the user, 2026-12-20); the reasoning stays for the record.
 
 ## Where RDP is tied in today
 
+As it was on 2026-12-20, before V1; what V1 changed is under "V1", Progress.
+
 | Layer | Where | How tied |
 |---|---|---|
 | Session process | `crates/session` (16.5k lines) | Uses `freerdp`'s types in about 20 files: `InputEvent`, `MouseButton`, `Rect`, `GfxFrame`/`GfxOp`, `ClipFormat`, `DisconnectReason`, `RailEvent`; `bridge.rs` implements `freerdp::Handler`; `main.rs` builds `freerdp::Settings` from an `.rdp` file. |
@@ -282,8 +284,10 @@ monitors, connection bar, keyboard capture, cursor, clipboard conversion
 already protocol-free), directory and its encryption.
 
 **The rule for the line:** a type or call goes into `remote` only when two protocols need
-it. Until the RFB crate exists, RDP's needs are a guess at the shape, so V1 is done
-alongside V2, with the RFB crate checking each piece, not before it.
+it. Until the RFB crate exists, RDP's needs are a guess at the shape, so V1 was to be
+done alongside V2, with the RFB crate checking each piece. Decided otherwise (the user,
+2026-12-21): V1 is finished, and merged, before V2 begins. What V1 guessed at is listed
+under Progress, for V2 to check.
 
 **Steps, each with every test passing** (commits on the branch; one merge into main
 when V1 is complete: the user, 2026-12-21):
@@ -297,70 +301,100 @@ when V1 is complete: the user, 2026-12-21):
 **Done when** every unit test and smoke script passes unchanged, with no new outside
 dependency, and rustytsc still builds with RDP alone.
 
-**Progress** (branch `v1-protocol-modules`, begun 2026-12-21):
-- **Step 1, built:** `crates/remote` has `Rect`, `InputEvent`, `MouseButton`, `GfxOp`,
-  `GfxFrame`, the pointer types, `ClipFormat`, `ClipboardEvent`, `Credentials`,
-  `CertificateInfo` and `CertificateDecision`. `freerdp` re-exports them, and the
-  session's code names them as `remote`'s: `render.rs`, `cursor.rs`, `app/host.rs`,
-  `app/multi.rs` and `app/relmouse.rs` no longer name `freerdp`.
-- **Step 2, built but for statistics:**
+**Progress** (branch `v1-protocol-modules`): all five steps built 2026-12-21. Not
+merged: the merge waits for the user's word (2026-12-21).
+
+- **Step 1:** `crates/remote`, with no protocol in it, has what a session shares with
+  any protocol: `InputEvent`, `MouseButton`, `Rect`, `GfxOp`, `GfxFrame`, `Frame` (the
+  picture drawn on the CPU), the pointer types, `ClipFormat`, `ClipboardEvent` and the
+  text formats' ids, `Credentials`, `CertificateInfo` and `CertificateDecision`, and
+  `Timing`. `freerdp` re-exports them, and the session's shared code names them as
+  `remote`'s.
+- **Step 2:**
   - `remote::Backend` is the connection as the session controls it: input, the
     clipboard's offer, request and answer, resize, monitor layout, frame
-    acknowledgement, show output, disconnect and join. `freerdp::SessionHandle`
-    implements it, and the session's `App` holds a `Box<dyn Backend>`.
-  - What only RDP has goes through `App::rdp()`, which gets RDP's handle back from the
-    Backend (`as_any`): RemoteApp commands and file copy (step 4 gives them their
-    enums), and statistics for now.
+    acknowledgement, show output, file copy, statistics, disconnect and join.
+    `freerdp::SessionHandle` implements it, and the session's `App` holds a
+    `Box<dyn Backend>`.
+  - `remote::Stats` is what the statistics overlay shows whatever the protocol: the
+    counters, and the codec and the transport as the module words them.
   - `remote::EndReason` is why a session ended, in the session's terms: local, ended by
     the server (a line for the log, and whether it was unexpected), or an error in
     words. `bridge.rs` makes it from FreeRDP's `DisconnectReason` and the ERRINFO code.
   - The events (`Event`, `ClipEvent`) and the state a connection shares with the
     Wayland thread (`Shared`) are in `session/src/events.rs`; `bridge.rs` is RDP's glue
-    alone: FreeRDP's `Handler`, which sends those events. `Timing` is `remote`'s (the
-    session's draw timings use it).
-  - 16 of the session's files still name `freerdp` (`events.rs` among them, for
-    RemoteApp's event until step 4), where 23 did before V1.
-- **Left of step 2:**
-  - Statistics in the trait. `freerdp::Stats` is RDP's (graphics pipeline commands, a
-    codec id, the UDP tunnel), and the overlay's words follow it: their shared shape is
-    set when the RFB crate has its counters (the rule for the line).
-- **Step 3, built:**
+    alone: FreeRDP's `Handler`, which sends those events.
+- **Step 3:**
   - `remote::Capabilities` has the eight of the table above; `Backend::capabilities`
     reports them, and RDP's are everything.
   - The session keeps them (`App::set_capabilities`) and tells the app, over hostproto
     (`ToApp::Capabilities`, version 8).
-  - **What reads them:** `resize`. A desktop that can't be resized is scaled to its view
-    instead, and the tab's and the session window's scaling menus leave "Resize the
-    Remote Desktop" out for it. It is the one item of the bar and the menus that a
-    connection may not be able to do today: the bar's buttons and the menus' other
-    items act on our side.
+  - **What reads them:** `resize` and `remote_app`. A desktop that can't be resized is
+    scaled to its view instead, and the tab's and the session window's scaling menus
+    leave "Resize the Remote Desktop" out for it: the one item of the bar and the menus
+    that a connection may not be able to do today (the bar's buttons and the menus'
+    other items act on our side). RemoteApp's events run only for a connection that has
+    RemoteApp.
   - **Not exercised end to end:** no module reports a capability off yet, so that path
     has unit tests only (the scaling a fixed desktop gets, the menu's choices, the bits
     over hostproto) until VNC brings a fixed desktop.
-  - The other seven get their readers with what they hide: RemoteApp, devices and the
-    gateway in steps 4 and 5, the rest with V2 and after.
-- **Step 4, begun:**
-  - The session's events carry what only RDP has as RDP's own enum:
-    `Event::Rdp(RdpEvent)`, with RemoteApp's events in it. `App::rdp_event` runs them
-    only for a connection whose capabilities have RemoteApp. `events.rs` no longer
-    names `freerdp`.
-  - `CF_TEXT`, `CF_OEMTEXT` and `CF_UNICODETEXT` are `remote`'s (every protocol's
-    clipboard is mapped onto Windows' format ids).
-  - 15 of the session's files still name `freerdp`.
-- **Left of step 4:**
-  - RDP's commands as an enum beside `RdpEvent` (RemoteApp's, file copy), in place of
-    the calls on the handle that `App::rdp()` gives.
-  - RDP's own files in one place in the session (RemoteApp's `app/rail.rs` and
-    `app/icons.rs`, the file copy's notice, the device listing, the gateway's and the
-    sign-in's prompts), so step 5's test can tell glue from interface by the path.
-  - The rest that names `freerdp` outside that glue: `Frame` (classic drawing's picture)
-    in `desktop.rs`, the sound output's trait in `sound.rs`, the statistics' codec name
-    in `app/overlay.rs`, the location's check in `cli.rs`, a test in `compositor.rs`.
-- **Left for later steps, with the reason:**
-  - `InputEvent::Key` has the scancode only. The keysym comes with V2, when the RFB
-    crate needs it.
-  - `AuthRequest` and `AuthReason` (the prompts) and `Frame` (GDI's drawn picture,
-    which only RDP has) stay in `freerdp`.
+- **Step 4:**
+  - What only RDP has crosses between the Wayland thread and RDP's glue as RDP's own
+    enums, both in `bridge.rs`: `Event::Rdp(RdpEvent)` one way, `RdpCommand` the other,
+    with RemoteApp's events and commands in them. `bridge::command` is the one place
+    that gets RDP's handle back from the Backend (`as_any`). The app's event loop hands
+    what it doesn't know to `module_event` in `app/rail.rs`.
+  - **The gateway:** the RD Gateway's messages are `session/src/gateway.rs`, RDP's
+    glue, out of `prompt.rs`. The credentials prompt takes `prompt::Request`, in
+    promptproto's terms (who the credentials are for); the bridge words RDP's
+    `AuthRequest` that way.
+  - **Devices:** the device listing (`--list-devices`) takes the USB devices a module
+    found, in its own type; `main.rs` gives it FreeRDP's.
+  - **Shared after all**, since the session's shared code takes them: `FileCopy` (the
+    clipboard's files, with `Copying` for the notice), `AudioOutput` (where a module's
+    decoded sound goes) and `Frame`.
+  - **What names `freerdp` in the session now**, 7 files where 23 did before V1: the
+    glue (`main.rs`, `bridge.rs`, `gateway.rs`, and RemoteApp's `app/rail.rs` and
+    `app/icons.rs`), `cli.rs` (mstsc's command line; the location's limits), and a
+    test in `render/compositor.rs` (FreeRDP's constants as the reference).
+- **Step 5:**
+  - `rdpfile::catalog::Protocol` (RDP alone) and `Setting::protocols`: every row is
+    RDP's. `Setting::applies_to` answers the interface's first question.
+  - The dialog shows a row only when it applies to the protocol of the connection it
+    holds (`model::shown`), in the pages and in the search. Groups and pages left
+    empty are hidden, as they were for the advanced settings.
+  - The test `interface_code_names_no_protocol` (in `rdpfile`'s catalog tests) fails
+    when `launcher/src` or `session/src/app` names a protocol, its module's crate or
+    its glue, outside the glue files (`app/rail.rs`, `app/icons.rs`). A glue file that
+    names nothing fails it too, so the list stays current.
+- **Guesses, for V2 to check** (decided 2026-12-21, the user: V1 is finished before V2
+  begins, so the RFB crate checks these after the fact, not alongside):
+  - `Stats`: whether RFB's counters fit the same lines (it has no round trip or
+    bandwidth measurement of its own).
+  - `FileCopy`, `AudioOutput` and `Frame`: only RDP uses them so far.
+  - `InputEvent::Key` has the scancode only; the keysym comes when RFB needs it.
+  - `prompt::Request` has promptproto's four kinds; VNC's password without a user
+    name is a fifth.
+  - Six capabilities have no reader yet (several monitors, sound, rich clipboard,
+    files, devices, the gateway): each gets one with what it hides.
+- **Not V1's, and where it comes:**
+  - A cargo feature for each module, and `main.rs` choosing the backend to start:
+    V3, when there is a second module.
+  - The file's `rustytsc protocol` key, the dialog's "Protocol" row and the pages
+    redrawn when it changes, each module's rows joined into the catalog at build time:
+    V4. Until then `Protocol::of_file` is RDP for every file.
+  - The wiki's "Protocols" column: V5.
+- **Checked by:** 670 unit tests (658 before V1) and clippy. On WSLg at 3862c52 (2026-12-22), CI's
+  `smoke` job run here, each script on a headless desktop of its own: all 17 scripts
+  passed (checks: test-server 5, tabs 22, prefs 14, session 60, launcher 190, shortcut
+  14, input 49, outputs 118, rt-server 82, clip 92, sound 63, display 84, gfx 63,
+  classic 50, devices 62, consent 41, reconnect 30), and the 34 unattended live cases.
+  The gfx script's system-FreeRDP case ran on a `--features system` build made from
+  this branch. Six checks skipped, for want of a PipeWire in WSL (the microphone's
+  streams, the tone heard at the sink, FreeRDP's own sound output, a bare PipeWire):
+  CI has one and requires them. One RemoteApp session on the Windows host (Notepad,
+  `--debug=rail`, read through its log): signed in, its window drawn, its commands
+  sent (Move, Activate), ended cleanly.
 
 ### V2. The RFB crate (weight 6)
 
@@ -572,8 +606,8 @@ folders and sound, which VNC lacks: in the same rows RDP uses.
 
 ## Order and size
 
-After 1.0: V1 and V2 together (the RFB crate needs nothing from the session, and it is
-what checks V1's shape), then V3, V4, V5 and V6, about 19 in all, with V7 as patch
+After 1.0: V1, then V2 (the RFB crate needs nothing from the session, and it is what
+checks V1's shape, after the fact: the user, 2026-12-21), then V3, V4, V5 and V6, about 19 in all, with V7 as patch
 merges after. Then SPICE: S1 to S6, about 14. V1 isn't done before 1.0: M4 and M5 still
 change the RDP code it would move.
 
