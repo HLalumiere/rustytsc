@@ -156,17 +156,6 @@ impl Drop for TtyMode {
     }
 }
 
-/// Show `text` on the terminal the prompts use, so it stays with its question even when
-/// stderr goes to a log (the live test runner); stderr without a terminal.
-pub(crate) fn tell(text: &str) {
-    match std::fs::OpenOptions::new().write(true).open("/dev/tty") {
-        Ok(mut t) => {
-            let _ = writeln!(t, "{text}");
-        }
-        Err(_) => eprintln!("{text}"),
-    }
-}
-
 /// A question for credentials, in promptproto's terms: a module's glue asks it for its
 /// protocol's sign-ins.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -182,6 +171,17 @@ pub struct Request {
     pub domain: Option<String>,
     /// What was given before wasn't accepted.
     pub retry: bool,
+}
+
+/// Show `text` on the terminal the prompts use, so it stays with its question even when
+/// stderr goes to a log (the live test runner); stderr without a terminal.
+pub(crate) fn tell(text: &str) {
+    match std::fs::OpenOptions::new().write(true).open("/dev/tty") {
+        Ok(mut t) => {
+            let _ = writeln!(t, "{text}");
+        }
+        Err(_) => eprintln!("{text}"),
+    }
 }
 
 /// Ask for credentials, pre-filled from the request: in the launcher's dialog when it
