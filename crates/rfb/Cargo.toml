@@ -1,0 +1,19 @@
+[package]
+name = "rfb"
+description = "The RFB protocol (VNC), client side: RFC 6143 and the community specification's extensions, strictly, with the picture as steps for the GPU"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+# The strict test server (`rfb::testserver`), for other crates' tests and the smoke
+# scripts; this crate's own tests always have it.
+testserver = []
+
+[dependencies]
+# The session's own types: the picture goes out as `remote::GfxOp`s.
+remote = { path = "../remote" }
+thiserror.workspace = true

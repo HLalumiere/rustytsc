@@ -1,0 +1,120 @@
+//! The client's messages (RFC 6143, 7.5), as their bytes.
+use crate::pixel::PixelFormat;
+
+/// Encodings (RFC 6143, 7.7).
+pub mod encoding {
+    pub const RAW: i32 = 0;
+    pub const COPY_RECT: i32 = 1;
+}
+
+/// SetPixelFormat (7.5.1).
+pub fn set_pixel_format(format: &PixelFormat) -> [u8; 20] {
+    let mut m = [0; 20];
+    m[4..].copy_from_slice(&format.bytes());
+    m
+}
+
+/// SetEncodings (7.5.2): the encodings we decode, the ones we would rather have first.
+pub fn set_encodings(encodings: &[i32]) -> Vec<u8> {
+    let count = u16::try_from(encodings.len()).expect("fewer than 65536 encodings");
+    let mut m = vec![2, 0];
+    m.extend_from_slice(&count.to_be_bytes());
+    for e in encodings {
+        m.extend_from_slice(&e.to_be_bytes());
+    }
+    m
+}
+
+/// FramebufferUpdateRequest (7.5.3).
+pub fn update_request(incremental: bool, x: u16, y: u16, width: u16, height: u16) -> [u8; 10] {
+    let mut m = [3, u8::from(incremental), 0, 0, 0, 0, 0, 0, 0, 0];
+    m[2..4].copy_from_slice(&x.to_be_bytes());
+    m[4..6].copy_from_slice(&y.to_be_bytes());
+    m[6..8].copy_from_slice(&width.to_be_bytes());
+    m[8..10].copy_from_slice(&height.to_be_bytes());
+    m
+}
+
+/// KeyEvent (7.5.4): a key by its X keysym.
+pub fn key(keysym: u32, down: bool) -> [u8; 8] {
+    let k = keysym.to_be_bytes();
+    [4, u8::from(down), 0, 0, k[0], k[1], k[2], k[3]]
+}
+
+/// PointerEvent (7.5.5). `buttons`: bit 0 left, 1 middle, 2 right, 3 and 4 the wheel up
+/// and down, 5 and 6 left and right.
+pub fn pointer(buttons: u8, x: u16, y: u16) -> [u8; 6] {
+    let (x, y) = (x.to_be_bytes(), y.to_be_bytes());
+    [5, buttons, x[0], x[1], y[0], y[1]]
+}
+
+/// ClientCutText (7.5.6): Latin-1 text, the only kind this message carries.
+pub fn cut_text(latin1: &[u8]) -> Vec<u8> {
+    let len = u32::try_from(latin1.len()).expect("less than 4 GiB of text");
+    let mut m = vec![6, 0, 0, 0];
+    m.extend_from_slice(&len.to_be_bytes());
+    m.extend_from_slice(latin1);
+    m
+}
+
+/// `text` as Latin-1, and whether all of it could be: a character Latin-1 lacks becomes
+/// "?". (Anything else goes through the Extended Clipboard, where the server has it.)
+pub fn latin1(text: &str) -> (Vec<u8>, bool) {
+    let mut whole = true;
+    let bytes = text
+        .chars()
+        .map(|c| {
+            u8::try_from(u32::from(c)).unwrap_or_else(|_| {
+                whole = false;
+                b'?'
+            })
+        })
+        .collect();
+    (bytes, whole)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Each message against the RFC's layout, byte for byte.
+
+    #[test]
+    fn set_pixel_format() {
+        let m = super::set_pixel_format(&PixelFormat::BGRX);
+        assert_eq!(m, [0, 0, 0, 0, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn set_encodings() {
+        assert_eq!(super::set_encodings(&[1, 0]), [2, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 0]);
+        // Pseudo-encodings are negative: two's complement.
+        assert_eq!(super::set_encodings(&[-239]), [2, 0, 0, 1, 0xff, 0xff, 0xff, 0x11]);
+        assert_eq!(super::set_encodings(&[]), [2, 0, 0, 0]);
+    }
+
+    #[test]
+    fn update_request() {
+        assert_eq!(super::update_request(false, 0, 0, 1024, 768), [3, 0, 0, 0, 0, 0, 4, 0, 3, 0]);
+        assert_eq!(super::update_request(true, 258, 3, 65535, 1), [3, 1, 1, 2, 0, 3, 0xff, 0xff, 0, 1]);
+    }
+
+    #[test]
+    fn key_event() {
+        // XK_Return, pressed; XK_a, released.
+        assert_eq!(key(0xff0d, true), [4, 1, 0, 0, 0, 0, 0xff, 0x0d]);
+        assert_eq!(key(0x61, false), [4, 0, 0, 0, 0, 0, 0, 0x61]);
+    }
+
+    #[test]
+    fn pointer_event() {
+        assert_eq!(pointer(0b101, 300, 2), [5, 5, 1, 44, 0, 2]);
+    }
+
+    #[test]
+    fn cut_text_is_latin1() {
+        assert_eq!(cut_text(b"hi"), [6, 0, 0, 0, 0, 0, 0, 2, b'h', b'i']);
+        assert_eq!(latin1("café"), (vec![b'c', b'a', b'f', 0xE9], true));
+        assert_eq!(latin1("a€b"), (vec![b'a', b'?', b'b'], false));
+    }
+}

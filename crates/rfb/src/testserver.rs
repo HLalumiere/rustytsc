@@ -1,0 +1,788 @@
+//! A strict RFB server, for tests: it follows RFC 6143 to the letter and stops at the
+//! first thing the client sends that the text doesn't allow (a version it wasn't offered,
+//! a security type that wasn't listed, a message it doesn't know, a request outside the
+//! desktop), saying what. A test fails on that with [`Report::strict`].
+//!
+//! Where the RFC leaves a client free and this crate isn't, the server holds the client
+//! to the crate's own rule and says so: padding is zero, the pixel format asked for is
+//! true colour, an encoding is named once.
+//!
+//! It keeps a framebuffer and plays a script ([`Step`]): a full update for each request
+//! that isn't incremental, the script's next [`Step::Update`] for each that is, never an
+//! update nobody asked for, and pixels in the format the client set (in its own, which
+//! isn't ours, if the client set none). What a client should show at the end is
+//! [`Report::framebuffer`]; [`Canvas`] draws a client's GPU steps, to compare.
+//!
+//! **The misbehaving mode** ([`Fault`]): a well-formed session up to one malformed or
+//! truncated message, which the client must refuse cleanly: an error, no panic, no wait,
+//! no memory spent on a length the server made up.
+use crate::pixel::PixelFormat;
+use remote::{GfxFrame, GfxOp};
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::time::Duration;
+
+/// The encodings and pseudo-encodings written down (RFC 6143, 7.7 and 7.8, and the
+/// community specification's list) that a client of ours may ever ask for. Anything else
+/// in SetEncodings is a violation.
+pub const DOCUMENTED: &[i32] = &[
+    0, 1, 2, 5, 7, 16, 50, -223, -224, -239, -258, -260, -261, -308, -312, -313, -314, -316, 0x574d5664, -1063131698,
+];
+
+/// How the server answers a client it turns away.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refuse {
+    /// No security types, and why (RFC 6143, 7.1.2).
+    AtTypes(String),
+    /// A failed SecurityResult (7.1.3); the reason is sent in 3.8 only.
+    AtResult(String),
+}
+
+/// One thing the server does, in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    /// A FramebufferUpdate with these rectangles, sent once the client has asked for an
+    /// incremental update.
+    Update(Vec<Draw>),
+    /// Bell.
+    Bell,
+    /// ServerCutText with these bytes (Latin-1).
+    CutText(Vec<u8>),
+    /// SetColourMapEntries with this many colours: allowed at any time, and nothing to a
+    /// client that asked for true colour.
+    ColourMap(u16),
+    /// Hang up.
+    Close,
+}
+
+/// One rectangle of an update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Draw {
+    /// New pixels (a pattern of `seed`), sent Raw.
+    Raw { x: u16, y: u16, width: u16, height: u16, seed: u32 },
+    /// The pixels now at `from`, sent CopyRect.
+    Copy { x: u16, y: u16, width: u16, height: u16, from: (u16, u16) },
+}
+
+/// The one thing a misbehaving server does wrong. Those of the handshake come at their
+/// place in it; the others answer the client's first FramebufferUpdateRequest. The server
+/// then waits for the client to hang up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fault {
+    /// Twelve bytes that aren't a ProtocolVersion.
+    NotRfb,
+    /// RFB 3.2.
+    OldVersion,
+    /// Half a ProtocolVersion.
+    TruncatedVersion,
+    /// A refusal whose reason stops short of its length.
+    TruncatedReason,
+    /// A refusal whose reason claims 4 GiB.
+    HugeReason,
+    /// A SecurityResult that is none of the values there are.
+    BadResult,
+    /// A desktop name that claims 2 GiB.
+    HugeName,
+    /// A ServerInit with 24 bits per pixel.
+    BadPixelFormat,
+    /// A ServerInit for a desktop of 65535×65535.
+    HugeDesktop,
+    /// A ServerInit for a desktop with no width.
+    EmptyDesktop,
+    /// A rectangle that passes the desktop's edge.
+    RectOutside,
+    /// A rectangle in an encoding the client didn't ask for.
+    UnaskedEncoding,
+    /// A message type there isn't.
+    UnknownMessage,
+    /// A Raw rectangle that stops in its pixels.
+    TruncatedRaw,
+    /// A CopyRect from past the desktop's edge.
+    CopyFromOutside,
+    /// An update that announces three rectangles and holds one.
+    TruncatedUpdate,
+    /// A clipboard text that claims 4 GiB and holds a kilobyte.
+    HugeCutText,
+    /// A colour map that stops short.
+    TruncatedColourMap,
+}
+
+/// A message the client sent after ClientInit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Message {
+    SetPixelFormat(PixelFormat),
+    SetEncodings(Vec<i32>),
+    UpdateRequest { incremental: bool, x: u16, y: u16, width: u16, height: u16 },
+    Key { keysym: u32, down: bool },
+    Pointer { buttons: u8, x: u16, y: u16 },
+    CutText(Vec<u8>),
+}
+
+/// What the server saw.
+#[derive(Debug, Default)]
+pub struct Report {
+    /// The first thing the client did that the texts don't allow; the server stopped
+    /// there.
+    pub violation: Option<String>,
+    /// The client's ProtocolVersion.
+    pub version: Option<[u8; 12]>,
+    /// The security type the client chose (3.7 and 3.8), or was given (3.3).
+    pub chosen: Option<u8>,
+    /// ClientInit's shared flag.
+    pub shared: Option<bool>,
+    /// Every message after ClientInit, in order.
+    pub messages: Vec<Message>,
+    /// The script was played to its end.
+    pub played: bool,
+    /// The desktop as a client should show it: BGRA, alpha 255, rows packed.
+    pub framebuffer: Vec<u8>,
+}
+
+impl Report {
+    /// The report of a client that broke no rule, or a panic with the rule it broke.
+    #[track_caller]
+    pub fn strict(self) -> Self {
+        if let Some(v) = &self.violation {
+            panic!("the strict server stopped: the client {v}");
+        }
+        self
+    }
+
+    /// The pixel format the client set last, and the encodings.
+    pub fn format(&self) -> Option<PixelFormat> {
+        self.messages.iter().rev().find_map(|m| if let Message::SetPixelFormat(f) = m { Some(*f) } else { None })
+    }
+    pub fn encodings(&self) -> Option<&[i32]> {
+        self.messages.iter().rev().find_map(|m| if let Message::SetEncodings(e) = m { Some(&e[..]) } else { None })
+    }
+}
+
+/// The server: what it announces, and what it does.
+#[derive(Debug, Clone)]
+pub struct Server {
+    /// Its ProtocolVersion message.
+    pub version: [u8; 12],
+    /// The security types it offers (3.3: the first is the one it decides on).
+    pub security: Vec<u8>,
+    pub refuse: Option<Refuse>,
+    pub width: u16,
+    pub height: u16,
+    pub name: Vec<u8>,
+    /// Its own pixel format: what its pixels come in until the client sets one.
+    pub format: PixelFormat,
+    /// The desktop's first picture is a pattern of this.
+    pub seed: u32,
+    pub script: Vec<Step>,
+    pub fault: Option<Fault>,
+}
+
+impl Default for Server {
+    /// RFB 3.8 with security type None, a 64×48 desktop in 16-bit big-endian 5-6-5 (so
+    /// a client that reads pixels without setting its format shows the wrong picture).
+    fn default() -> Self {
+        Self {
+            version: *b"RFB 003.008\n",
+            security: vec![1],
+            refuse: None,
+            width: 64,
+            height: 48,
+            name: b"test desktop".to_vec(),
+            format: PixelFormat {
+                bits_per_pixel: 16,
+                depth: 16,
+                big_endian: true,
+                true_colour: true,
+                red_max: 31,
+                green_max: 63,
+                blue_max: 31,
+                red_shift: 11,
+                green_shift: 5,
+                blue_shift: 0,
+            },
+            seed: 1,
+            script: Vec::new(),
+            fault: None,
+        }
+    }
+}
+
+/// Why the server stopped serving.
+enum Stop {
+    /// The client broke a rule.
+    Violation(String),
+    /// The client hung up between two messages, or the server is done.
+    End,
+}
+
+type Served<T> = Result<T, Stop>;
+
+fn violation<T>(text: impl Into<String>) -> Served<T> {
+    Err(Stop::Violation(text.into()))
+}
+
+/// The stream, read a whole field at a time.
+struct Io<S> {
+    stream: S,
+}
+
+impl<S: Read + Write> Io<S> {
+    /// `buf.len()` bytes. The stream's end before the first is the client hanging up
+    /// (allowed where `start` says a message starts); after it, half a message.
+    fn need(&mut self, buf: &mut [u8], start: bool, what: &str) -> Served<()> {
+        let mut got = 0;
+        while got < buf.len() {
+            match self.stream.read(&mut buf[got..]) {
+                Ok(0) if got == 0 && start => return Err(Stop::End),
+                Ok(0) => return violation(format!("hung up in the middle of {what}")),
+                Ok(n) => got += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    return violation(format!("neither sent {what} nor hung up"));
+                }
+                Err(_) => return Err(Stop::End),
+            }
+        }
+        Ok(())
+    }
+    fn array<const N: usize>(&mut self, start: bool, what: &str) -> Served<[u8; N]> {
+        let mut b = [0; N];
+        self.need(&mut b, start, what)?;
+        Ok(b)
+    }
+    /// A client that hung up doesn't read: the end, not an error.
+    fn send(&mut self, bytes: &[u8]) -> Served<()> {
+        self.stream.write_all(bytes).and_then(|()| self.stream.flush()).map_err(|_| Stop::End)
+    }
+    /// Wait for the client to hang up, reading what it still sends.
+    fn drain<T>(&mut self) -> Served<T> {
+        let mut sink = [0u8; 4096];
+        while matches!(self.stream.read(&mut sink), Ok(n) if n > 0) {}
+        Err(Stop::End)
+    }
+}
+
+/// The server's desktop.
+struct Framebuffer {
+    width: usize,
+    height: usize,
+    bgra: Vec<u8>,
+}
+
+/// The pattern's colour (B, G, R) at a place: every pixel differs from its neighbours,
+/// so a rectangle a pixel off, or rows swapped, shows.
+fn colour(seed: u32, x: usize, y: usize) -> [u8; 3] {
+    let v = (x as u32).wrapping_mul(0x9E37_79B1) ^ (y as u32).wrapping_mul(0x85EB_CA6B) ^ seed.wrapping_mul(0xC2B2_AE35);
+    let v = (v ^ (v >> 15)).wrapping_mul(0x27D4_EB2F);
+    let v = v ^ (v >> 13);
+    [v as u8, (v >> 8) as u8, (v >> 16) as u8]
+}
+
+impl Framebuffer {
+    fn new(width: u16, height: u16, seed: u32) -> Self {
+        let mut f = Self { width: width.into(), height: height.into(), bgra: vec![0xff; usize::from(width) * usize::from(height) * 4] };
+        f.paint(0, 0, f.width, f.height, seed);
+        f
+    }
+    fn paint(&mut self, x: usize, y: usize, w: usize, h: usize, seed: u32) {
+        assert!(x + w <= self.width && y + h <= self.height, "the script draws outside the desktop");
+        for row in y..y + h {
+            for col in x..x + w {
+                let at = (row * self.width + col) * 4;
+                self.bgra[at..at + 3].copy_from_slice(&colour(seed, col, row));
+            }
+        }
+    }
+    fn copy(&mut self, from: (usize, usize), to: (usize, usize), w: usize, h: usize) {
+        assert!(from.0 + w <= self.width && from.1 + h <= self.height, "the script copies from outside the desktop");
+        assert!(to.0 + w <= self.width && to.1 + h <= self.height, "the script copies to outside the desktop");
+        let before = self.bgra.clone();
+        for row in 0..h {
+            let src = ((from.1 + row) * self.width + from.0) * 4;
+            let dst = ((to.1 + row) * self.width + to.0) * 4;
+            self.bgra[dst..dst + w * 4].copy_from_slice(&before[src..src + w * 4]);
+        }
+    }
+    /// The rectangle's pixels as the wire has them in `format` (RFC 6143, 7.4).
+    fn pixels(&self, x: usize, y: usize, w: usize, h: usize, format: &PixelFormat) -> Vec<u8> {
+        let mut out = Vec::with_capacity(w * h * usize::from(format.bits_per_pixel / 8));
+        let scale = |c: u8, max: u16| u32::from(c) * u32::from(max) / 255;
+        for row in y..y + h {
+            for col in x..x + w {
+                let at = (row * self.width + col) * 4;
+                let (b, g, r) = (self.bgra[at], self.bgra[at + 1], self.bgra[at + 2]);
+                let mut v = scale(r, format.red_max) << format.red_shift
+                    | scale(g, format.green_max) << format.green_shift
+                    | scale(b, format.blue_max) << format.blue_shift;
+                if format.bits_per_pixel == 32 && format.depth <= 24 {
+                    // The bits no colour uses mean nothing: a client mustn't read them.
+                    let used = u32::from(format.red_max) << format.red_shift
+                        | u32::from(format.green_max) << format.green_shift
+                        | u32::from(format.blue_max) << format.blue_shift;
+                    v |= 0x5a5a_5a5a & !used;
+                }
+                match (format.bits_per_pixel, format.big_endian) {
+                    (8, _) => out.push(v as u8),
+                    (16, true) => out.extend_from_slice(&(v as u16).to_be_bytes()),
+                    (16, false) => out.extend_from_slice(&(v as u16).to_le_bytes()),
+                    (_, true) => out.extend_from_slice(&v.to_be_bytes()),
+                    (_, false) => out.extend_from_slice(&v.to_le_bytes()),
+                }
+            }
+        }
+        out
+    }
+}
+
+/// A rectangle's header (RFC 6143, 7.6.1).
+fn rect(x: usize, y: usize, w: usize, h: usize, encoding: i32) -> Vec<u8> {
+    let mut m = Vec::with_capacity(12);
+    for v in [x, y, w, h] {
+        m.extend_from_slice(&(v as u16).to_be_bytes());
+    }
+    m.extend_from_slice(&encoding.to_be_bytes());
+    m
+}
+
+/// The session's state after the handshake.
+struct Session {
+    fb: Framebuffer,
+    /// The format the client's pixels go out in.
+    format: PixelFormat,
+    encodings: Vec<i32>,
+    /// An incremental FramebufferUpdateRequest not answered yet.
+    asked: bool,
+}
+
+impl Server {
+    /// A connected pair of streams, each giving up after ten seconds of silence, so a
+    /// test that would hang fails instead.
+    pub fn pair() -> (UnixStream, UnixStream) {
+        let (a, b) = UnixStream::pair().expect("a socket pair");
+        for s in [&a, &b] {
+            s.set_read_timeout(Some(Duration::from_secs(10))).expect("a read timeout");
+            s.set_write_timeout(Some(Duration::from_secs(10))).expect("a write timeout");
+        }
+        (a, b)
+    }
+
+    /// Serve one client on a thread of its own: the client's end, and the report once
+    /// the client has hung up.
+    pub fn spawn(self) -> (UnixStream, std::thread::JoinHandle<Report>) {
+        let (ours, theirs) = Self::pair();
+        (theirs, std::thread::spawn(move || self.run(ours)))
+    }
+
+    /// Serve one client on `stream`, until it hangs up, breaks a rule or the script
+    /// says [`Step::Close`].
+    pub fn run<S: Read + Write>(self, stream: S) -> Report {
+        let mut report = Report::default();
+        let mut session = Session {
+            fb: Framebuffer::new(self.width, self.height, self.seed),
+            format: self.format,
+            encodings: Vec::new(),
+            asked: false,
+        };
+        let mut io = Io { stream };
+        if let Err(Stop::Violation(v)) = self.serve(&mut io, &mut report, &mut session) {
+            report.violation = Some(v);
+        }
+        report.framebuffer = session.fb.bgra;
+        report
+    }
+
+    fn serve<S: Read + Write>(&self, io: &mut Io<S>, report: &mut Report, s: &mut Session) -> Served<()> {
+        let minor = self.versions(io, report)?;
+        self.security(io, report, minor)?;
+
+        // 7.3.1 and 7.3.2: ClientInit, ServerInit.
+        let [shared] = io.array(true, "ClientInit")?;
+        report.shared = Some(shared != 0);
+        let mut init = Vec::new();
+        let (width, height) = match self.fault {
+            Some(Fault::HugeDesktop) => (65535, 65535),
+            Some(Fault::EmptyDesktop) => (0, self.height),
+            _ => (self.width, self.height),
+        };
+        init.extend_from_slice(&width.to_be_bytes());
+        init.extend_from_slice(&height.to_be_bytes());
+        let mut format = self.format.bytes();
+        if self.fault == Some(Fault::BadPixelFormat) {
+            format[0] = 24;
+        }
+        init.extend_from_slice(&format);
+        if self.fault == Some(Fault::HugeName) {
+            init.extend_from_slice(&0x7fff_ffffu32.to_be_bytes());
+            init.extend_from_slice(b"a name that never ends");
+        } else {
+            init.extend_from_slice(&(self.name.len() as u32).to_be_bytes());
+            init.extend_from_slice(&self.name);
+        }
+        io.send(&init)?;
+        if matches!(self.fault, Some(Fault::HugeDesktop | Fault::EmptyDesktop | Fault::BadPixelFormat | Fault::HugeName)) {
+            return io.drain();
+        }
+
+        // 7.5 and 7.6: the script, each update waiting for its request.
+        for step in &self.script {
+            match step {
+                Step::Update(draws) => {
+                    while !s.asked {
+                        self.message(io, report, s)?;
+                    }
+                    s.asked = false;
+                    let mut m = vec![0, 0];
+                    m.extend_from_slice(&(draws.len() as u16).to_be_bytes());
+                    for d in draws {
+                        match *d {
+                            Draw::Raw { x, y, width, height, seed } => {
+                                let (x, y, w, h) = (x.into(), y.into(), width.into(), height.into());
+                                s.fb.paint(x, y, w, h, seed);
+                                m.extend(rect(x, y, w, h, 0));
+                                m.extend(s.fb.pixels(x, y, w, h, &s.format));
+                            }
+                            Draw::Copy { x, y, width, height, from } => {
+                                if !s.encodings.contains(&1) {
+                                    return violation("never asked for CopyRect, which the script draws with");
+                                }
+                                let (x, y, w, h) = (x.into(), y.into(), width.into(), height.into());
+                                s.fb.copy((from.0.into(), from.1.into()), (x, y), w, h);
+                                m.extend(rect(x, y, w, h, 1));
+                                m.extend_from_slice(&from.0.to_be_bytes());
+                                m.extend_from_slice(&from.1.to_be_bytes());
+                            }
+                        }
+                    }
+                    io.send(&m)?;
+                }
+                Step::Bell => io.send(&[2])?,
+                Step::CutText(text) => {
+                    let mut m = vec![3, 0, 0, 0];
+                    m.extend_from_slice(&(text.len() as u32).to_be_bytes());
+                    m.extend_from_slice(text);
+                    io.send(&m)?;
+                }
+                Step::ColourMap(colours) => {
+                    let mut m = vec![1, 0, 0, 0];
+                    m.extend_from_slice(&colours.to_be_bytes());
+                    m.extend((0..usize::from(*colours) * 6).map(|i| i as u8));
+                    io.send(&m)?;
+                }
+                Step::Close => return Err(Stop::End),
+            }
+        }
+        report.played = true;
+        loop {
+            self.message(io, report, s)?;
+        }
+    }
+
+    /// 7.1.1: the versions. Returns the minor version the client chose (3, 7 or 8).
+    fn versions<S: Read + Write>(&self, io: &mut Io<S>, report: &mut Report) -> Served<u32> {
+        match self.fault {
+            Some(Fault::NotRfb) => {
+                io.send(b"SSH-2.0-Open")?;
+                return io.drain();
+            }
+            Some(Fault::OldVersion) => {
+                io.send(b"RFB 003.002\n")?;
+                return io.drain();
+            }
+            Some(Fault::TruncatedVersion) => {
+                io.send(b"RFB 0")?;
+                return Err(Stop::End);
+            }
+            _ => io.send(&self.version)?,
+        }
+        let theirs: [u8; 12] = io.array(true, "its ProtocolVersion")?;
+        report.version = Some(theirs);
+        let minor = match &theirs {
+            b"RFB 003.003\n" => 3,
+            b"RFB 003.007\n" => 7,
+            b"RFB 003.008\n" => 8,
+            other => return violation(format!("answered with the version {:?}, which isn't 3.3, 3.7 or 3.8", String::from_utf8_lossy(other))),
+        };
+        let number = |b: &[u8]| std::str::from_utf8(b).ok().and_then(|s| s.parse::<u32>().ok()).expect("the test server's own version");
+        let ours = (number(&self.version[4..7]), number(&self.version[8..11]));
+        if (3, minor) > ours {
+            return violation(format!("answered with version 3.{minor}, above the server's {}.{}", ours.0, ours.1));
+        }
+        Ok(minor)
+    }
+
+    /// 7.1.2 and 7.1.3: the security type and its result.
+    fn security<S: Read + Write>(&self, io: &mut Io<S>, report: &mut Report, minor: u32) -> Served<()> {
+        let reason = |text: &str| {
+            let mut m = (text.len() as u32).to_be_bytes().to_vec();
+            m.extend_from_slice(text.as_bytes());
+            m
+        };
+        // The refusals, well formed and not.
+        let refusal = match (&self.refuse, self.fault) {
+            (_, Some(Fault::TruncatedReason)) => Some([&100u32.to_be_bytes()[..], b"too many"].concat()),
+            (_, Some(Fault::HugeReason)) => Some([&u32::MAX.to_be_bytes()[..], b"no"].concat()),
+            (Some(Refuse::AtTypes(text)), _) => Some(reason(text)),
+            _ => None,
+        };
+        if let Some(refusal) = refusal {
+            // No types: a zero count, or 3.3's zero type.
+            io.send(if minor == 3 { &[0, 0, 0, 0] } else { &[0] })?;
+            io.send(&refusal)?;
+            return if self.fault == Some(Fault::TruncatedReason) { Err(Stop::End) } else { io.drain() };
+        }
+        let chosen = if minor == 3 {
+            // 3.3: the server decides.
+            io.send(&u32::from(self.security[0]).to_be_bytes())?;
+            self.security[0]
+        } else {
+            io.send(&[self.security.len() as u8])?;
+            io.send(&self.security)?;
+            let [chosen] = io.array(true, "its security type")?;
+            if !self.security.contains(&chosen) {
+                return violation(format!("chose security type {chosen}, which wasn't offered"));
+            }
+            chosen
+        };
+        report.chosen = Some(chosen);
+        if chosen != 1 {
+            // A 3.3 client that won't do the type hangs up, which is its right.
+            if minor == 3 {
+                return io.drain();
+            }
+            return violation(format!("chose security type {chosen}, which the test server can't do yet"));
+        }
+        // After None, a SecurityResult comes in 3.8 only.
+        if minor == 8 {
+            if self.fault == Some(Fault::BadResult) {
+                io.send(&7u32.to_be_bytes())?;
+                return io.drain();
+            }
+            if let Some(Refuse::AtResult(text)) = &self.refuse {
+                io.send(&1u32.to_be_bytes())?;
+                io.send(&reason(text))?;
+                return io.drain();
+            }
+            io.send(&0u32.to_be_bytes())?;
+        }
+        Ok(())
+    }
+
+    /// One message of the client's (RFC 6143, 7.5), checked and answered.
+    fn message<S: Read + Write>(&self, io: &mut Io<S>, report: &mut Report, s: &mut Session) -> Served<()> {
+        let (width, height) = (u32::from(self.width), u32::from(self.height));
+        let [kind] = io.array(true, "a message")?;
+        let be16 = |b: &[u8]| u16::from_be_bytes([b[0], b[1]]);
+        match kind {
+            // 7.5.1
+            0 => {
+                let b: [u8; 19] = io.array(false, "SetPixelFormat")?;
+                if b[..3] != [0; 3] || b[16..] != [0; 3] {
+                    return violation("sent SetPixelFormat with padding that isn't zero");
+                }
+                let bytes: [u8; 16] = b[3..].try_into().expect("16 bytes");
+                let Ok(f) = PixelFormat::parse(&bytes) else {
+                    return violation(format!("set a pixel format the protocol doesn't have: {bytes:?}"));
+                };
+                if !f.true_colour {
+                    return violation("set a pixel format with a colour map, which no client of ours asks for");
+                }
+                let mut seen = 0u32;
+                for (max, shift) in [(f.red_max, f.red_shift), (f.green_max, f.green_shift), (f.blue_max, f.blue_shift)] {
+                    // "= 2^n - 1 where n is the number of bits used" for the colour.
+                    if shift >= 32 {
+                        return violation(format!("set a pixel format with a shift of {shift}"));
+                    }
+                    let bits = u32::from(max) + 1;
+                    let mask = (u64::from(max) << shift) as u32;
+                    if !bits.is_power_of_two() || u64::from(max) << shift >= 1 << f.bits_per_pixel || seen & mask != 0 {
+                        return violation(format!("set a pixel format whose colours don't fit its pixel: {f:?}"));
+                    }
+                    seen |= mask;
+                }
+                s.format = f;
+                report.messages.push(Message::SetPixelFormat(f));
+            }
+            // 7.5.2
+            2 => {
+                let b: [u8; 3] = io.array(false, "SetEncodings")?;
+                if b[0] != 0 {
+                    return violation("sent SetEncodings with padding that isn't zero");
+                }
+                let mut list = Vec::new();
+                for _ in 0..be16(&b[1..]) {
+                    let e = i32::from_be_bytes(io.array(false, "SetEncodings")?);
+                    if !DOCUMENTED.contains(&e) {
+                        return violation(format!("asked for encoding {e}, which no text we follow describes"));
+                    }
+                    if list.contains(&e) {
+                        return violation(format!("asked for encoding {e} twice"));
+                    }
+                    list.push(e);
+                }
+                s.encodings.clone_from(&list);
+                report.messages.push(Message::SetEncodings(list));
+            }
+            // 7.5.3
+            3 => {
+                let b: [u8; 9] = io.array(false, "FramebufferUpdateRequest")?;
+                let (x, y, w, h) = (be16(&b[1..]), be16(&b[3..]), be16(&b[5..]), be16(&b[7..]));
+                if b[0] > 1 {
+                    return violation(format!("sent FramebufferUpdateRequest with an incremental flag of {}", b[0]));
+                }
+                if w == 0 || h == 0 || u32::from(x) + u32::from(w) > width || u32::from(y) + u32::from(h) > height {
+                    return violation(format!("asked for an update of {w}×{h} at {x},{y}, which isn't inside the {width}×{height} desktop"));
+                }
+                report.messages.push(Message::UpdateRequest { incremental: b[0] == 1, x, y, width: w, height: h });
+                if self.fault.is_some() {
+                    return self.misbehave(io, s);
+                }
+                if b[0] == 1 {
+                    s.asked = true;
+                } else {
+                    // All of it, at once, in two rectangles where there is room for two.
+                    let (x, y, w, h) = (usize::from(x), usize::from(y), usize::from(w), usize::from(h));
+                    let top = h.div_ceil(2);
+                    let parts: Vec<_> = [(y, top), (y + top, h - top)].into_iter().filter(|p| p.1 > 0).collect();
+                    let mut m = vec![0, 0];
+                    m.extend_from_slice(&(parts.len() as u16).to_be_bytes());
+                    for (py, ph) in parts {
+                        m.extend(rect(x, py, w, ph, 0));
+                        m.extend(s.fb.pixels(x, py, w, ph, &s.format));
+                    }
+                    io.send(&m)?;
+                }
+            }
+            // 7.5.4
+            4 => {
+                let b: [u8; 7] = io.array(false, "KeyEvent")?;
+                let keysym = u32::from_be_bytes([b[3], b[4], b[5], b[6]]);
+                if b[0] > 1 {
+                    return violation(format!("sent KeyEvent with a down flag of {}", b[0]));
+                }
+                if b[1..3] != [0; 2] {
+                    return violation("sent KeyEvent with padding that isn't zero");
+                }
+                if keysym == 0 {
+                    return violation("sent KeyEvent with no keysym");
+                }
+                report.messages.push(Message::Key { keysym, down: b[0] == 1 });
+            }
+            // 7.5.5
+            5 => {
+                let b: [u8; 5] = io.array(false, "PointerEvent")?;
+                let (x, y) = (be16(&b[1..]), be16(&b[3..]));
+                if u32::from(x) >= width || u32::from(y) >= height {
+                    return violation(format!("put the pointer at {x},{y}, outside the {width}×{height} desktop"));
+                }
+                report.messages.push(Message::Pointer { buttons: b[0], x, y });
+            }
+            // 7.5.6
+            6 => {
+                let b: [u8; 7] = io.array(false, "ClientCutText")?;
+                if b[..3] != [0; 3] {
+                    return violation("sent ClientCutText with padding that isn't zero");
+                }
+                let len = u32::from_be_bytes([b[3], b[4], b[5], b[6]]);
+                if len > 16 << 20 {
+                    return violation(format!("sent ClientCutText with {len} bytes of text"));
+                }
+                let mut text = vec![0; len as usize];
+                io.need(&mut text, len == 0, "ClientCutText")?;
+                report.messages.push(Message::CutText(text));
+            }
+            other => return violation(format!("sent a message of type {other}, which is none of RFB's own and of no extension the server confirmed")),
+        }
+        Ok(())
+    }
+
+    /// The fault, in answer to an update request; then the wait for the client's end.
+    fn misbehave<S: Read + Write>(&self, io: &mut Io<S>, s: &Session) -> Served<()> {
+        let (w, h) = (s.fb.width, s.fb.height);
+        let update = |rects: u16| [&[0u8, 0][..], &rects.to_be_bytes()].concat();
+        let bytes = match self.fault.expect("a fault") {
+            Fault::RectOutside => [update(1), rect(w - 4, 0, 5, 1, 0), vec![0; 20]].concat(),
+            Fault::UnaskedEncoding => [update(1), rect(0, 0, 4, 4, 5), vec![0; 64]].concat(),
+            Fault::UnknownMessage => vec![250, 0, 0, 0, 0, 0, 0, 0],
+            Fault::TruncatedRaw => [update(1), rect(0, 0, 10, 10, 0), vec![7; 100]].concat(),
+            Fault::CopyFromOutside => [update(1), rect(0, 0, 8, 8, 1), ((w - 7) as u16).to_be_bytes().to_vec(), vec![0, 0]].concat(),
+            Fault::TruncatedUpdate => [update(3), rect(0, 0, w, 1, 0), s.fb.pixels(0, 0, w, 1, &s.format)].concat(),
+            Fault::HugeCutText => [vec![3, 0, 0, 0], u32::MAX.to_be_bytes().to_vec(), vec![b'x'; 1024]].concat(),
+            Fault::TruncatedColourMap => vec![1, 0, 0, 0, 0, 200, 1, 2, 3],
+            // Those of the handshake were sent there.
+            _ => rect(0, 0, w, h, 0),
+        };
+        io.send(&bytes)?;
+        if matches!(self.fault, Some(Fault::TruncatedRaw | Fault::TruncatedUpdate | Fault::HugeCutText | Fault::TruncatedColourMap)) {
+            return Err(Stop::End);
+        }
+        io.drain()
+    }
+}
+
+/// The desktop as a compositor would draw it from a connection's frames, in memory. It
+/// trusts nothing: a step that names another surface, or passes the surface's edge, is
+/// an error (the crate promises checked steps).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Canvas {
+    pub width: usize,
+    pub height: usize,
+    /// BGRA, rows packed.
+    pub bgra: Vec<u8>,
+}
+
+impl Canvas {
+    fn inside(&self, r: &remote::Rect) -> Result<(usize, usize, usize, usize), String> {
+        let ok = r.x >= 0 && r.y >= 0 && r.width > 0 && r.height > 0;
+        if !ok || (r.x + r.width) as usize > self.width || (r.y + r.height) as usize > self.height {
+            return Err(format!("{r:?} isn't inside the {}×{} surface", self.width, self.height));
+        }
+        Ok((r.x as usize, r.y as usize, r.width as usize, r.height as usize))
+    }
+
+    /// Draw a frame's steps.
+    pub fn apply(&mut self, frame: &GfxFrame) -> Result<(), String> {
+        for op in &frame.ops {
+            match op {
+                GfxOp::Reset { .. } => *self = Self::default(),
+                GfxOp::Create { id: 0, width, height, alpha: false } => {
+                    (self.width, self.height) = (*width as usize, *height as usize);
+                    self.bgra = vec![0xff; self.width * self.height * 4];
+                }
+                GfxOp::Map { id: 0, x: 0, y: 0, width, height, target }
+                    if (*width as usize, *height as usize) == (self.width, self.height) && target == &(*width, *height) => {}
+                GfxOp::Upload { id: 0, rect, bgra } => {
+                    let (x, y, w, h) = self.inside(rect)?;
+                    if bgra.len() != w * h * 4 {
+                        return Err(format!("{} bytes of pixels for {rect:?}", bgra.len()));
+                    }
+                    for row in 0..h {
+                        let at = ((y + row) * self.width + x) * 4;
+                        self.bgra[at..at + w * 4].copy_from_slice(&bgra[row * w * 4..(row + 1) * w * 4]);
+                    }
+                }
+                GfxOp::Fill { id: 0, rects, bgra } => {
+                    for rect in rects {
+                        let (x, y, w, h) = self.inside(rect)?;
+                        for row in y..y + h {
+                            let at = (row * self.width + x) * 4;
+                            self.bgra[at..at + w * 4].chunks_exact_mut(4).for_each(|p| p.copy_from_slice(bgra));
+                        }
+                    }
+                }
+                GfxOp::Copy { src: 0, dst: 0, rect, to } => {
+                    let (x, y, w, h) = self.inside(rect)?;
+                    for &(tx, ty) in to {
+                        let (tx, ty, ..) = self.inside(&remote::Rect { x: tx, y: ty, ..*rect })?;
+                        let before = self.bgra.clone();
+                        for row in 0..h {
+                            let from = ((y + row) * self.width + x) * 4;
+                            let at = ((ty + row) * self.width + tx) * 4;
+                            self.bgra[at..at + w * 4].copy_from_slice(&before[from..from + w * 4]);
+                        }
+                    }
+                }
+                other => return Err(format!("a step the RFB crate has no reason to send: {other:?}")),
+            }
+        }
+        Ok(())
+    }
+}

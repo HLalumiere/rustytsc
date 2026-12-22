@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/remote", "crates/rdpfile", "crates/layout", "crates/freerdp-sys", "crates/freerdp", "crates/media", "crates/audio", "crates/session", "crates/livetest", "crates/panelproto", "crates/promptproto", "crates/launcher", "crates/directory", "crates/hostproto"]
+members = ["crates/remote", "crates/rfb", "crates/rdpfile", "crates/layout", "crates/freerdp-sys", "crates/freerdp", "crates/media", "crates/audio", "crates/session", "crates/livetest", "crates/panelproto", "crates/promptproto", "crates/launcher", "crates/directory", "crates/hostproto"]
 
 [workspace.package]
 version = "1.0.7"

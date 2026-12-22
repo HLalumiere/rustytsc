@@ -435,6 +435,82 @@ merged 2026-12-22 as 1.0.6 (a patch: nothing changes for the user).
   through the crate, checked by framebuffer hash (`tests/rfb/*.bin`, recorded once from
   Xvnc, x11vnc, wayvnc and QEMU).
 
+**Steps, each with every test passing** (commits on the branch v2-rfb-crate; one merge
+into main when V2 is complete, on the user's go, as V1 was):
+1. The crate, the handshake, the core messages both ways, Raw and CopyRect as GPU
+   operations, the strict test server and its misbehaving mode.
+2. The security types: VNC authentication, VeNCrypt, RA2 and RA2ne, Apple Remote
+   Desktop, each against the strict server; what the session must ask the user comes
+   out as questions the crate's caller answers (a password alone, a name and a
+   password, a certificate, a key's fingerprint).
+3. The encodings: RRE, Hextile, ZRLE, Tight with JPEG, TightPNG, each decoder with
+   vectors made by hand and the strict server sending it.
+4. The pseudo-encodings and the table of what the server confirmed: Cursor and the alpha
+   cursor, DesktopSize, ExtendedDesktopSize, LastRect, QEMU's extended key event and LED
+   state, the Extended Clipboard.
+5. The connection's thread and `remote::Backend`: input (keysyms, or scancodes where
+   QEMU's extension is confirmed), updates paced by the frame's acknowledgement, no
+   requests while hidden, the counters, the capabilities; V1's guesses checked, and
+   `remote` changed where they were wrong.
+6. The `cargo fuzz` targets, and the recorded streams replayed by framebuffer hash, with
+   the tool that records them.
+
+**Progress** (2026-12-22, on the branch v2-rfb-crate):
+
+- **Step 1 is built:** `crates/rfb` depends on `remote` and `thiserror` alone.
+  - **The handshake** (`handshake.rs`; RFC 6143, 7.1 and 7.3): the version answered is
+    the highest of 3.3, 3.7 and 3.8 not above the server's (3.4 to 3.6 are 3.3, as the
+    RFC says; above 3.8 is 3.8); 3.3's server decides the security type, later ones list
+    theirs; SecurityResult after None comes in 3.8 only; a refusal carries the server's
+    reason. Security type None is taken only when `Options::allow_none` is set; the
+    other types are named in the error ("which this version of rustytsc can't do yet")
+    until step 2.
+  - **The client's messages** (`client.rs`; 7.5): SetPixelFormat (ours is 32 bits,
+    little-endian, blue lowest: `PixelFormat::BGRX`, the bytes `GfxOp::Upload` takes),
+    SetEncodings, FramebufferUpdateRequest, KeyEvent, PointerEvent (kept inside the
+    desktop), ClientCutText (Latin-1; a character it lacks becomes "?", and the caller
+    is told).
+  - **The server's messages** (`connection.rs`; 7.6 and 7.7): `Connection::read` gives
+    one event at a time. A FramebufferUpdate is one `GfxFrame` on surface 0 with a frame
+    id to acknowledge; Raw is `Upload` (in strips of 4 MB, the unused fourth byte made
+    alpha 255), CopyRect is `Copy`; past `MAX_BATCH_BYTES` an update comes in parts, the
+    earlier ones with no id. Bell and ServerCutText are events; SetColourMapEntries is
+    read and means nothing (we asked for true colour).
+  - **Untrusted bytes:** a rectangle or a copy outside the desktop, an encoding we didn't
+    ask for and a message type we don't know end the session with what was wrong
+    (`Error::Protocol`). No memory follows a length the server gave before the bytes
+    arrived: a name or a reason is kept to 1 KB and refused past 1 MB, a clipboard text
+    past 16 MB is read and dropped. A desktop above 16384 a side or 8192×8192 in all,
+    or with no pixels, is refused.
+  - **The strict test server** (`testserver.rs`, in the crate's tests and behind the
+    feature `testserver` for other crates): it keeps a framebuffer, plays a script,
+    sends pixels in the format the client set (its own, 16-bit big-endian, if none), a
+    full update for each request that isn't incremental and one scripted update for each
+    that is, and stops at the first rule the client breaks: a version not offered, a
+    security type not listed, padding that isn't zero, a pixel format that isn't true
+    colour or doesn't fit its pixel, an encoding named twice or described nowhere, a
+    request or a pointer outside the desktop, a message type it doesn't know. `Canvas`
+    draws the client's `GfxOp`s in memory, and the test compares it with the server's
+    framebuffer to the byte.
+  - **Its misbehaving mode:** 18 faults (not RFB, RFB 3.2, half a version, a reason cut
+    short, a reason or a name of gigabytes, a SecurityResult of 7, 24 bits per pixel, a
+    desktop of 65535×65535 or of no width, a rectangle or a copy outside, an encoding not
+    asked for, an unknown message, pixels, an update, a colour map or a clipboard text
+    cut short), each refused with its own sentence and without waiting.
+  - **Checked by:** 28 tests in the crate: each message's bytes against the RFC's
+    layout; a whole session against the strict server (every message we sent, in order,
+    and the picture); the six version answers, shared and not; the refusals in each
+    version; None refused unless allowed; the 18 faults; an update in parts; strips; and
+    the strict server itself, with 16 rules broken by hand, each caught.
+- **Decided on the way:**
+  - The crate blocks on `Read` and gives events one at a time; its thread, and sending
+    from other threads, come with step 5 (the stream must then be split or cloned: a
+    TLS stream can't be read and written from two threads without a lock).
+  - A frame's id is our own count: RFB has none. Acknowledging it is what lets the next
+    FramebufferUpdateRequest go out.
+  - Zero padding, a true-colour format and each encoding once are our rules, stricter
+    than the RFC; the test server holds the client to them and says which are ours.
+
 ### V3. VNC sessions (weight 3)
 
 - `rustytsc-session -- file.rustytsc` (its `rustytsc protocol` key says VNC), or a
