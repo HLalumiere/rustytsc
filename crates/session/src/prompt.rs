@@ -5,7 +5,8 @@
 use std::collections::HashSet;
 use std::io::{BufRead, Read, Write};
 
-use freerdp::{AuthReason, AuthRequest, CertificateDecision, CertificateInfo, Credentials, GatewayMessage};
+use freerdp::{AuthReason, AuthRequest, GatewayMessage};
+use remote::{CertificateDecision, CertificateInfo, Credentials};
 use zeroize::Zeroize;
 
 /// Make text from the server or an untrusted file safe to print on a terminal. Control

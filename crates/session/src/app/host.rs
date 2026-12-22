@@ -10,7 +10,7 @@
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
-use freerdp::{InputEvent, MouseButton, Rect};
+use remote::{InputEvent, MouseButton, Rect};
 use hostproto::{fourcc, shm, BufferInfo, BufferKind, Channel, Scaling, ToApp, ToSession};
 use smithay_client_toolkit::reexports::calloop::generic::Generic;
 use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};

@@ -1398,6 +1398,7 @@ dependencies = [
  "png",
  "promptproto",
  "rdpfile",
+ "remote",
  "sctk-adwaita",
  "smithay-client-toolkit",
  "wayland-client",

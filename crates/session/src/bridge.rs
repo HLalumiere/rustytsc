@@ -5,10 +5,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use freerdp::{
-    AuthReason, AuthRequest, CertificateDecision, CertificateInfo, ClipFormat, ClipboardEvent, Credentials, DisconnectReason,
-    Frame, GatewayMessage, Handler, LogonError, PointerUpdate,
-};
+use freerdp::{AuthReason, AuthRequest, DisconnectReason, Frame, GatewayMessage, Handler, LogonError};
+use remote::{CertificateDecision, CertificateInfo, ClipFormat, ClipboardEvent, Credentials, PointerUpdate};
 use smithay_client_toolkit::reexports::calloop::channel::Sender;
 
 use crate::clipformat::MAX_DATA;
@@ -26,7 +24,7 @@ pub enum Event {
     /// New pixels in the shared desktop.
     Paint,
     /// One frame of graphics-pipeline ops for the GPU.
-    Gfx(freerdp::GfxFrame),
+    Gfx(remote::GfxFrame),
     /// The server changed the pointer shape.
     Cursor(CursorShape),
     Clip(ClipEvent),
@@ -49,7 +47,7 @@ pub enum ClipEvent {
     /// The remote clipboard now offers these formats.
     Formats(Vec<ClipFormat>),
     /// Remote data we asked for (`None`: the server failed the request), and the server's
-    /// format list it belongs to (see `freerdp::ClipboardEvent::RemoteData`).
+    /// format list it belongs to (see `remote::ClipboardEvent::RemoteData`).
     Data { format: u32, data: Option<Vec<u8>>, list: u64 },
     /// The server pastes our clipboard in this format.
     Request(u32),
@@ -122,7 +120,7 @@ const MAX_CURSORS: usize = 512;
 pub const MAX_QUEUED_FRAMES: usize = 32;
 
 /// Pixel bytes that may wait in queued frames before the channel thread waits too (a
-/// frame may be big: see [`freerdp::MAX_BATCH_BYTES`]).
+/// frame may be big: see [`remote::MAX_BATCH_BYTES`]).
 pub const MAX_QUEUED_BYTES: usize = 256 << 20;
 
 /// The handler behind the session: state for prompts, cursors and the shared desktop.
@@ -227,7 +225,7 @@ impl Handler for Bridge {
     /// sends regardless is held back here, so the queue (frames carry pixels) can't grow
     /// without bound: past [`MAX_QUEUED_FRAMES`] or [`MAX_QUEUED_BYTES`] the channel
     /// thread waits. Once the Wayland thread is closing, frames are dropped instead.
-    fn gfx_frame(&mut self, frame: freerdp::GfxFrame) {
+    fn gfx_frame(&mut self, frame: remote::GfxFrame) {
         let s = &self.shared;
         s.frames.fetch_add(1, Ordering::Relaxed); // a desktop update, for the overlay
         loop {

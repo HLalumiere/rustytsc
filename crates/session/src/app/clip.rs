@@ -33,7 +33,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use freerdp::ClipFormat;
+use remote::ClipFormat;
 use hostproto::{ToApp, ToSession, CLIP_CHUNK};
 use smithay_client_toolkit::reexports::calloop::{
     timer::{TimeoutAction, Timer},

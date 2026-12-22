@@ -14,7 +14,7 @@
 use std::ffi::c_void;
 use std::rc::Rc;
 
-use freerdp::Rect;
+use remote::Rect;
 use glow::HasContext;
 use khronos_egl as egl;
 use wayland_client::{protocol::wl_surface::WlSurface, Connection, Proxy};

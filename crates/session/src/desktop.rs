@@ -1,7 +1,8 @@
 //! The local copy of the remote desktop, shared between FreeRDP's paint thread (which
 //! writes damaged regions) and the Wayland thread (which copies them into shm buffers).
 
-use freerdp::{Frame, Rect};
+use freerdp::Frame;
+use remote::Rect;
 
 /// Above this many pending rectangles they collapse into their bounding box: copying a
 /// few extra pixels is cheaper than tracking hundreds of tiny rects. The tab's frames

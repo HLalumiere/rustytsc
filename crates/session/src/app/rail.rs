@@ -11,7 +11,8 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use freerdp::{RailCommand, RailEvent, RailWindow, Rect};
+use freerdp::{RailCommand, RailEvent, RailWindow};
+use remote::Rect;
 use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay_client_toolkit::reexports::calloop::LoopHandle;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel::ResizeEdge;
@@ -1033,7 +1034,7 @@ impl App {
             rail.held = Some(Held { id, kind, at });
             // The compositor takes the pointer for the move: the leave that follows
             // mustn't end Windows' loop, `rail_end_held` does.
-            self.buttons_down.retain(|&(b, _)| b != freerdp::MouseButton::Left);
+            self.buttons_down.retain(|&(b, _)| b != remote::MouseButton::Left);
         }
     }
 
@@ -1050,11 +1051,11 @@ impl App {
     /// sent, as xfreerdp: Windows reads one as including the invisible resize borders,
     /// and would shrink the window by them.)
     fn rail_release(&mut self, at: (i32, i32)) {
-        self.buttons_down.retain(|&(b, _)| b != freerdp::MouseButton::Left);
+        self.buttons_down.retain(|&(b, _)| b != remote::MouseButton::Left);
         let (ox, oy) = self.rail.as_ref().map_or((0, 0), Rail::origin);
         let (x, y) = (at.0 - ox, at.1 - oy);
-        self.send(freerdp::InputEvent::MouseMove { x, y });
-        self.send(freerdp::InputEvent::MouseButton { button: freerdp::MouseButton::Left, down: false, x, y });
+        self.send(remote::InputEvent::MouseMove { x, y });
+        self.send(remote::InputEvent::MouseButton { button: remote::MouseButton::Left, down: false, x, y });
     }
 
     /// Have the compositor resize window `id` from edge `kind` (`RAIL_WMSZ_*`), within
