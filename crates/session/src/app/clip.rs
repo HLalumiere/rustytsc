@@ -302,7 +302,7 @@ impl App {
         self.clip.remote = clipformat::remote_formats(&list);
         // Remote files only where both sides do file copy (pasted through FreeRDP's FUSE
         // mount, or copied when pasted where it can't be made).
-        let files_ok = self.session.as_ref().is_some_and(|s| s.clipboard_files().available());
+        let files_ok = self.rdp().is_some_and(|s| s.clipboard_files().available());
         self.clip.remote.retain(|r| files_ok || r.kind() != Kind::Files);
         debug(|| format!("remote offers {list:?}; using {:?}", self.clip.remote));
         let mimes: Vec<&str> = self.clip.remote.iter().flat_map(|r| r.kind().mimes().iter().copied()).chain([owner_mime()]).collect();
@@ -363,7 +363,7 @@ impl App {
             self.serve_remote(kind, request, None);
             return;
         };
-        let files = self.session.as_ref().map(|s| s.clipboard_files());
+        let files = self.rdp().map(|s| s.clipboard_files());
         match (data, &self.tx) {
             (Some(d), Some(tx)) if remote.converts_on_helper(d.len()) => {
                 let tx = tx.clone();
@@ -596,7 +596,7 @@ impl App {
             self.clip.queued.push_back(room.then_some(format));
             return;
         }
-        let files = (format == clipformat::OUR_FILES).then(|| self.session.as_ref().map(|s| s.clipboard_files())).flatten();
+        let files = (format == clipformat::OUR_FILES).then(|| self.rdp().map(|s| s.clipboard_files())).flatten();
         // From the app: ask it, and wait for its data (or give up).
         let from_app = clipformat::local_request(format).and_then(|(kind, convert)| {
             let (Local::App, kinds) = self.clip.local.as_ref()? else { return None };

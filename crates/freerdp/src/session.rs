@@ -211,6 +211,55 @@ impl SessionHandle {
     }
 }
 
+/// RDP as a protocol module: the session's shared code controls the connection through
+/// this. What only RDP has (RemoteApp, file copy, statistics for now) stays on the
+/// handle itself, reached through [`as_any`](remote::Backend::as_any).
+impl remote::Backend for SessionHandle {
+    fn send(&self, ev: InputEvent) -> bool {
+        SessionHandle::send(self, ev)
+    }
+
+    fn clipboard_offer(&self, formats: Vec<ClipFormat>) -> bool {
+        SessionHandle::clipboard_offer(self, formats)
+    }
+
+    fn clipboard_request(&self, format: u32) -> bool {
+        SessionHandle::clipboard_request(self, format)
+    }
+
+    fn clipboard_respond(&self, data: Option<Vec<u8>>) -> bool {
+        SessionHandle::clipboard_respond(self, data)
+    }
+
+    fn resize_desktop(&self, width: u32, height: u32) -> bool {
+        SessionHandle::resize_desktop(self, width, height)
+    }
+
+    fn send_layout(&self, layout: &layout::Layout) -> bool {
+        SessionHandle::send_layout(self, layout)
+    }
+
+    fn ack_frame(&self, frame_id: u32) -> bool {
+        self.ack_gfx_frame(frame_id)
+    }
+
+    fn show_output(&self, shown: bool) -> bool {
+        SessionHandle::show_output(self, shown)
+    }
+
+    fn disconnect(&self) {
+        SessionHandle::disconnect(self)
+    }
+
+    fn join(self: Box<Self>) {
+        SessionHandle::join(*self)
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
 impl Drop for SessionHandle {
     /// Disconnects and waits for the thread. Must not run inside a `Handler` callback
     /// (the thread would wait for itself).
@@ -1530,6 +1579,20 @@ mod tests {
         let reason = rx.recv_timeout(Duration::from_secs(20)).expect("no disconnect callback");
         assert!(matches!(reason, DisconnectReason::Error(Error::FreeRdp { .. })), "{reason:?}");
         h.join();
+    }
+
+    #[test]
+    fn the_handle_is_rdps_backend() {
+        // The session's shared code holds the handle as a protocol-free Backend; RDP's
+        // glue gets the handle back from it for what only RDP has.
+        let (tx, rx) = channel();
+        let b: Box<dyn remote::Backend> = Box::new(Session::start(settings_for("127.0.0.1", 1), Recorder(tx)).unwrap());
+        assert!(b.as_any().downcast_ref::<SessionHandle>().is_some());
+        // Calls through the trait reach the handle: a disconnect ends the session (here
+        // the refused connection may end it first), and join waits for its thread.
+        b.disconnect();
+        rx.recv_timeout(Duration::from_secs(20)).expect("no disconnect callback");
+        b.join();
     }
 
     #[test]

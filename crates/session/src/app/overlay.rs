@@ -251,7 +251,7 @@ impl App {
 
     /// The counters now.
     fn sample(&self) -> Sample {
-        let net = self.session.as_ref().map(|s| s.stats()).unwrap_or_default();
+        let net = self.rdp().map(|s| s.stats()).unwrap_or_default();
         Sample {
             at: Instant::now(),
             updates: self.shared.frames.load(Ordering::Relaxed),
@@ -265,7 +265,7 @@ impl App {
     /// Lines the overlay shows, after recording a new sample.
     fn overlay_lines(&mut self) -> Option<Vec<String>> {
         let sample = self.sample();
-        let net = self.session.as_ref().map(|s| s.stats()).unwrap_or_default();
+        let net = self.rdp().map(|s| s.stats()).unwrap_or_default();
         let (dw, dh) = {
             let d = self.shared.desktop();
             (d.width, d.height)
@@ -455,7 +455,7 @@ impl App {
         let t = &self.shared.times;
         line += &format!(
             ", input waits {}, classic paints: decode {}, lock wait {}, copy {}, to draw {}, upload {}, swap {}",
-            self.session.as_ref().map_or_else(|| "-".into(), |s| s.input_wait()),
+            self.rdp().map_or_else(|| "-".into(), |s| s.input_wait()),
             t.decode.take(),
             t.lock_wait.take(),
             t.copy.take(),

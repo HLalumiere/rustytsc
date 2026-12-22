@@ -9,18 +9,21 @@
 //! What one protocol alone has (RemoteApp, devices, a gateway's messages) stays in its
 //! module. This crate depends on no protocol library and on nothing of the desktop.
 //!
+//! * [`Backend`]: a running connection, as the session controls it.
 //! * [`InputEvent`], [`MouseButton`]: keyboard and mouse for the remote side.
 //! * [`GfxOp`], [`GfxFrame`]: the remote picture as steps for the GPU.
 //! * [`PointerUpdate`], [`PointerImage`]: the remote pointer's shapes.
 //! * [`ClipFormat`], [`ClipboardEvent`]: clipboard traffic from the remote side.
 //! * [`Credentials`], [`CertificateInfo`], [`CertificateDecision`]: what prompts answer.
 
+mod backend;
 mod clipboard;
 mod gfx;
 mod input;
 mod pointer;
 mod prompt;
 
+pub use backend::Backend;
 pub use clipboard::{ClipFormat, ClipboardEvent};
 pub use gfx::{GfxFrame, GfxOp, MAX_BATCH_BYTES};
 pub use input::{InputEvent, MouseButton};

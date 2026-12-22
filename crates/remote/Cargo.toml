@@ -9,4 +9,6 @@ license.workspace = true
 publish = false
 
 [dependencies]
+# Monitor layouts, protocol-free: what `Backend::send_layout` takes.
+layout = { path = "../layout" }
 zeroize.workspace = true

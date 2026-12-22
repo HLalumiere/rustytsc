@@ -8,8 +8,8 @@ use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use freerdp::{DisconnectReason, SessionHandle};
-use remote::{InputEvent, MouseButton, Rect};
+use freerdp::DisconnectReason;
+use remote::{Backend, InputEvent, MouseButton, Rect};
 use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
@@ -203,7 +203,7 @@ pub struct App {
     pool: SlotPool,
     loop_handle: LoopHandle<'static, App>,
     shared: Arc<Shared>,
-    pub session: Option<SessionHandle>,
+    pub session: Option<Box<dyn Backend>>,
     /// Set once the session has ended; the main loop exits on it.
     pub ended: Option<DisconnectReason>,
     pub title: String,
@@ -823,7 +823,7 @@ impl App {
             let n = hidden_acks(self.pending_acks.len());
             if let Some(s) = &self.session {
                 for id in self.pending_acks.drain(..n) {
-                    s.ack_gfx_frame(id);
+                    s.ack_frame(id);
                 }
             } else {
                 self.pending_acks.clear();
@@ -958,7 +958,7 @@ impl App {
         }
         if let Some(s) = &self.session {
             for id in self.pending_acks.drain(..) {
-                s.ack_gfx_frame(id);
+                s.ack_frame(id);
             }
         } else {
             self.pending_acks.clear();
@@ -1293,6 +1293,12 @@ impl App {
             ),
             None => eprintln!("pointer: into a surface not ours at {:.0},{:.0}", at.0, at.1),
         }
+    }
+
+    /// RDP's own handle, when the connection is RDP's: for what only RDP has (RemoteApp,
+    /// file copy) and what has no shared shape yet (statistics).
+    fn rdp(&self) -> Option<&freerdp::SessionHandle> {
+        self.session.as_ref()?.as_any().downcast_ref()
     }
 
     /// Queue input for the session (dropped if it has ended).

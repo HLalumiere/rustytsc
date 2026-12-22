@@ -1260,7 +1260,7 @@ impl App {
         if crate::flags::debug("rail") {
             rail_log!("sending {c:?}");
         }
-        if let Some(s) = &self.session {
+        if let Some(s) = self.rdp() {
             s.rail(c);
         }
     }
