@@ -339,6 +339,23 @@ dependency, and rustytsc still builds with RDP alone.
     over hostproto) until VNC brings a fixed desktop.
   - The other seven get their readers with what they hide: RemoteApp, devices and the
     gateway in steps 4 and 5, the rest with V2 and after.
+- **Step 4, begun:**
+  - The session's events carry what only RDP has as RDP's own enum:
+    `Event::Rdp(RdpEvent)`, with RemoteApp's events in it. `App::rdp_event` runs them
+    only for a connection whose capabilities have RemoteApp. `events.rs` no longer
+    names `freerdp`.
+  - `CF_TEXT`, `CF_OEMTEXT` and `CF_UNICODETEXT` are `remote`'s (every protocol's
+    clipboard is mapped onto Windows' format ids).
+  - 15 of the session's files still name `freerdp`.
+- **Left of step 4:**
+  - RDP's commands as an enum beside `RdpEvent` (RemoteApp's, file copy), in place of
+    the calls on the handle that `App::rdp()` gives.
+  - RDP's own files in one place in the session (RemoteApp's `app/rail.rs` and
+    `app/icons.rs`, the file copy's notice, the device listing, the gateway's and the
+    sign-in's prompts), so step 5's test can tell glue from interface by the path.
+  - The rest that names `freerdp` outside that glue: `Frame` (classic drawing's picture)
+    in `desktop.rs`, the sound output's trait in `sound.rs`, the statistics' codec name
+    in `app/overlay.rs`, the location's check in `cli.rs`, a test in `compositor.rs`.
 - **Left for later steps, with the reason:**
   - `InputEvent::Key` has the scancode only. The keysym comes with V2, when the RFB
     crate needs it.
