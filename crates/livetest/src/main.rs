@@ -1405,7 +1405,7 @@ fn run_group(ctx: &Ctx, unit: &cases::Unit, todo: &[(usize, &Case)], done: &mut 
                 title: if case.auto { format!("{} (automatic)", case.title) } else { case.title.clone() },
                 progress: format!("{n}/{}", ctx.total),
                 button: button.into(),
-                expect: case.expect.iter().map(|c| (c.see.clone(), c.steps.clone())).collect(),
+                expect: case.expect.iter().map(|c| c.lines()).collect(),
             });
         } else {
             r.tell(&ToSession::Hide);
@@ -1655,14 +1655,24 @@ fn when(stamp: &str) -> String {
     }
 }
 
-/// The case's checks as bullets for the terminal, each with its steps under it when
-/// `steps` (at the verdict, the checks alone).
+/// The case's checks for the terminal, in the order to do them: each one's steps (–), what
+/// to see (→), then what to do after, a blank line between checks with steps. Without
+/// `steps` (at the verdict), what to see alone.
 fn checklist(expect: &[cases::Check], steps: bool) -> String {
-    let mut out = String::from("  Check:");
-    for check in expect {
-        out.push_str(&format!("\n    • {}", check.see));
-        for step in check.steps.iter().filter(|_| steps) {
-            out.push_str(&format!("\n        – {step}"));
+    if !steps {
+        return std::iter::once("  Check:".to_string()).chain(expect.iter().map(|c| format!("\n    → {}", c.see))).collect();
+    }
+    let mut out = String::from("  Do (–), then check (→):");
+    let mut spaced = false;
+    for (i, check) in expect.iter().enumerate() {
+        let lines = check.lines();
+        // Checks with nothing to do stay together.
+        if i > 0 && (spaced || lines.len() > 1) {
+            out.push('\n');
+        }
+        spaced = lines.len() > 1;
+        for (see, text) in lines {
+            out.push_str(&format!("\n    {} {text}", if see { "→" } else { "–" }));
         }
     }
     out
@@ -1693,13 +1703,17 @@ mod tests {
     }
 
     #[test]
-    fn checks_print_as_bullets_with_their_steps() {
-        let expect = [
-            super::cases::Check { see: "It connects.".into(), steps: vec!["Click Connect.".into(), "Answer y.".into()] },
-            super::cases::Check { see: "No error.".into(), steps: vec![] },
-        ];
-        assert_eq!(super::checklist(&expect, true), "  Check:\n    • It connects.\n        – Click Connect.\n        – Answer y.\n    • No error.");
-        assert_eq!(super::checklist(&expect, false), "  Check:\n    • It connects.\n    • No error.");
+    fn checks_print_after_their_steps() {
+        let check = |see: &str, steps: &[&str], then: &[&str]| {
+            let v = |l: &[&str]| l.iter().map(|s| s.to_string()).collect();
+            super::cases::Check { see: see.into(), steps: v(steps), then: v(then) }
+        };
+        let expect = [check("It connects.", &["Click Connect.", "Answer y."], &["Close it."]), check("No error.", &[], &[]), check("No beep.", &[], &[])];
+        assert_eq!(
+            super::checklist(&expect, true),
+            "  Do (–), then check (→):\n    – Click Connect.\n    – Answer y.\n    → It connects.\n    – Close it.\n\n    → No error.\n    → No beep."
+        );
+        assert_eq!(super::checklist(&expect, false), "  Check:\n    → It connects.\n    → No error.\n    → No beep.");
     }
 
     #[test]

@@ -205,13 +205,24 @@ pub struct Case {
     pub max_cpu: Option<f64>,
 }
 
-/// One thing to check, and the steps that show it (none when they're obvious). In the
-/// catalogue a plain string, or `{ see = "…", do = ["…"] }`.
+/// One thing to check, the steps that show it (none when they're obvious) and what to do
+/// once it was seen (`then`). In the catalogue a plain string, or
+/// `{ see = "…", do = ["…"], then = ["…"] }`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(from = "CheckEntry")]
 pub struct Check {
     pub see: String,
     pub steps: Vec<String>,
+    pub then: Vec<String>,
+}
+
+impl Check {
+    /// Its lines in the order they are shown and done: the steps, what to see (`true`),
+    /// what to do after.
+    pub fn lines(&self) -> Vec<(bool, String)> {
+        let step = |s: &String| (false, s.clone());
+        self.steps.iter().map(step).chain([(true, self.see.clone())]).chain(self.then.iter().map(step)).collect()
+    }
 }
 
 #[derive(Deserialize)]
@@ -225,15 +236,17 @@ enum CheckEntry {
 #[serde(deny_unknown_fields)]
 struct CheckWithSteps {
     see: String,
-    #[serde(rename = "do")]
+    #[serde(rename = "do", default)]
     steps: Vec<String>,
+    #[serde(default)]
+    then: Vec<String>,
 }
 
 impl From<CheckEntry> for Check {
     fn from(e: CheckEntry) -> Self {
         match e {
-            CheckEntry::Plain(see) => Check { see, steps: Vec::new() },
-            CheckEntry::WithSteps(c) => Check { see: c.see, steps: c.steps },
+            CheckEntry::Plain(see) => Check { see, steps: Vec::new(), then: Vec::new() },
+            CheckEntry::WithSteps(c) => Check { see: c.see, steps: c.steps, then: c.then },
         }
     }
 }
@@ -603,7 +616,7 @@ mod tests {
         for case in &catalogue().cases {
             assert!(!case.expect.is_empty(), "{}: nothing to check", case.id);
             assert!(case.expect.len() <= 20, "{}: over 20 checks", case.id);
-            for line in case.expect.iter().flat_map(|c| std::iter::once(&c.see).chain(&c.steps)) {
+            for (_, line) in case.expect.iter().flat_map(|c| c.lines()) {
                 assert!(!line.trim().is_empty(), "{}: an empty line", case.id);
                 assert!(line.starts_with("$ ") || line.chars().count() <= 100, "{}: over 100 characters: {line}", case.id);
             }

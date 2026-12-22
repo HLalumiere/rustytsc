@@ -1,8 +1,9 @@
 # rustytsc live test catalogue (docs/LIVE-TESTS.md). One [[case]] per test.
 #
 # `expect` lists what to check, in order, shown as bullets in the terminal and the test
-# panel. A check is a string, or `{ see = "…", do = ["…"] }` with the steps that show it,
-# given only when they aren't obvious. Short lines, 100 characters at most; a command to
+# panel. A check is a string, or `{ see = "…", do = ["…"], then = ["…"] }`: the steps that
+# show it (`do`, shown before it) and what to do once seen, such as closing what was opened
+# (`then`, shown after it), each given only when it isn't obvious. Short lines, 100 characters at most; a command to
 # copy starts with `$ ` and may be longer.
 #
 # Every file starts with `full address` (the host the runner asked for) and, when one was
@@ -373,7 +374,7 @@ area = "display"
 title = "No connection bar when the file says so"
 terminal = true
 expect = [
-    { see = "No connection bar appears in full screen.", do = ["Hover the top edge.", "Then Ctrl+Alt+Enter and close the window."] },
+    { see = "No connection bar appears in full screen.", do = ["Hover the top edge."], then = ["Ctrl+Alt+Enter and close the window."] },
 ]
 
 # In part unattended: Ctrl+Alt+Shift+F12 opens the statistics, their figures move, and
@@ -394,7 +395,7 @@ area = "display"
 title = "Window decorations"
 expect = [
     "Moving and resizing from edges and corners work.",
-    { see = "Minimize, maximize and the window menu work.", do = ["Afterwards, restore the window to its normal size."] },
+    { see = "Minimize, maximize and the window menu work.", then = ["Restore the window to its normal size."] },
     "The title is right.",
 ]
 
@@ -598,7 +599,7 @@ expect = [
 # within a second of the restore; hidden again with the server ignoring Suppress Output:
 # slowed to 1 to 4 frames a second by the client's slow acknowledgements, going on within
 # a second of the restore; no backlog, the last frame shown. A real video during a real
-# minimize, and a tab not shown, stay live.
+# minimize stays live; a tab not shown is U27.
 [[case]]
 id = "D6"
 area = "graphics"
@@ -607,8 +608,6 @@ requires = ["gpu"]
 expect = [
     { see = "It catches up at once after a restore.", do = ["With the video playing, open the overlay.", "Minimize the window for 5 s, then restore it."] },
     "The overlay's Frames counts stay near 0.",
-    { see = "Shown again, the video catches up at once.", do = ["Start the rustytsc app with RUSTYTSC_DEBUG=frames, connect in a tab and play the video.", "Show another tab for 5 s, then this one again."] },
-    "The session's log says \"display updates suppressed\" while the other tab shows.",
 ]
 
 # In part unattended: rt-server hides the pointer (the null system pointer, a
@@ -650,16 +649,13 @@ expect = [
 
 # In part unattended: Num and Caps Lock changed elsewhere reach the server on return:
 # scripts/input-smoke.sh. Scroll Lock (not synced) stays live, and so do lock keys
-# pressed in a tab: the app tells the session of the change after the key (review
-# 2026-12-20 #10, #50), which input-smoke.sh doesn't drive.
+# pressed in a tab (U27).
 [[case]]
 id = "E2"
 area = "input"
 title = "Lock keys"
 expect = [
     { see = "The remote's lock state matches yours.", do = ["Outside the window, toggle Caps Lock and Num Lock.", "Click into the session and type."] },
-    { see = "In a tab, each lock key turns its lock on, then off, on the remote too.", do = ["Start the rustytsc app with RUSTYTSC_DEBUG=host, connect in a tab, open Notepad.", "Press Caps Lock, type; press it again, type.", "The same with Num Lock (keypad digits) and Scroll Lock (osk.exe lights ScrLk)."] },
-    "The session's log shows each \"host: Locks\" line after the \"host: Key\" lines of its key.",
 ]
 
 # In part unattended: every button, a chord, the wheel both ways and touchpad scrolling
@@ -1075,7 +1071,7 @@ expect = [
     { see = "The video plays with sound.", do = ["Within 45 s of connecting: open Notepad and type a few words.", "Play a YouTube video with sound."] },
     { see = "'Reconnecting to … Attempt 1 of 20' shows in the middle of the window.", do = ["Wait: the runner cuts the connection."] },
     "The session comes back by itself, with no sign-in prompt.",
-    { see = "Notepad and its text are still there; typing and the mouse work.", do = ["Then click Done."] },
+    { see = "Notepad and its text are still there; typing and the mouse work.", then = ["Click Done."] },
 ]
 require_log = ["test: cut 1 TCP socket", "reconnecting: attempt 1 of 20", "reconnected"]
 # FreeRDP logs a backtrace after "Unsupported BIO_CTRL".
@@ -1314,7 +1310,7 @@ credentials = "prompt"
 auto = true
 attended = true
 expect = [
-    { see = "The keyring asks to be unlocked.", do = ["Before this case, lock the keyring in another terminal:", "$ busctl --user call org.freedesktop.secrets /org/freedesktop/secrets org.freedesktop.Secret.Service Lock ao 1 /org/freedesktop/secrets/aliases/default", "Then give the keyring its password; type nothing here."] },
+    { see = "The keyring asks to be unlocked.", do = ["Before this case, lock the keyring in another terminal:", "$ busctl --user call org.freedesktop.secrets /org/freedesktop/secrets org.freedesktop.Secret.Service Lock ao 1 /org/freedesktop/secrets/aliases/default"], then = ["Give the keyring its password; type nothing here."] },
     "Then it signs in with the saved credentials, without asking for them.",
 ]
 require_log = ["with the saved credentials", "signed in to the remote computer"]
@@ -1339,7 +1335,7 @@ forbid_log = ["signed in to the remote computer"]
 [[session]]
 id = "remoteapp-notepad"
 title = "RemoteApp: Notepad in windows of its own"
-cases = ["K10", "K11", "K2", "K3", "K4", "K5", "K6", "K7", "K8", "K1"]
+cases = ["K10", "K11", "K2", "K3", "K4", "K5", "K6", "K7", "K8", "K12", "K1"]
 args = ["--app=notepad"]
 
 [[case]]
@@ -1350,7 +1346,7 @@ terminal = true
 expect = [
     { see = "File, Edit and View show at once, above Notepad, every time.", do = ["Click each several times, pointer on the menu bar; Esc each time."] },
     "Each has a thin grey border; no white or black band at its bottom.",
-    { see = "A submenu stays open when clicked.", do = ["Open View › Zoom and click into it; Esc."] },
+    { see = "A submenu stays open when clicked.", do = ["Open View › Zoom and click into it."], then = ["Esc."] },
 ]
 
 [[case]]
@@ -1403,7 +1399,7 @@ area = "remoteapp"
 title = "A menu past its window's edge"
 terminal = true
 expect = [
-    { see = "The whole menu shows, past Notepad's bottom edge.", do = ["Make Notepad about 400×300 from its corner; open Edit; Esc.", "Make it large again after."] },
+    { see = "The whole menu shows, past Notepad's bottom edge.", do = ["Make Notepad about 400×300 from its corner; open Edit."], then = ["Esc; make it large again."] },
     "No white strip down Notepad's left edge, no white area around it.",
 ]
 
@@ -1415,6 +1411,21 @@ terminal = true
 expect = [
     { see = "A word typed in a local window goes only there.", do = ["Click a local window (this terminal) and type."] },
     { see = "Back in Notepad, the first letter typed already shows.", do = ["Click Notepad's text and type at once."] },
+]
+
+# Review 2026-12-19: keys held across our own windows (#25), windows on the monitor of
+# their screen, a frame redrawing only the windows it changed; 2026-12-20: their damage.
+[[case]]
+id = "K12"
+area = "remoteapp"
+title = "Two windows of the program"
+terminal = true
+expect = [
+    { see = "A second Notepad opens in a window of its own.", do = ["File › New window; type a different line in each."] },
+    { see = "Each shows its own text, nothing stale, while you type in the other.", do = ["Drag one partly over the other; type in each in turn."] },
+    { see = "Ctrl still counts in the window clicked: all its text is selected.", do = ["Hold Ctrl, click the other Notepad, press A, let go."] },
+    { see = "On another screen, menus open in place and maximizing fills that screen (if any).", do = ["Drag one to the other screen; open File; Esc; maximize, restore."] },
+    { see = "Only that window goes; the other still takes typing.", do = ["Close the second Notepad; Don't save."] },
 ]
 
 [[case]]
@@ -1439,10 +1450,11 @@ terminal = true
 args = ["--app=notepad"]
 expect = [
     { see = "Notepad's text is sharp and as big as a local window's.", do = ["Before: set the largest screen to 200 % (Skip if you can't)."] },
-    { see = "Menus show where they open, with one thin grey border, no black band.", do = ["Open File › Recent; Esc."] },
+    { see = "Menus show where they open, with one thin grey border, no black band.", do = ["Open File › Recent."], then = ["Esc."] },
     "Clicks land under the pointer; dragging an edge, maximize and restore work.",
     "The cursor is a local one's size (on WSLg, a little blocky).",
-    { see = "The blue outline and the user label are in proportion.", do = ["Then close Notepad (×, Don't save) and set the screen back."] },
+    "The blue outline and the user label are in proportion.",
+    { see = "Notepad and a menu take the new scale at once, clicks still on target.", do = ["Set the screen back to its scale with Notepad open; open File; Esc."], then = ["Close Notepad (×, Don't save)."] },
 ]
 require_log = ["The remote session was logged off."]
 allow_errors = ["ERRINFO_LOGOFF_BY_USER"]
@@ -1751,7 +1763,7 @@ env = { XDG_DATA_HOME = "local/livetest/directory-data" }
 expect = [
     "U9 connects without the connection dialog.",
     { see = "--list prints U9 and its computer, asking no password.", do = ["From the repository folder:", "$ XDG_DATA_HOME=local/livetest/directory-data ~/.cache/rustytsc/target/debug/rustytsc --list"] },
-    { see = "An error says nothing is called \"Nope\".", do = ["The same with --connect=Nope; close the error, then the session."] },
+    { see = "An error says nothing is called \"Nope\".", do = ["The same with --connect=Nope."], then = ["Close the error, then the session."] },
 ]
 require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: connected"]
 
@@ -1774,11 +1786,11 @@ expect = [
     { see = "The manager replaces it, with the same footer.", do = ["Click Connections… beside Show Options."] },
     "Clicking U10 shows its computer.",
     { see = "A note says U10 now takes Lab's settings.", do = ["+ › New Group \"Lab\"; drag U10 onto Lab."] },
-    { see = "U10's size tooltip says inherited from \"Lab\".", do = ["Lab › Edit Group Settings… › Display: 1280 × 720; Save.", "U10 › Edit…: hover the size row; close the editor."] },
+    { see = "U10's size tooltip says inherited from \"Lab\".", do = ["Lab › Edit Group Settings… › Display: 1280 × 720; Save.", "U10 › Edit…: hover the size row."], then = ["Close the editor."] },
     "Searching U10 shows it with Lab beside it.",
     { see = "Double-clicked, it opens at 1280 × 720; a green dot by U10; Active sessions lists it.", do = ["It asks for an account: any user name and password."] },
     { see = "Disconnect ends it and empties the list.", do = ["Active sessions › Disconnect."] },
-    { see = "Closing the manager brings the dialog back.", do = ["Then close the dialog."] },
+    { see = "Closing the manager brings the dialog back.", then = ["Close the dialog."] },
 ]
 # Disconnect asks the session to disconnect, as closing its tab does: it exits cleanly.
 require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: connected", "session 1: exited (status 0)"]
@@ -1802,7 +1814,7 @@ expect = [
     { see = "Mastodon asks for your server and opens its share page.", do = ["Type your server (e.g. mastodon.social); Share."] },
     "Clicked again, Mastodon remembers the server.",
     { see = "The logos follow the appearance.", do = ["☰ › Appearance: Light, then Dark."] },
-    { see = "The manager's footer has them too.", do = ["Click Connections…; then close the manager and the dialog."] },
+    { see = "The manager's footer has them too.", do = ["Click Connections…"], then = ["Close the manager and the dialog."] },
 ]
 
 [[case]]
@@ -1823,7 +1835,7 @@ expect = [
     { see = "Another lists Lab/U12 as already there.", do = ["Replace."] },
     "One Lab at the top (not inside Lab), 1280 × 720 again; U12 has its first computer and password.",
     { see = "U12 (2) appears in Lab, with no group question.", do = ["Right-click Lab › Import Files Here… › U12.rtd: Keep Both."] },
-    { see = "Identical groups join without a question.", do = ["☰ › Import Files… › All.rtd again: Keep Both.", "Then close the editor, the manager and the dialog."] },
+    { see = "Identical groups join without a question.", do = ["☰ › Import Files… › All.rtd again: Keep Both."], then = ["Close the editor, the manager and the dialog."] },
 ]
 
 # In part unattended: --manager opens the manager alone, and closing it ends the app:
@@ -1874,9 +1886,9 @@ expect = [
     "Statistics (three bars) shows the panel and stays pressed; clicked again, both go.",
     { see = "Smart Sizing stretches; Keep Aspect Ratio adds bars; Resize fits the tab again.", do = ["Scaling: each of the three, resizing the manager each time."] },
     "Full screen is the session's own; Ctrl+Alt+Enter comes back to the tab.",
-    { see = "Ctrl+Alt+Del shows the security screen.", do = ["Then Cancel."] },
+    { see = "Ctrl+Alt+Del shows the security screen.", then = ["Cancel."] },
     { see = "Closing its own window ends the session; the manager stays.", do = ["Move to its own window; close that window."] },
-    { see = "Closing a tab ends its session; the details come back, the pointer still shows.", do = ["Double-click U14; point at the desktop; close the tab with its ✕.", "Then close the manager."] },
+    { see = "Closing a tab ends its session; the details come back, the pointer still shows.", do = ["Double-click U14; point at the desktop; close the tab with its ✕."], then = ["Close the manager."] },
 ]
 require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: connected"]
 
@@ -1900,7 +1912,7 @@ expect = [
     "The desktop fills it, sharp; mouse, typing and scrolling work.",
     { see = "While you resize the picture stretches, then the desktop takes the size, sharp.", do = ["Drag its edges and a corner (the resize cursor shows just inside)."] },
     "Video and dragged windows are smooth.",
-    { see = "Ctrl+Alt+Del shows the security screen.", do = ["☰ › Send Ctrl+Alt+Del; then Cancel."] },
+    { see = "Ctrl+Alt+Del shows the security screen.", do = ["☰ › Send Ctrl+Alt+Del."], then = ["Cancel."] },
     { see = "Statistics shows a live panel at the top left; clicked again, it goes.", do = ["☰ › Statistics, twice."] },
     "Next and Previous Monitor are greyed in ☰ (one monitor).",
     "☰ › Full Screen: full screen as before, with its connection bar; Notepad still open.",
@@ -1933,14 +1945,14 @@ expect = [
     { see = "Next and Previous Monitor switch it; the title says which.", do = ["From ☰, and with Ctrl+Alt+PgDn and PgUp."] },
     { see = "Clicks land where you point on every monitor.", do = ["On another monitor, open Start and click in it."] },
     "☰ › Statistics shows a live panel, checked in ☰.",
-    { see = "Ctrl+Alt+Shift+F12 hides it and unchecks it.", do = ["Then ☰ › Statistics again."] },
+    { see = "Ctrl+Alt+Shift+F12 hides it and unchecks it.", then = ["☰ › Statistics again."] },
     { see = "The monitor shown takes the window's size, sharp, no bars; the next one too.", do = ["Resize the window, also much wider than high; Next Monitor."] },
     "☰ › Full Screen covers all chosen monitors, each its own size; statistics kept.",
     { see = "Back in the window: one monitor, the statistics shown and checked.", do = ["Ctrl+Alt+Enter."] },
     { see = "In a tab, the monitor takes the tab's size; the title says which monitor.", do = ["☰ › Move to Tab."] },
     "The tab bar's Next and Previous monitor buttons switch it; the title follows.",
     { see = "Smart Sizing gives the monitors their own sizes back; Resize fits again.", do = ["Scaling › Smart Sizing, then Resize the Remote Desktop."] },
-    { see = "Closing the window ends the session.", do = ["Move to its own window; close it; close the manager."] },
+    { see = "Closing the window ends the session.", do = ["Move to its own window; close it."], then = ["Close the manager."] },
 ]
 require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: connected", "multi-monitor across"]
 
@@ -1964,7 +1976,7 @@ expect = [
     { see = "Text copied on the remote pastes locally and in the manager's search field.", do = ["Copy a remote line; wl-paste (or Ctrl+V in an app), then the search field."] },
     "Optional: a picture from remote Paint pastes in a local image app.",
     { see = "Both ways work in a window too.", do = ["Move to its own window (the tab bar's first button)."] },
-    { see = "A remote line copied in full screen pastes locally after.", do = ["Ctrl+Alt+Enter; copy; Ctrl+Alt+Enter; paste locally.", "Then close the window and the manager."] },
+    { see = "A remote line copied in full screen pastes locally after.", do = ["Ctrl+Alt+Enter; copy; Ctrl+Alt+Enter; paste locally."], then = ["Close the window and the manager."] },
 ]
 require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: connected"]
 
@@ -2013,7 +2025,7 @@ expect = [
     { see = "The desktop shows in the tab.", do = ["Type any password."] },
     { see = "For its own window, the question shows inside that window.", do = ["Close the tab with its ✕.", "Right-click U18 › Connect in Own Window."] },
     { see = "Cancel closes the window; nothing else opens, no error.", do = ["Click Cancel in the question."] },
-    { see = "The desktop shows in the window.", do = ["Connect in Own Window again; type any password.", "Then close the window and the manager."] },
+    { see = "The desktop shows in the window.", do = ["Connect in Own Window again; type any password."], then = ["Close the window and the manager."] },
 ]
 require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: asks for credentials", "session 1: connected", "session 2: asks for credentials", "session 3: asks for credentials", "session 3: connected"]
 # The Cancel in the window ends that connection with FreeRDP's own error line.
@@ -2038,7 +2050,7 @@ expect = [
     { see = "A tab U20 shows a grey desktop; the server draws an icon at the pointer.", do = ["Double-click U20 (any user name and password, if asked); move the pointer over it."] },
     { see = "A second tab, U20 (2), opens beside it; both entries have a green dot.", do = ["Double-click U20 (2), the same way."] },
     { see = "Each tab shows its own desktop: the icon stays where the pointer was in that tab.", do = ["Switch between the tabs, moving the pointer in each."] },
-    { see = "Closing U20 ends only its session: U20 (2) stays and still draws.", do = ["Close U20 with its ✕; move the pointer in U20 (2).", "Then close the manager."] },
+    { see = "Closing U20 ends only its session: U20 (2) stays and still draws.", do = ["Close U20 with its ✕; move the pointer in U20 (2)."], then = ["Close the manager."] },
 ]
 require_log = ["before: rustytsc --import=", "2 connections added.", "session 1: connected", "session 2: connected", "session 1: ended"]
 
@@ -2098,7 +2110,7 @@ expect = [
     { see = "It asks: Cancel, Disconnect or Move to Windows. Cancel keeps the manager and both tabs.", do = ["Close the manager with its ✕, then click Cancel."] },
     { see = "The manager closes; both connections go on, each in a window of its own.", do = ["Close the manager again, click Move to Windows.", "Move the pointer in each window."] },
     { see = "The manager comes back with U23 in a tab.", do = ["In U23's window: ☰ › Move to Tab."] },
-    { see = "Disconnect ends U23 only; U23 (2)'s window stays and still draws.", do = ["Close the manager, click Disconnect.", "Then close U23 (2)'s window."] },
+    { see = "Disconnect ends U23 only; U23 (2)'s window stays and still draws.", do = ["Close the manager, click Disconnect."], then = ["Close U23 (2)'s window."] },
 ]
 require_log = ["2 connections added.", "session 1: connected", "session 2: connected", "manager: closing with 2 tab(s) open asks first", "manager: closing answered: cancel", "manager: closing answered: windows", "manager: closing with 1 tab(s) open asks first", "manager: closing answered: disconnect", "session 1: ended"]
 
@@ -2128,7 +2140,7 @@ expect = [
     { see = "The manager says Directory locked; the tree is gone.", do = ["Close Preferences; ☰ › Lock Directory."] },
     { see = "It asks for the directory's password (the keyring doesn't open it now), then shows U24 again.", do = ["Click Unlock…, type the password."] },
     { see = "The password is removed; Lock it after is greyed again.", do = ["☰ › Preferences… › Password › Remove, then Remove."] },
-    { see = "The connection dialog has a minimize button beside close.", do = ["☰ › New Connection Dialog; close it and the manager."] },
+    { see = "The connection dialog has a minimize button beside close.", do = ["☰ › New Connection Dialog."], then = ["Close it and the manager."] },
 ]
 require_log = ["1 connection added.", "preferences: the directory's password is set", "directory: locked", "directory: unlocked", "preferences: the directory's password is removed"]
 
@@ -2149,7 +2161,7 @@ env = { XDG_DATA_HOME = "local/livetest/directory-data" }
 expect = [
     { see = "Alt+Tab and the Windows key reach the remote from the tab.", do = ["Double-click U19; allow rustytsc to take shortcuts, if your desktop asks.", "Click the remote desktop first."] },
     "With the manager's search field focused, Alt+Tab switches your windows.",
-    { see = "They reach the remote from its own window too.", do = ["Click the remote desktop; Move to its own window.", "Then close the window and the manager."] },
+    { see = "They reach the remote from its own window too.", do = ["Click the remote desktop; Move to its own window."], then = ["Close the window and the manager."] },
 ]
 require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: connected", "tab: shortcuts asked for the remote computer"]
 
@@ -2340,7 +2352,7 @@ expect = [
     { see = "A copy asks \"Allow what these connections ask for?\", naming Drives.", do = ["$ cp ~/U25.rtd ~/U25-copy.rtd", "☰ › Import Files… › ~/U25-copy.rtd (its password)."] },
     { see = "Cancel Import adds nothing.", do = ["Cancel Import."] },
     { see = "Don't Allow: U25 (3) comes in without the drive.", do = ["Import ~/U25-copy.rtd again: Don't Allow; Keep Both.", "Compare U25 (2) and U25 (3) in their editors' drives."] },
-    { see = "U25 (3) connects with no drive shared.", do = ["Connect U25 (3); close it.", "Then close the manager; remove ~/U25.rtd and ~/U25-copy.rtd."] },
+    { see = "U25 (3) connects with no drive shared.", do = ["Connect U25 (3)."], then = ["Close it and the manager; remove ~/U25.rtd and ~/U25-copy.rtd."] },
 ]
 require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: connected"]
 
@@ -2367,12 +2379,110 @@ expect = [
     "It says that saved to the directory, they get accounts of their own.",
     { see = "Cancel changes nothing: the banner stays.", do = ["Cancel."] },
     { see = "Trust and Allow: the banner goes, \"Trust These Settings…\" is greyed.", do = ["☰ › Trust These Settings… › Trust and Allow; open ☰."] },
-    { see = "It connects with no question (the log: the drive \"work\" shared).", do = ["Connect; close the session."] },
+    { see = "It connects with no question (the log: the drive \"work\" shared).", do = ["Connect."], then = ["Close the session."] },
     { see = "The manager opens on it; its Account says \"asked when connecting\".", do = ["☰ › Save to Directory."] },
     { see = "Opened again after a save: no banner, \"Trust These Settings…\" greyed.", do = ["Back in the dialog: ☰ › Save (a file's answer is kept when it is saved).", "☰ › Open… › the same file (its name is in the title bar)."] },
 ]
 require_log = ["session 1: connected", "drives: sharing work(/tmp)"]
 forbid_log = ["asks before connecting an untrusted file"]
+
+# --- Left to check after the reviews of 2026-12-19 and 2026-12-20, by hand
+
+# Lock keys pressed in a tab: the app tells the session of the change after the key
+# (review 2026-12-20 #10, #50), which input-smoke.sh doesn't drive. A tab not shown with
+# video: display updates suppressed, against Windows (on our own test server: R8,
+# scripts/classic-smoke.sh, and D6, scripts/gfx-smoke.sh).
+[[case]]
+id = "U27"
+area = "launcher"
+title = "Lock keys in a tab, and a tab not shown while a video plays"
+group = "tab-locks-and-video"
+requires = ["launcher", "gpu"]
+launcher = true
+no_connect = true
+before = ["--import={file}"]
+args = ["--manager"]
+env = { XDG_DATA_HOME = "local/livetest/directory-data", RUSTYTSC_DEBUG = "host,frames" }
+expect = [
+    { see = "Caps Lock turns on, then off, on the remote too.", do = ["Double-click U27; open Notepad in it.", "Press Caps Lock, type; press it again, type."] },
+    { see = "So does Num Lock.", do = ["The same, typing keypad digits."] },
+    { see = "So does Scroll Lock.", do = ["Run osk.exe on the remote (its ScrLk key lights); press Scroll Lock twice."] },
+    { see = "Shown again, the video goes on at once, with no fast catching up.", do = ["Play a video in the tab.", "+ › New Group \"Other\"; click it for 10 s (the tab hides); click U27."] },
+    { see = "The same: it goes on at once.", do = ["Minimize the manager for 10 s; restore it."], then = ["Close the tab and the manager."] },
+]
+require_log = ["session 1: connected", "host: Locks", "not on screen: display updates suppressed", "on screen: display updates allowed"]
+
+# Review 2026-12-19 #114: Windows starts from its whole screens after a reconnect, and a
+# window that stays maximized gets no configure to say otherwise.
+[[case]]
+id = "K13"
+area = "remoteapp"
+title = "A maximized RemoteApp window after a reconnect"
+group = "remoteapp-reconnect"
+terminal = true
+args = ["--app=notepad", "--test-drop=tcp:60"]
+expect = [
+    { see = "Maximized, Notepad ends above the taskbar, its status bar whole.", do = ["Maximize it within a minute; the connection is cut 60 s in."] },
+    "After the reconnect it comes back with its text, still ending above the taskbar.",
+    { see = "Typing, menus, restore and maximize work.", then = ["Close Notepad (×, Don't save)."] },
+]
+require_log = ["test: cut 1 TCP socket", "reconnected"]
+allow_errors = ["Unsupported BIO_CTRL", "winpr_log_backtrace_ex", "BIO_read returned a system error", "ERRCONNECT_CONNECT_TRANSPORT_FAILED", "ERRINFO_RPC_INITIATED_DISCONNECT", "ERRINFO_LOGOFF_BY_USER"]
+
+# Review 2026-12-19 #112. Dynamic resolution off, so that a start sized from another
+# monitor stays wrong instead of being put right.
+[[case]]
+id = "B11"
+area = "display"
+title = "A full-screen start on the primary monitor, at its size"
+group = "fullscreen-primary"
+test_server = true
+requires = ["monitors2"]
+rdp = { "screen mode id" = "i:2", "dynamic resolution" = "i:0" }
+expect = [
+    "It opens full screen on your primary monitor.",
+    { see = "Its picture is 1:1: the connection bar and the server's icon are sharp, no black bars.", do = ["Point at the top edge for the bar; move the pointer (the icon follows)."] },
+]
+
+# Review 2026-12-19 #110 (both dialogs come back) and #83 (tooltips on WSLg).
+[[case]]
+id = "U28"
+area = "launcher"
+title = "Two dialogs behind the manager, and tooltips"
+group = "two-dialogs"
+requires = ["launcher"]
+launcher = true
+no_connect = true
+args = []
+env = { XDG_DATA_HOME = "local/livetest/directory-data" }
+expect = [
+    { see = "The tooltip goes; nothing stays where it was.", do = ["Hover Connect until its tooltip shows, then drag the dialog away by its title bar."] },
+    { see = "The dialog hides behind the manager.", do = ["Type one.invalid as the computer; Connections…"] },
+    { see = "A second dialog opens, and hides in its turn.", do = ["☰ › New Connection Dialog; type two.invalid; Connections…"] },
+    { see = "Both dialogs come back, one.invalid and two.invalid still typed.", do = ["Close the manager."], then = ["Close both dialogs."] },
+]
+
+# Review 2026-12-20: a password changed elsewhere is never written over, and the copy
+# saved then opens with the desktop keyring only.
+[[case]]
+id = "U29"
+area = "launcher"
+title = "The directory's password changed elsewhere: Save a Copy, and its import"
+group = "password-changed-elsewhere"
+test_server = true
+requires = ["launcher"]
+launcher = true
+no_connect = true
+before = ["--import={file}"]
+args = ["--manager"]
+env = { XDG_DATA_HOME = "local/livetest/directory-data" }
+expect = [
+    { see = "It says the directory's password is set.", do = ["With the manager open, in another terminal, from the repository folder (any password, twice):", "$ XDG_DATA_HOME=local/livetest/directory-data ~/.cache/rustytsc/target/debug/rustytsc --directory-password"] },
+    { see = "\"The directory's password changed meanwhile\": Save a Copy… or Reload, no Keep Mine.", do = ["In the manager: + › New Group \"Mine\"."] },
+    { see = "It names the copy, which only your desktop keyring opens; Mine is gone from the tree.", do = ["Save a Copy…"] },
+    { see = "The copy comes in without asking a password: Mine is back.", do = ["☰ › Import Files… › the copy (in local/livetest/directory-data/rustytsc); Keep Both."], then = ["Close the manager."] },
+]
+require_log = ["before: rustytsc --import=", "1 connection added."]
 
 # --- The hardware decoder failing mid-stream (review 2026-12-20 #74). Last: it resets the
 # GPU, which may disturb the desktop. Nothing unattended: only a real failure of the
