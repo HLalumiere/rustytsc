@@ -755,7 +755,7 @@ into main when V2 is complete, on the user's go, as V1 was):
     target kept 18 inputs in 20 seconds, the one with its tiles inside zlib 604 in
     30). A finding is a panic, 20 seconds on one input, memory past 3 GiB, or a
     drawing step outside the surface. First run (2026-12-22): two minutes a target,
-    @@FUZZ@@.
+    25 million inputs in all, no finding.
   - **Not done:** recordings from wayvnc and QEMU (neither is installed), so TightPNG
     has none. The fuzzer is run by hand: it needs nightly Rust, which CI doesn't have.
     The whole-session target says no to a certificate or a key nobody vouches for, so
