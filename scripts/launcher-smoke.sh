@@ -66,6 +66,7 @@ FAKE=$BIN/examples/fakesession
 W=${SMOKE_DIR:-/tmp/rt-launcher}
 FAILED=0
 source "$ROOT/tests/smoke/headless-sway.sh"
+SAMPLE_PORT=${SAMPLE_PORT:-33903}
 source "$ROOT/tests/smoke/sample-server.sh"
 
 pass() { echo "PASS: $*"; }

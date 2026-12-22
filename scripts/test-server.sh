@@ -28,7 +28,8 @@ BUILD=$HOME/.cache/rustytsc/test-server
 SAMPLE=$BUILD/server/Sample/sfreerdp-server
 SERVER=$BUILD/rustytsc-loopback/sfreerdp-server
 BIN=${CARGO_TARGET_DIR:-$HOME/.cache/rustytsc/target}/debug
-PORT=${PORT:-33890}
+# Its own port (scripts/smoke.sh --check): the live runner's Sample is on 33890.
+PORT=${PORT:-33898}
 W=$(mktemp -d /tmp/rt-test-server.XXXXXX)
 # Gone at the end, a failed build's too (the server's trap below replaces this one).
 trap '[ -n "${KEEP:-}" ] || rm -rf "$W"' EXIT

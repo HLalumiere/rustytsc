@@ -7,8 +7,9 @@
 # script's scratch folder) and ROOT first. Needs gcc, openssl, and FreeRDP's test-server
 # build tree (scripts/test-server.sh builds both).
 
-# 33892: 33890 is the runner's Sample, 33891 the smoke scripts'.
-RT_PORT=${RT_PORT:-33892}
+# Each script has a port of its own (scripts/smoke.sh --check sees to it): smoke scripts
+# run side by side.
+: "${RT_PORT:?set RT_PORT (a port for this script alone) before sourcing rt-server.sh}"
 RT_HOST=127.0.0.1:$RT_PORT
 # The one account it signs in.
 RT_USER=rustytsc-test

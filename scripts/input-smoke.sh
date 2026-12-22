@@ -54,6 +54,7 @@ W=${SMOKE_DIR:-/tmp/rt-input}
 FAILED=0
 APP_ID=io.github.hlalumiere.rustytsc
 source "$ROOT/tests/smoke/headless-sway.sh"
+SAMPLE_PORT=${SAMPLE_PORT:-33905}
 source "$ROOT/tests/smoke/sample-server.sh"
 source "$ROOT/tests/smoke/input.sh"
 

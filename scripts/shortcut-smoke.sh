@@ -47,6 +47,7 @@ pass() { echo "PASS: $*"; }
 fail() { echo "FAIL: $*"; FAILED=1; }
 
 source "$ROOT/tests/smoke/headless-sway.sh"
+SAMPLE_PORT=${SAMPLE_PORT:-33904}
 source "$ROOT/tests/smoke/sample-server.sh"
 
 # Only this run's sessions and app (see smoke_kill), the server and sway. Once: a

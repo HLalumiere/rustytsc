@@ -4,8 +4,9 @@
 # the run. Set W (the script's scratch folder) and ROOT first. Needs openssl, and the
 # server built (scripts/test-server.sh --build-only, which this calls the first time).
 
-# 33891, not the runner's 33890: a live run can go on beside a smoke script.
-SAMPLE_PORT=${SAMPLE_PORT:-33891}
+# Each script has a port of its own (scripts/smoke.sh --check sees to it), and none the
+# live runner's 33890: smoke scripts run side by side, and beside a live run.
+: "${SAMPLE_PORT:?set SAMPLE_PORT (a port for this script alone) before sourcing sample-server.sh}"
 SAMPLE_HOST=127.0.0.1:$SAMPLE_PORT
 # The server takes any account; these are the runner's.
 SAMPLE_USER=rustytsc-test
