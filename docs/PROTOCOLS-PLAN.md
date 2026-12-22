@@ -866,6 +866,50 @@ same day as 1.0.8 (a patch: nothing changes for the user).
   target becomes protocol, host and port.
 - View only, and shared or exclusive (the ClientInit flag), as settings.
 
+**Steps, each with every test passing** (commits on the branch v3-vnc-sessions; one merge
+into main when V3 is complete, on the user's go, as V1 and V2 were):
+1. The protocol's name: `Protocol::Vnc`, the `rustytsc protocol` key, `vnc://host:port`
+   (RFC 7869; port 5900 where none is given) in the file's address and `/v:`. The
+   session's start in two: what every protocol shares, and each module's own start (RDP's
+   is FreeRDP's settings, its check and the bridge). Nothing connects to a VNC server yet.
+2. The crate connects by itself: `rfb::Session::connect` resolves the name, tries each
+   address and signs in on the session's thread, so `disconnect` ends a connection that
+   is still being made.
+3. A VNC desktop in the session's window: the glue (`session/src/vnc.rs`) turns the
+   crate's calls into the session's events (the picture's steps for the GPU, pointer
+   shapes, the clipboard, the end), capabilities that change while the session runs, the
+   mouse, the statistics.
+4. Signing in: the prompt's kinds (a password alone, a name and a password), in the
+   app's dialog and on the terminal; the keyring's target with protocol and port; a
+   certificate that doesn't verify and an RSA key nothing vouches for, each asked once
+   and remembered where the user says so; the notice for a session that isn't encrypted;
+   a password the server turns down asked again, on a new connection.
+5. Keys: the layout's keysyms from our window and from the app's tab (`hostproto`'s key
+   message gains one), beside the scancode the QEMU extension takes; AltGr, dead keys
+   and the lock keys.
+6. The window's size and monitors, as the list above says: resizing follows the server's
+   answer (a capability that comes during the session), our layout where it is taken,
+   scaling where the desktop is fixed.
+7. Settings the session reads (`vnc view only`, `vnc shared`, `vnc allow none`, the
+   quality, the cursor: their catalog rows are V4's), `--check` and `--forget` for a VNC
+   connection, the consent question for a file from elsewhere, and the picture without a
+   GPU (the same steps run on the shared desktop's pixels).
+
+**How V3 is checked**, cheapest first:
+- **Unit tests** for what can be decided without a server: addresses and the protocol's
+  key, the glue's conversions, the keyring's names, the keysym chosen for a key. The
+  picture without a GPU is run over V2's nine recorded streams and must end on the same
+  hash as the crate's own canvas.
+- **The crate's tests** against the strict server for what step 2 adds (a name that
+  doesn't resolve, a port nobody listens on, a connection given up while it is made).
+- **A flagged trace:** `--debug=vnc` prints the sign-in's outcome, what the server
+  confirmed and each capability as it comes, so a live run's log says what happened.
+- **A smoke script,** `scripts/vnc-smoke.sh`, grown with each step from 3 on: the real
+  session on the headless desktop against TigerVNC's `Xvnc` on this machine, its window's
+  pixels compared to what the server shows and its input read back on the server. It runs
+  by hand until V5 puts Xvnc on CI's runner.
+- **Live cases** against servers that can't run here are V5's.
+
 ### V4. Connections: catalog, directory, app (weight 3)
 
 All of it as "One user interface for every protocol" says.
