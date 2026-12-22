@@ -16,6 +16,9 @@
 //! * [`PointerUpdate`], [`PointerImage`]: the remote pointer's shapes.
 //! * [`ClipFormat`], [`ClipboardEvent`]: clipboard traffic from the remote side.
 //! * [`Credentials`], [`CertificateInfo`], [`CertificateDecision`]: what prompts answer.
+//! * [`FileCopy`], [`Copying`]: files through the clipboard.
+//! * [`AudioOutput`]: where a module's decoded sound goes.
+//! * [`Stats`]: a connection's counters, for the statistics overlay.
 //! * [`EndReason`]: why a session ended.
 //! * [`Timing`]: time spent in a stage, for the session's debug statistics.
 
@@ -23,20 +26,26 @@ mod backend;
 mod capabilities;
 mod clipboard;
 mod end;
+mod files;
 mod gfx;
 mod input;
 mod pointer;
 mod prompt;
+mod sound;
+mod stats;
 mod timing;
 
 pub use backend::Backend;
 pub use capabilities::Capabilities;
 pub use clipboard::{ClipFormat, ClipboardEvent, CF_OEMTEXT, CF_TEXT, CF_UNICODETEXT};
 pub use end::EndReason;
+pub use files::{Copying, FileCopy, FILE_LIST_FORMAT};
 pub use gfx::{GfxFrame, GfxOp, MAX_BATCH_BYTES};
 pub use input::{InputEvent, MouseButton};
 pub use pointer::{PointerImage, PointerSource, PointerUpdate};
 pub use prompt::{CertificateDecision, CertificateInfo, Credentials};
+pub use sound::AudioOutput;
+pub use stats::Stats;
 pub use timing::Timing;
 
 /// A rectangle in pixels: of the remote desktop (damage) or of one of its surfaces

@@ -20,18 +20,7 @@ const WAVE_FORMAT_PCM: u16 = 1;
 const OK: u32 = 0;
 const ERROR_INTERNAL_ERROR: u32 = 1359;
 
-/// Where decoded remote audio goes (rdpsnd's thread).
-pub trait AudioOutput: Send {
-    /// Start (or restart) playback of 16-bit PCM at `rate` with `channels`.
-    fn open(&mut self, rate: u32, channels: u16) -> bool;
-    /// Queue interleaved samples; returns milliseconds until they are heard.
-    fn play(&mut self, samples: &[i16]) -> u32;
-    /// The server's volume, 0..=0xFFFF per side.
-    fn set_volume(&mut self, left: u16, right: u16);
-    /// The server stopped playing: its Close (noted ahead of the blocks before it, which
-    /// may still come), or rdpsnd closing the device to open it again.
-    fn close(&mut self);
-}
+pub use remote::AudioOutput;
 
 /// The device as rdpsnd sees it: FreeRDP's struct first, so its pointer is ours.
 #[repr(C)]

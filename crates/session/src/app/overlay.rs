@@ -251,7 +251,7 @@ impl App {
 
     /// The counters now.
     fn sample(&self) -> Sample {
-        let net = self.rdp().map(|s| s.stats()).unwrap_or_default();
+        let net = self.session.as_ref().map(|s| s.stats()).unwrap_or_default();
         Sample {
             at: Instant::now(),
             updates: self.shared.frames.load(Ordering::Relaxed),
@@ -265,7 +265,7 @@ impl App {
     /// Lines the overlay shows, after recording a new sample.
     fn overlay_lines(&mut self) -> Option<Vec<String>> {
         let sample = self.sample();
-        let net = self.rdp().map(|s| s.stats()).unwrap_or_default();
+        let net = self.session.as_ref().map(|s| s.stats()).unwrap_or_default();
         let (dw, dh) = {
             let d = self.shared.desktop();
             (d.width, d.height)
@@ -283,11 +283,7 @@ impl App {
             Some(g) => format!("EGL/GLES · {}", crate::prompt::clean(&g.renderer_name(), false)),
             None => "shm (CPU copy)".into(),
         };
-        let codec = match net.codec {
-            Some(c) => format!("{} (graphics pipeline)", freerdp::codec_name(c)),
-            None if net.gfx_commands == 0 => "legacy bitmaps (no graphics pipeline)".into(),
-            None => "unknown".into(),
-        };
+        let codec = net.codec;
         // H.264 decoding: ours on the GPU path (once a picture came), else FreeRDP's.
         let pipeline = self.gpu.as_ref().is_some_and(|g| g.pipeline_active());
         let decode = match media::active_backend() {
@@ -309,7 +305,7 @@ impl App {
             ),
             format!("Updates    {:.1}/s from the server, {:.1}/s presented", r.updates, r.presented),
             format!("Bitrate    graphics {}{per_update}; {} received on TCP", bitrate(r.gfx_bits), bitrate(r.bits)),
-            format!("Transport  {}", net.transport.describe()),
+            format!("Transport  {}", net.transport),
             format!("Network    round trip {rtt}{bw}"),
             format!("Audio      {}", audio_line(&self.shared.audio)),
             format!("Desktop    {dw}×{dh}"),
@@ -455,7 +451,7 @@ impl App {
         let t = &self.shared.times;
         line += &format!(
             ", input waits {}, classic paints: decode {}, lock wait {}, copy {}, to draw {}, upload {}, swap {}",
-            self.rdp().map_or_else(|| "-".into(), |s| s.input_wait()),
+            self.session.as_ref().map_or_else(|| "-".into(), |s| s.input_wait()),
             t.decode.take(),
             t.lock_wait.take(),
             t.copy.take(),

@@ -1,13 +1,13 @@
 //! Desktop notifications (org.freedesktop.Notifications): how a paste of files copied on
 //! the remote is going, where they are copied before the paste goes ahead (see
-//! `freerdp::ClipFiles::uris_from_server`). The local app shows nothing while it waits,
+//! `remote::FileCopy::uris_from_server`). The local app shows nothing while it waits,
 //! so a copy that takes more than a moment says so here, and the notice goes when the
 //! paste does. And why a RemoteApp session ended with no window left to say it in.
 
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use freerdp::Copying;
+use remote::Copying;
 use gio::glib::{self, prelude::ToVariant};
 
 /// The launcher's desktop file, so the notice carries its name and icon.

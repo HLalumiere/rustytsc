@@ -1,6 +1,6 @@
 //! A running connection, as the session sees it whatever its protocol.
 
-use crate::{Capabilities, ClipFormat, InputEvent};
+use crate::{Capabilities, ClipFormat, FileCopy, InputEvent, Stats};
 
 /// One running connection of a protocol module: what the session asks of it. The module
 /// runs the connection on its own threads; every call here only queues work for them,
@@ -51,13 +51,29 @@ pub trait Backend: Send {
     /// updates where the protocol can, until it is on again; the desktop is then redrawn.
     fn show_output(&self, shown: bool) -> bool;
 
+    /// The connection's file copy through the clipboard, for converting file lists on
+    /// any thread. `None`: this connection copies no files.
+    fn file_copy(&self) -> Option<Box<dyn FileCopy>> {
+        None
+    }
+
+    /// Current connection statistics. Cheap; meant to be read about once a second.
+    fn stats(&self) -> Stats;
+
+    /// How long input waited for the module's thread since the last call (as
+    /// [`Timing::take`](crate::Timing::take) words it), for the debug statistics; "-"
+    /// where the module doesn't measure it.
+    fn input_wait(&self) -> String {
+        "-".into()
+    }
+
     /// Ask the session to end (also interrupts a connect in progress). Doesn't wait.
     fn disconnect(&self);
 
     /// Wait for the connection's threads to end. The module has reported the end by then.
     fn join(self: Box<Self>);
 
-    /// The module's own handle, for what only its protocol has: the module's glue in the
-    /// session downcasts it.
+    /// The module's own handle, for what only its protocol has (RDP: RemoteApp's
+    /// commands): the module's glue in the session downcasts it.
     fn as_any(&self) -> &dyn std::any::Any;
 }

@@ -599,7 +599,8 @@ impl App {
             }
             Event::Ended(reason) => self.ended = Some(reason),
             Event::Test(m) => self.test_message(m),
-            Event::Rdp(ev) => self.rdp_event(ev, qh),
+            // What only one protocol has: its glue's.
+            other => self.module_event(other, qh),
         }
     }
 
@@ -1296,12 +1297,6 @@ impl App {
             ),
             None => eprintln!("pointer: into a surface not ours at {:.0},{:.0}", at.0, at.1),
         }
-    }
-
-    /// RDP's own handle, when the connection is RDP's: for what only RDP has (RemoteApp,
-    /// file copy) and what has no shared shape yet (statistics).
-    fn rdp(&self) -> Option<&freerdp::SessionHandle> {
-        self.session.as_ref()?.as_any().downcast_ref()
     }
 
     /// Queue input for the session (dropped if it has ended).

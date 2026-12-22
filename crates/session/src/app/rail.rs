@@ -870,12 +870,20 @@ impl App {
         self.set_remote_app_layout(plan.layout, selected);
     }
 
-    /// What only RDP sends. RemoteApp's events run only for a connection that has
-    /// RemoteApp, as its capabilities say.
-    pub(super) fn rdp_event(&mut self, ev: crate::bridge::RdpEvent, qh: &QueueHandle<Self>) {
-        match ev {
-            crate::bridge::RdpEvent::Rail(ev) if self.caps.remote_app => self.rail_event(ev, qh),
-            crate::bridge::RdpEvent::Rail(_) => {}
+    /// RDP's own handle, when the connection is RDP's: for RemoteApp's commands.
+    fn rdp(&self) -> Option<&freerdp::SessionHandle> {
+        self.session.as_ref()?.as_any().downcast_ref()
+    }
+
+    /// An event the session's shared code doesn't know: what only one protocol sends.
+    /// RDP's are RemoteApp's, run only for a connection that has RemoteApp, as its
+    /// capabilities say.
+    pub(super) fn module_event(&mut self, ev: crate::events::Event, qh: &QueueHandle<Self>) {
+        use crate::bridge::RdpEvent;
+        if let crate::events::Event::Rdp(RdpEvent::Rail(ev)) = ev {
+            if self.caps.remote_app {
+                self.rail_event(ev, qh);
+            }
         }
     }
 

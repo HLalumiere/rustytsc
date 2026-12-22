@@ -43,7 +43,7 @@ pub enum Kind {
     Html,
     Rtf,
     Image,
-    /// Files (a list of them; their contents move on demand, see `freerdp::ClipFiles`).
+    /// Files (a list of them; their contents move on demand, see `remote::FileCopy`).
     Files,
 }
 
@@ -82,7 +82,7 @@ pub enum Remote {
     Rtf(u32),
     Png(u32),
     Dib(u32),
-    /// "FileGroupDescriptorW": converted through `freerdp::ClipFiles`, not here.
+    /// "FileGroupDescriptorW": converted through `remote::FileCopy`, not here.
     Files(u32),
 }
 
@@ -161,7 +161,7 @@ pub fn remote_formats(list: &[(u32, Option<&str>)]) -> Vec<Remote> {
     } else if let Some(id) = [CF_DIB, CF_DIBV5].into_iter().find(|&f| has(f)) {
         out.push(Remote::Dib(id));
     }
-    if let Some(id) = named(freerdp::FILE_LIST_FORMAT) {
+    if let Some(id) = named(remote::FILE_LIST_FORMAT) {
         out.push(Remote::Files(id));
     }
     out
@@ -236,7 +236,7 @@ pub fn offer_for(kinds: &[Kind]) -> Vec<(u32, Option<&'static str>)> {
                 out.push((OUR_PNG, Some(PNG_FORMAT)));
                 out.push((CF_DIB, None));
             }
-            Kind::Files => out.push((OUR_FILES, Some(freerdp::FILE_LIST_FORMAT))),
+            Kind::Files => out.push((OUR_FILES, Some(remote::FILE_LIST_FORMAT))),
         }
     }
     out

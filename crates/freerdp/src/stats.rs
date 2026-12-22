@@ -42,6 +42,26 @@ pub struct Stats {
     pub transport: Transport,
 }
 
+impl Stats {
+    /// These counters as the session's statistics overlay shows them whatever the
+    /// protocol, with the codec and the transport in RDP's words.
+    pub fn shared(&self) -> remote::Stats {
+        remote::Stats {
+            bytes_in: self.bytes_in,
+            gfx_commands: self.gfx_commands,
+            gfx_bytes: self.gfx_bytes,
+            codec: match self.codec {
+                Some(c) => codec_line(c),
+                None if self.gfx_commands == 0 => "legacy bitmaps (no graphics pipeline)",
+                None => "unknown",
+            },
+            rtt_ms: self.rtt_ms,
+            bandwidth_kbps: self.bandwidth_kbps,
+            transport: self.transport.describe(),
+        }
+    }
+}
+
 /// The connection's transport. The main connection is always TCP; the server may ask for
 /// a reliable UDP tunnel, and the dynamic channels move to it once it is up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -89,6 +109,25 @@ pub fn codec_name(id: u32) -> &'static str {
         C::RDPGFX_CODECID_AVC444v2 => "H.264 AVC444v2",
         C::RDPGFX_CODECID_ALPHA => "Alpha",
         _ => "other",
+    }
+}
+
+/// The overlay's codec line for an RDPGFX codec id: [`codec_name`], and that it came
+/// through the graphics pipeline.
+fn codec_line(id: u32) -> &'static str {
+    use sys::RDPGFX_CODECID as C;
+    match id {
+        C::RDPGFX_CODECID_UNCOMPRESSED => "Uncompressed (graphics pipeline)",
+        C::RDPGFX_CODECID_CAVIDEO => "RemoteFX (graphics pipeline)",
+        C::RDPGFX_CODECID_CLEARCODEC => "ClearCodec (graphics pipeline)",
+        C::RDPGFX_CODECID_CAPROGRESSIVE => "Progressive (graphics pipeline)",
+        C::RDPGFX_CODECID_CAPROGRESSIVE_V2 => "Progressive v2 (graphics pipeline)",
+        C::RDPGFX_CODECID_PLANAR => "Planar (graphics pipeline)",
+        C::RDPGFX_CODECID_AVC420 => "H.264 AVC420 (graphics pipeline)",
+        C::RDPGFX_CODECID_AVC444 => "H.264 AVC444 (graphics pipeline)",
+        C::RDPGFX_CODECID_AVC444v2 => "H.264 AVC444v2 (graphics pipeline)",
+        C::RDPGFX_CODECID_ALPHA => "Alpha (graphics pipeline)",
+        _ => "other (graphics pipeline)",
     }
 }
 
@@ -220,6 +259,36 @@ mod tests {
         assert_eq!(codec_name(sys::RDPGFX_CODECID::RDPGFX_CODECID_AVC444v2), "H.264 AVC444v2");
         assert_eq!(codec_name(sys::RDPGFX_CODECID::RDPGFX_CODECID_PLANAR), "Planar");
         assert_eq!(codec_name(0x7777), "other");
+    }
+
+    #[test]
+    fn the_overlays_lines_are_rdps_words() {
+        use sys::RDPGFX_CODECID as C;
+        // Every codec's line is its name, and that it came through the graphics pipeline.
+        for id in [
+            C::RDPGFX_CODECID_UNCOMPRESSED,
+            C::RDPGFX_CODECID_CAVIDEO,
+            C::RDPGFX_CODECID_CLEARCODEC,
+            C::RDPGFX_CODECID_CAPROGRESSIVE,
+            C::RDPGFX_CODECID_CAPROGRESSIVE_V2,
+            C::RDPGFX_CODECID_PLANAR,
+            C::RDPGFX_CODECID_AVC420,
+            C::RDPGFX_CODECID_AVC444,
+            C::RDPGFX_CODECID_AVC444v2,
+            C::RDPGFX_CODECID_ALPHA,
+            0x7777,
+        ] {
+            assert_eq!(codec_line(id), format!("{} (graphics pipeline)", codec_name(id)));
+        }
+        let none = Stats::default().shared();
+        assert_eq!((none.codec, none.transport), ("legacy bitmaps (no graphics pipeline)", "TCP"));
+        // Commands were counted, but the codec wasn't seen.
+        assert_eq!(Stats { gfx_commands: 3, ..Default::default() }.shared().codec, "unknown");
+        let s = Stats { bytes_in: 9, gfx_commands: 3, gfx_bytes: 7, codec: Some(C::RDPGFX_CODECID_AVC444v2), rtt_ms: 12, bandwidth_kbps: 5000, transport: Transport::Udp };
+        let shared = s.shared();
+        assert_eq!(shared.codec, "H.264 AVC444v2 (graphics pipeline)");
+        assert_eq!(shared.transport, Transport::Udp.describe());
+        assert_eq!((shared.bytes_in, shared.gfx_commands, shared.gfx_bytes, shared.rtt_ms, shared.bandwidth_kbps), (9, 3, 7, 12, 5000));
     }
 
     #[test]

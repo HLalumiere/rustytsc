@@ -1,4 +1,4 @@
-//! Remote audio: the session's [`freerdp::AudioOutput`], playing through the `audio`
+//! Remote audio: the session's [`remote::AudioOutput`], playing through the `audio`
 //! crate's jitter buffer and PulseAudio player. Statistics go to the overlay.
 
 use std::sync::Arc;
@@ -107,7 +107,7 @@ fn on_open(player: Option<(bool, bool)>) -> OnOpen {
     }
 }
 
-impl freerdp::AudioOutput for Output {
+impl remote::AudioOutput for Output {
     /// Keeps the open player when the format is the same (the server reopens often) and
     /// it still plays. Says yes even when no output opens, so that rdpsnd stays open and
     /// [`Self::play`] tries again now and then, rather than at every sound.
