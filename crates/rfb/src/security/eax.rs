@@ -114,6 +114,10 @@ pub struct AesStream<S> {
 }
 
 impl<S> AesStream<S> {
+    /// Decrypted bytes not read yet.
+    pub(crate) fn pending(&self) -> usize {
+        self.plain.len() - self.at
+    }
     pub(crate) fn new(inner: S, sending: Key, receiving: Key) -> Self {
         Self { inner, sending, receiving, sent: 0, received: 0, plain: Vec::new(), at: 0 }
     }

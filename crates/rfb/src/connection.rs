@@ -132,6 +132,8 @@ pub struct Connection<S> {
     offered: Formats,
     /// Events read and not handed out yet.
     pending: VecDeque<Event>,
+    rectangles: u64,
+    last_encoding: Option<i32>,
     next_frame: u32,
     /// Bytes of steps held before they go out mid-update (`remote::MAX_BATCH_BYTES`).
     batch_limit: usize,
@@ -171,6 +173,8 @@ impl<S: Read + Write> Connection<S> {
             stale: false,
             offered: Formats::NONE,
             pending: VecDeque::new(),
+            rectangles: 0,
+            last_encoding: None,
             next_frame: 1,
             batch_limit: MAX_BATCH_BYTES,
         })
@@ -348,18 +352,54 @@ impl<S: Read + Write> Connection<S> {
     /// The server's next event. Blocks until there is one.
     pub fn read(&mut self) -> Result<Event> {
         loop {
-            if let Some(event) = self.pending.pop_front() {
+            if let Some(event) = self.advance()? {
                 return Ok(event);
+            }
+        }
+    }
+
+    /// Whether [`advance`](Self::advance) has something to do without a byte from the
+    /// stream: an event read and not handed out, or bytes the encryption has already
+    /// taken off the stream.
+    pub fn pending(&self) -> bool {
+        !self.pending.is_empty() || self.wire.stream().pending() > 0
+    }
+
+    /// Rectangles read so far, and the encoding of the last one that was a picture.
+    pub fn rectangles(&self) -> (u64, Option<i32>) {
+        (self.rectangles, self.last_encoding)
+    }
+
+    /// Whether an update is being read.
+    pub fn in_update(&self) -> bool {
+        self.update.is_some()
+    }
+
+    /// One step of reading: a message, or one rectangle of the update being read (of a
+    /// Raw one, a strip), and the event that makes ready, if any. It blocks for the
+    /// bytes of that step and no further: called when the stream has something (or
+    /// [`pending`](Self::pending) says so), it lets a caller do other work between a
+    /// long update's rectangles.
+    pub fn advance(&mut self) -> Result<Option<Event>> {
+        #[allow(clippy::never_loop)]
+        loop {
+            if let Some(event) = self.pending.pop_front() {
+                return Ok(Some(event));
             }
             if self.update.is_none() {
                 // 7.6: the message's type.
                 match self.wire.first_u8()? {
-                    None => return Ok(Event::Closed),
+                    None => return Ok(Some(Event::Closed)),
                     Some(0) => {
                         let started = Instant::now();
                         self.wire.u8("an update")?;
                         let rects_left = self.wire.u16("an update")?;
                         self.update = Some(Update { rects_left, raw: None, ops: Vec::new(), bytes: 0, started });
+                        // One with no rectangles is whole already.
+                        if rects_left > 0 {
+                            return Ok(None);
+                        }
+                        break;
                     }
                     // SetColourMapEntries (7.6.2). We asked for true colour, so it means
                     // nothing here; its length is known, so it is read and left at that.
@@ -369,7 +409,7 @@ impl<S: Read + Write> Connection<S> {
                         let colours = self.wire.u16("a colour map")?;
                         self.wire.text(usize::from(colours) * 6, 0, "a colour map")?;
                     }
-                    Some(2) => return Ok(Event::Bell),
+                    Some(2) => return Ok(Some(Event::Bell)),
                     Some(3) => {
                         self.wire.array::<3>("the clipboard's text")?;
                         let len = self.wire.i32("the clipboard's text")?;
@@ -390,31 +430,33 @@ impl<S: Read + Write> Connection<S> {
                                 }
                                 Peek if caps.notify => self.wire.send(&clipboard::notify(6, self.offered.and(caps.formats)))?,
                                 Peek => {}
-                                Request(formats) => return Ok(Event::ClipboardRequest(formats)),
-                                Notify(formats) => return Ok(Event::ClipboardFormats(formats)),
-                                Provide(clip) => return Ok(Event::Clipboard(clip)),
-                                TooLong(bytes) => return Ok(Event::CutTextTooLong(bytes)),
+                                Request(formats) => return Ok(Some(Event::ClipboardRequest(formats))),
+                                Notify(formats) => return Ok(Some(Event::ClipboardFormats(formats))),
+                                Provide(clip) => return Ok(Some(Event::Clipboard(clip))),
+                                TooLong(bytes) => return Ok(Some(Event::CutTextTooLong(bytes))),
                             }
-                            continue;
+                            return Ok(None);
                         }
                         let len = len as usize;
                         if len > MAX_CUT_TEXT {
                             self.wire.text(len, 0, "the clipboard's text")?;
-                            return Ok(Event::CutTextTooLong(len));
+                            return Ok(Some(Event::CutTextTooLong(len)));
                         }
                         let latin1 = self.wire.text(len, len, "the clipboard's text")?;
-                        return Ok(Event::CutText(latin1.iter().map(|&b| b as char).collect()));
+                        return Ok(Some(Event::CutText(latin1.iter().map(|&b| b as char).collect())));
                     }
                     Some(t) => {
                         return protocol(format!("a message of type {t}, which is none of RFB's own and of no extension it confirmed"));
                     }
                 }
-                continue;
+                return Ok(None);
             }
-            if let Some(frame) = self.step()? {
-                self.pending.push_back(Event::Frame(frame));
-            }
+            break;
         }
+        if let Some(frame) = self.step()? {
+            self.pending.push_back(Event::Frame(frame));
+        }
+        Ok(self.pending.pop_front())
     }
 
     /// The desktop has this size now: a new surface, where it isn't the old size.
@@ -464,6 +506,10 @@ impl<S: Read + Write> Connection<S> {
                 return protocol(format!("a rectangle {w}×{h} at {x},{y}, outside its {width}×{height} desktop"));
             }
             u.rects_left -= 1;
+            self.rectangles += 1;
+            if !pseudo {
+                self.last_encoding = Some(enc);
+            }
             match enc {
                 // "LastRect": the update ends here, whatever its count said.
                 encoding::LAST_RECT => u.rects_left = 0,

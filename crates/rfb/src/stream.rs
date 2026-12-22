@@ -95,6 +95,14 @@ fn one_line(name: &openssl::x509::X509NameRef) -> String {
 
 impl<S: Read + Write> Stream<S> {
     /// The stream under the layers, while there is one.
+    /// Bytes already taken off the stream and decrypted, not read yet.
+    pub(crate) fn pending(&self) -> usize {
+        match self {
+            Stream::Tls(s) => s.ssl().pending(),
+            Stream::Aes(s) => s.pending(),
+            Stream::Plain(_) | Stream::Gone => 0,
+        }
+    }
     pub(crate) fn inner(&self) -> Option<&S> {
         match self {
             Stream::Plain(s) => Some(s),
