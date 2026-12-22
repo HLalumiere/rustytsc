@@ -7,6 +7,7 @@ pub mod encoding {
     pub const COPY_RECT: i32 = 1;
     pub const RRE: i32 = 2;
     pub const HEXTILE: i32 = 5;
+    pub const ZRLE: i32 = 16;
 }
 
 /// SetPixelFormat (7.5.1).

@@ -61,7 +61,7 @@ pub enum Step {
 pub enum Draw {
     /// New pixels (a pattern of `seed`), sent Raw.
     Raw { x: u16, y: u16, width: u16, height: u16, seed: u32 },
-    /// A picture, sent in `encoding` (one the server has an encoder for: 0, 2, 5).
+    /// A picture, sent in `encoding` (one the server has an encoder for: 0, 2, 5, 16).
     Encoded { x: u16, y: u16, width: u16, height: u16, picture: Picture, encoding: i32 },
     /// The pixels now at `from`, sent CopyRect.
     Copy { x: u16, y: u16, width: u16, height: u16, from: (u16, u16) },
@@ -143,6 +143,12 @@ pub enum Fault {
     HugeCutText,
     /// A colour map that stops short.
     TruncatedColourMap,
+    /// A ZRLE rectangle that claims 4 GiB of compressed bytes.
+    ZrleHuge,
+    /// A ZRLE rectangle whose bytes aren't zlib's.
+    ZrleGarbage,
+    /// A ZRLE rectangle of 4×4 pixels whose kilobyte inflates to a megabyte.
+    ZrleBomb,
 }
 
 /// A message the client sent after ClientInit.
@@ -534,6 +540,102 @@ fn wire_pixel([b, g, r]: [u8; 3], format: &PixelFormat, out: &mut Vec<u8>) {
     }
 }
 
+/// One colour as a CPIXEL (RFC 6143, 7.7.5): the pixel without its byte that holds no
+/// colour, where it has one at either end of its 32 bits; else the pixel.
+fn cpixel(c: [u8; 3], format: &PixelFormat, out: &mut Vec<u8>) {
+    let at = out.len();
+    wire_pixel(c, format, out);
+    if format.bits_per_pixel != 32 || format.depth > 24 {
+        return;
+    }
+    let used = u32::from(format.red_max) << format.red_shift | u32::from(format.green_max) << format.green_shift | u32::from(format.blue_max) << format.blue_shift;
+    // The value's highest byte is the wire's first in big-endian, its last in little.
+    let (high, low) = if format.big_endian { (at, at + 3) } else { (at + 3, at) };
+    if used >> 24 == 0 {
+        out.remove(high);
+    } else if used & 0xff == 0 {
+        out.remove(low);
+    }
+}
+
+/// ZRLE (RFC 6143, 7.7.6): each tile of 64×64 as one colour, a palette (packed, or in
+/// runs, turn about) or, past 16 colours, raw or runs of colours (turn about); the lot
+/// through the connection's zlib stream, flushed.
+fn encode_zrle(fb: &Framebuffer, x: usize, y: usize, w: usize, h: usize, format: &PixelFormat, z: &mut flate2::Compress) -> Vec<u8> {
+    let mut data = Vec::new();
+    let run = |length: usize, out: &mut Vec<u8>| {
+        out.extend(std::iter::repeat_n(255, (length - 1) / 255));
+        out.push(((length - 1) % 255) as u8);
+    };
+    let mut turn = false;
+    for ty in (0..h).step_by(64) {
+        for tx in (0..w).step_by(64) {
+            let (tw, th) = ((w - tx).min(64), (h - ty).min(64));
+            let colours = fb.colours(x + tx, y + ty, tw, th);
+            let mut palette: Vec<[u8; 3]> = Vec::new();
+            for c in &colours {
+                if palette.len() <= 16 && !palette.contains(c) {
+                    palette.push(*c);
+                }
+            }
+            turn = !turn;
+            // Runs in reading order, row after row.
+            let mut runs: Vec<([u8; 3], usize)> = Vec::new();
+            for c in &colours {
+                match runs.last_mut() {
+                    Some((last, n)) if last == c => *n += 1,
+                    _ => runs.push((*c, 1)),
+                }
+            }
+            let index = |c: &[u8; 3]| palette.iter().position(|p| p == c).expect("a colour of the palette") as u8;
+            match palette.len() {
+                1 => {
+                    data.push(1);
+                    cpixel(palette[0], format, &mut data);
+                }
+                n @ 2..=16 if turn => {
+                    data.push(n as u8);
+                    palette.iter().for_each(|c| cpixel(*c, format, &mut data));
+                    let bits = if n == 2 { 1 } else if n <= 4 { 2 } else { 4 };
+                    for row in colours.chunks(tw) {
+                        let mut packed = vec![0u8; (tw * bits).div_ceil(8)];
+                        for (i, c) in row.iter().enumerate() {
+                            packed[i * bits / 8] |= index(c) << (8 - bits - i * bits % 8);
+                        }
+                        data.extend(packed);
+                    }
+                }
+                n @ 2..=16 => {
+                    data.push(128 + n as u8);
+                    palette.iter().for_each(|c| cpixel(*c, format, &mut data));
+                    for (c, length) in runs {
+                        if length == 1 {
+                            data.push(index(&c));
+                        } else {
+                            data.push(index(&c) | 128);
+                            run(length, &mut data);
+                        }
+                    }
+                }
+                _ if turn => {
+                    data.push(0);
+                    colours.iter().for_each(|c| cpixel(*c, format, &mut data));
+                }
+                _ => {
+                    data.push(128);
+                    for (c, length) in runs {
+                        cpixel(c, format, &mut data);
+                        run(length, &mut data);
+                    }
+                }
+            }
+        }
+    }
+    let mut compressed = Vec::with_capacity(data.len() + data.len() / 100 + 64);
+    z.compress_vec(&data, &mut compressed, flate2::FlushCompress::Sync).expect("zlib");
+    [&(compressed.len() as u32).to_be_bytes()[..], &compressed].concat()
+}
+
 /// The colour most of `colours` have (the first of them, among equals).
 fn commonest(colours: &[[u8; 3]]) -> [u8; 3] {
     let mut counts: Vec<([u8; 3], usize)> = Vec::new();
@@ -646,6 +748,8 @@ struct Session {
     encodings: Vec<i32>,
     /// An incremental FramebufferUpdateRequest not answered yet.
     asked: bool,
+    /// ZRLE's zlib stream.
+    zrle: flate2::Compress,
 }
 
 impl Server {
@@ -676,6 +780,7 @@ impl Server {
             format: self.format,
             encodings: Vec::new(),
             asked: false,
+            zrle: flate2::Compress::new(flate2::Compression::default(), true),
         };
         let mut io = Io { stream: Stream::Plain(stream) };
         if let Err(Stop::Violation(v)) = self.serve(&mut io, &mut report, &mut session) {
@@ -746,6 +851,7 @@ impl Server {
                                     0 => s.fb.pixels(x, y, w, h, &s.format),
                                     2 => encode_rre(&s.fb.colours(x, y, w, h), w, &s.format),
                                     5 => encode_hextile(&s.fb, x, y, w, h, &s.format),
+                                    16 => encode_zrle(&s.fb, x, y, w, h, &s.format, &mut s.zrle),
                                     other => panic!("the test server has no encoder for encoding {other}"),
                                 });
                             }
@@ -1244,6 +1350,14 @@ impl Server {
             Fault::TruncatedUpdate => [update(3), rect(0, 0, w, 1, 0), s.fb.pixels(0, 0, w, 1, &s.format)].concat(),
             Fault::HugeCutText => [vec![3, 0, 0, 0], u32::MAX.to_be_bytes().to_vec(), vec![b'x'; 1024]].concat(),
             Fault::TruncatedColourMap => vec![1, 0, 0, 0, 0, 200, 1, 2, 3],
+            Fault::ZrleHuge => [update(1), rect(0, 0, 4, 4, 16), u32::MAX.to_be_bytes().to_vec(), vec![0; 64]].concat(),
+            Fault::ZrleGarbage => [update(1), rect(0, 0, 4, 4, 16), vec![0, 0, 0, 8], vec![0xde, 0xad, 0xbe, 0xef, 1, 2, 3, 4]].concat(),
+            Fault::ZrleBomb => {
+                let mut z = flate2::Compress::new(flate2::Compression::default(), true);
+                let mut bomb = Vec::with_capacity(4096);
+                z.compress_vec(&vec![0; 1 << 20], &mut bomb, flate2::FlushCompress::Sync).expect("zlib");
+                [update(1), rect(0, 0, 4, 4, 16), (bomb.len() as u32).to_be_bytes().to_vec(), bomb].concat()
+            }
             // Those of the handshake were sent there.
             _ => rect(0, 0, w, h, 0),
         };

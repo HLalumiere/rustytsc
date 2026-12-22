@@ -18,5 +18,7 @@ testserver = []
 remote = { path = "../remote" }
 thiserror.workspace = true
 zeroize.workspace = true
+# zlib, for ZRLE and Tight: streams that last as long as the connection.
+flate2 = "1"
 # DES for VNC authentication (as triple DES with one key), and later TLS, RSA and AES.
 openssl = "0.10"

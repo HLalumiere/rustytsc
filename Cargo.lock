@@ -1316,6 +1316,7 @@ dependencies = [
 name = "rfb"
 version = "1.0.7"
 dependencies = [
+ "flate2",
  "openssl",
  "remote",
  "thiserror",

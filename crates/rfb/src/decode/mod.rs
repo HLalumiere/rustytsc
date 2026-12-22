@@ -10,7 +10,9 @@ use crate::wire::Wire;
 use std::io::Read;
 
 pub(crate) mod hextile;
+pub(crate) mod inflate;
 pub(crate) mod rre;
+pub(crate) mod zrle;
 
 /// One colour, as the compositor takes it.
 pub(crate) type Colour = [u8; 4];

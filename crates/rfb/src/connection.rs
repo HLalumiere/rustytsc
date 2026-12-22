@@ -23,7 +23,7 @@ const STRIP_BYTES: usize = 4 << 20;
 pub const MAX_CUT_TEXT: usize = 16 << 20;
 
 /// The encodings we ask for, the ones we would rather have first (SetEncodings).
-pub const ENCODINGS: &[i32] = &[encoding::COPY_RECT, encoding::HEXTILE, encoding::RRE, encoding::RAW];
+pub const ENCODINGS: &[i32] = &[encoding::COPY_RECT, encoding::ZRLE, encoding::HEXTILE, encoding::RRE, encoding::RAW];
 
 /// What the server sent.
 #[derive(Debug)]
@@ -96,6 +96,8 @@ pub struct Connection<S> {
     width: u16,
     height: u16,
     update: Option<Update>,
+    /// ZRLE's zlib stream, one for the connection (RFC 6143, 7.7.6).
+    zrle: decode::inflate::Inflater,
     next_frame: u32,
     /// Bytes of steps held before they go out mid-update (`remote::MAX_BATCH_BYTES`).
     batch_limit: usize,
@@ -121,6 +123,7 @@ impl<S: Read + Write> Connection<S> {
             width: h.init.width,
             height: h.init.height,
             update: None,
+            zrle: Default::default(),
             next_frame: 1,
             batch_limit: MAX_BATCH_BYTES,
         })
@@ -297,6 +300,18 @@ impl<S: Read + Write> Connection<S> {
                 }
                 encoding::RRE => u.draw(x, y, w, h, decode::rre::decode(&mut self.wire, w as usize, h as usize)?),
                 encoding::HEXTILE => u.draw(x, y, w, h, decode::hextile::decode(&mut self.wire, w as usize, h as usize)?),
+                // 7.7.6: a length, and that many bytes of the connection's zlib stream.
+                encoding::ZRLE => {
+                    let length = self.wire.u32("a ZRLE rectangle")? as usize;
+                    if length > decode::zrle::most(w as usize, h as usize) {
+                        return protocol(format!("{length} compressed bytes for a ZRLE rectangle of {w}×{h}"));
+                    }
+                    let compressed = self.wire.text(length, length, "a ZRLE rectangle")?;
+                    let mut data = Wire::new(self.zrle.reading(&compressed));
+                    let decoded = decode::zrle::decode(&mut data, w as usize, h as usize)?;
+                    data.into_inner().finish()?;
+                    u.draw(x, y, w, h, decoded);
+                }
                 e => return protocol(format!("a rectangle in encoding {e}, which we never asked for")),
             }
         }

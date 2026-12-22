@@ -541,6 +541,27 @@ into main when V2 is complete, on the user's go, as V1 was):
     padding of the Diffie-Hellman secret and VeNCrypt's bytes are read from the
     specification (and TigerVNC's behaviour as remembered), and our server was written
     from the same reading. A TigerVNC server and a Mac settle it (step 6, and V3).
+- **Step 3 is begun:** RRE, Hextile and ZRLE are built (`decode/`); Tight and TightPNG
+  are left.
+  - **Each decoder** reads one rectangle from the stream and gives its pixels, or one
+    colour when the rectangle is one (a `Fill` for the GPU; other rectangles are
+    `Upload`s, in strips of 4 MB). Every place and size the server gives is checked
+    against its rectangle or tile: an RRE rectangle or a Hextile one outside, more RRE
+    rectangles than pixels, a Hextile tile that keeps a colour no tile gave, a ZRLE tile
+    kind there isn't (17 to 127, 129), a palette index past its palette and a run past
+    its tile each end the session with what was wrong.
+  - **zlib** (`decode/inflate.rs`, through `flate2`, which the workspace already had):
+    one stream for the connection, read only as far as the rectangle needs, so a few
+    bytes that inflate to gigabytes cost nothing; compressed bytes left over that hold
+    more data, or that run out early, are the server's error. A ZRLE rectangle may bring
+    at most its raw size in compressed bytes.
+  - **We ask for** CopyRect, ZRLE, Hextile, RRE, Raw, in that order.
+  - **The test server** encodes RRE, Hextile and ZRLE (every tile kind) from three kinds
+    of picture: noise, one colour, blocks of a few colours. Three more faults: 33.
+  - **Checked by:** 60 tests in the crate: vectors made by hand for each decoder and
+    each tile kind, the client's picture against the server's for every encoding and
+    picture on rectangles of every shape (a pixel, none, tiles whole and cut), and one
+    zlib stream serving rectangle after rectangle.
 - **Decided on the way:**
   - The crate blocks on `Read` and gives events one at a time; its thread, and sending
     from other threads, come with step 5 (the stream must then be split or cloned: a

@@ -160,7 +160,7 @@ fn every_encoding_draws_the_servers_picture() {
     use Picture::*;
     // Rectangles that are one tile, part of one, several, a pixel, and nothing at all.
     let places = [(0, 0, 64, 48), (3, 5, 16, 16), (10, 1, 17, 33), (40, 20, 7, 3), (63, 47, 1, 1), (5, 5, 0, 0), (0, 40, 64, 1)];
-    for encoding in [0, 2, 5] {
+    for encoding in [0, 2, 5, 16] {
         for picture in [Noise as fn(u32) -> Picture, Flat, Blocks] {
             let script = places
                 .iter()
@@ -188,6 +188,36 @@ fn every_encoding_draws_the_servers_picture() {
             assert!(report.played);
             assert!(canvas.bgra == report.framebuffer, "encoding {encoding}, {:?}", picture(0));
         }
+    }
+}
+
+#[test]
+fn tiles_across_a_desktop_larger_than_one() {
+    use Picture::*;
+    // 200×150: ZRLE's tiles of 64 and Hextile's of 16, whole and cut, in rectangles
+    // that begin and end anywhere.
+    for encoding in [5, 16] {
+        let script = [Blocks(1), Noise(2), Blocks(3), Flat(4), Blocks(5)]
+            .into_iter()
+            .zip([(0, 0, 200, 150), (63, 63, 66, 66), (1, 2, 130, 5), (100, 20, 100, 130), (7, 70, 129, 65)])
+            .map(|(picture, (x, y, width, height))| Step::Update(vec![Draw::Encoded { x, y, width, height, picture, encoding }]))
+            .collect::<Vec<_>>();
+        let (canvas, report) = against(Server { width: 200, height: 150, script, ..Server::default() }, |stream| {
+            let mut c = Connection::open(stream, &OPEN, &mut Nobody).unwrap();
+            let mut canvas = Canvas::default();
+            canvas.apply(&c.desktop()).unwrap();
+            for _ in 0..5 {
+                c.request_update(true).unwrap();
+                frame(&mut c, &mut canvas);
+            }
+            // What the updates didn't cover is still the surface's white: the rest now.
+            c.request_update(false).unwrap();
+            frame(&mut c, &mut canvas);
+            canvas
+        });
+        let report = report.strict();
+        assert!(report.played);
+        assert!(canvas.bgra == report.framebuffer, "encoding {encoding}");
     }
 }
 
@@ -609,6 +639,9 @@ fn a_misbehaving_server_is_refused_cleanly() {
         (TruncatedUpdate, "the server closed the connection (a rectangle)"),
         (HugeCutText, "the server closed the connection (the clipboard's text)"),
         (TruncatedColourMap, "the server closed the connection (a colour map)"),
+        (ZrleHuge, "the server didn't follow the RFB protocol: 4294967295 compressed bytes for a ZRLE rectangle of 4×4"),
+        (ZrleGarbage, "the server didn't follow the RFB protocol: compressed data that zlib can't read"),
+        (ZrleBomb, "the server didn't follow the RFB protocol: more compressed data than its rectangle holds"),
     ];
     for (fault, said) in faults {
         let began = std::time::Instant::now();
