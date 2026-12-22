@@ -1,0 +1,14 @@
+# What real servers sent, replayed by `cargo test -p rfb` (src/replay_tests.rs).
+# Written by scripts/rfb-record.sh on 2026-12-22, from Xvnc TigerVNC 1.13.1
+# and x11vnc 0.9.16. Each line: the file, the options the session had (the pointer's
+# shape asked for, Tight's JPEG quality), the desktop at the end, the whole updates,
+# and the SHA-256 of the picture at the end.
+xvnc-tight.bin cursor 400x300 6 f7868595cb82ce070d680836a3da9a01d8b58a8915c55c96303fa76bcfbfe025
+xvnc-zrle.bin cursor 320x240 5 390aa5ea77d8c3546eb116c66ea54a2bf2088053b10e0001d5702b2f582b70ba
+xvnc-hextile.bin - 320x240 3 82196ab69928db3d19b7b9493d289a09be55db7f0631ad06ea2908e140a6517f
+xvnc-jpeg.bin jpeg=8 320x240 8 13e0de14dc32600d001c2b77849d288659de3af8ce562207f75f74c65aba85ad
+xvnc-rre.bin - 320x240 3 b246009db089e1e4d25af8b86378720d8ccba66aa82b24b0e7c5279c22e478fd
+x11vnc-zrle.bin cursor 320x240 8 390aa5ea77d8c3546eb116c66ea54a2bf2088053b10e0001d5702b2f582b70ba
+x11vnc-hextile.bin - 320x240 3 d183e47fbc655a37107fa02f66066105d1e646fd75a9a8dbde2f4d5da4d37fd1
+x11vnc-rre.bin - 320x240 4 a798a4338b7474ada95370de52fba84b6640bf923ea9a98f34d9cda88ea2fb0d
+x11vnc-tight.bin cursor 640x480 7 f3b783cb75f34a1aa4babfc3f2a427740a058ad8994f8dde61dcc8db45be65b6

@@ -49,6 +49,8 @@ pub mod testserver;
 mod tests;
 #[cfg(test)]
 mod session_tests;
+#[cfg(test)]
+mod replay_tests;
 mod transport;
 mod wire;
 
