@@ -1,0 +1,118 @@
+# The RFB crate's fuzz targets, for `cargo fuzz` (nightly Rust, libFuzzer):
+# scripts/rfb-fuzz.sh runs them. A package and a workspace of its own, so the
+# project's builds, on stable Rust, never see it.
+[package]
+name = "rfb-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+rfb = { path = "..", features = ["testserver"] }
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "session"
+path = "fuzz_targets/session.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "messages"
+path = "fuzz_targets/messages.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "clipboard"
+path = "fuzz_targets/clipboard.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rre"
+path = "fuzz_targets/rre.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hextile"
+path = "fuzz_targets/hextile.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "zrle"
+path = "fuzz_targets/zrle.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tight"
+path = "fuzz_targets/tight.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tightpng"
+path = "fuzz_targets/tightpng.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cursor"
+path = "fuzz_targets/cursor.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cursor_alpha"
+path = "fuzz_targets/cursor_alpha.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "screens"
+path = "fuzz_targets/screens.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "zrle_tiles"
+path = "fuzz_targets/zrle_tiles.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tight_pixels"
+path = "fuzz_targets/tight_pixels.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "clipboard_data"
+path = "fuzz_targets/clipboard_data.rs"
+test = false
+doc = false
+bench = false
