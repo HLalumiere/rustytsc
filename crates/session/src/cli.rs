@@ -32,7 +32,8 @@ pub enum Renderer {
     /// EGL/GLES, falling back to shm if it can't be set up.
     #[default]
     Gpu,
-    /// FreeRDP's own drawing into shm buffers, on the CPU.
+    /// The picture drawn on the CPU, into shm buffers: FreeRDP's own drawing, or a
+    /// module's steps run on our copy of the desktop (`desktop.rs`).
     Shm,
 }
 

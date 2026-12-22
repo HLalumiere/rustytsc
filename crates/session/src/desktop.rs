@@ -1,8 +1,13 @@
 //! The local copy of the remote desktop, shared between FreeRDP's paint thread (which
 //! writes damaged regions) and the Wayland thread (which copies them into shm buffers).
+//!
+//! A module that sends the picture as steps for the GPU has its desktop on the GPU, and
+//! only a size here. Without the GPU, the steps a plain desktop is made of are run on
+//! the pixels here instead ([`Desktop::draw`]), and shown as any picture is then.
 
 use remote::Frame;
 use remote::Rect;
+use remote::{GfxFrame, GfxOp};
 
 /// Above this many pending rectangles they collapse into their bounding box: copying a
 /// few extra pixels is cheaper than tracking hundreds of tiny rects. The tab's frames
@@ -17,6 +22,8 @@ pub struct Desktop {
     pub height: u32,
     pub pixels: Vec<u8>,
     damage: Vec<Rect>,
+    /// The surface whose steps are drawn on `pixels` ([`Desktop::draw`]).
+    surface: Option<u16>,
 }
 
 impl Desktop {
@@ -61,6 +68,89 @@ impl Desktop {
         self.height = height;
         self.pixels = Vec::new();
         self.damage.clear();
+    }
+
+    /// Draw a frame of steps on the pixels here, for a session without the GPU: the
+    /// steps a plain desktop is made of (one opaque surface as large as the desktop,
+    /// shown whole and unscaled; pixels, fills and copies inside it), as our RFB crate
+    /// sends them. Any other step is an error, and leaves a desktop drawn this way
+    /// without pixels as the graphics pipeline's are ([`Desktop::gpu_only`]): only the
+    /// GPU can show it. (Pixels that came as whole frames, [`Desktop::update`], are
+    /// left as they are: they aren't these steps' to spoil.)
+    pub fn draw(&mut self, frame: &GfxFrame) -> Result<(), String> {
+        let drawn = frame.ops.iter().try_for_each(|op| self.step(op));
+        if drawn.is_err() && self.surface.is_some() {
+            self.pixels = Vec::new();
+            self.damage.clear();
+            self.surface = None;
+        }
+        drawn
+    }
+
+    fn step(&mut self, op: &GfxOp) -> Result<(), String> {
+        let (w, h) = (self.width as usize, self.height as usize);
+        let inside = |r: &Rect| -> Result<(usize, usize, usize, usize), String> {
+            let ok = r.x >= 0 && r.y >= 0 && r.width > 0 && r.height > 0;
+            if !ok || (r.x + r.width) as usize > w || (r.y + r.height) as usize > h {
+                return Err(format!("a step outside the {w}x{h} desktop"));
+            }
+            Ok((r.x as usize, r.y as usize, r.width as usize, r.height as usize))
+        };
+        let ours = |id: &u16| self.surface == Some(*id);
+        match op {
+            GfxOp::Reset { width, height } => {
+                self.set_size(*width, *height);
+                self.surface = None;
+            }
+            // White, as a new surface is.
+            GfxOp::Create { id, width, height, alpha: false } if self.surface.is_none() && w > 0 && h > 0 && (*width, *height) == (self.width, self.height) => {
+                self.pixels = vec![0xff; w * h * 4];
+                self.damage = vec![Rect { x: 0, y: 0, width: w as i32, height: h as i32 }];
+                self.surface = Some(*id);
+            }
+            GfxOp::Map { id, x: 0, y: 0, width, height, target } if ours(id) && (*width, *height) == (self.width, self.height) && target == &(*width, *height) => {}
+            GfxOp::Upload { id, rect, bgra } if ours(id) => {
+                let (x, y, rw, rh) = inside(rect)?;
+                if bgra.len() != rw * rh * 4 {
+                    return Err(format!("{} bytes of pixels for {rw}x{rh}", bgra.len()));
+                }
+                for row in 0..rh {
+                    let at = ((y + row) * w + x) * 4;
+                    self.pixels[at..at + rw * 4].copy_from_slice(&bgra[row * rw * 4..(row + 1) * rw * 4]);
+                }
+                add_damage(&mut self.damage, *rect);
+            }
+            GfxOp::Fill { id, rects, bgra } if ours(id) => {
+                for rect in rects {
+                    let (x, y, rw, rh) = inside(rect)?;
+                    for row in y..y + rh {
+                        let at = (row * w + x) * 4;
+                        self.pixels[at..at + rw * 4].chunks_exact_mut(4).for_each(|p| p.copy_from_slice(bgra));
+                    }
+                    add_damage(&mut self.damage, *rect);
+                }
+            }
+            GfxOp::Copy { src, dst, rect, to } if src == dst && ours(src) => {
+                let (x, y, rw, rh) = inside(rect)?;
+                for &(tx, ty) in to {
+                    let target = Rect { x: tx, y: ty, ..*rect };
+                    let (tx, ty, ..) = inside(&target)?;
+                    // The source as it was: the two may overlap.
+                    let mut from = Vec::with_capacity(rw * rh * 4);
+                    for row in 0..rh {
+                        let at = ((y + row) * w + x) * 4;
+                        from.extend_from_slice(&self.pixels[at..at + rw * 4]);
+                    }
+                    for row in 0..rh {
+                        let at = ((ty + row) * w + tx) * 4;
+                        self.pixels[at..at + rw * 4].copy_from_slice(&from[row * rw * 4..(row + 1) * rw * 4]);
+                    }
+                    add_damage(&mut self.damage, target);
+                }
+            }
+            _ => return Err("a step only the GPU draws".into()),
+        }
+        Ok(())
     }
 
     /// True if `pixels` holds the whole desktop: not before the first frame, nor once
@@ -194,6 +284,86 @@ mod tests {
         assert_eq!(d.pixels[(4 + 1) * 4], 99);
         assert_eq!(d.pixels[0], 0, "undamaged pixels stay");
         assert!(!d.update(&Frame { data: &src2, stride: 20, width: 4, height: 3, damage: &[], decode: None }));
+    }
+
+    fn steps(ops: Vec<GfxOp>) -> GfxFrame {
+        GfxFrame { ops, ..GfxFrame::default() }
+    }
+
+    /// A 4×3 desktop made as a module makes it: the size, a surface, the surface shown.
+    fn made() -> Desktop {
+        let mut d = Desktop::default();
+        let first = vec![GfxOp::Reset { width: 4, height: 3 }, GfxOp::Create { id: 7, width: 4, height: 3, alpha: false }, GfxOp::Map { id: 7, x: 0, y: 0, width: 4, height: 3, target: (4, 3) }];
+        d.draw(&steps(first)).unwrap();
+        d
+    }
+
+    #[test]
+    fn steps_draw_on_the_pixels_without_the_gpu() {
+        let mut d = made();
+        // White, all of it to show.
+        assert!(d.has_pixels() && d.pixels.iter().all(|b| *b == 0xff));
+        assert_eq!(d.take_damage(), vec![rect(0, 0, 4, 3)]);
+        // Pixels, a fill, and a copy that overlaps its source: each marks what it drew.
+        let row: Vec<u8> = (1..=3u8).flat_map(|v| [v, v, v, 0xff]).collect();
+        d.draw(&steps(vec![GfxOp::Upload { id: 7, rect: rect(0, 0, 3, 1), bgra: row }])).unwrap();
+        assert_eq!(d.take_damage(), vec![rect(0, 0, 3, 1)]);
+        d.draw(&steps(vec![GfxOp::Fill { id: 7, rects: vec![rect(1, 2, 2, 1)], bgra: [9, 9, 9, 0xff] }, GfxOp::Copy { src: 7, dst: 7, rect: rect(0, 0, 3, 1), to: vec![(1, 0)] }])).unwrap();
+        assert_eq!(d.take_damage(), vec![rect(1, 2, 2, 1), rect(1, 0, 3, 1)]);
+        let firsts: Vec<u8> = d.pixels.chunks_exact(4).map(|p| p[0]).collect();
+        assert_eq!(firsts, [1, 1, 2, 3, 0xff, 0xff, 0xff, 0xff, 0xff, 9, 9, 0xff]);
+        // A new size: no pixels until its surface is made.
+        d.draw(&steps(vec![GfxOp::Reset { width: 2, height: 2 }])).unwrap();
+        assert!(d.gpu_only());
+        d.draw(&steps(vec![GfxOp::Create { id: 1, width: 2, height: 2, alpha: false }])).unwrap();
+        assert!(d.has_pixels() && d.pixels.len() == 16);
+    }
+
+    #[test]
+    fn steps_only_the_gpu_draws_leave_the_desktop_to_it() {
+        let outside = GfxOp::Fill { id: 7, rects: vec![rect(3, 2, 2, 1)], bgra: [0; 4] };
+        let short = GfxOp::Upload { id: 7, rect: rect(0, 0, 2, 2), bgra: vec![0; 15] };
+        let other = GfxOp::Fill { id: 8, rects: vec![rect(0, 0, 1, 1)], bgra: [0; 4] };
+        let second = GfxOp::Create { id: 8, width: 4, height: 3, alpha: false };
+        let scaled = GfxOp::Map { id: 7, x: 0, y: 0, width: 4, height: 3, target: (8, 6) };
+        let video = GfxOp::UploadYuv { id: 7, rect: rect(0, 0, 1, 1), yuv: vec![0; 3], filter: false };
+        let cached = GfxOp::ToCache { id: 7, rect: rect(0, 0, 1, 1), slot: 0 };
+        let far = GfxOp::Copy { src: 7, dst: 7, rect: rect(0, 0, 2, 2), to: vec![(3, 2)] };
+        for op in [outside, short, other, second, scaled, video, cached, far] {
+            let mut d = made();
+            assert!(d.draw(&steps(vec![op])).is_err());
+            // As a desktop of the graphics pipeline: a size, and nothing to show here.
+            assert!(d.gpu_only() && d.take_damage().is_empty());
+        }
+        // A surface that isn't the desktop's size, or before there is one.
+        let mut d = Desktop::default();
+        assert!(d.draw(&steps(vec![GfxOp::Create { id: 0, width: 4, height: 3, alpha: false }])).is_err());
+        assert!(d.draw(&steps(vec![GfxOp::Reset { width: 4, height: 3 }, GfxOp::Create { id: 0, width: 16, height: 16, alpha: false }])).is_err());
+        assert!(d.draw(&steps(vec![GfxOp::Reset { width: 4, height: 3 }, GfxOp::Create { id: 0, width: 4, height: 3, alpha: true }])).is_err());
+        // Pixels that came as a whole frame aren't a surface's: a step for one draws
+        // nothing on them, and takes nothing from them.
+        let src = source(16);
+        let mut d = Desktop::default();
+        assert!(d.update(&Frame { data: &src, stride: 16, width: 4, height: 3, damage: &[], decode: None }));
+        assert!(d.draw(&steps(vec![GfxOp::Fill { id: 0, rects: vec![rect(0, 0, 1, 1)], bgra: [0; 4] }])).is_err());
+        assert!(d.has_pixels() && d.pixels[(2 * 4 + 3) * 4] == 23);
+    }
+
+    /// What real servers sent (the RFB crate's recorded streams), drawn here step by
+    /// step: the picture the crate's own canvas ends on, to the byte.
+    #[test]
+    fn the_recorded_streams_draw_the_same_without_the_gpu() {
+        let all = rfb::replay::recorded();
+        assert!(all.len() >= 9, "{} streams", all.len());
+        for r in &all {
+            let mut d = Desktop::default();
+            let (_, end) = rfb::replay::frames(&r.data, &r.opts, |frame| d.draw(frame));
+            assert!(end.is_ok(), "{}: {end:?}", r.name);
+            assert_eq!((d.width as usize, d.height as usize), r.size, "{}", r.name);
+            let theirs = rfb::replay::replay(&r.data, &r.opts);
+            assert_eq!(theirs.sha256(), r.sha256, "{}", r.name);
+            assert!(d.pixels == theirs.canvas.bgra, "{}: another picture than the crate's canvas", r.name);
+        }
     }
 
     #[test]

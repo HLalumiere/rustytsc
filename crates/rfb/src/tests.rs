@@ -8,7 +8,7 @@ use remote::Credentials;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 
-const OPEN: Options = Options { shared: true, allow_none: true, host: String::new(), roots: Vec::new(), jpeg: None, cursor: true };
+const OPEN: Options = Options { shared: true, allow_none: true, host: String::new(), roots: Vec::new(), jpeg: None, cursor: true, view_only: false, clipboard: true };
 
 /// A sign-in nobody should be asked about.
 pub(crate) struct Nobody;

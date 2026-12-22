@@ -18,6 +18,9 @@ use rdpfile::trust::{Assessment, Redirection};
 /// Where a file connects and signs in: its computer (lower case, with the port unless
 /// 3389, an IPv6 address always in brackets), its gateway (lower case, empty for none)
 /// and its KDC proxy (as written, empty for none), which gets the Kerberos requests.
+/// Another protocol's server is another place than RDP's on the same computer and
+/// port: its name comes first, as in an address, and its port is always said
+/// (`vnc://host:5900`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Place {
     pub host: String,
@@ -41,6 +44,11 @@ impl Place {
             (false, _) => t.to_string(),
         }
         .to_lowercase();
+        let host = match a.protocol {
+            rdpfile::catalog::Protocol::Rdp => host,
+            other if t.host.contains(':') => format!("{}://[{}]:{}", other.name(), t.host.to_lowercase(), t.port),
+            other => format!("{}://{}:{}", other.name(), t.host.to_lowercase(), t.port),
+        };
         let gateway = a.gateway.as_deref().unwrap_or("").to_lowercase();
         let kdc_proxy = a.kdc_proxy.clone().unwrap_or_default();
         let ok = |s: &str| !s.is_empty() && !s.chars().any(char::is_control);
@@ -266,6 +274,13 @@ mod tests {
         assert_eq!(place("full address:s:Host.Example\n"), Place { host: "host.example".into(), gateway: String::new(), kdc_proxy: String::new() });
         assert_eq!(place("full address:s:h:3390\ngatewayhostname:s:GW\n"), Place { host: "h:3390".into(), gateway: "gw".into(), kdc_proxy: String::new() });
         assert!(Place::of(&rdpfile::trust::assess(&rdpfile::RdpFile::parse_str("redirectclipboard:i:1\n"))).is_none());
+        // A VNC server is a place of its own, whatever its port, and never RDP's there.
+        assert_eq!(place("full address:s:vnc://Host.Example\n").host, "vnc://host.example:5900");
+        assert_eq!(place("full address:s:vnc://h:3389\n").host, "vnc://h:3389");
+        assert_eq!(place("full address:s:vnc://[FD00::5]:5901\n").host, "vnc://[fd00::5]:5901");
+        assert_eq!(place("full address:s:h:5900\n").host, "h:5900");
+        // RDP's gateway in a VNC file is nothing of the place.
+        assert_eq!(place("full address:s:vnc://h\ngatewayhostname:s:gw.example\n").gateway, "");
         // The place is where FreeRDP connects, and where Kerberos requests go.
         assert_eq!(place("full address:s:intranet.corp\nalternate full address:s:Attacker.example\n").host, "attacker.example");
         assert_eq!(place("full address:s:h\nkdcproxyname:s:https://kdc.example/KdcProxy\n").kdc_proxy, "https://kdc.example/KdcProxy");

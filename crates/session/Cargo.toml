@@ -51,3 +51,8 @@ pangocairo = "0.21.5"
 # Desktop notifications (a paste copying files from the remote).
 gio = "0.21.5"
 sctk-adwaita = "0.10"
+
+[dev-dependencies]
+# The streams recorded from real VNC servers, and the crate's own drawing of them, to
+# hold the picture without the GPU against (desktop.rs).
+rfb = { path = "../rfb", features = ["testserver"] }

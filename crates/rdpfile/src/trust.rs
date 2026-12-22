@@ -12,6 +12,7 @@
 //! (absent keys would fall back to defaults, several of which are *on*) and the
 //! certificate check can't be disabled.
 
+use crate::catalog::Protocol;
 use crate::sign::Signature;
 use crate::{Address, RdpFile};
 
@@ -94,6 +95,15 @@ impl Redirection {
     /// The redirection [`Self::name`] gives, in any case.
     pub fn from_name(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|r| r.name().eq_ignore_ascii_case(name.trim()))
+    }
+
+    /// Whether `protocol` has this redirection at all: a file asks only for what its
+    /// protocol could give. (VNC shares the clipboard and nothing else.)
+    pub fn offered_by(self, protocol: Protocol) -> bool {
+        match protocol {
+            Protocol::Rdp => true,
+            Protocol::Vnc => self == Self::Clipboard,
+        }
     }
 
     /// Whether `file` turns this redirection on, using mstsc defaults for absent keys.
@@ -185,7 +195,10 @@ impl Redirection {
 /// What an `.rdp` file would do, for showing to the user before connecting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Assessment {
-    /// Where the session connects ([`crate::RdpConfig::target`]).
+    /// The protocol the file's connection is made with.
+    pub protocol: Protocol,
+    /// Where the session connects ([`crate::RdpConfig::target`], or the protocol's own
+    /// reading of the address: [`Protocol::target`]).
     pub target: Option<Address>,
     /// The file's `full address`, when it connects somewhere else (to its `alternate full
     /// address`).
@@ -245,16 +258,24 @@ pub fn describe_scope(items: &[String]) -> String {
 /// so a file that says nothing about the clipboard still lists it.
 pub fn assess(file: &RdpFile) -> Assessment {
     let c = file.config();
+    // A file may carry any key: only what its protocol has is something it asks for.
+    let protocol = Protocol::of_file(file);
+    let rdp = protocol == Protocol::Rdp;
+    let offered = |r: &Redirection| r.offered_by(protocol);
+    // RDP's reading of the address knows nothing of another protocol's.
+    let target = if rdp { c.target.clone() } else { protocol.target(file) };
     Assessment {
-        full_address: c.address.clone().filter(|a| !c.target.as_ref().is_some_and(|t| same(a, t))),
-        target: c.target.clone(),
-        gateway: c.gateway.hostname.clone(),
-        kdc_proxy: c.kdc_proxy.clone(),
-        remote_app: c.remote_app.as_ref().map(|r| r.name.clone().unwrap_or_else(|| r.program.clone())),
+        protocol,
+        // (Only RDP has an alternate address.)
+        full_address: c.address.clone().filter(|a| rdp && !c.target.as_ref().is_some_and(|t| same(a, t))),
+        target,
+        gateway: c.gateway.hostname.clone().filter(|_| rdp),
+        kdc_proxy: c.kdc_proxy.clone().filter(|_| rdp),
+        remote_app: c.remote_app.as_ref().filter(|_| rdp).map(|r| r.name.clone().unwrap_or_else(|| r.program.clone())),
         signature: crate::sign::check(file),
-        disables_certificate_check: c.security.authentication_level == 0,
-        redirections: Redirection::ALL.into_iter().filter(|r| r.requested_by(file)).collect(),
-        scopes: Redirection::ALL.into_iter().filter_map(|r| Some((r, r.scope(file)?))).collect(),
+        disables_certificate_check: rdp && c.security.authentication_level == 0,
+        redirections: Redirection::ALL.into_iter().filter(offered).filter(|r| r.requested_by(file)).collect(),
+        scopes: Redirection::ALL.into_iter().filter(offered).filter_map(|r| Some((r, r.scope(file)?))).collect(),
     }
 }
 
@@ -314,8 +335,13 @@ pub fn restrict(file: &RdpFile, allowed: &[Redirection]) -> RdpFile {
 impl std::fmt::Display for Assessment {
     /// Multi-line plain-text summary for terminal prompts (no trailing newline).
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Address's own form: an IPv6 host with a port is bracketed.
-        let show = |a: &Address| a.to_string();
+        // Address's own form: an IPv6 host with a port is bracketed. Another protocol
+        // than RDP is named, with its port always: RDP's is the one left unsaid.
+        let show = |a: &Address| match self.protocol {
+            Protocol::Rdp => a.to_string(),
+            other if a.host.contains(':') => format!("[{}]:{} ({})", a.host, a.port, other.label()),
+            other => format!("{}:{} ({})", a.host, a.port, other.label()),
+        };
         let alternate = if self.full_address.is_some() { " (the file's alternate address)" } else { "" };
         match &self.target {
             Some(a) => writeln!(f, "Remote computer: {}{alternate}", show(a))?,
@@ -363,6 +389,24 @@ mod tests {
 
     const ROGUE: &str = "full address:s:attacker.example\nauthentication level:i:0\n\
 drivestoredirect:s:*\nredirectwebauthn:i:1\nusbdevicestoredirect:s:*\nalternate shell:s:x\n";
+
+    #[test]
+    fn a_file_asks_only_for_what_its_protocol_has() {
+        // RDP's keys in a VNC file ask for nothing: VNC has the clipboard, and no more.
+        let vnc = RdpFile::parse_str(&format!("{ROGUE}gatewayhostname:s:gw.example\nremoteapplicationmode:i:1\nremoteapplicationprogram:s:x\n").replace("attacker.example", "vnc://attacker.example:5901"));
+        let a = assess(&vnc);
+        assert_eq!(a.target.as_ref().map(|t| (t.host.as_str(), t.port)), Some(("attacker.example", 5901)));
+        assert_eq!(a.redirections, [Redirection::Clipboard]);
+        assert!(a.scopes.is_empty() && a.gateway.is_none() && a.remote_app.is_none() && a.full_address.is_none() && !a.disables_certificate_check);
+        assert_eq!(a.to_string(), "Remote computer: attacker.example:5901 (VNC)\nPublisher: unknown\nRequests access to: Clipboard");
+        // Its own port is said too, and an IPv6 address is in brackets.
+        assert!(assess(&RdpFile::parse_str("full address:s:vnc://[fd00::5]\n")).to_string().starts_with("Remote computer: [fd00::5]:5900 (VNC)\n"));
+        // And not even that when the file turns it off.
+        let mut quiet = vnc.clone();
+        quiet.set_int("redirectclipboard", 0);
+        assert!(assess(&quiet).redirections.is_empty());
+        assert!(Redirection::ALL.into_iter().all(|r| r.offered_by(Protocol::Rdp)));
+    }
 
     #[test]
     fn assess_lists_what_a_rogue_file_wants() {

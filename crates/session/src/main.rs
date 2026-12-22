@@ -402,6 +402,12 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
         Some(t) => prompt::title(t),
         None => prompt::title(&format!("{shown} - Remote Desktop Connection")),
     };
+    // A session that only looks says so where its title starts, whoever chose the title:
+    // keys that do nothing would be a puzzle otherwise.
+    if module.view_only() {
+        app.view_only = true;
+        app.title = prompt::title(&format!("{} - {}", app::VIEW_ONLY, app.title));
+    }
     app.stats_at_start = opts.stats;
     app.host = shown.clone();
     app.bar_enabled = cfg.display.connection_bar;
@@ -678,13 +684,17 @@ fn with_switches(opts: &cli::Options, file: &RdpFile) -> RdpFile {
 /// the switches, else the file).
 fn forget(opts: &cli::Options, file: Option<&RdpFile>) -> Result<ExitCode, String> {
     let from_file = |key: &str| file.and_then(|f| f.get_str(key)).filter(|v| !v.trim().is_empty()).map(str::to_string);
-    // Saved per computer FreeRDP connects to: the alternate address when there is one.
-    let server = opts.server.clone().or_else(|| from_file("alternate full address")).or_else(|| from_file("full address"));
-    let gateway = opts.gateway.clone().or_else(|| from_file("gatewayhostname"));
-    let targets: Vec<keyring::Target> = [(keyring::Kind::Server, server), (keyring::Kind::Gateway, gateway)]
-        .into_iter()
-        .filter_map(|(k, h)| keyring::Target::new(k, h.as_deref()?))
-        .collect();
+    let named = with_switches(opts, &file.cloned().unwrap_or_default());
+    let targets: Vec<keyring::Target> = match Protocol::of_file(&named) {
+        Protocol::Rdp => {
+            // Saved per computer FreeRDP connects to: the alternate address when there is one.
+            let server = opts.server.clone().or_else(|| from_file("alternate full address")).or_else(|| from_file("full address"));
+            let gateway = opts.gateway.clone().or_else(|| from_file("gatewayhostname"));
+            [(keyring::Kind::Server, server), (keyring::Kind::Gateway, gateway)].into_iter().filter_map(|(k, h)| keyring::Target::new(k, h.as_deref()?)).collect()
+        }
+        // A VNC server's password is kept for its host and port together.
+        protocol @ Protocol::Vnc => protocol.target(&named).and_then(|a| keyring::Target::at(keyring::Kind::Vnc, &a.host, a.port)).into_iter().collect(),
+    };
     if targets.is_empty() {
         return Err("--forget: no remote computer given (full address or /v:)".into());
     }
@@ -719,6 +729,9 @@ fn check(opts: &cli::Options, file: Option<&RdpFile>) -> String {
         }
     }
     let mut out = format!("{summary}\n");
+    for note in module::notes(Protocol::of_file(&eff), opts, &eff) {
+        out += &format!("{note}\n");
+    }
     if file.is_none() {
         out += "No connection file: the client's defaults apply.\n";
     } else if let Some(other) = Protocol::unknown(&eff) {

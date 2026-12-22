@@ -1169,6 +1169,58 @@ into main when V3 is complete, on the user's go, as V1 and V2 were):
       for good. Hence the small scripted server; a real desktop with two monitors
       behind `x0vncserver` is a live case for V5.
 
+- **Step 7, the settings, is built** (V3's last step):
+  - **The file's keys the session reads** (no catalog rows yet: the dialog's are
+    V4's; until then they are typed into the file or given with `--set`):
+    - `vnc view only:i:1`: the session only looks. No key, pointer, size, layout or
+      clipboard of ours is sent (the crate drops them: `rfb::Options::view_only`),
+      while the server's picture and clipboard still come. The window's title begins
+      with "View only", and the bar says it: keys that do nothing would be a puzzle
+      otherwise. The desktop is scaled to the window, as one that takes no size is.
+    - `vnc shared:i:0`: the connection asks to be the only one (the ClientInit flag;
+      what the server does to its other viewers is its own setting). On by default.
+    - `vnc allow none:i:1`: a server that asks for no sign-in is connected to. Only a
+      file of one's own may say it (step 4).
+    - `vnc quality:i:0` to `9`: the picture as JPEG where the server chooses it, by
+      that quality. Without the key every picture is the server's to the bit.
+    - `vnc local cursor:i:0`: the server draws its pointer into the picture. By
+      default the pointer's shape comes to us and is drawn here; looking only, the
+      default is the other, since the pointer worth seeing is the remote one.
+    - `redirectclipboard:i:0`, RDP's key, keeps the clipboards apart for VNC too
+      (`rfb::Options::clipboard`): nothing is offered either way, and the server's
+      text is dropped as it comes.
+  - **`--check`** names a VNC connection as "host:port (VNC)" and lists, of what a
+    file asks for, only what VNC has: the clipboard. RDP's keys in a VNC file (drives,
+    a gateway, a RemoteApp, "no certificate check") are nothing it asks for
+    (`trust::assess` goes by the file's protocol). The file's own settings get a line
+    each: view only, not shared, and `vnc allow none`, a warning in a trusted file and
+    "Ignored" in one from elsewhere.
+  - **The question for a file from elsewhere** is the one every protocol has, with
+    the clipboard its only choice. An answer kept ("don't ask again") is kept for
+    `vnc://host:port`, a place of its own: an RDP file for the same computer and port
+    still asks.
+  - **`--forget`** removes the password kept for the VNC server and its port.
+    Remembered certificates and keys (`rustytsc/servers`) stay.
+  - **The picture without a GPU** (`--renderer=shm`, or no usable GPU): the crate's
+    steps are run on the session's own copy of the desktop (`Desktop::draw`: one
+    opaque surface as large as the desktop, pixels, fills and copies inside it) and
+    shown as RDP's CPU-drawn picture is. Any other step is an error and the session
+    ends as an RDP one does when its GPU is lost under the graphics pipeline.
+  - **Checked by:** 7 more tests (821 in all): looking only and a clipboard kept
+    apart against the crate's test server (what the server received is compared);
+    the nine recorded streams drawn by `Desktop::draw` end on the same pixels as the
+    crate's canvas; the steps one by one, and those only the GPU draws; the file's
+    keys; `--check`'s lines; a VNC file's place. And 32 more smoke checks (151): a
+    click and a key in a view-only window reach nothing on the server, a resized
+    window asks no size, the server's copy pastes here and ours stays here; a
+    quality, the server's pointer in the picture; without the GPU the picture, a
+    click and a new size; `--check`, the question on a terminal, `--forget` and the
+    session after it with no password. RDP's 18 smoke scripts pass again.
+  - **Not checked:** JPEG rectangles in a session's picture (the test desktop is
+    plain colours, which TigerVNC sends as solid fills at any quality; the crate's
+    recorded streams and `scripts/rfb-servers.sh` hold the decoder); a tab of the
+    app without the GPU.
+
 ### V4. Connections: catalog, directory, app (weight 3)
 
 All of it as "One user interface for every protocol" says.

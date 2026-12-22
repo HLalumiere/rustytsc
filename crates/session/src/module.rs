@@ -23,6 +23,11 @@ pub trait Module {
     fn host(&self) -> String;
     /// The port it connects to.
     fn port(&self) -> u16;
+    /// The session only looks: nothing typed, clicked or copied here is sent. The
+    /// window says so.
+    fn view_only(&self) -> bool {
+        false
+    }
     /// Start with this monitor layout as the remote desktop's, where the protocol
     /// gives one at the start; another module takes it once it runs
     /// ([`remote::Backend::send_layout`]).
@@ -47,6 +52,16 @@ pub fn drives(protocol: Protocol, file: &RdpFile) -> Option<freerdp::Drives> {
     match protocol {
         Protocol::Rdp => freerdp::drives_for_untrusted(file),
         Protocol::Vnc => None,
+    }
+}
+
+/// What `--check` says of `protocol`'s own settings in `file` (as it is applied, the
+/// switches in it), a line each: those that change what the session does to the other
+/// side, or how safe it is.
+pub fn notes(protocol: Protocol, opts: &cli::Options, file: &RdpFile) -> Vec<String> {
+    match protocol {
+        Protocol::Rdp => Vec::new(),
+        Protocol::Vnc => crate::vnc::notes(opts, file),
     }
 }
 

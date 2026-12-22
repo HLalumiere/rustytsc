@@ -373,7 +373,7 @@ where
             Err(Error::SignIn(why)) if again && !shared.stop.load(Ordering::SeqCst) && handler.again(&why) => {
                 *shared.socket.lock().unwrap() = None;
             }
-            opened => break opened.and_then(|c| Driver::new(c, &shared).run(&mut handler, &rx)),
+            opened => break opened.and_then(|c| Driver::new(c, &shared, &opts).run(&mut handler, &rx)),
         }
     };
     let reason = match ended {
@@ -416,6 +416,10 @@ struct Driver<'a, S> {
     caps: Capabilities,
     /// Our SetDesktopSize came back "prohibited": no more are sent.
     prohibited: bool,
+    /// [`Options::view_only`]: nothing of ours changes anything on the server.
+    view_only: bool,
+    /// [`Options::clipboard`].
+    clipboard: bool,
     // Pacing.
     shown: bool,
     unacked: Option<u32>,
@@ -506,13 +510,15 @@ fn windows_format(f: Format) -> ClipFormat {
 }
 
 impl<'a, S: Read + Write> Driver<'a, S> {
-    fn new(c: Connection<Transport<S>>, shared: &'a Shared) -> Self {
+    fn new(c: Connection<Transport<S>>, shared: &'a Shared, opts: &Options) -> Self {
         Self {
             size: c.size(),
             c,
             shared,
             caps: Capabilities::NONE,
             prohibited: false,
+            view_only: opts.view_only,
+            clipboard: opts.clipboard,
             shown: true,
             unacked: None,
             wanted: false,
@@ -546,7 +552,9 @@ impl<'a, S: Read + Write> Driver<'a, S> {
         handler.connected(width.into(), height.into(), self.c.name());
         handler.capabilities(self.caps);
         handler.frame(self.c.desktop());
-        handler.clipboard(ClipboardEvent::Ready);
+        if self.clipboard {
+            handler.clipboard(ClipboardEvent::Ready);
+        }
         self.c.request_update(false)?;
         loop {
             if self.shared.stop.load(Ordering::SeqCst) {
@@ -590,7 +598,7 @@ impl<'a, S: Read + Write> Driver<'a, S> {
             (stats.gfx_commands, stats.gfx_bytes, stats.codec) = (rectangles, self.gfx_bytes, encoding_name(last));
         }
         let confirmed = self.c.confirmed();
-        let sizes = confirmed.desktop_size && !self.prohibited;
+        let sizes = confirmed.desktop_size && !self.prohibited && !self.view_only;
         let rich = confirmed.clipboard.is_some_and(|caps| [Format::Rtf, Format::Html, Format::Dib].iter().any(|f| caps.formats.has(*f)));
         let caps = Capabilities { resize: sizes, monitors: sizes, rich_clipboard: rich, ..Capabilities::NONE };
         if caps != self.caps {
@@ -611,6 +619,13 @@ impl<'a, S: Read + Write> Driver<'a, S> {
     }
 
     fn event<H: Handler>(&mut self, handler: &mut H, event: Event) -> Result<()> {
+        // A clipboard that isn't shared: the server's is dropped. Looking only: ours
+        // isn't given either, asked for or not.
+        let theirs = matches!(event, Event::CutText(_) | Event::ClipboardFormats(_) | Event::Clipboard(_) | Event::CutTextTooLong(_));
+        let wants_ours = matches!(event, Event::ClipboardRequest(_));
+        if (theirs || wants_ours) && !self.clipboard || wants_ours && self.view_only {
+            return Ok(());
+        }
         match event {
             Event::Frame(frame) => {
                 if self.c.size() != self.size {
@@ -710,6 +725,13 @@ impl<'a, S: Read + Write> Driver<'a, S> {
     }
 
     fn command<H: Handler>(&mut self, handler: &mut H, command: Command) -> Result<()> {
+        // Looking only: nothing that would change the server's side. (What paces the
+        // picture, and asking for what the server copied, still go.)
+        let changes = matches!(command, Command::Input(_) | Command::Resize(..) | Command::Layout(_) | Command::Offer(_) | Command::Respond(_));
+        let clipboard = matches!(command, Command::Offer(_) | Command::Respond(_) | Command::Request(_));
+        if changes && self.view_only || clipboard && !self.clipboard {
+            return Ok(());
+        }
         match command {
             Command::Input(ev) => self.input(ev),
             Command::Ack(id) => {

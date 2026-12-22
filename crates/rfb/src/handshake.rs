@@ -67,12 +67,19 @@ pub struct Options {
     /// The pointer's shape comes to us, to draw here. Off: the server draws it into
     /// the picture.
     pub cursor: bool,
+    /// Look, don't touch: no key, no pointer, no size or layout of ours and nothing of
+    /// our clipboard is sent. What the server shows and copies still comes.
+    pub view_only: bool,
+    /// The clipboard is shared. Off: nothing of ours is sent, and the server's is
+    /// dropped as it comes.
+    pub clipboard: bool,
 }
 
 impl Default for Options {
-    /// Shared, and no connection without a sign-in.
+    /// Shared, no connection without a sign-in, and the keyboard, the mouse and the
+    /// clipboard ours to use.
     fn default() -> Self {
-        Self { shared: true, allow_none: false, host: String::new(), roots: Vec::new(), jpeg: None, cursor: true }
+        Self { shared: true, allow_none: false, host: String::new(), roots: Vec::new(), jpeg: None, cursor: true, view_only: false, clipboard: true }
     }
 }
 

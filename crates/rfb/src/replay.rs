@@ -118,21 +118,84 @@ impl Replayed {
 /// pixels) is an [`Error::Ours`].
 pub fn replay(data: &[u8], opts: &Options) -> Replayed {
     let mut r = Replayed { canvas: Canvas::default(), updates: 0, others: 0, end: Ok(()) };
-    r.end = (|| {
+    let mut canvas = Canvas::default();
+    let mut updates = 0;
+    let (others, end) = frames(data, opts, |frame| {
+        updates += u32::from(frame.frame_id.is_some());
+        canvas.apply(frame)
+    });
+    (r.canvas, r.updates, r.others, r.end) = (canvas, updates, others, end);
+    r
+}
+
+/// Read `data` as [`replay`] does, giving each frame of steps to `draw` in turn (the
+/// desktop's surface first), for another drawer of them to be compared with the
+/// [`Canvas`]. Returns how many other things the server said, and how it ended; an
+/// error from `draw` ends it as an [`Error::Ours`].
+pub fn frames(data: &[u8], opts: &Options, mut draw: impl FnMut(&GfxFrame) -> std::result::Result<(), String>) -> (u32, Result<()>) {
+    let mut others = 0;
+    let end = (|| {
         let mut c = Connection::open(Feed(data), opts, &mut Nobody)?;
-        r.canvas.apply(&c.desktop()).map_err(Error::Ours)?;
+        draw(&c.desktop()).map_err(Error::Ours)?;
         loop {
             match c.read()? {
-                Event::Frame(frame) => {
-                    r.canvas.apply(&frame).map_err(Error::Ours)?;
-                    r.updates += u32::from(frame.frame_id.is_some());
-                }
+                Event::Frame(frame) => draw(&frame).map_err(Error::Ours)?,
                 Event::Closed => return Ok(()),
-                _ => r.others += 1,
+                _ => others += 1,
             }
         }
     })();
-    r
+    (others, end)
+}
+
+/// A stream recorded from a real server (`tests/streams`, written by
+/// `scripts/rfb-record.sh`), with what it gave when it was recorded.
+pub struct Recorded {
+    pub name: String,
+    /// The options the session had.
+    pub opts: Options,
+    /// The desktop at the end.
+    pub size: (usize, usize),
+    /// Whole updates.
+    pub updates: u32,
+    /// The picture at the end ([`Replayed::sha256`]).
+    pub sha256: String,
+    pub data: Vec<u8>,
+}
+
+/// Where the recorded streams are, in this crate's sources.
+pub fn streams() -> std::path::PathBuf {
+    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/streams")
+}
+
+/// The streams `streams.txt` lists: "FILE OPTIONS WIDTHxHEIGHT UPDATES SHA-256".
+/// Panics on a line or a file that isn't as it should be: this is for tests.
+pub fn recorded() -> Vec<Recorded> {
+    let list = std::fs::read_to_string(streams().join("streams.txt")).expect("tests/streams/streams.txt");
+    let mut all = Vec::new();
+    for line in list.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let [name, options, size, updates, sha256] = fields[..] else { panic!("not a stream's line: {line}") };
+        let mut opts = Options { allow_none: true, cursor: false, ..Options::default() };
+        for option in options.split(',') {
+            match option.split_once('=') {
+                None if option == "cursor" => opts.cursor = true,
+                None if option == "-" => {}
+                Some(("jpeg", quality)) => opts.jpeg = Some(quality.parse().expect("a quality")),
+                _ => panic!("{name}: an option this list's reader doesn't know: {option}"),
+            }
+        }
+        let (width, height) = size.split_once('x').expect("WIDTHxHEIGHT");
+        all.push(Recorded {
+            name: name.to_owned(),
+            opts,
+            size: (width.parse().unwrap(), height.parse().unwrap()),
+            updates: updates.parse().unwrap(),
+            sha256: sha256.to_owned(),
+            data: std::fs::read(streams().join(name)).unwrap_or_else(|e| panic!("{name}: {e}")),
+        });
+    }
+    all
 }
 
 /// What the crate promises of a frame's steps, checked without drawing them (a fuzzer

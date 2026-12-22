@@ -32,6 +32,14 @@
 #     our monitors, scaled, with the pointer arriving where it was clicked; a monitor
 #     unplugged leaves one window, and plugged back two; with "span monitors" the
 #     whole picture is cut over the two;
+#   - settings: a session that only looks ("vnc view only") says so in its title and
+#     sends no click, key, size or clipboard of ours, while the server's picture and
+#     clipboard still come; a quality, the server's own pointer in the picture and a
+#     clipboard kept apart are taken from the file; without the GPU (--renderer=shm)
+#     the picture, the pointer and a new size are as with it; --check names a VNC file's
+#     server and its own settings, and of the rest only what VNC has; a file from
+#     elsewhere asks before it connects, for the clipboard alone; --forget removes the
+#     server's password;
 #   - closing the window ends the session with exit 0; a server that goes away ends it
 #     with a sentence; a port nobody listens on fails with one, and exit 1;
 #   - a session that isn't encrypted says so: in the log, in the password's question and
@@ -558,6 +566,120 @@ else
     skip "no hostprobe (scripts/cargo.sh build -p hostproto --examples): the tab's sizes and keys"
 fi
 
+stop_server
+
+# --- Settings: looking only, the picture and the pointer, no GPU, a file from elsewhere ------
+# (The windows float: with no size asked for, each takes the desktop's.)
+start_server -SecurityTypes VncAuth -PasswordFile "$W/passwd" || { stop; exit 2; }
+# file_with NAME LINE...: $W/NAME.rustytsc, the server's address and those lines.
+file_with() {
+    local name=$1
+    shift
+    { printf 'full address:s:vnc://127.0.0.1:%s\nscreen mode id:i:1\n' "$VNC_PORT"; printf '%s\n' "$@"; } > "$W/$name.rustytsc"
+}
+# point LX LY: the pointer to the desktop's (LX, LY) in the window, no button.
+point() { timeout 20 "$W/vp" "$SWAY_W" "$SWAY_H" $(at "$1" "$2") 272 0; }
+# Looking only: the picture comes, and nothing of ours goes.
+file_with look "vnc view only:i:1"
+if start_session look "$W/look.rustytsc"; then
+    has "vnc: view only: nothing typed, clicked or copied here is sent" && pass "a session that only looks says so in the log" || fail "no word in the log on looking only"
+    wins | grep -q "View only - 127.0.0.1 - Remote Desktop Connection|" && pass "and in the window's title" || fail "the title doesn't say it: $(wins)"
+    sleep 1
+    window_box
+    picture look
+    check "looking only: the desktop shows" $PIX "$W/look.ppm" near $(box 410 310 690 490) $RED 6 0.95
+    XM=$(mark "$W/xev.log")
+    tap $(at 120 150)
+    kb +30 -30
+    sleep 1
+    since "$W/xev.log" "$XM" > "$W/look-xev.txt"
+    grep -qE "^(Button|Key|Motion|Enter)" "$W/look-xev.txt" && { fail "a click or a key reached the server:"; grep -E "^(Button|Key|Motion|Enter)" "$W/look-xev.txt" | sort | uniq -c; } || pass "a click and a key in the window: nothing arrives on the server"
+    swaymsg "[app_id=\"$APP_ID\"] resize set 900 700" > /dev/null
+    sleep 2
+    [ "$(desk)" = "${DW}x${DH}" ] && ! has "asking for" && ! has "the size we asked for" && pass "the window resized: the desktop keeps its size, and nothing is asked" || fail "looking only, the desktop is $(desk), or a size was asked for"
+    if declare -F xclip > /dev/null; then
+        window_box
+        tap $(at 500 100)
+        sleep 0.5
+        xclip set "from the server 3" 6 &
+        CLIP_PID=$!
+        for _ in $(seq 25); do wl-paste -l 2> /dev/null | grep -q "^application/x-rustytsc-remote-" && break; sleep 0.2; done
+        got=$(timeout 5 wl-paste -n 2> /dev/null)
+        [ "$got" = "from the server 3" ] && pass "looking only: text copied on the server still pastes here" || fail "pasted here: '$got', not the server's text"
+        wait "$CLIP_PID" 2> /dev/null
+        printf 'from here 4' | wl-copy
+        sleep 1.5
+        got=$(xclip get)
+        [ "$got" != "got: 'from here 4'" ] && ! has "our clipboard is asked for" && pass "and text copied here stays here" || fail "our text reached the server: \"$got\""
+    fi
+    end_session 0
+fi
+# The picture as JPEG, the pointer drawn by the server, the clipboard kept apart.
+file_with plain "vnc quality:i:5" "vnc local cursor:i:0" "redirectclipboard:i:0"
+if start_session plain "$W/plain.rustytsc"; then
+    has "vnc: the picture as JPEG where the server likes, quality 5 of 9; the pointer drawn by the server, into the picture; the clipboard not shared" && pass "the file's quality, pointer and clipboard are the session's" || { fail "the trace on the picture, the pointer and the clipboard:"; grep -a "vnc: the picture" "$LOG"; }
+    sleep 1
+    window_box
+    point 600 100
+    sleep 1
+    picture plain
+    check "with a quality asked for, the picture is the server's still" $PIX "$W/plain.ppm" near $(box 410 310 690 490) $RED 12 0.95
+    check "the server draws its pointer into the picture, where ours is" $PIX "$W/plain.ppm" far $(box 588 88 624 124) $BLUE 12 12
+    has "the clipboard is ready" && fail "the clipboard was made ready, though it isn't shared" || pass "a clipboard that isn't shared is never made ready"
+    end_session 0
+fi
+# Without the GPU: the same steps, drawn on the session's own copy of the desktop.
+if start_session shm "$W/win.rustytsc" --renderer=shm; then
+    sleep 1
+    window_box
+    point 600 100
+    sleep 0.5
+    picture shm
+    check "without the GPU: the desktop's colour fills the window" $PIX "$W/shm.ppm" near $(box 0 0 $DW $DH) $BLUE 6 0.70
+    check "the red rectangle is where the server has it" $PIX "$W/shm.ppm" near $(box 410 310 690 490) $RED 6 0.95
+    check "the pointer's shape is ours to draw: none in the picture" $PIX "$W/shm.ppm" near $(box 588 88 624 124) $BLUE 6 1.0
+    XM=$(mark "$W/xev.log")
+    tap $(at 120 150)
+    sleep 1
+    since "$W/xev.log" "$XM" | grep -A3 "^ButtonPress" | grep -q "root:(120,150)" && pass "a click arrives where the window was clicked" || fail "without the GPU: no ButtonPress at 120,150 on the server"
+    swaymsg "[app_id=\"$APP_ID\"] resize set 900 700" > /dev/null
+    desk_is 900x700 10 "the window resized: the desktop follows, without the GPU too"
+    sleep 1.5
+    window_box
+    DW=900 DH=700
+    picture shm2
+    check "and its picture at the new size is the server's" $PIX "$W/shm2.ppm" near $(box 410 310 690 490) $RED 6 0.95
+    check "all over the new size" $PIX "$W/shm2.ppm" near $(box 800 610 890 690) $BLUE 6 0.99
+    DW=800 DH=600
+    end_session 0
+    has "rendering with EGL" && fail "--renderer=shm, and the session drew with the GPU" || pass "the session drew without the GPU"
+    has "without the GPU" && fail "the session spoke of ending for want of a GPU: $(grep -a 'without the GPU' "$LOG")" || pass "no word of a GPU missed"
+fi
+# A file from elsewhere: what --check says of it, and the question before it connects.
+file_with elsewhere "vnc view only:i:1" "vnc shared:i:0" "vnc allow none:i:1" "drivestoredirect:s:*" "authentication level:i:0" "gatewayhostname:s:gw.example"
+"$BIN/rustytsc-session" "$W/elsewhere.rustytsc" --check < /dev/null > "$W/check.txt" 2>&1
+grep -qx "Remote computer: $PLACE (VNC)" "$W/check.txt" && grep -qx "Requests access to: Clipboard" "$W/check.txt" && ! grep -qE "Drives|Gateway|certificate checks" "$W/check.txt" \
+    && pass "--check names the VNC server, and of what the file asks only what VNC has" || { fail "--check of a VNC file from elsewhere:"; cat "$W/check.txt"; }
+grep -q "^View only: " "$W/check.txt" && grep -q "^Not shared: " "$W/check.txt" && grep -q '^Ignored: "vnc allow none"' "$W/check.txt" && grep -q "^Untrusted: .*Asks before connecting" "$W/check.txt" \
+    && pass "and says what its own settings do: view only, not shared, no sign-in ignored" || { fail "--check on the file's own settings:"; cat "$W/check.txt"; }
+"$BIN/rustytsc-session" "$W/elsewhere.rustytsc" --trust-file --check < /dev/null 2>&1 | grep -q '^WARNING: connects to a server that asks for no sign-in' && pass "trusted, the file's \"no sign-in will do\" is a warning" || fail "--check --trust-file has no warning on vnc allow none"
+LOG=$W/consent.log
+python3 "$ROOT/tests/smoke/pty-run.py" "$LOG" 60 --answer "Allow which?" "1" --answer "Connect to 127.0.0.1?" "y" --answer "Don't ask again" "n" -- \
+    "$BIN/rustytsc-session" "$W/elsewhere.rustytsc" --credentials-fd=9 --debug=vnc 9< <(printf 'vnc\n%s\n' "$PASSWORD") &
+SPID=$!
+if signed_in consent; then
+    pass "a file from elsewhere connects once the user says so"
+    has "tty: Remote computer: $PLACE (VNC)" && has "tty:   1. Clipboard" && ! has "tty:   2. " && pass "the question names the server, and offers the clipboard alone" || { fail "the question before connecting:"; grep -a "^tty: " "$LOG" | head -12; }
+    has "vnc: view only" && has "the clipboard the server's, here" && pass "what the file says of looking only holds, with the clipboard that was allowed" || { fail "the file's settings after the question:"; grep -a "vnc: " "$LOG" | head -6; }
+    end_session 0
+fi
+# --forget: the password kept for this server and port goes, and the next session has none.
+out=$("$BIN/rustytsc-session" "$W/win.rustytsc" --forget < /dev/null 2>&1)
+[ "$out" = "Removed the saved credentials for the VNC server $PLACE." ] && pass "--forget removes the password kept for the server and its port" || fail "--forget said: $out"
+LOG=$W/forgotten.log
+setsid timeout 60 "$BIN/rustytsc-session" "$W/win.rustytsc" --trust-file --debug=vnc < /dev/null > "$LOG" 2>&1
+rc=$?
+! has "signed in to the remote computer" && ! has "with the saved password" && pass "and the next session, with nobody to ask, has none to sign in with (exit $rc)" || { fail "after --forget the session still signed in"; tail -3 "$LOG"; }
 stop_server
 
 # --- Several monitors -------------------------------------------------------------------------

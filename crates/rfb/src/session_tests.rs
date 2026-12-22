@@ -546,6 +546,50 @@ fn monitor(output_id: u32, left: i32, width: i32, height: i32) -> layout::Monito
 }
 
 #[test]
+fn looking_only_sends_nothing_that_changes_the_servers_side() {
+    let one = Screen { id: 5, x: 0, y: 0, width: 64, height: 48, flags: 0 };
+    let server = Server { screens: Some(vec![one]), script: vec![Step::Update(vec![]), Step::CutText(b"theirs".to_vec()), Step::Update(vec![])], ..Server::default() };
+    let s = start_with(server, Options { view_only: true, ..options() }, None);
+    s.begun();
+    // The server's screens come, and the session still can't take a size: it won't ask.
+    assert!(matches!(s.next(), Seen::Screens(_)));
+    assert_eq!(s.next(), Seen::Frame(Some(1)));
+    assert_eq!(s.handle.capabilities(), Capabilities::NONE);
+    // Keys, the pointer, a size, a layout, our clipboard: taken, and none sent.
+    assert!(s.handle.send(key(0x1e, 0x61, true)));
+    assert!(s.handle.send(key(0x1e, 0, false)));
+    assert!(s.handle.send(InputEvent::MouseMove { x: 10, y: 10 }));
+    assert!(s.handle.send(InputEvent::SyncLocks { toggle_states: 0b100 }));
+    assert!(s.handle.resize_desktop(100, 40));
+    assert!(s.handle.clipboard_offer(vec![ClipFormat { id: CF_UNICODETEXT, name: None }]));
+    assert_eq!(s.after(1), []);
+    // What the server copies is still ours to paste.
+    assert!(matches!(&s.after(2)[..], [Seen::Formats(formats)] if formats.len() == 1));
+    let (report, _) = s.end();
+    assert_eq!(sent(&report), []);
+}
+
+#[test]
+fn a_clipboard_that_isnt_shared_goes_neither_way() {
+    let server = Server { script: vec![Step::Update(vec![]), Step::CutText(b"theirs".to_vec()), Step::Update(vec![])], ..Server::default() };
+    let s = start_with(server, Options { clipboard: false, ..options() }, None);
+    assert_eq!(s.next(), Seen::Connected(64, 48, "test desktop".into()));
+    assert_eq!(s.next(), Seen::Caps(Capabilities::NONE));
+    // The surface and the picture: the clipboard is never said to be ready.
+    assert_eq!(s.next(), Seen::Frame(None));
+    assert_eq!(s.next(), Seen::Frame(Some(1)));
+    // Ours isn't offered. Keys still go.
+    assert!(s.handle.clipboard_offer(vec![ClipFormat { id: CF_UNICODETEXT, name: None }]));
+    assert!(s.handle.send(key(0x1e, 0x61, true)));
+    assert!(s.handle.send(key(0x1e, 0, false)));
+    assert_eq!(s.after(1), []);
+    // The server's text comes before this frame, and nothing is said of it.
+    assert_eq!(s.after(2), []);
+    let (report, _) = s.end();
+    assert_eq!(sent(&report), [Message::Key { keysym: 0x61, down: true }, Message::Key { keysym: 0x61, down: false }]);
+}
+
+#[test]
 fn the_desktop_takes_our_size_and_our_monitors_where_the_server_has_screens() {
     let one = Screen { id: 5, x: 0, y: 0, width: 64, height: 48, flags: 0 };
     let s = start(Server { screens: Some(vec![one]), ..Server::default() });

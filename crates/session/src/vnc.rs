@@ -6,7 +6,6 @@
 //! the user said to remember) and tells the Wayland thread what happened in the
 //! session's own terms ([`crate::events`]), as RDP's bridge does for FreeRDP.
 
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -26,6 +25,36 @@ use crate::prompt;
 /// How long one of the server's addresses may take to answer.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// A `--debug=vnc` line.
+macro_rules! trace {
+    ($($arg:tt)*) => {
+        if crate::flags::debug("vnc") {
+            eprintln!("{:9.3} vnc: {}", crate::flags::elapsed(), format!($($arg)*));
+        }
+    };
+}
+
+/// `--check`'s lines on a VNC connection's own settings ([`crate::module::notes`]).
+pub fn notes(opts: &cli::Options, file: &RdpFile) -> Vec<String> {
+    let on = |key: &str, default: bool| file.get_int(key).map_or(default, |v| v != 0);
+    let mut notes = Vec::new();
+    if on("vnc view only", false) {
+        notes.push("View only: nothing typed, clicked or copied here is sent.".to_string());
+    }
+    if !on("vnc shared", true) {
+        notes.push("Not shared: the server ends its other viewers' connections, or refuses this one.".to_string());
+    }
+    if on("vnc allow none", false) {
+        // As `prepare` reads it.
+        notes.push(if opts.file.is_none() || opts.trust_file {
+            "WARNING: connects to a server that asks for no sign-in (\"vnc allow none\"): nobody is checked, nothing is encrypted".to_string()
+        } else {
+            "Ignored: \"vnc allow none\" (a server that asks for no sign-in) is for a file of your own to say (--trust-file).".to_string()
+        });
+    }
+    notes
+}
+
 /// A VNC connection ready to start.
 pub struct Start {
     /// Where it goes; `None` when no computer was given.
@@ -41,10 +70,20 @@ pub fn prepare(opts: &cli::Options, file: Option<&RdpFile>) -> Result<Start, Str
     let on = |key: &str, default: bool| named.get_int(key).map_or(default, |v| v != 0);
     // A file from elsewhere doesn't get to say that no sign-in will do.
     let own = opts.file.is_none() || opts.trust_file;
+    let view_only = on("vnc view only", false);
     let options = rfb::Options {
         host: address.as_ref().map(|a| a.host.clone()).unwrap_or_default(),
         shared: on("vnc shared", true),
         allow_none: own && on("vnc allow none", false),
+        // JPEG where the file asks for it, by its quality (0, the least, to 9). Without,
+        // every picture is the server's to the bit.
+        jpeg: named.get_int("vnc quality").map(|q| q.clamp(0, 9) as u8),
+        // The pointer in its remote shape, drawn here. Looking only, the pointer to see
+        // is the remote one, where it is: the server draws it into the picture.
+        cursor: on("vnc local cursor", !view_only),
+        view_only,
+        // As for every protocol: a file from elsewhere shares it only if allowed to.
+        clipboard: rdpfile::trust::Redirection::Clipboard.requested_by(&named),
         ..rfb::Options::default()
     };
     let sign_in = SignIn {
@@ -69,6 +108,10 @@ impl Module for Start {
         self.address.as_ref().map_or(Protocol::Vnc.default_port(), |a| a.port)
     }
 
+    fn view_only(&self) -> bool {
+        self.options.view_only
+    }
+
     /// RFB has no layout before the session runs: the server's desktop is what it is,
     /// and ours is asked for once the server says it takes one.
     fn set_layout(&mut self, _: &layout::Layout) -> Result<(), String> {
@@ -77,23 +120,26 @@ impl Module for Start {
 
     fn start(self: Box<Self>, shared: Arc<Shared>, tx: Sender<Event>) -> Result<Box<dyn remote::Backend>, String> {
         let Some(address) = self.address else { return Err("no remote computer given (full address or /v:)".into()) };
-        // The crate gives the picture as steps for the GPU.
-        if !shared.gpu_pipeline.load(Ordering::Acquire) {
-            return Err("a VNC desktop is drawn by the GPU renderer for now, and there is none (or --renderer=shm)".into());
+        // (The crate gives the picture as steps for the GPU; without one, the session
+        // runs the same steps on its copy of the desktop: `desktop.rs`.)
+        let o = &self.options;
+        if o.view_only {
+            eprintln!("vnc: view only: nothing typed, clicked or copied here is sent");
         }
+        trace!(
+            "the picture {}; the pointer {}; the clipboard {}",
+            o.jpeg.map_or("to the bit".to_string(), |q| format!("as JPEG where the server likes, quality {q} of 9")),
+            if o.cursor { "in its remote shape, drawn here" } else { "drawn by the server, into the picture" },
+            match (o.clipboard, o.view_only) {
+                (false, _) => "not shared",
+                (true, true) => "the server's, here",
+                (true, false) => "shared",
+            }
+        );
         let glue = Glue { shared, tx, shapes: Default::default(), sign_in: self.sign_in };
         let session = rfb::Session::connect(&address.host, address.port, CONNECT_TIMEOUT, self.options, glue).map_err(|e| format!("session: {e}"))?;
         Ok(Box::new(session))
     }
-}
-
-/// A `--debug=vnc` line.
-macro_rules! trace {
-    ($($arg:tt)*) => {
-        if crate::flags::debug("vnc") {
-            eprintln!("{:9.3} vnc: {}", crate::flags::elapsed(), format!($($arg)*));
-        }
-    };
 }
 
 /// The sign-in's questions, answered: by the runner's pipe, the keyring, the servers
@@ -440,6 +486,7 @@ fn screens_in_words(layout: &rfb::Layout) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
     use crate::launcher::tests::{detach, fake_launcher, LOCK};
     use promptproto::{CertDecision, CredAnswer, Secret, ToLauncher, ToSession};
 
@@ -457,11 +504,35 @@ mod tests {
         // The certificate is checked against the name the connection goes to.
         assert_eq!(options(&["f.rdp", "/v:vnc://b.example"], "full address:s:vnc://a.example\n").host, "b.example");
         assert!(!options(&["f.rdp"], "full address:s:vnc://h\nvnc shared:i:0\n").shared);
+        // The picture to the bit, the pointer drawn here, the clipboard shared, the
+        // keyboard and the mouse ours to use.
+        assert_eq!((d.jpeg, d.cursor, d.clipboard, d.view_only), (None, true, true, false));
+        let more = options(&["f.rdp"], "full address:s:vnc://h\nvnc quality:i:6\nvnc local cursor:i:0\nredirectclipboard:i:0\n");
+        assert_eq!((more.jpeg, more.cursor, more.clipboard), (Some(6), false, false));
+        assert_eq!(options(&["f.rdp"], "full address:s:vnc://h\nvnc quality:i:40\n").jpeg, Some(9));
+        // Looking only: the server draws its own pointer, unless the file says otherwise.
+        let look = made(&["f.rdp"], "full address:s:vnc://h\nvnc view only:i:1\n");
+        assert!(look.view_only() && look.options.view_only && !look.options.cursor && look.options.clipboard);
+        assert!(options(&["f.rdp"], "full address:s:vnc://h\nvnc view only:i:1\nvnc local cursor:i:1\n").cursor);
+        assert!(!made(&["f.rdp"], "full address:s:vnc://h\n").view_only());
         // "No sign-in will do" is for a file of one's own to say.
         let none = "full address:s:vnc://h\nvnc allow none:i:1\n";
         assert!(!options(&["f.rdp"], none).allow_none);
         assert!(options(&["f.rdp", "--trust-file"], none).allow_none);
         assert!(options(&["/v:vnc://h"], none).allow_none, "no file: what --set typed");
+    }
+
+    #[test]
+    fn check_says_what_a_vnc_files_own_settings_do() {
+        let said = |args: &[&str], text: &str| {
+            let o = cli::parse(args.iter().map(|a| a.to_string())).unwrap();
+            notes(&o, &RdpFile::parse_str(text)).iter().map(|n| n.split(':').next().unwrap().to_string()).collect::<Vec<_>>()
+        };
+        assert!(said(&["f.rdp"], "full address:s:vnc://h\nvnc shared:i:1\nvnc view only:i:0\nvnc allow none:i:0\n").is_empty());
+        let all = "full address:s:vnc://h\nvnc shared:i:0\nvnc view only:i:1\nvnc allow none:i:1\n";
+        assert_eq!(said(&["f.rdp"], all), ["View only", "Not shared", "Ignored"]);
+        assert_eq!(said(&["f.rdp", "--trust-file"], all), ["View only", "Not shared", "WARNING"]);
+        assert_eq!(said(&["/v:vnc://h"], "vnc allow none:i:1\n"), ["WARNING"]);
     }
 
     #[test]

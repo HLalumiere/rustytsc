@@ -334,6 +334,9 @@ pub struct App {
     test: testpanel::TestPanel,
     /// The session isn't encrypted: the title and the bar say so.
     unencrypted: bool,
+    /// The session only looks (its module said so): the bar's title says it, as the
+    /// window's does from the start.
+    pub view_only: bool,
     /// Auto-reconnect is trying again: (attempt, of at most), shown by [`notice`].
     reconnecting: Option<(u32, u32)>,
     notice: Option<notice::Notice>,
@@ -402,6 +405,9 @@ fn gpu(conn: &Connection) -> Option<Gpu> {
 
 /// How a window's title and the bar mark a session that isn't encrypted.
 pub(crate) const NOT_ENCRYPTED: &str = "Not encrypted";
+
+/// And one that only looks: nothing typed or clicked in it goes anywhere.
+pub(crate) const VIEW_ONLY: &str = "View only";
 
 impl App {
     /// Bind the globals this client needs. Fails if the compositor lacks wl_compositor,
@@ -497,6 +503,7 @@ impl App {
             shown_timer: None,
             test: testpanel::TestPanel::default(),
             unencrypted: false,
+            view_only: false,
             reconnecting: None,
             notice: None,
             hold_frames: false,
@@ -955,10 +962,22 @@ impl App {
             self.pending_acks.push(id);
         }
         let Some(g) = self.gpu.as_mut() else {
-            self.flush_acks();
-            // A channel set up for the GPU before it was lost: nothing can show it.
-            if self.shared.desktop().gpu_only() {
-                self.end_without_gpu("graphics pipeline frames without the GPU");
+            // Without the GPU: a plain desktop's steps are drawn on the shared desktop's
+            // pixels (`desktop.rs`), and shown as any picture is then.
+            let drawn = self.shared.desktop().draw(frame);
+            match drawn {
+                Ok(()) => {
+                    self.picture.drawn(frame.started);
+                    self.frame_drawn(frame, qh);
+                    self.arm_ack_timer();
+                }
+                Err(_) => {
+                    self.flush_acks();
+                    // A channel set up for the GPU before it was lost: nothing can show it.
+                    if self.shared.desktop().gpu_only() {
+                        self.end_without_gpu("graphics pipeline frames without the GPU");
+                    }
+                }
             }
             return;
         };
@@ -972,31 +991,7 @@ impl App {
                     }
                 }
                 self.host_damage(&damage);
-                if self.hold_frames && self.reconnecting.is_none() {
-                    // Released once the new connection has drawn about the whole desktop,
-                    // not on its first small fill, which flashed.
-                    let desk = {
-                        let d = self.shared.desktop();
-                        u64::from(d.width) * u64::from(d.height)
-                    };
-                    self.held_area += drawn_area(frame, desk);
-                    // (A frame that says it is the whole desktop is, a plain colour or not.)
-                    if frame.whole {
-                        self.hold_frames = false;
-                        if self.frames_to_log > 0 {
-                            eprintln!("frames: hold released, the whole desktop drawn anew");
-                        }
-                    } else if self.held_area * 10 >= desk * 9 {
-                        self.hold_frames = false;
-                        if self.frames_to_log > 0 {
-                            eprintln!("frames: hold released, {} of {desk} pixels drawn", self.held_area);
-                        }
-                    }
-                }
-                if !self.hold_frames {
-                    self.shown_once = true;
-                    self.present(qh);
-                }
+                self.frame_drawn(frame, qh);
             }
             Err(e) => self.lose_gpu(&format!("graphics pipeline: {e}")),
         }
@@ -1004,6 +999,36 @@ impl App {
         // minimized window may not draw, so don't let the server wait longer than this
         // (or, the picture not on screen, have it slow down: see HIDDEN_AFTER).
         self.arm_ack_timer();
+    }
+
+    /// A frame's steps are drawn: show the picture, unless the last one is held until
+    /// about the whole desktop is drawn again (see [`hold_picture`](Self::hold_picture)).
+    fn frame_drawn(&mut self, frame: &remote::GfxFrame, qh: &QueueHandle<Self>) {
+        if self.hold_frames && self.reconnecting.is_none() {
+            // Released once the new connection has drawn about the whole desktop,
+            // not on its first small fill, which flashed.
+            let desk = {
+                let d = self.shared.desktop();
+                u64::from(d.width) * u64::from(d.height)
+            };
+            self.held_area += drawn_area(frame, desk);
+            // (A frame that says it is the whole desktop is, a plain colour or not.)
+            if frame.whole {
+                self.hold_frames = false;
+                if self.frames_to_log > 0 {
+                    eprintln!("frames: hold released, the whole desktop drawn anew");
+                }
+            } else if self.held_area * 10 >= desk * 9 {
+                self.hold_frames = false;
+                if self.frames_to_log > 0 {
+                    eprintln!("frames: hold released, {} of {desk} pixels drawn", self.held_area);
+                }
+            }
+        }
+        if !self.hold_frames {
+            self.shown_once = true;
+            self.present(qh);
+        }
     }
 
     /// Acknowledge the frames shown since the last call (they are on screen now).
