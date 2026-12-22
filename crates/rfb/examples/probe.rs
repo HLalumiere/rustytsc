@@ -220,7 +220,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let confirmed = c.confirmed();
     let clipboard = confirmed.clipboard.map_or("no".to_owned(), |caps| {
         let actions = [(caps.request, "request"), (caps.peek, "peek"), (caps.notify, "notify"), (caps.provide, "provide")];
-        format!("{:?} by {}", caps.formats.iter().collect::<Vec<_>>(), actions.iter().filter(|a| a.0).map(|a| a.1).collect::<Vec<_>>().join(", "))
+        let actions = actions.iter().filter(|a| a.0).map(|a| a.1).collect::<Vec<_>>().join(", ");
+        format!("{:?} by {actions}; unasked, up to {} bytes of text", caps.formats.iter().collect::<Vec<_>>(), caps.sizes[0])
     });
     println!("confirmed: desktop size {}, scancodes {}, clipboard {clipboard}", confirmed.desktop_size, confirmed.key_codes);
     let (width, height) = (canvas.width, canvas.height);

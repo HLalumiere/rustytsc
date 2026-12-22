@@ -17,6 +17,10 @@ testserver = []
 name = "probe"
 required-features = ["testserver"]
 
+[[example]]
+name = "backend"
+required-features = ["testserver"]
+
 [dependencies]
 # The session's own types: the picture goes out as `remote::GfxOp`s.
 remote = { path = "../remote" }

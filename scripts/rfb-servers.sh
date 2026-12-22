@@ -7,7 +7,9 @@
 #   scripts/rfb-servers.sh [-v] [CASE...]     -v prints each probe's lines
 #
 # Then the extensions: the pointer's shape, the desktop's size and screens, keys by
-# scancode and the keyboard's lights, the clipboard both ways.
+# scancode and the keyboard's lights, the clipboard both ways. And the session as the
+# application will run it (the connection's thread behind remote::Backend): the same
+# picture, input, the clipboard, the size, and updates no faster than they are shown.
 #
 # Needs: tigervnc-standalone-server (Xtigervnc, vncpasswd), x11vnc, openssl, xmessage,
 # xsetroot, xrandr, xev; ffmpeg and ffplay for a picture of many colours, and Python
@@ -36,8 +38,9 @@ trap cleanup EXIT
 have() { command -v "$1" >/dev/null 2>&1; }
 have Xtigervnc || { echo "skipped: no Xtigervnc (tigervnc-standalone-server)"; exit 0; }
 
-scripts/cargo.sh build -q -p rfb --features testserver --example probe || exit 1
+scripts/cargo.sh build -q -p rfb --features testserver --example probe --example backend || exit 1
 probe="${CARGO_TARGET_DIR:-$HOME/.cache/rustytsc/target}/debug/examples/probe"
+backend="${probe%probe}backend"
 
 wanted() {
     [ ${#only[@]} -eq 0 ] && return 0
@@ -60,9 +63,32 @@ run() {
     echo "$out"
 }
 hash_of() { sed -n 's/^picture: .* SHA-256 //p' <<<"$1"; }
+# session ADDRESS-PORT ARGS...: one session through the backend, its lines on stdout.
+session() {
+    local p="$1"; shift
+    local out; out="$(timeout 60 "$backend" "127.0.0.1:$p" --quiet 700 "$@" 2>&1)"
+    [ "$verbose" = 1 ] && echo "$out" | sed 's/^/      | /' >&2
+    echo "$out"
+}
 
 xvnc_pid=""
 picture=1
+picture_pid=""
+# The picture's window takes the keyboard, and keeps it from the grave: away with it
+# before keys are typed, and the keyboard back to the window under the pointer.
+no_picture() {
+    [ -n "$picture_pid" ] || return 0
+    kill "$picture_pid" 2>/dev/null; wait "$picture_pid" 2>/dev/null; picture_pid=""
+    DISPLAY=":$display" python3 -I - <<'EOF'
+import ctypes
+x = ctypes.CDLL("libX11.so.6")
+x.XOpenDisplay.restype = ctypes.c_void_p
+d = ctypes.c_void_p(x.XOpenDisplay(None))
+x.XSetInputFocus(d, 1, 1, 0)  # PointerRoot, RevertToPointerRoot, CurrentTime
+x.XSync(d, 0)
+EOF
+    sleep 0.3
+}
 # xvnc OPTIONS...: the server anew, with a still screen: a plaid root, a window with
 # text and buttons, and a picture of many colours.
 xvnc() {
@@ -75,7 +101,7 @@ xvnc() {
     message
     if [ "$picture" = 1 ] && have ffplay && [ -f "$dir/picture.png" ]; then
         DISPLAY=":$display" SDL_VIDEODRIVER=x11 ffplay -loglevel error -noborder -left 380 -top 20 "$dir/picture.png" >/dev/null 2>&1 &
-        pids+=($!)
+        picture_pid=$!; pids+=("$picture_pid")
     fi
     sleep 1.5
 }
@@ -94,6 +120,34 @@ printf 'secret12\n' | vncpasswd -f >"$dir/passwd" 2>/dev/null
 openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
     -keyout "$dir/key.pem" -out "$dir/cert.pem" 2>/dev/null
 openssl genrsa -out "$dir/rsa.pem" 2048 2>/dev/null
+# An X client with a clipboard, for the cases that copy and paste.
+cat >"$dir/clip.py" <<'EOF'
+# The X clipboard, through GTK 4: "set TEXT SECONDS" holds it, "get" prints its text.
+import sys
+import gi
+gi.require_version("Gdk", "4.0")
+gi.require_version("Gtk", "4.0")
+from gi.repository import Gdk, GLib, Gtk
+Gtk.init()
+clip = Gdk.Display.get_default().get_clipboard()
+loop = GLib.MainLoop()
+if sys.argv[1] == "set":
+    clip.set_content(Gdk.ContentProvider.new_for_bytes("text/plain;charset=utf-8", GLib.Bytes.new(sys.argv[2].encode())))
+    GLib.timeout_add(int(float(sys.argv[3]) * 1000), loop.quit)
+else:
+    def done(c, result):
+        try:
+            print("got:", repr(c.read_text_finish(result)))
+        except Exception as e:
+            print("error:", e)
+        loop.quit()
+    GLib.timeout_add(300, lambda: clip.read_text_async(None, done) and False)
+    GLib.timeout_add(5000, loop.quit)
+loop.run()
+EOF
+clip() { env -u WAYLAND_DISPLAY DISPLAY=":$display" GDK_BACKEND=x11 python3 -I "$dir/clip.py" "$@" 2>/dev/null; }
+gtk=0
+python3 -I -c 'import gi; gi.require_version("Gtk", "4.0"); from gi.repository import Gtk' 2>/dev/null && gtk=1
 
 # --- Xvnc, no sign-in: every encoding, one picture ---------------------------------
 if wanted encodings; then
@@ -323,32 +377,7 @@ fi
 # --- Xvnc, the clipboard both ways -------------------------------------------------
 if wanted clipboard; then
     case_ clipboard
-    cat >"$dir/clip.py" <<'EOF'
-# The X clipboard, through GTK 4: "set TEXT SECONDS" holds it, "get" prints its text.
-import sys
-import gi
-gi.require_version("Gdk", "4.0")
-gi.require_version("Gtk", "4.0")
-from gi.repository import Gdk, GLib, Gtk
-Gtk.init()
-clip = Gdk.Display.get_default().get_clipboard()
-loop = GLib.MainLoop()
-if sys.argv[1] == "set":
-    clip.set_content(Gdk.ContentProvider.new_for_bytes("text/plain;charset=utf-8", GLib.Bytes.new(sys.argv[2].encode())))
-    GLib.timeout_add(int(float(sys.argv[3]) * 1000), loop.quit)
-else:
-    def done(c, result):
-        try:
-            print("got:", repr(c.read_text_finish(result)))
-        except Exception as e:
-            print("error:", e)
-        loop.quit()
-    GLib.timeout_add(300, lambda: clip.read_text_async(None, done) and False)
-    GLib.timeout_add(5000, loop.quit)
-loop.run()
-EOF
-    clip() { env -u WAYLAND_DISPLAY DISPLAY=":$display" GDK_BACKEND=x11 python3 -I "$dir/clip.py" "$@" 2>/dev/null; }
-    if ! python3 -I -c 'import gi; gi.require_version("Gtk", "4.0"); from gi.repository import Gtk' 2>/dev/null; then
+    if [ "$gtk" = 0 ]; then
         echo "skipped clipboard: no Python with GTK 4 for an X client with a clipboard"
     else
         xvnc -SecurityTypes None
@@ -374,6 +403,90 @@ its second line")"
     fi
 fi
 
+# --- Xvnc, the session behind remote::Backend ---------------------------------------
+if wanted backend; then
+    case_ backend
+    xvnc -SecurityTypes None
+    DISPLAY=":$display" xsetroot -cursor_name left_ptr
+    exact="$(hash_of "$(run "$port" --allow-none)")"
+    out="$(session "$port" --allow-none)"
+    if [ -n "$exact" ] && [ "$(hash_of "$out")" = "$exact" ]; then ok "the session's picture is the connection's"; else bad "the session's picture differs from the connection's" "$out"; fi
+    expect "the session ends when we end it" "^ended: by us" "$out"
+    expect "it can change the size once the screens have come" "^could at the end: resize true, monitors true" "$out"
+    expect "and counts what it read" "^counted: [1-9][0-9]* bytes in, [1-9][0-9]* rectangles in [1-9][0-9]* bytes, last as (Tight|ZRLE|Hextile|RRE|Raw|CopyRect), over TCP" "$out"
+    # Input, as the session sends it: keys with their place and their name, characters
+    # that have no key, the mouse and its wheel.
+    no_picture
+    DISPLAY=":$display" stdbuf -oL xev -geometry 200x200+20+20 >"$dir/xev.log" 2>&1 &
+    xev=$!; pids+=("$xev")
+    sleep 0.7
+    out="$(session "$port" --allow-none click:120,130 key:0x1e,0x61 key:0x14d,0xff53 "type:é€" wheel:-120 locks:4 wait:400 locks:0)"
+    expect "our Caps Lock is set on the server, by its lights" "^lights: 0b100" "$out"
+    expect "and taken off again" "^lights: 0b000" "$(sed -n '/^our locks: 0/,$p' <<<"$out")"
+    expect "the pointer's shape comes once it is where we put it" "^pointer: shape 1, [1-9][0-9]*×[1-9][0-9]*" "$out"
+    sleep 0.3
+    kill "$xev" 2>/dev/null
+    keys="$(grep -A3 '^KeyPress event' "$dir/xev.log")"
+    expect "a key arrives as what it types" "keysym 0x61, a\)" "$keys"
+    expect "a key of the extended set too" "keysym 0xff53, Right\)" "$keys"
+    expect "a character of Latin-1 without a key" "keysym 0xe9, eacute\)" "$keys"
+    expect "and one beyond it" "keysym 0x10020ac, U20AC\)|keysym 0x20ac, EuroSign\)" "$keys"
+    presses="$(grep -A3 '^ButtonPress event' "$dir/xev.log")"
+    expect "the left button arrives" "button 1," "$presses"
+    expect "a step of the wheel down is button 5" "button 5," "$presses"
+    # A screen that changes all the time: no update is asked for while the picture
+    # isn't shown, and one at the most while the last isn't acknowledged.
+    ( while :; do DISPLAY=":$display" xsetroot -solid "#$(printf '%06x' $((RANDOM * 500 % 16777216)))"; sleep 0.05; done ) &
+    changer=$!; pids+=("$changer")
+    out="$(session "$port" --allow-none --quiet 300 hide:1200 hold:1200)"
+    kill "$changer" 2>/dev/null; wait "$changer" 2>/dev/null
+    expect "hidden, no update comes" "^hidden for 1200 ms: 0 frames came" "$out"
+    expect "shown again, they do" "^and in the 1200 ms after: [1-9][0-9]* frames" "$(grep -A1 '^hidden' <<<"$out")"
+    expect "with a frame not acknowledged, none follows it" "^nothing acknowledged for 1200 ms: [01] frames came" "$out"
+    expect "acknowledged, they do" "^and in the 1200 ms after: [1-9][0-9]* frames" "$(grep -A1 '^nothing acknowledged' <<<"$out")"
+    # The size.
+    xvnc -SecurityTypes None
+    out="$(session "$port" --allow-none resize:1024x700)"
+    expect "our own size is taken" "^screens: Us, Done, 1024×700" "$out"
+    expect "the session is told the desktop's new size" "^resized: 1024×700" "$out"
+    exact="$(hash_of "$(run "$port" --allow-none)")"
+    if [ -n "$exact" ] && [ "$(hash_of "$out")" = "$exact" ]; then ok "the picture after the change is the one a new connection reads"; else bad "the picture after the change differs from a new connection's" "$out"; fi
+    xvnc -SecurityTypes None -AcceptSetDesktopSize=0
+    out="$(session "$port" --allow-none resize:1024x700)"
+    expect "a server that doesn't allow it says so" "^screens: Us, Prohibited" "$out"
+    expect "and the session can't any more" "^could at the end: resize false, monitors false" "$out"
+    # The clipboard, in Windows' form on our side.
+    if [ "$gtk" = 0 ]; then
+        echo "skipped backend's clipboard: no Python with GTK 4 for an X client with a clipboard"
+    else
+        (sleep 0.8; clip set "from the X side: ünïcode €
+its second line" 2) &
+        copier=$!
+        out="$(session "$port" --allow-none --quiet 2500 --fetch)"
+        wait "$copier"
+        expect "the session is told the server's clipboard holds text" "^clipboard holds: \[13\]" "$out"
+        expect "and gets it as Windows has text" '^clipboard data: format 13: Some\("from the X side: ünïcode €\\r\\nits second line\\0"\)' "$out"
+        (sleep 1.2; clip get >"$dir/pasted") &
+        paster=$!
+        out="$(session "$port" --allow-none --quiet 3000 "offer:from the session: ünïcode €
+its second line")"
+        wait "$paster"
+        expect "the server asks for ours when an X client pastes" "^clipboard asked for: format 13" "$out"
+        expect "and the X client gets our text" "^got: 'from the session: ünïcode €\\\\nits second line'" "$(cat "$dir/pasted")"
+    fi
+    # Inside TLS, where a record holds more than one message.
+    xvnc -SecurityTypes X509Vnc -PasswordFile "$dir/passwd" -X509Cert "$dir/cert.pem" -X509Key "$dir/key.pem"
+    exact="$(hash_of "$(run "$port" --password secret12 --root "$dir/cert.pem")")"
+    out="$(session "$port" --password secret12 --root "$dir/cert.pem")"
+    expect "the sign-in's question reaches the session" "^asked: a password for VeNCrypt" "$out"
+    expect "the session runs inside TLS" "^counted: .* over TLS" "$out"
+    if [ -n "$exact" ] && [ "$(hash_of "$out")" = "$exact" ]; then ok "and its picture is the connection's"; else bad "inside TLS the session's picture differs from the connection's" "$out"; fi
+    out="$(session "$port" --password secret12)"
+    expect "a certificate nobody accepts ends it, in words" "^ended: the server's certificate wasn't accepted" "$out"
+    out="$(session "$port" --password wrong --root "$dir/cert.pem")"
+    expect "as does the wrong password" "^ended: the server didn't accept the sign-in" "$out"
+fi
+
 # --- x11vnc, serving the same display ---------------------------------------------
 if wanted x11vnc; then
     case_ x11vnc
@@ -395,6 +508,21 @@ if wanted x11vnc; then
         done
         out="$(run "$port2" --password wrong)"
         expect "the wrong password is refused" "^ended: the server didn't accept the sign-in" "$out"
+        # The session behind remote::Backend: the picture, and keys by what they type
+        # (this server takes no scancodes).
+        exact="$(hash_of "$(run "$port2" --password secret12)")"
+        out="$(session "$port2" --password secret12)"
+        if [ -n "$exact" ] && [ "$(hash_of "$out")" = "$exact" ]; then ok "the session's picture is the connection's"; else bad "the session's picture differs from the connection's" "$out"; fi
+        no_picture
+        DISPLAY=":$display" stdbuf -oL xev -geometry 200x200+20+20 >"$dir/xev.log" 2>&1 &
+        xev=$!; pids+=("$xev")
+        sleep 0.7
+        session "$port2" --password secret12 click:120,130 key:0x1e,0x61 "type:é" >/dev/null
+        sleep 0.3
+        kill "$xev" 2>/dev/null
+        keys="$(grep -A3 '^KeyPress event' "$dir/xev.log")"
+        expect "the session's key arrives by its keysym" "keysym 0x61, a\)" "$keys"
+        expect "and a character without a key" "keysym 0xe9, eacute\)" "$keys"
         kill "$x11" 2>/dev/null
         # The extensions as x11vnc has them: the pointer as pixels and a mask, and the
         # display's change of size.
