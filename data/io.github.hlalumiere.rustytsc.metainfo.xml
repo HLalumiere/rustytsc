@@ -46,6 +46,11 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.1.0" date="2026-12-22" type="stable">
+      <description>
+        <p>VNC connections, from the command line or a connection file: rustytsc-session /v:vnc://host:port. They use the same windows, tabs, full screen and several monitors as RDP, with the clipboard as text, passwords kept in the keyring, and encryption where the server offers it. The connection dialog and the manager don't offer VNC yet.</p>
+      </description>
+    </release>
     <release version="1.0.8" date="2026-12-22" type="stable">
       <description>
         <p>Inside: our own client for VNC's protocol is built and tested, the second piece of groundwork for VNC connections. The app itself is unchanged.</p>
