@@ -171,7 +171,13 @@ pub struct Request {
     pub domain: Option<String>,
     /// What was given before wasn't accepted.
     pub retry: bool,
+    /// The session won't be encrypted: the question says so, before anything is typed.
+    pub plain: bool,
 }
+
+/// What the terminal says of a session that won't be encrypted (the app's dialog has
+/// its own line).
+const NOT_ENCRYPTED: &str = "This connection is not encrypted: what you see and type can be read, and changed, by others on the network.";
 
 /// Show `text` on the terminal the prompts use, so it stays with its question even when
 /// stderr goes to a log (the live test runner); stderr without a terminal.
@@ -194,7 +200,8 @@ pub fn credentials(req: &Request, remember_for: Option<&str>) -> Option<(Credent
         return from_launcher(req, remember_for.is_some());
     }
     let c = terminal_credentials(req)?;
-    let remember = remember_for.is_some_and(|t| yes(&format!("Remember these credentials for {t} in the keyring? [y/N]: ")));
+    let what = if req.kind == promptproto::AuthKind::Password { "this password" } else { "these credentials" };
+    let remember = remember_for.is_some_and(|t| yes(&format!("Remember {what} for {t} in the keyring? [y/N]: ")));
     Some((c, remember))
 }
 
@@ -204,8 +211,8 @@ fn from_launcher(req: &Request, remember: bool) -> Option<(Credentials, bool)> {
     let kind = req.kind;
     let user = account(req.domain.as_deref(), req.username.as_deref()).map(|u| clean(&u, false)).unwrap_or_default();
     let host = req.host.as_deref().map(|h| clean(h, false)).unwrap_or_default();
-    let retry = req.retry;
-    let answer = crate::launcher::ask(|id| promptproto::ToLauncher::Credentials { id, kind, host, user, retry, remember });
+    let (retry, plain) = (req.retry, req.plain);
+    let answer = crate::launcher::ask(|id| promptproto::ToLauncher::Credentials { id, kind, host, user, retry, remember, plain });
     let Some(promptproto::ToSession::Credentials { answer: Some(mut a), .. }) = answer else {
         return None;
     };
@@ -214,7 +221,7 @@ fn from_launcher(req: &Request, remember: bool) -> Option<(Credentials, bool)> {
     }
     // Moved out, not copied: the Secret left behind is empty.
     let password = std::mem::take(&mut *a.password.0);
-    let (domain, username) = if kind.is_pin() || a.user.is_empty() {
+    let (domain, username) = if !kind.has_user() || a.user.is_empty() {
         (req.domain.clone(), req.username.clone())
     } else {
         split_account(&a.user)
@@ -226,21 +233,26 @@ fn from_launcher(req: &Request, remember: bool) -> Option<(Credentials, bool)> {
 fn terminal_credentials(req: &Request) -> Option<Credentials> {
     use promptproto::AuthKind;
     let pin = req.kind.is_pin();
+    // A PIN, or a password alone: no account's name is asked for.
+    let alone = !req.kind.has_user();
     let what = match req.kind {
         AuthKind::Gateway => "gateway",
         AuthKind::SmartcardPin => "smart card",
         AuthKind::FidoPin => "security key",
-        AuthKind::Server => "remote computer",
+        AuthKind::Server | AuthKind::Password => "remote computer",
     };
     // Say where the password goes: the host comes from the file or a server redirection.
     if let (false, Some(h)) = (pin, &req.host) {
         tell(&format!("Signing in to the {what} {}", clean(h, false)));
     }
+    if req.plain {
+        tell(NOT_ENCRYPTED);
+    }
     if req.retry {
-        tell("The credentials were not accepted. Try again.");
+        tell(if req.kind == AuthKind::Password { "The password was not accepted. Try again." } else { "The credentials were not accepted. Try again." });
     }
     let current = account(req.domain.as_deref(), req.username.as_deref());
-    let user = if pin {
+    let user = if alone {
         current
     } else {
         let label = match &current {
@@ -337,11 +349,7 @@ pub fn certificate(cert: &CertificateInfo, allow_store: bool) -> CertificateDeci
             mismatch: cert.mismatch,
             allow_always: allow_store,
         });
-        return match answer {
-            Some(promptproto::ToSession::Certificate { decision: promptproto::CertDecision::Once, .. }) => CertificateDecision::AcceptThisSession,
-            Some(promptproto::ToSession::Certificate { decision: promptproto::CertDecision::Always, .. }) if allow_store => CertificateDecision::AcceptPermanently,
-            _ => CertificateDecision::Reject,
-        };
+        return decided(answer, allow_store);
     }
     let target = if cert.gateway { "RD Gateway" } else { "remote computer" };
     tell(&format!("\nThe identity of the {target} {}:{} cannot be verified.", clean(&cert.host, false), cert.port));
@@ -358,12 +366,69 @@ pub fn certificate(cert: &CertificateInfo, allow_store: bool) -> CertificateDeci
     if !cert.fingerprint_is_pem {
         tell(&format!("  sha256:  {}", clean(&cert.fingerprint, false)));
     }
+    connect_anyway(allow_store)
+}
+
+/// The launcher's answer about a remote computer's identity. Anything but a clear yes
+/// rejects, and "always" counts only where it was offered.
+fn decided(answer: Option<promptproto::ToSession>, allow_store: bool) -> CertificateDecision {
+    match answer {
+        Some(promptproto::ToSession::Certificate { decision: promptproto::CertDecision::Once, .. }) => CertificateDecision::AcceptThisSession,
+        Some(promptproto::ToSession::Certificate { decision: promptproto::CertDecision::Always, .. }) if allow_store => CertificateDecision::AcceptPermanently,
+        _ => CertificateDecision::Reject,
+    }
+}
+
+/// The terminal's question after what couldn't be verified was shown.
+fn connect_anyway(allow_store: bool) -> CertificateDecision {
     let q = if allow_store { "Connect anyway? [y]es once, [a]lways, [N]o: " } else { "Connect anyway? [y]es, [N]o: " };
     match line(q, true).map(|s| s.to_ascii_lowercase()).as_deref() {
         Some("y" | "yes") => CertificateDecision::AcceptThisSession,
         Some("a" | "always") if allow_store => CertificateDecision::AcceptPermanently,
         _ => CertificateDecision::Reject,
     }
+}
+
+/// A remote computer's key that nothing vouches for: no certificate names it, so the
+/// user compares a fingerprint with the one the remote computer shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyInfo {
+    pub host: String,
+    pub port: u16,
+    pub bits: u32,
+    /// Its fingerprints, as `aa:bb:…`.
+    pub sha1: String,
+    pub sha256: String,
+    /// The SHA-256 of the key remembered for this place, when this one isn't it.
+    pub previous: Option<String>,
+}
+
+/// Show a key (its fields sanitized) and ask whether to trust it, as [`certificate`]
+/// does for a certificate. Anything but a clear yes rejects.
+pub fn server_key(key: &KeyInfo, allow_store: bool) -> CertificateDecision {
+    let c = |s: &str| clean(s, false);
+    if crate::launcher::present() {
+        let answer = crate::launcher::ask(|id| promptproto::ToLauncher::Key {
+            id,
+            host: c(&key.host),
+            port: key.port,
+            bits: key.bits,
+            sha1: c(&key.sha1),
+            sha256: c(&key.sha256),
+            previous: key.previous.as_deref().map(c).unwrap_or_default(),
+            changed: key.previous.is_some(),
+            allow_always: allow_store,
+        });
+        return decided(answer, allow_store);
+    }
+    tell(&format!("\nThe identity of the remote computer {}:{} cannot be verified: nothing vouches for its key.", c(&key.host), key.port));
+    if let Some(old) = &key.previous {
+        tell("WARNING: its key CHANGED since the last connection.");
+        tell(&format!("  previous sha256: {}", c(old)));
+    }
+    tell(&format!("  RSA key, {} bits\n  sha1:    {}\n  sha256:  {}", key.bits, c(&key.sha1), c(&key.sha256)));
+    tell("Compare a fingerprint with the one the remote computer shows.");
+    connect_anyway(allow_store)
 }
 
 #[cfg(test)]

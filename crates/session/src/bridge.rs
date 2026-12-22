@@ -486,7 +486,7 @@ fn prompt_request(req: &AuthRequest) -> prompt::Request {
         AuthReason::FidoPin => promptproto::AuthKind::FidoPin,
         _ => promptproto::AuthKind::Server,
     };
-    prompt::Request { kind, host: req.host.clone(), username: req.username.clone(), domain: req.domain.clone(), retry: req.has_password || req.retry }
+    prompt::Request { kind, host: req.host.clone(), username: req.username.clone(), domain: req.domain.clone(), retry: req.has_password || req.retry, plain: false }
 }
 
 /// Why a certificate FreeRDP couldn't verify is refused without a question, if it is:
@@ -530,7 +530,7 @@ mod tests {
             (AuthReason::FidoPin, K::FidoPin),
         ] {
             let r = prompt_request(&req(reason));
-            assert_eq!(r, prompt::Request { kind, host: Some("h".into()), username: Some("u".into()), domain: Some("D".into()), retry: false });
+            assert_eq!(r, prompt::Request { kind, host: Some("h".into()), username: Some("u".into()), domain: Some("D".into()), retry: false, plain: false });
         }
         // A password already set, or the server's rejection, is a retry.
         assert!(prompt_request(&AuthRequest { has_password: true, ..req(AuthReason::Nla) }).retry);

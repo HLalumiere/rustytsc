@@ -177,12 +177,34 @@ fn put(answers: &mut Vec<Answer>, place: Place, requested: &[Redirection], scope
     Ok(())
 }
 
-fn path() -> Option<PathBuf> {
+/// rustytsc's folder of settings: `$XDG_CONFIG_HOME/rustytsc`, else `~/.config/rustytsc`.
+pub(crate) fn folder() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    Some(base.join("rustytsc").join("consent"))
+    Some(base.join("rustytsc"))
+}
+
+fn path() -> Option<PathBuf> {
+    Some(folder()?.join("consent"))
+}
+
+/// Make `text` the file `p`: written to a new file, then renamed over the old one
+/// (mode 0600), its folder made first.
+pub(crate) fn replace(p: &std::path::Path, text: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = p.parent().ok_or("no folder")?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let tmp = p.with_extension(format!("new{}", std::process::id()));
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    let res = f.write_all(text.as_bytes()).and_then(|_| f.sync_all()).and_then(|_| std::fs::rename(&tmp, p));
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("{}: {e}", p.display()));
+    }
+    Ok(())
 }
 
 /// Where the answers are kept, for telling the user (the home folder as `~`): the
@@ -192,7 +214,7 @@ pub fn shown_path() -> String {
     shown(&p, std::env::var_os("HOME").map(PathBuf::from).as_deref())
 }
 
-fn shown(p: &std::path::Path, home: Option<&std::path::Path>) -> String {
+pub(crate) fn shown(p: &std::path::Path, home: Option<&std::path::Path>) -> String {
     match home.filter(|h| h.is_absolute() && h.parent().is_some()).and_then(|h| p.strip_prefix(h).ok()) {
         Some(rest) => format!("~/{}", rest.display()),
         None => p.display().to_string(),
@@ -212,21 +234,10 @@ pub fn lookup(place: &Place, requested: &[Redirection], scopes: &[(Redirection, 
 
 /// Remember an answer (written to a new file, then renamed over the old one; mode 0600).
 pub fn save(place: Place, requested: &[Redirection], scopes: &[(Redirection, Vec<String>)], allowed: &[Redirection]) -> Result<(), String> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
     let p = path().ok_or("no home folder")?;
-    let dir = p.parent().ok_or("no folder")?;
-    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut answers = load();
     put(&mut answers, place, requested, scopes, allowed)?;
-    let tmp = p.with_extension(format!("new{}", std::process::id()));
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    let res = f.write_all(format(&answers).as_bytes()).and_then(|_| f.sync_all()).and_then(|_| std::fs::rename(&tmp, &p));
-    if let Err(e) = res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("{}: {e}", p.display()));
-    }
-    Ok(())
+    replace(&p, &format(&answers))
 }
 
 #[cfg(test)]

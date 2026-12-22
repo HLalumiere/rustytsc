@@ -18,6 +18,9 @@ pub enum Event {
     SignedIn(String),
     /// Connected with this desktop size.
     Connected(u32, u32),
+    /// The session's bytes aren't encrypted, as its sign-in was settled: the window's
+    /// title and the bar say so. Sent before [`Event::Connected`].
+    Unencrypted,
     /// What the connection can do changed: its server has shown more of itself (a
     /// desktop that takes a new size), or less.
     Capabilities(remote::Capabilities),

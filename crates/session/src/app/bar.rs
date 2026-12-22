@@ -166,6 +166,7 @@ impl App {
             Some(u) => format!("{u} @ {}", self.host),
             None => self.host.clone(),
         };
+        let title = if self.unencrypted { format!("{title} ({})", super::NOT_ENCRYPTED.to_lowercase()) } else { title };
         let (pinned, stats_on) = (self.bar_pinned, self.overlay.is_some());
         let Self { pool, bar, compositor, .. } = self;
         let Some(bar) = bar.as_mut() else { return };

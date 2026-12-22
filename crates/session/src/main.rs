@@ -45,6 +45,7 @@ mod launcher;
 mod module;
 mod notify;
 mod outputs;
+mod pins;
 mod pipe;
 mod prompt;
 mod remembered;

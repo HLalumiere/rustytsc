@@ -2,21 +2,25 @@
 //!
 //! [`prepare`] reads where the connection goes and how, from the file and the
 //! switches. [`Glue`] is the crate's handler: it runs on the connection's thread,
-//! answers the sign-in's questions and tells the Wayland thread what happened in the
+//! answers the sign-in's questions ([`SignIn`]: the prompts, the keyring, the servers
+//! the user said to remember) and tells the Wayland thread what happened in the
 //! session's own terms ([`crate::events`]), as RDP's bridge does for FreeRDP.
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
+use promptproto::AuthKind;
 use rdpfile::catalog::Protocol;
 use rdpfile::{Address, RdpFile};
-use remote::{Capabilities, ClipboardEvent, Credentials, EndReason, GfxFrame, PointerUpdate};
+use remote::{Capabilities, CertificateDecision, CertificateInfo, ClipboardEvent, Credentials, EndReason, GfxFrame, PointerUpdate};
 use smithay_client_toolkit::reexports::calloop::channel::Sender;
 
 use crate::cli;
 use crate::events::{ClipEvent, Event, Shared};
+use crate::keyring::{self, Found, Kind, Target};
 use crate::module::Module;
+use crate::pins::{self, What};
 use crate::prompt;
 
 /// How long one of the server's addresses may take to answer.
@@ -27,6 +31,7 @@ pub struct Start {
     /// Where it goes; `None` when no computer was given.
     address: Option<Address>,
     options: rfb::Options,
+    sign_in: SignIn,
 }
 
 /// VNC's connection from `file` and the switches (`/v:` replaces the file's address).
@@ -42,7 +47,17 @@ pub fn prepare(opts: &cli::Options, file: Option<&RdpFile>) -> Result<Start, Str
         allow_none: own && on("vnc allow none", false),
         ..rfb::Options::default()
     };
-    Ok(Start { address, options })
+    let sign_in = SignIn {
+        host: options.host.clone(),
+        port: address.as_ref().map_or(Protocol::Vnc.default_port(), |a| a.port),
+        public: opts.public,
+        always_prompt: opts.prompt || on("prompt for credentials", false),
+        pinned: !opts.cert_fingerprints.is_empty(),
+        only: opts.cert_fingerprints.iter().filter_map(|f| pins::hex(f)).collect(),
+        user: opts.user.clone().or_else(|| named.get_str("username").map(str::trim).filter(|u| !u.is_empty()).map(str::to_string)),
+        ..SignIn::default()
+    };
+    Ok(Start { address, options, sign_in })
 }
 
 impl Module for Start {
@@ -66,7 +81,7 @@ impl Module for Start {
         if !shared.gpu_pipeline.load(Ordering::Acquire) {
             return Err("a VNC desktop is drawn by the GPU renderer for now, and there is none (or --renderer=shm)".into());
         }
-        let glue = Glue { shared, tx, shapes: Default::default() };
+        let glue = Glue { shared, tx, shapes: Default::default(), sign_in: self.sign_in };
         let session = rfb::Session::connect(&address.host, address.port, CONNECT_TIMEOUT, self.options, glue).map_err(|e| format!("session: {e}"))?;
         Ok(Box::new(session))
     }
@@ -81,33 +96,239 @@ macro_rules! trace {
     };
 }
 
+/// The sign-in's questions, answered: by the runner's pipe, the keyring, the servers
+/// the user said to remember, and at last the user (the app's dialogs, or the
+/// terminal). RFB signs in once a connection, so a password the server turns down is
+/// asked for again on a new one ([`SignIn::again`]), and what was accepted on the first
+/// isn't asked about on the next.
+#[derive(Default)]
+struct SignIn {
+    host: String,
+    port: u16,
+    /// Nothing is kept on this machine (`/public`): no keyring, no remembered server.
+    public: bool,
+    /// Ask even when a password is saved (`/prompt`); saving is still offered.
+    always_prompt: bool,
+    /// `--cert-fingerprint` was given: `only` names the certificates and keys to
+    /// accept, and nobody is asked about another.
+    pinned: bool,
+    only: Vec<String>,
+    /// The name to offer where the server wants one (`--user`, the file's).
+    user: Option<String>,
+    /// The session won't be encrypted, which the password's question says.
+    plain: bool,
+    /// How often the server turned the sign-in down.
+    refused: u32,
+    /// The password came from the runner's pipe: it has no other to give.
+    given: bool,
+    /// The keyring's password was offered once; asked again, it was refused.
+    tried_saved: bool,
+    /// The note that there is no keyring was shown.
+    said_unavailable: bool,
+    /// What was typed and is to be remembered, once the server takes it.
+    to_save: Option<(Target, keyring::Saved)>,
+    /// The certificates and keys accepted so far, by their SHA-256 in hex.
+    accepted: Vec<String>,
+}
+
+impl SignIn {
+    /// Sign-ins the server may turn down before we stop asking (RDP's count).
+    const MAX_TRIES: u32 = 3;
+
+    /// The server as the questions name it: its port too, unless it is VNC's own.
+    fn place(&self) -> String {
+        let host = if self.host.contains(':') { format!("[{}]", self.host) } else { self.host.clone() };
+        if self.port == Protocol::Vnc.default_port() {
+            host
+        } else {
+            format!("{host}:{}", self.port)
+        }
+    }
+
+    /// The session won't be encrypted. True the first time it is said.
+    fn unencrypted(&mut self) -> bool {
+        !std::mem::replace(&mut self.plain, true)
+    }
+
+    /// The password, and the name where `name` says the server wants one: the runner's,
+    /// else the keyring's (once), else typed, with the offer to remember it.
+    fn credentials(&mut self, name: bool) -> Option<Credentials> {
+        if let Some(c) = prompt::from_runner() {
+            self.given = true;
+            return Some(c);
+        }
+        let target = if self.public { None } else { Target::at(Kind::Vnc, &self.host, self.port) };
+        if self.public && !std::mem::replace(&mut self.said_unavailable, true) {
+            eprintln!("keyring: not used (/public)");
+        }
+        let user = self.user.clone().filter(|_| name);
+        let mut can_save = false;
+        if let Some(t) = &target {
+            // Asked again: what was given was turned down.
+            self.to_save = None;
+            let first = !std::mem::replace(&mut self.tried_saved, true);
+            match keyring::lookup(t, user.as_deref()) {
+                Found::Yes(saved) if first && !self.always_prompt && self.refused == 0 => {
+                    let whose = if name && !saved.user.is_empty() { format!(" as {}", prompt::clean(&saved.user, false)) } else { String::new() };
+                    eprintln!("keyring: signing in to {}{whose} with the saved password", t.describe());
+                    let username = Some(saved.user.clone()).filter(|u| name && !u.is_empty());
+                    return Some(Credentials { username, domain: None, password: Some(saved.password.clone()) });
+                }
+                Found::Yes(_) | Found::No => can_save = true,
+                Found::Unavailable(why) if !self.said_unavailable => {
+                    self.said_unavailable = true;
+                    eprintln!("keyring: not available, so the password can't be saved ({})", prompt::clean(&why, false));
+                }
+                Found::Unavailable(_) => {}
+            }
+        }
+        let kind = if name { AuthKind::Server } else { AuthKind::Password };
+        let request = prompt::Request { kind, host: Some(self.place()), username: user, domain: None, retry: self.refused > 0, plain: self.plain };
+        let offer = target.as_ref().filter(|_| can_save).map(Target::describe);
+        let (typed, remember) = prompt::credentials(&request, offer.as_deref())?;
+        // A VNC server's names have no domains: what was typed goes as it was typed.
+        let username = prompt::account(typed.domain.as_deref(), typed.username.as_deref()).filter(|_| name);
+        if let (true, Some(t), Some(password)) = (remember, target, &typed.password) {
+            self.to_save = Some((t, keyring::Saved { user: username.clone().unwrap_or_default(), password: password.clone() }));
+        }
+        Some(Credentials { username, domain: None, password: typed.password.clone() })
+    }
+
+    /// The server turned the sign-in down: whether to ask again, on a new connection.
+    fn again(&mut self) -> bool {
+        self.refused += 1;
+        self.to_save = None;
+        !self.given && self.refused < Self::MAX_TRIES
+    }
+
+    /// Signed in: what was typed is good, and is remembered now if the user said so
+    /// (on a thread: the keyring may ask to be unlocked).
+    fn signed_in(&mut self) {
+        if let Some((t, s)) = self.to_save.take() {
+            std::thread::spawn(move || match keyring::save(&t, &s.user, &s.password) {
+                Ok(()) => eprintln!("keyring: saved the password for {}", t.describe()),
+                Err(e) => eprintln!("keyring: couldn't save the password for {}: {}", t.describe(), prompt::clean(&e, false)),
+            });
+        }
+    }
+
+    /// Whether to go on with a certificate or key the connection can't vouch for, by
+    /// its SHA-256: accepted before in this session, named by `--cert-fingerprint`, or
+    /// remembered for this server, else `ask`ed of the user (with the one remembered,
+    /// when this is another, and whether "always" may be offered).
+    fn judge(&mut self, what: What, sha256: &str, ask: impl FnOnce(Option<String>, bool) -> CertificateDecision) -> bool {
+        let noun = if what == What::Key { "key" } else { "certificate" };
+        let Some(hex) = pins::hex(sha256) else {
+            eprintln!("{noun} refused: its fingerprint can't be read ({})", prompt::clean(sha256, false));
+            return false;
+        };
+        if self.accepted.contains(&hex) {
+            return true;
+        }
+        if self.pinned {
+            let named = self.only.contains(&hex);
+            if !named {
+                eprintln!("{noun} refused: {}'s {noun} (sha256 {}) isn't one --cert-fingerprint names", prompt::clean(&self.place(), false), pins::colons(&hex));
+            }
+            return named;
+        }
+        let place = if self.public { None } else { pins::Place::new(Protocol::Vnc.name(), &self.host, self.port, what) };
+        let kept = place.as_ref().and_then(pins::lookup);
+        if kept.as_deref() == Some(hex.as_str()) {
+            trace!("the {noun} is the one remembered for this server");
+            self.accepted.push(hex);
+            return true;
+        }
+        let decision = ask(kept.map(|k| pins::colons(&k)), place.is_some());
+        if decision == CertificateDecision::Reject {
+            return false;
+        }
+        if let (CertificateDecision::AcceptPermanently, Some(place)) = (decision, place) {
+            match pins::save(place, &hex) {
+                Ok(()) => eprintln!("{noun}: remembered for {} (in {})", prompt::clean(&self.place(), false), pins::shown_path()),
+                Err(e) => eprintln!("{noun}: couldn't be remembered ({})", prompt::clean(&e, false)),
+            }
+        }
+        self.accepted.push(hex);
+        true
+    }
+
+    fn certificate(&mut self, c: &rfb::Certificate) -> bool {
+        let (host, port) = (self.host.clone(), self.port);
+        self.judge(What::Certificate, &c.fingerprint, |previous, keep| {
+            let info = CertificateInfo {
+                host,
+                port,
+                common_name: c.common_name.clone(),
+                subject: c.subject.clone(),
+                issuer: c.issuer.clone(),
+                fingerprint: c.fingerprint.clone(),
+                fingerprint_is_pem: false,
+                changed: previous.is_some(),
+                old_subject: None,
+                old_issuer: None,
+                old_fingerprint: previous,
+                mismatch: c.mismatch,
+                gateway: false,
+                redirect: false,
+            };
+            prompt::certificate(&info, keep)
+        })
+    }
+
+    fn server_key(&mut self, k: &rfb::ServerKey) -> bool {
+        let (host, port) = (self.host.clone(), self.port);
+        self.judge(What::Key, &k.sha256, |previous, keep| {
+            prompt::server_key(&prompt::KeyInfo { host, port, bits: k.bits, sha1: k.sha1.clone(), sha256: k.sha256.clone(), previous }, keep)
+        })
+    }
+}
+
 /// The crate's handler behind a VNC session.
 struct Glue {
     shared: Arc<Shared>,
     tx: Sender<Event>,
     /// The server's pointer shapes, by the crate's ids.
     shapes: crate::cursor::Shapes,
+    sign_in: SignIn,
 }
 
 impl rfb::Ask for Glue {
-    /// The runner's credentials so far; the prompt and the keyring are step 4's.
     fn credentials(&mut self, security: u8, name: bool) -> Option<Credentials> {
         trace!("the server asks for {} (security type {security})", if name { "a name and a password" } else { "a password" });
-        let given = prompt::from_runner();
+        let given = self.sign_in.credentials(name);
         if given.is_none() {
-            eprintln!("vnc: the server asks for a password, and none was given");
+            trace!("no password was given");
         }
         given
     }
 
-    fn certificate(&mut self, _: &rfb::Certificate) -> bool {
-        eprintln!("vnc: the server's certificate doesn't verify; not connecting");
-        false
+    fn certificate(&mut self, certificate: &rfb::Certificate) -> bool {
+        let clean = |s: &str| prompt::clean(s, false);
+        trace!("the server's certificate doesn't verify ({}): sha256 {}", clean(&certificate.problem), clean(&certificate.fingerprint));
+        self.sign_in.certificate(certificate)
     }
 
-    fn server_key(&mut self, _: &rfb::ServerKey) -> bool {
-        eprintln!("vnc: nothing vouches for the server's key; not connecting");
-        false
+    fn server_key(&mut self, key: &rfb::ServerKey) -> bool {
+        trace!("the server shows an RSA key of {} bits: sha256 {}", key.bits, prompt::clean(&key.sha256, false));
+        self.sign_in.server_key(key)
+    }
+
+    /// Said in the log, in the password's question and by the window; a session one
+    /// asked for isn't refused for it.
+    fn unencrypted(&mut self, security: u8) -> bool {
+        trace!("security type {security} leaves the session unencrypted");
+        if self.sign_in.unencrypted() {
+            eprintln!("vnc: this session is not encrypted: what is shown and typed can be read, and changed, on the way");
+            let _ = self.tx.send(Event::Unencrypted);
+        }
+        true
+    }
+
+    fn again(&mut self, why: &str) -> bool {
+        let again = self.sign_in.again();
+        eprintln!("vnc: the server didn't accept the sign-in ({}){}", prompt::clean(why, false), if again { "; asking again" } else { "" });
+        again
     }
 }
 
@@ -119,6 +340,7 @@ impl rfb::Handler for Glue {
     /// Tell the Wayland thread to create the window.
     fn connected(&mut self, width: u32, height: u32, name: &str) {
         trace!("signed in: a desktop of {width}x{height}, named \"{}\"", prompt::clean(name, false));
+        self.sign_in.signed_in();
         crate::launcher::status(promptproto::Status::Connected);
         let _ = self.tx.send(Event::Connected(width, height));
     }
@@ -181,24 +403,164 @@ fn can(caps: Capabilities) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::launcher::tests::{detach, fake_launcher, LOCK};
+    use promptproto::{CertDecision, CredAnswer, Secret, ToLauncher, ToSession};
+
+    fn made(args: &[&str], text: &str) -> Start {
+        let o = cli::parse(args.iter().map(|a| a.to_string())).unwrap();
+        prepare(&o, Some(&RdpFile::parse_str(text))).unwrap()
+    }
 
     #[test]
     fn the_file_says_how_a_vnc_connection_is_made() {
-        let made = |args: &[&str], text: &str| {
-            let o = cli::parse(args.iter().map(|a| a.to_string())).unwrap();
-            prepare(&o, Some(&RdpFile::parse_str(text))).unwrap().options
-        };
+        let options = |args: &[&str], text: &str| made(args, text).options;
         // Shared with the server's other viewers, and no connection without a sign-in.
-        let d = made(&["f.rdp"], "full address:s:vnc://a.example:5901\n");
+        let d = options(&["f.rdp"], "full address:s:vnc://a.example:5901\n");
         assert_eq!((d.host.as_str(), d.shared, d.allow_none), ("a.example", true, false));
         // The certificate is checked against the name the connection goes to.
-        assert_eq!(made(&["f.rdp", "/v:vnc://b.example"], "full address:s:vnc://a.example\n").host, "b.example");
-        assert!(!made(&["f.rdp"], "full address:s:vnc://h\nvnc shared:i:0\n").shared);
+        assert_eq!(options(&["f.rdp", "/v:vnc://b.example"], "full address:s:vnc://a.example\n").host, "b.example");
+        assert!(!options(&["f.rdp"], "full address:s:vnc://h\nvnc shared:i:0\n").shared);
         // "No sign-in will do" is for a file of one's own to say.
         let none = "full address:s:vnc://h\nvnc allow none:i:1\n";
-        assert!(!made(&["f.rdp"], none).allow_none);
-        assert!(made(&["f.rdp", "--trust-file"], none).allow_none);
-        assert!(made(&["/v:vnc://h"], none).allow_none, "no file: what --set typed");
+        assert!(!options(&["f.rdp"], none).allow_none);
+        assert!(options(&["f.rdp", "--trust-file"], none).allow_none);
+        assert!(options(&["/v:vnc://h"], none).allow_none, "no file: what --set typed");
+    }
+
+    #[test]
+    fn the_sign_in_is_set_up_from_the_file_and_the_switches() {
+        let s = made(&["f.rdp"], "full address:s:vnc://A.example:5901\nusername:s: ada \n").sign_in;
+        assert_eq!((s.host.as_str(), s.port, s.place().as_str()), ("A.example", 5901, "A.example:5901"));
+        assert_eq!(s.user.as_deref(), Some("ada"));
+        assert!(!s.public && !s.always_prompt && !s.pinned);
+        // VNC's own port isn't said, and an IPv6 address is in brackets when one is.
+        assert_eq!(made(&["f.rdp"], "full address:s:vnc://h\n").sign_in.place(), "h");
+        assert_eq!(made(&["f.rdp"], "full address:s:vnc://[fd00::5]:5902\n").sign_in.place(), "[fd00::5]:5902");
+        let fingerprint = format!("sha256:{}", ["ab"; 32].join(":"));
+        let s = made(&["f.rdp", "/public", "/prompt", "--user=bob", &format!("--cert-fingerprint={fingerprint}")], "full address:s:vnc://h\nusername:s:ada\n").sign_in;
+        assert!(s.public && s.always_prompt && s.pinned);
+        assert_eq!((s.user.as_deref(), s.only), (Some("bob"), vec!["ab".repeat(32)]));
+        assert!(made(&["f.rdp"], "full address:s:vnc://h\nprompt for credentials:i:1\n").sign_in.always_prompt);
+    }
+
+    /// A sign-in that keeps nothing on this machine: the tests' keyring and list of
+    /// servers are the developer's own.
+    fn public() -> SignIn {
+        SignIn { host: "h.example".into(), port: 5901, public: true, said_unavailable: true, ..SignIn::default() }
+    }
+
+    #[test]
+    fn a_password_is_asked_for_alone_and_again_after_a_refusal() {
+        let _g = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let launcher = fake_launcher(|m| match m {
+            ToLauncher::Credentials { id, retry, .. } => {
+                let password = Secret::new(if *retry { "second".into() } else { "first".into() });
+                Some(ToSession::Credentials { id: *id, answer: Some(CredAnswer { user: "CORP\\typed".into(), password, remember: true }) })
+            }
+            _ => None,
+        });
+        let mut s = public();
+        assert!(s.unencrypted() && !s.unencrypted(), "said once");
+        // A password alone: whatever name the dialog sends back isn't used.
+        let c = s.credentials(false).unwrap();
+        assert_eq!((c.username.as_deref(), c.domain.as_deref(), c.password.as_deref()), (None, None, Some("first")));
+        // Turned down: asked again, as a retry, up to three times in all.
+        assert!(s.again());
+        let c = s.credentials(false).unwrap();
+        assert_eq!(c.password.as_deref(), Some("second"));
+        assert!(s.again() && !s.again());
+        // Where the server wants a name: the one given is offered, and what is typed
+        // goes whole (a VNC server has no domains).
+        let mut named = SignIn { user: Some("ada".into()), ..public() };
+        let c = named.credentials(true).unwrap();
+        assert_eq!((c.username.as_deref(), c.domain.as_deref()), (Some("CORP\\typed"), None));
+        // Nothing is kept with /public, whatever the dialog answers.
+        assert!(s.to_save.is_none() && named.to_save.is_none());
+        detach();
+        let asked: Vec<_> = launcher.join().unwrap();
+        let line = |kind, user: &str, retry| ToLauncher::Credentials { id: 0, kind, host: "h.example:5901".into(), user: user.into(), retry, remember: false, plain: true };
+        let same = |got: &ToLauncher, want: ToLauncher| match (got, want) {
+            (ToLauncher::Credentials { kind, host, user, retry, remember, plain, .. }, ToLauncher::Credentials { kind: k, host: h, user: u, retry: r, remember: m, plain: p, .. }) => {
+                assert_eq!((*kind, host, user, *retry, *remember, *plain), (k, &h, &u, r, m, p))
+            }
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(asked.len(), 3);
+        same(&asked[0], line(AuthKind::Password, "", false));
+        same(&asked[1], line(AuthKind::Password, "", true));
+        // (The second sign-in never heard that it wouldn't be encrypted.)
+        match &asked[2] {
+            ToLauncher::Credentials { kind: AuthKind::Server, user, retry: false, plain: false, .. } => assert_eq!(user, "ada"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_runners_password_is_the_only_one_it_has() {
+        // (No runner in a test: the flag is what its pipe sets.)
+        let mut s = SignIn { given: true, ..public() };
+        assert!(!s.again(), "a refusal of the runner's password is the result");
+    }
+
+    #[test]
+    fn a_certificate_or_key_is_asked_about_once_and_never_when_fingerprints_are_named() {
+        let _g = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (a, b) = (["0a"; 32].join(":"), ["1b"; 32].join(":"));
+        let certificate = |fingerprint: &str| rfb::Certificate {
+            host: "h.example".into(),
+            der: Vec::new(),
+            common_name: "h.example".into(),
+            subject: "CN=h.example".into(),
+            issuer: "CN=h.example".into(),
+            fingerprint: fingerprint.into(),
+            problem: "self-signed certificate".into(),
+            mismatch: false,
+        };
+        let key = |sha256: &str| rfb::ServerKey { host: "h.example".into(), bits: 2048, sha1: "aa:bb".into(), sha256: sha256.into() };
+        // The launcher says yes to the first of each, and no after.
+        let seen = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let count = seen.clone();
+        let launcher = fake_launcher(move |m| {
+            let nth = count.fetch_add(1, Ordering::SeqCst);
+            // ("Always", which wasn't offered, would count as a no.)
+            let decision = if nth < 2 { CertDecision::Once } else { CertDecision::Reject };
+            match m {
+                ToLauncher::Certificate { id, .. } | ToLauncher::Key { id, .. } => Some(ToSession::Certificate { id: *id, decision }),
+                _ => None,
+            }
+        });
+        let mut s = public();
+        // Accepted, and not asked about again on the next connection of this session;
+        // another one is asked about, and refused.
+        assert!(s.certificate(&certificate(&a)) && s.certificate(&certificate(&a)));
+        assert!(s.server_key(&key(&b)) && s.server_key(&key(&b)));
+        assert!(!s.certificate(&certificate(&b.replace("1b", "2c"))));
+        assert!(!s.server_key(&key(&a.replace("0a", "3d"))));
+        // What isn't a fingerprint is refused with nobody asked.
+        assert!(!s.certificate(&certificate("-----BEGIN CERTIFICATE-----")));
+        // --cert-fingerprint: the ones named, and nobody is asked about another.
+        let mut pinned = SignIn { pinned: true, only: vec!["0a".repeat(32)], ..public() };
+        assert!(pinned.certificate(&certificate(&a)) && pinned.server_key(&key(&a.to_uppercase())));
+        assert!(!pinned.certificate(&certificate(&b)) && !pinned.server_key(&key(&b)));
+        // Named, but none readable: still nobody is asked.
+        assert!(!SignIn { pinned: true, ..public() }.certificate(&certificate(&a)));
+        detach();
+        let asked = launcher.join().unwrap();
+        assert_eq!(asked.len(), 4, "{asked:?}");
+        // With /public nothing is remembered, so "always" isn't offered; the first
+        // connection has no certificate before it to differ from.
+        match &asked[0] {
+            ToLauncher::Certificate { host, port, fingerprint, changed, mismatch, allow_always, gateway, .. } => {
+                assert_eq!((host.as_str(), *port, fingerprint, *changed, *mismatch, *allow_always, *gateway), ("h.example", 5901, &a, false, false, false, false))
+            }
+            other => panic!("{other:?}"),
+        }
+        match &asked[1] {
+            ToLauncher::Key { host, port, bits, sha1, sha256, previous, changed, allow_always, .. } => {
+                assert_eq!((host.as_str(), *port, *bits, sha1.as_str(), sha256, previous.as_str(), *changed, *allow_always), ("h.example", 5901, 2048, "aa:bb", &b, "", false, false))
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

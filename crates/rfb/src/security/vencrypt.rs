@@ -83,9 +83,14 @@ pub(crate) fn run<S: Read + Write>(wire: &mut Wire<Stream<S>>, opts: &Options, a
     let Some(chosen) = choose(&offered, opts.allow_none) else {
         return none_usable(&offered, opts.allow_none);
     };
+    let tls = matches!(chosen, X509_NONE | X509_VNC | X509_PLAIN);
+    // Before the type is taken: nothing of ours follows a "no".
+    if !tls && !ask.unencrypted(VENCRYPT) {
+        return Err(Error::Cancelled);
+    }
     wire.send(&chosen.to_be_bytes())?;
 
-    if matches!(chosen, X509_NONE | X509_VNC | X509_PLAIN) {
+    if tls {
         // One byte says the server is ready for TLS; then TLS, and all else inside it.
         match wire.u8("its word on starting TLS")? {
             1 => {}

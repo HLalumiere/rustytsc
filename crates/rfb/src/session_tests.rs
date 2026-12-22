@@ -16,6 +16,8 @@ enum Seen {
     /// The server was reached, at this port.
     Reached(u16),
     Asked(u8, bool),
+    /// The sign-in was turned down, in these words, and is tried again.
+    Again(String),
     Connected(u32, u32, String),
     Caps(Capabilities),
     /// A frame, with its id: drawn on the canvas.
@@ -36,9 +38,19 @@ struct Recorder {
     tx: mpsc::Sender<Seen>,
     canvas: Arc<Mutex<Canvas>>,
     password: Option<&'static str>,
+    /// The passwords for the tries after the first: one try each.
+    later: Vec<&'static str>,
 }
 
 impl Ask for Recorder {
+    fn again(&mut self, why: &str) -> bool {
+        if self.later.is_empty() {
+            return false;
+        }
+        self.password = Some(self.later.remove(0));
+        self.tx.send(Seen::Again(why.into())).unwrap();
+        true
+    }
     fn credentials(&mut self, security: u8, name: bool) -> Option<Credentials> {
         self.tx.send(Seen::Asked(security, name)).unwrap();
         self.password.map(|p| Credentials { username: None, domain: None, password: Some(p.into()) })
@@ -120,7 +132,7 @@ fn start_with(server: Server, opts: Options, password: Option<&'static str>) -> 
     let (stream, served) = server.spawn();
     let (tx, seen) = mpsc::channel();
     let canvas = Arc::new(Mutex::new(Canvas::default()));
-    let handle = Session::start(stream, opts, Recorder { tx, canvas: canvas.clone(), password }).unwrap();
+    let handle = Session::start(stream, opts, Recorder { tx, canvas: canvas.clone(), password, later: vec![] }).unwrap();
     Running { handle, seen, canvas, served }
 }
 
@@ -613,7 +625,7 @@ fn disconnect_ends_a_sign_in_that_waits_and_a_session_in_the_middle_of_an_update
     // A server that never says a word.
     let (ours, theirs) = Server::pair();
     let (tx, seen) = mpsc::channel();
-    let handle = Session::start(ours, options(), Recorder { tx, canvas: Arc::default(), password: None }).unwrap();
+    let handle = Session::start(ours, options(), Recorder { tx, canvas: Arc::default(), password: None, later: vec![] }).unwrap();
     std::thread::sleep(Duration::from_millis(50));
     let began = std::time::Instant::now();
     handle.disconnect();
@@ -642,7 +654,7 @@ fn disconnect_ends_a_sign_in_that_waits_and_a_session_in_the_middle_of_an_update
         let _ = theirs.read_to_end(&mut sink);
     });
     let (tx, seen) = mpsc::channel();
-    let handle = Session::start(ours, options(), Recorder { tx, canvas: Arc::default(), password: None }).unwrap();
+    let handle = Session::start(ours, options(), Recorder { tx, canvas: Arc::default(), password: None, later: vec![] }).unwrap();
     let next = || seen.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(next(), Seen::Connected(64, 48, "x".into()));
     assert_eq!((next(), next(), next()), (Seen::Caps(Capabilities::NONE), Seen::Frame(None), Seen::ClipReady));
@@ -681,7 +693,7 @@ fn listening(server: Server) -> (u16, JoinHandle<Report>) {
 fn connecting(make: impl FnOnce(Options, Recorder) -> std::io::Result<SessionHandle>) -> (SessionHandle, mpsc::Receiver<Seen>, Arc<Mutex<Canvas>>) {
     let (tx, seen) = mpsc::channel();
     let canvas = Arc::new(Mutex::new(Canvas::default()));
-    let handle = make(options(), Recorder { tx, canvas: canvas.clone(), password: None }).unwrap();
+    let handle = make(options(), Recorder { tx, canvas: canvas.clone(), password: None, later: vec![] }).unwrap();
     (handle, seen, canvas)
 }
 
@@ -776,4 +788,73 @@ fn what_was_asked_while_connecting_is_done_once_connected() {
     assert_eq!(s.next(), Seen::Frame(Some(1)));
     let (report, _) = s.end();
     assert_eq!(sent(&report), [Message::Pointer { buttons: 0, x: 10, y: 20 }]);
+}
+
+#[test]
+fn a_sign_in_turned_down_is_tried_again_on_a_new_connection() {
+    // One port, three connections: each is a server that wants "sesame12".
+    let locked = || Server { security: vec![2], password: Some(b"sesame12".to_vec()), ..Server::default() };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let served = std::thread::spawn(move || (0..3).map(|_| locked().run(listener.accept().unwrap().0)).collect::<Vec<Report>>());
+    let (tx, seen) = mpsc::channel();
+    let recorder = Recorder { tx, canvas: Arc::default(), password: Some("wrong"), later: vec!["wrong too", "sesame12"] };
+    let handle = Session::connect("127.0.0.1", port, Duration::from_secs(5), options(), recorder).unwrap();
+    let next = || seen.recv_timeout(Duration::from_secs(5)).expect("the session said nothing for five seconds");
+    let refused = || Seen::Again("Authentication failed".into());
+    // Each try is a connection of its own, with the sign-in's questions asked again.
+    assert_eq!([next(), next(), next()], [Seen::Reached(port), Seen::Asked(2, false), refused()]);
+    assert_eq!([next(), next(), next()], [Seen::Reached(port), Seen::Asked(2, false), refused()]);
+    assert_eq!([next(), next()], [Seen::Reached(port), Seen::Asked(2, false)]);
+    assert_eq!(next(), Seen::Connected(64, 48, "test desktop".into()));
+    handle.disconnect();
+    Box::new(handle).join();
+    let reports = served.join().unwrap();
+    assert_eq!(reports.iter().map(|r| r.signed_in).collect::<Vec<_>>(), [Some(false), Some(false), Some(true)]);
+
+    // With nobody to say "again", the server's "no" ends the session, as it does on a
+    // stream that was given to it.
+    let (port, served) = listening(locked());
+    let (tx, seen) = mpsc::channel();
+    let recorder = Recorder { tx, canvas: Arc::default(), password: Some("wrong"), later: vec![] };
+    let handle = Session::connect("127.0.0.1", port, Duration::from_secs(5), options(), recorder).unwrap();
+    assert_eq!([seen.recv().unwrap(), seen.recv().unwrap()], [Seen::Reached(port), Seen::Asked(2, false)]);
+    assert_eq!(seen.recv().unwrap(), Seen::Ended(EndReason::Error("the server didn't accept the sign-in: Authentication failed".into())));
+    Box::new(handle).join();
+    assert_eq!(served.join().unwrap().signed_in, Some(false));
+
+    // A session given up at the question of a later try ends as the user's own.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let served = std::thread::spawn(move || (0..2).map(|_| locked().run(listener.accept().unwrap().0)).collect::<Vec<Report>>());
+    let (tx, seen) = mpsc::channel();
+    struct GivesUp(Recorder);
+    impl Ask for GivesUp {
+        fn credentials(&mut self, security: u8, name: bool) -> Option<Credentials> {
+            let given = self.0.credentials(security, name);
+            // The second time, nothing is typed.
+            self.0.password = None;
+            given
+        }
+        fn certificate(&mut self, _: &Certificate) -> bool {
+            false
+        }
+        fn server_key(&mut self, _: &ServerKey) -> bool {
+            false
+        }
+        fn again(&mut self, _: &str) -> bool {
+            true
+        }
+    }
+    impl Handler for GivesUp {
+        fn disconnected(&mut self, reason: EndReason) {
+            self.0.disconnected(reason);
+        }
+    }
+    let recorder = GivesUp(Recorder { tx, canvas: Arc::default(), password: Some("wrong"), later: vec![] });
+    let handle = Session::connect("127.0.0.1", port, Duration::from_secs(5), options(), recorder).unwrap();
+    assert_eq!([seen.recv().unwrap(), seen.recv().unwrap()], [Seen::Asked(2, false), Seen::Asked(2, false)]);
+    assert_eq!(seen.recv().unwrap(), Seen::Ended(EndReason::Local));
+    Box::new(handle).join();
+    assert_eq!(served.join().unwrap().iter().map(|r| r.signed_in).collect::<Vec<_>>(), [Some(false), None]);
 }

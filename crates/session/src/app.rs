@@ -309,6 +309,8 @@ pub struct App {
     picture: PictureDelay,
     /// The live test runner's panel (inert unless the runner started us).
     test: testpanel::TestPanel,
+    /// The session isn't encrypted: the title and the bar say so.
+    unencrypted: bool,
     /// Auto-reconnect is trying again: (attempt, of at most), shown by [`notice`].
     reconnecting: Option<(u32, u32)>,
     notice: Option<notice::Notice>,
@@ -374,6 +376,9 @@ fn gpu(conn: &Connection) -> Option<Gpu> {
         }
     }
 }
+
+/// How a window's title and the bar mark a session that isn't encrypted.
+pub(crate) const NOT_ENCRYPTED: &str = "Not encrypted";
 
 impl App {
     /// Bind the globals this client needs. Fails if the compositor lacks wl_compositor,
@@ -462,6 +467,7 @@ impl App {
             output_hidden: false,
             shown_timer: None,
             test: testpanel::TestPanel::default(),
+            unencrypted: false,
             reconnecting: None,
             notice: None,
             hold_frames: false,
@@ -590,6 +596,13 @@ impl App {
                 self.draw_bar();
             }
             Event::Capabilities(caps) => self.set_capabilities(caps),
+            Event::Unencrypted => {
+                // Before the window is made: its title has the mark from the start, and
+                // first, where a title cut short still shows it.
+                if !std::mem::replace(&mut self.unencrypted, true) {
+                    self.title = crate::prompt::title(&format!("{NOT_ENCRYPTED} - {}", self.title));
+                }
+            }
             Event::Gfx(frame) => self.gfx_frame(&frame, qh),
             Event::Paint => self.present(qh),
             Event::Clip(c) => self.clip_event(c),

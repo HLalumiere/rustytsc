@@ -993,7 +993,61 @@ into main when V3 is complete, on the user's go, as V1 and V2 were):
     server pasted here, and text copied here pasted on the server (asked for when
     pasted, not before); the window closed (exit 0); the server gone (the session
     ends by itself); a port nobody listens on (exit 1, with its sentence). RDP's 18
-    smoke scripts pass on steps 1 and 2 (`scripts/smoke.sh --jobs 4`, 18 of 18).
+    smoke scripts pass on steps 1 to 3 (`scripts/smoke.sh --jobs 4`, 18 of 18).
+- **Step 4 is built:** signing in.
+  - **A password alone:** a new kind of question (`AuthKind::Password`): the app's
+    dialog ("Enter the password", one field) and the terminal ask for no user name.
+    Where a server wants a name too (VeNCrypt's Plain, RA2 with a name, macOS), the
+    usual question is asked, with `--user` or the file's `username` offered, and what
+    is typed goes whole: a VNC server has no domains.
+  - **A password the server turns down is asked for again**, up to three sign-ins in
+    all. RFB has no second try on a connection, so the crate makes a new one
+    (`Ask::again`, for a session that made its own connection), and every question
+    of the sign-in comes again on it; a certificate or key accepted on the first
+    isn't asked about twice. A password from the runner's pipe is the only one it
+    has: its refusal ends the session, with the server's words.
+  - **The keyring** keeps a VNC password per host and port (kind `vnc`, host
+    `name:5901`): each port of a machine is a desktop with a password of its own, and
+    none of them is RDP's entry for the host. Saved once the server took it, used
+    once, then asked for; `/prompt` asks anyway and `/public` keeps off it.
+  - **A certificate that doesn't verify, a key nothing vouches for:** shown and asked
+    about, as RDP's certificates are (the key in a dialog and a question of its own,
+    with its size and both fingerprints, to compare with what the server shows).
+    "Always" remembers it in `rustytsc/servers` in the settings folder (protocol,
+    host and port, certificate or key, SHA-256; mode 0600; not with `/public`): the
+    same one isn't asked about again, another one at that place is asked about with
+    a warning and the fingerprint that was remembered. `--cert-fingerprint` names the
+    only ones to take, certificates and keys alike, and then nobody is asked.
+  - **A session that isn't encrypted says so.** The crate tells its caller as soon as
+    the security type is settled, before any password is asked for
+    (`Ask::unencrypted`: None, VNC authentication, RA2ne, Diffie-Hellman
+    authentication, and VeNCrypt's types without TLS). The session says it in the
+    log, in the password's question (the dialog with the yellow sign) and in the
+    window: its title starts with "Not encrypted", and the bar adds it to the name.
+  - **The prompt protocol is version 2** (`promptproto`): the password kind, the
+    "not encrypted" flag on the credentials' question, and the key's question,
+    answered as a certificate's is. The app and the session are built together; one
+    of the old version is refused at its first line, as before.
+  - **Checked by:** 13 more tests (807 in all): the crate's two (what is said to
+    leave a session unencrypted, before any password, and a refusal of it; a sign-in
+    turned down tried again on new connections, not tried again where nobody says
+    so, and given up at the second question), the protocol's lines, the dialogs'
+    words, the keyring's names, the list of servers, and the sign-in's answers
+    through a stand-in for the app. `scripts/vnc-smoke.sh` has 58 checks now, all
+    against Xvnc: a wrong password from the pipe (exit 1, not tried again); on a
+    terminal, a wrong one and then the right one (two connections, the second
+    question saying why, no user name asked for, the password saved for
+    `127.0.0.1:5978` and no password in the log); the next session signed in from
+    the keyring with nobody to ask; `/public` keeping off it; a self-signed
+    certificate refused with nobody to ask, refused beside `--cert-fingerprint` of
+    another, taken with the right one and nothing kept, shown on a terminal and
+    remembered, not asked about after, asked about with the warning once the server
+    has another; an RA2 key refused, shown with both fingerprints, accepted once and
+    not remembered. Nothing says "not encrypted" inside TLS or RSA-AES.
+  - **Left for later steps:** the manager's own accounts given to a VNC connection
+    and the Protocol row are V4's; `--forget` and `--check` for VNC are step 7's.
+    VeNCrypt's TLS types without a certificate (TLSVnc and the like) stay out until
+    the user says whether to take them.
 
 ### V4. Connections: catalog, directory, app (weight 3)
 

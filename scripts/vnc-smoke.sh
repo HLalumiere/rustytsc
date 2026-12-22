@@ -14,13 +14,23 @@
 #   - the pointer and its buttons arrive where the window was clicked;
 #   - text copied on either side can be pasted on the other;
 #   - closing the window ends the session with exit 0; a server that goes away ends it
-#     with a sentence; a port nobody listens on fails with one, and exit 1.
+#     with a sentence; a port nobody listens on fails with one, and exit 1;
+#   - a session that isn't encrypted says so: in the log, in the password's question and
+#     in the window's title;
+#   - the sign-in: a wrong password from the runner's pipe is the server's "no" (exit 1);
+#     typed on a terminal (tests/smoke/pty-run.py), a wrong one is asked for again on a
+#     new connection, and the right one is remembered in the keyring where the user says
+#     so, for the next session to sign in with nobody asked;
+#   - a certificate that doesn't verify (VeNCrypt's X509Vnc) and a key nothing vouches
+#     for (RA2): refused with nobody to ask; shown and asked about on a terminal;
+#     remembered where the user says so, and then not asked about; refused when it isn't
+#     one --cert-fingerprint names; asked about with a warning when it changed.
 #
 # Usage: scripts/vnc-smoke.sh [--keep]
 #   It runs itself inside tests/smoke/headless-env.sh. Build first:
 #   scripts/cargo.sh build -p rustytsc-session. Logs and pictures in /tmp/rt-vnc
 #   (SMOKE_DIR). Needs tigervnc-standalone-server (Xtigervnc, vncpasswd), xsetroot,
-#   xmessage, xev, grim, and wl-clipboard and Python with GTK 4 for the clipboard checks
+#   xmessage, xev, grim, openssl, and wl-clipboard and Python with GTK 4 for the clipboard checks
 #   (skipped without them). Without Xtigervnc the whole script is skipped.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -52,7 +62,7 @@ check() {
 
 command -v Xtigervnc > /dev/null || { skip "no Xtigervnc on this machine (tigervnc-standalone-server): nothing checked"; exit 0; }
 [ -x "$BIN/rustytsc-session" ] || { echo "$BIN/rustytsc-session is missing: scripts/cargo.sh build -p rustytsc-session"; exit 2; }
-for tool in grim swaymsg python3 vncpasswd xsetroot xmessage xev stdbuf; do
+for tool in grim swaymsg python3 vncpasswd xsetroot xmessage xev stdbuf openssl; do
     command -v "$tool" > /dev/null || { echo "$tool is missing"; exit 2; }
 done
 
@@ -84,7 +94,7 @@ rm -rf "$W"
 mkdir -m 700 "$W" || { echo "can't make $W afresh (someone else's?): remove it or set SMOKE_DIR"; exit 2; }
 smoke_build_helpers || exit 2
 smoke_start_sway < /dev/null || { stop; exit 2; }
-smoke_watchdog 300
+smoke_watchdog 600
 # A keyboard and a pointer that stay: the focused session has the keyboard, so it hears
 # of the selection (wl_data_device's selection goes to the focused client only); a click
 # gives it the input serial its own selection needs.
@@ -142,20 +152,54 @@ smoke_wait() {
 }
 
 # start_session NAME FILE ARGS...: a session on the server, signed in, its window there.
-# Sets SPID and LOG. No terminal, so a question nobody expected fails it at once.
+# Sets SPID and LOG. No terminal, so a question nobody expected fails it at once. The
+# runner's pipe gives the password, unless NO_PIPE is set.
 start_session() {
     local name=$1 file=$2
     shift 2
     LOG=$W/$name.log
-    setsid timeout 120 "$BIN/rustytsc-session" "$file" --trust-file --credentials-fd=9 --debug=vnc "$@" \
-        9< <(printf 'vnc\n%s\n' "$PASSWORD") < /dev/null > "$LOG" 2>&1 &
+    if [ -n "${NO_PIPE:-}" ]; then
+        setsid timeout 120 "$BIN/rustytsc-session" "$file" --trust-file --debug=vnc "$@" < /dev/null > "$LOG" 2>&1 &
+    else
+        setsid timeout 120 "$BIN/rustytsc-session" "$file" --trust-file --credentials-fd=9 --debug=vnc "$@" \
+            9< <(printf 'vnc\n%s\n' "$PASSWORD") < /dev/null > "$LOG" 2>&1 &
+    fi
     SPID=$!
+    signed_in "$name"
+}
+# signed_in NAME: the session writing $LOG signs in and has its window.
+signed_in() {
     if ! smoke_wait "$LOG" "signed in to the remote computer|^Connection failed|panicked" 30 || ! grep -aq "signed in to the remote computer" "$LOG"; then
-        fail "$name: no sign-in"
+        fail "$1: no sign-in"
         tail -5 "$LOG"
         return 1
     fi
-    wait_win . 10 || { fail "$name: no window"; return 1; }
+    wait_win . 10 || { fail "$1: no window"; return 1; }
+}
+# on_terminal NAME SECS [--answer PROMPT REPLY]... -- ARGS...: a session on a terminal of
+# its own, its questions answered in order (pty-run.py). In the background: sets SPID
+# and LOG. The runner's pipe is passed on when descriptor 9 is open.
+on_terminal() {
+    local name=$1 secs=$2 answers=()
+    shift 2
+    while [ "$1" != -- ]; do answers+=("$1"); shift; done
+    shift
+    LOG=$W/$name.log
+    python3 "$ROOT/tests/smoke/pty-run.py" "$LOG" "$secs" "${answers[@]}" -- "$BIN/rustytsc-session" "$W/win.rustytsc" --trust-file --debug=vnc "$@" &
+    SPID=$!
+}
+# refused NAME WHAT ARGS...: a session with nobody to ask (no terminal) doesn't connect:
+# exit 1, and WHAT (grep -E) in its log.
+refused() {
+    local name=$1 what=$2 rc
+    shift 2
+    LOG=$W/$name.log
+    setsid timeout 60 "$BIN/rustytsc-session" "$W/win.rustytsc" --trust-file --credentials-fd=9 --debug=vnc "$@" \
+        9< <(printf 'vnc\n%s\n' "$PASSWORD") < /dev/null > "$LOG" 2>&1
+    rc=$?
+    if [ "$rc" = 1 ] && grep -aqE -- "$what" "$LOG"; then pass "$name: not connected (exit 1), and why"; else fail "$name: exit $rc, or no reason given"; tail -4 "$LOG"; fi
+    grep -aq "signed in to the remote computer" "$LOG" && fail "$name: it signed in"
+    return 0
 }
 end_session() {
     swaymsg "[app_id=\"$APP_ID\"] kill" > /dev/null 2>&1
@@ -192,6 +236,8 @@ if start_session win "$W/win.rustytsc"; then
     pass "a connection named by vnc:// signs in with the password"
     has "vnc: reached 127.0.0.1:$VNC_PORT" && pass "the trace names the address reached" || fail "no 'reached' line in the trace"
     has "a desktop of ${DW}x${DH}, named \"smoke desktop\"" && pass "the server's desktop is ${DW}x${DH}, by its name" || fail "the desktop's size or name isn't in the trace"
+    has "vnc: this session is not encrypted" && pass "the log says the session isn't encrypted" || fail "no word in the log on the session not being encrypted"
+    wins | grep -q "^Not encrypted - 127.0.0.1 - Remote Desktop Connection|" && pass "and so does the window's title" || fail "the title doesn't say it: $(wins)"
     sleep 1.5
     window_box
     echo "window: $(wins)"
@@ -260,6 +306,37 @@ else
     skip "the clipboard: wl-clipboard or Python's GTK 4 is missing"
 fi
 
+# --- The password: wrong, typed, remembered ----------------------------------------------
+PLACE=127.0.0.1:$VNC_PORT
+LOG=$W/wrong.log
+setsid timeout 60 "$BIN/rustytsc-session" "$W/win.rustytsc" --trust-file --credentials-fd=9 --debug=vnc 9< <(printf 'vnc\nwrong123\n') < /dev/null > "$LOG" 2>&1
+rc=$?
+[ "$rc" = 1 ] && has "Connection failed: the server didn't accept the sign-in" && pass "a wrong password from the runner's pipe: the server's no, exit 1" || { fail "a wrong password from the pipe: exit $rc"; tail -3 "$LOG"; }
+has "asking again" && fail "and it asked again, with nobody to ask" || pass "and it isn't tried again"
+# On a terminal: a wrong one first (and no, don't remember that), then the right one.
+on_terminal typed 90 --answer "Password:" "wrong123" --answer "Remember this password" "n" --answer "Password:" "$PASSWORD" --answer "Remember this password" "y" --
+if signed_in typed; then
+    pass "a wrong password typed, then the right one: signed in"
+    has "tty: Signing in to the remote computer $PLACE" && pass "the question names the server and its port" || fail "the question doesn't name $PLACE"
+    has "tty: This connection is not encrypted" && pass "and says the connection isn't encrypted" || fail "the question doesn't say the connection isn't encrypted"
+    has "asking again" && has "tty: The password was not accepted. Try again." && pass "the second question says the first password wasn't accepted" || fail "no word of the refusal at the second question"
+    [ "$(grep -ac "vnc: reached" "$LOG")" = 2 ] && pass "each try was a connection of its own" || fail "$(grep -ac "vnc: reached" "$LOG") connections, not 2"
+    grep -a "Username" "$LOG" | grep -q . && fail "a user name was asked for" || pass "no user name was asked for"
+    smoke_wait "$LOG" "keyring: saved the password for the VNC server $PLACE" 10 && pass "the password is saved for the server and its port" || { fail "the password wasn't saved"; grep -a "keyring" "$LOG"; }
+    end_session 0
+    grep -aqF -e "wrong123" -e "$PASSWORD" "$LOG" && grep -av "typed \"" "$LOG" | grep -aqF -e "wrong123" -e "$PASSWORD" && fail "a password is in the log beyond what was typed" || pass "no password in the log beyond the typing"
+fi
+# The next session: nobody to ask, and nobody asked.
+if NO_PIPE=1 start_session saved "$W/win.rustytsc"; then
+    has "keyring: signing in to the VNC server $PLACE with the saved password" && pass "the next session signs in with the saved password" || fail "signed in, but not by the keyring's word"
+    end_session 0
+fi
+# /public keeps off the keyring: with nobody to ask, the sign-in is given up.
+LOG=$W/public.log
+setsid timeout 60 "$BIN/rustytsc-session" "$W/win.rustytsc" --trust-file --debug=vnc /public < /dev/null > "$LOG" 2>&1
+rc=$?
+has "keyring: not used (/public)" && ! has "signed in to the remote computer" && pass "with /public the saved password isn't used (exit $rc)" || { fail "/public: the keyring was used, or nothing said"; tail -3 "$LOG"; }
+
 # --- A server that goes away ---------------------------------------------------------------
 if start_session gone "$W/win.rustytsc"; then
     stop_server
@@ -273,6 +350,72 @@ timeout 60 "$BIN/rustytsc-session" "$W/win.rustytsc" --trust-file < /dev/null > 
 rc=$?
 [ "$rc" = 1 ] && pass "a port nobody listens on: exit 1" || fail "a port nobody listens on: exit $rc, not 1"
 has "Connection failed: no connection to 127.0.0.1, port $VNC_PORT: nothing listens there" && pass "and says so in a sentence" || { fail "no sentence for it"; tail -3 "$LOG"; }
+
+# --- A certificate that doesn't verify (VeNCrypt, X509Vnc) ---------------------------------
+make_certificate() {
+    openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=smoke.test" -addext "subjectAltName=DNS:smoke.test" \
+        -keyout "$W/key.pem" -out "$W/cert.pem" 2> /dev/null
+    FINGERPRINT=$(openssl x509 -in "$W/cert.pem" -noout -fingerprint -sha256 | sed 's/^.*=//' | tr 'A-F' 'a-f')
+}
+SERVERS=$XDG_CONFIG_HOME/rustytsc/servers
+make_certificate
+start_server -SecurityTypes X509Vnc -PasswordFile "$W/passwd" -X509Cert "$W/cert.pem" -X509Key "$W/key.pem" || { stop; exit 2; }
+refused cert-nobody "Connection failed: the server's certificate wasn't accepted"
+OTHER=$(printf 'ab:%.0s' $(seq 32)); OTHER=${OTHER%:}
+refused cert-other "certificate refused: $PLACE's certificate \(sha256 $FINGERPRINT\) isn't one --cert-fingerprint names" "--cert-fingerprint=sha256:$OTHER"
+# Named by --cert-fingerprint: nobody is asked, and nothing is kept.
+if start_session cert-named "$W/win.rustytsc" "--cert-fingerprint=sha256:$FINGERPRINT"; then
+    pass "a certificate --cert-fingerprint names is taken, with nobody asked"
+    wins | grep -q "^127.0.0.1 - Remote Desktop Connection|" && ! has "not encrypted" && pass "inside TLS nothing says 'not encrypted'" || fail "the title or the log says 'not encrypted' inside TLS: $(wins)"
+    [ -e "$SERVERS" ] && fail "and it was written to $SERVERS" || pass "and nothing is remembered for it"
+    end_session 0
+fi
+# Asked on a terminal: shown, accepted for always.
+exec 9< <(printf 'vnc\n%s\n' "$PASSWORD")
+on_terminal cert-asked 90 --answer "Connect anyway?" "a" -- --credentials-fd=9
+exec 9<&-
+if signed_in cert-asked; then
+    has "tty: The identity of the remote computer 127.0.0.1:$VNC_PORT cannot be verified." && has "tty:   sha256:  $FINGERPRINT" && pass "the certificate is shown, with its fingerprint" || { fail "the question doesn't show the certificate"; grep -a "^tty:" "$LOG" | head -8; }
+    has "tty:   subject: " && grep -a "tty:   subject: " "$LOG" | grep -q "smoke.test" && pass "and its subject" || fail "no subject shown"
+    grep -aq "CHANGED" "$LOG" && fail "it is said to have changed" || pass "nothing says it changed"
+    grep -qx "vnc	$PLACE	certificate	$(echo "$FINGERPRINT" | tr -d ':')" "$SERVERS" 2> /dev/null && pass "accepted for always: it is in the list of remembered servers" || { fail "not remembered in $SERVERS"; cat "$SERVERS" 2>&1 | head -3; }
+    [ "$(stat -c %a "$SERVERS" 2> /dev/null)" = 600 ] && pass "the list is the user's alone (0600)" || fail "the list's mode is $(stat -c %a "$SERVERS" 2>&1)"
+    end_session 0
+fi
+if start_session cert-kept "$W/win.rustytsc"; then
+    has "the certificate is the one remembered for this server" && pass "the next session isn't asked about it" || fail "signed in, but not by the remembered certificate"
+    end_session 0
+fi
+refused cert-public "Connection failed: the server's certificate wasn't accepted" /public
+# Another certificate at the same place: a warning, and what was remembered.
+OLD=$FINGERPRINT
+stop_server
+make_certificate
+start_server -SecurityTypes X509Vnc -PasswordFile "$W/passwd" -X509Cert "$W/cert.pem" -X509Key "$W/key.pem" || { stop; exit 2; }
+refused cert-changed-nobody "Connection failed: the server's certificate wasn't accepted"
+LOG=$W/cert-changed.log
+python3 "$ROOT/tests/smoke/pty-run.py" "$LOG" 60 --answer "Connect anyway?" "n" -- "$BIN/rustytsc-session" "$W/win.rustytsc" --trust-file --debug=vnc
+rc=$?
+has "tty: WARNING: its certificate CHANGED since the last connection." && has "tty:   previous sha256: $OLD" && has "tty:   sha256:  $FINGERPRINT" && pass "a changed certificate is asked about with a warning and both fingerprints" || { fail "no warning for the changed certificate"; grep -a "^tty:" "$LOG" | head -8; }
+[ "$rc" = 1 ] && has "the server's certificate wasn't accepted" && pass "answered no: not connected (exit 1)" || fail "answered no: exit $rc"
+grep -qx "vnc	$PLACE	certificate	$(echo "$OLD" | tr -d ':')" "$SERVERS" && pass "and the one remembered stays" || fail "the list changed on a no"
+stop_server
+
+# --- A key nothing vouches for (RA2) --------------------------------------------------------
+openssl genrsa -out "$W/rsa.pem" 2048 2> /dev/null
+start_server -SecurityTypes RA2 -PasswordFile "$W/passwd" -RSAKey "$W/rsa.pem" || { stop; exit 2; }
+refused key-nobody "Connection failed: the server's key wasn't accepted"
+exec 9< <(printf 'vnc\n%s\n' "$PASSWORD")
+on_terminal key-asked 90 --answer "Connect anyway?" "y" -- --credentials-fd=9
+exec 9<&-
+if signed_in key-asked; then
+    has "tty: The identity of the remote computer 127.0.0.1:$VNC_PORT cannot be verified: nothing vouches for its key." && has "tty:   RSA key, 2048 bits" && grep -aqE "^tty:   sha1:    ([0-9a-f]{2}:){19}[0-9a-f]{2}$" "$LOG" && grep -aqE "^tty:   sha256:  ([0-9a-f]{2}:){31}[0-9a-f]{2}$" "$LOG" \
+        && pass "the key is shown, with both fingerprints" || { fail "the question doesn't show the key"; grep -a "^tty:" "$LOG" | head -8; }
+    wins | grep -q "^127.0.0.1 - Remote Desktop Connection|" && pass "RSA-AES: nothing says 'not encrypted'" || fail "the title: $(wins)"
+    grep -q "	key	" "$SERVERS" && fail "accepted once, and remembered all the same" || pass "accepted once: not remembered"
+    end_session 0
+fi
+refused key-again "Connection failed: the server's key wasn't accepted"
 
 [ "$FAILED" = 0 ] && echo "vnc-smoke: all passed" || echo "vnc-smoke: FAILED"
 if [ "${1:-}" = --keep ] && [ "$FAILED" = 0 ]; then

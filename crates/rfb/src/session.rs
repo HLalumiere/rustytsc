@@ -26,9 +26,9 @@ use remote::{Capabilities, ClipFormat, ClipboardEvent, EndReason, GfxFrame, Inpu
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 /// Windows' bitmap with a version 5 header: what the Extended Clipboard's bitmap is.
@@ -101,9 +101,10 @@ enum Command {
 }
 
 struct Shared {
-    /// The socket again, for waiting on it and for ending it from another thread. Set
-    /// once, before anything is read: at the start, or when the connection is made.
-    socket: OnceLock<OwnedFd>,
+    /// The socket again, for waiting on it and for ending it from another thread.
+    /// There before anything is read: from the start, or from when the connection is
+    /// made (and another's after a sign-in that is tried again).
+    socket: Mutex<Option<Arc<OwnedFd>>>,
     wake: Wake,
     stop: AtomicBool,
     bytes_in: Arc<AtomicU64>,
@@ -114,7 +115,7 @@ struct Shared {
 impl Shared {
     fn new() -> io::Result<Arc<Self>> {
         Ok(Arc::new(Self {
-            socket: OnceLock::new(),
+            socket: Mutex::new(None),
             wake: Wake::new()?,
             stop: AtomicBool::new(false),
             bytes_in: Arc::default(),
@@ -123,12 +124,15 @@ impl Shared {
         }))
     }
     /// The socket, which is there from before the sign-in.
-    fn socket(&self) -> BorrowedFd<'_> {
-        self.socket.get().expect("a session reads nothing before it has a socket").as_fd()
+    fn socket(&self) -> Arc<OwnedFd> {
+        self.socket.lock().unwrap().clone().expect("a session reads nothing before it has a socket")
+    }
+    fn set_socket(&self, socket: OwnedFd) {
+        *self.socket.lock().unwrap() = Some(Arc::new(socket));
     }
     /// End the socket both ways, if there is one yet: a read that waits on it ends.
     fn shut(&self) {
-        if let Some(socket) = self.socket.get() {
+        if let Some(socket) = self.socket.lock().unwrap().as_ref() {
             shut(socket.as_fd());
         }
     }
@@ -153,9 +157,11 @@ impl Session {
         H: Handler,
     {
         let shared = Shared::new()?;
-        let _ = shared.socket.set(stream.as_fd().try_clone_to_owned()?);
-        let transport = Transport::counted(stream, shared.bytes_in.clone());
-        spawn(shared, move |_: &Arc<Shared>, _: &mut H| Ok(transport), opts, handler)
+        shared.set_socket(stream.as_fd().try_clone_to_owned()?);
+        let mut transport = Some(Transport::counted(stream, shared.bytes_in.clone()));
+        // The one stream we were given: a sign-in turned down isn't tried again.
+        let reach = move |_: &Arc<Shared>, _: &mut H| transport.take().ok_or(Error::Closed("a stream that was used"));
+        spawn(shared, reach, false, opts, handler)
     }
 
     /// Connect to `host` at `port`, sign in and run the session, on a new thread. The
@@ -163,7 +169,8 @@ impl Session {
     /// each. Returns at once, as [`start`](Self::start) does: a name without an
     /// address, a server that doesn't answer and everything after come through
     /// [`Handler::disconnected`], and [`remote::Backend::disconnect`] ends a connection
-    /// that is still being made.
+    /// that is still being made. A sign-in the server turns down is tried again on a
+    /// new connection for as long as [`Ask::again`] says so.
     pub fn connect<H: Handler>(host: &str, port: u16, timeout: Duration, opts: Options, handler: H) -> io::Result<SessionHandle> {
         let host = host.to_owned();
         Self::connect_by(move || dial(&host, port, timeout), opts, handler)
@@ -172,16 +179,21 @@ impl Session {
     /// [`connect`](Self::connect) with the caller's own way to the server. `dial` runs
     /// on a thread of its own, since neither a lookup nor a connect can be interrupted:
     /// a session given up meanwhile ends at once, and what `dial` gives then is dropped.
+    /// It runs once more for each sign-in that is tried again.
     pub fn connect_by<D, H>(dial: D, opts: Options, handler: H) -> io::Result<SessionHandle>
     where
-        D: FnOnce() -> Result<TcpStream> + Send + 'static,
+        D: FnMut() -> Result<TcpStream> + Send + 'static,
         H: Handler,
     {
+        // With the session's thread between two connections, on its own while it runs.
+        let mut dial = Some(dial);
         let reach = move |shared: &Arc<Shared>, handler: &mut H| {
             let (tx, rx) = mpsc::channel();
             let theirs = shared.clone();
+            let mut dialling = dial.take().ok_or(Error::Closed("a connection given up while it was made"))?;
             std::thread::Builder::new().name("rfb-connect".into()).spawn(move || {
-                let _ = tx.send(dial());
+                let dialled = dialling();
+                let _ = tx.send((dialled, dialling));
                 theirs.wake.wake();
             })?;
             let stream = loop {
@@ -189,7 +201,10 @@ impl Session {
                     return Err(Error::Cancelled);
                 }
                 match rx.try_recv() {
-                    Ok(dialled) => break dialled?,
+                    Ok((dialled, back)) => {
+                        dial = Some(back);
+                        break dialled?;
+                    }
                     Err(mpsc::TryRecvError::Empty) => shared.wake.sleep()?,
                     Err(mpsc::TryRecvError::Disconnected) => return Err(Error::Io(io::Error::other("the connection's thread ended without one"))),
                 }
@@ -199,27 +214,28 @@ impl Session {
             if let Ok(address) = stream.peer_addr() {
                 handler.reached(address);
             }
-            let _ = shared.socket.set(stream.as_fd().try_clone_to_owned()?);
+            shared.set_socket(stream.as_fd().try_clone_to_owned()?);
             // A disconnect that found no socket to end: it ends here.
             if shared.stop.load(Ordering::SeqCst) {
                 return Err(Error::Cancelled);
             }
             Ok(Transport::counted(stream, shared.bytes_in.clone()))
         };
-        spawn(Shared::new()?, reach, opts, handler)
+        spawn(Shared::new()?, reach, true, opts, handler)
     }
 }
 
-/// The session's thread: `reach` gives it its stream, on that thread.
-fn spawn<S, H, R>(shared: Arc<Shared>, reach: R, opts: Options, handler: H) -> io::Result<SessionHandle>
+/// The session's thread: `reach` gives it its stream, on that thread, and another for a
+/// sign-in tried again where `again` says it can.
+fn spawn<S, H, R>(shared: Arc<Shared>, reach: R, again: bool, opts: Options, handler: H) -> io::Result<SessionHandle>
 where
     S: Read + Write + 'static,
     H: Handler,
-    R: FnOnce(&Arc<Shared>, &mut H) -> Result<Transport<S>> + Send + 'static,
+    R: FnMut(&Arc<Shared>, &mut H) -> Result<Transport<S>> + Send + 'static,
 {
     let (tx, rx) = mpsc::channel();
     let theirs = shared.clone();
-    let thread = std::thread::Builder::new().name("rfb-session".into()).spawn(move || run(reach, opts, handler, rx, theirs))?;
+    let thread = std::thread::Builder::new().name("rfb-session".into()).spawn(move || run(reach, again, opts, handler, rx, theirs))?;
     Ok(SessionHandle { tx, shared, thread: Some(thread) })
 }
 
@@ -343,15 +359,23 @@ fn encoding_name(e: Option<i32>) -> &'static str {
     }
 }
 
-fn run<S, H, R>(reach: R, opts: Options, mut handler: H, rx: mpsc::Receiver<Command>, shared: Arc<Shared>)
+fn run<S, H, R>(mut reach: R, again: bool, opts: Options, mut handler: H, rx: mpsc::Receiver<Command>, shared: Arc<Shared>)
 where
     S: Read + Write,
     H: Handler,
-    R: FnOnce(&Arc<Shared>, &mut H) -> Result<Transport<S>>,
+    R: FnMut(&Arc<Shared>, &mut H) -> Result<Transport<S>>,
 {
-    let ended = reach(&shared, &mut handler)
-        .and_then(|transport| Connection::open(transport, &opts, &mut handler))
-        .and_then(|c| Driver::new(c, &shared).run(&mut handler, &rx));
+    let ended = loop {
+        let opened = reach(&shared, &mut handler).and_then(|transport| Connection::open(transport, &opts, &mut handler));
+        match opened {
+            // RFB has no second sign-in on a connection (the server has closed it): a
+            // new one, where we make our own and the caller says so.
+            Err(Error::SignIn(why)) if again && !shared.stop.load(Ordering::SeqCst) && handler.again(&why) => {
+                *shared.socket.lock().unwrap() = None;
+            }
+            opened => break opened.and_then(|c| Driver::new(c, &shared).run(&mut handler, &rx)),
+        }
+    };
     let reason = match ended {
         // Whatever it ended with, it ended because we said so.
         _ if shared.stop.load(Ordering::SeqCst) => EndReason::Local,
@@ -518,6 +542,7 @@ impl<'a, S: Read + Write> Driver<'a, S> {
             (false, _) => "TCP",
         };
         self.shared.stats.lock().unwrap().transport = transport;
+        let socket = self.shared.socket();
         handler.connected(width.into(), height.into(), self.c.name());
         handler.capabilities(self.caps);
         handler.frame(self.c.desktop());
@@ -539,7 +564,7 @@ impl<'a, S: Read + Write> Driver<'a, S> {
             self.pace()?;
             // Then one step of what the server sent, if it sent something.
             let buffered = self.c.pending() || self.c.stream().is_some_and(|t| t.buffered() > 0);
-            if !buffered && !self.shared.wake.wait(self.shared.socket()).map_err(Error::Io)? {
+            if !buffered && !self.shared.wake.wait(socket.as_fd()).map_err(Error::Io)? {
                 continue;
             }
             let before = self.shared.bytes_in.load(Ordering::Relaxed);

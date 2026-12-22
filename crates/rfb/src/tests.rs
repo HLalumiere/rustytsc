@@ -41,6 +41,10 @@ struct User {
     asked: Vec<(u8, bool)>,
     shown: Vec<Certificate>,
     keys: Vec<ServerKey>,
+    /// The types said to leave the session unencrypted.
+    plain: Vec<u8>,
+    /// An unencrypted session isn't wanted.
+    wary: bool,
 }
 
 impl Ask for User {
@@ -55,6 +59,10 @@ impl Ask for User {
     fn server_key(&mut self, key: &ServerKey) -> bool {
         self.keys.push(key.clone());
         self.trusting
+    }
+    fn unencrypted(&mut self, security: u8) -> bool {
+        self.plain.push(security);
+        !self.wary
     }
 }
 
@@ -424,6 +432,45 @@ fn one_frame(server: Server, opts: &Options, user: &mut User) -> (crate::Result<
         (security, subtype, encrypted)
     });
     (result, report)
+}
+
+#[test]
+fn a_session_that_wont_be_encrypted_is_said_before_the_password_is_asked() {
+    let locked = |security: &[u8], vencrypt: &[u32]| Server {
+        security: security.to_vec(),
+        vencrypt: vencrypt.to_vec(),
+        password: Some(b"sesame12".to_vec()),
+        ..Server::default()
+    };
+    let user = || User { password: Some("sesame12"), ..User::default() };
+    // None, VNC authentication, and VeNCrypt with VNC authentication outside TLS (as
+    // TigerVNC offers it where it has no certificate).
+    for (security, vencrypt, said, asked) in [(&[1][..], &[][..], 1, vec![]), (&[2, 1], &[], 2, vec![(2, false)]), (&[19, 2], &[2, 1], 19, vec![(19, false)])] {
+        let mut u = user();
+        let (result, _) = one_frame(locked(security, vencrypt), &OPEN, &mut u);
+        assert!(!result.unwrap().2, "not encrypted");
+        assert_eq!((u.plain, u.asked), (vec![said], asked), "{security:?} {vencrypt:?}");
+        // Refused: the user's own end, and no password was asked for or sent.
+        let mut u = User { wary: true, ..user() };
+        let (result, report) = one_frame(locked(security, vencrypt), &OPEN, &mut u);
+        assert!(matches!(result, Err(Error::Cancelled)), "{security:?}");
+        assert!(u.asked.is_empty() && report.signed_in.is_none(), "{security:?}: {:?}", report.signed_in);
+    }
+    // Inside TLS, and with RA2, nothing is said.
+    let (server, authority) = with_tls(&[X509_VNC]);
+    let opts = Options { host: "rfb.test".into(), roots: vec![authority.certificate], ..Options::default() };
+    let mut u = user();
+    assert!(one_frame(server, &opts, &mut u).0.unwrap().2);
+    assert!(u.plain.is_empty());
+    let mut u = User { trusting: true, ..user() };
+    let server = Server { security: vec![5], rsa: Some(rsa()), password: Some(b"sesame12".to_vec()), ..Server::default() };
+    assert!(one_frame(server, &OPEN, &mut u).0.unwrap().2);
+    assert!(u.plain.is_empty());
+    // RA2ne encrypts the sign-in alone.
+    let mut u = User { trusting: true, ..user() };
+    let server = Server { security: vec![6], rsa: Some(rsa()), password: Some(b"sesame12".to_vec()), ..Server::default() };
+    assert!(!one_frame(server, &OPEN, &mut u).0.unwrap().2);
+    assert_eq!(u.plain, [6]);
 }
 
 #[test]
