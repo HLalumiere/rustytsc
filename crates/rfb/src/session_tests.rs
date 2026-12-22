@@ -1,0 +1,629 @@
+//! The connection's thread behind [`remote::Backend`], against the strict server: what
+//! the session is told, in order, and what the server saw of what the session asked.
+use crate::clipboard::{self, Caps, Clip, Format, Formats};
+use crate::session::{Handler, Session, SessionHandle, CF_DIBV5, HTML_ID, HTML_NAME, RTF_ID};
+use crate::testserver::{Canvas, Draw, Fault, Message, Report, Server, Step};
+use crate::{Ask, Cause, Certificate, Layout, Options, Outcome, Screen, ServerKey};
+use remote::{Backend, Capabilities, ClipFormat, ClipboardEvent, Credentials, EndReason, GfxFrame, InputEvent, MouseButton, PointerUpdate, CF_UNICODETEXT};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+/// What a session was told.
+#[derive(Debug, PartialEq)]
+enum Seen {
+    Asked(u8, bool),
+    Connected(u32, u32, String),
+    Caps(Capabilities),
+    /// A frame, with its id: drawn on the canvas.
+    Frame(Option<u32>),
+    Resized(u32, u32),
+    Screens(Layout),
+    Pointer(String),
+    ClipReady,
+    Formats(Vec<ClipFormat>),
+    Data(u32, Option<Vec<u8>>, u64),
+    DataRequest(u32),
+    Leds(u16),
+    Bell,
+    Ended(EndReason),
+}
+
+struct Recorder {
+    tx: mpsc::Sender<Seen>,
+    canvas: Arc<Mutex<Canvas>>,
+    password: Option<&'static str>,
+}
+
+impl Ask for Recorder {
+    fn credentials(&mut self, security: u8, name: bool) -> Option<Credentials> {
+        self.tx.send(Seen::Asked(security, name)).unwrap();
+        self.password.map(|p| Credentials { username: None, domain: None, password: Some(p.into()) })
+    }
+    fn certificate(&mut self, certificate: &Certificate) -> bool {
+        panic!("asked about {certificate:?}")
+    }
+    fn server_key(&mut self, key: &ServerKey) -> bool {
+        panic!("asked about {key:?}")
+    }
+}
+
+impl Handler for Recorder {
+    fn connected(&mut self, width: u32, height: u32, name: &str) {
+        self.tx.send(Seen::Connected(width, height, name.into())).unwrap();
+    }
+    fn capabilities(&mut self, caps: Capabilities) {
+        self.tx.send(Seen::Caps(caps)).unwrap();
+    }
+    fn frame(&mut self, frame: GfxFrame) {
+        self.canvas.lock().unwrap().apply(&frame).expect("steps inside the desktop");
+        self.tx.send(Seen::Frame(frame.frame_id)).unwrap();
+    }
+    fn desktop_resized(&mut self, width: u32, height: u32) {
+        self.tx.send(Seen::Resized(width, height)).unwrap();
+    }
+    fn screens(&mut self, layout: &Layout) {
+        self.tx.send(Seen::Screens(layout.clone())).unwrap();
+    }
+    fn pointer(&mut self, update: PointerUpdate<'_>) {
+        let said = match update {
+            PointerUpdate::New { id, image } => {
+                assert_eq!(image.bgra.len() as u32, image.width * image.height * 4);
+                format!("new {id}: {}×{} pointing at {},{}", image.width, image.height, image.hotspot_x, image.hotspot_y)
+            }
+            PointerUpdate::Set { id } => format!("set {id}"),
+            PointerUpdate::Free { id } => format!("free {id}"),
+            PointerUpdate::Hidden => "hidden".into(),
+            other => format!("{other:?}"),
+        };
+        self.tx.send(Seen::Pointer(said)).unwrap();
+    }
+    fn clipboard(&mut self, ev: ClipboardEvent<'_>) {
+        let seen = match ev {
+            ClipboardEvent::Ready => Seen::ClipReady,
+            ClipboardEvent::RemoteFormats(formats) => Seen::Formats(formats.to_vec()),
+            ClipboardEvent::RemoteData { format, data, list } => Seen::Data(format, data.map(<[u8]>::to_vec), list),
+            ClipboardEvent::DataRequest { format } => Seen::DataRequest(format),
+        };
+        self.tx.send(seen).unwrap();
+    }
+    fn keyboard_indicators(&mut self, flags: u16) {
+        self.tx.send(Seen::Leds(flags)).unwrap();
+    }
+    fn bell(&mut self) {
+        self.tx.send(Seen::Bell).unwrap();
+    }
+    fn disconnected(&mut self, reason: EndReason) {
+        self.tx.send(Seen::Ended(reason)).unwrap();
+    }
+}
+
+/// A session against `server`, and what it tells.
+struct Running {
+    handle: SessionHandle,
+    seen: mpsc::Receiver<Seen>,
+    canvas: Arc<Mutex<Canvas>>,
+    served: JoinHandle<Report>,
+}
+
+fn options() -> Options {
+    Options { allow_none: true, ..Options::default() }
+}
+
+fn start_with(server: Server, opts: Options, password: Option<&'static str>) -> Running {
+    let (stream, served) = server.spawn();
+    let (tx, seen) = mpsc::channel();
+    let canvas = Arc::new(Mutex::new(Canvas::default()));
+    let handle = Session::start(stream, opts, Recorder { tx, canvas: canvas.clone(), password }).unwrap();
+    Running { handle, seen, canvas, served }
+}
+
+fn start(server: Server) -> Running {
+    start_with(server, options(), None)
+}
+
+impl Running {
+    #[track_caller]
+    fn next(&self) -> Seen {
+        self.seen.recv_timeout(Duration::from_secs(5)).expect("the session said nothing for five seconds")
+    }
+    /// Nothing comes for a fifth of a second.
+    #[track_caller]
+    fn quiet(&self) {
+        if let Ok(seen) = self.seen.recv_timeout(Duration::from_millis(200)) {
+            panic!("nothing was due, and this came: {seen:?}");
+        }
+    }
+    /// What a session says first, up to its first whole picture.
+    #[track_caller]
+    fn begun(&self) {
+        assert_eq!(self.next(), Seen::Connected(64, 48, "test desktop".into()));
+        assert_eq!(self.next(), Seen::Caps(Capabilities::NONE));
+        // The surface, the clipboard, the picture.
+        assert_eq!(self.next(), Seen::Frame(None));
+        assert_eq!(self.next(), Seen::ClipReady);
+    }
+    /// Acknowledge frame `id` and take the frame that follows, with what came before it.
+    #[track_caller]
+    fn after(&self, id: u32) -> Vec<Seen> {
+        assert!(self.handle.ack_frame(id));
+        let mut seen = Vec::new();
+        loop {
+            match self.next() {
+                Seen::Frame(Some(next)) => {
+                    assert_eq!(next, id + 1);
+                    return seen;
+                }
+                other => seen.push(other),
+            }
+        }
+    }
+    /// End the session from our side: what the server saw, and the picture.
+    fn end(self) -> (Report, Canvas) {
+        self.handle.disconnect();
+        assert_eq!(self.next(), Seen::Ended(EndReason::Local));
+        self.ended()
+    }
+    fn ended(self) -> (Report, Canvas) {
+        assert!(!self.handle.send(InputEvent::MouseMove { x: 1, y: 1 }) || !self.handle.is_finished(), "a command taken after the end");
+        Box::new(self.handle).join();
+        let canvas = std::mem::take(&mut *self.canvas.lock().unwrap());
+        (self.served.join().unwrap().strict(), canvas)
+    }
+}
+
+fn requests(report: &Report) -> Vec<(bool, u16, u16)> {
+    let request = |m: &Message| if let Message::UpdateRequest { incremental, width, height, .. } = m { Some((*incremental, *width, *height)) } else { None };
+    report.messages.iter().filter_map(request).collect()
+}
+
+/// What the server saw after the client's first request, without the requests.
+fn sent(report: &Report) -> Vec<Message> {
+    report.messages.iter().skip(2).filter(|m| !matches!(m, Message::UpdateRequest { .. })).cloned().collect()
+}
+
+fn key(scancode: u32, keysym: u32, down: bool) -> InputEvent {
+    InputEvent::Key { scancode, down, repeat: false, keysym }
+}
+
+#[test]
+fn updates_are_asked_for_as_frames_are_acknowledged_and_shown() {
+    let server = Server {
+        script: vec![
+            Step::Update(vec![Draw::Raw { x: 3, y: 2, width: 20, height: 10, seed: 7 }]),
+            Step::Bell,
+            Step::Update(vec![Draw::Copy { x: 30, y: 20, width: 20, height: 10, from: (3, 2) }]),
+        ],
+        ..Server::default()
+    };
+    let s = start(server);
+    s.begun();
+    assert_eq!(s.next(), Seen::Frame(Some(1)));
+    // Frame 1 isn't acknowledged: nothing more is asked for, so nothing comes.
+    s.quiet();
+    assert_eq!(s.after(1), []);
+    assert_eq!(s.next(), Seen::Bell);
+    // Hidden, a frame acknowledged asks for nothing; shown again, it does.
+    assert!(s.handle.show_output(false));
+    assert!(s.handle.ack_frame(2));
+    s.quiet();
+    assert!(s.handle.show_output(true));
+    assert_eq!(s.next(), Seen::Frame(Some(3)));
+    // An acknowledgement of another frame than the last is none.
+    assert!(s.handle.ack_frame(7));
+    s.quiet();
+    let stats = s.handle.stats();
+    assert_eq!((stats.gfx_commands, stats.codec, stats.transport), (4, "CopyRect", "TCP"));
+    // The first picture's 64×48 pixels and the 20×10 of the second, at the least.
+    assert!(stats.gfx_bytes >= (64 * 48 + 20 * 10) * 4 && stats.bytes_in > stats.gfx_bytes, "{stats:?}");
+    assert_eq!(s.handle.capabilities(), Capabilities::NONE);
+    let (report, canvas) = s.end();
+    assert!(report.played);
+    // One request for each frame acknowledged while shown, and none after the last.
+    assert_eq!(requests(&report), [(false, 64, 48), (true, 64, 48), (true, 64, 48)]);
+    assert!(canvas.bgra == report.framebuffer, "the picture differs from the server's");
+}
+
+#[test]
+fn input_goes_by_keysym_to_a_server_that_takes_no_scancodes() {
+    let s = start(Server { script: vec![Step::Update(vec![])], ..Server::default() });
+    s.begun();
+    assert_eq!(s.next(), Seen::Frame(Some(1)));
+    let events = [
+        // "a" by its place and its name; the release has no name and needs none.
+        key(0x1e, 0x61, true),
+        key(0x1e, 0, false),
+        // A key with a place alone: nothing RFB could say.
+        key(0x1f, 0, true),
+        key(0x1f, 0, false),
+        InputEvent::Pause,
+        // Characters: the euro sign, and a face from outside the basic plane, in halves.
+        InputEvent::Unicode { code: 0x20ac, down: true },
+        InputEvent::Unicode { code: 0x20ac, down: false },
+        InputEvent::Unicode { code: 0xd83d, down: true },
+        InputEvent::Unicode { code: 0xde00, down: true },
+        InputEvent::Unicode { code: 0xd83d, down: false },
+        InputEvent::Unicode { code: 0xde00, down: false },
+        // The mouse: positions are kept inside the desktop.
+        InputEvent::MouseMove { x: 10, y: 20 },
+        InputEvent::MouseButton { button: MouseButton::Left, down: true, x: 10, y: 20 },
+        InputEvent::MouseButton { button: MouseButton::Left, down: false, x: 500, y: -3 },
+        // The wheel: a step down, two halves of a step up, a step to the right.
+        InputEvent::Wheel { delta: -120, horizontal: false },
+        InputEvent::Wheel { delta: 60, horizontal: false },
+        InputEvent::Wheel { delta: 60, horizontal: false },
+        InputEvent::Wheel { delta: 120, horizontal: true },
+        // "Back" is the eighth button; "forward" would be a ninth, which RFB hasn't.
+        InputEvent::MouseButton { button: MouseButton::X2, down: true, x: 63, y: 0 },
+        InputEvent::RelButton { button: MouseButton::X1, down: true },
+        InputEvent::RelMove { dx: -5, dy: 7 },
+        InputEvent::RelButton { button: MouseButton::X1, down: false },
+        // Locks, with nothing known of the server's: nothing is done.
+        InputEvent::SyncLocks { toggle_states: 0b110 },
+    ];
+    events.into_iter().for_each(|ev| assert!(s.handle.send(ev)));
+    // (The next frame comes after all of it went out.)
+    assert_eq!(s.after(1), []);
+    let (report, _) = s.end();
+    let key = |keysym, down| Message::Key { keysym, down };
+    let pointer = |buttons, x, y| Message::Pointer { buttons, x, y };
+    assert_eq!(
+        sent(&report),
+        [
+            key(0x61, true),
+            key(0x61, false),
+            key(0xff13, true),
+            key(0xff13, false),
+            key(0x0100_20ac, true),
+            key(0x0100_20ac, false),
+            key(0x0101_f600, true),
+            key(0x0101_f600, false),
+            pointer(0, 10, 20),
+            pointer(1, 10, 20),
+            pointer(0, 63, 0),
+            pointer(0x10, 63, 0),
+            pointer(0, 63, 0),
+            pointer(0x08, 63, 0),
+            pointer(0, 63, 0),
+            pointer(0x40, 63, 0),
+            pointer(0, 63, 0),
+            pointer(0x80, 63, 0),
+            pointer(0x80, 58, 7),
+            pointer(0, 58, 7),
+        ]
+    );
+}
+
+#[test]
+fn keys_go_by_scancode_once_the_server_takes_them_and_locks_follow_its_lights() {
+    let server = Server { script: vec![Step::Update(vec![Draw::KeyCodes, Draw::Leds(0b010)]), Step::Update(vec![])], ..Server::default() };
+    let s = start(server);
+    s.begun();
+    assert_eq!(s.next(), Seen::Frame(Some(1)));
+    // Before the server said so: by keysym.
+    assert!(s.handle.send(key(0x1e, 0x61, true)));
+    assert_eq!(s.after(1), [Seen::Leds(0b010)]);
+    let events = [
+        // Released by scancode now, and still as the "a" it was pressed as.
+        key(0x1e, 0, false),
+        // The right arrow, of the extended set; a key with a place alone.
+        key(0x14d, 0xff53, true),
+        key(0x14d, 0, false),
+        key(0x1f, 0, true),
+        InputEvent::Pause,
+        // Ours: caps lock on, num lock off. The server's: num lock on. Two keys.
+        InputEvent::FocusIn { toggle_states: 0b100 },
+        // Again, before the server's lights say anything new: nothing more.
+        InputEvent::SyncLocks { toggle_states: 0b100 },
+    ];
+    events.into_iter().for_each(|ev| assert!(s.handle.send(ev)));
+    assert_eq!(s.after(2), []);
+    let (report, _) = s.end();
+    let code = |keysym, keycode, down| Message::KeyCode { keysym, keycode, down };
+    assert_eq!(
+        sent(&report),
+        [
+            Message::Key { keysym: 0x61, down: true },
+            code(0x61, 0x1e, false),
+            code(0xff53, 0xcd, true),
+            code(0xff53, 0xcd, false),
+            code(0, 0x1f, true),
+            code(0xff13, 0xc6, true),
+            code(0xff13, 0xc6, false),
+            code(0xff7f, 0x45, true),
+            code(0xff7f, 0x45, false),
+            code(0xffe5, 0x3a, true),
+            code(0xffe5, 0x3a, false),
+        ]
+    );
+}
+
+/// Windows' Unicode text.
+fn windows(text: &str) -> Vec<u8> {
+    text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect()
+}
+
+#[test]
+fn the_clipboard_as_text_alone_goes_both_ways() {
+    let server = Server { script: vec![Step::Update(vec![]), Step::CutText(vec![b'h', 0xE9, b'\n', b'x']), Step::Update(vec![])], ..Server::default() };
+    let s = start(server);
+    s.begun();
+    assert_eq!(s.next(), Seen::Frame(Some(1)));
+    assert_eq!(s.after(1), []);
+    let text = ClipFormat { id: CF_UNICODETEXT, name: None };
+    assert_eq!(s.next(), Seen::Formats(vec![text.clone()]));
+    // Theirs, asked for: Windows' form of it. Another format: there is none.
+    assert!(s.handle.clipboard_request(CF_UNICODETEXT));
+    assert_eq!(s.next(), Seen::Data(CF_UNICODETEXT, Some(windows("hé\r\nx")), 1));
+    assert!(s.handle.clipboard_request(HTML_ID));
+    assert_eq!(s.next(), Seen::Data(HTML_ID, None, 1));
+    // Ours: such a server is given the text when it is copied, as far as Latin-1 has it.
+    assert!(s.handle.clipboard_offer(vec![ClipFormat { id: HTML_ID, name: Some(HTML_NAME.into()) }, text]));
+    assert_eq!(s.next(), Seen::DataRequest(CF_UNICODETEXT));
+    assert!(s.handle.clipboard_respond(Some(windows("5 €\r\nné"))));
+    // No text among ours: nothing to give.
+    assert!(s.handle.clipboard_offer(vec![ClipFormat { id: CF_DIBV5, name: None }]));
+    assert_eq!(s.after(2), []);
+    let (report, _) = s.end();
+    assert_eq!(sent(&report), [Message::CutText(vec![b'5', b' ', b'?', b'\n', b'n', 0xE9])]);
+}
+
+#[test]
+fn the_extended_clipboard_goes_both_ways_in_its_formats() {
+    let takes = Caps { formats: Formats::of(&[Format::Text, Format::Html]), request: true, peek: true, notify: true, provide: true, sizes: [0; 4] };
+    let theirs = Clip { text: Some("theirs\nline".into()), html: Some(b"<i>x</i>".to_vec()), ..Clip::default() };
+    let server = Server {
+        clipboard: Some(takes),
+        script: vec![
+            Step::Update(vec![]),
+            Step::Sent(clipboard::notify(3, takes.formats)),
+            // (Each update is where the server has read what we sent before asking for it.)
+            Step::Update(vec![]),
+            Step::Sent(clipboard::provide(3, &Clip { text: None, ..theirs.clone() })),
+            Step::Sent(clipboard::request(3, takes.formats)),
+            Step::Update(vec![]),
+        ],
+        ..Server::default()
+    };
+    let s = start(server);
+    s.begun();
+    // What the server takes comes before the first picture: more than text.
+    assert_eq!(s.next(), Seen::Caps(Capabilities { rich_clipboard: true, ..Capabilities::NONE }));
+    assert_eq!(s.next(), Seen::Frame(Some(1)));
+    assert_eq!(s.after(1), []);
+    let (text, html) = (ClipFormat { id: CF_UNICODETEXT, name: None }, ClipFormat { id: HTML_ID, name: Some(HTML_NAME.into()) });
+    assert_eq!(s.next(), Seen::Formats(vec![text.clone(), html.clone()]));
+    // Theirs, in one format; ours offered: text, HTML under another program's number,
+    // and RTF, which this server doesn't take.
+    assert!(s.handle.clipboard_request(HTML_ID));
+    let ours = vec![text, ClipFormat { id: 0xC123, name: Some(HTML_NAME.into()) }, ClipFormat { id: RTF_ID, name: Some(crate::session::RTF_NAME.into()) }];
+    assert!(s.handle.clipboard_offer(ours));
+    assert_eq!(s.after(2), []);
+    assert_eq!(s.next(), Seen::Data(HTML_ID, Some(b"<i>x</i>".to_vec()), 1));
+    // The server pastes: each format it wants is asked of the session, by our numbers.
+    assert_eq!(s.next(), Seen::DataRequest(CF_UNICODETEXT));
+    assert!(s.handle.clipboard_respond(Some(windows("ours €\r\nline"))));
+    assert_eq!(s.next(), Seen::DataRequest(0xC123));
+    assert!(s.handle.clipboard_respond(Some(b"<b>y</b>".to_vec())));
+    assert_eq!(s.after(3), []);
+    let (report, _) = s.end();
+    let clip = |flags, content: &[u8]| Message::Clipboard { flags, content: content.to_vec() };
+    let text = "ours €\r\nline\0".as_bytes();
+    assert_eq!(
+        sent(&report),
+        [
+            clip(0x1f00_000f, &[0; 16]),
+            clip(0x0200_0004, &[]),
+            // Text and HTML; not the RTF.
+            clip(0x0800_0005, &[]),
+            clip(0x1000_0005, &[&(text.len() as u32).to_be_bytes()[..], text, &[0, 0, 0, 8], b"<b>y</b>"].concat()),
+        ]
+    );
+}
+
+fn monitor(output_id: u32, left: i32, width: i32, height: i32) -> layout::Monitor {
+    layout::Monitor {
+        output_id,
+        left,
+        top: 0,
+        right: left + width,
+        bottom: height,
+        primary: left == 0,
+        physical_width_mm: 0,
+        physical_height_mm: 0,
+        orientation: layout::Orientation::Landscape,
+        desktop_scale_factor: 100,
+        device_scale_factor: 100,
+    }
+}
+
+#[test]
+fn the_desktop_takes_our_size_and_our_monitors_where_the_server_has_screens() {
+    let one = Screen { id: 5, x: 0, y: 0, width: 64, height: 48, flags: 0 };
+    let s = start(Server { screens: Some(vec![one]), ..Server::default() });
+    s.begun();
+    // The screens come with the first picture: from then on the size can be asked for.
+    assert_eq!(s.next(), Seen::Screens(Layout { cause: Cause::Server, outcome: Outcome::Done, width: 64, height: 48, screens: vec![one] }));
+    let sizes = Capabilities { resize: true, monitors: true, ..Capabilities::NONE };
+    assert_eq!(s.next(), Seen::Caps(sizes));
+    assert_eq!(s.next(), Seen::Frame(Some(1)));
+    assert_eq!(s.handle.capabilities(), sizes);
+    // Of several sizes asked for at once the last is sent; the size it has already, never.
+    assert!(s.handle.resize_desktop(64, 48));
+    s.quiet();
+    let resized = Screen { width: 100, height: 40, ..one };
+    assert!(s.handle.resize_desktop(100, 40));
+    assert_eq!(s.next(), Seen::Screens(Layout { cause: Cause::Us, outcome: Outcome::Done, width: 100, height: 40, screens: vec![resized] }));
+    assert_eq!(s.next(), Seen::Resized(100, 40));
+    assert_eq!(s.next(), Seen::Frame(Some(2)));
+    // The new surface is empty: what follows is the whole picture.
+    assert!(matches!(&s.after(2)[..], [Seen::Screens(l)] if l.cause == Cause::Server));
+    // Two monitors side by side, the left one at -80: two screens, the first keeping
+    // its number and the second numbered after it.
+    let monitors = layout::Layout { monitors: vec![monitor(1, -80, 80, 50), monitor(2, 0, 60, 50)], outputs: vec![], desktop_left: -80, desktop_top: 0, desktop_width: 140, desktop_height: 50 };
+    assert!(s.handle.send_layout(&monitors));
+    let two = vec![Screen { id: 5, x: 0, y: 0, width: 80, height: 50, flags: 0 }, Screen { id: 6, x: 80, y: 0, width: 60, height: 50, flags: 0 }];
+    assert_eq!(s.next(), Seen::Screens(Layout { cause: Cause::Us, outcome: Outcome::Done, width: 140, height: 50, screens: two.clone() }));
+    assert_eq!(s.next(), Seen::Resized(140, 50));
+    assert_eq!(s.next(), Seen::Frame(Some(4)));
+    assert!(matches!(&s.after(4)[..], [Seen::Screens(l)] if l.screens == two));
+    let (report, canvas) = s.end();
+    assert_eq!(
+        sent(&report),
+        [Message::SetDesktopSize { width: 100, height: 40, screens: vec![resized] }, Message::SetDesktopSize { width: 140, height: 50, screens: two }]
+    );
+    assert_eq!(requests(&report), [(false, 64, 48), (false, 100, 40), (false, 140, 50)]);
+    assert!(canvas.bgra == report.framebuffer, "the picture differs from the server's");
+}
+
+#[test]
+fn a_server_that_forbids_a_new_size_is_asked_once() {
+    let one = Screen { id: 5, x: 0, y: 0, width: 64, height: 48, flags: 0 };
+    let s = start(Server { screens: Some(vec![one]), resize_status: 1, ..Server::default() });
+    s.begun();
+    assert!(matches!(s.next(), Seen::Screens(_)));
+    assert_eq!(s.next(), Seen::Caps(Capabilities { resize: true, monitors: true, ..Capabilities::NONE }));
+    assert_eq!(s.next(), Seen::Frame(Some(1)));
+    // A server without the extension would have got nothing; this one says no.
+    assert!(s.handle.resize_desktop(100, 40));
+    assert!(matches!(s.next(), Seen::Screens(l) if l.outcome == Outcome::Prohibited));
+    assert_eq!(s.next(), Seen::Caps(Capabilities::NONE));
+    assert_eq!(s.next(), Seen::Frame(Some(2)));
+    assert!(s.handle.resize_desktop(90, 40));
+    s.quiet();
+    let (report, canvas) = s.end();
+    assert_eq!(sent(&report), [Message::SetDesktopSize { width: 100, height: 40, screens: vec![Screen { width: 100, height: 40, ..one }] }]);
+    assert!(canvas.bgra == report.framebuffer);
+}
+
+#[test]
+fn a_size_asked_of_a_server_without_screens_is_dropped() {
+    let s = start(Server { script: vec![Step::Update(vec![])], ..Server::default() });
+    s.begun();
+    assert_eq!(s.next(), Seen::Frame(Some(1)));
+    assert!(s.handle.resize_desktop(100, 40));
+    let monitors = layout::Layout { monitors: vec![monitor(1, 0, 80, 50)], outputs: vec![], desktop_left: 0, desktop_top: 0, desktop_width: 80, desktop_height: 50 };
+    assert!(s.handle.send_layout(&monitors));
+    assert_eq!(s.after(1), []);
+    assert_eq!(sent(&s.end().0), []);
+}
+
+#[test]
+fn pointer_shapes_are_made_shown_and_freed() {
+    let shape = |seed: u8| vec![seed, 2, 3, 255, 4, 5, 6, 0, 7, 8, 9, 255, 10, 11, 12, 255, 13, 14, 15, 0, 16, 17, 18, 255];
+    let server = Server {
+        script: vec![
+            Step::Update(vec![Draw::Cursor { hot: (2, 1), width: 3, height: 2, bgra: shape(1) }]),
+            Step::Update(vec![Draw::CursorAlpha { hot: (9, 9), width: 2, height: 3, rgba: shape(2) }]),
+            Step::Update(vec![Draw::Cursor { hot: (0, 0), width: 0, height: 0, bgra: vec![] }]),
+        ],
+        ..Server::default()
+    };
+    let s = start(server);
+    s.begun();
+    assert_eq!(s.next(), Seen::Frame(Some(1)));
+    let said = |seen: Vec<Seen>| seen.into_iter().map(|s| if let Seen::Pointer(p) = s { p } else { panic!("{s:?}") }).collect::<Vec<_>>();
+    assert_eq!(said(s.after(1)), ["new 1: 3×2 pointing at 2,1", "set 1"]);
+    assert_eq!(said(s.after(2)), ["new 2: 2×3 pointing at 1,2", "set 2", "free 1"]);
+    assert_eq!(said(s.after(3)), ["hidden", "free 2"]);
+    s.end();
+}
+
+#[test]
+fn a_session_ends_with_who_ended_it_and_why() {
+    // The server hangs up between two messages.
+    let s = start(Server { script: vec![Step::Update(vec![]), Step::Close], ..Server::default() });
+    s.begun();
+    assert_eq!(s.next(), Seen::Frame(Some(1)));
+    assert!(s.handle.ack_frame(1));
+    assert_eq!(s.next(), Seen::Frame(Some(2)));
+    assert_eq!(s.next(), Seen::Ended(EndReason::Server { note: None, unexpected: true }));
+    // (Told the end, the callers are told no command is taken.)
+    while !s.handle.is_finished() {
+        std::thread::yield_now();
+    }
+    assert!(!s.handle.ack_frame(2) && !s.handle.send(InputEvent::Pause) && !s.handle.resize_desktop(1, 1));
+    s.ended();
+
+    // It breaks the protocol: the error, in the user's words.
+    let s = start(Server { fault: Some(Fault::UnknownMessage), ..Server::default() });
+    s.begun();
+    let said = "the server didn't follow the RFB protocol: a message of type 250, which is none of RFB's own and of no extension it confirmed";
+    assert_eq!(s.next(), Seen::Ended(EndReason::Error(said.into())));
+    Box::new(s.handle).join();
+
+    // The sign-in: a wrong password is the server's refusal, no password at all is the user's own end.
+    let locked = || Server { security: vec![2], password: Some(b"secret".to_vec()), ..Server::default() };
+    let s = start_with(locked(), options(), Some("wrong"));
+    assert_eq!(s.next(), Seen::Asked(2, false));
+    assert!(matches!(s.next(), Seen::Ended(EndReason::Error(said)) if said.starts_with("the server didn't accept the sign-in")));
+    let s = start_with(locked(), options(), None);
+    assert_eq!(s.next(), Seen::Asked(2, false));
+    assert_eq!(s.next(), Seen::Ended(EndReason::Local));
+    let s = start_with(locked(), options(), Some("secret"));
+    assert_eq!(s.next(), Seen::Asked(2, false));
+    s.begun();
+    s.end();
+}
+
+#[test]
+fn disconnect_ends_a_sign_in_that_waits_and_a_session_in_the_middle_of_an_update() {
+    // A server that never says a word.
+    let (ours, theirs) = Server::pair();
+    let (tx, seen) = mpsc::channel();
+    let handle = Session::start(ours, options(), Recorder { tx, canvas: Arc::default(), password: None }).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    let began = std::time::Instant::now();
+    handle.disconnect();
+    assert_eq!(seen.recv_timeout(Duration::from_secs(5)).unwrap(), Seen::Ended(EndReason::Local));
+    Box::new(handle).join();
+    assert!(began.elapsed() < Duration::from_secs(2));
+    drop(theirs);
+
+    // A server, by hand, that signs us in, begins an update and stops in its pixels.
+    let (ours, mut theirs) = Server::pair();
+    let server = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let mut twelve = [0; 12];
+        theirs.write_all(b"RFB 003.008\n").unwrap();
+        theirs.read_exact(&mut twelve).unwrap();
+        // One security type, None; our choice of it; the result; ClientInit; ServerInit.
+        theirs.write_all(&[1, 1]).unwrap();
+        theirs.read_exact(&mut twelve[..1]).unwrap();
+        theirs.write_all(&[0, 0, 0, 0]).unwrap();
+        theirs.read_exact(&mut twelve[..1]).unwrap();
+        theirs.write_all(&[&[0u8, 64, 0, 48][..], &crate::PixelFormat::BGRX.bytes(), &[0, 0, 0, 1, b'x']].concat()).unwrap();
+        // An update of one Raw rectangle of 10×10, and a quarter of its pixels.
+        theirs.write_all(&[&[0u8, 0, 0, 1, 0, 0, 0, 0, 0, 10, 0, 10, 0, 0, 0, 0][..], &[7; 100]].concat()).unwrap();
+        // Then silence, until the client hangs up.
+        let mut sink = Vec::new();
+        let _ = theirs.read_to_end(&mut sink);
+    });
+    let (tx, seen) = mpsc::channel();
+    let handle = Session::start(ours, options(), Recorder { tx, canvas: Arc::default(), password: None }).unwrap();
+    let next = || seen.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(next(), Seen::Connected(64, 48, "x".into()));
+    assert_eq!((next(), next(), next()), (Seen::Caps(Capabilities::NONE), Seen::Frame(None), Seen::ClipReady));
+    assert!(seen.recv_timeout(Duration::from_millis(200)).is_err(), "the update isn't whole");
+    // Dropping the handle ends the session and waits for its thread.
+    drop(handle);
+    assert_eq!(next(), Seen::Ended(EndReason::Local));
+    server.join().unwrap();
+}
+
+#[test]
+fn the_session_runs_inside_tls_and_says_so() {
+    use crate::security::vencrypt::X509_NONE;
+    use crate::testserver::Identity;
+    let (identity, authority) = Identity::with_authority("rfb.test");
+    let server = Server { security: vec![19], vencrypt: vec![X509_NONE], identity: Some(identity), script: vec![Step::Update(vec![Draw::Raw { x: 0, y: 0, width: 64, height: 48, seed: 3 }])], ..Server::default() };
+    let opts = Options { host: "rfb.test".into(), roots: vec![authority.certificate], ..options() };
+    let s = start_with(server, opts, None);
+    s.begun();
+    assert_eq!(s.next(), Seen::Frame(Some(1)));
+    // Records hold more than one message: what TLS has read ahead is not waited for.
+    assert_eq!(s.after(1), []);
+    assert_eq!(s.handle.stats().transport, "TLS");
+    let (report, canvas) = s.end();
+    assert!(canvas.bgra == report.framebuffer);
+}

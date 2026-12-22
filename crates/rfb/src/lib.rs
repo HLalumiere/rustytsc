@@ -39,11 +39,15 @@ mod handshake;
 mod pixel;
 mod pseudo;
 pub mod security;
+pub mod session;
 mod stream;
 #[cfg(any(test, feature = "testserver"))]
 pub mod testserver;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod session_tests;
+mod transport;
 mod wire;
 
 pub use client::{encoding, latin1};
@@ -52,6 +56,8 @@ pub use error::{Error, Result};
 pub use handshake::{Options, Version};
 pub use security::ra2::ServerKey;
 pub use security::Ask;
+pub use session::{Handler, Session, SessionHandle};
+pub use transport::Transport;
 pub use stream::Certificate;
 pub use pixel::PixelFormat;
 pub use pseudo::{Cause, Confirmed, Cursor, Layout, Leds, Outcome, Screen, MAX_CURSOR_SIDE, PSEUDO};

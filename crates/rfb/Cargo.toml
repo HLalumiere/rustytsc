@@ -20,6 +20,11 @@ required-features = ["testserver"]
 [dependencies]
 # The session's own types: the picture goes out as `remote::GfxOp`s.
 remote = { path = "../remote" }
+# Monitor layouts, protocol-free: what `remote::Backend::send_layout` takes.
+layout = { path = "../layout" }
+# poll and shutdown, for the connection's thread: it waits for the socket and for the
+# other threads together.
+libc = "0.2"
 thiserror.workspace = true
 zeroize.workspace = true
 # zlib, for ZRLE and Tight: streams that last as long as the connection.
