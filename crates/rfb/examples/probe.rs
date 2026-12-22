@@ -14,12 +14,21 @@
 //!   --jpeg Q            ask Tight for JPEG of quality Q, 0 to 9
 //!   --frames N          stop after N whole updates (default: until two quiet seconds)
 //!   --ppm FILE          write the picture
+//!   --no-cursor         leave the pointer to the server to draw
+//!   --resize WxH        ask for a desktop of that size, one screen, after the first update
+//!   --scancode K,CODE   press and release a key by its scancode (hex; 0xe04d for an
+//!                       extended one) with keysym K, after the first update
+//!   --offer TEXT        say our clipboard holds this text, and give it when asked
+//!   --fetch             ask for the server's clipboard whenever it says it holds something
 //! ```
-//! It prints the handshake's outcome, each update's steps and the SHA-256 of the
-//! picture: one screen read through two encodings must give one hash.
+//! It prints the handshake's outcome, each update's steps, what the extensions bring
+//! (the pointer's shape, the screens, the keyboard's lights, the clipboard), what the
+//! server confirmed, and the SHA-256 of the picture: one screen read through two
+//! encodings must give one hash.
 use remote::{Credentials, GfxOp};
 use rfb::testserver::Canvas;
-use rfb::{Ask, Certificate, Connection, Event, Options, ServerKey};
+use rfb::clipboard::{Clip, Format, Formats};
+use rfb::{Ask, Certificate, Connection, Event, Options, Screen, ServerKey};
 use std::io::ErrorKind;
 use std::time::Duration;
 
@@ -58,6 +67,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut opts = Options { host: address.rsplit_once(':').map_or(address.as_str(), |(host, _)| host).to_owned(), ..Options::default() };
     let (mut encodings, mut frames, mut ppm) = (None, usize::MAX, None);
     let (mut quiet, mut click, mut key) = (2000, None, None);
+    let (mut resize, mut scancode, mut offer, mut fetch) = (None, None, None, false);
+    let hex = |text: &str| u32::from_str_radix(text.trim_start_matches("0x"), 16);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
@@ -76,7 +87,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let (x, y) = at.split_once(',').ok_or("--click takes X,Y")?;
                 click = Some((x.parse::<i32>()?, y.parse::<i32>()?));
             }
-            "--key" => key = Some(u32::from_str_radix(value()?.trim_start_matches("0x"), 16)?),
+            "--key" => key = Some(hex(&value()?)?),
+            "--no-cursor" => opts.cursor = false,
+            "--resize" => {
+                let size = value()?;
+                let (w, h) = size.split_once('x').ok_or("--resize takes WxH")?;
+                resize = Some((w.parse::<u16>()?, h.parse::<u16>()?));
+            }
+            "--scancode" => {
+                let pair = value()?;
+                let (keysym, code) = pair.split_once(',').ok_or("--scancode takes KEYSYM,CODE")?;
+                scancode = Some((hex(keysym)?, hex(code)?));
+            }
+            "--offer" => offer = Some(value()?),
+            "--fetch" => fetch = true,
             other => return Err(format!("unknown option {other}").into()),
         }
     }
@@ -98,7 +122,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut canvas = Canvas::default();
     canvas.apply(&c.desktop())?;
     c.request_update(false)?;
-    let mut whole = 0;
+    let (mut whole, mut offered) = (0, false);
     while whole < frames {
         match c.read() {
             Ok(Event::Frame(f)) => {
@@ -120,12 +144,70 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         c.key(keysym, false)?;
                         println!("pressed key {keysym:#x}");
                     }
+                    // The extensions' messages: each is refused here, and nothing
+                    // sent, where the server hasn't confirmed its extension.
+                    if let Some((keysym, code)) = scancode.take() {
+                        let (low, extended) = ((code & 0x7f) as u8, code >> 8 == 0xe0);
+                        match c.key_code(keysym, low, extended, true).and_then(|()| c.key_code(keysym, low, extended, false)) {
+                            Ok(()) => println!("pressed scancode {code:#x}"),
+                            Err(e) => println!("scancode: {e}"),
+                        }
+                    }
+                    if let Some((w, h)) = resize.take() {
+                        let id = c.screens().first().map_or(0, |s| s.id);
+                        match c.set_desktop_size(w, h, &[Screen { id, x: 0, y: 0, width: w, height: h, flags: 0 }]) {
+                            Ok(()) => println!("asked for a desktop of {w}×{h}"),
+                            Err(e) => println!("resize: {e}"),
+                        }
+                    }
+                    if offer.is_some() && !offered {
+                        offered = true;
+                        match c.clipboard_offer(Formats::of(&[Format::Text])) {
+                            Ok(()) => println!("offered our clipboard"),
+                            Err(e) => println!("offer: {e}"),
+                        }
+                    }
                     c.request_update(true)?;
                 }
             }
             Ok(Event::Bell) => println!("bell"),
             Ok(Event::CutText(text)) => println!("clipboard: {text:?}"),
             Ok(Event::CutTextTooLong(n)) => println!("clipboard: {n} bytes, dropped"),
+            Ok(Event::Cursor(shape)) => {
+                let count = |pick: fn(u8) -> bool| shape.bgra.chunks_exact(4).filter(|p| pick(p[3])).count();
+                println!(
+                    "pointer: {}×{}, pointing at {},{}; {} pixels opaque, {} in part, {} clear",
+                    shape.width,
+                    shape.height,
+                    shape.hot_x,
+                    shape.hot_y,
+                    count(|a| a == 255),
+                    count(|a| a > 0 && a < 255),
+                    count(|a| a == 0)
+                );
+            }
+            Ok(Event::Layout(l)) => {
+                let screens: Vec<String> = l.screens.iter().map(|s| format!("{} at {},{} {}×{}", s.id, s.x, s.y, s.width, s.height)).collect();
+                println!("screens: {:?}, {:?}, {}×{}: [{}]", l.cause, l.outcome, l.width, l.height, screens.join("; "));
+            }
+            Ok(Event::Leds(l)) => println!("lights: scroll {}, num {}, caps {}", l.scroll, l.num, l.caps),
+            Ok(Event::ClipboardFormats(formats)) => {
+                println!("clipboard holds: {:?}", formats.iter().collect::<Vec<_>>());
+                if fetch && !formats.is_empty() {
+                    c.clipboard_request(formats)?;
+                }
+            }
+            Ok(Event::ClipboardRequest(formats)) => {
+                println!("clipboard asked for: {:?}", formats.iter().collect::<Vec<_>>());
+                if let Some(text) = &offer {
+                    c.clipboard_provide(&Clip { text: Some(text.clone()), ..Clip::default() })?;
+                    println!("gave our clipboard");
+                }
+            }
+            Ok(Event::Clipboard(clip)) => {
+                let size = |data: &Option<Vec<u8>>| data.as_ref().map_or(0, Vec::len);
+                println!("clipboard data: text {:?}, {} bytes of RTF, {} of HTML, {} of bitmap", clip.text, size(&clip.rtf), size(&clip.html), size(&clip.dib));
+            }
             Ok(Event::Closed) => {
                 println!("the server hung up");
                 break;
@@ -135,6 +217,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Err(e) => return Err(e.into()),
         }
     }
+    let confirmed = c.confirmed();
+    let clipboard = confirmed.clipboard.map_or("no".to_owned(), |caps| {
+        let actions = [(caps.request, "request"), (caps.peek, "peek"), (caps.notify, "notify"), (caps.provide, "provide")];
+        format!("{:?} by {}", caps.formats.iter().collect::<Vec<_>>(), actions.iter().filter(|a| a.0).map(|a| a.1).collect::<Vec<_>>().join(", "))
+    });
+    println!("confirmed: desktop size {}, scancodes {}, clipboard {clipboard}", confirmed.desktop_size, confirmed.key_codes);
+    let (width, height) = (canvas.width, canvas.height);
+    println!("desktop at the end: {width}×{height}");
     let digest = openssl::sha::sha256(&canvas.bgra);
     println!("picture: {whole} updates, SHA-256 {}", digest.iter().map(|b| format!("{b:02x}")).collect::<String>());
     if let Some(path) = ppm {

@@ -6,8 +6,13 @@
 #
 #   scripts/rfb-servers.sh [-v] [CASE...]     -v prints each probe's lines
 #
+# Then the extensions: the pointer's shape, the desktop's size and screens, keys by
+# scancode and the keyboard's lights, the clipboard both ways.
+#
 # Needs: tigervnc-standalone-server (Xtigervnc, vncpasswd), x11vnc, openssl, xmessage,
-# xsetroot, xwininfo; ffmpeg and ffplay for a picture of many colours (else skipped).
+# xsetroot, xrandr, xev; ffmpeg and ffplay for a picture of many colours, and Python
+# with GTK 4 (python3-gi, gir1.2-gtk-4.0) for an X client with a clipboard (else
+# their cases are skipped).
 # Everything listens on this machine alone, and is stopped at the end.
 set -u
 cd "$(dirname "$0")/.."
@@ -246,6 +251,129 @@ if wanted input; then
     expect "and is released" "^KeyRelease event" "$seen"
 fi
 
+# --- Xvnc, the pointer's shape ----------------------------------------------------
+if wanted pointer; then
+    case_ pointer
+    xvnc -SecurityTypes None
+    # (A still shape: the theme's "watch" turns, a new shape many times a second.)
+    DISPLAY=":$display" xsetroot -cursor_name left_ptr
+    out="$(run "$port" --allow-none)"
+    expect "a pointer that isn't ours is the server's to draw: our own is hidden" "^pointer: 0×0" "$out"
+    out="$(run "$port" --allow-none --click 300,300)"
+    expect "once the pointer is where we put it, its shape comes, with alpha" "^pointer: [1-9][0-9]*×[1-9][0-9]*, pointing at [0-9]+,[0-9]+; [1-9][0-9]* pixels opaque, [1-9][0-9]* in part" "$out"
+    expect "an update ends at its LastRect, and the next one is read" "^picture: [2-9]" "$out"
+    out="$(run "$port" --allow-none --click 300,300 --no-cursor)"
+    refuse "left to the server, no shape comes" "^pointer:" "$out"
+    expect "and the picture does" "^picture: [1-9]" "$out"
+fi
+
+# --- Xvnc, the desktop's size and screens ------------------------------------------
+if wanted size; then
+    case_ size
+    xvnc -SecurityTypes None
+    out="$(run "$port" --allow-none)"
+    expect "the screens come with the first picture" "^screens: Server, Done, 800×600: \[[0-9]+ at 0,0 800×600\]" "$out"
+    expect "which confirms SetDesktopSize" "^confirmed: desktop size true" "$out"
+    out="$(run "$port" --allow-none --resize 1024x700)"
+    expect "our own size is taken" "^screens: Us, Done, 1024×700: \[[0-9]+ at 0,0 1024×700\]" "$out"
+    expect "and the picture has it" "^desktop at the end: 1024×700" "$out"
+    expect "as has the X display" "dimensions: +1024x700" "$(DISPLAY=":$display" xdpyinfo)"
+    # The server's own change, while we look on.
+    (sleep 0.8; DISPLAY=":$display" xrandr --output VNC-0 --mode 1280x720 >/dev/null 2>&1) &
+    changer=$!
+    out="$(run "$port" --allow-none --quiet 2500 --ppm "$dir/resized.ppm")"
+    wait "$changer"
+    expect "the server's change of size arrives" "^screens: Server, Done, 1280×720" "$out"
+    expect "and the picture follows it" "^desktop at the end: 1280×720" "$out"
+    exact="$(hash_of "$(run "$port" --allow-none --encodings 0)")"
+    if [ -n "$exact" ] && [ "$(hash_of "$out")" = "$exact" ]; then ok "the picture after the change is the one a new connection reads"; else bad "the picture after the change differs from a new connection's" "$out"; fi
+    xvnc -SecurityTypes None -AcceptSetDesktopSize=0
+    out="$(run "$port" --allow-none --resize 1024x700)"
+    expect "a server that doesn't allow it says so" "^screens: Us, Prohibited" "$out"
+    expect "and the desktop stays as it was" "^desktop at the end: 800×600" "$out"
+fi
+
+# --- Xvnc, keys by scancode and the keyboard's lights ------------------------------
+if wanted keys; then
+    case_ keys
+    picture=0
+    # (Without RawKeyboard the server goes by the keysym and never looks at the scancode.)
+    xvnc -SecurityTypes None -RawKeyboard=1
+    picture=1
+    DISPLAY=":$display" stdbuf -oL xev -geometry 200x200+20+20 >"$dir/xev.log" 2>&1 &
+    xev=$!; pids+=("$xev")
+    sleep 0.7
+    out="$(run "$port" --allow-none --click 120,130 --scancode 0,0x1e)"
+    expect "the server says it takes scancodes" "^confirmed: .*scancodes true" "$out"
+    expect "and one is sent" "^pressed scancode 0x1e" "$out"
+    run "$port" --allow-none --click 120,130 --scancode 0,0xe04d >/dev/null
+    out="$(run "$port" --allow-none --click 120,130 --scancode 0xffe5,0x3a)"
+    expect "the lights come at the start, all off" "^lights: scroll false, num false, caps false" "$out"
+    expect "and again once Caps Lock is on" "^lights: scroll false, num false, caps true" "$out"
+    out="$(run "$port" --allow-none --click 120,130 --scancode 0xffe5,0x3a)"
+    expect "a new connection is told it is on" "^lights: scroll false, num false, caps true" "$out"
+    expect "and that it is off again" "^lights: scroll false, num false, caps false" "$(tail -n +4 <<<"$out")"
+    sleep 0.3
+    kill "$xev" 2>/dev/null
+    keys="$(grep -A3 '^KeyPress event' "$dir/xev.log")"
+    expect "scancode 0x1e alone, with no keysym, is the key A" "keysym 0x61, a\)" "$keys"
+    expect "scancode 0xe0 0x4d is the right arrow" "keysym 0xff53, Right\)" "$keys"
+fi
+
+# --- Xvnc, the clipboard both ways -------------------------------------------------
+if wanted clipboard; then
+    case_ clipboard
+    cat >"$dir/clip.py" <<'EOF'
+# The X clipboard, through GTK 4: "set TEXT SECONDS" holds it, "get" prints its text.
+import sys
+import gi
+gi.require_version("Gdk", "4.0")
+gi.require_version("Gtk", "4.0")
+from gi.repository import Gdk, GLib, Gtk
+Gtk.init()
+clip = Gdk.Display.get_default().get_clipboard()
+loop = GLib.MainLoop()
+if sys.argv[1] == "set":
+    clip.set_content(Gdk.ContentProvider.new_for_bytes("text/plain;charset=utf-8", GLib.Bytes.new(sys.argv[2].encode())))
+    GLib.timeout_add(int(float(sys.argv[3]) * 1000), loop.quit)
+else:
+    def done(c, result):
+        try:
+            print("got:", repr(c.read_text_finish(result)))
+        except Exception as e:
+            print("error:", e)
+        loop.quit()
+    GLib.timeout_add(300, lambda: clip.read_text_async(None, done) and False)
+    GLib.timeout_add(5000, loop.quit)
+loop.run()
+EOF
+    clip() { env -u WAYLAND_DISPLAY DISPLAY=":$display" GDK_BACKEND=x11 python3 -I "$dir/clip.py" "$@" 2>/dev/null; }
+    if ! python3 -I -c 'import gi; gi.require_version("Gtk", "4.0"); from gi.repository import Gtk' 2>/dev/null; then
+        echo "skipped clipboard: no Python with GTK 4 for an X client with a clipboard"
+    else
+        xvnc -SecurityTypes None
+        out="$(run "$port" --allow-none)"
+        expect "the server says what its clipboard takes" "^confirmed: .*clipboard \[Text\] by request, peek, notify, provide" "$out"
+        # An X client copies while we look on: we are told, ask, and get the text.
+        (sleep 0.8; clip set "from the X side: ünïcode €
+its second line" 2) &
+        copier=$!
+        out="$(run "$port" --allow-none --quiet 2500 --fetch)"
+        wait "$copier"
+        expect "we are told the server's clipboard holds text" "^clipboard holds: \[Text\]" "$out"
+        expect "and get it when we ask, its lines ending as ours do" '^clipboard data: text Some\("from the X side: ünïcode €\\nits second line"\)' "$out"
+        # We say ours holds text; an X client pastes: we are asked, and give it.
+        (sleep 1.2; clip get >"$dir/pasted") &
+        paster=$!
+        out="$(run "$port" --allow-none --quiet 3000 --offer "from the probe: ünïcode €
+its second line")"
+        wait "$paster"
+        expect "we say ours holds text" "^offered our clipboard" "$out"
+        expect "the server asks for it when an X client pastes" "^clipboard asked for: \[Text\]" "$out"
+        expect "and the X client gets our text" "^got: 'from the probe: ünïcode €\\\\nits second line'" "$(cat "$dir/pasted")"
+    fi
+fi
+
 # --- x11vnc, serving the same display ---------------------------------------------
 if wanted x11vnc; then
     case_ x11vnc
@@ -267,6 +395,21 @@ if wanted x11vnc; then
         done
         out="$(run "$port2" --password wrong)"
         expect "the wrong password is refused" "^ended: the server didn't accept the sign-in" "$out"
+        kill "$x11" 2>/dev/null
+        # The extensions as x11vnc has them: the pointer as pixels and a mask, and the
+        # display's change of size.
+        env -u WAYLAND_DISPLAY -u XDG_SESSION_TYPE x11vnc -display ":$display" -rfbport "$port2" -localhost -rfbauth "$dir/passwd" -forever -shared -xrandr -noxdamage -quiet >"$dir/x11vnc.log" 2>&1 &
+        x11=$!; pids+=("$x11")
+        sleep 0.5
+        for _ in $(seq 50); do (exec 3<>"/dev/tcp/127.0.0.1/$port2") 2>/dev/null && break; sleep 0.1; done
+        (sleep 1; DISPLAY=":$display" xrandr --output VNC-0 --mode 1024x768 >/dev/null 2>&1) &
+        changer=$!
+        out="$(run "$port2" --password secret12 --quiet 3000 --click 300,300)"
+        wait "$changer"
+        expect "the pointer's shape comes as pixels and a mask: no pixel in part" "^pointer: [1-9][0-9]*×[1-9][0-9]*, pointing at [0-9]+,[0-9]+; [1-9][0-9]* pixels opaque, 0 in part" "$out"
+        expect "the display's change of size arrives" "^screens: Server, Done, 1024×768" "$out"
+        expect "and the picture follows it" "^desktop at the end: 1024×768" "$out"
+        expect "no scancodes for a server that never said it takes them" "^confirmed: .*scancodes false" "$out"
         kill "$x11" 2>/dev/null
     fi
 fi
