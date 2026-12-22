@@ -22,6 +22,15 @@ smoke_kill() {
     pids=$(smoke_mine "$2")
     [ -n "$pids" ] && kill "-$1" $pids 2> /dev/null
 }
+# smoke_term ERE [SECS]: TERM to this run's processes whose command line matches, then
+# until they are gone, SECS (1) at most (status 1 when there were none): a stop that
+# takes as long as the processes do, not a second each time.
+smoke_term() {
+    local i
+    smoke_kill TERM "$1" || return 1
+    for i in $(seq $(( ${2:-1} * 10 ))); do [ -z "$(smoke_mine "$1")" ] && return 0; sleep 0.1; done
+    return 0
+}
 # smoke_watchdog SECS: past SECS, the script is sent TERM (its trap stops what it
 # started). Sets WATCHDOG; `kill $WATCHDOG` takes it away, its sleep with it. One that
 # outlived its script (killed outright, with no cleanup) signals nothing: by then the
@@ -112,9 +121,16 @@ smoke_stop_sway() {
     pkill -f "sway -d -c $W/sway.cfg" 2>/dev/null
 }
 
-# click X Y [CLICKS]: click there (2: a double click), then wait a second.
-click() {
+# tap X Y [CLICKS]: click there (2: a double click) and go on: for a click whose effect
+# the next lines wait for (a line in a log, a window). The pointer's own pauses are in it
+# (vp.c): the compositor has passed the click on by the time it returns.
+tap() {
     timeout 20 "$W/vp" "$SWAY_W" "$SWAY_H" "$1" "$2" 272 "${3:-1}"
+}
+# click X Y [CLICKS]: tap, then a second, for what gives no sign to wait for (a menu
+# opening, a page changing before the next click or picture).
+click() {
+    tap "$@"
     sleep 1
 }
 
@@ -148,8 +164,8 @@ type_text() {
             *) c=${code[$ch]:-} ;;
         esac
         [ -n "$c" ] || { echo "type_text: can't type '$ch'"; return 2; }
+        # No pause between the letters: vk sends each event on its own, 30 ms apart.
         if [ -n "$shift" ]; then a+=(+42 m1 "+$c" "-$c" m0 -42); else a+=("+$c" "-$c"); fi
-        a+=(s40)
     done
     timeout 60 "$W/vk" "${a[@]}" s200
 }

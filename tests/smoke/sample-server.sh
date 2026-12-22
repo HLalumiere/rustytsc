@@ -74,9 +74,9 @@ smoke_rdp() {
 # smoke_wait FILE PATTERN [SECONDS]: wait until the file has a line matching it (grep -E).
 smoke_wait() {
     local i
-    for i in $(seq $(( ${3:-30} * 5 ))); do
+    for i in $(seq $(( ${3:-30} * 10 ))); do
         grep -aqE "$2" "$1" 2> /dev/null && return 0
-        sleep 0.2
+        sleep 0.1
     done
     return 1
 }

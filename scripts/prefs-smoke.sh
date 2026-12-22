@@ -51,7 +51,7 @@ done
 
 # Only this run's app and fake sessions (see smoke_kill).
 stop_app() {
-    smoke_kill TERM "^$BIN/rustytsc " && sleep 1
+    smoke_term "^$BIN/rustytsc "
     smoke_kill TERM "^$BIN/examples/fakesession"
 }
 # Once: a signal's trap runs it, then the exit's.
@@ -103,9 +103,17 @@ run() {
     printf '%b' "$1" > "$W/config/rustytsc/app.toml"
     shift
     GDK_BACKEND=wayland setsid nohup "$BIN/rustytsc" --new-instance --session-output=inherit --session-binary="$BIN/examples/fakesession" "$@" > "$W/app.log" 2>&1 < /dev/null &
-    sleep 4
+    started "$@"
 }
 windows() { smoke_windows | tr '\n' ';'; }
+# started [FILE]: the app is up: its first window, a file's connection where one was
+# given, then a second for whatever else would come (the checks want those windows only).
+started() {
+    local i
+    for i in $(seq 100); do [ -n "$(windows)" ] && break; sleep 0.1; done
+    [ $# = 0 ] || for i in $(seq 50); do grep -aq "^fake .*: connected" "$W/app.log" && break; sleep 0.1; done
+    sleep 1
+}
 
 # 1. to 4. The manager first, and the notification area.
 run 'start = "manager"\nminimize_to_tray = true\n'
@@ -150,7 +158,7 @@ stop_app
 printf '%b' 'start = "dialog"\nminimize_to_tray = true\nfiles_open = "window"\n' > "$W/config/rustytsc/app.toml"
 GDK_BACKEND=wayland setsid nohup "$BIN/rustytsc" --session-output=inherit --session-binary="$BIN/examples/fakesession" > "$W/app.log" 2>&1 < /dev/null &
 UNIQUE=$!
-sleep 4
+started
 DIALOG="rustytsc - Remote Desktop Connection"
 OBJ=/io/github/hlalumiere/rustytsc
 path=

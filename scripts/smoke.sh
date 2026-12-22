@@ -204,22 +204,34 @@ run_one() {
 
 T0=$SECONDS
 echo "smoke: ${#TODO[@]} script(s)${SHARD:+ of shard $SHARD}, $JOBS at once${CI_MODE:+, with the requirements of CI}; logs in $LOGS"
-if [ "$JOBS" = 1 ]; then
-    for name in "${TODO[@]}"; do run_one "$name"; done
-else
-    # Ended with us: each script's own traps stop what it started.
-    trap 'trap - INT TERM HUP; kill $(jobs -p) 2> /dev/null; wait; exit 130' INT TERM HUP
-    running=0
-    for name in "${TODO[@]}"; do
-        while [ "$running" -ge "$JOBS" ]; do
-            wait -n
-            running=$((running - 1))
+# Ended with us (an interrupt, a TERM, a hangup: a cancelled CI job): passed on to each
+# script's headless environment, which stops what the script started; then we wait for
+# them. Not to tee, which a script's last lines still go through.
+pass_on() {
+    local job p
+    trap '' INT TERM HUP
+    for job in $(jobs -p); do
+        for p in $(pgrep -P "$job"); do
+            [ "$(cat "/proc/$p/comm" 2> /dev/null)" = tee ] || kill -TERM "$p" 2> /dev/null
         done
-        run_one "$name" &
-        running=$((running + 1))
     done
     wait
-fi
+    echo "smoke: interrupted"
+    exit 130
+}
+trap pass_on INT TERM HUP
+# In the background and waited for, also one at a time: a wait is what a trap can break.
+running=0
+for name in "${TODO[@]}"; do
+    while [ "$running" -ge "$JOBS" ]; do
+        wait -n
+        running=$((running - 1))
+    done
+    run_one "$name" &
+    running=$((running + 1))
+done
+wait
+trap - INT TERM HUP
 
 # The table, here and on the run's page in CI.
 failed=0 sum=0

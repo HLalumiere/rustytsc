@@ -60,7 +60,7 @@ stop() {
     trap "" INT TERM HUP
     [ -n "${STOPPED:-}" ] && return 0; STOPPED=1
     kill "${WATCHDOG:-}" 2> /dev/null
-    smoke_kill TERM "^$BIN/rustytsc " && sleep 1
+    smoke_term "^$BIN/rustytsc "
     smoke_kill TERM "^$BIN/examples/fakesession"
     smoke_stop_sway
     [ -O "$W" ] && [ -d "$W/data" ] && "$BIN/examples/forgetdir" "$W/data" > /dev/null
@@ -87,7 +87,9 @@ export XDG_DATA_HOME=$W/data XDG_CONFIG_HOME=$W/config
 grep -q "3 connections added" "$W/import.log" || { echo "the import failed (see $W/import.log)"; stop; exit 2; }
 smoke_start_sway < /dev/null || { stop; exit 2; }
 GDK_BACKEND=wayland setsid nohup "$BIN/rustytsc" --new-instance --session-output=inherit --session-binary="$BIN/examples/fakesession" --manager > "$W/app.log" 2>&1 < /dev/null &
-sleep 4
+# The manager's window, then a second for its rows to be laid out.
+for _ in $(seq 100); do smoke_windows | grep -qxF "rustytsc - Connection Manager" && break; sleep 0.1; done
+sleep 1
 
 # The tree's rows and the tab bar's buttons (full-size output pixels).
 ROW_Y=(114 152 190)

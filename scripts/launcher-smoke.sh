@@ -85,8 +85,8 @@ stop() {
     trap "" INT TERM HUP
     [ -n "${STOPPED:-}" ] && return 0; STOPPED=1
     kill "${WATCHDOG:-}" 2> /dev/null
-    smoke_kill TERM "^$BIN/rustytsc( |$)" && sleep 1
-    smoke_kill TERM "^($BIN/rustytsc-session|$FAKE) " && sleep 1
+    smoke_term "^$BIN/rustytsc( |$)"
+    smoke_term "^($BIN/rustytsc-session|$FAKE) "
     smoke_kill KILL "$OURS"
     smoke_stop_server
     smoke_stop_sway

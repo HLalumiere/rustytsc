@@ -91,8 +91,8 @@ stop() {
     trap "" INT TERM HUP
     [ -n "${STOPPED:-}" ] && return 0; STOPPED=1
     kill "${WATCHDOG:-}" 2> /dev/null
-    smoke_kill TERM "^$BIN/rustytsc " && sleep 1
-    smoke_kill TERM "^$BIN/rustytsc-session " && sleep 1
+    smoke_term "^$BIN/rustytsc "
+    smoke_term "^$BIN/rustytsc-session "
     smoke_kill KILL "^$BIN/rustytsc( |-session )"
     smoke_kill TERM "^(timeout [0-9]+ )?$W/v[kp] "
     rt_stop_server

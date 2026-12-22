@@ -219,8 +219,9 @@ centre() { swaymsg -t get_tree | python3 "$W/centre.py" "$APP_ID" "$([ -n "${CLI
 focus() {
     local xy
     xy=$(centre "$@") || { echo "no window for ${1:-$SPID}"; return 1; }
+    # No second after it: what follows waits for the server's lines.
     # shellcheck disable=SC2086
-    click $xy
+    tap $xy
 }
 
 # session ID FILE [--nofuse] ARGS...: rustytsc-session on rt-server with the file, the
@@ -807,7 +808,7 @@ if want F3; then
         focus
         m=$(mark "$W/rt-server.log")
         printf 'F3 local' | wl-copy
-        focus; sleep 2
+        focus; sleep 3
         n=$(srv_count "$m" "^rt-server: connection $CONN: clip client formats")
         [ "$n" = 0 ] && pass "F3: local text doesn't reach the server" || fail "F3: the session sent $n format lists"
         if cmd "$CONN" "clip offer text" "clip: no channel" && ! wl-paste -l 2> /dev/null | grep -q "^application/x-rustytsc-remote-" \
