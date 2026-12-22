@@ -11,9 +11,11 @@ use crate::Error;
 
 /// The newest plaintext format version (the JSON's `version`) read and written. 2 may
 /// hold passwords written as hex (see `password`), which a reader of 1 can't read: it
-/// says the file is from a newer rustytsc instead of calling it damaged. A directory
-/// without such a password is written as 1, which every release reads.
-pub const VERSION: u32 = 2;
+/// says the file is from a newer rustytsc instead of calling it damaged. 3 may hold
+/// connections of another protocol than RDP (and groups whose new connections are),
+/// which a reader of 2 would connect as RDP. A directory without either is written as
+/// 1, which every release reads; one with such a password and RDP alone as 2.
+pub const VERSION: u32 = 3;
 
 /// A node's id: 16 random bytes, written as a UUID (version 4).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -334,7 +336,13 @@ impl Serialize for Directory {
             nodes: &'a [Node],
         }
         let hex = self.nodes.iter().flat_map(|n| [&n.server, &n.gateway]).flatten().any(|c| password::needs_escape(&c.password));
-        Written { version: if hex { 2 } else { 1 }, root: self.root, nodes: &self.nodes }.serialize(s)
+        let protocols = self.nodes.iter().any(crate::resolve::other_protocol);
+        let version = match (protocols, hex) {
+            (true, _) => 3,
+            (false, true) => 2,
+            (false, false) => 1,
+        };
+        Written { version, root: self.root, nodes: &self.nodes }.serialize(s)
     }
 }
 
@@ -512,6 +520,18 @@ impl Directory {
         Ok(id)
     }
 
+    /// [`add`](Self::add) for an entry the user makes new, with nothing in it yet: a
+    /// connection starts as the protocol its group gives its new ones
+    /// ([`crate::resolve::protocol`]), named as its own.
+    pub fn add_new(&mut self, parent: NodeId, kind: Kind, name: &str) -> Result<NodeId, Error> {
+        let protocol = crate::resolve::protocol(self, parent);
+        let id = self.add(parent, kind, name)?;
+        if kind == Kind::Connection && protocol != rdpfile::catalog::Protocol::default() {
+            self.get_mut(id).expect("just added").settings.insert(rdpfile::catalog::PROTOCOL_KEY.into(), Value::Str(protocol.name().into()));
+        }
+        Ok(id)
+    }
+
     /// The position after the last of `parent`'s children (`except` left out). When the
     /// last one's is u32::MAX (only a crafted file's), the children are renumbered 0..n
     /// first, keeping their order, so the next one still goes last.
@@ -660,8 +680,9 @@ impl Directory {
         let unreadable = |e: serde_json::Error| Error::Damaged(format!("the contents aren't readable: {e}"));
         let v: Version = serde_json::from_slice(bytes).map_err(unreadable)?;
         match v.version.ok_or_else(|| Error::Damaged("the contents have no version".into()))? {
-            // 2 only adds the hex form of a password, which is read from either.
-            1 | 2 => {}
+            // 2 only adds the hex form of a password, which is read from either; 3 only
+            // what a connection's settings may say (its protocol).
+            1..=3 => {}
             // Later formats are migrated here, one step at a time.
             n => return Err(Error::UnsupportedVersion(n.min(u16::MAX as u64) as u16)),
         }
@@ -904,6 +925,43 @@ mod tests {
         assert!(matches!(Directory::from_json(b"{"), Err(Error::Damaged(_))));
         assert!(matches!(Directory::from_json(b"{}"), Err(Error::Damaged(_))));
         assert!(matches!(Directory::from_json(br#"{"version":7}"#), Err(Error::UnsupportedVersion(7))));
+    }
+
+    #[test]
+    fn the_format_number_goes_up_only_for_another_protocol() {
+        use rdpfile::catalog::{Protocol, PROTOCOL_KEY};
+        let version = |d: &Directory| serde_json::from_slice::<serde_json::Value>(&d.to_json()).unwrap()["version"].as_u64().unwrap();
+        let (first, other) = (Protocol::default(), Protocol::ALL[1]);
+        let mut d = Directory::new();
+        let g = d.add(d.root, Kind::Group, "g").unwrap();
+        let c = d.add(g, Kind::Connection, "c").unwrap();
+        d.get_mut(c).unwrap().settings.insert("full address".into(), Value::Str("host".into()));
+        assert_eq!(version(&d), 1);
+        // The first protocol named outright is still every release's.
+        d.get_mut(c).unwrap().settings.insert(PROTOCOL_KEY.into(), Value::Str(first.name().into()));
+        assert_eq!(version(&d), 1);
+        // Another protocol's connection: an older rustytsc would connect it as RDP.
+        d.get_mut(c).unwrap().settings.insert(PROTOCOL_KEY.into(), Value::Str(other.name().into()));
+        assert_eq!(version(&d), 3);
+        let read = Directory::from_json(&d.to_json()).unwrap();
+        assert_eq!((read.nodes().count(), crate::resolve::protocol(&read, c)), (3, other));
+        // Named by its address alone, by a group for its new ones, or one this rustytsc
+        // doesn't have: the same.
+        d.get_mut(c).unwrap().settings.remove(PROTOCOL_KEY);
+        assert_eq!(version(&d), 1);
+        d.get_mut(c).unwrap().settings.insert("full address".into(), Value::Str(format!("{}://host", other.name())));
+        assert_eq!(version(&d), 3);
+        d.get_mut(c).unwrap().settings.insert("full address".into(), Value::Str("host".into()));
+        d.get_mut(g).unwrap().settings.insert(PROTOCOL_KEY.into(), Value::Str(other.name().into()));
+        assert_eq!(version(&d), 3);
+        d.get_mut(g).unwrap().settings.insert(PROTOCOL_KEY.into(), Value::Str("spice".into()));
+        assert_eq!(version(&d), 3);
+        // Back to RDP alone: every release reads it again.
+        d.get_mut(g).unwrap().settings.remove(PROTOCOL_KEY);
+        assert_eq!(version(&d), 1);
+        // A release from before the protocols says "newer", as it does for a number it
+        // doesn't know; this one says so for the next.
+        assert!(matches!(Directory::from_json(br#"{"version":4}"#), Err(Error::UnsupportedVersion(4))));
     }
 
     /// A small random source for the tests below (xorshift): no dependency, the same

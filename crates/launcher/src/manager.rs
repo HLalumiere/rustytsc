@@ -491,13 +491,17 @@ impl Manager {
         self.win.set_content(Some(&crate::resize::with_grips(self.win.upcast_ref(), &view)));
     }
 
-    /// One tree row: expander, icon, name, computer; a menu on right-click; dragged to
-    /// move, dropped on to take in.
+    /// One tree row: expander, icon, name, protocol, computer; a menu on right-click;
+    /// dragged to move, dropped on to take in.
     fn row_widget(self: &Rc<Self>, item: &gtk::ListItem) -> gtk::TreeExpander {
         let expander = gtk::TreeExpander::new();
         let bx = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let icon = gtk::Image::new();
         let name = gtk::Label::builder().xalign(0.0).ellipsize(gtk::pango::EllipsizeMode::End).build();
+        // The connection's protocol, as a small label beside its name.
+        let protocol = gtk::Label::builder().valign(gtk::Align::Center).build();
+        protocol.add_css_class("protocol-tag");
+        protocol.add_css_class("dim-label");
         let host = gtk::Label::builder().xalign(0.0).hexpand(true).ellipsize(gtk::pango::EllipsizeMode::End).build();
         host.add_css_class("dim-label");
         host.add_css_class("caption");
@@ -507,6 +511,7 @@ impl Manager {
         state.set_tooltip_text(Some("Connected"));
         bx.append(&icon);
         bx.append(&name);
+        bx.append(&protocol);
         bx.append(&host);
         bx.append(&state);
         expander.set_child(Some(&bx));
@@ -594,7 +599,7 @@ impl Manager {
             c = w.next_sibling();
             kids.push(w);
         }
-        let [icon, name, host, state] = kids.as_slice() else { return };
+        let [icon, name, protocol, host, state] = kids.as_slice() else { return };
         let Some(l) = self.launcher() else { return };
         let store = l.store();
         let Some(s) = store.as_ref() else { return };
@@ -610,6 +615,12 @@ impl Manager {
             Kind::Connection => computer(&s.dir, id),
             Kind::Group => String::new(),
         };
+        if let Some(t) = protocol.downcast_ref::<gtk::Label>() {
+            let p = crate::model::entry_protocol(&s.dir, id);
+            t.set_text(p.label());
+            t.set_tooltip_text(Some(&format!("A {} connection", p.label())));
+            t.set_visible(n.kind == Kind::Connection);
+        }
         // While searching, the list is flat: show where each one lives.
         let detail = if searching {
             let path = s.dir.path(id);
@@ -787,6 +798,7 @@ impl Manager {
             Kind::Connection => {
                 let c = computer(&s.dir, id);
                 row("Computer", if c.is_empty() { "(not set)" } else { &c }, resolve::setting(&s.dir, id, "full address").and_then(|(_, o)| origin(o)));
+                row("Protocol", crate::model::entry_protocol(&s.dir, id).label(), None);
                 if let Some((acc, o)) = resolve::credentials(&s.dir, id, directory::Account::Server) {
                     let who = if acc.domain.is_empty() || acc.user.contains(['\\', '@']) { acc.user.clone() } else { format!("{}\\{}", acc.domain, acc.user) };
                     let pw = if acc.password.is_empty() { "asked when connecting" } else { "password saved" };
@@ -887,7 +899,7 @@ impl Manager {
         more.append(Some("_Rename…"), Some("win.rename"));
         more.append(Some("D_uplicate"), Some("win.duplicate"));
         if !is_group {
-            more.append(Some("Save as ._rdp File…"), Some("win.save-rdp"));
+            more.append(Some("Save as a _File…"), Some("win.save-rdp"));
         }
         more.append(Some("E_xport with a Password…"), Some("win.export"));
         more.append(Some("_Delete…"), Some("win.delete"));
@@ -960,7 +972,8 @@ impl Manager {
         ask_name(&self.window(), &format!("New {what}"), "", move |name| {
             let Some(m) = me.upgrade() else { return };
             let Some(parent) = m.target_group() else { return };
-            m.change(|d| d.add(parent, kind, &name).map(Some));
+            // (A connection starts as the protocol its group gives its new ones.)
+            m.change(|d| d.add_new(parent, kind, &name).map(Some));
             if kind == Kind::Connection {
                 // Straight to its settings.
                 glib::idle_add_local_once(move || m.edit_selected());
@@ -1325,13 +1338,19 @@ impl Manager {
     fn save_rdp_selected(self: &Rc<Self>) {
         let Some(id) = self.selected() else { return };
         let Some(l) = self.launcher() else { return };
-        let Some((name, bytes)) = l.store().as_ref().and_then(|s| s.dir.get(id).map(|n| (n.name.clone(), directory::import::to_rdp_file(&s.dir, id).to_bytes()))) else { return };
-        let fd = gtk::FileDialog::builder().title("Save as .rdp File").initial_name(format!("{name}.rdp")).build();
+        let Some((name, file)) = l.store().as_ref().and_then(|s| s.dir.get(id).map(|n| (n.name.clone(), directory::import::to_rdp_file(&s.dir, id)))) else { return };
+        // An .rdp file for an RDP connection, a .rustytsc file for another's.
+        let extension = crate::model::entry_protocol_of(&file).extension();
+        let (filters, filter) = crate::window::rdp_filters();
+        let fd = gtk::FileDialog::builder().title("Save as a File").initial_name(format!("{name}.{extension}")).filters(&filters).default_filter(&filter).build();
         let me = self.me.clone();
         fd.save(Some(&self.win), gio::Cancellable::NONE, move |r| {
             let (Ok(f), Some(m)) = (r, me.upgrade()) else { return };
             let Some(path) = f.path() else { return };
-            match crate::store::save_rdp(&path, &bytes, crate::store::Trust::Own) {
+            if let Some(why) = crate::model::save_refusal(&file, &path) {
+                return m.toast(&why);
+            }
+            match crate::store::save_rdp(&path, &file.to_bytes(), crate::store::Trust::Own) {
                 Ok(()) => {
                     m.toast(&format!("Saved as {} (without the password)", path.display()));
                 }
@@ -1779,10 +1798,11 @@ fn new_parent_text(dir: &directory::Directory, id: NodeId, before: Option<NodeId
     Some(if parent == dir.root { format!("“{}” now takes the directory's defaults", n.name) } else { format!("“{}” now takes the settings of “{}”", n.name, dir.get(parent)?.name) })
 }
 
-/// Whether a connection matches a search (lower case): its name, computer, notes or path.
+/// Whether a connection matches a search (lower case): its name, computer, protocol,
+/// notes or path.
 fn matches(dir: &directory::Directory, id: NodeId, query: &str) -> bool {
     let Some(n) = dir.get(id) else { return false };
-    let hay = format!("{} {} {} {}", n.name, computer(dir, id), n.notes, dir.path(id)).to_lowercase();
+    let hay = format!("{} {} {} {} {}", n.name, computer(dir, id), crate::model::entry_protocol(dir, id).label(), n.notes, dir.path(id)).to_lowercase();
     query.split_whitespace().all(|w| hay.contains(w))
 }
 
@@ -1890,6 +1910,12 @@ mod tests {
         assert!(matches(&d, c, "front end"));
         assert!(matches(&d, c, "production web"));
         assert!(!matches(&d, c, "database"));
+        // By its protocol too, as its label says it.
+        let (first, other) = (crate::model::entry_protocol(&d, c), crate::model::entry_protocol_of(&rdpfile::RdpFile::parse_str("full address:s:vnc://x\n")));
+        assert_ne!(first, other);
+        assert!(matches(&d, c, &first.label().to_lowercase()) && !matches(&d, c, &other.label().to_lowercase()));
+        d.get_mut(c).unwrap().settings.insert(rdpfile::catalog::PROTOCOL_KEY.into(), directory::Value::Str(other.name().into()));
+        assert!(matches(&d, c, &format!("{} web01", other.label().to_lowercase())) && !matches(&d, c, &first.label().to_lowercase()));
     }
 
     #[test]

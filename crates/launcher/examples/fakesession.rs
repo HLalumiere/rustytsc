@@ -29,6 +29,15 @@ fn name_of(args: &[String]) -> String {
         .unwrap_or_else(|| file.clone())
 }
 
+/// The file's protocol, when it isn't the first one (RDP): the checks read that the app
+/// handed it on.
+fn protocol_of(args: &[String]) -> Option<&'static str> {
+    use rdpfile::catalog::Protocol;
+    let file = args.iter().rev().find(|a| a.ends_with(".rdp"))?;
+    let p = Protocol::of_file(&rdpfile::RdpFile::parse_bytes(&std::fs::read(file).ok()?).ok()?);
+    (p != Protocol::default()).then(|| p.name())
+}
+
 /// A colour of its own (XRGB8888 as bytes B, G, R, X).
 fn colour(name: &str) -> [u8; 4] {
     let h = name.bytes().fold(2166136261u32, |h, b| (h ^ b as u32).wrapping_mul(16777619));
@@ -62,6 +71,9 @@ fn main() {
     say(&chan, ToApp::Hello { version: hostproto::VERSION, dmabuf: false, own_window: false, fullscreen: false });
     say(&chan, ToApp::Title(name.clone()));
     status(Status::Connected);
+    if let Some(p) = protocol_of(&args) {
+        log(&format!("its protocol is {p}"));
+    }
     log("connected");
 
     let fill = colour(&name);

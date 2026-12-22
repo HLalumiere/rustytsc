@@ -313,11 +313,15 @@ impl Dialog {
             let store = launcher.store();
             let s = store.as_ref()?;
             let n = s.dir.get(node)?;
-            let file = resolve::to_rdp(&s.dir, node);
+            // With what its groups set for other protocols too: choosing one of those
+            // here then shows what the entry would get.
+            let file = resolve::editable(&s.dir, node);
             let (base, from) = match n.parent {
                 Some(p) => {
+                    let base = resolve::inherited(&s.dir, node);
                     let mut from = std::collections::HashMap::new();
-                    for (k, (_, o)) in resolve::settings(&s.dir, p) {
+                    // (A setting the entry doesn't get from them has no group to name.)
+                    for (k, (_, o)) in resolve::settings(&s.dir, p).into_iter().filter(|(k, _)| base.get(k).is_some()) {
                         if let resolve::Origin::Here | resolve::Origin::From(_) = o {
                             let g = if let resolve::Origin::From(g) = o { g } else { p };
                             let gname = if g == s.dir.root { "the directory's defaults".to_string() } else { s.dir.get(g).map(|g| format!("“{}”", g.name)).unwrap_or_default() };
@@ -329,7 +333,7 @@ impl Dialog {
                         let gname = if g == s.dir.root { "the directory's defaults".to_string() } else { s.dir.get(g).map(|g| format!("“{}”", g.name)).unwrap_or_default() };
                         from.insert("username".into(), gname);
                     }
-                    (resolve::to_rdp(&s.dir, p), from)
+                    (base, from)
                 }
                 None => (RdpFile::new(), Default::default()),
             };

@@ -40,6 +40,13 @@ pub const PROTOCOL_KEY: &str = "rustytsc protocol";
 /// mstsc couldn't use (another protocol's).
 pub const EXTENSION: &str = "rustytsc";
 
+/// The protocol of a connection that names none: every `.rdp` file's.
+impl std::default::Default for Protocol {
+    fn default() -> Self {
+        Protocol::Rdp
+    }
+}
+
 impl Protocol {
     /// Those built in.
     pub const ALL: &'static [Protocol] = &[Protocol::Rdp, Protocol::Vnc];

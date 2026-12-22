@@ -20,6 +20,9 @@
 #   V1   (no live case yet: V5's) "vnc://…" typed in Computer makes the connection VNC's:
 #        the options show VNC's pages, Save As refuses an .rdp name and writes a
 #        .rustytsc file, Connect keeps the protocol in Default.rdp and the recent ones;
+#   V2   (V5's too) a VNC connection in the directory: --import of a .rustytsc file,
+#        --list says its protocol, the manager shows it (a picture), --connect hands the
+#        session its protocol, and an RDP connection beside it stays RDP;
 #   U5   a computer that can't be found: the error dialog, OK ends the app;
 #   U4   Cancel in the consent dialog: nothing connects, nothing is remembered;
 #   U24  the directory's password: set, lock, unlock with it (not the keyring), remove;
@@ -701,6 +704,7 @@ case_V1() {
     alt 49
     if wait_line "fake vnc://beta.invalid:5901: connected" 15; then
         pass "V1: Connect starts the session with the VNC address"
+        want "fake vnc://beta.invalid:5901: its protocol is vnc"
         wait_title '^beta\.invalid:5901 - rustytsc$' 10 && pass "V1: the session's window is named for the computer and its port" || fail "V1: windows: $(titles | tr '\n' ';')"
         cut -f1 "$W/V1/config/rustytsc/recent" 2> /dev/null | grep -qx "vnc://beta.invalid:5901" && pass "V1: the recent computers keep it with its protocol" \
             || fail "V1: recent has $(tr '\n\t' ';|' < "$W/V1/config/rustytsc/recent" 2> /dev/null)"
@@ -709,6 +713,50 @@ case_V1() {
     else
         fail "V1: Connect didn't start the session"; tail -5 "$LOG"
     fi
+    clean_log
+}
+
+# V2: connections of two protocols in one directory, with nothing to connect to.
+case_V2() {
+    case_dirs V2
+    printf 'rustytsc protocol:s:vnc\r\nfull address:s:gamma.invalid:5901\r\nscreen mode id:i:1\r\n' > "$W/V2/wall.rustytsc"
+    printf 'full address:s:delta.invalid\r\nscreen mode id:i:1\r\n' > "$W/V2/pc.rdp"
+    local f rc
+    for f in wall.rustytsc pc.rdp; do
+        in_case "$BIN/rustytsc" --import="$W/V2/$f" < /dev/null > "$W/V2/import-$f.log" 2>&1
+        rc=$?
+        [ $rc = 0 ] && grep -aq "1 connection added." "$W/V2/import-$f.log" && pass "V2: --import adds $f" || { fail "V2: the import of $f (exit $rc):"; cat "$W/V2/import-$f.log"; }
+    done
+    in_case timeout 10 "$BIN/rustytsc" --list < /dev/null > "$W/V2/list.out" 2> "$W/V2/list.err"
+    rc=$?
+    [ $rc = 0 ] && grep -qxF "wall  (vnc://gamma.invalid:5901)" "$W/V2/list.out" && grep -qxF "pc  (delta.invalid)" "$W/V2/list.out" \
+        && pass "V2: --list says which one is VNC, in its address" || { fail "V2: --list (exit $rc):"; cat "$W/V2/list.out" "$W/V2/list.err"; }
+    SESSION=$FAKE start_app --manager
+    if ! wait_title '^rustytsc - Connection Manager$' 15; then fail "V2: no manager"; return; fi
+    sleep 1.5; picture 1-manager
+    swaymsg '[title="^rustytsc - Connection Manager$"] kill' > /dev/null
+    ends 10
+    SESSION=$FAKE start_app --connect=wall
+    if wait_line "fake gamma.invalid:5901: connected" 15; then
+        pass "V2: --connect=wall starts its session"
+        want "fake gamma.invalid:5901: its protocol is vnc"
+        wait_title '^wall - rustytsc$' 10 && pass "V2: in its window, with the entry's name" || fail "V2: windows: $(titles | tr '\n' ';')"
+        close_session
+        ends 15
+    else
+        fail "V2: --connect=wall didn't start a session"; tail -5 "$LOG"
+    fi
+    SESSION=$FAKE start_app --connect=pc
+    if wait_line "fake delta.invalid: connected" 15; then
+        pass "V2: --connect=pc starts its session"
+        never "fake delta.invalid: its protocol is"
+        wait_title '^pc - rustytsc$' 10 || fail "V2: windows: $(titles | tr '\n' ';')"
+        close_session
+        ends 15
+    else
+        fail "V2: --connect=pc didn't start a session"; tail -5 "$LOG"
+    fi
+    never "error shown:"
     clean_log
 }
 
@@ -1387,7 +1435,7 @@ case_U10() {
 }
 
 
-for c in U13 R21 U28 U11 R15 V1 R16 U5 U4 U24 U2 U3 U1 U9 U18 U20 R7 U10 U7; do
+for c in U13 R21 U28 U11 R15 V1 V2 R16 U5 U4 U24 U2 U3 U1 U9 U18 U20 R7 U10 U7; do
     run $c || continue
     echo "--- $c"
     APP= LOG=/dev/null

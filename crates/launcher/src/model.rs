@@ -386,13 +386,30 @@ pub fn computer(f: &RdpFile) -> Option<String> {
 /// would override the port in the address.
 pub fn entry_computer(dir: &directory::Directory, id: directory::NodeId) -> Option<String> {
     let mut f = RdpFile::new();
-    for k in ["full address", "alternate full address", "server port"] {
+    for k in [catalog::PROTOCOL_KEY, "full address", "alternate full address", "server port"] {
         match directory::resolve::setting(dir, id, k) {
             Some((_, directory::resolve::Origin::Default)) | None => {}
             Some((v, _)) => f.set(k, v.to_rdp()),
         }
     }
     computer(&f)
+}
+
+/// A directory entry's protocol: a connection's own, or what a group's new connections
+/// start as.
+pub fn entry_protocol(dir: &directory::Directory, id: directory::NodeId) -> Protocol {
+    directory::resolve::protocol(dir, id)
+}
+
+/// The protocol of a connection's settings (a file's, an entry's as a file).
+pub fn entry_protocol_of(f: &RdpFile) -> Protocol {
+    Protocol::of_file(f)
+}
+
+/// [`entry_computer`] in a form that says the protocol too, as the Computer field and
+/// the command line take it (`vnc://host`); RDP's as it is.
+pub fn entry_address(dir: &directory::Directory, id: directory::NodeId) -> Option<String> {
+    entry_computer(dir, id).map(|c| entry_protocol(dir, id).named(&c))
 }
 
 /// The Computer field typed: `text` becomes the `full address`, and an `alternate full
@@ -727,6 +744,27 @@ mod tests {
         d.get_mut(pc).unwrap().settings.insert("alternate full address".into(), DV::Str("alt.example".into()));
         assert_eq!(entry_computer(&d, pc).as_deref(), Some("alt.example:4000"));
         assert_eq!(entry_computer(&d, g), None);
+    }
+
+    #[test]
+    fn an_entrys_computer_is_read_as_its_own_protocols() {
+        use directory::Value as DV;
+        let other = Protocol::ALL[1];
+        let mut d = directory::Directory::new();
+        let g = d.add(d.root, directory::Kind::Group, "Screens").unwrap();
+        d.get_mut(g).unwrap().settings.insert(catalog::PROTOCOL_KEY.into(), DV::Str(other.name().into()));
+        // Made new in the group: its protocol, whose usual port isn't said.
+        let new = d.add_new(g, directory::Kind::Connection, "wall").unwrap();
+        d.get_mut(new).unwrap().settings.insert("full address".into(), DV::Str(format!("wall.example:{}", other.default_port())));
+        assert_eq!((entry_protocol(&d, new), entry_computer(&d, new).as_deref()), (other, Some("wall.example")));
+        assert_eq!(entry_address(&d, new), Some(format!("{}://wall.example", other.name())));
+        // One that was there keeps its own (the first), whose usual port is another.
+        let old = d.add(g, directory::Kind::Connection, "pc").unwrap();
+        d.get_mut(old).unwrap().settings.insert("full address".into(), DV::Str(format!("pc.example:{}", other.default_port())));
+        assert_eq!(entry_protocol(&d, old), Protocol::ALL[0]);
+        assert_eq!(entry_computer(&d, old), Some(format!("pc.example:{}", other.default_port())));
+        assert_eq!(entry_address(&d, old), entry_computer(&d, old));
+        assert_eq!((entry_protocol(&d, g), entry_address(&d, g)), (other, None));
     }
 
     #[test]
