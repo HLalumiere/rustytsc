@@ -238,8 +238,11 @@ fn run<S: Read + Write, H: Handler>(transport: Transport<S>, opts: Options, mut 
         Err(Error::Cancelled) => EndReason::Local,
         Err(e) => EndReason::Error(e.to_string()),
     };
-    // No command is taken from here on: the callers are told so.
+    // No command is taken from here on: the callers are told so. And the server is
+    // told now, not when the handle goes: its copy of the socket would keep the
+    // connection open.
     drop(rx);
+    shut(shared.socket.as_fd());
     handler.disconnected(reason);
 }
 

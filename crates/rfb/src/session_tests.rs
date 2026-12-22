@@ -582,6 +582,10 @@ fn a_session_ends_with_who_ended_it_and_why() {
     s.begun();
     let said = "the server didn't follow the RFB protocol: a message of type 250, which is none of RFB's own and of no extension it confirmed";
     assert_eq!(s.next(), Seen::Ended(EndReason::Error(said.into())));
+    // The server sees us hang up at once, with the handle still held.
+    let began = std::time::Instant::now();
+    s.served.join().unwrap();
+    assert!(began.elapsed() < Duration::from_secs(2));
     Box::new(s.handle).join();
 
     // The sign-in: a wrong password is the server's refusal, no password at all is the user's own end.
