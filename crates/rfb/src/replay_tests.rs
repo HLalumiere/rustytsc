@@ -95,12 +95,18 @@ fn one_of_everything() -> Vec<u8> {
     let mut c = Connection::open(Tee::new(stream, Vec::new()), &opts, &mut crate::tests::Nobody).unwrap();
     c.request_update(false).unwrap();
     loop {
-        match c.read().expect("the strict server's own session") {
+        match c.read() {
             // (After its last update the server is gone, and so may the request be.)
-            Event::Frame(frame) if frame.frame_id.is_some() => drop(c.request_update(true)),
-            Event::ClipboardRequest(_) => c.clipboard_provide(&Clip { text: Some("ours".into()), ..Clip::default() }).unwrap(),
-            Event::Closed => break,
-            _ => {}
+            Ok(Event::Frame(frame)) if frame.frame_id.is_some() => drop(c.request_update(true)),
+            Ok(Event::ClipboardRequest(_)) => c.clipboard_provide(&Clip { text: Some("ours".into()), ..Clip::default() }).unwrap(),
+            Ok(Event::Closed) => break,
+            // A server that closes with our last request unread ends the stream with a
+            // reset where it would have ended it plainly: all it sent was read before.
+            // (Which of the two is a race with the server's thread; the server's report,
+            // below, says whether the session was whole.)
+            Err(crate::Error::Io(e)) if e.kind() == std::io::ErrorKind::ConnectionReset => break,
+            Ok(_) => {}
+            Err(e) => panic!("the strict server's own session: {e:?}"),
         }
     }
     let kept = c.stream().unwrap().copy().clone();
