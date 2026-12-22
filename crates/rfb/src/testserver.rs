@@ -13,10 +13,17 @@
 //! isn't ours, if the client set none). What a client should show at the end is
 //! [`Report::framebuffer`]; [`Canvas`] draws a client's GPU steps, to compare.
 //!
+//! Of the extensions (the community specification) it has what a test gives it: the
+//! pseudo-rectangles a script names ([`Draw`]), screens ([`Server::screens`]) and an
+//! Extended Clipboard ([`Server::clipboard`]). A message of an extension that the
+//! server hasn't confirmed to this client is a violation like any other.
+//!
 //! **The misbehaving mode** ([`Fault`]): a well-formed session up to one malformed or
 //! truncated message, which the client must refuse cleanly: an error, no panic, no wait,
 //! no memory spent on a length the server made up.
+use crate::clipboard::{self, Caps};
 use crate::pixel::PixelFormat;
+use crate::pseudo::Screen;
 use crate::stream::Stream;
 use remote::{GfxFrame, GfxOp};
 use std::io::{ErrorKind, Read, Write};
@@ -54,6 +61,8 @@ pub enum Step {
     /// SetColourMapEntries with this many colours: allowed at any time, and nothing to a
     /// client that asked for true colour.
     ColourMap(u16),
+    /// These bytes, as they are (a message of the Extended Clipboard, say).
+    Sent(Vec<u8>),
     /// Hang up.
     Close,
 }
@@ -71,6 +80,24 @@ pub enum Draw {
     /// `body` as a rectangle of `encoding`, which should draw `shows` (B, G, R, row after
     /// row): for what the server has no encoder for, a JPEG picture.
     Sent { x: u16, y: u16, width: u16, height: u16, encoding: i32, body: Vec<u8>, shows: Vec<[u8; 3]> },
+    /// The pointer's shape ("Cursor"): `bgra` as a client should report it, each pixel's
+    /// alpha 255 or 0. It goes out as pixels and a mask.
+    Cursor { hot: (u16, u16), width: u16, height: u16, bgra: Vec<u8> },
+    /// The pointer's shape with alpha ("Cursor With Alpha"), in Raw: `rgba` is what goes
+    /// out, its colours already multiplied.
+    CursorAlpha { hot: (u16, u16), width: u16, height: u16, rgba: Vec<u8> },
+    /// The desktop has a new size ("DesktopSize"), and a new picture, a pattern of `seed`.
+    Size { width: u16, height: u16, seed: u32 },
+    /// The desktop's size and screens ("ExtendedDesktopSize"), with who changed them
+    /// (0 the server, 1 this client, 2 another) and how it went (0 for done). Unless it
+    /// is this client's request that failed, the server's desktop becomes that.
+    Layout { cause: u16, status: u16, width: u16, height: u16, screens: Vec<Screen>, seed: u32 },
+    /// The server takes QEMU's extended key event.
+    KeyCodes,
+    /// The keyboard's lights ("LED State"): a bit each for scroll, num and caps lock.
+    Leds(u8),
+    /// The update ends here ("LastRect"): one with this in it announces 65535 rectangles.
+    Last,
 }
 
 /// What a rectangle is painted with: each kind suits other paths of an encoding.
@@ -145,7 +172,7 @@ pub enum Fault {
     CopyFromOutside,
     /// An update that announces three rectangles and holds one.
     TruncatedUpdate,
-    /// A clipboard text that claims 4 GiB and holds a kilobyte.
+    /// A clipboard text that claims 2 GiB and holds a kilobyte.
     HugeCutText,
     /// A colour map that stops short.
     TruncatedColourMap,
@@ -165,6 +192,34 @@ pub enum Fault {
     ZrleGarbage,
     /// A ZRLE rectangle of 4×4 pixels whose kilobyte inflates to a megabyte.
     ZrleBomb,
+    /// A rectangle of a pseudo-encoding that is written down, and that we don't ask for.
+    UnaskedPseudo,
+    /// A rectangle of a pseudo-encoding that has none (the Extended Clipboard's).
+    PseudoWithoutRectangle,
+    /// A pointer shape of 2000×2000 pixels.
+    CursorHuge,
+    /// A pointer shape that stops in its pixels.
+    CursorTruncated,
+    /// A pointer shape with alpha in ZRLE.
+    CursorAlphaEncoded,
+    /// A desktop that grows to 65535×65535.
+    ResizeHuge,
+    /// A desktop that shrinks to nothing.
+    ResizeEmpty,
+    /// A screen that passes its desktop's edge.
+    ScreenOutside,
+    /// Two screens with one number.
+    ScreensTwice,
+    /// Two screens announced, one sent.
+    ScreensTruncated,
+    /// A message of the Extended Clipboard from a server that never said it has one.
+    ClipboardBeforeCaps,
+    /// An extended clipboard message of one byte.
+    ClipboardShort,
+    /// A clipboard message that both asks and tells.
+    ClipboardTwoActions,
+    /// Clipboard data that isn't zlib's.
+    ClipboardGarbage,
 }
 
 /// A message the client sent after ClientInit.
@@ -176,6 +231,12 @@ pub enum Message {
     Key { keysym: u32, down: bool },
     Pointer { buttons: u8, x: u16, y: u16 },
     CutText(Vec<u8>),
+    SetDesktopSize { width: u16, height: u16, screens: Vec<Screen> },
+    /// QEMU's extended key event.
+    KeyCode { keysym: u32, keycode: u32, down: bool },
+    /// A message of the Extended Clipboard: its flags, and what follows them (data as
+    /// it is once inflated).
+    Clipboard { flags: u32, content: Vec<u8> },
 }
 
 /// What the server saw.
@@ -253,6 +314,15 @@ pub struct Server {
     pub seed: u32,
     pub script: Vec<Step>,
     pub fault: Option<Fault>,
+    /// The desktop's screens, for a server with ExtendedDesktopSize: it reports them
+    /// with every whole picture a client that asked for the extension gets, and takes
+    /// SetDesktopSize from then on.
+    pub screens: Option<Vec<Screen>>,
+    /// How a SetDesktopSize goes: the status it is answered with (0: it is done).
+    pub resize_status: u16,
+    /// What the server's Extended Clipboard takes, for a server that has one: it says
+    /// so after each SetEncodings that names the extension.
+    pub clipboard: Option<Caps>,
 }
 
 impl Default for Server {
@@ -288,6 +358,9 @@ impl Default for Server {
             seed: 1,
             script: Vec::new(),
             fault: None,
+            screens: None,
+            resize_status: 0,
+            clipboard: None,
         }
     }
 }
@@ -901,6 +974,20 @@ struct Session {
     /// Tight's four, and how many Tight rectangles went out.
     tight: [flate2::Compress; 4],
     tight_sent: usize,
+    /// The desktop's screens, for a server that has them.
+    screens: Option<Vec<Screen>>,
+    /// What this client was told: the screens, that keys go by scancode, and what the
+    /// clipboard takes.
+    told_screens: bool,
+    told_key_codes: bool,
+    told_clipboard: Option<Caps>,
+}
+
+/// What follows an ExtendedDesktopSize rectangle's header: the screens.
+fn screens_body(screens: &[Screen]) -> Vec<u8> {
+    let mut m = vec![screens.len() as u8, 0, 0, 0];
+    screens.iter().for_each(|s| m.extend_from_slice(&s.bytes()));
+    m
 }
 
 impl Server {
@@ -934,6 +1021,10 @@ impl Server {
             zrle: flate2::Compress::new(flate2::Compression::default(), true),
             tight: [(); 4].map(|()| flate2::Compress::new(flate2::Compression::default(), true)),
             tight_sent: 0,
+            screens: self.screens.clone(),
+            told_screens: false,
+            told_key_codes: false,
+            told_clipboard: None,
         };
         let mut io = Io { stream: Stream::Plain(stream) };
         if let Err(Stop::Violation(v)) = self.serve(&mut io, &mut report, &mut session) {
@@ -984,9 +1075,62 @@ impl Server {
                     }
                     s.asked = false;
                     let mut m = vec![0, 0];
-                    m.extend_from_slice(&(draws.len() as u16).to_be_bytes());
+                    let count = if draws.contains(&Draw::Last) { u16::MAX } else { draws.len() as u16 };
+                    m.extend_from_slice(&count.to_be_bytes());
                     for d in draws {
+                        let pseudo = match d {
+                            Draw::Cursor { .. } => Some(-239),
+                            Draw::CursorAlpha { .. } => Some(-314),
+                            Draw::Size { .. } => Some(-223),
+                            Draw::Layout { .. } => Some(-308),
+                            Draw::KeyCodes => Some(-258),
+                            Draw::Leds(_) => Some(-261),
+                            Draw::Last => Some(-224),
+                            _ => None,
+                        };
+                        if let Some(e) = pseudo.filter(|e| !s.encodings.contains(e)) {
+                            return violation(format!("never asked for pseudo-encoding {e}, which the script sends"));
+                        }
                         match d.clone() {
+                            Draw::Cursor { hot, width, height, bgra } => {
+                                let (w, h) = (usize::from(width), usize::from(height));
+                                m.extend(rect(hot.0.into(), hot.1.into(), w, h, -239));
+                                bgra.chunks_exact(4).for_each(|p| wire_pixel([p[0], p[1], p[2]], &s.format, &mut m));
+                                for row in bgra.chunks_exact((w * 4).max(1)).take(h) {
+                                    let mut bits = vec![0u8; w.div_ceil(8)];
+                                    row.chunks_exact(4).enumerate().filter(|(_, p)| p[3] != 0).for_each(|(x, _)| bits[x / 8] |= 0x80 >> (x % 8));
+                                    m.extend(bits);
+                                }
+                            }
+                            Draw::CursorAlpha { hot, width, height, rgba } => {
+                                m.extend(rect(hot.0.into(), hot.1.into(), width.into(), height.into(), -314));
+                                m.extend_from_slice(&0i32.to_be_bytes());
+                                m.extend(rgba);
+                            }
+                            Draw::Size { width, height, seed } => {
+                                s.fb = Framebuffer::new(width, height, seed);
+                                m.extend(rect(0, 0, width.into(), height.into(), -223));
+                            }
+                            Draw::Layout { cause, status, width, height, screens, seed } => {
+                                m.extend(rect(cause.into(), status.into(), width.into(), height.into(), -308));
+                                m.extend(screens_body(&screens));
+                                if cause != 1 || status == 0 {
+                                    if (usize::from(width), usize::from(height)) != (s.fb.width, s.fb.height) {
+                                        s.fb = Framebuffer::new(width, height, seed);
+                                    }
+                                    s.screens = Some(screens);
+                                }
+                                s.told_screens = true;
+                            }
+                            Draw::KeyCodes => {
+                                m.extend(rect(0, 0, 0, 0, -258));
+                                s.told_key_codes = true;
+                            }
+                            Draw::Leds(state) => {
+                                m.extend(rect(0, 0, 0, 0, -261));
+                                m.push(state);
+                            }
+                            Draw::Last => m.extend(rect(0, 0, 0, 0, -224)),
                             Draw::Raw { x, y, width, height, seed } => {
                                 let (x, y, w, h) = (x.into(), y.into(), width.into(), height.into());
                                 s.fb.paint(x, y, w, h, seed);
@@ -1052,6 +1196,7 @@ impl Server {
                     m.extend((0..usize::from(*colours) * 6).map(|i| i as u8));
                     io.send(&m)?;
                 }
+                Step::Sent(bytes) => io.send(bytes)?,
                 Step::Close => return Err(Stop::End),
             }
         }
@@ -1381,7 +1526,7 @@ impl Server {
 
     /// One message of the client's (RFC 6143, 7.5), checked and answered.
     fn message<S: Read + Write>(&self, io: &mut Io<S>, report: &mut Report, s: &mut Session) -> Served<()> {
-        let (width, height) = (u32::from(self.width), u32::from(self.height));
+        let (width, height) = (s.fb.width as u32, s.fb.height as u32);
         let [kind] = io.array(true, "a message")?;
         let be16 = |b: &[u8]| u16::from_be_bytes([b[0], b[1]]);
         match kind {
@@ -1433,6 +1578,12 @@ impl Server {
                 }
                 s.encodings.clone_from(&list);
                 report.messages.push(Message::SetEncodings(list));
+                // "Extended Clipboard": what the server takes, after each SetEncodings
+                // that names it.
+                if let Some(caps) = self.clipboard.filter(|_| s.encodings.contains(&crate::encoding::EXTENDED_CLIPBOARD)) {
+                    io.send(&clipboard::caps(3, &caps))?;
+                    s.told_clipboard = Some(caps);
+                }
             }
             // 7.5.3
             3 => {
@@ -1455,8 +1606,15 @@ impl Server {
                     let (x, y, w, h) = (usize::from(x), usize::from(y), usize::from(w), usize::from(h));
                     let top = h.div_ceil(2);
                     let parts: Vec<_> = [(y, top), (y + top, h - top)].into_iter().filter(|p| p.1 > 0).collect();
+                    // "ExtendedDesktopSize": the screens go with every whole picture.
+                    let screens = s.screens.clone().filter(|_| s.encodings.contains(&-308));
                     let mut m = vec![0, 0];
-                    m.extend_from_slice(&(parts.len() as u16).to_be_bytes());
+                    m.extend_from_slice(&((parts.len() + usize::from(screens.is_some())) as u16).to_be_bytes());
+                    if let Some(screens) = screens {
+                        m.extend(rect(0, 0, s.fb.width, s.fb.height, -308));
+                        m.extend(screens_body(&screens));
+                        s.told_screens = true;
+                    }
                     for (py, ph) in parts {
                         m.extend(rect(x, py, w, ph, 0));
                         m.extend(s.fb.pixels(x, py, w, ph, &s.format));
@@ -1494,7 +1652,11 @@ impl Server {
                 if b[..3] != [0; 3] {
                     return violation("sent ClientCutText with padding that isn't zero");
                 }
-                let len = u32::from_be_bytes([b[3], b[4], b[5], b[6]]);
+                let len = i32::from_be_bytes([b[3], b[4], b[5], b[6]]);
+                if len < 0 {
+                    return self.extended_clipboard(io, report, s, len.unsigned_abs() as usize);
+                }
+                let len = len as u32;
                 if len > 16 << 20 {
                     return violation(format!("sent ClientCutText with {len} bytes of text"));
                 }
@@ -1502,8 +1664,153 @@ impl Server {
                 io.need(&mut text, len == 0, "ClientCutText")?;
                 report.messages.push(Message::CutText(text));
             }
+            // "SetDesktopSize".
+            251 => {
+                let b: [u8; 7] = io.array(false, "SetDesktopSize")?;
+                if !s.told_screens {
+                    return violation("sent SetDesktopSize to a server that hasn't said it has ExtendedDesktopSize");
+                }
+                if b[0] != 0 || b[6] != 0 {
+                    return violation("sent SetDesktopSize with padding that isn't zero");
+                }
+                let (w, h) = (be16(&b[1..]), be16(&b[3..]));
+                let mut screens: Vec<Screen> = Vec::new();
+                for _ in 0..b[5] {
+                    let screen = Screen::parse(&io.array(false, "SetDesktopSize")?);
+                    if u32::from(screen.x) + u32::from(screen.width) > u32::from(w) || u32::from(screen.y) + u32::from(screen.height) > u32::from(h) {
+                        return violation(format!("asked for a screen that isn't inside its {w}×{h} desktop: {screen:?}"));
+                    }
+                    if screens.iter().any(|other| other.id == screen.id) {
+                        return violation(format!("asked for two screens numbered {}", screen.id));
+                    }
+                    screens.push(screen);
+                }
+                if w == 0 || h == 0 {
+                    return violation(format!("asked for a desktop of {w}×{h} pixels"));
+                }
+                report.messages.push(Message::SetDesktopSize { width: w, height: h, screens: screens.clone() });
+                // The answer, at once: who asked (this client), how it went, and what
+                // was asked for.
+                let mut m = vec![0, 0, 0, 1];
+                m.extend(rect(1, self.resize_status.into(), w.into(), h.into(), -308));
+                m.extend(screens_body(&screens));
+                if self.resize_status == 0 {
+                    if (usize::from(w), usize::from(h)) != (s.fb.width, s.fb.height) {
+                        s.fb = Framebuffer::new(w, h, self.seed.wrapping_add(u32::from(w)));
+                    }
+                    s.screens = Some(screens);
+                }
+                io.send(&m)?;
+            }
+            // "QEMU Extended Key Event Message".
+            255 => {
+                let b: [u8; 11] = io.array(false, "QEMU's key event")?;
+                if !s.told_key_codes {
+                    return violation("sent QEMU's extended key event to a server that hasn't said it takes it");
+                }
+                if b[0] != 0 {
+                    return violation(format!("sent a QEMU message of kind {}, where 0 is the key event", b[0]));
+                }
+                let (down, keysym, keycode) = (be16(&b[1..]), u32::from_be_bytes([b[3], b[4], b[5], b[6]]), u32::from_be_bytes([b[7], b[8], b[9], b[10]]));
+                if down > 1 {
+                    return violation(format!("sent QEMU's key event with a down flag of {down}"));
+                }
+                if keycode == 0 || keycode > 0xff {
+                    return violation(format!("sent QEMU's key event with scancode {keycode:#x}, which is none (KeyEvent is for a key without one)"));
+                }
+                report.messages.push(Message::KeyCode { keysym, keycode, down: down == 1 });
+            }
             other => return violation(format!("sent a message of type {other}, which is none of RFB's own and of no extension the server confirmed")),
         }
+        Ok(())
+    }
+
+    /// "Extended Clipboard": a ClientCutText whose length was negative, `length` bytes
+    /// of it to come. Held to what this server said its clipboard takes.
+    fn extended_clipboard<S: Read + Write>(&self, io: &mut Io<S>, report: &mut Report, s: &mut Session, length: usize) -> Served<()> {
+        const WHAT: &str = "a message of the Extended Clipboard";
+        let Some(caps) = s.told_clipboard else {
+            return violation("sent a message of the Extended Clipboard to a server that hasn't said it has one");
+        };
+        if !(4..=(16 << 20) + 1024).contains(&length) {
+            return violation(format!("sent a message of the Extended Clipboard of {length} bytes"));
+        }
+        let flags = u32::from_be_bytes(io.array(false, WHAT)?);
+        let mut body = vec![0; length - 4];
+        io.need(&mut body, false, WHAT)?;
+        let (formats, actions) = (flags & 0xffff, flags >> 24);
+        if flags & 0xe0ff_0000 != 0 {
+            return violation(format!("sent a clipboard message with flags no text describes ({flags:#010x})"));
+        }
+        let content = if actions & 1 != 0 {
+            // What the client takes: a size for each format it names.
+            if body.len() != formats.count_ones() as usize * 4 {
+                return violation(format!("said what its clipboard takes with {} bytes for the sizes of {} formats", body.len(), formats.count_ones()));
+            }
+            body
+        } else {
+            let takes = [(2, caps.request, "a request"), (4, caps.peek, "a peek"), (8, caps.notify, "a notice"), (16, caps.provide, "data")];
+            let Some((_, taken, name)) = takes.into_iter().find(|(bit, ..)| actions == *bit) else {
+                return violation(format!("sent a clipboard message that isn't one thing to do ({flags:#010x})"));
+            };
+            if !taken {
+                return violation(format!("sent the clipboard {name}, which the server didn't say it takes"));
+            }
+            if formats & !caps.formats.bits() != 0 {
+                return violation(format!("named clipboard formats ({formats:#x}) the server didn't say it takes ({:#x})", caps.formats.bits()));
+            }
+            if actions != 16 {
+                if !body.is_empty() {
+                    return violation(format!("sent the clipboard {name} with {} bytes after its flags", body.len()));
+                }
+                body
+            } else {
+                // Data: one zlib stream, and in it a length and that many bytes for
+                // each format named, and nothing else.
+                let mut z = flate2::Decompress::new(true);
+                let mut data = Vec::with_capacity(1 << 16);
+                loop {
+                    let before = (z.total_in(), z.total_out());
+                    if z.decompress_vec(&body[z.total_in() as usize..], &mut data, flate2::FlushDecompress::Sync).is_err() {
+                        return violation("sent clipboard data that isn't zlib's");
+                    }
+                    if z.total_in() as usize == body.len() && data.len() < data.capacity() {
+                        break;
+                    }
+                    if (z.total_in(), z.total_out()) == before && data.len() < data.capacity() {
+                        return violation("sent clipboard data whose zlib stream ends early");
+                    }
+                    if data.len() > 64 << 20 {
+                        return violation("sent more than 64 MiB of clipboard data");
+                    }
+                    data.reserve(1 << 16);
+                }
+                let mut rest = &data[..];
+                for bit in (0..16).filter(|bit| formats & 1 << bit != 0) {
+                    let Some((size, after)) = rest.split_first_chunk::<4>() else {
+                        return violation("sent clipboard data that ends before the lengths of its formats");
+                    };
+                    let size = u32::from_be_bytes(*size) as usize;
+                    if size > after.len() {
+                        return violation(format!("sent clipboard data with a format of {size} bytes, and {} bytes for it", after.len()));
+                    }
+                    let (bytes, after) = after.split_at(size);
+                    // Text: UTF-8, lines ending in CR LF, a NUL at its end and only there.
+                    if bit == 0 {
+                        let bare_lf = bytes.iter().enumerate().any(|(i, b)| *b == b'\n' && (i == 0 || bytes[i - 1] != b'\r'));
+                        if std::str::from_utf8(bytes).is_err() || bytes.iter().position(|b| *b == 0) != Some(size.wrapping_sub(1)) || bare_lf {
+                            return violation(format!("sent clipboard text that isn't UTF-8 with CR LF line ends and one NUL, at its end: {bytes:?}"));
+                        }
+                    }
+                    rest = after;
+                }
+                if !rest.is_empty() {
+                    return violation(format!("sent clipboard data with {} bytes after its last format", rest.len()));
+                }
+                data
+            }
+        };
+        report.messages.push(Message::Clipboard { flags, content });
         Ok(())
     }
 
@@ -1518,7 +1825,7 @@ impl Server {
             Fault::TruncatedRaw => [update(1), rect(0, 0, 10, 10, 0), vec![7; 100]].concat(),
             Fault::CopyFromOutside => [update(1), rect(0, 0, 8, 8, 1), ((w - 7) as u16).to_be_bytes().to_vec(), vec![0, 0]].concat(),
             Fault::TruncatedUpdate => [update(3), rect(0, 0, w, 1, 0), s.fb.pixels(0, 0, w, 1, &s.format)].concat(),
-            Fault::HugeCutText => [vec![3, 0, 0, 0], u32::MAX.to_be_bytes().to_vec(), vec![b'x'; 1024]].concat(),
+            Fault::HugeCutText => [vec![3, 0, 0, 0], i32::MAX.to_be_bytes().to_vec(), vec![b'x'; 1024]].concat(),
             Fault::TruncatedColourMap => vec![1, 0, 0, 0, 0, 200, 1, 2, 3],
             Fault::TightBadKind => [update(1), rect(0, 0, 4, 4, 7), vec![0xb0, 0, 0, 0]].concat(),
             Fault::TightUnaskedJpeg => [update(1), rect(0, 0, 4, 4, 7), vec![0x90, 2, 0xff, 0xd8]].concat(),
@@ -1533,11 +1840,34 @@ impl Server {
                 z.compress_vec(&vec![0; 1 << 20], &mut bomb, flate2::FlushCompress::Sync).expect("zlib");
                 [update(1), rect(0, 0, 4, 4, 16), (bomb.len() as u32).to_be_bytes().to_vec(), bomb].concat()
             }
+            Fault::UnaskedPseudo => [update(1), rect(0, 0, 0, 0, -312), vec![0, 0, 0, 1, b'x']].concat(),
+            Fault::PseudoWithoutRectangle => [update(1), rect(0, 0, 0, 0, crate::encoding::EXTENDED_CLIPBOARD)].concat(),
+            Fault::CursorHuge => [update(1), rect(0, 0, 2000, 2000, -239), vec![0; 4096]].concat(),
+            Fault::CursorTruncated => [update(1), rect(1, 1, 8, 8, -239), vec![0; 100]].concat(),
+            Fault::CursorAlphaEncoded => [update(1), rect(0, 0, 2, 2, -314), 16i32.to_be_bytes().to_vec(), vec![0; 16]].concat(),
+            Fault::ResizeHuge => [update(1), rect(0, 0, 65535, 65535, -223)].concat(),
+            Fault::ResizeEmpty => [update(1), rect(0, 0, 0, 10, -223)].concat(),
+            Fault::ScreenOutside => {
+                let screen = Screen { id: 1, x: 0, y: 0, width: w as u16 + 1, height: h as u16, flags: 0 };
+                [update(1), rect(0, 0, w, h, -308), screens_body(&[screen])].concat()
+            }
+            Fault::ScreensTwice => {
+                let screen = Screen { id: 3, x: 0, y: 0, width: 8, height: 8, flags: 0 };
+                [update(1), rect(0, 0, w, h, -308), screens_body(&[screen, Screen { x: 8, ..screen }])].concat()
+            }
+            Fault::ScreensTruncated => {
+                let screen = Screen { id: 3, x: 0, y: 0, width: 8, height: 8, flags: 0 };
+                [update(1), rect(0, 0, w, h, -308), vec![2, 0, 0, 0], screen.bytes().to_vec()].concat()
+            }
+            Fault::ClipboardBeforeCaps => clipboard::notify(3, clipboard::Formats::of(&[clipboard::Format::Text])),
+            Fault::ClipboardShort => [vec![3, 0, 0, 0], (-1i32).to_be_bytes().to_vec(), vec![0]].concat(),
+            Fault::ClipboardTwoActions => vec![3, 0, 0, 0, 0xff, 0xff, 0xff, 0xfc, 0x0a, 0, 0, 1],
+            Fault::ClipboardGarbage => vec![3, 0, 0, 0, 0xff, 0xff, 0xff, 0xf8, 0x10, 0, 0, 1, 0xde, 0xad, 0xbe, 0xef],
             // Those of the handshake were sent there.
             _ => rect(0, 0, w, h, 0),
         };
         io.send(&bytes)?;
-        if matches!(self.fault, Some(Fault::TruncatedRaw | Fault::TruncatedUpdate | Fault::HugeCutText | Fault::TruncatedColourMap)) {
+        if matches!(self.fault, Some(Fault::TruncatedRaw | Fault::TruncatedUpdate | Fault::HugeCutText | Fault::TruncatedColourMap | Fault::CursorTruncated | Fault::ScreensTruncated)) {
             return Err(Stop::End);
         }
         io.drain()

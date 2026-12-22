@@ -41,6 +41,13 @@ pub enum Error {
     /// The user gave up at a question of the sign-in.
     #[error("the sign-in was cancelled")]
     Cancelled,
+    /// A message of an extension, where the server hasn't shown it has the extension:
+    /// nothing was sent. The caller's to avoid (`Connection::confirmed`).
+    #[error("the server hasn't said it takes {0}")]
+    NotConfirmed(&'static str),
+    /// What we were asked to send isn't something RFB has: nothing was sent.
+    #[error("rustytsc would have sent what the RFB protocol doesn't allow: {0}")]
+    Ours(String),
     /// The desktop is larger than we draw.
     #[error("the server's desktop is {width}×{height} pixels, more than rustytsc draws ({max_side} a side, {max_pixels} in all)")]
     TooLarge { width: u32, height: u32, max_side: u32, max_pixels: u64 },

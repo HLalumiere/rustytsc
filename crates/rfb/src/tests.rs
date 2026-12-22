@@ -2,12 +2,13 @@
 //! version's handshake, the refusals, and each fault of the misbehaving mode.
 use crate::security::vencrypt::{X509_NONE, X509_PLAIN, X509_VNC};
 use crate::testserver::{Canvas, Draw, Fault, Identity, Message, Picture, Refuse, Report, RsaKey, Server, Step};
-use crate::{Ask, Certificate, Connection, ServerKey, Error, Event, Options, PixelFormat, Version, ENCODINGS};
+use crate::clipboard::{self, Caps, Clip, Format, Formats};
+use crate::{Ask, Cause, Certificate, Connection, Cursor, Error, Event, Layout, Leds, Options, Outcome, PixelFormat, Screen, ServerKey, Version, ENCODINGS};
 use remote::Credentials;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 
-const OPEN: Options = Options { shared: true, allow_none: true, host: String::new(), roots: Vec::new(), jpeg: None };
+const OPEN: Options = Options { shared: true, allow_none: true, host: String::new(), roots: Vec::new(), jpeg: None, cursor: true };
 
 /// A sign-in nobody should be asked about.
 struct Nobody;
@@ -132,13 +133,15 @@ fn a_whole_session() {
     assert_eq!(report.version, Some(*b"RFB 003.008\n"));
     assert_eq!((report.chosen, report.shared), (Some(1), Some(true)));
     assert_eq!(report.format(), Some(PixelFormat::BGRX));
-    assert_eq!(report.encodings(), Some(ENCODINGS));
+    // The encodings, then the pseudo-encodings: the pointer's two, and the rest.
+    assert_eq!(report.encodings(), Some(&[ENCODINGS, &[-314, -239][..], crate::PSEUDO].concat()[..]));
+    assert_eq!(crate::PSEUDO, [-224, -223, -308, -258, -261, -1063131698]);
     let whole = |incremental| Message::UpdateRequest { incremental, x: 0, y: 0, width: 64, height: 48 };
     assert_eq!(
         report.messages,
         [
             Message::SetPixelFormat(PixelFormat::BGRX),
-            Message::SetEncodings(ENCODINGS.to_vec()),
+            Message::SetEncodings([ENCODINGS, &[-314, -239][..], crate::PSEUDO].concat()),
             whole(false),
             whole(true),
             whole(true),
@@ -684,6 +687,32 @@ fn a_misbehaving_server_is_refused_cleanly() {
         (ZrleHuge, "the server didn't follow the RFB protocol: 4294967295 compressed bytes for a ZRLE rectangle of 4×4"),
         (ZrleGarbage, "the server didn't follow the RFB protocol: compressed data that zlib can't read"),
         (ZrleBomb, "the server didn't follow the RFB protocol: more compressed data than its rectangle holds"),
+        (UnaskedPseudo, "the server didn't follow the RFB protocol: a rectangle in encoding -312, which we never asked for"),
+        (PseudoWithoutRectangle, "the server didn't follow the RFB protocol: a rectangle of pseudo-encoding -1063131698, which has no rectangle"),
+        (CursorHuge, "the server didn't follow the RFB protocol: a pointer shape of 2000×2000 pixels, where 1024 a side is the most we take"),
+        (CursorTruncated, "the server closed the connection (the pointer's shape)"),
+        (
+            CursorAlphaEncoded,
+            "the server didn't follow the RFB protocol: a pointer shape with alpha in encoding 16: rustytsc reads it as Raw alone, the one encoding sure to keep the alpha",
+        ),
+        (ResizeHuge, "the server's desktop is 65535×65535 pixels, more than rustytsc draws (16384 a side, 67108864 in all)"),
+        (ResizeEmpty, "the server didn't follow the RFB protocol: a desktop of 0×10 pixels"),
+        (ScreenOutside, "the server didn't follow the RFB protocol: a screen of 65×48 at 0,0, outside its 64×48 desktop"),
+        (ScreensTwice, "the server didn't follow the RFB protocol: two screens numbered 3"),
+        (ScreensTruncated, "the server closed the connection (the desktop's screens)"),
+        (
+            ClipboardBeforeCaps,
+            "the server didn't follow the RFB protocol: a message of the Extended Clipboard before the server said what its clipboard takes",
+        ),
+        (ClipboardShort, "the server didn't follow the RFB protocol: a message of the Extended Clipboard too short for its flags (1 of 4 bytes)"),
+        (
+            ClipboardTwoActions,
+            "the server didn't follow the RFB protocol: a clipboard message with flags 0x0a000001: not one thing to do, or one there isn't",
+        ),
+        (
+            ClipboardGarbage,
+            "the server didn't follow the RFB protocol: clipboard data that doesn't hold what its lengths say (compressed data that zlib can't read)",
+        ),
     ];
     for (fault, said) in faults {
         let began = std::time::Instant::now();
@@ -770,6 +799,290 @@ fn tall_raw_rectangles_go_to_the_gpu_in_strips() {
     }
 }
 
+// The extensions: what the pseudo-encodings bring, and what goes out only once the
+// server has confirmed it.
+
+/// The events up to the next frame, which is drawn.
+fn until_frame(c: &mut Connection<UnixStream>, canvas: &mut Canvas) -> Vec<Event> {
+    let mut events = Vec::new();
+    loop {
+        match c.read().expect("an event") {
+            Event::Frame(f) => {
+                canvas.apply(&f).expect("steps inside the desktop");
+                assert!(f.frame_id.is_some(), "an update's last part");
+                return events;
+            }
+            other => events.push(other),
+        }
+    }
+}
+
+/// The one layout before the next frame.
+fn layout(c: &mut Connection<UnixStream>, canvas: &mut Canvas) -> Layout {
+    match &until_frame(c, canvas)[..] {
+        [Event::Layout(l)] => l.clone(),
+        other => panic!("a layout was due, not {other:?}"),
+    }
+}
+
+/// A connection with the desktop's first picture drawn.
+fn opened(stream: UnixStream) -> (Connection<UnixStream>, Canvas) {
+    let c = Connection::open(stream, &OPEN, &mut Nobody).unwrap();
+    let mut canvas = Canvas::default();
+    canvas.apply(&c.desktop()).unwrap();
+    (c, canvas)
+}
+
+fn requests(report: &Report) -> Vec<(bool, u16, u16)> {
+    let request = |m: &Message| if let Message::UpdateRequest { incremental, width, height, .. } = m { Some((*incremental, *width, *height)) } else { None };
+    report.messages.iter().filter_map(request).collect()
+}
+
+#[test]
+fn pseudo_rectangles_bring_the_pointer_the_lights_and_the_end_of_an_update() {
+    // A shape of 3×2 with two pixels that are no part of it; one of 2×2 with alpha.
+    let bgra = vec![1, 2, 3, 255, 4, 5, 6, 0, 7, 8, 9, 255, 10, 11, 12, 255, 13, 14, 15, 0, 16, 17, 18, 255];
+    let rgba = vec![255, 0, 0, 255, 0, 64, 0, 128, 0, 0, 0, 0, 10, 20, 30, 255];
+    let server = Server {
+        script: vec![
+            // An update that says 65535 rectangles and ends at its LastRect.
+            Step::Update(vec![
+                Draw::Cursor { hot: (2, 1), width: 3, height: 2, bgra: bgra.clone() },
+                Draw::Raw { x: 1, y: 1, width: 9, height: 5, seed: 3 },
+                Draw::Leds(0b101),
+                Draw::CursorAlpha { hot: (0, 1), width: 2, height: 2, rgba },
+                Draw::KeyCodes,
+                Draw::Raw { x: 20, y: 30, width: 7, height: 3, seed: 4 },
+                Draw::Last,
+            ]),
+            // No shape: the pointer is hidden.
+            Step::Update(vec![Draw::Cursor { hot: (0, 0), width: 0, height: 0, bgra: vec![] }]),
+        ],
+        ..Server::default()
+    };
+    let ((canvas, events), report) = against(server, |stream| {
+        let (mut c, mut canvas) = opened(stream);
+        c.request_update(false).unwrap();
+        assert_eq!(frame(&mut c, &mut canvas), Some(1));
+        // Keys go by scancode only once the server has said it takes them.
+        assert!(matches!(c.key_code(0x61, 0x1e, false, true), Err(Error::NotConfirmed(_))));
+        c.request_update(true).unwrap();
+        let mut events = until_frame(&mut c, &mut canvas);
+        assert!(c.confirmed().key_codes && !c.confirmed().desktop_size && c.confirmed().clipboard.is_none());
+        // "a", and the right arrow of the extended set; a key without a scancode isn't one.
+        c.key_code(0x61, 0x1e, false, true).unwrap();
+        c.key_code(0xff53, 0x4d, true, false).unwrap();
+        assert!(matches!(c.key_code(0x61, 0, false, true), Err(Error::Ours(_))));
+        assert!(matches!(c.key_code(0x61, 0x80, false, true), Err(Error::Ours(_))));
+        c.request_update(true).unwrap();
+        events.extend(until_frame(&mut c, &mut canvas));
+        (canvas, events)
+    });
+    let report = report.strict();
+    assert!(report.played);
+    match &events[..] {
+        [Event::Cursor(classic), Event::Leds(leds), Event::Cursor(alpha), Event::Cursor(hidden)] => {
+            assert_eq!(*classic, Cursor { width: 3, height: 2, hot_x: 2, hot_y: 1, bgra });
+            assert_eq!(*leds, Leds { scroll: true, num: false, caps: true });
+            // Straight alpha, blue first: the half-covered green is whole again.
+            assert_eq!(*alpha, Cursor { width: 2, height: 2, hot_x: 0, hot_y: 1, bgra: vec![0, 0, 255, 255, 0, 128, 0, 128, 0, 0, 0, 0, 30, 20, 10, 255] });
+            assert_eq!(*hidden, Cursor { width: 0, height: 0, hot_x: 0, hot_y: 0, bgra: vec![] });
+        }
+        other => panic!("{other:?}"),
+    }
+    let keys: Vec<_> = report.messages.iter().filter(|m| matches!(m, Message::KeyCode { .. })).cloned().collect();
+    assert_eq!(keys, [Message::KeyCode { keysym: 0x61, keycode: 0x1e, down: true }, Message::KeyCode { keysym: 0xff53, keycode: 0xcd, down: false }]);
+    assert!(canvas.bgra == report.framebuffer, "the picture differs from the server's");
+}
+
+#[test]
+fn the_pointer_is_left_to_the_server_when_the_settings_say_so() {
+    let (_, report) = against(Server::default(), |stream| {
+        Connection::open(stream, &Options { cursor: false, ..OPEN }, &mut Nobody).unwrap();
+    });
+    assert_eq!(report.strict().encodings(), Some(&[ENCODINGS, crate::PSEUDO].concat()[..]));
+}
+
+#[test]
+fn a_desktop_that_changes_size_gets_a_new_surface_and_its_whole_picture() {
+    let server = Server {
+        script: vec![Step::Update(vec![
+            Draw::Raw { x: 0, y: 0, width: 4, height: 4, seed: 5 },
+            Draw::Size { width: 80, height: 30, seed: 9 },
+            // Inside the new desktop, and outside the old.
+            Draw::Raw { x: 70, y: 20, width: 10, height: 10, seed: 6 },
+        ])],
+        ..Server::default()
+    };
+    let (canvas, report) = against(server, |stream| {
+        let (mut c, mut canvas) = opened(stream);
+        c.request_update(false).unwrap();
+        frame(&mut c, &mut canvas);
+        c.request_update(true).unwrap();
+        assert_eq!(frame(&mut c, &mut canvas), Some(2));
+        assert_eq!((c.size(), canvas.width, canvas.height), ((80, 30), 80, 30));
+        // The new surface is empty: this request is for all of it, whatever it says.
+        c.request_update(true).unwrap();
+        frame(&mut c, &mut canvas);
+        c.request_update(true).unwrap();
+        c.pointer(0, 79, 29).unwrap();
+        canvas
+    });
+    let report = report.strict();
+    assert_eq!(requests(&report), [(false, 64, 48), (true, 64, 48), (false, 80, 30), (true, 80, 30)]);
+    assert!(canvas.bgra == report.framebuffer, "the picture differs from the server's");
+}
+
+#[test]
+fn screens_are_reported_and_changed_once_the_server_has_shown_them() {
+    let one = Screen { id: 1, x: 0, y: 0, width: 64, height: 48, flags: 0 };
+    let two = [Screen { id: 1, x: 0, y: 0, width: 50, height: 40, flags: 0 }, Screen { id: 9, x: 50, y: 0, width: 50, height: 40, flags: 0 }];
+    let server = Server { screens: Some(vec![one]), ..Server::default() };
+    let (canvas, report) = against(server, |stream| {
+        let (mut c, mut canvas) = opened(stream);
+        assert!(matches!(c.set_desktop_size(100, 40, &two), Err(Error::NotConfirmed(_))));
+        c.request_update(false).unwrap();
+        assert_eq!(layout(&mut c, &mut canvas), Layout { cause: Cause::Server, outcome: Outcome::Done, width: 64, height: 48, screens: vec![one] });
+        assert!(c.confirmed().desktop_size);
+        assert_eq!(c.screens(), [one]);
+        // What RFB hasn't isn't sent: no desktop, a screen outside it, a number twice.
+        assert!(matches!(c.set_desktop_size(0, 40, &[]), Err(Error::Ours(_))));
+        assert!(matches!(c.set_desktop_size(100, 40, &[Screen { x: 60, ..two[1] }]), Err(Error::Ours(_))));
+        assert!(matches!(c.set_desktop_size(100, 40, &[two[0], two[0]]), Err(Error::Ours(_))));
+        c.set_desktop_size(100, 40, &two).unwrap();
+        assert_eq!(layout(&mut c, &mut canvas), Layout { cause: Cause::Us, outcome: Outcome::Done, width: 100, height: 40, screens: two.to_vec() });
+        assert_eq!((c.size(), c.screens(), canvas.width, canvas.height), ((100, 40), &two[..], 100, 40));
+        // The new surface is empty: all of the picture, and with it the screens again.
+        c.request_update(true).unwrap();
+        assert_eq!(layout(&mut c, &mut canvas).cause, Cause::Server);
+        // That one changed nothing: what follows is incremental again.
+        c.request_update(true).unwrap();
+        canvas
+    });
+    let report = report.strict();
+    assert_eq!(requests(&report), [(false, 64, 48), (false, 100, 40), (true, 100, 40)]);
+    assert!(report.messages.contains(&Message::SetDesktopSize { width: 100, height: 40, screens: two.to_vec() }));
+    assert!(canvas.bgra == report.framebuffer, "the picture differs from the server's");
+}
+
+#[test]
+fn a_change_of_size_the_server_turns_down_changes_nothing() {
+    use Outcome::*;
+    let one = Screen { id: 1, x: 0, y: 0, width: 64, height: 48, flags: 0 };
+    for (status, outcome) in [(1, Prohibited), (2, OutOfResources), (3, InvalidLayout), (4, Forwarded), (77, Failed(77))] {
+        let server = Server { screens: Some(vec![one]), resize_status: status, ..Server::default() };
+        let (canvas, report) = against(server, |stream| {
+            let (mut c, mut canvas) = opened(stream);
+            c.request_update(false).unwrap();
+            layout(&mut c, &mut canvas);
+            c.set_desktop_size(100, 40, &[]).unwrap();
+            assert_eq!(layout(&mut c, &mut canvas), Layout { cause: Cause::Us, outcome, width: 100, height: 40, screens: vec![] });
+            assert_eq!((c.size(), c.screens()), ((64, 48), &[one][..]));
+            c.request_update(true).unwrap();
+            canvas
+        });
+        let report = report.strict();
+        assert_eq!(requests(&report), [(false, 64, 48), (true, 64, 48)], "{status}");
+        assert!(canvas.bgra == report.framebuffer, "{status}");
+    }
+}
+
+#[test]
+fn another_clients_change_of_size_arrives_like_the_servers() {
+    let small = Screen { id: 4, x: 0, y: 0, width: 30, height: 20, flags: 0x10 };
+    let server = Server {
+        script: vec![
+            Step::Update(vec![Draw::Layout { cause: 2, status: 0, width: 30, height: 20, screens: vec![], seed: 4 }]),
+            // A cause no text describes is the server's; a status means something only for our own request.
+            Step::Update(vec![Draw::Layout { cause: 7, status: 9, width: 30, height: 20, screens: vec![small], seed: 4 }]),
+        ],
+        ..Server::default()
+    };
+    let (canvas, report) = against(server, |stream| {
+        let (mut c, mut canvas) = opened(stream);
+        c.request_update(false).unwrap();
+        frame(&mut c, &mut canvas);
+        c.request_update(true).unwrap();
+        assert_eq!(layout(&mut c, &mut canvas), Layout { cause: Cause::Other, outcome: Outcome::Done, width: 30, height: 20, screens: vec![] });
+        assert_eq!(c.size(), (30, 20));
+        // The whole picture comes with the screens, as from any server that has them.
+        c.request_update(true).unwrap();
+        assert_eq!(layout(&mut c, &mut canvas).screens, []);
+        c.request_update(true).unwrap();
+        assert_eq!(layout(&mut c, &mut canvas), Layout { cause: Cause::Server, outcome: Outcome::Done, width: 30, height: 20, screens: vec![small] });
+        assert_eq!(c.screens(), [small]);
+        canvas
+    });
+    let report = report.strict();
+    assert_eq!(requests(&report), [(false, 64, 48), (true, 64, 48), (false, 30, 20), (true, 30, 20)]);
+    assert!(canvas.bgra == report.framebuffer, "the picture differs from the server's");
+}
+
+#[test]
+fn the_extended_clipboard_tells_asks_and_gives_both_ways() {
+    let text = Formats::of(&[Format::Text]);
+    let takes = Caps { formats: Formats::of(&[Format::Text, Format::Html]), request: true, peek: true, notify: true, provide: true, sizes: [0; 4] };
+    let theirs = Clip { text: Some("from the server\nits second line".into()), html: Some(b"<i>x</i>".to_vec()), ..Clip::default() };
+    let server = Server {
+        clipboard: Some(takes),
+        script: vec![
+            // (The update is there so the server has read our SetEncodings, and said what it takes.)
+            Step::Update(vec![]),
+            Step::Sent(clipboard::notify(3, takes.formats)),
+            Step::Sent(clipboard::provide(3, &theirs)),
+            Step::Sent(clipboard::request(3, text)),
+            Step::Sent(clipboard::peek(3)),
+            Step::Bell,
+        ],
+        ..Server::default()
+    };
+    let ((), report) = against(server, |stream| {
+        let mut c = Connection::open(stream, &OPEN, &mut Nobody).unwrap();
+        // Nothing of it before the server has said what it takes.
+        assert!(matches!(c.clipboard_offer(text), Err(Error::NotConfirmed(_))));
+        c.request_update(true).unwrap();
+        assert!(matches!(c.read().unwrap(), Event::Frame(_)));
+        assert_eq!(c.confirmed().clipboard, Some(takes));
+        assert!(matches!(c.read().unwrap(), Event::ClipboardFormats(f) if f == takes.formats));
+        // Asked for in every format: the request names those the server has.
+        c.clipboard_request(Formats::ALL).unwrap();
+        assert!(matches!(c.read().unwrap(), Event::Clipboard(clip) if clip == theirs));
+        assert!(matches!(c.read().unwrap(), Event::ClipboardRequest(f) if f == text));
+        let ours = Clip { text: Some("ours\n€".into()), rtf: Some(b"{\\rtf1}".to_vec()), ..Clip::default() };
+        c.clipboard_offer(ours.formats()).unwrap();
+        c.clipboard_provide(&ours).unwrap();
+        // The server's peek is answered on the way to the bell.
+        assert!(matches!(c.read().unwrap(), Event::Bell));
+        c.clipboard_peek().unwrap();
+    });
+    let report = report.strict();
+    assert!(report.played);
+    let sent: Vec<(u32, &[u8])> = report.messages.iter().filter_map(|m| if let Message::Clipboard { flags, content } = m { Some((*flags, &content[..])) } else { None }).collect();
+    let data = [&[0, 0, 0, 10][..], "ours\r\n€\0".as_bytes()].concat();
+    assert_eq!(
+        sent,
+        [
+            // What we take: the four formats, the four actions, nothing unasked.
+            (0x1f00_000f, &[0; 16][..]),
+            // The request, for text and HTML.
+            (0x0200_0005, &[][..]),
+            // What ours holds that the server takes: text, not the RTF.
+            (0x0800_0001, &[][..]),
+            (0x1000_0001, &data[..]),
+            // The answer to the peek, and our own.
+            (0x0800_0001, &[][..]),
+            (0x0400_0000, &[][..]),
+        ]
+    );
+}
+
+/// `data` as a zlib stream, flushed.
+fn deflated(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() + 64);
+    flate2::Compress::new(flate2::Compression::default(), true).compress_vec(data, &mut out, flate2::FlushCompress::Sync).unwrap();
+    out
+}
+
 // The strict server itself: each rule it holds a client to, broken once by hand.
 
 /// A hand-made client: a correct handshake (3.8, None), then `bytes`, then the end.
@@ -794,7 +1107,41 @@ fn by_hand(server: Server, version: &[u8; 12], choice: u8, bytes: &[u8]) -> Repo
 #[test]
 fn the_strict_server_stops_at_each_rule_broken() {
     let ok = b"RFB 003.008\n";
+    // SetEncodings with one (pseudo-)encoding, and the two requests.
+    let asks = |e: i32| [&[2u8, 0, 0, 1][..], &e.to_be_bytes()].concat();
+    let (all, changes) = (vec![3u8, 0, 0, 0, 0, 0, 0, 64, 0, 48], vec![3u8, 1, 0, 0, 0, 0, 0, 64, 0, 48]);
+    let screen = Screen { id: 1, x: 0, y: 0, width: 64, height: 48, flags: 0 };
+    let with_screens = || Server { screens: Some(vec![screen]), ..Server::default() };
+    let resized = |width, height, screens: &[Screen]| [asks(-308), all.clone(), crate::client::set_desktop_size(width, height, screens)].concat();
+    let with_keys = || Server { script: vec![Step::Update(vec![Draw::KeyCodes])], ..Server::default() };
+    let keyed = |message: [u8; 12]| [&asks(-258)[..], &changes, &message].concat();
+    // A clipboard that takes text, told and given, and no more.
+    let text = Formats::of(&[Format::Text]);
+    let with_clipboard = || Server { clipboard: Some(Caps { formats: text, request: false, peek: false, notify: true, provide: true, sizes: [0; 4] }), ..Server::default() };
+    let clipped = |message: Vec<u8>| [asks(crate::encoding::EXTENDED_CLIPBOARD), message].concat();
     let cases = vec![
+        // The extensions: nothing of one before the server has shown it has it.
+        (Server::default(), ok, 1, vec![251, 0, 0, 64, 0, 48, 0, 0], "sent SetDesktopSize to a server that hasn't said it has ExtendedDesktopSize"),
+        (with_screens(), ok, 1, [asks(-308), vec![251, 0, 0, 64, 0, 48, 0, 0]].concat(), "sent SetDesktopSize to a server that hasn't said it has ExtendedDesktopSize"),
+        (Server::default(), ok, 1, crate::client::qemu_key(0x61, 0x1e, true).to_vec(), "sent QEMU's extended key event to a server that hasn't said it takes it"),
+        (Server::default(), ok, 1, clipboard::notify(6, text), "sent a message of the Extended Clipboard to a server that hasn't said it has one"),
+        // And then only what its text allows.
+        (with_screens(), ok, 1, resized(64, 48, &[Screen { width: 65, ..screen }]), "asked for a screen that isn't inside its 64×48 desktop"),
+        (with_screens(), ok, 1, resized(64, 48, &[screen, screen]), "asked for two screens numbered 1"),
+        (with_screens(), ok, 1, resized(0, 48, &[]), "asked for a desktop of 0×48 pixels"),
+        (with_keys(), ok, 1, keyed(crate::client::qemu_key(0x61, 0, true)), "sent QEMU's key event with scancode 0x0, which is none"),
+        (with_keys(), ok, 1, keyed([255, 1, 0, 1, 0, 0, 0, 0x61, 0, 0, 0, 0x1e]), "sent a QEMU message of kind 1, where 0 is the key event"),
+        (with_keys(), ok, 1, keyed([255, 0, 0, 2, 0, 0, 0, 0x61, 0, 0, 0, 0x1e]), "sent QEMU's key event with a down flag of 2"),
+        (with_clipboard(), ok, 1, clipped(clipboard::notify(6, Formats::of(&[Format::Html]))), "named clipboard formats (0x4) the server didn't say it takes (0x1)"),
+        (with_clipboard(), ok, 1, clipped(clipboard::peek(6)), "sent the clipboard a peek, which the server didn't say it takes"),
+        (with_clipboard(), ok, 1, clipped(clipboard::message(6, 0x0a00_0001, &[])), "sent a clipboard message that isn't one thing to do (0x0a000001)"),
+        (with_clipboard(), ok, 1, clipped(clipboard::message(6, 0x0800_0001, &[1])), "sent the clipboard a notice with 1 bytes after its flags"),
+        (with_clipboard(), ok, 1, clipped(clipboard::message(6, 0x0100_0003, &[0; 4])), "said what its clipboard takes with 4 bytes for the sizes of 2 formats"),
+        (with_clipboard(), ok, 1, clipped(clipboard::message(6, 0x1000_0001, &[1, 2, 3, 4])), "sent clipboard data that isn't zlib's"),
+        (with_clipboard(), ok, 1, clipped(clipboard::message(6, 0x1000_0001, &deflated(&[0, 0, 0, 2, b'h', b'i']))), "sent clipboard text that isn't UTF-8 with CR LF line ends and one NUL, at its end"),
+        (with_clipboard(), ok, 1, clipped(clipboard::message(6, 0x1000_0001, &deflated(&[0, 0, 0, 3, b'a', b'\n', 0]))), "sent clipboard text that isn't UTF-8 with CR LF line ends and one NUL, at its end"),
+        (with_clipboard(), ok, 1, clipped(clipboard::message(6, 0x1000_0001, &deflated(&[0, 0, 0, 9, b'h', 0]))), "sent clipboard data with a format of 9 bytes, and 2 bytes for it"),
+        (with_clipboard(), ok, 1, clipped(clipboard::message(6, 0x1000_0001, &deflated(&[0, 0, 0, 2, b'h', 0, 7]))), "sent clipboard data with 1 bytes after its last format"),
         (Server::default(), b"RFB 003.009\n", 1, vec![], "answered with the version \"RFB 003.009\\n\", which isn't 3.3, 3.7 or 3.8"),
         (Server { version: *b"RFB 003.007\n", ..Server::default() }, ok, 1, vec![], "answered with version 3.8, above the server's 3.7"),
         (Server::default(), ok, 2, vec![], "chose security type 2, which wasn't offered"),
@@ -837,4 +1184,8 @@ fn the_strict_server_stops_at_each_rule_broken() {
     }
     // And a client that breaks none, by the same hand, passes.
     by_hand(Server::default(), ok, 1, &[3, 0, 0, 0, 0, 0, 0, 64, 0, 48, 5, 0, 0, 63, 0, 47]).strict();
+    by_hand(with_screens(), ok, 1, &resized(90, 60, &[Screen { width: 90, height: 60, ..screen }])).strict();
+    by_hand(with_keys(), ok, 1, &keyed(crate::client::qemu_key(0, 0xcd, false))).strict();
+    let told = by_hand(with_clipboard(), ok, 1, &clipped(clipboard::provide(6, &Clip { text: Some("a\nb".into()), ..Clip::default() }))).strict();
+    assert_eq!(told.messages.last(), Some(&Message::Clipboard { flags: 0x1000_0001, content: vec![0, 0, 0, 5, b'a', b'\r', b'\n', b'b', 0] }));
 }

@@ -1,13 +1,16 @@
 //! A connection after the handshake: the server's messages in, as events; ours out.
 use crate::client::{self, encoding};
+use crate::clipboard::{self, Clip, Formats};
 use crate::decode::{self, Decoded};
 use crate::error::{protocol, Error, Result};
 use crate::handshake::{handshake, Options, Version};
 use crate::security::Ask;
 use crate::stream::Stream;
 use crate::pixel::PixelFormat;
+use crate::pseudo::{self, Cause, Confirmed, Cursor, Layout, Leds, Outcome, Screen};
 use crate::wire::Wire;
 use remote::{GfxFrame, GfxOp, Rect, MAX_BATCH_BYTES};
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::time::Instant;
 
@@ -39,6 +42,21 @@ pub enum Event {
     CutText(String),
     /// A clipboard text of this many bytes, past [`MAX_CUT_TEXT`]: read, and dropped.
     CutTextTooLong(usize),
+    /// The pointer's shape, to draw here.
+    Cursor(Cursor),
+    /// The desktop's size and screens, as the server reports them; where the size
+    /// changed, the steps that make the new surface are in the update's frame.
+    Layout(Layout),
+    /// The keyboard's lights on the server.
+    Leds(Leds),
+    /// The server's clipboard holds these formats (the Extended Clipboard): ask for
+    /// them with [`Connection::clipboard_request`].
+    ClipboardFormats(Formats),
+    /// The server wants these formats of our clipboard: answer with
+    /// [`Connection::clipboard_provide`].
+    ClipboardRequest(Formats),
+    /// The server's clipboard, in the formats asked for.
+    Clipboard(Clip),
     /// The server closed the connection, between two messages.
     Closed,
 }
@@ -101,8 +119,19 @@ pub struct Connection<S> {
     zrle: decode::inflate::Inflater,
     /// Tight's four.
     tight: decode::tight::Tight,
-    /// The wishes that go with every SetEncodings (the JPEG quality).
-    wishes: Vec<i32>,
+    /// What goes with every SetEncodings after the encodings: the pseudo-encodings and
+    /// the JPEG quality.
+    extras: Vec<i32>,
+    /// What the server has confirmed of the extensions.
+    confirmed: Confirmed,
+    /// The desktop's screens, where the server reports them.
+    screens: Vec<Screen>,
+    /// The surface is new and empty: the next request is for all of the picture.
+    stale: bool,
+    /// What our clipboard holds, as we last told the server.
+    offered: Formats,
+    /// Events read and not handed out yet.
+    pending: VecDeque<Event>,
     next_frame: u32,
     /// Bytes of steps held before they go out mid-update (`remote::MAX_BATCH_BYTES`).
     batch_limit: usize,
@@ -117,8 +146,13 @@ impl<S: Read + Write> Connection<S> {
         let h = handshake(&mut wire, opts, ask)?;
         check_size(h.init.width, h.init.height)?;
         wire.send(&client::set_pixel_format(&PixelFormat::BGRX))?;
-        let wishes: Vec<i32> = opts.jpeg.iter().map(|q| encoding::JPEG_QUALITY_0 + i32::from((*q).min(9))).collect();
-        wire.send(&client::set_encodings(&[ENCODINGS, &wishes[..]].concat()))?;
+        let mut extras = Vec::new();
+        if opts.cursor {
+            extras.extend([encoding::CURSOR_ALPHA, encoding::CURSOR]);
+        }
+        extras.extend(pseudo::PSEUDO);
+        extras.extend(opts.jpeg.iter().map(|q| encoding::JPEG_QUALITY_0 + i32::from((*q).min(9))));
+        wire.send(&client::set_encodings(&[ENCODINGS, &extras[..]].concat()))?;
         Ok(Self {
             wire,
             version: h.version,
@@ -131,7 +165,12 @@ impl<S: Read + Write> Connection<S> {
             update: None,
             zrle: Default::default(),
             tight: decode::tight::Tight::new(opts.jpeg.is_some()),
-            wishes,
+            extras,
+            confirmed: Confirmed::default(),
+            screens: Vec::new(),
+            stale: false,
+            offered: Formats::NONE,
+            pending: VecDeque::new(),
             next_frame: 1,
             batch_limit: MAX_BATCH_BYTES,
         })
@@ -174,16 +213,16 @@ impl<S: Read + Write> Connection<S> {
     /// The steps that set up the desktop's one surface at its size: the first frame for
     /// the compositor, before any update.
     pub fn desktop(&self) -> GfxFrame {
-        let (width, height) = (u32::from(self.width), u32::from(self.height));
-        GfxFrame {
-            ops: vec![
-                GfxOp::Reset { width, height },
-                GfxOp::Create { id: SURFACE, width, height, alpha: false },
-                GfxOp::Map { id: SURFACE, x: 0, y: 0, width, height, target: (width, height) },
-            ],
-            frame_id: None,
-            started: None,
-        }
+        GfxFrame { ops: surface(self.width, self.height), frame_id: None, started: None }
+    }
+
+    /// What the server has confirmed of the extensions: what may be sent.
+    pub fn confirmed(&self) -> &Confirmed {
+        &self.confirmed
+    }
+    /// The desktop's screens, where the server reports them (ExtendedDesktopSize).
+    pub fn screens(&self) -> &[Screen] {
+        &self.screens
     }
 
     /// The stream under the security type's layers: for its owner to set a timeout on,
@@ -196,14 +235,94 @@ impl<S: Read + Write> Connection<S> {
     /// narrower choice than [`ENCODINGS`], for a tool or a test. What isn't one of ours
     /// is left out: we ask for nothing we don't decode.
     pub fn prefer(&mut self, encodings: &[i32]) -> Result<()> {
-        let ours: Vec<i32> = encodings.iter().copied().filter(|e| ENCODINGS.contains(e)).chain(self.wishes.iter().copied()).collect();
+        let ours: Vec<i32> = encodings.iter().copied().filter(|e| ENCODINGS.contains(e)).chain(self.extras.iter().copied()).collect();
         self.wire.send(&client::set_encodings(&ours))
     }
 
     /// FramebufferUpdateRequest for the whole desktop (RFC 6143, 7.5.3): `incremental`
-    /// for what changed since the last update, else all of it.
+    /// for what changed since the last update, else all of it. After the desktop's size
+    /// changed the surface is new and empty, and the request is for all of it whatever
+    /// `incremental` says.
     pub fn request_update(&mut self, incremental: bool) -> Result<()> {
+        let incremental = incremental && !std::mem::take(&mut self.stale);
         self.wire.send(&client::update_request(incremental, 0, 0, self.width, self.height))
+    }
+
+    /// SetDesktopSize: the desktop's size and screens as we would have them. The
+    /// server's answer is an [`Event::Layout`] whose cause is us. Only for a server that
+    /// has reported its layout ([`Confirmed::desktop_size`]).
+    pub fn set_desktop_size(&mut self, width: u16, height: u16, screens: &[Screen]) -> Result<()> {
+        if !self.confirmed.desktop_size {
+            return Err(Error::NotConfirmed("a change of the desktop's size"));
+        }
+        if width == 0 || height == 0 {
+            return Err(Error::Ours(format!("a desktop of {width}×{height} pixels")));
+        }
+        pseudo::check_screens(width, height, screens).map_err(Error::Ours)?;
+        self.wire.send(&client::set_desktop_size(width, height, screens))
+    }
+
+    /// A key by its XT scancode (QEMU's extended key event), for a server that takes
+    /// them ([`Confirmed::key_codes`]): `extended` for the keys whose scancode follows
+    /// 0xe0. `keysym` is the key's X keysym, or 0 where it isn't known.
+    pub fn key_code(&mut self, keysym: u32, scancode: u8, extended: bool, down: bool) -> Result<()> {
+        if !self.confirmed.key_codes {
+            return Err(Error::NotConfirmed("keys by their scancodes"));
+        }
+        if scancode == 0 || scancode > 0x7f {
+            return Err(Error::Ours(format!("a key with scancode {scancode:#04x}")));
+        }
+        self.wire.send(&client::qemu_key(keysym, scancode | if extended { 0x80 } else { 0 }, down))
+    }
+
+    /// What the server's Extended Clipboard takes, or the error of a server without it.
+    fn clipboard_caps(&self) -> Result<clipboard::Caps> {
+        self.confirmed.clipboard.ok_or(Error::NotConfirmed("the Extended Clipboard"))
+    }
+
+    /// Our clipboard changed and now holds these formats (none: it is empty). The
+    /// server asks for the data when it wants it ([`Event::ClipboardRequest`]).
+    pub fn clipboard_offer(&mut self, formats: Formats) -> Result<()> {
+        let caps = self.clipboard_caps()?;
+        if !caps.notify {
+            return Err(Error::NotConfirmed("word of what our clipboard holds"));
+        }
+        self.offered = formats;
+        self.wire.send(&clipboard::notify(6, formats.and(caps.formats)))
+    }
+
+    /// Ask what the server's clipboard holds: an [`Event::ClipboardFormats`] follows.
+    pub fn clipboard_peek(&mut self) -> Result<()> {
+        if !self.clipboard_caps()?.peek {
+            return Err(Error::NotConfirmed("a question about what its clipboard holds"));
+        }
+        self.wire.send(&clipboard::peek(6))
+    }
+
+    /// Ask for the server's clipboard in these formats: an [`Event::Clipboard`] follows.
+    pub fn clipboard_request(&mut self, formats: Formats) -> Result<()> {
+        let caps = self.clipboard_caps()?;
+        if !caps.request {
+            return Err(Error::NotConfirmed("a request for its clipboard"));
+        }
+        self.wire.send(&clipboard::request(6, formats.and(caps.formats)))
+    }
+
+    /// Our clipboard's data, in answer to [`Event::ClipboardRequest`]. Formats the
+    /// server doesn't take are left out.
+    pub fn clipboard_provide(&mut self, clip: &Clip) -> Result<()> {
+        let caps = self.clipboard_caps()?;
+        if !caps.provide {
+            return Err(Error::NotConfirmed("our clipboard's data"));
+        }
+        let takes = |f| caps.formats.has(f);
+        let clip = Clip {
+            text: clip.text.clone().filter(|_| takes(clipboard::Format::Text)),
+            rtf: clip.rtf.clone().filter(|_| takes(clipboard::Format::Rtf)),
+            html: clip.html.clone().filter(|_| takes(clipboard::Format::Html)),
+            dib: clip.dib.clone().filter(|_| takes(clipboard::Format::Dib)),
+        };
+        self.wire.send(&clipboard::provide(6, &clip))
     }
 
     /// KeyEvent: a key by its X keysym.
@@ -229,6 +348,9 @@ impl<S: Read + Write> Connection<S> {
     /// The server's next event. Blocks until there is one.
     pub fn read(&mut self) -> Result<Event> {
         loop {
+            if let Some(event) = self.pending.pop_front() {
+                return Ok(event);
+            }
             if self.update.is_none() {
                 // 7.6: the message's type.
                 match self.wire.first_u8()? {
@@ -250,7 +372,32 @@ impl<S: Read + Write> Connection<S> {
                     Some(2) => return Ok(Event::Bell),
                     Some(3) => {
                         self.wire.array::<3>("the clipboard's text")?;
-                        let len = self.wire.u32("the clipboard's text")? as usize;
+                        let len = self.wire.i32("the clipboard's text")?;
+                        // A negative length: a message of the Extended Clipboard.
+                        if len < 0 {
+                            use clipboard::Message::*;
+                            let message = clipboard::read(&mut self.wire, len.unsigned_abs() as usize)?;
+                            let caps = match (&message, self.confirmed.clipboard) {
+                                (Caps(caps), _) => *caps,
+                                (_, Some(caps)) => caps,
+                                (_, None) => return protocol("a message of the Extended Clipboard before the server said what its clipboard takes"),
+                            };
+                            match message {
+                                // What the server takes; we answer with what we take.
+                                Caps(_) => {
+                                    self.confirmed.clipboard = Some(caps);
+                                    self.wire.send(&clipboard::caps(6, &clipboard::OURS))?;
+                                }
+                                Peek if caps.notify => self.wire.send(&clipboard::notify(6, self.offered.and(caps.formats)))?,
+                                Peek => {}
+                                Request(formats) => return Ok(Event::ClipboardRequest(formats)),
+                                Notify(formats) => return Ok(Event::ClipboardFormats(formats)),
+                                Provide(clip) => return Ok(Event::Clipboard(clip)),
+                                TooLong(bytes) => return Ok(Event::CutTextTooLong(bytes)),
+                            }
+                            continue;
+                        }
+                        let len = len as usize;
                         if len > MAX_CUT_TEXT {
                             self.wire.text(len, 0, "the clipboard's text")?;
                             return Ok(Event::CutTextTooLong(len));
@@ -265,18 +412,27 @@ impl<S: Read + Write> Connection<S> {
                 continue;
             }
             if let Some(frame) = self.step()? {
-                return Ok(Event::Frame(frame));
+                self.pending.push_back(Event::Frame(frame));
             }
         }
+    }
+
+    /// The desktop has this size now: a new surface, where it isn't the old size.
+    fn resize(&mut self, u: &mut Update, width: u16, height: u16) -> Result<()> {
+        if (width, height) != (self.width, self.height) {
+            check_size(width, height)?;
+            (self.width, self.height) = (width, height);
+            self.stale = true;
+            surface(width, height).into_iter().for_each(|op| u.push(op));
+        }
+        Ok(())
     }
 
     /// One more piece of the update being read: a strip of raw pixels, or the next
     /// rectangle's start. Returns a frame once the update is whole, or once what is
     /// held has reached the batch's limit.
     fn step(&mut self) -> Result<Option<GfxFrame>> {
-        let (width, height) = (i32::from(self.width), i32::from(self.height));
-        let batch_limit = self.batch_limit;
-        let u = self.update.as_mut().expect("an update is being read");
+        let mut u = self.update.take().expect("an update is being read");
         if let Some(raw) = &mut u.raw {
             let row = raw.width as usize * PixelFormat::BYTES;
             let rows = (STRIP_BYTES / row).max(1).min(raw.rows_left as usize);
@@ -293,16 +449,87 @@ impl<S: Read + Write> Connection<S> {
             u.push(op);
         } else if u.rects_left > 0 {
             // 7.6.1: a rectangle's place, size and encoding.
-            let x = i32::from(self.wire.u16("a rectangle")?);
-            let y = i32::from(self.wire.u16("a rectangle")?);
-            let w = i32::from(self.wire.u16("a rectangle")?);
-            let h = i32::from(self.wire.u16("a rectangle")?);
+            let (x16, y16) = (self.wire.u16("a rectangle")?, self.wire.u16("a rectangle")?);
+            let (w16, h16) = (self.wire.u16("a rectangle")?, self.wire.u16("a rectangle")?);
+            let (x, y, w, h) = (i32::from(x16), i32::from(y16), i32::from(w16), i32::from(h16));
             let enc = self.wire.i32("a rectangle")?;
-            if x + w > width || y + h > height {
+            let (width, height) = (i32::from(self.width), i32::from(self.height));
+            // A pseudo-encoding's rectangle is no part of the picture: its four numbers
+            // mean what the extension says.
+            let pseudo = enc < 0 && enc != encoding::TIGHT_PNG;
+            if pseudo && !self.extras.contains(&enc) {
+                return protocol(format!("a rectangle in encoding {enc}, which we never asked for"));
+            }
+            if !pseudo && (x + w > width || y + h > height) {
                 return protocol(format!("a rectangle {w}×{h} at {x},{y}, outside its {width}×{height} desktop"));
             }
             u.rects_left -= 1;
             match enc {
+                // "LastRect": the update ends here, whatever its count said.
+                encoding::LAST_RECT => u.rects_left = 0,
+                // "DesktopSize": the desktop's new size.
+                encoding::DESKTOP_SIZE => self.resize(&mut u, w16, h16)?,
+                // "ExtendedDesktopSize": who changed what and how it went, the size,
+                // and the screens.
+                encoding::EXTENDED_DESKTOP_SIZE => {
+                    const WHAT: &str = "the desktop's screens";
+                    let [count, ..] = self.wire.array::<4>(WHAT)?;
+                    let mut screens = Vec::with_capacity(usize::from(count));
+                    for _ in 0..count {
+                        screens.push(Screen::parse(&self.wire.array(WHAT)?));
+                    }
+                    let cause = match x16 {
+                        1 => Cause::Us,
+                        2 => Cause::Other,
+                        _ => Cause::Server,
+                    };
+                    let outcome = match (cause, y16) {
+                        (Cause::Us, 1) => Outcome::Prohibited,
+                        (Cause::Us, 2) => Outcome::OutOfResources,
+                        (Cause::Us, 3) => Outcome::InvalidLayout,
+                        (Cause::Us, 4) => Outcome::Forwarded,
+                        (Cause::Us, status @ 5..) => Outcome::Failed(status),
+                        _ => Outcome::Done,
+                    };
+                    // (What a request that didn't take comes back with isn't the desktop's.)
+                    if outcome == Outcome::Done {
+                        if let Err(wrong) = pseudo::check_screens(w16, h16, &screens) {
+                            return protocol(wrong);
+                        }
+                        self.resize(&mut u, w16, h16)?;
+                        self.screens.clone_from(&screens);
+                    }
+                    self.confirmed.desktop_size = true;
+                    self.pending.push_back(Event::Layout(Layout { cause, outcome, width: w16, height: h16, screens }));
+                }
+                // "Cursor": the shape's pixels in our format, and its mask.
+                encoding::CURSOR => {
+                    pseudo::check_cursor(w16, h16)?;
+                    let mut pixels = vec![0; usize::from(w16) * usize::from(h16) * PixelFormat::BYTES];
+                    self.wire.fill(&mut pixels, "the pointer's shape")?;
+                    let mut mask = vec![0; Cursor::mask_bytes(w16, h16)];
+                    self.wire.fill(&mut mask, "the pointer's shape")?;
+                    self.pending.push_back(Event::Cursor(Cursor::classic(w16, h16, (x16, y16), &pixels, &mask)));
+                }
+                // "Cursor With Alpha": an encoding, and the shape in it.
+                encoding::CURSOR_ALPHA => {
+                    pseudo::check_cursor(w16, h16)?;
+                    let inner = self.wire.i32("the pointer's shape")?;
+                    if inner != encoding::RAW {
+                        return protocol(format!("a pointer shape with alpha in encoding {inner}: rustytsc reads it as Raw alone, the one encoding sure to keep the alpha"));
+                    }
+                    let mut rgba = vec![0; usize::from(w16) * usize::from(h16) * 4];
+                    self.wire.fill(&mut rgba, "the pointer's shape")?;
+                    self.pending.push_back(Event::Cursor(Cursor::alpha(w16, h16, (x16, y16), &rgba)));
+                }
+                // "QEMU Extended Key Event": the server takes keys by their scancodes.
+                encoding::QEMU_KEY => self.confirmed.key_codes = true,
+                // "LED State": a byte, a bit for each light.
+                encoding::LED_STATE => {
+                    let state = self.wire.u8("the keyboard's lights")?;
+                    self.pending.push_back(Event::Leds(Leds { scroll: state & 1 != 0, num: state & 2 != 0, caps: state & 4 != 0 }));
+                }
+                e if pseudo => return protocol(format!("a rectangle of pseudo-encoding {e}, which has no rectangle")),
                 // 7.7.1: width × height pixels, rows from the top.
                 encoding::RAW => {
                     if w > 0 && h > 0 {
@@ -339,19 +566,28 @@ impl<S: Read + Write> Connection<S> {
                 e => return protocol(format!("a rectangle in encoding {e}, which we never asked for")),
             }
         }
-        let u = self.update.as_mut().expect("an update is being read");
         if u.rects_left == 0 && u.raw.is_none() {
-            let u = self.update.take().expect("an update is being read");
             let frame_id = self.next_frame;
             self.next_frame = self.next_frame.wrapping_add(1);
             return Ok(Some(GfxFrame { ops: u.ops, frame_id: Some(frame_id), started: Some(u.started) }));
         }
-        if u.bytes >= batch_limit {
+        let part = (u.bytes >= self.batch_limit).then(|| {
             u.bytes = 0;
-            return Ok(Some(GfxFrame { ops: std::mem::take(&mut u.ops), frame_id: None, started: None }));
-        }
-        Ok(None)
+            GfxFrame { ops: std::mem::take(&mut u.ops), frame_id: None, started: None }
+        });
+        self.update = Some(u);
+        Ok(part)
     }
+}
+
+/// The steps that make the desktop's one surface, at this size.
+fn surface(width: u16, height: u16) -> Vec<GfxOp> {
+    let (width, height) = (u32::from(width), u32::from(height));
+    vec![
+        GfxOp::Reset { width, height },
+        GfxOp::Create { id: SURFACE, width, height, alpha: false },
+        GfxOp::Map { id: SURFACE, x: 0, y: 0, width, height, target: (width, height) },
+    ]
 }
 
 /// A desktop of this size is one we draw.

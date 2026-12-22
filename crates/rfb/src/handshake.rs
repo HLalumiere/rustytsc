@@ -64,12 +64,15 @@ pub struct Options {
     /// The JPEG quality to ask of Tight, 0 (the lowest) to 9. `None`: no JPEG, and
     /// every picture is the server's to the bit.
     pub jpeg: Option<u8>,
+    /// The pointer's shape comes to us, to draw here. Off: the server draws it into
+    /// the picture.
+    pub cursor: bool,
 }
 
 impl Default for Options {
     /// Shared, and no connection without a sign-in.
     fn default() -> Self {
-        Self { shared: true, allow_none: false, host: String::new(), roots: Vec::new(), jpeg: None }
+        Self { shared: true, allow_none: false, host: String::new(), roots: Vec::new(), jpeg: None, cursor: true }
     }
 }
 

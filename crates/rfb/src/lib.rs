@@ -31,11 +31,13 @@
 //! }
 //! ```
 mod client;
+pub mod clipboard;
 mod connection;
 mod decode;
 mod error;
 mod handshake;
 mod pixel;
+mod pseudo;
 pub mod security;
 mod stream;
 #[cfg(any(test, feature = "testserver"))]
@@ -52,3 +54,4 @@ pub use security::ra2::ServerKey;
 pub use security::Ask;
 pub use stream::Certificate;
 pub use pixel::PixelFormat;
+pub use pseudo::{Cause, Confirmed, Cursor, Layout, Leds, Outcome, Screen, MAX_CURSOR_SIDE, PSEUDO};

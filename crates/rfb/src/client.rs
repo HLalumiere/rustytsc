@@ -14,6 +14,24 @@ pub mod encoding {
     /// The lowest of the ten JPEG quality levels (a pseudo-encoding: a wish, not an
     /// encoding); the highest is nine above it.
     pub const JPEG_QUALITY_0: i32 = -32;
+
+    // Pseudo-encodings (the community specification): each says we have an extension.
+    /// The desktop's size changed.
+    pub const DESKTOP_SIZE: i32 = -223;
+    /// An update may end at a rectangle of this encoding, whatever its count said.
+    pub const LAST_RECT: i32 = -224;
+    /// The pointer's shape, to draw here: pixels and a mask.
+    pub const CURSOR: i32 = -239;
+    /// QEMU's extended key event: keys by their scancodes.
+    pub const QEMU_KEY: i32 = -258;
+    /// The keyboard's lights.
+    pub const LED_STATE: i32 = -261;
+    /// The desktop's size and its screens, and SetDesktopSize to change them.
+    pub const EXTENDED_DESKTOP_SIZE: i32 = -308;
+    /// The pointer's shape with alpha.
+    pub const CURSOR_ALPHA: i32 = -314;
+    /// The Extended Clipboard.
+    pub const EXTENDED_CLIPBOARD: i32 = 0xc0a1_e5ce_u32 as i32;
 }
 
 /// SetPixelFormat (7.5.1).
@@ -55,6 +73,24 @@ pub fn key(keysym: u32, down: bool) -> [u8; 8] {
 pub fn pointer(buttons: u8, x: u16, y: u16) -> [u8; 6] {
     let (x, y) = (x.to_be_bytes(), y.to_be_bytes());
     [5, buttons, x[0], x[1], y[0], y[1]]
+}
+
+/// SetDesktopSize ("ExtendedDesktopSize Pseudo-encoding"): the desktop's size and its
+/// screens, as we would have them.
+pub fn set_desktop_size(width: u16, height: u16, screens: &[crate::pseudo::Screen]) -> Vec<u8> {
+    let count = u8::try_from(screens.len()).expect("at most 255 screens");
+    let (w, h) = (width.to_be_bytes(), height.to_be_bytes());
+    let mut m = vec![251, 0, w[0], w[1], h[0], h[1], count, 0];
+    screens.iter().for_each(|s| m.extend_from_slice(&s.bytes()));
+    m
+}
+
+/// QEMU's extended key event ("QEMU Extended Key Event Message"): a key by its XT
+/// scancode, one byte, a key of the extended set (the 0xe0 ones) with its high bit set;
+/// and its keysym, 0 when unknown. The down flag has two bytes here.
+pub fn qemu_key(keysym: u32, keycode: u8, down: bool) -> [u8; 12] {
+    let k = keysym.to_be_bytes();
+    [255, 0, 0, u8::from(down), k[0], k[1], k[2], k[3], 0, 0, 0, keycode]
 }
 
 /// ClientCutText (7.5.6): Latin-1 text, the only kind this message carries.
@@ -113,6 +149,22 @@ mod tests {
         // XK_Return, pressed; XK_a, released.
         assert_eq!(key(0xff0d, true), [4, 1, 0, 0, 0, 0, 0xff, 0x0d]);
         assert_eq!(key(0x61, false), [4, 0, 0, 0, 0, 0, 0, 0x61]);
+    }
+
+    #[test]
+    fn the_extensions_messages() {
+        use crate::pseudo::Screen;
+        // 1280×720 with two screens side by side.
+        let screens = [Screen { id: 1, x: 0, y: 0, width: 640, height: 720, flags: 0 }, Screen { id: 7, x: 640, y: 0, width: 640, height: 720, flags: 0 }];
+        let m = set_desktop_size(1280, 720, &screens);
+        assert_eq!(m[..8], [251, 0, 5, 0, 2, 0xd0, 2, 0]);
+        assert_eq!(m[8..24], [0, 0, 0, 1, 0, 0, 0, 0, 2, 0x80, 2, 0xd0, 0, 0, 0, 0]);
+        assert_eq!(m[24..], [0, 0, 0, 7, 2, 0x80, 0, 0, 2, 0x80, 2, 0xd0, 0, 0, 0, 0]);
+        assert_eq!(set_desktop_size(800, 600, &[]), [251, 0, 3, 0x20, 2, 0x58, 0, 0]);
+        // The specification's own examples: "a" pressed, and the right arrow (0xe0 0x4d).
+        assert_eq!(qemu_key(0x61, 0x1e, true), [255, 0, 0, 1, 0, 0, 0, 0x61, 0, 0, 0, 0x1e]);
+        assert_eq!(qemu_key(0xff53, 0xcd, false), [255, 0, 0, 0, 0, 0, 0xff, 0x53, 0, 0, 0, 0xcd]);
+        assert_eq!(encoding::EXTENDED_CLIPBOARD.to_be_bytes(), [0xc0, 0xa1, 0xe5, 0xce]);
     }
 
     #[test]
