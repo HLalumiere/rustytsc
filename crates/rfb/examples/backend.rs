@@ -214,11 +214,10 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     }
     opts.host = address.rsplit_once(':').map_or(address.as_str(), |(host, _)| host).to_owned();
 
-    let stream = std::net::TcpStream::connect(&address)?;
-    stream.set_nodelay(true)?;
+    let port = address.rsplit_once(':').and_then(|(_, port)| port.parse().ok()).ok_or(format!("{address}: no port"))?;
     let canvas = Arc::new(Mutex::new(Canvas::default()));
     let (tx, told) = mpsc::channel();
-    let handle = Session::start(stream, opts, Printer { user, password, trust, canvas: canvas.clone(), tx })?;
+    let handle = Session::connect(&opts.host.clone(), port, Duration::from_secs(10), opts, Printer { user, password, trust, canvas: canvas.clone(), tx })?;
     let mut run = Run { handle, told, frames: 0, held: None, hold: false, fetch, ours: None, ended: false };
 
     // The first picture, however long the sign-in takes; then the list.

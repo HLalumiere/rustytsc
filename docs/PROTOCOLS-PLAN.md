@@ -937,6 +937,29 @@ into main when V3 is complete, on the user's go, as V1 and V2 were):
     read, what each module prepares from a file and `/v:`, and the interface test,
     which now knows VNC's names too. By hand: `--check`, a foreign protocol, an
     unreadable address, and a VNC start up to its refusal.
+- **Step 2 is built:** `rfb::Session::connect(host, port, timeout, options, handler)`
+  makes the connection on the session's own thread and returns at once, as `start`
+  does with a stream someone else made.
+  - **The way there** (`dial`): the name looked up, then each of its addresses tried
+    in turn, for up to the timeout each; the first that answers is the connection,
+    with Nagle's delay off (input is a few bytes at a time). `Handler::reached` says
+    which address it was.
+  - **Given up at any time:** neither a lookup nor a connect can be interrupted, so
+    they run on a thread of their own and the session's thread waits for its word or
+    for `disconnect`, whichever comes first; what a lookup brings after that is
+    dropped. Commands asked meanwhile are kept and done once the session runs.
+    `connect_by` takes the caller's own way to the server in place of `dial` (the
+    tests' today; V7's tunnel through SSH would be one).
+  - **In words:** "the name … couldn't be looked up (…)", and "no connection to …,
+    port …: nothing listens there", "no answer in 10 seconds" or "no route to it from
+    here", with how many addresses were tried when there were several. The name is
+    the file's: it is shown without its control characters.
+  - **Checked by:** 4 more tests in the crate (117; 791 in all): a session by the
+    name `localhost` against the strict server on a port of its own; a port nobody
+    listens on and a name that is none, each by its sentence; a connection that never
+    arrives given up, with the end told within two seconds; a pointer move asked while
+    connecting, read by the server afterwards. The `backend` example connects this
+    way now, so `scripts/rfb-servers.sh` runs it against both real servers.
 
 ### V4. Connections: catalog, directory, app (weight 3)
 

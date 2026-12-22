@@ -5,13 +5,16 @@ use crate::session::{Handler, Session, SessionHandle, CF_DIBV5, HTML_ID, HTML_NA
 use crate::testserver::{Canvas, Draw, Fault, Message, Report, Server, Step};
 use crate::{Ask, Cause, Certificate, Layout, Options, Outcome, Screen, ServerKey};
 use remote::{Backend, Capabilities, ClipFormat, ClipboardEvent, Credentials, EndReason, GfxFrame, InputEvent, MouseButton, PointerUpdate, CF_UNICODETEXT};
+use std::net::TcpListener;
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// What a session was told.
 #[derive(Debug, PartialEq)]
 enum Seen {
+    /// The server was reached, at this port.
+    Reached(u16),
     Asked(u8, bool),
     Connected(u32, u32, String),
     Caps(Capabilities),
@@ -49,6 +52,9 @@ impl Ask for Recorder {
 }
 
 impl Handler for Recorder {
+    fn reached(&mut self, address: std::net::SocketAddr) {
+        self.tx.send(Seen::Reached(address.port())).unwrap();
+    }
     fn connected(&mut self, width: u32, height: u32, name: &str) {
         self.tx.send(Seen::Connected(width, height, name.into())).unwrap();
     }
@@ -662,4 +668,112 @@ fn the_session_runs_inside_tls_and_says_so() {
     assert_eq!(s.handle.stats().transport, "TLS");
     let (report, canvas) = s.end();
     assert!(canvas.bgra == report.framebuffer);
+}
+
+/// `server` on a port of this machine, for one client: the port, and its report.
+fn listening(server: Server) -> (u16, JoinHandle<Report>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    (port, std::thread::spawn(move || server.run(listener.accept().unwrap().0)))
+}
+
+/// A session that makes its own connection, and what it tells.
+fn connecting(make: impl FnOnce(Options, Recorder) -> std::io::Result<SessionHandle>) -> (SessionHandle, mpsc::Receiver<Seen>, Arc<Mutex<Canvas>>) {
+    let (tx, seen) = mpsc::channel();
+    let canvas = Arc::new(Mutex::new(Canvas::default()));
+    let handle = make(options(), Recorder { tx, canvas: canvas.clone(), password: None }).unwrap();
+    (handle, seen, canvas)
+}
+
+#[test]
+fn a_session_makes_its_own_connection_by_name() {
+    let server = Server { script: vec![Step::Update(vec![Draw::Raw { x: 0, y: 0, width: 64, height: 48, seed: 5 }])], ..Server::default() };
+    let (port, served) = listening(server);
+    // Where "localhost" is ::1 first, nothing listens there, and 127.0.0.1 is next.
+    let (handle, seen, canvas) = connecting(|opts, recorder| Session::connect("localhost", port, Duration::from_secs(5), opts, recorder));
+    let s = Running { handle, seen, canvas, served };
+    assert_eq!(s.next(), Seen::Reached(port));
+    s.begun();
+    assert_eq!(s.next(), Seen::Frame(Some(1)));
+    assert_eq!(s.handle.stats().transport, "TCP");
+    assert!(s.handle.stats().bytes_in > 64 * 48 * 4);
+    let (report, canvas) = s.end();
+    assert!(canvas.bgra == report.framebuffer);
+}
+
+#[test]
+fn a_server_that_cant_be_reached_is_said_in_words() {
+    let ended = |host: &str, port: u16| {
+        let (handle, seen, _) = connecting(|opts, recorder| Session::connect(host, port, Duration::from_secs(5), opts, recorder));
+        let reason = match seen.recv_timeout(Duration::from_secs(30)).expect("the session said nothing") {
+            Seen::Ended(EndReason::Error(text)) => text,
+            other => panic!("not an error: {other:?}"),
+        };
+        // Nothing follows, and no command is taken.
+        Box::new(handle).join();
+        assert!(seen.try_recv().is_err());
+        reason
+    };
+    // A port nobody listens on: one that was free a moment ago.
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    assert_eq!(ended("127.0.0.1", port), format!("no connection to 127.0.0.1, port {port}: nothing listens there"));
+    // A name that is none: a label too long for any (no resolver is asked).
+    let name = format!("{}.invalid", "a".repeat(64));
+    let said = ended(&name, 5900);
+    assert!(said.starts_with(&format!("the name {name} couldn't be looked up (")) && !said.contains("failed to lookup"), "{said}");
+    // What isn't to be shown isn't: the name is a file's.
+    let said = ended("bad\u{1b}[31m name", 5900);
+    assert!(said.starts_with("the name bad[31m name couldn't be looked up ("), "{said}");
+}
+
+#[test]
+fn a_connection_still_being_made_is_given_up_at_once() {
+    // A way to the server that never arrives, until the test lets it go.
+    let (release, held) = mpsc::channel::<()>();
+    let (handle, seen, _) = connecting(|opts, recorder| {
+        Session::connect_by(
+            move || {
+                let _ = held.recv();
+                Err(crate::Error::Closed("a connection nobody waits for"))
+            },
+            opts,
+            recorder,
+        )
+    });
+    // Commands are taken meanwhile, and nothing is told.
+    assert!(handle.send(InputEvent::MouseMove { x: 1, y: 1 }) && handle.show_output(true));
+    assert!(seen.recv_timeout(Duration::from_millis(200)).is_err());
+    assert!(!handle.is_finished());
+    let asked = Instant::now();
+    handle.disconnect();
+    assert_eq!(seen.recv_timeout(Duration::from_secs(5)).unwrap(), Seen::Ended(EndReason::Local));
+    Box::new(handle).join();
+    assert!(asked.elapsed() < Duration::from_secs(2), "{:?}", asked.elapsed());
+    drop(release);
+}
+
+#[test]
+fn what_was_asked_while_connecting_is_done_once_connected() {
+    let server = Server { script: vec![Step::Update(vec![Draw::Raw { x: 0, y: 0, width: 64, height: 48, seed: 5 }])], ..Server::default() };
+    let (port, served) = listening(server);
+    let (go, wait) = mpsc::channel::<()>();
+    let (handle, seen, canvas) = connecting(|opts, recorder| {
+        Session::connect_by(
+            move || {
+                let _ = wait.recv();
+                Ok(std::net::TcpStream::connect(("127.0.0.1", port))?)
+            },
+            opts,
+            recorder,
+        )
+    });
+    assert!(handle.send(InputEvent::MouseMove { x: 10, y: 20 }));
+    go.send(()).unwrap();
+    let s = Running { handle, seen, canvas, served };
+    assert_eq!(s.next(), Seen::Reached(port));
+    s.begun();
+    // The update is read after the commands are taken.
+    assert_eq!(s.next(), Seen::Frame(Some(1)));
+    let (report, _) = s.end();
+    assert_eq!(sent(&report), [Message::Pointer { buttons: 0, x: 10, y: 20 }]);
 }

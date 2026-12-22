@@ -1,6 +1,10 @@
 //! A connection on a thread of its own, as the session controls every protocol's:
 //! [`remote::Backend`]. What comes back goes to a [`Handler`], on that thread.
 //!
+//! [`Session::connect`] makes the connection too: the name looked up, each of its
+//! addresses tried, on the session's own thread, so that nothing waits for a network
+//! and [`remote::Backend::disconnect`] ends a connection that is still being made.
+//!
 //! One thread reads and writes. It waits for the socket and for the other threads'
 //! commands together, and reads an update a rectangle at a time, so input goes out
 //! between the rectangles of a long one. (Two threads on one stream wouldn't do: what
@@ -21,9 +25,11 @@ use crate::{encoding, MAX_SIDE};
 use remote::{Capabilities, ClipFormat, ClipboardEvent, EndReason, GfxFrame, InputEvent, MouseButton, PointerImage, PointerSource, PointerUpdate, Stats, CF_UNICODETEXT};
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
-use std::os::fd::{AsFd, OwnedFd};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 /// Windows' bitmap with a version 5 header: what the Extended Clipboard's bitmap is.
 pub const CF_DIBV5: u32 = 17;
@@ -37,6 +43,10 @@ pub const RTF_NAME: &str = "Rich Text Format";
 /// questions ([`Ask`]) come first, then [`connected`](Self::connected), and
 /// [`disconnected`](Self::disconnected) once, last.
 pub trait Handler: Ask + Send + 'static {
+    /// [`Session::connect`] reached the server at `address`; the sign-in follows.
+    fn reached(&mut self, address: SocketAddr) {
+        let _ = address;
+    }
     /// Signed in: the desktop's size and name. The surface's first steps follow as a
     /// frame, then the first picture.
     fn connected(&mut self, width: u32, height: u32, name: &str) {
@@ -91,13 +101,37 @@ enum Command {
 }
 
 struct Shared {
-    /// The socket again, for waiting on it and for ending it from another thread.
-    socket: OwnedFd,
+    /// The socket again, for waiting on it and for ending it from another thread. Set
+    /// once, before anything is read: at the start, or when the connection is made.
+    socket: OnceLock<OwnedFd>,
     wake: Wake,
     stop: AtomicBool,
     bytes_in: Arc<AtomicU64>,
     stats: Mutex<Stats>,
     caps: Mutex<Capabilities>,
+}
+
+impl Shared {
+    fn new() -> io::Result<Arc<Self>> {
+        Ok(Arc::new(Self {
+            socket: OnceLock::new(),
+            wake: Wake::new()?,
+            stop: AtomicBool::new(false),
+            bytes_in: Arc::default(),
+            stats: Mutex::new(Stats::default()),
+            caps: Mutex::new(Capabilities::NONE),
+        }))
+    }
+    /// The socket, which is there from before the sign-in.
+    fn socket(&self) -> BorrowedFd<'_> {
+        self.socket.get().expect("a session reads nothing before it has a socket").as_fd()
+    }
+    /// End the socket both ways, if there is one yet: a read that waits on it ends.
+    fn shut(&self) {
+        if let Some(socket) = self.socket.get() {
+            shut(socket.as_fd());
+        }
+    }
 }
 
 /// A running connection. Dropping it ends the session and waits for its thread.
@@ -118,24 +152,106 @@ impl Session {
         S: Read + Write + AsFd + Send + 'static,
         H: Handler,
     {
-        let transport = Transport::new(stream);
-        let shared = Arc::new(Shared {
-            socket: transport_fd(&transport)?,
-            wake: Wake::new()?,
-            stop: AtomicBool::new(false),
-            bytes_in: transport.count(),
-            stats: Mutex::new(Stats::default()),
-            caps: Mutex::new(Capabilities::NONE),
-        });
-        let (tx, rx) = mpsc::channel();
-        let theirs = shared.clone();
-        let thread = std::thread::Builder::new().name("rfb-session".into()).spawn(move || run(transport, opts, handler, rx, theirs))?;
-        Ok(SessionHandle { tx, shared, thread: Some(thread) })
+        let shared = Shared::new()?;
+        let _ = shared.socket.set(stream.as_fd().try_clone_to_owned()?);
+        let transport = Transport::counted(stream, shared.bytes_in.clone());
+        spawn(shared, move |_: &Arc<Shared>, _: &mut H| Ok(transport), opts, handler)
+    }
+
+    /// Connect to `host` at `port`, sign in and run the session, on a new thread. The
+    /// name is looked up and each of its addresses tried in turn, for up to `timeout`
+    /// each. Returns at once, as [`start`](Self::start) does: a name without an
+    /// address, a server that doesn't answer and everything after come through
+    /// [`Handler::disconnected`], and [`remote::Backend::disconnect`] ends a connection
+    /// that is still being made.
+    pub fn connect<H: Handler>(host: &str, port: u16, timeout: Duration, opts: Options, handler: H) -> io::Result<SessionHandle> {
+        let host = host.to_owned();
+        Self::connect_by(move || dial(&host, port, timeout), opts, handler)
+    }
+
+    /// [`connect`](Self::connect) with the caller's own way to the server. `dial` runs
+    /// on a thread of its own, since neither a lookup nor a connect can be interrupted:
+    /// a session given up meanwhile ends at once, and what `dial` gives then is dropped.
+    pub fn connect_by<D, H>(dial: D, opts: Options, handler: H) -> io::Result<SessionHandle>
+    where
+        D: FnOnce() -> Result<TcpStream> + Send + 'static,
+        H: Handler,
+    {
+        let reach = move |shared: &Arc<Shared>, handler: &mut H| {
+            let (tx, rx) = mpsc::channel();
+            let theirs = shared.clone();
+            std::thread::Builder::new().name("rfb-connect".into()).spawn(move || {
+                let _ = tx.send(dial());
+                theirs.wake.wake();
+            })?;
+            let stream = loop {
+                if shared.stop.load(Ordering::SeqCst) {
+                    return Err(Error::Cancelled);
+                }
+                match rx.try_recv() {
+                    Ok(dialled) => break dialled?,
+                    Err(mpsc::TryRecvError::Empty) => shared.wake.sleep()?,
+                    Err(mpsc::TryRecvError::Disconnected) => return Err(Error::Io(io::Error::other("the connection's thread ended without one"))),
+                }
+            };
+            // Input is a few bytes at a time, and each must go when it is written.
+            stream.set_nodelay(true)?;
+            if let Ok(address) = stream.peer_addr() {
+                handler.reached(address);
+            }
+            let _ = shared.socket.set(stream.as_fd().try_clone_to_owned()?);
+            // A disconnect that found no socket to end: it ends here.
+            if shared.stop.load(Ordering::SeqCst) {
+                return Err(Error::Cancelled);
+            }
+            Ok(Transport::counted(stream, shared.bytes_in.clone()))
+        };
+        spawn(Shared::new()?, reach, opts, handler)
     }
 }
 
-fn transport_fd<S: AsFd>(transport: &Transport<S>) -> io::Result<OwnedFd> {
-    transport.get_ref().as_fd().try_clone_to_owned()
+/// The session's thread: `reach` gives it its stream, on that thread.
+fn spawn<S, H, R>(shared: Arc<Shared>, reach: R, opts: Options, handler: H) -> io::Result<SessionHandle>
+where
+    S: Read + Write + 'static,
+    H: Handler,
+    R: FnOnce(&Arc<Shared>, &mut H) -> Result<Transport<S>> + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel();
+    let theirs = shared.clone();
+    let thread = std::thread::Builder::new().name("rfb-session".into()).spawn(move || run(reach, opts, handler, rx, theirs))?;
+    Ok(SessionHandle { tx, shared, thread: Some(thread) })
+}
+
+/// A TCP connection to `host`: the first of its addresses that takes one.
+fn dial(host: &str, port: u16, timeout: Duration) -> Result<TcpStream> {
+    // The name is the user's or a file's, and is shown in the error.
+    let name = crate::wire::shown(host.as_bytes());
+    let addresses: Vec<SocketAddr> = match (host, port).to_socket_addrs() {
+        Ok(found) => found.collect(),
+        Err(e) => {
+            let why = e.to_string();
+            return Err(Error::Lookup { host: name, why: why.strip_prefix("failed to lookup address information: ").unwrap_or(&why).to_owned() });
+        }
+    };
+    let mut why = "the name has no address".to_owned();
+    for address in &addresses {
+        match TcpStream::connect_timeout(address, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => {
+                why = match e.kind() {
+                    io::ErrorKind::ConnectionRefused => "nothing listens there".into(),
+                    io::ErrorKind::TimedOut => format!("no answer in {} seconds", timeout.as_secs().max(1)),
+                    io::ErrorKind::HostUnreachable | io::ErrorKind::NetworkUnreachable => "no route to it from here".into(),
+                    _ => e.to_string(),
+                }
+            }
+        }
+    }
+    if addresses.len() > 1 {
+        why += &format!(" (the last of {} addresses tried)", addresses.len());
+    }
+    Err(Error::Unreachable { host: name, port, why })
 }
 
 impl SessionHandle {
@@ -189,7 +305,8 @@ impl remote::Backend for SessionHandle {
         self.shared.stop.store(true, Ordering::SeqCst);
         self.shared.wake.wake();
         // A read in the middle of the sign-in, or of a rectangle, ends with the socket.
-        shut(self.shared.socket.as_fd());
+        // (A connection still being made has none: the wake-up ends that wait.)
+        self.shared.shut();
     }
     fn join(mut self: Box<Self>) {
         if let Some(t) = self.thread.take() {
@@ -226,11 +343,15 @@ fn encoding_name(e: Option<i32>) -> &'static str {
     }
 }
 
-fn run<S: Read + Write, H: Handler>(transport: Transport<S>, opts: Options, mut handler: H, rx: mpsc::Receiver<Command>, shared: Arc<Shared>) {
-    let ended = match Connection::open(transport, &opts, &mut handler) {
-        Ok(c) => Driver::new(c, &shared).run(&mut handler, &rx),
-        Err(e) => Err(e),
-    };
+fn run<S, H, R>(reach: R, opts: Options, mut handler: H, rx: mpsc::Receiver<Command>, shared: Arc<Shared>)
+where
+    S: Read + Write,
+    H: Handler,
+    R: FnOnce(&Arc<Shared>, &mut H) -> Result<Transport<S>>,
+{
+    let ended = reach(&shared, &mut handler)
+        .and_then(|transport| Connection::open(transport, &opts, &mut handler))
+        .and_then(|c| Driver::new(c, &shared).run(&mut handler, &rx));
     let reason = match ended {
         // Whatever it ended with, it ended because we said so.
         _ if shared.stop.load(Ordering::SeqCst) => EndReason::Local,
@@ -242,7 +363,7 @@ fn run<S: Read + Write, H: Handler>(transport: Transport<S>, opts: Options, mut 
     // told now, not when the handle goes: its copy of the socket would keep the
     // connection open.
     drop(rx);
-    shut(shared.socket.as_fd());
+    shared.shut();
     handler.disconnected(reason);
 }
 
@@ -418,7 +539,7 @@ impl<'a, S: Read + Write> Driver<'a, S> {
             self.pace()?;
             // Then one step of what the server sent, if it sent something.
             let buffered = self.c.pending() || self.c.stream().is_some_and(|t| t.buffered() > 0);
-            if !buffered && !self.shared.wake.wait(self.shared.socket.as_fd()).map_err(Error::Io)? {
+            if !buffered && !self.shared.wake.wait(self.shared.socket()).map_err(Error::Io)? {
                 continue;
             }
             let before = self.shared.bytes_in.load(Ordering::Relaxed);
