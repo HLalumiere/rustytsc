@@ -66,6 +66,16 @@ pub trait Ask {
         let _ = security;
         true
     }
+    /// Security type `security`, as it was settled, encrypts the session with a server
+    /// that shows nothing of who it is (VeNCrypt's TLS types, which have no
+    /// certificate): nobody on the way can read along, and whoever takes the server's
+    /// place can read and change everything, the password included where it is sent as
+    /// it is (TLSPlain). Asked before any password is. `false`: the user gave up
+    /// ([`Error::Cancelled`]).
+    fn unchecked(&mut self, security: u8) -> bool {
+        let _ = security;
+        true
+    }
     /// The server turned the sign-in down, in its own words. RFB has no second try on
     /// a connection: `true` makes a new one, where the session can
     /// ([`crate::Session::connect`]), and every question of the sign-in is asked

@@ -88,8 +88,12 @@ fn credentials_text(kind: AuthKind, host: &str, retry: bool) -> (&'static str, S
 /// What the dialogs say of a session that won't be encrypted.
 const NOT_ENCRYPTED: &str = "This connection is not encrypted. What you see and type can be read, and changed, by others on the network.";
 
-/// The credentials dialog. `reply` gets the answer, or `None` for a cancel. `plain`: the
-/// session won't be encrypted, which is said above the fields.
+/// And of one that is encrypted with a server nobody checked.
+const NOT_CHECKED: &str = "This connection is encrypted, but the server doesn't show who it is. Someone on the network who takes its place can read, and change, what you see and type.";
+
+/// The credentials dialog. `reply` gets the answer, or `None` for a cancel. `privacy`:
+/// the session won't be encrypted, or will be with a server nobody checked, which is
+/// said above the fields.
 #[allow(clippy::too_many_arguments)]
 pub fn credentials(
     id: u32,
@@ -98,7 +102,7 @@ pub fn credentials(
     user: &str,
     retry: bool,
     remember: bool,
-    plain: bool,
+    privacy: promptproto::Privacy,
     reply: impl Fn(ToSession) + 'static,
 ) -> adw::AlertDialog {
     let (title, body) = credentials_text(kind, host, retry);
@@ -119,8 +123,10 @@ pub fn credentials(
     let pass_row = adw::PasswordEntryRow::builder().title(if kind.is_pin() { "PIN" } else { "Password" }).build();
     list.append(&pass_row);
     let bx = gtk::Box::new(gtk::Orientation::Vertical, 12);
-    if plain {
-        bx.append(&warning(NOT_ENCRYPTED));
+    match privacy {
+        promptproto::Privacy::Plain => bx.append(&warning(NOT_ENCRYPTED)),
+        promptproto::Privacy::Unchecked => bx.append(&warning(NOT_CHECKED)),
+        promptproto::Privacy::Private => {}
     }
     bx.append(&list);
     let keep = gtk::CheckButton::with_label("Remember me");

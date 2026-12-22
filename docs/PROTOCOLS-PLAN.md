@@ -520,10 +520,10 @@ same day as 1.0.8 (a patch: nothing changes for the user).
     of the session runs inside TLS (`stream.rs`). The certificate is checked against the
     system's authorities, `Options::roots` and the host's name; one that doesn't verify
     goes to `Ask::certificate`, with OpenSSL's reason, before any password is asked for.
-    **Not taken:** the TLS types without a certificate (TLSNone, TLSVnc, TLSPlain: nothing
-    says who the server is) and Plain without TLS (the password as it is); the error
-    names each. TigerVNC's default list has TLSVnc before VncAuth, so such a server gets
-    VNC authentication from us, within VeNCrypt.
+    **Not taken:** Plain without TLS (the password as it is) and the SASL types; the
+    error names each. (The TLS types without a certificate, TLSNone, TLSVnc and
+    TLSPlain, were left out here and taken at the end of V3, on the user's word: see
+    "TLS without a certificate" under V3's progress.)
   - **RSA-AES** (`security/ra2.rs`, types 5 and 6): the server's key (1024 to 8192 bits)
     goes to `Ask::server_key` with its SHA-1 and SHA-256 fingerprints before ours (2048
     bits, made per connection) is sent; remembering an accepted key is the caller's.
@@ -809,7 +809,8 @@ same day as 1.0.8 (a patch: nothing changes for the user).
     gets VNC authentication inside VeNCrypt from us, not encrypted, where its own
     viewer takes TLSVnc: TLS with no certificate. The plan has the X509 types only;
     whether to take the TLS types too (encrypted against listening, not against a
-    server in the middle, and to be shown so) is asked of the user. A server that
+    server in the middle, and to be shown so) is asked of the user (answered
+    2026-12-22: yes; built at the end of V3). A server that
     offers RA2_256 alone is refused with what it offers.
   - **Not checked there:** Diffie-Hellman authentication (type 30: macOS's server),
     Plain (it signs in to the machine's own accounts), TightPNG (QEMU, noVNC's
@@ -1047,7 +1048,7 @@ into main when V3 is complete, on the user's go, as V1 and V2 were):
   - **Left for later steps:** the manager's own accounts given to a VNC connection
     and the Protocol row are V4's; `--forget` and `--check` for VNC are step 7's.
     VeNCrypt's TLS types without a certificate (TLSVnc and the like) stay out until
-    the user says whether to take them.
+    the user says whether to take them (taken at the end of V3, below).
 - **Step 5 is built:** keys.
   - **Each key says what it types here.** A press carries the keysym the local layout
     gives the key as it stands (its level and group: Shift, AltGr, another layout; a
@@ -1220,6 +1221,41 @@ into main when V3 is complete, on the user's go, as V1 and V2 were):
     plain colours, which TigerVNC sends as solid fills at any quality; the crate's
     recorded streams and `scripts/rfb-servers.sh` hold the decoder); a tab of the
     app without the GPU.
+- **TLS without a certificate is taken** (the user's decision, 2026-12-22; after
+  step 7, before the merge):
+  - **What:** VeNCrypt's TLSVnc, TLSPlain and TLSNone run the session inside TLS with
+    an anonymous key exchange. Nobody who only listens can read it; nothing says who
+    the server is, so whoever takes its place can read and change everything.
+    TigerVNC offers TLSVnc by itself where it has no certificate, and QEMU does
+    without one configured: such servers got VNC authentication with nothing
+    encrypted from us before.
+  - **Order** within VeNCrypt: the X509 types, then TLSVnc (the password is proved,
+    not sent), TLSPlain (the name and the password are sent, and whoever stands in
+    for the server has them), TLSNone only where `vnc allow none` allows a
+    connection without a sign-in, then VNC authentication and None as they are.
+  - **How** (`Stream::start_tls_unchecked`): TLS 1.2 only, the last version with
+    such an exchange; the anonymous suites with AES alone. OpenSSL leaves these out
+    above its security level 0, which is set for this one handshake, and with it
+    goes OpenSSL's own floor for the key exchange: a Diffie-Hellman key under 2048
+    bits is refused by us, before anything is sent. This needs OpenSSL 3
+    (`SSL_get_peer_tmp_key`), which every package we build has.
+  - **What the user is told** (`Ask::unchecked`, before any password is asked for):
+    a line in the log, and above the password's fields in the app's dialog (with
+    the warning sign) and on the terminal: "This connection is encrypted, but the
+    server doesn't show who it is. Someone on the network who takes its place can
+    read, and change, what you see and type." The prompt's message carries one of
+    three words for it (`promptproto::Privacy`: private, unchecked, plain) where it
+    had a flag. The window's title isn't marked: "Not encrypted" would be wrong.
+  - **Checked by:** 2 more tests (823): each of the three types signs in against
+    the test server and is said once, a user who doesn't want it ends before the
+    type is taken, TLSNone needs the setting; a 1024-bit key, a server that can't
+    start TLS, one that sends something else and one that has a certificate after
+    all end before any password. 8 more smoke checks (159): Xvnc with TLSVnc beside
+    VNC authentication, the picture and a click inside TLS, the log's line and the
+    question on a terminal. `scripts/rfb-servers.sh` (121): TigerVNC's own list now
+    signs in as "TLSVnc (258), encrypted".
+  - **Not checked:** QEMU's server (not installed); the dialog's line in a real GTK
+    run.
 
 ### V4. Connections: catalog, directory, app (weight 3)
 

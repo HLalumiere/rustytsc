@@ -1,6 +1,8 @@
 //! VeNCrypt (security type 19; the community specification, "VeNCrypt"): a second list
-//! of types, of which the X509 ones run the rest of the session inside TLS.
-use super::{vnc, Ask, NONE, VENCRYPT, VNC_AUTHENTICATION};
+//! of types, of which the X509 and the TLS ones run the rest of the session inside TLS:
+//! with the server's certificate, or with none (an anonymous key exchange, which keeps
+//! the session from those who only listen, and says nothing of who the server is).
+use super::{vnc, Ask, VENCRYPT, VNC_AUTHENTICATION};
 use crate::error::{protocol, Error, Result};
 use crate::handshake::Options;
 use crate::stream::Stream;
@@ -41,11 +43,14 @@ pub fn name(t: u32) -> String {
 
 /// The strongest of `offered` that we do and may use: TLS with a certificate first (a
 /// name and a password, then a password, then nothing: inside TLS, a server that asks
-/// for nothing is its own affair), then what the plain types give.
+/// for nothing is its own affair). Then TLS without one: a password proved rather than
+/// sent (whoever stands in for the server gets no password from TLSVnc, and gets it
+/// whole from TLSPlain), and no sign-in at all only where the settings allow one, since
+/// nobody is checked on either side. Then what the plain types give.
 fn choose(offered: &[u32], allow_none: bool) -> Option<u32> {
-    [X509_PLAIN, X509_VNC, X509_NONE, u32::from(VNC_AUTHENTICATION), u32::from(NONE)]
+    [X509_PLAIN, X509_VNC, X509_NONE, TLS_VNC, TLS_PLAIN, TLS_NONE, u32::from(VNC_AUTHENTICATION), u32::from(super::NONE)]
         .into_iter()
-        .find(|t| offered.contains(t) && (*t != u32::from(NONE) || allow_none))
+        .find(|t| offered.contains(t) && (!matches!(*t, 1 | TLS_NONE) || allow_none))
 }
 
 /// Why none of `offered` can be used.
@@ -53,9 +58,8 @@ fn none_usable<T>(offered: &[u32], allow_none: bool) -> Result<T> {
     let why = offered
         .iter()
         .map(|&t| match t {
-            1 if !allow_none => format!("{}, which this connection's settings don't allow", name(t)),
+            1 | TLS_NONE if !allow_none => format!("{}, which this connection's settings don't allow", name(t)),
             PLAIN => format!("{}, which would send the password as it is", name(t)),
-            TLS_NONE | TLS_VNC | TLS_PLAIN | TLS_SASL => format!("{}, whose TLS shows no certificate", name(t)),
             _ => format!("{}, which rustytsc doesn't do", name(t)),
         })
         .collect::<Vec<_>>()
@@ -83,9 +87,10 @@ pub(crate) fn run<S: Read + Write>(wire: &mut Wire<Stream<S>>, opts: &Options, a
     let Some(chosen) = choose(&offered, opts.allow_none) else {
         return none_usable(&offered, opts.allow_none);
     };
-    let tls = matches!(chosen, X509_NONE | X509_VNC | X509_PLAIN);
+    let certificate = matches!(chosen, X509_NONE | X509_VNC | X509_PLAIN);
+    let tls = certificate || matches!(chosen, TLS_NONE | TLS_VNC | TLS_PLAIN);
     // Before the type is taken: nothing of ours follows a "no".
-    if !tls && !ask.unencrypted(VENCRYPT) {
+    if !tls && !ask.unencrypted(VENCRYPT) || tls && !certificate && !ask.unchecked(VENCRYPT) {
         return Err(Error::Cancelled);
     }
     wire.send(&chosen.to_be_bytes())?;
@@ -97,16 +102,18 @@ pub(crate) fn run<S: Read + Write>(wire: &mut Wire<Stream<S>>, opts: &Options, a
             0 => return Err(Error::Tls("the server couldn't start it".into())),
             n => return protocol(format!("{n} where 1 starts TLS")),
         }
-        if let Some(certificate) = wire.stream_mut().start_tls(&opts.host, &opts.roots)? {
+        if !certificate {
+            wire.stream_mut().start_tls_unchecked()?;
+        } else if let Some(certificate) = wire.stream_mut().start_tls(&opts.host, &opts.roots)? {
             if !ask.certificate(&certificate) {
                 return Err(Error::Untrusted);
             }
         }
     }
     match chosen {
-        X509_VNC | 2 => vnc::authenticate(wire, VENCRYPT, ask)?,
+        X509_VNC | TLS_VNC | 2 => vnc::authenticate(wire, VENCRYPT, ask)?,
         // Plain: the two lengths, the name, the password.
-        X509_PLAIN => {
+        X509_PLAIN | TLS_PLAIN => {
             let credentials = ask.credentials(VENCRYPT, true).ok_or(Error::Cancelled)?;
             let name = credentials.username.as_deref().unwrap_or_default().as_bytes();
             let password = credentials.password.as_deref().unwrap_or_default().as_bytes();
@@ -131,22 +138,33 @@ mod tests {
         assert_eq!(choose(&[2, 258, 261, 262, 260], false), Some(X509_PLAIN));
         assert_eq!(choose(&[2, 258, 261, 260], false), Some(X509_VNC));
         assert_eq!(choose(&[1, 2, 260], true), Some(X509_NONE));
-        assert_eq!(choose(&[258, 2, 1], true), Some(2));
-        assert_eq!(choose(&[257, 1], true), Some(1));
+        assert_eq!(choose(&[256, 263, 264], true), None);
+    }
+
+    #[test]
+    fn tls_without_a_certificate_comes_before_no_tls() {
+        // As TigerVNC offers it by itself: TLSVnc, and VNC authentication as it is.
+        assert_eq!(choose(&[258, 2, 1], true), Some(TLS_VNC));
+        // A password proved before one sent; a certificate before either.
+        assert_eq!(choose(&[2, 259, 258, 257], true), Some(TLS_VNC));
+        assert_eq!(choose(&[2, 259, 257], false), Some(TLS_PLAIN));
+        assert_eq!(choose(&[259, 258, 260], false), Some(X509_NONE));
+        // No sign-in at all, in TLS or not, is for the settings to allow.
+        assert_eq!(choose(&[257, 2, 1], true), Some(TLS_NONE));
+        assert_eq!(choose(&[257, 2, 1], false), Some(2));
         assert_eq!(choose(&[257, 1], false), None);
-        assert_eq!(choose(&[256, 259, 263], true), None);
     }
 
     #[test]
     fn what_stands_in_the_way_of_each_type_is_said() {
-        match none_usable::<()>(&[1, 256, 258, 264, 999], false) {
+        match none_usable::<()>(&[1, 256, 257, 264, 999], false) {
             Err(Error::NoSecurity { offered, why }) => {
-                assert_eq!(offered, [1, 256, 258, 264, 999]);
+                assert_eq!(offered, [1, 256, 257, 264, 999]);
                 assert_eq!(
                     why,
                     "the server offers, in VeNCrypt, None (1), which this connection's settings don't allow; Plain (256), \
-                     which would send the password as it is; TLSVnc (258), whose TLS shows no certificate; X509SASL (264), \
-                     which rustytsc doesn't do; type 999, which rustytsc doesn't do"
+                     which would send the password as it is; TLSNone (257), which this connection's settings don't allow; \
+                     X509SASL (264), which rustytsc doesn't do; type 999, which rustytsc doesn't do"
                 );
             }
             other => panic!("{other:?}"),

@@ -161,8 +161,9 @@ struct SignIn {
     only: Vec<String>,
     /// The name to offer where the server wants one (`--user`, the file's).
     user: Option<String>,
-    /// The session won't be encrypted, which the password's question says.
-    plain: bool,
+    /// The session won't be encrypted, or will be with a server nobody checked, which
+    /// the password's question says.
+    privacy: promptproto::Privacy,
     /// How often the server turned the sign-in down.
     refused: u32,
     /// The password came from the runner's pipe: it has no other to give.
@@ -193,7 +194,13 @@ impl SignIn {
 
     /// The session won't be encrypted. True the first time it is said.
     fn unencrypted(&mut self) -> bool {
-        !std::mem::replace(&mut self.plain, true)
+        std::mem::replace(&mut self.privacy, promptproto::Privacy::Plain) != promptproto::Privacy::Plain
+    }
+
+    /// The session will be encrypted, with a server nobody checked. True the first
+    /// time it is said.
+    fn unchecked(&mut self) -> bool {
+        std::mem::replace(&mut self.privacy, promptproto::Privacy::Unchecked) != promptproto::Privacy::Unchecked
     }
 
     /// The password, and the name where `name` says the server wants one: the runner's,
@@ -229,7 +236,7 @@ impl SignIn {
             }
         }
         let kind = if name { AuthKind::Server } else { AuthKind::Password };
-        let request = prompt::Request { kind, host: Some(self.place()), username: user, domain: None, retry: self.refused > 0, plain: self.plain };
+        let request = prompt::Request { kind, host: Some(self.place()), username: user, domain: None, retry: self.refused > 0, privacy: self.privacy };
         let offer = target.as_ref().filter(|_| can_save).map(Target::describe);
         let (typed, remember) = prompt::credentials(&request, offer.as_deref())?;
         // A VNC server's names have no domains: what was typed goes as it was typed.
@@ -367,6 +374,16 @@ impl rfb::Ask for Glue {
         if self.sign_in.unencrypted() {
             eprintln!("vnc: this session is not encrypted: what is shown and typed can be read, and changed, on the way");
             let _ = self.tx.send(Event::Unencrypted);
+        }
+        true
+    }
+
+    /// Said in the log and in the password's question: the session is kept from those
+    /// who listen, and nothing says the server is the one that was meant.
+    fn unchecked(&mut self, security: u8) -> bool {
+        trace!("security type {security} encrypts the session without a certificate");
+        if self.sign_in.unchecked() {
+            eprintln!("vnc: this session is encrypted, with a server that doesn't show who it is: whoever takes its place on the way can read, and change, what is shown and typed");
         }
         true
     }
@@ -568,6 +585,7 @@ mod tests {
             _ => None,
         });
         let mut s = public();
+        assert!(s.unchecked() && !s.unchecked(), "said once");
         assert!(s.unencrypted() && !s.unencrypted(), "said once");
         // A password alone: whatever name the dialog sends back isn't used.
         let c = s.credentials(false).unwrap();
@@ -586,10 +604,10 @@ mod tests {
         assert!(s.to_save.is_none() && named.to_save.is_none());
         detach();
         let asked: Vec<_> = launcher.join().unwrap();
-        let line = |kind, user: &str, retry| ToLauncher::Credentials { id: 0, kind, host: "h.example:5901".into(), user: user.into(), retry, remember: false, plain: true };
+        let line = |kind, user: &str, retry| ToLauncher::Credentials { id: 0, kind, host: "h.example:5901".into(), user: user.into(), retry, remember: false, privacy: promptproto::Privacy::Plain };
         let same = |got: &ToLauncher, want: ToLauncher| match (got, want) {
-            (ToLauncher::Credentials { kind, host, user, retry, remember, plain, .. }, ToLauncher::Credentials { kind: k, host: h, user: u, retry: r, remember: m, plain: p, .. }) => {
-                assert_eq!((*kind, host, user, *retry, *remember, *plain), (k, &h, &u, r, m, p))
+            (ToLauncher::Credentials { kind, host, user, retry, remember, privacy, .. }, ToLauncher::Credentials { kind: k, host: h, user: u, retry: r, remember: m, privacy: p, .. }) => {
+                assert_eq!((*kind, host, user, *retry, *remember, *privacy), (k, &h, &u, r, m, p))
             }
             other => panic!("{other:?}"),
         };
@@ -598,7 +616,7 @@ mod tests {
         same(&asked[1], line(AuthKind::Password, "", true));
         // (The second sign-in never heard that it wouldn't be encrypted.)
         match &asked[2] {
-            ToLauncher::Credentials { kind: AuthKind::Server, user, retry: false, plain: false, .. } => assert_eq!(user, "ada"),
+            ToLauncher::Credentials { kind: AuthKind::Server, user, retry: false, privacy: promptproto::Privacy::Private, .. } => assert_eq!(user, "ada"),
             other => panic!("{other:?}"),
         }
     }

@@ -232,7 +232,8 @@ if wanted default; then
     case_ default
     xvnc -PasswordFile "$dir/passwd"
     out="$(run "$port" --password secret12)"
-    expect "TigerVNC's own list signs in" "^signed in: " "$out"
+    # TLSVnc before VNC authentication as it is: TLS without a certificate.
+    expect "TigerVNC's own list signs in, inside TLS" "^signed in: RFB V3_8, VeNCrypt \(19\), TLSVnc \(258\), encrypted" "$out"
     [ "$verbose" = 1 ] || grep -E "^signed in" <<<"$out" | sed 's/^/        /'
 fi
 

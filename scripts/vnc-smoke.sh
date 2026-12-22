@@ -51,7 +51,10 @@
 #   - a certificate that doesn't verify (VeNCrypt's X509Vnc) and a key nothing vouches
 #     for (RA2): refused with nobody to ask; shown and asked about on a terminal;
 #     remembered where the user says so, and then not asked about; refused when it isn't
-#     one --cert-fingerprint names; asked about with a warning when it changed.
+#     one --cert-fingerprint names; asked about with a warning when it changed;
+#   - TLS without a certificate (TLSVnc, which TigerVNC offers by itself) is taken before
+#     VNC authentication as it is: the session is encrypted, and the log and the
+#     password's question say that the server isn't checked.
 #
 # Usage: scripts/vnc-smoke.sh [--keep]
 #   It runs itself inside tests/smoke/headless-env.sh. Build first:
@@ -499,6 +502,30 @@ if signed_in key-asked; then
 fi
 refused key-again "Connection failed: the server's key wasn't accepted"
 
+stop_server
+
+# --- TLS without a certificate (VeNCrypt's TLSVnc, as TigerVNC offers it by itself) ----------
+start_server -AcceptSetDesktopSize=0 -SecurityTypes TLSVnc,VncAuth -PasswordFile "$W/passwd" || { stop; exit 2; }
+if start_session tls "$W/win.rustytsc"; then
+    grep -aq "TLSVnc" "$W/xvnc.log" && pass "offered TLSVnc beside VNC authentication, the session takes TLSVnc" || { fail "the server's log names no TLSVnc:"; grep -ai "security type" "$W/xvnc.log" | tail -3; }
+    has "vnc: this session is encrypted, with a server that doesn't show who it is" && pass "the log says the session is encrypted, and the server not checked" || fail "no word in the log on a server nobody checked"
+    wins | grep -q "^127.0.0.1 - Remote Desktop Connection|" && ! has "not encrypted" && pass "and nothing says 'not encrypted'" || fail "the title or the log says 'not encrypted' inside TLS: $(wins)"
+    sleep 1.5
+    window_box
+    picture tls
+    check "inside TLS the picture is the server's" $PIX "$W/tls.ppm" near $(box 410 310 690 490) $RED 6 0.95
+    XM=$(mark "$W/xev.log")
+    tap $(at 120 150)
+    sleep 1
+    since "$W/xev.log" "$XM" | grep -A3 "^ButtonPress" | grep -q "root:(120,150)" && pass "and a click arrives" || fail "inside TLS: no ButtonPress at 120,150 on the server"
+    end_session 0
+fi
+# On a terminal: the password's question says it, before anything is typed.
+on_terminal tls-asked 60 --answer "Password:" "$PASSWORD" --answer "Remember this password" "n" -- /prompt
+if signed_in tls-asked; then
+    has "tty: This connection is encrypted, but the server doesn't show who it is" && ! has "tty: This connection is not encrypted" && pass "the password's question says the server isn't checked" || { fail "the question before the password:"; grep -a "^tty:" "$LOG" | head -6; }
+    end_session 0
+fi
 stop_server
 
 # --- Sizes: the desktop follows the window, where the server takes a size -------------------

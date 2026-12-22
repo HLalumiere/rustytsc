@@ -43,8 +43,10 @@ struct User {
     keys: Vec<ServerKey>,
     /// The types said to leave the session unencrypted.
     plain: Vec<u8>,
-    /// An unencrypted session isn't wanted.
+    /// An unencrypted session isn't wanted, nor one with a server nobody checked.
     wary: bool,
+    /// The types said to encrypt the session with a server that shows nothing of itself.
+    unchecked: Vec<u8>,
 }
 
 impl Ask for User {
@@ -62,6 +64,10 @@ impl Ask for User {
     }
     fn unencrypted(&mut self, security: u8) -> bool {
         self.plain.push(security);
+        !self.wary
+    }
+    fn unchecked(&mut self, security: u8) -> bool {
+        self.unchecked.push(security);
         !self.wary
     }
 }
@@ -577,22 +583,80 @@ fn a_certificate_that_doesnt_verify_is_the_users_to_judge() {
 }
 
 #[test]
-fn vencrypt_without_a_certificate_falls_back_to_the_plain_types_or_says_why_not() {
-    // TLSVnc has no certificate; VNC authentication is offered within too, and is taken.
-    let server = Server { security: vec![19], vencrypt: vec![258, 2], password: Some(b"sesame12".to_vec()), ..Server::default() };
-    let mut user = User { password: Some("sesame12"), ..User::default() };
-    let (result, report) = one_frame(server, &OPEN, &mut user);
+fn vencrypt_without_a_certificate_runs_the_session_inside_tls_all_the_same() {
+    let server = |types: &[u32]| Server {
+        security: vec![19, 2],
+        vencrypt: types.to_vec(),
+        password: Some(b"sesame12".to_vec()),
+        user: Some((b"ada".to_vec(), b"a longer password".to_vec())),
+        ..Server::default()
+    };
+    let user = || User { name: Some("ada"), password: Some("a longer password"), ..User::default() };
+    // As TigerVNC offers it by itself (TLSVnc beside VNC authentication); a name and a
+    // password; and nothing at all, where the settings allow that.
+    for (types, opts, chosen, asked) in [
+        (&[258, 2][..], Options::default(), 258, vec![(19, false)]),
+        (&[259, 2], Options::default(), 259, vec![(19, true)]),
+        (&[257, 2, 1], OPEN, 257, vec![]),
+    ] {
+        let mut u = if chosen == 258 { User { password: Some("sesame12"), ..User::default() } } else { user() };
+        let (result, report) = one_frame(server(types), &opts, &mut u);
+        assert_eq!(result.unwrap(), (19, Some(chosen), true), "{types:?}");
+        let report = report.strict();
+        assert_eq!((report.subtype, report.signed_in), (Some(chosen), Some(true)));
+        // Said once, before the password was asked for: encrypted, and nobody checked.
+        assert_eq!((&u.unchecked[..], &u.plain[..], &u.asked[..]), (&[19][..], &[][..], &asked[..]), "{types:?}");
+        assert!(u.shown.is_empty());
+
+        // Not wanted: the user's own end, before the type is taken or a password asked for.
+        let mut u = User { wary: true, ..user() };
+        let (result, report) = one_frame(server(types), &opts, &mut u);
+        assert!(matches!(result, Err(Error::Cancelled)), "{types:?}: {result:?}");
+        assert!(u.asked.is_empty() && report.strict().subtype.is_none());
+    }
+    // No sign-in at all isn't taken unless the settings allow it: the next type is.
+    let mut u = User { password: Some("sesame12"), ..User::default() };
+    let (result, _) = one_frame(server(&[257, 2]), &Options::default(), &mut u);
     assert_eq!(result.unwrap(), (19, Some(2), false));
-    assert_eq!(report.strict().signed_in, Some(true));
+    assert_eq!((&u.unchecked[..], &u.plain[..]), (&[][..], &[19][..]));
+    // A wrong password inside it is the server's "no".
+    let mut wrong = User { password: Some("not it"), ..User::default() };
+    let (result, report) = one_frame(server(&[258]), &Options::default(), &mut wrong);
+    assert!(matches!(result, Err(Error::SignIn(_))), "{result:?}");
+    assert_eq!(report.strict().signed_in, Some(false));
+}
+
+#[test]
+fn tls_without_a_certificate_that_goes_wrong_ends_before_any_password() {
+    let server = |fault| Server { security: vec![19], vencrypt: vec![258], password: Some(b"sesame12".to_vec()), fault: Some(fault), ..Server::default() };
+    // A key exchange weaker than we take, a server that can't start TLS, and one that
+    // says it starts and sends something else.
+    for (fault, why) in [(Fault::TlsSmallKey, "1024 bits"), (Fault::TlsRefused, "couldn't start it"), (Fault::TlsGarbage, "")] {
+        let mut u = User { password: Some("sesame12"), ..User::default() };
+        let (result, report) = one_frame(server(fault), &Options::default(), &mut u);
+        match result {
+            Err(Error::Tls(said)) => assert!(said.contains(why), "{fault:?}: {said}"),
+            other => panic!("{fault:?}: {other:?}"),
+        }
+        assert!(u.asked.is_empty() && report.signed_in.is_none(), "{fault:?}");
+    }
+    // A server that has a certificate after all isn't one of these: the exchange we
+    // offer has none in it, and nothing else is offered.
+    let (mut with_certificate, _) = with_tls(&[258]);
+    with_certificate.security = vec![19];
+    with_certificate.fault = Some(Fault::TlsCertificate);
+    let (result, report) = one_frame(with_certificate, &Options::default(), &mut User { password: Some("sesame12"), ..User::default() });
+    assert!(matches!(result, Err(Error::Tls(_))), "{result:?}");
+    assert!(report.signed_in.is_none());
 
     // Nothing we take: nothing is chosen, and the reason names each type.
-    let server = Server { security: vec![19], vencrypt: vec![259, 256], ..Server::default() };
+    let server = Server { security: vec![19], vencrypt: vec![263, 256], ..Server::default() };
     let (result, report) = one_frame(server, &OPEN, &mut User::default());
     assert_eq!(report.strict().subtype, None);
     assert_eq!(
         result.unwrap_err().to_string(),
-        "no way to sign in that both sides accept: the server offers, in VeNCrypt, TLSPlain (259), whose TLS shows no \
-         certificate; Plain (256), which would send the password as it is"
+        "no way to sign in that both sides accept: the server offers, in VeNCrypt, TLSSASL (263), which rustytsc doesn't \
+         do; Plain (256), which would send the password as it is"
     );
 }
 

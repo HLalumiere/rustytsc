@@ -171,13 +171,17 @@ pub struct Request {
     pub domain: Option<String>,
     /// What was given before wasn't accepted.
     pub retry: bool,
-    /// The session won't be encrypted: the question says so, before anything is typed.
-    pub plain: bool,
+    /// The session won't be encrypted, or will be with a server nobody checked: the
+    /// question says so, before anything is typed.
+    pub privacy: promptproto::Privacy,
 }
 
 /// What the terminal says of a session that won't be encrypted (the app's dialog has
 /// its own line).
 const NOT_ENCRYPTED: &str = "This connection is not encrypted: what you see and type can be read, and changed, by others on the network.";
+
+/// And of one that is encrypted with a server nobody checked.
+const NOT_CHECKED: &str = "This connection is encrypted, but the server doesn't show who it is: someone on the network who takes its place can read, and change, what you see and type.";
 
 /// Show `text` on the terminal the prompts use, so it stays with its question even when
 /// stderr goes to a log (the live test runner); stderr without a terminal.
@@ -211,8 +215,8 @@ fn from_launcher(req: &Request, remember: bool) -> Option<(Credentials, bool)> {
     let kind = req.kind;
     let user = account(req.domain.as_deref(), req.username.as_deref()).map(|u| clean(&u, false)).unwrap_or_default();
     let host = req.host.as_deref().map(|h| clean(h, false)).unwrap_or_default();
-    let (retry, plain) = (req.retry, req.plain);
-    let answer = crate::launcher::ask(|id| promptproto::ToLauncher::Credentials { id, kind, host, user, retry, remember, plain });
+    let (retry, privacy) = (req.retry, req.privacy);
+    let answer = crate::launcher::ask(|id| promptproto::ToLauncher::Credentials { id, kind, host, user, retry, remember, privacy });
     let Some(promptproto::ToSession::Credentials { answer: Some(mut a), .. }) = answer else {
         return None;
     };
@@ -245,8 +249,10 @@ fn terminal_credentials(req: &Request) -> Option<Credentials> {
     if let (false, Some(h)) = (pin, &req.host) {
         tell(&format!("Signing in to the {what} {}", clean(h, false)));
     }
-    if req.plain {
-        tell(NOT_ENCRYPTED);
+    match req.privacy {
+        promptproto::Privacy::Plain => tell(NOT_ENCRYPTED),
+        promptproto::Privacy::Unchecked => tell(NOT_CHECKED),
+        promptproto::Privacy::Private => {}
     }
     if req.retry {
         tell(if req.kind == AuthKind::Password { "The password was not accepted. Try again." } else { "The credentials were not accepted. Try again." });
