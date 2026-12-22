@@ -17,6 +17,9 @@
 #        again: the app goes on (it crashed: U24 and U29, live, 2026-12-21);
 #   R15  spaces typed in a text setting stay (Window title "My Server", in Default.rdp);
 #   R16  an entry's editor's Connect leaves Default.rdp, recent and saved-files alone;
+#   V1   (no live case yet: V5's) "vnc://…" typed in Computer makes the connection VNC's:
+#        the options show VNC's pages, Save As refuses an .rdp name and writes a
+#        .rustytsc file, Connect keeps the protocol in Default.rdp and the recent ones;
 #   U5   a computer that can't be found: the error dialog, OK ends the app;
 #   U4   Cancel in the consent dialog: nothing connects, nothing is remembered;
 #   U24  the directory's password: set, lock, unlock with it (not the keyring), remove;
@@ -656,6 +659,55 @@ case_R15() {
         ends 15
     else
         fail "R15: Connect didn't start the session"; tail -5 "$LOG"
+    fi
+    clean_log
+}
+
+# V1: the dialog by protocol, with nothing to connect to (the fake session).
+case_V1() {
+    case_dirs V1
+    # (Without the portal: Save As is then a window of the app's own, as in U1.)
+    SESSION=$FAKE GDK_DEBUG=no-portals start_app
+    if ! wait_title '^rustytsc - Remote Desktop Connection$' 15; then fail "V1: no dialog"; return; fi
+    sleep 1
+    # A new dialog starts in the Computer field.
+    type_text "vnc://beta.invalid:5901"; sleep 0.5
+    alt 24; sleep 1.5
+    picture 1-vnc-options
+    local d f=$W/V1/saved
+    d=$(bus_path save-directory) || { fail "V1: the dialog's actions aren't on the bus"; return; }
+    # An .rdp file is mstsc's: a VNC connection isn't written into one.
+    act "$d" save-as
+    if ! wait_title '^Save As$' 10; then fail "V1: no Save As (windows: $(titles | tr '\n' ';'))"; return; fi
+    sleep 1; picture 2-save-as
+    ctrl 30; type_text "$f.rdp"; key 28
+    wait_gone '^Save As$' 10 || fail "V1: Save As stays"
+    sleep 0.5; picture 3-refused
+    [ ! -e "$f.rdp" ] && pass "V1: a VNC connection isn't saved as an .rdp file" || fail "V1: saved.rdp was written: $(decoded "$f.rdp" | tr '\n' ';')"
+    act "$d" save-as
+    if ! wait_title '^Save As$' 10; then fail "V1: no second Save As"; return; fi
+    sleep 1
+    ctrl 30; type_text "$f.rustytsc"; key 28
+    wait_gone '^Save As$' 10 || fail "V1: the second Save As stays"
+    sleep 0.5
+    if [ -f "$f.rustytsc" ]; then
+        decoded "$f.rustytsc" | grep -qx "rustytsc protocol:s:vnc" && decoded "$f.rustytsc" | grep -qx "full address:s:vnc://beta.invalid:5901" \
+            && pass "V1: Save As writes a .rustytsc file that names VNC and its address" || fail "V1: saved.rustytsc has $(decoded "$f.rustytsc" | tr '\n' ';')"
+        grep -qF "$f.rustytsc" "$W/V1/config/rustytsc/saved-files" && pass "V1: recorded as one rustytsc saved" || fail "V1: saved-files has no line for it"
+    else
+        fail "V1: no saved.rustytsc"
+    fi
+    swaymsg '[title="^rustytsc - Remote Desktop Connection$"] focus' > /dev/null; sleep 0.5
+    alt 49
+    if wait_line "fake vnc://beta.invalid:5901: connected" 15; then
+        pass "V1: Connect starts the session with the VNC address"
+        wait_title '^beta\.invalid:5901 - rustytsc$' 10 && pass "V1: the session's window is named for the computer and its port" || fail "V1: windows: $(titles | tr '\n' ';')"
+        cut -f1 "$W/V1/config/rustytsc/recent" 2> /dev/null | grep -qx "vnc://beta.invalid:5901" && pass "V1: the recent computers keep it with its protocol" \
+            || fail "V1: recent has $(tr '\n\t' ';|' < "$W/V1/config/rustytsc/recent" 2> /dev/null)"
+        close_session
+        ends 15
+    else
+        fail "V1: Connect didn't start the session"; tail -5 "$LOG"
     fi
     clean_log
 }
@@ -1335,7 +1387,7 @@ case_U10() {
 }
 
 
-for c in U13 R21 U28 U11 R15 R16 U5 U4 U24 U2 U3 U1 U9 U18 U20 R7 U10 U7; do
+for c in U13 R21 U28 U11 R15 V1 R16 U5 U4 U24 U2 U3 U1 U9 U18 U20 R7 U10 U7; do
     run $c || continue
     echo "--- $c"
     APP= LOG=/dev/null

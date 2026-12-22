@@ -36,6 +36,10 @@ pub enum Protocol {
 /// name (`vnc://`).
 pub const PROTOCOL_KEY: &str = "rustytsc protocol";
 
+/// The extension of rustytsc's own connection files: the `.rdp` syntax, for a connection
+/// mstsc couldn't use (another protocol's).
+pub const EXTENSION: &str = "rustytsc";
+
 impl Protocol {
     /// Those built in.
     pub const ALL: &'static [Protocol] = &[Protocol::Rdp, Protocol::Vnc];
@@ -162,6 +166,43 @@ impl Protocol {
             true => format!("{}://{host}", self.name()),
             false => format!("{}://{host}:{}", self.name(), address.port),
         }
+    }
+
+    /// Where `address` is, for people (a window's title, a list): the computer, and the
+    /// port when it isn't this protocol's usual one. No protocol's name: what shows it
+    /// says which beside it.
+    pub fn place(self, address: &crate::Address) -> String {
+        match (address.port == self.default_port(), address.host.contains(':')) {
+            (true, _) => address.host.clone(),
+            (false, true) => format!("[{}]:{}", address.host, address.port),
+            (false, false) => format!("{}:{}", address.host, address.port),
+        }
+    }
+
+    /// `typed`, an address as the Computer field holds it, in a form that says its
+    /// protocol by itself (the list of recent computers keeps these): as it is for RDP,
+    /// whose addresses name none, and with this protocol's name before it otherwise.
+    pub fn named(self, typed: &str) -> String {
+        let typed = typed.trim();
+        match (self, Self::of_address(typed).0) {
+            (Protocol::Rdp, _) | (_, Some(_)) => typed.to_string(),
+            (other, None) => format!("{}://{typed}", other.name()),
+        }
+    }
+
+    /// The extension of a file that holds a connection of this protocol: `rdp`, which
+    /// mstsc opens, for RDP alone, so mstsc never gets a file it can't use.
+    pub fn extension(self) -> &'static str {
+        match self {
+            Protocol::Rdp => "rdp",
+            Protocol::Vnc => EXTENSION,
+        }
+    }
+
+    /// Whether a file named `path` may hold a connection of this protocol: any name for
+    /// RDP, any but `.rdp` for the others.
+    pub fn fits(self, path: &std::path::Path) -> bool {
+        self == Protocol::Rdp || !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("rdp"))
     }
 }
 
@@ -836,6 +877,19 @@ mod tests {
         assert_eq!(shown(Protocol::Vnc, "host", 3389), "vnc://host:3389");
         assert_eq!(shown(Protocol::Rdp, "host", 3389), "host");
         assert_eq!(shown(Protocol::Rdp, "host", 3390), "host:3390");
+        // For people: no name before it, the usual port left out.
+        let place = |p: Protocol, host: &str, port| p.place(&crate::Address { host: host.into(), port });
+        assert_eq!((place(Protocol::Vnc, "host", 5900), place(Protocol::Vnc, "host", 5901), place(Protocol::Vnc, "host", 3389)), ("host".into(), "host:5901".into(), "host:3389".into()));
+        assert_eq!((place(Protocol::Vnc, "fe80::1", 5900), place(Protocol::Vnc, "fe80::1", 5901)), ("fe80::1".into(), "[fe80::1]:5901".into()));
+        assert_eq!((place(Protocol::Rdp, "host", 3389), place(Protocol::Rdp, "host", 5900), place(Protocol::Rdp, "fe80::1", 3390)), ("host".into(), "host:5900".into(), "[fe80::1]:3390".into()));
+        // What is typed, in a form that says its protocol.
+        assert_eq!((Protocol::Vnc.named(" host:5901 "), Protocol::Vnc.named("VNC://host"), Protocol::Rdp.named("host:5901"), Protocol::Rdp.named("vnc://host")), ("vnc://host:5901".into(), "VNC://host".into(), "host:5901".into(), "vnc://host".into()));
+        assert_eq!(Protocol::of_address(&Protocol::Vnc.named("host")), (Some(Protocol::Vnc), "host"));
+        // Files: `.rdp` is mstsc's, and holds RDP alone.
+        use std::path::Path;
+        assert_eq!((Protocol::Rdp.extension(), Protocol::Vnc.extension()), ("rdp", "rustytsc"));
+        assert!(Protocol::Rdp.fits(Path::new("a.rdp")) && Protocol::Rdp.fits(Path::new("a.rustytsc")) && Protocol::Rdp.fits(Path::new("a")));
+        assert!(!Protocol::Vnc.fits(Path::new("a.rdp")) && !Protocol::Vnc.fits(Path::new("a.RDP")) && Protocol::Vnc.fits(Path::new("a.rustytsc")) && Protocol::Vnc.fits(Path::new("rdp")));
         for (p, text) in [(Protocol::Vnc, "vnc://host:5901"), (Protocol::Vnc, "vnc://[fe80::1]"), (Protocol::Rdp, "host:3390")] {
             let t = p.target(&RdpFile::parse_str(&format!("full address:s:{text}\n"))).unwrap();
             assert_eq!(p.address(&t), text);

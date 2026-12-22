@@ -368,12 +368,14 @@ pub fn fields() -> Vec<Field> {
     [computer_field(), user_field()].into_iter().chain(Page::ALL.into_iter().flat_map(|p| groups(p).into_iter().flat_map(|g| g.fields))).collect()
 }
 
-/// The computer a file connects to, as the session does: its `alternate full address`
-/// when set, else its `full address`, with the port a `server port` gives. An address
-/// that can't be read is named as written. `None` without one.
+/// The computer a file connects to, as the session does for the file's protocol (RDP's
+/// `alternate full address` when set, else the `full address`, with the port a `server
+/// port` gives), the port said when it isn't the protocol's usual one. An address that
+/// can't be read is named as written. `None` without one.
 pub fn computer(f: &RdpFile) -> Option<String> {
-    if let Some(t) = f.config().target {
-        return Some(t.to_string());
+    let protocol = Protocol::of_file(f);
+    if let Some(t) = protocol.target(f) {
+        return Some(protocol.place(&t));
     }
     let raw = |k| f.get_str(k).map(str::trim).filter(|s| !s.is_empty());
     raw("alternate full address").or_else(|| raw("full address")).map(str::to_string)
@@ -391,6 +393,50 @@ pub fn entry_computer(dir: &directory::Directory, id: directory::NodeId) -> Opti
         }
     }
     computer(&f)
+}
+
+/// The Computer field typed: `text` becomes the `full address`, and an `alternate full
+/// address`, which the session would connect to instead (the advanced settings hide it),
+/// goes. An address that begins with a protocol's name (`vnc://`) picks that protocol;
+/// one without leaves the protocol as it is. Returns whether more than the address
+/// changed, for the rows that show it.
+pub fn set_computer(f: &mut RdpFile, text: &str) -> bool {
+    let before = Protocol::of_file(f);
+    computer_field().kind.set(f, &Value::Text(text.to_string()));
+    let had = f.get("alternate full address").is_some();
+    f.remove("alternate full address");
+    if let (Some(named), _) = Protocol::of_address(text) {
+        named.set_in(f);
+    }
+    had || Protocol::of_file(f) != before
+}
+
+/// A computer picked from the recent ones: as typed, and the protocol too. An address
+/// that names none is of the protocol a new connection has.
+pub fn pick_computer(f: &mut RdpFile, text: &str) {
+    set_computer(f, text);
+    Protocol::of_address(text).0.unwrap_or_else(|| Protocol::of_file(&RdpFile::new())).set_in(f);
+}
+
+/// What the recent computers keep for `f`: the Computer field's text, in a form that
+/// says the protocol, so picking it later picks that too.
+pub fn recent_name(f: &RdpFile) -> Option<String> {
+    let typed = f.get_str("full address").map(str::trim).filter(|t| !t.is_empty())?;
+    Some(Protocol::of_file(f).named(typed))
+}
+
+/// The name Save As offers for `f`: its computer, with the extension its protocol's
+/// files have.
+pub fn file_name(f: &RdpFile) -> String {
+    let extension = Protocol::of_file(f).extension();
+    computer(f).map_or_else(|| format!("Connection.{extension}"), |h| format!("{}.{extension}", h.replace([':', '/', '\\'], "_")))
+}
+
+/// Why `f` can't be saved as `path`, if it can't: `.rdp` files are mstsc's, which could
+/// do nothing with another protocol's connection. (Short: a toast shows one line.)
+pub fn save_refusal(f: &RdpFile, path: &std::path::Path) -> Option<String> {
+    let protocol = Protocol::of_file(f);
+    (!protocol.fits(path)).then(|| format!("A {} connection is saved as .{}, not .rdp", protocol.label(), protocol.extension()))
 }
 
 /// Drop a signature: an edited file no longer matches it (mstsc does the same when it
@@ -570,6 +616,45 @@ mod tests {
             assert!(!theirs.contains(&k), "{k}");
         }
         assert!(rows(other, true).contains(&"vnc compression") && rows(other, true).contains(&"vnc encoding"));
+    }
+
+    #[test]
+    fn the_computer_typed_picks_a_protocol_only_by_naming_it() {
+        let first = Protocol::of_file(&RdpFile::new());
+        let second = Protocol::ALL[1];
+        let scheme = format!("{}://", second.name());
+        let mut f = RdpFile::new();
+        // Typed a key at a time: the protocol follows once its name is whole.
+        assert!(!set_computer(&mut f, "h"));
+        assert!(!set_computer(&mut f, &scheme[..scheme.len() - 1]));
+        assert_eq!(Protocol::of_file(&f), first);
+        assert!(set_computer(&mut f, &format!("{scheme}host:5901")));
+        assert_eq!((Protocol::of_file(&f), computer(&f).as_deref()), (second, Some("host:5901")));
+        // The name taken off again: the protocol stays (the Protocol row changes it).
+        assert!(!set_computer(&mut f, "host"));
+        assert_eq!((Protocol::of_file(&f), computer(&f).as_deref()), (second, Some("host")));
+        // What the recent computers keep says the protocol, and picking it picks both.
+        assert_eq!(recent_name(&f), Some(format!("{scheme}host")));
+        assert_eq!(recent_name(&RdpFile::parse_str("full address:s: pc:3390 \n")).as_deref(), Some("pc:3390"));
+        assert_eq!(recent_name(&RdpFile::new()), None);
+        pick_computer(&mut f, "pc:3390");
+        assert_eq!((Protocol::of_file(&f), computer(&f).as_deref()), (first, Some("pc:3390")));
+        pick_computer(&mut f, &format!("{scheme}host"));
+        assert_eq!((Protocol::of_file(&f), computer(&f).as_deref()), (second, Some("host")));
+    }
+
+    #[test]
+    fn a_connection_is_saved_in_a_file_of_its_protocols_kind() {
+        use std::path::Path;
+        let rdp = RdpFile::parse_str("full address:s:pc.example:3390\n");
+        assert_eq!(file_name(&rdp), "pc.example_3390.rdp");
+        assert_eq!(file_name(&RdpFile::new()), "Connection.rdp");
+        assert!(save_refusal(&rdp, Path::new("/a/b.rdp")).is_none() && save_refusal(&rdp, Path::new("/a/b.rustytsc")).is_none());
+        let other = RdpFile::parse_str(&format!("full address:s:{}://[fd00::5]:5901\n", Protocol::ALL[1].name()));
+        assert_eq!(file_name(&other), "[fd00__5]_5901.rustytsc");
+        assert!(save_refusal(&other, Path::new("/a/b.rustytsc")).is_none() && save_refusal(&other, Path::new("/a/b")).is_none());
+        let why = save_refusal(&other, Path::new("/a/b.RDP")).unwrap();
+        assert!(why.contains(Protocol::ALL[1].label()) && why.contains(".rustytsc"), "{why}");
     }
 
     #[test]

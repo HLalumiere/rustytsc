@@ -102,6 +102,15 @@ pub struct Dialog {
     pages: RefCell<Vec<(gtk::StackPage, Vec<adw::PreferencesGroup>)>>,
     /// The pages (with their list) or the search results.
     options: gtk::Stack,
+    /// The pages themselves, one shown at a time.
+    stack: gtk::Stack,
+    /// The search over every setting.
+    search_entry: gtk::SearchEntry,
+    /// The advanced settings are shown.
+    advanced: Cell<bool>,
+    /// The protocol the rows were last shown for: once the file holds another (the
+    /// Protocol row, an address that names one, a file opened), they are shown again.
+    drawn: Cell<Option<rdpfile::catalog::Protocol>>,
     computer: adw::EntryRow,
     user: adw::EntryRow,
     file_row: adw::ActionRow,
@@ -156,13 +165,15 @@ fn natural_height(w: &impl IsA<gtk::Widget>, on: bool) {
     }
 }
 
-/// The `.rdp` filter for file dialogs.
+/// The filter for file dialogs: connection files, mstsc's `.rdp` and our `.rustytsc`.
 pub fn rdp_filters() -> (gio::ListStore, gtk::FileFilter) {
     let f = gtk::FileFilter::new();
-    f.set_name(Some("Remote Desktop files (*.rdp)"));
-    f.add_pattern("*.rdp");
-    f.add_pattern("*.RDP");
+    f.set_name(Some("Connection files (*.rdp, *.rustytsc)"));
+    for pattern in ["*.rdp", "*.RDP", "*.rustytsc"] {
+        f.add_pattern(pattern);
+    }
     f.add_mime_type("application/x-rdp");
+    f.add_mime_type("application/x-rustytsc");
     let all = gtk::FileFilter::new();
     all.set_name(Some("All files"));
     all.add_pattern("*");
@@ -368,6 +379,10 @@ impl Dialog {
             groups: RefCell::new(Vec::new()),
             pages: RefCell::new(Vec::new()),
             options: gtk::Stack::new(),
+            stack: gtk::Stack::new(),
+            search_entry: gtk::SearchEntry::builder().placeholder_text("Search all settings").hexpand(true).build(),
+            advanced: Cell::new(false),
+            drawn: Cell::new(None),
             computer,
             user,
             file_row,
@@ -427,7 +442,7 @@ impl Dialog {
             menu.append(Some("_Trust These Settings…"), Some("win.trust"));
             menu.append(Some("Connection _Manager"), Some("win.manager"));
         } else {
-            menu.append(Some("Save as ._rdp File…"), Some("win.save-as"));
+            menu.append(Some("Save as a _File…"), Some("win.save-as"));
         }
         menu.append_submenu(Some("A_ppearance"), &crate::appearance::menu());
         menu.append(Some("_Preferences…"), Some("win.preferences"));
@@ -462,6 +477,9 @@ impl Dialog {
             self.recent_list.connect_row_activated(move |_, row| {
                 if let (Some(d), Some(host)) = (me.upgrade(), row.widget_name().strip_prefix("recent:")) {
                     d.computer.set_text(host);
+                    // Its protocol with it: an address that names none is RDP's.
+                    d.edit(|f| model::pick_computer(f, host));
+                    d.refresh();
                     pop.popdown();
                 }
             });
@@ -497,15 +515,17 @@ impl Dialog {
                 if d.loading.get() {
                     return;
                 }
-                let mut dropped = false;
-                d.edit(|f| dropped = set_computer(f, &e.text()));
-                if dropped {
-                    // The advanced row that showed it follows.
+                let mut more = false;
+                d.edit(|f| more = model::set_computer(f, &e.text()));
+                if more {
+                    // The advanced row that showed an alternate address follows, and the
+                    // rows of the protocol the address names.
                     d.refresh();
                 }
                 // mstsc's username hint: the user last used for this computer.
                 if !d.user_typed.get() {
-                    if let Some(u) = d.recent.borrow().user_for(&e.text()).map(str::to_string) {
+                    let name = model::recent_name(&d.doc.borrow().file).unwrap_or_default();
+                    if let Some(u) = d.recent.borrow().user_for(&name).map(str::to_string) {
                         d.loading.set(true);
                         d.user.set_text(&u);
                         d.loading.set(false);
@@ -527,7 +547,7 @@ impl Dialog {
         }
 
         // The pages, from the catalog: mstsc's five tabs first, then the rest.
-        let stack = gtk::Stack::new();
+        let stack = self.stack.clone();
         stack.set_vhomogeneous(true);
         for p in Page::ALL {
             let page = adw::PreferencesPage::new();
@@ -581,7 +601,7 @@ impl Dialog {
         self.options.set_size_request(-1, 240);
 
         // Search over every setting, and the advanced ones shown or not.
-        let search = gtk::SearchEntry::builder().placeholder_text("Search all settings").hexpand(true).build();
+        let search = self.search_entry.clone();
         {
             let me = Rc::downgrade(self);
             search.connect_search_changed(move |e| {
@@ -1090,15 +1110,40 @@ impl Dialog {
     /// (`get_visible`, a widget's own flag: `is_visible` is false under a hidden parent,
     /// so groups hidden once never came back.)
     fn show_advanced(&self, on: bool) {
-        let protocol = self.protocol();
+        self.advanced.set(on);
+        self.show_rows();
+    }
+
+    /// [`show_advanced`](Self::show_advanced) as it was last asked, for the protocol
+    /// the dialog holds now.
+    fn show_rows(&self) {
+        let (on, protocols) = (self.advanced.get(), self.protocols());
         for r in self.rows.borrow().iter().filter(|r| !r.search) {
-            r.widget.set_visible(model::shown(r.field.setting, protocol, on));
+            r.widget.set_visible(protocols.iter().any(|p| model::shown(r.field.setting, *p, on)));
         }
         for (group, rows) in self.groups.borrow().iter() {
             group.set_visible(rows.iter().any(|w| w.get_visible()));
         }
-        for (page, groups) in self.pages.borrow().iter() {
+        let pages = self.pages.borrow();
+        for (page, groups) in pages.iter() {
             page.set_visible(groups.iter().any(|g| g.get_visible()));
+        }
+        // The page that was open may have gone with its rows: the first one left, then.
+        let open = self.stack.visible_child();
+        if !pages.iter().any(|(page, _)| page.is_visible() && Some(page.child()) == open) {
+            if let Some((page, _)) = pages.iter().find(|(page, _)| page.is_visible()) {
+                self.stack.set_visible_child(&page.child());
+            }
+        }
+        self.drawn.set(Some(self.protocol()));
+    }
+
+    /// The protocols whose settings are shown: the connection's own, or every one for a
+    /// group of the directory, whose connections may be of any.
+    fn protocols(&self) -> Vec<rdpfile::catalog::Protocol> {
+        match &self.entry {
+            Some(e) if e.group => rdpfile::catalog::Protocol::ALL.to_vec(),
+            _ => vec![self.protocol()],
         }
     }
 
@@ -1117,8 +1162,8 @@ impl Dialog {
             self.options.set_visible_child_name("pages");
             return;
         }
-        let protocol = self.protocol();
-        let hits: Vec<Field> = model::fields().into_iter().filter(|f| model::shown(f.setting, protocol, true) && f.matches(query)).collect();
+        let protocols = self.protocols();
+        let hits: Vec<Field> = model::fields().into_iter().filter(|f| protocols.iter().any(|p| model::shown(f.setting, *p, true)) && f.matches(query)).collect();
         let group = adw::PreferencesGroup::builder()
             .title(match hits.len() {
                 0 => "No settings match".to_string(),
@@ -1251,6 +1296,17 @@ Only when {}", why.join(" and "));
         self.file_row.set_subtitle(&glib::markup_escape_text(&shown));
         drop(doc);
         self.loading.set(false);
+        // Another protocol than the rows were shown for: its rows and pages, a search
+        // started over (its results were the other protocol's), and the window's height.
+        if self.drawn.get().is_some_and(|p| p != self.protocol()) {
+            self.show_rows();
+            if !self.search_entry.text().is_empty() {
+                self.search_entry.set_text("");
+            }
+            if self.win.is_mapped() && self.options_open.get() && !self.resized_by_hand() {
+                self.fit();
+            }
+        }
     }
 
     fn fill_recent(&self) {
@@ -1324,6 +1380,10 @@ Only when {}", why.join(" and "));
     /// own or the user trusted them (marked so). Settings from a file it didn't save stay
     /// untrusted: saving them doesn't answer the consent question their redirections need.
     fn save_to(&self, path: PathBuf) {
+        if let Some(why) = model::save_refusal(&self.doc.borrow().file, &path) {
+            self.toast(&why);
+            return;
+        }
         let (bytes, trust) = {
             let doc = self.doc.borrow();
             (doc.file.to_bytes(), doc.trust)
@@ -1351,7 +1411,7 @@ Only when {}", why.join(" and "));
 
     fn ask_save_as(self: &Rc<Self>) {
         let (filters, rdp) = rdp_filters();
-        let name = model::computer(&self.doc.borrow().file).map_or_else(|| "Connection.rdp".to_string(), |h| format!("{}.rdp", h.replace([':', '/', '\\'], "_")));
+        let name = model::file_name(&self.doc.borrow().file);
         let fd = gtk::FileDialog::builder().title("Save As").modal(true).filters(&filters).default_filter(&rdp).initial_name(name).build();
         let me = Rc::downgrade(self);
         fd.save(Some(&self.win), gio::Cancellable::NONE, move |res| {
@@ -1403,8 +1463,9 @@ Only when {}", why.join(" and "));
         }
         {
             let mut r = self.recent.borrow_mut();
-            // What the Computer field holds, as typed: choosing it fills that field again.
-            let typed = self.doc.borrow().file.get_str("full address").map(str::to_string);
+            // What the Computer field holds, as typed (with its protocol's name, where the
+            // address alone doesn't say it): choosing it fills that field again.
+            let typed = model::recent_name(&self.doc.borrow().file);
             r.push(typed.as_deref().unwrap_or(&host), &self.user.text());
             if let Err(e) = r.save() {
                 eprintln!("rustytsc: couldn't save the recent computers: {e}");
@@ -1584,16 +1645,6 @@ Only when {}", why.join(" and "));
     }
 }
 
-/// The Computer field typed: `text` becomes the `full address`, and an `alternate full
-/// address`, which the session would connect to instead (the advanced settings hide it),
-/// goes. Returns whether one went.
-fn set_computer(f: &mut RdpFile, text: &str) -> bool {
-    model::computer_field().kind.set(f, &Value::Text(text.to_string()));
-    let had = f.get("alternate full address").is_some();
-    f.remove("alternate full address");
-    had
-}
-
 /// Shown while the dialog holds settings it doesn't trust: otherwise nothing says why
 /// Connect asks about them every time. Its button is "Trust These Settings…".
 const UNTRUSTED: &str = "These settings come from a file rustytsc didn't save, so Connect asks before using what they share.";
@@ -1733,10 +1784,10 @@ mod entry_tests {
     fn the_computer_typed_is_where_connect_goes() {
         // Review 2026-12-20 #79: a hidden alternate full address took Connect elsewhere.
         let mut f = rdp("full address:s:old-host\r\nalternate full address:s:old-host\r\n");
-        assert!(set_computer(&mut f, "new-host"));
+        assert!(model::set_computer(&mut f, "new-host"));
         assert_eq!(model::computer(&f).as_deref(), Some("new-host"));
         assert!(f.get("alternate full address").is_none());
-        assert!(!set_computer(&mut f, "new-host2"));
+        assert!(!model::set_computer(&mut f, "new-host2"));
         assert_eq!(model::computer(&f).as_deref(), Some("new-host2"));
     }
 
