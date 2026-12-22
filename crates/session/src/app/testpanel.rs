@@ -1,5 +1,5 @@
 //! The live test runner's panel (`crates/livetest`, `docs/LIVE-TEST-GROUPS.md`): the
-//! current case's checks with their steps, its automatic checks, and the buttons that
+//! current case's steps and checks, its automatic checks, and the buttons that
 //! answer the runner, on a subsurface in a corner of the main window. That way the case
 //! can be followed and judged without leaving a fullscreen session.
 //!
@@ -56,7 +56,7 @@ fn place(corner: Corner, window: (u32, u32), panel: (u32, u32)) -> (i32, i32) {
 /// The case being shown.
 struct Content {
     heading: String,
-    expect: Vec<(String, Vec<String>)>,
+    expect: Vec<Vec<(bool, String)>>,
     button: String,
     checks: Option<Vec<(bool, String)>>,
     /// Clicked; waiting for the runner's next message.
@@ -158,7 +158,7 @@ impl App {
                 let clean = |s: &str| crate::prompt::clean(s, false);
                 self.test.content = Some(Content {
                     heading: clean(&heading),
-                    expect: expect.iter().map(|(see, steps)| (clean(see), steps.iter().map(|s| clean(s)).collect())).collect(),
+                    expect: expect.iter().map(|c| c.iter().map(|(see, text)| (*see, clean(text))).collect()).collect(),
                     button: clean(&button),
                     checks: None,
                     waiting: false,

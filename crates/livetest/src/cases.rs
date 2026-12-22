@@ -205,13 +205,24 @@ pub struct Case {
     pub max_cpu: Option<f64>,
 }
 
-/// One thing to check, and the steps that show it (none when they're obvious). In the
-/// catalogue a plain string, or `{ see = "…", do = ["…"] }`.
+/// One thing to check, the steps that show it (none when they're obvious) and what to do
+/// once it was seen (`then`). In the catalogue a plain string, or
+/// `{ see = "…", do = ["…"], then = ["…"] }`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(from = "CheckEntry")]
 pub struct Check {
     pub see: String,
     pub steps: Vec<String>,
+    pub then: Vec<String>,
+}
+
+impl Check {
+    /// Its lines in the order they are shown and done: the steps, what to see (`true`),
+    /// what to do after.
+    pub fn lines(&self) -> Vec<(bool, String)> {
+        let step = |s: &String| (false, s.clone());
+        self.steps.iter().map(step).chain([(true, self.see.clone())]).chain(self.then.iter().map(step)).collect()
+    }
 }
 
 #[derive(Deserialize)]
@@ -225,15 +236,17 @@ enum CheckEntry {
 #[serde(deny_unknown_fields)]
 struct CheckWithSteps {
     see: String,
-    #[serde(rename = "do")]
+    #[serde(rename = "do", default)]
     steps: Vec<String>,
+    #[serde(default)]
+    then: Vec<String>,
 }
 
 impl From<CheckEntry> for Check {
     fn from(e: CheckEntry) -> Self {
         match e {
-            CheckEntry::Plain(see) => Check { see, steps: Vec::new() },
-            CheckEntry::WithSteps(c) => Check { see: c.see, steps: c.steps },
+            CheckEntry::Plain(see) => Check { see, steps: Vec::new(), then: Vec::new() },
+            CheckEntry::WithSteps(c) => Check { see: c.see, steps: c.steps, then: c.then },
         }
     }
 }
@@ -481,6 +494,18 @@ impl Catalogue {
         }
     }
 
+    /// `{repo}` in the steps, filled with the repository this run uses: a command to copy
+    /// must reach this run's folders from any terminal, not those of another checkout
+    /// (U29's changed the main checkout's directory instead, 2026-12-21).
+    pub fn fill_steps(&mut self, repo: &Path) {
+        let repo = repo.display().to_string();
+        for check in self.cases.iter_mut().flat_map(|c| c.expect.iter_mut()) {
+            for step in check.steps.iter_mut().chain(check.then.iter_mut()) {
+                *step = step.replace("{repo}", &repo);
+            }
+        }
+    }
+
     /// Read `path`.
     pub fn load(path: &Path) -> Result<Self, String> {
         Self::parse(&std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?)
@@ -603,11 +628,31 @@ mod tests {
         for case in &catalogue().cases {
             assert!(!case.expect.is_empty(), "{}: nothing to check", case.id);
             assert!(case.expect.len() <= 20, "{}: over 20 checks", case.id);
-            for line in case.expect.iter().flat_map(|c| std::iter::once(&c.see).chain(&c.steps)) {
+            for (_, line) in case.expect.iter().flat_map(|c| c.lines()) {
                 assert!(!line.trim().is_empty(), "{}: an empty line", case.id);
                 assert!(line.starts_with("$ ") || line.chars().count() <= 100, "{}: over 100 characters: {line}", case.id);
             }
         }
+    }
+
+    /// Commands to copy name this run's repository, and no step leaves which one open.
+    #[test]
+    fn steps_name_the_repository() {
+        let mut c = catalogue();
+        let lines = |c: &Catalogue| c.cases.iter().flat_map(|c| c.expect.iter().flat_map(|e| e.lines())).map(|(_, l)| l).collect::<Vec<_>>();
+        assert!(!lines(&c).iter().any(|l| l.contains("repository folder")));
+        // A command with a path in local/ comes after a cd there, in the same check.
+        for case in &c.cases {
+            for check in &case.expect {
+                let commands: Vec<_> = check.lines().into_iter().map(|(_, l)| l).filter(|l| l.starts_with("$ ")).collect();
+                if commands.iter().any(|l| l.contains("local/livetest")) {
+                    assert_eq!(commands[0], "$ cd '{repo}'", "{}", case.id);
+                }
+            }
+        }
+        c.fill_steps(Path::new("/x/y"));
+        assert!(lines(&c).iter().any(|l| l == "$ cd '/x/y'"));
+        assert!(!lines(&c).iter().any(|l| l.contains("{repo}")));
     }
 
     #[test]

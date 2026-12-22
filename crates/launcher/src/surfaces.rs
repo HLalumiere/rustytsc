@@ -45,7 +45,6 @@ pub fn hook_popovers(w: &gtk::Widget) {
     }
 }
 
-/// Once per widget: when it unmaps, unrealize it once GTK is done hiding it.
 /// Hide `win` and drop its surface (WSLg would keep its Windows window on screen, as for
 /// popups). GTK makes a new surface when it is shown again, at its old size; where
 /// it goes is the compositor's choice (Wayland gives apps no say).
@@ -86,6 +85,15 @@ fn drop_surface(win: &gtk::Window) {
     }
 }
 
+/// Once per widget: when it unmaps, unrealize it once GTK is done hiding it and the
+/// pointer has left it.
+///
+/// GTK's window remembers the widget under the pointer, and its next layout asks for the
+/// motion of that widget's surface without checking that there is one (4.14 and later:
+/// `gdk_surface_request_motion`). A popup that closes under the pointer stays that widget
+/// until GTK sees the pointer elsewhere: a tooltip the pointer went onto, its surface
+/// dropped, crashed the app at the next layout (live, 2026-12-21; launcher-smoke's R21).
+/// So it waits, hidden; GTK drops a tooltip itself half a second later.
 fn hook(w: &gtk::Widget) {
     const MARK: &str = "rustytsc-wslg-hooked";
     // SAFETY: the key is only ever set to a bool here.
@@ -93,14 +101,25 @@ fn hook(w: &gtk::Widget) {
         return;
     }
     unsafe { w.set_data(MARK, true) };
-    w.connect_unmap(|w| {
-        let w = w.clone();
-        gtk::glib::idle_add_local_once(move || {
-            if w.is_realized() && !w.is_mapped() {
-                WidgetExt::unrealize(&w);
-            }
-        });
-    });
+    let pointer = gtk::EventControllerMotion::new();
+    pointer.set_propagation_phase(gtk::PropagationPhase::Capture);
+    w.add_controller(pointer.clone());
+    let drop_later = {
+        let (w, pointer) = (w.downgrade(), pointer.downgrade());
+        move || {
+            let (w, pointer) = (w.clone(), pointer.clone());
+            gtk::glib::idle_add_local_once(move || {
+                let Some(w) = w.upgrade() else { return };
+                let on_it = pointer.upgrade().is_some_and(|p| p.contains_pointer());
+                if w.is_realized() && !w.is_mapped() && !on_it {
+                    WidgetExt::unrealize(&w);
+                }
+            });
+        }
+    };
+    let left = drop_later.clone();
+    pointer.connect_leave(move |_| left());
+    w.connect_unmap(move |_| drop_later());
 }
 
 /// Under WSLg, a window's shadow only as wide as GTK's resize band (12 px). WSLg makes the

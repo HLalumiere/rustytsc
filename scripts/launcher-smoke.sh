@@ -13,6 +13,8 @@
 #        asks for the server, then remembers it); in Dark and in the manager they show,
 #        and the manager's X opens its page; and U8's project link, once, and Dark kept
 #        for the next start;
+#   R21  the pointer goes onto a tooltip, which closes, and the window lays itself out
+#        again: the app goes on (it crashed: U24 and U29, live, 2026-12-21);
 #   R15  spaces typed in a text setting stay (Window title "My Server", in Default.rdp);
 #   R16  an entry's editor's Connect leaves Default.rdp, recent and saved-files alone;
 #   U5   a computer that can't be found: the error dialog, OK ends the app;
@@ -32,6 +34,8 @@
 #   U10  Connections… puts the manager in the dialog's place; a connection dragged onto a
 #        group takes the group's account; Active sessions' Disconnect ends it; closing
 #        the manager brings the dialog back;
+#   U28  a second dialog, opened from the manager, opens Connections… too: closing the
+#        manager brings the first back and closes the second;
 #   U7   one rustytsc: later starts hand their command lines to the running one.
 # R7 and U10 read what reached the server from its debug log (tests/smoke/input.sh): the
 # first of them starts the server again with the debug filter (server_debug_on), with a
@@ -171,21 +175,22 @@ check() {
 # ctrl CODE: Ctrl and that key.
 ctrl() { timeout 10 "$W/vk" m0 s300 +29 m4 s100 "+$1" "-$1" m0 -29 s300; }
 
-# The app's actions over D-Bus. bus_path MARKER: "NAME PATH" of the app's window that
-# has that action (the dialog: save-directory; the manager: lock).
-bus_path() {
-    local n p
+# The app's actions over D-Bus. bus_paths MARKER: "NAME PATH" of each of the app's windows
+# that has that action (a dialog: save-directory; the manager: lock); bus_path: the first.
+bus_paths() {
+    local n p found=1
     for n in $(gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
             --method org.freedesktop.DBus.ListNames | grep -o "':[0-9.]*'" | tr -d "'"); do
         [ "$(gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
             --method org.freedesktop.DBus.GetConnectionUnixProcessID "$n" 2> /dev/null)" = "(uint32 $APP,)" ] || continue
         for p in $(seq 1 30); do
             gdbus call --session --dest "$n" --object-path "/io/github/hlalumiere/rustytsc/window/$p" \
-                --method org.gtk.Actions.List 2> /dev/null | grep -q "'$1'" && { echo "$n /io/github/hlalumiere/rustytsc/window/$p"; return 0; }
+                --method org.gtk.Actions.List 2> /dev/null | grep -q "'$1'" && { echo "$n /io/github/hlalumiere/rustytsc/window/$p"; found=0; [ -n "${2:-}" ] && return 0; }
         done
     done
-    return 1
+    return $found
 }
+bus_path() { bus_paths "$1" first; }
 # act "NAME PATH" ACTION: run a window action, as its menu item does.
 act() {
     gdbus call --session --dest "${1% *}" --object-path "${1#* }" --method org.gtk.Actions.Activate "$2" '@av []' '@a{sv} {}' > /dev/null
@@ -274,6 +279,89 @@ case_U13() {
     clean_log
 }
 
+# R21: a tooltip's surface is dropped once it closes (surfaces.rs), but not while the
+# window still counts the pointer on it: GTK's next layout of the window asks for the
+# motion of the surface under the pointer, and crashes on none. The pointer rests on the
+# manager's first share logo until its tooltip shows, then goes onto the tooltip, which
+# closes; the window is resized over and over meanwhile, as GTK forgets a closed tooltip
+# after half a second. A few places, as where the tooltip opens is the compositor's
+# choice. tests/smoke/noleave.c drops the leave sway sends for the surface that went: with
+# it, GTK forgets the tooltip at once.
+case_R21() {
+    local x y a b c e cx cy d i=0 n vp shown=0
+    case_dirs R21
+    gcc -shared -fPIC -O1 -o "$W/noleave.so" "$ROOT/tests/smoke/noleave.c" $(pkg-config --cflags --libs wayland-client) -ldl \
+        || { fail "R21: couldn't build noleave.c"; return; }
+    LD_PRELOAD=$W/noleave.so start_app --manager
+    if ! wait_title '^rustytsc - Connection Manager$' 15; then fail "R21: no manager"; return; fi
+    swaymsg '[title="^rustytsc - Connection Manager$"] floating enable, resize set 1000 640, move position 200 150' > /dev/null
+    sleep 1
+    u11_wait_footer r21 '^rustytsc - Connection Manager$' dark || { fail "R21: no footer in the manager"; kill "$APP"; return; }
+    read -r a b c e _ <<< "$(head -1 <<< "$LOGOS")"
+    cx=$(( (a + b) / 2 )); cy=$(( (c + e) / 2 ))
+    for d in "0 16" "0 30" "50 30"; do
+        read -r x y <<< "$d"
+        i=$(( i + 1 ))
+        # Away and back first, so that the tooltip is asked for again. The pointer stays
+        # while the window is resized (vp gone, the seat has none).
+        timeout 10 "$W/vp" "$SWAY_W" "$SWAY_H" "@$(( cx - 300 )),$(( cy - 200 ))" s200 "@$(( cx - 1 )),$cy" s50 "@$cx,$cy" s1400 \
+            "@$(( cx + x )),$(( cy + y ))" s2000 > /dev/null &
+        vp=$!
+        sleep 1.3
+        ppm "tooltip-$i"
+        # The tooltip's black under the logo, over sway's grey.
+        read -r x _ <<< "$($PIX "$W/R21/tooltip-$i.ppm" at $(( cx - 76 )) $(( cy + 30 )))"
+        [ "${x:-255}" -lt 30 ] && shown=$(( shown + 1 ))
+        for n in $(seq 15); do
+            swaymsg "[title=\"^rustytsc - Connection Manager\$\"] resize set 1000 $(( 640 + (n % 2) * 20 ))" > /dev/null 2>&1
+            sleep 0.1
+        done
+        if ! titles | grep -q '^rustytsc - Connection Manager$'; then
+            wait "$APP"; fail "R21: the app died ($?) with the pointer at $d from the logo"; return
+        fi
+        swaymsg "[title=\"^rustytsc - Connection Manager\$\"] resize set 1000 640" > /dev/null
+        wait "$vp"
+    done
+    [ "$shown" = "$i" ] && pass "R21: the tooltip showed each time" || fail "R21: the tooltip showed $shown times of $i (pictures in $W/R21)"
+    pass "R21: the app goes on after the pointer went onto a tooltip, $i places tried"
+    swaymsg '[title="^rustytsc - Connection Manager$"] kill' > /dev/null
+    ends 10
+    clean_log
+}
+
+# U28: two dialogs behind the manager. A dialog's place on the bus (window/N) tells which
+# one it is.
+case_U28() {
+    local dialog='^rustytsc - Remote Desktop Connection$' manager='^rustytsc - Connection Manager$' first m back
+    case_dirs U28
+    start_app
+    if ! wait_title "$dialog" 15; then fail "U28: no dialog"; return; fi
+    first=$(bus_path save-directory) || { fail "U28: the dialog's actions aren't on the bus"; kill "$APP"; return; }
+    act "$first" manager
+    if ! wait_title "$manager" 10 || ! wait_gone "$dialog" 5; then
+        fail "U28: after Connections…: $(titles | tr '\n' ';')"; kill "$APP"; return
+    fi
+    m=$(bus_path lock) || { fail "U28: the manager's actions aren't on the bus"; kill "$APP"; return; }
+    act "$m" dialog
+    if ! wait_title "$dialog" 10; then fail "U28: no second dialog"; kill "$APP"; return; fi
+    sleep 0.5
+    # The first, hidden, is still on the bus: the second is the other one with the action.
+    back=$(bus_paths save-directory | grep -vxF "$first")
+    [ "$(wc -l <<< "$back")" = 1 ] && [ -n "$back" ] || { fail "U28: not one more dialog on the bus: '$back'"; kill "$APP"; return; }
+    act "$back" manager
+    wait_gone "$dialog" 5 && pass "U28: both dialogs hide behind the manager" || fail "U28: after the second's Connections…: $(titles | tr '\n' ';')"
+    swaymsg "[title=\"$manager\"] kill" > /dev/null
+    wait_title "$dialog" 10 && wait_gone "$manager" 5
+    sleep 1
+    [ "$(app_windows | wc -l)" = 1 ] && [ "$(bus_paths save-directory)" = "$first" ] \
+        && pass "U28: closing the manager brings back the first dialog, and only it" \
+        || fail "U28: back: $(titles | tr '\n' ';') on the bus: $(bus_paths save-directory | tr '\n' ';') first: $first"
+    swaymsg "[title=\"$dialog\"] kill" > /dev/null
+    ends 10
+    never "error shown:"
+    clean_log
+}
+
 # U11: the share logos end the dialog's footer and the manager's, in the text's colour,
 # light and dark; each opens its network's share page with the text and the project's
 # link; Mastodon asks for the server, then remembers it. (U8's project link too, from the
@@ -292,8 +380,8 @@ u11_footer() {
     local r x y w h out
     r=$(rect_of "$2"); read -r x y w h <<< "$r"
     ppm "$1"
-    out=$(python3 "$ROOT/tests/smoke/share.py" footer "$W/U11/$1.ppm" "$x" "$y" "$w" "$h") || { echo "  ($out)"; return 1; }
-    echo "$out" > "$W/U11/$1.runs"
+    out=$(python3 "$ROOT/tests/smoke/share.py" footer "$W/$ID/$1.ppm" "$x" "$y" "$w" "$h") || { echo "  ($out)"; return 1; }
+    echo "$out" > "$W/$ID/$1.runs"
     BG=$(head -1 <<< "$out" | cut -d' ' -f1)
     CAPTION=$(sed -n 2,3p <<< "$out" | awk -v bg="$BG" '{ d = $5 - bg; if (d < 0) d = -d; if (d > far) { far = d; c = $5 } } END { print c + 0 }')
     LOGOS=$(tail -n +2 <<< "$out" | tail -5)
@@ -1246,7 +1334,7 @@ case_U10() {
 }
 
 
-for c in U13 U11 R15 R16 U5 U4 U24 U2 U3 U1 U9 U18 U20 R7 U10 U7; do
+for c in U13 R21 U28 U11 R15 R16 U5 U4 U24 U2 U3 U1 U9 U18 U20 R7 U10 U7; do
     run $c || continue
     echo "--- $c"
     APP= LOG=/dev/null

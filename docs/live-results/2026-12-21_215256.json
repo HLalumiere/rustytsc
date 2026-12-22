@@ -1,0 +1,610 @@
+{
+  "stamp": "2026-12-21_215256",
+  "utc_offset": "-05:00",
+  "commit": "8064eb3",
+  "capabilities": [
+    [
+      "gpu",
+      true,
+      "EGL/GLES on D3D12 (NVIDIA GeForce RTX 4070 Ti)"
+    ],
+    [
+      "decode-cuda",
+      true,
+      "GPU (NVDEC/CUDA)"
+    ],
+    [
+      "decode-vaapi",
+      false,
+      "GPU (VA-API): no device (Generic error in an external library)"
+    ],
+    [
+      "shortcut-inhibit",
+      false,
+      "the compositor lacks zwp_keyboard_shortcuts_inhibit_manager_v1"
+    ],
+    [
+      "pointer-lock",
+      false,
+      "WSLg accepts pointer locks but never applies them"
+    ],
+    [
+      "fractional-scale",
+      false,
+      "the compositor lacks wp_fractional_scale_manager_v1"
+    ],
+    [
+      "monitors",
+      true,
+      "3 monitor(s)"
+    ],
+    [
+      "bare-metal",
+      false,
+      "running under WSL (WSLg)"
+    ],
+    [
+      "toplevel-icon",
+      false,
+      "the compositor lacks xdg_toplevel_icon_manager_v1"
+    ],
+    [
+      "desktop-entry",
+      true,
+      "/usr/local/share/applications/io.github.<user>.rustytsc.desktop"
+    ],
+    [
+      "gpu-decode",
+      true,
+      "NVDEC or VA-API"
+    ],
+    [
+      "release-build",
+      true,
+      "built"
+    ],
+    [
+      "system-freerdp",
+      true,
+      "the --features system build is there"
+    ],
+    [
+      "launcher",
+      true,
+      "built"
+    ],
+    [
+      "gateway",
+      false,
+      "no gateway entered"
+    ],
+    [
+      "monitors2",
+      true,
+      "2 monitor(s) selected"
+    ],
+    [
+      "monitors3",
+      false,
+      "2 monitor(s) selected"
+    ],
+    [
+      "printers",
+      true,
+      "1 CUPS printer(s)"
+    ],
+    [
+      "camera",
+      false,
+      "no /dev/video device (on WSL: usbipd attach --wsl)"
+    ],
+    [
+      "usb-device",
+      false,
+      "no USB device besides input, storage, hubs and smart cards (on WSL: usbipd attach --wsl)"
+    ],
+    [
+      "not-built",
+      false,
+      "not built yet"
+    ]
+  ],
+  "monitors": [
+    "0: 2560x1440 at 640,0 (logical 2560x1440, scale 1.00) primary rdp-0",
+    "1: 1920x1080 at 3200,174 (logical 1920x1080, scale 1.00) rdp-4"
+  ],
+  "results": [
+    {
+      "id": "D6",
+      "area": "graphics",
+      "title": "Frame pacing",
+      "session": "windowed-desktop",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "exit 0"
+        }
+      ],
+      "seconds": 204,
+      "cpu_percent": null
+    },
+    {
+      "id": "A2",
+      "area": "connection",
+      "title": "Wrong password, then the right one",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"signed in to the remote computer\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "exit 0"
+        }
+      ],
+      "seconds": 3,
+      "cpu_percent": null
+    },
+    {
+      "id": "C2",
+      "area": "multimon",
+      "title": "Multi-monitor fullscreen",
+      "session": "multi-monitor",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"multi-monitor across\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "exit 0"
+        }
+      ],
+      "seconds": 26,
+      "cpu_percent": null
+    },
+    {
+      "id": "K2",
+      "area": "remoteapp",
+      "title": "Menus show when clicked",
+      "session": "remoteapp-notepad",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 90,
+      "cpu_percent": null
+    },
+    {
+      "id": "K3",
+      "area": "remoteapp",
+      "title": "Moving a window",
+      "session": "remoteapp-notepad",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 37,
+      "cpu_percent": null
+    },
+    {
+      "id": "K4",
+      "area": "remoteapp",
+      "title": "Resizing from edges and corners",
+      "session": "remoteapp-notepad",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 72,
+      "cpu_percent": null
+    },
+    {
+      "id": "K5",
+      "area": "remoteapp",
+      "title": "Maximize, minimize, restore",
+      "session": "remoteapp-notepad",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 39,
+      "cpu_percent": null
+    },
+    {
+      "id": "K6",
+      "area": "remoteapp",
+      "title": "A dialog in its own window",
+      "session": "remoteapp-notepad",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 32,
+      "cpu_percent": null
+    },
+    {
+      "id": "K7",
+      "area": "remoteapp",
+      "title": "A menu past its window's edge",
+      "session": "remoteapp-notepad",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 44,
+      "cpu_percent": null
+    },
+    {
+      "id": "K8",
+      "area": "remoteapp",
+      "title": "Keyboard focus to a local window and back",
+      "session": "remoteapp-notepad",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 54,
+      "cpu_percent": null
+    },
+    {
+      "id": "K12",
+      "area": "remoteapp",
+      "title": "Two windows of the program",
+      "session": "remoteapp-notepad",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "seconds": 101,
+      "cpu_percent": null
+    },
+    {
+      "id": "K1",
+      "area": "remoteapp",
+      "title": "Closing the last window logs off",
+      "session": "remoteapp-notepad",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"The remote session was logged off.\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log lacks \"the server didn't log off\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "exit 0"
+        }
+      ],
+      "seconds": 24,
+      "cpu_percent": null
+    },
+    {
+      "id": "U27",
+      "area": "launcher",
+      "title": "Lock keys in a tab, and a tab not shown while a video plays",
+      "status": "pass",
+      "reason": null,
+      "note": "when minimizing or hiding the tab and coming back,it catches up at once, but when I switch to the tab again i see the last picture quickly before it catches up, just the last frame",
+      "checks": [
+        {
+          "name": "log has \"session 1: connected\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"host: Locks\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"not on screen: display updates suppressed\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"on screen: display updates allowed\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "exit 0"
+        }
+      ],
+      "seconds": 338,
+      "cpu_percent": null
+    },
+    {
+      "id": "K13",
+      "area": "remoteapp",
+      "title": "A maximized RemoteApp window after a reconnect",
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "log has \"test: cut 1 TCP socket\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"reconnected\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "exit 0"
+        }
+      ],
+      "seconds": 95,
+      "cpu_percent": null
+    },
+    {
+      "id": "B11",
+      "area": "display",
+      "title": "A full-screen start on the primary monitor, at its size",
+      "test_server": true,
+      "status": "pass",
+      "reason": null,
+      "note": null,
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "exit 0"
+        }
+      ],
+      "seconds": 33,
+      "cpu_percent": null
+    },
+    {
+      "id": "U28",
+      "area": "launcher",
+      "title": "Two dialogs behind the manager, and tooltips",
+      "status": "pass",
+      "reason": null,
+      "note": "pass as written, but really at the end only the original dialog should come back",
+      "checks": [
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": true,
+          "detail": "exit 0"
+        }
+      ],
+      "seconds": 139,
+      "cpu_percent": null
+    },
+    {
+      "id": "U29",
+      "area": "launcher",
+      "title": "The directory's password changed elsewhere: Save a Copy, and its import",
+      "test_server": true,
+      "status": "fail",
+      "reason": null,
+      "note": "never said the directory password changed, and could not find \"Save a copy...\", and ended in a crash",
+      "checks": [
+        {
+          "name": "log has \"before: rustytsc --import=\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "log has \"1 connection added.\"",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no panic",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "no unexpected ERROR lines",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "exit zero",
+          "ok": false,
+          "detail": "killed by a signal"
+        }
+      ],
+      "seconds": 218,
+      "cpu_percent": null
+    }
+  ]
+}

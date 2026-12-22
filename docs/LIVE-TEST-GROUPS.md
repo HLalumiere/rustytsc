@@ -1,10 +1,10 @@
 # Live test groups
 
-The whole live test in run order: 83 groups, one connection each. Each group lists the cases that need you, by title: the runner shows what to check in each, with the steps where they aren't obvious. The other 55 cases are **automatic**: the runner judges them from the log. The setup of each group is in [`tests/live/cases.toml`](../tests/live/cases.toml); [LIVE-TESTS.md](LIVE-TESTS.md) has the design. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
+The whole live test in run order: 88 groups, one connection each. Each group lists the cases that need you, by title: the runner shows what to check in each, with the steps where they aren't obvious. The other 55 cases are **automatic**: the runner judges them from the log. The setup of each group is in [`tests/live/cases.toml`](../tests/live/cases.toml); [LIVE-TESTS.md](LIVE-TESTS.md) has the design. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
 
 ## How a group runs
-- The runner prints `=== Group N/83: <name> ===` and connects once. The session's output goes to its log; only the certificate question and sign-in prompts show in the terminal.
-- **The test panel**, at the top right of the session window, shows each case's checks, with their steps:
+- The runner prints `=== Group N/88: <name> ===` and connects once. The session's output goes to its log; only the certificate question and sign-in prompts show in the terminal.
+- **The test panel**, at the top right of the session window, shows each case's checks, the steps (–) before what to see (→):
   1. go through them, then click **Done** (D5: **Sample CPU**);
   2. the automatic checks show: click **Pass**, **Fail**, **Skip** or **Retry**.
 - Ctrl+Alt+Shift+F11 moves the panel to the bottom right, hides it, and brings it back.
@@ -17,7 +17,7 @@ The whole live test in run order: 83 groups, one connection each. Each group lis
 
 ## Have ready
 - Nothing for the test-server groups: the runner builds the server the first time (`scripts/test-server.sh --build-only`, a few minutes).
-- The launcher, for groups 45 to 71 and for the tab steps of E2 and D6: `bash scripts/cargo.sh build -p rustytsc`.
+- The launcher, for groups 45 to 71 and 81 to 87: `bash scripts/cargo.sh build -p rustytsc`.
 - For B10, rustytsc's desktop entry: `sudo bash scripts/install-desktop.sh` (on WSL, then `wsl --shutdown` once).
 - For J1, a local printer: on WSL, `sudo apt-get install cups printer-driver-cups-pdf` (a `PDF` printer writing to `~/PDF`).
 - For D10, a GPU decoding with VA-API (Intel or AMD) and sudo: it resets the GPU, so it runs last.
@@ -268,7 +268,8 @@ The whole live test in run order: 83 groups, one connection each. Each group lis
   6. **K6** A dialog in its own window *(terminal)*
   7. **K7** A menu past its window's edge *(terminal)*
   8. **K8** Keyboard focus to a local window and back *(terminal)*
-  9. **K1** Closing the last window logs off *(terminal)*
+  9. **K12** Two windows of the program *(terminal)*
+  10. **K1** Closing the last window logs off *(terminal)*
 
 ## 42. `remoteapp-200-percent`: RemoteApp on a screen at 200 %
 - Setup: `--app=notepad`; set the largest screen to 200 % before (Skip if you can't), back after. Judged in the terminal.
@@ -490,7 +491,36 @@ The whole live test in run order: 83 groups, one connection each. Each group lis
 - Needs you, in order:
   1. **U26** Trust These Settings…: settings from a file rustytsc didn't save, trusted after a question
 
-## 83. `decoder-fallback`: the hardware decoder fails mid-stream
+## 83. `tab-locks-and-video`: lock keys in a tab, and a tab not shown while a video plays
+- Setup: `rustytsc --manager`, the file imported, `RUSTYTSC_DEBUG=host,frames`. A video on the remote.
+- Without anyone, in part: scripts/classic-smoke.sh and scripts/gfx-smoke.sh, on our own test server: a hidden tab or window with video, and back (R8, D6).
+- Needs you, in order:
+  1. **U27** Lock keys in a tab, and a tab not shown while a video plays
+
+## 84. `remoteapp-reconnect`: a maximized RemoteApp window after a reconnect
+- Setup: `--app=notepad`, the connection cut 60 s in. Judged in the terminal.
+- Needs you, in order:
+  1. **K13** A maximized RemoteApp window after a reconnect *(terminal)*
+
+## 85. `fullscreen-primary`: a full-screen start on the primary monitor
+- On the test server: no remote computer or account needed.
+- Setup: full screen, dynamic resolution off. Needs two monitors.
+- Needs you, in order:
+  1. **B11** A full-screen start on the primary monitor, at its size
+
+## 86. `two-dialogs`: two dialogs behind the manager, and tooltips
+- Setup: a plain `rustytsc`; nothing connects.
+- Without anyone, in part: scripts/launcher-smoke.sh: U28's dialogs.
+- Needs you, in order:
+  1. **U28** Two dialogs behind the manager, and tooltips
+
+## 87. `password-changed-elsewhere`: Save a Copy when the directory's password changed
+- On the test server: no remote computer or account needed.
+- Setup: `rustytsc --manager`, the file imported; you change the directory's password from another terminal.
+- Needs you, in order:
+  1. **U29** The directory's password changed elsewhere: Save a Copy, and its import
+
+## 88. `decoder-fallback`: the hardware decoder fails mid-stream
 - Setup: a 1600×900 window, `--decoder=vaapi`, `--stats`. Needs a GPU decoding with VA-API, on bare metal, and sudo: you reset the GPU, so this group runs last.
 - Needs you, in order:
   1. **D10** The picture recovers when the hardware decoder fails

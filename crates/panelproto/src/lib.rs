@@ -12,10 +12,11 @@ pub const OPTION: &str = "--test-fd";
 /// What the runner tells the panel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToSession {
-    /// Show a case: what to check, each with its steps (none when they're obvious), and
-    /// one button (`button`, e.g. "Done") that answers [`ToRunner::Done`]. On the line,
-    /// a check is one field: its text, then a line per step.
-    Case { id: String, title: String, progress: String, button: String, expect: Vec<(String, Vec<String>)> },
+    /// Show a case: its checks, and one button (`button`, e.g. "Done") that answers
+    /// [`ToRunner::Done`]. A check is its lines in the order to show them, `true` for
+    /// what to see, `false` for a step before or after it. On the line, a check is one
+    /// field, a line of it starting `=` for what to see and `-` for a step.
+    Case { id: String, title: String, progress: String, button: String, expect: Vec<Vec<(bool, String)>> },
     /// The case's automatic checks (ok, text); the panel now offers the verdict buttons.
     Checks { checks: Vec<(bool, String)> },
     /// Show nothing (an automatic case, or one judged in the terminal).
@@ -79,7 +80,7 @@ impl ToSession {
         match self {
             ToSession::Case { id, title, progress, button, expect } => {
                 let mut f = vec!["case".to_string(), id.clone(), title.clone(), progress.clone(), button.clone()];
-                f.extend(expect.iter().map(|(see, steps)| std::iter::once(see).chain(steps).cloned().collect::<Vec<_>>().join("\n")));
+                f.extend(expect.iter().map(|c| c.iter().map(|(see, text)| format!("{}{text}", if *see { '=' } else { '-' })).collect::<Vec<_>>().join("\n")));
                 line(&f.iter().map(String::as_str).collect::<Vec<_>>())
             }
             ToSession::Checks { checks } => {
@@ -107,8 +108,9 @@ impl ToSession {
                 expect: f[5..]
                     .iter()
                     .map(|c| {
-                        let mut lines = c.split('\n').map(str::to_string);
-                        (lines.next().unwrap_or_default(), lines.collect())
+                        // A line with neither mark is shown as what to see.
+                        let line = |l: &str| l.strip_prefix('-').map_or_else(|| (true, l.strip_prefix('=').unwrap_or(l).to_string()), |s| (false, s.to_string()));
+                        c.split('\n').map(line).collect()
                     })
                     .collect(),
             }),
@@ -153,8 +155,8 @@ mod tests {
                 progress: "11/64".into(),
                 button: "Done".into(),
                 expect: vec![
-                    ("Both arrive exactly.".into(), vec![]),
-                    ("Copy\ttabs, \\ backslashes".into(), vec!["one step".into(), "and another".into()]),
+                    vec![(true, "Both arrive exactly.".into())],
+                    vec![(false, "one step".into()), (false, "- another".into()), (true, "=Copy\ttabs, \\ backslashes".into()), (false, "after".into())],
                 ],
             },
             ToSession::Case { id: "A4".into(), title: "t".into(), progress: "1/1".into(), button: String::new(), expect: vec![] },
