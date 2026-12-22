@@ -1,5 +1,6 @@
 //! A connection after the handshake: the server's messages in, as events; ours out.
 use crate::client::{self, encoding};
+use crate::decode::{self, Decoded};
 use crate::error::{protocol, Error, Result};
 use crate::handshake::{handshake, Options, Version};
 use crate::security::Ask;
@@ -22,7 +23,7 @@ const STRIP_BYTES: usize = 4 << 20;
 pub const MAX_CUT_TEXT: usize = 16 << 20;
 
 /// The encodings we ask for, the ones we would rather have first (SetEncodings).
-pub const ENCODINGS: &[i32] = &[encoding::COPY_RECT, encoding::RAW];
+pub const ENCODINGS: &[i32] = &[encoding::COPY_RECT, encoding::HEXTILE, encoding::RRE, encoding::RAW];
 
 /// What the server sent.
 #[derive(Debug)]
@@ -49,6 +50,32 @@ struct Update {
     ops: Vec<GfxOp>,
     bytes: usize,
     started: Instant,
+}
+
+impl Update {
+    fn push(&mut self, op: GfxOp) {
+        self.bytes += op.bytes();
+        self.ops.push(op);
+    }
+
+    /// A decoded rectangle: a fill, or its pixels in strips.
+    fn draw(&mut self, x: i32, y: i32, width: i32, height: i32, decoded: Decoded) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        match decoded {
+            Decoded::Solid(bgra) => self.push(GfxOp::Fill { id: SURFACE, rects: vec![Rect { x, y, width, height }], bgra }),
+            Decoded::Pixels(bgra) if bgra.len() <= STRIP_BYTES => self.push(GfxOp::Upload { id: SURFACE, rect: Rect { x, y, width, height }, bgra }),
+            Decoded::Pixels(bgra) => {
+                let row = width as usize * PixelFormat::BYTES;
+                let rows = (STRIP_BYTES / row).max(1);
+                for (i, strip) in bgra.chunks(rows * row).enumerate() {
+                    let rect = Rect { x, y: y + (i * rows) as i32, width, height: (strip.len() / row) as i32 };
+                    self.push(GfxOp::Upload { id: SURFACE, rect, bgra: strip.to_vec() });
+                }
+            }
+        }
+    }
 }
 
 struct Raw {
@@ -238,8 +265,7 @@ impl<S: Read + Write> Connection<S> {
             if raw.rows_left == 0 {
                 u.raw = None;
             }
-            u.bytes += op.bytes();
-            u.ops.push(op);
+            u.push(op);
         } else if u.rects_left > 0 {
             // 7.6.1: a rectangle's place, size and encoding.
             let x = i32::from(self.wire.u16("a rectangle")?);
@@ -266,11 +292,11 @@ impl<S: Read + Write> Connection<S> {
                         return protocol(format!("a copy of {w}×{h} from {sx},{sy}, outside its {width}×{height} desktop"));
                     }
                     if w > 0 && h > 0 {
-                        let op = GfxOp::Copy { src: SURFACE, dst: SURFACE, rect: Rect { x: sx, y: sy, width: w, height: h }, to: vec![(x, y)] };
-                        u.bytes += op.bytes();
-                        u.ops.push(op);
+                        u.push(GfxOp::Copy { src: SURFACE, dst: SURFACE, rect: Rect { x: sx, y: sy, width: w, height: h }, to: vec![(x, y)] });
                     }
                 }
+                encoding::RRE => u.draw(x, y, w, h, decode::rre::decode(&mut self.wire, w as usize, h as usize)?),
+                encoding::HEXTILE => u.draw(x, y, w, h, decode::hextile::decode(&mut self.wire, w as usize, h as usize)?),
                 e => return protocol(format!("a rectangle in encoding {e}, which we never asked for")),
             }
         }

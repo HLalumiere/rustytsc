@@ -1,7 +1,7 @@
 //! The client against the strict server ([`crate::testserver`]): whole sessions, every
 //! version's handshake, the refusals, and each fault of the misbehaving mode.
 use crate::security::vencrypt::{X509_NONE, X509_PLAIN, X509_VNC};
-use crate::testserver::{Canvas, Draw, Fault, Identity, Message, Refuse, Report, RsaKey, Server, Step};
+use crate::testserver::{Canvas, Draw, Fault, Identity, Message, Picture, Refuse, Report, RsaKey, Server, Step};
 use crate::{Ask, Certificate, Connection, ServerKey, Error, Event, Options, PixelFormat, Version, ENCODINGS};
 use remote::Credentials;
 use std::io::{Read, Write};
@@ -153,6 +153,56 @@ fn a_whole_session() {
     );
     // What we drew is what the server holds, to the byte.
     assert!(canvas.bgra == report.framebuffer, "the picture differs from the server's");
+}
+
+#[test]
+fn every_encoding_draws_the_servers_picture() {
+    use Picture::*;
+    // Rectangles that are one tile, part of one, several, a pixel, and nothing at all.
+    let places = [(0, 0, 64, 48), (3, 5, 16, 16), (10, 1, 17, 33), (40, 20, 7, 3), (63, 47, 1, 1), (5, 5, 0, 0), (0, 40, 64, 1)];
+    for encoding in [0, 2, 5] {
+        for picture in [Noise as fn(u32) -> Picture, Flat, Blocks] {
+            let script = places
+                .iter()
+                .enumerate()
+                .map(|(i, &(x, y, width, height))| {
+                    // Two rectangles to an update: a decoder must leave the stream where the next begins.
+                    let other = Draw::Encoded { x: 60, y: 44, width: 4, height: 4, picture: picture(100 + i as u32), encoding };
+                    Step::Update(vec![Draw::Encoded { x, y, width, height, picture: picture(i as u32 + 1), encoding }, other])
+                })
+                .collect::<Vec<_>>();
+            let steps = script.len();
+            let (canvas, report) = against(Server { script, ..Server::default() }, |stream| {
+                let mut c = Connection::open(stream, &OPEN, &mut Nobody).unwrap();
+                let mut canvas = Canvas::default();
+                canvas.apply(&c.desktop()).unwrap();
+                c.request_update(false).unwrap();
+                frame(&mut c, &mut canvas);
+                for _ in 0..steps {
+                    c.request_update(true).unwrap();
+                    frame(&mut c, &mut canvas);
+                }
+                canvas
+            });
+            let report = report.strict();
+            assert!(report.played);
+            assert!(canvas.bgra == report.framebuffer, "encoding {encoding}, {:?}", picture(0));
+        }
+    }
+}
+
+#[test]
+fn a_rectangle_of_one_colour_is_a_fill_for_the_gpu() {
+    let draw = Draw::Encoded { x: 8, y: 8, width: 40, height: 30, picture: Picture::Flat(3), encoding: 2 };
+    let (ops, report) = against(Server { script: vec![Step::Update(vec![draw])], ..Server::default() }, |stream| {
+        let mut c = Connection::open(stream, &OPEN, &mut Nobody).unwrap();
+        c.request_update(true).unwrap();
+        let Event::Frame(f) = c.read().unwrap() else { panic!("a frame was due") };
+        f.ops
+    });
+    report.strict();
+    let [remote::GfxOp::Fill { id: 0, rects, bgra }] = &ops[..] else { panic!("{ops:?}") };
+    assert_eq!((&rects[..], bgra[3]), (&[remote::Rect { x: 8, y: 8, width: 40, height: 30 }][..], 255));
 }
 
 #[test]
@@ -549,7 +599,7 @@ fn a_misbehaving_server_is_refused_cleanly() {
         (HugeDesktop, "the server's desktop is 65535×65535 pixels, more than rustytsc draws (16384 a side, 67108864 in all)"),
         (EmptyDesktop, "the server didn't follow the RFB protocol: a desktop of 0×48 pixels"),
         (RectOutside, "the server didn't follow the RFB protocol: a rectangle 5×1 at 60,0, outside its 64×48 desktop"),
-        (UnaskedEncoding, "the server didn't follow the RFB protocol: a rectangle in encoding 5, which we never asked for"),
+        (UnaskedEncoding, "the server didn't follow the RFB protocol: a rectangle in encoding 15, which we never asked for"),
         (
             UnknownMessage,
             "the server didn't follow the RFB protocol: a message of type 250, which is none of RFB's own and of no extension it confirmed",

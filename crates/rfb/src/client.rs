@@ -5,6 +5,8 @@ use crate::pixel::PixelFormat;
 pub mod encoding {
     pub const RAW: i32 = 0;
     pub const COPY_RECT: i32 = 1;
+    pub const RRE: i32 = 2;
+    pub const HEXTILE: i32 = 5;
 }
 
 /// SetPixelFormat (7.5.1).

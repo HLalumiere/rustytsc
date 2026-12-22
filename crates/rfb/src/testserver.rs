@@ -61,8 +61,21 @@ pub enum Step {
 pub enum Draw {
     /// New pixels (a pattern of `seed`), sent Raw.
     Raw { x: u16, y: u16, width: u16, height: u16, seed: u32 },
+    /// A picture, sent in `encoding` (one the server has an encoder for: 0, 2, 5).
+    Encoded { x: u16, y: u16, width: u16, height: u16, picture: Picture, encoding: i32 },
     /// The pixels now at `from`, sent CopyRect.
     Copy { x: u16, y: u16, width: u16, height: u16, from: (u16, u16) },
+}
+
+/// What a rectangle is painted with: each kind suits other paths of an encoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Picture {
+    /// Every pixel another colour.
+    Noise(u32),
+    /// One colour.
+    Flat(u32),
+    /// A few colours, in rectangles laid over each other.
+    Blocks(u32),
 }
 
 /// The one thing a misbehaving server does wrong. Those of the handshake come at their
@@ -449,35 +462,170 @@ impl Framebuffer {
             self.bgra[dst..dst + w * 4].copy_from_slice(&before[src..src + w * 4]);
         }
     }
-    /// The rectangle's pixels as the wire has them in `format` (RFC 6143, 7.4).
-    fn pixels(&self, x: usize, y: usize, w: usize, h: usize, format: &PixelFormat) -> Vec<u8> {
-        let mut out = Vec::with_capacity(w * h * usize::from(format.bits_per_pixel / 8));
-        let scale = |c: u8, max: u16| u32::from(c) * u32::from(max) / 255;
+    /// Paint a rectangle with a picture.
+    fn picture(&mut self, x: usize, y: usize, w: usize, h: usize, picture: Picture) {
+        assert!(x + w <= self.width && y + h <= self.height, "the script draws outside the desktop");
+        let mut fill = |x: usize, y: usize, w: usize, h: usize, c: [u8; 3]| {
+            for row in y..y + h {
+                for col in x..x + w {
+                    let at = (row * self.width + col) * 4;
+                    self.bgra[at..at + 3].copy_from_slice(&c);
+                }
+            }
+        };
+        match picture {
+            Picture::Noise(seed) => self.paint(x, y, w, h, seed),
+            Picture::Flat(seed) => fill(x, y, w, h, colour(seed, 0, 0)),
+            Picture::Blocks(seed) => {
+                // Four colours; a random number generator small enough to read.
+                let palette: [[u8; 3]; 4] = std::array::from_fn(|i| colour(seed, i, 99));
+                let mut state = seed | 1;
+                let mut next = |below: usize| {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    state as usize % below.max(1)
+                };
+                fill(x, y, w, h, palette[0]);
+                for _ in 0..(w * h / 40).clamp(1, 60) {
+                    let (bw, bh) = (1 + next(w.min(24)), 1 + next(h.min(12)));
+                    let (bx, by) = (next(w - bw.min(w) + 1), next(h - bh.min(h) + 1));
+                    fill(x + bx, y + by, bw.min(w), bh.min(h), palette[next(4)]);
+                }
+            }
+        }
+    }
+
+    /// A rectangle's colours (B, G, R), rows packed.
+    fn colours(&self, x: usize, y: usize, w: usize, h: usize) -> Vec<[u8; 3]> {
+        let mut out = Vec::with_capacity(w * h);
         for row in y..y + h {
             for col in x..x + w {
                 let at = (row * self.width + col) * 4;
-                let (b, g, r) = (self.bgra[at], self.bgra[at + 1], self.bgra[at + 2]);
-                let mut v = scale(r, format.red_max) << format.red_shift
-                    | scale(g, format.green_max) << format.green_shift
-                    | scale(b, format.blue_max) << format.blue_shift;
-                if format.bits_per_pixel == 32 && format.depth <= 24 {
-                    // The bits no colour uses mean nothing: a client mustn't read them.
-                    let used = u32::from(format.red_max) << format.red_shift
-                        | u32::from(format.green_max) << format.green_shift
-                        | u32::from(format.blue_max) << format.blue_shift;
-                    v |= 0x5a5a_5a5a & !used;
-                }
-                match (format.bits_per_pixel, format.big_endian) {
-                    (8, _) => out.push(v as u8),
-                    (16, true) => out.extend_from_slice(&(v as u16).to_be_bytes()),
-                    (16, false) => out.extend_from_slice(&(v as u16).to_le_bytes()),
-                    (_, true) => out.extend_from_slice(&v.to_be_bytes()),
-                    (_, false) => out.extend_from_slice(&v.to_le_bytes()),
-                }
+                out.push([self.bgra[at], self.bgra[at + 1], self.bgra[at + 2]]);
             }
         }
         out
     }
+
+    /// The rectangle's pixels as the wire has them in `format` (RFC 6143, 7.4).
+    fn pixels(&self, x: usize, y: usize, w: usize, h: usize, format: &PixelFormat) -> Vec<u8> {
+        let mut out = Vec::with_capacity(w * h * usize::from(format.bits_per_pixel / 8));
+        self.colours(x, y, w, h).into_iter().for_each(|c| wire_pixel(c, format, &mut out));
+        out
+    }
+}
+
+/// One colour (B, G, R) as the wire has it in `format` (RFC 6143, 7.4).
+fn wire_pixel([b, g, r]: [u8; 3], format: &PixelFormat, out: &mut Vec<u8>) {
+    let scale = |c: u8, max: u16| u32::from(c) * u32::from(max) / 255;
+    let mut v = scale(r, format.red_max) << format.red_shift | scale(g, format.green_max) << format.green_shift | scale(b, format.blue_max) << format.blue_shift;
+    if format.bits_per_pixel == 32 && format.depth <= 24 {
+        // The bits no colour uses mean nothing: a client mustn't read them.
+        let used = u32::from(format.red_max) << format.red_shift | u32::from(format.green_max) << format.green_shift | u32::from(format.blue_max) << format.blue_shift;
+        v |= 0x5a5a_5a5a & !used;
+    }
+    match (format.bits_per_pixel, format.big_endian) {
+        (8, _) => out.push(v as u8),
+        (16, true) => out.extend_from_slice(&(v as u16).to_be_bytes()),
+        (16, false) => out.extend_from_slice(&(v as u16).to_le_bytes()),
+        (_, true) => out.extend_from_slice(&v.to_be_bytes()),
+        (_, false) => out.extend_from_slice(&v.to_le_bytes()),
+    }
+}
+
+/// The colour most of `colours` have (the first of them, among equals).
+fn commonest(colours: &[[u8; 3]]) -> [u8; 3] {
+    let mut counts: Vec<([u8; 3], usize)> = Vec::new();
+    for c in colours {
+        match counts.iter_mut().find(|(k, _)| k == c) {
+            Some((_, n)) => *n += 1,
+            None => counts.push((*c, 1)),
+        }
+    }
+    counts.iter().rev().max_by_key(|(_, n)| *n).map_or([0; 3], |(c, _)| *c)
+}
+
+/// The runs of each row that aren't `background`: (x, y, length, colour).
+fn runs(colours: &[[u8; 3]], w: usize, background: [u8; 3]) -> Vec<(usize, usize, usize, [u8; 3])> {
+    let mut out = Vec::new();
+    for (y, row) in colours.chunks(w.max(1)).enumerate() {
+        let mut x = 0;
+        while x < row.len() {
+            let end = x + row[x..].iter().take_while(|c| **c == row[x]).count();
+            if row[x] != background {
+                out.push((x, y, end - x, row[x]));
+            }
+            x = end;
+        }
+    }
+    out
+}
+
+/// RRE (RFC 6143, 7.7.3): the commonest colour, and the runs that aren't it.
+fn encode_rre(colours: &[[u8; 3]], w: usize, format: &PixelFormat) -> Vec<u8> {
+    let background = commonest(colours);
+    let runs = runs(colours, w, background);
+    let mut m = (runs.len() as u32).to_be_bytes().to_vec();
+    wire_pixel(background, format, &mut m);
+    for (x, y, length, c) in runs {
+        wire_pixel(c, format, &mut m);
+        for v in [x, y, length, 1] {
+            m.extend_from_slice(&(v as u16).to_be_bytes());
+        }
+    }
+    m
+}
+
+/// Hextile (RFC 6143, 7.7.4): each tile as one colour, two, several or raw, whichever
+/// it is, naming a colour only when it changed (and anew after a raw tile, as servers do).
+fn encode_hextile(fb: &Framebuffer, x: usize, y: usize, w: usize, h: usize, format: &PixelFormat) -> Vec<u8> {
+    let mut m = Vec::new();
+    let (mut last_bg, mut last_fg) = (None, None);
+    for ty in (0..h).step_by(16) {
+        for tx in (0..w).step_by(16) {
+            let (tw, th) = ((w - tx).min(16), (h - ty).min(16));
+            let colours = fb.colours(x + tx, y + ty, tw, th);
+            let background = commonest(&colours);
+            let runs = runs(&colours, tw, background);
+            let mut others: Vec<[u8; 3]> = runs.iter().map(|r| r.3).collect();
+            others.dedup();
+            others.sort();
+            others.dedup();
+            if runs.len() > 255 || (others.len() > 1 && 2 + runs.len() * 6 >= tw * th * 4) {
+                m.push(1);
+                m.extend(fb.pixels(x + tx, y + ty, tw, th, format));
+                (last_bg, last_fg) = (None, None);
+                continue;
+            }
+            let at = m.len();
+            m.push(0);
+            if last_bg != Some(background) {
+                m[at] |= 2;
+                wire_pixel(background, format, &mut m);
+                last_bg = Some(background);
+            }
+            if runs.is_empty() {
+                continue;
+            }
+            if let [foreground] = others[..] {
+                if last_fg != Some(foreground) {
+                    m[at] |= 4;
+                    wire_pixel(foreground, format, &mut m);
+                    last_fg = Some(foreground);
+                }
+            }
+            m[at] |= 8 | if others.len() > 1 { 16 } else { 0 };
+            m.push(runs.len() as u8);
+            for (rx, ry, length, c) in runs {
+                if others.len() > 1 {
+                    wire_pixel(c, format, &mut m);
+                }
+                m.extend_from_slice(&[(rx << 4 | ry) as u8, ((length - 1) << 4) as u8]);
+            }
+        }
+    }
+    m
 }
 
 /// A rectangle's header (RFC 6143, 7.6.1).
@@ -586,6 +734,20 @@ impl Server {
                                 s.fb.paint(x, y, w, h, seed);
                                 m.extend(rect(x, y, w, h, 0));
                                 m.extend(s.fb.pixels(x, y, w, h, &s.format));
+                            }
+                            Draw::Encoded { x, y, width, height, picture, encoding } => {
+                                if encoding != 0 && !s.encodings.contains(&encoding) {
+                                    return violation(format!("never asked for encoding {encoding}, which the script draws with"));
+                                }
+                                let (x, y, w, h) = (x.into(), y.into(), width.into(), height.into());
+                                s.fb.picture(x, y, w, h, picture);
+                                m.extend(rect(x, y, w, h, encoding));
+                                m.extend(match encoding {
+                                    0 => s.fb.pixels(x, y, w, h, &s.format),
+                                    2 => encode_rre(&s.fb.colours(x, y, w, h), w, &s.format),
+                                    5 => encode_hextile(&s.fb, x, y, w, h, &s.format),
+                                    other => panic!("the test server has no encoder for encoding {other}"),
+                                });
                             }
                             Draw::Copy { x, y, width, height, from } => {
                                 if !s.encodings.contains(&1) {
@@ -1075,7 +1237,7 @@ impl Server {
         let update = |rects: u16| [&[0u8, 0][..], &rects.to_be_bytes()].concat();
         let bytes = match self.fault.expect("a fault") {
             Fault::RectOutside => [update(1), rect(w - 4, 0, 5, 1, 0), vec![0; 20]].concat(),
-            Fault::UnaskedEncoding => [update(1), rect(0, 0, 4, 4, 5), vec![0; 64]].concat(),
+            Fault::UnaskedEncoding => [update(1), rect(0, 0, 4, 4, 15), vec![0; 64]].concat(),
             Fault::UnknownMessage => vec![250, 0, 0, 0, 0, 0, 0, 0],
             Fault::TruncatedRaw => [update(1), rect(0, 0, 10, 10, 0), vec![7; 100]].concat(),
             Fault::CopyFromOutside => [update(1), rect(0, 0, 8, 8, 1), ((w - 7) as u16).to_be_bytes().to_vec(), vec![0, 0]].concat(),

@@ -32,6 +32,7 @@
 //! ```
 mod client;
 mod connection;
+mod decode;
 mod error;
 mod handshake;
 mod pixel;
