@@ -1,7 +1,9 @@
-# Build, unit tests, clippy, the smoke tests and the packages when main changes (a merge)
-# and for a release tag; `cargo audit` too, and once a week for advisories published
-# since. Pushes to other branches and pull requests run nothing; a run on another branch
-# can still be started by hand (workflow_dispatch).
+# Build, unit tests, clippy, the smoke tests and the packages when main changes (a merge);
+# `cargo audit` too, and once a week for advisories published since. A release tag builds
+# and tests nothing again: it publishes the packages of main's run on the same commit,
+# which has to have passed, as CodeQL has (codeql.yml). Pushes to other branches and pull
+# requests run nothing here; a run on another branch can still be started by hand
+# (workflow_dispatch).
 #
 # Every action is pinned to a commit and every container image to a digest, the tag or
 # branch they were taken from in a comment or beside the digest: a tag moved upstream
@@ -18,6 +20,11 @@ on:
   schedule:
     - cron: "17 5 * * 1"
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Only publish this tag's release (vX.Y.Z, pushed already), as its push would; empty: build and test"
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -43,7 +50,7 @@ env:
 jobs:
   test:
     name: Build, test, clippy
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && !startsWith(github.ref, 'refs/tags/') && !inputs.release_tag
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -83,7 +90,7 @@ jobs:
   # plays for ten minutes instead of 90 s.
   smoke:
     name: Smoke tests (headless desktop)
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && !startsWith(github.ref, 'refs/tags/') && !inputs.release_tag
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     steps:
@@ -258,6 +265,7 @@ jobs:
 
   audit:
     name: Dependency advisories
+    if: ${{ !startsWith(github.ref, 'refs/tags/') && !inputs.release_tag }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -273,7 +281,7 @@ jobs:
   # The .deb, built on the release it is for, then installed in a clean container.
   deb:
     name: Package (.deb, Ubuntu 24.04)
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && !startsWith(github.ref, 'refs/tags/') && !inputs.release_tag
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -329,20 +337,29 @@ jobs:
   rpm:
     name: Package (.rpm, Fedora)
     needs: deb
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && !startsWith(github.ref, 'refs/tags/') && !inputs.release_tag
     runs-on: ubuntu-24.04
     container: fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c
     timeout-minutes: 60
     steps:
+      # Up to three tries of 8 minutes (it takes about two): a mirror that stalled held
+      # the job for over half an hour (2026-12-21).
       - name: Build dependencies
+        timeout-minutes: 26
         run: |
-          dnf install -y -q git gcc gcc-c++ clang clang-devel cmake ninja-build pkgconf-pkg-config \
+          for try in 1 2 3; do
+          timeout -k 10 480 dnf install -y -q git gcc gcc-c++ clang clang-devel cmake ninja-build pkgconf-pkg-config \
             binutils findutils which rpm-build \
             openssl-devel krb5-devel pcsc-lite-devel libusb1-devel cups-devel fuse3-devel \
             wayland-devel wayland-protocols-devel libxkbcommon-devel mesa-libEGL-devel mesa-libGLES-devel libdrm-devel \
             libva-devel ffmpeg-free-devel libv4l-devel libfido2-devel libcbor-devel uriparser-devel opus-devel \
             pipewire-devel pulseaudio-libs-devel alsa-lib-devel \
-            cairo-devel pango-devel gtk4-devel libadwaita-devel libsecret-devel cjson-devel json-c-devel zlib-ng-compat-devel
+            cairo-devel pango-devel gtk4-devel libadwaita-devel libsecret-devel cjson-devel json-c-devel zlib-ng-compat-devel \
+            && exit 0
+          echo "::warning::dnf didn't finish (try $try)"
+          dnf clean all -q || true
+          done
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: true
@@ -384,7 +401,7 @@ jobs:
   flatpak:
     name: Package (Flatpak)
     needs: deb
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && !startsWith(github.ref, 'refs/tags/') && !inputs.release_tag
     runs-on: ubuntu-24.04
     container:
       image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-51@sha256:5ac08dbf95229a4732aa184218c2dd0b314796cb8f755e61aa1cfe9b9b281da5
@@ -443,29 +460,61 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  # A v* tag: once everything above passed, the smoke tests included, a GitHub release
-  # with the packages. Its notes are the annotated tag's message, less its first line:
-  # make the tag with `git tag -a --cleanup=verbatim`, or git drops its `## ` headings.
+  # A v* tag (or release_tag, by hand: a release whose publishing failed, say): main's run
+  # on the tag's commit, passed whole, the smoke tests included, and its packages still
+  # kept; and CodeQL passed on it, with no open high or critical alert on main
+  # (scripts/release-run.sh). Otherwise nothing is released.
+  tested:
+    name: The run to release
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      security-events: read
+    outputs:
+      tag: ${{ steps.find.outputs.tag }}
+      run: ${{ steps.find.outputs.run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag || github.ref_name }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Not a release tag (vX.Y.Z): $TAG"; exit 1; }
+          run="$(bash scripts/release-run.sh "$TAG")"
+          echo "$TAG: the packages of https://github.com/$GITHUB_REPOSITORY/actions/runs/$run"
+          printf 'tag=%s\nrun=%s\n' "$TAG" "$run" >> "$GITHUB_OUTPUT"
+
+  # A GitHub release with that run's packages. Its notes are the annotated tag's message,
+  # less its first line: make the tag with `git tag -a --cleanup=verbatim`, or git drops
+  # its `## ` headings.
   release:
     name: Release
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [test, smoke, audit, deb-install, rpm, flatpak]
+    needs: tested
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: write
+      actions: read
+    env:
+      TAG: ${{ needs.tested.outputs.tag }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           merge-multiple: true
+          run-id: ${{ needs.tested.outputs.run }}
+          github-token: ${{ github.token }}
       # The packages carry Cargo.toml's version (scripts/package.sh), the release the
       # tag's: a tag on a commit whose version wasn't bumped stops here.
       - name: The tag names the packages' version
         run: |
-          version="${GITHUB_REF_NAME#v}"
+          version="${TAG#v}"
           if ! ls dist/rustytsc_"$version"_*.deb dist/rustytsc-"$version"-*.rpm >/dev/null 2>&1; then
-            echo "::error::The tag $GITHUB_REF_NAME doesn't match the packages' version (Cargo.toml):"
+            echo "::error::The tag $TAG doesn't match the packages' version (Cargo.toml):"
             ls dist
             exit 1
           fi
@@ -474,15 +523,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           ls -l dist
-          version="${GITHUB_REF_NAME#v}"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "::notice::$TAG is released already: only the Flatpak repository is made again."
+            exit 0
+          fi
+          version="${TAG#v}"
           cp dist/rustytsc.flatpak "dist/rustytsc-$version-x86_64.flatpak"
           title="rustytsc $version"
           # The annotated tag's message, less its first line (the title) and the blank
           # line after it. (gh's --notes-from-tag needs a checkout.)
-          tag="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" --jq .object.sha)"
+          tag="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha)"
           gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag" --jq .message | tail -n +3 >notes.md
           test -s notes.md
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "$title" --notes-file notes.md \
             dist/*.deb dist/*.rpm "dist/rustytsc-$version-x86_64.flatpak" dist/THIRD-PARTY-NOTICES.md
 
@@ -494,20 +547,24 @@ jobs:
   # job says so and stops.
   flatpak-repo:
     name: Flatpak repository
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: release
+    needs: [tested, release]
     runs-on: ubuntu-24.04
     container:
       image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-51@sha256:5ac08dbf95229a4732aa184218c2dd0b314796cb8f755e61aa1cfe9b9b281da5
     timeout-minutes: 20
     permissions:
       contents: write
+      actions: read
+    env:
+      TAG: ${{ needs.tested.outputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           merge-multiple: true
+          run-id: ${{ needs.tested.outputs.run }}
+          github-token: ${{ github.token }}
       - name: Build the repository
         env:
           FLATPAK_GPG_KEY: ${{ secrets.FLATPAK_GPG_KEY }}
@@ -528,5 +585,5 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
-          git commit -q -m "rustytsc's Flatpak repository, $GITHUB_REF_NAME"
+          git commit -q -m "rustytsc's Flatpak repository, $TAG"
           git push -q -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" gh-pages

@@ -228,6 +228,7 @@ win_cmd() {
     m=$(mark "$W/rt-server.log")
     t0=$(now_ms)
     WIN_T0=$t0
+    shoot
     swaymsg "[title=\"$WIN\"] $1" > /dev/null
     for i in $(seq 100); do
         since "$W/rt-server.log" "$m" | grep -aqE "^rt-server: connection $CONN: (resized to|already|held: not resized|not resized|resizing)" && break
@@ -295,8 +296,29 @@ placed() {
 # sharp WHAT NAME MODE [INSET]: the picture is the server's desktop, as big as the frame
 # found, in its place (placed MODE), 1:1, within 3 s (the redraw after a resize lands in
 # steps; the time it took is shown). After a window change (win_cmd), a second check: the
-# sharp picture was there within SHARP_MS (2 s) of the change ("about a second").
+# sharp picture was there within SHARP_MS (2 s) of the change ("about a second"). A look
+# takes up to a second or more on a slow machine (the picture is checked pixel by pixel),
+# so its own time doesn't say when: the first of shoot's pictures that is the sharp one,
+# byte for byte, does.
 SHARP_MS=${SHARP_MS:-2000}
+# shoot: a picture every 50 ms or so for 4 s, in the background, each named by the time it
+# was done (ms); shoot_stop ends it. first_like FILE: the time of the first the same.
+shoot() {
+    shoot_stop
+    rm -rf "$W/shots"; mkdir "$W/shots"
+    ( end=$(( $(now_ms) + 4000 ))
+      while [ "$(now_ms)" -lt $end ]; do
+          grim -t ppm "$W/shots/part" && mv "$W/shots/part" "$W/shots/$(now_ms).ppm"
+          sleep 0.05
+      done ) 2> /dev/null &
+    SHOOT=$!
+}
+shoot_stop() { [ -n "${SHOOT:-}" ] && { kill "$SHOOT"; wait "$SHOOT"; } 2> /dev/null; SHOOT=; }
+first_like() {
+    local f
+    for f in "$W"/shots/*.ppm; do cmp -s "$f" "$1" && { basename "$f" .ppm; return 0; }; done
+    return 1
+}
 sharp() {
     local rc t0 t1 since=${WIN_T0:-}
     WIN_T0=
@@ -308,6 +330,12 @@ sharp() {
         sleep 0.25
     done
     t1=$LOOK_T
+    if [ -n "$since" ]; then
+        shoot_stop
+        local first
+        first=$(first_like "$W/$CASE-$2.ppm") && [ "$first" -lt "$t1" ] && t1=$first
+        rm -rf "$W/shots"
+    fi
     GRID_OUT+="; looked for $(( $(now_ms) - t0 )) ms"
     [ $rc = 2 ] && { fail "$1: $GRID_OUT"; return 1; }
     [ "${BW}x${BH}" = "$D" ] || { fail "$1: the picture is ${BW}x${BH} at $BX,$BY, the desktop $D"; return 1; }

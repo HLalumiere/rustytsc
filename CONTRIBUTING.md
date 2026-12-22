@@ -44,8 +44,9 @@ bash scripts/cargo.sh test --workspace
 bash scripts/cargo.sh clippy --no-deps --workspace --all-targets -- -D warnings
 ```
 
-CI runs both, plus `cargo audit` and the packages (.deb, .rpm and Flatpak), on every pull
-request.
+Run both yourself: on a pull request GitHub only runs CodeQL, which looks for security
+flaws. The full CI (both commands, `cargo audit`, the smoke tests and the packages) runs
+once the change is merged into main, or when a maintainer starts it on a branch.
 
 What helps a change go in:
 
