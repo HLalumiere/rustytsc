@@ -1234,10 +1234,12 @@ fn by_hand(server: Server, version: &[u8; 12], choice: u8, bytes: &[u8]) -> Repo
         stream.read_exact(&mut twelve).unwrap();
         stream.write_all(version).unwrap();
         // Count and types, our choice, the result, ClientInit, ServerInit: what the
-        // server answers is read by nobody; it stops at the first rule broken.
-        stream.write_all(&[choice, 1]).unwrap();
-        stream.write_all(bytes).unwrap();
-        stream.shutdown(std::net::Shutdown::Write).unwrap();
+        // server answers is read by nobody; it stops at the first rule broken, and may
+        // be gone before the rest is written (a broken pipe then, which is no fault of
+        // either side: the report says what the server saw).
+        let _ = stream.write_all(&[choice, 1]);
+        let _ = stream.write_all(bytes);
+        let _ = stream.shutdown(std::net::Shutdown::Write);
         let mut rest = Vec::new();
         let _ = stream.read_to_end(&mut rest);
         (served.join().unwrap(), rest)

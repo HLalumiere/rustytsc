@@ -179,7 +179,14 @@ impl Running {
     /// End the session from our side: what the server saw, and the picture.
     fn end(self) -> (Report, Canvas) {
         self.handle.disconnect();
-        assert_eq!(self.next(), Seen::Ended(EndReason::Local));
+        // A picture the server had sent before it heard of the end may still come.
+        let last = loop {
+            match self.next() {
+                Seen::Frame(_) => {}
+                other => break other,
+            }
+        };
+        assert_eq!(last, Seen::Ended(EndReason::Local));
         self.ended()
     }
     fn ended(self) -> (Report, Canvas) {
