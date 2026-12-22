@@ -1,0 +1,12 @@
+[package]
+name = "remote"
+description = "What every remote desktop protocol shares with the session: input, graphics operations, pointer, clipboard and prompt types, with no protocol in them"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+zeroize.workspace = true

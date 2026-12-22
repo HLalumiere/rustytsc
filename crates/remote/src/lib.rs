@@ -1,0 +1,38 @@
+//! What a remote desktop protocol shares with the session, with no protocol in it.
+//!
+//! rustytsc's protocols are modules: crates chosen when it is built (RDP through the
+//! `freerdp` crate is the first; see `docs/PROTOCOLS-PLAN.md`, phase V1). The session's
+//! windows, compositor, cursor, clipboard and prompts talk to a module in the types of
+//! this crate, so none of that code knows which protocol it shows.
+//!
+//! **The rule for what goes here:** a type or call only when two protocols need it.
+//! What one protocol alone has (RemoteApp, devices, a gateway's messages) stays in its
+//! module. This crate depends on no protocol library and on nothing of the desktop.
+//!
+//! * [`InputEvent`], [`MouseButton`]: keyboard and mouse for the remote side.
+//! * [`GfxOp`], [`GfxFrame`]: the remote picture as steps for the GPU.
+//! * [`PointerUpdate`], [`PointerImage`]: the remote pointer's shapes.
+//! * [`ClipFormat`], [`ClipboardEvent`]: clipboard traffic from the remote side.
+//! * [`Credentials`], [`CertificateInfo`], [`CertificateDecision`]: what prompts answer.
+
+mod clipboard;
+mod gfx;
+mod input;
+mod pointer;
+mod prompt;
+
+pub use clipboard::{ClipFormat, ClipboardEvent};
+pub use gfx::{GfxFrame, GfxOp, MAX_BATCH_BYTES};
+pub use input::{InputEvent, MouseButton};
+pub use pointer::{PointerImage, PointerSource, PointerUpdate};
+pub use prompt::{CertificateDecision, CertificateInfo, Credentials};
+
+/// A rectangle in pixels: of the remote desktop (damage) or of one of its surfaces
+/// (graphics operations).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
