@@ -165,6 +165,37 @@ fn natural_height(w: &impl IsA<gtk::Widget>, on: bool) {
     }
 }
 
+/// What the toast says of another program's file just opened: first that it is a new
+/// connection, then what of it didn't come over.
+fn opened_foreign(name: &str, left_out: &[&str]) -> String {
+    match left_out {
+        [] => format!("Opened {name} as a new connection"),
+        left => format!("Opened {name} as a new connection, without {}", left.join("; ")),
+    }
+}
+
+/// The filter for Open: every file a connection can be read from, ours and other
+/// programs' ([`rdpfile::foreign::EXTENSIONS`]).
+pub fn open_filters() -> (gio::ListStore, gtk::FileFilter) {
+    let f = gtk::FileFilter::new();
+    f.set_name(Some(&format!("Connection files ({})", patterns(rdpfile::foreign::EXTENSIONS).join(", "))));
+    for e in rdpfile::foreign::EXTENSIONS {
+        f.add_suffix(e);
+    }
+    let all = gtk::FileFilter::new();
+    all.set_name(Some("All files"));
+    all.add_pattern("*");
+    let filters = gio::ListStore::new::<gtk::FileFilter>();
+    filters.append(&f);
+    filters.append(&all);
+    (filters, f)
+}
+
+/// `*.ext` for each extension, as a filter's name lists them.
+pub fn patterns(extensions: &[&str]) -> Vec<String> {
+    extensions.iter().map(|e| format!("*.{e}")).collect()
+}
+
 /// The filter for file dialogs: connection files, mstsc's `.rdp` and our `.rustytsc`.
 pub fn rdp_filters() -> (gio::ListStore, gtk::FileFilter) {
     let f = gtk::FileFilter::new();
@@ -1356,6 +1387,9 @@ Only when {}", why.join(" and "));
     /// Open a file into the dialog.
     pub fn open(&self, path: &std::path::Path) {
         let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if rdpfile::foreign::kind(&abs).is_some() {
+            return self.open_foreign(&abs);
+        }
         match RdpFile::read(&abs) {
             Ok(file) => {
                 let trust = store::trust_of_content(&abs, &file);
@@ -1367,8 +1401,25 @@ Only when {}", why.join(" and "));
         }
     }
 
+    /// Another program's connection file (a VNC viewer's, a Remmina profile): what it
+    /// says, as a new connection. Someone else's settings, so Connect asks about what
+    /// they share; and with no file of ours behind them, so saving never writes over
+    /// theirs.
+    fn open_foreign(&self, path: &std::path::Path) {
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        match store::read_capped(path, store::RDP_MAX).map_err(|e| e.to_string()).and_then(|b| rdpfile::foreign::read(path, &b)) {
+            Ok(read) => {
+                *self.doc.borrow_mut() = Doc { file: read.file, path: None, trust: Trust::None };
+                self.user_typed.set(true);
+                self.refresh();
+                self.toast(&opened_foreign(&name, &read.left_out));
+            }
+            Err(e) => self.toast(&format!("Couldn't open {name}: {e}")),
+        }
+    }
+
     fn ask_open(self: &Rc<Self>) {
-        let (filters, rdp) = rdp_filters();
+        let (filters, rdp) = open_filters();
         let fd = gtk::FileDialog::builder().title("Open").modal(true).filters(&filters).default_filter(&rdp).build();
         let me = Rc::downgrade(self);
         fd.open(Some(&self.win), gio::Cancellable::NONE, move |res| {
@@ -1782,6 +1833,13 @@ mod entry_tests {
         let own = directory::import::add_connection(&mut d, root, "pc", &for_directory(&rdp("full address:s:pc\r\n"), Trust::Own, &[])).unwrap();
         assert_eq!(resolve::credentials(&d, own, Account::Server).unwrap().0.user, "admin");
         assert_eq!(resolve::credentials(&d, own, Account::Gateway).unwrap().0.user, "gw");
+    }
+
+    #[test]
+    fn another_programs_file_opened_says_what_it_left() {
+        assert_eq!(opened_foreign("wall.vnc", &[]), "Opened wall.vnc as a new connection");
+        assert_eq!(opened_foreign("pc.remmina", &["its saved password", "its SSH tunnel"]), "Opened pc.remmina as a new connection, without its saved password; its SSH tunnel");
+        assert_eq!(patterns(&["rdp", "vnc"]), ["*.rdp", "*.vnc"]);
     }
 
     #[test]

@@ -78,7 +78,9 @@ The connections directory (encrypted, ~/.local/share/rustytsc/connections.rtd; o
 the desktop keyring, else its password):
   --connect=Group/Name     connect this entry of the directory
   --list                   print the directory's groups and connections (no passwords)
-  --import=PATH            add .rdp files, folders of them, or another .rtd directory
+  --import=PATH            add connection files (.rdp, .rustytsc; a VNC viewer's .vnc
+                           and Remmina's .remmina, without their passwords), folders
+                           of them, or another .rtd directory
                            (repeatable; creates the directory if there is none yet)
   --into=Group/Sub         the group --import adds to (else the top)
   --allow=clipboard,...    with --import: allow these redirections the files ask for

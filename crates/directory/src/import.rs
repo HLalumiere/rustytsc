@@ -77,12 +77,30 @@ fn free_name(dir: &Directory, parent: NodeId, stem: &str) -> String {
 /// again while decoded) on the launcher's main thread.
 pub const MAX_RDP_FILE: u64 = 1 << 20;
 
-/// Import one `.rdp` file as a connection in `parent`, named after the file.
+/// Import one connection file as a connection in `parent`: an `.rdp` or `.rustytsc`
+/// file, named after the file, or another program's ([`rdpfile::foreign`]: a VNC
+/// viewer's `.vnc`, a Remmina profile), named as it names itself and put in the groups
+/// it was in there (made in `parent` where they aren't yet). What such a file had that
+/// rustytsc doesn't bring over is said in the connection's notes.
 pub fn import_rdp(dir: &mut Directory, parent: NodeId, path: &Path, filter: Filter) -> Result<NodeId, Error> {
-    let bytes = crate::read_capped(path, MAX_RDP_FILE, "an .rdp file")?;
-    let file = RdpFile::parse_bytes(&bytes).map_err(|e| Error::Invalid(format!("{}: {e}", path.display())))?;
-    let kept = filter(path, &file);
-    add_connection(dir, parent, &path.file_stem().unwrap_or_default().to_string_lossy(), &kept)
+    let bytes = crate::read_capped(path, MAX_RDP_FILE, "a connection file")?;
+    let read = rdpfile::foreign::read(path, &bytes).map_err(|e| Error::Invalid(format!("{}: {e}", path.display())))?;
+    let kept = filter(path, &read.file);
+    let mut group = parent;
+    for name in &read.groups {
+        let name = name.replace('/', "∕");
+        group = match dir.children(group).into_iter().find(|c| c.kind == Kind::Group && c.name.eq_ignore_ascii_case(&name)) {
+            Some(g) => g.id,
+            None => dir.add(group, Kind::Group, &name)?,
+        };
+    }
+    let stem = read.name.unwrap_or_else(|| path.file_stem().unwrap_or_default().to_string_lossy().into_owned());
+    let id = add_connection(dir, group, &stem, &kept)?;
+    if !read.left_out.is_empty() {
+        let from = path.file_name().unwrap_or_default().to_string_lossy();
+        dir.get_mut(id).expect("just added").notes = format!("Not brought over from {from}: {}.", read.left_out.join("; "));
+    }
+    Ok(id)
 }
 
 /// Add what a [`Filter`] kept of a file as a connection in `parent`, named `stem` (or
@@ -109,8 +127,8 @@ pub fn add_connection(dir: &mut Directory, parent: NodeId, stem: &str, kept: &Ke
     Ok(id)
 }
 
-/// Import a folder as a group: its `.rdp` files become connections and its subfolders
-/// groups. Returns the group and how many connections came in. Files that can't be read
+/// Import a folder as a group: its connection files ([`rdpfile::foreign::EXTENSIONS`]:
+/// ours and other programs') become connections and its subfolders groups. Returns the group and how many connections came in. Files that can't be read
 /// are listed in the third value and skipped.
 pub fn import_folder(dir: &mut Directory, parent: NodeId, path: &Path, filter: Filter) -> Result<(NodeId, usize, Vec<String>), Error> {
     // Read before anything is added: a folder that can't be read leaves no empty group.
@@ -153,7 +171,7 @@ fn walk(dir: &mut Directory, group: NodeId, entries: Vec<std::path::PathBuf>, fi
                 Some(inner) => walk(dir, sub, inner, filter, count, skipped, depth + 1)?,
                 None => skipped.push(format!("{}: folders nested too deep", p.display())),
             }
-        } else if meta.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("rdp")) {
+        } else if meta.is_file() && rdpfile::foreign::named_as_connection(&p) {
             match import_rdp(dir, group, &p, filter) {
                 Ok(_) => *count += 1,
                 Err(e) => skipped.push(e.to_string()),
@@ -924,6 +942,53 @@ mod tests {
         assert!(d.find("Servers/EU/b").is_ok());
         assert!(d.find("Servers/loop").is_err());
         d.validate().unwrap();
+    }
+
+    /// Other programs' files come in as connections of their protocol, where they
+    /// were grouped there; the ones rustytsc can't use are skipped and listed.
+    #[test]
+    fn other_programs_files_are_imported() {
+        use rdpfile::catalog::Protocol;
+        let t = temp_dir("import-foreign");
+        let top = t.join("remmina");
+        fs::create_dir_all(&top).unwrap();
+        fs::write(top.join("group_rdp_shop.remmina"), "[remmina]\nname=Shop server\ngroup=Work/Shop\nprotocol=RDP\nserver=shop.example.com:3390\nusername=alice\npassword=.\ncert_ignore=1\n").unwrap();
+        fs::write(top.join("group_vnc_lab.remmina"), "[remmina]\nname=Lab screen\ngroup=work\nprotocol=VNC\nserver=192.168.1.20:1\nviewonly=1\n").unwrap();
+        fs::write(top.join("shell.remmina"), "[remmina]\nname=Shell\nprotocol=SSH\nserver=h\n").unwrap();
+        fs::write(top.join("wall.vnc"), "TigerVNC Configuration file Version 1.0\n\nServerName=wall.example.com:2\nViewOnly=0\n").unwrap();
+        fs::write(top.join("own.rustytsc"), "rustytsc protocol:s:vnc\nfull address:s:own.example.com\n").unwrap();
+        let mut d = Directory::new();
+        let root = d.root;
+        let foreign = |_: &Path, f: &RdpFile| Kept::Foreign(rdpfile::trust::restrict_for_import(f, &[]));
+        let (g, count, skipped) = import_folder(&mut d, root, &top, &foreign).unwrap();
+        assert_eq!((d.get(g).unwrap().name.as_str(), count), ("remmina", 4));
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert!(skipped[0].contains("shell.remmina") && skipped[0].contains("for SSH"), "{skipped:?}");
+        // Named as they name themselves, in their groups (found whatever the case).
+        let shop = d.find("remmina/Work/Shop/Shop server").unwrap();
+        let lab = d.find("remmina/Work/Lab screen").unwrap();
+        let wall = d.find("remmina/wall").unwrap();
+        let own = d.find("remmina/own").unwrap();
+        assert_eq!(d.children(g).iter().filter(|n| n.kind == Kind::Group).count(), 1);
+        assert_eq!([shop, lab, wall, own].map(|id| resolve::protocol(&d, id)), [Protocol::Rdp, Protocol::Vnc, Protocol::Vnc, Protocol::Vnc]);
+        let f = resolve::to_rdp(&d, shop);
+        assert_eq!((f.get_str("full address"), f.get_str("username")), (Some("shop.example.com:3390"), Some("alice")));
+        assert!(f.get("authentication level").is_none(), "the certificate check stays");
+        assert_eq!(resolve::to_rdp(&d, lab).get_str("full address"), Some("192.168.1.20:5901"));
+        assert_eq!(resolve::to_rdp(&d, lab).get_int("vnc view only"), Some(1));
+        assert_eq!(resolve::to_rdp(&d, wall).get_str("full address"), Some("wall.example.com:5902"));
+        // No password came over, and the notes say what else didn't.
+        let n = d.get(shop).unwrap();
+        assert!(n.server.as_ref().is_some_and(|c| c.password.is_empty()));
+        assert!(n.notes.starts_with("Not brought over from group_rdp_shop.remmina: ") && n.notes.contains("certificate") && n.notes.contains("password"), "{}", n.notes);
+        assert!(d.get(lab).unwrap().notes.is_empty() && d.get(own).unwrap().notes.is_empty());
+        // One file alone, and one that is no connection.
+        let one = import_rdp(&mut d, root, &top.join("wall.vnc"), &foreign).unwrap();
+        assert_eq!(d.path(one), "wall");
+        let e = import_rdp(&mut d, root, &top.join("shell.remmina"), &foreign).unwrap_err();
+        assert!(matches!(e, Error::Invalid(_)));
+        d.validate().unwrap();
+        let _ = fs::remove_dir_all(&t);
     }
 
     /// A subfolder that can't be read is skipped and listed; a top folder that can't be

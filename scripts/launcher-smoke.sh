@@ -22,7 +22,9 @@
 #        .rustytsc file, Connect keeps the protocol in Default.rdp and the recent ones;
 #   V2   (V5's too) a VNC connection in the directory: --import of a .rustytsc file,
 #        --list says its protocol, the manager shows it (a picture), --connect hands the
-#        session its protocol, and an RDP connection beside it stays RDP;
+#        session its protocol, and an RDP connection beside it stays RDP; other
+#        programs' files (TigerVNC's .vnc, Remmina's .remmina) come in by --import, and
+#        a .vnc file opens in the dialog as a new VNC connection;
 #   U5   a computer that can't be found: the error dialog, OK ends the app;
 #   U4   Cancel in the consent dialog: nothing connects, nothing is remembered;
 #   U24  the directory's password: set, lock, unlock with it (not the keyring), remove;
@@ -731,6 +733,40 @@ case_V2() {
     rc=$?
     [ $rc = 0 ] && grep -qxF "wall  (vnc://gamma.invalid:5901)" "$W/V2/list.out" && grep -qxF "pc  (delta.invalid)" "$W/V2/list.out" \
         && pass "V2: --list says which one is VNC, in its address" || { fail "V2: --list (exit $rc):"; cat "$W/V2/list.out" "$W/V2/list.err"; }
+    # Other programs' files: a viewer's display number becomes a port, a Remmina profile
+    # goes where it was grouped, and one rustytsc has no protocol for is refused whole.
+    printf 'TigerVNC Configuration file Version 1.0\n\nServerName=epsilon.invalid:3\nViewOnly=1\n' > "$W/V2/tiger.vnc"
+    printf '[remmina]\nname=Shop\ngroup=Work\nprotocol=RDP\nserver=zeta.invalid:3390\npassword=.\n' > "$W/V2/shop.remmina"
+    printf '[remmina]\nname=Shell\nprotocol=SSH\nserver=eta.invalid\n' > "$W/V2/shell.remmina"
+    in_case "$BIN/rustytsc" --import="$W/V2/tiger.vnc" --import="$W/V2/shop.remmina" < /dev/null > "$W/V2/import-foreign.log" 2>&1
+    rc=$?
+    [ $rc = 0 ] && grep -aq "2 connections added." "$W/V2/import-foreign.log" && pass "V2: --import adds a TigerVNC file and a Remmina profile" \
+        || { fail "V2: the import of other programs' files (exit $rc):"; cat "$W/V2/import-foreign.log"; }
+    in_case "$BIN/rustytsc" --import="$W/V2/shell.remmina" < /dev/null > "$W/V2/import-ssh.log" 2>&1
+    rc=$?
+    [ $rc != 0 ] && grep -aq "for SSH, which rustytsc doesn't have" "$W/V2/import-ssh.log" && pass "V2: a Remmina profile for SSH is refused, saying why" \
+        || { fail "V2: the SSH profile (exit $rc):"; cat "$W/V2/import-ssh.log"; }
+    in_case timeout 10 "$BIN/rustytsc" --list < /dev/null > "$W/V2/list2.out" 2> "$W/V2/list2.err"
+    grep -qxF "tiger  (vnc://epsilon.invalid:5903)" "$W/V2/list2.out" && grep -qxF "Work/" "$W/V2/list2.out" && grep -qxF "  Shop  (zeta.invalid:3390)" "$W/V2/list2.out" && ! grep -q "Shell" "$W/V2/list2.out" \
+        && pass "V2: --list shows them: display 3 as port 5903, Shop in its group" || { fail "V2: --list after them:"; cat "$W/V2/list2.out" "$W/V2/list2.err"; }
+    # The dialog opens a viewer's file as a new connection (not as the file itself).
+    SESSION=$FAKE start_app "$W/V2/tiger.vnc" /edit
+    if wait_title '^rustytsc - Remote Desktop Connection$' 15; then
+        sleep 1; alt 24; sleep 1.5; picture 0-opened-vnc
+        alt 49
+        if wait_line "fake epsilon.invalid:5903: connected" 20; then
+            pass "V2: a .vnc file opened in the dialog connects to display 3 as port 5903"
+            want "fake epsilon.invalid:5903: its protocol is vnc"
+        else
+            fail "V2: Connect on the opened .vnc file started nothing"; tail -5 "$LOG"
+        fi
+        cmp -s <(printf 'TigerVNC Configuration file Version 1.0\n\nServerName=epsilon.invalid:3\nViewOnly=1\n') "$W/V2/tiger.vnc" && pass "V2: and the viewer's file is as it was" || fail "V2: tiger.vnc was written to"
+        close_session
+        ends 15
+    else
+        fail "V2: no dialog for the .vnc file (windows: $(titles | tr '\n' ';'))"
+    fi
+    clean_log
     SESSION=$FAKE start_app --manager
     if ! wait_title '^rustytsc - Connection Manager$' 15; then fail "V2: no manager"; return; fi
     sleep 1.5; picture 1-manager

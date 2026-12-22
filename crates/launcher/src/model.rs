@@ -453,6 +453,10 @@ pub fn file_name(f: &RdpFile) -> String {
 /// do nothing with another protocol's connection. (Short: a toast shows one line.)
 pub fn save_refusal(f: &RdpFile, path: &std::path::Path) -> Option<String> {
     let protocol = Protocol::of_file(f);
+    // Nor into a name that is another program's: it would be read back as theirs.
+    if rdpfile::foreign::kind(path).is_some() {
+        return Some(format!("That name is another program's kind of file: save as .{}", protocol.extension()));
+    }
     (!protocol.fits(path)).then(|| format!("A {} connection is saved as .{}, not .rdp", protocol.label(), protocol.extension()))
 }
 
@@ -670,6 +674,7 @@ mod tests {
         let other = RdpFile::parse_str(&format!("full address:s:{}://[fd00::5]:5901\n", Protocol::ALL[1].name()));
         assert_eq!(file_name(&other), "[fd00__5]_5901.rustytsc");
         assert!(save_refusal(&other, Path::new("/a/b.rustytsc")).is_none() && save_refusal(&other, Path::new("/a/b")).is_none());
+        assert!(save_refusal(&other, Path::new("/a/b.vnc")).unwrap().contains(".rustytsc") && save_refusal(&rdp, Path::new("/a/b.remmina")).unwrap().contains(".rdp"));
         let why = save_refusal(&other, Path::new("/a/b.RDP")).unwrap();
         assert!(why.contains(Protocol::ALL[1].label()) && why.contains(".rustytsc"), "{why}");
     }

@@ -1359,7 +1359,7 @@ impl Manager {
         });
     }
 
-    /// Import `.rdp` files (or a folder) into the selected group, asking first about what
+    /// Import connection files (or a folder) into the selected group, asking first about what
     /// each file rustytsc didn't save wants to reach here.
     /// Import files or a folder: at the top of the directory, or (`here`, from a group's
     /// right-click menu) into the selected group.
@@ -1382,7 +1382,7 @@ impl Manager {
         let me = self.me.clone();
         glib::spawn_future_local(async move {
             let Some(m) = me.upgrade() else { return };
-            let fd = gtk::FileDialog::builder().title(if folder { "Import a Folder of .rdp Files" } else { "Import .rdp or Exported Files" }).build();
+            let fd = gtk::FileDialog::builder().title(if folder { "Import a Folder of Connection Files" } else { "Import Connection Files or Exported Directories" }).build();
             let paths: Vec<std::path::PathBuf> = if folder {
                 match fd.select_folder_future(Some(&m.win)).await {
                     Ok(f) => f.path().into_iter().collect(),
@@ -1543,7 +1543,7 @@ impl Manager {
             let mut files = Vec::new();
             for p in &paths {
                 if p.is_dir() {
-                    collect_rdp(p, &mut files, 0);
+                    collect_files(p, &mut files, 0);
                 } else {
                     files.push(p.clone());
                 }
@@ -1556,7 +1556,9 @@ impl Manager {
                 // One read, opened without blocking and only of a regular file: these
                 // folders may be someone else's, and this is the main thread.
                 let Ok((bytes, trust)) = crate::store::read_trusted(f, crate::store::RDP_MAX) else { continue };
-                let Ok(file) = rdpfile::RdpFile::parse_bytes(&bytes) else { continue };
+                // (Another program's file as the connection it gives: what is asked about
+                // and what comes in are that.)
+                let Ok(file) = rdpfile::foreign::read(f, &bytes).map(|r| r.file) else { continue };
                 if trust.trusted() {
                     trusted.push((f.clone(), file.to_text(), trust));
                     continue;
@@ -1738,12 +1740,14 @@ fn is_rtd(p: &std::path::Path) -> bool {
     p.extension().is_some_and(|e| e.eq_ignore_ascii_case("rtd"))
 }
 
-/// The import dialog's filters: `.rdp` and exported `.rtd` files, or all.
+/// The import dialog's filters: connection files (ours and other programs') and
+/// exported `.rtd` directories, or all.
 fn import_filters() -> (gio::ListStore, gtk::FileFilter) {
     let f = gtk::FileFilter::new();
-    f.set_name(Some("Connections (*.rdp, *.rtd)"));
-    for p in ["*.rdp", "*.RDP", "*.rtd", "*.RTD"] {
-        f.add_pattern(p);
+    let extensions: Vec<&str> = rdpfile::foreign::EXTENSIONS.iter().copied().chain(["rtd"]).collect();
+    f.set_name(Some(&format!("Connections ({})", crate::window::patterns(&extensions).join(", "))));
+    for e in &extensions {
+        f.add_suffix(e);
     }
     f.add_mime_type("application/x-rdp");
     let all = gtk::FileFilter::new();
@@ -1764,8 +1768,9 @@ fn rtd_filters() -> (gio::ListStore, gtk::FileFilter) {
     (store, f)
 }
 
-/// `.rdp` files under `dir` (no links, at most 32 levels).
-fn collect_rdp(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>, depth: usize) {
+/// The connection files under `dir`, as an import of it takes them (no links, at most
+/// 32 levels).
+fn collect_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>, depth: usize) {
     if depth > 32 {
         return;
     }
@@ -1774,8 +1779,8 @@ fn collect_rdp(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>, depth: 
         let p = e.path();
         let Ok(meta) = std::fs::symlink_metadata(&p) else { continue };
         if meta.is_dir() {
-            collect_rdp(&p, out, depth + 1);
-        } else if meta.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("rdp")) {
+            collect_files(&p, out, depth + 1);
+        } else if meta.is_file() && rdpfile::foreign::named_as_connection(&p) {
             out.push(p);
         }
     }
