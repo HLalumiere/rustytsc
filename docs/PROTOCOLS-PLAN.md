@@ -368,7 +368,8 @@ merged 2026-12-22 as 1.0.6 (a patch: nothing changes for the user).
     its glue, outside the glue files (`app/rail.rs`, `app/icons.rs`). A glue file that
     names nothing fails it too, so the list stays current.
 - **Guesses, for V2 to check** (decided 2026-12-21, the user: V1 is finished before V2
-  begins, so the RFB crate checks these after the fact, not alongside):
+  begins, so the RFB crate checks these after the fact, not alongside; checked
+  2026-12-22 in V2's step 5, with the answers there):
   - `Stats`: whether RFB's counters fit the same lines (it has no round trip or
     bandwidth measurement of its own).
   - `FileCopy`, `AudioOutput` and `Frame`: only RDP uses them so far.
@@ -646,13 +647,82 @@ into main when V2 is complete, on the user's go, as V1 was):
     update; a size change in the middle of an update; screens reported, changed,
     refused with each status, changed by another client; the clipboard both ways,
     with what went out compared to the byte).
+- **Step 5 is built:** the connection on a thread of its own, behind `remote::Backend`
+  (`session.rs`, `transport.rs`), as the session controls RDP's.
+  - **One thread** reads and writes. It waits for the socket and for the other
+    threads' commands together (`poll` on the socket and on a wake-up pair; `libc` is
+    the crate's one new dependency) and reads an update a rectangle at a time
+    (`Connection::advance`), so input goes out between the rectangles of a long update.
+    Under the parser sits a read buffer of 64 KiB that counts what came in; what TLS
+    or AES-EAX has decrypted already is read before any wait. `disconnect` ends the
+    socket both ways, which ends a sign-in that waits and a read in the middle of a
+    rectangle alike.
+  - **What comes back** goes to a `Handler`, on that thread: the sign-in's questions,
+    the desktop's size and name, frames, the screens, the pointer, the clipboard, the
+    keyboard's lights, the bell, and the end with its reason.
+  - **Pacing:** a whole update's frame must be acknowledged (`ack_frame`) before the
+    next FramebufferUpdateRequest goes out, and none goes out while the picture isn't
+    shown (`show_output`). Every update, asked for or not, is followed by one request
+    (TigerVNC's unasked ones use up the request that was waiting).
+  - **Keys:** where the server confirmed QEMU's key event a key goes by its scancode,
+    with its keysym; elsewhere by its keysym; a key with neither is dropped. A release
+    names the key as its press did. Characters without a key (`Unicode`) go as keysyms:
+    Latin-1's own, 0x01000000 with the code point for the others, the halves of a
+    UTF-16 pair joined. Pause is XK_Pause, scancode 0xc6.
+  - **The mouse:** the three buttons, the wheel as a press and a release of buttons 4
+    to 7 for each whole step, "back" as the eighth button; "forward" has no bit in
+    RFB and is dropped. Relative moves are added to the last place.
+  - **Locks:** RFB can't set one. Where the server reports its lights, a lock that
+    differs from ours is pressed once; where it doesn't, nothing is known and nothing
+    done.
+  - **The clipboard** is in Windows' formats on the session's side, as RDP's is: text
+    as CF_UNICODETEXT, HTML and RTF by their registered names, the bitmap as CF_DIBV5.
+    Where the server takes "notify", ours is announced and each format it then wants
+    is asked of the session; where it doesn't, the text is given as it is copied (a
+    "provide" nobody asked for, up to the length the server says it takes; longer
+    text, or a server without the extension, gets ClientCutText in Latin-1). A plain
+    ServerCutText is "the clipboard holds text", kept for whoever asks.
+  - **The size:** `resize_desktop` is SetDesktopSize with one screen (the server's
+    first, by its number), `send_layout` our monitors as its screens; neither is sent
+    before the server has reported its screens, nor again once it said "prohibited".
+  - **Capabilities** begin at none and grow with what the server confirms: `resize`
+    and `monitors` (ExtendedDesktopSize seen, and not prohibited), `rich_clipboard`
+    (the Extended Clipboard with a format beyond text). `Handler::capabilities` says
+    when they change: with RDP they are known at the start, so V3's session must
+    redraw what hangs on them.
+  - **The counters:** bytes in, rectangles, the bytes of updates, the last encoding's
+    name, and "TCP", "TLS" or "RSA-AES". RFB measures no round trip and no bandwidth:
+    both stay 0.
+  - **The end:** ours is `Local`, as is a question the user gave up; the server
+    hanging up is `Server`, unexpected; anything else is the error's sentence.
+  - **V1's guesses, checked:**
+    - `Stats` fits as it is.
+    - `InputEvent::Key` needed the keysym, as guessed: it has one now (0 where it
+      isn't known). RDP ignores it, and the session sends 0 until V3 gives it the
+      layout's.
+    - `FileCopy`, `AudioOutput` and `Frame` have no use in RFB; they stay in `remote`
+      for SPICE to confirm or send back.
+    - The prompt's fifth kind: the crate asks through `Ask::credentials` whether a
+      name is wanted with the password; V3 makes that the prompt's kind.
+    - The capabilities' readers are V3's and V4's. Not guessed: that a module's
+      capabilities change while it runs (above).
+  - **Checked by:** 18 more tests, 109 in the crate (779 in all): the buffer and the
+    wait on their own; then whole sessions against the strict server with a handler
+    that records: requests counted against acknowledgements and while hidden, every
+    kind of input compared to the message the server read, the clipboard three ways
+    (text alone, the extension with and without "notify"), sizes asked, coalesced,
+    refused and dropped, pointer shapes made and freed, each way a session ends,
+    `disconnect` during a sign-in that waits and in the middle of a rectangle, and a
+    session inside TLS.
 - **Checked against real servers (2026-12-22):** `scripts/rfb-servers.sh` starts
   TigerVNC's Xvnc (1.13.1) on a display of its own, with a still screen (a plaid root, a
   window with text, a fractal of many colours), and x11vnc (0.9.16, libvncserver's
   encoders) serving that same display; both on this machine alone. It drives them with
   the crate's probe (`examples/probe.rs`: sign in, draw in memory, print the picture's
-  SHA-256, and what the extensions brought). 87 checks, all passing, and nothing in
-  the crate had to change for them:
+  SHA-256, and what the extensions brought), and since step 5 with a session through
+  the backend too (`examples/backend.rs`: frames acknowledged as they come, and a
+  list of things to do). 121 checks, all passing, and nothing in the crate had to
+  change for them:
   - **Encodings:** Raw, RRE, Hextile, ZRLE and Tight each give the same picture, from
     both servers; through JPEG the picture is near the exact one (a mean difference of
     0.1 of 255 from Xvnc, which sends the exact pixels after, and 1.6 from x11vnc).
@@ -677,6 +747,16 @@ into main when V2 is complete, on the user's go, as V1 was):
     read (Unicode, two lines); text we offer is asked for when an X client pastes,
     and arrives.
   - **LastRect:** every update Xvnc sends us now ends that way.
+  - **The session behind `remote::Backend` (step 5):** its picture is the
+    connection's, from both servers and inside TLS. Keys by scancode and keysym,
+    characters without a key ("é", "€"), a click and a step of the wheel arrive at an
+    X client (x11vnc: by keysym). Our Caps Lock is set on Xvnc and taken off again,
+    by its lights. With the screen changing twenty times a second no update comes
+    while the picture is hidden, and one at the most while a frame isn't acknowledged;
+    they come again after. Our size is taken, or prohibited, and then the capability
+    is gone. The clipboard goes both ways as Windows' text. The sign-in's question
+    reaches the handler; a certificate nobody accepts and a wrong password end the
+    session in words.
   - **Seen on the way:** TigerVNC as it comes (its own list of types, no certificate)
     gets VNC authentication inside VeNCrypt from us, not encrypted, where its own
     viewer takes TLSVnc: TLS with no certificate. The plan has the X509 types only;
@@ -687,13 +767,20 @@ into main when V2 is complete, on the user's go, as V1 was):
     Plain (it signs in to the machine's own accounts), TightPNG (QEMU, noVNC's
     servers), Tight's gradient filter (neither server sends it), a JPEG picture of
     grey alone; DesktopSize on its own (both servers have the extended one), more
-    than one screen, the clipboard's RTF, HTML and bitmap (TigerVNC has text alone;
-    x11vnc's clipboard takes no notice, so nothing can be offered to it), QEMU's own
-    server.
+    than one screen (and so `send_layout`), the clipboard's RTF, HTML and bitmap
+    (TigerVNC has text alone), QEMU's own server. x11vnc's clipboard: it has the
+    extension without "notify", but on this display it neither announced what an X
+    client copied nor set the selection from text it was given, and its own selection
+    debugging stayed silent; giving text without "notify" is checked against the
+    strict server alone.
 - **Decided on the way:**
   - The crate blocks on `Read` and gives events one at a time; its thread, and sending
-    from other threads, come with step 5 (the stream must then be split or cloned: a
-    TLS stream can't be read and written from two threads without a lock).
+    from other threads, came with step 5. One thread, not a reader and a writer: a TLS
+    stream can't be read and written from two threads without a lock, and a lock held
+    by a reader that waits would hold the input back. So the one thread waits for the
+    socket and the commands together, and reads in steps. A write still blocks it: a
+    server that stops reading while we send holds the session until `disconnect` ends
+    the socket.
   - A frame's id is our own count: RFB has none. Acknowledging it is what lets the next
     FramebufferUpdateRequest go out.
   - Zero padding, a true-colour format and each encoding once are our rules, stricter
@@ -709,6 +796,9 @@ into main when V2 is complete, on the user's go, as V1 was):
     sent with it; it answers SetDesktopSize with an update nobody asked for (reason
     "server" first, then ours); a pointer theme's turning "watch" is a new shape many
     times a second.
+  - **Seen while checking step 5:** TigerVNC takes nothing of the clipboard unasked
+    (its limit is 0 bytes) and x11vnc up to 1 MiB of text; an SDL window that had the
+    keyboard keeps it from the grave (the script hands it back before it types).
 
 ### V3. VNC sessions (weight 3)
 
