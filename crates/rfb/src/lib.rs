@@ -38,6 +38,8 @@ mod error;
 mod handshake;
 mod pixel;
 mod pseudo;
+#[cfg(any(test, feature = "testserver"))]
+pub mod replay;
 pub mod security;
 pub mod session;
 mod stream;

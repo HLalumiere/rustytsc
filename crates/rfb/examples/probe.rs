@@ -20,12 +20,16 @@
 //!                       extended one) with keysym K, after the first update
 //!   --offer TEXT        say our clipboard holds this text, and give it when asked
 //!   --fetch             ask for the server's clipboard whenever it says it holds something
+//!   --record FILE       keep what the server sends, for `tests/streams` (not inside TLS
+//!                       or RSA-AES: their keys are new each time); the line "stream:"
+//!                       at the end is the file's line in `tests/streams/streams.txt`
 //! ```
 //! It prints the handshake's outcome, each update's steps, what the extensions bring
 //! (the pointer's shape, the screens, the keyboard's lights, the clipboard), what the
 //! server confirmed, and the SHA-256 of the picture: one screen read through two
 //! encodings must give one hash.
 use remote::{Credentials, GfxOp};
+use rfb::replay::Tee;
 use rfb::testserver::Canvas;
 use rfb::clipboard::{Clip, Format, Formats};
 use rfb::{Ask, Certificate, Connection, Event, Options, Screen, ServerKey};
@@ -67,7 +71,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut opts = Options { host: address.rsplit_once(':').map_or(address.as_str(), |(host, _)| host).to_owned(), ..Options::default() };
     let (mut encodings, mut frames, mut ppm) = (None, usize::MAX, None);
     let (mut quiet, mut click, mut key) = (2000, None, None);
-    let (mut resize, mut scancode, mut offer, mut fetch) = (None, None, None, false);
+    let (mut resize, mut scancode, mut offer, mut fetch, mut record) = (None, None, None, false, None::<String>);
     let hex = |text: &str| u32::from_str_radix(text.trim_start_matches("0x"), 16);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -101,6 +105,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--offer" => offer = Some(value()?),
             "--fetch" => fetch = true,
+            "--record" => record = Some(value()?),
             other => return Err(format!("unknown option {other}").into()),
         }
     }
@@ -109,8 +114,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     stream.set_nodelay(true)?;
     // The sign-in may take a server its time (a failed one is delayed on purpose).
     stream.set_read_timeout(Some(Duration::from_secs(15)))?;
-    let mut c = Connection::open(stream, &opts, &mut answers)?;
-    c.stream().ok_or("no stream")?.set_read_timeout(Some(Duration::from_millis(quiet)))?;
+    let copy: Box<dyn std::io::Write> = match &record {
+        Some(path) => Box::new(std::fs::File::create(path)?),
+        None => Box::new(std::io::sink()),
+    };
+    let mut c = Connection::open(Tee::new(stream, copy), &opts, &mut answers)?;
+    c.stream().ok_or("no stream")?.get_ref().set_read_timeout(Some(Duration::from_millis(quiet)))?;
     let (width, height) = c.size();
     let subtype = c.security_subtype().map(|t| format!(", {}", rfb::security::vencrypt::name(t))).unwrap_or_default();
     println!("signed in: RFB {:?}, {}{subtype}, {}", c.version(), rfb::security::name(c.security()), if c.encrypted() { "encrypted" } else { "not encrypted" });
@@ -227,7 +236,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (width, height) = (canvas.width, canvas.height);
     println!("desktop at the end: {width}×{height}");
     let digest = openssl::sha::sha256(&canvas.bgra);
-    println!("picture: {whole} updates, SHA-256 {}", digest.iter().map(|b| format!("{b:02x}")).collect::<String>());
+    let digest = digest.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    println!("picture: {whole} updates, SHA-256 {digest}");
+    if let Some(path) = &record {
+        let name = std::path::Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path);
+        let mut options = Vec::new();
+        if opts.cursor {
+            options.push("cursor".to_owned());
+        }
+        options.extend(opts.jpeg.map(|q| format!("jpeg={q}")));
+        let options = if options.is_empty() { "-".to_owned() } else { options.join(",") };
+        if c.in_update() || c.encrypted() {
+            println!("not a stream to replay: it {}", if c.encrypted() { "is encrypted" } else { "ends inside an update" });
+        } else {
+            println!("stream: {name} {options} {width}x{height} {whole} {digest}");
+        }
+    }
     if let Some(path) = ppm {
         let mut out = format!("P6\n{width} {height}\n255\n").into_bytes();
         canvas.bgra.chunks_exact(4).for_each(|p| out.extend_from_slice(&[p[2], p[1], p[0]]));

@@ -11,7 +11,7 @@ use std::os::unix::net::UnixStream;
 const OPEN: Options = Options { shared: true, allow_none: true, host: String::new(), roots: Vec::new(), jpeg: None, cursor: true };
 
 /// A sign-in nobody should be asked about.
-struct Nobody;
+pub(crate) struct Nobody;
 
 impl Ask for Nobody {
     fn credentials(&mut self, security: u8, _name: bool) -> Option<Credentials> {
