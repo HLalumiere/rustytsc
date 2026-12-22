@@ -910,6 +910,34 @@ into main when V3 is complete, on the user's go, as V1 and V2 were):
   by hand until V5 puts Xvnc on CI's runner.
 - **Live cases** against servers that can't run here are V5's.
 
+**Progress** (2026-12-22, on the branch v3-vnc-sessions):
+
+- **Step 1 is built:** a connection names its protocol, and the session starts each
+  with its own module.
+  - **The name:** `rustytsc protocol:s:vnc` in the file, or an address that begins
+    with `vnc://` (in the file or after `/v:`). The key wins over the address; a file
+    with neither is RDP's, as every `.rdp` file is. A key that names a protocol this
+    rustytsc doesn't have is refused, so a file from a later rustytsc never connects
+    as RDP (`--check` says so too). The key has no catalog row yet: the dialog's
+    Protocol row is V4's.
+  - **The address** (`Protocol::target`): `host`, `host:port`, `[v6]:port`, port 5900
+    where none is given; `server port` replaces it, as for RDP. The number after the
+    colon is a port, as RFC 7869 says, not a display number as some viewers read it.
+    RFC 7869's user name, password and parameters aren't read: an address with them
+    is refused as unreadable, before any question (a password in a file's address
+    would be used without one). RDP's alternate address is RDP's alone.
+  - **The start, in two** (`session/src/module.rs`): `trait Module` is a connection
+    ready to start (its host and port, the layout it starts with, `start`). RDP's is
+    in `bridge.rs` with FreeRDP's settings, which moved there from `main.rs`; VNC's
+    is `vnc.rs`, which so far reads the address and says that VNC connections aren't
+    built yet. FreeRDP's library check, the drives of an untrusted file and RemoteApp
+    are asked of the module, so a VNC file with RDP's keys starts none of them.
+  - **Checked by:** 4 more tests, 787 in all: the key and the address in every
+    combination, each address that reads and each that doesn't, both written back as
+    read, what each module prepares from a file and `/v:`, and the interface test,
+    which now knows VNC's names too. By hand: `--check`, a foreign protocol, an
+    unreadable address, and a VNC start up to its refusal.
+
 ### V4. Connections: catalog, directory, app (weight 3)
 
 All of it as "One user interface for every protocol" says.

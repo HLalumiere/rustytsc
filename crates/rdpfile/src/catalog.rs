@@ -17,7 +17,7 @@
 use crate::trust::Redirection;
 use crate::ValueType::{self, Int, Str};
 
-/// A protocol rustytsc connects with: one for each module built in (RDP alone for now).
+/// A protocol rustytsc connects with: one for each module built in.
 ///
 /// The interface never asks which one a connection uses: it asks whether a setting
 /// applies ([`Setting::applies_to`]) and what the connection can do (its
@@ -27,16 +27,122 @@ use crate::ValueType::{self, Int, Str};
 pub enum Protocol {
     /// The Remote Desktop Protocol.
     Rdp,
+    /// RFB, the protocol of VNC.
+    Vnc,
 }
+
+/// The key that names a connection's protocol ([`Protocol::name`]). A file without it
+/// is RDP's, as every `.rdp` file is, unless its address begins with another protocol's
+/// name (`vnc://`).
+pub const PROTOCOL_KEY: &str = "rustytsc protocol";
 
 impl Protocol {
     /// Those built in.
-    pub const ALL: &'static [Protocol] = &[Protocol::Rdp];
+    pub const ALL: &'static [Protocol] = &[Protocol::Rdp, Protocol::Vnc];
 
-    /// The protocol of `f`'s connection. Every file is RDP's until another module brings
-    /// the key that names its own.
-    pub fn of_file(_f: &crate::RdpFile) -> Protocol {
-        Protocol::Rdp
+    /// Its name in a file (`rustytsc protocol:s:vnc`) and before `://` in an address.
+    pub fn name(self) -> &'static str {
+        match self {
+            Protocol::Rdp => "rdp",
+            Protocol::Vnc => "vnc",
+        }
+    }
+
+    /// Its name for people.
+    pub fn label(self) -> &'static str {
+        match self {
+            Protocol::Rdp => "RDP",
+            Protocol::Vnc => "VNC",
+        }
+    }
+
+    /// The protocol `name` is the name of, whatever its case.
+    pub fn from_name(name: &str) -> Option<Protocol> {
+        Self::ALL.iter().copied().find(|p| p.name().eq_ignore_ascii_case(name.trim()))
+    }
+
+    /// The port its servers listen on when none is given.
+    pub fn default_port(self) -> u16 {
+        match self {
+            Protocol::Rdp => crate::config::DEFAULT_PORT,
+            Protocol::Vnc => 5900,
+        }
+    }
+
+    /// The protocol `address` begins with (`vnc://host`), and the address after it.
+    /// RDP's addresses have none: mstsc's are a name and a port, and `rdp://` is
+    /// another thing altogether (a list of settings).
+    pub fn of_address(address: &str) -> (Option<Protocol>, &str) {
+        let address = address.trim();
+        for p in Self::ALL.iter().copied().filter(|p| *p != Protocol::Rdp) {
+            let n = p.name().len();
+            if address.len() >= n + 3 && address.is_char_boundary(n) && address[..n].eq_ignore_ascii_case(p.name()) && address[n..].starts_with("://") {
+                return (Some(p), &address[n + 3..]);
+            }
+        }
+        (None, address)
+    }
+
+    /// The protocol of `f`'s connection: what its [`PROTOCOL_KEY`] names, else what its
+    /// address begins with, else RDP. A key that names none of ours is RDP here too, for
+    /// showing the file; nothing connects with one ([`Protocol::unknown`]).
+    pub fn of_file(f: &crate::RdpFile) -> Protocol {
+        f.get_str(PROTOCOL_KEY)
+            .filter(|n| !n.trim().is_empty())
+            .map(|n| Self::from_name(n).unwrap_or(Protocol::Rdp))
+            .or_else(|| Self::of_address(f.get_str("full address").unwrap_or_default()).0)
+            .unwrap_or(Protocol::Rdp)
+    }
+
+    /// The name in `f`'s [`PROTOCOL_KEY`] when it is none of ours (a file from a
+    /// rustytsc with more protocols): such a file must not connect as RDP.
+    pub fn unknown(f: &crate::RdpFile) -> Option<&str> {
+        f.get_str(PROTOCOL_KEY).map(str::trim).filter(|n| !n.is_empty() && Self::from_name(n).is_none())
+    }
+
+    /// Where `f` connects with this protocol; `None` when it names no computer, or
+    /// names one in a way that can't be read.
+    ///
+    /// VNC's address is RFC 7869's without its user name and parameters, which aren't
+    /// read: `host`, `host:port` or `[v6]:port`, with or without `vnc://` before it. The
+    /// number after the colon is a port, not a display number as some viewers take it.
+    /// `server port` replaces it, as for RDP.
+    pub fn target(self, f: &crate::RdpFile) -> Option<crate::Address> {
+        match self {
+            // An address that begins with another protocol's name isn't RDP's.
+            Protocol::Rdp => {
+                let used = f.get_str("alternate full address").filter(|a| !a.is_empty()).or_else(|| f.get_str("full address"));
+                f.config().target.filter(|_| Self::of_address(used.unwrap_or_default()).0.is_none())
+            }
+            _ => {
+                let (named, rest) = Self::of_address(f.get_str("full address")?);
+                if named.is_some_and(|p| p != self) {
+                    return None;
+                }
+                let rest = rest.strip_suffix('/').unwrap_or(rest);
+                if rest.contains(['/', '?', '#', '@']) || rest.chars().any(char::is_whitespace) {
+                    return None;
+                }
+                let a = crate::Address::parse(rest, self.default_port()).filter(|a| !a.host.is_empty())?;
+                match f.get_int("server port") {
+                    Some(p) => Some(crate::Address { port: u16::try_from(p).ok().filter(|p| *p != 0)?, ..a }),
+                    None => Some(a),
+                }
+            }
+        }
+    }
+
+    /// `address` as this protocol's files and the dialog write it: RDP's as mstsc does,
+    /// another's with its name before it, the port left out when it is the usual one.
+    pub fn address(self, address: &crate::Address) -> String {
+        if self == Protocol::Rdp {
+            return address.to_string();
+        }
+        let host = if address.host.contains(':') { format!("[{}]", address.host) } else { address.host.clone() };
+        match address.port == self.default_port() {
+            true => format!("{}://{host}", self.name()),
+            false => format!("{}://{host}:{}", self.name(), address.port),
+        }
     }
 }
 
@@ -577,6 +683,85 @@ mod tests {
         assert!(!Setting { protocols: &[], ..*find("full address").unwrap() }.applies_to(rdp));
     }
 
+    #[test]
+    fn a_file_names_its_protocol() {
+        let of = |text: &str| Protocol::of_file(&RdpFile::parse_str(text));
+        assert_eq!(of(""), Protocol::Rdp);
+        assert_eq!(of("full address:s:host:5901\n"), Protocol::Rdp);
+        assert_eq!(of("rustytsc protocol:s:vnc\nfull address:s:host\n"), Protocol::Vnc);
+        assert_eq!(of("rustytsc protocol:s: VNC \n"), Protocol::Vnc);
+        assert_eq!(of("full address:s:vnc://host\n"), Protocol::Vnc);
+        assert_eq!(of("full address:s:VNC://host\n"), Protocol::Vnc);
+        // The key wins over the address; an empty one says nothing.
+        assert_eq!(of("rustytsc protocol:s:rdp\nfull address:s:vnc://host\n"), Protocol::Rdp);
+        assert_eq!(of("rustytsc protocol:s:\nfull address:s:vnc://host\n"), Protocol::Vnc);
+        // RDP's alternate address names no protocol.
+        assert_eq!(of("full address:s:host\nalternate full address:s:vnc://other\n"), Protocol::Rdp);
+        // A protocol we don't have: shown as RDP's, and said so that nothing connects.
+        let f = RdpFile::parse_str("rustytsc protocol:s:spice\nfull address:s:host\n");
+        assert_eq!((Protocol::of_file(&f), Protocol::unknown(&f)), (Protocol::Rdp, Some("spice")));
+        assert_eq!(Protocol::unknown(&RdpFile::parse_str("rustytsc protocol:s:Vnc\n")), None);
+        assert_eq!(Protocol::unknown(&RdpFile::parse_str("full address:s:host\n")), None);
+        for p in Protocol::ALL {
+            assert_eq!(Protocol::from_name(p.name()), Some(*p));
+            assert_eq!(Protocol::from_name(p.label()), Some(*p), "the label is the name in capitals");
+            assert_eq!(p.name(), p.name().to_ascii_lowercase());
+        }
+        assert_eq!(Protocol::of_address("vnc://h"), (Some(Protocol::Vnc), "h"));
+        assert_eq!(Protocol::of_address(" vnc://"), (Some(Protocol::Vnc), ""));
+        assert_eq!(Protocol::of_address("rdp://h"), (None, "rdp://h"));
+        assert_eq!(Protocol::of_address("vnc:h"), (None, "vnc:h"));
+        assert_eq!(Protocol::of_address("vn\u{e9}://h"), (None, "vn\u{e9}://h"));
+        assert_eq!(Protocol::of_address("\u{e9}\u{e9}://h").0, None);
+    }
+
+    #[test]
+    fn each_protocol_reads_its_address() {
+        let a = |host: &str, port| Some(crate::Address { host: host.into(), port });
+        let vnc = |text: &str| Protocol::Vnc.target(&RdpFile::parse_str(text));
+        assert_eq!(vnc("full address:s:vnc://host\n"), a("host", 5900));
+        assert_eq!(vnc("full address:s:vnc://host:5901\n"), a("host", 5901));
+        assert_eq!(vnc("full address:s:vnc://host:5901/\n"), a("host", 5901));
+        assert_eq!(vnc("full address:s:vnc://host:1\n"), a("host", 1), "a port, not a display number");
+        assert_eq!(vnc("full address:s:vnc://[fe80::1]:5902\n"), a("fe80::1", 5902));
+        assert_eq!(vnc("full address:s:vnc://[fe80::1]\n"), a("fe80::1", 5900));
+        // With the key, the address needs no name before it.
+        assert_eq!(vnc("rustytsc protocol:s:vnc\nfull address:s:host:5903\n"), a("host", 5903));
+        assert_eq!(vnc("full address:s:host\n"), a("host", 5900));
+        // `server port` replaces the address's, as for RDP; one that is no port leaves nothing.
+        assert_eq!(vnc("full address:s:vnc://host:5901\nserver port:i:5999\n"), a("host", 5999));
+        assert_eq!(vnc("full address:s:vnc://host\nserver port:i:0\n"), None);
+        assert_eq!(vnc("full address:s:vnc://host\nserver port:i:70000\n"), None);
+        // What can't be read: no computer, a port that isn't one, RFC 7869's user name
+        // and parameters, a path.
+        for bad in ["", "vnc://", "vnc://:5900", "vnc://host:", "vnc://host:0", "vnc://host:x", "vnc://host:70000", "vnc://me@host", "vnc://me:secret@host", "vnc://host?VncPassword=x", "vnc://host/1", "vnc://host name", "vnc://[fe80::1]x"] {
+            assert_eq!(vnc(&format!("full address:s:{bad}\n")), None, "{bad}");
+        }
+        assert_eq!(vnc(""), None);
+        // RDP's alternate address isn't VNC's.
+        assert_eq!(vnc("full address:s:vnc://host\nalternate full address:s:other\n"), a("host", 5900));
+        // RDP's is rdpfile's own reading, but for an address that is another protocol's.
+        let rdp = |text: &str| Protocol::Rdp.target(&RdpFile::parse_str(text));
+        assert_eq!(rdp("full address:s:host\n"), a("host", 3389));
+        assert_eq!(rdp("full address:s:host:3390\nalternate full address:s:other\n"), a("other", 3389));
+        assert_eq!(rdp("rustytsc protocol:s:rdp\nfull address:s:vnc://host\n"), None);
+        assert_eq!(rdp("full address:s:host\nalternate full address:s:vnc://other\n"), None);
+        assert_eq!(rdp("full address:s:vnc://host\nalternate full address:s:other\n"), a("other", 3389));
+        // And written back as each reads it.
+        let shown = |p: Protocol, host: &str, port| p.address(&crate::Address { host: host.into(), port });
+        assert_eq!(shown(Protocol::Vnc, "host", 5900), "vnc://host");
+        assert_eq!(shown(Protocol::Vnc, "host", 5901), "vnc://host:5901");
+        assert_eq!(shown(Protocol::Vnc, "fe80::1", 5900), "vnc://[fe80::1]");
+        assert_eq!(shown(Protocol::Vnc, "fe80::1", 5901), "vnc://[fe80::1]:5901");
+        assert_eq!(shown(Protocol::Vnc, "host", 3389), "vnc://host:3389");
+        assert_eq!(shown(Protocol::Rdp, "host", 3389), "host");
+        assert_eq!(shown(Protocol::Rdp, "host", 3390), "host:3390");
+        for (p, text) in [(Protocol::Vnc, "vnc://host:5901"), (Protocol::Vnc, "vnc://[fe80::1]"), (Protocol::Rdp, "host:3390")] {
+            let t = p.target(&RdpFile::parse_str(&format!("full address:s:{text}\n"))).unwrap();
+            assert_eq!(p.address(&t), text);
+        }
+    }
+
     /// The interface never asks which protocol a connection uses
     /// (docs/PROTOCOLS-PLAN.md, "One user interface for every protocol"): it asks the
     /// catalog whether a setting applies and the connection's capabilities whether it
@@ -590,6 +775,7 @@ mod tests {
         fn names(p: Protocol) -> &'static [&'static str] {
             match p {
                 Protocol::Rdp => &["Protocol::Rdp", "freerdp", "RdpEvent", "RdpCommand", "Event::Rdp", "crate::bridge", "crate::gateway"],
+                Protocol::Vnc => &["Protocol::Vnc", "rfb::", "crate::vnc"],
             }
         }
         /// The interface's code, from `crates`.
@@ -619,6 +805,7 @@ mod tests {
         }
         // The check finds what it looks for, and leaves comments alone.
         assert_eq!(named("let x = 1; // freerdp's\nuse freerdp::Settings;\nmatch p { Protocol::Rdp => 1 }\n"), [(2, "freerdp"), (3, "Protocol::Rdp")]);
+        assert_eq!(named("use rfb::Session; // rfb::Handler\nlet p = Protocol::Vnc;\ncrate::vnc::start();\n"), [(1, "rfb::"), (2, "Protocol::Vnc"), (3, "crate::vnc")]);
         let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let mut files = Vec::new();
         for dir in INTERFACE {

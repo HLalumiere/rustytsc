@@ -1,16 +1,22 @@
-//! RDP's glue: the FreeRDP [`Handler`]. It runs on FreeRDP's threads, answers prompts on
-//! the terminal, copies paints into the shared [`Desktop`](crate::desktop::Desktop) and
-//! tells the Wayland thread what happened in the session's own terms
-//! ([`crate::events`]).
+//! RDP's glue: its start ([`prepare`], FreeRDP's settings from the file and the
+//! switches) and the FreeRDP [`Handler`]. The handler runs on FreeRDP's threads, answers
+//! prompts on the terminal, copies paints into the shared
+//! [`Desktop`](crate::desktop::Desktop) and tells the Wayland thread what happened in the
+//! session's own terms ([`crate::events`]).
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
 
-use freerdp::{AuthReason, AuthRequest, DisconnectReason, Frame, GatewayMessage, Handler, LogonError};
+use freerdp::sys::{
+    FreeRDP_Settings_Keys_Bool as B, FreeRDP_Settings_Keys_String as S, FreeRDP_Settings_Keys_UInt32 as U,
+};
+use freerdp::{AuthReason, AuthRequest, DisconnectReason, FileTrust, Frame, GatewayMessage, Handler, LogonError, Settings};
+use rdpfile::{RdpConfig, RdpFile};
 use remote::{CertificateDecision, CertificateInfo, ClipboardEvent, Credentials, EndReason, PointerUpdate};
 use smithay_client_toolkit::reexports::calloop::channel::Sender;
 
+use crate::cli;
 use crate::clipformat::MAX_DATA;
 use crate::cursor::{CursorImage, CursorShape};
 use crate::events::{ClipEvent, Event, Shared, MAX_QUEUED_BYTES, MAX_QUEUED_FRAMES};
@@ -42,6 +48,133 @@ pub fn command(session: &dyn remote::Backend, c: RdpCommand) -> bool {
     match c {
         RdpCommand::Rail(c) => s.rail(c),
     }
+}
+
+/// An RDP connection ready to start ([`crate::module::Module`]): FreeRDP's settings, and
+/// what the handler takes from the switches.
+pub struct Start {
+    settings: Settings,
+    /// Nothing is kept on this machine (`/public`): no certificate stored, no keyring.
+    public: bool,
+    pinned: bool,
+    always_prompt: bool,
+    /// Our own player's jitter buffer target, in ms; `None`: FreeRDP's PulseAudio
+    /// backend (`--audio-backend=freerdp`, to compare).
+    native_audio: Option<u32>,
+    audio_quality: u16,
+    location: Option<freerdp::Position>,
+}
+
+/// RDP's connection from `file` (as applied) and the switches, with a desktop of
+/// `width`×`height`.
+pub fn prepare(opts: &cli::Options, file: Option<&RdpFile>, cfg: &RdpConfig, width: u32, height: u32) -> Result<Start, String> {
+    Ok(Start {
+        settings: build_settings(opts, file, cfg, width, height).map_err(|e| format!("settings: {e}"))?,
+        public: opts.public,
+        pinned: !opts.cert_fingerprints.is_empty(),
+        always_prompt: opts.prompt || cfg.security.prompt_for_credentials,
+        native_audio: (opts.audio_backend == cli::AudioBackend::Native).then(|| opts.audio_latency.unwrap_or(audio::DEFAULT_TARGET_MS)),
+        // mstsc's default is to let the server adjust to the connection.
+        audio_quality: file.and_then(|f| f.get_int("audioqualitymode")).filter(|q| (0..=2).contains(q)).unwrap_or(0) as u16,
+        location: opts.location.map(|(latitude, longitude, altitude)| freerdp::Position { latitude, longitude, altitude }),
+    })
+}
+
+impl crate::module::Module for Start {
+    fn host(&self) -> String {
+        self.settings.server_hostname().unwrap_or_default()
+    }
+
+    fn port(&self) -> u16 {
+        u16::try_from(self.settings.get_u32(U::FreeRDP_ServerPort)).unwrap_or(rdpfile::DEFAULT_PORT)
+    }
+
+    fn set_layout(&mut self, layout: &layout::Layout) -> Result<(), String> {
+        self.settings.set_layout(layout).map_err(|e| format!("monitor layout: {e}"))
+    }
+
+    fn start(self: Box<Self>, shared: Arc<Shared>, tx: Sender<Event>) -> Result<Box<dyn remote::Backend>, String> {
+        let bridge = Bridge {
+            audio: self.native_audio.map(|ms| (ms, shared.audio.clone())),
+            shared,
+            tx,
+            allow_store: !self.public,
+            pinned: self.pinned,
+            authentication_level: self.settings.get_u32(U::FreeRDP_AuthenticationLevel),
+            attempts: Default::default(),
+            keyring: KeyringState { allowed: !self.public, always_prompt: self.always_prompt, ..Default::default() },
+            cursors: Default::default(),
+            audio_quality: self.audio_quality,
+            location: self.location,
+            gateway: Default::default(),
+        };
+        let session = freerdp::Session::start(self.settings, bridge).map_err(|e| format!("session: {e}"))?;
+        Ok(Box::new(session))
+    }
+}
+
+/// FreeRDP settings from the file (see `applied_file` in main.rs) and the switches, which win over
+/// the file. One window for now: multi-monitor settings are turned off.
+pub(crate) fn build_settings(opts: &cli::Options, file: Option<&RdpFile>, cfg: &RdpConfig, width: u32, height: u32) -> Result<Settings, freerdp::Error> {
+    let mut s = Settings::new()?;
+    s.apply_client_defaults()?;
+    if let Some(f) = file {
+        s.apply_rdp_file(f, FileTrust::Trusted)?;
+    }
+    if let Some(v) = &opts.server {
+        let a = rdpfile::Address::parse(v, 3389).ok_or(freerdp::Error::Setting("/v: address"))?;
+        s.set_server(&a.host, a.port)?;
+    }
+    if let Some(g) = &opts.gateway {
+        s.set_string(S::FreeRDP_GatewayHostname, Some(g))?;
+        s.set_bool(B::FreeRDP_GatewayEnabled, true)?;
+    }
+    if opts.admin {
+        s.set_bool(B::FreeRDP_ConsoleSession, true)?;
+    }
+    if opts.restricted_admin {
+        s.set_bool(B::FreeRDP_RestrictedAdminModeRequired, true)?;
+    }
+    if opts.remote_guard {
+        s.set_bool(B::FreeRDP_RemoteCredentialGuard, true)?;
+    }
+    if opts.prompt {
+        s.set_string(S::FreeRDP_Password, None)?;
+    }
+    if let Some(u) = &opts.user {
+        // DOMAIN\user and user@domain as mstsc takes them, unless --domain says otherwise.
+        let (domain, user) = match u.split_once('\\') {
+            Some((d, u)) => (Some(d), u),
+            None => (None, u.as_str()),
+        };
+        s.set_string(S::FreeRDP_Username, Some(user))?;
+        if let Some(d) = domain.filter(|_| opts.domain.is_none()) {
+            s.set_string(S::FreeRDP_Domain, Some(d))?;
+        }
+    }
+    if let Some(d) = &opts.domain {
+        s.set_string(S::FreeRDP_Domain, Some(d))?;
+    }
+    if !opts.cert_fingerprints.is_empty() {
+        s.set_string(S::FreeRDP_CertificateAcceptedFingerprints, Some(&opts.cert_fingerprints.join(",")))?;
+    }
+    if opts.tcp_only {
+        s.decline_udp()?;
+        eprintln!("transport: TCP only (--tcp-only), a UDP tunnel will be declined");
+    }
+    // Auto-reconnect is on unless the file turns it off, as in mstsc (FreeRDP's default
+    // is off, and its file parser only sets it when the key is there).
+    s.set_bool(B::FreeRDP_AutoReconnectionEnabled, cfg.auto_reconnect)?;
+    s.set_u32(U::FreeRDP_AutoReconnectMaxRetries, cfg.auto_reconnect_max_retries.clamp(1, 1000))?;
+    for k in [B::FreeRDP_UseMultimon, B::FreeRDP_ForceMultimon, B::FreeRDP_SpanMonitors, B::FreeRDP_SmartSizing] {
+        s.set_bool(k, false)?;
+    }
+    s.set_u32(U::FreeRDP_DesktopWidth, width)?;
+    s.set_u32(U::FreeRDP_DesktopHeight, height)?;
+    if s.classic_on_lan()? {
+        eprintln!("connection speed: LAN, since auto-detect makes the server send few updates without the graphics pipeline");
+    }
+    Ok(s)
 }
 
 /// The handler behind the session: state for prompts, cursors and the shared desktop.
@@ -555,5 +688,30 @@ mod tests {
         // A warning, or the session going on (its data is the session id), is no failure.
         assert!(!logon_failed(&err(0xFFFF_FFFF, 3)));
         assert!(!logon_failed(&err(0xFFFF_FFFE, 0)));
+    }
+
+    // Live case A6's switch half (its server half is scripts/rt-server-smoke.sh): /admin
+    // and the file's "administrative session" reach FreeRDP's ConsoleSession, and A7/A8's
+    // switches theirs; none is on by default.
+    #[test]
+    fn sign_in_switches_reach_freerdp() {
+        let cfg = RdpConfig::default();
+        let built = |args: &[&str], file: Option<&RdpFile>| {
+            build_settings(&cli::parse(args.iter().map(|a| a.to_string())).unwrap(), file, &cfg, 1600, 900).unwrap()
+        };
+        let s = built(&["/v:h"], None);
+        assert!(!s.get_bool(B::FreeRDP_ConsoleSession));
+        assert!(!s.get_bool(B::FreeRDP_RestrictedAdminModeRequired));
+        assert!(!s.get_bool(B::FreeRDP_RemoteCredentialGuard));
+        let s = built(&["/v:h", "/admin"], None);
+        assert!(s.get_bool(B::FreeRDP_ConsoleSession));
+        assert!(!s.get_bool(B::FreeRDP_RestrictedAdminModeRequired) && !s.get_bool(B::FreeRDP_RemoteCredentialGuard));
+        let s = built(&["/v:h", "/restrictedAdmin", "/remoteGuard"], None);
+        assert!(s.get_bool(B::FreeRDP_RestrictedAdminModeRequired) && s.get_bool(B::FreeRDP_RemoteCredentialGuard));
+        assert!(!s.get_bool(B::FreeRDP_ConsoleSession));
+        let f = RdpFile::parse_str("full address:s:h\nadministrative session:i:1\n");
+        assert!(built(&["/v:h"], Some(&f)).get_bool(B::FreeRDP_ConsoleSession));
+        let f = RdpFile::parse_str("full address:s:h\nadministrative session:i:0\n");
+        assert!(!built(&["/v:h"], Some(&f)).get_bool(B::FreeRDP_ConsoleSession));
     }
 }

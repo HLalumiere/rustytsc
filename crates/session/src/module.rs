@@ -1,0 +1,107 @@
+//! A protocol module's part of a session's start.
+//!
+//! The shared start (`run` in main.rs) reads the file, asks what must be asked, opens
+//! the windows and runs the loop, the same for every protocol. What is one protocol's
+//! own (its library, its settings, its connection) is behind [`Module`], made by that
+//! protocol's glue: RDP's is [`crate::bridge`], VNC's [`crate::vnc`]. Those two files,
+//! this one and main.rs are where the session names a protocol.
+
+use std::sync::Arc;
+
+use rdpfile::catalog::Protocol;
+use rdpfile::{RdpConfig, RdpFile};
+use smithay_client_toolkit::reexports::calloop::channel::Sender;
+
+use crate::cli;
+use crate::events::{Event, Shared};
+
+/// A connection ready to start: where it goes and how, read from the file and the
+/// switches and checked, with nothing sent yet.
+pub trait Module {
+    /// The remote computer as the connection names it. Text from a file: untrusted
+    /// until cleaned. Empty when none was given.
+    fn host(&self) -> String;
+    /// The port it connects to.
+    fn port(&self) -> u16;
+    /// Start with this monitor layout as the remote desktop's, where the protocol
+    /// gives one at the start; another module takes it once it runs
+    /// ([`remote::Backend::send_layout`]).
+    fn set_layout(&mut self, layout: &layout::Layout) -> Result<(), String>;
+    /// Start the connection, on the module's own threads. What happens in it comes as
+    /// [`Event`]s on `tx`, its failures among them: an error here is one of setup.
+    fn start(self: Box<Self>, shared: Arc<Shared>, tx: Sender<Event>) -> Result<Box<dyn remote::Backend>, String>;
+}
+
+/// What must hold before anything else is done with `protocol`: RDP's library is the
+/// one this binary was built for.
+pub fn check(protocol: Protocol) -> Result<(), String> {
+    match protocol {
+        Protocol::Rdp => freerdp::check_library(),
+        Protocol::Vnc => Ok(()),
+    }
+}
+
+/// The drives an untrusted `file` would share here, for the consent question: RDP's
+/// alone shares any.
+pub fn drives(protocol: Protocol, file: &RdpFile) -> Option<freerdp::Drives> {
+    match protocol {
+        Protocol::Rdp => freerdp::drives_for_untrusted(file),
+        Protocol::Vnc => None,
+    }
+}
+
+/// `cfg` without what `protocol` hasn't: a file may carry any key, and the shared start
+/// acts on what it reads here.
+pub fn config(protocol: Protocol, cfg: RdpConfig) -> RdpConfig {
+    match protocol {
+        Protocol::Rdp => cfg,
+        // No single programs in windows of their own.
+        Protocol::Vnc => RdpConfig { remote_app: None, ..cfg },
+    }
+}
+
+/// `protocol`'s connection from `file` (as it is applied: restricted if it isn't
+/// trusted, with `--set` on top) and the switches, which win. `width`×`height` is the
+/// desktop size the windows will start with.
+pub fn prepare(protocol: Protocol, opts: &cli::Options, file: Option<&RdpFile>, cfg: &RdpConfig, width: u32, height: u32) -> Result<Box<dyn Module>, String> {
+    Ok(match protocol {
+        Protocol::Rdp => Box::new(crate::bridge::prepare(opts, file, cfg, width, height)?),
+        Protocol::Vnc => Box::new(crate::vnc::prepare(opts, file)?),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_protocol_prepares_its_own_connection() {
+        let cfg = RdpConfig::default();
+        let prepared = |args: &[&str], text: &str| {
+            let o = cli::parse(args.iter().map(|a| a.to_string())).unwrap();
+            let f = RdpFile::parse_str(text);
+            let p = Protocol::of_file(&crate::with_switches(&o, &f));
+            prepare(p, &o, Some(&f), &cfg, 1024, 768).map(|m| (p, m.host(), m.port()))
+        };
+        assert_eq!(prepared(&["f.rdp"], "full address:s:a.example\n").unwrap(), (Protocol::Rdp, "a.example".into(), 3389));
+        assert_eq!(prepared(&["f.rdp", "/v:b.example:3390"], "full address:s:a.example\n").unwrap(), (Protocol::Rdp, "b.example".into(), 3390));
+        assert_eq!(prepared(&["f.rdp"], "full address:s:vnc://a.example\n").unwrap(), (Protocol::Vnc, "a.example".into(), 5900));
+        assert_eq!(prepared(&["f.rdp"], "rustytsc protocol:s:vnc\nfull address:s:a.example:5901\n").unwrap(), (Protocol::Vnc, "a.example".into(), 5901));
+        // The switch replaces the file's address, and names the protocol where the file doesn't.
+        assert_eq!(prepared(&["f.rdp", "/v:vnc://b.example:5902"], "full address:s:a.example\n").unwrap(), (Protocol::Vnc, "b.example".into(), 5902));
+        assert_eq!(prepared(&["f.rdp", "/v:b.example"], "rustytsc protocol:s:vnc\nfull address:s:a.example:5901\n").unwrap(), (Protocol::Vnc, "b.example".into(), 5900));
+        assert_eq!(prepared(&["f.rdp", "/v:b.example"], "full address:s:vnc://a.example:5901\n").unwrap(), (Protocol::Rdp, "b.example".into(), 3389));
+        // No computer: an empty name, for the shared start to report.
+        assert_eq!(prepared(&["f.rdp"], "rustytsc protocol:s:vnc\n").unwrap().1, "");
+    }
+
+    #[test]
+    fn a_protocol_has_only_its_own_of_the_file() {
+        let cfg = RdpFile::parse_str("full address:s:h\nremoteapplicationmode:i:1\nremoteapplicationprogram:s:||calc\n").config();
+        assert!(cfg.remote_app.is_some());
+        assert!(config(Protocol::Rdp, cfg.clone()).remote_app.is_some());
+        assert!(config(Protocol::Vnc, cfg).remote_app.is_none());
+        let shares = RdpFile::parse_str("full address:s:h\ndrivestoredirect:s:*\n");
+        assert!(drives(Protocol::Vnc, &shares).is_none());
+    }
+}
