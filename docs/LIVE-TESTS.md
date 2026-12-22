@@ -60,7 +60,7 @@ Cases marked `test_server = true` (a session's setup, or a lone case) connect to
 | `scripts/input-smoke.sh` | E1, E2, E3, E6, G6 (in part), B5, R5 |
 | `scripts/outputs-smoke.sh` | B9, C2, C3, C4, C5, U16, R6 |
 | `scripts/rt-server-smoke.sh` | A2, A6, A7, A8, A14 |
-| `scripts/clip-smoke.sh` | F1, F2, F3, F4, F5, F6, A11, U17 (in part); review findings 32 (R3) and 5, 8 (R4) |
+| `scripts/clip-smoke.sh` | F1, F2, F3, F4, F5, F6, A11, U17 (in part); review findings 32 (R3) and 5, 8 (R4); with `CLIP_FLATPAK=1`, F6 and R4 on the installed Flatpak |
 | `scripts/sound-smoke.sh` | G1, G3, G5, G4 (CI), R9 (CI: review findings 12 and 30) |
 | `scripts/display-smoke.sh` | B2, C6, D7, E7, U14 and U15 (resize and pointer) |
 | `scripts/gfx-smoke.sh` | A1, D1, D3, D6 and H4 (the graphics pipeline on our own test server: EGL, drawing compared with the server's picture, software H.264, frame pacing, the system build) |

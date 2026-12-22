@@ -59,6 +59,10 @@
 #   FUSE mount works), SMOKE_REQUIRE_NOFUSE=1 (a session with no new privileges can't
 #   mount, so the copy without FUSE runs), SMOKE_REQUIRE_GI=1 (python3-gi, for the
 #   notification daemon), SMOKE_REQUIRE_APP=1 (rustytsc is built, for U17).
+#   CLIP_FLATPAK=1 runs the session of the installed Flatpak instead of the build (F6 and
+#   R4, with no FUSE: its sandbox has no fusermount3), as `flatpak run` starts it, with a
+#   throwaway home: the pasted copies must read from outside the sandbox, at the path the
+#   paste names. It is taken as installed: 0.86.3, from before the copy, fails F6.
 #   The controls: CLIP_BREAK=corrupt runs it with the server changing a byte of all it
 #   sends and gets ("clip corrupt on"): the content checks must fail. CLIP_BREAK=r4 makes
 #   R4's large files 20 MB (declared, or given when asked), which fit: the client copies
@@ -68,6 +72,8 @@
 #   what FUSE mounts a session killed outright leaves in its folder.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+# The user's Flatpaks, from before headless-env's throwaway XDG_DATA_HOME.
+[ -n "${CLIP_FLATPAK:-}" ] && export FLATPAK_USER_DIR=${FLATPAK_USER_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/flatpak}
 if [ -z "${RT_HEADLESS_DIR:-}" ]; then
     [ "${1:-}" = --keep ] && exec bash "$ROOT/tests/smoke/headless-env.sh" --keep bash "$0" "$@"
     exec bash "$ROOT/tests/smoke/headless-env.sh" bash "$0" "$@"
@@ -100,7 +106,14 @@ expect() {
 }
 not() { ! "$@"; }
 
-[ -x "$BIN/rustytsc-session" ] || { echo "$BIN/rustytsc-session is missing: scripts/cargo.sh build -p rustytsc-session"; exit 2; }
+if [ -n "${CLIP_FLATPAK:-}" ]; then
+    [ -n "${CASES:-}" ] || CASES="F6 R4"
+    for c in $CASES; do [[ " F6 R4 " == *" $c "* ]] || { echo "CLIP_FLATPAK runs F6 and R4 only, not $c"; exit 2; }; done
+    flatpak info "$APP_ID" > /dev/null 2>&1 || { echo "the Flatpak $APP_ID isn't installed"; exit 2; }
+    echo "the session of the Flatpak: $(flatpak info "$APP_ID" | grep -E "^ *(Version|Subject):" | sed 's/^ *//' | tr '\n' ' ')"
+elif [ ! -x "$BIN/rustytsc-session" ]; then
+    echo "$BIN/rustytsc-session is missing: scripts/cargo.sh build -p rustytsc-session"; exit 2
+fi
 for tool in swaymsg python3 openssl gcc stdbuf wl-copy wl-paste setpriv; do
     command -v "$tool" > /dev/null || { echo "$tool is missing"; exit 2; }
 done
@@ -121,6 +134,7 @@ stop() {
     smoke_kill TERM "^$BIN/rustytsc-session " && sleep 1
     smoke_kill KILL "^$BIN/rustytsc-session "
     smoke_kill TERM "^$BIN/rustytsc "
+    [ -n "${CLIP_FLATPAK:-}" ] && smoke_kill TERM "^(bwrap |xdg-dbus-proxy|flatpak run |rustytsc-session )"
     smoke_kill TERM "^wl-(copy|paste)( |$)"
     smoke_kill TERM "tests/smoke/(fake-notifications|clipdata)\.py"
     kb_stop; drop_pointer
@@ -138,7 +152,10 @@ rm -rf "$W"
 # Made afresh and ours alone: a folder of that name that someone else made first
 # (rm can't remove it from /tmp) stops the run instead of being used.
 mkdir -m 700 "$W" || { echo "can't make $W afresh (someone else's?): remove it or set SMOKE_DIR"; exit 2; }
-mkdir -p "$W/tmp" "$W/cache"
+mkdir -p "$W/tmp" "$W/cache" "$W/home"
+# What the session reads and writes: with the Flatpak, in its home, which the sandbox sees.
+SEEN=$W; PASTED=$W/cache/rustytsc/pasted
+[ -n "${CLIP_FLATPAK:-}" ] && { SEEN=$W/home; PASTED=$W/home/.var/app/$APP_ID/cache/rustytsc/pasted; }
 smoke_build_helpers || exit 2
 rt_build_server || exit 2
 smoke_start_sway < /dev/null || { stop; exit 2; }
@@ -154,7 +171,7 @@ kb_start || { echo "vk didn't start"; stop; exit 2; }
 keep_pointer
 # The file of the "windowed-desktop" group (F1, F2, F4-F6) and F3's: untrusted, asking for
 # the clipboard; --allow=clipboard keeps it.
-rt_rdp "$W/rt.rdp" "redirectclipboard:i:1"
+rt_rdp "$SEEN/rt.rdp" "redirectclipboard:i:1"
 
 # --- Helpers -----------------------------------------------------------------------------
 
@@ -182,11 +199,12 @@ log_wait() {
 }
 has_re() { grep -aqE -- "$1" "$LOG"; }
 
-# The session's window's centre, by its pid.
+# The session's window's centre, by its pid (any: the Flatpak's session has one of its own,
+# under flatpak run's; it is the only one then).
 cat > "$W/centre.py" <<'PY'
 import json, sys
 def walk(n):
-    if n.get("app_id") == sys.argv[1] and str(n.get("pid")) == sys.argv[2]:
+    if n.get("app_id") == sys.argv[1] and sys.argv[2] in ("any", str(n.get("pid"))):
         r = n["rect"]
         print(r["x"] + r["width"] // 2, r["y"] + r["height"] // 2)
         sys.exit(0)
@@ -195,7 +213,7 @@ def walk(n):
 walk(json.load(sys.stdin))
 sys.exit(1)
 PY
-centre() { swaymsg -t get_tree | python3 "$W/centre.py" "$APP_ID" "${1:-$SPID}"; }
+centre() { swaymsg -t get_tree | python3 "$W/centre.py" "$APP_ID" "$([ -n "${CLIP_FLATPAK:-}" ] && echo any || echo "${1:-$SPID}")"; }
 # focus [PID]: a click in the session's window (it takes the keyboard, and a fresh input
 # serial: a remote copy can then become the local selection).
 focus() {
@@ -216,6 +234,15 @@ session() {
     CASE=$id
     LOG=$W/$id.log
     SMARK=$(mark "$W/rt-server.log")
+    if [ -n "${CLIP_FLATPAK:-}" ]; then
+        # (No document portal: it would mount one more FUSE folder, for files the app is
+        # given through dialogs.)
+        HOME=$W/home flatpak run --die-with-parent --no-documents-portal --command=rustytsc-session "$APP_ID" "$rdp" \
+            --cert-fingerprint="$RT_FP" /w:1200 /h:800 --credentials-fd=9 "$@" \
+            9< <(printf '%s\n%s\n' "$RT_USER" "$RT_PASSWORD") > "$LOG" 2>&1 < /dev/null &
+        SPID=$!
+        return
+    fi
     env TMPDIR="$W/tmp" XDG_CACHE_HOME="$W/cache" "${pre[@]}" "$BIN/rustytsc-session" "$rdp" \
         --cert-fingerprint="$RT_FP" /w:1200 /h:800 --credentials-fd=9 "$@" \
         9< <(printf '%s\n%s\n' "$RT_USER" "$RT_PASSWORD") > "$LOG" 2>&1 < /dev/null &
@@ -256,7 +283,7 @@ gone_ok() {
 }
 # end_session: its window closed as its close button does.
 end_session() {
-    swaymsg "[pid=$SPID] kill" > /dev/null 2>&1
+    if [ -n "${CLIP_FLATPAK:-}" ]; then swaymsg "[app_id=$APP_ID] kill"; else swaymsg "[pid=$SPID] kill"; fi > /dev/null 2>&1
     gone_ok "closing the window"
 }
 no_panic() { has "panicked" && fail "$CASE: a panic ($(grep -a -m1 panicked "$LOG"))" || pass "$CASE: no panic"; }
@@ -320,9 +347,9 @@ $DATA content 1 1500000 "$W/data/beta.bin"
 printf '%s' "$LOCAL_TEXT" > "$W/data/local.txt"
 # Local files for the server: one small, one over the server's 256 KB reads, an accent in
 # its name.
-mkdir -p "$W/data/up"
-$DATA content 3 5000 "$W/data/up/one.txt"
-$DATA content 4 1300000 "$W/data/up/two é.bin"
+mkdir -p "$SEEN/up"
+$DATA content 3 5000 "$SEEN/up/one.txt"
+$DATA content 4 1300000 "$SEEN/up/two é.bin"
 
 # The stand-in notification daemon (F6's notice, R4's): on the run's private bus only.
 NOTES=$W/notifications.log
@@ -344,15 +371,15 @@ printf '%s' "$OFFER_TEXT" > "$W/data/offer.txt"
 read -r LOCAL_SHA LOCAL_LEN < <($DATA unicode-sha "$W/data/local.txt")
 read -r BIG_SHA BIG_LEN < <($DATA unicode-sha "$W/data/big.txt")
 # The local file list (text/uri-list, encoded), and what the server should list and read.
-python3 - "$W/data/up" > "$W/data/up.uris" <<'PY'
+python3 - "$SEEN/up" > "$W/data/up.uris" <<'PY'
 import os, sys, urllib.parse
 d = sys.argv[1]
 for n in sorted(os.listdir(d)):
     sys.stdout.write("file://" + urllib.parse.quote(os.path.join(d, n)) + "\r\n")
 PY
 UP_LIST='files 2: 0 "one.txt" 5000 bytes, 1 "two é.bin" 1300000 bytes'
-UP0=$(sha "$W/data/up/one.txt")
-UP1=$(sha "$W/data/up/two é.bin")
+UP0=$(sha "$SEEN/up/one.txt")
+UP1=$(sha "$SEEN/up/two é.bin")
 # The remote files as they should arrive: name, size, sha256.
 printf 'alpha.txt\t70000\t%s\nbeta é.bin\t1500000\t%s\n' "$(sha "$W/data/alpha.txt")" "$(sha "$W/data/beta.bin")" > "$W/data/files.want"
 
@@ -379,6 +406,27 @@ check_remote_files() {
         fail "F6: $how: the list isn't a clean text/uri-list ($notes)"
     fi
 }
+# local_files: two local files reach the server's clipboard, and it reads them whole.
+local_files() {
+    local i l m want_sha
+    focus
+    if local_copy "$CONN" '.*0xc0f3 "FileGroupDescriptorW"' -t text/uri-list < "$W/data/up.uris"; then
+        get "$CONN" FileGroupDescriptorW
+        got_has "$UP_LIST" && pass "F6: two local files reach the server's FileGroupDescriptorW ($UP_LIST)" \
+            || fail "F6: the local files at the server: $GOT (want $UP_LIST)"
+        for i in 0 1; do
+            m=$(mark "$W/rt-server.log")
+            want_sha=$UP0; [ $i = 1 ] && want_sha=$UP1
+            cmd "$CONN" "clip read $i" "clip file $i \"" 30
+            l=$(srv_line "$m" "^rt-server: connection $CONN: clip file $i \"")
+            grep -qE "bytes sha256=$want_sha$" <<< "$l" \
+                && pass "F6: the server reads local file $i whole (${l#*: clip file $i })" \
+                || fail "F6: the server's read of local file $i: ${l:-nothing} (want sha256=$want_sha)"
+        done
+    else
+        fail "F6: local files aren't offered to the server as FileGroupDescriptorW"
+    fi
+}
 mounted() { awk -v w="$W/tmp/" 'index($2, w) == 1' /proc/mounts | grep -q .; }
 # fuse_state: whether the session's FUSE mount was made: "yes" (mounted in $W/tmp), "no"
 # (FreeRDP said "cannot mount", from its own thread, so it is waited for), "none" (neither
@@ -395,8 +443,8 @@ fuse_state() {
 
 # --- F1 F2 F4 F5 F6 (FUSE) R4 (FUSE): one session; the file untrusted, --allow=clipboard
 
-if want F1 || want F2 || want F4 || want F5 || want F6 || want R4; then
-    session F "$W/rt.rdp" --connect-untrusted --allow=clipboard --debug=clip
+if [ -z "${CLIP_FLATPAK:-}" ] && { want F1 || want F2 || want F4 || want F5 || want F6 || want R4; }; then
+    session F "$SEEN/rt.rdp" --connect-untrusted --allow=clipboard --debug=clip
     # Its checks are labelled with the cases run.
     CASE=$(for c in F1 F2 F4 F5 F6 R4; do want $c && printf '%s,' $c; done); CASE=${CASE%,}
     if signed_in; then
@@ -588,23 +636,7 @@ if want F1 || want F2 || want F4 || want F5 || want F6 || want R4; then
             else
                 skip_unless SMOKE_REQUIRE_FUSE "F6: no FUSE mount here ($FUSE_WHY): only the copy without it is checked"
             fi
-            focus
-            if local_copy "$CONN" '.*0xc0f3 "FileGroupDescriptorW"' -t text/uri-list < "$W/data/up.uris"; then
-                get "$CONN" FileGroupDescriptorW
-                got_has "$UP_LIST" && pass "F6: two local files reach the server's FileGroupDescriptorW ($UP_LIST)" \
-                    || fail "F6: the local files at the server: $GOT (want $UP_LIST)"
-                for i in 0 1; do
-                    m=$(mark "$W/rt-server.log")
-                    want_sha=$UP0; [ $i = 1 ] && want_sha=$UP1
-                    cmd "$CONN" "clip read $i" "clip file $i \"" 30
-                    l=$(srv_line "$m" "^rt-server: connection $CONN: clip file $i \"")
-                    grep -qE "bytes sha256=$want_sha$" <<< "$l" \
-                        && pass "F6: the server reads local file $i whole (${l#*: clip file $i })" \
-                        || fail "F6: the server's read of local file $i: ${l:-nothing} (want sha256=$want_sha)"
-                done
-            else
-                fail "F6: local files aren't offered to the server as FileGroupDescriptorW"
-            fi
+            local_files
             for l in "remote Files data:" "server pastes format 0xc0f3"; do
                 expect "F6: the session logs \"$l\"" has "$l"
             done
@@ -645,18 +677,17 @@ fi
 # --- F6 (no FUSE) R4: the session with no new privileges -------------------------------
 
 if want F6 || want R4; then
-    session N "$W/rt.rdp" --nofuse --connect-untrusted --allow=clipboard --debug=clip
+    session N "$SEEN/rt.rdp" --nofuse --connect-untrusted --allow=clipboard --debug=clip
     CASE=$(for c in F6 R4; do want $c && printf '%s,' $c; done); CASE=${CASE%,}
     if signed_in; then
         breakit "$CONN"
-        PASTED=$W/cache/rustytsc/pasted
         NOFUSE=$(fuse_state)
         if [ "$NOFUSE" != no ]; then
             why="the session made its FUSE mount even with no new privileges (as root?)"
             [ "$NOFUSE" = none ] && why="neither a mount nor \"cannot mount\" in 5 s"
             skip_unless SMOKE_REQUIRE_NOFUSE "$CASE: $why: no copy without FUSE to check here"
         else
-            pass "$CASE: with no new privileges the FUSE mount fails (\"cannot mount\"): files are copied to paste"
+            pass "$CASE: $([ -n "${CLIP_FLATPAK:-}" ] && echo "in the Flatpak's sandbox" || echo "with no new privileges") the FUSE mount fails (\"cannot mount\"): files are copied to paste"
             if want F6; then
                 # A delay on each range: the copy takes over a second, so its notice shows.
                 cmd "$CONN" "clip delay 800" "clip delay 800"
@@ -692,6 +723,8 @@ if want F6 || want R4; then
                     skip_unless SMOKE_REQUIRE_GI "F6: the copy's notice: no python3-gi for the stand-in notification daemon"
                 fi
                 cmd "$CONN" "clip delay 0" "clip delay 0"
+                # (In the other section too, for the build.)
+                [ -n "${CLIP_FLATPAK:-}" ] && local_files
             fi
             if want R4; then
                 R4_SIZE=
@@ -748,7 +781,7 @@ if want F6 || want R4; then
                 expect "R4: the unsized file's size was asked for" \
                     grep -aqE "^rt-server: connection $CONN: clip client reads file 0 size: ${R4_SIZE:-1125899906842624}$" "$W/rt-server.log"
                 # One that fits on the disk but would leave less than the 1 GB kept free.
-                free=$(df -B1 --output=avail "$W/cache" | tail -1 | tr -d ' ')
+                free=$(df -B1 --output=avail "$W" | tail -1 | tr -d ' ')
                 fits=$(( free - (512 << 20) ))
                 [ -n "$R4_SIZE" ] && fits=$R4_SIZE
                 if [ "$fits" -gt $(( 16 << 20 )) ]; then
@@ -766,7 +799,7 @@ fi
 # --- F3: the untrusted file without --allow; the control with it -----------------------
 
 if want F3; then
-    session F3 "$W/rt.rdp" --connect-untrusted --debug=clip /w:1600 /h:900
+    session F3 "$SEEN/rt.rdp" --connect-untrusted --debug=clip /w:1600 /h:900
     if signed_in nochannel; then
         expect "F3: the session says redirections from this file are off" has "redirections from this file are off"
         expect "F3: the session doesn't join the clipboard channel" \
@@ -788,7 +821,7 @@ if want F3; then
         end_session
     fi
     # The control: the same file with --allow=clipboard joins and copies.
-    session F3c "$W/rt.rdp" --connect-untrusted --allow=clipboard --debug=clip
+    session F3c "$SEEN/rt.rdp" --connect-untrusted --allow=clipboard --debug=clip
     if signed_in; then
         breakit "$CONN"
         expect "F3: with --allow=clipboard (the control) the session says it is allowed" has "allowed from this file: [Clipboard]"
@@ -804,7 +837,7 @@ fi
 # --- A11: --trust-file -------------------------------------------------------------------
 
 if want A11; then
-    session A11 "$W/rt.rdp" --trust-file --debug=clip /w:1600 /h:900
+    session A11 "$SEEN/rt.rdp" --trust-file --debug=clip /w:1600 /h:900
     if signed_in; then
         breakit "$CONN"
         expect "A11: no \"redirections from this file are off\"" not has "redirections from this file are off"
@@ -827,10 +860,10 @@ fi
 # --- R3: two session processes, two connections -----------------------------------------
 
 if want R3; then
-    session R3a "$W/rt.rdp" --connect-untrusted --allow=clipboard --debug=clip
+    session R3a "$SEEN/rt.rdp" --connect-untrusted --allow=clipboard --debug=clip
     if signed_in; then
         A_PID=$SPID A_CONN=$CONN A_LOG=$LOG
-        session R3b "$W/rt.rdp" --connect-untrusted --allow=clipboard --debug=clip
+        session R3b "$SEEN/rt.rdp" --connect-untrusted --allow=clipboard --debug=clip
         if signed_in; then
             B_PID=$SPID B_CONN=$CONN B_LOG=$LOG
             breakit "$A_CONN"; breakit "$B_CONN"
@@ -957,7 +990,7 @@ if want U17; then
                 if want R3; then
                     # A session of its own, on workspace 2 (the manager keeps its size).
                     swaymsg workspace 2 > /dev/null
-                    session R3d "$W/rt.rdp" --connect-untrusted --allow=clipboard --debug=clip
+                    session R3d "$SEEN/rt.rdp" --connect-untrusted --allow=clipboard --debug=clip
                     if signed_in; then
                         D_CONN=$CONN
                         breakit "$D_CONN"
