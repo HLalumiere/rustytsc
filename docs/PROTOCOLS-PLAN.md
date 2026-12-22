@@ -368,7 +368,8 @@ merged 2026-12-22 as 1.0.6 (a patch: nothing changes for the user).
     its glue, outside the glue files (`app/rail.rs`, `app/icons.rs`). A glue file that
     names nothing fails it too, so the list stays current.
 - **Guesses, for V2 to check** (decided 2026-12-21, the user: V1 is finished before V2
-  begins, so the RFB crate checks these after the fact, not alongside):
+  begins, so the RFB crate checks these after the fact, not alongside; checked
+  2026-12-22 in V2's step 5, with the answers there):
   - `Stats`: whether RFB's counters fit the same lines (it has no round trip or
     bandwidth measurement of its own).
   - `FileCopy`, `AudioOutput` and `Frame`: only RDP uses them so far.
@@ -416,7 +417,8 @@ merged 2026-12-22 as 1.0.6 (a patch: nothing changes for the user).
 - **Encodings:** Raw, CopyRect, RRE, Hextile, ZRLE (one zlib stream), Tight (four zlib
   streams, fills, palettes, gradient, JPEG through libavcodec's MJPEG decoder, which
   `crates/media` already loads, or `zune-jpeg`), TightPNG. Open H.264 (50) comes in V6.
-- **Pseudo-encodings:** Cursor and the alpha cursor (VMware), DesktopSize,
+- **Pseudo-encodings:** Cursor and Cursor With Alpha (VMware's own cursor encoding is
+  left out: see Progress), DesktopSize,
   ExtendedDesktopSize (resize and the screens list: several monitors on servers that
   support it, such as Xvnc), LastRect, QEMU extended key event and LED state, Extended
   Clipboard (UTF-8 text, RTF, HTML, DIB; plain Latin-1 cut text otherwise). Fence,
@@ -434,6 +436,419 @@ merged 2026-12-22 as 1.0.6 (a patch: nothing changes for the user).
   targets for the message reader and each decoder; recorded server streams replayed
   through the crate, checked by framebuffer hash (`tests/rfb/*.bin`, recorded once from
   Xvnc, x11vnc, wayvnc and QEMU).
+
+**Steps, each with every test passing** (commits on the branch v2-rfb-crate; one merge
+into main when V2 was complete, on the user's go, as V1 was):
+1. The crate, the handshake, the core messages both ways, Raw and CopyRect as GPU
+   operations, the strict test server and its misbehaving mode.
+2. The security types: VNC authentication, VeNCrypt, RA2 and RA2ne, Apple Remote
+   Desktop, each against the strict server; what the session must ask the user comes
+   out as questions the crate's caller answers (a password alone, a name and a
+   password, a certificate, a key's fingerprint).
+3. The encodings: RRE, Hextile, ZRLE, Tight with JPEG, TightPNG, each decoder with
+   vectors made by hand and the strict server sending it.
+4. The pseudo-encodings and the table of what the server confirmed: Cursor and the alpha
+   cursor, DesktopSize, ExtendedDesktopSize, LastRect, QEMU's extended key event and LED
+   state, the Extended Clipboard.
+5. The connection's thread and `remote::Backend`: input (keysyms, or scancodes where
+   QEMU's extension is confirmed), updates paced by the frame's acknowledgement, no
+   requests while hidden, the counters, the capabilities; V1's guesses checked, and
+   `remote` changed where they were wrong.
+6. The `cargo fuzz` targets, and the recorded streams replayed by framebuffer hash, with
+   the tool that records them.
+
+**Progress:** all six steps built 2026-12-22 on the branch `v2-rfb-crate`, merged the
+same day as 1.0.8 (a patch: nothing changes for the user).
+
+- **Step 1 is built:** `crates/rfb` depends on `remote` and `thiserror` alone.
+  - **The handshake** (`handshake.rs`; RFC 6143, 7.1 and 7.3): the version answered is
+    the highest of 3.3, 3.7 and 3.8 not above the server's (3.4 to 3.6 are 3.3, as the
+    RFC says; above 3.8 is 3.8); 3.3's server decides the security type, later ones list
+    theirs; SecurityResult after None comes in 3.8 only; a refusal carries the server's
+    reason. Security type None is taken only when `Options::allow_none` is set.
+  - **The client's messages** (`client.rs`; 7.5): SetPixelFormat (ours is 32 bits,
+    little-endian, blue lowest: `PixelFormat::BGRX`, the bytes `GfxOp::Upload` takes),
+    SetEncodings, FramebufferUpdateRequest, KeyEvent, PointerEvent (kept inside the
+    desktop), ClientCutText (Latin-1; a character it lacks becomes "?", and the caller
+    is told).
+  - **The server's messages** (`connection.rs`; 7.6 and 7.7): `Connection::read` gives
+    one event at a time. A FramebufferUpdate is one `GfxFrame` on surface 0 with a frame
+    id to acknowledge; Raw is `Upload` (in strips of 4 MB, the unused fourth byte made
+    alpha 255), CopyRect is `Copy`; past `MAX_BATCH_BYTES` an update comes in parts, the
+    earlier ones with no id. Bell and ServerCutText are events; SetColourMapEntries is
+    read and means nothing (we asked for true colour).
+  - **Untrusted bytes:** a rectangle or a copy outside the desktop, an encoding we didn't
+    ask for and a message type we don't know end the session with what was wrong
+    (`Error::Protocol`). No memory follows a length the server gave before the bytes
+    arrived: a name or a reason is kept to 1 KB and refused past 1 MB, a clipboard text
+    past 16 MB is read and dropped. A desktop above 16384 a side or 8192×8192 in all,
+    or with no pixels, is refused.
+  - **The strict test server** (`testserver.rs`, in the crate's tests and behind the
+    feature `testserver` for other crates): it keeps a framebuffer, plays a script,
+    sends pixels in the format the client set (its own, 16-bit big-endian, if none), a
+    full update for each request that isn't incremental and one scripted update for each
+    that is, and stops at the first rule the client breaks: a version not offered, a
+    security type not listed, padding that isn't zero, a pixel format that isn't true
+    colour or doesn't fit its pixel, an encoding named twice or described nowhere, a
+    request or a pointer outside the desktop, a message type it doesn't know. `Canvas`
+    draws the client's `GfxOp`s in memory, and the test compares it with the server's
+    framebuffer to the byte.
+  - **Its misbehaving mode:** 18 faults at that step (not RFB, RFB 3.2, half a version, a reason cut
+    short, a reason or a name of gigabytes, a SecurityResult of 7, 24 bits per pixel, a
+    desktop of 65535×65535 or of no width, a rectangle or a copy outside, an encoding not
+    asked for, an unknown message, pixels, an update, a colour map or a clipboard text
+    cut short), each refused with its own sentence and without waiting.
+  - **Checked by:** 28 tests in the crate at that step: each message's bytes against the RFC's
+    layout; a whole session against the strict server (every message we sent, in order,
+    and the picture); the six version answers, shared and not; the refusals in each
+    version; None refused unless allowed; the 18 faults; an update in parts; strips; and
+    the strict server itself, with 16 rules broken by hand, each caught.
+- **Step 2 is built:** the five security types, taken in the order of the list above,
+  each against the strict server. The crate now uses `openssl` (as `directory` does) and
+  `zeroize`.
+  - **What the user is asked** goes through `trait Ask`, which the crate's caller
+    implements (V3: the session's prompts, keyring and pins): a password, or a name and
+    a password; a certificate that didn't verify; an RSA key. A question refused ends
+    the connection (`Error::Cancelled`, `Untrusted`, `KeyUntrusted`) with nothing of the
+    user's sent. A sign-in the server turns down is `Error::SignIn` with its reason; RFB
+    has no second try on the same connection.
+  - **VNC authentication** (`security/vnc.rs`; RFC 6143, 7.2.2): DES through OpenSSL's
+    triple DES with one key three times, since DES alone is in OpenSSL 3's legacy
+    provider. Checked against FIPS 81's example.
+  - **VeNCrypt** (`security/vencrypt.rs`): version 0.2; X509Plain, X509Vnc and X509None
+    first, then the plain types it may list within (VNC authentication, None). The rest
+    of the session runs inside TLS (`stream.rs`). The certificate is checked against the
+    system's authorities, `Options::roots` and the host's name; one that doesn't verify
+    goes to `Ask::certificate`, with OpenSSL's reason, before any password is asked for.
+    **Not taken:** the TLS types without a certificate (TLSNone, TLSVnc, TLSPlain: nothing
+    says who the server is) and Plain without TLS (the password as it is); the error
+    names each. TigerVNC's default list has TLSVnc before VncAuth, so such a server gets
+    VNC authentication from us, within VeNCrypt.
+  - **RSA-AES** (`security/ra2.rs`, types 5 and 6): the server's key (1024 to 8192 bits)
+    goes to `Ask::server_key` with its SHA-1 and SHA-256 fingerprints before ours (2048
+    bits, made per connection) is sent; remembering an accepted key is the caller's.
+    AES-EAX isn't in OpenSSL: `security/eax.rs` builds it from OpenSSL's AES (CTR and
+    CMAC), checked against RFC 4493's and the EAX paper's vectors. Type 5 stays
+    encrypted, type 6 encrypts the sign-in alone. The 256 variants (129, 130) and the
+    two-step ones (13, 133) are not done: the specification leaves their details open.
+  - **Diffie-Hellman authentication** (`security/dh.rs`, type 30: what the plan calls
+    Apple Remote Desktop's; the community specification describes it under that name): a
+    prime of 1024 to 8192 bits, numbers that would give the secret away refused, a name
+    and a password of up to 63 bytes each.
+  - **`Connection::encrypted()`** says whether the session's bytes are (TLS, or type 5):
+    V3's warning reads it.
+  - **The test server** does all five (a certificate and an authority made for the test,
+    an RSA key, RFC 2409's prime) and has 12 more faults: 30 in all.
+  - **Checked by:** 42 tests in the crate. **Not checked:** any real server. The DES,
+    CMAC and EAX parts have published vectors; the order of RA2's hashes and keys, the
+    padding of the Diffie-Hellman secret and VeNCrypt's bytes are read from the
+    specification (and TigerVNC's behaviour as remembered), and our server was written
+    from the same reading. A TigerVNC server and a Mac settle it (step 6, and V3).
+- **Step 3 is done:** RRE, Hextile, ZRLE, Tight (with JPEG) and TightPNG (`decode/`).
+  - **Each decoder** reads one rectangle from the stream and gives its pixels, or one
+    colour when the rectangle is one (a `Fill` for the GPU; other rectangles are
+    `Upload`s, in strips of 4 MB). Every place and size the server gives is checked
+    against its rectangle or tile: an RRE rectangle or a Hextile one outside, more RRE
+    rectangles than pixels, a Hextile tile that keeps a colour no tile gave, a ZRLE tile
+    kind there isn't (17 to 127, 129), a palette index past its palette and a run past
+    its tile each end the session with what was wrong.
+  - **zlib** (`decode/inflate.rs`, through `flate2`, which the workspace already had):
+    one stream for the connection, read only as far as the rectangle needs, so a few
+    bytes that inflate to gigabytes cost nothing; compressed bytes left over that hold
+    more data, or that run out early, are the server's error. A ZRLE rectangle may bring
+    at most its raw size in compressed bytes.
+  - **Tight** (`decode/tight.rs`): fills, and the copy, palette and gradient filters
+    over its four zlib streams, each begun anew on the server's word. Checked against
+    TigerVNC's decoder as read (the control byte's bits, the lengths in one to three
+    bytes, twelve bytes as the least that is compressed, 2048 as the widest rectangle).
+    A palette of one colour (the text has two as the least) and Tight's pixels without
+    zlib (for a client that asked, which we don't) are refused.
+  - **JPEG** (`decode/picture.rs`, through `zune-jpeg`: pure Rust, so the crate has no
+    FFmpeg in it and its fuzz targets no C; decided 2026-12-22). A server may send JPEG
+    only to a client that named a quality: `Options::jpeg` (0 to 9, off unless set) asks
+    for it, and a JPEG rectangle we didn't ask for is refused. The picture must be its
+    rectangle's size, which is checked before a pixel is decoded, and whole: the
+    decoder runs strict, so one cut short is an error, not grey where data lacks.
+  - **TightPNG** (encoding -260, the same decoder): fills and JPEG as Tight's, a PNG
+    picture (the `png` crate, as the clipboard's) in place of the filters and the zlib
+    streams, which it hasn't: a rectangle through them is refused. A PNG of any colour
+    type and depth is read; what it has of transparency is left out.
+  - **We ask for** CopyRect, Tight, TightPNG, ZRLE, Hextile, RRE, Raw, in that order,
+    and the JPEG quality last where one is set.
+  - **The test server** encodes RRE, Hextile, ZRLE (every tile kind), Tight (every
+    filter, the four streams in turn, a stream begun anew now and then) and TightPNG
+    (pictures of red, green and blue, and of a palette) from three kinds of picture:
+    noise, one colour, blocks of a few colours; a script can also send bytes of its own
+    as a rectangle, which is how JPEG pictures go out (two of a known gradient, made
+    with ffmpeg: `tests/data`). Eight more faults: 38.
+  - **Checked by:** 73 tests in the crate: vectors made by hand for each decoder and
+    each tile kind, the client's picture against the server's for every encoding and
+    picture on rectangles of every shape (a pixel, none, tiles whole and cut), and one
+    zlib stream serving rectangle after rectangle; JPEG pictures within a few steps
+    of the gradient they were made from, PNG ones exact.
+- **Step 4 is built:** the pseudo-encodings (`pseudo.rs`, `clipboard.rs`; the community
+  specification), asked for after the encodings: Cursor With Alpha and Cursor (unless
+  `Options::cursor` is off: the server then draws the pointer into the picture),
+  LastRect, DesktopSize, ExtendedDesktopSize, QEMU's extended key event, LED state, the
+  Extended Clipboard. A rectangle of a pseudo-encoding is no part of the picture: its
+  four numbers mean what its extension says, and one we didn't ask for is refused.
+  - **The pointer** (`Event::Cursor`): BGRA with straight alpha, whichever way it came:
+    pixels and a mask (a bit a pixel, alpha 255 or 0), or red, green, blue and alpha
+    already multiplied, which is divided out again. The alpha shape is read in Raw
+    alone (what TigerVNC sends; another encoding inside is refused with that said). At
+    most 1024 pixels a side; no pixels is no pointer; the pointing pixel is kept
+    inside the shape.
+  - **The desktop's size** (`Event::Layout` for ExtendedDesktopSize; DesktopSize has no
+    event of its own): a new size is `Reset`, `Create` and `Map` in the update's frame,
+    the rectangles after it in that update are checked against it, and the next
+    FramebufferUpdateRequest is for the whole picture whatever the caller says (the
+    new surface is empty). A report with the size unchanged changes nothing, so a
+    server that reports its screens with every whole picture isn't asked for another.
+    The screens must lie inside the desktop, each with its own number. A new size goes
+    through the same limits as the first (16384 a side, 64 megapixels).
+  - **SetDesktopSize** (`Connection::set_desktop_size`): the answer comes as a layout
+    whose cause is us, with how it went (done, prohibited, out of resources, an
+    invalid layout, forwarded, or a status no text has). One that didn't take changes
+    nothing here: its numbers aren't taken for the desktop's.
+  - **LastRect:** an update ends there, whatever its count said.
+  - **QEMU's extended key event** (`Connection::key_code`): the XT scancode in one byte,
+    the extended set's with its high bit, and the keysym with it (0 where unknown).
+    **LED state** (`Event::Leds`): scroll, num and caps lock.
+  - **The Extended Clipboard** (`clipboard.rs`): UTF-8 text, RTF, HTML and a Windows
+    bitmap. The server says what it takes (after each SetEncodings); we answer with
+    what we take: every format, every action, and nothing unasked (every size 0, as
+    the text recommends), so the server tells us what its clipboard holds
+    (`Event::ClipboardFormats`) and the data comes when asked for
+    (`clipboard_request`, `Event::Clipboard`). The other way: `clipboard_offer`,
+    `Event::ClipboardRequest`, `clipboard_provide`; a peek is answered from the last
+    offer. Only formats and actions the server said it takes go out. Text is LF and
+    no NUL on our side, CR LF and a NUL on the wire. Data is one zlib stream a
+    message, read only as far as its lengths say, 16 MiB a format at most (more is
+    read past and reported, not kept). A message before the server said what it takes,
+    one with two things to do, or one with bytes where none belong is refused. A
+    positive length stays the Latin-1 text of the RFC.
+  - **The table of what the server confirmed** (`Connection::confirmed`): SetDesktopSize
+    after an ExtendedDesktopSize rectangle came, scancodes after QEMU's rectangle, the
+    clipboard's messages after the server's list of what it takes. Each of those
+    messages checks the table first: unconfirmed, nothing is sent and the caller gets
+    `Error::NotConfirmed`. What RFB hasn't (a desktop of no pixels, a screen outside
+    it, a key without a scancode) isn't sent either: `Error::Ours`.
+  - **The test server** has the extensions a test gives it: the pseudo-rectangles as
+    steps of a script (both pointer shapes, a new size, a layout from each cause, the
+    lights, the scancode confirmation, an update of 65535 rectangles ended by
+    LastRect), screens reported with every whole picture, SetDesktopSize answered with
+    any status, an Extended Clipboard that says what it takes. It holds the client to
+    each extension's text and to its confirmation: SetDesktopSize, QEMU's key event
+    or a clipboard message before the server confirmed it is a violation, as are a
+    screen outside its desktop, a key with scancode 0, a format or an action the
+    server didn't say it takes, data that isn't one zlib stream of lengths and bytes,
+    text without CR LF or its NUL. Fourteen more faults: 52.
+  - **Checked by:** 91 tests in the crate: each message and each shape byte for byte,
+    then whole sessions (the pointer both ways with the lights and LastRect in one
+    update; a size change in the middle of an update; screens reported, changed,
+    refused with each status, changed by another client; the clipboard both ways,
+    with what went out compared to the byte).
+- **Step 5 is built:** the connection on a thread of its own, behind `remote::Backend`
+  (`session.rs`, `transport.rs`), as the session controls RDP's.
+  - **One thread** reads and writes. It waits for the socket and for the other
+    threads' commands together (`poll` on the socket and on a wake-up pair; `libc` is
+    the crate's one new dependency) and reads an update a rectangle at a time
+    (`Connection::advance`), so input goes out between the rectangles of a long update.
+    Under the parser sits a read buffer of 64 KiB that counts what came in; what TLS
+    or AES-EAX has decrypted already is read before any wait. `disconnect` ends the
+    socket both ways, which ends a sign-in that waits and a read in the middle of a
+    rectangle alike.
+  - **What comes back** goes to a `Handler`, on that thread: the sign-in's questions,
+    the desktop's size and name, frames, the screens, the pointer, the clipboard, the
+    keyboard's lights, the bell, and the end with its reason.
+  - **Pacing:** a whole update's frame must be acknowledged (`ack_frame`) before the
+    next FramebufferUpdateRequest goes out, and none goes out while the picture isn't
+    shown (`show_output`). Every update, asked for or not, is followed by one request
+    (TigerVNC's unasked ones use up the request that was waiting).
+  - **Keys:** where the server confirmed QEMU's key event a key goes by its scancode,
+    with its keysym; elsewhere by its keysym; a key with neither is dropped. A release
+    names the key as its press did. Characters without a key (`Unicode`) go as keysyms:
+    Latin-1's own, 0x01000000 with the code point for the others, the halves of a
+    UTF-16 pair joined. Pause is XK_Pause, scancode 0xc6.
+  - **The mouse:** the three buttons, the wheel as a press and a release of buttons 4
+    to 7 for each whole step, "back" as the eighth button; "forward" has no bit in
+    RFB and is dropped. Relative moves are added to the last place.
+  - **Locks:** RFB can't set one. Where the server reports its lights, a lock that
+    differs from ours is pressed once; where it doesn't, nothing is known and nothing
+    done.
+  - **The clipboard** is in Windows' formats on the session's side, as RDP's is: text
+    as CF_UNICODETEXT, HTML and RTF by their registered names, the bitmap as CF_DIBV5.
+    Where the server takes "notify", ours is announced and each format it then wants
+    is asked of the session; where it doesn't, the text is given as it is copied (a
+    "provide" nobody asked for, up to the length the server says it takes; longer
+    text, or a server without the extension, gets ClientCutText in Latin-1). A plain
+    ServerCutText is "the clipboard holds text", kept for whoever asks.
+  - **The size:** `resize_desktop` is SetDesktopSize with one screen (the server's
+    first, by its number), `send_layout` our monitors as its screens; neither is sent
+    before the server has reported its screens, nor again once it said "prohibited".
+  - **Capabilities** begin at none and grow with what the server confirms: `resize`
+    and `monitors` (ExtendedDesktopSize seen, and not prohibited), `rich_clipboard`
+    (the Extended Clipboard with a format beyond text). `Handler::capabilities` says
+    when they change: with RDP they are known at the start, so V3's session must
+    redraw what hangs on them.
+  - **The counters:** bytes in, rectangles, the bytes of updates, the last encoding's
+    name, and "TCP", "TLS" or "RSA-AES". RFB measures no round trip and no bandwidth:
+    both stay 0.
+  - **The end:** ours is `Local`, as is a question the user gave up; the server
+    hanging up is `Server`, unexpected; anything else is the error's sentence.
+  - **V1's guesses, checked:**
+    - `Stats` fits as it is.
+    - `InputEvent::Key` needed the keysym, as guessed: it has one now (0 where it
+      isn't known). RDP ignores it, and the session sends 0 until V3 gives it the
+      layout's.
+    - `FileCopy`, `AudioOutput` and `Frame` have no use in RFB; they stay in `remote`
+      for SPICE to confirm or send back.
+    - The prompt's fifth kind: the crate asks through `Ask::credentials` whether a
+      name is wanted with the password; V3 makes that the prompt's kind.
+    - The capabilities' readers are V3's and V4's. Not guessed: that a module's
+      capabilities change while it runs (above).
+  - **Checked by:** 18 more tests, 109 in the crate (779 in all): the buffer and the
+    wait on their own; then whole sessions against the strict server with a handler
+    that records: requests counted against acknowledgements and while hidden, every
+    kind of input compared to the message the server read, the clipboard three ways
+    (text alone, the extension with and without "notify"), sizes asked, coalesced,
+    refused and dropped, pointer shapes made and freed, each way a session ends,
+    `disconnect` during a sign-in that waits and in the middle of a rectangle, and a
+    session inside TLS.
+- **Step 6 is built:** the recorded streams, the tool that records them, and the fuzz
+  targets. With it V2's six steps are done.
+  - **A session read from memory** (`replay.rs`, behind the test server's feature):
+    `replay(bytes, options)` runs the crate against a server's side of a session, with
+    what we write thrown away, and draws it. A recording is checked by its desktop's
+    size, its count of updates and the SHA-256 of the picture at its end.
+  - **The recorder** is the probe: `--record FILE` keeps every byte it reads (the
+    parser reads a field at a time, so a session that falls silent between two
+    messages leaves a file that ends there) and prints the file's line for the list.
+    A session inside TLS or RSA-AES can't be replayed, its keys being new each time:
+    the recordings sign in with VNC authentication or not at all.
+  - **Nine recorded streams** (`crates/rfb/tests/streams`, 544 KB, listed in
+    `streams.txt`), made by `scripts/rfb-record.sh` from Xvnc 1.13.1 and x11vnc
+    0.9.16 on a display of 320×240: a plaid root that changes colour twice while the
+    session runs, a window of text, a small fractal. Xvnc through Tight (with the
+    pointer's shape, a size of our asking and LastRect), ZRLE, Hextile, RRE, and JPEG
+    inside Tight; x11vnc (libvncserver's encoders, signed in to with VNC
+    authentication) through ZRLE (the pointer as pixels and a mask), Hextile, RRE,
+    and Tight with the display's own change of size. A recording is kept only if its
+    picture at the end is the one a new Raw connection then reads (x11vnc, which looks
+    at the screen from time to time, was once a change behind), and the script stops
+    if the machine's or the user's name is in a file. `cargo test` replays them all:
+    a decoder that draws something else is caught where no VNC server runs.
+  - **Bytes gone wrong, in `cargo test`:** fixed dice spoil a strict-server session
+    that has one of everything, and the smaller recordings (a byte changed, a piece
+    gone, said twice or made up, the end come early), and dice alone go to each
+    decoder and extension by its name, plain and inside zlib: some twenty thousand
+    sessions in two seconds, each of which must end in a picture or an error, with
+    every drawing step inside the surface. None panicked.
+  - **Fourteen fuzz targets** (`crates/rfb/fuzz`, run by `scripts/rfb-fuzz.sh`): a
+    package of its own for `cargo fuzz` (nightly Rust, libFuzzer), outside the
+    workspace, so the project's builds never see it. A whole session from the
+    server's first byte (seeded with the recorded streams), the messages after a
+    given handshake, one rectangle each of RRE, Hextile, ZRLE, Tight and TightPNG,
+    the pointer both ways, the screens, a message of the Extended Clipboard; and
+    three that put the fuzzer's bytes inside zlib (ZRLE's tiles, Tight's filtered
+    pixels, the clipboard's data), since a fuzzer finds its way by what each byte
+    reaches and rarely through a compressor's own format first (the plain ZRLE
+    target kept 18 inputs in 20 seconds, the one with its tiles inside zlib 604 in
+    30). A finding is a panic, 20 seconds on one input, memory past 3 GiB, or a
+    drawing step outside the surface. First run (2026-12-22): two minutes a target,
+    25 million inputs in all, no finding.
+  - **Not done:** recordings from wayvnc and QEMU (neither is installed), so TightPNG
+    has none. The fuzzer is run by hand: it needs nightly Rust, which CI doesn't have.
+    The whole-session target says no to a certificate or a key nobody vouches for, so
+    what follows the server's key in RSA-AES, and everything inside TLS, isn't fuzzed
+    (the bytes there are OpenSSL's to read first).
+- **Checked against real servers (2026-12-22):** `scripts/rfb-servers.sh` starts
+  TigerVNC's Xvnc (1.13.1) on a display of its own, with a still screen (a plaid root, a
+  window with text, a fractal of many colours), and x11vnc (0.9.16, libvncserver's
+  encoders) serving that same display; both on this machine alone. It drives them with
+  the crate's probe (`examples/probe.rs`: sign in, draw in memory, print the picture's
+  SHA-256, and what the extensions brought), and since step 5 with a session through
+  the backend too (`examples/backend.rs`: frames acknowledged as they come, and a
+  list of things to do). 121 checks, all passing, and nothing in the crate had to
+  change for them:
+  - **Encodings:** Raw, RRE, Hextile, ZRLE and Tight each give the same picture, from
+    both servers; through JPEG the picture is near the exact one (a mean difference of
+    0.1 of 255 from Xvnc, which sends the exact pixels after, and 1.6 from x11vnc).
+  - **Sign-ins (Xvnc):** VNC authentication, VeNCrypt's X509Vnc and X509None, RA2 and
+    RA2ne sign in; a wrong password is refused with the server's words in each; an
+    unknown certificate or RSA key is shown and not taken unless accepted; with the
+    certificate's authority among our roots nobody is asked. x11vnc: VNC
+    authentication.
+  - **Input (Xvnc):** a click and a key arrive at an X client as sent.
+  - **The pointer:** Xvnc sends its shape with alpha once the pointer is where we put
+    it, and before that an empty one (it draws the pointer itself for as long as
+    another hand moves it); x11vnc sends pixels and a mask. With `Options::cursor`
+    off none comes.
+  - **The size:** both report their screens with the first picture. Xvnc takes our
+    SetDesktopSize (the X display has the size after) and says "prohibited" where its
+    settings forbid it; a change made on the server (`xrandr`) arrives from both, and
+    the picture after it is the one a new connection reads.
+  - **Keys and lights (Xvnc):** scancode 0x1e with no keysym arrives as the key A, and
+    0xe0 0x4d as the right arrow; Caps Lock by scancode turns the light on, a new
+    connection is told so at its start, and off again.
+  - **The clipboard (Xvnc):** text an X client copies is announced, asked for and
+    read (Unicode, two lines); text we offer is asked for when an X client pastes,
+    and arrives.
+  - **LastRect:** every update Xvnc sends us now ends that way.
+  - **The session behind `remote::Backend` (step 5):** its picture is the
+    connection's, from both servers and inside TLS. Keys by scancode and keysym,
+    characters without a key ("é", "€"), a click and a step of the wheel arrive at an
+    X client (x11vnc: by keysym). Our Caps Lock is set on Xvnc and taken off again,
+    by its lights. With the screen changing twenty times a second no update comes
+    while the picture is hidden, and one at the most while a frame isn't acknowledged;
+    they come again after. Our size is taken, or prohibited, and then the capability
+    is gone. The clipboard goes both ways as Windows' text. The sign-in's question
+    reaches the handler; a certificate nobody accepts and a wrong password end the
+    session in words.
+  - **Seen on the way:** TigerVNC as it comes (its own list of types, no certificate)
+    gets VNC authentication inside VeNCrypt from us, not encrypted, where its own
+    viewer takes TLSVnc: TLS with no certificate. The plan has the X509 types only;
+    whether to take the TLS types too (encrypted against listening, not against a
+    server in the middle, and to be shown so) is asked of the user. A server that
+    offers RA2_256 alone is refused with what it offers.
+  - **Not checked there:** Diffie-Hellman authentication (type 30: macOS's server),
+    Plain (it signs in to the machine's own accounts), TightPNG (QEMU, noVNC's
+    servers), Tight's gradient filter (neither server sends it), a JPEG picture of
+    grey alone; DesktopSize on its own (both servers have the extended one), more
+    than one screen (and so `send_layout`), the clipboard's RTF, HTML and bitmap
+    (TigerVNC has text alone), QEMU's own server. x11vnc's clipboard: it has the
+    extension without "notify", but on this display it neither announced what an X
+    client copied nor set the selection from text it was given, and its own selection
+    debugging stayed silent; giving text without "notify" is checked against the
+    strict server alone.
+- **Decided on the way:**
+  - The crate blocks on `Read` and gives events one at a time; its thread, and sending
+    from other threads, came with step 5. One thread, not a reader and a writer: a TLS
+    stream can't be read and written from two threads without a lock, and a lock held
+    by a reader that waits would hold the input back. So the one thread waits for the
+    socket and the commands together, and reads in steps. A write still blocks it: a
+    server that stops reading while we send holds the session until `disconnect` ends
+    the socket. And the stream must be one descriptor, to wait on and to end
+    (`AsFd`): a TCP socket is one; an SSH child's two pipes, when they come, get a
+    socket pair in between.
+  - A frame's id is our own count: RFB has none. Acknowledging it is what lets the next
+    FramebufferUpdateRequest go out.
+  - Zero padding, a true-colour format and each encoding once are our rules, stricter
+    than the RFC; the test server holds the client to them and says which are ours.
+  - **VMware's cursor encoding is left out** (step 4). Its text doesn't say whether the
+    colours of its alpha shape are multiplied by the alpha, and a guess would be
+    undocumented behaviour; the servers we check against send Cursor With Alpha or
+    Cursor. It can follow in V6 with a VMware server to read it from.
+  - What a pseudo-rectangle brings is handed out before its update's frame: the
+    pointer's shape or a layout comes first, then the picture that goes with it.
+  - **Seen from TigerVNC, for step 5:** unless started with `RawKeyboard`, it goes by
+    the keysym of QEMU's key event and ignores the scancode, so the keysym is always
+    sent with it; it answers SetDesktopSize with an update nobody asked for (reason
+    "server" first, then ours); a pointer theme's turning "watch" is a new shape many
+    times a second.
+  - **Seen while checking step 5:** TigerVNC takes nothing of the clipboard unasked
+    (its limit is 0 bytes) and x11vnc up to 1 MiB of text; an SDL window that had the
+    keyboard keeps it from the grave (the script hands it back before it types).
 
 ### V3. VNC sessions (weight 3)
 

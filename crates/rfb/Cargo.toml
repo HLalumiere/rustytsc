@@ -1,0 +1,40 @@
+[package]
+name = "rfb"
+description = "The RFB protocol (VNC), client side: RFC 6143 and the community specification's extensions, strictly, with the picture as steps for the GPU"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+# The strict test server (`rfb::testserver`), for other crates' tests and the smoke
+# scripts; this crate's own tests always have it.
+testserver = []
+
+[[example]]
+name = "probe"
+required-features = ["testserver"]
+
+[[example]]
+name = "backend"
+required-features = ["testserver"]
+
+[dependencies]
+# The session's own types: the picture goes out as `remote::GfxOp`s.
+remote = { path = "../remote" }
+# Monitor layouts, protocol-free: what `remote::Backend::send_layout` takes.
+layout = { path = "../layout" }
+# poll and shutdown, for the connection's thread: it waits for the socket and for the
+# other threads together.
+libc = "0.2"
+thiserror.workspace = true
+zeroize.workspace = true
+# zlib, for ZRLE and Tight: streams that last as long as the connection.
+flate2 = "1"
+# Tight's JPEG rectangles, and TightPNG's PNG ones.
+zune-jpeg = "0.5"
+png = "0.18"
+# DES for VNC authentication (as triple DES with one key), and later TLS, RSA and AES.
+openssl = "0.10"

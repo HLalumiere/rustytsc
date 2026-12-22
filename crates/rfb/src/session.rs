@@ -1,0 +1,841 @@
+//! A connection on a thread of its own, as the session controls every protocol's:
+//! [`remote::Backend`]. What comes back goes to a [`Handler`], on that thread.
+//!
+//! One thread reads and writes. It waits for the socket and for the other threads'
+//! commands together, and reads an update a rectangle at a time, so input goes out
+//! between the rectangles of a long one. (Two threads on one stream wouldn't do: what
+//! TLS reads and writes shares its state.)
+//!
+//! **Pacing:** the next FramebufferUpdateRequest goes out when the frame of the last
+//! update is acknowledged ([`remote::Backend::ack_frame`]), so the server sends no
+//! faster than we show; and none goes out while the picture isn't on screen
+//! ([`remote::Backend::show_output`]).
+use crate::clipboard::{Clip, Format, Formats};
+use crate::connection::{Connection, Event};
+use crate::error::{Error, Result};
+use crate::handshake::Options;
+use crate::pseudo::{Cause, Layout, Leds, Outcome, Screen};
+use crate::security::Ask;
+use crate::transport::{shut, Transport, Wake};
+use crate::{encoding, MAX_SIDE};
+use remote::{Capabilities, ClipFormat, ClipboardEvent, EndReason, GfxFrame, InputEvent, MouseButton, PointerImage, PointerSource, PointerUpdate, Stats, CF_UNICODETEXT};
+use std::collections::{HashMap, VecDeque};
+use std::io::{self, Read, Write};
+use std::os::fd::{AsFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+
+/// Windows' bitmap with a version 5 header: what the Extended Clipboard's bitmap is.
+pub const CF_DIBV5: u32 = 17;
+/// The numbers we give the two formats Windows knows by name alone.
+pub const HTML_ID: u32 = 0xC001;
+pub const RTF_ID: u32 = 0xC002;
+pub const HTML_NAME: &str = "HTML Format";
+pub const RTF_NAME: &str = "Rich Text Format";
+
+/// What a connection tells the session, on the connection's thread. The sign-in's
+/// questions ([`Ask`]) come first, then [`connected`](Self::connected), and
+/// [`disconnected`](Self::disconnected) once, last.
+pub trait Handler: Ask + Send + 'static {
+    /// Signed in: the desktop's size and name. The surface's first steps follow as a
+    /// frame, then the first picture.
+    fn connected(&mut self, width: u32, height: u32, name: &str) {
+        let _ = (width, height, name);
+    }
+    /// What the connection can do, now that the server has shown it: at the start, and
+    /// whenever that changes.
+    fn capabilities(&mut self, caps: Capabilities) {
+        let _ = caps;
+    }
+    /// Steps for the GPU. One with an id is an update's last: acknowledge it once it
+    /// is on screen.
+    fn frame(&mut self, frame: GfxFrame) {
+        let _ = frame;
+    }
+    /// The desktop has a new size; the frame that follows makes its surface.
+    fn desktop_resized(&mut self, width: u32, height: u32) {
+        let _ = (width, height);
+    }
+    /// The desktop's screens, as the server reports them.
+    fn screens(&mut self, layout: &Layout) {
+        let _ = layout;
+    }
+    /// The pointer's shape.
+    fn pointer(&mut self, update: PointerUpdate<'_>) {
+        let _ = update;
+    }
+    /// The clipboard: formats are Windows', text UTF-16.
+    fn clipboard(&mut self, ev: ClipboardEvent<'_>) {
+        let _ = ev;
+    }
+    /// The keyboard's lights on the server: bit 0 scroll, 1 num, 2 caps lock.
+    fn keyboard_indicators(&mut self, flags: u16) {
+        let _ = flags;
+    }
+    fn bell(&mut self) {}
+    /// The session ended. Called once, last.
+    fn disconnected(&mut self, reason: EndReason) {
+        let _ = reason;
+    }
+}
+
+enum Command {
+    Input(InputEvent),
+    Offer(Vec<ClipFormat>),
+    Request(u32),
+    Respond(Option<Vec<u8>>),
+    Resize(u32, u32),
+    Layout(layout::Layout),
+    Ack(u32),
+    Show(bool),
+}
+
+struct Shared {
+    /// The socket again, for waiting on it and for ending it from another thread.
+    socket: OwnedFd,
+    wake: Wake,
+    stop: AtomicBool,
+    bytes_in: Arc<AtomicU64>,
+    stats: Mutex<Stats>,
+    caps: Mutex<Capabilities>,
+}
+
+/// A running connection. Dropping it ends the session and waits for its thread.
+pub struct SessionHandle {
+    tx: mpsc::Sender<Command>,
+    shared: Arc<Shared>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+/// Where connections start (see [`Session::start`]).
+pub struct Session;
+
+impl Session {
+    /// Sign in on `stream` and run the session, on a new thread. Returns at once: a
+    /// failure comes later, through [`Handler::disconnected`].
+    pub fn start<S, H>(stream: S, opts: Options, handler: H) -> io::Result<SessionHandle>
+    where
+        S: Read + Write + AsFd + Send + 'static,
+        H: Handler,
+    {
+        let transport = Transport::new(stream);
+        let shared = Arc::new(Shared {
+            socket: transport_fd(&transport)?,
+            wake: Wake::new()?,
+            stop: AtomicBool::new(false),
+            bytes_in: transport.count(),
+            stats: Mutex::new(Stats::default()),
+            caps: Mutex::new(Capabilities::NONE),
+        });
+        let (tx, rx) = mpsc::channel();
+        let theirs = shared.clone();
+        let thread = std::thread::Builder::new().name("rfb-session".into()).spawn(move || run(transport, opts, handler, rx, theirs))?;
+        Ok(SessionHandle { tx, shared, thread: Some(thread) })
+    }
+}
+
+fn transport_fd<S: AsFd>(transport: &Transport<S>) -> io::Result<OwnedFd> {
+    transport.get_ref().as_fd().try_clone_to_owned()
+}
+
+impl SessionHandle {
+    fn queue(&self, command: Command) -> bool {
+        let ok = self.tx.send(command).is_ok();
+        if ok {
+            self.shared.wake.wake();
+        }
+        ok
+    }
+    /// True once the thread has ended (after [`Handler::disconnected`]). Doesn't block.
+    pub fn is_finished(&self) -> bool {
+        self.thread.as_ref().is_none_or(|t| t.is_finished())
+    }
+}
+
+impl remote::Backend for SessionHandle {
+    /// What the server has shown so far: nothing but the picture and the input at the
+    /// start; [`Handler::capabilities`] says when that changes.
+    fn capabilities(&self) -> Capabilities {
+        *self.shared.caps.lock().unwrap()
+    }
+    fn send(&self, ev: InputEvent) -> bool {
+        self.queue(Command::Input(ev))
+    }
+    fn clipboard_offer(&self, formats: Vec<ClipFormat>) -> bool {
+        self.queue(Command::Offer(formats))
+    }
+    fn clipboard_request(&self, format: u32) -> bool {
+        self.queue(Command::Request(format))
+    }
+    fn clipboard_respond(&self, data: Option<Vec<u8>>) -> bool {
+        self.queue(Command::Respond(data))
+    }
+    fn resize_desktop(&self, width: u32, height: u32) -> bool {
+        self.queue(Command::Resize(width, height))
+    }
+    fn send_layout(&self, layout: &layout::Layout) -> bool {
+        self.queue(Command::Layout(layout.clone()))
+    }
+    fn ack_frame(&self, frame_id: u32) -> bool {
+        self.queue(Command::Ack(frame_id))
+    }
+    fn show_output(&self, shown: bool) -> bool {
+        self.queue(Command::Show(shown))
+    }
+    fn stats(&self) -> Stats {
+        Stats { bytes_in: self.shared.bytes_in.load(Ordering::Relaxed), ..*self.shared.stats.lock().unwrap() }
+    }
+    fn disconnect(&self) {
+        self.shared.stop.store(true, Ordering::SeqCst);
+        self.shared.wake.wake();
+        // A read in the middle of the sign-in, or of a rectangle, ends with the socket.
+        shut(self.shared.socket.as_fd());
+    }
+    fn join(mut self: Box<Self>) {
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+impl Drop for SessionHandle {
+    /// Ends the session and waits for the thread. Not to be run inside a [`Handler`]
+    /// call: the thread would wait for itself.
+    fn drop(&mut self) {
+        if let Some(t) = self.thread.take() {
+            remote::Backend::disconnect(self);
+            let _ = t.join();
+        }
+    }
+}
+
+/// The name of an encoding, for the statistics' "Codec" line.
+fn encoding_name(e: Option<i32>) -> &'static str {
+    match e {
+        Some(encoding::RAW) => "Raw",
+        Some(encoding::COPY_RECT) => "CopyRect",
+        Some(encoding::RRE) => "RRE",
+        Some(encoding::HEXTILE) => "Hextile",
+        Some(encoding::TIGHT) => "Tight",
+        Some(encoding::ZRLE) => "ZRLE",
+        Some(encoding::TIGHT_PNG) => "TightPNG",
+        _ => "-",
+    }
+}
+
+fn run<S: Read + Write, H: Handler>(transport: Transport<S>, opts: Options, mut handler: H, rx: mpsc::Receiver<Command>, shared: Arc<Shared>) {
+    let ended = match Connection::open(transport, &opts, &mut handler) {
+        Ok(c) => Driver::new(c, &shared).run(&mut handler, &rx),
+        Err(e) => Err(e),
+    };
+    let reason = match ended {
+        // Whatever it ended with, it ended because we said so.
+        _ if shared.stop.load(Ordering::SeqCst) => EndReason::Local,
+        Ok(()) => EndReason::Server { note: None, unexpected: true },
+        Err(Error::Cancelled) => EndReason::Local,
+        Err(e) => EndReason::Error(e.to_string()),
+    };
+    // No command is taken from here on: the callers are told so. And the server is
+    // told now, not when the handle goes: its copy of the socket would keep the
+    // connection open.
+    drop(rx);
+    shut(shared.socket.as_fd());
+    handler.disconnected(reason);
+}
+
+/// Our clipboard's answer to the server, being gathered format by format.
+enum Giving {
+    /// For the Extended Clipboard: the formats still to ask the session for (each with
+    /// its Windows number), and what came so far.
+    Formats(VecDeque<(Format, u32)>, Clip),
+    /// The text alone, for a server that takes text as it is copied.
+    Text,
+}
+
+/// What the server's clipboard holds, as far as we know.
+enum Theirs {
+    Nothing,
+    /// Text that came whole (ServerCutText).
+    Text(String),
+    /// Formats to ask for (the Extended Clipboard).
+    Formats(Formats),
+}
+
+struct Driver<'a, S> {
+    c: Connection<Transport<S>>,
+    shared: &'a Shared,
+    size: (u16, u16),
+    caps: Capabilities,
+    /// Our SetDesktopSize came back "prohibited": no more are sent.
+    prohibited: bool,
+    // Pacing.
+    shown: bool,
+    unacked: Option<u32>,
+    wanted: bool,
+    // Input.
+    buttons: u8,
+    at: (i32, i32),
+    wheel: [i32; 2],
+    /// Keys held, by scancode, with the keysym each was pressed with.
+    held: HashMap<u32, u32>,
+    /// The first half of a character outside the basic plane, by down and up.
+    high: [Option<u16>; 2],
+    leds: Option<Leds>,
+    keys_dropped: u64,
+    // The pointer.
+    cursors: u64,
+    cursor: Option<u64>,
+    // The clipboard.
+    ours: Vec<ClipFormat>,
+    giving: Option<Giving>,
+    theirs: Theirs,
+    list: u64,
+    asked: Option<u32>,
+    gfx_bytes: u64,
+}
+
+/// A command the server hasn't confirmed, or that RFB hasn't: dropped, as
+/// [`remote::Backend`] says. Anything else ends the session.
+fn dropped(r: Result<()>) -> Result<()> {
+    match r {
+        Err(Error::NotConfirmed(_) | Error::Ours(_)) => Ok(()),
+        other => other,
+    }
+}
+
+/// The keysym of a character (RFC 6143, 7.5.4; the community specification's "Keysyms"):
+/// Latin-1's are their own, the control keys have theirs, and any other character is
+/// its code with bit 24 set.
+fn keysym_of(c: u32) -> u32 {
+    match c {
+        0x08 | 0x09 | 0x0a | 0x0d | 0x1b => 0xff00 | c,
+        0x7f => 0xffff,
+        0x20..=0x7e | 0xa0..=0xff => c,
+        _ => 0x0100_0000 | c,
+    }
+}
+
+/// Windows' Unicode text (UTF-16, lines ending in CR LF, a NUL at its end) as ours.
+fn text_from_windows(data: &[u8]) -> String {
+    let units: Vec<u16> = data.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).take_while(|u| *u != 0).collect();
+    String::from_utf16_lossy(&units).replace("\r\n", "\n")
+}
+
+fn text_to_windows(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len() * 2 + 2);
+    let mut before = '\0';
+    for c in text.chars().filter(|c| *c != '\0') {
+        if c == '\n' && before != '\r' {
+            out.extend_from_slice(&[b'\r', 0]);
+        }
+        let mut units = [0u16; 2];
+        c.encode_utf16(&mut units).iter().for_each(|u| out.extend_from_slice(&u.to_le_bytes()));
+        before = c;
+    }
+    out.extend_from_slice(&[0, 0]);
+    out
+}
+
+/// The Extended Clipboard's format for one of Windows', by number or by name.
+fn format_of(f: &ClipFormat) -> Option<Format> {
+    match (f.id, f.name.as_deref()) {
+        (_, Some(HTML_NAME)) => Some(Format::Html),
+        (_, Some(RTF_NAME)) => Some(Format::Rtf),
+        (CF_UNICODETEXT, None) => Some(Format::Text),
+        (CF_DIBV5, None) => Some(Format::Dib),
+        _ => None,
+    }
+}
+
+/// And back, with the numbers we give.
+fn windows_format(f: Format) -> ClipFormat {
+    match f {
+        Format::Text => ClipFormat { id: CF_UNICODETEXT, name: None },
+        Format::Rtf => ClipFormat { id: RTF_ID, name: Some(RTF_NAME.into()) },
+        Format::Html => ClipFormat { id: HTML_ID, name: Some(HTML_NAME.into()) },
+        Format::Dib => ClipFormat { id: CF_DIBV5, name: None },
+    }
+}
+
+impl<'a, S: Read + Write> Driver<'a, S> {
+    fn new(c: Connection<Transport<S>>, shared: &'a Shared) -> Self {
+        Self {
+            size: c.size(),
+            c,
+            shared,
+            caps: Capabilities::NONE,
+            prohibited: false,
+            shown: true,
+            unacked: None,
+            wanted: false,
+            buttons: 0,
+            at: (0, 0),
+            wheel: [0; 2],
+            held: HashMap::new(),
+            high: [None; 2],
+            leds: None,
+            keys_dropped: 0,
+            cursors: 0,
+            cursor: None,
+            ours: Vec::new(),
+            giving: None,
+            theirs: Theirs::Nothing,
+            list: 0,
+            asked: None,
+            gfx_bytes: 0,
+        }
+    }
+
+    fn run<H: Handler>(mut self, handler: &mut H, rx: &mpsc::Receiver<Command>) -> Result<()> {
+        let (width, height) = self.size;
+        let transport = match (self.c.encrypted(), self.c.security()) {
+            (true, 19) => "TLS",
+            (true, _) => "RSA-AES",
+            (false, _) => "TCP",
+        };
+        self.shared.stats.lock().unwrap().transport = transport;
+        handler.connected(width.into(), height.into(), self.c.name());
+        handler.capabilities(self.caps);
+        handler.frame(self.c.desktop());
+        handler.clipboard(ClipboardEvent::Ready);
+        self.c.request_update(false)?;
+        loop {
+            if self.shared.stop.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            // What the other threads want, first: of several sizes asked for, the last.
+            let mut commands: Vec<Command> = rx.try_iter().collect();
+            let last_size = commands.iter().rposition(|c| matches!(c, Command::Resize(..)));
+            for (i, command) in commands.drain(..).enumerate() {
+                if matches!(command, Command::Resize(..)) && Some(i) != last_size {
+                    continue;
+                }
+                self.command(handler, command)?;
+            }
+            self.pace()?;
+            // Then one step of what the server sent, if it sent something.
+            let buffered = self.c.pending() || self.c.stream().is_some_and(|t| t.buffered() > 0);
+            if !buffered && !self.shared.wake.wait(self.shared.socket.as_fd()).map_err(Error::Io)? {
+                continue;
+            }
+            let before = self.shared.bytes_in.load(Ordering::Relaxed);
+            let in_update = self.c.in_update();
+            let event = self.c.advance()?;
+            if in_update || self.c.in_update() {
+                self.gfx_bytes += self.shared.bytes_in.load(Ordering::Relaxed) - before;
+            }
+            match event {
+                Some(Event::Closed) => return Ok(()),
+                Some(event) => self.event(handler, event)?,
+                None => {}
+            }
+            self.told(handler);
+        }
+    }
+
+    /// The counters, and what the connection can do, where either changed.
+    fn told<H: Handler>(&mut self, handler: &mut H) {
+        let (rectangles, last) = self.c.rectangles();
+        {
+            let mut stats = self.shared.stats.lock().unwrap();
+            (stats.gfx_commands, stats.gfx_bytes, stats.codec) = (rectangles, self.gfx_bytes, encoding_name(last));
+        }
+        let confirmed = self.c.confirmed();
+        let sizes = confirmed.desktop_size && !self.prohibited;
+        let rich = confirmed.clipboard.is_some_and(|caps| [Format::Rtf, Format::Html, Format::Dib].iter().any(|f| caps.formats.has(*f)));
+        let caps = Capabilities { resize: sizes, monitors: sizes, rich_clipboard: rich, ..Capabilities::NONE };
+        if caps != self.caps {
+            self.caps = caps;
+            *self.shared.caps.lock().unwrap() = caps;
+            handler.capabilities(caps);
+        }
+    }
+
+    /// The next request, when its turn has come: the last frame is on screen, and the
+    /// picture is shown.
+    fn pace(&mut self) -> Result<()> {
+        if self.wanted && self.shown && self.unacked.is_none() {
+            self.wanted = false;
+            self.c.request_update(true)?;
+        }
+        Ok(())
+    }
+
+    fn event<H: Handler>(&mut self, handler: &mut H, event: Event) -> Result<()> {
+        match event {
+            Event::Frame(frame) => {
+                if self.c.size() != self.size {
+                    self.size = self.c.size();
+                    handler.desktop_resized(self.size.0.into(), self.size.1.into());
+                }
+                // Every update, asked for or not, is followed by one request.
+                if frame.frame_id.is_some() {
+                    self.unacked = frame.frame_id;
+                    self.wanted = true;
+                }
+                handler.frame(frame);
+            }
+            Event::Bell => handler.bell(),
+            Event::CutText(text) => {
+                self.theirs = Theirs::Text(text);
+                self.list += 1;
+                handler.clipboard(ClipboardEvent::RemoteFormats(&[windows_format(Format::Text)]));
+            }
+            Event::ClipboardFormats(formats) => {
+                self.theirs = Theirs::Formats(formats);
+                self.list += 1;
+                let formats: Vec<ClipFormat> = formats.iter().map(windows_format).collect();
+                handler.clipboard(ClipboardEvent::RemoteFormats(&formats));
+            }
+            Event::Clipboard(clip) => {
+                if let Some(format) = self.asked.take() {
+                    let data = match format_of(&windows_format_by_id(format)) {
+                        Some(Format::Text) => clip.text.as_deref().map(text_to_windows),
+                        Some(Format::Rtf) => clip.rtf,
+                        Some(Format::Html) => clip.html,
+                        Some(Format::Dib) => clip.dib,
+                        None => None,
+                    };
+                    handler.clipboard(ClipboardEvent::RemoteData { format, data: data.as_deref(), list: self.list });
+                }
+            }
+            // Too long to keep: a request for it has failed, and nothing else is said.
+            Event::CutTextTooLong(_) => {
+                if let Some(format) = self.asked.take() {
+                    handler.clipboard(ClipboardEvent::RemoteData { format, data: None, list: self.list });
+                }
+            }
+            Event::ClipboardRequest(formats) => {
+                let wanted: VecDeque<(Format, u32)> = self.ours.iter().filter_map(|f| Some((format_of(f)?, f.id))).filter(|(f, _)| formats.has(*f)).collect();
+                self.giving = Some(Giving::Formats(wanted, Clip::default()));
+                self.give(handler)?;
+            }
+            Event::Cursor(shape) => {
+                let before = self.cursor.take();
+                if shape.width == 0 || shape.height == 0 {
+                    handler.pointer(PointerUpdate::Hidden);
+                } else {
+                    self.cursors += 1;
+                    let (id, width, height) = (self.cursors, shape.width.into(), shape.height.into());
+                    let source = PointerSource { width, height, xor_bpp: 32, xor_len: shape.bgra.len() as u32, and_len: 0 };
+                    let image = PointerImage { width, height, hotspot_x: shape.hot_x.into(), hotspot_y: shape.hot_y.into(), bgra: &shape.bgra, source };
+                    handler.pointer(PointerUpdate::New { id, image });
+                    handler.pointer(PointerUpdate::Set { id });
+                    self.cursor = Some(id);
+                }
+                if let Some(id) = before {
+                    handler.pointer(PointerUpdate::Free { id });
+                }
+            }
+            Event::Layout(layout) => {
+                if layout.cause == Cause::Us && layout.outcome == Outcome::Prohibited {
+                    self.prohibited = true;
+                }
+                handler.screens(&layout);
+            }
+            Event::Leds(leds) => {
+                self.leds = Some(leds);
+                handler.keyboard_indicators(u16::from(leds.scroll) | u16::from(leds.num) << 1 | u16::from(leds.caps) << 2);
+            }
+            Event::Closed => {}
+        }
+        Ok(())
+    }
+
+    /// Ask the session for the next format the server wants of our clipboard, or, with
+    /// all of them in hand, send them.
+    fn give<H: Handler>(&mut self, handler: &mut H) -> Result<()> {
+        match &mut self.giving {
+            Some(Giving::Formats(wanted, clip)) => match wanted.front() {
+                Some((_, id)) => handler.clipboard(ClipboardEvent::DataRequest { format: *id }),
+                None => {
+                    let clip = std::mem::take(clip);
+                    self.giving = None;
+                    dropped(self.c.clipboard_provide(&clip))?;
+                }
+            },
+            Some(Giving::Text) => handler.clipboard(ClipboardEvent::DataRequest { format: CF_UNICODETEXT }),
+            None => {}
+        }
+        Ok(())
+    }
+
+    fn command<H: Handler>(&mut self, handler: &mut H, command: Command) -> Result<()> {
+        match command {
+            Command::Input(ev) => self.input(ev),
+            Command::Ack(id) => {
+                if self.unacked == Some(id) {
+                    self.unacked = None;
+                }
+                Ok(())
+            }
+            Command::Show(shown) => {
+                self.shown = shown;
+                Ok(())
+            }
+            Command::Resize(width, height) => {
+                let side = |v: u32| v.clamp(1, MAX_SIDE) as u16;
+                let (width, height) = (side(width), side(height));
+                if self.prohibited || (width, height) == self.c.size() {
+                    return Ok(());
+                }
+                // One screen, the server's first where it has one: its number is kept.
+                let first = self.c.screens().first().copied().unwrap_or(Screen { id: 0, x: 0, y: 0, width, height, flags: 0 });
+                dropped(self.c.set_desktop_size(width, height, &[Screen { x: 0, y: 0, width, height, ..first }]))
+            }
+            Command::Layout(layout) => {
+                if self.prohibited {
+                    return Ok(());
+                }
+                // Our monitors as the desktop's screens, keeping the numbers of those
+                // the server has and numbering the new ones after them.
+                let known: Vec<Screen> = self.c.screens().to_vec();
+                let mut fresh = known.iter().map(|s| s.id).max().map_or(0, |id| id.wrapping_add(1));
+                let side = |v: i32| v.clamp(0, MAX_SIDE as i32) as u16;
+                let mut screens = Vec::new();
+                for (i, m) in layout.monitors.iter().enumerate() {
+                    let (id, flags) = known.get(i).map_or_else(
+                        || {
+                            fresh = fresh.wrapping_add(1);
+                            (fresh.wrapping_sub(1), 0)
+                        },
+                        |s| (s.id, s.flags),
+                    );
+                    screens.push(Screen { id, x: side(m.left - layout.desktop_left), y: side(m.top - layout.desktop_top), width: side(m.width()), height: side(m.height()), flags });
+                }
+                dropped(self.c.set_desktop_size(side(layout.desktop_width), side(layout.desktop_height), &screens))
+            }
+            Command::Offer(formats) => {
+                self.ours = formats;
+                self.giving = None;
+                let ours = Formats::of(&self.ours.iter().filter_map(format_of).collect::<Vec<_>>());
+                if self.c.confirmed().clipboard.is_some_and(|caps| caps.notify) {
+                    return dropped(self.c.clipboard_offer(ours));
+                }
+                // A server that isn't told what our clipboard holds is given its text.
+                if ours.has(Format::Text) {
+                    self.giving = Some(Giving::Text);
+                    self.give(handler)?;
+                }
+                Ok(())
+            }
+            Command::Respond(data) => {
+                match self.giving.take() {
+                    Some(Giving::Formats(mut wanted, mut clip)) => {
+                        match (wanted.pop_front(), data) {
+                            (Some((Format::Text, _)), Some(data)) => clip.text = Some(text_from_windows(&data)),
+                            (Some((Format::Rtf, _)), data) => clip.rtf = data,
+                            (Some((Format::Html, _)), data) => clip.html = data,
+                            (Some((Format::Dib, _)), data) => clip.dib = data,
+                            _ => {}
+                        }
+                        self.giving = Some(Giving::Formats(wanted, clip));
+                        self.give(handler)
+                    }
+                    Some(Giving::Text) => {
+                        let Some(text) = data.as_deref().map(text_from_windows) else { return Ok(()) };
+                        // Through the Extended Clipboard where the server takes text
+                        // unasked, at this length: it keeps every character.
+                        let unasked = self.c.confirmed().clipboard.filter(|caps| caps.provide && caps.formats.has(Format::Text)).map_or(0, |caps| caps.sizes[0]);
+                        if text.len() < unasked as usize {
+                            dropped(self.c.clipboard_provide(&Clip { text: Some(text), ..Clip::default() }))
+                        } else {
+                            self.c.cut_text(&text).map(|_| ())
+                        }
+                    }
+                    None => Ok(()),
+                }
+            }
+            Command::Request(format) => {
+                let failed = |handler: &mut H, list| handler.clipboard(ClipboardEvent::RemoteData { format, data: None, list });
+                match (&self.theirs, format_of(&windows_format_by_id(format))) {
+                    (Theirs::Text(text), Some(Format::Text)) => {
+                        let data = text_to_windows(text);
+                        handler.clipboard(ClipboardEvent::RemoteData { format, data: Some(&data), list: self.list });
+                    }
+                    (Theirs::Formats(formats), Some(wanted)) if formats.has(wanted) && self.asked.is_none() => match self.c.clipboard_request(Formats::of(&[wanted])) {
+                        Ok(()) => self.asked = Some(format),
+                        Err(Error::NotConfirmed(_)) => failed(handler, self.list),
+                        Err(e) => return Err(e),
+                    },
+                    _ => failed(handler, self.list),
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// A key, down or up, by scancode where the server takes them and else by keysym.
+    fn key(&mut self, scancode: u32, keysym: u32, down: bool) -> Result<()> {
+        let (code, extended) = ((scancode & 0xff) as u8, scancode & 0x100 != 0);
+        if self.c.confirmed().key_codes && (1..=0x7f).contains(&code) && scancode < 0x200 {
+            self.c.key_code(keysym, code, extended, down)
+        } else if keysym != 0 {
+            self.c.key(keysym, down)
+        } else {
+            // Neither a place the server takes nor a name: RFB has no message for it.
+            self.keys_dropped += 1;
+            Ok(())
+        }
+    }
+
+    fn tap(&mut self, scancode: u32, keysym: u32) -> Result<()> {
+        self.key(scancode, keysym, true)?;
+        self.key(scancode, keysym, false)
+    }
+
+    fn pointer(&mut self) -> Result<()> {
+        let (width, height) = self.c.size();
+        self.at = (self.at.0.clamp(0, i32::from(width) - 1), self.at.1.clamp(0, i32::from(height) - 1));
+        self.c.pointer(self.buttons, self.at.0, self.at.1)
+    }
+
+    fn button(&mut self, button: MouseButton, down: bool) -> Result<()> {
+        // RFC 6143, 7.5.5: bits 0 to 2 are left, middle and right; 3 to 6 the wheel;
+        // 7 is the eighth button, "back". A ninth has no bit.
+        let bit = match button {
+            MouseButton::Left => 1,
+            MouseButton::Middle => 2,
+            MouseButton::Right => 4,
+            MouseButton::X1 => 0x80,
+            MouseButton::X2 => return Ok(()),
+        };
+        self.buttons = if down { self.buttons | bit } else { self.buttons & !bit };
+        self.pointer()
+    }
+
+    fn input(&mut self, ev: InputEvent) -> Result<()> {
+        match ev {
+            InputEvent::Key { scancode, down: true, keysym, .. } => {
+                self.held.insert(scancode, keysym);
+                self.key(scancode, keysym, true)
+            }
+            // A release names the key as its press did, whatever the layout says now.
+            InputEvent::Key { scancode, down: false, keysym, .. } => {
+                let keysym = self.held.remove(&scancode).unwrap_or(keysym);
+                self.key(scancode, keysym, false)
+            }
+            // XK_Pause; QEMU's code for it is 0xc6.
+            InputEvent::Pause => self.tap(0x146, 0xff13),
+            InputEvent::Unicode { code, down } => {
+                let slot = usize::from(down);
+                let character = match code {
+                    0xd800..=0xdbff => {
+                        self.high[slot] = Some(code);
+                        return Ok(());
+                    }
+                    0xdc00..=0xdfff => match self.high[slot].take() {
+                        Some(high) => 0x10000 + ((u32::from(high) - 0xd800) << 10) + (u32::from(code) - 0xdc00),
+                        None => return Ok(()),
+                    },
+                    _ => u32::from(code),
+                };
+                self.c.key(keysym_of(character), down)
+            }
+            InputEvent::MouseMove { x, y } => {
+                self.at = (x, y);
+                self.pointer()
+            }
+            InputEvent::MouseButton { button, down, x, y } => {
+                self.at = (x, y);
+                self.button(button, down)
+            }
+            InputEvent::RelMove { dx, dy } => {
+                self.at = (self.at.0.saturating_add(dx), self.at.1.saturating_add(dy));
+                self.pointer()
+            }
+            InputEvent::RelButton { button, down } => self.button(button, down),
+            // A step of the wheel is a press and a release of its button: 4 up, 5 down,
+            // 6 left, 7 right.
+            InputEvent::Wheel { delta, horizontal } => {
+                let axis = usize::from(horizontal);
+                self.wheel[axis] += i32::from(delta);
+                while self.wheel[axis].abs() >= 120 {
+                    let forward = self.wheel[axis] > 0;
+                    self.wheel[axis] -= if forward { 120 } else { -120 };
+                    let bit = match (horizontal, forward) {
+                        (false, true) => 0x08,
+                        (false, false) => 0x10,
+                        (true, false) => 0x20,
+                        (true, true) => 0x40,
+                    };
+                    self.buttons |= bit;
+                    self.pointer()?;
+                    self.buttons &= !bit;
+                    self.pointer()?;
+                }
+                Ok(())
+            }
+            // RFB can't set a lock: where the server reports its lights, a lock that
+            // differs from ours is pressed once. Where it doesn't, nothing is known,
+            // and nothing done.
+            InputEvent::FocusIn { toggle_states } | InputEvent::SyncLocks { toggle_states } => {
+                let Some(mut leds) = self.leds else { return Ok(()) };
+                let locks: [(u16, &mut bool, u32, u32); 3] = [(1, &mut leds.scroll, 0x46, 0xff14), (2, &mut leds.num, 0x45, 0xff7f), (4, &mut leds.caps, 0x3a, 0xffe5)];
+                let mut taps = Vec::new();
+                for (bit, on, scancode, keysym) in locks {
+                    if (toggle_states & bit != 0) != *on {
+                        // (Taken as done, until the server's next report says otherwise.)
+                        *on = !*on;
+                        taps.push((scancode, keysym));
+                    }
+                }
+                self.leds = Some(leds);
+                taps.into_iter().try_for_each(|(scancode, keysym)| self.tap(scancode, keysym))
+            }
+        }
+    }
+}
+
+/// The format a number stands for, among those we give out.
+fn windows_format_by_id(id: u32) -> ClipFormat {
+    match id {
+        HTML_ID => windows_format(Format::Html),
+        RTF_ID => windows_format(Format::Rtf),
+        id => ClipFormat { id, name: None },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn characters_have_their_keysyms() {
+        assert_eq!(keysym_of('a' as u32), 0x61);
+        assert_eq!(keysym_of('é' as u32), 0xe9);
+        assert_eq!(keysym_of('\r' as u32), 0xff0d);
+        assert_eq!(keysym_of('\t' as u32), 0xff09);
+        assert_eq!(keysym_of(0x7f), 0xffff);
+        assert_eq!(keysym_of('€' as u32), 0x0100_20ac);
+        assert_eq!(keysym_of(0x1f600), 0x0101_f600);
+    }
+
+    #[test]
+    fn text_goes_to_windows_form_and_back() {
+        let windows = text_to_windows("a\nb\r\n€\u{1f600}");
+        let units: Vec<u16> = windows.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+        assert_eq!(units, [0x61, 0x0d, 0x0a, 0x62, 0x0d, 0x0a, 0x20ac, 0xd83d, 0xde00, 0]);
+        assert_eq!(text_from_windows(&windows), "a\nb\n€\u{1f600}");
+        // Up to the NUL, and an odd byte at the end is left out.
+        assert_eq!(text_from_windows(&[b'x', 0, 0, 0, b'y', 0]), "x");
+        assert_eq!(text_from_windows(&[b'x', 0, b'y']), "x");
+    }
+
+    #[test]
+    fn clipboard_formats_map_both_ways() {
+        for f in Format::ALL {
+            assert_eq!(format_of(&windows_format(f)), Some(f));
+            assert_eq!(format_of(&windows_format_by_id(windows_format(f).id)), Some(f));
+        }
+        // Another program's number for HTML: the name decides.
+        assert_eq!(format_of(&ClipFormat { id: 0xC123, name: Some(HTML_NAME.into()) }), Some(Format::Html));
+        // Windows' older bitmap, plain text and what we don't know: not ours.
+        for id in [1, 8, 0xC050] {
+            assert_eq!(format_of(&ClipFormat { id, name: None }), None);
+        }
+    }
+}

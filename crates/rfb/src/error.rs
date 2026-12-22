@@ -1,0 +1,61 @@
+//! Why a connection failed, in words for the user.
+
+/// What ends an RFB connection. Every text is a whole sentence part for the session's
+/// "the connection ended: …" line; none guesses at what the server meant.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// The transport failed underneath (a reset, a timeout).
+    #[error("the connection to the server broke ({0})")]
+    Io(#[from] std::io::Error),
+    /// The server closed the connection; `0` says what we were reading.
+    #[error("the server closed the connection ({0})")]
+    Closed(&'static str),
+    /// The server sent what RFB doesn't allow, or what we never asked for. RFB messages
+    /// carry no length, so nothing after it can be read: the session ends here.
+    #[error("the server didn't follow the RFB protocol: {0}")]
+    Protocol(String),
+    /// The server refused the connection, in its own words (RFC 6143, 7.1.2 and 7.1.3).
+    #[error("the server refused the connection: {0}")]
+    Refused(String),
+    /// The server and this client share no security type we may use. `offered` is what
+    /// the server listed (VeNCrypt's own list, when it was the type), `why` what stands in
+    /// the way of each.
+    #[error("no way to sign in that both sides accept: {why}")]
+    NoSecurity { offered: Vec<u32>, why: String },
+    /// TLS couldn't be set up, in OpenSSL's words.
+    #[error("the encrypted connection couldn't be set up ({0})")]
+    Tls(String),
+    /// The server's certificate didn't verify and the user didn't accept it.
+    #[error("the server's certificate wasn't accepted")]
+    Untrusted,
+    /// The server's RSA key wasn't accepted.
+    #[error("the server's key wasn't accepted")]
+    KeyUntrusted,
+    /// The name or the password doesn't fit the sign-in's message.
+    #[error("the name or the password is too long: {0}")]
+    Credentials(String),
+    /// The server turned the sign-in down (a wrong password, mostly), in its own words.
+    /// RFB has no second try: a new connection is one.
+    #[error("the server didn't accept the sign-in: {0}")]
+    SignIn(String),
+    /// The user gave up at a question of the sign-in.
+    #[error("the sign-in was cancelled")]
+    Cancelled,
+    /// A message of an extension, where the server hasn't shown it has the extension:
+    /// nothing was sent. The caller's to avoid (`Connection::confirmed`).
+    #[error("the server hasn't said it takes {0}")]
+    NotConfirmed(&'static str),
+    /// What we were asked to send isn't something RFB has: nothing was sent.
+    #[error("rustytsc would have sent what the RFB protocol doesn't allow: {0}")]
+    Ours(String),
+    /// The desktop is larger than we draw.
+    #[error("the server's desktop is {width}×{height} pixels, more than rustytsc draws ({max_side} a side, {max_pixels} in all)")]
+    TooLarge { width: u32, height: u32, max_side: u32, max_pixels: u64 },
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// A protocol violation, with its text.
+pub(crate) fn protocol<T>(text: impl Into<String>) -> Result<T> {
+    Err(Error::Protocol(text.into()))
+}

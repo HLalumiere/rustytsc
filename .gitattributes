@@ -2,3 +2,5 @@
 * text=auto eol=lf
 # .rdp test fixtures are UTF-16/CRLF byte-exact samples; never convert them
 *.rdp binary
+# Recorded RFB streams: a server's bytes, exactly
+crates/rfb/tests/streams/*.bin binary
