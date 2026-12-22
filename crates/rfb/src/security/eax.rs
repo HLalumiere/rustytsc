@@ -96,6 +96,10 @@ impl<S> AesStream<S> {
     pub(crate) fn new(inner: S, sending: Key, receiving: Key) -> Self {
         Self { inner, sending, receiving, sent: 0, received: 0, plain: Vec::new(), at: 0 }
     }
+    pub(crate) fn get_ref(&self) -> &S {
+        &self.inner
+    }
+
     /// The stream underneath again, if nothing decrypted is left unread (the types
     /// that encrypt the sign-in alone).
     pub(crate) fn into_inner(self) -> Option<S> {

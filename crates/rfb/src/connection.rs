@@ -181,6 +181,20 @@ impl<S: Read + Write> Connection<S> {
         }
     }
 
+    /// The stream under the security type's layers: for its owner to set a timeout on,
+    /// or to close from another thread. `None` once a failure took the stream away.
+    pub fn stream(&self) -> Option<&S> {
+        self.wire.stream().inner()
+    }
+
+    /// SetEncodings again (RFC 6143, 7.5.2), with these alone and in this order: a
+    /// narrower choice than [`ENCODINGS`], for a tool or a test. What isn't one of ours
+    /// is left out: we ask for nothing we don't decode.
+    pub fn prefer(&mut self, encodings: &[i32]) -> Result<()> {
+        let ours: Vec<i32> = encodings.iter().copied().filter(|e| ENCODINGS.contains(e)).collect();
+        self.wire.send(&client::set_encodings(&ours))
+    }
+
     /// FramebufferUpdateRequest for the whole desktop (RFC 6143, 7.5.3): `incremental`
     /// for what changed since the last update, else all of it.
     pub fn request_update(&mut self, incremental: bool) -> Result<()> {

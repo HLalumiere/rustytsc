@@ -13,6 +13,10 @@ publish = false
 # scripts; this crate's own tests always have it.
 testserver = []
 
+[[example]]
+name = "probe"
+required-features = ["testserver"]
+
 [dependencies]
 # The session's own types: the picture goes out as `remote::GfxOp`s.
 remote = { path = "../remote" }

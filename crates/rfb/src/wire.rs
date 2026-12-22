@@ -20,6 +20,9 @@ impl<S> Wire<S> {
     pub(crate) fn stream_mut(&mut self) -> &mut S {
         &mut self.stream
     }
+    pub(crate) fn stream(&self) -> &S {
+        &self.stream
+    }
     pub(crate) fn into_inner(self) -> S {
         self.stream
     }

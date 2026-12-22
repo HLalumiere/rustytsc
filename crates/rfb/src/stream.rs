@@ -94,6 +94,16 @@ fn one_line(name: &openssl::x509::X509NameRef) -> String {
 }
 
 impl<S: Read + Write> Stream<S> {
+    /// The stream under the layers, while there is one.
+    pub(crate) fn inner(&self) -> Option<&S> {
+        match self {
+            Stream::Plain(s) => Some(s),
+            Stream::Tls(s) => Some(s.get_ref()),
+            Stream::Aes(s) => Some(s.get_ref()),
+            Stream::Gone => None,
+        }
+    }
+
     /// Whether the session's bytes are encrypted.
     pub fn encrypted(&self) -> bool {
         matches!(self, Stream::Tls(_) | Stream::Aes(_))

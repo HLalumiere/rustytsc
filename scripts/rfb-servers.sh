@@ -1,0 +1,227 @@
+#!/usr/bin/env bash
+# Check the RFB crate against the VNC servers on this machine: TigerVNC's Xvnc, on a
+# display of its own, and x11vnc serving that same display. Each case signs in one way
+# or reads the screen through one encoding; a still screen must give one picture
+# whatever the encoding. A server that isn't installed is skipped.
+#
+#   scripts/rfb-servers.sh [-v] [CASE...]     -v prints each probe's lines
+#
+# Needs: tigervnc-standalone-server (Xtigervnc, vncpasswd), x11vnc, openssl, xmessage,
+# xsetroot, xwininfo; ffmpeg and ffplay for a picture of many colours (else skipped).
+# Everything listens on this machine alone, and is stopped at the end.
+set -u
+cd "$(dirname "$0")/.."
+verbose=0
+[ "${1:-}" = "-v" ] && { verbose=1; shift; }
+only=("$@")
+
+display="${RFB_DISPLAY:-77}"
+port=$((5900 + display))
+port2=$((port + 100))
+dir="$(mktemp -d)"
+pids=()
+failed=0
+passed=0
+cleanup() {
+    for pid in "${pids[@]:-}"; do [ -n "$pid" ] && kill "$pid" 2>/dev/null; done
+    rm -rf "$dir"
+}
+trap cleanup EXIT
+
+have() { command -v "$1" >/dev/null 2>&1; }
+have Xtigervnc || { echo "skipped: no Xtigervnc (tigervnc-standalone-server)"; exit 0; }
+
+scripts/cargo.sh build -q -p rfb --features testserver --example probe || exit 1
+probe="${CARGO_TARGET_DIR:-$HOME/.cache/rustytsc/target}/debug/examples/probe"
+
+wanted() {
+    [ ${#only[@]} -eq 0 ] && return 0
+    for c in "${only[@]}"; do [ "$c" = "$1" ] && return 0; done
+    return 1
+}
+# case NAME: say which case the checks that follow belong to.
+current=""
+case_() { current="$1"; }
+ok() { passed=$((passed + 1)); echo "ok    $current: $1"; }
+bad() { failed=$((failed + 1)); echo "FAIL  $current: $1"; [ -n "${2:-}" ] && echo "$2" | sed 's/^/        /'; }
+# expect WHAT PATTERN OUTPUT: the probe's lines hold the pattern.
+expect() { if grep -qE -- "$2" <<<"$3"; then ok "$1"; else bad "$1 (no line like: $2)" "$3"; fi; }
+refuse() { if grep -qE -- "$2" <<<"$3"; then bad "$1 (a line like: $2)" "$3"; else ok "$1"; fi; }
+# run ADDRESS-PORT ARGS...: one probe, its lines on stdout.
+run() {
+    local p="$1"; shift
+    local out; out="$("$probe" "127.0.0.1:$p" --quiet 700 "$@" 2>&1)"
+    [ "$verbose" = 1 ] && echo "$out" | sed 's/^/      | /' >&2
+    echo "$out"
+}
+hash_of() { sed -n 's/^picture: .* SHA-256 //p' <<<"$1"; }
+
+xvnc_pid=""
+picture=1
+# xvnc OPTIONS...: the server anew, with a still screen: a plaid root, a window with
+# text and buttons, and a picture of many colours.
+xvnc() {
+    stop_xvnc
+    Xtigervnc ":$display" -rfbport "$port" -localhost=1 -geometry 800x600 -depth 24 -desktop "probe desktop" -noreset "$@" >"$dir/xvnc.log" 2>&1 &
+    xvnc_pid=$!; pids+=("$xvnc_pid")
+    for _ in $(seq 50); do DISPLAY=":$display" xdpyinfo >/dev/null 2>&1 && break; sleep 0.1; done
+    kill -0 "$xvnc_pid" 2>/dev/null || { echo "Xvnc didn't start:"; tail -5 "$dir/xvnc.log"; exit 1; }
+    DISPLAY=":$display" xsetroot -mod 5 7 -fg '#a03020' -bg '#205080'
+    message
+    if [ "$picture" = 1 ] && have ffplay && [ -f "$dir/picture.png" ]; then
+        DISPLAY=":$display" SDL_VIDEODRIVER=x11 ffplay -loglevel error -noborder -left 380 -top 20 "$dir/picture.png" >/dev/null 2>&1 &
+        pids+=($!)
+    fi
+    sleep 1.5
+}
+stop_xvnc() {
+    [ -n "$xvnc_pid" ] && { kill "$xvnc_pid" 2>/dev/null; wait "$xvnc_pid" 2>/dev/null; xvnc_pid=""; }
+}
+message_pid=""
+message() {
+    DISPLAY=":$display" xmessage -geometry 500x200+60+330 -buttons one:11,two:22,three:33 -default three \
+        "A window with some text in it, for the encodings to chew on." >/dev/null 2>&1 &
+    message_pid=$!; pids+=("$message_pid")
+}
+
+have ffmpeg && ffmpeg -loglevel error -y -f lavfi -i mandelbrot=size=400x300 -frames:v 1 "$dir/picture.png"
+printf 'secret12\n' | vncpasswd -f >"$dir/passwd" 2>/dev/null
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
+    -keyout "$dir/key.pem" -out "$dir/cert.pem" 2>/dev/null
+openssl genrsa -out "$dir/rsa.pem" 2048 2>/dev/null
+
+# --- Xvnc, no sign-in: every encoding, one picture ---------------------------------
+if wanted encodings; then
+    case_ encodings
+    xvnc -SecurityTypes None
+    first=""
+    for e in 0 2 5 16 7; do
+        out="$(run "$port" --allow-none --encodings "$e")"
+        expect "encoding $e signs in" "^signed in: RFB V3_8, None" "$out"
+        h="$(hash_of "$out")"
+        [ -z "$first" ] && first="$h"
+        if [ -n "$h" ] && [ "$h" = "$first" ]; then ok "encoding $e gives the picture"; else bad "encoding $e gives another picture ($h, not $first)" "$out"; fi
+    done
+    out="$(run "$port" --allow-none)"
+    if [ "$(hash_of "$out")" = "$first" ]; then ok "our own order of encodings gives the picture"; else bad "our own order gives another picture" "$out"; fi
+    out="$(run "$port")"
+    expect "None isn't taken unless allowed" "^ended: .*None" "$out"
+fi
+
+# --- Xvnc, VNC authentication -----------------------------------------------------
+if wanted vncauth; then
+    case_ vncauth
+    xvnc -SecurityTypes VncAuth -PasswordFile "$dir/passwd"
+    out="$(run "$port" --password secret12)"
+    expect "the right password signs in" "^signed in: RFB V3_8, VNC authentication.*not encrypted" "$out"
+    expect "and a picture follows" "^picture: [1-9]" "$out"
+    out="$(run "$port" --password wrong)"
+    expect "the wrong password is refused with the server's words" "^ended: the server didn't accept the sign-in" "$out"
+fi
+
+# --- Xvnc as it comes (its own list of types), with a password ---------------------
+if wanted default; then
+    case_ default
+    xvnc -PasswordFile "$dir/passwd"
+    out="$(run "$port" --password secret12)"
+    expect "TigerVNC's own list signs in" "^signed in: " "$out"
+    [ "$verbose" = 1 ] || grep -E "^signed in" <<<"$out" | sed 's/^/        /'
+fi
+
+# --- Xvnc, VeNCrypt's X509 types --------------------------------------------------
+if wanted x509; then
+    case_ x509
+    xvnc -SecurityTypes X509Vnc -PasswordFile "$dir/passwd" -X509Cert "$dir/cert.pem" -X509Key "$dir/key.pem"
+    out="$(run "$port" --password secret12)"
+    expect "a certificate nothing vouches for is shown" "^certificate: .*CN ?= ?localhost" "$out"
+    expect "and not accepted on its own" "^ended: " "$out"
+    out="$(run "$port" --password secret12 --trust)"
+    expect "accepted by the user, X509Vnc signs in, encrypted" "^signed in: RFB V3_8, VeNCrypt.*X509Vnc.*, encrypted" "$out"
+    expect "and a picture follows" "^picture: [1-9]" "$out"
+    out="$(run "$port" --password secret12 --root "$dir/cert.pem")"
+    refuse "with its authority among our roots nobody is asked" "^certificate:" "$out"
+    expect "and it signs in" "^signed in: .*X509Vnc.*, encrypted" "$out"
+    out="$(run "$port" --password wrong --trust)"
+    expect "the wrong password inside TLS is refused" "^ended: the server didn't accept the sign-in" "$out"
+
+    xvnc -SecurityTypes X509None -X509Cert "$dir/cert.pem" -X509Key "$dir/key.pem"
+    out="$(run "$port" --allow-none --root "$dir/cert.pem")"
+    expect "X509None signs in, encrypted" "^signed in: .*X509None.*, encrypted" "$out"
+    expect "and a picture follows" "^picture: [1-9]" "$out"
+fi
+
+# --- Xvnc, the RSA-AES types ------------------------------------------------------
+if wanted ra2; then
+    case_ ra2
+    xvnc -SecurityTypes RA2 -PasswordFile "$dir/passwd" -RSAKey "$dir/rsa.pem"
+    out="$(run "$port" --password secret12)"
+    expect "the server's key is shown" "^server key: 2048 bits" "$out"
+    expect "and not accepted on its own" "^ended: " "$out"
+    out="$(run "$port" --password secret12 --trust)"
+    expect "accepted by the user, RA2 signs in, encrypted" "^signed in: RFB V3_8, RA2 .*, encrypted" "$out"
+    expect "and a picture follows" "^picture: [1-9]" "$out"
+    out="$(run "$port" --password wrong --trust)"
+    expect "the wrong password is refused" "^ended: the server didn't accept the sign-in" "$out"
+
+    xvnc -SecurityTypes RA2ne -PasswordFile "$dir/passwd" -RSAKey "$dir/rsa.pem"
+    out="$(run "$port" --password secret12 --trust)"
+    expect "RA2ne signs in, the session not encrypted" "^signed in: RFB V3_8, RA2ne .*not encrypted" "$out"
+    expect "and a picture follows" "^picture: [1-9]" "$out"
+
+    xvnc -SecurityTypes RA2_256 -PasswordFile "$dir/passwd" -RSAKey "$dir/rsa.pem"
+    out="$(run "$port" --password secret12 --trust)"
+    expect "the 256-bit variant alone: nothing of ours, and said so" "^ended: " "$out"
+    [ "$verbose" = 1 ] || grep -E "^ended" <<<"$out" | sed 's/^/        /'
+fi
+
+# --- Xvnc, a key and a click ------------------------------------------------------
+if wanted input; then
+    case_ input
+    # Without the picture: its window takes the keyboard for itself.
+    picture=0
+    xvnc -SecurityTypes None
+    picture=1
+    # A window that prints what reaches it. The pointer goes into it first: with no
+    # window manager, the keys go where the pointer is.
+    DISPLAY=":$display" xev -geometry 200x200+20+20 >"$dir/xev.log" 2>&1 &
+    xev=$!; pids+=("$xev")
+    sleep 0.7
+    out="$(run "$port" --allow-none --click 120,130 --key 0xff0d)"
+    sleep 0.3
+    kill "$xev" 2>/dev/null
+    seen="$(grep -A3 -E '^(Button|Key)(Press|Release) event' "$dir/xev.log")"
+    expect "the click arrives where it was aimed" "^ButtonPress event" "$seen"
+    expect "at that place, with the left button" "root:\(120,130\).*" "$(grep -A2 '^ButtonPress event' "$dir/xev.log")"
+    expect "and is released" "^ButtonRelease event" "$seen"
+    expect "the key arrives as Return" "keysym 0xff0d, Return" "$(grep -A3 '^KeyPress event' "$dir/xev.log")"
+    expect "and is released" "^KeyRelease event" "$seen"
+fi
+
+# --- x11vnc, serving the same display ---------------------------------------------
+if wanted x11vnc; then
+    case_ x11vnc
+    if ! have x11vnc; then
+        echo "skipped x11vnc: not installed"
+    else
+        xvnc -SecurityTypes None
+        # (x11vnc gives up where it sees a Wayland session around it.)
+        env -u WAYLAND_DISPLAY -u XDG_SESSION_TYPE x11vnc -display ":$display" -rfbport "$port2" -localhost -rfbauth "$dir/passwd" -forever -shared -nocursor -noxdamage -quiet >"$dir/x11vnc.log" 2>&1 &
+        x11=$!; pids+=("$x11")
+        for _ in $(seq 50); do (exec 3<>"/dev/tcp/127.0.0.1/$port2") 2>/dev/null && break; sleep 0.1; done
+        first=""
+        for e in 0 2 5 16 7; do
+            out="$(run "$port2" --password secret12 --encodings "$e")"
+            expect "encoding $e signs in" "^signed in: RFB V3_8, VNC authentication" "$out"
+            h="$(hash_of "$out")"
+            [ -z "$first" ] && first="$h"
+            if [ -n "$h" ] && [ "$h" = "$first" ]; then ok "encoding $e gives the picture"; else bad "encoding $e gives another picture ($h, not $first)" "$out"; fi
+        done
+        out="$(run "$port2" --password wrong)"
+        expect "the wrong password is refused" "^ended: the server didn't accept the sign-in" "$out"
+        kill "$x11" 2>/dev/null
+    fi
+fi
+
+echo
+echo "$passed passed, $failed failed"
+[ "$failed" = 0 ]
