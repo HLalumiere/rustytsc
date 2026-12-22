@@ -1075,6 +1075,7 @@ fn run(args: &[String]) -> Result<usize, String> {
     testserver::check_port()?;
     let mut catalogue = Catalogue::load(Path::new(CATALOGUE))?;
     catalogue.fill_test_server_logs(&testserver::TestServer::host());
+    catalogue.fill_steps(&std::env::current_dir().map_err(|e| e.to_string())?);
     let catalogue = catalogue;
     let work = PathBuf::from(WORK);
     std::fs::create_dir_all(work.join("logs")).map_err(|e| e.to_string())?;

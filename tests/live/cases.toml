@@ -8,7 +8,8 @@
 #
 # Every file starts with `full address` (the host the runner asked for) and, when one was
 # entered, the gateway; `rdp` adds keys ("name" = "type:value"), `raw` adds lines as they
-# are. Values may use {host}, {gateway}, {monitors} and {monitors_subset}.
+# are. Values may use {host}, {gateway}, {monitors} and {monitors_subset}; steps, {repo}
+# (this repository's folder).
 # `requires` names capabilities (rustytsc-session --capabilities, plus the runner's
 # gpu-decode, release-build, system-freerdp, gateway, monitors2, monitors3, not-built);
 # a missing one skips the case with the reason.
@@ -1721,7 +1722,7 @@ launcher = true
 shared_instance = true
 args = ["/edit"]
 expect = [
-    { see = "The command ends at once and brings this case's dialog forward; no second one.", do = ["Before: close every other rustytsc window.", "From the repository folder:", "$ ~/.cache/rustytsc/target/debug/rustytsc /edit local/livetest/U7.rdp"] },
+    { see = "The command ends at once and brings this case's dialog forward; no second one.", do = ["Before: close every other rustytsc window.", "In a terminal:", "$ cd '{repo}'", "$ ~/.cache/rustytsc/target/debug/rustytsc /edit local/livetest/U7.rdp"] },
     { see = "It ends at once and opens a second dialog, with your usual settings.", do = ["$ ~/.cache/rustytsc/target/debug/rustytsc", "Close that dialog."] },
     "The first dialog connects.",
 ]
@@ -1762,7 +1763,7 @@ args = ["--connect=U9"]
 env = { XDG_DATA_HOME = "local/livetest/directory-data" }
 expect = [
     "U9 connects without the connection dialog.",
-    { see = "--list prints U9 and its computer, asking no password.", do = ["From the repository folder:", "$ XDG_DATA_HOME=local/livetest/directory-data ~/.cache/rustytsc/target/debug/rustytsc --list"] },
+    { see = "--list prints U9 and its computer, asking no password.", do = ["In a terminal:", "$ cd '{repo}'", "$ XDG_DATA_HOME=local/livetest/directory-data ~/.cache/rustytsc/target/debug/rustytsc --list"] },
     { see = "An error says nothing is called \"Nope\".", do = ["The same with --connect=Nope."], then = ["Close the error, then the session."] },
 ]
 require_log = ["before: rustytsc --import=", "1 connection added.", "session 1: connected"]
@@ -2444,7 +2445,8 @@ expect = [
     { see = "Its picture is 1:1: the connection bar and the server's icon are sharp, no black bars.", do = ["Point at the top edge for the bar; move the pointer (the icon follows)."] },
 ]
 
-# Review 2026-12-19 #110 (both dialogs come back) and #83 (tooltips on WSLg).
+# Review 2026-12-19 #110 (no dialog stays hidden for good; only the first comes back, the
+# user, 2026-12-21) and #83 (tooltips on WSLg).
 [[case]]
 id = "U28"
 area = "launcher"
@@ -2459,7 +2461,7 @@ expect = [
     { see = "The tooltip goes; nothing stays where it was.", do = ["Hover Connect until its tooltip shows, then drag the dialog away by its title bar."] },
     { see = "The dialog hides behind the manager.", do = ["Type one.invalid as the computer; Connections…"] },
     { see = "A second dialog opens, and hides in its turn.", do = ["☰ › New Connection Dialog; type two.invalid; Connections…"] },
-    { see = "Both dialogs come back, one.invalid and two.invalid still typed.", do = ["Close the manager."], then = ["Close both dialogs."] },
+    { see = "Only the first dialog comes back, one.invalid still typed.", do = ["Close the manager."], then = ["Close the dialog."] },
 ]
 
 # Review 2026-12-20: a password changed elsewhere is never written over, and the copy
@@ -2477,7 +2479,7 @@ before = ["--import={file}"]
 args = ["--manager"]
 env = { XDG_DATA_HOME = "local/livetest/directory-data" }
 expect = [
-    { see = "It says the directory's password is set.", do = ["With the manager open, in another terminal, from the repository folder (any password, twice):", "$ XDG_DATA_HOME=local/livetest/directory-data ~/.cache/rustytsc/target/debug/rustytsc --directory-password"] },
+    { see = "It says the directory's password is set.", do = ["With the manager open, in another terminal (any password, twice):", "$ cd '{repo}'", "$ XDG_DATA_HOME=local/livetest/directory-data ~/.cache/rustytsc/target/debug/rustytsc --directory-password"] },
     { see = "\"The directory's password changed meanwhile\": Save a Copy… or Reload, no Keep Mine.", do = ["In the manager: + › New Group \"Mine\"."] },
     { see = "It names the copy, which only your desktop keyring opens; Mine is gone from the tree.", do = ["Save a Copy…"] },
     { see = "The copy comes in without asking a password: Mine is back.", do = ["☰ › Import Files… › the copy (in local/livetest/directory-data/rustytsc); Keep Both."], then = ["Close the manager."] },

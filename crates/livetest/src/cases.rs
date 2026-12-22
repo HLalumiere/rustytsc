@@ -494,6 +494,18 @@ impl Catalogue {
         }
     }
 
+    /// `{repo}` in the steps, filled with the repository this run uses: a command to copy
+    /// must reach this run's folders from any terminal, not those of another checkout
+    /// (U29's changed the main checkout's directory instead, 2026-12-21).
+    pub fn fill_steps(&mut self, repo: &Path) {
+        let repo = repo.display().to_string();
+        for check in self.cases.iter_mut().flat_map(|c| c.expect.iter_mut()) {
+            for step in check.steps.iter_mut().chain(check.then.iter_mut()) {
+                *step = step.replace("{repo}", &repo);
+            }
+        }
+    }
+
     /// Read `path`.
     pub fn load(path: &Path) -> Result<Self, String> {
         Self::parse(&std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?)
@@ -621,6 +633,26 @@ mod tests {
                 assert!(line.starts_with("$ ") || line.chars().count() <= 100, "{}: over 100 characters: {line}", case.id);
             }
         }
+    }
+
+    /// Commands to copy name this run's repository, and no step leaves which one open.
+    #[test]
+    fn steps_name_the_repository() {
+        let mut c = catalogue();
+        let lines = |c: &Catalogue| c.cases.iter().flat_map(|c| c.expect.iter().flat_map(|e| e.lines())).map(|(_, l)| l).collect::<Vec<_>>();
+        assert!(!lines(&c).iter().any(|l| l.contains("repository folder")));
+        // A command with a path in local/ comes after a cd there, in the same check.
+        for case in &c.cases {
+            for check in &case.expect {
+                let commands: Vec<_> = check.lines().into_iter().map(|(_, l)| l).filter(|l| l.starts_with("$ ")).collect();
+                if commands.iter().any(|l| l.contains("local/livetest")) {
+                    assert_eq!(commands[0], "$ cd '{repo}'", "{}", case.id);
+                }
+            }
+        }
+        c.fill_steps(Path::new("/x/y"));
+        assert!(lines(&c).iter().any(|l| l == "$ cd '/x/y'"));
+        assert!(!lines(&c).iter().any(|l| l.contains("{repo}")));
     }
 
     #[test]

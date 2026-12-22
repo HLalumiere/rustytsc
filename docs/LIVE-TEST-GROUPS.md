@@ -510,6 +510,7 @@ The whole live test in run order: 88 groups, one connection each. Each group lis
 
 ## 86. `two-dialogs`: two dialogs behind the manager, and tooltips
 - Setup: a plain `rustytsc`; nothing connects.
+- Without anyone, in part: scripts/launcher-smoke.sh: U28's dialogs.
 - Needs you, in order:
   1. **U28** Two dialogs behind the manager, and tooltips
 
