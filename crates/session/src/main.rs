@@ -37,6 +37,7 @@ mod cursor;
 mod desktop;
 mod events;
 mod flags;
+mod gateway;
 mod keymap;
 mod keyring;
 mod launcher;
@@ -293,7 +294,11 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
     if opts.list_devices {
-        print!("{}", outputs::device_listing(&app.outputs(), &freerdp::devices::present_usb()));
+        let usb: Vec<_> = freerdp::devices::present_usb()
+            .iter()
+            .map(|d| outputs::UsbLine { vid: d.vid, pid: d.pid, local: freerdp::devices::kept_local(d), name: d.name.clone() })
+            .collect();
+        print!("{}", outputs::device_listing(&app.outputs(), &usb));
         return Ok(ExitCode::SUCCESS);
     }
     if opts.capabilities {

@@ -870,11 +870,6 @@ impl App {
         self.set_remote_app_layout(plan.layout, selected);
     }
 
-    /// RDP's own handle, when the connection is RDP's: for RemoteApp's commands.
-    fn rdp(&self) -> Option<&freerdp::SessionHandle> {
-        self.session.as_ref()?.as_any().downcast_ref()
-    }
-
     /// An event the session's shared code doesn't know: what only one protocol sends.
     /// RDP's are RemoteApp's, run only for a connection that has RemoteApp, as its
     /// capabilities say.
@@ -1277,8 +1272,8 @@ impl App {
         if crate::flags::debug("rail") {
             rail_log!("sending {c:?}");
         }
-        if let Some(s) = self.rdp() {
-            s.rail(c);
+        if let Some(s) = self.session.as_deref() {
+            crate::bridge::command(s, crate::bridge::RdpCommand::Rail(c));
         }
     }
 

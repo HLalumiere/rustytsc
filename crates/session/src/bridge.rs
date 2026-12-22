@@ -28,6 +28,22 @@ pub enum RdpEvent {
     Rail(freerdp::RailEvent),
 }
 
+/// What only RDP is told from the Wayland thread ([`command`] sends it).
+#[derive(Debug)]
+pub enum RdpCommand {
+    /// RemoteApp: a command for a window or the channel.
+    Rail(freerdp::RailCommand),
+}
+
+/// Send `c` to `session` when it is RDP's; no other protocol's session has a use for
+/// it. False if it wasn't sent (not RDP's, or the session has ended).
+pub fn command(session: &dyn remote::Backend, c: RdpCommand) -> bool {
+    let Some(s) = session.as_any().downcast_ref::<freerdp::SessionHandle>() else { return false };
+    match c {
+        RdpCommand::Rail(c) => s.rail(c),
+    }
+}
+
 /// The handler behind the session: state for prompts, cursors and the shared desktop.
 pub struct Bridge {
     pub shared: Arc<Shared>,
@@ -55,7 +71,7 @@ pub struct Bridge {
     /// `--location`: the position sent when the remote asks.
     pub location: Option<freerdp::Position>,
     /// The RD Gateway's messages answered so far.
-    pub gateway: prompt::GatewaySeen,
+    pub gateway: crate::gateway::Seen,
 }
 
 /// Credentials requests answered so far, counted apart for the RD Gateway and the remote
@@ -160,7 +176,7 @@ impl Handler for Bridge {
             return None;
         }
         if matches!(req.reason, AuthReason::SmartcardPin | AuthReason::FidoPin) {
-            return prompt::credentials(req, None).map(|(c, _)| c);
+            return prompt::credentials(&prompt_request(req), None).map(|(c, _)| c);
         }
         if let Some(c) = prompt::from_runner() {
             return Some(c);
@@ -192,7 +208,7 @@ impl Handler for Bridge {
             }
         }
         let offer = target.as_ref().filter(|_| can_save).map(Target::describe);
-        let (c, remember) = prompt::credentials(req, offer.as_deref())?;
+        let (c, remember) = prompt::credentials(&prompt_request(req), offer.as_deref())?;
         if let (true, Some(t), Some(password)) = (remember, target, &c.password) {
             let user = prompt::account(c.domain.as_deref(), c.username.as_deref()).unwrap_or_default();
             // Saved once they are accepted (see `connected`).
@@ -221,7 +237,7 @@ impl Handler for Bridge {
     /// for the same text). Terms not agreed to end the connection, which counts as the
     /// user's choice, not a failure.
     fn gateway_message(&mut self, msg: &GatewayMessage) -> bool {
-        let ok = self.gateway.answer(msg, prompt::gateway_message);
+        let ok = self.gateway.answer(msg, crate::gateway::show);
         if !ok {
             eprintln!("gateway: its terms of use were not accepted; not connecting");
             crate::launcher::status(promptproto::Status::Cancelled);
@@ -419,6 +435,18 @@ fn end_reason(reason: DisconnectReason) -> EndReason {
     }
 }
 
+/// RDP's request for credentials as the session's prompt asks it: who they are for, in
+/// promptproto's terms. A password already set means what was given was rejected.
+fn prompt_request(req: &AuthRequest) -> prompt::Request {
+    let kind = match req.reason {
+        AuthReason::Gateway => promptproto::AuthKind::Gateway,
+        AuthReason::SmartcardPin => promptproto::AuthKind::SmartcardPin,
+        AuthReason::FidoPin => promptproto::AuthKind::FidoPin,
+        _ => promptproto::AuthKind::Server,
+    };
+    prompt::Request { kind, host: req.host.clone(), username: req.username.clone(), domain: req.domain.clone(), retry: req.has_password || req.retry }
+}
+
 /// Why a certificate FreeRDP couldn't verify is refused without a question, if it is:
 /// `--cert-fingerprint` names the only ones to accept, and `authentication level:i:1`
 /// ("Do not connect") means not connecting to a computer whose identity doesn't check
@@ -444,6 +472,28 @@ fn logon_failed(err: &LogonError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rdps_sign_ins_in_the_prompts_terms() {
+        use promptproto::AuthKind as K;
+        let req = |reason| AuthRequest { reason, host: Some("h".into()), username: Some("u".into()), domain: Some("D".into()), has_password: false, retry: false };
+        for (reason, kind) in [
+            (AuthReason::Nla, K::Server),
+            (AuthReason::Tls, K::Server),
+            (AuthReason::Rdp, K::Server),
+            (AuthReason::Rdstls, K::Server),
+            (AuthReason::Other(9), K::Server),
+            (AuthReason::Gateway, K::Gateway),
+            (AuthReason::SmartcardPin, K::SmartcardPin),
+            (AuthReason::FidoPin, K::FidoPin),
+        ] {
+            let r = prompt_request(&req(reason));
+            assert_eq!(r, prompt::Request { kind, host: Some("h".into()), username: Some("u".into()), domain: Some("D".into()), retry: false });
+        }
+        // A password already set, or the server's rejection, is a retry.
+        assert!(prompt_request(&AuthRequest { has_password: true, ..req(AuthReason::Nla) }).retry);
+        assert!(prompt_request(&AuthRequest { retry: true, ..req(AuthReason::Nla) }).retry);
+    }
 
     #[test]
     fn rdps_end_reasons_in_the_sessions_terms() {

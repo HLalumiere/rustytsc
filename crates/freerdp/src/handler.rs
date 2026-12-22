@@ -12,7 +12,7 @@ use crate::Error;
 
 // What every protocol shares lives in `remote`; RDP's callers find it here as before.
 pub use remote::{
-    CertificateDecision, CertificateInfo, ClipFormat, ClipboardEvent, Credentials, PointerImage, PointerSource, PointerUpdate, Rect,
+    CertificateDecision, CertificateInfo, ClipFormat, ClipboardEvent, Credentials, Frame, PointerImage, PointerSource, PointerUpdate, Rect,
 };
 
 /// Why credentials are being requested.
@@ -94,19 +94,6 @@ impl Position {
             && (-180.0..=180.0).contains(&self.longitude)
             && (-Self::MAX_ALTITUDE..=Self::MAX_ALTITUDE).contains(&self.altitude)
     }
-}
-
-/// A view of the GDI primary surface after a paint. The buffer is BGRA32 (B, G, R, A
-/// bytes) and is only valid during the callback.
-pub struct Frame<'a> {
-    pub data: &'a [u8],
-    pub stride: usize,
-    pub width: u32,
-    pub height: u32,
-    /// Changed regions since the previous frame. Empty means nothing visible changed.
-    pub damage: &'a [Rect],
-    /// How long FreeRDP took over this paint batch (decoding it), if known.
-    pub decode: Option<std::time::Duration>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
