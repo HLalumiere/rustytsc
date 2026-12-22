@@ -3,7 +3,7 @@
 - Finished work, as it was recorded, is in [archive](archive): [M0 to M3 and the live test suite](archive/STATUS-M0-M3.md), [M4 and M5](archive/STATUS-M4-M5.md) (redirection, RemoteApp, sign-in, UDP, auto-reconnect, the command line), [the app, P1 to P4](archive/STATUS-APP-P1-P4.md), [P5 and P6](archive/STATUS-APP-P5-P6.md) (tabs, windows of the app, the test server), [reviews and audits](archive/STATUS-REVIEWS.md).
 
 ## Where it stands
-Main is at 1.0.1, after 1.0.0, the first release (2026-12-21; semantic versioning from there: PLAN.md, "Versions"). M0 to M3 are done. Of M4, sound, the microphone, the clipboard, drives, printers, cameras, USB devices and a fixed location are done; of M5, RemoteApp, signed files, saved credentials, auto-reconnect and UDP. The app: the dialog, one instance per user, the encrypted directory and the manager (P1 to P4) are done, and so are sessions in tabs and in windows of the app (P5) and moving a session between a tab, a window and full screen (P6), but for the checks listed below.
+Main is at 1.0.2, the second release, after 1.0.0 (both 2026-12-21; semantic versioning: PLAN.md, "Versions"). M0 to M3 are done. Of M4, sound, the microphone, the clipboard, drives, printers, cameras, USB devices and a fixed location are done; of M5, RemoteApp, signed files, saved credentials, auto-reconnect and UDP. The app: the dialog, one instance per user, the encrypted directory and the manager (P1 to P4) are done, and so are sessions in tabs and in windows of the app (P5) and moving a session between a tab, a window and full screen (P6), but for the checks listed below.
 
 ## Left to do
 On this machine:
@@ -58,7 +58,7 @@ A second review from scratch, of the code at 0.86.17 (13 areas, each finding che
 - **Passed live 2026-12-21 (test server):** U26 (after 0.86.22's banner), U24 (the directory's password set, locked and unlocked with the keyring: #123 of the low fixes) and A31.
 - **Live since:** see the run of 2026-12-21 below; what is left is under "Left to do".
 
-## The reviews' live checks (2026-12-21, on WSLg)
+## The reviews' live checks (2026-12-21, on WSLg; merged at 1.0.2)
 One run of the cases the reviews left to check ([results](live-results/2026-12-21_215256.md), at 8064eb3, monitors of 2560x1440 and 1920x1080): 16 passed, 1 failed, which passed when run again ([results](live-results/2026-12-21_221854.md), at deece9e).
 - **Passed:** A2 (a rejected password, then the right one: 108), B11 (a full-screen start on the primary monitor: 112), C2, D6, K1 to K8, K12 (Ctrl-click across two windows of a program), K13 (a maximized RemoteApp window after a reconnect: 114), U27 (lock keys in a tab, a tab not shown with video), U28 (tooltips after moving a window: 83; two dialogs behind the manager: 110).
 - **U29 failed by a crash (SIGSEGV), the same as U24's the same morning, fixed:** both core dumps show GTK 4.14.5 asking for the motion of a surface that was gone, for a tooltip window. We drop a hidden popup's surface (surfaces.rs), and since 0.86.13 a tooltip's too; GTK still counted the pointer on it, and the next layout of the window within half a second crashed. The surface now stays until the pointer is seen elsewhere. launcher-smoke's R21 does the same on sway: it ended with the same signal before the fix, and passes after it.
