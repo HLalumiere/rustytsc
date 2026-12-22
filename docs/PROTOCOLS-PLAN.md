@@ -302,7 +302,7 @@ dependency, and rustytsc still builds with RDP alone.
   `CertificateInfo` and `CertificateDecision`. `freerdp` re-exports them, and the
   session's code names them as `remote`'s: `render.rs`, `cursor.rs`, `app/host.rs`,
   `app/multi.rs` and `app/relmouse.rs` no longer name `freerdp`.
-- **Step 2, partly built:**
+- **Step 2, built but for statistics:**
   - `remote::Backend` is the connection as the session controls it: input, the
     clipboard's offer, request and answer, resize, monitor layout, frame
     acknowledgement, show output, disconnect and join. `freerdp::SessionHandle`
@@ -313,11 +313,13 @@ dependency, and rustytsc still builds with RDP alone.
   - `remote::EndReason` is why a session ended, in the session's terms: local, ended by
     the server (a line for the log, and whether it was unexpected), or an error in
     words. `bridge.rs` makes it from FreeRDP's `DisconnectReason` and the ERRINFO code.
-  - 15 of the session's files still name `freerdp`, of 23 before V1.
+  - The events (`Event`, `ClipEvent`) and the state a connection shares with the
+    Wayland thread (`Shared`) are in `session/src/events.rs`; `bridge.rs` is RDP's glue
+    alone: FreeRDP's `Handler`, which sends those events. `Timing` is `remote`'s (the
+    session's draw timings use it).
+  - 16 of the session's files still name `freerdp` (`events.rs` among them, for
+    RemoteApp's event until step 4), where 23 did before V1.
 - **Left of step 2:**
-  - The events' types (`Event`, `ClipEvent`, `Shared`) still live in `bridge.rs` beside
-    RDP's `Handler`: they move to a file of their own, so `bridge.rs` is RDP's glue
-    alone. `Timing` moves to `remote` with them (the session's draw timings use it).
   - Statistics in the trait. `freerdp::Stats` is RDP's (graphics pipeline commands, a
     codec id, the UDP tunnel), and the overlay's words follow it: their shared shape is
     set when the RFB crate has its counters (the rule for the line).
