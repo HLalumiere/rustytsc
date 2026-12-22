@@ -17,6 +17,13 @@
 //! Shown by the app (its window or a tab, one remote monitor at a time), the monitor
 //! shown takes the view's size instead of its local monitor's, as one monitor follows
 //! the window; the others keep theirs. Full screen goes back to the monitors' sizes.
+//!
+//! A connection may say only during the session whether its desktop takes a layout (a
+//! VNC server, by its first picture): ours is asked of it then, and is in force once
+//! the desktop has its size. One that takes none keeps its own desktop, and our
+//! monitors show that as well as they can ([`fixed_plan`]): each of the desktop's own
+//! screens full screen on one of ours, scaled where the sizes differ, or, spanning, the
+//! whole picture cut over them. Nothing is asked of the server then.
 
 use std::time::Duration;
 
@@ -38,6 +45,9 @@ pub struct Plan {
     pub primary: u32,
     /// Every placed output's id and Wayland object.
     pub outputs: Vec<(u32, WlOutput)>,
+    /// The desktop isn't ours to lay out: the layout says which part of it, as its server
+    /// has it, each output shows ([`fixed_plan`]), and is never sent.
+    pub fixed: bool,
 }
 
 impl Plan {
@@ -92,7 +102,12 @@ pub fn build_plan(outs: Vec<LocalOutput>, span: bool, selected: &[u32]) -> Resul
         layout::Mode::Multimon { selected: selected.to_vec() }
     };
     let layout = layout::build(&infos, primary, &mode).map_err(|e| e.to_string())?;
-    // `build` may pick another primary if ours isn't selected.
+    Ok(plan_of(layout, outs, primary, false))
+}
+
+/// The plan for `layout` over `outs`, `primary` being the local primary output.
+fn plan_of(layout: layout::Layout, outs: Vec<LocalOutput>, primary: u32, fixed: bool) -> Plan {
+    // The layout may have another primary if ours isn't among its outputs.
     let primary = layout.monitors.iter().find(|m| m.primary).map_or(primary, |m| m.output_id);
     let primary = if layout.outputs.iter().any(|p| p.output_id == primary) { primary } else { layout.outputs[0].output_id };
     let outputs = outs
@@ -100,14 +115,93 @@ pub fn build_plan(outs: Vec<LocalOutput>, span: bool, selected: &[u32]) -> Resul
         .filter(|o| layout.outputs.iter().any(|p| p.output_id == o.info.id))
         .map(|o| (o.info.id, o.wl))
         .collect();
-    Ok(Plan { layout, primary, outputs })
+    Plan { layout, primary, outputs, fixed }
 }
+
+/// The plan for a desktop that isn't ours to lay out (its server takes no layout), over
+/// the local outputs: see [`fixed_layout`].
+pub fn fixed_plan(outs: Vec<LocalOutput>, span: bool, selected: &[u32], desktop: (u32, u32), screens: &[Rect]) -> Result<Plan, String> {
+    let infos: Vec<layout::Output> = outs.iter().map(|o| o.info.clone()).collect();
+    let primary = crate::outputs::primary(&outs);
+    let layout = fixed_layout(&infos, primary, span, selected, desktop, screens)?;
+    Ok(plan_of(layout, outs, primary, true))
+}
+
+/// Which part of a `desktop` that keeps its own size and screens each local output
+/// shows (only the `selected` outputs, in that order, if any):
+/// - several monitors: each of the desktop's own `screens`, in reading order, full
+///   screen on one of the outputs, scaled where the sizes differ. A screen more than
+///   there are outputs isn't shown; an output more than there are screens stays free.
+/// - spanning: the whole picture, cut over the outputs as they lie beside each other.
+///
+/// The error says why there is nothing to spread (one output, a desktop with one screen
+/// or none it tells of), as the start of "...; the remote desktop shows in one window".
+fn fixed_layout(outputs: &[layout::Output], primary: u32, span: bool, selected: &[u32], desktop: (u32, u32), screens: &[Rect]) -> Result<layout::Layout, String> {
+    let (dw, dh) = (i32::try_from(desktop.0).unwrap_or(0), i32::try_from(desktop.1).unwrap_or(0));
+    if dw <= 0 || dh <= 0 {
+        return Err("the remote desktop has no size yet".into());
+    }
+    let whole = |monitors, outputs| layout::Layout { monitors, outputs, desktop_left: 0, desktop_top: 0, desktop_width: dw, desktop_height: dh };
+    if span {
+        // The outputs as a layout of ours would have them, brought to the picture's size.
+        let ours = layout::build(outputs, primary, &layout::Mode::Span { selected: selected.to_vec() }).map_err(|e| e.to_string())?;
+        if ours.outputs.len() < 2 || ours.monitors.is_empty() {
+            return Err("there is one monitor to span".into());
+        }
+        let (bw, bh) = (i64::from(ours.desktop_width.max(1)), i64::from(ours.desktop_height.max(1)));
+        let across = |v: i32| (i64::from(v - ours.desktop_left) * i64::from(dw) / bw) as i32;
+        let down = |v: i32| (i64::from(v - ours.desktop_top) * i64::from(dh) / bh) as i32;
+        let placements = ours
+            .outputs
+            .iter()
+            .map(|p| layout::OutputPlacement { output_id: p.output_id, left: across(p.left), top: down(p.top), right: across(p.right), bottom: down(p.bottom) })
+            .collect();
+        let monitor = layout::Monitor { left: 0, top: 0, right: dw, bottom: dh, ..ours.monitors[0].clone() };
+        return Ok(whole(vec![monitor], placements));
+    }
+    let mut theirs: Vec<Rect> = screens.iter().copied().filter(|s| s.width > 0 && s.height > 0 && s.x >= 0 && s.y >= 0 && s.x + s.width <= dw && s.y + s.height <= dh).collect();
+    theirs.sort_by_key(|s| (s.y, s.x));
+    theirs.dedup();
+    if theirs.len() < 2 {
+        return Err(if theirs.is_empty() { "the remote desktop tells of no screens of its own" } else { "the remote desktop has one screen" }.into());
+    }
+    let chosen: Vec<&layout::Output> = if selected.is_empty() { outputs.iter().collect() } else { selected.iter().filter_map(|id| outputs.iter().find(|o| o.id == *id)).collect() };
+    if chosen.len() < 2 {
+        return Err("there is one monitor for its screens".into());
+    }
+    let pairs: Vec<(&layout::Output, Rect)> = chosen.into_iter().zip(theirs).collect();
+    let first = if pairs.iter().any(|(o, _)| o.id == primary) { primary } else { pairs[0].0.id };
+    let monitors = pairs
+        .iter()
+        .map(|(o, s)| layout::Monitor {
+            output_id: o.id,
+            left: s.x,
+            top: s.y,
+            right: s.x + s.width,
+            bottom: s.y + s.height,
+            primary: o.id == first,
+            physical_width_mm: o.physical_width_mm,
+            physical_height_mm: o.physical_height_mm,
+            orientation: o.orientation,
+            desktop_scale_factor: 100,
+            device_scale_factor: 100,
+        })
+        .collect();
+    let placements = pairs.iter().map(|(o, s)| layout::OutputPlacement { output_id: o.id, left: s.x, top: s.y, right: s.x + s.width, bottom: s.y + s.height }).collect();
+    Ok(whole(monitors, placements))
+}
+
+/// How long after signing in a server may take to say that its desktop takes a layout,
+/// before our monitors show the desktop as it is.
+const LAYOUT_WAIT: Duration = Duration::from_secs(1);
 
 impl App {
     /// An output appeared, changed or went away: in a multi-monitor session, lay the
     /// session out again once things settle.
     pub(super) fn outputs_changed(&mut self) {
-        let multi = self.hotplug.as_ref().is_some_and(|h| h.follow) && self.plan.is_some();
+        // (Several monitors asked for, whether or not a layout is in force just now: a
+        // desktop that isn't ours to lay out may show in one window for want of a second.)
+        let multi = self.hotplug.as_ref().is_some_and(|h| h.follow);
         if !(multi || self.rail_follows_outputs()) || self.session.is_none() {
             return;
         }
@@ -151,25 +245,31 @@ impl App {
             self.rail_relayout();
             return;
         }
-        let Some(h) = &self.hotplug else { return };
+        // No layout of ours in force: the desktop isn't ours to lay out, or not yet. Our
+        // monitors show it again as they are now, and a server that takes a layout is
+        // asked for the one they make now.
+        if self.plan.as_ref().is_none_or(|p| p.fixed) {
+            let had = self.plan.is_some();
+            self.layout_asked = None;
+            if had || !self.caps.monitors {
+                self.fixed_layout();
+            }
+            if self.caps.monitors {
+                self.layout_begins();
+            }
+            return;
+        }
         let outs = self.outputs();
         if outs.is_empty() {
             return; // all gone for now (a monitor switching modes); wait for them
         }
-        let plan = build_plan(outs.clone(), h.span, &h.selected).or_else(|e| {
-            if h.selected.is_empty() {
-                return Err(e);
-            }
-            // A selected monitor went away: use the ones there are.
-            eprintln!("monitors changed: {e}; using all monitors");
-            build_plan(outs.clone(), h.span, &[])
-        });
-        let mut plan = match plan {
-            Ok(p) => p,
-            Err(e) => {
+        let mut plan = match self.plan_now() {
+            Some(Ok(p)) => p,
+            Some(Err(e)) => {
                 eprintln!("monitors changed: {e}; keeping the old layout");
                 return;
             }
+            None => return,
         };
         // Shown by the app, one monitor at a time: that one takes the view's size.
         let fitted = self.host_size().filter(|_| self.shown_by_app() && self.host_resizes() && !plan.is_span()).map(super::resize::even);
@@ -233,6 +333,242 @@ impl App {
             }
         }
         self.sync_extras(&qh);
+    }
+
+    /// The layout of ours for the outputs there are now, as the settings ask (`None`:
+    /// several monitors weren't asked for).
+    fn plan_now(&self) -> Option<Result<Plan, String>> {
+        let h = self.hotplug.as_ref()?;
+        let outs = self.outputs();
+        Some(build_plan(outs.clone(), h.span, &h.selected).or_else(|e| {
+            if h.selected.is_empty() {
+                return Err(e);
+            }
+            // A selected monitor went away: use the ones there are.
+            eprintln!("monitors changed: {e}; using all monitors");
+            build_plan(outs, h.span, &[])
+        }))
+    }
+
+    /// The connection takes a layout of monitors from now on, having said so during the
+    /// session: ours is asked of it, where several monitors were asked for. It is in
+    /// force once the desktop has its size ([`layout_arrived`](Self::layout_arrived)).
+    pub(super) fn layout_begins(&mut self) {
+        if self.session.is_none() || self.rail.is_some() || self.layout_asked.is_some() || self.plan.as_ref().is_some_and(|p| !p.fixed) {
+            return;
+        }
+        let plan = match self.plan_now() {
+            Some(Ok(p)) => p,
+            Some(Err(e)) => {
+                eprintln!("monitors: {e}; the remote desktop keeps its own layout");
+                return;
+            }
+            None => return,
+        };
+        eprintln!("monitors: asking the server for {} monitor(s), {}x{} in all", plan.layout.monitors.len(), plan.layout.desktop_width, plan.layout.desktop_height);
+        if let Some(s) = &self.session {
+            s.send_layout(&plan.layout);
+        }
+        self.layout_asked = Some(plan);
+    }
+
+    /// The connection takes no layout any more (its server said so): one of ours is
+    /// void, and our monitors show the desktop as it is.
+    pub(super) fn layout_ends(&mut self) {
+        if self.session.is_none() {
+            return;
+        }
+        self.layout_refused();
+        // Several monitors that waited for the server's word: this is it.
+        self.fixed_layout();
+    }
+
+    /// The server's word on a size or a layout we asked for.
+    pub(super) fn layout_answered(&mut self, taken: bool) {
+        if taken {
+            self.layout_arrived();
+        } else {
+            self.layout_refused();
+        }
+    }
+
+    /// A layout of ours, asked for or in force, isn't the server's (it said no, or that
+    /// it takes none any more, in either order: the first says it): the desktop is its
+    /// own from here on.
+    fn layout_refused(&mut self) {
+        if self.layout_asked.take().is_some() {
+            eprintln!("monitors: the server didn't take our layout; its desktop stays as it is");
+        } else if self.plan.as_ref().is_some_and(|p| !p.fixed) {
+            // Our monitors changed, and the server didn't take the new layout.
+            eprintln!("monitors: the server didn't take the new layout; its desktop stays as it is");
+            self.set_plan(None);
+        } else {
+            return;
+        }
+        self.fixed_layout();
+        self.one_window_follows();
+    }
+
+    /// The layout asked for is in force, if the desktop has its size by now. (It gets
+    /// there by a frame and the server says so by its answer, in either order; where
+    /// the desktop already had that size, only the answer comes.)
+    pub(super) fn layout_arrived(&mut self) {
+        let size = {
+            let d = self.shared.desktop();
+            (d.width as i32, d.height as i32)
+        };
+        if self.layout_asked.as_ref().is_none_or(|p| (p.layout.desktop_width, p.layout.desktop_height) != size) {
+            return;
+        }
+        let Some(plan) = self.layout_asked.take() else { return };
+        eprintln!("monitors: {} monitor(s), {}x{} desktop", plan.layout.monitors.len(), plan.layout.desktop_width, plan.layout.desktop_height);
+        self.set_plan(Some(plan));
+    }
+
+    /// The desktop has a new size: a layout that waited for it, or one that goes by the
+    /// desktop's own screens, follows once the frame that brought it is done with.
+    pub(super) fn layout_follows_desktop(&mut self) {
+        if self.layout_asked.is_none() && self.plan.as_ref().is_none_or(|p| !p.fixed) {
+            return;
+        }
+        let _ = self.loop_handle.insert_source(Timer::from_duration(Duration::ZERO), |_, _, app: &mut App| {
+            app.layout_arrived();
+            if app.plan.as_ref().is_some_and(|p| p.fixed) {
+                app.fixed_layout();
+            }
+            TimeoutAction::Drop
+        });
+    }
+
+    /// The server's own screens, as it reports them now.
+    pub(super) fn remote_screens_seen(&mut self, screens: Vec<Rect>) {
+        if self.remote_screens == screens {
+            return;
+        }
+        self.remote_screens = screens;
+        if self.plan.as_ref().is_some_and(|p| p.fixed) {
+            self.fixed_layout();
+        }
+    }
+
+    /// Signed in with several monitors asked for: a server that hasn't said by then that
+    /// its desktop takes a layout keeps its own, and our monitors show that.
+    pub(super) fn fixed_layout_soon(&mut self) {
+        if self.hotplug.is_none() || self.rail.is_some() || self.caps.monitors || self.layout_timer.is_some() {
+            return;
+        }
+        self.layout_timer = self
+            .loop_handle
+            .insert_source(Timer::from_duration(LAYOUT_WAIT), |_, _, app: &mut App| {
+                app.layout_timer = None;
+                if !app.caps.monitors {
+                    app.fixed_layout();
+                }
+                TimeoutAction::Drop
+            })
+            .ok();
+    }
+
+    /// Where the desktop isn't ours to lay out and several monitors were asked for: our
+    /// monitors show its own screens, or the whole picture spanned ([`fixed_plan`]), as
+    /// the desktop and our monitors are now. One window where there is nothing to spread.
+    pub(super) fn fixed_layout(&mut self) {
+        if self.session.is_none() || self.rail.is_some() || self.layout_asked.is_some() || self.plan.as_ref().is_some_and(|p| !p.fixed) {
+            return;
+        }
+        let Some(h) = &self.hotplug else { return };
+        let desktop = {
+            let d = self.shared.desktop();
+            (d.width, d.height)
+        };
+        match fixed_plan(self.outputs(), h.span, &h.selected, desktop, &self.remote_screens) {
+            Ok(plan) => {
+                if self.plan.as_ref().is_some_and(|old| old.layout == plan.layout && old.outputs == plan.outputs) {
+                    return;
+                }
+                let parts: Vec<String> = plan.layout.outputs.iter().map(|p| format!("{}x{} at {},{}", p.right - p.left, p.bottom - p.top, p.left, p.top)).collect();
+                let what = if plan.is_span() { "its picture spans" } else { "each of its screens is on one of" };
+                eprintln!("monitors: the remote desktop keeps its own layout; {what} {} monitor(s) here: {}", parts.len(), parts.join("; "));
+                self.set_plan(Some(plan));
+            }
+            Err(why) => {
+                if self.plan.is_some() {
+                    eprintln!("monitors: {why}; the remote desktop shows in one window");
+                    self.set_plan(None);
+                    self.one_window_follows();
+                } else if !std::mem::replace(&mut self.one_window_said, true) {
+                    eprintln!("monitors: {why}; the remote desktop shows in one window");
+                }
+            }
+        }
+    }
+
+    /// No layout is in force or asked for: the desktop follows its one window again,
+    /// where the settings ask and the connection can.
+    fn one_window_follows(&mut self) {
+        if self.plan.is_some() || self.layout_asked.is_some() {
+            return;
+        }
+        self.settle_resizing();
+        if self.dynamic_resolution {
+            self.follow_window_size();
+        }
+    }
+
+    /// Put a layout in force, or none (the main window shows the whole desktop): the
+    /// windows follow.
+    fn set_plan(&mut self, plan: Option<Plan>) {
+        let qh = self.qh();
+        match plan {
+            Some(plan) => {
+                let primary = plan.output(plan.primary).cloned();
+                if self.shown_monitor.is_some_and(|id| plan.output(id).is_none()) {
+                    self.shown_monitor = None;
+                }
+                self.plan = Some(plan);
+                // The layout fixes each monitor's size.
+                self.dynamic_resolution = false;
+                if let Some(t) = self.resize_timer.take() {
+                    self.loop_handle.remove(t);
+                }
+                self.host_send_monitor();
+                if self.win.as_ref().is_some_and(|w| w.fullscreen) {
+                    // New windows for this set of monitors; the main one on the primary.
+                    if !self.extras.is_empty() {
+                        self.drop_extras(&qh);
+                    }
+                    if let Some(win) = &self.win {
+                        win.window.set_fullscreen(primary.as_ref());
+                    }
+                }
+                self.sync_extras(&qh);
+            }
+            None => {
+                if self.plan.take().is_none() {
+                    return;
+                }
+                self.shown_monitor = None;
+                if !self.extras.is_empty() {
+                    self.drop_extras(&qh);
+                }
+                let (dw, dh) = {
+                    let d = self.shared.desktop();
+                    (d.width, d.height)
+                };
+                let max = self.screen_max;
+                if let Some(win) = self.win.as_mut() {
+                    win.view = None;
+                    win.damage = vec![Rect { x: 0, y: 0, width: dw as i32, height: dh as i32 }];
+                    size_win(win, dw, dh, max);
+                }
+                self.update_title();
+            }
+        }
+        self.frame_place();
+        if let Some(win) = self.win.as_ref().filter(|w| w.configured) {
+            win.window.commit();
+        }
+        self.present(&qh);
     }
 
     /// After the main window's configure: in fullscreen, show the primary monitor's area
@@ -307,6 +643,7 @@ impl App {
             (d.width, d.height)
         };
         let Some(win) = self.extras.get_mut(i) else { return };
+        super::debug_window(|| format!("monitor window {i}: configure fullscreen={} state={:?} size={:?} (was {:?}, drawn at {:?})", c.is_fullscreen(), c.state, c.new_size, win.size, win.gl.as_ref().map(|t| t.output_size())));
         win.fullscreen = c.is_fullscreen();
         // A monitor's window is full screen: a scale change keeps its size (#22's fix
         // dropped the size of floating windows only, and this was never marked).
@@ -367,6 +704,7 @@ impl App {
         surface.frame(qh, surface.clone());
         // Only that part of the window goes to the compositor again.
         t.set_damage(&damage);
+        super::debug_window(|| format!("monitor window {i}: draws {}x{} at {},{} as {}x{} (was {:?})", view.width, view.height, view.x, view.y, out.0, out.1, t.output_size()));
         match g.draw(t, view, out) {
             Ok(()) => {
                 win.frame_pending = true;
@@ -429,5 +767,89 @@ impl App {
             }
             win.title = title;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn output(id: u32, x: i32, width: i32, height: i32) -> layout::Output {
+        layout::Output {
+            id,
+            name: format!("OUT-{id}"),
+            logical_x: x,
+            logical_y: 0,
+            logical_width: width,
+            logical_height: height,
+            pixel_width: width,
+            pixel_height: height,
+            scale: 1.0,
+            physical_width_mm: 500,
+            physical_height_mm: 300,
+            orientation: layout::Orientation::Landscape,
+        }
+    }
+
+    fn rect(x: i32, y: i32, width: i32, height: i32) -> Rect {
+        Rect { x, y, width, height }
+    }
+
+    fn shown(l: &layout::Layout) -> Vec<(u32, (i32, i32, i32, i32))> {
+        l.outputs.iter().map(|p| (p.output_id, l.framebuffer_rect(p.output_id).unwrap())).collect()
+    }
+
+    #[test]
+    fn a_fixed_desktops_screens_go_one_to_a_monitor() {
+        let outs = [output(0, 0, 1920, 1080), output(1, 1920, 2560, 1440), output(2, 4480, 1280, 1024)];
+        // Two screens side by side, told of right to left: in reading order, on our
+        // monitors in theirs. The third monitor stays free.
+        let screens = [rect(1024, 0, 800, 600), rect(0, 0, 1024, 768)];
+        let l = fixed_layout(&outs, 0, false, &[], (1824, 768), &screens).unwrap();
+        assert_eq!(shown(&l), [(0, (0, 0, 1024, 768)), (1, (1024, 0, 800, 600))]);
+        assert_eq!((l.desktop_left, l.desktop_top, l.desktop_width, l.desktop_height), (0, 0, 1824, 768));
+        assert_eq!(l.monitors.iter().map(|m| (m.output_id, m.primary)).collect::<Vec<_>>(), [(0, true), (1, false)]);
+        // The monitors picked, in the order picked: the first screen on monitor 2. Our
+        // primary isn't among them, so the first picked stands in for it.
+        let l = fixed_layout(&outs, 0, false, &[2, 1], (1824, 768), &screens).unwrap();
+        assert_eq!(shown(&l), [(2, (0, 0, 1024, 768)), (1, (1024, 0, 800, 600))]);
+        assert!(l.monitors.iter().find(|m| m.output_id == 2).unwrap().primary);
+        // More screens than monitors: the first ones. Stacked screens: top to bottom.
+        let stacked = [rect(0, 600, 800, 600), rect(0, 0, 800, 600), rect(0, 1200, 800, 600)];
+        let l = fixed_layout(&outs[..2], 0, false, &[], (800, 1800), &stacked).unwrap();
+        assert_eq!(shown(&l), [(0, (0, 0, 800, 600)), (1, (0, 600, 800, 600))]);
+    }
+
+    #[test]
+    fn nothing_to_spread_is_one_window() {
+        let outs = [output(0, 0, 1920, 1080), output(1, 1920, 1920, 1080)];
+        let two = [rect(0, 0, 800, 600), rect(800, 0, 800, 600)];
+        // One screen, none told of, the same one twice, one that isn't inside the picture.
+        assert!(fixed_layout(&outs, 0, false, &[], (800, 600), &[rect(0, 0, 800, 600)]).is_err());
+        assert!(fixed_layout(&outs, 0, false, &[], (800, 600), &[]).is_err());
+        assert!(fixed_layout(&outs, 0, false, &[], (800, 600), &[two[0], two[0]]).is_err());
+        assert!(fixed_layout(&outs, 0, false, &[], (800, 600), &two).is_err());
+        // One monitor here, or one picked; a desktop with no size yet.
+        assert!(fixed_layout(&outs[..1], 0, false, &[], (1600, 600), &two).is_err());
+        assert!(fixed_layout(&outs, 0, false, &[1], (1600, 600), &two).is_err());
+        assert!(fixed_layout(&outs, 0, false, &[], (0, 0), &two).is_err());
+        assert!(fixed_layout(&outs, 0, true, &[], (0, 600), &[]).is_err());
+        assert!(fixed_layout(&outs[..1], 0, true, &[], (800, 600), &[]).is_err());
+    }
+
+    #[test]
+    fn a_fixed_picture_spans_the_monitors_as_they_lie() {
+        // Two monitors of the same size side by side: half of the picture each, whatever
+        // screens the desktop tells of. One monitor for the server, so a window shows
+        // all of it.
+        let outs = [output(0, 0, 1920, 1080), output(1, 1920, 1920, 1080)];
+        let l = fixed_layout(&outs, 0, true, &[], (800, 600), &[]).unwrap();
+        assert_eq!(shown(&l), [(0, (0, 0, 400, 600)), (1, (400, 0, 400, 600))]);
+        assert_eq!(l.monitors.len(), 1);
+        assert_eq!((l.monitors[0].left, l.monitors[0].top, l.monitors[0].right, l.monitors[0].bottom), (0, 0, 800, 600));
+        // A wider one beside a narrower one: the picture is cut where they meet.
+        let outs = [output(0, 0, 3000, 1000), output(1, 3000, 1000, 1000)];
+        let l = fixed_layout(&outs, 0, true, &[], (800, 600), &[]).unwrap();
+        assert_eq!(shown(&l), [(0, (0, 0, 600, 600)), (1, (600, 0, 200, 600))]);
     }
 }

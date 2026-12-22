@@ -8,7 +8,7 @@ use remote::Credentials;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 
-const OPEN: Options = Options { shared: true, allow_none: true, host: String::new(), roots: Vec::new(), jpeg: None, cursor: true };
+const OPEN: Options = Options { shared: true, allow_none: true, host: String::new(), roots: Vec::new(), jpeg: None, cursor: true, view_only: false, clipboard: true };
 
 /// A sign-in nobody should be asked about.
 pub(crate) struct Nobody;
@@ -41,6 +41,12 @@ struct User {
     asked: Vec<(u8, bool)>,
     shown: Vec<Certificate>,
     keys: Vec<ServerKey>,
+    /// The types said to leave the session unencrypted.
+    plain: Vec<u8>,
+    /// An unencrypted session isn't wanted, nor one with a server nobody checked.
+    wary: bool,
+    /// The types said to encrypt the session with a server that shows nothing of itself.
+    unchecked: Vec<u8>,
 }
 
 impl Ask for User {
@@ -55,6 +61,14 @@ impl Ask for User {
     fn server_key(&mut self, key: &ServerKey) -> bool {
         self.keys.push(key.clone());
         self.trusting
+    }
+    fn unencrypted(&mut self, security: u8) -> bool {
+        self.plain.push(security);
+        !self.wary
+    }
+    fn unchecked(&mut self, security: u8) -> bool {
+        self.unchecked.push(security);
+        !self.wary
     }
 }
 
@@ -74,6 +88,36 @@ fn frame(c: &mut Connection<UnixStream>, canvas: &mut Canvas) -> Option<u32> {
         }
         other => panic!("a frame was due, not {other:?}"),
     }
+}
+
+#[test]
+fn a_frame_says_when_it_draws_the_whole_desktop() {
+    let server = Server {
+        script: vec![
+            Step::Update(vec![Draw::Raw { x: 0, y: 0, width: 64, height: 48, seed: 1 }]),
+            // All but a row.
+            Step::Update(vec![Draw::Raw { x: 0, y: 0, width: 64, height: 47, seed: 2 }]),
+            // In two halves.
+            Step::Update(vec![Draw::Raw { x: 0, y: 0, width: 32, height: 48, seed: 3 }, Draw::Raw { x: 32, y: 0, width: 32, height: 48, seed: 4 }]),
+        ],
+        ..Server::default()
+    };
+    let (whole, _) = against(server, |stream| {
+        let mut c = Connection::open(stream, &OPEN, &mut Nobody).unwrap();
+        // The desktop's surface alone draws nothing.
+        assert!(!c.desktop().whole);
+        // All of it, as the first request asks; then the script's three.
+        let mut whole = Vec::new();
+        for i in 0..4 {
+            c.request_update(i > 0).unwrap();
+            match c.read().unwrap() {
+                Event::Frame(f) => whole.push(f.whole),
+                other => panic!("{other:?}"),
+            }
+        }
+        whole
+    });
+    assert_eq!(whole, [true, true, false, true]);
 }
 
 #[test]
@@ -427,6 +471,45 @@ fn one_frame(server: Server, opts: &Options, user: &mut User) -> (crate::Result<
 }
 
 #[test]
+fn a_session_that_wont_be_encrypted_is_said_before_the_password_is_asked() {
+    let locked = |security: &[u8], vencrypt: &[u32]| Server {
+        security: security.to_vec(),
+        vencrypt: vencrypt.to_vec(),
+        password: Some(b"sesame12".to_vec()),
+        ..Server::default()
+    };
+    let user = || User { password: Some("sesame12"), ..User::default() };
+    // None, VNC authentication, and VeNCrypt with VNC authentication outside TLS (as
+    // TigerVNC offers it where it has no certificate).
+    for (security, vencrypt, said, asked) in [(&[1][..], &[][..], 1, vec![]), (&[2, 1], &[], 2, vec![(2, false)]), (&[19, 2], &[2, 1], 19, vec![(19, false)])] {
+        let mut u = user();
+        let (result, _) = one_frame(locked(security, vencrypt), &OPEN, &mut u);
+        assert!(!result.unwrap().2, "not encrypted");
+        assert_eq!((u.plain, u.asked), (vec![said], asked), "{security:?} {vencrypt:?}");
+        // Refused: the user's own end, and no password was asked for or sent.
+        let mut u = User { wary: true, ..user() };
+        let (result, report) = one_frame(locked(security, vencrypt), &OPEN, &mut u);
+        assert!(matches!(result, Err(Error::Cancelled)), "{security:?}");
+        assert!(u.asked.is_empty() && report.signed_in.is_none(), "{security:?}: {:?}", report.signed_in);
+    }
+    // Inside TLS, and with RA2, nothing is said.
+    let (server, authority) = with_tls(&[X509_VNC]);
+    let opts = Options { host: "rfb.test".into(), roots: vec![authority.certificate], ..Options::default() };
+    let mut u = user();
+    assert!(one_frame(server, &opts, &mut u).0.unwrap().2);
+    assert!(u.plain.is_empty());
+    let mut u = User { trusting: true, ..user() };
+    let server = Server { security: vec![5], rsa: Some(rsa()), password: Some(b"sesame12".to_vec()), ..Server::default() };
+    assert!(one_frame(server, &OPEN, &mut u).0.unwrap().2);
+    assert!(u.plain.is_empty());
+    // RA2ne encrypts the sign-in alone.
+    let mut u = User { trusting: true, ..user() };
+    let server = Server { security: vec![6], rsa: Some(rsa()), password: Some(b"sesame12".to_vec()), ..Server::default() };
+    assert!(!one_frame(server, &OPEN, &mut u).0.unwrap().2);
+    assert_eq!(u.plain, [6]);
+}
+
+#[test]
 fn vencrypt_runs_the_session_inside_tls() {
     let user = || User { name: Some("ada"), password: Some("a longer password"), ..User::default() };
     // Each X509 type, with a certificate our roots vouch for: nobody is asked about it.
@@ -500,22 +583,80 @@ fn a_certificate_that_doesnt_verify_is_the_users_to_judge() {
 }
 
 #[test]
-fn vencrypt_without_a_certificate_falls_back_to_the_plain_types_or_says_why_not() {
-    // TLSVnc has no certificate; VNC authentication is offered within too, and is taken.
-    let server = Server { security: vec![19], vencrypt: vec![258, 2], password: Some(b"sesame12".to_vec()), ..Server::default() };
-    let mut user = User { password: Some("sesame12"), ..User::default() };
-    let (result, report) = one_frame(server, &OPEN, &mut user);
+fn vencrypt_without_a_certificate_runs_the_session_inside_tls_all_the_same() {
+    let server = |types: &[u32]| Server {
+        security: vec![19, 2],
+        vencrypt: types.to_vec(),
+        password: Some(b"sesame12".to_vec()),
+        user: Some((b"ada".to_vec(), b"a longer password".to_vec())),
+        ..Server::default()
+    };
+    let user = || User { name: Some("ada"), password: Some("a longer password"), ..User::default() };
+    // As TigerVNC offers it by itself (TLSVnc beside VNC authentication); a name and a
+    // password; and nothing at all, where the settings allow that.
+    for (types, opts, chosen, asked) in [
+        (&[258, 2][..], Options::default(), 258, vec![(19, false)]),
+        (&[259, 2], Options::default(), 259, vec![(19, true)]),
+        (&[257, 2, 1], OPEN, 257, vec![]),
+    ] {
+        let mut u = if chosen == 258 { User { password: Some("sesame12"), ..User::default() } } else { user() };
+        let (result, report) = one_frame(server(types), &opts, &mut u);
+        assert_eq!(result.unwrap(), (19, Some(chosen), true), "{types:?}");
+        let report = report.strict();
+        assert_eq!((report.subtype, report.signed_in), (Some(chosen), Some(true)));
+        // Said once, before the password was asked for: encrypted, and nobody checked.
+        assert_eq!((&u.unchecked[..], &u.plain[..], &u.asked[..]), (&[19][..], &[][..], &asked[..]), "{types:?}");
+        assert!(u.shown.is_empty());
+
+        // Not wanted: the user's own end, before the type is taken or a password asked for.
+        let mut u = User { wary: true, ..user() };
+        let (result, report) = one_frame(server(types), &opts, &mut u);
+        assert!(matches!(result, Err(Error::Cancelled)), "{types:?}: {result:?}");
+        assert!(u.asked.is_empty() && report.strict().subtype.is_none());
+    }
+    // No sign-in at all isn't taken unless the settings allow it: the next type is.
+    let mut u = User { password: Some("sesame12"), ..User::default() };
+    let (result, _) = one_frame(server(&[257, 2]), &Options::default(), &mut u);
     assert_eq!(result.unwrap(), (19, Some(2), false));
-    assert_eq!(report.strict().signed_in, Some(true));
+    assert_eq!((&u.unchecked[..], &u.plain[..]), (&[][..], &[19][..]));
+    // A wrong password inside it is the server's "no".
+    let mut wrong = User { password: Some("not it"), ..User::default() };
+    let (result, report) = one_frame(server(&[258]), &Options::default(), &mut wrong);
+    assert!(matches!(result, Err(Error::SignIn(_))), "{result:?}");
+    assert_eq!(report.strict().signed_in, Some(false));
+}
+
+#[test]
+fn tls_without_a_certificate_that_goes_wrong_ends_before_any_password() {
+    let server = |fault| Server { security: vec![19], vencrypt: vec![258], password: Some(b"sesame12".to_vec()), fault: Some(fault), ..Server::default() };
+    // A key exchange weaker than we take, a server that can't start TLS, and one that
+    // says it starts and sends something else.
+    for (fault, why) in [(Fault::TlsSmallKey, "1024 bits"), (Fault::TlsRefused, "couldn't start it"), (Fault::TlsGarbage, "")] {
+        let mut u = User { password: Some("sesame12"), ..User::default() };
+        let (result, report) = one_frame(server(fault), &Options::default(), &mut u);
+        match result {
+            Err(Error::Tls(said)) => assert!(said.contains(why), "{fault:?}: {said}"),
+            other => panic!("{fault:?}: {other:?}"),
+        }
+        assert!(u.asked.is_empty() && report.signed_in.is_none(), "{fault:?}");
+    }
+    // A server that has a certificate after all isn't one of these: the exchange we
+    // offer has none in it, and nothing else is offered.
+    let (mut with_certificate, _) = with_tls(&[258]);
+    with_certificate.security = vec![19];
+    with_certificate.fault = Some(Fault::TlsCertificate);
+    let (result, report) = one_frame(with_certificate, &Options::default(), &mut User { password: Some("sesame12"), ..User::default() });
+    assert!(matches!(result, Err(Error::Tls(_))), "{result:?}");
+    assert!(report.signed_in.is_none());
 
     // Nothing we take: nothing is chosen, and the reason names each type.
-    let server = Server { security: vec![19], vencrypt: vec![259, 256], ..Server::default() };
+    let server = Server { security: vec![19], vencrypt: vec![263, 256], ..Server::default() };
     let (result, report) = one_frame(server, &OPEN, &mut User::default());
     assert_eq!(report.strict().subtype, None);
     assert_eq!(
         result.unwrap_err().to_string(),
-        "no way to sign in that both sides accept: the server offers, in VeNCrypt, TLSPlain (259), whose TLS shows no \
-         certificate; Plain (256), which would send the password as it is"
+        "no way to sign in that both sides accept: the server offers, in VeNCrypt, TLSSASL (263), which rustytsc doesn't \
+         do; Plain (256), which would send the password as it is"
     );
 }
 

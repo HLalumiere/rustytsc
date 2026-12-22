@@ -160,6 +160,10 @@ struct Win {
     scale: f64,
     /// Size the compositor asked for, if any (maximized, tiled, fullscreen).
     suggested: Option<(u32, u32)>,
+    /// The size the window takes where it is ours to choose, in desktop pixels, when
+    /// that isn't its view's: a size asked for at the start that the desktop takes
+    /// only later (the window has it first, and the desktop follows the window).
+    natural: Option<(u32, u32)>,
     /// The last configure left the window floating: not maximized, tiled or full
     /// screen, so its size is ours to choose.
     floating: bool,
@@ -223,8 +227,16 @@ pub struct App {
     /// `--debug=stats`: the counters at the last `perf:` line.
     perf: overlay::PerfMark,
     /// Show the bar in fullscreen (`displayconnectionbar`).
-    /// Keep the remote desktop the window's size (`dynamic resolution`, no smart sizing).
+    /// Keep the remote desktop the window's size (`dynamic resolution`, no smart sizing),
+    /// where the connection can and no layout of monitors fixes the sizes.
     pub dynamic_resolution: bool,
+    /// What the settings ask of that (`dynamic resolution`, no smart sizing), whatever
+    /// the connection can do just now: a server may say only later, or take it back.
+    pub resize_wanted: bool,
+    /// The desktop's size as the command line or the file asks, in pixels, for a
+    /// connection that says only later whether its desktop takes one: asked of it once
+    /// it does (the window takes the size first). `None`: the desktop keeps its own.
+    pub start_size: Option<(u32, u32)>,
     /// What the connection can do (everything until its module says: see
     /// [`App::set_capabilities`]).
     pub caps: remote::Capabilities,
@@ -232,8 +244,19 @@ pub struct App {
     resize_timer: Option<smithay_client_toolkit::reexports::calloop::RegistrationToken>,
     /// What was asked of the server, and what it answered.
     resize_asked: resize::Asked,
-    /// Follow monitor changes in a multi-monitor session (see `multi.rs`).
+    /// Follow monitor changes in a multi-monitor session (see `multi.rs`). Also: several
+    /// monitors were asked for, whether or not a layout is in force (`plan`) yet.
     pub hotplug: Option<multi::Hotplug>,
+    /// The remote desktop's own screens, as its server reports them (`Event::Screens`).
+    remote_screens: Vec<Rect>,
+    /// Said once: why several monitors show the remote desktop in one window.
+    one_window_said: bool,
+    /// A layout of our monitors asked of a connection that says only during the session
+    /// whether it takes one: in force (`plan`) once the desktop has its size.
+    layout_asked: Option<multi::Plan>,
+    /// Pending: what to do with several monitors when the server says nothing of a
+    /// layout (see `multi.rs`).
+    layout_timer: Option<smithay_client_toolkit::reexports::calloop::RegistrationToken>,
     /// Pending re-layout after a monitor change.
     hotplug_timer: Option<smithay_client_toolkit::reexports::calloop::RegistrationToken>,
     pub bar_enabled: bool,
@@ -309,6 +332,11 @@ pub struct App {
     picture: PictureDelay,
     /// The live test runner's panel (inert unless the runner started us).
     test: testpanel::TestPanel,
+    /// The session isn't encrypted: the title and the bar say so.
+    unencrypted: bool,
+    /// The session only looks (its module said so): the bar's title says it, as the
+    /// window's does from the start.
+    pub view_only: bool,
     /// Auto-reconnect is trying again: (attempt, of at most), shown by [`notice`].
     reconnecting: Option<(u32, u32)>,
     notice: Option<notice::Notice>,
@@ -375,6 +403,12 @@ fn gpu(conn: &Connection) -> Option<Gpu> {
     }
 }
 
+/// How a window's title and the bar mark a session that isn't encrypted.
+pub(crate) const NOT_ENCRYPTED: &str = "Not encrypted";
+
+/// And one that only looks: nothing typed or clicked in it goes anywhere.
+pub(crate) const VIEW_ONLY: &str = "View only";
+
 impl App {
     /// Bind the globals this client needs. Fails if the compositor lacks wl_compositor,
     /// xdg_wm_base or wl_shm; viewporter and fractional scale are optional.
@@ -418,11 +452,17 @@ impl App {
             bar: None,
             perf: Default::default(),
             dynamic_resolution: true,
+            resize_wanted: true,
+            start_size: None,
             caps: remote::Capabilities::ALL,
             resize_timer: None,
             resize_asked: Default::default(),
             hotplug: None,
             hotplug_timer: None,
+            remote_screens: Vec::new(),
+            one_window_said: false,
+            layout_asked: None,
+            layout_timer: None,
             bar_enabled: true,
             bar_pinned: true,
             host: String::new(),
@@ -462,6 +502,8 @@ impl App {
             output_hidden: false,
             shown_timer: None,
             test: testpanel::TestPanel::default(),
+            unencrypted: false,
+            view_only: false,
             reconnecting: None,
             notice: None,
             hold_frames: false,
@@ -561,6 +603,8 @@ impl App {
                 if self.rail.is_none() && self.gpu.is_some() && !self.shown_once {
                     self.hold_picture("first picture");
                 }
+                // Several monitors, and a server that may never say it takes a layout.
+                self.fixed_layout_soon();
                 // In a tab, the desktop follows the tab (its size may have come before
                 // there was a session to ask).
                 if let Some(size) = self.host_size() {
@@ -588,6 +632,16 @@ impl App {
             Event::SignedIn(user) => {
                 self.user = Some(crate::prompt::clean(&user, false));
                 self.draw_bar();
+            }
+            Event::Capabilities(caps) => self.set_capabilities(caps),
+            Event::Screens(screens) => self.remote_screens_seen(screens),
+            Event::LayoutAnswer(taken) => self.layout_answered(taken),
+            Event::Unencrypted => {
+                // Before the window is made: its title has the mark from the start, and
+                // first, where a title cut short still shows it.
+                if !std::mem::replace(&mut self.unencrypted, true) {
+                    self.title = crate::prompt::title(&format!("{NOT_ENCRYPTED} - {}", self.title));
+                }
             }
             Event::Gfx(frame) => self.gfx_frame(&frame, qh),
             Event::Paint => self.present(qh),
@@ -652,6 +706,7 @@ impl App {
             _fractional: fractional,
             scale: 1.0,
             suggested: None,
+            natural: None,
             floating: true,
             size: (0, 0),
             configured: false,
@@ -907,10 +962,22 @@ impl App {
             self.pending_acks.push(id);
         }
         let Some(g) = self.gpu.as_mut() else {
-            self.flush_acks();
-            // A channel set up for the GPU before it was lost: nothing can show it.
-            if self.shared.desktop().gpu_only() {
-                self.end_without_gpu("graphics pipeline frames without the GPU");
+            // Without the GPU: a plain desktop's steps are drawn on the shared desktop's
+            // pixels (`desktop.rs`), and shown as any picture is then.
+            let drawn = self.shared.desktop().draw(frame);
+            match drawn {
+                Ok(()) => {
+                    self.picture.drawn(frame.started);
+                    self.frame_drawn(frame, qh);
+                    self.arm_ack_timer();
+                }
+                Err(_) => {
+                    self.flush_acks();
+                    // A channel set up for the GPU before it was lost: nothing can show it.
+                    if self.shared.desktop().gpu_only() {
+                        self.end_without_gpu("graphics pipeline frames without the GPU");
+                    }
+                }
             }
             return;
         };
@@ -924,25 +991,7 @@ impl App {
                     }
                 }
                 self.host_damage(&damage);
-                if self.hold_frames && self.reconnecting.is_none() {
-                    // Released once the new connection has drawn about the whole desktop,
-                    // not on its first small fill, which flashed.
-                    let desk = {
-                        let d = self.shared.desktop();
-                        u64::from(d.width) * u64::from(d.height)
-                    };
-                    self.held_area += drawn_area(frame, desk);
-                    if self.held_area * 10 >= desk * 9 {
-                        self.hold_frames = false;
-                        if self.frames_to_log > 0 {
-                            eprintln!("frames: hold released, {} of {desk} pixels drawn", self.held_area);
-                        }
-                    }
-                }
-                if !self.hold_frames {
-                    self.shown_once = true;
-                    self.present(qh);
-                }
+                self.frame_drawn(frame, qh);
             }
             Err(e) => self.lose_gpu(&format!("graphics pipeline: {e}")),
         }
@@ -950,6 +999,36 @@ impl App {
         // minimized window may not draw, so don't let the server wait longer than this
         // (or, the picture not on screen, have it slow down: see HIDDEN_AFTER).
         self.arm_ack_timer();
+    }
+
+    /// A frame's steps are drawn: show the picture, unless the last one is held until
+    /// about the whole desktop is drawn again (see [`hold_picture`](Self::hold_picture)).
+    fn frame_drawn(&mut self, frame: &remote::GfxFrame, qh: &QueueHandle<Self>) {
+        if self.hold_frames && self.reconnecting.is_none() {
+            // Released once the new connection has drawn about the whole desktop,
+            // not on its first small fill, which flashed.
+            let desk = {
+                let d = self.shared.desktop();
+                u64::from(d.width) * u64::from(d.height)
+            };
+            self.held_area += drawn_area(frame, desk);
+            // (A frame that says it is the whole desktop is, a plain colour or not.)
+            if frame.whole {
+                self.hold_frames = false;
+                if self.frames_to_log > 0 {
+                    eprintln!("frames: hold released, the whole desktop drawn anew");
+                }
+            } else if self.held_area * 10 >= desk * 9 {
+                self.hold_frames = false;
+                if self.frames_to_log > 0 {
+                    eprintln!("frames: hold released, {} of {desk} pixels drawn", self.held_area);
+                }
+            }
+        }
+        if !self.hold_frames {
+            self.shown_once = true;
+            self.present(qh);
+        }
     }
 
     /// Acknowledge the frames shown since the last call (they are on screen now).
@@ -1312,8 +1391,11 @@ impl App {
     ///
     /// Keys go to the server as physical positions, so the remote session's own keyboard
     /// layout and IME turn them into characters; the local layout and any local IME
-    /// (this client doesn't use text-input) play no part.
-    fn key(&mut self, evdev: u32, text: Option<&str>, down: bool, repeat: bool) {
+    /// (this client doesn't use text-input) play no part. `keysym` goes with each: what
+    /// the key types in the local layout as it is now (its level, its group; a dead key
+    /// as the dead key it is, uncomposed), or 0 where nobody knows. A protocol that names
+    /// keys by what they type goes by that, and the server makes characters of dead keys.
+    fn key(&mut self, evdev: u32, keysym: u32, text: Option<&str>, down: bool, repeat: bool) {
         if down && !repeat && evdev == KEY_ENTER && self.mods.ctrl && self.mods.alt {
             self.swallowed.insert(evdev);
             self.toggle_fullscreen();
@@ -1373,7 +1455,7 @@ impl App {
         } else {
             self.pressed.remove(&sc);
         }
-        self.send(InputEvent::Key { scancode: sc, down, repeat, keysym: 0 });
+        self.send(InputEvent::Key { scancode: sc, down, repeat, keysym });
         // The press toggled the server's Scroll Lock. Telling the session loop too keeps
         // it on when the server asks for the lock state again (reconnect, reactivation).
         // One count serves the tab and our window; the tab's other lock keys are the
@@ -1403,12 +1485,13 @@ impl App {
 
     /// Ctrl+Alt+Del: left Ctrl, left Alt, Delete (evdev), pressed then released.
     fn send_ctrl_alt_del(&mut self) {
-        let keys = [29u32, 56, 111];
-        for k in keys {
-            self.key(k, None, true, false);
+        // Each with its name, where the server goes by names: Control_L, Alt_L, Delete.
+        let keys = [(29u32, 0xffe3), (56, 0xffe9), (111, 0xffff)];
+        for (k, keysym) in keys {
+            self.key(k, keysym, None, true, false);
         }
-        for k in keys.iter().rev() {
-            self.key(*k, None, false, false);
+        for (k, _) in keys.iter().rev() {
+            self.key(*k, 0, None, false, false);
         }
     }
 
@@ -1684,7 +1767,7 @@ impl SeatHandler for App {
                 &seat,
                 None,
                 self.loop_handle.clone(),
-                Box::new(|app: &mut App, _, ev: KeyEvent| app.key(ev.raw_code, ev.utf8.as_deref(), true, true)),
+                Box::new(|app: &mut App, _, ev: KeyEvent| app.key(ev.raw_code, ev.keysym.raw(), ev.utf8.as_deref(), true, true)),
             );
             match kb {
                 Ok(kb) => self.keyboard = Some(kb),
@@ -1774,12 +1857,12 @@ impl KeyboardHandler for App {
     /// Key down: remember the serial (needed to set the selection), then forward.
     fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, serial: u32, ev: KeyEvent) {
         self.last_serial = serial;
-        self.key(ev.raw_code, ev.utf8.as_deref(), true, false);
+        self.key(ev.raw_code, ev.keysym.raw(), ev.utf8.as_deref(), true, false);
     }
 
     /// Key up: forward.
     fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, ev: KeyEvent) {
-        self.key(ev.raw_code, None, false, false);
+        self.key(ev.raw_code, 0, None, false, false);
     }
 
     /// Remember modifiers for shortcuts, and keep the server's Num/Caps Lock in step
@@ -2093,7 +2176,11 @@ fn forget_floating_size(win: &mut Win) {
 }
 
 fn size_win(win: &mut Win, dw: u32, dh: u32, max: Option<(u32, u32)>) {
-    let (vw, vh) = win.view.map_or((dw, dh), |v| (v.width.max(1) as u32, v.height.max(1) as u32));
+    let (vw, vh) = match (win.natural, win.view) {
+        (Some(natural), _) => natural,
+        (None, Some(v)) => (v.width.max(1) as u32, v.height.max(1) as u32),
+        (None, None) => (dw, dh),
+    };
     match &win.viewport {
         Some(vp) => {
             let natural = fit(((vw as f64 / win.scale).round() as u32, (vh as f64 / win.scale).round() as u32), max);
@@ -2421,6 +2508,7 @@ mod tests {
             ],
             frame_id: None,
             started: None,
+            whole: false,
         };
         assert_eq!(drawn_area(&frame, 1_000_000), 200 + 400 + 600 + 20);
     }
@@ -2433,13 +2521,13 @@ mod tests {
         let red: Vec<u8> = [vec![52u8; n], vec![99u8; n], vec![254u8; n]].concat();
         let mut picture = red.clone();
         picture[5 * 61] = 200; // a sampled pixel of another colour
-        let frame = |yuv: Vec<u8>| remote::GfxFrame { ops: vec![O::UploadYuv { id: 0, rect: r, yuv, filter: false }], frame_id: None, started: None };
+        let frame = |yuv: Vec<u8>| remote::GfxFrame { ops: vec![O::UploadYuv { id: 0, rect: r, yuv, filter: false }], frame_id: None, started: None, whole: false };
         // A one-colour update of the whole desktop is a placeholder; a picture counts.
         assert_eq!(drawn_area(&frame(red.clone()), n as u64), 0);
         assert_eq!(drawn_area(&frame(picture), n as u64), n as u64);
         // On a desktop twice as large it's a quarter of it: counted, plain or not.
         assert_eq!(drawn_area(&frame(red), 4 * n as u64), n as u64);
-        let fill = remote::GfxFrame { ops: vec![O::Fill { id: 0, rects: vec![r], bgra: [0, 0, 0, 255] }], frame_id: None, started: None };
+        let fill = remote::GfxFrame { ops: vec![O::Fill { id: 0, rects: vec![r], bgra: [0, 0, 0, 255] }], frame_id: None, started: None, whole: false };
         assert_eq!(drawn_area(&fill, n as u64), 0);
         assert!(uniform(&[1, 2, 3, 255].repeat(500), 4));
         assert!(!uniform(&[[1u8, 2, 3, 255].repeat(500), [9, 9, 9, 255].repeat(500)].concat(), 4));
@@ -2462,6 +2550,7 @@ mod tests {
             ],
             frame_id: Some(7),
             started: None,
+            whole: false,
         };
         assert_eq!(
             describe_frame(&frame),

@@ -974,7 +974,7 @@ impl Viewport {
         let area = &self.inner.area;
         let keys = gtk::EventControllerKey::new();
         let me = self.downgrade();
-        keys.connect_key_pressed(move |_, _, code, state| {
+        keys.connect_key_pressed(move |_, key, code, state| {
             let Some(me) = me.upgrade() else { return glib::Propagation::Proceed };
             // Ctrl+Alt+Enter: full screen and back, here rather than on the remote.
             let ctrl_alt = gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK;
@@ -986,7 +986,8 @@ impl Viewport {
                 }
             }
             if let Some(evdev) = code.checked_sub(8) {
-                me.send(&ToSession::Key { code: evdev, pressed: true });
+                // What the key types in our layout, as its X keysym (GDK's values are those).
+                me.send(&ToSession::Key { code: evdev, pressed: true, keysym: glib::translate::IntoGlib::into_glib(key) });
             }
             glib::Propagation::Stop
         });
@@ -997,7 +998,7 @@ impl Viewport {
                 return;
             }
             if let Some(evdev) = code.checked_sub(8) {
-                me.send(&ToSession::Key { code: evdev, pressed: false });
+                me.send(&ToSession::Key { code: evdev, pressed: false, keysym: 0 });
             }
         });
         area.add_controller(keys);

@@ -5,8 +5,10 @@
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use remote::{ClipFormat, EndReason};
+use remote::{ClipFormat, ClipboardEvent, EndReason};
+use smithay_client_toolkit::reexports::calloop::channel::Sender;
 
+use crate::clipformat::MAX_DATA;
 use crate::cursor::CursorShape;
 use crate::desktop::Desktop;
 
@@ -16,6 +18,19 @@ pub enum Event {
     SignedIn(String),
     /// Connected with this desktop size.
     Connected(u32, u32),
+    /// The session's bytes aren't encrypted, as its sign-in was settled: the window's
+    /// title and the bar say so. Sent before [`Event::Connected`].
+    Unencrypted,
+    /// What the connection can do changed: its server has shown more of itself (a
+    /// desktop that takes a new size), or less.
+    Capabilities(remote::Capabilities),
+    /// The remote desktop's own screens: the parts of its picture that its server shows
+    /// as monitors, in the picture's pixels (none: it says nothing of them).
+    Screens(Vec<remote::Rect>),
+    /// The server's word on a size or a layout of monitors we asked for: taken, or not.
+    /// Only from a connection that answers; one that doesn't is taken at its word that
+    /// it can.
+    LayoutAnswer(bool),
     /// New pixels in the shared desktop.
     Paint,
     /// One frame of graphics-pipeline ops for the GPU.
@@ -52,6 +67,23 @@ pub enum ClipEvent {
     /// A helper thread converted remote data of this kind, fetched by request number
     /// `request` (`None`: it didn't convert).
     Converted { kind: crate::clipformat::Kind, request: u64, data: Option<Vec<u8>> },
+}
+
+impl ClipEvent {
+    /// A module's clipboard event, copied out of its buffers. Remote data over the size
+    /// limit is treated as a failed request.
+    pub fn of(ev: ClipboardEvent<'_>) -> Self {
+        match ev {
+            ClipboardEvent::Ready => ClipEvent::Ready,
+            ClipboardEvent::RemoteFormats(f) => ClipEvent::Formats(f.to_vec()),
+            ClipboardEvent::RemoteData { format, data, list } => ClipEvent::Data {
+                format,
+                data: data.filter(|d| d.len() <= MAX_DATA).map(<[u8]>::to_vec),
+                list,
+            },
+            ClipboardEvent::DataRequest { format } => ClipEvent::Request(format),
+        }
+    }
 }
 
 /// State shared by the handler and the Wayland thread.
@@ -103,6 +135,34 @@ impl Shared {
     /// turning that panic into a crash of the Wayland thread.
     pub fn desktop(&self) -> MutexGuard<'_, Desktop> {
         self.desktop.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Hand a frame of GPU steps to the Wayland thread, from a module's thread.
+    /// Frames are acknowledged once shown, which paces a well-behaved server; one that
+    /// sends regardless is held back here, so the queue (frames carry pixels) can't grow
+    /// without bound: past [`MAX_QUEUED_FRAMES`] or [`MAX_QUEUED_BYTES`] the module's
+    /// thread waits. Once the Wayland thread is closing, frames are dropped instead.
+    pub fn queue_frame(&self, tx: &Sender<Event>, frame: remote::GfxFrame) {
+        use std::sync::atomic::Ordering;
+        let s = self;
+        s.frames.fetch_add(1, Ordering::Relaxed); // a desktop update, for the overlay
+        loop {
+            if s.closing.load(Ordering::Acquire) {
+                return;
+            }
+            let queued = s.gfx_queued.load(Ordering::Acquire);
+            if queued < MAX_QUEUED_FRAMES && (queued == 0 || s.gfx_bytes.load(Ordering::Acquire) < MAX_QUEUED_BYTES) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let bytes = frame.bytes();
+        s.gfx_queued.fetch_add(1, Ordering::AcqRel);
+        s.gfx_bytes.fetch_add(bytes, Ordering::AcqRel);
+        if tx.send(Event::Gfx(frame)).is_err() {
+            s.gfx_queued.fetch_sub(1, Ordering::AcqRel);
+            s.gfx_bytes.fetch_sub(bytes, Ordering::AcqRel);
+        }
     }
 }
 

@@ -166,6 +166,8 @@ impl App {
             Some(u) => format!("{u} @ {}", self.host),
             None => self.host.clone(),
         };
+        let marks: Vec<String> = [(self.view_only, super::VIEW_ONLY), (self.unencrypted, super::NOT_ENCRYPTED)].iter().filter(|(on, _)| *on).map(|(_, mark)| mark.to_lowercase()).collect();
+        let title = if marks.is_empty() { title } else { format!("{title} ({})", marks.join(", ")) };
         let (pinned, stats_on) = (self.bar_pinned, self.overlay.is_some());
         let Self { pool, bar, compositor, .. } = self;
         let Some(bar) = bar.as_mut() else { return };

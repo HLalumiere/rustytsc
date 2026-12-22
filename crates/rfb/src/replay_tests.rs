@@ -3,51 +3,13 @@
 //! end a session in an error and in nothing else. (The fuzzer proper, which looks for
 //! such bytes instead of rolling dice, is `fuzz/`: see `scripts/rfb-fuzz.sh`.)
 use crate::clipboard::{self, Caps, Clip, Format, Formats};
-use crate::replay::{fuzz, replay, Tee};
+use crate::replay::{fuzz, recorded, replay, Tee};
 use crate::testserver::{Draw, Picture, Server, Step};
 use crate::{encoding, Connection, Event, Options, Screen};
 use std::path::PathBuf;
 
-struct Recorded {
-    name: String,
-    opts: Options,
-    size: (usize, usize),
-    updates: u32,
-    sha256: String,
-    data: Vec<u8>,
-}
-
 fn directory() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/streams")
-}
-
-/// The streams `streams.txt` lists: "FILE OPTIONS WIDTHxHEIGHT UPDATES SHA-256".
-fn recorded() -> Vec<Recorded> {
-    let list = std::fs::read_to_string(directory().join("streams.txt")).expect("tests/streams/streams.txt");
-    let mut all = Vec::new();
-    for line in list.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        let [name, options, size, updates, sha256] = fields[..] else { panic!("not a stream's line: {line}") };
-        let mut opts = Options { allow_none: true, cursor: false, ..Options::default() };
-        for option in options.split(',') {
-            match option.split_once('=') {
-                None if option == "cursor" => opts.cursor = true,
-                None if option == "-" => {}
-                Some(("jpeg", quality)) => opts.jpeg = Some(quality.parse().expect("a quality")),
-                _ => panic!("{name}: an option this test doesn't know: {option}"),
-            }
-        }
-        let (width, height) = size.split_once('x').expect("WIDTHxHEIGHT");
-        all.push(Recorded {
-            name: name.to_owned(),
-            opts,
-            size: (width.parse().unwrap(), height.parse().unwrap()),
-            updates: updates.parse().unwrap(),
-            sha256: sha256.to_owned(),
-            data: std::fs::read(directory().join(name)).unwrap_or_else(|e| panic!("{name}: {e}")),
-        });
-    }
-    all
+    crate::replay::streams()
 }
 
 #[test]

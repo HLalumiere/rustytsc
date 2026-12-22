@@ -68,6 +68,8 @@ struct Update {
     raw: Option<Raw>,
     ops: Vec<GfxOp>,
     bytes: usize,
+    /// The pixels its rectangles have covered so far, to say when it is the whole desktop.
+    area: u64,
     started: Instant,
 }
 
@@ -217,7 +219,7 @@ impl<S: Read + Write> Connection<S> {
     /// The steps that set up the desktop's one surface at its size: the first frame for
     /// the compositor, before any update.
     pub fn desktop(&self) -> GfxFrame {
-        GfxFrame { ops: surface(self.width, self.height), frame_id: None, started: None }
+        GfxFrame { ops: surface(self.width, self.height), frame_id: None, started: None, whole: false }
     }
 
     /// What the server has confirmed of the extensions: what may be sent.
@@ -394,7 +396,7 @@ impl<S: Read + Write> Connection<S> {
                         let started = Instant::now();
                         self.wire.u8("an update")?;
                         let rects_left = self.wire.u16("an update")?;
-                        self.update = Some(Update { rects_left, raw: None, ops: Vec::new(), bytes: 0, started });
+                        self.update = Some(Update { rects_left, raw: None, ops: Vec::new(), bytes: 0, area: 0, started });
                         // One with no rectangles is whole already.
                         if rects_left > 0 {
                             return Ok(None);
@@ -509,6 +511,7 @@ impl<S: Read + Write> Connection<S> {
             self.rectangles += 1;
             if !pseudo {
                 self.last_encoding = Some(enc);
+                u.area += u64::from(w16) * u64::from(h16);
             }
             match enc {
                 // "LastRect": the update ends here, whatever its count said.
@@ -615,11 +618,14 @@ impl<S: Read + Write> Connection<S> {
         if u.rects_left == 0 && u.raw.is_none() {
             let frame_id = self.next_frame;
             self.next_frame = self.next_frame.wrapping_add(1);
-            return Ok(Some(GfxFrame { ops: u.ops, frame_id: Some(frame_id), started: Some(u.started) }));
+            // As many pixels as the desktop has (as it is now, had the update resized it):
+            // the answer to a request for all of it.
+            let whole = u.area >= u64::from(self.width) * u64::from(self.height);
+            return Ok(Some(GfxFrame { ops: u.ops, frame_id: Some(frame_id), started: Some(u.started), whole }));
         }
         let part = (u.bytes >= self.batch_limit).then(|| {
             u.bytes = 0;
-            GfxFrame { ops: std::mem::take(&mut u.ops), frame_id: None, started: None }
+            GfxFrame { ops: std::mem::take(&mut u.ops), frame_id: None, started: None, whole: false }
         });
         self.update = Some(u);
         Ok(part)

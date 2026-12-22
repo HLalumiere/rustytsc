@@ -56,6 +56,34 @@ pub trait Ask {
     /// server's? Asked at every connection, before any password is: remembering a key
     /// that was accepted is the caller's. `false`: [`Error::KeyUntrusted`].
     fn server_key(&mut self, key: &ra2::ServerKey) -> bool;
+    /// Security type `security`, as it was settled, leaves the session's bytes as they
+    /// are: what is shown and typed can be read, and changed, on the way. (None, VNC
+    /// authentication, RA2ne and Diffie-Hellman authentication, which protect the
+    /// sign-in at most, and VeNCrypt's types without TLS.) Asked before any password
+    /// is, so the caller can say so where it asks for one. `false`: the user gave up
+    /// ([`Error::Cancelled`]).
+    fn unencrypted(&mut self, security: u8) -> bool {
+        let _ = security;
+        true
+    }
+    /// Security type `security`, as it was settled, encrypts the session with a server
+    /// that shows nothing of who it is (VeNCrypt's TLS types, which have no
+    /// certificate): nobody on the way can read along, and whoever takes the server's
+    /// place can read and change everything, the password included where it is sent as
+    /// it is (TLSPlain). Asked before any password is. `false`: the user gave up
+    /// ([`Error::Cancelled`]).
+    fn unchecked(&mut self, security: u8) -> bool {
+        let _ = security;
+        true
+    }
+    /// The server turned the sign-in down, in its own words. RFB has no second try on
+    /// a connection: `true` makes a new one, where the session can
+    /// ([`crate::Session::connect`]), and every question of the sign-in is asked
+    /// again on it. `false`: [`Error::SignIn`] ends the session.
+    fn again(&mut self, why: &str) -> bool {
+        let _ = why;
+        false
+    }
 }
 
 /// How a sign-in went.
@@ -93,6 +121,9 @@ pub(crate) fn none_usable<T>(offered: &[u8], allow_none: bool) -> Result<T> {
 
 /// The exchange of type `chosen`, up to (not with) its SecurityResult.
 pub(crate) fn run<S: Read + Write>(wire: &mut Wire<Stream<S>>, chosen: u8, opts: &Options, ask: &mut dyn Ask) -> Result<Signed> {
+    if matches!(chosen, NONE | VNC_AUTHENTICATION | RA2NE | DIFFIE_HELLMAN) && !ask.unencrypted(chosen) {
+        return Err(Error::Cancelled);
+    }
     let subtype = match chosen {
         NONE => None,
         VNC_AUTHENTICATION => {

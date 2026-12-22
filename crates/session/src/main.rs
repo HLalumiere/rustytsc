@@ -1,7 +1,8 @@
-//! `rustytsc-session`: one RDP connection in a Wayland window.
+//! `rustytsc-session`: one connection in a Wayland window.
 //!
-//! Reads an `.rdp` file and/or mstsc-style switches, connects with FreeRDP on its own
-//! thread, and shows the desktop in an xdg_toplevel. Exit status: 0 for a normal end
+//! Reads a connection file and/or mstsc-style switches, connects with the file's
+//! protocol module on its own threads ([`module`]: RDP through FreeRDP, VNC through our
+//! `rfb` crate), and shows the desktop in an xdg_toplevel. Exit status: 0 for a normal end
 //! (local close or server logoff), 1 for a connection error, 2 for bad usage or setup.
 
 /// `eprintln!` as one write a line. std's writes a line in pieces (stderr is unbuffered),
@@ -41,8 +42,10 @@ mod gateway;
 mod keymap;
 mod keyring;
 mod launcher;
+mod module;
 mod notify;
 mod outputs;
+mod pins;
 mod pipe;
 mod prompt;
 mod remembered;
@@ -51,15 +54,13 @@ mod signals;
 mod sound;
 mod testdrop;
 mod ui;
+mod vnc;
 
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use freerdp::sys::{
-    FreeRDP_Settings_Keys_Bool as B, FreeRDP_Settings_Keys_String as S, FreeRDP_Settings_Keys_UInt32 as U,
-};
-use freerdp::{FileTrust, Session, Settings};
+use rdpfile::catalog::Protocol;
 use remote::EndReason;
 use rdpfile::trust::Redirection;
 use rdpfile::{RdpConfig, RdpFile, ScreenMode};
@@ -68,7 +69,6 @@ use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use wayland_client::{globals::registry_queue_init, Connection};
 
 use crate::app::App;
-use crate::bridge::Bridge;
 use crate::events::Shared;
 
 /// Make C's stdout line-buffered. FreeRDP writes its INFO and DEBUG lines there; into a
@@ -186,12 +186,18 @@ fn apply_process_options(o: &cli::Options) -> Result<(), String> {
 /// Connect to Wayland, build the settings, start the session and run the event loop
 /// until the session ends. Errors are setup failures; connection failures are reported
 /// and turned into the exit status.
+///
+/// What is one protocol's own (its library, its settings, its connection) is its
+/// module's ([`module`]); the rest is the same for every protocol.
 fn run(opts: cli::Options) -> Result<ExitCode, String> {
-    freerdp::check_library()?;
     let file = match &opts.file {
         Some(p) => Some(RdpFile::read(p).map_err(|e| format!("{}: {e}", p.display()))?),
         None => None,
     };
+    // The protocol, from the file and the switches together (`/v:vnc://host` names one).
+    let named = with_switches(&opts, &applied_file(file.as_ref(), None, &opts.set).unwrap_or_default());
+    let protocol = Protocol::of_file(&named);
+    module::check(protocol)?;
     // --check and --forget connect to nothing: they work for any file (--check reports
     // its signature).
     if opts.check {
@@ -211,28 +217,31 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
         eprintln!("warning: the file's signature is invalid: {why}; connecting anyway (--trust-file)");
     }
     let connects = !opts.list && !opts.list_devices && !opts.capabilities;
-    // FreeRDP connects only where rdpfile reads the address (see apply_rdp_file), so an
-    // address it can't read is refused here, before anyone is asked about it.
-    if let Some(f) = file.as_ref().filter(|_| connects) {
-        let effective = with_switches(&opts, &applied_file(Some(f), None, &opts.set).unwrap_or_default());
-        if let Some(a) = unreadable_address(&effective) {
+    // A file from a rustytsc with more protocols than this one must not connect as RDP.
+    if let Some(other) = Protocol::unknown(&named).filter(|_| connects) {
+        return Err(format!("the file is for a protocol this rustytsc doesn't have ({}). Not connecting", prompt::clean(other, false)));
+    }
+    // A module connects only where rdpfile reads the address (RDP's: see apply_rdp_file),
+    // so an address it can't read is refused here, before anyone is asked about it.
+    if file.is_some() && connects {
+        if let Some(a) = unreadable_address(&named) {
             return Err(format!("the file's address can't be read ({}). Not connecting", prompt::clean(&a, false)));
         }
     }
     // An untrusted file's drives, worked out once: the prompt names these folders and the
     // connection shares the same ones, even if a link changes while the prompt is up.
     let untrusted = file.as_ref().filter(|_| !opts.trust_file && connects);
-    let drives = untrusted.and_then(freerdp::drives_for_untrusted);
+    let drives = untrusted.and_then(|f| module::drives(protocol, f));
     // Ask before an untrusted file connects (see `consent`). `None`: the file is applied
     // as written (--trust-file, or no file).
     let allow = match untrusted {
         Some(f) => Some(file_consent(&opts, f, drives.as_ref())?),
         None => None,
     };
-    // What FreeRDP gets: the file (restricted unless trusted), then `--set` on top, which
-    // the user typed and so isn't restricted.
+    // What the module gets: the file (restricted unless trusted), then `--set` on top,
+    // which the user typed and so isn't restricted.
     let applied = applied_file(file.as_ref(), allow.as_deref().map(|a| (a, drives.as_ref())), &opts.set);
-    let cfg = applied.as_ref().map(RdpFile::config).unwrap_or_default();
+    let cfg = module::config(protocol, applied.as_ref().map(RdpFile::config).unwrap_or_default());
 
     let conn = Connection::connect_to_env().map_err(|e| format!("no Wayland display: {e}"))?;
     let (globals, mut queue) = registry_queue_init::<App>(&conn).map_err(|e| format!("Wayland registry: {e}"))?;
@@ -332,8 +341,8 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
         Some(size) => size,
         None => desktop_size(&opts, &cfg, fullscreen, app.output_pixels()),
     };
-    let mut settings = build_settings(&opts, applied.as_ref(), &cfg, width, height).map_err(|e| format!("settings: {e}"))?;
-    let host = settings.server_hostname().unwrap_or_default();
+    let mut module = module::prepare(protocol, &opts, applied.as_ref(), &cfg, width, height)?;
+    let host = module.host();
     if host.is_empty() {
         return Err("no remote computer given (full address or /v:)".into());
     }
@@ -353,7 +362,7 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
         }
         match app::multi::build_plan(app.outputs(), false, &cfg.display.selected_monitors) {
             Ok(p) => {
-                settings.set_layout(&p.layout).map_err(|e| format!("monitor layout: {e}"))?;
+                module.set_layout(&p.layout)?;
                 size = (p.layout.desktop_width as u32, p.layout.desktop_height as u32);
                 // Remote coordinates put the primary monitor's corner at 0,0; the others
                 // may be left of or above it.
@@ -374,7 +383,7 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
         // Windowed, the app's window shows one remote monitor at a time.
         match plan(&app, fullscreen || app.host_returns(), span, &cfg.display.selected_monitors) {
             Ok(p) => {
-                settings.set_layout(&p.layout).map_err(|e| format!("monitor layout: {e}"))?;
+                module.set_layout(&p.layout)?;
                 size = (p.layout.desktop_width as u32, p.layout.desktop_height as u32);
                 eprintln!("{} across {} monitors", if span { "spanning" } else { "multi-monitor" }, p.layout.outputs.len());
                 app.plan = Some(p);
@@ -393,6 +402,12 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
         Some(t) => prompt::title(t),
         None => prompt::title(&format!("{shown} - Remote Desktop Connection")),
     };
+    // A session that only looks says so where its title starts, whoever chose the title:
+    // keys that do nothing would be a puzzle otherwise.
+    if module.view_only() {
+        app.view_only = true;
+        app.title = prompt::title(&format!("{} - {}", app::VIEW_ONLY, app.title));
+    }
     app.stats_at_start = opts.stats;
     app.host = shown.clone();
     app.bar_enabled = cfg.display.connection_bar;
@@ -405,7 +420,8 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
         let k = 0.85;
         ((o.info.logical_width as f64 * k) as u32, (o.info.logical_height as f64 * k) as u32)
     });
-    app.dynamic_resolution = cfg.display.dynamic_resolution && !cfg.display.smart_sizing && app.plan.is_none();
+    app.resize_wanted = cfg.display.dynamic_resolution && !cfg.display.smart_sizing;
+    app.dynamic_resolution = app.resize_wanted && app.plan.is_none();
     // Shown by the app: as the file says (smart sizing, or without dynamic resolution,
     // the picture scales); the app's menus change it.
     app.set_host_scaling(if cfg.display.dynamic_resolution && !cfg.display.smart_sizing { hostproto::Scaling::Resize } else { hostproto::Scaling::Stretch });
@@ -417,21 +433,27 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
     app.tx = Some(tx.clone());
     app.start_test_panel(&tx);
     if app.under_test() {
-        let port = settings.get_u32(U::FreeRDP_ServerPort);
-        let port = u16::try_from(port).unwrap_or(3389);
+        let port = module.port();
         app.test_drop = opts.test_drop.as_deref().and_then(|v| testdrop::parse(v, port));
     }
     shared.gpu_pipeline.store(app.gpu.is_some(), std::sync::atomic::Ordering::Release);
-    // Our own player unless --audio-backend=freerdp (FreeRDP's PulseAudio backend, to compare).
-    // mstsc's default is to let the server adjust to the connection.
-    let audio_quality = applied.as_ref().and_then(|f| f.get_int("audioqualitymode")).filter(|q| (0..=2).contains(q)).unwrap_or(0) as u16;
     shared.audio.hold_ms.store(opts.audio_delay.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
-    let audio = (opts.audio_backend == cli::AudioBackend::Native)
-        .then(|| (opts.audio_latency.unwrap_or(audio::DEFAULT_TARGET_MS), shared.audio.clone()));
-    let bridge = Bridge { shared: shared.clone(), tx, allow_store: !opts.public, pinned: !opts.cert_fingerprints.is_empty(), authentication_level: settings.get_u32(U::FreeRDP_AuthenticationLevel), attempts: Default::default(), keyring: bridge::KeyringState { allowed: !opts.public, always_prompt: opts.prompt || cfg.security.prompt_for_credentials, ..Default::default() }, cursors: Default::default(), audio, audio_quality, location: opts.location.map(|(latitude, longitude, altitude)| freerdp::Position { latitude, longitude, altitude }), gateway: Default::default() };
-    let session = Session::start(settings, bridge).map_err(|e| format!("session: {e}"))?;
-    app.set_capabilities(remote::Backend::capabilities(&session));
-    app.session = Some(Box::new(session));
+    let session = module.start(shared.clone(), tx)?;
+    let caps = session.capabilities();
+    // A connection that says only later whether its desktop takes a size (the size above
+    // was no part of its start): one that was asked for by name is asked of it then.
+    if !caps.resize && !fullscreen && app.plan.is_none() {
+        let asked = opts.width.zip(opts.height).or(cfg.display.width.zip(cfg.display.height));
+        app.start_size = asked.map(|(w, h)| (w.clamp(200, 8192) & !1, h.clamp(200, 8192)));
+    }
+    // Nor whether it takes a layout of monitors: the layout made above was no part of its
+    // start either. It is made again, and asked of the server, once the server says it
+    // takes one; until then, and if it never does, its desktop is its own (`multi.rs`).
+    if !caps.monitors {
+        app.plan = None;
+    }
+    app.set_capabilities(caps);
+    app.session = Some(session);
 
     WaylandSource::new(conn, queue).insert(event_loop.handle()).map_err(|e| format!("event loop: {e}"))?;
     event_loop
@@ -625,15 +647,16 @@ fn applied_file(file: Option<&RdpFile>, untrusted: Option<(&[Redirection], Optio
     Some(f)
 }
 
-/// The address `f` connects to when rdpfile can't read it (the alternate address when
-/// there is one, as it wins, with any `server port`); `None` when it reads, or when the
-/// file names no computer.
+/// The address `f` connects to when rdpfile can't read it as its protocol's (RDP's
+/// alternate address when there is one, as it wins; with any `server port`); `None`
+/// when it reads, or when the file names no computer.
 fn unreadable_address(f: &RdpFile) -> Option<String> {
-    if f.config().target.is_some() {
+    let protocol = Protocol::of_file(f);
+    if protocol.target(f).is_some() {
         return None;
     }
     let given = |key: &str| f.get_str(key).filter(|a| !a.is_empty());
-    let address = given("alternate full address").or_else(|| given("full address"))?;
+    let address = given("alternate full address").filter(|_| protocol == Protocol::Rdp).or_else(|| given("full address"))?;
     Some(match f.get_int("server port") {
         Some(p) => format!("{address}, server port {p}"),
         None => address.to_string(),
@@ -661,13 +684,17 @@ fn with_switches(opts: &cli::Options, file: &RdpFile) -> RdpFile {
 /// the switches, else the file).
 fn forget(opts: &cli::Options, file: Option<&RdpFile>) -> Result<ExitCode, String> {
     let from_file = |key: &str| file.and_then(|f| f.get_str(key)).filter(|v| !v.trim().is_empty()).map(str::to_string);
-    // Saved per computer FreeRDP connects to: the alternate address when there is one.
-    let server = opts.server.clone().or_else(|| from_file("alternate full address")).or_else(|| from_file("full address"));
-    let gateway = opts.gateway.clone().or_else(|| from_file("gatewayhostname"));
-    let targets: Vec<keyring::Target> = [(keyring::Kind::Server, server), (keyring::Kind::Gateway, gateway)]
-        .into_iter()
-        .filter_map(|(k, h)| keyring::Target::new(k, h.as_deref()?))
-        .collect();
+    let named = with_switches(opts, &file.cloned().unwrap_or_default());
+    let targets: Vec<keyring::Target> = match Protocol::of_file(&named) {
+        Protocol::Rdp => {
+            // Saved per computer FreeRDP connects to: the alternate address when there is one.
+            let server = opts.server.clone().or_else(|| from_file("alternate full address")).or_else(|| from_file("full address"));
+            let gateway = opts.gateway.clone().or_else(|| from_file("gatewayhostname"));
+            [(keyring::Kind::Server, server), (keyring::Kind::Gateway, gateway)].into_iter().filter_map(|(k, h)| keyring::Target::new(k, h.as_deref()?)).collect()
+        }
+        // A VNC server's password is kept for its host and port together.
+        protocol @ Protocol::Vnc => protocol.target(&named).and_then(|a| keyring::Target::at(keyring::Kind::Vnc, &a.host, a.port)).into_iter().collect(),
+    };
     if targets.is_empty() {
         return Err("--forget: no remote computer given (full address or /v:)".into());
     }
@@ -688,7 +715,7 @@ fn check(opts: &cli::Options, file: Option<&RdpFile>) -> String {
     // The signature is the file's own; the switches aren't part of it.
     a.signature = file.map_or(rdpfile::sign::Signature::Unsigned, rdpfile::sign::check);
     // An untrusted file's drives as the consent prompt shows them.
-    let drives = file.filter(|_| !opts.trust_file).and_then(freerdp::drives_for_untrusted);
+    let drives = file.filter(|_| !opts.trust_file).and_then(|f| module::drives(Protocol::of_file(&eff), f));
     if let Some(f) = file.filter(|_| !opts.trust_file) {
         if let Some(items) = untrusted_assessment(opts, f, drives.as_ref()).scope(Redirection::Drives) {
             a.set_scope(Redirection::Drives, items.to_vec());
@@ -702,8 +729,14 @@ fn check(opts: &cli::Options, file: Option<&RdpFile>) -> String {
         }
     }
     let mut out = format!("{summary}\n");
+    for note in module::notes(Protocol::of_file(&eff), opts, &eff) {
+        out += &format!("{note}\n");
+    }
     if file.is_none() {
         out += "No connection file: the client's defaults apply.\n";
+    } else if let Some(other) = Protocol::unknown(&eff) {
+        // As `run` refuses it.
+        out += &format!("Refused: the file is for a protocol this rustytsc doesn't have ({}), so it doesn't connect.\n", prompt::clean(other, false));
     } else if let Some(address) = unreadable_address(&eff) {
         // As `run` refuses it, trusted or not, before anyone is asked.
         out += &format!("Refused: the file's address can't be read ({}), so it doesn't connect.\n", prompt::clean(&address, false));
@@ -746,70 +779,6 @@ fn check(opts: &cli::Options, file: Option<&RdpFile>) -> String {
         out += &format!("Certificate accepted without asking: {fp}\n");
     }
     out
-}
-
-/// FreeRDP settings from the file (see [`applied_file`]) and the switches, which win over
-/// the file. One window for now: multi-monitor settings are turned off.
-fn build_settings(opts: &cli::Options, file: Option<&RdpFile>, cfg: &RdpConfig, width: u32, height: u32) -> Result<Settings, freerdp::Error> {
-    let mut s = Settings::new()?;
-    s.apply_client_defaults()?;
-    if let Some(f) = file {
-        s.apply_rdp_file(f, FileTrust::Trusted)?;
-    }
-    if let Some(v) = &opts.server {
-        let a = rdpfile::Address::parse(v, 3389).ok_or(freerdp::Error::Setting("/v: address"))?;
-        s.set_server(&a.host, a.port)?;
-    }
-    if let Some(g) = &opts.gateway {
-        s.set_string(S::FreeRDP_GatewayHostname, Some(g))?;
-        s.set_bool(B::FreeRDP_GatewayEnabled, true)?;
-    }
-    if opts.admin {
-        s.set_bool(B::FreeRDP_ConsoleSession, true)?;
-    }
-    if opts.restricted_admin {
-        s.set_bool(B::FreeRDP_RestrictedAdminModeRequired, true)?;
-    }
-    if opts.remote_guard {
-        s.set_bool(B::FreeRDP_RemoteCredentialGuard, true)?;
-    }
-    if opts.prompt {
-        s.set_string(S::FreeRDP_Password, None)?;
-    }
-    if let Some(u) = &opts.user {
-        // DOMAIN\user and user@domain as mstsc takes them, unless --domain says otherwise.
-        let (domain, user) = match u.split_once('\\') {
-            Some((d, u)) => (Some(d), u),
-            None => (None, u.as_str()),
-        };
-        s.set_string(S::FreeRDP_Username, Some(user))?;
-        if let Some(d) = domain.filter(|_| opts.domain.is_none()) {
-            s.set_string(S::FreeRDP_Domain, Some(d))?;
-        }
-    }
-    if let Some(d) = &opts.domain {
-        s.set_string(S::FreeRDP_Domain, Some(d))?;
-    }
-    if !opts.cert_fingerprints.is_empty() {
-        s.set_string(S::FreeRDP_CertificateAcceptedFingerprints, Some(&opts.cert_fingerprints.join(",")))?;
-    }
-    if opts.tcp_only {
-        s.decline_udp()?;
-        eprintln!("transport: TCP only (--tcp-only), a UDP tunnel will be declined");
-    }
-    // Auto-reconnect is on unless the file turns it off, as in mstsc (FreeRDP's default
-    // is off, and its file parser only sets it when the key is there).
-    s.set_bool(B::FreeRDP_AutoReconnectionEnabled, cfg.auto_reconnect)?;
-    s.set_u32(U::FreeRDP_AutoReconnectMaxRetries, cfg.auto_reconnect_max_retries.clamp(1, 1000))?;
-    for k in [B::FreeRDP_UseMultimon, B::FreeRDP_ForceMultimon, B::FreeRDP_SpanMonitors, B::FreeRDP_SmartSizing] {
-        s.set_bool(k, false)?;
-    }
-    s.set_u32(U::FreeRDP_DesktopWidth, width)?;
-    s.set_u32(U::FreeRDP_DesktopHeight, height)?;
-    if s.classic_on_lan()? {
-        eprintln!("connection speed: LAN, since auto-detect makes the server send few updates without the graphics pipeline");
-    }
-    Ok(s)
 }
 
 #[cfg(test)]
@@ -861,6 +830,19 @@ mod tests {
         assert_eq!(unreadable("full address:s:a.example:3389x\n", &["/v:b.example"]), None);
         assert_eq!(unreadable("full address:s:a.example:3390\n", &[]), None);
         assert_eq!(unreadable("full address:s:\n", &[]), None, "no computer: reported later as none given");
+        // Each protocol reads its own: VNC's with its name before it, or with the key.
+        assert_eq!(unreadable("full address:s:vnc://a.example:5901\n", &[]), None);
+        assert_eq!(unreadable("rustytsc protocol:s:vnc\nfull address:s:a.example\n", &[]), None);
+        assert_eq!(unreadable("full address:s:a.example\n", &["/v:vnc://b.example"]), None);
+        assert_eq!(unreadable("full address:s:vnc://a.example:x\n", &[]).as_deref(), Some("vnc://a.example:x"));
+        assert_eq!(unreadable("full address:s:vnc://me@a.example\n", &[]).as_deref(), Some("vnc://me@a.example"));
+        assert_eq!(unreadable("rustytsc protocol:s:rdp\nfull address:s:vnc://a.example\n", &[]).as_deref(), Some("vnc://a.example"));
+        // RDP's alternate address is no part of a VNC connection.
+        assert_eq!(unreadable("full address:s:vnc://a.example\nalternate full address:s:b.example:0xD3D\n", &[]), None);
+        // A protocol this rustytsc doesn't have: --check says it doesn't connect.
+        let other = RdpFile::parse_str("rustytsc protocol:s:spice\nfull address:s:host\n");
+        let out = check(&cli::parse(["f.rdp", "--check"].map(String::from)).unwrap(), Some(&other));
+        assert!(out.contains("Refused: the file is for a protocol this rustytsc doesn't have (spice), so it doesn't connect.\n"), "{out}");
         // --check says so too, in place of what the consent would do, trusted or not.
         let f = RdpFile::parse_str("full address:s:host:3389x\n");
         for args in [&["f.rdp", "--check"][..], &["f.rdp", "--check", "--trust-file"], &["f.rdp", "--check", "--connect-untrusted"]] {
@@ -919,30 +901,5 @@ mod tests {
         let applied = applied_file(Some(&f), Some((&[Redirection::Clipboard], Some(&drives))), &[]).unwrap();
         assert_ne!(applied.get_str("drivestoredirect"), Some("/srv/named"));
         assert!(rdpfile::trust::assess(&applied).redirections.iter().all(|r| *r != Redirection::Drives));
-    }
-
-    // Live case A6's switch half (its server half is scripts/rt-server-smoke.sh): /admin
-    // and the file's "administrative session" reach FreeRDP's ConsoleSession, and A7/A8's
-    // switches theirs; none is on by default.
-    #[test]
-    fn sign_in_switches_reach_freerdp() {
-        let cfg = RdpConfig::default();
-        let built = |args: &[&str], file: Option<&RdpFile>| {
-            build_settings(&cli::parse(args.iter().map(|a| a.to_string())).unwrap(), file, &cfg, 1600, 900).unwrap()
-        };
-        let s = built(&["/v:h"], None);
-        assert!(!s.get_bool(B::FreeRDP_ConsoleSession));
-        assert!(!s.get_bool(B::FreeRDP_RestrictedAdminModeRequired));
-        assert!(!s.get_bool(B::FreeRDP_RemoteCredentialGuard));
-        let s = built(&["/v:h", "/admin"], None);
-        assert!(s.get_bool(B::FreeRDP_ConsoleSession));
-        assert!(!s.get_bool(B::FreeRDP_RestrictedAdminModeRequired) && !s.get_bool(B::FreeRDP_RemoteCredentialGuard));
-        let s = built(&["/v:h", "/restrictedAdmin", "/remoteGuard"], None);
-        assert!(s.get_bool(B::FreeRDP_RestrictedAdminModeRequired) && s.get_bool(B::FreeRDP_RemoteCredentialGuard));
-        assert!(!s.get_bool(B::FreeRDP_ConsoleSession));
-        let f = RdpFile::parse_str("full address:s:h\nadministrative session:i:1\n");
-        assert!(built(&["/v:h"], Some(&f)).get_bool(B::FreeRDP_ConsoleSession));
-        let f = RdpFile::parse_str("full address:s:h\nadministrative session:i:0\n");
-        assert!(!built(&["/v:h"], Some(&f)).get_bool(B::FreeRDP_ConsoleSession));
     }
 }

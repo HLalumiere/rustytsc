@@ -5,11 +5,14 @@
 //! the old desktop.
 //!
 //! On only when the `.rdp` file allows it (`dynamic resolution`, on by default) and smart
-//! sizing is off; the server must also support Display Control.
+//! sizing is off; the server must also take a size (RDP: Display Control). A server may
+//! say so only once the session runs, or take it back: the desktop follows from then
+//! on ([`App::resize_begins`]), and is scaled to its view until then and after.
 
 use std::time::Duration;
 
 use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
+use smithay_client_toolkit::shell::WaylandSurface;
 
 use super::App;
 
@@ -150,10 +153,54 @@ impl App {
             .ok();
     }
 
+    /// The connection takes a size from now on, having said so during the session: the
+    /// desktop follows the window or the tab, as the settings say. A size asked for at
+    /// the start is the window's first, where its size is ours to choose, so the
+    /// desktop is asked for that one; without one the desktop keeps its own size until
+    /// the window's changes.
+    pub(super) fn resize_begins(&mut self) {
+        // Nothing asked of the connection before counts now.
+        self.resize_asked.reconnected();
+        if !self.dynamic_resolution || self.session.is_none() {
+            return;
+        }
+        if self.shown_by_app() {
+            if let Some(tab) = self.host_size().filter(|_| self.host_resizes()) {
+                self.follow_size_after(even(tab), Duration::ZERO);
+            }
+            return;
+        }
+        let start = self.start_size.take();
+        let ours = self.win.as_ref().is_some_and(|w| takes_start_size(w.configured, w.floating, w.fullscreen, w.view.is_some()));
+        if let (Some(start), true) = (start, ours) {
+            eprintln!("the desktop can take a size: asking for {}x{}", start.0, start.1);
+            if let Some(win) = self.win.as_mut() {
+                win.natural = Some(start);
+                win.suggested = None;
+            }
+            self.apply_size();
+            self.frame_place();
+            if self.win.as_ref().is_some_and(|w| w.configured) {
+                if let Some(win) = &self.win {
+                    win.window.commit();
+                }
+                let qh = self.qh();
+                self.present(&qh);
+            }
+        }
+        self.follow_window_size();
+    }
+
     /// The desktop's size is `size` now (a graphics reset, or a classic frame): if it
     /// changed, ask again for what the window or tab wants, should it differ.
     pub(super) fn desktop_size_seen(&mut self, size: (u32, u32)) {
-        if !self.resize_asked.desktop(size) || self.plan.is_some() {
+        let changed = self.resize_asked.desktop(size);
+        if changed {
+            // A layout of monitors that waited for this size, or one that goes by the
+            // desktop's own: once this frame is done with.
+            self.layout_follows_desktop();
+        }
+        if !changed || self.plan.is_some() {
             return;
         }
         if self.shown_by_app() {
@@ -166,9 +213,27 @@ impl App {
     }
 }
 
+/// Whether a window takes the size asked for at the start: one whose size is ours to
+/// choose (not yet configured, or left floating), showing the whole desktop.
+fn takes_start_size(configured: bool, floating: bool, fullscreen: bool, has_view: bool) -> bool {
+    !has_view && !fullscreen && (floating || !configured)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{target, Asked};
+    use super::{takes_start_size, target, Asked};
+
+    #[test]
+    fn a_start_size_is_for_a_window_whose_size_is_ours() {
+        // Not configured yet, or floating: ours.
+        assert!(takes_start_size(false, false, false, false));
+        assert!(takes_start_size(true, true, false, false));
+        // Maximized or tiled, full screen, or showing one monitor of several: not ours.
+        assert!(!takes_start_size(true, false, false, false));
+        assert!(!takes_start_size(true, true, true, false));
+        assert!(!takes_start_size(false, false, true, false));
+        assert!(!takes_start_size(true, true, false, true));
+    }
 
     #[test]
     fn device_pixels_in_range() {

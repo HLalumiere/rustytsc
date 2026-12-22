@@ -22,7 +22,11 @@ pub struct Transport<S> {
 
 impl<S> Transport<S> {
     pub fn new(inner: S) -> Self {
-        Self { inner, buf: vec![0; BUFFER].into(), at: 0, end: 0, count: Arc::default() }
+        Self::counted(inner, Arc::default())
+    }
+    /// With a count that someone holds already.
+    pub fn counted(inner: S, count: Arc<AtomicU64>) -> Self {
+        Self { inner, buf: vec![0; BUFFER].into(), at: 0, end: 0, count }
     }
     /// Bytes read from the stream and not from here yet: no wait would get them.
     pub fn buffered(&self) -> usize {
@@ -91,14 +95,25 @@ impl Wake {
     /// Wait until `socket` has something to read (its end is something) or a wake-up
     /// came: whether the socket has.
     pub fn wait(&self, socket: BorrowedFd<'_>) -> io::Result<bool> {
+        self.poll(Some(socket))
+    }
+
+    /// Wait for a wake-up alone: there is no socket yet.
+    pub fn sleep(&self) -> io::Result<()> {
+        self.poll(None).map(|_| ())
+    }
+
+    fn poll(&self, socket: Option<BorrowedFd<'_>>) -> io::Result<bool> {
+        // The wake-up first: without a socket it is the only entry.
         let mut fds = [
-            libc::pollfd { fd: socket.as_raw_fd(), events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: self.rx.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: socket.map_or(-1, |s| s.as_raw_fd()), events: libc::POLLIN, revents: 0 },
         ];
+        let entries = if socket.is_some() { 2 } else { 1 };
         loop {
-            // SAFETY: `fds` is two valid entries for the length of the call, and both
-            // descriptors are open: they are borrowed for it.
-            if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } >= 0 {
+            // SAFETY: `fds` holds `entries` valid entries for the length of the call,
+            // and their descriptors are open: they are borrowed for it.
+            if unsafe { libc::poll(fds.as_mut_ptr(), entries, -1) } >= 0 {
                 break;
             }
             let e = io::Error::last_os_error();
@@ -106,10 +121,10 @@ impl Wake {
                 return Err(e);
             }
         }
-        if fds[1].revents != 0 {
+        if fds[0].revents != 0 {
             self.drain();
         }
-        Ok(fds[0].revents != 0)
+        Ok(socket.is_some() && fds[1].revents != 0)
     }
 }
 

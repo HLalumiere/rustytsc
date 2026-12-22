@@ -20,6 +20,8 @@ system = ["freerdp/system"]
 # What every protocol shares with the session; no protocol in it.
 remote = { path = "../remote" }
 freerdp = { path = "../freerdp" }
+# Our own RFB client: VNC's module.
+rfb = { path = "../rfb" }
 # Only for its DEP_FREERDP3_LIBDIR (build.rs: the rpath); features come through freerdp.
 freerdp-sys = { path = "../freerdp-sys", default-features = false }
 rdpfile = { path = "../rdpfile", features = ["verify"] }
@@ -49,3 +51,8 @@ pangocairo = "0.21.5"
 # Desktop notifications (a paste copying files from the remote).
 gio = "0.21.5"
 sctk-adwaita = "0.10"
+
+[dev-dependencies]
+# The streams recorded from real VNC servers, and the crate's own drawing of them, to
+# hold the picture without the GPU against (desktop.rs).
+rfb = { path = "../rfb", features = ["testserver"] }

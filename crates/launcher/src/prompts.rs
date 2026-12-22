@@ -1,5 +1,5 @@
 //! The session's questions as dialogs: credentials ("Windows Security"), an unverified
-//! certificate, consent for an untrusted `.rdp` file, an RD Gateway's terms, and errors. Text from the session
+//! certificate or key, consent for an untrusted `.rdp` file, an RD Gateway's terms, and errors. Text from the session
 //! is shown as plain text (never markup): it came from a server or an untrusted file.
 //!
 //! Each dialog calls `reply` once with the answer (a cancel when it is closed).
@@ -55,7 +55,46 @@ fn label(text: &str) -> gtk::Label {
     l
 }
 
-/// The credentials dialog. `reply` gets the answer, or `None` for a cancel.
+/// A line with the yellow security sign before it.
+fn warning(text: &str) -> gtk::Box {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let sign = gtk::Image::from_icon_name("dialog-warning-symbolic");
+    sign.add_css_class("warning");
+    sign.set_valign(gtk::Align::Start);
+    row.append(&sign);
+    let l = label(text);
+    l.set_hexpand(true);
+    row.append(&l);
+    row
+}
+
+/// The credentials dialog's words: its title and its body.
+fn credentials_text(kind: AuthKind, host: &str, retry: bool) -> (&'static str, String) {
+    let target = match kind {
+        AuthKind::Gateway => format!("the RD Gateway {host}"),
+        AuthKind::SmartcardPin => "your smart card".to_string(),
+        AuthKind::FidoPin => "your security key".to_string(),
+        AuthKind::Server | AuthKind::Password if host.is_empty() => "the remote computer".to_string(),
+        AuthKind::Server | AuthKind::Password => host.to_string(),
+    };
+    let (title, body, refused) = match kind {
+        k if k.is_pin() => ("Enter your PIN", format!("Enter the PIN for {target}."), "The PIN was not accepted."),
+        AuthKind::Password => ("Enter the password", format!("This password will be used to connect to {target}."), "The password was not accepted."),
+        _ => ("Enter your credentials", format!("These credentials will be used to connect to {target}."), "The credentials were not accepted."),
+    };
+    (title, if retry { format!("{refused} Try again.\n\n{body}") } else { body })
+}
+
+/// What the dialogs say of a session that won't be encrypted.
+const NOT_ENCRYPTED: &str = "This connection is not encrypted. What you see and type can be read, and changed, by others on the network.";
+
+/// And of one that is encrypted with a server nobody checked.
+const NOT_CHECKED: &str = "This connection is encrypted, but the server doesn't show who it is. Someone on the network who takes its place can read, and change, what you see and type.";
+
+/// The credentials dialog. `reply` gets the answer, or `None` for a cancel. `privacy`:
+/// the session won't be encrypted, or will be with a server nobody checked, which is
+/// said above the fields.
+#[allow(clippy::too_many_arguments)]
 pub fn credentials(
     id: u32,
     kind: AuthKind,
@@ -63,20 +102,11 @@ pub fn credentials(
     user: &str,
     retry: bool,
     remember: bool,
+    privacy: promptproto::Privacy,
     reply: impl Fn(ToSession) + 'static,
 ) -> adw::AlertDialog {
-    let target = match kind {
-        AuthKind::Gateway => format!("the RD Gateway {host}"),
-        AuthKind::SmartcardPin => "your smart card".to_string(),
-        AuthKind::FidoPin => "your security key".to_string(),
-        AuthKind::Server if host.is_empty() => "the remote computer".to_string(),
-        AuthKind::Server => host.to_string(),
-    };
-    let mut body = if kind.is_pin() { format!("Enter the PIN for {target}.") } else { format!("These credentials will be used to connect to {target}.") };
-    if retry {
-        body = format!("The credentials were not accepted. Try again.\n\n{body}");
-    }
-    let d = adw::AlertDialog::new(Some(if kind.is_pin() { "Enter your PIN" } else { "Enter your credentials" }), Some(&body));
+    let (title, body) = credentials_text(kind, host, retry);
+    let d = adw::AlertDialog::new(Some(title), Some(&body));
     d.set_body_use_markup(false);
     d.add_responses(&[("cancel", "_Cancel"), ("ok", "_OK")]);
     d.set_response_appearance("ok", adw::ResponseAppearance::Suggested);
@@ -87,12 +117,17 @@ pub fn credentials(
     list.add_css_class("boxed-list");
     list.set_selection_mode(gtk::SelectionMode::None);
     let user_row = adw::EntryRow::builder().title("User name").text(user).build();
-    if !kind.is_pin() {
+    if kind.has_user() {
         list.append(&user_row);
     }
     let pass_row = adw::PasswordEntryRow::builder().title(if kind.is_pin() { "PIN" } else { "Password" }).build();
     list.append(&pass_row);
     let bx = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    match privacy {
+        promptproto::Privacy::Plain => bx.append(&warning(NOT_ENCRYPTED)),
+        promptproto::Privacy::Unchecked => bx.append(&warning(NOT_CHECKED)),
+        promptproto::Privacy::Private => {}
+    }
     bx.append(&list);
     let keep = gtk::CheckButton::with_label("Remember me");
     if remember {
@@ -102,14 +137,14 @@ pub fn credentials(
     // Enter answers OK; focus starts in the password field when a user is known.
     pass_row.set_activates_default(true);
     user_row.set_activates_default(true);
-    if kind.is_pin() || !user.is_empty() {
+    if !kind.has_user() || !user.is_empty() {
         d.set_focus(Some(&pass_row));
     } else {
         d.set_focus(Some(&user_row));
     }
     d.connect_response(None, move |_, resp| {
         let answer = (resp == "ok").then(|| CredAnswer {
-            user: if kind.is_pin() { String::new() } else { user_row.text().trim().to_string() },
+            user: if kind.has_user() { user_row.text().trim().to_string() } else { String::new() },
             password: Secret(secret_text(&pass_row)),
             remember: remember && keep.is_active(),
         });
@@ -144,12 +179,6 @@ pub fn certificate(
     if mismatch {
         body.push_str("\n\nThe certificate's name does not match the computer's name.");
     }
-    let d = adw::AlertDialog::new(Some("Unverified certificate"), Some(&body));
-    d.set_body_use_markup(false);
-    d.add_responses(&[("no", "_No"), ("yes", "_Yes")]);
-    d.set_response_appearance("yes", if changed { adw::ResponseAppearance::Destructive } else { adw::ResponseAppearance::Suggested });
-    d.set_default_response(Some("no"));
-    d.set_close_response("no");
     let mut details = format!("Subject: {subject}\nIssuer: {issuer}");
     if !fingerprint.is_empty() {
         details.push_str(&format!("\nSHA-256: {fingerprint}"));
@@ -157,8 +186,54 @@ pub fn certificate(
     if changed && !previous.is_empty() {
         details.push_str(&format!("\nPrevious SHA-256: {previous}"));
     }
+    identity(id, "Unverified certificate", &body, &details, changed, allow_always, reply)
+}
+
+/// What the key dialog says: its body, and the key's details.
+fn key_text(host: &str, port: u16, bits: u32, sha1: &str, sha256: &str, previous: &str, changed: bool) -> (String, String) {
+    let mut body = format!(
+        "The identity of the remote computer {host}:{port} cannot be verified: nothing vouches for its key. Compare a fingerprint below with the one the remote computer shows. Do you want to connect anyway?"
+    );
+    if changed {
+        body.push_str("\n\nWARNING: its key changed since the last connection. Someone may be pretending to be this computer.");
+    }
+    let mut details = format!("RSA key, {bits} bits\nSHA-1: {sha1}\nSHA-256: {sha256}");
+    if changed && !previous.is_empty() {
+        details.push_str(&format!("\nPrevious SHA-256: {previous}"));
+    }
+    (body, details)
+}
+
+/// The dialog for a remote computer's key that nothing vouches for: the certificate
+/// dialog with the key's fingerprints, answered the same way.
+#[allow(clippy::too_many_arguments)]
+pub fn key(
+    id: u32,
+    host: &str,
+    port: u16,
+    bits: u32,
+    sha1: &str,
+    sha256: &str,
+    previous: &str,
+    changed: bool,
+    allow_always: bool,
+    reply: impl Fn(ToSession) + 'static,
+) -> adw::AlertDialog {
+    let (body, details) = key_text(host, port, bits, sha1, sha256, previous, changed);
+    identity(id, "Unverified key", &body, &details, changed, allow_always, reply)
+}
+
+/// A question about a remote computer's identity: No (the default) or Yes, the details
+/// to compare, and "Don't ask me again" when it may be remembered.
+fn identity(id: u32, title: &str, body: &str, details: &str, changed: bool, allow_always: bool, reply: impl Fn(ToSession) + 'static) -> adw::AlertDialog {
+    let d = adw::AlertDialog::new(Some(title), Some(body));
+    d.set_body_use_markup(false);
+    d.add_responses(&[("no", "_No"), ("yes", "_Yes")]);
+    d.set_response_appearance("yes", if changed { adw::ResponseAppearance::Destructive } else { adw::ResponseAppearance::Suggested });
+    d.set_default_response(Some("no"));
+    d.set_close_response("no");
     let bx = gtk::Box::new(gtk::Orientation::Vertical, 12);
-    let l = label(&details);
+    let l = label(details);
     l.add_css_class("monospace");
     l.add_css_class("caption");
     bx.append(&l);
@@ -405,4 +480,29 @@ pub fn new_password(heading: &str, body: &str, ok: &str, answer: impl FnOnce(Opt
         }
     });
     d
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_credentials_dialog_says_what_is_asked_for() {
+        assert_eq!(credentials_text(AuthKind::Server, "h", false), ("Enter your credentials", "These credentials will be used to connect to h.".into()));
+        assert_eq!(credentials_text(AuthKind::Gateway, "gw", false).1, "These credentials will be used to connect to the RD Gateway gw.");
+        assert_eq!(credentials_text(AuthKind::FidoPin, "", true), ("Enter your PIN", "The PIN was not accepted. Try again.\n\nEnter the PIN for your security key.".into()));
+        // A password alone: no account is spoken of.
+        assert_eq!(credentials_text(AuthKind::Password, "h:5901", false), ("Enter the password", "This password will be used to connect to h:5901.".into()));
+        assert_eq!(credentials_text(AuthKind::Password, "", true).1, "The password was not accepted. Try again.\n\nThis password will be used to connect to the remote computer.");
+    }
+
+    #[test]
+    fn the_key_dialog_shows_what_to_compare() {
+        let (body, details) = key_text("h", 5901, 2048, "aa:bb", "cc:dd", "", false);
+        assert!(body.starts_with("The identity of the remote computer h:5901 cannot be verified: nothing vouches for its key.") && !body.contains("WARNING"));
+        assert_eq!(details, "RSA key, 2048 bits\nSHA-1: aa:bb\nSHA-256: cc:dd");
+        let (body, details) = key_text("h", 5901, 2048, "aa:bb", "cc:dd", "ee:ff", true);
+        assert!(body.ends_with("WARNING: its key changed since the last connection. Someone may be pretending to be this computer."));
+        assert!(details.ends_with("\nPrevious SHA-256: ee:ff"));
+    }
 }

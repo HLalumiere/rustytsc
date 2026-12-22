@@ -1,9 +1,10 @@
 //! Server pointer shapes in the form Wayland wants: premultiplied ARGB8888 (B, G, R, A
 //! bytes in memory), plus which shape is showing.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use remote::PointerImage;
+use remote::{PointerImage, PointerUpdate};
 
 /// One decoded server cursor.
 #[derive(Debug, PartialEq, Eq)]
@@ -108,8 +109,103 @@ pub enum CursorShape {
     Image(Arc<CursorImage>),
 }
 
+/// Most server cursor shapes kept. A module's own cache bounds them already (FreeRDP's
+/// pointer cache does); this only guards against a server that never frees.
+const MAX_CURSORS: usize = 512;
+
+/// The server's pointer shapes by the module's ids, ready to show: a module's glue
+/// hands it every pointer update and forwards what comes back.
+#[derive(Default)]
+pub struct Shapes {
+    by_id: HashMap<u64, Arc<CursorImage>>,
+}
+
+impl Shapes {
+    /// Cache new shapes; the shape to show, when the update changes it. A shape that
+    /// failed to decode shows the default arrow rather than nothing. Server-side moves
+    /// are ignored: Wayland clients can't warp the pointer.
+    pub fn update(&mut self, update: PointerUpdate<'_>) -> Option<CursorShape> {
+        let shape = match update {
+            PointerUpdate::New { id, image } => {
+                let room = self.by_id.len() < MAX_CURSORS;
+                let decoded = CursorImage::from_pointer(&image);
+                if crate::flags::debug("cursor") {
+                    let s = image.source;
+                    let what = match &decoded {
+                        Some(c) => c.describe(),
+                        None => "not decoded: the default arrow shows for it".to_string(),
+                    };
+                    eprintln!("cursor: {:.1} s: new {id}: sent {}x{}, {} bpp, masks {} + {} bytes{}; {what}", crate::flags::elapsed(), s.width, s.height, s.xor_bpp, s.xor_len, s.and_len, if room { "" } else { ", no room left (default arrow)" });
+                }
+                if let Some(c) = decoded.filter(|_| room) {
+                    self.by_id.insert(id, Arc::new(c));
+                }
+                return None;
+            }
+            PointerUpdate::Free { id } => {
+                self.by_id.remove(&id);
+                return None;
+            }
+            PointerUpdate::Set { id } => {
+                let shape = match self.by_id.get(&id) {
+                    Some(c) if c.is_invisible() => CursorShape::Hidden,
+                    Some(c) => CursorShape::Image(c.clone()),
+                    None => CursorShape::Default,
+                };
+                if crate::flags::debug("cursor") {
+                    let what = match &shape {
+                        CursorShape::Hidden => "fully transparent: hidden",
+                        CursorShape::Image(_) => "shown",
+                        CursorShape::Default => "not cached: the default arrow",
+                    };
+                    eprintln!("cursor: {:.1} s: show {id}, {what}", crate::flags::elapsed());
+                }
+                shape
+            }
+            PointerUpdate::Hidden => {
+                if crate::flags::debug("cursor") {
+                    eprintln!("cursor: {:.1} s: the server hides the pointer", crate::flags::elapsed());
+                }
+                CursorShape::Hidden
+            }
+            PointerUpdate::Default => {
+                if crate::flags::debug("cursor") {
+                    eprintln!("cursor: {:.1} s: the server's default pointer (the local arrow)", crate::flags::elapsed());
+                }
+                CursorShape::Default
+            }
+            PointerUpdate::Position { .. } => return None,
+        };
+        Some(shape)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shapes_are_kept_shown_and_freed() {
+        let bgra = [255u8; 16];
+        let image = PointerImage { width: 2, height: 2, hotspot_x: 1, hotspot_y: 0, bgra: &bgra, source: Default::default() };
+        let mut shapes = Shapes::default();
+        // A new shape shows nothing by itself; showing it does.
+        assert!(shapes.update(PointerUpdate::New { id: 7, image }).is_none());
+        assert!(matches!(shapes.update(PointerUpdate::Set { id: 7 }), Some(CursorShape::Image(c)) if c.hotspot_x == 1));
+        assert!(matches!(shapes.update(PointerUpdate::Hidden), Some(CursorShape::Hidden)));
+        assert!(matches!(shapes.update(PointerUpdate::Default), Some(CursorShape::Default)));
+        assert!(shapes.update(PointerUpdate::Position { x: 1, y: 2 }).is_none());
+        // A shape that is all transparent hides the pointer; one never sent, or freed,
+        // shows the arrow.
+        let clear = [0u8; 16];
+        assert!(shapes.update(PointerUpdate::New { id: 8, image: PointerImage { bgra: &clear, ..image } }).is_none());
+        assert!(matches!(shapes.update(PointerUpdate::Set { id: 8 }), Some(CursorShape::Hidden)));
+        assert!(shapes.update(PointerUpdate::Free { id: 7 }).is_none());
+        assert!(matches!(shapes.update(PointerUpdate::Set { id: 7 }), Some(CursorShape::Default)));
+        assert!(matches!(shapes.update(PointerUpdate::Set { id: 99 }), Some(CursorShape::Default)));
+        // One that doesn't decode isn't kept.
+        assert!(shapes.update(PointerUpdate::New { id: 9, image: PointerImage { width: 3, ..image } }).is_none());
+        assert!(matches!(shapes.update(PointerUpdate::Set { id: 9 }), Some(CursorShape::Default)));
+    }
+
     #[test]
     fn cursors_shrink_by_whole_blocks() {
         let img = super::CursorImage { width: 4, height: 2, hotspot_x: 3, hotspot_y: 1, argb: [[0u8, 0, 0, 0], [255; 4], [255; 4], [255; 4], [0; 4], [255; 4], [255; 4], [255; 4]].concat() };

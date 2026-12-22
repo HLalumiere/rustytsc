@@ -1,25 +1,24 @@
-//! RDP's glue: the FreeRDP [`Handler`]. It runs on FreeRDP's threads, answers prompts on
-//! the terminal, copies paints into the shared [`Desktop`](crate::desktop::Desktop) and
-//! tells the Wayland thread what happened in the session's own terms
-//! ([`crate::events`]).
+//! RDP's glue: its start ([`prepare`], FreeRDP's settings from the file and the
+//! switches) and the FreeRDP [`Handler`]. The handler runs on FreeRDP's threads, answers
+//! prompts on the terminal, copies paints into the shared
+//! [`Desktop`](crate::desktop::Desktop) and tells the Wayland thread what happened in the
+//! session's own terms ([`crate::events`]).
 
-use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
 
-use freerdp::{AuthReason, AuthRequest, DisconnectReason, Frame, GatewayMessage, Handler, LogonError};
+use freerdp::sys::{
+    FreeRDP_Settings_Keys_Bool as B, FreeRDP_Settings_Keys_String as S, FreeRDP_Settings_Keys_UInt32 as U,
+};
+use freerdp::{AuthReason, AuthRequest, DisconnectReason, FileTrust, Frame, GatewayMessage, Handler, LogonError, Settings};
+use rdpfile::{RdpConfig, RdpFile};
 use remote::{CertificateDecision, CertificateInfo, ClipboardEvent, Credentials, EndReason, PointerUpdate};
 use smithay_client_toolkit::reexports::calloop::channel::Sender;
 
-use crate::clipformat::MAX_DATA;
-use crate::cursor::{CursorImage, CursorShape};
-use crate::events::{ClipEvent, Event, Shared, MAX_QUEUED_BYTES, MAX_QUEUED_FRAMES};
+use crate::cli;
+use crate::events::{ClipEvent, Event, Shared};
 use crate::keyring::{self, Found, Kind, Target};
 use crate::prompt;
-
-/// Most server cursor shapes kept. FreeRDP's pointer cache already bounds them; this
-/// only guards against a server that never frees.
-const MAX_CURSORS: usize = 512;
 
 /// What only RDP tells the Wayland thread ([`Event::Rdp`]): the session's shared code
 /// hands it to RDP's own (RemoteApp's windows are `app/rail.rs`).
@@ -44,6 +43,133 @@ pub fn command(session: &dyn remote::Backend, c: RdpCommand) -> bool {
     }
 }
 
+/// An RDP connection ready to start ([`crate::module::Module`]): FreeRDP's settings, and
+/// what the handler takes from the switches.
+pub struct Start {
+    settings: Settings,
+    /// Nothing is kept on this machine (`/public`): no certificate stored, no keyring.
+    public: bool,
+    pinned: bool,
+    always_prompt: bool,
+    /// Our own player's jitter buffer target, in ms; `None`: FreeRDP's PulseAudio
+    /// backend (`--audio-backend=freerdp`, to compare).
+    native_audio: Option<u32>,
+    audio_quality: u16,
+    location: Option<freerdp::Position>,
+}
+
+/// RDP's connection from `file` (as applied) and the switches, with a desktop of
+/// `width`×`height`.
+pub fn prepare(opts: &cli::Options, file: Option<&RdpFile>, cfg: &RdpConfig, width: u32, height: u32) -> Result<Start, String> {
+    Ok(Start {
+        settings: build_settings(opts, file, cfg, width, height).map_err(|e| format!("settings: {e}"))?,
+        public: opts.public,
+        pinned: !opts.cert_fingerprints.is_empty(),
+        always_prompt: opts.prompt || cfg.security.prompt_for_credentials,
+        native_audio: (opts.audio_backend == cli::AudioBackend::Native).then(|| opts.audio_latency.unwrap_or(audio::DEFAULT_TARGET_MS)),
+        // mstsc's default is to let the server adjust to the connection.
+        audio_quality: file.and_then(|f| f.get_int("audioqualitymode")).filter(|q| (0..=2).contains(q)).unwrap_or(0) as u16,
+        location: opts.location.map(|(latitude, longitude, altitude)| freerdp::Position { latitude, longitude, altitude }),
+    })
+}
+
+impl crate::module::Module for Start {
+    fn host(&self) -> String {
+        self.settings.server_hostname().unwrap_or_default()
+    }
+
+    fn port(&self) -> u16 {
+        u16::try_from(self.settings.get_u32(U::FreeRDP_ServerPort)).unwrap_or(rdpfile::DEFAULT_PORT)
+    }
+
+    fn set_layout(&mut self, layout: &layout::Layout) -> Result<(), String> {
+        self.settings.set_layout(layout).map_err(|e| format!("monitor layout: {e}"))
+    }
+
+    fn start(self: Box<Self>, shared: Arc<Shared>, tx: Sender<Event>) -> Result<Box<dyn remote::Backend>, String> {
+        let bridge = Bridge {
+            audio: self.native_audio.map(|ms| (ms, shared.audio.clone())),
+            shared,
+            tx,
+            allow_store: !self.public,
+            pinned: self.pinned,
+            authentication_level: self.settings.get_u32(U::FreeRDP_AuthenticationLevel),
+            attempts: Default::default(),
+            keyring: KeyringState { allowed: !self.public, always_prompt: self.always_prompt, ..Default::default() },
+            cursors: Default::default(),
+            audio_quality: self.audio_quality,
+            location: self.location,
+            gateway: Default::default(),
+        };
+        let session = freerdp::Session::start(self.settings, bridge).map_err(|e| format!("session: {e}"))?;
+        Ok(Box::new(session))
+    }
+}
+
+/// FreeRDP settings from the file (see `applied_file` in main.rs) and the switches, which win over
+/// the file. One window for now: multi-monitor settings are turned off.
+pub(crate) fn build_settings(opts: &cli::Options, file: Option<&RdpFile>, cfg: &RdpConfig, width: u32, height: u32) -> Result<Settings, freerdp::Error> {
+    let mut s = Settings::new()?;
+    s.apply_client_defaults()?;
+    if let Some(f) = file {
+        s.apply_rdp_file(f, FileTrust::Trusted)?;
+    }
+    if let Some(v) = &opts.server {
+        let a = rdpfile::Address::parse(v, 3389).ok_or(freerdp::Error::Setting("/v: address"))?;
+        s.set_server(&a.host, a.port)?;
+    }
+    if let Some(g) = &opts.gateway {
+        s.set_string(S::FreeRDP_GatewayHostname, Some(g))?;
+        s.set_bool(B::FreeRDP_GatewayEnabled, true)?;
+    }
+    if opts.admin {
+        s.set_bool(B::FreeRDP_ConsoleSession, true)?;
+    }
+    if opts.restricted_admin {
+        s.set_bool(B::FreeRDP_RestrictedAdminModeRequired, true)?;
+    }
+    if opts.remote_guard {
+        s.set_bool(B::FreeRDP_RemoteCredentialGuard, true)?;
+    }
+    if opts.prompt {
+        s.set_string(S::FreeRDP_Password, None)?;
+    }
+    if let Some(u) = &opts.user {
+        // DOMAIN\user and user@domain as mstsc takes them, unless --domain says otherwise.
+        let (domain, user) = match u.split_once('\\') {
+            Some((d, u)) => (Some(d), u),
+            None => (None, u.as_str()),
+        };
+        s.set_string(S::FreeRDP_Username, Some(user))?;
+        if let Some(d) = domain.filter(|_| opts.domain.is_none()) {
+            s.set_string(S::FreeRDP_Domain, Some(d))?;
+        }
+    }
+    if let Some(d) = &opts.domain {
+        s.set_string(S::FreeRDP_Domain, Some(d))?;
+    }
+    if !opts.cert_fingerprints.is_empty() {
+        s.set_string(S::FreeRDP_CertificateAcceptedFingerprints, Some(&opts.cert_fingerprints.join(",")))?;
+    }
+    if opts.tcp_only {
+        s.decline_udp()?;
+        eprintln!("transport: TCP only (--tcp-only), a UDP tunnel will be declined");
+    }
+    // Auto-reconnect is on unless the file turns it off, as in mstsc (FreeRDP's default
+    // is off, and its file parser only sets it when the key is there).
+    s.set_bool(B::FreeRDP_AutoReconnectionEnabled, cfg.auto_reconnect)?;
+    s.set_u32(U::FreeRDP_AutoReconnectMaxRetries, cfg.auto_reconnect_max_retries.clamp(1, 1000))?;
+    for k in [B::FreeRDP_UseMultimon, B::FreeRDP_ForceMultimon, B::FreeRDP_SpanMonitors, B::FreeRDP_SmartSizing] {
+        s.set_bool(k, false)?;
+    }
+    s.set_u32(U::FreeRDP_DesktopWidth, width)?;
+    s.set_u32(U::FreeRDP_DesktopHeight, height)?;
+    if s.classic_on_lan()? {
+        eprintln!("connection speed: LAN, since auto-detect makes the server send few updates without the graphics pipeline");
+    }
+    Ok(s)
+}
+
 /// The handler behind the session: state for prompts, cursors and the shared desktop.
 pub struct Bridge {
     pub shared: Arc<Shared>,
@@ -62,7 +188,7 @@ pub struct Bridge {
     /// Saved credentials: what may be used and what waits to be saved.
     pub keyring: KeyringState,
     /// Server pointer shapes by FreeRDP id, ready to show.
-    pub cursors: HashMap<u64, Arc<CursorImage>>,
+    pub cursors: crate::cursor::Shapes,
     /// Play remote audio through our player: its jitter buffer target and the
     /// statistics it fills (`None`: FreeRDP's own PulseAudio backend).
     pub audio: Option<(u32, Arc<audio::Stats>)>,
@@ -141,31 +267,9 @@ impl Handler for Bridge {
         Some(Box::new(crate::sound::Output::new(*ms, stats.clone())))
     }
 
-    /// Hand the frame to the Wayland thread.
-    /// Frames are acknowledged once shown, which paces a well-behaved server; one that
-    /// sends regardless is held back here, so the queue (frames carry pixels) can't grow
-    /// without bound: past [`MAX_QUEUED_FRAMES`] or [`MAX_QUEUED_BYTES`] the channel
-    /// thread waits. Once the Wayland thread is closing, frames are dropped instead.
+    /// Hand the frame to the Wayland thread ([`Shared::queue_frame`]).
     fn gfx_frame(&mut self, frame: remote::GfxFrame) {
-        let s = &self.shared;
-        s.frames.fetch_add(1, Ordering::Relaxed); // a desktop update, for the overlay
-        loop {
-            if s.closing.load(Ordering::Acquire) {
-                return;
-            }
-            let queued = s.gfx_queued.load(Ordering::Acquire);
-            if queued < MAX_QUEUED_FRAMES && (queued == 0 || s.gfx_bytes.load(Ordering::Acquire) < MAX_QUEUED_BYTES) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        let bytes = frame.bytes();
-        s.gfx_queued.fetch_add(1, Ordering::AcqRel);
-        s.gfx_bytes.fetch_add(bytes, Ordering::AcqRel);
-        if self.tx.send(Event::Gfx(frame)).is_err() {
-            s.gfx_queued.fetch_sub(1, Ordering::AcqRel);
-            s.gfx_bytes.fetch_sub(bytes, Ordering::AcqRel);
-        }
+        self.shared.queue_frame(&self.tx, frame);
     }
 
     /// The runner's credentials, else the keyring's (once per host), else a prompt that
@@ -312,78 +416,16 @@ impl Handler for Bridge {
         }
     }
 
-    /// Cache new shapes and forward the one to show. A shape that failed to decode shows
-    /// the default arrow rather than nothing. Server-side moves are ignored: Wayland
-    /// clients can't warp the pointer.
+    /// Cache new shapes and forward the one to show ([`crate::cursor::Shapes`]).
     fn pointer(&mut self, update: PointerUpdate<'_>) {
-        let shape = match update {
-            PointerUpdate::New { id, image } => {
-                let room = self.cursors.len() < MAX_CURSORS;
-                let decoded = CursorImage::from_pointer(&image);
-                if crate::flags::debug("cursor") {
-                    let s = image.source;
-                    let what = match &decoded {
-                        Some(c) => c.describe(),
-                        None => "not decoded: the default arrow shows for it".to_string(),
-                    };
-                    eprintln!("cursor: {:.1} s: new {id}: sent {}x{}, {} bpp, masks {} + {} bytes{}; {what}", crate::flags::elapsed(), s.width, s.height, s.xor_bpp, s.xor_len, s.and_len, if room { "" } else { ", no room left (default arrow)" });
-                }
-                if let Some(c) = decoded.filter(|_| room) {
-                    self.cursors.insert(id, Arc::new(c));
-                }
-                return;
-            }
-            PointerUpdate::Free { id } => {
-                self.cursors.remove(&id);
-                return;
-            }
-            PointerUpdate::Set { id } => {
-                let shape = match self.cursors.get(&id) {
-                    Some(c) if c.is_invisible() => CursorShape::Hidden,
-                    Some(c) => CursorShape::Image(c.clone()),
-                    None => CursorShape::Default,
-                };
-                if crate::flags::debug("cursor") {
-                    let what = match &shape {
-                        CursorShape::Hidden => "fully transparent: hidden",
-                        CursorShape::Image(_) => "shown",
-                        CursorShape::Default => "not cached: the default arrow",
-                    };
-                    eprintln!("cursor: {:.1} s: show {id}, {what}", crate::flags::elapsed());
-                }
-                shape
-            }
-            PointerUpdate::Hidden => {
-                if crate::flags::debug("cursor") {
-                    eprintln!("cursor: {:.1} s: the server hides the pointer", crate::flags::elapsed());
-                }
-                CursorShape::Hidden
-            }
-            PointerUpdate::Default => {
-                if crate::flags::debug("cursor") {
-                    eprintln!("cursor: {:.1} s: the server's default pointer (the local arrow)", crate::flags::elapsed());
-                }
-                CursorShape::Default
-            }
-            PointerUpdate::Position { .. } => return,
-        };
-        let _ = self.tx.send(Event::Cursor(shape));
+        if let Some(shape) = self.cursors.update(update) {
+            let _ = self.tx.send(Event::Cursor(shape));
+        }
     }
 
-    /// Copy clipboard traffic out of FreeRDP's buffers and forward it. Remote data over
-    /// the size limit is treated as a failed request.
+    /// Copy clipboard traffic out of FreeRDP's buffers and forward it.
     fn clipboard(&mut self, ev: ClipboardEvent<'_>) {
-        let ev = match ev {
-            ClipboardEvent::Ready => ClipEvent::Ready,
-            ClipboardEvent::RemoteFormats(f) => ClipEvent::Formats(f.to_vec()),
-            ClipboardEvent::RemoteData { format, data, list } => ClipEvent::Data {
-                format,
-                data: data.filter(|d| d.len() <= MAX_DATA).map(<[u8]>::to_vec),
-                list,
-            },
-            ClipboardEvent::DataRequest { format } => ClipEvent::Request(format),
-        };
-        let _ = self.tx.send(Event::Clip(ev));
+        let _ = self.tx.send(Event::Clip(ClipEvent::of(ev)));
     }
 
     /// Server logon notices are informational; print them.
@@ -444,7 +486,7 @@ fn prompt_request(req: &AuthRequest) -> prompt::Request {
         AuthReason::FidoPin => promptproto::AuthKind::FidoPin,
         _ => promptproto::AuthKind::Server,
     };
-    prompt::Request { kind, host: req.host.clone(), username: req.username.clone(), domain: req.domain.clone(), retry: req.has_password || req.retry }
+    prompt::Request { kind, host: req.host.clone(), username: req.username.clone(), domain: req.domain.clone(), retry: req.has_password || req.retry, privacy: promptproto::Privacy::Private }
 }
 
 /// Why a certificate FreeRDP couldn't verify is refused without a question, if it is:
@@ -488,7 +530,7 @@ mod tests {
             (AuthReason::FidoPin, K::FidoPin),
         ] {
             let r = prompt_request(&req(reason));
-            assert_eq!(r, prompt::Request { kind, host: Some("h".into()), username: Some("u".into()), domain: Some("D".into()), retry: false });
+            assert_eq!(r, prompt::Request { kind, host: Some("h".into()), username: Some("u".into()), domain: Some("D".into()), retry: false, privacy: promptproto::Privacy::Private });
         }
         // A password already set, or the server's rejection, is a retry.
         assert!(prompt_request(&AuthRequest { has_password: true, ..req(AuthReason::Nla) }).retry);
@@ -555,5 +597,30 @@ mod tests {
         // A warning, or the session going on (its data is the session id), is no failure.
         assert!(!logon_failed(&err(0xFFFF_FFFF, 3)));
         assert!(!logon_failed(&err(0xFFFF_FFFE, 0)));
+    }
+
+    // Live case A6's switch half (its server half is scripts/rt-server-smoke.sh): /admin
+    // and the file's "administrative session" reach FreeRDP's ConsoleSession, and A7/A8's
+    // switches theirs; none is on by default.
+    #[test]
+    fn sign_in_switches_reach_freerdp() {
+        let cfg = RdpConfig::default();
+        let built = |args: &[&str], file: Option<&RdpFile>| {
+            build_settings(&cli::parse(args.iter().map(|a| a.to_string())).unwrap(), file, &cfg, 1600, 900).unwrap()
+        };
+        let s = built(&["/v:h"], None);
+        assert!(!s.get_bool(B::FreeRDP_ConsoleSession));
+        assert!(!s.get_bool(B::FreeRDP_RestrictedAdminModeRequired));
+        assert!(!s.get_bool(B::FreeRDP_RemoteCredentialGuard));
+        let s = built(&["/v:h", "/admin"], None);
+        assert!(s.get_bool(B::FreeRDP_ConsoleSession));
+        assert!(!s.get_bool(B::FreeRDP_RestrictedAdminModeRequired) && !s.get_bool(B::FreeRDP_RemoteCredentialGuard));
+        let s = built(&["/v:h", "/restrictedAdmin", "/remoteGuard"], None);
+        assert!(s.get_bool(B::FreeRDP_RestrictedAdminModeRequired) && s.get_bool(B::FreeRDP_RemoteCredentialGuard));
+        assert!(!s.get_bool(B::FreeRDP_ConsoleSession));
+        let f = RdpFile::parse_str("full address:s:h\nadministrative session:i:1\n");
+        assert!(built(&["/v:h"], Some(&f)).get_bool(B::FreeRDP_ConsoleSession));
+        let f = RdpFile::parse_str("full address:s:h\nadministrative session:i:0\n");
+        assert!(!built(&["/v:h"], Some(&f)).get_bool(B::FreeRDP_ConsoleSession));
     }
 }

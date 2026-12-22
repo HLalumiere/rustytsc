@@ -138,6 +138,10 @@ pub enum Fault {
     TlsRefused,
     /// The server says TLS starts, and sends something else.
     TlsGarbage,
+    /// TLS without a certificate, with a Diffie-Hellman key of 1024 bits.
+    TlsSmallKey,
+    /// A TLS type that has no certificate, served with one.
+    TlsCertificate,
     /// An RSA key of 512 bits.
     Ra2SmallKey,
     /// AES-EAX messages under another key than the exchange gave.
@@ -434,6 +438,18 @@ impl Identity {
         b.set_certificate(&openssl::x509::X509::from_der(&self.certificate).expect("the certificate")).expect("the certificate");
         b.build()
     }
+}
+
+/// A TLS server with no certificate: the anonymous key exchanges alone (TLS 1.2). With
+/// `small`, Diffie-Hellman only, over a group of 1024 bits.
+fn anonymous_acceptor(small: bool) -> openssl::ssl::SslAcceptor {
+    use openssl::ssl::{SslAcceptor, SslMethod, SslVersion};
+    let mut b = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).expect("a TLS server");
+    b.set_max_proto_version(Some(SslVersion::TLS1_2)).expect("TLS 1.2");
+    b.set_cipher_list(if small { "ADH+AES:@SECLEVEL=0" } else { crate::stream::ANONYMOUS }).expect("the anonymous suites");
+    let group = if small { openssl::dh::Dh::get_1024_160() } else { openssl::dh::Dh::get_2048_256() }.expect("a group");
+    b.set_tmp_dh(&group).expect("the group");
+    b.build()
 }
 
 /// An RSA key, made for the test.
@@ -1324,7 +1340,7 @@ impl Server {
 
     /// VeNCrypt 0.2 (the community specification). Whether the sign-in within was right.
     fn vencrypt<S: Read + Write>(&self, io: &mut Io<S>, report: &mut Report) -> Served<bool> {
-        use crate::security::vencrypt::{X509_NONE, X509_PLAIN, X509_VNC};
+        use crate::security::vencrypt::{TLS_NONE, TLS_PLAIN, TLS_VNC, X509_NONE, X509_PLAIN, X509_VNC};
         io.send(if self.fault == Some(Fault::VeNCryptOld) { &[0, 1] } else { &[0, 2] })?;
         let version: [u8; 2] = io.array(true, "its VeNCrypt version")?;
         if version != [0, 2] {
@@ -1347,8 +1363,14 @@ impl Server {
             return violation(format!("chose VeNCrypt type {chosen}, which wasn't offered"));
         }
         report.subtype = Some(chosen);
-        if matches!(chosen, X509_NONE | X509_VNC | X509_PLAIN) {
-            let identity = self.identity.as_ref().expect("the script has an X509 type without a certificate");
+        let anonymous = matches!(chosen, TLS_NONE | TLS_VNC | TLS_PLAIN);
+        if anonymous || matches!(chosen, X509_NONE | X509_VNC | X509_PLAIN) {
+            let acceptor = match &self.identity {
+                Some(identity) if self.fault == Some(Fault::TlsCertificate) => identity.acceptor(),
+                _ if anonymous => anonymous_acceptor(self.fault == Some(Fault::TlsSmallKey)),
+                Some(identity) => identity.acceptor(),
+                None => panic!("the script has an X509 type without a certificate"),
+            };
             match self.fault {
                 Some(Fault::TlsRefused) => {
                     io.send(&[0])?;
@@ -1362,14 +1384,14 @@ impl Server {
                 _ => io.send(&[1])?,
             }
             // A client that doesn't trust the certificate ends TLS, or hangs up in it.
-            if io.stream.serve_tls(&identity.acceptor()).is_err() {
+            if io.stream.serve_tls(&acceptor).is_err() {
                 return Err(Stop::End);
             }
         }
         match chosen {
-            X509_NONE | 1 => Ok(true),
-            X509_VNC | 2 => self.vnc_authentication(io),
-            X509_PLAIN => {
+            X509_NONE | TLS_NONE | 1 => Ok(true),
+            X509_VNC | TLS_VNC | 2 => self.vnc_authentication(io),
+            X509_PLAIN | TLS_PLAIN => {
                 let (name, password) = self.user.as_ref().expect("the script has Plain without a user");
                 let lengths: [u8; 8] = io.array(true, "its name and password")?;
                 let (n, p) = (u32::from_be_bytes(lengths[..4].try_into().unwrap()), u32::from_be_bytes(lengths[4..].try_into().unwrap()));

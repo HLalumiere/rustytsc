@@ -28,7 +28,7 @@ pub const MAX_LINE: usize = 64 * 1024;
 /// The protocol's version. The session's first line says it ([`hello`]); a launcher that
 /// speaks another, or that reads a line it can't decode, closes the socket, so the
 /// session's questions fail closed rather than wait for answers that never come.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// The session's first line: the protocol version it speaks.
 pub fn hello() -> Zeroizing<String> {
@@ -81,6 +81,9 @@ pub enum AuthKind {
     SmartcardPin,
     /// A security key PIN (no user name).
     FidoPin,
+    /// The remote computer's password alone (no user name): a sign-in that has no
+    /// accounts.
+    Password,
 }
 
 impl AuthKind {
@@ -90,11 +93,17 @@ impl AuthKind {
             Self::Gateway => "gateway",
             Self::SmartcardPin => "smartcard-pin",
             Self::FidoPin => "fido-pin",
+            Self::Password => "password",
         }
     }
 
     fn from_name(s: &str) -> Option<Self> {
-        [Self::Server, Self::Gateway, Self::SmartcardPin, Self::FidoPin].into_iter().find(|k| k.name() == s)
+        [Self::Server, Self::Gateway, Self::SmartcardPin, Self::FidoPin, Self::Password].into_iter().find(|k| k.name() == s)
+    }
+
+    /// An account's name is part of it (not a PIN, nor a password alone).
+    pub fn has_user(self) -> bool {
+        matches!(self, Self::Server | Self::Gateway)
     }
 
     /// A PIN rather than an account and password.
@@ -127,6 +136,34 @@ impl CertDecision {
     }
 }
 
+/// What keeps a session from the network, which a password's question says before
+/// anything is typed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Privacy {
+    /// Encrypted, with a server that was checked: nothing to say.
+    #[default]
+    Private,
+    /// Encrypted, with a server that shows nothing of who it is (TLS without a
+    /// certificate): whoever takes its place can read and change everything.
+    Unchecked,
+    /// Not encrypted.
+    Plain,
+}
+
+impl Privacy {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Private => "private",
+            Self::Unchecked => "unchecked",
+            Self::Plain => "plain",
+        }
+    }
+
+    fn from_name(s: &str) -> Option<Self> {
+        [Self::Private, Self::Unchecked, Self::Plain].into_iter().find(|p| p.name() == s)
+    }
+}
+
 /// How the connection goes, for the launcher (no answer expected).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
@@ -148,10 +185,12 @@ pub enum Status {
 /// What the session asks or tells the launcher.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToLauncher {
-    /// Sign-in: an account and password (or a PIN). `user` is the account to pre-fill
-    /// (`DOMAIN\user` or `user@realm`, may be empty). `retry`: the last ones were
-    /// rejected. `remember`: offer to save them in the keyring (mstsc's "Remember me").
-    Credentials { id: u32, kind: AuthKind, host: String, user: String, retry: bool, remember: bool },
+    /// Sign-in: an account and password (or a PIN, or a password alone). `user` is the
+    /// account to pre-fill (`DOMAIN\user` or `user@realm`, may be empty). `retry`: the
+    /// last ones were rejected. `remember`: offer to save them in the keyring (mstsc's
+    /// "Remember me"). `privacy`: the session won't be encrypted, or will be with a
+    /// server nobody checked, which the question says.
+    Credentials { id: u32, kind: AuthKind, host: String, user: String, retry: bool, remember: bool, privacy: Privacy },
     /// A certificate that can't be verified. `fingerprint` is empty when FreeRDP gave a
     /// PEM; `previous` is the stored one's when `changed`. `allow_always`: offer to
     /// remember it (not with `/public`).
@@ -168,6 +207,11 @@ pub enum ToLauncher {
         mismatch: bool,
         allow_always: bool,
     },
+    /// A remote computer's key that nothing vouches for (no certificate: the user
+    /// compares a fingerprint with what the server shows), answered as a certificate
+    /// is. `previous` is the remembered key's SHA-256 when `changed`. `allow_always`:
+    /// offer to remember it.
+    Key { id: u32, host: String, port: u16, bits: u32, sha1: String, sha256: String, previous: String, changed: bool, allow_always: bool },
     /// An `.rdp` file that isn't trusted: the sentence above the summary, the summary,
     /// the host it connects to, the redirections it asks for and those already allowed
     /// (`--allow`), by [`rdpfile`'s names](https://docs.rs/rdpfile). `remember`: offer
@@ -352,8 +396,11 @@ impl ToLauncher {
     /// One line, newline included.
     pub fn encode(&self) -> Zeroizing<String> {
         match self {
-            Self::Credentials { id, kind, host, user, retry, remember } => {
-                line_within(&["credentials", &id.to_string(), kind.name(), host, user, b(*retry), b(*remember)])
+            Self::Credentials { id, kind, host, user, retry, remember, privacy } => {
+                line_within(&["credentials", &id.to_string(), kind.name(), host, user, b(*retry), b(*remember), privacy.name()])
+            }
+            Self::Key { id, host, port, bits, sha1, sha256, previous, changed, allow_always } => {
+                line_within(&["key", &id.to_string(), host, &port.to_string(), &bits.to_string(), sha1, sha256, previous, b(*changed), b(*allow_always)])
             }
             Self::Certificate { id, host, port, gateway, subject, issuer, fingerprint, previous, changed, mismatch, allow_always } => line_within(&[
                 "certificate",
@@ -387,13 +434,25 @@ impl ToLauncher {
     pub fn decode(l: &str) -> Option<Self> {
         let mut f = Fields::parse(l);
         Some(match (f.tag(), f.len()) {
-            ("credentials", 7) => Self::Credentials {
+            ("credentials", 8) => Self::Credentials {
                 id: f.num(1)?,
                 kind: AuthKind::from_name(&f.0[2])?,
-                host: f.take(3),
-                user: f.take(4),
                 retry: f.flag(5)?,
                 remember: f.flag(6)?,
+                privacy: Privacy::from_name(&f.0[7])?,
+                host: f.take(3),
+                user: f.take(4),
+            },
+            ("key", 10) => Self::Key {
+                id: f.num(1)?,
+                port: f.num(3)?,
+                bits: f.num(4)?,
+                changed: f.flag(8)?,
+                allow_always: f.flag(9)?,
+                host: f.take(2),
+                sha1: f.take(5),
+                sha256: f.take(6),
+                previous: f.take(7),
             },
             ("certificate", 12) => Self::Certificate {
                 id: f.num(1)?,
@@ -594,8 +653,11 @@ mod tests {
     #[test]
     fn requests_round_trip() {
         let all = [
-            ToLauncher::Credentials { id: 1, kind: AuthKind::Gateway, host: "gw.example".into(), user: "CORP\\al\tice".into(), retry: true, remember: false },
-            ToLauncher::Credentials { id: 2, kind: AuthKind::FidoPin, host: String::new(), user: String::new(), retry: false, remember: true },
+            ToLauncher::Credentials { id: 1, kind: AuthKind::Gateway, host: "gw.example".into(), user: "CORP\\al\tice".into(), retry: true, remember: false, privacy: Privacy::Private },
+            ToLauncher::Credentials { id: 2, kind: AuthKind::FidoPin, host: String::new(), user: String::new(), retry: false, remember: true, privacy: Privacy::Private },
+            ToLauncher::Credentials { id: 6, kind: AuthKind::Password, host: "h:5901".into(), user: String::new(), retry: false, remember: true, privacy: Privacy::Plain },
+            ToLauncher::Credentials { id: 8, kind: AuthKind::Password, host: "h:5901".into(), user: String::new(), retry: true, remember: true, privacy: Privacy::Unchecked },
+            ToLauncher::Key { id: 7, host: "h".into(), port: 5901, bits: 2048, sha1: "aa:bb".into(), sha256: "cc:dd".into(), previous: "ee:ff".into(), changed: true, allow_always: false },
             ToLauncher::Certificate {
                 id: 3,
                 host: "h".into(),
@@ -664,6 +726,18 @@ mod tests {
     }
 
     #[test]
+    fn a_password_alone_has_no_user() {
+        assert!(AuthKind::Server.has_user() && AuthKind::Gateway.has_user());
+        assert!(!AuthKind::Password.has_user() && !AuthKind::SmartcardPin.has_user() && !AuthKind::FidoPin.has_user());
+        assert!(!AuthKind::Password.is_pin());
+        // A session of the version before (no word on the session's privacy) isn't read
+        // as one of ours, nor is a word we don't know.
+        assert_eq!(ToLauncher::decode("credentials\t1\tserver\th\t\t0\t0\n"), None);
+        assert_eq!(ToLauncher::decode("credentials\t1\tserver\th\t\t0\t0\tsecret\n"), None);
+        assert!(ToLauncher::decode("credentials\t1\tserver\th\t\t0\t0\tprivate\n").is_some());
+    }
+
+    #[test]
     fn the_first_line_says_the_version() {
         assert_eq!(hello().as_str(), format!("hello\t{VERSION}\n"));
         assert_eq!(hello_version(&hello()), Some(VERSION));
@@ -680,7 +754,7 @@ mod tests {
         assert_eq!(from_session(&hello()), Ok(None));
         let m = ToLauncher::Status(Status::Connected);
         assert_eq!(from_session(&m.encode()), Ok(Some(m)));
-        assert_eq!(from_session("hello\t99\n"), Err("it speaks prompt protocol 99, not 1".into()));
+        assert_eq!(from_session("hello\t99\n"), Err("it speaks prompt protocol 99, not 2".into()));
         assert!(from_session("certificate\t1\n").is_err());
     }
 

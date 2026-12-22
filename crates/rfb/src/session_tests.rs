@@ -5,14 +5,19 @@ use crate::session::{Handler, Session, SessionHandle, CF_DIBV5, HTML_ID, HTML_NA
 use crate::testserver::{Canvas, Draw, Fault, Message, Report, Server, Step};
 use crate::{Ask, Cause, Certificate, Layout, Options, Outcome, Screen, ServerKey};
 use remote::{Backend, Capabilities, ClipFormat, ClipboardEvent, Credentials, EndReason, GfxFrame, InputEvent, MouseButton, PointerUpdate, CF_UNICODETEXT};
+use std::net::TcpListener;
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// What a session was told.
 #[derive(Debug, PartialEq)]
 enum Seen {
+    /// The server was reached, at this port.
+    Reached(u16),
     Asked(u8, bool),
+    /// The sign-in was turned down, in these words, and is tried again.
+    Again(String),
     Connected(u32, u32, String),
     Caps(Capabilities),
     /// A frame, with its id: drawn on the canvas.
@@ -33,9 +38,19 @@ struct Recorder {
     tx: mpsc::Sender<Seen>,
     canvas: Arc<Mutex<Canvas>>,
     password: Option<&'static str>,
+    /// The passwords for the tries after the first: one try each.
+    later: Vec<&'static str>,
 }
 
 impl Ask for Recorder {
+    fn again(&mut self, why: &str) -> bool {
+        if self.later.is_empty() {
+            return false;
+        }
+        self.password = Some(self.later.remove(0));
+        self.tx.send(Seen::Again(why.into())).unwrap();
+        true
+    }
     fn credentials(&mut self, security: u8, name: bool) -> Option<Credentials> {
         self.tx.send(Seen::Asked(security, name)).unwrap();
         self.password.map(|p| Credentials { username: None, domain: None, password: Some(p.into()) })
@@ -49,6 +64,9 @@ impl Ask for Recorder {
 }
 
 impl Handler for Recorder {
+    fn reached(&mut self, address: std::net::SocketAddr) {
+        self.tx.send(Seen::Reached(address.port())).unwrap();
+    }
     fn connected(&mut self, width: u32, height: u32, name: &str) {
         self.tx.send(Seen::Connected(width, height, name.into())).unwrap();
     }
@@ -114,7 +132,7 @@ fn start_with(server: Server, opts: Options, password: Option<&'static str>) -> 
     let (stream, served) = server.spawn();
     let (tx, seen) = mpsc::channel();
     let canvas = Arc::new(Mutex::new(Canvas::default()));
-    let handle = Session::start(stream, opts, Recorder { tx, canvas: canvas.clone(), password }).unwrap();
+    let handle = Session::start(stream, opts, Recorder { tx, canvas: canvas.clone(), password, later: vec![] }).unwrap();
     Running { handle, seen, canvas, served }
 }
 
@@ -339,6 +357,64 @@ fn keys_go_by_scancode_once_the_server_takes_them_and_locks_follow_its_lights() 
 }
 
 /// Windows' Unicode text.
+#[test]
+fn a_lock_key_pressed_isnt_pressed_again_for_the_lock_state_that_follows() {
+    let server = Server { script: vec![Step::Update(vec![Draw::Leds(0)]), Step::Update(vec![])], ..Server::default() };
+    let s = start(server);
+    s.begun();
+    assert_eq!(s.next(), Seen::Frame(Some(1)));
+    assert_eq!(s.after(1), [Seen::Leds(0)]);
+    let events = [
+        // Caps Lock, and then our lock state as that key made it: nothing to make up.
+        key(0x3a, 0xffe5, true),
+        key(0x3a, 0, false),
+        InputEvent::SyncLocks { toggle_states: 0b100 },
+        // Num Lock held until it repeats: one turn of the lock.
+        key(0x45, 0xff7f, true),
+        InputEvent::Key { scancode: 0x45, down: true, repeat: true, keysym: 0xff7f },
+        key(0x45, 0, false),
+        InputEvent::SyncLocks { toggle_states: 0b110 },
+        // A layout with Escape at Caps Lock's place: no lock turned. Ours goes off some
+        // other way, and the server's is turned off for it: one press.
+        key(0x3a, 0xff1b, true),
+        key(0x3a, 0, false),
+        InputEvent::SyncLocks { toggle_states: 0b010 },
+        // A held key pressed again without a name is the key it was, and so is released.
+        key(0x2a, 0xffe1, true),
+        key(0x2a, 0, true),
+        key(0x2a, 0, false),
+        // A modifier held when our window got the keyboard: named by its place. A letter
+        // with no name has no message.
+        key(0x1d, 0, true),
+        key(0x1d, 0, false),
+        key(0x1e, 0, true),
+        key(0x1e, 0, false),
+    ];
+    events.into_iter().for_each(|ev| assert!(s.handle.send(ev)));
+    assert_eq!(s.after(2), []);
+    let (report, _) = s.end();
+    let named = |keysym, down| Message::Key { keysym, down };
+    assert_eq!(
+        sent(&report),
+        [
+            named(0xffe5, true),
+            named(0xffe5, false),
+            named(0xff7f, true),
+            named(0xff7f, true),
+            named(0xff7f, false),
+            named(0xff1b, true),
+            named(0xff1b, false),
+            named(0xffe5, true),
+            named(0xffe5, false),
+            named(0xffe1, true),
+            named(0xffe1, true),
+            named(0xffe1, false),
+            named(0xffe3, true),
+            named(0xffe3, false),
+        ]
+    );
+}
+
 fn windows(text: &str) -> Vec<u8> {
     text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect()
 }
@@ -467,6 +543,50 @@ fn monitor(output_id: u32, left: i32, width: i32, height: i32) -> layout::Monito
         desktop_scale_factor: 100,
         device_scale_factor: 100,
     }
+}
+
+#[test]
+fn looking_only_sends_nothing_that_changes_the_servers_side() {
+    let one = Screen { id: 5, x: 0, y: 0, width: 64, height: 48, flags: 0 };
+    let server = Server { screens: Some(vec![one]), script: vec![Step::Update(vec![]), Step::CutText(b"theirs".to_vec()), Step::Update(vec![])], ..Server::default() };
+    let s = start_with(server, Options { view_only: true, ..options() }, None);
+    s.begun();
+    // The server's screens come, and the session still can't take a size: it won't ask.
+    assert!(matches!(s.next(), Seen::Screens(_)));
+    assert_eq!(s.next(), Seen::Frame(Some(1)));
+    assert_eq!(s.handle.capabilities(), Capabilities::NONE);
+    // Keys, the pointer, a size, a layout, our clipboard: taken, and none sent.
+    assert!(s.handle.send(key(0x1e, 0x61, true)));
+    assert!(s.handle.send(key(0x1e, 0, false)));
+    assert!(s.handle.send(InputEvent::MouseMove { x: 10, y: 10 }));
+    assert!(s.handle.send(InputEvent::SyncLocks { toggle_states: 0b100 }));
+    assert!(s.handle.resize_desktop(100, 40));
+    assert!(s.handle.clipboard_offer(vec![ClipFormat { id: CF_UNICODETEXT, name: None }]));
+    assert_eq!(s.after(1), []);
+    // What the server copies is still ours to paste.
+    assert!(matches!(&s.after(2)[..], [Seen::Formats(formats)] if formats.len() == 1));
+    let (report, _) = s.end();
+    assert_eq!(sent(&report), []);
+}
+
+#[test]
+fn a_clipboard_that_isnt_shared_goes_neither_way() {
+    let server = Server { script: vec![Step::Update(vec![]), Step::CutText(b"theirs".to_vec()), Step::Update(vec![])], ..Server::default() };
+    let s = start_with(server, Options { clipboard: false, ..options() }, None);
+    assert_eq!(s.next(), Seen::Connected(64, 48, "test desktop".into()));
+    assert_eq!(s.next(), Seen::Caps(Capabilities::NONE));
+    // The surface and the picture: the clipboard is never said to be ready.
+    assert_eq!(s.next(), Seen::Frame(None));
+    assert_eq!(s.next(), Seen::Frame(Some(1)));
+    // Ours isn't offered. Keys still go.
+    assert!(s.handle.clipboard_offer(vec![ClipFormat { id: CF_UNICODETEXT, name: None }]));
+    assert!(s.handle.send(key(0x1e, 0x61, true)));
+    assert!(s.handle.send(key(0x1e, 0, false)));
+    assert_eq!(s.after(1), []);
+    // The server's text comes before this frame, and nothing is said of it.
+    assert_eq!(s.after(2), []);
+    let (report, _) = s.end();
+    assert_eq!(sent(&report), [Message::Key { keysym: 0x61, down: true }, Message::Key { keysym: 0x61, down: false }]);
 }
 
 #[test]
@@ -607,7 +727,7 @@ fn disconnect_ends_a_sign_in_that_waits_and_a_session_in_the_middle_of_an_update
     // A server that never says a word.
     let (ours, theirs) = Server::pair();
     let (tx, seen) = mpsc::channel();
-    let handle = Session::start(ours, options(), Recorder { tx, canvas: Arc::default(), password: None }).unwrap();
+    let handle = Session::start(ours, options(), Recorder { tx, canvas: Arc::default(), password: None, later: vec![] }).unwrap();
     std::thread::sleep(Duration::from_millis(50));
     let began = std::time::Instant::now();
     handle.disconnect();
@@ -636,7 +756,7 @@ fn disconnect_ends_a_sign_in_that_waits_and_a_session_in_the_middle_of_an_update
         let _ = theirs.read_to_end(&mut sink);
     });
     let (tx, seen) = mpsc::channel();
-    let handle = Session::start(ours, options(), Recorder { tx, canvas: Arc::default(), password: None }).unwrap();
+    let handle = Session::start(ours, options(), Recorder { tx, canvas: Arc::default(), password: None, later: vec![] }).unwrap();
     let next = || seen.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(next(), Seen::Connected(64, 48, "x".into()));
     assert_eq!((next(), next(), next()), (Seen::Caps(Capabilities::NONE), Seen::Frame(None), Seen::ClipReady));
@@ -662,4 +782,181 @@ fn the_session_runs_inside_tls_and_says_so() {
     assert_eq!(s.handle.stats().transport, "TLS");
     let (report, canvas) = s.end();
     assert!(canvas.bgra == report.framebuffer);
+}
+
+/// `server` on a port of this machine, for one client: the port, and its report.
+fn listening(server: Server) -> (u16, JoinHandle<Report>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    (port, std::thread::spawn(move || server.run(listener.accept().unwrap().0)))
+}
+
+/// A session that makes its own connection, and what it tells.
+fn connecting(make: impl FnOnce(Options, Recorder) -> std::io::Result<SessionHandle>) -> (SessionHandle, mpsc::Receiver<Seen>, Arc<Mutex<Canvas>>) {
+    let (tx, seen) = mpsc::channel();
+    let canvas = Arc::new(Mutex::new(Canvas::default()));
+    let handle = make(options(), Recorder { tx, canvas: canvas.clone(), password: None, later: vec![] }).unwrap();
+    (handle, seen, canvas)
+}
+
+#[test]
+fn a_session_makes_its_own_connection_by_name() {
+    let server = Server { script: vec![Step::Update(vec![Draw::Raw { x: 0, y: 0, width: 64, height: 48, seed: 5 }])], ..Server::default() };
+    let (port, served) = listening(server);
+    // Where "localhost" is ::1 first, nothing listens there, and 127.0.0.1 is next.
+    let (handle, seen, canvas) = connecting(|opts, recorder| Session::connect("localhost", port, Duration::from_secs(5), opts, recorder));
+    let s = Running { handle, seen, canvas, served };
+    assert_eq!(s.next(), Seen::Reached(port));
+    s.begun();
+    assert_eq!(s.next(), Seen::Frame(Some(1)));
+    assert_eq!(s.handle.stats().transport, "TCP");
+    assert!(s.handle.stats().bytes_in > 64 * 48 * 4);
+    let (report, canvas) = s.end();
+    assert!(canvas.bgra == report.framebuffer);
+}
+
+#[test]
+fn a_server_that_cant_be_reached_is_said_in_words() {
+    let ended = |host: &str, port: u16| {
+        let (handle, seen, _) = connecting(|opts, recorder| Session::connect(host, port, Duration::from_secs(5), opts, recorder));
+        let reason = match seen.recv_timeout(Duration::from_secs(30)).expect("the session said nothing") {
+            Seen::Ended(EndReason::Error(text)) => text,
+            other => panic!("not an error: {other:?}"),
+        };
+        // Nothing follows, and no command is taken.
+        Box::new(handle).join();
+        assert!(seen.try_recv().is_err());
+        reason
+    };
+    // A port nobody listens on: one that was free a moment ago.
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    assert_eq!(ended("127.0.0.1", port), format!("no connection to 127.0.0.1, port {port}: nothing listens there"));
+    // A name that is none: a label too long for any (no resolver is asked).
+    let name = format!("{}.invalid", "a".repeat(64));
+    let said = ended(&name, 5900);
+    assert!(said.starts_with(&format!("the name {name} couldn't be looked up (")) && !said.contains("failed to lookup"), "{said}");
+    // What isn't to be shown isn't: the name is a file's.
+    let said = ended("bad\u{1b}[31m name", 5900);
+    assert!(said.starts_with("the name bad[31m name couldn't be looked up ("), "{said}");
+}
+
+#[test]
+fn a_connection_still_being_made_is_given_up_at_once() {
+    // A way to the server that never arrives, until the test lets it go.
+    let (release, held) = mpsc::channel::<()>();
+    let (handle, seen, _) = connecting(|opts, recorder| {
+        Session::connect_by(
+            move || {
+                let _ = held.recv();
+                Err(crate::Error::Closed("a connection nobody waits for"))
+            },
+            opts,
+            recorder,
+        )
+    });
+    // Commands are taken meanwhile, and nothing is told.
+    assert!(handle.send(InputEvent::MouseMove { x: 1, y: 1 }) && handle.show_output(true));
+    assert!(seen.recv_timeout(Duration::from_millis(200)).is_err());
+    assert!(!handle.is_finished());
+    let asked = Instant::now();
+    handle.disconnect();
+    assert_eq!(seen.recv_timeout(Duration::from_secs(5)).unwrap(), Seen::Ended(EndReason::Local));
+    Box::new(handle).join();
+    assert!(asked.elapsed() < Duration::from_secs(2), "{:?}", asked.elapsed());
+    drop(release);
+}
+
+#[test]
+fn what_was_asked_while_connecting_is_done_once_connected() {
+    let server = Server { script: vec![Step::Update(vec![Draw::Raw { x: 0, y: 0, width: 64, height: 48, seed: 5 }])], ..Server::default() };
+    let (port, served) = listening(server);
+    let (go, wait) = mpsc::channel::<()>();
+    let (handle, seen, canvas) = connecting(|opts, recorder| {
+        Session::connect_by(
+            move || {
+                let _ = wait.recv();
+                Ok(std::net::TcpStream::connect(("127.0.0.1", port))?)
+            },
+            opts,
+            recorder,
+        )
+    });
+    assert!(handle.send(InputEvent::MouseMove { x: 10, y: 20 }));
+    go.send(()).unwrap();
+    let s = Running { handle, seen, canvas, served };
+    assert_eq!(s.next(), Seen::Reached(port));
+    s.begun();
+    // The update is read after the commands are taken.
+    assert_eq!(s.next(), Seen::Frame(Some(1)));
+    let (report, _) = s.end();
+    assert_eq!(sent(&report), [Message::Pointer { buttons: 0, x: 10, y: 20 }]);
+}
+
+#[test]
+fn a_sign_in_turned_down_is_tried_again_on_a_new_connection() {
+    // One port, three connections: each is a server that wants "sesame12".
+    let locked = || Server { security: vec![2], password: Some(b"sesame12".to_vec()), ..Server::default() };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let served = std::thread::spawn(move || (0..3).map(|_| locked().run(listener.accept().unwrap().0)).collect::<Vec<Report>>());
+    let (tx, seen) = mpsc::channel();
+    let recorder = Recorder { tx, canvas: Arc::default(), password: Some("wrong"), later: vec!["wrong too", "sesame12"] };
+    let handle = Session::connect("127.0.0.1", port, Duration::from_secs(5), options(), recorder).unwrap();
+    let next = || seen.recv_timeout(Duration::from_secs(5)).expect("the session said nothing for five seconds");
+    let refused = || Seen::Again("Authentication failed".into());
+    // Each try is a connection of its own, with the sign-in's questions asked again.
+    assert_eq!([next(), next(), next()], [Seen::Reached(port), Seen::Asked(2, false), refused()]);
+    assert_eq!([next(), next(), next()], [Seen::Reached(port), Seen::Asked(2, false), refused()]);
+    assert_eq!([next(), next()], [Seen::Reached(port), Seen::Asked(2, false)]);
+    assert_eq!(next(), Seen::Connected(64, 48, "test desktop".into()));
+    handle.disconnect();
+    Box::new(handle).join();
+    let reports = served.join().unwrap();
+    assert_eq!(reports.iter().map(|r| r.signed_in).collect::<Vec<_>>(), [Some(false), Some(false), Some(true)]);
+
+    // With nobody to say "again", the server's "no" ends the session, as it does on a
+    // stream that was given to it.
+    let (port, served) = listening(locked());
+    let (tx, seen) = mpsc::channel();
+    let recorder = Recorder { tx, canvas: Arc::default(), password: Some("wrong"), later: vec![] };
+    let handle = Session::connect("127.0.0.1", port, Duration::from_secs(5), options(), recorder).unwrap();
+    assert_eq!([seen.recv().unwrap(), seen.recv().unwrap()], [Seen::Reached(port), Seen::Asked(2, false)]);
+    assert_eq!(seen.recv().unwrap(), Seen::Ended(EndReason::Error("the server didn't accept the sign-in: Authentication failed".into())));
+    Box::new(handle).join();
+    assert_eq!(served.join().unwrap().signed_in, Some(false));
+
+    // A session given up at the question of a later try ends as the user's own.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let served = std::thread::spawn(move || (0..2).map(|_| locked().run(listener.accept().unwrap().0)).collect::<Vec<Report>>());
+    let (tx, seen) = mpsc::channel();
+    struct GivesUp(Recorder);
+    impl Ask for GivesUp {
+        fn credentials(&mut self, security: u8, name: bool) -> Option<Credentials> {
+            let given = self.0.credentials(security, name);
+            // The second time, nothing is typed.
+            self.0.password = None;
+            given
+        }
+        fn certificate(&mut self, _: &Certificate) -> bool {
+            false
+        }
+        fn server_key(&mut self, _: &ServerKey) -> bool {
+            false
+        }
+        fn again(&mut self, _: &str) -> bool {
+            true
+        }
+    }
+    impl Handler for GivesUp {
+        fn disconnected(&mut self, reason: EndReason) {
+            self.0.disconnected(reason);
+        }
+    }
+    let recorder = GivesUp(Recorder { tx, canvas: Arc::default(), password: Some("wrong"), later: vec![] });
+    let handle = Session::connect("127.0.0.1", port, Duration::from_secs(5), options(), recorder).unwrap();
+    assert_eq!([seen.recv().unwrap(), seen.recv().unwrap()], [Seen::Asked(2, false), Seen::Asked(2, false)]);
+    assert_eq!(seen.recv().unwrap(), Seen::Ended(EndReason::Local));
+    Box::new(handle).join();
+    assert_eq!(served.join().unwrap().iter().map(|r| r.signed_in).collect::<Vec<_>>(), [Some(false), None]);
 }

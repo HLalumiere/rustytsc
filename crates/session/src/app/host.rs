@@ -45,6 +45,9 @@ pub struct Hosted {
     held_keys: Vec<u32>,
     /// How the desktop fits the app's view.
     scaling: Scaling,
+    /// How it was asked to (the file, then the app's menu): `scaling` is that as far as
+    /// the connection can do it, which may change while the session runs.
+    wanted: Scaling,
     /// The cursor last sent (the server repeats the same one often).
     cursor: Option<CursorShape>,
     /// Moved to a window of our own: no more frames to the app, and its going away no
@@ -292,7 +295,7 @@ impl App {
                 Ok(if app.host_readable() { PostAction::Continue } else { PostAction::Remove })
             })
             .map_err(|e| format!("event loop: {e}"))?;
-        self.hosted = Some(Hosted { chan, size: None, scale: 1.0, pool: 0, bufs: Vec::new(), unsent: Vec::new(), at: (0, 0), held_mods: 0, held_keys: Vec::new(), scaling: Scaling::Resize, cursor: None, detached: own_window, returns: own_window && fullscreen, bye: false, reading: Default::default(), polling: false, perf: HostPerf::default(), undrawn_since: None, locks: None, locks_sent: None, focus_in: false, scroll_led: false });
+        self.hosted = Some(Hosted { chan, size: None, scale: 1.0, pool: 0, bufs: Vec::new(), unsent: Vec::new(), at: (0, 0), held_mods: 0, held_keys: Vec::new(), scaling: Scaling::Resize, wanted: Scaling::Resize, cursor: None, detached: own_window, returns: own_window && fullscreen, bye: false, reading: Default::default(), polling: false, perf: HostPerf::default(), undrawn_since: None, locks: None, locks_sent: None, focus_in: false, scroll_led: false });
         if own_window {
             eprintln!("host: this connection shows in windows of its own");
             return Ok(());
@@ -595,11 +598,11 @@ impl App {
                 }
                 self.host_sync_locks();
             }
-            ToSession::Key { code, pressed } => {
+            ToSession::Key { code, pressed, keysym } => {
                 self.host_modifiers(Some((code, pressed)));
                 // A repeat is passed as one, so shortcuts held down act once.
                 let repeat = self.hosted.as_mut().is_some_and(|h| is_repeat(&mut h.held_keys, code, pressed));
-                self.key(code, None, pressed, repeat);
+                self.key(code, keysym, None, pressed, repeat);
             }
             ToSession::Pointer { x, y } => {
                 if self.test_app_pointer(x, y) {
@@ -815,8 +818,17 @@ impl App {
     /// desktop (or the monitor shown) takes the view's size; the smart sizings keep it
     /// (several monitors: their own sizes) and scale the picture.
     pub fn set_host_scaling(&mut self, s: Scaling) {
-        let s = allowed_scaling(s, self.caps);
         let Some(h) = self.hosted.as_mut() else { return };
+        h.wanted = s;
+        self.apply_host_scaling();
+    }
+
+    /// The scaling asked for ([`set_host_scaling`](Self::set_host_scaling)) as far as
+    /// the connection can do it now, told to the app.
+    fn apply_host_scaling(&mut self) {
+        let caps = self.caps;
+        let Some(h) = self.hosted.as_mut() else { return };
+        let s = allowed_scaling(h.wanted, caps);
         let changed = h.scaling != s;
         h.scaling = s;
         if let Some(full) = h.full() {
@@ -844,15 +856,37 @@ impl App {
     /// What the connection can do, as its module says (at the start, and again if its
     /// server decides otherwise): kept for the session's own choices and told to the app,
     /// whose menus hide what it can't do. A desktop that can't be resized is scaled to
-    /// its view instead.
+    /// its view instead; one that can from now on follows its window or tab again, where
+    /// the settings ask for that.
     pub fn set_capabilities(&mut self, caps: remote::Capabilities) {
+        let before = self.caps;
         self.caps = caps;
         self.host_send(ToApp::Capabilities(caps));
-        if !caps.resize {
-            self.dynamic_resolution = false;
-            if self.host_resizes() {
-                self.set_host_scaling(Scaling::Resize);
+        // Several monitors first: a layout asked for fixes each one's size.
+        if caps.monitors && !before.monitors {
+            self.layout_begins();
+        } else if !caps.monitors && before.monitors {
+            self.layout_ends();
+        }
+        self.settle_resizing();
+        if caps.resize && !before.resize {
+            self.resize_begins();
+        }
+    }
+
+    /// Whether the desktop follows its window or tab, as the settings ask and as far as
+    /// the connection can now.
+    pub(super) fn settle_resizing(&mut self) {
+        let caps = self.caps;
+        match self.hosted.as_ref().map(|h| (h.wanted, h.scaling)) {
+            // The app's: the scaling asked for, as far as the connection can now.
+            Some((wanted, now)) => {
+                if allowed_scaling(wanted, caps) != now {
+                    self.apply_host_scaling();
+                }
             }
+            // Ours. (Several monitors: the layout fixes each one's size.)
+            None => self.dynamic_resolution = self.resize_wanted && caps.resize && self.plan.is_none() && self.layout_asked.is_none(),
         }
     }
 
@@ -1301,8 +1335,8 @@ fn is_repeat(held: &mut Vec<u32>, code: u32, pressed: bool) -> bool {
 }
 
 /// A message from the app as `--debug=host` prints it: None for the frequent ones
-/// (pointer motion, the clipboard's data). Keys show no key code, only that one went
-/// down or up: a typed password would otherwise be in the log.
+/// (pointer motion, the clipboard's data). Keys show no key code and no keysym, only that
+/// one went down or up: a typed password would otherwise be in the log.
 fn debug_line(m: &ToSession) -> Option<String> {
     match m {
         ToSession::Pointer { .. } | ToSession::Release { .. } | ToSession::ClipData { .. } => None,
@@ -1329,7 +1363,7 @@ mod debug_tests {
 
     #[test]
     fn the_host_debug_log_shows_no_key_codes() {
-        assert_eq!(debug_line(&ToSession::Key { code: 30, pressed: true }).unwrap(), "Key { pressed: true }");
+        assert_eq!(debug_line(&ToSession::Key { code: 30, pressed: true, keysym: 0x61 }).unwrap(), "Key { pressed: true }");
         let focus = debug_line(&ToSession::Focus { focused: true, keys: vec![29, 56], locks: Default::default() }).unwrap();
         assert!(!focus.contains("29") && !focus.contains("56"), "{focus}");
         assert_eq!(debug_line(&ToSession::Attach).unwrap(), "Attach");

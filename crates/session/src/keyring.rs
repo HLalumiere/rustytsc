@@ -17,6 +17,9 @@ use zeroize::Zeroize;
 pub enum Kind {
     Server,
     Gateway,
+    /// A VNC server: kept for its host and port together ([`Target::at`]), since each
+    /// port of a machine is a desktop with a password of its own.
+    Vnc,
 }
 
 impl Kind {
@@ -24,6 +27,7 @@ impl Kind {
         match self {
             Kind::Server => c"server",
             Kind::Gateway => c"gateway",
+            Kind::Vnc => c"vnc",
         }
     }
 
@@ -31,6 +35,7 @@ impl Kind {
         match self {
             Kind::Server => "remote computer",
             Kind::Gateway => "gateway",
+            Kind::Vnc => "VNC server",
         }
     }
 }
@@ -49,6 +54,18 @@ impl Target {
         let host = rdpfile::Address::parse(host.trim(), 0).map_or_else(|| host.trim().to_string(), |a| a.host);
         let host = host.trim_end_matches('.').to_ascii_lowercase();
         (!host.is_empty()).then_some(Self { kind, host })
+    }
+
+    /// What is saved for a service on a port of its own: the host, lower case, and the
+    /// port (`host:5901`, an IPv6 address in brackets). `None` for an empty host, or
+    /// one that is no name (a space, a control character).
+    pub fn at(kind: Kind, host: &str, port: u16) -> Option<Self> {
+        let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if host.is_empty() || host.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return None;
+        }
+        let host = if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") };
+        Some(Self { kind, host })
     }
 
     /// "the remote computer host.example", for messages (the host cleaned for a terminal).
@@ -117,7 +134,9 @@ pub fn save(target: &Target, user: &str, password: &str) -> Result<(), String> {
     let mut secret = Vec::with_capacity(password.len() + 1);
     secret.extend_from_slice(password.as_bytes());
     secret.push(0);
-    let label = CString::new(format!("Remote Desktop: {user} on {}", target.host)).unwrap_or_default();
+    // A password alone has no account to name.
+    let label = if user.is_empty() { format!("Remote Desktop: {}", target.host) } else { format!("Remote Desktop: {user} on {}", target.host) };
+    let label = CString::new(label).unwrap_or_default();
     // Unlock first, so the clear sees what was saved before (see SEARCH_SCHEMA).
     lib.unlock(target.kind, &host)?;
     lib.clear(target.kind, &host)?;
@@ -378,5 +397,16 @@ mod tests {
         assert_eq!(Target::new(Kind::Gateway, "GW.corp").unwrap().host, "gw.corp");
         assert_eq!(Target::new(Kind::Server, "[fe80::1]:3389").unwrap().host, "fe80::1");
         assert!(Target::new(Kind::Server, "  ").is_none());
+    }
+
+    #[test]
+    fn a_service_on_its_own_port_is_kept_with_the_port() {
+        let t = Target::at(Kind::Vnc, " Host.Example. ", 5901).unwrap();
+        assert_eq!((t.host.as_str(), t.describe().as_str()), ("host.example:5901", "the VNC server host.example:5901"));
+        assert_eq!(Target::at(Kind::Vnc, "FE80::1", 5900).unwrap().host, "[fe80::1]:5900");
+        // Two ports of one machine are two desktops, and none of them is RDP's entry.
+        assert_ne!(Target::at(Kind::Vnc, "h", 5900), Target::at(Kind::Vnc, "h", 5901));
+        assert_ne!(Target::at(Kind::Vnc, "h", 3389).unwrap().kind, Target::new(Kind::Server, "h").unwrap().kind);
+        assert!(Target::at(Kind::Vnc, "", 5900).is_none() && Target::at(Kind::Vnc, "a b", 5900).is_none() && Target::at(Kind::Vnc, "a\u{1b}b", 5900).is_none());
     }
 }

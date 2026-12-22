@@ -18,6 +18,9 @@ use rdpfile::trust::{Assessment, Redirection};
 /// Where a file connects and signs in: its computer (lower case, with the port unless
 /// 3389, an IPv6 address always in brackets), its gateway (lower case, empty for none)
 /// and its KDC proxy (as written, empty for none), which gets the Kerberos requests.
+/// Another protocol's server is another place than RDP's on the same computer and
+/// port: its name comes first, as in an address, and its port is always said
+/// (`vnc://host:5900`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Place {
     pub host: String,
@@ -41,6 +44,11 @@ impl Place {
             (false, _) => t.to_string(),
         }
         .to_lowercase();
+        let host = match a.protocol {
+            rdpfile::catalog::Protocol::Rdp => host,
+            other if t.host.contains(':') => format!("{}://[{}]:{}", other.name(), t.host.to_lowercase(), t.port),
+            other => format!("{}://{}:{}", other.name(), t.host.to_lowercase(), t.port),
+        };
         let gateway = a.gateway.as_deref().unwrap_or("").to_lowercase();
         let kdc_proxy = a.kdc_proxy.clone().unwrap_or_default();
         let ok = |s: &str| !s.is_empty() && !s.chars().any(char::is_control);
@@ -177,12 +185,34 @@ fn put(answers: &mut Vec<Answer>, place: Place, requested: &[Redirection], scope
     Ok(())
 }
 
-fn path() -> Option<PathBuf> {
+/// rustytsc's folder of settings: `$XDG_CONFIG_HOME/rustytsc`, else `~/.config/rustytsc`.
+pub(crate) fn folder() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    Some(base.join("rustytsc").join("consent"))
+    Some(base.join("rustytsc"))
+}
+
+fn path() -> Option<PathBuf> {
+    Some(folder()?.join("consent"))
+}
+
+/// Make `text` the file `p`: written to a new file, then renamed over the old one
+/// (mode 0600), its folder made first.
+pub(crate) fn replace(p: &std::path::Path, text: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = p.parent().ok_or("no folder")?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let tmp = p.with_extension(format!("new{}", std::process::id()));
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    let res = f.write_all(text.as_bytes()).and_then(|_| f.sync_all()).and_then(|_| std::fs::rename(&tmp, p));
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("{}: {e}", p.display()));
+    }
+    Ok(())
 }
 
 /// Where the answers are kept, for telling the user (the home folder as `~`): the
@@ -192,7 +222,7 @@ pub fn shown_path() -> String {
     shown(&p, std::env::var_os("HOME").map(PathBuf::from).as_deref())
 }
 
-fn shown(p: &std::path::Path, home: Option<&std::path::Path>) -> String {
+pub(crate) fn shown(p: &std::path::Path, home: Option<&std::path::Path>) -> String {
     match home.filter(|h| h.is_absolute() && h.parent().is_some()).and_then(|h| p.strip_prefix(h).ok()) {
         Some(rest) => format!("~/{}", rest.display()),
         None => p.display().to_string(),
@@ -212,21 +242,10 @@ pub fn lookup(place: &Place, requested: &[Redirection], scopes: &[(Redirection, 
 
 /// Remember an answer (written to a new file, then renamed over the old one; mode 0600).
 pub fn save(place: Place, requested: &[Redirection], scopes: &[(Redirection, Vec<String>)], allowed: &[Redirection]) -> Result<(), String> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
     let p = path().ok_or("no home folder")?;
-    let dir = p.parent().ok_or("no folder")?;
-    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut answers = load();
     put(&mut answers, place, requested, scopes, allowed)?;
-    let tmp = p.with_extension(format!("new{}", std::process::id()));
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    let res = f.write_all(format(&answers).as_bytes()).and_then(|_| f.sync_all()).and_then(|_| std::fs::rename(&tmp, &p));
-    if let Err(e) = res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("{}: {e}", p.display()));
-    }
-    Ok(())
+    replace(&p, &format(&answers))
 }
 
 #[cfg(test)]
@@ -255,6 +274,13 @@ mod tests {
         assert_eq!(place("full address:s:Host.Example\n"), Place { host: "host.example".into(), gateway: String::new(), kdc_proxy: String::new() });
         assert_eq!(place("full address:s:h:3390\ngatewayhostname:s:GW\n"), Place { host: "h:3390".into(), gateway: "gw".into(), kdc_proxy: String::new() });
         assert!(Place::of(&rdpfile::trust::assess(&rdpfile::RdpFile::parse_str("redirectclipboard:i:1\n"))).is_none());
+        // A VNC server is a place of its own, whatever its port, and never RDP's there.
+        assert_eq!(place("full address:s:vnc://Host.Example\n").host, "vnc://host.example:5900");
+        assert_eq!(place("full address:s:vnc://h:3389\n").host, "vnc://h:3389");
+        assert_eq!(place("full address:s:vnc://[FD00::5]:5901\n").host, "vnc://[fd00::5]:5901");
+        assert_eq!(place("full address:s:h:5900\n").host, "h:5900");
+        // RDP's gateway in a VNC file is nothing of the place.
+        assert_eq!(place("full address:s:vnc://h\ngatewayhostname:s:gw.example\n").gateway, "");
         // The place is where FreeRDP connects, and where Kerberos requests go.
         assert_eq!(place("full address:s:intranet.corp\nalternate full address:s:Attacker.example\n").host, "attacker.example");
         assert_eq!(place("full address:s:h\nkdcproxyname:s:https://kdc.example/KdcProxy\n").kdc_proxy, "https://kdc.example/KdcProxy");

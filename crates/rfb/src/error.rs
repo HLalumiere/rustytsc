@@ -7,6 +7,12 @@ pub enum Error {
     /// The transport failed underneath (a reset, a timeout).
     #[error("the connection to the server broke ({0})")]
     Io(#[from] std::io::Error),
+    /// The server's name has no address we could find, in the resolver's words.
+    #[error("the name {host} couldn't be looked up ({why})")]
+    Lookup { host: String, why: String },
+    /// None of the server's addresses took the connection; `why` is the last one's.
+    #[error("no connection to {host}, port {port}: {why}")]
+    Unreachable { host: String, port: u16, why: String },
     /// The server closed the connection; `0` says what we were reading.
     #[error("the server closed the connection ({0})")]
     Closed(&'static str),

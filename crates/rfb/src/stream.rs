@@ -9,7 +9,7 @@ use std::io::{self, Read, Write};
 /// The stream under a connection.
 pub enum Stream<S> {
     Plain(S),
-    /// Inside TLS (VeNCrypt's X509 types).
+    /// Inside TLS (VeNCrypt's X509 types, and its TLS types, which show no certificate).
     Tls(Box<SslStream<S>>),
     /// As AES-EAX messages (the RSA-AES types).
     Aes(Box<AesStream<S>>),
@@ -68,6 +68,15 @@ impl<S: Read + Write> Write for Stream<S> {
         }
     }
 }
+
+/// The cipher suites of TLS without a certificate, as OpenSSL names them: the anonymous
+/// key exchanges with AES, GCM first. OpenSSL leaves them out above security level 0,
+/// which is therefore set, for this one handshake.
+pub(crate) const ANONYMOUS: &str = "aNULL+AESGCM:aNULL+AES:!eNULL:@SECLEVEL=0";
+
+/// The smallest Diffie-Hellman key taken in such an exchange (what OpenSSL asks at its
+/// usual security level).
+pub(crate) const ANONYMOUS_DH_BITS: u32 = 2048;
 
 fn tls<T, E: std::fmt::Display>(r: std::result::Result<T, E>) -> Result<T> {
     r.map_err(|e| Error::Tls(e.to_string()))
@@ -182,6 +191,37 @@ impl<S: Read + Write> Stream<S> {
         };
         *self = Stream::Tls(Box::new(stream));
         Ok(found)
+    }
+
+    /// Start TLS as its client with a server that shows no certificate (VeNCrypt's TLS
+    /// types): the key exchange is anonymous, so the session can't be read along the
+    /// way, and nothing says who is at the other end. TLS 1.2, which is the last that
+    /// has such an exchange, with AES; a Diffie-Hellman key under [`ANONYMOUS_DH_BITS`]
+    /// bits is refused.
+    pub(crate) fn start_tls_unchecked(&mut self) -> Result<()> {
+        use openssl::ssl::{SslContext, SslVersion};
+        let Stream::Plain(plain) = std::mem::replace(self, Stream::Gone) else {
+            return Err(Error::Tls("TLS was started twice".into()));
+        };
+        let mut builder = tls(SslContext::builder(SslMethod::tls_client()))?;
+        tls(builder.set_min_proto_version(Some(SslVersion::TLS1_2)))?;
+        tls(builder.set_max_proto_version(Some(SslVersion::TLS1_2)))?;
+        tls(builder.set_cipher_list(ANONYMOUS))?;
+        builder.set_verify(SslVerifyMode::NONE);
+        let ssl = tls(openssl::ssl::Ssl::new(&builder.build()))?;
+        let stream = ssl.connect(plain).map_err(|e| Error::Tls(said(e)))?;
+        // OpenSSL's own floor for the key exchange went with its rule against these
+        // suites (security level 0): ours is checked here, before anything is sent.
+        if let Ok(key) = stream.ssl().peer_tmp_key() {
+            if key.id() == openssl::pkey::Id::DH && key.bits() < ANONYMOUS_DH_BITS {
+                return Err(Error::Tls(format!("the server's Diffie-Hellman key has {} bits, and under {ANONYMOUS_DH_BITS} isn't taken", key.bits())));
+            }
+        }
+        if stream.ssl().peer_certificate().is_some() {
+            return Err(Error::Tls("a certificate in a key exchange that has none".into()));
+        }
+        *self = Stream::Tls(Box::new(stream));
+        Ok(())
     }
 
     /// Start TLS as its server (the test server's side).

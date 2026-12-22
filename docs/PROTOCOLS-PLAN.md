@@ -520,10 +520,10 @@ same day as 1.0.8 (a patch: nothing changes for the user).
     of the session runs inside TLS (`stream.rs`). The certificate is checked against the
     system's authorities, `Options::roots` and the host's name; one that doesn't verify
     goes to `Ask::certificate`, with OpenSSL's reason, before any password is asked for.
-    **Not taken:** the TLS types without a certificate (TLSNone, TLSVnc, TLSPlain: nothing
-    says who the server is) and Plain without TLS (the password as it is); the error
-    names each. TigerVNC's default list has TLSVnc before VncAuth, so such a server gets
-    VNC authentication from us, within VeNCrypt.
+    **Not taken:** Plain without TLS (the password as it is) and the SASL types; the
+    error names each. (The TLS types without a certificate, TLSNone, TLSVnc and
+    TLSPlain, were left out here and taken at the end of V3, on the user's word: see
+    "TLS without a certificate" under V3's progress.)
   - **RSA-AES** (`security/ra2.rs`, types 5 and 6): the server's key (1024 to 8192 bits)
     goes to `Ask::server_key` with its SHA-1 and SHA-256 fingerprints before ours (2048
     bits, made per connection) is sent; remembering an accepted key is the caller's.
@@ -809,7 +809,8 @@ same day as 1.0.8 (a patch: nothing changes for the user).
     gets VNC authentication inside VeNCrypt from us, not encrypted, where its own
     viewer takes TLSVnc: TLS with no certificate. The plan has the X509 types only;
     whether to take the TLS types too (encrypted against listening, not against a
-    server in the middle, and to be shown so) is asked of the user. A server that
+    server in the middle, and to be shown so) is asked of the user (answered
+    2026-12-22: yes; built at the end of V3). A server that
     offers RA2_256 alone is refused with what it offers.
   - **Not checked there:** Diffie-Hellman authentication (type 30: macOS's server),
     Plain (it signs in to the machine's own accounts), TightPNG (QEMU, noVNC's
@@ -865,6 +866,396 @@ same day as 1.0.8 (a patch: nothing changes for the user).
 - Prompts: a new `AuthKind::Password` (no user name) for VNC authentication; the keyring's
   target becomes protocol, host and port.
 - View only, and shared or exclusive (the ClientInit flag), as settings.
+
+**Steps, each with every test passing** (commits on the branch v3-vnc-sessions; one merge
+into main when V3 is complete, on the user's go, as V1 and V2 were):
+1. The protocol's name: `Protocol::Vnc`, the `rustytsc protocol` key, `vnc://host:port`
+   (RFC 7869; port 5900 where none is given) in the file's address and `/v:`. The
+   session's start in two: what every protocol shares, and each module's own start (RDP's
+   is FreeRDP's settings, its check and the bridge). Nothing connects to a VNC server yet.
+2. The crate connects by itself: `rfb::Session::connect` resolves the name, tries each
+   address and signs in on the session's thread, so `disconnect` ends a connection that
+   is still being made.
+3. A VNC desktop in the session's window: the glue (`session/src/vnc.rs`) turns the
+   crate's calls into the session's events (the picture's steps for the GPU, pointer
+   shapes, the clipboard, the end), capabilities that change while the session runs, the
+   mouse, the statistics.
+4. Signing in: the prompt's kinds (a password alone, a name and a password), in the
+   app's dialog and on the terminal; the keyring's target with protocol and port; a
+   certificate that doesn't verify and an RSA key nothing vouches for, each asked once
+   and remembered where the user says so; the notice for a session that isn't encrypted;
+   a password the server turns down asked again, on a new connection.
+5. Keys: the layout's keysyms from our window and from the app's tab (`hostproto`'s key
+   message gains one), beside the scancode the QEMU extension takes; AltGr, dead keys
+   and the lock keys.
+6. The window's size and monitors, as the list above says: resizing follows the server's
+   answer (a capability that comes during the session), our layout where it is taken,
+   scaling where the desktop is fixed.
+7. Settings the session reads (`vnc view only`, `vnc shared`, `vnc allow none`, the
+   quality, the cursor: their catalog rows are V4's), `--check` and `--forget` for a VNC
+   connection, the consent question for a file from elsewhere, and the picture without a
+   GPU (the same steps run on the shared desktop's pixels).
+
+**How V3 is checked**, cheapest first:
+- **Unit tests** for what can be decided without a server: addresses and the protocol's
+  key, the glue's conversions, the keyring's names, the keysym chosen for a key. The
+  picture without a GPU is run over V2's nine recorded streams and must end on the same
+  hash as the crate's own canvas.
+- **The crate's tests** against the strict server for what step 2 adds (a name that
+  doesn't resolve, a port nobody listens on, a connection given up while it is made).
+- **A flagged trace:** `--debug=vnc` prints the sign-in's outcome, what the server
+  confirmed and each capability as it comes, so a live run's log says what happened.
+- **A smoke script,** `scripts/vnc-smoke.sh`, grown with each step from 3 on: the real
+  session on the headless desktop against TigerVNC's `Xvnc` on this machine, its window's
+  pixels compared to what the server shows and its input read back on the server. It runs
+  by hand until V5 puts Xvnc on CI's runner.
+- **Live cases** against servers that can't run here are V5's.
+
+**Progress** (2026-12-22, on the branch v3-vnc-sessions):
+
+- **Step 1 is built:** a connection names its protocol, and the session starts each
+  with its own module.
+  - **The name:** `rustytsc protocol:s:vnc` in the file, or an address that begins
+    with `vnc://` (in the file or after `/v:`). The key wins over the address; a file
+    with neither is RDP's, as every `.rdp` file is. A key that names a protocol this
+    rustytsc doesn't have is refused, so a file from a later rustytsc never connects
+    as RDP (`--check` says so too). The key has no catalog row yet: the dialog's
+    Protocol row is V4's.
+  - **The address** (`Protocol::target`): `host`, `host:port`, `[v6]:port`, port 5900
+    where none is given; `server port` replaces it, as for RDP. The number after the
+    colon is a port, as RFC 7869 says, not a display number as some viewers read it.
+    RFC 7869's user name, password and parameters aren't read: an address with them
+    is refused as unreadable, before any question (a password in a file's address
+    would be used without one). RDP's alternate address is RDP's alone.
+  - **The start, in two** (`session/src/module.rs`): `trait Module` is a connection
+    ready to start (its host and port, the layout it starts with, `start`). RDP's is
+    in `bridge.rs` with FreeRDP's settings, which moved there from `main.rs`; VNC's
+    is `vnc.rs`, which so far reads the address and says that VNC connections aren't
+    built yet. FreeRDP's library check, the drives of an untrusted file and RemoteApp
+    are asked of the module, so a VNC file with RDP's keys starts none of them.
+  - **Checked by:** 4 more tests, 787 in all: the key and the address in every
+    combination, each address that reads and each that doesn't, both written back as
+    read, what each module prepares from a file and `/v:`, and the interface test,
+    which now knows VNC's names too. By hand: `--check`, a foreign protocol, an
+    unreadable address, and a VNC start up to its refusal.
+- **Step 2 is built:** `rfb::Session::connect(host, port, timeout, options, handler)`
+  makes the connection on the session's own thread and returns at once, as `start`
+  does with a stream someone else made.
+  - **The way there** (`dial`): the name looked up, then each of its addresses tried
+    in turn, for up to the timeout each; the first that answers is the connection,
+    with Nagle's delay off (input is a few bytes at a time). `Handler::reached` says
+    which address it was.
+  - **Given up at any time:** neither a lookup nor a connect can be interrupted, so
+    they run on a thread of their own and the session's thread waits for its word or
+    for `disconnect`, whichever comes first; what a lookup brings after that is
+    dropped. Commands asked meanwhile are kept and done once the session runs.
+    `connect_by` takes the caller's own way to the server in place of `dial` (the
+    tests' today; V7's tunnel through SSH would be one).
+  - **In words:** "the name … couldn't be looked up (…)", and "no connection to …,
+    port …: nothing listens there", "no answer in 10 seconds" or "no route to it from
+    here", with how many addresses were tried when there were several. The name is
+    the file's: it is shown without its control characters.
+  - **Checked by:** 4 more tests in the crate (117; 791 in all): a session by the
+    name `localhost` against the strict server on a port of its own; a port nobody
+    listens on and a name that is none, each by its sentence; a connection that never
+    arrives given up, with the end told within two seconds; a pointer move asked while
+    connecting, read by the server afterwards. The `backend` example connects this
+    way now, so `scripts/rfb-servers.sh` runs it against both real servers.
+- **Step 3 is built:** a VNC desktop shows in the session's window, and its mouse and
+  clipboard work.
+  - **The glue** (`session/src/vnc.rs`) is the crate's handler, on the connection's
+    thread: the picture's steps go to the Wayland thread through the same bounded
+    queue as RDP's graphics pipeline, pointer shapes through the same cache, the
+    clipboard as the same events, the end as its reason. Those three were the bridge's
+    own code; they are shared now (`Shared::queue_frame`, `cursor::Shapes`,
+    `ClipEvent::of`), so RDP runs the same lines as before from one place.
+  - **Capabilities that come later:** a new `Event::Capabilities`. A VNC session
+    starts with the picture, the keyboard and the mouse, and learns the rest from the
+    server (TigerVNC: a new size and several monitors, a moment after the sign-in).
+  - **A desktop that isn't ours to size** is stretched to the window, as smart sizing
+    does: the window code did that already for a connection that can't resize.
+  - **Settings read so far:** `vnc shared` (on) and `vnc allow none` (off, and only
+    from a file of one's own or `--set`: a file from elsewhere doesn't get to say that
+    no sign-in will do). The connect timeout is 10 seconds an address.
+  - **`--debug=vnc`** traces the address reached, what the server asks for, the
+    desktop's size and name, each capability as it comes, the server's screens and the
+    clipboard's traffic.
+  - **Not yet:** the sign-in asks no one (the runner's password alone: step 4); keys
+    don't arrive at TigerVNC, which takes the QEMU key message but, unless started
+    with `RawKeyboard`, acts on its keysym alone, and the session sends none until
+    step 5 (found by the smoke script, from the server's log: "Key pressed: 0x0 /
+    0x1e"); a session without the GPU renderer is refused (step 7).
+  - **Checked by:** 3 more tests (794 in all): the shapes' cache, the file's VNC
+    settings, the trace's words. And `scripts/vnc-smoke.sh`, new: the real session on
+    the headless desktop against Xvnc with a password, 17 checks: the sign-in and the
+    trace; the desktop's colour over the window and a red rectangle where the server
+    has it (the 800×600 desktop stretched to the 1600×1000 window); a click read back
+    on the server at the place clicked, pressed and released; text copied on the
+    server pasted here, and text copied here pasted on the server (asked for when
+    pasted, not before); the window closed (exit 0); the server gone (the session
+    ends by itself); a port nobody listens on (exit 1, with its sentence). RDP's 18
+    smoke scripts pass on steps 1 to 3 (`scripts/smoke.sh --jobs 4`, 18 of 18).
+- **Step 4 is built:** signing in.
+  - **A password alone:** a new kind of question (`AuthKind::Password`): the app's
+    dialog ("Enter the password", one field) and the terminal ask for no user name.
+    Where a server wants a name too (VeNCrypt's Plain, RA2 with a name, macOS), the
+    usual question is asked, with `--user` or the file's `username` offered, and what
+    is typed goes whole: a VNC server has no domains.
+  - **A password the server turns down is asked for again**, up to three sign-ins in
+    all. RFB has no second try on a connection, so the crate makes a new one
+    (`Ask::again`, for a session that made its own connection), and every question
+    of the sign-in comes again on it; a certificate or key accepted on the first
+    isn't asked about twice. A password from the runner's pipe is the only one it
+    has: its refusal ends the session, with the server's words.
+  - **The keyring** keeps a VNC password per host and port (kind `vnc`, host
+    `name:5901`): each port of a machine is a desktop with a password of its own, and
+    none of them is RDP's entry for the host. Saved once the server took it, used
+    once, then asked for; `/prompt` asks anyway and `/public` keeps off it.
+  - **A certificate that doesn't verify, a key nothing vouches for:** shown and asked
+    about, as RDP's certificates are (the key in a dialog and a question of its own,
+    with its size and both fingerprints, to compare with what the server shows).
+    "Always" remembers it in `rustytsc/servers` in the settings folder (protocol,
+    host and port, certificate or key, SHA-256; mode 0600; not with `/public`): the
+    same one isn't asked about again, another one at that place is asked about with
+    a warning and the fingerprint that was remembered. `--cert-fingerprint` names the
+    only ones to take, certificates and keys alike, and then nobody is asked.
+  - **A session that isn't encrypted says so.** The crate tells its caller as soon as
+    the security type is settled, before any password is asked for
+    (`Ask::unencrypted`: None, VNC authentication, RA2ne, Diffie-Hellman
+    authentication, and VeNCrypt's types without TLS). The session says it in the
+    log, in the password's question (the dialog with the yellow sign) and in the
+    window: its title starts with "Not encrypted", and the bar adds it to the name.
+  - **The prompt protocol is version 2** (`promptproto`): the password kind, the
+    "not encrypted" flag on the credentials' question, and the key's question,
+    answered as a certificate's is. The app and the session are built together; one
+    of the old version is refused at its first line, as before.
+  - **Checked by:** 13 more tests (807 in all): the crate's two (what is said to
+    leave a session unencrypted, before any password, and a refusal of it; a sign-in
+    turned down tried again on new connections, not tried again where nobody says
+    so, and given up at the second question), the protocol's lines, the dialogs'
+    words, the keyring's names, the list of servers, and the sign-in's answers
+    through a stand-in for the app. `scripts/vnc-smoke.sh` has 58 checks now, all
+    against Xvnc: a wrong password from the pipe (exit 1, not tried again); on a
+    terminal, a wrong one and then the right one (two connections, the second
+    question saying why, no user name asked for, the password saved for
+    `127.0.0.1:5978` and no password in the log); the next session signed in from
+    the keyring with nobody to ask; `/public` keeping off it; a self-signed
+    certificate refused with nobody to ask, refused beside `--cert-fingerprint` of
+    another, taken with the right one and nothing kept, shown on a terminal and
+    remembered, not asked about after, asked about with the warning once the server
+    has another; an RA2 key refused, shown with both fingerprints, accepted once and
+    not remembered. Nothing says "not encrypted" inside TLS or RSA-AES.
+  - **Left for later steps:** the manager's own accounts given to a VNC connection
+    and the Protocol row are V4's; `--forget` and `--check` for VNC are step 7's.
+    VeNCrypt's TLS types without a certificate (TLSVnc and the like) stay out until
+    the user says whether to take them (taken at the end of V3, below).
+- **Step 5 is built:** keys.
+  - **Each key says what it types here.** A press carries the keysym the local layout
+    gives the key as it stands (its level and group: Shift, AltGr, another layout; a
+    dead key as the dead key it is, not composed), beside its scancode. From our
+    window that is the compositor's keymap; from the app's tab it is GDK's value,
+    in `hostproto`'s key message (version 9). RDP goes by the place and ignores it.
+    The crate sends the QEMU message (place and name) where the server takes it and
+    the name alone otherwise, so TigerVNC, which acts on names, types what the local
+    keyboard would. A dead key and its letter become the accented letter in the
+    remote program, as they would on its own keyboard.
+  - **A release, a repeat and a key pressed again are the key as it was pressed**,
+    whatever the layout says by then. A modifier held when the window got the
+    keyboard, which was never pressed here, is named by its place (not the right
+    Alt: only the layout knows whether that is AltGr). Ctrl+Alt+Del from the bar
+    names its three keys.
+  - **Lock keys:** RFB has no message that sets a lock, so the server's is turned
+    with its key. Pressing Caps Lock here sends the key, and then our new lock state;
+    the crate counts the key as the turn it is, so the state that follows presses
+    nothing more. Without that, the two cancelled out wherever the server reports
+    its lights. A lock that differs when the window gets the keyboard is still
+    pressed once.
+  - **Checked by:** 1 more test (808 in all), the lock keys (a press, a repeat, a
+    layout with another key at Caps Lock's place, a key pressed again without a
+    name, a modifier named by its place, a letter without a name dropped), and the
+    tab's message on the wire in the tests there were. `scripts/vnc-smoke.sh` has 68 checks: xev on the
+    remote desktop sees `a`, `B` with Shift, Ctrl and `c`; from a second keyboard
+    with the US international layout (`VK_SYMBOLS`, new in the test keyboard)
+    `dead_acute` then `e`, of which xev's input method makes `eacute`, and AltGr
+    with 5 as `EuroSign`; Caps Lock turns the server's lock on once and off once
+    (`xset q`), and the letter after each is `A`, then `a`.
+  - **Left for later:** the tab's keysyms reach a VNC session once the app starts
+    one (V4); until then they are checked on the wire and through RDP's smoke tests,
+    which pass with the wider message (18 of 18, `scripts/smoke.sh --jobs 4`).
+  - **What the run taught:** the first run of RDP's smoke tests failed in a script
+    that starts the app, which was an older build than the session: each refused the
+    other's protocol version, rightly. `scripts/smoke.sh` now builds the programs
+    before it runs anything (`--no-build`, and `--ci`, leave that out), and lists
+    `vnc-smoke.sh` among the scripts CI doesn't run yet, with the reason.
+- **Step 6, the window's size and monitors, is built:**
+  - **Resizing follows the server's answer.** A VNC server says whether its desktop
+    takes a size with its first picture, not before; it may also refuse the first
+    size asked for. The session keeps what the settings ask (dynamic resolution, no
+    smart sizing; in a tab, the scaling the app's menu chose) apart from what the
+    connection can do just now, and puts the two together each time the capability
+    changes: the desktop follows the window or the tab from the moment the server
+    says it can, and is scaled to its view before that and after a refusal. The app
+    is told both ways, so its menu offers "resize" only while it works.
+  - **The size at the start.** The window opens at the desktop's own size (within the
+    screen), and nothing is asked of the server: a desktop someone else may be
+    looking at isn't resized by connecting to it. A size asked for by name (`/w:` and
+    `/h:`, or the file's `desktopwidth` and `desktopheight`) is the window's first,
+    where its size is ours to choose, and is asked of the server once it takes one.
+    A window the compositor sizes (tiled, maximized, full screen) is the size to
+    follow, as with RDP.
+  - **A server that takes no size** (most do not; TigerVNC with
+    `AcceptSetDesktopSize=0`): asked once, it says no, the crate stops asking and the
+    desktop is scaled. The trace says each of these in words (`--debug=vnc`).
+  - **Checked by:** 2 more tests (810 in all): which window takes a start size, and
+    the server's word on its screens. `scripts/vnc-smoke.sh` has 91 checks: its first
+    server takes no size, so the picture, the pointer and the keys are checked
+    through the scaling, with the refusal said once and not asked again; a second
+    server takes them: the desktop becomes the tiled window's 1600x1000 and is shown
+    pixel for pixel; a floating window with no size asked for takes the desktop's
+    800x600 and asks nothing, then the desktop follows the window to 900x700, to the
+    output's size in full screen, and back; a file asking for 1024x640 gets that
+    window and that desktop; in a tab (`hostprobe`, the test host, which now sends
+    keys too) the desktop follows the tab's two sizes, the app is told "scaled" and
+    then "resizes", and the tab's keys arrive as what they type (the E key typed as
+    `eacute`): step 5's keysyms from the app's side, end to end. RDP's 18 smoke
+    scripts pass: the resize path is shared.
+  - **Several monitors, a server that takes a layout.** Like the size, the server
+    says so with its first picture. The layout made before connecting is no part of
+    a VNC connection's start, so it is set aside; once the server says it takes one,
+    our monitors' layout is asked of it (one screen for each monitor, where the
+    monitor lies), and it is in force, a full-screen window on each monitor, when
+    the server has said yes and the desktop has that size, in whichever order the
+    two arrive. Monitors added or removed are followed as with RDP.
+  - **A desktop that isn't ours to lay out** (the server says no, takes no layout
+    any more, or never says it takes one, a second after signing in): nothing is
+    asked of it again, and our monitors show it as it is. With "use multimon", each
+    of the screens the server tells of goes full screen on one of our monitors, in
+    reading order on the monitors chosen in their order, scaled where the sizes
+    differ; a screen more than there are monitors isn't shown. With "span
+    monitors", the whole picture is cut over the monitors as they lie beside each
+    other. Where there is nothing to spread (one screen, or none told of; one
+    monitor), one window shows the desktop and the log says why; a monitor coming
+    back is followed. The layout module's `Layout` describes both cases (which part
+    of the picture each output shows), so the windows, the pointer and the picture
+    go the way they do for RDP: `Plan.fixed` only says that nothing is sent.
+  - **Checked by:** 4 more tests (814 in all): a fixed desktop's screens one to a
+    monitor (order, the monitors picked, more screens than monitors), nothing to
+    spread, the picture spanned, and a frame that says it draws the whole desktop.
+    `scripts/vnc-smoke.sh` has 119 checks, the new ones on two outputs: Xvnc takes
+    our layout (its desktop becomes 2880x1000, `xrandr` on it shows our two
+    screens, each monitor shows its own, a click on the second arrives on the second
+    screen); `tests/smoke/rfb-fixed.py`, a small scripted server whose two screens
+    nobody may change, is asked once and says no, each of its screens shows on one
+    monitor at twice its size, a click arrives where its screen has it, the second
+    output unplugged leaves one window and plugged back two; spanning cuts its
+    picture in two halves. RDP's 18 smoke scripts pass again.
+  - **What the runs taught:**
+    - **A desktop of one colour was held for two seconds after every new size.**
+      The session keeps the old picture until about the whole desktop is drawn again,
+      and counts a large plain fill as a placeholder, which it is for RDP. A VNC
+      server answers a new size with the whole desktop, mostly its plain background
+      on a test server. A frame now says when it draws the whole desktop
+      (`GfxFrame.whole`, set by the RFB crate from the area its rectangles cover);
+      the smoke script checks the log line for it.
+    - **A window resized just after another window drew showed a corner of its
+      picture, stretched** (1 run in 8 with two monitors). Mesa, where it presents
+      through shared memory (software rendering, WSLg), takes a surface's next buffer
+      when a context switches to it, at the size it has then; our new size, given
+      after the switch, waited for the frame after, and a still desktop has none. The
+      size is now given before the switch (`Target::resize` in `render.rs`); 20 of
+      20 runs right. This was in every multi-window path, RemoteApp too, where the
+      next frame used to hide it.
+    - **TigerVNC can't be told to refuse a layout while it runs** (`vncconfig -set
+      AcceptSetDesktopSize=0` is refused), and started that way it has one screen
+      for good. Hence the small scripted server; a real desktop with two monitors
+      behind `x0vncserver` is a live case for V5.
+
+- **Step 7, the settings, is built** (V3's last step):
+  - **The file's keys the session reads** (no catalog rows yet: the dialog's are
+    V4's; until then they are typed into the file or given with `--set`):
+    - `vnc view only:i:1`: the session only looks. No key, pointer, size, layout or
+      clipboard of ours is sent (the crate drops them: `rfb::Options::view_only`),
+      while the server's picture and clipboard still come. The window's title begins
+      with "View only", and the bar says it: keys that do nothing would be a puzzle
+      otherwise. The desktop is scaled to the window, as one that takes no size is.
+    - `vnc shared:i:0`: the connection asks to be the only one (the ClientInit flag;
+      what the server does to its other viewers is its own setting). On by default.
+    - `vnc allow none:i:1`: a server that asks for no sign-in is connected to. Only a
+      file of one's own may say it (step 4).
+    - `vnc quality:i:0` to `9`: the picture as JPEG where the server chooses it, by
+      that quality. Without the key every picture is the server's to the bit.
+    - `vnc local cursor:i:0`: the server draws its pointer into the picture. By
+      default the pointer's shape comes to us and is drawn here; looking only, the
+      default is the other, since the pointer worth seeing is the remote one.
+    - `redirectclipboard:i:0`, RDP's key, keeps the clipboards apart for VNC too
+      (`rfb::Options::clipboard`): nothing is offered either way, and the server's
+      text is dropped as it comes.
+  - **`--check`** names a VNC connection as "host:port (VNC)" and lists, of what a
+    file asks for, only what VNC has: the clipboard. RDP's keys in a VNC file (drives,
+    a gateway, a RemoteApp, "no certificate check") are nothing it asks for
+    (`trust::assess` goes by the file's protocol). The file's own settings get a line
+    each: view only, not shared, and `vnc allow none`, a warning in a trusted file and
+    "Ignored" in one from elsewhere.
+  - **The question for a file from elsewhere** is the one every protocol has, with
+    the clipboard its only choice. An answer kept ("don't ask again") is kept for
+    `vnc://host:port`, a place of its own: an RDP file for the same computer and port
+    still asks.
+  - **`--forget`** removes the password kept for the VNC server and its port.
+    Remembered certificates and keys (`rustytsc/servers`) stay.
+  - **The picture without a GPU** (`--renderer=shm`, or no usable GPU): the crate's
+    steps are run on the session's own copy of the desktop (`Desktop::draw`: one
+    opaque surface as large as the desktop, pixels, fills and copies inside it) and
+    shown as RDP's CPU-drawn picture is. Any other step is an error and the session
+    ends as an RDP one does when its GPU is lost under the graphics pipeline.
+  - **Checked by:** 7 more tests (821 in all): looking only and a clipboard kept
+    apart against the crate's test server (what the server received is compared);
+    the nine recorded streams drawn by `Desktop::draw` end on the same pixels as the
+    crate's canvas; the steps one by one, and those only the GPU draws; the file's
+    keys; `--check`'s lines; a VNC file's place. And 32 more smoke checks (151): a
+    click and a key in a view-only window reach nothing on the server, a resized
+    window asks no size, the server's copy pastes here and ours stays here; a
+    quality, the server's pointer in the picture; without the GPU the picture, a
+    click and a new size; `--check`, the question on a terminal, `--forget` and the
+    session after it with no password. RDP's 18 smoke scripts pass again.
+  - **Not checked:** JPEG rectangles in a session's picture (the test desktop is
+    plain colours, which TigerVNC sends as solid fills at any quality; the crate's
+    recorded streams and `scripts/rfb-servers.sh` hold the decoder); a tab of the
+    app without the GPU.
+- **TLS without a certificate is taken** (the user's decision, 2026-12-22; after
+  step 7, before the merge):
+  - **What:** VeNCrypt's TLSVnc, TLSPlain and TLSNone run the session inside TLS with
+    an anonymous key exchange. Nobody who only listens can read it; nothing says who
+    the server is, so whoever takes its place can read and change everything.
+    TigerVNC offers TLSVnc by itself where it has no certificate, and QEMU does
+    without one configured: such servers got VNC authentication with nothing
+    encrypted from us before.
+  - **Order** within VeNCrypt: the X509 types, then TLSVnc (the password is proved,
+    not sent), TLSPlain (the name and the password are sent, and whoever stands in
+    for the server has them), TLSNone only where `vnc allow none` allows a
+    connection without a sign-in, then VNC authentication and None as they are.
+  - **How** (`Stream::start_tls_unchecked`): TLS 1.2 only, the last version with
+    such an exchange; the anonymous suites with AES alone. OpenSSL leaves these out
+    above its security level 0, which is set for this one handshake, and with it
+    goes OpenSSL's own floor for the key exchange: a Diffie-Hellman key under 2048
+    bits is refused by us, before anything is sent. This needs OpenSSL 3
+    (`SSL_get_peer_tmp_key`), which every package we build has.
+  - **What the user is told** (`Ask::unchecked`, before any password is asked for):
+    a line in the log, and above the password's fields in the app's dialog (with
+    the warning sign) and on the terminal: "This connection is encrypted, but the
+    server doesn't show who it is. Someone on the network who takes its place can
+    read, and change, what you see and type." The prompt's message carries one of
+    three words for it (`promptproto::Privacy`: private, unchecked, plain) where it
+    had a flag. The window's title isn't marked: "Not encrypted" would be wrong.
+  - **Checked by:** 2 more tests (823): each of the three types signs in against
+    the test server and is said once, a user who doesn't want it ends before the
+    type is taken, TLSNone needs the setting; a 1024-bit key, a server that can't
+    start TLS, one that sends something else and one that has a certificate after
+    all end before any password. 8 more smoke checks (159): Xvnc with TLSVnc beside
+    VNC authentication, the picture and a click inside TLS, the log's line and the
+    question on a terminal. `scripts/rfb-servers.sh` (121): TigerVNC's own list now
+    signs in as "TLSVnc (258), encrypted".
+  - **Not checked:** QEMU's server (not installed); the dialog's line in a real GTK
+    run.
 
 ### V4. Connections: catalog, directory, app (weight 3)
 
