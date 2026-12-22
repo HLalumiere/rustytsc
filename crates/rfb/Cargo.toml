@@ -17,3 +17,6 @@ testserver = []
 # The session's own types: the picture goes out as `remote::GfxOp`s.
 remote = { path = "../remote" }
 thiserror.workspace = true
+zeroize.workspace = true
+# DES for VNC authentication (as triple DES with one key), and later TLS, RSA and AES.
+openssl = "0.10"

@@ -15,6 +15,13 @@ impl<S> Wire<S> {
     }
 }
 
+impl<S> Wire<S> {
+    /// The stream itself: a security type wraps it.
+    pub(crate) fn stream_mut(&mut self) -> &mut S {
+        &mut self.stream
+    }
+}
+
 impl<S: Read> Wire<S> {
     /// Exactly `buf.len()` bytes. The stream's end is [`Error::Closed`] with `what`.
     pub fn fill(&mut self, buf: &mut [u8], what: &'static str) -> Result<()> {

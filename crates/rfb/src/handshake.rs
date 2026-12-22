@@ -2,6 +2,8 @@
 //! 7.3).
 use crate::error::{protocol, Error, Result};
 use crate::pixel::PixelFormat;
+use crate::security::{self, Ask};
+use crate::stream::Stream;
 use crate::wire::{shown, Wire};
 use std::io::{Read, Write};
 
@@ -45,35 +47,8 @@ impl Version {
     }
 }
 
-/// Security types (RFC 6143, 7.2 and 8.1.2; the community specification for the rest).
-pub mod security {
-    pub const NONE: u8 = 1;
-    pub const VNC_AUTHENTICATION: u8 = 2;
-    pub const RA2: u8 = 5;
-    pub const RA2NE: u8 = 6;
-    pub const VENCRYPT: u8 = 19;
-    pub const APPLE_REMOTE_DESKTOP: u8 = 30;
-
-    /// A type's name, for messages.
-    pub fn name(t: u8) -> String {
-        match t {
-            NONE => "None (1)".into(),
-            VNC_AUTHENTICATION => "VNC authentication (2)".into(),
-            RA2 => "RA2 (5)".into(),
-            RA2NE => "RA2ne (6)".into(),
-            16 => "Tight (16)".into(),
-            17 => "Ultra (17)".into(),
-            18 => "TLS (18)".into(),
-            VENCRYPT => "VeNCrypt (19)".into(),
-            20 => "SASL (20)".into(),
-            APPLE_REMOTE_DESKTOP => "Apple Remote Desktop (30)".into(),
-            n => format!("type {n}"),
-        }
-    }
-}
-
 /// What the connection's settings say about the handshake.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
     /// ClientInit's shared flag (RFC 6143, 7.3.1): leave the server's other clients
     /// connected (true), or ask to be the only one.
@@ -81,6 +56,18 @@ pub struct Options {
     /// Security type None may be used: no sign-in and no encryption. Off unless the
     /// connection's file says so.
     pub allow_none: bool,
+    /// The server's name or address, as the user gave it: what its certificate must be
+    /// for.
+    pub host: String,
+    /// Certificate authorities trusted beside the system's, DER.
+    pub roots: Vec<Vec<u8>>,
+}
+
+impl Default for Options {
+    /// Shared, and no connection without a sign-in.
+    fn default() -> Self {
+        Self { shared: true, allow_none: false, host: String::new(), roots: Vec::new() }
+    }
 }
 
 /// What ServerInit says (RFC 6143, 7.3.2).
@@ -100,6 +87,8 @@ pub struct Handshake {
     pub version: Version,
     /// The security type used ([`security`]).
     pub security: u8,
+    /// VeNCrypt's type within, when that was the type.
+    pub subtype: Option<u32>,
     pub init: ServerInit,
 }
 
@@ -123,29 +112,8 @@ fn refused<S: Read, T>(wire: &mut Wire<S>) -> Result<T> {
     Err(Error::Refused(if reason.is_empty() { "it gave no reason".into() } else { reason }))
 }
 
-/// Why none of `offered` can be used: each type with what stands in its way.
-fn no_security<T>(offered: &[u8], opts: &Options) -> Result<T> {
-    let why = offered
-        .iter()
-        .map(|&t| match t {
-            security::NONE if !opts.allow_none => format!("{}, which this connection's settings don't allow", security::name(t)),
-            security::VNC_AUTHENTICATION | security::RA2 | security::RA2NE | security::VENCRYPT | security::APPLE_REMOTE_DESKTOP => {
-                format!("{}, which this version of rustytsc can't do yet", security::name(t))
-            }
-            _ => format!("{}, which rustytsc doesn't do", security::name(t)),
-        })
-        .collect::<Vec<_>>()
-        .join("; ");
-    Err(Error::NoSecurity { offered: offered.to_vec(), why: format!("the server offers {why}") })
-}
-
-/// The strongest of `offered` that we do and may use.
-fn choose(offered: &[u8], opts: &Options) -> Option<u8> {
-    (opts.allow_none && offered.contains(&security::NONE)).then_some(security::NONE)
-}
-
 /// The whole handshake on a fresh stream, to ServerInit.
-pub fn handshake<S: Read + Write>(wire: &mut Wire<S>, opts: &Options) -> Result<Handshake> {
+pub fn handshake<S: Read + Write>(wire: &mut Wire<Stream<S>>, opts: &Options, ask: &mut dyn Ask) -> Result<Handshake> {
     // 7.1.1: the server's version, ours back.
     let version = Version::answer(&wire.array("its protocol version")?)?;
     wire.send(version.bytes())?;
@@ -156,8 +124,8 @@ pub fn handshake<S: Read + Write>(wire: &mut Wire<S>, opts: &Options) -> Result<
             0 => return refused(wire),
             t => {
                 let Ok(t) = u8::try_from(t) else { return protocol(format!("a security type of {t}")) };
-                if choose(&[t], opts).is_none() {
-                    return no_security(&[t], opts);
+                if security::choose(&[t], opts.allow_none).is_none() {
+                    return security::none_usable(&[t], opts.allow_none);
                 }
                 t
             }
@@ -169,25 +137,29 @@ pub fn handshake<S: Read + Write>(wire: &mut Wire<S>, opts: &Options) -> Result<
         }
         let mut offered = vec![0; usize::from(count)];
         wire.fill(&mut offered, "its security types")?;
-        match choose(&offered, opts) {
+        match security::choose(&offered, opts.allow_none) {
             Some(t) => {
                 wire.send(&[t])?;
                 t
             }
-            None => return no_security(&offered, opts),
+            None => return security::none_usable(&offered, opts.allow_none),
         }
     };
+    let signed = security::run(wire, chosen, opts, ask)?;
 
     // 7.1.3: SecurityResult. After None it comes in 3.8 only.
     if chosen != security::NONE || version == Version::V3_8 {
+        let failed = |reason: String| if chosen == security::NONE { Error::Refused(reason) } else { Error::SignIn(reason) };
         match wire.u32("whether the sign-in passed")? {
             0 => {}
             // 2: "too many attempts", the community specification's.
             r @ (1 | 2) => {
-                if version == Version::V3_8 {
-                    return refused(wire);
-                }
-                return Err(Error::Refused(if r == 2 { "too many attempts".into() } else { "it gave no reason".into() }));
+                let reason = match (version, r) {
+                    (Version::V3_8, _) => text(wire, "the reason it refused")?,
+                    (_, 2) => "too many attempts".into(),
+                    _ => String::new(),
+                };
+                return Err(failed(if reason.is_empty() { "it gave no reason".into() } else { reason }));
             }
             r => return protocol(format!("a SecurityResult of {r}")),
         }
@@ -199,7 +171,7 @@ pub fn handshake<S: Read + Write>(wire: &mut Wire<S>, opts: &Options) -> Result<
     let height = wire.u16("the desktop's size")?;
     let format = PixelFormat::parse(&wire.array("its pixel format")?)?;
     let name = text(wire, "the desktop's name")?;
-    Ok(Handshake { version, security: chosen, init: ServerInit { width, height, format, name } })
+    Ok(Handshake { version, security: chosen, subtype: signed.subtype, init: ServerInit { width, height, format, name } })
 }
 
 #[cfg(test)]
@@ -234,25 +206,5 @@ mod tests {
         assert_eq!(Version::V3_3.bytes(), b"RFB 003.003\n");
         assert_eq!(Version::V3_7.bytes(), b"RFB 003.007\n");
         assert_eq!(Version::V3_8.bytes(), b"RFB 003.008\n");
-    }
-
-    #[test]
-    fn none_is_chosen_only_when_the_settings_allow_it() {
-        let allow = Options { shared: true, allow_none: true };
-        let refuse = Options { shared: true, allow_none: false };
-        assert_eq!(choose(&[2, 1], &allow), Some(1));
-        assert_eq!(choose(&[2, 1], &refuse), None);
-        assert_eq!(choose(&[2, 19], &allow), None);
-        match no_security::<()>(&[1, 2, 77], &refuse) {
-            Err(Error::NoSecurity { offered, why }) => {
-                assert_eq!(offered, [1, 2, 77]);
-                assert_eq!(
-                    why,
-                    "the server offers None (1), which this connection's settings don't allow; VNC authentication (2), \
-                     which this version of rustytsc can't do yet; type 77, which rustytsc doesn't do"
-                );
-            }
-            other => panic!("{other:?}"),
-        }
     }
 }

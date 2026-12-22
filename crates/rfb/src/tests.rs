@@ -1,11 +1,47 @@
 //! The client against the strict server ([`crate::testserver`]): whole sessions, every
 //! version's handshake, the refusals, and each fault of the misbehaving mode.
-use crate::testserver::{Canvas, Draw, Fault, Message, Refuse, Report, Server, Step};
-use crate::{Connection, Error, Event, Options, PixelFormat, Version, ENCODINGS};
+use crate::security::vencrypt::{X509_NONE, X509_PLAIN, X509_VNC};
+use crate::testserver::{Canvas, Draw, Fault, Identity, Message, Refuse, Report, Server, Step};
+use crate::{Ask, Certificate, Connection, Error, Event, Options, PixelFormat, Version, ENCODINGS};
+use remote::Credentials;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 
-const OPEN: Options = Options { shared: true, allow_none: true };
+const OPEN: Options = Options { shared: true, allow_none: true, host: String::new(), roots: Vec::new() };
+
+/// A sign-in nobody should be asked about.
+struct Nobody;
+
+impl Ask for Nobody {
+    fn credentials(&mut self, security: u8, _name: bool) -> Option<Credentials> {
+        panic!("asked for a password for security type {security}")
+    }
+    fn certificate(&mut self, certificate: &Certificate) -> bool {
+        panic!("asked about {certificate:?}")
+    }
+}
+
+/// The user's answers, and what was asked.
+#[derive(Default)]
+struct User {
+    name: Option<&'static str>,
+    password: Option<&'static str>,
+    /// Certificates that don't verify are accepted.
+    trusting: bool,
+    asked: Vec<(u8, bool)>,
+    shown: Vec<Certificate>,
+}
+
+impl Ask for User {
+    fn credentials(&mut self, security: u8, name: bool) -> Option<Credentials> {
+        self.asked.push((security, name));
+        self.password.map(|p| Credentials { username: self.name.map(Into::into), domain: None, password: Some(p.into()) })
+    }
+    fn certificate(&mut self, certificate: &Certificate) -> bool {
+        self.shown.push(certificate.clone());
+        self.trusting
+    }
+}
 
 /// Run `client` against `server`; the client's end is closed when it returns.
 fn against<T>(server: Server, client: impl FnOnce(UnixStream) -> T) -> (T, Report) {
@@ -45,7 +81,7 @@ fn a_whole_session() {
         ..Server::default()
     };
     let (canvas, report) = against(server, |stream| {
-        let mut c = Connection::open(stream, &OPEN).unwrap();
+        let mut c = Connection::open(stream, &OPEN, &mut Nobody).unwrap();
         assert_eq!((c.version(), c.security(), c.name(), c.size()), (Version::V3_8, 1, "test desktop", (64, 48)));
         assert_eq!(c.server_format().bits_per_pixel, 16);
         let mut canvas = Canvas::default();
@@ -117,7 +153,7 @@ fn every_version_shakes_hands() {
     ] {
         for shared in [true, false] {
             let (canvas, report) = against(Server { version: *theirs, ..Server::default() }, |stream| {
-                let mut c = Connection::open(stream, &Options { shared, allow_none: true }).unwrap();
+                let mut c = Connection::open(stream, &Options { shared, ..OPEN }, &mut Nobody).unwrap();
                 assert_eq!(c.version(), version);
                 let mut canvas = Canvas::default();
                 canvas.apply(&c.desktop()).unwrap();
@@ -142,7 +178,7 @@ fn a_refusal_comes_with_the_servers_reason() {
         (b"RFB 003.008\n", Refuse::AtResult("Too many connections".into())),
     ] {
         let server = Server { version: *version, refuse: Some(refuse.clone()), ..Server::default() };
-        let (result, report) = against(server, |stream| Connection::open(stream, &OPEN).map(|_| ()));
+        let (result, report) = against(server, |stream| Connection::open(stream, &OPEN, &mut Nobody).map(|_| ()));
         report.strict();
         match result {
             Err(Error::Refused(reason)) => assert_eq!(reason, "Too many connections", "{refuse:?}"),
@@ -151,39 +187,221 @@ fn a_refusal_comes_with_the_servers_reason() {
     }
     // No reason at all is said as that.
     let server = Server { refuse: Some(Refuse::AtTypes(String::new())), ..Server::default() };
-    let (result, _) = against(server, |stream| Connection::open(stream, &OPEN).map(|_| ()));
+    let (result, _) = against(server, |stream| Connection::open(stream, &OPEN, &mut Nobody).map(|_| ()));
     assert_eq!(result.unwrap_err().to_string(), "the server refused the connection: it gave no reason");
 }
 
 #[test]
 fn no_sign_in_is_used_only_when_the_settings_allow_it() {
-    let closed = Options { shared: true, allow_none: false };
+    let closed = Options::default();
     for (version, security, opts) in [
-        (b"RFB 003.008\n", vec![1], closed),
-        (b"RFB 003.007\n", vec![1], closed),
+        (b"RFB 003.008\n", vec![1], closed.clone()),
+        (b"RFB 003.007\n", vec![1], closed.clone()),
         (b"RFB 003.003\n", vec![1], closed),
-        // Types this step doesn't do yet, and one nobody documents.
-        (b"RFB 003.008\n", vec![2, 19, 30, 5, 6], OPEN),
-        (b"RFB 003.003\n", vec![2], OPEN),
+        // Types we don't do yet, and one nobody documents.
+        (b"RFB 003.008\n", vec![30, 5, 6], OPEN),
+        (b"RFB 003.003\n", vec![30], OPEN),
         (b"RFB 003.008\n", vec![129], OPEN),
     ] {
         let server = Server { version: *version, security: security.clone(), ..Server::default() };
-        let (result, report) = against(server, |stream| Connection::open(stream, &opts).map(|_| ()));
+        let (result, report) = against(server, |stream| Connection::open(stream, &opts, &mut Nobody).map(|_| ()));
         // The client chose nothing and sent nothing more: it hung up.
         let report = report.strict();
         assert_eq!(report.shared, None, "{security:?}");
         match result {
-            Err(Error::NoSecurity { offered, .. }) if *version == *b"RFB 003.003\n" => assert_eq!(offered, security[..1]),
-            Err(Error::NoSecurity { offered, .. }) => assert_eq!(offered, security),
+            Err(Error::NoSecurity { offered, .. }) => {
+                let listed = if version == b"RFB 003.003\n" { &security[..1] } else { &security[..] };
+                assert_eq!(offered, listed.iter().map(|&t| u32::from(t)).collect::<Vec<_>>());
+            }
             other => panic!("{security:?}: {other:?}"),
         }
     }
 }
 
+#[test]
+fn vnc_authentication_signs_in_with_the_right_password() {
+    for version in [b"RFB 003.003\n", b"RFB 003.007\n", b"RFB 003.008\n"] {
+        // Offered beside None, it is the one taken: the stronger of the two.
+        let server = || Server { version: *version, security: vec![2, 1], password: Some(b"sesame12".to_vec()), ..Server::default() };
+
+        // The right password; one longer than DES's eight bytes counts to the eighth.
+        for typed in ["sesame12", "sesame12345"] {
+            let mut user = User { password: Some(typed), ..User::default() };
+            let (canvas, report) = against(server(), |stream| {
+                let mut c = Connection::open(stream, &OPEN, &mut user).unwrap();
+                assert_eq!(c.security(), 2);
+                let mut canvas = Canvas::default();
+                canvas.apply(&c.desktop()).unwrap();
+                c.request_update(false).unwrap();
+                frame(&mut c, &mut canvas);
+                canvas
+            });
+            let report = report.strict();
+            assert_eq!((report.chosen, report.signed_in), (Some(2), Some(true)));
+            assert_eq!(user.asked, [(2, false)]);
+            assert!(canvas.bgra == report.framebuffer);
+        }
+
+        // A wrong one: the server's reason, which 3.8 alone carries.
+        let mut user = User { password: Some("sesame13"), ..User::default() };
+        let (result, report) = against(server(), |stream| Connection::open(stream, &OPEN, &mut user).map(|_| ()));
+        assert_eq!(report.strict().signed_in, Some(false));
+        let said = if version == b"RFB 003.008\n" { "Authentication failed" } else { "it gave no reason" };
+        match result {
+            Err(Error::SignIn(reason)) => assert_eq!(reason, said),
+            other => panic!("{other:?}"),
+        }
+
+        // No password given: nothing is sent, and the connection is ours to end.
+        let mut user = User::default();
+        let (result, report) = against(server(), |stream| Connection::open(stream, &OPEN, &mut user).map(|_| ()));
+        assert_eq!(report.strict().signed_in, None);
+        assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+    }
+}
+
+/// A server with VeNCrypt's three X509 types, a certificate for "rfb.test" and the
+/// authority that signed it.
+fn with_tls(types: &[u32]) -> (Server, Identity) {
+    let (identity, authority) = Identity::with_authority("rfb.test");
+    let server = Server {
+        security: vec![19, 2, 1],
+        vencrypt: types.to_vec(),
+        identity: Some(identity),
+        password: Some(b"sesame12".to_vec()),
+        user: Some((b"ada".to_vec(), b"a longer password".to_vec())),
+        ..Server::default()
+    };
+    (server, authority)
+}
+
+/// A frame through the connection, compared with the server's picture.
+fn one_frame(server: Server, opts: &Options, user: &mut User) -> (crate::Result<(u8, Option<u32>, bool)>, Report) {
+    let (result, report) = against(server, |stream| {
+        let mut c = Connection::open(stream, opts, user)?;
+        let mut canvas = Canvas::default();
+        canvas.apply(&c.desktop()).unwrap();
+        c.request_update(false)?;
+        frame(&mut c, &mut canvas);
+        Ok((c.security(), c.security_subtype(), c.encrypted(), canvas))
+    });
+    let result = result.map(|(security, subtype, encrypted, canvas): (_, _, _, Canvas)| {
+        assert!(canvas.bgra == report.framebuffer, "the picture differs from the server's");
+        (security, subtype, encrypted)
+    });
+    (result, report)
+}
+
+#[test]
+fn vencrypt_runs_the_session_inside_tls() {
+    let user = || User { name: Some("ada"), password: Some("a longer password"), ..User::default() };
+    // Each X509 type, with a certificate our roots vouch for: nobody is asked about it.
+    for (types, chosen, asked) in [
+        (&[2, X509_NONE, X509_VNC, X509_PLAIN][..], X509_PLAIN, vec![(19, true)]),
+        (&[X509_NONE, 258, X509_VNC], X509_VNC, vec![(19, false)]),
+        (&[1, 257, X509_NONE], X509_NONE, vec![]),
+    ] {
+        let (server, authority) = with_tls(types);
+        let opts = Options { host: "rfb.test".into(), roots: vec![authority.certificate], ..Options::default() };
+        let mut user = if chosen == X509_VNC { User { password: Some("sesame12"), ..User::default() } } else { user() };
+        let (result, report) = one_frame(server, &opts, &mut user);
+        assert_eq!(result.unwrap(), (19, Some(chosen), true));
+        let report = report.strict();
+        assert_eq!((report.chosen, report.subtype, report.signed_in), (Some(19), Some(chosen), Some(true)));
+        assert_eq!(user.asked, asked);
+        assert!(user.shown.is_empty(), "{:?}", user.shown);
+    }
+
+    // A wrong password inside TLS is the server's "no", like outside.
+    let (server, authority) = with_tls(&[X509_PLAIN]);
+    let opts = Options { host: "rfb.test".into(), roots: vec![authority.certificate], ..Options::default() };
+    let mut wrong = User { name: Some("ada"), password: Some("not it"), ..User::default() };
+    let (result, report) = one_frame(server, &opts, &mut wrong);
+    assert_eq!(report.strict().signed_in, Some(false));
+    assert_eq!(result.unwrap_err().to_string(), "the server didn't accept the sign-in: Authentication failed");
+}
+
+#[test]
+fn a_certificate_that_doesnt_verify_is_the_users_to_judge() {
+    // Self-signed; signed by an authority we don't know; and good, but for another name.
+    let (signed, authority) = Identity::with_authority("rfb.test");
+    let lone = Identity::self_signed("rfb.test");
+    for (identity, host, roots, problem, mismatch) in [
+        // The problem is in OpenSSL's words ("self-signed certificate", "unable to get
+        // local issuer certificate", "hostname mismatch"), which differ a little from one
+        // version of it to the next: a word of each.
+        (lone, "rfb.test", vec![], "self", false),
+        (signed.clone(), "rfb.test", vec![], "issuer", false),
+        (signed.clone(), "other.test", vec![authority.certificate.clone()], "mismatch", true),
+    ] {
+        let server = || Server {
+            security: vec![19],
+            vencrypt: vec![X509_PLAIN],
+            identity: Some(identity.clone()),
+            user: Some((b"ada".to_vec(), b"a longer password".to_vec())),
+            ..Server::default()
+        };
+        let opts = Options { host: host.into(), roots, ..Options::default() };
+
+        // Accepted: the session goes on, encrypted.
+        let mut user = User { name: Some("ada"), password: Some("a longer password"), trusting: true, ..User::default() };
+        let (result, report) = one_frame(server(), &opts, &mut user);
+        assert_eq!(result.unwrap(), (19, Some(X509_PLAIN), true), "{problem}");
+        report.strict();
+        let [shown] = &user.shown[..] else { panic!("{problem}: asked {} times", user.shown.len()) };
+        assert_eq!((shown.host.as_str(), shown.common_name.as_str(), shown.subject.as_str()), (host, "rfb.test", "CN=rfb.test"));
+        assert!(shown.problem.to_lowercase().contains(problem), "{}", shown.problem);
+        assert_eq!(shown.mismatch, mismatch, "{problem}");
+        assert_eq!(shown.der, identity.certificate);
+        let digest = openssl::sha::sha256(&identity.certificate).iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":");
+        assert_eq!(shown.fingerprint, digest);
+
+        // Refused: no name and no password were asked for, let alone sent.
+        let mut user = User { name: Some("ada"), password: Some("a longer password"), ..User::default() };
+        let (result, report) = one_frame(server(), &opts, &mut user);
+        assert!(matches!(result, Err(Error::Untrusted)), "{problem}: {result:?}");
+        assert_eq!((user.shown.len(), user.asked.len()), (1, 0));
+        assert_eq!(report.strict().signed_in, None);
+    }
+}
+
+#[test]
+fn vencrypt_without_a_certificate_falls_back_to_the_plain_types_or_says_why_not() {
+    // TLSVnc has no certificate; VNC authentication is offered within too, and is taken.
+    let server = Server { security: vec![19], vencrypt: vec![258, 2], password: Some(b"sesame12".to_vec()), ..Server::default() };
+    let mut user = User { password: Some("sesame12"), ..User::default() };
+    let (result, report) = one_frame(server, &OPEN, &mut user);
+    assert_eq!(result.unwrap(), (19, Some(2), false));
+    assert_eq!(report.strict().signed_in, Some(true));
+
+    // Nothing we take: nothing is chosen, and the reason names each type.
+    let server = Server { security: vec![19], vencrypt: vec![259, 256], ..Server::default() };
+    let (result, report) = one_frame(server, &OPEN, &mut User::default());
+    assert_eq!(report.strict().subtype, None);
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "no way to sign in that both sides accept: the server offers, in VeNCrypt, TLSPlain (259), whose TLS shows no \
+         certificate; Plain (256), which would send the password as it is"
+    );
+}
+
+#[test]
+fn what_isnt_tls_where_tls_starts_is_refused() {
+    let server = Server {
+        security: vec![19],
+        vencrypt: vec![X509_NONE],
+        identity: Some(Identity::self_signed("rfb.test")),
+        fault: Some(Fault::TlsGarbage),
+        ..Server::default()
+    };
+    let (result, _) = one_frame(server, &OPEN, &mut User::default());
+    assert!(matches!(result, Err(Error::Tls(_))), "{result:?}");
+}
+
 /// What the client makes of a misbehaving server: the error of a whole session.
 fn session(server: Server) -> Error {
     let (result, _) = against(server, |stream| {
-        let mut c = Connection::open(stream, &OPEN)?;
+        let mut c = Connection::open(stream, &OPEN, &mut User { password: Some("secret"), ..User::default() })?;
         c.request_update(false)?;
         loop {
             if let Event::Closed = c.read()? {
@@ -199,13 +417,18 @@ fn session(server: Server) -> Error {
 fn a_misbehaving_server_is_refused_cleanly() {
     use Fault::*;
     // Each fault, and the words the user gets for it.
-    for (fault, said) in [
+    let faults = [
         (NotRfb, "the server didn't follow the RFB protocol: it isn't an RFB server (it began with \"SSH-2.0-Open\")"),
         (OldVersion, "the server didn't follow the RFB protocol: its RFB version, 3.2, is older than 3.3"),
         (TruncatedVersion, "the server closed the connection (its protocol version)"),
         (TruncatedReason, "the server closed the connection (the reason it refused)"),
         (HugeReason, "the server didn't follow the RFB protocol: 4294967295 bytes for the reason it refused"),
         (BadResult, "the server didn't follow the RFB protocol: a SecurityResult of 7"),
+        (TruncatedChallenge, "the server closed the connection (its challenge)"),
+        (VeNCryptOld, "the server didn't follow the RFB protocol: VeNCrypt 0.1, older than the 0.2 we do"),
+        (VeNCryptRefused, "the server didn't follow the RFB protocol: it offered VeNCrypt 0.2 or later and then refused 0.2"),
+        (VeNCryptNoTypes, "the server didn't follow the RFB protocol: a VeNCrypt list with no types in it"),
+        (TlsRefused, "the encrypted connection couldn't be set up (the server couldn't start it)"),
         (HugeName, "the server didn't follow the RFB protocol: 2147483647 bytes for the desktop's name"),
         (BadPixelFormat, "the server didn't follow the RFB protocol: its pixel format has 24 bits per pixel (8, 16 or 32 are allowed)"),
         (HugeDesktop, "the server's desktop is 65535×65535 pixels, more than rustytsc draws (16384 a side, 67108864 in all)"),
@@ -221,9 +444,17 @@ fn a_misbehaving_server_is_refused_cleanly() {
         (TruncatedUpdate, "the server closed the connection (a rectangle)"),
         (HugeCutText, "the server closed the connection (the clipboard's text)"),
         (TruncatedColourMap, "the server closed the connection (a colour map)"),
-    ] {
+    ];
+    for (fault, said) in faults {
         let began = std::time::Instant::now();
-        let error = session(Server { fault: Some(fault), ..Server::default() });
+        let mut server = Server { fault: Some(fault), ..Server::default() };
+        if fault == TruncatedChallenge {
+            (server.security, server.password) = (vec![2], Some(b"secret".to_vec()));
+        }
+        if matches!(fault, VeNCryptOld | VeNCryptRefused | VeNCryptNoTypes | TlsRefused) {
+            (server.security, server.vencrypt, server.identity) = (vec![19], vec![X509_NONE], Some(Identity::self_signed("rfb.test")));
+        }
+        let error = session(server);
         assert_eq!(error.to_string(), said, "{fault:?}");
         // No wait for bytes that will never come.
         assert!(began.elapsed().as_secs() < 5, "{fault:?} took {:?}", began.elapsed());
@@ -235,7 +466,7 @@ fn a_server_that_hangs_up_between_messages_ends_the_session() {
     // The update is there so the server has read all we sent before it hangs up.
     let server = Server { script: vec![Step::Update(vec![]), Step::Bell, Step::Close], ..Server::default() };
     let (events, report) = against(server, |stream| {
-        let mut c = Connection::open(stream, &OPEN).unwrap();
+        let mut c = Connection::open(stream, &OPEN, &mut Nobody).unwrap();
         c.request_update(true).unwrap();
         (c.read().unwrap(), c.read().unwrap(), c.read().unwrap())
     });
@@ -248,7 +479,7 @@ fn a_clipboard_text_too_long_is_read_and_dropped() {
     let long = vec![b'a'; crate::MAX_CUT_TEXT + 1];
     let server = Server { script: vec![Step::CutText(long), Step::CutText(b"next".to_vec())], ..Server::default() };
     let (events, report) = against(server, |stream| {
-        let mut c = Connection::open(stream, &OPEN).unwrap();
+        let mut c = Connection::open(stream, &OPEN, &mut Nobody).unwrap();
         (c.read().unwrap(), c.read().unwrap())
     });
     report.strict();
@@ -261,7 +492,7 @@ fn a_clipboard_text_too_long_is_read_and_dropped() {
 #[test]
 fn a_large_update_comes_in_parts_and_only_the_last_is_acknowledged() {
     let (canvas, report) = against(Server::default(), |stream| {
-        let mut c = Connection::open(stream, &OPEN).unwrap();
+        let mut c = Connection::open(stream, &OPEN, &mut Nobody).unwrap();
         // The whole desktop is two rectangles of 64×24: 6144 bytes each.
         c.set_batch_limit(6000);
         let mut canvas = Canvas::default();
@@ -280,7 +511,7 @@ fn tall_raw_rectangles_go_to_the_gpu_in_strips() {
     // 1100×2000 are two of 4.4 MB: each in two strips.
     for (height, strips) in [(1000, 2), (2000, 4)] {
         let (ops, report) = against(Server { width: 1100, height, ..Server::default() }, |stream| {
-            let mut c = Connection::open(stream, &OPEN).unwrap();
+            let mut c = Connection::open(stream, &OPEN, &mut Nobody).unwrap();
             let mut canvas = Canvas::default();
             canvas.apply(&c.desktop()).unwrap();
             c.request_update(false).unwrap();

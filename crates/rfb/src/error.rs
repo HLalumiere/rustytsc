@@ -18,9 +18,23 @@ pub enum Error {
     #[error("the server refused the connection: {0}")]
     Refused(String),
     /// The server and this client share no security type we may use. `offered` is what
-    /// the server listed, `why` what stands in the way of each.
+    /// the server listed (VeNCrypt's own list, when it was the type), `why` what stands in
+    /// the way of each.
     #[error("no way to sign in that both sides accept: {why}")]
-    NoSecurity { offered: Vec<u8>, why: String },
+    NoSecurity { offered: Vec<u32>, why: String },
+    /// TLS couldn't be set up, in OpenSSL's words.
+    #[error("the encrypted connection couldn't be set up ({0})")]
+    Tls(String),
+    /// The server's certificate didn't verify and the user didn't accept it.
+    #[error("the server's certificate wasn't accepted")]
+    Untrusted,
+    /// The server turned the sign-in down (a wrong password, mostly), in its own words.
+    /// RFB has no second try: a new connection is one.
+    #[error("the server didn't accept the sign-in: {0}")]
+    SignIn(String),
+    /// The user gave up at a question of the sign-in.
+    #[error("the sign-in was cancelled")]
+    Cancelled,
     /// The desktop is larger than we draw.
     #[error("the server's desktop is {width}×{height} pixels, more than rustytsc draws ({max_side} a side, {max_pixels} in all)")]
     TooLarge { width: u32, height: u32, max_side: u32, max_pixels: u64 },

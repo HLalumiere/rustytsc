@@ -1316,8 +1316,10 @@ dependencies = [
 name = "rfb"
 version = "1.0.7"
 dependencies = [
+ "openssl",
  "remote",
  "thiserror",
+ "zeroize",
 ]
 
 [[package]]

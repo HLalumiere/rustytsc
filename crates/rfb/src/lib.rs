@@ -20,7 +20,7 @@
 //! graphics pipeline already feeds.
 //!
 //! ```text
-//! let mut c = Connection::open(stream, &Options { shared: true, allow_none: false })?;
+//! let mut c = Connection::open(stream, &Options { host, ..Options::default() }, &mut prompts)?;
 //! show(c.desktop());              // the surface, at the desktop's size
 //! c.request_update(false)?;       // all of it, once
 //! loop {
@@ -35,6 +35,8 @@ mod connection;
 mod error;
 mod handshake;
 mod pixel;
+pub mod security;
+mod stream;
 #[cfg(any(test, feature = "testserver"))]
 pub mod testserver;
 #[cfg(test)]
@@ -44,5 +46,7 @@ mod wire;
 pub use client::{encoding, latin1};
 pub use connection::{Connection, Event, ENCODINGS, MAX_CUT_TEXT, MAX_PIXELS, MAX_SIDE, SURFACE};
 pub use error::{Error, Result};
-pub use handshake::{security, Options, Version};
+pub use handshake::{Options, Version};
+pub use security::Ask;
+pub use stream::Certificate;
 pub use pixel::PixelFormat;

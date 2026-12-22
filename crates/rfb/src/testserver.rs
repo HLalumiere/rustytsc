@@ -17,6 +17,7 @@
 //! truncated message, which the client must refuse cleanly: an error, no panic, no wait,
 //! no memory spent on a length the server made up.
 use crate::pixel::PixelFormat;
+use crate::stream::Stream;
 use remote::{GfxFrame, GfxOp};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -79,6 +80,18 @@ pub enum Fault {
     TruncatedReason,
     /// A refusal whose reason claims 4 GiB.
     HugeReason,
+    /// Half a VNC authentication challenge.
+    TruncatedChallenge,
+    /// VeNCrypt 0.1, which nobody does any more.
+    VeNCryptOld,
+    /// VeNCrypt 0.2 offered, then refused.
+    VeNCryptRefused,
+    /// A VeNCrypt list with nothing in it.
+    VeNCryptNoTypes,
+    /// The server can't start TLS, and says so.
+    TlsRefused,
+    /// The server says TLS starts, and sends something else.
+    TlsGarbage,
     /// A SecurityResult that is none of the values there are.
     BadResult,
     /// A desktop name that claims 2 GiB.
@@ -128,6 +141,10 @@ pub struct Report {
     pub version: Option<[u8; 12]>,
     /// The security type the client chose (3.7 and 3.8), or was given (3.3).
     pub chosen: Option<u8>,
+    /// VeNCrypt's type within that the client chose.
+    pub subtype: Option<u32>,
+    /// Whether the client's answer to the sign-in was the right one (the types that have one).
+    pub signed_in: Option<bool>,
     /// ClientInit's shared flag.
     pub shared: Option<bool>,
     /// Every message after ClientInit, in order.
@@ -165,6 +182,14 @@ pub struct Server {
     /// The security types it offers (3.3: the first is the one it decides on).
     pub security: Vec<u8>,
     pub refuse: Option<Refuse>,
+    /// The password of VNC authentication (type 2), which the server can do when it has one.
+    pub password: Option<Vec<u8>>,
+    /// VeNCrypt's types (type 19), which the server can do when it lists some: the X509
+    /// ones with `identity`, Plain within with `user`.
+    pub vencrypt: Vec<u32>,
+    pub identity: Option<Identity>,
+    /// The name and the password of VeNCrypt's Plain.
+    pub user: Option<(Vec<u8>, Vec<u8>)>,
     pub width: u16,
     pub height: u16,
     pub name: Vec<u8>,
@@ -184,6 +209,10 @@ impl Default for Server {
             version: *b"RFB 003.008\n",
             security: vec![1],
             refuse: None,
+            password: None,
+            vencrypt: Vec::new(),
+            identity: None,
+            user: None,
             width: 64,
             height: 48,
             name: b"test desktop".to_vec(),
@@ -206,6 +235,77 @@ impl Default for Server {
     }
 }
 
+/// A reason, with its length (RFC 6143, 7.1.2).
+fn reason(text: &str) -> Vec<u8> {
+    let mut m = (text.len() as u32).to_be_bytes().to_vec();
+    m.extend_from_slice(text.as_bytes());
+    m
+}
+
+/// A TLS server's certificate and key, made for the test.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Identity {
+    /// The certificate, DER.
+    pub certificate: Vec<u8>,
+    /// Its key, DER (PKCS #8).
+    pub key: Vec<u8>,
+}
+
+impl Identity {
+    /// A certificate for `name` (as subject and as DNS name), signed by `issuer`, or by
+    /// itself. `authority`: it may sign others.
+    fn make(name: &str, issuer: Option<&Identity>, authority: bool) -> Self {
+        use openssl::x509::extension::{BasicConstraints, SubjectAlternativeName};
+        let group = openssl::ec::EcGroup::from_curve_name(openssl::nid::Nid::X9_62_PRIME256V1).expect("P-256");
+        let key = openssl::pkey::PKey::from_ec_key(openssl::ec::EcKey::generate(&group).expect("a key")).expect("a key");
+        let mut subject = openssl::x509::X509NameBuilder::new().expect("a name");
+        subject.append_entry_by_text("CN", name).expect("a name");
+        let subject = subject.build();
+        let signer = issuer.map(|i| {
+            let certificate = openssl::x509::X509::from_der(&i.certificate).expect("the issuer's certificate");
+            (certificate, openssl::pkey::PKey::private_key_from_der(&i.key).expect("the issuer's key"))
+        });
+        let mut b = openssl::x509::X509::builder().expect("a certificate");
+        b.set_version(2).expect("version 3");
+        let mut serial = openssl::bn::BigNum::new().expect("a serial number");
+        serial.rand(64, openssl::bn::MsbOption::MAYBE_ZERO, false).expect("a serial number");
+        b.set_serial_number(&serial.to_asn1_integer().expect("a serial number")).expect("a serial number");
+        b.set_subject_name(&subject).expect("the subject");
+        b.set_issuer_name(signer.as_ref().map_or(&subject, |s| s.0.subject_name())).expect("the issuer");
+        b.set_not_before(&openssl::asn1::Asn1Time::days_from_now(0).expect("today")).expect("today");
+        b.set_not_after(&openssl::asn1::Asn1Time::days_from_now(2).expect("in two days")).expect("in two days");
+        b.set_pubkey(&key).expect("the key");
+        if authority {
+            b.append_extension(BasicConstraints::new().critical().ca().build().expect("an authority")).expect("an authority");
+        } else {
+            let names = SubjectAlternativeName::new().dns(name).build(&b.x509v3_context(None, None)).expect("the DNS name");
+            b.append_extension(names).expect("the DNS name");
+        }
+        b.sign(signer.as_ref().map_or(&key, |s| &s.1), openssl::hash::MessageDigest::sha256()).expect("the signature");
+        Self { certificate: b.build().to_der().expect("DER"), key: key.private_key_to_pkcs8().expect("DER") }
+    }
+
+    /// A certificate for `name` that only its own key vouches for.
+    pub fn self_signed(name: &str) -> Self {
+        Self::make(name, None, false)
+    }
+
+    /// A certificate for `name`, and the authority that signed it (whose certificate a
+    /// client lists among its roots to trust the first).
+    pub fn with_authority(name: &str) -> (Self, Self) {
+        let authority = Self::make("the test's certificate authority", None, true);
+        (Self::make(name, Some(&authority), false), authority)
+    }
+
+    fn acceptor(&self) -> openssl::ssl::SslAcceptor {
+        use openssl::ssl::{SslAcceptor, SslMethod};
+        let mut b = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).expect("a TLS server");
+        b.set_private_key(&openssl::pkey::PKey::private_key_from_der(&self.key).expect("the key")).expect("the key");
+        b.set_certificate(&openssl::x509::X509::from_der(&self.certificate).expect("the certificate")).expect("the certificate");
+        b.build()
+    }
+}
+
 /// Why the server stopped serving.
 enum Stop {
     /// The client broke a rule.
@@ -222,7 +322,7 @@ fn violation<T>(text: impl Into<String>) -> Served<T> {
 
 /// The stream, read a whole field at a time.
 struct Io<S> {
-    stream: S,
+    stream: Stream<S>,
 }
 
 impl<S: Read + Write> Io<S> {
@@ -382,7 +482,7 @@ impl Server {
             encodings: Vec::new(),
             asked: false,
         };
-        let mut io = Io { stream };
+        let mut io = Io { stream: Stream::Plain(stream) };
         if let Err(Stop::Violation(v)) = self.serve(&mut io, &mut report, &mut session) {
             report.violation = Some(v);
         }
@@ -511,11 +611,6 @@ impl Server {
 
     /// 7.1.2 and 7.1.3: the security type and its result.
     fn security<S: Read + Write>(&self, io: &mut Io<S>, report: &mut Report, minor: u32) -> Served<()> {
-        let reason = |text: &str| {
-            let mut m = (text.len() as u32).to_be_bytes().to_vec();
-            m.extend_from_slice(text.as_bytes());
-            m
-        };
         // The refusals, well formed and not.
         let refusal = match (&self.refuse, self.fault) {
             (_, Some(Fault::TruncatedReason)) => Some([&100u32.to_be_bytes()[..], b"too many"].concat()),
@@ -543,27 +638,118 @@ impl Server {
             chosen
         };
         report.chosen = Some(chosen);
-        if chosen != 1 {
+        let right = match chosen {
+            1 => {
+                // After None, a SecurityResult comes in 3.8 only.
+                if minor != 8 {
+                    return Ok(());
+                }
+                if self.fault == Some(Fault::BadResult) {
+                    io.send(&7u32.to_be_bytes())?;
+                    return io.drain();
+                }
+                if let Some(Refuse::AtResult(text)) = &self.refuse {
+                    io.send(&1u32.to_be_bytes())?;
+                    io.send(&reason(text))?;
+                    return io.drain();
+                }
+                true
+            }
+            2 if self.password.is_some() => self.vnc_authentication(io)?,
+            19 if !self.vencrypt.is_empty() => self.vencrypt(io, report)?,
             // A 3.3 client that won't do the type hangs up, which is its right.
-            if minor == 3 {
-                return io.drain();
-            }
-            return violation(format!("chose security type {chosen}, which the test server can't do yet"));
+            _ if minor == 3 => return io.drain(),
+            _ => return violation(format!("chose security type {chosen}, which the test server can't do")),
+        };
+        if chosen != 1 {
+            report.signed_in = Some(right);
         }
-        // After None, a SecurityResult comes in 3.8 only.
-        if minor == 8 {
-            if self.fault == Some(Fault::BadResult) {
-                io.send(&7u32.to_be_bytes())?;
-                return io.drain();
+        // 7.1.3: the result, in every version after a type that signs in; a failure's
+        // reason in 3.8 only.
+        if !right {
+            io.send(&1u32.to_be_bytes())?;
+            if minor == 8 {
+                io.send(&reason("Authentication failed"))?;
             }
-            if let Some(Refuse::AtResult(text)) = &self.refuse {
-                io.send(&1u32.to_be_bytes())?;
-                io.send(&reason(text))?;
-                return io.drain();
-            }
-            io.send(&0u32.to_be_bytes())?;
+            return io.drain();
         }
-        Ok(())
+        io.send(&0u32.to_be_bytes())
+    }
+
+    /// 7.2.2: VNC authentication, on the stream as it is. Whether the answer was right.
+    fn vnc_authentication<S: Read + Write>(&self, io: &mut Io<S>) -> Served<bool> {
+        let password = self.password.as_deref().expect("the script has VNC authentication without a password");
+        let challenge: [u8; 16] = std::array::from_fn(|i| (i as u8).wrapping_mul(37) ^ self.seed as u8);
+        if self.fault == Some(Fault::TruncatedChallenge) {
+            io.send(&challenge[..8])?;
+            return Err(Stop::End);
+        }
+        io.send(&challenge)?;
+        // A client that won't answer (nobody gave it a password) hangs up.
+        let answer: [u8; 16] = io.array(true, "its answer to the challenge")?;
+        Ok(answer == crate::security::vnc::response(password, &challenge))
+    }
+
+    /// VeNCrypt 0.2 (the community specification). Whether the sign-in within was right.
+    fn vencrypt<S: Read + Write>(&self, io: &mut Io<S>, report: &mut Report) -> Served<bool> {
+        use crate::security::vencrypt::{X509_NONE, X509_PLAIN, X509_VNC};
+        io.send(if self.fault == Some(Fault::VeNCryptOld) { &[0, 1] } else { &[0, 2] })?;
+        let version: [u8; 2] = io.array(true, "its VeNCrypt version")?;
+        if version != [0, 2] {
+            return violation(format!("answered VeNCrypt {}.{} to the server's 0.2", version[0], version[1]));
+        }
+        if self.fault == Some(Fault::VeNCryptRefused) {
+            io.send(&[255])?;
+            return io.drain();
+        }
+        io.send(&[0])?;
+        if self.fault == Some(Fault::VeNCryptNoTypes) {
+            io.send(&[0])?;
+            return io.drain();
+        }
+        let mut list = vec![self.vencrypt.len() as u8];
+        self.vencrypt.iter().for_each(|t| list.extend_from_slice(&t.to_be_bytes()));
+        io.send(&list)?;
+        let chosen = u32::from_be_bytes(io.array(true, "its VeNCrypt type")?);
+        if !self.vencrypt.contains(&chosen) {
+            return violation(format!("chose VeNCrypt type {chosen}, which wasn't offered"));
+        }
+        report.subtype = Some(chosen);
+        if matches!(chosen, X509_NONE | X509_VNC | X509_PLAIN) {
+            let identity = self.identity.as_ref().expect("the script has an X509 type without a certificate");
+            match self.fault {
+                Some(Fault::TlsRefused) => {
+                    io.send(&[0])?;
+                    return io.drain();
+                }
+                Some(Fault::TlsGarbage) => {
+                    io.send(&[1])?;
+                    io.send(&[0x47; 64])?;
+                    return io.drain();
+                }
+                _ => io.send(&[1])?,
+            }
+            // A client that doesn't trust the certificate ends TLS, or hangs up in it.
+            if io.stream.serve_tls(&identity.acceptor()).is_err() {
+                return Err(Stop::End);
+            }
+        }
+        match chosen {
+            X509_NONE | 1 => Ok(true),
+            X509_VNC | 2 => self.vnc_authentication(io),
+            X509_PLAIN => {
+                let (name, password) = self.user.as_ref().expect("the script has Plain without a user");
+                let lengths: [u8; 8] = io.array(true, "its name and password")?;
+                let (n, p) = (u32::from_be_bytes(lengths[..4].try_into().unwrap()), u32::from_be_bytes(lengths[4..].try_into().unwrap()));
+                if n > 1024 || p > 1024 {
+                    return violation(format!("sent a name of {n} bytes and a password of {p}"));
+                }
+                let mut both = vec![0; (n + p) as usize];
+                io.need(&mut both, n + p == 0, "its name and password")?;
+                Ok(both[..n as usize] == name[..] && both[n as usize..] == password[..])
+            }
+            _ => violation(format!("chose VeNCrypt type {chosen}, which the test server can't do")),
+        }
     }
 
     /// One message of the client's (RFC 6143, 7.5), checked and answered.

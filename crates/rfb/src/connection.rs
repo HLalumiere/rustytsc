@@ -2,6 +2,8 @@
 use crate::client::{self, encoding};
 use crate::error::{protocol, Error, Result};
 use crate::handshake::{handshake, Options, Version};
+use crate::security::Ask;
+use crate::stream::Stream;
 use crate::pixel::PixelFormat;
 use crate::wire::Wire;
 use remote::{GfxFrame, GfxOp, Rect, MAX_BATCH_BYTES};
@@ -58,9 +60,10 @@ struct Raw {
 
 /// An RFB connection, signed in.
 pub struct Connection<S> {
-    wire: Wire<S>,
+    wire: Wire<Stream<S>>,
     version: Version,
     security: u8,
+    subtype: Option<u32>,
     name: String,
     server_format: PixelFormat,
     width: u16,
@@ -73,10 +76,11 @@ pub struct Connection<S> {
 
 impl<S: Read + Write> Connection<S> {
     /// The handshake on a fresh stream, then our pixel format and encodings (RFC 6143,
-    /// 7.5.1 and 7.5.2). Nothing is asked for yet: see [`Self::request_update`].
-    pub fn open(stream: S, opts: &Options) -> Result<Self> {
-        let mut wire = Wire::new(stream);
-        let h = handshake(&mut wire, opts)?;
+    /// 7.5.1 and 7.5.2). `ask` answers what the sign-in needs from the user. No update is
+    /// asked for yet: see [`Self::request_update`].
+    pub fn open(stream: S, opts: &Options, ask: &mut dyn Ask) -> Result<Self> {
+        let mut wire = Wire::new(Stream::Plain(stream));
+        let h = handshake(&mut wire, opts, ask)?;
         check_size(h.init.width, h.init.height)?;
         wire.send(&client::set_pixel_format(&PixelFormat::BGRX))?;
         wire.send(&client::set_encodings(ENCODINGS))?;
@@ -84,6 +88,7 @@ impl<S: Read + Write> Connection<S> {
             wire,
             version: h.version,
             security: h.security,
+            subtype: h.subtype,
             name: h.init.name,
             server_format: h.init.format,
             width: h.init.width,
@@ -106,6 +111,14 @@ impl<S: Read + Write> Connection<S> {
     /// The security type the handshake used ([`crate::security`]).
     pub fn security(&self) -> u8 {
         self.security
+    }
+    /// VeNCrypt's type within ([`crate::security::vencrypt`]), when that was the type.
+    pub fn security_subtype(&self) -> Option<u32> {
+        self.subtype
+    }
+    /// Whether the session's bytes are encrypted. Where they aren't, the user is told.
+    pub fn encrypted(&mut self) -> bool {
+        self.wire.stream_mut().encrypted()
     }
     /// The desktop's name, as the server gave it.
     pub fn name(&self) -> &str {
