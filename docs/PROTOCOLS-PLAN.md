@@ -301,16 +301,31 @@ dependency, and rustytsc still builds with RDP alone.
   `GfxFrame`, the pointer types, `ClipFormat`, `ClipboardEvent`, `Credentials`,
   `CertificateInfo` and `CertificateDecision`. `freerdp` re-exports them, and the
   session's code names them as `remote`'s: `render.rs`, `cursor.rs`, `app/host.rs`,
-  `app/multi.rs` and `app/relmouse.rs` no longer name `freerdp`; 18 of the session's
-  files still do, of 23.
+  `app/multi.rs` and `app/relmouse.rs` no longer name `freerdp`.
+- **Step 2, partly built:**
+  - `remote::Backend` is the connection as the session controls it: input, the
+    clipboard's offer, request and answer, resize, monitor layout, frame
+    acknowledgement, show output, disconnect and join. `freerdp::SessionHandle`
+    implements it, and the session's `App` holds a `Box<dyn Backend>`.
+  - What only RDP has goes through `App::rdp()`, which gets RDP's handle back from the
+    Backend (`as_any`): RemoteApp commands and file copy (step 4 gives them their
+    enums), and statistics for now.
+  - `remote::EndReason` is why a session ended, in the session's terms: local, ended by
+    the server (a line for the log, and whether it was unexpected), or an error in
+    words. `bridge.rs` makes it from FreeRDP's `DisconnectReason` and the ERRINFO code.
+  - 15 of the session's files still name `freerdp`, of 23 before V1.
+- **Left of step 2:**
+  - The events' types (`Event`, `ClipEvent`, `Shared`) still live in `bridge.rs` beside
+    RDP's `Handler`: they move to a file of their own, so `bridge.rs` is RDP's glue
+    alone. `Timing` moves to `remote` with them (the session's draw timings use it).
+  - Statistics in the trait. `freerdp::Stats` is RDP's (graphics pipeline commands, a
+    codec id, the UDP tunnel), and the overlay's words follow it: their shared shape is
+    set when the RFB crate has its counters (the rule for the line).
 - **Left for later steps, with the reason:**
-  - The reason a session ended (`DisconnectReason`) stays in `freerdp`: it carries
-    FreeRDP's error and RDP's ERRINFO code. It gets its shared shape with step 2's
-    event stream.
   - `InputEvent::Key` has the scancode only. The keysym comes with V2, when the RFB
-    crate needs it (the rule for the line).
-  - `AuthRequest` and `AuthReason` (the prompts), `Stats` and `Timing` (statistics),
-    and `Frame` (GDI's drawn picture, which only RDP has) stay in `freerdp`.
+    crate needs it.
+  - `AuthRequest` and `AuthReason` (the prompts) and `Frame` (GDI's drawn picture,
+    which only RDP has) stay in `freerdp`.
 
 ### V2. The RFB crate (weight 6)
 
