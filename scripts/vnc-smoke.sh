@@ -644,7 +644,7 @@ fi
 # The picture as JPEG, the pointer drawn by the server, the clipboard kept apart.
 file_with plain "vnc quality:i:5" "vnc local cursor:i:0" "redirectclipboard:i:0"
 if start_session plain "$W/plain.rustytsc"; then
-    has "vnc: the picture as JPEG where the server likes, quality 5 of 9; the pointer drawn by the server, into the picture; the clipboard not shared" && pass "the file's quality, pointer and clipboard are the session's" || { fail "the trace on the picture, the pointer and the clipboard:"; grep -a "vnc: the picture" "$LOG"; }
+    has "vnc: the sign-in whatever the server offers; the picture as JPEG where the server likes, quality 5 of 9; the pointer drawn by the server, into the picture; the clipboard not shared" && pass "the file's quality, pointer and clipboard are the session's" || { fail "the trace on the picture, the pointer and the clipboard:"; grep -a "vnc: the picture" "$LOG"; }
     sleep 1
     window_box
     point 600 100

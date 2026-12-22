@@ -406,6 +406,13 @@ drivestoredirect:s:*\nredirectwebauthn:i:1\nusbdevicestoredirect:s:*\nalternate 
         quiet.set_int("redirectclipboard", 0);
         assert!(assess(&quiet).redirections.is_empty());
         assert!(Redirection::ALL.into_iter().all(|r| r.offered_by(Protocol::Rdp)));
+        // "No sign-in will do" is for a file of one's own to say: someone else's loses
+        // it, here and on its way into the directory. What it says of itself stays.
+        let theirs = RdpFile::parse_str("rustytsc protocol:s:vnc\nfull address:s:host\nvnc allow none:i:1\nvnc view only:i:1\nvnc security:i:2\nvnc quality:i:4\n");
+        for kept in [restrict(&theirs, &[]), restrict_for_import(&theirs, &[Redirection::Clipboard])] {
+            assert!(kept.get("vnc allow none").is_none());
+            assert_eq!((Protocol::of_file(&kept), kept.get_int("vnc view only"), kept.get_int("vnc security"), kept.get_int("vnc quality")), (Protocol::Vnc, Some(1), Some(2), Some(4)));
+        }
     }
 
     #[test]

@@ -755,7 +755,7 @@ impl Dialog {
                 r.connect_active_notify(move |r| changed(Value::Bool(r.is_active())));
                 (Row::Switch(r.clone()), r.upcast())
             }
-            Kind::Choice { .. } | Kind::Words { .. } | Kind::Size | Kind::Speed => {
+            Kind::Choice { .. } | Kind::Words { .. } | Kind::Size | Kind::Speed | Kind::Protocol => {
                 let r = adw::ActionRow::builder().title(f.setting.label).build();
                 let dd = gtk::DropDown::builder().valign(gtk::Align::Center).build();
                 dd.connect_selected_notify(move |d| changed(Value::Index(d.selected() as usize)));

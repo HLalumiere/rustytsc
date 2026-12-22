@@ -73,6 +73,9 @@ pub enum Kind {
     Size,
     /// `connection type`, which also sets the experience switches and auto-detection.
     Speed,
+    /// The connection's protocol ([`catalog::PROTOCOL_KEY`]), with the address kept in
+    /// step: a choice among those built in.
+    Protocol,
 }
 
 impl Kind {
@@ -97,6 +100,7 @@ impl Kind {
             Widget::Devices(_) => Kind::Devices { key: s.key },
             Widget::Size => Kind::Size,
             Widget::Speed => Kind::Speed,
+            Widget::Protocol => Kind::Protocol,
             Widget::Part | Widget::Hidden => return None,
         })
     }
@@ -108,6 +112,7 @@ impl Kind {
                 vec![key]
             }
             Kind::Size => vec!["screen mode id", "desktopwidth", "desktopheight"],
+            Kind::Protocol => vec![catalog::PROTOCOL_KEY],
             Kind::Speed => std::iter::once("connection type").chain(["networkautodetect", "bandwidthautodetect"]).chain(SPEED_FLAGS.iter().map(|f| f.0)).collect(),
         }
     }
@@ -121,6 +126,7 @@ impl Kind {
             Kind::Words { options, .. } => options.iter().map(|(_, l)| l.to_string()).collect(),
             Kind::Speed => SPEEDS.iter().map(|(_, l)| l.to_string()).collect(),
             Kind::Size => sizes(f).iter().map(size_label).collect(),
+            Kind::Protocol => Protocol::ALL.iter().map(|p| p.label().to_string()).collect(),
             _ => Vec::new(),
         }
     }
@@ -147,6 +153,10 @@ impl Kind {
             Kind::Speed => {
                 let v = f.get_int("connection type").filter(|v| (1..=7).contains(v)).unwrap_or(7);
                 Value::Index(SPEEDS.iter().position(|(o, _)| *o == v).unwrap_or(0))
+            }
+            Kind::Protocol => {
+                let p = Protocol::of_file(f);
+                Value::Index(Protocol::ALL.iter().position(|o| *o == p).unwrap_or(0))
             }
         }
     }
@@ -189,6 +199,11 @@ impl Kind {
                     set_speed(f, *t);
                 }
             }
+            (Kind::Protocol, Value::Index(i)) => {
+                if let Some(p) = Protocol::ALL.get(*i) {
+                    p.set_in(f);
+                }
+            }
             _ => {}
         }
     }
@@ -200,6 +215,10 @@ impl Kind {
 
     /// Back to the default: the keys are removed.
     pub fn reset(&self, f: &mut RdpFile) {
+        if *self == Kind::Protocol {
+            // The protocol of a file that names none, the address in step with it.
+            return Protocol::of_file(&RdpFile::new()).set_in(f);
+        }
         for k in self.keys() {
             f.remove(k);
         }
@@ -534,8 +553,49 @@ mod tests {
         // Not this protocol's: hidden, with the advanced settings shown too.
         let other = Setting { protocols: &[], ..*plain };
         assert!(!shown(&other, protocol, false) && !shown(&other, protocol, true));
-        // Every row there is today applies to every file there is today.
-        assert!(fields().iter().all(|f| shown(f.setting, protocol, true)));
+        // Each protocol's own rows show for it alone, and the pages with nothing left
+        // for a protocol are empty: the dialog hides those.
+        let other = Protocol::of_file(&RdpFile::parse_str("full address:s:vnc://host\n"));
+        assert_ne!(protocol, other);
+        let pages = |p: Protocol| Page::ALL.into_iter().filter(|page| groups(*page).iter().flat_map(|g| &g.fields).any(|f| shown(f.setting, p, true))).map(Page::id).collect::<Vec<_>>();
+        assert_eq!(pages(protocol), Page::ALL.map(Page::id));
+        assert_eq!(pages(other), ["general", "display", "resources", "experience", "advanced", "security", "graphics", "diagnostics"]);
+        let rows = |p: Protocol, advanced: bool| fields().into_iter().filter(|f| shown(f.setting, p, advanced)).map(|f| f.setting.key).collect::<Vec<_>>();
+        assert!(rows(protocol, true).iter().all(|k| !k.starts_with("vnc ")) && rows(protocol, true).contains(&"gatewayhostname"));
+        let theirs = rows(other, false);
+        for k in ["rustytsc protocol", "full address", "username", "vnc view only", "vnc quality", "vnc security", "vnc allow none", "screen mode id", "redirectclipboard", "keyboardhook"] {
+            assert!(theirs.contains(&k), "{k}: {theirs:?}");
+        }
+        for k in ["gatewayhostname", "audiomode", "drivestoredirect", "connection type", "authentication level", "vnc compression", "vnc encoding"] {
+            assert!(!theirs.contains(&k), "{k}");
+        }
+        assert!(rows(other, true).contains(&"vnc compression") && rows(other, true).contains(&"vnc encoding"));
+    }
+
+    #[test]
+    fn the_protocol_row_keeps_the_address_in_step() {
+        let row = field("rustytsc protocol");
+        let all: Vec<String> = Protocol::ALL.iter().map(|p| p.label().to_string()).collect();
+        let mut f = RdpFile::parse_str("full address:s:host:5901\n");
+        assert_eq!((row.options(&f), row.get(&f)), (all, Value::Index(0)));
+        assert!(!row.changed(&f));
+        // The second protocol: the key says so, and the rows shown follow the file.
+        row.set(&mut f, &Value::Index(1));
+        let chosen = Protocol::of_file(&f);
+        assert_eq!((row.get(&f), chosen), (Value::Index(1), Protocol::ALL[1]));
+        assert!(row.changed(&f) && f.get_str("full address") == Some("host:5901"));
+        // An address that names the protocol picks it, with no key; choosing the first
+        // again takes the name off the address, and so does the row's undo.
+        let typed = RdpFile::parse_str(&format!("full address:s:{}://host\n", chosen.name()));
+        assert_eq!(row.get(&typed), Value::Index(1));
+        for back in [|k: Kind, f: &mut RdpFile| k.set(f, &Value::Index(0)), |k: Kind, f: &mut RdpFile| k.reset(f)] {
+            let mut f = typed.clone();
+            back(row, &mut f);
+            assert_eq!((row.get(&f), f.get_str("full address"), f.get(catalog::PROTOCOL_KEY).is_some()), (Value::Index(0), Some("host"), false));
+        }
+        // No such choice: nothing changes.
+        row.set(&mut f, &Value::Index(9));
+        assert_eq!(row.get(&f), Value::Index(1));
     }
 
     #[test]

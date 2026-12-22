@@ -132,6 +132,25 @@ impl Protocol {
         }
     }
 
+    /// Make `f` a connection of this protocol: the key that names it (none for RDP: a
+    /// file mstsc reads says nothing of ours), and an address that began with another
+    /// protocol's name without that name. Every other setting stays: what the protocol
+    /// doesn't read does nothing, and comes back with the protocol.
+    pub fn set_in(self, f: &mut crate::RdpFile) {
+        if let Some(address) = f.get_str("full address").map(str::to_string) {
+            let (named, rest) = Self::of_address(&address);
+            if named.is_some_and(|p| p != self) {
+                f.set_str("full address", rest);
+            }
+        }
+        match self {
+            Protocol::Rdp => {
+                f.remove(PROTOCOL_KEY);
+            }
+            other => f.set_str(PROTOCOL_KEY, other.name()),
+        }
+    }
+
     /// `address` as this protocol's files and the dialog write it: RDP's as mstsc does,
     /// another's with its name before it, the port left out when it is the usual one.
     pub fn address(self, address: &crate::Address) -> String {
@@ -263,6 +282,10 @@ pub enum Widget {
     Size,
     /// `connection type`, which also sets the experience switches, as mstsc's speed list.
     Speed,
+    /// [`PROTOCOL_KEY`]: the protocols built in, by their labels. Read and written
+    /// through [`Protocol::of_file`] and [`Protocol::set_in`], which keep the address in
+    /// step.
+    Protocol,
     /// Edited through another row (`desktopwidth` through the size).
     Part,
     /// Never shown (a file's signature).
@@ -420,6 +443,11 @@ const BASE: Setting = Setting {
 
 const S: Setting = Setting { ty: Str, default: Default::Str(""), widget: Widget::Text, ..BASE };
 
+/// A row every protocol has: the session reads it whichever one connects.
+const EVERY: &[Protocol] = Protocol::ALL;
+/// A row of VNC's own.
+const VNC: &[Protocol] = &[Protocol::Vnc];
+
 const ON: Default = Default::Int(1);
 
 /// The largest `i` value a file can hold ([`crate::Entry::int_value`]): larger ones are
@@ -449,42 +477,63 @@ const KEYBOARD_TYPE: &[(i64, &str)] = &[(4, "IBM enhanced (101/102 keys)"), (7, 
 const RENDERER: &[(&str, &str)] = &[("gpu", "GPU (EGL/GLES), CPU if that fails"), ("shm", "CPU (shared memory)")];
 const DECODER: &[(&str, &str)] = &[("auto", "Automatic: NVDEC, VA-API, then software"), ("cuda", "NVDEC (NVIDIA)"), ("vaapi", "VA-API"), ("software", "Software")];
 const AUDIO_BACKEND: &[(&str, &str)] = &[("native", "rustytsc's player"), ("freerdp", "FreeRDP's PulseAudio output")];
+// 10 is "no key": a file's `i` value can't be negative, and 0 to 9 are levels.
+const VNC_QUALITY: &[(i64, &str)] = &[
+    (10, "Exact"),
+    (9, "JPEG, quality 9 (the best)"),
+    (8, "JPEG, quality 8"),
+    (7, "JPEG, quality 7"),
+    (6, "JPEG, quality 6"),
+    (5, "JPEG, quality 5"),
+    (4, "JPEG, quality 4"),
+    (3, "JPEG, quality 3"),
+    (2, "JPEG, quality 2"),
+    (1, "JPEG, quality 1"),
+    (0, "JPEG, quality 0 (the smallest)"),
+];
+const VNC_COMPRESSION: &[(i64, &str)] =
+    &[(10, "The server's own"), (0, "0 (none)"), (1, "1 (the fastest)"), (2, "2"), (3, "3"), (4, "4"), (5, "5"), (6, "6"), (7, "7"), (8, "8"), (9, "9 (the smallest)")];
+const VNC_ENCODING: &[(&str, &str)] = &[("", "Automatic"), ("tight", "Tight"), ("zrle", "ZRLE"), ("hextile", "Hextile"), ("raw", "Raw")];
+const VNC_SECURITY: &[(i64, &str)] = &[(0, "Use it when the server has it"), (1, "Require it"), (2, "Require it, with a server that shows who it is")];
 const LOG_LEVEL: &[(&str, &str)] = &[("", "FreeRDP's default"), ("trace", "Trace"), ("debug", "Debug"), ("info", "Info"), ("warn", "Warnings"), ("error", "Errors"), ("fatal", "Fatal errors"), ("off", "Off")];
 
 /// Every setting, page by page.
 pub const SETTINGS: &[Setting] = &[
     // General.
-    Setting { key: "full address", page: Page::General, section: "Logon settings", label: "Computer", help: "The remote computer's name or address, with :port if it isn't 3389", switch: Some("/v"), applies: Applies::Rustytsc, inherit: false, ..S },
-    Setting { key: "username", page: Page::General, section: "Logon settings", label: "User name", help: "DOMAIN\\user or user@domain", option: Some("--user"), ..S },
+    Setting { key: PROTOCOL_KEY, page: Page::General, section: "Logon settings", label: "Protocol", help: "How the remote computer is reached", default: Default::Str("rdp"), widget: Widget::Protocol, applies: Applies::Rustytsc, inherit: false, protocols: EVERY, ..S },
+    Setting { key: "full address", page: Page::General, section: "Logon settings", label: "Computer", help: "The remote computer's name or address, with :port if it isn't the protocol's usual one", switch: Some("/v"), applies: Applies::Rustytsc, inherit: false, protocols: EVERY, ..S },
+    Setting { key: "username", page: Page::General, section: "Logon settings", label: "User name", help: "DOMAIN\\user or user@domain", option: Some("--user"), protocols: EVERY, ..S },
     Setting { key: "domain", page: Page::General, section: "Logon settings", label: "Domain", help: "Used when the user name names none", option: Some("--domain"), advanced: true, ..S },
-    Setting { key: "prompt for credentials", page: Page::General, section: "Logon settings", label: "Always ask for credentials", help: "Ask even when credentials are saved", switch: Some("/prompt"), ..BASE },
+    Setting { key: "prompt for credentials", page: Page::General, section: "Logon settings", label: "Always ask for credentials", help: "Ask even when credentials are saved", switch: Some("/prompt"), protocols: EVERY, ..BASE },
     Setting { key: "alternate full address", page: Page::General, section: "Connection", label: "Alternate address", help: "Connect here instead; the certificate is checked against this address", applies: Applies::Rustytsc, advanced: true, inherit: false, ..S },
     Setting { key: "server port", page: Page::General, section: "Connection", label: "Port", help: "Old style; replaces a port in the computer's address", default: Default::Int(3389), widget: Widget::Number { min: 1, max: 65535, unit: "" }, applies: Applies::Rustytsc, advanced: true, ..BASE },
     Setting { key: "loadbalanceinfo", page: Page::General, section: "Connection", label: "Load balancing info", help: "The RD Connection Broker's routing token or cookie", advanced: true, ..S },
     Setting { key: "administrative session", page: Page::General, section: "Connection", label: "Connect to the console session", help: "mstsc's /admin", switch: Some("/admin"), advanced: true, ..BASE },
     Setting { key: "connect to console", page: Page::General, section: "Connection", label: "Connect to the console (old key)", help: "Older files' name for the console session", advanced: true, ..BASE },
+    Setting { key: "vnc view only", page: Page::General, section: "Connection", label: "View only", help: "Look at the remote desktop without touching it", protocols: VNC, ..BASE },
+    Setting { key: "vnc shared", page: Page::General, section: "Connection", label: "Leave other viewers connected", help: "Others may be looking at the same desktop", default: ON, protocols: VNC, ..BASE },
     Setting { key: "alternate shell", page: Page::General, section: "Start a program", label: "Program", help: "Started instead of the desktop", advanced: true, needs: &[Need::Off("remoteapplicationmode")], ..S },
     Setting { key: "shell working directory", page: Page::General, section: "Start a program", label: "Start in", help: "The program's working folder on the remote computer", advanced: true, needs: &[Need::Off("remoteapplicationmode")], ..S },
-    Setting { key: "rustytsc title", page: Page::General, section: "Window", label: "Window title", help: "Instead of the computer's name", option: Some("--title"), applies: Applies::Rustytsc, advanced: true, ..S },
+    Setting { key: "rustytsc title", page: Page::General, section: "Window", label: "Window title", help: "Instead of the computer's name", option: Some("--title"), applies: Applies::Rustytsc, advanced: true, protocols: EVERY, ..S },
     // Display.
-    Setting { key: "screen mode id", page: Page::Display, section: "Display configuration", label: "Size", help: "Of the remote desktop", default: Default::Int(2), widget: Widget::Size, switch: Some("/f"), ..BASE },
-    Setting { key: "desktopwidth", page: Page::Display, section: "Display configuration", label: "Width", help: "Of the remote desktop, in pixels", default: Default::Int(0), widget: Widget::Part, switch: Some("/w"), ..BASE },
-    Setting { key: "desktopheight", page: Page::Display, section: "Display configuration", label: "Height", help: "Of the remote desktop, in pixels", default: Default::Int(0), widget: Widget::Part, switch: Some("/h"), ..BASE },
+    Setting { key: "screen mode id", page: Page::Display, section: "Display configuration", label: "Size", help: "Of the remote desktop", default: Default::Int(2), widget: Widget::Size, switch: Some("/f"), protocols: EVERY, ..BASE },
+    Setting { key: "desktopwidth", page: Page::Display, section: "Display configuration", label: "Width", help: "Of the remote desktop, in pixels", default: Default::Int(0), widget: Widget::Part, switch: Some("/w"), protocols: EVERY, ..BASE },
+    Setting { key: "desktopheight", page: Page::Display, section: "Display configuration", label: "Height", help: "Of the remote desktop, in pixels", default: Default::Int(0), widget: Widget::Part, switch: Some("/h"), protocols: EVERY, ..BASE },
     Setting { key: "desktop size id", page: Page::Display, section: "Display configuration", label: "Size preset (old key)", help: "Older files' sizes: 0 640×480 to 4 1600×1200", widget: Widget::Number { min: 0, max: 4, unit: "" }, applies: Applies::File, advanced: true, ..BASE },
-    Setting { key: "use multimon", page: Page::Display, section: "Display configuration", label: "Use all my monitors for the remote session", help: "One remote monitor for each local one", switch: Some("/multimon"), needs: &[Need::Off("span monitors")], ..BASE },
-    Setting { key: "selectedmonitors", page: Page::Display, section: "Display configuration", label: "Monitors to use", help: "Which local monitors, with all monitors on (IDs from /l)", widget: Widget::Monitors, needs: &[Need::Any(&[Need::On("use multimon"), Need::On("span monitors")])], ..S },
-    Setting { key: "span monitors", page: Page::Display, section: "Display configuration", label: "Span the monitors", help: "One large remote monitor across the local ones", switch: Some("/span"), advanced: true, ..BASE },
-    Setting { key: "dynamic resolution", page: Page::Display, section: "Display configuration", label: "Resize the remote desktop with the window", help: "Otherwise the size stays as it started", default: ON, needs: &[Need::Off("smart sizing")], ..BASE },
-    Setting { key: "smart sizing", page: Page::Display, section: "Display configuration", label: "Scale the remote desktop to the window", help: "Instead of scroll bars when the window is smaller", ..BASE },
+    Setting { key: "use multimon", page: Page::Display, section: "Display configuration", label: "Use all my monitors for the remote session", help: "One remote monitor for each local one", switch: Some("/multimon"), needs: &[Need::Off("span monitors")], protocols: EVERY, ..BASE },
+    Setting { key: "selectedmonitors", page: Page::Display, section: "Display configuration", label: "Monitors to use", help: "Which local monitors, with all monitors on (IDs from /l)", widget: Widget::Monitors, needs: &[Need::Any(&[Need::On("use multimon"), Need::On("span monitors")])], protocols: EVERY, ..S },
+    Setting { key: "span monitors", page: Page::Display, section: "Display configuration", label: "Span the monitors", help: "One large remote monitor across the local ones", switch: Some("/span"), advanced: true, protocols: EVERY, ..BASE },
+    Setting { key: "dynamic resolution", page: Page::Display, section: "Display configuration", label: "Resize the remote desktop with the window", help: "Otherwise the size stays as it started", default: ON, needs: &[Need::Off("smart sizing")], protocols: EVERY, ..BASE },
+    Setting { key: "smart sizing", page: Page::Display, section: "Display configuration", label: "Scale the remote desktop to the window", help: "Instead of scroll bars when the window is smaller", protocols: EVERY, ..BASE },
     Setting { key: "desktopscalefactor", page: Page::Display, section: "Display configuration", label: "Scale", help: "The remote desktop's scale in percent; 0 follows this computer's", default: Default::Int(0), widget: Widget::Number { min: 0, max: 500, unit: "%" }, advanced: true, ..BASE },
     Setting { key: "devicescalefactor", page: Page::Display, section: "Display configuration", label: "Device scale", help: "100, 140 or 180; 0 follows this computer's", default: Default::Int(0), widget: Widget::Number { min: 0, max: 180, unit: "%" }, applies: Applies::Rustytsc, advanced: true, ..BASE },
     Setting { key: "maximizetocurrentdisplays", page: Page::Display, section: "Display configuration", label: "Maximize to the current displays", help: "Maximizing fills only the monitors the window is on", applies: Applies::Ignored("the compositor decides where windows go"), advanced: true, ..BASE },
     Setting { key: "singlemoninwindowedmode", page: Page::Display, section: "Display configuration", label: "One monitor when windowed", help: "With all monitors in full screen, a window shows just one", applies: Applies::Ignored("a window always shows one monitor's worth here"), advanced: true, ..BASE },
     Setting { key: "winposstr", page: Page::Display, section: "Display configuration", label: "Window position", help: "", widget: Widget::Hidden, applies: Applies::Ignored("Wayland compositors place windows"), ..S },
     Setting { key: "session bpp", page: Page::Display, section: "Colours", label: "Colour depth", help: "Fewer colours use less bandwidth; 32-bit is needed for the graphics pipeline", default: Default::Int(32), widget: Widget::Choice(BPP), ..BASE },
-    Setting { key: "displayconnectionbar", page: Page::Display, section: "Connection bar", label: "Display the connection bar when I use the full screen", help: "The bar at the top with the computer's name, minimize and close", default: ON, applies: Applies::Rustytsc, needs: &[Need::Any(&[Need::Is("screen mode id", &[2]), Need::On("use multimon"), Need::On("span monitors")])], ..BASE },
-    Setting { key: "pinconnectionbar", page: Page::Display, section: "Connection bar", label: "Pin the connection bar", help: "Otherwise it hides until the pointer reaches the top", default: ON, applies: Applies::Rustytsc, needs: &[Need::Any(&[Need::Is("screen mode id", &[2]), Need::On("use multimon"), Need::On("span monitors")]), Need::On("displayconnectionbar")], ..BASE },
-    Setting { key: "rustytsc statistics", page: Page::Display, section: "Connection bar", label: "Show statistics on connect", help: "The statistics overlay (Ctrl+Alt+Shift+F12)", option: Some("--stats"), applies: Applies::Rustytsc, advanced: true, ..BASE },
+    Setting { key: "displayconnectionbar", page: Page::Display, section: "Connection bar", label: "Display the connection bar when I use the full screen", help: "The bar at the top with the computer's name, minimize and close", default: ON, applies: Applies::Rustytsc, needs: &[Need::Any(&[Need::Is("screen mode id", &[2]), Need::On("use multimon"), Need::On("span monitors")])], protocols: EVERY, ..BASE },
+    Setting { key: "pinconnectionbar", page: Page::Display, section: "Connection bar", label: "Pin the connection bar", help: "Otherwise it hides until the pointer reaches the top", default: ON, applies: Applies::Rustytsc, needs: &[Need::Any(&[Need::Is("screen mode id", &[2]), Need::On("use multimon"), Need::On("span monitors")]), Need::On("displayconnectionbar")], protocols: EVERY, ..BASE },
+    Setting { key: "rustytsc statistics", page: Page::Display, section: "Connection bar", label: "Show statistics on connect", help: "The statistics overlay (Ctrl+Alt+Shift+F12)", option: Some("--stats"), applies: Applies::Rustytsc, advanced: true, protocols: EVERY, ..BASE },
     // Local Resources.
     Setting { key: "audiomode", page: Page::LocalResources, section: "Remote audio", label: "Remote audio playback", help: "Play the remote computer's sound here, on the remote computer, or not at all", widget: Widget::Choice(AUDIO), ..BASE },
     Setting { key: "audiocapturemode", page: Page::LocalResources, section: "Remote audio", label: "Remote audio recording", help: "Send this computer's microphone to the remote computer", widget: Widget::Choice(RECORD), trust: Trust::Redirection(Redirection::Microphone), ..BASE },
@@ -494,7 +543,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting { key: "rustytsc audio latency", page: Page::LocalResources, section: "Remote audio", label: "Audio buffer", help: "The most audio held back to ride out network jitter; less while the network is steady", default: Default::Int(150), widget: Widget::Number { min: 20, max: 1000, unit: "ms" }, option: Some("--audio-latency"), applies: Applies::Rustytsc, advanced: true, needs: &[Need::Is("audiomode", &[0])], ..BASE },
     Setting { key: "rustytsc audio delay", page: Page::LocalResources, section: "Remote audio", label: "Sound delay", help: "Hold the sound back at least this long, so it lines up with video (Windows sends the sound sooner than the pictures)", default: Default::Int(0), widget: Widget::Number { min: 0, max: 1000, unit: "ms" }, option: Some("--audio-delay"), applies: Applies::Rustytsc, advanced: true, needs: &[Need::Is("audiomode", &[0])], ..BASE },
     Setting { key: "rustytsc audio backend", page: Page::LocalResources, section: "Remote audio", label: "Audio output", help: "rustytsc's own player, or FreeRDP's PulseAudio output", default: Default::Str("native"), widget: Widget::Words(AUDIO_BACKEND), option: Some("--audio-backend"), applies: Applies::Rustytsc, advanced: true, needs: &[Need::Is("audiomode", &[0])], ..S },
-    Setting { key: "keyboardhook", page: Page::LocalResources, section: "Keyboard", label: "Apply Windows key combinations", help: "Such as Alt+Tab", default: Default::Int(2), widget: Widget::Choice(HOOK), ..BASE },
+    Setting { key: "keyboardhook", page: Page::LocalResources, section: "Keyboard", label: "Apply Windows key combinations", help: "Such as Alt+Tab", default: Default::Int(2), widget: Widget::Choice(HOOK), protocols: EVERY, ..BASE },
     Setting { key: "disable ctrl+alt+del", page: Page::LocalResources, section: "Keyboard", label: "No Ctrl+Alt+Del before signing in", help: "Sign in without pressing Ctrl+Alt+Del first", default: ON, applies: Applies::Ignored("FreeRDP always tells the computer that Ctrl+Alt+Del isn't needed"), advanced: true, ..BASE },
     Setting { key: "rustytsc keyboard layout", page: Page::LocalResources, section: "Keyboard", label: "Keyboard layout", help: "A Windows layout ID such as 0x409; 0 keeps the remote user's", default: Default::Int(0), widget: Widget::Number { min: 0, max: MAX_INT, unit: "" }, applies: Applies::FreeRdp("KeyboardLayout"), advanced: true, ..BASE },
     Setting { key: "rustytsc keyboard type", page: Page::LocalResources, section: "Keyboard", label: "Keyboard type", help: "The kind of keyboard the remote computer is told about", default: Default::Int(4), widget: Widget::Choice(KEYBOARD_TYPE), applies: Applies::FreeRdp("KeyboardType"), advanced: true, ..BASE },
@@ -503,8 +552,8 @@ pub const SETTINGS: &[Setting] = &[
     Setting { key: "rustytsc unicode input", page: Page::LocalResources, section: "Keyboard", label: "Unicode input", help: "Lets the session send characters no key makes", default: ON, applies: Applies::FreeRdp("UnicodeInput"), advanced: true, ..BASE },
     Setting { key: "redirectprinters", page: Page::LocalResources, section: "Local devices and resources", label: "Printers", help: "Print from the remote computer to printers here", default: ON, trust: Trust::Redirection(Redirection::Printers), ..BASE },
     Setting { key: "disableprinterredirection", page: Page::LocalResources, section: "Local devices and resources", label: "Never redirect printers (old key)", help: "An old key that turns printer sharing off", applies: Applies::Rustytsc, advanced: true, ..BASE },
-    Setting { key: "redirectclipboard", page: Page::LocalResources, section: "Local devices and resources", label: "Clipboard", help: "Copy and paste text, pictures and files both ways", default: ON, trust: Trust::Redirection(Redirection::Clipboard), ..BASE },
-    Setting { key: "disableclipboardredirection", page: Page::LocalResources, section: "Local devices and resources", label: "Never redirect the clipboard (old key)", help: "An old key that turns clipboard sharing off", applies: Applies::Rustytsc, advanced: true, ..BASE },
+    Setting { key: "redirectclipboard", page: Page::LocalResources, section: "Local devices and resources", label: "Clipboard", help: "Copy and paste text, pictures and files both ways", default: ON, trust: Trust::Redirection(Redirection::Clipboard), protocols: EVERY, ..BASE },
+    Setting { key: "disableclipboardredirection", page: Page::LocalResources, section: "Local devices and resources", label: "Never redirect the clipboard (old key)", help: "An old key that turns clipboard sharing off", applies: Applies::Rustytsc, advanced: true, protocols: EVERY, ..BASE },
     Setting { key: "redirectsmartcards", page: Page::LocalResources, section: "Local devices and resources", label: "Smart cards", help: "Use smart cards in this computer's readers on the remote computer", default: ON, trust: Trust::Redirection(Redirection::SmartCards), ..BASE },
     Setting { key: "redirectwebauthn", page: Page::LocalResources, section: "Local devices and resources", label: "Security keys (WebAuthn)", help: "Use this computer's security keys and passkeys on the remote computer", default: ON, trust: Trust::Redirection(Redirection::WebAuthn), ..BASE },
     Setting { key: "drivestoredirect", page: Page::LocalResources, section: "Local devices and resources", label: "Drives", help: "Folders to share, or all drives", widget: Widget::Devices(DeviceKind::Drives), trust: Trust::Redirection(Redirection::Drives), ..S },
@@ -534,12 +583,16 @@ pub const SETTINGS: &[Setting] = &[
     Setting { key: "bandwidthautodetect", page: Page::Experience, section: "Performance", label: "Detect bandwidth", help: "Measure the bandwidth when connecting", default: ON, advanced: true, ..BASE },
     Setting { key: "compression", page: Page::Experience, section: "Performance", label: "Compression", help: "Compress the data sent between the computers", default: ON, widget: Widget::Choice(COMPRESSION), advanced: true, ..BASE },
     Setting { key: "videoplaybackmode", page: Page::Experience, section: "Performance", label: "Efficient multimedia streaming", help: "Send video in its own format instead of as redrawn pictures", default: ON, advanced: true, ..BASE },
+    Setting { key: "vnc quality", page: Page::Experience, section: "Picture", label: "Picture quality", help: "Exact, or as JPEG to use less bandwidth", default: Default::Int(10), widget: Widget::Choice(VNC_QUALITY), protocols: VNC, ..BASE },
+    Setting { key: "vnc local cursor", page: Page::Experience, section: "Picture", label: "Draw the pointer on this computer", help: "It follows the mouse at once, in the remote pointer's shape", default: ON, needs: &[Need::Off("vnc view only")], protocols: VNC, ..BASE },
+    Setting { key: "vnc compression", page: Page::Experience, section: "Picture", label: "Compression", help: "How hard the server packs what it sends", default: Default::Int(10), widget: Widget::Choice(VNC_COMPRESSION), advanced: true, protocols: VNC, ..BASE },
+    Setting { key: "vnc encoding", page: Page::Experience, section: "Picture", label: "Encoding", help: "The way of sending the picture asked for first", widget: Widget::Words(VNC_ENCODING), advanced: true, protocols: VNC, ..S },
     Setting { key: "autoreconnection enabled", page: Page::Experience, section: "Connection", label: "Reconnect if the connection is dropped", help: "Try to reconnect after a network break", default: ON, applies: Applies::Rustytsc, ..BASE },
     Setting { key: "autoreconnect max retries", page: Page::Experience, section: "Connection", label: "Reconnect attempts", help: "How many times to try before giving up", default: Default::Int(20), widget: Widget::Number { min: 1, max: 1000, unit: "" }, applies: Applies::Rustytsc, advanced: true, needs: &[Need::On("autoreconnection enabled")], ..BASE },
     Setting { key: "enableworkspacereconnect", page: Page::Experience, section: "Connection", label: "Workspace reconnect", help: "Reconnect the RemoteApp programs of a workspace together", applies: Applies::Ignored("RD Web workspaces aren't supported yet"), advanced: true, ..BASE },
     // Advanced.
     Setting { key: "authentication level", page: Page::Advanced, section: "Server authentication", label: "If server authentication fails", help: "What to do when the remote computer's identity can't be checked", default: Default::Int(2), widget: Widget::Choice(AUTH_LEVEL), trust: Trust::Clamped, ..BASE },
-    Setting { key: "rustytsc certificate fingerprints", page: Page::Advanced, section: "Server authentication", label: "Accept these certificates", help: "sha256:… fingerprints, comma-separated, accepted without asking", option: Some("--cert-fingerprint"), applies: Applies::Rustytsc, trust: Trust::Trusted, advanced: true, ..S },
+    Setting { key: "rustytsc certificate fingerprints", page: Page::Advanced, section: "Server authentication", label: "Accept these certificates", help: "sha256:… fingerprints, comma-separated, accepted without asking", option: Some("--cert-fingerprint"), applies: Applies::Rustytsc, trust: Trust::Trusted, advanced: true, protocols: EVERY, ..S },
     Setting { key: "kdcproxyname", page: Page::Advanced, section: "Kerberos", label: "KDC proxy", help: "Reach the Kerberos KDC through this HTTPS proxy", advanced: true, ..S },
     Setting { key: "rustytsc kerberos realm", page: Page::Advanced, section: "Kerberos", label: "Realm", help: "The Kerberos realm to sign in to, such as EXAMPLE.COM", applies: Applies::FreeRdp("KerberosRealm"), trust: Trust::Trusted, advanced: true, ..S },
     Setting { key: "rustytsc kerberos kdc", page: Page::Advanced, section: "Kerberos", label: "KDC URL", help: "The Kerberos server (KDC) to use, as a URL", applies: Applies::FreeRdp("KerberosKdcUrl"), trust: Trust::Trusted, advanced: true, ..S },
@@ -578,6 +631,8 @@ pub const SETTINGS: &[Setting] = &[
     Setting { key: "remoteappmousemoveinject", page: Page::RemoteApp, section: "Program", label: "Inject mouse moves", help: "Send pointer moves to RemoteApp windows as input", applies: Applies::Ignored("not in FreeRDP"), advanced: true, needs: &[Need::On("remoteapplicationmode")], ..BASE },
     Setting { key: "workspace id", page: Page::RemoteApp, section: "Program", label: "Workspace", help: "", widget: Widget::Hidden, applies: Applies::Ignored("RD Web feeds aren't supported yet"), ..S },
     // Security.
+    Setting { key: "vnc security", page: Page::Security, section: "Sign-in", label: "Encryption", help: "Whether a server without it is connected to", widget: Widget::Choice(VNC_SECURITY), protocols: VNC, ..BASE },
+    Setting { key: "vnc allow none", page: Page::Security, section: "Sign-in", label: "Connect to a server that asks for no sign-in", help: "For a server set up without a password", trust: Trust::Trusted, protocols: VNC, ..BASE },
     Setting { key: "enablecredsspsupport", page: Page::Security, section: "Sign-in", label: "Network Level Authentication (CredSSP)", help: "Sign in before the session starts (Network Level Authentication)", default: ON, trust: Trust::Trusted, advanced: true, ..BASE },
     Setting { key: "negotiate security layer", page: Page::Security, section: "Sign-in", label: "Security layer", help: "Agree on the protection with the computer, or start with the strongest one turned on", default: ON, widget: Widget::Choice(SECURITY_LAYER), trust: Trust::Trusted, advanced: true, ..BASE },
     Setting { key: "enablerdsaadauth", page: Page::Security, section: "Sign-in", label: "Microsoft Entra ID sign-in", help: "Sign in with a Microsoft Entra ID account", advanced: true, ..BASE },
@@ -611,7 +666,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting { key: "rustytsc proxy user", page: Page::Network, section: "Proxy", label: "Proxy user name", help: "The user name for the proxy, if it asks for one", applies: Applies::FreeRdp("ProxyUsername"), trust: Trust::Trusted, advanced: true, needs: &[Need::Not("rustytsc proxy type", &[0])], ..S },
     Setting { key: "rustytsc client name", page: Page::Network, section: "Identity", label: "Client name", help: "How the server names this computer (15 characters at most); empty for its host name", applies: Applies::FreeRdp("ClientHostname"), advanced: true, ..S },
     // Graphics.
-    Setting { key: "rustytsc renderer", page: Page::Codecs, section: "Drawing", label: "Renderer", help: "Draw with the GPU, or on the CPU", default: Default::Str("gpu"), widget: Widget::Words(RENDERER), option: Some("--renderer"), applies: Applies::Rustytsc, advanced: true, ..S },
+    Setting { key: "rustytsc renderer", page: Page::Codecs, section: "Drawing", label: "Renderer", help: "Draw with the GPU, or on the CPU", default: Default::Str("gpu"), widget: Widget::Words(RENDERER), option: Some("--renderer"), applies: Applies::Rustytsc, advanced: true, protocols: EVERY, ..S },
     Setting { key: "rustytsc decoder", page: Page::Codecs, section: "Drawing", label: "H.264 decoder", help: "Decode H.264 video on the GPU or the CPU", default: Default::Str("auto"), widget: Widget::Words(DECODER), option: Some("--decoder"), applies: Applies::Rustytsc, advanced: true, needs: &[Need::On("rustytsc graphics pipeline"), Need::On("rustytsc h264")], ..S },
     Setting { key: "rustytsc graphics pipeline", page: Page::Codecs, section: "Codecs", label: "Graphics pipeline (GFX)", help: "Needed for H.264 and the other modern codecs", default: ON, applies: Applies::FreeRdp("SupportGraphicsPipeline"), advanced: true, ..BASE },
     Setting { key: "rustytsc h264", page: Page::Codecs, section: "Codecs", label: "H.264 (AVC420)", help: "Accept H.264 video from the graphics pipeline", default: ON, applies: Applies::FreeRdp("GfxH264"), advanced: true, needs: &[Need::On("rustytsc graphics pipeline")], ..BASE },
@@ -627,10 +682,10 @@ pub const SETTINGS: &[Setting] = &[
     Setting { key: "rustytsc frame acknowledge", page: Page::Codecs, section: "Codecs", label: "Frames in flight", help: "How many frames the server may send ahead of what is shown; 0 for no limit", default: Default::Int(2), widget: Widget::Number { min: 0, max: 30, unit: "" }, applies: Applies::FreeRdp("FrameAcknowledge"), advanced: true, needs: &[Need::On("rustytsc graphics pipeline")], ..BASE },
     Setting { key: "rustytsc suppress output", page: Page::Codecs, section: "Codecs", label: "Pause drawing while minimized", help: "Tell the computer to stop drawing while the window is minimized or hidden, or its tab isn't shown", default: ON, applies: Applies::FreeRdp("SuppressOutput"), advanced: true, ..BASE },
     // Diagnostics.
-    Setting { key: "rustytsc debug", page: Page::Diagnostics, section: "Logging", label: "Debug topics", help: "clip, audio, stats, window, frames, rail, host, cursor, vnc, comma-separated", option: Some("--debug"), applies: Applies::Rustytsc, trust: Trust::Trusted, advanced: true, ..S },
+    Setting { key: "rustytsc debug", page: Page::Diagnostics, section: "Logging", label: "Debug topics", help: "clip, audio, stats, window, frames, rail, host, cursor, vnc, comma-separated", option: Some("--debug"), applies: Applies::Rustytsc, trust: Trust::Trusted, advanced: true, protocols: EVERY, ..S },
     Setting { key: "rustytsc log level", page: Page::Diagnostics, section: "Logging", label: "FreeRDP log level", help: "How much FreeRDP writes to the log", widget: Widget::Words(LOG_LEVEL), option: Some("--log-level"), applies: Applies::Rustytsc, trust: Trust::Trusted, advanced: true, ..S },
     Setting { key: "rustytsc log filter", page: Page::Diagnostics, section: "Logging", label: "FreeRDP log filter", help: "Such as com.freerdp.channels.rdpsnd.*:DEBUG", option: Some("--log-filter"), applies: Applies::Rustytsc, trust: Trust::Trusted, advanced: true, ..S },
-    Setting { key: "rustytsc log file", page: Page::Diagnostics, section: "Logging", label: "Log file", help: "Instead of the session's log", widget: Widget::Path, option: Some("--log-file"), applies: Applies::Rustytsc, trust: Trust::Trusted, advanced: true, ..S },
+    Setting { key: "rustytsc log file", page: Page::Diagnostics, section: "Logging", label: "Log file", help: "Instead of the session's log", widget: Widget::Path, option: Some("--log-file"), applies: Applies::Rustytsc, trust: Trust::Trusted, advanced: true, protocols: EVERY, ..S },
 ];
 
 /// The setting for `key`, in any case.
@@ -677,6 +732,31 @@ mod tests {
                 assert!(s.applies_to(*p), "{}", s.key);
             }
         }
+        // A row never waits on one its protocol doesn't show: it would stay grey with
+        // nothing in sight to turn it on.
+        fn keys(n: &Need, out: &mut Vec<&'static str>) {
+            match *n {
+                Need::On(k) | Need::Off(k) | Need::Is(k, _) | Need::Not(k, _) => out.push(k),
+                Need::Any(all) => all.iter().for_each(|n| keys(n, out)),
+            }
+        }
+        for s in SETTINGS {
+            let mut on = Vec::new();
+            s.needs.iter().for_each(|n| keys(n, &mut on));
+            for k in on {
+                let other = find(k).unwrap_or_else(|| panic!("{} needs {k}, which isn't a setting", s.key));
+                for p in s.protocols {
+                    assert!(other.applies_to(*p), "{} is shown for {p:?} and needs {k}, which isn't", s.key);
+                }
+            }
+        }
+        // VNC's own keys begin with its name, as ours begin with `rustytsc `; the rows
+        // every protocol has are the ones the session reads before it knows which.
+        for s in SETTINGS {
+            assert_eq!(s.key.starts_with("vnc "), s.protocols == VNC, "{}", s.key);
+        }
+        assert!(find(PROTOCOL_KEY).unwrap().applies_to(Protocol::Vnc) && find("full address").unwrap().applies_to(Protocol::Vnc));
+        assert!(!find("gatewayhostname").unwrap().applies_to(Protocol::Vnc) && !find("vnc quality").unwrap().applies_to(Protocol::Rdp));
         // A file that names no protocol is RDP's.
         let rdp = Protocol::of_file(&RdpFile::parse_str("full address:s:host\n"));
         assert!(find("full address").unwrap().applies_to(rdp));
@@ -827,6 +907,26 @@ mod tests {
         }
         assert!(found.is_empty(), "interface code names a protocol: {found:#?}");
         assert_eq!(glue_seen.len(), GLUE.len(), "a glue file is gone: {glue_seen:?}");
+    }
+
+    #[test]
+    fn a_connection_is_made_another_protocols() {
+        let made = |text: &str, p: Protocol| {
+            let mut f = RdpFile::parse_str(text);
+            p.set_in(&mut f);
+            assert_eq!(Protocol::of_file(&f), p, "{text:?}");
+            f.to_text().replace("\r\n", "\n")
+        };
+        // VNC is named by the key; the address stays as it was typed.
+        assert_eq!(made("full address:s:host:5901\n", Protocol::Vnc), "full address:s:host:5901\nrustytsc protocol:s:vnc\n");
+        assert_eq!(made("full address:s:vnc://host\n", Protocol::Vnc), "full address:s:vnc://host\nrustytsc protocol:s:vnc\n");
+        assert_eq!(made("", Protocol::Vnc), "rustytsc protocol:s:vnc\n");
+        // RDP has no key (mstsc's files have none), and no other protocol's name in the address.
+        assert_eq!(made("rustytsc protocol:s:vnc\nfull address:s:vnc://host:5901\naudiomode:i:2\n", Protocol::Rdp), "full address:s:host:5901\naudiomode:i:2\n");
+        assert_eq!(made("full address:s:VNC://host\n", Protocol::Rdp), "full address:s:host\n");
+        assert_eq!(made("full address:s:host\n", Protocol::Rdp), "full address:s:host\n");
+        // The other protocol's settings stay, for when it comes back.
+        assert!(made("vnc quality:i:5\nfull address:s:vnc://h\n", Protocol::Rdp).contains("vnc quality:i:5"));
     }
 
     #[test]
@@ -982,6 +1082,8 @@ mod tests {
                 (Widget::Words(o), Str, Default::Str(d)) => assert!(o.iter().any(|(v, _)| *v == d), "{}: default {d:?} isn't a choice", s.key),
                 (Widget::Text | Widget::Path | Widget::Devices(_) | Widget::Monitors | Widget::Hidden, Str, Default::Str(_)) => {}
                 (Widget::Size | Widget::Speed | Widget::Part | Widget::Hidden, Int, Default::Int(_)) => {}
+                // The default is the protocol of a file that names none.
+                (Widget::Protocol, Str, Default::Str(d)) => assert_eq!(Protocol::from_name(d), Some(Protocol::of_file(&RdpFile::new())), "{}", s.key),
                 (w, t, d) => panic!("{}: {w:?} with {t:?} and {d:?}", s.key),
             }
         }
