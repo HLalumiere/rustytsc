@@ -1,6 +1,6 @@
 //! A running connection, as the session sees it whatever its protocol.
 
-use crate::{ClipFormat, InputEvent};
+use crate::{Capabilities, ClipFormat, InputEvent};
 
 /// One running connection of a protocol module: what the session asks of it. The module
 /// runs the connection on its own threads; every call here only queues work for them,
@@ -13,6 +13,11 @@ use crate::{ClipFormat, InputEvent};
 /// A call the connection's server can't serve (a resize on a fixed desktop) is dropped
 /// by the module: the session doesn't ask first.
 pub trait Backend: Send {
+    /// What this connection can do, as far as the module knows at the start. A module
+    /// whose server decides (a desktop that can't be resized) says so again through its
+    /// glue once it knows.
+    fn capabilities(&self) -> Capabilities;
+
     /// Queue an input event.
     fn send(&self, ev: InputEvent) -> bool;
 

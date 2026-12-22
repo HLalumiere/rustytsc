@@ -424,7 +424,9 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
     let audio = (opts.audio_backend == cli::AudioBackend::Native)
         .then(|| (opts.audio_latency.unwrap_or(audio::DEFAULT_TARGET_MS), shared.audio.clone()));
     let bridge = Bridge { shared: shared.clone(), tx, allow_store: !opts.public, pinned: !opts.cert_fingerprints.is_empty(), authentication_level: settings.get_u32(U::FreeRDP_AuthenticationLevel), attempts: Default::default(), keyring: bridge::KeyringState { allowed: !opts.public, always_prompt: opts.prompt || cfg.security.prompt_for_credentials, ..Default::default() }, cursors: Default::default(), audio, audio_quality, location: opts.location.map(|(latitude, longitude, altitude)| freerdp::Position { latitude, longitude, altitude }), gateway: Default::default() };
-    app.session = Some(Box::new(Session::start(settings, bridge).map_err(|e| format!("session: {e}"))?));
+    let session = Session::start(settings, bridge).map_err(|e| format!("session: {e}"))?;
+    app.set_capabilities(remote::Backend::capabilities(&session));
+    app.session = Some(Box::new(session));
 
     WaylandSource::new(conn, queue).insert(event_loop.handle()).map_err(|e| format!("event loop: {e}"))?;
     event_loop

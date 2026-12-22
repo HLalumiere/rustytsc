@@ -215,6 +215,10 @@ impl SessionHandle {
 /// this. What only RDP has (RemoteApp, file copy, statistics for now) stays on the
 /// handle itself, reached through [`as_any`](remote::Backend::as_any).
 impl remote::Backend for SessionHandle {
+    fn capabilities(&self) -> remote::Capabilities {
+        remote::Capabilities::ALL
+    }
+
     fn send(&self, ev: InputEvent) -> bool {
         SessionHandle::send(self, ev)
     }
@@ -1588,6 +1592,7 @@ mod tests {
         let (tx, rx) = channel();
         let b: Box<dyn remote::Backend> = Box::new(Session::start(settings_for("127.0.0.1", 1), Recorder(tx)).unwrap());
         assert!(b.as_any().downcast_ref::<SessionHandle>().is_some());
+        assert_eq!(b.capabilities(), remote::Capabilities::ALL);
         // Calls through the trait reach the handle: a disconnect ends the session (here
         // the refused connection may end it first), and join waits for its thread.
         b.disconnect();

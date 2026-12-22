@@ -36,6 +36,10 @@ pub struct Manager {
     right: gtk::Stack,
     /// Sessions shown in tabs.
     tabs: adw::TabView,
+    /// The tab buttons' scaling menu, and what the connection it was filled for can do:
+    /// it follows the tab shown.
+    tab_scaling: gio::Menu,
+    tab_scaling_for: Cell<hostproto::Capabilities>,
     /// Closing with tabs open was answered: the window may close.
     close_answered: Cell<bool>,
     me: Weak<Manager>,
@@ -110,6 +114,8 @@ impl Manager {
             rows: Default::default(),
             right: gtk::Stack::new(),
             tabs: adw::TabView::new(),
+            tab_scaling: crate::session_window::scaling_menu("win.tab-scaling", hostproto::Capabilities::ALL),
+            tab_scaling_for: Cell::new(hostproto::Capabilities::ALL),
             close_answered: Cell::new(false),
             me: me.clone(),
         });
@@ -1128,6 +1134,12 @@ impl Manager {
                 m.refresh_tab_buttons();
             }
         });
+        let me = self.me.clone();
+        v.on_capabilities(move |_| {
+            if let Some(m) = me.upgrade() {
+                m.refresh_tab_buttons();
+            }
+        });
         page.set_loading(!v.has_picture());
         // SAFETY: read back in the close handler with the same type.
         unsafe { holder.set_data("viewport", v.clone()) };
@@ -1255,7 +1267,7 @@ impl Manager {
         let scaling = gtk::MenuButton::builder()
             .icon_name("zoom-fit-best-symbolic")
             .tooltip_text("How the remote desktop fits the tab")
-            .menu_model(&crate::session_window::scaling_menu("win.tab-scaling"))
+            .menu_model(&self.tab_scaling)
             .build();
         scaling.add_css_class("flat");
         crate::surfaces::hook_popovers(scaling.upcast_ref());
@@ -1280,6 +1292,11 @@ impl Manager {
             self.win.action_set_enabled(name, several);
         }
         let Some(v) = v else { return };
+        // The scaling choices are the shown tab's connection's.
+        let caps = v.capabilities();
+        if self.tab_scaling_for.replace(caps) != caps {
+            crate::session_window::fill_scaling_menu(&self.tab_scaling, "win.tab-scaling", caps);
+        }
         if let Some(a) = self.win.lookup_action("tab-statistics").and_downcast::<gio::SimpleAction>() {
             a.set_state(&v.stats_shown().to_variant());
         }

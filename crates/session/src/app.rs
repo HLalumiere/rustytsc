@@ -225,6 +225,9 @@ pub struct App {
     /// Show the bar in fullscreen (`displayconnectionbar`).
     /// Keep the remote desktop the window's size (`dynamic resolution`, no smart sizing).
     pub dynamic_resolution: bool,
+    /// What the connection can do (everything until its module says: see
+    /// [`App::set_capabilities`]).
+    pub caps: remote::Capabilities,
     /// Pending dynamic-resolution request (see `resize.rs`).
     resize_timer: Option<smithay_client_toolkit::reexports::calloop::RegistrationToken>,
     /// What was asked of the server, and what it answered.
@@ -415,6 +418,7 @@ impl App {
             bar: None,
             perf: Default::default(),
             dynamic_resolution: true,
+            caps: remote::Capabilities::ALL,
             resize_timer: None,
             resize_asked: Default::default(),
             hotplug: None,

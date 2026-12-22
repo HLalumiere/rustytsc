@@ -10,6 +10,7 @@
 //! module. This crate depends on no protocol library and on nothing of the desktop.
 //!
 //! * [`Backend`]: a running connection, as the session controls it.
+//! * [`Capabilities`]: what a connection can do; the interface hides what it can't.
 //! * [`InputEvent`], [`MouseButton`]: keyboard and mouse for the remote side.
 //! * [`GfxOp`], [`GfxFrame`]: the remote picture as steps for the GPU.
 //! * [`PointerUpdate`], [`PointerImage`]: the remote pointer's shapes.
@@ -19,6 +20,7 @@
 //! * [`Timing`]: time spent in a stage, for the session's debug statistics.
 
 mod backend;
+mod capabilities;
 mod clipboard;
 mod end;
 mod gfx;
@@ -28,6 +30,7 @@ mod prompt;
 mod timing;
 
 pub use backend::Backend;
+pub use capabilities::Capabilities;
 pub use clipboard::{ClipFormat, ClipboardEvent};
 pub use end::EndReason;
 pub use gfx::{GfxFrame, GfxOp, MAX_BATCH_BYTES};

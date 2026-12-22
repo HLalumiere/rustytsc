@@ -16,7 +16,7 @@ use std::rc::{Rc, Weak};
 use glow::HasContext;
 use gtk::prelude::*;
 use gtk::{gdk, glib};
-use hostproto::{shm, Channel, Locks, Rect, Scaling, ToApp, ToSession};
+use hostproto::{shm, Capabilities, Channel, Locks, Rect, Scaling, ToApp, ToSession};
 
 const VERTEX: &str = "#version 300 es
 out vec2 uv;
@@ -57,6 +57,7 @@ type MonitorFn = Box<dyn Fn(u32, u32)>;
 type StatsFn = Box<dyn Fn(bool)>;
 /// Called with how the desktop fits the view.
 type ScalingFn = Box<dyn Fn(Scaling)>;
+type CapabilitiesFn = Box<dyn Fn(Capabilities)>;
 
 /// `RUSTYTSC_TAB_STATS=1`: a `tab perf:` line every this often (to compare a tab with the
 /// session's own window; scripts/compare-tab.sh).
@@ -170,6 +171,9 @@ struct Inner {
     on_monitor: RefCell<Option<MonitorFn>>,
     scaling: Cell<Scaling>,
     on_scaling: RefCell<Option<ScalingFn>>,
+    /// What the connection can do, as the session last said (everything until it says).
+    capabilities: Cell<Capabilities>,
+    on_capabilities: RefCell<Option<CapabilitiesFn>>,
     /// Pastes of the remote clipboard waiting for the session's data, oldest first.
     clip_waits: RefCell<Vec<ClipWait>>,
     /// The compositor's shortcuts go to the session while we have focus (`keyboardhook:i:1`).
@@ -262,6 +266,8 @@ impl Viewport {
             on_monitor: RefCell::new(None),
             scaling: Cell::new(Scaling::Resize),
             on_scaling: RefCell::new(None),
+            capabilities: Cell::new(Capabilities::ALL),
+            on_capabilities: RefCell::new(None),
             clip_waits: RefCell::new(Vec::new()),
             capture: Cell::new(false),
             focused: Cell::new(false),
@@ -401,6 +407,16 @@ impl Viewport {
     /// Called when the scaling changes.
     pub fn on_scaling(&self, f: impl Fn(Scaling) + 'static) {
         *self.inner.on_scaling.borrow_mut() = Some(Box::new(f));
+    }
+
+    /// What the connection can do, as the session last said: menus hide what it can't.
+    pub fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities.get()
+    }
+
+    /// Called when what the connection can do changes.
+    pub fn on_capabilities(&self, f: impl Fn(Capabilities) + 'static) {
+        *self.inner.on_capabilities.borrow_mut() = Some(Box::new(f));
     }
 
     /// Show the next (`true`) or previous remote monitor.
@@ -707,6 +723,13 @@ impl Viewport {
                 inner.monitor.set((count > 1).then_some((index, count, width, height)));
                 if let Some(f) = inner.on_monitor.borrow().as_ref() {
                     f(index, count);
+                }
+            }
+            ToApp::Capabilities(c) => {
+                if inner.capabilities.replace(c) != c {
+                    if let Some(f) = inner.on_capabilities.borrow().as_ref() {
+                        f(c);
+                    }
                 }
             }
             ToApp::Shortcuts(on) => {

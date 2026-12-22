@@ -847,6 +847,7 @@ name = "hostproto"
 version = "1.0.2"
 dependencies = [
  "libc",
+ "remote",
  "thiserror",
 ]
 
