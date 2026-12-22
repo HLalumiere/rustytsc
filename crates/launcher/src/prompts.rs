@@ -86,7 +86,7 @@ fn credentials_text(kind: AuthKind, host: &str, retry: bool) -> (&'static str, S
 }
 
 /// What the dialogs say of a session that won't be encrypted.
-const NOT_ENCRYPTED: &str = "This connection is not encrypted. What you see and type can be read, and changed, by others on the network.";
+pub(crate) const NOT_ENCRYPTED: &str = "This connection is not encrypted. What you see and type can be read, and changed, by others on the network.";
 
 /// And of one that is encrypted with a server nobody checked.
 const NOT_CHECKED: &str = "This connection is encrypted, but the server doesn't show who it is. Someone on the network who takes its place can read, and change, what you see and type.";

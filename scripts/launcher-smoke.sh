@@ -25,6 +25,10 @@
 #        session its protocol, and an RDP connection beside it stays RDP; other
 #        programs' files (TigerVNC's .vnc, Remmina's .remmina) come in by --import, and
 #        a .vnc file opens in the dialog as a new VNC connection;
+#   V4   a VNC server on this machine (TigerVNC's Xvnc; skipped without it) from the
+#        app: its password asked for in the app, the desktop in a tab, the tab's sign
+#        for a connection that isn't encrypted; with the password saved in the
+#        directory nobody is asked, and its own window's title says "Not encrypted";
 #   V3   (V5's too) the command line: rustytsc vnc://host:port, a .rustytsc file (as a
 #        file:// link too), a viewer's .vnc file, and a file rustytsc can't use;
 #   U5   a computer that can't be found: the error dialog, OK ends the app;
@@ -81,6 +85,9 @@ source "$ROOT/tests/smoke/sample-server.sh"
 
 pass() { echo "PASS: $*"; }
 fail() { echo "FAIL: $*"; FAILED=1; }
+# V4's VNC server (TigerVNC's Xvnc on a display of its own), if it runs.
+LVNC_DISPLAY=${LVNC_DISPLAY:-76}
+stop_vnc() { [ -n "${LVNC_PID:-}" ] && kill "$LVNC_PID" 2> /dev/null; LVNC_PID=; }
 for f in "$BIN/rustytsc" "$BIN/rustytsc-session" "$FAKE"; do
     [ -x "$f" ] || { echo "$f is missing: scripts/cargo.sh build -p rustytsc --bins --examples -p rustytsc-session"; exit 2; }
 done
@@ -98,6 +105,7 @@ stop() {
     smoke_term "^$BIN/rustytsc( |$)"
     smoke_term "^($BIN/rustytsc-session|$FAKE) "
     smoke_kill KILL "$OURS"
+    stop_vnc
     smoke_stop_server
     smoke_stop_sway
 }
@@ -839,6 +847,78 @@ case_V3() {
     clean_log
 }
 
+# V4: a VNC connection from the app, on a real server here.
+case_V4() {
+    local tool i port=$(( 5900 + LVNC_DISPLAY ))
+    for tool in Xtigervnc vncpasswd xsetroot; do
+        command -v "$tool" > /dev/null || { echo "SKIP: V4: no $tool (tigervnc-standalone-server, x11-xserver-utils): a VNC connection from the app isn't checked"; return; }
+    done
+    case_dirs V4 no-certificate
+    printf 'smoke123\n' | vncpasswd -f > "$W/V4/passwd" 2> /dev/null
+    chmod 600 "$W/V4/passwd"
+    env -u WAYLAND_DISPLAY Xtigervnc ":$LVNC_DISPLAY" -rfbport "$port" -localhost=1 -geometry 800x600 -depth 24 -desktop "smoke desktop" -noreset \
+        -SecurityTypes VncAuth -PasswordFile "$W/V4/passwd" > "$W/V4/xvnc.log" 2>&1 &
+    LVNC_PID=$!
+    for i in $(seq 50); do env -u WAYLAND_DISPLAY DISPLAY=":$LVNC_DISPLAY" xsetroot -solid '#205080' 2> /dev/null && break; sleep 0.1; done
+    if kill -0 "$LVNC_PID" 2> /dev/null; then
+        v4_from_the_app "$port"
+    else
+        fail "V4: Xvnc didn't start: $(tail -2 "$W/V4/xvnc.log" | tr '\n' ';')"
+    fi
+    stop_vnc
+}
+v4_from_the_app() {
+    local m
+    printf 'rustytsc protocol:s:vnc\r\nfull address:s:127.0.0.1:%s\r\nscreen mode id:i:1\r\n' "$1" > "$W/V4/wall.rustytsc"
+    in_case "$BIN/rustytsc" --import="$W/V4/wall.rustytsc" < /dev/null > "$W/V4/import.log" 2>&1
+    grep -aq "1 connection added." "$W/V4/import.log" || { fail "V4: the import:"; cat "$W/V4/import.log"; return; }
+    start_app --manager
+    if ! wait_title '^rustytsc - Connection Manager$' 15; then fail "V4: no manager"; return; fi
+    sleep 1
+    m=$(bus_path lock) || { fail "V4: the manager's actions aren't on the bus"; return; }
+    # In a tab (the row's double click): the server has no accounts, so its password
+    # alone is asked for, in the app.
+    click 100 114 2
+    if ! wait_line "session 1: asks for credentials (a password)" 30; then fail "V4: session 1 doesn't ask for a password"; tail -5 "$LOG"; picture 1-not-asked; return; fi
+    pass "V4: in a tab, the server's password is asked for in the app, and no user name"
+    sleep 1; picture 1-asked
+    type_text smoke123; key 28
+    wait_line "session 1: connected" 30 && pass "V4: answered, it signs in" || { fail "V4: session 1 didn't connect"; tail -5 "$LOG"; picture 2-not-connected; return; }
+    sleep 2
+    ppm 2-tab; picture 2-tab
+    check "V4: the server's desktop shows in the tab" $PIX "$W/V4/2-tab.ppm" near 700 300 1300 800 32 80 128 6 0.95
+    [ "$(app_windows | cut -d'|' -f5-)" = "rustytsc - Connection Manager" ] && pass "V4: in the manager's window" || fail "V4: windows: $(titles | tr '\n' ';')"
+    click 1320 68
+    wait_line "session 1: exited (status 0)" 15 && pass "V4: the tab's ✕ ends it (exit 0)" || { fail "V4: the tab's ✕ didn't end session 1: $(grep -a "^session 1: \(exited\|still\)" "$LOG" | tr '\n' ';')"; picture 3-close-missed; return; }
+    # The password saved with the entry (its editor opens on the computer; the
+    # password is two rows on).
+    act "$m" edit
+    wait_title '^rustytsc - wall$' 10 || { fail "V4: wall's editor didn't open"; return; }
+    sleep 1; picture 3-editor
+    key 15 15; type_text smoke123; sleep 0.3
+    picture 4-typed
+    alt 31                              # _Save
+    wait_gone '^rustytsc - wall$' 10 || { fail "V4: wall's editor didn't close on Save"; picture 5-not-saved; return; }
+    sleep 1
+    # In a window of its own: nobody is asked, and the title says what the tab's sign did.
+    act "$m" connect-window
+    if wait_line "session 2: connected" 30; then
+        want "session 2: signs in with the directory's account"
+        never "session 2: asks for credentials"
+        wait_title '^Not encrypted - wall - rustytsc$' 10 && pass "V4: its own window's title says it isn't encrypted" || fail "V4: windows: $(titles | tr '\n' ';')"
+        sleep 1; ppm 6-window; picture 6-window
+        check "V4: the server's desktop shows in it" $PIX "$W/V4/6-window.ppm" near 900 200 1500 900 32 80 128 6 0.95
+        close_session
+        wait_line "session 2: exited (status 0)" 15 && pass "V4: closing the window ends it (exit 0)" || fail "V4: session 2: $(grep -a "^session 2: \(exited\|still\)" "$LOG" | tr '\n' ';')"
+    else
+        fail "V4: session 2 didn't connect"; tail -5 "$LOG"; picture 6-not-connected
+    fi
+    swaymsg '[title="^rustytsc - Connection Manager$"] kill' > /dev/null
+    ends 15
+    never "error shown:"
+    clean_log
+}
+
 # R16: Connect in an entry's editor leaves Default.rdp, recent and saved-files alone.
 case_R16() {
     case_dirs R16
@@ -1514,7 +1594,7 @@ case_U10() {
 }
 
 
-for c in U13 R21 U28 U11 R15 V1 V2 V3 R16 U5 U4 U24 U2 U3 U1 U9 U18 U20 R7 U10 U7; do
+for c in U13 R21 U28 U11 R15 V1 V2 V3 R16 U5 U4 U24 U2 U3 U1 U9 U18 U20 R7 U10 V4 U7; do
     run $c || continue
     echo "--- $c"
     APP= LOG=/dev/null

@@ -36,7 +36,7 @@ pub enum Account {
 /// The protocol `n`'s own settings name, as a file with them would
 /// ([`Protocol::of_file`]): its key, else (`address`: a connection's) what its address
 /// begins with. `None` when they name none.
-fn named(n: &Node, address: bool) -> Option<Protocol> {
+pub(crate) fn named(n: &Node, address: bool) -> Option<Protocol> {
     let text = |k: &str| match n.settings.get(k) {
         Some(Value::Str(s)) => Some(s.trim()).filter(|s| !s.is_empty()),
         _ => None,
@@ -124,14 +124,35 @@ fn gathered(dir: &Directory, id: NodeId, every: bool) -> BTreeMap<String, (Value
     out
 }
 
-/// The account `id` signs in with, and where it comes from.
+/// The account `id` signs in with, and where it comes from: its own, else that of the
+/// nearest group that has one. A connection takes a group's only when the group is of
+/// the connection's protocol ([`protocol`]): an account is for the kind of computer its
+/// group holds, and its password never goes to a server of another kind, which may
+/// guard it less well (a Windows account's, to a VNC server on a connection that isn't
+/// encrypted).
 pub fn credentials(dir: &Directory, id: NodeId, which: Account) -> Option<(&Credentials, Origin)> {
-    dir.chain(id).into_iter().find_map(|n| {
+    account(dir, id, which, true)
+}
+
+/// [`credentials`] without `id`'s own account: what it would sign in with if it had
+/// none, for its editor to name.
+pub fn credentials_above(dir: &Directory, id: NodeId, which: Account) -> Option<(&Credentials, Origin)> {
+    account(dir, id, which, false)
+}
+
+fn account(dir: &Directory, id: NodeId, which: Account, own: bool) -> Option<(&Credentials, Origin)> {
+    let of = connection(dir, id);
+    let chain = dir.chain(id);
+    chain.iter().enumerate().find_map(|(i, n)| {
         let c = match which {
             Account::Server => n.server.as_ref(),
             Account::Gateway => n.gateway.as_ref(),
         }?;
-        Some((c, if n.id == id { Origin::Here } else { Origin::From(n.id) }))
+        if n.id == id {
+            return own.then_some((c, Origin::Here));
+        }
+        let group = chain[i..].iter().find_map(|g| named(g, false)).unwrap_or_default();
+        of.is_none_or(|p| p == group).then_some((c, Origin::From(n.id)))
     })
 }
 
@@ -303,6 +324,40 @@ mod tests {
         assert_eq!(setting(&d, web, "gatewayhostname").unwrap().1, Origin::From(prod));
         d.move_to(web, d.root, 0).unwrap();
         assert_eq!(setting(&d, web, "gatewayhostname"), Some((Value::Str(String::new()), Origin::Default)));
+    }
+
+    #[test]
+    fn a_groups_account_is_for_its_own_protocols_connections() {
+        let other = Protocol::ALL[1];
+        let (mut d, prod, eu, web) = tree();
+        let root = d.root;
+        // root (the first protocol's, account A) > Production (the other's, account P) > EU > web01.
+        d.get_mut(root).unwrap().server = Some(creds("A", "a"));
+        d.get_mut(prod).unwrap().server = Some(creds("P", "p"));
+        d.get_mut(prod).unwrap().gateway = Some(creds("G", "g"));
+        d.get_mut(prod).unwrap().settings.insert(PROTOCOL_KEY.into(), Value::Str(other.name().into()));
+        let wall = d.add(eu, Kind::Connection, "wall").unwrap();
+        d.get_mut(wall).unwrap().settings.insert(PROTOCOL_KEY.into(), Value::Str(other.name().into()));
+        let who = |d: &Directory, id, which| credentials(d, id, which).map(|(c, o)| (c.user.clone(), o));
+        // web01 is of the first protocol: Production's accounts pass it by, the root's reaches it.
+        assert_eq!(who(&d, web, Account::Server), Some(("A".into(), Origin::From(root))));
+        assert_eq!(who(&d, web, Account::Gateway), None);
+        assert_eq!(to_rdp(&d, web).get_str("username"), Some("A"));
+        // wall is of Production's: it takes Production's, through EU, which names none.
+        assert_eq!(who(&d, wall, Account::Server), Some(("P".into(), Origin::From(prod))));
+        assert_eq!(who(&d, wall, Account::Gateway), Some(("G".into(), Origin::From(prod))));
+        // Without Production's, the root's is not for it: it has none, and is asked.
+        d.get_mut(prod).unwrap().server = None;
+        assert_eq!(who(&d, wall, Account::Server), None);
+        assert_eq!(to_rdp(&d, wall).get_str("username"), None);
+        // Its own is its own whatever its groups are; above it there is still none.
+        d.get_mut(wall).unwrap().server = Some(creds("W", "w"));
+        assert_eq!(who(&d, wall, Account::Server), Some(("W".into(), Origin::Here)));
+        assert_eq!(credentials_above(&d, wall, Account::Server), None);
+        assert_eq!(credentials_above(&d, web, Account::Server).map(|(c, o)| (c.user.clone(), o)), Some(("A".into(), Origin::From(root))));
+        // A group is shown the nearest account above it, whatever its protocol.
+        assert_eq!(who(&d, eu, Account::Gateway), Some(("G".into(), Origin::From(prod))));
+        assert_eq!(who(&d, eu, Account::Server), Some(("A".into(), Origin::From(root))));
     }
 
     #[test]

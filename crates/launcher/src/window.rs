@@ -359,7 +359,8 @@ impl Dialog {
                             from.insert(k, gname);
                         }
                     }
-                    if let Some((_, o)) = resolve::credentials(&s.dir, p, Account::Server) {
+                    // (As the entry would get it: a connection, only from a group of its protocol.)
+                    if let Some((_, o)) = resolve::credentials_above(&s.dir, node, Account::Server) {
                         let g = if let resolve::Origin::From(g) = o { g } else { p };
                         let gname = if g == s.dir.root { "the directory's defaults".to_string() } else { s.dir.get(g).map(|g| format!("“{}”", g.name)).unwrap_or_default() };
                         from.insert("username".into(), gname);

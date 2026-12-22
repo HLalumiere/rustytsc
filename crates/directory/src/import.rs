@@ -505,18 +505,32 @@ pub fn restrict(other: &Directory, allowed: &[Redirection]) -> Directory {
 /// (as [`resolve::credentials`] finds them), in one walk down from the root: resolving
 /// each connection's chain apart would take time growing with connections times depth.
 fn connection_accounts(dir: &Directory) -> Vec<(NodeId, Option<&Credentials>, Option<&Credentials>)> {
+    use rdpfile::catalog::Protocol;
+    // Above an entry: for each protocol, the nearest account of a group of that protocol
+    // (a group's account is for its own protocol's connections).
+    type Above<'a> = Vec<(Protocol, &'a Credentials)>;
     let kids = dir.child_lists();
     let mut out = Vec::new();
-    let mut stack = vec![(dir.root, None, None)];
-    while let Some((id, above_server, above_gateway)) = stack.pop() {
+    let mut stack = vec![(dir.root, Protocol::default(), Above::new(), Above::new())];
+    while let Some((id, group, mut server, mut gateway)) = stack.pop() {
         let Some(n) = dir.get(id) else { continue };
-        let server = n.server.as_ref().or(above_server);
-        let gateway = n.gateway.as_ref().or(above_gateway);
         if n.kind == Kind::Connection {
-            out.push((id, server, gateway));
+            let own = resolve::named(n, true).unwrap_or_default();
+            fn nearest<'a>(mine: &'a Option<Credentials>, above: &[(Protocol, &'a Credentials)], own: Protocol) -> Option<&'a Credentials> {
+                mine.as_ref().or_else(|| above.iter().find(|(p, _)| *p == own).map(|(_, c)| *c))
+            }
+            out.push((id, nearest(&n.server, &server, own), nearest(&n.gateway, &gateway, own)));
+            continue;
+        }
+        let group = resolve::named(n, false).unwrap_or(group);
+        for (mine, above) in [(&n.server, &mut server), (&n.gateway, &mut gateway)] {
+            if let Some(c) = mine {
+                above.retain(|(p, _)| *p != group);
+                above.push((group, c));
+            }
         }
         for c in kids.get(&id).into_iter().flatten() {
-            stack.push((c.id, server, gateway));
+            stack.push((c.id, group, server.clone(), gateway.clone()));
         }
     }
     out
@@ -533,6 +547,50 @@ mod tests {
     use crate::resolve::{setting, Origin};
     use crate::store::tests::temp_dir;
     use zeroize::Zeroizing;
+
+    #[test]
+    fn the_accounts_in_one_walk_are_those_found_one_by_one() {
+        use rdpfile::catalog::PROTOCOL_KEY;
+        // Two protocols' groups inside each other, each with accounts: a connection takes
+        // a group's only when the group is of its protocol (resolve::credentials).
+        let other = rdpfile::catalog::Protocol::ALL[1];
+        let account = |u: &str| Some(Credentials { user: u.into(), domain: String::new(), password: Zeroizing::new("p".into()) });
+        let mut d = Directory::new();
+        let root = d.root;
+        let walls = d.add(root, Kind::Group, "Walls").unwrap();
+        let inner = d.add(walls, Kind::Group, "Inner").unwrap();
+        let back = d.add(inner, Kind::Group, "Back").unwrap();
+        d.get_mut(root).unwrap().server = account("root");
+        d.get_mut(root).unwrap().gateway = account("root-gw");
+        d.get_mut(walls).unwrap().server = account("walls");
+        d.get_mut(walls).unwrap().settings.insert(PROTOCOL_KEY.into(), Value::Str(other.name().into()));
+        d.get_mut(inner).unwrap().gateway = account("inner-gw");
+        d.get_mut(back).unwrap().settings.insert(PROTOCOL_KEY.into(), Value::Str("rdp".into()));
+        let mut connections = Vec::new();
+        for (i, group) in [root, walls, inner, back, back].into_iter().enumerate() {
+            for (j, protocol) in rdpfile::catalog::Protocol::ALL.iter().enumerate() {
+                let c = d.add(group, Kind::Connection, &format!("c{i}{j}")).unwrap();
+                d.get_mut(c).unwrap().settings.insert(PROTOCOL_KEY.into(), Value::Str(protocol.name().into()));
+                if i == 4 {
+                    d.get_mut(c).unwrap().server = account("own");
+                }
+                connections.push(c);
+            }
+        }
+        let found = connection_accounts(&d);
+        assert_eq!(found.len(), connections.len());
+        let mut users = std::collections::BTreeSet::new();
+        for (id, server, gateway) in found {
+            assert_eq!(server, resolve::credentials(&d, id, crate::Account::Server).map(|(c, _)| c), "{}", d.path(id));
+            assert_eq!(gateway, resolve::credentials(&d, id, crate::Account::Gateway).map(|(c, _)| c), "{}", d.path(id));
+            users.insert((server.map(|c| c.user.clone()), gateway.map(|c| c.user.clone())));
+        }
+        // Every case came up: each account, and none.
+        for user in ["root", "walls", "own"] {
+            assert!(users.iter().any(|(s, _)| s.as_deref() == Some(user)), "{user}: {users:?}");
+        }
+        assert!(users.iter().any(|(_, g)| g.as_deref() == Some("inner-gw")) && users.iter().any(|(_, g)| g.is_none()), "{users:?}");
+    }
 
     /// A directory with a group Work holding web01 and db01, and its own defaults.
     fn sample(web: &str) -> Directory {

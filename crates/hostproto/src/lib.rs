@@ -29,7 +29,7 @@ pub const OPTION: &str = "--host-fd";
 
 /// The protocol version, sent in [`ToApp::Hello`]; the app refuses another. Hello's
 /// payload starts with it whatever the version, so another's Hello still reads as one.
-pub const VERSION: u16 = 9;
+pub const VERSION: u16 = 10;
 
 pub use remote::Capabilities;
 
@@ -185,6 +185,18 @@ pub enum ToApp {
     /// What the connection can do, for the app's menus to hide what it can't; sent once
     /// the session knows and when it changes. Everything unless sent.
     Capabilities(Capabilities),
+    /// What the session's own windows say of it where their titles start, for the app's
+    /// windows and tabs to say too; sent when one comes true. None unless sent.
+    Marks(Marks),
+}
+
+/// What a session says of itself wherever it is named.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Marks {
+    /// It only looks: no key, click or clipboard of ours goes to the remote computer.
+    pub view_only: bool,
+    /// It isn't encrypted: what is seen and typed can be read on the network.
+    pub unencrypted: bool,
 }
 
 /// How the remote desktop fits the app's view.
@@ -636,6 +648,11 @@ impl Encode for ToApp {
                 w.u32(c.bits());
                 21
             }
+            ToApp::Marks(m) => {
+                w.bool(m.view_only);
+                w.bool(m.unencrypted);
+                22
+            }
         };
         *out = w.buf;
         (tag, fds)
@@ -748,6 +765,7 @@ impl Message for ToApp {
             }
             20 => ToApp::Shortcuts(r.bool()?),
             21 => ToApp::Capabilities(Capabilities::from_bits(r.u32()?)),
+            22 => ToApp::Marks(Marks { view_only: r.bool()?, unencrypted: r.bool()? }),
             _ => return bad(format!("unknown message {tag}")),
         };
         r.end()?;
@@ -1397,6 +1415,9 @@ mod tests {
         assert!(matches!(round_app(ToApp::Shortcuts(true)), ToApp::Shortcuts(true)));
         let fixed = Capabilities { resize: false, ..Capabilities::ALL };
         assert!(matches!(round_app(ToApp::Capabilities(fixed)), ToApp::Capabilities(c) if c == fixed));
+        for marks in [Marks::default(), Marks { view_only: true, unencrypted: false }, Marks { view_only: false, unencrypted: true }] {
+            assert!(matches!(round_app(ToApp::Marks(marks)), ToApp::Marks(m) if m == marks));
+        }
         assert!(matches!(round_app(ToApp::Title("x".into())), ToApp::Title(t) if t == "x"));
         assert!(matches!(round_app(ToApp::WantRelativePointer(true)), ToApp::WantRelativePointer(true)));
         assert!(matches!(round_app(ToApp::Detached), ToApp::Detached));

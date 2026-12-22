@@ -890,6 +890,12 @@ impl App {
         }
     }
 
+    /// Tell the app, if there is one, what our own windows' titles would say of the
+    /// session: its windows and tabs say it in their way.
+    pub fn host_send_marks(&self) {
+        self.host_send(ToApp::Marks(hostproto::Marks { view_only: self.view_only, unencrypted: self.unencrypted }));
+    }
+
     /// Send `m` to the app, if there is one.
     pub(super) fn host_send(&self, m: ToApp) {
         self.host_send_any(&m);

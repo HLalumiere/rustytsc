@@ -801,8 +801,14 @@ impl Manager {
                 row("Protocol", crate::model::entry_protocol(&s.dir, id).label(), None);
                 if let Some((acc, o)) = resolve::credentials(&s.dir, id, directory::Account::Server) {
                     let who = if acc.domain.is_empty() || acc.user.contains(['\\', '@']) { acc.user.clone() } else { format!("{}\\{}", acc.domain, acc.user) };
-                    let pw = if acc.password.is_empty() { "asked when connecting" } else { "password saved" };
-                    row("Account", &format!("{who} ({pw})"), origin(o));
+                    // (A password alone, as for a server that has no accounts: no name to say.)
+                    let text = match (who.is_empty(), acc.password.is_empty()) {
+                        (true, true) => "Asked when connecting".to_string(),
+                        (true, false) => "Password saved".to_string(),
+                        (false, true) => format!("{who} (asked when connecting)"),
+                        (false, false) => format!("{who} (password saved)"),
+                    };
+                    row("Account", &text, origin(o));
                 }
                 if let Some((directory::Value::Str(g), o)) = resolve::setting(&s.dir, id, "gatewayhostname").filter(|(v, _)| matches!(v, directory::Value::Str(g) if !g.is_empty())) {
                     row("RD Gateway", &g, origin(o));
@@ -1122,14 +1128,16 @@ impl Manager {
         holder.set_widget_name(&v.widget().widget_name());
         holder.set_child(Some(v.widget()));
         let page = self.tabs.append(&holder);
-        page.set_title(&crate::session_window::label(&v.name(), v.monitor()));
+        page.set_title(&crate::session_window::label(&v.name(), v.monitor(), v.marks()));
+        crate::session_window::mark_tab(&page, v.marks());
         // With several remote monitors, the title says which one shows.
         // The viewport keeps this callback, so it holds the viewport weakly.
         let (weak, v2) = (page.downgrade(), v.downgrade());
         let me = self.me.clone();
         v.on_monitor(move |_, _| {
             if let (Some(p), Some(v2)) = (weak.upgrade(), v2.upgrade()) {
-                p.set_title(&crate::session_window::label(&v2.name(), v2.monitor()));
+                p.set_title(&crate::session_window::label(&v2.name(), v2.monitor(), v2.marks()));
+                crate::session_window::mark_tab(&p, v2.marks());
             }
             if let Some(m) = me.upgrade() {
                 m.refresh_tab_buttons();
