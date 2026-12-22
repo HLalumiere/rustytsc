@@ -85,6 +85,36 @@ fn frame(c: &mut Connection<UnixStream>, canvas: &mut Canvas) -> Option<u32> {
 }
 
 #[test]
+fn a_frame_says_when_it_draws_the_whole_desktop() {
+    let server = Server {
+        script: vec![
+            Step::Update(vec![Draw::Raw { x: 0, y: 0, width: 64, height: 48, seed: 1 }]),
+            // All but a row.
+            Step::Update(vec![Draw::Raw { x: 0, y: 0, width: 64, height: 47, seed: 2 }]),
+            // In two halves.
+            Step::Update(vec![Draw::Raw { x: 0, y: 0, width: 32, height: 48, seed: 3 }, Draw::Raw { x: 32, y: 0, width: 32, height: 48, seed: 4 }]),
+        ],
+        ..Server::default()
+    };
+    let (whole, _) = against(server, |stream| {
+        let mut c = Connection::open(stream, &OPEN, &mut Nobody).unwrap();
+        // The desktop's surface alone draws nothing.
+        assert!(!c.desktop().whole);
+        // All of it, as the first request asks; then the script's three.
+        let mut whole = Vec::new();
+        for i in 0..4 {
+            c.request_update(i > 0).unwrap();
+            match c.read().unwrap() {
+                Event::Frame(f) => whole.push(f.whole),
+                other => panic!("{other:?}"),
+            }
+        }
+        whole
+    });
+    assert_eq!(whole, [true, true, false, true]);
+}
+
+#[test]
 fn a_whole_session() {
     let server = Server {
         script: vec![

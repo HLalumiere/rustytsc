@@ -557,14 +557,9 @@ impl Gpu {
     }
 
     pub fn draw_blank(&mut self, target: &mut Target, out: (u32, u32)) -> Result<(), String> {
-        self.make_target_current(target)?;
         let out = (out.0.max(1), out.1.max(1));
-        if out != target.out {
-            if let Some(win) = &target.window {
-                win.resize(out.0 as i32, out.1 as i32, 0, 0);
-            }
-            target.out = out;
-        }
+        target.resize(out);
+        self.make_target_current(target)?;
         unsafe {
             self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             self.gl.viewport(0, 0, out.0 as i32, out.1 as i32);
@@ -670,14 +665,9 @@ impl Gpu {
             return Ok(());
         }
         let src = clip_rect(src, dw, dh);
-        self.make_target_current(target)?;
         let out = (out.0.max(1), out.1.max(1));
-        if out != target.out {
-            if let Some(win) = &target.window {
-                win.resize(out.0 as i32, out.1 as i32, 0, 0);
-            }
-            target.out = out;
-        }
+        target.resize(out);
+        self.make_target_current(target)?;
         // Unscaled: the part of the picture that fits, at one texel per pixel.
         let (src, place) = match unscaled {
             Some(anchor) => unscaled_part(src, out, anchor),
@@ -744,6 +734,21 @@ impl Gpu {
 }
 
 impl Target {
+    /// The surface at `out` from its next frame on. Before the surface is made current:
+    /// a context that switches to a surface may take the surface's next buffer there and
+    /// then, at the size it has (Mesa, where it presents through shared memory: software
+    /// rendering, WSLg), and a new size given after that waits for the frame after. The
+    /// frame drawn meanwhile showed a corner of the picture, stretched, for as long as
+    /// nothing else changed: seen with two windows, when the other drew in between.
+    fn resize(&mut self, out: (u32, u32)) {
+        if out != self.out {
+            if let Some(win) = &self.window {
+                win.resize(out.0 as i32, out.1 as i32, 0, 0);
+            }
+            self.out = out;
+        }
+    }
+
     /// Draw a frame of [`OUTLINE_WIDTH`] pixels in `colour` over the edges of every
     /// picture from now on (`None`: none).
     pub fn set_outline(&mut self, colour: Option<[f32; 3]>) {

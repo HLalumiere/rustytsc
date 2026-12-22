@@ -194,7 +194,13 @@ impl App {
     /// The desktop's size is `size` now (a graphics reset, or a classic frame): if it
     /// changed, ask again for what the window or tab wants, should it differ.
     pub(super) fn desktop_size_seen(&mut self, size: (u32, u32)) {
-        if !self.resize_asked.desktop(size) || self.plan.is_some() {
+        let changed = self.resize_asked.desktop(size);
+        if changed {
+            // A layout of monitors that waited for this size, or one that goes by the
+            // desktop's own: once this frame is done with.
+            self.layout_follows_desktop();
+        }
+        if !changed || self.plan.is_some() {
             return;
         }
         if self.shown_by_app() {

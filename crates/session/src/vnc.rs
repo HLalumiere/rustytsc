@@ -361,6 +361,21 @@ impl rfb::Handler for Glue {
 
     fn screens(&mut self, layout: &rfb::Layout) {
         trace!("{}", screens_in_words(layout));
+        let answer = match (layout.cause, layout.outcome) {
+            (rfb::Cause::Us, rfb::Outcome::Done) => Some(true),
+            // Passed on: the layout that follows, if one does, is the answer.
+            (rfb::Cause::Us, rfb::Outcome::Forwarded) => return,
+            (rfb::Cause::Us, _) => Some(false),
+            _ => None,
+        };
+        // What comes with a refusal isn't the desktop's.
+        if answer != Some(false) {
+            let screens = layout.screens.iter().map(|s| remote::Rect { x: s.x.into(), y: s.y.into(), width: s.width.into(), height: s.height.into() }).collect();
+            let _ = self.tx.send(Event::Screens(screens));
+        }
+        if let Some(taken) = answer {
+            let _ = self.tx.send(Event::LayoutAnswer(taken));
+        }
     }
 
     fn pointer(&mut self, update: PointerUpdate<'_>) {

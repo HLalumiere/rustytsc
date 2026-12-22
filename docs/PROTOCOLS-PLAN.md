@@ -1086,7 +1086,7 @@ into main when V3 is complete, on the user's go, as V1 and V2 were):
     other's protocol version, rightly. `scripts/smoke.sh` now builds the programs
     before it runs anything (`--no-build`, and `--ci`, leave that out), and lists
     `vnc-smoke.sh` among the scripts CI doesn't run yet, with the reason.
-- **Step 6, the window's size, is built** (monitors follow):
+- **Step 6, the window's size and monitors, is built:**
   - **Resizing follows the server's answer.** A VNC server says whether its desktop
     takes a size with its first picture, not before; it may also refuse the first
     size asked for. The session keeps what the settings ask (dynamic resolution, no
@@ -1118,6 +1118,56 @@ into main when V3 is complete, on the user's go, as V1 and V2 were):
     then "resizes", and the tab's keys arrive as what they type (the E key typed as
     `eacute`): step 5's keysyms from the app's side, end to end. RDP's 18 smoke
     scripts pass: the resize path is shared.
+  - **Several monitors, a server that takes a layout.** Like the size, the server
+    says so with its first picture. The layout made before connecting is no part of
+    a VNC connection's start, so it is set aside; once the server says it takes one,
+    our monitors' layout is asked of it (one screen for each monitor, where the
+    monitor lies), and it is in force, a full-screen window on each monitor, when
+    the server has said yes and the desktop has that size, in whichever order the
+    two arrive. Monitors added or removed are followed as with RDP.
+  - **A desktop that isn't ours to lay out** (the server says no, takes no layout
+    any more, or never says it takes one, a second after signing in): nothing is
+    asked of it again, and our monitors show it as it is. With "use multimon", each
+    of the screens the server tells of goes full screen on one of our monitors, in
+    reading order on the monitors chosen in their order, scaled where the sizes
+    differ; a screen more than there are monitors isn't shown. With "span
+    monitors", the whole picture is cut over the monitors as they lie beside each
+    other. Where there is nothing to spread (one screen, or none told of; one
+    monitor), one window shows the desktop and the log says why; a monitor coming
+    back is followed. The layout module's `Layout` describes both cases (which part
+    of the picture each output shows), so the windows, the pointer and the picture
+    go the way they do for RDP: `Plan.fixed` only says that nothing is sent.
+  - **Checked by:** 4 more tests (814 in all): a fixed desktop's screens one to a
+    monitor (order, the monitors picked, more screens than monitors), nothing to
+    spread, the picture spanned, and a frame that says it draws the whole desktop.
+    `scripts/vnc-smoke.sh` has 119 checks, the new ones on two outputs: Xvnc takes
+    our layout (its desktop becomes 2880x1000, `xrandr` on it shows our two
+    screens, each monitor shows its own, a click on the second arrives on the second
+    screen); `tests/smoke/rfb-fixed.py`, a small scripted server whose two screens
+    nobody may change, is asked once and says no, each of its screens shows on one
+    monitor at twice its size, a click arrives where its screen has it, the second
+    output unplugged leaves one window and plugged back two; spanning cuts its
+    picture in two halves. RDP's 18 smoke scripts pass again.
+  - **What the runs taught:**
+    - **A desktop of one colour was held for two seconds after every new size.**
+      The session keeps the old picture until about the whole desktop is drawn again,
+      and counts a large plain fill as a placeholder, which it is for RDP. A VNC
+      server answers a new size with the whole desktop, mostly its plain background
+      on a test server. A frame now says when it draws the whole desktop
+      (`GfxFrame.whole`, set by the RFB crate from the area its rectangles cover);
+      the smoke script checks the log line for it.
+    - **A window resized just after another window drew showed a corner of its
+      picture, stretched** (1 run in 8 with two monitors). Mesa, where it presents
+      through shared memory (software rendering, WSLg), takes a surface's next buffer
+      when a context switches to it, at the size it has then; our new size, given
+      after the switch, waited for the frame after, and a still desktop has none. The
+      size is now given before the switch (`Target::resize` in `render.rs`); 20 of
+      20 runs right. This was in every multi-window path, RemoteApp too, where the
+      next frame used to hide it.
+    - **TigerVNC can't be told to refuse a layout while it runs** (`vncconfig -set
+      AcceptSetDesktopSize=0` is refused), and started that way it has one screen
+      for good. Hence the small scripted server; a real desktop with two monitors
+      behind `x0vncserver` is a live case for V5.
 
 ### V4. Connections: catalog, directory, app (weight 3)
 

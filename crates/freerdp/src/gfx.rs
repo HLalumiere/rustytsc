@@ -92,7 +92,7 @@ impl Pipeline {
         let ops = std::mem::take(&mut self.ops);
         self.bytes = 0;
         let (frame_id, started) = if self.in_frame { (None, None) } else { (self.ended.take(), self.started.take()) };
-        Some(GfxFrame { ops, frame_id, started })
+        Some(GfxFrame { ops, frame_id, started, whole: false })
     }
 
     /// The channel is closing: a frame it started will never end. Its ops go out as

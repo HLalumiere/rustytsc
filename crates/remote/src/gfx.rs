@@ -85,6 +85,10 @@ pub struct GfxFrame {
     /// When the server's frame began to arrive (before any decoding), to time it to the
     /// screen. `None` outside a frame.
     pub started: Option<std::time::Instant>,
+    /// With these ops the server's frame has drawn the whole desktop anew: nothing of an
+    /// earlier picture is left, whatever the new one looks like. Said by a module that
+    /// knows; one that doesn't leaves it to the session to judge from the ops.
+    pub whole: bool,
 }
 
 impl GfxFrame {
@@ -129,6 +133,7 @@ mod tests {
             ops: vec![GfxOp::Fill { id: 1, rects: vec![r; 65535], bgra: [0; 4] }, GfxOp::Delete { id: 1 }],
             frame_id: None,
             started: None,
+            whole: false,
         };
         assert_eq!(frame.bytes(), 2 * op + 65535 * 16);
     }

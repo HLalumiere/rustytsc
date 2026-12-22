@@ -244,8 +244,19 @@ pub struct App {
     resize_timer: Option<smithay_client_toolkit::reexports::calloop::RegistrationToken>,
     /// What was asked of the server, and what it answered.
     resize_asked: resize::Asked,
-    /// Follow monitor changes in a multi-monitor session (see `multi.rs`).
+    /// Follow monitor changes in a multi-monitor session (see `multi.rs`). Also: several
+    /// monitors were asked for, whether or not a layout is in force (`plan`) yet.
     pub hotplug: Option<multi::Hotplug>,
+    /// The remote desktop's own screens, as its server reports them (`Event::Screens`).
+    remote_screens: Vec<Rect>,
+    /// Said once: why several monitors show the remote desktop in one window.
+    one_window_said: bool,
+    /// A layout of our monitors asked of a connection that says only during the session
+    /// whether it takes one: in force (`plan`) once the desktop has its size.
+    layout_asked: Option<multi::Plan>,
+    /// Pending: what to do with several monitors when the server says nothing of a
+    /// layout (see `multi.rs`).
+    layout_timer: Option<smithay_client_toolkit::reexports::calloop::RegistrationToken>,
     /// Pending re-layout after a monitor change.
     hotplug_timer: Option<smithay_client_toolkit::reexports::calloop::RegistrationToken>,
     pub bar_enabled: bool,
@@ -442,6 +453,10 @@ impl App {
             resize_asked: Default::default(),
             hotplug: None,
             hotplug_timer: None,
+            remote_screens: Vec::new(),
+            one_window_said: false,
+            layout_asked: None,
+            layout_timer: None,
             bar_enabled: true,
             bar_pinned: true,
             host: String::new(),
@@ -581,6 +596,8 @@ impl App {
                 if self.rail.is_none() && self.gpu.is_some() && !self.shown_once {
                     self.hold_picture("first picture");
                 }
+                // Several monitors, and a server that may never say it takes a layout.
+                self.fixed_layout_soon();
                 // In a tab, the desktop follows the tab (its size may have come before
                 // there was a session to ask).
                 if let Some(size) = self.host_size() {
@@ -610,6 +627,8 @@ impl App {
                 self.draw_bar();
             }
             Event::Capabilities(caps) => self.set_capabilities(caps),
+            Event::Screens(screens) => self.remote_screens_seen(screens),
+            Event::LayoutAnswer(taken) => self.layout_answered(taken),
             Event::Unencrypted => {
                 // Before the window is made: its title has the mark from the start, and
                 // first, where a title cut short still shows it.
@@ -961,7 +980,13 @@ impl App {
                         u64::from(d.width) * u64::from(d.height)
                     };
                     self.held_area += drawn_area(frame, desk);
-                    if self.held_area * 10 >= desk * 9 {
+                    // (A frame that says it is the whole desktop is, a plain colour or not.)
+                    if frame.whole {
+                        self.hold_frames = false;
+                        if self.frames_to_log > 0 {
+                            eprintln!("frames: hold released, the whole desktop drawn anew");
+                        }
+                    } else if self.held_area * 10 >= desk * 9 {
                         self.hold_frames = false;
                         if self.frames_to_log > 0 {
                             eprintln!("frames: hold released, {} of {desk} pixels drawn", self.held_area);
@@ -2458,6 +2483,7 @@ mod tests {
             ],
             frame_id: None,
             started: None,
+            whole: false,
         };
         assert_eq!(drawn_area(&frame, 1_000_000), 200 + 400 + 600 + 20);
     }
@@ -2470,13 +2496,13 @@ mod tests {
         let red: Vec<u8> = [vec![52u8; n], vec![99u8; n], vec![254u8; n]].concat();
         let mut picture = red.clone();
         picture[5 * 61] = 200; // a sampled pixel of another colour
-        let frame = |yuv: Vec<u8>| remote::GfxFrame { ops: vec![O::UploadYuv { id: 0, rect: r, yuv, filter: false }], frame_id: None, started: None };
+        let frame = |yuv: Vec<u8>| remote::GfxFrame { ops: vec![O::UploadYuv { id: 0, rect: r, yuv, filter: false }], frame_id: None, started: None, whole: false };
         // A one-colour update of the whole desktop is a placeholder; a picture counts.
         assert_eq!(drawn_area(&frame(red.clone()), n as u64), 0);
         assert_eq!(drawn_area(&frame(picture), n as u64), n as u64);
         // On a desktop twice as large it's a quarter of it: counted, plain or not.
         assert_eq!(drawn_area(&frame(red), 4 * n as u64), n as u64);
-        let fill = remote::GfxFrame { ops: vec![O::Fill { id: 0, rects: vec![r], bgra: [0, 0, 0, 255] }], frame_id: None, started: None };
+        let fill = remote::GfxFrame { ops: vec![O::Fill { id: 0, rects: vec![r], bgra: [0, 0, 0, 255] }], frame_id: None, started: None, whole: false };
         assert_eq!(drawn_area(&fill, n as u64), 0);
         assert!(uniform(&[1, 2, 3, 255].repeat(500), 4));
         assert!(!uniform(&[[1u8, 2, 3, 255].repeat(500), [9, 9, 9, 255].repeat(500)].concat(), 4));
@@ -2499,6 +2525,7 @@ mod tests {
             ],
             frame_id: Some(7),
             started: None,
+            whole: false,
         };
         assert_eq!(
             describe_frame(&frame),

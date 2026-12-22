@@ -440,6 +440,12 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
         let asked = opts.width.zip(opts.height).or(cfg.display.width.zip(cfg.display.height));
         app.start_size = asked.map(|(w, h)| (w.clamp(200, 8192) & !1, h.clamp(200, 8192)));
     }
+    // Nor whether it takes a layout of monitors: the layout made above was no part of its
+    // start either. It is made again, and asked of the server, once the server says it
+    // takes one; until then, and if it never does, its desktop is its own (`multi.rs`).
+    if !caps.monitors {
+        app.plan = None;
+    }
     app.set_capabilities(caps);
     app.session = Some(session);
 

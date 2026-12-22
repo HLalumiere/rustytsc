@@ -24,6 +24,13 @@ pub enum Event {
     /// What the connection can do changed: its server has shown more of itself (a
     /// desktop that takes a new size), or less.
     Capabilities(remote::Capabilities),
+    /// The remote desktop's own screens: the parts of its picture that its server shows
+    /// as monitors, in the picture's pixels (none: it says nothing of them).
+    Screens(Vec<remote::Rect>),
+    /// The server's word on a size or a layout of monitors we asked for: taken, or not.
+    /// Only from a connection that answers; one that doesn't is taken at its word that
+    /// it can.
+    LayoutAnswer(bool),
     /// New pixels in the shared desktop.
     Paint,
     /// One frame of graphics-pipeline ops for the GPU.

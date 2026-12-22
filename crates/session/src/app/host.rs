@@ -859,9 +859,25 @@ impl App {
     /// its view instead; one that can from now on follows its window or tab again, where
     /// the settings ask for that.
     pub fn set_capabilities(&mut self, caps: remote::Capabilities) {
-        let could = self.caps.resize;
+        let before = self.caps;
         self.caps = caps;
         self.host_send(ToApp::Capabilities(caps));
+        // Several monitors first: a layout asked for fixes each one's size.
+        if caps.monitors && !before.monitors {
+            self.layout_begins();
+        } else if !caps.monitors && before.monitors {
+            self.layout_ends();
+        }
+        self.settle_resizing();
+        if caps.resize && !before.resize {
+            self.resize_begins();
+        }
+    }
+
+    /// Whether the desktop follows its window or tab, as the settings ask and as far as
+    /// the connection can now.
+    pub(super) fn settle_resizing(&mut self) {
+        let caps = self.caps;
         match self.hosted.as_ref().map(|h| (h.wanted, h.scaling)) {
             // The app's: the scaling asked for, as far as the connection can now.
             Some((wanted, now)) => {
@@ -870,10 +886,7 @@ impl App {
                 }
             }
             // Ours. (Several monitors: the layout fixes each one's size.)
-            None => self.dynamic_resolution = self.resize_wanted && caps.resize && self.plan.is_none(),
-        }
-        if caps.resize && !could {
-            self.resize_begins();
+            None => self.dynamic_resolution = self.resize_wanted && caps.resize && self.plan.is_none() && self.layout_asked.is_none(),
         }
     }
 

@@ -24,6 +24,14 @@
 #     is the window's and the desktop's; without one the desktop keeps its own; in the
 #     app's tab (hostprobe, the test host) the desktop follows the tab, and the tab's
 #     keys arrive as what they type;
+#   - several monitors (two outputs in sway, full screen, "use multimon"): a server that
+#     takes a layout gets ours, one screen for each of our monitors, and each monitor
+#     shows its part, at once (the picture isn't held for a desktop of one colour); a
+#     server whose desktop is its own (tests/smoke/rfb-fixed.py: two screens it lets
+#     nobody change) is asked once, says no, and each of its screens shows on one of
+#     our monitors, scaled, with the pointer arriving where it was clicked; a monitor
+#     unplugged leaves one window, and plugged back two; with "span monitors" the
+#     whole picture is cut over the two;
 #   - closing the window ends the session with exit 0; a server that goes away ends it
 #     with a sentence; a port nobody listens on fails with one, and exit 1;
 #   - a session that isn't encrypted says so: in the log, in the password's question and
@@ -41,7 +49,7 @@
 #   It runs itself inside tests/smoke/headless-env.sh. Build first:
 #   scripts/cargo.sh build -p rustytsc-session -p hostproto --bins --examples. Logs and pictures in /tmp/rt-vnc
 #   (SMOKE_DIR). Needs tigervnc-standalone-server (Xtigervnc, vncpasswd), xsetroot,
-#   xmessage, xev, xdpyinfo, grim, openssl, and wl-clipboard and Python with GTK 4 for the clipboard checks
+#   xmessage, xev, xdpyinfo, xrandr, grim, openssl, and wl-clipboard and Python with GTK 4 for the clipboard checks
 #   (skipped without them). Without Xtigervnc the whole script is skipped.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -73,7 +81,7 @@ check() {
 
 command -v Xtigervnc > /dev/null || { skip "no Xtigervnc on this machine (tigervnc-standalone-server): nothing checked"; exit 0; }
 [ -x "$BIN/rustytsc-session" ] || { echo "$BIN/rustytsc-session is missing: scripts/cargo.sh build -p rustytsc-session"; exit 2; }
-for tool in grim swaymsg python3 vncpasswd xsetroot xmessage xev xdpyinfo stdbuf openssl; do
+for tool in grim swaymsg python3 vncpasswd xsetroot xmessage xev xdpyinfo xrandr stdbuf openssl; do
     command -v "$tool" > /dev/null || { echo "$tool is missing"; exit 2; }
 done
 
@@ -86,6 +94,8 @@ stop_server() {
     [ -n "${XVNC_PID:-}" ] && kill "$XVNC_PID" 2> /dev/null
     XEV_PID= XMSG_PID= XVNC_PID=
 }
+# The server with a desktop of its own (tests/smoke/rfb-fixed.py), if it runs.
+stop_fixed() { [ -n "${FIXED_PID:-}" ] && kill "$FIXED_PID" 2> /dev/null; FIXED_PID=; }
 # Only this run's sessions (see smoke_kill), the server and sway. Once.
 stop() {
     trap "" INT TERM HUP
@@ -96,6 +106,7 @@ stop() {
     smoke_term "^$BIN/rustytsc-session "
     smoke_kill KILL "^$BIN/rustytsc-session "
     stop_server
+    stop_fixed
     smoke_stop_sway
 }
 trap 'echo "interrupted: stopping the sessions, the server and sway"; stop; exit 130' INT TERM HUP
@@ -545,6 +556,140 @@ if [ -x "$BIN/examples/hostprobe" ]; then
     grep -aq "session exited: exit status: 0" "$LOG" && pass "and the session ends when the app says so (exit 0)" || { fail "the tab's session didn't end with 0"; tail -3 "$LOG"; }
 else
     skip "no hostprobe (scripts/cargo.sh build -p hostproto --examples): the tab's sizes and keys"
+fi
+
+stop_server
+
+# --- Several monitors -------------------------------------------------------------------------
+# Two outputs, the second smaller. From here on the pointer goes by the layout (hover and
+# click of tests/smoke/outputs.sh).
+source "$ROOT/tests/smoke/outputs.sh"
+GREEN="32 160 64"
+GREY="96 96 96"
+start_server -SecurityTypes VncAuth -PasswordFile "$W/passwd" || { stop; exit 2; }
+# start_multi NAME FILE: a full-screen session over the outputs, signed in. Sets SPID, LOG.
+start_multi() {
+    LOG=$W/$1.log
+    setsid timeout 120 "$BIN/rustytsc-session" "$2" --trust-file --credentials-fd=9 --debug=vnc,frames \
+        9< <(printf 'vnc\n%s\n' "$PASSWORD") < /dev/null > "$LOG" 2>&1 &
+    SPID=$!
+    if ! smoke_wait "$LOG" "signed in to the remote computer|^Connection failed|panicked" 30 || ! grep -aq "signed in to the remote computer" "$LOG"; then
+        fail "$1: no sign-in"; tail -5 "$LOG"; return 1
+    fi
+}
+# two_windows WHAT: a full-screen window of the session on each of the two outputs.
+two_windows() {
+    if wait_wins 2 "\|1\|" 10 "$APP_ID" && [ "$(wins_out "$APP_ID" | cut -d'|' -f1 | sort | tr '\n' ' ')" = "$(printf '%s\n' HEADLESS-1 "$OUT2" | sort | tr '\n' ' ')" ]; then
+        pass "$1"
+    else
+        fail "$1: the windows are: $(wins_out "$APP_ID" | tr '\n' ' ')"
+    fi
+}
+# multi_file KEY PORT: a full-screen session over several monitors ("use multimon" or
+# "span monitors") with the server at that port, in $W/KEY.rustytsc.
+multi_file() { printf 'full address:s:vnc://127.0.0.1:%s\nscreen mode id:i:2\n%s:i:1\ndisplayconnectionbar:i:0\n' "$2" "$1" > "$W/${1// /-}.rustytsc"; }
+if smoke_outputs MAIN:1600x1000@0,0 OUT2:1280x800@1600,0; then
+    hover 800 500
+    # A server that takes a layout: ours, one screen for each of our monitors.
+    multi_file "use multimon" "$VNC_PORT"
+    if start_multi ours "$W/use-multimon.rustytsc"; then
+        desk_is 2880x1000 10 "the server's desktop becomes our two monitors, side by side"
+        has "monitors: asking the server for 2 monitor(s), 2880x1000 in all" && smoke_wait "$LOG" "monitors: 2 monitor\(s\), 2880x1000 desktop" 5 \
+            && pass "asked once the server said it takes a layout, and in force once it has the size" || { fail "the layout's lines aren't in the log"; grep -a "monitors" "$LOG"; }
+        has "vnc: the server took the size we asked for: 2880x1000, 2 screen(s): 1600x1000 at 0,0; 1280x800 at 1600,0" && pass "the server has our two screens, each where its monitor is" \
+            || { fail "the server's screens:"; grep -a "screen(s)" "$LOG" | tail -3; }
+        [ "$(on_x xrandr -q 2> /dev/null | grep -cE ' connected.* (1600x1000\+0\+0|1280x800\+1600\+0)')" = 2 ] && pass "and its own tools say so (xrandr)" || { fail "xrandr on the server:"; on_x xrandr -q | grep " connected"; }
+        two_windows "a full-screen window on each of our monitors"
+        # The whole desktop drawn at its new size is the new picture, mostly one colour
+        # as it is: the old one isn't held any longer.
+        smoke_wait "$LOG" "frames: hold released" 5
+        has "frames: hold released, the whole desktop drawn anew" && ! has "frames: hold released after" && pass "the new size's first whole picture is shown at once" \
+            || { fail "the picture was held after the new size:"; grep -a "frames: hold" "$LOG"; }
+        # Something to see and to click on the second screen.
+        on_x xmessage -geometry 300x200+1800+200 -bg '#20a040' -fg '#20a040' -buttons "" " " > /dev/null 2>&1 &
+        XMSG2_PID=$!
+        on_x stdbuf -oL xev -geometry 200x200+1800+500 > "$W/xev2.log" 2>&1 &
+        XEV2_PID=$!
+        sleep 1.5
+        smoke_shot ours-1 HEADLESS-1 1
+        smoke_shot ours-2 "$OUT2" 1
+        check "the first monitor shows the first screen, pixel for pixel" $PIX "$W/ours-1.ppm" near 410 310 690 490 $RED 6 0.95
+        check "the second shows the second" $PIX "$W/ours-2.ppm" near 210 210 490 390 $GREEN 6 0.95
+        XM=$(mark "$W/xev2.log")
+        click $(( 1600 + 300 )) 600
+        since "$W/xev2.log" "$XM" | grep -A3 "^ButtonPress" | grep -q "root:(1900,600)" && pass "a click on the second monitor arrives on the second screen" \
+            || { fail "no ButtonPress at 1900,600 on the server"; since "$W/xev2.log" "$XM" | grep -A3 "^ButtonPress" | grep -o "root:([0-9,]*)" | head -3; }
+        end_session 0
+        kill "$XMSG2_PID" "$XEV2_PID" 2> /dev/null
+    fi
+    stop_server
+
+    # A server whose desktop is its own (tests/smoke/rfb-fixed.py): two screens, 800x500
+    # and 640x400, which it tells of and lets nobody change.
+    FIXED_PORT=$(( VNC_PORT + 1 ))
+    python3 "$ROOT/tests/smoke/rfb-fixed.py" "$FIXED_PORT" > "$W/fixed.log" 2>&1 &
+    FIXED_PID=$!
+    smoke_wait "$W/fixed.log" "^listening" 5 || { fail "the server with a desktop of its own didn't start"; cat "$W/fixed.log"; }
+    multi_file "use multimon" "$FIXED_PORT"
+    multi_file "span monitors" "$FIXED_PORT"
+    if start_multi theirs "$W/use-multimon.rustytsc"; then
+        smoke_wait "$LOG" "monitors: the remote desktop keeps its own layout" 10
+        has "monitors: asking the server for 2 monitor(s), 2880x1000 in all" && grep -q "^asked for 2880x1000 in 2 screen(s): refused" "$W/fixed.log" \
+            && has "monitors: the server didn't take our layout; its desktop stays as it is" && pass "a server that takes no layout is asked, says no, and its desktop stays" \
+            || { fail "no word on the layout refused"; grep -a "monitors" "$LOG"; cat "$W/fixed.log"; }
+        has "monitors: the remote desktop keeps its own layout; each of its screens is on one of 2 monitor(s) here: 800x500 at 0,0; 640x400 at 800,0" \
+            && pass "each of its two screens goes on one of our monitors" || { fail "the layout taken from its screens:"; grep -a "monitors" "$LOG"; }
+        two_windows "a full-screen window on each monitor"
+        sleep 1.5
+        [ "$(grep -c "^asked for" "$W/fixed.log")" = 1 ] && pass "and it isn't asked again" || { fail "asked more than once:"; grep "^asked for" "$W/fixed.log"; }
+        smoke_shot theirs-1 HEADLESS-1 1
+        smoke_shot theirs-2 "$OUT2" 1
+        # Each screen at twice its size: the red rectangle's 200,150 to 500,350, and the
+        # green one's 100,100 to 400,300 of the second screen.
+        check "the first monitor shows the first screen, scaled to the monitor" $PIX "$W/theirs-1.ppm" near 410 310 990 690 $RED 6 0.95
+        check "and nothing of the second" $PIX "$W/theirs-1.ppm" near 1010 10 1590 990 $BLUE 6 0.99
+        check "the second shows the second screen" $PIX "$W/theirs-2.ppm" near 210 210 790 590 $GREEN 6 0.95
+        check "all of it, and no more" $PIX "$W/theirs-2.ppm" near 810 10 1270 790 $GREY 6 0.99
+        # The second monitor's 300,600 is the second screen's 150,300: the desktop's 950,300.
+        XM=$(mark "$W/fixed.log")
+        click $(( 1600 + 300 )) 600
+        since "$W/fixed.log" "$XM" | grep -qE "^button 1 at 9(49|50|51),(299|300|301)$" && pass "a click on the second monitor arrives where its screen has it" \
+            || { fail "no button pressed at 950,300 on the server:"; since "$W/fixed.log" "$XM"; }
+        # A monitor less: nothing to spread any more, so one window shows the desktop;
+        # the monitor back, each screen has one again.
+        smoke_unplug OUT2
+        smoke_wait "$LOG" "monitors: .*the remote desktop shows in one window" 10 && wait_wins 1 "^HEADLESS-1\|" 10 "$APP_ID" \
+            && pass "with one monitor left, one window shows the whole desktop" || { fail "after unplugging:"; grep -a "monitors" "$LOG" | tail -3; wins_out "$APP_ID"; }
+        if smoke_outputs MAIN:1600x1000@0,0 OUT2:1280x800@1600,0; then
+            two_windows "and with the monitor back, a window on each again"
+        else
+            fail "the second output didn't come back"
+        fi
+        end_session 0
+    fi
+    # Spanning: the whole 1440x500 picture cut over the two monitors, of one size now,
+    # half each.
+    smoke_outputs MAIN:1600x1000@0,0 OUT2:1600x1000@1600,0 || fail "the second output didn't take its new size"
+    hover 800 500
+    if start_multi span "$W/span-monitors.rustytsc"; then
+        smoke_wait "$LOG" "monitors: the remote desktop keeps its own layout" 10
+        has "monitors: the remote desktop keeps its own layout; its picture spans 2 monitor(s) here: 720x500 at 0,0; 720x500 at 720,0" \
+            && pass "spanning: the picture is cut over our monitors as they lie" || { fail "the span's layout:"; grep -a "monitors" "$LOG"; }
+        two_windows "a full-screen window on each monitor, spanning"
+        sleep 1.5
+        smoke_shot span-1 HEADLESS-1 1
+        smoke_shot span-2 "$OUT2" 1
+        # 720 of the picture on 1600: the red rectangle's 200..500 is at 444..1111, the
+        # green one's 900..1200 is the second half's 180..480, at 400..1066.
+        check "the first half on the first monitor" $PIX "$W/span-1.ppm" near 456 310 1100 690 $RED 6 0.95
+        check "the second half on the second" $PIX "$W/span-2.ppm" near 412 210 1055 590 $GREEN 6 0.95
+        check "down to what lies under its second screen" $PIX "$W/span-2.ppm" near 200 820 1590 990 0 0 0 6 0.99
+        end_session 0
+    fi
+    stop_fixed
+    smoke_one_output
+else
+    fail "no second output: several monitors not checked"
 fi
 
 [ "$FAILED" = 0 ] && echo "vnc-smoke: all passed" || echo "vnc-smoke: FAILED"
