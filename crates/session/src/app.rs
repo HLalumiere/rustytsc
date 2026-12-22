@@ -589,6 +589,7 @@ impl App {
                 self.user = Some(crate::prompt::clean(&user, false));
                 self.draw_bar();
             }
+            Event::Capabilities(caps) => self.set_capabilities(caps),
             Event::Gfx(frame) => self.gfx_frame(&frame, qh),
             Event::Paint => self.present(qh),
             Event::Clip(c) => self.clip_event(c),

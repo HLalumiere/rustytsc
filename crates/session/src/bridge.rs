@@ -4,7 +4,6 @@
 //! [`Desktop`](crate::desktop::Desktop) and tells the Wayland thread what happened in the
 //! session's own terms ([`crate::events`]).
 
-use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
 
@@ -17,15 +16,9 @@ use remote::{CertificateDecision, CertificateInfo, ClipboardEvent, Credentials, 
 use smithay_client_toolkit::reexports::calloop::channel::Sender;
 
 use crate::cli;
-use crate::clipformat::MAX_DATA;
-use crate::cursor::{CursorImage, CursorShape};
-use crate::events::{ClipEvent, Event, Shared, MAX_QUEUED_BYTES, MAX_QUEUED_FRAMES};
+use crate::events::{ClipEvent, Event, Shared};
 use crate::keyring::{self, Found, Kind, Target};
 use crate::prompt;
-
-/// Most server cursor shapes kept. FreeRDP's pointer cache already bounds them; this
-/// only guards against a server that never frees.
-const MAX_CURSORS: usize = 512;
 
 /// What only RDP tells the Wayland thread ([`Event::Rdp`]): the session's shared code
 /// hands it to RDP's own (RemoteApp's windows are `app/rail.rs`).
@@ -195,7 +188,7 @@ pub struct Bridge {
     /// Saved credentials: what may be used and what waits to be saved.
     pub keyring: KeyringState,
     /// Server pointer shapes by FreeRDP id, ready to show.
-    pub cursors: HashMap<u64, Arc<CursorImage>>,
+    pub cursors: crate::cursor::Shapes,
     /// Play remote audio through our player: its jitter buffer target and the
     /// statistics it fills (`None`: FreeRDP's own PulseAudio backend).
     pub audio: Option<(u32, Arc<audio::Stats>)>,
@@ -274,31 +267,9 @@ impl Handler for Bridge {
         Some(Box::new(crate::sound::Output::new(*ms, stats.clone())))
     }
 
-    /// Hand the frame to the Wayland thread.
-    /// Frames are acknowledged once shown, which paces a well-behaved server; one that
-    /// sends regardless is held back here, so the queue (frames carry pixels) can't grow
-    /// without bound: past [`MAX_QUEUED_FRAMES`] or [`MAX_QUEUED_BYTES`] the channel
-    /// thread waits. Once the Wayland thread is closing, frames are dropped instead.
+    /// Hand the frame to the Wayland thread ([`Shared::queue_frame`]).
     fn gfx_frame(&mut self, frame: remote::GfxFrame) {
-        let s = &self.shared;
-        s.frames.fetch_add(1, Ordering::Relaxed); // a desktop update, for the overlay
-        loop {
-            if s.closing.load(Ordering::Acquire) {
-                return;
-            }
-            let queued = s.gfx_queued.load(Ordering::Acquire);
-            if queued < MAX_QUEUED_FRAMES && (queued == 0 || s.gfx_bytes.load(Ordering::Acquire) < MAX_QUEUED_BYTES) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        let bytes = frame.bytes();
-        s.gfx_queued.fetch_add(1, Ordering::AcqRel);
-        s.gfx_bytes.fetch_add(bytes, Ordering::AcqRel);
-        if self.tx.send(Event::Gfx(frame)).is_err() {
-            s.gfx_queued.fetch_sub(1, Ordering::AcqRel);
-            s.gfx_bytes.fetch_sub(bytes, Ordering::AcqRel);
-        }
+        self.shared.queue_frame(&self.tx, frame);
     }
 
     /// The runner's credentials, else the keyring's (once per host), else a prompt that
@@ -445,78 +416,16 @@ impl Handler for Bridge {
         }
     }
 
-    /// Cache new shapes and forward the one to show. A shape that failed to decode shows
-    /// the default arrow rather than nothing. Server-side moves are ignored: Wayland
-    /// clients can't warp the pointer.
+    /// Cache new shapes and forward the one to show ([`crate::cursor::Shapes`]).
     fn pointer(&mut self, update: PointerUpdate<'_>) {
-        let shape = match update {
-            PointerUpdate::New { id, image } => {
-                let room = self.cursors.len() < MAX_CURSORS;
-                let decoded = CursorImage::from_pointer(&image);
-                if crate::flags::debug("cursor") {
-                    let s = image.source;
-                    let what = match &decoded {
-                        Some(c) => c.describe(),
-                        None => "not decoded: the default arrow shows for it".to_string(),
-                    };
-                    eprintln!("cursor: {:.1} s: new {id}: sent {}x{}, {} bpp, masks {} + {} bytes{}; {what}", crate::flags::elapsed(), s.width, s.height, s.xor_bpp, s.xor_len, s.and_len, if room { "" } else { ", no room left (default arrow)" });
-                }
-                if let Some(c) = decoded.filter(|_| room) {
-                    self.cursors.insert(id, Arc::new(c));
-                }
-                return;
-            }
-            PointerUpdate::Free { id } => {
-                self.cursors.remove(&id);
-                return;
-            }
-            PointerUpdate::Set { id } => {
-                let shape = match self.cursors.get(&id) {
-                    Some(c) if c.is_invisible() => CursorShape::Hidden,
-                    Some(c) => CursorShape::Image(c.clone()),
-                    None => CursorShape::Default,
-                };
-                if crate::flags::debug("cursor") {
-                    let what = match &shape {
-                        CursorShape::Hidden => "fully transparent: hidden",
-                        CursorShape::Image(_) => "shown",
-                        CursorShape::Default => "not cached: the default arrow",
-                    };
-                    eprintln!("cursor: {:.1} s: show {id}, {what}", crate::flags::elapsed());
-                }
-                shape
-            }
-            PointerUpdate::Hidden => {
-                if crate::flags::debug("cursor") {
-                    eprintln!("cursor: {:.1} s: the server hides the pointer", crate::flags::elapsed());
-                }
-                CursorShape::Hidden
-            }
-            PointerUpdate::Default => {
-                if crate::flags::debug("cursor") {
-                    eprintln!("cursor: {:.1} s: the server's default pointer (the local arrow)", crate::flags::elapsed());
-                }
-                CursorShape::Default
-            }
-            PointerUpdate::Position { .. } => return,
-        };
-        let _ = self.tx.send(Event::Cursor(shape));
+        if let Some(shape) = self.cursors.update(update) {
+            let _ = self.tx.send(Event::Cursor(shape));
+        }
     }
 
-    /// Copy clipboard traffic out of FreeRDP's buffers and forward it. Remote data over
-    /// the size limit is treated as a failed request.
+    /// Copy clipboard traffic out of FreeRDP's buffers and forward it.
     fn clipboard(&mut self, ev: ClipboardEvent<'_>) {
-        let ev = match ev {
-            ClipboardEvent::Ready => ClipEvent::Ready,
-            ClipboardEvent::RemoteFormats(f) => ClipEvent::Formats(f.to_vec()),
-            ClipboardEvent::RemoteData { format, data, list } => ClipEvent::Data {
-                format,
-                data: data.filter(|d| d.len() <= MAX_DATA).map(<[u8]>::to_vec),
-                list,
-            },
-            ClipboardEvent::DataRequest { format } => ClipEvent::Request(format),
-        };
-        let _ = self.tx.send(Event::Clip(ev));
+        let _ = self.tx.send(Event::Clip(ClipEvent::of(ev)));
     }
 
     /// Server logon notices are informational; print them.

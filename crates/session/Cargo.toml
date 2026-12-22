@@ -20,6 +20,8 @@ system = ["freerdp/system"]
 # What every protocol shares with the session; no protocol in it.
 remote = { path = "../remote" }
 freerdp = { path = "../freerdp" }
+# Our own RFB client: VNC's module.
+rfb = { path = "../rfb" }
 # Only for its DEP_FREERDP3_LIBDIR (build.rs: the rpath); features come through freerdp.
 freerdp-sys = { path = "../freerdp-sys", default-features = false }
 rdpfile = { path = "../rdpfile", features = ["verify"] }

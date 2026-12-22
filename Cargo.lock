@@ -1416,6 +1416,7 @@ dependencies = [
  "promptproto",
  "rdpfile",
  "remote",
+ "rfb",
  "sctk-adwaita",
  "smithay-client-toolkit",
  "wayland-client",

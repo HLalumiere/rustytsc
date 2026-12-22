@@ -960,6 +960,40 @@ into main when V3 is complete, on the user's go, as V1 and V2 were):
     arrives given up, with the end told within two seconds; a pointer move asked while
     connecting, read by the server afterwards. The `backend` example connects this
     way now, so `scripts/rfb-servers.sh` runs it against both real servers.
+- **Step 3 is built:** a VNC desktop shows in the session's window, and its mouse and
+  clipboard work.
+  - **The glue** (`session/src/vnc.rs`) is the crate's handler, on the connection's
+    thread: the picture's steps go to the Wayland thread through the same bounded
+    queue as RDP's graphics pipeline, pointer shapes through the same cache, the
+    clipboard as the same events, the end as its reason. Those three were the bridge's
+    own code; they are shared now (`Shared::queue_frame`, `cursor::Shapes`,
+    `ClipEvent::of`), so RDP runs the same lines as before from one place.
+  - **Capabilities that come later:** a new `Event::Capabilities`. A VNC session
+    starts with the picture, the keyboard and the mouse, and learns the rest from the
+    server (TigerVNC: a new size and several monitors, a moment after the sign-in).
+  - **A desktop that isn't ours to size** is stretched to the window, as smart sizing
+    does: the window code did that already for a connection that can't resize.
+  - **Settings read so far:** `vnc shared` (on) and `vnc allow none` (off, and only
+    from a file of one's own or `--set`: a file from elsewhere doesn't get to say that
+    no sign-in will do). The connect timeout is 10 seconds an address.
+  - **`--debug=vnc`** traces the address reached, what the server asks for, the
+    desktop's size and name, each capability as it comes, the server's screens and the
+    clipboard's traffic.
+  - **Not yet:** the sign-in asks no one (the runner's password alone: step 4); keys
+    don't arrive at TigerVNC, which takes the QEMU key message but, unless started
+    with `RawKeyboard`, acts on its keysym alone, and the session sends none until
+    step 5 (found by the smoke script, from the server's log: "Key pressed: 0x0 /
+    0x1e"); a session without the GPU renderer is refused (step 7).
+  - **Checked by:** 3 more tests (794 in all): the shapes' cache, the file's VNC
+    settings, the trace's words. And `scripts/vnc-smoke.sh`, new: the real session on
+    the headless desktop against Xvnc with a password, 17 checks: the sign-in and the
+    trace; the desktop's colour over the window and a red rectangle where the server
+    has it (the 800×600 desktop stretched to the 1600×1000 window); a click read back
+    on the server at the place clicked, pressed and released; text copied on the
+    server pasted here, and text copied here pasted on the server (asked for when
+    pasted, not before); the window closed (exit 0); the server gone (the session
+    ends by itself); a port nobody listens on (exit 1, with its sentence). RDP's 18
+    smoke scripts pass on steps 1 and 2 (`scripts/smoke.sh --jobs 4`, 18 of 18).
 
 ### V4. Connections: catalog, directory, app (weight 3)
 
