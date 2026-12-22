@@ -8,15 +8,31 @@ use zeroize::Zeroizing;
 
 pub(crate) type Key = Zeroizing<[u8; 16]>;
 
-/// AES over whole blocks, in `cipher`'s mode.
-fn aes(cipher: Cipher, key: &[u8; 16], iv: &[u8; 16], data: &[u8]) -> Vec<u8> {
-    let mut c = Crypter::new(cipher, Mode::Encrypt, key, Some(iv)).expect("OpenSSL has AES");
-    c.pad(false);
+/// AES in counter mode from `counter`: the same to encrypt and to decrypt.
+fn ctr(key: &[u8; 16], counter: &[u8; 16], data: &[u8]) -> Vec<u8> {
+    let mut c = Crypter::new(Cipher::aes_128_ctr(), Mode::Encrypt, key, Some(counter)).expect("OpenSSL has AES");
     let mut out = vec![0; data.len() + 16];
     let n = c.update(data, &mut out).expect("AES");
     let n = n + c.finalize(&mut out[n..]).expect("AES");
     out.truncate(n);
     out
+}
+
+/// AES itself, a block at a time: what CMAC is made of.
+struct Blocks(Crypter);
+
+impl Blocks {
+    fn new(key: &[u8; 16]) -> Self {
+        let mut c = Crypter::new(Cipher::aes_128_ecb(), Mode::Encrypt, key, None).expect("OpenSSL has AES");
+        c.pad(false);
+        Self(c)
+    }
+    fn encrypt(&mut self, block: &[u8; 16]) -> [u8; 16] {
+        let mut out = [0; 32];
+        let n = self.0.update(block, &mut out).expect("AES");
+        assert_eq!(n, 16, "AES gives a block for a block");
+        out[..16].try_into().expect("a block")
+    }
 }
 
 /// RFC 4493's doubling in GF(2^128).
@@ -31,9 +47,8 @@ fn double(block: [u8; 16]) -> [u8; 16] {
 /// CMAC (RFC 4493) of `first` followed by `rest`: CBC-MAC over the message, its last
 /// block mixed with a subkey (and padded, if it isn't whole).
 fn cmac(key: &[u8; 16], first: &[u8], rest: &[u8]) -> [u8; 16] {
-    let zero = [0; 16];
-    let l: [u8; 16] = aes(Cipher::aes_128_cbc(), key, &zero, &zero).try_into().expect("a block");
-    let k1 = double(l);
+    let mut aes = Blocks::new(key);
+    let k1 = double(aes.encrypt(&[0; 16]));
     let mut m = [first, rest].concat();
     let subkey = if !m.is_empty() && m.len() % 16 == 0 {
         k1
@@ -44,7 +59,13 @@ fn cmac(key: &[u8; 16], first: &[u8], rest: &[u8]) -> [u8; 16] {
     };
     let last = m.len() - 16;
     m[last..].iter_mut().zip(subkey).for_each(|(b, k)| *b ^= k);
-    aes(Cipher::aes_128_cbc(), key, &zero, &m)[last..].try_into().expect("a block")
+    // Each block mixed into the one before, encrypted: the last is the MAC.
+    let mut mac = [0; 16];
+    for block in m.chunks_exact(16) {
+        mac.iter_mut().zip(block).for_each(|(a, b)| *a ^= b);
+        mac = aes.encrypt(&mac);
+    }
+    mac
 }
 
 /// The paper's OMAC with its number `t`: CMAC of a block holding `t`, then the data.
@@ -58,7 +79,7 @@ fn omac(key: &[u8; 16], t: u8, data: &[u8]) -> [u8; 16] {
 fn eax(key: &[u8; 16], nonce: &[u8; 16], header: &[u8], data: &[u8], encrypting: bool) -> (Vec<u8>, [u8; 16]) {
     let n = omac(key, 0, nonce);
     let h = omac(key, 1, header);
-    let out = aes(Cipher::aes_128_ctr(), key, &n, data);
+    let out = ctr(key, &n, data);
     let c = omac(key, 2, if encrypting { &out } else { data });
     (out, std::array::from_fn(|i| n[i] ^ h[i] ^ c[i]))
 }
