@@ -12,6 +12,7 @@ use std::io::Read;
 pub(crate) mod hextile;
 pub(crate) mod inflate;
 pub(crate) mod rre;
+pub(crate) mod tight;
 pub(crate) mod zrle;
 
 /// One colour, as the compositor takes it.

@@ -160,7 +160,7 @@ fn every_encoding_draws_the_servers_picture() {
     use Picture::*;
     // Rectangles that are one tile, part of one, several, a pixel, and nothing at all.
     let places = [(0, 0, 64, 48), (3, 5, 16, 16), (10, 1, 17, 33), (40, 20, 7, 3), (63, 47, 1, 1), (5, 5, 0, 0), (0, 40, 64, 1)];
-    for encoding in [0, 2, 5, 16] {
+    for encoding in [0, 2, 5, 7, 16] {
         for picture in [Noise as fn(u32) -> Picture, Flat, Blocks] {
             let script = places
                 .iter()
@@ -196,7 +196,7 @@ fn tiles_across_a_desktop_larger_than_one() {
     use Picture::*;
     // 200×150: ZRLE's tiles of 64 and Hextile's of 16, whole and cut, in rectangles
     // that begin and end anywhere.
-    for encoding in [5, 16] {
+    for encoding in [5, 7, 16] {
         let script = [Blocks(1), Noise(2), Blocks(3), Flat(4), Blocks(5)]
             .into_iter()
             .zip([(0, 0, 200, 150), (63, 63, 66, 66), (1, 2, 130, 5), (100, 20, 100, 130), (7, 70, 129, 65)])
@@ -639,6 +639,9 @@ fn a_misbehaving_server_is_refused_cleanly() {
         (TruncatedUpdate, "the server closed the connection (a rectangle)"),
         (HugeCutText, "the server closed the connection (the clipboard's text)"),
         (TruncatedColourMap, "the server closed the connection (a colour map)"),
+        (TightBadKind, "the server didn't follow the RFB protocol: a Tight rectangle of kind 11, which there isn't"),
+        (TightUnaskedJpeg, "the server didn't follow the RFB protocol: a Tight rectangle as JPEG, which we never asked for"),
+        (TightPaletteIndex, "the server didn't follow the RFB protocol: a Tight rectangle with colour 9 of a palette of 3"),
         (ZrleHuge, "the server didn't follow the RFB protocol: 4294967295 compressed bytes for a ZRLE rectangle of 4×4"),
         (ZrleGarbage, "the server didn't follow the RFB protocol: compressed data that zlib can't read"),
         (ZrleBomb, "the server didn't follow the RFB protocol: more compressed data than its rectangle holds"),

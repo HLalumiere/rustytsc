@@ -46,12 +46,12 @@ Open from the security audit of 2026-12-02 ([archive](archive/STATUS-REVIEWS.md#
 ## The RFB crate: V2 (begun 2026-12-22, on the branch v2-rfb-crate)
 The second phase of [PROTOCOLS-PLAN.md](PROTOCOLS-PLAN.md): our own RFB client (VNC's protocol), `crates/rfb`, pure Rust, not used by the session until V3. Six steps, listed under "V2" there with what each holds; one merge at the end, on the user's go.
 - **Step 1 is built:** the handshake (RFB 3.3, 3.7, 3.8; security type None, and only when allowed), the core messages both ways, Raw and CopyRect as `GfxOp`s on one surface (an update is a `GfxFrame`), and every length a server gives checked before memory follows it.
-- **The strict test server** (`rfb::testserver`) runs in `cargo test`: it follows RFC 6143 to the letter, stops at the first rule the client breaks, and has a misbehaving mode of 33 malformed or truncated messages the client must refuse cleanly.
+- **The strict test server** (`rfb::testserver`) runs in `cargo test`: it follows RFC 6143 to the letter, stops at the first rule the client breaks, and has a misbehaving mode of 36 malformed or truncated messages the client must refuse cleanly.
 - **Step 2 is built:** the five security types, strongest first: VeNCrypt's X509 types (the session inside TLS; a certificate that doesn't verify is the user's to judge), RSA-AES (types 5 and 6; AES-EAX built from OpenSSL's AES), Diffie-Hellman authentication (type 30, Apple Remote Desktop's), VNC authentication, None. What the user is asked goes through `trait Ask`, for V3's prompts.
-- **Step 3 is begun:** the RRE, Hextile and ZRLE decoders, with zlib read only as far as a rectangle needs; a rectangle of one colour is a `Fill` for the GPU. Tight and TightPNG are left.
-- **Checked by:** 60 tests in the crate (730 in all), clippy; the DES, CMAC and EAX parts against published vectors, each decoder against vectors made by hand and against the test server's own encoders.
+- **Step 3 is begun:** the RRE, Hextile, ZRLE and Tight decoders (Tight's fills and its copy, palette and gradient filters), with zlib read only as far as a rectangle needs; a rectangle of one colour is a `Fill` for the GPU. JPEG inside Tight and TightPNG are left.
+- **Checked by:** 66 tests in the crate (736 in all), clippy; the DES, CMAC and EAX parts against published vectors, each decoder against vectors made by hand and against the test server's own encoders.
 - **Not checked:** any real VNC server. No server is installed here (Xvnc, x11vnc, wayvnc, QEMU are all missing in WSL); the sign-ins were written from the specification and tested against a server written from the same reading. Step 6's recorded streams and V3's sessions settle it.
-- **Next:** Tight (with JPEG) and TightPNG, then step 4, the pseudo-encodings.
+- **Next:** JPEG inside Tight and TightPNG, then step 4, the pseudo-encodings.
 
 ## Faster smoke tests (2026-12-22, merged as 1.0.7)
 CI's `smoke` job ran its 18 scripts one after another: 26 of a run's 28 minutes (run 50975570330), where every other job was done within 10.

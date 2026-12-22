@@ -18,6 +18,11 @@ impl Default for Inflater {
 }
 
 impl Inflater {
+    /// Begin a new stream (Tight's begin anew on the server's word).
+    pub fn reset(&mut self) {
+        self.z.reset(true);
+    }
+
     /// The stream's next compressed bytes, to read what they inflate to.
     pub fn reading<'a>(&'a mut self, compressed: &'a [u8]) -> Inflating<'a> {
         Inflating { z: &mut self.z, input: compressed }

@@ -61,7 +61,7 @@ pub enum Step {
 pub enum Draw {
     /// New pixels (a pattern of `seed`), sent Raw.
     Raw { x: u16, y: u16, width: u16, height: u16, seed: u32 },
-    /// A picture, sent in `encoding` (one the server has an encoder for: 0, 2, 5, 16).
+    /// A picture, sent in `encoding` (one the server has an encoder for: 0, 2, 5, 7, 16).
     Encoded { x: u16, y: u16, width: u16, height: u16, picture: Picture, encoding: i32 },
     /// The pixels now at `from`, sent CopyRect.
     Copy { x: u16, y: u16, width: u16, height: u16, from: (u16, u16) },
@@ -143,6 +143,12 @@ pub enum Fault {
     HugeCutText,
     /// A colour map that stops short.
     TruncatedColourMap,
+    /// A Tight rectangle of a kind there isn't.
+    TightBadKind,
+    /// A Tight rectangle as JPEG, which a client must ask for.
+    TightUnaskedJpeg,
+    /// A Tight rectangle whose pixel names a colour past its palette.
+    TightPaletteIndex,
     /// A ZRLE rectangle that claims 4 GiB of compressed bytes.
     ZrleHuge,
     /// A ZRLE rectangle whose bytes aren't zlib's.
@@ -558,6 +564,82 @@ fn cpixel(c: [u8; 3], format: &PixelFormat, out: &mut Vec<u8>) {
     }
 }
 
+/// Tight (the community specification): one colour as a fill; up to 256 as a palette (a
+/// bit a pixel for two); more as they are or, turn about, through the gradient filter.
+/// Each rectangle takes the next of the four zlib streams, and every fifth begins its
+/// stream anew. `sent` counts the Tight rectangles so far.
+fn encode_tight(colours: &[[u8; 3]], w: usize, format: &PixelFormat, streams: &mut [flate2::Compress; 4], sent: usize) -> Vec<u8> {
+    // A TPIXEL: red, green, blue where the format is 32 bits with 8 for each; else the pixel.
+    let plain = format.bits_per_pixel == 32 && format.depth == 24 && (format.red_max, format.green_max, format.blue_max) == (255, 255, 255);
+    let tpixel = |c: [u8; 3], out: &mut Vec<u8>| if plain { out.extend_from_slice(&[c[2], c[1], c[0]]) } else { wire_pixel(c, format, out) };
+    let mut palette: Vec<[u8; 3]> = Vec::new();
+    for c in colours {
+        if palette.len() <= 256 && !palette.contains(c) {
+            palette.push(*c);
+        }
+    }
+    let stream = sent % 4;
+    let mut control = (stream as u8) << 4;
+    if sent.is_multiple_of(5) {
+        control |= 1 << stream;
+        streams[stream] = flate2::Compress::new(flate2::Compression::default(), true);
+    }
+    let (mut m, mut data) = (Vec::new(), Vec::new());
+    match palette.len() {
+        // Nothing to draw: a copy of no pixels.
+        0 => m.push(control),
+        1 => {
+            m.push(0x80 | control & 0x0f);
+            tpixel(palette[0], &mut m);
+            return m;
+        }
+        n @ 2..=256 => {
+            m.extend_from_slice(&[control | 0x40, 1, (n - 1) as u8]);
+            palette.iter().for_each(|c| tpixel(*c, &mut m));
+            let index = |c: &[u8; 3]| palette.iter().position(|p| p == c).expect("a colour of the palette") as u8;
+            for row in colours.chunks(w) {
+                if n == 2 {
+                    let mut packed = vec![0u8; w.div_ceil(8)];
+                    row.iter().enumerate().for_each(|(i, c)| packed[i / 8] |= index(c) << (7 - i % 8));
+                    data.extend(packed);
+                } else {
+                    data.extend(row.iter().map(index));
+                }
+            }
+        }
+        // The gradient filter is defined for red, green and blue of 8 bits alone.
+        _ if plain && sent.is_multiple_of(2) => {
+            m.extend_from_slice(&[control | 0x40, 2]);
+            let at = |x: usize, y: usize, dx: usize, dy: usize, ch: usize| if x >= dx && y >= dy { i32::from(colours[(y - dy) * w + x - dx][2 - ch]) } else { 0 };
+            for (i, c) in colours.iter().enumerate() {
+                let (x, y) = (i % w, i / w);
+                for ch in 0..3 {
+                    let predicted = (at(x, y, 1, 0, ch) + at(x, y, 0, 1, ch) - at(x, y, 1, 1, ch)).clamp(0, 255);
+                    data.push(c[2 - ch].wrapping_sub(predicted as u8));
+                }
+            }
+        }
+        _ => {
+            m.push(control);
+            colours.iter().for_each(|c| tpixel(*c, &mut data));
+        }
+    }
+    if data.len() < 12 {
+        m.extend(data);
+        return m;
+    }
+    let mut compressed = Vec::with_capacity(data.len() + data.len() / 100 + 64);
+    streams[stream].compress_vec(&data, &mut compressed, flate2::FlushCompress::Sync).expect("zlib");
+    let n = compressed.len();
+    match n {
+        0..=0x7f => m.push(n as u8),
+        0x80..=0x3fff => m.extend_from_slice(&[n as u8 | 0x80, (n >> 7) as u8]),
+        _ => m.extend_from_slice(&[n as u8 | 0x80, (n >> 7) as u8 | 0x80, (n >> 14) as u8]),
+    }
+    m.extend(compressed);
+    m
+}
+
 /// ZRLE (RFC 6143, 7.7.6): each tile of 64×64 as one colour, a palette (packed, or in
 /// runs, turn about) or, past 16 colours, raw or runs of colours (turn about); the lot
 /// through the connection's zlib stream, flushed.
@@ -750,6 +832,9 @@ struct Session {
     asked: bool,
     /// ZRLE's zlib stream.
     zrle: flate2::Compress,
+    /// Tight's four, and how many Tight rectangles went out.
+    tight: [flate2::Compress; 4],
+    tight_sent: usize,
 }
 
 impl Server {
@@ -781,6 +866,8 @@ impl Server {
             encodings: Vec::new(),
             asked: false,
             zrle: flate2::Compress::new(flate2::Compression::default(), true),
+            tight: [(); 4].map(|()| flate2::Compress::new(flate2::Compression::default(), true)),
+            tight_sent: 0,
         };
         let mut io = Io { stream: Stream::Plain(stream) };
         if let Err(Stop::Violation(v)) = self.serve(&mut io, &mut report, &mut session) {
@@ -851,6 +938,10 @@ impl Server {
                                     0 => s.fb.pixels(x, y, w, h, &s.format),
                                     2 => encode_rre(&s.fb.colours(x, y, w, h), w, &s.format),
                                     5 => encode_hextile(&s.fb, x, y, w, h, &s.format),
+                                    7 => {
+                                        s.tight_sent += 1;
+                                        encode_tight(&s.fb.colours(x, y, w, h), w, &s.format, &mut s.tight, s.tight_sent)
+                                    }
                                     16 => encode_zrle(&s.fb, x, y, w, h, &s.format, &mut s.zrle),
                                     other => panic!("the test server has no encoder for encoding {other}"),
                                 });
@@ -1350,6 +1441,9 @@ impl Server {
             Fault::TruncatedUpdate => [update(3), rect(0, 0, w, 1, 0), s.fb.pixels(0, 0, w, 1, &s.format)].concat(),
             Fault::HugeCutText => [vec![3, 0, 0, 0], u32::MAX.to_be_bytes().to_vec(), vec![b'x'; 1024]].concat(),
             Fault::TruncatedColourMap => vec![1, 0, 0, 0, 0, 200, 1, 2, 3],
+            Fault::TightBadKind => [update(1), rect(0, 0, 4, 4, 7), vec![0xb0, 0, 0, 0]].concat(),
+            Fault::TightUnaskedJpeg => [update(1), rect(0, 0, 4, 4, 7), vec![0x90, 2, 0xff, 0xd8]].concat(),
+            Fault::TightPaletteIndex => [update(1), rect(0, 0, 2, 2, 7), vec![0x40, 1, 2, 1, 1, 1, 2, 2, 2, 3, 3, 3, 0, 1, 2, 9]].concat(),
             Fault::ZrleHuge => [update(1), rect(0, 0, 4, 4, 16), u32::MAX.to_be_bytes().to_vec(), vec![0; 64]].concat(),
             Fault::ZrleGarbage => [update(1), rect(0, 0, 4, 4, 16), vec![0, 0, 0, 8], vec![0xde, 0xad, 0xbe, 0xef, 1, 2, 3, 4]].concat(),
             Fault::ZrleBomb => {
