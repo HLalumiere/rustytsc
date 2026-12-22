@@ -421,6 +421,38 @@ fn the_extended_clipboard_goes_both_ways_in_its_formats() {
     );
 }
 
+#[test]
+fn a_server_that_isnt_told_of_our_clipboard_is_given_its_text() {
+    // The Extended Clipboard without "notify" (libvncserver's): text up to the length
+    // the server takes unasked goes as it is copied, whole; longer text the old way.
+    let takes = Caps { formats: Formats::of(&[Format::Text]), request: true, peek: true, notify: false, provide: true, sizes: [24, 0, 0, 0] };
+    let s = start(Server { clipboard: Some(takes), script: vec![Step::Update(vec![]), Step::Update(vec![])], ..Server::default() });
+    s.begun();
+    assert_eq!(s.next(), Seen::Frame(Some(1)));
+    let text = || vec![ClipFormat { id: CF_UNICODETEXT, name: None }];
+    assert!(s.handle.clipboard_offer(text()));
+    assert_eq!(s.next(), Seen::DataRequest(CF_UNICODETEXT));
+    assert!(s.handle.clipboard_respond(Some(windows("short €"))));
+    assert!(s.handle.clipboard_offer(text()));
+    assert_eq!(s.next(), Seen::DataRequest(CF_UNICODETEXT));
+    assert!(s.handle.clipboard_respond(Some(windows("longer than it takes: €"))));
+    // Copied, and gone before it could be read: nothing to give.
+    assert!(s.handle.clipboard_offer(text()));
+    assert_eq!(s.next(), Seen::DataRequest(CF_UNICODETEXT));
+    assert!(s.handle.clipboard_respond(None));
+    assert_eq!(s.after(1), []);
+    let (report, _) = s.end();
+    let short = "short €\0".as_bytes();
+    assert_eq!(
+        sent(&report),
+        [
+            Message::Clipboard { flags: 0x1f00_000f, content: vec![0; 16] },
+            Message::Clipboard { flags: 0x1000_0001, content: [&(short.len() as u32).to_be_bytes()[..], short].concat() },
+            Message::CutText(b"longer than it takes: ?".to_vec()),
+        ]
+    );
+}
+
 fn monitor(output_id: u32, left: i32, width: i32, height: i32) -> layout::Monitor {
     layout::Monitor {
         output_id,
