@@ -11,6 +11,7 @@
 //!   --click X,Y         press and release the left button there, after the first update
 //!   --key KEYSYM        press and release that key (hex, as 0xff0d), after the first update
 //!   --encodings 7,16    ask for these of ours alone, in this order
+//!   --jpeg Q            ask Tight for JPEG of quality Q, 0 to 9
 //!   --frames N          stop after N whole updates (default: until two quiet seconds)
 //!   --ppm FILE          write the picture
 //! ```
@@ -67,6 +68,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--encodings" => encodings = Some(value()?.split(',').map(str::parse).collect::<Result<Vec<i32>, _>>()?),
             "--frames" => frames = value()?.parse()?,
             "--ppm" => ppm = Some(value()?),
+            "--jpeg" => opts.jpeg = Some(value()?.parse()?),
             "--root" => opts.roots.push(openssl::x509::X509::from_pem(&std::fs::read(value()?)?)?.to_der()?),
             "--quiet" => quiet = value()?.parse()?,
             "--click" => {

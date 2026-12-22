@@ -28,6 +28,8 @@ use std::time::Duration;
 /// in SetEncodings is a violation.
 pub const DOCUMENTED: &[i32] = &[
     0, 1, 2, 5, 7, 16, 50, -223, -224, -239, -258, -260, -261, -308, -312, -313, -314, -316, 0x574d5664, -1063131698,
+    // The JPEG quality levels.
+    -23, -24, -25, -26, -27, -28, -29, -30, -31, -32,
 ];
 
 /// How the server answers a client it turns away.
@@ -57,14 +59,18 @@ pub enum Step {
 }
 
 /// One rectangle of an update.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Draw {
     /// New pixels (a pattern of `seed`), sent Raw.
     Raw { x: u16, y: u16, width: u16, height: u16, seed: u32 },
-    /// A picture, sent in `encoding` (one the server has an encoder for: 0, 2, 5, 7, 16).
+    /// A picture, sent in `encoding` (one the server has an encoder for: 0, 2, 5, 7, 16,
+    /// -260).
     Encoded { x: u16, y: u16, width: u16, height: u16, picture: Picture, encoding: i32 },
     /// The pixels now at `from`, sent CopyRect.
     Copy { x: u16, y: u16, width: u16, height: u16, from: (u16, u16) },
+    /// `body` as a rectangle of `encoding`, which should draw `shows` (B, G, R, row after
+    /// row): for what the server has no encoder for, a JPEG picture.
+    Sent { x: u16, y: u16, width: u16, height: u16, encoding: i32, body: Vec<u8>, shows: Vec<[u8; 3]> },
 }
 
 /// What a rectangle is painted with: each kind suits other paths of an encoding.
@@ -149,6 +155,10 @@ pub enum Fault {
     TightUnaskedJpeg,
     /// A Tight rectangle whose pixel names a colour past its palette.
     TightPaletteIndex,
+    /// A TightPNG rectangle through Tight's own filters and zlib.
+    TightPngBasic,
+    /// A TightPNG rectangle whose picture isn't PNG.
+    TightPngGarbage,
     /// A ZRLE rectangle that claims 4 GiB of compressed bytes.
     ZrleHuge,
     /// A ZRLE rectangle whose bytes aren't zlib's.
@@ -474,6 +484,16 @@ impl Framebuffer {
             self.bgra[dst..dst + w * 4].copy_from_slice(&before[src..src + w * 4]);
         }
     }
+    /// Set a rectangle's colours (B, G, R, row after row).
+    fn set(&mut self, x: usize, y: usize, w: usize, h: usize, colours: &[[u8; 3]]) {
+        assert!(x + w <= self.width && y + h <= self.height, "the script draws outside the desktop");
+        assert_eq!(colours.len(), w * h, "the script's colours aren't its rectangle's");
+        for (i, c) in colours.iter().enumerate() {
+            let at = ((y + i / w) * self.width + x + i % w) * 4;
+            self.bgra[at..at + 3].copy_from_slice(c);
+        }
+    }
+
     /// Paint a rectangle with a picture.
     fn picture(&mut self, x: usize, y: usize, w: usize, h: usize, picture: Picture) {
         assert!(x + w <= self.width && y + h <= self.height, "the script draws outside the desktop");
@@ -630,14 +650,60 @@ fn encode_tight(colours: &[[u8; 3]], w: usize, format: &PixelFormat, streams: &m
     }
     let mut compressed = Vec::with_capacity(data.len() + data.len() / 100 + 64);
     streams[stream].compress_vec(&data, &mut compressed, flate2::FlushCompress::Sync).expect("zlib");
-    let n = compressed.len();
-    match n {
-        0..=0x7f => m.push(n as u8),
-        0x80..=0x3fff => m.extend_from_slice(&[n as u8 | 0x80, (n >> 7) as u8]),
-        _ => m.extend_from_slice(&[n as u8 | 0x80, (n >> 7) as u8 | 0x80, (n >> 14) as u8]),
-    }
+    m.extend(compact(compressed.len()));
     m.extend(compressed);
     m
+}
+
+/// A length as Tight writes it: in one to three bytes, the lowest seven bits first.
+pub fn compact(n: usize) -> Vec<u8> {
+    assert!(n < 1 << 22, "Tight has no length that long");
+    match n {
+        0..=0x7f => vec![n as u8],
+        0x80..=0x3fff => vec![n as u8 | 0x80, (n >> 7) as u8],
+        _ => vec![n as u8 | 0x80, (n >> 7) as u8 | 0x80, (n >> 14) as u8],
+    }
+}
+
+/// TightPNG (the community specification): one colour as a fill, anything else as a PNG
+/// picture: of red, green and blue or, turn about where 256 colours are enough, of a
+/// palette. `sent` counts the rectangles so far.
+fn encode_tight_png(colours: &[[u8; 3]], w: usize, format: &PixelFormat, sent: usize) -> Vec<u8> {
+    let plain = format.bits_per_pixel == 32 && format.depth == 24 && (format.red_max, format.green_max, format.blue_max) == (255, 255, 255);
+    let mut palette: Vec<[u8; 3]> = Vec::new();
+    for c in colours {
+        if palette.len() <= 256 && !palette.contains(c) {
+            palette.push(*c);
+        }
+    }
+    // (A rectangle of no pixels has no picture: a fill of nothing.)
+    if palette.len() <= 1 {
+        let colour = palette.first().copied().unwrap_or_default();
+        let mut m = vec![0x80];
+        if plain {
+            m.extend_from_slice(&[colour[2], colour[1], colour[0]]);
+        } else {
+            wire_pixel(colour, format, &mut m);
+        }
+        return m;
+    }
+    let mut picture = Vec::new();
+    {
+        let mut e = png::Encoder::new(&mut picture, w as u32, (colours.len() / w) as u32);
+        e.set_depth(png::BitDepth::Eight);
+        let data: Vec<u8> = if palette.len() <= 256 && sent.is_multiple_of(2) {
+            e.set_color(png::ColorType::Indexed);
+            e.set_palette(palette.iter().flat_map(|c| [c[2], c[1], c[0]]).collect::<Vec<u8>>());
+            colours.iter().map(|c| palette.iter().position(|p| p == c).expect("a colour of the palette") as u8).collect()
+        } else {
+            e.set_color(png::ColorType::Rgb);
+            colours.iter().flat_map(|c| [c[2], c[1], c[0]]).collect()
+        };
+        let mut writer = e.write_header().expect("png");
+        writer.write_image_data(&data).expect("png");
+        writer.finish().expect("png");
+    }
+    [&[0xa0][..], &compact(picture.len()), &picture].concat()
 }
 
 /// ZRLE (RFC 6143, 7.7.6): each tile of 64×64 as one colour, a palette (packed, or in
@@ -920,7 +986,7 @@ impl Server {
                     let mut m = vec![0, 0];
                     m.extend_from_slice(&(draws.len() as u16).to_be_bytes());
                     for d in draws {
-                        match *d {
+                        match d.clone() {
                             Draw::Raw { x, y, width, height, seed } => {
                                 let (x, y, w, h) = (x.into(), y.into(), width.into(), height.into());
                                 s.fb.paint(x, y, w, h, seed);
@@ -943,8 +1009,21 @@ impl Server {
                                         encode_tight(&s.fb.colours(x, y, w, h), w, &s.format, &mut s.tight, s.tight_sent)
                                     }
                                     16 => encode_zrle(&s.fb, x, y, w, h, &s.format, &mut s.zrle),
+                                    -260 => {
+                                        s.tight_sent += 1;
+                                        encode_tight_png(&s.fb.colours(x, y, w, h), w, &s.format, s.tight_sent)
+                                    }
                                     other => panic!("the test server has no encoder for encoding {other}"),
                                 });
+                            }
+                            Draw::Sent { x, y, width, height, encoding, body, shows } => {
+                                if !s.encodings.contains(&encoding) {
+                                    return violation(format!("never asked for encoding {encoding}, which the script draws with"));
+                                }
+                                let (x, y, w, h) = (x.into(), y.into(), width.into(), height.into());
+                                s.fb.set(x, y, w, h, &shows);
+                                m.extend(rect(x, y, w, h, encoding));
+                                m.extend(body);
                             }
                             Draw::Copy { x, y, width, height, from } => {
                                 if !s.encodings.contains(&1) {
@@ -1444,6 +1523,8 @@ impl Server {
             Fault::TightBadKind => [update(1), rect(0, 0, 4, 4, 7), vec![0xb0, 0, 0, 0]].concat(),
             Fault::TightUnaskedJpeg => [update(1), rect(0, 0, 4, 4, 7), vec![0x90, 2, 0xff, 0xd8]].concat(),
             Fault::TightPaletteIndex => [update(1), rect(0, 0, 2, 2, 7), vec![0x40, 1, 2, 1, 1, 1, 2, 2, 2, 3, 3, 3, 0, 1, 2, 9]].concat(),
+            Fault::TightPngBasic => [update(1), rect(0, 0, 2, 1, -260), vec![0x00, 1, 2, 3, 4, 5, 6]].concat(),
+            Fault::TightPngGarbage => [update(1), rect(0, 0, 2, 1, -260), vec![0xa0, 8, 0x89, b'P', b'N', b'G', 1, 2, 3, 4]].concat(),
             Fault::ZrleHuge => [update(1), rect(0, 0, 4, 4, 16), u32::MAX.to_be_bytes().to_vec(), vec![0; 64]].concat(),
             Fault::ZrleGarbage => [update(1), rect(0, 0, 4, 4, 16), vec![0, 0, 0, 8], vec![0xde, 0xad, 0xbe, 0xef, 1, 2, 3, 4]].concat(),
             Fault::ZrleBomb => {

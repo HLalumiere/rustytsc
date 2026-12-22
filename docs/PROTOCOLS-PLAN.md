@@ -541,8 +541,7 @@ into main when V2 is complete, on the user's go, as V1 was):
     padding of the Diffie-Hellman secret and VeNCrypt's bytes are read from the
     specification (and TigerVNC's behaviour as remembered), and our server was written
     from the same reading. A TigerVNC server and a Mac settle it (step 6, and V3).
-- **Step 3 is begun:** RRE, Hextile, ZRLE and Tight without JPEG are built (`decode/`);
-  Tight's JPEG and TightPNG are left.
+- **Step 3 is done:** RRE, Hextile, ZRLE, Tight (with JPEG) and TightPNG (`decode/`).
   - **Each decoder** reads one rectangle from the stream and gives its pixels, or one
     colour when the rectangle is one (a `Fill` for the GPU; other rectangles are
     `Upload`s, in strips of 4 MB). Every place and size the server gives is checked
@@ -559,20 +558,56 @@ into main when V2 is complete, on the user's go, as V1 was):
     over its four zlib streams, each begun anew on the server's word. Checked against
     TigerVNC's decoder as read (the control byte's bits, the lengths in one to three
     bytes, twelve bytes as the least that is compressed, 2048 as the widest rectangle).
-    A server sends JPEG only to a client that named a quality, which we don't yet: a
-    JPEG rectangle is refused as something we never asked for.
-  - **We ask for** CopyRect, Tight, ZRLE, Hextile, RRE, Raw, in that order.
-  - **The test server** encodes RRE, Hextile, ZRLE (every tile kind) and Tight (every
-    filter, the four streams in turn, a stream begun anew now and then) from three kinds
-    of picture: noise, one colour, blocks of a few colours. Six more faults: 36.
-  - **Checked by:** 66 tests in the crate: vectors made by hand for each decoder and
+    A palette of one colour (the text has two as the least) and Tight's pixels without
+    zlib (for a client that asked, which we don't) are refused.
+  - **JPEG** (`decode/picture.rs`, through `zune-jpeg`: pure Rust, so the crate has no
+    FFmpeg in it and its fuzz targets no C; decided 2026-12-22). A server may send JPEG
+    only to a client that named a quality: `Options::jpeg` (0 to 9, off unless set) asks
+    for it, and a JPEG rectangle we didn't ask for is refused. The picture must be its
+    rectangle's size, which is checked before a pixel is decoded, and whole: the
+    decoder runs strict, so one cut short is an error, not grey where data lacks.
+  - **TightPNG** (encoding -260, the same decoder): fills and JPEG as Tight's, a PNG
+    picture (the `png` crate, as the clipboard's) in place of the filters and the zlib
+    streams, which it hasn't: a rectangle through them is refused. A PNG of any colour
+    type and depth is read; what it has of transparency is left out.
+  - **We ask for** CopyRect, Tight, TightPNG, ZRLE, Hextile, RRE, Raw, in that order,
+    and the JPEG quality last where one is set.
+  - **The test server** encodes RRE, Hextile, ZRLE (every tile kind), Tight (every
+    filter, the four streams in turn, a stream begun anew now and then) and TightPNG
+    (pictures of red, green and blue, and of a palette) from three kinds of picture:
+    noise, one colour, blocks of a few colours; a script can also send bytes of its own
+    as a rectangle, which is how JPEG pictures go out (two of a known gradient, made
+    with ffmpeg: `tests/data`). Eight more faults: 38.
+  - **Checked by:** 73 tests in the crate: vectors made by hand for each decoder and
     each tile kind, the client's picture against the server's for every encoding and
     picture on rectangles of every shape (a pixel, none, tiles whole and cut), and one
-    zlib stream serving rectangle after rectangle.
-  - **Left:** JPEG inside Tight (a decoder to choose: `zune-jpeg`, pure Rust, or
-    libavcodec through `crates/media`; the first keeps this crate free of FFmpeg and easy
-    to fuzz, and is a new dependency for the packages' lists) and TightPNG (the `png`
-    crate the session already has).
+    zlib stream serving rectangle after rectangle; JPEG pictures within a few steps
+    of the gradient they were made from, PNG ones exact.
+- **Checked against real servers (2026-12-22):** `scripts/rfb-servers.sh` starts
+  TigerVNC's Xvnc (1.13.1) on a display of its own, with a still screen (a plaid root, a
+  window with text, a fractal of many colours), and x11vnc (0.9.16, libvncserver's
+  encoders) serving that same display; both on this machine alone. It drives them with
+  the crate's probe (`examples/probe.rs`: sign in, draw in memory, print the picture's
+  SHA-256). 54 checks, all passing, and nothing in the crate had to change for them:
+  - **Encodings:** Raw, RRE, Hextile, ZRLE and Tight each give the same picture, from
+    both servers; through JPEG the picture is near the exact one (a mean difference of
+    0.1 of 255 from Xvnc, which sends the exact pixels after, and 1.6 from x11vnc).
+  - **Sign-ins (Xvnc):** VNC authentication, VeNCrypt's X509Vnc and X509None, RA2 and
+    RA2ne sign in; a wrong password is refused with the server's words in each; an
+    unknown certificate or RSA key is shown and not taken unless accepted; with the
+    certificate's authority among our roots nobody is asked. x11vnc: VNC
+    authentication.
+  - **Input (Xvnc):** a click and a key arrive at an X client as sent.
+  - **Seen on the way:** TigerVNC as it comes (its own list of types, no certificate)
+    gets VNC authentication inside VeNCrypt from us, not encrypted, where its own
+    viewer takes TLSVnc: TLS with no certificate. The plan has the X509 types only;
+    whether to take the TLS types too (encrypted against listening, not against a
+    server in the middle, and to be shown so) is asked of the user. A server that
+    offers RA2_256 alone is refused with what it offers.
+  - **Not checked there:** Diffie-Hellman authentication (type 30: macOS's server),
+    Plain (it signs in to the machine's own accounts), TightPNG (QEMU, noVNC's
+    servers), Tight's gradient filter (neither server sends it), a JPEG picture of
+    grey alone.
 - **Decided on the way:**
   - The crate blocks on `Read` and gives events one at a time; its thread, and sending
     from other threads, come with step 5 (the stream must then be split or cloned: a

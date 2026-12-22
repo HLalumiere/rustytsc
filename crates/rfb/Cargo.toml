@@ -24,5 +24,8 @@ thiserror.workspace = true
 zeroize.workspace = true
 # zlib, for ZRLE and Tight: streams that last as long as the connection.
 flate2 = "1"
+# Tight's JPEG rectangles, and TightPNG's PNG ones.
+zune-jpeg = "0.5"
+png = "0.18"
 # DES for VNC authentication (as triple DES with one key), and later TLS, RSA and AES.
 openssl = "0.10"

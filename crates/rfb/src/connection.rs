@@ -23,7 +23,8 @@ const STRIP_BYTES: usize = 4 << 20;
 pub const MAX_CUT_TEXT: usize = 16 << 20;
 
 /// The encodings we ask for, the ones we would rather have first (SetEncodings).
-pub const ENCODINGS: &[i32] = &[encoding::COPY_RECT, encoding::TIGHT, encoding::ZRLE, encoding::HEXTILE, encoding::RRE, encoding::RAW];
+pub const ENCODINGS: &[i32] =
+    &[encoding::COPY_RECT, encoding::TIGHT, encoding::TIGHT_PNG, encoding::ZRLE, encoding::HEXTILE, encoding::RRE, encoding::RAW];
 
 /// What the server sent.
 #[derive(Debug)]
@@ -100,6 +101,8 @@ pub struct Connection<S> {
     zrle: decode::inflate::Inflater,
     /// Tight's four.
     tight: decode::tight::Tight,
+    /// The wishes that go with every SetEncodings (the JPEG quality).
+    wishes: Vec<i32>,
     next_frame: u32,
     /// Bytes of steps held before they go out mid-update (`remote::MAX_BATCH_BYTES`).
     batch_limit: usize,
@@ -114,7 +117,8 @@ impl<S: Read + Write> Connection<S> {
         let h = handshake(&mut wire, opts, ask)?;
         check_size(h.init.width, h.init.height)?;
         wire.send(&client::set_pixel_format(&PixelFormat::BGRX))?;
-        wire.send(&client::set_encodings(ENCODINGS))?;
+        let wishes: Vec<i32> = opts.jpeg.iter().map(|q| encoding::JPEG_QUALITY_0 + i32::from((*q).min(9))).collect();
+        wire.send(&client::set_encodings(&[ENCODINGS, &wishes[..]].concat()))?;
         Ok(Self {
             wire,
             version: h.version,
@@ -126,7 +130,8 @@ impl<S: Read + Write> Connection<S> {
             height: h.init.height,
             update: None,
             zrle: Default::default(),
-            tight: Default::default(),
+            tight: decode::tight::Tight::new(opts.jpeg.is_some()),
+            wishes,
             next_frame: 1,
             batch_limit: MAX_BATCH_BYTES,
         })
@@ -191,7 +196,7 @@ impl<S: Read + Write> Connection<S> {
     /// narrower choice than [`ENCODINGS`], for a tool or a test. What isn't one of ours
     /// is left out: we ask for nothing we don't decode.
     pub fn prefer(&mut self, encodings: &[i32]) -> Result<()> {
-        let ours: Vec<i32> = encodings.iter().copied().filter(|e| ENCODINGS.contains(e)).collect();
+        let ours: Vec<i32> = encodings.iter().copied().filter(|e| ENCODINGS.contains(e)).chain(self.wishes.iter().copied()).collect();
         self.wire.send(&client::set_encodings(&ours))
     }
 
@@ -317,7 +322,8 @@ impl<S: Read + Write> Connection<S> {
                 }
                 encoding::RRE => u.draw(x, y, w, h, decode::rre::decode(&mut self.wire, w as usize, h as usize)?),
                 encoding::HEXTILE => u.draw(x, y, w, h, decode::hextile::decode(&mut self.wire, w as usize, h as usize)?),
-                encoding::TIGHT => u.draw(x, y, w, h, self.tight.decode(&mut self.wire, w as usize, h as usize)?),
+                encoding::TIGHT => u.draw(x, y, w, h, self.tight.decode(&mut self.wire, w as usize, h as usize, false)?),
+                encoding::TIGHT_PNG => u.draw(x, y, w, h, self.tight.decode(&mut self.wire, w as usize, h as usize, true)?),
                 // 7.7.6: a length, and that many bytes of the connection's zlib stream.
                 encoding::ZRLE => {
                     let length = self.wire.u32("a ZRLE rectangle")? as usize;

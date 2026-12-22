@@ -2,9 +2,12 @@
 //! its pixels through a filter (as they are, as a palette's indexes, or as differences
 //! from their neighbours) and one of four zlib streams, or a JPEG picture.
 //!
+//! TightPNG ("Tight PNG Encoding") is Tight with a PNG picture in place of the filters
+//! and the zlib streams.
+//!
 //! A pixel here is a TPIXEL: in our format, three bytes (red, green, blue).
 use super::inflate::Inflater;
-use super::{Colour, Decoded};
+use super::{picture, Colour, Decoded};
 use crate::error::{protocol, Result};
 use crate::wire::Wire;
 use std::io::Read;
@@ -15,9 +18,10 @@ pub(crate) const MAX_WIDTH: usize = 2048;
 const MIN_TO_COMPRESS: usize = 12;
 
 /// The decoder's state: Tight's four zlib streams, which last as long as the connection.
-#[derive(Default)]
 pub(crate) struct Tight {
     streams: [Inflater; 4],
+    /// We named a JPEG quality: only then may a server send JPEG.
+    jpeg: bool,
 }
 
 fn tpixel(rgb: &[u8]) -> Colour {
@@ -42,8 +46,12 @@ fn compact<S: Read>(wire: &mut Wire<S>) -> Result<usize> {
 }
 
 impl Tight {
-    /// One rectangle of `width`×`height`.
-    pub fn decode<S: Read>(&mut self, wire: &mut Wire<S>, width: usize, height: usize) -> Result<Decoded> {
+    pub fn new(jpeg: bool) -> Self {
+        Self { streams: Default::default(), jpeg }
+    }
+
+    /// One rectangle of `width`×`height`, of Tight or (`png`) of TightPNG.
+    pub fn decode<S: Read>(&mut self, wire: &mut Wire<S>, width: usize, height: usize, png: bool) -> Result<Decoded> {
         // The first byte: which streams begin anew (its low four bits), and what follows.
         let control = wire.u8("a Tight rectangle")?;
         for (i, stream) in self.streams.iter_mut().enumerate() {
@@ -58,10 +66,21 @@ impl Tight {
         if width > MAX_WIDTH {
             return protocol(format!("a Tight rectangle {width} pixels wide, where {MAX_WIDTH} is the most"));
         }
+        let name = if png { "TightPNG" } else { "Tight" };
+        // A picture: its length, and that many bytes.
+        let whole = |wire: &mut Wire<S>| {
+            let length = compact(wire)?;
+            wire.text(length, length, "a Tight rectangle")
+        };
         match kind {
-            0..=7 => {}
-            9 => return protocol("a Tight rectangle as JPEG, which we never asked for"),
-            _ => return protocol(format!("a Tight rectangle of kind {kind}, which there isn't")),
+            0..=7 if !png => {}
+            0..=7 => return protocol("a TightPNG rectangle through Tight's filters and zlib, which TightPNG hasn't"),
+            9 if self.jpeg => return Ok(Decoded::Pixels(picture::jpeg(&whole(wire)?, width, height)?)),
+            9 => return protocol(format!("a {name} rectangle as JPEG, which we never asked for")),
+            10 if png => return Ok(Decoded::Pixels(picture::png(&whole(wire)?, width, height)?)),
+            // Tight's pixels with no zlib at all are for a client that asked for them.
+            10 | 14 if !png => return protocol("a Tight rectangle without zlib, which we never asked for"),
+            _ => return protocol(format!("a {name} rectangle of kind {kind}, which there isn't")),
         }
 
         // Basic compression: a filter (named when bit 6 says so), and a row's bytes.
@@ -71,11 +90,14 @@ impl Tight {
             0 | 2 => width * 3,
             1 => {
                 let colours = usize::from(wire.u8("a Tight palette")?) + 1;
+                if colours < 2 {
+                    return protocol("a Tight palette of one colour, where two are the least");
+                }
                 let mut rgb = vec![0; colours * 3];
                 wire.fill(&mut rgb, "a Tight palette")?;
                 palette = rgb.chunks_exact(3).map(tpixel).collect();
-                // One bit a pixel for two colours (or one), else a byte.
-                if colours <= 2 {
+                // One bit a pixel for two colours, else a byte.
+                if colours == 2 {
                     width.div_ceil(8)
                 } else {
                     width
@@ -111,7 +133,7 @@ impl Tight {
             1 => {
                 for line in data.chunks_exact(row.max(1)).take(height) {
                     for x in 0..width {
-                        let index = if palette.len() <= 2 { usize::from(line[x / 8] >> (7 - x % 8) & 1) } else { usize::from(line[x]) };
+                        let index = if palette.len() == 2 { usize::from(line[x / 8] >> (7 - x % 8) & 1) } else { usize::from(line[x]) };
                         let Some(colour) = palette.get(index) else {
                             return protocol(format!("a Tight rectangle with colour {index} of a palette of {}", palette.len()));
                         };
@@ -153,7 +175,7 @@ mod tests {
 
     fn run(tight: &mut Tight, bytes: &[u8], width: usize, height: usize) -> Result<Vec<[u8; 4]>> {
         let mut wire = Wire::new(bytes);
-        let out = match tight.decode(&mut wire, width, height)? {
+        let out = match tight.decode(&mut wire, width, height, false)? {
             Decoded::Pixels(p) => p.chunks_exact(4).map(|p| p.try_into().unwrap()).collect(),
             Decoded::Solid(c) => vec![c; width * height],
         };
@@ -161,7 +183,7 @@ mod tests {
         Ok(out)
     }
     fn once(bytes: &[u8], width: usize, height: usize) -> Result<Vec<[u8; 4]>> {
-        run(&mut Tight::default(), bytes, width, height)
+        run(&mut Tight::new(false), bytes, width, height)
     }
     /// `data` through a server's stream, flushed, with its compact length before it.
     fn deflated(z: &mut Compress, data: &[u8]) -> Vec<u8> {
@@ -183,7 +205,7 @@ mod tests {
     #[test]
     fn a_fill_is_one_colour_however_wide() {
         let mut wire = Wire::new(&[0x80, 0, 255, 0][..]);
-        assert_eq!(Tight::default().decode(&mut wire, 5000, 3).unwrap(), Decoded::Solid(G));
+        assert_eq!(Tight::new(false).decode(&mut wire, 5000, 3, false).unwrap(), Decoded::Solid(G));
     }
 
     #[test]
@@ -198,8 +220,6 @@ mod tests {
         // A palette of three, a byte a pixel.
         let three = [&[0x40, 1, 2][..], &RED, &GREEN, &BLUE, &[2, 1, 0, 0]].concat();
         assert_eq!(once(&three, 2, 2).unwrap(), [B, G, R, R]);
-        // A palette of one colour still has a bit a pixel.
-        assert_eq!(once(&[&[0x40, 1, 0][..], &GREEN, &[0, 0]].concat(), 3, 2).unwrap(), [G; 6]);
     }
 
     #[test]
@@ -220,7 +240,7 @@ mod tests {
 
     #[test]
     fn four_streams_each_with_its_own_history_until_it_is_reset() {
-        let mut tight = Tight::default();
+        let mut tight = Tight::new(false);
         let mut servers = [0, 1].map(|_| Compress::new(Compression::default(), true));
         let pixels = [RED, GREEN, BLUE, RED].concat();
         // Stream 0, stream 1, and stream 0 again: its second rectangle leans on its first.
@@ -244,7 +264,10 @@ mod tests {
         let mut z = Compress::new(Compression::default(), true);
         let too_much = [&[0x00][..], &deflated(&mut z, &[7; 13])].concat();
         for (bytes, width, said) in [
-            (vec![0xa0], 2, "a Tight rectangle of kind 10, which there isn't"),
+            (vec![0xa0], 2, "a Tight rectangle without zlib, which we never asked for"),
+            (vec![0xe0], 2, "a Tight rectangle without zlib, which we never asked for"),
+            (vec![0xb0], 2, "a Tight rectangle of kind 11, which there isn't"),
+            (vec![0x40, 1, 0, 1, 2, 3, 0, 0], 2, "a Tight palette of one colour, where two are the least"),
             (vec![0xf0], 2, "a Tight rectangle of kind 15, which there isn't"),
             (vec![0x90, 4, 1, 2, 3, 4], 2, "a Tight rectangle as JPEG, which we never asked for"),
             (vec![0x40, 3], 2, "a Tight rectangle with filter 3, which there isn't"),
@@ -257,5 +280,60 @@ mod tests {
             assert_eq!(error, format!("the server didn't follow the RFB protocol: {said}"));
         }
         assert!(matches!(once(&[0x00, 1, 2, 3], 3, 1), Err(Error::Closed("a Tight rectangle"))));
+    }
+
+    /// A picture's bytes behind its kind and its length.
+    fn pictured(kind: u8, picture: &[u8]) -> Vec<u8> {
+        [&[kind][..], &crate::testserver::compact(picture.len()), picture].concat()
+    }
+
+    #[test]
+    fn a_jpeg_picture_for_a_client_that_asked_for_one() {
+        use picture::tests::{gradient, JPEG_444, SIZE};
+        let bytes = pictured(0x90, JPEG_444);
+        // Of Tight and of TightPNG alike.
+        for png in [false, true] {
+            let mut wire = Wire::new(&bytes[..]);
+            let Decoded::Pixels(bgra) = Tight::new(true).decode(&mut wire, SIZE.0, SIZE.1, png).unwrap() else { panic!("one colour") };
+            assert_eq!(wire.first_u8().unwrap(), None, "bytes left over");
+            for (i, p) in bgra.chunks_exact(4).enumerate() {
+                let was = gradient(i % SIZE.0, i / SIZE.0);
+                assert!((0..3).all(|c| p[c].abs_diff(was[c]) <= 8) && p[3] == 0xff, "pixel {i}: {p:?}, was {was:?}");
+            }
+            // Not asked for, it is refused; and of another size than its rectangle.
+            let said = |tight: &mut Tight, w| tight.decode(&mut Wire::new(&bytes[..]), w, SIZE.1, png).unwrap_err().to_string();
+            let name = if png { "TightPNG" } else { "Tight" };
+            assert_eq!(said(&mut Tight::new(false), SIZE.0), format!("the server didn't follow the RFB protocol: a {name} rectangle as JPEG, which we never asked for"));
+            assert_eq!(said(&mut Tight::new(true), 47), "the server didn't follow the RFB protocol: a JPEG picture of 48×32 for a rectangle of 47×32");
+        }
+        // A picture of no bytes.
+        let said = Tight::new(true).decode(&mut Wire::new(&[0x90, 0][..]), 2, 2, false).unwrap_err().to_string();
+        assert!(said.contains("a JPEG picture that can't be read"), "{said}");
+    }
+
+    #[test]
+    fn tightpng_has_png_pictures_and_none_of_tights_own_compression() {
+        let rgb: Vec<u8> = (0..40 * 3 * 3).map(|i| (i * 7 % 251) as u8).collect();
+        let picture = picture::tests::encode(40, 3, png::ColorType::Rgb, png::BitDepth::Eight, None, &rgb);
+        let bytes = pictured(0xa0, &picture);
+        let mut wire = Wire::new(&bytes[..]);
+        let Decoded::Pixels(bgra) = Tight::new(false).decode(&mut wire, 40, 3, true).unwrap() else { panic!("one colour") };
+        assert_eq!(wire.first_u8().unwrap(), None, "bytes left over");
+        assert!(bgra.chunks_exact(4).zip(rgb.chunks_exact(3)).all(|(p, was)| p == [was[2], was[1], was[0], 0xff]));
+        // A fill is Tight's.
+        let mut wire = Wire::new(&[0x80, 0, 255, 0][..]);
+        assert_eq!(Tight::new(false).decode(&mut wire, 9, 9, true).unwrap(), Decoded::Solid(G));
+        for (bytes, said) in [
+            (vec![0x00, 1, 2, 3], "a TightPNG rectangle through Tight's filters and zlib, which TightPNG hasn't"),
+            (vec![0x40, 1], "a TightPNG rectangle through Tight's filters and zlib, which TightPNG hasn't"),
+            (vec![0xe0], "a TightPNG rectangle of kind 14, which there isn't"),
+            (bytes.clone(), "a PNG picture of 40×3 for a rectangle of 1×1"),
+        ] {
+            let error = Tight::new(false).decode(&mut Wire::new(&bytes[..]), 1, 1, true).unwrap_err().to_string();
+            assert_eq!(error, format!("the server didn't follow the RFB protocol: {said}"));
+        }
+        let broken = pictured(0xa0, &picture[..picture.len() - 30]);
+        let said = Tight::new(false).decode(&mut Wire::new(&broken[..]), 40, 3, true).unwrap_err().to_string();
+        assert!(said.contains("a PNG picture that can't be read"), "{said}");
     }
 }

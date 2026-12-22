@@ -9,6 +9,11 @@ pub mod encoding {
     pub const HEXTILE: i32 = 5;
     pub const TIGHT: i32 = 7;
     pub const ZRLE: i32 = 16;
+    /// Tight with PNG pictures in place of its zlib streams.
+    pub const TIGHT_PNG: i32 = -260;
+    /// The lowest of the ten JPEG quality levels (a pseudo-encoding: a wish, not an
+    /// encoding); the highest is nine above it.
+    pub const JPEG_QUALITY_0: i32 = -32;
 }
 
 /// SetPixelFormat (7.5.1).

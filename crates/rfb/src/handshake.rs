@@ -61,12 +61,15 @@ pub struct Options {
     pub host: String,
     /// Certificate authorities trusted beside the system's, DER.
     pub roots: Vec<Vec<u8>>,
+    /// The JPEG quality to ask of Tight, 0 (the lowest) to 9. `None`: no JPEG, and
+    /// every picture is the server's to the bit.
+    pub jpeg: Option<u8>,
 }
 
 impl Default for Options {
     /// Shared, and no connection without a sign-in.
     fn default() -> Self {
-        Self { shared: true, allow_none: false, host: String::new(), roots: Vec::new() }
+        Self { shared: true, allow_none: false, host: String::new(), roots: Vec::new(), jpeg: None }
     }
 }
 

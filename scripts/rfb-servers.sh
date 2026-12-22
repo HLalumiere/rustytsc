@@ -108,6 +108,55 @@ if wanted encodings; then
     expect "None isn't taken unless allowed" "^ended: .*None" "$out"
 fi
 
+# --- Xvnc and x11vnc, JPEG inside Tight -------------------------------------------
+# differ A.ppm B.ppm: "MEAN WORST" difference of the two pictures' colours.
+differ() {
+    python3 -I - "$1" "$2" <<'EOF'
+import sys
+def pixels(path):
+    d = open(path, "rb").read()
+    return d[d.index(b"255\n") + 4:]
+a, b = pixels(sys.argv[1]), pixels(sys.argv[2])
+assert len(a) == len(b) and a
+diffs = [abs(x - y) for x, y in zip(a, b)]
+print(f"{sum(diffs) / len(diffs):.3f} {max(diffs)}")
+EOF
+}
+# lossy WHAT PORT ARGS...: the screen exact and through JPEG: nearly one picture.
+lossy() {
+    local what="$1" p="$2"; shift 2
+    run "$p" "$@" --encodings 0 --ppm "$dir/exact.ppm" >/dev/null
+    local out; out="$(run "$p" "$@" --encodings 7 --jpeg 8 --ppm "$dir/jpeg.ppm")"
+    expect "$what: asked for JPEG, a picture follows" "^picture: [1-9]" "$out"
+    local mean worst
+    read -r mean worst <<<"$(differ "$dir/exact.ppm" "$dir/jpeg.ppm" 2>&1)"
+    # Not the exact picture (JPEG was used), and near it (it was decoded right).
+    if python3 -I -c "import sys; m = float(sys.argv[1]); sys.exit(0 if 0 < m < 2.5 else 1)" "${mean:-0}" 2>/dev/null; then
+        ok "$what: the JPEG picture is near the exact one (mean difference $mean, worst $worst)"
+    else
+        bad "$what: the JPEG picture differs from the exact one by $mean on average (worst $worst)" "$out"
+    fi
+}
+if wanted jpeg; then
+    case_ jpeg
+    if [ ! -f "$dir/picture.png" ] || ! have ffplay; then
+        echo "skipped jpeg: no ffmpeg and ffplay for a picture of many colours"
+    else
+        xvnc -SecurityTypes None
+        lossy Xvnc "$port" --allow-none
+        stop_xvnc
+        expect "Xvnc says it sent JPEG" "Tight \(JPEG\)" "$(cat "$dir/xvnc.log")"
+        if have x11vnc; then
+            xvnc -SecurityTypes None
+            env -u WAYLAND_DISPLAY -u XDG_SESSION_TYPE x11vnc -display ":$display" -rfbport "$port2" -localhost -rfbauth "$dir/passwd" -forever -shared -nocursor -noxdamage -quiet >"$dir/x11vnc.log" 2>&1 &
+            x11=$!; pids+=("$x11")
+            for _ in $(seq 50); do (exec 3<>"/dev/tcp/127.0.0.1/$port2") 2>/dev/null && break; sleep 0.1; done
+            lossy x11vnc "$port2" --password secret12
+            kill "$x11" 2>/dev/null
+        fi
+    fi
+fi
+
 # --- Xvnc, VNC authentication -----------------------------------------------------
 if wanted vncauth; then
     case_ vncauth
