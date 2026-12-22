@@ -11,7 +11,8 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use freerdp::{RailCommand, RailEvent, RailWindow, Rect};
+use freerdp::{RailCommand, RailEvent, RailWindow};
+use remote::Rect;
 use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay_client_toolkit::reexports::calloop::LoopHandle;
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel::ResizeEdge;
@@ -869,8 +870,20 @@ impl App {
         self.set_remote_app_layout(plan.layout, selected);
     }
 
+    /// An event the session's shared code doesn't know: what only one protocol sends.
+    /// RDP's are RemoteApp's, run only for a connection that has RemoteApp, as its
+    /// capabilities say.
+    pub(super) fn module_event(&mut self, ev: crate::events::Event, qh: &QueueHandle<Self>) {
+        use crate::bridge::RdpEvent;
+        if let crate::events::Event::Rdp(RdpEvent::Rail(ev)) = ev {
+            if self.caps.remote_app {
+                self.rail_event(ev, qh);
+            }
+        }
+    }
+
     /// A RemoteApp event: track the window and show, move or hide its Wayland window.
-    pub(super) fn rail_event(&mut self, ev: RailEvent, qh: &QueueHandle<Self>) {
+    fn rail_event(&mut self, ev: RailEvent, qh: &QueueHandle<Self>) {
         let Some(rail) = self.rail.as_mut() else { return };
         match &ev {
             RailEvent::Window { window, .. } => rail.heard(window.id),
@@ -1033,7 +1046,7 @@ impl App {
             rail.held = Some(Held { id, kind, at });
             // The compositor takes the pointer for the move: the leave that follows
             // mustn't end Windows' loop, `rail_end_held` does.
-            self.buttons_down.retain(|&(b, _)| b != freerdp::MouseButton::Left);
+            self.buttons_down.retain(|&(b, _)| b != remote::MouseButton::Left);
         }
     }
 
@@ -1050,11 +1063,11 @@ impl App {
     /// sent, as xfreerdp: Windows reads one as including the invisible resize borders,
     /// and would shrink the window by them.)
     fn rail_release(&mut self, at: (i32, i32)) {
-        self.buttons_down.retain(|&(b, _)| b != freerdp::MouseButton::Left);
+        self.buttons_down.retain(|&(b, _)| b != remote::MouseButton::Left);
         let (ox, oy) = self.rail.as_ref().map_or((0, 0), Rail::origin);
         let (x, y) = (at.0 - ox, at.1 - oy);
-        self.send(freerdp::InputEvent::MouseMove { x, y });
-        self.send(freerdp::InputEvent::MouseButton { button: freerdp::MouseButton::Left, down: false, x, y });
+        self.send(remote::InputEvent::MouseMove { x, y });
+        self.send(remote::InputEvent::MouseButton { button: remote::MouseButton::Left, down: false, x, y });
     }
 
     /// Have the compositor resize window `id` from edge `kind` (`RAIL_WMSZ_*`), within
@@ -1259,8 +1272,8 @@ impl App {
         if crate::flags::debug("rail") {
             rail_log!("sending {c:?}");
         }
-        if let Some(s) = &self.session {
-            s.rail(c);
+        if let Some(s) = self.session.as_deref() {
+            crate::bridge::command(s, crate::bridge::RdpCommand::Rail(c));
         }
     }
 

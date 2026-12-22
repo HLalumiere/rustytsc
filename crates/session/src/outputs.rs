@@ -64,6 +64,15 @@ fn convert(i: &OutputInfo) -> Option<Output> {
     })
 }
 
+/// A USB device for [`device_listing`]: what a module that shares them found here.
+pub struct UsbLine {
+    pub vid: u16,
+    pub pid: u16,
+    /// Kept here when all devices are shared.
+    pub local: bool,
+    pub name: String,
+}
+
 /// What `--list-devices` prints for the dialog's pickers: one line per monitor, then one per
 /// USB device, tab-separated:
 ///
@@ -73,7 +82,7 @@ fn convert(i: &OutputInfo) -> Option<Output> {
 /// ```
 ///
 /// `local`: kept here when all devices are shared. Names have no tabs or control characters.
-pub fn device_listing(list: &[LocalOutput], usb: &[freerdp::devices::UsbDevice]) -> String {
+pub fn device_listing(list: &[LocalOutput], usb: &[UsbLine]) -> String {
     let flat = |s: &str| crate::prompt::clean(s, false).replace(['\t', '\n', '\r'], " ");
     let primary = primary(list);
     let mut s = String::new();
@@ -82,7 +91,7 @@ pub fn device_listing(list: &[LocalOutput], usb: &[freerdp::devices::UsbDevice])
         s += &format!("monitor\t{}\t{}x{}\t{}\t{}\n", o.id, o.pixel_width, o.pixel_height, if o.id == primary { "primary" } else { "-" }, flat(&o.name));
     }
     for d in usb {
-        let local = if freerdp::devices::kept_local(d) { "local" } else { "shared" };
+        let local = if d.local { "local" } else { "shared" };
         s += &format!("usb\t{:04x}:{:04x}\t{local}\t{}\n", d.vid, d.pid, flat(&d.name));
     }
     s
@@ -112,4 +121,17 @@ pub fn listing(list: &[LocalOutput]) -> String {
         );
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_device_listing_has_a_line_for_each_usb_device() {
+        use super::{device_listing, UsbLine};
+        let usb = [
+            UsbLine { vid: 0x46d, pid: 0xc52b, local: true, name: "Unifying\tReceiver".into() },
+            UsbLine { vid: 0x1050, pid: 0x407, local: false, name: "YubiKey".into() },
+        ];
+        assert_eq!(device_listing(&[], &usb), "usb\t046d:c52b\tlocal\tUnifying?Receiver\nusb\t1050:0407\tshared\tYubiKey\n");
+    }
 }

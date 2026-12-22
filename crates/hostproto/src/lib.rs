@@ -29,7 +29,9 @@ pub const OPTION: &str = "--host-fd";
 
 /// The protocol version, sent in [`ToApp::Hello`]; the app refuses another. Hello's
 /// payload starts with it whatever the version, so another's Hello still reads as one.
-pub const VERSION: u16 = 7;
+pub const VERSION: u16 = 8;
+
+pub use remote::Capabilities;
 
 /// The largest message (header excluded): a 512 × 512 cursor, or a clipboard chunk.
 pub const MAX_MESSAGE: usize = 4 * 1024 * 1024;
@@ -180,6 +182,9 @@ pub enum ToApp {
     /// computer while the view has keyboard focus (`keyboardhook:i:1`); sent after
     /// [`ToApp::Hello`]. Off unless sent.
     Shortcuts(bool),
+    /// What the connection can do, for the app's menus to hide what it can't; sent once
+    /// the session knows and when it changes. Everything unless sent.
+    Capabilities(Capabilities),
 }
 
 /// How the remote desktop fits the app's view.
@@ -625,6 +630,10 @@ impl Encode for ToApp {
                 w.bool(*on);
                 20
             }
+            ToApp::Capabilities(c) => {
+                w.u32(c.bits());
+                21
+            }
         };
         *out = w.buf;
         (tag, fds)
@@ -736,6 +745,7 @@ impl Message for ToApp {
                 ToApp::TestPanel { x, y, width, height, pixels }
             }
             20 => ToApp::Shortcuts(r.bool()?),
+            21 => ToApp::Capabilities(Capabilities::from_bits(r.u32()?)),
             _ => return bad(format!("unknown message {tag}")),
         };
         r.end()?;
@@ -1381,6 +1391,8 @@ mod tests {
         assert!(matches!(round_app(ToApp::ClipFailed { mime: "b".into() }), ToApp::ClipFailed { mime } if mime == "b"));
         assert!(matches!(round_app(ToApp::ClipRequest { mime: "c".into() }), ToApp::ClipRequest { mime } if mime == "c"));
         assert!(matches!(round_app(ToApp::Shortcuts(true)), ToApp::Shortcuts(true)));
+        let fixed = Capabilities { resize: false, ..Capabilities::ALL };
+        assert!(matches!(round_app(ToApp::Capabilities(fixed)), ToApp::Capabilities(c) if c == fixed));
         assert!(matches!(round_app(ToApp::Title("x".into())), ToApp::Title(t) if t == "x"));
         assert!(matches!(round_app(ToApp::WantRelativePointer(true)), ToApp::WantRelativePointer(true)));
         assert!(matches!(round_app(ToApp::Detached), ToApp::Detached));

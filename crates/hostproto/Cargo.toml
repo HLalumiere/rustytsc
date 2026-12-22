@@ -9,5 +9,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+# What a connection can do (`ToApp::Capabilities`); no protocol in it.
+remote = { path = "../remote" }
 libc = "0.2"
 thiserror.workspace = true

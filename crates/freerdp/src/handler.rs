@@ -9,7 +9,11 @@
 //! that waits for another callback.
 
 use crate::Error;
-use zeroize::Zeroize;
+
+// What every protocol shares lives in `remote`; RDP's callers find it here as before.
+pub use remote::{
+    CertificateDecision, CertificateInfo, ClipFormat, ClipboardEvent, Credentials, Frame, PointerImage, PointerSource, PointerUpdate, Rect,
+};
 
 /// Why credentials are being requested.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,33 +28,6 @@ pub enum AuthReason {
     /// PIN for a FIDO key (WebAuthn redirection).
     FidoPin,
     Other(u32),
-}
-
-/// Credentials for a prompt answer. The password is wiped from memory when the value is
-/// dropped and never appears in `Debug` output.
-#[derive(Clone, Default, PartialEq, Eq)]
-pub struct Credentials {
-    pub username: Option<String>,
-    pub domain: Option<String>,
-    pub password: Option<String>,
-}
-
-impl Drop for Credentials {
-    /// Overwrites the password bytes before the memory is released.
-    fn drop(&mut self) {
-        self.password.zeroize();
-    }
-}
-
-impl std::fmt::Debug for Credentials {
-    /// Shows username and domain; the password only as `<redacted>` (or `None`).
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Credentials")
-            .field("username", &self.username)
-            .field("domain", &self.domain)
-            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
-            .finish()
-    }
 }
 
 /// A message an RD Gateway wants shown, possibly with a consent decision.
@@ -99,35 +76,6 @@ pub struct AuthRequest {
     pub retry: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CertificateInfo {
-    pub host: String,
-    pub port: u16,
-    pub common_name: String,
-    pub subject: String,
-    pub issuer: String,
-    /// SHA-256 fingerprint, or PEM if `fingerprint_is_pem`.
-    pub fingerprint: String,
-    pub fingerprint_is_pem: bool,
-    /// The certificate differs from the one stored earlier for this host.
-    pub changed: bool,
-    pub old_subject: Option<String>,
-    pub old_issuer: Option<String>,
-    pub old_fingerprint: Option<String>,
-    /// The name didn't match the host.
-    pub mismatch: bool,
-    pub gateway: bool,
-    pub redirect: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CertificateDecision {
-    Reject,
-    /// Trust and store in FreeRDP's known_hosts.
-    AcceptPermanently,
-    AcceptThisSession,
-}
-
 /// A position for location redirection: degrees (WGS 84) and metres above sea level.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Position {
@@ -146,88 +94,6 @@ impl Position {
             && (-180.0..=180.0).contains(&self.longitude)
             && (-Self::MAX_ALTITUDE..=Self::MAX_ALTITUDE).contains(&self.altitude)
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Rect {
-    pub x: i32,
-    pub y: i32,
-    pub width: i32,
-    pub height: i32,
-}
-
-/// A view of the GDI primary surface after a paint. The buffer is BGRA32 (B, G, R, A
-/// bytes) and is only valid during the callback.
-pub struct Frame<'a> {
-    pub data: &'a [u8],
-    pub stride: usize,
-    pub width: u32,
-    pub height: u32,
-    /// Changed regions since the previous frame. Empty means nothing visible changed.
-    pub damage: &'a [Rect],
-    /// How long FreeRDP took over this paint batch (decoding it), if known.
-    pub decode: Option<std::time::Duration>,
-}
-
-/// A decoded server pointer shape: BGRA32 with straight (not premultiplied) alpha,
-/// `width * height * 4` bytes, rows tightly packed. Empty (0×0) if the shape couldn't
-/// be decoded. The hotspot lies inside the image.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PointerImage<'a> {
-    pub width: u32,
-    pub height: u32,
-    pub hotspot_x: u32,
-    pub hotspot_y: u32,
-    pub bgra: &'a [u8],
-    /// What the server sent, for diagnosis (decoded or not).
-    pub source: PointerSource,
-}
-
-/// A pointer shape as the server sent it: its size, colour depth and mask lengths.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct PointerSource {
-    pub width: u32,
-    pub height: u32,
-    pub xor_bpp: u32,
-    pub xor_len: u32,
-    pub and_len: u32,
-}
-
-/// Pointer changes from the server. Shapes are created once (`New`) and then shown by
-/// id (`Set`) any number of times until `Free`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PointerUpdate<'a> {
-    New { id: u64, image: PointerImage<'a> },
-    Free { id: u64 },
-    Set { id: u64 },
-    Hidden,
-    Default,
-    /// The server moved the pointer (framebuffer pixels).
-    Position { x: u32, y: u32 },
-}
-
-/// A clipboard format: a standard Windows id (`CF_UNICODETEXT` = 13, ...) or a
-/// registered one, which the sender numbers itself and identifies by name.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClipFormat {
-    pub id: u32,
-    pub name: Option<String>,
-}
-
-/// Clipboard traffic from the server (cliprdr's channel thread). Data slices are only
-/// valid during the call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ClipboardEvent<'a> {
-    /// The channel is up: offer the local formats now with `SessionHandle::clipboard_offer`.
-    Ready,
-    /// Something was copied on the remote side; these formats are available.
-    RemoteFormats(&'a [ClipFormat]),
-    /// The answer to `SessionHandle::clipboard_request`; `None` if the server failed it.
-    /// `list` names the server's format list it belongs to: a file list is passed to
-    /// [`ClipFiles::uris_from_server`](crate::ClipFiles::uris_from_server) with it.
-    RemoteData { format: u32, data: Option<&'a [u8]>, list: u64 },
-    /// The remote side pastes our clipboard: answer with `SessionHandle::clipboard_respond`.
-    DataRequest { format: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -397,17 +263,6 @@ mod tests {
 
     struct Defaults;
     impl Handler for Defaults {}
-
-    #[test]
-    fn debug_never_shows_the_password() {
-        let c = Credentials {
-            username: Some("alice".into()),
-            domain: None,
-            password: Some("hunter2".into()),
-        };
-        let s = format!("{c:?}");
-        assert!(s.contains("alice") && s.contains("<redacted>") && !s.contains("hunter2"), "{s}");
-    }
 
     #[test]
     fn defaults_fail_closed() {

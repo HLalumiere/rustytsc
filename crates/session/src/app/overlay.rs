@@ -283,11 +283,7 @@ impl App {
             Some(g) => format!("EGL/GLES · {}", crate::prompt::clean(&g.renderer_name(), false)),
             None => "shm (CPU copy)".into(),
         };
-        let codec = match net.codec {
-            Some(c) => format!("{} (graphics pipeline)", freerdp::codec_name(c)),
-            None if net.gfx_commands == 0 => "legacy bitmaps (no graphics pipeline)".into(),
-            None => "unknown".into(),
-        };
+        let codec = net.codec;
         // H.264 decoding: ours on the GPU path (once a picture came), else FreeRDP's.
         let pipeline = self.gpu.as_ref().is_some_and(|g| g.pipeline_active());
         let decode = match media::active_backend() {
@@ -309,7 +305,7 @@ impl App {
             ),
             format!("Updates    {:.1}/s from the server, {:.1}/s presented", r.updates, r.presented),
             format!("Bitrate    graphics {}{per_update}; {} received on TCP", bitrate(r.gfx_bits), bitrate(r.bits)),
-            format!("Transport  {}", net.transport.describe()),
+            format!("Transport  {}", net.transport),
             format!("Network    round trip {rtt}{bw}"),
             format!("Audio      {}", audio_line(&self.shared.audio)),
             format!("Desktop    {dw}×{dh}"),

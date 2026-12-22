@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use freerdp::{DisconnectReason, InputEvent, MouseButton, Rect, SessionHandle};
+use remote::{Backend, EndReason, InputEvent, MouseButton, Rect};
 use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
@@ -51,7 +51,7 @@ use wayland_protocols::wp::fractional_scale::v1::client::{
 };
 use wayland_protocols::wp::viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter};
 
-use crate::bridge::{Event, Shared};
+use crate::events::{Event, Shared};
 use smithay_client_toolkit::reexports::calloop::channel::Sender;
 use smithay_client_toolkit::data_device_manager::DataDeviceManagerState;
 use crate::cursor::{CursorImage, CursorShape};
@@ -202,9 +202,9 @@ pub struct App {
     pool: SlotPool,
     loop_handle: LoopHandle<'static, App>,
     shared: Arc<Shared>,
-    pub session: Option<SessionHandle>,
+    pub session: Option<Box<dyn Backend>>,
     /// Set once the session has ended; the main loop exits on it.
-    pub ended: Option<DisconnectReason>,
+    pub ended: Option<EndReason>,
     pub title: String,
     pub start_fullscreen: bool,
     win: Option<Win>,
@@ -225,6 +225,9 @@ pub struct App {
     /// Show the bar in fullscreen (`displayconnectionbar`).
     /// Keep the remote desktop the window's size (`dynamic resolution`, no smart sizing).
     pub dynamic_resolution: bool,
+    /// What the connection can do (everything until its module says: see
+    /// [`App::set_capabilities`]).
+    pub caps: remote::Capabilities,
     /// Pending dynamic-resolution request (see `resize.rs`).
     resize_timer: Option<smithay_client_toolkit::reexports::calloop::RegistrationToken>,
     /// What was asked of the server, and what it answered.
@@ -415,6 +418,7 @@ impl App {
             bar: None,
             perf: Default::default(),
             dynamic_resolution: true,
+            caps: remote::Capabilities::ALL,
             resize_timer: None,
             resize_asked: Default::default(),
             hotplug: None,
@@ -595,7 +599,8 @@ impl App {
             }
             Event::Ended(reason) => self.ended = Some(reason),
             Event::Test(m) => self.test_message(m),
-            Event::Rail(ev) => self.rail_event(ev, qh),
+            // What only one protocol has: its glue's.
+            other => self.module_event(other, qh),
         }
     }
 
@@ -822,7 +827,7 @@ impl App {
             let n = hidden_acks(self.pending_acks.len());
             if let Some(s) = &self.session {
                 for id in self.pending_acks.drain(..n) {
-                    s.ack_gfx_frame(id);
+                    s.ack_frame(id);
                 }
             } else {
                 self.pending_acks.clear();
@@ -879,9 +884,9 @@ impl App {
 
     /// One frame of the graphics pipeline: run it on the GPU, then redraw what changed
     /// in every window.
-    fn gfx_frame(&mut self, frame: &freerdp::GfxFrame, qh: &QueueHandle<Self>) {
+    fn gfx_frame(&mut self, frame: &remote::GfxFrame, qh: &QueueHandle<Self>) {
         for op in &frame.ops {
-            if let freerdp::GfxOp::Reset { width, height } = op {
+            if let remote::GfxOp::Reset { width, height } = op {
                 self.shared.desktop().set_size(*width, *height);
                 self.desktop_size_seen((*width, *height));
                 // A resize (fullscreen and back, a dynamic resolution change) resets
@@ -957,7 +962,7 @@ impl App {
         }
         if let Some(s) = &self.session {
             for id in self.pending_acks.drain(..) {
-                s.ack_gfx_frame(id);
+                s.ack_frame(id);
             }
         } else {
             self.pending_acks.clear();
@@ -1586,7 +1591,7 @@ impl App {
     pub fn end_by_signal(&mut self) {
         match &self.session {
             Some(s) => s.disconnect(),
-            None => self.ended = Some(DisconnectReason::Local),
+            None => self.ended = Some(EndReason::Local),
         }
     }
 }
@@ -1599,7 +1604,7 @@ impl WindowHandler for App {
         }
         match &self.session {
             Some(s) => s.disconnect(),
-            None => self.ended = Some(DisconnectReason::Local),
+            None => self.ended = Some(EndReason::Local),
         }
     }
 
@@ -2170,9 +2175,9 @@ fn uniform(data: &[u8], parts: usize) -> bool {
 
 /// `--debug=frames`: one line per graphics frame, each op with its surface, size and
 /// colour (a fill's, or an upload's average), to see what the server draws when.
-fn describe_frame(frame: &freerdp::GfxFrame) -> String {
-    use freerdp::GfxOp as O;
-    let r = |r: &freerdp::Rect| format!("{}x{}+{}+{}", r.width, r.height, r.x, r.y);
+fn describe_frame(frame: &remote::GfxFrame) -> String {
+    use remote::GfxOp as O;
+    let r = |r: &remote::Rect| format!("{}x{}+{}+{}", r.width, r.height, r.x, r.y);
     // Every 16th sample of a plane (or of one BGRA channel), averaged.
     let mean = |v: &[u8], start: usize, step: usize| -> u32 {
         let (mut sum, mut n) = (0u64, 0u64);
@@ -2220,10 +2225,10 @@ fn describe_frame(frame: &freerdp::GfxFrame) -> String {
 /// one-colour update covering half of `desk` pixels or more doesn't count: after a reset
 /// or reconnect the server first sends such a placeholder, black, or once red just
 /// after a reconnect, then deletes the surface and draws the real picture.
-fn drawn_area(frame: &freerdp::GfxFrame, desk: u64) -> u64 {
-    use freerdp::GfxOp as O;
+fn drawn_area(frame: &remote::GfxFrame, desk: u64) -> u64 {
+    use remote::GfxOp as O;
     let area = |w: i64, h: i64| (w.max(0) * h.max(0)) as u64;
-    let rect = |r: &freerdp::Rect| area(i64::from(r.width), i64::from(r.height));
+    let rect = |r: &remote::Rect| area(i64::from(r.width), i64::from(r.height));
     let placeholder = |a: u64, uniform: bool| a * 2 >= desk && uniform;
     frame
         .ops
@@ -2322,7 +2327,7 @@ mod tests {
 
     #[test]
     fn buttons_down_are_tracked() {
-        use freerdp::MouseButton::{Left, Right};
+        use remote::MouseButton::{Left, Right};
         let mut held = Vec::new();
         super::note_button(&mut held, Left, true, false);
         super::note_button(&mut held, Right, true, true);
@@ -2337,7 +2342,7 @@ mod tests {
 
     #[test]
     fn keys_held_are_pressed_again_after_a_sync() {
-        use freerdp::InputEvent::{FocusIn, Key, SyncLocks};
+        use remote::InputEvent::{FocusIn, Key, SyncLocks};
         use std::collections::HashSet;
         let down = |scancode| Key { scancode, down: true, repeat: false };
         // Ctrl kept at enter into another of our windows: down again after the focus-in.
@@ -2358,7 +2363,7 @@ mod tests {
     /// Scroll Lock, once on, stays on through focus-ins and the other locks' changes.
     #[test]
     fn scroll_lock_is_kept() {
-        use freerdp::InputEvent::{FocusIn, SyncLocks};
+        use remote::InputEvent::{FocusIn, SyncLocks};
         use std::collections::HashSet;
         let none = HashSet::new();
         assert_eq!(super::lock_sync(true, (true, false, true), None, &none), [FocusIn { toggle_states: 0x3 }]);
@@ -2404,9 +2409,9 @@ mod tests {
 
     #[test]
     fn drawn_area_counts_pixels_drawn() {
-        use freerdp::{GfxOp as O, Rect};
+        use remote::{GfxOp as O, Rect};
         let r = Rect { x: 0, y: 0, width: 10, height: 20 };
-        let frame = freerdp::GfxFrame {
+        let frame = remote::GfxFrame {
             ops: vec![
                 O::Create { id: 1, width: 100, height: 100, alpha: false },
                 O::Upload { id: 1, rect: r, bgra: vec![] },
@@ -2422,19 +2427,19 @@ mod tests {
 
     #[test]
     fn one_colour_placeholders_dont_count() {
-        use freerdp::{GfxOp as O, Rect};
+        use remote::{GfxOp as O, Rect};
         let r = Rect { x: 0, y: 0, width: 100, height: 100 };
         let n = 100 * 100;
         let red: Vec<u8> = [vec![52u8; n], vec![99u8; n], vec![254u8; n]].concat();
         let mut picture = red.clone();
         picture[5 * 61] = 200; // a sampled pixel of another colour
-        let frame = |yuv: Vec<u8>| freerdp::GfxFrame { ops: vec![O::UploadYuv { id: 0, rect: r, yuv, filter: false }], frame_id: None, started: None };
+        let frame = |yuv: Vec<u8>| remote::GfxFrame { ops: vec![O::UploadYuv { id: 0, rect: r, yuv, filter: false }], frame_id: None, started: None };
         // A one-colour update of the whole desktop is a placeholder; a picture counts.
         assert_eq!(drawn_area(&frame(red.clone()), n as u64), 0);
         assert_eq!(drawn_area(&frame(picture), n as u64), n as u64);
         // On a desktop twice as large it's a quarter of it: counted, plain or not.
         assert_eq!(drawn_area(&frame(red), 4 * n as u64), n as u64);
-        let fill = freerdp::GfxFrame { ops: vec![O::Fill { id: 0, rects: vec![r], bgra: [0, 0, 0, 255] }], frame_id: None, started: None };
+        let fill = remote::GfxFrame { ops: vec![O::Fill { id: 0, rects: vec![r], bgra: [0, 0, 0, 255] }], frame_id: None, started: None };
         assert_eq!(drawn_area(&fill, n as u64), 0);
         assert!(uniform(&[1, 2, 3, 255].repeat(500), 4));
         assert!(!uniform(&[[1u8, 2, 3, 255].repeat(500), [9, 9, 9, 255].repeat(500)].concat(), 4));
@@ -2443,12 +2448,12 @@ mod tests {
 
     #[test]
     fn frame_descriptions_show_colours() {
-        use freerdp::{GfxOp as O, Rect};
+        use remote::{GfxOp as O, Rect};
         let r = Rect { x: 0, y: 0, width: 4, height: 4 };
         // 16 red BGRA pixels, and Y/U/V planes of 16 samples each.
         let red: Vec<u8> = [0u8, 0, 255, 255].repeat(16);
         let yuv: Vec<u8> = [vec![80u8; 16], vec![90u8; 16], vec![240u8; 16]].concat();
-        let frame = freerdp::GfxFrame {
+        let frame = remote::GfxFrame {
             ops: vec![
                 O::Reset { width: 1920, height: 1080 },
                 O::Fill { id: 1, rects: vec![r], bgra: [255, 0, 0, 255] },

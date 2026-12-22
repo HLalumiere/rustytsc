@@ -6,7 +6,7 @@
 //!
 //! The server takes relative events from RDP 10.12 (recent Windows); with an older one
 //! the deltas move the remote pointer through absolute positions instead (see
-//! `freerdp::InputEvent::RelMove`). Ctrl+Alt+M again, or losing keyboard focus,
+//! `remote::InputEvent::RelMove`). Ctrl+Alt+M again, or losing keyboard focus,
 //! releases the pointer, and the compositor may offer its own way out.
 
 use smithay_client_toolkit::seat::pointer_constraints::{PointerConstraintsHandler, PointerConstraintsState};
@@ -21,7 +21,7 @@ use wayland_protocols::wp::pointer_constraints::zv1::client::{
 use wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v1::ZwpRelativePointerV1;
 
 use super::App;
-use freerdp::InputEvent;
+use remote::InputEvent;
 
 /// Relative-mouse state.
 pub(super) struct RelMouse {
@@ -134,7 +134,7 @@ impl App {
     }
 
     /// A button while relative mode is on: sent without a position.
-    pub(super) fn relative_button(&self, button: freerdp::MouseButton, down: bool) {
+    pub(super) fn relative_button(&self, button: remote::MouseButton, down: bool) {
         self.send(InputEvent::RelButton { button, down });
     }
 }

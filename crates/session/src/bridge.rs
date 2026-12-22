@@ -1,129 +1,48 @@
-//! The FreeRDP [`Handler`]: runs on FreeRDP's threads, answers prompts on the terminal,
-//! copies paints into the shared [`Desktop`] and wakes the Wayland thread.
+//! RDP's glue: the FreeRDP [`Handler`]. It runs on FreeRDP's threads, answers prompts on
+//! the terminal, copies paints into the shared [`Desktop`](crate::desktop::Desktop) and
+//! tells the Wayland thread what happened in the session's own terms
+//! ([`crate::events`]).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, PoisonError};
 
-use freerdp::{
-    AuthReason, AuthRequest, CertificateDecision, CertificateInfo, ClipFormat, ClipboardEvent, Credentials, DisconnectReason,
-    Frame, GatewayMessage, Handler, LogonError, PointerUpdate,
-};
+use freerdp::{AuthReason, AuthRequest, DisconnectReason, Frame, GatewayMessage, Handler, LogonError};
+use remote::{CertificateDecision, CertificateInfo, ClipboardEvent, Credentials, EndReason, PointerUpdate};
 use smithay_client_toolkit::reexports::calloop::channel::Sender;
 
 use crate::clipformat::MAX_DATA;
 use crate::cursor::{CursorImage, CursorShape};
-use crate::desktop::Desktop;
+use crate::events::{ClipEvent, Event, Shared, MAX_QUEUED_BYTES, MAX_QUEUED_FRAMES};
 use crate::keyring::{self, Found, Kind, Target};
 use crate::prompt;
-
-/// What the session tells the Wayland thread.
-pub enum Event {
-    /// Signed in as this user (as typed at logon, untrusted until cleaned).
-    SignedIn(String),
-    /// Connected with this desktop size.
-    Connected(u32, u32),
-    /// New pixels in the shared desktop.
-    Paint,
-    /// One frame of graphics-pipeline ops for the GPU.
-    Gfx(freerdp::GfxFrame),
-    /// The server changed the pointer shape.
-    Cursor(CursorShape),
-    Clip(ClipEvent),
-    /// The connection broke; auto-reconnect tries again (attempt, of at most).
-    Reconnecting(u32, u32),
-    /// Auto-reconnect brought the session back.
-    Reconnected,
-    /// RemoteApp: a window or channel event.
-    Rail(freerdp::RailEvent),
-    /// The session is over; the process should exit.
-    Ended(DisconnectReason),
-    /// A message from the live test runner, for the test panel.
-    Test(panelproto::ToSession),
-}
-
-/// Clipboard messages for the Wayland thread (owned copies of the channel's data).
-pub enum ClipEvent {
-    /// The clipboard channel is up.
-    Ready,
-    /// The remote clipboard now offers these formats.
-    Formats(Vec<ClipFormat>),
-    /// Remote data we asked for (`None`: the server failed the request), and the server's
-    /// format list it belongs to (see `freerdp::ClipboardEvent::RemoteData`).
-    Data { format: u32, data: Option<Vec<u8>>, list: u64 },
-    /// The server pastes our clipboard in this format.
-    Request(u32),
-    /// A helper thread finished reading the local selection for a `Request` that came
-    /// on the channel's start number `channel`.
-    LocalData { channel: u64, data: Option<Vec<u8>> },
-    /// A helper thread converted remote data of this kind, fetched by request number
-    /// `request` (`None`: it didn't convert).
-    Converted { kind: crate::clipformat::Kind, request: u64, data: Option<Vec<u8>> },
-}
-
-/// State shared by the handler and the Wayland thread.
-pub struct Shared {
-    pub desktop: Mutex<Desktop>,
-    /// A `Paint` is queued and not yet handled, so further paints needn't send another.
-    pub paint_queued: AtomicBool,
-    /// Server frames received so far (for the statistics overlay).
-    pub frames: AtomicU64,
-    /// Graphics-pipeline frames sent to the Wayland thread and not yet run.
-    pub gfx_queued: std::sync::atomic::AtomicUsize,
-    /// Pixel bytes in those frames.
-    pub gfx_bytes: std::sync::atomic::AtomicUsize,
-    /// The Wayland thread no longer runs frames (it is shutting down): queuing one must
-    /// not wait for room, or the channel thread (and so the session's teardown) would
-    /// wait forever.
-    pub closing: AtomicBool,
-    /// Remote audio playback, for the statistics overlay.
-    pub audio: Arc<audio::Stats>,
-    /// How long drawing's stages take, for `--debug=stats`.
-    pub times: DrawTimes,
-    /// Ask for the graphics pipeline as GPU ops (the client draws with the GPU; off
-    /// once it falls back to shm).
-    pub gpu_pipeline: AtomicBool,
-}
-
-/// Drawing's stages without the graphics pipeline (classic bitmaps), timed.
-#[derive(Default)]
-pub struct DrawTimes {
-    /// FreeRDP decoding a paint batch (session thread).
-    pub decode: freerdp::Timing,
-    /// The session thread waiting for the desktop lock to copy a batch in.
-    pub lock_wait: freerdp::Timing,
-    /// Copying a batch's damage into the desktop.
-    pub copy: freerdp::Timing,
-    /// From the first paint not yet drawn to the Wayland thread drawing it.
-    pub to_draw: freerdp::Timing,
-    /// Uploading damage to the GPU (desktop lock held).
-    pub upload: freerdp::Timing,
-    /// The main window's draw and swap.
-    pub swap: freerdp::Timing,
-    /// When the first paint not yet drawn came.
-    pub paint_since: std::sync::Mutex<Option<std::time::Instant>>,
-}
-
-impl Shared {
-    /// Lock the desktop. A panic while it was held (caught at the FFI boundary) leaves
-    /// at worst a partly copied frame, so a poisoned lock is used anyway rather than
-    /// turning that panic into a crash of the Wayland thread.
-    pub fn desktop(&self) -> MutexGuard<'_, Desktop> {
-        self.desktop.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
 
 /// Most server cursor shapes kept. FreeRDP's pointer cache already bounds them; this
 /// only guards against a server that never frees.
 const MAX_CURSORS: usize = 512;
 
-/// Graphics frames that may wait for the Wayland thread before the channel thread waits
-/// too (each holds the pixels of its updates).
-pub const MAX_QUEUED_FRAMES: usize = 32;
+/// What only RDP tells the Wayland thread ([`Event::Rdp`]): the session's shared code
+/// hands it to RDP's own (RemoteApp's windows are `app/rail.rs`).
+pub enum RdpEvent {
+    /// RemoteApp: a window or channel event.
+    Rail(freerdp::RailEvent),
+}
 
-/// Pixel bytes that may wait in queued frames before the channel thread waits too (a
-/// frame may be big: see [`freerdp::MAX_BATCH_BYTES`]).
-pub const MAX_QUEUED_BYTES: usize = 256 << 20;
+/// What only RDP is told from the Wayland thread ([`command`] sends it).
+#[derive(Debug)]
+pub enum RdpCommand {
+    /// RemoteApp: a command for a window or the channel.
+    Rail(freerdp::RailCommand),
+}
+
+/// Send `c` to `session` when it is RDP's; no other protocol's session has a use for
+/// it. False if it wasn't sent (not RDP's, or the session has ended).
+pub fn command(session: &dyn remote::Backend, c: RdpCommand) -> bool {
+    let Some(s) = session.as_any().downcast_ref::<freerdp::SessionHandle>() else { return false };
+    match c {
+        RdpCommand::Rail(c) => s.rail(c),
+    }
+}
 
 /// The handler behind the session: state for prompts, cursors and the shared desktop.
 pub struct Bridge {
@@ -152,7 +71,7 @@ pub struct Bridge {
     /// `--location`: the position sent when the remote asks.
     pub location: Option<freerdp::Position>,
     /// The RD Gateway's messages answered so far.
-    pub gateway: prompt::GatewaySeen,
+    pub gateway: crate::gateway::Seen,
 }
 
 /// Credentials requests answered so far, counted apart for the RD Gateway and the remote
@@ -227,7 +146,7 @@ impl Handler for Bridge {
     /// sends regardless is held back here, so the queue (frames carry pixels) can't grow
     /// without bound: past [`MAX_QUEUED_FRAMES`] or [`MAX_QUEUED_BYTES`] the channel
     /// thread waits. Once the Wayland thread is closing, frames are dropped instead.
-    fn gfx_frame(&mut self, frame: freerdp::GfxFrame) {
+    fn gfx_frame(&mut self, frame: remote::GfxFrame) {
         let s = &self.shared;
         s.frames.fetch_add(1, Ordering::Relaxed); // a desktop update, for the overlay
         loop {
@@ -257,7 +176,7 @@ impl Handler for Bridge {
             return None;
         }
         if matches!(req.reason, AuthReason::SmartcardPin | AuthReason::FidoPin) {
-            return prompt::credentials(req, None).map(|(c, _)| c);
+            return prompt::credentials(&prompt_request(req), None).map(|(c, _)| c);
         }
         if let Some(c) = prompt::from_runner() {
             return Some(c);
@@ -289,7 +208,7 @@ impl Handler for Bridge {
             }
         }
         let offer = target.as_ref().filter(|_| can_save).map(Target::describe);
-        let (c, remember) = prompt::credentials(req, offer.as_deref())?;
+        let (c, remember) = prompt::credentials(&prompt_request(req), offer.as_deref())?;
         if let (true, Some(t), Some(password)) = (remember, target, &c.password) {
             let user = prompt::account(c.domain.as_deref(), c.username.as_deref()).unwrap_or_default();
             // Saved once they are accepted (see `connected`).
@@ -318,7 +237,7 @@ impl Handler for Bridge {
     /// for the same text). Terms not agreed to end the connection, which counts as the
     /// user's choice, not a failure.
     fn gateway_message(&mut self, msg: &GatewayMessage) -> bool {
-        let ok = self.gateway.answer(msg, prompt::gateway_message);
+        let ok = self.gateway.answer(msg, crate::gateway::show);
         if !ok {
             eprintln!("gateway: its terms of use were not accepted; not connecting");
             crate::launcher::status(promptproto::Status::Cancelled);
@@ -340,7 +259,7 @@ impl Handler for Bridge {
         if crate::flags::debug("rail") {
             rail_log!("{}", prompt::clean(&format!("{ev:?}"), false));
         }
-        let _ = self.tx.send(Event::Rail(ev));
+        let _ = self.tx.send(Event::Rdp(RdpEvent::Rail(ev)));
     }
 
     /// Pass the signed-in user on (the bar shows it).
@@ -488,10 +407,44 @@ impl Handler for Bridge {
         let _ = self.tx.send(Event::Reconnected);
     }
 
-    /// Forward the reason; the Wayland loop exits on it.
+    /// Forward the reason, in the session's terms; the Wayland loop exits on it.
     fn disconnected(&mut self, reason: DisconnectReason) {
-        let _ = self.tx.send(Event::Ended(reason));
+        let _ = self.tx.send(Event::Ended(end_reason(reason)));
     }
+}
+
+/// RDP's reason for a session's end in the session's terms: what the server's ERRINFO
+/// code says in words, and whether someone ended the session on purpose (a logoff, a
+/// disconnect by the user or an administrator), which needs no message.
+fn end_reason(reason: DisconnectReason) -> EndReason {
+    match reason {
+        DisconnectReason::Local => EndReason::Local,
+        DisconnectReason::Server { error_info } => {
+            let (note, unexpected) = if freerdp::logged_off(error_info) {
+                (Some("The remote session was logged off.".to_string()), false)
+            } else if freerdp::ended_on_purpose(error_info) {
+                (Some("The remote session was disconnected.".to_string()), false)
+            } else if error_info != 0 {
+                (Some(format!("The remote session ended (error info {error_info:#x}).")), true)
+            } else {
+                (None, false)
+            };
+            EndReason::Server { note, unexpected }
+        }
+        DisconnectReason::Error(e) => EndReason::Error(e.to_string()),
+    }
+}
+
+/// RDP's request for credentials as the session's prompt asks it: who they are for, in
+/// promptproto's terms. A password already set means what was given was rejected.
+fn prompt_request(req: &AuthRequest) -> prompt::Request {
+    let kind = match req.reason {
+        AuthReason::Gateway => promptproto::AuthKind::Gateway,
+        AuthReason::SmartcardPin => promptproto::AuthKind::SmartcardPin,
+        AuthReason::FidoPin => promptproto::AuthKind::FidoPin,
+        _ => promptproto::AuthKind::Server,
+    };
+    prompt::Request { kind, host: req.host.clone(), username: req.username.clone(), domain: req.domain.clone(), retry: req.has_password || req.retry }
 }
 
 /// Why a certificate FreeRDP couldn't verify is refused without a question, if it is:
@@ -519,6 +472,49 @@ fn logon_failed(err: &LogonError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rdps_sign_ins_in_the_prompts_terms() {
+        use promptproto::AuthKind as K;
+        let req = |reason| AuthRequest { reason, host: Some("h".into()), username: Some("u".into()), domain: Some("D".into()), has_password: false, retry: false };
+        for (reason, kind) in [
+            (AuthReason::Nla, K::Server),
+            (AuthReason::Tls, K::Server),
+            (AuthReason::Rdp, K::Server),
+            (AuthReason::Rdstls, K::Server),
+            (AuthReason::Other(9), K::Server),
+            (AuthReason::Gateway, K::Gateway),
+            (AuthReason::SmartcardPin, K::SmartcardPin),
+            (AuthReason::FidoPin, K::FidoPin),
+        ] {
+            let r = prompt_request(&req(reason));
+            assert_eq!(r, prompt::Request { kind, host: Some("h".into()), username: Some("u".into()), domain: Some("D".into()), retry: false });
+        }
+        // A password already set, or the server's rejection, is a retry.
+        assert!(prompt_request(&AuthRequest { has_password: true, ..req(AuthReason::Nla) }).retry);
+        assert!(prompt_request(&AuthRequest { retry: true, ..req(AuthReason::Nla) }).retry);
+    }
+
+    #[test]
+    fn rdps_end_reasons_in_the_sessions_terms() {
+        let server = |error_info| end_reason(DisconnectReason::Server { error_info });
+        let on_purpose = |note: &str| EndReason::Server { note: Some(note.into()), unexpected: false };
+        assert_eq!(end_reason(DisconnectReason::Local), EndReason::Local);
+        // A logoff (by an administrator's tool, by the user) and a disconnect on purpose:
+        // a line for the log, nothing to tell the user.
+        for logoff in [0x2, 0xC] {
+            assert_eq!(server(logoff), on_purpose("The remote session was logged off."));
+        }
+        for disconnect in [0x1, 0xB] {
+            assert_eq!(server(disconnect), on_purpose("The remote session was disconnected."));
+        }
+        // No code at all: an ordinary end, with nothing to say.
+        assert_eq!(server(0), EndReason::Server { note: None, unexpected: false });
+        // Any other code is shown, as mstsc shows it.
+        assert_eq!(server(0x5), EndReason::Server { note: Some("The remote session ended (error info 0x5).".into()), unexpected: true });
+        // A failure keeps FreeRDP's words.
+        assert_eq!(end_reason(DisconnectReason::Error(freerdp::Error::TooManyAttempts)), EndReason::Error("the sign-in was rejected too many times".into()));
+    }
 
     /// Review 2026-12-20 #8, #19: the gateway's requests don't use up the remote
     /// computer's tries; one too many of either gives up.

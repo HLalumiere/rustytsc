@@ -10,7 +10,7 @@
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
-use freerdp::{InputEvent, MouseButton, Rect};
+use remote::{InputEvent, MouseButton, Rect};
 use hostproto::{fourcc, shm, BufferInfo, BufferKind, Channel, Scaling, ToApp, ToSession};
 use smithay_client_toolkit::reexports::calloop::generic::Generic;
 use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
@@ -815,6 +815,7 @@ impl App {
     /// desktop (or the monitor shown) takes the view's size; the smart sizings keep it
     /// (several monitors: their own sizes) and scale the picture.
     pub fn set_host_scaling(&mut self, s: Scaling) {
+        let s = allowed_scaling(s, self.caps);
         let Some(h) = self.hosted.as_mut() else { return };
         let changed = h.scaling != s;
         h.scaling = s;
@@ -838,6 +839,21 @@ impl App {
             }
         }
         self.host_present();
+    }
+
+    /// What the connection can do, as its module says (at the start, and again if its
+    /// server decides otherwise): kept for the session's own choices and told to the app,
+    /// whose menus hide what it can't do. A desktop that can't be resized is scaled to
+    /// its view instead.
+    pub fn set_capabilities(&mut self, caps: remote::Capabilities) {
+        self.caps = caps;
+        self.host_send(ToApp::Capabilities(caps));
+        if !caps.resize {
+            self.dynamic_resolution = false;
+            if self.host_resizes() {
+                self.set_host_scaling(Scaling::Resize);
+            }
+        }
     }
 
     /// Send `m` to the app, if there is one.
@@ -1101,9 +1117,30 @@ impl App {
     }
 }
 
+/// The scaling asked for, as far as the connection can do it: a desktop that can't be
+/// resized is stretched to its view (mstsc's smart sizing) instead.
+fn allowed_scaling(s: Scaling, caps: remote::Capabilities) -> Scaling {
+    match s {
+        Scaling::Resize if !caps.resize => Scaling::Stretch,
+        s => s,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_desktop_that_cant_be_resized_is_scaled_instead() {
+        use remote::Capabilities as C;
+        let fixed = C { resize: false, ..C::ALL };
+        for s in [Scaling::Resize, Scaling::Stretch, Scaling::Fit] {
+            assert_eq!(allowed_scaling(s, C::ALL), s);
+        }
+        assert_eq!(allowed_scaling(Scaling::Resize, fixed), Scaling::Stretch);
+        assert_eq!(allowed_scaling(Scaling::Stretch, fixed), Scaling::Stretch);
+        assert_eq!(allowed_scaling(Scaling::Fit, fixed), Scaling::Fit);
+    }
 
     #[test]
     fn fits_keep_the_shape() {

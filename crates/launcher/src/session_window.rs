@@ -17,7 +17,7 @@ use gtk::{gdk, gio, glib};
 
 use crate::app::Launcher;
 use crate::viewport::Viewport;
-use hostproto::Scaling;
+use hostproto::{Capabilities, Scaling};
 
 /// The window's size when the connection doesn't say, in logical pixels.
 const DEFAULT: (i32, i32) = (1280, 800);
@@ -38,7 +38,10 @@ pub fn open(l: &Rc<Launcher>, v: &Viewport, size: Option<(u32, u32)>) -> adw::Ap
     menu.append(Some("Move to _Tab"), Some("win.to-tab"));
     menu.append(Some("_Full Screen"), Some("win.fullscreen"));
     menu.append(Some("_Statistics"), Some("win.statistics"));
-    menu.append_section(None, &scaling_menu("win.scaling"));
+    let scaling = scaling_menu("win.scaling", v.capabilities());
+    menu.append_section(None, &scaling);
+    // The viewport keeps this callback; it holds the menu, not the window.
+    v.on_capabilities(move |c| fill_scaling_menu(&scaling, "win.scaling", c));
     let monitors = gio::Menu::new();
     monitors.append(Some("_Next Monitor"), Some("win.next-monitor"));
     monitors.append(Some("_Previous Monitor"), Some("win.previous-monitor"));
@@ -168,19 +171,35 @@ pub fn window_of(widget: &gtk::Widget) -> Option<adw::ApplicationWindow> {
     widget.root()?.downcast::<adw::ApplicationWindow>().ok().filter(|w| w.widget_name() == WINDOW_NAME)
 }
 
-/// The scaling choices, as radio items of `action` (mstsc's smart sizing among them).
-pub fn scaling_menu(action: &str) -> gio::Menu {
-    let m = gio::Menu::new();
-    for (label, s) in [
+/// The scaling choices a connection with `caps` has, with their labels (mstsc's smart
+/// sizing among them): resizing the remote desktop only where it can be resized.
+pub fn scaling_choices(caps: Capabilities) -> Vec<(&'static str, Scaling)> {
+    [
         ("_Resize the Remote Desktop", Scaling::Resize),
         ("S_mart Sizing", Scaling::Stretch),
         ("Smart Sizing, _Keep Aspect Ratio", Scaling::Fit),
-    ] {
+    ]
+    .into_iter()
+    .filter(|(_, s)| caps.resize || *s != Scaling::Resize)
+    .collect()
+}
+
+/// The scaling choices of a connection with `caps`, as radio items of `action`.
+pub fn scaling_menu(action: &str, caps: Capabilities) -> gio::Menu {
+    let m = gio::Menu::new();
+    fill_scaling_menu(&m, action, caps);
+    m
+}
+
+/// Make `menu` the scaling choices of a connection with `caps` (see [`scaling_menu`]):
+/// a choice the connection doesn't have is left out, not greyed.
+pub fn fill_scaling_menu(menu: &gio::Menu, action: &str, caps: Capabilities) {
+    menu.remove_all();
+    for (label, s) in scaling_choices(caps) {
         let item = gio::MenuItem::new(Some(label), None);
         item.set_action_and_target_value(Some(action), Some(&scaling_name(s).to_variant()));
-        m.append_item(&item);
+        menu.append_item(&item);
     }
-    m
 }
 
 /// A radio action `name` choosing how viewport `v` fits its desktop, showing its state.
@@ -260,6 +279,14 @@ fn fit(size: Option<(u32, u32)>, scale: f64, room: Option<(i32, i32)>) -> (i32, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_desktop_that_cant_be_resized_has_no_resize_choice() {
+        let kinds = |c| scaling_choices(c).into_iter().map(|(_, s)| s).collect::<Vec<_>>();
+        assert_eq!(kinds(Capabilities::ALL), [Scaling::Resize, Scaling::Stretch, Scaling::Fit]);
+        assert_eq!(kinds(Capabilities { resize: false, ..Capabilities::ALL }), [Scaling::Stretch, Scaling::Fit]);
+        assert_eq!(kinds(Capabilities::NONE), [Scaling::Stretch, Scaling::Fit]);
+    }
 
     #[test]
     fn scaling_names_go_both_ways() {

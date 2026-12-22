@@ -17,6 +17,29 @@
 use crate::trust::Redirection;
 use crate::ValueType::{self, Int, Str};
 
+/// A protocol rustytsc connects with: one for each module built in (RDP alone for now).
+///
+/// The interface never asks which one a connection uses: it asks whether a setting
+/// applies ([`Setting::applies_to`]) and what the connection can do (its
+/// capabilities). Only module glue names a variant, and a test keeps it so
+/// (`interface_code_names_no_protocol`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Protocol {
+    /// The Remote Desktop Protocol.
+    Rdp,
+}
+
+impl Protocol {
+    /// Those built in.
+    pub const ALL: &'static [Protocol] = &[Protocol::Rdp];
+
+    /// The protocol of `f`'s connection. Every file is RDP's until another module brings
+    /// the key that names its own.
+    pub fn of_file(_f: &crate::RdpFile) -> Protocol {
+        Protocol::Rdp
+    }
+}
+
 /// The editor's pages, in order. The first five are mstsc's tabs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Page {
@@ -204,6 +227,9 @@ pub struct Setting {
     /// What it depends on: it has no effect (the dialog greys it out) unless all of
     /// these hold.
     pub needs: &'static [Need],
+    /// The protocols it applies to. The dialog hides it for a connection of any other
+    /// (hidden, not greyed: greying is for `needs`).
+    pub protocols: &'static [Protocol],
 }
 
 /// A condition on another setting's value (its default when the file lacks it).
@@ -257,6 +283,11 @@ impl Setting {
     pub fn needs_met(&self, f: &crate::RdpFile) -> bool {
         self.needs.iter().all(|n| n.holds(f))
     }
+
+    /// Whether it applies to a connection of `protocol`.
+    pub fn applies_to(&self, protocol: Protocol) -> bool {
+        self.protocols.contains(&protocol)
+    }
 }
 
 /// The prefix of rustytsc's own keys.
@@ -278,6 +309,7 @@ const BASE: Setting = Setting {
     inherit: true,
     advanced: false,
     needs: &[],
+    protocols: &[Protocol::Rdp],
 };
 
 const S: Setting = Setting { ty: Str, default: Default::Str(""), widget: Widget::Text, ..BASE };
@@ -528,6 +560,87 @@ pub const LEFT_OUT: &[(&str, &str)] = &[
 mod tests {
     use super::*;
     use crate::{keys, RdpFile};
+
+    #[test]
+    fn every_setting_names_its_protocols() {
+        for s in SETTINGS {
+            assert!(!s.protocols.is_empty(), "{} is for no protocol", s.key);
+            for (i, p) in s.protocols.iter().enumerate() {
+                assert!(Protocol::ALL.contains(p), "{}: {p:?} isn't built in", s.key);
+                assert!(!s.protocols[..i].contains(p), "{}: {p:?} twice", s.key);
+                assert!(s.applies_to(*p), "{}", s.key);
+            }
+        }
+        // A file that names no protocol is RDP's.
+        let rdp = Protocol::of_file(&RdpFile::parse_str("full address:s:host\n"));
+        assert!(find("full address").unwrap().applies_to(rdp));
+        assert!(!Setting { protocols: &[], ..*find("full address").unwrap() }.applies_to(rdp));
+    }
+
+    /// The interface never asks which protocol a connection uses
+    /// (docs/PROTOCOLS-PLAN.md, "One user interface for every protocol"): it asks the
+    /// catalog whether a setting applies and the connection's capabilities whether it
+    /// can do something. So the launcher's code and the session's windows name no
+    /// protocol and no module, but in the module glue listed here.
+    #[test]
+    fn interface_code_names_no_protocol() {
+        use std::path::{Path, PathBuf};
+        /// What naming a protocol looks like in code: its variant, its module's crate,
+        /// its glue in the session and that glue's types.
+        fn names(p: Protocol) -> &'static [&'static str] {
+            match p {
+                Protocol::Rdp => &["Protocol::Rdp", "freerdp", "RdpEvent", "RdpCommand", "Event::Rdp", "crate::bridge", "crate::gateway"],
+            }
+        }
+        /// The interface's code, from `crates`.
+        const INTERFACE: &[&str] = &["launcher/src", "session/src/app"];
+        /// Module glue among it: RemoteApp's windows and their icons, which only RDP has.
+        const GLUE: &[&str] = &["session/src/app/rail.rs", "session/src/app/icons.rs"];
+        fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
+            for e in std::fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    sources(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(p);
+                }
+            }
+        }
+        /// Where `text`'s code (not its comments) names a protocol: line and name.
+        fn named(text: &str) -> Vec<(usize, &'static str)> {
+            let mut out = Vec::new();
+            for (i, line) in text.lines().enumerate() {
+                let code = line.split("//").next().unwrap_or("");
+                for p in Protocol::ALL {
+                    out.extend(names(*p).iter().filter(|n| code.contains(**n)).map(|n| (i + 1, *n)));
+                }
+            }
+            out
+        }
+        // The check finds what it looks for, and leaves comments alone.
+        assert_eq!(named("let x = 1; // freerdp's\nuse freerdp::Settings;\nmatch p { Protocol::Rdp => 1 }\n"), [(2, "freerdp"), (3, "Protocol::Rdp")]);
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let mut files = Vec::new();
+        for dir in INTERFACE {
+            sources(&crates.join(dir), &mut files);
+        }
+        assert!(files.len() > 30, "{} files", files.len());
+        let mut found = Vec::new();
+        let mut glue_seen = Vec::new();
+        for f in &files {
+            let rel = f.strip_prefix(crates).unwrap().to_string_lossy().replace('\\', "/");
+            let hits = named(&std::fs::read_to_string(f).unwrap());
+            if GLUE.contains(&rel.as_str()) {
+                // Glue that names nothing is no glue: it comes off the list.
+                assert!(!hits.is_empty(), "{rel} names no protocol");
+                glue_seen.push(rel);
+            } else {
+                found.extend(hits.into_iter().map(|(line, name)| format!("{rel}:{line}: {name}")));
+            }
+        }
+        assert!(found.is_empty(), "interface code names a protocol: {found:#?}");
+        assert_eq!(glue_seen.len(), GLUE.len(), "a glue file is gone: {glue_seen:?}");
+    }
 
     #[test]
     fn keys_are_unique_and_lower_case() {

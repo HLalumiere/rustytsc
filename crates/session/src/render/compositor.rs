@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use freerdp::{GfxFrame, GfxOp, Rect};
+use remote::{GfxFrame, GfxOp, Rect};
 use glow::HasContext;
 
 use super::{clear_errors, clip_rect, gl_error, texture_fits, Gpu};

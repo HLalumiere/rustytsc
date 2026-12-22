@@ -165,7 +165,7 @@ impl App {
         match action {
             FrameAction::Close => match &self.session {
                 Some(s) => s.disconnect(),
-                None => self.ended = Some(freerdp::DisconnectReason::Local),
+                None => self.ended = Some(remote::EndReason::Local),
             },
             FrameAction::Minimize => win.window.set_minimized(),
             FrameAction::Maximize => win.window.set_maximized(),

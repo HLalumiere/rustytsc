@@ -4,7 +4,7 @@
 //! show (and unknown keys, comments and the file's layout) is kept when it is saved
 //! again. Defaults for absent keys are the catalog's (mstsc's).
 
-use rdpfile::catalog::{self, Default as D, Page, Setting, Widget};
+use rdpfile::catalog::{self, Default as D, Page, Protocol, Setting, Widget};
 use rdpfile::{RdpFile, Value as V};
 
 /// A setting's value as the dialog shows it.
@@ -304,6 +304,13 @@ impl Field {
     }
 }
 
+/// Whether the dialog shows a setting's row: it applies to the connection's protocol,
+/// and it is a plain setting or the advanced ones are shown. One that doesn't apply is
+/// hidden, not greyed: greying is for "only when another setting is on".
+pub fn shown(s: &Setting, protocol: Protocol, advanced: bool) -> bool {
+    s.applies_to(protocol) && (advanced || !s.advanced)
+}
+
 /// The computer field (the compact view shows it).
 pub fn computer_field() -> Field {
     Field::of("full address").expect("in the catalog")
@@ -515,6 +522,20 @@ mod tests {
         assert_eq!(field("rustytsc renderer").get(&f), Value::Index(1));
         field("rustytsc audio latency").set(&mut f, &Value::Number(5));
         assert_eq!(f.get_int("rustytsc audio latency"), Some(20));
+    }
+
+    #[test]
+    fn a_setting_for_another_protocol_is_hidden() {
+        let protocol = Protocol::of_file(&RdpFile::parse_str(""));
+        let plain = catalog::find("username").unwrap();
+        let advanced = catalog::find("domain").unwrap();
+        assert!(shown(plain, protocol, false) && shown(plain, protocol, true));
+        assert!(!shown(advanced, protocol, false) && shown(advanced, protocol, true));
+        // Not this protocol's: hidden, with the advanced settings shown too.
+        let other = Setting { protocols: &[], ..*plain };
+        assert!(!shown(&other, protocol, false) && !shown(&other, protocol, true));
+        // Every row there is today applies to every file there is today.
+        assert!(fields().iter().all(|f| shown(f.setting, protocol, true)));
     }
 
     #[test]

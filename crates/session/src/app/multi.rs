@@ -20,7 +20,7 @@
 
 use std::time::Duration;
 
-use freerdp::Rect;
+use remote::Rect;
 use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay_client_toolkit::shell::xdg::window::WindowConfigure;
 use smithay_client_toolkit::shell::WaylandSurface;

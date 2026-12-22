@@ -30,8 +30,7 @@ use crate::clipcopy::{self, Ask};
 use crate::session::guard;
 use crate::sys;
 
-/// The registered name Windows uses for a list of files on the clipboard.
-pub const FILE_LIST_FORMAT: &str = "FileGroupDescriptorW";
+pub use remote::{Copying, FILE_LIST_FORMAT};
 
 /// Largest file list accepted (descriptors are 592 bytes; that is over 100,000 files).
 const MAX_LIST: usize = 64 << 20;
@@ -212,25 +211,24 @@ impl Files {
     }
 }
 
-/// How a paste that copies files from the server is going (see
-/// [`ClipFiles::uris_from_server`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Copying {
-    /// Starting: `files` files (folders not counted), `bytes` in all, the first named `first`.
-    Started { files: usize, bytes: u64, first: String },
-    /// `done` bytes copied so far.
-    Progress { done: u64 },
-    /// All there; the paste goes ahead.
-    Done,
-    /// Stopped: the remote clipboard changed (or the session ended) first.
-    Stopped,
-    /// It failed: why.
-    Failed(String),
-}
-
 /// The session's file helper, for the front end (any thread).
 #[derive(Clone)]
 pub struct ClipFiles(pub(crate) Arc<Files>);
+
+/// RDP's file copy as the session's shared code uses it.
+impl remote::FileCopy for ClipFiles {
+    fn available(&self) -> bool {
+        ClipFiles::available(self)
+    }
+
+    fn uris_from_server(&self, list: &[u8], of: u64, progress: &mut dyn FnMut(Copying)) -> Option<Vec<u8>> {
+        ClipFiles::uris_from_server(self, list, of, progress)
+    }
+
+    fn files_for_server(&self, uri_list: &[u8]) -> Option<Vec<u8>> {
+        ClipFiles::files_for_server(self, uri_list)
+    }
+}
 
 impl ClipFiles {
     /// Files can be pasted locally: the channel is up and both sides do file copy

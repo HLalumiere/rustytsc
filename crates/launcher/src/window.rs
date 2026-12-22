@@ -1084,12 +1084,15 @@ impl Dialog {
         self.win.is_maximized() || (self.win.width(), self.win.height()) != self.fitted.get()
     }
 
-    /// Show or hide the advanced settings: rows, then groups and pages left empty.
+    /// Show the rows that apply to the connection's protocol, the advanced ones only when
+    /// `on`; then hide the groups and pages left empty (a page with nothing for the
+    /// protocol goes with them).
     /// (`get_visible`, a widget's own flag: `is_visible` is false under a hidden parent,
     /// so groups hidden once never came back.)
     fn show_advanced(&self, on: bool) {
+        let protocol = self.protocol();
         for r in self.rows.borrow().iter().filter(|r| !r.search) {
-            r.widget.set_visible(on || !r.field.setting.advanced);
+            r.widget.set_visible(model::shown(r.field.setting, protocol, on));
         }
         for (group, rows) in self.groups.borrow().iter() {
             group.set_visible(rows.iter().any(|w| w.get_visible()));
@@ -1099,8 +1102,13 @@ impl Dialog {
         }
     }
 
-    /// Fill the search page with every setting matching `query` (advanced ones too), or
-    /// go back to the pages when it is empty.
+    /// The protocol of the connection the dialog holds: its settings are the ones shown.
+    fn protocol(&self) -> rdpfile::catalog::Protocol {
+        rdpfile::catalog::Protocol::of_file(&self.doc.borrow().file)
+    }
+
+    /// Fill the search page with every setting matching `query` that applies to the
+    /// connection's protocol (advanced ones too), or go back to the pages when it is empty.
     fn search(self: &Rc<Self>, query: &str) {
         self.rows.borrow_mut().retain(|r| !r.search);
         let page = adw::PreferencesPage::new();
@@ -1109,7 +1117,8 @@ impl Dialog {
             self.options.set_visible_child_name("pages");
             return;
         }
-        let hits: Vec<Field> = model::fields().into_iter().filter(|f| f.matches(query)).collect();
+        let protocol = self.protocol();
+        let hits: Vec<Field> = model::fields().into_iter().filter(|f| model::shown(f.setting, protocol, true) && f.matches(query)).collect();
         let group = adw::PreferencesGroup::builder()
             .title(match hits.len() {
                 0 => "No settings match".to_string(),

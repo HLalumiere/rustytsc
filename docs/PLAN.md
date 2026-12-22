@@ -20,6 +20,7 @@ crates/
   freerdp-sys/    bindgen over freerdp3 + winpr3 + freerdp-client3; build.rs builds the vendored FreeRDP (git submodule, pinned 3.33.1) via the cmake crate with chosen CHANNEL_*/WITH_* flags, or links the system's (--features system)
   freerdp/        safe wrapper: instance lifecycle, settings from .rdp files, callback trampolines, the GPU graphics pipeline's channel side, our rdpsnd device, RAIL, location, device translation (drives, cameras, USB)
   rdpfile/        .rdp parser/writer (UTF-16LE/UTF-8, BOM, every known key, round-trips unknown keys, trust rules, signed .rdp verification)
+  remote/         what a session shares with any protocol, with none in it: input, graphics operations, the pointer, the clipboard, credentials, trait Backend (a connection), Capabilities (docs/PROTOCOLS-PLAN.md, V1)
   layout/         Wayland outputs → RDP monitor array (pure logic, heavily unit-tested)
   media/          H.264 (AVC420/AVC444) decoding through libavcodec: NVDEC, VA-API, software
   audio/          playback: adaptive jitter buffer, drift correction, PipeWire and PulseAudio output
@@ -232,7 +233,7 @@ Cheapest layer first. Every live finding becomes a unit test, a recorded replay 
 - **Major** (2.0.0): a change that breaks what users have: a command-line option, a setting or a file format older versions wrote that no longer works as before.
 - **Releases:** a release is a `vX.Y.Z` tag on main, made when the maintainer asks; CI publishes the packages main's run on that commit built and tested, and nothing if that run didn't pass. Merges in between raise the version and get no tag.
 
-Since 1.0.0: 1.0.1 (the docs on releases and supported versions; CI no longer marks a release as a beta; not tagged), 1.0.2 (the crash after a tooltip closed under the pointer, dialogs hidden behind the manager, the reviews' live checks; released), 1.0.3 (a tag releases the packages main's run tested; not tagged), 1.0.4 (CodeQL on every push; not tagged), 1.0.5 (a release also needs CodeQL passed; not tagged).
+Since 1.0.0: 1.0.1 (the docs on releases and supported versions; CI no longer marks a release as a beta; not tagged), 1.0.2 (the crash after a tooltip closed under the pointer, dialogs hidden behind the manager, the reviews' live checks; released), 1.0.3 (a tag releases the packages main's run tested; not tagged), 1.0.4 (CodeQL on every push; not tagged), 1.0.5 (a release also needs CodeQL passed; not tagged), 1.0.6 (RDP as the first protocol module, PROTOCOLS-PLAN.md's V1: nothing changes for the user; not tagged).
 
 Before 1.0.0 the minor version was the share of the plan done (0.64.0 meant about 64 %); that ended with 1.0.0, and the tags and pre-releases from then were removed.
 

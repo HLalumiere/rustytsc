@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use freerdp::PointerImage;
+use remote::PointerImage;
 
 /// One decoded server cursor.
 #[derive(Debug, PartialEq, Eq)]

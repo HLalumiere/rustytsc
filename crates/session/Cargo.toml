@@ -17,6 +17,8 @@ path = "src/main.rs"
 system = ["freerdp/system"]
 
 [dependencies]
+# What every protocol shares with the session; no protocol in it.
+remote = { path = "../remote" }
 freerdp = { path = "../freerdp" }
 # Only for its DEP_FREERDP3_LIBDIR (build.rs: the rpath); features come through freerdp.
 freerdp-sys = { path = "../freerdp-sys", default-features = false }

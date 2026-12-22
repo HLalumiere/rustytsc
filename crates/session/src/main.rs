@@ -35,7 +35,9 @@ mod consent;
 mod cliptext;
 mod cursor;
 mod desktop;
+mod events;
 mod flags;
+mod gateway;
 mod keymap;
 mod keyring;
 mod launcher;
@@ -57,7 +59,8 @@ use std::sync::{Arc, Mutex};
 use freerdp::sys::{
     FreeRDP_Settings_Keys_Bool as B, FreeRDP_Settings_Keys_String as S, FreeRDP_Settings_Keys_UInt32 as U,
 };
-use freerdp::{DisconnectReason, FileTrust, Session, Settings};
+use freerdp::{FileTrust, Session, Settings};
+use remote::EndReason;
 use rdpfile::trust::Redirection;
 use rdpfile::{RdpConfig, RdpFile, ScreenMode};
 use smithay_client_toolkit::reexports::calloop::{channel, EventLoop};
@@ -65,7 +68,8 @@ use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use wayland_client::{globals::registry_queue_init, Connection};
 
 use crate::app::App;
-use crate::bridge::{Bridge, Shared};
+use crate::bridge::Bridge;
+use crate::events::Shared;
 
 /// Make C's stdout line-buffered. FreeRDP writes its INFO and DEBUG lines there; into a
 /// pipe or file (the live test runner's log, `| tee`) the C library would otherwise hold
@@ -290,7 +294,11 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
     if opts.list_devices {
-        print!("{}", outputs::device_listing(&app.outputs(), &freerdp::devices::present_usb()));
+        let usb: Vec<_> = freerdp::devices::present_usb()
+            .iter()
+            .map(|d| outputs::UsbLine { vid: d.vid, pid: d.pid, local: freerdp::devices::kept_local(d), name: d.name.clone() })
+            .collect();
+        print!("{}", outputs::device_listing(&app.outputs(), &usb));
         return Ok(ExitCode::SUCCESS);
     }
     if opts.capabilities {
@@ -421,7 +429,9 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
     let audio = (opts.audio_backend == cli::AudioBackend::Native)
         .then(|| (opts.audio_latency.unwrap_or(audio::DEFAULT_TARGET_MS), shared.audio.clone()));
     let bridge = Bridge { shared: shared.clone(), tx, allow_store: !opts.public, pinned: !opts.cert_fingerprints.is_empty(), authentication_level: settings.get_u32(U::FreeRDP_AuthenticationLevel), attempts: Default::default(), keyring: bridge::KeyringState { allowed: !opts.public, always_prompt: opts.prompt || cfg.security.prompt_for_credentials, ..Default::default() }, cursors: Default::default(), audio, audio_quality, location: opts.location.map(|(latitude, longitude, altitude)| freerdp::Position { latitude, longitude, altitude }), gateway: Default::default() };
-    app.session = Some(Session::start(settings, bridge).map_err(|e| format!("session: {e}"))?);
+    let session = Session::start(settings, bridge).map_err(|e| format!("session: {e}"))?;
+    app.set_capabilities(remote::Backend::capabilities(&session));
+    app.session = Some(Box::new(session));
 
     WaylandSource::new(conn, queue).insert(event_loop.handle()).map_err(|e| format!("event loop: {e}"))?;
     event_loop
@@ -452,22 +462,17 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
     }
     // What the launcher shows in a dialog: failures and unexpected ends, as mstsc does.
     let ended = app.ended.take();
-    let (code, ok, message) = match ended.unwrap_or(DisconnectReason::Local) {
-        DisconnectReason::Local if lost.is_some() => (ExitCode::from(1), false, lost.unwrap_or_default()),
-        DisconnectReason::Local => (ExitCode::SUCCESS, true, String::new()),
-        DisconnectReason::Server { error_info } => {
-            let mut message = String::new();
-            if freerdp::logged_off(error_info) {
-                eprintln!("The remote session was logged off.");
-            } else if freerdp::ended_on_purpose(error_info) {
-                eprintln!("The remote session was disconnected.");
-            } else if error_info != 0 {
-                message = format!("The remote session ended (error info {error_info:#x}).");
-                eprintln!("{message}");
+    let (code, ok, message) = match ended.unwrap_or(EndReason::Local) {
+        EndReason::Local if lost.is_some() => (ExitCode::from(1), false, lost.unwrap_or_default()),
+        EndReason::Local => (ExitCode::SUCCESS, true, String::new()),
+        EndReason::Server { note, unexpected } => {
+            if let Some(note) = &note {
+                eprintln!("{note}");
             }
-            (ExitCode::SUCCESS, true, message)
+            // Only an end nobody asked for is shown; a logoff or a disconnect isn't.
+            (ExitCode::SUCCESS, true, note.filter(|_| unexpected).unwrap_or_default())
         }
-        DisconnectReason::Error(e) => {
+        EndReason::Error(e) => {
             let message = format!("Connection failed: {e}");
             eprintln!("{message}");
             (ExitCode::from(1), false, message)
