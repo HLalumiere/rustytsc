@@ -122,3 +122,16 @@ pub fn listing(list: &[LocalOutput]) -> String {
     }
     s
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_device_listing_has_a_line_for_each_usb_device() {
+        use super::{device_listing, UsbLine};
+        let usb = [
+            UsbLine { vid: 0x46d, pid: 0xc52b, local: true, name: "Unifying\tReceiver".into() },
+            UsbLine { vid: 0x1050, pid: 0x407, local: false, name: "YubiKey".into() },
+        ];
+        assert_eq!(device_listing(&[], &usb), "usb\t046d:c52b\tlocal\tUnifying?Receiver\nusb\t1050:0407\tshared\tYubiKey\n");
+    }
+}
