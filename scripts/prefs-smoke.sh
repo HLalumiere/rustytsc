@@ -108,9 +108,10 @@ run() {
 windows() { smoke_windows | tr '\n' ';'; }
 # started [FILE]: the app is up: its first window, a file's connection where one was
 # given, then a second for whatever else would come (the checks want those windows only).
+# Half a minute at most for the window: the first start on a cold machine takes seconds.
 started() {
     local i
-    for i in $(seq 100); do [ -n "$(windows)" ] && break; sleep 0.1; done
+    for i in $(seq 300); do [ -n "$(windows)" ] && break; sleep 0.1; done
     [ $# = 0 ] || for i in $(seq 50); do grep -aq "^fake .*: connected" "$W/app.log" && break; sleep 0.1; done
     sleep 1
 }
