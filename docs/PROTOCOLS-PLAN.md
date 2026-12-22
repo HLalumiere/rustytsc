@@ -296,6 +296,22 @@ alongside V2, with the RFB crate checking each piece, not before it.
 **Done when** every unit test and smoke script passes unchanged, with no new outside
 dependency, and rustytsc still builds with RDP alone.
 
+**Progress** (branch `v1-protocol-modules`, begun 2026-12-21):
+- **Step 1, built:** `crates/remote` has `Rect`, `InputEvent`, `MouseButton`, `GfxOp`,
+  `GfxFrame`, the pointer types, `ClipFormat`, `ClipboardEvent`, `Credentials`,
+  `CertificateInfo` and `CertificateDecision`. `freerdp` re-exports them, and the
+  session's code names them as `remote`'s: `render.rs`, `cursor.rs`, `app/host.rs`,
+  `app/multi.rs` and `app/relmouse.rs` no longer name `freerdp`; 18 of the session's
+  files still do, of 23.
+- **Left for later steps, with the reason:**
+  - The reason a session ended (`DisconnectReason`) stays in `freerdp`: it carries
+    FreeRDP's error and RDP's ERRINFO code. It gets its shared shape with step 2's
+    event stream.
+  - `InputEvent::Key` has the scancode only. The keysym comes with V2, when the RFB
+    crate needs it (the rule for the line).
+  - `AuthRequest` and `AuthReason` (the prompts), `Stats` and `Timing` (statistics),
+    and `Frame` (GDI's drawn picture, which only RDP has) stay in `freerdp`.
+
 ### V2. The RFB crate (weight 6)
 
 `crates/rfb`: pure Rust, no Wayland, its own thread per connection, reading from any
