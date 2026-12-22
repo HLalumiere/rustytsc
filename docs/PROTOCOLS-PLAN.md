@@ -416,7 +416,8 @@ merged 2026-12-22 as 1.0.6 (a patch: nothing changes for the user).
 - **Encodings:** Raw, CopyRect, RRE, Hextile, ZRLE (one zlib stream), Tight (four zlib
   streams, fills, palettes, gradient, JPEG through libavcodec's MJPEG decoder, which
   `crates/media` already loads, or `zune-jpeg`), TightPNG. Open H.264 (50) comes in V6.
-- **Pseudo-encodings:** Cursor and the alpha cursor (VMware), DesktopSize,
+- **Pseudo-encodings:** Cursor and Cursor With Alpha (VMware's own cursor encoding is
+  left out: see Progress), DesktopSize,
   ExtendedDesktopSize (resize and the screens list: several monitors on servers that
   support it, such as Xvnc), LastRect, QEMU extended key event and LED state, Extended
   Clipboard (UTF-8 text, RTF, HTML, DIB; plain Latin-1 cut text otherwise). Fence,
@@ -583,12 +584,75 @@ into main when V2 is complete, on the user's go, as V1 was):
     picture on rectangles of every shape (a pixel, none, tiles whole and cut), and one
     zlib stream serving rectangle after rectangle; JPEG pictures within a few steps
     of the gradient they were made from, PNG ones exact.
+- **Step 4 is built:** the pseudo-encodings (`pseudo.rs`, `clipboard.rs`; the community
+  specification), asked for after the encodings: Cursor With Alpha and Cursor (unless
+  `Options::cursor` is off: the server then draws the pointer into the picture),
+  LastRect, DesktopSize, ExtendedDesktopSize, QEMU's extended key event, LED state, the
+  Extended Clipboard. A rectangle of a pseudo-encoding is no part of the picture: its
+  four numbers mean what its extension says, and one we didn't ask for is refused.
+  - **The pointer** (`Event::Cursor`): BGRA with straight alpha, whichever way it came:
+    pixels and a mask (a bit a pixel, alpha 255 or 0), or red, green, blue and alpha
+    already multiplied, which is divided out again. The alpha shape is read in Raw
+    alone (what TigerVNC sends; another encoding inside is refused with that said). At
+    most 1024 pixels a side; no pixels is no pointer; the pointing pixel is kept
+    inside the shape.
+  - **The desktop's size** (`Event::Layout` for ExtendedDesktopSize; DesktopSize has no
+    event of its own): a new size is `Reset`, `Create` and `Map` in the update's frame,
+    the rectangles after it in that update are checked against it, and the next
+    FramebufferUpdateRequest is for the whole picture whatever the caller says (the
+    new surface is empty). A report with the size unchanged changes nothing, so a
+    server that reports its screens with every whole picture isn't asked for another.
+    The screens must lie inside the desktop, each with its own number. A new size goes
+    through the same limits as the first (16384 a side, 64 megapixels).
+  - **SetDesktopSize** (`Connection::set_desktop_size`): the answer comes as a layout
+    whose cause is us, with how it went (done, prohibited, out of resources, an
+    invalid layout, forwarded, or a status no text has). One that didn't take changes
+    nothing here: its numbers aren't taken for the desktop's.
+  - **LastRect:** an update ends there, whatever its count said.
+  - **QEMU's extended key event** (`Connection::key_code`): the XT scancode in one byte,
+    the extended set's with its high bit, and the keysym with it (0 where unknown).
+    **LED state** (`Event::Leds`): scroll, num and caps lock.
+  - **The Extended Clipboard** (`clipboard.rs`): UTF-8 text, RTF, HTML and a Windows
+    bitmap. The server says what it takes (after each SetEncodings); we answer with
+    what we take: every format, every action, and nothing unasked (every size 0, as
+    the text recommends), so the server tells us what its clipboard holds
+    (`Event::ClipboardFormats`) and the data comes when asked for
+    (`clipboard_request`, `Event::Clipboard`). The other way: `clipboard_offer`,
+    `Event::ClipboardRequest`, `clipboard_provide`; a peek is answered from the last
+    offer. Only formats and actions the server said it takes go out. Text is LF and
+    no NUL on our side, CR LF and a NUL on the wire. Data is one zlib stream a
+    message, read only as far as its lengths say, 16 MiB a format at most (more is
+    read past and reported, not kept). A message before the server said what it takes,
+    one with two things to do, or one with bytes where none belong is refused. A
+    positive length stays the Latin-1 text of the RFC.
+  - **The table of what the server confirmed** (`Connection::confirmed`): SetDesktopSize
+    after an ExtendedDesktopSize rectangle came, scancodes after QEMU's rectangle, the
+    clipboard's messages after the server's list of what it takes. Each of those
+    messages checks the table first: unconfirmed, nothing is sent and the caller gets
+    `Error::NotConfirmed`. What RFB hasn't (a desktop of no pixels, a screen outside
+    it, a key without a scancode) isn't sent either: `Error::Ours`.
+  - **The test server** has the extensions a test gives it: the pseudo-rectangles as
+    steps of a script (both pointer shapes, a new size, a layout from each cause, the
+    lights, the scancode confirmation, an update of 65535 rectangles ended by
+    LastRect), screens reported with every whole picture, SetDesktopSize answered with
+    any status, an Extended Clipboard that says what it takes. It holds the client to
+    each extension's text and to its confirmation: SetDesktopSize, QEMU's key event
+    or a clipboard message before the server confirmed it is a violation, as are a
+    screen outside its desktop, a key with scancode 0, a format or an action the
+    server didn't say it takes, data that isn't one zlib stream of lengths and bytes,
+    text without CR LF or its NUL. Fourteen more faults: 52.
+  - **Checked by:** 91 tests in the crate: each message and each shape byte for byte,
+    then whole sessions (the pointer both ways with the lights and LastRect in one
+    update; a size change in the middle of an update; screens reported, changed,
+    refused with each status, changed by another client; the clipboard both ways,
+    with what went out compared to the byte).
 - **Checked against real servers (2026-12-22):** `scripts/rfb-servers.sh` starts
   TigerVNC's Xvnc (1.13.1) on a display of its own, with a still screen (a plaid root, a
   window with text, a fractal of many colours), and x11vnc (0.9.16, libvncserver's
   encoders) serving that same display; both on this machine alone. It drives them with
   the crate's probe (`examples/probe.rs`: sign in, draw in memory, print the picture's
-  SHA-256). 54 checks, all passing, and nothing in the crate had to change for them:
+  SHA-256, and what the extensions brought). 87 checks, all passing, and nothing in
+  the crate had to change for them:
   - **Encodings:** Raw, RRE, Hextile, ZRLE and Tight each give the same picture, from
     both servers; through JPEG the picture is near the exact one (a mean difference of
     0.1 of 255 from Xvnc, which sends the exact pixels after, and 1.6 from x11vnc).
@@ -598,6 +662,21 @@ into main when V2 is complete, on the user's go, as V1 was):
     certificate's authority among our roots nobody is asked. x11vnc: VNC
     authentication.
   - **Input (Xvnc):** a click and a key arrive at an X client as sent.
+  - **The pointer:** Xvnc sends its shape with alpha once the pointer is where we put
+    it, and before that an empty one (it draws the pointer itself for as long as
+    another hand moves it); x11vnc sends pixels and a mask. With `Options::cursor`
+    off none comes.
+  - **The size:** both report their screens with the first picture. Xvnc takes our
+    SetDesktopSize (the X display has the size after) and says "prohibited" where its
+    settings forbid it; a change made on the server (`xrandr`) arrives from both, and
+    the picture after it is the one a new connection reads.
+  - **Keys and lights (Xvnc):** scancode 0x1e with no keysym arrives as the key A, and
+    0xe0 0x4d as the right arrow; Caps Lock by scancode turns the light on, a new
+    connection is told so at its start, and off again.
+  - **The clipboard (Xvnc):** text an X client copies is announced, asked for and
+    read (Unicode, two lines); text we offer is asked for when an X client pastes,
+    and arrives.
+  - **LastRect:** every update Xvnc sends us now ends that way.
   - **Seen on the way:** TigerVNC as it comes (its own list of types, no certificate)
     gets VNC authentication inside VeNCrypt from us, not encrypted, where its own
     viewer takes TLSVnc: TLS with no certificate. The plan has the X509 types only;
@@ -607,7 +686,10 @@ into main when V2 is complete, on the user's go, as V1 was):
   - **Not checked there:** Diffie-Hellman authentication (type 30: macOS's server),
     Plain (it signs in to the machine's own accounts), TightPNG (QEMU, noVNC's
     servers), Tight's gradient filter (neither server sends it), a JPEG picture of
-    grey alone.
+    grey alone; DesktopSize on its own (both servers have the extended one), more
+    than one screen, the clipboard's RTF, HTML and bitmap (TigerVNC has text alone;
+    x11vnc's clipboard takes no notice, so nothing can be offered to it), QEMU's own
+    server.
 - **Decided on the way:**
   - The crate blocks on `Read` and gives events one at a time; its thread, and sending
     from other threads, come with step 5 (the stream must then be split or cloned: a
@@ -616,6 +698,17 @@ into main when V2 is complete, on the user's go, as V1 was):
     FramebufferUpdateRequest go out.
   - Zero padding, a true-colour format and each encoding once are our rules, stricter
     than the RFC; the test server holds the client to them and says which are ours.
+  - **VMware's cursor encoding is left out** (step 4). Its text doesn't say whether the
+    colours of its alpha shape are multiplied by the alpha, and a guess would be
+    undocumented behaviour; the servers we check against send Cursor With Alpha or
+    Cursor. It can follow in V6 with a VMware server to read it from.
+  - What a pseudo-rectangle brings is handed out before its update's frame: the
+    pointer's shape or a layout comes first, then the picture that goes with it.
+  - **Seen from TigerVNC, for step 5:** unless started with `RawKeyboard`, it goes by
+    the keysym of QEMU's key event and ignores the scancode, so the keysym is always
+    sent with it; it answers SetDesktopSize with an update nobody asked for (reason
+    "server" first, then ours); a pointer theme's turning "watch" is a new shape many
+    times a second.
 
 ### V3. VNC sessions (weight 3)
 
