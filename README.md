@@ -107,7 +107,7 @@ mind, and please report bugs, especially security ones.
 
 ## Status
 
-Version **1.0.6**; the latest release is 1.0.2 ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.0.2)), and the first, 1.0.0, came out 2026-12-21. Today you can:
+Version **1.0.7**; the latest release is 1.0.2 ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.0.2)), and the first, 1.0.0, came out 2026-12-21. Today you can:
 - connect in a window, a tab or full screen, on one or several monitors, with GPU rendering and H.264 video;
 - redirect sound, the microphone, the clipboard (text, HTML, RTF, images and files), drives, printers, cameras and USB devices;
 - run remote programs in windows of their own (RemoteApp);

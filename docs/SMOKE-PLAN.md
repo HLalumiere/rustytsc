@@ -222,6 +222,8 @@ Verify these first, because each blocks a group of cases:
 
 ## CI
 
+**Since 1.0.7 (2026-12-22):** the job is five, one per shard of the list in `scripts/smoke.sh`, side by side; `scripts/smoke.sh --check` keeps the list whole, and each script has a port of its own (STATUS.md, "Faster smoke tests"). What follows is the plan as it was written.
+
 Add a 'smoke' job on ubuntu-24.04, or an ubuntu:26.04 container if sway 1.9 lacks unplug or libadwaita 1.5 coordinates differ (prefer mnemonics to coordinates).
 1. apt install sway, grim, wl-clipboard, pipewire, pipewire-pulse, wireplumber, gnome-keyring, dbus, python3-pil and ninja-build.
 2. Set CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target and a private 0700 XDG_RUNTIME_DIR.

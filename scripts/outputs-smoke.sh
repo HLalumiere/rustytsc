@@ -51,6 +51,7 @@ W=${SMOKE_DIR:-/tmp/rt-outputs}
 FAILED=0
 APP_ID=io.github.hlalumiere.rustytsc
 source "$ROOT/tests/smoke/headless-sway.sh"
+SAMPLE_PORT=${SAMPLE_PORT:-33906}
 source "$ROOT/tests/smoke/sample-server.sh"
 
 pass() { echo "PASS: $*"; }
@@ -92,8 +93,8 @@ stop() {
     trap "" INT TERM HUP
     [ -n "${STOPPED:-}" ] && return 0; STOPPED=1
     kill "${WATCHDOG:-}" 2> /dev/null
-    smoke_kill TERM "^$BIN/rustytsc( |$)" && sleep 1
-    smoke_kill TERM "^$BIN/rustytsc-session " && sleep 1
+    smoke_term "^$BIN/rustytsc( |$)"
+    smoke_term "^$BIN/rustytsc-session "
     smoke_kill KILL "$OURS"
     smoke_stop_server
     smoke_stop_sway

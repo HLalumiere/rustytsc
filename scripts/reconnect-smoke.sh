@@ -93,7 +93,7 @@ stop() {
     trap "" INT TERM HUP
     [ -n "${STOPPED:-}" ] && return 0; STOPPED=1
     kill "${WATCHDOG:-}" 2> /dev/null
-    smoke_kill TERM "^$BIN/rustytsc-session " && sleep 1
+    smoke_term "^$BIN/rustytsc-session "
     smoke_kill KILL "^$BIN/rustytsc-session "
     smoke_kill TERM "^wl-(copy|paste)( |$)"
     kb_stop; drop_pointer
@@ -169,7 +169,7 @@ def walk(n):
 walk(json.load(sys.stdin)); sys.exit(1)' "$APP_ID"
 }
 # focus: a click in the session's window (the keyboard, and a fresh input serial).
-focus() { local xy; xy=$(centre) || return 1; click $xy; }
+focus() { local xy; xy=$(centre) || return 1; tap $xy; }
 # stale WHAT: RECONNECT_BREAK=stale, and a check after the reconnect (nothing new copied).
 stale() { [ "$BREAK" = stale ] && [[ "$1" == *after* ]]; }
 

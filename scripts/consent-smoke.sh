@@ -44,8 +44,8 @@
 #   CASES="U25" runs only those. It runs itself inside tests/smoke/headless-env.sh (a
 #   private bus and a throwaway keyring: the directories' keys and the saved credentials
 #   never reach yours). Build first: scripts/cargo.sh build -p rustytsc -p
-#   rustytsc-session. Logs in /tmp/rt-consent (SMOKE_DIR), the Sample on 127.0.0.1:33891
-#   (SAMPLE_PORT). Interrupted (INT, TERM, a hangup), past 5 minutes, or ended early by an
+#   rustytsc-session. Logs in /tmp/rt-consent (SMOKE_DIR), the Sample on 127.0.0.1:33907
+#   (SAMPLE_PORT), rt-server on 33908 (RT_PORT). Interrupted (INT, TERM, a hangup), past 5 minutes, or ended early by an
 #   error, it stops the app, the sessions, the server and sway; killed outright (KILL), the
 #   server still ends a minute after the watchdog would have fired.
 set -u
@@ -61,7 +61,9 @@ W=${SMOKE_DIR:-/tmp/rt-consent}
 FAILED=0
 SKIPPED=0
 source "$ROOT/tests/smoke/headless-sway.sh"
+SAMPLE_PORT=${SAMPLE_PORT:-33907}
 source "$ROOT/tests/smoke/sample-server.sh"
+RT_PORT=${RT_PORT:-33908}
 source "$ROOT/tests/smoke/rt-server.sh"
 
 pass() { echo "PASS: $*"; }
@@ -84,8 +86,8 @@ stop() {
     trap "" INT TERM HUP
     [ -n "${STOPPED:-}" ] && return 0; STOPPED=1
     kill "${WATCHDOG:-}" 2> /dev/null
-    smoke_kill TERM "^$BIN/rustytsc( |$)" && sleep 1
-    smoke_kill TERM "^$BIN/rustytsc-session " && sleep 1
+    smoke_term "^$BIN/rustytsc( |$)"
+    smoke_term "^$BIN/rustytsc-session "
     smoke_kill KILL "$OURS"
     smoke_kill TERM "tests/smoke/pty-run\.py "
     smoke_stop_server

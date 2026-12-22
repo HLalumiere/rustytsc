@@ -47,6 +47,7 @@ pass() { echo "PASS: $*"; }
 fail() { echo "FAIL: $*"; FAILED=1; }
 
 source "$ROOT/tests/smoke/headless-sway.sh"
+SAMPLE_PORT=${SAMPLE_PORT:-33904}
 source "$ROOT/tests/smoke/sample-server.sh"
 
 # Only this run's sessions and app (see smoke_kill), the server and sway. Once: a
@@ -57,8 +58,8 @@ stop() {
     trap "" INT TERM HUP
     [ -n "${STOPPED:-}" ] && return 0; STOPPED=1
     kill "${WATCHDOG:-}" 2> /dev/null
-    smoke_kill TERM "^$BIN/rustytsc-session " && sleep 3
-    smoke_kill TERM "^$BIN/rustytsc --new-instance --session-output=inherit /v:" && sleep 1
+    smoke_term "^$BIN/rustytsc-session " 3
+    smoke_term "^$BIN/rustytsc --new-instance --session-output=inherit /v:"
     smoke_stop_server
     smoke_stop_sway
 }

@@ -24,8 +24,7 @@
 #   throwaway keyring: the session's "remember these credentials?" never reaches yours).
 #   Build first: scripts/cargo.sh build -p rustytsc-session; rt-server builds itself
 #   (scripts/test-server.sh --build-rt-server). Logs in /tmp/rt-rtserver (SMOKE_DIR), the
-#   server on 127.0.0.1:33892 (RT_PORT, else SAMPLE_PORT: this script runs no Sample, so
-#   the port a run is given for it serves). Interrupted (INT, TERM, a hangup), past 6
+#   server on 127.0.0.1:33892 (RT_PORT). Interrupted (INT, TERM, a hangup), past 6
 #   minutes, or ended early by an error, it stops the sessions, the server and sway; killed
 #   outright (KILL), the server still ends a minute after the watchdog would have fired.
 set -u
@@ -41,7 +40,7 @@ W=${SMOKE_DIR:-/tmp/rt-rtserver}
 FAILED=0
 APP_ID=io.github.hlalumiere.rustytsc
 source "$ROOT/tests/smoke/headless-sway.sh"
-RT_PORT=${RT_PORT:-${SAMPLE_PORT:-33892}}
+RT_PORT=${RT_PORT:-33892}
 source "$ROOT/tests/smoke/rt-server.sh"
 
 pass() { echo "PASS: $*"; }
@@ -62,7 +61,7 @@ stop() {
     trap "" INT TERM HUP
     [ -n "${STOPPED:-}" ] && return 0; STOPPED=1
     kill "${WATCHDOG:-}" 2> /dev/null
-    smoke_kill TERM "^$BIN/rustytsc-session " && sleep 1
+    smoke_term "^$BIN/rustytsc-session "
     smoke_kill KILL "^$BIN/rustytsc-session "
     smoke_kill TERM "tests/smoke/pty-run\.py "
     rt_stop_server

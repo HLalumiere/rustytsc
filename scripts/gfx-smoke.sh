@@ -96,7 +96,7 @@ stop() {
     trap "" INT TERM HUP
     [ -n "${STOPPED:-}" ] && return 0; STOPPED=1
     kill "${WATCHDOG:-}" 2> /dev/null
-    smoke_kill TERM "$SESSIONS" && sleep 1
+    smoke_term "$SESSIONS"
     smoke_kill KILL "$SESSIONS"
     rt_stop_server
     smoke_stop_sway
