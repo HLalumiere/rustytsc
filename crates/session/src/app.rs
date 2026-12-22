@@ -1326,8 +1326,11 @@ impl App {
     ///
     /// Keys go to the server as physical positions, so the remote session's own keyboard
     /// layout and IME turn them into characters; the local layout and any local IME
-    /// (this client doesn't use text-input) play no part.
-    fn key(&mut self, evdev: u32, text: Option<&str>, down: bool, repeat: bool) {
+    /// (this client doesn't use text-input) play no part. `keysym` goes with each: what
+    /// the key types in the local layout as it is now (its level, its group; a dead key
+    /// as the dead key it is, uncomposed), or 0 where nobody knows. A protocol that names
+    /// keys by what they type goes by that, and the server makes characters of dead keys.
+    fn key(&mut self, evdev: u32, keysym: u32, text: Option<&str>, down: bool, repeat: bool) {
         if down && !repeat && evdev == KEY_ENTER && self.mods.ctrl && self.mods.alt {
             self.swallowed.insert(evdev);
             self.toggle_fullscreen();
@@ -1387,7 +1390,7 @@ impl App {
         } else {
             self.pressed.remove(&sc);
         }
-        self.send(InputEvent::Key { scancode: sc, down, repeat, keysym: 0 });
+        self.send(InputEvent::Key { scancode: sc, down, repeat, keysym });
         // The press toggled the server's Scroll Lock. Telling the session loop too keeps
         // it on when the server asks for the lock state again (reconnect, reactivation).
         // One count serves the tab and our window; the tab's other lock keys are the
@@ -1417,12 +1420,13 @@ impl App {
 
     /// Ctrl+Alt+Del: left Ctrl, left Alt, Delete (evdev), pressed then released.
     fn send_ctrl_alt_del(&mut self) {
-        let keys = [29u32, 56, 111];
-        for k in keys {
-            self.key(k, None, true, false);
+        // Each with its name, where the server goes by names: Control_L, Alt_L, Delete.
+        let keys = [(29u32, 0xffe3), (56, 0xffe9), (111, 0xffff)];
+        for (k, keysym) in keys {
+            self.key(k, keysym, None, true, false);
         }
-        for k in keys.iter().rev() {
-            self.key(*k, None, false, false);
+        for (k, _) in keys.iter().rev() {
+            self.key(*k, 0, None, false, false);
         }
     }
 
@@ -1698,7 +1702,7 @@ impl SeatHandler for App {
                 &seat,
                 None,
                 self.loop_handle.clone(),
-                Box::new(|app: &mut App, _, ev: KeyEvent| app.key(ev.raw_code, ev.utf8.as_deref(), true, true)),
+                Box::new(|app: &mut App, _, ev: KeyEvent| app.key(ev.raw_code, ev.keysym.raw(), ev.utf8.as_deref(), true, true)),
             );
             match kb {
                 Ok(kb) => self.keyboard = Some(kb),
@@ -1788,12 +1792,12 @@ impl KeyboardHandler for App {
     /// Key down: remember the serial (needed to set the selection), then forward.
     fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, serial: u32, ev: KeyEvent) {
         self.last_serial = serial;
-        self.key(ev.raw_code, ev.utf8.as_deref(), true, false);
+        self.key(ev.raw_code, ev.keysym.raw(), ev.utf8.as_deref(), true, false);
     }
 
     /// Key up: forward.
     fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, ev: KeyEvent) {
-        self.key(ev.raw_code, None, false, false);
+        self.key(ev.raw_code, 0, None, false, false);
     }
 
     /// Remember modifiers for shortcuts, and keep the server's Num/Caps Lock in step

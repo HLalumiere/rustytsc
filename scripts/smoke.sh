@@ -4,7 +4,7 @@
 # did. CI runs the list in parallel jobs, one per shard; here --jobs runs several scripts
 # at once.
 #
-#   scripts/smoke.sh [--jobs N] [--ci] [--shard NAME] [--logs DIR] [NAME...]
+#   scripts/smoke.sh [--jobs N] [--ci] [--no-build] [--shard NAME] [--logs DIR] [NAME...]
 #   scripts/smoke.sh --list | --shards | --check
 #
 #   NAME...       only these (as --list names them); else the shard's, else all
@@ -16,6 +16,8 @@
 #                 a check that would skip for want of it fails instead
 #   SMOKE_SOUND_SOAK=600  remote sound plays that many seconds (90), as SMOKE_SOAK does
 #                 for sound-smoke.sh alone
+#   --no-build    run what is built, as it is (CI's jobs build in a step of their own,
+#                 and --ci implies it)
 #   --shard NAME  the scripts of one of CI's parallel jobs
 #   --logs DIR    each script's output goes to DIR/NAME.log (default /tmp/rt-smoke)
 #   --list        the list: name, shard, script
@@ -24,8 +26,10 @@
 #                 a reason, CI's matrix has every shard, and no two scripts listen on the
 #                 same port
 #
-# Build first: scripts/cargo.sh build --workspace --bins --examples. Exits 1 if a script
-# failed, 2 if it couldn't run.
+# The programs are built first (scripts/cargo.sh build --workspace --bins --examples):
+# the app and the session refuse each other when one of them is older, and every script
+# that starts both then fails for a reason that has nothing to do with what it checks.
+# Exits 1 if a script failed, 2 if it couldn't run or the build failed.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 
@@ -58,6 +62,7 @@ gfx           screen   GPU,H264        gfx-smoke.sh              76
 # Smoke scripts that aren't in the list, each with its reason.
 LEFT_OUT='
 flatpak-smoke.sh   needs the Flatpak installed: CI runs it in the job that builds the bundle
+vnc-smoke.sh       needs Xvnc (TigerVNC), which the runner of CI gets in V5 (docs/PROTOCOLS-PLAN.md): by hand until then
 '
 
 fail() { echo "smoke: $*" >&2; exit 2; }
@@ -113,14 +118,15 @@ check() {
     return "$bad"
 }
 
-JOBS=1 CI_MODE= SHARD= LOGS=/tmp/rt-smoke
+JOBS=1 CI_MODE= NO_BUILD= SHARD= LOGS=/tmp/rt-smoke
 ONLY=()
 while [ $# -gt 0 ]; do
     case $1 in
         --list) awk 'NF { printf "%-12s %-8s scripts/%s\n", $1, $2, $4 }' <<< "$SUITE"; exit 0 ;;
         --shards) shards | awk 'BEGIN { printf "[" } { printf "%s\"%s\"", (NR > 1 ? "," : ""), $1 } END { print "]" }'; exit 0 ;;
         --check) check; exit $? ;;
-        --ci) CI_MODE=1 ;;
+        --ci) CI_MODE=1 NO_BUILD=1 ;;
+        --no-build) NO_BUILD=1 ;;
         --jobs) JOBS=${2:-}; shift ;;
         --jobs=*) JOBS=${1#*=} ;;
         --shard) SHARD=${2:-}; shift ;;
@@ -148,6 +154,9 @@ for name in ${ONLY[@]+"${ONLY[@]}"}; do
     [ -n "$(field "$name" 4)" ] || fail "no smoke test '$name' (see --list)"
 done
 [ ${#TODO[@]} -gt 0 ] || fail "nothing to run"
+if [ -z "$NO_BUILD" ]; then
+    "$ROOT/scripts/cargo.sh" build -q --workspace --bins --examples || fail "the build failed: nothing was run"
+fi
 BIN=${CARGO_TARGET_DIR:-$HOME/.cache/rustytsc/target}/debug
 for f in rustytsc rustytsc-session livetest examples/fakesession; do
     [ -x "$BIN/$f" ] || fail "$BIN/$f is missing: scripts/cargo.sh build --workspace --bins --examples"

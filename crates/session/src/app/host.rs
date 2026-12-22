@@ -595,11 +595,11 @@ impl App {
                 }
                 self.host_sync_locks();
             }
-            ToSession::Key { code, pressed } => {
+            ToSession::Key { code, pressed, keysym } => {
                 self.host_modifiers(Some((code, pressed)));
                 // A repeat is passed as one, so shortcuts held down act once.
                 let repeat = self.hosted.as_mut().is_some_and(|h| is_repeat(&mut h.held_keys, code, pressed));
-                self.key(code, None, pressed, repeat);
+                self.key(code, keysym, None, pressed, repeat);
             }
             ToSession::Pointer { x, y } => {
                 if self.test_app_pointer(x, y) {
@@ -1301,8 +1301,8 @@ fn is_repeat(held: &mut Vec<u32>, code: u32, pressed: bool) -> bool {
 }
 
 /// A message from the app as `--debug=host` prints it: None for the frequent ones
-/// (pointer motion, the clipboard's data). Keys show no key code, only that one went
-/// down or up: a typed password would otherwise be in the log.
+/// (pointer motion, the clipboard's data). Keys show no key code and no keysym, only that
+/// one went down or up: a typed password would otherwise be in the log.
 fn debug_line(m: &ToSession) -> Option<String> {
     match m {
         ToSession::Pointer { .. } | ToSession::Release { .. } | ToSession::ClipData { .. } => None,
@@ -1329,7 +1329,7 @@ mod debug_tests {
 
     #[test]
     fn the_host_debug_log_shows_no_key_codes() {
-        assert_eq!(debug_line(&ToSession::Key { code: 30, pressed: true }).unwrap(), "Key { pressed: true }");
+        assert_eq!(debug_line(&ToSession::Key { code: 30, pressed: true, keysym: 0x61 }).unwrap(), "Key { pressed: true }");
         let focus = debug_line(&ToSession::Focus { focused: true, keys: vec![29, 56], locks: Default::default() }).unwrap();
         assert!(!focus.contains("29") && !focus.contains("56"), "{focus}");
         assert_eq!(debug_line(&ToSession::Attach).unwrap(), "Attach");

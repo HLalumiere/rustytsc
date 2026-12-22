@@ -828,6 +828,22 @@ impl<'a, S: Read + Write> Driver<'a, S> {
         }
     }
 
+    /// A lock key goes down: the server's lock turns, which is taken as done. The lock
+    /// state the session sends right after its key is then no difference to make up
+    /// for with a second press, before the server's lights could say so. (Its next
+    /// report says how it is.) By the key's name where it has one: a layout may have
+    /// another key at a lock's place.
+    fn lock_pressed(&mut self, scancode: u32, keysym: u32) {
+        let Some(leds) = self.leds.as_mut() else { return };
+        let lock = match (keysym, scancode) {
+            (0xffe5, _) | (0, 0x3a) => &mut leds.caps,
+            (0xff7f, _) | (0, 0x45) => &mut leds.num,
+            (0xff14, _) | (0, 0x46) => &mut leds.scroll,
+            _ => return,
+        };
+        *lock = !*lock;
+    }
+
     fn tap(&mut self, scancode: u32, keysym: u32) -> Result<()> {
         self.key(scancode, keysym, true)?;
         self.key(scancode, keysym, false)
@@ -855,8 +871,16 @@ impl<'a, S: Read + Write> Driver<'a, S> {
 
     fn input(&mut self, ev: InputEvent) -> Result<()> {
         match ev {
-            InputEvent::Key { scancode, down: true, keysym, .. } => {
+            InputEvent::Key { scancode, down: true, keysym, repeat } => {
+                // A press without a name (the session presses a held modifier again when
+                // its window has the keyboard back) is the key as it was pressed.
+                // One held before our window had the keyboard was never pressed here: a
+                // modifier is named by its place then.
+                let keysym = if keysym == 0 { self.held.get(&scancode).copied().unwrap_or_else(|| modifier_keysym(scancode)) } else { keysym };
                 self.held.insert(scancode, keysym);
+                if !repeat {
+                    self.lock_pressed(scancode, keysym);
+                }
                 self.key(scancode, keysym, true)
             }
             // A release names the key as its press did, whatever the layout says now.
@@ -933,6 +957,21 @@ impl<'a, S: Read + Write> Driver<'a, S> {
                 taps.into_iter().try_for_each(|(scancode, keysym)| self.tap(scancode, keysym))
             }
         }
+    }
+}
+
+/// What a modifier's key is called whatever the layout, by its scancode; 0 for any other
+/// key. Not the right Alt: a layout makes AltGr of it, or leaves it Alt.
+fn modifier_keysym(scancode: u32) -> u32 {
+    match scancode {
+        0x2a => 0xffe1,  // Shift_L
+        0x36 => 0xffe2,  // Shift_R
+        0x1d => 0xffe3,  // Control_L
+        0x11d => 0xffe4, // Control_R
+        0x38 => 0xffe9,  // Alt_L
+        0x15b => 0xffeb, // Super_L
+        0x15c => 0xffec, // Super_R
+        _ => 0,
     }
 }
 

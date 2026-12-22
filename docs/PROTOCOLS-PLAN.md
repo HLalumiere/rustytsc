@@ -1048,6 +1048,44 @@ into main when V3 is complete, on the user's go, as V1 and V2 were):
     and the Protocol row are V4's; `--forget` and `--check` for VNC are step 7's.
     VeNCrypt's TLS types without a certificate (TLSVnc and the like) stay out until
     the user says whether to take them.
+- **Step 5 is built:** keys.
+  - **Each key says what it types here.** A press carries the keysym the local layout
+    gives the key as it stands (its level and group: Shift, AltGr, another layout; a
+    dead key as the dead key it is, not composed), beside its scancode. From our
+    window that is the compositor's keymap; from the app's tab it is GDK's value,
+    in `hostproto`'s key message (version 9). RDP goes by the place and ignores it.
+    The crate sends the QEMU message (place and name) where the server takes it and
+    the name alone otherwise, so TigerVNC, which acts on names, types what the local
+    keyboard would. A dead key and its letter become the accented letter in the
+    remote program, as they would on its own keyboard.
+  - **A release, a repeat and a key pressed again are the key as it was pressed**,
+    whatever the layout says by then. A modifier held when the window got the
+    keyboard, which was never pressed here, is named by its place (not the right
+    Alt: only the layout knows whether that is AltGr). Ctrl+Alt+Del from the bar
+    names its three keys.
+  - **Lock keys:** RFB has no message that sets a lock, so the server's is turned
+    with its key. Pressing Caps Lock here sends the key, and then our new lock state;
+    the crate counts the key as the turn it is, so the state that follows presses
+    nothing more. Without that, the two cancelled out wherever the server reports
+    its lights. A lock that differs when the window gets the keyboard is still
+    pressed once.
+  - **Checked by:** 1 more test (808 in all), the lock keys (a press, a repeat, a
+    layout with another key at Caps Lock's place, a key pressed again without a
+    name, a modifier named by its place, a letter without a name dropped), and the
+    tab's message on the wire in the tests there were. `scripts/vnc-smoke.sh` has 68 checks: xev on the
+    remote desktop sees `a`, `B` with Shift, Ctrl and `c`; from a second keyboard
+    with the US international layout (`VK_SYMBOLS`, new in the test keyboard)
+    `dead_acute` then `e`, of which xev's input method makes `eacute`, and AltGr
+    with 5 as `EuroSign`; Caps Lock turns the server's lock on once and off once
+    (`xset q`), and the letter after each is `A`, then `a`.
+  - **Left for later:** the tab's keysyms reach a VNC session once the app starts
+    one (V4); until then they are checked on the wire and through RDP's smoke tests,
+    which pass with the wider message (18 of 18, `scripts/smoke.sh --jobs 4`).
+  - **What the run taught:** the first run of RDP's smoke tests failed in a script
+    that starts the app, which was an older build than the session: each refused the
+    other's protocol version, rightly. `scripts/smoke.sh` now builds the programs
+    before it runs anything (`--no-build`, and `--ci`, leave that out), and lists
+    `vnc-smoke.sh` among the scripts CI doesn't run yet, with the reason.
 
 ### V4. Connections: catalog, directory, app (weight 3)
 

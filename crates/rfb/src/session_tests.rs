@@ -357,6 +357,64 @@ fn keys_go_by_scancode_once_the_server_takes_them_and_locks_follow_its_lights() 
 }
 
 /// Windows' Unicode text.
+#[test]
+fn a_lock_key_pressed_isnt_pressed_again_for_the_lock_state_that_follows() {
+    let server = Server { script: vec![Step::Update(vec![Draw::Leds(0)]), Step::Update(vec![])], ..Server::default() };
+    let s = start(server);
+    s.begun();
+    assert_eq!(s.next(), Seen::Frame(Some(1)));
+    assert_eq!(s.after(1), [Seen::Leds(0)]);
+    let events = [
+        // Caps Lock, and then our lock state as that key made it: nothing to make up.
+        key(0x3a, 0xffe5, true),
+        key(0x3a, 0, false),
+        InputEvent::SyncLocks { toggle_states: 0b100 },
+        // Num Lock held until it repeats: one turn of the lock.
+        key(0x45, 0xff7f, true),
+        InputEvent::Key { scancode: 0x45, down: true, repeat: true, keysym: 0xff7f },
+        key(0x45, 0, false),
+        InputEvent::SyncLocks { toggle_states: 0b110 },
+        // A layout with Escape at Caps Lock's place: no lock turned. Ours goes off some
+        // other way, and the server's is turned off for it: one press.
+        key(0x3a, 0xff1b, true),
+        key(0x3a, 0, false),
+        InputEvent::SyncLocks { toggle_states: 0b010 },
+        // A held key pressed again without a name is the key it was, and so is released.
+        key(0x2a, 0xffe1, true),
+        key(0x2a, 0, true),
+        key(0x2a, 0, false),
+        // A modifier held when our window got the keyboard: named by its place. A letter
+        // with no name has no message.
+        key(0x1d, 0, true),
+        key(0x1d, 0, false),
+        key(0x1e, 0, true),
+        key(0x1e, 0, false),
+    ];
+    events.into_iter().for_each(|ev| assert!(s.handle.send(ev)));
+    assert_eq!(s.after(2), []);
+    let (report, _) = s.end();
+    let named = |keysym, down| Message::Key { keysym, down };
+    assert_eq!(
+        sent(&report),
+        [
+            named(0xffe5, true),
+            named(0xffe5, false),
+            named(0xff7f, true),
+            named(0xff7f, true),
+            named(0xff7f, false),
+            named(0xff1b, true),
+            named(0xff1b, false),
+            named(0xffe5, true),
+            named(0xffe5, false),
+            named(0xffe1, true),
+            named(0xffe1, true),
+            named(0xffe1, false),
+            named(0xffe3, true),
+            named(0xffe3, false),
+        ]
+    );
+}
+
 fn windows(text: &str) -> Vec<u8> {
     text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect()
 }

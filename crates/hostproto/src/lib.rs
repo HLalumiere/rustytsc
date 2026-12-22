@@ -29,7 +29,7 @@ pub const OPTION: &str = "--host-fd";
 
 /// The protocol version, sent in [`ToApp::Hello`]; the app refuses another. Hello's
 /// payload starts with it whatever the version, so another's Hello still reads as one.
-pub const VERSION: u16 = 8;
+pub const VERSION: u16 = 9;
 
 pub use remote::Capabilities;
 
@@ -255,8 +255,10 @@ pub enum ToSession {
     /// The viewport got or lost the keyboard; `keys` are evdev codes held on entering,
     /// `locks` the lock keys' state then (the remote computer's follow them).
     Focus { focused: bool, keys: Vec<u32>, locks: Locks },
-    /// A key by evdev code.
-    Key { code: u32, pressed: bool },
+    /// A key by evdev code, and what it types in the app's layout as an X keysym (0
+    /// where that isn't known): a protocol that names keys by what they type goes by
+    /// it. A release needs none.
+    Key { code: u32, pressed: bool, keysym: u32 },
     /// The pointer at device pixels inside the viewport.
     Pointer { x: f64, y: f64 },
     /// A button by evdev code (`BTN_LEFT` = 0x110, ...).
@@ -772,9 +774,10 @@ impl Encode for ToSession {
                 w.u8(locks.toggle_flags());
                 2
             }
-            ToSession::Key { code, pressed } => {
+            ToSession::Key { code, pressed, keysym } => {
                 w.u32(*code);
                 w.bool(*pressed);
+                w.u32(*keysym);
                 3
             }
             ToSession::Pointer { x, y } => {
@@ -909,7 +912,7 @@ impl Message for ToSession {
                 let keys = (0..n).map(|_| r.u32()).collect::<Result<_, _>>()?;
                 ToSession::Focus { focused, keys, locks: Locks::from_flags(r.u8()?)? }
             }
-            3 => ToSession::Key { code: r.u32()?, pressed: r.bool()? },
+            3 => ToSession::Key { code: r.u32()?, pressed: r.bool()?, keysym: r.u32()? },
             4 => ToSession::Pointer { x: r.f64()?, y: r.f64()? },
             5 => ToSession::Button { button: r.u32()?, pressed: r.bool()? },
             6 => ToSession::Axis { horizontal: r.bool()?, value120: r.i32()? },
@@ -1332,7 +1335,8 @@ mod tests {
             ToSession::Focus { focused: true, keys: vec![29, 56], locks: Locks { caps: false, num: true, scroll: false } },
             ToSession::Focus { focused: false, keys: vec![], locks: Locks::default() },
             ToSession::Locks(Locks { caps: true, num: true, scroll: true }),
-            ToSession::Key { code: 30, pressed: true },
+            ToSession::Key { code: 30, pressed: true, keysym: 0x61 },
+            ToSession::Key { code: 30, pressed: false, keysym: 0 },
             ToSession::Pointer { x: 10.5, y: 20.25 },
             ToSession::Button { button: 0x110, pressed: false },
             ToSession::Axis { horizontal: true, value120: -120 },
@@ -1581,9 +1585,9 @@ mod tests {
     /// clipboard chunk the same as the message it stands for.
     #[test]
     fn frames_are_laid_out_as_documented() {
-        let (b, fds) = frame(&ToSession::Key { code: 30, pressed: true }).unwrap();
+        let (b, fds) = frame(&ToSession::Key { code: 30, pressed: true, keysym: 0xfe51 }).unwrap();
         assert!(fds.is_empty());
-        assert_eq!(b, [7, 0, 0, 0, 3, 0, 30, 0, 0, 0, 1]);
+        assert_eq!(b, [11, 0, 0, 0, 3, 0, 30, 0, 0, 0, 1, 0x51, 0xfe, 0, 0]);
         let (b, _) = frame(&ToApp::CursorHidden).unwrap();
         assert_eq!(b, [2, 0, 0, 0, 6, 0]);
         // ClipData: the MIME type, the data and the flag, each direction with its tag.
@@ -1606,7 +1610,7 @@ mod tests {
     fn varied(i: u32) -> ToSession {
         match i % 5 {
             0 => ToSession::Pointer { x: f64::from(i), y: 0.5 },
-            1 => ToSession::Key { code: i, pressed: i.is_multiple_of(2) },
+            1 => ToSession::Key { code: i, pressed: i.is_multiple_of(2), keysym: i },
             2 => ToSession::ClipOffer { mimes: vec![format!("type/{i}")] },
             3 => ToSession::Focus { focused: true, keys: (0..i % 40).collect(), locks: Locks { num: i.is_multiple_of(2), ..Locks::default() } },
             // Larger than one read, now and then.

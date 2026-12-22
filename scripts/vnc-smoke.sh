@@ -12,6 +12,9 @@
 #   - a VNC connection named by its address (vnc://) signs in and shows the server's
 #     desktop in the session's window, pixel for pixel where the server put it;
 #   - the pointer and its buttons arrive where the window was clicked;
+#   - keys arrive as what they type in our layout: a letter, with Shift, a dead key as
+#     the dead key it is, AltGr's level (on a second keyboard with the "us(intl)"
+#     layout), and Caps Lock turning the server's lock once, on and off;
 #   - text copied on either side can be pasted on the other;
 #   - closing the window ends the session with exit 0; a server that goes away ends it
 #     with a sentence; a port nobody listens on fails with one, and exit 1;
@@ -218,6 +221,25 @@ gone() {
     [ "$rc" = "$1" ] && pass "$(basename "$LOG" .log): ended after $2 (exit $rc)" || fail "$(basename "$LOG" .log): exit $rc after $2, not $1"
 }
 has() { grep -aqF -- "$1" "$LOG"; }
+# xkeys MARK: the keys xev saw since MARK, in a line: "+a -a +Shift_L +B -B -Shift_L ".
+# Those the server sent: an event with key code 0 is xev's own input method saying what
+# a dead key and a letter made (see composed).
+xkeys() {
+    since "$W/xev.log" "$1" | awk '/^Key(Press|Release) event/ { ev = ($1 == "KeyPress") ? "+" : "-" }
+        /keycode 0 \(keysym 0x/ { next }
+        /\(keysym 0x/ { s = $0; sub(/^.*\(keysym 0x[0-9a-f]+, /, "", s); sub(/\).*$/, "", s); printf "%s%s ", ev, s }'
+}
+# typed WHAT WANT STEPS...: the keyboard's steps arrive at xev as WANT (see xkeys), within
+# 5 s. With VK_SYMBOLS set, on a keyboard of its own with that layout.
+typed() {
+    local what=$1 want=$2 m i got=
+    shift 2
+    m=$(mark "$W/xev.log")
+    TYPED_MARK=$m
+    if [ -n "${VK_SYMBOLS:-}" ]; then timeout 20 "$W/vk" m0 s300 "$@" s200; else kb "$@"; fi
+    for i in $(seq 25); do got=$(xkeys "$m"); [ "$got" = "$want" ] && break; sleep 0.2; done
+    [ "$got" = "$want" ] && pass "$what ($got)" || fail "$what: xev saw '$got', not '$want'"
+}
 # The window's content on the output: sets WX WY WW WH.
 window_box() { IFS='| ' read -r _ _ WX WY WW WH _ <<< "$(wins | sed 's/^[^|]*|//; s/^/x|/')"; }
 # at LX LY: the output's pixel for the desktop's pixel (LX, LY), in the window as it is.
@@ -252,6 +274,27 @@ if start_session win "$W/win.rustytsc"; then
     since "$W/xev.log" "$XM" > "$W/click.txt"
     grep -A3 "^ButtonPress" "$W/click.txt" | grep -q "root:(120,150)" && pass "a click arrives where the window was clicked" || { fail "no ButtonPress at 120,150 on the server"; grep -A3 "^Button" "$W/click.txt" | head -8; }
     grep -A4 "^ButtonRelease" "$W/click.txt" | grep -q "button 1" && pass "and is released: the left button" || fail "no release of button 1"
+    # Keys. The pointer is over xev's window, which has them: X has no window manager
+    # here to give the keyboard to another.
+    typed "a key arrives as the letter it types" "+a -a " +30 -30
+    typed "with Shift, as the capital" "+Shift_L +B -B -Shift_L " +42 m1 +48 -48 m0 -42
+    typed "Ctrl and a letter: the modifier and the letter" "+Control_L +c -c -Control_L " +29 m4 +46 -46 m0 -29
+    # Another layout, on a keyboard of its own: US international. The dead key goes as
+    # it is (the server's programs make "é" of it and the "e"), and AltGr is the level 3
+    # shift, with which the 5 is the euro sign.
+    VK_SYMBOLS='pc+us(intl)+inet(evdev)' typed "a dead key goes as the dead key, the letter after it as itself" "+dead_acute -dead_acute +e -e " +40 -40 +18 -18
+    # xev's input method then says what the two made: the "é", in an event of its own.
+    since "$W/xev.log" "$TYPED_MARK" | grep -q "keycode 0 (keysym 0xe9, eacute)" && pass "and the program there makes its letter of the two (eacute)" || fail "xev composed no eacute from the dead key and the e"
+    VK_SYMBOLS='pc+us(intl)+inet(evdev)' typed "AltGr and a key: what the two type here" "+ISO_Level3_Shift +EuroSign -EuroSign -ISO_Level3_Shift " +100 m128 s100 +6 -6 m0 -100
+    # Caps Lock: its key and then our lock's state reach the server; its lock turns once.
+    caps() { on_x xset q | grep -o "Caps Lock: *o[nf]*" | awk '{ print $NF }'; }
+    [ "$(caps)" = off ] || fail "the server's Caps Lock is on before the test"
+    kb +58 -58 l2 s500
+    [ "$(caps)" = on ] && pass "Caps Lock pressed here turns the server's on (once)" || fail "after Caps Lock the server's is $(caps)"
+    typed "and a letter is its capital" "+A -A " +30 -30
+    kb +58 -58 l0 s500
+    [ "$(caps)" = off ] && pass "pressed again, it is off there" || fail "after the second Caps Lock the server's is $(caps)"
+    typed "and a letter is small again" "+a -a " +30 -30
     end_session 0
     has "Connection failed" && fail "the log speaks of a failure: $(grep -a 'Connection failed' "$LOG")" || pass "no failure in the log"
 fi

@@ -11,7 +11,10 @@
  *           step, done not at all), until an empty line or the end goes on with the
  *           arguments. So one keyboard can stay for a whole run, as a desktop's does: each
  *           new one, and each one that goes, makes sway send the windows' focus again.
- * Anything else is an error (status 2), so a typo can't make a check pass. */
+ * Anything else is an error (status 2), so a typo can't make a check pass.
+ * VK_SYMBOLS names the keymap's symbols (xkb, such as "pc+us(intl)+inet(evdev)": dead
+ * keys, and AltGr as the level 3 shift, which is modifier Mod5, 128); "pc+us+inet(evdev)"
+ * without it. */
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,10 +34,17 @@ static void global(void *d, struct wl_registry *r, uint32_t name, const char *if
 static void global_remove(void *d, struct wl_registry *r, uint32_t name) {}
 static const struct wl_registry_listener rl = { global, global_remove };
 
-static const char *KEYMAP =
-    "xkb_keymap { xkb_keycodes { include \"evdev+aliases(qwerty)\" }; "
-    "xkb_types { include \"complete\" }; xkb_compat { include \"complete\" }; "
-    "xkb_symbols { include \"pc+us+inet(evdev)\" }; };";
+static char KEYMAP[1024];
+static int make_keymap(void) {
+    const char *symbols = getenv("VK_SYMBOLS");
+    if (!symbols || !*symbols) symbols = "pc+us+inet(evdev)";
+    if (strchr(symbols, '"') || strchr(symbols, '\\')) return 0;
+    int n = snprintf(KEYMAP, sizeof KEYMAP,
+        "xkb_keymap { xkb_keycodes { include \"evdev+aliases(qwerty)\" }; "
+        "xkb_types { include \"complete\" }; xkb_compat { include \"complete\" }; "
+        "xkb_symbols { include \"%s\" }; };", symbols);
+    return n > 0 && (size_t)n < sizeof KEYMAP;
+}
 
 static struct wl_display *dpy;
 static struct zwp_virtual_keyboard_v1 *kb;
@@ -92,6 +102,7 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++)
         if (strcmp(argv[i], "w") && !valid(argv[i])) { fprintf(stderr, "vk: unknown argument '%s'\n", argv[i]); return 2; }
     kb = zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(mgr, seat);
+    if (!make_keymap()) { fprintf(stderr, "vk: VK_SYMBOLS is no name for a keymap's symbols\n"); return 2; }
     size_t len = strlen(KEYMAP) + 1;
     int fd = memfd_create("keymap", 0);
     if (fd < 0 || write(fd, KEYMAP, len) != (ssize_t)len) { perror("vk: keymap"); return 1; }
