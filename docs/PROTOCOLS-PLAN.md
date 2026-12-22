@@ -285,7 +285,8 @@ already protocol-free), directory and its encryption.
 it. Until the RFB crate exists, RDP's needs are a guess at the shape, so V1 is done
 alongside V2, with the RFB crate checking each piece, not before it.
 
-**Steps, each a merge with every test passing:**
+**Steps, each with every test passing** (commits on the branch; one merge into main
+when V1 is complete: the user, 2026-12-21):
 1. `crates/remote` with the shared types; `freerdp` re-exports them.
 2. `trait Backend` and the event stream; `bridge.rs` becomes RDP's module glue.
 3. Capabilities; the bar and menus read them.
@@ -323,6 +324,21 @@ dependency, and rustytsc still builds with RDP alone.
   - Statistics in the trait. `freerdp::Stats` is RDP's (graphics pipeline commands, a
     codec id, the UDP tunnel), and the overlay's words follow it: their shared shape is
     set when the RFB crate has its counters (the rule for the line).
+- **Step 3, built:**
+  - `remote::Capabilities` has the eight of the table above; `Backend::capabilities`
+    reports them, and RDP's are everything.
+  - The session keeps them (`App::set_capabilities`) and tells the app, over hostproto
+    (`ToApp::Capabilities`, version 8).
+  - **What reads them:** `resize`. A desktop that can't be resized is scaled to its view
+    instead, and the tab's and the session window's scaling menus leave "Resize the
+    Remote Desktop" out for it. It is the one item of the bar and the menus that a
+    connection may not be able to do today: the bar's buttons and the menus' other
+    items act on our side.
+  - **Not exercised end to end:** no module reports a capability off yet, so that path
+    has unit tests only (the scaling a fixed desktop gets, the menu's choices, the bits
+    over hostproto) until VNC brings a fixed desktop.
+  - The other seven get their readers with what they hide: RemoteApp, devices and the
+    gateway in steps 4 and 5, the rest with V2 and after.
 - **Left for later steps, with the reason:**
   - `InputEvent::Key` has the scancode only. The keysym comes with V2, when the RFB
     crate needs it.
