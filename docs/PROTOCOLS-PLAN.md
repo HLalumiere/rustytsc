@@ -438,7 +438,7 @@ merged 2026-12-22 as 1.0.6 (a patch: nothing changes for the user).
   Xvnc, x11vnc, wayvnc and QEMU).
 
 **Steps, each with every test passing** (commits on the branch v2-rfb-crate; one merge
-into main when V2 is complete, on the user's go, as V1 was):
+into main when V2 was complete, on the user's go, as V1 was):
 1. The crate, the handshake, the core messages both ways, Raw and CopyRect as GPU
    operations, the strict test server and its misbehaving mode.
 2. The security types: VNC authentication, VeNCrypt, RA2 and RA2ne, Apple Remote
@@ -457,7 +457,8 @@ into main when V2 is complete, on the user's go, as V1 was):
 6. The `cargo fuzz` targets, and the recorded streams replayed by framebuffer hash, with
    the tool that records them.
 
-**Progress** (2026-12-22, on the branch v2-rfb-crate):
+**Progress:** all six steps built 2026-12-22 on the branch `v2-rfb-crate`, merged the
+same day as 1.0.8 (a patch: nothing changes for the user).
 
 - **Step 1 is built:** `crates/rfb` depends on `remote` and `thiserror` alone.
   - **The handshake** (`handshake.rs`; RFC 6143, 7.1 and 7.3): the version answered is
@@ -715,7 +716,7 @@ into main when V2 is complete, on the user's go, as V1 was):
     `disconnect` during a sign-in that waits and in the middle of a rectangle, and a
     session inside TLS.
 - **Step 6 is built:** the recorded streams, the tool that records them, and the fuzz
-  targets. With it V2's six steps are done; the merge waits for the user's go.
+  targets. With it V2's six steps are done.
   - **A session read from memory** (`replay.rs`, behind the test server's feature):
     `replay(bytes, options)` runs the crate against a server's side of a session, with
     what we write thrown away, and draws it. A recording is checked by its desktop's
