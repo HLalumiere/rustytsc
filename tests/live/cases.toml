@@ -1996,7 +1996,7 @@ args = ["/w:1600", "/h:900", "--set=rustytsc graphics pipeline:i:0"]
 id = "vnc-desktop"
 title = "A VNC desktop in a 1280×800 window: the picture, input, the clipboard, sizes"
 protocol = "vnc"
-cases = ["V2", "V3", "V4", "V5", "V6", "V7", "V23", "V24"]
+cases = ["V2", "V3", "V4", "V5", "V6", "V7", "V23", "V24", "V25"]
 args = ["/w:1280", "/h:800", "--allow=clipboard", "--debug=vnc"]
 
 # In part unattended: on our own test server, scripts/classic-smoke.sh draws with planar
@@ -2612,6 +2612,22 @@ expect = [
     { see = "The log has a \"vnc: picture quality\" line for each change, with its reason.", do = ["Close the session and read its log."] },
 ]
 
+# Unattended: the crate's tests (servers that go silent, answer, stop in the middle of an
+# update, close, and come back), scripts/rfb-servers.sh and scripts/vnc-smoke.sh (Xvnc
+# stopped under a session, then let go on), V26 and V27. Here, a real network going away
+# under a real server. Last in its session: the others want a connection that stays.
+[[case]]
+id = "V25"
+area = "vnc"
+title = "The network drops, and the VNC session comes back by itself"
+require_log = ["reconnecting: attempt 1 of 20", "reconnected"]
+forbid_log = ["asking again"]
+expect = [
+    { see = "Within ten seconds or so the window says \"Reconnecting to …\", with the attempt's number, over the desktop as it last was.", do = ["Cut the network between here and the server, not the server itself: Wi-Fi off, the cable out, the VPN down."] },
+    { see = "The desktop is back by itself, as you left it, and no password was asked for.", do = ["After twenty seconds, bring the network back."] },
+    "The mouse and the keyboard work there again, and text still copies both ways.",
+]
+
 # In part unattended: scripts/vnc-smoke.sh (Xvnc's refusal). Here, the server's own words
 # for it, and that nothing is asked again when the password came from elsewhere.
 [[case]]
@@ -2879,6 +2895,36 @@ expect = [
     { see = "The window's picture takes the new size, nothing cut off.", do = ["Change the guest's resolution (or reboot it through the boot screens)."] },
     "The pointer lands where you click (a guest with a tablet device); never two pointers apart.",
 ]
+
+# The dead link made here, with nobody: the runner's Xvnc, and a socket on which nothing
+# comes any more put in the connection's place (--test-drop=silent). The session asks
+# after three seconds of nothing, gives up six later, and is back at the first attempt.
+[[case]]
+id = "V26"
+area = "vnc"
+title = "A VNC connection that goes silent is given up, and made again"
+group = "vnc-reconnect"
+protocol = "vnc"
+test_server = true
+args = ["/w:1024", "/h:768", "--debug=vnc", "--test-drop=silent:5"]
+require_log = ["TCP socket(s) to the server hear nothing more", "vnc: nothing came from the server for 9 seconds, nor when it was asked", "reconnecting: attempt 1 of 20", "vnc: signed in again", "reconnected"]
+forbid_log = ["reconnecting: attempt 2 of"]
+auto = true
+expect = ["Five seconds in, nothing comes from the server any more; the session notices, says so, and is back by itself with the password it had."]
+
+[[case]]
+id = "V27"
+area = "vnc"
+title = "With reconnecting off, a silent VNC connection ends the session"
+group = "vnc-reconnect-off"
+protocol = "vnc"
+test_server = true
+args = ["/w:1024", "/h:768", "--debug=vnc", "--set=autoreconnection enabled:i:0", "--test-drop=silent:5"]
+require_log = ["TCP socket(s) to the server hear nothing more", "nothing came from the server for 9 seconds, nor when it was asked"]
+forbid_log = ["reconnecting: attempt"]
+exit = "nonzero"
+auto = true
+expect = ["The session ends with the reason, and nothing is tried again."]
 
 # --- The hardware decoder failing mid-stream (review 2026-12-20 #74). Last: it resets the
 # GPU, which may disturb the desktop. Nothing unattended: only a real failure of the

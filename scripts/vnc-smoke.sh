@@ -795,6 +795,52 @@ if start_session plain "$W/plain.rustytsc"; then
     has "the clipboard is ready" && fail "the clipboard was made ready, though it isn't shared" || pass "a clipboard that isn't shared is never made ready"
     end_session 0
 fi
+# The server stands still under a session (stopped, not ended: nothing comes from it
+# and nothing is answered, as on a link that died without a word), then goes on. The
+# session notices within its nine seconds, says so over the picture, and is back on a
+# new connection once the server answers: signed in with the password it had (the
+# runner's pipe gave it once), the picture the server's, the mouse ours again.
+file_with back
+if start_session back "$W/back.rustytsc"; then
+    has "a connection that breaks is made again, in up to 20 attempts" && pass "the trace says a broken connection is made again" || fail "no word in the trace on a connection that breaks"
+    sleep 1
+    window_box
+    desk_size
+    # Where the notice stands, centred on the window: a strip left of the centre,
+    # which is the desktop's blue without it (the red rectangle begins further right).
+    NOTICE="$(( WX + WW / 2 - 200 )) $(( WY + WH / 2 - 20 )) $(( WX + WW / 2 - 60 )) $(( WY + WH / 2 + 20 ))"
+    kill -STOP "$XVNC_PID"
+    if smoke_wait "$LOG" "^reconnecting: attempt 1 of 20" 20; then
+        pass "a server that stands still is given up, and a new connection tried"
+        has "vnc: nothing came from the server for 9 seconds, nor when it was asked: the connection is taken as dead" && pass "the log says why" || { fail "no reason in the log"; grep -a "^vnc: " "$LOG" | tail -3; }
+        sleep 1
+        picture back-notice
+        check "the window says that it is reconnecting" $PIX "$W/back-notice.ppm" far $NOTICE $BLUE 12 3000
+    else
+        fail "a server that stood still for 20 s wasn't given up"
+        tail -4 "$LOG"
+    fi
+    kill -CONT "$XVNC_PID"
+    if smoke_wait "$LOG" "^reconnected" 20; then
+        pass "the session is back once the server goes on"
+        [ "$(grep -ac "^reconnecting: attempt" "$LOG")" = 1 ] && pass "in one attempt" || fail "$(grep -ac "^reconnecting: attempt" "$LOG") attempts for a server that was there"
+        [ "$(grep -ac "the server asks for a password" "$LOG")" = 2 ] && has "signed in again: a desktop of ${DW}x${DH}" \
+            && pass "signed in again with the password it had: nobody was asked" || { fail "the second sign-in"; grep -a "asks for\|signed in" "$LOG" | tail -4; }
+        sleep 1.5
+        picture back
+        check "the picture is the server's again, without the notice" $PIX "$W/back.ppm" near $NOTICE $BLUE 6 0.99
+        check "and the red rectangle is where the server has it" $PIX "$W/back.ppm" near $(box 410 310 690 490) $RED 6 0.95
+        XM=$(mark "$W/xev.log")
+        tap $(at 120 150)
+        sleep 1
+        since "$W/xev.log" "$XM" | grep -A3 "^ButtonPress" | grep -q "root:(120,150)" && pass "a click arrives on the new connection" || fail "no ButtonPress at 120,150 after coming back"
+    else
+        fail "the session didn't come back within 20 s of the server going on"
+        tail -4 "$LOG"
+    fi
+    end_session 0
+fi
+kill -CONT "$XVNC_PID" 2> /dev/null
 # A slow connection: a relay that lets 4 Mbit/s through (the RFB crate's example
 # "slow"), and a moving picture for it to carry. The quality, left to the connection,
 # goes down, and the trace says why.

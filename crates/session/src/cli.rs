@@ -556,7 +556,7 @@ fn ours_value(o: &mut Options, name: &str, v: &str) -> Result<(), String> {
         }
         "test-drop" => {
             if crate::testdrop::parse(v, 0).is_none() {
-                return Err(bad("tcp:SECONDS or udp:SECONDS, 1 to 3600"));
+                return Err(bad("tcp:SECONDS, udp:SECONDS or silent:SECONDS, 1 to 3600"));
             }
             o.test_drop = Some(v.to_string());
         }
@@ -777,6 +777,7 @@ rustytsc certificate fingerprints:s:sha256:aa, sha256:bb\nrustytsc decoder:s:\n"
         assert!(p("/v:h --test-fd=4,4").is_err());
         assert!(p("/v:h --test-fd=4").is_err());
         assert!(p("/v:h --test-drop=tcp:0").is_err());
+        assert!(p("/v:h --test-drop=silent:9").is_ok());
     }
 
     #[test]
