@@ -47,7 +47,7 @@ if ! have Xtigervnc; then
     exit "$failed"
 fi
 
-scripts/cargo.sh build -q -p rfb --features testserver --example probe --example backend || exit 1
+bash scripts/cargo.sh build -q -p rfb --features testserver --example probe --example backend || exit 1
 probe="${CARGO_TARGET_DIR:-$HOME/.cache/rustytsc/target}/debug/examples/probe"
 backend="${probe%probe}backend"
 

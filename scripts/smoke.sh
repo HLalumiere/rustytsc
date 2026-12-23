@@ -158,7 +158,7 @@ for name in ${ONLY[@]+"${ONLY[@]}"}; do
 done
 [ ${#TODO[@]} -gt 0 ] || fail "nothing to run"
 if [ -z "$NO_BUILD" ]; then
-    "$ROOT/scripts/cargo.sh" build -q --workspace --bins --examples || fail "the build failed: nothing was run"
+    bash "$ROOT/scripts/cargo.sh" build -q --workspace --bins --examples || fail "the build failed: nothing was run"
 fi
 BIN=${CARGO_TARGET_DIR:-$HOME/.cache/rustytsc/target}/debug
 for f in rustytsc rustytsc-session livetest examples/fakesession; do

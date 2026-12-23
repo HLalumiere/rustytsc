@@ -636,7 +636,7 @@ case_U11() {
 }
 
 # R15: the dialog's search finds the (advanced) Window title; "My Server" typed key by key.
-R15_SEARCH_X=220 R15_SEARCH_Y=194 R15_ENTRY_DX=140 R15_ENTRY_Y=305
+R15_SEARCH_X=220 R15_SEARCH_Y=194 R15_ENTRY_CX=150 R15_ENTRY_Y=317
 case_R15() {
     case_dirs R15
     mkdir -p "$W/R15/config/rustytsc"
@@ -658,8 +658,10 @@ case_R15() {
     click $(( x + R15_SEARCH_X )) $(( y + R15_SEARCH_Y )); sleep 0.3
     type_text title; sleep 1
     picture 2-found
-    # The one setting found: Window title, its entry at the row's right.
-    click $(( x + w - R15_ENTRY_DX )) $(( y + R15_ENTRY_Y )); sleep 0.3
+    # The one setting found: Window title, its entry at the row's right. Counted from the
+    # dialog's middle: the row is held to a width there, and the dialog has come out both
+    # 654 and 860 wide on a headless sway (STATUS.md, "VNC's tests: V5").
+    click $(( x + w / 2 + R15_ENTRY_CX )) $(( y + R15_ENTRY_Y )); sleep 0.3
     type_text "My Server"; sleep 0.5
     picture 3-typed
     alt 49
