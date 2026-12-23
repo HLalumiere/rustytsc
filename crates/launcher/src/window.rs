@@ -837,10 +837,18 @@ impl Dialog {
         foot.set_margin_top(7);
         content.append(&foot);
         self.toasts.set_child(Some(&content));
+        // The banner goes above the content, in a box with it, and not among the view's
+        // top bars: a toolbar view takes its bars' height as it is at their natural
+        // width, where the banner's sentence is one line. At the compact dialog's width
+        // it is three, and the banner was drawn over the rows below it (the window too
+        // was only one line higher). A box asks for the height at the width it gets.
+        let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        body.append(&self.untrusted);
+        self.toasts.set_vexpand(true);
+        body.append(&self.toasts);
         let view = adw::ToolbarView::new();
         view.add_top_bar(&header);
-        view.add_top_bar(&self.untrusted);
-        view.set_content(Some(&self.toasts));
+        view.set_content(Some(&body));
         self.win.set_content(Some(&crate::resize::with_grips(self.win.upcast_ref(), &view)));
         self.win.set_default_widget(Some(&connect));
         crate::surfaces::fix_popups(self.win.upcast_ref());
