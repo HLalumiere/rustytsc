@@ -9,6 +9,9 @@ pub mod encoding {
     pub const HEXTILE: i32 = 5;
     pub const TIGHT: i32 = 7;
     pub const ZRLE: i32 = 16;
+    /// Open H.264 (the community specification): asked for only where the caller
+    /// brought a decoder ([`crate::Options::video`]).
+    pub const OPEN_H264: i32 = 50;
     /// Tight with PNG pictures in place of its zlib streams.
     pub const TIGHT_PNG: i32 = -260;
     /// The lowest of the ten JPEG quality levels (a pseudo-encoding: a wish, not an

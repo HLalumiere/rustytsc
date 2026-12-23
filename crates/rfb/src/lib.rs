@@ -53,6 +53,7 @@ mod session_tests;
 #[cfg(test)]
 mod replay_tests;
 mod transport;
+pub mod video;
 mod wire;
 
 pub use client::{encoding, fence, latin1};

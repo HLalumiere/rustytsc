@@ -284,13 +284,14 @@ fn rdp() -> String {
 /// What the VNC server the runner asks for can be: the name a case requires it by
 /// (`requires = ["vnc-apple"]`: the case is skipped on a server of another kind), and the
 /// words for it. A case for any VNC server requires none.
-pub const VNC_KINDS: [(&str, &str); 7] = [
+pub const VNC_KINDS: [(&str, &str); 8] = [
     ("apple", "macOS Screen Sharing"),
     ("realvnc", "RealVNC Server"),
     ("tightvnc", "TightVNC Server"),
     ("ultravnc", "UltraVNC Server"),
     ("gnome", "GNOME Remote Desktop"),
     ("qemu", "QEMU's display, or a Proxmox console (which is QEMU's)"),
+    ("wayvnc", "wayvnc, or another server built on neatvnc"),
     ("tigervnc", "TigerVNC (Xvnc, x0vncserver)"),
 ];
 

@@ -249,6 +249,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let size = |data: &Option<Vec<u8>>| data.as_ref().map_or(0, Vec::len);
                 println!("clipboard data: text {:?}, {} bytes of RTF, {} of HTML, {} of bitmap", clip.text, size(&clip.rtf), size(&clip.html), size(&clip.dib));
             }
+            Ok(Event::Undecoded(why)) => println!("H.264 not decoded: {why}"),
             Ok(Event::Closed) => {
                 println!("the server hung up");
                 break;

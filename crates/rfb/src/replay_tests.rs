@@ -66,6 +66,16 @@ fn a_recording_cut_short_ends_in_words() {
 fn one_of_everything() -> Vec<u8> {
     let takes = Caps { formats: Formats::of(&[Format::Text, Format::Html]), request: true, peek: true, notify: true, provide: true, sizes: [64, 0, 0, 0] };
     let picture = |encoding, picture, x| Draw::Encoded { x, y: 4, width: 20, height: 18, picture, encoding };
+    // (Open H.264, through the stand-in for a decoder: each picture one grey.)
+    let video = |x, flags: u32, data: &[u8], grey: u8| Draw::Sent {
+        x,
+        y: 24,
+        width: 20,
+        height: 18,
+        encoding: encoding::OPEN_H264,
+        body: [&(data.len() as u32).to_be_bytes()[..], &flags.to_be_bytes(), data].concat(),
+        shows: vec![[grey; 3]; 20 * 18],
+    };
     let shape = vec![1, 2, 3, 255, 4, 5, 6, 0, 7, 8, 9, 255, 10, 11, 12, 255];
     let screen = Screen { id: 1, x: 0, y: 0, width: 64, height: 48, flags: 0 };
     let server = Server {
@@ -77,6 +87,7 @@ fn one_of_everything() -> Vec<u8> {
             Step::Update(vec![picture(encoding::ZRLE, Picture::Blocks(4), 0), picture(encoding::ZRLE, Picture::Noise(5), 22), picture(encoding::ZRLE, Picture::Flat(6), 44), Draw::Last]),
             Step::Update(vec![picture(encoding::TIGHT, Picture::Blocks(7), 0), picture(encoding::TIGHT, Picture::Noise(8), 22), picture(encoding::TIGHT, Picture::Flat(9), 44)]),
             Step::Update(vec![picture(encoding::TIGHT_PNG, Picture::Noise(10), 0), picture(encoding::TIGHT_PNG, Picture::Blocks(11), 22)]),
+            Step::Update(vec![video(0, 0, b"K\x64\x80\x80", 100), video(22, 0, b"K\x10\x80\x80D\x02\0\0", 18), video(0, 1, b"K\x40\x80\x80", 64), video(22, 2, b"", 18)]),
             Step::Bell,
             Step::CutText(b"text".to_vec()),
             Step::ColourMap(3),
@@ -91,7 +102,7 @@ fn one_of_everything() -> Vec<u8> {
         ..Server::default()
     };
     let (stream, served) = server.spawn();
-    let opts = Options { allow_none: true, ..Options::default() };
+    let opts = Options { allow_none: true, video: Some(crate::video::fake::FAKE), ..Options::default() };
     let mut c = Connection::open(Tee::new(stream, Vec::new()), &opts, &mut crate::tests::Nobody).unwrap();
     c.request_update(false).unwrap();
     loop {
@@ -170,7 +181,7 @@ fn bytes_gone_wrong_end_a_session_and_nothing_else() {
         }
     }
     // Each decoder and each extension, given dice alone and its own name.
-    let encodings = [encoding::RAW, encoding::COPY_RECT, encoding::RRE, encoding::HEXTILE, encoding::TIGHT, encoding::ZRLE, encoding::TIGHT_PNG];
+    let encodings = [encoding::RAW, encoding::COPY_RECT, encoding::RRE, encoding::HEXTILE, encoding::TIGHT, encoding::ZRLE, encoding::TIGHT_PNG, encoding::OPEN_H264];
     let extensions = [encoding::CURSOR, encoding::CURSOR_ALPHA, encoding::DESKTOP_SIZE, encoding::EXTENDED_DESKTOP_SIZE, encoding::LAST_RECT, encoding::QEMU_KEY, encoding::LED_STATE];
     for e in encodings.into_iter().chain(extensions).chain([encoding::EXTENDED_CLIPBOARD, 99, -1]) {
         for _ in 0..300 {
@@ -191,5 +202,12 @@ fn bytes_gone_wrong_end_a_session_and_nothing_else() {
         fuzz::zrle_tiles(&made_up);
         fuzz::tight_pixels(&made_up);
         fuzz::clipboard_data(&made_up);
+    }
+    // Open H.264: flags, lengths and the stand-in decoder's frames, in letters it
+    // knows and bytes it doesn't.
+    for _ in 0..2000 {
+        let length = dice.below(160);
+        let made_up: Vec<u8> = (0..length).map(|_| b"KKDDNSB\0\x01\x02\x03\x04\x08\x80\xff"[dice.below(15)]).collect();
+        fuzz::h264(&made_up);
     }
 }

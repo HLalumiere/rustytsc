@@ -83,6 +83,15 @@ pub struct Options {
     /// The JPEG quality to ask of Tight, 0 (the lowest) to 9. `None`: no JPEG, and
     /// every picture is the server's to the bit.
     pub jpeg: Option<u8>,
+    /// A JPEG picture is handed on as its own planes ([`remote::GfxOp::UploadPlanes`]),
+    /// for a GPU to fill in and convert: less to decode here, and less than half the
+    /// bytes to hand over where the colours come halved. Off: as pixels, like every
+    /// other picture.
+    pub planes: bool,
+    /// Decoders of H.264 ([`crate::video`]): with them Open H.264 is asked for, after
+    /// Tight unless `encoding` says first, and its pictures drawn (as their planes
+    /// where `planes` is on). `None`: it isn't asked for.
+    pub video: Option<crate::video::Video>,
     /// The compression level to ask of Tight and ZRLE, 0 (none, the fastest) to 9.
     /// `None`: the server's own.
     pub compress: Option<u8>,
@@ -98,8 +107,9 @@ pub struct Options {
     /// ([`crate::session::Reconnect`]), where it makes its own connections
     /// ([`crate::Session::connect`]). `None`: it ends.
     pub reconnect: Option<crate::session::Reconnect>,
-    /// The encoding asked for before the others (one of [`crate::ENCODINGS`]): servers
-    /// take the first they have. `None`: our own order.
+    /// The encoding asked for before the others (one of [`crate::ENCODINGS`], or Open
+    /// H.264 where there is `video`): servers take the first they have. `None`: our
+    /// own order.
     pub encoding: Option<i32>,
     /// The pointer's shape comes to us, to draw here. Off: the server draws it into
     /// the picture.
@@ -116,7 +126,7 @@ impl Default for Options {
     /// Shared, no connection without a sign-in, and the keyboard, the mouse and the
     /// clipboard ours to use.
     fn default() -> Self {
-        Self { shared: true, allow_none: false, require: Require::Any, host: String::new(), roots: Vec::new(), jpeg: None, compress: None, follow: None, keepalive: None, reconnect: None, encoding: None, cursor: true, view_only: false, clipboard: true }
+        Self { shared: true, allow_none: false, require: Require::Any, host: String::new(), roots: Vec::new(), jpeg: None, planes: false, video: None, compress: None, follow: None, keepalive: None, reconnect: None, encoding: None, cursor: true, view_only: false, clipboard: true }
     }
 }
 

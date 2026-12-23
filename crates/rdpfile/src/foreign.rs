@@ -222,6 +222,8 @@ fn from_vnc(ini: &Ini) -> Result<Read, String> {
     }
     // TigerVNC's encoding by name, unless it chooses by itself; TightVNC's by number.
     let named = ini.get("preferredencoding").filter(|_| ini.flag("autoselect") != Some(true)).map(str::to_ascii_lowercase);
+    // (TigerVNC writes H.264 with its dot.)
+    let named = named.map(|e| if e == "h.264" { "h264".into() } else { e });
     let numbered = ini.int("preferred_encoding").and_then(|n| match n {
         0 => Some("raw"),
         5 => Some("hextile"),
@@ -229,7 +231,7 @@ fn from_vnc(ini: &Ini) -> Result<Read, String> {
         16 => Some("zrle"),
         _ => None,
     });
-    if let Some(e) = named.as_deref().filter(|e| matches!(*e, "tight" | "zrle" | "hextile" | "raw")).or(numbered) {
+    if let Some(e) = named.as_deref().filter(|e| matches!(*e, "tight" | "zrle" | "hextile" | "raw" | "h264")).or(numbered) {
         f.set_str("vnc encoding", e);
     }
     if (ini.flag("acceptclipboard") == Some(false) && ini.flag("sendclipboard") == Some(false)) || ini.flag("disableclipboard") == Some(true) {

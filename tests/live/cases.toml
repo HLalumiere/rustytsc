@@ -2960,6 +2960,45 @@ expect = [
     { see = "Our pointer is back where it was.", do = ["Press Ctrl+Alt+M again."] },
 ]
 
+# Unattended: the place each pixel is read at has a unit test, and scripts/vnc-smoke.sh
+# holds every pixel of a desktop enlarged to 1.5 and 2 times its size against the mean,
+# by area, of the desktop's pixels under it. Here, what real text looks like, and that
+# RDP's desktop is drawn the same way. (After V29, so earlier groups keep their numbers.)
+[[case]]
+id = "B12"
+area = "display"
+title = "A small desktop enlarged keeps its pixels' edges"
+group = "enlarged-desktop"
+rdp = { "screen mode id" = "i:1", "desktopwidth" = "i:800", "desktopheight" = "i:600", "dynamic resolution" = "i:0", "smart sizing" = "i:1" }
+expect = [
+    { see = "Text is larger and its edges are crisp: no letter is smeared into what is behind it.", do = ["Open a window with text on the remote desktop, then maximize this window."] },
+    { see = "Lines keep an even width at every size; nothing shimmers while the size changes.", do = ["Restore the window, and drag its corner slowly, larger and smaller."] },
+    "Smaller than 800×600, the desktop is smooth and still readable, as before.",
+]
+
+# Unattended: the crate's tests and fuzzer (the contexts, the flags, frames that are no
+# picture), and scripts/vnc-smoke.sh with a film from the strict test server, held
+# against the colours its planes mean. Here, a real server that encodes H.264: wayvnc,
+# and whatever else is built on neatvnc, which sends it only to a viewer that asks for it
+# first ("vnc encoding:s:h264") and only with its GPU features on.
+[[case]]
+id = "V30"
+area = "vnc"
+title = "H.264 from a server that has it"
+group = "vnc-h264"
+protocol = "vnc"
+requires = ["vnc-wayvnc"]
+rdp = { "vnc encoding" = "s:h264" }
+args = ["/w:1280", "/h:800", "--debug=vnc"]
+require_log = ["signed in to the remote computer"]
+forbid_log = ["couldn't be decoded"]
+expect = [
+    { see = "\"Codec\" says H.264.", do = ["On the server: wayvnc with its GPU features on (--gpu).", "Here: ☰ › Statistics."] },
+    { see = "The picture keeps up, in the right colours: skin, a red, a blue as on the server.", do = ["Play a video on the server's desktop for half a minute."] },
+    { see = "Text is whole and readable once it stands still, with no blocks left behind.", do = ["Stop the video, and scroll a page of text."] },
+    { see = "The desktop is whole again at once, at the window's new size or scaled to it.", do = ["Resize the window; then Ctrl+Alt+Enter, twice."] },
+]
+
 # --- The hardware decoder failing mid-stream (review 2026-12-20 #74). Last: it resets the
 # GPU, which may disturb the desktop. Nothing unattended: only a real failure of the
 # hardware decoder starts the fallback, and only Windows' answer matters. The fallback

@@ -22,6 +22,8 @@ use crate::module::Module;
 use crate::pins::{self, What};
 use crate::prompt;
 
+mod video;
+
 /// How long one of the server's addresses may take to answer.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -78,6 +80,7 @@ fn encoding(file: &RdpFile) -> Option<i32> {
         "zrle" => Some(rfb::encoding::ZRLE),
         "hextile" => Some(rfb::encoding::HEXTILE),
         "raw" => Some(rfb::encoding::RAW),
+        "h264" => Some(rfb::encoding::OPEN_H264),
         _ => None,
     }
 }
@@ -112,6 +115,8 @@ pub fn prepare(opts: &cli::Options, file: Option<&RdpFile>) -> Result<Start, Str
         // The same for how hard the server packs what it sends: 0 to 9, else its own.
         compress: named.get_int("vnc compression").filter(|l| (0..=9).contains(l)).map(|l| l as u8),
         encoding: encoding(&named),
+        // H.264 from a server that has it (Open H.264), decoded as RDP's is.
+        video: Some(video::VIDEO),
         // A link that died without a word is noticed, always; the session is then
         // brought back unless the file says not to, as often as it says (RDP's keys,
         // and their defaults).
@@ -190,8 +195,10 @@ impl Module for Start {
             },
             o.reconnect.map_or("ends the session".to_string(), |r| format!("is made again, in up to {} attempts", r.attempts))
         );
+        // With a GPU, a JPEG picture comes as its planes, for the GPU to make pixels of.
+        let options = rfb::Options { planes: shared.gpu_pipeline.load(std::sync::atomic::Ordering::Acquire), ..self.options };
         let glue = Glue { shared, tx, shapes: Default::default(), sign_in: self.sign_in };
-        let session = rfb::Session::connect(&address.host, address.port, CONNECT_TIMEOUT, self.options, glue).map_err(|e| format!("session: {e}"))?;
+        let session = rfb::Session::connect(&address.host, address.port, CONNECT_TIMEOUT, options, glue).map_err(|e| format!("session: {e}"))?;
         Ok(Box::new(session))
     }
 }
@@ -577,6 +584,12 @@ impl rfb::Handler for Glue {
         trace!("bell");
     }
 
+    /// Said where anyone reads the session's lines: the picture may be wrong for a
+    /// moment, and this is why.
+    fn undecoded(&mut self, why: &str) {
+        eprintln!("A picture sent as H.264 couldn't be decoded ({}): all of the picture is asked for again.", prompt::clean(why, false));
+    }
+
     /// Said where anyone reads the session's lines, not only with `--debug`: with a
     /// mouse that takes motion the remote pointer drifts from ours until ours is locked.
     fn pointer_mode(&mut self, relative: bool) {
@@ -695,6 +708,8 @@ mod tests {
         // The encoding asked for first, by name; a name that is none of ours asks nothing.
         assert_eq!((packed("").encoding, packed("vnc encoding:s:\n").encoding, packed("vnc encoding:s:lzw\n").encoding), (None, None, None));
         assert_eq!((packed("vnc encoding:s:ZRLE\n").encoding, packed("vnc encoding:s: tight \n").encoding, packed("vnc encoding:s:hextile\n").encoding, packed("vnc encoding:s:raw\n").encoding), (Some(16), Some(7), Some(5), Some(0)));
+        // H.264 is asked for of every server, and first where the file says so.
+        assert_eq!((packed("vnc encoding:s:H264\n").encoding, packed("").video.is_some()), (Some(50), true));
         // What the sign-in must give; a number that isn't one of the three asks the most.
         use rfb::Require::{Any, Checked, Encrypted};
         assert_eq!((packed("").require, packed("vnc security:i:0\n").require, packed("vnc security:i:1\n").require, packed("vnc security:i:2\n").require, packed("vnc security:i:7\n").require), (Any, Any, Encrypted, Checked, Checked));

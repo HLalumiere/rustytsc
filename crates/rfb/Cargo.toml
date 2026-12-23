@@ -21,6 +21,10 @@ required-features = ["testserver"]
 name = "backend"
 required-features = ["testserver"]
 
+[[example]]
+name = "film"
+required-features = ["testserver"]
+
 [dependencies]
 # The session's own types: the picture goes out as `remote::GfxOp`s.
 remote = { path = "../remote" }

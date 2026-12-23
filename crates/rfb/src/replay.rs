@@ -220,6 +220,7 @@ impl Bounds {
                 }
                 GfxOp::Map { id: 0, x: 0, y: 0, width, height, target } => (i64::from(*width), i64::from(*height)) == (self.width, self.height) && target == &(*width, *height),
                 GfxOp::Upload { id: 0, rect, bgra } => self.inside(rect) && bgra.len() as i64 == i64::from(rect.width) * i64::from(rect.height) * 4,
+                GfxOp::UploadPlanes { id: 0, rect, yuv, planes } => self.inside(rect) && planes.valid() && yuv.len() == planes.bytes(rect.width as usize, rect.height as usize),
                 GfxOp::Fill { id: 0, rects, .. } => rects.iter().all(|r| self.inside(r)),
                 GfxOp::Copy { src: 0, dst: 0, rect, to } => self.inside(rect) && to.iter().all(|&(x, y)| self.inside(&Rect { x, y, ..*rect })),
                 _ => false,
@@ -232,6 +233,7 @@ impl Bounds {
 fn describe(op: &GfxOp) -> String {
     match op {
         GfxOp::Upload { id, rect, bgra } => format!("Upload {{ id: {id}, rect: {rect:?}, {} bytes }}", bgra.len()),
+        GfxOp::UploadPlanes { id, rect, yuv, planes } => format!("UploadPlanes {{ id: {id}, rect: {rect:?}, {} bytes, {planes:?} }}", yuv.len()),
         other => format!("{other:?}"),
     }
 }
@@ -246,13 +248,15 @@ pub mod fuzz {
     /// The desktop the prepared handshakes announce.
     pub const SIDE: u16 = 256;
 
-    fn options() -> Options {
-        // Everything we can be made to read: no sign-in refused, JPEG asked for.
-        Options { allow_none: true, jpeg: Some(8), ..Options::default() }
+    fn options(planes: bool) -> Options {
+        // Everything we can be made to read: no sign-in refused, JPEG asked for, as
+        // pixels or as its planes, and H.264 through the stand-in for a decoder.
+        Options { allow_none: true, jpeg: Some(8), planes, video: Some(crate::video::fake::FAKE), ..Options::default() }
     }
 
     fn run(data: &[u8]) {
-        let Ok(mut c) = Connection::open(Feed(data), &options(), &mut Nobody) else { return };
+        // (Half the inputs each way, by their length: the same input always the same.)
+        let Ok(mut c) = Connection::open(Feed(data), &options(data.len() % 2 == 1), &mut Nobody) else { return };
         let (width, height) = c.size();
         let mut bounds = Bounds { width: width.into(), height: height.into() };
         bounds.check(&c.desktop());
@@ -325,6 +329,32 @@ pub mod fuzz {
     pub fn rectangle(encoding: i32, data: &[u8]) {
         let Some((place, rest)) = data.split_first_chunk::<4>() else { return };
         run(&[&begun(encoding, place)[..], rest].concat());
+    }
+
+    /// One rectangle of Open H.264, and then more at the same place: after the place,
+    /// each takes a byte of flags (its two lowest bits are the two there are), a
+    /// length of one byte, and so many bytes for the stand-in decoder
+    /// ([`crate::video::fake`]). What follows the first is in the update too, so
+    /// that contexts are found again, reset and broken.
+    pub fn h264(data: &[u8]) {
+        let Some((place, mut rest)) = data.split_first_chunk::<4>() else { return };
+        let mut stream = begun(crate::encoding::OPEN_H264, place);
+        let header = stream[stream.len() - 12..].to_vec();
+        let mut count = 0u16;
+        while let Some((&[flags, length], after)) = rest.split_first_chunk::<2>() {
+            let (frames, after) = after.split_at(usize::from(length).min(after.len()));
+            if count > 0 {
+                stream.extend_from_slice(&header);
+            }
+            stream.extend_from_slice(&(frames.len() as u32).to_be_bytes());
+            stream.extend_from_slice(&u32::from(flags).to_be_bytes());
+            stream.extend_from_slice(frames);
+            (rest, count) = (after, count + 1);
+        }
+        // The update's count of rectangles stands just before the first one's place.
+        let at = stream.len().min(hello().len() + 2);
+        stream[at..at + 2].copy_from_slice(&count.max(1).to_be_bytes());
+        run(&stream);
     }
 
     /// `data` as one zlib stream, flushed. A fuzzer finds its way through a parser

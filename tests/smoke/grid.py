@@ -15,6 +15,11 @@ and 1-pixel white lines at every multiple of 100 from its top left corner.
       OTHER, pixel for pixel (within TOL, 12 unless given; with MINFRAC, that share of
       them at least: for a lossy codec). Prints the count that match, and where the
       first that doesn't is
+  grid.py FILE enlarged AX AY AW AH OTHER BX BY BW BH [TOL]
+      the AW x AH box at (AX, AY) of the picture is the BW x BH box at (BX, BY) of the
+      picture OTHER, enlarged: each of its pixels the mean, by area, of OTHER's pixels
+      under it (within TOL, 4 unless given: a GPU blends in 256ths). Exact copies at
+      twice the size; a picture enlarged by plain bilinear filtering isn't that
   grid.py FILE find X0 Y0 X1 Y1
       prints the box of the green frame's pixels in that part of the picture (X1, Y1
       left out) as "BX BY BW BH", or "none"
@@ -126,6 +131,50 @@ def same(w, h, px, args):
     sys.exit(0 if bad == 0 or (minfrac < 1.0 and bw * bh - bad >= minfrac * bw * bh) else 1)
 
 
+def enlarged(w, h, px, args):
+    ax, ay, aw, ah = (int(a) for a in args[:4])
+    w2, h2, px2 = load(args[4])
+    bx, by, bw, bh = (int(a) for a in args[5:9])
+    tol = int(args[9]) if len(args) >= 10 else 4
+    if min(ax, ay, bx, by) < 0 or ax + aw > w or ay + ah > h or bx + bw > w2 or by + bh > h2 or aw < bw or ah < bh or min(bw, bh) <= 0:
+        die(f"boxes {aw}x{ah} at {ax},{ay} / {bw}x{bh} at {bx},{by}: outside the pictures, or not enlarged")
+
+    def spans(out, src):
+        # For each pixel drawn: the source pixel it starts in, and the share of it that
+        # lies in the next one.
+        result = []
+        for i in range(out):
+            start, end = i * src / out, (i + 1) * src / out
+            first = int(start)
+            edge = first + 1
+            result.append((first, max(end - edge, 0.0) / (end - start) if edge < src else 0.0))
+        return result
+
+    columns, rows = spans(aw, bw), spans(ah, bh)
+    bad = 0
+    first = None
+    for j in range(ah):
+        r0, down = rows[j]
+        top = px2[((by + r0) * w2 + bx) * 3:((by + r0) * w2 + bx + bw) * 3]
+        below = px2[((by + r0 + 1) * w2 + bx) * 3:((by + r0 + 1) * w2 + bx + bw) * 3] if down > 0 else top
+        got = px[((ay + j) * w + ax) * 3:((ay + j) * w + ax + aw) * 3]
+        for i in range(aw):
+            c0, along = columns[i]
+            c1 = c0 + 1 if along > 0 else c0
+            for k in range(3):
+                a = top[c0 * 3 + k] * (1 - along) + top[c1 * 3 + k] * along
+                b = below[c0 * 3 + k] * (1 - along) + below[c1 * 3 + k] * along
+                want = a * (1 - down) + b * down
+                if abs(got[i * 3 + k] - want) > tol + 0.5:
+                    bad += 1
+                    if first is None:
+                        first = (i, j, tuple(got[i * 3:i * 3 + 3]), k, round(want))
+                    break
+    where = f"; first at +{first[0]},+{first[1]}: {first[2]}, where channel {first[3]} should be {first[4]}" if first else ""
+    print(f"{aw * ah - bad} of {aw * ah} pixels the mean of the {bw}x{bh} picture's under them (within {tol}){where}")
+    sys.exit(0 if bad == 0 else 1)
+
+
 def find(w, h, px, args):
     x0, y0, x1, y1 = (int(a) for a in args[:4])
     x0, y0, x1, y1 = max(x0, 0), max(y0, 0), min(x1, w), min(y1, h)
@@ -152,6 +201,8 @@ def main():
         check(w, h, px, args)
     elif cmd == "same" and len(args) in (7, 8, 9):
         same(w, h, px, args)
+    elif cmd == "enlarged" and len(args) in (9, 10):
+        enlarged(w, h, px, args)
     elif cmd == "find" and len(args) == 4:
         find(w, h, px, args)
     else:

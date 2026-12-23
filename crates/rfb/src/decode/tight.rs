@@ -22,6 +22,8 @@ pub(crate) struct Tight {
     streams: [Inflater; 4],
     /// We named a JPEG quality: only then may a server send JPEG.
     jpeg: bool,
+    /// A JPEG picture is handed on as its planes, not as pixels.
+    planes: bool,
 }
 
 fn tpixel(rgb: &[u8]) -> Colour {
@@ -45,9 +47,18 @@ fn compact<S: Read>(wire: &mut Wire<S>) -> Result<usize> {
     Ok(length)
 }
 
+/// The largest picture handed on as planes, in bytes of pixels: a larger one goes as
+/// pixels, which go in strips.
+const PLANES_MOST: usize = 32 << 20;
+
 impl Tight {
     pub fn new(jpeg: bool) -> Self {
-        Self { streams: Default::default(), jpeg }
+        Self { streams: Default::default(), jpeg, planes: false }
+    }
+    /// A JPEG picture is handed on as its planes ([`Decoded::Planes`]) where it has
+    /// the kind a GPU converts.
+    pub fn with_planes(self, planes: bool) -> Self {
+        Self { planes, ..self }
     }
     /// JPEG is asked for from here on. (For good: a server that is told to stop may
     /// have more of it on the way.)
@@ -80,7 +91,15 @@ impl Tight {
         match kind {
             0..=7 if !png => {}
             0..=7 => return protocol("a TightPNG rectangle through Tight's filters and zlib, which TightPNG hasn't"),
-            9 if self.jpeg => return Ok(Decoded::Pixels(picture::jpeg(&whole(wire)?, width, height)?)),
+            9 if self.jpeg => {
+                let data = whole(wire)?;
+                if self.planes && width * height * 4 <= PLANES_MOST {
+                    if let Some((yuv, planes)) = picture::jpeg_planes(&data, width, height) {
+                        return Ok(Decoded::Planes { yuv, planes });
+                    }
+                }
+                return Ok(Decoded::Pixels(picture::jpeg(&data, width, height)?));
+            }
             9 => return protocol(format!("a {name} rectangle as JPEG, which we never asked for")),
             10 if png => return Ok(Decoded::Pixels(picture::png(&whole(wire)?, width, height)?)),
             // Tight's pixels with no zlib at all are for a client that asked for them.
@@ -182,6 +201,7 @@ mod tests {
         let mut wire = Wire::new(bytes);
         let out = match tight.decode(&mut wire, width, height, false)? {
             Decoded::Pixels(p) => p.chunks_exact(4).map(|p| p.try_into().unwrap()).collect(),
+            Decoded::Planes { yuv, planes } => planes.to_bgra(width, height, &yuv).unwrap().chunks_exact(4).map(|p| p.try_into().unwrap()).collect(),
             Decoded::Solid(c) => vec![c; width * height],
         };
         assert_eq!(wire.first_u8().unwrap(), None, "bytes left over");
@@ -285,6 +305,28 @@ mod tests {
             assert_eq!(error, format!("the server didn't follow the RFB protocol: {said}"));
         }
         assert!(matches!(once(&[0x00, 1, 2, 3], 3, 1), Err(Error::Closed("a Tight rectangle"))));
+    }
+
+    #[test]
+    fn a_jpeg_picture_is_handed_on_as_planes_only_where_asked_and_where_it_has_them() {
+        use crate::decode::picture::tests::{JPEG_420, JPEG_GREY, SIZE};
+        let decode = |mut tight: Tight, picture: &[u8]| {
+            let bytes = pictured(0x90, picture);
+            let mut wire = Wire::new(&bytes[..]);
+            tight.decode(&mut wire, SIZE.0, SIZE.1, false).unwrap()
+        };
+        // Asked: the planes, the colours halved both ways as the picture has them.
+        let Decoded::Planes { yuv, planes } = decode(Tight::new(true).with_planes(true), JPEG_420) else { panic!("planes") };
+        assert_eq!((planes.across, planes.down, yuv.len()), (2, 2, SIZE.0 * SIZE.1 * 3 / 2));
+        // Not asked, or a picture of brightness alone: pixels.
+        for (tight, picture) in [(Tight::new(true), JPEG_420), (Tight::new(true).with_planes(true), JPEG_GREY)] {
+            let Decoded::Pixels(bgra) = decode(tight, picture) else { panic!("pixels") };
+            assert_eq!(bgra.len(), SIZE.0 * SIZE.1 * 4);
+        }
+        // Planes or pixels, a picture that can't be read is said to be one.
+        let bytes = pictured(0x90, &JPEG_420[..JPEG_420.len() / 2]);
+        let error = Tight::new(true).with_planes(true).decode(&mut Wire::new(&bytes[..]), SIZE.0, SIZE.1, false).unwrap_err().to_string();
+        assert!(error.starts_with("the server didn't follow the RFB protocol: a JPEG picture that can't be read ("), "{error}");
     }
 
     /// A picture's bytes behind its kind and its length.

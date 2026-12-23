@@ -30,12 +30,26 @@ pub const MAX_CUT_TEXT: usize = 16 << 20;
 pub const ENCODINGS: &[i32] =
     &[encoding::COPY_RECT, encoding::TIGHT, encoding::TIGHT_PNG, encoding::ZRLE, encoding::HEXTILE, encoding::RRE, encoding::RAW];
 
-/// [`ENCODINGS`] with `first` before the others. CopyRect stays where it is: it is no
-/// way to send pixels, and a server takes as its own the first encoding that is.
-fn ordered(first: Option<i32>) -> Vec<i32> {
-    let first = first.filter(|e| *e != encoding::COPY_RECT && ENCODINGS.contains(e));
-    let rest = ENCODINGS.iter().copied().filter(|e| *e != encoding::COPY_RECT && Some(*e) != first);
+/// [`ENCODINGS`], and Open H.264 where there is a decoder for it (`video`), with `first`
+/// before the others. CopyRect stays where it is: it is no way to send pixels, and a
+/// server takes as its own the first encoding that is. Open H.264 comes after Tight:
+/// a server that goes by our order sends the exact picture unless H.264 is asked for
+/// first.
+fn ordered(first: Option<i32>, video: bool) -> Vec<i32> {
+    let ours = ours(video);
+    let first = first.filter(|e| *e != encoding::COPY_RECT && ours.contains(e));
+    let rest = ours.iter().copied().filter(|e| *e != encoding::COPY_RECT && Some(*e) != first);
     std::iter::once(encoding::COPY_RECT).chain(first).chain(rest).collect()
+}
+
+/// The encodings we decode: [`ENCODINGS`], and Open H.264 after Tight with a decoder.
+fn ours(video: bool) -> Vec<i32> {
+    let mut list = ENCODINGS.to_vec();
+    if video {
+        let after = list.iter().position(|e| *e == encoding::TIGHT).map_or(list.len(), |at| at + 1);
+        list.insert(after, encoding::OPEN_H264);
+    }
+    list
 }
 
 /// A SetEncodings: the encodings, the pseudo-encodings, and the levels asked for.
@@ -80,6 +94,10 @@ pub enum Event {
     /// went with, and of its flags those the server knows. (A fence of the server's
     /// that wants an answer has had it, and is no event.)
     Fence { flags: u32, payload: Vec<u8> },
+    /// A rectangle of H.264 couldn't be decoded, in a context that could until now,
+    /// and why: it wasn't drawn, and what its context shows may be wrong until the
+    /// server sends it a whole picture. The next request is for all of the picture.
+    Undecoded(String),
     /// The server closed the connection, between two messages.
     Closed,
 }
@@ -109,6 +127,7 @@ impl Update {
         }
         match decoded {
             Decoded::Solid(bgra) => self.push(GfxOp::Fill { id: SURFACE, rects: vec![Rect { x, y, width, height }], bgra }),
+            Decoded::Planes { yuv, planes } => self.push(GfxOp::UploadPlanes { id: SURFACE, rect: Rect { x, y, width, height }, yuv, planes }),
             Decoded::Pixels(bgra) if bgra.len() <= STRIP_BYTES => self.push(GfxOp::Upload { id: SURFACE, rect: Rect { x, y, width, height }, bgra }),
             Decoded::Pixels(bgra) => {
                 let row = width as usize * PixelFormat::BYTES;
@@ -144,6 +163,10 @@ pub struct Connection<S> {
     zrle: decode::inflate::Inflater,
     /// Tight's four.
     tight: decode::tight::Tight,
+    /// Open H.264's contexts, where there are decoders for them.
+    video: Option<decode::h264::Contexts>,
+    /// Pictures that have planes go to the GPU as those ([`Options::planes`]).
+    planes: bool,
     /// The encodings asked for, in their order.
     asked: Vec<i32>,
     /// What goes with every SetEncodings after the encodings: the pseudo-encodings.
@@ -192,7 +215,7 @@ impl<S: Read + Write> Connection<S> {
             extras.extend([encoding::CURSOR_ALPHA, encoding::CURSOR]);
         }
         extras.extend(pseudo::PSEUDO);
-        let asked = ordered(opts.encoding);
+        let asked = ordered(opts.encoding, opts.video.is_some());
         let levels = Levels { jpeg: opts.jpeg, compress: opts.compress };
         wire.send(&client::set_encodings(&list(&asked, &extras, levels)))?;
         Ok(Self {
@@ -206,7 +229,9 @@ impl<S: Read + Write> Connection<S> {
             height: h.init.height,
             update: None,
             zrle: Default::default(),
-            tight: decode::tight::Tight::new(opts.jpeg.is_some()),
+            tight: decode::tight::Tight::new(opts.jpeg.is_some()).with_planes(opts.planes),
+            video: opts.video.map(decode::h264::Contexts::new),
+            planes: opts.planes,
             asked,
             extras,
             levels,
@@ -286,7 +311,8 @@ impl<S: Read + Write> Connection<S> {
     /// narrower choice than [`ENCODINGS`], for a tool or a test. What isn't one of ours
     /// is left out: we ask for nothing we don't decode.
     pub fn prefer(&mut self, encodings: &[i32]) -> Result<()> {
-        self.asked = encodings.iter().copied().filter(|e| ENCODINGS.contains(e)).collect();
+        let ours = ours(self.video.is_some());
+        self.asked = encodings.iter().copied().filter(|e| ours.contains(e)).collect();
         self.wire.send(&client::set_encodings(&list(&self.asked, &self.extras, self.levels)))
     }
 
@@ -802,6 +828,25 @@ impl<S: Read + Write> Connection<S> {
                     let decoded = decode::zrle::decode(&mut data, w as usize, h as usize)?;
                     data.into_inner().finish()?;
                     u.draw(x, y, w, h, decoded);
+                }
+                // "Open H.264 Encoding": flags and data for the context of this place
+                // and size. What it decodes to is drawn; what can't be decoded isn't,
+                // and all of the picture is asked for again.
+                encoding::OPEN_H264 if self.video.is_some() => {
+                    let contexts = self.video.as_mut().expect("just seen");
+                    if let Some(frame) = contexts.rectangle(&mut self.wire, (x16, y16, w16, h16))? {
+                        let planes = decode::h264::planes(frame.colours);
+                        let (fw, fh) = (frame.width as usize, frame.height as usize);
+                        // (Without a GPU the colours are made here, by the same sums.)
+                        let decoded = if self.planes { Some(Decoded::Planes { yuv: frame.yuv, planes }) } else { planes.to_bgra(fw, fh, &frame.yuv).map(Decoded::Pixels) };
+                        if let Some(decoded) = decoded {
+                            u.draw(x, y, fw as i32, fh as i32, decoded);
+                        }
+                    }
+                    if let Some(why) = contexts.take_broke() {
+                        self.stale = true;
+                        self.pending.push_back(Event::Undecoded(why));
+                    }
                 }
                 e => return protocol(format!("a rectangle in encoding {e}, which we never asked for")),
             }

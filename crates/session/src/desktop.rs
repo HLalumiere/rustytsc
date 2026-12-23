@@ -120,6 +120,18 @@ impl Desktop {
                 }
                 add_damage(&mut self.damage, *rect);
             }
+            // A picture's planes, made pixels as the GPU would.
+            GfxOp::UploadPlanes { id, rect, yuv, planes } if ours(id) => {
+                let (x, y, rw, rh) = inside(rect)?;
+                let Some(bgra) = planes.to_bgra(rw, rh, yuv) else {
+                    return Err(format!("{} bytes of planes for {rw}x{rh}", yuv.len()));
+                };
+                for row in 0..rh {
+                    let at = ((y + row) * w + x) * 4;
+                    self.pixels[at..at + rw * 4].copy_from_slice(&bgra[row * rw * 4..(row + 1) * rw * 4]);
+                }
+                add_damage(&mut self.damage, *rect);
+            }
             GfxOp::Fill { id, rects, bgra } if ours(id) => {
                 for rect in rects {
                     let (x, y, rw, rh) = inside(rect)?;
@@ -317,6 +329,22 @@ mod tests {
         assert!(d.gpu_only());
         d.draw(&steps(vec![GfxOp::Create { id: 1, width: 2, height: 2, alpha: false }])).unwrap();
         assert!(d.has_pixels() && d.pixels.len() == 16);
+    }
+
+    #[test]
+    fn a_pictures_planes_are_made_pixels_without_the_gpu() {
+        // Two by two, one colour sample for all four: grey, then towards blue.
+        let planes = remote::Planes { across: 2, down: 2, colours: remote::Colours::Jpeg };
+        let mut d = made();
+        d.take_damage();
+        d.draw(&steps(vec![GfxOp::UploadPlanes { id: 7, rect: rect(1, 1, 2, 2), yuv: vec![100, 100, 100, 100, 128, 128], planes }])).unwrap();
+        assert_eq!(d.take_damage(), vec![rect(1, 1, 2, 2)]);
+        let at = |d: &Desktop, x: usize, y: usize| d.pixels[(y * 4 + x) * 4..][..4].to_vec();
+        assert_eq!((at(&d, 1, 1), at(&d, 2, 2), at(&d, 0, 0), at(&d, 3, 1)), (vec![100, 100, 100, 255], vec![100, 100, 100, 255], vec![255; 4], vec![255; 4]));
+        d.draw(&steps(vec![GfxOp::UploadPlanes { id: 7, rect: rect(1, 1, 2, 2), yuv: vec![100, 100, 100, 100, 178, 128], planes }])).unwrap();
+        assert_eq!(at(&d, 2, 1), remote::Planes::to_bgra(&planes, 1, 1, &[100, 178, 128]).unwrap());
+        // Planes of another size than their rectangle's: the desktop is the GPU's.
+        assert!(d.draw(&steps(vec![GfxOp::UploadPlanes { id: 7, rect: rect(1, 1, 2, 2), yuv: vec![0; 5], planes }])).is_err() || d.gpu_only());
     }
 
     #[test]

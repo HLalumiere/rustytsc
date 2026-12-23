@@ -116,6 +116,9 @@ impl Handler for Printer {
     fn bell(&mut self) {
         println!("bell");
     }
+    fn undecoded(&mut self, why: &str) {
+        println!("H.264 not decoded: {why}");
+    }
     fn pointer_mode(&mut self, relative: bool) {
         println!("mouse: the server now takes {}", if relative { "how far the pointer moved" } else { "where the pointer is" });
     }
