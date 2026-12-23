@@ -50,6 +50,11 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.2.8" date="2026-12-23" type="stable">
+      <description>
+        <p>A running session keeps no password of its own: the one it signed in with is held by the desktop keyring, in memory, until the session ends, and a session that reconnects signs in with it without asking. This holds for RDP and VNC. In a VNC session, the mouse's "back" and "forward" buttons reach servers that take them, and a remote computer whose mouse takes motion (QEMU without a tablet) can be used with the pointer locked (Ctrl+Alt+M).</p>
+      </description>
+    </release>
     <release version="1.2.7" date="2026-12-23" type="stable">
       <description>
         <p>A VNC session notices a connection that died without a word, within seconds, and connects again by itself as an RDP session does, with the password it had. "Reconnect if the connection is dropped" and "Reconnect attempts" now apply to VNC connections too.</p>

@@ -1524,7 +1524,7 @@ what builds on what: the measured link first, the figures last):
    the pointer locked (QEMU pointer motion change). Smooth scrolling is summed into
    whole steps already (V2). Checked against the strict server; the relative mouse
    against QEMU where there is one, else by a live case.
-   *Built 2026-12-23 on the branch v6-input: see Progress.*
+   *Merged 2026-12-23 as 1.2.8: see Progress.*
 5. **Graphics:** Tight's JPEG decoded to YUV and converted on the GPU; Open H.264
    (encoding 50) through `crates/media`; the sharp filter for a scaled desktop.
    Checked by pictures against the CPU's (the encodings' checks, with a tolerance for
@@ -1702,8 +1702,10 @@ what builds on what: the measured link first, the figures last):
     connection that TCP's keepalive alone gives up (it needs packets dropped, which
     needs root here: only that the options are set is tested), and servers other
     than TigerVNC.
-  - **After 1.2.7: no password in a session's memory** (2026-12-23, on the branch
-    vnc-reconnect-keyring, not merged; the user's rule, and for RDP too). A
+  - **After 1.2.7: no password in a session's memory** (merged 2026-12-23 as 1.2.8,
+    with step 4; the branch vnc-reconnect-keyring, deleted; the user's rule, and
+    for RDP too). The two together: 895 unit tests, 200 checks in
+    `scripts/vnc-smoke.sh`, all 20 smoke scripts, the branch's CI run. A
     password's place is the keyring. What a session needs a second time, to sign in
     again when its connection broke, it gets from there.
     - **Held for the session's length.** What signed a session in and isn't a saved
@@ -1760,7 +1762,7 @@ what builds on what: the measured link first, the figures last):
       terminal's is), a real Windows server and a gateway after this change (live
       cases A15, A24, A30, K13), and a smart card's or a security key's PIN with
       real hardware (unit tests only).
-- **Step 4, input** (2026-12-23, on the branch v6-input, not merged):
+- **Step 4, input** (merged 2026-12-23 as 1.2.8; the branch v6-input, deleted):
   - **The forward button** ("ExtendedMouseButtons", -316, TigerVNC's from 1.15 on):
     once the server has confirmed it, "back" and "forward" go in PointerEvent's
     second mask, the first one's top bit marking the longer message; an event with
