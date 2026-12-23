@@ -1514,7 +1514,7 @@ what builds on what: the measured link first, the figures last):
    updates arrive, the levels sent again with SetEncodings when the link changes, the
    file's settings as the ceiling. Checked against the strict server (the levels it is
    sent as its link is slowed) and against Xvnc through a slowed loopback.
-   *Built 2026-12-23 on the branch v6-quality: see Progress.*
+   *Merged 2026-12-23 as 1.2.4: see Progress.*
 3. **The keepalive and auto-reconnect:** a fence when nothing came for a few seconds; no
    answer, and the link is dead; then the session's reconnect, as RDP's, the same
    desktop coming back. Checked by a server that goes silent, and by Xvnc stopped and
@@ -1576,7 +1576,7 @@ what builds on what: the measured link first, the figures last):
     neither, as before. **Not checked:** a link that is really slow (step 2 brings the
     slowed loopback), and servers other than TigerVNC that have the extensions
     (TurboVNC; live case V23).
-- **Step 2, quality following the link** (2026-12-23, branch v6-quality):
+- **Step 2, quality following the link** (2026-12-23, merged as 1.2.4; branch v6-quality, deleted):
   - **The setting:** "Picture quality" has a first choice, "Automatic" (`vnc
     quality:i:11`, and what a file without the key gets). "Exact" (10) and the JPEG
     qualities (0 to 9) stay as chosen: the plan's "setting as a ceiling" became this,
