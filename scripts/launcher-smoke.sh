@@ -17,6 +17,8 @@
 #        again: the app goes on (it crashed: U24 and U29, live, 2026-12-21);
 #   R15  spaces typed in a text setting stay (Window title "My Server", in Default.rdp);
 #   R16  an entry's editor's Connect leaves Default.rdp, recent and saved-files alone;
+#   R22  the protocol's drop-down, beside "Computer" and not in the options: "VNC"
+#        chosen there makes the connection VNC's, with no "vnc://" typed;
 #   V1   (no live case yet: V5's) "vnc://…" typed in Computer makes the connection VNC's:
 #        the options show VNC's pages, Save As refuses an .rdp name and writes a
 #        .rustytsc file, Connect keeps the protocol in Default.rdp and the recent ones;
@@ -689,6 +691,37 @@ case_R15() {
         ends 15
     else
         fail "R15: Connect didn't start the session"; tail -5 "$LOG"
+    fi
+    clean_log
+}
+
+# R22: the protocol's drop-down beside "Computer" (the fake session). Its place is
+# counted from the dialog's top left: it is the first thing there, left of the box.
+R22_CHOICE_X=56 R22_CHOICE_Y=84
+case_R22() {
+    case_dirs R22
+    SESSION=$FAKE start_app
+    if ! wait_title '^rustytsc - Remote Desktop Connection$' 15; then fail "R22: no dialog"; return; fi
+    sleep 1
+    local x y
+    read -r x y _ <<< "$(rect_of '^rustytsc - Remote Desktop Connection$')"
+    picture 1-dialog
+    click $(( x + R22_CHOICE_X )) $(( y + R22_CHOICE_Y )); sleep 0.5
+    picture 2-list
+    # Down and Enter: the second of the list. Then Tab, on to Computer.
+    key 108 28; sleep 0.5
+    key 15
+    type_text "mu.invalid:5901"; sleep 0.5
+    picture 3-chosen
+    alt 49
+    if wait_line "fake mu.invalid:5901: connected" 15; then
+        pass "R22: Connect starts the session"
+        want "fake mu.invalid:5901: its protocol is vnc"
+        wait_title '^mu\.invalid:5901 - rustytsc$' 10 && pass "R22: the session's window" || fail "R22: windows: $(titles | tr '\n' ';')"
+        close_session
+        ends 15
+    else
+        fail "R22: Connect didn't start the session"; tail -5 "$LOG"
     fi
     clean_log
 }
@@ -1626,7 +1659,7 @@ case_U10() {
 }
 
 
-for c in U13 R21 U28 U11 R15 V1 V2 V3 R16 U5 U4 U24 U2 U3 U1 U9 U18 U20 R7 U10 V4 U7; do
+for c in U13 R21 U28 U11 R15 R22 V1 V2 V3 R16 U5 U4 U24 U2 U3 U1 U9 U18 U20 R7 U10 V4 U7; do
     run $c || continue
     echo "--- $c"
     APP= LOG=/dev/null
