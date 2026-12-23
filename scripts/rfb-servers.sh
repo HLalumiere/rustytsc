@@ -11,9 +11,12 @@
 # come with no request for each. And the session as the
 # application will run it (the connection's thread behind remote::Backend): the same
 # picture, input, the clipboard, the size, and updates no faster than they are shown.
+# And the picture's quality following the link: a moving picture through a relay that
+# slows the connection (the example "slow"), to a speed that changes under it.
 #
 # Needs: tigervnc-standalone-server (Xtigervnc, vncpasswd), x11vnc, openssl, xmessage,
-# xsetroot, xrandr, xev; ffmpeg and ffplay for a picture of many colours, and Python
+# xsetroot, xrandr, xev; ffmpeg and ffplay for a picture of many colours and a moving
+# one, and Python
 # with GTK 4 (python3-gi, gir1.2-gtk-4.0) for an X client with a clipboard (else
 # their cases are skipped).
 # Everything listens on this machine alone, and is stopped at the end. Its lines are
@@ -27,6 +30,7 @@ only=("$@")
 display="${RFB_DISPLAY:-77}"
 port=$((5900 + display))
 port2=$((port + 100))
+port3=$((port + 200))
 dir="$(mktemp -d)"
 pids=()
 failed=0
@@ -48,9 +52,10 @@ if ! have Xtigervnc; then
     exit "$failed"
 fi
 
-bash scripts/cargo.sh build -q -p rfb --features testserver --example probe --example backend || exit 1
+bash scripts/cargo.sh build -q -p rfb --features testserver --example probe --example backend --example slow || exit 1
 probe="${CARGO_TARGET_DIR:-$HOME/.cache/rustytsc/target}/debug/examples/probe"
 backend="${probe%probe}backend"
+slow="${probe%probe}slow"
 
 wanted() {
     [ ${#only[@]} -eq 0 ] && return 0
@@ -527,6 +532,52 @@ if wanted pacing; then
     exact="$(hash_of "$(run "$port" --allow-none)")"
     out="$(session "$port" --allow-none wait:600)"
     if [ -n "$exact" ] && [ "$(hash_of "$out")" = "$exact" ]; then ok "the picture that came unasked is the screen's"; else bad "the picture that came unasked differs from the screen's" "$out"; fi
+fi
+
+# --- Xvnc through a slowed link: the picture's quality follows it -------------------
+if wanted quality; then
+    case_ quality
+    if ! have ffplay; then
+        missing "quality: no ffplay for a moving picture" SMOKE_REQUIRE_FFMPEG
+    else
+        xvnc -SecurityTypes None
+        DISPLAY=":$display" SDL_VIDEODRIVER=x11 ffplay -loglevel error -noborder -left 40 -top 40 -f lavfi "mandelbrot=size=320x240:rate=15" >/dev/null 2>&1 &
+        film=$!; pids+=("$film")
+        sleep 1.5
+        # (A session with a moving picture is never still: it ends when its time is up.)
+        following=(--allow-none --follow 500 --quiet 0)
+        steps() { grep '^quality: ' <<<"$1"; }
+        # This machine's own link: exact. (A server that was slow for a moment may have
+        # had the quality lowered; that brought nothing, and was taken back.)
+        out="$(session "$port" "${following[@]}" wait:4000)"
+        last="$(steps "$out" | tail -1)"
+        if [ -z "$last" ] || grep -q '^quality: exact' <<<"$last"; then ok "on this machine's own link the pictures stay exact"; else bad "the quality went down on this machine's own link" "$out"; fi
+        expect "and are named so" "^counted: .* last as Tight, over" "$out"
+        # A link of 4 Mbit/s: an exact picture of this size takes a fifth of a second.
+        echo 4000 >"$dir/kbit"
+        "$slow" "$port3" "127.0.0.1:$port" 4000 "$dir/kbit" >"$dir/slow.log" 2>&1 &
+        relay=$!; pids+=("$relay")
+        for _ in $(seq 50); do grep -q listening "$dir/slow.log" 2>/dev/null && break; sleep 0.1; done
+        out="$(session "$port3" "${following[@]}" wait:5000)"
+        expect "through a link of 4 Mbit/s the quality goes down" "^quality: JPEG [0-9](, compression [0-9])?: the slowest update took [0-9]+ ms to arrive" "$out"
+        expect "the pictures are JPEG from then on" "^counted: .* last as Tight, JPEG [0-9], over" "$out"
+        kbit="$(sed -n 's/^link: \([0-9]*\) kbit.*/\1/p' <<<"$out")"
+        if [ "${kbit:-0}" -ge 2500 ] && [ "${kbit:-0}" -le 6000 ]; then ok "the link's speed is measured ($kbit kbit/s)"; else bad "the link's speed: ${kbit:-none} kbit/s, on a link of 4000" "$out"; fi
+        # The link becomes a fast one under the session: up again.
+        ( sleep 5; echo 200000 >"$dir/kbit" ) &
+        opener=$!; pids+=("$opener")
+        out="$(session "$port3" "${following[@]}" wait:17000)"
+        wait "$opener" 2>/dev/null
+        expect "slow again, the quality goes down again" "^quality: JPEG .* the slowest update took [0-9]+ ms to arrive" "$out"
+        if steps "$out" | awk '/slowest update took/ { down = 1 } down && /has time for more|to see/ { up = 1 } END { exit !up }'; then
+            ok "and up once the link is a fast one ($(steps "$out" | tail -1 | sed 's/^quality: //; s/:.*//; s/, to see.*//'))"
+        else
+            bad "the quality didn't go up once the link was a fast one" "$out"
+        fi
+        kbit="$(sed -n 's/^link: \([0-9]*\) kbit.*/\1/p' <<<"$out")"
+        if [ "${kbit:-0}" -gt 8000 ]; then ok "the link's speed follows ($kbit kbit/s)"; else bad "the link's speed: ${kbit:-none} kbit/s, on a link that was opened" "$out"; fi
+        kill "$relay" "$film" 2>/dev/null; wait "$relay" "$film" 2>/dev/null
+    fi
 fi
 
 # --- x11vnc, serving the same display ---------------------------------------------
