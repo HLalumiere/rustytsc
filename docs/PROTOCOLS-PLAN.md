@@ -1524,6 +1524,7 @@ what builds on what: the measured link first, the figures last):
    the pointer locked (QEMU pointer motion change). Smooth scrolling is summed into
    whole steps already (V2). Checked against the strict server; the relative mouse
    against QEMU where there is one, else by a live case.
+   *Built 2026-12-23 on the branch v6-input: see Progress.*
 5. **Graphics:** Tight's JPEG decoded to YUV and converted on the GPU; Open H.264
    (encoding 50) through `crates/media`; the sharp filter for a scaled desktop.
    Checked by pictures against the CPU's (the encodings' checks, with a tolerance for
@@ -1759,6 +1760,46 @@ what builds on what: the measured link first, the figures last):
       terminal's is), a real Windows server and a gateway after this change (live
       cases A15, A24, A30, K13), and a smart card's or a security key's PIN with
       real hardware (unit tests only).
+- **Step 4, input** (2026-12-23, on the branch v6-input, not merged):
+  - **The forward button** ("ExtendedMouseButtons", -316, TigerVNC's from 1.15 on):
+    once the server has confirmed it, "back" and "forward" go in PointerEvent's
+    second mask, the first one's top bit marking the longer message; an event with
+    neither held is the short message, which says so. Without the confirmation the
+    top bit is "back", as RFC 6143 has it, and "forward" is sent nowhere.
+  - **The top bit before the first update** isn't set at all. A server that has the
+    second mask reads that bit as the marker from our SetEncodings on, not from its
+    own confirmation, and would take the next message's first byte for a mask; it
+    confirms "as soon as possible", which is its first update. Nobody clicks before
+    the first picture, so nothing is lost. The strict server holds a client to this.
+  - **A mouse that takes motion** ("QEMU Pointer Motion Change", -257): QEMU says
+    whether its guest's mouse takes the pointer's place (a tablet) or how far it
+    moved (a PS/2 or USB mouse), and may change its word at any time. To the second
+    kind the session sends how far our pointer moved over the window, 0x7fff being
+    none, and a locked pointer's motion as it is (Ctrl+Alt+M, the app's relative
+    mouse mode, as for RDP); buttons and the wheel go with no motion. A kind that is
+    neither of the two ends the session as a protocol error.
+  - **Told once:** the session's log says when the remote computer's mouse takes
+    motion, and that Ctrl+Alt+M locks the pointer to it. The pointer isn't locked
+    for the user: a click that takes the pointer away is for them to ask for.
+  - **Found on the way:** TigerVNC 1.13.1 (this machine's, and Ubuntu 24.04's) takes
+    seven buttons. "Back", which the RFC gives the eighth bit, has never reached it:
+    a raw PointerEvent with that bit gives no X event there, where those for buttons
+    1, 3 and 7 do.
+  - **Checked:** 892 unit tests and clippy. The crate's 165: both extensions against
+    the strict server, at the connection (what is sent before any update, after one
+    without the confirmation, after it; motion, its limits, a place refused; the
+    kind said twice, and changed back) and in a session (the two buttons alone and
+    together, a move with both held; motion from our pointer, from a locked one, the
+    wheel; back to a place). The strict server's own rules, each broken once by hand.
+    `scripts/vnc-smoke.sh` (193 checks, three new): the two side buttons pressed in
+    the app's session, by the server's version (nothing arrives on 1.13, buttons 8
+    and 9 from 1.15 on), and the left button after them. The whole suite,
+    `scripts/smoke.sh --jobs 4`: all 20 scripts pass.
+  - **Not checked:** a server that has the second mask (TigerVNC 1.15 or later:
+    live case V28), and QEMU (none on this machine: live case V29). With QEMU's
+    relative mouse and a guest that draws its pointer through the "Cursor" encoding,
+    nothing says where that pointer is, so a locked pointer may show none; a guest
+    with a tablet, which is what QEMU's manuals advise, has no such trouble.
 
 ### V7. Later, each on its own
 

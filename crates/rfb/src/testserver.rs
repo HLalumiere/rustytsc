@@ -34,7 +34,7 @@ use std::time::Duration;
 /// community specification's list) that a client of ours may ever ask for. Anything else
 /// in SetEncodings is a violation.
 pub const DOCUMENTED: &[i32] = &[
-    0, 1, 2, 5, 7, 16, 50, -223, -224, -239, -258, -260, -261, -308, -312, -313, -314, -316, 0x574d5664, -1063131698,
+    0, 1, 2, 5, 7, 16, 50, -223, -224, -239, -257, -258, -260, -261, -308, -312, -313, -314, -316, 0x574d5664, -1063131698,
     // The JPEG quality levels.
     -23, -24, -25, -26, -27, -28, -29, -30, -31, -32,
     // The compression levels.
@@ -108,6 +108,11 @@ pub enum Draw {
     Layout { cause: u16, status: u16, width: u16, height: u16, screens: Vec<Screen>, seed: u32 },
     /// The server takes QEMU's extended key event.
     KeyCodes,
+    /// The server takes a second mask of mouse buttons ("ExtendedMouseButtons").
+    MoreButtons,
+    /// The server's mouse takes how far the pointer moved (`relative`), or where it is
+    /// ("QEMU Pointer Motion Change").
+    PointerMode { relative: bool },
     /// The keyboard's lights ("LED State"): a bit each for scroll, num and caps lock.
     Leds(u8),
     /// The update ends here ("LastRect"): one with this in it announces 65535 rectangles.
@@ -214,6 +219,8 @@ pub enum Fault {
     UnaskedPseudo,
     /// A rectangle of a pseudo-encoding that has none (the Extended Clipboard's).
     PseudoWithoutRectangle,
+    /// A pointer motion change to a kind that is neither of the two.
+    PointerKind,
     /// A fence with 65 bytes.
     FenceHuge,
     /// A pointer shape of 2000×2000 pixels.
@@ -250,6 +257,9 @@ pub enum Message {
     UpdateRequest { incremental: bool, x: u16, y: u16, width: u16, height: u16 },
     Key { keysym: u32, down: bool },
     Pointer { buttons: u8, x: u16, y: u16 },
+    /// A PointerEvent with a second mask: `buttons` without the marker, and `more`
+    /// (bit 0 "back", bit 1 "forward").
+    PointerMore { buttons: u8, more: u8, x: u16, y: u16 },
     CutText(Vec<u8>),
     SetDesktopSize { width: u16, height: u16, screens: Vec<Screen> },
     /// QEMU's extended key event.
@@ -1042,6 +1052,11 @@ struct Session {
     /// clipboard takes.
     told_screens: bool,
     told_key_codes: bool,
+    told_more_buttons: bool,
+    /// The mouse takes motion, as the client was told.
+    relative: bool,
+    /// An update went out.
+    updated: bool,
     told_clipboard: Option<Caps>,
     told_fence: bool,
     told_continuous: bool,
@@ -1098,6 +1113,9 @@ impl Server {
             screens: self.screens.clone(),
             told_screens: false,
             told_key_codes: false,
+            told_more_buttons: false,
+            relative: false,
+            updated: false,
             told_clipboard: None,
             told_fence: false,
             told_continuous: false,
@@ -1153,6 +1171,7 @@ impl Server {
                         self.message(io, report, s)?;
                     }
                     s.asked = false;
+                    s.updated = true;
                     let mut m = vec![0, 0];
                     let count = if draws.contains(&Draw::Last) { u16::MAX } else { draws.len() as u16 };
                     m.extend_from_slice(&count.to_be_bytes());
@@ -1163,6 +1182,8 @@ impl Server {
                             Draw::Size { .. } => Some(-223),
                             Draw::Layout { .. } => Some(-308),
                             Draw::KeyCodes => Some(-258),
+                            Draw::MoreButtons => Some(-316),
+                            Draw::PointerMode { .. } => Some(-257),
                             Draw::Leds(_) => Some(-261),
                             Draw::Last => Some(-224),
                             _ => None,
@@ -1204,6 +1225,15 @@ impl Server {
                             Draw::KeyCodes => {
                                 m.extend(rect(0, 0, 0, 0, -258));
                                 s.told_key_codes = true;
+                            }
+                            Draw::MoreButtons => {
+                                m.extend(rect(0, 0, 0, 0, -316));
+                                s.told_more_buttons = true;
+                            }
+                            // (As QEMU sends it: the kind in x, the desktop's size.)
+                            Draw::PointerMode { relative } => {
+                                m.extend(rect(usize::from(!relative), 0, s.fb.width, s.fb.height, -257));
+                                s.relative = relative;
                             }
                             Draw::Leds(state) => {
                                 m.extend(rect(0, 0, 0, 0, -261));
@@ -1740,6 +1770,7 @@ impl Server {
                     let parts: Vec<_> = [(y, top), (y + top, h - top)].into_iter().filter(|p| p.1 > 0).collect();
                     // "ExtendedDesktopSize": the screens go with every whole picture.
                     let screens = s.screens.clone().filter(|_| s.encodings.contains(&-308));
+                    s.updated = true;
                     let mut m = vec![0, 0];
                     m.extend_from_slice(&((parts.len() + usize::from(screens.is_some())) as u16).to_be_bytes());
                     if let Some(screens) = screens {
@@ -1773,10 +1804,27 @@ impl Server {
             5 => {
                 let b: [u8; 5] = io.array(false, "PointerEvent")?;
                 let (x, y) = (be16(&b[1..]), be16(&b[3..]));
-                if u32::from(x) >= width || u32::from(y) >= height {
+                // (A mouse that takes motion is told how far, which is in no desktop.)
+                if !s.relative && (u32::from(x) >= width || u32::from(y) >= height) {
                     return violation(format!("put the pointer at {x},{y}, outside the {width}×{height} desktop"));
                 }
-                report.messages.push(Message::Pointer { buttons: b[0], x, y });
+                // "ExtendedMouseButtons": once the client has said it has them, the top
+                // bit is a second mask's marker to a server that has them too.
+                let marked = b[0] & 0x80 != 0 && s.encodings.contains(&-316);
+                if marked && s.told_more_buttons {
+                    let [more]: [u8; 1] = io.array(false, "PointerEvent's second mask")?;
+                    if more & !0b11 != 0 {
+                        return violation(format!("set reserved bits in PointerEvent's second mask ({more:#04x})"));
+                    }
+                    if more == 0 {
+                        return violation("sent PointerEvent's second mask with no button in it, where the short message says the same (our rule)");
+                    }
+                    report.messages.push(Message::PointerMore { buttons: b[0] & 0x7f, more, x, y });
+                } else if marked && !s.updated {
+                    return violation("set PointerEvent's top bit before any update came: a server with a second mask of buttons would have read it as the marker");
+                } else {
+                    report.messages.push(Message::Pointer { buttons: b[0], x, y });
+                }
             }
             // 7.5.6
             6 => {
@@ -2028,6 +2076,7 @@ impl Server {
             Fault::UnaskedPseudo => [update(1), rect(0, 0, 0, 0, -307), vec![0, 0, 0, 1, b'x']].concat(),
             Fault::FenceHuge => [vec![248, 0, 0, 0, 0, 0, 0, 0, 65], vec![b'x'; 65]].concat(),
             Fault::PseudoWithoutRectangle => [update(1), rect(0, 0, 0, 0, crate::encoding::EXTENDED_CLIPBOARD)].concat(),
+            Fault::PointerKind => [update(1), rect(2, 0, 64, 48, -257)].concat(),
             Fault::CursorHuge => [update(1), rect(0, 0, 2000, 2000, -239), vec![0; 4096]].concat(),
             Fault::CursorTruncated => [update(1), rect(1, 1, 8, 8, -239), vec![0; 100]].concat(),
             Fault::CursorAlphaEncoded => [update(1), rect(0, 0, 2, 2, -314), 16i32.to_be_bytes().to_vec(), vec![0; 16]].concat(),

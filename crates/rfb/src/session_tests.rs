@@ -30,6 +30,8 @@ enum Seen {
     Data(u32, Option<Vec<u8>>, u64),
     DataRequest(u32),
     Leds(u16),
+    /// The server's mouse takes motion (`true`), or a place.
+    PointerMode(bool),
     Bell,
     Paced(bool),
     /// The levels asked for from here on, why, and whether the whole picture is too.
@@ -113,6 +115,9 @@ impl Handler for Recorder {
     }
     fn keyboard_indicators(&mut self, flags: u16) {
         self.tx.send(Seen::Leds(flags)).unwrap();
+    }
+    fn pointer_mode(&mut self, relative: bool) {
+        self.tx.send(Seen::PointerMode(relative)).unwrap();
     }
     fn bell(&mut self) {
         self.tx.send(Seen::Bell).unwrap();
@@ -444,6 +449,72 @@ fn input_goes_by_keysym_to_a_server_that_takes_no_scancodes() {
             pointer(0x80, 63, 0),
             pointer(0x80, 58, 7),
             pointer(0, 58, 7),
+        ]
+    );
+}
+
+#[test]
+fn forward_goes_in_a_second_mask_and_a_relative_mouse_is_told_how_far() {
+    let server = Server {
+        script: vec![Step::Update(vec![Draw::MoreButtons]), Step::Update(vec![Draw::PointerMode { relative: true }]), Step::Update(vec![Draw::PointerMode { relative: false }]), Step::Update(vec![])],
+        ..Server::default()
+    };
+    let s = start(server);
+    s.begun();
+    assert_eq!(s.next(), Seen::Frame(Some(1)));
+    // Before the server said it has a second mask: "forward" goes nowhere.
+    assert!(s.handle.send(InputEvent::MouseButton { button: MouseButton::X2, down: true, x: 5, y: 5 }));
+    assert!(s.handle.send(InputEvent::MouseButton { button: MouseButton::X2, down: false, x: 5, y: 5 }));
+    assert_eq!(s.after(1), []);
+    let events = [
+        // "Forward", then "back" with it, a move with both held, and both let go.
+        InputEvent::MouseButton { button: MouseButton::X2, down: true, x: 10, y: 20 },
+        InputEvent::MouseButton { button: MouseButton::X1, down: true, x: 10, y: 20 },
+        InputEvent::MouseMove { x: 12, y: 20 },
+        InputEvent::MouseButton { button: MouseButton::X2, down: false, x: 12, y: 20 },
+        InputEvent::MouseButton { button: MouseButton::X1, down: false, x: 12, y: 20 },
+    ];
+    events.into_iter().for_each(|ev| assert!(s.handle.send(ev)));
+    // The mouse becomes one that takes motion.
+    assert_eq!(s.after(2), [Seen::PointerMode(true)]);
+    let events = [
+        // Our pointer moves over the window: how far, each time. A click where it is.
+        InputEvent::MouseMove { x: 15, y: 18 },
+        InputEvent::MouseButton { button: MouseButton::Left, down: true, x: 15, y: 18 },
+        InputEvent::MouseButton { button: MouseButton::Left, down: false, x: 500, y: -3 },
+        // Locked: its motion as it is, the buttons and the wheel with none.
+        InputEvent::RelMove { dx: -5, dy: 7 },
+        InputEvent::RelButton { button: MouseButton::Right, down: true },
+        InputEvent::RelButton { button: MouseButton::Right, down: false },
+        InputEvent::Wheel { delta: 120, horizontal: false },
+    ];
+    events.into_iter().for_each(|ev| assert!(s.handle.send(ev)));
+    // And one that takes a place again: where our pointer was last seen, inside the
+    // desktop; locked, its motion moves that place.
+    assert_eq!(s.after(3), [Seen::PointerMode(false)]);
+    assert!(s.handle.send(InputEvent::RelMove { dx: -3, dy: 4 }));
+    assert_eq!(s.after(4), []);
+    let (report, _) = s.end();
+    let pointer = |buttons, x, y| Message::Pointer { buttons, x, y };
+    let more = |buttons, more, x, y| Message::PointerMore { buttons, more, x, y };
+    let still = 0x7fff;
+    assert_eq!(
+        sent(&report),
+        [
+            more(0, 2, 10, 20),
+            more(0, 3, 10, 20),
+            more(0, 3, 12, 20),
+            more(0, 1, 12, 20),
+            pointer(0, 12, 20),
+            pointer(0, still + 3, still - 2),
+            pointer(1, still, still),
+            pointer(0, still + 485, still - 21),
+            pointer(0, still - 5, still + 7),
+            pointer(4, still, still),
+            pointer(0, still, still),
+            pointer(0x08, still, still),
+            pointer(0, still, still),
+            pointer(0, 63, 1),
         ]
     );
 }

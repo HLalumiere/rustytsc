@@ -172,6 +172,12 @@ pub trait Handler: Ask + Send + 'static {
     fn keyboard_indicators(&mut self, flags: u16) {
         let _ = flags;
     }
+    /// The server's mouse changed its kind: `relative`, it is told how far the pointer
+    /// moved and not where it is, so its own pointer follows ours only while ours is
+    /// locked ([`InputEvent::RelMove`]); else it is told where ours is, as at the start.
+    fn pointer_mode(&mut self, relative: bool) {
+        let _ = relative;
+    }
     fn bell(&mut self) {}
     /// How updates come from now on: as the server has them (`continuous`), or one for
     /// each request. Said when it changes, not for a picture that is off screen.
@@ -722,6 +728,8 @@ struct Driver<'a, S> {
     unsettled: bool,
     // Input.
     buttons: u8,
+    /// The ninth button, "forward", is held.
+    forward: bool,
     at: (i32, i32),
     wheel: [i32; 2],
     /// Keys held, by scancode, with the keysym each was pressed with.
@@ -827,6 +835,7 @@ impl<'a, S: Read + Write> Driver<'a, S> {
             fences: 0,
             rtt: None,
             buttons: 0,
+            forward: false,
             at: (0, 0),
             wheel: [0; 2],
             held: HashMap::new(),
@@ -1208,6 +1217,7 @@ impl<'a, S: Read + Write> Driver<'a, S> {
                 self.leds = Some(leds);
                 handler.keyboard_indicators(u16::from(leds.scroll) | u16::from(leds.num) << 1 | u16::from(leds.caps) << 2);
             }
+            Event::PointerMode { relative } => handler.pointer_mode(relative),
             Event::Closed => {}
         }
         Ok(())
@@ -1379,24 +1389,42 @@ impl<'a, S: Read + Write> Driver<'a, S> {
         self.key(scancode, keysym, false)
     }
 
-    fn pointer(&mut self) -> Result<()> {
+    /// The buttons as they are held now, and the pointer: where it is (`at`), or, for
+    /// a server whose mouse takes motion, how far it moved (`by`).
+    fn pointer(&mut self, by: (i32, i32)) -> Result<()> {
+        if self.c.relative() {
+            return self.c.pointer_by(self.buttons, self.forward, by.0, by.1);
+        }
         let (width, height) = self.c.size();
         self.at = (self.at.0.clamp(0, i32::from(width) - 1), self.at.1.clamp(0, i32::from(height) - 1));
-        self.c.pointer(self.buttons, self.at.0, self.at.1)
+        self.c.pointer_at(self.buttons, self.forward, self.at.0, self.at.1)
     }
 
-    fn button(&mut self, button: MouseButton, down: bool) -> Result<()> {
+    /// The pointer is at (`x`, `y`) of the desktop now: how far that is from where it
+    /// was, for a server that takes motion.
+    fn moved_to(&mut self, x: i32, y: i32) -> (i32, i32) {
+        let by = (x.saturating_sub(self.at.0), y.saturating_sub(self.at.1));
+        self.at = (x, y);
+        by
+    }
+
+    fn button(&mut self, button: MouseButton, down: bool, by: (i32, i32)) -> Result<()> {
         // RFC 6143, 7.5.5: bits 0 to 2 are left, middle and right; 3 to 6 the wheel;
-        // 7 is the eighth button, "back". A ninth has no bit.
+        // 7 is the eighth button, "back". A ninth, "forward", has a bit only in the
+        // second mask of a server that takes one: no other server hears of it.
         let bit = match button {
             MouseButton::Left => 1,
             MouseButton::Middle => 2,
             MouseButton::Right => 4,
             MouseButton::X1 => 0x80,
+            MouseButton::X2 if self.c.confirmed().extended_buttons || self.forward => {
+                self.forward = down;
+                return self.pointer(by);
+            }
             MouseButton::X2 => return Ok(()),
         };
         self.buttons = if down { self.buttons | bit } else { self.buttons & !bit };
-        self.pointer()
+        self.pointer(by)
     }
 
     fn input(&mut self, ev: InputEvent) -> Result<()> {
@@ -1436,18 +1464,23 @@ impl<'a, S: Read + Write> Driver<'a, S> {
                 self.c.key(keysym_of(character), down)
             }
             InputEvent::MouseMove { x, y } => {
-                self.at = (x, y);
-                self.pointer()
+                let by = self.moved_to(x, y);
+                self.pointer(by)
             }
             InputEvent::MouseButton { button, down, x, y } => {
-                self.at = (x, y);
-                self.button(button, down)
+                let by = self.moved_to(x, y);
+                self.button(button, down, by)
             }
+            // The pointer is locked here: its motion goes as it is to a server that
+            // takes motion (ours stays where it was locked), and moves the place we
+            // name to any other.
             InputEvent::RelMove { dx, dy } => {
-                self.at = (self.at.0.saturating_add(dx), self.at.1.saturating_add(dy));
-                self.pointer()
+                if !self.c.relative() {
+                    self.at = (self.at.0.saturating_add(dx), self.at.1.saturating_add(dy));
+                }
+                self.pointer((dx, dy))
             }
-            InputEvent::RelButton { button, down } => self.button(button, down),
+            InputEvent::RelButton { button, down } => self.button(button, down, (0, 0)),
             // A step of the wheel is a press and a release of its button: 4 up, 5 down,
             // 6 left, 7 right.
             InputEvent::Wheel { delta, horizontal } => {
@@ -1463,9 +1496,9 @@ impl<'a, S: Read + Write> Driver<'a, S> {
                         (true, true) => 0x40,
                     };
                     self.buttons |= bit;
-                    self.pointer()?;
+                    self.pointer((0, 0))?;
                     self.buttons &= !bit;
-                    self.pointer()?;
+                    self.pointer((0, 0))?;
                 }
                 Ok(())
             }

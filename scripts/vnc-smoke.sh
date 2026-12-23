@@ -44,6 +44,9 @@
 #     server and its own settings, and of the rest only what VNC has; a file from
 #     elsewhere asks before it connects, for the clipboard alone; --forget removes the
 #     server's password;
+#   - the mouse's "back" and "forward" buttons arrive as the server's buttons 8 and 9
+#     where it is TigerVNC 1.15 or later; an older one takes seven buttons, and they
+#     go nowhere and harm nothing;
 #   - closing the window ends the session with exit 0; a server that goes away ends it
 #     with a sentence; a port nobody listens on fails with one, and exit 1;
 #   - a server that stands still (Xvnc stopped, not ended) is given up after nine
@@ -337,6 +340,29 @@ if start_session win "$W/win.rustytsc"; then
     since "$W/xev.log" "$XM" > "$W/click.txt"
     grep -A3 "^ButtonPress" "$W/click.txt" | grep -q "root:(120,150)" && pass "a click arrives where the window was clicked" || { fail "no ButtonPress at 120,150 on the server"; grep -A3 "^Button" "$W/click.txt" | head -8; }
     grep -A4 "^ButtonRelease" "$W/click.txt" | grep -q "button 1" && pass "and is released: the left button" || fail "no release of button 1"
+    # The mouse's side buttons. "Back" is PointerEvent's eighth button, "forward" a
+    # ninth, which has a place only in a second mask of buttons. TigerVNC has both from
+    # 1.15 on; an older Xvnc takes seven buttons (a raw PointerEvent with the eighth's
+    # bit gives no event there either): nothing arrives, and what follows does as ever.
+    read -r TV_MAJOR TV_MINOR <<< "$(Xtigervnc -version 2>&1 | sed -n 's/.*TigerVNC \([0-9]*\)\.\([0-9]*\).*/\1 \2/p' | head -1)"
+    for side in "275 8 back" "276 9 forward"; do
+        read -r code number name <<< "$side"
+        XM=$(mark "$W/xev.log")
+        timeout 20 "$W/vp" "$SWAY_W" "$SWAY_H" $(at 120 150) "$code" 1
+        sleep 1
+        since "$W/xev.log" "$XM" > "$W/side.txt"
+        if [ "${TV_MAJOR:-0}" -gt 1 ] || { [ "${TV_MAJOR:-0}" = 1 ] && [ "${TV_MINOR:-0}" -ge 15 ]; }; then
+            grep -A4 "^ButtonPress" "$W/side.txt" | grep -q "button $number" && pass "the mouse's \"$name\" button arrives as button $number" \
+                || { fail "no ButtonPress of button $number for \"$name\""; grep -A4 "^Button" "$W/side.txt" | head -6; }
+        else
+            grep -q "^ButtonPress" "$W/side.txt" && { fail "\"$name\" arrived as a button on TigerVNC ${TV_MAJOR:-?}.${TV_MINOR:-?}, which takes seven"; grep -A4 "^ButtonPress" "$W/side.txt" | head -6; } \
+                || pass "\"$name\" goes nowhere on TigerVNC ${TV_MAJOR:-?}.${TV_MINOR:-?}, which takes seven buttons"
+        fi
+    done
+    XM=$(mark "$W/xev.log")
+    tap $(at 120 150)
+    sleep 1
+    since "$W/xev.log" "$XM" | grep -A4 "^ButtonPress" | grep -q "button 1" && pass "and the left button after them, as ever" || fail "no ButtonPress of button 1 after the side buttons"
     # Keys. The pointer is over xev's window, which has them: X has no window manager
     # here to give the keyboard to another.
     typed "a key arrives as the letter it types" "+a -a " +30 -30

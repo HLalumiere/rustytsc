@@ -116,6 +116,9 @@ impl Handler for Printer {
     fn bell(&mut self) {
         println!("bell");
     }
+    fn pointer_mode(&mut self, relative: bool) {
+        println!("mouse: the server now takes {}", if relative { "how far the pointer moved" } else { "where the pointer is" });
+    }
     fn paced(&mut self, continuous: bool) {
         println!("paced: updates come {}", if continuous { "as the server has them" } else { "one for each request" });
     }
