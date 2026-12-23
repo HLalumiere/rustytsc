@@ -529,7 +529,7 @@ The whole live test in run order: 105 groups, one connection each. Each group li
 ## 89. `vnc-desktop`: a VNC desktop in a 1280×800 window
 - On the VNC server you named. Setup: a 1280×800 window, `--allow=clipboard`, `--debug=vnc`.
 - About 15 minutes.
-- Without anyone, against Xvnc: scripts/vnc-smoke.sh: the picture by pixel, the pointer and keys, text both ways, sizes, the pointer's shapes.
+- Without anyone, against Xvnc: scripts/vnc-smoke.sh: the picture by pixel, the pointer and keys, text both ways, sizes, the pointer's shapes; scripts/rfb-servers.sh: updates that come with no request, held to what is shown.
 - Needs you, in order:
   1. **V2** A VNC server signs in, and the window says how safe the session is
   2. **V3** The picture keeps up and stays exact
@@ -537,6 +537,7 @@ The whole live test in run order: 105 groups, one connection each. Each group li
   4. **V5** Text copies both ways
   5. **V6** The window's size: the desktop follows, or is scaled
   6. **V7** The pointer takes the server's shapes
+  7. **V23** Updates as the server has them, and the trip there and back measured
 
 ## 90. `vnc-wrong-password`: a wrong VNC password
 - On the VNC server you named, which must ask for a password.

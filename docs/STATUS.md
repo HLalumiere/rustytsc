@@ -32,7 +32,7 @@ Open from the security audit of 2026-12-02 ([archive](archive/STATUS-REVIEWS.md#
   - `ttf-parser` 0.25.1 (RUSTSEC-2026-0192, unmaintained): parses only the local font the title bar is drawn with, never server data. No maintained replacement yet.
 
 ## Not verified yet
-- VNC against servers other than TigerVNC and x11vnc: the live cases V2 to V22 (macOS Screen Sharing, RealVNC, TightVNC, UltraVNC, GNOME Remote Desktop, QEMU and Proxmox consoles; other viewers' `.vnc` files; a link or a file opened from the desktop) are written and none has been run. See "VNC's tests: V5" below.
+- VNC against servers other than TigerVNC and x11vnc: the live cases V2 to V23 (macOS Screen Sharing, RealVNC, TightVNC, UltraVNC, GNOME Remote Desktop, QEMU and Proxmox consoles; other viewers' `.vnc` files; a link or a file opened from the desktop) are written and none has been run. See "VNC's tests: V5" below.
 - Framebuffer origin with monitors left of or above the primary: it follows xfreerdp's convention, but hasn't been checked against a live server.
 - Kerberos against a real KDC: from WSL, DNS can't find the domain's KDC. It needs a host-name target plus krb5.conf or DNS SRV records.
 - Linking against a distro FreeRDP (`--features system` on rustytsc-session or freerdp, `freerdp-sys/system` workspace-wide) builds, passes all tests and connects live with Ubuntu 24.04's 3.32.2. Before 3.33 the geometry channel is single-instance, so video redirection (geometry + video) is turned off there; video stays in the desktop graphics stream. FreeRDP's certificate banners ("CERTIFICATE NAME MISMATCH", and a misleading "REMOTE HOST IDENTIFICATION HAS CHANGED" for any certificate not yet stored) are cut to fatal-only in both builds, since our prompt shows the real status; WLOG_LEVEL / WLOG_FILTER bring them back. Verified live on both builds. Before 3.33 the connect callbacks go on the instance (cfg `freerdp_3_33`, from `DEP_FREERDP3_VERSION_MINOR`). Ubuntu's build lacks rdpecam and rdpewa.
@@ -43,6 +43,13 @@ Open from the security audit of 2026-12-02 ([archive](archive/STATUS-REVIEWS.md#
 - Cameras on WSL: over USB/IP, some frames at 1280×720 and every one at 1920×1080 arrive cut short, so the picture stays black at large sizes (Windows' Camera app picks 1080p); 960×540 works. Bare metal isn't affected.
 - Remote audio crackling ([issue #1](https://github.com/HLalumiere/rustytsc/issues/1)) is fixed by our own rdpsnd device (see "M4 audio diagnosis" and PLAN.md, "Audio playback").
 - Left open by the user (2026-12-20): the manager's "Save as a File…" (then "Save as .rdp File…") records the file it writes as rustytsc's own, so an entry that came from someone else's file, exported and imported again, signs in with the directory's saved accounts again. Recording such an export as trusted by answer would close it.
+
+## VNC ahead of the others: V6 (begun 2026-12-22)
+The sixth phase of [PROTOCOLS-PLAN.md](PROTOCOLS-PLAN.md), in eight steps listed there under "V6", each a branch and a patch merge of its own.
+- **Step 1, pacing, is built on the branch v6-pacing (not merged):** a server that has ContinuousUpdates (TigerVNC) sends its updates as they come, with no request for each; it is held to what the window shows by what we read (three frames may wait to be shown), and sends nothing off screen. The trip there and back is measured with a fence where the server has fences, and is the statistics' "round trip". Other servers are asked for each update as before.
+- **Checked:** 857 unit tests and clippy; `scripts/rfb-servers.sh` (130 checks, its new case `pacing` against Xvnc) and `scripts/vnc-smoke.sh` (175). The whole smoke suite hasn't run on the branch yet.
+- **Live case V23** (group `vnc-desktop`): the round trip in the statistics, a video that doesn't fall behind, and the picture at once after a minimize. Not run.
+- **Not checked:** a slow link (step 2 brings a slowed loopback), and TurboVNC or any other server with these extensions.
 
 ## The RFB crate: V2 (2026-12-22, merged as 1.0.8)
 The second phase of [PROTOCOLS-PLAN.md](PROTOCOLS-PLAN.md): our own RFB client (VNC's protocol), `crates/rfb`, pure Rust, not used by the session until V3. Six steps, listed under "V2" there with what each holds; merged together on the user's go (a patch: nothing changes for the user).
