@@ -2,9 +2,11 @@
 //! texture; damaged regions are uploaded with `glTexSubImage2D`. Each window has a
 //! [`Target`] (its EGL surface), and drawing makes the context current on it and draws
 //! the part of the desktop that window shows, at the window's size in device pixels.
-//! Scaling (smart sizing, or until the server follows a resize) happens here: bilinear
-//! when enlarging, trilinear from mipmaps when shrinking, so text stays smooth. At 1:1 it
-//! is an exact copy.
+//! Scaling (smart sizing, a desktop of a fixed size, or until the server follows a
+//! resize) happens here. Enlarging, each pixel drawn is the mean of the desktop's pixels
+//! under it, by area ([`SHARP`]): the desktop's pixels keep their edges, exact copies at
+//! two and three times the size, where plain bilinear filtering would blur every one.
+//! Shrinking is trilinear from mipmaps, so text stays smooth. At 1:1 it is an exact copy.
 //!
 //! One context for every window means one upload per change however many monitors show
 //! it, and textures shared between windows for free.
@@ -38,17 +40,79 @@ void main() {
     gl_Position = vec4(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0);
 }";
 
+/// Where an enlarged picture is read, for the fragment shaders that draw the desktop:
+/// `texels` is the texture's size, or nothing where the picture isn't enlarged, and
+/// `per` how many texels one pixel drawn spans each way (under 1).
+///
+/// A pixel that lies within one texel reads that texel's middle, which the sampler
+/// gives as it is. A pixel across the edge between two reads between their middles, as
+/// far towards the second as it reaches into it: the sampler's linear blend is then the
+/// mean of the two by the area each has under the pixel. Both ways at once, that is the
+/// mean of up to four. [`sharp_at`] is the same sum, for the tests.
+macro_rules! sharp {
+    () => {
+        "uniform vec2 texels;
+uniform vec2 per;
+vec2 sharp(vec2 uv) {
+    if (texels.x == 0.0) { return uv; }
+    vec2 p = uv * texels;
+    vec2 edge = floor(p + 0.5);
+    return (edge + clamp((p - edge) / per, -0.5, 0.5)) / texels;
+}
+"
+    };
+}
+#[cfg(doc)]
+const SHARP: &str = sharp!();
+
 // The texture holds BGRA bytes uploaded as RGBA, so swap red and blue here.
 // Every fragment shader samples at highp: a driver may run mediump as 16-bit floats,
 // whose step past 0.5 (1/2048) is coarser than a texel of a picture wider than 2048.
-const FRAGMENT: &str = "#version 300 es
+const FRAGMENT: &str = concat!(
+    "#version 300 es
 precision highp float;
 in vec2 uv;
 uniform sampler2D tex;
-out vec4 color;
+",
+    sharp!(),
+    "out vec4 color;
 void main() {
-    color = vec4(texture(tex, uv).bgr, 1.0);
-}";
+    color = vec4(texture(tex, sharp(uv)).bgr, 1.0);
+}"
+);
+
+/// Where the uniforms of [`SHARP`] are in a program: `texels`, `per`.
+type SharpLocs = [Option<glow::UniformLocation>; 2];
+
+/// How a `src` part of a picture drawn `place` large is read: the texels one pixel
+/// spans each way, where the picture is enlarged at least one way and shrunk neither
+/// way. (Shrunk, it is read from mipmaps, which a place between two texels' middles
+/// would have nothing to do with.)
+fn sharp(src: (u32, u32), place: (i32, i32)) -> Option<(f32, f32)> {
+    let per = |texels: u32, pixels: i32| texels as f32 / pixels.max(1) as f32;
+    let (x, y) = (per(src.0, place.0), per(src.1, place.1));
+    (x <= 1.0 && y <= 1.0 && (x < 1.0 || y < 1.0)).then_some((x, y))
+}
+
+/// [`SHARP`] one way: where the pixel whose middle is at `p`, in texels, is read, when
+/// a pixel spans `per` texels.
+#[cfg(test)]
+fn sharp_at(p: f32, per: f32) -> f32 {
+    let edge = (p + 0.5).floor();
+    edge + ((p - edge) / per).clamp(-0.5, 0.5)
+}
+
+/// Set a program's uniforms of [`SHARP`] for a draw of `src` (texels, of a texture of
+/// `size`) to `place` (pixels).
+unsafe fn set_sharp(gl: &glow::Context, locs: &SharpLocs, size: (u32, u32), src: (u32, u32), place: (i32, i32)) {
+    match sharp(src, place) {
+        Some((x, y)) => {
+            gl.uniform_2_f32(locs[0].as_ref(), size.0 as f32, size.1 as f32);
+            gl.uniform_2_f32(locs[1].as_ref(), x, y);
+        }
+        None => gl.uniform_2_f32(locs[0].as_ref(), 0.0, 0.0),
+    }
+}
 
 // As FRAGMENT, keeping the texture's (straight) alpha, premultiplied as Wayland wants:
 // RemoteApp windows with an alpha channel.
@@ -151,6 +215,7 @@ pub struct Gpu {
     gl: glow::Context,
     program: glow::Program,
     src_loc: Option<glow::UniformLocation>,
+    sharp_locs: SharpLocs,
     vao: glow::VertexArray,
     texture: glow::Texture,
     /// Desktop (texture) size.
@@ -210,6 +275,7 @@ struct DrawKey {
 struct HostDraw {
     program: glow::Program,
     src_loc: Option<glow::UniformLocation>,
+    sharp_locs: SharpLocs,
     fbo: glow::Framebuffer,
     texture: glow::Texture,
     size: (u32, u32),
@@ -235,14 +301,18 @@ struct Read {
 
 // As FRAGMENT without the swap: the texture's BGRA bytes come back from glReadPixels in
 // the same order, which is XRGB8888 in memory (what a hosting app is sent).
-const FRAGMENT_RAW: &str = "#version 300 es
+const FRAGMENT_RAW: &str = concat!(
+    "#version 300 es
 precision highp float;
 in vec2 uv;
 uniform sampler2D tex;
-out vec4 color;
+",
+    sharp!(),
+    "out vec4 color;
 void main() {
-    color = vec4(texture(tex, uv).rgb, 1.0);
-}";
+    color = vec4(texture(tex, sharp(uv)).rgb, 1.0);
+}"
+);
 
 /// One window's EGL surface. Dropped before its Wayland surface.
 pub struct Target {
@@ -335,6 +405,7 @@ impl Gpu {
         };
         let (program, vao, texture) = unsafe { setup_gl(&gl)? };
         let src_loc = unsafe { gl.get_uniform_location(program, "src") };
+        let sharp_locs = unsafe { ["texels", "per"].map(|n| gl.get_uniform_location(program, n)) };
         let blend = unsafe { self::program(&gl, VERTEX, FRAGMENT_BLEND)? };
         let blend_src = unsafe {
             gl.use_program(Some(blend));
@@ -368,6 +439,7 @@ impl Gpu {
             gl,
             program,
             src_loc,
+            sharp_locs,
             vao,
             texture,
             size: (0, 0),
@@ -704,6 +776,9 @@ impl Gpu {
                 (self.program, &self.src_loc)
             };
             gl.use_program(Some(program));
+            if program == self.program {
+                set_sharp(gl, &self.sharp_locs, (dw, dh), (w, h), (place.2, place.3));
+            }
             if keyed {
                 gl.uniform_2_f32(self.key_locs[1].as_ref(), dw as f32, dh as f32);
                 gl.uniform_2_f32(self.key_locs[2].as_ref(), (src.x + src.width) as f32, (src.y + src.height) as f32);
@@ -831,13 +906,14 @@ impl Gpu {
                     gl.uniform_1_i32(Some(&loc), 0);
                 }
                 let src_loc = gl.get_uniform_location(program, "src");
+                let sharp_locs = ["texels", "per"].map(|n| gl.get_uniform_location(program, n));
                 let fbo = gl.create_framebuffer()?;
                 let texture = gl.create_texture()?;
                 let mut pbos = Vec::new();
                 for _ in 0..READS {
                     pbos.push((gl.create_buffer()?, 0));
                 }
-                self.host = Some(HostDraw { program, src_loc, fbo, texture, size: (0, 0), pbos, reads: Default::default() });
+                self.host = Some(HostDraw { program, src_loc, sharp_locs, fbo, texture, size: (0, 0), pbos, reads: Default::default() });
             }
             let h = self.host.as_mut().expect("just made");
             if h.size != out {
@@ -881,6 +957,7 @@ impl Gpu {
             // GL's rows go bottom-up.
             gl.viewport(place.x, out.1 as i32 - place.y - place.height, place.width, place.height);
             gl.use_program(Some(h.program));
+            set_sharp(gl, &h.sharp_locs, (dw, dh), (w, hgt), (place.width, place.height));
             gl.uniform_4_f32(h.src_loc.as_ref(), src.x as f32 / dw as f32, src.y as f32 / dh as f32, w as f32 / dw as f32, hgt as f32 / dh as f32);
             gl.bind_vertex_array(Some(self.vao));
             gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
@@ -1226,6 +1303,41 @@ pub fn clip_rect(r: Rect, w: u32, h: u32) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_enlarged_picture_is_read_as_the_mean_by_area_of_the_texels_under_each_pixel() {
+        // Only where it is enlarged, and shrunk neither way.
+        assert_eq!(sharp((800, 600), (800, 600)), None);
+        assert_eq!(sharp((800, 600), (400, 300)), None);
+        assert_eq!(sharp((800, 600), (1600, 300)), None);
+        assert_eq!(sharp((800, 600), (1600, 1200)), Some((0.5, 0.5)));
+        assert_eq!(sharp((800, 600), (1000, 600)), Some((0.8, 1.0)));
+        // Twice and three times the size: every pixel reads the middle of its texel,
+        // an exact copy (to what a float rounds, far less than a 256th of a texel,
+        // the least that would change a byte).
+        for times in [2, 3, 4] {
+            for pixel in 0..24 {
+                let at = sharp_at((pixel as f32 + 0.5) / times as f32, 1.0 / times as f32);
+                assert!((at - ((pixel / times) as f32 + 0.5)).abs() < 1e-5, "{times} times, pixel {pixel}: {at}");
+            }
+        }
+        // Between: a pixel within one texel reads its middle; one across an edge reads
+        // as far past the first texel's middle as the share of it that lies in the
+        // second, which the sampler's linear blend makes the mean by area.
+        for scale in [1.25_f32, 1.5, 1.75, 2.5, 1.1, 1.01] {
+            for pixel in 0..200 {
+                let (from, to) = (pixel as f32 / scale, (pixel + 1) as f32 / scale);
+                let at = sharp_at((from + to) / 2.0, 1.0 / scale);
+                let edge = to.floor();
+                let expected = if edge <= from + 1e-4 || to - edge < 1e-4 { from.floor() + 0.5 } else { edge - 0.5 + (to - edge) / (to - from) };
+                assert!((at - expected).abs() < 2e-3, "scale {scale}, pixel {pixel}: read at {at}, not {expected}");
+            }
+        }
+        // Not enlarged that way (a pixel spans a whole texel): read where it is.
+        for p in [0.5_f32, 1.25, 7.9] {
+            assert!((sharp_at(p, 1.0) - p).abs() < 1e-6);
+        }
+    }
 
     #[test]
     fn clip_keeps_regions_inside() {

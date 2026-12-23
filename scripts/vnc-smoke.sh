@@ -893,6 +893,11 @@ fi
 # One frame and two frames to a rectangle in turn. The server stops at the first
 # thing a client does that the texts don't allow, so the whole session's conduct is
 # checked by the way.
+# And the sharp filter: this server takes no size, so a larger window shows its
+# desktop enlarged. Each pixel drawn is then the mean, by area, of the desktop's
+# pixels under it (four exact copies of each at twice the size). The server's
+# pattern has another colour in every pixel, which plain bilinear filtering would
+# blur into its neighbours all over.
 if command -v ffmpeg > /dev/null && ffmpeg -hide_banner -encoders 2> /dev/null | grep -q libx264; then
     FILM_PORT=$(( VNC_PORT + 2 ))
     printf 'full address:s:vnc://127.0.0.1:%s\nscreen mode id:i:1\n' "$FILM_PORT" > "$W/film.rustytsc"
@@ -908,7 +913,7 @@ if command -v ffmpeg > /dev/null && ffmpeg -hide_banner -encoders 2> /dev/null |
         ffmpeg -loglevel error -y -i "$W/reel$colours.h264" -f rawvideo "$W/reel$colours.yuv"
         python3 "$ROOT/tests/smoke/yuv.py" "$W/reel$colours.yuv" 320 240 $colours "$([ $colours = 601 ] && echo video || echo full)" "$W/reel$colours.ppm" || fail "BT.$colours: no reference picture"
         ffmpeg -loglevel error -y -i "$W/reel$colours.h264" -vf "scale=in_h_chr_pos=0:in_v_chr_pos=128:flags=bilinear+full_chroma_int+accurate_rnd,format=rgb24" -update 1 "$W/reel$colours-ffmpeg.ppm"
-        "$BIN/examples/film" "$FILM_PORT" "$PASSWORD" 800x600 40,40,320x240 "$W/reel$colours.h264" > "$W/reel$colours.log" 2>&1 &
+        "$BIN/examples/film" "$FILM_PORT" "$PASSWORD" 640x480 40,40,320x240 "$W/reel$colours.h264" > "$W/reel$colours.log" 2>&1 &
         FILM_PID=$!
         smoke_wait "$W/reel$colours.log" "^listening" 5 || { fail "the server with the film didn't start: $(tail -1 "$W/reel$colours.log")"; continue; }
         updates=$(sed -n 's/.* in \([0-9]*\) updates$/\1/p' "$W/reel$colours.log")
@@ -923,8 +928,10 @@ if command -v ffmpeg > /dev/null && ffmpeg -hide_banner -encoders 2> /dev/null |
             done
             sleep 0.5
             window_box
-            DW=800 DH=600
-            out_of_window
+            DW=640 DH=480
+            # (Our pointer in the output's corner: beside the window, its picture
+            # reaches into the window's first columns, and all of the window is looked at.)
+            timeout 20 "$W/vp" "$SWAY_W" "$SWAY_H" 4 4 272 0
             sleep 0.5
             picture "$name"
             kinds=$(grep -ao "planes #0 320x240[0-9+]* colours 1:[0-9]x[0-9]" "$LOG" | sed 's/.*colours //' | sort -u | tr '\n' ' ')
@@ -935,9 +942,20 @@ if command -v ffmpeg > /dev/null && ffmpeg -hide_banner -encoders 2> /dev/null |
                 [ "$drawn" = "${updates:-8}" ] && [ -z "$kinds" ] && pass "BT.$colours: a session without a GPU gets the film's $drawn updates as pixels" || fail "BT.$colours: without a GPU, $drawn steps at the film's place, of ${updates:-8} updates ($kinds)"
             fi
             has "couldn't be decoded" && fail "$name: a frame of the film wasn't decoded: $(grep -a "couldn't be decoded" "$LOG" | head -1)"
-            end_session 0
             check "$name: the picture is the film's last frame, in the colours its planes mean" python3 "$ROOT/tests/smoke/grid.py" "$W/$name.ppm" same $(at 40 40) "$W/reel$colours.ppm" 0 0 320 240 2
             check "$name: and near ffmpeg's own picture of that frame" python3 "$ROOT/tests/smoke/grid.py" "$W/$name.ppm" same $(at 40 40) "$W/reel$colours-ffmpeg.ppm" 0 0 320 240 6 0.85
+            if [ -z "$how" ] && [ $colours = 601 ]; then
+                [ "$WW $WH" = "640 480" ] || fail "the window is ${WW}x$WH, not the desktop's 640x480"
+                for size in "960 720" "1280 960"; do
+                    swaymsg "[app_id=\"$APP_ID\"] resize set $size" > /dev/null
+                    wait_win "\|[0-9]+ [0-9]+ $size\|" 5 || fail "the window didn't become ${size/ /x}: $(wins)"
+                    sleep 1
+                    read -r EX EY _ <<< "$(wins | sed 's/^[^|]*|[^|]*|//')"
+                    picture "$name-${size% *}"
+                    check "enlarged to ${size/ /x}: every pixel is the mean of the desktop's pixels under it" python3 "$ROOT/tests/smoke/grid.py" "$W/$name-${size% *}.ppm" enlarged "$EX" "$EY" $size "$W/$name.ppm" $WX $WY 640 480
+                done
+            fi
+            end_session 0
         done
         check "BT.$colours: with and without a GPU, one picture" python3 "$ROOT/tests/smoke/grid.py" "$W/film$colours.ppm" same $(at 40 40) "$W/film$colours-shm.ppm" $(at 40 40) 320 240 2
         kill "$FILM_PID" 2> /dev/null
