@@ -1135,8 +1135,11 @@ fn the_quality_goes_down_on_a_slow_link_and_up_again_once_updates_arrive_in_time
         // Slow: some JPEG quality, as far down as the time it took says.
         let Seen::Quality(levels, why, refresh) = s.next() else { panic!("the quality was due to change") };
         assert!(levels.jpeg.is_some() && why == Why::Slow && !refresh, "{levels:?} {why:?}");
-        // In time now, window after window: up, until it is exact again, and the whole
-        // picture with it.
+        // (20 kB in 100 ms or more: under 2 Mbit/s.)
+        let stats = s.handle.stats();
+        assert!((1..2000).contains(&stats.bandwidth_kbps), "{stats:?}");
+        // In time now, window after window: up, until it is exact again, and with each
+        // step up the whole picture.
         let (mut id, mut ups) = (2, 0);
         loop {
             assert!(id < 38, "updates arrived in time three dozen times, and the quality isn't exact again");
@@ -1144,8 +1147,8 @@ fn the_quality_goes_down_on_a_slow_link_and_up_again_once_updates_arrive_in_time
             id += 1;
             match seen[..] {
                 [] => {}
-                [Seen::Quality(Levels { jpeg: None, compress: None }, Why::Quick, true)] => break,
-                [Seen::Quality(Levels { jpeg: Some(_), .. }, Why::Quick, false)] => ups += 1,
+                [Seen::Quality(Levels { jpeg: None, compress: None }, Why::Quick | Why::Try, true)] => break,
+                [Seen::Quality(Levels { jpeg: Some(_), .. }, Why::Quick | Why::Try, true)] => ups += 1,
                 _ => panic!("only steps up were due, and this came: {seen:?}"),
             }
         }
@@ -1154,16 +1157,15 @@ fn the_quality_goes_down_on_a_slow_link_and_up_again_once_updates_arrive_in_time
         assert!(id >= if fence { 6 } else { 7 }, "exact again after {} updates in time (fences: {fence})", id - 2);
         // The update that was coming, and the whole picture that was asked for.
         assert_eq!(s.next(), Seen::Frame(Some(id + 1)));
-        let stats = s.handle.stats();
-        // (20 kB in 100 ms or more: under 2 Mbit/s.)
-        assert!((1..2000).contains(&stats.bandwidth_kbps), "{stats:?}");
+        // (Updates that came sooner than the link was known to bring them: it is faster.)
+        assert!(s.handle.stats().bandwidth_kbps > stats.bandwidth_kbps, "{:?}", s.handle.stats());
         let (report, canvas) = s.end();
         let lists = encodings(&report);
         assert_eq!(lists.len(), 3 + ups, "{lists:?}");
         assert_eq!(jpeg_of(lists[1]), levels.jpeg.map(i32::from));
         assert_eq!((jpeg_of(lists[0]), lists.last()), (None, Some(&lists[0])));
-        // All of the picture twice: at the start, and when it was exact again.
-        assert_eq!(requests(&report).iter().filter(|r| !r.0).count(), 2);
+        // All of the picture at the start, and with each step up.
+        assert_eq!(requests(&report).iter().filter(|r| !r.0).count(), 2 + ups);
         assert!(canvas.bgra == report.framebuffer, "the picture differs from the server's");
         // Behind each change of levels, a fence of ours where the server has them: its
         // answer says that what was made before the change has come.
@@ -1206,7 +1208,8 @@ fn the_quality_stays_on_a_quick_link_and_where_it_was_fixed() {
         assert_eq!(s.after(id), []);
     }
     s.quiet();
-    assert_eq!((s.handle.stats().bandwidth_kbps, s.handle.stats().codec), (0, "Raw"));
+    // (Each came to a socket that had been empty: the link is no slower than they came.)
+    assert!(s.handle.stats().bandwidth_kbps > 0 && s.handle.stats().codec == "Raw", "{:?}", s.handle.stats());
     let (report, _) = s.end();
     assert_eq!(encodings(&report).len(), 1);
 

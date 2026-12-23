@@ -112,6 +112,25 @@ impl Wake {
         self.poll(Some(socket), None)
     }
 
+    /// Whether `socket` has nothing to read at this moment: what is read from it later
+    /// came after. (Without the wake-up: this takes nothing from it.)
+    pub fn nothing(&self, socket: BorrowedFd<'_>) -> io::Result<bool> {
+        let mut fd = libc::pollfd { fd: socket.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        loop {
+            // SAFETY: one valid entry, its descriptor borrowed for the call.
+            match unsafe { libc::poll(&mut fd, 1, 0) } {
+                0 => return Ok(true),
+                n if n > 0 => return Ok(false),
+                _ => {
+                    let e = io::Error::last_os_error();
+                    if e.kind() != ErrorKind::Interrupted {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+    }
+
     /// Wait for a wake-up alone: there is no socket yet.
     pub fn sleep(&self) -> io::Result<()> {
         self.poll(None, None).map(|_| ())
@@ -185,12 +204,15 @@ mod tests {
     fn the_wait_ends_on_data_on_a_wake_up_and_on_the_streams_end() {
         let (ours, mut theirs) = UnixStream::pair().unwrap();
         let wake = Wake::new().unwrap();
-        // A wake-up, and no data: several are one.
+        // A wake-up, and no data: several are one. Asking whether the socket has
+        // nothing takes no wake-up away.
         wake.wake();
         wake.wake();
+        assert!(wake.nothing(ours.as_fd()).unwrap());
         assert!(!wake.wait(ours.as_fd()).unwrap());
         // Data.
         theirs.write_all(b"x").unwrap();
+        assert!(!wake.nothing(ours.as_fd()).unwrap());
         assert!(wake.wait(ours.as_fd()).unwrap());
         // Both.
         wake.wake();

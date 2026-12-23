@@ -37,20 +37,25 @@ fn relay(mut from: TcpStream, mut to: TcpStream, kbit: impl Fn() -> u64) {
     let mut due = Instant::now();
     loop {
         let rate = kbit().max(1) * 1000 / 8;
+        let asked = Instant::now();
         let n = match from.read(&mut buf) {
             Ok(n) if n > 0 => n,
             _ => break,
         };
+        // (Bytes that were waiting are read at once.)
+        let idle = asked.elapsed() > Duration::from_micros(200);
         // Not before the bytes sent so far have had their time. (A wait of under a
-        // millisecond isn't slept: it adds up to one.) A sleep that went on too long is
-        // made up for, a twentieth of a second of it at the most; an idle link owes
-        // nothing.
+        // millisecond isn't slept: it adds up to one.)
         let now = Instant::now();
         if due > now + Duration::from_millis(1) {
             std::thread::sleep(due - now);
         }
+        // A sleep that went on too long is made up for, a twentieth of a second of it
+        // at the most. A link that had nothing to carry has saved nothing up: what
+        // comes after a pause takes its time from the first byte, as on a wire.
         let now = Instant::now();
-        due = due.max(now.checked_sub(Duration::from_millis(50)).unwrap_or(now)) + Duration::from_secs_f64(n as f64 / rate as f64);
+        let least = if idle { now } else { now.checked_sub(Duration::from_millis(50)).unwrap_or(now) };
+        due = due.max(least) + Duration::from_secs_f64(n as f64 / rate as f64);
         if to.write_all(&buf[..n]).is_err() {
             break;
         }

@@ -26,8 +26,10 @@
 //! fences: one a second at the most, while updates come ([`remote::Stats::rtt_ms`]).
 //!
 //! **The link** is measured by how long each update takes to arrive: the time waited
-//! for its bytes once the first has come ([`remote::Stats::bandwidth_kbps`]). Where the
-//! quality is left to us ([`Options::follow`]), it follows that: [`crate::follow`].
+//! for its bytes once the first has come. Its speed ([`remote::Stats::bandwidth_kbps`])
+//! is that of the updates we mostly waited for, and no less than that of one that came
+//! whole after the socket had been empty. Where the quality is left to us
+//! ([`Options::follow`]), it follows the link: [`crate::follow`].
 use crate::clipboard::{Clip, Format, Formats};
 use crate::connection::{Connection, Event};
 use crate::error::{Error, Result};
@@ -497,6 +499,13 @@ struct Driver<'a, S> {
     following: bool,
     /// The update being read: its bytes so far, and how long we waited for them.
     arriving: (u64, Duration),
+    /// The socket had nothing when we came to wait on it, and has had nothing since.
+    empty: bool,
+    /// When the socket, empty before, last had something: all that was read since came
+    /// since. Taken by the update that begins next.
+    first: Option<Instant>,
+    /// That moment for the update being read: all of it came since.
+    fresh: Option<Instant>,
     /// The whole picture is asked for again, now, where updates are asked for.
     again: bool,
     /// The levels have changed, and what the server made before it heard of it may
@@ -628,6 +637,9 @@ impl<'a, S: Read + Write> Driver<'a, S> {
             // A quality that was fixed stays.
             following: opts.follow.is_some() && opts.jpeg.is_none(),
             arriving: (0, Duration::ZERO),
+            empty: false,
+            first: None,
+            fresh: None,
             again: false,
             settling: Settling::Done,
         }
@@ -681,6 +693,9 @@ impl<'a, S: Read + Write> Driver<'a, S> {
             let buffered = self.c.pending() || self.c.stream().is_some_and(|t| t.buffered() > 0);
             let in_update = self.c.in_update();
             if !buffered {
+                // A socket with nothing in it: what it has next, and all after it, comes
+                // from then on (the link's speed is told by that).
+                self.empty |= self.shared.wake.nothing(socket.as_fd()).map_err(Error::Io)?;
                 let begun = Instant::now();
                 let readable = self.shared.wake.wait(socket.as_fd()).map_err(Error::Io)?;
                 // Inside an update, the wait is for its bytes: the link's time.
@@ -690,11 +705,19 @@ impl<'a, S: Read + Write> Driver<'a, S> {
                 if !readable {
                     continue;
                 }
+                if std::mem::take(&mut self.empty) {
+                    self.first = Some(Instant::now());
+                }
             }
             let before = self.shared.bytes_in.load(Ordering::Relaxed);
             let waited = |c: &Connection<Transport<S>>| c.stream().map_or(Duration::ZERO, Transport::waited);
             let waited_before = waited(&self.c);
             let event = self.c.advance()?;
+            // (An update that begins without the socket having been empty since the
+            // one before it began: when its bytes came isn't known.)
+            if !in_update && self.c.in_update() {
+                self.fresh = self.first.take();
+            }
             if in_update || self.c.in_update() {
                 let bytes = self.shared.bytes_in.load(Ordering::Relaxed) - before;
                 self.gfx_bytes += bytes;
@@ -833,10 +856,14 @@ impl<'a, S: Read + Write> Driver<'a, S> {
                     self.measure()?;
                     let (bytes, waited) = std::mem::take(&mut self.arriving);
                     let took = frame.started.map_or(waited, |at| at.elapsed());
-                    self.link.measure(bytes, took, waited);
+                    self.link.measure(bytes, took, waited, self.fresh.take().map(|at| at.elapsed()));
+                    let asked_whole = self.c.last_answered_all();
+                    if asked_whole {
+                        self.link.whole(bytes);
+                    }
                     match self.settling {
                         // (The picture we asked for whole says nothing of the others.)
-                        Settling::Done if !self.c.last_answered_all() => self.link.update(bytes, self.c.last_area(), took, waited),
+                        Settling::Done if !asked_whole => self.link.update(bytes, self.c.last_area(), took, waited),
                         Settling::Updates(left) => self.settling = if left > 1 { Settling::Updates(left - 1) } else { Settling::Done },
                         _ => {}
                     }

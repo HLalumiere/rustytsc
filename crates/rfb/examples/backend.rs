@@ -321,7 +321,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         println!("there and back: {} ms", stats.rtt_ms);
     }
     if stats.bandwidth_kbps > 0 {
-        println!("link: {} kbit/s, by the updates we waited for", stats.bandwidth_kbps);
+        println!("link: {} kbit/s, by how the updates arrived", stats.bandwidth_kbps);
     }
     let canvas = canvas.lock().unwrap();
     println!("desktop at the end: {}×{}", canvas.width, canvas.height);
