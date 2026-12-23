@@ -46,6 +46,10 @@
 #     server's password;
 #   - closing the window ends the session with exit 0; a server that goes away ends it
 #     with a sentence; a port nobody listens on fails with one, and exit 1;
+#   - a server that stands still (Xvnc stopped, not ended) is given up after nine
+#     seconds of nothing, with "Reconnecting to …" over the picture; once it goes on the
+#     session is back at the first attempt, signed in with the password it had, the
+#     picture the server's and the mouse ours again;
 #   - a session that isn't encrypted says so: in the log, in the password's question and
 #     in the window's title;
 #   - the sign-in: a wrong password from the runner's pipe is the server's "no" (exit 1);

@@ -1,9 +1,9 @@
 # Live test groups
 
-The whole live test in run order: 105 groups, one connection each. Each group lists the cases that need you, by title: the runner shows what to check in each, with the steps where they aren't obvious. The other 58 cases are **automatic**: the runner judges them from the log. The setup of each group is in [`tests/live/cases.toml`](../tests/live/cases.toml); [LIVE-TESTS.md](LIVE-TESTS.md) has the design. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
+The whole live test in run order: 107 groups, one connection each. Each group lists the cases that need you, by title: the runner shows what to check in each, with the steps where they aren't obvious. The other 60 cases are **automatic**: the runner judges them from the log. The setup of each group is in [`tests/live/cases.toml`](../tests/live/cases.toml); [LIVE-TESTS.md](LIVE-TESTS.md) has the design. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
 
 ## How a group runs
-- The runner prints `=== Group N/105: <name> ===` and connects once. The session's output goes to its log; only the certificate question and sign-in prompts show in the terminal.
+- The runner prints `=== Group N/107: <name> ===` and connects once. The session's output goes to its log; only the certificate question and sign-in prompts show in the terminal.
 - **The test panel**, at the top right of the session window, shows each case's checks, the steps (–) before what to see (→):
   1. go through them, then click **Done** (D5: **Sample CPU**);
   2. the automatic checks show: click **Pass**, **Fail**, **Skip** or **Retry**.
@@ -529,7 +529,7 @@ The whole live test in run order: 105 groups, one connection each. Each group li
 ## 89. `vnc-desktop`: a VNC desktop in a 1280×800 window
 - On the VNC server you named. Setup: a 1280×800 window, `--allow=clipboard`, `--debug=vnc`.
 - About 15 minutes.
-- Without anyone, against Xvnc: scripts/vnc-smoke.sh: the picture by pixel, the pointer and keys, text both ways, sizes, the pointer's shapes, the quality going down through a slowed connection; scripts/rfb-servers.sh: updates that come with no request, held to what is shown, and the quality down and up again as a relay's speed changes.
+- Without anyone, against Xvnc: scripts/vnc-smoke.sh: the picture by pixel, the pointer and keys, text both ways, sizes, the pointer's shapes, the quality going down through a slowed connection, and the session back by itself after Xvnc stood still (stopped, then let go on); scripts/rfb-servers.sh: updates that come with no request, held to what is shown, the quality down and up again as a relay's speed changes, and a stopped Xvnc given up and found again.
 - Needs you, in order:
   1. **V2** A VNC server signs in, and the window says how safe the session is
   2. **V3** The picture keeps up and stays exact
@@ -539,6 +539,7 @@ The whole live test in run order: 105 groups, one connection each. Each group li
   6. **V7** The pointer takes the server's shapes
   7. **V23** Updates as the server has them, and the trip there and back measured
   8. **V24** The picture's quality follows the connection
+  9. **V25** The network drops, and the VNC session comes back by itself
 
 ## 90. `vnc-wrong-password`: a wrong VNC password
 - On the VNC server you named, which must ask for a password.
@@ -614,7 +615,17 @@ The whole live test in run order: 105 groups, one connection each. Each group li
 - Needs you, in order:
   1. **V22** A QEMU or Proxmox console: keys by scancode, the guest's sizes
 
-## 105. `decoder-fallback`: the hardware decoder fails mid-stream
+## 105. `vnc-reconnect`: a VNC connection that goes silent, and comes back
+- On the test server: the runner's own Xvnc. Setup: `--debug=vnc`, `--test-drop=silent:5` (five seconds in, nothing comes from the server any more).
+- Automatic: the session gives the connection up after nine seconds of nothing, and is back at the first attempt.
+- Without anyone: scripts/live-smoke.sh runs it.
+
+## 106. `vnc-reconnect-off`: reconnecting turned off for a VNC connection
+- On the test server: the runner's own Xvnc. Setup: as above, with `--set=autoreconnection enabled:i:0`.
+- Automatic: the session ends with the reason, and nothing is tried again.
+- Without anyone: scripts/live-smoke.sh runs it.
+
+## 107. `decoder-fallback`: the hardware decoder fails mid-stream
 - Setup: a 1600×900 window, `--decoder=vaapi`, `--stats`. Needs a GPU decoding with VA-API, on bare metal, and sudo: you reset the GPU, so this group runs last.
 - Needs you, in order:
   1. **D10** The picture recovers when the hardware decoder fails

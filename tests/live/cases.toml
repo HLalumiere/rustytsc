@@ -2623,7 +2623,7 @@ title = "The network drops, and the VNC session comes back by itself"
 require_log = ["reconnecting: attempt 1 of 20", "reconnected"]
 forbid_log = ["asking again"]
 expect = [
-    { see = "Within ten seconds or so the window says \"Reconnecting to …\", with the attempt's number, over the desktop as it last was.", do = ["Cut the network between here and the server, not the server itself: Wi-Fi off, the cable out, the VPN down."] },
+    { see = "Within ten seconds or so, \"Reconnecting to …\" shows over the desktop as it last was.", do = ["Cut the network between here and the server: Wi-Fi off, the cable out, or the VPN down."] },
     { see = "The desktop is back by itself, as you left it, and no password was asked for.", do = ["After twenty seconds, bring the network back."] },
     "The mouse and the keyboard work there again, and text still copies both ways.",
 ]
@@ -2910,7 +2910,7 @@ args = ["/w:1024", "/h:768", "--debug=vnc", "--test-drop=silent:5"]
 require_log = ["TCP socket(s) to the server hear nothing more", "vnc: nothing came from the server for 9 seconds, nor when it was asked", "reconnecting: attempt 1 of 20", "vnc: signed in again", "reconnected"]
 forbid_log = ["reconnecting: attempt 2 of"]
 auto = true
-expect = ["Five seconds in, nothing comes from the server any more; the session notices, says so, and is back by itself with the password it had."]
+expect = ["Nothing comes from the server from five seconds in: the session notices, and is back by itself."]
 
 [[case]]
 id = "V27"
