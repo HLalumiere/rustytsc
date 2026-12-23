@@ -159,6 +159,8 @@ pub struct Confirmed {
     pub continuous: bool,
     /// The server takes PointerEvents with a second mask: "forward" may be sent.
     pub extended_buttons: bool,
+    /// The server has sound (QEMU's audio), and was asked for it.
+    pub audio: bool,
 }
 
 /// Screens a desktop of this size can have: each inside it, each number once.

@@ -32,6 +32,9 @@ pub mod encoding {
     pub const POINTER_MOTION: i32 = -257;
     /// QEMU's extended key event: keys by their scancodes.
     pub const QEMU_KEY: i32 = -258;
+    /// QEMU's audio: we can take the server's sound. Asked for only where the caller
+    /// wants it ([`crate::Options::audio`]).
+    pub const QEMU_AUDIO: i32 = -259;
     /// The keyboard's lights.
     pub const LED_STATE: i32 = -261;
     /// The desktop's size and its screens, and SetDesktopSize to change them.
@@ -151,6 +154,19 @@ pub fn continuous_updates(enable: bool, x: u16, y: u16, width: u16, height: u16)
     m
 }
 
+/// QEMU's audio message, to have the server's sound sent (operation 0) or no longer
+/// (1): "QEMU Audio Client Message".
+pub fn qemu_audio(enable: bool) -> [u8; 4] {
+    [255, 1, 0, u8::from(!enable)]
+}
+
+/// QEMU's audio message that names the samples' format (operation 2): `format` as the
+/// text numbers them (3 is 16 bits, signed), 1 or 2 channels, samples a second.
+pub fn qemu_audio_format(format: u8, channels: u8, rate: u32) -> [u8; 10] {
+    let r = rate.to_be_bytes();
+    [255, 1, 0, 2, format, channels, r[0], r[1], r[2], r[3]]
+}
+
 /// QEMU's extended key event ("QEMU Extended Key Event Message"): a key by its XT
 /// scancode, one byte, a key of the extended set (the 0xe0 ones) with its high bit set;
 /// and its keysym, 0 when unknown. The down flag has two bytes here.
@@ -229,6 +245,8 @@ mod tests {
         assert_eq!(set_desktop_size(800, 600, &[]), [251, 0, 3, 0x20, 2, 0x58, 0, 0]);
         // The specification's own examples: "a" pressed, and the right arrow (0xe0 0x4d).
         assert_eq!(qemu_key(0x61, 0x1e, true), [255, 0, 0, 1, 0, 0, 0, 0x61, 0, 0, 0, 0x1e]);
+        assert_eq!((qemu_audio(true), qemu_audio(false)), ([255, 1, 0, 0], [255, 1, 0, 1]));
+        assert_eq!(qemu_audio_format(3, 2, 48_000), [255, 1, 0, 2, 3, 2, 0, 0, 0xbb, 0x80]);
         assert_eq!(qemu_key(0xff53, 0xcd, false), [255, 0, 0, 0, 0, 0, 0xff, 0x53, 0, 0, 0, 0xcd]);
         assert_eq!(encoding::EXTENDED_CLIPBOARD.to_be_bytes(), [0xc0, 0xa1, 0xe5, 0xce]);
         // A fence: the type, three bytes of padding, the flags, the length, the bytes.

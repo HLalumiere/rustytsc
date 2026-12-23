@@ -69,6 +69,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "audio"
+path = "fuzz_targets/audio.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "h264"
 path = "fuzz_targets/h264.rs"
 test = false

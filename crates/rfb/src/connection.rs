@@ -1,4 +1,5 @@
 //! A connection after the handshake: the server's messages in, as events; ours out.
+use crate::audio::{self, Audio};
 use crate::client::{self, encoding, fence};
 use crate::clipboard::{self, Clip, Formats};
 use crate::decode::{self, Decoded};
@@ -94,6 +95,9 @@ pub enum Event {
     /// went with, and of its flags those the server knows. (A fence of the server's
     /// that wants an answer has had it, and is no event.)
     Fence { flags: u32, payload: Vec<u8> },
+    /// The server's sound (QEMU's audio), where it was asked for: that it was, a
+    /// stream's start and end, and its samples.
+    Audio(Audio),
     /// A rectangle of H.264 couldn't be decoded, in a context that could until now,
     /// and why: it wasn't drawn, and what its context shows may be wrong until the
     /// server sends it a whole picture. The next request is for all of the picture.
@@ -167,6 +171,8 @@ pub struct Connection<S> {
     video: Option<decode::h264::Contexts>,
     /// Pictures that have planes go to the GPU as those ([`Options::planes`]).
     planes: bool,
+    /// The sound wanted of a server that has it ([`Options::audio`]).
+    audio: Option<audio::Format>,
     /// The encodings asked for, in their order.
     asked: Vec<i32>,
     /// What goes with every SetEncodings after the encodings: the pseudo-encodings.
@@ -215,6 +221,10 @@ impl<S: Read + Write> Connection<S> {
             extras.extend([encoding::CURSOR_ALPHA, encoding::CURSOR]);
         }
         extras.extend(pseudo::PSEUDO);
+        let audio = opts.audio.filter(|format| format.valid());
+        if audio.is_some() {
+            extras.push(encoding::QEMU_AUDIO);
+        }
         let asked = ordered(opts.encoding, opts.video.is_some());
         let levels = Levels { jpeg: opts.jpeg, compress: opts.compress };
         wire.send(&client::set_encodings(&list(&asked, &extras, levels)))?;
@@ -232,6 +242,7 @@ impl<S: Read + Write> Connection<S> {
             tight: decode::tight::Tight::new(opts.jpeg.is_some()).with_planes(opts.planes),
             video: opts.video.map(decode::h264::Contexts::new),
             planes: opts.planes,
+            audio,
             asked,
             extras,
             levels,
@@ -650,6 +661,32 @@ impl<S: Read + Write> Connection<S> {
                         }
                         self.wire.send(&client::fence(flags & fence::KNOWN, &payload))?;
                     }
+                    // "QEMU Audio Server Message", from a server that was asked for its
+                    // sound: a stream begins or ends, or its samples.
+                    Some(255) if self.confirmed.audio => {
+                        const WHAT: &str = "a message of QEMU's audio";
+                        let kind = self.wire.u8(WHAT)?;
+                        if kind != 1 {
+                            return protocol(format!("a QEMU message of kind {kind}, where 1 (audio) is the one a server sends"));
+                        }
+                        let event = match self.wire.u16(WHAT)? {
+                            0 => Audio::End,
+                            1 => Audio::Begin,
+                            2 => {
+                                let length = self.wire.u32(WHAT)? as usize;
+                                let frame = self.audio.map_or(1, audio::Format::frame);
+                                if length > audio::MAX_DATA {
+                                    return protocol(format!("{length} bytes of sound in one message, where {} are the most rustytsc takes", audio::MAX_DATA));
+                                }
+                                if !length.is_multiple_of(frame) {
+                                    return protocol(format!("{length} bytes of sound, which aren't whole samples of {frame} bytes for all the channels"));
+                                }
+                                Audio::Data(audio::samples(&self.wire.text(length, length, WHAT)?))
+                            }
+                            other => return protocol(format!("a QEMU audio message with operation {other}, where 0 (end), 1 (begin) and 2 (data) are the three there are")),
+                        };
+                        return Ok(Some(Event::Audio(event)));
+                    }
                     Some(t) => {
                         return protocol(format!("a message of type {t}, which is none of RFB's own and of no extension it confirmed"));
                     }
@@ -776,6 +813,17 @@ impl<S: Read + Write> Connection<S> {
                 }
                 // "QEMU Extended Key Event": the server takes keys by their scancodes.
                 encoding::QEMU_KEY => self.confirmed.key_codes = true,
+                // "QEMU Audio": the server has sound. It is asked for now, in our
+                // format, the first time the server says so (QEMU says so again after
+                // every SetEncodings, and takes a second asking for a mistake).
+                encoding::QEMU_AUDIO => {
+                    if let Some(format) = self.audio.filter(|_| !self.confirmed.audio) {
+                        self.wire.send(&client::qemu_audio_format(audio::S16, format.channels, format.rate))?;
+                        self.wire.send(&client::qemu_audio(true))?;
+                        self.confirmed.audio = true;
+                        self.pending.push_back(Event::Audio(Audio::Asked(format)));
+                    }
+                }
                 // "ExtendedMouseButtons": the server takes a second mask of buttons.
                 encoding::EXTENDED_MOUSE_BUTTONS => self.confirmed.extended_buttons = true,
                 // "QEMU Pointer Motion Change": 1 for a mouse that takes the pointer's
