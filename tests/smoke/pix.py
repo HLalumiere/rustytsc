@@ -12,6 +12,9 @@ python3, no PIL. Boxes are X0 Y0 X1 Y1 in the picture's pixels, X1 and Y1 left o
       the share of black pixels (every channel under 16) is MAXFRAC or less
   pix.py FILE at X Y
       prints the pixel there as "R G B"
+  pix.py FILE differs X0 Y0 X1 Y1 OTHER TOL MINCOUNT
+      at least MINCOUNT pixels of the box differ from the same ones of the picture OTHER
+      (of the same size) by more than TOL on some channel
 
 The checks exit 0 when they hold, 1 when they don't (printing what they found), 2 on a
 bad picture or arguments.
@@ -94,6 +97,18 @@ def main():
             ok = total - close >= int(args[8])
             print(f"{total - close} of {total} pixels differ from {ref} by more than {tol}")
         sys.exit(0 if ok else 1)
+    if cmd == "differs":
+        w2, h2, other = load(args[4])
+        if (w2, h2) != (w, h):
+            die(f"{args[4]} is {w2}x{h2}, not {w}x{h}")
+        tol = int(args[5])
+        count = 0
+        for y in range(y0, y1):
+            for x in range(x0, x1):
+                i = (y * w + x) * 3
+                count += any(abs(px[i + c] - other[i + c]) > tol for c in range(3))
+        print(f"{count} of {(x1 - x0) * (y1 - y0)} pixels differ by more than {tol}")
+        sys.exit(0 if count >= int(args[6]) else 1)
     if cmd == "icon":
         found = [(x, y) for y in range(y0, y1) for x in range(x0, x1) if pixel(x, y)[2] - pixel(x, y)[0] > 40]
         if not found:

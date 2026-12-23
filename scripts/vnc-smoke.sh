@@ -16,7 +16,11 @@
 #   - the pointer and its buttons arrive where the window was clicked;
 #   - keys arrive as what they type in our layout: a letter, with Shift, a dead key as
 #     the dead key it is, AltGr's level (on a second keyboard with the "us(intl)"
-#     layout), and Caps Lock turning the server's lock once, on and off;
+#     layout), and Caps Lock turning the server's lock once, on and off; a server that
+#     takes the key itself (QEMU's key event, by scancode: Xvnc with RawKeyboard) gets the
+#     key that was pressed, whatever our layout types with it;
+#   - the pointer is drawn here in the server's shape, and changes with it, while the
+#     server's picture has none;
 #   - text copied on either side can be pasted on the other;
 #   - sizes: a server that takes none has its desktop scaled to the window, and the
 #     session says why; one that does gets the window's size once it says so, and again
@@ -34,8 +38,8 @@
 #     whole picture is cut over the two;
 #   - settings: a session that only looks ("vnc view only") says so in its title and
 #     sends no click, key, size or clipboard of ours, while the server's picture and
-#     clipboard still come; a quality, the server's own pointer in the picture and a
-#     clipboard kept apart are taken from the file; without the GPU (--renderer=shm)
+#     clipboard still come; a quality, the server's own pointer in the picture (there
+#     with ours away) and a clipboard kept apart are taken from the file; without the GPU (--renderer=shm)
 #     the picture, the pointer and a new size are as with it; --check names a VNC file's
 #     server and its own settings, and of the rest only what VNC has; a file from
 #     elsewhere asks before it connects, for the clipboard alone; --forget removes the
@@ -334,6 +338,10 @@ if start_session win "$W/win.rustytsc"; then
     # xev's input method then says what the two made: the "é", in an event of its own.
     since "$W/xev.log" "$TYPED_MARK" | grep -q "keycode 0 (keysym 0xe9, eacute)" && pass "and the program there makes its letter of the two (eacute)" || fail "xev composed no eacute from the dead key and the e"
     VK_SYMBOLS='pc+us(intl)+inet(evdev)' typed "AltGr and a key: what the two type here" "+ISO_Level3_Shift +EuroSign -EuroSign -ISO_Level3_Shift " +100 m128 s100 +6 -6 m0 -100
+    # A French keyboard has its "a" where this server's layout has the "q" (key 16). The
+    # key goes with what it types and with its scancode (QEMU's key event, which Xvnc
+    # takes); this server goes by what it types.
+    VK_SYMBOLS='pc+fr+inet(evdev)' typed "a key of another layout arrives as what it types here" "+a -a " +16 -16
     # Caps Lock: its key and then our lock's state reach the server; its lock turns once.
     caps() { on_x xset q | grep -o "Caps Lock: *o[nf]*" | awk '{ print $NF }'; }
     [ "$(caps)" = off ] || fail "the server's Caps Lock is on before the test"
@@ -536,6 +544,21 @@ if signed_in tls-asked; then
 fi
 stop_server
 
+# --- Keys by scancode ------------------------------------------------------------------------
+# A server that goes by the key pressed (Xvnc with RawKeyboard, as QEMU does for its
+# guest): the same key of the French keyboard is the "q" of the server's own layout.
+start_server -AcceptSetDesktopSize=0 -SecurityTypes VncAuth -PasswordFile "$W/passwd" -RawKeyboard=1 || { stop; exit 2; }
+if start_session raw "$W/win.rustytsc"; then
+    sleep 1.5
+    window_box
+    tap $(at 120 150)
+    sleep 0.5
+    VK_SYMBOLS='pc+fr+inet(evdev)' typed "a server that takes scancodes gets the key that was pressed, whatever it types here" "+q -q " +16 -16
+    typed "and a key of our own layout, the same" "+Shift_L +B -B -Shift_L " +42 m1 +48 -48 m0 -42
+    end_session 0
+fi
+stop_server
+
 # --- Sizes: the desktop follows the window, where the server takes a size -------------------
 start_server -SecurityTypes VncAuth -PasswordFile "$W/passwd" || { stop; exit 2; }
 # As sway makes a new window, as large as the output: the desktop takes that size, and
@@ -649,20 +672,6 @@ if start_session look "$W/look.rustytsc"; then
     fi
     end_session 0
 fi
-# The picture as JPEG, the pointer drawn by the server, the clipboard kept apart.
-file_with plain "vnc quality:i:5" "vnc local cursor:i:0" "redirectclipboard:i:0"
-if start_session plain "$W/plain.rustytsc"; then
-    has "vnc: the sign-in whatever the server offers; the picture as JPEG where the server likes, quality 5 of 9; the pointer drawn by the server, into the picture; the clipboard not shared" && pass "the file's quality, pointer and clipboard are the session's" || { fail "the trace on the picture, the pointer and the clipboard:"; grep -a "vnc: the picture" "$LOG"; }
-    sleep 1
-    window_box
-    point 600 100
-    sleep 1
-    picture plain
-    check "with a quality asked for, the picture is the server's still" $PIX "$W/plain.ppm" near $(box 410 310 690 490) $RED 12 0.95
-    check "the server draws its pointer into the picture, where ours is" $PIX "$W/plain.ppm" far $(box 588 88 624 124) $BLUE 12 12
-    has "the clipboard is ready" && fail "the clipboard was made ready, though it isn't shared" || pass "a clipboard that isn't shared is never made ready"
-    end_session 0
-fi
 # Without the GPU: the same steps, drawn on the session's own copy of the desktop.
 if start_session shm "$W/win.rustytsc" --renderer=shm; then
     sleep 1
@@ -672,7 +681,6 @@ if start_session shm "$W/win.rustytsc" --renderer=shm; then
     picture shm
     check "without the GPU: the desktop's colour fills the window" $PIX "$W/shm.ppm" near $(box 0 0 $DW $DH) $BLUE 6 0.70
     check "the red rectangle is where the server has it" $PIX "$W/shm.ppm" near $(box 410 310 690 490) $RED 6 0.95
-    check "the pointer's shape is ours to draw: none in the picture" $PIX "$W/shm.ppm" near $(box 588 88 624 124) $BLUE 6 1.0
     XM=$(mark "$W/xev.log")
     tap $(at 120 150)
     sleep 1
@@ -715,6 +723,73 @@ LOG=$W/forgotten.log
 setsid timeout 60 "$BIN/rustytsc-session" "$W/win.rustytsc" --trust-file --debug=vnc < /dev/null > "$LOG" 2>&1
 rc=$?
 ! has "signed in to the remote computer" && ! has "with the saved password" && pass "and the next session, with nobody to ask, has none to sign in with (exit $rc)" || { fail "after --forget the session still signed in"; tail -3 "$LOG"; }
+# The pointer in the server's shape, drawn here: what a connection has unless its file
+# says otherwise. Xvnc's desktop starts with no pointer of its own, so its root window
+# is given one, and then another: each is seen here, where our pointer is. That it is
+# ours, and not in the server's picture: once our pointer is out of the window (the
+# server's stays where it was), none is left. A picture of a headless output can't tell
+# otherwise: our pointer is drawn into its frames, with grim's -c and without. With the
+# GPU and without. (Last on this server: its pointer stays.)
+shapes() { grep -ac "^cursor: [0-9.]* s: new " "$LOG"; }
+# new_shape COUNT: a shape more than COUNT has arrived, within 5 s.
+new_shape() {
+    local i
+    for i in $(seq 25); do [ "$(shapes)" -gt "$1" ] && return 0; sleep 0.2; done
+    return 1
+}
+# The desktop is the size the sessions above left it: places are counted in it.
+desk_size() { IFS=x read -r DW DH <<< "$(desk)"; }
+# out_of_window: our pointer beside the session's window, on nothing of ours.
+out_of_window() { timeout 20 "$W/vp" "$SWAY_W" "$SWAY_H" $(( WX > 20 ? WX - 10 : WX + WW + 10 )) $(( WY + 10 )) 272 0; }
+for how in "" --renderer=shm; do
+    name=shape${how:+-shm}
+    start_session "$name" "$W/win.rustytsc" --debug=cursor $how || continue
+    sleep 1
+    window_box
+    desk_size
+    n=$(shapes)
+    on_x xsetroot -cursor_name pirate
+    point 560 130
+    point 600 100
+    new_shape "$n" && grep -aqE "^cursor: [0-9.]+ s: show [0-9]+, shown" "$LOG" && pass "${how:+without the GPU: }the server's pointer shape arrives, and is the one shown" \
+        || { fail "${how:+without the GPU: }no shape from the server, or it isn't shown"; grep -a "^cursor:" "$LOG" | tail -4; }
+    sleep 0.5
+    grim -c -t ppm -o HEADLESS-1 "$W/$name-c.ppm"
+    check "the pointer is seen here, where ours is" $PIX "$W/$name-c.ppm" far $(box 580 80 640 140) $BLUE 12 12
+    n=$(shapes)
+    on_x xsetroot -cursor_name heart
+    new_shape "$n" && pass "another pointer on the server is a new shape here" || fail "no new shape after the server's pointer changed"
+    sleep 0.5
+    grim -c -t ppm -o HEADLESS-1 "$W/$name-c2.ppm"
+    check "and the pointer seen here is the new one" $PIX "$W/$name-c2.ppm" differs $(box 580 80 640 140) "$W/$name-c.ppm" 12 20
+    out_of_window
+    sleep 2
+    picture "$name"
+    check "our pointer out of the window, none is left: the server's picture has no pointer in it" $PIX "$W/$name.ppm" near $(box 580 80 640 140) $BLUE 12 1.0
+    end_session 0
+done
+# The picture as JPEG, the pointer drawn by the server, the clipboard kept apart. The
+# server's pointer (the last one above) is in its picture now: it stays where it was
+# when ours is out of the window.
+file_with plain "vnc quality:i:5" "vnc local cursor:i:0" "redirectclipboard:i:0"
+if start_session plain "$W/plain.rustytsc"; then
+    has "vnc: the sign-in whatever the server offers; the picture as JPEG where the server likes, quality 5 of 9; the pointer drawn by the server, into the picture; the clipboard not shared" && pass "the file's quality, pointer and clipboard are the session's" || { fail "the trace on the picture, the pointer and the clipboard:"; grep -a "vnc: the picture" "$LOG"; }
+    sleep 1
+    window_box
+    desk_size
+    point 560 130
+    point 600 100
+    sleep 1
+    picture plain
+    check "with a quality asked for, the picture is the server's still" $PIX "$W/plain.ppm" near $(box 410 310 690 490) $RED 12 0.95
+    out_of_window
+    sleep 2
+    picture plain-out
+    check "the server draws its pointer into the picture: it stays there with ours out of the window" $PIX "$W/plain-out.ppm" far $(box 580 80 640 140) $BLUE 12 12
+    has "the clipboard is ready" && fail "the clipboard was made ready, though it isn't shared" || pass "a clipboard that isn't shared is never made ready"
+    end_session 0
+fi
+DW=800 DH=600
 stop_server
 
 # --- Several monitors -------------------------------------------------------------------------
