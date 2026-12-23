@@ -3,7 +3,7 @@
 - Finished work, as it was recorded, is in [archive](archive): [M0 to M3 and the live test suite](archive/STATUS-M0-M3.md), [M4 and M5](archive/STATUS-M4-M5.md) (redirection, RemoteApp, sign-in, UDP, auto-reconnect, the command line), [the app, P1 to P4](archive/STATUS-APP-P1-P4.md), [P5 and P6](archive/STATUS-APP-P5-P6.md) (tabs, windows of the app, the test server), [reviews and audits](archive/STATUS-REVIEWS.md).
 
 ## Where it stands
-Main is at 1.2.2; the latest release is 1.0.2, the second, after 1.0.0 (both 2026-12-21; semantic versioning: PLAN.md, "Versions"). M0 to M3 are done. Of M4, sound, the microphone, the clipboard, drives, printers, cameras, USB devices and a fixed location are done; of M5, RemoteApp, signed files, saved credentials, auto-reconnect and UDP. The app: the dialog, one instance per user, the encrypted directory and the manager (P1 to P4) are done, and so are sessions in tabs and in windows of the app (P5) and moving a session between a tab, a window and full screen (P6), but for the checks listed below.
+Main is at 1.2.3; the latest release is 1.0.2, the second, after 1.0.0 (both 2026-12-21; semantic versioning: PLAN.md, "Versions"). M0 to M3 are done. Of M4, sound, the microphone, the clipboard, drives, printers, cameras, USB devices and a fixed location are done; of M5, RemoteApp, signed files, saved credentials, auto-reconnect and UDP. The app: the dialog, one instance per user, the encrypted directory and the manager (P1 to P4) are done, and so are sessions in tabs and in windows of the app (P5) and moving a session between a tab, a window and full screen (P6), but for the checks listed below.
 
 ## Left to do
 On this machine:
@@ -44,9 +44,9 @@ Open from the security audit of 2026-12-02 ([archive](archive/STATUS-REVIEWS.md#
 - Remote audio crackling ([issue #1](https://github.com/HLalumiere/rustytsc/issues/1)) is fixed by our own rdpsnd device (see "M4 audio diagnosis" and PLAN.md, "Audio playback").
 - Left open by the user (2026-12-20): the manager's "Save as a File…" (then "Save as .rdp File…") records the file it writes as rustytsc's own, so an entry that came from someone else's file, exported and imported again, signs in with the directory's saved accounts again. Recording such an export as trusted by answer would close it.
 
-## VNC ahead of the others: V6 (begun 2026-12-22)
+## VNC ahead of the others: V6 (begun 2026-12-22; step 1 merged as 1.2.3)
 The sixth phase of [PROTOCOLS-PLAN.md](PROTOCOLS-PLAN.md), in eight steps listed there under "V6", each a branch and a patch merge of its own.
-- **Step 1, pacing, is built on the branch v6-pacing (not merged):** a server that has ContinuousUpdates (TigerVNC) sends its updates as they come, with no request for each; it is held to what the window shows by what we read (three frames may wait to be shown), and sends nothing off screen. The trip there and back is measured with a fence where the server has fences, and is the statistics' "round trip". Other servers are asked for each update as before.
+- **Step 1, pacing, merged 2026-12-22 as 1.2.3** (branch `v6-pacing`, deleted): a server that has ContinuousUpdates (TigerVNC) sends its updates as they come, with no request for each; it is held to what the window shows by what we read (three frames may wait to be shown), and sends nothing off screen. The trip there and back is measured with a fence where the server has fences, and is the statistics' "round trip". Other servers are asked for each update as before.
 - **Checked:** 857 unit tests and clippy; `scripts/smoke.sh --jobs 4`, all 20 scripts (rfb-servers 130 checks, with its new case `pacing` against Xvnc; vnc 175; launcher 276); CodeQL on the branch, no open alert.
 - **Live case V23** (group `vnc-desktop`): the round trip in the statistics, a video that doesn't fall behind, and the picture at once after a minimize. Not run.
 - **Not checked:** a slow link (step 2 brings a slowed loopback), and TurboVNC or any other server with these extensions.

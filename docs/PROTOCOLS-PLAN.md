@@ -1508,7 +1508,7 @@ comparison figures:
 **Steps, each a branch and a patch merge of its own, every test passing** (ordered by
 what builds on what: the measured link first, the figures last):
 1. **Pacing over Fence and ContinuousUpdates**, and the trip there and back measured.
-   *Built, on the branch v6-pacing: see Progress.*
+   *Merged 2026-12-22 as 1.2.3: see Progress.*
 2. **Quality and compression following the link:** the bandwidth measured from how the
    updates arrive, the levels sent again with SetEncodings when the link changes, the
    file's settings as the ceiling. Checked against the strict server (the levels it is
@@ -1532,7 +1532,7 @@ what builds on what: the measured link first, the figures last):
    "better".
 
 **Progress**
-- **Step 1, pacing** (2026-12-22, branch v6-pacing):
+- **Step 1, pacing** (2026-12-22, merged as 1.2.3; branch v6-pacing, deleted):
   - **In the crate:** ClientFence and ServerFence (type 248), EnableContinuousUpdates
     and EndOfContinuousUpdates (150), their pseudo-encodings (-312, -313) asked for
     always, and `Confirmed::fence` and `continuous`, which each send checks.
