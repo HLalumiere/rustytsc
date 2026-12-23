@@ -1529,7 +1529,7 @@ what builds on what: the measured link first, the figures last):
    (encoding 50) through `crates/media`; the sharp filter for a scaled desktop.
    Checked by pictures against the CPU's (the encodings' checks, with a tolerance for
    JPEG), recorded streams, and frame times.
-   *Begun 2026-12-23 on the branch v6-graphics (JPEG on the GPU built): see Progress.*
+   *Merged 2026-12-23 as 1.2.9: see Progress.*
 6. **QEMU's audio** through `crates/audio`. Checked against the strict server playing a
    tone into the test sink; against QEMU by a live case.
 7. **QEMU's heads as one session**, after the probe of where each head's pointer lands.
@@ -1803,7 +1803,7 @@ what builds on what: the measured link first, the figures last):
     relative mouse and a guest that draws its pointer through the "Cursor" encoding,
     nothing says where that pointer is, so a locked pointer may show none; a guest
     with a tablet, which is what QEMU's manuals advise, has no such trouble.
-- **Step 5, graphics** (built 2026-12-23 on the branch v6-graphics, not merged):
+- **Step 5, graphics** (merged 2026-12-23 as 1.2.9; the branch v6-graphics, deleted):
   - **JPEG on the GPU** (built). A JPEG picture in a Tight or TightPNG rectangle goes
     to the GPU as its own planes: the brightness of every pixel, and the two colour
     planes as the picture holds them, whole or halved across, down or both (4:4:4,
