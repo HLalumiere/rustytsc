@@ -1,9 +1,9 @@
 # Live test groups
 
-The whole live test in run order: 108 groups, one connection each. Each group lists the cases that need you, by title: the runner shows what to check in each, with the steps where they aren't obvious. The other 60 cases are **automatic**: the runner judges them from the log. The setup of each group is in [`tests/live/cases.toml`](../tests/live/cases.toml); [LIVE-TESTS.md](LIVE-TESTS.md) has the design. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
+The whole live test in run order: 110 groups, one connection each. Each group lists the cases that need you, by title: the runner shows what to check in each, with the steps where they aren't obvious. The other 60 cases are **automatic**: the runner judges them from the log. The setup of each group is in [`tests/live/cases.toml`](../tests/live/cases.toml); [LIVE-TESTS.md](LIVE-TESTS.md) has the design. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
 
 ## How a group runs
-- The runner prints `=== Group N/108: <name> ===` and connects once. The session's output goes to its log; only the certificate question and sign-in prompts show in the terminal.
+- The runner prints `=== Group N/110: <name> ===` and connects once. The session's output goes to its log; only the certificate question and sign-in prompts show in the terminal.
 - **The test panel**, at the top right of the session window, shows each case's checks, the steps (–) before what to see (→):
   1. go through them, then click **Done** (D5: **Sample CPU**);
   2. the automatic checks show: click **Pass**, **Fail**, **Skip** or **Retry**.
@@ -631,7 +631,18 @@ The whole live test in run order: 108 groups, one connection each. Each group li
 - Needs you, in order:
   1. **V29** A QEMU guest with a relative mouse: the pointer locked
 
-## 108. `decoder-fallback`: the hardware decoder fails mid-stream
+## 108. `enlarged-desktop`: a fixed 800×600 desktop, enlarged
+- Setup: an 800×600 desktop with smart sizing, in a window.
+- Without anyone, in part: scripts/vnc-smoke.sh: a desktop at 1.5 and 2 times its size, every pixel the mean of the desktop's pixels under it.
+- Needs you: **B12** A small desktop enlarged keeps its pixels' edges
+
+## 109. `vnc-h264`: H.264 from a server that has it
+- Only when the VNC server is wayvnc, or another built on neatvnc (`wayvnc`), with its GPU features on. Setup: `vnc encoding:s:h264`, `--debug=vnc`.
+- Without anyone, against our own test server: scripts/vnc-smoke.sh: a film in H.264, held against the colours its planes mean.
+- Needs you, in order:
+  1. **V30** H.264 from a server that has it
+
+## 110. `decoder-fallback`: the hardware decoder fails mid-stream
 - Setup: a 1600×900 window, `--decoder=vaapi`, `--stats`. Needs a GPU decoding with VA-API, on bare metal, and sudo: you reset the GPU, so this group runs last.
 - Needs you, in order:
   1. **D10** The picture recovers when the hardware decoder fails

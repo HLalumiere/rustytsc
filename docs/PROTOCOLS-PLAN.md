@@ -1803,7 +1803,7 @@ what builds on what: the measured link first, the figures last):
     relative mouse and a guest that draws its pointer through the "Cursor" encoding,
     nothing says where that pointer is, so a locked pointer may show none; a guest
     with a tablet, which is what QEMU's manuals advise, has no such trouble.
-- **Step 5, graphics** (begun 2026-12-23 on the branch v6-graphics, not merged):
+- **Step 5, graphics** (built 2026-12-23 on the branch v6-graphics, not merged):
   - **JPEG on the GPU** (built). A JPEG picture in a Tight or TightPNG rectangle goes
     to the GPU as its own planes: the brightness of every pixel, and the two colour
     planes as the picture holds them, whole or halved across, down or both (4:4:4,
@@ -1828,20 +1828,90 @@ what builds on what: the measured link first, the figures last):
     protocol error ("Unimplemented colorspace mapping from Luma to BGRA", since V2):
     the decoder makes no colours of one. Now decoded as grey. TigerVNC sends none
     unless asked to; TurboVNC can.
-  - **Checked:** 902 unit tests and clippy. New: the planes' sizes and what isn't a
+  - **Checked, for JPEG:** unit tests and clippy. New: the planes' sizes and what isn't a
     picture's planes; JPEG's weights against JFIF's formulas, every value within a
     rounding; a colour between two samples; the decoder's planes made pixels against
     the decoder's own pixels, within one, for the three kinds and an odd size; what
     has no such planes (grey, another size, half a picture); Tight hands on planes
     only where asked; the connection's JPEG test both ways; planes on the CPU's
     desktop. The fuzzer's entry reads half its inputs each way. `scripts/vnc-smoke.sh`
-    (212 checks, twelve new): at quality 2 and 5 a GPU session gets TigerVNC's JPEG
+    (twelve checks): at quality 2 and 5 a GPU session gets TigerVNC's JPEG
     as planes (4:2:0 and 4:2:2, with 4:4:4 for small rectangles), a session with
     `--renderer=shm` gets pixels, and the two pictures of a still test card are the
     same within 8 of 255 for 99.9 % of the pixels (all of them, in the runs so far;
     the server encodes anew for each session).
-  - **Still to do in this step:** Open H.264 (encoding 50), the sharp filter for a
-    scaled desktop, frame times in a session.
+  - **Open H.264** (encoding 50; built). The RFB crate reads its rectangles as the
+    text has them: a length, flags and whole frames; a context for each rectangle's
+    place and size, 64 at most (the one longest without a frame gives way to a new
+    one), reset by the flags, one or all; a length of 0 is a message for the context
+    alone. The crate has no decoder: its caller brings one (`rfb::video::Video`, in
+    `Options::video`), and the encoding is asked for only where there is one. The
+    session's is `crates/media`'s, RDP's: VA-API, NVDEC or software. Every frame of a
+    rectangle is decoded, the last one shown, cut to the rectangle where the frame is
+    larger (frames come in sixteens). With a GPU it goes there as its planes, like a
+    JPEG (`Colours::Video`: BT.601 or BT.709, video's range or the whole one, as the
+    stream says; BT.601 in video's range where it says nothing, as TigerVNC's viewer
+    takes it; the colours stand on the left one of their two pixels, as H.264 has
+    them). Without one, the same arithmetic on the CPU.
+  - **Asked for after Tight** with "Encoding" on "Automatic": a server that has both
+    and goes by our order keeps to Tight, which is exact. "Encoding" has a new choice,
+    "H.264" (`vnc encoding:s:h264`), which asks for it first: wayvnc (and what else is
+    built on neatvnc) takes the first of its own encodings in the viewer's order, so
+    that is the way to get H.264 from it.
+  - **Limits of our own**, where the text has none: a rectangle's data is at most four
+    bytes for each of its pixels, or 1 MiB (more is a protocol error), and all the
+    contexts' pictures together at most twice the largest desktop.
+  - **A frame that can't be decoded** (or a frame after one, until a key frame) isn't
+    drawn; the log says so once, and all of the picture is asked for again, which has
+    a server start anew. The text recommends ignoring it and waiting, and leaves it to
+    the client.
+  - **Checked, for H.264:** the contexts (found by place and size, the 65th, the two
+    resets, the message without data, frames larger and smaller than the rectangle,
+    the limits); the encoding asked for only with a decoder, and its place in the
+    order; the session's decoder on a recorded stream (a key frame and one after it,
+    two frames in one rectangle, a frame alone that depends on a lost one); the
+    recorded sessions' dice and "one of everything" with H.264 among them; a fuzzer's
+    entry (`scripts/rfb-fuzz.sh h264`: 558,341 inputs in 90 s, nothing found).
+    `scripts/vnc-smoke.sh` (twenty checks): the strict test server plays a film
+    (`cargo run -p rfb --features testserver --example film`: x264's frames, one and
+    two to a rectangle, BT.601 and BT.709) to a session with a GPU and one without.
+    Each picture is held against the film's last frame as `tests/smoke/yuv.py` makes
+    it from the decoder's planes by the standards' own figures: every pixel within 2
+    (within 1, measured; read by the wrong standard, 5 % of the pixels would still
+    fit, by the wrong range 1 %). And against ffmpeg's own picture of it, loosely:
+    ffmpeg puts the colours between their two pixels unless told where they stand.
+  - **Not checked:** a real server that encodes H.264. None is on this machine
+    (TigerVNC 1.13's server has no such encoder). Live case V30, for wayvnc.
+  - **The sharp filter** (built). Where a desktop is drawn larger than it is (a server
+    of a fixed size, smart sizing, the moments before a server follows a resize), each
+    pixel drawn is the mean, by area, of the desktop's pixels under it: exact copies
+    of them at two and three times the size, and between those sizes an edge at most
+    one pixel wide. Plain bilinear filtering, as before, blurred every pixel into its
+    neighbours. One function in the two shaders that draw a desktop (a window's, and
+    the one that draws for the app's tabs): it moves the place the sampler reads to,
+    so the GPU's own linear blend gives that mean, at no further cost. Shrinking is
+    from mipmaps as before, and 1:1 an exact copy. RDP's desktops are drawn by the
+    same shaders, so they have it too. RemoteApp windows are drawn 1:1, by other
+    shaders, and are left alone. What is redrawn after a change was already two pixels
+    wider than the change, which covers it.
+  - **Checked, for the filter:** the place each pixel is read at, against the areas,
+    at seven scales (a unit test). `scripts/vnc-smoke.sh` (two checks): the film
+    server's 640×480 desktop, whose pattern has another colour in every pixel, in a
+    window of 960×720 and of 1280×960: every pixel within 4 of 255 of the mean of the
+    desktop's pixels under it (`tests/smoke/grid.py enlarged`). Live case B12, for
+    what text looks like.
+  - **Frame times** (this machine, a headless desktop, a 900×700 desktop with a film
+    of 30 frames a second all over it, TigerVNC's JPEG at quality 2, 5 and 8, from
+    `--debug=stats`): 50 to 54 updates a second from the server, each one on screen,
+    none waiting; drawing and handing over a frame takes 1.5 ms on average and 2.2 ms
+    at most (8 ms once, at the start). A session without a GPU shows as many. So the
+    session isn't what limits the rate here, with planes or with pixels: the decoder's
+    figures above are where the two differ. A comparison with other viewers is step
+    8's.
+  - **Checked, for the step:** 916 unit tests and clippy; all twenty smoke scripts
+    (`scripts/smoke.sh --jobs 4`: 20 of 20 in 598 s), `vnc-smoke.sh` with 234 checks;
+    the catalogue's 174 cases in 110 groups (B12 and V30 new, with a kind of server
+    for V30: `wayvnc`).
 
 ### V7. Later, each on its own
 
