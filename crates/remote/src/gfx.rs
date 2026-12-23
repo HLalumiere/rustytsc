@@ -32,6 +32,10 @@ pub enum Colours {
     /// JPEG's (JFIF): ITU-R BT.601's weights, every value from 0 to 255, a colour
     /// sample in the middle of the pixels it is for.
     Jpeg,
+    /// Video's (H.264): BT.709's weights (`hd`) or BT.601's; brightness from 16 to 235
+    /// and colour from 16 to 240, unless `full`; a colour sample for two pixels across
+    /// stands on the left one, not between them.
+    Video { hd: bool, full: bool },
 }
 
 impl Planes {
@@ -54,14 +58,30 @@ impl Planes {
     /// The conversion: red, green and blue (0 to 1) are `matrix` × (the three values,
     /// each over 255, less `offset`). The matrix by columns, as GLSL's `mat3` takes it.
     pub fn conversion(&self) -> ([f32; 9], [f32; 3]) {
-        // The weights of red and blue in brightness; green's is the rest.
-        let (kr, kb) = match self.colours {
-            Colours::Jpeg => (0.299_f32, 0.114_f32),
+        // The weights of red and blue in brightness (green's is the rest), and whether
+        // the values use their whole range.
+        let (kr, kb, full) = match self.colours {
+            Colours::Jpeg => (0.299_f32, 0.114_f32, true),
+            Colours::Video { hd: false, full } => (0.299, 0.114, full),
+            Colours::Video { hd: true, full } => (0.2126, 0.0722, full),
         };
         let kg = 1.0 - kr - kb;
-        let (to_red, to_blue) = (2.0 - 2.0 * kr, 2.0 - 2.0 * kb);
-        let matrix = [1.0, 1.0, 1.0, 0.0, -kb * to_blue / kg, to_blue, to_red, -kr * to_red / kg, 0.0];
-        (matrix, [0.0, 128.0 / 255.0, 128.0 / 255.0])
+        // Video's narrower ranges, stretched to the whole: 219 steps of brightness from
+        // 16, 224 of colour around 128.
+        let (luma, chroma, black) = if full { (1.0, 1.0, 0.0) } else { (255.0 / 219.0, 255.0 / 224.0, 16.0 / 255.0) };
+        let (to_red, to_blue) = ((2.0 - 2.0 * kr) * chroma, (2.0 - 2.0 * kb) * chroma);
+        let matrix = [luma, luma, luma, 0.0, -kb * to_blue / kg, to_blue, to_red, -kr * to_red / kg, 0.0];
+        (matrix, [black, 128.0 / 255.0, 128.0 / 255.0])
+    }
+
+    /// How far right of the middle of its pixels a colour sample stands, in samples:
+    /// a quarter where video halves the colours across, else nothing.
+    pub fn shift(&self) -> f32 {
+        if matches!(self.colours, Colours::Video { .. }) && self.across == 2 {
+            0.25
+        } else {
+            0.0
+        }
     }
 
     /// The picture as BGRA, as the GPU makes it (to a rounding): a colour between two
@@ -77,15 +97,15 @@ impl Planes {
         let (m, offset) = self.conversion();
         // Where a pixel's middle lies among the samples of a plane: the two it is
         // between, and how far from the first.
-        let place = |at: usize, step: u8, count: usize| {
-            let p = ((at as f32 + 0.5) / f32::from(step) - 0.5).clamp(0.0, (count - 1) as f32);
+        let place = |at: usize, step: u8, count: usize, shift: f32| {
+            let p = ((at as f32 + 0.5) / f32::from(step) - 0.5 + shift).clamp(0.0, (count - 1) as f32);
             let first = p.floor() as usize;
             (first, (first + 1).min(count - 1), p - first as f32)
         };
-        let columns: Vec<_> = (0..width).map(|x| place(x, self.across, cw)).collect();
+        let columns: Vec<_> = (0..width).map(|x| place(x, self.across, cw, self.shift())).collect();
         let mut bgra = Vec::with_capacity(width * height * 4);
         for row in 0..height {
-            let (top, bottom, down) = place(row, self.down, ch);
+            let (top, bottom, down) = place(row, self.down, ch, 0.0);
             for (x, &(left, right, across)) in columns.iter().enumerate() {
                 let sample = |plane: &[u8]| {
                     let at = |r: usize, c: usize| f32::from(plane[r * cw + c]);
@@ -277,6 +297,38 @@ mod tests {
     }
 
     #[test]
+    fn planes_become_the_colours_video_means() {
+        let kind = |hd, full| Planes { across: 1, down: 1, colours: Colours::Video { hd, full } };
+        let one = |k: Planes, yuv: [u8; 3]| k.to_bgra(1, 1, &yuv).unwrap();
+        let near = |ours: Vec<u8>, bgr: [u8; 3]| (0..3).all(|c| ours[c].abs_diff(bgr[c]) <= 2) && ours[3] == 255;
+        for hd in [false, true] {
+            // Video's black and white are 16 and 235; below and above are no darker
+            // and no brighter. With the whole range, 0 and 255.
+            assert_eq!(one(kind(hd, false), [16, 128, 128]), [0, 0, 0, 255]);
+            assert_eq!(one(kind(hd, false), [235, 128, 128]), [255, 255, 255, 255]);
+            assert_eq!(one(kind(hd, false), [0, 128, 128]), [0, 0, 0, 255]);
+            assert_eq!(one(kind(hd, false), [126, 128, 128]), [128, 128, 128, 255]);
+            assert_eq!(one(kind(hd, true), [126, 128, 128]), [126, 126, 126, 255]);
+        }
+        // Pure red, green and blue as each standard writes them (the published
+        // figures), back again.
+        for (hd, yuv, bgr) in [
+            (false, [81, 90, 240], [0, 0, 255]),
+            (false, [145, 54, 34], [0, 255, 0]),
+            (false, [41, 240, 110], [255, 0, 0]),
+            (true, [63, 102, 240], [0, 0, 255]),
+            (true, [173, 42, 26], [0, 255, 0]),
+            (true, [32, 240, 118], [255, 0, 0]),
+        ] {
+            assert!(near(one(kind(hd, false), yuv), bgr), "hd {hd} {yuv:?}: {:?}", one(kind(hd, false), yuv));
+        }
+        // The two standards differ: the same values are not the same colour.
+        assert_ne!(one(kind(false, false), [81, 90, 240]), one(kind(true, false), [81, 90, 240]));
+        // With the whole range and BT.601's weights, video's colours are JPEG's.
+        assert_eq!(kind(false, true).conversion(), Planes { across: 1, down: 1, colours: Colours::Jpeg }.conversion());
+    }
+
+    #[test]
     fn a_colour_between_two_samples_is_their_mean_by_distance() {
         // 4:2:0, four pixels by two: grey everywhere, one colour sample per two by two.
         // The first is blue-ish (U high), the second neutral.
@@ -288,6 +340,14 @@ mod tests {
         // one to three), 128 (the edge); both rows alike. Blue is 128 + 1.772 (U - 128).
         let expect = |u: f32| (128.0 + 1.772 * (u - 128.0)).clamp(0.0, 255.0).round() as u8;
         assert_eq!(blue[..4], [expect(228.0), expect(203.0), expect(153.0), expect(128.0)]);
+        assert_eq!(blue[..4], blue[4..]);
+        // Video's samples stand on the left pixel of their two: the first pixel has the
+        // first sample's colour whole, the second is halfway to the next. Down, they
+        // stand between their two rows, as JPEG's do.
+        let video = Planes { across: 2, down: 2, colours: Colours::Video { hd: false, full: true } };
+        assert_eq!((video.shift(), kind.shift(), Planes { across: 1, ..video }.shift()), (0.25, 0.0, 0.0));
+        let blue: Vec<u8> = video.to_bgra(4, 2, &yuv).unwrap().chunks_exact(4).map(|p| p[0]).collect();
+        assert_eq!(blue[..4], [expect(228.0), expect(178.0), expect(128.0), expect(128.0)]);
         assert_eq!(blue[..4], blue[4..]);
         // An odd width: the last column has a sample of its own.
         let yuv = [[128; 3].as_slice(), &[128, 228], &[128, 128]].concat();

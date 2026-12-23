@@ -102,7 +102,8 @@ void main() {
 /// A picture's own planes to BGRA bytes ([`GfxOp::UploadPlanes`]): the brightness of
 /// each pixel as it is, the two colour values from planes that may hold one for every
 /// second pixel, filled in by the sampler (a colour between two samples is their mean
-/// by distance; past the plane's last sample, that sample's), then
+/// by distance; past the plane's last sample, that sample's; `shift` is where video's
+/// samples stand, [`remote::Planes::shift`]), then
 /// [`remote::Planes::conversion`]'s matrix. The same arithmetic as
 /// [`remote::Planes::to_bgra`], which the tests and a session without a GPU use.
 const PLANES_FRAGMENT: &str = "#version 300 es
@@ -112,6 +113,7 @@ uniform sampler2D utex;
 uniform sampler2D vtex;
 uniform ivec2 origin;
 uniform vec2 samples;
+uniform vec2 shift;
 uniform vec2 last;
 uniform vec2 texel;
 uniform mat3 matrix;
@@ -120,7 +122,7 @@ out vec4 color;
 void main() {
     vec2 p = gl_FragCoord.xy - vec2(origin);
     float y = texelFetch(ytex, ivec2(p), 0).r;
-    vec2 c = clamp(p * samples, vec2(0.5), last) * texel;
+    vec2 c = clamp(p * samples + shift, vec2(0.5), last) * texel;
     vec3 rgb = clamp(matrix * (vec3(y, texture(utex, c).r, texture(vtex, c).r) - offset), 0.0, 1.0);
     color = vec4(rgb.b, rgb.g, rgb.r, 1.0);
 }";
@@ -161,6 +163,7 @@ struct PlanesPass {
     program: glow::Program,
     origin: Option<glow::UniformLocation>,
     samples: Option<glow::UniformLocation>,
+    shift: Option<glow::UniformLocation>,
     last: Option<glow::UniformLocation>,
     texel: Option<glow::UniformLocation>,
     matrix: Option<glow::UniformLocation>,
@@ -355,9 +358,9 @@ impl Compositor {
                 }
             }
             let at = |name: &str| gl.get_uniform_location(program, name);
-            let (origin, samples, last, texel, matrix, offset) = (at("origin"), at("samples"), at("last"), at("texel"), at("matrix"), at("offset"));
+            let (origin, samples, shift, last, texel, matrix, offset) = (at("origin"), at("samples"), at("shift"), at("last"), at("texel"), at("matrix"), at("offset"));
             let (luma, chroma) = (gl.create_texture()?, [gl.create_texture()?, gl.create_texture()?]);
-            self.planes = Some(PlanesPass { program, origin, samples, last, texel, matrix, offset, luma, chroma, luma_size: (0, 0), chroma_size: (0, 0) });
+            self.planes = Some(PlanesPass { program, origin, samples, shift, last, texel, matrix, offset, luma, chroma, luma_size: (0, 0), chroma_size: (0, 0) });
         }
         let p = self.planes.as_mut().expect("just set");
         // Scratch planes big enough for this picture (they only grow). The brightness
@@ -389,12 +392,13 @@ impl Compositor {
         gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
         let (m, off) = kind.conversion();
         let (program, chroma_size) = (p.program, p.chroma_size);
-        let (origin, samples, last, texel, matrix, offset) = (p.origin, p.samples, p.last, p.texel, p.matrix, p.offset);
+        let (origin, samples, shift, last, texel, matrix, offset) = (p.origin, p.samples, p.shift, p.last, p.texel, p.matrix, p.offset);
         self.bind_draw(gl, dst);
         gl.viewport(r.x, r.y, r.width, r.height);
         gl.use_program(Some(program));
         gl.uniform_2_i32(origin.as_ref(), r.x, r.y);
         gl.uniform_2_f32(samples.as_ref(), 1.0 / f32::from(kind.across), 1.0 / f32::from(kind.down));
+        gl.uniform_2_f32(shift.as_ref(), kind.shift(), 0.0);
         gl.uniform_2_f32(last.as_ref(), cw as f32 - 0.5, ch as f32 - 0.5);
         gl.uniform_2_f32(texel.as_ref(), 1.0 / chroma_size.0 as f32, 1.0 / chroma_size.1 as f32);
         gl.uniform_matrix_3_f32_slice(matrix.as_ref(), false, &m);

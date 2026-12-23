@@ -134,6 +134,11 @@ pub struct Picture<'a> {
     pub height: u32,
     pub planes: [&'a [u8]; 3],
     pub strides: [u32; 3],
+    /// What the stream says of its colours (its SPS): BT.709's weights (true), BT.601's
+    /// (false), or nothing.
+    pub bt709: Option<bool>,
+    /// And of its values: every one from 0 to 255 (true), or video's 16 to 235 and 240.
+    pub full_range: bool,
 }
 
 /// An H.264 decoder. One per stream (per GFX surface).
@@ -420,6 +425,15 @@ impl H264Decoder {
         let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
         let plane = |i: usize, rows: usize| std::slice::from_raw_parts(f.data[i], f.linesize[i] as usize * rows);
         let fmt = f.format;
+        // What the stream said of its colours is on the decoder's own frame (a picture
+        // copied from the GPU doesn't carry it).
+        let said = &*self.frame;
+        let bt709 = match said.colorspace {
+            sys::AVColorSpace_AVCOL_SPC_BT709 => Some(true),
+            sys::AVColorSpace_AVCOL_SPC_BT470BG | sys::AVColorSpace_AVCOL_SPC_SMPTE170M => Some(false),
+            _ => None,
+        };
+        let full_range = said.color_range == sys::AVColorRange_AVCOL_RANGE_JPEG || said.format == P::AV_PIX_FMT_YUVJ420P as i32;
         if fmt == P::AV_PIX_FMT_YUV420P as i32 || fmt == P::AV_PIX_FMT_YUVJ420P as i32 {
             if f.linesize[1] < cw as i32 || f.linesize[2] < cw as i32 {
                 return Err("bad picture layout".into());
@@ -429,6 +443,8 @@ impl H264Decoder {
                 height: h as u32,
                 planes: [plane(0, h), plane(1, ch), plane(2, ch)],
                 strides: [f.linesize[0] as u32, f.linesize[1] as u32, f.linesize[2] as u32],
+                bt709,
+                full_range,
             });
         }
         if fmt != P::AV_PIX_FMT_NV12 as i32 || f.linesize[1] < (2 * cw) as i32 {
@@ -449,6 +465,8 @@ impl H264Decoder {
             height: h as u32,
             planes: [plane(0, h), &self.u, &self.v],
             strides: [f.linesize[0] as u32, cs as u32, cs as u32],
+            bt709,
+            full_range,
         })
     }
 }
@@ -576,6 +594,38 @@ impl Drop for History {
     fn drop(&mut self) {
         HISTORY_KEPT.fetch_sub(self.counted, Ordering::Relaxed);
     }
+}
+
+/// The access units (frames) of an Annex B byte stream, in order: each from the start
+/// code of its first NAL unit to the next one's. For a caller that is given several
+/// frames in a row ([`H264Decoder::decode`] takes one). A unit begins, once the one
+/// before has a slice, at a delimiter, a parameter set, supplemental information, or a
+/// slice that starts a picture (its `first_mb_in_slice` is 0: the first bit after the
+/// NAL unit's header is set). Bytes with no start code at all are one unit.
+pub fn access_units(data: &[u8]) -> Vec<&[u8]> {
+    let mut units = Vec::new();
+    let (mut begin, mut sliced, mut at) = (0, false, 0);
+    while at + 3 < data.len() {
+        if data[at..at + 3] != [0, 0, 1] {
+            at += 1;
+            continue;
+        }
+        let kind = data[at + 3] & 0x1F;
+        let slice = matches!(kind, 1..=5);
+        let first_of_picture = slice && data.get(at + 4).is_some_and(|b| b & 0x80 != 0);
+        if sliced && (first_of_picture || matches!(kind, 6..=9 | 14..=18)) {
+            // The zero before a start code is the start code's (its four-byte form).
+            let end = if at > begin && data[at - 1] == 0 { at - 1 } else { at };
+            units.push(&data[begin..end]);
+            (begin, sliced) = (end, false);
+        }
+        sliced |= slice;
+        at += 3;
+    }
+    if begin < data.len() {
+        units.push(&data[begin..]);
+    }
+    units
 }
 
 /// True if Annex B access unit `unit` holds an IDR slice (NAL unit type 5).
@@ -774,6 +824,25 @@ mod tests {
     }
 
     #[test]
+    fn a_stream_is_cut_into_its_frames() {
+        // The test stream: the six units its delimiters mark.
+        assert_eq!(access_units(STREAM), units());
+        assert_eq!(access_units(STREAM).concat(), STREAM);
+        // Without delimiters: a parameter set or a slice that starts a picture begins
+        // the next frame; a second slice of the same picture doesn't.
+        let nal = |kind: u8, first: u8| [0, 0, 1, kind, first, 7];
+        let stream = [nal(7, 0), nal(8, 0), nal(5, 0x80), nal(5, 0x20), nal(1, 0x80), nal(6, 0), nal(1, 0x80), nal(1, 0x40)].concat();
+        let lengths: Vec<usize> = access_units(&stream).iter().map(|u| u.len()).collect();
+        assert_eq!(lengths, [24, 6, 18]);
+        // Four-byte start codes: the zero goes with the unit it begins.
+        let long = [&[0][..], &nal(5, 0x80), &[0], &nal(1, 0x80)].concat();
+        assert_eq!(access_units(&long), [&long[..7], &long[7..]]);
+        // Nothing, and bytes with no start code: none, and one.
+        assert!(access_units(&[]).is_empty());
+        assert_eq!(access_units(&[1, 2, 3, 4, 5]), [&[1, 2, 3, 4, 5][..]]);
+    }
+
+    #[test]
     fn the_test_stream_decodes() {
         let units = units();
         assert_eq!(units.len(), 6);
@@ -782,6 +851,8 @@ mod tests {
         for u in &units {
             let p = d.decode(u).unwrap().expect("a picture per unit");
             assert_eq!((p.width, p.height), (64, 64));
+            // x264 wrote nothing of its colours into this stream.
+            assert_eq!((p.bt709, p.full_range), (None, false));
         }
     }
 
