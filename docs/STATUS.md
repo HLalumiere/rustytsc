@@ -44,12 +44,16 @@ Open from the security audit of 2026-12-02 ([archive](archive/STATUS-REVIEWS.md#
 - Remote audio crackling ([issue #1](https://github.com/HLalumiere/rustytsc/issues/1)) is fixed by our own rdpsnd device (see "M4 audio diagnosis" and PLAN.md, "Audio playback").
 - Left open by the user (2026-12-20): the manager's "Save as a File…" (then "Save as .rdp File…") records the file it writes as rustytsc's own, so an entry that came from someone else's file, exported and imported again, signs in with the directory's saved accounts again. Recording such an export as trusted by answer would close it.
 
-## VNC ahead of the others: V6 (begun 2026-12-22; step 1 merged as 1.2.3)
+## VNC ahead of the others: V6 (begun 2026-12-22; step 1 merged as 1.2.3, step 2 built)
 The sixth phase of [PROTOCOLS-PLAN.md](PROTOCOLS-PLAN.md), in eight steps listed there under "V6", each a branch and a patch merge of its own.
 - **Step 1, pacing, merged 2026-12-22 as 1.2.3** (branch `v6-pacing`, deleted): a server that has ContinuousUpdates (TigerVNC) sends its updates as they come, with no request for each; it is held to what the window shows by what we read (three frames may wait to be shown), and sends nothing off screen. The trip there and back is measured with a fence where the server has fences, and is the statistics' "round trip". Other servers are asked for each update as before.
 - **Checked:** 857 unit tests and clippy; `scripts/smoke.sh --jobs 4`, all 20 scripts (rfb-servers 130 checks, with its new case `pacing` against Xvnc; vnc 175; launcher 276); CodeQL on the branch, no open alert.
 - **Live case V23** (group `vnc-desktop`): the round trip in the statistics, a video that doesn't fall behind, and the picture at once after a minimize. Not run.
 - **Not checked:** a slow link (step 2 brings a slowed loopback), and TurboVNC or any other server with these extensions.
+- **Step 2, quality following the link, built 2026-12-23** (branch `v6-quality`, not merged): "Picture quality" has a first choice, "Automatic", the default. Pictures are exact while they arrive in time; when updates take more than 80 ms to arrive, photo-like parts come as JPEG, of a lower quality the slower the link, and better again once there is time for it. "Exact" and the JPEG qualities stay as chosen. The link's speed is in the statistics, and `--debug=vnc` says each change and why.
+- **Checked:** 875 unit tests and clippy (the crate's tests twelve times on end under full CPU load); `scripts/smoke.sh --jobs 4`, all 20 scripts (rfb-servers 138 checks, with its new case `quality`: Xvnc through a relay at 4 Mbit/s, and one whose speed changes; vnc 179, four new).
+- **Live case V24** (group `vnc-desktop`): the codec's name and the link's speed on a fast and on a slow connection, and the picture after a video stops. Not run.
+- **Not checked:** a link that is slow by itself (the relay is steady and loses nothing), and servers other than TigerVNC.
 
 ## The RFB crate: V2 (2026-12-22, merged as 1.0.8)
 The second phase of [PROTOCOLS-PLAN.md](PROTOCOLS-PLAN.md): our own RFB client (VNC's protocol), `crates/rfb`, pure Rust, not used by the session until V3. Six steps, listed under "V2" there with what each holds; merged together on the user's go (a patch: nothing changes for the user).

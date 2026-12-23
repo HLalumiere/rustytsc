@@ -39,6 +39,7 @@ everything around them is rustytsc as it runs.</sub>
     can't;
   - the picture as fast as the server has it where it can send unasked (TigerVNC), and
     never faster than the window shows it;
+  - exact pictures while they arrive in time, lighter ones on a slow connection;
   - tested on every change against TigerVNC and x11vnc.
 
 ## Why
