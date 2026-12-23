@@ -880,6 +880,78 @@ elif [ -n "${SMOKE_REQUIRE_FFMPEG:-}" ]; then
 else
     skip "JPEG on the GPU: no ffmpeg and ffplay for a picture"
 fi
+# H.264 (the Open H.264 encoding): a film from the strict test server, which has the
+# encoding where TigerVNC's server hasn't. Its frames are decoded as RDP's H.264 is
+# and drawn from their planes; the picture is held against the film's last frame as
+# ffmpeg decodes it, its planes made colours by the standards' own figures
+# (tests/smoke/yuv.py): every pixel, within a rounding. That takes the decoder's
+# planes; the weights and the range the stream names for its colours (none, which is
+# BT.601's in video's range; then BT.709's over the whole range: read by the other
+# standard or range, one pixel in twenty is the same); and where the colour samples
+# stand (ffmpeg's own colours of the same frame are held against it too, more
+# loosely: its samples stand elsewhere unless told, and it rounds its own way).
+# One frame and two frames to a rectangle in turn. The server stops at the first
+# thing a client does that the texts don't allow, so the whole session's conduct is
+# checked by the way.
+if command -v ffmpeg > /dev/null && ffmpeg -hide_banner -encoders 2> /dev/null | grep -q libx264; then
+    FILM_PORT=$(( VNC_PORT + 2 ))
+    printf 'full address:s:vnc://127.0.0.1:%s\nscreen mode id:i:1\n' "$FILM_PORT" > "$W/film.rustytsc"
+    for colours in 601 709; do
+        if [ $colours = 601 ]; then
+            to="" said=""
+        else
+            to=",scale=out_color_matrix=bt709:out_range=full" said="-color_range pc -colorspace bt709 -color_primaries bt709 -color_trc bt709"
+        fi
+        ffmpeg -loglevel error -y -f lavfi -i "testsrc2=size=320x240:rate=10" -frames:v 12 -vf "format=yuv420p$to" $said \
+            -c:v libx264 -profile:v baseline -preset fast -x264-params "aud=1:keyint=250:bframes=0" -f h264 "$W/reel$colours.h264"
+        # The decoder's planes as they are, and the colours they mean; then ffmpeg's own.
+        ffmpeg -loglevel error -y -i "$W/reel$colours.h264" -f rawvideo "$W/reel$colours.yuv"
+        python3 "$ROOT/tests/smoke/yuv.py" "$W/reel$colours.yuv" 320 240 $colours "$([ $colours = 601 ] && echo video || echo full)" "$W/reel$colours.ppm" || fail "BT.$colours: no reference picture"
+        ffmpeg -loglevel error -y -i "$W/reel$colours.h264" -vf "scale=in_h_chr_pos=0:in_v_chr_pos=128:flags=bilinear+full_chroma_int+accurate_rnd,format=rgb24" -update 1 "$W/reel$colours-ffmpeg.ppm"
+        "$BIN/examples/film" "$FILM_PORT" "$PASSWORD" 800x600 40,40,320x240 "$W/reel$colours.h264" > "$W/reel$colours.log" 2>&1 &
+        FILM_PID=$!
+        smoke_wait "$W/reel$colours.log" "^listening" 5 || { fail "the server with the film didn't start: $(tail -1 "$W/reel$colours.log")"; continue; }
+        updates=$(sed -n 's/.* in \([0-9]*\) updates$/\1/p' "$W/reel$colours.log")
+        for how in "" --renderer=shm; do
+            name=film$colours${how:+-shm}
+            start_session "$name" "$W/film.rustytsc" --debug=frames $how || continue
+            # The film is over when as many steps as it has updates were drawn at its place.
+            for i in $(seq 50); do
+                drawn=$(grep -acE "frames: .*(planes|upload) #0 320x240" "$LOG")
+                [ "$drawn" -ge "${updates:-8}" ] && break
+                sleep 0.2
+            done
+            sleep 0.5
+            window_box
+            DW=800 DH=600
+            out_of_window
+            sleep 0.5
+            picture "$name"
+            kinds=$(grep -ao "planes #0 320x240[0-9+]* colours 1:[0-9]x[0-9]" "$LOG" | sed 's/.*colours //' | sort -u | tr '\n' ' ')
+            if [ -z "$how" ]; then
+                [ "$drawn" = "${updates:-8}" ] && [ "$kinds" = "1:2x2 " ] && pass "BT.$colours: the film's $drawn updates go to the GPU as planes, a colour sample to 2x2 pixels" ||
+                    { fail "BT.$colours: $drawn steps at the film's place, of ${updates:-8} updates, as planes of kind '$kinds'"; grep -a "frames:" "$LOG" | tail -3 | cut -c1-300; }
+            else
+                [ "$drawn" = "${updates:-8}" ] && [ -z "$kinds" ] && pass "BT.$colours: a session without a GPU gets the film's $drawn updates as pixels" || fail "BT.$colours: without a GPU, $drawn steps at the film's place, of ${updates:-8} updates ($kinds)"
+            fi
+            has "couldn't be decoded" && fail "$name: a frame of the film wasn't decoded: $(grep -a "couldn't be decoded" "$LOG" | head -1)"
+            end_session 0
+            check "$name: the picture is the film's last frame, in the colours its planes mean" python3 "$ROOT/tests/smoke/grid.py" "$W/$name.ppm" same $(at 40 40) "$W/reel$colours.ppm" 0 0 320 240 2
+            check "$name: and near ffmpeg's own picture of that frame" python3 "$ROOT/tests/smoke/grid.py" "$W/$name.ppm" same $(at 40 40) "$W/reel$colours-ffmpeg.ppm" 0 0 320 240 6 0.85
+        done
+        check "BT.$colours: with and without a GPU, one picture" python3 "$ROOT/tests/smoke/grid.py" "$W/film$colours.ppm" same $(at 40 40) "$W/film$colours-shm.ppm" $(at 40 40) 320 240 2
+        kill "$FILM_PID" 2> /dev/null
+        wait "$FILM_PID" 2> /dev/null
+        FILM_PID=
+        played=$(grep -ac "^connection [0-9]*: played$" "$W/reel$colours.log")
+        [ "$played" = 2 ] && [ "$(grep -ac "^connection" "$W/reel$colours.log")" = 2 ] && pass "BT.$colours: the strict server played the film to both sessions, and found nothing wrong in what they sent" ||
+            { fail "BT.$colours: the strict server's word on the two sessions"; cat "$W/reel$colours.log"; }
+    done
+elif [ -n "${SMOKE_REQUIRE_FFMPEG:-}" ]; then
+    fail "H.264: no ffmpeg with libx264 for a film, where SMOKE_REQUIRE_FFMPEG requires it"
+else
+    skip "H.264: no ffmpeg with libx264 for a film"
+fi
 # The server stands still under a session (stopped, not ended: nothing comes from it
 # and nothing is answered, as on a link that died without a word), then goes on. The
 # session notices within its nine seconds, says so over the picture, and is back on a
