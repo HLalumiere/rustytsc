@@ -79,7 +79,8 @@ pub trait Ask {
     /// The server turned the sign-in down, in its own words. RFB has no second try on
     /// a connection: `true` makes a new one, where the session can
     /// ([`crate::Session::connect`]), and every question of the sign-in is asked
-    /// again on it. `false`: [`Error::SignIn`] ends the session.
+    /// again on it. `false`: [`Error::SignIn`] ends the session. Asked on a connection
+    /// that brings a session back too: what signed it in before isn't kept here.
     fn again(&mut self, why: &str) -> bool {
         let _ = why;
         false

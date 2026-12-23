@@ -2624,7 +2624,7 @@ require_log = ["reconnecting: attempt 1 of 20", "reconnected"]
 forbid_log = ["asking again"]
 expect = [
     { see = "Within ten seconds or so, \"Reconnecting to …\" shows over the desktop as it last was.", do = ["Cut the network between here and the server: Wi-Fi off, the cable out, or the VPN down."] },
-    { see = "The desktop is back by itself, as you left it, and no password was asked for.", do = ["After twenty seconds, bring the network back."] },
+    { see = "The desktop is back, as you left it. (A password not in the keyring is asked for first.)", do = ["After twenty seconds, bring the network back."] },
     "The mouse and the keyboard work there again, and text still copies both ways.",
 ]
 
@@ -2906,6 +2906,7 @@ title = "A VNC connection that goes silent is given up, and made again"
 group = "vnc-reconnect"
 protocol = "vnc"
 test_server = true
+credentials = "twice"
 args = ["/w:1024", "/h:768", "--debug=vnc", "--test-drop=silent:5"]
 require_log = ["TCP socket(s) to the server hear nothing more", "vnc: nothing came from the server for 9 seconds, nor when it was asked", "reconnecting: attempt 1 of 20", "vnc: signed in again", "reconnected"]
 forbid_log = ["reconnecting: attempt 2 of"]

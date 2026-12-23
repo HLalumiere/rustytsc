@@ -1460,23 +1460,27 @@ fn attempts_that_fail_are_counted_and_the_last_ends_the_session() {
 }
 
 #[test]
-fn the_sign_in_is_made_again_and_one_turned_down_then_is_final() {
+fn the_sign_in_is_asked_for_again_and_one_turned_down_then_is_the_callers_to_answer() {
     let locked = |password: &[u8], script| Server { security: vec![2], password: Some(password.to_vec()), fence: true, script, ..Server::default() };
     let silent = || then_silent(1);
-    // The same password signs in again.
+    // What the session says until it is back and has a picture.
+    let until_back = |handle: &SessionHandle, seen: &mpsc::Receiver<Seen>| {
+        let mut said = Vec::new();
+        loop {
+            match seen.recv_timeout(Duration::from_secs(5)).expect("the session said nothing for five seconds") {
+                Seen::Frame(Some(1)) if said.contains(&Seen::Reconnected(64, 48, "test desktop".into())) => break said,
+                Seen::Frame(Some(1)) => assert!(handle.ack_frame(1)),
+                Seen::Frame(_) | Seen::Caps(_) | Seen::ClipReady => {}
+                other => said.push(other),
+            }
+        }
+    };
+    // The caller is asked on the new connection as on the first (nothing of the first
+    // sign-in is kept here), and the same password signs in again.
     let (port, served) = listening_each(vec![locked(b"sesame12", silent()), locked(b"sesame12", vec![picture(6)])]);
     let (handle, seen, _) = returning_to(port, returning(3), Some("sesame12"), vec![]);
-    let mut said = Vec::new();
-    loop {
-        match seen.recv_timeout(Duration::from_secs(5)).expect("the session said nothing for five seconds") {
-            Seen::Frame(Some(1)) if said.contains(&Seen::Reconnected(64, 48, "test desktop".into())) => break,
-            Seen::Frame(Some(1)) => assert!(handle.ack_frame(1)),
-            Seen::Frame(_) | Seen::Caps(_) | Seen::ClipReady => {}
-            other => said.push(other),
-        }
-    }
     assert_eq!(
-        said,
+        until_back(&handle, &seen),
         [
             Seen::Reached(port),
             Seen::Asked(2, false),
@@ -1491,13 +1495,35 @@ fn the_sign_in_is_made_again_and_one_turned_down_then_is_final() {
     Box::new(handle).join();
     assert_eq!(served.join().unwrap().iter().map(|r| r.signed_in).collect::<Vec<_>>(), [Some(true), Some(true)]);
 
-    // The server wants another by then: nobody is asked for it in the middle of a
-    // session coming back, and no further attempt is made with one it turned down.
-    let (port, served) = listening_each(vec![locked(b"sesame12", silent()), locked(b"another1", vec![])]);
+    // The server wants another by then: the caller says whether to try again, as on a
+    // first connection, and what it gives then signs the session in, in the same attempt.
+    let (port, served) = listening_each(vec![locked(b"sesame12", silent()), locked(b"another1", vec![]), locked(b"another1", vec![picture(6)])]);
     let (handle, seen, _) = returning_to(port, returning(3), Some("sesame12"), vec!["another1"]);
+    assert_eq!(
+        until_back(&handle, &seen),
+        [
+            Seen::Reached(port),
+            Seen::Asked(2, false),
+            Seen::Connected(64, 48, "test desktop".into()),
+            Seen::Reconnecting(1, 3, SILENT.into()),
+            Seen::Reached(port),
+            Seen::Asked(2, false),
+            Seen::Again("Authentication failed".into()),
+            Seen::Reached(port),
+            Seen::Asked(2, false),
+            Seen::Reconnected(64, 48, "test desktop".into())
+        ]
+    );
+    handle.disconnect();
+    Box::new(handle).join();
+    assert_eq!(served.join().unwrap().iter().map(|r| r.signed_in).collect::<Vec<_>>(), [Some(true), Some(false), Some(true)]);
+
+    // A caller with no other to give: the server's no ends the session, and no further
+    // attempt is made with what it turned down.
+    let (port, served) = listening_each(vec![locked(b"sesame12", silent()), locked(b"another1", vec![])]);
+    let (handle, seen, _) = returning_to(port, returning(3), Some("sesame12"), vec![]);
     let ended = loop {
         match seen.recv_timeout(Duration::from_secs(5)).expect("the session said nothing for five seconds") {
-            Seen::Again(_) => panic!("asked whether to sign in again, while coming back"),
             Seen::Reconnecting(attempt, ..) => assert_eq!(attempt, 1),
             Seen::Ended(reason) => break reason,
             Seen::Frame(Some(1)) => assert!(handle.ack_frame(1)),
