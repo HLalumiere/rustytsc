@@ -1,7 +1,7 @@
 //! The connection's thread behind [`remote::Backend`], against the strict server: what
 //! the session is told, in order, and what the server saw of what the session asked.
 use crate::clipboard::{self, Caps, Clip, Format, Formats};
-use crate::session::{Handler, Session, SessionHandle, CF_DIBV5, HTML_ID, HTML_NAME, RTF_ID};
+use crate::session::{Handler, Keepalive, Reconnect, Session, SessionHandle, CF_DIBV5, HTML_ID, HTML_NAME, RTF_ID};
 use crate::testserver::{Canvas, Draw, Fault, Message, Report, Server, Step};
 use crate::{Ask, Cause, Certificate, Layout, Options, Outcome, Screen, ServerKey};
 use remote::{Backend, Capabilities, ClipFormat, ClipboardEvent, Credentials, EndReason, GfxFrame, InputEvent, MouseButton, PointerUpdate, CF_UNICODETEXT};
@@ -34,6 +34,9 @@ enum Seen {
     Paced(bool),
     /// The levels asked for from here on, why, and whether the whole picture is too.
     Quality(crate::follow::Levels, crate::follow::Why, bool),
+    /// The link broke, for this reason: the attempt to bring the session back, of how many.
+    Reconnecting(u32, u32, String),
+    Reconnected(u32, u32, String),
     Ended(EndReason),
 }
 
@@ -119,6 +122,12 @@ impl Handler for Recorder {
     }
     fn quality(&mut self, step: &crate::follow::Step) {
         self.tx.send(Seen::Quality(step.levels, step.why, step.refresh)).unwrap();
+    }
+    fn reconnecting(&mut self, attempt: u32, most: u32, why: &str) {
+        self.tx.send(Seen::Reconnecting(attempt, most, why.into())).unwrap();
+    }
+    fn reconnected(&mut self, width: u32, height: u32, name: &str) {
+        self.tx.send(Seen::Reconnected(width, height, name.into())).unwrap();
     }
     fn disconnected(&mut self, reason: EndReason) {
         self.tx.send(Seen::Ended(reason)).unwrap();
@@ -1229,4 +1238,361 @@ fn the_quality_stays_on_a_quick_link_and_where_it_was_fixed() {
         let lists = encodings(&report);
         assert_eq!((lists.len(), jpeg_of(lists[0])), (1, fixed));
     }
+}
+
+/// A session that looks for a dead link, in a test's time: asked after a tenth of a
+/// second of nothing, dead two tenths later.
+fn watchful() -> Options {
+    Options { keepalive: Some(Keepalive { quiet: Duration::from_millis(100), answer: Duration::from_millis(200) }), ..options() }
+}
+
+/// The words for a link that `watchful` gave up (its 300 ms are said as a second).
+const SILENT: &str = "nothing came from the server for 1 seconds, nor when it was asked: the connection is taken as dead";
+
+/// The fences the server got that only ask for a sign of life.
+fn alive(report: &Report) -> usize {
+    report.messages.iter().filter(|m| matches!(m, Message::Fence { payload, .. } if payload == b"alive")).count()
+}
+
+/// A script that goes silent after one update, for `time`: nothing is sent, and nothing
+/// read. (The update is the one asked for once the first picture is acknowledged.)
+fn then_silent(time: u64) -> Vec<Step> {
+    vec![picture(5), Step::Pause(Duration::from_secs(time))]
+}
+
+fn picture(seed: u32) -> Step {
+    Step::Update(vec![Draw::Raw { x: 0, y: 0, width: 64, height: 48, seed }])
+}
+
+#[test]
+fn a_server_that_goes_silent_is_asked_and_then_given_up() {
+    // A server with fences, which says nothing more after its first picture and reads
+    // nothing either, for a second.
+    let s = start_with(Server { fence: true, script: then_silent(1), ..Server::default() }, watchful(), None);
+    s.begun();
+    assert_eq!(s.next(), Seen::Frame(Some(1)));
+    assert_eq!(s.after(1), []);
+    let since = Instant::now();
+    assert_eq!(s.next(), Seen::Ended(EndReason::Error(SILENT.into())));
+    // Asked after a tenth of a second, given up two tenths later: not before.
+    assert!(since.elapsed() >= Duration::from_millis(250), "{:?}", since.elapsed());
+    let (report, _) = s.ended();
+    // Asked once, with a fence that waits for nothing.
+    assert_eq!(alive(&report), 1);
+}
+
+#[test]
+fn a_quiet_server_that_answers_is_left_alone() {
+    // Quiet, but there: each of our fences is answered, and nothing ends.
+    let s = start_with(Server { fence: true, script: vec![picture(5)], ..Server::default() }, watchful(), None);
+    s.begun();
+    assert_eq!(s.next(), Seen::Frame(Some(1)));
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(s.seen.try_recv().is_err() && !s.handle.is_finished());
+    let (report, _) = s.end();
+    // One for each tenth of a second of nothing, about: several, and no flood.
+    assert!((2..=8).contains(&alive(&report)), "{} fences in 700 ms", alive(&report));
+
+    // A server in the middle of an update reads no fence of ours, and is alive by the
+    // update's bytes: a piece every 150 ms, for longer than a silent one is given.
+    for fence in [true, false] {
+        let slow = Step::Link(Some((3000, Duration::from_millis(150))));
+        let s = start_with(Server { fence, script: vec![slow, picture(5)], ..Server::default() }, watchful(), None);
+        s.begun();
+        assert_eq!(s.next(), Seen::Frame(Some(1)));
+        let since = Instant::now();
+        assert_eq!(s.after(1), []);
+        assert!(since.elapsed() >= Duration::from_millis(400), "{:?}", since.elapsed());
+        s.end();
+    }
+
+    // A server without fences can't be asked, and isn't: the quiet is its own.
+    let s = start_with(Server { script: vec![picture(5)], ..Server::default() }, watchful(), None);
+    s.begun();
+    assert_eq!(s.next(), Seen::Frame(Some(1)));
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(s.seen.try_recv().is_err() && !s.handle.is_finished());
+    let (report, _) = s.end();
+    assert!(!report.messages.iter().any(|m| matches!(m, Message::Fence { .. })));
+
+    // Nor is anybody asked by a session that doesn't look.
+    let s = start(Server { fence: true, script: vec![picture(5)], ..Server::default() });
+    s.begun();
+    assert_eq!(s.next(), Seen::Frame(Some(1)));
+    std::thread::sleep(Duration::from_millis(300));
+    let (report, _) = s.end();
+    assert_eq!(alive(&report), 0);
+}
+
+#[test]
+fn a_message_that_stops_in_its_middle_is_not_waited_for() {
+    // The second picture comes 2000 bytes at a time, with a second between the pieces:
+    // more than the session's patience, with or without fences to ask with.
+    for fence in [true, false] {
+        let script = vec![picture(5), Step::Link(Some((2000, Duration::from_secs(1)))), picture(6)];
+        let s = start_with(Server { fence, script, ..Server::default() }, watchful(), None);
+        s.begun();
+        assert_eq!(s.next(), Seen::Frame(Some(1)));
+        assert_eq!(s.after(1), []);
+        assert!(s.handle.ack_frame(2));
+        assert_eq!(s.next(), Seen::Ended(EndReason::Error(SILENT.into())), "fences: {fence}");
+        s.ended();
+    }
+}
+
+/// A session that is brought back, in a test's time: up to `attempts` new connections,
+/// a twentieth of a second apart, each with a fifth for the server's first word.
+fn returning(attempts: u32) -> Options {
+    Options { reconnect: Some(Reconnect { attempts, pause: Duration::from_millis(50), greeting: Duration::from_millis(200) }), ..watchful() }
+}
+
+/// One port and a server for each connection made to it, one after the other: the
+/// port, and what each saw.
+fn listening_each(servers: Vec<Server>) -> (u16, JoinHandle<Vec<Report>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    // (Each on a thread of its own: one that stands still doesn't keep the next waiting.)
+    let serve = move || {
+        let running: Vec<JoinHandle<Report>> = servers
+            .into_iter()
+            .map(|server| {
+                let (stream, _) = listener.accept().unwrap();
+                std::thread::spawn(move || server.run(stream))
+            })
+            .collect();
+        running.into_iter().map(|server| server.join().unwrap()).collect()
+    };
+    (port, std::thread::spawn(serve))
+}
+
+/// A session of its own connections to `port`, with `opts`.
+fn returning_to(port: u16, opts: Options, password: Option<&'static str>, later: Vec<&'static str>) -> (SessionHandle, mpsc::Receiver<Seen>, Arc<Mutex<Canvas>>) {
+    let (tx, seen) = mpsc::channel();
+    let canvas = Arc::new(Mutex::new(Canvas::default()));
+    let recorder = Recorder { tx, canvas: canvas.clone(), password, later };
+    (Session::connect("127.0.0.1", port, Duration::from_secs(5), opts, recorder).unwrap(), seen, canvas)
+}
+
+#[test]
+fn a_session_whose_link_went_silent_is_brought_back() {
+    let shape = |hot| Draw::Cursor { hot: (hot, 0), width: 2, height: 2, bgra: vec![255; 16] };
+    // The first server goes silent after its picture; the second is there as ever,
+    // with another picture on the same desktop.
+    let first = Server { fence: true, script: vec![Step::Update(vec![shape(1), Draw::Raw { x: 0, y: 0, width: 64, height: 48, seed: 5 }]), Step::Pause(Duration::from_secs(1))], ..Server::default() };
+    let second = Server { fence: true, seed: 3, script: vec![Step::Update(vec![shape(0), Draw::Raw { x: 10, y: 10, width: 20, height: 20, seed: 9 }]), picture(11)], ..Server::default() };
+    let (port, served) = listening_each(vec![first, second]);
+    let (handle, seen, canvas) = returning_to(port, returning(3), None, vec![]);
+    let next = || seen.recv_timeout(Duration::from_secs(5)).expect("the session said nothing for five seconds");
+    assert_eq!([next(), next(), next()], [Seen::Reached(port), Seen::Connected(64, 48, "test desktop".into()), Seen::Caps(Capabilities::NONE)]);
+    assert_eq!([next(), next(), next()], [Seen::Frame(None), Seen::ClipReady, Seen::Frame(Some(1))]);
+    assert!(handle.ack_frame(1));
+    assert_eq!([next(), next()], [Seen::Pointer("new 1: 2×2 pointing at 1,0".into()), Seen::Pointer("set 1".into())]);
+    assert_eq!(next(), Seen::Frame(Some(2)));
+    // Silence: the first attempt, at once, and the session is back. It says so as it
+    // said it was there, but for what the connection can do, which hasn't changed.
+    assert_eq!(next(), Seen::Reconnecting(1, 3, SILENT.into()));
+    assert_eq!([next(), next()], [Seen::Reached(port), Seen::Reconnected(64, 48, "test desktop".into())]);
+    // The new connection's frames are its own, from the first.
+    assert_eq!([next(), next(), next()], [Seen::Frame(None), Seen::ClipReady, Seen::Frame(Some(1))]);
+    assert!(handle.ack_frame(1));
+    // The pointer's shapes are numbered on, and the old connection's is given back.
+    assert_eq!([next(), next(), next()], [Seen::Pointer("new 2: 2×2 pointing at 0,0".into()), Seen::Pointer("set 2".into()), Seen::Pointer("free 1".into())]);
+    assert_eq!(next(), Seen::Frame(Some(2)));
+    assert!(handle.ack_frame(2));
+    // The picture is the second server's, whole.
+    assert_eq!(next(), Seen::Frame(Some(3)));
+    handle.disconnect();
+    assert_eq!(next(), Seen::Ended(EndReason::Local));
+    Box::new(handle).join();
+    let reports = served.join().unwrap();
+    assert!(reports.iter().all(|r| r.violation.is_none()), "{:?}", reports.iter().map(|r| &r.violation).collect::<Vec<_>>());
+    assert!(canvas.lock().unwrap().bgra == reports[1].framebuffer);
+    // Each connection began as a session does: with a request for all of the picture.
+    assert_eq!(requests(&reports[1])[0], (false, 64, 48));
+}
+
+#[test]
+fn a_connection_the_server_closes_ends_the_session() {
+    // The server hangs up: its desktop is gone, or another took it, or its time was
+    // up. It has no way to say which, and none is a broken link.
+    let (port, served) = listening_each(vec![Server { fence: true, script: vec![picture(5), Step::Close], ..Server::default() }]);
+    let (handle, seen, _) = returning_to(port, returning(3), None, vec![]);
+    let ended = loop {
+        match seen.recv_timeout(Duration::from_secs(5)).expect("the session said nothing for five seconds") {
+            Seen::Reconnecting(..) | Seen::Reconnected(..) => panic!("a session the server ended was brought back"),
+            Seen::Ended(reason) => break reason,
+            Seen::Frame(Some(1)) => assert!(handle.ack_frame(1)),
+            _ => {}
+        }
+    };
+    assert_eq!(ended, EndReason::Server { note: None, unexpected: true });
+    Box::new(handle).join();
+    served.join().unwrap();
+}
+
+#[test]
+fn attempts_that_fail_are_counted_and_the_last_ends_the_session() {
+    // The server goes silent for good, and its port takes connections that nobody
+    // answers: each attempt is given up after its fifth of a second.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (handle, seen, _) = returning_to(port, returning(2), None, vec![]);
+    // (The server's thread is left to its minute of silence: the test doesn't wait.)
+    let (stream, _) = listener.accept().unwrap();
+    std::thread::spawn(move || Server { fence: true, script: then_silent(60), ..Server::default() }.run(stream));
+    let next = || seen.recv_timeout(Duration::from_secs(5)).expect("the session said nothing for five seconds");
+    let mute = "the server took the connection and then sent nothing for 1 seconds";
+    let mut said = Vec::new();
+    loop {
+        match next() {
+            Seen::Frame(Some(1)) => assert!(handle.ack_frame(1)),
+            Seen::Frame(_) | Seen::Caps(_) | Seen::ClipReady | Seen::Connected(..) => {}
+            Seen::Ended(reason) => {
+                assert_eq!(reason, EndReason::Error(mute.into()));
+                break;
+            }
+            other => said.push(other),
+        }
+    }
+    assert_eq!(said, [Seen::Reached(port), Seen::Reconnecting(1, 2, SILENT.into()), Seen::Reached(port), Seen::Reconnecting(2, 2, mute.into()), Seen::Reached(port)]);
+    Box::new(handle).join();
+    drop(listener);
+}
+
+#[test]
+fn the_sign_in_is_made_again_and_one_turned_down_then_is_final() {
+    let locked = |password: &[u8], script| Server { security: vec![2], password: Some(password.to_vec()), fence: true, script, ..Server::default() };
+    let silent = || then_silent(1);
+    // The same password signs in again.
+    let (port, served) = listening_each(vec![locked(b"sesame12", silent()), locked(b"sesame12", vec![picture(6)])]);
+    let (handle, seen, _) = returning_to(port, returning(3), Some("sesame12"), vec![]);
+    let mut said = Vec::new();
+    loop {
+        match seen.recv_timeout(Duration::from_secs(5)).expect("the session said nothing for five seconds") {
+            Seen::Frame(Some(1)) if said.contains(&Seen::Reconnected(64, 48, "test desktop".into())) => break,
+            Seen::Frame(Some(1)) => assert!(handle.ack_frame(1)),
+            Seen::Frame(_) | Seen::Caps(_) | Seen::ClipReady => {}
+            other => said.push(other),
+        }
+    }
+    assert_eq!(
+        said,
+        [
+            Seen::Reached(port),
+            Seen::Asked(2, false),
+            Seen::Connected(64, 48, "test desktop".into()),
+            Seen::Reconnecting(1, 3, SILENT.into()),
+            Seen::Reached(port),
+            Seen::Asked(2, false),
+            Seen::Reconnected(64, 48, "test desktop".into())
+        ]
+    );
+    handle.disconnect();
+    Box::new(handle).join();
+    assert_eq!(served.join().unwrap().iter().map(|r| r.signed_in).collect::<Vec<_>>(), [Some(true), Some(true)]);
+
+    // The server wants another by then: nobody is asked for it in the middle of a
+    // session coming back, and no further attempt is made with one it turned down.
+    let (port, served) = listening_each(vec![locked(b"sesame12", silent()), locked(b"another1", vec![])]);
+    let (handle, seen, _) = returning_to(port, returning(3), Some("sesame12"), vec!["another1"]);
+    let ended = loop {
+        match seen.recv_timeout(Duration::from_secs(5)).expect("the session said nothing for five seconds") {
+            Seen::Again(_) => panic!("asked whether to sign in again, while coming back"),
+            Seen::Reconnecting(attempt, ..) => assert_eq!(attempt, 1),
+            Seen::Ended(reason) => break reason,
+            Seen::Frame(Some(1)) => assert!(handle.ack_frame(1)),
+            _ => {}
+        }
+    };
+    assert_eq!(ended, EndReason::Error("the server didn't accept the sign-in: Authentication failed".into()));
+    Box::new(handle).join();
+    assert_eq!(served.join().unwrap().iter().map(|r| r.signed_in).collect::<Vec<_>>(), [Some(true), Some(false)]);
+}
+
+#[test]
+fn what_was_asked_of_the_old_connection_is_not_done_on_the_new_one() {
+    // The way back is held until the test lets it go.
+    let first = Server { fence: true, script: then_silent(1), ..Server::default() };
+    let second = Server { fence: true, script: vec![picture(6), picture(7)], ..Server::default() };
+    let (port, served) = listening_each(vec![first, second]);
+    let (go, wait) = mpsc::channel::<()>();
+    let (tx, seen) = mpsc::channel();
+    let mut dialled = 0;
+    let handle = Session::connect_by(
+        move || {
+            dialled += 1;
+            if dialled > 1 {
+                let _ = wait.recv();
+            }
+            Ok(std::net::TcpStream::connect(("127.0.0.1", port))?)
+        },
+        returning(3),
+        Recorder { tx, canvas: Arc::default(), password: None, later: vec![] },
+    )
+    .unwrap();
+    let next = || seen.recv_timeout(Duration::from_secs(5)).expect("the session said nothing for five seconds");
+    let until = |wanted: Seen| loop {
+        if next() == wanted {
+            break;
+        }
+    };
+    until(Seen::Frame(Some(1)));
+    assert!(handle.ack_frame(1));
+    until(Seen::Reconnecting(1, 3, SILENT.into()));
+    // Typed and clicked at a picture that stood still, and the window put away.
+    assert!(handle.send(InputEvent::MouseMove { x: 5, y: 6 }) && handle.send(key(0x1e, 0x61, true)) && handle.show_output(false));
+    go.send(()).unwrap();
+    until(Seen::Reconnected(64, 48, "test desktop".into()));
+    until(Seen::Frame(Some(1)));
+    // Off screen, as it was: the next update isn't asked for until it is shown again.
+    assert!(handle.ack_frame(1));
+    assert!(seen.recv_timeout(Duration::from_millis(200)).is_err());
+    assert!(handle.show_output(true));
+    until(Seen::Frame(Some(2)));
+    handle.disconnect();
+    Box::new(handle).join();
+    let reports = served.join().unwrap();
+    assert!(reports.iter().all(|r| r.violation.is_none()));
+    // Neither the pointer nor the key reached the new connection.
+    assert!(!reports[1].messages.iter().any(|m| matches!(m, Message::Pointer { .. } | Message::Key { .. } | Message::KeyCode { .. })), "{:?}", reports[1].messages);
+}
+
+#[test]
+fn a_session_given_up_between_two_attempts_ends_at_once() {
+    // Nothing listens once the first connection is made: every attempt fails, and the
+    // wait before the third is a long one.
+    let (port, served) = listening_each(vec![Server { fence: true, script: then_silent(1), ..Server::default() }]);
+    let opts = Options { reconnect: Some(Reconnect { attempts: 9, pause: Duration::from_secs(30), greeting: Duration::from_secs(30) }), ..watchful() };
+    let (tx, seen) = mpsc::channel();
+    let mut dialled = 0;
+    let handle = Session::connect_by(
+        move || {
+            dialled += 1;
+            if dialled > 1 {
+                return Err(crate::Error::Unreachable { host: "there".into(), port, why: "nothing listens there".into() });
+            }
+            Ok(std::net::TcpStream::connect(("127.0.0.1", port))?)
+        },
+        opts,
+        Recorder { tx, canvas: Arc::default(), password: None, later: vec![] },
+    )
+    .unwrap();
+    let down = format!("no connection to there, port {port}: nothing listens there");
+    loop {
+        match seen.recv_timeout(Duration::from_secs(5)).expect("the session said nothing for five seconds") {
+            Seen::Reconnecting(2, 9, why) => {
+                assert_eq!(why, down);
+                break;
+            }
+            Seen::Ended(reason) => panic!("ended with {reason:?}"),
+            Seen::Frame(Some(1)) => assert!(handle.ack_frame(1)),
+            _ => {}
+        }
+    }
+    let asked = Instant::now();
+    handle.disconnect();
+    assert_eq!(seen.recv_timeout(Duration::from_secs(5)).unwrap(), Seen::Ended(EndReason::Local));
+    Box::new(handle).join();
+    assert!(asked.elapsed() < Duration::from_secs(2), "{:?}", asked.elapsed());
+    served.join().unwrap();
 }
