@@ -36,8 +36,24 @@ pids=()
 failed=0
 passed=0
 cleanup() {
-    for pid in "${pids[@]:-}"; do [ -n "$pid" ] && kill "$pid" 2>/dev/null; done
+    # shellcheck disable=SC2086
+    [ -n "${pids[*]:-}" ] && stop ${pids[*]}
     rm -rf "$dir"
+}
+# stop PID...: end programs this script started and wait until they are gone, two seconds
+# at most each: one that is still there then is killed. (A wait with no limit stood for
+# 37 minutes in CI, until the job's time was up: ffplay was still there after its
+# SIGTERM. Not seen again in 140 tries here; its handler calls exit(), which may wait for
+# a lock the interrupted thread holds.)
+stop() {
+    local p
+    kill "$@" 2>/dev/null
+    for p in "$@"; do
+        for _ in $(seq 20); do kill -0 "$p" 2>/dev/null || break; sleep 0.1; done
+        kill -9 "$p" 2>/dev/null
+        wait "$p" 2>/dev/null
+    done
+    return 0
 }
 trap cleanup EXIT
 
@@ -93,7 +109,7 @@ picture_pid=""
 # before keys are typed, and the keyboard back to the window under the pointer.
 no_picture() {
     [ -n "$picture_pid" ] || return 0
-    kill "$picture_pid" 2>/dev/null; wait "$picture_pid" 2>/dev/null; picture_pid=""
+    stop "$picture_pid"; picture_pid=""
     DISPLAY=":$display" python3 -I - <<'EOF'
 import ctypes
 x = ctypes.CDLL("libX11.so.6")
@@ -121,7 +137,7 @@ xvnc() {
     sleep 1.5
 }
 stop_xvnc() {
-    [ -n "$xvnc_pid" ] && { kill "$xvnc_pid" 2>/dev/null; wait "$xvnc_pid" 2>/dev/null; xvnc_pid=""; }
+    [ -n "$xvnc_pid" ] && { stop "$xvnc_pid"; xvnc_pid=""; }
 }
 message_pid=""
 message() {
@@ -576,7 +592,7 @@ if wanted quality; then
         fi
         kbit="$(sed -n 's/^link: \([0-9]*\) kbit.*/\1/p' <<<"$out")"
         if [ "${kbit:-0}" -gt 8000 ]; then ok "the link's speed follows ($kbit kbit/s)"; else bad "the link's speed: ${kbit:-none} kbit/s, on a link that was opened" "$out"; fi
-        kill "$relay" "$film" 2>/dev/null; wait "$relay" "$film" 2>/dev/null
+        stop "$relay" "$film"
     fi
 fi
 
