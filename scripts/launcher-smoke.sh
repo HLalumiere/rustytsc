@@ -636,7 +636,7 @@ case_U11() {
 }
 
 # R15: the dialog's search finds the (advanced) Window title; "My Server" typed key by key.
-R15_SEARCH_X=220 R15_SEARCH_Y=194 R15_ENTRY_CX=150 R15_ENTRY_Y=317
+R15_SEARCH_X=220 R15_SEARCH_Y=194 R15_ENTRY_CX=150 R15_ENTRY_Y=317 R15_OPTIONS_X=86 R15_OPTIONS_UP=80
 case_R15() {
     case_dirs R15
     mkdir -p "$W/R15/config/rustytsc"
@@ -654,13 +654,26 @@ case_R15() {
     r=$(rect_of '^rustytsc - Remote Desktop Connection$'); read -r x y w h <<< "$r"
     echo "  (the dialog with its options: $r)"
     picture 1-options
+    # The size the dialog fits itself to (window.rs, fit): at least 860 wide, and as high
+    # as its whole page list. It used to stay at its least width, 654, with the list cut
+    # short, where the compositor's answer to the size during the slide came after the
+    # fitted size was asked for. Hidden and shown again: the same sizes each time.
+    # Hidden with Alt+O, which was also "Open…"'s on the General page and so did
+    # nothing there; shown again with the button, at the dialog's bottom left.
+    local w0=$w h0=$h cw ch
+    [ "$w" -ge 860 ] && pass "R15: the dialog with its options has its fitted width (${w})" || fail "R15: the dialog with its options is $w wide, not 860 or more"
+    alt 24; sleep 1
+    read -r _ _ cw ch <<< "$(rect_of '^rustytsc - Remote Desktop Connection$')"
+    [ "$cw" = 560 ] && pass "R15: Alt+O hides them, and the dialog is 560 wide again" || fail "R15: after Alt+O with its options the dialog is $cw wide, not 560"
+    click $(( x + R15_OPTIONS_X )) $(( y + ch - R15_OPTIONS_UP )); sleep 1.5
+    r=$(rect_of '^rustytsc - Remote Desktop Connection$'); read -r x y w h <<< "$r"
+    [ "$w $h" = "$w0 $h0" ] && pass "R15: and with them again, the same size" || fail "R15: shown again the dialog is ${w}x$h, not ${w0}x$h0"
     # The search entry: in the tools row under the tabs, at its left.
     click $(( x + R15_SEARCH_X )) $(( y + R15_SEARCH_Y )); sleep 0.3
     type_text title; sleep 1
     picture 2-found
     # The one setting found: Window title, its entry at the row's right. Counted from the
-    # dialog's middle: the row is held to a width there, and the dialog has come out both
-    # 654 and 860 wide on a headless sway (STATUS.md, "VNC's tests: V5").
+    # dialog's middle: the row is held to a width there, whatever the dialog's.
     click $(( x + w / 2 + R15_ENTRY_CX )) $(( y + R15_ENTRY_Y )); sleep 0.3
     type_text "My Server"; sleep 0.5
     picture 3-typed
