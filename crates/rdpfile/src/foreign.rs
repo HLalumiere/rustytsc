@@ -205,9 +205,11 @@ fn from_vnc(ini: &Ini) -> Result<Read, String> {
     if let Some(on) = ini.flag("fullscreen") {
         f.set_int("screen mode id", if on { 2 } else { 1 });
     }
-    // JPEG: TigerVNC's NoJPEG and QualityLevel; TightVNC's quality, -1 for none.
+    // JPEG: TigerVNC's NoJPEG and QualityLevel; TightVNC's quality, -1 for none. Where
+    // TigerVNC chooses the quality itself (AutoSelect), ours is left to follow the link.
     let quality = match (ini.flag("nojpeg"), ini.int("qualitylevel"), ini.int("quality")) {
         (Some(true), _, _) | (_, None, Some(-1)) => Some(10),
+        (_, Some(_), _) if ini.flag("autoselect") == Some(true) => None,
         (_, Some(q), _) | (_, None, Some(q)) => Some(q).filter(|q| (0..=9).contains(q)),
         _ => None,
     };
@@ -396,8 +398,11 @@ mod tests {
         let r = vnc("TigerVNC Configuration file Version 1.0\n\nServerName=host.example.com\nShared=0\nAutoSelect=1\nPreferredEncoding=Tight\nCustomCompressLevel=0\nCompressLevel=2\nNoJPEG=0\nQualityLevel=8\nFullScreen=1\nViewOnly=0\nAcceptClipboard=0\nSendClipboard=0\n");
         let f = &r.file;
         assert_eq!(f.get_str("full address"), Some("host.example.com"));
-        assert_eq!((f.get_int("vnc shared"), f.get_int("vnc view only"), f.get_int("screen mode id"), f.get_int("vnc quality")), (Some(0), Some(0), Some(2), Some(8)));
-        assert!(f.get("vnc compression").is_none() && f.get("vnc encoding").is_none());
+        assert_eq!((f.get_int("vnc shared"), f.get_int("vnc view only"), f.get_int("screen mode id")), (Some(0), Some(0), Some(2)));
+        // (The quality too: ours then follows the link, as its own does.)
+        assert!(f.get("vnc compression").is_none() && f.get("vnc encoding").is_none() && f.get("vnc quality").is_none());
+        assert_eq!(vnc("ServerName=h\nAutoSelect=0\nQualityLevel=8\n").file.get_int("vnc quality"), Some(8));
+        assert_eq!(vnc("ServerName=h\nAutoSelect=1\nNoJPEG=1\nQualityLevel=8\n").file.get_int("vnc quality"), Some(10));
         assert_eq!(f.get_int("redirectclipboard"), Some(0));
         // No JPEG at all is our "exact".
         assert_eq!(vnc("ServerName=h\nNoJPEG=1\nQualityLevel=8\n").file.get_int("vnc quality"), Some(10));
