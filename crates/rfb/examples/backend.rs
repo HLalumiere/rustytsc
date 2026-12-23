@@ -9,6 +9,10 @@
 //!   --fetch           ask for the server's clipboard, as text, whenever it holds some
 //!   --follow MS       the picture's quality follows the link, judged MS at a time
 //!   --jpeg Q          ask Tight for JPEG of quality Q, 0 to 9, and keep to it
+//!   --keepalive Q,A   a server quiet for Q ms is asked for a sign of life, and given up
+//!                     A ms later
+//!   --reconnect N     a session whose connection broke is brought back, in up to N
+//!                     attempts three seconds apart
 //!
 //! Actions, done in order after the first picture, a moment apart:
 //!   key:SCANCODE,KEYSYM   press and release (hex; 0x14d is the right arrow's scancode)
@@ -118,6 +122,12 @@ impl Handler for Printer {
     fn quality(&mut self, step: &rfb::follow::Step) {
         println!("quality: {step}");
     }
+    fn reconnecting(&mut self, attempt: u32, most: u32, why: &str) {
+        println!("reconnecting: attempt {attempt} of {most}, since {why}");
+    }
+    fn reconnected(&mut self, width: u32, height: u32, name: &str) {
+        println!("reconnected: {width}×{height}, {name:?}");
+    }
     fn disconnected(&mut self, reason: EndReason) {
         match reason {
             EndReason::Local => println!("ended: by us"),
@@ -218,6 +228,12 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
             "--fetch" => fetch = true,
             "--follow" => opts.follow = Some(Duration::from_millis(value()?.parse()?)),
             "--jpeg" => opts.jpeg = Some(value()?.parse()?),
+            "--keepalive" => {
+                let times = value()?;
+                let (quiet, answer) = times.split_once(',').ok_or("--keepalive takes QUIET,ANSWER in milliseconds")?;
+                opts.keepalive = Some(rfb::Keepalive { quiet: Duration::from_millis(quiet.parse()?), answer: Duration::from_millis(answer.parse()?) });
+            }
+            "--reconnect" => opts.reconnect = Some(rfb::Reconnect { attempts: value()?.parse()?, ..rfb::Reconnect::default() }),
             action if !action.starts_with("--") => actions.push(action.to_owned()),
             other => return Err(format!("unknown option {other}").into()),
         }

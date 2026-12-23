@@ -561,7 +561,7 @@ impl App {
             let n = crate::testdrop::cut(&plan);
             // One write: unbuffered stderr writes each piece of a formatted line, and
             // FreeRDP's errors about the cut land in between.
-            let line = format!("test: cut {n} {} socket(s) to the server\n", if plan.udp { "UDP" } else { "TCP" });
+            let line = format!("{}\n", plan.how.done(n));
             eprint!("{line}");
             TimeoutAction::Drop
         });

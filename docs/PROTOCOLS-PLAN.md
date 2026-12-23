@@ -1519,6 +1519,7 @@ what builds on what: the measured link first, the figures last):
    answer, and the link is dead; then the session's reconnect, as RDP's, the same
    desktop coming back. Checked by a server that goes silent, and by Xvnc stopped and
    started under a session (`scripts/vnc-smoke.sh`).
+   *Merged 2026-12-23 as 1.2.7: see Progress.*
 4. **Input:** the forward button (extended mouse buttons), and the relative mouse with
    the pointer locked (QEMU pointer motion change). Smooth scrolling is summed into
    whole steps already (V2). Checked against the strict server; the relative mouse
@@ -1633,6 +1634,69 @@ what builds on what: the measured link first, the figures last):
     changes on a direct connection.
   - **Not checked:** a link that is slow by itself (the relay is steady and loses
     nothing; live case V24), and servers other than TigerVNC.
+- **Step 3, the keepalive and auto-reconnect** (2026-12-23, merged as 1.2.7; branch
+  v6-reconnect, deleted):
+  - **A dead link** (`rfb::Keepalive`, on in every session): when nothing came for
+    three seconds, a server that has fences is sent one; six more seconds of nothing
+    and the connection is given up (`Error::Silent`). Nine seconds, as RDP's TCP
+    timeout. Any byte is a sign of life, so a busy link is never asked. A read or a
+    write that stops in the middle of a message has the same nine seconds (the
+    socket's own timeouts, set once the session runs: a server may wait for its local
+    user during the sign-in), and so has the rest of an update from a server without
+    fences. Between updates such a server can only be watched by TCP's own keepalive
+    (probes after three seconds of nothing, the connection dropped after nine
+    without an answer), which every connection we make has.
+  - **Brought back** (`rfb::Reconnect`): a session whose connection broke or went
+    silent connects again and signs in again: at once, then every three seconds (as
+    RDP), 20 times unless the file says otherwise. The count begins anew once it is
+    back. A server reached again has ten seconds for its first word, so a machine
+    that takes connections and says nothing doesn't hold an attempt for ever.
+  - **Not a session the server closed.** RFB has no word for why a server ends: an
+    orderly close is a logout, a server stopped, a viewer who asked to be alone, an
+    idle limit. Connecting again would sign in to a new desktop, or take the place
+    back from whoever took it. So only a broken or silent connection is made again
+    (RDP reconnects after a network break too, not after a logoff); a write of ours
+    that fails on a connection the server had closed counts as the server's close.
+  - **The sign-in** on the new connection is given what signed the session in
+    before, kept in memory for as long as it runs (as an RDP session keeps its own).
+    Nobody is asked in the middle; a server that turns it down now ends the session
+    with its reason. A certificate or key accepted before isn't asked about again.
+  - **What is carried over:** whether the picture is on screen, the pointer shapes'
+    numbers, what the connection can do (told again only if the first update says
+    otherwise). What isn't: input and clipboard requests made of the old connection
+    (typed at a still picture, they aren't replayed), and the picture, which comes
+    whole again at the server's size.
+  - **Told as RDP's:** the app gets the same two events (the notice "Reconnecting to
+    …" with the attempt's number over the last picture, the launcher's status), the
+    log the same two lines, `reconnecting: attempt 1 of 20` and `reconnected`, with
+    the reason before the first.
+  - **The settings are RDP's two**, now shown for VNC connections as well:
+    "Reconnect if the connection is dropped" (`autoreconnection enabled`) and
+    "Reconnect attempts" (`autoreconnect max retries`). The keepalive has none.
+  - **For the live tests,** `--test-drop=silent:N` puts a socket on which nothing
+    ever comes in the connection's place (`tcp:N` shuts it down, which reads as the
+    server's own close and ends a VNC session). A socket filter that drops every
+    packet would have left the server waiting too, but this kernel refuses one on a
+    TCP socket.
+  - **Found on the way:** a server without fences that stopped in the middle of an
+    update was waited for without a limit, and a write that failed on a connection
+    the server had just closed was taken for a broken link.
+  - **Checked:** 889 unit tests and clippy; the crate's 163 eight times on end
+    under full CPU load (twelve new: the socket's options, a closed connection told
+    from a reset one, and the session against strict servers that go silent, answer,
+    stop in the middle of an update, close, come back, refuse the second sign-in,
+    and never come back). `scripts/rfb-servers.sh`'s case `reconnect` (146
+    checks in all): Xvnc stopped under the crate's session is given up and found
+    again at the first attempt with the screen's picture, a quiet one that answers is
+    left alone, one that ends has ended the session. `scripts/vnc-smoke.sh` (190
+    checks, eleven new): the same under the app's session, with the notice in the
+    picture, the second sign-in unasked, and a click on the new connection. Live
+    cases V26 and V27 on the runner's own Xvnc (`scripts/live-smoke.sh`). The whole
+    suite, `scripts/smoke.sh --jobs 4`: all 20 scripts pass, twice.
+  - **Not checked:** a real network that goes away (live case V25: by hand), a
+    connection that TCP's keepalive alone gives up (it needs packets dropped, which
+    needs root here: only that the options are set is tested), and servers other
+    than TigerVNC.
 
 ### V7. Later, each on its own
 

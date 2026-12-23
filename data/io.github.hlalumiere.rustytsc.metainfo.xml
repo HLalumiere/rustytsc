@@ -50,6 +50,11 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.2.7" date="2026-12-23" type="stable">
+      <description>
+        <p>A VNC session notices a connection that died without a word, within seconds, and connects again by itself as an RDP session does, with the password it had. "Reconnect if the connection is dropped" and "Reconnect attempts" now apply to VNC connections too.</p>
+      </description>
+    </release>
     <release version="1.2.6" date="2026-12-23" type="stable">
       <description>
         <p>Inside: a test that could wait for ever on a program it had ended no longer does. The app itself is unchanged.</p>

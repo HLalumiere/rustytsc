@@ -13,6 +13,8 @@
 # picture, input, the clipboard, the size, and updates no faster than they are shown.
 # And the picture's quality following the link: a moving picture through a relay that
 # slows the connection (the example "slow"), to a speed that changes under it.
+# And a dead link: Xvnc stopped under a session, which gives the connection up and is
+# back once the server goes on; and Xvnc ended, which ends the session.
 #
 # Needs: tigervnc-standalone-server (Xtigervnc, vncpasswd), x11vnc, openssl, xmessage,
 # xsetroot, xrandr, xev; ffmpeg and ffplay for a picture of many colours and a moving
@@ -594,6 +596,39 @@ if wanted quality; then
         if [ "${kbit:-0}" -gt 8000 ]; then ok "the link's speed follows ($kbit kbit/s)"; else bad "the link's speed: ${kbit:-none} kbit/s, on a link that was opened" "$out"; fi
         stop "$relay" "$film"
     fi
+fi
+
+# --- Xvnc that stands still, and one that goes: a dead link, and a server's end -----
+if wanted reconnect; then
+    case_ reconnect
+    xvnc -SecurityTypes None
+    exact="$(hash_of "$(run "$port" --allow-none)")"
+    # Stopped (not ended): nothing comes from it and nothing is answered, as on a link
+    # that died without a word. A second of nothing and the session asks; two more and
+    # it gives the connection up and makes another, which the server takes (the kernel
+    # does) and doesn't greet until it goes on, four seconds later.
+    watching=(--allow-none --quiet 0 --keepalive 1000,2000 --reconnect 5)
+    ( sleep 2; kill -STOP "$xvnc_pid"; sleep 7; kill -CONT "$xvnc_pid" ) &
+    freezer=$!; pids+=("$freezer")
+    out="$(session "$port" "${watching[@]}" wait:14000)"
+    wait "$freezer" 2>/dev/null
+    kill -CONT "$xvnc_pid" 2>/dev/null
+    expect "a server that stands still is given up, and a new connection tried" "^reconnecting: attempt 1 of 5, since nothing came from the server for 3 seconds, nor when it was asked" "$out"
+    expect "once it goes on, the session is back" "^reconnected: 800×600" "$out"
+    refuse "in that one attempt" "^reconnecting: attempt 2 " "$out"
+    if [ -n "$exact" ] && [ "$(hash_of "$out")" = "$exact" ]; then ok "and its picture is the screen's"; else bad "the picture after coming back differs from the screen's" "$out"; fi
+    expect "it ends when we say, as ever" "^ended: by us" "$out"
+    # A server that answers is left alone: quiet for six seconds, asked five times or
+    # so, and nothing ends.
+    out="$(session "$port" "${watching[@]}" wait:6000)"
+    refuse "a quiet server that answers isn't given up" "^reconnecting: " "$out"
+    # Ended (its desktop is gone): the session ends too, and nothing is tried.
+    ( sleep 2; kill "$xvnc_pid" ) &
+    ender=$!; pids+=("$ender")
+    out="$(session "$port" "${watching[@]}" wait:8000)"
+    wait "$ender" 2>/dev/null
+    expect "a server that ends has ended the session" "^ended: the server hung up" "$out"
+    refuse "and no new connection is tried" "^reconnecting: " "$out"
 fi
 
 # --- x11vnc, serving the same display ---------------------------------------------

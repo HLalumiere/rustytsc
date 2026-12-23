@@ -30,6 +30,20 @@
 //! is that of the updates we mostly waited for, and no less than that of one that came
 //! whole after the socket had been empty. Where the quality is left to us
 //! ([`Options::follow`]), it follows the link: [`crate::follow`].
+//!
+//! **A dead link** is noticed where the session is told to look ([`Keepalive`]): a
+//! server that has fences is sent one when nothing came from it for a while, and a
+//! connection on which nothing comes after that either is taken as dead
+//! ([`Error::Silent`]). Any byte is a sign of life, so a server busy with an update
+//! isn't asked. A read or a write that stops in the middle of a message has the same
+//! patience, and TCP's own keepalive watches the connections we make ourselves, for
+//! the servers without fences.
+//!
+//! **Brought back** ([`Reconnect`]): a session whose link broke or went silent makes a
+//! new connection and signs in again, a few times over, and goes on with the server's
+//! desktop as it is then ([`Handler::reconnecting`], [`Handler::reconnected`]). Not one
+//! the server closed: RFB has no word for why, and a server that closes a connection
+//! has ended the session (its desktop is gone, another viewer took it, its time was up).
 use crate::clipboard::{Clip, Format, Formats};
 use crate::connection::{Connection, Event};
 use crate::error::{Error, Result};
@@ -65,6 +79,53 @@ pub const AHEAD: usize = 3;
 const HOLD: Duration = Duration::from_secs(1);
 /// The least time between two fences that measure the trip there and back.
 const MEASURE_EVERY: Duration = Duration::from_secs(1);
+
+/// How a session notices a link that died without a word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Keepalive {
+    /// With nothing from the server for this long, it is asked for a sign of life: a
+    /// fence, where it has them.
+    pub quiet: Duration,
+    /// With nothing for this long after that either, the connection is taken as dead.
+    /// A read or a write in the middle of a message waits for both together.
+    pub answer: Duration,
+}
+
+impl Default for Keepalive {
+    /// Asked after three seconds, dead after six more: nine in all, as long as an RDP
+    /// session waits for TCP's acknowledgements.
+    fn default() -> Self {
+        Self { quiet: Duration::from_secs(3), answer: Duration::from_secs(6) }
+    }
+}
+
+impl Keepalive {
+    /// From the last byte to the connection's end.
+    pub fn dead(&self) -> Duration {
+        self.quiet + self.answer
+    }
+}
+
+/// How a session whose link broke is brought back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reconnect {
+    /// The most new connections tried, one after the other, before the session ends
+    /// with what the last one failed on. Counted anew after each that brought it back.
+    pub attempts: u32,
+    /// The wait before each attempt but the first, which is made at once.
+    pub pause: Duration,
+    /// How long a server that took the new connection may take to say its first word
+    /// (RFB's server speaks first): one that stands still is given up, for the next
+    /// attempt.
+    pub greeting: Duration,
+}
+
+impl Default for Reconnect {
+    /// Twenty attempts three seconds apart, as an RDP session's.
+    fn default() -> Self {
+        Self { attempts: 20, pause: Duration::from_secs(3), greeting: Duration::from_secs(10) }
+    }
+}
 
 /// What a connection tells the session, on the connection's thread. The sign-in's
 /// questions ([`Ask`]) come first, then [`connected`](Self::connected), and
@@ -119,6 +180,21 @@ pub trait Handler: Ask + Send + 'static {
     /// from now on, and why.
     fn quality(&mut self, step: &follow::Step) {
         let _ = step;
+    }
+    /// The link broke (`why`, as the session's end would have said it) and a new
+    /// connection is about to be tried: the `attempt`th of `most`. Nothing of the old
+    /// connection is valid from here on: no frame of it is to be acknowledged, and
+    /// what was asked of it and not done yet is dropped. The sign-in's questions
+    /// ([`Ask`]) come again, then [`reconnected`](Self::reconnected), or this again,
+    /// or [`disconnected`](Self::disconnected).
+    fn reconnecting(&mut self, attempt: u32, most: u32, why: &str) {
+        let _ = (attempt, most, why);
+    }
+    /// Signed in again, on a new connection: the desktop's size and name, as
+    /// [`connected`](Self::connected) says them the first time, and the same frames
+    /// after it.
+    fn reconnected(&mut self, width: u32, height: u32, name: &str) {
+        let _ = (width, height, name);
     }
     /// The session ended. Called once, last.
     fn disconnected(&mut self, reason: EndReason) {
@@ -224,6 +300,7 @@ impl Session {
     {
         // With the session's thread between two connections, on its own while it runs.
         let mut dial = Some(dial);
+        let keepalive = opts.keepalive;
         let reach = move |shared: &Arc<Shared>, handler: &mut H| {
             let (tx, rx) = mpsc::channel();
             let theirs = shared.clone();
@@ -248,6 +325,11 @@ impl Session {
             };
             // Input is a few bytes at a time, and each must go when it is written.
             stream.set_nodelay(true)?;
+            // The kernel's own watch, from the sign-in on. (On what isn't TCP's it
+            // fails, and the session's own is all there is.)
+            if let Some(k) = keepalive {
+                let _ = crate::transport::keep_alive(stream.as_fd(), k.quiet, k.dead());
+            }
             if let Ok(address) = stream.peer_addr() {
                 handler.reached(address);
             }
@@ -407,15 +489,71 @@ where
     H: Handler,
     R: FnMut(&Arc<Shared>, &mut H) -> Result<Transport<S>>,
 {
+    let stopped = || shared.stop.load(Ordering::SeqCst);
+    // Brought back only where we make our own connections.
+    let policy = opts.reconnect.filter(|p| again && p.attempts > 0);
+    // What a connection leaves to the next.
+    let mut carried = Carried::default();
+    // The session has been there, and the attempts made to bring it back since.
+    let (mut back, mut attempts) = (false, 0u32);
     let ended = loop {
-        let opened = reach(&shared, &mut handler).and_then(|transport| Connection::open(transport, &opts, &mut handler));
-        match opened {
-            // RFB has no second sign-in on a connection (the server has closed it): a
-            // new one, where we make our own and the caller says so.
-            Err(Error::SignIn(why)) if again && !shared.stop.load(Ordering::SeqCst) && handler.again(&why) => {
-                *shared.socket.lock().unwrap() = None;
+        let opened = reach(&shared, &mut handler).and_then(|transport| {
+            // A server reached again says its first word in time, or isn't waited for.
+            if let Some(p) = policy.filter(|_| back) {
+                greeted(&shared, p.greeting)?;
             }
-            opened => break opened.and_then(|c| Driver::new(c, &shared, &opts).run(&mut handler, &rx)),
+            Connection::open(transport, &opts, &mut handler)
+        });
+        let ended = match opened {
+            // RFB has no second sign-in on a connection (the server has closed it): a
+            // new one, where we make our own and the caller says so. (Not while the
+            // session is brought back: what signed it in before is turned down.)
+            Err(Error::SignIn(why)) if again && !back && !stopped() && handler.again(&why) => {
+                *shared.socket.lock().unwrap() = None;
+                continue;
+            }
+            Ok(c) => {
+                // (What was asked while the new connection was made is the old one's too.)
+                if back {
+                    carried.take(&rx);
+                }
+                let mut driver = Driver::new(c, &shared, &opts, &carried);
+                let ended = match driver.run(&mut handler, &rx, back).map_err(|e| silent(e, opts.keepalive)) {
+                    // What failed on a connection the server had closed (something of
+                    // ours written after it, mostly) is the server's end, not the link's.
+                    Err(Error::Io(_)) if crate::transport::closed_by_peer(shared.socket().as_fd()) => Ok(()),
+                    ended => ended,
+                };
+                carried = driver.carry();
+                (back, attempts) = (true, 0);
+                if !matches!(&ended, Err(e) if e.broke()) {
+                    break ended;
+                }
+                ended
+            }
+            // The first connection, or a failure that the next attempt would meet too.
+            Err(e) if !back || !e.passing() => break Err(e),
+            Err(e) => Err(e),
+        };
+        let Some(p) = policy.filter(|p| attempts < p.attempts && !stopped()) else { break ended };
+        attempts += 1;
+        // Between two connections: no socket, and nothing that was asked of the old one
+        // is done on the new one (what was typed into a picture that stood still isn't
+        // typed minutes later). Whether the picture is on screen is kept.
+        *shared.socket.lock().unwrap() = None;
+        carried.take(&rx);
+        handler.reconnecting(attempts, p.attempts, &ended.err().map_or(String::new(), |e| e.to_string()));
+        if attempts > 1 {
+            let until = Instant::now() + p.pause;
+            while !stopped() && Instant::now() < until {
+                if shared.wake.sleep_for(until.saturating_duration_since(Instant::now())).is_err() {
+                    break;
+                }
+            }
+            carried.take(&rx);
+        }
+        if stopped() {
+            break Ok(());
         }
     };
     let reason = match ended {
@@ -431,6 +569,64 @@ where
     drop(rx);
     shared.shut();
     handler.disconnected(reason);
+}
+
+/// A read or a write that ran out of patience, or that the kernel ended as timed out,
+/// in the session's words: the server was silent.
+fn silent(e: Error, keepalive: Option<Keepalive>) -> Error {
+    match (e, keepalive) {
+        (Error::Io(e), Some(k)) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => Error::Silent(k.dead()),
+        (e, _) => e,
+    }
+}
+
+/// Wait for the server's first word on a new connection, for `limit` at the most.
+fn greeted(shared: &Shared, limit: Duration) -> Result<()> {
+    let (socket, begun) = (shared.socket(), Instant::now());
+    loop {
+        if shared.stop.load(Ordering::SeqCst) {
+            return Err(Error::Cancelled);
+        }
+        let left = limit.saturating_sub(begun.elapsed());
+        if left.is_zero() {
+            return Err(Error::NoGreeting(limit));
+        }
+        if shared.wake.wait_for(socket.as_fd(), Some(left))? {
+            return Ok(());
+        }
+    }
+}
+
+/// What a connection leaves to the one that brings the session back.
+struct Carried {
+    /// The picture is on screen.
+    shown: bool,
+    /// The pointer shapes given out so far, and the one that is set: the next ones
+    /// are numbered after them, and the first frees it.
+    cursors: u64,
+    cursor: Option<u64>,
+    /// The clipboard's lists so far.
+    list: u64,
+    /// What the session was last told the connection can do.
+    caps: Capabilities,
+}
+
+impl Default for Carried {
+    fn default() -> Self {
+        Self { shown: true, cursors: 0, cursor: None, list: 0, caps: Capabilities::NONE }
+    }
+}
+
+impl Carried {
+    /// Drop what was asked of a connection that is gone, keeping what is true of the
+    /// session whatever its connection.
+    fn take(&mut self, rx: &mpsc::Receiver<Command>) {
+        for command in rx.try_iter() {
+            if let Command::Show(shown) = command {
+                self.shown = shown;
+            }
+        }
+    }
 }
 
 /// After a change of levels: what is waited for before updates are judged again.
@@ -512,6 +708,16 @@ struct Driver<'a, S> {
     /// still come: the fence whose answer says that is over, or (without fences) the
     /// updates still to pass. Nothing is judged meanwhile.
     settling: Settling,
+    // The link's life.
+    keepalive: Option<Keepalive>,
+    /// When the server was last heard: something of it was there to read.
+    heard: Instant,
+    /// When it was asked for a sign of life, with nothing heard since.
+    probed: Option<Instant>,
+    /// What the connection can do isn't told yet: a session brought back says nothing
+    /// before the server has shown itself, with its first update (until then it could
+    /// only say "nothing", of a server that could what it can now a moment ago).
+    unsettled: bool,
     // Input.
     buttons: u8,
     at: (i32, i32),
@@ -598,16 +804,16 @@ fn windows_format(f: Format) -> ClipFormat {
 }
 
 impl<'a, S: Read + Write> Driver<'a, S> {
-    fn new(c: Connection<Transport<S>>, shared: &'a Shared, opts: &Options) -> Self {
+    fn new(c: Connection<Transport<S>>, shared: &'a Shared, opts: &Options, carried: &Carried) -> Self {
         Self {
             size: c.size(),
             c,
             shared,
-            caps: Capabilities::NONE,
+            caps: carried.caps,
             prohibited: false,
             view_only: opts.view_only,
             clipboard: opts.clipboard,
-            shown: true,
+            shown: carried.shown,
             unshown: VecDeque::new(),
             wanted: false,
             continuous: None,
@@ -625,12 +831,12 @@ impl<'a, S: Read + Write> Driver<'a, S> {
             high: [None; 2],
             leds: None,
             keys_dropped: 0,
-            cursors: 0,
-            cursor: None,
+            cursors: carried.cursors,
+            cursor: carried.cursor,
             ours: Vec::new(),
             giving: None,
             theirs: Theirs::Nothing,
-            list: 0,
+            list: carried.list,
             asked: None,
             gfx_bytes: 0,
             link: Follow::new(opts.follow.unwrap_or(follow::WINDOW), opts.compress, Instant::now()),
@@ -642,10 +848,52 @@ impl<'a, S: Read + Write> Driver<'a, S> {
             fresh: None,
             again: false,
             settling: Settling::Done,
+            keepalive: opts.keepalive,
+            heard: Instant::now(),
+            probed: None,
+            unsettled: false,
         }
     }
 
-    fn run<H: Handler>(mut self, handler: &mut H, rx: &mpsc::Receiver<Command>) -> Result<()> {
+    /// What the next connection takes over.
+    fn carry(&self) -> Carried {
+        Carried { shown: self.shown, cursors: self.cursors, cursor: self.cursor, list: self.list, caps: self.caps }
+    }
+
+    /// How long the wait for the server may last before it is asked for a sign of
+    /// life, or given up. `None`: as long as it takes (nobody looks, or the server has
+    /// no fences to ask with: the kernel's watch is all there is).
+    fn patience(&self) -> Option<Duration> {
+        let k = self.keepalive?;
+        match self.probed {
+            Some(asked) => Some(k.answer.saturating_sub(asked.elapsed())),
+            None if self.c.confirmed().fence => Some(k.quiet.saturating_sub(self.heard.elapsed())),
+            // Nothing to ask with, but the rest of an update is due: as long as an
+            // answer would be waited for, in all.
+            None if self.c.in_update() => Some(k.dead().saturating_sub(self.heard.elapsed())),
+            None => None,
+        }
+    }
+
+    /// The socket had nothing just now: the server is asked for a sign of life if it
+    /// has been quiet long enough, and given up if it was asked long enough ago.
+    fn alive(&mut self) -> Result<()> {
+        let Some(k) = self.keepalive else { return Ok(()) };
+        let (fences, quiet) = (self.c.confirmed().fence, self.heard.elapsed());
+        match self.probed {
+            Some(asked) if asked.elapsed() >= k.answer => Err(Error::Silent(k.dead())),
+            None if fences && quiet >= k.quiet => {
+                self.probed = Some(Instant::now());
+                self.c.fence(0, b"alive")
+            }
+            None if !fences && self.c.in_update() && quiet >= k.dead() => Err(Error::Silent(k.dead())),
+            _ => Ok(()),
+        }
+    }
+
+    /// Run the session on its connection until that ends. `back`: the session had a
+    /// connection before this one.
+    fn run<H: Handler>(&mut self, handler: &mut H, rx: &mpsc::Receiver<Command>, back: bool) -> Result<()> {
         let (width, height) = self.size;
         let transport = match (self.c.encrypted(), self.c.security()) {
             (true, 19) => "TLS",
@@ -654,8 +902,17 @@ impl<'a, S: Read + Write> Driver<'a, S> {
         };
         self.shared.stats.lock().unwrap().transport = transport;
         let socket = self.shared.socket();
-        handler.connected(width.into(), height.into(), self.c.name());
-        handler.capabilities(self.caps);
+        // No message that stops in its middle is waited for longer than a silent server.
+        if let Some(k) = self.keepalive {
+            crate::transport::patience(socket.as_fd(), k.dead()).map_err(Error::Io)?;
+        }
+        if back {
+            self.unsettled = true;
+            handler.reconnected(width.into(), height.into(), self.c.name());
+        } else {
+            handler.connected(width.into(), height.into(), self.c.name());
+            handler.capabilities(self.caps);
+        }
         handler.frame(self.c.desktop());
         if self.clipboard {
             handler.clipboard(ClipboardEvent::Ready);
@@ -697,18 +954,21 @@ impl<'a, S: Read + Write> Driver<'a, S> {
                 // from then on (the link's speed is told by that).
                 self.empty |= self.shared.wake.nothing(socket.as_fd()).map_err(Error::Io)?;
                 let begun = Instant::now();
-                let readable = self.shared.wake.wait(socket.as_fd()).map_err(Error::Io)?;
+                let readable = self.shared.wake.wait_for(socket.as_fd(), self.patience()).map_err(Error::Io)?;
                 // Inside an update, the wait is for its bytes: the link's time.
                 if in_update {
                     self.arriving.1 += begun.elapsed();
                 }
                 if !readable {
+                    self.alive()?;
                     continue;
                 }
                 if std::mem::take(&mut self.empty) {
                     self.first = Some(Instant::now());
                 }
             }
+            // Something of the server's is there: it lives.
+            (self.heard, self.probed) = (Instant::now(), None);
             let before = self.shared.bytes_in.load(Ordering::Relaxed);
             let waited = |c: &Connection<Transport<S>>| c.stream().map_or(Duration::ZERO, Transport::waited);
             let waited_before = waited(&self.c);
@@ -748,7 +1008,7 @@ impl<'a, S: Read + Write> Driver<'a, S> {
         let sizes = confirmed.desktop_size && !self.prohibited && !self.view_only;
         let rich = confirmed.clipboard.is_some_and(|caps| [Format::Rtf, Format::Html, Format::Dib].iter().any(|f| caps.formats.has(*f)));
         let caps = Capabilities { resize: sizes, monitors: sizes, rich_clipboard: rich, ..Capabilities::NONE };
-        if caps != self.caps {
+        if caps != self.caps && !self.unsettled {
             self.caps = caps;
             *self.shared.caps.lock().unwrap() = caps;
             handler.capabilities(caps);
@@ -851,6 +1111,7 @@ impl<'a, S: Read + Write> Driver<'a, S> {
                 // Every update, asked for or not, is followed by one request (where
                 // updates are asked for).
                 if let Some(id) = frame.frame_id {
+                    self.unsettled = false;
                     self.unshown.push_back(id);
                     self.wanted = true;
                     self.measure()?;

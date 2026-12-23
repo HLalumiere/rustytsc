@@ -91,6 +91,13 @@ pub struct Options {
     /// they take longer. For a session ([`crate::Session`]), and only where `jpeg` is
     /// `None`: a quality that was fixed stays.
     pub follow: Option<std::time::Duration>,
+    /// How a session notices a link that died without a word ([`crate::session::Keepalive`]).
+    /// `None`: it doesn't look, and waits for as long as the server says nothing.
+    pub keepalive: Option<crate::session::Keepalive>,
+    /// A session whose link broke is brought back on a new connection
+    /// ([`crate::session::Reconnect`]), where it makes its own connections
+    /// ([`crate::Session::connect`]). `None`: it ends.
+    pub reconnect: Option<crate::session::Reconnect>,
     /// The encoding asked for before the others (one of [`crate::ENCODINGS`]): servers
     /// take the first they have. `None`: our own order.
     pub encoding: Option<i32>,
@@ -109,7 +116,7 @@ impl Default for Options {
     /// Shared, no connection without a sign-in, and the keyboard, the mouse and the
     /// clipboard ours to use.
     fn default() -> Self {
-        Self { shared: true, allow_none: false, require: Require::Any, host: String::new(), roots: Vec::new(), jpeg: None, compress: None, follow: None, encoding: None, cursor: true, view_only: false, clipboard: true }
+        Self { shared: true, allow_none: false, require: Require::Any, host: String::new(), roots: Vec::new(), jpeg: None, compress: None, follow: None, keepalive: None, reconnect: None, encoding: None, cursor: true, view_only: false, clipboard: true }
     }
 }
 
