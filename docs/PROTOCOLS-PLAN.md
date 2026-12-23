@@ -1404,6 +1404,53 @@ merge into main when V4 is complete, on the user's go):
   options pages, generated from the catalog as the RDP ones are), Roadmap, PLAN.md and
   STATUS.md.
 
+**Steps**, each a commit on the branch `v5-vnc-tests` with every test passing; one merge
+at the end, a patch (tests and docs: nothing new for the user to do):
+
+1. **The VNC scripts in the list and in CI.** `scripts/vnc-smoke.sh` (the session
+   against Xvnc) and `scripts/rfb-servers.sh` (the crate's probe against Xvnc and x11vnc)
+   join `scripts/smoke.sh`'s list as a shard of their own, `vnc`, a sixth job of CI's
+   smoke matrix; the runner gets TigerVNC, x11vnc and the X programs the scripts draw
+   and listen with. What a script skips for want of a server fails on the runner
+   instead (`SMOKE_REQUIRE_XVNC`, `SMOKE_REQUIRE_X11VNC`, `SMOKE_REQUIRE_GI`, as
+   `SMOKE_REQUIRE_GPU` does for the RDP scripts): a runner that lost a package must not
+   pass by checking nothing. The launcher's script, whose case V4 starts an Xvnc, is
+   held to the same. `smoke.sh --check` counts a VNC server's display as the port it is
+   (5900 + N), so two scripts side by side never share one.
+2. **What the session's script didn't check, of this phase's list.** Keys through the
+   second key event (QEMU's, by scancode: a server that takes them gets the key that was
+   pressed, whatever our layout makes of it, and one that doesn't gets the letter), and
+   the pointer in the server's shape, drawn here (in a picture taken with the pointer,
+   and absent from the server's picture). The rest of the list was already there:
+   each way to sign in that Xvnc has, sizes through ExtendedDesktopSize, the clipboard
+   both ways, a server that goes away.
+3. **Live cases.** `livetest` learns that a case has a protocol: a VNC case's file is a
+   `.rustytsc` one (what the app writes for VNC since V4, not `.vnc`: that is other
+   viewers' format, which a case imports), for a VNC server the runner asks for apart
+   from the RDP computer, with what it is (macOS Screen Sharing, RealVNC, TightVNC,
+   UltraVNC, gnome-remote-desktop, QEMU, Proxmox, another), so a case for one kind is
+   skipped on the others. The server's name, account and password are kept out of the
+   results as the RDP computer's are. The cases: `tests/live/cases.toml`, LIVE-TESTS.md
+   and the group guide. One case needs no one and runs in CI with the other unattended
+   ones: a VNC case against an Xvnc the runner starts, so the runner's own VNC path is
+   checked on every push.
+4. **Docs.** README's first line and features, the package's description, the wiki
+   (VNC Connections, the options pages, Roadmap, Development for the new shard and the
+   live cases), PLAN.md, STATUS.md.
+
+**How V5 is checked**, cheapest first:
+- **`scripts/smoke.sh --check`** (in CI's test job): the list, CI's matrix and the ports
+  agree.
+- **Unit tests** in `livetest`: every case's file parses back, a VNC case's with its
+  protocol and address; the group guide lists every case; a VNC server's name and
+  account never reach the results.
+- **The scripts themselves**, here with `--ci` (the requirements of CI, on a machine that
+  has the servers) and then on the runner, before the merge: CI runs for main alone, so
+  a run on the branch is started by hand (workflow_dispatch), and what the runner shows
+  that this machine didn't is fixed on the branch.
+- **Live cases** need the servers and someone there: none is run in this phase unless a
+  server is at hand; the runner's path is checked by the unattended case.
+
 ### V6. Ahead of the others (weight 3)
 
 The rest of "VNC: what we add", each a patch merge with its smoke check and its
