@@ -24,6 +24,9 @@ pub mod encoding {
     pub const LAST_RECT: i32 = -224;
     /// The pointer's shape, to draw here: pixels and a mask.
     pub const CURSOR: i32 = -239;
+    /// QEMU's pointer motion change: the server says whether it takes the pointer's
+    /// place, or how far it moved.
+    pub const POINTER_MOTION: i32 = -257;
     /// QEMU's extended key event: keys by their scancodes.
     pub const QEMU_KEY: i32 = -258;
     /// The keyboard's lights.
@@ -37,6 +40,8 @@ pub mod encoding {
     pub const CONTINUOUS_UPDATES: i32 = -313;
     /// The pointer's shape with alpha.
     pub const CURSOR_ALPHA: i32 = -314;
+    /// More mouse buttons than PointerEvent's eight: "forward".
+    pub const EXTENDED_MOUSE_BUTTONS: i32 = -316;
     /// The Extended Clipboard.
     pub const EXTENDED_CLIPBOARD: i32 = 0xc0a1_e5ce_u32 as i32;
 }
@@ -80,6 +85,21 @@ pub fn key(keysym: u32, down: bool) -> [u8; 8] {
 pub fn pointer(buttons: u8, x: u16, y: u16) -> [u8; 6] {
     let (x, y) = (x.to_be_bytes(), y.to_be_bytes());
     [5, buttons, x[0], x[1], y[0], y[1]]
+}
+
+/// PointerEvent with a second mask ("ExtendedMouseButtons Pseudo-encoding"): the top
+/// bit of the first says that one more byte follows, and is no button there. `buttons`
+/// are the first seven of [`pointer`]'s; of `more`, bit 0 is "back" and bit 1
+/// "forward", the rest reserved.
+pub fn pointer_extended(buttons: u8, more: u8, x: u16, y: u16) -> [u8; 7] {
+    let (x, y) = (x.to_be_bytes(), y.to_be_bytes());
+    [5, 0x80 | (buttons & 0x7f), x[0], x[1], y[0], y[1], more & 0b11]
+}
+
+/// How far the pointer moved, as a PointerEvent's coordinate for a server that takes
+/// motion ("QEMU Pointer Motion Change Pseudo-encoding"): 0x7fff is no motion.
+pub fn motion(delta: i32) -> u16 {
+    (0x7fff + delta.clamp(-0x7fff, 0x7fff)) as u16
 }
 
 /// SetDesktopSize ("ExtendedDesktopSize Pseudo-encoding"): the desktop's size and its
@@ -220,6 +240,12 @@ mod tests {
     #[test]
     fn pointer_event() {
         assert_eq!(pointer(0b101, 300, 2), [5, 5, 1, 44, 0, 2]);
+        // The second mask: "forward" alone, and both with the left button. The first
+        // mask's top bit is the marker, whatever came in it.
+        assert_eq!(pointer_extended(0, 2, 300, 2), [5, 0x80, 1, 44, 0, 2, 2]);
+        assert_eq!(pointer_extended(0x81, 0xff, 1, 2), [5, 0x81, 0, 1, 0, 2, 3]);
+        // Motion: nothing, a step each way, and more than the message can say.
+        assert_eq!([motion(0), motion(1), motion(-1), motion(40_000), motion(-40_000)], [0x7fff, 0x8000, 0x7ffe, 0xfffe, 0]);
     }
 
     #[test]

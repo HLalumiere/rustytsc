@@ -231,6 +231,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 println!("screens: {:?}, {:?}, {}×{}: [{}]", l.cause, l.outcome, l.width, l.height, screens.join("; "));
             }
             Ok(Event::Leds(l)) => println!("lights: scroll {}, num {}, caps {}", l.scroll, l.num, l.caps),
+            Ok(Event::PointerMode { relative }) => println!("mouse: the server now takes {}", if relative { "how far the pointer moved" } else { "where the pointer is" }),
             Ok(Event::ClipboardFormats(formats)) => {
                 println!("clipboard holds: {:?}", formats.iter().collect::<Vec<_>>());
                 if fetch && !formats.is_empty() {
@@ -267,6 +268,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "confirmed: desktop size {}, scancodes {}, fences {}, continuous updates {}, clipboard {clipboard}",
         confirmed.desktop_size, confirmed.key_codes, confirmed.fence, confirmed.continuous
     );
+    println!("mouse: a second mask of buttons {}, motion in place of the pointer's place {}", confirmed.extended_buttons, c.relative());
     if let Some(unasked) = unasked {
         println!("unasked: {unasked} updates came with no request for them");
     }

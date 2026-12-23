@@ -17,6 +17,8 @@ pub const PSEUDO: &[i32] = &[
     encoding::EXTENDED_CLIPBOARD,
     encoding::FENCE,
     encoding::CONTINUOUS_UPDATES,
+    encoding::POINTER_MOTION,
+    encoding::EXTENDED_MOUSE_BUTTONS,
 ];
 
 /// The longest side of a pointer's shape we take (the protocol's own limit, 65535, is
@@ -155,6 +157,8 @@ pub struct Confirmed {
     pub fence: bool,
     /// An EndOfContinuousUpdates came: EnableContinuousUpdates may be sent.
     pub continuous: bool,
+    /// The server takes PointerEvents with a second mask: "forward" may be sent.
+    pub extended_buttons: bool,
 }
 
 /// Screens a desktop of this size can have: each inside it, each number once.
