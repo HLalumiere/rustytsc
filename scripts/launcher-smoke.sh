@@ -38,7 +38,8 @@
 #   U24  the directory's password: set, lock, unlock with it (not the keyring), remove;
 #   U2   the consent dialog: Clipboard on, "Don't ask me again", Connect; remembered;
 #   U3   the same computer again (the answer seeded as U2 writes it): no question;
-#   U1   the dialog: Show Options, Save As (trusted), Connect; the certificate and the
+#   U1   the dialog: the banner of a file from elsewhere above its rows (not over
+#        them), Show Options, Save As (trusted), Connect; the certificate and the
 #        account asked in the session's window;
 #   U9   the connections directory: --import, --connect, --list, --connect=Nope;
 #   U18  questions show over the window showing the session: in the manager for a tab,
@@ -315,8 +316,15 @@ case_R21() {
         || { fail "R21: couldn't build noleave.c"; return; }
     LD_PRELOAD=$W/noleave.so start_app --manager
     if ! wait_title '^rustytsc - Connection Manager$' 15; then fail "R21: no manager"; return; fi
-    swaymsg '[title="^rustytsc - Connection Manager$"] floating enable, resize set 1000 640, move position 200 150' > /dev/null
-    sleep 1
+    # (Asked as the window comes up, the size may lose to the window's own first one: seen
+    # once, the manager 1600 wide and its footer off the screen. Asked until it holds.)
+    for n in 1 2 3 4 5; do
+        swaymsg '[title="^rustytsc - Connection Manager$"] floating enable, resize set 1000 640, move position 200 150' > /dev/null
+        sleep 1
+        read -r x y a b <<< "$(rect_of '^rustytsc - Connection Manager$')"
+        [ "$a $b" = "1000 640" ] && break
+    done
+    [ "$a $b" = "1000 640" ] || { fail "R21: the manager is ${a}x$b at $x,$y, not 1000x640 at 200,150"; kill "$APP"; return; }
     u11_wait_footer r21 '^rustytsc - Connection Manager$' dark || { fail "R21: no footer in the manager"; kill "$APP"; return; }
     read -r a b c e _ <<< "$(head -1 <<< "$LOGOS")"
     cx=$(( (a + b) / 2 )); cy=$(( (c + e) / 2 ))
@@ -1215,6 +1223,43 @@ case_U3() {
 # U1: the dialog, Save As, Connect; the file's clipboard (Save As keeps a file from
 # elsewhere untrusted), the certificate and the account asked in the window.
 U1_BOX_DX=-232 U1_BOX_DY=72
+# banner_above NAME: the banner of U1's dialog ends above its rows, in a full-size
+# picture NAME of the output. The banner's band is looked for in the dialog's left edge,
+# which nothing else of it reaches (its content keeps 18 px off, the header's icon 10):
+# the blue pixels there, as pix.py finds the test server's icon (B - R > 40). The strip
+# right under the band is the content's top margin: the window's background from side to
+# side. With the banner drawn over the rows (it took three lines and was given the room
+# of one) the "Protocol" and "Computer" boxes lay in that strip.
+banner_above() {
+    local x y w h n by0 by1 bg
+    read -r x y w h <<< "$(rect_of '^rustytsc - Remote Desktop Connection$')"
+    ppm "$1"
+    read -r n _ by0 _ by1 <<< "$($PIX "$W/$ID/$1.ppm" icon $(( x + 2 )) "$y" $(( x + 6 )) $(( y + h )))"
+    if [ "${n:-0}" = 0 ]; then fail "$ID: $1: no banner in the ${w}x$h dialog at $x,$y"; return; fi
+    echo "  ($1: the dialog is ${w}x$h, its banner $(( by1 - by0 + 1 )) high from $(( by0 - y )))"
+    bg=$($PIX "$W/$ID/$1.ppm" at $(( x + 3 )) $(( by1 + 5 )))
+    # shellcheck disable=SC2086
+    check "$ID: $1: the banner ends above the dialog's rows" \
+        $PIX "$W/$ID/$1.ppm" near $(( x + 12 )) $(( by1 + 3 )) $(( x + w - 12 )) $(( by1 + 9 )) $bg 2 0.99
+}
+# footer_whole NAME: the dialog's last line (the version and the links) is in the window
+# with its margin under it, in a full-size picture NAME: something is drawn in the band
+# where it stands, and the band under it, the content's bottom margin, is the window's
+# background. With the content laid out higher than the window (as it was beside the
+# banner once that had its place in it: at the height of the banner's three lines, where
+# it took one) the line stood in its own margin or fell out of the window.
+footer_whole() {
+    local x y w h bg
+    read -r x y w h <<< "$(rect_of '^rustytsc - Remote Desktop Connection$')"
+    ppm "$1"
+    bg=$($PIX "$W/$ID/$1.ppm" at $(( x + 8 )) $(( y + h / 2 )))
+    # shellcheck disable=SC2086
+    check "$ID: $1: the dialog's last line is in the window" \
+        $PIX "$W/$ID/$1.ppm" far $(( x + w / 4 )) $(( y + h - 38 )) $(( x + 3 * w / 4 )) $(( y + h - 16 )) $bg 40 100
+    # shellcheck disable=SC2086
+    check "$ID: $1: with its margin under it" \
+        $PIX "$W/$ID/$1.ppm" near $(( x + w / 4 )) $(( y + h - 14 )) $(( x + 3 * w / 4 )) $(( y + h - 4 )) $bg 2 0.99
+}
 case_U1() {
     case_dirs U1 no-certificate
     # No user name: the account question starts in User name.
@@ -1223,8 +1268,22 @@ case_U1() {
     GDK_DEBUG=no-portals start_app "$W/U1/U1.rdp" /prompt /edit
     if ! wait_title '^rustytsc - Remote Desktop Connection$' 15; then fail "U1: no dialog"; return; fi
     sleep 1; picture 1-dialog
+    # The file is from elsewhere, so the dialog says so in a banner, which wraps at the
+    # compact dialog's width: the window has the banner's whole height at once (from
+    # GTK's first size), and again when the options go (from fit, window.rs).
+    local first again
+    first=$(rect_of '^rustytsc - Remote Desktop Connection$')
+    banner_above 1-dialog
     alt 24; sleep 1.5
     picture 2-options
+    # Beside the options the banner is one line, and the content is as high as the window.
+    footer_whole 2-options
+    alt 24; sleep 1
+    again=$(rect_of '^rustytsc - Remote Desktop Connection$')
+    [ "${again#* * }" = "${first#* * }" ] && pass "U1: the options shown and hidden, the dialog has its first size (${first#* * })" \
+        || fail "U1: after its options the dialog is ${again#* * }, not ${first#* * }"
+    banner_above 2-compact-again
+    alt 24; sleep 1.5
     local d
     d=$(bus_path save-directory) || { fail "U1: the dialog's actions aren't on the bus"; return; }
     act "$d" save-as

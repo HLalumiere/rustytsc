@@ -397,7 +397,7 @@ impl Dialog {
     }
 
     fn create(launcher: &Rc<Launcher>, switches: Vec<String>, entry: Option<Entry>) -> Rc<Self> {
-        let win = adw::ApplicationWindow::builder().application(&launcher.app).title("rustytsc - Remote Desktop Connection").default_width(560).resizable(true).build();
+        let win = adw::ApplicationWindow::builder().application(&launcher.app).title("rustytsc - Remote Desktop Connection").default_width(COMPACT_WIDTH).resizable(true).build();
         fix_app_id(win.upcast_ref());
         let toasts = adw::ToastOverlay::new();
         let computer = adw::EntryRow::builder().title("Computer").build();
@@ -837,10 +837,18 @@ impl Dialog {
         foot.set_margin_top(7);
         content.append(&foot);
         self.toasts.set_child(Some(&content));
+        // The banner goes above the content, in a box with it, and not among the view's
+        // top bars: a toolbar view takes its bars' height as it is at their natural
+        // width, where the banner's sentence is one line. At the compact dialog's width
+        // it is three, and the banner was drawn over the rows below it (the window too
+        // was only one line higher). A box asks for the height at the width it gets.
+        let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        body.append(&self.untrusted);
+        self.toasts.set_vexpand(true);
+        body.append(&self.toasts);
         let view = adw::ToolbarView::new();
         view.add_top_bar(&header);
-        view.add_top_bar(&self.untrusted);
-        view.set_content(Some(&self.toasts));
+        view.set_content(Some(&body));
         self.win.set_content(Some(&crate::resize::with_grips(self.win.upcast_ref(), &view)));
         self.win.set_default_widget(Some(&connect));
         crate::surfaces::fix_popups(self.win.upcast_ref());
@@ -1195,8 +1203,9 @@ impl Dialog {
             let (_, nat_w, _, _) = content.measure(gtk::Orientation::Horizontal, -1);
             nat_w.max(860).min(max_w)
         } else {
-            560.min(max_w)
+            COMPACT_WIDTH.min(max_w)
         };
+        self.hold_banner(w);
         let (min_h, nat_h, _, _) = content.measure(gtk::Orientation::Vertical, w);
         let h = nat_h.min(max_h).max(min_h);
         self.win.set_default_size(w, h);
@@ -1204,6 +1213,19 @@ impl Dialog {
         // The compact dialog has a fixed size, as mstsc's does (GTK can't fix only the
         // height: a window is resizable or not).
         self.win.set_resizable(self.options_open.get());
+    }
+
+    /// Keep the banner from getting narrower than the window is now, `width`, or than
+    /// its sentence on one line if that is less: it then never takes more lines than it
+    /// has at this width. An `adw::ApplicationWindow` gives its content no less than
+    /// the height it needs at its least width (`AdwBreakpointBin`), however wide the
+    /// window is. With a banner free to wrap, that least width is where its sentence
+    /// takes three lines: beside the options, where it takes one, the content was laid
+    /// out two lines higher than the window and the dialog's last line fell out of it.
+    fn hold_banner(&self, width: i32) {
+        self.untrusted.set_size_request(-1, -1);
+        let (_, line, _, _) = self.untrusted.measure(gtk::Orientation::Horizontal, -1);
+        self.untrusted.set_size_request(width.min(line), -1);
     }
 
     /// Whether the window has a size other than the one `fit` gave it (or is maximized).
@@ -1337,9 +1359,14 @@ impl Dialog {
         let untrusted = self.entry.is_none() && !doc.trust.trusted();
         if self.untrusted.get_visible() != untrusted {
             self.untrusted.set_visible(untrusted);
-            // The dialog's height follows, unless the user sized it by hand.
-            if self.win.is_mapped() && (self.fitted.get() == (0, 0) || !self.resized_by_hand()) {
+            // The dialog's height follows, unless the user sized it by hand. Not shown
+            // yet, it is compact and GTK gives it its first size.
+            if !self.win.is_mapped() {
+                self.hold_banner(COMPACT_WIDTH);
+            } else if self.fitted.get() == (0, 0) || !self.resized_by_hand() {
                 self.fit();
+            } else {
+                self.hold_banner(self.win.width());
             }
         }
         let f = &doc.file;
@@ -1783,6 +1810,9 @@ Only when {}", why.join(" and "));
         });
     }
 }
+
+/// The compact dialog's width (with its options, `fit` gives it the width they need).
+const COMPACT_WIDTH: i32 = 560;
 
 /// Shown while the dialog holds settings it doesn't trust: otherwise nothing says why
 /// Connect asks about them every time. Its button is "Trust These Settings…".
