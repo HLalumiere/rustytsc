@@ -527,6 +527,7 @@ const DECODER: &[(&str, &str)] = &[("auto", "Automatic: NVDEC, VA-API, then soft
 const AUDIO_BACKEND: &[(&str, &str)] = &[("native", "rustytsc's player"), ("freerdp", "FreeRDP's PulseAudio output")];
 // 10 is "no key": a file's `i` value can't be negative, and 0 to 9 are levels.
 const VNC_QUALITY: &[(i64, &str)] = &[
+    (11, "Automatic"),
     (10, "Exact"),
     (9, "JPEG, quality 9 (the best)"),
     (8, "JPEG, quality 8"),
@@ -631,7 +632,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting { key: "bandwidthautodetect", page: Page::Experience, section: "Performance", label: "Detect bandwidth", help: "Measure the bandwidth when connecting", default: ON, advanced: true, ..BASE },
     Setting { key: "compression", page: Page::Experience, section: "Performance", label: "Compression", help: "Compress the data sent between the computers", default: ON, widget: Widget::Choice(COMPRESSION), advanced: true, ..BASE },
     Setting { key: "videoplaybackmode", page: Page::Experience, section: "Performance", label: "Efficient multimedia streaming", help: "Send video in its own format instead of as redrawn pictures", default: ON, advanced: true, ..BASE },
-    Setting { key: "vnc quality", page: Page::Experience, section: "Picture", label: "Picture quality", help: "Exact, or as JPEG to use less bandwidth", default: Default::Int(10), widget: Widget::Choice(VNC_QUALITY), protocols: VNC, ..BASE },
+    Setting { key: "vnc quality", page: Page::Experience, section: "Picture", label: "Picture quality", help: "As the connection allows, exact, or as JPEG to use less bandwidth", default: Default::Int(11), widget: Widget::Choice(VNC_QUALITY), protocols: VNC, ..BASE },
     Setting { key: "vnc local cursor", page: Page::Experience, section: "Picture", label: "Draw the pointer on this computer", help: "It follows the mouse at once, in the remote pointer's shape", default: ON, needs: &[Need::Off("vnc view only")], protocols: VNC, ..BASE },
     Setting { key: "vnc compression", page: Page::Experience, section: "Picture", label: "Compression", help: "How hard the server packs what it sends", default: Default::Int(10), widget: Widget::Choice(VNC_COMPRESSION), advanced: true, protocols: VNC, ..BASE },
     Setting { key: "vnc encoding", page: Page::Experience, section: "Picture", label: "Encoding", help: "The way of sending the picture asked for first", widget: Widget::Words(VNC_ENCODING), advanced: true, protocols: VNC, ..S },

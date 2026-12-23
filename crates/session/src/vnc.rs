@@ -103,10 +103,12 @@ pub fn prepare(opts: &cli::Options, file: Option<&RdpFile>) -> Result<Start, Str
         shared: on("vnc shared", true),
         allow_none: own && on("vnc allow none", false),
         require: require(&named),
-        // JPEG where the file asks for it, by its quality (0, the least, to 9). Without
-        // the key, or with a number above (10 is how the dialog writes "exact"), every
-        // picture is the server's to the bit.
+        // JPEG where the file asks for it, by its quality (0, the least, to 9); with 10
+        // (how the dialog writes "exact") every picture is the server's to the bit.
         jpeg: named.get_int("vnc quality").filter(|q| (0..=9).contains(q)).map(|q| q as u8),
+        // Without the key, or with any other number (11 is how the dialog writes
+        // "automatic"), the quality follows the link.
+        follow: (!matches!(named.get_int("vnc quality"), Some(0..=10))).then_some(rfb::follow::WINDOW),
         // The same for how hard the server packs what it sends: 0 to 9, else its own.
         compress: named.get_int("vnc compression").filter(|l| (0..=9).contains(l)).map(|l| l as u8),
         encoding: encoding(&named),
@@ -165,7 +167,11 @@ impl Module for Start {
                 rfb::Require::Encrypted => "encrypted only",
                 rfb::Require::Checked => "encrypted, with a server that shows who it is",
             },
-            o.jpeg.map_or("to the bit".to_string(), |q| format!("as JPEG where the server likes, quality {q} of 9")),
+            match (o.jpeg, o.follow) {
+                (Some(q), _) => format!("as JPEG where the server likes, quality {q} of 9"),
+                (None, Some(_)) => "to the bit while it arrives in time, as JPEG on a slow connection".to_string(),
+                (None, None) => "to the bit".to_string(),
+            },
             o.compress.map_or(String::new(), |l| format!(", compression {l} of 9")),
             o.encoding.map_or(String::new(), |e| format!(", encoding {e} first")),
             if o.cursor { "in its remote shape, drawn here" } else { "drawn by the server, into the picture" },
@@ -500,6 +506,10 @@ impl rfb::Handler for Glue {
         trace!("bell");
     }
 
+    fn quality(&mut self, step: &rfb::follow::Step) {
+        trace!("picture quality {step}");
+    }
+
     fn paced(&mut self, continuous: bool) {
         trace!("{}", if continuous { "updates come as the server has them (ContinuousUpdates)" } else { "updates come one for each request" });
     }
@@ -564,13 +574,14 @@ mod tests {
         // The certificate is checked against the name the connection goes to.
         assert_eq!(options(&["f.rdp", "/v:vnc://b.example"], "full address:s:vnc://a.example\n").host, "b.example");
         assert!(!options(&["f.rdp"], "full address:s:vnc://h\nvnc shared:i:0\n").shared);
-        // The picture to the bit, the pointer drawn here, the clipboard shared, the
-        // keyboard and the mouse ours to use.
-        assert_eq!((d.jpeg, d.cursor, d.clipboard, d.view_only), (None, true, true, false));
+        // The picture as the connection allows, the pointer drawn here, the clipboard
+        // shared, the keyboard and the mouse ours to use.
+        assert_eq!((d.jpeg, d.follow, d.cursor, d.clipboard, d.view_only), (None, Some(rfb::follow::WINDOW), true, true, false));
         let more = options(&["f.rdp"], "full address:s:vnc://h\nvnc quality:i:6\nvnc local cursor:i:0\nredirectclipboard:i:0\n");
-        assert_eq!((more.jpeg, more.cursor, more.clipboard), (Some(6), false, false));
-        // A quality above 9 is "exact", as no key is; the compression level the same.
-        assert_eq!(options(&["f.rdp"], "full address:s:vnc://h\nvnc quality:i:10\n").jpeg, None);
+        assert_eq!((more.jpeg, more.follow, more.cursor, more.clipboard), (Some(6), None, false, false));
+        // Quality 10 is "exact"; 11, or a number that is none of them, follows the link.
+        let quality = |text: &str| (options(&["f.rdp"], &format!("full address:s:vnc://h\n{text}")).jpeg, options(&["f.rdp"], &format!("full address:s:vnc://h\n{text}")).follow.is_some());
+        assert_eq!((quality("vnc quality:i:10\n"), quality("vnc quality:i:11\n"), quality("vnc quality:i:-3\n"), quality("vnc quality:i:9\n")), ((None, false), (None, true), (None, true), (Some(9), false)));
         assert_eq!(options(&["f.rdp"], "full address:s:vnc://h\nvnc quality:i:0\nvnc compression:i:9\n").jpeg, Some(0));
         let packed = |text: &str| options(&["f.rdp"], &format!("full address:s:vnc://h\n{text}"));
         assert_eq!((packed("").compress, packed("vnc compression:i:0\n").compress, packed("vnc compression:i:9\n").compress, packed("vnc compression:i:10\n").compress), (None, Some(0), Some(9), None));

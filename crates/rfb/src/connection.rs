@@ -3,6 +3,7 @@ use crate::client::{self, encoding, fence};
 use crate::clipboard::{self, Clip, Formats};
 use crate::decode::{self, Decoded};
 use crate::error::{protocol, Error, Result};
+use crate::follow::Levels;
 use crate::handshake::{handshake, Options, Version};
 use crate::security::Ask;
 use crate::stream::Stream;
@@ -35,6 +36,13 @@ fn ordered(first: Option<i32>) -> Vec<i32> {
     let first = first.filter(|e| *e != encoding::COPY_RECT && ENCODINGS.contains(e));
     let rest = ENCODINGS.iter().copied().filter(|e| *e != encoding::COPY_RECT && Some(*e) != first);
     std::iter::once(encoding::COPY_RECT).chain(first).chain(rest).collect()
+}
+
+/// A SetEncodings: the encodings, the pseudo-encodings, and the levels asked for.
+fn list(asked: &[i32], extras: &[i32], levels: Levels) -> Vec<i32> {
+    let jpeg = levels.jpeg.map(|q| encoding::JPEG_QUALITY_0 + i32::from(q.min(9)));
+    let compress = levels.compress.map(|l| encoding::COMPRESS_LEVEL_0 + i32::from(l.min(9)));
+    asked.iter().chain(extras).copied().chain(jpeg).chain(compress).collect()
 }
 
 /// What the server sent.
@@ -133,9 +141,18 @@ pub struct Connection<S> {
     zrle: decode::inflate::Inflater,
     /// Tight's four.
     tight: decode::tight::Tight,
-    /// What goes with every SetEncodings after the encodings: the pseudo-encodings and
-    /// the JPEG quality.
+    /// The encodings asked for, in their order.
+    asked: Vec<i32>,
+    /// What goes with every SetEncodings after the encodings: the pseudo-encodings.
     extras: Vec<i32>,
+    /// And after those: the JPEG quality and the compression level asked for now.
+    levels: Levels,
+    /// The pixels of the last whole update's rectangles.
+    last_area: u64,
+    /// All of the picture is asked for, and hasn't come yet.
+    asked_all: bool,
+    /// The last whole update was that picture.
+    last_answered_all: bool,
     /// What the server has confirmed of the extensions.
     confirmed: Confirmed,
     /// The desktop's screens, where the server reports them.
@@ -167,9 +184,9 @@ impl<S: Read + Write> Connection<S> {
             extras.extend([encoding::CURSOR_ALPHA, encoding::CURSOR]);
         }
         extras.extend(pseudo::PSEUDO);
-        extras.extend(opts.jpeg.iter().map(|q| encoding::JPEG_QUALITY_0 + i32::from((*q).min(9))));
-        extras.extend(opts.compress.iter().map(|l| encoding::COMPRESS_LEVEL_0 + i32::from((*l).min(9))));
-        wire.send(&client::set_encodings(&[&ordered(opts.encoding)[..], &extras[..]].concat()))?;
+        let asked = ordered(opts.encoding);
+        let levels = Levels { jpeg: opts.jpeg, compress: opts.compress };
+        wire.send(&client::set_encodings(&list(&asked, &extras, levels)))?;
         Ok(Self {
             wire,
             version: h.version,
@@ -182,7 +199,12 @@ impl<S: Read + Write> Connection<S> {
             update: None,
             zrle: Default::default(),
             tight: decode::tight::Tight::new(opts.jpeg.is_some()),
+            asked,
             extras,
+            levels,
+            last_area: 0,
+            asked_all: false,
+            last_answered_all: false,
             confirmed: Confirmed::default(),
             screens: Vec::new(),
             stale: false,
@@ -254,8 +276,38 @@ impl<S: Read + Write> Connection<S> {
     /// narrower choice than [`ENCODINGS`], for a tool or a test. What isn't one of ours
     /// is left out: we ask for nothing we don't decode.
     pub fn prefer(&mut self, encodings: &[i32]) -> Result<()> {
-        let ours: Vec<i32> = encodings.iter().copied().filter(|e| ENCODINGS.contains(e)).chain(self.extras.iter().copied()).collect();
-        self.wire.send(&client::set_encodings(&ours))
+        self.asked = encodings.iter().copied().filter(|e| ENCODINGS.contains(e)).collect();
+        self.wire.send(&client::set_encodings(&list(&self.asked, &self.extras, self.levels)))
+    }
+
+    /// SetEncodings again, with another JPEG quality and compression level (each 0 to
+    /// 9, or none) and everything else as it was asked for. A server takes the levels
+    /// for its next updates; what is on its way comes as it was made.
+    pub fn levels(&mut self, levels: Levels) -> Result<()> {
+        if levels.jpeg.is_some() {
+            self.tight.allow_jpeg();
+        }
+        self.levels = levels;
+        self.wire.send(&client::set_encodings(&list(&self.asked, &self.extras, levels)))
+    }
+    /// The levels asked for now.
+    pub fn asked_levels(&self) -> Levels {
+        self.levels
+    }
+
+    /// The next request is for all of the picture, whatever it says: what is on screen
+    /// is to be replaced (after JPEG, by the exact picture).
+    pub fn all_again(&mut self) {
+        self.stale = true;
+    }
+    /// The pixels of the last whole update's rectangles: how much picture it was.
+    pub fn last_area(&self) -> u64 {
+        self.last_area
+    }
+    /// Whether the last whole update was all of the picture, which we had asked for:
+    /// the answer to a request, and no ordinary update.
+    pub fn last_answered_all(&self) -> bool {
+        self.last_answered_all
     }
 
     /// FramebufferUpdateRequest for the whole desktop (RFC 6143, 7.5.3): `incremental`
@@ -266,6 +318,7 @@ impl<S: Read + Write> Connection<S> {
         // (Asked for now, whichever way: the surface is stale no longer.)
         let stale = std::mem::take(&mut self.stale);
         let incremental = incremental && !stale;
+        self.asked_all |= !incremental;
         self.wire.send(&client::update_request(incremental, 0, 0, self.width, self.height))
     }
 
@@ -693,6 +746,8 @@ impl<S: Read + Write> Connection<S> {
             // As many pixels as the desktop has (as it is now, had the update resized it):
             // the answer to a request for all of it.
             let whole = u.area >= u64::from(self.width) * u64::from(self.height);
+            self.last_area = u.area;
+            self.last_answered_all = whole && std::mem::take(&mut self.asked_all);
             return Ok(Some(GfxFrame { ops: u.ops, frame_id: Some(frame_id), started: Some(u.started), whole }));
         }
         let part = (u.bytes >= self.batch_limit).then(|| {

@@ -32,6 +32,8 @@ enum Seen {
     Leds(u16),
     Bell,
     Paced(bool),
+    /// The levels asked for from here on, why, and whether the whole picture is too.
+    Quality(crate::follow::Levels, crate::follow::Why, bool),
     Ended(EndReason),
 }
 
@@ -114,6 +116,9 @@ impl Handler for Recorder {
     }
     fn paced(&mut self, continuous: bool) {
         self.tx.send(Seen::Paced(continuous)).unwrap();
+    }
+    fn quality(&mut self, step: &crate::follow::Step) {
+        self.tx.send(Seen::Quality(step.levels, step.why, step.refresh)).unwrap();
     }
     fn disconnected(&mut self, reason: EndReason) {
         self.tx.send(Seen::Ended(reason)).unwrap();
@@ -320,7 +325,7 @@ fn the_trip_there_and_back_is_measured_where_the_server_has_fences() {
     let s = start(server);
     s.begun();
     assert_eq!(s.next(), Seen::Frame(Some(1)));
-    assert_eq!(s.handle.stats().rtt_ms, 0);
+    // (Our fence went with that frame; on a busy machine its answer may be here now.)
     assert_eq!(s.after(1), []);
     let until = Instant::now() + Duration::from_secs(5);
     while s.handle.stats().rtt_ms == 0 {
@@ -1081,4 +1086,147 @@ fn a_sign_in_turned_down_is_tried_again_on_a_new_connection() {
     assert_eq!(seen.recv().unwrap(), Seen::Ended(EndReason::Local));
     Box::new(handle).join();
     assert_eq!(served.join().unwrap().iter().map(|r| r.signed_in).collect::<Vec<_>>(), [Some(false), None]);
+}
+
+/// A desktop whose whole picture, and each update of [`big`], weighs enough to say
+/// something of the link ([`crate::follow::EVIDENCE`]).
+const WIDE: (u16, u16) = (80, 64);
+fn big(seed: u32) -> Step {
+    Step::Update(vec![Draw::Raw { x: 0, y: 0, width: 80, height: 60, seed }])
+}
+/// A link on which either takes four pauses of this long to arrive, at the least.
+fn slow(pause: u64) -> Step {
+    Step::Link(Some((4096, Duration::from_millis(pause))))
+}
+/// The quality follows the link, judged a tenth of a second at a time.
+fn following() -> Options {
+    Options { follow: Some(Duration::from_millis(100)), ..options() }
+}
+/// What a session on that desktop says first, up to its first whole picture.
+#[track_caller]
+fn begun_wide(s: &Running) {
+    assert_eq!(s.next(), Seen::Connected(80, 64, "test desktop".into()));
+    assert_eq!(s.next(), Seen::Caps(Capabilities::NONE));
+    assert_eq!(s.next(), Seen::Frame(None));
+    assert_eq!(s.next(), Seen::ClipReady);
+    assert_eq!(s.next(), Seen::Frame(Some(1)));
+}
+fn encodings(report: &Report) -> Vec<&Vec<i32>> {
+    report.messages.iter().filter_map(|m| if let Message::SetEncodings(list) = m { Some(list) } else { None }).collect()
+}
+/// The JPEG quality a SetEncodings asks for.
+fn jpeg_of(list: &[i32]) -> Option<i32> {
+    list.iter().find(|e| (-32..=-23).contains(*e)).map(|e| e + 32)
+}
+
+#[test]
+fn the_quality_goes_down_on_a_slow_link_and_up_again_once_updates_arrive_in_time() {
+    use crate::follow::{Levels, Why};
+    // With a server that has fences, and with one that hasn't.
+    for fence in [false, true] {
+        // An update takes its time; then, with JPEG asked for, the link is quick (as if
+        // the pictures had become small), an update every 150 ms.
+        let mut script = vec![slow(25), big(1), Step::UntilEncodings(2), Step::Link(None)];
+        script.extend((2..=40).flat_map(|seed| [Step::Pause(Duration::from_millis(150)), big(seed)]));
+        let s = start_with(Server { width: WIDE.0, height: WIDE.1, fence, script, ..Server::default() }, following(), None);
+        begun_wide(&s);
+        // The whole picture was slow too, and decided nothing: it is no ordinary update.
+        assert_eq!(s.after(1), []);
+        // Slow: some JPEG quality, as far down as the time it took says.
+        let Seen::Quality(levels, why, refresh) = s.next() else { panic!("the quality was due to change") };
+        assert!(levels.jpeg.is_some() && why == Why::Slow && !refresh, "{levels:?} {why:?}");
+        // (20 kB in 100 ms or more: under 2 Mbit/s.)
+        let stats = s.handle.stats();
+        assert!((1..2000).contains(&stats.bandwidth_kbps), "{stats:?}");
+        // In time now, window after window: up, until it is exact again, and with each
+        // step up the whole picture.
+        let (mut id, mut ups) = (2, 0);
+        loop {
+            assert!(id < 38, "updates arrived in time three dozen times, and the quality isn't exact again");
+            let seen = s.after(id);
+            id += 1;
+            match seen[..] {
+                [] => {}
+                [Seen::Quality(Levels { jpeg: None, compress: None }, Why::Quick | Why::Try, true)] => break,
+                [Seen::Quality(Levels { jpeg: Some(_), .. }, Why::Quick | Why::Try, true)] => ups += 1,
+                _ => panic!("only steps up were due, and this came: {seen:?}"),
+            }
+        }
+        // Three windows at the least. Without fences one more update first: it may
+        // have been on its way when the levels changed.
+        assert!(id >= if fence { 6 } else { 7 }, "exact again after {} updates in time (fences: {fence})", id - 2);
+        // The update that was coming, and the whole picture that was asked for.
+        assert_eq!(s.next(), Seen::Frame(Some(id + 1)));
+        // (Updates that came sooner than the link was known to bring them: it is faster.)
+        assert!(s.handle.stats().bandwidth_kbps > stats.bandwidth_kbps, "{:?}", s.handle.stats());
+        let (report, canvas) = s.end();
+        let lists = encodings(&report);
+        assert_eq!(lists.len(), 3 + ups, "{lists:?}");
+        assert_eq!(jpeg_of(lists[1]), levels.jpeg.map(i32::from));
+        assert_eq!((jpeg_of(lists[0]), lists.last()), (None, Some(&lists[0])));
+        // All of the picture at the start, and with each step up.
+        assert_eq!(requests(&report).iter().filter(|r| !r.0).count(), 2 + ups);
+        assert!(canvas.bgra == report.framebuffer, "the picture differs from the server's");
+        // Behind each change of levels, a fence of ours where the server has them: its
+        // answer says that what was made before the change has come.
+        let fences = report.messages.iter().filter(|m| matches!(m, Message::Fence { flags, payload } if flags & crate::fence::REQUEST != 0 && payload.first() == Some(&b'q'))).count();
+        assert_eq!(fences, if fence { 2 + ups } else { 0 });
+    }
+}
+
+#[test]
+fn a_lower_quality_that_brings_nothing_is_taken_back() {
+    // Slow, and six times slower still once JPEG is asked for: it isn't the pictures'
+    // weight.
+    let script = vec![slow(25), big(1), Step::UntilEncodings(2), slow(150), big(2), big(3), Step::Link(None)];
+    let s = start_with(Server { width: WIDE.0, height: WIDE.1, script, ..Server::default() }, following(), None);
+    begun_wide(&s);
+    assert_eq!(s.after(1), []);
+    let Seen::Quality(levels, why, _) = s.next() else { panic!("the quality was due to change") };
+    assert!(levels.jpeg.is_some() && why == crate::follow::Why::Slow, "{levels:?} {why:?}");
+    // The update that may have been on its way says nothing; the one after it does.
+    assert_eq!(s.after(2), []);
+    assert_eq!(s.after(3), []);
+    assert_eq!(s.next(), Seen::Quality(crate::follow::Levels::default(), crate::follow::Why::NoGain, true));
+    // The whole picture again.
+    assert_eq!(s.next(), Seen::Frame(Some(5)));
+    let (report, canvas) = s.end();
+    assert!(report.played);
+    let lists = encodings(&report);
+    assert_eq!(lists.iter().map(|l| jpeg_of(l).is_some()).collect::<Vec<_>>(), [false, true, false]);
+    assert_eq!(requests(&report).iter().map(|r| r.0).collect::<Vec<_>>(), [false, true, true, true, false]);
+    assert!(canvas.bgra == report.framebuffer, "the picture differs from the server's");
+}
+
+#[test]
+fn the_quality_stays_on_a_quick_link_and_where_it_was_fixed() {
+    // Quick: big updates, each in a window of its own, and nothing is asked for again.
+    let script: Vec<Step> = (1..=4).flat_map(|seed| [Step::Pause(Duration::from_millis(120)), big(seed)]).collect();
+    let s = start_with(Server { width: WIDE.0, height: WIDE.1, script, ..Server::default() }, following(), None);
+    begun_wide(&s);
+    for id in 1..=4 {
+        assert_eq!(s.after(id), []);
+    }
+    s.quiet();
+    // (Each came to a socket that had been empty: the link is no slower than they came.)
+    assert!(s.handle.stats().bandwidth_kbps > 0 && s.handle.stats().codec == "Raw", "{:?}", s.handle.stats());
+    let (report, _) = s.end();
+    assert_eq!(encodings(&report).len(), 1);
+
+    // Slow, with a quality the connection fixed: it stays, as does one that isn't to
+    // follow anything.
+    for opts in [Options { jpeg: Some(5), ..following() }, options()] {
+        let fixed = opts.jpeg.map(i32::from);
+        let script = vec![slow(25), big(1), big(2)];
+        let s = start_with(Server { width: WIDE.0, height: WIDE.1, script, ..Server::default() }, opts, None);
+        begun_wide(&s);
+        assert_eq!(s.after(1), []);
+        assert_eq!(s.after(2), []);
+        s.quiet();
+        // (Measured all the same.)
+        assert!(s.handle.stats().bandwidth_kbps > 0);
+        let (report, _) = s.end();
+        let lists = encodings(&report);
+        assert_eq!((lists.len(), jpeg_of(lists[0])), (1, fixed));
+    }
 }

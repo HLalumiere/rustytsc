@@ -86,6 +86,11 @@ pub struct Options {
     /// The compression level to ask of Tight and ZRLE, 0 (none, the fastest) to 9.
     /// `None`: the server's own.
     pub compress: Option<u8>,
+    /// The quality follows the link ([`crate::follow`]), judged over windows of this
+    /// long ([`crate::follow::WINDOW`]): exact while updates arrive in time, JPEG as
+    /// they take longer. For a session ([`crate::Session`]), and only where `jpeg` is
+    /// `None`: a quality that was fixed stays.
+    pub follow: Option<std::time::Duration>,
     /// The encoding asked for before the others (one of [`crate::ENCODINGS`]): servers
     /// take the first they have. `None`: our own order.
     pub encoding: Option<i32>,
@@ -104,7 +109,7 @@ impl Default for Options {
     /// Shared, no connection without a sign-in, and the keyboard, the mouse and the
     /// clipboard ours to use.
     fn default() -> Self {
-        Self { shared: true, allow_none: false, require: Require::Any, host: String::new(), roots: Vec::new(), jpeg: None, compress: None, encoding: None, cursor: true, view_only: false, clipboard: true }
+        Self { shared: true, allow_none: false, require: Require::Any, host: String::new(), roots: Vec::new(), jpeg: None, compress: None, follow: None, encoding: None, cursor: true, view_only: false, clipboard: true }
     }
 }
 
