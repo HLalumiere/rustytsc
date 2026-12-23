@@ -1485,7 +1485,9 @@ at the end, a patch (tests and docs: nothing new for the user to do):
   change: the catalog is V4's.
 
 **Checked by:** 853 unit tests and clippy; `scripts/smoke.sh --jobs 4`, all 20 scripts (vnc 174 checks, rfb-servers 121, launcher 268, the 35 unattended live cases); each VNC script
-with the servers hidden. **Not checked:** V2 to V22 against their servers.
+with the servers hidden; a CI run on the branch, started by hand: all its jobs, after
+two fixes it asked for (`cargo.sh` run with `bash`; the launcher's R15 at either width
+of the dialog: STATUS.md). **Not checked:** V2 to V22 against their servers.
 
 ### V6. Ahead of the others (weight 3)
 
