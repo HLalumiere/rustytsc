@@ -60,6 +60,10 @@ fn colour(name: &str) -> [u8; 4] {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let name = name_of(&args);
+    // A file that isn't the user's own (the real session asks before it connects).
+    if !args.iter().any(|a| a == "--trust-file") && args.iter().any(|a| a.ends_with(".rdp") || a.ends_with(".rustytsc")) {
+        println!("fake {name}: its settings are not the user's own");
+    }
     // One write a line: the app and the other fakes share the log.
     let log = |what: &str| {
         let line = format!("fake {name}: {what}\n");

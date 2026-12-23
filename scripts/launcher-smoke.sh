@@ -828,7 +828,22 @@ case_V3() {
     printf 'rustytsc protocol:s:vnc\r\nfull address:s:iota.invalid:5901\r\nscreen mode id:i:1\r\n' > "$W/V3/wall one.rustytsc"
     printf 'TigerVNC Configuration file Version 1.0\n\nServerName=kappa.invalid:4\n' > "$W/V3/tiger.vnc"
     printf '[remmina]\nname=Shell\nprotocol=SSH\nserver=lambda.invalid\n' > "$W/V3/shell.remmina"
+    # A link may come from anywhere: it is a connection file of one line, from elsewhere.
+    # With the real session it asks before it connects, and Cancel ends it there.
+    start_app "vnc://theta.invalid:5902"
+    if wait_line "session 1: asks before connecting an untrusted file" 20 && wait_app_window 10; then
+        pass "V3: a link asks before it connects"
+        sleep 1; picture 1-link-asks
+        alt 46                          # _Cancel
+        wait_line "session 1: not connecting (the user declined)" 10 && pass "V3: Cancel declines, and nothing connects" || fail "V3: after Cancel: $(tail -2 "$LOG" | tr '\n' ';')"
+        never "session 1: connected"
+        ends 15
+    else
+        fail "V3: a link didn't ask first"; tail -5 "$LOG"; kill "$APP" 2> /dev/null; ends 10
+    fi
+    clean_log
     v3_run "vnc://theta.invalid:5902" "fake vnc://theta.invalid:5902" '^theta\.invalid:5902 - rustytsc$' "vnc://theta.invalid:5902"
+    want "fake vnc://theta.invalid:5902: its settings are not the user's own"
     cut -f1 "$W/V3/config/rustytsc/recent" 2> /dev/null | grep -qx "vnc://theta.invalid:5902" && pass "V3: the link is among the recent computers, with its protocol" \
         || fail "V3: recent has $(tr '\n\t' ';|' < "$W/V3/config/rustytsc/recent" 2> /dev/null)"
     v3_run "a .rustytsc file" "fake iota.invalid:5901" '^iota\.invalid:5901 - rustytsc$' "$W/V3/wall one.rustytsc"

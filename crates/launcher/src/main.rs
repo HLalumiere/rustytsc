@@ -119,6 +119,7 @@ fn main() -> ExitCode {
                 Action::Dialog(None) => "the dialog".into(),
                 Action::Connect(Some(f)) => format!("connect with {}", f.display()),
                 Action::Connect(None) => "connect".into(),
+                Action::Link(l) => format!("connect to {l}"),
                 Action::Entry(e) => format!("connect {e} from the directory"),
                 Action::Manager => "the connection manager".into(),
                 _ => "nothing".into(),
@@ -210,6 +211,27 @@ pub(crate) fn connect_now(launcher: &Rc<app::Launcher>, file: Option<&Path>, pas
         let _ = r.save();
     }
     launcher.start_opened(launch, &host, temp);
+}
+
+/// `rustytsc vnc://host:5901`: connect to the computer a link names. A link may come
+/// from a web page or a document, so it is taken as a connection file from elsewhere
+/// that says where to connect and nothing more: the session asks before it connects,
+/// with the clipboard off unless the user allows it, and none of the dialog's last
+/// settings come along (they may allow what only the user's own connections may).
+pub(crate) fn connect_link(launcher: &Rc<app::Launcher>, link: &str, pass: &[String]) {
+    let mut settings = rdpfile::RdpFile::new();
+    model::set_computer(&mut settings, link);
+    let Some(copy) = private_copy(&settings.to_bytes()) else {
+        return launcher.show_error(&format!("{link} can't be opened: there is no private folder to keep it in."), None, None);
+    };
+    let (host, recent) = named(Some(settings), None);
+    if let Some(recent) = recent {
+        let mut r = store::Recent::load();
+        let user = r.user_for(&recent).unwrap_or_default().to_string();
+        r.push(&recent, &user);
+        let _ = r.save();
+    }
+    launcher.start_opened(Launch { file: Some(copy.clone()), trusted: false, switches: pass.to_vec() }, &host, Some(copy));
 }
 
 /// What a connection started from the command line is called, from its file's

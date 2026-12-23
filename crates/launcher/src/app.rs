@@ -291,6 +291,7 @@ impl Launcher {
             Action::Dialog(None) if pass.is_empty() && self.prefs.get().start == crate::prefs::Start::Manager => self.show_manager(),
             Action::Dialog(file) => self.dialog(file.clone(), pass.to_vec()),
             Action::Connect(file) => crate::connect_now(self, file.as_deref(), pass),
+            Action::Link(link) => crate::connect_link(self, link, pass),
             Action::Entry(path) => self.connect_entry(path, pass),
             Action::Manager => self.show_manager(),
             // Run in the calling process (main), never handed over.
