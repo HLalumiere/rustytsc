@@ -346,6 +346,27 @@ fn sound_is_asked_for_once_where_it_is_wanted_and_comes_as_samples() {
         Step::Sound(Sound::Data(vec![3, 4])),
         Step::Close,
     ];
+    // A server that says it by itself, as QEMU: to a client that takes sound, and to
+    // no other.
+    let qemu = |opts: &Options| {
+        let script = vec![Step::Update(vec![]), Step::Close];
+        let ((events, _), report) = against(Server { script, sound: true, ..Server::default() }, |stream| {
+            let mut c = Connection::open(stream, opts, &mut Nobody).unwrap();
+            c.request_update(false).unwrap();
+            let mut events = Vec::new();
+            loop {
+                match c.read() {
+                    Ok(Event::Audio(audio)) => events.push(audio),
+                    Ok(Event::Frame(frame)) if frame.frame_id.is_some() => drop(c.request_update(true)),
+                    Ok(Event::Closed) | Err(_) => return (events, ()),
+                    Ok(_) => {}
+                }
+            }
+        });
+        (events, report.strict().messages.iter().filter(|m| matches!(m, Message::Audio { enable: true })).count())
+    };
+    assert_eq!(qemu(&stereo), (vec![Audio::Asked(Format::STEREO)], 1));
+    assert_eq!(qemu(&OPEN), (vec![], 0));
     let mono = Format { rate: 22_050, channels: 1 };
     for (format, opts) in [(Format::STEREO, stereo.clone()), (mono, Options { audio: Some(mono), ..OPEN })] {
         let (events, end, report) = heard(script.clone(), &opts);
@@ -366,6 +387,33 @@ fn sound_is_asked_for_once_where_it_is_wanted_and_comes_as_samples() {
         let ours: Vec<&Message> = report.messages.iter().filter(|m| matches!(m, Message::Audio { .. } | Message::AudioFormat { .. })).collect();
         assert_eq!(ours, [&Message::AudioFormat { format: 3, channels: format.channels, rate: format.rate }, &Message::Audio { enable: true }]);
     }
+}
+
+#[test]
+fn the_test_servers_clock_keeps_a_sounds_blocks_in_time() {
+    use crate::testserver::Sound;
+    use std::time::{Duration, Instant};
+    // Three blocks 40 ms apart, by the clock: the last comes 80 ms after the first,
+    // whatever the sending took (and never before).
+    let at = |ms| Step::At(Duration::from_millis(ms));
+    let block = || Step::Sound(Sound::Data(vec![0; 4]));
+    let script = vec![Step::Update(vec![Draw::Audio]), at(1000), block(), at(1040), block(), at(1080), block(), Step::Close];
+    let (times, _) = against(Server { script, ..Server::default() }, |stream| {
+        let mut c = Connection::open(stream, &Options { audio: Some(crate::audio::Format::STEREO), ..OPEN }, &mut Nobody).unwrap();
+        c.request_update(false).unwrap();
+        let mut times = Vec::new();
+        loop {
+            match c.read() {
+                Ok(Event::Audio(crate::Audio::Data(_))) => times.push(Instant::now()),
+                Ok(Event::Frame(frame)) if frame.frame_id.is_some() => drop(c.request_update(true)),
+                Ok(Event::Closed) | Err(_) => return times,
+                Ok(_) => {}
+            }
+        }
+    });
+    assert_eq!(times.len(), 3);
+    let whole = times[2] - times[0];
+    assert!(whole >= Duration::from_millis(70) && whole < Duration::from_millis(1000), "{whole:?}");
 }
 
 #[test]

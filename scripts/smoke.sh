@@ -82,7 +82,7 @@ ports() {
         script=$(field "$name" 4)
         f=$ROOT/scripts/$script
         [ "$script" = live-smoke.sh ] && f=$ROOT/crates/livetest/src/testserver.rs
-        sed -n -E -e 's/^(RT_|SAMPLE_)?PORT=\$\{.*:-([0-9]+)\}+$/\2/p' \
+        sed -n -E -e 's/^(RT_|SAMPLE_|TONE_)?PORT=\$\{.*:-([0-9]+)\}+$/\2/p' \
             -e 's/^pub const (VNC_)?PORT: u16 = ([0-9]+);$/\2/p' "$f" | sed "s/\$/ $name/"
         sed -n -E 's/^(L?VNC_DISPLAY|display)="?\$\{[A-Z_]*DISPLAY:-([0-9]+)\}"?$/\2/p' "$f" | awk -v n="$name" '{ print 5900 + $1, n }'
     done

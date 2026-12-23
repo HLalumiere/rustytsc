@@ -46,6 +46,14 @@
 #        PipeWire", nothing heard) until PulseAudio answers, then PulseAudio, heard
 #        (finding 12's follow-up, b5a58de). Then finding 30: the PulseAudio server
 #        restarted mid-session, the player is reopened and heard again. PipeWire only.
+#   V31  a VNC server's sound (QEMU's audio), against the strict RFB test server playing
+#        a tone as QEMU's display does (crates/rfb/examples/tone.rs, 127.0.0.1:33909,
+#        TONE_PORT): the server says it has sound and is asked for it, 48 kHz stereo; the
+#        player's line and the overlay's Audio line as RDP's; 20 s with no underrun, the
+#        stream's end included; --audio-latency reaches it; "Remote audio: Do not play"
+#        asks for none, and the server never hears that we take sound; the strict server
+#        finds nothing wrong in what the sessions sent. With PipeWire: the tone heard
+#        steady at the sink. What stays live: QEMU itself (no QEMU here).
 # What stays live: the sound as a person hears it (crackle, its sync with the video), a
 # real sound card's clock and the overlay as drawn; FreeRDP's own pulse backend locally
 # (no sound server of the run's own here); a PipeWire stream that dies with its server
@@ -86,6 +94,8 @@ G5_SETTLE=60
 G5_TARGET_MOST=100
 source "$ROOT/tests/smoke/headless-sway.sh"
 RT_PORT=${RT_PORT:-33894}
+TONE_PORT=${TONE_PORT:-33909}
+TONE_PASSWORD=smoke123
 source "$ROOT/tests/smoke/rt-server.sh"
 
 pass() { echo "PASS: $*"; }
@@ -116,6 +126,7 @@ stop() {
     smoke_kill KILL "^$BIN/rustytsc-session "
     smoke_kill TERM "^(timeout -s INT [0-9]+ )?(pw-record|parec) "
     [ -n "${BARE:-}" ] && kill "$BARE" 2> /dev/null
+    [ -n "${TONE_PID:-}" ] && kill "$TONE_PID" 2> /dev/null
     [ -n "${PULSE2:-}" ] && kill "$PULSE2" 2> /dev/null
     rt_stop_server
     smoke_stop_sway
@@ -877,7 +888,122 @@ case_R9() {
     kill "$BARE" 2> /dev/null; wait "$BARE" 2> /dev/null; BARE=
 }
 
-for c in G1 G3 G5 G4 R9; do
+# --- V31: a VNC server's sound (QEMU's audio) ----------------------------------------------
+# The strict RFB test server with sound (crates/rfb/examples/tone.rs): 20 s of 20 ms
+# blocks, as QEMU's display sends a virtual machine's sound.
+# start_vnc NAME FILE [ARGS...]: a session on it, signed in, its window up. Sets SPID, LOG.
+start_vnc() {
+    local name=$1 file=$2 i
+    shift 2
+    CASE=$name
+    LOG=$W/$name.log
+    env TMPDIR="$W" setsid timeout 120 "$BIN/rustytsc-session" "$file" --trust-file --credentials-fd=9 --stats --debug=stats,audio,vnc "$@" \
+        9< <(printf 'vnc\n%s\n' "$TONE_PASSWORD") < /dev/null > "$LOG" 2>&1 &
+    SPID=$!
+    if ! wait_log "signed in to the remote computer|^Connection failed|panicked" 30 || ! has "signed in to the remote computer"; then
+        fail "$name: no sign-in"
+        tail -5 "$LOG"
+        stop_session
+        return 1
+    fi
+    for i in $(seq 50); do [ "$(wins | wc -l)" = 1 ] && break; sleep 0.2; done
+    [ "$(wins | wc -l)" = 1 ] || { fail "$name: no window"; stop_session; return 1; }
+}
+# tone_said N RE: the tone server's word on its Nth connection (once the client has left).
+tone_said() {
+    local i
+    for i in $(seq 25); do grep -aqE -- "^connection $1: $2\$" "$W/tone.log" && return 0; sleep 0.2; done
+    return 1
+}
+case_V31() {
+    local secs=20 m line fill target under
+    [ -x "$BIN/examples/tone" ] || { fail "V31: $BIN/examples/tone is missing: scripts/cargo.sh build -p rfb --examples --features testserver"; return; }
+    printf 'full address:s:vnc://127.0.0.1:%s\nscreen mode id:i:1\n' "$TONE_PORT" > "$W/tone.rustytsc"
+    printf 'full address:s:vnc://127.0.0.1:%s\nscreen mode id:i:1\naudiomode:i:2\n' "$TONE_PORT" > "$W/mute.rustytsc"
+    # A tone only where it can only reach the run's own sink.
+    "$BIN/examples/tone" "$TONE_PORT" "$TONE_PASSWORD" "$secs" ${PRIVATE_PW:+--tone} > "$W/tone.log" 2>&1 &
+    TONE_PID=$!
+    for m in $(seq 25); do grep -aq "^listening" "$W/tone.log" && break; sleep 0.2; done
+    grep -aq "^listening" "$W/tone.log" || { fail "V31: the server with the tone didn't start: $(tail -1 "$W/tone.log")"; return; }
+
+    start_vnc v31 "$W/tone.rustytsc" || return
+    expect "V31: the server says it has sound and is asked for it ('vnc: the server has sound: asked for it, at 48000 Hz in stereo')" \
+        wait_log "^vnc: the server has sound: asked for it, at 48000 Hz in stereo$" 5
+    if player "V31: the player"; then
+        if wait_log "^audio: 48000 Hz, 2 channel\(s\), buffer up to 150 ms, through " 8; then
+            pass "V31: '$(player_line 48000 2 150 | head -1)'"
+            if [ -n "$PRIVATE_PW" ]; then
+                expect "V31: through PipeWire (the run's own: its sink plays the stream)" \
+                    has "audio: 48000 Hz, 2 channel(s), buffer up to 150 ms, through PipeWire"
+            fi
+        else
+            fail "V31: no player line ($(grep -a '^audio: ' "$LOG" | tail -3 | tr '\n' ';'))"
+        fi
+    fi
+    # The tone heard, steady: the samples are the server's, in their order and in time.
+    if can_hear "V31: the tone at the sink"; then
+        sleep 1
+        record "$W/v31-tone.wav" 4
+        heard "V31: the server's 440 Hz tone reaches smoke-sink, steady" "$W/v31-tone.wav" steady --tolerance-ms 50
+    fi
+    if [ -n "$SOUND" ]; then
+        # The overlay: the same Audio line an RDP session has.
+        if wait_stats 1 12; then
+            line=$(audio_stats | grep -vE ' (off|unread)$' | head -1)
+            read -r _ fill target _ _ under _ <<< "$line"
+            [ "$target" = 150 ] && [ "$under" = 0 ] \
+                && pass "V31: the overlay's Audio line: 48 kHz stereo, buffer $fill of 150 ms, 0 underruns" \
+                || fail "V31: the overlay's Audio line: $(sed -n "${line%% *}p" "$LOG")"
+        else
+            fail "V31: no Audio line in the overlay ($(audio_stats | tail -2 | tr '\n' ';'))"
+        fi
+    fi
+    # The stream's end: what is queued plays out, and the silence after isn't an underrun.
+    expect "V31: the stream's end reaches the session ('sound: the stream has ended')" wait_log " vnc: sound: the stream has ended$" $(( secs + 5 ))
+    sleep 6
+    if [ -n "$SOUND" ]; then
+        under=$(audio_stats | awk '$2 != "off" && $2 != "unread" && $6 > m { m = $6 } END { print m + 0 }')
+        [ "$under" = 0 ] && ! has_re "^audio: [0-9]+ ms: .* [1-9][0-9]* underrun\(s\)" \
+            && pass "V31: $secs s played with no underrun, the stream's end included ($(audio_stats | grep -cvE ' (off|unread)$') Audio lines)" \
+            || fail "V31: underruns: $under in the overlay ($(grep -aE '^audio: [0-9]+ ms: ' "$LOG" | tail -1))"
+        expect "V31: every Audio line read (none in another form)" not grep -q ' unread$' <(audio_stats)
+    fi
+    no_panic
+    swaymsg "[app_id=\"$APP_ID\"] kill" > /dev/null 2>&1
+    gone 0 "closing the window"
+    expect "V31: the strict server played every block and found nothing wrong in what the session sent" \
+        tone_said 1 "played; it asked for the sound, 48000 Hz stereo, 16 bits signed"
+
+    # --audio-latency reaches a VNC session's player as it does RDP's.
+    if [ -n "$SOUND" ]; then
+        start_vnc v31-400 "$W/tone.rustytsc" --audio-latency=400 || return
+        expect "V31: --audio-latency=400: 'buffer up to 400 ms'" wait_log "^audio: 48000 Hz, 2 channel\(s\), buffer up to 400 ms, through " 8
+        swaymsg "[app_id=\"$APP_ID\"] kill" > /dev/null 2>&1
+        gone 0 "closing the window"
+        expect "V31: the strict server found nothing wrong in a session that left mid-stream" \
+            tone_said 2 "the client left before the tone's end; it asked for the sound, 48000 Hz stereo, 16 bits signed"
+    fi
+
+    # "Remote audio: Do not play": the server isn't told that we take sound, and no
+    # player opens.
+    local n=$(( $(grep -ac "^connection " "$W/tone.log") + 1 ))
+    start_vnc v31-mute "$W/mute.rustytsc" || return
+    sleep 2
+    expect "V31 (Do not play): no sound is asked for" not has "the server has sound"
+    expect "V31 (Do not play): no player opens" not has_re "^audio: [0-9]+ Hz"
+    swaymsg "[app_id=\"$APP_ID\"] kill" > /dev/null 2>&1
+    gone 0 "closing the window"
+    expect "V31 (Do not play): the server never heard that the session takes sound" \
+        tone_said "$n" "the client left before the tone's end; it never said it takes sound"
+    kill "$TONE_PID" 2> /dev/null
+    wait "$TONE_PID" 2> /dev/null
+    TONE_PID=
+    grep -a "^connection " "$W/tone.log" | grep -av ": played; \|: the client left before the tone's end; " | grep -aq . \
+        && fail "V31: the strict server stopped a session: $(grep -a '^connection ' "$W/tone.log" | grep -av ': played; \|: the client left' | head -1)" \
+        || pass "V31: the strict server stopped none of the sessions"
+}
+
+for c in G1 G3 G5 G4 R9 V31; do
     run "$c" || continue
     section "$c"
     "case_$c"

@@ -28,7 +28,7 @@ use crate::stream::Stream;
 use remote::{GfxFrame, GfxOp};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The encodings and pseudo-encodings written down (RFC 6143, 7.7 and 7.8, and the
 /// community specification's list) that a client of ours may ever ask for. Anything else
@@ -77,6 +77,10 @@ pub enum Step {
     UntilEncodings(usize),
     /// Nothing, for this long.
     Pause(Duration),
+    /// Nothing, until the script's clock says this time. The clock starts at the first
+    /// of these steps that is reached, at the time that step names: for what must keep
+    /// time over many steps (a sound's blocks), where pauses would add up to more.
+    At(Duration),
     /// A slow link from here on: every update goes out this many bytes at a time, with
     /// this pause before each piece but the first. `None`: at once again.
     Link(Option<(usize, Duration)>),
@@ -381,6 +385,10 @@ pub struct Server {
     /// The desktop's first picture is a pattern of this.
     pub seed: u32,
     pub script: Vec<Step>,
+    /// Sound, as QEMU has it: after each SetEncodings that names the pseudo-encoding
+    /// (-259) the server says that it has sound, in an update of its own that nobody
+    /// asked for. (A script can say so too, where it wants: [`Draw::Audio`].)
+    pub sound: bool,
     pub fault: Option<Fault>,
     /// The desktop's screens, for a server with ExtendedDesktopSize: it reports them
     /// with every whole picture a client that asked for the extension gets, and takes
@@ -436,6 +444,7 @@ impl Default for Server {
             },
             seed: 1,
             script: Vec::new(),
+            sound: false,
             fault: None,
             screens: None,
             resize_status: 0,
@@ -1090,6 +1099,8 @@ struct Session {
     /// The client was told the server has sound; the format it named for the
     /// samples; and whether it has the sound on.
     told_audio: bool,
+    /// When the script's clock ([`Step::At`]) said zero.
+    clock: Option<Instant>,
     sound_format: Option<(u8, u8, u32)>,
     listening: bool,
     /// The mouse takes motion, as the client was told.
@@ -1154,6 +1165,7 @@ impl Server {
             told_key_codes: false,
             told_more_buttons: false,
             told_audio: false,
+            clock: None,
             sound_format: None,
             listening: false,
             relative: false,
@@ -1355,7 +1367,7 @@ impl Server {
                 }
                 Step::Sent(bytes) => io.send(bytes)?,
                 Step::Sound(sound) => {
-                    assert!(s.told_audio, "the script plays sound before it has said that the server has it");
+                    assert!(s.told_audio || self.sound, "the script plays sound, and nothing has said that the server has it");
                     while !s.listening {
                         self.message(io, report, s)?;
                     }
@@ -1372,6 +1384,11 @@ impl Server {
                     }
                 }
                 Step::Pause(time) => std::thread::sleep(*time),
+                Step::At(time) => {
+                    let now = Instant::now();
+                    let zero = *s.clock.get_or_insert_with(|| now.checked_sub(*time).unwrap_or(now));
+                    std::thread::sleep((zero + *time).saturating_duration_since(now));
+                }
                 Step::Link(link) => s.link = *link,
                 Step::Fence { flags, payload } => {
                     // (Once the client has named them: its SetEncodings is read first.)
@@ -1785,6 +1802,11 @@ impl Server {
                 if let Some(caps) = self.clipboard.filter(|_| s.encodings.contains(&crate::encoding::EXTENDED_CLIPBOARD)) {
                     io.send(&clipboard::caps(3, &caps))?;
                     s.told_clipboard = Some(caps);
+                }
+                // QEMU's audio: that the server has it, each time, as QEMU says it.
+                if self.sound && s.encodings.contains(&crate::encoding::QEMU_AUDIO) {
+                    io.send(&[&[0, 0, 0, 1][..], &rect(0, 0, s.fb.width, s.fb.height, crate::encoding::QEMU_AUDIO)].concat())?;
+                    s.told_audio = true;
                 }
                 // "Fence Pseudo-encoding": a fence, the first time the client names them.
                 if self.fence && s.encodings.contains(&crate::encoding::FENCE) && !s.told_fence {
