@@ -320,7 +320,7 @@ fn the_trip_there_and_back_is_measured_where_the_server_has_fences() {
     let s = start(server);
     s.begun();
     assert_eq!(s.next(), Seen::Frame(Some(1)));
-    assert_eq!(s.handle.stats().rtt_ms, 0);
+    // (Our fence went with that frame; on a busy machine its answer may be here now.)
     assert_eq!(s.after(1), []);
     let until = Instant::now() + Duration::from_secs(5);
     while s.handle.stats().rtt_ms == 0 {
