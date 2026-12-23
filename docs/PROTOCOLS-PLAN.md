@@ -1308,7 +1308,7 @@ merge into main when V4 is complete, on the user's go):
   (skipped where there is none: CI's runner, until V5).
 - **Live cases** are V5's.
 
-**Progress** (2026-12-22, on the branch v4-vnc-connections): the seven steps are built.
+**Progress** (2026-12-22; merged the same day as 1.2.0, a new feature): the seven steps are built.
 
 - **Step 1, the crate and the session:** `vnc security` (0 any, 1 encrypted, 2 with a
   server that shows who it is: the crate's `Require`), `vnc compression` and `vnc

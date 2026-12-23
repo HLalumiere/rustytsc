@@ -107,15 +107,15 @@ mind, and please report bugs, especially security ones.
 
 ## Status
 
-Version **1.1.1**; the latest release is 1.0.2 ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.0.2)), and the first, 1.0.0, came out 2026-12-21. Today you can:
+Version **1.2.0**; the latest release is 1.0.2 ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.0.2)), and the first, 1.0.0, came out 2026-12-21. Today you can:
 - connect in a window, a tab or full screen, on one or several monitors, with GPU rendering and H.264 video;
 - redirect sound, the microphone, the clipboard (text, HTML, RTF, images and files), drives, printers, cameras and USB devices;
 - run remote programs in windows of their own (RemoteApp);
 - keep your connections in the manager's encrypted directory.
 
-New in 1.1.0: VNC connections from the command line or a file (`rustytsc-session /v:vnc://host:port`), in the same windows, tabs and full screen; the dialog and the manager don't offer them yet.
+New in 1.2.0: VNC connections in the dialog and the manager, beside RDP. Choose "VNC" in the "Protocol" row or type `vnc://host` in "Computer"; keep VNC connections in the directory; import a VNC viewer's `.vnc` files and Remmina profiles. They use the same windows, tabs and full screen as RDP: see [VNC Connections](https://github.com/HLalumiere/rustytsc/wiki/VNC-Connections).
 
-Still to come: smart cards, the RD Gateway (built, not tested yet), enterprise sign-in and Flathub; VNC in the dialog and the manager, then SPICE connections. Some features are built but still need a check on a Linux desktop without WSL. The [Roadmap](https://github.com/HLalumiere/rustytsc/wiki/Roadmap) has the details.
+Still to come: smart cards, the RD Gateway (built, not tested yet), enterprise sign-in and Flathub; more of VNC (tests against more servers, the clipboard beyond text), then SPICE connections. Some features are built but still need a check on a Linux desktop without WSL. The [Roadmap](https://github.com/HLalumiere/rustytsc/wiki/Roadmap) has the details.
 
 ## Installing
 
