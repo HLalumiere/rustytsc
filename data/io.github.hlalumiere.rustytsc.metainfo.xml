@@ -50,6 +50,11 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.2.10" date="2026-12-23" type="stable">
+      <description>
+        <p>A VNC session plays the sound of a virtual machine whose display sends it (QEMU, Proxmox), as an RDP session plays the remote computer's. "Remote audio playback" is in the dialog for VNC connections too. Not yet tried against a QEMU: it is checked against our own test server.</p>
+      </description>
+    </release>
     <release version="1.2.9" date="2026-12-23" type="stable">
       <description>
         <p>VNC pictures: JPEG is finished on the GPU, which takes less time and memory, and a server that sends H.264 video (wayvnc) is decoded as RDP's video is. "Encoding" has a new choice, "H.264", which asks for it first. A desktop drawn larger than it is, for VNC and RDP, keeps its letters sharp, where it was blurred. Fixed: a grey JPEG picture ended a VNC session.</p>

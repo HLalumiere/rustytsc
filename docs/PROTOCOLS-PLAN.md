@@ -1532,7 +1532,7 @@ what builds on what: the measured link first, the figures last):
    *Merged 2026-12-23 as 1.2.9: see Progress.*
 6. **QEMU's audio** through `crates/audio`. Checked against the strict server playing a
    tone into the test sink; against QEMU by a live case.
-   *Built 2026-12-23 on the branch v6-audio: see Progress.*
+   *Merged 2026-12-23 as 1.2.10: see Progress.*
 7. **QEMU's heads as one session**, after the probe of where each head's pointer lands.
 8. **`scripts/compare-vnc.sh`** and the wiki's figures, for each line above that says
    "better".
@@ -1913,7 +1913,7 @@ what builds on what: the measured link first, the figures last):
     (`scripts/smoke.sh --jobs 4`: 20 of 20 in 598 s), `vnc-smoke.sh` with 234 checks;
     the catalogue's 174 cases in 110 groups (B12 and V30 new, with a kind of server
     for V30: `wayvnc`).
-- **Step 6, QEMU's audio** (built 2026-12-23 on the branch v6-audio; not merged):
+- **Step 6, QEMU's audio** (merged 2026-12-23 as 1.2.10; the branch v6-audio, deleted):
   - **The exchange** (`crates/rfb/src/audio.rs`). The pseudo-encoding (-259) is in
     SetEncodings only where sound is wanted (`rfb::Options::audio`, a format: 48 kHz
     stereo from the session). A server that has sound answers with a rectangle of it:
@@ -1962,6 +1962,16 @@ what builds on what: the measured link first, the figures last):
     sent. With a sink of the run's own (CI) the tone is heard steady there; on this
     machine the sound server is the desktop's, so the server plays silence and
     nothing is recorded.
+  - **Found on the way:** the server's example was first named `tone`, which an
+    example of `crates/audio` is already: that one plays a tone aloud, a workspace's
+    examples are built into one folder, and the suite's own build left the wrong one
+    there (nine seconds of 440 Hz on the desktop's sound server, until the script
+    stopped what it had started). Renamed; `scripts/smoke.sh --check` refuses two
+    examples of one name.
+  - **Checked, for the step:** 921 unit tests and clippy; the fuzzer's new target for
+    a minute (a million inputs, no finding); all twenty smoke scripts
+    (`sound-smoke.sh` with 80 checks, 18 of them V31's); the catalogue's 175 cases in
+    111 groups (V31 new).
   - **Not checked:** QEMU itself. None is on this machine; live case V31 (group
     `vnc-qemu-sound`) is written and not run.
 
