@@ -1529,6 +1529,7 @@ what builds on what: the measured link first, the figures last):
    (encoding 50) through `crates/media`; the sharp filter for a scaled desktop.
    Checked by pictures against the CPU's (the encodings' checks, with a tolerance for
    JPEG), recorded streams, and frame times.
+   *Begun 2026-12-23 on the branch v6-graphics (JPEG on the GPU built): see Progress.*
 6. **QEMU's audio** through `crates/audio`. Checked against the strict server playing a
    tone into the test sink; against QEMU by a live case.
 7. **QEMU's heads as one session**, after the probe of where each head's pointer lands.
@@ -1802,6 +1803,45 @@ what builds on what: the measured link first, the figures last):
     relative mouse and a guest that draws its pointer through the "Cursor" encoding,
     nothing says where that pointer is, so a locked pointer may show none; a guest
     with a tablet, which is what QEMU's manuals advise, has no such trouble.
+- **Step 5, graphics** (begun 2026-12-23 on the branch v6-graphics, not merged):
+  - **JPEG on the GPU** (built). A JPEG picture in a Tight or TightPNG rectangle goes
+    to the GPU as its own planes: the brightness of every pixel, and the two colour
+    planes as the picture holds them, whole or halved across, down or both (4:4:4,
+    4:2:2, 4:4:0, 4:2:0). The decoder (zune-jpeg's raw output) stops after the
+    inverse transform; filling in the colours between two samples and the matrix are
+    the GPU's, in one pass per picture (`GfxOp::UploadPlanes`, `Planes` in
+    `crates/remote`; the pass in the session's compositor). Not the pass RDP's H.264
+    uses, as the table above had it: that one is FreeRDP's arithmetic to the bit, its
+    weights are video's (BT.709), and it takes colours for every pixel only; JPEG's
+    are BT.601's over the whole range, and its colours come halved.
+  - **The same arithmetic on the CPU** (`Planes::to_bgra`), for the tests and for a
+    session without a GPU, which doesn't ask for planes (`rfb::Options::planes`, set
+    by the session where it draws with the GPU) and gets pixels as before. A picture
+    of brightness alone, of another kind of halving, or larger than 8 megapixels is
+    decoded to pixels too.
+  - **Measured** (a 1920×1080 picture, this machine, the best of thirty): decoded to
+    pixels 1.5 ms, to planes 0.9 ms where the colours are halved both ways (and 3.1 MB
+    handed to the GPU where 8.3 MB were); 2.0 ms and 1.7 ms where they are whole (6.2
+    MB for 8.3). A throwaway program around the decoder alone: step 8's script is
+    where such figures get a home.
+  - **Found on the way:** a JPEG picture of brightness alone ended the session as a
+    protocol error ("Unimplemented colorspace mapping from Luma to BGRA", since V2):
+    the decoder makes no colours of one. Now decoded as grey. TigerVNC sends none
+    unless asked to; TurboVNC can.
+  - **Checked:** 902 unit tests and clippy. New: the planes' sizes and what isn't a
+    picture's planes; JPEG's weights against JFIF's formulas, every value within a
+    rounding; a colour between two samples; the decoder's planes made pixels against
+    the decoder's own pixels, within one, for the three kinds and an odd size; what
+    has no such planes (grey, another size, half a picture); Tight hands on planes
+    only where asked; the connection's JPEG test both ways; planes on the CPU's
+    desktop. The fuzzer's entry reads half its inputs each way. `scripts/vnc-smoke.sh`
+    (212 checks, twelve new): at quality 2 and 5 a GPU session gets TigerVNC's JPEG
+    as planes (4:2:0 and 4:2:2, with 4:4:4 for small rectangles), a session with
+    `--renderer=shm` gets pixels, and the two pictures of a still test card are the
+    same within 8 of 255 for 99.9 % of the pixels (all of them, in the runs so far;
+    the server encodes anew for each session).
+  - **Still to do in this step:** Open H.264 (encoding 50), the sharp filter for a
+    scaled desktop, frame times in a session.
 
 ### V7. Later, each on its own
 

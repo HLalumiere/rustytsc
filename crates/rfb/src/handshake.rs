@@ -83,6 +83,11 @@ pub struct Options {
     /// The JPEG quality to ask of Tight, 0 (the lowest) to 9. `None`: no JPEG, and
     /// every picture is the server's to the bit.
     pub jpeg: Option<u8>,
+    /// A JPEG picture is handed on as its own planes ([`remote::GfxOp::UploadPlanes`]),
+    /// for a GPU to fill in and convert: less to decode here, and less than half the
+    /// bytes to hand over where the colours come halved. Off: as pixels, like every
+    /// other picture.
+    pub planes: bool,
     /// The compression level to ask of Tight and ZRLE, 0 (none, the fastest) to 9.
     /// `None`: the server's own.
     pub compress: Option<u8>,
@@ -116,7 +121,7 @@ impl Default for Options {
     /// Shared, no connection without a sign-in, and the keyboard, the mouse and the
     /// clipboard ours to use.
     fn default() -> Self {
-        Self { shared: true, allow_none: false, require: Require::Any, host: String::new(), roots: Vec::new(), jpeg: None, compress: None, follow: None, keepalive: None, reconnect: None, encoding: None, cursor: true, view_only: false, clipboard: true }
+        Self { shared: true, allow_none: false, require: Require::Any, host: String::new(), roots: Vec::new(), jpeg: None, planes: false, compress: None, follow: None, keepalive: None, reconnect: None, encoding: None, cursor: true, view_only: false, clipboard: true }
     }
 }
 

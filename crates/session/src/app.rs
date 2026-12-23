@@ -2294,6 +2294,10 @@ fn describe_frame(frame: &remote::GfxFrame) -> String {
                 let p = |k: usize| mean(&yuv[k * plane..(k + 1) * plane], 0, 1);
                 format!("yuv #{id} {} yuv~{},{},{}{}", r(rect), p(0), p(1), p(2), if uniform(yuv, 3) { " uniform" } else { "" })
             }
+            O::UploadPlanes { id, rect, yuv, planes } => {
+                let luma = (rect.width.max(0) as usize * rect.height.max(0) as usize).min(yuv.len());
+                format!("planes #{id} {} colours 1:{}x{} y~{}", r(rect), planes.across, planes.down, mean(&yuv[..luma], 0, 1))
+            }
             O::Fill { id, rects, bgra } => {
                 let alpha = if bgra[3] == 255 { String::new() } else { format!(" alpha {}", bgra[3]) };
                 format!("fill #{id} {} rect(s) rgb {},{},{}{alpha}", rects.len(), bgra[2], bgra[1], bgra[0])
@@ -2325,7 +2329,7 @@ fn drawn_area(frame: &remote::GfxFrame, desk: u64) -> u64 {
             O::Upload { rect: r, bgra, .. } if placeholder(rect(r), uniform(bgra, 4)) => 0,
             O::UploadYuv { rect: r, yuv, .. } if placeholder(rect(r), uniform(yuv, 3)) => 0,
             O::Fill { rects, .. } if placeholder(rects.iter().map(rect).sum(), true) => 0,
-            O::Upload { rect: r, .. } | O::UploadYuv { rect: r, .. } => rect(r),
+            O::Upload { rect: r, .. } | O::UploadYuv { rect: r, .. } | O::UploadPlanes { rect: r, .. } => rect(r),
             O::Fill { rects, .. } => rects.iter().map(rect).sum(),
             O::Copy { rect: r, to, .. } => rect(r) * to.len() as u64,
             O::FromCache { width, height, to, .. } => area(i64::from(*width), i64::from(*height)) * to.len() as u64,

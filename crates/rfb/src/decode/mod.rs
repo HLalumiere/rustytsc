@@ -26,6 +26,9 @@ pub(crate) enum Decoded {
     Solid(Colour),
     /// Its pixels, rows packed.
     Pixels(Vec<u8>),
+    /// A picture's own planes, for the GPU to make pixels of
+    /// ([`remote::GfxOp::UploadPlanes`]).
+    Planes { yuv: Vec<u8>, planes: remote::Planes },
 }
 
 /// A pixel of our format ([`crate::PixelFormat::BGRX`]): blue, green, red and a byte

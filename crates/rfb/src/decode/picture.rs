@@ -21,12 +21,71 @@ pub(crate) fn jpeg(data: &[u8], width: usize, height: usize) -> Result<Vec<u8>> 
     if (usize::from(info.width), usize::from(info.height)) != (width, height) {
         return protocol(format!("a JPEG picture of {}×{} for a rectangle of {width}×{height}", info.width, info.height));
     }
+    // A picture of brightness alone, which the decoder doesn't make colours of: each
+    // pixel's grey, three times.
+    if decoder.input_colorspace() == Some(ColorSpace::Luma) {
+        decoder.set_options(options.jpeg_set_out_colorspace(ColorSpace::Luma));
+        let grey = decoder.decode().map_err(unreadable)?;
+        if grey.len() != width * height {
+            return protocol(format!("a JPEG picture of {} bytes of grey for a rectangle of {width}×{height}", grey.len()));
+        }
+        return Ok(grey.iter().flat_map(|&g| [g, g, g, 0xff]).collect());
+    }
     let mut bgra = decoder.decode().map_err(unreadable)?;
     if bgra.len() != width * height * 4 {
         return protocol(format!("a JPEG picture of {} bytes for a rectangle of {width}×{height}", bgra.len()));
     }
     bgra.chunks_exact_mut(4).for_each(|p| p[3] = 0xff);
     Ok(bgra)
+}
+
+/// A JPEG picture as its own planes, cut to the picture's size: for one of brightness
+/// and two colour values (JFIF's), the colours whole or halved across, down or both.
+/// `None` for any other, and for one the decoder gives no planes of: [`jpeg`] decodes
+/// those, or says what is wrong with them.
+pub(crate) fn jpeg_planes(data: &[u8], width: usize, height: usize) -> Option<(Vec<u8>, remote::Planes)> {
+    let options = DecoderOptions::default().set_strict_mode(true).set_max_width(usize::from(u16::MAX)).set_max_height(usize::from(u16::MAX));
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(data), options);
+    decoder.decode_headers().ok()?;
+    let info = decoder.info()?;
+    if (usize::from(info.width), usize::from(info.height)) != (width, height) || decoder.input_colorspace() != Some(ColorSpace::YCbCr) {
+        return None;
+    }
+    let mut raw = decoder.raw_output();
+    if raw.num_components() != Some(3) {
+        return None;
+    }
+    let layout = raw.layout()?;
+    let [y, u, v] = [layout[0], layout[1], layout[2]];
+    // The two colour planes alike, and the brightness one or two samples to theirs.
+    let step = |whole: usize, colour: usize| match (whole.checked_div(colour)?, whole % colour) {
+        (1, 0) => Some(1u8),
+        (2, 0) => Some(2u8),
+        _ => None,
+    };
+    let same = (u.horizontal_sampling_factor, u.vertical_sampling_factor) == (v.horizontal_sampling_factor, v.vertical_sampling_factor);
+    let planes = remote::Planes {
+        across: step(y.horizontal_sampling_factor, u.horizontal_sampling_factor)?,
+        down: step(y.vertical_sampling_factor, u.vertical_sampling_factor)?,
+        colours: remote::Colours::Jpeg,
+    };
+    let chroma = planes.chroma(width, height);
+    if !same || (y.width, y.height) != (width, height) || (u.width, u.height) != chroma || (v.width, v.height) != chroma {
+        return None;
+    }
+    // The decoder's planes are whole blocks of eight: ours are the picture's.
+    let mut whole = [y, u, v].map(|p| vec![0; p.byte_size]);
+    {
+        let mut slices: Vec<&mut [u8]> = whole.iter_mut().map(Vec::as_mut_slice).collect();
+        raw.decode_into_planes(&mut slices).ok()?;
+    }
+    let mut yuv = Vec::with_capacity(planes.bytes(width, height));
+    for (plane, of) in whole.iter().zip([y, u, v]) {
+        for row in plane.chunks_exact(of.stride).take(of.height) {
+            yuv.extend_from_slice(&row[..of.width]);
+        }
+    }
+    (yuv.len() == planes.bytes(width, height)).then_some((yuv, planes))
 }
 
 /// A PNG picture as BGRA: of any colour type and depth; what it has of transparency is
@@ -72,6 +131,11 @@ pub(crate) mod tests {
 
     pub(crate) const JPEG_444: &[u8] = include_bytes!("../../tests/data/gradient-444.jpg");
     pub(crate) const JPEG_420: &[u8] = include_bytes!("../../tests/data/gradient-420.jpg");
+    pub(crate) const JPEG_422: &[u8] = include_bytes!("../../tests/data/gradient-422.jpg");
+    /// Brightness alone.
+    pub(crate) const JPEG_GREY: &[u8] = include_bytes!("../../tests/data/gradient-grey.jpg");
+    /// 47×31, its colours halved both ways.
+    pub(crate) const JPEG_ODD: &[u8] = include_bytes!("../../tests/data/gradient-odd.jpg");
     /// The size of the pictures in `tests/data`.
     pub(crate) const SIZE: (usize, usize) = (48, 32);
 
@@ -101,6 +165,38 @@ pub(crate) mod tests {
         // Colour for every four pixels: a gradient survives that too.
         let bgra = jpeg(JPEG_420, SIZE.0, SIZE.1).unwrap();
         assert!(worst(&bgra, gradient) <= 16, "{}", worst(&bgra, gradient));
+    }
+
+    #[test]
+    fn a_jpeg_pictures_planes_make_the_picture_its_pixels_are() {
+        // (The picture, its size, the pixels to a colour sample across and down.)
+        for (name, data, (width, height), across, down) in [("4:4:4", JPEG_444, SIZE, 1, 1), ("4:2:2", JPEG_422, SIZE, 2, 1), ("4:2:0", JPEG_420, SIZE, 2, 2), ("odd", JPEG_ODD, (47, 31), 2, 2)] {
+            let (yuv, planes) = jpeg_planes(data, width, height).unwrap_or_else(|| panic!("{name}: planes"));
+            assert_eq!((planes.across, planes.down, planes.colours), (across, down, remote::Colours::Jpeg), "{name}");
+            assert_eq!(yuv.len(), width * height + 2 * width.div_ceil(across.into()) * height.div_ceil(down.into()), "{name}");
+            // Made pixels as the GPU makes them: the decoder's own, to a rounding (it
+            // fills in the colours between two samples the same way).
+            let ours = planes.to_bgra(width, height, &yuv).unwrap();
+            let theirs = jpeg(data, width, height).unwrap();
+            let apart = ours.iter().zip(&theirs).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            assert!(apart <= 1, "{name}: {apart} apart");
+        }
+    }
+
+    #[test]
+    fn a_jpeg_picture_without_such_planes_is_left_to_the_decoder() {
+        // Brightness alone; another size than its rectangle's; half a picture; none.
+        assert_eq!(jpeg_planes(JPEG_GREY, SIZE.0, SIZE.1), None);
+        let grey = jpeg(JPEG_GREY, SIZE.0, SIZE.1).unwrap();
+        for (i, p) in grey.chunks_exact(4).enumerate() {
+            let level = ((i % SIZE.0 / 8 + i / SIZE.0 / 8) * 16 + 40) as u8;
+            assert_eq!(p, [level, level, level, 255], "pixel {i}");
+        }
+        assert_eq!(jpeg_planes(JPEG_420, 48, 33), None);
+        assert_eq!(jpeg_planes(JPEG_ODD, 48, 32), None);
+        for broken in [&b""[..], b"not a picture at all", &JPEG_420[..JPEG_420.len() / 2], &JPEG_420[..JPEG_420.len() - 40], &JPEG_420[..20]] {
+            assert_eq!(jpeg_planes(broken, SIZE.0, SIZE.1), None, "{} bytes", broken.len());
+        }
     }
 
     #[test]

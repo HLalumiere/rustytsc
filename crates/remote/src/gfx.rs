@@ -13,6 +13,94 @@ use crate::Rect;
 /// the batch without bound. Splitting a frame only shows it in two parts.
 pub const MAX_BATCH_BYTES: usize = 64 << 20;
 
+/// How [`GfxOp::UploadPlanes`] holds a picture: its brightness for every pixel, and its
+/// two colour values for every pixel or for every second one, as JPEG and video keep
+/// them. The GPU fills in the colours between and converts; so does [`Planes::to_bgra`],
+/// by the same arithmetic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Planes {
+    /// Pixels to one colour sample across: 1 or 2.
+    pub across: u8,
+    /// And down: 1 or 2. (4:4:4 is 1 and 1, 4:2:2 is 2 and 1, 4:2:0 is 2 and 2.)
+    pub down: u8,
+    pub colours: Colours,
+}
+
+/// What the three values of a pixel mean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Colours {
+    /// JPEG's (JFIF): ITU-R BT.601's weights, every value from 0 to 255, a colour
+    /// sample in the middle of the pixels it is for.
+    Jpeg,
+}
+
+impl Planes {
+    /// Both steps are 1 or 2.
+    pub fn valid(&self) -> bool {
+        matches!((self.across, self.down), (1 | 2, 1 | 2))
+    }
+
+    /// The size of each colour plane for a picture of `width`×`height`.
+    pub fn chroma(&self, width: usize, height: usize) -> (usize, usize) {
+        (width.div_ceil(usize::from(self.across.max(1))), height.div_ceil(usize::from(self.down.max(1))))
+    }
+
+    /// Bytes of the three planes of a picture of `width`×`height`.
+    pub fn bytes(&self, width: usize, height: usize) -> usize {
+        let (cw, ch) = self.chroma(width, height);
+        width * height + 2 * cw * ch
+    }
+
+    /// The conversion: red, green and blue (0 to 1) are `matrix` × (the three values,
+    /// each over 255, less `offset`). The matrix by columns, as GLSL's `mat3` takes it.
+    pub fn conversion(&self) -> ([f32; 9], [f32; 3]) {
+        // The weights of red and blue in brightness; green's is the rest.
+        let (kr, kb) = match self.colours {
+            Colours::Jpeg => (0.299_f32, 0.114_f32),
+        };
+        let kg = 1.0 - kr - kb;
+        let (to_red, to_blue) = (2.0 - 2.0 * kr, 2.0 - 2.0 * kb);
+        let matrix = [1.0, 1.0, 1.0, 0.0, -kb * to_blue / kg, to_blue, to_red, -kr * to_red / kg, 0.0];
+        (matrix, [0.0, 128.0 / 255.0, 128.0 / 255.0])
+    }
+
+    /// The picture as BGRA, as the GPU makes it (to a rounding): a colour between two
+    /// samples is their mean by distance, and at the picture's edge the last sample's.
+    /// `None`: the planes aren't those of a `width`×`height` picture.
+    pub fn to_bgra(&self, width: usize, height: usize, yuv: &[u8]) -> Option<Vec<u8>> {
+        if !self.valid() || width == 0 || height == 0 || yuv.len() != self.bytes(width, height) {
+            return None;
+        }
+        let (cw, ch) = self.chroma(width, height);
+        let (y, rest) = yuv.split_at(width * height);
+        let (u, v) = rest.split_at(cw * ch);
+        let (m, offset) = self.conversion();
+        // Where a pixel's middle lies among the samples of a plane: the two it is
+        // between, and how far from the first.
+        let place = |at: usize, step: u8, count: usize| {
+            let p = ((at as f32 + 0.5) / f32::from(step) - 0.5).clamp(0.0, (count - 1) as f32);
+            let first = p.floor() as usize;
+            (first, (first + 1).min(count - 1), p - first as f32)
+        };
+        let columns: Vec<_> = (0..width).map(|x| place(x, self.across, cw)).collect();
+        let mut bgra = Vec::with_capacity(width * height * 4);
+        for row in 0..height {
+            let (top, bottom, down) = place(row, self.down, ch);
+            for (x, &(left, right, across)) in columns.iter().enumerate() {
+                let sample = |plane: &[u8]| {
+                    let at = |r: usize, c: usize| f32::from(plane[r * cw + c]);
+                    let (a, b) = (at(top, left) + (at(top, right) - at(top, left)) * across, at(bottom, left) + (at(bottom, right) - at(bottom, left)) * across);
+                    (a + (b - a) * down) / 255.0
+                };
+                let yuv = [f32::from(y[row * width + x]) / 255.0 - offset[0], sample(u) - offset[1], sample(v) - offset[2]];
+                let colour = |c: usize| ((m[c] * yuv[0] + m[3 + c] * yuv[1] + m[6 + c] * yuv[2]).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                bgra.extend_from_slice(&[colour(2), colour(1), colour(0), 0xff]);
+            }
+        }
+        Some(bgra)
+    }
+}
+
 /// One step for the GPU, in the order the server sent them. Rectangles are in surface
 /// coordinates and already checked against the surface.
 #[derive(Debug, Clone, PartialEq)]
@@ -36,6 +124,11 @@ pub enum GfxOp {
     /// the other, rows packed; the GPU converts them (FreeRDP's YUV to RGB formula).
     /// `filter`: undo AVC444's chroma averaging as FreeRDP does (not for AVC420).
     UploadYuv { id: u16, rect: Rect, yuv: Vec<u8>, filter: bool },
+    /// New pixels as a picture's own planes: `yuv` holds the brightness of every pixel
+    /// of `rect`, then the two colour planes at the size `planes` gives them
+    /// ([`Planes::chroma`]), rows packed. The GPU fills in and converts. (Not
+    /// [`GfxOp::UploadYuv`]'s arithmetic, which is FreeRDP's to the bit.)
+    UploadPlanes { id: u16, rect: Rect, yuv: Vec<u8>, planes: Planes },
     /// Fill `rects` with one colour (B, G, R, A; A is 255 on surfaces without alpha).
     Fill { id: u16, rects: Vec<Rect>, bgra: [u8; 4] },
     /// New alpha only: `alpha` holds `rect.width`×`rect.height` values, rows packed;
@@ -59,7 +152,7 @@ impl GfxOp {
         let held = match self {
             Self::Upload { bgra, .. } => bgra.len(),
             Self::UploadAlpha { alpha, .. } => alpha.len(),
-            Self::UploadYuv { yuv, .. } => yuv.len(),
+            Self::UploadYuv { yuv, .. } | Self::UploadPlanes { yuv, .. } => yuv.len(),
             Self::Fill { rects, .. } => rects.len() * size_of::<Rect>(),
             Self::Copy { to, .. } | Self::FromCache { to, .. } => to.len() * size_of::<(i32, i32)>(),
             Self::Reset { .. }
@@ -123,6 +216,8 @@ mod tests {
         assert_eq!(GfxOp::Upload { id: 1, rect: r, bgra: vec![0; 64] }.bytes(), op + 64);
         assert_eq!(GfxOp::UploadAlpha { id: 1, rect: r, alpha: vec![0; 16] }.bytes(), op + 16);
         assert_eq!(GfxOp::UploadYuv { id: 1, rect: r, yuv: vec![0; 48], filter: false }.bytes(), op + 48);
+        let planes = Planes { across: 2, down: 2, colours: Colours::Jpeg };
+        assert_eq!(GfxOp::UploadPlanes { id: 1, rect: r, yuv: vec![0; 24], planes }.bytes(), op + 24);
         // Fill rectangles and copy points: a server can send 65535 of them per PDU.
         assert_eq!(size_of::<Rect>(), 16);
         assert_eq!(GfxOp::Fill { id: 1, rects: vec![r; 3], bgra: [0; 4] }.bytes(), op + 3 * 16);
@@ -136,5 +231,67 @@ mod tests {
             whole: false,
         };
         assert_eq!(frame.bytes(), 2 * op + 65535 * 16);
+    }
+
+    #[test]
+    fn planes_have_the_sizes_of_their_kind() {
+        let kind = |across, down| Planes { across, down, colours: Colours::Jpeg };
+        assert_eq!(kind(1, 1).chroma(5, 3), (5, 3));
+        assert_eq!(kind(2, 1).chroma(5, 3), (3, 3));
+        assert_eq!(kind(2, 2).chroma(5, 3), (3, 2));
+        assert_eq!(kind(2, 2).bytes(5, 3), 15 + 12);
+        assert!(kind(1, 2).valid() && !kind(0, 1).valid() && !kind(4, 1).valid());
+        // Not this picture's planes: nothing is made of them.
+        assert_eq!(kind(2, 2).to_bgra(5, 3, &[0; 26]), None);
+        assert_eq!(kind(3, 1).to_bgra(3, 1, &[0; 5]), None);
+        assert_eq!(kind(1, 1).to_bgra(0, 4, &[]), None);
+    }
+
+    #[test]
+    fn planes_become_the_colours_jpeg_means() {
+        let whole = Planes { across: 1, down: 1, colours: Colours::Jpeg };
+        let one = |y: u8, u: u8, v: u8| whole.to_bgra(1, 1, &[y, u, v]).unwrap();
+        // Grey is grey at every brightness, to the bit.
+        for y in 0..=255 {
+            assert_eq!(one(y, 128, 128), [y, y, y, 255]);
+        }
+        // What JFIF makes of pure red, green and blue, back again (as B, G, R): within
+        // one, the values having been rounded on the way there.
+        for (yuv, bgr) in [([76, 85, 255], [0, 0, 255]), ([150, 44, 21], [0, 255, 0]), ([29, 255, 107], [255, 0, 0])] {
+            let ours = one(yuv[0], yuv[1], yuv[2]);
+            assert!((0..3).all(|c| ours[c].abs_diff(bgr[c]) <= 1) && ours[3] == 255, "{yuv:?}: {ours:?}");
+        }
+        // JFIF's formulas, every value: never more than a rounding away.
+        for y in (0..=255).step_by(5) {
+            for u in (0..=255).step_by(15) {
+                for v in (0..=255).step_by(15) {
+                    let (yf, d, e) = (f64::from(y), f64::from(u) - 128.0, f64::from(v) - 128.0);
+                    let exact = [yf + 1.772 * d, yf - 0.344_136 * d - 0.714_136 * e, yf + 1.402 * e].map(|c| c.clamp(0.0, 255.0));
+                    let ours = one(y as u8, u as u8, v as u8);
+                    for c in 0..3 {
+                        assert!((f64::from(ours[c]) - exact[c]).abs() <= 0.51, "{y},{u},{v}: {ours:?}, exactly {exact:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_colour_between_two_samples_is_their_mean_by_distance() {
+        // 4:2:0, four pixels by two: grey everywhere, one colour sample per two by two.
+        // The first is blue-ish (U high), the second neutral.
+        let kind = Planes { across: 2, down: 2, colours: Colours::Jpeg };
+        let yuv = [[128; 8].as_slice(), &[228, 128], &[128, 128]].concat();
+        let bgra = kind.to_bgra(4, 2, &yuv).unwrap();
+        let blue: Vec<u8> = bgra.chunks_exact(4).map(|p| p[0]).collect();
+        // U as the pixels see it: 228 (the edge), 203 and 153 (three parts to one, and
+        // one to three), 128 (the edge); both rows alike. Blue is 128 + 1.772 (U - 128).
+        let expect = |u: f32| (128.0 + 1.772 * (u - 128.0)).clamp(0.0, 255.0).round() as u8;
+        assert_eq!(blue[..4], [expect(228.0), expect(203.0), expect(153.0), expect(128.0)]);
+        assert_eq!(blue[..4], blue[4..]);
+        // An odd width: the last column has a sample of its own.
+        let yuv = [[128; 3].as_slice(), &[128, 228], &[128, 128]].concat();
+        let odd = Planes { across: 2, down: 1, colours: Colours::Jpeg }.to_bgra(3, 1, &yuv).unwrap();
+        assert_eq!(odd[8], expect(228.0));
     }
 }

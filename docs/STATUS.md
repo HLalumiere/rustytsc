@@ -44,7 +44,7 @@ Open from the security audit of 2026-12-02 ([archive](archive/STATUS-REVIEWS.md#
 - Remote audio crackling ([issue #1](https://github.com/HLalumiere/rustytsc/issues/1)) is fixed by our own rdpsnd device (see "M4 audio diagnosis" and PLAN.md, "Audio playback").
 - Left open by the user (2026-12-20): the manager's "Save as a File…" (then "Save as .rdp File…") records the file it writes as rustytsc's own, so an entry that came from someone else's file, exported and imported again, signs in with the directory's saved accounts again. Recording such an export as trusted by answer would close it.
 
-## VNC ahead of the others: V6 (begun 2026-12-22; step 1 merged as 1.2.3, step 2 as 1.2.4, step 3 as 1.2.7, step 4 as 1.2.8)
+## VNC ahead of the others: V6 (begun 2026-12-22; step 1 merged as 1.2.3, step 2 as 1.2.4, step 3 as 1.2.7, step 4 as 1.2.8; step 5 begun)
 The sixth phase of [PROTOCOLS-PLAN.md](PROTOCOLS-PLAN.md), in eight steps listed there under "V6", each a branch and a patch merge of its own.
 - **Step 1, pacing, merged 2026-12-22 as 1.2.3** (branch `v6-pacing`, deleted): a server that has ContinuousUpdates (TigerVNC) sends its updates as they come, with no request for each; it is held to what the window shows by what we read (three frames may wait to be shown), and sends nothing off screen. The trip there and back is measured with a fence where the server has fences, and is the statistics' "round trip". Other servers are asked for each update as before.
 - **Checked:** 857 unit tests and clippy; `scripts/smoke.sh --jobs 4`, all 20 scripts (rfb-servers 130 checks, with its new case `pacing` against Xvnc; vnc 175; launcher 276); CodeQL on the branch, no open alert.
@@ -68,6 +68,9 @@ The sixth phase of [PROTOCOLS-PLAN.md](PROTOCOLS-PLAN.md), in eight steps listed
 - **Found:** TigerVNC 1.13.1, this machine's and Ubuntu 24.04's, takes seven mouse buttons: "back" has never reached it, from any client (a raw message with its bit gives no event there).
 - **Live cases V28** (group `vnc-desktop`: back and forward in a browser) and **V29** (group `vnc-qemu-relative-mouse`: a guest without a tablet, the pointer locked). Not run.
 - **Not checked:** a server with the second mask of buttons, and QEMU: neither is on this machine.
+- **Step 5, graphics, begun 2026-12-23 on the branch `v6-graphics`, not merged.** Built: a JPEG picture goes to the GPU as its own planes (brightness, and the colours whole or halved as the picture holds them), and the GPU fills in the colours and converts them; a session without a GPU gets pixels as before. Less to decode (0.9 ms where 1.5 ms were, for a 1920×1080 picture with its colours halved both ways) and 3.1 MB handed over where 8.3 MB were. Found: a JPEG picture of brightness alone ended the session as a protocol error since V2; now it is decoded.
+- **Checked:** 902 unit tests and clippy; `scripts/vnc-smoke.sh` (212 checks, twelve new): against TigerVNC at quality 2 and 5, the GPU's picture is the one a session without a GPU decodes.
+- **Still to do in step 5:** Open H.264 (encoding 50), the sharp filter for a scaled desktop, frame times in a session.
 
 ## The RFB crate: V2 (2026-12-22, merged as 1.0.8)
 The second phase of [PROTOCOLS-PLAN.md](PROTOCOLS-PLAN.md): our own RFB client (VNC's protocol), `crates/rfb`, pure Rust, not used by the session until V3. Six steps, listed under "V2" there with what each holds; merged together on the user's go (a patch: nothing changes for the user).

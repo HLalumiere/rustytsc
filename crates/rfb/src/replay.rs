@@ -220,6 +220,7 @@ impl Bounds {
                 }
                 GfxOp::Map { id: 0, x: 0, y: 0, width, height, target } => (i64::from(*width), i64::from(*height)) == (self.width, self.height) && target == &(*width, *height),
                 GfxOp::Upload { id: 0, rect, bgra } => self.inside(rect) && bgra.len() as i64 == i64::from(rect.width) * i64::from(rect.height) * 4,
+                GfxOp::UploadPlanes { id: 0, rect, yuv, planes } => self.inside(rect) && planes.valid() && yuv.len() == planes.bytes(rect.width as usize, rect.height as usize),
                 GfxOp::Fill { id: 0, rects, .. } => rects.iter().all(|r| self.inside(r)),
                 GfxOp::Copy { src: 0, dst: 0, rect, to } => self.inside(rect) && to.iter().all(|&(x, y)| self.inside(&Rect { x, y, ..*rect })),
                 _ => false,
@@ -232,6 +233,7 @@ impl Bounds {
 fn describe(op: &GfxOp) -> String {
     match op {
         GfxOp::Upload { id, rect, bgra } => format!("Upload {{ id: {id}, rect: {rect:?}, {} bytes }}", bgra.len()),
+        GfxOp::UploadPlanes { id, rect, yuv, planes } => format!("UploadPlanes {{ id: {id}, rect: {rect:?}, {} bytes, {planes:?} }}", yuv.len()),
         other => format!("{other:?}"),
     }
 }
@@ -246,13 +248,15 @@ pub mod fuzz {
     /// The desktop the prepared handshakes announce.
     pub const SIDE: u16 = 256;
 
-    fn options() -> Options {
-        // Everything we can be made to read: no sign-in refused, JPEG asked for.
-        Options { allow_none: true, jpeg: Some(8), ..Options::default() }
+    fn options(planes: bool) -> Options {
+        // Everything we can be made to read: no sign-in refused, JPEG asked for, as
+        // pixels or as its planes.
+        Options { allow_none: true, jpeg: Some(8), planes, ..Options::default() }
     }
 
     fn run(data: &[u8]) {
-        let Ok(mut c) = Connection::open(Feed(data), &options(), &mut Nobody) else { return };
+        // (Half the inputs each way, by their length: the same input always the same.)
+        let Ok(mut c) = Connection::open(Feed(data), &options(data.len() % 2 == 1), &mut Nobody) else { return };
         let (width, height) = c.size();
         let mut bounds = Bounds { width: width.into(), height: height.into() };
         bounds.check(&c.desktop());

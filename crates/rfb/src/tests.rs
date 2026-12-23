@@ -8,7 +8,7 @@ use remote::Credentials;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 
-const OPEN: Options = Options { shared: true, allow_none: true, require: crate::Require::Any, host: String::new(), roots: Vec::new(), jpeg: None, compress: None, follow: None, keepalive: None, reconnect: None, encoding: None, cursor: true, view_only: false, clipboard: true };
+const OPEN: Options = Options { shared: true, allow_none: true, require: crate::Require::Any, host: String::new(), roots: Vec::new(), jpeg: None, planes: false, compress: None, follow: None, keepalive: None, reconnect: None, encoding: None, cursor: true, view_only: false, clipboard: true };
 
 /// A sign-in nobody should be asked about.
 pub(crate) struct Nobody;
@@ -279,15 +279,24 @@ fn a_jpeg_picture_is_asked_for_and_drawn() {
         Step::Update(vec![Draw::Sent { x: 3, y: 2, width, height, encoding: 7, body: body(JPEG_444), shows: shows.clone() }]),
         Step::Update(vec![Draw::Sent { x: 70, y: 20, width, height, encoding: -260, body: body(JPEG_420), shows }]),
     ];
-    let (canvas, report) = against(Server { width: 128, height: 64, script, ..Server::default() }, |stream| {
-        let mut c = Connection::open(stream, &Options { jpeg: Some(7), ..OPEN }, &mut Nobody).unwrap();
+    // As pixels, and as planes for a GPU (the canvas makes pixels of them as one does).
+    for planes in [false, true] {
+    let (canvas, report) = against(Server { width: 128, height: 64, script: script.clone(), ..Server::default() }, |stream| {
+        let mut c = Connection::open(stream, &Options { jpeg: Some(7), planes, ..OPEN }, &mut Nobody).unwrap();
         let mut canvas = Canvas::default();
         canvas.apply(&c.desktop()).unwrap();
         c.request_update(false).unwrap();
         frame(&mut c, &mut canvas);
-        for _ in 0..2 {
+        for (across, down) in [(1, 1), (2, 2)] {
             c.request_update(true).unwrap();
-            frame(&mut c, &mut canvas);
+            let Event::Frame(f) = c.read().unwrap() else { panic!("a frame") };
+            let kinds: Vec<_> = f.ops.iter().map(|op| match op {
+                remote::GfxOp::UploadPlanes { planes, .. } => Some((planes.across, planes.down)),
+                remote::GfxOp::Upload { .. } => None,
+                other => panic!("{other:?}"),
+            }).collect();
+            assert_eq!(kinds, [planes.then_some((across, down))]);
+            canvas.apply(&f).unwrap();
         }
         canvas
     });
@@ -302,6 +311,7 @@ fn a_jpeg_picture_is_asked_for_and_drawn() {
         let (x, y) = (i / 4 % 128, i / 4 / 128);
         let pictured = (3..3 + SIZE.0).contains(&x) && (2..2 + SIZE.1).contains(&y) || (70..70 + SIZE.0).contains(&x) && (20..20 + SIZE.1).contains(&y);
         assert!(ours.abs_diff(*theirs) <= if pictured { 16 } else { 0 }, "{x},{y}: {ours}, the server's {theirs}");
+    }
     }
 }
 

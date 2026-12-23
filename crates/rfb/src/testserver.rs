@@ -2150,6 +2150,17 @@ impl Canvas {
                         self.bgra[at..at + w * 4].copy_from_slice(&bgra[row * w * 4..(row + 1) * w * 4]);
                     }
                 }
+                // What the GPU makes of a picture's planes, by the same arithmetic.
+                GfxOp::UploadPlanes { id: 0, rect, yuv, planes } => {
+                    let (x, y, w, h) = self.inside(rect)?;
+                    let Some(bgra) = planes.to_bgra(w, h, yuv) else {
+                        return Err(format!("{} bytes of planes ({planes:?}) for {rect:?}", yuv.len()));
+                    };
+                    for row in 0..h {
+                        let at = ((y + row) * self.width + x) * 4;
+                        self.bgra[at..at + w * 4].copy_from_slice(&bgra[row * w * 4..(row + 1) * w * 4]);
+                    }
+                }
                 GfxOp::Fill { id: 0, rects, bgra } => {
                     for rect in rects {
                         let (x, y, w, h) = self.inside(rect)?;

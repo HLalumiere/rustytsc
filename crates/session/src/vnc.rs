@@ -190,8 +190,10 @@ impl Module for Start {
             },
             o.reconnect.map_or("ends the session".to_string(), |r| format!("is made again, in up to {} attempts", r.attempts))
         );
+        // With a GPU, a JPEG picture comes as its planes, for the GPU to make pixels of.
+        let options = rfb::Options { planes: shared.gpu_pipeline.load(std::sync::atomic::Ordering::Acquire), ..self.options };
         let glue = Glue { shared, tx, shapes: Default::default(), sign_in: self.sign_in };
-        let session = rfb::Session::connect(&address.host, address.port, CONNECT_TIMEOUT, self.options, glue).map_err(|e| format!("session: {e}"))?;
+        let session = rfb::Session::connect(&address.host, address.port, CONNECT_TIMEOUT, options, glue).map_err(|e| format!("session: {e}"))?;
         Ok(Box::new(session))
     }
 }

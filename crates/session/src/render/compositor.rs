@@ -99,6 +99,32 @@ void main() {
     color = vec4(b, g, r, 255.0) / 255.0;
 }";
 
+/// A picture's own planes to BGRA bytes ([`GfxOp::UploadPlanes`]): the brightness of
+/// each pixel as it is, the two colour values from planes that may hold one for every
+/// second pixel, filled in by the sampler (a colour between two samples is their mean
+/// by distance; past the plane's last sample, that sample's), then
+/// [`remote::Planes::conversion`]'s matrix. The same arithmetic as
+/// [`remote::Planes::to_bgra`], which the tests and a session without a GPU use.
+const PLANES_FRAGMENT: &str = "#version 300 es
+precision highp float;
+uniform sampler2D ytex;
+uniform sampler2D utex;
+uniform sampler2D vtex;
+uniform ivec2 origin;
+uniform vec2 samples;
+uniform vec2 last;
+uniform vec2 texel;
+uniform mat3 matrix;
+uniform vec3 offset;
+out vec4 color;
+void main() {
+    vec2 p = gl_FragCoord.xy - vec2(origin);
+    float y = texelFetch(ytex, ivec2(p), 0).r;
+    vec2 c = clamp(p * samples, vec2(0.5), last) * texel;
+    vec3 rgb = clamp(matrix * (vec3(y, texture(utex, c).r, texture(vtex, c).r) - offset), 0.0, 1.0);
+    color = vec4(rgb.b, rgb.g, rgb.r, 1.0);
+}";
+
 /// Writes alpha only (with the colour mask), from a single-channel texture holding
 /// the values of the rectangle drawn.
 const ALPHA_FRAGMENT: &str = "#version 300 es
@@ -128,9 +154,27 @@ struct Yuv {
     size: (u32, u32),
 }
 
+/// The planes pass: its program, a scratch texture for the brightness and two for the
+/// colour values (those read between their samples), each as large as the largest
+/// picture so far.
+struct PlanesPass {
+    program: glow::Program,
+    origin: Option<glow::UniformLocation>,
+    samples: Option<glow::UniformLocation>,
+    last: Option<glow::UniformLocation>,
+    texel: Option<glow::UniformLocation>,
+    matrix: Option<glow::UniformLocation>,
+    offset: Option<glow::UniformLocation>,
+    luma: glow::Texture,
+    chroma: [glow::Texture; 2],
+    luma_size: (u32, u32),
+    chroma_size: (u32, u32),
+}
+
 /// Surfaces, cache slots and the framebuffers used to blit between them.
 pub struct Compositor {
     yuv: Option<Yuv>,
+    planes: Option<PlanesPass>,
     alpha: Option<AlphaPass>,
     surfaces: HashMap<u16, Surface>,
     cache: HashMap<u16, Slot>,
@@ -179,7 +223,7 @@ unsafe fn texture(gl: &glow::Context, w: u32, h: u32, max: u32) -> Result<glow::
 
 impl Compositor {
     pub(super) unsafe fn new(gl: &glow::Context) -> Result<Self, String> {
-        Ok(Self { surfaces: HashMap::new(), cache: HashMap::new(), read: gl.create_framebuffer()?, draw: gl.create_framebuffer()?, temp: None, yuv: None, alpha: None, mappings: 0, frames: 0, window_changed: HashSet::new(), window_whole: HashSet::new(), window_damage: HashMap::new() })
+        Ok(Self { surfaces: HashMap::new(), cache: HashMap::new(), read: gl.create_framebuffer()?, draw: gl.create_framebuffer()?, temp: None, yuv: None, planes: None, alpha: None, mappings: 0, frames: 0, window_changed: HashSet::new(), window_whole: HashSet::new(), window_damage: HashMap::new() })
     }
 
     /// Free every GL object.
@@ -200,6 +244,12 @@ impl Compositor {
         if let Some(y) = self.yuv.take() {
             gl.delete_program(y.program);
             for t in y.planes {
+                gl.delete_texture(t);
+            }
+        }
+        if let Some(p) = self.planes.take() {
+            gl.delete_program(p.program);
+            for t in [p.luma, p.chroma[0], p.chroma[1]] {
                 gl.delete_texture(t);
             }
         }
@@ -284,6 +334,71 @@ impl Compositor {
         gl.uniform_2_i32(origin.as_ref(), r.x, r.y);
         gl.uniform_2_i32(size_loc.as_ref(), r.width, r.height);
         gl.uniform_1_i32(filter_loc.as_ref(), i32::from(filter));
+        gl.bind_vertex_array(Some(vao));
+        gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+        gl.active_texture(glow::TEXTURE0);
+        Ok(())
+    }
+
+    /// Make pixels of a picture's planes (`yuv`: `r`'s brightness, then its two colour
+    /// planes at `kind`'s size, rows packed; checked by the caller) in `r` of `dst`.
+    unsafe fn draw_planes(&mut self, gl: &glow::Context, vao: glow::VertexArray, dst: glow::Texture, r: Rect, yuv: &[u8], kind: remote::Planes) -> Result<(), String> {
+        let (w, h) = (r.width as u32, r.height as u32);
+        let (cw, ch) = kind.chroma(w as usize, h as usize);
+        let (cw, ch) = (cw as u32, ch as u32);
+        if self.planes.is_none() {
+            let program = super::program(gl, YUV_VERTEX, PLANES_FRAGMENT)?;
+            gl.use_program(Some(program));
+            for (i, name) in ["ytex", "utex", "vtex"].iter().enumerate() {
+                if let Some(loc) = gl.get_uniform_location(program, name) {
+                    gl.uniform_1_i32(Some(&loc), i as i32);
+                }
+            }
+            let at = |name: &str| gl.get_uniform_location(program, name);
+            let (origin, samples, last, texel, matrix, offset) = (at("origin"), at("samples"), at("last"), at("texel"), at("matrix"), at("offset"));
+            let (luma, chroma) = (gl.create_texture()?, [gl.create_texture()?, gl.create_texture()?]);
+            self.planes = Some(PlanesPass { program, origin, samples, last, texel, matrix, offset, luma, chroma, luma_size: (0, 0), chroma_size: (0, 0) });
+        }
+        let p = self.planes.as_mut().expect("just set");
+        // Scratch planes big enough for this picture (they only grow). The brightness
+        // is read a pixel at a time; the colours between their samples.
+        let grow = |gl: &glow::Context, textures: &[glow::Texture], size: &mut (u32, u32), need: (u32, u32), filter: u32| {
+            if size.0 >= need.0 && size.1 >= need.1 {
+                return;
+            }
+            *size = (need.0.max(size.0).max(256), need.1.max(size.1).max(256));
+            for t in textures {
+                gl.bind_texture(glow::TEXTURE_2D, Some(*t));
+                gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::R8 as i32, size.0 as i32, size.1 as i32, 0, glow::RED, glow::UNSIGNED_BYTE, None);
+                for (name, v) in [(glow::TEXTURE_MIN_FILTER, filter), (glow::TEXTURE_MAG_FILTER, filter), (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE), (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE)] {
+                    gl.tex_parameter_i32(glow::TEXTURE_2D, name, v as i32);
+                }
+            }
+        };
+        grow(gl, &[p.luma], &mut p.luma_size, (w, h), glow::NEAREST);
+        grow(gl, &p.chroma, &mut p.chroma_size, (cw, ch), glow::LINEAR);
+        let (luma, colour) = ((w * h) as usize, (cw * ch) as usize);
+        gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+        gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
+        let parts = [(p.luma, (w, h), &yuv[..luma]), (p.chroma[0], (cw, ch), &yuv[luma..luma + colour]), (p.chroma[1], (cw, ch), &yuv[luma + colour..])];
+        for (i, (t, size, bytes)) in parts.into_iter().enumerate() {
+            gl.active_texture(glow::TEXTURE0 + i as u32);
+            gl.bind_texture(glow::TEXTURE_2D, Some(t));
+            gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, size.0 as i32, size.1 as i32, glow::RED, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(bytes));
+        }
+        gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+        let (m, off) = kind.conversion();
+        let (program, chroma_size) = (p.program, p.chroma_size);
+        let (origin, samples, last, texel, matrix, offset) = (p.origin, p.samples, p.last, p.texel, p.matrix, p.offset);
+        self.bind_draw(gl, dst);
+        gl.viewport(r.x, r.y, r.width, r.height);
+        gl.use_program(Some(program));
+        gl.uniform_2_i32(origin.as_ref(), r.x, r.y);
+        gl.uniform_2_f32(samples.as_ref(), 1.0 / f32::from(kind.across), 1.0 / f32::from(kind.down));
+        gl.uniform_2_f32(last.as_ref(), cw as f32 - 0.5, ch as f32 - 0.5);
+        gl.uniform_2_f32(texel.as_ref(), 1.0 / chroma_size.0 as f32, 1.0 / chroma_size.1 as f32);
+        gl.uniform_matrix_3_f32_slice(matrix.as_ref(), false, &m);
+        gl.uniform_3_f32(offset.as_ref(), off[0], off[1], off[2]);
         gl.bind_vertex_array(Some(vao));
         gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
         gl.active_texture(glow::TEXTURE0);
@@ -427,7 +542,7 @@ impl Gpu {
             for op in &frame.ops {
                 // A surface drawn into: a window's newer surface shows from then on.
                 let written = match op {
-                    GfxOp::Upload { id, .. } | GfxOp::UploadYuv { id, .. } | GfxOp::UploadAlpha { id, .. } | GfxOp::Fill { id, .. } | GfxOp::FromCache { id, .. } => Some(*id),
+                    GfxOp::Upload { id, .. } | GfxOp::UploadYuv { id, .. } | GfxOp::UploadPlanes { id, .. } | GfxOp::UploadAlpha { id, .. } | GfxOp::Fill { id, .. } | GfxOp::FromCache { id, .. } => Some(*id),
                     GfxOp::Copy { dst, .. } => Some(*dst),
                     _ => None,
                 };
@@ -544,6 +659,18 @@ impl Gpu {
                         }
                         let tex = s.tex;
                         c.draw_yuv(gl, self.vao, tex, r, yuv, *filter)?;
+                        if let Some(s) = c.surfaces.get_mut(id) {
+                            s.damage.push(r);
+                        }
+                    }
+                    GfxOp::UploadPlanes { id, rect, yuv, planes } => {
+                        let Some(s) = c.surfaces.get(id) else { continue };
+                        let r = clip_rect(*rect, s.size.0, s.size.1);
+                        if r != *rect || r.width == 0 || r.height == 0 || !planes.valid() || yuv.len() != planes.bytes(r.width as usize, r.height as usize) {
+                            continue;
+                        }
+                        let tex = s.tex;
+                        c.draw_planes(gl, self.vao, tex, r, yuv, *planes)?;
                         if let Some(s) = c.surfaces.get_mut(id) {
                             s.damage.push(r);
                         }

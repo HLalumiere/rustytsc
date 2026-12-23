@@ -109,6 +109,7 @@ impl Update {
         }
         match decoded {
             Decoded::Solid(bgra) => self.push(GfxOp::Fill { id: SURFACE, rects: vec![Rect { x, y, width, height }], bgra }),
+            Decoded::Planes { yuv, planes } => self.push(GfxOp::UploadPlanes { id: SURFACE, rect: Rect { x, y, width, height }, yuv, planes }),
             Decoded::Pixels(bgra) if bgra.len() <= STRIP_BYTES => self.push(GfxOp::Upload { id: SURFACE, rect: Rect { x, y, width, height }, bgra }),
             Decoded::Pixels(bgra) => {
                 let row = width as usize * PixelFormat::BYTES;
@@ -206,7 +207,7 @@ impl<S: Read + Write> Connection<S> {
             height: h.init.height,
             update: None,
             zrle: Default::default(),
-            tight: decode::tight::Tight::new(opts.jpeg.is_some()),
+            tight: decode::tight::Tight::new(opts.jpeg.is_some()).with_planes(opts.planes),
             asked,
             extras,
             levels,

@@ -828,6 +828,58 @@ if start_session plain "$W/plain.rustytsc"; then
     has "the clipboard is ready" && fail "the clipboard was made ready, though it isn't shared" || pass "a clipboard that isn't shared is never made ready"
     end_session 0
 fi
+# A JPEG picture on the GPU: the session hands the GPU the picture's own planes (its
+# brightness, and its colours as the picture holds them, halved or whole), and the GPU
+# fills in and converts. Against the same picture from a session that draws without a
+# GPU, which gets pixels from the decoder: the two are one picture. (Nearly: the server
+# encodes the picture anew for each session, and not always cut into the same
+# rectangles, so a pixel here and there differs by a little more than a rounding. A
+# colour plane read half a pixel off, or the wrong weights, would move every edge.)
+# A still picture of many colours, for the server to send as JPEG; TigerVNC halves the
+# colours both ways at quality 2 and across at 5 (and sends them whole from 6 on, and
+# for the small rectangles of either: all three kinds come).
+if command -v ffmpeg > /dev/null && command -v ffplay > /dev/null; then
+    ffmpeg -loglevel error -y -f lavfi -i "testsrc2=size=320x240:rate=1" -frames:v 1 "$W/still.png"
+    # (Not through on_x: a function in the background is a shell of its own, and ending
+    # that one leaves the picture standing where the next checks click.)
+    env -u WAYLAND_DISPLAY DISPLAY=":$VNC_DISPLAY" SDL_VIDEODRIVER=x11 ffplay -loglevel error -noborder -left 40 -top 40 "$W/still.png" > /dev/null 2>&1 &
+    FILM_PID=$!
+    sleep 2
+    for quality in 2 5; do
+        [ $quality = 2 ] && halved=2x2 || halved=2x1
+        file_with "jpeg$quality" "vnc quality:i:$quality"
+        for how in "" --renderer=shm; do
+            name=jpeg$quality${how:+-shm}
+            start_session "$name" "$W/jpeg$quality.rustytsc" --debug=frames $how || continue
+            # The picture has come when a step as large as it has (the GPU's log says).
+            [ -n "$how" ] || smoke_wait "$LOG" "frames: .*(planes|upload) #0 (3[0-9][0-9]|[4-9][0-9][0-9])x" 10 || fail "$name: no picture came"
+            sleep 1
+            window_box
+            desk_size
+            out_of_window
+            sleep 0.5
+            picture "$name"
+            kinds=$(grep -ao "planes #0 [0-9x+]* colours 1:[0-9]x[0-9]" "$LOG" | sed 's/.*colours //' | sort | uniq -c | sort -rn | awk '{ printf "%s%s (%s)", sep, $2, $1; sep = ", " }')
+            if [ -z "$how" ]; then
+                [[ "$kinds" == *"1:$halved"* ]] && pass "quality $quality: the GPU gets the JPEG pictures as their planes, a colour sample to pixels $kinds" || { fail "quality $quality: no JPEG picture went to the GPU as planes with a colour sample to $halved pixels (${kinds:-none})"; grep -a "frames:" "$LOG" | tail -3 | cut -c1-300; }
+            else
+                [ -z "$kinds" ] && pass "quality $quality: a session without a GPU gets pixels" || fail "quality $quality: planes for a session without a GPU ($kinds)"
+            fi
+            end_session 0
+        done
+        check "quality $quality: the GPU's picture of the JPEG is the one decoded on the CPU" python3 "$ROOT/tests/smoke/grid.py" "$W/jpeg$quality.ppm" same $(at 40 40) "$W/jpeg$quality-shm.ppm" $(at 40 40) 320 240 8 0.999
+        check "quality $quality: and it is the picture, not the desktop behind it" $PIX "$W/jpeg$quality.ppm" far $(box 40 40 360 280) 32 80 128 40 20000
+    done
+    # (Gone before anything clicks where it stood.)
+    kill "$FILM_PID" 2> /dev/null
+    wait "$FILM_PID" 2> /dev/null
+    FILM_PID=
+    sleep 0.5
+elif [ -n "${SMOKE_REQUIRE_FFMPEG:-}" ]; then
+    fail "JPEG on the GPU: no ffmpeg and ffplay for a picture, where SMOKE_REQUIRE_FFMPEG requires them"
+else
+    skip "JPEG on the GPU: no ffmpeg and ffplay for a picture"
+fi
 # The server stands still under a session (stopped, not ended: nothing comes from it
 # and nothing is answered, as on a link that died without a word), then goes on. The
 # session notices within its nine seconds, says so over the picture, and is back on a

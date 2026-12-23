@@ -134,6 +134,7 @@ mod tests {
         let mut data = Wire::new(bytes);
         let out = match decode(&mut data, width, height)? {
             Decoded::Pixels(p) => p.chunks_exact(4).map(|p| p.try_into().unwrap()).collect(),
+            Decoded::Planes { .. } => panic!("planes, which only a JPEG picture has"),
             Decoded::Solid(c) => vec![c; width * height],
         };
         assert_eq!(data.first_u8().unwrap(), None, "bytes left over");
