@@ -88,7 +88,9 @@ fn apply(a: Appearance) {
 /// the darker background was hard to read.
 /// And the small label that says a connection's protocol beside its name, in the
 /// manager's tree.
-const CSS: &str = "list.boxed-list > row:disabled { background-color: mix(@window_bg_color, black, 0.08); } \n                   list.boxed-list > row:disabled label:disabled { filter: opacity(0.75); } \n                   label.protocol-tag { font-size: 0.75em; font-weight: 700; padding: 0 5px; border-radius: 5px; background-color: alpha(currentColor, 0.12); }";
+/// And a drop-down that reads as a box's value, under the box's own name: the dialog's
+/// protocol beside the computer. No button around it, the box is its frame.
+const CSS: &str = "list.boxed-list > row:disabled { background-color: mix(@window_bg_color, black, 0.08); } \n                   list.boxed-list > row:disabled label:disabled { filter: opacity(0.75); } \n                   label.protocol-tag { font-size: 0.75em; font-weight: 700; padding: 0 5px; border-radius: 5px; background-color: alpha(currentColor, 0.12); } \n                   dropdown.inline-choice > button { min-height: 0; padding: 0; background: none; box-shadow: none; font-weight: normal; }";
 
 /// Apply the kept choice, the app's style, and add the `app.appearance` action the menu
 /// uses.

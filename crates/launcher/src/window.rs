@@ -520,9 +520,69 @@ impl Dialog {
                 }
             });
         }
+        // The protocol, directly left of the computer it reaches: a drop-down that is
+        // filled and kept in step as the settings' rows are (it is one of `rows`).
+        let protocol_choice = (!self.protocol_in_pages()).then(|| {
+            let field = model::protocol_field();
+            let choose = gtk::DropDown::builder().halign(gtk::Align::Start).build();
+            choose.add_css_class("inline-choice");
+            choose.update_property(&[gtk::accessible::Property::Label(field.setting.label)]);
+            let me = Rc::downgrade(self);
+            choose.connect_selected_notify(move |c| {
+                let Some(d) = me.upgrade() else { return };
+                if d.loading.get() {
+                    return;
+                }
+                let v = Value::Index(c.selected() as usize);
+                d.edit(|file| field.kind.set(file, &v));
+                // The computer's text and the rows of the protocol chosen.
+                d.refresh();
+            });
+            // (No way back to the default beside it: the list has it.)
+            let reset = gtk::Button::builder().visible(false).build();
+            self.rows.borrow_mut().push(Shown { field, row: Row::Combo(choose.clone()), widget: choose.clone().upcast(), reset, search: false, tip: Rc::new(RefCell::new(String::new())) });
+            choose
+        });
         let compact = adw::PreferencesGroup::new();
         compact.add(&self.computer);
         compact.add(&self.user);
+        // The drop-down has a box of its own beside the computer's, not a place in it:
+        // its name over the list, as "Computer" is over what is typed, as high as the
+        // Computer row and level with it. Nothing under it, so the user name starts
+        // where the computer does.
+        let top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        if let Some(choose) = &protocol_choice {
+            let field = model::protocol_field();
+            let name = gtk::Label::builder().label(field.setting.label).xalign(0.0).tooltip_text(field.tooltip()).build();
+            // As the computer's own name over its text (an entry row's small title).
+            name.add_css_class("subtitle");
+            let inside = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            inside.set_valign(gtk::Align::Center);
+            inside.set_margin_start(12);
+            inside.set_margin_end(12);
+            inside.append(&name);
+            inside.append(choose);
+            // A click anywhere in the box opens the list, as one anywhere in the
+            // computer's box goes to its text. (The keyboard goes to the list itself.)
+            let row = gtk::ListBoxRow::builder().activatable(true).focusable(false).child(&inside).build();
+            let boxed = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).valign(gtk::Align::Start).build();
+            boxed.add_css_class("boxed-list");
+            boxed.append(&row);
+            {
+                let choose = choose.clone();
+                boxed.connect_row_activated(move |_, _| {
+                    choose.activate();
+                });
+            }
+            // (The row, not its list: a list doesn't stretch its rows, and the name and
+            // the list would sit at the box's top.)
+            let level = gtk::SizeGroup::new(gtk::SizeGroupMode::Vertical);
+            level.add_widget(&row);
+            level.add_widget(&self.computer);
+            top.append(&boxed);
+        }
+        compact.set_hexpand(true);
+        top.append(&compact);
         if let Some(e) = &self.entry {
             // A group's computer would be every connection's in it: not offered.
             self.computer.set_visible(!e.group);
@@ -590,7 +650,7 @@ impl Dialog {
             let mut page_groups = Vec::new();
             for g in model::groups(p) {
                 let group = adw::PreferencesGroup::builder().title(g.title).build();
-                let widgets: Vec<gtk::Widget> = g.fields.iter().map(|f| self.row(f, false)).collect();
+                let widgets: Vec<gtk::Widget> = g.fields.iter().filter(|f| self.in_pages(f)).map(|f| self.row(f, false)).collect();
                 for w in &widgets {
                     group.add(w);
                 }
@@ -770,7 +830,7 @@ impl Dialog {
         content.set_margin_bottom(20);
         content.set_margin_start(18);
         content.set_margin_end(18);
-        content.append(&compact);
+        content.append(&top);
         content.append(&revealer);
         content.append(&buttons);
         let foot = footer();
@@ -787,6 +847,11 @@ impl Dialog {
         // An entry is edited with its settings in view.
         if self.entry.is_some() {
             show.set_active(true);
+        }
+        // The dialog starts in the Computer field, ready for a name to be typed: the
+        // protocol's list comes before it in the row, and would have the focus otherwise.
+        if self.computer.get_visible() {
+            self.computer.grab_focus();
         }
     }
 
@@ -1180,6 +1245,18 @@ impl Dialog {
         self.drawn.set(Some(self.protocol()));
     }
 
+    /// Whether the protocol is a row of the pages: only in a group's editor, which has
+    /// no computer to put it beside.
+    fn protocol_in_pages(&self) -> bool {
+        self.entry.as_ref().is_some_and(|e| e.group)
+    }
+
+    /// Whether a setting has a row in the pages and the search: all but the protocol,
+    /// which is beside the computer where there is one.
+    fn in_pages(&self, f: &Field) -> bool {
+        f.kind != Kind::Protocol || self.protocol_in_pages()
+    }
+
     /// The protocols whose settings are shown: the connection's own, or every one for a
     /// group of the directory, whose connections may be of any.
     fn protocols(&self) -> Vec<rdpfile::catalog::Protocol> {
@@ -1205,7 +1282,7 @@ impl Dialog {
             return;
         }
         let protocols = self.protocols();
-        let hits: Vec<Field> = model::fields().into_iter().filter(|f| protocols.iter().any(|p| model::shown(f.setting, *p, true)) && f.matches(query)).collect();
+        let hits: Vec<Field> = model::fields().into_iter().filter(|f| self.in_pages(f) && protocols.iter().any(|p| model::shown(f.setting, *p, true)) && f.matches(query)).collect();
         let group = adw::PreferencesGroup::builder()
             .title(match hits.len() {
                 0 => "No settings match".to_string(),

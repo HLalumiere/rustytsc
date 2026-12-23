@@ -335,6 +335,12 @@ pub fn computer_field() -> Field {
     Field::of("full address").expect("in the catalog")
 }
 
+/// The protocol field (the compact view shows it, left of the computer; a group's
+/// editor, which has no computer, has it as a row of its first page).
+pub fn protocol_field() -> Field {
+    Field::of(catalog::PROTOCOL_KEY).expect("in the catalog")
+}
+
 /// The user name field (the compact view shows it).
 pub fn user_field() -> Field {
     Field::of("username").expect("in the catalog")
