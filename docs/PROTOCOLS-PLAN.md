@@ -1657,14 +1657,14 @@ what builds on what: the measured link first, the figures last):
     back from whoever took it. So only a broken or silent connection is made again
     (RDP reconnects after a network break too, not after a logoff); a write of ours
     that fails on a connection the server had closed counts as the server's close.
-  - **The sign-in** on the new connection is a first one again: the session keeps
-    no password once the server has answered. The keyring's password signs it in
-    again with nobody asked; where none is saved there (not remembered, `/public`,
-    "always ask", no keyring) the user is asked again, and a password turned down
-    then is asked about as on a first connection, three times at the most. A
-    certificate or key accepted before isn't asked about again. (1.2.7 as merged
-    kept what had signed the session in, in memory, for as long as it ran: changed
-    on the user's word, see "After 1.2.7" below.)
+  - **The sign-in** on the new connection is with the password that signed the
+    session in, which the session doesn't keep: the keyring holds it for the
+    session's length, in memory, and gives it up when the session has ended (see
+    "After 1.2.7" below; 1.2.7 as merged kept it in the session's own memory). A
+    saved password is read from the keyring again. Nobody is asked, unless neither
+    can be (`/public`, no keyring) or the server turns it down: then the user is
+    asked as on a first connection, three times at the most. A certificate or key
+    accepted before isn't asked about again.
   - **What is carried over:** whether the picture is on screen, the pointer shapes'
     numbers, what the connection can do (told again only if the first update says
     otherwise). What isn't: input and clipboard requests made of the old connection
@@ -1701,32 +1701,57 @@ what builds on what: the measured link first, the figures last):
     connection that TCP's keepalive alone gives up (it needs packets dropped, which
     needs root here: only that the options are set is tested), and servers other
     than TigerVNC.
-  - **After 1.2.7: no password in memory** (2026-12-23, on the branch
-    vnc-reconnect-keyring, not merged). The password's place is the keyring, so a
-    session that comes back reads it from there again, and asks where it isn't.
-    - The session's sign-in keeps nothing between two connections; what was typed
-      lives until the server has answered (and is saved then, if the user said so).
-      Asked for again, the log says why: the session keeps none.
-    - The crate asks its caller on every connection, and a sign-in turned down on
-      one that brings a session back is the caller's to answer (`Ask::again`), as on
+  - **After 1.2.7: no password in a session's memory** (2026-12-23, on the branch
+    vnc-reconnect-keyring, not merged; the user's rule, and for RDP too). A
+    password's place is the keyring. What a session needs a second time, to sign in
+    again when its connection broke, it gets from there.
+    - **Held for the session's length.** What signed a session in and isn't a saved
+      password (typed, a PIN, the test runner's) is put in the keyring's "session"
+      collection once the connection is up: the one a Secret Service keeps in
+      memory and never writes to disk, under a name of the session's own (a random
+      one: two sandboxes count their processes alike), so no other session finds
+      it and no search for a saved password does. It is removed when the session
+      has ended, and when the server turns it down. A session that is killed
+      leaves it in the keyring's memory until the user logs out.
+    - **A reconnect** signs in with what is held, else with the saved password
+      read again, and asks only where neither can be: `/public` (which keeps off
+      the keyring), no keyring, or one without such a collection (the log says so
+      at sign-in). Asked again, the log says why.
+    - **VNC:** the session's sign-in keeps nothing between two connections. The
+      crate asks its caller on every connection, and a sign-in turned down on one
+      that brings a session back is the caller's to answer (`Ask::again`), as on
       the first: before, it ended the session.
-    - The test runner's pipe (`--credentials-fd`) gives one sign-in for each pair
-      the runner wrote, a byte at a time, and isn't waited on once it is empty; the
-      live runner writes two for `credentials = "twice"` (case V26, whose session
-      signs in again with nobody there).
-    - **Checked:** 890 unit tests and clippy (new: the session's sign-in asked
-      again after a break, with its tries counted anew; the pipe's pairs; the
-      crate's session asked again, given another password, and ended by a caller
-      with none). `scripts/vnc-smoke.sh` (193 checks, three new): the session that
-      comes back signs in from the keyring both times, and one started with
-      `/public` on a terminal asks for its password again and is back. Live cases
-      V26 and V27 (`scripts/live-smoke.sh`). The whole suite, `scripts/smoke.sh
-      --jobs 4`: all 20 scripts pass (the sound script skipped seven checks in that
-      run, this machine's sound server not answering then; by itself it ran its
-      usual 63). The branch's CI run and CodeQL.
-    - **Not checked:** the question in the app's own window during a reconnect
-      (the terminal's is; the app's dialog is the one every sign-in uses), and a
-      keyring that is locked by then (it asks to be unlocked, as at the start).
+    - **RDP:** FreeRDP kept the passwords in its settings for the session, and
+      signed in again from them. Once a connection is up (and after each
+      reconnect) they are taken out of both sets of settings it has, the working
+      one and the one it goes back to (`freerdp_persist_credentials`); FreeRDP
+      wipes a string it frees. Without them it asks our callback on a reconnect
+      (read in its source: `nla_client_setup_identity`, `utils_authenticate`,
+      `utils_authenticate_gateway`), which answers as above. Each attempt's
+      requests are counted from none: they were counted for the whole session.
+    - **Not reached in RDP:** FreeRDP's own NLA object keeps the identity it
+      signed in with until the connection is taken down (no public call frees it:
+      that takes a change to FreeRDP, which we build unpatched). And a system
+      FreeRDP before 3.12 has no call for the second set of settings: there
+      nothing changes.
+    - **The unit tests use no keyring** any more: a developer's own was read by
+      them before. What a session holds goes to a list there.
+    - **Checked:** 892 unit tests and clippy (new: a held password is its
+      session's own and goes with it; the VNC sign-in and the RDP one, each
+      through sign-in, reconnects, a refusal on the way back, the end, and
+      `/public`; the crate's session asked again, given another password, and
+      ended by a caller with none). `scripts/vnc-smoke.sh` (197 checks, seven
+      new): back with the held password, one held in the keyring while the session
+      runs and none after it, a saved one read again, and with `/public` asked
+      again on a terminal. `scripts/reconnect-smoke.sh` (34 checks, four new): an
+      RDP session against the NLA test server signs in again with what is held,
+      nobody asked; one set held, none after. Live cases V26 and V27
+      (`scripts/live-smoke.sh`). The keyring is asked by `tests/smoke/held.py`.
+    - **Not checked:** a keyring other than GNOME Keyring (KWallet, KeePassXC:
+      whether they have the "session" collection; without it the user is asked
+      again), the question in the app's own window during a reconnect (the
+      terminal's is), a real Windows server and a gateway after this change (live
+      cases A15, A24, A30, K13), and a smart card's PIN on a reconnect.
 
 ### V7. Later, each on its own
 
