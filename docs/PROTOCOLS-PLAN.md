@@ -1273,6 +1273,122 @@ All of it as "One user interface for every protocol" says.
   The command line takes `rustytsc file.rustytsc`, `rustytsc file.vnc` (an import) and
   `rustytsc vnc://host:5901`.
 
+**Steps, each with every test passing** (commits on the branch v4-vnc-connections; one
+merge into main when V4 is complete, on the user's go):
+1. What the rows need from the crate and the session: which sign-ins a connection takes
+   (`vnc security`: any, only encrypted, only with a server that shows who it is), the
+   compression level, the encoding asked for first. `vnc quality` gets a value that
+   means "no JPEG", so its row has a default; looking only, the pointer is the server's.
+2. The catalog: the "Protocol" row, VNC's own rows with their tips and risks, VNC added
+   to the shared rows the session already reads for it, `--check`'s lines, and the
+   wiki's generated tables with a "Protocols" column.
+3. The dialog: the Protocol row redraws the pages, `vnc://` typed in "Computer" picks
+   VNC, Save As writes `.rustytsc` for what isn't RDP, Open reads it.
+4. The directory: a connection's protocol is its own (never inherited: moving it changes
+   nothing), a group's is what its new connections start with; the file's format number
+   goes up only when a connection isn't RDP; the manager's label and search, `--list`.
+5. Imports: TigerVNC's and RealVNC's `.vnc`, Remmina's `.remmina` (RDP and VNC), in the
+   manager's Import, `--import` and Open.
+6. The command line and the desktop: `rustytsc vnc://host:5901`, `rustytsc
+   file.rustytsc`, `rustytsc file.vnc`; the MIME type and the desktop entry, in every
+   package.
+7. The app's sessions: a VNC connection in a tab and in a window of its own, the bar's
+   menu by what the connection can do, the prompts; then the docs and the wiki.
+
+**How V4 is checked**, cheapest first:
+- **Unit tests** for all that is decided without a window: the catalog's rules (every
+  row of a protocol has a tip; a row never depends on one its protocol doesn't show),
+  the dialog's model (which rows and pages a protocol shows, the Protocol row and the
+  address kept in step), the directory's format and inheritance, each import against
+  files written by the programs themselves.
+- **The crate's tests** against the strict server for step 1's options.
+- **The smoke scripts:** the launcher's (the dialog and the manager on the headless
+  desktop, with their test names) gains the Protocol row, a VNC entry and its label,
+  and a connection started from the app (a tab, a window, the prompt) against Xvnc
+  (skipped where there is none: CI's runner, until V5).
+- **Live cases** are V5's.
+
+**Progress** (2026-12-22; merged the same day as 1.2.0, a new feature): the seven steps are built.
+
+- **Step 1, the crate and the session:** `vnc security` (0 any, 1 encrypted, 2 with a
+  server that shows who it is: the crate's `Require`), `vnc compression` and `vnc
+  encoding`; `vnc quality` 10 is the exact picture, so the row has a default; a session
+  that only looks leaves the pointer to the server.
+- **Step 2, the catalog:** the "Protocol" row (`rustytsc protocol`, its own widget, never
+  inherited), VNC's eight rows with a tip each and a risk for the two that weaken
+  security, VNC on the 22 shared rows the session reads for it, and a "Protocols" column
+  in the wiki's generated tables.
+- **Step 3, the dialog:** the pages are redrawn for the protocol chosen (a row shows if
+  its protocol is the connection's; a page with none is hidden); `vnc://host` typed in
+  "Computer" chooses VNC and stays chosen; the recent computers keep a VNC one as
+  `vnc://host`; Save As writes `.rustytsc` for what isn't RDP and refuses `.rdp` for it.
+  - **Decided:** an `.rdp` file never holds another protocol's connection (mstsc and
+    other clients would try it as RDP); the other protocol's settings stay in the file
+    when the protocol is changed, and the session drops them (`module::config`).
+- **Step 4, the directory:** a connection's protocol is its own (`resolve::protocol`:
+  its key, else its address's scheme, else RDP), a group's is what its new connections
+  start as (`Directory::add_new`). A group's settings for another protocol don't reach
+  a connection's session or exported file; its editor still gets them all. The file's
+  format number is 3 only while an entry names another protocol than RDP, so an older
+  rustytsc refuses that directory and still opens every other. The manager's tree has
+  a label for each connection's protocol (searched too), the details a "Protocol" row,
+  `--list` the address as `vnc://host`, and "Save as .rdp File…" is "Save as a File…".
+- **Step 5, other programs' files** (`rdpfile::foreign`): a VNC viewer's `.vnc`
+  (TigerVNC's own format, and the sectioned one of TightVNC, UltraVNC and RealVNC) and
+  Remmina's `.remmina` (RDP and VNC; any other protocol is refused by name), in Open,
+  the manager's imports, `--import` and `rustytsc FILE`.
+  - **Never brought over:** a password, a proxy or repeater, an SSH tunnel, "ignore the
+    certificate". What was left out is said when the file is opened and written in the
+    imported connection's notes.
+  - **Their file is never written:** opened, it is a new connection without a path.
+  - **Decided:** `host:N` with N under 100 is a display (port 5900 + N), as the viewers
+    read it; `host::port` is a port; an all-hex host before `::` is an IPv6 address.
+- **Step 6, the command line and the desktop:** `rustytsc vnc://host[:port]` connects
+  to what the link names; a `file://` link is the file it names; `rustytsc FILE` takes a
+  `.rustytsc` file as an `.rdp` one and another program's file as a private copy of
+  what was read of it, which the session asks about first. The desktop entry runs
+  `rustytsc %u` and takes `application/x-rustytsc` (glob `*.rustytsc`, in the MIME
+  package every package installs) and `x-scheme-handler/vnc`.
+  - **A link asks first** (`Action::Link`, `connect_link`): the desktop entry takes
+    `vnc://` links, and a link can come from a web page. So it is taken as a
+    connection file of one line from elsewhere: the session asks "Connect to …?"
+    before it connects, the clipboard stays off unless allowed there, and none of the
+    dialog's last settings come along (they could allow a server without a sign-in).
+    `/v:vnc://host` is the user's own command and asks nothing. A link goes alone:
+    with a file, `/edit`, `/v:` or a directory option it is refused.
+  - **Not registered:** `.vnc` and `.remmina` as file types of ours. They are other
+    programs' types; rustytsc opens them when asked, and doesn't become their default.
+- **Step 7, the app's sessions:**
+  - **The password:** a saved account answers a server's question for its password
+    alone (`AuthKind::answers`), as it answers the one for an account.
+  - **A group's account is for its protocol's connections** (`resolve::credentials`):
+    a connection takes its own account, else the nearest group's that has one and is of
+    the connection's protocol. A Windows account's password never goes to a VNC server,
+    which may protect it less (VNC authentication, not encrypted). The editor names the
+    group by the same rule; an imported directory keeps accounts by it too.
+  - **What the session says of itself** (`hostproto` 10, `ToApp::Marks`): "Not
+    encrypted" and "View only" start the title of the app's own session window, as they
+    start the session's; a tab has a warning sign with why for the first and the words
+    for the second.
+  - **The menu by what the connection can do** was V3's (the scaling choices follow
+    `Capabilities`); nothing else in it is one protocol's.
+- **Checked by:** 851 unit tests (28 more than V3's 823): the catalog's rules, the
+  dialog's model, the directory's format, inheritance and accounts, each import (one
+  against a file TigerVNC 1.13.1's viewer wrote here), the command line's links, the
+  titles. `scripts/launcher-smoke.sh`, four new cases, 268 checks in all:
+  V1 (the dialog: `vnc://`, Save As, the recent computers), V2 (two protocols in one
+  directory, the imports, a `.vnc` opened in the dialog), V3 (the command line), V4
+  (TigerVNC's Xvnc from the app: the password asked in the app, the desktop in a tab,
+  then the directory's password and the window's title; skipped without Xvnc, as on
+  CI's runner until V5). `scripts/vnc-smoke.sh` (159 checks) and `scripts/rfb-servers.sh` (121),
+  both by hand.
+- **Not checked:** RealVNC's `.vnc` format against a file its viewer wrote (its help
+  site refused us; the reader goes by its parameter names) and TightVNC's and
+  UltraVNC's `[connection]` keys against their source; the desktop entry opening a
+  `vnc://` link or a `.rustytsc` file from a file manager (the command line it runs
+  is checked); a tab's warning sign and tooltip beyond one picture; the live cases,
+  which are V5's.
+
 ### V5. Tests, smoke and docs (weight 1)
 
 - **Smoke in CI:** `scripts/vnc-smoke.sh` on the runner, as the RDP smoke scripts run on

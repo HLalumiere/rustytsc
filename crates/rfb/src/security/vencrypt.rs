@@ -4,7 +4,7 @@
 //! the session from those who only listen, and says nothing of who the server is).
 use super::{vnc, Ask, VENCRYPT, VNC_AUTHENTICATION};
 use crate::error::{protocol, Error, Result};
-use crate::handshake::Options;
+use crate::handshake::{Options, Require};
 use crate::stream::Stream;
 use crate::wire::Wire;
 use std::io::{Read, Write};
@@ -47,18 +47,30 @@ pub fn name(t: u32) -> String {
 /// sent (whoever stands in for the server gets no password from TLSVnc, and gets it
 /// whole from TLSPlain), and no sign-in at all only where the settings allow one, since
 /// nobody is checked on either side. Then what the plain types give.
-fn choose(offered: &[u32], allow_none: bool) -> Option<u32> {
+fn choose(offered: &[u32], allow_none: bool, require: Require) -> Option<u32> {
     [X509_PLAIN, X509_VNC, X509_NONE, TLS_VNC, TLS_PLAIN, TLS_NONE, u32::from(VNC_AUTHENTICATION), u32::from(super::NONE)]
         .into_iter()
-        .find(|t| offered.contains(t) && (!matches!(*t, 1 | TLS_NONE) || allow_none))
+        .find(|t| offered.contains(t) && (!matches!(*t, 1 | TLS_NONE) || allow_none) && meets(*t, require))
+}
+
+/// Whether a type within gives what the settings ask for: TLS for an encrypted session,
+/// and a certificate with it for a server that shows who it is.
+fn meets(t: u32, require: Require) -> bool {
+    match require {
+        Require::Any => true,
+        Require::Encrypted => matches!(t, X509_NONE | X509_VNC | X509_PLAIN | TLS_NONE | TLS_VNC | TLS_PLAIN),
+        Require::Checked => matches!(t, X509_NONE | X509_VNC | X509_PLAIN),
+    }
 }
 
 /// Why none of `offered` can be used.
-fn none_usable<T>(offered: &[u32], allow_none: bool) -> Result<T> {
+fn none_usable<T>(offered: &[u32], allow_none: bool, require: Require) -> Result<T> {
     let why = offered
         .iter()
         .map(|&t| match t {
             1 | TLS_NONE if !allow_none => format!("{}, which this connection's settings don't allow", name(t)),
+            1 | 2 if !meets(t, require) => format!("{}, {}", name(t), super::NOT_ENCRYPTED),
+            TLS_NONE | TLS_VNC | TLS_PLAIN if !meets(t, require) => format!("{}, which doesn't show who the server is, as this connection's settings ask", name(t)),
             PLAIN => format!("{}, which would send the password as it is", name(t)),
             _ => format!("{}, which rustytsc doesn't do", name(t)),
         })
@@ -84,8 +96,8 @@ pub(crate) fn run<S: Read + Write>(wire: &mut Wire<Stream<S>>, opts: &Options, a
         return protocol("a VeNCrypt list with no types in it");
     }
     let offered = (0..count).map(|_| wire.u32("its VeNCrypt types")).collect::<Result<Vec<_>>>()?;
-    let Some(chosen) = choose(&offered, opts.allow_none) else {
-        return none_usable(&offered, opts.allow_none);
+    let Some(chosen) = choose(&offered, opts.allow_none, opts.require) else {
+        return none_usable(&offered, opts.allow_none, opts.require);
     };
     let certificate = matches!(chosen, X509_NONE | X509_VNC | X509_PLAIN);
     let tls = certificate || matches!(chosen, TLS_NONE | TLS_VNC | TLS_PLAIN);
@@ -135,29 +147,50 @@ mod tests {
 
     #[test]
     fn tls_with_a_certificate_comes_first() {
-        assert_eq!(choose(&[2, 258, 261, 262, 260], false), Some(X509_PLAIN));
-        assert_eq!(choose(&[2, 258, 261, 260], false), Some(X509_VNC));
-        assert_eq!(choose(&[1, 2, 260], true), Some(X509_NONE));
-        assert_eq!(choose(&[256, 263, 264], true), None);
+        assert_eq!(choose(&[2, 258, 261, 262, 260], false, Require::Any), Some(X509_PLAIN));
+        assert_eq!(choose(&[2, 258, 261, 260], false, Require::Any), Some(X509_VNC));
+        assert_eq!(choose(&[1, 2, 260], true, Require::Any), Some(X509_NONE));
+        assert_eq!(choose(&[256, 263, 264], true, Require::Any), None);
     }
 
     #[test]
     fn tls_without_a_certificate_comes_before_no_tls() {
         // As TigerVNC offers it by itself: TLSVnc, and VNC authentication as it is.
-        assert_eq!(choose(&[258, 2, 1], true), Some(TLS_VNC));
+        assert_eq!(choose(&[258, 2, 1], true, Require::Any), Some(TLS_VNC));
         // A password proved before one sent; a certificate before either.
-        assert_eq!(choose(&[2, 259, 258, 257], true), Some(TLS_VNC));
-        assert_eq!(choose(&[2, 259, 257], false), Some(TLS_PLAIN));
-        assert_eq!(choose(&[259, 258, 260], false), Some(X509_NONE));
+        assert_eq!(choose(&[2, 259, 258, 257], true, Require::Any), Some(TLS_VNC));
+        assert_eq!(choose(&[2, 259, 257], false, Require::Any), Some(TLS_PLAIN));
+        assert_eq!(choose(&[259, 258, 260], false, Require::Any), Some(X509_NONE));
         // No sign-in at all, in TLS or not, is for the settings to allow.
-        assert_eq!(choose(&[257, 2, 1], true), Some(TLS_NONE));
-        assert_eq!(choose(&[257, 2, 1], false), Some(2));
-        assert_eq!(choose(&[257, 1], false), None);
+        assert_eq!(choose(&[257, 2, 1], true, Require::Any), Some(TLS_NONE));
+        assert_eq!(choose(&[257, 2, 1], false, Require::Any), Some(2));
+        assert_eq!(choose(&[257, 1], false, Require::Any), None);
+    }
+
+    #[test]
+    fn settings_that_ask_for_encryption_or_a_server_that_shows_who_it_is_narrow_the_choice() {
+        // Encrypted: TLS, with a certificate or without; never the types without TLS.
+        assert_eq!(choose(&[2, 1, 258], true, Require::Encrypted), Some(TLS_VNC));
+        assert_eq!(choose(&[2, 1, 257], true, Require::Encrypted), Some(TLS_NONE));
+        assert_eq!(choose(&[2, 1, 257], false, Require::Encrypted), None);
+        assert_eq!(choose(&[2, 1], true, Require::Encrypted), None);
+        // Checked: a certificate.
+        assert_eq!(choose(&[2, 258, 259, 261], true, Require::Checked), Some(X509_VNC));
+        assert_eq!(choose(&[2, 258, 259, 257], true, Require::Checked), None);
+        match none_usable::<()>(&[2, 258, 256], true, Require::Checked) {
+            Err(Error::NoSecurity { why, .. }) => assert_eq!(
+                why,
+                "the server offers, in VeNCrypt, VNC authentication (2), which doesn't encrypt the session, as this connection's settings ask; \
+                 TLSVnc (258), which doesn't show who the server is, as this connection's settings ask; Plain (256), which would send the \
+                 password as it is"
+            ),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
     fn what_stands_in_the_way_of_each_type_is_said() {
-        match none_usable::<()>(&[1, 256, 257, 264, 999], false) {
+        match none_usable::<()>(&[1, 256, 257, 264, 999], false, Require::Any) {
             Err(Error::NoSecurity { offered, why }) => {
                 assert_eq!(offered, [1, 256, 257, 264, 999]);
                 assert_eq!(

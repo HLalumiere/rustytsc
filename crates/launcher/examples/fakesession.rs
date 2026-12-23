@@ -19,14 +19,36 @@ fn fd_arg(args: &[String], option: &str) -> Option<i32> {
     args.iter().find_map(|a| a.strip_prefix(option)?.strip_prefix('=')?.parse().ok())
 }
 
-/// The connection's name: the file's `full address`, else the file's name.
+/// What `/v:` gives, as the session takes it: the computer, over the file's.
+fn server_of(args: &[String]) -> Option<&str> {
+    args.iter().rev().find_map(|a| a.strip_prefix("/v:"))
+}
+
+/// The connection's name: `/v:`'s computer, else the file's `full address`, else the
+/// file's name.
 fn name_of(args: &[String]) -> String {
-    let Some(file) = args.iter().rev().find(|a| a.ends_with(".rdp")) else { return "fake".into() };
+    if let Some(server) = server_of(args) {
+        return server.to_string();
+    }
+    let Some(file) = args.iter().rev().find(|a| a.ends_with(".rdp") || a.ends_with(".rustytsc")) else { return "fake".into() };
     std::fs::read(file)
         .ok()
         .and_then(|b| rdpfile::RdpFile::parse_bytes(&b).ok())
         .and_then(|f| f.get_str("full address").map(str::to_string))
         .unwrap_or_else(|| file.clone())
+}
+
+/// The file's protocol, when it isn't the first one (RDP): the checks read that the app
+/// handed it on.
+fn protocol_of(args: &[String]) -> Option<&'static str> {
+    use rdpfile::catalog::Protocol;
+    let file = args.iter().rev().find(|a| a.ends_with(".rdp") || a.ends_with(".rustytsc"));
+    let mut f = file.and_then(|file| rdpfile::RdpFile::parse_bytes(&std::fs::read(file).ok()?).ok()).unwrap_or_default();
+    if let Some(server) = server_of(args) {
+        f.set_str("full address", server);
+    }
+    let p = Protocol::of_file(&f);
+    (p != Protocol::default()).then(|| p.name())
 }
 
 /// A colour of its own (XRGB8888 as bytes B, G, R, X).
@@ -38,6 +60,10 @@ fn colour(name: &str) -> [u8; 4] {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let name = name_of(&args);
+    // A file that isn't the user's own (the real session asks before it connects).
+    if !args.iter().any(|a| a == "--trust-file") && args.iter().any(|a| a.ends_with(".rdp") || a.ends_with(".rustytsc")) {
+        println!("fake {name}: its settings are not the user's own");
+    }
     // One write a line: the app and the other fakes share the log.
     let log = |what: &str| {
         let line = format!("fake {name}: {what}\n");
@@ -62,6 +88,9 @@ fn main() {
     say(&chan, ToApp::Hello { version: hostproto::VERSION, dmabuf: false, own_window: false, fullscreen: false });
     say(&chan, ToApp::Title(name.clone()));
     status(Status::Connected);
+    if let Some(p) = protocol_of(&args) {
+        log(&format!("its protocol is {p}"));
+    }
     log("connected");
 
     let fill = colour(&name);

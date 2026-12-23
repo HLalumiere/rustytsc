@@ -169,6 +169,7 @@ struct Inner {
     /// The remote monitor shown, of how many, and its size (desktop pixels).
     monitor: Cell<Option<(u32, u32, u32, u32)>>,
     on_monitor: RefCell<Option<MonitorFn>>,
+    marks: Cell<hostproto::Marks>,
     scaling: Cell<Scaling>,
     on_scaling: RefCell<Option<ScalingFn>>,
     /// What the connection can do, as the session last said (everything until it says).
@@ -264,6 +265,7 @@ impl Viewport {
             on_stats: RefCell::new(None),
             monitor: Cell::new(None),
             on_monitor: RefCell::new(None),
+            marks: Cell::new(hostproto::Marks::default()),
             scaling: Cell::new(Scaling::Resize),
             on_scaling: RefCell::new(None),
             capabilities: Cell::new(Capabilities::ALL),
@@ -407,6 +409,13 @@ impl Viewport {
     /// Called when the scaling changes.
     pub fn on_scaling(&self, f: impl Fn(Scaling) + 'static) {
         *self.inner.on_scaling.borrow_mut() = Some(Box::new(f));
+    }
+
+    /// What the session says of itself (it only looks, it isn't encrypted): a window's
+    /// title and a tab say it too. A change comes as [`Viewport::on_monitor`]'s does: it
+    /// is the title's.
+    pub fn marks(&self) -> hostproto::Marks {
+        self.inner.marks.get()
     }
 
     /// What the connection can do, as the session last said: menus hide what it can't.
@@ -723,6 +732,14 @@ impl Viewport {
                 inner.monitor.set((count > 1).then_some((index, count, width, height)));
                 if let Some(f) = inner.on_monitor.borrow().as_ref() {
                     f(index, count);
+                }
+            }
+            ToApp::Marks(m) => {
+                if inner.marks.replace(m) != m {
+                    let (index, count) = inner.monitor.get().map_or((0, 1), |(index, count, ..)| (index, count));
+                    if let Some(f) = inner.on_monitor.borrow().as_ref() {
+                        f(index, count);
+                    }
                 }
             }
             ToApp::Capabilities(c) => {

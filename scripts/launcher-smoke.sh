@@ -17,6 +17,20 @@
 #        again: the app goes on (it crashed: U24 and U29, live, 2026-12-21);
 #   R15  spaces typed in a text setting stay (Window title "My Server", in Default.rdp);
 #   R16  an entry's editor's Connect leaves Default.rdp, recent and saved-files alone;
+#   V1   (no live case yet: V5's) "vnc://…" typed in Computer makes the connection VNC's:
+#        the options show VNC's pages, Save As refuses an .rdp name and writes a
+#        .rustytsc file, Connect keeps the protocol in Default.rdp and the recent ones;
+#   V2   (V5's too) a VNC connection in the directory: --import of a .rustytsc file,
+#        --list says its protocol, the manager shows it (a picture), --connect hands the
+#        session its protocol, and an RDP connection beside it stays RDP; other
+#        programs' files (TigerVNC's .vnc, Remmina's .remmina) come in by --import, and
+#        a .vnc file opens in the dialog as a new VNC connection;
+#   V4   a VNC server on this machine (TigerVNC's Xvnc; skipped without it) from the
+#        app: its password asked for in the app, the desktop in a tab, the tab's sign
+#        for a connection that isn't encrypted; with the password saved in the
+#        directory nobody is asked, and its own window's title says "Not encrypted";
+#   V3   (V5's too) the command line: rustytsc vnc://host:port, a .rustytsc file (as a
+#        file:// link too), a viewer's .vnc file, and a file rustytsc can't use;
 #   U5   a computer that can't be found: the error dialog, OK ends the app;
 #   U4   Cancel in the consent dialog: nothing connects, nothing is remembered;
 #   U24  the directory's password: set, lock, unlock with it (not the keyring), remove;
@@ -71,6 +85,9 @@ source "$ROOT/tests/smoke/sample-server.sh"
 
 pass() { echo "PASS: $*"; }
 fail() { echo "FAIL: $*"; FAILED=1; }
+# V4's VNC server (TigerVNC's Xvnc on a display of its own), if it runs.
+LVNC_DISPLAY=${LVNC_DISPLAY:-76}
+stop_vnc() { [ -n "${LVNC_PID:-}" ] && kill "$LVNC_PID" 2> /dev/null; LVNC_PID=; }
 for f in "$BIN/rustytsc" "$BIN/rustytsc-session" "$FAKE"; do
     [ -x "$f" ] || { echo "$f is missing: scripts/cargo.sh build -p rustytsc --bins --examples -p rustytsc-session"; exit 2; }
 done
@@ -88,6 +105,7 @@ stop() {
     smoke_term "^$BIN/rustytsc( |$)"
     smoke_term "^($BIN/rustytsc-session|$FAKE) "
     smoke_kill KILL "$OURS"
+    stop_vnc
     smoke_stop_server
     smoke_stop_sway
 }
@@ -657,6 +675,262 @@ case_R15() {
     else
         fail "R15: Connect didn't start the session"; tail -5 "$LOG"
     fi
+    clean_log
+}
+
+# V1: the dialog by protocol, with nothing to connect to (the fake session).
+case_V1() {
+    case_dirs V1
+    # (Without the portal: Save As is then a window of the app's own, as in U1.)
+    SESSION=$FAKE GDK_DEBUG=no-portals start_app
+    if ! wait_title '^rustytsc - Remote Desktop Connection$' 15; then fail "V1: no dialog"; return; fi
+    sleep 1
+    # A new dialog starts in the Computer field.
+    type_text "vnc://beta.invalid:5901"; sleep 0.5
+    alt 24; sleep 1.5
+    picture 1-vnc-options
+    local d f=$W/V1/saved
+    d=$(bus_path save-directory) || { fail "V1: the dialog's actions aren't on the bus"; return; }
+    # An .rdp file is mstsc's: a VNC connection isn't written into one.
+    act "$d" save-as
+    if ! wait_title '^Save As$' 10; then fail "V1: no Save As (windows: $(titles | tr '\n' ';'))"; return; fi
+    sleep 1; picture 2-save-as
+    ctrl 30; type_text "$f.rdp"; key 28
+    wait_gone '^Save As$' 10 || fail "V1: Save As stays"
+    sleep 0.5; picture 3-refused
+    [ ! -e "$f.rdp" ] && pass "V1: a VNC connection isn't saved as an .rdp file" || fail "V1: saved.rdp was written: $(decoded "$f.rdp" | tr '\n' ';')"
+    act "$d" save-as
+    if ! wait_title '^Save As$' 10; then fail "V1: no second Save As"; return; fi
+    sleep 1
+    ctrl 30; type_text "$f.rustytsc"; key 28
+    wait_gone '^Save As$' 10 || fail "V1: the second Save As stays"
+    sleep 0.5
+    if [ -f "$f.rustytsc" ]; then
+        decoded "$f.rustytsc" | grep -qx "rustytsc protocol:s:vnc" && decoded "$f.rustytsc" | grep -qx "full address:s:vnc://beta.invalid:5901" \
+            && pass "V1: Save As writes a .rustytsc file that names VNC and its address" || fail "V1: saved.rustytsc has $(decoded "$f.rustytsc" | tr '\n' ';')"
+        grep -qF "$f.rustytsc" "$W/V1/config/rustytsc/saved-files" && pass "V1: recorded as one rustytsc saved" || fail "V1: saved-files has no line for it"
+    else
+        fail "V1: no saved.rustytsc"
+    fi
+    swaymsg '[title="^rustytsc - Remote Desktop Connection$"] focus' > /dev/null; sleep 0.5
+    alt 49
+    if wait_line "fake vnc://beta.invalid:5901: connected" 15; then
+        pass "V1: Connect starts the session with the VNC address"
+        want "fake vnc://beta.invalid:5901: its protocol is vnc"
+        wait_title '^beta\.invalid:5901 - rustytsc$' 10 && pass "V1: the session's window is named for the computer and its port" || fail "V1: windows: $(titles | tr '\n' ';')"
+        cut -f1 "$W/V1/config/rustytsc/recent" 2> /dev/null | grep -qx "vnc://beta.invalid:5901" && pass "V1: the recent computers keep it with its protocol" \
+            || fail "V1: recent has $(tr '\n\t' ';|' < "$W/V1/config/rustytsc/recent" 2> /dev/null)"
+        close_session
+        ends 15
+    else
+        fail "V1: Connect didn't start the session"; tail -5 "$LOG"
+    fi
+    clean_log
+}
+
+# V2: connections of two protocols in one directory, with nothing to connect to.
+case_V2() {
+    case_dirs V2
+    printf 'rustytsc protocol:s:vnc\r\nfull address:s:gamma.invalid:5901\r\nscreen mode id:i:1\r\n' > "$W/V2/wall.rustytsc"
+    printf 'full address:s:delta.invalid\r\nscreen mode id:i:1\r\n' > "$W/V2/pc.rdp"
+    local f rc
+    for f in wall.rustytsc pc.rdp; do
+        in_case "$BIN/rustytsc" --import="$W/V2/$f" < /dev/null > "$W/V2/import-$f.log" 2>&1
+        rc=$?
+        [ $rc = 0 ] && grep -aq "1 connection added." "$W/V2/import-$f.log" && pass "V2: --import adds $f" || { fail "V2: the import of $f (exit $rc):"; cat "$W/V2/import-$f.log"; }
+    done
+    in_case timeout 10 "$BIN/rustytsc" --list < /dev/null > "$W/V2/list.out" 2> "$W/V2/list.err"
+    rc=$?
+    [ $rc = 0 ] && grep -qxF "wall  (vnc://gamma.invalid:5901)" "$W/V2/list.out" && grep -qxF "pc  (delta.invalid)" "$W/V2/list.out" \
+        && pass "V2: --list says which one is VNC, in its address" || { fail "V2: --list (exit $rc):"; cat "$W/V2/list.out" "$W/V2/list.err"; }
+    # Other programs' files: a viewer's display number becomes a port, a Remmina profile
+    # goes where it was grouped, and one rustytsc has no protocol for is refused whole.
+    printf 'TigerVNC Configuration file Version 1.0\n\nServerName=epsilon.invalid:3\nViewOnly=1\n' > "$W/V2/tiger.vnc"
+    printf '[remmina]\nname=Shop\ngroup=Work\nprotocol=RDP\nserver=zeta.invalid:3390\npassword=.\n' > "$W/V2/shop.remmina"
+    printf '[remmina]\nname=Shell\nprotocol=SSH\nserver=eta.invalid\n' > "$W/V2/shell.remmina"
+    in_case "$BIN/rustytsc" --import="$W/V2/tiger.vnc" --import="$W/V2/shop.remmina" < /dev/null > "$W/V2/import-foreign.log" 2>&1
+    rc=$?
+    [ $rc = 0 ] && grep -aq "2 connections added." "$W/V2/import-foreign.log" && pass "V2: --import adds a TigerVNC file and a Remmina profile" \
+        || { fail "V2: the import of other programs' files (exit $rc):"; cat "$W/V2/import-foreign.log"; }
+    in_case "$BIN/rustytsc" --import="$W/V2/shell.remmina" < /dev/null > "$W/V2/import-ssh.log" 2>&1
+    rc=$?
+    [ $rc != 0 ] && grep -aq "for SSH, which rustytsc doesn't have" "$W/V2/import-ssh.log" && pass "V2: a Remmina profile for SSH is refused, saying why" \
+        || { fail "V2: the SSH profile (exit $rc):"; cat "$W/V2/import-ssh.log"; }
+    in_case timeout 10 "$BIN/rustytsc" --list < /dev/null > "$W/V2/list2.out" 2> "$W/V2/list2.err"
+    grep -qxF "tiger  (vnc://epsilon.invalid:5903)" "$W/V2/list2.out" && grep -qxF "Work/" "$W/V2/list2.out" && grep -qxF "  Shop  (zeta.invalid:3390)" "$W/V2/list2.out" && ! grep -q "Shell" "$W/V2/list2.out" \
+        && pass "V2: --list shows them: display 3 as port 5903, Shop in its group" || { fail "V2: --list after them:"; cat "$W/V2/list2.out" "$W/V2/list2.err"; }
+    # The dialog opens a viewer's file as a new connection (not as the file itself).
+    SESSION=$FAKE start_app "$W/V2/tiger.vnc" /edit
+    if wait_title '^rustytsc - Remote Desktop Connection$' 15; then
+        sleep 1; alt 24; sleep 1.5; picture 0-opened-vnc
+        alt 49
+        if wait_line "fake epsilon.invalid:5903: connected" 20; then
+            pass "V2: a .vnc file opened in the dialog connects to display 3 as port 5903"
+            want "fake epsilon.invalid:5903: its protocol is vnc"
+        else
+            fail "V2: Connect on the opened .vnc file started nothing"; tail -5 "$LOG"
+        fi
+        cmp -s <(printf 'TigerVNC Configuration file Version 1.0\n\nServerName=epsilon.invalid:3\nViewOnly=1\n') "$W/V2/tiger.vnc" && pass "V2: and the viewer's file is as it was" || fail "V2: tiger.vnc was written to"
+        close_session
+        ends 15
+    else
+        fail "V2: no dialog for the .vnc file (windows: $(titles | tr '\n' ';'))"
+    fi
+    clean_log
+    SESSION=$FAKE start_app --manager
+    if ! wait_title '^rustytsc - Connection Manager$' 15; then fail "V2: no manager"; return; fi
+    sleep 1.5; picture 1-manager
+    swaymsg '[title="^rustytsc - Connection Manager$"] kill' > /dev/null
+    ends 10
+    SESSION=$FAKE start_app --connect=wall
+    if wait_line "fake gamma.invalid:5901: connected" 15; then
+        pass "V2: --connect=wall starts its session"
+        want "fake gamma.invalid:5901: its protocol is vnc"
+        wait_title '^wall - rustytsc$' 10 && pass "V2: in its window, with the entry's name" || fail "V2: windows: $(titles | tr '\n' ';')"
+        close_session
+        ends 15
+    else
+        fail "V2: --connect=wall didn't start a session"; tail -5 "$LOG"
+    fi
+    SESSION=$FAKE start_app --connect=pc
+    if wait_line "fake delta.invalid: connected" 15; then
+        pass "V2: --connect=pc starts its session"
+        never "fake delta.invalid: its protocol is"
+        wait_title '^pc - rustytsc$' 10 || fail "V2: windows: $(titles | tr '\n' ';')"
+        close_session
+        ends 15
+    else
+        fail "V2: --connect=pc didn't start a session"; tail -5 "$LOG"
+    fi
+    never "error shown:"
+    clean_log
+}
+
+# V3: connections of another protocol started from the command line (the fake session).
+# v3_run LABEL LINE TITLE ARG: the app started with ARG logs LINE and shows TITLE.
+v3_run() {
+    SESSION=$FAKE start_app "$4"
+    if wait_line "$2: connected" 15; then
+        pass "V3: $1 starts its session"
+        want "$2: its protocol is vnc"
+        wait_title "$3" 10 && pass "V3: $1: its window is named for the computer" || fail "V3: $1: windows: $(titles | tr '\n' ';')"
+        titles | grep -qx "rustytsc - Remote Desktop Connection" && fail "V3: $1: the connection dialog showed" || pass "V3: $1: no connection dialog"
+        close_session
+        ends 15
+    else
+        fail "V3: $1 didn't start a session"; tail -5 "$LOG"
+        kill "$APP" 2> /dev/null; ends 10
+    fi
+    clean_log
+}
+case_V3() {
+    case_dirs V3
+    printf 'rustytsc protocol:s:vnc\r\nfull address:s:iota.invalid:5901\r\nscreen mode id:i:1\r\n' > "$W/V3/wall one.rustytsc"
+    printf 'TigerVNC Configuration file Version 1.0\n\nServerName=kappa.invalid:4\n' > "$W/V3/tiger.vnc"
+    printf '[remmina]\nname=Shell\nprotocol=SSH\nserver=lambda.invalid\n' > "$W/V3/shell.remmina"
+    # A link may come from anywhere: it is a connection file of one line, from elsewhere.
+    # With the real session it asks before it connects, and Cancel ends it there.
+    start_app "vnc://theta.invalid:5902"
+    if wait_line "session 1: asks before connecting an untrusted file" 20 && wait_app_window 10; then
+        pass "V3: a link asks before it connects"
+        sleep 1; picture 1-link-asks
+        alt 46                          # _Cancel
+        wait_line "session 1: not connecting (the user declined)" 10 && pass "V3: Cancel declines, and nothing connects" || fail "V3: after Cancel: $(tail -2 "$LOG" | tr '\n' ';')"
+        never "session 1: connected"
+        ends 15
+    else
+        fail "V3: a link didn't ask first"; tail -5 "$LOG"; kill "$APP" 2> /dev/null; ends 10
+    fi
+    clean_log
+    v3_run "vnc://theta.invalid:5902" "fake vnc://theta.invalid:5902" '^theta\.invalid:5902 - rustytsc$' "vnc://theta.invalid:5902"
+    want "fake vnc://theta.invalid:5902: its settings are not the user's own"
+    cut -f1 "$W/V3/config/rustytsc/recent" 2> /dev/null | grep -qx "vnc://theta.invalid:5902" && pass "V3: the link is among the recent computers, with its protocol" \
+        || fail "V3: recent has $(tr '\n\t' ';|' < "$W/V3/config/rustytsc/recent" 2> /dev/null)"
+    v3_run "a .rustytsc file" "fake iota.invalid:5901" '^iota\.invalid:5901 - rustytsc$' "$W/V3/wall one.rustytsc"
+    v3_run "a file:// link to it" "fake iota.invalid:5901" '^iota\.invalid:5901 - rustytsc$' "file://$W/V3/wall%20one.rustytsc"
+    v3_run "a viewer's .vnc file" "fake kappa.invalid:5904" '^kappa\.invalid:5904 - rustytsc$' "$W/V3/tiger.vnc"
+    # A profile for a protocol rustytsc doesn't have: said, and nothing starts.
+    SESSION=$FAKE start_app "$W/V3/shell.remmina"
+    if wait_line "error shown: $W/V3/shell.remmina can't be used: it is a Remmina profile for SSH" 15 && wait_app_window 10; then
+        pass "V3: a Remmina profile for SSH says why it can't be used"
+        never "lambda.invalid: connected"
+        key 28
+        ends 10
+    else
+        fail "V3: no error for the SSH profile"; tail -5 "$LOG"; kill "$APP" 2> /dev/null; ends 10
+    fi
+    clean_log
+}
+
+# V4: a VNC connection from the app, on a real server here.
+case_V4() {
+    local tool i port=$(( 5900 + LVNC_DISPLAY ))
+    for tool in Xtigervnc vncpasswd xsetroot; do
+        command -v "$tool" > /dev/null || { echo "SKIP: V4: no $tool (tigervnc-standalone-server, x11-xserver-utils): a VNC connection from the app isn't checked"; return; }
+    done
+    case_dirs V4 no-certificate
+    printf 'smoke123\n' | vncpasswd -f > "$W/V4/passwd" 2> /dev/null
+    chmod 600 "$W/V4/passwd"
+    env -u WAYLAND_DISPLAY Xtigervnc ":$LVNC_DISPLAY" -rfbport "$port" -localhost=1 -geometry 800x600 -depth 24 -desktop "smoke desktop" -noreset \
+        -SecurityTypes VncAuth -PasswordFile "$W/V4/passwd" > "$W/V4/xvnc.log" 2>&1 &
+    LVNC_PID=$!
+    for i in $(seq 50); do env -u WAYLAND_DISPLAY DISPLAY=":$LVNC_DISPLAY" xsetroot -solid '#205080' 2> /dev/null && break; sleep 0.1; done
+    if kill -0 "$LVNC_PID" 2> /dev/null; then
+        v4_from_the_app "$port"
+    else
+        fail "V4: Xvnc didn't start: $(tail -2 "$W/V4/xvnc.log" | tr '\n' ';')"
+    fi
+    stop_vnc
+}
+v4_from_the_app() {
+    local m
+    printf 'rustytsc protocol:s:vnc\r\nfull address:s:127.0.0.1:%s\r\nscreen mode id:i:1\r\n' "$1" > "$W/V4/wall.rustytsc"
+    in_case "$BIN/rustytsc" --import="$W/V4/wall.rustytsc" < /dev/null > "$W/V4/import.log" 2>&1
+    grep -aq "1 connection added." "$W/V4/import.log" || { fail "V4: the import:"; cat "$W/V4/import.log"; return; }
+    start_app --manager
+    if ! wait_title '^rustytsc - Connection Manager$' 15; then fail "V4: no manager"; return; fi
+    sleep 1
+    m=$(bus_path lock) || { fail "V4: the manager's actions aren't on the bus"; return; }
+    # In a tab (the row's double click): the server has no accounts, so its password
+    # alone is asked for, in the app.
+    click 100 114 2
+    if ! wait_line "session 1: asks for credentials (a password)" 30; then fail "V4: session 1 doesn't ask for a password"; tail -5 "$LOG"; picture 1-not-asked; return; fi
+    pass "V4: in a tab, the server's password is asked for in the app, and no user name"
+    sleep 1; picture 1-asked
+    type_text smoke123; key 28
+    wait_line "session 1: connected" 30 && pass "V4: answered, it signs in" || { fail "V4: session 1 didn't connect"; tail -5 "$LOG"; picture 2-not-connected; return; }
+    sleep 2
+    ppm 2-tab; picture 2-tab
+    check "V4: the server's desktop shows in the tab" $PIX "$W/V4/2-tab.ppm" near 700 300 1300 800 32 80 128 6 0.95
+    [ "$(app_windows | cut -d'|' -f5-)" = "rustytsc - Connection Manager" ] && pass "V4: in the manager's window" || fail "V4: windows: $(titles | tr '\n' ';')"
+    click 1320 68
+    wait_line "session 1: exited (status 0)" 15 && pass "V4: the tab's ✕ ends it (exit 0)" || { fail "V4: the tab's ✕ didn't end session 1: $(grep -a "^session 1: \(exited\|still\)" "$LOG" | tr '\n' ';')"; picture 3-close-missed; return; }
+    # The password saved with the entry (its editor opens on the computer; the
+    # password is two rows on).
+    act "$m" edit
+    wait_title '^rustytsc - wall$' 10 || { fail "V4: wall's editor didn't open"; return; }
+    sleep 1; picture 3-editor
+    key 15 15; type_text smoke123; sleep 0.3
+    picture 4-typed
+    alt 31                              # _Save
+    wait_gone '^rustytsc - wall$' 10 || { fail "V4: wall's editor didn't close on Save"; picture 5-not-saved; return; }
+    sleep 1
+    # In a window of its own: nobody is asked, and the title says what the tab's sign did.
+    act "$m" connect-window
+    if wait_line "session 2: connected" 30; then
+        want "session 2: signs in with the directory's account"
+        never "session 2: asks for credentials"
+        wait_title '^Not encrypted - wall - rustytsc$' 10 && pass "V4: its own window's title says it isn't encrypted" || fail "V4: windows: $(titles | tr '\n' ';')"
+        sleep 1; ppm 6-window; picture 6-window
+        check "V4: the server's desktop shows in it" $PIX "$W/V4/6-window.ppm" near 900 200 1500 900 32 80 128 6 0.95
+        close_session
+        wait_line "session 2: exited (status 0)" 15 && pass "V4: closing the window ends it (exit 0)" || fail "V4: session 2: $(grep -a "^session 2: \(exited\|still\)" "$LOG" | tr '\n' ';')"
+    else
+        fail "V4: session 2 didn't connect"; tail -5 "$LOG"; picture 6-not-connected
+    fi
+    swaymsg '[title="^rustytsc - Connection Manager$"] kill' > /dev/null
+    ends 15
+    never "error shown:"
     clean_log
 }
 
@@ -1335,7 +1609,7 @@ case_U10() {
 }
 
 
-for c in U13 R21 U28 U11 R15 R16 U5 U4 U24 U2 U3 U1 U9 U18 U20 R7 U10 U7; do
+for c in U13 R21 U28 U11 R15 V1 V2 V3 R16 U5 U4 U24 U2 U3 U1 U9 U18 U20 R7 U10 V4 U7; do
     run $c || continue
     echo "--- $c"
     APP= LOG=/dev/null

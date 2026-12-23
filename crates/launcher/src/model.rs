@@ -73,6 +73,9 @@ pub enum Kind {
     Size,
     /// `connection type`, which also sets the experience switches and auto-detection.
     Speed,
+    /// The connection's protocol ([`catalog::PROTOCOL_KEY`]), with the address kept in
+    /// step: a choice among those built in.
+    Protocol,
 }
 
 impl Kind {
@@ -97,6 +100,7 @@ impl Kind {
             Widget::Devices(_) => Kind::Devices { key: s.key },
             Widget::Size => Kind::Size,
             Widget::Speed => Kind::Speed,
+            Widget::Protocol => Kind::Protocol,
             Widget::Part | Widget::Hidden => return None,
         })
     }
@@ -108,6 +112,7 @@ impl Kind {
                 vec![key]
             }
             Kind::Size => vec!["screen mode id", "desktopwidth", "desktopheight"],
+            Kind::Protocol => vec![catalog::PROTOCOL_KEY],
             Kind::Speed => std::iter::once("connection type").chain(["networkautodetect", "bandwidthautodetect"]).chain(SPEED_FLAGS.iter().map(|f| f.0)).collect(),
         }
     }
@@ -121,6 +126,7 @@ impl Kind {
             Kind::Words { options, .. } => options.iter().map(|(_, l)| l.to_string()).collect(),
             Kind::Speed => SPEEDS.iter().map(|(_, l)| l.to_string()).collect(),
             Kind::Size => sizes(f).iter().map(size_label).collect(),
+            Kind::Protocol => Protocol::ALL.iter().map(|p| p.label().to_string()).collect(),
             _ => Vec::new(),
         }
     }
@@ -147,6 +153,10 @@ impl Kind {
             Kind::Speed => {
                 let v = f.get_int("connection type").filter(|v| (1..=7).contains(v)).unwrap_or(7);
                 Value::Index(SPEEDS.iter().position(|(o, _)| *o == v).unwrap_or(0))
+            }
+            Kind::Protocol => {
+                let p = Protocol::of_file(f);
+                Value::Index(Protocol::ALL.iter().position(|o| *o == p).unwrap_or(0))
             }
         }
     }
@@ -189,6 +199,11 @@ impl Kind {
                     set_speed(f, *t);
                 }
             }
+            (Kind::Protocol, Value::Index(i)) => {
+                if let Some(p) = Protocol::ALL.get(*i) {
+                    p.set_in(f);
+                }
+            }
             _ => {}
         }
     }
@@ -200,6 +215,10 @@ impl Kind {
 
     /// Back to the default: the keys are removed.
     pub fn reset(&self, f: &mut RdpFile) {
+        if *self == Kind::Protocol {
+            // The protocol of a file that names none, the address in step with it.
+            return Protocol::of_file(&RdpFile::new()).set_in(f);
+        }
         for k in self.keys() {
             f.remove(k);
         }
@@ -349,12 +368,14 @@ pub fn fields() -> Vec<Field> {
     [computer_field(), user_field()].into_iter().chain(Page::ALL.into_iter().flat_map(|p| groups(p).into_iter().flat_map(|g| g.fields))).collect()
 }
 
-/// The computer a file connects to, as the session does: its `alternate full address`
-/// when set, else its `full address`, with the port a `server port` gives. An address
-/// that can't be read is named as written. `None` without one.
+/// The computer a file connects to, as the session does for the file's protocol (RDP's
+/// `alternate full address` when set, else the `full address`, with the port a `server
+/// port` gives), the port said when it isn't the protocol's usual one. An address that
+/// can't be read is named as written. `None` without one.
 pub fn computer(f: &RdpFile) -> Option<String> {
-    if let Some(t) = f.config().target {
-        return Some(t.to_string());
+    let protocol = Protocol::of_file(f);
+    if let Some(t) = protocol.target(f) {
+        return Some(protocol.place(&t));
     }
     let raw = |k| f.get_str(k).map(str::trim).filter(|s| !s.is_empty());
     raw("alternate full address").or_else(|| raw("full address")).map(str::to_string)
@@ -365,13 +386,78 @@ pub fn computer(f: &RdpFile) -> Option<String> {
 /// would override the port in the address.
 pub fn entry_computer(dir: &directory::Directory, id: directory::NodeId) -> Option<String> {
     let mut f = RdpFile::new();
-    for k in ["full address", "alternate full address", "server port"] {
+    for k in [catalog::PROTOCOL_KEY, "full address", "alternate full address", "server port"] {
         match directory::resolve::setting(dir, id, k) {
             Some((_, directory::resolve::Origin::Default)) | None => {}
             Some((v, _)) => f.set(k, v.to_rdp()),
         }
     }
     computer(&f)
+}
+
+/// A directory entry's protocol: a connection's own, or what a group's new connections
+/// start as.
+pub fn entry_protocol(dir: &directory::Directory, id: directory::NodeId) -> Protocol {
+    directory::resolve::protocol(dir, id)
+}
+
+/// The protocol of a connection's settings (a file's, an entry's as a file).
+pub fn entry_protocol_of(f: &RdpFile) -> Protocol {
+    Protocol::of_file(f)
+}
+
+/// [`entry_computer`] in a form that says the protocol too, as the Computer field and
+/// the command line take it (`vnc://host`); RDP's as it is.
+pub fn entry_address(dir: &directory::Directory, id: directory::NodeId) -> Option<String> {
+    entry_computer(dir, id).map(|c| entry_protocol(dir, id).named(&c))
+}
+
+/// The Computer field typed: `text` becomes the `full address`, and an `alternate full
+/// address`, which the session would connect to instead (the advanced settings hide it),
+/// goes. An address that begins with a protocol's name (`vnc://`) picks that protocol;
+/// one without leaves the protocol as it is. Returns whether more than the address
+/// changed, for the rows that show it.
+pub fn set_computer(f: &mut RdpFile, text: &str) -> bool {
+    let before = Protocol::of_file(f);
+    computer_field().kind.set(f, &Value::Text(text.to_string()));
+    let had = f.get("alternate full address").is_some();
+    f.remove("alternate full address");
+    if let (Some(named), _) = Protocol::of_address(text) {
+        named.set_in(f);
+    }
+    had || Protocol::of_file(f) != before
+}
+
+/// A computer picked from the recent ones: as typed, and the protocol too. An address
+/// that names none is of the protocol a new connection has.
+pub fn pick_computer(f: &mut RdpFile, text: &str) {
+    set_computer(f, text);
+    Protocol::of_address(text).0.unwrap_or_else(|| Protocol::of_file(&RdpFile::new())).set_in(f);
+}
+
+/// What the recent computers keep for `f`: the Computer field's text, in a form that
+/// says the protocol, so picking it later picks that too.
+pub fn recent_name(f: &RdpFile) -> Option<String> {
+    let typed = f.get_str("full address").map(str::trim).filter(|t| !t.is_empty())?;
+    Some(Protocol::of_file(f).named(typed))
+}
+
+/// The name Save As offers for `f`: its computer, with the extension its protocol's
+/// files have.
+pub fn file_name(f: &RdpFile) -> String {
+    let extension = Protocol::of_file(f).extension();
+    computer(f).map_or_else(|| format!("Connection.{extension}"), |h| format!("{}.{extension}", h.replace([':', '/', '\\'], "_")))
+}
+
+/// Why `f` can't be saved as `path`, if it can't: `.rdp` files are mstsc's, which could
+/// do nothing with another protocol's connection. (Short: a toast shows one line.)
+pub fn save_refusal(f: &RdpFile, path: &std::path::Path) -> Option<String> {
+    let protocol = Protocol::of_file(f);
+    // Nor into a name that is another program's: it would be read back as theirs.
+    if rdpfile::foreign::kind(path).is_some() {
+        return Some(format!("That name is another program's kind of file: save as .{}", protocol.extension()));
+    }
+    (!protocol.fits(path)).then(|| format!("A {} connection is saved as .{}, not .rdp", protocol.label(), protocol.extension()))
 }
 
 /// Drop a signature: an edited file no longer matches it (mstsc does the same when it
@@ -534,8 +620,89 @@ mod tests {
         // Not this protocol's: hidden, with the advanced settings shown too.
         let other = Setting { protocols: &[], ..*plain };
         assert!(!shown(&other, protocol, false) && !shown(&other, protocol, true));
-        // Every row there is today applies to every file there is today.
-        assert!(fields().iter().all(|f| shown(f.setting, protocol, true)));
+        // Each protocol's own rows show for it alone, and the pages with nothing left
+        // for a protocol are empty: the dialog hides those.
+        let other = Protocol::of_file(&RdpFile::parse_str("full address:s:vnc://host\n"));
+        assert_ne!(protocol, other);
+        let pages = |p: Protocol| Page::ALL.into_iter().filter(|page| groups(*page).iter().flat_map(|g| &g.fields).any(|f| shown(f.setting, p, true))).map(Page::id).collect::<Vec<_>>();
+        assert_eq!(pages(protocol), Page::ALL.map(Page::id));
+        assert_eq!(pages(other), ["general", "display", "resources", "experience", "advanced", "security", "graphics", "diagnostics"]);
+        let rows = |p: Protocol, advanced: bool| fields().into_iter().filter(|f| shown(f.setting, p, advanced)).map(|f| f.setting.key).collect::<Vec<_>>();
+        assert!(rows(protocol, true).iter().all(|k| !k.starts_with("vnc ")) && rows(protocol, true).contains(&"gatewayhostname"));
+        let theirs = rows(other, false);
+        for k in ["rustytsc protocol", "full address", "username", "vnc view only", "vnc quality", "vnc security", "vnc allow none", "screen mode id", "redirectclipboard", "keyboardhook"] {
+            assert!(theirs.contains(&k), "{k}: {theirs:?}");
+        }
+        for k in ["gatewayhostname", "audiomode", "drivestoredirect", "connection type", "authentication level", "vnc compression", "vnc encoding"] {
+            assert!(!theirs.contains(&k), "{k}");
+        }
+        assert!(rows(other, true).contains(&"vnc compression") && rows(other, true).contains(&"vnc encoding"));
+    }
+
+    #[test]
+    fn the_computer_typed_picks_a_protocol_only_by_naming_it() {
+        let first = Protocol::of_file(&RdpFile::new());
+        let second = Protocol::ALL[1];
+        let scheme = format!("{}://", second.name());
+        let mut f = RdpFile::new();
+        // Typed a key at a time: the protocol follows once its name is whole.
+        assert!(!set_computer(&mut f, "h"));
+        assert!(!set_computer(&mut f, &scheme[..scheme.len() - 1]));
+        assert_eq!(Protocol::of_file(&f), first);
+        assert!(set_computer(&mut f, &format!("{scheme}host:5901")));
+        assert_eq!((Protocol::of_file(&f), computer(&f).as_deref()), (second, Some("host:5901")));
+        // The name taken off again: the protocol stays (the Protocol row changes it).
+        assert!(!set_computer(&mut f, "host"));
+        assert_eq!((Protocol::of_file(&f), computer(&f).as_deref()), (second, Some("host")));
+        // What the recent computers keep says the protocol, and picking it picks both.
+        assert_eq!(recent_name(&f), Some(format!("{scheme}host")));
+        assert_eq!(recent_name(&RdpFile::parse_str("full address:s: pc:3390 \n")).as_deref(), Some("pc:3390"));
+        assert_eq!(recent_name(&RdpFile::new()), None);
+        pick_computer(&mut f, "pc:3390");
+        assert_eq!((Protocol::of_file(&f), computer(&f).as_deref()), (first, Some("pc:3390")));
+        pick_computer(&mut f, &format!("{scheme}host"));
+        assert_eq!((Protocol::of_file(&f), computer(&f).as_deref()), (second, Some("host")));
+    }
+
+    #[test]
+    fn a_connection_is_saved_in_a_file_of_its_protocols_kind() {
+        use std::path::Path;
+        let rdp = RdpFile::parse_str("full address:s:pc.example:3390\n");
+        assert_eq!(file_name(&rdp), "pc.example_3390.rdp");
+        assert_eq!(file_name(&RdpFile::new()), "Connection.rdp");
+        assert!(save_refusal(&rdp, Path::new("/a/b.rdp")).is_none() && save_refusal(&rdp, Path::new("/a/b.rustytsc")).is_none());
+        let other = RdpFile::parse_str(&format!("full address:s:{}://[fd00::5]:5901\n", Protocol::ALL[1].name()));
+        assert_eq!(file_name(&other), "[fd00__5]_5901.rustytsc");
+        assert!(save_refusal(&other, Path::new("/a/b.rustytsc")).is_none() && save_refusal(&other, Path::new("/a/b")).is_none());
+        assert!(save_refusal(&other, Path::new("/a/b.vnc")).unwrap().contains(".rustytsc") && save_refusal(&rdp, Path::new("/a/b.remmina")).unwrap().contains(".rdp"));
+        let why = save_refusal(&other, Path::new("/a/b.RDP")).unwrap();
+        assert!(why.contains(Protocol::ALL[1].label()) && why.contains(".rustytsc"), "{why}");
+    }
+
+    #[test]
+    fn the_protocol_row_keeps_the_address_in_step() {
+        let row = field("rustytsc protocol");
+        let all: Vec<String> = Protocol::ALL.iter().map(|p| p.label().to_string()).collect();
+        let mut f = RdpFile::parse_str("full address:s:host:5901\n");
+        assert_eq!((row.options(&f), row.get(&f)), (all, Value::Index(0)));
+        assert!(!row.changed(&f));
+        // The second protocol: the key says so, and the rows shown follow the file.
+        row.set(&mut f, &Value::Index(1));
+        let chosen = Protocol::of_file(&f);
+        assert_eq!((row.get(&f), chosen), (Value::Index(1), Protocol::ALL[1]));
+        assert!(row.changed(&f) && f.get_str("full address") == Some("host:5901"));
+        // An address that names the protocol picks it, with no key; choosing the first
+        // again takes the name off the address, and so does the row's undo.
+        let typed = RdpFile::parse_str(&format!("full address:s:{}://host\n", chosen.name()));
+        assert_eq!(row.get(&typed), Value::Index(1));
+        for back in [|k: Kind, f: &mut RdpFile| k.set(f, &Value::Index(0)), |k: Kind, f: &mut RdpFile| k.reset(f)] {
+            let mut f = typed.clone();
+            back(row, &mut f);
+            assert_eq!((row.get(&f), f.get_str("full address"), f.get(catalog::PROTOCOL_KEY).is_some()), (Value::Index(0), Some("host"), false));
+        }
+        // No such choice: nothing changes.
+        row.set(&mut f, &Value::Index(9));
+        assert_eq!(row.get(&f), Value::Index(1));
     }
 
     #[test]
@@ -582,6 +749,27 @@ mod tests {
         d.get_mut(pc).unwrap().settings.insert("alternate full address".into(), DV::Str("alt.example".into()));
         assert_eq!(entry_computer(&d, pc).as_deref(), Some("alt.example:4000"));
         assert_eq!(entry_computer(&d, g), None);
+    }
+
+    #[test]
+    fn an_entrys_computer_is_read_as_its_own_protocols() {
+        use directory::Value as DV;
+        let other = Protocol::ALL[1];
+        let mut d = directory::Directory::new();
+        let g = d.add(d.root, directory::Kind::Group, "Screens").unwrap();
+        d.get_mut(g).unwrap().settings.insert(catalog::PROTOCOL_KEY.into(), DV::Str(other.name().into()));
+        // Made new in the group: its protocol, whose usual port isn't said.
+        let new = d.add_new(g, directory::Kind::Connection, "wall").unwrap();
+        d.get_mut(new).unwrap().settings.insert("full address".into(), DV::Str(format!("wall.example:{}", other.default_port())));
+        assert_eq!((entry_protocol(&d, new), entry_computer(&d, new).as_deref()), (other, Some("wall.example")));
+        assert_eq!(entry_address(&d, new), Some(format!("{}://wall.example", other.name())));
+        // One that was there keeps its own (the first), whose usual port is another.
+        let old = d.add(g, directory::Kind::Connection, "pc").unwrap();
+        d.get_mut(old).unwrap().settings.insert("full address".into(), DV::Str(format!("pc.example:{}", other.default_port())));
+        assert_eq!(entry_protocol(&d, old), Protocol::ALL[0]);
+        assert_eq!(entry_computer(&d, old), Some(format!("pc.example:{}", other.default_port())));
+        assert_eq!(entry_address(&d, old), entry_computer(&d, old));
+        assert_eq!((entry_protocol(&d, g), entry_address(&d, g)), (other, None));
     }
 
     #[test]

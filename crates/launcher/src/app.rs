@@ -291,6 +291,7 @@ impl Launcher {
             Action::Dialog(None) if pass.is_empty() && self.prefs.get().start == crate::prefs::Start::Manager => self.show_manager(),
             Action::Dialog(file) => self.dialog(file.clone(), pass.to_vec()),
             Action::Connect(file) => crate::connect_now(self, file.as_deref(), pass),
+            Action::Link(link) => crate::connect_link(self, link, pass),
             Action::Entry(path) => self.connect_entry(path, pass),
             Action::Manager => self.show_manager(),
             // Run in the calling process (main), never handed over.
@@ -1297,12 +1298,8 @@ impl Launcher {
             ToLauncher::Credentials { id: q, kind, host, user, retry, remember, privacy } => {
                 // The directory's account, the first time each is asked for; asked again
                 // (refused), the dialog shows.
-                let given = self.sessions.borrow_mut().get_mut(&id).and_then(|r| {
-                    let i = r.provided.iter().position(|(k, ..)| *k == kind)?;
-                    let p = r.provided.remove(i);
-                    (!retry).then_some(p)
-                });
-                if let Some((_, user, password)) = given {
+                let given = self.sessions.borrow_mut().get_mut(&id).and_then(|r| directory_account(&mut r.provided, kind, retry));
+                if let Some((user, password)) = given {
                     eprintln!("session {id}: signs in with the directory's account");
                     reply(ToSession::Credentials { id: q, answer: Some(CredAnswer { user, password: Secret(password), remember: false }) });
                     return;
@@ -1580,9 +1577,42 @@ fn file_size(file: &rdpfile::RdpFile) -> Option<(u32, u32)> {
     (w > 0 && h > 0).then_some((w, h))
 }
 
+/// The directory's account for a question of `kind`, out of `provided`: given the first
+/// time one it answers is asked for. Asked again (it was refused), it is gone, and the
+/// user is asked.
+fn directory_account(provided: &mut Vec<(AuthKind, String, Zeroizing<String>)>, kind: AuthKind, retry: bool) -> Option<(String, Zeroizing<String>)> {
+    let i = provided.iter().position(|(k, ..)| k.answers(kind))?;
+    let (_, user, password) = provided.remove(i);
+    (!retry).then_some((user, password))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{always_asks, ending, first_open, log_end, same_dialog, stand_in_for, Ending, DISCONNECT_GRACE};
+    use super::{always_asks, directory_account, ending, first_open, log_end, same_dialog, stand_in_for, Ending, DISCONNECT_GRACE};
+    use promptproto::AuthKind;
+    use zeroize::Zeroizing;
+
+    #[test]
+    fn the_directorys_account_answers_once() {
+        let saved = || vec![(AuthKind::Server, "admin".to_string(), Zeroizing::new("s".to_string())), (AuthKind::Gateway, "gw".to_string(), Zeroizing::new("g".to_string()))];
+        let user = |a: Option<(String, Zeroizing<String>)>| a.map(|(u, p)| (u, p.to_string()));
+        // Each account for its own question, once; a second time, the user is asked.
+        let mut p = saved();
+        assert_eq!(user(directory_account(&mut p, AuthKind::Gateway, false)), Some(("gw".into(), "g".into())));
+        assert_eq!(user(directory_account(&mut p, AuthKind::Server, false)), Some(("admin".into(), "s".into())));
+        assert_eq!(user(directory_account(&mut p, AuthKind::Server, false)), None);
+        // A sign-in with a password alone (no accounts) takes the computer's account's.
+        let mut p = saved();
+        assert_eq!(user(directory_account(&mut p, AuthKind::Password, false)), Some(("admin".into(), "s".into())));
+        assert_eq!(p.len(), 1);
+        assert_eq!(user(directory_account(&mut p, AuthKind::Password, false)), None, "never the gateway's");
+        // Refused before it was given (the session's own first try): not given, and gone.
+        let mut p = saved();
+        assert_eq!(user(directory_account(&mut p, AuthKind::Password, true)), None);
+        assert_eq!(user(directory_account(&mut p, AuthKind::Password, false)), None);
+        // A PIN is nobody's account.
+        assert_eq!(user(directory_account(&mut saved(), AuthKind::SmartcardPin, false)), None);
+    }
     use std::path::Path;
     use std::rc::Rc;
 

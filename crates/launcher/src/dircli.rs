@@ -338,7 +338,8 @@ fn print_tree(dir: &Directory, id: NodeId, depth: usize, out: &mut String) {
                 print_tree(dir, n.id, depth + 1, out);
             }
             Kind::Connection => {
-                let host = crate::model::entry_computer(dir, n.id).map_or_else(String::new, |h| format!("  ({})", shown(h)));
+                // (With its protocol, where the address alone wouldn't say it: vnc://host.)
+                let host = crate::model::entry_address(dir, n.id).map_or_else(String::new, |h| format!("  ({})", shown(h)));
                 out.push_str(&format!("{indent}{}{host}\n", shown(&n.name)));
             }
         }

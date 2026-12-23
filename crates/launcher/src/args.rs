@@ -15,6 +15,10 @@ pub enum Action {
     Dialog(Option<PathBuf>),
     /// Connect now: this file (else Default.rdp, with `/v:` on top).
     Connect(Option<PathBuf>),
+    /// Connect to the computer a link names with its protocol (`vnc://host:5901`), as a
+    /// desktop hands one over. A link can come from a web page, so it is nobody's own
+    /// settings: it asks first, as a file from elsewhere does.
+    Link(String),
     /// `--connect=Group/Name`: connect a directory entry.
     Entry(String),
     /// `--list`: print the directory's tree (no secrets).
@@ -66,19 +70,28 @@ impl Args {
 
 /// Usage text for `/?` and `--help`.
 pub const USAGE: &str = "\
-usage: rustytsc [file.rdp] [/v:host[:port]] [switches]
-       rustytsc /edit file.rdp
+usage: rustytsc [file] [/v:host[:port]] [switches]
+       rustytsc vnc://host[:port]
+       rustytsc /edit file
 
   (nothing)        open the connection dialog
-  file.rdp         connect with this file (asks first if it is not one rustytsc saved)
+  file             connect with this connection file: an .rdp file, or a .rustytsc file
+                   (rustytsc's own, for what isn't RDP). It asks first if the file is
+                   not one rustytsc saved. A VNC viewer's .vnc file and a Remmina
+                   profile (.remmina) connect with what rustytsc reads of them
   /v:host[:port]   connect to this computer, with the dialog's last settings
-  /edit file.rdp   open this file in the connection dialog
+  vnc://host[:port]  connect to this computer over VNC, from a link (a desktop hands
+                   one over). A link may come from anywhere, so it asks first, as a
+                   file from elsewhere does; /v:vnc://host[:port] is your own command
+  /edit file       open this file in the connection dialog
 
 The connections directory (encrypted, ~/.local/share/rustytsc/connections.rtd; opened by
 the desktop keyring, else its password):
   --connect=Group/Name     connect this entry of the directory
   --list                   print the directory's groups and connections (no passwords)
-  --import=PATH            add .rdp files, folders of them, or another .rtd directory
+  --import=PATH            add connection files (.rdp, .rustytsc; a VNC viewer's .vnc
+                           and Remmina's .remmina, without their passwords), folders
+                           of them, or another .rtd directory
                            (repeatable; creates the directory if there is none yet)
   --into=Group/Sub         the group --import adds to (else the top)
   --allow=clipboard,...    with --import: allow these redirections the files ask for
@@ -113,7 +126,32 @@ fn is_switch(a: &str) -> bool {
     }
 }
 
-/// Parse arguments (without the program name).
+/// The path a `file://` link names (`file:///home/me/a%20b.rdp`, with no host or this
+/// one's as `localhost`), its `%XX` taken back to bytes. `None` for anything else.
+fn file_uri(a: &[u8]) -> Option<PathBuf> {
+    let rest = a.strip_prefix(b"file://").or_else(|| a.strip_prefix(b"FILE://"))?;
+    let rest = rest.strip_prefix(b"localhost").unwrap_or(rest);
+    if !rest.starts_with(b"/") {
+        return None;
+    }
+    let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+    let mut out = Vec::with_capacity(rest.len());
+    let mut i = 0;
+    while i < rest.len() {
+        match (rest[i], rest.get(i + 1).copied().and_then(hex), rest.get(i + 2).copied().and_then(hex)) {
+            (b'%', Some(h), Some(l)) => {
+                out.push(h << 4 | l);
+                i += 3;
+            }
+            (b, _, _) => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    (!out.contains(&0)).then(|| PathBuf::from(OsStr::from_bytes(&out)))
+}
+
 /// An argument that must be text (a switch, a directory name).
 fn text(a: OsString) -> Result<String, String> {
     a.into_string().map_err(|a| format!("{} isn't valid text (UTF-8)", a.to_string_lossy()))
@@ -123,6 +161,7 @@ fn text(a: OsString) -> Result<String, String> {
 /// import paths are kept as given; switches and directory names must be text.
 pub fn parse<S: Into<OsString>, I: IntoIterator<Item = S>>(args: I) -> Result<Args, String> {
     let mut file = None;
+    let mut link: Option<String> = None;
     let mut edit = false;
     let mut server = false;
     let mut pass = Vec::new();
@@ -154,7 +193,16 @@ pub fn parse<S: Into<OsString>, I: IntoIterator<Item = S>>(args: I) -> Result<Ar
             _ => {}
         }
         if files_only || !is_switch(&a.to_string_lossy()) {
-            if file.replace(PathBuf::from(&a)).is_some() {
+            // A link that names its protocol (vnc://host:5901), as a desktop hands one over.
+            if let Some(l) = a.to_str().filter(|t| !files_only && rdpfile::catalog::Protocol::of_address(t).0.is_some()) {
+                if link.replace(l.trim().to_string()).is_some() {
+                    return Err(format!("more than one link ({l})"));
+                }
+                continue;
+            }
+            // A desktop may hand a file over as a file:// link too.
+            let path = file_uri(a.as_bytes()).filter(|_| !files_only).unwrap_or_else(|| PathBuf::from(&a));
+            if file.replace(path).is_some() {
                 return Err(format!("more than one file ({})", a.to_string_lossy()));
             }
             continue;
@@ -223,6 +271,9 @@ pub fn parse<S: Into<OsString>, I: IntoIterator<Item = S>>(args: I) -> Result<Ar
     if directory_actions == 1 && (file.is_some() || edit || server) {
         return Err("a directory option goes without a file, /edit or /v:".into());
     }
+    if link.is_some() && (file.is_some() || edit || server || directory_actions == 1) {
+        return Err("a link goes alone: without a file, /edit, /v: or a directory option".into());
+    }
     let action = if help {
         Action::Help
     } else if version {
@@ -237,6 +288,8 @@ pub fn parse<S: Into<OsString>, I: IntoIterator<Item = S>>(args: I) -> Result<Ar
         Action::DirectoryPassword
     } else if manager {
         Action::Manager
+    } else if let Some(l) = link {
+        Action::Link(l)
     } else if edit {
         Action::Dialog(Some(file.ok_or("/edit needs a file")?))
     } else if file.is_some() || server {
@@ -253,6 +306,37 @@ mod tests {
 
     fn pv(v: &[&str]) -> Result<Args, String> {
         parse(v.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn a_link_is_a_computer_or_a_file() {
+        // vnc://host is a link: a connection of its own, the session's switches with it.
+        let a = pv(&["vnc://wall.example:5901"]).unwrap();
+        assert_eq!((a.action, a.pass), (Action::Link("vnc://wall.example:5901".into()), vec![]));
+        let a = pv(&["VNC://other", "/f"]).unwrap();
+        assert_eq!((a.action, a.pass), (Action::Link("VNC://other".into()), vec!["/f".to_string()]));
+        // /v: with the same address is the user's own command, not a link.
+        let a = pv(&["/v:vnc://wall.example"]).unwrap();
+        assert_eq!((a.action, a.pass), (Action::Connect(None), vec!["/v:vnc://wall.example".to_string()]));
+        // A link goes alone; and after --, a name is a file whatever it looks like.
+        for with in [&["wall.rustytsc", "vnc://h"][..], &["vnc://h", "/v:other"], &["/edit", "vnc://h"], &["--connect=x", "vnc://h"], &["--manager", "vnc://h"], &["vnc://h", "vnc://i"]] {
+            assert!(pv(with).is_err(), "{with:?}");
+        }
+        assert_eq!(pv(&["--", "vnc://h"]).unwrap().action, Action::Connect(Some("vnc://h".into())));
+        // Other links aren't ours: a file by that name, which won't be there.
+        assert_eq!(pv(&["rdp://h"]).unwrap().action, Action::Connect(Some("rdp://h".into())));
+        // file:// is the file it names.
+        for (link, path) in [("file:///home/me/pc.rdp", "/home/me/pc.rdp"), ("file://localhost/home/me/a%20b.rustytsc", "/home/me/a b.rustytsc"), ("file:///x/100%25%2f.vnc", "/x/100%/.vnc"), ("file:///x/odd%zz%4", "/x/odd%zz%4")] {
+            assert_eq!(pv(&[link]).unwrap().action, Action::Connect(Some(path.into())), "{link}");
+        }
+        assert_eq!(pv(&["/edit", "file:///home/me/pc.rdp"]).unwrap().action, Action::Dialog(Some("/home/me/pc.rdp".into())));
+        // Bytes that aren't UTF-8 come back as they were.
+        use std::os::unix::ffi::OsStringExt;
+        assert_eq!(pv(&["file:///mnt/B%FCro.rdp"]).unwrap().action, Action::Connect(Some(PathBuf::from(OsString::from_vec(b"/mnt/B\xfcro.rdp".to_vec())))));
+        // Another computer's file, a relative one, a NUL: not a path of ours.
+        for not in ["file://server/share/pc.rdp", "file:pc.rdp", "file:///x/%00.rdp"] {
+            assert_eq!(pv(&[not]).unwrap().action, Action::Connect(Some(not.into())), "{not}");
+        }
     }
 
     #[test]

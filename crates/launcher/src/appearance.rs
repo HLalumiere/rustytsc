@@ -86,7 +86,9 @@ fn apply(a: Appearance) {
 /// dark.
 /// Its text then stays at 75% rather than libadwaita's 50% (`label:disabled`), which on
 /// the darker background was hard to read.
-const CSS: &str = "list.boxed-list > row:disabled { background-color: mix(@window_bg_color, black, 0.08); } \n                   list.boxed-list > row:disabled label:disabled { filter: opacity(0.75); }";
+/// And the small label that says a connection's protocol beside its name, in the
+/// manager's tree.
+const CSS: &str = "list.boxed-list > row:disabled { background-color: mix(@window_bg_color, black, 0.08); } \n                   list.boxed-list > row:disabled label:disabled { filter: opacity(0.75); } \n                   label.protocol-tag { font-size: 0.75em; font-weight: 700; padding: 0 5px; border-radius: 5px; background-color: alpha(currentColor, 0.12); }";
 
 /// Apply the kept choice, the app's style, and add the `app.appearance` action the menu
 /// uses.

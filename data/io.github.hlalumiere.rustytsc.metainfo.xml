@@ -39,6 +39,8 @@
     <binary>rustytsc</binary>
     <binary>rustytsc-session</binary>
     <mediatype>application/x-rdp</mediatype>
+    <mediatype>application/x-rustytsc</mediatype>
+    <mediatype>x-scheme-handler/vnc</mediatype>
   </provides>
   <supports>
     <control>pointing</control>
@@ -46,6 +48,13 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.2.0" date="2026-12-22" type="stable">
+      <description>
+        <p>VNC connections in the connection dialog and the manager: choose VNC in the Protocol row, or type vnc://host in Computer. The pages show the settings VNC has. VNC connections are kept in the directory beside RDP ones, each with a label for its protocol, and saved as .rustytsc files.</p>
+        <p>A VNC viewer's .vnc files and Remmina profiles can be opened and imported, without their passwords. rustytsc opens vnc:// links, and asks before it connects to one.</p>
+        <p>A group's saved account now signs in only the connections of the group's protocol. The app's session windows and tabs say when a connection isn't encrypted.</p>
+      </description>
+    </release>
     <release version="1.1.1" date="2026-12-22" type="stable">
       <description>
         <p>Inside: three tests that could fail on a busy machine no longer do. The app itself is unchanged.</p>

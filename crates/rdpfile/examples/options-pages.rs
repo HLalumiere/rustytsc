@@ -12,7 +12,7 @@
 
 use std::fmt::Write as _;
 
-use rdpfile::catalog::{self, Applies, Default, Need, Page, Setting, Trust, Widget};
+use rdpfile::catalog::{self, Applies, Default, Need, Page, Protocol, Setting, Trust, Widget};
 use rdpfile::{tips, ValueType};
 
 fn main() {
@@ -49,11 +49,12 @@ fn main() {
 
 /// A page's reference table: every setting on it, as the dialog orders them.
 fn table(p: Page) -> String {
-    let mut t = String::from("| Setting | In an `.rdp` file | Switch | Default |\n|---|---|---|---|\n");
+    let mut t = String::from("| Setting | In a connection file | Switch | Default | Protocols |\n|---|---|---|---|---|\n");
     for s in catalog::page(p).filter(|s| shown(s)) {
         let switches: Vec<String> = s.switch.iter().chain(s.option.iter()).map(|w| format!("`{w}`")).collect();
         let name = if s.advanced { format!("{} *(advanced)*", s.label) } else { s.label.to_string() };
-        let _ = writeln!(t, "| {name} | `{}` | {} | {} |", line(s), switches.join(", "), default(s).replace('|', "\\|"));
+        let protocols: Vec<&str> = s.protocols.iter().map(|p| p.label()).collect();
+        let _ = writeln!(t, "| {name} | `{}` | {} | {} | {} |", line(s), switches.join(", "), default(s).replace('|', "\\|"), protocols.join(", "));
     }
     t
 }
@@ -227,6 +228,7 @@ fn choices(s: &Setting) -> Option<String> {
         Widget::Monitors => Some("monitor IDs separated by `,` (`rustytsc-session /l` lists them); the dialog's \"Choose…\" picks them".into()),
         Widget::Size => Some("`1` is a window (of Width × Height), `2` is full screen".into()),
         Widget::Speed => Some("`1` to `6`, slowest to fastest; `7` detects it".into()),
+        Widget::Protocol => Some(Protocol::ALL.iter().map(|p| format!("{} (`{}`)", p.label(), p.name())).collect::<Vec<_>>().join(", ")),
         Widget::Text | Widget::Path | Widget::Part | Widget::Hidden => None,
     }
 }
@@ -240,6 +242,7 @@ fn default(s: &Setting) -> String {
         (Widget::Size, Default::Int(v)) => if v == 2 { "Full screen" } else { "A window" }.into(),
         (Widget::Speed, Default::Int(7)) => "Detect connection quality automatically".into(),
         (Widget::Monitors, _) => "All monitors".into(),
+        (Widget::Protocol, Default::Str(v)) => Protocol::from_name(v).map_or_else(|| format!("`{v}`"), |p| p.label().to_string()),
         (Widget::Devices(_), Default::Str("")) => "None".into(),
         (Widget::Number { unit, .. }, Default::Int(v)) => if unit.is_empty() { v.to_string() } else { format!("{v} {unit}") },
         (_, Default::Int(v)) => v.to_string(),

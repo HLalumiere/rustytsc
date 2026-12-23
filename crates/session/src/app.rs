@@ -641,6 +641,7 @@ impl App {
                 // first, where a title cut short still shows it.
                 if !std::mem::replace(&mut self.unencrypted, true) {
                     self.title = crate::prompt::title(&format!("{NOT_ENCRYPTED} - {}", self.title));
+                    self.host_send_marks();
                 }
             }
             Event::Gfx(frame) => self.gfx_frame(&frame, qh),

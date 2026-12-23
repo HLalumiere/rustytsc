@@ -17,7 +17,7 @@ use gtk::{gdk, gio, glib};
 
 use crate::app::Launcher;
 use crate::viewport::Viewport;
-use hostproto::{Capabilities, Scaling};
+use hostproto::{Capabilities, Marks, Scaling};
 
 /// The window's size when the connection doesn't say, in logical pixels.
 const DEFAULT: (i32, i32) = (1280, 800);
@@ -27,7 +27,7 @@ const HEADER: i32 = 47;
 /// Show viewport `v` in a new window, with room for about `size` device pixels of
 /// desktop if given (within the screen).
 pub fn open(l: &Rc<Launcher>, v: &Viewport, size: Option<(u32, u32)>) -> adw::ApplicationWindow {
-    let win = adw::ApplicationWindow::builder().application(&l.app).title(title(&v.name(), v.monitor())).build();
+    let win = adw::ApplicationWindow::builder().application(&l.app).title(title(&v.name(), v.monitor(), v.marks())).build();
     win.set_widget_name(WINDOW_NAME);
     let (w, h) = logical_size(size);
     // The frame around the picture (sides and bottom) while the window isn't maximized.
@@ -132,7 +132,7 @@ pub fn open(l: &Rc<Launcher>, v: &Viewport, size: Option<(u32, u32)>) -> adw::Ap
         v.on_monitor(move |_, _| {
             let (Some(w), Some(v2)) = (w.upgrade(), v2.upgrade()) else { return };
             let several = v2.monitor().is_some();
-            w.set_title(Some(&title(&v2.name(), v2.monitor())));
+            w.set_title(Some(&title(&v2.name(), v2.monitor(), v2.marks())));
             for name in ["next-monitor", "previous-monitor"] {
                 w.action_set_enabled(&format!("win.{name}"), several);
             }
@@ -232,15 +232,32 @@ pub fn scaling_of(name: &str) -> Option<Scaling> {
 const WINDOW_NAME: &str = "rustytsc-session";
 
 /// "name - rustytsc", or with several remote monitors "name (monitor 2 of 3) - rustytsc".
-fn title(name: &str, monitor: Option<(u32, u32, u32, u32)>) -> String {
-    format!("{} - rustytsc", label(name, monitor))
+/// What the session says of itself comes first, where a title cut short still shows it,
+/// as in the session's own windows: "Not encrypted - View only - name - rustytsc".
+fn title(name: &str, monitor: Option<(u32, u32, u32, u32)>, marks: Marks) -> String {
+    format!("{}{} - rustytsc", if marks.unencrypted { "Not encrypted - " } else { "" }, label(name, monitor, marks))
 }
 
-/// "name", or with several remote monitors "name (monitor 2 of 3)" (a tab's title).
-pub fn label(name: &str, monitor: Option<(u32, u32, u32, u32)>) -> String {
+/// "name", or with several remote monitors "name (monitor 2 of 3)" (a tab's title). A
+/// session that only looks says so first; one that isn't encrypted has a sign in its
+/// tab ([`mark_tab`]) and the words in its window's title.
+pub fn label(name: &str, monitor: Option<(u32, u32, u32, u32)>, marks: Marks) -> String {
+    let only = if marks.view_only { "View only - " } else { "" };
     match monitor {
-        Some((index, count, _, _)) if count > 1 => format!("{name} (monitor {} of {count})", index + 1),
-        _ => name.to_string(),
+        Some((index, count, _, _)) if count > 1 => format!("{only}{name} (monitor {} of {count})", index + 1),
+        _ => format!("{only}{name}"),
+    }
+}
+
+/// A tab's sign for a session that isn't encrypted, with why in its tooltip; none
+/// otherwise.
+pub fn mark_tab(page: &adw::TabPage, marks: Marks) {
+    if marks.unencrypted {
+        page.set_indicator_icon(Some(&gio::ThemedIcon::new("dialog-warning-symbolic")));
+        page.set_indicator_tooltip(&format!("Security: {}", crate::prompts::NOT_ENCRYPTED));
+    } else {
+        page.set_indicator_icon(gio::Icon::NONE);
+        page.set_indicator_tooltip("");
     }
 }
 
@@ -298,9 +315,18 @@ mod tests {
 
     #[test]
     fn titles() {
-        assert_eq!(title("Office", None), "Office - rustytsc");
-        assert_eq!(title("Office", Some((1, 3, 1920, 1080))), "Office (monitor 2 of 3) - rustytsc");
-        assert_eq!(title("Office", Some((0, 1, 1920, 1080))), "Office - rustytsc");
+        let none = Marks::default();
+        assert_eq!(title("Office", None, none), "Office - rustytsc");
+        assert_eq!(title("Office", Some((1, 3, 1920, 1080)), none), "Office (monitor 2 of 3) - rustytsc");
+        assert_eq!(title("Office", Some((0, 1, 1920, 1080)), none), "Office - rustytsc");
+        // What the session says of itself, first, as its own windows have it.
+        let (plain, looks) = (Marks { unencrypted: true, ..none }, Marks { view_only: true, ..none });
+        assert_eq!(title("Wall", None, plain), "Not encrypted - Wall - rustytsc");
+        assert_eq!(title("Wall", Some((1, 2, 800, 600)), looks), "View only - Wall (monitor 2 of 2) - rustytsc");
+        assert_eq!(title("Wall", None, Marks { view_only: true, unencrypted: true }), "Not encrypted - View only - Wall - rustytsc");
+        // A tab has a sign for the first and the words for the second.
+        assert_eq!(label("Wall", None, plain), "Wall");
+        assert_eq!(label("Wall", None, looks), "View only - Wall");
     }
 
     #[test]

@@ -165,7 +165,7 @@ pub fn show(l: &Rc<Launcher>, parent: &impl IsA<gtk::Widget>) {
     page.add(&starting);
 
     let connections = adw::PreferencesGroup::builder().title("Connections").build();
-    let files = adw::ComboRow::builder().title("Open connections from files in").subtitle("A .rdp file you open, and rustytsc FILE, /v: or --connect").model(&gtk::StringList::new(&["Their own window", "A manager tab"])).build();
+    let files = adw::ComboRow::builder().title("Open connections from files in").subtitle("A connection file you open, and rustytsc FILE, /v: or --connect").model(&gtk::StringList::new(&["Their own window", "A manager tab"])).build();
     files.set_selected(if p.files_open == FilesOpen::Tab { 1 } else { 0 });
     tip(&files, "Their own window: each connection in a window like the manager's, as mstsc.\nA manager tab: the manager opens, if it isn't open, with the connection in a tab.\nFull screen and RemoteApp connections show as before, in their own windows.");
     connections.add(&files);

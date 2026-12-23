@@ -10,7 +10,10 @@ pub fn tip(key: &str) -> Option<&'static str> {
 
 const TIPS: &[(&str, &str)] = &[
     // General.
-    ("full address", "Type the name or address of the computer you want to use, such as pc.example.com or 192.168.1.20.\nAdd :port at the end only if that computer listens somewhere other than the usual port 3389."),
+    ("rustytsc protocol", "RDP: Remote Desktop, as Windows computers and xrdp have it.\nVNC: the screen sharing of most other systems, virtual machines and many devices; it has fewer features, and how well it is protected depends on the server.\nThe pages show the settings the chosen protocol has. For a group of the Connection Manager: the protocol its new connections start with."),
+    ("full address", "Type the name or address of the computer you want to use, such as pc.example.com or 192.168.1.20.\nAdd :port at the end only if that computer listens somewhere other than the usual port (3389 for RDP, 5900 for VNC).\nAn address that begins with vnc:// picks VNC."),
+    ("vnc view only", "On: you only watch. Nothing you type, click or copy here reaches the remote computer; what it copies still comes here.\nOff: the keyboard, the mouse and the clipboard work as usual."),
+    ("vnc shared", "On: others who are looking at the same desktop stay connected.\nOff: you ask to be the only one. The server then ends its other viewers' connections or refuses yours, as it is set up."),
     ("username", "The account you sign in with on the remote computer.\nWrite it as DOMAIN\\name or name@domain for a work account, or just the name for an account on that computer."),
     ("domain", "Only needed when the user name doesn't say which domain it belongs to.\nLeave it empty if you write DOMAIN\\name or name@domain above."),
     ("prompt for credentials", "On: you are asked for your password every time, even if one is saved.\nOff: a saved password is used without asking."),
@@ -177,6 +180,13 @@ const TIPS: &[(&str, &str)] = &[
     ("rustytsc debug", "Extra detail written to the session's log, for reporting problems: clip, audio, stats, window, frames, rail, host, cursor or vnc, separated by commas.\nLeave empty for normal logging."),
     ("rustytsc log level", "FreeRDP's default: warnings and errors.\nTrace: everything, very large logs."),
     ("rustytsc log filter", "Turns up the detail for chosen parts of FreeRDP only, such as com.freerdp.channels.rdpsnd.*:DEBUG for sound.\nLeave empty for none."),
+    // VNC's picture and sign-in.
+    ("vnc quality", "Exact: every pixel is the remote computer's own; text stays sharp. Best on a local network.\nJPEG: photos and video are sent as JPEG pictures, which takes much less bandwidth and blurs fine detail, more so the lower the quality. Text and plain areas usually stay exact.\nOnly servers that have the Tight encoding do this; with others the picture stays exact."),
+    ("vnc local cursor", "On: this computer draws the pointer, in the shape the remote computer gives it, so it moves without delay.\nOff: the remote computer draws its pointer into the picture; it lags a little, and you see it move when someone else moves it."),
+    ("vnc compression", "The server's own: the server decides.\n0 (none): the least work for the server and the most bandwidth.\n9 (the smallest): the least bandwidth and the most work for the server.\nServers that have no such setting ignore it."),
+    ("vnc encoding", "Automatic: Tight first, then ZRLE, Hextile and the others, which suits nearly every server.\nTight, ZRLE, Hextile, Raw: that one is asked for first; a server that doesn't have it uses another. Raw sends every pixel as it is: only for a very fast network and a slow server."),
+    ("vnc security", "Use it when the server has it: connects to any server. When the session isn't encrypted, or the server doesn't show who it is, you are told before you type a password.\nRequire it: a server that would leave the session unencrypted isn't connected to.\nRequire it, with a server that shows who it is: also needs a certificate or a server key, which you are asked about the first time when nothing vouches for it."),
+    ("vnc allow none", "On: a server that asks for no password at all is connected to.\nOff: such a server is refused, so a missing password is noticed."),
     ("rustytsc log file", "Write the log to this file instead of the session's usual log.\nLeave empty for the usual place."),
 ];
 
@@ -198,6 +208,8 @@ const RISKS: &[(&str, &str)] = &[
     ("rustytsc tls min version", "TLS 1.0 and 1.1 have known weaknesses; accept them only for an old computer that has nothing newer."),
     ("rustytsc tls security level", "0 accepts weak keys and methods that someone between you and the computer could break."),
     ("rustytsc authentication packages", "Allowing NTLM lets an impostor capture a form of your password it can try to crack; \"!ntlm\" refuses it."),
+    ("vnc security", "\"Use it when the server has it\": with a server that has no encryption, anyone on the network between you and it can see the screen and what you type, and change it; with some servers a weak password can be worked out from the sign-in."),
+    ("vnc allow none", "On: nothing checks who connects, so anyone who can reach the server can use it, and nothing is encrypted unless the server uses TLS. Only for a server on a network you trust."),
     // Your password.
     ("prompt for credentials", "Off: a saved password signs in by itself, so anyone using this computer as you can open the session."),
     ("gatewaycredentialssource", "\"Basic\" sends the gateway your password in a simple form; safe only over the encrypted connection to a gateway you trust."),
@@ -241,6 +253,7 @@ mod tests {
                 Widget::Switch | Widget::ShownSwitch => vec!["On", "Off"],
                 Widget::Choice(opts) => opts.iter().map(|(_, l)| *l).collect(),
                 Widget::Words(opts) => opts.iter().map(|(_, l)| *l).collect(),
+                Widget::Protocol => crate::catalog::Protocol::ALL.iter().map(|p| p.label()).collect(),
                 _ => continue,
             };
             let named = t.lines().filter(|l| names.iter().any(|n| l.starts_with(&format!("{n}:")))).count();

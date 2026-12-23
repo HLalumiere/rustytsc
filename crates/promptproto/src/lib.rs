@@ -106,6 +106,13 @@ impl AuthKind {
         matches!(self, Self::Server | Self::Gateway)
     }
 
+    /// Whether a saved account of this kind answers a question of kind `asked`: its own
+    /// kind's, and for the remote computer's account, the question for its password
+    /// alone too (a sign-in that has no accounts takes the password and leaves the name).
+    pub fn answers(self, asked: AuthKind) -> bool {
+        self == asked || (self == Self::Server && asked == Self::Password)
+    }
+
     /// A PIN rather than an account and password.
     pub fn is_pin(self) -> bool {
         matches!(self, Self::SmartcardPin | Self::FidoPin)

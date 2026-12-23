@@ -407,6 +407,7 @@ fn run(opts: cli::Options) -> Result<ExitCode, String> {
     if module.view_only() {
         app.view_only = true;
         app.title = prompt::title(&format!("{} - {}", app::VIEW_ONLY, app.title));
+        app.host_send_marks();
     }
     app.stats_at_start = opts.stats;
     app.host = shown.clone();
