@@ -8,7 +8,7 @@ use remote::Credentials;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 
-const OPEN: Options = Options { shared: true, allow_none: true, require: crate::Require::Any, host: String::new(), roots: Vec::new(), jpeg: None, compress: None, encoding: None, cursor: true, view_only: false, clipboard: true };
+const OPEN: Options = Options { shared: true, allow_none: true, require: crate::Require::Any, host: String::new(), roots: Vec::new(), jpeg: None, compress: None, follow: None, encoding: None, cursor: true, view_only: false, clipboard: true };
 
 /// A sign-in nobody should be asked about.
 pub(crate) struct Nobody;
@@ -303,6 +303,44 @@ fn a_jpeg_picture_is_asked_for_and_drawn() {
         let pictured = (3..3 + SIZE.0).contains(&x) && (2..2 + SIZE.1).contains(&y) || (70..70 + SIZE.0).contains(&x) && (20..20 + SIZE.1).contains(&y);
         assert!(ours.abs_diff(*theirs) <= if pictured { 16 } else { 0 }, "{x},{y}: {ours}, the server's {theirs}");
     }
+}
+
+#[test]
+fn the_levels_are_asked_for_again_with_everything_else_as_it_was() {
+    use crate::decode::picture::tests::{gradient, JPEG_444, SIZE};
+    use crate::follow::Levels;
+    let (width, height) = (SIZE.0 as u16, SIZE.1 as u16);
+    let shows: Vec<[u8; 3]> = (0..SIZE.0 * SIZE.1).map(|i| gradient(i % SIZE.0, i / SIZE.0)).collect();
+    let body = [&[0x90][..], &crate::testserver::compact(JPEG_444.len()), JPEG_444].concat();
+    // A JPEG picture once it is asked for; then the client is back at exact.
+    let script = vec![Step::UntilEncodings(2), Step::Update(vec![Draw::Sent { x: 3, y: 2, width, height, encoding: 7, body, shows }]), Step::UntilEncodings(3)];
+    let (canvas, report) = against(Server { width: 128, height: 64, script, ..Server::default() }, |stream| {
+        let (mut c, mut canvas) = opened(stream);
+        c.request_update(false).unwrap();
+        frame(&mut c, &mut canvas);
+        assert_eq!((c.asked_levels(), c.last_area()), (Levels::default(), 128 * 64));
+        c.levels(Levels { jpeg: Some(6), compress: Some(4) }).unwrap();
+        assert_eq!(c.asked_levels(), Levels { jpeg: Some(6), compress: Some(4) });
+        c.request_update(true).unwrap();
+        frame(&mut c, &mut canvas);
+        assert_eq!(c.last_area(), (SIZE.0 * SIZE.1) as u64);
+        // Exact again, and all of the picture with it, whatever the request says.
+        c.levels(Levels::default()).unwrap();
+        c.all_again();
+        c.request_update(true).unwrap();
+        frame(&mut c, &mut canvas);
+        canvas
+    });
+    let report = report.strict();
+    assert!(report.played);
+    let lists: Vec<&Vec<i32>> = report.messages.iter().filter_map(|m| if let Message::SetEncodings(list) = m { Some(list) } else { None }).collect();
+    // The quality and the compression level, last; then neither.
+    assert_eq!(lists.len(), 3);
+    assert_eq!(lists[1], &[&lists[0][..], &[-26, -252]].concat());
+    assert_eq!(lists[2], lists[0]);
+    assert_eq!(requests(&report), [(false, 128, 64), (true, 128, 64), (false, 128, 64)]);
+    // What came as JPEG is replaced: the server's picture to the bit.
+    assert!(canvas.bgra == report.framebuffer, "the picture differs from the server's");
 }
 
 #[test]
@@ -1427,6 +1465,8 @@ fn the_strict_server_stops_at_each_rule_broken() {
         (Server::default(), ok, 1, vec![2, 9, 0, 0], "sent SetEncodings with padding that isn't zero"),
         (Server::default(), ok, 1, vec![2, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 1], "asked for encoding 1 twice"),
         (Server::default(), ok, 1, vec![2, 0, 0, 1, 0, 0, 0, 99], "asked for encoding 99, which no text we follow describes"),
+        (Server::default(), ok, 1, vec![2, 0, 0, 2, 0xff, 0xff, 0xff, 0xe0, 0xff, 0xff, 0xff, 0xe9], "asked for two JPEG qualities"),
+        (Server::default(), ok, 1, vec![2, 0, 0, 2, 0xff, 0xff, 0xff, 0x00, 0xff, 0xff, 0xff, 0x09], "asked for two compression levels"),
         (Server::default(), ok, 1, vec![3, 1, 0, 0, 0, 0, 0, 65, 0, 48], "asked for an update of 65×48 at 0,0, which isn't inside the 64×48 desktop"),
         (Server::default(), ok, 1, vec![3, 2, 0, 0, 0, 0, 0, 64, 0, 48], "sent FramebufferUpdateRequest with an incremental flag of 2"),
         (Server::default(), ok, 1, vec![5, 0, 0, 64, 0, 0], "put the pointer at 64,0, outside the 64×48 desktop"),

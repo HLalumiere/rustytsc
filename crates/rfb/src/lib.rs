@@ -35,6 +35,7 @@ pub mod clipboard;
 mod connection;
 mod decode;
 mod error;
+pub mod follow;
 mod handshake;
 mod pixel;
 mod pseudo;

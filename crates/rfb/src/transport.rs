@@ -7,6 +7,7 @@ use std::os::fd::{AsRawFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const BUFFER: usize = 64 * 1024;
 
@@ -18,6 +19,9 @@ pub struct Transport<S> {
     end: usize,
     /// Bytes handed to the reader so far.
     count: Arc<AtomicU64>,
+    /// How long the reads of the stream took so far: nearly all of it waiting for bytes
+    /// that weren't there yet.
+    waited: Duration,
 }
 
 impl<S> Transport<S> {
@@ -26,7 +30,12 @@ impl<S> Transport<S> {
     }
     /// With a count that someone holds already.
     pub fn counted(inner: S, count: Arc<AtomicU64>) -> Self {
-        Self { inner, buf: vec![0; BUFFER].into(), at: 0, end: 0, count }
+        Self { inner, buf: vec![0; BUFFER].into(), at: 0, end: 0, count, waited: Duration::ZERO }
+    }
+    /// The time spent in the stream's reads so far: waiting, where the bytes weren't
+    /// there already.
+    pub fn waited(&self) -> Duration {
+        self.waited
     }
     /// Bytes read from the stream and not from here yet: no wait would get them.
     pub fn buffered(&self) -> usize {
@@ -45,13 +54,18 @@ impl<S: Read> Read for Transport<S> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if self.at == self.end {
             // What is larger than the buffer goes past it.
+            let begun = Instant::now();
             if out.len() >= self.buf.len() {
-                let n = self.inner.read(out)?;
+                let n = self.inner.read(out);
+                self.waited += begun.elapsed();
+                let n = n?;
                 self.count.fetch_add(n as u64, Ordering::Relaxed);
                 return Ok(n);
             }
             (self.at, self.end) = (0, 0);
-            self.end = self.inner.read(&mut self.buf)?;
+            let n = self.inner.read(&mut self.buf);
+            self.waited += begun.elapsed();
+            self.end = n?;
         }
         let n = out.len().min(self.end - self.at);
         out[..n].copy_from_slice(&self.buf[self.at..self.at + n]);

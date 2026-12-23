@@ -70,6 +70,13 @@ pub enum Step {
     Fence { flags: u32, payload: Vec<u8> },
     /// Nothing, until the client has switched continuous updates off.
     UntilOff,
+    /// Nothing, until the client has sent this many SetEncodings.
+    UntilEncodings(usize),
+    /// Nothing, for this long.
+    Pause(Duration),
+    /// A slow link from here on: every update goes out this many bytes at a time, with
+    /// this pause before each piece but the first. `None`: at once again.
+    Link(Option<(usize, Duration)>),
     /// Hang up.
     Close,
 }
@@ -550,6 +557,17 @@ impl<S: Read + Write> Io<S> {
     fn send(&mut self, bytes: &[u8]) -> Served<()> {
         self.stream.write_all(bytes).and_then(|()| self.stream.flush()).map_err(|_| Stop::End)
     }
+    /// An update, over the link as it is ([`Step::Link`]).
+    fn update(&mut self, bytes: &[u8], link: Option<(usize, Duration)>) -> Served<()> {
+        let Some((piece, pause)) = link else { return self.send(bytes) };
+        for (i, piece) in bytes.chunks(piece.max(1)).enumerate() {
+            if i > 0 {
+                std::thread::sleep(pause);
+            }
+            self.send(piece)?;
+        }
+        Ok(())
+    }
     /// Wait for the client to hang up, reading what it still sends.
     fn drain<T>(&mut self) -> Served<T> {
         let mut sink = [0u8; 4096];
@@ -1011,6 +1029,8 @@ struct Session {
     encodings: Vec<i32>,
     /// An incremental FramebufferUpdateRequest not answered yet.
     asked: bool,
+    /// [`Step::Link`].
+    link: Option<(usize, Duration)>,
     /// ZRLE's zlib stream.
     zrle: flate2::Compress,
     /// Tight's four, and how many Tight rectangles went out.
@@ -1071,6 +1091,7 @@ impl Server {
             format: self.format,
             encodings: Vec::new(),
             asked: false,
+            link: None,
             zrle: flate2::Compress::new(flate2::Compression::default(), true),
             tight: [(); 4].map(|()| flate2::Compress::new(flate2::Compression::default(), true)),
             tight_sent: 0,
@@ -1239,7 +1260,7 @@ impl Server {
                             }
                         }
                     }
-                    io.send(&m)?;
+                    io.update(&m, s.link)?;
                 }
                 Step::Bell => io.send(&[2])?,
                 Step::CutText(text) => {
@@ -1260,6 +1281,13 @@ impl Server {
                         self.message(io, report, s)?;
                     }
                 }
+                Step::UntilEncodings(count) => {
+                    while report.messages.iter().filter(|m| matches!(m, Message::SetEncodings(_))).count() < *count {
+                        self.message(io, report, s)?;
+                    }
+                }
+                Step::Pause(time) => std::thread::sleep(*time),
+                Step::Link(link) => s.link = *link,
                 Step::Fence { flags, payload } => {
                     // (Once the client has named them: its SetEncodings is read first.)
                     while s.encodings.is_empty() {
@@ -1658,6 +1686,13 @@ impl Server {
                     }
                     list.push(e);
                 }
+                // One level of each kind at the most (our rule: the texts don't say
+                // which of two would count).
+                for (lowest, what) in [(crate::encoding::JPEG_QUALITY_0, "JPEG qualities"), (crate::encoding::COMPRESS_LEVEL_0, "compression levels")] {
+                    if list.iter().filter(|e| (lowest..lowest + 10).contains(*e)).count() > 1 {
+                        return violation(format!("asked for two {what}"));
+                    }
+                }
                 s.encodings.clone_from(&list);
                 report.messages.push(Message::SetEncodings(list));
                 // "Extended Clipboard": what the server takes, after each SetEncodings
@@ -1716,7 +1751,7 @@ impl Server {
                         m.extend(rect(x, py, w, ph, 0));
                         m.extend(s.fb.pixels(x, py, w, ph, &s.format));
                     }
-                    io.send(&m)?;
+                    io.update(&m, s.link)?;
                 }
             }
             // 7.5.4

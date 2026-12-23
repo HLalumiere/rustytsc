@@ -7,6 +7,8 @@
 //!   --password TEXT   --user NAME   --allow-none   --trust   --root FILE   --no-cursor
 //!   --quiet MS        the silence that ends the run (default 1500)
 //!   --fetch           ask for the server's clipboard, as text, whenever it holds some
+//!   --follow MS       the picture's quality follows the link, judged MS at a time
+//!   --jpeg Q          ask Tight for JPEG of quality Q, 0 to 9, and keep to it
 //!
 //! Actions, done in order after the first picture, a moment apart:
 //!   key:SCANCODE,KEYSYM   press and release (hex; 0x14d is the right arrow's scancode)
@@ -113,6 +115,9 @@ impl Handler for Printer {
     fn paced(&mut self, continuous: bool) {
         println!("paced: updates come {}", if continuous { "as the server has them" } else { "one for each request" });
     }
+    fn quality(&mut self, step: &rfb::follow::Step) {
+        println!("quality: {step}");
+    }
     fn disconnected(&mut self, reason: EndReason) {
         match reason {
             EndReason::Local => println!("ended: by us"),
@@ -211,6 +216,8 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
             "--no-cursor" => opts.cursor = false,
             "--quiet" => quiet = value()?.parse()?,
             "--fetch" => fetch = true,
+            "--follow" => opts.follow = Some(Duration::from_millis(value()?.parse()?)),
+            "--jpeg" => opts.jpeg = Some(value()?.parse()?),
             action if !action.starts_with("--") => actions.push(action.to_owned()),
             other => return Err(format!("unknown option {other}").into()),
         }
@@ -312,6 +319,9 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     println!("counted: {} bytes in, {} rectangles in {} bytes, last as {}, over {}", stats.bytes_in, stats.gfx_commands, stats.gfx_bytes, stats.codec, stats.transport);
     if stats.rtt_ms > 0 {
         println!("there and back: {} ms", stats.rtt_ms);
+    }
+    if stats.bandwidth_kbps > 0 {
+        println!("link: {} kbit/s, by the updates we waited for", stats.bandwidth_kbps);
     }
     let canvas = canvas.lock().unwrap();
     println!("desktop at the end: {}×{}", canvas.width, canvas.height);
