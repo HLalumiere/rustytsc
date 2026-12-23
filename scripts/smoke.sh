@@ -45,7 +45,7 @@ devices       dialogs  -               devices-smoke.sh          16
 reconnect     dialogs  PIPEWIRE        reconnect-smoke.sh        30
 sound         sound    PIPEWIRE        sound-smoke.sh            189
 classic       sound    -               classic-smoke.sh          105
-live          live     -               live-smoke.sh             189
+live          live     XVNC            live-smoke.sh             193
 clip          live     GI,NOFUSE,APP   clip-smoke.sh             92
 test-server   live     -               test-server.sh            17
 rt-server     live     -               rt-server-smoke.sh        11
@@ -83,7 +83,7 @@ ports() {
         f=$ROOT/scripts/$script
         [ "$script" = live-smoke.sh ] && f=$ROOT/crates/livetest/src/testserver.rs
         sed -n -E -e 's/^(RT_|SAMPLE_)?PORT=\$\{.*:-([0-9]+)\}+$/\2/p' \
-            -e 's/^pub const PORT: u16 = ([0-9]+);$/\1/p' "$f" | sed "s/\$/ $name/"
+            -e 's/^pub const (VNC_)?PORT: u16 = ([0-9]+);$/\2/p' "$f" | sed "s/\$/ $name/"
         sed -n -E 's/^(L?VNC_DISPLAY|display)="?\$\{[A-Z_]*DISPLAY:-([0-9]+)\}"?$/\2/p' "$f" | awk -v n="$name" '{ print 5900 + $1, n }'
     done
 }

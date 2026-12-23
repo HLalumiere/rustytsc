@@ -38,6 +38,11 @@
 # docs/LIVE-TEST-GROUPS.md walks through every group in
 # run order; a unit test keeps it in step with this file.
 #
+# `protocol = "vnc"` (a setup key) makes a group's connection a VNC one, to the VNC server
+# the runner asks for apart from the remote computer (with `test_server = true`: to an
+# Xvnc it starts on this machine); `requires = ["vnc-apple"]` keeps a case to one kind of
+# server. See "VNC servers" below.
+#
 # Every new feature adds its cases here, to docs/LIVE-TESTS.md and to the group guide.
 
 # --- Shared sessions ---------------------------------------------------------------------
@@ -1987,6 +1992,13 @@ title = "Classic drawing, without the graphics pipeline"
 cases = ["D9"]
 args = ["/w:1600", "/h:900", "--set=rustytsc graphics pipeline:i:0"]
 
+[[session]]
+id = "vnc-desktop"
+title = "A VNC desktop in a 1280×800 window: the picture, input, the clipboard, sizes"
+protocol = "vnc"
+cases = ["V2", "V3", "V4", "V5", "V6", "V7"]
+args = ["/w:1280", "/h:800", "--allow=clipboard", "--debug=vnc"]
+
 # In part unattended: on our own test server, scripts/classic-smoke.sh draws with planar
 # bitmaps (32 bpp) and interleaved ones (24 and 16 bpp) with the graphics pipeline off,
 # and checks the picture 1:1, every pixel, at the start and after each resize (smaller,
@@ -2485,6 +2497,361 @@ expect = [
     { see = "The copy comes in without asking a password: Mine is back.", do = ["☰ › Import Files… › the copy (in local/livetest/directory-data/rustytsc); Keep Both."], then = ["Close the manager."] },
 ]
 require_log = ["before: rustytsc --import=", "1 connection added."]
+
+# --- VNC servers (docs/PROTOCOLS-PLAN.md, V5) --------------------------------------------
+# `protocol = "vnc"`: the runner asks for a VNC server apart from the RDP computer, and
+# what it is; a case that requires `vnc-KIND` (apple, realvnc, tightvnc, ultravnc, gnome,
+# qemu, tigervnc) runs only on a server of that kind. Their files are .rustytsc ones, as
+# the app saves a VNC connection. With no VNC server entered they are skipped.
+# Unattended, against Xvnc and x11vnc on this machine: scripts/vnc-smoke.sh (the session:
+# each way to sign in that Xvnc has, sizes, keys, the clipboard, the pointer, monitors,
+# the settings), scripts/rfb-servers.sh (the crate) and scripts/launcher-smoke.sh's V4
+# (the app). These cases are for what other servers do: their sign-ins, their pictures,
+# their keyboards.
+
+# The runner's own VNC path, with nobody: an Xvnc it starts on this machine (`test_server`
+# with the protocol). Skipped where TigerVNC isn't installed.
+[[case]]
+id = "V1"
+area = "vnc"
+title = "The runner's VNC case signs in to its own Xvnc"
+group = "vnc-test-server"
+protocol = "vnc"
+test_server = true
+args = ["/w:1024", "/h:768", "--debug=vnc"]
+require_log = ["vnc: reached {host}", "the server asks for a password (security type 2)", "signed in to the remote computer", "vnc: this session is not encrypted"]
+auto = true
+expect = ["It signs in with the test server's password; the log says the session isn't encrypted."]
+
+[[case]]
+id = "V2"
+area = "vnc"
+title = "A VNC server signs in, and the window says how safe the session is"
+require_log = ["vnc: reached", "signed in to the remote computer"]
+expect = [
+    "The server's desktop shows in a window, whole: nothing cut off, nothing black.",
+    "Not encrypted (a VNC password, Apple's sign-in): the title begins \"Not encrypted\".",
+    "Encrypted (TLS, RealVNC's RSA-AES): the title begins with the server's address.",
+]
+
+[[case]]
+id = "V3"
+area = "vnc"
+title = "The picture keeps up and stays exact"
+expect = [
+    { see = "The window follows without trails; text is sharp once it stops.", do = ["On the server's desktop, drag a window around, then scroll a long page."] },
+    "Colours are right: red isn't blue, a photo or gradient has no bands or blocks.",
+    { see = "It plays without the picture falling seconds behind.", do = ["Play a video or an animation there for half a minute."] },
+]
+
+[[case]]
+id = "V4"
+area = "vnc"
+title = "The pointer and the keys arrive as they are here"
+expect = [
+    { see = "Each lands at the pointer's tip.", do = ["Click, double-click and right-click on small things; turn the wheel over a long page."] },
+    { see = "Letters, capitals, digits and symbols are those of your layout.", do = ["In a text editor there, type a line with Shift and AltGr characters."] },
+    "A dead key and a letter make the accented letter (é), where your layout has dead keys.",
+    { see = "It is on there once: capitals, then small letters again.", do = ["Press Caps Lock, type, press it again, type."] },
+    { see = "They act on the server's desktop: select all, copy.", do = ["Ctrl+A, then Ctrl+C in the editor."] },
+]
+
+[[case]]
+id = "V5"
+area = "vnc"
+title = "Text copies both ways"
+expect = [
+    { see = "It pastes here as it was.", do = ["Copy a line of text on the server; paste it into a local editor."] },
+    { see = "It pastes there as it was.", do = ["Copy a line here; paste it on the server."] },
+    { see = "Accents arrive. Other scripts too where the server has the wider clipboard, else as \"?\".", do = ["Both ways again, with \"déjà vu – 日本\"."] },
+]
+
+[[case]]
+id = "V6"
+area = "vnc"
+title = "The window's size: the desktop follows, or is scaled"
+expect = [
+    { see = "The desktop takes the window's size, or keeps its own and is scaled to fit.", do = ["Drag an edge; maximize; restore."] },
+    "Either way nothing is cut off, and a click still lands where you point.",
+    { see = "Full screen and back: the same rule, and the connection bar shows at the top edge.", do = ["Ctrl+Alt+Enter, twice."] },
+]
+
+[[case]]
+id = "V7"
+area = "vnc"
+title = "The pointer takes the server's shapes"
+expect = [
+    { see = "It changes there: a text bar, resize arrows, a hand.", do = ["Move over text, a window's edge and a link on the server's desktop."] },
+    "One pointer only: no second one drawn in the picture, trailing behind yours.",
+]
+
+# In part unattended: scripts/vnc-smoke.sh (Xvnc's refusal). Here, the server's own words
+# for it, and that nothing is asked again when the password came from elsewhere.
+[[case]]
+id = "V8"
+area = "vnc"
+title = "A wrong VNC password is refused, with the server's reason"
+group = "vnc-wrong-password"
+protocol = "vnc"
+args = ["--debug=vnc"]
+credentials = "wrong-first"
+require_log = ["vnc: the server didn't accept the sign-in"]
+forbid_log = ["signed in to the remote computer"]
+exit = "nonzero"
+auto = true
+expect = ["It ends without connecting, saying the server didn't accept the sign-in."]
+
+[[case]]
+id = "V9"
+area = "vnc"
+title = "A VNC password typed: wrong, asked again, then right"
+group = "vnc-password-typed"
+protocol = "vnc"
+args = ["/w:1280", "/h:800", "--debug=vnc"]
+credentials = "prompt"
+require_log = ["vnc: the server didn't accept the sign-in", "asking again", "signed in to the remote computer"]
+auto = true
+attended = true
+expect = [
+    { see = "It asks for what the server wants: a password, or a name and a password.", do = ["Type a wrong password (n to remembering it)."] },
+    { see = "It says the server didn't accept it, and asks again.", do = ["Type the right one (n again)."] },
+    "It connects.",
+]
+
+[[case]]
+id = "V10"
+area = "vnc"
+title = "View only: nothing of yours is sent"
+group = "vnc-view-only"
+protocol = "vnc"
+rdp = { "vnc view only" = "i:1" }
+args = ["/w:1280", "/h:800", "--allow=clipboard"]
+require_log = ["vnc: view only: nothing typed, clicked or copied here is sent"]
+expect = [
+    "The title begins \"View only\".",
+    { see = "Nothing happens there: no click, no key.", do = ["Click and type in the window."] },
+    { see = "The window shows it: the picture still comes.", do = ["Change something on the server itself, or from another viewer."] },
+]
+
+# What the server can do decides: both ends are right. Unattended for Xvnc (TLS without
+# a certificate passes 1; RA2 and X509 pass 2): the crate's tests.
+[[case]]
+id = "V11"
+area = "vnc"
+title = "Encryption required: an encrypted session, or none"
+group = "vnc-encryption-required"
+protocol = "vnc"
+rdp = { "vnc security" = "i:1" }
+args = ["/w:1280", "/h:800", "--debug=vnc"]
+forbid_log = ["vnc: this session is not encrypted"]
+exit = "any"
+terminal = true
+expect = [
+    "A server with TLS or RSA-AES: it connects, the title without \"Not encrypted\".",
+    "A server with a VNC password alone: \"no way to sign in that both sides accept\", and why.",
+    { see = "It never connects without encryption.", do = ["Close the window if one opened."] },
+]
+
+[[case]]
+id = "V12"
+area = "vnc"
+title = "The VNC server ends the session"
+group = "vnc-server-ends"
+protocol = "vnc"
+args = ["/w:1280", "/h:800", "--debug=vnc"]
+require_log = ["vnc: ended: Server"]
+exit = "any"
+terminal = true
+expect = [
+    { see = "The window closes within seconds, by itself.", do = ["Once connected, stop the VNC server, or disconnect this viewer on the server."] },
+    "No window is left behind, and nothing connects again.",
+]
+
+[[case]]
+id = "V13"
+area = "vnc"
+title = "A VNC desktop on all your monitors"
+group = "vnc-all-monitors"
+protocol = "vnc"
+requires = ["monitors2"]
+rdp = { "screen mode id" = "i:2", "use multimon" = "i:1", "selectedmonitors" = "s:{monitors}" }
+args = ["--debug=vnc"]
+expect = [
+    "A server that takes a layout (TigerVNC): one screen for each monitor, each at its size.",
+    "A server with screens of its own: each on one of your monitors, scaled to fit.",
+    "A server with one screen: on one monitor, scaled; the others keep your desktop.",
+    { see = "It lands on the monitor and the spot you clicked.", do = ["Click on each monitor."] },
+]
+
+# In part unattended: scripts/launcher-smoke.sh (V3: a link asks first; V4: a tab, the
+# password in the app, the tab's sign and the window's title, against Xvnc).
+[[case]]
+id = "V14"
+area = "vnc"
+title = "A vnc:// link in the app: asked first, then a session window"
+group = "vnc-link-in-the-app"
+protocol = "vnc"
+requires = ["launcher"]
+launcher = true
+no_connect = true
+args = ["vnc://{host}"]
+credentials = "prompt"
+require_log = ["session 1: asks before connecting an untrusted file", "session 1: connected"]
+expect = [
+    "\"Connect to …?\" names the server, with the clipboard off: a link is someone else's.",
+    { see = "The password is asked for in a dialog, with a warning if the session isn't encrypted.", do = ["Switch the clipboard on there, then Connect."] },
+    { see = "The desktop shows; such a session's title begins \"Not encrypted\".", do = ["Type the server's password."] },
+    { see = "Text copies both ways, as you allowed.", do = ["Copy a line each way."], then = ["Close the session window."] },
+]
+
+# No server: nothing connects. The formats were written from the viewers' documentation
+# and TigerVNC's and Remmina's own code; this is the check against a real file of each.
+[[case]]
+id = "V15"
+area = "vnc"
+title = "Another viewer's .vnc file: opened, and imported"
+group = "vnc-viewer-file"
+requires = ["launcher"]
+launcher = true
+no_connect = true
+args = ["--manager"]
+env = { XDG_DATA_HOME = "local/livetest/directory-data" }
+expect = [
+    { see = "It comes in as a connection with a \"VNC\" label and the server's address.", do = ["Save a connection as a .vnc file in RealVNC Viewer, TightVNC, UltraVNC or TigerVNC.", "In the manager: ☰ › Import Files… › that file."] },
+    "Its editor shows the viewer's settings we have (view only, quality, full screen).",
+    "No password came with it; the notes say what was left out.",
+    { see = "It opens in the dialog as a new VNC connection, the file unchanged.", do = ["☰ › New Connection Dialog; there ☰ › Open… › the same file."], then = ["Close the dialog and the manager."] },
+]
+
+# The desktop's part: its entry takes vnc:// links and .rustytsc files (data/*.desktop,
+# the MIME type). The link reaches the rustytsc the runner started, as U7's command line.
+[[case]]
+id = "V16"
+area = "vnc"
+title = "A vnc:// link and a .rustytsc file opened from the desktop"
+group = "vnc-from-the-desktop"
+protocol = "vnc"
+requires = ["launcher", "desktop-entry"]
+launcher = true
+shared_instance = true
+no_connect = true
+credentials = "prompt"
+require_log = ["session 1: connected"]
+expect = [
+    { see = "rustytsc asks \"Connect to …?\" for it, naming the server.", do = ["With the dialog open, in another terminal (the VNC server's address):", "$ xdg-open vnc://ADDRESS"] },
+    { see = "It connects.", do = ["Connect; type the password."], then = ["Close the session window."] },
+    { see = "The file manager shows it as a rustytsc connection, not a text file.", do = ["In the dialog: the server in Computer, Protocol VNC; ☰ › Save As… desk.rustytsc."] },
+    { see = "It opens with rustytsc and connects.", do = ["Double-click the file in the file manager."], then = ["Close the session window and the dialog."] },
+]
+
+# --- One kind of VNC server each (skipped on the others) --------------------------------
+
+[[case]]
+id = "V17"
+area = "vnc"
+title = "macOS Screen Sharing: the Mac's account signs in"
+group = "vnc-macos"
+protocol = "vnc"
+requires = ["vnc-apple"]
+args = ["/w:1440", "/h:900", "--allow=clipboard", "--debug=vnc"]
+require_log = ["the server asks for a name and a password", "signed in to the remote computer", "vnc: this session is not encrypted"]
+expect = [
+    "It signs in with the Mac account's name and password; the title begins \"Not encrypted\".",
+    "The Mac's desktop is whole and sharp, scaled to the window (a Mac keeps its own size).",
+    { see = "Command shortcuts work: the Super (Windows) key is Command, Alt is Option.", do = ["In TextEdit: type a line, Super+A, Super+C, Super+V."] },
+    { see = "The accented letters of your layout arrive.", do = ["Type é and ü."] },
+    "The pointer takes the Mac's shapes, or stays an arrow: never two pointers.",
+]
+
+[[case]]
+id = "V18"
+area = "vnc"
+title = "RealVNC Server: its key is shown, and the session is encrypted"
+group = "vnc-realvnc"
+protocol = "vnc"
+requires = ["vnc-realvnc"]
+args = ["/w:1280", "/h:800", "--allow=clipboard", "--debug=vnc"]
+require_log = ["the server shows an RSA key of", "signed in to the remote computer"]
+forbid_log = ["vnc: this session is not encrypted"]
+expect = [
+    "Before it signs in, the server's key shows: its size and fingerprints, to accept or refuse.",
+    { see = "It signs in: the server's VNC password, or its system account.", do = ["Accept the key."] },
+    "The title begins with the server's address: no \"Not encrypted\".",
+    "The picture, the keys and text copied both ways work as on any server.",
+]
+
+[[case]]
+id = "V19"
+area = "vnc"
+title = "TightVNC Server on Windows: its password, its picture"
+group = "vnc-tightvnc"
+protocol = "vnc"
+requires = ["vnc-tightvnc"]
+rdp = { "vnc quality" = "i:6" }
+args = ["/w:1280", "/h:800", "--allow=clipboard", "--debug=vnc"]
+require_log = ["the server asks for a password (security type 2)", "signed in to the remote computer", "vnc: this session is not encrypted"]
+expect = [
+    "It signs in with the server's password; the title begins \"Not encrypted\".",
+    { see = "Text is sharp; a photo is a little soft (JPEG at quality 6) but whole, no blocks left.", do = ["Open a photo and a text window on the server."] },
+    "The desktop keeps Windows' size and is scaled to the window.",
+    { see = "Windows' own shortcuts reach it full screen: Alt+Tab switches windows there.", do = ["Ctrl+Alt+Enter, then Alt+Tab."], then = ["Ctrl+Alt+Enter again."] },
+    "Text copies both ways; letters outside Latin-1 may arrive as \"?\".",
+]
+
+[[case]]
+id = "V20"
+area = "vnc"
+title = "UltraVNC Server: a VNC password, or a Windows account"
+group = "vnc-ultravnc"
+protocol = "vnc"
+requires = ["vnc-ultravnc"]
+args = ["/w:1280", "/h:800", "--allow=clipboard", "--debug=vnc"]
+require_log = ["signed in to the remote computer"]
+expect = [
+    "With \"VNC Password\" on the server: its password alone signs in.",
+    "With \"MS-Logon\" on the server: a Windows account's name and password sign in.",
+    "The title begins \"Not encrypted\" (UltraVNC's encryption plugins aren't spoken).",
+    "The picture is whole and exact; the keys and text copied both ways work.",
+]
+
+[[case]]
+id = "V21"
+area = "vnc"
+title = "GNOME Remote Desktop over VNC"
+group = "vnc-gnome"
+protocol = "vnc"
+requires = ["vnc-gnome"]
+args = ["/w:1280", "/h:800", "--allow=clipboard", "--debug=vnc"]
+require_log = ["signed in to the remote computer"]
+expect = [
+    "It signs in with the password set in GNOME's settings.",
+    "With its TLS on, the title has no \"Not encrypted\"; without, it begins with it.",
+    "GNOME's desktop is whole; windows move without trails.",
+    { see = "Keys arrive as GNOME's layout has them, the Super key opening the overview.", do = ["Type a line in a text editor there; press Super full screen."] },
+    "Text copies both ways.",
+]
+
+# QEMU takes keys by scancode (its key event): the guest's own layout decides what a key
+# types. A display with no password needs "vnc allow none", which only your own file may
+# set: --trust-file stands in for it.
+[[case]]
+id = "V22"
+area = "vnc"
+title = "A QEMU or Proxmox console: keys by scancode, the guest's sizes"
+group = "vnc-qemu"
+protocol = "vnc"
+requires = ["vnc-qemu"]
+rdp = { "vnc allow none" = "i:1" }
+args = ["/w:1280", "/h:800", "--trust-file", "--debug=vnc"]
+consent = true
+require_log = ["signed in to the remote computer"]
+expect = [
+    "It connects, with the display's password or none (QEMU's -vnc, or Proxmox's args: -vnc).",
+    { see = "Each key is the one pressed, in the guest's layout: no doubled or missing letters.", do = ["In the guest, type a line with capitals, digits and symbols."] },
+    { see = "The guest's lights follow: capitals, then small letters.", do = ["Caps Lock, type, Caps Lock, type."] },
+    { see = "The window's picture takes the new size, nothing cut off.", do = ["Change the guest's resolution (or reboot it through the boot screens)."] },
+    "The pointer lands where you click (a guest with a tablet device); never two pointers apart.",
+]
 
 # --- The hardware decoder failing mid-stream (review 2026-12-20 #74). Last: it resets the
 # GPU, which may disturb the desktop. Nothing unattended: only a real failure of the

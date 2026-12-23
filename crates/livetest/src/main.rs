@@ -19,7 +19,7 @@
 //! `docs/live-results`. Monitors come from `RUSTYTSC_LIVE_MONITORS` (ids, comma-separated;
 //! all when unset). It exits 1 if a case failed or the test server didn't start.
 //! `RUSTYTSC_LIVE_PORT` moves the test server off 33890 (either kind of run), so a smoke
-//! run can go on beside another.
+//! run can go on beside another; `RUSTYTSC_LIVE_VNC_PORT` moves the VNC one off 5975.
 //!
 //! `livetest check`: parse the catalogue and report problems (no connection).
 
@@ -865,7 +865,8 @@ fn launch(case: &Case, target: &Target, file: &Path, log: &Path, account: &str, 
     // Credentials through a pipe on descriptor 3 (read once by the session).
     if case.credentials == "normal" || case.credentials == "wrong-first" {
         let (r, w) = pipe()?;
-        let wrong = Zeroizing::new(format!("{password}-wrong"));
+        // VNC's own sign-in reads a password's first eight characters: the wrong part first.
+        let wrong = Zeroizing::new(if case.is_vnc() { format!("wrong-{password}") } else { format!("{password}-wrong") });
         let pw = if case.credentials == "wrong-first" { wrong.as_str() } else { password };
         let payload = Zeroizing::new(format!("{account}\n{pw}\n"));
         let n = unsafe { libc::write(w, payload.as_ptr().cast(), payload.len()) };
@@ -1074,7 +1075,8 @@ fn run(args: &[String]) -> Result<usize, String> {
     UNATTENDED.store(opts.unattended, std::sync::atomic::Ordering::Relaxed);
     testserver::check_port()?;
     let mut catalogue = Catalogue::load(Path::new(CATALOGUE))?;
-    catalogue.fill_test_server_logs(&testserver::TestServer::host());
+    testserver::check_vnc_port()?;
+    catalogue.fill_test_server_logs(&testserver::TestServer::host(), &testserver::Xvnc::host());
     catalogue.fill_steps(&std::env::current_dir().map_err(|e| e.to_string())?);
     let catalogue = catalogue;
     let work = PathBuf::from(WORK);
@@ -1111,7 +1113,9 @@ fn run(args: &[String]) -> Result<usize, String> {
     let units = catalogue.units();
     let picked: Vec<&Case> = units.iter().flat_map(|u| u.cases.iter().copied()).filter(|c| chosen(c)).collect();
     let remote = picked.iter().any(|c| c.needs_host());
-    let local = picked.iter().any(|c| c.needs_test_server());
+    let vnc = picked.iter().any(|c| c.needs_vnc_server());
+    let local = picked.iter().any(|c| c.needs_sample_server());
+    let xvnc = picked.iter().any(|c| c.needs_xvnc());
     let multi = picked.iter().any(|c| c.needs_monitors());
     if picked.is_empty() {
         return Err("no case to run (check --only and --area; --unattended runs only automatic cases that need no remote computer)".into());
@@ -1131,9 +1135,13 @@ fn run(args: &[String]) -> Result<usize, String> {
         }
         (host, gateway, account, password)
     } else {
-        say(if local { "These cases connect to the test server on this machine: no computer or account needed." } else { "These cases don't connect: no computer or account needed." });
+        if !vnc {
+            say(if local || xvnc { "These cases connect to the test server on this machine: no computer or account needed." } else { "These cases don't connect: no computer or account needed." });
+        }
         (String::new(), None, String::new(), Zeroizing::new(String::new()))
     };
+    // The VNC cases' server, apart from the RDP computer. None is fine: they are skipped.
+    let vnc_server = if vnc { ask_vnc_server()? } else { None };
     // The test server, for the cases marked so; if it can't start, they're skipped.
     let server = if local {
         match testserver::TestServer::start(&work) {
@@ -1145,6 +1153,25 @@ fn run(args: &[String]) -> Result<usize, String> {
             Err(e) if opts.unattended => return Err(format!("the test server didn't start: {e}")),
             Err(e) => {
                 say(&format!("The test server didn't start: {e}. Its cases are skipped."));
+                Err(e)
+            }
+        }
+    } else {
+        Err("not needed".to_string())
+    };
+
+    // The VNC test server, the same way. An Xvnc isn't ours to build: on a machine
+    // without one its cases are skipped, except where SMOKE_REQUIRE_XVNC says the machine
+    // has it (CI's runner: scripts/smoke.sh --ci), as the smoke scripts do.
+    let xvnc_server = if xvnc {
+        match testserver::Xvnc::start(&work) {
+            Ok(s) => {
+                say(&format!("VNC test server: TigerVNC's Xvnc on {} (log: {WORK}/vnc-test-server.log).", testserver::Xvnc::host()));
+                Ok(s)
+            }
+            Err(e) if opts.unattended && std::env::var_os("SMOKE_REQUIRE_XVNC").is_some_and(|v| !v.is_empty()) => return Err(format!("the VNC test server didn't start: {e}")),
+            Err(e) => {
+                say(&format!("The VNC test server didn't start: {e}. Its cases are skipped."));
                 Err(e)
             }
         }
@@ -1168,10 +1195,22 @@ fn run(args: &[String]) -> Result<usize, String> {
     let monitors: Vec<u32> = if pick.trim().is_empty() { ids.clone() } else { pick.split(',').filter_map(|s| s.trim().parse().ok()).filter(|i| ids.contains(i)).collect() };
     let chosen_lines: Vec<String> = list.iter().filter(|l| l.split(':').next().and_then(|s| s.trim().parse::<u32>().ok()).is_some_and(|i| monitors.contains(&i))).cloned().collect();
 
-    let caps = capabilities(monitors.len(), gateway.is_some())?;
+    let mut caps = capabilities(monitors.len(), gateway.is_some())?;
     say("\nThis machine:");
     for (n, ok, why) in &caps {
         say(&format!("  {n:<17} {} ({why})", if *ok { "yes" } else { "no " }));
+    }
+    // What the VNC server was said to be, for the cases that are one kind's.
+    if vnc {
+        let kind = vnc_server.as_ref().and_then(|s| s.kind);
+        caps.extend(cases::VNC_KINDS.iter().map(|(name, words)| {
+            let why = match kind {
+                Some(k) if k == *name => format!("the VNC server is {words}"),
+                Some(_) => format!("the VNC server isn't {words}"),
+                None => format!("the VNC server wasn't said to be {words}"),
+            };
+            (format!("vnc-{name}"), kind == Some(*name), why)
+        }));
     }
     // A throwaway certificate for the signed-file cases (made fresh each run, never stored).
     let signer = Some(rdpfile::sign::self_signed("rustytsc live test")?);
@@ -1193,7 +1232,20 @@ fn run(args: &[String]) -> Result<usize, String> {
         say(&format!("Added {}: {} runs after it.\n", case.id, for_whom.join(", ")));
     }
 
-    let ctx = Ctx { target: &target, local_target: &local_target, work: &work, account: &account, password: &password, state: &state, total, launch };
+    let vnc_target = Target { host: vnc_server.as_ref().map(|s| s.host.clone()).unwrap_or_default(), gateway: None, ..target.clone() };
+    let xvnc_target = Target { host: testserver::Xvnc::host(), gateway: None, ..target.clone() };
+    let ctx = Ctx {
+        target: &target,
+        local_target: &local_target,
+        vnc: vnc_server.as_ref().map(|s| (&vnc_target, s.user.as_str(), s.password.as_str())),
+        xvnc: xvnc_server.as_ref().ok().map(|_| &xvnc_target),
+        work: &work,
+        account: &account,
+        password: &password,
+        state: &state,
+        total,
+        launch,
+    };
     let mut n = 0;
     for (g, unit) in units.iter().enumerate() {
         let mut todo = Vec::new();
@@ -1211,10 +1263,18 @@ fn run(args: &[String]) -> Result<usize, String> {
                     None => Some((r.clone(), "unknown capability".into())),
                 })
                 .collect();
-            if case.needs_test_server() {
+            if case.needs_sample_server() {
                 if let Err(e) = &server {
                     missing.push(("the test server".into(), e.clone()));
                 }
+            }
+            if case.needs_xvnc() {
+                if let Err(e) = &xvnc_server {
+                    missing.push(("the VNC test server".into(), e.clone()));
+                }
+            }
+            if case.needs_vnc_server() && vnc_server.is_none() {
+                missing.push(("a VNC server".into(), "none was entered".into()));
             }
             missing.extend(unmet_prerequisites(case, &done));
             if !missing.is_empty() && !opts.force.contains(&case.id.to_ascii_uppercase()) {
@@ -1263,6 +1323,10 @@ fn run(args: &[String]) -> Result<usize, String> {
     // never with the password.
     let secrets = sanitize::Secrets::new(&host, gateway.as_deref(), &account).with_password(&password).with_local();
     let secrets = if host.is_empty() { secrets } else { secrets.with_addresses(&host) };
+    let secrets = match &vnc_server {
+        Some(s) => secrets.with_vnc(&s.host, &s.user).with_vnc_addresses(&s.host).with_password(&s.password),
+        None => secrets,
+    };
     let secrets = match gateway.as_deref() {
         Some(g) => secrets.with_gateway_addresses(g),
         None => secrets,
@@ -1303,6 +1367,11 @@ struct Ctx<'a> {
     target: &'a Target,
     /// For the cases marked `test_server`.
     local_target: &'a Target,
+    /// For the VNC cases: the server you named (none: they are skipped), with its user
+    /// name and password.
+    vnc: Option<(&'a Target, &'a str, &'a str)>,
+    /// For the VNC cases marked `test_server`: the Xvnc on this machine, if it runs.
+    xvnc: Option<&'a Target>,
     work: &'a Path,
     account: &'a str,
     password: &'a str,
@@ -1310,6 +1379,58 @@ struct Ctx<'a> {
     total: usize,
     /// How a group's session starts: [`launch`] (the tests give one that fails).
     launch: Launcher,
+}
+
+impl Ctx<'_> {
+    /// Where `case` connects, and the account and password it signs in with.
+    fn endpoint(&self, case: &Case) -> Result<(&Target, &str, &str), String> {
+        // The session's pipe takes a name and a password; a server that asks for a
+        // password alone never sees the name.
+        fn named(user: &str) -> &str {
+            if user.is_empty() { "vnc" } else { user }
+        }
+        match (case.is_vnc(), case.test_server) {
+            (false, false) => Ok((self.target, self.account, self.password)),
+            (false, true) => Ok((self.local_target, testserver::ACCOUNT, testserver::PASSWORD)),
+            (true, false) => self.vnc.map(|(t, user, password)| (t, named(user), password)).ok_or_else(|| "no VNC server was entered".to_string()),
+            (true, true) => self.xvnc.map(|t| (t, named(""), testserver::VNC_PASSWORD)).ok_or_else(|| "the VNC test server isn't running".to_string()),
+        }
+    }
+}
+
+/// The VNC server asked for: its address, what it was said to be (one of
+/// `cases::VNC_KINDS`), and what to sign in with (either may be empty).
+struct VncServer {
+    host: String,
+    kind: Option<&'static str>,
+    user: String,
+    password: Zeroizing<String>,
+}
+
+/// Ask for the VNC cases' server. An empty address is none: its cases are skipped.
+fn ask_vnc_server() -> Result<Option<VncServer>, String> {
+    let host = ask("VNC server, for the VNC cases (host or host:port; Enter for none): ", true)?;
+    if host.is_empty() {
+        say("No VNC server: its cases are skipped.");
+        return Ok(None);
+    }
+    say("What it is (some cases are one kind's):");
+    for (name, words) in cases::VNC_KINDS {
+        say(&format!("  {name:<9} {words}"));
+    }
+    let kind = loop {
+        let typed = ask("Which (Enter for another kind): ", true)?;
+        if typed.is_empty() {
+            break None;
+        }
+        match cases::VNC_KINDS.iter().find(|(k, _)| k.eq_ignore_ascii_case(&typed)) {
+            Some((k, _)) => break Some(*k),
+            None => say("One of the names above, or Enter."),
+        }
+    };
+    let user = ask("Its user name (Enter where it asks for a password alone): ", true)?;
+    let password = ask_wiped("Its password (Enter for none): ", false)?;
+    Ok(Some(VncServer { host, kind, user, password }))
 }
 
 /// [`launch`]'s shape: case, target, its file, its log, account and password.
@@ -1375,9 +1496,7 @@ fn run_group(ctx: &Ctx, unit: &cases::Unit, todo: &[(usize, &Case)], done: &mut 
             if launched {
                 say("  (The session had ended: connecting again for the rest of the group.)");
             }
-            let (target, account, password) =
-                if case.test_server { (ctx.local_target, testserver::ACCOUNT, testserver::PASSWORD) } else { (ctx.target, ctx.account, ctx.password) };
-            match case.write(target, ctx.work).and_then(|file| (ctx.launch)(case, target, &file, &log, account, password)) {
+            match ctx.endpoint(case).and_then(|(target, account, password)| case.write(target, ctx.work).and_then(|file| (ctx.launch)(case, target, &file, &log, account, password))) {
                 Ok(r) => {
                     running = Some(r);
                     launched = true;
@@ -1770,7 +1889,29 @@ mod tests {
             assert!(file.exists(), "the file is written first");
             Err("the case's preparation (rustytsc --import) failed: no".into())
         }
-        let ctx = super::Ctx { target: &target, local_target: &target, work: &work, account: "", password: "", state: &state, total: 3, launch: failing };
+        // Where each kind of case connects, and what it signs in with.
+        let kinds = "[[case]]\nid=\"R\"\narea=\"a\"\ntitle=\"t\"\ngroup=\"r\"\nexpect=[\"p\"]\n\
+                     [[case]]\nid=\"S\"\narea=\"a\"\ntitle=\"t\"\ngroup=\"s\"\ntest_server=true\nexpect=[\"p\"]\n\
+                     [[case]]\nid=\"V\"\narea=\"a\"\ntitle=\"t\"\ngroup=\"v\"\nprotocol=\"vnc\"\nexpect=[\"p\"]\n\
+                     [[case]]\nid=\"W\"\narea=\"a\"\ntitle=\"t\"\ngroup=\"w\"\nprotocol=\"vnc\"\ntest_server=true\nexpect=[\"p\"]\n";
+        let kinds = super::cases::Catalogue::parse(kinds).unwrap();
+        let at = |host: &str| super::cases::Target { host: host.into(), ..Default::default() };
+        let (sample, mac, xvnc) = (at("127.0.0.1:33890"), at("mac.invalid:5901"), at("127.0.0.1:5975"));
+        let mut ctx = super::Ctx { target: &target, local_target: &sample, vnc: Some((&mac, "", "apple-pw")), xvnc: Some(&xvnc), work: &work, account: "CORP\\alice", password: "pc-pw", state: &state, total: 4, launch: failing };
+        let ends = |ctx: &super::Ctx| kinds.cases.iter().map(|c| ctx.endpoint(c).map(|(t, user, password)| format!("{} {user} {password}", t.host))).collect::<Vec<_>>();
+        // A VNC server asked for with no name gets the pipe's stand-in for one.
+        assert_eq!(
+            ends(&ctx),
+            [Ok("pc.invalid CORP\\alice pc-pw".to_string()), Ok("127.0.0.1:33890 rustytsc-test test-server".into()), Ok("mac.invalid:5901 vnc apple-pw".into()), Ok("127.0.0.1:5975 vnc xvnctest".into())]
+        );
+        ctx.vnc = Some((&mac, "carol", "apple-pw"));
+        assert_eq!(ends(&ctx)[2], Ok("mac.invalid:5901 carol apple-pw".into()));
+        // Without its server a VNC case starts nothing (and never falls back on the
+        // remote computer or its account).
+        (ctx.vnc, ctx.xvnc) = (None, None);
+        assert!(ends(&ctx)[2].is_err() && ends(&ctx)[3].is_err() && ends(&ctx)[0].is_ok());
+
+        let ctx = super::Ctx { target: &target, local_target: &target, vnc: None, xvnc: None, work: &work, account: "", password: "", state: &state, total: 3, launch: failing };
         let mut done = Vec::new();
         for unit in catalogue.units() {
             let todo: Vec<(usize, &super::Case)> = unit.cases.iter().enumerate().map(|(i, c)| (i + 1, *c)).collect();
