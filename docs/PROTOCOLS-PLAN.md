@@ -1731,7 +1731,8 @@ what builds on what: the measured link first, the figures last):
     wheel; back to a place). The strict server's own rules, each broken once by hand.
     `scripts/vnc-smoke.sh` (193 checks, three new): the two side buttons pressed in
     the app's session, by the server's version (nothing arrives on 1.13, buttons 8
-    and 9 from 1.15 on), and the left button after them.
+    and 9 from 1.15 on), and the left button after them. The whole suite,
+    `scripts/smoke.sh --jobs 4`: all 20 scripts pass.
   - **Not checked:** a server that has the second mask (TigerVNC 1.15 or later:
     live case V28), and QEMU (none on this machine: live case V29). With QEMU's
     relative mouse and a guest that draws its pointer through the "Cursor" encoding,
