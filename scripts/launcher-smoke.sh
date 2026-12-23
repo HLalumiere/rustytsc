@@ -1235,6 +1235,24 @@ banner_above() {
     check "$ID: $1: the banner ends above the dialog's rows" \
         $PIX "$W/$ID/$1.ppm" near $(( x + 12 )) $(( by1 + 3 )) $(( x + w - 12 )) $(( by1 + 9 )) $bg 2 0.99
 }
+# footer_whole NAME: the dialog's last line (the version and the links) is in the window
+# with its margin under it, in a full-size picture NAME: something is drawn in the band
+# where it stands, and the band under it, the content's bottom margin, is the window's
+# background. With the content laid out higher than the window (as it was beside the
+# banner once that had its place in it: at the height of the banner's three lines, where
+# it took one) the line stood in its own margin or fell out of the window.
+footer_whole() {
+    local x y w h bg
+    read -r x y w h <<< "$(rect_of '^rustytsc - Remote Desktop Connection$')"
+    ppm "$1"
+    bg=$($PIX "$W/$ID/$1.ppm" at $(( x + 8 )) $(( y + h / 2 )))
+    # shellcheck disable=SC2086
+    check "$ID: $1: the dialog's last line is in the window" \
+        $PIX "$W/$ID/$1.ppm" far $(( x + w / 4 )) $(( y + h - 38 )) $(( x + 3 * w / 4 )) $(( y + h - 16 )) $bg 40 100
+    # shellcheck disable=SC2086
+    check "$ID: $1: with its margin under it" \
+        $PIX "$W/$ID/$1.ppm" near $(( x + w / 4 )) $(( y + h - 14 )) $(( x + 3 * w / 4 )) $(( y + h - 4 )) $bg 2 0.99
+}
 case_U1() {
     case_dirs U1 no-certificate
     # No user name: the account question starts in User name.
@@ -1251,6 +1269,8 @@ case_U1() {
     banner_above 1-dialog
     alt 24; sleep 1.5
     picture 2-options
+    # Beside the options the banner is one line, and the content is as high as the window.
+    footer_whole 2-options
     alt 24; sleep 1
     again=$(rect_of '^rustytsc - Remote Desktop Connection$')
     [ "${again#* * }" = "${first#* * }" ] && pass "U1: the options shown and hidden, the dialog has its first size (${first#* * })" \
