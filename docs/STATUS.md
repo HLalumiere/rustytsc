@@ -47,7 +47,7 @@ Open from the security audit of 2026-12-02 ([archive](archive/STATUS-REVIEWS.md#
 ## VNC ahead of the others: V6 (begun 2026-12-22)
 The sixth phase of [PROTOCOLS-PLAN.md](PROTOCOLS-PLAN.md), in eight steps listed there under "V6", each a branch and a patch merge of its own.
 - **Step 1, pacing, is built on the branch v6-pacing (not merged):** a server that has ContinuousUpdates (TigerVNC) sends its updates as they come, with no request for each; it is held to what the window shows by what we read (three frames may wait to be shown), and sends nothing off screen. The trip there and back is measured with a fence where the server has fences, and is the statistics' "round trip". Other servers are asked for each update as before.
-- **Checked:** 857 unit tests and clippy; `scripts/rfb-servers.sh` (130 checks, its new case `pacing` against Xvnc) and `scripts/vnc-smoke.sh` (175). The whole smoke suite hasn't run on the branch yet.
+- **Checked:** 857 unit tests and clippy; `scripts/smoke.sh --jobs 4`, all 20 scripts (rfb-servers 130 checks, with its new case `pacing` against Xvnc; vnc 175; launcher 276); CodeQL on the branch, no open alert.
 - **Live case V23** (group `vnc-desktop`): the round trip in the statistics, a video that doesn't fall behind, and the picture at once after a minimize. Not run.
 - **Not checked:** a slow link (step 2 brings a slowed loopback), and TurboVNC or any other server with these extensions.
 
