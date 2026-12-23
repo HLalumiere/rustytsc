@@ -538,6 +538,12 @@ impl rfb::Handler for Glue {
         trace!("bell");
     }
 
+    /// Said where anyone reads the session's lines, not only with `--debug`: with a
+    /// mouse that takes motion the remote pointer drifts from ours until ours is locked.
+    fn pointer_mode(&mut self, relative: bool) {
+        eprintln!("{}", mouse_in_words(relative));
+    }
+
     /// Tell the Wayland thread, which shows it over the desktop, and the log, in the
     /// lines an RDP session has for the same.
     fn reconnecting(&mut self, attempt: u32, most: u32, why: &str) {
@@ -568,6 +574,15 @@ impl rfb::Handler for Glue {
     fn disconnected(&mut self, reason: EndReason) {
         trace!("ended: {}", prompt::clean(&format!("{reason:?}"), false));
         let _ = self.tx.send(Event::Ended(reason));
+    }
+}
+
+/// The server's word on what its mouse takes, for the log.
+fn mouse_in_words(relative: bool) -> &'static str {
+    if relative {
+        "vnc: the remote computer's mouse takes how far the pointer moved, not where it is: Ctrl+Alt+M locks the pointer to it"
+    } else {
+        "vnc: the remote computer's mouse takes the pointer's place again"
     }
 }
 
@@ -858,6 +873,12 @@ mod tests {
         assert_eq!(screens_in_words(&layout), "the server didn't take the size we asked for: its settings don't allow it");
         layout.outcome = rfb::Outcome::Failed(9);
         assert_eq!(screens_in_words(&layout), "the server didn't take the size we asked for: status 9");
+    }
+
+    #[test]
+    fn the_mouses_kind_in_words() {
+        assert!(mouse_in_words(true).contains("Ctrl+Alt+M locks the pointer"));
+        assert!(mouse_in_words(false).ends_with("the pointer's place again"));
     }
 
     #[test]

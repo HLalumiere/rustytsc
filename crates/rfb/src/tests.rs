@@ -179,7 +179,7 @@ fn a_whole_session() {
     assert_eq!(report.format(), Some(PixelFormat::BGRX));
     // The encodings, then the pseudo-encodings: the pointer's two, and the rest.
     assert_eq!(report.encodings(), Some(&[ENCODINGS, &[-314, -239][..], crate::PSEUDO].concat()[..]));
-    assert_eq!(crate::PSEUDO, [-224, -223, -308, -258, -261, -1063131698, -312, -313]);
+    assert_eq!(crate::PSEUDO, [-224, -223, -308, -258, -261, -1063131698, -312, -313, -257, -316]);
     let whole = |incremental| Message::UpdateRequest { incremental, x: 0, y: 0, width: 64, height: 48 };
     assert_eq!(
         report.messages,
@@ -909,6 +909,7 @@ fn a_misbehaving_server_is_refused_cleanly() {
         (UnaskedPseudo, "the server didn't follow the RFB protocol: a rectangle in encoding -307, which we never asked for"),
         (FenceHuge, "the server didn't follow the RFB protocol: a fence with 65 bytes, where 64 are the most"),
         (PseudoWithoutRectangle, "the server didn't follow the RFB protocol: a rectangle of pseudo-encoding -1063131698, which has no rectangle"),
+        (PointerKind, "the server didn't follow the RFB protocol: a pointer motion change to kind 2, where 0 (motion) and 1 (place) are the two there are"),
         (CursorHuge, "the server didn't follow the RFB protocol: a pointer shape of 2000×2000 pixels, where 1024 a side is the most we take"),
         (CursorTruncated, "the server closed the connection (the pointer's shape)"),
         (
@@ -1056,6 +1057,75 @@ fn opened(stream: UnixStream) -> (Connection<UnixStream>, Canvas) {
 fn requests(report: &Report) -> Vec<(bool, u16, u16)> {
     let request = |m: &Message| if let Message::UpdateRequest { incremental, width, height, .. } = m { Some((*incremental, *width, *height)) } else { None };
     report.messages.iter().filter_map(request).collect()
+}
+
+#[test]
+fn more_buttons_and_motion_go_only_to_a_server_that_takes_them() {
+    let server = Server {
+        script: vec![
+            Step::Update(vec![Draw::MoreButtons, Draw::PointerMode { relative: true }]),
+            // Said again, it is no news; then the mouse is one that takes a place again.
+            Step::Update(vec![Draw::PointerMode { relative: true }]),
+            Step::Update(vec![Draw::PointerMode { relative: false }]),
+            Step::Update(vec![]),
+        ],
+        ..Server::default()
+    };
+    let (events, report) = against(server, |stream| {
+        let (mut c, mut canvas) = opened(stream);
+        // Before any update: "back" isn't sent, its bit being the marker to a server
+        // that has a second mask and hasn't had the time to say so; "forward" has no
+        // place; and motion is for a mouse that takes it.
+        c.pointer(0x81, 3, 4).unwrap();
+        c.pointer_at(0, true, 3, 4).unwrap();
+        assert!(matches!(c.pointer_by(0, false, 1, 1), Err(Error::NotConfirmed(_))));
+        c.request_update(false).unwrap();
+        assert_eq!(frame(&mut c, &mut canvas), Some(1));
+        // An update came with no word of a second mask: the top bit is "back", as the
+        // RFC has it. (This server says so later than it should, and is believed then.)
+        c.pointer(0x80, 3, 4).unwrap();
+        c.request_update(true).unwrap();
+        let mut events = until_frame(&mut c, &mut canvas);
+        assert!(c.confirmed().extended_buttons && c.relative());
+        // The mouse takes motion now, and no place: 0x7fff is none.
+        assert!(matches!(c.pointer(0, 3, 4), Err(Error::Ours(_))));
+        c.pointer_by(0, false, 5, -7).unwrap();
+        // "Back" with the left button, "forward" with it (and more motion than the
+        // message can say), then neither: the short message again.
+        c.pointer_by(0x81, false, 0, 0).unwrap();
+        c.pointer_by(1, true, 40_000, -40_000).unwrap();
+        c.pointer_by(1, false, 0, 0).unwrap();
+        c.request_update(true).unwrap();
+        events.extend(until_frame(&mut c, &mut canvas));
+        assert!(c.relative());
+        c.request_update(true).unwrap();
+        events.extend(until_frame(&mut c, &mut canvas));
+        // A place again, kept inside the desktop, with both buttons of the second mask.
+        assert!(!c.relative());
+        c.pointer_at(0x80, true, 9999, 2).unwrap();
+        c.request_update(true).unwrap();
+        events.extend(until_frame(&mut c, &mut canvas));
+        events
+    });
+    let report = report.strict();
+    assert!(report.played);
+    assert!(matches!(&events[..], [Event::PointerMode { relative: true }, Event::PointerMode { relative: false }]), "{events:?}");
+    let pointer = |buttons, x, y| Message::Pointer { buttons, x, y };
+    let more = |buttons, more, x, y| Message::PointerMore { buttons, more, x, y };
+    let sent: Vec<Message> = report.messages.iter().filter(|m| matches!(m, Message::Pointer { .. } | Message::PointerMore { .. })).cloned().collect();
+    assert_eq!(
+        sent,
+        [
+            pointer(1, 3, 4),
+            pointer(0, 3, 4),
+            pointer(0x80, 3, 4),
+            pointer(0, 0x7fff + 5, 0x7fff - 7),
+            more(1, 1, 0x7fff, 0x7fff),
+            more(1, 2, 0xfffe, 0),
+            pointer(1, 0x7fff, 0x7fff),
+            more(0, 3, 63, 2),
+        ]
+    );
 }
 
 #[test]
@@ -1418,6 +1488,9 @@ fn the_strict_server_stops_at_each_rule_broken() {
     let first = crate::client::fence(BLOCK_BEFORE, FIRST_FENCE.1);
     let with_keys = || Server { script: vec![Step::Update(vec![Draw::KeyCodes])], ..Server::default() };
     let keyed = |message: [u8; 12]| [&asks(-258)[..], &changes, &message].concat();
+    // A second mask of mouse buttons.
+    let with_buttons = || Server { script: vec![Step::Update(vec![Draw::MoreButtons])], ..Server::default() };
+    let buttoned = |message: &[u8]| [&asks(-316)[..], &changes, message].concat();
     // A clipboard that takes text, told and given, and no more.
     let text = Formats::of(&[Format::Text]);
     let with_clipboard = || Server { clipboard: Some(Caps { formats: text, request: false, peek: false, notify: true, provide: true, sizes: [0; 4] }), ..Server::default() };
@@ -1470,6 +1543,16 @@ fn the_strict_server_stops_at_each_rule_broken() {
         (Server::default(), ok, 1, vec![3, 1, 0, 0, 0, 0, 0, 65, 0, 48], "asked for an update of 65×48 at 0,0, which isn't inside the 64×48 desktop"),
         (Server::default(), ok, 1, vec![3, 2, 0, 0, 0, 0, 0, 64, 0, 48], "sent FramebufferUpdateRequest with an incremental flag of 2"),
         (Server::default(), ok, 1, vec![5, 0, 0, 64, 0, 0], "put the pointer at 64,0, outside the 64×48 desktop"),
+        // The top bit of the buttons, from a client that has said it knows a second mask.
+        (
+            Server::default(),
+            ok,
+            1,
+            [&asks(-316)[..], &[5, 0x80, 0, 1, 0, 1]].concat(),
+            "set PointerEvent's top bit before any update came: a server with a second mask of buttons would have read it as the marker",
+        ),
+        (with_buttons(), ok, 1, buttoned(&[5, 0x80, 0, 1, 0, 1, 4]), "set reserved bits in PointerEvent's second mask (0x04)"),
+        (with_buttons(), ok, 1, buttoned(&[5, 0x80, 0, 1, 0, 1, 0]), "sent PointerEvent's second mask with no button in it, where the short message says the same (our rule)"),
         (Server::default(), ok, 1, vec![4, 1, 0, 1, 0, 0, 0, 0x61], "sent KeyEvent with padding that isn't zero"),
         (Server::default(), ok, 1, vec![4, 1, 0, 0, 0, 0, 0, 0], "sent KeyEvent with no keysym"),
         (Server::default(), ok, 1, vec![6, 0, 0, 0, 0, 0, 0, 9, b'h'], "hung up in the middle of ClientCutText"),

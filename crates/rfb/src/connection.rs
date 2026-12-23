@@ -65,6 +65,9 @@ pub enum Event {
     Layout(Layout),
     /// The keyboard's lights on the server.
     Leds(Leds),
+    /// The server's mouse changed its kind: `relative`, it takes how far the pointer
+    /// moved ([`Connection::pointer_by`]); else where it is ([`Connection::pointer`]).
+    PointerMode { relative: bool },
     /// The server's clipboard holds these formats (the Extended Clipboard): ask for
     /// them with [`Connection::clipboard_request`].
     ClipboardFormats(Formats),
@@ -155,6 +158,11 @@ pub struct Connection<S> {
     last_answered_all: bool,
     /// What the server has confirmed of the extensions.
     confirmed: Confirmed,
+    /// The server takes how far the pointer moved, not where it is.
+    relative: bool,
+    /// A whole update has come: what the server confirms "as soon as possible" would
+    /// have been in it.
+    updated: bool,
     /// The desktop's screens, where the server reports them.
     screens: Vec<Screen>,
     /// The surface is new and empty: the next request is for all of the picture.
@@ -206,6 +214,8 @@ impl<S: Read + Write> Connection<S> {
             asked_all: false,
             last_answered_all: false,
             confirmed: Confirmed::default(),
+            relative: false,
+            updated: false,
             screens: Vec::new(),
             stale: false,
             offered: Formats::NONE,
@@ -437,11 +447,53 @@ impl<S: Read + Write> Connection<S> {
         self.wire.send(&client::key(keysym, down))
     }
 
-    /// PointerEvent: the buttons held ([`client::pointer`]) and the pointer's place,
-    /// kept inside the desktop.
+    /// PointerEvent: the buttons held ([`client::pointer`], bit 7 "back") and the
+    /// pointer's place, kept inside the desktop.
     pub fn pointer(&mut self, buttons: u8, x: i32, y: i32) -> Result<()> {
+        self.pointer_at(buttons, false, x, y)
+    }
+
+    /// [`pointer`](Self::pointer) with the ninth button, "forward", which only a server
+    /// that takes a second mask hears of ([`Confirmed::extended_buttons`]). Not for a
+    /// server whose mouse is a relative one ([`relative`](Self::relative)).
+    pub fn pointer_at(&mut self, buttons: u8, forward: bool, x: i32, y: i32) -> Result<()> {
+        if self.relative {
+            return Err(Error::Ours("the pointer's place, for a server that takes how far it moved".into()));
+        }
         let inside = |v: i32, side: u16| v.clamp(0, i32::from(side.saturating_sub(1))) as u16;
-        self.wire.send(&client::pointer(buttons, inside(x, self.width), inside(y, self.height)))
+        let (x, y) = (inside(x, self.width), inside(y, self.height));
+        self.pointer_event(buttons, forward, x, y)
+    }
+
+    /// PointerEvent for a server whose mouse is a relative one
+    /// ([`Event::PointerMode`]): the buttons, and how far the pointer moved since the
+    /// last one, up to 32767 pixels each way.
+    pub fn pointer_by(&mut self, buttons: u8, forward: bool, dx: i32, dy: i32) -> Result<()> {
+        if !self.relative {
+            return Err(Error::NotConfirmed("the pointer by how far it moved"));
+        }
+        self.pointer_event(buttons, forward, client::motion(dx), client::motion(dy))
+    }
+
+    /// Whether the server takes how far the pointer moved, not where it is.
+    pub fn relative(&self) -> bool {
+        self.relative
+    }
+
+    /// The buttons in the message the server takes. With a second mask confirmed,
+    /// "back" and "forward" go in it, and the first mask's top bit says so; an event
+    /// with neither is the short one, which says that neither is held. Without, the top
+    /// bit is "back" (RFC 6143, 7.5.5) and "forward" has no place; and until a whole
+    /// update came, in which a server that has the second mask would have said so, that
+    /// bit isn't set at all: such a server reads it as the marker from our SetEncodings
+    /// on, and would take the next message's first byte for a mask.
+    fn pointer_event(&mut self, buttons: u8, forward: bool, x: u16, y: u16) -> Result<()> {
+        let (back, low) = (buttons & 0x80 != 0, buttons & 0x7f);
+        if self.confirmed.extended_buttons && (back || forward) {
+            return self.wire.send(&client::pointer_extended(low, u8::from(back) | u8::from(forward) << 1, x, y));
+        }
+        let back = back && !self.confirmed.extended_buttons && self.updated;
+        self.wire.send(&client::pointer(low | if back { 0x80 } else { 0 }, x, y))
     }
 
     /// ClientCutText: our clipboard's text, as Latin-1. Returns whether all of it could
@@ -698,6 +750,20 @@ impl<S: Read + Write> Connection<S> {
                 }
                 // "QEMU Extended Key Event": the server takes keys by their scancodes.
                 encoding::QEMU_KEY => self.confirmed.key_codes = true,
+                // "ExtendedMouseButtons": the server takes a second mask of buttons.
+                encoding::EXTENDED_MOUSE_BUTTONS => self.confirmed.extended_buttons = true,
+                // "QEMU Pointer Motion Change": 1 for a mouse that takes the pointer's
+                // place, 0 for one that takes how far it moved.
+                encoding::POINTER_MOTION => {
+                    let relative = match x16 {
+                        0 => true,
+                        1 => false,
+                        other => return protocol(format!("a pointer motion change to kind {other}, where 0 (motion) and 1 (place) are the two there are")),
+                    };
+                    if std::mem::replace(&mut self.relative, relative) != relative {
+                        self.pending.push_back(Event::PointerMode { relative });
+                    }
+                }
                 // "LED State": a byte, a bit for each light.
                 encoding::LED_STATE => {
                     let state = self.wire.u8("the keyboard's lights")?;
@@ -748,6 +814,7 @@ impl<S: Read + Write> Connection<S> {
             let whole = u.area >= u64::from(self.width) * u64::from(self.height);
             self.last_area = u.area;
             self.last_answered_all = whole && std::mem::take(&mut self.asked_all);
+            self.updated = true;
             return Ok(Some(GfxFrame { ops: u.ops, frame_id: Some(frame_id), started: Some(u.started), whole }));
         }
         let part = (u.bytes >= self.batch_limit).then(|| {
