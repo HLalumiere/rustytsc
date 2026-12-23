@@ -77,6 +77,26 @@ impl Secrets {
         self
     }
 
+    /// The VNC server asked for (`host` or `host:port`) and its user name. See
+    /// [`with_vnc_addresses`](Self::with_vnc_addresses) for its IP addresses.
+    pub fn with_vnc(mut self, host: &str, user: &str) -> Self {
+        let name = host_name(host);
+        self.add(host, "<vnc-server>");
+        self.add(name, "<vnc-server>");
+        if let Some(first) = first_label(name) {
+            self.add(first, "<vnc-server>");
+        }
+        self.add(user, "<vnc-user>");
+        self
+    }
+
+    /// Add the IP addresses the VNC server resolves to: the session's trace names the
+    /// one it reached.
+    pub fn with_vnc_addresses(mut self, host: &str) -> Self {
+        self.add_ips(resolve(host), "<vnc-server>");
+        self
+    }
+
     /// The password, as a value that must not appear: [`scrub`](Self::scrub) refuses
     /// results holding it (in a note typed at the verdict prompt, or a log line).
     pub fn with_password(mut self, password: &str) -> Self {
@@ -356,6 +376,21 @@ mod tests {
             assert!(!out.to_ascii_lowercase().contains(leaked), "{leaked} left in: {out}");
         }
         assert!(out.contains("<host>") && out.contains("<account>") && out.contains("<gateway>"), "{out}");
+    }
+
+    #[test]
+    fn the_vnc_server_and_its_user_are_removed() {
+        let s = Secrets::new("", None, "").with_vnc("mac-mini.home.example:5901", "carol").with_password("hunter2!");
+        let out = s.scrub("vnc: reached mac-mini.home.example:5901; MAC-MINI asks carol for a name and a password; port 5901").unwrap();
+        for leaked in ["mac-mini", "home.example", "carol"] {
+            assert!(!out.to_ascii_lowercase().contains(leaked), "{leaked} left in: {out}");
+        }
+        assert!(out.contains("<vnc-server>") && out.contains("<vnc-user>"), "{out}");
+        // Its password is never published, placeholder or not.
+        assert!(s.scrub("typed hunter2! by mistake").is_err());
+        // Beside an RDP computer, each keeps its own placeholder.
+        let s = Secrets::new("pc.corp.example", None, "CORP\\alice").with_vnc("192.0.2.7", "");
+        assert_eq!(s.scrub("pc.corp.example and 192.0.2.7:5900").unwrap(), "<host> and <vnc-server>:5900");
     }
 
     #[test]

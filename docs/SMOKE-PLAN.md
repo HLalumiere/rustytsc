@@ -222,7 +222,7 @@ Verify these first, because each blocks a group of cases:
 
 ## CI
 
-**Since 1.0.7 (2026-12-22):** the job is five, one per shard of the list in `scripts/smoke.sh`, side by side; `scripts/smoke.sh --check` keeps the list whole, and each script has a port of its own (STATUS.md, "Faster smoke tests"). What follows is the plan as it was written.
+**Since 1.0.7 (2026-12-22):** the job is five, one per shard of the list in `scripts/smoke.sh`, side by side; `scripts/smoke.sh --check` keeps the list whole, and each script has a port of its own (STATUS.md, "Faster smoke tests"). **Since V5 of [PROTOCOLS-PLAN.md](PROTOCOLS-PLAN.md) (2026-12-22):** six, the sixth being VNC's (`vnc`: the session against TigerVNC's Xvnc, and the RFB crate's probe against Xvnc and x11vnc, both servers on the runner); what a script skips for want of a server fails there (`SMOKE_REQUIRE_XVNC` and the like). What follows is the plan as it was written.
 
 Add a 'smoke' job on ubuntu-24.04, or an ubuntu:26.04 container if sway 1.9 lacks unplug or libadwaita 1.5 coordinates differ (prefer mnemonics to coordinates).
 1. apt install sway, grim, wl-clipboard, pipewire, pipewire-pulse, wireplumber, gnome-keyring, dbus, python3-pil and ninja-build.

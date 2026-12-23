@@ -31,7 +31,7 @@ for tool in Xtigervnc x11vnc vncpasswd ffmpeg ffplay xmessage xsetroot xrandr; d
     command -v "$tool" >/dev/null 2>&1 || { echo "needs $tool"; exit 1; }
 done
 
-scripts/cargo.sh build -q -p rfb --features testserver --example probe || exit 1
+bash scripts/cargo.sh build -q -p rfb --features testserver --example probe || exit 1
 probe="${CARGO_TARGET_DIR:-$HOME/.cache/rustytsc/target}/debug/examples/probe"
 mkdir -p "$dest"
 rm -f "$dest"/*.bin

@@ -1,4 +1,6 @@
-//! The test catalogue (`tests/live/cases.toml`) and the `.rdp` files generated from it.
+//! The test catalogue (`tests/live/cases.toml`) and the connection files generated from
+//! it: `.rdp` ones, and `.rustytsc` ones for the cases of another protocol (`protocol =
+//! "vnc"`).
 //!
 //! Every file is written from scratch: the host (and gateway, and chosen monitors) the
 //! runner asked for, then the case's own keys. Values may use `{host}`, `{gateway}`,
@@ -45,6 +47,12 @@ pub struct Session {
     pub credentials: String,
     #[serde(default = "debug")]
     pub build: String,
+    /// `rdp` (the default) or `vnc`. A VNC case connects to the VNC server the runner
+    /// asks for apart from the RDP computer (or, with `test_server`, to an Xvnc the runner
+    /// starts on this machine), and its file is a `.rustytsc` one, as the app saves a VNC
+    /// connection.
+    #[serde(default = "rdp")]
+    pub protocol: String,
     /// Added to every member's own list.
     #[serde(default)]
     pub allow_errors: Vec<String>,
@@ -117,6 +125,12 @@ pub struct Case {
     /// `debug`, `release` or `system` (the system-FreeRDP build).
     #[serde(default = "debug")]
     pub build: String,
+    /// `rdp` (the default) or `vnc`. A VNC case connects to the VNC server the runner
+    /// asks for apart from the RDP computer (or, with `test_server`, to an Xvnc the runner
+    /// starts on this machine), and its file is a `.rustytsc` one, as the app saves a VNC
+    /// connection.
+    #[serde(default = "rdp")]
+    pub protocol: String,
     /// Run this instead of connecting (e.g. `/l`); the file isn't used.
     #[serde(default)]
     pub no_connect: bool,
@@ -263,6 +277,22 @@ fn debug() -> String {
 fn zero() -> String {
     "zero".into()
 }
+fn rdp() -> String {
+    "rdp".into()
+}
+
+/// What the VNC server the runner asks for can be: the name a case requires it by
+/// (`requires = ["vnc-apple"]`: the case is skipped on a server of another kind), and the
+/// words for it. A case for any VNC server requires none.
+pub const VNC_KINDS: [(&str, &str); 7] = [
+    ("apple", "macOS Screen Sharing"),
+    ("realvnc", "RealVNC Server"),
+    ("tightvnc", "TightVNC Server"),
+    ("ultravnc", "UltraVNC Server"),
+    ("gnome", "GNOME Remote Desktop"),
+    ("qemu", "QEMU's display, or a Proxmox console (which is QEMU's)"),
+    ("tigervnc", "TigerVNC (Xvnc, x0vncserver)"),
+];
 
 /// What the runner asked for, filled into every case.
 #[derive(Debug, Clone, Default)]
@@ -324,6 +354,18 @@ impl Catalogue {
             check("credentials", &case.credentials, &["normal", "wrong-first", "prompt", "none"])?;
             check("build", &case.build, &["debug", "release", "system"])?;
             check("exit", &case.exit, &["zero", "nonzero", "any"])?;
+            check("protocol", &case.protocol, &["rdp", "vnc"])?;
+            if case.is_vnc() && (case.sign.is_some() || case.certificate_question || case.build == "system") {
+                return Err(format!("case {}: sign, certificate_question and the system build are RDP's", case.id));
+            }
+            for kind in case.requires.iter().filter_map(|r| r.strip_prefix("vnc-")) {
+                if !VNC_KINDS.iter().any(|(k, _)| *k == kind) {
+                    return Err(format!("case {}: no kind of VNC server is named {kind:?} (see VNC_KINDS)", case.id));
+                }
+                if !case.is_vnc() || case.test_server {
+                    return Err(format!("case {}: vnc-{kind} is for a VNC case on the server you name", case.id));
+                }
+            }
             if (case.certificate_question || !case.answers.is_empty()) && !case.test_server {
                 return Err(format!("case {}: certificate_question and answers are for the test server only", case.id));
             }
@@ -432,6 +474,7 @@ impl Catalogue {
                     || !case.env.is_empty()
                     || case.credentials != "normal"
                     || case.build != "debug"
+                    || case.protocol != "rdp"
                     || case.no_connect
                     || case.sign.is_some()
                     || case.test_server
@@ -440,7 +483,7 @@ impl Catalogue {
                     || case.config.is_some();
                 if own {
                     return Err(format!(
-                        "case {id} is in session {} but sets its own setup (rdp, raw, args, env, encoding, credentials, build, no_connect, sign, test_server, certificate_question, answers or config)",
+                        "case {id} is in session {} but sets its own setup (rdp, raw, args, env, encoding, credentials, build, protocol, no_connect, sign, test_server, certificate_question, answers or config)",
                         s.id
                     ));
                 }
@@ -453,6 +496,7 @@ impl Catalogue {
                 case.env = s.env.clone();
                 case.credentials = s.credentials.clone();
                 case.build = s.build.clone();
+                case.protocol = s.protocol.clone();
                 case.test_server = s.test_server;
                 case.certificate_question = s.certificate_question;
                 case.answers = s.answers.clone();
@@ -483,11 +527,13 @@ impl Catalogue {
         out
     }
 
-    /// `{host}` in the log lines the test server's cases require or forbid, filled with
-    /// its address (its port can change: see `testserver::port`). The remote computer's
-    /// cases keep theirs as written: its name is never in a check.
-    pub fn fill_test_server_logs(&mut self, host: &str) {
+    /// `{host}` in the log lines the test servers' cases require or forbid, filled with
+    /// the address of the one the case connects to (its port can change: see
+    /// `testserver::port`): `host` for an RDP case, `vnc_host` for a VNC one. The remote
+    /// computers' cases keep theirs as written: their names are never in a check.
+    pub fn fill_test_server_logs(&mut self, host: &str, vnc_host: &str) {
         for case in self.cases.iter_mut().filter(|c| c.test_server) {
+            let host = if case.is_vnc() { vnc_host } else { host };
             for line in case.require_log.iter_mut().chain(case.forbid_log.iter_mut()) {
                 *line = line.replace("{host}", host);
             }
@@ -519,20 +565,41 @@ impl Case {
         !self.no_connect || !self.before.is_empty() || self.require_log.iter().any(|l| l.contains("connected"))
     }
 
-    /// Whether it needs the remote computer you name (not the test server).
-    pub fn needs_host(&self) -> bool {
-        self.needs_remote() && !self.test_server
+    /// Whether its connection is a VNC one.
+    pub fn is_vnc(&self) -> bool {
+        self.protocol == "vnc"
     }
 
-    /// Whether it needs the test server.
+    /// Whether it needs the remote computer you name (not a test server, nor the VNC
+    /// server).
+    pub fn needs_host(&self) -> bool {
+        self.needs_remote() && !self.test_server && !self.is_vnc()
+    }
+
+    /// Whether it needs the VNC server you name.
+    pub fn needs_vnc_server(&self) -> bool {
+        self.needs_remote() && !self.test_server && self.is_vnc()
+    }
+
+    /// Whether it needs a test server on this machine, of either protocol.
     pub fn needs_test_server(&self) -> bool {
         self.needs_remote() && self.test_server
     }
 
+    /// Whether it needs the RDP test server (FreeRDP's Sample server).
+    pub fn needs_sample_server(&self) -> bool {
+        self.needs_test_server() && !self.is_vnc()
+    }
+
+    /// Whether it needs the VNC test server (TigerVNC's Xvnc).
+    pub fn needs_xvnc(&self) -> bool {
+        self.needs_test_server() && self.is_vnc()
+    }
+
     /// Whether `livetest run --unattended` runs it: automatic, needing no hands and no
-    /// remote computer (the test server, or no connection).
+    /// remote computer or VNC server (a test server, or no connection).
     pub fn runs_unattended(&self) -> bool {
-        self.auto && !self.attended && !self.needs_host()
+        self.auto && !self.attended && !self.needs_host() && !self.needs_vnc_server()
     }
 
     /// Whether it uses the monitors picked for the multi-monitor cases.
@@ -546,7 +613,14 @@ impl Case {
         if !self.no_address {
             lines.push(format!("full address:s:{}", target.host));
         }
-        if let Some(g) = &target.gateway {
+        if self.is_vnc() {
+            // As the app saves it: the address as typed, and the protocol beside it. A
+            // case that names its own address names its protocol too, or leaves it to the
+            // address (vnc://).
+            if !self.no_address {
+                lines.push(format!("{}:s:{}", rdpfile::catalog::PROTOCOL_KEY, self.protocol));
+            }
+        } else if let Some(g) = &target.gateway {
             if !g.is_empty() && !self.rdp.contains_key("gatewayhostname") {
                 lines.push(format!("gatewayhostname:s:{g}"));
                 lines.push("gatewayusagemethod:i:1".into());
@@ -559,7 +633,8 @@ impl Case {
         lines.join("\r\n") + "\r\n"
     }
 
-    /// Write the case's file into `dir` as `<id>.rdp`.
+    /// Write the case's file into `dir` as `<id>.rdp`, or `<id>.rustytsc` for a case of
+    /// another protocol (an `.rdp` file is an RDP connection, for mstsc as for us).
     pub fn write(&self, target: &Target, dir: &Path) -> Result<std::path::PathBuf, String> {
         let mut f = rdpfile::RdpFile::parse_str(&self.text(target));
         if let Some(mode) = &self.sign {
@@ -570,7 +645,7 @@ impl Case {
             }
         }
         f.set_encoding(if self.encoding == "utf8" { rdpfile::Encoding::Utf8 { bom: false } } else { rdpfile::Encoding::Utf16Le { bom: true } });
-        let path = dir.join(format!("{}.rdp", self.id));
+        let path = dir.join(format!("{}.{}", self.id, if self.is_vnc() { rdpfile::catalog::EXTENSION } else { "rdp" }));
         f.write(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(path)
     }
@@ -603,7 +678,12 @@ mod tests {
             let f = rdpfile::RdpFile::read(&path).unwrap();
             if !case.no_address {
                 assert_eq!(f.get_str("full address"), Some("test-host.example:3390"), "{}", case.id);
+                // The file is of the case's protocol, by its key and by its name: an
+                // .rdp file never holds a VNC connection.
+                assert_eq!(rdpfile::catalog::Protocol::of_file(&f).name(), case.protocol, "{}", case.id);
+                assert_eq!(f.get_str("gatewayhostname").is_some(), !case.is_vnc(), "{}: a gateway is RDP's", case.id);
             }
+            assert_eq!(path.extension().and_then(|e| e.to_str()), Some(if case.is_vnc() { "rustytsc" } else { "rdp" }), "{}", case.id);
             for (k, v) in &case.rdp {
                 let (_, want) = v.split_once(':').unwrap();
                 let want = target.fill(want);
@@ -730,9 +810,46 @@ mod tests {
         assert!(Catalogue::parse(&format!("{session}{}", member.replace("expect", "config=\"c\"\nexpect"))).is_err());
         // {host} in the test server's checks is its address; elsewhere it stays.
         let mut c = Catalogue::parse(&format!("{one}{}", one.replace("\"X\"", "\"Y\"").replace("\"g\"", "\"h\"").replace("test_server=true\n", ""))).unwrap();
-        c.fill_test_server_logs("127.0.0.1:1234");
+        c.fill_test_server_logs("127.0.0.1:1234", "127.0.0.1:5975");
         assert_eq!((c.cases[0].require_log[0].as_str(), c.cases[0].forbid_log[0].as_str()), ("for 127.0.0.1:1234", "not 127.0.0.1:1234"));
         assert_eq!(c.cases[1].require_log[0], "for {host}");
+        // A VNC case's test server is the VNC one.
+        let mut c = Catalogue::parse(&with("protocol=\"vnc\"")).unwrap();
+        c.fill_test_server_logs("127.0.0.1:1234", "127.0.0.1:5975");
+        assert_eq!(c.cases[0].require_log[0], "for 127.0.0.1:5975");
+    }
+
+    /// A VNC case: which server it needs, what its file is, and what only an RDP case
+    /// may ask for.
+    #[test]
+    fn a_vnc_case_has_its_own_server_and_file() {
+        let case = |extra: &str| format!("[[case]]\nid=\"X\"\narea=\"a\"\ntitle=\"t\"\ngroup=\"g\"\nprotocol=\"vnc\"\n{extra}expect=[\"p\"]\n");
+        let c = Catalogue::parse(&case("auto=true\n")).unwrap();
+        let x = &c.cases[0];
+        // The VNC server you name: not the remote computer, not a test server, and so
+        // not for a run with nobody there.
+        assert!(x.is_vnc() && x.needs_vnc_server() && !x.needs_host() && !x.needs_test_server() && !x.runs_unattended());
+        let target = Target { host: "mac.example:5901".into(), gateway: Some("gw.example".into()), ..Default::default() };
+        assert_eq!(x.text(&target), "full address:s:mac.example:5901\r\nrustytsc protocol:s:vnc\r\n");
+        // On the runner's Xvnc it needs no one.
+        let c = Catalogue::parse(&case("auto=true\ntest_server=true\n")).unwrap();
+        let x = &c.cases[0];
+        assert!(x.needs_xvnc() && !x.needs_sample_server() && !x.needs_vnc_server() && x.runs_unattended());
+        // An RDP case on the test server is the Sample's.
+        let c = Catalogue::parse(&case("test_server=true\n").replace("protocol=\"vnc\"\n", "")).unwrap();
+        assert!(c.cases[0].needs_sample_server() && !c.cases[0].needs_xvnc());
+        // One kind of server: a kind there is, on a VNC case, on the server you name.
+        assert!(Catalogue::parse(&case("requires=[\"vnc-apple\"]\n")).is_ok());
+        for bad in ["requires=[\"vnc-amiga\"]\n", "requires=[\"vnc-apple\"]\ntest_server=true\n", "sign=\"valid\"\n", "build=\"system\"\n", "protocol=\"spice\"\n"] {
+            let text = if bad.starts_with("protocol") { case("").replace("protocol=\"vnc\"\n", bad) } else { case(bad) };
+            assert!(Catalogue::parse(&text).is_err(), "{bad}");
+        }
+        assert!(Catalogue::parse(&case("requires=[\"vnc-apple\"]\n").replace("protocol=\"vnc\"\n", "")).is_err(), "a kind of VNC server on an RDP case");
+        // A session's protocol is its members'; a member names none.
+        let member = "[[case]]\nid=\"X\"\narea=\"a\"\ntitle=\"t\"\nexpect=[\"p\"]\n";
+        let session = "[[session]]\nid=\"s\"\ntitle=\"t\"\nprotocol=\"vnc\"\ncases=[\"X\"]\n";
+        assert!(Catalogue::parse(&format!("{session}{member}")).unwrap().cases[0].is_vnc());
+        assert!(Catalogue::parse(&format!("{session}{}", member.replace("expect", "protocol=\"vnc\"\nexpect"))).is_err());
     }
 
     #[test]

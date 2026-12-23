@@ -40,12 +40,12 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 #
 # name        shard    CI requires     script                    seconds
 SUITE='
-launcher      dialogs  -               launcher-smoke.sh         278
+launcher      dialogs  XVNC            launcher-smoke.sh         330
 devices       dialogs  -               devices-smoke.sh          16
 reconnect     dialogs  PIPEWIRE        reconnect-smoke.sh        30
 sound         sound    PIPEWIRE        sound-smoke.sh            189
 classic       sound    -               classic-smoke.sh          105
-live          live     -               live-smoke.sh             189
+live          live     XVNC            live-smoke.sh             193
 clip          live     GI,NOFUSE,APP   clip-smoke.sh             92
 test-server   live     -               test-server.sh            17
 rt-server     live     -               rt-server-smoke.sh        11
@@ -58,11 +58,12 @@ input         screen   PIPEWIRE        input-smoke.sh            85
 outputs       screen   GPU             outputs-smoke.sh          90
 display       screen   GPU             display-smoke.sh          84
 gfx           screen   GPU,H264        gfx-smoke.sh              76
+vnc           vnc      XVNC,GI         vnc-smoke.sh              100
+rfb-servers   vnc      XVNC,X11VNC,GI,FFMPEG  rfb-servers.sh     175
 '
 # Smoke scripts that aren't in the list, each with its reason.
 LEFT_OUT='
 flatpak-smoke.sh   needs the Flatpak installed: CI runs it in the job that builds the bundle
-vnc-smoke.sh       needs Xvnc (TigerVNC), which the runner of CI gets in V5 (docs/PROTOCOLS-PLAN.md): by hand until then
 '
 
 fail() { echo "smoke: $*" >&2; exit 2; }
@@ -73,7 +74,8 @@ names() { awk 'NF { print $1 }' <<< "$SUITE"; }
 shards() { awk 'NF && !seen[$2]++ { print $2 }' <<< "$SUITE"; }
 
 # What each script listens on unless told otherwise: "PORT WHO" lines. The scripts' own
-# defaults, and the live runner's (the test server it starts).
+# defaults, and the live runner's (the test server it starts). A VNC server's display N
+# is port 5900 + N (and its X display, which two servers can't share either).
 ports() {
     local name script f
     for name in $(names); do
@@ -81,7 +83,8 @@ ports() {
         f=$ROOT/scripts/$script
         [ "$script" = live-smoke.sh ] && f=$ROOT/crates/livetest/src/testserver.rs
         sed -n -E -e 's/^(RT_|SAMPLE_)?PORT=\$\{.*:-([0-9]+)\}+$/\2/p' \
-            -e 's/^pub const PORT: u16 = ([0-9]+);$/\1/p' "$f" | sed "s/\$/ $name/"
+            -e 's/^pub const (VNC_)?PORT: u16 = ([0-9]+);$/\2/p' "$f" | sed "s/\$/ $name/"
+        sed -n -E 's/^(L?VNC_DISPLAY|display)="?\$\{[A-Z_]*DISPLAY:-([0-9]+)\}"?$/\2/p' "$f" | awk -v n="$name" '{ print 5900 + $1, n }'
     done
 }
 
@@ -155,7 +158,7 @@ for name in ${ONLY[@]+"${ONLY[@]}"}; do
 done
 [ ${#TODO[@]} -gt 0 ] || fail "nothing to run"
 if [ -z "$NO_BUILD" ]; then
-    "$ROOT/scripts/cargo.sh" build -q --workspace --bins --examples || fail "the build failed: nothing was run"
+    bash "$ROOT/scripts/cargo.sh" build -q --workspace --bins --examples || fail "the build failed: nothing was run"
 fi
 BIN=${CARGO_TARGET_DIR:-$HOME/.cache/rustytsc/target}/debug
 for f in rustytsc rustytsc-session livetest examples/fakesession; do

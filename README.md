@@ -1,8 +1,9 @@
 # rustytsc
 
-A Wayland-native Remote Desktop (RDP) client for Linux. The name is a nod to Windows'
-`mstsc.exe`, with every feature that can work on Linux. It is written in Rust on top 
-of [FreeRDP 3](https://github.com/FreeRDP/FreeRDP).
+A Wayland-native Remote Desktop (RDP) client for Linux, which connects to VNC servers
+too. The name is a nod to Windows' `mstsc.exe`, with every feature that can work on
+Linux. It is written in Rust on top of [FreeRDP 3](https://github.com/FreeRDP/FreeRDP),
+with a VNC client of its own.
 
 ![rustytsc: Wayland-native Remote Desktop for Linux, made to match (and exceed!) mstsc](docs/images/banner.png)
 
@@ -32,6 +33,11 @@ everything around them is rustytsc as it runs.</sub>
   - full screen on the monitors you pick;
   - RemoteApp programs in windows of their own;
   - `.rdp` files opened, edited and saved as they are.
+- **VNC servers too:**
+  - in the same dialog, manager, tabs and full screen, on one or several monitors;
+  - encrypted where the server can (TLS, RealVNC's RSA-AES), and said plainly where it
+    can't;
+  - tested on every change against TigerVNC and x11vnc.
 
 ## Why
 
@@ -111,11 +117,12 @@ Version **1.2.0**; the latest release is 1.0.2 ([release notes](https://github.c
 - connect in a window, a tab or full screen, on one or several monitors, with GPU rendering and H.264 video;
 - redirect sound, the microphone, the clipboard (text, HTML, RTF, images and files), drives, printers, cameras and USB devices;
 - run remote programs in windows of their own (RemoteApp);
-- keep your connections in the manager's encrypted directory.
+- keep your connections in the manager's encrypted directory;
+- connect to VNC servers the same way ([VNC Connections](https://github.com/HLalumiere/rustytsc/wiki/VNC-Connections)).
 
 New in 1.2.0: VNC connections in the dialog and the manager, beside RDP. Choose "VNC" in the "Protocol" row or type `vnc://host` in "Computer"; keep VNC connections in the directory; import a VNC viewer's `.vnc` files and Remmina profiles. They use the same windows, tabs and full screen as RDP: see [VNC Connections](https://github.com/HLalumiere/rustytsc/wiki/VNC-Connections).
 
-Still to come: smart cards, the RD Gateway (built, not tested yet), enterprise sign-in and Flathub; more of VNC (tests against more servers, the clipboard beyond text), then SPICE connections. Some features are built but still need a check on a Linux desktop without WSL. The [Roadmap](https://github.com/HLalumiere/rustytsc/wiki/Roadmap) has the details.
+Still to come: smart cards, the RD Gateway (built, not tested yet), enterprise sign-in and Flathub; more of VNC (the clipboard beyond text; its tests against macOS, RealVNC, TightVNC, UltraVNC, GNOME and QEMU servers are written and not run yet), then SPICE connections. Some features are built but still need a check on a Linux desktop without WSL. The [Roadmap](https://github.com/HLalumiere/rustytsc/wiki/Roadmap) has the details.
 
 ## Installing
 

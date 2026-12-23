@@ -1,9 +1,9 @@
 # Live test groups
 
-The whole live test in run order: 88 groups, one connection each. Each group lists the cases that need you, by title: the runner shows what to check in each, with the steps where they aren't obvious. The other 55 cases are **automatic**: the runner judges them from the log. The setup of each group is in [`tests/live/cases.toml`](../tests/live/cases.toml); [LIVE-TESTS.md](LIVE-TESTS.md) has the design. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
+The whole live test in run order: 105 groups, one connection each. Each group lists the cases that need you, by title: the runner shows what to check in each, with the steps where they aren't obvious. The other 58 cases are **automatic**: the runner judges them from the log. The setup of each group is in [`tests/live/cases.toml`](../tests/live/cases.toml); [LIVE-TESTS.md](LIVE-TESTS.md) has the design. A unit test fails when this guide and the catalogue disagree on the groups, their order, or which cases need you.
 
 ## How a group runs
-- The runner prints `=== Group N/88: <name> ===` and connects once. The session's output goes to its log; only the certificate question and sign-in prompts show in the terminal.
+- The runner prints `=== Group N/105: <name> ===` and connects once. The session's output goes to its log; only the certificate question and sign-in prompts show in the terminal.
 - **The test panel**, at the top right of the session window, shows each case's checks, the steps (–) before what to see (→):
   1. go through them, then click **Done** (D5: **Sample CPU**);
   2. the automatic checks show: click **Pass**, **Fail**, **Skip** or **Retry**.
@@ -16,8 +16,9 @@ The whole live test in run order: 88 groups, one connection each. Each group lis
 - A case this machine can't do is skipped with the reason. On WSLg: B9, D8, D10, E6, E5, K11, the multi-monitor groups with one monitor.
 
 ## Have ready
+- For groups 89 to 104, a VNC server: its address, what it is (the runner lists the kinds), and its user name and password. Each of groups 99 to 104 runs only on its own kind of server; with no VNC server, Enter at the runner's question skips them all.
 - Nothing for the test-server groups: the runner builds the server the first time (`scripts/test-server.sh --build-only`, a few minutes).
-- The launcher, for groups 45 to 71 and 81 to 87: `bash scripts/cargo.sh build -p rustytsc`.
+- The launcher, for groups 45 to 71, 81 to 87 and 96 to 98: `bash scripts/cargo.sh build -p rustytsc`.
 - For B10, rustytsc's desktop entry: `sudo bash scripts/install-desktop.sh` (on WSL, then `wsl --shutdown` once).
 - For J1, a local printer: on WSL, `sudo apt-get install cups printer-driver-cups-pdf` (a `PDF` printer writing to `~/PDF`).
 - For D10, a GPU decoding with VA-API (Intel or AMD) and sudo: it resets the GPU, so it runs last.
@@ -520,7 +521,98 @@ The whole live test in run order: 88 groups, one connection each. Each group lis
 - Needs you, in order:
   1. **U29** The directory's password changed elsewhere: Save a Copy, and its import
 
-## 88. `decoder-fallback`: the hardware decoder fails mid-stream
+## 88. `vnc-test-server`: the runner's own VNC case, on an Xvnc it starts
+- On the test server: TigerVNC's Xvnc, which the runner starts on 127.0.0.1:5975. No VNC server or account needed; skipped where TigerVNC isn't installed.
+- Automatic.
+- Without anyone: scripts/live-smoke.sh runs it.
+
+## 89. `vnc-desktop`: a VNC desktop in a 1280×800 window
+- On the VNC server you named. Setup: a 1280×800 window, `--allow=clipboard`, `--debug=vnc`.
+- About 15 minutes.
+- Without anyone, against Xvnc: scripts/vnc-smoke.sh: the picture by pixel, the pointer and keys, text both ways, sizes, the pointer's shapes.
+- Needs you, in order:
+  1. **V2** A VNC server signs in, and the window says how safe the session is
+  2. **V3** The picture keeps up and stays exact
+  3. **V4** The pointer and the keys arrive as they are here
+  4. **V5** Text copies both ways
+  5. **V6** The window's size: the desktop follows, or is scaled
+  6. **V7** The pointer takes the server's shapes
+
+## 90. `vnc-wrong-password`: a wrong VNC password
+- On the VNC server you named, which must ask for a password.
+- Automatic: the runner sends a wrong password, and the session ends with the server's reason.
+
+## 91. `vnc-password-typed`: a VNC password typed, wrong and then right
+- On the VNC server you named, which must ask for a password.
+- Automatic; you type at the prompts: a wrong password, then the right one (n to remembering them).
+
+## 92. `vnc-view-only`: looking only
+- On the VNC server you named. Setup: `vnc view only:i:1`, a 1280×800 window.
+- Needs you, in order:
+  1. **V10** View only: nothing of yours is sent
+
+## 93. `vnc-encryption-required`: an encrypted session, or none
+- On the VNC server you named. Setup: `vnc security:i:1`.
+- Needs you, in order:
+  1. **V11** Encryption required: an encrypted session, or none *(terminal)*
+
+## 94. `vnc-server-ends`: the VNC server ends the session
+- On the VNC server you named: you stop it, or disconnect this viewer there.
+- Needs you, in order:
+  1. **V12** The VNC server ends the session *(terminal)*
+
+## 95. `vnc-all-monitors`: a VNC desktop on all your monitors
+- On the VNC server you named. Setup: full screen, `use multimon:i:1`. Needs two monitors.
+- Needs you, in order:
+  1. **V13** A VNC desktop on all your monitors
+
+## 96. `vnc-link-in-the-app`: a vnc:// link, in the app
+- On the VNC server you named. Setup: `rustytsc vnc://` and its address, as a link starts it; you type the password in the app.
+- Without anyone, in part: scripts/launcher-smoke.sh: V3 (a link asks first), V4 (a tab and a window against Xvnc).
+- Needs you, in order:
+  1. **V14** A vnc:// link in the app: asked first, then a session window
+
+## 97. `vnc-viewer-file`: another viewer's .vnc file
+- Setup: `rustytsc --manager`; nothing connects, so no server is needed. Have a `.vnc` file saved by RealVNC Viewer, TightVNC, UltraVNC or TigerVNC.
+- Needs you, in order:
+  1. **V15** Another viewer's .vnc file: opened, and imported
+
+## 98. `vnc-from-the-desktop`: a link and a file opened from the desktop
+- On the VNC server you named. Setup: a plain `rustytsc`; needs rustytsc's desktop entry installed and `rustytsc` on PATH.
+- Needs you, in order:
+  1. **V16** A vnc:// link and a .rustytsc file opened from the desktop
+
+## 99. `vnc-macos`: macOS Screen Sharing
+- Only when the VNC server is macOS Screen Sharing (`apple`): sign in with the Mac's account.
+- Needs you, in order:
+  1. **V17** macOS Screen Sharing: the Mac's account signs in
+
+## 100. `vnc-realvnc`: RealVNC Server
+- Only when the VNC server is RealVNC Server (`realvnc`), with its encryption on.
+- Needs you, in order:
+  1. **V18** RealVNC Server: its key is shown, and the session is encrypted
+
+## 101. `vnc-tightvnc`: TightVNC Server
+- Only when the VNC server is TightVNC Server (`tightvnc`). Setup: `vnc quality:i:6`.
+- Needs you, in order:
+  1. **V19** TightVNC Server on Windows: its password, its picture
+
+## 102. `vnc-ultravnc`: UltraVNC Server
+- Only when the VNC server is UltraVNC Server (`ultravnc`).
+- Needs you, in order:
+  1. **V20** UltraVNC Server: a VNC password, or a Windows account
+
+## 103. `vnc-gnome`: GNOME Remote Desktop
+- Only when the VNC server is GNOME Remote Desktop's (`gnome`).
+- Needs you, in order:
+  1. **V21** GNOME Remote Desktop over VNC
+
+## 104. `vnc-qemu`: a QEMU or Proxmox console
+- Only when the VNC server is QEMU's (`qemu`). Setup: `vnc allow none:i:1` and `--trust-file`, for a display without a password.
+- Needs you, in order:
+  1. **V22** A QEMU or Proxmox console: keys by scancode, the guest's sizes
+
+## 105. `decoder-fallback`: the hardware decoder fails mid-stream
 - Setup: a 1600×900 window, `--decoder=vaapi`, `--stats`. Needs a GPU decoding with VA-API, on bare metal, and sudo: you reset the GPU, so this group runs last.
 - Needs you, in order:
   1. **D10** The picture recovers when the hardware decoder fails
