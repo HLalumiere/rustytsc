@@ -866,7 +866,9 @@ case_V3() {
 case_V4() {
     local tool i port=$(( 5900 + LVNC_DISPLAY ))
     for tool in Xtigervnc vncpasswd xsetroot; do
-        command -v "$tool" > /dev/null || { echo "SKIP: V4: no $tool (tigervnc-standalone-server, x11-xserver-utils): a VNC connection from the app isn't checked"; return; }
+        command -v "$tool" > /dev/null && continue
+        if [ -n "${SMOKE_REQUIRE_XVNC:-}" ]; then fail "V4: no $tool, where SMOKE_REQUIRE_XVNC requires it"; else echo "SKIP: V4: no $tool (tigervnc-standalone-server, tigervnc-tools, x11-xserver-utils): a VNC connection from the app isn't checked"; fi
+        return
     done
     case_dirs V4 no-certificate
     printf 'smoke123\n' | vncpasswd -f > "$W/V4/passwd" 2> /dev/null

@@ -61,7 +61,9 @@
 #   scripts/cargo.sh build -p rustytsc-session -p hostproto --bins --examples. Logs and pictures in /tmp/rt-vnc
 #   (SMOKE_DIR). Needs tigervnc-standalone-server (Xtigervnc, vncpasswd), xsetroot,
 #   xmessage, xev, xdpyinfo, xrandr, grim, openssl, and wl-clipboard and Python with GTK 4 for the clipboard checks
-#   (skipped without them). Without Xtigervnc the whole script is skipped.
+#   (skipped without them). Without Xtigervnc the whole script is skipped. Where
+#   SMOKE_REQUIRE_XVNC or SMOKE_REQUIRE_GI is set (CI's runner has them: scripts/smoke.sh
+#   --ci), what would be skipped for want of them fails instead.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 if [ -z "${RT_HEADLESS_DIR:-}" ]; then
@@ -90,7 +92,11 @@ check() {
     if out=$("$@" 2>&1); then pass "$what${out:+ ($out)}"; else fail "$what${out:+ ($out)}"; fi
 }
 
-command -v Xtigervnc > /dev/null || { skip "no Xtigervnc on this machine (tigervnc-standalone-server): nothing checked"; exit 0; }
+if ! command -v Xtigervnc > /dev/null; then
+    [ -z "${SMOKE_REQUIRE_XVNC:-}" ] || { fail "no Xtigervnc on this machine, where SMOKE_REQUIRE_XVNC requires it"; exit 1; }
+    skip "no Xtigervnc on this machine (tigervnc-standalone-server): nothing checked"
+    exit 0
+fi
 [ -x "$BIN/rustytsc-session" ] || { echo "$BIN/rustytsc-session is missing: scripts/cargo.sh build -p rustytsc-session"; exit 2; }
 for tool in grim swaymsg python3 vncpasswd xsetroot xmessage xev xdpyinfo xrandr stdbuf openssl; do
     command -v "$tool" > /dev/null || { echo "$tool is missing"; exit 2; }
@@ -387,6 +393,8 @@ PY
         [ "$got" = "got: 'from here 2'" ] && pass "text copied here pastes on the server" || fail "pasted on the server: \"$got\", not our text"
         end_session 0
     fi
+elif [ -n "${SMOKE_REQUIRE_GI:-}" ]; then
+    fail "the clipboard: wl-clipboard or Python's GTK 4 is missing, where SMOKE_REQUIRE_GI requires them"
 else
     skip "the clipboard: wl-clipboard or Python's GTK 4 is missing"
 fi

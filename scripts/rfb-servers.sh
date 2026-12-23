@@ -15,7 +15,8 @@
 # xsetroot, xrandr, xev; ffmpeg and ffplay for a picture of many colours, and Python
 # with GTK 4 (python3-gi, gir1.2-gtk-4.0) for an X client with a clipboard (else
 # their cases are skipped).
-# Everything listens on this machine alone, and is stopped at the end.
+# Everything listens on this machine alone, and is stopped at the end. Its lines are
+# PASS, FAIL and SKIP, as the smoke scripts' (scripts/smoke.sh runs it with them).
 set -u
 cd "$(dirname "$0")/.."
 verbose=0
@@ -36,7 +37,15 @@ cleanup() {
 trap cleanup EXIT
 
 have() { command -v "$1" >/dev/null 2>&1; }
-have Xtigervnc || { echo "skipped: no Xtigervnc (tigervnc-standalone-server)"; exit 0; }
+# missing WHAT VARIABLE: something this machine hasn't: a SKIP, or a FAIL where the
+# variable says it has (CI's runner: scripts/smoke.sh --ci sets SMOKE_REQUIRE_*).
+missing() {
+    if [ -n "${!2:-}" ]; then failed=$((failed + 1)); echo "FAIL: $1, where $2 requires it"; else echo "SKIP: $1"; fi
+}
+if ! have Xtigervnc; then
+    missing "no Xtigervnc (tigervnc-standalone-server): nothing checked" SMOKE_REQUIRE_XVNC
+    exit "$failed"
+fi
 
 scripts/cargo.sh build -q -p rfb --features testserver --example probe --example backend || exit 1
 probe="${CARGO_TARGET_DIR:-$HOME/.cache/rustytsc/target}/debug/examples/probe"
@@ -50,8 +59,8 @@ wanted() {
 # case NAME: say which case the checks that follow belong to.
 current=""
 case_() { current="$1"; }
-ok() { passed=$((passed + 1)); echo "ok    $current: $1"; }
-bad() { failed=$((failed + 1)); echo "FAIL  $current: $1"; [ -n "${2:-}" ] && echo "$2" | sed 's/^/        /'; }
+ok() { passed=$((passed + 1)); echo "PASS: $current: $1"; }
+bad() { failed=$((failed + 1)); echo "FAIL: $current: $1"; [ -n "${2:-}" ] && echo "$2" | sed 's/^/        /'; }
 # expect WHAT PATTERN OUTPUT: the probe's lines hold the pattern.
 expect() { if grep -qE -- "$2" <<<"$3"; then ok "$1"; else bad "$1 (no line like: $2)" "$3"; fi; }
 refuse() { if grep -qE -- "$2" <<<"$3"; then bad "$1 (a line like: $2)" "$3"; else ok "$1"; fi; }
@@ -199,7 +208,7 @@ lossy() {
 if wanted jpeg; then
     case_ jpeg
     if [ ! -f "$dir/picture.png" ] || ! have ffplay; then
-        echo "skipped jpeg: no ffmpeg and ffplay for a picture of many colours"
+        missing "jpeg: no ffmpeg and ffplay for a picture of many colours" SMOKE_REQUIRE_FFMPEG
     else
         xvnc -SecurityTypes None
         lossy Xvnc "$port" --allow-none
@@ -379,7 +388,7 @@ fi
 if wanted clipboard; then
     case_ clipboard
     if [ "$gtk" = 0 ]; then
-        echo "skipped clipboard: no Python with GTK 4 for an X client with a clipboard"
+        missing "clipboard: no Python with GTK 4 for an X client with a clipboard" SMOKE_REQUIRE_GI
     else
         xvnc -SecurityTypes None
         out="$(run "$port" --allow-none)"
@@ -458,7 +467,7 @@ if wanted backend; then
     expect "and the session can't any more" "^could at the end: resize false, monitors false" "$out"
     # The clipboard, in Windows' form on our side.
     if [ "$gtk" = 0 ]; then
-        echo "skipped backend's clipboard: no Python with GTK 4 for an X client with a clipboard"
+        missing "backend's clipboard: no Python with GTK 4 for an X client with a clipboard" SMOKE_REQUIRE_GI
     else
         (sleep 0.8; clip set "from the X side: ünïcode €
 its second line" 2) &
@@ -492,7 +501,7 @@ fi
 if wanted x11vnc; then
     case_ x11vnc
     if ! have x11vnc; then
-        echo "skipped x11vnc: not installed"
+        missing "x11vnc: not installed" SMOKE_REQUIRE_X11VNC
     else
         xvnc -SecurityTypes None
         # (x11vnc gives up where it sees a Wayland session around it.)
