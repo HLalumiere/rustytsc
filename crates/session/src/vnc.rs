@@ -112,6 +112,14 @@ pub fn prepare(opts: &cli::Options, file: Option<&RdpFile>) -> Result<Start, Str
         // The same for how hard the server packs what it sends: 0 to 9, else its own.
         compress: named.get_int("vnc compression").filter(|l| (0..=9).contains(l)).map(|l| l as u8),
         encoding: encoding(&named),
+        // A link that died without a word is noticed, always; the session is then
+        // brought back unless the file says not to, as often as it says (RDP's keys,
+        // and their defaults).
+        keepalive: Some(rfb::Keepalive::default()),
+        reconnect: on("autoreconnection enabled", true).then(|| rfb::Reconnect {
+            attempts: named.get_int("autoreconnect max retries").filter(|n| *n > 0).map_or(20, |n| n.min(1000) as u32),
+            ..rfb::Reconnect::default()
+        }),
         // The pointer in its remote shape, drawn here. Looking only, the pointer to see
         // is the remote one, where it is: the server draws it into the picture.
         cursor: !view_only && on("vnc local cursor", true),
@@ -161,7 +169,7 @@ impl Module for Start {
             eprintln!("vnc: view only: nothing typed, clicked or copied here is sent");
         }
         trace!(
-            "the sign-in {}; the picture {}{}{}; the pointer {}; the clipboard {}",
+            "the sign-in {}; the picture {}{}{}; the pointer {}; the clipboard {}; a connection that breaks {}",
             match o.require {
                 rfb::Require::Any => "whatever the server offers",
                 rfb::Require::Encrypted => "encrypted only",
@@ -179,7 +187,8 @@ impl Module for Start {
                 (false, _) => "not shared",
                 (true, true) => "the server's, here",
                 (true, false) => "shared",
-            }
+            },
+            o.reconnect.map_or("ends the session".to_string(), |r| format!("is made again, in up to {} attempts", r.attempts))
         );
         let glue = Glue { shared, tx, shapes: Default::default(), sign_in: self.sign_in };
         let session = rfb::Session::connect(&address.host, address.port, CONNECT_TIMEOUT, self.options, glue).map_err(|e| format!("session: {e}"))?;
@@ -221,6 +230,14 @@ struct SignIn {
     to_save: Option<(Target, keyring::Saved)>,
     /// The certificates and keys accepted so far, by their SHA-256 in hex.
     accepted: Vec<String>,
+    /// What the sign-in under way was given, and what the last one that went through
+    /// was: a session brought back after its connection broke signs in with that, and
+    /// nobody is asked. Kept for as long as the session runs, as an RDP session keeps
+    /// its own for the same.
+    offered: Option<Credentials>,
+    good: Option<Credentials>,
+    /// The session is being brought back.
+    back: bool,
 }
 
 impl SignIn {
@@ -248,9 +265,20 @@ impl SignIn {
         std::mem::replace(&mut self.privacy, promptproto::Privacy::Unchecked) != promptproto::Privacy::Unchecked
     }
 
+    /// The password, and the name where `name` says the server wants one: what signed
+    /// the session in before, when it is brought back; else as [`ask`](Self::ask) finds.
+    fn credentials(&mut self, name: bool) -> Option<Credentials> {
+        let given = match self.good.clone().filter(|_| self.back) {
+            Some(before) => Some(before),
+            None => self.ask(name),
+        };
+        self.offered.clone_from(&given);
+        given
+    }
+
     /// The password, and the name where `name` says the server wants one: the runner's,
     /// else the keyring's (once), else typed, with the offer to remember it.
-    fn credentials(&mut self, name: bool) -> Option<Credentials> {
+    fn ask(&mut self, name: bool) -> Option<Credentials> {
         if let Some(c) = prompt::from_runner() {
             self.given = true;
             return Some(c);
@@ -302,6 +330,10 @@ impl SignIn {
     /// Signed in: what was typed is good, and is remembered now if the user said so
     /// (on a thread: the keyring may ask to be unlocked).
     fn signed_in(&mut self) {
+        self.back = false;
+        if let Some(offered) = self.offered.take() {
+            self.good = Some(offered);
+        }
         if let Some((t, s)) = self.to_save.take() {
             std::thread::spawn(move || match keyring::save(&t, &s.user, &s.password) {
                 Ok(()) => eprintln!("keyring: saved the password for {}", t.describe()),
@@ -506,6 +538,25 @@ impl rfb::Handler for Glue {
         trace!("bell");
     }
 
+    /// Tell the Wayland thread, which shows it over the desktop, and the log, in the
+    /// lines an RDP session has for the same.
+    fn reconnecting(&mut self, attempt: u32, most: u32, why: &str) {
+        self.sign_in.back = true;
+        // One write for both lines: nothing comes between them.
+        eprint!("vnc: {}\nreconnecting: attempt {attempt} of {most}\n", prompt::clean(why, false));
+        crate::launcher::status(promptproto::Status::Reconnecting { attempt, max: most });
+        let _ = self.tx.send(Event::Reconnecting(attempt, most));
+    }
+
+    /// The frame that follows makes the desktop's surface anew, at the size it has now.
+    fn reconnected(&mut self, width: u32, height: u32, name: &str) {
+        trace!("signed in again: a desktop of {width}x{height}, named \"{}\"", prompt::clean(name, false));
+        self.sign_in.signed_in();
+        eprintln!("reconnected");
+        crate::launcher::status(promptproto::Status::Connected);
+        let _ = self.tx.send(Event::Reconnected);
+    }
+
     fn quality(&mut self, step: &rfb::follow::Step) {
         trace!("picture quality {step}");
     }
@@ -591,6 +642,13 @@ mod tests {
         // What the sign-in must give; a number that isn't one of the three asks the most.
         use rfb::Require::{Any, Checked, Encrypted};
         assert_eq!((packed("").require, packed("vnc security:i:0\n").require, packed("vnc security:i:1\n").require, packed("vnc security:i:2\n").require, packed("vnc security:i:7\n").require), (Any, Any, Encrypted, Checked, Checked));
+        // A dead connection is looked for, and the session brought back as an RDP
+        // session is: unless the file says not to, as often as it says.
+        assert_eq!((d.keepalive, d.reconnect), (Some(rfb::Keepalive::default()), Some(rfb::Reconnect::default())));
+        assert_eq!(rfb::Reconnect::default().attempts, 20);
+        let back = |text: &str| packed(text).reconnect.map(|r| r.attempts);
+        assert_eq!((back("autoreconnection enabled:i:0\n"), packed("autoreconnection enabled:i:0\n").keepalive.is_some()), (None, true));
+        assert_eq!((back("autoreconnect max retries:i:5\n"), back("autoreconnect max retries:i:0\n"), back("autoreconnect max retries:i:-2\n"), back("autoreconnect max retries:i:5000\n")), (Some(5), Some(20), Some(20), Some(1000)));
         // Looking only: the server draws its own pointer.
         let look = made(&["f.rdp"], "full address:s:vnc://h\nvnc view only:i:1\n");
         assert!(look.view_only() && look.options.view_only && !look.options.cursor && look.options.clipboard);
@@ -686,6 +744,39 @@ mod tests {
             ToLauncher::Credentials { kind: AuthKind::Server, user, retry: false, privacy: promptproto::Privacy::Private, .. } => assert_eq!(user, "ada"),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_session_brought_back_signs_in_with_what_signed_it_in() {
+        let _g = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let launcher = fake_launcher(|m| match m {
+            ToLauncher::Credentials { id, retry, .. } => {
+                let password = Secret::new(if *retry { "second".into() } else { "first".into() });
+                Some(ToSession::Credentials { id: *id, answer: Some(CredAnswer { user: String::new(), password, remember: false }) })
+            }
+            _ => None,
+        });
+        let mut s = public();
+        // Turned down once, then signed in with the second.
+        assert_eq!(s.credentials(false).unwrap().password.as_deref(), Some("first"));
+        assert!(s.again());
+        assert_eq!(s.credentials(false).unwrap().password.as_deref(), Some("second"));
+        s.signed_in();
+        // The connection broke: the new one signs in with that, twice over, and nobody
+        // is asked.
+        for _ in 0..2 {
+            s.back = true;
+            assert_eq!(s.credentials(false).unwrap().password.as_deref(), Some("second"));
+            s.signed_in();
+            assert!(!s.back);
+        }
+        // A sign-in that nobody was asked for (the server wanted none) leaves it be.
+        s.back = true;
+        s.signed_in();
+        s.back = true;
+        assert_eq!(s.credentials(false).unwrap().password.as_deref(), Some("second"));
+        detach();
+        assert_eq!(launcher.join().unwrap().len(), 2);
     }
 
     #[test]
