@@ -50,6 +50,11 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.2.6" date="2026-12-23" type="stable">
+      <description>
+        <p>Inside: a test that could wait for ever on a program it had ended no longer does. The app itself is unchanged.</p>
+      </description>
+    </release>
     <release version="1.2.5" date="2026-12-23" type="stable">
       <description>
         <p>The notice that a connection's settings come from a file rustytsc didn't save no longer covers the "Protocol" and "Computer" boxes of the small dialog: they move down to make room for it.</p>
