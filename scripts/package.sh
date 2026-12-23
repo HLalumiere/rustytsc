@@ -92,10 +92,11 @@ if sed -n 's/.*R\(UN\)\{0,1\}PATH.*\[\(.*\)\]/\2/p' <<<"$rpaths" | tr ':' '\n' |
     exit 1
 fi
 
-summary="Remote Desktop (RDP) client for Wayland, like Windows' mstsc"
+summary="Remote Desktop (RDP) and VNC client for Wayland, like Windows' mstsc"
 description="A connection dialog and .rdp files as mstsc has them, a connection manager
 with sessions in tabs, full screen across monitors, RemoteApp windows, GPU-drawn H.264,
-and redirection of sound, clipboard, drives, printers, cameras and USB devices."
+and redirection of sound, clipboard, drives, printers, cameras and USB devices.
+VNC servers too, in the same dialog, manager and windows."
 
 if [ "$deb" = 1 ]; then
     arch="$(dpkg --print-architecture)"

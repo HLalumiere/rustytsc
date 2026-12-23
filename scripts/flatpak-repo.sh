@@ -61,7 +61,7 @@ cat > "$OUT/rustytsc.flatpakrepo" <<EOF
 Title=rustytsc
 Url=$URL/repo/
 Homepage=https://github.com/HLalumiere/rustytsc
-Comment=rustytsc, a Wayland-native Remote Desktop (RDP) client for Linux
+Comment=rustytsc, a Wayland-native Remote Desktop (RDP) and VNC client for Linux
 GPGKey=$PUBLIC
 EOF
 
@@ -73,7 +73,7 @@ cat > "$OUT/index.html" <<EOF
 </head>
 <body>
 <h1>rustytsc Flatpak repository</h1>
-<p><a href="https://github.com/HLalumiere/rustytsc">rustytsc</a> is a Wayland-native Remote Desktop (RDP) client for Linux. This repository has its Flatpak, signed. To install it, and get its updates with <code>flatpak update</code>:</p>
+<p><a href="https://github.com/HLalumiere/rustytsc">rustytsc</a> is a Wayland-native Remote Desktop (RDP) client for Linux, which connects to VNC servers too. This repository has its Flatpak, signed. To install it, and get its updates with <code>flatpak update</code>:</p>
 <pre>flatpak install --user $URL/rustytsc.flatpakref</pre>
 <p>The GNOME runtime it needs comes from Flathub, which this adds if you don't have it.</p>
 <p>To add only the repository: <code>flatpak remote-add --user rustytsc $URL/rustytsc.flatpakrepo</code></p>

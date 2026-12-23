@@ -1451,6 +1451,42 @@ at the end, a patch (tests and docs: nothing new for the user to do):
 - **Live cases** need the servers and someone there: none is run in this phase unless a
   server is at hand; the runner's path is checked by the unattended case.
 
+**Progress** (2026-12-22, on the branch v5-vnc-tests): the four steps are built.
+
+- **Step 1, the list and CI:** a sixth shard, `vnc`, with both scripts; the runner gets
+  `tigervnc-standalone-server tigervnc-tools x11vnc xfonts-base x11-utils
+  x11-xserver-utils gir1.2-gtk-4.0 ffmpeg`. `SMOKE_REQUIRE_XVNC`, `_X11VNC`, `_GI` and
+  `_FFMPEG` turn a skip into a failure, in `vnc-smoke.sh`, `rfb-servers.sh`, the
+  launcher's case V4 and the live runner. `rfb-servers.sh` writes PASS, FAIL and SKIP
+  lines as the other scripts do, so the table counts them.
+- **Step 2, the two checks:** a French keyboard's "a" on the key where the server has
+  its "q", against a server that goes by what a key types and against Xvnc with
+  RawKeyboard, which goes by the key; the pointer's shape arriving, seen where our
+  pointer is, changing with the server's, and gone from the picture once ours is out of
+  the window. 174 checks (159 before).
+  - **Found:** a picture of a headless output has our pointer in it whatever grim is
+    told, and Xvnc's desktop has no pointer until a program gives its root window one.
+    Two older checks passed for nothing because of the two together; they are replaced.
+    `pix.py differs` compares a box of two pictures.
+- **Step 3, live cases:** `protocol = "vnc"` on a case or a session; `.rustytsc` files
+  with the protocol's key and no gateway; the VNC server asked for apart, with its kind
+  (`requires = ["vnc-apple"]` and the like: `cases::VNC_KINDS`); `<vnc-server>` and
+  `<vnc-user>` in the results; a wrong password with its wrong part first (VNC reads
+  eight characters). V1 to V22, in 17 groups. `test_server` with the protocol is an Xvnc
+  the runner starts on 127.0.0.1:5975 (V1, unattended).
+  - **Decided:** the cases' files are `.rustytsc`, not `.vnc` as this phase's first
+    words had it: `.vnc` is other viewers' format (V15 imports one), and V4 made
+    `.rustytsc` ours.
+  - **Decided:** a QEMU display and a Proxmox console are one kind (`qemu`): Proxmox's
+    is QEMU's, reached directly (`args: -vnc`), not through its web proxy.
+- **Step 4, docs:** README (first lines, features, status), the packages' summaries,
+  STATUS.md, LIVE-TESTS.md and the group guide, SMOKE-PLAN.md; the wiki's VNC
+  Connections ("Which servers"), Roadmap and Development. The options pages didn't
+  change: the catalog is V4's.
+
+**Checked by:** 853 unit tests and clippy; `scripts/smoke.sh --jobs 4`, all 20 scripts (vnc 174 checks, rfb-servers 121, launcher 268, the 35 unattended live cases); each VNC script
+with the servers hidden. **Not checked:** V2 to V22 against their servers.
+
 ### V6. Ahead of the others (weight 3)
 
 The rest of "VNC: what we add", each a patch merge with its smoke check and its
