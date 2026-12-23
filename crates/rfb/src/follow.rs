@@ -12,14 +12,20 @@
 //! likely the server's own time). The whole picture we asked for ourselves (at the
 //! start, after a change of size, or when the quality went up) isn't judged: it is no
 //! ordinary update. Nor is what the server made before it heard of a change of levels:
-//! the session says when that is over.
+//! the session says when that is over. And on a JPEG rung, an update that weighs for its
+//! pixels more than half of what the exact ones did is no JPEG (text, or a server's
+//! exact repair of what it sent as JPEG, as TigerVNC makes them): no lower rung would
+//! make it lighter, so it doesn't say that the link is slow for the rung.
 //!
 //! **What is decided**, a window at a time ([`WINDOW`]):
 //! - The slowest update took longer than [`SLOW`]: down, to the best rung at which it
 //!   would have come within [`AIM`], going by what each rung's pictures weigh.
 //! - A step down is a trial. If the next updates don't arrive sooner for their pixels,
 //!   it isn't the link that is slow, or the server makes nothing of the levels: the step
-//!   is taken back, and none is tried again for [`REST`].
+//!   is taken back, and none is tried again for [`REST`]. All the updates count here,
+//!   whatever their size, once there are pixels enough to tell: a server's own exact
+//!   repair of what it sent as JPEG (TigerVNC's) weighs what it did before, and alone
+//!   would say that nothing was gained.
 //! - Every update of a window would have come within [`EASY`] on a better rung, some
 //!   windows on end: up, to that rung. Here an update's time is all of it, from its
 //!   first byte to its last, our own work on it included, and updates of any size count:
@@ -145,8 +151,9 @@ impl fmt::Display for Step {
 struct Trial {
     /// The rung before the step.
     from: usize,
-    /// Seconds an update's pixel took to arrive there.
+    /// Seconds an update's pixel took to arrive there, and the pixels that said so.
     per_pixel: f64,
+    pixels: u64,
 }
 
 /// The rung we are on, and what the updates of this window said.
@@ -156,9 +163,13 @@ pub struct Follow {
     compress: Option<u8>,
     rung: usize,
     began: Instant,
-    /// Of the updates of some size: the longest wait for one's bytes, the waits
-    /// together, and their pixels.
+    /// Of the updates of some size: the longest wait for one's bytes.
     slowest: Option<Duration>,
+    /// Of the updates of some size on the exact rung: their bytes and pixels.
+    heavy: (u64, u64),
+    /// Bytes a pixel, as the exact updates weighed that were too slow.
+    dense: Option<f64>,
+    /// Of all the updates: the waits for their bytes together, and their pixels.
     waited: Duration,
     pixels: u64,
     /// Of all the updates: the longest one took from its first byte to its last, and
@@ -190,6 +201,8 @@ impl Follow {
             rung: 0,
             began: now,
             slowest: None,
+            heavy: (0, 0),
+            dense: None,
             waited: Duration::ZERO,
             pixels: 0,
             longest: None,
@@ -247,10 +260,17 @@ impl Follow {
     pub fn update(&mut self, bytes: u64, pixels: u64, took: Duration, waited: Duration) {
         let took = took.max(waited);
         self.longest = Some(self.longest.map_or((took, waited), |l| (l.0.max(took), l.1.max(waited))));
-        if bytes >= EVIDENCE {
+        self.waited += waited;
+        self.pixels += pixels;
+        if bytes < EVIDENCE {
+            return;
+        }
+        if self.rung == 0 {
+            self.heavy = (self.heavy.0 + bytes, self.heavy.1 + pixels);
+        }
+        // (On a JPEG rung, what is as heavy as the exact ones were is no JPEG.)
+        if self.rung == 0 || self.dense.is_none_or(|dense| bytes as f64 <= dense / 2.0 * pixels as f64) {
             self.slowest = Some(self.slowest.map_or(waited, |s| s.max(waited)));
-            self.waited += waited;
-            self.pixels += pixels;
         }
     }
 
@@ -276,19 +296,21 @@ impl Follow {
         }
         self.began = now;
         let (waited, pixels, slowest) = (std::mem::take(&mut self.waited), std::mem::take(&mut self.pixels), self.slowest.take());
+        let heavy = std::mem::take(&mut self.heavy);
         // No update at all: nothing is known.
         let (took, wait) = self.longest.take()?;
 
-        if let Some(slowest) = slowest {
-            let per_pixel = waited.as_secs_f64() / pixels.max(1) as f64;
-            if let Some(trial) = self.trial.take() {
-                if per_pixel > trial.per_pixel * GAIN {
-                    self.rung = trial.from;
-                    (self.sure, self.hope, self.rose) = ((0, 0), 0, false);
-                    self.rest_until = Some(now + REST);
-                    return Some(self.step(Why::NoGain, slowest));
-                }
+        // A trial is over with the first window that has pixels enough to tell.
+        let per_pixel = waited.as_secs_f64() / pixels.max(1) as f64;
+        if let Some(trial) = self.trial.take_if(|trial| pixels >= trial.pixels / 4) {
+            if per_pixel > trial.per_pixel * GAIN {
+                self.rung = trial.from;
+                (self.sure, self.hope, self.rose) = ((0, 0), 0, false);
+                self.rest_until = Some(now + REST);
+                return Some(self.step(Why::NoGain, wait));
             }
+        }
+        if let Some(slowest) = slowest {
             if slowest > SLOW {
                 (self.sure, self.hope) = ((0, 0), 0);
                 let resting = self.rest_until.is_some_and(|until| now < until);
@@ -296,12 +318,15 @@ impl Follow {
                     return None;
                 }
                 let from = self.rung;
+                if from == 0 && heavy.1 > 0 {
+                    self.dense = Some(heavy.0 as f64 / heavy.1 as f64);
+                }
                 self.rung = (from + 1..RUNGS.len()).find(|rung| slowest.mul_f64(WEIGHT[*rung] / WEIGHT[from]) <= AIM).unwrap_or(RUNGS.len() - 1);
                 // A step up that didn't hold: the next one waits longer.
                 if std::mem::take(&mut self.rose) {
                     self.patience = (self.patience * 2).min(MOST_PATIENCE);
                 }
-                self.trial = Some(Trial { from, per_pixel });
+                self.trial = Some(Trial { from, per_pixel, pixels });
                 return Some(self.step(Why::Slow, slowest));
             }
         }
@@ -338,7 +363,8 @@ mod tests {
     use super::*;
 
     const MS: Duration = Duration::from_millis(1);
-    const BIG: u64 = 200_000;
+    /// What a picture of [`PIXELS`] weighs exact.
+    const BIG: u64 = 400_000;
     const PIXELS: u64 = 1_000_000;
 
     /// A follower, and the clock its windows go by.
@@ -356,12 +382,21 @@ mod tests {
             self.follow.update(bytes, PIXELS, MS * ms, MS * ms);
             self.quiet()
         }
+        /// What that picture weighs on the rung we are on.
+        fn big(&self) -> u64 {
+            (BIG as f64 * WEIGHT[self.follow.rung]) as u64
+        }
         fn window(&mut self, ms: u32) -> Option<Step> {
-            self.window_of(BIG, ms)
+            self.window_of(self.big(), ms)
+        }
+        /// A window in which a small update of few pixels took `ms` to arrive.
+        fn small(&mut self, ms: u32) -> Option<Step> {
+            self.follow.update(3000, PIXELS / 100, MS * ms, MS * ms);
+            self.quiet()
         }
         /// A window in which an update took `took` ms, `waited` of them for its bytes.
         fn busy(&mut self, took: u32, waited: u32) -> Option<Step> {
-            self.follow.update(BIG, PIXELS, MS * took, MS * waited);
+            self.follow.update(self.big(), PIXELS, MS * took, MS * waited);
             self.quiet()
         }
         fn quiet(&mut self) -> Option<Step> {
@@ -424,8 +459,10 @@ mod tests {
     fn a_step_down_that_brings_nothing_is_taken_back_and_not_tried_for_a_while() {
         let mut b = Bench::new(None);
         assert_eq!(b.window(300).unwrap().levels.jpeg, Some(4));
-        // Windows without an update of some size leave the trial open.
+        // Windows without an update, or with too few pixels to tell, leave the trial
+        // open.
         assert_eq!(b.quiet(), None);
+        assert_eq!(b.small(40), None);
         // The same pixels took as long: not the link.
         let step = b.window(290).unwrap();
         assert_eq!((step.levels, step.why, step.refresh), (RUNGS[0], Why::NoGain, true));
@@ -435,6 +472,47 @@ mod tests {
             assert_eq!(b.window(300), None);
         }
         assert_eq!(b.window(300).unwrap().why, Why::Slow);
+    }
+
+    #[test]
+    fn a_servers_exact_repairs_of_its_jpeg_dont_say_that_nothing_was_gained() {
+        // As against TigerVNC through 4 Mbit/s: a moving picture of 76 800 pixels, exact
+        // in a quarter of a second.
+        let mut b = Bench::new(None);
+        b.follow.update(130_000, 76_800, MS * 260, MS * 253);
+        assert_eq!(b.quiet().unwrap().levels.jpeg, Some(4));
+        // As JPEG its updates are under the size that says anything of the link. What is
+        // over it are the server's repairs of what stood still, exact: as heavy for
+        // their pixels as before. All of them together came much sooner.
+        for _ in 0..3 {
+            for _ in 0..6 {
+                b.follow.update(15_500, 76_800, MS * 32, MS * 23);
+            }
+            b.follow.update(39_000, 19_908, MS * 78, MS * 73);
+            assert_eq!(b.quiet(), None);
+        }
+        // Nor does a repair that took long say that the link is slow for this rung: no
+        // lower one would make it lighter.
+        for _ in 0..3 {
+            b.follow.update(15_500, 76_800, MS * 32, MS * 23);
+            b.follow.update(60_000, 30_000, MS * 125, MS * 120);
+            assert_eq!(b.quiet(), None);
+        }
+        assert_eq!(b.jpeg(), Some(4));
+        // An update that is JPEG, for what it weighs, does.
+        b.follow.update(60_000, 300_000, MS * 125, MS * 120);
+        let step = b.quiet().unwrap();
+        assert_eq!((step.levels.jpeg, step.why), (Some(0), Why::Slow));
+    }
+
+    #[test]
+    fn a_server_that_makes_nothing_of_the_levels_is_left_at_exact() {
+        // As heavy as before, as slow as before: back, and what it sends on the way
+        // doesn't take the quality further down.
+        let mut b = Bench::new(None);
+        assert_eq!(b.window_of(BIG, 100).unwrap().levels.jpeg, Some(8));
+        let step = b.window_of(BIG, 100).unwrap();
+        assert_eq!((step.levels, step.why), (RUNGS[0], Why::NoGain));
     }
 
     #[test]
@@ -520,15 +598,15 @@ mod tests {
     fn small_updates_in_time_bring_the_quality_back_and_never_take_it_down() {
         let mut b = Bench::new(None);
         // A small one that took long: the server thinking. Nothing to go down for.
-        assert_eq!(b.window_of(3000, 500), None);
+        assert_eq!(b.small(500), None);
         assert_eq!(b.window(300).unwrap().levels.jpeg, Some(4));
         // Nor is it a reason to go up.
-        assert_eq!(b.window_of(3000, 500), None);
+        assert_eq!(b.small(500), None);
         // Small ones in time, three windows on end: what is on screen may be better.
-        // (The trial is over with it: nothing of some size came since the step.)
-        assert_eq!(b.window_of(3000, 2), None);
-        assert_eq!(b.window_of(3000, 2), None);
-        let step = b.window_of(3000, 2).unwrap();
+        // (The trial is over with it: too few pixels came since the step to tell.)
+        assert_eq!(b.small(2), None);
+        assert_eq!(b.small(2), None);
+        let step = b.small(2).unwrap();
         assert_eq!((step.levels, step.why, step.refresh), (RUNGS[0], Why::Quick, true));
         assert_eq!(b.window(60), None);
     }
@@ -539,7 +617,7 @@ mod tests {
         // 700 kB of picture, exact, and a link of 2 Mbit/s: 2.8 s to have it again,
         // 0.9 s at JPEG 8, 0.36 s at JPEG 4.
         b.follow.whole(700_000);
-        b.follow.measure(BIG, MS * 800, MS * 800, None);
+        b.follow.measure(200_000, MS * 800, MS * 800, None);
         assert_eq!(b.window(2000).unwrap().levels.jpeg, Some(0));
         // In time, with time for anything: up, to JPEG 4 and no further.
         assert_eq!(b.window_of(3000, 1), None);
@@ -553,7 +631,7 @@ mod tests {
         }
         // An update that came sooner than such a link could bring it: the link is
         // faster now, 41.5 Mbit/s at the least, and exact is near (0.15 s).
-        b.follow.measure(BIG, MS * 30, Duration::ZERO, Some(MS * 10));
+        b.follow.measure(200_000, MS * 30, Duration::ZERO, Some(MS * 10));
         assert_eq!(b.follow.kbps(), Some(41_500));
         assert_eq!(b.window_of(3000, 1), None);
         assert_eq!(b.window_of(3000, 1), None);
@@ -595,29 +673,29 @@ mod tests {
         let mut b = Bench::new(None);
         assert_eq!(b.follow.kbps(), None);
         // There already, or mostly: nothing to tell. Nor does a small one.
-        b.follow.measure(BIG, MS * 2, MS * 2, None);
-        b.follow.measure(BIG, MS * 800, MS * 300, None);
+        b.follow.measure(200_000, MS * 2, MS * 2, None);
+        b.follow.measure(200_000, MS * 800, MS * 300, None);
         b.follow.measure(EVIDENCE - 1, MS * 800, MS * 800, Some(MS * 800));
         assert_eq!(b.follow.kbps(), None);
         // 200 000 bytes in 800 ms, most of it waited for: 2 Mbit/s.
-        b.follow.measure(BIG, MS * 800, MS * 700, None);
+        b.follow.measure(200_000, MS * 800, MS * 700, None);
         assert_eq!(b.follow.kbps(), Some(2000));
         // Smoothed: a quarter of each new one.
-        b.follow.measure(BIG, MS * 400, MS * 400, Some(MS * 400));
+        b.follow.measure(200_000, MS * 400, MS * 400, Some(MS * 400));
         assert_eq!(b.follow.kbps(), Some(2500));
         // One whose bytes were there says nothing, however soon we were done with it:
         // they may have been long in coming.
-        b.follow.measure(BIG, MS * 10, Duration::ZERO, None);
+        b.follow.measure(200_000, MS * 10, Duration::ZERO, None);
         assert_eq!(b.follow.kbps(), Some(2500));
         // One that came after the socket was empty says the link is no slower than it
         // came: more, never less.
-        b.follow.measure(BIG, MS * 1600, MS * 100, Some(MS * 1700));
+        b.follow.measure(200_000, MS * 1600, MS * 100, Some(MS * 1700));
         assert_eq!(b.follow.kbps(), Some(2500));
-        b.follow.measure(BIG, MS * 100, Duration::ZERO, Some(MS * 100));
+        b.follow.measure(200_000, MS * 100, Duration::ZERO, Some(MS * 100));
         assert_eq!(b.follow.kbps(), Some(5875));
         // And is the first word where there was none.
         let mut b = Bench::new(None);
-        b.follow.measure(BIG, MS * 100, Duration::ZERO, Some(MS * 100));
+        b.follow.measure(200_000, MS * 100, Duration::ZERO, Some(MS * 100));
         assert_eq!(b.follow.kbps(), Some(16_000));
     }
 }
