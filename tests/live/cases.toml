@@ -1996,7 +1996,7 @@ args = ["/w:1600", "/h:900", "--set=rustytsc graphics pipeline:i:0"]
 id = "vnc-desktop"
 title = "A VNC desktop in a 1280×800 window: the picture, input, the clipboard, sizes"
 protocol = "vnc"
-cases = ["V2", "V3", "V4", "V5", "V6", "V7"]
+cases = ["V2", "V3", "V4", "V5", "V6", "V7", "V23"]
 args = ["/w:1280", "/h:800", "--allow=clipboard", "--debug=vnc"]
 
 # In part unattended: on our own test server, scripts/classic-smoke.sh draws with planar
@@ -2583,6 +2583,18 @@ title = "The pointer takes the server's shapes"
 expect = [
     { see = "It changes there: a text bar, resize arrows, a hand.", do = ["Move over text, a window's edge and a link on the server's desktop."] },
     "One pointer only: no second one drawn in the picture, trailing behind yours.",
+]
+
+# Unattended against Xvnc: scripts/rfb-servers.sh (its case "pacing") and
+# scripts/vnc-smoke.sh. Here, what the server at hand does, and the figure a person reads.
+[[case]]
+id = "V23"
+area = "vnc"
+title = "Updates as the server has them, and the trip there and back measured"
+expect = [
+    { see = "\"Network\" has a round trip in milliseconds (TigerVNC), or \"not measured\" (a server without fences).", do = ["While something moves on the server's desktop, open ☰ › Statistics."] },
+    { see = "The picture doesn't fall behind, and the pointer and the keys still answer at once.", do = ["Play a video or an animation there for half a minute, and type and click meanwhile."] },
+    { see = "Back on screen, the picture is the desktop as it is now: no old frames played first.", do = ["Minimize the window for ten seconds while the video plays, then bring it back."] },
 ]
 
 # In part unattended: scripts/vnc-smoke.sh (Xvnc's refusal). Here, the server's own words

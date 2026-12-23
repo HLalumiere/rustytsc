@@ -31,6 +31,7 @@ enum Seen {
     DataRequest(u32),
     Leds(u16),
     Bell,
+    Paced(bool),
     Ended(EndReason),
 }
 
@@ -110,6 +111,9 @@ impl Handler for Recorder {
     }
     fn bell(&mut self) {
         self.tx.send(Seen::Bell).unwrap();
+    }
+    fn paced(&mut self, continuous: bool) {
+        self.tx.send(Seen::Paced(continuous)).unwrap();
     }
     fn disconnected(&mut self, reason: EndReason) {
         self.tx.send(Seen::Ended(reason)).unwrap();
@@ -247,6 +251,117 @@ fn updates_are_asked_for_as_frames_are_acknowledged_and_shown() {
     // One request for each frame acknowledged while shown, and none after the last.
     assert_eq!(requests(&report), [(false, 64, 48), (true, 64, 48), (true, 64, 48)]);
     assert!(canvas.bgra == report.framebuffer, "the picture differs from the server's");
+}
+
+/// The frames that come in the next fifth of a second, by their ids.
+fn frames_now(s: &Running) -> Vec<u32> {
+    let mut ids = Vec::new();
+    while let Ok(seen) = s.seen.recv_timeout(Duration::from_millis(200)) {
+        match seen {
+            Seen::Frame(Some(id)) => ids.push(id),
+            other => panic!("only frames were due, and this came: {other:?}"),
+        }
+    }
+    ids
+}
+
+fn paced(report: &Report) -> Vec<String> {
+    let said = |m: &Message| match m {
+        Message::UpdateRequest { incremental, width, height, .. } => Some(format!("{} {width}×{height}", if *incremental { "changes" } else { "all" })),
+        Message::ContinuousUpdates { enable, width, height, .. } => Some(format!("{} {width}×{height}", if *enable { "on" } else { "off" })),
+        _ => None,
+    };
+    report.messages.iter().filter_map(said).collect()
+}
+
+#[test]
+fn updates_come_unasked_from_a_server_that_has_them_and_are_held_to_what_is_shown() {
+    let update = |seed| Step::Update(vec![Draw::Raw { x: seed as u16, y: 2, width: 20, height: 10, seed }]);
+    let script = (1..=6).map(update).chain([Step::UntilOff]).chain((7..=8).map(update)).collect();
+    let s = start(Server { fence: true, continuous: true, script, ..Server::default() });
+    s.begun();
+    // The server said it has them before it sent its first picture. Then its updates
+    // with no request: as many as may wait to be shown, and no more until one is.
+    assert_eq!(s.next(), Seen::Paced(true));
+    assert_eq!(s.next(), Seen::Frame(Some(1)));
+    assert_eq!(frames_now(&s), [2, 3]);
+    assert!(s.handle.ack_frame(1));
+    assert_eq!(frames_now(&s), [4]);
+    // Two shown at once (the later one says so for both): two more.
+    assert!(s.handle.ack_frame(3));
+    assert_eq!(frames_now(&s), [5, 6]);
+    assert!(s.handle.ack_frame(6));
+    assert_eq!(frames_now(&s), [7]);
+    // Off screen: the updates are switched off, and nothing comes.
+    assert!(s.handle.show_output(false));
+    assert!(s.handle.ack_frame(7));
+    assert_eq!(frames_now(&s), []);
+    // On screen again: on again, and the rest comes.
+    assert!(s.handle.show_output(true));
+    assert_eq!(frames_now(&s), [8, 9]);
+    assert!(s.handle.ack_frame(9));
+    s.quiet();
+    // The trip there and back was measured, by a fence of ours.
+    let stats = s.handle.stats();
+    assert!((1..1000).contains(&stats.rtt_ms), "{stats:?}");
+    let (report, canvas) = s.end();
+    assert!(report.played);
+    assert!(canvas.bgra == report.framebuffer, "the picture differs from the server's");
+    // All of the picture once, and never a request for changes.
+    assert_eq!(paced(&report), ["all 64×48", "on 64×48", "off 64×48", "on 64×48"]);
+    let ours: Vec<&Message> = report.messages.iter().filter(|m| matches!(m, Message::Fence { flags, .. } if flags & crate::fence::REQUEST != 0)).collect();
+    assert!(matches!(ours[..], [Message::Fence { flags, payload }, ..] if *flags == crate::fence::REQUEST | crate::fence::BLOCK_BEFORE && payload == &[0, 0, 0, 1]), "{ours:?}");
+}
+
+#[test]
+fn the_trip_there_and_back_is_measured_where_the_server_has_fences() {
+    // Fences alone: updates are asked for as ever.
+    let server = Server { fence: true, script: vec![Step::Update(vec![Draw::Raw { x: 3, y: 2, width: 20, height: 10, seed: 7 }])], ..Server::default() };
+    let s = start(server);
+    s.begun();
+    assert_eq!(s.next(), Seen::Frame(Some(1)));
+    assert_eq!(s.handle.stats().rtt_ms, 0);
+    assert_eq!(s.after(1), []);
+    let until = Instant::now() + Duration::from_secs(5);
+    while s.handle.stats().rtt_ms == 0 {
+        assert!(Instant::now() < until, "no answer to our fence in five seconds");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(s.handle.stats().rtt_ms < 1000);
+    let (report, _) = s.end();
+    assert_eq!(paced(&report), ["all 64×48", "changes 64×48"]);
+    // One fence in a second, however many frames come in it.
+    let ours: Vec<&Message> = report.messages.iter().filter(|m| matches!(m, Message::Fence { flags, .. } if flags & crate::fence::REQUEST != 0)).collect();
+    assert_eq!(ours, [&Message::Fence { flags: crate::fence::REQUEST | crate::fence::BLOCK_BEFORE, payload: vec![0, 0, 0, 1] }]);
+}
+
+#[test]
+fn updates_unasked_follow_the_desktops_size() {
+    let server = Server {
+        fence: true,
+        continuous: true,
+        script: vec![Step::Update(vec![Draw::Size { width: 80, height: 40, seed: 5 }]), Step::Update(vec![Draw::Raw { x: 70, y: 30, width: 10, height: 10, seed: 6 }])],
+        ..Server::default()
+    };
+    let s = start(server);
+    let mut frames = 0;
+    // The first picture, the new size, all of the new picture, and the last update.
+    while frames < 4 {
+        match s.next() {
+            Seen::Frame(Some(id)) => {
+                frames += 1;
+                assert!(s.handle.ack_frame(id));
+            }
+            Seen::Ended(why) => panic!("{why:?}"),
+            _ => {}
+        }
+    }
+    s.quiet();
+    let (report, canvas) = s.end();
+    assert!(report.played);
+    assert!(canvas.bgra == report.framebuffer, "the picture differs from the server's");
+    // For the new size: updates on for all of it, and all of the picture asked for.
+    assert_eq!(paced(&report), ["all 64×48", "on 64×48", "on 80×40", "all 80×40"]);
 }
 
 #[test]

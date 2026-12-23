@@ -500,6 +500,10 @@ impl rfb::Handler for Glue {
         trace!("bell");
     }
 
+    fn paced(&mut self, continuous: bool) {
+        trace!("{}", if continuous { "updates come as the server has them (ContinuousUpdates)" } else { "updates come one for each request" });
+    }
+
     fn disconnected(&mut self, reason: EndReason) {
         trace!("ended: {}", prompt::clean(&format!("{reason:?}"), false));
         let _ = self.tx.send(Event::Ended(reason));

@@ -305,6 +305,7 @@ printf 'full address:s:vnc://127.0.0.1:%s\nscreen mode id:i:1\n' "$VNC_PORT" > "
 if start_session win "$W/win.rustytsc"; then
     pass "a connection named by vnc:// signs in with the password"
     has "vnc: reached 127.0.0.1:$VNC_PORT" && pass "the trace names the address reached" || fail "no 'reached' line in the trace"
+    has "vnc: updates come as the server has them (ContinuousUpdates)" && pass "Xvnc's updates come as it has them, with no request for each" || fail "no word in the trace on updates that come unasked"
     has "a desktop of ${DW}x${DH}, named \"smoke desktop\"" && pass "the server's desktop is ${DW}x${DH}, by its name" || fail "the desktop's size or name isn't in the trace"
     has "vnc: this session is not encrypted" && pass "the log says the session isn't encrypted" || fail "no word in the log on the session not being encrypted"
     wins | grep -q "^Not encrypted - 127.0.0.1 - Remote Desktop Connection|" && pass "and so does the window's title" || fail "the title doesn't say it: $(wins)"

@@ -1472,7 +1472,7 @@ at the end, a patch (tests and docs: nothing new for the user to do):
   with the protocol's key and no gateway; the VNC server asked for apart, with its kind
   (`requires = ["vnc-apple"]` and the like: `cases::VNC_KINDS`); `<vnc-server>` and
   `<vnc-user>` in the results; a wrong password with its wrong part first (VNC reads
-  eight characters). V1 to V22, in 17 groups. `test_server` with the protocol is an Xvnc
+  eight characters). V1 to V22, in 17 groups (V23 came with V6). `test_server` with the protocol is an Xvnc
   the runner starts on 127.0.0.1:5975 (V1, unattended).
   - **Decided:** the cases' files are `.rustytsc`, not `.vnc` as this phase's first
     words had it: `.vnc` is other viewers' format (V15 imports one), and V4 made
@@ -1504,6 +1504,76 @@ comparison figures:
 - QEMU's audio through `crates/audio`.
 - The keepalive and auto-reconnect.
 - `scripts/compare-vnc.sh` and the wiki's figures.
+
+**Steps, each a branch and a patch merge of its own, every test passing** (ordered by
+what builds on what: the measured link first, the figures last):
+1. **Pacing over Fence and ContinuousUpdates**, and the trip there and back measured.
+   *Merged 2026-12-22 as 1.2.3: see Progress.*
+2. **Quality and compression following the link:** the bandwidth measured from how the
+   updates arrive, the levels sent again with SetEncodings when the link changes, the
+   file's settings as the ceiling. Checked against the strict server (the levels it is
+   sent as its link is slowed) and against Xvnc through a slowed loopback.
+3. **The keepalive and auto-reconnect:** a fence when nothing came for a few seconds; no
+   answer, and the link is dead; then the session's reconnect, as RDP's, the same
+   desktop coming back. Checked by a server that goes silent, and by Xvnc stopped and
+   started under a session (`scripts/vnc-smoke.sh`).
+4. **Input:** the forward button (extended mouse buttons), and the relative mouse with
+   the pointer locked (QEMU pointer motion change). Smooth scrolling is summed into
+   whole steps already (V2). Checked against the strict server; the relative mouse
+   against QEMU where there is one, else by a live case.
+5. **Graphics:** Tight's JPEG decoded to YUV and converted on the GPU; Open H.264
+   (encoding 50) through `crates/media`; the sharp filter for a scaled desktop.
+   Checked by pictures against the CPU's (the encodings' checks, with a tolerance for
+   JPEG), recorded streams, and frame times.
+6. **QEMU's audio** through `crates/audio`. Checked against the strict server playing a
+   tone into the test sink; against QEMU by a live case.
+7. **QEMU's heads as one session**, after the probe of where each head's pointer lands.
+8. **`scripts/compare-vnc.sh`** and the wiki's figures, for each line above that says
+   "better".
+
+**Progress**
+- **Step 1, pacing** (2026-12-22, merged as 1.2.3; branch v6-pacing, deleted):
+  - **In the crate:** ClientFence and ServerFence (type 248), EnableContinuousUpdates
+    and EndOfContinuousUpdates (150), their pseudo-encodings (-312, -313) asked for
+    always, and `Confirmed::fence` and `continuous`, which each send checks.
+  - **A fence of the server's** that asks for an answer gets it as it is read: the same
+    bytes, and of its flags the three that have a meaning (BlockBefore, BlockAfter,
+    SyncNext). Messages are read and done one at a time in order, so each of the three
+    holds without more. One that asks for none is an event: the answer to ours.
+  - **Updates as they come** are switched on, for the whole desktop, as soon as the
+    server has said it has them, and again with the new size when the desktop's
+    changes (with a request for all of the new picture, which a server answers either
+    way). No incremental request goes out while they are on: a server only ignores it.
+  - **Held to what is shown:** past three frames not on screen yet (`AHEAD`), nothing
+    more is read. The server's fences then wait for their answers and its writes fill
+    the connection, so it slows down by its own congestion control, as on a slow link.
+    A frame nobody acknowledges for a second is taken as shown, so the picture can't
+    stop for good. Off screen the updates are switched off; back on screen, on again.
+  - **The trip there and back:** a fence of ours with BlockBefore, once a second at the
+    most and only while updates come, timed to its answer less the time we left the
+    server unread; smoothed as TCP smooths its own (an eighth of each new one). It is
+    the statistics' "round trip", which VNC sessions showed as "not measured".
+  - **Decided on the way:**
+    - The texts differ on when EndOfContinuousUpdates comes (the message's own section
+      says when they are switched on, the client message's when they are switched
+      off). The first one confirms the extension; after that we go by what we asked
+      for last, and read the message for what it is.
+    - Continuous updates don't need fences by the text, so they are used with a server
+      that has them alone. TigerVNC wants a client to have named both, which we do.
+    - The strict server holds a client to more than the text: an enable flag of 0 or 1,
+      an area inside the desktop, no incremental request while updates come unasked,
+      no fence flag without a meaning. It says which rules are ours.
+  - **Checked:** 857 unit tests (the crate's 133: the messages byte for byte, each rule
+    of the strict server broken once by hand, the connection and the session against
+    it) and clippy; `scripts/rfb-servers.sh`'s new case `pacing` against Xvnc (its
+    fences and continuous updates confirmed, our fence answered, 11 updates of a
+    changing screen with no request, the session held to four frames in 1.2 s while
+    none is acknowledged and 40 or so once they are, a round trip measured, the picture
+    that came unasked the same as one asked for whole); `scripts/vnc-smoke.sh` (175
+    checks, one new: the trace's word on updates that come unasked); x11vnc, which has
+    neither, as before. **Not checked:** a link that is really slow (step 2 brings the
+    slowed loopback), and servers other than TigerVNC that have the extensions
+    (TurboVNC; live case V23).
 
 ### V7. Later, each on its own
 

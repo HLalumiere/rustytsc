@@ -10,10 +10,20 @@
 //! between the rectangles of a long one. (Two threads on one stream wouldn't do: what
 //! TLS reads and writes shares its state.)
 //!
-//! **Pacing:** the next FramebufferUpdateRequest goes out when the frame of the last
-//! update is acknowledged ([`remote::Backend::ack_frame`]), so the server sends no
-//! faster than we show; and none goes out while the picture isn't on screen
-//! ([`remote::Backend::show_output`]).
+//! **Pacing:** the server sends no faster than we show, and nothing while the picture
+//! isn't on screen ([`remote::Backend::show_output`]).
+//! - A server with ContinuousUpdates sends its updates as they come, with no request
+//!   for each and so no trip there and back between two frames. It is held to what we
+//!   show by what we read: past [`AHEAD`] frames that aren't on screen yet
+//!   ([`remote::Backend::ack_frame`]) nothing more is read, so its fences wait for their
+//!   answers and what it sends fills the connection, and it slows down, as it would on
+//!   a slow link. (A frame nobody acknowledges for a second is taken as shown.) Off
+//!   screen, the updates are switched off.
+//! - Any other server gets the next FramebufferUpdateRequest when the frame of the
+//!   last update is acknowledged.
+//!
+//! **The trip there and back** is measured with a fence of ours, where the server has
+//! fences: one a second at the most, while updates come ([`remote::Stats::rtt_ms`]).
 use crate::clipboard::{Clip, Format, Formats};
 use crate::connection::{Connection, Event};
 use crate::error::{Error, Result};
@@ -21,7 +31,7 @@ use crate::handshake::Options;
 use crate::pseudo::{Cause, Layout, Leds, Outcome, Screen};
 use crate::security::Ask;
 use crate::transport::{shut, Transport, Wake};
-use crate::{encoding, MAX_SIDE};
+use crate::{encoding, fence, MAX_SIDE};
 use remote::{Capabilities, ClipFormat, ClipboardEvent, EndReason, GfxFrame, InputEvent, MouseButton, PointerImage, PointerSource, PointerUpdate, Stats, CF_UNICODETEXT};
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
@@ -29,7 +39,7 @@ use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Windows' bitmap with a version 5 header: what the Extended Clipboard's bitmap is.
 pub const CF_DIBV5: u32 = 17;
@@ -38,6 +48,16 @@ pub const HTML_ID: u32 = 0xC001;
 pub const RTF_ID: u32 = 0xC002;
 pub const HTML_NAME: &str = "HTML Format";
 pub const RTF_NAME: &str = "Rich Text Format";
+
+/// With updates coming unasked: the frames that may wait to be shown before nothing more
+/// is read from the server. One being drawn, one behind it, one arriving.
+pub const AHEAD: usize = 3;
+/// The longest the server is left unread for frames that aren't shown: past it, the
+/// oldest of them is taken as shown, so a picture nobody acknowledges still moves, a
+/// frame at a time.
+const HOLD: Duration = Duration::from_secs(1);
+/// The least time between two fences that measure the trip there and back.
+const MEASURE_EVERY: Duration = Duration::from_secs(1);
 
 /// What a connection tells the session, on the connection's thread. The sign-in's
 /// questions ([`Ask`]) come first, then [`connected`](Self::connected), and
@@ -83,6 +103,11 @@ pub trait Handler: Ask + Send + 'static {
         let _ = flags;
     }
     fn bell(&mut self) {}
+    /// How updates come from now on: as the server has them (`continuous`), or one for
+    /// each request. Said when it changes, not for a picture that is off screen.
+    fn paced(&mut self, continuous: bool) {
+        let _ = continuous;
+    }
     /// The session ended. Called once, last.
     fn disconnected(&mut self, reason: EndReason) {
         let _ = reason;
@@ -422,8 +447,24 @@ struct Driver<'a, S> {
     clipboard: bool,
     // Pacing.
     shown: bool,
-    unacked: Option<u32>,
+    /// The frames handed out and not acknowledged yet, oldest first.
+    unshown: VecDeque<u32>,
     wanted: bool,
+    /// Updates come unasked, for a desktop of this size.
+    continuous: Option<(u16, u16)>,
+    /// What the session was last told of that ([`Handler::paced`]).
+    said_continuous: bool,
+    /// Since when the server is left unread for the frames that aren't shown.
+    holding: Option<Instant>,
+    // The trip there and back.
+    /// The fence that is out: its number, and when it went.
+    measuring: Option<(u32, Instant)>,
+    measured: Option<Instant>,
+    /// How long the server was left unread since that fence went.
+    paused: Duration,
+    fences: u32,
+    /// In milliseconds, smoothed.
+    rtt: Option<f64>,
     // Input.
     buttons: u8,
     at: (i32, i32),
@@ -520,8 +561,16 @@ impl<'a, S: Read + Write> Driver<'a, S> {
             view_only: opts.view_only,
             clipboard: opts.clipboard,
             shown: true,
-            unacked: None,
+            unshown: VecDeque::new(),
             wanted: false,
+            continuous: None,
+            said_continuous: false,
+            holding: None,
+            measuring: None,
+            measured: None,
+            paused: Duration::ZERO,
+            fences: 0,
+            rtt: None,
             buttons: 0,
             at: (0, 0),
             wheel: [0; 2],
@@ -569,7 +618,20 @@ impl<'a, S: Read + Write> Driver<'a, S> {
                 }
                 self.command(handler, command)?;
             }
-            self.pace()?;
+            self.pace(handler)?;
+            // With updates coming unasked, the server is held to what we show.
+            if self.continuous.is_some() && self.unshown.len() >= AHEAD {
+                let left = HOLD.saturating_sub(self.holding.get_or_insert_with(Instant::now).elapsed());
+                if !left.is_zero() {
+                    let begun = Instant::now();
+                    self.shared.wake.sleep_for(left).map_err(Error::Io)?;
+                    // (A fence out meanwhile isn't to measure our own wait.)
+                    self.paused += begun.elapsed();
+                    continue;
+                }
+                self.unshown.pop_front();
+            }
+            self.holding = None;
             // Then one step of what the server sent, if it sent something.
             let buffered = self.c.pending() || self.c.stream().is_some_and(|t| t.buffered() > 0);
             if !buffered && !self.shared.wake.wait(socket.as_fd()).map_err(Error::Io)? {
@@ -608,12 +670,50 @@ impl<'a, S: Read + Write> Driver<'a, S> {
         }
     }
 
-    /// The next request, when its turn has come: the last frame is on screen, and the
-    /// picture is shown.
-    fn pace(&mut self) -> Result<()> {
-        if self.wanted && self.shown && self.unacked.is_none() {
-            self.wanted = false;
-            self.c.request_update(true)?;
+    /// What the picture's next update takes: nothing off screen; updates as they come
+    /// from a server that has them; else the next request, once the last frame is on
+    /// screen.
+    fn pace<H: Handler>(&mut self, handler: &mut H) -> Result<()> {
+        if !self.shown {
+            // Off screen: the server is told to send nothing unasked, and isn't asked.
+            if self.continuous.take().is_some() {
+                self.c.continuous_updates(false)?;
+            }
+            return Ok(());
+        }
+        if !self.c.confirmed().continuous {
+            if self.wanted && self.unshown.is_empty() {
+                self.wanted = false;
+                self.c.request_update(true)?;
+            }
+            return Ok(());
+        }
+        // For the whole desktop, and again when its size has changed.
+        if self.continuous != Some(self.c.size()) {
+            self.c.continuous_updates(true)?;
+            self.continuous = Some(self.c.size());
+            if !std::mem::replace(&mut self.said_continuous, true) {
+                handler.paced(true);
+            }
+        }
+        // A new, empty surface: all of the picture is asked for, which a server
+        // answers whether or not its updates come unasked.
+        if self.c.stale() {
+            self.c.request_update(false)?;
+        }
+        self.wanted = false;
+        Ok(())
+    }
+
+    /// A fence to measure the trip there and back with, when it is time for one: its
+    /// answer comes once the server has done everything we sent before it.
+    fn measure(&mut self) -> Result<()> {
+        let due = self.measured.is_none_or(|at| at.elapsed() >= MEASURE_EVERY);
+        if self.c.confirmed().fence && self.measuring.is_none() && due {
+            self.fences = self.fences.wrapping_add(1);
+            let now = Instant::now();
+            (self.measuring, self.measured, self.paused) = (Some((self.fences, now)), Some(now), Duration::ZERO);
+            self.c.fence(fence::BLOCK_BEFORE, &self.fences.to_be_bytes())?;
         }
         Ok(())
     }
@@ -632,12 +732,24 @@ impl<'a, S: Read + Write> Driver<'a, S> {
                     self.size = self.c.size();
                     handler.desktop_resized(self.size.0.into(), self.size.1.into());
                 }
-                // Every update, asked for or not, is followed by one request.
-                if frame.frame_id.is_some() {
-                    self.unacked = frame.frame_id;
+                // Every update, asked for or not, is followed by one request (where
+                // updates are asked for).
+                if let Some(id) = frame.frame_id {
+                    self.unshown.push_back(id);
                     self.wanted = true;
+                    self.measure()?;
                 }
                 handler.frame(frame);
+            }
+            // The answer to our fence: the trip there and back, smoothed as TCP's is
+            // (RFC 6298: an eighth of each new one).
+            Event::Fence { payload, .. } => {
+                if let Some((_, sent)) = self.measuring.take_if(|(number, _)| payload == number.to_be_bytes()) {
+                    let ms = sent.elapsed().saturating_sub(self.paused).as_secs_f64() * 1000.0;
+                    let rtt = self.rtt.map_or(ms, |old| old + (ms - old) / 8.0);
+                    self.rtt = Some(rtt);
+                    self.shared.stats.lock().unwrap().rtt_ms = rtt.round().max(1.0) as u32;
+                }
             }
             Event::Bell => handler.bell(),
             Event::CutText(text) => {
@@ -734,9 +846,10 @@ impl<'a, S: Read + Write> Driver<'a, S> {
         }
         match command {
             Command::Input(ev) => self.input(ev),
+            // A frame on screen, and those before it with it.
             Command::Ack(id) => {
-                if self.unacked == Some(id) {
-                    self.unacked = None;
+                if let Some(at) = self.unshown.iter().position(|frame| *frame == id) {
+                    self.unshown.drain(..=at);
                 }
                 Ok(())
             }

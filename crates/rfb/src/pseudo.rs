@@ -15,6 +15,8 @@ pub const PSEUDO: &[i32] = &[
     encoding::QEMU_KEY,
     encoding::LED_STATE,
     encoding::EXTENDED_CLIPBOARD,
+    encoding::FENCE,
+    encoding::CONTINUOUS_UPDATES,
 ];
 
 /// The longest side of a pointer's shape we take (the protocol's own limit, 65535, is
@@ -149,6 +151,10 @@ pub struct Confirmed {
     pub key_codes: bool,
     /// The Extended Clipboard, and what the server takes of it.
     pub clipboard: Option<crate::clipboard::Caps>,
+    /// A ServerFence came: fences of ours may be sent.
+    pub fence: bool,
+    /// An EndOfContinuousUpdates came: EnableContinuousUpdates may be sent.
+    pub continuous: bool,
 }
 
 /// Screens a desktop of this size can have: each inside it, each number once.

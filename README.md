@@ -37,6 +37,8 @@ everything around them is rustytsc as it runs.</sub>
   - in the same dialog, manager, tabs and full screen, on one or several monitors;
   - encrypted where the server can (TLS, RealVNC's RSA-AES), and said plainly where it
     can't;
+  - the picture as fast as the server has it where it can send unasked (TigerVNC), and
+    never faster than the window shows it;
   - tested on every change against TigerVNC and x11vnc.
 
 ## Why
@@ -113,7 +115,7 @@ mind, and please report bugs, especially security ones.
 
 ## Status
 
-Version **1.2.2**; the latest release is 1.0.2 ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.0.2)), and the first, 1.0.0, came out 2026-12-21. Today you can:
+Version **1.2.3**; the latest release is 1.0.2 ([release notes](https://github.com/HLalumiere/rustytsc/releases/tag/v1.0.2)), and the first, 1.0.0, came out 2026-12-21. Today you can:
 - connect in a window, a tab or full screen, on one or several monitors, with GPU rendering and H.264 video;
 - redirect sound, the microphone, the clipboard (text, HTML, RTF, images and files), drives, printers, cameras and USB devices;
 - run remote programs in windows of their own (RemoteApp);
