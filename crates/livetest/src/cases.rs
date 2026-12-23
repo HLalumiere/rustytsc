@@ -118,10 +118,8 @@ pub struct Case {
     /// `gateway`, `monitors2`, `monitors3`, `system-freerdp`, `not-built`).
     #[serde(default)]
     pub requires: Vec<String>,
-    /// `normal` (the runner's credentials), `twice` (the same, written a second time for
-    /// a session that signs in again by itself: it keeps no password), `wrong-first` (a
-    /// wrong password first, then the terminal prompt), `prompt` (none: you type them)
-    /// or `none` (no connection).
+    /// `normal` (the runner's credentials), `wrong-first` (a wrong password first, then
+    /// the terminal prompt), `prompt` (none: you type them) or `none` (no connection).
     #[serde(default = "normal")]
     pub credentials: String,
     /// `debug`, `release` or `system` (the system-FreeRDP build).
@@ -353,7 +351,7 @@ impl Catalogue {
                 }
             };
             check("encoding", &case.encoding, &["utf16", "utf8"])?;
-            check("credentials", &case.credentials, &["normal", "twice", "wrong-first", "prompt", "none"])?;
+            check("credentials", &case.credentials, &["normal", "wrong-first", "prompt", "none"])?;
             check("build", &case.build, &["debug", "release", "system"])?;
             check("exit", &case.exit, &["zero", "nonzero", "any"])?;
             check("protocol", &case.protocol, &["rdp", "vnc"])?;

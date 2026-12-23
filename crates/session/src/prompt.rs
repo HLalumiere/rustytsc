@@ -299,41 +299,23 @@ pub fn yes(question: &str) -> bool {
 }
 
 /// The live test runner's credentials (`tests/live/run.sh`): with
-/// `--credentials-fd=N`, a sign-in reads `DOMAIN\user` and the password (one line
-/// each) from descriptor N, a pipe the runner fills from a shell builtin, so they
-/// appear in no command line, environment value or file. Each pair is used once. The
-/// runner writes one, and a second for a session that is to sign in again with nobody
-/// there (one brought back after its connection broke: it keeps no password). With
-/// none left, later requests (a rejected password) prompt as usual.
+/// `--credentials-fd=N`, the first sign-in reads `DOMAIN\user` and the password
+/// (one line each) from descriptor N, a pipe the runner fills from a shell builtin, so
+/// they appear in no command line, environment value or file. Used once; later requests
+/// (a rejected password) prompt as usual.
 pub fn from_runner() -> Option<Credentials> {
-    // Claimed at start-up (only if it is a pipe).
-    let (mut file, first) = crate::pipe::take_credentials()?;
-    // After the first sign-in: only what is in the pipe by now, or its end. (A runner
-    // that still holds it open and wrote no more isn't waited for.)
-    if !first && !crate::pipe::readable(&file) {
-        return None;
-    }
-    let c = next_pair(&mut file);
-    // Read whole: the pipe may hold another. Else it is spent, and closed here.
-    if c.is_some() {
-        crate::pipe::keep_credentials(file);
-    }
-    c
-}
-
-/// The next two lines of the runner's pipe, as credentials: a byte at a time (what
-/// follows them is the next sign-in's) and without a BufReader (whose buffer isn't
-/// wiped), then wiped.
-fn next_pair(pipe: &mut impl Read) -> Option<Credentials> {
+    // Claimed at start-up (only if it is a pipe), and taken once.
+    let mut file = crate::pipe::take_credentials()?;
+    // Two lines, read without a BufReader (whose buffer isn't wiped), then wiped.
     let mut buf = Vec::with_capacity(4096);
-    let mut byte = [0u8; 1];
+    let mut chunk = [0u8; 256];
     while buf.len() < 4096 && buf.iter().filter(|&&b| b == b'\n').count() < 2 {
-        match pipe.read(&mut byte) {
-            Ok(1) => buf.push(byte[0]),
-            _ => break,
+        match file.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n.min(4096 - buf.len())]),
         }
     }
-    byte.zeroize();
+    chunk.zeroize();
     let c = read_credentials(&buf[..]);
     buf.zeroize();
     c
@@ -458,31 +440,6 @@ pub fn server_key(key: &KeyInfo, allow_store: bool) -> CertificateDecision {
 #[cfg(test)]
 mod tests {
     use super::{clean, read_credentials};
-
-    /// The runner's pipe holds a pair for each sign-in the runner wrote one for: each
-    /// is read alone, and a pipe with no more isn't waited for.
-    #[test]
-    fn the_runners_pipe_gives_one_sign_in_at_a_time() {
-        use std::io::Write;
-        let (mut ours, mut runners) = std::os::unix::net::UnixStream::pair().unwrap();
-        runners.write_all(b"CORP\\ada\nfirst one\nada\nsecond\n").unwrap();
-        let first = super::next_pair(&mut ours).unwrap();
-        assert_eq!((first.domain.as_deref(), first.username.as_deref(), first.password.as_deref()), (Some("CORP"), Some("ada"), Some("first one")));
-        // The second is there to be read; after it nothing is, with the runner still
-        // holding its end: a read would wait, and isn't made.
-        assert!(crate::pipe::readable(&ours));
-        let second = super::next_pair(&mut ours).unwrap();
-        assert_eq!((second.domain.as_deref(), second.username.as_deref(), second.password.as_deref()), (None, Some("ada"), Some("second")));
-        assert!(!crate::pipe::readable(&ours));
-        // The runner gone: the end is there to be read, and is no sign-in. Nor is half
-        // of one.
-        runners.write_all(b"ada\n").unwrap();
-        drop(runners);
-        assert!(crate::pipe::readable(&ours));
-        assert!(super::next_pair(&mut ours).is_none());
-        assert!(crate::pipe::readable(&ours));
-        assert!(super::next_pair(&mut ours).is_none());
-    }
 
     /// Review 2026-12-20 #6: a question waiting for a line gives up once the cancel pipe
     /// is readable (a signal asked the session to end), and reads the line otherwise.

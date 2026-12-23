@@ -11,15 +11,13 @@ use std::time::{Duration, Instant};
 #[derive(Default)]
 pub struct Inherited {
     pub credentials: Option<std::fs::File>,
-    /// A sign-in was read from `credentials` already.
-    pub credentials_read: bool,
     pub test: Option<(std::fs::File, std::fs::File)>,
     pub prompt: Option<std::os::unix::net::UnixStream>,
     /// The app's host socket (`--host-fd`).
     pub host: Option<std::os::unix::net::UnixStream>,
 }
 
-static INHERITED: std::sync::Mutex<Inherited> = std::sync::Mutex::new(Inherited { credentials: None, credentials_read: false, test: None, prompt: None, host: None });
+static INHERITED: std::sync::Mutex<Inherited> = std::sync::Mutex::new(Inherited { credentials: None, test: None, prompt: None, host: None });
 
 /// Claim the runner's pipes and the launcher's socket. Call first thing in `main`, while
 /// no other thread runs and before the process opens any descriptor of its own: a
@@ -34,7 +32,7 @@ pub fn claim_inherited(credentials: Option<i32>, test: Option<(i32, i32)>, promp
     let test = test.and_then(|(a, b)| Some((inherited(a, libc::S_IFIFO)?, inherited(b, libc::S_IFIFO)?)));
     let prompt = prompt.and_then(|fd| inherited(fd, libc::S_IFSOCK)).map(|f| std::os::unix::net::UnixStream::from(std::os::fd::OwnedFd::from(f)));
     let host = host.and_then(|fd| inherited(fd, libc::S_IFSOCK)).map(|f| std::os::unix::net::UnixStream::from(std::os::fd::OwnedFd::from(f)));
-    *INHERITED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Inherited { credentials, credentials_read: false, test, prompt, host };
+    *INHERITED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Inherited { credentials, test, prompt, host };
 }
 
 /// The descriptors named: credentials, the test pair, the prompt and host sockets.
@@ -58,24 +56,9 @@ fn distinct(credentials: Option<i32>, test: Option<(i32, i32)>, prompt: Option<i
     (credentials, test, prompt, host)
 }
 
-/// The runner's credentials pipe, and whether nothing was read from it yet. Its taker
-/// gives it back ([`keep_credentials`]) when the runner may have written more.
-pub fn take_credentials() -> Option<(std::fs::File, bool)> {
-    let mut inherited = INHERITED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let file = inherited.credentials.take()?;
-    Some((file, !std::mem::replace(&mut inherited.credentials_read, true)))
-}
-
-/// The runner's credentials pipe again, for the next sign-in.
-pub fn keep_credentials(file: std::fs::File) {
-    INHERITED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).credentials = Some(file);
-}
-
-/// Whether a read of `file` would return now: with bytes, or with the end.
-pub fn readable(file: &impl std::os::fd::AsRawFd) -> bool {
-    let mut fd = libc::pollfd { fd: file.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-    // SAFETY: one pollfd, ours, for the length of the call.
-    unsafe { libc::poll(&mut fd, 1, 0) > 0 }
+/// The runner's credentials pipe, once.
+pub fn take_credentials() -> Option<std::fs::File> {
+    INHERITED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).credentials.take()
 }
 
 /// The runner's test panel pipes (commands in, replies out), once.

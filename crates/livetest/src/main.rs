@@ -862,14 +862,13 @@ fn launch(case: &Case, target: &Target, file: &Path, log: &Path, account: &str, 
         }
         Ok((fds[0], fds[1]))
     };
-    // Credentials through a pipe on descriptor 3 (each pair read once by the session).
-    if matches!(case.credentials.as_str(), "normal" | "twice" | "wrong-first") {
+    // Credentials through a pipe on descriptor 3 (read once by the session).
+    if case.credentials == "normal" || case.credentials == "wrong-first" {
         let (r, w) = pipe()?;
         // VNC's own sign-in reads a password's first eight characters: the wrong part first.
         let wrong = Zeroizing::new(if case.is_vnc() { format!("wrong-{password}") } else { format!("{password}-wrong") });
         let pw = if case.credentials == "wrong-first" { wrong.as_str() } else { password };
-        let pair = Zeroizing::new(format!("{account}\n{pw}\n"));
-        let payload = Zeroizing::new(pair.repeat(if case.credentials == "twice" { 2 } else { 1 }));
+        let payload = Zeroizing::new(format!("{account}\n{pw}\n"));
         let n = unsafe { libc::write(w, payload.as_ptr().cast(), payload.len()) };
         unsafe { libc::close(w) };
         if n != payload.len() as isize {
