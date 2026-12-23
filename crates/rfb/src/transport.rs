@@ -7,6 +7,7 @@ use std::os::fd::{AsRawFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const BUFFER: usize = 64 * 1024;
 
@@ -18,6 +19,9 @@ pub struct Transport<S> {
     end: usize,
     /// Bytes handed to the reader so far.
     count: Arc<AtomicU64>,
+    /// How long the reads of the stream took so far: nearly all of it waiting for bytes
+    /// that weren't there yet.
+    waited: Duration,
 }
 
 impl<S> Transport<S> {
@@ -26,7 +30,12 @@ impl<S> Transport<S> {
     }
     /// With a count that someone holds already.
     pub fn counted(inner: S, count: Arc<AtomicU64>) -> Self {
-        Self { inner, buf: vec![0; BUFFER].into(), at: 0, end: 0, count }
+        Self { inner, buf: vec![0; BUFFER].into(), at: 0, end: 0, count, waited: Duration::ZERO }
+    }
+    /// The time spent in the stream's reads so far: waiting, where the bytes weren't
+    /// there already.
+    pub fn waited(&self) -> Duration {
+        self.waited
     }
     /// Bytes read from the stream and not from here yet: no wait would get them.
     pub fn buffered(&self) -> usize {
@@ -45,13 +54,18 @@ impl<S: Read> Read for Transport<S> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if self.at == self.end {
             // What is larger than the buffer goes past it.
+            let begun = Instant::now();
             if out.len() >= self.buf.len() {
-                let n = self.inner.read(out)?;
+                let n = self.inner.read(out);
+                self.waited += begun.elapsed();
+                let n = n?;
                 self.count.fetch_add(n as u64, Ordering::Relaxed);
                 return Ok(n);
             }
             (self.at, self.end) = (0, 0);
-            self.end = self.inner.read(&mut self.buf)?;
+            let n = self.inner.read(&mut self.buf);
+            self.waited += begun.elapsed();
+            self.end = n?;
         }
         let n = out.len().min(self.end - self.at);
         out[..n].copy_from_slice(&self.buf[self.at..self.at + n]);
@@ -95,15 +109,41 @@ impl Wake {
     /// Wait until `socket` has something to read (its end is something) or a wake-up
     /// came: whether the socket has.
     pub fn wait(&self, socket: BorrowedFd<'_>) -> io::Result<bool> {
-        self.poll(Some(socket))
+        self.poll(Some(socket), None)
+    }
+
+    /// Whether `socket` has nothing to read at this moment: what is read from it later
+    /// came after. (Without the wake-up: this takes nothing from it.)
+    pub fn nothing(&self, socket: BorrowedFd<'_>) -> io::Result<bool> {
+        let mut fd = libc::pollfd { fd: socket.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        loop {
+            // SAFETY: one valid entry, its descriptor borrowed for the call.
+            match unsafe { libc::poll(&mut fd, 1, 0) } {
+                0 => return Ok(true),
+                n if n > 0 => return Ok(false),
+                _ => {
+                    let e = io::Error::last_os_error();
+                    if e.kind() != ErrorKind::Interrupted {
+                        return Err(e);
+                    }
+                }
+            }
+        }
     }
 
     /// Wait for a wake-up alone: there is no socket yet.
     pub fn sleep(&self) -> io::Result<()> {
-        self.poll(None).map(|_| ())
+        self.poll(None, None).map(|_| ())
     }
 
-    fn poll(&self, socket: Option<BorrowedFd<'_>>) -> io::Result<bool> {
+    /// Wait for a wake-up alone, for `limit` at the most: the socket is left unread.
+    pub fn sleep_for(&self, limit: std::time::Duration) -> io::Result<()> {
+        self.poll(None, Some(limit)).map(|_| ())
+    }
+
+    fn poll(&self, socket: Option<BorrowedFd<'_>>, limit: Option<std::time::Duration>) -> io::Result<bool> {
+        // (Rounded up: a wait of less than a millisecond is one, not none.)
+        let limit = limit.map_or(-1, |l| l.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32);
         // The wake-up first: without a socket it is the only entry.
         let mut fds = [
             libc::pollfd { fd: self.rx.as_raw_fd(), events: libc::POLLIN, revents: 0 },
@@ -113,7 +153,7 @@ impl Wake {
         loop {
             // SAFETY: `fds` holds `entries` valid entries for the length of the call,
             // and their descriptors are open: they are borrowed for it.
-            if unsafe { libc::poll(fds.as_mut_ptr(), entries, -1) } >= 0 {
+            if unsafe { libc::poll(fds.as_mut_ptr(), entries, limit) } >= 0 {
                 break;
             }
             let e = io::Error::last_os_error();
@@ -164,12 +204,15 @@ mod tests {
     fn the_wait_ends_on_data_on_a_wake_up_and_on_the_streams_end() {
         let (ours, mut theirs) = UnixStream::pair().unwrap();
         let wake = Wake::new().unwrap();
-        // A wake-up, and no data: several are one.
+        // A wake-up, and no data: several are one. Asking whether the socket has
+        // nothing takes no wake-up away.
         wake.wake();
         wake.wake();
+        assert!(wake.nothing(ours.as_fd()).unwrap());
         assert!(!wake.wait(ours.as_fd()).unwrap());
         // Data.
         theirs.write_all(b"x").unwrap();
+        assert!(!wake.nothing(ours.as_fd()).unwrap());
         assert!(wake.wait(ours.as_fd()).unwrap());
         // Both.
         wake.wake();
@@ -183,6 +226,14 @@ mod tests {
             });
             assert!(!wake.wait(ours.as_fd()).unwrap());
         });
+        // A wait with a limit ends at its limit, or at a wake-up before it.
+        let begun = std::time::Instant::now();
+        wake.sleep_for(std::time::Duration::from_millis(40)).unwrap();
+        assert!(begun.elapsed() >= std::time::Duration::from_millis(40));
+        wake.wake();
+        let begun = std::time::Instant::now();
+        wake.sleep_for(std::time::Duration::from_secs(30)).unwrap();
+        assert!(begun.elapsed() < std::time::Duration::from_secs(5));
         // The end, by the other side or by `shut`.
         shut(theirs.as_fd());
         assert!(wake.wait(ours.as_fd()).unwrap());

@@ -62,11 +62,11 @@
 #
 # Usage: scripts/vnc-smoke.sh [--keep]
 #   It runs itself inside tests/smoke/headless-env.sh. Build first:
-#   scripts/cargo.sh build -p rustytsc-session -p hostproto --bins --examples. Logs and pictures in /tmp/rt-vnc
+#   scripts/cargo.sh build -p rustytsc-session -p hostproto -p rfb --bins --examples. Logs and pictures in /tmp/rt-vnc
 #   (SMOKE_DIR). Needs tigervnc-standalone-server (Xtigervnc, vncpasswd), xsetroot,
-#   xmessage, xev, xdpyinfo, xrandr, grim, openssl, and wl-clipboard and Python with GTK 4 for the clipboard checks
-#   (skipped without them). Without Xtigervnc the whole script is skipped. Where
-#   SMOKE_REQUIRE_XVNC or SMOKE_REQUIRE_GI is set (CI's runner has them: scripts/smoke.sh
+#   xmessage, xev, xdpyinfo, xrandr, grim, openssl, and wl-clipboard and Python with GTK 4 for the clipboard checks,
+#   ffplay for the slow connection's (skipped without them). Without Xtigervnc the whole script is skipped. Where
+#   SMOKE_REQUIRE_XVNC, SMOKE_REQUIRE_GI or SMOKE_REQUIRE_FFMPEG is set (CI's runner has them: scripts/smoke.sh
 #   --ci), what would be skipped for want of them fails instead.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -82,6 +82,7 @@ source "$ROOT/tests/smoke/headless-sway.sh"
 source "$ROOT/tests/smoke/input.sh"
 VNC_DISPLAY=${VNC_DISPLAY:-78}
 VNC_PORT=$(( 5900 + VNC_DISPLAY ))
+SLOW_PORT=$(( VNC_PORT + 200 ))
 PASSWORD=smoke123
 DW=800
 DH=600
@@ -126,6 +127,7 @@ stop() {
     drop_pointer
     smoke_term "^$BIN/rustytsc-session "
     smoke_kill KILL "^$BIN/rustytsc-session "
+    kill ${FILM_PID:-} ${RELAY_PID:-} 2> /dev/null
     stop_server
     stop_fixed
     smoke_stop_sway
@@ -305,6 +307,8 @@ printf 'full address:s:vnc://127.0.0.1:%s\nscreen mode id:i:1\n' "$VNC_PORT" > "
 if start_session win "$W/win.rustytsc"; then
     pass "a connection named by vnc:// signs in with the password"
     has "vnc: reached 127.0.0.1:$VNC_PORT" && pass "the trace names the address reached" || fail "no 'reached' line in the trace"
+    has "; the picture to the bit while it arrives in time, as JPEG on a slow connection; the pointer" && pass "with no quality in the file, the picture's follows the connection" || fail "the trace doesn't say that the picture's quality follows the connection"
+    has "vnc: updates come as the server has them (ContinuousUpdates)" && pass "Xvnc's updates come as it has them, with no request for each" || fail "no word in the trace on updates that come unasked"
     has "a desktop of ${DW}x${DH}, named \"smoke desktop\"" && pass "the server's desktop is ${DW}x${DH}, by its name" || fail "the desktop's size or name isn't in the trace"
     has "vnc: this session is not encrypted" && pass "the log says the session isn't encrypted" || fail "no word in the log on the session not being encrypted"
     wins | grep -q "^Not encrypted - 127.0.0.1 - Remote Desktop Connection|" && pass "and so does the window's title" || fail "the title doesn't say it: $(wins)"
@@ -637,9 +641,11 @@ file_with() {
 }
 # point LX LY: the pointer to the desktop's (LX, LY) in the window, no button.
 point() { timeout 20 "$W/vp" "$SWAY_W" "$SWAY_H" $(at "$1" "$2") 272 0; }
-# Looking only: the picture comes, and nothing of ours goes.
-file_with look "vnc view only:i:1"
+# Looking only: the picture comes, and nothing of ours goes. (And "Exact" for the
+# picture's quality: to the bit, whatever the connection.)
+file_with look "vnc view only:i:1" "vnc quality:i:10"
 if start_session look "$W/look.rustytsc"; then
+    has "; the picture to the bit; the pointer" && pass "\"Exact\" in the file: every picture to the bit, whatever the connection" || fail "the trace doesn't say that every picture is to the bit"
     has "vnc: view only: nothing typed, clicked or copied here is sent" && pass "a session that only looks says so in the log" || fail "no word in the log on looking only"
     wins | grep -q "View only - 127.0.0.1 - Remote Desktop Connection|" && pass "and in the window's title" || fail "the title doesn't say it: $(wins)"
     sleep 1
@@ -788,6 +794,29 @@ if start_session plain "$W/plain.rustytsc"; then
     check "the server draws its pointer into the picture: it stays there with ours out of the window" $PIX "$W/plain-out.ppm" far $(box 580 80 640 140) $BLUE 12 12
     has "the clipboard is ready" && fail "the clipboard was made ready, though it isn't shared" || pass "a clipboard that isn't shared is never made ready"
     end_session 0
+fi
+# A slow connection: a relay that lets 4 Mbit/s through (the RFB crate's example
+# "slow"), and a moving picture for it to carry. The quality, left to the connection,
+# goes down, and the trace says why.
+if command -v ffplay > /dev/null; then
+    on_x env SDL_VIDEODRIVER=x11 ffplay -loglevel error -noborder -left 40 -top 40 -f lavfi "mandelbrot=size=320x240:rate=15" > /dev/null 2>&1 &
+    FILM_PID=$!
+    "$BIN/examples/slow" "$SLOW_PORT" "127.0.0.1:$VNC_PORT" 4000 > "$W/slow.log" 2>&1 &
+    RELAY_PID=$!
+    smoke_wait "$W/slow.log" "listening" 5 || fail "the relay didn't start: $(tail -1 "$W/slow.log")"
+    printf 'full address:s:vnc://127.0.0.1:%s\nscreen mode id:i:1\n' "$SLOW_PORT" > "$W/slow.rustytsc"
+    if start_session slow "$W/slow.rustytsc"; then
+        smoke_wait "$LOG" "vnc: picture quality JPEG [0-9](, compression [0-9])?: the slowest update took [0-9]+ ms to arrive" 15 \
+            && pass "through 4 Mbit/s the picture's quality goes down, and the trace says why ($(grep -a "vnc: picture quality" "$LOG" | head -1 | sed 's/.*picture quality //'))" \
+            || { fail "the quality didn't go down through 4 Mbit/s"; grep -a "vnc: " "$LOG" | tail -4; }
+        end_session 0
+    fi
+    kill "$FILM_PID" "$RELAY_PID" 2> /dev/null
+    FILM_PID= RELAY_PID=
+elif [ -n "${SMOKE_REQUIRE_FFMPEG:-}" ]; then
+    fail "the slow connection: no ffplay for a moving picture, where SMOKE_REQUIRE_FFMPEG requires it"
+else
+    skip "the slow connection: no ffplay for a moving picture"
 fi
 DW=800 DH=600
 stop_server

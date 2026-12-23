@@ -35,6 +35,7 @@ pub mod clipboard;
 mod connection;
 mod decode;
 mod error;
+pub mod follow;
 mod handshake;
 mod pixel;
 mod pseudo;
@@ -54,7 +55,7 @@ mod replay_tests;
 mod transport;
 mod wire;
 
-pub use client::{encoding, latin1};
+pub use client::{encoding, fence, latin1};
 pub use connection::{Connection, Event, ENCODINGS, MAX_CUT_TEXT, MAX_PIXELS, MAX_SIDE, SURFACE};
 pub use error::{Error, Result};
 pub use handshake::{Options, Require, Version};

@@ -1,8 +1,9 @@
 //! A connection after the handshake: the server's messages in, as events; ours out.
-use crate::client::{self, encoding};
+use crate::client::{self, encoding, fence};
 use crate::clipboard::{self, Clip, Formats};
 use crate::decode::{self, Decoded};
 use crate::error::{protocol, Error, Result};
+use crate::follow::Levels;
 use crate::handshake::{handshake, Options, Version};
 use crate::security::Ask;
 use crate::stream::Stream;
@@ -37,6 +38,13 @@ fn ordered(first: Option<i32>) -> Vec<i32> {
     std::iter::once(encoding::COPY_RECT).chain(first).chain(rest).collect()
 }
 
+/// A SetEncodings: the encodings, the pseudo-encodings, and the levels asked for.
+fn list(asked: &[i32], extras: &[i32], levels: Levels) -> Vec<i32> {
+    let jpeg = levels.jpeg.map(|q| encoding::JPEG_QUALITY_0 + i32::from(q.min(9)));
+    let compress = levels.compress.map(|l| encoding::COMPRESS_LEVEL_0 + i32::from(l.min(9)));
+    asked.iter().chain(extras).copied().chain(jpeg).chain(compress).collect()
+}
+
 /// What the server sent.
 #[derive(Debug)]
 pub enum Event {
@@ -65,6 +73,10 @@ pub enum Event {
     ClipboardRequest(Formats),
     /// The server's clipboard, in the formats asked for.
     Clipboard(Clip),
+    /// A fence that asks for no answer: the answer to one of ours, with the bytes ours
+    /// went with, and of its flags those the server knows. (A fence of the server's
+    /// that wants an answer has had it, and is no event.)
+    Fence { flags: u32, payload: Vec<u8> },
     /// The server closed the connection, between two messages.
     Closed,
 }
@@ -129,9 +141,18 @@ pub struct Connection<S> {
     zrle: decode::inflate::Inflater,
     /// Tight's four.
     tight: decode::tight::Tight,
-    /// What goes with every SetEncodings after the encodings: the pseudo-encodings and
-    /// the JPEG quality.
+    /// The encodings asked for, in their order.
+    asked: Vec<i32>,
+    /// What goes with every SetEncodings after the encodings: the pseudo-encodings.
     extras: Vec<i32>,
+    /// And after those: the JPEG quality and the compression level asked for now.
+    levels: Levels,
+    /// The pixels of the last whole update's rectangles.
+    last_area: u64,
+    /// All of the picture is asked for, and hasn't come yet.
+    asked_all: bool,
+    /// The last whole update was that picture.
+    last_answered_all: bool,
     /// What the server has confirmed of the extensions.
     confirmed: Confirmed,
     /// The desktop's screens, where the server reports them.
@@ -163,9 +184,9 @@ impl<S: Read + Write> Connection<S> {
             extras.extend([encoding::CURSOR_ALPHA, encoding::CURSOR]);
         }
         extras.extend(pseudo::PSEUDO);
-        extras.extend(opts.jpeg.iter().map(|q| encoding::JPEG_QUALITY_0 + i32::from((*q).min(9))));
-        extras.extend(opts.compress.iter().map(|l| encoding::COMPRESS_LEVEL_0 + i32::from((*l).min(9))));
-        wire.send(&client::set_encodings(&[&ordered(opts.encoding)[..], &extras[..]].concat()))?;
+        let asked = ordered(opts.encoding);
+        let levels = Levels { jpeg: opts.jpeg, compress: opts.compress };
+        wire.send(&client::set_encodings(&list(&asked, &extras, levels)))?;
         Ok(Self {
             wire,
             version: h.version,
@@ -178,7 +199,12 @@ impl<S: Read + Write> Connection<S> {
             update: None,
             zrle: Default::default(),
             tight: decode::tight::Tight::new(opts.jpeg.is_some()),
+            asked,
             extras,
+            levels,
+            last_area: 0,
+            asked_all: false,
+            last_answered_all: false,
             confirmed: Confirmed::default(),
             screens: Vec::new(),
             stale: false,
@@ -250,8 +276,38 @@ impl<S: Read + Write> Connection<S> {
     /// narrower choice than [`ENCODINGS`], for a tool or a test. What isn't one of ours
     /// is left out: we ask for nothing we don't decode.
     pub fn prefer(&mut self, encodings: &[i32]) -> Result<()> {
-        let ours: Vec<i32> = encodings.iter().copied().filter(|e| ENCODINGS.contains(e)).chain(self.extras.iter().copied()).collect();
-        self.wire.send(&client::set_encodings(&ours))
+        self.asked = encodings.iter().copied().filter(|e| ENCODINGS.contains(e)).collect();
+        self.wire.send(&client::set_encodings(&list(&self.asked, &self.extras, self.levels)))
+    }
+
+    /// SetEncodings again, with another JPEG quality and compression level (each 0 to
+    /// 9, or none) and everything else as it was asked for. A server takes the levels
+    /// for its next updates; what is on its way comes as it was made.
+    pub fn levels(&mut self, levels: Levels) -> Result<()> {
+        if levels.jpeg.is_some() {
+            self.tight.allow_jpeg();
+        }
+        self.levels = levels;
+        self.wire.send(&client::set_encodings(&list(&self.asked, &self.extras, levels)))
+    }
+    /// The levels asked for now.
+    pub fn asked_levels(&self) -> Levels {
+        self.levels
+    }
+
+    /// The next request is for all of the picture, whatever it says: what is on screen
+    /// is to be replaced (after JPEG, by the exact picture).
+    pub fn all_again(&mut self) {
+        self.stale = true;
+    }
+    /// The pixels of the last whole update's rectangles: how much picture it was.
+    pub fn last_area(&self) -> u64 {
+        self.last_area
+    }
+    /// Whether the last whole update was all of the picture, which we had asked for:
+    /// the answer to a request, and no ordinary update.
+    pub fn last_answered_all(&self) -> bool {
+        self.last_answered_all
     }
 
     /// FramebufferUpdateRequest for the whole desktop (RFC 6143, 7.5.3): `incremental`
@@ -259,7 +315,10 @@ impl<S: Read + Write> Connection<S> {
     /// changed the surface is new and empty, and the request is for all of it whatever
     /// `incremental` says.
     pub fn request_update(&mut self, incremental: bool) -> Result<()> {
-        let incremental = incremental && !std::mem::take(&mut self.stale);
+        // (Asked for now, whichever way: the surface is stale no longer.)
+        let stale = std::mem::take(&mut self.stale);
+        let incremental = incremental && !stale;
+        self.asked_all |= !incremental;
         self.wire.send(&client::update_request(incremental, 0, 0, self.width, self.height))
     }
 
@@ -288,6 +347,39 @@ impl<S: Read + Write> Connection<S> {
             return Err(Error::Ours(format!("a key with scancode {scancode:#04x}")));
         }
         self.wire.send(&client::qemu_key(keysym, scancode | if extended { 0x80 } else { 0 }, down))
+    }
+
+    /// A fence of ours ("ClientFence"): the server answers it with an [`Event::Fence`]
+    /// that has the same bytes, once it has done what `flags` say
+    /// ([`fence::BLOCK_BEFORE`] and the others; that it is a request is added here).
+    /// Only for a server that has sent a fence itself ([`Confirmed::fence`]).
+    pub fn fence(&mut self, flags: u32, payload: &[u8]) -> Result<()> {
+        if !self.confirmed.fence {
+            return Err(Error::NotConfirmed("a fence"));
+        }
+        if payload.len() > fence::MAX_PAYLOAD {
+            return Err(Error::Ours(format!("a fence with {} bytes", payload.len())));
+        }
+        self.wire.send(&client::fence(flags & fence::KNOWN | fence::REQUEST, payload))
+    }
+
+    /// EnableContinuousUpdates for the whole desktop: its updates as they come, with no
+    /// request for each; or, with `enable` false, for each request alone again. While
+    /// they come unasked the server ignores incremental requests; one for all of the
+    /// picture is still answered. Only for a server that has said it does this
+    /// ([`Confirmed::continuous`]).
+    pub fn continuous_updates(&mut self, enable: bool) -> Result<()> {
+        if !self.confirmed.continuous {
+            return Err(Error::NotConfirmed("updates as they come"));
+        }
+        self.wire.send(&client::continuous_updates(enable, 0, 0, self.width, self.height))
+    }
+
+    /// The surface is new and empty (the desktop's size changed) and all of the picture
+    /// hasn't been asked for since: the next [`request_update`](Self::request_update)
+    /// asks for all of it.
+    pub fn stale(&self) -> bool {
+        self.stale
     }
 
     /// What the server's Extended Clipboard takes, or the error of a server without it.
@@ -455,6 +547,30 @@ impl<S: Read + Write> Connection<S> {
                         }
                         let latin1 = self.wire.text(len, len, "the clipboard's text")?;
                         return Ok(Some(Event::CutText(latin1.iter().map(|&b| b as char).collect())));
+                    }
+                    // "EndOfContinuousUpdates": the first says the server has continuous
+                    // updates; a later one, that they have ended as we asked. (What we
+                    // go by is what we asked for last: the texts differ on when this
+                    // message comes.)
+                    Some(150) => self.confirmed.continuous = true,
+                    // "ServerFence": one that asks for an answer gets it here, now, with
+                    // the bytes it came with and those of its flags that have a meaning.
+                    // Messages are read and done one at a time, in order, so everything
+                    // before it is done and nothing after it begun, as its flags may ask.
+                    Some(248) => {
+                        const WHAT: &str = "a fence";
+                        self.wire.array::<3>(WHAT)?;
+                        let flags = self.wire.u32(WHAT)?;
+                        let length = usize::from(self.wire.u8(WHAT)?);
+                        if length > fence::MAX_PAYLOAD {
+                            return protocol(format!("a fence with {length} bytes, where {} are the most", fence::MAX_PAYLOAD));
+                        }
+                        let payload = self.wire.text(length, length, WHAT)?;
+                        self.confirmed.fence = true;
+                        if flags & fence::REQUEST == 0 {
+                            return Ok(Some(Event::Fence { flags, payload }));
+                        }
+                        self.wire.send(&client::fence(flags & fence::KNOWN, &payload))?;
                     }
                     Some(t) => {
                         return protocol(format!("a message of type {t}, which is none of RFB's own and of no extension it confirmed"));
@@ -630,6 +746,8 @@ impl<S: Read + Write> Connection<S> {
             // As many pixels as the desktop has (as it is now, had the update resized it):
             // the answer to a request for all of it.
             let whole = u.area >= u64::from(self.width) * u64::from(self.height);
+            self.last_area = u.area;
+            self.last_answered_all = whole && std::mem::take(&mut self.asked_all);
             return Ok(Some(GfxFrame { ops: u.ops, frame_id: Some(frame_id), started: Some(u.started), whole }));
         }
         let part = (u.bytes >= self.batch_limit).then(|| {

@@ -3,7 +3,7 @@
 - Finished work, as it was recorded, is in [archive](archive): [M0 to M3 and the live test suite](archive/STATUS-M0-M3.md), [M4 and M5](archive/STATUS-M4-M5.md) (redirection, RemoteApp, sign-in, UDP, auto-reconnect, the command line), [the app, P1 to P4](archive/STATUS-APP-P1-P4.md), [P5 and P6](archive/STATUS-APP-P5-P6.md) (tabs, windows of the app, the test server), [reviews and audits](archive/STATUS-REVIEWS.md).
 
 ## Where it stands
-Main is at 1.2.2; the latest release is 1.0.2, the second, after 1.0.0 (both 2026-12-21; semantic versioning: PLAN.md, "Versions"). M0 to M3 are done. Of M4, sound, the microphone, the clipboard, drives, printers, cameras, USB devices and a fixed location are done; of M5, RemoteApp, signed files, saved credentials, auto-reconnect and UDP. The app: the dialog, one instance per user, the encrypted directory and the manager (P1 to P4) are done, and so are sessions in tabs and in windows of the app (P5) and moving a session between a tab, a window and full screen (P6), but for the checks listed below.
+Main is at 1.2.4; the latest release is 1.0.2, the second, after 1.0.0 (both 2026-12-21; semantic versioning: PLAN.md, "Versions"). M0 to M3 are done. Of M4, sound, the microphone, the clipboard, drives, printers, cameras, USB devices and a fixed location are done; of M5, RemoteApp, signed files, saved credentials, auto-reconnect and UDP. The app: the dialog, one instance per user, the encrypted directory and the manager (P1 to P4) are done, and so are sessions in tabs and in windows of the app (P5) and moving a session between a tab, a window and full screen (P6), but for the checks listed below.
 
 ## Left to do
 On this machine:
@@ -32,7 +32,7 @@ Open from the security audit of 2026-12-02 ([archive](archive/STATUS-REVIEWS.md#
   - `ttf-parser` 0.25.1 (RUSTSEC-2026-0192, unmaintained): parses only the local font the title bar is drawn with, never server data. No maintained replacement yet.
 
 ## Not verified yet
-- VNC against servers other than TigerVNC and x11vnc: the live cases V2 to V22 (macOS Screen Sharing, RealVNC, TightVNC, UltraVNC, GNOME Remote Desktop, QEMU and Proxmox consoles; other viewers' `.vnc` files; a link or a file opened from the desktop) are written and none has been run. See "VNC's tests: V5" below.
+- VNC against servers other than TigerVNC and x11vnc: the live cases V2 to V23 (macOS Screen Sharing, RealVNC, TightVNC, UltraVNC, GNOME Remote Desktop, QEMU and Proxmox consoles; other viewers' `.vnc` files; a link or a file opened from the desktop) are written and none has been run. See "VNC's tests: V5" below.
 - Framebuffer origin with monitors left of or above the primary: it follows xfreerdp's convention, but hasn't been checked against a live server.
 - Kerberos against a real KDC: from WSL, DNS can't find the domain's KDC. It needs a host-name target plus krb5.conf or DNS SRV records.
 - Linking against a distro FreeRDP (`--features system` on rustytsc-session or freerdp, `freerdp-sys/system` workspace-wide) builds, passes all tests and connects live with Ubuntu 24.04's 3.32.2. Before 3.33 the geometry channel is single-instance, so video redirection (geometry + video) is turned off there; video stays in the desktop graphics stream. FreeRDP's certificate banners ("CERTIFICATE NAME MISMATCH", and a misleading "REMOTE HOST IDENTIFICATION HAS CHANGED" for any certificate not yet stored) are cut to fatal-only in both builds, since our prompt shows the real status; WLOG_LEVEL / WLOG_FILTER bring them back. Verified live on both builds. Before 3.33 the connect callbacks go on the instance (cfg `freerdp_3_33`, from `DEP_FREERDP3_VERSION_MINOR`). Ubuntu's build lacks rdpecam and rdpewa.
@@ -43,6 +43,17 @@ Open from the security audit of 2026-12-02 ([archive](archive/STATUS-REVIEWS.md#
 - Cameras on WSL: over USB/IP, some frames at 1280×720 and every one at 1920×1080 arrive cut short, so the picture stays black at large sizes (Windows' Camera app picks 1080p); 960×540 works. Bare metal isn't affected.
 - Remote audio crackling ([issue #1](https://github.com/HLalumiere/rustytsc/issues/1)) is fixed by our own rdpsnd device (see "M4 audio diagnosis" and PLAN.md, "Audio playback").
 - Left open by the user (2026-12-20): the manager's "Save as a File…" (then "Save as .rdp File…") records the file it writes as rustytsc's own, so an entry that came from someone else's file, exported and imported again, signs in with the directory's saved accounts again. Recording such an export as trusted by answer would close it.
+
+## VNC ahead of the others: V6 (begun 2026-12-22; step 1 merged as 1.2.3, step 2 as 1.2.4)
+The sixth phase of [PROTOCOLS-PLAN.md](PROTOCOLS-PLAN.md), in eight steps listed there under "V6", each a branch and a patch merge of its own.
+- **Step 1, pacing, merged 2026-12-22 as 1.2.3** (branch `v6-pacing`, deleted): a server that has ContinuousUpdates (TigerVNC) sends its updates as they come, with no request for each; it is held to what the window shows by what we read (three frames may wait to be shown), and sends nothing off screen. The trip there and back is measured with a fence where the server has fences, and is the statistics' "round trip". Other servers are asked for each update as before.
+- **Checked:** 857 unit tests and clippy; `scripts/smoke.sh --jobs 4`, all 20 scripts (rfb-servers 130 checks, with its new case `pacing` against Xvnc; vnc 175; launcher 276); CodeQL on the branch, no open alert.
+- **Live case V23** (group `vnc-desktop`): the round trip in the statistics, a video that doesn't fall behind, and the picture at once after a minimize. Not run.
+- **Not checked:** a slow link (step 2 brings a slowed loopback), and TurboVNC or any other server with these extensions.
+- **Step 2, quality following the link, merged 2026-12-23 as 1.2.4** (branch `v6-quality`, deleted): "Picture quality" has a first choice, "Automatic", the default. Pictures are exact while they arrive in time; when updates take more than 80 ms to arrive, photo-like parts come as JPEG, of a lower quality the slower the link, and better again once there is time for it. "Exact" and the JPEG qualities stay as chosen. The link's speed is in the statistics, and `--debug=vnc` says each change and why.
+- **Checked:** 875 unit tests and clippy (the crate's tests twelve times on end under full CPU load); `scripts/smoke.sh --jobs 4`, all 20 scripts (rfb-servers 138 checks, with its new case `quality`: Xvnc through a relay at 4 Mbit/s, and one whose speed changes; vnc 179, four new).
+- **Live case V24** (group `vnc-desktop`): the codec's name and the link's speed on a fast and on a slow connection, and the picture after a video stops. Not run.
+- **Not checked:** a link that is slow by itself (the relay is steady and loses nothing), and servers other than TigerVNC.
 
 ## The RFB crate: V2 (2026-12-22, merged as 1.0.8)
 The second phase of [PROTOCOLS-PLAN.md](PROTOCOLS-PLAN.md): our own RFB client (VNC's protocol), `crates/rfb`, pure Rust, not used by the session until V3. Six steps, listed under "V2" there with what each holds; merged together on the user's go (a patch: nothing changes for the user).

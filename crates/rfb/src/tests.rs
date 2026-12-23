@@ -8,7 +8,7 @@ use remote::Credentials;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 
-const OPEN: Options = Options { shared: true, allow_none: true, require: crate::Require::Any, host: String::new(), roots: Vec::new(), jpeg: None, compress: None, encoding: None, cursor: true, view_only: false, clipboard: true };
+const OPEN: Options = Options { shared: true, allow_none: true, require: crate::Require::Any, host: String::new(), roots: Vec::new(), jpeg: None, compress: None, follow: None, encoding: None, cursor: true, view_only: false, clipboard: true };
 
 /// A sign-in nobody should be asked about.
 pub(crate) struct Nobody;
@@ -179,7 +179,7 @@ fn a_whole_session() {
     assert_eq!(report.format(), Some(PixelFormat::BGRX));
     // The encodings, then the pseudo-encodings: the pointer's two, and the rest.
     assert_eq!(report.encodings(), Some(&[ENCODINGS, &[-314, -239][..], crate::PSEUDO].concat()[..]));
-    assert_eq!(crate::PSEUDO, [-224, -223, -308, -258, -261, -1063131698]);
+    assert_eq!(crate::PSEUDO, [-224, -223, -308, -258, -261, -1063131698, -312, -313]);
     let whole = |incremental| Message::UpdateRequest { incremental, x: 0, y: 0, width: 64, height: 48 };
     assert_eq!(
         report.messages,
@@ -303,6 +303,44 @@ fn a_jpeg_picture_is_asked_for_and_drawn() {
         let pictured = (3..3 + SIZE.0).contains(&x) && (2..2 + SIZE.1).contains(&y) || (70..70 + SIZE.0).contains(&x) && (20..20 + SIZE.1).contains(&y);
         assert!(ours.abs_diff(*theirs) <= if pictured { 16 } else { 0 }, "{x},{y}: {ours}, the server's {theirs}");
     }
+}
+
+#[test]
+fn the_levels_are_asked_for_again_with_everything_else_as_it_was() {
+    use crate::decode::picture::tests::{gradient, JPEG_444, SIZE};
+    use crate::follow::Levels;
+    let (width, height) = (SIZE.0 as u16, SIZE.1 as u16);
+    let shows: Vec<[u8; 3]> = (0..SIZE.0 * SIZE.1).map(|i| gradient(i % SIZE.0, i / SIZE.0)).collect();
+    let body = [&[0x90][..], &crate::testserver::compact(JPEG_444.len()), JPEG_444].concat();
+    // A JPEG picture once it is asked for; then the client is back at exact.
+    let script = vec![Step::UntilEncodings(2), Step::Update(vec![Draw::Sent { x: 3, y: 2, width, height, encoding: 7, body, shows }]), Step::UntilEncodings(3)];
+    let (canvas, report) = against(Server { width: 128, height: 64, script, ..Server::default() }, |stream| {
+        let (mut c, mut canvas) = opened(stream);
+        c.request_update(false).unwrap();
+        frame(&mut c, &mut canvas);
+        assert_eq!((c.asked_levels(), c.last_area()), (Levels::default(), 128 * 64));
+        c.levels(Levels { jpeg: Some(6), compress: Some(4) }).unwrap();
+        assert_eq!(c.asked_levels(), Levels { jpeg: Some(6), compress: Some(4) });
+        c.request_update(true).unwrap();
+        frame(&mut c, &mut canvas);
+        assert_eq!(c.last_area(), (SIZE.0 * SIZE.1) as u64);
+        // Exact again, and all of the picture with it, whatever the request says.
+        c.levels(Levels::default()).unwrap();
+        c.all_again();
+        c.request_update(true).unwrap();
+        frame(&mut c, &mut canvas);
+        canvas
+    });
+    let report = report.strict();
+    assert!(report.played);
+    let lists: Vec<&Vec<i32>> = report.messages.iter().filter_map(|m| if let Message::SetEncodings(list) = m { Some(list) } else { None }).collect();
+    // The quality and the compression level, last; then neither.
+    assert_eq!(lists.len(), 3);
+    assert_eq!(lists[1], &[&lists[0][..], &[-26, -252]].concat());
+    assert_eq!(lists[2], lists[0]);
+    assert_eq!(requests(&report), [(false, 128, 64), (true, 128, 64), (false, 128, 64)]);
+    // What came as JPEG is replaced: the server's picture to the bit.
+    assert!(canvas.bgra == report.framebuffer, "the picture differs from the server's");
 }
 
 #[test]
@@ -868,7 +906,8 @@ fn a_misbehaving_server_is_refused_cleanly() {
         (ZrleHuge, "the server didn't follow the RFB protocol: 4294967295 compressed bytes for a ZRLE rectangle of 4×4"),
         (ZrleGarbage, "the server didn't follow the RFB protocol: compressed data that zlib can't read"),
         (ZrleBomb, "the server didn't follow the RFB protocol: more compressed data than its rectangle holds"),
-        (UnaskedPseudo, "the server didn't follow the RFB protocol: a rectangle in encoding -312, which we never asked for"),
+        (UnaskedPseudo, "the server didn't follow the RFB protocol: a rectangle in encoding -307, which we never asked for"),
+        (FenceHuge, "the server didn't follow the RFB protocol: a fence with 65 bytes, where 64 are the most"),
         (PseudoWithoutRectangle, "the server didn't follow the RFB protocol: a rectangle of pseudo-encoding -1063131698, which has no rectangle"),
         (CursorHuge, "the server didn't follow the RFB protocol: a pointer shape of 2000×2000 pixels, where 1024 a side is the most we take"),
         (CursorTruncated, "the server closed the connection (the pointer's shape)"),
@@ -1264,6 +1303,78 @@ fn deflated(data: &[u8]) -> Vec<u8> {
     out
 }
 
+#[test]
+fn fences_are_answered_and_ours_and_continuous_updates_wait_for_the_servers_word() {
+    use crate::fence::{BLOCK_AFTER, BLOCK_BEFORE, REQUEST, SYNC_NEXT};
+    use crate::testserver::FIRST_FENCE;
+    let server = Server {
+        fence: true,
+        continuous: true,
+        script: vec![
+            // One that asks for everything, with a flag nobody knows; one that is no request.
+            Step::Fence { flags: REQUEST | BLOCK_BEFORE | BLOCK_AFTER | SYNC_NEXT | 0x4000, payload: vec![9; 64] },
+            Step::Fence { flags: BLOCK_AFTER, payload: b"unasked".to_vec() },
+            Step::Bell,
+            // With updates on, these wait for no request.
+            Step::Update(vec![Draw::Raw { x: 0, y: 0, width: 4, height: 4, seed: 3 }]),
+            Step::Update(vec![Draw::Raw { x: 4, y: 4, width: 4, height: 4, seed: 4 }]),
+        ],
+        ..Server::default()
+    };
+    let (events, report) = against(server, |stream| {
+        let mut c = Connection::open(stream, &OPEN, &mut Nobody).unwrap();
+        let mut canvas = Canvas::default();
+        canvas.apply(&c.desktop()).unwrap();
+        // Nothing of either extension before the server has shown it has it.
+        assert!(matches!(c.fence(BLOCK_BEFORE, b"early"), Err(crate::Error::NotConfirmed(_))));
+        assert!(matches!(c.continuous_updates(true), Err(crate::Error::NotConfirmed(_))));
+        assert!(!c.confirmed().fence && !c.confirmed().continuous);
+        c.request_update(false).unwrap();
+        // The server's first fence (answered as it is read) and its word on continuous
+        // updates are no events. Its fence that is no request is handed out; the one
+        // that is, answered.
+        assert!(matches!(c.read().unwrap(), Event::Fence { flags: BLOCK_AFTER, payload } if payload == b"unasked"));
+        assert!(c.confirmed().fence && c.confirmed().continuous);
+        assert!(matches!(c.read().unwrap(), Event::Bell));
+        assert_eq!(frame(&mut c, &mut canvas), Some(1));
+        // Ours: sent as a request, with the flags that have a meaning, answered with its bytes.
+        assert!(matches!(c.fence(0, &[0; 65]), Err(crate::Error::Ours(_))));
+        c.fence(BLOCK_BEFORE | 0x100, b"ours").unwrap();
+        c.continuous_updates(true).unwrap();
+        let mut seen = Vec::new();
+        while seen.len() < 3 {
+            match c.read().unwrap() {
+                Event::Fence { flags, payload } => seen.push(format!("fence {flags:#x} {}", String::from_utf8_lossy(&payload))),
+                Event::Frame(f) => {
+                    canvas.apply(&f).unwrap();
+                    seen.push(format!("frame {:?}", f.frame_id));
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        c.continuous_updates(false).unwrap();
+        // The server's word that they ended is read and is no event: the bell is next.
+        (seen, canvas)
+    });
+    let (seen, canvas) = events;
+    let report = report.strict();
+    assert_eq!(seen, ["fence 0x1 ours", "frame Some(2)", "frame Some(3)"]);
+    assert!(canvas.bgra == report.framebuffer, "the picture differs from the server's");
+    let pacing: Vec<&Message> = report.messages.iter().filter(|m| matches!(m, Message::Fence { .. } | Message::ContinuousUpdates { .. } | Message::UpdateRequest { .. })).collect();
+    assert_eq!(
+        pacing,
+        [
+            // (The first fence came with SetEncodings' answer: it is answered when it is read, with the request.)
+            &Message::UpdateRequest { incremental: false, x: 0, y: 0, width: 64, height: 48 },
+            &Message::Fence { flags: FIRST_FENCE.0 & crate::fence::KNOWN, payload: FIRST_FENCE.1.to_vec() },
+            &Message::Fence { flags: BLOCK_BEFORE | BLOCK_AFTER | SYNC_NEXT, payload: vec![9; 64] },
+            &Message::Fence { flags: REQUEST | BLOCK_BEFORE, payload: b"ours".to_vec() },
+            &Message::ContinuousUpdates { enable: true, x: 0, y: 0, width: 64, height: 48 },
+            &Message::ContinuousUpdates { enable: false, x: 0, y: 0, width: 64, height: 48 },
+        ]
+    );
+}
+
 // The strict server itself: each rule it holds a client to, broken once by hand.
 
 /// A hand-made client: a correct handshake (3.8, None), then `bytes`, then the end.
@@ -1296,6 +1407,15 @@ fn the_strict_server_stops_at_each_rule_broken() {
     let screen = Screen { id: 1, x: 0, y: 0, width: 64, height: 48, flags: 0 };
     let with_screens = || Server { screens: Some(vec![screen]), ..Server::default() };
     let resized = |width, height, screens: &[Screen]| [asks(-308), all.clone(), crate::client::set_desktop_size(width, height, screens)].concat();
+    // Fences and continuous updates.
+    use crate::fence::{BLOCK_BEFORE, REQUEST};
+    use crate::testserver::FIRST_FENCE;
+    let with_pacing = || Server { fence: true, continuous: true, ..Server::default() };
+    let on = crate::client::continuous_updates(true, 0, 0, 64, 48);
+    let continuous = |message: &[u8]| [&asks(-313)[..], message].concat();
+    let fenced = |message: &[u8]| [&asks(-312)[..], message].concat();
+    // The answer to the server's first fence.
+    let first = crate::client::fence(BLOCK_BEFORE, FIRST_FENCE.1);
     let with_keys = || Server { script: vec![Step::Update(vec![Draw::KeyCodes])], ..Server::default() };
     let keyed = |message: [u8; 12]| [&asks(-258)[..], &changes, &message].concat();
     // A clipboard that takes text, told and given, and no more.
@@ -1328,10 +1448,25 @@ fn the_strict_server_stops_at_each_rule_broken() {
         (Server::default(), b"RFB 003.009\n", 1, vec![], "answered with the version \"RFB 003.009\\n\", which isn't 3.3, 3.7 or 3.8"),
         (Server { version: *b"RFB 003.007\n", ..Server::default() }, ok, 1, vec![], "answered with version 3.8, above the server's 3.7"),
         (Server::default(), ok, 2, vec![], "chose security type 2, which wasn't offered"),
-        (Server::default(), ok, 1, vec![150, 1, 0, 0, 0, 0, 0, 64, 0, 48], "sent a message of type 150, which is none of RFB's own and of no extension the server confirmed"),
+        (Server::default(), ok, 1, vec![9, 1, 0, 0, 0, 0, 0, 64, 0, 48], "sent a message of type 9, which is none of RFB's own and of no extension the server confirmed"),
+        // Fences and continuous updates: not before the server has them, and as their texts say.
+        (Server::default(), ok, 1, on.to_vec(), "sent EnableContinuousUpdates to a server that hasn't said it has continuous updates"),
+        (with_pacing(), ok, 1, on.to_vec(), "sent EnableContinuousUpdates to a server that hasn't said it has continuous updates"),
+        (with_pacing(), ok, 1, continuous(&[150, 2, 0, 0, 0, 0, 0, 64, 0, 48]), "sent EnableContinuousUpdates with an enable flag of 2"),
+        (with_pacing(), ok, 1, continuous(&[150, 1, 0, 0, 0, 0, 0, 65, 0, 48]), "asked for continuous updates of 65×48 at 0,0, which isn't inside the 64×48 desktop"),
+        (with_pacing(), ok, 1, continuous(&[&on[..], &changes].concat()), "asked for an incremental update while updates come unasked"),
+        (Server::default(), ok, 1, crate::client::fence(REQUEST, b"x"), "sent a fence to a server that hasn't sent one"),
+        (with_pacing(), ok, 1, fenced(&[248, 0, 1, 0, 0, 0, 0, 0, 0]), "sent a fence with padding that isn't zero"),
+        (with_pacing(), ok, 1, fenced(&[248, 0, 0, 0, 0, 0, 0, 0, 65]), "sent a fence with 65 bytes, where 64 are the most"),
+        (with_pacing(), ok, 1, fenced(&crate::client::fence(REQUEST | 0x20, b"x")), "sent a fence with flags 0x80000020, some of which no text gives a meaning"),
+        (with_pacing(), ok, 1, fenced(&crate::client::fence(BLOCK_BEFORE, b"other")), "answered the fence 0x80000021 [102, 105, 114, 115, 116] with 0x1 [111, 116, 104, 101, 114]"),
+        (with_pacing(), ok, 1, fenced(&crate::client::fence(0, FIRST_FENCE.1)), "answered the fence 0x80000021 [102, 105, 114, 115, 116] with 0x0"),
+        (with_pacing(), ok, 1, fenced(&[first.clone(), first.clone()].concat()), "answered a fence the server never sent"),
         (Server::default(), ok, 1, vec![2, 9, 0, 0], "sent SetEncodings with padding that isn't zero"),
         (Server::default(), ok, 1, vec![2, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 1], "asked for encoding 1 twice"),
         (Server::default(), ok, 1, vec![2, 0, 0, 1, 0, 0, 0, 99], "asked for encoding 99, which no text we follow describes"),
+        (Server::default(), ok, 1, vec![2, 0, 0, 2, 0xff, 0xff, 0xff, 0xe0, 0xff, 0xff, 0xff, 0xe9], "asked for two JPEG qualities"),
+        (Server::default(), ok, 1, vec![2, 0, 0, 2, 0xff, 0xff, 0xff, 0x00, 0xff, 0xff, 0xff, 0x09], "asked for two compression levels"),
         (Server::default(), ok, 1, vec![3, 1, 0, 0, 0, 0, 0, 65, 0, 48], "asked for an update of 65×48 at 0,0, which isn't inside the 64×48 desktop"),
         (Server::default(), ok, 1, vec![3, 2, 0, 0, 0, 0, 0, 64, 0, 48], "sent FramebufferUpdateRequest with an incremental flag of 2"),
         (Server::default(), ok, 1, vec![5, 0, 0, 64, 0, 0], "put the pointer at 64,0, outside the 64×48 desktop"),
@@ -1369,6 +1504,11 @@ fn the_strict_server_stops_at_each_rule_broken() {
     by_hand(Server::default(), ok, 1, &[3, 0, 0, 0, 0, 0, 0, 64, 0, 48, 5, 0, 0, 63, 0, 47]).strict();
     by_hand(with_screens(), ok, 1, &resized(90, 60, &[Screen { width: 90, height: 60, ..screen }])).strict();
     by_hand(with_keys(), ok, 1, &keyed(crate::client::qemu_key(0, 0xcd, false))).strict();
+    // The first fence answered, one of ours, updates on, all of the picture, and off.
+    let off = crate::client::continuous_updates(false, 0, 0, 64, 48);
+    let paced = by_hand(with_pacing(), ok, 1, &[&fenced(&first)[..], &crate::client::fence(REQUEST | 7, b"ours"), &continuous(&on), &all, &off, &changes].concat()).strict();
+    assert_eq!(paced.messages[2], Message::Fence { flags: REQUEST | 7, payload: b"ours".to_vec() });
+    assert_eq!(paced.messages[4], Message::ContinuousUpdates { enable: true, x: 0, y: 0, width: 64, height: 48 });
     let told = by_hand(with_clipboard(), ok, 1, &clipped(clipboard::provide(6, &Clip { text: Some("a\nb".into()), ..Clip::default() }))).strict();
     assert_eq!(told.messages.last(), Some(&Message::Clipboard { flags: 0x1000_0001, content: vec![0, 0, 0, 5, b'a', b'\r', b'\n', b'b', 0] }));
 }

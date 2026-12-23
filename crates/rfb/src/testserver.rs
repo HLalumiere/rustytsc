@@ -65,6 +65,18 @@ pub enum Step {
     ColourMap(u16),
     /// These bytes, as they are (a message of the Extended Clipboard, say).
     Sent(Vec<u8>),
+    /// A ServerFence with these flags and bytes. One that asks for an answer is held
+    /// against the client's: the same bytes, and of the flags those that have a meaning.
+    Fence { flags: u32, payload: Vec<u8> },
+    /// Nothing, until the client has switched continuous updates off.
+    UntilOff,
+    /// Nothing, until the client has sent this many SetEncodings.
+    UntilEncodings(usize),
+    /// Nothing, for this long.
+    Pause(Duration),
+    /// A slow link from here on: every update goes out this many bytes at a time, with
+    /// this pause before each piece but the first. `None`: at once again.
+    Link(Option<(usize, Duration)>),
     /// Hang up.
     Close,
 }
@@ -202,6 +214,8 @@ pub enum Fault {
     UnaskedPseudo,
     /// A rectangle of a pseudo-encoding that has none (the Extended Clipboard's).
     PseudoWithoutRectangle,
+    /// A fence with 65 bytes.
+    FenceHuge,
     /// A pointer shape of 2000×2000 pixels.
     CursorHuge,
     /// A pointer shape that stops in its pixels.
@@ -243,6 +257,10 @@ pub enum Message {
     /// A message of the Extended Clipboard: its flags, and what follows them (data as
     /// it is once inflated).
     Clipboard { flags: u32, content: Vec<u8> },
+    /// ClientFence.
+    Fence { flags: u32, payload: Vec<u8> },
+    /// EnableContinuousUpdates.
+    ContinuousUpdates { enable: bool, x: u16, y: u16, width: u16, height: u16 },
 }
 
 /// What the server saw.
@@ -329,7 +347,18 @@ pub struct Server {
     /// What the server's Extended Clipboard takes, for a server that has one: it says
     /// so after each SetEncodings that names the extension.
     pub clipboard: Option<Caps>,
+    /// The server has fences: it sends one, which asks for an answer, after the first
+    /// SetEncodings that names them, and answers the client's from then on.
+    pub fence: bool,
+    /// The server has continuous updates: it says so (EndOfContinuousUpdates) after the
+    /// first SetEncodings that names them. Once the client has them on, the script's
+    /// updates wait for no request.
+    pub continuous: bool,
 }
+
+/// The fence a server with fences says so with: it asks for an answer, with a flag that
+/// has a meaning and one that has none.
+pub const FIRST_FENCE: (u32, &[u8]) = (crate::fence::REQUEST | crate::fence::BLOCK_BEFORE | 0x20, b"first");
 
 impl Default for Server {
     /// RFB 3.8 with security type None, a 64×48 desktop in 16-bit big-endian 5-6-5 (so
@@ -367,6 +396,8 @@ impl Default for Server {
             screens: None,
             resize_status: 0,
             clipboard: None,
+            fence: false,
+            continuous: false,
         }
     }
 }
@@ -525,6 +556,17 @@ impl<S: Read + Write> Io<S> {
     /// A client that hung up doesn't read: the end, not an error.
     fn send(&mut self, bytes: &[u8]) -> Served<()> {
         self.stream.write_all(bytes).and_then(|()| self.stream.flush()).map_err(|_| Stop::End)
+    }
+    /// An update, over the link as it is ([`Step::Link`]).
+    fn update(&mut self, bytes: &[u8], link: Option<(usize, Duration)>) -> Served<()> {
+        let Some((piece, pause)) = link else { return self.send(bytes) };
+        for (i, piece) in bytes.chunks(piece.max(1)).enumerate() {
+            if i > 0 {
+                std::thread::sleep(pause);
+            }
+            self.send(piece)?;
+        }
+        Ok(())
     }
     /// Wait for the client to hang up, reading what it still sends.
     fn drain<T>(&mut self) -> Served<T> {
@@ -987,6 +1029,8 @@ struct Session {
     encodings: Vec<i32>,
     /// An incremental FramebufferUpdateRequest not answered yet.
     asked: bool,
+    /// [`Step::Link`].
+    link: Option<(usize, Duration)>,
     /// ZRLE's zlib stream.
     zrle: flate2::Compress,
     /// Tight's four, and how many Tight rectangles went out.
@@ -999,6 +1043,17 @@ struct Session {
     told_screens: bool,
     told_key_codes: bool,
     told_clipboard: Option<Caps>,
+    told_fence: bool,
+    told_continuous: bool,
+    /// The client has continuous updates on.
+    continuous: bool,
+    /// The server's fences that wait for their answers, oldest first.
+    fences: std::collections::VecDeque<(u32, Vec<u8>)>,
+}
+
+/// ServerFence, as its bytes.
+fn server_fence(flags: u32, payload: &[u8]) -> Vec<u8> {
+    crate::client::fence(flags, payload)
 }
 
 /// What follows an ExtendedDesktopSize rectangle's header: the screens.
@@ -1036,6 +1091,7 @@ impl Server {
             format: self.format,
             encodings: Vec::new(),
             asked: false,
+            link: None,
             zrle: flate2::Compress::new(flate2::Compression::default(), true),
             tight: [(); 4].map(|()| flate2::Compress::new(flate2::Compression::default(), true)),
             tight_sent: 0,
@@ -1043,6 +1099,10 @@ impl Server {
             told_screens: false,
             told_key_codes: false,
             told_clipboard: None,
+            told_fence: false,
+            told_continuous: false,
+            continuous: false,
+            fences: Default::default(),
         };
         let mut io = Io { stream: Stream::Plain(stream) };
         if let Err(Stop::Violation(v)) = self.serve(&mut io, &mut report, &mut session) {
@@ -1088,7 +1148,8 @@ impl Server {
         for step in &self.script {
             match step {
                 Step::Update(draws) => {
-                    while !s.asked {
+                    // (With continuous updates on, it waits for no request.)
+                    while !s.asked && !s.continuous {
                         self.message(io, report, s)?;
                     }
                     s.asked = false;
@@ -1199,7 +1260,7 @@ impl Server {
                             }
                         }
                     }
-                    io.send(&m)?;
+                    io.update(&m, s.link)?;
                 }
                 Step::Bell => io.send(&[2])?,
                 Step::CutText(text) => {
@@ -1215,6 +1276,31 @@ impl Server {
                     io.send(&m)?;
                 }
                 Step::Sent(bytes) => io.send(bytes)?,
+                Step::UntilOff => {
+                    while s.continuous {
+                        self.message(io, report, s)?;
+                    }
+                }
+                Step::UntilEncodings(count) => {
+                    while report.messages.iter().filter(|m| matches!(m, Message::SetEncodings(_))).count() < *count {
+                        self.message(io, report, s)?;
+                    }
+                }
+                Step::Pause(time) => std::thread::sleep(*time),
+                Step::Link(link) => s.link = *link,
+                Step::Fence { flags, payload } => {
+                    // (Once the client has named them: its SetEncodings is read first.)
+                    while s.encodings.is_empty() {
+                        self.message(io, report, s)?;
+                    }
+                    if !s.told_fence {
+                        return violation("never asked for fences, which the script sends");
+                    }
+                    io.send(&server_fence(*flags, payload))?;
+                    if flags & crate::fence::REQUEST != 0 {
+                        s.fences.push_back((*flags, payload.clone()));
+                    }
+                }
                 Step::Close => return Err(Stop::End),
             }
         }
@@ -1600,6 +1686,13 @@ impl Server {
                     }
                     list.push(e);
                 }
+                // One level of each kind at the most (our rule: the texts don't say
+                // which of two would count).
+                for (lowest, what) in [(crate::encoding::JPEG_QUALITY_0, "JPEG qualities"), (crate::encoding::COMPRESS_LEVEL_0, "compression levels")] {
+                    if list.iter().filter(|e| (lowest..lowest + 10).contains(*e)).count() > 1 {
+                        return violation(format!("asked for two {what}"));
+                    }
+                }
                 s.encodings.clone_from(&list);
                 report.messages.push(Message::SetEncodings(list));
                 // "Extended Clipboard": what the server takes, after each SetEncodings
@@ -1607,6 +1700,17 @@ impl Server {
                 if let Some(caps) = self.clipboard.filter(|_| s.encodings.contains(&crate::encoding::EXTENDED_CLIPBOARD)) {
                     io.send(&clipboard::caps(3, &caps))?;
                     s.told_clipboard = Some(caps);
+                }
+                // "Fence Pseudo-encoding": a fence, the first time the client names them.
+                if self.fence && s.encodings.contains(&crate::encoding::FENCE) && !s.told_fence {
+                    io.send(&server_fence(FIRST_FENCE.0, FIRST_FENCE.1))?;
+                    s.fences.push_back((FIRST_FENCE.0, FIRST_FENCE.1.to_vec()));
+                    s.told_fence = true;
+                }
+                // "ContinuousUpdates Pseudo-encoding": EndOfContinuousUpdates, likewise.
+                if self.continuous && s.encodings.contains(&crate::encoding::CONTINUOUS_UPDATES) && !s.told_continuous {
+                    io.send(&[150])?;
+                    s.told_continuous = true;
                 }
             }
             // 7.5.3
@@ -1624,6 +1728,10 @@ impl Server {
                     return self.misbehave(io, s);
                 }
                 if b[0] == 1 {
+                    // A server ignores it then; a client of ours doesn't send it (our rule).
+                    if s.continuous {
+                        return violation("asked for an incremental update while updates come unasked, which the server only ignores");
+                    }
                     s.asked = true;
                 } else {
                     // All of it, at once, in two rectangles where there is room for two.
@@ -1643,7 +1751,7 @@ impl Server {
                         m.extend(rect(x, py, w, ph, 0));
                         m.extend(s.fb.pixels(x, py, w, ph, &s.format));
                     }
-                    io.send(&m)?;
+                    io.update(&m, s.link)?;
                 }
             }
             // 7.5.4
@@ -1687,6 +1795,59 @@ impl Server {
                 let mut text = vec![0; len as usize];
                 io.need(&mut text, len == 0, "ClientCutText")?;
                 report.messages.push(Message::CutText(text));
+            }
+            // "EnableContinuousUpdates".
+            150 => {
+                let b: [u8; 9] = io.array(false, "EnableContinuousUpdates")?;
+                let (x, y, w, h) = (be16(&b[1..]), be16(&b[3..]), be16(&b[5..]), be16(&b[7..]));
+                if !s.told_continuous {
+                    return violation("sent EnableContinuousUpdates to a server that hasn't said it has continuous updates");
+                }
+                // (The text takes any value but zero for "on", and says nothing of an
+                // empty area: one, and an area that is some of the desktop, are our rules.)
+                if b[0] > 1 {
+                    return violation(format!("sent EnableContinuousUpdates with an enable flag of {}", b[0]));
+                }
+                if w == 0 || h == 0 || u32::from(x) + u32::from(w) > width || u32::from(y) + u32::from(h) > height {
+                    return violation(format!("asked for continuous updates of {w}×{h} at {x},{y}, which isn't inside the {width}×{height} desktop"));
+                }
+                report.messages.push(Message::ContinuousUpdates { enable: b[0] == 1, x, y, width: w, height: h });
+                s.continuous = b[0] == 1;
+                // Off: "the server must immediately send EndOfContinuousUpdates".
+                if !s.continuous {
+                    io.send(&[150])?;
+                }
+            }
+            // "ClientFence".
+            248 => {
+                let b: [u8; 8] = io.array(false, "ClientFence")?;
+                if !s.told_fence {
+                    return violation("sent a fence to a server that hasn't sent one");
+                }
+                if b[..3] != [0; 3] {
+                    return violation("sent a fence with padding that isn't zero");
+                }
+                let flags = u32::from_be_bytes([b[3], b[4], b[5], b[6]]);
+                if usize::from(b[7]) > crate::fence::MAX_PAYLOAD {
+                    return violation(format!("sent a fence with {} bytes, where 64 are the most", b[7]));
+                }
+                let mut payload = vec![0; usize::from(b[7])];
+                io.need(&mut payload, b[7] == 0, "ClientFence")?;
+                if flags & !(crate::fence::KNOWN | crate::fence::REQUEST) != 0 {
+                    return violation(format!("sent a fence with flags {flags:#x}, some of which no text gives a meaning"));
+                }
+                report.messages.push(Message::Fence { flags, payload: payload.clone() });
+                if flags & crate::fence::REQUEST != 0 {
+                    // The answer, at once: everything before it is done already.
+                    io.send(&server_fence(flags & crate::fence::KNOWN, &payload))?;
+                } else {
+                    let Some((asked, with)) = s.fences.pop_front() else {
+                        return violation("answered a fence the server never sent");
+                    };
+                    if payload != with || flags != asked & crate::fence::KNOWN {
+                        return violation(format!("answered the fence {asked:#x} {with:?} with {flags:#x} {payload:?}: the same bytes and the flags that have a meaning are the answer"));
+                    }
+                }
             }
             // "SetDesktopSize".
             251 => {
@@ -1864,7 +2025,8 @@ impl Server {
                 z.compress_vec(&vec![0; 1 << 20], &mut bomb, flate2::FlushCompress::Sync).expect("zlib");
                 [update(1), rect(0, 0, 4, 4, 16), (bomb.len() as u32).to_be_bytes().to_vec(), bomb].concat()
             }
-            Fault::UnaskedPseudo => [update(1), rect(0, 0, 0, 0, -312), vec![0, 0, 0, 1, b'x']].concat(),
+            Fault::UnaskedPseudo => [update(1), rect(0, 0, 0, 0, -307), vec![0, 0, 0, 1, b'x']].concat(),
+            Fault::FenceHuge => [vec![248, 0, 0, 0, 0, 0, 0, 0, 65], vec![b'x'; 65]].concat(),
             Fault::PseudoWithoutRectangle => [update(1), rect(0, 0, 0, 0, crate::encoding::EXTENDED_CLIPBOARD)].concat(),
             Fault::CursorHuge => [update(1), rect(0, 0, 2000, 2000, -239), vec![0; 4096]].concat(),
             Fault::CursorTruncated => [update(1), rect(1, 1, 8, 8, -239), vec![0; 100]].concat(),

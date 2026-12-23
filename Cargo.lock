@@ -72,7 +72,7 @@ dependencies = [
 
 [[package]]
 name = "audio"
-version = "1.2.2"
+version = "1.2.4"
 dependencies = [
  "libloading",
 ]
@@ -324,7 +324,7 @@ dependencies = [
 
 [[package]]
 name = "directory"
-version = "1.2.2"
+version = "1.2.4"
 dependencies = [
  "argon2",
  "libc",
@@ -441,7 +441,7 @@ checksum = "00b0228411908ca8685dba7fc2cdd70ec9990a6e753e89b6ac91a84c40fbaf4b"
 
 [[package]]
 name = "freerdp"
-version = "1.2.2"
+version = "1.2.4"
 dependencies = [
  "freerdp-sys",
  "layout",
@@ -455,7 +455,7 @@ dependencies = [
 
 [[package]]
 name = "freerdp-sys"
-version = "1.2.2"
+version = "1.2.4"
 dependencies = [
  "bindgen",
  "cmake",
@@ -844,7 +844,7 @@ checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 
 [[package]]
 name = "hostproto"
-version = "1.2.2"
+version = "1.2.4"
 dependencies = [
  "libc",
  "remote",
@@ -890,7 +890,7 @@ dependencies = [
 
 [[package]]
 name = "layout"
-version = "1.2.2"
+version = "1.2.4"
 dependencies = [
  "thiserror",
 ]
@@ -956,7 +956,7 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "livetest"
-version = "1.2.2"
+version = "1.2.4"
 dependencies = [
  "directory",
  "libc",
@@ -977,7 +977,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "media"
-version = "1.2.2"
+version = "1.2.4"
 dependencies = [
  "bindgen",
  "pkg-config",
@@ -1100,7 +1100,7 @@ dependencies = [
 
 [[package]]
 name = "panelproto"
-version = "1.2.2"
+version = "1.2.4"
 
 [[package]]
 name = "pango"
@@ -1238,7 +1238,7 @@ dependencies = [
 
 [[package]]
 name = "promptproto"
-version = "1.2.2"
+version = "1.2.4"
 dependencies = [
  "zeroize",
 ]
@@ -1269,7 +1269,7 @@ checksum = "ec0be4795e2f6a28069bec0b5ff3e2ac9bafc99e6a9a7dc3547996c5c816922c"
 
 [[package]]
 name = "rdpfile"
-version = "1.2.2"
+version = "1.2.4"
 dependencies = [
  "openssl",
  "thiserror",
@@ -1306,7 +1306,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "remote"
-version = "1.2.2"
+version = "1.2.4"
 dependencies = [
  "layout",
  "zeroize",
@@ -1314,7 +1314,7 @@ dependencies = [
 
 [[package]]
 name = "rfb"
-version = "1.2.2"
+version = "1.2.4"
 dependencies = [
  "flate2",
  "layout",
@@ -1376,7 +1376,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rustytsc"
-version = "1.2.2"
+version = "1.2.4"
 dependencies = [
  "async-channel",
  "directory",
@@ -1395,7 +1395,7 @@ dependencies = [
 
 [[package]]
 name = "rustytsc-session"
-version = "1.2.2"
+version = "1.2.4"
 dependencies = [
  "audio",
  "cairo-rs",

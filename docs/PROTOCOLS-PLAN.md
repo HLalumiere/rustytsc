@@ -182,7 +182,7 @@ protocols' own options used to the full. None of it at the cost of the specifica
 | Graphics | H.264 decoded by NVDEC or VA-API through `crates/media`, with the software fallback | Open H.264 (encoding 50), when the server offers it |
 | Graphics | Pixel-exact at 200 % and fractional scales; the server's desktop sized in device pixels; when a fixed-size desktop must be scaled, a sharp GPU filter rather than plain bilinear | ExtendedDesktopSize; scaling is our side only |
 | Pacing | Updates requested at the screen's frame rate and as frames are shown, pipelined over Fence and ContinuousUpdates on slow links; none while the window is hidden or the tab not drawn (as Suppress Output does for RDP), so the server stops encoding for nobody | FramebufferUpdateRequest, Fence, ContinuousUpdates |
-| Quality | Quality and compression chosen by the measured round trip and bandwidth, changed during the session, with the setting as a ceiling | the quality and compression level pseudo-encodings, sent again with SetEncodings |
+| Quality | Quality and compression chosen by how the updates arrive, changed during the session ("Automatic", the default); a quality chosen in the file stays as chosen | the quality and compression level pseudo-encodings, sent again with SetEncodings |
 | Cursor | Drawn by the compositor as the real cursor, with alpha: no lag behind the mouse | Cursor and the VMware alpha cursor pseudo-encodings |
 | Input | Layout-independent keys; lock keys kept in step; relative mouse with the pointer locked on QEMU; back and forward buttons; smooth scrolling summed into whole steps so it neither drops nor doubles | QEMU extended key event and LED state, QEMU pointer motion change, extended mouse buttons (each where offered) |
 | Clipboard | HTML, RTF and images both ways, fetched only when pasted (large copies cost nothing until used), shared with the other tabs | Extended Clipboard's notify, request and provide |
@@ -1183,7 +1183,8 @@ into main when V3 is complete, on the user's go, as V1 and V2 were):
     - `vnc allow none:i:1`: a server that asks for no sign-in is connected to. Only a
       file of one's own may say it (step 4).
     - `vnc quality:i:0` to `9`: the picture as JPEG where the server chooses it, by
-      that quality. Without the key every picture is the server's to the bit.
+      that quality. Without the key every picture is the server's to the bit. (Since
+      V6's step 2 the quality then follows the connection, and `10` is "to the bit".)
     - `vnc local cursor:i:0`: the server draws its pointer into the picture. By
       default the pointer's shape comes to us and is drawn here; looking only, the
       default is the other, since the pointer worth seeing is the remote one.
@@ -1472,7 +1473,7 @@ at the end, a patch (tests and docs: nothing new for the user to do):
   with the protocol's key and no gateway; the VNC server asked for apart, with its kind
   (`requires = ["vnc-apple"]` and the like: `cases::VNC_KINDS`); `<vnc-server>` and
   `<vnc-user>` in the results; a wrong password with its wrong part first (VNC reads
-  eight characters). V1 to V22, in 17 groups. `test_server` with the protocol is an Xvnc
+  eight characters). V1 to V22, in 17 groups (V23 came with V6). `test_server` with the protocol is an Xvnc
   the runner starts on 127.0.0.1:5975 (V1, unattended).
   - **Decided:** the cases' files are `.rustytsc`, not `.vnc` as this phase's first
     words had it: `.vnc` is other viewers' format (V15 imports one), and V4 made
@@ -1504,6 +1505,134 @@ comparison figures:
 - QEMU's audio through `crates/audio`.
 - The keepalive and auto-reconnect.
 - `scripts/compare-vnc.sh` and the wiki's figures.
+
+**Steps, each a branch and a patch merge of its own, every test passing** (ordered by
+what builds on what: the measured link first, the figures last):
+1. **Pacing over Fence and ContinuousUpdates**, and the trip there and back measured.
+   *Merged 2026-12-22 as 1.2.3: see Progress.*
+2. **Quality and compression following the link:** the bandwidth measured from how the
+   updates arrive, the levels sent again with SetEncodings when the link changes, the
+   file's settings as the ceiling. Checked against the strict server (the levels it is
+   sent as its link is slowed) and against Xvnc through a slowed loopback.
+   *Merged 2026-12-23 as 1.2.4: see Progress.*
+3. **The keepalive and auto-reconnect:** a fence when nothing came for a few seconds; no
+   answer, and the link is dead; then the session's reconnect, as RDP's, the same
+   desktop coming back. Checked by a server that goes silent, and by Xvnc stopped and
+   started under a session (`scripts/vnc-smoke.sh`).
+4. **Input:** the forward button (extended mouse buttons), and the relative mouse with
+   the pointer locked (QEMU pointer motion change). Smooth scrolling is summed into
+   whole steps already (V2). Checked against the strict server; the relative mouse
+   against QEMU where there is one, else by a live case.
+5. **Graphics:** Tight's JPEG decoded to YUV and converted on the GPU; Open H.264
+   (encoding 50) through `crates/media`; the sharp filter for a scaled desktop.
+   Checked by pictures against the CPU's (the encodings' checks, with a tolerance for
+   JPEG), recorded streams, and frame times.
+6. **QEMU's audio** through `crates/audio`. Checked against the strict server playing a
+   tone into the test sink; against QEMU by a live case.
+7. **QEMU's heads as one session**, after the probe of where each head's pointer lands.
+8. **`scripts/compare-vnc.sh`** and the wiki's figures, for each line above that says
+   "better".
+
+**Progress**
+- **Step 1, pacing** (2026-12-22, merged as 1.2.3; branch v6-pacing, deleted):
+  - **In the crate:** ClientFence and ServerFence (type 248), EnableContinuousUpdates
+    and EndOfContinuousUpdates (150), their pseudo-encodings (-312, -313) asked for
+    always, and `Confirmed::fence` and `continuous`, which each send checks.
+  - **A fence of the server's** that asks for an answer gets it as it is read: the same
+    bytes, and of its flags the three that have a meaning (BlockBefore, BlockAfter,
+    SyncNext). Messages are read and done one at a time in order, so each of the three
+    holds without more. One that asks for none is an event: the answer to ours.
+  - **Updates as they come** are switched on, for the whole desktop, as soon as the
+    server has said it has them, and again with the new size when the desktop's
+    changes (with a request for all of the new picture, which a server answers either
+    way). No incremental request goes out while they are on: a server only ignores it.
+  - **Held to what is shown:** past three frames not on screen yet (`AHEAD`), nothing
+    more is read. The server's fences then wait for their answers and its writes fill
+    the connection, so it slows down by its own congestion control, as on a slow link.
+    A frame nobody acknowledges for a second is taken as shown, so the picture can't
+    stop for good. Off screen the updates are switched off; back on screen, on again.
+  - **The trip there and back:** a fence of ours with BlockBefore, once a second at the
+    most and only while updates come, timed to its answer less the time we left the
+    server unread; smoothed as TCP smooths its own (an eighth of each new one). It is
+    the statistics' "round trip", which VNC sessions showed as "not measured".
+  - **Decided on the way:**
+    - The texts differ on when EndOfContinuousUpdates comes (the message's own section
+      says when they are switched on, the client message's when they are switched
+      off). The first one confirms the extension; after that we go by what we asked
+      for last, and read the message for what it is.
+    - Continuous updates don't need fences by the text, so they are used with a server
+      that has them alone. TigerVNC wants a client to have named both, which we do.
+    - The strict server holds a client to more than the text: an enable flag of 0 or 1,
+      an area inside the desktop, no incremental request while updates come unasked,
+      no fence flag without a meaning. It says which rules are ours.
+  - **Checked:** 857 unit tests (the crate's 133: the messages byte for byte, each rule
+    of the strict server broken once by hand, the connection and the session against
+    it) and clippy; `scripts/rfb-servers.sh`'s new case `pacing` against Xvnc (its
+    fences and continuous updates confirmed, our fence answered, 11 updates of a
+    changing screen with no request, the session held to four frames in 1.2 s while
+    none is acknowledged and 40 or so once they are, a round trip measured, the picture
+    that came unasked the same as one asked for whole); `scripts/vnc-smoke.sh` (175
+    checks, one new: the trace's word on updates that come unasked); x11vnc, which has
+    neither, as before. **Not checked:** a link that is really slow (step 2 brings the
+    slowed loopback), and servers other than TigerVNC that have the extensions
+    (TurboVNC; live case V23).
+- **Step 2, quality following the link** (2026-12-23, merged as 1.2.4; branch v6-quality, deleted):
+  - **The setting:** "Picture quality" has a first choice, "Automatic" (`vnc
+    quality:i:11`, and what a file without the key gets). "Exact" (10) and the JPEG
+    qualities (0 to 9) stay as chosen: the plan's "setting as a ceiling" became this,
+    since a ceiling of "exact" is the automatic choice, and whoever picks a quality
+    wants that one. A compression level in the file stays too.
+  - **Six rungs** (`rfb::follow`): exact; JPEG 8; JPEG 6; JPEG 4, 2 and 0 with
+    compression 6 (against TigerVNC that level takes a fifth off what isn't JPEG, the
+    levels above it little more, and ZRLE ignores it). Sent again with SetEncodings
+    when they change, with everything else as it was.
+  - **Measured:** how long each update takes to arrive, as the time waited for its
+    bytes once the first has come. Our own work on it doesn't count, nor the wait for
+    it to begin. Only updates of 16 kB or more say that a link is slow, never the whole
+    picture we asked for ourselves, nor what the server made before it heard of a
+    change (a fence of ours behind the SetEncodings says when that is over; without
+    fences, one update is let pass).
+  - **Down** when the slowest update of a second took more than 80 ms, to the rung on
+    which it would have come within 40. A step down is a trial: if the next updates
+    don't arrive sooner for their pixels, it is taken back and none is tried for a
+    minute (a server that makes nothing of the levels, or is slow by itself).
+  - **Up** when every update of a window would have come within 30 ms on a better
+    rung, three windows on end, going by all of an update's time. Where it is our own
+    work that takes the time and only the wait allows it, one rung is tried after four
+    times as many windows. A step up that had to be taken back doubles the count, to
+    48. With a step up the whole picture is asked for again, so a rung is gone up to
+    only where that picture would come within half a second.
+  - **The link's speed** (the statistics' "link"): that of the updates we mostly waited
+    for; raised by an update that came whole after the socket was found empty, which
+    says the link is no slower. `--debug=vnc` has a line for each change, with why.
+  - **Found by the live runs, and now tests:**
+    - The first rule for a step up went by the wait alone. Where we are the slow ones
+      (a debug build) the bytes are there as we come for them, and the quality went
+      straight back up and down again.
+    - The relay let a twentieth of a second's bytes through at once after a pause, so
+      middling updates seemed to arrive in no time. It now makes up for its own late
+      sleeps only.
+    - TigerVNC repairs, exact, what it sent as JPEG and stands still. Those repairs
+      weigh what they did before: alone they said that a step down had brought nothing
+      (a minute of exact pictures at four a second through 4 Mbit/s), and then took
+      the quality from JPEG 4 to JPEG 0, which makes none of them lighter. A trial is
+      judged on all the updates for their pixels, and on a JPEG rung an update as heavy
+      for its pixels as the exact ones were says nothing of the link.
+    - TigerVNC's pings before each update hid that the socket had been empty before
+      it: the link's speed stayed at the slow link's after it had become a fast one.
+  - **Checked:** 875 unit tests (the crate's 151: the rules a window at a time, the
+    levels the strict server is sent as its link slows and recovers, with fences and
+    without, twelve times on end under full CPU load) and clippy;
+    `scripts/rfb-servers.sh`'s case `quality` against Xvnc playing a moving picture
+    (directly it stays exact; through the relay "slow" at 4 Mbit/s it goes down to
+    JPEG 4 and the speed shown is within 4 % of the relay's; a link that becomes a fast
+    one takes it up again, to exact); `scripts/vnc-smoke.sh` with the session itself
+    (179 checks, four new). By hand, a release build against Xvnc at 1024×768 with a
+    640×480 picture at 15 a second: 30 Mbit/s stays at JPEG 8, 8 Mbit/s at JPEG 0,
+    2 Mbit/s that becomes 100 goes JPEG 0, JPEG 8, exact within seconds, and nothing
+    changes on a direct connection.
+  - **Not checked:** a link that is slow by itself (the relay is steady and loses
+    nothing; live case V24), and servers other than TigerVNC.
 
 ### V7. Later, each on its own
 

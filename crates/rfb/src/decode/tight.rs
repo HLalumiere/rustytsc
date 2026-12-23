@@ -49,6 +49,11 @@ impl Tight {
     pub fn new(jpeg: bool) -> Self {
         Self { streams: Default::default(), jpeg }
     }
+    /// JPEG is asked for from here on. (For good: a server that is told to stop may
+    /// have more of it on the way.)
+    pub fn allow_jpeg(&mut self) {
+        self.jpeg = true;
+    }
 
     /// One rectangle of `width`×`height`, of Tight or (`png`) of TightPNG.
     pub fn decode<S: Read>(&mut self, wire: &mut Wire<S>, width: usize, height: usize, png: bool) -> Result<Decoded> {
