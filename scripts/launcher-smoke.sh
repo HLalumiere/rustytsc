@@ -316,8 +316,15 @@ case_R21() {
         || { fail "R21: couldn't build noleave.c"; return; }
     LD_PRELOAD=$W/noleave.so start_app --manager
     if ! wait_title '^rustytsc - Connection Manager$' 15; then fail "R21: no manager"; return; fi
-    swaymsg '[title="^rustytsc - Connection Manager$"] floating enable, resize set 1000 640, move position 200 150' > /dev/null
-    sleep 1
+    # (Asked as the window comes up, the size may lose to the window's own first one: seen
+    # once, the manager 1600 wide and its footer off the screen. Asked until it holds.)
+    for n in 1 2 3 4 5; do
+        swaymsg '[title="^rustytsc - Connection Manager$"] floating enable, resize set 1000 640, move position 200 150' > /dev/null
+        sleep 1
+        read -r x y a b <<< "$(rect_of '^rustytsc - Connection Manager$')"
+        [ "$a $b" = "1000 640" ] && break
+    done
+    [ "$a $b" = "1000 640" ] || { fail "R21: the manager is ${a}x$b at $x,$y, not 1000x640 at 200,150"; kill "$APP"; return; }
     u11_wait_footer r21 '^rustytsc - Connection Manager$' dark || { fail "R21: no footer in the manager"; kill "$APP"; return; }
     read -r a b c e _ <<< "$(head -1 <<< "$LOGOS")"
     cx=$(( (a + b) / 2 )); cy=$(( (c + e) / 2 ))
