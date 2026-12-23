@@ -241,44 +241,56 @@ pub struct KeyringState {
     /// Typed credentials to save once the connection is up.
     pub to_save: Vec<(Target, keyring::Saved)>,
     /// What each sign-in under way was given, if it wasn't the keyring's saved ones: to
-    /// be held in the keyring once the connection is up.
-    pub to_hold: Vec<(Target, keyring::Saved)>,
+    /// be held in the keyring once the connection is up. A smart card's PIN beside a
+    /// password ([`Asked`]): neither is given where the other is asked for.
+    pub to_hold: Vec<(Asked, keyring::Saved)>,
     /// What signed the session in, held in the keyring until it ends ([`keyring::Held`]:
     /// in the keyring's memory, never on disk). A reconnect signs in with it: neither
     /// the session nor FreeRDP's settings keep a password once the connection is up.
-    pub held: Vec<(Target, keyring::Held)>,
+    pub held: Vec<(Asked, keyring::Held)>,
     /// The connection broke, and FreeRDP is making it again.
     pub back: bool,
     /// The "not available" note was shown.
     pub said_unavailable: bool,
 }
 
+/// What a sign-in asked for: the computer's or the gateway's credentials, or (`true`) a
+/// smart card's PIN for it.
+type Asked = (Target, bool);
+
 /// A sign-in's answer: the runner's credentials, else those held for this session (on a
 /// reconnect), else the keyring's saved ones (once per host and connection), else a
 /// prompt that offers to remember what was typed; given up after two rejected attempts.
 fn credentials_for(attempts: &mut Attempts, keyring: &mut KeyringState, req: &AuthRequest) -> Option<Credentials> {
+    // A security key's PIN is asked for by a program on the remote computer, whenever
+    // it uses the key: no part of the sign-in, so not counted with its requests (the
+    // third, counted, ended the session as too many failed attempts) and kept nowhere.
+    if req.reason == AuthReason::FidoPin {
+        return prompt::credentials(&prompt_request(req), None).map(|(c, _)| c);
+    }
     if !attempts.admit(req.reason == AuthReason::Gateway) {
         eprintln!("Too many failed attempts.");
         return None;
     }
     let kind = if req.reason == AuthReason::Gateway { Kind::Gateway } else { Kind::Server };
     let target = req.host.as_deref().and_then(|h| Target::new(kind, h)).filter(|_| keyring.allowed);
-    // A reconnect: what the keyring holds for this session (a PIN too), unless it
-    // was turned down.
-    if let (true, false, Some(t)) = (keyring.back, req.has_password || req.retry, &target) {
-        if let Some(held) = keyring.held.iter().find(|(held, _)| held == t).and_then(|(_, held)| held.read()) {
-            eprintln!("keyring: signing in again to {} with the credentials held for this session", t.describe());
+    let asked = target.clone().map(|t| (t, req.reason == AuthReason::SmartcardPin));
+    // A reconnect: what the keyring holds for this session, unless it was turned down.
+    if let (true, false, Some(asked)) = (keyring.back, req.has_password || req.retry, &asked) {
+        if let Some(held) = keyring.held.iter().find(|(held, _)| held == asked).and_then(|(_, held)| held.read()) {
+            let what = if asked.1 { "PIN" } else { "credentials" };
+            eprintln!("keyring: signing in again to {} with the {what} held for this session", asked.0.describe());
             let (domain, username) = prompt::split_account(&held.user);
             return Some(Credentials { username, domain, password: Some(held.password.clone()) });
         }
     }
-    if matches!(req.reason, AuthReason::SmartcardPin | AuthReason::FidoPin) {
+    if req.reason == AuthReason::SmartcardPin {
         let (c, _) = prompt::credentials(&prompt_request(req), None)?;
-        keyring.given(target.as_ref(), &c);
+        keyring.given(asked, &c);
         return Some(c);
     }
     if let Some(c) = prompt::from_runner() {
-        keyring.given(target.as_ref(), &c);
+        keyring.given(asked, &c);
         return Some(c);
     }
     let mut can_save = false;
@@ -310,7 +322,7 @@ fn credentials_for(attempts: &mut Attempts, keyring: &mut KeyringState, req: &Au
     }
     let offer = target.as_ref().filter(|_| can_save).map(Target::describe);
     let (c, remember) = prompt::credentials(&prompt_request(req), offer.as_deref())?;
-    keyring.given(target.as_ref(), &c);
+    keyring.given(asked, &c);
     if let (true, Some(t), Some(password)) = (remember, target, &c.password) {
         let user = prompt::account(c.domain.as_deref(), c.username.as_deref()).unwrap_or_default();
         // Saved once they are accepted (see `connected`).
@@ -327,22 +339,22 @@ impl KeyringState {
         self.tried.clear();
     }
 
-    /// A sign-in was given `c` for `target`: held once the connection is up.
-    fn given(&mut self, target: Option<&Target>, c: &Credentials) {
-        let (Some(t), Some(password)) = (target, &c.password) else { return };
-        self.to_hold.retain(|(held, _)| held != t);
+    /// A sign-in was given `c` for what it `asked`: held once the connection is up.
+    fn given(&mut self, asked: Option<Asked>, c: &Credentials) {
+        let (Some(asked), Some(password)) = (asked, &c.password) else { return };
+        self.to_hold.retain(|(held, _)| *held != asked);
         let user = prompt::account(c.domain.as_deref(), c.username.as_deref()).unwrap_or_default();
-        self.to_hold.push((t.clone(), keyring::Saved { user, password: password.clone() }));
+        self.to_hold.push((asked, keyring::Saved { user, password: password.clone() }));
     }
 
     /// The connection is up: what it was signed in with is held in the keyring, in
     /// place of what was held for the same computer or gateway before.
     fn hold(&mut self) {
-        for (t, given) in std::mem::take(&mut self.to_hold) {
-            self.held.retain(|(held, _)| *held != t);
-            match keyring::hold(&t, &given.user, &given.password) {
-                Ok(held) => self.held.push((t, held)),
-                Err(why) => eprintln!("keyring: the credentials for {} can't be held for this session ({}): they are asked for again if the connection breaks", t.describe(), prompt::clean(&why, false)),
+        for (asked, given) in std::mem::take(&mut self.to_hold) {
+            self.held.retain(|(held, _)| *held != asked);
+            match keyring::hold(&asked.0, &given.user, &given.password) {
+                Ok(held) => self.held.push((asked, held)),
+                Err(why) => eprintln!("keyring: the credentials for {} can't be held for this session ({}): they are asked for again if the connection breaks", asked.0.describe(), prompt::clean(&why, false)),
             }
         }
     }
@@ -620,8 +632,9 @@ mod tests {
         use promptproto::{CredAnswer, Secret, ToLauncher, ToSession};
         let _g = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let launcher = fake_launcher(|m| match m {
-            ToLauncher::Credentials { id, retry, .. } => {
-                let password = Secret::new(if *retry { "typed again".into() } else { "typed".into() });
+            ToLauncher::Credentials { id, retry, kind, .. } => {
+                let pin = matches!(kind, promptproto::AuthKind::SmartcardPin | promptproto::AuthKind::FidoPin);
+                let password = Secret::new(if pin { "1234".into() } else if *retry { "typed again".into() } else { "typed".into() });
                 Some(ToSession::Credentials { id: *id, answer: Some(CredAnswer { user: "CORP\\ada".into(), password, remember: false }) })
             }
             _ => None,
@@ -651,8 +664,8 @@ mod tests {
             k.hold();
             assert_eq!(held(), (1, 1));
         }
-        // Turned down on the way back (FreeRDP asks with the password it was given):
-        // the user is asked, and what signs in then is held in its place.
+        // A request that says its password was turned down isn't answered with what is
+        // held: the user is asked, and what signs in then is held in its place.
         k.again();
         let again = credentials_for(&mut attempts, &mut k, &AuthRequest { has_password: true, ..req(AuthReason::Nla, pc) }).unwrap();
         assert_eq!(again.password.as_deref(), Some("typed again"));
@@ -660,6 +673,25 @@ mod tests {
         assert_eq!(held(), (1, 1));
         k.again();
         assert_eq!(credentials_for(&mut attempts, &mut k, &req(AuthReason::Nla, pc)).unwrap().password.as_deref(), Some("typed again"));
+        // A smart card's PIN is held beside the password, each given only where it is
+        // asked for. A security key's is asked for every time, and never held.
+        attempts = Attempts::default();
+        let pin = credentials_for(&mut attempts, &mut k, &req(AuthReason::SmartcardPin, pc)).unwrap();
+        assert_eq!(pin.password.as_deref(), Some("1234"));
+        credentials_for(&mut attempts, &mut k, &req(AuthReason::FidoPin, pc)).unwrap();
+        k.back = false;
+        k.hold();
+        assert_eq!(held(), (1, 2));
+        for _ in 0..2 {
+            k.again();
+            attempts = Attempts::default();
+            assert_eq!(credentials_for(&mut attempts, &mut k, &req(AuthReason::SmartcardPin, pc)).unwrap().password.as_deref(), Some("1234"));
+            assert_eq!(credentials_for(&mut attempts, &mut k, &req(AuthReason::Nla, pc)).unwrap().password.as_deref(), Some("typed again"));
+            // (More often than a sign-in may ask: these aren't its requests.)
+            for _ in 0..3 {
+                assert_eq!(credentials_for(&mut attempts, &mut k, &req(AuthReason::FidoPin, pc)).unwrap().password.as_deref(), Some("1234"));
+            }
+        }
         // The session ends: nothing of it stays in the keyring.
         k.ended();
         assert_eq!(held(), (0, 0));
@@ -672,7 +704,9 @@ mod tests {
         public.again();
         credentials_for(&mut attempts, &mut public, &req(AuthReason::Nla, pc)).unwrap();
         detach();
-        assert_eq!(launcher.join().unwrap().len(), 5);
+        // Asked: the gateway's and the computer's, the computer's again, the card's PIN,
+        // the key's seven times, and twice with /public.
+        assert_eq!(launcher.join().unwrap().len(), 13);
     }
 
     #[test]

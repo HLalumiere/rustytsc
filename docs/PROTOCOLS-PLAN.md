@@ -1729,6 +1729,12 @@ what builds on what: the measured link first, the figures last):
       (read in its source: `nla_client_setup_identity`, `utils_authenticate`,
       `utils_authenticate_gateway`), which answers as above. Each attempt's
       requests are counted from none: they were counted for the whole session.
+      A smart card's PIN is held beside a password, each given only where it is
+      asked for. A security key's PIN, which a program on the remote computer asks
+      for whenever it uses the key, is never held, and no longer counted with the
+      sign-in's requests (the third ended the session as too many failed attempts).
+      Credentials the server turns down on a reconnect end it, as before (FreeRDP
+      doesn't try them twice: that only locks the account sooner).
     - **Not reached in RDP:** FreeRDP's own NLA object keeps the identity it
       signed in with until the connection is taken down (no public call frees it:
       that takes a change to FreeRDP, which we build unpatched). And a system
@@ -1751,7 +1757,8 @@ what builds on what: the measured link first, the figures last):
       whether they have the "session" collection; without it the user is asked
       again), the question in the app's own window during a reconnect (the
       terminal's is), a real Windows server and a gateway after this change (live
-      cases A15, A24, A30, K13), and a smart card's PIN on a reconnect.
+      cases A15, A24, A30, K13), and a smart card's or a security key's PIN with
+      real hardware (unit tests only).
 
 ### V7. Later, each on its own
 
