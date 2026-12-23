@@ -1720,7 +1720,10 @@ what builds on what: the measured link first, the figures last):
       with none). `scripts/vnc-smoke.sh` (193 checks, three new): the session that
       comes back signs in from the keyring both times, and one started with
       `/public` on a terminal asks for its password again and is back. Live cases
-      V26 and V27 (`scripts/live-smoke.sh`).
+      V26 and V27 (`scripts/live-smoke.sh`). The whole suite, `scripts/smoke.sh
+      --jobs 4`: all 20 scripts pass (the sound script skipped seven checks in that
+      run, this machine's sound server not answering then; by itself it ran its
+      usual 63). The branch's CI run and CodeQL.
     - **Not checked:** the question in the app's own window during a reconnect
       (the terminal's is; the app's dialog is the one every sign-in uses), and a
       keyring that is locked by then (it asks to be unlocked, as at the start).
